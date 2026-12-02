@@ -1,10 +1,12 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { downloadTextFile } from '../lib/exportUtils';
 export type IgmEorTabId = 'lya_p1d' | 'thermal_tau' | 'eor_power' | 'eor_tomo';
 export type IgmSourceId = 'synthetic_igm' | 'active';
 export type P1dAxisUnit = 'velocity' | 'comoving';
@@ -269,8 +271,6 @@ const UI_SANS =
 const UI_MONO =
   "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [8, 6, 22],
   [48, 14, 96],
@@ -298,40 +298,6 @@ const CMAP_EOR_DIVERGING: readonly RgbStop[] = [
   [249, 184, 54],
   [255, 246, 200],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function escapeHtml(raw: string): string {
-  return String(raw ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 let stylesInjected = false;
 function ensureIgmEorStyles(): void {
@@ -1705,11 +1671,11 @@ export class IgmEorModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as { filename: string; content: string };
       if (format === 'csv') {
-        downloadTextFile(data.filename, data.content, 'text/csv;charset=utf-8');
+        downloadTextFile(data.content, data.filename, 'text/csv;charset=utf-8');
         this.opts.onNotify?.('Exported IGM/EoR CSV', data.filename);
       } else {
         await navigator.clipboard?.writeText(data.content).catch(() => {});
-        downloadTextFile(data.filename, data.content, 'application/x-tex;charset=utf-8');
+        downloadTextFile(data.content, data.filename, 'application/x-tex;charset=utf-8');
         this.opts.onNotify?.('Exported ApJ LaTeX Table', 'Copied & downloaded .tex');
       }
       uisfx.play('select');
@@ -1722,7 +1688,7 @@ export class IgmEorModal {
     if (!this.benchmarks) return;
     const text = this.benchmarks.references.map((r) => r.bibtex).join('\n\n');
     void navigator.clipboard?.writeText(text).catch(() => {});
-    downloadTextFile('halosight_igm_eor_references.bib', text, 'application/x-bibtex;charset=utf-8');
+    downloadTextFile(text, 'halosight_igm_eor_references.bib', 'application/x-bibtex;charset=utf-8');
     uisfx.play('select');
     this.opts.onNotify?.('Exported IGM/EoR BibTeX', `${this.benchmarks.references.length} papers`);
   }

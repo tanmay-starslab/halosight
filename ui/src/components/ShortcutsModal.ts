@@ -1,6 +1,7 @@
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { escapeHtml } from '../utils/mathFormat';
 export interface ShortcutItem {
   keys: readonly string[];
   description: string;
@@ -28,7 +29,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['Alt+S'], description: 'Swap 3D / Spectra Sides' },
       { keys: ['Alt+0'], description: 'Reset Split Ratio (42 / 58)' },
       { keys: ['Alt+B'], description: 'Toggle Status Bar' },
-      { keys: ['[', ']'], description: 'Prev / Next Sightline' },
+      { keys: ['[', ']', '←', '→'], description: 'Prev / Next Sightline' },
       { keys: ['⌘J', 'Ctrl+J'], description: 'Smart Sightline Finder & Filter' },
       { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward' },
       { keys: ['Shift+1..4'], description: 'Switch Scale (ISM/CGM/ICM/IGM)' },
@@ -94,14 +95,6 @@ const FOCUSABLE_SELECTOR = [
   'textarea:not([disabled])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function renderKeyCaps(keys: readonly string[]): string {
   return keys

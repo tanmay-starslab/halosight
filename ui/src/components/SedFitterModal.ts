@@ -6,6 +6,8 @@ import { safeFixed, safePrecision } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
+import { downloadTextFile } from '../lib/exportUtils';
 export type SedFitterTabId = 'sed' | 'posteriors' | 'photometry';
 export type SedDustLawId = 'calzetti2000' | 'smc' | 'charlot_fall2000';
 
@@ -159,37 +161,6 @@ function getPlotTheme(): PlotTheme {
     violet: '#a78bfa',
     amber: '#fbbf24',
   };
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(240, Math.floor(rect.width || canvas.clientWidth || 720));
-  const h = Math.max(180, Math.floor(rect.height || canvas.clientHeight || 360));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const SUPERSCRIPT_MAP: Record<string, string> = {
@@ -698,12 +669,12 @@ export class SedFitterModal {
         void this.runFit();
       } else if (action === 'export-csv') {
         if (this.result) {
-          downloadTextFile(`sed_mcmc_z${this.result.redshift.toFixed(2)}.csv`, this.result.csv_export, 'text/csv;charset=utf-8');
+          downloadTextFile(this.result.csv_export, `sed_mcmc_z${this.result.redshift.toFixed(2)}.csv`, 'text/csv;charset=utf-8');
           this.opts.onNotify?.('Exported SED posterior CSV');
         }
       } else if (action === 'export-latex') {
         if (this.result) {
-          downloadTextFile(`sed_mcmc_z${this.result.redshift.toFixed(2)}.tex`, this.result.latex_export);
+          downloadTextFile(this.result.latex_export, `sed_mcmc_z${this.result.redshift.toFixed(2)}.tex`);
           this.opts.onNotify?.('Exported ApJ LaTeX table');
         }
       } else if (btn.dataset.tab) {

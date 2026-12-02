@@ -690,8 +690,10 @@ export class ColossusToolkitModal {
     });
 
     this.keyHandler = (e: KeyboardEvent) => {
-      if (this.isOpen && e.key === 'Escape') {
+      if (!e.defaultPrevented && this.isOpen && e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
       }
     };

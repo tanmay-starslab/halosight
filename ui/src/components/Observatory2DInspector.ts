@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
 import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
 import {
   buildTangentWcs,
   computeAperturePhotometry,
@@ -887,20 +888,34 @@ export class Observatory2DInspector {
     }
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (!this.opts.isHostOpen()) return;
+      if (!this.opts.isHostOpen() || e.defaultPrevented) return;
+      const hostBackdrop = this.ds9OverlayEl.closest<HTMLElement>(
+        '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop',
+      );
+      const hostDialog = this.ds9OverlayEl.closest<HTMLElement>('[role="dialog"]');
+      const ownOverlayScope = hostBackdrop ?? hostDialog ?? this.ds9OverlayEl;
       if (e.key === 'Escape' && this.ds9OverlayEl.classList.contains('open')) {
-        e.preventDefault();
-        e.stopPropagation();
+        if (hasOpenModalOverlay(ownOverlayScope)) return;
+        consumeEscapeEvent(e);
         this.closeDs9Dialog();
         return;
       }
       const target = e.target as HTMLElement | null;
       if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
+        (target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)) ||
+        isEditableKeyTarget(target)
+      ) {
+        return;
+      }
+      const targetDialog = target?.closest<HTMLElement>('[role="dialog"]') ?? null;
+      if (
+        this.ds9OverlayEl.classList.contains('open') ||
+        hasOpenModalOverlay(ownOverlayScope) ||
+        Boolean(targetDialog && targetDialog !== hostDialog)
       ) {
         return;
       }
@@ -909,7 +924,14 @@ export class Observatory2DInspector {
           e.preventDefault();
           this.toggleFreeze();
         }
-      } else if (e.key === 'Enter' && this.tool === 'polygon' && this.polyDraftVerts.length >= 3) {
+      } else if (
+        e.key === 'Enter' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        this.tool === 'polygon' &&
+        this.polyDraftVerts.length >= 3
+      ) {
         e.preventDefault();
         this.commitPolygonDraft();
       }

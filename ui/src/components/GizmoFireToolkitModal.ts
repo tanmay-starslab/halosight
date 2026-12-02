@@ -1013,8 +1013,10 @@ export class GizmoFireToolkitModal {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.isOpenFlag) return;
-      if (e.key === 'Escape' && !this.isPopout) {
+      if (!e.defaultPrevented && e.key === 'Escape' && !this.isPopout) {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
         return;
       }

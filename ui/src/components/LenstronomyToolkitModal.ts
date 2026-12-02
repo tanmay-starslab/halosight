@@ -5,6 +5,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { downloadTextFile } from '../lib/exportUtils';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
   | 'he0435_cross'
@@ -329,18 +330,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 const TAB_ORDER: readonly LenstronomyTabId[] = ['image', 'maps', 'cosmography', 'export'];
-
-function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function infernoColor(t: number): [number, number, number] {
   const v = Math.max(0, Math.min(1, t));
@@ -717,7 +706,7 @@ export class LenstronomyToolkitModal {
 
     this.el.querySelector('[data-action="download-py"]')?.addEventListener('click', () => {
       if (!this.data) return;
-      downloadTextFile('run_lenstronomy.py', this.data.run_lenstronomy_py);
+      downloadTextFile(this.data.run_lenstronomy_py, 'run_lenstronomy.py');
       this.opts.onNotify?.('Downloaded run_lenstronomy.py', this.data.preset_label);
     });
 
@@ -791,8 +780,10 @@ export class LenstronomyToolkitModal {
 
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openFlag) return;
-    if (e.key === 'Escape') {
+    if (!e.defaultPrevented && e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
       return;
     }

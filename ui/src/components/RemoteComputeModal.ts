@@ -5,6 +5,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { escapeHtml as escHtml } from '../utils/mathFormat';
 export type SchedulerKind = 'auto' | 'direct' | 'slurm' | 'pbs' | 'lsf';
 export type ConnectionStateKind = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -168,15 +169,6 @@ const SCHEDULER_LABELS: Record<SchedulerKind, string> = {
   lsf: 'LSF',
 };
 
-function escHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
 function clampInt(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
   return Math.max(min, Math.min(max, Math.round(val)));
@@ -221,8 +213,10 @@ export class RemoteComputeModal {
   readonly el: HTMLElement;
   private openState = false;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.openState) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

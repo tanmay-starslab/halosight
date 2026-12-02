@@ -1720,8 +1720,7 @@ mod bounded_http_tests {
         let cb = cache::CircuitBreakerRegistry::new(1, Duration::from_millis(20));
         let url = format!("http://{addr}/releases/latest");
         let host = cache::extract_url_host(&url);
-        cb.record_failure(&host);
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        cb.record_failure_at(&host, Instant::now() - Duration::from_secs(1));
         assert_eq!(cb.state(&host), cache::CircuitState::HalfOpen);
 
         let state = AppState::new(tmp_dir.clone(), tmp_dir.join("cache"))
@@ -1765,16 +1764,19 @@ mod bounded_http_tests {
         let _ = collect_telemetry_async(&state).await;
 
         let state_for_route = state.clone();
+        let handler_done = Arc::new(tokio::sync::Notify::new());
+        let handler_done_for_route = Arc::clone(&handler_done);
         let app = Router::new().route(
             "/ws/telemetry-test",
             get(move |ws: WebSocketUpgrade| {
                 let st = state_for_route.clone();
+                let done = Arc::clone(&handler_done_for_route);
                 async move {
                     let guard =
                         TelemetryWsClientGuard::try_acquire_from(&TEST_TELEMETRY_CLIENTS).unwrap();
                     ws.max_message_size(TELEMETRY_WS_MAX_MESSAGE_BYTES)
                         .max_frame_size(TELEMETRY_WS_MAX_FRAME_BYTES)
-                        .on_upgrade(move |socket| {
+                        .on_upgrade(move |socket| async move {
                             handle_ws_telemetry_with_timeouts(
                                 socket,
                                 st,
@@ -1784,6 +1786,8 @@ mod bounded_http_tests {
                                 Duration::from_millis(300),
                                 Duration::from_millis(500),
                             )
+                            .await;
+                            done.notify_one();
                         })
                 }
             }),
@@ -1827,7 +1831,9 @@ mod bounded_http_tests {
             "expected server Ping heartbeat payload 'cgs-tel-hb'"
         );
 
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(2), handler_done.notified())
+            .await
+            .expect("telemetry WS handler must complete and drop guard");
         assert_eq!(
             TEST_TELEMETRY_CLIENTS.load(Ordering::Acquire),
             0,
@@ -1851,11 +1857,16 @@ mod bounded_http_tests {
         let f1 = tmp_dir.join("old.bin");
         let f2 = tmp_dir.join("mid.bin");
         let f3 = tmp_dir.join("new.bin");
-        std::fs::write(&f1, vec![0u8; 4096]).unwrap();
-        std::thread::sleep(Duration::from_millis(15));
-        std::fs::write(&f2, vec![0u8; 4096]).unwrap();
-        std::thread::sleep(Duration::from_millis(15));
-        std::fs::write(&f3, vec![0u8; 4096]).unwrap();
+        let now = std::time::SystemTime::now();
+        for (path, age_secs) in [(&f1, 300u64), (&f2, 200u64), (&f3, 100u64)] {
+            std::fs::write(path, vec![0u8; 4096]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_secs))
+                .unwrap();
+        }
 
         let (evicted, freed, remaining) = enforce_cache_quota_safely(&tmp_dir, 5000);
         assert_eq!(evicted, 2, "must evict 2 oldest 4 KiB files to fit under 5000 B");

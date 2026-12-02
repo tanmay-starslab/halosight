@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { escapeHtml } from '../utils/mathFormat';
 const BIBTEX_ALL = `@article{Nelson2019TNG,
   author  = {{Nelson}, D. and {Springel}, V. and {Pillepich}, A. and {Rodriguez-Gomez}, V. and {Torrey}, P. and {Genel}, S. and {Vogelsberger}, M. and {Pakmor}, R. and {Marinacci}, F. and {Weinberger}, R. and {Kelley}, L. and {Lovell}, M. and {Diemer}, B. and {Hernquist}, L.},
   title   = "{The IllustrisTNG simulations: public data release}",
@@ -122,14 +123,6 @@ const HELP_TABS: HelpTabDef[] = [
   { id: 'shortcuts', label: 'Shortcuts & Links' },
   { id: 'credits', label: 'Data Credits' },
 ];
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 async function copyTextReliable(text: string): Promise<boolean> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -893,9 +886,10 @@ export class HelpModal {
             <thead><tr><th>Key</th><th>Action</th></tr></thead>
             <tbody>
               <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search objects, fields, lines)</td></tr>
-              <tr><td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
-              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
-              <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
+              <tr><td><kbd>\</kbd> / <kbd>⌘B</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
+              <tr><td><kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
+              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>0</kbd></td><td>3D Camera Presets: Face-on / Edge-on / Isometric / Reset</td></tr>
+              <tr><td><kbd>[</kbd> / <kbd>]</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
               <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
               <tr><td><kbd>L</kbd></td><td>Copy shareable deep-link URL for active scale, object, layout, and theme</td></tr>
               <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>

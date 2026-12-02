@@ -786,7 +786,10 @@ export class AthenaToolkitModal {
     });
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (this.openState && !this.popoutMode && e.key === 'Escape') {
+      if (!e.defaultPrevented && this.openState && !this.popoutMode && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         this.close();
       }
     };

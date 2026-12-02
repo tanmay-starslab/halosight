@@ -1,10 +1,12 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { downloadTextFile } from '../lib/exportUtils';
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
 export type ShocksPresetId = 'active' | 'demo_icm_merger' | 'demo_cgm_outflow';
 export type RpsPresetId = 'active' | 'demo_jellyfish';
@@ -147,8 +149,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_MAGMA: readonly RgbStop[] = [
   [8, 6, 20],
   [54, 20, 108],
@@ -180,28 +180,6 @@ const CMAP_DIVERGING: readonly RgbStop[] = [
   [142, 24, 18],
 ];
 
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function fmtSci(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return 'N/A';
   if (val === 0) return '0';
@@ -210,18 +188,6 @@ function fmtSci(val: number, digits = 2): string {
   if (abs >= 100) return val.toFixed(1);
   if (abs >= 10) return val.toFixed(2);
   return val.toFixed(digits);
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 let stylesInjected = false;
@@ -2259,7 +2225,7 @@ export class ShocksCavitiesModal {
       filename = 'halosight_xray_cavities.csv';
     }
     if (!csv) return;
-    downloadTextFile(filename, csv, 'text/csv;charset=utf-8');
+    downloadTextFile(csv, filename, 'text/csv;charset=utf-8');
     uisfx.play('select');
     this.opts.onNotify?.('Exported CSV', filename);
   }
@@ -2283,7 +2249,7 @@ export class ShocksCavitiesModal {
       uisfx.play('select');
       this.opts.onNotify?.('Copied LaTeX table', label);
     } catch {
-      downloadTextFile('halosight_apj_table.tex', latex, 'application/x-tex;charset=utf-8');
+      downloadTextFile(latex, 'halosight_apj_table.tex', 'application/x-tex;charset=utf-8');
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded LaTeX table', label);
     }

@@ -113,6 +113,27 @@ export function prepareHiDpiCanvas(
 }
 
 /**
+ * Convenience wrapper around `prepareHiDpiCanvas` for modal/panel canvases that
+ * expect non-zero fallback dimensions when laid out inside newly opened modals.
+ */
+export function setupHiDpiCanvas(
+  canvas: HTMLCanvasElement,
+  fallbackW = 520,
+  fallbackH = 340,
+  minW = 240,
+  minH = 180,
+): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+  const setup = prepareHiDpiCanvas(canvas, {
+    minW,
+    minH,
+    fallbackW,
+    fallbackH,
+  });
+  if (!setup) return null;
+  return { ctx: setup.ctx, w: setup.w, h: setup.h };
+}
+
+/**
  * Guard for offscreen Canvas2D createImageData(w, h) dimensions.
  * Returns true iff w and h are finite positive numbers with floor >= 1.
  */

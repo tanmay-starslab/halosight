@@ -390,8 +390,10 @@ export class EmceeDynestyToolkitModal {
     if (!this.keydownHandler) {
       this.keydownHandler = (e: KeyboardEvent) => {
         if (!this.isOpen || !this.dialog) return;
-        if (e.key === 'Escape') {
+        if (!e.defaultPrevented && e.key === 'Escape') {
           e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
           this.close();
           return;
         }

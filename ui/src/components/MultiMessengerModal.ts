@@ -1,7 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
@@ -12,6 +12,7 @@ import {
   type Map2DDescriptor,
 } from './Observatory2DInspector';
 
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
 export type ProjectionMapId =
   | 'xray_soft'
   | 'xray_hard'
@@ -153,8 +154,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_MAGMA: readonly RgbStop[] = [
   [5, 4, 15],
   [44, 17, 95],
@@ -191,28 +190,6 @@ const CMAP_DIVERGING: readonly RgbStop[] = [
   [218, 92, 52],
   [146, 28, 18],
 ];
-
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function formatSci(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return 'N/A';
@@ -284,10 +261,11 @@ export class MultiMessengerModal {
 
   private ro: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.openState) {
+    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
       if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation();
       this.close();
     }
   };

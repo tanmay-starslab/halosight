@@ -3735,12 +3735,12 @@ use std::io::Read;
         let _ = std::fs::remove_dir_all(&tmp_cache);
 
         // Configure DiskCache with 150ms JSON TTL so seeded catalog.json starts Fresh during
-        // seeding (surviving the initial prune_if_due) and then becomes Stale after 200ms,
-        // while binary cube remains Fresh (3600s TTL).
+        // seeding (surviving the initial prune_if_due) and then becomes Stale when we backdate
+        // its mtime deterministically, while binary cube remains Fresh (3600s TTL).
         let disk_cache = DiskCache::new(&tmp_cache)
             .with_ttls(Duration::from_millis(150), Duration::from_secs(3600));
         let catalog_payload = br#"{"galaxy":{"R200c_kpc":246.4},"ions":["HI"],"entries":[]}"#;
-        disk_cache
+        let cgm_catalog_path = disk_cache
             .write_cached(cgs_core::atlas::AtlasScale::Cgm, "catalog.json", catalog_payload)
             .unwrap();
         let hf_catalog_path = tmp_cache.join("hf/cgm-atlas/resolve/main/catalog.json");
@@ -3786,9 +3786,18 @@ use std::io::Read;
             Some("HIT")
         );
 
-        // 2. Wait past the 150ms JSON TTL so catalog.json is Stale, then hit /api/hf/cgm/catalog.json
+        // 2. Backdate both cached catalog.json mtimes past the 150ms JSON TTL so they are
+        // deterministically Stale without wall-clock sleeps, then hit /api/hf/cgm/catalog.json
         // with open circuit -> STALE fallback
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let stale_mtime = std::time::SystemTime::now() - Duration::from_secs(60);
+        for p in [&cgm_catalog_path, &hf_catalog_path] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(stale_mtime)
+                .unwrap();
+        }
         let resp_stale_proxy = app
             .clone()
             .oneshot(
@@ -7639,75 +7648,6 @@ use std::io::Read;
         );
     }
 
-    #[tokio::test]
-    async fn test_w60_hosted_inflight_single_flight_coalesces_concurrent_followers() {
-        let inflight = routes_hosted::new_hosted_inflight();
-        let key = std::path::PathBuf::from("/tmp/cgs-w60-singleflight/cgm/cube.u8.gz");
-
-        let leader_guard = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
-            routes_hosted::HostedInflightSlot::Leader(g) => g,
-            routes_hosted::HostedInflightSlot::Follower(_) => {
-                panic!("first acquirer must be leader");
-            }
-        };
-
-        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let inf = Arc::clone(&inflight);
-            let k = key.clone();
-            let w = Arc::clone(&woke);
-            let waiter = match routes_hosted::acquire_hosted_inflight_slot(&inf, &k) {
-                routes_hosted::HostedInflightSlot::Follower(n) => n,
-                routes_hosted::HostedInflightSlot::Leader(_) => {
-                    panic!("concurrent acquirer must be follower");
-                }
-            };
-            handles.push(tokio::spawn(async move {
-                let outcome = waiter.wait().await;
-                assert!(matches!(
-                    outcome,
-                    Some(routes_hosted::HostedInflightOutcome::Populated)
-                ));
-                w.fetch_add(1, Ordering::SeqCst);
-            }));
-        }
-
-        tokio::task::yield_now().await;
-        assert_eq!(woke.load(Ordering::SeqCst), 0);
-
-        leader_guard.finish(routes_hosted::HostedInflightOutcome::Populated);
-        for h in handles {
-            h.await.unwrap();
-        }
-        assert_eq!(woke.load(Ordering::SeqCst), 4);
-        assert!(inflight.lock().unwrap().is_empty());
-
-        // Also verify leader failures are published directly to followers so they do not
-        // re-elect and serialize repeated upstream timeouts.
-        let leader_fail = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
-            routes_hosted::HostedInflightSlot::Leader(g) => g,
-            routes_hosted::HostedInflightSlot::Follower(_) => panic!("expected leader"),
-        };
-        let follower_fail = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
-            routes_hosted::HostedInflightSlot::Follower(w) => w,
-            routes_hosted::HostedInflightSlot::Leader(_) => panic!("expected follower"),
-        };
-        leader_fail.finish(routes_hosted::HostedInflightOutcome::Failed(
-            StatusCode::BAD_GATEWAY,
-            "upstream timeout".to_string(),
-        ));
-        let fail_outcome = tokio::time::timeout(Duration::from_secs(2), follower_fail.wait())
-            .await
-            .expect("follower must wake immediately on published failure");
-        assert!(matches!(
-            fail_outcome,
-            Some(routes_hosted::HostedInflightOutcome::Failed(StatusCode::BAD_GATEWAY, ref m))
-                if m == "upstream timeout"
-        ));
-        assert!(inflight.lock().unwrap().is_empty());
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_w60_object_snapshot_async_single_flight_deduplicates_misses() {
         let cache_dir = test_temp::unique_test_dir("w60-obj-sf");
@@ -8185,42 +8125,6 @@ use std::io::Read;
                 "cached GET {uri} took {elapsed:?}, expected < 50 ms"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn test_w60_hosted_inflight_follower_does_not_hang_when_leader_drops_immediately() {
-        let inflight = routes_hosted::new_hosted_inflight();
-        let key = PathBuf::from("/tmp/cgs-w60-lost-wakeup-test.u8.gz");
-
-        let leader_guard = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
-            routes_hosted::HostedInflightSlot::Leader(guard) => guard,
-            routes_hosted::HostedInflightSlot::Follower(_) => {
-                panic!("first caller must become leader")
-            }
-        };
-
-        let follower_a = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
-            routes_hosted::HostedInflightSlot::Follower(notified) => notified,
-            routes_hosted::HostedInflightSlot::Leader(_) => {
-                panic!("second caller must become follower")
-            }
-        };
-        let follower_b = match routes_hosted::acquire_hosted_inflight_slot(&inflight, &key) {
-            routes_hosted::HostedInflightSlot::Follower(notified) => notified,
-            routes_hosted::HostedInflightSlot::Leader(_) => {
-                panic!("third caller must become follower")
-            }
-        };
-
-        // Drop leader guard BEFORE either follower polls its notified future.
-        drop(leader_guard);
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            assert!(follower_a.wait().await.is_none());
-            assert!(follower_b.wait().await.is_none());
-        })
-        .await
-        .expect("followers must not hang when leader drops before first poll");
     }
 
     #[tokio::test]

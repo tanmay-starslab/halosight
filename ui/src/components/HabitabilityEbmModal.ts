@@ -5,6 +5,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -477,18 +478,6 @@ function climateTempColor(tempK: number): [number, number, number] {
     }
   }
   return last[1];
-}
-
-function triggerDownload(filename: string, content: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 interface PresetParams {
@@ -1189,7 +1178,7 @@ export class HabitabilityEbmModal {
           : format === 'latex'
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
-      triggerDownload(out.filename, out.content, mime);
+      triggerDownload(out.content, out.filename, mime);
       this.opts.onNotify?.('Exported habitability table', out.filename);
     } catch (err) {
       this.opts.onNotify?.('Export failed', String(err));

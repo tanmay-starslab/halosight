@@ -5,6 +5,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
+import { downloadTextFile } from '../lib/exportUtils';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
   | 'cygnus_x1'
@@ -244,41 +246,6 @@ function getPlotTheme(): PlotTheme {
     teal: '#2dd4bf',
     slate: '#94a3b8',
   };
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(240, Math.floor(rect.width || canvas.clientWidth || 520));
-  const h = Math.max(180, Math.floor(rect.height || canvas.clientHeight || 340));
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
-}
-
-function downloadTextFile(
-  filename: string,
-  content: string,
-  mime = 'text/plain;charset=utf-8',
-): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function fmtSci(v: number, digits = 2): string {
@@ -1021,7 +988,7 @@ export class XrayBinaryModal {
           : format === 'latex'
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
-      downloadTextFile(payload.filename, payload.content, mime);
+      downloadTextFile(payload.content, payload.filename, mime);
       uisfx.play('select');
       this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, payload.filename);
     } catch (err) {

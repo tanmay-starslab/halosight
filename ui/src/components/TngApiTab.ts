@@ -25,7 +25,7 @@ import {
   type TngSimulationInfo,
   type TngSubhaloMeta,
 } from '../api/client';
-import { formatInlineLatexHtml, formatMathHtml } from '../utils/mathFormat';
+import { formatInlineLatexHtml, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import {
@@ -327,15 +327,6 @@ function formatSubfindLabelHtml(raw: string): string {
     return `<span class="cgs-math">${formatInlineLatexHtml(mapped)}</span>`;
   }
   return formatMathHtml(raw);
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 }
 
 function formatBytes(bytes: number): string {

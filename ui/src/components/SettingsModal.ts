@@ -61,6 +61,7 @@ import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { escapeHtml } from '../utils/mathFormat';
 export type SettingsCategoryId =
   | 'appearance'
   | 'rendering'
@@ -126,14 +127,6 @@ function normalizeTabId(tab: SettingsTabId): SettingsCategoryId {
   if (tab === 'tooltips' || tab === 'audio') return 'appearance';
   if (tab === 'diagnostics') return 'data_hpc';
   return tab;
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 function formatChatModeLabel(mode: string | undefined, enabled: boolean | undefined): string {

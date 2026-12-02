@@ -2,11 +2,13 @@ import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, measureMathText, escapeHtml } from '../utils/mathFormat';
 import { safeFixed, safeLog10Fixed, safeRoundLocale, safeScaledFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { downloadTextFile } from '../lib/exportUtils';
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
 export type LensingPresetId = 'cluster_macs_nfw' | 'galaxy_sie_lens' | 'active';
 export type LensingLayerId = 'lensed_arc' | 'kappa' | 'gamma' | 'mu';
@@ -169,8 +171,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [5, 4, 18],
   [44, 14, 92],
@@ -201,28 +201,6 @@ const CMAP_MU_SIGNED: readonly RgbStop[] = [
   [255, 236, 154],
 ];
 
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function downloadBlobFile(filename: string, blob: Blob): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -232,10 +210,6 @@ function downloadBlobFile(filename: string, blob: Blob): void {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  downloadBlobFile(filename, new Blob([content], { type: mime }));
 }
 
 let stylesInjected = false;
@@ -1044,11 +1018,7 @@ export class LensingPhaseSpaceModal {
         .querySelector('[data-export="lensing-csv"]')
         ?.addEventListener('click', () => {
           if (!this.lensingData) return;
-          downloadTextFile(
-            `halosight_lensing_${this.lensingData.preset}_deltasigma.csv`,
-            this.lensingData.csv,
-            'text/csv;charset=utf-8',
-          );
+          downloadTextFile(this.lensingData.csv, `halosight_lensing_${this.lensingData.preset}_deltasigma.csv`, 'text/csv;charset=utf-8');
           this.opts.onNotify?.('Exported Weak-Lensing CSV', 'DeltaSigma(R) radial profile');
         });
       this.subbarEl
@@ -1112,11 +1082,7 @@ export class LensingPhaseSpaceModal {
 
       this.subbarEl.querySelector('[data-export="ps-csv"]')?.addEventListener('click', () => {
         if (!this.phaseData) return;
-        downloadTextFile(
-          `halosight_phase_space_${this.phaseData.preset}_rhee17.csv`,
-          this.phaseData.csv,
-          'text/csv;charset=utf-8',
-        );
+        downloadTextFile(this.phaseData.csv, `halosight_phase_space_${this.phaseData.preset}_rhee17.csv`, 'text/csv;charset=utf-8');
         this.opts.onNotify?.('Exported Phase-Space CSV', 'Rhee+17 satellite table');
       });
       this.subbarEl.querySelector('[data-export="ps-latex"]')?.addEventListener('click', () => {

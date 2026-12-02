@@ -12,6 +12,11 @@
  *  - `prefers-reduced-motion` compliant tab swipe and drawer transitions
  */
 
+import {
+  renderControlGlassIcon,
+  type RenderGlassIconName,
+} from '../icons/renderGlassIcons';
+
 export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
 
 export type StudioColormapId =
@@ -182,13 +187,18 @@ export const STUDIO_COLORMAPS: readonly ColormapSwatchMeta[] = [
   },
 ];
 
-export const CAMERA_BOOKMARKS: ReadonlyArray<{ id: StudioCameraBookmark; label: string; tip: string }> = [
-  { id: 'face-on', label: 'Face-On', tip: 'Fly to disk angular momentum pole (inclination 0 deg)' },
-  { id: 'edge-on', label: 'Edge-On', tip: 'Fly to galactic midplane edge-on orientation (90 deg)' },
-  { id: 'iso', label: 'Isometric', tip: 'Fly to balanced 35 deg / 45 deg three-quarter view' },
-  { id: 'zoom-core', label: 'Core Zoom', tip: 'Close-up framing on central stellar disk and nucleus' },
-  { id: 'virial-r200c', label: 'Virial R200c', tip: 'Frame full R200c virial radius boundary' },
-  { id: 'wide-halo', label: 'CGM Wide', tip: 'Wide panoramic view across extended circumgalactic halo' },
+export const CAMERA_BOOKMARKS: ReadonlyArray<{
+  id: StudioCameraBookmark;
+  label: string;
+  tip: string;
+  icon: RenderGlassIconName;
+}> = [
+  { id: 'face-on', label: 'Face-On', tip: 'Fly to disk angular momentum pole (inclination 0 deg)', icon: 'cam-face-on' },
+  { id: 'edge-on', label: 'Edge-On', tip: 'Fly to galactic midplane edge-on orientation (90 deg)', icon: 'cam-edge-on' },
+  { id: 'iso', label: 'Isometric', tip: 'Fly to balanced 35 deg / 45 deg three-quarter view', icon: 'cam-isometric' },
+  { id: 'zoom-core', label: 'Core Zoom', tip: 'Close-up framing on central stellar disk and nucleus', icon: 'cam-core-zoom' },
+  { id: 'virial-r200c', label: 'Virial R200c', tip: 'Frame full R200c virial radius boundary', icon: 'cam-virial' },
+  { id: 'wide-halo', label: 'CGM Wide', tip: 'Wide panoramic view across extended circumgalactic halo', icon: 'cam-cgm-wide' },
 ];
 
 export const PRO_LOOK_PRESETS: readonly ProLookPreset[] = [
@@ -579,42 +589,42 @@ export function saveStarredPresets(
   }
 }
 
-const TAB_DEFS: ReadonlyArray<{ id: RenderStudioTabId; label: string; tip: string; icon: string }> = [
+const TAB_DEFS: ReadonlyArray<{ id: RenderStudioTabId; label: string; tip: string; iconName: RenderGlassIconName }> = [
   {
     id: 'volume',
     label: 'Volume',
     tip: 'Volume transfer opacity, gamma, density bounds, colormaps, and isosurface',
-    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 14 5.5 8 9 2 5.5 8 2Z"/><path d="M2 8.5 8 12 14 8.5"/><path d="M2 11.5 8 15 14 11.5"/></svg>',
+    iconName: 'ctrl-volume',
   },
   {
     id: 'stars',
     label: 'Stars',
     tip: 'Starlight point size, PSF sharpness, gas-star blend, and dust attenuation',
-    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.5 9.6 6.4 14.5 8 9.6 9.6 8 14.5 6.4 9.6 1.5 8 6.4 6.4 8 1.5Z"/></svg>',
+    iconName: 'ctrl-stars-dust',
   },
   {
     id: 'camera',
     label: 'Camera',
     tip: 'Auto-orbit speed, FOV, projection mode, camera bookmarks, and turntable',
-    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="4" width="9.5" height="8" rx="1.5"/><path d="M11.25 6.5 14.5 4.75v6.5L11.25 9.5"/></svg>',
+    iconName: 'ctrl-camera',
   },
   {
     id: 'postfx',
     label: 'Post-FX',
     tip: 'Exposure, contrast, saturation, tone-mapping, bloom, vignette, and backdrop',
-    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3"/></svg>',
+    iconName: 'ctrl-postfx',
   },
   {
     id: 'slice',
     label: 'Slice',
     tip: '3D slab clip planes and spatial overlays (virial sphere, triad, scale bar, vectors)',
-    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="1.5"/><path d="M2.5 8h11M8 2.5v11"/></svg>',
+    iconName: 'ctrl-slice-overlays',
   },
   {
     id: 'presets',
     label: 'Presets',
     tip: 'Pro visual presets and starred custom 3D look bookmarks',
-    icon: '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 9.7 5.7 13.6 6.2 10.8 8.9 11.5 12.8 8 10.9 4.5 12.8 5.2 8.9 2.4 6.2 6.3 5.7 8 2.2Z"/></svg>',
+    iconName: 'ctrl-presets',
   },
 ];
 
@@ -1198,6 +1208,10 @@ function ensureRenderStudioStyles(): void {
 }
 .cgs-rs-btn-sm {
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   height: 24px;
   padding: 0 8px;
   border-radius: 6px;
@@ -1526,7 +1540,7 @@ export class RenderStudioPanel {
       btn.setAttribute('aria-selected', 'false');
       btn.setAttribute('data-rs-tab', def.id);
       btn.setAttribute('data-tooltip', def.tip);
-      btn.innerHTML = `${def.icon}<span>${def.label}</span>`;
+      btn.innerHTML = `${renderControlGlassIcon(def.iconName, 16)}<span>${def.label}</span>`;
       btn.addEventListener('click', () => this.setActiveTab(def.id));
       btn.addEventListener('keydown', (ev) => {
         const curIdx = TAB_DEFS.findIndex((t) => t.id === def.id);
@@ -2025,7 +2039,7 @@ export class RenderStudioPanel {
     const resetCamBtn = document.createElement('button');
     resetCamBtn.type = 'button';
     resetCamBtn.className = 'cgs-rs-btn-sm';
-    resetCamBtn.textContent = 'Reset Camera';
+    resetCamBtn.innerHTML = `${renderControlGlassIcon('cam-reset', 13)}<span>Reset Camera</span>`;
     resetCamBtn.setAttribute('data-rs-cam-reset', '');
     resetCamBtn.setAttribute('data-tooltip', 'Restore default calibrated camera view');
     resetCamBtn.addEventListener('click', () => {
@@ -2042,7 +2056,7 @@ export class RenderStudioPanel {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'cgs-rs-chip-btn';
-      btn.textContent = bm.label;
+      btn.innerHTML = `${renderControlGlassIcon(bm.icon, 14)}<span>${bm.label}</span>`;
       btn.setAttribute('data-rs-cam-bookmark', bm.id);
       btn.setAttribute('data-tooltip', bm.tip);
       btn.setAttribute('aria-pressed', 'false');
