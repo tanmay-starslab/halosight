@@ -305,8 +305,7 @@ pub struct VoigtfitObservedLine {
 }
 
 /// Request payload for `POST /api/toolkits/voigtfit/run`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VoigtfitToolkitRequest {
     /// Optional preset identifier (`dla_z25`, `sub_dla_z18`, `cgm_civ_siiv`, `mgii_outflow`, `custom`).
     pub preset_id: String,
@@ -336,6 +335,84 @@ pub struct VoigtfitToolkitRequest {
     pub seed: u64,
     /// Optional observed data per transition; if empty, synthetic noisy data are generated from `components`.
     pub observed_lines: Vec<VoigtfitObservedLine>,
+}
+
+#[derive(Deserialize)]
+struct RawVoigtfitToolkitRequest {
+    preset_id: Option<String>,
+    z_sys: Option<f64>,
+    resolving_power: Option<f64>,
+    lsf_mode: Option<VoigtfitLsfMode>,
+    snr: Option<f64>,
+    v_half_kms: Option<f64>,
+    n_pixels: Option<usize>,
+    line_tags: Option<Vec<String>>,
+    components: Option<Vec<VoigtfitComponentInput>>,
+    run_lm_fit: Option<bool>,
+    fit_temperature: Option<bool>,
+    max_iter: Option<usize>,
+    seed: Option<u64>,
+    observed_lines: Option<Vec<VoigtfitObservedLine>>,
+}
+
+impl<'de> Deserialize<'de> for VoigtfitToolkitRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawVoigtfitToolkitRequest::deserialize(deserializer)?;
+        let mut req = match raw.preset_id.as_deref() {
+            Some(id @ ("dla_z25" | "sub_dla_z18" | "cgm_civ_siiv" | "mgii_outflow")) => {
+                preset_request(id)
+            }
+            Some(id) => {
+                let mut base = preset_request("dla_z25");
+                base.preset_id = id.to_string();
+                base
+            }
+            None => preset_request("dla_z25"),
+        };
+        if let Some(v) = raw.z_sys {
+            req.z_sys = v;
+        }
+        if let Some(v) = raw.resolving_power {
+            req.resolving_power = v;
+        }
+        if let Some(v) = raw.lsf_mode {
+            req.lsf_mode = v;
+        }
+        if let Some(v) = raw.snr {
+            req.snr = v;
+        }
+        if let Some(v) = raw.v_half_kms {
+            req.v_half_kms = v;
+        }
+        if let Some(v) = raw.n_pixels {
+            req.n_pixels = v;
+        }
+        if let Some(v) = raw.line_tags {
+            req.line_tags = v;
+        }
+        if let Some(v) = raw.components {
+            req.components = v;
+        }
+        if let Some(v) = raw.run_lm_fit {
+            req.run_lm_fit = v;
+        }
+        if let Some(v) = raw.fit_temperature {
+            req.fit_temperature = v;
+        }
+        if let Some(v) = raw.max_iter {
+            req.max_iter = v;
+        }
+        if let Some(v) = raw.seed {
+            req.seed = v;
+        }
+        if let Some(v) = raw.observed_lines {
+            req.observed_lines = v;
+        }
+        Ok(req)
+    }
 }
 
 impl Default for VoigtfitToolkitRequest {
@@ -773,7 +850,20 @@ pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<Voi
         }
     }
 
+    let mut seen_obs_tags = BTreeSet::new();
     for obs in &req.observed_lines {
+        let obs_spec = find_line_spec(&obs.line_tag).ok_or_else(|| {
+            format!(
+                "observed_lines contains unsupported transition tag '{}'",
+                obs.line_tag
+            )
+        })?;
+        if !seen_obs_tags.insert(obs_spec.line_tag.clone()) {
+            return Err(format!(
+                "observed_lines contains duplicate transition '{}'",
+                obs_spec.line_tag
+            ));
+        }
         let n = obs.vel_kms.len();
         if !(10..=MAX_VOIGTFIT_PIXELS).contains(&n) {
             return Err(format!(
@@ -796,6 +886,40 @@ pub fn validate_voigtfit_request(req: &VoigtfitToolkitRequest) -> Result<Vec<Voi
                 return Err(format!(
                     "observed_lines['{}'] contains non-finite value or non-positive error at pixel {i}",
                     obs.line_tag
+                ));
+            }
+        }
+        // Validate strictly increasing, uniform velocity grid for index-space LSF convolution
+        let dv0 = obs.vel_kms[1] - obs.vel_kms[0];
+        if !dv0.is_finite() || dv0 <= 1.0e-6 {
+            return Err(format!(
+                "observed_lines['{}'] vel_kms must be strictly increasing with positive spacing",
+                obs.line_tag
+            ));
+        }
+        for i in 1..n {
+            let dv = obs.vel_kms[i] - obs.vel_kms[i - 1];
+            if !dv.is_finite() || dv <= 1.0e-6 {
+                return Err(format!(
+                    "observed_lines['{}'] vel_kms must be strictly increasing at pixel {i}",
+                    obs.line_tag
+                ));
+            }
+            if (dv - dv0).abs() > 0.05 * dv0 {
+                return Err(format!(
+                    "observed_lines['{}'] vel_kms must be uniformly sampled (within 5% of initial spacing) for LSF convolution",
+                    obs.line_tag
+                ));
+            }
+        }
+    }
+
+    if !req.observed_lines.is_empty() {
+        for spec in &specs {
+            if !seen_obs_tags.contains(&spec.line_tag) {
+                return Err(format!(
+                    "observed_lines must cover every requested transition in line_tags (missing '{}'); do not mix observed and synthetic lines",
+                    spec.line_tag
                 ));
             }
         }
@@ -1116,7 +1240,7 @@ fn run_lm_optimizer(
             initial_components.to_vec(),
             vec![0.0; n_params],
             kinds,
-            true,
+            false,
             0,
         );
     }
@@ -1614,9 +1738,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
             req.max_iter,
         )
     } else {
-        let (_, kinds, _, _) = pack_params(&req.components, &active_ions, effective_fit_t);
-        let n_p = kinds.len();
-        (req.components.clone(), vec![0.0; n_p], kinds, true, 0)
+        (req.components.clone(), Vec::new(), Vec::new(), false, 0)
     };
 
     // Map parameter errors back to component fields
@@ -1694,15 +1816,13 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
     for wl in &work_lines {
         let model_flux = evaluate_line_model(&wl.vel_kms, &wl.spec, &fitted_comps, &wl.kernel);
         let mut comp_fluxes = Vec::with_capacity(fitted_comps.len());
-        let mut peak_tau = 0.0_f64;
+        let mut tau_total = vec![0.0_f64; wl.vel_kms.len()];
         for comp in &fitted_comps {
             if let Some(&log_n) = comp.log_n_by_ion.get(&wl.spec.ion) {
                 let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, wl.spec.atomic_mass_amu);
                 let tau_c = component_tau_profile(&wl.vel_kms, &wl.spec, comp.v_kms, b_tot, log_n);
-                for &t in &tau_c {
-                    if t > peak_tau {
-                        peak_tau = t;
-                    }
+                for (tt, &t) in tau_total.iter_mut().zip(tau_c.iter()) {
+                    *tt += t;
                 }
                 let raw_c: Vec<f64> = tau_c.iter().map(|&t| (-t).exp()).collect();
                 comp_fluxes.push(convolve_flux(&raw_c, &wl.kernel));
@@ -1710,6 +1830,7 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
                 comp_fluxes.push(vec![1.0; wl.vel_kms.len()]);
             }
         }
+        let peak_tau = tau_total.iter().copied().fold(0.0_f64, f64::max);
 
         let mut residuals_sigma = Vec::with_capacity(wl.vel_kms.len());
         let mut line_chi2 = 0.0_f64;
@@ -1902,5 +2023,91 @@ mod tests {
         assert!(!raw.contains("/home/"));
         assert!(!raw.contains("/Users/"));
         assert!(!raw.contains("/usr/bin/"));
+    }
+
+    #[test]
+    fn json_preset_id_expands_preset_defaults_before_applying_overrides() {
+        let req: VoigtfitToolkitRequest =
+            serde_json::from_str(r#"{"preset_id":"cgm_civ_siiv","snr":50.0}"#).unwrap();
+        assert_eq!(req.preset_id, "cgm_civ_siiv");
+        assert!((req.z_sys - 0.2415).abs() < 1e-9);
+        assert_eq!(req.lsf_mode, VoigtfitLsfMode::CosG160mLp4);
+        assert!((req.snr - 50.0).abs() < 1e-9);
+        assert!(req.line_tags.iter().any(|t| t == "CIV_1548"));
+        assert_eq!(req.components.len(), 3);
+    }
+
+    #[test]
+    fn observed_lines_must_cover_all_line_tags_and_have_uniform_monotonic_grid() {
+        let vel: Vec<f64> = (0..20).map(|i| -100.0 + (i as f64) * 10.0).collect();
+        let flux = vec![1.0; 20];
+        let err = vec![0.05; 20];
+
+        // Partial observed_lines (missing other line_tags) must be rejected
+        let partial = VoigtfitToolkitRequest {
+            observed_lines: vec![VoigtfitObservedLine {
+                line_tag: "HI_1215".to_string(),
+                vel_kms: vel.clone(),
+                flux: flux.clone(),
+                err: err.clone(),
+            }],
+            ..Default::default()
+        };
+        assert!(run_voigtfit_toolkit(&partial).is_err());
+
+        // Non-monotonic grid must be rejected
+        let mut bad_mono = vel.clone();
+        bad_mono.swap(5, 6);
+        let non_mono = VoigtfitToolkitRequest {
+            line_tags: vec!["HI_1215".to_string()],
+            observed_lines: vec![VoigtfitObservedLine {
+                line_tag: "HI_1215".to_string(),
+                vel_kms: bad_mono,
+                flux: flux.clone(),
+                err: err.clone(),
+            }],
+            ..Default::default()
+        };
+        assert!(run_voigtfit_toolkit(&non_mono).is_err());
+
+        // Strongly non-uniform grid must be rejected
+        let mut bad_spacing = vel.clone();
+        bad_spacing[10] += 4.0;
+        let non_uniform = VoigtfitToolkitRequest {
+            line_tags: vec!["HI_1215".to_string()],
+            observed_lines: vec![VoigtfitObservedLine {
+                line_tag: "HI_1215".to_string(),
+                vel_kms: bad_spacing,
+                flux,
+                err,
+            }],
+            ..Default::default()
+        };
+        assert!(run_voigtfit_toolkit(&non_uniform).is_err());
+    }
+
+    #[test]
+    fn no_fit_and_zero_iter_report_unfitted_and_unconverged_diagnostics() {
+        let no_fit_req = VoigtfitToolkitRequest {
+            run_lm_fit: false,
+            ..Default::default()
+        };
+        let no_fit_res = run_voigtfit_toolkit(&no_fit_req).expect("no-fit run must succeed");
+        assert_eq!(no_fit_res.summary.n_free_params, 0);
+        assert_eq!(no_fit_res.summary.dof, no_fit_res.summary.n_pixels_total);
+        assert_eq!(no_fit_res.summary.iterations, 0);
+        assert!(!no_fit_res.summary.converged);
+        assert!((no_fit_res.summary.aic - no_fit_res.summary.chi2).abs() < 1e-12);
+        assert!((no_fit_res.summary.bic - no_fit_res.summary.chi2).abs() < 1e-12);
+
+        let zero_iter_req = VoigtfitToolkitRequest {
+            run_lm_fit: true,
+            max_iter: 0,
+            ..Default::default()
+        };
+        let zero_iter_res =
+            run_voigtfit_toolkit(&zero_iter_req).expect("max_iter=0 run must succeed");
+        assert_eq!(zero_iter_res.summary.iterations, 0);
+        assert!(!zero_iter_res.summary.converged);
     }
 }

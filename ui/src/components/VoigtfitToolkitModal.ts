@@ -1234,7 +1234,11 @@ export class VoigtfitToolkitModal {
     setText('#vf-kpi-dv90', fmtFinite(res.summary.delta_v90_kms, 1));
     setText(
       '#vf-kpi-iter',
-      res.summary.converged ? `${res.summary.iterations} iter` : `Max (${res.summary.iterations})`,
+      res.summary.iterations === 0 && !res.summary.converged
+        ? 'No fit (0 iter)'
+        : res.summary.converged
+          ? `${res.summary.iterations} iter`
+          : `Max (${res.summary.iterations})`,
     );
 
     const pills = this.q<HTMLDivElement>('#vf-line-pills');
