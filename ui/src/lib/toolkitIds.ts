@@ -48,6 +48,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'smart',
   'galapy',
   'thor',
+  'agama',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -167,6 +168,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'rascas-toolkit': 'rascas',
   'rascas-colt': 'rascas',
   colt: 'rascas',
+  'agama-toolkit': 'agama',
+  'agama-studio': 'agama',
+  'action-angle': 'agama',
   'smart-toolkit': 'smart',
   'smart-sed': 'smart',
   'ch-var-smart': 'smart',

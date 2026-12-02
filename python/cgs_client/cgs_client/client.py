@@ -82,6 +82,7 @@ def _json_dumps_strict(obj: Any) -> str:
     return json.dumps(obj, allow_nan=False)
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "agama",
     "arepo-sublink",
     "athena",
     "bagpipes",
@@ -1388,6 +1389,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("pianistpy", body)
+
+    def agama_status(self) -> dict[str, Any]:
+        """Query Dual-Engine Agama native & local Python `agama` bridge availability (`GET /api/toolkits/agama/status`)."""
+        return self.toolkit_status("agama")
+
+    def agama_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine Agama Staeckel-fudge action-angle & self-consistent galaxy solver (`POST /api/toolkits/agama/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("agama", body)
 
     def linetools_status(self) -> dict[str, Any]:
         """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""

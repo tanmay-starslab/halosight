@@ -1,5 +1,6 @@
 //! HaloSight — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod agama_toolkit_api;
 pub mod agn_smbh_api;
 pub mod ai_workspace;
 pub mod arepo_sublink_toolkit_api;
@@ -1616,6 +1617,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/pianistpy/run",
             post(pianistpy_toolkit_api::pianistpy_run_handler),
+        )
+        // External Astronomy Toolkits: Agama Action-Angle & Self-Consistent Galaxy Studio
+        .route(
+            "/api/toolkits/agama/status",
+            get(agama_toolkit_api::agama_status_handler),
+        )
+        .route(
+            "/api/toolkits/agama/run",
+            post(agama_toolkit_api::agama_run_handler),
         )
         // GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (Hopkins 2015, Wetzel+23)
         .route(

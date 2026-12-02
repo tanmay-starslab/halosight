@@ -49,6 +49,7 @@ export type LabHubActionKey =
   | 'onOpenGrizliToolkit'
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
+  | 'onOpenAgamaToolkit'
   | 'onOpenLinetoolsToolkit'
   | 'onOpenRascasToolkit'
   | 'onOpenSmartToolkit'
@@ -413,6 +414,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['pianistpy', 'anisotropy', 'osipkov-merritt', 'cuddeford', 'eddington', 'n-body', 'ic', 'virial', 'jeans', 'nfw', 'hernquist', 'dehnen', 'plummer'],
+  },
+  {
+    id: 'agama',
+    actionKey: 'onOpenAgamaToolkit',
+    title: 'Agama Action-Angle Galaxy Studio',
+    description: 'Staeckel-fudge actions (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J), self-consistent bulge+disk+halo models, and mock stars.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['agama', 'vasiliev', 'action', 'angle', 'staeckel', 'doublepowerlaw', 'quasiisothermal', 'self-consistent', 'rotation curve', 'velocity ellipsoid'],
   },
   {
     id: 'linetools',
