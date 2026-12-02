@@ -93,9 +93,9 @@ def test_load_photometry_fits_when_astropy_installed(tmp_path: Path) -> None:
     fits_path = tmp_path / "jwst_prism_x1d.fits"
     cols = astropy_fits.ColDefs(
         [
-            astropy_fits.Column(name="WAVELENGTH", format="D", array=np.array([1.1, 2.0, 3.2, 4.4])),
-            astropy_fits.Column(name="FLUX", format="D", array=np.array([0.14, 0.22, 0.35, 0.39])),
-            astropy_fits.Column(name="FLUX_ERROR", format="D", array=np.array([0.02, 0.02, 0.03, 0.03])),
+            astropy_fits.Column(name="WAVELENGTH", format="D", unit="um", array=np.array([1.1, 2.0, 3.2, 4.4])),
+            astropy_fits.Column(name="FLUX", format="D", unit="uJy", array=np.array([0.14, 0.22, 0.35, 0.39])),
+            astropy_fits.Column(name="FLUX_ERROR", format="D", unit="uJy", array=np.array([0.02, 0.02, 0.03, 0.03])),
         ]
     )
     hdu = astropy_fits.BinTableHDU.from_columns(cols, name="EXTRACT1D")
@@ -107,6 +107,86 @@ def test_load_photometry_fits_when_astropy_installed(tmp_path: Path) -> None:
     assert res["source_format"] == "fits"
     assert res["data_kind"] == "spectrum_1d"
     assert res["n_points"] == 4
+    assert res["points"][0]["flux_ujy"] == pytest.approx(0.14, rel=1e-4)
+
+    # Jy -> uJy conversion (1e-6 Jy = 1.0 uJy)
+    jy_path = tmp_path / "jwst_jy.fits"
+    jy_cols = astropy_fits.ColDefs(
+        [
+            astropy_fits.Column(name="WAVELENGTH", format="D", unit="um", array=np.array([1.5, 3.0])),
+            astropy_fits.Column(name="FLUX", format="D", unit="Jy", array=np.array([2.5e-6, 4.0e-6])),
+            astropy_fits.Column(name="FLUX_ERROR", format="D", unit="Jy", array=np.array([0.2e-6, 0.3e-6])),
+        ]
+    )
+    astropy_fits.HDUList([astropy_fits.PrimaryHDU(), astropy_fits.BinTableHDU.from_columns(jy_cols)]).writeto(jy_path)
+    rc_jy, out_jy, err_jy = _run_worker("load-photometry", {"path": str(jy_path)})
+    assert rc_jy == 0, err_jy
+    res_jy = json.loads(out_jy)
+    assert res_jy["points"][0]["flux_ujy"] == pytest.approx(2.5, rel=1e-4)
+    assert res_jy["points"][0]["err_ujy"] == pytest.approx(0.2, rel=1e-4)
+
+    # FLAM (erg / (s cm2 Angstrom)) -> uJy conversion at wavelength 2.0 um
+    flam_path = tmp_path / "jwst_flam.fits"
+    flam_cols = astropy_fits.ColDefs(
+        [
+            astropy_fits.Column(name="WAVELENGTH", format="D", unit="um", array=np.array([2.0, 3.0])),
+            astropy_fits.Column(
+                name="FLAM",
+                format="D",
+                unit="erg / (s cm2 Angstrom)",
+                array=np.array([7.49481145e-20, 3.33102731e-20]),
+            ),
+        ]
+    )
+    astropy_fits.HDUList([astropy_fits.PrimaryHDU(), astropy_fits.BinTableHDU.from_columns(flam_cols)]).writeto(flam_path)
+    rc_fl, out_fl, err_fl = _run_worker("load-photometry", {"path": str(flam_path)})
+    assert rc_fl == 0, err_fl
+    res_fl = json.loads(out_fl)
+    assert res_fl["points"][0]["flux_ujy"] == pytest.approx(1.0, rel=1e-3)
+    assert res_fl["points"][1]["flux_ujy"] == pytest.approx(1.0, rel=1e-3)
+
+    # Reject incompatible surface-brightness units (MJy/sr) and missing TUNIT on FLUX
+    mjysr_path = tmp_path / "jwst_mjysr.fits"
+    mjysr_cols = astropy_fits.ColDefs(
+        [
+            astropy_fits.Column(name="WAVELENGTH", format="D", unit="um", array=np.array([1.5, 3.0])),
+            astropy_fits.Column(name="FLUX", format="D", unit="MJy/sr", array=np.array([1.0, 2.0])),
+        ]
+    )
+    astropy_fits.HDUList([astropy_fits.PrimaryHDU(), astropy_fits.BinTableHDU.from_columns(mjysr_cols)]).writeto(mjysr_path)
+    rc_bad, _, err_bad = _run_worker("load-photometry", {"path": str(mjysr_path)})
+    assert rc_bad != 0
+    assert "Incompatible FITS flux unit" in err_bad
+
+    nounit_path = tmp_path / "jwst_nounit.fits"
+    nounit_cols = astropy_fits.ColDefs(
+        [
+            astropy_fits.Column(name="WAVELENGTH", format="D", unit="um", array=np.array([1.5, 3.0])),
+            astropy_fits.Column(name="FLUX", format="D", array=np.array([1.0, 2.0])),
+        ]
+    )
+    astropy_fits.HDUList([astropy_fits.PrimaryHDU(), astropy_fits.BinTableHDU.from_columns(nounit_cols)]).writeto(nounit_path)
+    rc_nu, _, err_nu = _run_worker("load-photometry", {"path": str(nounit_path)})
+    assert rc_nu != 0
+    assert "missing a TUNIT header" in err_nu
+
+
+def test_resample_weighted_posterior_preserves_dynesty_weights() -> None:
+    import importlib.util
+    import numpy as np
+
+    spec = importlib.util.spec_from_file_location("upstream_sed_worker", WORKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 90 low-weight prior points near 0.0 and 10 high-weight posterior points near 10.0
+    raw = np.vstack([np.zeros((90, 2)), np.full((10, 2), 10.0)])
+    logwt = np.concatenate([np.full(90, -50.0), np.full(10, 0.0)])
+    resampled = np.array(mod._resample_weighted_posterior(raw, logwt, 0.0, np.random.default_rng(7)))
+    assert resampled.shape == raw.shape
+    p50 = float(np.percentile(resampled[:, 0], 50))
+    assert p50 == pytest.approx(10.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("engine", ["msaexp", "grizli", "galapy", "dsps", "prospector", "bagpipes", "ppxf", "lenstronomy"])
@@ -125,7 +205,7 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
     assert rc == 0, err
     data = json.loads(out)
     assert data["engine"] == engine
-    assert data["engine_mode"] in ("upstream", "builtin_preview")
+    assert data["engine_mode"] == "builtin_preview"
     assert len(data["sed_curve"]) == 140
     assert len(data["posterior_summary"]) == 5
     for q in data["posterior_summary"]:

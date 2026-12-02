@@ -265,8 +265,37 @@ def _downsample_points(points: List[Dict[str, Any]], max_pts: int) -> List[Dict[
     return points[::stride][:max_pts]
 
 
+def _parse_fits_unit(unit_str: Optional[str], u_mod: Any) -> Any:
+    """Parse a FITS TUNIT string into an astropy Unit, normalizing common aliases."""
+    if unit_str is None:
+        return None
+    cleaned = str(unit_str).strip()
+    if not cleaned:
+        return None
+    aliases = {
+        "microjy": "uJy",
+        "microjansky": "uJy",
+        "microjanskys": "uJy",
+        "ujy": "uJy",
+        "mjy": "mJy",
+        "njy": "nJy",
+        "jy": "Jy",
+        "angstrom": "Angstrom",
+        "angstroms": "Angstrom",
+        "aa": "Angstrom",
+        "micron": "um",
+        "microns": "um",
+    }
+    normalized = aliases.get(cleaned.lower(), cleaned)
+    try:
+        return u_mod.Unit(normalized)
+    except Exception as exc:
+        raise ValueError(f"Unrecognized FITS column unit '{cleaned}': {exc}") from exc
+
+
 def _load_fits_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
     try:
+        from astropy import units as u  # type: ignore[import-not-found]
         from astropy.io import fits  # type: ignore[import-not-found]
     except Exception as exc:
         raise RuntimeError(f"Astropy is required to read FITS files: {exc}") from exc
@@ -308,27 +337,75 @@ def _load_fits_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
         if flux_col is None:
             raise ValueError("FITS table missing required flux column (flux_ujy / flux)")
 
+        columns = getattr(table_hdu, "columns", None)
+        wave_unit_raw = columns[wave_col].unit if (columns is not None and wave_col is not None) else None
+        flux_unit_raw = columns[flux_col].unit if columns is not None else None
+        err_unit_raw = columns[err_col].unit if (columns is not None and err_col is not None) else None
+
+        wave_unit = _parse_fits_unit(wave_unit_raw, u)
+        if wave_unit is not None and not wave_unit.is_equivalent(u.um):
+            raise ValueError(f"Unsupported FITS wavelength unit '{wave_unit_raw}'; expected length unit convertible to um")
+
+        flux_unit = _parse_fits_unit(flux_unit_raw, u)
+        if flux_unit is None:
+            if flux_col.lower() == "flux_ujy":
+                flux_unit = u.uJy
+            else:
+                raise ValueError(
+                    f"FITS flux column '{flux_col}' is missing a TUNIT header; "
+                    f"specify a flux density unit convertible to uJy (e.g., uJy, mJy, Jy, or erg / (s cm2 Angstrom)) "
+                    f"or name the column 'flux_ujy'"
+                )
+        if not flux_unit.is_equivalent(u.uJy, equivalencies=u.spectral_density(1.0 * u.um)):
+            raise ValueError(
+                f"Incompatible FITS flux unit '{flux_unit_raw}' for column '{flux_col}': "
+                f"cannot convert to microjanskys (uJy)"
+            )
+
+        err_unit = _parse_fits_unit(err_unit_raw, u) if err_col is not None else None
+        if err_unit is None:
+            err_unit = flux_unit
+        elif not err_unit.is_equivalent(u.uJy, equivalencies=u.spectral_density(1.0 * u.um)):
+            raise ValueError(
+                f"Incompatible FITS error unit '{err_unit_raw}' for column '{err_col}': "
+                f"cannot convert to microjanskys (uJy)"
+            )
+
         data_kind = "photometry" if band_col is not None else "spectrum_1d"
         wave_is_angstrom = wave_col is not None and "angstrom" in wave_col.lower()
 
         rows = table_hdu.data
         for idx in range(len(rows)):
             row = rows[idx]
-            flux = _parse_float(row[flux_col])
-            if flux is None:
+            raw_flux = _parse_float(row[flux_col])
+            if raw_flux is None:
                 continue
-            err = _parse_float(row[err_col]) if err_col is not None else None
-            if err is None or err <= 0.0:
-                err = max(abs(flux) * 0.1, 1e-4)
 
             label = str(row[band_col]).strip() if band_col is not None else f"ch_{idx + 1}"
             wave_um = _parse_float(row[wave_col]) if wave_col is not None else None
-            if wave_um is not None and (wave_is_angstrom or wave_um > 200.0):
-                wave_um = wave_um / 1e4
+            if wave_um is not None:
+                if wave_unit is not None:
+                    wave_um = float((wave_um * wave_unit).to_value(u.um))
+                elif wave_is_angstrom or wave_um > 200.0:
+                    wave_um = wave_um / 1e4
             if wave_um is None and band_col is not None:
                 wave_um = _resolve_filter_wavelength_um(label)
             if wave_um is None or wave_um <= 0.0:
                 continue
+
+            equiv = u.spectral_density(wave_um * u.um)
+            flux = float((raw_flux * flux_unit).to_value(u.uJy, equivalencies=equiv))
+            if not math.isfinite(flux):
+                continue
+
+            raw_err = _parse_float(row[err_col]) if err_col is not None else None
+            err: Optional[float] = None
+            if raw_err is not None and raw_err > 0.0:
+                err_conv = float((raw_err * err_unit).to_value(u.uJy, equivalencies=equiv))
+                if math.isfinite(err_conv) and err_conv > 0.0:
+                    err = err_conv
+            if err is None or err <= 0.0:
+                err = max(abs(flux) * 0.1, 1e-4)
 
             points.append(
                 {
@@ -884,6 +961,39 @@ def _generate_bibtex(engine: str, sampler: str) -> str:
     return "\n\n".join(blocks)
 
 
+def _resample_weighted_posterior(
+    samples_raw: Any,
+    logwt: Any,
+    logz_final: Optional[float],
+    rng: Any,
+) -> List[List[float]]:
+    """Convert nonuniform nested-sampling draws into equal-weight posterior draws via systematic resampling."""
+    arr = np.asarray(samples_raw, dtype=float)
+    n_pts = len(arr)
+    if n_pts == 0:
+        return []
+    lw = np.asarray(logwt, dtype=float)
+    if len(lw) != n_pts:
+        return arr.tolist()
+    if logz_final is not None and math.isfinite(float(logz_final)):
+        lw = lw - float(logz_final)
+    finite_mask = np.isfinite(lw)
+    if not np.any(finite_mask):
+        return arr.tolist()
+    max_lw = float(np.max(lw[finite_mask]))
+    weights = np.where(finite_mask, np.exp(np.clip(lw - max_lw, -700.0, 0.0)), 0.0)
+    w_sum = float(np.sum(weights))
+    if not (w_sum > 0.0 and math.isfinite(w_sum)):
+        return arr.tolist()
+    weights = weights / w_sum
+    cdf = np.cumsum(weights)
+    cdf[-1] = 1.0
+    u = (np.arange(n_pts, dtype=float) + float(rng.random())) / float(n_pts)
+    indices = np.searchsorted(cdf, u, side="right")
+    indices = np.clip(indices, 0, n_pts - 1)
+    return arr[indices].tolist()
+
+
 def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     if np is None:
         raise RuntimeError("NumPy is required for upstream SED fitting")
@@ -958,7 +1068,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     emcee_installed, emcee_version = probe_package(["emcee"])
     dynesty_installed, dynesty_version = probe_package(["dynesty"])
 
-    engine_mode = "upstream" if engine_installed else "builtin_preview"
+    # Forward SED evaluation always uses HaloSight's built-in physical SED/JWST model
+    # (optional upstream samplers emcee/dynesty are reported separately via sampler_used).
+    engine_mode = "builtin_preview"
     use_emcee = emcee_installed and sampler_req in ("auto", "emcee")
     use_dynesty = (not use_emcee) and dynesty_installed and sampler_req in ("auto", "dynesty")
 
@@ -1035,26 +1147,34 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     sampler_version: Optional[str] = None
     log_evidence: float
+    best_theta: List[float]
+    best_logp: float
     if use_dynesty:
         import dynesty  # type: ignore[import-not-found]
 
         def prior_transform(u: Sequence[float]) -> List[float]:
             return [lo + float(ui) * (hi - lo) for ui, (lo, hi) in zip(u, bounds)]
 
+        rng_dyn = np.random.default_rng(seed)
         dsampler = dynesty.NestedSampler(
             log_likelihood,
             prior_transform,
             ndim=len(bounds),
             nlive=min(100, max(40, n_walkers * 2)),
-            rstate=np.random.default_rng(seed),
+            rstate=rng_dyn,
         )
         dsampler.run_nested(maxiter=min(600, n_steps * 4), print_progress=False)
         dres = dsampler.results
-        samples = dres.samples.tolist()
-        logp_samples = dres.logl.tolist()
+        raw_samples = np.asarray(dres.samples, dtype=float)
+        raw_logl = np.asarray(dres.logl, dtype=float)
+        best_raw_idx = int(np.argmax(raw_logl))
+        best_theta = raw_samples[best_raw_idx].tolist()
+        best_logp = float(raw_logl[best_raw_idx])
+        logz_final = float(dres.logz[-1]) if len(dres.logz) > 0 else best_logp
+        samples = _resample_weighted_posterior(raw_samples, dres.logwt, logz_final, rng_dyn)
         sampler_used = "dynesty"
         sampler_version = dynesty_version
-        log_evidence = float(dres.logz[-1]) if len(dres.logz) > 0 else float(max(logp_samples))
+        log_evidence = logz_final
     else:
         samples, logp_samples, sampler_used = _run_affine_mcmc_numpy(
             log_prob_fn=log_prob,
@@ -1068,16 +1188,16 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         sampler_version = emcee_version if sampler_used == "emcee" else None
         # Laplace approximation to log-evidence from posterior covariance
         arr_tmp = np.array(samples, dtype=float)
+        best_idx = int(np.argmax(logp_samples))
+        best_theta = arr_tmp[best_idx].tolist()
+        best_logp = float(logp_samples[best_idx])
         cov = np.cov(arr_tmp, rowvar=False)
         sign, logdet = np.linalg.slogdet(cov + 1e-9 * np.eye(len(bounds)))
         prior_vol = sum(math.log(max(hi - lo, 1e-6)) for lo, hi in bounds)
-        max_ll = float(max(logp_samples))
-        log_evidence = max_ll + 0.5 * len(bounds) * math.log(2.0 * math.pi) + 0.5 * (logdet if sign > 0 else -10.0) - prior_vol
+        log_evidence = best_logp + 0.5 * len(bounds) * math.log(2.0 * math.pi) + 0.5 * (logdet if sign > 0 else -10.0) - prior_vol
 
     samples_arr = np.array(samples, dtype=float)
-    best_idx = int(np.argmax(logp_samples))
-    best_theta = samples_arr[best_idx].tolist()
-    best_chi2 = -2.0 * float(logp_samples[best_idx])
+    best_chi2 = -2.0 * best_logp
     dof = max(1, len(clean_pts) - len(param_order))
     reduced_chi2 = best_chi2 / dof
     bic = best_chi2 + len(param_order) * math.log(max(len(clean_pts), 2))
@@ -1158,9 +1278,11 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     corner_marginals = _build_corner_marginals(samples, param_order)
 
-    if engine_mode == "upstream":
+    if engine_installed:
         provenance_note = (
-            f"Executed with installed upstream {engine} ({engine_version}) and {sampler_used} posterior sampler."
+            f"Detected installed {engine} ({engine_version}); executed HaloSight built-in physical "
+            f"SED/JWST forward model with {sampler_used} posterior sampler and exported a "
+            f"reproducible {engine} Python script."
         )
     else:
         provenance_note = (
