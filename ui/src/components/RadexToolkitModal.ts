@@ -385,6 +385,18 @@ export class RadexToolkitModal {
       )
       .join('');
 
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-radex-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-radex-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .radex-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .radex-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .radex-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="modal-card radex-modal-card">
         <div class="radex-header">

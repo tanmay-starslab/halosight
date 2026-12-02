@@ -9,6 +9,7 @@ import {
 } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { UI_SANS } from '../utils/typography';
 
 export interface GalfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
@@ -682,7 +683,7 @@ export class GalfitToolkitModal {
               <option value="linear">linear</option>
             </select>
             <button type="button" class="gf-btn gf-btn-primary" data-gf-run>Fit 2D</button>
-            <button type="button" class="gf-btn" data-gf-popout title="Open full-window pop-out">Pop-out</button>
+            <button type="button" class="gf-btn" data-gf-popout data-tooltip="Open full-window pop-out">Pop-out</button>
             <button type="button" class="gf-btn" data-gf-close aria-label="Close">Close</button>
           </div>
         </div>
@@ -860,10 +861,10 @@ export class GalfitToolkitModal {
         if (status.galfit_available) parts.push('GALFIT');
         if (status.statmorph_available) parts.push('statmorph');
         pill.textContent = `Dual-Engine (${parts.join(' + ')})`;
-        pill.title = status.install_hint;
+        pill.dataset.tooltip = status.install_hint;
       } else {
         pill.textContent = 'Native Rust';
-        pill.title = status.install_hint;
+        pill.dataset.tooltip = status.install_hint;
       }
     } catch {
       // Offline / static preview or aborted: keep Native Rust default
@@ -1027,7 +1028,7 @@ export class GalfitToolkitModal {
     const offCtx = off.getContext('2d');
     if (!offCtx) return;
 
-    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'center';
 
     panels.forEach((panel, idx) => {
@@ -1156,7 +1157,7 @@ export class GalfitToolkitModal {
     ctx.setLineDash([]);
 
     // Region labels (no raw LaTeX)
-    ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+    ctx.font = `600 10px ${UI_SANS}`;
     ctx.fillStyle = '#f97316';
     ctx.textAlign = 'left';
     ctx.fillText('Mergers', ml + 8, mt + 14);
@@ -1173,7 +1174,7 @@ export class GalfitToolkitModal {
 
     // Axis ticks & labels
     ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
-    ctx.font = '10px system-ui, -apple-system, sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (const mTick of [-1.0, -1.5, -2.0, -2.5]) {
       ctx.fillText(mTick.toFixed(1), toX(mTick), mt + ph + 13);

@@ -332,6 +332,51 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         status: bool,
     },
+    /// Run the Dual-Engine DSPS / Diffstar differentiable SPS, SFH(t), photometry, and gradient toolkit.
+    Dsps {
+        /// Galaxy preset (`mw_starforming_z0`, `quenched_elliptical_z05`, `dusty_starburst_z2`, `highz_jwst_z6`).
+        #[arg(long, default_value = "mw_starforming_z0")]
+        preset: String,
+        /// Observation redshift z.
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Log10 halo mass at t_obs in M_sun.
+        #[arg(long)]
+        lgm_halo: Option<f64>,
+        /// Diffstar critical halo mass log10(M_crit / M_sun).
+        #[arg(long)]
+        lgm_crit: Option<f64>,
+        /// Peak main-sequence efficiency log10(eps_ms).
+        #[arg(long)]
+        lg_eps_ms: Option<f64>,
+        /// Quenching onset cosmic time t_quench in Gyr.
+        #[arg(long)]
+        t_quench: Option<f64>,
+        /// Smooth quenching transition width dt_quench in Gyr.
+        #[arg(long)]
+        dt_quench: Option<f64>,
+        /// Post-quenching SFR floor log10(q_drop).
+        #[arg(long)]
+        lg_q_drop: Option<f64>,
+        /// Metallicity log10(Z / Z_sun).
+        #[arg(long)]
+        lg_z_solar: Option<f64>,
+        /// Dust V-band attenuation A_V in mag.
+        #[arg(long)]
+        a_v: Option<f64>,
+        /// Dust attenuation law (`calzetti`, `charlot_fall`).
+        #[arg(long)]
+        dust_law: Option<String>,
+        /// Filter suite (`all`, `jwst`, `hst`, `sdss`, `lsst`).
+        #[arg(long)]
+        filter_suite: Option<String>,
+        /// Emit full machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Print local Python/JAX dsps bridge status instead of running the solver.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+    },
     /// Run the Dual-Engine Powderday/Firefly 3D dust-RT, multi-band mock imaging, and full-spectrum inversion toolkit.
     Powderday {
         /// Preset (`fire2_m12i_z0`, `tng50_starburst_z2`, `simba_smg_z3`, `fire2_dwarf_z6`).
@@ -573,6 +618,42 @@ enum Commands {
         python: bool,
         /// Emit machine-readable JSON output.
         #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
+    /// Run Dual-Engine RASCAS/COLT resonant-line MCRT & mock MUSE/KCWI CGM IFU cube synthesis.
+    Rascas {
+        /// Curated preset (muse_lya_outflow_z3, kcwi_lya_inflow_z23, muse_mgii_halo_z10, kcwi_civ_nebula_z26, muse_mxdf_static_z42).
+        #[arg(long, default_value = "muse_lya_outflow_z3")]
+        preset: String,
+        /// Resonant line override (lya, mgii, civ).
+        #[arg(long)]
+        line: Option<String>,
+        /// IFU instrument preset override (muse_wide, muse_deep, kcwi_medium, kcwi_small).
+        #[arg(long)]
+        instrument: Option<String>,
+        /// Systemic halo redshift z override (0.05..=10.0).
+        #[arg(long)]
+        redshift: Option<f64>,
+        /// Neutral hydrogen column density log10(N_HI / cm^-2) override (16..=22).
+        #[arg(long)]
+        log_nhi: Option<f64>,
+        /// Radial expansion (>0) or inflow (<0) velocity in km/s (-500..=500).
+        #[arg(long, allow_hyphen_values = true)]
+        v_exp: Option<f64>,
+        /// Dust absorption optical depth tau_dust override (0..=5).
+        #[arg(long)]
+        tau_dust: Option<f64>,
+        /// Print local RASCAS/COLT bridge status instead of running synthesis.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python RASCAS/COLT script.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "cfg"])]
+        python: bool,
+        /// Emit canonical RASCAS params_RASCAS.cfg namelist.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["json", "python"])]
+        cfg: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["python", "cfg"])]
         json: bool,
     },
     /// Run Dual-Engine SMART (ch-var/SMART) Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies.
@@ -2008,6 +2089,142 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Dsps {
+            preset,
+            redshift,
+            lgm_halo,
+            lgm_crit,
+            lg_eps_ms,
+            t_quench,
+            dt_quench,
+            lg_q_drop,
+            lg_z_solar,
+            a_v,
+            dust_law,
+            filter_suite,
+            json,
+            status,
+        } => {
+            use cgs_core::dsps_toolkit::{
+                curated_dsps_presets, detect_local_dsps_bridge, run_dsps_toolkit,
+                DspsToolkitRequest, DustLawKind, FilterSuiteKind,
+            };
+
+            if status {
+                let bridge = detect_local_dsps_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&bridge)?);
+                } else {
+                    println!(
+                        "dsps engine={} native={} dsps={} diffstar={} jax={}",
+                        bridge.native_engine,
+                        bridge.native_available,
+                        bridge.dsps_available,
+                        bridge.diffstar_available,
+                        bridge.jax_available
+                    );
+                }
+                return Ok(());
+            }
+
+            let mut req = curated_dsps_presets()
+                .into_iter()
+                .find(|p| p.id == preset)
+                .map(|p| p.request)
+                .unwrap_or_else(|| DspsToolkitRequest {
+                    preset_id: preset.clone(),
+                    ..DspsToolkitRequest::default()
+                });
+
+            if let Some(v) = redshift {
+                req.redshift = v;
+            }
+            if let Some(v) = lgm_halo {
+                req.lgm_halo = v;
+            }
+            if let Some(v) = lgm_crit {
+                req.lgm_crit = v;
+            }
+            if let Some(v) = lg_eps_ms {
+                req.lg_eps_ms = v;
+            }
+            if let Some(v) = t_quench {
+                req.t_quench_gyr = v;
+            }
+            if let Some(v) = dt_quench {
+                req.dt_quench_gyr = v;
+            }
+            if let Some(v) = lg_q_drop {
+                req.lg_q_drop = v;
+            }
+            if let Some(v) = lg_z_solar {
+                req.lg_z_solar = v;
+            }
+            if let Some(v) = a_v {
+                req.a_v = v;
+            }
+            if let Some(ref s) = dust_law {
+                req.dust_law = match s.as_str() {
+                    "calzetti" => DustLawKind::Calzetti,
+                    "charlot_fall" => DustLawKind::CharlotFall,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --dust-law '{other}' (use calzetti, charlot_fall)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(ref s) = filter_suite {
+                req.filter_suite = match s.as_str() {
+                    "all" => FilterSuiteKind::All,
+                    "jwst" => FilterSuiteKind::Jwst,
+                    "hst" => FilterSuiteKind::Hst,
+                    "sdss" => FilterSuiteKind::Sdss,
+                    "lsst" => FilterSuiteKind::Lsst,
+                    other => {
+                        return Err(format!(
+                            "Unsupported --filter-suite '{other}' (use all, jwst, hst, sdss, lsst)"
+                        )
+                        .into())
+                    }
+                };
+            }
+
+            let res =
+                run_dsps_toolkit(&req).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "DSPS/Diffstar preset={} z={:.2} log10(M*)={:.2} SFR={:.2} M_sun/yr Dn4000={:.2} U-V={:.2} V-J={:.2} quenched={}",
+                    res.preset_id,
+                    res.redshift,
+                    res.summary.log10_mstar_surviving,
+                    res.summary.sfr_now_msun_yr,
+                    res.summary.dn4000,
+                    res.summary.u_minus_v_rest,
+                    res.summary.v_minus_j_rest,
+                    res.summary.is_quenched,
+                );
+                println!(
+                    "{:<12} {:>8} {:>9} {:>9} {:>10} {:>10} {:>10}",
+                    "Filter", "lam_eff", "M_AB", "m_AB", "dm/dlgMc", "dm/dtq", "dm/dAv"
+                );
+                for ph in &res.photometry {
+                    println!(
+                        "{:<12} {:>8.0} {:>9.2} {:>9.2} {:>10.3} {:>10.3} {:>10.3}",
+                        ph.filter_id,
+                        ph.wave_eff_a,
+                        ph.rest_ab_mag,
+                        ph.obs_ab_mag,
+                        ph.dm_obs_dlgm_crit,
+                        ph.dm_obs_dt_quench,
+                        ph.dm_obs_da_v
+                    );
+                }
+            }
+        }
         Commands::Powderday {
             preset,
             suite,
@@ -2628,6 +2845,125 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             a.flag
                         );
                     }
+                }
+            }
+        }
+        Commands::Rascas {
+            preset,
+            line,
+            instrument,
+            redshift,
+            log_nhi,
+            v_exp,
+            tau_dust,
+            status,
+            python,
+            cfg,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::rascas_toolkit::detect_local_rascas_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | RASCAS bin: {} | COLT bin: {} | Python bridge: {}",
+                        st.toolkit_id,
+                        st.native_available,
+                        st.native_engine,
+                        st.rascas_binary_available,
+                        st.colt_binary_available,
+                        st.python_bridge_available
+                    );
+                    println!("Note: {}", st.probe_note);
+                }
+            } else {
+                let mut req = cgs_core::rascas_toolkit::rascas_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request)
+                    .unwrap_or_else(|| cgs_core::rascas_toolkit::RascasToolkitRequest {
+                        preset_id: preset.clone(),
+                        ..Default::default()
+                    });
+                if let Some(l) = line {
+                    req.line = match l.trim().to_ascii_lowercase().as_str() {
+                        "lya" | "ly-alpha" | "hi" => cgs_core::rascas_toolkit::ResonantLine::Lya,
+                        "mgii" | "mg2" => cgs_core::rascas_toolkit::ResonantLine::Mgii,
+                        "civ" | "c4" => cgs_core::rascas_toolkit::ResonantLine::Civ,
+                        other => {
+                            return Err(std::io::Error::other(format!(
+                                "Unsupported --line '{other}' (expected lya, mgii, or civ)"
+                            ))
+                            .into())
+                        }
+                    };
+                }
+                if let Some(inst) = instrument {
+                    req.instrument = match inst.trim().to_ascii_lowercase().as_str() {
+                        "muse_wide" | "muse" => cgs_core::rascas_toolkit::IfuInstrument::MuseWide,
+                        "muse_deep" | "mxdf" => cgs_core::rascas_toolkit::IfuInstrument::MuseDeep,
+                        "kcwi_medium" | "kcwi" => {
+                            cgs_core::rascas_toolkit::IfuInstrument::KcwiMedium
+                        }
+                        "kcwi_small" => cgs_core::rascas_toolkit::IfuInstrument::KcwiSmall,
+                        other => {
+                            return Err(std::io::Error::other(format!(
+                                "Unsupported --instrument '{other}' (expected muse_wide, muse_deep, kcwi_medium, or kcwi_small)"
+                            ))
+                            .into())
+                        }
+                    };
+                }
+                if let Some(z) = redshift {
+                    req.redshift = z;
+                }
+                if let Some(nhi) = log_nhi {
+                    req.log_nhi_cm2 = nhi;
+                }
+                if let Some(ve) = v_exp {
+                    req.v_exp_kms = ve;
+                }
+                if let Some(td) = tau_dust {
+                    req.tau_dust = td;
+                }
+
+                let res = cgs_core::rascas_toolkit::run_rascas_toolkit(&req)
+                    .map_err(std::io::Error::other)?;
+
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    print!("{}", res.run_rascas_colt_py);
+                } else if cfg {
+                    print!("{}", res.rascas_params_cfg);
+                } else {
+                    println!(
+                        "RASCAS/COLT Mock IFU: {} | {} | z = {:.3} (lambda_obs = {:.1} A) | Cube {}x{}x{}",
+                        res.line_label,
+                        res.instrument_label,
+                        res.redshift,
+                        res.cube_summary.lambda_obs_a,
+                        res.cube_summary.nx,
+                        res.cube_summary.ny,
+                        res.cube_summary.nv
+                    );
+                    println!(
+                        "f_esc = {:.4} | B/R = {:.3} | A_f = {:+.3} | dv_peak = {:.1} km/s | FWHM = {:.1} km/s | Regime: {}",
+                        res.diagnostics.f_esc,
+                        res.diagnostics.blue_red_flux_ratio,
+                        res.diagnostics.red_asymmetry_af,
+                        res.diagnostics.peak_separation_kms,
+                        res.diagnostics.fwhm_kms,
+                        res.diagnostics.kinematic_regime
+                    );
+                    println!(
+                        "Peak SB = {:.3} x 1e-18 erg/s/cm^2/arcsec^2 | Total Flux = {:.3} x 1e-18 erg/s/cm^2 | R_50 = {:.2} kpc ({:.2}\")",
+                        res.diagnostics.peak_sb_1e18,
+                        res.diagnostics.total_observed_flux_1e18,
+                        res.diagnostics.half_light_radius_kpc,
+                        res.diagnostics.half_light_radius_arcsec
+                    );
                 }
             }
         }
@@ -3540,6 +3876,49 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("Expected Halox subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_dsps_cli_subcommand_parses() {
+        let cli = Cli::try_parse_from([
+            "cgs",
+            "dsps",
+            "--preset",
+            "quenched_elliptical_z05",
+            "--lgm-crit",
+            "11.9",
+            "--t-quench",
+            "4.2",
+            "--a-v",
+            "0.2",
+            "--dust-law",
+            "charlot_fall",
+            "--filter-suite",
+            "jwst",
+            "--json",
+        ])
+        .expect("cgs dsps should parse cleanly");
+        match cli.command {
+            Commands::Dsps {
+                preset,
+                lgm_crit,
+                t_quench,
+                a_v,
+                dust_law,
+                filter_suite,
+                json,
+                ..
+            } => {
+                assert_eq!(preset, "quenched_elliptical_z05");
+                assert_eq!(lgm_crit, Some(11.9));
+                assert_eq!(t_quench, Some(4.2));
+                assert_eq!(a_v, Some(0.2));
+                assert_eq!(dust_law.as_deref(), Some("charlot_fall"));
+                assert_eq!(filter_suite.as_deref(), Some("jwst"));
+                assert!(json);
+            }
+            _ => panic!("Expected Dsps subcommand"),
         }
     }
 

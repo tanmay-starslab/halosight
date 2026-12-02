@@ -41,6 +41,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenHaloxToolkit'
+  | 'onOpenDspsToolkit'
   | 'onOpenPowderdayToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalapyToolkit'
@@ -52,6 +53,7 @@ export type LabHubActionKey =
   | 'onOpenPianistpyToolkit'
   | 'onOpenAgamaToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenRascasToolkit'
   | 'onOpenSmartToolkit'
   | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
@@ -389,6 +391,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['halox', 'jax', 'autodiff', 'hmf', 'tinker08', 'tinker10', 'bias', 'concentration', 'diemer19', 'dutton14', 'sigma8', 'omega_m', 'sensitivity'],
   },
   {
+    id: 'dsps',
+    actionKey: 'onOpenDspsToolkit',
+    title: 'DSPS / Diffstar Differentiable SPS',
+    description: 'Differentiable Diffstar SFH(t), SSP convolution across Z(t), Calzetti/Charlot-Fall dust, JWST/HST/SDSS/LSST AB photometry, and analytic gradients.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['dsps', 'diffstar', 'sps', 'sed', 'sfh', 'jax', 'autodiff', 'calzetti', 'charlot-fall', 'dust', 'jwst', 'hst', 'sdss', 'lsst', 'photometry', 'quenching'],
+  },
+  {
     id: 'powderday',
     actionKey: 'onOpenPowderdayToolkit',
     title: 'Powderday / Firefly Dust-RT Studio',
@@ -441,6 +452,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'rascas',
+    actionKey: 'onOpenRascasToolkit',
+    title: 'RASCAS / COLT Resonant-Line IFU',
+    description: 'Cosmological resonant-line MCRT (Lyα, Mg II, C IV) for CGM emission halos, mock MUSE/KCWI IFU cubes, moment maps, and f_esc.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['rascas', 'colt', 'mcrt', 'lya', 'lyman-alpha', 'mgii', 'civ', 'muse', 'kcwi', 'ifu', 'escape fraction', 'cgm halo'],
   },
   {
     id: 'smart',
