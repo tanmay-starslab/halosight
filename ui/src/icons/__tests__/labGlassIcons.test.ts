@@ -44,6 +44,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'pyigm',
   'pianistpy',
   'linetools',
+  'thor',
 ]);
 
 const NON_TOOLKIT_SCIENCE_LABS = LABS_HUB_CATALOG.filter(

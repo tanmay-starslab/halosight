@@ -114,6 +114,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "rockstar",
     "skirt",
     "swift",
+    "thor",
     "trident-yt",
     "voigtfit",
     "vpfit",
@@ -1367,3 +1368,17 @@ class CgsClient:
         if run_lm_fit is not None:
             body["run_lm_fit"] = run_lm_fit
         return self.toolkit_run("voigtfit", body)
+
+    def thor_status(self) -> dict[str, Any]:
+        """Check Dual-Engine THOR Voronoi MCRT availability (`GET /api/toolkits/thor/status`)."""
+        return self.toolkit_status("thor")
+
+    def run_thor(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine THOR Voronoi Monte Carlo radiative transfer (`POST /api/toolkits/thor/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("thor", body)

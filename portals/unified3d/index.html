@@ -300,11 +300,15 @@
   #v3d-stage .v3d-orb[aria-pressed="true"] svg {
     color: var(--cgs-gold);
   }
-  /* Save view popover clears top-right buttons and sits above drawer */
+  /* Re-centre pill and Save view popover clear top-right buttons AND Render Studio pill (top: 48..80px) */
+  #v3d-stage .v3d-pv {
+    top: 88px !important;
+    right: 12px !important;
+  }
   #v3d-stage .v3d-save-pop {
     z-index: 55;
-    top: 48px !important;
-    right: 10px !important;
+    top: 88px !important;
+    right: 12px !important;
     background: var(--cgs-glass-bg-strong);
     border-color: var(--cgs-glass-border);
     color: var(--cgs-ink);

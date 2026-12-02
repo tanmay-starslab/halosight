@@ -1078,6 +1078,45 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'doublet',
     ],
   },
+  {
+    id: 'thor',
+    name: 'THOR',
+    domain: 'radiative-transfer',
+    domainLabel: 'Voronoi Resonant-Line MCRT',
+    summary:
+      'Byrohl & Nelson GPU/MPI Voronoi Monte Carlo radiative transfer for Ly-α, Mg II 2796/2803, and C IV 1548/1551 CGM halos with core-skipping, f_esc, emergent double-peaked spectra, and SB(r).',
+    citation: 'Byrohl & Nelson (2023), MNRAS, 520, 1724; Byrohl et al. (2021), MNRAS, 506, 5129',
+    bibtex: `@ARTICLE{Byrohl2023THOR,
+  author  = {{Byrohl}, Chris and {Nelson}, Dylan},
+  title   = "{The origin and structure of Lyman-alpha haloes in TNG50: THOR Voronoi Monte Carlo radiative transfer}",
+  journal = {\\mnras},
+  year    = 2023,
+  volume  = {520},
+  pages   = {1724-1748},
+  doi     = {10.1093/mnras/stad118}
+}`,
+    nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
+    externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
+    installCmd: 'git clone https://github.com/cbyrohl/thor && pip install numpy h5py',
+    canonicalDeckFilename: 'run_thor_mcrt.py',
+    supportsPopout: true,
+    deepLinkLabId: 'thor',
+    keywords: [
+      'thor',
+      'byrohl',
+      'nelson',
+      'voronoi',
+      'mcrt',
+      'lya',
+      'lyman',
+      'mgii',
+      'civ',
+      'resonant',
+      'radiative transfer',
+      'f_esc',
+      'surface brightness',
+    ],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -1465,6 +1504,16 @@ export function generateCanonicalDeckPreview(
         `ism = LineList("ISM")`,
         `aline = AbsLine("OVI 1031", z=${z.toFixed(4)}, linelist=ism)`,
         `aline.limits.set([-150.0, 150.0] * u.km / u.s)`,
+      ].join('\n');
+
+    case 'thor':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `from cgs_client import CgsClient`,
+        `client = CgsClient("http://127.0.0.1:8790")`,
+        `res = client.run_thor(preset_id="lya_outflow_shell", redshift=${z.toFixed(4)}, v_exp_kms=200.0, n_photons=2500)`,
+        `print("f_esc =", res["diagnostics"]["f_esc"], "SB scale (kpc) =", res["diagnostics"]["sb_scale_length_kpc"])`,
       ].join('\n');
 
     case 'pynbody-tangos':

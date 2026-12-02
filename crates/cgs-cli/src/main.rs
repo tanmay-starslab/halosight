@@ -386,6 +386,45 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv", "python"])]
         json: bool,
     },
+    /// Run Dual-Engine THOR Voronoi Monte Carlo radiative transfer (Ly-alpha, Mg II, C IV).
+    Thor {
+        /// Curated preset (lya_outflow_shell, lya_infalling_halo, lya_static_neufeld, mgii_galactic_wind, civ_highz_cgm).
+        #[arg(long, default_value = "lya_outflow_shell")]
+        preset: String,
+        /// Optional resonant line override (lya, mgii, civ).
+        #[arg(long)]
+        line: Option<String>,
+        /// Optional log10(N_ion / cm^-2) column density override.
+        #[arg(long)]
+        log_n: Option<f64>,
+        /// Optional radial expansion (>0) or infall (<0) velocity in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        v_exp: Option<f64>,
+        /// Optional dust optical depth tau_dust override.
+        #[arg(long)]
+        tau_dust: Option<f64>,
+        /// Optional number of Voronoi halo cells (32..=2048).
+        #[arg(long)]
+        cells: Option<usize>,
+        /// Optional number of Monte Carlo photon packets (100..=20000).
+        #[arg(long)]
+        photons: Option<usize>,
+        /// Disable core-skipping acceleration.
+        #[arg(long, default_value_t = false)]
+        no_core_skipping: bool,
+        /// Optional deterministic PRNG seed override.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print local THOR / Python bridge status instead of running MCRT.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python THOR configuration script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
 }
 
 fn escape_latex(input: &str) -> String {
@@ -1770,6 +1809,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ion.log_n_err,
                         );
                     }
+                }
+            }
+        }
+        Commands::Thor {
+            preset,
+            line,
+            log_n,
+            v_exp,
+            tau_dust,
+            cells,
+            photons,
+            no_core_skipping,
+            seed,
+            status,
+            python,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::thor_toolkit::detect_local_thor_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | THOR binary: {} | Python bridge: {}",
+                        st.toolkit_id,
+                        st.native_available,
+                        st.native_engine,
+                        st.thor_binary_available,
+                        st.python_bridge_available
+                    );
+                    println!("Note: {}", st.probe_note);
+                }
+            } else {
+                let mut req = cgs_core::thor_toolkit::thor_presets()
+                    .into_iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request)
+                    .unwrap_or_else(|| cgs_core::thor_toolkit::ThorToolkitRequest {
+                        preset_id: preset.clone(),
+                        ..Default::default()
+                    });
+                if let Some(l) = line {
+                    req.line = match l.to_ascii_lowercase().as_str() {
+                        "lya" | "ly-a" | "lyalpha" => cgs_core::thor_toolkit::ThorResonantLine::Lya,
+                        "mgii" | "mg2" => cgs_core::thor_toolkit::ThorResonantLine::Mgii,
+                        "civ" | "c4" => cgs_core::thor_toolkit::ThorResonantLine::Civ,
+                        other => {
+                            return Err(format!(
+                                "Unsupported THOR resonant line '{other}' (expected lya, mgii, or civ)"
+                            )
+                            .into())
+                        }
+                    };
+                }
+                if let Some(v) = log_n {
+                    req.log10_column_density_cm2 = v;
+                }
+                if let Some(v) = v_exp {
+                    req.v_exp_kms = v;
+                }
+                if let Some(v) = tau_dust {
+                    req.tau_dust = v;
+                }
+                if let Some(c) = cells {
+                    req.n_voronoi_cells = c;
+                }
+                if let Some(p) = photons {
+                    req.n_photons = p;
+                }
+                if no_core_skipping {
+                    req.core_skipping = false;
+                }
+                if let Some(s) = seed {
+                    req.seed = s;
+                }
+
+                let res = cgs_core::thor_toolkit::run_thor_toolkit(&req)
+                    .map_err(|e| format!("THOR MCRT error: {e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    println!("{}", res.run_thor_py);
+                } else {
+                    let d = &res.diagnostics;
+                    println!(
+                        "THOR Voronoi MCRT | Preset: {} | Line: {} | Photons: {} | Voronoi cells: {}",
+                        res.preset_id,
+                        res.line_display_name,
+                        d.photons_launched,
+                        res.request.n_voronoi_cells
+                    );
+                    println!(
+                        "f_esc = {:.3} | f_dust = {:.3} | <N_scat> = {:.2} | Core-skipping speedup = {:.1}x (x_crit = {:.2})",
+                        d.f_esc,
+                        d.f_dust_absorbed,
+                        d.mean_scatterings,
+                        d.core_skipping_speedup,
+                        d.x_crit_used
+                    );
+                    println!(
+                        "Blue peak = {:+.1} km/s | Red peak = {:+.1} km/s | Sep = {:.1} km/s | Asymmetry = {:+.3} | SB scale = {:.1} kpc",
+                        d.blue_peak_v_kms,
+                        d.red_peak_v_kms,
+                        d.peak_separation_kms,
+                        d.asymmetry_index,
+                        d.sb_scale_length_kpc
+                    );
                 }
             }
         }
