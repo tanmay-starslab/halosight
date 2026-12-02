@@ -199,6 +199,7 @@ export interface CommandPaletteActions {
   onOpenEnzoGrackleToolkit?: () => void;
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
+  onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
@@ -1101,6 +1102,15 @@ export class CommandPalette {
       'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
       31,
       () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'pyigm IGM & CGM Absorber Statistics Toolkit',
+      'Dual-Engine Toolkit — H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path & CGM covering fraction',
+      'pyigm toolkit dual engine igm cgm cddf lls plls dla mean free path worseck inoue prochaska cos-halos covering fraction',
+      31,
+      () => this.extraActions.onOpenPyigmToolkit?.(),
     );
     this.pushItem(
       items,

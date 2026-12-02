@@ -105,6 +105,7 @@ pub mod project_bundle;
 pub mod projections;
 pub mod prospector_toolkit;
 pub mod proto_disk;
+pub mod pyigm_toolkit;
 pub mod pynbody_toolkit;
 pub mod pyneb_toolkit;
 pub mod radex_toolkit;
