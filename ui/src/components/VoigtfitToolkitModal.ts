@@ -1,4 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -443,6 +444,17 @@ function ensureStyles(): void {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+@media (max-width: 900px) {
+  .vf-tk-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .vf-tk-sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+    overflow-y: visible;
+  }
 }
 .vf-tk-section {
   background: var(--bg-card, rgba(15, 23, 42, 0.55));
@@ -1053,7 +1065,8 @@ export class VoigtfitToolkitModal {
     }
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpen && !this.isPopout) {
+      if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen && !this.isPopout) {
+        consumeEscapeEvent(e);
         this.close();
       }
     };
@@ -1088,10 +1101,10 @@ export class VoigtfitToolkitModal {
       .map((c, idx) => {
         const ionInputs = Object.entries(c.log_n_by_ion)
           .map(
-            ([ion, val]) => `
+            ([ion, val], ionIdx) => `
             <div class="vf-tk-field">
-              <label>log<sub>10</sub> N(${escapeHtml(ion)})</label>
-              <input class="vf-tk-input" type="number" min="8" max="23.5" step="any" data-vf-comp="${idx}" data-vf-ion="${escapeHtml(ion)}" value="${val}" />
+              <label for="vf-comp-${idx}-ion-${ionIdx}">log<sub>10</sub> N(${escapeHtml(ion)})</label>
+              <input id="vf-comp-${idx}-ion-${ionIdx}" class="vf-tk-input" type="number" min="8" max="23.5" step="any" data-vf-comp="${idx}" data-vf-ion="${escapeHtml(ion)}" value="${val}" aria-label="Component ${idx + 1} log10 column density for ${escapeHtml(ion)}" />
             </div>`,
           )
           .join('');
@@ -1103,16 +1116,16 @@ export class VoigtfitToolkitModal {
             </div>
             <div class="vf-tk-grid2">
               <div class="vf-tk-field">
-                <label>v (km s<sup>-1</sup>)</label>
-                <input class="vf-tk-input" type="number" min="-5000" max="5000" step="any" data-vf-comp="${idx}" data-vf-field="v_kms" value="${c.v_kms}" />
+                <label for="vf-comp-${idx}-v">v (km s<sup>-1</sup>)</label>
+                <input id="vf-comp-${idx}-v" class="vf-tk-input" type="number" min="-5000" max="5000" step="any" data-vf-comp="${idx}" data-vf-field="v_kms" value="${c.v_kms}" aria-label="Component ${idx + 1} velocity in km/s" />
               </div>
               <div class="vf-tk-field">
-                <label>b<sub>turb</sub> (km s<sup>-1</sup>)</label>
-                <input class="vf-tk-input" type="number" min="0.5" max="150" step="any" data-vf-comp="${idx}" data-vf-field="b_turb_kms" value="${c.b_turb_kms}" />
+                <label for="vf-comp-${idx}-bturb">b<sub>turb</sub> (km s<sup>-1</sup>)</label>
+                <input id="vf-comp-${idx}-bturb" class="vf-tk-input" type="number" min="0.5" max="150" step="any" data-vf-comp="${idx}" data-vf-field="b_turb_kms" value="${c.b_turb_kms}" aria-label="Component ${idx + 1} turbulent Doppler parameter b_turb" />
               </div>
               <div class="vf-tk-field">
-                <label>log<sub>10</sub>(T / K)</label>
-                <input class="vf-tk-input" type="number" min="2" max="7" step="any" data-vf-comp="${idx}" data-vf-field="log_t_k" value="${c.log_t_k}" />
+                <label for="vf-comp-${idx}-logt">log<sub>10</sub>(T / K)</label>
+                <input id="vf-comp-${idx}-logt" class="vf-tk-input" type="number" min="2" max="7" step="any" data-vf-comp="${idx}" data-vf-field="log_t_k" value="${c.log_t_k}" aria-label="Component ${idx + 1} log10 temperature" />
               </div>
               ${ionInputs}
             </div>

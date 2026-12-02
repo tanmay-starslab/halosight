@@ -1,4 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -747,8 +748,8 @@ export class RbcodesToolkitModal {
     this.opts = opts;
     this.el = typeof document !== 'undefined' ? document.createElement('div') : (null as unknown as HTMLDivElement);
     this.boundKeydown = (ev: KeyboardEvent) => {
-      if (this.isOpenFlag && !this.isPopout && ev.key === 'Escape') {
-        ev.preventDefault();
+      if (this.isOpenFlag && !this.isPopout && ev.key === 'Escape' && !ev.defaultPrevented) {
+        consumeEscapeEvent(ev);
         this.close();
       }
     };

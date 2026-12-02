@@ -1,4 +1,5 @@
 import { downloadTextFile } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
@@ -484,8 +485,8 @@ export class HaloxToolkitModal {
   private activeRequestToken = 0;
   private previouslyFocusedElement: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.isOpen) {
-      e.preventDefault();
+    if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen) {
+      consumeEscapeEvent(e);
       this.close();
     }
   };

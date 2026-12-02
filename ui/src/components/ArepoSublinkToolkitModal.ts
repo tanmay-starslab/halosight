@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -957,7 +957,10 @@ export class ArepoSublinkToolkitModal {
     ctx.fillText('AREPO Moving-Mesh Voronoi Distribution (Mass, Volume, Cell Radius)', pad.left, 16);
     ctx.fillStyle = muted;
     ctx.font = '10px Inter, system-ui, sans-serif';
-    ctx.fillText('log\u2081\u2080(n_H / cm\u207b\u00b3)', pad.left + pw * 0.42, pad.top + ph + 30);
+    drawMathText(ctx, 'log_{10}(n_{H} / cm^{-3})', pad.left + pw * 0.42, pad.top + ph + 30, {
+      color: muted,
+      align: 'left',
+    });
     this.drawWrappedLegend(
       ctx,
       [

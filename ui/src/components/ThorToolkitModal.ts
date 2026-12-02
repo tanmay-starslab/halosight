@@ -1,8 +1,9 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { UI_MONO } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
@@ -687,51 +688,51 @@ export class ThorToolkitModal {
             </div>
 
             <div class="thor-field">
-              <div class="thor-field-row">
+              <label class="thor-field-row" for="thor-col-density">
                 <span>Column Density log₁₀(N / cm⁻²)</span>
                 <span class="thor-field-val" data-thor-val="log10_column_density_cm2">19.20</span>
-              </div>
-              <input type="range" class="thor-range" min="12.0" max="21.5" step="0.1" value="19.2" data-thor-input="log10_column_density_cm2" />
+              </label>
+              <input id="thor-col-density" type="range" class="thor-range" min="12.0" max="21.5" step="0.1" value="19.2" data-thor-input="log10_column_density_cm2" aria-label="Column density log10 N" />
             </div>
 
             <div class="thor-field">
-              <div class="thor-field-row">
+              <label class="thor-field-row" for="thor-v-exp">
                 <span>Radial Velocity v_exp (km/s)</span>
                 <span class="thor-field-val" data-thor-val="v_exp_kms">+200</span>
-              </div>
-              <input type="range" class="thor-range" min="-600" max="600" step="10" value="200" data-thor-input="v_exp_kms" />
+              </label>
+              <input id="thor-v-exp" type="range" class="thor-range" min="-600" max="600" step="10" value="200" data-thor-input="v_exp_kms" aria-label="Radial velocity v_exp in km/s" />
             </div>
 
             <div class="thor-field">
-              <div class="thor-field-row">
+              <label class="thor-field-row" for="thor-tau-dust">
                 <span>Dust Optical Depth τ_dust</span>
                 <span class="thor-field-val" data-thor-val="tau_dust">0.25</span>
-              </div>
-              <input type="range" class="thor-range" min="0" max="5" step="0.05" value="0.25" data-thor-input="tau_dust" />
+              </label>
+              <input id="thor-tau-dust" type="range" class="thor-range" min="0" max="5" step="0.05" value="0.25" data-thor-input="tau_dust" aria-label="Dust optical depth tau_dust" />
             </div>
 
             <div class="thor-field">
-              <div class="thor-field-row">
+              <label class="thor-field-row" for="thor-r-outer">
                 <span>Halo Outer Radius R_vir (kpc)</span>
                 <span class="thor-field-val" data-thor-val="r_outer_kpc">100</span>
-              </div>
-              <input type="range" class="thor-range" min="20" max="300" step="5" value="100" data-thor-input="r_outer_kpc" />
+              </label>
+              <input id="thor-r-outer" type="range" class="thor-range" min="20" max="300" step="5" value="100" data-thor-input="r_outer_kpc" aria-label="Halo outer radius R_vir in kpc" />
             </div>
 
             <div class="thor-field">
-              <div class="thor-field-row">
+              <label class="thor-field-row" for="thor-voronoi-cells">
                 <span>Voronoi Halo Cells</span>
                 <span class="thor-field-val" data-thor-val="n_voronoi_cells">256</span>
-              </div>
-              <input type="range" class="thor-range" min="64" max="1024" step="32" value="256" data-thor-input="n_voronoi_cells" />
+              </label>
+              <input id="thor-voronoi-cells" type="range" class="thor-range" min="64" max="1024" step="32" value="256" data-thor-input="n_voronoi_cells" aria-label="Voronoi halo cells" />
             </div>
 
             <div class="thor-field">
-              <div class="thor-field-row">
+              <label class="thor-field-row" for="thor-n-photons">
                 <span>Photon Packets</span>
                 <span class="thor-field-val" data-thor-val="n_photons">2500</span>
-              </div>
-              <input type="range" class="thor-range" min="500" max="10000" step="250" value="2500" data-thor-input="n_photons" />
+              </label>
+              <input id="thor-n-photons" type="range" class="thor-range" min="500" max="10000" step="250" value="2500" data-thor-input="n_photons" aria-label="Photon packets" />
             </div>
 
             <div class="thor-field">
@@ -862,7 +863,8 @@ export class ThorToolkitModal {
     }
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpen && !this.isPopout) {
+      if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen && !this.isPopout) {
+        consumeEscapeEvent(e);
         this.close();
       }
     };
@@ -1397,6 +1399,12 @@ export class ThorToolkitModal {
 
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.accent;
-    ctx.fillText(`log₁₀ SB (erg s⁻¹ cm⁻² arcsec⁻²)  |  r_s = ${this.result.diagnostics.sb_scale_length_kpc.toFixed(1)} kpc`, padL + 8, padT + 14);
+    drawMathText(
+      ctx,
+      `log_{10} SB (erg s^{-1} cm^{-2} arcsec^{-2})  |  r_{s} = ${this.result.diagnostics.sb_scale_length_kpc.toFixed(1)} kpc`,
+      padL + 8,
+      padT + 14,
+      { color: pal.accent, align: 'left' },
+    );
   }
 }

@@ -1,7 +1,7 @@
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1486,6 +1486,9 @@ export class RamsesToolkitModal {
     ctx.fillText('Log Overdensity s = ln(ρ / ρ₀)', pad.l + pw / 2, h - 10);
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.text;
-    ctx.fillText('Cyan: Volume PDF pV(s) | Green: Mass PDF pM(s) | Amber: s_crit', pad.l, 15);
+    drawMathText(ctx, 'Cyan: Volume PDF p_{V}(s) | Green: Mass PDF p_{M}(s) | Amber: s_{crit}', pad.l, 15, {
+      color: pal.text,
+      align: 'left',
+    });
   }
 }

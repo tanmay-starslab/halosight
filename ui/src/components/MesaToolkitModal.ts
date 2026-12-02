@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
@@ -608,8 +608,36 @@ export class MesaToolkitModal {
           </div>
         </header>
 
-        <div class="mesa-body" style="display:grid;grid-template-columns:310px 1fr;flex:1;min-height:0;overflow:hidden;">
-          <aside class="mesa-sidebar" style="padding:14px 16px;border-right:1px solid var(--border-subtle,rgba(148,163,184,0.2));overflow-y:auto;display:flex;flex-direction:column;gap:12px;">
+        <style>
+          .mesa-body {
+            display: grid;
+            grid-template-columns: 310px 1fr;
+            flex: 1;
+            min-height: 0;
+            overflow: hidden;
+          }
+          .mesa-sidebar {
+            padding: 14px 16px;
+            border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+          }
+          @media (max-width: 900px) {
+            .mesa-body {
+              grid-template-columns: 1fr;
+              overflow-y: auto;
+            }
+            .mesa-sidebar {
+              border-right: none;
+              border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+              overflow-y: visible;
+            }
+          }
+        </style>
+        <div class="mesa-body">
+          <aside class="mesa-sidebar">
             <div>
               <div style="font-size:0.75rem;font-weight:600;text-transform:uppercase;letter-spacing:0.05em;opacity:0.7;margin-bottom:6px;">Stellar Presets</div>
               <div class="mesa-preset-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
@@ -1127,7 +1155,10 @@ export class MesaToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Hertzsprung-Russell Diagram', pad.l + pw / 2, 18);
-    ctx.fillText('log\u2081\u2080(T_eff / K)  [hotter left]', pad.l + pw / 2, h - 8);
+    drawMathText(ctx, 'log_{10}(T_{eff} / K)  [hotter left]', pad.l + pw / 2, h - 8, {
+      color: isLight ? '#0f172a' : '#e2e8f0',
+      align: 'center',
+    });
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
@@ -1342,11 +1373,17 @@ export class MesaToolkitModal {
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Central Temperature vs Central Density Track', pad.l + pw / 2, 18);
-    ctx.fillText('log\u2081\u2080(\u03c1_c / g cm\u207b\u00b3)', pad.l + pw / 2, h - 8);
+    drawMathText(ctx, 'log_{10}(\u03c1_{c} / g cm^{-3})', pad.l + pw / 2, h - 8, {
+      color: isLight ? '#0f172a' : '#e2e8f0',
+      align: 'center',
+    });
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log\u2081\u2080(T_c / K)', 0, 0);
+    drawMathText(ctx, 'log_{10}(T_{c} / K)', 0, 0, {
+      color: isLight ? '#0f172a' : '#e2e8f0',
+      align: 'center',
+    });
     ctx.restore();
   }
 }

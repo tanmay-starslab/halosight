@@ -498,8 +498,35 @@ export class PhoebeToolkitModal {
           ${presetButtons}
         </div>
 
-        <div class="phoebe-body" style="display:grid;grid-template-columns:320px 1fr;gap:16px;padding:14px 18px;overflow:auto;flex:1;">
-          <aside class="phoebe-controls" aria-label="Binary parameters" style="display:flex;flex-direction:column;gap:10px;padding-right:6px;">
+        <style>
+          .phoebe-body {
+            display: grid;
+            grid-template-columns: 320px 1fr;
+            gap: 16px;
+            padding: 14px 18px;
+            overflow: auto;
+            flex: 1;
+          }
+          .phoebe-controls {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding-right: 6px;
+          }
+          @media (max-width: 900px) {
+            .phoebe-body {
+              grid-template-columns: 1fr;
+              overflow-y: auto;
+            }
+            .phoebe-controls {
+              padding-right: 0;
+              border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+              padding-bottom: 12px;
+            }
+          }
+        </style>
+        <div class="phoebe-body">
+          <aside class="phoebe-controls" aria-label="Binary parameters">
             <div class="phoebe-field">
               <label for="phoebe-morphology">Roche Morphology</label>
               <select id="phoebe-morphology" style="width:100%;">

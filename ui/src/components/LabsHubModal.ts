@@ -1,4 +1,5 @@
 import { getLabGlassIcon } from '../icons/labGlassIcons';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   SCIENCE_EXPLAINER_CARDS,
@@ -828,9 +829,8 @@ export class LabsHubModal {
 
   private handleKeydown(e: KeyboardEvent): void {
     if (!this.openState) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      consumeEscapeEvent(e);
       this.close();
       return;
     }

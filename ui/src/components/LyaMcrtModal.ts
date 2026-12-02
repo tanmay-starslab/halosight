@@ -699,55 +699,55 @@ export class LyaMcrtModal {
 
             <div class="lya-slider-group" data-tip-title="Neutral Hydrogen Column Density" data-tip="Controls optical depth tau_0 and Neufeld (a tau_0)^(1/3) peak separation.">
               <div class="lya-slider-top">
-                <span>log<sub>10</sub>(<i>N</i><sub>HI</sub> / cm<sup>&minus;2</sup>)</span>
+                <label for="lya-log-nhi">log<sub>10</sub>(<i>N</i><sub>HI</sub> / cm<sup>&minus;2</sup>)</label>
                 <span class="lya-slider-val" data-val="log_nhi">19.50</span>
               </div>
-              <input type="range" class="lya-range" data-param="log_nhi" min="17.0" max="21.5" step="0.1" value="19.5" />
+              <input id="lya-log-nhi" type="range" class="lya-range" data-param="log_nhi" min="17.0" max="21.5" step="0.1" value="19.5" aria-label="Neutral hydrogen column density log10 N_HI" />
               <span class="lya-slider-hint">17.0 (LyC-thin) to 21.5 (DLA)</span>
             </div>
 
             <div class="lya-slider-group" data-tip-title="Bulk Shell Velocity" data-tip="Positive v_exp drives red-peak dominance (outflow); negative drives blue-peak dominance (inflow).">
               <div class="lya-slider-top">
-                <span>Bulk Velocity <i>v</i><sub>exp</sub> [km s<sup>&minus;1</sup>]</span>
+                <label for="lya-v-exp">Bulk Velocity <i>v</i><sub>exp</sub> [km s<sup>&minus;1</sup>]</label>
                 <span class="lya-slider-val" data-val="v_exp_kms">+150</span>
               </div>
-              <input type="range" class="lya-range" data-param="v_exp_kms" min="-300" max="400" step="10" value="150" />
+              <input id="lya-v-exp" type="range" class="lya-range" data-param="v_exp_kms" min="-300" max="400" step="10" value="150" aria-label="Bulk shell velocity v_exp in km/s" />
               <span class="lya-slider-hint">&minus;300 Inflow | 0 Static | +400 Outflow</span>
             </div>
 
             <div class="lya-slider-group" data-tip-title="Gas Kinetic Temperature" data-tip="Sets thermal Doppler speed v_th and Voigt damping wing parameter a_V.">
               <div class="lya-slider-top">
-                <span>Temperature log<sub>10</sub>(<i>T</i> / K)</span>
+                <label for="lya-log-temp">Temperature log<sub>10</sub>(<i>T</i> / K)</label>
                 <span class="lya-slider-val" data-val="temp_k">10,000 K</span>
               </div>
-              <input type="range" class="lya-range" data-param="log_temp" min="3.0" max="5.0" step="0.05" value="4.0" />
+              <input id="lya-log-temp" type="range" class="lya-range" data-param="log_temp" min="3.0" max="5.0" step="0.05" value="4.0" aria-label="Gas kinetic temperature log10 T" />
               <span class="lya-slider-hint">10<sup>3</sup> K (cold) to 10<sup>5</sup> K (warm CGM)</span>
             </div>
 
             <div class="lya-slider-group" data-tip-title="Dust Optical Depth" data-tip="Dust absorption + Henyey-Greenstein scattering (albedo A = 0.32). τ_dust = 0 enforces f(esc) = 1.0.">
               <div class="lya-slider-top">
-                <span>Dust Optical Depth &tau;<sub>dust</sub></span>
+                <label for="lya-tau-dust">Dust Optical Depth &tau;<sub>dust</sub></label>
                 <span class="lya-slider-val" data-val="tau_dust">0.25</span>
               </div>
-              <input type="range" class="lya-range" data-param="tau_dust" min="0.0" max="2.0" step="0.05" value="0.25" />
+              <input id="lya-tau-dust" type="range" class="lya-range" data-param="tau_dust" min="0.0" max="2.0" step="0.05" value="0.25" aria-label="Dust optical depth tau_dust" />
               <span class="lya-slider-hint">0.00 (dust-free) to 2.00 (dusty)</span>
             </div>
 
             <div class="lya-slider-group" data-tip-title="Clumpy Covering Factor" data-tip="Gronke+16 multiphase clumping factor fc; fc < 1 opens optically thin interclump LyC channels.">
               <div class="lya-slider-top">
-                <span>Covering Factor <i>f</i><sub>c</sub></span>
+                <label for="lya-clump-fc">Covering Factor <i>f</i><sub>c</sub></label>
                 <span class="lya-slider-val" data-val="clump_covering_factor">1.00</span>
               </div>
-              <input type="range" class="lya-range" data-param="clump_covering_factor" min="0.25" max="1.0" step="0.05" value="1.0" />
+              <input id="lya-clump-fc" type="range" class="lya-range" data-param="clump_covering_factor" min="0.25" max="1.0" step="0.05" value="1.0" aria-label="Clumpy covering factor f_c" />
               <span class="lya-slider-hint">0.25 (porous) to 1.00 (uniform shell)</span>
             </div>
 
             <div class="lya-slider-group" data-tip-title="Photon Packet Count" data-tip="More photon packets improve Monte Carlo SNR; parallelized across all CPU cores via rayon.">
               <div class="lya-slider-top">
-                <span>Photon Packets <i>N</i><sub>ph</sub></span>
+                <label for="lya-n-photons">Photon Packets <i>N</i><sub>ph</sub></label>
                 <span class="lya-slider-val" data-val="n_photons">4,000</span>
               </div>
-              <input type="range" class="lya-range" data-param="n_photons" min="1000" max="12000" step="1000" value="4000" />
+              <input id="lya-n-photons" type="range" class="lya-range" data-param="n_photons" min="1000" max="12000" step="1000" value="4000" aria-label="Photon packet count N_ph" />
               <span class="lya-slider-hint">1,000 (fast) to 12,000 (high-SNR)</span>
             </div>
 

@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
@@ -1390,7 +1390,10 @@ export class RockstarToolkitModal {
     );
     ctx.fillStyle = '#94a3b8';
     ctx.font = `11px ${UI_SANS}`;
-    ctx.fillText('log₁₀(m_sub / M_host)', padL + pw / 2 - 54, h - 12);
+    drawMathText(ctx, 'log_{10}(m_{sub} / M_{host})', padL + pw / 2 - 54, h - 12, {
+      color: '#94a3b8',
+      align: 'left',
+    });
     ctx.fillText('log₁₀ N(> m/M)', 6, padT + 14);
     ctx.fillStyle = '#38bdf8';
     ctx.fillText('Solid: ROCKSTAR 6D', padL + pw - 140, padT + 18);

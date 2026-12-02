@@ -1,7 +1,7 @@
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -1318,7 +1318,10 @@ export class EnzoGrackleToolkitModal {
       ctx.restore();
       ctx.fillStyle = pal.cmbFloor;
       ctx.textAlign = 'right';
-      ctx.fillText(`T_CMB(z) = ${this.data.summary.t_cmb_k.toFixed(1)} K`, padL + pw - 6, yCmb - 5);
+      drawMathText(ctx, `T_{CMB}(z) = ${this.data.summary.t_cmb_k.toFixed(1)} K`, padL + pw - 6, yCmb - 5, {
+        color: pal.cmbFloor,
+        align: 'right',
+      });
     }
 
     // Collapse track T(n_H)
@@ -1359,7 +1362,10 @@ export class EnzoGrackleToolkitModal {
     ctx.fillStyle = pal.text;
     ctx.font = `600 11.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('Hydrogen Number Density n_H (cm⁻³)', padL + pw / 2, h - 8);
+    drawMathText(ctx, 'Hydrogen Number Density n_{H} (cm^{-3})', padL + pw / 2, h - 8, {
+      color: pal.text,
+      align: 'center',
+    });
     ctx.save();
     ctx.translate(15, padT + ph / 2);
     ctx.rotate(-Math.PI / 2);
