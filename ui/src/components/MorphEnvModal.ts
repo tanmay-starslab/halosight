@@ -529,7 +529,14 @@ function ensureMorphEnvStyles(): void {
         font-size: 10.5px;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .me-seg-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

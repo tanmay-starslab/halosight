@@ -12,9 +12,8 @@
 //! line FWHM dv, and background radiation temperature T_bg (including high-z CMB).
 
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -993,39 +992,19 @@ pub fn generate_run_despotic_py(raw_req: &RadexRunRequest) -> String {
 /// Execute a fixed, read-only command with a hard timeout (<= 3s), killing and
 /// reaping the child process if it exceeds the deadline.
 fn run_bounded_probe(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                return String::from_utf8(output.stdout).ok();
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    String::from_utf8(output.stdout).ok()
 }
 
 /// Probe local `radex` binary and Python `despotic` / `spectralradex` packages.
@@ -1048,7 +1027,9 @@ pub fn detect_radex_bridge() -> RadexBridgeStatus {
     let radex_available = run_bounded_probe("radex", &["--version"], PROBE_TIMEOUT).is_some();
 
     // 2. Check Python `despotic` and `spectralradex` without leaking any paths.
-    let probe_script = "import importlib.util as u, json\n\
+    let probe_script = "import importlib.util as u, json, sys\n\
+_out = sys.stdout\n\
+sys.stdout = sys.stderr\n\
 out = {'despotic': None, 'spectralradex': None}\n\
 for pkg in ('despotic', 'spectralradex'):\n\
     if u.find_spec(pkg) is not None:\n\
@@ -1057,7 +1038,8 @@ for pkg in ('despotic', 'spectralradex'):\n\
             out[pkg] = str(getattr(m, '__version__', 'installed'))\n\
         except Exception:\n\
             out[pkg] = 'installed'\n\
-print(json.dumps(out))";
+_out.write(json.dumps(out) + '\\n')\n\
+_out.flush()\n";
 
     let mut despotic_version = None;
     let mut spectralradex_version = None;

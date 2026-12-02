@@ -2353,7 +2353,7 @@ export class HabitabilityEbmModal {
         const pillCls =
           row.f_hab >= 0.50 ? 'hab-pill-good' : row.f_hab > 0.05 ? 'hab-pill-warn' : 'hab-pill-cold';
         return `
-          <tr class="hab-row-click ${active}" data-load-preset="${escapeHtml(row.preset_id)}">
+          <tr class="hab-row-click ${active}" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td class="mono">${escapeHtml(row.spectral_type)}</td>
             <td class="mono">${row.semi_major_axis_au < 0.1 ? row.semi_major_axis_au.toFixed(4) : row.semi_major_axis_au.toFixed(3)}</td>
@@ -2372,11 +2372,18 @@ export class HabitabilityEbmModal {
       .join('');
 
     this.benchBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-load-preset]').forEach((tr) => {
-      tr.addEventListener('click', () => {
+      const activate = () => {
         const id = tr.dataset.loadPreset as HabitabilityPresetId;
         if (!id) return;
         this.applyPreset(id);
         this.scheduleFetch(0);
+      };
+      tr.addEventListener('click', activate);
+      tr.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activate();
+        }
       });
     });
 

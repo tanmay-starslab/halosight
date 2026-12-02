@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1519,39 +1519,19 @@ struct PyMesaProbeOut {
 
 /// Run a child command with a strict wall-clock timeout; kills and reaps the child on timeout.
 fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                return Some(output.stdout);
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    Some(output.stdout)
 }
 
 fn probe_mesa_bridge_uncached() -> MesaBridgeStatus {

@@ -575,7 +575,17 @@ function ensureVoInteropStyles(): void {
       color: var(--accent-text);
       user-select: text;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .vo-tab-btn,
+      .vo-kind-btn,
+      .vo-dropzone,
+      .vo-toggle-chip {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

@@ -37,10 +37,10 @@ pub const YR_S: f64 = 365.25 * 86400.0; // 3.15576e7 s
 pub const GYR_S: f64 = 1.0e9 * YR_S; // s
 pub const F_YR_HZ: f64 = 1.0 / YR_S; // 3.16880878e-8 Hz
 
-/// Planck 2018 flat Lambda-CDM parameters.
-pub const PLANCK18_H0: f64 = 67.4; // km s^-1 Mpc^-1
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+/// Canonical Planck 2018 flat Lambda-CDM parameters.
+pub const PLANCK18_H0: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC; // km s^-1 Mpc^-1
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 pub const UNIVERSE_AGE_GYR: f64 = 13.797;
 
 /// NANOGrav 15-yr fiducial SGWB strain amplitude at f = 1 yr^-1 (Agazie et al. 2023).

@@ -339,7 +339,14 @@ function ensureDiskIsmStyles(): void {
         overflow-y: auto;
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .diskism-seg-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

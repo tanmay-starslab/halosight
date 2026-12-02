@@ -21,7 +21,7 @@
 //!   filesystem paths or `sys.executable`.
 
 use std::f64::consts::PI;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1549,7 +1549,9 @@ fn probe_python_candidate(bin: &str, deadline: Instant) -> Option<(Option<String
     }
 
     const PROBE_CODE: &str = concat!(
-        "import json\n",
+        "import json, sys\n",
+        "_out = sys.stdout\n",
+        "sys.stdout = sys.stderr\n",
         "out = {'camb': None, 'classy': None}\n",
         "try:\n",
         "    import camb\n",
@@ -1561,49 +1563,31 @@ fn probe_python_candidate(bin: &str, deadline: Instant) -> Option<(Option<String
         "    out['classy'] = str(getattr(classy, '__version__', 'installed'))\n",
         "except Exception:\n",
         "    pass\n",
-        "print(json.dumps(out))\n"
+        "_out.write(json.dumps(out) + '\\n')\n",
+        "_out.flush()\n"
     );
 
-    let mut child = Command::new(bin)
-        .args(["-c", PROBE_CODE])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let output = child.wait_with_output().ok()?;
-                #[derive(Deserialize)]
-                struct ProbeJson {
-                    camb: Option<String>,
-                    classy: Option<String>,
-                }
-                let parsed: ProbeJson = serde_json::from_slice(&output.stdout).ok()?;
-                let camb_v = parsed.camb.as_deref().and_then(sanitize_version);
-                let classy_v = parsed.classy.as_deref().and_then(sanitize_version);
-                return Some((camb_v, classy_v));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new(bin);
+    cmd.args(["-c", PROBE_CODE]);
+    let output = crate::subprocess_probe::run_bounded_command_until(
+        &mut cmd,
+        deadline,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    #[derive(Deserialize)]
+    struct ProbeJson {
+        camb: Option<String>,
+        classy: Option<String>,
+    }
+    let parsed: ProbeJson = serde_json::from_slice(&output.stdout).ok()?;
+    let camb_v = parsed.camb.as_deref().and_then(sanitize_version);
+    let classy_v = parsed.classy.as_deref().and_then(sanitize_version);
+    Some((camb_v, classy_v))
 }
 
 fn detect_local_camb_class_uncached() -> CambClassEngineStatus {

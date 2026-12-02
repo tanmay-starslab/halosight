@@ -750,7 +750,31 @@ function ensureStyles(): void {
       border-color: var(--accent-border);
       color: var(--accent-text);
     }
-  `;
+    .bf-row-select-btn {
+      appearance: none;
+      background: transparent;
+      border: none;
+      padding: 2px 4px;
+      margin: -2px -4px;
+      border-radius: 4px;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+      text-align: left;
+    }
+    .bf-row-select-btn:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  
+    @media (prefers-reduced-motion: reduce) {
+      .bf-tab-btn,
+      .bf-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -949,7 +973,7 @@ export class BlindFinderModal {
               ${iconSvg('search', 13)} <span>Run Blind Finder &amp; BIC Fit</span>
             </button>
 
-            <div class="bf-status-box" data-slot="status">
+            <div class="bf-status-box" data-slot="status" role="status" aria-live="polite">
               Ready to run blind continuum estimation, matched-filter line detection, and doublet redshift ranking.
             </div>
           </aside>
@@ -1378,7 +1402,9 @@ export class BlindFinderModal {
         const selected = idx === this.selectedSystemIdx ? 'bf-row-selected' : '';
         return `
           <tr class="${selected}" data-select-sys="${idx}" style="cursor:pointer;">
-            <td class="bf-mono">#${sys.rank}</td>
+            <td class="bf-mono">
+              <button type="button" class="bf-row-select-btn" data-select-sys-btn="${idx}" aria-pressed="${idx === this.selectedSystemIdx}" aria-label="Select system #${sys.rank} at redshift ${sys.z_abs.toFixed(5)}">#${sys.rank}</button>
+            </td>
             <td class="bf-mono"><strong>${sys.z_abs.toFixed(5)}</strong> &plusmn; ${(sys.z_err * 1e5).toFixed(1)}e-5</td>
             <td><span class="bf-conf-badge ${confClass}">${escapeHtml(sys.confidence)}</span></td>
             <td><strong>${escapeHtml(sys.primary_doublet_label)}</strong></td>
@@ -1655,11 +1681,17 @@ export class BlindFinderModal {
     this.mainEl.querySelectorAll<HTMLElement>('[data-select-sys]').forEach((row) => {
       row.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('[data-deblend-sys]')) return;
+        const fromSelectBtn = Boolean((e.target as HTMLElement).closest('[data-select-sys-btn]'));
         const idx = Number(row.dataset.selectSys);
         if (Number.isFinite(idx) && idx !== this.selectedSystemIdx) {
           this.selectedSystemIdx = idx;
           uisfx.play('select');
           this.renderMain();
+          if (fromSelectBtn) {
+            this.mainEl
+              .querySelector<HTMLButtonElement>(`[data-select-sys-btn="${idx}"]`)
+              ?.focus({ preventScroll: true });
+          }
         }
       });
     });

@@ -841,7 +841,16 @@ function ensureBayesianStyles(): void {
         grid-template-columns: repeat(3, minmax(0, 1fr));
       }
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .ba-card,
+      .ba-chip,
+      .ba-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

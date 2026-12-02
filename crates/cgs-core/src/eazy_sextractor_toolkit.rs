@@ -16,9 +16,9 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, VecDeque};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum duration for any single external CLI/Python engine availability probe.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -406,33 +406,20 @@ pub struct EazySextractorResponse {
 }
 
 /// Run an allowlisted probe command with a strict wall-clock timeout, killing and reaping on expiry.
-fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<Output> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => return child.wait_with_output().ok(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<crate::subprocess_probe::BoundedProbeOutput> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+    )
+    .ok()
 }
 
 /// Probe a fixed allowlisted local CLI binary for availability (no shell, no user input).
@@ -2615,7 +2602,7 @@ mod tests {
 
     #[test]
     fn test_probe_command_timeout_kills_and_reaps() {
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let out = run_command_with_timeout("sleep", &["10"], Duration::from_millis(120));
         let elapsed = start.elapsed();
         assert!(out.is_none(), "timed-out probe must return None");

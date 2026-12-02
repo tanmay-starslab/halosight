@@ -715,7 +715,14 @@ function ensureStyles(): void {
     [data-theme='light'] .ts-export-status {
       color: #8a5a00;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .ts-btn {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

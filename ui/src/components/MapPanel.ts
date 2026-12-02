@@ -90,7 +90,14 @@ function ensureStyles(): void {
     .map-panel-body { position: relative; flex: 1; min-height: 0; }
     .map-panel-canvas { display: block; width: 100%; height: 100%; }
     .map-panel-root.is-loading .map-panel-canvas { opacity: 0.55; transition: opacity 0.15s; }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .map-panel-root.is-loading .map-panel-canvas {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

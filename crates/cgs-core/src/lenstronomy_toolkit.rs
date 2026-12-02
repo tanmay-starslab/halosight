@@ -22,9 +22,8 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Speed of light in vacuum [km s^-1].
@@ -1459,49 +1458,32 @@ fn sanitize_version_string(raw: &str) -> Option<String> {
 
 /// Probe a single Python candidate within the shared deadline, killing and reaping on timeout.
 fn probe_candidate_bounded(candidate: &str, deadline: Instant) -> Option<(bool, Option<String>)> {
-    if Instant::now() >= deadline {
-        return None;
+    const PROBE_CODE: &str = concat!(
+        "import sys\n",
+        "_out = sys.stdout\n",
+        "sys.stdout = sys.stderr\n",
+        "import lenstronomy\n",
+        "_out.write(str(getattr(lenstronomy, '__version__', 'installed')) + '\\n')\n",
+        "_out.flush()\n"
+    );
+    let mut cmd = Command::new(candidate);
+    cmd.args(["-c", PROBE_CODE]);
+    let output = crate::subprocess_probe::run_bounded_command_until(
+        &mut cmd,
+        deadline,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    if output.status.success() {
+        let out = String::from_utf8_lossy(&output.stdout);
+        return Some((
+            true,
+            sanitize_version_string(&out).or_else(|| Some("installed".to_string())),
+        ));
     }
-    let mut child = Command::new(candidate)
-        .args([
-            "-c",
-            "import lenstronomy; print(getattr(lenstronomy, '__version__', 'installed'))",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    let mut out = String::new();
-                    if let Some(mut stdout) = child.stdout.take() {
-                        use std::io::Read;
-                        let _ = stdout.read_to_string(&mut out);
-                    }
-                    return Some((true, sanitize_version_string(&out).or_else(|| Some("installed".to_string()))));
-                }
-                // Python launched, but `lenstronomy` is not installed.
-                return Some((false, None));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    // Python launched, but `lenstronomy` is not installed.
+    Some((false, None))
 }
 
 fn probe_local_lenstronomy_uncached() -> LenstronomyExternalBridgeStatus {

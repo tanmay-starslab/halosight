@@ -859,7 +859,15 @@ function ensureExportModalStyles(): void {
       line-height: 1.35;
       color: var(--text-muted);
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .modal-backdrop.open .export-card,
+      .export-preview-overlay {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

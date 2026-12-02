@@ -237,7 +237,7 @@ function ensureStyles(): void {
   padding: 16px;
 }
 .galpy-tk-backdrop.open { display: flex; }
-.galpy-tk-backdrop.popout { padding: 0; background: var(--bg-base, #0b0d12); }
+.galpy-tk-backdrop.popout { padding: 0; background: var(--bg-canvas, #0b0d12); }
 .galpy-tk-dialog {
   width: min(1240px, 96vw);
   max-height: 92vh;
@@ -247,7 +247,7 @@ function ensureStyles(): void {
   color: var(--text-primary, #eef2f8);
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
   border-radius: 12px;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow-modal, 0 24px 64px rgba(0, 0, 0, 0.55));
   overflow: hidden;
   font-family: ${UI_SANS};
 }
@@ -283,10 +283,20 @@ function ensureStyles(): void {
   background: rgba(56, 189, 248, 0.12);
   color: #bae6fd;
 }
+[data-theme="light"] .galpy-tk-badge {
+  border-color: rgba(3, 105, 161, 0.36);
+  background: rgba(3, 105, 161, 0.10);
+  color: #075985;
+}
 .galpy-tk-badge.bridge-ready {
   border-color: rgba(74, 222, 128, 0.45);
   background: rgba(34, 197, 94, 0.14);
   color: #bbf7d0;
+}
+[data-theme="light"] .galpy-tk-badge.bridge-ready {
+  border-color: rgba(21, 128, 61, 0.38);
+  background: rgba(21, 128, 61, 0.11);
+  color: #166534;
 }
 .galpy-tk-btn {
   display: inline-flex;
@@ -309,12 +319,21 @@ function ensureStyles(): void {
   outline: 2px solid #38bdf8;
   outline-offset: 2px;
 }
+[data-theme="light"] .galpy-tk-btn:focus-visible,
+[data-theme="light"] .galpy-tk-input:focus-visible,
+[data-theme="light"] .galpy-tk-select:focus-visible,
+[data-theme="light"] .galpy-tk-tab:focus-visible {
+  outline-color: #0369a1;
+}
 .galpy-tk-btn.primary {
-  background: #0284c7;
+  background: #0369a1;
   border-color: #38bdf8;
   color: #ffffff;
 }
-.galpy-tk-btn.primary:hover { background: #0369a1; }
+.galpy-tk-btn.primary:hover { background: #075985; }
+[data-theme="light"] .galpy-tk-btn.primary {
+  border-color: #075985;
+}
 .galpy-tk-body {
   display: grid;
   grid-template-columns: 330px 1fr;
@@ -342,6 +361,10 @@ function ensureStyles(): void {
   flex-direction: column;
   gap: 8px;
   background: rgba(255, 255, 255, 0.02);
+}
+[data-theme="light"] .galpy-tk-group {
+  background: var(--bg-surface, #fafaf7);
+  border-color: rgba(17, 19, 24, 0.13);
 }
 .galpy-tk-group-title {
   margin: 0;
@@ -397,8 +420,12 @@ function ensureStyles(): void {
   flex-direction: column;
   gap: 2px;
 }
+[data-theme="light"] .galpy-tk-kpi {
+  background: #f4f5f0;
+  border-color: rgba(17, 19, 24, 0.14);
+}
 .galpy-tk-kpi-label { font-size: 11px; color: var(--text-muted, #9aa6b8); }
-.galpy-tk-kpi-val { font-size: 14px; font-weight: 600; font-family: ${UI_MONO}; color: #f8fafc; }
+.galpy-tk-kpi-val { font-size: 14px; font-weight: 600; font-family: ${UI_MONO}; color: var(--text-primary, #f8fafc); }
 .galpy-tk-tabs {
   display: flex;
   gap: 6px;
@@ -420,6 +447,11 @@ function ensureStyles(): void {
   background: rgba(56, 189, 248, 0.16);
   border-color: rgba(56, 189, 248, 0.45);
   color: #e0f2fe;
+}
+[data-theme="light"] .galpy-tk-tab[aria-selected="true"] {
+  background: rgba(3, 105, 161, 0.12);
+  border-color: rgba(3, 105, 161, 0.42);
+  color: #075985;
 }
 .galpy-tk-stage {
   flex: 1;
@@ -448,10 +480,14 @@ function ensureStyles(): void {
   flex-direction: column;
   gap: 6px;
 }
+[data-theme="light"] .galpy-tk-canvas-card {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.14);
+}
 .galpy-tk-canvas-title {
   font-size: 11px;
   font-weight: 600;
-  color: #cbd5e1;
+  color: var(--text-secondary, #cbd5e1);
   display: flex;
   justify-content: space-between;
 }
@@ -475,6 +511,11 @@ function ensureStyles(): void {
   max-height: 240px;
   white-space: pre;
 }
+[data-theme="light"] .galpy-tk-code {
+  background: #f4f5f0;
+  border-color: rgba(17, 19, 24, 0.14);
+  color: #111318;
+}
 .galpy-tk-status-line {
   font-size: 11px;
   color: var(--text-muted, #9aa6b8);
@@ -490,6 +531,11 @@ function ensureStyles(): void {
   border: 1px solid rgba(248, 113, 113, 0.45);
   color: #fecaca;
   font-size: 12px;
+}
+[data-theme="light"] .galpy-tk-error {
+  background: rgba(220, 38, 38, 0.10);
+  border-color: rgba(185, 28, 28, 0.42);
+  color: #991b1b;
 }
 `;
   document.head.appendChild(style);

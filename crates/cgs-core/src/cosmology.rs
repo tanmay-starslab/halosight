@@ -12,12 +12,12 @@ pub const C_KMS: f64 = 299_792.458;
 /// $3.085677581491367 \times 10^{19}\,\mathrm{km} / (3.15576 \times 10^{16}\,\mathrm{s/Gyr}) = 977.79222168\,\mathrm{Gyr\cdot km\,s^{-1}\,Mpc^{-1}}$.
 pub const HUBBLE_TIME_UNIT_GYR_KMS_MPC: f64 = 977.792_221_68;
 
-/// Canonical Planck 2018 Hubble constant $H_0$ [km/s/Mpc].
-pub const PLANCK18_H0_KMS_MPC: f64 = 67.4;
+/// Canonical Planck 2018 Hubble constant $H_0$ [km/s/Mpc] (Planck Collaboration VI 2020, Table 2).
+pub const PLANCK18_H0_KMS_MPC: f64 = 67.36;
 /// Canonical Planck 2018 matter density parameter $\Omega_m$.
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
+pub const PLANCK18_OMEGA_M: f64 = 0.3153;
 /// Canonical Planck 2018 dark energy density parameter $\Omega_\Lambda = 1 - \Omega_m$.
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+pub const PLANCK18_OMEGA_L: f64 = 0.6847;
 
 /// Flat $\Lambda$CDM cosmological parameter set.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -197,8 +197,8 @@ mod tests {
         );
         let dl1 = planck18_luminosity_distance_mpc(1.0);
         assert!(
-            (dl1 - 6802.525).abs() < 1.0,
-            "Planck18 flat LCDM d_L(1) expected ~6802.525 Mpc, got {dl1}"
+            (dl1 - 6805.385).abs() < 1.0,
+            "Planck18 flat LCDM d_L(1) expected ~6805.385 Mpc, got {dl1}"
         );
         let z_rec = planck18_redshift_from_cosmic_age(t1);
         assert!((z_rec - 1.0).abs() < 1e-4, "expected z=1.0, got {z_rec}");
