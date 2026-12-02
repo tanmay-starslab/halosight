@@ -96,6 +96,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "pianistpy",
     "ppxf",
     "prospector",
+    "pyigm",
     "pynbody-tangos",
     "pyneb",
     "radex",

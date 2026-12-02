@@ -434,7 +434,8 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
 def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 33
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 34
+    assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
@@ -463,10 +464,27 @@ def test_toolkit_status_routes_all_33_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
+    assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 33
+    assert len(seen_paths) == 34
+
+
+def test_pyigm_client_methods_route_correctly() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.pyigm_status()
+        c.run_pyigm(cddf_model="inoue2014", redshift=3.0)
+
+    assert calls[0] == ("GET", "/api/toolkits/pyigm/status", None)
+    assert calls[1] == ("POST", "/api/toolkits/pyigm/run", {"cddf_model": "inoue2014", "redshift": 3.0})
 
 
 def test_pianistpy_client_methods() -> None:
