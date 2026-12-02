@@ -1379,6 +1379,41 @@ pub(crate) async fn simulation_cast_survey_handler(
     State(state): State<AppState>,
     Json(req): Json<CastSurveyRequest>,
 ) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    let n_rays = req.n_rays.unwrap_or(DEFAULT_SURVEY_RAYS);
+    if n_rays == 0 || n_rays > MAX_SURVEY_RAYS {
+        return bad(format!(
+            "n_rays must be in 1..={MAX_SURVEY_RAYS}, got {n_rays}"
+        ));
+    }
+
+    if let Some(v) = req.b_min_kpc {
+        if !v.is_finite() || v < 0.0 {
+            return bad(format!(
+                "b_min_kpc must be a finite non-negative number, got {v}"
+            ));
+        }
+    }
+    if let Some(v) = req.b_max_kpc {
+        if !v.is_finite() || v < 0.0 {
+            return bad(format!(
+                "b_max_kpc must be a finite non-negative number, got {v}"
+            ));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (req.b_min_kpc, req.b_max_kpc) {
+        if lo > 0.0 && hi > 0.0 && hi < lo {
+            return bad(format!("b_max_kpc ({hi}) must be >= b_min_kpc ({lo})"));
+        }
+    }
+
     let model = match resolve_ionization_model(req.model.as_deref()) {
         Ok(m) => m,
         Err(resp) => return *resp,
@@ -1396,7 +1431,7 @@ pub(crate) async fn simulation_cast_survey_handler(
     };
 
     let cfg = SurveyConfig {
-        n_rays: req.n_rays.unwrap_or(DEFAULT_SURVEY_RAYS),
+        n_rays,
         b_min_kpc: req.b_min_kpc.unwrap_or(0.0),
         b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
         seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),

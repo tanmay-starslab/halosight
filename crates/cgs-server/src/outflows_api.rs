@@ -281,8 +281,28 @@ pub async fn outflows_dtb_handler(
 
 /// `GET /api/outflows/benchmarks` — Literature scaling relations (Nelson+19, Kim+20, Xu+22, Heckman+15).
 pub async fn outflows_benchmarks_handler(Query(q): Query<BenchmarksQuery>) -> Response {
-    let m_star = q.m_star_msun.unwrap_or(1.0e10).clamp(1.0e7, 1.0e12);
-    let sigma_sfr = q.sigma_sfr.unwrap_or(0.5).clamp(1.0e-4, 200.0);
+    let raw_m_star = q.m_star_msun.unwrap_or(1.0e10);
+    if !raw_m_star.is_finite() || raw_m_star <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'm_star_msun' must be a finite positive number, got {raw_m_star}")
+            })),
+        )
+            .into_response();
+    }
+    let raw_sigma_sfr = q.sigma_sfr.unwrap_or(0.5);
+    if !raw_sigma_sfr.is_finite() || raw_sigma_sfr <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'sigma_sfr' must be a finite positive number, got {raw_sigma_sfr}")
+            })),
+        )
+            .into_response();
+    }
+    let m_star = raw_m_star.clamp(1.0e7, 1.0e12);
+    let sigma_sfr = raw_sigma_sfr.clamp(1.0e-4, 200.0);
     let bundle: OutflowBenchmarksBundle = builtin_outflow_benchmarks(m_star, sigma_sfr);
     (StatusCode::OK, Json(bundle)).into_response()
 }

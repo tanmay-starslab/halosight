@@ -17,8 +17,8 @@ use axum::{
 };
 use cgs_core::chem_evo::{
     builtin_chem_benchmarks, evolve_chemical_model, extract_snapshot_metal_budget,
-    format_chem_apj_latex, format_chem_csv, ChemBenchmarksBundle, ChemEvoRequest, ChemEvoResult,
-    MetalBudgetResult,
+    format_chem_apj_latex, format_chem_csv, ChemBenchmarksBundle, ChemEvoPreset, ChemEvoRequest,
+    ChemEvoResult, MetalBudgetResult,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -41,11 +41,74 @@ pub struct ChemExportResponse {
     pub apj_latex: Option<String>,
 }
 
+fn validate_chem_evo_request(req: &ChemEvoRequest) -> Result<(), String> {
+    if let Some(preset) = req.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if ChemEvoPreset::from_name(preset).is_none() {
+            return Err(format!("Unknown chemical evolution preset '{preset}'"));
+        }
+    }
+    if let Some(src) = req.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !src.eq_ignore_ascii_case("preset") && !src.eq_ignore_ascii_case("active") {
+            return Err(format!(
+                "Invalid source '{src}'. Expected 'preset' or 'active'"
+            ));
+        }
+    }
+    let check_non_neg = |name: &str, opt: Option<f64>| -> Result<(), String> {
+        if let Some(v) = opt {
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("{name} must be a finite non-negative number, got {v}"));
+            }
+        }
+        Ok(())
+    };
+    let check_pos = |name: &str, opt: Option<f64>| -> Result<(), String> {
+        if let Some(v) = opt {
+            if !v.is_finite() || v <= 0.0 {
+                return Err(format!("{name} must be a finite positive number, got {v}"));
+            }
+        }
+        Ok(())
+    };
+    let check_unit = |name: &str, opt: Option<f64>| -> Result<(), String> {
+        if let Some(v) = opt {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!("{name} must be finite in [0, 1], got {v}"));
+            }
+        }
+        Ok(())
+    };
+
+    check_non_neg("sfe_gyr_inv", req.sfe_gyr_inv)?;
+    check_non_neg("eta_m", req.eta_m)?;
+    check_pos("tau_ia_myr", req.tau_ia_myr)?;
+    check_unit("f_dust", req.f_dust)?;
+    check_unit("f_esc", req.f_esc)?;
+    check_non_neg("inflow_mass_msun", req.inflow_mass_msun)?;
+    check_pos("inflow_timescale_gyr", req.inflow_timescale_gyr)?;
+    check_non_neg("initial_gas_msun", req.initial_gas_msun)?;
+    check_non_neg("recycle_rate_gyr_inv", req.recycle_rate_gyr_inv)?;
+    check_pos("t_max_gyr", req.t_max_gyr)?;
+    check_non_neg("quench_time_gyr", req.quench_time_gyr)?;
+    check_non_neg("vms_nitrogen_boost", req.vms_nitrogen_boost)?;
+    if let Some(0) = req.n_steps {
+        return Err("n_steps must be >= 1".to_string());
+    }
+    Ok(())
+}
+
 /// `POST /api/chem/evolve` — Multi-zone RK4 chemical evolution integration.
 pub async fn chem_evolve_handler(
     State(state): State<AppState>,
     Json(req): Json<ChemEvoRequest>,
 ) -> Response {
+    if let Err(msg) = validate_chem_evo_request(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
     let use_active = req
         .source
         .as_deref()
@@ -82,6 +145,13 @@ pub async fn chem_metal_budget_handler(
     State(state): State<AppState>,
     Json(req): Json<ChemEvoRequest>,
 ) -> Response {
+    if let Err(msg) = validate_chem_evo_request(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
     let use_active = req
         .source
         .as_deref()
@@ -133,6 +203,28 @@ pub async fn chem_export_handler(
     State(state): State<AppState>,
     Json(req): Json<ChemExportRequest>,
 ) -> Response {
+    if let Err(msg) = validate_chem_evo_request(&req.params) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    let fmt_mode = req
+        .format
+        .as_deref()
+        .unwrap_or("both")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(fmt_mode.as_str(), "" | "csv" | "latex" | "apj" | "both") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported export format '{fmt_mode}'. Supported: csv, latex, apj, both")
+            })),
+        )
+            .into_response();
+    }
     let use_active = req
         .params
         .source
@@ -143,12 +235,6 @@ pub async fn chem_export_handler(
     } else {
         None
     };
-    let fmt_mode = req
-        .format
-        .as_deref()
-        .unwrap_or("both")
-        .trim()
-        .to_ascii_lowercase();
     let params = req.params;
 
     let res = tokio::task::spawn_blocking(move || {
