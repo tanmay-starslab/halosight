@@ -150,6 +150,7 @@ export interface LabsHubToolkitCallbacks {
   onPopOutToolkit?: (toolkitId: string) => void;
   onFloatToolkit?: (toolkitId: string) => void;
   onOpenToolkit?: (toolkitId: string) => void;
+  onOpenBackendSettings?: (toolkitId?: string) => void;
 }
 
 export type LabsHubModalOptions = LabsHubActions & LabsHubToolkitCallbacks;
