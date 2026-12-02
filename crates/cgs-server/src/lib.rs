@@ -5,6 +5,7 @@ pub mod agn_smbh_api;
 pub mod ai_workspace;
 pub mod arepo_sublink_toolkit_api;
 pub mod athena_toolkit_api;
+pub mod backends_api;
 pub mod bayesian_api;
 pub mod blazar_neutrino_api;
 pub mod blind_finder_api;
@@ -348,6 +349,7 @@ pub struct AppState {
     pub remote_ssh: remote_ssh::RemoteSshManager,
     pub notebook: jupyter_bridge::NotebookBridgeState,
     pub terminal: terminal_api::TerminalState,
+    pub backends: backends_api::BackendsState,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
@@ -379,6 +381,7 @@ impl AppState {
         let samp_http_client = vo_api::build_samp_loopback_client();
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
+        let backends = backends_api::BackendsState::new(cache_dir_buf.clone());
         let auth_token = std::env::var("CGS_AUTH_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())
@@ -432,6 +435,7 @@ impl AppState {
             notebook: jupyter_bridge::NotebookBridgeState::new()
                 .with_token_protected(auth_token.is_some()),
             terminal: terminal_api::TerminalState::new(),
+            backends,
             auth_token,
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
@@ -1251,6 +1255,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/ions", get(routes_system::ions_handler))
         .route("/api/emission-lines", get(routes_system::emission_lines_handler))
         .route("/api/fs/list", get(routes_system::fs_list_handler))
+        // Scientific Backends & Upstream Dependency Manager (Phase A1)
+        .route("/api/backends/status", get(backends_api::backends_status_handler))
+        .route("/api/backends/mode", post(backends_api::backends_mode_handler))
         // Cloudy Ionization, Absorption Kinematics, Radial Profiles, Raycast & Spectra
         .route("/api/cloudy/models", get(routes_spectra::cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(routes_spectra::cloudy_ion_locus_handler))
