@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import math
+import numbers
 import re
 import threading
 import types
@@ -926,7 +927,7 @@ _MAX_LOG10_MHALO_MSUN = 25.0
 
 
 def _require_finite(val: Any, name: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or not isinstance(val, numbers.Real):
         raise ValueError(f"{name} must be a finite number, got {val!r}")
     fval = float(val)
     if not math.isfinite(fval):

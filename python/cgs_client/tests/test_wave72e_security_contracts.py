@@ -236,3 +236,43 @@ def test_rpc_caps_skipped_notifications():
     with pytest.raises(ConnectionError, match="skipped notifications"):
         client._rpc("get_state")
     assert len(client.notifications) == MAX_SKIPPED_NOTIFICATIONS
+
+
+def test_numpy_numeric_scalars_accepted_and_nonfinite_or_bool_rejected():
+    np = pytest.importorskip("numpy")
+    from cgs_client.client import (
+        _encode_query_params,
+        _validate_finite_float,
+        _validate_positive_int,
+        _validate_vec3,
+    )
+
+    assert _validate_finite_float(np.float32(1.5), "x") == pytest.approx(1.5)
+    assert _validate_finite_float(np.int64(7), "x") == 7.0
+    assert _validate_vec3(np.array([1.0, -2.5, 3.25], dtype=np.float32), "start_kpc") == [
+        pytest.approx(1.0),
+        pytest.approx(-2.5),
+        pytest.approx(3.25),
+    ]
+    ival = _validate_positive_int(np.int64(64), "nx")
+    assert ival == 64 and type(ival) is int
+
+    # Tools SDK also accepts finite NumPy scalars
+    rest = compute_rest_wavelength(np.float32(2431.34), np.float64(1.0))
+    assert rest["rest_wavelength_angstrom"] == pytest.approx(1215.67, rel=1e-4)
+
+    # Reject NumPy NaN, Inf, and bool_
+    with pytest.raises(ValueError):
+        _validate_finite_float(np.float32("nan"), "x")
+    with pytest.raises(ValueError):
+        _validate_finite_float(np.float64("inf"), "x")
+    with pytest.raises(ValueError):
+        _validate_finite_float(np.bool_(True), "x")
+    with pytest.raises(ValueError):
+        _validate_positive_int(np.bool_(True), "nx")
+    with pytest.raises(ValueError):
+        _encode_query_params({"z": np.float32("nan")})
+    with pytest.raises(ValueError):
+        compute_rest_wavelength(np.float32("nan"), 0.5)
+    with pytest.raises(ValueError):
+        compute_rest_wavelength(np.bool_(True), 0.5)  # type: ignore[arg-type]

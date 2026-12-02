@@ -13,6 +13,7 @@ import collections
 import hashlib
 import json
 import math
+import numbers
 import os
 import re
 import socket
@@ -150,7 +151,7 @@ def _validate_finite_float(
     min_val: float | None = None,
     exclusive_min: bool = False,
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     fval = float(value)
     if not math.isfinite(fval):
@@ -169,13 +170,14 @@ def _validate_positive_int(
     *,
     max_val: int | None = None,
 ) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
-    if value < 1:
-        raise ValueError(f"{name} must be >= 1, got {value}")
-    if max_val is not None and value > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {value}")
-    return value
+    ival = int(value)
+    if ival < 1:
+        raise ValueError(f"{name} must be >= 1, got {ival}")
+    if max_val is not None and ival > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {ival}")
+    return ival
 
 
 def _validate_vec3(value: Sequence[float], name: str) -> list[float]:
@@ -192,7 +194,7 @@ def _encode_query_params(query: dict[str, Any]) -> dict[str, str]:
     for k, v in query.items():
         if v is None:
             continue
-        if isinstance(v, float) and not math.isfinite(v):
+        if isinstance(v, numbers.Real) and not isinstance(v, bool) and not math.isfinite(float(v)):
             raise ValueError(f"Query parameter '{k}' must be finite, got {v!r}")
         clean_q[k] = str(v)
     return clean_q
