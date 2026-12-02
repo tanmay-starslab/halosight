@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# HaloSight — Zero-Friction Slurm HPC Compute Node Launcher
+# Auto-picks a free TCP port, prints the exact SSH tunnel command, and
+# launches cgs-server via Apptainer/Singularity or a local binary.
+
+set -euo pipefail
+
+SCRIPT_NAME="$(basename "$0")"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+BIND_HOST="127.0.0.1"
+PORT=""
+LOCAL_PORT=""
+LOGIN_HOST="${HALOSIGHT_LOGIN_HOST:-}"
+SSH_USER="${USER:-$(id -un 2>/dev/null || echo user)}"
+APPTAINER_IMG=""
+BINARY_PATH="${CGS_SERVER_BIN:-}"
+SNAPSHOT="${CGS_SNAPSHOT:-}"
+CACHE_DIR="${CGS_CACHE_DIR:-}"
+DATA_DIR=""
+UI_DIR="${CGS_UI_DIR:-}"
+PORTALS_DIR="${CGS_PORTALS_DIR:-}"
+DRY_RUN=0
+
+usage() {
+    cat <<EOF
+HaloSight HPC Launcher (${SCRIPT_NAME})
+
+Launch HaloSight (cgs-server) on a Slurm compute node, auto-select a free port,
+and print the exact SSH port-forwarding command for your local workstation.
+
+Usage:
+  ${SCRIPT_NAME} [OPTIONS]
+
+Options:
+  --apptainer <IMAGE.sif>   Run HaloSight inside an Apptainer/Singularity image
+  --binary <PATH>           Path to local cgs-server binary (default: auto-detect)
+  --port <PORT>             Compute-node TCP port (default: auto-pick free port)
+  --local-port <PORT>       Local workstation port for SSH tunnel (default: same as --port)
+  --bind <HOST>             Bind host on compute node (default: 127.0.0.1)
+  --login-host <HOST>       Cluster login hostname for SSH tunnel (auto-detected for Sol/Perlmutter/Frontera)
+  --user <USERNAME>         SSH username for tunnel command (default: \$USER)
+  --snapshot <SPEC>         Optional preset or snapshot path (sets CGS_SNAPSHOT)
+  --cache-dir <DIR>         Writable cache dir (default: \$SLURM_TMPDIR or \$TMPDIR)
+  --data-dir <DIR>          Host directory to bind-mount into Apptainer container
+  --ui-dir <DIR>            Override CGS_UI_DIR for local binary mode
+  --portals-dir <DIR>       Override CGS_PORTALS_DIR for local binary mode
+  --dry-run                 Print tunnel and launch commands without starting cgs-server
+  -h, --help                Show this help message and exit 0
+
+Examples:
+  # Local binary on a Slurm interactive allocation:
+  ${SCRIPT_NAME} --snapshot demo-cgm
+
+  # Apptainer image on ASU Sol / NERSC Perlmutter / TACC Frontera:
+  ${SCRIPT_NAME} --apptainer ./halosight.sif --data-dir /scratch/\$USER
+EOF
+}
+
+pick_free_port() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PY'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+        return 0
+    fi
+    # POSIX fallback if python3 is absent
+    local candidate
+    for candidate in $(seq 18790 18990); do
+        if ! (echo >/dev/tcp/127.0.0.1/"$candidate") 2>/dev/null; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    echo "18790"
+}
+
+detect_node_host() {
+    if [ -n "${SLURMD_NODENAME:-}" ]; then
+        printf '%s\n' "$SLURMD_NODENAME"
+    else
+        hostname -s 2>/dev/null || hostname 2>/dev/null || echo "localhost"
+    fi
+}
+
+detect_login_host() {
+    if [ -n "$LOGIN_HOST" ]; then
+        printf '%s\n' "$LOGIN_HOST"
+        return 0
+    fi
+    local cluster="${SLURM_CLUSTER_NAME:-}"
+    local fqdn
+    fqdn="$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo "")"
+    case "${cluster}:${fqdn}" in
+        *sol*|*rc.asu.edu*|*asu.edu*)
+            echo "sol.asu.edu"
+            ;;
+        *perlmutter*|*nersc.gov*)
+            echo "perlmutter.nersc.gov"
+            ;;
+        *frontera*|*tacc.utexas.edu*)
+            echo "frontera.tacc.utexas.edu"
+            ;;
+        *)
+            echo "<cluster-login-host>"
+            ;;
+    esac
+}
+
+resolve_local_binary() {
+    if [ -n "$BINARY_PATH" ]; then
+        printf '%s\n' "$BINARY_PATH"
+        return 0
+    fi
+    if [ -x "${REPO_ROOT}/target/release/cgs-server" ]; then
+        printf '%s\n' "${REPO_ROOT}/target/release/cgs-server"
+        return 0
+    fi
+    if command -v cgs-server >/dev/null 2>&1; then
+        command -v cgs-server
+        return 0
+    fi
+    return 1
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --apptainer|--sif)
+            [ "$#" -ge 2 ] || { echo "Error: $1 requires a path to a .sif image" >&2; exit 2; }
+            APPTAINER_IMG="$2"
+            shift 2
+            ;;
+        --binary)
+            [ "$#" -ge 2 ] || { echo "Error: --binary requires a path" >&2; exit 2; }
+            BINARY_PATH="$2"
+            shift 2
+            ;;
+        --port)
+            [ "$#" -ge 2 ] || { echo "Error: --port requires a port number" >&2; exit 2; }
+            PORT="$2"
+            shift 2
+            ;;
+        --local-port)
+            [ "$#" -ge 2 ] || { echo "Error: --local-port requires a port number" >&2; exit 2; }
+            LOCAL_PORT="$2"
+            shift 2
+            ;;
+        --bind)
+            [ "$#" -ge 2 ] || { echo "Error: --bind requires a host address" >&2; exit 2; }
+            BIND_HOST="$2"
+            shift 2
+            ;;
+        --login-host)
+            [ "$#" -ge 2 ] || { echo "Error: --login-host requires a hostname" >&2; exit 2; }
+            LOGIN_HOST="$2"
+            shift 2
+            ;;
+        --user)
+            [ "$#" -ge 2 ] || { echo "Error: --user requires a username" >&2; exit 2; }
+            SSH_USER="$2"
+            shift 2
+            ;;
+        --snapshot)
+            [ "$#" -ge 2 ] || { echo "Error: --snapshot requires a preset or path" >&2; exit 2; }
+            SNAPSHOT="$2"
+            shift 2
+            ;;
+        --cache-dir)
+            [ "$#" -ge 2 ] || { echo "Error: --cache-dir requires a directory" >&2; exit 2; }
+            CACHE_DIR="$2"
+            shift 2
+            ;;
+        --data-dir)
+            [ "$#" -ge 2 ] || { echo "Error: --data-dir requires a directory" >&2; exit 2; }
+            DATA_DIR="$2"
+            shift 2
+            ;;
+        --ui-dir)
+            [ "$#" -ge 2 ] || { echo "Error: --ui-dir requires a directory" >&2; exit 2; }
+            UI_DIR="$2"
+            shift 2
+            ;;
+        --portals-dir)
+            [ "$#" -ge 2 ] || { echo "Error: --portals-dir requires a directory" >&2; exit 2; }
+            PORTALS_DIR="$2"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown option '$1' (run '${SCRIPT_NAME} --help' for usage)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$PORT" ]; then
+    PORT="$(pick_free_port)"
+fi
+
+case "$PORT" in
+    ''|*[!0-9]*)
+        echo "Error: --port must be a numeric TCP port (got '${PORT}')" >&2
+        exit 2
+        ;;
+esac
+
+if [ -z "$LOCAL_PORT" ]; then
+    LOCAL_PORT="$PORT"
+fi
+
+if [ -z "$CACHE_DIR" ]; then
+    BASE_TMP="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}"
+    CACHE_DIR="${BASE_TMP}/halosight-cache-${SSH_USER}"
+fi
+
+NODE_HOST="$(detect_node_host)"
+RESOLVED_LOGIN_HOST="$(detect_login_host)"
+TUNNEL_CMD="ssh -N -L ${LOCAL_PORT}:${NODE_HOST}:${PORT} ${SSH_USER}@${RESOLVED_LOGIN_HOST}"
+
+cat <<EOF
+========================================================================
+HaloSight HPC Session
+  Compute node : ${NODE_HOST}
+  Server bind  : ${BIND_HOST}:${PORT}
+  Cache dir    : ${CACHE_DIR}
+  Slurm job    : ${SLURM_JOB_ID:-interactive/non-slurm}
+
+Run this SSH tunnel on your local workstation:
+  ${TUNNEL_CMD}
+
+Then open HaloSight in your local browser:
+  http://127.0.0.1:${LOCAL_PORT}
+========================================================================
+EOF
+
+if [ -n "$APPTAINER_IMG" ]; then
+    RUNTIME_BIN=""
+    if command -v apptainer >/dev/null 2>&1; then
+        RUNTIME_BIN="apptainer"
+    elif command -v singularity >/dev/null 2>&1; then
+        RUNTIME_BIN="singularity"
+    elif [ "$DRY_RUN" -eq 1 ]; then
+        RUNTIME_BIN="apptainer"
+    else
+        echo "Error: neither 'apptainer' nor 'singularity' was found in PATH" >&2
+        exit 127
+    fi
+
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$APPTAINER_IMG" ]; then
+        echo "Error: Apptainer image not found: ${APPTAINER_IMG}" >&2
+        exit 1
+    fi
+
+    CMD=("$RUNTIME_BIN" "run")
+    if [ -n "$DATA_DIR" ]; then
+        CMD+=("--bind" "${DATA_DIR}:${DATA_DIR}")
+    fi
+    CMD+=("--bind" "${CACHE_DIR}:${CACHE_DIR}")
+    CMD+=("$APPTAINER_IMG" "--bind" "$BIND_HOST" "--port" "$PORT" "--cache-dir" "$CACHE_DIR")
+    if [ -n "$SNAPSHOT" ]; then
+        CMD+=("--snapshot" "$SNAPSHOT")
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'Dry-run command: '
+        printf '%q ' "${CMD[@]}"
+        printf '\n'
+        exit 0
+    fi
+
+    mkdir -p "$CACHE_DIR"
+    exec "${CMD[@]}"
+else
+    if ! SERVER_BIN="$(resolve_local_binary)"; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            SERVER_BIN="cgs-server"
+        else
+            echo "Error: cgs-server binary not found. Pass --binary <path>, build with 'cargo build --release --bin cgs-server', or use --apptainer <image.sif>." >&2
+            exit 127
+        fi
+    fi
+
+    RESOLVED_UI_DIR="${UI_DIR:-${REPO_ROOT}/ui/dist}"
+    RESOLVED_PORTALS_DIR="${PORTALS_DIR:-${REPO_ROOT}/portals}"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'Dry-run command: CGS_BIND=%q CGS_UI_DIR=%q CGS_PORTALS_DIR=%q CGS_CACHE_DIR=%q' \
+            "${BIND_HOST}:${PORT}" "$RESOLVED_UI_DIR" "$RESOLVED_PORTALS_DIR" "$CACHE_DIR"
+        if [ -n "$SNAPSHOT" ]; then
+            printf ' CGS_SNAPSHOT=%q' "$SNAPSHOT"
+        fi
+        printf ' %q\n' "$SERVER_BIN"
+        exit 0
+    fi
+
+    mkdir -p "$CACHE_DIR"
+    export CGS_BIND="${BIND_HOST}:${PORT}"
+    export CGS_UI_DIR="$RESOLVED_UI_DIR"
+    export CGS_PORTALS_DIR="$RESOLVED_PORTALS_DIR"
+    export CGS_CACHE_DIR="$CACHE_DIR"
+    if [ -n "$SNAPSHOT" ]; then
+        export CGS_SNAPSHOT="$SNAPSHOT"
+    fi
+    exec "$SERVER_BIN"
+fi

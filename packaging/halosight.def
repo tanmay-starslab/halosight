@@ -1,0 +1,163 @@
+# HaloSight — Apptainer / Singularity HPC Container Definition
+# Tested targets: ASU Sol, NERSC Perlmutter, TACC Frontera
+#
+# Build (from repository root):
+#   apptainer build halosight.sif packaging/halosight.def
+#
+# Run on a Slurm compute node (or via scripts/halosight-hpc):
+#   apptainer run --bind /scratch:/scratch halosight.sif --port 8790
+
+Bootstrap: docker
+From: node:20-bookworm-slim
+Stage: ui-builder
+
+%files
+    ui /build/ui
+
+%post
+    cd /build/ui
+    npm ci --no-audit --no-fund
+    npm run build
+
+# ---------------------------------------------------------------------------
+Bootstrap: docker
+From: rust:1-bookworm
+Stage: rust-builder
+
+%files
+    Cargo.toml /build/Cargo.toml
+    crates /build/crates
+
+%post
+    cd /build
+    cargo build --release --bin cgs-server --bin cgs
+
+# ---------------------------------------------------------------------------
+Bootstrap: docker
+From: debian:bookworm-slim
+Stage: final
+
+%labels
+    Author Tanmay Singh <tsingh65@asu.edu>
+    Application HaloSight
+    Version 0.6.0
+    License MIT
+    Source https://github.com/tanmay-starslab/halosight
+    HPC_Targets ASU Sol, NERSC Perlmutter, TACC Frontera
+
+%help
+    HaloSight (cgs-server) Apptainer/Singularity image for Slurm HPC clusters
+    (ASU Sol, NERSC Perlmutter, TACC Frontera).
+
+    Usage:
+      apptainer run halosight.sif [OPTIONS]
+
+    Options:
+      --bind <HOST[:PORT]>    Bind host or host:port (default: 127.0.0.1)
+      --port <PORT>           TCP port to listen on (default: 8790)
+      --snapshot <SPEC>       Optional preset name or snapshot path (CGS_SNAPSHOT)
+      --cache-dir <DIR>       Writable SSD/tmp cache directory (default: $TMPDIR/halosight-cache-$USER)
+      -h, --help              Show this help message and exit
+
+    Environment variables:
+      CGS_BIND                Full bind address (overrides --bind/--port if no flags given)
+      CGS_SNAPSHOT            Optional preset or snapshot path
+      CGS_CACHE_DIR           Writable cache directory
+      CGS_AUTH_TOKEN          Optional bearer token for authenticated remote sessions
+      RUST_LOG                Tracing filter (default: info)
+
+%files from ui-builder
+    /build/ui/dist /opt/halosight/ui/dist
+
+%files from rust-builder
+    /build/target/release/cgs-server /usr/local/bin/cgs-server
+    /build/target/release/cgs /usr/local/bin/cgs
+
+%files
+    portals /opt/halosight/portals
+
+%post
+    apt-get update \
+        && apt-get install -y --no-install-recommends ca-certificates curl \
+        && rm -rf /var/lib/apt/lists/*
+    chmod 755 /usr/local/bin/cgs-server /usr/local/bin/cgs
+    chmod -R a+rX /opt/halosight
+
+%environment
+    export CGS_UI_DIR="/opt/halosight/ui/dist"
+    export CGS_PORTALS_DIR="/opt/halosight/portals"
+    export RUST_LOG="${RUST_LOG:-info}"
+
+%runscript
+    set -eu
+
+    BIND_HOST="127.0.0.1"
+    BIND_PORT="8790"
+    EXPLICIT_BIND=""
+    SNAPSHOT="${CGS_SNAPSHOT:-}"
+    CACHE_DIR="${CGS_CACHE_DIR:-${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/halosight-cache-${USER:-hpc}}"
+
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --bind)
+                [ "$#" -ge 2 ] || { echo "Error: --bind requires an argument" >&2; exit 2; }
+                EXPLICIT_BIND="$2"
+                shift 2
+                ;;
+            --port)
+                [ "$#" -ge 2 ] || { echo "Error: --port requires an argument" >&2; exit 2; }
+                BIND_PORT="$2"
+                shift 2
+                ;;
+            --snapshot)
+                [ "$#" -ge 2 ] || { echo "Error: --snapshot requires an argument" >&2; exit 2; }
+                SNAPSHOT="$2"
+                shift 2
+                ;;
+            --cache-dir)
+                [ "$#" -ge 2 ] || { echo "Error: --cache-dir requires an argument" >&2; exit 2; }
+                CACHE_DIR="$2"
+                shift 2
+                ;;
+            -h|--help)
+                cat <<'EOF'
+HaloSight Apptainer Runtime (cgs-server)
+Usage: apptainer run halosight.sif [--bind HOST[:PORT]] [--port PORT] [--snapshot SPEC] [--cache-dir DIR]
+EOF
+                exit 0
+                ;;
+            *)
+                echo "Error: unknown option '$1' (use --help for usage)" >&2
+                exit 2
+                ;;
+        esac
+    done
+
+    if [ -n "$EXPLICIT_BIND" ]; then
+        case "$EXPLICIT_BIND" in
+            *:*) CGS_BIND="$EXPLICIT_BIND" ;;
+            *)   CGS_BIND="${EXPLICIT_BIND}:${BIND_PORT}" ;;
+        esac
+    elif [ -n "${CGS_BIND:-}" ]; then
+        CGS_BIND="${CGS_BIND}"
+    else
+        CGS_BIND="${BIND_HOST}:${BIND_PORT}"
+    fi
+
+    mkdir -p "$CACHE_DIR"
+
+    export CGS_BIND
+    export CGS_UI_DIR="${CGS_UI_DIR:-/opt/halosight/ui/dist}"
+    export CGS_PORTALS_DIR="${CGS_PORTALS_DIR:-/opt/halosight/portals}"
+    export CGS_CACHE_DIR="$CACHE_DIR"
+    if [ -n "$SNAPSHOT" ]; then
+        export CGS_SNAPSHOT="$SNAPSHOT"
+    fi
+
+    exec /usr/local/bin/cgs-server
+
+%test
+    test -x /usr/local/bin/cgs-server
+    test -x /usr/local/bin/cgs
+    test -f /opt/halosight/ui/dist/index.html
+    test -d /opt/halosight/portals
