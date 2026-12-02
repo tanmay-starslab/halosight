@@ -1092,3 +1092,50 @@ def test_wave72c_sdk_parity_methods_and_error_hardening() -> None:
     with mock.patch.object(c._opener, "open", return_value=nan_resp):
         with pytest.raises(CgsError, match="Invalid JSON response"):
             c._request_json("GET", "/api/test")
+def test_toolkits_31_40_sdk_run_aliases_and_voigtfit_kwargs() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True, "path": path, "body": body}
+
+    toolkits = (
+        "galapy",
+        "rbcodes",
+        "galax",
+        "halox",
+        "msaexp",
+        "pyigm",
+        "pianistpy",
+        "linetools",
+        "voigtfit",
+        "thor",
+    )
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        for tk in toolkits:
+            fn_a = getattr(c, f"{tk}_run")
+            fn_b = getattr(c, f"run_{tk}")
+            fn_a(preset_id="demo_a")
+            fn_b(preset_id="demo_b")
+        c.voigtfit_run(
+            preset_id="sub_dla_z18",
+            lsf_mode="cos_g160m_lp4",
+            fit_temperature=True,
+            line_tags=["HI_1215", "CIV_1548"],
+        )
+
+    assert len(calls) == 2 * len(toolkits) + 1
+    for i, tk in enumerate(toolkits):
+        assert calls[2 * i] == ("POST", f"/api/toolkits/{tk}/run", {"preset_id": "demo_a"})
+        assert calls[2 * i + 1] == ("POST", f"/api/toolkits/{tk}/run", {"preset_id": "demo_b"})
+    assert calls[-1] == (
+        "POST",
+        "/api/toolkits/voigtfit/run",
+        {
+            "preset_id": "sub_dla_z18",
+            "lsf_mode": "cos_g160m_lp4",
+            "fit_temperature": True,
+            "line_tags": ["HI_1215", "CIV_1548"],
+        },
+    )

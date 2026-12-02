@@ -172,7 +172,7 @@ function sameState(a, b) { return encodeTF({...a, preset: null}) === encodeTF({.
 export function histogram(cube, vmin, vmax, win = [vmin, vmax], bins = 128, stride = 1) {
   const qc = new Float64Array(256);
   for (let i = 0; i < cube.length; i += stride) qc[cube[i]]++;
-  const counts = new Float64Array(bins), s = (vmax - vmin) / 254, ws = win[1] - win[0];
+  const counts = new Float64Array(bins), s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9);
   for (let q = 1; q < 256; q++) { if (!qc[q]) continue; const v = vmin + (q - 1) * s, x = (v - win[0]) / ws;
     if (x < 0 || x > 1) continue; counts[Math.min(bins - 1, Math.floor(x * bins))] += qc[q]; }
   return {counts, logc: normLog(counts)}; }
@@ -190,13 +190,13 @@ export function gradAt(cube, n, vmin, vmax, x, y, z) {
 /* 2D histogram (value × normalised gradient) for the 2D editor: counts[gb][vb] over win × [0, gmax], logc as above;
    p99 = the 99th percentile of |∇ log v| (a suggested gmax). stride subsamples along each axis. */
 export function histogram2D(cube, n, vmin, vmax, win = [vmin, vmax], gmax = GMAX_DEFAULT, vbins = 128, gbins = 32, stride = 2) {
-  const counts = new Float64Array(vbins * gbins), s = (vmax - vmin) / 254, ws = win[1] - win[0], gh = new Float64Array(1024);
+  const counts = new Float64Array(vbins * gbins), s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9), gm = Math.max(gmax, 1e-9), gh = new Float64Array(1024);
   let ng = 0;
   for (let z = 1; z < n - 1; z += stride) for (let y = 1; y < n - 1; y += stride) for (let x = 1; x < n - 1; x += stride) {
     const g = gradAt(cube, n, vmin, vmax, x, y, z); if (g < 0) continue;
     gh[Math.min(1023, Math.floor(g / 4 * 1024))]++; ng++;          /* percentile table over 0..4 dex/voxel */
     const v = vmin + (cube[(z * n + y) * n + x] - 1) * s, xv = (v - win[0]) / ws; if (xv < 0 || xv > 1) continue;
-    const vb = Math.min(vbins - 1, Math.floor(xv * vbins)), gb = Math.min(gbins - 1, Math.floor(Math.min(g / gmax, 1) * gbins));
+    const vb = Math.min(vbins - 1, Math.floor(xv * vbins)), gb = Math.min(gbins - 1, Math.floor(Math.min(g / gm, 1) * gbins));
     counts[gb * vbins + vb]++; }
   let p99 = 0, acc = 0; for (let i = 0; i < 1024; i++) { acc += gh[i]; if (acc >= 0.99 * ng) { p99 = (i + 1) / 1024 * 4; break; } }
   return {counts, logc: normLog(counts), vbins, gbins, p99}; }

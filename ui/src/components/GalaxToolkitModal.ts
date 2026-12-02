@@ -2,7 +2,7 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
@@ -1675,9 +1675,9 @@ export class GalaxToolkitModal {
 
     ctx.font = `11px ${UI_SANS}`;
     ctx.fillStyle = pal.gradM;
-    ctx.fillText('|\u2202r/\u2202M_vir|', padL + 6, 16);
+    drawMathText(ctx, '|\u2202r/\u2202M_{vir}|', padL + 6, 16, { color: pal.gradM, align: 'left' });
     ctx.fillStyle = pal.gradRs;
-    ctx.fillText('|\u2202r/\u2202R_s|', padL + 100, 16);
+    drawMathText(ctx, '|\u2202r/\u2202R_{s}|', padL + 100, 16, { color: pal.gradRs, align: 'left' });
     ctx.fillStyle = pal.text;
     ctx.fillText('Time t (Gyr)', padL + pw * 0.42, h - 10);
     ctx.fillText(yMax.toFixed(1), 6, padT + 8);

@@ -3,7 +3,7 @@ import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
@@ -1421,10 +1421,16 @@ export class EazySextractorToolkitModal {
     // Legend top-right
     ctx.textAlign = 'right';
     ctx.fillStyle = th.emerald;
-    ctx.fillText(`z_peak = ${eazy.z_peak.toFixed(2)}`, padL + pw - 8, padT + 14);
+    drawMathText(ctx, `z_{peak} = ${eazy.z_peak.toFixed(2)}`, padL + pw - 8, padT + 14, {
+      color: th.emerald,
+      align: 'right',
+    });
     if (eazy.z_true_ref !== null) {
       ctx.fillStyle = th.amber;
-      ctx.fillText(`z_ref = ${eazy.z_true_ref.toFixed(2)}`, padL + pw - 8, padT + 28);
+      drawMathText(ctx, `z_{ref} = ${eazy.z_true_ref.toFixed(2)}`, padL + pw - 8, padT + 28, {
+        color: th.amber,
+        align: 'right',
+      });
     }
   }
 

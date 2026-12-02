@@ -4870,6 +4870,31 @@ mod tests {
             }
             _ => panic!("Expected Pianistpy subcommand"),
         }
+
+        // Verify --status parity across pianistpy, voigtfit, msaexp, and galax
+        for sub in ["pianistpy", "voigtfit", "msaexp", "galax"] {
+            assert!(
+                Cli::try_parse_from(["cgs", sub, "--status", "--json"]).is_ok(),
+                "{sub} must accept --status --json"
+            );
+        }
+
+        // Verify msaexp --preset leaves override flags as None so preset expansion applies
+        let msa_parsed = Cli::try_parse_from(["cgs", "msaexp", "--preset", "ceers_z2_balmer"])
+            .expect("msaexp --preset should parse");
+        match msa_parsed.command {
+            Commands::Msaexp {
+                preset,
+                grating,
+                redshift,
+                ..
+            } => {
+                assert_eq!(preset, "ceers_z2_balmer");
+                assert!(grating.is_none());
+                assert!(redshift.is_none());
+            }
+            _ => panic!("Expected Msaexp subcommand"),
+        }
     }
 
     #[test]

@@ -12,8 +12,46 @@ use axum::{
     Json,
 };
 use cgs_core::msaexp_toolkit::{
-    detect_local_msaexp_bridge, run_msaexp_toolkit, MsaexpToolkitRequest, MsaexpToolkitResult,
+    detect_local_msaexp_bridge, run_msaexp_toolkit, try_msaexp_preset_request,
+    MsaexpToolkitRequest, MsaexpToolkitResult,
 };
+
+fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Some(existing) = base_map.get_mut(&k) {
+                    if existing.is_object() && v.is_object() {
+                        merge_json_objects(existing, v);
+                    } else {
+                        *existing = v;
+                    }
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (base_slot, other) => {
+            *base_slot = other;
+        }
+    }
+}
+
+fn resolve_msaexp_request(raw: serde_json::Value) -> Result<MsaexpToolkitRequest, String> {
+    if !raw.is_object() {
+        return Err("msaexp request body must be a JSON object".to_string());
+    }
+    let base_req = raw
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .and_then(try_msaexp_preset_request)
+        .unwrap_or_default();
+    let mut merged = serde_json::to_value(base_req)
+        .map_err(|e| format!("failed to serialize msaexp preset base: {e}"))?;
+    merge_json_objects(&mut merged, raw);
+    serde_json::from_value::<MsaexpToolkitRequest>(merged)
+        .map_err(|e| format!("invalid msaexp request payload: {e}"))
+}
 
 /// `GET /api/toolkits/msaexp/status`
 pub async fn msaexp_status_handler() -> Response {
@@ -29,7 +67,17 @@ pub async fn msaexp_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/msaexp/run`
-pub async fn msaexp_run_handler(Json(req): Json<MsaexpToolkitRequest>) -> Response {
+pub async fn msaexp_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_msaexp_request(raw) {
+        Ok(req) => req,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<MsaexpToolkitResult, String> {
         run_msaexp_toolkit(&req)
     })
@@ -114,6 +162,23 @@ mod tests {
             .unwrap()
             .contains("msaexp.spectrum.fit_redshift"));
         assert!(val["bibtex"].as_str().unwrap().contains("Brammer2022msaexp"));
+
+        // 1b. Preset-only JSON payload expands ceers_z2_balmer grating and redshift
+        let preset_only_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/msaexp/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "ceers_z2_balmer" }).to_string(),
+            ))
+            .unwrap();
+        let preset_only_resp = app.clone().oneshot(preset_only_req).await.unwrap();
+        assert_eq!(preset_only_resp.status(), StatusCode::OK);
+        let po_bytes = preset_only_resp.into_body().collect().await.unwrap().to_bytes();
+        let po_val: serde_json::Value = serde_json::from_slice(&po_bytes).unwrap();
+        assert_eq!(po_val["preset_id"], "ceers_z2_balmer");
+        assert_eq!(po_val["grating_label"], "G235M/F170LP");
+        assert!((po_val["z_spec"].as_f64().unwrap() - 2.55).abs() < 0.05);
 
         // 2. Invalid requests return 400 BAD_REQUEST
         for invalid_body in [

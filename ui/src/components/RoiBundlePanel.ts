@@ -1,4 +1,5 @@
 import { hashSeed } from '../utils/sharedHelpers';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import { API_BASE, type HostedSightlineEntry } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonSpectrum, IonTransition } from '../types';
@@ -1036,6 +1037,7 @@ export class RoiBundlePanel {
   }
 
   private bindEvents(): void {
+    bindRovingTablist(this.el.querySelector<HTMLElement>('.roi-tabs[role="tablist"]'));
     this.el.querySelector('[data-action="close-roi-panel"]')?.addEventListener('click', () => {
       this.close();
     });

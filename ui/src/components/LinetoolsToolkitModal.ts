@@ -1,4 +1,5 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -635,7 +636,8 @@ export class LinetoolsToolkitModal {
     document.body.appendChild(this.el);
 
     this.keydownHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpen && !this.popoutMode) {
+      if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen && !this.popoutMode) {
+        consumeEscapeEvent(e);
         this.close();
       }
     };

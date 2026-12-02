@@ -592,17 +592,18 @@ impl DetRng {
     }
 }
 
-/// CCM89 (R_V = 3.1) attenuation curve `k(lambda)` for rest-frame wavelength `wave_um`.
+/// CCM89 (R_V = 3.1) attenuation curve `k(lambda)` for rest-frame wavelength `wave_um`
+/// (Cardelli, Clayton & Mathis 1989, ApJ 345, 245, Eqs. 2a-5b).
 fn ccm89_k_lambda(wave_um: f64) -> f64 {
     let w = wave_um.clamp(0.10, 5.0);
     let x = 1.0 / w; // inverse microns
     if x < 1.1 {
-        // Near-IR power law
+        // Near-IR power law (Eqs. 2a-2b)
         let a = 0.574 * x.powf(1.61);
         let b = -0.527 * x.powf(1.61);
         (3.1 * a + b).max(0.05)
     } else if x < 3.3 {
-        // Optical / NIR polynomial
+        // Optical / NIR polynomial (Eqs. 3a-3b)
         let y = x - 1.82;
         let a = 1.0
             + 0.17699 * y
@@ -620,9 +621,26 @@ fn ccm89_k_lambda(wave_um: f64) -> f64 {
             + 5.30260 * y.powi(6)
             - 2.09002 * y.powi(7);
         (3.1 * a + b).max(0.1)
+    } else if x <= 8.0 {
+        // Mid/Near-UV (3.3 <= x <= 8.0 um^-1, Eqs. 4a-4b)
+        let (fa, fb) = if x >= 5.9 {
+            let dx = x - 5.9;
+            (
+                -0.04473 * dx.powi(2) - 0.009779 * dx.powi(3),
+                0.2130 * dx.powi(2) + 0.1207 * dx.powi(3),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let a = 1.752 - 0.316 * x - 0.104 / ((x - 4.67).powi(2) + 0.341) + fa;
+        let b = -3.090 + 1.825 * x + 1.206 / ((x - 4.62).powi(2) + 0.263) + fb;
+        (3.1 * a + b).max(0.1)
     } else {
-        // UV approximation
-        (3.1 + 1.85 * (x - 3.3).min(6.0)).max(3.1)
+        // Far-UV (8.0 < x <= 10.0 um^-1, Eqs. 5a-5b)
+        let dx = x - 8.0;
+        let a = -1.073 - 0.628 * dx + 0.137 * dx.powi(2) - 0.070 * dx.powi(3);
+        let b = 13.670 + 4.257 * dx - 0.420 * dx.powi(2) + 0.374 * dx.powi(3);
+        (3.1 * a + b).max(0.1)
     }
 }
 
@@ -644,6 +662,123 @@ fn line_flux_1e18_to_area_ujy_um(flux_1e18: f64, obs_wave_um: f64) -> f64 {
 fn area_ujy_um_to_line_flux_1e18(area_ujy_um: f64, obs_wave_um: f64) -> f64 {
     let conv = (C_ANGSTROM_S * 1.0e-15) / (obs_wave_um * obs_wave_um).max(1e-6);
     area_ujy_um * conv
+}
+
+/// Curated astrophysical preset metadata + full default request for the `msaexp` toolkit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MsaexpPreset {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub request: MsaexpToolkitRequest,
+}
+
+/// Curated JWST NIRSpec MSA presets matching the HaloSight UI studio and CLI.
+pub fn msaexp_presets() -> Vec<MsaexpPreset> {
+    vec![
+        MsaexpPreset {
+            id: "glass_z7_oiii".to_string(),
+            name: "GLASS-z7 [OIII] Emitter".to_string(),
+            summary: "PRISM/CLEAR z = 7.20 extreme [OIII]4959/5007 + H-beta + [OII]3727 emitter"
+                .to_string(),
+            request: MsaexpToolkitRequest::default(),
+        },
+        MsaexpPreset {
+            id: "jades_gs_z14".to_string(),
+            name: "JADES-GS-z14-0".to_string(),
+            summary: "PRISM/CLEAR z = 14.32 Cosmic Dawn Lyman-alpha break at 1.86 um".to_string(),
+            request: MsaexpToolkitRequest {
+                preset_id: "jades_gs_z14".to_string(),
+                grating: NirspecGrating::PrismClear,
+                true_redshift: 14.32,
+                z_min: 6.0,
+                z_max: 15.0,
+                snr_continuum: 14.0,
+                continuum_ujy: 0.25,
+                line_strength: 0.6,
+                dust_ebv: 0.04,
+                velocity_disp_kms: 70.0,
+                lsf_scale: 1.3,
+                n_spline: 5,
+                seed: 14,
+                ..Default::default()
+            },
+        },
+        MsaexpPreset {
+            id: "gn_z11".to_string(),
+            name: "GN-z11".to_string(),
+            summary: "PRISM/CLEAR z = 10.60 luminous reionization-era galaxy with Ly-alpha break"
+                .to_string(),
+            request: MsaexpToolkitRequest {
+                preset_id: "gn_z11".to_string(),
+                grating: NirspecGrating::PrismClear,
+                true_redshift: 10.6,
+                z_min: 4.0,
+                z_max: 15.0,
+                snr_continuum: 20.0,
+                continuum_ujy: 0.6,
+                line_strength: 0.9,
+                dust_ebv: 0.05,
+                velocity_disp_kms: 90.0,
+                lsf_scale: 1.3,
+                n_spline: 6,
+                seed: 11,
+                ..Default::default()
+            },
+        },
+        MsaexpPreset {
+            id: "ceers_z2_balmer".to_string(),
+            name: "CEERS-z2.55 Balmer Disk".to_string(),
+            summary: "G235M/F170LP z = 2.55 H-beta + [OIII] + H-alpha + [NII] + [SII] Balmer decrement"
+                .to_string(),
+            request: MsaexpToolkitRequest {
+                preset_id: "ceers_z2_balmer".to_string(),
+                grating: NirspecGrating::G235mF170lp,
+                true_redshift: 2.55,
+                z_min: 1.5,
+                z_max: 3.5,
+                snr_continuum: 25.0,
+                continuum_ujy: 1.2,
+                line_strength: 2.0,
+                dust_ebv: 0.35,
+                velocity_disp_kms: 95.0,
+                lsf_scale: 1.2,
+                n_spline: 5,
+                seed: 23,
+                ..Default::default()
+            },
+        },
+        MsaexpPreset {
+            id: "cosmos_z08_pa_alpha".to_string(),
+            name: "COSMOS-z0.85 Pa-alpha".to_string(),
+            summary: "G395M/F290LP z = 0.85 dusty star-forming galaxy with Paschen-alpha at 3.47 um"
+                .to_string(),
+            request: MsaexpToolkitRequest {
+                preset_id: "cosmos_z08_pa_alpha".to_string(),
+                grating: NirspecGrating::G395mF290lp,
+                true_redshift: 0.85,
+                z_min: 0.2,
+                z_max: 2.0,
+                snr_continuum: 28.0,
+                continuum_ujy: 2.4,
+                line_strength: 2.2,
+                dust_ebv: 0.65,
+                velocity_disp_kms: 110.0,
+                lsf_scale: 1.15,
+                n_spline: 5,
+                seed: 85,
+                ..Default::default()
+            },
+        },
+    ]
+}
+
+/// Look up a curated `msaexp` preset by ID.
+pub fn try_msaexp_preset_request(preset_id: &str) -> Option<MsaexpToolkitRequest> {
+    msaexp_presets()
+        .into_iter()
+        .find(|p| p.id == preset_id)
+        .map(|p| p.request)
 }
 
 /// Validate preset identifier against shell/script injection.
@@ -2108,6 +2243,24 @@ mod tests {
         };
         let sub_res = run_msaexp_toolkit(&ok_sub).expect("in-band custom subset should succeed");
         assert_eq!(sub_res.spectrum.len(), 32);
+    }
+
+    #[test]
+    fn ccm89_uv_curve_is_continuous_across_3030_angstrom_and_presets_resolve() {
+        let k_opt = ccm89_k_lambda(0.3031);
+        let k_uv = ccm89_k_lambda(0.3029);
+        assert!(
+            (k_uv - k_opt).abs() < 0.05,
+            "CCM89 must be continuous at x=3.3 (3030 A): k_opt={k_opt}, k_uv={k_uv}"
+        );
+        assert!(
+            ccm89_k_lambda(0.25) > ccm89_k_lambda(0.35),
+            "UV 2500 A must be more attenuated than 3500 A"
+        );
+        let ceers = try_msaexp_preset_request("ceers_z2_balmer").expect("ceers preset must exist");
+        assert_eq!(ceers.grating, NirspecGrating::G235mF170lp);
+        assert!((ceers.true_redshift - 2.55).abs() < 1.0e-9);
+        assert!(try_msaexp_preset_request("nonexistent_preset").is_none());
     }
 
     #[test]
