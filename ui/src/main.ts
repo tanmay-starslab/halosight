@@ -1029,6 +1029,7 @@ function bootstrap(): void {
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalaxToolkit = (): void => {};
   let openVoigtLab = (): void => {};
+  let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
@@ -1597,6 +1598,16 @@ function bootstrap(): void {
       new m.VoigtLabModal({
         getActiveSpectra: () => spectra.getActiveSpectra(),
         onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const voigtfitToolkitModal = createLazyModal(
+    'voigtfitToolkit',
+    () => import('./components/VoigtfitToolkitModal'),
+    (m) =>
+      new m.VoigtfitToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('voigtfit'),
       }),
     lazyModalBase,
   );
@@ -2992,8 +3003,12 @@ function bootstrap(): void {
         return true;
       case 'vpfit':
       case 'vpfit-toolkit':
-      case 'voigtfit':
         openVpfitToolkit({ preset: presetId ?? undefined });
+        return true;
+      case 'voigtfit':
+      case 'voigtfit-toolkit':
+      case 'voigtfit-studio':
+        openVoigtfitToolkit();
         return true;
       case 'agn-smbh':
       case 'agn':
@@ -4505,6 +4520,10 @@ function bootstrap(): void {
     void voigtLabModal.open('demo_cos_ovi');
   };
 
+  openVoigtfitToolkit = (opts?: { popout?: boolean }) => {
+    void voigtfitToolkitModal.open(opts);
+  };
+
   openVpfitToolkit = (opts?: { preset?: string | null; popout?: boolean }) => {
     void vpfitToolkitModal.open(opts);
   };
@@ -5383,6 +5402,7 @@ function bootstrap(): void {
       onOpenSkirtToolkit: () => openSkirtToolkit(),
       onOpenSwiftToolkit: () => openSwiftToolkit(),
       onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+      onOpenVoigtfitToolkit: () => openVoigtfitToolkit(),
       onOpenVpfitToolkit: () => openVpfitToolkit(),
       onOpenXspecToolkit: () => openXspecToolkit(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
@@ -5459,6 +5479,7 @@ function bootstrap(): void {
 
   const labsHubModalOptions: LabsHubModalOptions = {
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenVoigtfitToolkit: () => openVoigtfitToolkit(),
     onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenReboundToolkit: () => openReboundToolkit(),

@@ -184,6 +184,44 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['sersic', 'morphology', 'fits', 'bulge', 'disk', '2d', 'surface brightness'],
   },
   {
+    id: 'voigtfit',
+    name: 'VoigtFit',
+    domain: 'absorption-lines',
+    domainLabel: 'QSO & DLA Voigt Fitting',
+    summary:
+      'Multi-component, multi-ion tied-kinematics Voigt synthesis, LM fitting, and thermal/turbulent b decomposition for QSO/CGM/DLA systems.',
+    citation: 'Krogager (2018), arXiv:1803.01187 (jkrogager/VoigtFit)',
+    bibtex: `@article{Krogager2018VoigtFit,
+  author        = {{Krogager}, Jens-Kristian},
+  title         = {{VoigtFit: A Python package for Voigt profile fitting}},
+  journal       = {arXiv e-prints},
+  year          = {2018},
+  eprint        = {1803.01187},
+  archivePrefix = {arXiv},
+  primaryClass  = {astro-ph.IM},
+  url           = {https://github.com/jkrogager/VoigtFit}
+}`,
+    nativeEngineLabel: 'Rust Faddeeva Voigt + LM Fitter',
+    externalCodeName: 'VoigtFit',
+    installCmd: 'pip install VoigtFit',
+    canonicalDeckFilename: 'run_voigtfit.py',
+    supportsPopout: true,
+    deepLinkLabId: 'voigtfit',
+    keywords: [
+      'voigtfit',
+      'jkrogager',
+      'dla',
+      'sub-dla',
+      'cgm',
+      'qso',
+      'voigt',
+      'levenberg-marquardt',
+      'thermal',
+      'turbulent',
+      'cos',
+    ],
+  },
+  {
     id: 'vpfit',
     name: 'VPFIT',
     domain: 'absorption-lines',
@@ -1127,6 +1165,19 @@ export function generateCanonicalDeckPreview(
         ` 5) 2.20 1                 # Sersic index n`,
         ` 9) 0.72 1                 # Axis ratio (b/a)`,
         `10) ${az.toFixed(1)} 1              # Position angle (deg)`,
+      ].join('\n');
+
+    case 'voigtfit':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import VoigtFit`,
+        `# Target: ${target} | z_sys=${z.toFixed(4)}`,
+        `dataset = VoigtFit.DataSet(${z.toFixed(4)})`,
+        `dataset.add_line('HI_1215', velspan=350.0)`,
+        `dataset.add_line('FeII_1608', velspan=220.0)`,
+        `dataset.add_component_velocity('HI', 0.0, 14.0, 20.4)`,
+        `dataset.prepare_dataset(norm=False, mask=False)`,
+        `popt, chi2 = dataset.fit(verbose=True)`,
       ].join('\n');
 
     case 'vpfit':

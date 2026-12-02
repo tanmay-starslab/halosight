@@ -55,6 +55,7 @@ const ALL_32_TOOLKIT_ACTIONS: ReadonlyArray<keyof CommandPaletteActions> = [
   'onOpenSkirtToolkit',
   'onOpenSwiftToolkit',
   'onOpenTridentYtToolkit',
+  'onOpenVoigtfitToolkit',
   'onOpenVpfitToolkit',
   'onOpenXspecToolkit',
 ];

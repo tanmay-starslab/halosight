@@ -18,7 +18,7 @@ describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants'
     assert.ok(toolkitSpec, 'vpfit missing from toolkitRegistry');
     assert.equal(toolkitSpec.deepLinkLabId, 'vpfit-toolkit');
     assert.equal(normalizeToolkitId('vpfit-toolkit'), 'vpfit');
-    assert.equal(normalizeToolkitId('voigtfit'), 'vpfit');
+    assert.equal(normalizeToolkitId('vpfit'), 'vpfit');
 
     const mainSrc = src('main.ts');
     assert.match(mainSrc, /createLazyModal\(\s*'vpfitToolkit'/);

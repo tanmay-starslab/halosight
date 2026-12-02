@@ -216,6 +216,7 @@ export interface CommandPaletteActions {
   onOpenSkirtToolkit?: () => void;
   onOpenSwiftToolkit?: () => void;
   onOpenTridentYtToolkit?: () => void;
+  onOpenVoigtfitToolkit?: () => void;
   onOpenVpfitToolkit?: () => void;
   onOpenXspecToolkit?: () => void;
 }
@@ -1252,6 +1253,15 @@ export class CommandPalette {
       'trident yt toolkit dual engine synthetic spectra absorption ray cgm salsa cos hires',
       32,
       () => this.extraActions.onOpenTridentYtToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'VoigtFit QSO, CGM & DLA Multi-Component Fitter',
+      'Dual-Engine Toolkit — Tied-kinematics multi-ion Faddeeva Voigt synthesis, LM fitting & thermal/turbulent b decomposition',
+      'voigtfit jkrogager toolkit dual engine dla sub-dla cgm qso voigt profile levenberg marquardt thermal turbulent',
+      32,
+      () => this.extraActions.onOpenVoigtfitToolkit?.(),
     );
     this.pushItem(
       items,

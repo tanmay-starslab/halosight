@@ -217,6 +217,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "voigtfit",
+            discovery_route: "/api/toolkits/voigtfit/status",
+            run_route: "/api/toolkits/voigtfit/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "vpfit",
             discovery_route: "/api/toolkits/vpfit/bridge",
             run_route: "/api/toolkits/vpfit/run",

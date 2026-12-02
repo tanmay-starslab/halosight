@@ -93,6 +93,7 @@ pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
+pub mod voigtfit_toolkit_api;
 pub mod xray_binary_api;
 pub mod xray_maps_api;
 pub mod xrism_sz_api;
@@ -1577,6 +1578,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
+        )
+        // VoigtFit QSO / CGM / DLA Multi-Component Absorber Fitter (Krogager 2018)
+        .route(
+            "/api/toolkits/voigtfit/status",
+            get(voigtfit_toolkit_api::voigtfit_status_handler),
+        )
+        .route(
+            "/api/toolkits/voigtfit/run",
+            post(voigtfit_toolkit_api::voigtfit_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

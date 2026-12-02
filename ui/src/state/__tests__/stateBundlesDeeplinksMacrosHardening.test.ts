@@ -310,7 +310,7 @@ describe('Findings 6 & 7: URL deep-links (?tab=, ?object=, popout) and all 30 to
     assert.equal(parseDeepLinkParams('?lab=isochrone').lab, 'stellar-evo');
   });
 
-  it('accepts all 30 Dual-Engine Toolkits and 5 science labs in deepLinks and preserves active_lab in project bundles', () => {
+  it('accepts all 31 Dual-Engine Toolkits and 5 science labs in deepLinks and preserves active_lab in project bundles', () => {
     const allToolkits = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
     assert.equal(allToolkits.length, 31);
     for (const spec of allToolkits) {
