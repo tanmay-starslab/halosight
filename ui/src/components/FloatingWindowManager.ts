@@ -1,0 +1,1760 @@
+/**
+ * Phase A3: Orca-Style Floating, Draggable, Resizable, Tileable & Synchronized
+ * Pop-Out Window Manager for HaloSight.
+ *
+ * Capabilities:
+ * - Floating in-app workbench windows with drag-by-titlebar and 8-edge/corner resize
+ * - Minimize to bottom floating dock pill, maximize/restore, and snap-tile (Left Half / Right Half / 2x2 Grid)
+ * - Deterministic monotonic z-index focus stacking and Escape-key dismissal
+ * - Full keyboard accessibility (role="dialog", aria-labelledby, Alt+Arrow snapping, Arrow nudging, focus restore)
+ * - One-click Pop Out to Separate Window via `window.open` + `BroadcastChannel('halosight-window-sync')`
+ *   keeping active object/halo, sightline, colormap, and theme synchronized across companion windows
+ * - Singleton `floatingWindowManager` API: openWindow, floatElement, dockWindow, tileAll,
+ *   popOutWindow, closeWindow, listWindows
+ */
+
+import { CATALOG_OBJECTS } from '../data/catalog';
+import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
+import { store } from '../state/store';
+import type { ColormapId, RayGeometry, ScaleId, ThemeMode } from '../types';
+import { escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
+
+export const WINDOW_SYNC_CHANNEL = 'halosight-window-sync' as const;
+export const BASE_FLOATING_Z_INDEX = 1400;
+export const MIN_WINDOW_WIDTH = 300;
+export const MIN_WINDOW_HEIGHT = 200;
+export const DEFAULT_WINDOW_WIDTH = 560;
+export const DEFAULT_WINDOW_HEIGHT = 440;
+export const VIEWPORT_SAFE_INSET = 12;
+export const DOCK_CLEARANCE_BOTTOM = 56;
+export const TITLEBAR_VISIBLE_GRIP = 96;
+export const KEYBOARD_NUDGE_STEP = 24;
+
+export type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+export type SnapZone =
+  | 'left'
+  | 'right'
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'maximize';
+export type TileLayout = 'auto' | 'left-right' | 'grid-2x2';
+
+export const RESIZE_DIRECTIONS: readonly ResizeDirection[] = [
+  'n',
+  's',
+  'e',
+  'w',
+  'ne',
+  'nw',
+  'se',
+  'sw',
+] as const;
+
+export interface FloatingWindowRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ViewportBounds {
+  width: number;
+  height: number;
+  topInset?: number;
+  bottomInset?: number;
+  sideInset?: number;
+}
+
+export interface WindowSyncState {
+  objectId: string;
+  objectName?: string;
+  scale?: ScaleId;
+  redshift?: number;
+  sightline?: RayGeometry;
+  colormap?: ColormapId;
+  theme?: ThemeMode;
+  colorblindSafe?: boolean;
+}
+
+export interface WindowSyncMessage {
+  channel: typeof WINDOW_SYNC_CHANNEL;
+  senderId: string;
+  ts: number;
+  kind: 'sync' | 'hello' | 'ack' | 'popout-closed';
+  windowId?: string;
+  state?: Partial<WindowSyncState>;
+}
+
+export interface BroadcastChannelLike {
+  postMessage(message: unknown): void;
+  close(): void;
+  onmessage: ((event: { data: unknown }) => void) | null;
+}
+
+export type BroadcastChannelFactory = (name: string) => BroadcastChannelLike | null;
+
+export interface OpenFloatingWindowOptions {
+  id?: string;
+  title: string;
+  badge?: string;
+  content?: HTMLElement | string;
+  width?: number;
+  height?: number;
+  x?: number;
+  y?: number;
+  minWidth?: number;
+  minHeight?: number;
+  flushBody?: boolean;
+  toolkitId?: string;
+  popOutUrl?: string;
+  dismissOnEscape?: boolean;
+  onClose?: (id: string) => void;
+  onDock?: (id: string) => void;
+  onFocus?: (id: string) => void;
+  onPopOut?: (id: string, popup: Window | null) => void;
+}
+
+export interface FloatElementOptions extends Omit<OpenFloatingWindowOptions, 'content'> {
+  restoreOnClose?: boolean;
+}
+
+export interface PopOutWindowOptions {
+  url?: string;
+  width?: number;
+  height?: number;
+  closeFloatingOnSuccess?: boolean;
+}
+
+export interface FloatingWindowSnapshot {
+  id: string;
+  title: string;
+  badge?: string;
+  toolkitId?: string;
+  rect: FloatingWindowRect;
+  zIndex: number;
+  minimized: boolean;
+  maximized: boolean;
+  focused: boolean;
+  dockedSource: boolean;
+  poppedOut: boolean;
+}
+
+export interface FloatingWindowHandle {
+  readonly id: string;
+  readonly el: HTMLElement;
+  readonly bodyEl: HTMLElement;
+  focus: () => boolean;
+  minimize: () => boolean;
+  restore: () => boolean;
+  toggleMaximize: () => boolean;
+  snap: (zone: SnapZone) => FloatingWindowRect | null;
+  dock: () => boolean;
+  popOut: (opts?: PopOutWindowOptions) => Window | null;
+  close: () => boolean;
+  getSnapshot: () => FloatingWindowSnapshot | null;
+}
+
+export interface FloatingWindowManagerOptions {
+  broadcastChannelFactory?: BroadcastChannelFactory;
+  windowOpener?: (url: string, target: string, features: string) => Window | null;
+  getViewport?: () => ViewportBounds;
+  mountContainer?: () => HTMLElement | null;
+  syncStore?: boolean;
+}
+
+interface InternalFloatingWindow {
+  id: string;
+  title: string;
+  badge?: string;
+  toolkitId?: string;
+  popOutUrl?: string;
+  dismissOnEscape: boolean;
+  el: HTMLElement;
+  titlebarEl: HTMLElement;
+  titleEl: HTMLElement;
+  bodyEl: HTMLElement;
+  rect: FloatingWindowRect;
+  restoreRect: FloatingWindowRect;
+  minWidth: number;
+  minHeight: number;
+  zIndex: number;
+  minimized: boolean;
+  maximized: boolean;
+  poppedOut: boolean;
+  popupRef: Window | null;
+  floatedEl?: HTMLElement;
+  anchorNode?: Comment;
+  restoreOnClose: boolean;
+  previousFocus: HTMLElement | null;
+  onClose?: (id: string) => void;
+  onDock?: (id: string) => void;
+  onFocus?: (id: string) => void;
+  onPopOut?: (id: string, popup: Window | null) => void;
+  cleanupFns: Array<() => void>;
+}
+
+const VALID_COLORMAPS = new Set<ColormapId>([
+  'inferno',
+  'viridis',
+  'plasma',
+  'magma',
+  'cividis',
+  'tng_dusk',
+  'ice',
+  'coolwarm',
+  'grayscale',
+]);
+
+function makeSenderId(): string {
+  return `fw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getDefaultViewport(): ViewportBounds {
+  if (typeof window === 'undefined') {
+    return {
+      width: 1440,
+      height: 900,
+      topInset: 48,
+      bottomInset: DOCK_CLEARANCE_BOTTOM,
+      sideInset: VIEWPORT_SAFE_INSET,
+    };
+  }
+  return {
+    width: Math.max(360, window.innerWidth || 1440),
+    height: Math.max(280, window.innerHeight || 900),
+    topInset: 48,
+    bottomInset: DOCK_CLEARANCE_BOTTOM,
+    sideInset: VIEWPORT_SAFE_INSET,
+  };
+}
+
+function normalizeViewport(viewport: ViewportBounds): Required<ViewportBounds> {
+  const width = Math.max(320, Math.round(viewport.width));
+  const height = Math.max(240, Math.round(viewport.height));
+  const topInset = Math.max(0, Math.round(viewport.topInset ?? 48));
+  const bottomInset = Math.max(0, Math.round(viewport.bottomInset ?? DOCK_CLEARANCE_BOTTOM));
+  const sideInset = Math.max(0, Math.round(viewport.sideInset ?? VIEWPORT_SAFE_INSET));
+  return { width, height, topInset, bottomInset, sideInset };
+}
+
+/**
+ * Clamp a floating window rectangle so its dimensions respect minimums and
+ * viewport bounds, and its titlebar remains reachable inside the viewport.
+ */
+export function clampWindowRect(
+  rect: FloatingWindowRect,
+  viewport: ViewportBounds,
+  minWidth: number = MIN_WINDOW_WIDTH,
+  minHeight: number = MIN_WINDOW_HEIGHT,
+): FloatingWindowRect {
+  const vp = normalizeViewport(viewport);
+  const usableWidth = Math.max(minWidth, vp.width - vp.sideInset * 2);
+  const usableHeight = Math.max(minHeight, vp.height - vp.topInset - vp.bottomInset);
+
+  const width = Math.round(Math.min(Math.max(rect.width, minWidth), usableWidth));
+  const height = Math.round(Math.min(Math.max(rect.height, minHeight), usableHeight));
+
+  const minX = Math.min(vp.sideInset, -(width - TITLEBAR_VISIBLE_GRIP));
+  const maxX = Math.max(vp.sideInset, vp.width - TITLEBAR_VISIBLE_GRIP);
+  const minY = vp.topInset;
+  const maxY = Math.max(vp.topInset, vp.height - vp.bottomInset - 40);
+
+  const x = Math.round(Math.min(Math.max(rect.x, minX), maxX));
+  const y = Math.round(Math.min(Math.max(rect.y, minY), maxY));
+
+  return { x, y, width, height };
+}
+
+/**
+ * Compute clamped rect after dragging by `(dx, dy)` from `startRect`.
+ */
+export function computeDragRect(
+  startRect: FloatingWindowRect,
+  dx: number,
+  dy: number,
+  viewport: ViewportBounds,
+  minWidth: number = MIN_WINDOW_WIDTH,
+  minHeight: number = MIN_WINDOW_HEIGHT,
+): FloatingWindowRect {
+  return clampWindowRect(
+    {
+      x: startRect.x + dx,
+      y: startRect.y + dy,
+      width: startRect.width,
+      height: startRect.height,
+    },
+    viewport,
+    minWidth,
+    minHeight,
+  );
+}
+
+/**
+ * Compute clamped rect for 8-edge/corner resize (`n`, `s`, `e`, `w`, `ne`, `nw`, `se`, `sw`).
+ * Preserves the anchored opposite edge when clamped at minimum size or viewport boundaries.
+ */
+export function computeResizeRect(
+  startRect: FloatingWindowRect,
+  direction: ResizeDirection,
+  dx: number,
+  dy: number,
+  viewport: ViewportBounds,
+  minWidth: number = MIN_WINDOW_WIDTH,
+  minHeight: number = MIN_WINDOW_HEIGHT,
+): FloatingWindowRect {
+  const vp = normalizeViewport(viewport);
+  let left = startRect.x;
+  let top = startRect.y;
+  let right = startRect.x + startRect.width;
+  let bottom = startRect.y + startRect.height;
+
+  const minLeft = vp.sideInset;
+  const maxRight = vp.width - vp.sideInset;
+  const minTop = vp.topInset;
+  const maxBottom = vp.height - vp.bottomInset;
+
+  if (direction.includes('e')) {
+    right = Math.min(maxRight, Math.max(left + minWidth, right + dx));
+  }
+  if (direction.includes('w')) {
+    left = Math.max(minLeft, Math.min(right - minWidth, left + dx));
+  }
+  if (direction.includes('s')) {
+    bottom = Math.min(maxBottom, Math.max(top + minHeight, bottom + dy));
+  }
+  if (direction.includes('n')) {
+    top = Math.max(minTop, Math.min(bottom - minHeight, top + dy));
+  }
+
+  return clampWindowRect(
+    {
+      x: left,
+      y: top,
+      width: right - left,
+      height: bottom - top,
+    },
+    vp,
+    minWidth,
+    minHeight,
+  );
+}
+
+/**
+ * Compute exact snap rectangle for Left Half, Right Half, 2x2 Grid quadrants, or Maximize.
+ */
+export function computeSnapRect(zone: SnapZone, viewport: ViewportBounds): FloatingWindowRect {
+  const vp = normalizeViewport(viewport);
+  const gap = 10;
+  const x0 = vp.sideInset;
+  const y0 = vp.topInset;
+  const totalW = Math.max(MIN_WINDOW_WIDTH, vp.width - vp.sideInset * 2);
+  const totalH = Math.max(MIN_WINDOW_HEIGHT, vp.height - vp.topInset - vp.bottomInset);
+
+  const halfW = Math.floor((totalW - gap) / 2);
+  const rightW = totalW - gap - halfW;
+  const halfH = Math.floor((totalH - gap) / 2);
+  const bottomH = totalH - gap - halfH;
+
+  switch (zone) {
+    case 'maximize':
+      return { x: x0, y: y0, width: totalW, height: totalH };
+    case 'left':
+      return { x: x0, y: y0, width: halfW, height: totalH };
+    case 'right':
+      return { x: x0 + halfW + gap, y: y0, width: rightW, height: totalH };
+    case 'top-left':
+      return { x: x0, y: y0, width: halfW, height: halfH };
+    case 'top-right':
+      return { x: x0 + halfW + gap, y: y0, width: rightW, height: halfH };
+    case 'bottom-left':
+      return { x: x0, y: y0 + halfH + gap, width: halfW, height: bottomH };
+    case 'bottom-right':
+      return { x: x0 + halfW + gap, y: y0 + halfH + gap, width: rightW, height: bottomH };
+  }
+}
+
+/**
+ * Compute tiling rectangles for `count` visible floating windows.
+ * - `'auto'`: 1 window -> centered 72%x78%; 2 windows -> Left/Right halves; 3+ -> 2x2 Grid.
+ * - `'left-right'`: Left Half / Right Half alternating (or full if 1).
+ * - `'grid-2x2'`: 2x2 quadrant grid, cascading gently if > 4 windows.
+ */
+export function computeTileLayoutRects(
+  count: number,
+  layout: TileLayout = 'auto',
+  viewport: ViewportBounds = getDefaultViewport(),
+): FloatingWindowRect[] {
+  if (count <= 0) return [];
+  const vp = normalizeViewport(viewport);
+
+  const effectiveLayout: Exclude<TileLayout, 'auto'> | 'single' =
+    layout === 'auto'
+      ? count === 1
+        ? 'single'
+        : count === 2
+          ? 'left-right'
+          : 'grid-2x2'
+      : layout;
+
+  if (effectiveLayout === 'single') {
+    const usableW = Math.max(MIN_WINDOW_WIDTH, vp.width - vp.sideInset * 2);
+    const usableH = Math.max(MIN_WINDOW_HEIGHT, vp.height - vp.topInset - vp.bottomInset);
+    const width = Math.round(Math.max(MIN_WINDOW_WIDTH, usableW * 0.72));
+    const height = Math.round(Math.max(MIN_WINDOW_HEIGHT, usableH * 0.78));
+    const x = Math.round(vp.sideInset + (usableW - width) / 2);
+    const y = Math.round(vp.topInset + (usableH - height) / 2);
+    return [{ x, y, width, height }];
+  }
+
+  if (effectiveLayout === 'left-right') {
+    const left = computeSnapRect('left', vp);
+    const right = computeSnapRect('right', vp);
+    const rects: FloatingWindowRect[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const base = i % 2 === 0 ? left : right;
+      const layerOffset = Math.floor(i / 2) * 20;
+      rects.push(
+        clampWindowRect(
+          {
+            x: base.x + layerOffset,
+            y: base.y + layerOffset,
+            width: base.width,
+            height: base.height,
+          },
+          vp,
+        ),
+      );
+    }
+    return rects;
+  }
+
+  const quadrants: SnapZone[] = ['top-left', 'top-right', 'bottom-left', 'bottom-right'];
+  const rects: FloatingWindowRect[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const base = computeSnapRect(quadrants[i % 4], vp);
+    const layerOffset = Math.floor(i / 4) * 22;
+    rects.push(
+      clampWindowRect(
+        {
+          x: base.x + layerOffset,
+          y: base.y + layerOffset,
+          width: base.width,
+          height: base.height,
+        },
+        vp,
+      ),
+    );
+  }
+  return rects;
+}
+
+/**
+ * Compute a staggered cascade placement for newly opened floating windows.
+ */
+export function computeCascadeRect(
+  index: number,
+  width: number = DEFAULT_WINDOW_WIDTH,
+  height: number = DEFAULT_WINDOW_HEIGHT,
+  viewport: ViewportBounds = getDefaultViewport(),
+): FloatingWindowRect {
+  const vp = normalizeViewport(viewport);
+  const step = 28;
+  const slot = Math.max(0, index) % 8;
+  const x = vp.sideInset + 24 + slot * step;
+  const y = vp.topInset + 16 + slot * step;
+  return clampWindowRect({ x, y, width, height }, vp);
+}
+
+/**
+ * Build a synchronized companion window URL for `window.open`.
+ */
+export function buildPopOutUrl(
+  opts: { windowId: string; toolkitId?: string; customUrl?: string; syncState?: WindowSyncState },
+  baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
+): string {
+  if (opts.customUrl) return opts.customUrl;
+  try {
+    const url = new URL(baseHref);
+    if (opts.toolkitId) {
+      url.searchParams.delete('workspace');
+      url.searchParams.delete('ws');
+      url.searchParams.set('toolkit', opts.toolkitId.trim().toLowerCase());
+    } else {
+      url.searchParams.set('popout', '1');
+      url.searchParams.set('window', opts.windowId);
+    }
+    if (opts.syncState?.theme) {
+      url.searchParams.set('theme', opts.syncState.theme);
+    }
+    if (opts.syncState?.objectId) {
+      url.searchParams.set('obj', opts.syncState.objectId);
+    }
+    return url.toString();
+  } catch {
+    const query = opts.toolkitId
+      ? `toolkit=${encodeURIComponent(opts.toolkitId)}`
+      : `popout=1&window=${encodeURIComponent(opts.windowId)}`;
+    return `?${query}`;
+  }
+}
+
+function captureStoreSyncState(): WindowSyncState {
+  const st = store.get();
+  return {
+    objectId: st.activeObject.id,
+    objectName: st.activeObject.name,
+    scale: st.activeScale,
+    redshift: st.activeObject.redshift,
+    sightline: { ...st.ray },
+    colormap: st.transfer.colormap,
+    theme: st.theme,
+    colorblindSafe: st.colorblindSafe,
+  };
+}
+
+function applyIncomingSyncStateToStore(state: Partial<WindowSyncState>): void {
+  const current = store.get();
+  if (state.objectId && state.objectId !== current.activeObject.id) {
+    const allObjs = [...current.nativeSnapshots, ...CATALOG_OBJECTS];
+    const match = allObjs.find((o) => o.id === state.objectId);
+    if (match) {
+      store.selectObject(match);
+    }
+  } else if (state.scale && state.scale !== current.activeScale) {
+    store.patch({ activeScale: state.scale });
+  }
+  if (state.sightline) {
+    const r = state.sightline;
+    if (
+      r.impactB !== current.ray.impactB ||
+      r.azimuthDeg !== current.ray.azimuthDeg ||
+      r.inclinationDeg !== current.ray.inclinationDeg
+    ) {
+      store.patch({
+        ray: {
+          ...current.ray,
+          impactB: r.impactB,
+          azimuthDeg: r.azimuthDeg,
+          inclinationDeg: r.inclinationDeg,
+        },
+      });
+    }
+  }
+  if (
+    state.colormap &&
+    VALID_COLORMAPS.has(state.colormap) &&
+    state.colormap !== current.transfer.colormap
+  ) {
+    store.updateTransfer({ colormap: state.colormap });
+  }
+  if (state.theme && (state.theme === 'dark' || state.theme === 'light') && state.theme !== current.theme) {
+    store.patch({ theme: state.theme });
+  }
+  if (typeof state.colorblindSafe === 'boolean' && state.colorblindSafe !== current.colorblindSafe) {
+    store.patch({ colorblindSafe: state.colorblindSafe });
+  }
+}
+
+function ctrlSvg(
+  kind: 'snap-left' | 'snap-right' | 'tile-grid' | 'popout' | 'minimize' | 'maximize' | 'restore' | 'dock' | 'close',
+): string {
+  switch (kind) {
+    case 'snap-left':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><rect x="3.5" y="4.5" width="4.5" height="7" rx="0.6" fill="currentColor"/></svg>';
+    case 'snap-right':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5" stroke="currentColor" stroke-width="1.4"/><rect x="8" y="4.5" width="4.5" height="7" rx="0.6" fill="currentColor"/></svg>';
+    case 'tile-grid':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="2.2" width="4.8" height="4.8" rx="1" stroke="currentColor" stroke-width="1.3"/><rect x="2.2" y="9" width="4.8" height="4.8" rx="1" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="9" width="4.8" height="4.8" rx="1" stroke="currentColor" stroke-width="1.3"/></svg>';
+    case 'popout':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M9.5 2.5h4v4M13.5 2.5L7.5 8.5M12.5 9.2v3.3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case 'minimize':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 11.5h9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+    case 'maximize':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1.4" stroke="currentColor" stroke-width="1.45"/></svg>';
+    case 'restore':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.5" y="5" width="8.5" height="8.5" rx="1.2" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H11" stroke="currentColor" stroke-width="1.35"/></svg>';
+    case 'dock':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 12.5h10M8 3v6.5m0 0L5.2 6.7M8 9.5l2.8-2.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case 'close':
+      return '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+  }
+}
+
+export class FloatingWindowManager {
+  private readonly windows = new Map<string, InternalFloatingWindow>();
+  private readonly senderId = makeSenderId();
+  private readonly syncListeners = new Set<(state: Partial<WindowSyncState>, msg: WindowSyncMessage) => void>();
+  private readonly broadcastChannelFactory: BroadcastChannelFactory;
+  private readonly windowOpener: (url: string, target: string, features: string) => Window | null;
+  private readonly getViewport: () => ViewportBounds;
+  private readonly mountContainer: () => HTMLElement | null;
+  private readonly shouldSyncStore: boolean;
+
+  private layerEl: HTMLElement | null = null;
+  private dockEl: HTMLElement | null = null;
+  private channel: BroadcastChannelLike | null = null;
+  private unsubStore: (() => void) | null = null;
+  private applyingRemoteSync = false;
+  private topZIndex = BASE_FLOATING_Z_INDEX;
+  private focusedId: string | null = null;
+  private idSeq = 0;
+  private keydownBound = false;
+  private resizeBound = false;
+
+  private readonly onGlobalKeydown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape') {
+      this.handleEscape(ev);
+    }
+  };
+
+  private readonly onViewportResize = (): void => {
+    const vp = this.getViewport();
+    for (const win of this.windows.values()) {
+      if (win.maximized) {
+        win.rect = computeSnapRect('maximize', vp);
+      } else {
+        win.rect = clampWindowRect(win.rect, vp, win.minWidth, win.minHeight);
+      }
+      this.applyWindowGeometry(win);
+    }
+  };
+
+  constructor(opts: FloatingWindowManagerOptions = {}) {
+    this.broadcastChannelFactory =
+      opts.broadcastChannelFactory ??
+      ((name: string): BroadcastChannelLike | null => {
+        if (typeof BroadcastChannel === 'undefined') return null;
+        try {
+          return new BroadcastChannel(name) as unknown as BroadcastChannelLike;
+        } catch {
+          return null;
+        }
+      });
+    this.windowOpener =
+      opts.windowOpener ??
+      ((url: string, target: string, features: string) => {
+        if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
+        return window.open(url, target, features);
+      });
+    this.getViewport = opts.getViewport ?? getDefaultViewport;
+    this.mountContainer =
+      opts.mountContainer ?? (() => (typeof document !== 'undefined' ? document.body : null));
+    this.shouldSyncStore = opts.syncStore !== false;
+  }
+
+  /**
+   * Initialize BroadcastChannel('halosight-window-sync') and store subscription.
+   * Safe to call multiple times (idempotent).
+   */
+  startSync(): void {
+    if (!this.channel) {
+      const ch = this.broadcastChannelFactory(WINDOW_SYNC_CHANNEL);
+      if (ch) {
+        ch.onmessage = (event: { data: unknown }) => {
+          this.handleIncomingChannelMessage(event?.data);
+        };
+        this.channel = ch;
+        try {
+          ch.postMessage({
+            channel: WINDOW_SYNC_CHANNEL,
+            senderId: this.senderId,
+            ts: Date.now(),
+            kind: 'hello',
+          } satisfies WindowSyncMessage);
+        } catch {
+          // Ignore closed or restricted channel errors
+        }
+      }
+    }
+
+    if (this.shouldSyncStore && !this.unsubStore) {
+      this.unsubStore = store.subscribe((_state, changed) => {
+        if (this.applyingRemoteSync) return;
+        if (
+          changed.has('activeObject') ||
+          changed.has('activeScale') ||
+          changed.has('ray') ||
+          changed.has('transfer') ||
+          changed.has('theme') ||
+          changed.has('colorblindSafe')
+        ) {
+          this.broadcastSyncState();
+        }
+      });
+    }
+  }
+
+  /**
+   * Stop BroadcastChannel and store sync subscriptions.
+   */
+  stopSync(): void {
+    if (this.unsubStore) {
+      this.unsubStore();
+      this.unsubStore = null;
+    }
+    if (this.channel) {
+      try {
+        this.channel.onmessage = null;
+        this.channel.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.channel = null;
+    }
+  }
+
+  /**
+   * Broadcast active object/halo, sightline, colormap, and theme over
+   * `BroadcastChannel('halosight-window-sync')`.
+   */
+  broadcastSyncState(partial?: Partial<WindowSyncState>, windowId?: string): boolean {
+    if (!this.channel) {
+      this.startSync();
+    }
+    if (!this.channel) return false;
+    const state: WindowSyncState = {
+      ...captureStoreSyncState(),
+      ...(partial ?? {}),
+    };
+    const msg: WindowSyncMessage = {
+      channel: WINDOW_SYNC_CHANNEL,
+      senderId: this.senderId,
+      ts: Date.now(),
+      kind: 'sync',
+      windowId,
+      state,
+    };
+    try {
+      this.channel.postMessage(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Subscribe to incoming `halosight-window-sync` messages from companion windows.
+   */
+  onSyncMessage(
+    listener: (state: Partial<WindowSyncState>, msg: WindowSyncMessage) => void,
+  ): () => void {
+    this.syncListeners.add(listener);
+    return () => {
+      this.syncListeners.delete(listener);
+    };
+  }
+
+  private handleIncomingChannelMessage(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') return;
+    const msg = raw as Partial<WindowSyncMessage>;
+    if (msg.channel !== WINDOW_SYNC_CHANNEL) return;
+    if (!msg.senderId || msg.senderId === this.senderId) return;
+
+    if (msg.kind === 'hello') {
+      // Reply with current authoritative state so newly popped-out windows sync immediately
+      if (this.channel) {
+        try {
+          this.channel.postMessage({
+            channel: WINDOW_SYNC_CHANNEL,
+            senderId: this.senderId,
+            ts: Date.now(),
+            kind: 'ack',
+            state: captureStoreSyncState(),
+          } satisfies WindowSyncMessage);
+        } catch {
+          // Ignore channel post errors
+        }
+      }
+      return;
+    }
+
+    if ((msg.kind === 'sync' || msg.kind === 'ack') && msg.state && typeof msg.state === 'object') {
+      if (this.shouldSyncStore) {
+        this.applyingRemoteSync = true;
+        try {
+          applyIncomingSyncStateToStore(msg.state);
+        } finally {
+          this.applyingRemoteSync = false;
+        }
+      }
+      const typedMsg = msg as WindowSyncMessage;
+      for (const listener of this.syncListeners) {
+        try {
+          listener(msg.state, typedMsg);
+        } catch {
+          // Isolate listener failures
+        }
+      }
+    }
+  }
+
+  private ensureDomLayer(): HTMLElement | null {
+    const root = this.mountContainer();
+    if (!root || typeof document === 'undefined') return null;
+
+    if (!this.layerEl || !this.layerEl.isConnected) {
+      const layer = document.createElement('div');
+      layer.className = 'cgs-fw-layer';
+      layer.id = 'cgs-floating-window-layer';
+      layer.setAttribute('data-floating-window-layer', 'true');
+      root.appendChild(layer);
+      this.layerEl = layer;
+    }
+
+    if (!this.dockEl || !this.dockEl.isConnected) {
+      const dock = document.createElement('div');
+      dock.className = 'cgs-fw-dock';
+      dock.id = 'cgs-floating-dock';
+      dock.setAttribute('role', 'toolbar');
+      dock.setAttribute('aria-label', 'Floating windows dock');
+      dock.hidden = true;
+      root.appendChild(dock);
+      this.dockEl = dock;
+    }
+
+    if (!this.keydownBound && typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.onGlobalKeydown, false);
+      this.keydownBound = true;
+    }
+
+    if (!this.resizeBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', this.onViewportResize);
+      this.resizeBound = true;
+    }
+
+    return this.layerEl;
+  }
+
+  private renderDock(): void {
+    if (!this.dockEl) return;
+    const all = Array.from(this.windows.values());
+    const minimized = all.filter((w) => w.minimized);
+    const visibleCount = all.length - minimized.length;
+
+    if (minimized.length === 0 && visibleCount < 2) {
+      this.dockEl.hidden = true;
+      this.dockEl.innerHTML = '';
+      return;
+    }
+
+    this.dockEl.hidden = false;
+    this.dockEl.innerHTML = '';
+
+    for (const win of minimized) {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'cgs-fw-dock-pill';
+      pill.dataset.action = 'restore-window';
+      pill.dataset.windowId = win.id;
+      pill.setAttribute('aria-label', `Restore ${win.title} window`);
+      pill.setAttribute('data-tooltip', `Restore ${win.title}`);
+      pill.textContent = win.title;
+      pill.addEventListener('click', () => {
+        this.restoreWindow(win.id);
+      });
+      this.dockEl.appendChild(pill);
+    }
+
+    if (visibleCount >= 2) {
+      const tileBtn = document.createElement('button');
+      tileBtn.type = 'button';
+      tileBtn.className = 'cgs-fw-dock-action';
+      tileBtn.dataset.action = 'tile-all-windows';
+      tileBtn.setAttribute('aria-label', 'Tile all open floating windows');
+      tileBtn.setAttribute('data-tooltip', 'Tile all open floating windows side-by-side');
+      tileBtn.textContent = visibleCount === 2 ? 'Tile Left / Right' : 'Tile 2x2 Grid';
+      tileBtn.addEventListener('click', () => {
+        this.tileAll('auto');
+      });
+      this.dockEl.appendChild(tileBtn);
+    }
+  }
+
+  /**
+   * Open a new floating workbench window, or focus and restore it if an open
+   * window with the same `id` already exists.
+   */
+  openWindow(options: OpenFloatingWindowOptions): FloatingWindowHandle {
+    const id = (options.id?.trim() || `fw-${++this.idSeq}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+    const existing = this.windows.get(id);
+    if (existing) {
+      if (existing.minimized) {
+        this.restoreWindow(id);
+      } else {
+        this.focusWindow(id);
+      }
+      return this.createHandle(existing);
+    }
+
+    this.startSync();
+    const layer = this.ensureDomLayer();
+    const vp = this.getViewport();
+    const minWidth = Math.max(240, options.minWidth ?? MIN_WINDOW_WIDTH);
+    const minHeight = Math.max(160, options.minHeight ?? MIN_WINDOW_HEIGHT);
+    const defaultRect = computeCascadeRect(
+      this.windows.size,
+      options.width ?? DEFAULT_WINDOW_WIDTH,
+      options.height ?? DEFAULT_WINDOW_HEIGHT,
+      vp,
+    );
+    const rect = clampWindowRect(
+      {
+        x: options.x ?? defaultRect.x,
+        y: options.y ?? defaultRect.y,
+        width: options.width ?? defaultRect.width,
+        height: options.height ?? defaultRect.height,
+      },
+      vp,
+      minWidth,
+      minHeight,
+    );
+
+    const winEl = document.createElement('section');
+    winEl.className = 'cgs-fw-window';
+    winEl.dataset.floatingWindowId = id;
+    if (options.toolkitId) {
+      winEl.dataset.toolkitId = options.toolkitId;
+    }
+    winEl.setAttribute('role', 'dialog');
+    winEl.setAttribute('aria-modal', 'false');
+    const titleId = `cgs-fw-title-${id}`;
+    winEl.setAttribute('aria-labelledby', titleId);
+    winEl.tabIndex = -1;
+
+    const titlebarEl = document.createElement('header');
+    titlebarEl.className = 'cgs-fw-titlebar';
+    titlebarEl.tabIndex = 0;
+    titlebarEl.setAttribute('aria-label', `${options.title} window titlebar`);
+    titlebarEl.setAttribute(
+      'data-tooltip',
+      'Drag to move, double-click to maximize, Alt+Arrows to snap',
+    );
+
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'cgs-fw-title-group';
+
+    const titleEl = document.createElement('h2');
+    titleEl.id = titleId;
+    titleEl.className = 'cgs-fw-title';
+    titleEl.textContent = options.title;
+    titleGroup.appendChild(titleEl);
+
+    if (options.badge) {
+      const badgeEl = document.createElement('span');
+      badgeEl.className = 'cgs-fw-badge';
+      badgeEl.textContent = options.badge;
+      titleGroup.appendChild(badgeEl);
+    }
+
+    const controlsEl = document.createElement('div');
+    controlsEl.className = 'cgs-fw-controls';
+
+    const makeCtrlBtn = (
+      action: string,
+      icon: Parameters<typeof ctrlSvg>[0],
+      label: string,
+      tooltip: string,
+      extraClass = '',
+    ): HTMLButtonElement => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = extraClass ? `cgs-fw-ctrl-btn ${extraClass}` : 'cgs-fw-ctrl-btn';
+      btn.dataset.action = action;
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('data-tooltip', tooltip);
+      btn.innerHTML = ctrlSvg(icon);
+      return btn;
+    };
+
+    const snapLeftBtn = makeCtrlBtn('snap-left', 'snap-left', 'Snap Left Half', 'Snap Left Half (Alt+Left)');
+    const snapRightBtn = makeCtrlBtn('snap-right', 'snap-right', 'Snap Right Half', 'Snap Right Half (Alt+Right)');
+    const tileGridBtn = makeCtrlBtn('tile-grid', 'tile-grid', 'Tile 2x2 Grid', 'Tile all windows into 2x2 Grid');
+    const popOutBtn = makeCtrlBtn(
+      'pop-out',
+      'popout',
+      `Pop out ${options.title} to separate window`,
+      'Pop out to synchronized companion browser window',
+      'is-popout',
+    );
+    const minBtn = makeCtrlBtn('minimize', 'minimize', `Minimize ${options.title}`, 'Minimize to dock pill');
+    const maxBtn = makeCtrlBtn('maximize', 'maximize', `Maximize ${options.title}`, 'Maximize or restore window');
+    const closeBtn = makeCtrlBtn(
+      'close',
+      'close',
+      `Close ${options.title}`,
+      'Close floating window (Esc)',
+      'is-close',
+    );
+
+    controlsEl.appendChild(snapLeftBtn);
+    controlsEl.appendChild(snapRightBtn);
+    controlsEl.appendChild(tileGridBtn);
+    controlsEl.appendChild(popOutBtn);
+    controlsEl.appendChild(minBtn);
+    controlsEl.appendChild(maxBtn);
+    controlsEl.appendChild(closeBtn);
+
+    titlebarEl.appendChild(titleGroup);
+    titlebarEl.appendChild(controlsEl);
+
+    const bodyEl = document.createElement('div');
+    bodyEl.className = options.flushBody ? 'cgs-fw-body is-flush' : 'cgs-fw-body';
+    if (typeof options.content === 'string') {
+      bodyEl.innerHTML = options.content;
+    } else if (options.content) {
+      bodyEl.appendChild(options.content);
+    }
+
+    winEl.appendChild(titlebarEl);
+    winEl.appendChild(bodyEl);
+
+    const cleanupFns: Array<() => void> = [];
+
+    const internal: InternalFloatingWindow = {
+      id,
+      title: options.title,
+      badge: options.badge,
+      toolkitId: options.toolkitId,
+      popOutUrl: options.popOutUrl,
+      dismissOnEscape: options.dismissOnEscape !== false,
+      el: winEl,
+      titlebarEl,
+      titleEl,
+      bodyEl,
+      rect,
+      restoreRect: { ...rect },
+      minWidth,
+      minHeight,
+      zIndex: ++this.topZIndex,
+      minimized: false,
+      maximized: false,
+      poppedOut: false,
+      popupRef: null,
+      restoreOnClose: false,
+      previousFocus:
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null,
+      onClose: options.onClose,
+      onDock: options.onDock,
+      onFocus: options.onFocus,
+      onPopOut: options.onPopOut,
+      cleanupFns,
+    };
+
+    // 8-edge/corner resize handles
+    for (const dir of RESIZE_DIRECTIONS) {
+      const handle = document.createElement('div');
+      handle.className = `cgs-fw-resize-handle cgs-fw-resize-${dir}`;
+      handle.dataset.resizeDir = dir;
+      handle.setAttribute('aria-hidden', 'true');
+      const onResizeStart = (ev: MouseEvent | PointerEvent) => {
+        if ('button' in ev && ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.beginResize(internal, dir, ev.clientX, ev.clientY);
+      };
+      handle.addEventListener('pointerdown', onResizeStart as EventListener);
+      handle.addEventListener('mousedown', onResizeStart as EventListener);
+      winEl.appendChild(handle);
+    }
+
+    // Focus stacking on pointer down anywhere inside window
+    const onWindowPointerDown = () => {
+      this.focusWindow(id);
+    };
+    winEl.addEventListener('pointerdown', onWindowPointerDown);
+    winEl.addEventListener('mousedown', onWindowPointerDown);
+
+    // Drag by titlebar
+    const onTitlebarStart = (ev: MouseEvent | PointerEvent) => {
+      if ('button' in ev && ev.button !== 0) return;
+      const target = ev.target as HTMLElement | null;
+      if (target && typeof target.closest === 'function' && target.closest('button')) return;
+      ev.preventDefault();
+      this.focusWindow(id);
+      this.beginDrag(internal, ev.clientX, ev.clientY);
+    };
+    titlebarEl.addEventListener('pointerdown', onTitlebarStart as EventListener);
+    titlebarEl.addEventListener('mousedown', onTitlebarStart as EventListener);
+
+    // Double-click titlebar to maximize/restore
+    titlebarEl.addEventListener('dblclick', (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && typeof target.closest === 'function' && target.closest('button')) return;
+      this.toggleMaximize(id);
+    });
+
+    // Keyboard accessibility on titlebar: Alt+Arrows snap/max/min, Arrows nudge
+    titlebarEl.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.altKey) {
+        if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          this.snapWindow(id, 'left');
+        } else if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          this.snapWindow(id, 'right');
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          this.toggleMaximize(id);
+        } else if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          this.minimizeWindow(id);
+        }
+        return;
+      }
+
+      if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+        if (internal.maximized) return;
+        ev.preventDefault();
+        const step = ev.shiftKey ? KEYBOARD_NUDGE_STEP * 2 : KEYBOARD_NUDGE_STEP;
+        const dx = ev.key === 'ArrowLeft' ? -step : ev.key === 'ArrowRight' ? step : 0;
+        const dy = ev.key === 'ArrowUp' ? -step : ev.key === 'ArrowDown' ? step : 0;
+        internal.rect = computeDragRect(internal.rect, dx, dy, this.getViewport(), internal.minWidth, internal.minHeight);
+        internal.restoreRect = { ...internal.rect };
+        this.applyWindowGeometry(internal);
+      }
+    });
+
+    // Titlebar control buttons
+    snapLeftBtn.addEventListener('click', () => this.snapWindow(id, 'left'));
+    snapRightBtn.addEventListener('click', () => this.snapWindow(id, 'right'));
+    tileGridBtn.addEventListener('click', () => this.tileAll('grid-2x2'));
+    popOutBtn.addEventListener('click', () => this.popOutWindow(id));
+    minBtn.addEventListener('click', () => this.minimizeWindow(id));
+    maxBtn.addEventListener('click', () => this.toggleMaximize(id));
+    closeBtn.addEventListener('click', () => this.closeWindow(id));
+
+    this.windows.set(id, internal);
+    this.applyWindowGeometry(internal);
+    layer?.appendChild(winEl);
+    this.focusWindow(id);
+    this.renderDock();
+
+    return this.createHandle(internal);
+  }
+
+  /**
+   * Detach an existing DOM element into a floating window while leaving an
+   * anchor comment in its original location so `dockWindow(id)` restores it cleanly.
+   */
+  floatElement(element: HTMLElement, options: FloatElementOptions): FloatingWindowHandle {
+    const existingId = options.id?.trim();
+    if (existingId && this.windows.has(existingId)) {
+      const existing = this.windows.get(existingId)!;
+      if (existing.minimized) {
+        this.restoreWindow(existingId);
+      } else {
+        this.focusWindow(existingId);
+      }
+      return this.createHandle(existing);
+    }
+
+    let anchorNode: Comment | undefined;
+    if (typeof document !== 'undefined' && element.parentNode && typeof document.createComment === 'function') {
+      anchorNode = document.createComment(`cgs-fw-anchor:${options.id ?? options.title}`);
+      element.parentNode.insertBefore(anchorNode, element);
+    }
+
+    const handle = this.openWindow({
+      ...options,
+      content: element,
+    });
+
+    const internal = this.windows.get(handle.id);
+    if (internal) {
+      internal.floatedEl = element;
+      internal.anchorNode = anchorNode;
+      internal.restoreOnClose = options.restoreOnClose !== false;
+
+      // Add a "Dock Back" control button before Minimize
+      const controls = internal.titlebarEl.querySelector('.cgs-fw-controls');
+      const minBtn = controls?.querySelector('[data-action="minimize"]') ?? null;
+      if (controls) {
+        const dockBtn = document.createElement('button');
+        dockBtn.type = 'button';
+        dockBtn.className = 'cgs-fw-ctrl-btn';
+        dockBtn.dataset.action = 'dock';
+        dockBtn.setAttribute('aria-label', `Dock ${internal.title} back into workbench`);
+        dockBtn.setAttribute('data-tooltip', 'Dock window back to original pane');
+        dockBtn.innerHTML = ctrlSvg('dock');
+        dockBtn.addEventListener('click', () => this.dockWindow(internal.id));
+        if (minBtn && typeof controls.insertBefore === 'function') {
+          controls.insertBefore(dockBtn, minBtn);
+        } else {
+          controls.appendChild(dockBtn);
+        }
+      }
+    }
+
+    return handle;
+  }
+
+  /**
+   * Dock a floating window back to its original DOM anchor (if floated via
+   * `floatElement`) and close the floating shell.
+   */
+  dockWindow(id: string): boolean {
+    const win = this.windows.get(id);
+    if (!win) return false;
+    this.restoreFloatedElementToAnchor(win);
+    win.onDock?.(id);
+    return this.closeWindow(id, { skipRestoreElement: true });
+  }
+
+  private restoreFloatedElementToAnchor(win: InternalFloatingWindow): void {
+    if (!win.floatedEl) return;
+    if (win.anchorNode && win.anchorNode.parentNode) {
+      win.anchorNode.parentNode.insertBefore(win.floatedEl, win.anchorNode);
+      win.anchorNode.parentNode.removeChild(win.anchorNode);
+    }
+    win.floatedEl = undefined;
+    win.anchorNode = undefined;
+  }
+
+  /**
+   * Tile all non-minimized floating windows into Left/Right halves or a 2x2 Grid.
+   */
+  tileAll(layout: TileLayout = 'auto'): FloatingWindowRect[] {
+    const visible = Array.from(this.windows.values())
+      .filter((w) => !w.minimized)
+      .sort((a, b) => a.zIndex - b.zIndex);
+    if (visible.length === 0) return [];
+
+    const rects = computeTileLayoutRects(visible.length, layout, this.getViewport());
+    visible.forEach((win, idx) => {
+      const target = rects[idx];
+      win.maximized = false;
+      win.el.classList.remove('is-maximized');
+      win.rect = { ...target };
+      win.restoreRect = { ...target };
+      this.applyWindowGeometry(win);
+    });
+    this.renderDock();
+    return rects;
+  }
+
+  /**
+   * Snap a single window to Left Half, Right Half, 2x2 quadrant, or Maximize.
+   */
+  snapWindow(id: string, zone: SnapZone): FloatingWindowRect | null {
+    const win = this.windows.get(id);
+    if (!win) return null;
+    if (win.minimized) {
+      win.minimized = false;
+      win.el.classList.remove('is-minimized');
+    }
+    if (!win.maximized && zone === 'maximize') {
+      win.restoreRect = { ...win.rect };
+    }
+    const next = computeSnapRect(zone, this.getViewport());
+    win.rect = next;
+    win.maximized = zone === 'maximize';
+    win.el.classList.toggle('is-maximized', win.maximized);
+    if (!win.maximized) {
+      win.restoreRect = { ...next };
+    }
+    this.syncMaximizeButton(win);
+    this.applyWindowGeometry(win);
+    this.focusWindow(id);
+    this.renderDock();
+    return { ...next };
+  }
+
+  /**
+   * Toggle maximize / restore for a floating window.
+   */
+  toggleMaximize(id: string): boolean {
+    const win = this.windows.get(id);
+    if (!win) return false;
+    if (win.minimized) {
+      win.minimized = false;
+      win.el.classList.remove('is-minimized');
+    }
+
+    if (win.maximized) {
+      win.maximized = false;
+      win.rect = clampWindowRect(win.restoreRect, this.getViewport(), win.minWidth, win.minHeight);
+      win.el.classList.remove('is-maximized');
+    } else {
+      win.restoreRect = { ...win.rect };
+      win.maximized = true;
+      win.rect = computeSnapRect('maximize', this.getViewport());
+      win.el.classList.add('is-maximized');
+    }
+
+    this.syncMaximizeButton(win);
+    this.applyWindowGeometry(win);
+    this.focusWindow(id);
+    this.renderDock();
+    return win.maximized;
+  }
+
+  private syncMaximizeButton(win: InternalFloatingWindow): void {
+    const maxBtn = win.titlebarEl.querySelector<HTMLButtonElement>('[data-action="maximize"]');
+    if (!maxBtn) return;
+    maxBtn.innerHTML = ctrlSvg(win.maximized ? 'restore' : 'maximize');
+    maxBtn.setAttribute(
+      'aria-label',
+      win.maximized ? `Restore ${win.title}` : `Maximize ${win.title}`,
+    );
+    maxBtn.setAttribute(
+      'data-tooltip',
+      win.maximized ? 'Restore window size' : 'Maximize window',
+    );
+  }
+
+  /**
+   * Minimize a floating window into the bottom floating dock pill bar.
+   */
+  minimizeWindow(id: string): boolean {
+    const win = this.windows.get(id);
+    if (!win || win.minimized) return false;
+    win.minimized = true;
+    win.el.classList.add('is-minimized');
+    win.el.classList.remove('is-focused');
+    win.el.dataset.focused = 'false';
+
+    if (this.focusedId === id) {
+      this.focusedId = null;
+      const nextTop = this.findTopVisibleWindow();
+      if (nextTop) {
+        this.focusWindow(nextTop.id);
+      }
+    }
+    this.renderDock();
+    return true;
+  }
+
+  /**
+   * Restore a minimized floating window from the bottom dock pill bar.
+   */
+  restoreWindow(id: string): boolean {
+    const win = this.windows.get(id);
+    if (!win) return false;
+    win.minimized = false;
+    win.el.classList.remove('is-minimized');
+    win.rect = clampWindowRect(win.rect, this.getViewport(), win.minWidth, win.minHeight);
+    this.applyWindowGeometry(win);
+    this.focusWindow(id);
+    this.renderDock();
+    return true;
+  }
+
+  /**
+   * Bring a window to the top of the z-index stack and mark it focused.
+   */
+  focusWindow(id: string): boolean {
+    const win = this.windows.get(id);
+    if (!win || win.minimized) return false;
+
+    for (const other of this.windows.values()) {
+      const isTarget = other.id === id;
+      other.el.classList.toggle('is-focused', isTarget);
+      other.el.dataset.focused = isTarget ? 'true' : 'false';
+    }
+
+    win.zIndex = ++this.topZIndex;
+    win.el.style.zIndex = String(win.zIndex);
+    this.focusedId = id;
+    win.onFocus?.(id);
+    return true;
+  }
+
+  /**
+   * One-click Pop Out to a separate synchronized browser window using
+   * `window.open` + `BroadcastChannel('halosight-window-sync')`.
+   */
+  popOutWindow(id: string, opts: PopOutWindowOptions = {}): Window | null {
+    const win = this.windows.get(id);
+    if (!win) return null;
+
+    this.startSync();
+    const syncState = captureStoreSyncState();
+    const url = buildPopOutUrl({
+      windowId: win.id,
+      toolkitId: win.toolkitId,
+      customUrl: opts.url ?? win.popOutUrl,
+      syncState,
+    });
+    const width = Math.max(640, Math.round(opts.width ?? Math.max(win.rect.width, 960)));
+    const height = Math.max(480, Math.round(opts.height ?? Math.max(win.rect.height, 720)));
+    const target = `halosight-popout-${win.toolkitId ?? win.id}`;
+    const features = `popup=yes,noopener=no,width=${width},height=${height},resizable=yes,scrollbars=yes`;
+
+    const popup = this.windowOpener(url, target, features);
+    if (popup) {
+      win.poppedOut = true;
+      win.popupRef = popup;
+      this.broadcastSyncState(syncState, win.id);
+      if (opts.closeFloatingOnSuccess) {
+        this.closeWindow(id);
+      }
+    }
+    win.onPopOut?.(id, popup);
+    return popup;
+  }
+
+  /**
+   * Close a floating window, cleaning up listeners and restoring focus if needed.
+   */
+  closeWindow(id: string, opts?: { skipRestoreElement?: boolean }): boolean {
+    const win = this.windows.get(id);
+    if (!win) return false;
+
+    for (const fn of win.cleanupFns) {
+      try {
+        fn();
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+    win.cleanupFns = [];
+
+    if (!opts?.skipRestoreElement && win.restoreOnClose && win.floatedEl) {
+      this.restoreFloatedElementToAnchor(win);
+    }
+
+    this.windows.delete(id);
+    if (typeof win.el.remove === 'function') {
+      win.el.remove();
+    } else if (win.el.parentNode) {
+      win.el.parentNode.removeChild(win.el);
+    }
+
+    if (this.focusedId === id) {
+      this.focusedId = null;
+      const nextTop = this.findTopVisibleWindow();
+      if (nextTop) {
+        this.focusWindow(nextTop.id);
+      } else if (win.previousFocus && win.previousFocus.isConnected) {
+        try {
+          win.previousFocus.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors in non-interactive environments
+        }
+      }
+    }
+
+    this.renderDock();
+    win.onClose?.(id);
+    return true;
+  }
+
+  /**
+   * Close the topmost focused floating window on Escape.
+   * Returns true if a floating window handled and closed on Escape.
+   */
+  handleEscape(ev?: KeyboardEvent): boolean {
+    if (ev?.defaultPrevented) return false;
+    // Yield to exclusive full-screen modal backdrops if one is open above floating windows
+    if (
+      typeof document !== 'undefined' &&
+      typeof document.querySelector === 'function' &&
+      document.querySelector('.modal-backdrop.open, .palette-backdrop.open')
+    ) {
+      return false;
+    }
+
+    const top = this.findTopVisibleWindow();
+    if (!top || !top.dismissOnEscape) return false;
+
+    ev?.preventDefault?.();
+    ev?.stopPropagation?.();
+    return this.closeWindow(top.id);
+  }
+
+  /**
+   * List snapshots of all active floating windows sorted by z-index ascending.
+   */
+  listWindows(): FloatingWindowSnapshot[] {
+    return Array.from(this.windows.values())
+      .sort((a, b) => a.zIndex - b.zIndex)
+      .map((w) => this.toSnapshot(w));
+  }
+
+  /**
+   * Get a single window's snapshot by id.
+   */
+  getWindow(id: string): FloatingWindowSnapshot | null {
+    const win = this.windows.get(id);
+    return win ? this.toSnapshot(win) : null;
+  }
+
+  /**
+   * Close all floating windows.
+   */
+  closeAll(): number {
+    const ids = Array.from(this.windows.keys());
+    let closed = 0;
+    for (const id of ids) {
+      if (this.closeWindow(id)) closed += 1;
+    }
+    return closed;
+  }
+
+  /**
+   * Fully dispose manager resources, DOM layers, global listeners, and BroadcastChannel.
+   */
+  dispose(): void {
+    this.closeAll();
+    this.stopSync();
+    if (this.keydownBound && typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onGlobalKeydown, false);
+      this.keydownBound = false;
+    }
+    if (this.resizeBound && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', this.onViewportResize);
+      this.resizeBound = false;
+    }
+    if (this.layerEl) {
+      if (typeof this.layerEl.remove === 'function') this.layerEl.remove();
+      this.layerEl = null;
+    }
+    if (this.dockEl) {
+      if (typeof this.dockEl.remove === 'function') this.dockEl.remove();
+      this.dockEl = null;
+    }
+    this.topZIndex = BASE_FLOATING_Z_INDEX;
+    this.focusedId = null;
+  }
+
+  private findTopVisibleWindow(): InternalFloatingWindow | null {
+    let best: InternalFloatingWindow | null = null;
+    for (const win of this.windows.values()) {
+      if (win.minimized) continue;
+      if (!best || win.zIndex > best.zIndex) {
+        best = win;
+      }
+    }
+    return best;
+  }
+
+  private applyWindowGeometry(win: InternalFloatingWindow): void {
+    win.el.style.left = `${win.rect.x}px`;
+    win.el.style.top = `${win.rect.y}px`;
+    win.el.style.width = `${win.rect.width}px`;
+    win.el.style.height = `${win.rect.height}px`;
+    win.el.style.zIndex = String(win.zIndex);
+  }
+
+  private beginDrag(win: InternalFloatingWindow, startX: number, startY: number): void {
+    if (win.maximized) {
+      // Un-maximize smoothly when user drags titlebar
+      win.maximized = false;
+      win.el.classList.remove('is-maximized');
+      win.rect = clampWindowRect(
+        {
+          x: Math.round(startX - win.restoreRect.width / 2),
+          y: win.rect.y,
+          width: win.restoreRect.width,
+          height: win.restoreRect.height,
+        },
+        this.getViewport(),
+        win.minWidth,
+        win.minHeight,
+      );
+      this.syncMaximizeButton(win);
+      this.applyWindowGeometry(win);
+    }
+
+    const startRect = { ...win.rect };
+    win.el.classList.add('is-dragging');
+
+    const onMove = (ev: MouseEvent | PointerEvent) => {
+      win.rect = computeDragRect(
+        startRect,
+        ev.clientX - startX,
+        ev.clientY - startY,
+        this.getViewport(),
+        win.minWidth,
+        win.minHeight,
+      );
+      win.restoreRect = { ...win.rect };
+      this.applyWindowGeometry(win);
+    };
+
+    const onUp = () => {
+      win.el.classList.remove('is-dragging');
+      detach();
+    };
+
+    const detach = () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('pointermove', onMove as EventListener);
+        window.removeEventListener('mousemove', onMove as EventListener);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('mouseup', onUp);
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pointermove', onMove as EventListener);
+      window.addEventListener('mousemove', onMove as EventListener);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('mouseup', onUp);
+    }
+    win.cleanupFns.push(detach);
+  }
+
+  private beginResize(
+    win: InternalFloatingWindow,
+    direction: ResizeDirection,
+    startX: number,
+    startY: number,
+  ): void {
+    if (win.maximized) return;
+    this.focusWindow(win.id);
+    const startRect = { ...win.rect };
+    win.el.classList.add('is-resizing');
+
+    const onMove = (ev: MouseEvent | PointerEvent) => {
+      win.rect = computeResizeRect(
+        startRect,
+        direction,
+        ev.clientX - startX,
+        ev.clientY - startY,
+        this.getViewport(),
+        win.minWidth,
+        win.minHeight,
+      );
+      win.restoreRect = { ...win.rect };
+      this.applyWindowGeometry(win);
+    };
+
+    const onUp = () => {
+      win.el.classList.remove('is-resizing');
+      detach();
+    };
+
+    const detach = () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('pointermove', onMove as EventListener);
+        window.removeEventListener('mousemove', onMove as EventListener);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('mouseup', onUp);
+      }
+    };
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pointermove', onMove as EventListener);
+      window.addEventListener('mousemove', onMove as EventListener);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('mouseup', onUp);
+    }
+    win.cleanupFns.push(detach);
+  }
+
+  private toSnapshot(w: InternalFloatingWindow): FloatingWindowSnapshot {
+    return {
+      id: w.id,
+      title: w.title,
+      badge: w.badge,
+      toolkitId: w.toolkitId,
+      rect: { ...w.rect },
+      zIndex: w.zIndex,
+      minimized: w.minimized,
+      maximized: w.maximized,
+      focused: this.focusedId === w.id && !w.minimized,
+      dockedSource: Boolean(w.floatedEl),
+      poppedOut: w.poppedOut,
+    };
+  }
+
+  private createHandle(win: InternalFloatingWindow): FloatingWindowHandle {
+    const id = win.id;
+    return {
+      id,
+      el: win.el,
+      bodyEl: win.bodyEl,
+      focus: () => this.focusWindow(id),
+      minimize: () => this.minimizeWindow(id),
+      restore: () => this.restoreWindow(id),
+      toggleMaximize: () => this.toggleMaximize(id),
+      snap: (zone: SnapZone) => this.snapWindow(id, zone),
+      dock: () => this.dockWindow(id),
+      popOut: (opts?: PopOutWindowOptions) => this.popOutWindow(id, opts),
+      close: () => this.closeWindow(id),
+      getSnapshot: () => this.getWindow(id),
+    };
+  }
+}
+
+/**
+ * Open a Dual-Engine Astronomy Toolkit inside a live, store-synchronized
+ * floating workbench window so users can float and tile multiple toolkits side-by-side.
+ */
+export function openFloatingToolkitWindow(
+  toolkitId: string,
+  manager: FloatingWindowManager = floatingWindowManager,
+): FloatingWindowHandle | null {
+  const spec = getToolkitById(toolkitId);
+  if (!spec) return null;
+
+  const container = document.createElement('div');
+  container.className = 'cgs-fw-toolkit-card';
+
+  const renderContent = () => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const ray = st.ray;
+    const deck = generateCanonicalDeckPreview(spec, {
+      objectName: obj.name,
+      objectId: obj.id,
+      scale: st.activeScale,
+      redshift: obj.redshift,
+      impactB: ray.impactB,
+      azimuthDeg: ray.azimuthDeg,
+      inclinationDeg: ray.inclinationDeg,
+    });
+
+    container.innerHTML = `
+      <div class="cgs-fw-toolkit-meta">
+        <div class="cgs-fw-toolkit-kv">
+          <span class="cgs-fw-toolkit-kv-label">Active Halo</span>
+          <span class="cgs-fw-toolkit-kv-value">${escapeHtml(obj.name)} (z = ${safeFixed(obj.redshift, 2)})</span>
+        </div>
+        <div class="cgs-fw-toolkit-kv">
+          <span class="cgs-fw-toolkit-kv-label">Sightline &amp; Colormap</span>
+          <span class="cgs-fw-toolkit-kv-value">b = ${safeFixed(ray.impactB, 1)} ${escapeHtml(obj.unit)}, ${escapeHtml(st.transfer.colormap)}</span>
+        </div>
+      </div>
+      <pre class="cgs-fw-toolkit-pre">${escapeHtml(deck)}</pre>
+      <div class="cgs-fw-toolkit-footer">
+        <span class="cgs-fw-badge"><span class="cgs-fw-sync-dot" aria-hidden="true"></span>Live Synced</span>
+        <span class="cgs-fw-badge">${escapeHtml(spec.nativeEngineLabel)}</span>
+      </div>
+    `;
+  };
+
+  renderContent();
+  const unsub = store.subscribe((_state, changed) => {
+    if (
+      changed.has('activeObject') ||
+      changed.has('activeScale') ||
+      changed.has('ray') ||
+      changed.has('transfer') ||
+      changed.has('theme')
+    ) {
+      renderContent();
+    }
+  });
+
+  return manager.openWindow({
+    id: `toolkit-${spec.id}`,
+    title: spec.name,
+    badge: spec.externalCodeName,
+    toolkitId: spec.id,
+    content: container,
+    width: 580,
+    height: 450,
+    onClose: () => {
+      unsub();
+    },
+  });
+}
+
+export const floatingWindowManager = new FloatingWindowManager();

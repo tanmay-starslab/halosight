@@ -1,6 +1,7 @@
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
 import './styles/glass-icons.css';
+import './styles/floating-windows.css';
 import {
   API_BASE,
   checkBackendHealth,
@@ -16,6 +17,10 @@ import { normalizeToolkitId } from './lib/toolkitIds';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
 import { ExplorerHud } from './components/ExplorerHud';
+import {
+  floatingWindowManager,
+  openFloatingToolkitWindow,
+} from './components/FloatingWindowManager';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
@@ -5899,6 +5904,9 @@ function bootstrap(): void {
     onPopOutToolkit: (toolkitId: string) => {
       popOutToolkit(toolkitId);
     },
+    onFloatToolkit: (toolkitId: string) => {
+      openFloatingToolkitWindow(toolkitId);
+    },
     onOpenToolkit: (toolkitId: string) => {
       void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
         const spec = getToolkitById(toolkitId);
@@ -6570,6 +6578,7 @@ function bootstrap(): void {
   installUnifiedTooltip();
   installModalFocusTrap();
   initLiveRpcSync();
+  floatingWindowManager.startSync();
 
   // Lightweight remote compute status probe without eagerly loading RemoteComputeModal chunk
   void fetch(`${API_BASE}/api/remote/status`)
