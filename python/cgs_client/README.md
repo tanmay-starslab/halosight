@@ -7,11 +7,12 @@ A lightweight, stdlib-first Python SDK for driving a local or HPC **HaloSight (`
 - **Optional NumPy integration:** Push arbitrary 3D NumPy arrays directly into HaloSight (`push_numpy_volume`) and retrieve live 2D projection frames as `numpy.ndarray` (`get_frame`).
 - **`yt` / `Trident` LightRay import:** Send any `.h5` LightRay straight into HaloSight's 16-ion exact Voigt synthesizer (`load_trident_lightray`).
 - **3D FITS IFU Moment Maps & Spaxels:** Load MUSE / KCWI / iMaNGA / ALMA / VLA FITS datacubes and query Moment-0/1/2 maps and 1D spaxel spectra (`load_ifu`, `ifu_moments`, `ifu_spaxel`).
+- **46 Dual-Engine Astronomy Toolkits:** Uniform `toolkit_status(slug)` and `toolkit_run(slug, payload)` access across all 46 canonical slugs in `CANONICAL_TOOLKIT_SLUGS`, plus dedicated convenience wrappers for 16 toolkits (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`).
 
 ## Quickstart
 
 ```python
-from cgs_client import CgsClient
+from cgs_client import CANONICAL_TOOLKIT_SLUGS, CgsClient
 
 with CgsClient("http://127.0.0.1:8790") as cgs:
     print(cgs.health())
@@ -26,4 +27,26 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
     )
     ovi = next(s for s in ray["spectra"] if s["name"] == "OVI")
     print(f"O VI log10(N) = {ovi['log10_n_cm2']:.2f}, EW = {ovi['ew_angstrom']:.3f} A")
+
+    # Query or run any of the 46 Dual-Engine Toolkits
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 46
+    status = cgs.toolkit_status("galapy")
+    sed = cgs.run_galapy(preset_id="highz_dsfg", redshift=2.5)
+    rb = cgs.rbcodes_run(preset_id="cos_ovi_cgm")
+    dsps = cgs.dsps_run(preset_id="mw_starforming_z0")
 ```
+
+## Dual-Engine Toolkit Helpers
+
+- **Generic API (all 46 slugs):** `cgs.toolkit_status(slug)` and `cgs.toolkit_run(slug, payload)` work for every slug in `CANONICAL_TOOLKIT_SLUGS`.
+- **Dedicated Convenience Pairs (16 toolkits):** `agama_status`/`agama_run`, `dsps_status`/`dsps_run`, `galapy_status`/`run_galapy`, `galax_status`/`galax_run`, `grizli_status`/`grizli_run`, `halox_status`/`halox_run`, `linetools_status`/`run_linetools`, `msaexp_status`/`run_msaexp`, `pianistpy_status`/`pianistpy_run`, `powderday_status`/`powderday_run`, `pyigm_status`/`run_pyigm`, `rascas_status`/`run_rascas`, `rbcodes_status`/`rbcodes_run`, `smart_status`/`run_smart`, `thor_status`/`run_thor`, and `voigtfit_status`/`voigtfit_run`.
+
+## Error Handling
+
+- **REST methods** raise `CgsError(status_code, message, payload)` for HTTP 4xx/5xx responses, network/transport errors (`status_code == 0`), or invalid/non-finite JSON responses.
+- **`/ws/live` JSON-RPC methods** (`ping_live`, `get_live_state`, `set_field`, `sync_ui_state`, `set_sightline`, `set_camera`, `set_projection_bounds`, `get_frame`) raise:
+  - `LiveRpcError(code, message, data)` for JSON-RPC error replies from the server,
+  - `PermissionError` when WebSocket authentication fails (HTTP 401/403),
+  - `ConnectionError` / `TimeoutError` / `OSError` for WebSocket transport errors,
+  - `ValueError` / `json.JSONDecodeError` for malformed or non-finite JSON frames.
+- **Input validation** (invalid `base_url`, CR/LF in tokens, unknown `toolkit_id` / `task_id`, non-finite `NaN`/`Infinity` values) raises `ValueError`.

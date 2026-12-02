@@ -2,7 +2,7 @@
 //! (`cgs-core::tap_archive`, Wave 47A — GitHub Issue #189).
 //!
 //! Provides:
-//! - Strict C5 HTTPS TAP endpoint allowlist (`simbad.u-strasbg.fr`, `vizier.cds.unistra.fr`,
+//! - Strict C5 HTTPS TAP endpoint allowlist (`simbad.cds.unistra.fr`, `tapvizier.cds.unistra.fr`,
 //!   `gea.esac.esa.int`, `mast.stsci.edu`, `ned.ipac.caltech.edu`) blocking arbitrary URLs,
 //!   private/loopback/cloud-metadata IPs, non-HTTPS schemes, and embedded credentials.
 //! - Read-only ADQL sanitizer rejecting mutating SQL verbs (`INSERT`, `UPDATE`, `DELETE`,
@@ -32,8 +32,8 @@ pub const MAX_ADQL_LEN: usize = 8_192;
 
 /// Strict C5 allowlisted public IVOA TAP archive hosts.
 pub const TAP_ALLOWED_HOSTS: &[&str] = &[
-    "simbad.u-strasbg.fr",
-    "vizier.cds.unistra.fr",
+    "simbad.cds.unistra.fr",
+    "tapvizier.cds.unistra.fr",
     "gea.esac.esa.int",
     "mast.stsci.edu",
     "ned.ipac.caltech.edu",
@@ -442,8 +442,8 @@ pub fn builtin_tap_providers() -> Vec<TapProviderSpec> {
             id: "simbad".to_string(),
             name: "SIMBAD Astronomical Database (CDS)".to_string(),
             short_name: "SIMBAD".to_string(),
-            host: "simbad.u-strasbg.fr".to_string(),
-            tap_sync_url: "https://simbad.u-strasbg.fr/simbad/sim-tap/sync".to_string(),
+            host: "simbad.cds.unistra.fr".to_string(),
+            tap_sync_url: "https://simbad.cds.unistra.fr/simbad/sim-tap/sync".to_string(),
             default_table: "basic".to_string(),
             ra_column: "ra".to_string(),
             dec_column: "dec".to_string(),
@@ -464,8 +464,8 @@ pub fn builtin_tap_providers() -> Vec<TapProviderSpec> {
             id: "vizier".to_string(),
             name: "VizieR Catalogue Service (CDS)".to_string(),
             short_name: "VizieR".to_string(),
-            host: "vizier.cds.unistra.fr".to_string(),
-            tap_sync_url: "https://vizier.cds.unistra.fr/tap-bin/tap/sync".to_string(),
+            host: "tapvizier.cds.unistra.fr".to_string(),
+            tap_sync_url: "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync".to_string(),
             default_table: "\"J/ApJ/777/59/table1\"".to_string(),
             ra_column: "RAJ2000".to_string(),
             dec_column: "DEJ2000".to_string(),
@@ -475,7 +475,7 @@ pub fn builtin_tap_providers() -> Vec<TapProviderSpec> {
                 "DEJ2000".to_string(),
                 "zgal".to_string(),
                 "rho".to_string(),
-                "logM*".to_string(),
+                "\"logM*\"".to_string(),
             ],
             description: "Published ApJ/MNRAS/A&A journal tables including COS-Halos, COS-Dwarfs, CUBS, and CGM absorption-line catalogs.".to_string(),
             bibcode: "2000A&AS..143...23O".to_string(),
@@ -576,7 +576,7 @@ pub fn builtin_tap_presets() -> Vec<TapPresetSpec> {
             dec_deg: 40.021,
             radius_arcmin: 18.0,
             max_rows: 100,
-            adql: "SELECT TOP 100 Field, RAJ2000, DEJ2000, zgal, rho, logM* FROM \"J/ApJ/777/59/table1\" WHERE 1 = CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', 142.154000, 40.021000, 0.300000))".to_string(),
+            adql: "SELECT TOP 100 Field, RAJ2000, DEJ2000, zgal, rho, \"logM*\" FROM \"J/ApJ/777/59/table1\" WHERE 1 = CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', 142.154000, 40.021000, 0.300000))".to_string(),
             bibcode: "2013ApJ...777...59T".to_string(),
             citation: "Tumlinson et al. (2013, ApJ, 777, 59); Werk et al. (2013, ApJS, 204, 17)".to_string(),
             bibtex: "@ARTICLE{2013ApJ...777...59T,\n  author = {{Tumlinson}, J. and {Thom}, C. and {Werk}, J.~K. and {Prochaska}, J.~X. and {Tripp}, T.~M. and {Katz}, N. and {Dav{\\'e}}, R. and {Oppenheimer}, B.~D. and {Meiring}, J.~D. and {Ford}, A.~B. and {O'Meara}, J.~M. and {Peeples}, M.~S. and {Sembach}, K.~R. and {Weinberg}, D.~H.},\n  title = \"{The COS-Halos Survey: Rationale, Design, and a Census of Circumgalactic Neutral Hydrogen}\",\n  journal = {\\apj},\n  year = 2013,\n  volume = {777},\n  eid = {59},\n  doi = {10.1088/0004-637X/777/1/59}\n}".to_string(),
@@ -728,6 +728,12 @@ pub type ParsedTapTable = (Vec<TapColumnMeta>, Vec<Map<String, Value>>);
 
 /// Parse an IVOA TAP CSV payload into column metadata and typed JSON rows.
 pub fn parse_tap_csv(csv: &str, max_rows: usize) -> Result<ParsedTapTable, String> {
+    if is_html_payload(csv) {
+        return Err(
+            "Upstream TAP service returned an HTML error or maintenance page instead of CSV"
+                .to_string(),
+        );
+    }
     let mut lines = csv
         .lines()
         .map(str::trim_end_matches_cr)
@@ -793,13 +799,76 @@ impl StrTrimCr for str {
     }
 }
 
+fn is_html_payload(body: &str) -> bool {
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    let prefix: String = trimmed.chars().take(64).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<!doctype")
+        || lower.starts_with("<html")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+}
+
+/// Inspect VOTable XML for an IVOA `<INFO name="QUERY_STATUS" value="ERROR">` element and
+/// return its upstream error message if present.
+fn extract_votable_query_status_error(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let mut search_start = 0usize;
+    while let Some(rel) = lower[search_start..].find("<info") {
+        let tag_start = search_start + rel;
+        let after_name = tag_start + 5;
+        let next_ch = lower[after_name..].chars().next();
+        if !matches!(next_ch, Some(c) if c.is_ascii_whitespace() || c == '>' || c == '/') {
+            search_start = after_name;
+            continue;
+        }
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel;
+        let tag_lower = &lower[tag_start..=tag_end];
+        let has_query_status = tag_lower.contains("name=\"query_status\"")
+            || tag_lower.contains("name='query_status'");
+        let has_error =
+            tag_lower.contains("value=\"error\"") || tag_lower.contains("value='error'");
+        if has_query_status && has_error {
+            if tag_lower.ends_with("/>") {
+                return Some("TAP service reported QUERY_STATUS=ERROR".to_string());
+            }
+            let content_start = tag_end + 1;
+            let msg = if let Some(close_rel) = lower[content_start..].find("</info>") {
+                xml[content_start..content_start + close_rel].trim()
+            } else {
+                ""
+            };
+            return Some(if msg.is_empty() {
+                "TAP service reported QUERY_STATUS=ERROR".to_string()
+            } else {
+                msg.to_string()
+            });
+        }
+        search_start = tag_end + 1;
+    }
+    None
+}
+
 /// Parse an IVOA TAP response body (auto-detecting VOTable XML or RFC-4180 CSV).
 pub fn parse_tap_response_body(
     body: &str,
     max_rows: usize,
 ) -> Result<ParsedTapTable, String> {
-    let trimmed = body.trim_start();
+    if is_html_payload(body) {
+        return Err(
+            "Upstream TAP service returned an HTML error or maintenance page instead of VOTable/CSV"
+                .to_string(),
+        );
+    }
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
     if trimmed.contains("<VOTABLE") || trimmed.starts_with("<?xml") {
+        if let Some(err_msg) = extract_votable_query_status_error(body) {
+            return Err(format!("Upstream TAP QUERY_STATUS=ERROR: {err_msg}"));
+        }
         let doc = parse_votable_xml(body)?;
         let columns: Vec<TapColumnMeta> = doc
             .fields
@@ -1843,17 +1912,19 @@ mod tests {
 
         let blocked = [
             "",
-            "http://simbad.u-strasbg.fr/simbad/sim-tap/sync", // non-HTTPS
+            "http://simbad.cds.unistra.fr/simbad/sim-tap/sync", // non-HTTPS
+            "https://simbad.u-strasbg.fr/simbad/sim-tap/sync",  // legacy redirect host
+            "https://vizier.cds.unistra.fr/tap-bin/tap/sync",   // stale 404 host
             "file:///etc/passwd",
             "https://169.254.169.254/latest/meta-data",
             "https://10.0.0.1/tap/sync",
             "https://127.0.0.1:8888/tap/sync",
             "https://evil.example/tap/sync",
-            "https://simbad.u-strasbg.fr.evil.com/tap/sync",
-            "https://user:pass@simbad.u-strasbg.fr/simbad/sim-tap/sync",
+            "https://simbad.cds.unistra.fr.evil.com/tap/sync",
+            "https://user:pass@simbad.cds.unistra.fr/simbad/sim-tap/sync",
             "https://mast.stsci.edu:8443/vo-tap/api/v0.1/caom/sync",
             "https://ned.ipac.caltech.edu/tap/../../etc/passwd",
-            "https://vizier.cds.unistra.fr/tap?query=1",
+            "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync?query=1",
         ];
         for url in blocked {
             assert!(
@@ -2000,5 +2071,58 @@ mod tests {
                 r
             );
         }
+    }
+
+    #[test]
+    fn cds_simbad_vizier_endpoints_and_quoted_logm_adql_are_valid() {
+        let simbad = find_tap_provider("simbad").unwrap();
+        assert_eq!(simbad.host, "simbad.cds.unistra.fr");
+        assert_eq!(
+            simbad.tap_sync_url,
+            "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
+        );
+
+        let vizier = find_tap_provider("vizier").unwrap();
+        assert_eq!(vizier.host, "tapvizier.cds.unistra.fr");
+        assert_eq!(
+            vizier.tap_sync_url,
+            "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
+        );
+        assert!(vizier.default_columns.iter().any(|c| c == "\"logM*\""));
+
+        let preset = find_tap_preset("cos_halos_pairs").unwrap();
+        assert!(preset.adql.contains("\"logM*\""));
+        assert!(!preset.adql.contains(", logM* "));
+
+        let cone = build_cone_search_adql(&vizier, None, 142.154, 40.021, 15.0, 50).unwrap();
+        assert!(cone.contains("\"logM*\""));
+    }
+
+    #[test]
+    fn parse_tap_response_body_rejects_html_and_votable_query_status_error() {
+        let html = "<!DOCTYPE html><html><head><title>503 Maintenance</title></head><body>Busy</body></html>";
+        let err = parse_tap_response_body(html, 100).expect_err("HTML must be rejected");
+        assert!(err.contains("HTML"), "unexpected error: {err}");
+
+        let html_no_doctype = "<html><body>Gateway Timeout</body></html>";
+        assert!(parse_tap_response_body(html_no_doctype, 100).is_err());
+        assert!(parse_tap_csv(html_no_doctype, 100).is_err());
+
+        let vot_err = r#"<?xml version="1.0" encoding="UTF-8"?>
+<VOTABLE version="1.3">
+  <RESOURCE type="results">
+    <INFO name="QUERY_STATUS" value="ERROR">Syntax error near token logM*</INFO>
+  </RESOURCE>
+</VOTABLE>"#;
+        let err = parse_tap_response_body(vot_err, 100)
+            .expect_err("VOTable QUERY_STATUS=ERROR must be rejected");
+        assert!(
+            err.contains("QUERY_STATUS=ERROR") && err.contains("Syntax error near token logM*"),
+            "unexpected error: {err}"
+        );
+
+        // Also catch reversed attribute order and self-closing INFO
+        let vot_err_rev = r#"<VOTABLE version="1.3"><RESOURCE><INFO value='ERROR' name='QUERY_STATUS'/></RESOURCE></VOTABLE>"#;
+        assert!(parse_tap_response_body(vot_err_rev, 100).is_err());
     }
 }

@@ -27,6 +27,7 @@ use cgs_core::tap_archive::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,7 @@ const MAX_CUSTOM_SURVEYS: usize = 32;
 const LIVE_TAP_TIMEOUT: Duration = Duration::from_secs(7);
 
 static TAP_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static TAP_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Build a redirect-safe HTTP client for IVOA TAP POST queries (`Policy::none()`)
 /// so allowlisted TAP endpoints cannot redirect requests to arbitrary or internal hosts.
@@ -86,10 +88,17 @@ fn read_cached_tap_result(cache_dir: &std::path::Path, cache_key: &str) -> Optio
     let path = cache_dir.join(format!("{cache_key}.json"));
     let raw = std::fs::read_to_string(path).ok()?;
     let env: CachedTapEnvelope = serde_json::from_str(&raw).ok()?;
+    if env.result.source_mode != "live_tap" {
+        return None;
+    }
     Some(env.result)
 }
 
 fn write_cached_tap_result(cache_dir: &std::path::Path, cache_key: &str, result: &TapTableResult) {
+    // Only persist genuine live TAP responses so synthetic offline mirrors never poison disk cache.
+    if result.source_mode != "live_tap" {
+        return;
+    }
     if std::fs::create_dir_all(cache_dir).is_err() {
         return;
     }
@@ -98,10 +107,13 @@ fn write_cached_tap_result(cache_dir: &std::path::Path, cache_key: &str, result:
         result: result.clone(),
     };
     if let Ok(json) = serde_json::to_string(&env) {
-        let tmp_path = cache_dir.join(format!("{cache_key}.json.tmp"));
+        let seq = TAP_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = cache_dir.join(format!("{cache_key}.{}.{seq}.json.tmp", std::process::id()));
         let final_path = cache_dir.join(format!("{cache_key}.json"));
-        if std::fs::write(&tmp_path, json).is_ok() {
-            let _ = std::fs::rename(tmp_path, final_path);
+        if std::fs::write(&tmp_path, json).is_ok()
+            && std::fs::rename(&tmp_path, &final_path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp_path);
         }
     }
 }
@@ -118,6 +130,9 @@ fn list_cached_tap_datasets(cache_dir: &std::path::Path) -> Vec<CachedTapDataset
         }
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(env) = serde_json::from_str::<CachedTapEnvelope>(&raw) {
+                if env.result.source_mode != "live_tap" {
+                    continue;
+                }
                 items.push(CachedTapDatasetSummary {
                     cache_key: env.result.cache_key,
                     title: env.result.title,
@@ -273,6 +288,62 @@ struct TapExecParams<'a> {
     bypass_cache: bool,
 }
 
+fn compute_tap_cache_key(
+    provider_id: &str,
+    validated_url: &str,
+    capped_rows: usize,
+    sanitized_adql: &str,
+) -> String {
+    sha256_hex(
+        format!("v2|{provider_id}|{validated_url}|{capped_rows}|{sanitized_adql}").as_bytes(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_live_tap_result_from_body(
+    body_text: &str,
+    capped_rows: usize,
+    cache_key: &str,
+    provider: &TapProviderSpec,
+    preset: Option<&TapPresetSpec>,
+    title: String,
+    sanitized_adql: String,
+    citation: String,
+    bibcode: String,
+    bibtex: String,
+    elapsed_ms: f64,
+) -> Result<TapTableResult, String> {
+    let (columns, rows) = parse_tap_response_body(body_text, capped_rows)?;
+    let row_count = rows.len();
+    let notice = if row_count == 0 {
+        Some(format!(
+            "Live {} TAP query succeeded and returned 0 matching rows.",
+            provider.short_name
+        ))
+    } else {
+        None
+    };
+    Ok(TapTableResult {
+        query_id: format!("tap-{}", &cache_key[..12]),
+        provider_id: provider.id.clone(),
+        provider_name: provider.name.clone(),
+        preset_id: preset.map(|p| p.id.clone()),
+        title,
+        adql: sanitized_adql,
+        source_mode: "live_tap".to_string(),
+        cache_hit: false,
+        cache_key: cache_key.to_string(),
+        columns,
+        rows,
+        row_count,
+        citation,
+        bibcode,
+        bibtex,
+        notice,
+        elapsed_ms,
+    })
+}
+
 async fn execute_tap_query_with_cache(
     state: &AppState,
     params: TapExecParams<'_>,
@@ -294,10 +365,10 @@ async fn execute_tap_query_with_cache(
     let sanitized_adql = sanitize_adql_query(&adql)?;
     let capped_rows = max_rows.clamp(1, MAX_TAP_ROWS);
 
-    let cache_key = sha256_hex(format!("v1|{}|{}|{}", provider.id, validated_url, sanitized_adql).as_bytes());
+    let cache_key = compute_tap_cache_key(&provider.id, &validated_url, capped_rows, &sanitized_adql);
     let cache_dir = tap_cache_dir(state);
 
-    if !bypass_cache {
+    if !bypass_cache && !prefer_offline {
         let cache_dir_for_read = cache_dir.clone();
         let cache_key_for_read = cache_key.clone();
         let cached_opt = tokio::task::spawn_blocking(move || {
@@ -347,28 +418,20 @@ async fn execute_tap_query_with_cache(
                 match read_bounded_tap_body(resp, MAX_LIVE_TAP_BYTES).await {
                     Ok(bytes) => {
                         let body_text = String::from_utf8_lossy(&bytes);
-                        match parse_tap_response_body(&body_text, capped_rows) {
-                            Ok((columns, rows)) if !rows.is_empty() => {
-                                let row_count = rows.len();
-                                let res = TapTableResult {
-                                    query_id: format!("tap-{}", &cache_key[..12]),
-                                    provider_id: provider.id.clone(),
-                                    provider_name: provider.name.clone(),
-                                    preset_id: preset.map(|p| p.id.clone()),
-                                    title,
-                                    adql: sanitized_adql,
-                                    source_mode: "live_tap".to_string(),
-                                    cache_hit: false,
-                                    cache_key: cache_key.clone(),
-                                    columns,
-                                    rows,
-                                    row_count,
-                                    citation,
-                                    bibcode,
-                                    bibtex,
-                                    notice: None,
-                                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                                };
+                        match build_live_tap_result_from_body(
+                            &body_text,
+                            capped_rows,
+                            &cache_key,
+                            provider,
+                            preset,
+                            title.clone(),
+                            sanitized_adql.clone(),
+                            citation.clone(),
+                            bibcode.clone(),
+                            bibtex.clone(),
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                        ) {
+                            Ok(res) => {
                                 write_cached_tap_result_async(
                                     cache_dir.clone(),
                                     cache_key.clone(),
@@ -376,11 +439,6 @@ async fn execute_tap_query_with_cache(
                                 )
                                 .await;
                                 return Ok(res);
-                            }
-                            Ok(_) => {
-                                fallback_reason = Some(
-                                    "Live TAP query returned 0 rows for this cone; displaying curated observational mirror sample.".to_string(),
-                                );
                             }
                             Err(parse_err) => {
                                 fallback_reason = Some(format!(
@@ -452,7 +510,7 @@ async fn execute_tap_query_with_cache(
         notice: fallback_reason,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     };
-    write_cached_tap_result_async(cache_dir, cache_key, res.clone()).await;
+    // Never write synthetic `offline_mirror` fallback results to the live TAP disk cache.
     Ok(res)
 }
 
@@ -1293,8 +1351,8 @@ mod tests {
         assert_eq!(j2["cache_hit"], false);
         assert!(j2["row_count"].as_u64().unwrap() >= 8);
 
-        // Repeat same query -> should hit SHA-256 disk cache!
-        let r2_cached = app
+        // Repeat same prefer_offline query -> must NOT poison or hit disk_cache!
+        let r2_repeat = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -1306,12 +1364,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(r2_cached.status(), StatusCode::OK);
-        let j2c: serde_json::Value =
-            serde_json::from_slice(&r2_cached.into_body().collect().await.unwrap().to_bytes())
+        assert_eq!(r2_repeat.status(), StatusCode::OK);
+        let j2r: serde_json::Value =
+            serde_json::from_slice(&r2_repeat.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
-        assert_eq!(j2c["cache_hit"], true);
-        assert_eq!(j2c["source_mode"], "disk_cache");
+        assert_eq!(j2r["cache_hit"], false);
+        assert_eq!(j2r["source_mode"], "offline_mirror");
 
         // 3. POST /api/archive/adql — valid SELECT succeeds, mutating DROP blocked with 400
         let adql_bad = serde_json::json!({
@@ -1487,5 +1545,95 @@ mod tests {
             "TAP client with Policy::none() must not follow 3xx redirects"
         );
         server_handle.abort();
+    }
+
+    #[test]
+    fn tap_disk_cache_rejects_offline_mirror_and_keys_by_capped_rows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-w72g-tap-cache-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let provider = cgs_core::tap_archive::find_tap_provider("vizier").unwrap();
+        let adql = "SELECT TOP 10 Field, RAJ2000, DEJ2000 FROM \"J/ApJ/777/59/table1\"";
+        let key_10 = super::compute_tap_cache_key(&provider.id, &provider.tap_sync_url, 10, adql);
+        let key_50 = super::compute_tap_cache_key(&provider.id, &provider.tap_sync_url, 50, adql);
+        assert_ne!(
+            key_10, key_50,
+            "cache_key must include capped_rows to prevent small max_rows from poisoning larger queries"
+        );
+
+        // 1. write_cached_tap_result ignores offline_mirror
+        let mut offline_res = super::build_live_tap_result_from_body(
+            "Field,RAJ2000,DEJ2000\nJ0910,137.6,10.2\n",
+            10,
+            &key_10,
+            &provider,
+            None,
+            "Test".to_string(),
+            adql.to_string(),
+            provider.citation.clone(),
+            provider.bibcode.clone(),
+            provider.bibtex.clone(),
+            1.0,
+        )
+        .unwrap();
+        offline_res.source_mode = "offline_mirror".to_string();
+        super::write_cached_tap_result(&tmp, &key_10, &offline_res);
+        assert!(
+            super::read_cached_tap_result(&tmp, &key_10).is_none(),
+            "offline_mirror results must never be written to or read from TAP disk cache"
+        );
+
+        // 2. Even if an offline_mirror envelope already exists on disk, read_cached_tap_result rejects it
+        let poisoned_env = super::CachedTapEnvelope {
+            updated_at_ms: 12345,
+            result: offline_res,
+        };
+        std::fs::write(
+            tmp.join(format!("{key_10}.json")),
+            serde_json::to_string(&poisoned_env).unwrap(),
+        )
+        .unwrap();
+        assert!(super::read_cached_tap_result(&tmp, &key_10).is_none());
+        assert!(super::list_cached_tap_datasets(&tmp).is_empty());
+
+        // 3. Genuine live_tap result (including 0-row result) is preserved and cached
+        let empty_live = super::build_live_tap_result_from_body(
+            "Field,RAJ2000,DEJ2000\n",
+            50,
+            &key_50,
+            &provider,
+            None,
+            "Empty Cone".to_string(),
+            adql.to_string(),
+            provider.citation.clone(),
+            provider.bibcode.clone(),
+            provider.bibtex.clone(),
+            2.5,
+        )
+        .unwrap();
+        assert_eq!(empty_live.source_mode, "live_tap");
+        assert_eq!(empty_live.row_count, 0);
+        assert!(empty_live.rows.is_empty());
+        assert!(
+            empty_live
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("0 matching rows"),
+            "0-row live TAP result must include informative notice"
+        );
+        super::write_cached_tap_result(&tmp, &key_50, &empty_live);
+        let roundtrip = super::read_cached_tap_result(&tmp, &key_50)
+            .expect("genuine live_tap entry must be read back from cache");
+        assert_eq!(roundtrip.source_mode, "live_tap");
+        assert_eq!(roundtrip.row_count, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

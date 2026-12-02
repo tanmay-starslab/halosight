@@ -1861,15 +1861,19 @@ pub fn compute_xrism_sz_hydrostatic(
         .collect();
     let m_true_raw = compute_hse_mass_profile(&r_grid, &ne_vals, &kt_eff_vals);
 
+    let mu_e = 1.0 / (XRISM_X_HYDROGEN * XRISM_NE_OVER_NH);
+    let n_tot_over_ne = mu_e / XRISM_MU_ICM;
     let mut radial_bins = Vec::with_capacity(n_radial);
     for i in 0..n_radial {
         let r = r_grid[i];
         let ne_i = ne_vals[i];
         let kt_i = kt_vals[i];
         let sig_i = sig_vals[i];
-        let p_th = ne_i * kt_i;
+        // Total gas thermal pressure P_th = n_tot * k_B T = (mu_e / mu) * n_e k_B T
+        // and non-thermal turbulent pressure P_NT = rho * sigma_turb^2 = mu_e * n_e * m_p * sigma_turb^2.
+        let p_th = n_tot_over_ne * ne_i * kt_i;
         let v_c = sig_i / XRISM_C_KMS;
-        let p_nt = ne_i * XRISM_MU_ICM * XRISM_MP_KEV * v_c * v_c;
+        let p_nt = mu_e * ne_i * XRISM_MP_KEV * v_c * v_c;
         let p_nt_frac = non_thermal_pressure_fraction(kt_i, sig_i);
 
         let m_hse = m_hse_vals[i].max(1e9);
@@ -3337,5 +3341,36 @@ mod tests {
         let dt_353 = tsz_delta_t_k(1.0e-4, 353.0);
         assert!(dt_150 < 0.0, "Expected tSZ decrement at 150 GHz, got {dt_150}");
         assert!(dt_353 > 0.0, "Expected tSZ increment at 353 GHz, got {dt_353}");
+    }
+
+    #[test]
+    fn xrism_hydrostatic_pressures_use_total_gas_density_and_mu_e() {
+        let req = XrismSzHydrostaticRequest::default();
+        let res = compute_xrism_sz_hydrostatic(None, &req);
+        let mu_e = 1.0 / (XRISM_X_HYDROGEN * XRISM_NE_OVER_NH);
+        let n_tot_over_ne = mu_e / XRISM_MU_ICM;
+        assert!(!res.radial_bins.is_empty());
+
+        for bin in &res.radial_bins {
+            let expected_p_th = n_tot_over_ne * bin.ne_cm3 * bin.kt_kev;
+            let v_c = bin.sigma_turb_kms / XRISM_C_KMS;
+            let expected_p_nt = mu_e * bin.ne_cm3 * XRISM_MP_KEV * v_c * v_c;
+            assert!(
+                (bin.p_th_kev_cm3 - expected_p_th).abs() / expected_p_th.max(1e-30) < 1e-12,
+                "p_th mismatch: got={} vs expected={expected_p_th}",
+                bin.p_th_kev_cm3
+            );
+            assert!(
+                (bin.p_nt_kev_cm3 - expected_p_nt).abs() / expected_p_nt.max(1e-30) < 1e-12,
+                "p_nt mismatch: got={} vs expected={expected_p_nt}",
+                bin.p_nt_kev_cm3
+            );
+            let ratio = bin.p_nt_kev_cm3 / (bin.p_th_kev_cm3 + bin.p_nt_kev_cm3);
+            assert!(
+                (ratio - bin.p_nt_over_p_tot).abs() < 1e-12,
+                "p_nt/(p_th+p_nt)={ratio} != p_nt_over_p_tot={}",
+                bin.p_nt_over_p_tot
+            );
+        }
     }
 }

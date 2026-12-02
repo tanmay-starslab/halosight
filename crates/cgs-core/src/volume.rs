@@ -426,6 +426,20 @@ pub fn evaluate_cell_linear_snapshot(
     cid: usize,
     redshift: f64,
 ) -> f64 {
+    evaluate_cell_linear_snapshot_with_lut(field, snapshot, cid, redshift, None)
+}
+
+/// Evaluate the **linear** physical quantity for conservative / mass-weighted deposition
+/// directly from a [`GasSnapshot`] cell, optionally using a pre-sliced [`FixedRedshiftCloudyLut`]
+/// to accelerate `VolumeField::Ion` lookups at fixed snapshot redshift.
+#[inline]
+pub fn evaluate_cell_linear_snapshot_with_lut(
+    field: VolumeField,
+    snapshot: &GasSnapshot,
+    cid: usize,
+    redshift: f64,
+    cloudy_lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
+) -> f64 {
     let nh = (snapshot.nh_cm3[cid] as f64).max(1e-12);
     let t = (snapshot.temp_k[cid] as f64).max(10.0);
     let z = (snapshot.metallicity_zsun[cid] as f64).max(1e-6);
@@ -457,6 +471,13 @@ pub fn evaluate_cell_linear_snapshot(
             crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0)
         }
         VolumeField::Sfr => crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid).max(0.0),
+        VolumeField::Ion(ion) if ion != IonId::HI => {
+            if let Some(lut) = cloudy_lut {
+                lut.ion_number_density(ion, nh, t, z).max(1e-30)
+            } else {
+                ion_number_density(ion, nh, t, z, redshift).max(1e-30)
+            }
+        }
         _ => {
             let x_hi = snapshot.x_hi.get(cid).copied().unwrap_or(0.0) as f64;
             evaluate_cell_linear(field, nh, t, z, vx_kms, vy_kms, vz_kms, x_hi, redshift)
@@ -962,6 +983,17 @@ fn deposit_gas_level(
     let coarse_scale = nc as f64 / n as f64;
     let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);
 
+    let cloudy_lut = match field {
+        VolumeField::Ion(ion) if ion != IonId::HI => Some(
+            crate::ionization::FixedRedshiftCloudyLut::new(
+                redshift,
+                crate::ionization::IonizationModel::Cloudy17Fg11,
+                &[ion],
+            ),
+        ),
+        _ => None,
+    };
+
     // Split candidates into fine cells (rad_vox <= 16) and large halo cells (rad_vox > 16)
     let classified: Vec<(bool, ActiveGasCell)> = candidate_ids
         .par_iter()
@@ -987,7 +1019,13 @@ fn deposit_gas_level(
                 return None;
             }
 
-            let val_lin = evaluate_cell_linear_snapshot(field, snapshot, cid, redshift);
+            let val_lin = evaluate_cell_linear_snapshot_with_lut(
+                field,
+                snapshot,
+                cid,
+                redshift,
+                cloudy_lut.as_ref(),
+            );
             if !val_lin.is_finite() {
                 return None;
             }

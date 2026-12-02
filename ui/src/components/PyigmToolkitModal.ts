@@ -1,8 +1,9 @@
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
@@ -553,8 +554,8 @@ export class PyigmToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.isOpen) {
-      e.preventDefault();
+    if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen) {
+      consumeEscapeEvent(e);
       this.close();
     }
   };
@@ -610,21 +611,21 @@ export class PyigmToolkitModal {
               </select>
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">Redshift z <span class="pyigm-tk-val" data-val="redshift">2.40</span></label>
-              <input class="pyigm-tk-range" type="range" min="0.0" max="6.0" step="0.1" value="2.4" data-input="redshift" />
+              <label class="pyigm-tk-label" for="pyigm-redshift">Redshift z <span class="pyigm-tk-val" data-val="redshift">2.40</span></label>
+              <input id="pyigm-redshift" class="pyigm-tk-range" type="range" min="0.0" max="6.0" step="0.1" value="2.4" data-input="redshift" aria-label="Redshift z" />
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">Evolution slope gamma_z <span class="pyigm-tk-val" data-val="gamma_z">1.50</span></label>
-              <input class="pyigm-tk-range" type="range" min="0.0" max="3.5" step="0.1" value="1.5" data-input="gamma_z" />
+              <label class="pyigm-tk-label" for="pyigm-gamma-z">Evolution slope gamma_z <span class="pyigm-tk-val" data-val="gamma_z">1.50</span></label>
+              <input id="pyigm-gamma-z" class="pyigm-tk-range" type="range" min="0.0" max="3.5" step="0.1" value="1.5" data-input="gamma_z" aria-label="Evolution slope gamma_z" />
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">DPL pivot log N_* <span class="pyigm-tk-val" data-val="dpl_log_n_star">20.50</span></label>
-              <input class="pyigm-tk-range" type="range" min="17.5" max="21.8" step="0.1" value="20.5" data-input="dpl_log_n_star" />
+              <label class="pyigm-tk-label" for="pyigm-dpl-nstar">DPL pivot log N_* <span class="pyigm-tk-val" data-val="dpl_log_n_star">20.50</span></label>
+              <input id="pyigm-dpl-nstar" class="pyigm-tk-range" type="range" min="17.5" max="21.8" step="0.1" value="20.5" data-input="dpl_log_n_star" aria-label="DPL pivot log N_star" />
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">DPL slopes beta_1 / beta_2 <span class="pyigm-tk-val" data-val="dpl_betas">1.48 / 2.45</span></label>
-              <input class="pyigm-tk-range" type="range" min="1.0" max="2.1" step="0.05" value="1.48" data-input="dpl_beta_1" />
-              <input class="pyigm-tk-range" type="range" min="1.8" max="4.0" step="0.05" value="2.45" data-input="dpl_beta_2" />
+              <label class="pyigm-tk-label" for="pyigm-dpl-beta1">DPL slopes beta_1 / beta_2 <span class="pyigm-tk-val" data-val="dpl_betas">1.48 / 2.45</span></label>
+              <input id="pyigm-dpl-beta1" class="pyigm-tk-range" type="range" min="1.0" max="2.1" step="0.05" value="1.48" data-input="dpl_beta_1" aria-label="DPL low-end slope beta_1" />
+              <input id="pyigm-dpl-beta2" class="pyigm-tk-range" type="range" min="1.8" max="4.0" step="0.05" value="2.45" data-input="dpl_beta_2" aria-label="DPL high-end slope beta_2" />
             </div>
 
             <div class="pyigm-tk-section-title">Radial CGM Covering Profile</div>
@@ -636,16 +637,16 @@ export class PyigmToolkitModal {
               </select>
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">log N_HI threshold <span class="pyigm-tk-val" data-val="log_nhi_threshold">14.50</span></label>
-              <input class="pyigm-tk-range" type="range" min="12.5" max="20.5" step="0.1" value="14.5" data-input="log_nhi_threshold" />
+              <label class="pyigm-tk-label" for="pyigm-log-nhi-thresh">log N_HI threshold <span class="pyigm-tk-val" data-val="log_nhi_threshold">14.50</span></label>
+              <input id="pyigm-log-nhi-thresh" class="pyigm-tk-range" type="range" min="12.5" max="20.5" step="0.1" value="14.5" data-input="log_nhi_threshold" aria-label="log N_HI threshold" />
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">Halo R_vir (kpc) <span class="pyigm-tk-val" data-val="r_vir_kpc">160</span></label>
-              <input class="pyigm-tk-range" type="range" min="50" max="450" step="10" value="160" data-input="r_vir_kpc" />
+              <label class="pyigm-tk-label" for="pyigm-rvir-kpc">Halo R_vir (kpc) <span class="pyigm-tk-val" data-val="r_vir_kpc">160</span></label>
+              <input id="pyigm-rvir-kpc" class="pyigm-tk-range" type="range" min="50" max="450" step="10" value="160" data-input="r_vir_kpc" aria-label="Halo virial radius R_vir in kpc" />
             </div>
             <div class="pyigm-tk-field">
-              <label class="pyigm-tk-label">Host log(M<sub>*</sub>/M<sub>&#8857;</sub>) <span class="pyigm-tk-val" data-val="log_mstar">10.40</span></label>
-              <input class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" />
+              <label class="pyigm-tk-label" for="pyigm-log-mstar">Host log(M<sub>*</sub>/M<sub>&#8857;</sub>) <span class="pyigm-tk-val" data-val="log_mstar">10.40</span></label>
+              <input id="pyigm-log-mstar" class="pyigm-tk-range" type="range" min="9.0" max="11.6" step="0.1" value="10.4" data-input="log_mstar" aria-label="Host stellar mass log M_star" />
             </div>
 
             <button type="button" class="pyigm-tk-btn primary" data-action="run" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
@@ -1101,11 +1102,11 @@ export class PyigmToolkitModal {
     ctx.fillStyle = text;
     ctx.textAlign = 'center';
     ctx.font = `12px ${UI_SANS}`;
-    ctx.fillText('log\u2081\u2080(N_HI / cm\u207b\u00b2)', pad.l + pw / 2, h - 10);
+    drawMathText(ctx, 'log_{10}(N_{HI} / cm^{-2})', pad.l + pw / 2, h - 10, { color: text, align: 'center' });
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log\u2081\u2080 f(N_HI, X) [cm\u00b2]', 0, 0);
+    drawMathText(ctx, 'log_{10} f(N_{HI}, X) [cm^{2}]', 0, 0, { color: text, align: 'center' });
     ctx.restore();
   }
 
@@ -1314,12 +1315,12 @@ export class PyigmToolkitModal {
       ctx.fillStyle = text;
       ctx.textAlign = 'center';
       ctx.font = `12px ${UI_SANS}`;
-      ctx.fillText('Covering Fraction f_c(R / R_vir)', pad.l + pw / 2, 16);
-      ctx.fillText('Impact Parameter R / R_vir', pad.l + pw / 2, h - 8);
+      drawMathText(ctx, 'Covering Fraction f_{c}(R / R_{vir})', pad.l + pw / 2, 16, { color: text, align: 'center' });
+      drawMathText(ctx, 'Impact Parameter R / R_{vir}', pad.l + pw / 2, h - 8, { color: text, align: 'center' });
       ctx.save();
       ctx.translate(14, pad.t + ph / 2);
       ctx.rotate(-Math.PI / 2);
-      ctx.fillText('Covering Fraction f_c', 0, 0);
+      drawMathText(ctx, 'Covering Fraction f_{c}', 0, 0, { color: text, align: 'center' });
       ctx.restore();
     }
 
@@ -1401,11 +1402,11 @@ export class PyigmToolkitModal {
       ctx.textAlign = 'center';
       ctx.font = `12px ${UI_SANS}`;
       ctx.fillText('Radial H I Column Density Profile', xOff + pad.l + pw / 2, 16);
-      ctx.fillText('Impact Parameter R / R_vir', xOff + pad.l + pw / 2, h - 8);
+      drawMathText(ctx, 'Impact Parameter R / R_{vir}', xOff + pad.l + pw / 2, h - 8, { color: text, align: 'center' });
       ctx.save();
       ctx.translate(xOff + 14, pad.t + ph / 2);
       ctx.rotate(-Math.PI / 2);
-      ctx.fillText('log\u2081\u2080(N_HI / cm\u207b\u00b2)', 0, 0);
+      drawMathText(ctx, 'log_{10}(N_{HI} / cm^{-2})', 0, 0, { color: text, align: 'center' });
       ctx.restore();
     }
   }

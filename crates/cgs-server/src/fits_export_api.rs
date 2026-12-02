@@ -25,6 +25,7 @@ use cgs_core::{
     volume::{voxelize_cube, VolumeField, VolumeRequest},
 };
 use serde::Deserialize;
+use std::sync::Arc;
 
 fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
@@ -189,13 +190,19 @@ fn build_fits_response(fits_bytes: Vec<u8>, filename: &str, shape_header: &str) 
     (StatusCode::OK, headers, fits_bytes).into_response()
 }
 
+/// Bounded concurrency semaphore for direct 2D pixel-array FITS exports (up to 4096x4096).
+fn direct_fits_export_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
 /// `POST /api/export/fits-2d` — Render 2D projected map (or wrap inspected 2D map) as FITS 4.0 WCS.
 pub async fn export_fits_2d_handler(
     State(state): State<AppState>,
     Json(req): Json<FitsExport2DRequest>,
 ) -> Response {
     // Fast path: Observatory2DInspector exporting an inspected 2D array directly with WCS metadata
-    if let Some(raw_vals) = req.values {
+    if let Some(mut raw_vals) = req.values {
         let nx = req.nx.or(req.size).unwrap_or(0);
         let ny = req.ny.or(req.size).unwrap_or(0);
         if nx == 0 || ny == 0 || nx > 4096 || ny > 4096 || raw_vals.len() != nx * ny {
@@ -255,6 +262,51 @@ pub async fn export_fits_2d_handler(
                     .into_response();
             }
         }
+        let celestial_wcs = match (req.ra_deg, req.dec_deg) {
+            (Some(ra), Some(dec)) => {
+                if !ra.is_finite() || !(-360.0..=360.0).contains(&ra) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("ra_deg must be a finite number in [-360, 360], got {ra}")
+                        })),
+                    )
+                        .into_response();
+                }
+                if !dec.is_finite() || !(-90.0..=90.0).contains(&dec) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("dec_deg must be a finite number in [-90, 90], got {dec}")
+                        })),
+                    )
+                        .into_response();
+                }
+                Some((ra, dec))
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "Both ra_deg and dec_deg must be provided together for celestial TAN WCS"
+                    })),
+                )
+                    .into_response();
+            }
+            (None, None) => None,
+        };
+        let permit = match Arc::clone(direct_fits_export_semaphore()).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": "Too many concurrent direct 2D FITS exports in progress; retry shortly"
+                    })),
+                )
+                    .into_response();
+            }
+        };
         let half_kpc = req.half_extent_kpc.unwrap_or(100.0);
         let redshift = req.redshift.unwrap_or(0.0);
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
@@ -263,20 +315,15 @@ pub async fn export_fits_2d_handler(
             .as_deref()
             .map(sanitize_fits_ascii)
             .filter(|s| !s.trim().is_empty());
-        let celestial_wcs = match (
-            req.ra_deg.filter(|v| v.is_finite()),
-            req.dec_deg.filter(|v| v.is_finite()),
-        ) {
-            (Some(ra), Some(dec)) => Some((ra, dec)),
-            _ => None,
-        };
         let slug = sanitize_slug(&layer_raw);
 
         let res = tokio::task::spawn_blocking(move || {
-            let pixels: Vec<f32> = raw_vals
-                .into_iter()
-                .map(|opt| opt.filter(|v| v.is_finite()).unwrap_or(f32::NAN))
-                .collect();
+            let _permit = permit;
+            let mut pixels = Vec::with_capacity(raw_vals.len());
+            for opt in raw_vals.drain(..) {
+                pixels.push(opt.filter(|v| v.is_finite()).unwrap_or(f32::NAN));
+            }
+            drop(raw_vals);
             let mut meta = FitsWcsMetadata::physical_kpc_2d(
                 object_label,
                 layer_raw,
@@ -1011,5 +1058,108 @@ mod tests {
         assert_eq!(hdr_sky.ctype[1], "DEC--TAN");
         assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
         assert!((hdr_sky.crval[1] - 47.3037).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn direct_2d_fits_rejects_invalid_celestial_wcs_and_limits_concurrency() {
+        let app = test_router();
+        let vals: Vec<f32> = vec![1.0; 16];
+
+        // Partial RA/Dec must return 400
+        let partial = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "nx": 4,
+                            "ny": 4,
+                            "ra_deg": 180.0,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), StatusCode::BAD_REQUEST);
+
+        // Dec out of [-90, 90] must return 400
+        let bad_dec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "nx": 4,
+                            "ny": 4,
+                            "ra_deg": 180.0,
+                            "dec_deg": 95.0,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_dec.status(), StatusCode::BAD_REQUEST);
+
+        // RA out of [-360, 360] must return 400
+        let bad_ra = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "nx": 4,
+                            "ny": 4,
+                            "ra_deg": 400.0,
+                            "dec_deg": 10.0,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ra.status(), StatusCode::BAD_REQUEST);
+
+        // Exhaust semaphore permits -> 429 TOO_MANY_REQUESTS
+        let sem = std::sync::Arc::clone(super::direct_fits_export_semaphore());
+        let p1 = sem.clone().try_acquire_owned().unwrap();
+        let p2 = sem.clone().try_acquire_owned().unwrap();
+        let throttled = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "nx": 4,
+                            "ny": 4,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(p1);
+        drop(p2);
     }
 }
