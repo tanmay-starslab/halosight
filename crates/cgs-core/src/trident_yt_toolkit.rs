@@ -1207,16 +1207,19 @@ else:
 }
 
 /// Fast Voigt profile approximation H(a, u) via pseudo-Voigt / Humlicek blend.
+#[inline]
 fn voigt_h(a: f64, u: f64) -> f64 {
-    let gauss = (-u * u).exp();
+    const INV_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI * 0.5;
+    let u2 = u * u;
+    let gauss = (-u2).exp();
     if a < 1e-6 {
         return gauss;
     }
-    let lorentz = (a / PI.sqrt()) / (u * u + a * a);
     // Asymptotic wing + core blend accurate to ~1% for CGM absorption lines.
     if u.abs() < 3.5 {
-        gauss + a * (1.0 / (PI.sqrt() * (1.0 + u * u))) * (1.0 - gauss * 0.5)
+        gauss + (a * INV_SQRT_PI / (1.0 + u2)) * (1.0 - gauss * 0.5)
     } else {
+        let lorentz = (a * INV_SQRT_PI) / (u2 + a * a);
         gauss + lorentz
     }
 }
@@ -1461,8 +1464,24 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let v_min = -450.0;
     let v_max = 450.0;
     let dv = (v_max - v_min) / ((n_vel - 1) as f64);
+    let inv_dv = 1.0 / dv;
     let velocity_kms: Vec<f64> = (0..n_vel).map(|i| v_min + (i as f64) * dv).collect();
     let c_kms = 299_792.458;
+
+    // Precompute ion-invariant linear ray cell quantities once instead of per-ion
+    let ray_nh_dl: Vec<f64> = ray_samples
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| 10f64.powf(s.log_nh_cm3) * cell_dl_cm[idx])
+        .collect();
+    let ray_z_lin: Vec<f64> = ray_samples
+        .iter()
+        .map(|s| 10f64.powf(s.log_z_zsun))
+        .collect();
+    let ray_t_k: Vec<f64> = ray_samples
+        .iter()
+        .map(|s| 10f64.powf(s.log_t_k))
+        .collect();
 
     let mut ion_summaries = Vec::with_capacity(ions.len());
     let mut salsa_absorbers = Vec::new();
@@ -1480,33 +1499,41 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         let mut v_weight_sum = 0.0f64;
         let mut cell_cols = Vec::with_capacity(n_samples);
 
+        // Hoist cell-invariant ion constants
+        let solar_abund_lin = 10f64.powf(line.solar_abund_dex);
+        let is_hi = line.ion == "H I";
+        let inv_sigma_log_t = 1.0 / line.sigma_log_t;
+        let b_therm2_prefactor =
+            (2.0 * 1.380649e-16 / (line.atomic_mass_amu * 1.660539e-24)) * 1e-10;
+        let tau0_prefactor = 1.497e-15 * line.f_osc * line.rest_wave_a;
+
         for (sample_idx, s) in ray_samples.iter().enumerate() {
-            let ion_f = line.max_ion_frac
-                * (-0.5 * ((s.log_t_k - line.log_t_peak) / line.sigma_log_t).powi(2)).exp();
-            let z_lin = if line.ion == "H I" {
-                1.0
-            } else {
-                10f64.powf(s.log_z_zsun)
-            };
-            let n_ion = 10f64.powf(s.log_nh_cm3) * 10f64.powf(line.solar_abund_dex) * z_lin * ion_f;
-            let d_col = n_ion * cell_dl_cm[sample_idx];
+            let dt_norm = (s.log_t_k - line.log_t_peak) * inv_sigma_log_t;
+            let ion_f = line.max_ion_frac * (-0.5 * dt_norm * dt_norm).exp();
+            let z_lin = if is_hi { 1.0 } else { ray_z_lin[sample_idx] };
+            let d_col = ray_nh_dl[sample_idx] * solar_abund_lin * z_lin * ion_f;
             cell_cols.push(d_col);
             total_col += d_col;
             v_weight_sum += d_col * s.v_los_kms;
 
             if d_col > 1e9 {
-                let b_therm = (2.0 * 1.380649e-16 * 10f64.powf(s.log_t_k)
-                    / (line.atomic_mass_amu * 1.660539e-24))
-                    .sqrt()
-                    / 1e5;
-                let b_eff = (b_therm * b_therm + 8.0 * 8.0).sqrt().max(5.0);
+                let b_therm2 = b_therm2_prefactor * ray_t_k[sample_idx];
+                let b_eff = (b_therm2 + 64.0).sqrt().max(5.0);
+                let inv_b_eff = 1.0 / b_eff;
                 // Optical depth prefactor: tau_0 = 1.497e-15 * N * f * lambda_A / b_kms
-                let tau_0 = 1.497e-15 * d_col * line.f_osc * line.rest_wave_a / b_eff;
-                let damp_a = 1.5e-3 * (10.0 / b_eff);
-                for (vi, &v) in velocity_kms.iter().enumerate() {
-                    let u = (v - s.v_los_kms) / b_eff;
-                    if u.abs() < 12.0 {
-                        tau_grid[vi] += tau_0 * voigt_h(damp_a, u);
+                let tau_0 = tau0_prefactor * d_col * inv_b_eff;
+                let damp_a = 1.5e-3 * (10.0 * inv_b_eff);
+                let half_span = 12.0 * b_eff;
+                let f_lo = (s.v_los_kms - half_span - v_min) * inv_dv;
+                let f_hi = (s.v_los_kms + half_span - v_min) * inv_dv;
+                if f_hi >= 0.0 && f_lo <= (n_vel - 1) as f64 {
+                    let vi_lo = (f_lo.floor() as isize).max(0) as usize;
+                    let vi_hi = (f_hi.ceil() as isize).min((n_vel - 1) as isize) as usize;
+                    for vi in vi_lo..=vi_hi {
+                        let u = (velocity_kms[vi] - s.v_los_kms) * inv_b_eff;
+                        if u.abs() < 12.0 {
+                            tau_grid[vi] += tau_0 * voigt_h(damp_a, u);
+                        }
                     }
                 }
             }
@@ -1724,19 +1751,23 @@ fn build_preview_map(
             let y_min = 3.5;
             let y_max = 7.5;
             // Background CGM phase-space distribution + ray sample footprints
+            // Separable 2D Gaussians: precompute 1D x/y factors (192 exp calls vs 4,608)
+            let mut hot_x = [0.0f64; 48];
+            let mut cool_x = [0.0f64; 48];
+            for ix in 0..nx {
+                let log_nh = x_min + ((ix as f64 + 0.5) / nx as f64) * (x_max - x_min);
+                hot_x[ix] = (-0.5 * ((log_nh + 3.8) / 0.85).powi(2)).exp();
+                cool_x[ix] = (-0.5 * ((log_nh + 1.9) / 0.75).powi(2)).exp();
+            }
+            let cool_scale = 0.85 * meta.clumping_factor;
             for iy in 0..ny {
                 let log_t = y_min + ((iy as f64 + 0.5) / ny as f64) * (y_max - y_min);
+                let hot_y = (-0.5 * ((log_t - meta.hot_corona_temp_dex) / 0.45).powi(2)).exp();
+                let cool_y = (-0.5 * ((log_t - 4.2) / 0.28).powi(2)).exp() * cool_scale;
+                let row = iy * nx;
                 for ix in 0..nx {
-                    let log_nh = x_min + ((ix as f64 + 0.5) / nx as f64) * (x_max - x_min);
                     // Hot virialized locus + cool photoionized locus
-                    let hot = (-0.5 * ((log_nh + 3.8) / 0.85).powi(2)
-                        - 0.5 * ((log_t - meta.hot_corona_temp_dex) / 0.45).powi(2))
-                    .exp();
-                    let cool = (-0.5 * ((log_nh + 1.9) / 0.75).powi(2)
-                        - 0.5 * ((log_t - 4.2) / 0.28).powi(2))
-                    .exp()
-                        * meta.clumping_factor;
-                    values[iy * nx + ix] = (hot + 0.85 * cool + 1e-4).log10();
+                    values[row + ix] = (hot_x[ix] * hot_y + cool_x[ix] * cool_y + 1e-4).log10();
                 }
             }
             for s in ray_samples {
@@ -2126,6 +2157,53 @@ mod tests {
                 entry.f_osc,
                 spec.f_osc
             );
+        }
+    }
+
+    #[test]
+    fn voigt_h_and_separable_phase_plot_match_direct_reference() {
+        for &a in &[0.0, 1e-7, 1e-3, 0.05] {
+            for &u in &[-8.0, -3.5, -1.2, 0.0, 2.4, 5.1] {
+                let fast = voigt_h(a, u);
+                let g = (-u * u).exp();
+                let ref_v = if a < 1e-6 {
+                    g
+                } else if u.abs() < 3.5 {
+                    g + a * (1.0 / (PI.sqrt() * (1.0 + u * u))) * (1.0 - g * 0.5)
+                } else {
+                    g + (a / PI.sqrt()) / (u * u + a * a)
+                };
+                assert!(
+                    (fast - ref_v).abs() < 1e-14,
+                    "voigt_h mismatch (a={a}, u={u}): fast={fast}, ref={ref_v}"
+                );
+            }
+        }
+
+        let mut req = TridentYtRequest::default();
+        req.plot.plot_type = YtPlotType::PhasePlot;
+        let meta = req.sim_code.meta();
+        let preview = build_preview_map(&req, &meta, &[]);
+        assert_eq!(preview.nx, 48);
+        assert_eq!(preview.ny, 48);
+        for iy in 0..48 {
+            let log_t = 3.5 + ((iy as f64 + 0.5) / 48.0) * (7.5 - 3.5);
+            for ix in 0..48 {
+                let log_nh = -6.0 + ((ix as f64 + 0.5) / 48.0) * 6.0;
+                let hot = (-0.5 * ((log_nh + 3.8) / 0.85).powi(2)
+                    - 0.5 * ((log_t - meta.hot_corona_temp_dex) / 0.45).powi(2))
+                .exp();
+                let cool = (-0.5 * ((log_nh + 1.9) / 0.75).powi(2)
+                    - 0.5 * ((log_t - 4.2) / 0.28).powi(2))
+                .exp()
+                    * meta.clumping_factor;
+                let ref_val = (hot + 0.85 * cool + 1e-4).log10();
+                let got = preview.values[iy * 48 + ix];
+                assert!(
+                    (got - ref_val).abs() < 1e-13,
+                    "phase plot mismatch at ({ix}, {iy}): got={got}, ref={ref_val}"
+                );
+            }
         }
     }
 }

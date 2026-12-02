@@ -134,6 +134,18 @@ pub async fn project_export_citation_handler(
         .unwrap_or("markdown")
         .trim()
         .to_ascii_lowercase();
+    if !matches!(
+        fmt_key.as_str(),
+        "" | "markdown" | "md" | "bibtex" | "bib" | "methods" | "text" | "txt"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported citation export format '{fmt_key}'. Supported: markdown, md, bibtex, bib, methods, text, txt")
+            })),
+        )
+            .into_response();
+    }
     let bundle = req.bundle.unwrap_or_default();
 
     let res = tokio::task::spawn_blocking(move || {

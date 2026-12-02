@@ -21,10 +21,63 @@ fn simulation_join_error(err: tokio::task::JoinError) -> (StatusCode, Json<serde
     )
 }
 
+fn validate_rebound_request(req: &ReboundToolkitRequest) -> Result<(), String> {
+    if !req.t_end.is_finite() || req.t_end <= 0.0 {
+        return Err(format!(
+            "t_end must be a finite positive number, got {}",
+            req.t_end
+        ));
+    }
+    if !req.dt.is_finite() || req.dt <= 0.0 {
+        return Err(format!("dt must be a finite positive number, got {}", req.dt));
+    }
+    if req.n_samples < 2 {
+        return Err(format!("n_samples must be >= 2, got {}", req.n_samples));
+    }
+    if !req.softening.is_finite() || req.softening < 0.0 {
+        return Err(format!(
+            "softening must be a finite non-negative number, got {}",
+            req.softening
+        ));
+    }
+    if !req.perturber_inclination_deg.is_finite() {
+        return Err(format!(
+            "perturber_inclination_deg must be finite, got {}",
+            req.perturber_inclination_deg
+        ));
+    }
+    if !req.perturber_eccentricity.is_finite()
+        || !(0.0..1.0).contains(&req.perturber_eccentricity)
+    {
+        return Err(format!(
+            "perturber_eccentricity must be finite in [0, 1), got {}",
+            req.perturber_eccentricity
+        ));
+    }
+    if !req.mass_ratio_scale.is_finite() || req.mass_ratio_scale <= 0.0 {
+        return Err(format!(
+            "mass_ratio_scale must be a finite positive number, got {}",
+            req.mass_ratio_scale
+        ));
+    }
+    Ok(())
+}
+
+/// Strip raw host filesystem paths from REBOUND external bridge status before serializing HTTP responses.
+fn redact_rebound_bridge_status(
+    mut status: ReboundExternalBridgeStatus,
+) -> ReboundExternalBridgeStatus {
+    status.python_path = None;
+    status
+}
+
 /// Run the REBOUND Symplectic N-Body Dynamics Studio (`POST /api/toolkits/rebound/run`).
 pub async fn rebound_toolkit_run_handler(
     Json(req): Json<ReboundToolkitRequest>,
 ) -> Result<Json<ReboundToolkitResponse>, (StatusCode, Json<serde_json::Value>)> {
+    if let Err(msg) = validate_rebound_request(&req) {
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))));
+    }
     let resp = tokio::task::spawn_blocking(move || run_rebound_toolkit(&req))
         .await
         .map_err(simulation_join_error)?;
@@ -42,7 +95,7 @@ pub async fn rebound_toolkit_status_handler() -> Json<ReboundExternalBridgeStatu
             engine_mode: "Native Rust Engine".to_string(),
             install_hint: "Install REBOUND locally via `pip install rebound`.".to_string(),
         });
-    Json(status)
+    Json(redact_rebound_bridge_status(status))
 }
 
 #[cfg(test)]

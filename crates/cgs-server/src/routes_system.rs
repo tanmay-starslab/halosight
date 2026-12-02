@@ -1310,9 +1310,24 @@ pub(crate) fn list_local_fs_dir_with_roots(
         .filter(|p| p.is_dir() && crate::security::is_within_allowed_roots(p, allowed_roots));
 
     let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            crate::security::validate_confined_local_path(raw, allowed_roots, false)?
-        }
+        Some(raw) => crate::security::validate_confined_local_path(raw, allowed_roots, false)
+            .map_err(|msg| {
+                if msg.contains("Path traversal") {
+                    "Path traversal ('..') is not permitted".to_string()
+                } else if msg.contains("outside allowed data roots") {
+                    "Requested directory is outside allowed data roots".to_string()
+                } else if msg.contains("HOME environment variable") {
+                    "HOME directory is not set".to_string()
+                } else if msg.contains("NUL byte") {
+                    "Invalid path: contains NUL byte".to_string()
+                } else if msg.contains("Permission denied") {
+                    "Permission denied accessing requested directory".to_string()
+                } else if msg.contains("No such file") || msg.contains("not found") {
+                    "Requested directory does not exist".to_string()
+                } else {
+                    "Cannot resolve requested directory".to_string()
+                }
+            })?,
         None => std::env::current_dir()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok())
@@ -1323,17 +1338,15 @@ pub(crate) fn list_local_fs_dir_with_roots(
     };
 
     if !canonical.is_dir() {
-        return Err(format!(
-            "Path is not a directory: {}",
-            crate::security::sanitized_path_label(&canonical)
-        ));
+        return Err("Requested path is not a directory".to_string());
     }
 
-    let read_dir = std::fs::read_dir(&canonical).map_err(|e| {
-        format!(
-            "Cannot read directory '{}': {e}",
-            crate::security::sanitized_path_label(&canonical)
-        )
+    let read_dir = std::fs::read_dir(&canonical).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Requested directory does not exist".to_string(),
+        std::io::ErrorKind::PermissionDenied => {
+            "Permission denied reading requested directory".to_string()
+        }
+        _ => "Cannot read requested directory".to_string(),
     })?;
 
     let mut entries = Vec::new();

@@ -15,7 +15,7 @@ use cgs_core::starforge_gmc::{
     analyze_starforge_gmc, builtin_starforge_presets, default_starforge_schema_inspection,
     format_starforge_apj_latex, format_starforge_bibtex, format_starforge_csv,
     starforge_data_guide, starforge_scale_ladder, ScaleLadderTier, StarforgeAnalyzeRequest,
-    StarforgeCloudPreset, StarforgeDataGuide, StarforgeSchemaInspection,
+    StarforgeCloudPreset, StarforgeDataGuide, StarforgePresetId, StarforgeSchemaInspection,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,8 +58,41 @@ pub async fn starforge_presets_handler() -> Response {
     .into_response()
 }
 
+fn validate_starforge_request(req: &StarforgeAnalyzeRequest) -> Result<(), String> {
+    if let Some(id) = req.preset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if StarforgePresetId::from_str_loose(id).is_none() {
+            return Err(format!("Unknown STARFORGE cloud preset '{id}'"));
+        }
+    }
+    if let Some(t) = req.t_over_tff {
+        if !t.is_finite() || t <= 0.0 {
+            return Err(format!("t_over_tff must be a finite positive number, got {t}"));
+        }
+    }
+    if let Some(a) = req.alpha_vir_override {
+        if !a.is_finite() || a <= 0.0 {
+            return Err(format!(
+                "alpha_vir_override must be a finite positive number, got {a}"
+            ));
+        }
+    }
+    if let Some(g) = req.grid_size {
+        if g == 0 || g > 512 {
+            return Err(format!("grid_size must be in 1..=512, got {g}"));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/starforge/analyze` — Compute full STARFORGE Sub-pc GMC physics diagnostics.
 pub async fn starforge_analyze_handler(Json(req): Json<StarforgeAnalyzeRequest>) -> Response {
+    if let Err(msg) = validate_starforge_request(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || analyze_starforge_gmc(&req)).await;
     match res {
         Ok(result) => Json(result).into_response(),
@@ -73,12 +106,31 @@ pub async fn starforge_analyze_handler(Json(req): Json<StarforgeAnalyzeRequest>)
 
 /// `POST /api/starforge/export` — Generate CSV, ApJ `deluxetable*` LaTeX, and Auto-BibTeX.
 pub async fn starforge_export_handler(Json(req): Json<StarforgeExportRequest>) -> Response {
+    if let Err(msg) = validate_starforge_request(&req.analyze) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
     let fmt = req
         .format
         .as_deref()
         .unwrap_or("all")
         .trim()
         .to_ascii_lowercase();
+    if !matches!(
+        fmt.as_str(),
+        "" | "csv" | "latex" | "tex" | "apj" | "bibtex" | "bib" | "all"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported export format '{fmt}'. Supported: csv, latex, tex, apj, bibtex, bib, all")
+            })),
+        )
+            .into_response();
+    }
     let analyze_req = req.analyze;
     let res = tokio::task::spawn_blocking(move || {
         let analysis = analyze_starforge_gmc(&analyze_req);

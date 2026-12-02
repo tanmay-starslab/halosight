@@ -2415,10 +2415,10 @@ async fn stream_response_atomic(
     }
 
     if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+        tokio::fs::create_dir_all(parent).await.map_err(|_| {
             UpstreamFailure::UpstreamStatus(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed creating TNG cache directory: {e}"),
+                "Failed creating TNG cache directory".to_string(),
             )
         })?;
     }
@@ -2430,10 +2430,10 @@ async fn stream_response_atomic(
         .unwrap_or("download");
     let tmp_path = dest.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
 
-    let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|e| {
+    let mut file = tokio::fs::File::create(&tmp_path).await.map_err(|_| {
         UpstreamFailure::UpstreamStatus(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed creating temporary cache file: {e}"),
+            "Failed creating temporary TNG cache file".to_string(),
         )
     })?;
 
@@ -2450,17 +2450,17 @@ async fn stream_response_atomic(
                     format!("Downloaded TNG file exceeds safety cap ({max_bytes} bytes)"),
                 ));
             }
-            file.write_all(&chunk).await.map_err(|e| {
+            file.write_all(&chunk).await.map_err(|_| {
                 UpstreamFailure::UpstreamStatus(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed writing TNG cache file: {e}"),
+                    "Failed writing TNG cache file".to_string(),
                 )
             })?;
         }
-        file.flush().await.map_err(|e| {
+        file.flush().await.map_err(|_| {
             UpstreamFailure::UpstreamStatus(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed flushing TNG cache file: {e}"),
+                "Failed flushing TNG cache file".to_string(),
             )
         })?;
         Ok(())
@@ -2482,11 +2482,11 @@ async fn stream_response_atomic(
         ));
     }
 
-    if let Err(e) = tokio::fs::rename(&tmp_path, dest).await {
+    if tokio::fs::rename(&tmp_path, dest).await.is_err() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(UpstreamFailure::UpstreamStatus(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed committing TNG cache file atomically: {e}"),
+            "Failed committing TNG cache file atomically".to_string(),
         ));
     }
 
