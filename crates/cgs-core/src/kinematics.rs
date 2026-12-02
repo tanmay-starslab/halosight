@@ -1903,25 +1903,7 @@ pub fn compute_radial_ensemble_stats(
     }
 }
 
-fn escape_latex_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\textbackslash{}"),
-            '_' => out.push_str("\\_"),
-            '%' => out.push_str("\\%"),
-            '&' => out.push_str("\\&"),
-            '#' => out.push_str("\\#"),
-            '$' => out.push_str("\\$"),
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '~' => out.push_str("\\textasciitilde{}"),
-            '^' => out.push_str("\\textasciicircum{}"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use crate::text_util::escape_latex as escape_latex_text;
 
 fn format_bin_edge_kpc(v: f64) -> String {
     if (v - v.round()).abs() < 1e-6 {

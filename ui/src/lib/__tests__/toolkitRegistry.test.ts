@@ -79,7 +79,7 @@ afterEach(() => {
 
 describe('ExternalToolkitSpec registry', () => {
   it('pre-populates all flagship toolkits and extended built-in toolkits with complete metadata and citations', () => {
-    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
+    const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'yt-workbench', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
     assert.equal(PLANNED_TOOLKIT_CAPACITY, 48);
@@ -120,9 +120,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
-  it('has zero duplicate IDs across all 46 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+  it('has zero duplicate IDs across all 47 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 46, 'Expected all 46 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 47, 'Expected all 47 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 46);
+    assert.equal(getToolkitRegistry().length, 47);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],

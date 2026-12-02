@@ -29,13 +29,7 @@ use std::sync::OnceLock;
 
 const MAX_OBSERVED_PHOTOMETRY_POINTS: usize = 64;
 
-fn finite_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        fallback.clamp(lo, hi)
-    }
-}
+use crate::math_util::finite_clamp;
 
 const C_CGS: f64 = 2.997_924_58e10; // cm/s
 const H_PLANCK_CGS: f64 = 6.626_070_15e-27; // erg s

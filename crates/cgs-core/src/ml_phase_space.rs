@@ -3495,9 +3495,7 @@ pub fn format_ml_csv(result: &MlClusterResult) -> String {
     out
 }
 
-fn escape_latex(s: &str) -> String {
-    crate::vo_interop::escape_latex(s)
-}
+use crate::text_util::escape_latex;
 
 /// Format publication-ready ApJ `deluxetable*` LaTeX cluster astrophysics & top-anomaly table.
 pub fn format_ml_apj_latex(result: &MlClusterResult) -> String {

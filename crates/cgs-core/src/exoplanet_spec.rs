@@ -1024,7 +1024,7 @@ fn cia_wave_factor(lambda_um: f64) -> f64 {
 
 /// $\mathrm{H_2-H_2}$ / $\mathrm{H_2-He}$ collision-induced absorption (CIA) volume extinction
 /// $\kappa_{\rm CIA}(\lambda, P, T)$ in $\mathrm{cm^{-1}}$ (only non-zero for H2-rich atmospheres).
-#[allow(dead_code)]
+#[cfg(test)]
 fn cia_kappa_cm_inv(lambda_um: f64, n_h2_cm3: f64, t_k: f64) -> f64 {
     if n_h2_cm3 <= 0.0 {
         return 0.0;

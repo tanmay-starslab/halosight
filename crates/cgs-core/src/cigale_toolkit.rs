@@ -958,14 +958,7 @@ fn sample_band_flux_mjy(sed: &[CigaleSedPoint], target_obs_um: f64) -> Option<f6
 }
 
 /// Clamp a floating-point value to `[lo, hi]`, falling back to `default` when non-finite.
-#[inline]
-fn finite_clamp(v: f64, lo: f64, hi: f64, default: f64) -> f64 {
-    if v.is_finite() {
-        v.clamp(lo, hi)
-    } else {
-        default.clamp(lo, hi)
-    }
-}
+use crate::math_util::finite_clamp;
 
 /// Run the CIGALE UV-to-Radio Energy-Balance SED synthesizer from `0.1 um` to `1 m`.
 pub fn run_cigale_sed(input: &CigaleRequest) -> CigaleResponse {

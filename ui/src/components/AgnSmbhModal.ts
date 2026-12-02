@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -355,7 +356,6 @@ const PRESETS: readonly PresetConfig[] = [
   },
 ];
 
-
 function fmtSci(val: number, digits = 2): string {
   if (!Number.isFinite(val) || val <= 0) return '0';
   const exp = Math.floor(Math.log10(val));
@@ -371,63 +371,6 @@ function fmtLog10(val: number, digits = 2): string {
 function fmtSigned(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return '0.00';
   return `${val >= 0 ? '+' : '\u2212'}${Math.abs(val).toFixed(digits)}`;
-}
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  grid: string;
-  axis: string;
-  text: string;
-  muted: string;
-  gold: string;
-  blue: string;
-  emerald: string;
-  violet: string;
-  coral: string;
-  amber: string;
-  cyan: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight =
-    typeof document !== 'undefined' &&
-    document.documentElement.dataset.theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#ffffff',
-      panelBg: '#f8fafc',
-      grid: 'rgba(15, 23, 42, 0.09)',
-      axis: 'rgba(15, 23, 42, 0.58)',
-      text: '#0f172a',
-      muted: '#475569',
-      gold: '#b45309',
-      blue: '#1d4ed8',
-      emerald: '#047857',
-      violet: '#6d28d9',
-      coral: '#be123c',
-      amber: '#c2410c',
-      cyan: '#0369a1',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#0c1018',
-    panelBg: '#111827',
-    grid: 'rgba(148, 163, 184, 0.13)',
-    axis: 'rgba(203, 213, 225, 0.62)',
-    text: '#f1f5f9',
-    muted: '#94a3b8',
-    gold: '#fbbf24',
-    blue: '#60a5fa',
-    emerald: '#34d399',
-    violet: '#c084fc',
-    coral: '#fb7185',
-    amber: '#fb923c',
-    cyan: '#38bdf8',
-  };
 }
 
 function prepCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {

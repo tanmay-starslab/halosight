@@ -234,6 +234,20 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
     `,
   },
 
+  'upstream-spec-pipeline': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <line x1="7" y1="16" x2="41" y2="16" stroke="#ffffff" stroke-opacity="0.34" stroke-width="1" stroke-dasharray="2 2"/>
+      <path d="M7 16H13L16 29L19 16H25L28 33L31 16H41" fill="none" stroke="url(#${p}-fg1)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M7 38H41" stroke="url(#${p}-fg2)" stroke-width="1.35" stroke-opacity="0.85" stroke-linecap="round"/>
+      <circle cx="16" cy="29" r="1.9" fill="#fde68a"/>
+      <circle cx="28" cy="33" r="1.9" fill="#34d399"/>
+      <circle cx="11" cy="38" r="1.4" fill="#67e8f9"/>
+      <circle cx="24" cy="38" r="1.4" fill="#67e8f9"/>
+      <circle cx="37" cy="38" r="1.4" fill="#67e8f9"/>
+    `,
+  },
+
   'blind-finder': {
     palette: PAL_PRISM_CYAN,
     renderArtwork: (p) => `

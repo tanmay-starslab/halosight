@@ -8,29 +8,13 @@
 //!   shared-deadline (`<= 2.5 s`) read-only local `lenstronomy` Python probe without exposing
 //!   any host filesystem paths.
 
-use axum::http::StatusCode;
+use crate::api_helpers::{bad_request, internal_error};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cgs_core::lenstronomy_toolkit::{
     detect_local_lenstronomy_bridge, run_lenstronomy_toolkit, LenstronomyPreset,
 };
 use serde_json::{Map, Value};
-
-fn bad_request(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(serde_json::json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
-
-fn internal_error(msg: impl Into<String>) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({ "error": msg.into() })),
-    )
-        .into_response()
-}
 
 fn read_opt_f64(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     match map.get(key) {
@@ -161,7 +145,7 @@ pub async fn lenstronomy_toolkit_status_handler() -> Response {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{header, Request};
+    use axum::http::{header, Request, StatusCode};
     use axum::routing::{get, post};
     use axum::Router;
     use http_body_util::BodyExt;

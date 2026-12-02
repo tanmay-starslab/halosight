@@ -57,7 +57,8 @@ export type ToolkitGlassIconId =
   | 'galapy'
   | 'thor'
   | 'dsps'
-  | 'agama';
+  | 'agama'
+  | 'yt-workbench';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -1409,6 +1410,39 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="24" cy="33.2" r="1.7" fill="#fb7185" stroke="#ffe4e6" stroke-width="0.7"/>
      <line x1="11" y1="15.5" x2="37" y2="12.5" stroke="#94a3b8" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2"/>`,
   ),
+  // 47. yt-workbench — Native yt Multi-Code AMR Grid Slice & Cut Region Prism
+  'yt-workbench': buildGlassIcon(
+    'yt-workbench',
+    {
+      bg0: '#0f2942',
+      bg1: '#0a1b2e',
+      bg2: '#050d1a',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#34d399',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-yt-workbench-grid" x1="8" y1="10" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="52%" stop-color="#34d399"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>
+     <linearGradient id="hstk-yt-workbench-slice" x1="10" y1="36" x2="38" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.25"/>
+       <stop offset="55%" stop-color="#34d399" stop-opacity="0.85"/>
+       <stop offset="100%" stop-color="#fde047"/>
+     </linearGradient>
+     <radialGradient id="hstk-yt-workbench-core" cx="24" cy="24" r="10" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+       <stop offset="48%" stop-color="#38bdf8" stop-opacity="0.55"/>
+       <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
+     </radialGradient>`,
+    `<rect x="10" y="10" width="28" height="28" rx="4" stroke="url(#hstk-yt-workbench-grid)" stroke-width="1.6" fill="none"/>
+     <line x1="24" y1="10" x2="24" y2="38" stroke="#7dd3fc" stroke-opacity="0.5" stroke-width="1"/>
+     <line x1="10" y1="24" x2="38" y2="24" stroke="#7dd3fc" stroke-opacity="0.5" stroke-width="1"/>
+     <rect x="17" y="17" width="14" height="14" rx="2" stroke="url(#hstk-yt-workbench-slice)" stroke-width="1.4" fill="url(#hstk-yt-workbench-core)"/>
+     <circle cx="24" cy="24" r="3" fill="#ffffff"/>`,
+  ),
 };
 
 /**
@@ -1476,6 +1510,10 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   diffstar: 'dsps',
   'agama-toolkit': 'agama',
   'agama-studio': 'agama',
+  yt: 'yt-workbench',
+  'yt-studio': 'yt-workbench',
+  'yt-gui': 'yt-workbench',
+  'yt-workbench-toolkit': 'yt-workbench',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

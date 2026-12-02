@@ -389,20 +389,7 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Sanitize a version string from external subprocess stdout to safe printable version tokens.
-fn sanitize_version_string(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
-        .take(32)
-        .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
-}
+use crate::text_util::sanitize_version_string;
 
 // ---------------------------------------------------------------------------
 // Molecular Spectroscopy & Escape Probability Physics
@@ -555,56 +542,7 @@ fn planck_j_nu_k(nu_hz: f64, temp_k: f64) -> f64 {
     }
 }
 
-/// Solve an N x N dense linear system A x = b using Gaussian elimination with partial pivoting.
-fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
-    let n = b.len();
-    if n == 0 || a.len() != n {
-        return None;
-    }
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut max_val = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
-            let v = row[col].abs();
-            if v > max_val {
-                max_val = v;
-                pivot_row = r;
-            }
-        }
-        if !max_val.is_finite() || max_val < 1.0e-30 {
-            return None;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let pivot = a[col][col];
-        for r in (col + 1)..n {
-            let factor = a[r][col] / pivot;
-            if factor == 0.0 {
-                continue;
-            }
-            a[r][col] = 0.0;
-            for c in (col + 1)..n {
-                a[r][c] -= factor * a[col][c];
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-    let mut x = vec![0.0; n];
-    for r in (0..n).rev() {
-        let mut sum = b[r];
-        for c in (r + 1)..n {
-            sum -= a[r][c] * x[c];
-        }
-        let val = sum / a[r][r];
-        if !val.is_finite() {
-            return None;
-        }
-        x[r] = val;
-    }
-    Some(x)
-}
+use crate::math_util::solve_linear_system;
 
 /// Compute Boltzmann equilibrium populations at temperature T (used as fallback/init).
 fn boltzmann_populations(energies_k: &[f64], weights: &[f64], temp_k: f64) -> Vec<f64> {
