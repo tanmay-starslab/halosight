@@ -148,6 +148,17 @@ export class ScaleRail {
   private lastMassScale: ScaleId | null = null;
   private lastScale: ScaleId | null = null;
   private pendingFocusObjectId: string | null = null;
+  private unsubStore: (() => void) | null = null;
+  private unsubShortcuts: (() => void) | null = null;
+  private readonly onWindowStorage = (ev: StorageEvent): void => {
+    if (ev.key === FAVORITES_STORAGE_KEY) {
+      this.favorites = readSavedFavorites();
+      this.favoritesVersion += 1;
+      this.sync(store.get());
+    } else if (ev.key === SHORTCUTS_STORAGE_KEY) {
+      shortcutsStore.reloadFromStorage();
+    }
+  };
 
   constructor(opts: ScaleRailActions = {}) {
     this.opts = opts;
@@ -157,20 +168,12 @@ export class ScaleRail {
     this.render();
     this.renderShortcuts();
     this.sync(store.get());
-    store.subscribe((state) => this.sync(state));
-    shortcutsStore.subscribe(() => {
+    this.unsubStore = store.subscribe((state) => this.sync(state));
+    this.unsubShortcuts = shortcutsStore.subscribe(() => {
       this.renderShortcuts();
       if (this.customizeOpen) this.renderShortcutPicker();
     });
-    window.addEventListener('storage', (ev) => {
-      if (ev.key === FAVORITES_STORAGE_KEY) {
-        this.favorites = readSavedFavorites();
-        this.favoritesVersion += 1;
-        this.sync(store.get());
-      } else if (ev.key === SHORTCUTS_STORAGE_KEY) {
-        shortcutsStore.reloadFromStorage();
-      }
-    });
+    window.addEventListener('storage', this.onWindowStorage);
   }
 
   private toggleFavorite(objectId: string): boolean {
@@ -982,5 +985,14 @@ export class ScaleRail {
     } else {
       store.patch({ activeScale: scaleId, suiteFilter: 'ALL' });
     }
+  }
+
+  destroy(): void {
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.unsubShortcuts?.();
+    this.unsubShortcuts = null;
+    window.removeEventListener('storage', this.onWindowStorage);
+    this.el.remove();
   }
 }

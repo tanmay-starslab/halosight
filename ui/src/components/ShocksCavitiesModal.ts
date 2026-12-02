@@ -753,6 +753,8 @@ export class ShocksCavitiesModal {
   private cavityResMode: 'sigma' | 'unsharp' = 'sigma';
   private cavitiesData: XrayCavityResult | null = null;
   private cavDebounceTimer: number | null = null;
+  private pendingCavRefresh = false;
+  private pendingRpsRefresh = false;
 
   private errorMsg: string | null = null;
   private reqSeq = 0;
@@ -798,6 +800,16 @@ export class ShocksCavitiesModal {
   }
 
   close(options: { silent?: boolean } = {}): void {
+    if (this.cavDebounceTimer !== null) {
+      window.clearTimeout(this.cavDebounceTimer);
+      this.cavDebounceTimer = null;
+      this.pendingCavRefresh = true;
+    }
+    if (this.rpsDebounceTimer !== null) {
+      window.clearTimeout(this.rpsDebounceTimer);
+      this.rpsDebounceTimer = null;
+      this.pendingRpsRefresh = true;
+    }
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
@@ -810,6 +822,14 @@ export class ShocksCavitiesModal {
   }
 
   destroy(): void {
+    if (this.cavDebounceTimer !== null) {
+      window.clearTimeout(this.cavDebounceTimer);
+      this.cavDebounceTimer = null;
+    }
+    if (this.rpsDebounceTimer !== null) {
+      window.clearTimeout(this.rpsDebounceTimer);
+      this.rpsDebounceTimer = null;
+    }
     this._focusTrap?.destroy();
     this._focusTrap = null;
     window.removeEventListener('resize', this.onWindowResize);
@@ -1034,6 +1054,7 @@ export class ShocksCavitiesModal {
         if (sigValEl) sigValEl.textContent = `${this.sigmaThresh.toFixed(1)} sigma`;
         if (this.cavDebounceTimer !== null) window.clearTimeout(this.cavDebounceTimer);
         this.cavDebounceTimer = window.setTimeout(() => {
+          this.cavDebounceTimer = null;
           void this.fetchCavities();
         }, 70);
       });
@@ -1053,6 +1074,7 @@ export class ShocksCavitiesModal {
       window.clearTimeout(this.rpsDebounceTimer);
     }
     this.rpsDebounceTimer = window.setTimeout(() => {
+      this.rpsDebounceTimer = null;
       void this.fetchRps();
     }, 75);
   }
@@ -1065,15 +1087,17 @@ export class ShocksCavitiesModal {
         await this.fetchShocks();
       }
     } else if (this.activeTab === 'rps') {
-      if (this.rpsData) {
+      if (this.rpsData && !this.pendingRpsRefresh) {
         this.renderBody();
       } else {
+        this.pendingRpsRefresh = false;
         await this.fetchRps();
       }
     } else {
-      if (this.cavitiesData) {
+      if (this.cavitiesData && !this.pendingCavRefresh) {
         this.renderBody();
       } else {
+        this.pendingCavRefresh = false;
         await this.fetchCavities();
       }
     }
@@ -1107,6 +1131,7 @@ export class ShocksCavitiesModal {
   }
 
   private async fetchRps(): Promise<void> {
+    this.pendingRpsRefresh = false;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.rpsData) this.renderBody();
@@ -1143,6 +1168,7 @@ export class ShocksCavitiesModal {
   }
 
   private async fetchCavities(): Promise<void> {
+    this.pendingCavRefresh = false;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.cavitiesData) this.renderBody();

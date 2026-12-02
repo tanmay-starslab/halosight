@@ -358,6 +358,8 @@ export class MockSpsModal {
   private benchmarks: SpsBenchmarksBundle | null = null;
   private fetchTimer: number | null = null;
   private sspTimer: number | null = null;
+  private pendingMockRefresh = false;
+  private pendingSspRefresh = false;
   private reqSeq = 0;
   private sspReqSeq = 0;
   private sspAbortCtrl: AbortController | null = null;
@@ -408,19 +410,38 @@ export class MockSpsModal {
     uisfx.play('popover-open');
     this.syncTabButtons();
     if (!this.data || !this.benchmarks) {
+      this.pendingMockRefresh = false;
+      this.pendingSspRefresh = false;
       void this.refreshAll(true);
     } else {
+      if (this.pendingMockRefresh) {
+        this.pendingMockRefresh = false;
+        void this.refreshMockImage();
+      }
+      if (this.pendingSspRefresh) {
+        this.pendingSspRefresh = false;
+        void this.refreshSspComparator();
+      }
       requestAnimationFrame(() => this.redrawActiveTab());
     }
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.sspAbortCtrl?.abort();
-    this.sspAbortCtrl = null;
+    if (this.sspAbortCtrl) {
+      this.sspAbortCtrl.abort();
+      this.sspAbortCtrl = null;
+      this.pendingSspRefresh = true;
+    }
     this.sspReqSeq++;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+      this.pendingMockRefresh = true;
+    }
     if (this.sspTimer !== null) {
       window.clearTimeout(this.sspTimer);
       this.sspTimer = null;
+      this.pendingSspRefresh = true;
     }
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
@@ -959,6 +980,7 @@ export class MockSpsModal {
   }
 
   private async refreshMockImage(): Promise<void> {
+    this.pendingMockRefresh = false;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Synthesizing SPS...';
     try {
@@ -986,6 +1008,7 @@ export class MockSpsModal {
   }
 
   private async refreshSspComparator(): Promise<void> {
+    this.pendingSspRefresh = false;
     this.sspAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.sspAbortCtrl = ctrl;
