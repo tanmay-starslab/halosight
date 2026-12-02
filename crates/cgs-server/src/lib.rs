@@ -220,13 +220,15 @@ pub struct LoadedSnapshot {
     pub version: u64,
 }
 
-#[derive(Debug, Default, Serialize)]
+const NONE_F64_SENTINEL: u64 = u64::MAX;
+
+#[derive(Debug)]
 pub struct PerfCounters {
-    pub last_raycast_ms: Option<f64>,
-    pub last_voigt_ms: Option<f64>,
-    pub last_voxelize_ms: Option<f64>,
-    pub total_raycasts: u64,
-    pub total_voxelizations: u64,
+    last_raycast_ms_bits: AtomicU64,
+    last_voigt_ms_bits: AtomicU64,
+    last_voxelize_ms_bits: AtomicU64,
+    pub total_raycasts: AtomicU64,
+    pub total_voxelizations: AtomicU64,
     pub object_cache_hits: AtomicU64,
     pub object_cache_misses: AtomicU64,
     pub object_cache_evictions: AtomicU64,
@@ -239,14 +241,99 @@ pub struct PerfCounters {
     pub circuit_open_skips: AtomicU64,
 }
 
+impl Default for PerfCounters {
+    fn default() -> Self {
+        Self {
+            last_raycast_ms_bits: AtomicU64::new(NONE_F64_SENTINEL),
+            last_voigt_ms_bits: AtomicU64::new(NONE_F64_SENTINEL),
+            last_voxelize_ms_bits: AtomicU64::new(NONE_F64_SENTINEL),
+            total_raycasts: AtomicU64::new(0),
+            total_voxelizations: AtomicU64::new(0),
+            object_cache_hits: AtomicU64::new(0),
+            object_cache_misses: AtomicU64::new(0),
+            object_cache_evictions: AtomicU64::new(0),
+            local_viz_hits: AtomicU64::new(0),
+            local_viz_misses: AtomicU64::new(0),
+            local_viz_evictions: AtomicU64::new(0),
+            disk_cache_hits: AtomicU64::new(0),
+            disk_cache_misses: AtomicU64::new(0),
+            stale_serves: AtomicU64::new(0),
+            circuit_open_skips: AtomicU64::new(0),
+        }
+    }
+}
+
+impl PerfCounters {
+    #[inline]
+    fn store_opt_f64(slot: &AtomicU64, val: f64) {
+        if val.is_finite() {
+            slot.store(val.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn load_opt_f64(slot: &AtomicU64) -> Option<f64> {
+        let bits = slot.load(Ordering::Relaxed);
+        if bits == NONE_F64_SENTINEL {
+            None
+        } else {
+            Some(f64::from_bits(bits))
+        }
+    }
+
+    #[inline]
+    pub fn set_last_raycast_ms(&self, ms: f64) {
+        Self::store_opt_f64(&self.last_raycast_ms_bits, ms);
+    }
+
+    #[inline]
+    pub fn last_raycast_ms(&self) -> Option<f64> {
+        Self::load_opt_f64(&self.last_raycast_ms_bits)
+    }
+
+    #[inline]
+    pub fn set_last_voigt_ms(&self, ms: f64) {
+        Self::store_opt_f64(&self.last_voigt_ms_bits, ms);
+    }
+
+    #[inline]
+    pub fn last_voigt_ms(&self) -> Option<f64> {
+        Self::load_opt_f64(&self.last_voigt_ms_bits)
+    }
+
+    #[inline]
+    pub fn set_last_voxelize_ms(&self, ms: f64) {
+        Self::store_opt_f64(&self.last_voxelize_ms_bits, ms);
+    }
+
+    #[inline]
+    pub fn last_voxelize_ms(&self) -> Option<f64> {
+        Self::load_opt_f64(&self.last_voxelize_ms_bits)
+    }
+
+    #[inline]
+    pub fn add_raycasts(&self, n: u64) {
+        self.total_raycasts.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_voxelizations(&self, n: u64) {
+        self.total_voxelizations.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 impl Clone for PerfCounters {
     fn clone(&self) -> Self {
         Self {
-            last_raycast_ms: self.last_raycast_ms,
-            last_voigt_ms: self.last_voigt_ms,
-            last_voxelize_ms: self.last_voxelize_ms,
-            total_raycasts: self.total_raycasts,
-            total_voxelizations: self.total_voxelizations,
+            last_raycast_ms_bits: AtomicU64::new(
+                self.last_raycast_ms_bits.load(Ordering::Relaxed),
+            ),
+            last_voigt_ms_bits: AtomicU64::new(self.last_voigt_ms_bits.load(Ordering::Relaxed)),
+            last_voxelize_ms_bits: AtomicU64::new(
+                self.last_voxelize_ms_bits.load(Ordering::Relaxed),
+            ),
+            total_raycasts: AtomicU64::new(self.total_raycasts.load(Ordering::Relaxed)),
+            total_voxelizations: AtomicU64::new(self.total_voxelizations.load(Ordering::Relaxed)),
             object_cache_hits: AtomicU64::new(self.object_cache_hits.load(Ordering::Relaxed)),
             object_cache_misses: AtomicU64::new(self.object_cache_misses.load(Ordering::Relaxed)),
             object_cache_evictions: AtomicU64::new(
@@ -311,6 +398,7 @@ pub struct AppState {
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
+    pub svo_inflight: svo_api::SvoInflightMap,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub local_viz_prewarm_sem: Arc<tokio::sync::Semaphore>,
@@ -318,7 +406,7 @@ pub struct AppState {
     pub local_viz_inflight: local_viz::LocalVizInflightLevels,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub object_inflight: ObjectSnapshotInflightMap,
-    pub counters: Arc<RwLock<PerfCounters>>,
+    pub counters: Arc<PerfCounters>,
     pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
     pub stats_cache: StatsCache,
     pub started_at: Instant,
@@ -395,6 +483,7 @@ impl AppState {
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
+            svo_inflight: Arc::new(Mutex::new(HashMap::new())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             local_viz_prewarm_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -408,7 +497,7 @@ impl AppState {
                 OBJECT_CACHE_TTL,
             ))),
             object_inflight: Arc::new(Mutex::new(HashMap::new())),
-            counters: Arc::new(RwLock::new(PerfCounters::default())),
+            counters: Arc::new(PerfCounters::default()),
             latency_tracker: Arc::new(cgs_core::perf_accel::EndpointLatencyTracker::new()),
             stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
@@ -551,76 +640,72 @@ impl AppState {
 
     #[inline]
     pub fn inc_object_cache_hit(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.object_cache_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .object_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_object_cache_miss(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.object_cache_misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .object_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn add_object_cache_evictions(&self, n: u64) {
         if n > 0 {
-            if let Ok(c) = self.counters.read() {
-                c.object_cache_evictions.fetch_add(n, Ordering::Relaxed);
-            }
+            self.counters
+                .object_cache_evictions
+                .fetch_add(n, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn inc_local_viz_hit(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.local_viz_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters.local_viz_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_local_viz_miss(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.local_viz_misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .local_viz_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn add_local_viz_evictions(&self, n: u64) {
         if n > 0 {
-            if let Ok(c) = self.counters.read() {
-                c.local_viz_evictions.fetch_add(n, Ordering::Relaxed);
-            }
+            self.counters
+                .local_viz_evictions
+                .fetch_add(n, Ordering::Relaxed);
         }
     }
 
     #[inline]
     pub fn inc_disk_cache_hit(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.disk_cache_hits.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .disk_cache_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_disk_cache_miss(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.disk_cache_misses.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .disk_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_stale_serve(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.stale_serves.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters.stale_serves.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn inc_circuit_open_skip(&self) {
-        if let Ok(c) = self.counters.read() {
-            c.circuit_open_skips.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counters
+            .circuit_open_skips
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn current_snapshot_version(&self) -> u64 {
@@ -880,16 +965,13 @@ impl AppState {
         let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
         let cache_key = format!("{id_clean}|{scale_clean}|{suite_clean}|{box_key:.6}");
 
-        if let Ok(mut guard) = self.object_cache.write() {
-            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-            if expired_evicted > 0 {
-                self.add_object_cache_evictions(expired_evicted as u64);
-            }
-            if let Some(hit) = hit {
-                drop(guard);
-                self.inc_object_cache_hit();
-                return hit;
-            }
+        let (hit, expired_evicted) = cache::lookup_rwlock_cache(&self.object_cache, &cache_key);
+        if expired_evicted > 0 {
+            self.add_object_cache_evictions(expired_evicted as u64);
+        }
+        if let Some(hit) = hit {
+            self.inc_object_cache_hit();
+            return hit;
         }
 
         self.inc_object_cache_miss();
@@ -957,16 +1039,13 @@ impl AppState {
         }
 
         loop {
-            if let Ok(mut guard) = self.object_cache.write() {
-                let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-                if expired_evicted > 0 {
-                    self.add_object_cache_evictions(expired_evicted as u64);
-                }
-                if let Some(hit) = hit {
-                    drop(guard);
-                    self.inc_object_cache_hit();
-                    return hit;
-                }
+            let (hit, expired_evicted) = cache::lookup_rwlock_cache(&self.object_cache, &cache_key);
+            if expired_evicted > 0 {
+                self.add_object_cache_evictions(expired_evicted as u64);
+            }
+            if let Some(hit) = hit {
+                self.inc_object_cache_hit();
+                return hit;
             }
 
             let slot = {
@@ -1000,16 +1079,13 @@ impl AppState {
             };
 
             // Re-check cache in case a sibling populated it just before we took the leader slot.
-            if let Ok(mut guard) = self.object_cache.write() {
-                let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-                if expired_evicted > 0 {
-                    self.add_object_cache_evictions(expired_evicted as u64);
-                }
-                if let Some(hit) = hit {
-                    drop(guard);
-                    self.inc_object_cache_hit();
-                    return hit;
-                }
+            let (hit, expired_evicted) = cache::lookup_rwlock_cache(&self.object_cache, &cache_key);
+            if expired_evicted > 0 {
+                self.add_object_cache_evictions(expired_evicted as u64);
+            }
+            if let Some(hit) = hit {
+                self.inc_object_cache_hit();
+                return hit;
             }
 
             self.inc_object_cache_miss();
