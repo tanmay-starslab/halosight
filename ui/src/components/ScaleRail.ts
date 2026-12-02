@@ -36,14 +36,14 @@ import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGla
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
-const STAR_OUTLINE_SVG = renderShellGlassIcon('star-pin', 15);
-const STAR_FILLED_SVG = renderShellGlassIcon('star-filled', 15);
-const RAIL_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 15);
+const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 15);
+const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 15);
+const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 15);
 const RAIL_COLLAPSE_SVG = renderShellGlassIcon('sidebar-toggle', 16);
 const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 15, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
-const HEX_LOCAL_SVG = renderShellGlassIcon('status-fits', 14, 'obj-local-icon');
+const renderHexLocalSvg = () => renderShellGlassIcon('status-fits', 14, 'obj-local-icon');
 
 function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
   switch (icon) {
@@ -282,7 +282,7 @@ export class ScaleRail {
               data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
               data-tip-shortcut="F"
               data-tip-placement="right"
-            >${RAIL_FAVORITES_SVG}<span>Saved (0)</span></button>
+            >${renderRailFavoritesSvg()}<span>Saved (0)</span></button>
           </div>
 
           <div class="rail-param-bar" data-slot="param-bar">
@@ -678,7 +678,7 @@ export class ScaleRail {
 
     this.activeCardEl.innerHTML = `
       <div class="rail-active-head">
-        <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
+        <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
         <button
           type="button"
           class="rail-fav-btn rail-active-fav${isFav ? ' is-fav' : ''}"
@@ -686,7 +686,7 @@ export class ScaleRail {
           aria-pressed="${isFav}"
           aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
           data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
-        >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
+        >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
       </div>
       <div class="rail-active-metrics">
         <div class="rail-metric">
@@ -825,7 +825,7 @@ export class ScaleRail {
     this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
 
     // Sync Saved toggle button
-    this.savedToggleBtn.innerHTML = `${RAIL_FAVORITES_SVG}<span>Saved (${savedCount})</span>`;
+    this.savedToggleBtn.innerHTML = `${renderRailFavoritesSvg()}<span>Saved (${savedCount})</span>`;
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
@@ -939,7 +939,7 @@ export class ScaleRail {
 
           item.innerHTML = `
             <div class="object-item-head">
-              <span class="object-name obj-name">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
+              <span class="object-name obj-name">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
               <button
                 type="button"
                 class="rail-fav-btn${isFav ? ' is-fav' : ''}"
@@ -948,7 +948,7 @@ export class ScaleRail {
                 aria-pressed="${isFav}"
                 aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
                 data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
-              >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
+              >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
             </div>
             <div class="object-meta obj-meta">
               ${scaleTag}

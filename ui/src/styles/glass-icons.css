@@ -74,9 +74,13 @@ a:active > .hs-glass-icon,
 }
 
 .header-breadcrumb .crumb-track {
+  gap: 6px;
+}
+
+.status-bar .status-link-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .status-bar .sb-icon {

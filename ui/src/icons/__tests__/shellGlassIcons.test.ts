@@ -105,13 +105,44 @@ describe('HaloSight Glossy Prismatic-Glass Icon System (Pack I1)', () => {
 
       assert.ok(localIds.size >= 4, `${name}: expected >= 4 unique def IDs, found ${localIds.size}`);
 
+      const referencedIds = new Set<string>();
       for (const refMatch of markup.matchAll(/url\(#([^)]+)\)/g)) {
         const refId = refMatch[1];
         assert.ok(
           localIds.has(refId),
           `${name}: url(#${refId}) does not reference a <defs> ID defined in this icon`,
         );
+        referencedIds.add(refId);
       }
+
+      for (const id of localIds) {
+        assert.ok(
+          referencedIds.has(id),
+          `${name}: unused SVG <defs> ID "${id}" is never referenced by url(#...)`,
+        );
+      }
+    }
+  });
+
+  it('generates disjoint per-instance <defs> IDs across repeated renderShellGlassIcon calls', () => {
+    const first = renderShellGlassIcon('status-sync', 14);
+    const second = renderShellGlassIcon('status-sync', 14);
+    const firstIds = new Set([...first.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    const secondIds = new Set([...second.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+
+    assert.ok(firstIds.size >= 4, 'expected >= 4 IDs in first rendered instance');
+    assert.ok(secondIds.size >= 4, 'expected >= 4 IDs in second rendered instance');
+    for (const id of firstIds) {
+      assert.ok(
+        !secondIds.has(id),
+        `Repeated renderShellGlassIcon("status-sync") collided on DOM ID "${id}"`,
+      );
+    }
+    for (const ref of first.matchAll(/url\(#([^)]+)\)/g)) {
+      assert.ok(firstIds.has(ref[1]), `first render url(#${ref[1]}) missing local def`);
+    }
+    for (const ref of second.matchAll(/url\(#([^)]+)\)/g)) {
+      assert.ok(secondIds.has(ref[1]), `second render url(#${ref[1]}) missing local def`);
     }
   });
 

@@ -164,12 +164,6 @@ export const SHELL_GLASS_ICONS: Readonly<Record<ShellGlassIconName, string>> = {
       <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.94"/>
       <stop offset="50%" stop-color="#93c5fd" stop-opacity="0.72"/>
       <stop offset="100%" stop-color="#c084fc" stop-opacity="0.88"/>
-    </linearGradient>
-    <linearGradient id="hsg-tabspec-fan" x1="13" y1="10" x2="20" y2="16" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f43f5e"/>
-      <stop offset="28%" stop-color="#fbbf24"/>
-      <stop offset="58%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
     </linearGradient>`,
     `<path d="M3.8 13.5 9.2 11.7" stroke="#f8fafc" stroke-width="1.7" stroke-linecap="round"/>
     <path d="M13.8 11.4 20.2 8.2v2.2l-6.1 2.1Z" fill="#fb7185" opacity="0.92"/>
@@ -660,9 +654,14 @@ export const SHELL_GLASS_ICONS: Readonly<Record<ShellGlassIconName, string>> = {
   ),
 };
 
+let renderInstanceSeq = 0;
+
 /**
  * Render a HaloSight glossy prismatic-glass SVG icon as an inline HTML string.
  * Decorative SVGs always carry `aria-hidden="true"` and `focusable="false"`.
+ * Each rendered instance suffixes its `<defs>` IDs so multiple mounts of the
+ * same icon (including inside `hidden` / `display: none` containers) never
+ * collide in the live DOM.
  */
 export function renderShellGlassIcon(
   name: ShellGlassIconName,
@@ -670,9 +669,13 @@ export function renderShellGlassIcon(
   extraClass = '',
 ): string {
   const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 16;
-  const cls = extraClass
-    ? `hs-glass-icon hs-glass-icon--${name} ${extraClass}`
+  const trimmedExtra = extraClass.trim();
+  const cls = trimmedExtra
+    ? `hs-glass-icon hs-glass-icon--${name} ${trimmedExtra}`
     : `hs-glass-icon hs-glass-icon--${name}`;
-  const body = SHELL_GLASS_ICONS[name];
+  const suffix = `-i${++renderInstanceSeq}`;
+  const body = SHELL_GLASS_ICONS[name]
+    .replace(/\bid="(hsg-[^"]+)"/g, `id="$1${suffix}"`)
+    .replace(/url\(#(hsg-[^)]+)\)/g, `url(#$1${suffix})`);
   return `<svg class="${cls}" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">${body}</svg>`;
 }
