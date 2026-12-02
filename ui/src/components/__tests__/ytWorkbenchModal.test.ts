@@ -7,6 +7,7 @@ import {
   YT_CONTAINER_KINDS,
   YT_DERIVED_FIELD_PRESETS,
   YT_PLOT_MODES,
+  applyPlotControlsToSpec,
   defaultYtExecuteRequest,
   sampleFrbAtNormalized,
   type YtFrbPayload,
@@ -86,6 +87,58 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
     assert.equal(br.value, 20.0);
     assert.equal(br.x, 100);
     assert.equal(br.y, -50);
+
+    // When axes_bounds are provided, margins return null and interior maps to FRB extents
+    const boundedFrb: YtFrbPayload = {
+      ...frb,
+      axes_bounds: { left: 0.15, right: 0.75, top: 0.1, bottom: 0.85 },
+    };
+    assert.equal(sampleFrbAtNormalized(boundedFrb, 0.05, 0.5), null);
+    assert.equal(sampleFrbAtNormalized(boundedFrb, 0.9, 0.5), null);
+    assert.equal(sampleFrbAtNormalized(boundedFrb, 0.5, 0.02), null);
+    assert.equal(sampleFrbAtNormalized(boundedFrb, 0.5, 0.95), null);
+
+    const axesTl = sampleFrbAtNormalized(boundedFrb, 0.15, 0.1);
+    assert.ok(axesTl);
+    assert.equal(axesTl.value, 30.0);
+    assert.equal(axesTl.x, -100);
+    assert.equal(axesTl.y, 50);
+
+    const axesBr = sampleFrbAtNormalized(boundedFrb, 0.75, 0.85);
+    assert.ok(axesBr);
+    assert.equal(axesBr.value, 20.0);
+    assert.equal(axesBr.x, 100);
+    assert.equal(axesBr.y, -50);
+  });
+
+  it('syncs z_field from the selected field controls when phase_2d mode is active', () => {
+    const base = defaultYtExecuteRequest().plot;
+    assert.deepEqual(base.z_field, ['gas', 'mass']);
+
+    const phaseSpec = applyPlotControlsToSpec(base, {
+      mode: 'phase_2d',
+      ftype: 'gas',
+      fname: 'thermal_pressure_over_kb',
+      axis: 'z',
+      method: 'integrate',
+      colormap: 'inferno',
+      resolution: 256,
+    });
+    assert.equal(phaseSpec.mode, 'phase_2d');
+    assert.deepEqual(phaseSpec.field, ['gas', 'thermal_pressure_over_kb']);
+    assert.deepEqual(phaseSpec.z_field, ['gas', 'thermal_pressure_over_kb']);
+
+    const sliceSpec = applyPlotControlsToSpec(base, {
+      mode: 'slice',
+      ftype: 'gas',
+      fname: 'temperature',
+      axis: 'x',
+      method: 'mip',
+      colormap: 'viridis',
+      resolution: 512,
+    });
+    assert.deepEqual(sliceSpec.field, ['gas', 'temperature']);
+    assert.deepEqual(sliceSpec.z_field, ['gas', 'mass']);
   });
 
   it('satisfies WCAG 2.2 AA modal semantics, zero dots, zero raw title=, and API endpoints', () => {

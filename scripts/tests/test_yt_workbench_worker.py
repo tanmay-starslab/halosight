@@ -214,6 +214,10 @@ def test_real_yt_all_six_plot_modes(
         assert res["frb"] is not None
         assert res["frb"]["width"] > 0
         assert res["frb"]["height"] > 0
+        ab = res["frb"].get("axes_bounds")
+        assert isinstance(ab, dict)
+        assert 0.0 <= ab["left"] < ab["right"] <= 1.0
+        assert 0.0 <= ab["top"] < ab["bottom"] <= 1.0
     elif mode == "profile_1d":
         assert res["profile_1d"] is not None
         assert len(res["profile_1d"]["x_centers"]) > 0
@@ -302,3 +306,110 @@ def test_real_yt_containers_cut_region_boolean_and_derived_fields(
     )
     assert bad_unit_resp["ok"] is False
     assert bad_unit_resp["error"]["code"] == "UNIT_ERROR"
+
+
+@pytest.mark.skipif(not HAS_YT, reason="yt/unyt not installed")
+def test_ortho_ray_applies_units_and_preserves_export_path_and_executable_derived_fields(
+    synthetic_yt_worker: yw.YtWorkbenchWorker,
+) -> None:
+    # Register a dataset with distinct display label vs canonical export path
+    ds, _, _ = synthetic_yt_worker._datasets["syn-ds-1"]
+    canonical_path = "/data/simulations/run42/DD0010/DD0010"
+    synthetic_yt_worker.register_dataset_instance(
+        "syn-ds-path", ds, "DD0010", export_path=canonical_path
+    )
+
+    # 1. ortho_ray with kpc units (500 kpc == 0.5 Mpc on a 1 Mpc box)
+    resp_kpc = synthetic_yt_worker.handle_request(
+        {
+            "id": "ortho-kpc",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-path",
+                "container": {
+                    "kind": "ortho_ray",
+                    "axis": "x",
+                    "coords": [500.0, 500.0],
+                    "units": "kpc",
+                },
+                "derived_fields": [
+                    {
+                        "ftype": "gas",
+                        "name": "sound_speed_test",
+                        "formula": "sqrt((5 / 3) * k_B * T / (0.6 * m_p))",
+                        "units": "km/s",
+                        "aliases": {"T": ["gas", "temperature"]},
+                        "sampling_type": "local",
+                    },
+                    {
+                        "ftype": "gas",
+                        "name": "unity_scalar_test",
+                        "formula": "1.0",
+                        "units": "dimensionless",
+                        "aliases": {},
+                        "sampling_type": "local",
+                    },
+                ],
+                "plot": {
+                    "mode": "volume_stats",
+                    "field": ["gas", "sound_speed_test"],
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert resp_kpc["ok"] is True, f"ortho_ray kpc failed: {resp_kpc}"
+    res_kpc = resp_kpc["result"]
+
+    # Compare against code_length [0.5, 0.5] — must yield identical cell count & mean
+    resp_code = synthetic_yt_worker.handle_request(
+        {
+            "id": "ortho-code",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-path",
+                "container": {
+                    "kind": "ortho_ray",
+                    "axis": "x",
+                    "coords": [0.5, 0.5],
+                    "units": "code_length",
+                },
+                "derived_fields": [],
+                "plot": {
+                    "mode": "volume_stats",
+                    "field": ["gas", "sound_speed_test"],
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert resp_code["ok"] is True
+    assert res_kpc["volume_stats"]["cell_count"] == resp_code["result"]["volume_stats"]["cell_count"]
+    assert res_kpc["volume_stats"]["field_mean"] == pytest.approx(
+        resp_code["result"]["volume_stats"]["field_mean"], rel=1e-6
+    )
+
+    # 2. Exported script preserves full canonical path and units for ortho_ray
+    script = res_kpc["python_script"]
+    assert f"yt.load({canonical_path!r})" in script
+    assert "ds.ortho_ray('x', ds.arr([500.0, 500.0], 'kpc'))" in script
+
+    # 3. Exported derived field functions execute without NameError or AttributeError
+    import numpy as np
+    import unyt
+
+    mod_ast = ast.parse(script)
+    func_defs = [node for node in mod_ast.body if isinstance(node, ast.FunctionDef)]
+    assert len(func_defs) == 2
+    ns: dict = {"np": np, "unyt": unyt}
+    for fn_node in func_defs:
+        fn_node.decorator_list = []
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<export>", "exec"), ns)
+
+    ad = ds.all_data()
+    cs_out = ns["_sound_speed_test"](("gas", "sound_speed_test"), ad)
+    assert str(cs_out.units) == "km/s"
+    assert float(cs_out.mean().v) > 0.0
+
+    unity_out = ns["_unity_scalar_test"](("gas", "unity_scalar_test"), ad)
+    assert float(unity_out.v) == pytest.approx(1.0)

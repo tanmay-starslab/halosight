@@ -584,11 +584,14 @@ def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
         if axis not in ("x", "y", "z", 0, 1, 2):
             raise WorkerError("INVALID_CONTAINER", f"Invalid ortho_ray axis: {axis!r}")
         coords = node.get("coords", [0.5, 0.5])
+        units = node.get("units", "code_length")
         if not isinstance(coords, (list, tuple)) or len(coords) != 2:
             raise WorkerError("INVALID_CONTAINER", "ortho_ray coords must be a 2-vector")
         cv = [float(x) for x in coords]
         if not all(math.isfinite(x) for x in cv):
             raise WorkerError("INVALID_CONTAINER", "ortho_ray coords must be finite")
+        if units and units != "code_length":
+            return ds.ortho_ray(axis, ds.arr(cv, units))
         return ds.ortho_ray(axis, cv)
 
     if kind == "cut_region":
@@ -811,7 +814,7 @@ def _render_matplotlib_2d(
     log_scale: bool,
     zlim: Optional[Sequence[float]],
     np: Any,
-) -> Tuple[str, float, float]:
+) -> Tuple[str, float, float, Dict[str, float]]:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -867,10 +870,18 @@ def _render_matplotlib_2d(
     for spine in ax.spines.values():
         spine.set_color("#334155")
     fig.tight_layout()
+    fig.canvas.draw()
+    pos = ax.get_position()
+    axes_bounds = {
+        "left": float(pos.x0),
+        "right": float(pos.x1),
+        "top": float(1.0 - pos.y1),
+        "bottom": float(1.0 - pos.y0),
+    }
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
     plt.close(fig)
-    return base64.b64encode(buf.getvalue()).decode("ascii"), vmin, vmax
+    return base64.b64encode(buf.getvalue()).decode("ascii"), vmin, vmax, axes_bounds
 
 
 def _render_matplotlib_1d(
@@ -942,15 +953,33 @@ def _emit_container_python(node: Dict[str, Any], var_name: str = "ad") -> Tuple[
         elif kind == "box":
             le = [float(x) for x in n.get("left_edge", [0.25, 0.25, 0.25])]
             re_ = [float(x) for x in n.get("right_edge", [0.75, 0.75, 0.75])]
-            lines.append(f"{name} = ds.box({le!r}, {re_!r})")
+            units = str(n.get("units", "code_length")).strip()
+            if units and units != "code_length":
+                lines.append(
+                    f"{name} = ds.box(ds.arr({le!r}, {units!r}), ds.arr({re_!r}, {units!r}))"
+                )
+            else:
+                lines.append(f"{name} = ds.box({le!r}, {re_!r})")
         elif kind == "ray":
             sp = [float(x) for x in n.get("start_point", [0.1, 0.5, 0.5])]
             ep = [float(x) for x in n.get("end_point", [0.9, 0.5, 0.5])]
-            lines.append(f"{name} = ds.ray({sp!r}, {ep!r})")
+            units = str(n.get("units", "code_length")).strip()
+            if units and units != "code_length":
+                lines.append(
+                    f"{name} = ds.ray(ds.arr({sp!r}, {units!r}), ds.arr({ep!r}, {units!r}))"
+                )
+            else:
+                lines.append(f"{name} = ds.ray({sp!r}, {ep!r})")
         elif kind == "ortho_ray":
             ax = n.get("axis", "x")
             co = [float(x) for x in n.get("coords", [0.5, 0.5])]
-            lines.append(f"{name} = ds.ortho_ray({ax!r}, {co!r})")
+            units = str(n.get("units", "code_length")).strip()
+            if units and units != "code_length":
+                lines.append(
+                    f"{name} = ds.ortho_ray({ax!r}, ds.arr({co!r}, {units!r}))"
+                )
+            else:
+                lines.append(f"{name} = ds.ortho_ray({ax!r}, {co!r})")
         elif kind == "cut_region":
             src_var = _emit(n.get("source", {"kind": "all_data"}))
             conds = n.get("conditions", [])
@@ -1030,7 +1059,13 @@ def generate_reproducible_script(
             lines.append("    k_B, m_p, m_e = unyt.kb_cgs, unyt.mp_cgs, unyt.me_cgs")
             lines.append("    G, c, M_sun = unyt.G_cgs, unyt.c_cgs, unyt.Msun_cgs")
             lines.append("    Z_sun, pi = unyt.unyt_quantity(0.0127, 'dimensionless'), np.pi")
-            lines.append(f"    return ({formula}).to({units!r})")
+            lines.append("    abs, sqrt, exp, log, log10, log2 = np.abs, np.sqrt, np.exp, np.log, np.log10, np.log2")
+            lines.append("    sin, cos, tan, arcsin, arccos, arctan, arctan2 = np.sin, np.cos, np.tan, np.arcsin, np.arccos, np.arctan, np.arctan2")
+            lines.append("    minimum, maximum, clip, where = np.minimum, np.maximum, np.clip, np.where")
+            lines.append(f"    _res = {formula}")
+            lines.append("    if hasattr(_res, 'to'):")
+            lines.append(f"        return _res.to({units!r})")
+            lines.append(f"    return data.ds.arr(_res, 'dimensionless').to({units!r})")
             lines.append("")
 
     c_lines, c_var = _emit_container_python(container, "data_source")
@@ -1137,19 +1172,19 @@ def generate_reproducible_script(
 class YtWorkbenchWorker:
     def __init__(self, lru_capacity: int = LRU_CAPACITY) -> None:
         self.lru_capacity = lru_capacity
-        self._datasets: "collections.OrderedDict[str, Tuple[Any, str]]" = (
+        self._datasets: "collections.OrderedDict[str, Tuple[Any, str, str]]" = (
             collections.OrderedDict()
         )
         self.max_rss_mb = int(os.environ.get("CGS_YT_MAX_RSS_MB", str(DEFAULT_MAX_RSS_MB)))
 
     def _evict_if_needed(self) -> None:
         while len(self._datasets) >= self.lru_capacity:
-            _, (old_ds, _) = self._datasets.popitem(last=False)
+            _, (old_ds, _, _) = self._datasets.popitem(last=False)
             with contextlib.suppress(Exception):
                 old_ds.close()
             gc.collect()
         if _get_rss_mb() > self.max_rss_mb and len(self._datasets) > 1:
-            _, (old_ds, _) = self._datasets.popitem(last=False)
+            _, (old_ds, _, _) = self._datasets.popitem(last=False)
             with contextlib.suppress(Exception):
                 old_ds.close()
             gc.collect()
@@ -1159,10 +1194,12 @@ class YtWorkbenchWorker:
         raw = f"{canonical}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
 
-    def register_dataset_instance(self, dataset_id: str, ds: Any, label: str) -> None:
+    def register_dataset_instance(
+        self, dataset_id: str, ds: Any, label: str, export_path: Optional[str] = None
+    ) -> None:
         """Register an in-memory yt dataset (useful for tests & uniform grids)."""
         self._evict_if_needed()
-        self._datasets[dataset_id] = (ds, label)
+        self._datasets[dataset_id] = (ds, label, export_path if export_path is not None else label)
         self._datasets.move_to_end(dataset_id)
 
     def _extract_metadata(self, dataset_id: str, ds: Any, label: str) -> Dict[str, Any]:
@@ -1283,17 +1320,18 @@ class YtWorkbenchWorker:
         allowed_roots = params.get("allowed_roots")
         canonical = validate_confined_path(raw_path, allowed_roots)
         ds_id = self._dataset_key(canonical)
-        label = _sanitize_path_label(str(canonical))
+        export_path = str(canonical)
+        label = _sanitize_path_label(export_path)
 
         if ds_id in self._datasets:
             self._datasets.move_to_end(ds_id)
-            ds, cached_label = self._datasets[ds_id]
+            ds, cached_label, _ = self._datasets[ds_id]
             return self._extract_metadata(ds_id, ds, cached_label)
 
         self._evict_if_needed()
         try:
             with contextlib.redirect_stdout(sys.stderr):
-                ds = yt.load(str(canonical))
+                ds = yt.load(export_path)
                 # Touch index/field_list eagerly so metadata is complete
                 _ = ds.field_list
         except Exception as exc:
@@ -1302,13 +1340,13 @@ class YtWorkbenchWorker:
                 f"yt.load('{label}') failed: {exc}",
             ) from exc
 
-        self._datasets[ds_id] = (ds, label)
+        self._datasets[ds_id] = (ds, label, export_path)
         return self._extract_metadata(ds_id, ds, label)
 
     def op_close(self, params: Dict[str, Any]) -> Dict[str, Any]:
         ds_id = str(params.get("dataset_id", "")).strip()
         if ds_id in self._datasets:
-            ds, _ = self._datasets.pop(ds_id)
+            ds, _, _ = self._datasets.pop(ds_id)
             with contextlib.suppress(Exception):
                 ds.close()
             gc.collect()
@@ -1321,9 +1359,10 @@ class YtWorkbenchWorker:
         ds_id = str(params.get("dataset_id", "")).strip()
         ds: Any = None
         label = "dataset"
+        export_path = "dataset"
         if ds_id and ds_id in self._datasets:
             self._datasets.move_to_end(ds_id)
-            ds, label = self._datasets[ds_id]
+            ds, label, export_path = self._datasets[ds_id]
         elif params.get("path"):
             meta = self.op_load(
                 {
@@ -1332,7 +1371,7 @@ class YtWorkbenchWorker:
                 }
             )
             ds_id = meta["dataset_id"]
-            ds, label = self._datasets[ds_id]
+            ds, label, export_path = self._datasets[ds_id]
         else:
             raise WorkerError(
                 "LOAD_FAILED",
@@ -1405,7 +1444,7 @@ class YtWorkbenchWorker:
                 z_units = str(img.units)
                 bounds = [float(b.in_units(w.units).v) for b in frb.bounds]
                 ax_labels = {"x": ("y", "z"), "y": ("z", "x"), "z": ("x", "y"), 0: ("y", "z"), 1: ("z", "x"), 2: ("x", "y")}[axis]
-                png_base64, vmin, vmax = _render_matplotlib_2d(
+                png_base64, vmin, vmax, axes_bounds = _render_matplotlib_2d(
                     img.v,
                     bounds[0],
                     bounds[1],
@@ -1420,10 +1459,11 @@ class YtWorkbenchWorker:
                     zlim,
                     np,
                 )
+                down = _downsample_2d(img.v, np)
                 frb_payload = {
-                    "width": len(_downsample_2d(img.v, np)[0]) if img.v.size else 0,
-                    "height": len(_downsample_2d(img.v, np)),
-                    "values": _downsample_2d(img.v, np),
+                    "width": len(down[0]) if down else 0,
+                    "height": len(down),
+                    "values": down,
                     "xmin": bounds[0],
                     "xmax": bounds[1],
                     "ymin": bounds[2],
@@ -1436,6 +1476,7 @@ class YtWorkbenchWorker:
                     "vmin": vmin,
                     "vmax": vmax,
                     "log_scale": log_scale,
+                    "axes_bounds": axes_bounds,
                 }
 
             elif mode == "projection":
@@ -1453,7 +1494,7 @@ class YtWorkbenchWorker:
                 z_units = str(img.units)
                 bounds = [float(b.in_units(w.units).v) for b in frb.bounds]
                 ax_labels = {"x": ("y", "z"), "y": ("z", "x"), "z": ("x", "y"), 0: ("y", "z"), 1: ("z", "x"), 2: ("x", "y")}[axis]
-                png_base64, vmin, vmax = _render_matplotlib_2d(
+                png_base64, vmin, vmax, axes_bounds = _render_matplotlib_2d(
                     img.v,
                     bounds[0],
                     bounds[1],
@@ -1485,6 +1526,7 @@ class YtWorkbenchWorker:
                     "vmin": vmin,
                     "vmax": vmax,
                     "log_scale": log_scale,
+                    "axes_bounds": axes_bounds,
                 }
 
             elif mode == "profile_1d":
@@ -1571,7 +1613,7 @@ class YtWorkbenchWorker:
                 ymax = float(np.log10(y_edges[-1])) if y_log and y_edges[-1] > 0 else float(y_edges[-1])
                 x_lbl = f"log10({x_field[1]}) [{prof.x.units}]" if x_log else f"{x_field[1]} [{prof.x.units}]"
                 y_lbl = f"log10({y_field[1]}) [{prof.y.units}]" if y_log else f"{y_field[1]} [{prof.y.units}]"
-                png_base64, vmin, vmax = _render_matplotlib_2d(
+                png_base64, vmin, vmax, axes_bounds = _render_matplotlib_2d(
                     mat,
                     xmin,
                     xmax,
@@ -1603,6 +1645,7 @@ class YtWorkbenchWorker:
                     "vmin": vmin,
                     "vmax": vmax,
                     "log_scale": log_scale,
+                    "axes_bounds": axes_bounds,
                 }
 
             elif mode == "particle":
@@ -1622,7 +1665,7 @@ class YtWorkbenchWorker:
                     )
                 hist, xedges, yedges = np.histogram2d(px, py, bins=n_bins)
                 mat = hist.T
-                png_base64, vmin, vmax = _render_matplotlib_2d(
+                png_base64, vmin, vmax, axes_bounds = _render_matplotlib_2d(
                     mat,
                     float(xedges[0]),
                     float(xedges[-1]),
@@ -1654,6 +1697,7 @@ class YtWorkbenchWorker:
                     "vmin": vmin,
                     "vmax": vmax,
                     "log_scale": log_scale,
+                    "axes_bounds": axes_bounds,
                 }
 
             # Compute volume_stats (always for volume_stats mode, and fast summary)
@@ -1723,7 +1767,7 @@ class YtWorkbenchWorker:
 
         yt_ver = _pkg_version("yt")
         python_script, notebook_json = generate_reproducible_script(
-            label, container_ast, derived_fields, plot_spec, yt_ver
+            export_path, container_ast, derived_fields, plot_spec, yt_ver
         )
 
         return {

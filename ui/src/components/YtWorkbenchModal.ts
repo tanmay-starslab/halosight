@@ -240,6 +240,13 @@ export interface YtDatasetMetadata {
   amr_stats: { max_level: number | null; num_grids: number | null };
 }
 
+export interface YtFrbAxesBounds {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 export interface YtFrbPayload {
   width: number;
   height: number;
@@ -256,6 +263,7 @@ export interface YtFrbPayload {
   vmin: number;
   vmax: number;
   log_scale: boolean;
+  axes_bounds?: YtFrbAxesBounds;
 }
 
 export interface YtVolumeStatsPayload {
@@ -332,6 +340,34 @@ export function defaultYtExecuteRequest(): YtExecuteRequest {
   };
 }
 
+export interface YtPlotControlValues {
+  mode: YtPlotMode;
+  ftype: string;
+  fname: string;
+  axis: 'x' | 'y' | 'z';
+  method: 'integrate' | 'mip' | 'sum';
+  colormap: string;
+  resolution: number;
+}
+
+/** Merge plot control inputs into the active plot spec, syncing `z_field` in `phase_2d` mode. */
+export function applyPlotControlsToSpec(
+  prev: YtPlotSpec,
+  controls: YtPlotControlValues,
+): YtPlotSpec {
+  const selectedField: [string, string] = [controls.ftype, controls.fname];
+  return {
+    ...prev,
+    mode: controls.mode,
+    field: selectedField,
+    ...(controls.mode === 'phase_2d' ? { z_field: selectedField } : {}),
+    axis: controls.axis,
+    method: controls.method,
+    colormap: controls.colormap,
+    resolution: controls.resolution,
+  };
+}
+
 /** Sample a 2D FRB array at normalized canvas coordinates (nx, ny in [0, 1]). */
 export function sampleFrbAtNormalized(
   frb: YtFrbPayload,
@@ -341,8 +377,27 @@ export function sampleFrbAtNormalized(
   if (!frb || frb.width <= 0 || frb.height <= 0 || frb.values.length === 0) {
     return null;
   }
-  const cx = Math.max(0, Math.min(1, nx));
-  const cy = Math.max(0, Math.min(1, ny));
+  let cx: number;
+  let cy: number;
+  const ab = frb.axes_bounds;
+  if (
+    ab &&
+    Number.isFinite(ab.left) &&
+    Number.isFinite(ab.right) &&
+    Number.isFinite(ab.top) &&
+    Number.isFinite(ab.bottom) &&
+    ab.right > ab.left &&
+    ab.bottom > ab.top
+  ) {
+    if (nx < ab.left || nx > ab.right || ny < ab.top || ny > ab.bottom) {
+      return null;
+    }
+    cx = (nx - ab.left) / (ab.right - ab.left);
+    cy = (ny - ab.top) / (ab.bottom - ab.top);
+  } else {
+    cx = Math.max(0, Math.min(1, nx));
+    cy = Math.max(0, Math.min(1, ny));
+  }
   const col = Math.min(frb.width - 1, Math.floor(cx * frb.width));
   // Canvas y=0 is top, FRB origin is lower (y=0 bottom)
   const row = Math.min(frb.height - 1, Math.floor((1 - cy) * frb.height));
@@ -1055,7 +1110,10 @@ export class YtWorkbenchModal {
       const nx = (ev.clientX - rect.left) / rect.width;
       const ny = (ev.clientY - rect.top) / rect.height;
       const sample = sampleFrbAtNormalized(frb, nx, ny);
-      if (!sample) return;
+      if (!sample) {
+        hud.textContent = `Hover over plot data region for live (${frb.x_label}, ${frb.y_label}) -> value [${frb.z_units}] readout`;
+        return;
+      }
       const valStr = sample.value !== null ? sample.value.toExponential(3) : 'NaN';
       hud.textContent = `${sample.xLabel}=${safeFixed(sample.x, 3)} ${sample.xUnits} | ${sample.yLabel}=${safeFixed(sample.y, 3)} ${sample.yUnits} | value=${valStr} ${sample.zUnits}`;
     });
@@ -1426,15 +1484,15 @@ export class YtWorkbenchModal {
       Math.min(1024, Number(this.q<HTMLInputElement>('[data-input="plot-res"]')?.value ?? 256) || 256),
     );
 
-    this.requestState.plot = {
-      ...this.requestState.plot,
+    this.requestState.plot = applyPlotControlsToSpec(this.requestState.plot, {
       mode,
-      field: [ftype, fname],
+      ftype,
+      fname,
       axis,
       method,
       colormap,
       resolution,
-    };
+    });
 
     const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
     if (hud) hud.textContent = 'Executing in yt worker...';
