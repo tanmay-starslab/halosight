@@ -12,8 +12,51 @@ use axum::{
     Json,
 };
 use cgs_core::halox_toolkit::{
-    detect_local_halox_bridge, run_halox_toolkit, HaloxToolkitRequest, HaloxToolkitResult,
+    detect_local_halox_bridge, halox_presets, run_halox_toolkit, HaloxToolkitRequest,
+    HaloxToolkitResult,
 };
+
+fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Some(existing) = base_map.get_mut(&k) {
+                    if existing.is_object() && v.is_object() {
+                        merge_json_objects(existing, v);
+                    } else {
+                        *existing = v;
+                    }
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (base_slot, other) => {
+            *base_slot = other;
+        }
+    }
+}
+
+fn resolve_halox_request(raw: serde_json::Value) -> Result<HaloxToolkitRequest, String> {
+    if !raw.is_object() {
+        return Err("halox request body must be a JSON object".to_string());
+    }
+    let base_req = raw
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .and_then(|id| {
+            halox_presets()
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(|p| p.params)
+        })
+        .unwrap_or_default();
+    let mut merged = serde_json::to_value(base_req)
+        .map_err(|e| format!("failed to serialize halox preset base: {e}"))?;
+    merge_json_objects(&mut merged, raw);
+    serde_json::from_value::<HaloxToolkitRequest>(merged)
+        .map_err(|e| format!("invalid halox request payload: {e}"))
+}
 
 /// `GET /api/toolkits/halox/status`
 pub async fn halox_status_handler() -> Response {
@@ -29,7 +72,17 @@ pub async fn halox_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/halox/run`
-pub async fn halox_run_handler(Json(req): Json<HaloxToolkitRequest>) -> Response {
+pub async fn halox_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_halox_request(raw) {
+        Ok(req) => req,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<HaloxToolkitResult, String> {
         run_halox_toolkit(&req)
     })
@@ -111,6 +164,23 @@ mod tests {
             .is_finite());
         assert!(val["run_halox_py"].as_str().unwrap().contains("jax.jacfwd"));
         assert!(val["bibtex"].as_str().unwrap().contains("Tinker2008HMF"));
+
+        // 1b. Preset-only JSON payload expands cluster_survey_z05 redshift & mass definition
+        let preset_only_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/halox/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "cluster_survey_z05" }).to_string(),
+            ))
+            .unwrap();
+        let preset_only_resp = app.clone().oneshot(preset_only_req).await.unwrap();
+        assert_eq!(preset_only_resp.status(), StatusCode::OK);
+        let po_bytes = preset_only_resp.into_body().collect().await.unwrap().to_bytes();
+        let po_val: serde_json::Value = serde_json::from_slice(&po_bytes).unwrap();
+        assert_eq!(po_val["preset_id"], "cluster_survey_z05");
+        assert!((po_val["request"]["redshift"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(po_val["request"]["mdef"], "500c");
 
         // 2. Invalid out-of-bounds and unsafe preset_id return 400 BAD_REQUEST
         for invalid_body in [

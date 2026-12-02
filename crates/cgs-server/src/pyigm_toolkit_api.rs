@@ -12,8 +12,46 @@ use axum::{
     Json,
 };
 use cgs_core::pyigm_toolkit::{
-    detect_local_pyigm_bridge, run_pyigm_toolkit, PyigmToolkitRequest, PyigmToolkitResult,
+    detect_local_pyigm_bridge, pyigm_preset_request, run_pyigm_toolkit, PyigmToolkitRequest,
+    PyigmToolkitResult,
 };
+
+fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Some(existing) = base_map.get_mut(&k) {
+                    if existing.is_object() && v.is_object() {
+                        merge_json_objects(existing, v);
+                    } else {
+                        *existing = v;
+                    }
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+        (base_slot, other) => {
+            *base_slot = other;
+        }
+    }
+}
+
+fn resolve_pyigm_request(raw: serde_json::Value) -> Result<PyigmToolkitRequest, String> {
+    if !raw.is_object() {
+        return Err("pyigm request body must be a JSON object".to_string());
+    }
+    let base_req = raw
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .map(pyigm_preset_request)
+        .unwrap_or_default();
+    let mut merged = serde_json::to_value(base_req)
+        .map_err(|e| format!("failed to serialize pyigm preset base: {e}"))?;
+    merge_json_objects(&mut merged, raw);
+    serde_json::from_value::<PyigmToolkitRequest>(merged)
+        .map_err(|e| format!("invalid pyigm request payload: {e}"))
+}
 
 /// `GET /api/toolkits/pyigm/status`
 pub async fn pyigm_status_handler() -> Response {
@@ -29,7 +67,17 @@ pub async fn pyigm_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/pyigm/run`
-pub async fn pyigm_run_handler(Json(req): Json<PyigmToolkitRequest>) -> Response {
+pub async fn pyigm_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_pyigm_request(raw) {
+        Ok(req) => req,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<PyigmToolkitResult, String> {
         run_pyigm_toolkit(&req)
     })
@@ -100,6 +148,22 @@ mod tests {
         assert!(val["cgm_profile"].as_array().unwrap().len() >= 12);
         assert!(val["run_pyigm_py"].as_str().unwrap().contains("FNModel"));
         assert!(val["bibtex"].as_str().unwrap().contains("Prochaska2017pyigm"));
+
+        // 1b. Preset-only JSON payload expands non-default preset redshift and model
+        let preset_only_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/pyigm/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "worseck14_z45" }).to_string(),
+            ))
+            .unwrap();
+        let preset_only_resp = app.clone().oneshot(preset_only_req).await.unwrap();
+        assert_eq!(preset_only_resp.status(), StatusCode::OK);
+        let po_bytes = preset_only_resp.into_body().collect().await.unwrap().to_bytes();
+        let po_val: serde_json::Value = serde_json::from_slice(&po_bytes).unwrap();
+        assert_eq!(po_val["preset_id"], "worseck14_z45");
+        assert!((po_val["summary"]["redshift"].as_f64().unwrap() - 4.5).abs() < 1e-6);
 
         // 2. Invalid out-of-bounds and unsafe preset_id must return 400 BAD_REQUEST
         for invalid_body in [

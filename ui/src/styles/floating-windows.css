@@ -1,0 +1,529 @@
+/* ============================================================================
+ * Phase A3: Orca-Style Floating, Draggable, Resizable, Tileable & Synchronized
+ * Pop-Out Window Manager
+ *
+ * Follows Tactile Elevated UI tokens with WCAG 2.2 AA contrast in Dark & Light
+ * themes. Zero raw title attributes (data-tooltip only), zero middle-dot
+ * separators, zero emojis.
+ * ============================================================================ */
+
+:root,
+[data-theme='dark'] {
+  --fw-surface: var(--tactile-card-bg, #151822);
+  --fw-surface-elevated: #1b202e;
+  --fw-header-bg: #181d2a;
+  --fw-header-focused-bg: #1e2536;
+  --fw-border: rgba(255, 255, 255, 0.14);
+  --fw-border-focused: rgba(125, 211, 252, 0.62);
+  --fw-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.48),
+    0 2px 8px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  --fw-shadow-focused:
+    0 18px 46px rgba(0, 0, 0, 0.62),
+    0 4px 14px rgba(0, 0, 0, 0.42),
+    0 0 0 1px rgba(125, 211, 252, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  --fw-text: var(--text-primary, #f1f5f9);
+  --fw-text-muted: var(--text-secondary, #9aa5b8);
+  --fw-btn-bg: rgba(255, 255, 255, 0.06);
+  --fw-btn-hover: rgba(255, 255, 255, 0.14);
+  --fw-btn-border: rgba(255, 255, 255, 0.12);
+  --fw-btn-close-hover-bg: #991b1b;
+  --fw-btn-close-hover-fg: #ffffff;
+  --fw-accent-bg: #0f4c81;
+  --fw-accent-hover: #135d9e;
+  --fw-accent-fg: #ffffff;
+  --fw-dock-bg: rgba(21, 24, 34, 0.94);
+  --fw-dock-border: rgba(255, 255, 255, 0.16);
+  --fw-dock-pill-bg: #1f2637;
+  --fw-dock-pill-hover: #283148;
+  --fw-focus-ring: var(--focus-ring, #38bdf8);
+  --fw-sync-dot: #10b981;
+}
+
+[data-theme='light'] {
+  --fw-surface: var(--tactile-card-bg, #ffffff);
+  --fw-surface-elevated: #f8fafc;
+  --fw-header-bg: #f1f5f9;
+  --fw-header-focused-bg: #e7eff8;
+  --fw-border: rgba(15, 23, 42, 0.16);
+  --fw-border-focused: rgba(15, 76, 129, 0.58);
+  --fw-shadow:
+    0 8px 24px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --fw-shadow-focused:
+    0 16px 38px rgba(15, 23, 42, 0.22),
+    0 4px 12px rgba(15, 23, 42, 0.12),
+    0 0 0 1px rgba(15, 76, 129, 0.30),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  --fw-text: var(--text-primary, #0f172a);
+  --fw-text-muted: var(--text-secondary, #475569);
+  --fw-btn-bg: rgba(15, 23, 42, 0.05);
+  --fw-btn-hover: rgba(15, 23, 42, 0.12);
+  --fw-btn-border: rgba(15, 23, 42, 0.14);
+  --fw-btn-close-hover-bg: #b91c1c;
+  --fw-btn-close-hover-fg: #ffffff;
+  --fw-accent-bg: #0f4c81;
+  --fw-accent-hover: #0c3d68;
+  --fw-accent-fg: #ffffff;
+  --fw-dock-bg: rgba(255, 255, 255, 0.95);
+  --fw-dock-border: rgba(15, 23, 42, 0.16);
+  --fw-dock-pill-bg: #f1f5f9;
+  --fw-dock-pill-hover: #e2e8f0;
+  --fw-focus-ring: var(--focus-ring, #0f4c81);
+  --fw-sync-dot: #047857;
+}
+
+.cgs-fw-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1400;
+}
+
+.cgs-fw-window {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+  background: var(--fw-surface);
+  color: var(--fw-text);
+  border: 1px solid var(--fw-border);
+  border-radius: 12px;
+  box-shadow: var(--fw-shadow);
+  overflow: hidden;
+  min-width: 300px;
+  min-height: 200px;
+  transition:
+    box-shadow 160ms var(--tactile-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color 160ms var(--tactile-ease, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.cgs-fw-window.is-focused {
+  border-color: var(--fw-border-focused);
+  box-shadow: var(--fw-shadow-focused);
+}
+
+.cgs-fw-window.is-dragging,
+.cgs-fw-window.is-resizing {
+  user-select: none;
+  transition: none;
+}
+
+.cgs-fw-window.is-minimized {
+  display: none;
+}
+
+.cgs-fw-window.is-maximized {
+  border-radius: 8px;
+}
+
+.cgs-fw-window:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Titlebar */
+.cgs-fw-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 10px 6px 12px;
+  background: var(--fw-header-bg);
+  border-bottom: 1px solid var(--fw-border);
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.cgs-fw-window.is-focused .cgs-fw-titlebar {
+  background: var(--fw-header-focused-bg);
+}
+
+.cgs-fw-window.is-dragging .cgs-fw-titlebar {
+  cursor: grabbing;
+}
+
+.cgs-fw-titlebar:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: -2px;
+}
+
+.cgs-fw-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cgs-fw-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--fw-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cgs-fw-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--fw-border);
+  background: var(--fw-btn-bg);
+  color: var(--fw-text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cgs-fw-sync-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--fw-sync-dot);
+  flex-shrink: 0;
+}
+
+.cgs-fw-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cgs-fw-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--fw-btn-border);
+  background: var(--fw-btn-bg);
+  color: var(--fw-text);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.cgs-fw-ctrl-btn:hover {
+  background: var(--fw-btn-hover);
+  border-color: var(--fw-border-focused);
+}
+
+.cgs-fw-ctrl-btn:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 1px;
+}
+
+.cgs-fw-ctrl-btn.is-close:hover {
+  background: var(--fw-btn-close-hover-bg);
+  border-color: var(--fw-btn-close-hover-bg);
+  color: var(--fw-btn-close-hover-fg);
+}
+
+.cgs-fw-ctrl-btn.is-popout {
+  background: var(--fw-accent-bg);
+  border-color: var(--fw-accent-bg);
+  color: var(--fw-accent-fg);
+}
+
+.cgs-fw-ctrl-btn.is-popout:hover {
+  background: var(--fw-accent-hover);
+  border-color: var(--fw-accent-hover);
+}
+
+/* Body */
+.cgs-fw-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  background: var(--fw-surface);
+  color: var(--fw-text);
+}
+
+.cgs-fw-body.is-flush {
+  padding: 0;
+}
+
+/* 8-Edge & Corner Resize Handles */
+.cgs-fw-resize-handle {
+  position: absolute;
+  z-index: 4;
+  touch-action: none;
+}
+
+.cgs-fw-resize-n {
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.cgs-fw-resize-s {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.cgs-fw-resize-e {
+  top: 10px;
+  bottom: 10px;
+  right: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.cgs-fw-resize-w {
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.cgs-fw-resize-ne {
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.cgs-fw-resize-nw {
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.cgs-fw-resize-se {
+  bottom: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+
+.cgs-fw-resize-sw {
+  bottom: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
+.cgs-fw-window.is-maximized .cgs-fw-resize-handle {
+  display: none;
+}
+
+/* Bottom Floating Dock Pill Bar */
+.cgs-fw-dock {
+  position: fixed;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100vw - 24px);
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: var(--fw-dock-bg);
+  border: 1px solid var(--fw-dock-border);
+  box-shadow: var(--fw-shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: auto;
+  z-index: 1600;
+  overflow-x: auto;
+}
+
+.cgs-fw-dock[hidden] {
+  display: none;
+}
+
+.cgs-fw-dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: 210px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--fw-btn-border);
+  background: var(--fw-dock-pill-bg);
+  color: var(--fw-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.cgs-fw-dock-pill:hover {
+  background: var(--fw-dock-pill-hover);
+  border-color: var(--fw-border-focused);
+}
+
+.cgs-fw-dock-pill:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 2px;
+}
+
+.cgs-fw-dock-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--fw-accent-bg);
+  background: var(--fw-accent-bg);
+  color: var(--fw-accent-fg);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cgs-fw-dock-action:hover {
+  background: var(--fw-accent-hover);
+  border-color: var(--fw-accent-hover);
+}
+
+.cgs-fw-dock-action:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Toolkit Float Window Button in LabsHubModal */
+.labs-hub-toolkit-float {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--fw-border);
+  background: var(--fw-btn-bg);
+  color: var(--fw-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.labs-hub-toolkit-float:hover {
+  background: var(--fw-btn-hover);
+  border-color: var(--fw-border-focused);
+}
+
+.labs-hub-toolkit-float:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 2px;
+}
+
+/* Embedded Floating Toolkit Deck Card */
+.cgs-fw-toolkit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cgs-fw-toolkit-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cgs-fw-toolkit-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--fw-border);
+  background: var(--fw-surface-elevated);
+}
+
+.cgs-fw-toolkit-kv-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fw-text-muted);
+}
+
+.cgs-fw-toolkit-kv-value {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fw-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cgs-fw-toolkit-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--fw-border);
+  background: var(--bg-canvas, #0d1017);
+  color: var(--fw-text);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.48;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.cgs-fw-toolkit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cgs-fw-window,
+  .cgs-fw-ctrl-btn,
+  .cgs-fw-dock-pill,
+  .cgs-fw-dock-action,
+  .labs-hub-toolkit-float {
+    transition: none;
+  }
+}

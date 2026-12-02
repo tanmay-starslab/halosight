@@ -1147,44 +1147,83 @@ fn tinker10_bias(nu: Dual, delta_m: Dual) -> Dual {
 // Concentration-Mass Relations: Diemer & Joyce (2019) & Dutton & Maccio (2014)
 // ---------------------------------------------------------------------------
 
-/// Diemer & Joyce (2019, ApJ 871, 168) concentration-mass relation `c_200c(M, z)`.
-fn concentration_diemer19(nu: f64, n_eff: f64) -> f64 {
-    // DJ19 Table 1 median-fit parameters (kappa = 0.41)
+/// Diemer & Joyce (2019, ApJ 871, 168, Eqs. 16-18 & Table 2) concentration-mass relation `c_200c(M, z)`.
+///
+/// Inverts `G(x) = x / g(x)^((5 + n_eff) / 6)` where `g(x) = ln(1 + x) - x / (1 + x)`
+/// on the physical upper branch `x >= x_min(n_eff)`, and applies the growth-rate correction
+/// `C(alpha_eff) = 1 - c_alpha * (1 - alpha_eff)`.
+fn concentration_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
+    // DJ19 Table 2 median-fit parameters (kappa = 0.41)
     let a0 = 2.45;
     let a1 = 1.82;
     let b0 = 3.20;
     let b1 = 2.30;
     let c_alpha = 0.21;
 
-    let alpha_eff = 1.0_f64;
-    let g_of_x = |x: f64| -> f64 { x.ln_1p() - x / (1.0 + x) };
-    let a_n = a0 * (1.0 + a1 * (n_eff + 3.0));
-    let b_n = b0 * (1.0 + b1 * (n_eff + 3.0));
-    let c_tilde = 1.0 + (a_n / nu.max(0.2)).powf(b_n);
-    let target_g = (alpha_eff * c_alpha / (5.0 * c_tilde)).clamp(1.0e-4, 1.5);
+    let nu_safe = nu.max(0.2);
+    let n_eff_clamped = n_eff.clamp(-2.8, -0.5);
+    let alpha_clamped = alpha_eff.clamp(0.0, 1.5);
+    let exp_p = (5.0 + n_eff_clamped) / 6.0;
 
-    // Solve g(x) = target_g via Newton-Raphson (monotone increasing for x > 0)
-    let mut x = 5.0_f64;
-    for _ in 0..24 {
-        let fx = g_of_x(x) - target_g;
-        let dfx = x / ((1.0 + x) * (1.0 + x));
-        if dfx.abs() < 1.0e-12 {
-            break;
-        }
-        let step = fx / dfx;
-        x = (x - step).clamp(0.5, 60.0);
-        if step.abs() < 1.0e-9 {
-            break;
+    let big_g = |x: f64| -> f64 {
+        let gx = nfw_f(x).max(1.0e-30);
+        x / gx.powf(exp_p)
+    };
+
+    let a_n = a0 * (1.0 + a1 * (n_eff_clamped + 3.0));
+    let b_n = b0 * (1.0 + b1 * (n_eff_clamped + 3.0));
+    let c_alpha_factor = 1.0 - c_alpha * (1.0 - alpha_clamped);
+    let target_g = (a_n / nu_safe) * (1.0 + (nu_safe * nu_safe) / b_n);
+
+    // Locate the minimum of G(x) on a log-spaced grid (for n_eff > -2, G(x) has a single
+    // minimum and is strictly increasing for x > x_min; for n_eff <= -2, G(x) is strictly
+    // increasing on all x > 0).
+    let mut x_min = 0.05_f64;
+    let mut g_min = big_g(x_min);
+    const N_SCAN: usize = 96;
+    for i in 1..=N_SCAN {
+        let x_cand = 10.0_f64.powf(-1.3 + 3.0 * (i as f64) / (N_SCAN as f64));
+        let g_cand = big_g(x_cand);
+        if g_cand < g_min {
+            g_min = g_cand;
+            x_min = x_cand;
         }
     }
-    let c_raw = 0.5 * (x + (a_n / nu.max(0.2)).powf(0.45) * 2.8);
-    c_raw.clamp(2.0, 28.0)
+
+    let x_sol = if target_g <= g_min {
+        x_min
+    } else {
+        let mut x_lo = x_min;
+        let mut x_hi = (x_min * 2.0).max(30.0);
+        while big_g(x_hi) < target_g && x_hi < 1.0e4 {
+            x_hi *= 2.0;
+        }
+        for _ in 0..56 {
+            let mid = 0.5 * (x_lo + x_hi);
+            if big_g(mid) < target_g {
+                x_lo = mid;
+            } else {
+                x_hi = mid;
+            }
+            if (x_hi - x_lo) <= 1.0e-10 * mid.max(1.0) {
+                break;
+            }
+        }
+        0.5 * (x_lo + x_hi)
+    };
+
+    (c_alpha_factor * x_sol).clamp(1.5, 40.0)
 }
 
 /// Dutton & Maccio (2014, MNRAS 441, 3359) concentration-mass relation `c_200c(M, z)`.
+///
+/// The original calibration spans `0 <= z <= 5`; above `z = 5` we cap redshift extrapolation
+/// at `z_eff = 5.0` and clamp the mass slope `b(z) <= 0` so concentration never inverts
+/// unphysically with mass at high redshift.
 fn concentration_dutton14(log10_mass_h: f64, z: f64) -> f64 {
-    let a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z.powf(1.21)).exp();
-    let b_z = -0.101 + 0.026 * z;
+    let z_eff = z.clamp(0.0, 5.0);
+    let a_z = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
+    let b_z = (-0.101 + 0.026 * z_eff).min(0.0);
     let log10_c = a_z + b_z * (log10_mass_h - 12.0);
     10.0_f64.powf(log10_c).clamp(1.5, 35.0)
 }
@@ -1371,13 +1410,14 @@ impl DualEvalPass {
         log10_m_target: f64,
         nu_target: f64,
         dlnsiginv_target: f64,
+        alpha_eff: f64,
     ) -> (f64, f64, f64) {
         let delta_c_target = (self.delta_m.val * self.omega_m_z.val).max(20.0);
         let is_200c = matches!(req.mdef, HaloxMassDef::M200c);
 
         let c_d19 = if is_200c {
             let n_eff = (6.0 * dlnsiginv_target - 3.0).clamp(-2.8, -0.5);
-            concentration_diemer19(nu_target, n_eff)
+            concentration_diemer19(nu_target, n_eff, alpha_eff)
         } else {
             let mut log10_m_200c = log10_m_target;
             let mut c_out = 4.0;
@@ -1388,7 +1428,7 @@ impl DualEvalPass {
                     self.nu_and_dlnsig_scalar(log10_m_200c)
                 };
                 let n_eff = (6.0 * dlnsig_val - 3.0).clamp(-2.8, -0.5);
-                let c200c = concentration_diemer19(nu_val, n_eff);
+                let c200c = concentration_diemer19(nu_val, n_eff, alpha_eff);
                 c_out = convert_nfw_c_delta(c200c, 200.0, delta_c_target);
                 let next_log10_m = log10_m_target + (nfw_f(c200c) / nfw_f(c_out)).log10();
                 if (next_log10_m - log10_m_200c).abs() < 1.0e-5 {
@@ -1553,6 +1593,7 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
             log10_masses[i],
             pass_om.nu[i].val,
             pass_om.dlnsiginv_dlnm[i].val,
+            growth_rate_f,
         );
 
         mass_points.push(HaloxMassPoint {
@@ -1640,6 +1681,7 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         14.0,
         eval_1e14_om.nu.val,
         eval_1e14_om.dlnsiginv_dlnm.val,
+        growth_rate_f,
     );
     let dln_hmf_dsigma8_at_1e14 = if hmf_1e14_s8.val > 1.0e-290 {
         sanitize_finite(hmf_1e14_s8.d / hmf_1e14_s8.val, 0.0)
@@ -2154,6 +2196,49 @@ mod tests {
         assert!(
             (r1.summary.dln_hmf_domega_m_at_1e14 - r2.summary.dln_hmf_domega_m_at_1e14).abs()
                 < 1.0e-10
+        );
+    }
+
+    #[test]
+    fn diemer19_returns_physical_mw_concentration_and_dutton14_does_not_invert_at_high_z() {
+        // At z = 0, Planck18 M_200c = 1e12 M_sun/h should yield c_200c ~ 7.5..10.0 (not clamped ~3.4)
+        let req_z0 = HaloxToolkitRequest {
+            mdef: HaloxMassDef::M200c,
+            redshift: 0.0,
+            log10_m_min: 11.0,
+            log10_m_max: 15.0,
+            n_mass_bins: 17,
+            ..Default::default()
+        };
+        let res_z0 = run_halox_toolkit(&req_z0).expect("z=0 halox run should succeed");
+        let pt_1e12 = res_z0
+            .mass_points
+            .iter()
+            .find(|p| (p.log10_mass - 12.0).abs() < 0.05)
+            .expect("1e12 point must exist");
+        let pt_1e14 = res_z0
+            .mass_points
+            .iter()
+            .find(|p| (p.log10_mass - 14.0).abs() < 0.05)
+            .expect("1e14 point must exist");
+        assert!(
+            pt_1e12.c_diemer19 > 7.0 && pt_1e12.c_diemer19 < 11.0,
+            "expected Diemer19 c_200c(1e12, z=0) in (7, 11), got {}",
+            pt_1e12.c_diemer19
+        );
+        assert!(
+            pt_1e12.c_diemer19 > pt_1e14.c_diemer19 + 1.5,
+            "expected c_diemer19 to decrease substantially from 1e12 ({}) to 1e14 ({})",
+            pt_1e12.c_diemer19,
+            pt_1e14.c_diemer19
+        );
+
+        // At z = 12, Dutton & Maccio (2014) must not invert with mass (c(1e16) <= c(1e10))
+        let c_low = concentration_dutton14(10.0, 12.0);
+        let c_high = concentration_dutton14(16.0, 12.0);
+        assert!(
+            c_high <= c_low + 1.0e-12 && c_high < 5.0,
+            "Dutton14 must not invert at z=12: c(1e10)={c_low}, c(1e16)={c_high}"
         );
     }
 

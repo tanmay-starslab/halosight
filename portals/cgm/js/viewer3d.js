@@ -783,10 +783,12 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
   RM.uniforms.uStarCrisp = {value: 1.0};
   RM.uniforms.uStarBloom = {value: 0.0};
+  RM.uniforms.uGasIsNH = {value: 1};
+  RM.uniforms.uL1Half = {value: 100};
   /* the dust patch must land, or macrocells in the analytic dust disk would be skipped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
   RM.material.fragmentShader = applyEmissionMode(RM.material.fragmentShader)
-    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom; uniform vec3 uDustVec; in vec3 vPos;")
+    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; in vec3 vPos;")
     /* empty-space skipping: the no-dust sentinel (a = 255) switches dustDiskKv to its analytic disk, so macrocells that reach
        that slab (r < 22 kpc, |z| < 0.6 kpc) are never skipped while dust is on */
     .replace(mustHave("bool starEmpty = !starsOn || m.g < 0.5;"),
@@ -799,7 +801,7 @@ async function create(app, opts = {}) {
       `vec3 gradAt(vec3 p, int l) {
   if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= 100.0 / hl(l);
+  s *= uL1Half / hl(l);
   float qxp = qAt(t + vec3(e, 0.0, 0.0), l), qxm = qAt(t - vec3(e, 0.0, 0.0), l);
   float qyp = qAt(t + vec3(0.0, e, 0.0), l), qym = qAt(t - vec3(0.0, e, 0.0), l);
   float qzp = qAt(t + vec3(0.0, 0.0, e), l), qzm = qAt(t - vec3(0.0, 0.0, e), l);
@@ -825,6 +827,16 @@ float starDustAt(vec3 p, int l) {
   float sa = (l == 0 ? texture(uStar0, u).a : l == 1 ? texture(uStar1, u).a : texture(uStar2, u).a);
   if (sa * 255.0 >= 254.5) return -1.0;
   return decDust(sa * 255.0); }
+float starDustVal(vec3 p, int l) {
+  float v = starDustAt(p, l), f = hv(uStarHave, l);
+  if (f < 0.999) {
+    int c = pick(uStarHave, p, l);
+    float vc = c >= 0 ? starDustAt(p, c) : 0.0;
+    if (v < 0.0) return vc < 0.0 ? -1.0 : vc * (1.0 - f);
+    if (vc < 0.0) return v * f;
+    v = mix(vc, v, f);
+  }
+  return v; }
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
   float rDisk = length(p.xy);
@@ -840,16 +852,17 @@ vec3 starAt(vec3 p, int l) {`)
       "if (m > 0.70) c *= (0.70 + 0.30 * (1.0 - exp(-(m - 0.70) / 0.45))) / m;")
     .replace("vec3 sumS = vec3(0.0), C = vec3(0.0);", "vec3 sumS = vec3(0.0), sumS0 = vec3(0.0), transS = vec3(1.0), C = vec3(0.0);")
     .replace("if (ls >= 0) { vec3 sv = starVal(p, ls); if (cs >= 0) sv = mix(starVal(p, cs), sv, ms); sumS += sv * hw; }",
-      `if (ls >= 0) { vec3 sv = starVal(p, ls); if (cs >= 0) sv = mix(starVal(p, cs), sv, mix(0.885, 1.0, ms));
+      `if (ls >= 0) { vec3 sv = starVal(p, ls); if (cs >= 0) sv = mix(starVal(p, cs), sv, ms);
         sumS0 += sv * hw;
         if (uDust > 0.0 && uStarHave != vec3(0.0)) {
-          float sa = starDustAt(p, ls); if (cs >= 0 && sa >= 0.0) { float sc2 = starDustAt(p, cs); if (sc2 >= 0.0) sa = mix(sc2, sa, mix(0.885, 1.0, ms)); }
-          float gv = lg >= 0 && !velMode && uKind == 0 ? gasVal(p, lg) : (lw >= 0 ? wVal(p, lw) : 0.0);
+          float sa = starDustVal(p, ls); if (cs >= 0 && sa >= 0.0) { float sc2 = starDustVal(p, cs); if (sc2 >= 0.0) sa = mix(sc2, sa, ms); }
+          float gv = lg >= 0 && uGasIsNH == 1 ? gasVal(p, lg) : (lw >= 0 ? wVal(p, lw) : 0.0);
           float kV = dustDiskKv(p, sv, gv, sa);
           if (kV > 0.0) {
             vec3 tau = uDust * kV * hw * uDustVec;
             vec3 att = exp(-tau);
-            float cosTh = dot(normalize(p + vec3(0.0, 0.0, 1e-4)), d);
+            float pl = length(p);
+            float cosTh = dot(pl > 1e-5 ? p / pl : vec3(0.0, 0.0, 1.0), d);
             float hg = uDustScat * 0.22 * (1.0 - 0.30) / pow(max(1.0 + 0.30 - 1.10 * cosTh, 0.15), 1.5);
             vec3 src = sv * (1.0 + min(hg, 0.35) * exp(-0.8 * tau) * vec3(0.75, 0.92, 1.18));
             vec3 dustPhi = mix((1.0 - att) / max(tau, vec3(1e-4)), 1.0 - 0.5 * tau, vec3(lessThan(tau, vec3(1e-4))));
@@ -859,7 +872,9 @@ vec3 starAt(vec3 p, int l) {`)
         } else { sumS += sv * hw; } }`)
     .replace("vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);",
       `vec3 star0 = starOn ? uStarMix * lupton(sumS0) : vec3(0.0);
-  vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);
+  vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);`)
+    .replace("if (starOn && uStarFloor > 0.0) { float s0 = max(star.r, max(star.g, star.b)); star *= smoothstep(uStarFloor, 3.0 * uStarFloor, s0); }",
+      `if (starOn && uStarFloor > 0.0) { float s0 = max(star.r, max(star.g, star.b)); star *= smoothstep(uStarFloor, 3.0 * uStarFloor, s0); }
   if (starOn && uStarCrisp != 1.0) {
     float sMax = max(star.r, max(star.g, star.b));
     float crispGain = clamp(uStarCrisp, 0.5, 2.0);
@@ -875,7 +890,7 @@ vec3 starAt(vec3 p, int l) {`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
       "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
-      "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
+      "vec3 g = lightBg ? mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ)) * (starOn ? dustT : 1.0) : mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
   U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
   U.uClipMax = {value: new T.Vector3(1, 1, 1)};
   RM.material.fragmentShader = RM.material.fragmentShader
@@ -883,11 +898,11 @@ vec3 starAt(vec3 p, int l) {`)
     .replace("vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;",
       `vec2 tb = slab(o, d, uHalf.x);
   vec3 cDir = mix(d, vec3(1e-12), lessThan(abs(d), vec3(1e-12)));
-  vec3 cInv = 1.0 / cDir, cA = (uClipMin * uHalf.x - o) * cInv, cB = (uClipMax * uHalf.x - o) * cInv;
+  vec3 cInv = 1.0 / cDir, cA = (uClipMin * uBoxHalf - o) * cInv, cB = (uClipMax * uBoxHalf - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
   float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`);
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
-  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
+  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
   const volMesh = new T.Mesh(new T.BoxGeometry(2 * half("L0"), 2 * half("L0"), 2 * half("L0")), RM.material);
   volMesh.matrixAutoUpdate = false; volMesh.matrix.makeBasis(Xv, Yv, Lv); volMesh.updateMatrixWorld(true); volMesh.renderOrder = 0; volMesh.frustumCulled = false;
@@ -898,6 +913,8 @@ vec3 starAt(vec3 p, int l) {`)
   const accType = renderer.extensions.has("EXT_color_buffer_float") || renderer.extensions.has("EXT_color_buffer_half_float") ? T.HalfFloatType : T.UnsignedByteType;
   const accRT = new T.WebGLRenderTarget(1, 1, {type: accType, format: T.RGBAFormat, depthBuffer: false, stencilBuffer: false,
     minFilter: T.NearestFilter, magFilter: T.NearestFilter, generateMipmaps: false});
+  const moveRT = new T.WebGLRenderTarget(1, 1, {type: accType, format: T.RGBAFormat, depthBuffer: false, stencilBuffer: false,
+    minFilter: T.LinearFilter, magFilter: T.LinearFilter, generateMipmaps: false});
   const blitScene = new T.Scene(), blitCam = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const blitMat = new T.ShaderMaterial({uniforms: {uTex: {value: accRT.texture}}, depthTest: false, depthWrite: false,
     vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
@@ -1169,7 +1186,10 @@ vec3 starAt(vec3 p, int l) {`)
     if (kind === "gas" && isTemetKey(kk)) { const f = fld(kk), deps = [...(f?.deps || []), ...(f?.optDeps || []).filter(d => manifest?.gas?.fields?.[d]?.cubes?.[L])];
       return deps.reduce((a, d) => a + sum(manifest?.gas?.fields?.[d]?.cubes?.[L]), 0); }
     return sum(kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]); };
-  function rtBytes() { const v = new T.Vector2(); renderer.getDrawingBufferSize(v); return v.x * v.y * ((accType === T.HalfFloatType ? 8 : 4) + (AA ? 4 : 1) * 8); }
+  function rtBytes() { const v = new T.Vector2(); renderer.getDrawingBufferSize(v);
+    const rtBpp = accType === T.HalfFloatType ? 8 : 4;
+    const movePx = isSoftGL ? 0 : Math.max(moveRT.width * moveRT.height, Math.round(v.x * 0.85) * Math.round(v.y * 0.85));
+    return v.x * v.y * (rtBpp + (AA ? 4 : 1) * 8) + movePx * rtBpp; }
   function half2(a, n) { const m = n >> 1, o = new Uint8Array(m * m * m); let j = 0;
     for (let z = 0; z < m; z++) for (let y = 0; y < m; y++) { const b = (2 * z * n + 2 * y) * n; for (let x = 0; x < m; x++) o[j++] = a[b + 2 * x]; }
     return o; }
@@ -1220,15 +1240,18 @@ vec3 starAt(vec3 p, int l) {`)
       if (kind === "gas" && isTemetKey(k)) return temetTex(key, k, L, prio);
       const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0}; PROG.set(key, pr);
       const r = await loader.load(kind, k || null, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
+      if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
       const sk = kind === "stars" ? "stars" : k, np = smoothPasses(sk) ? smoothPasses(sk)[+L[1]] || 0 : 0;
       if (np) { const rg = kind === "stars" ? c : fld(k), q0 = r.data;
         let starAlpha = null;
         if (kind === "stars") { starAlpha = new Uint8Array(q0.length >> 2); for (let i = 0, j = 3; j < q0.length; i++, j += 4) starAlpha[i] = q0[j]; }
         try {
           r.data = await smoothAsync(q0, r.n, rg.vmin, rg.vmax, np, kind === "stars" ? 4 : 1);
+          if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
           if (starAlpha) { for (let i = 0, j = 3; j < r.data.length; i++, j += 4) if (starAlpha[i] > 0 && starAlpha[i] < 255) r.data[j] = starAlpha[i]; }
           r.smoothed = np;
-        } catch (err) { if (err?.q?.byteLength) r.data = err.q; else if (q0.byteLength) r.data = q0; else throw err; } }
+        } catch (err) { if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true}); if (err?.q?.byteLength) r.data = err.q; else if (q0.byteLength) r.data = q0; else throw err; } }
+      if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
       const tex = makeTex(r);
       uploadTex3D(tex, r.data, r.n, kind === "stars");       // upload in z-slabs, then drop the byte array
       const it = {tex, bytes: r.data.length, used: performance.now(), format: r.format, ms: r.ms, fetchMs: r.fetchMs, decodeMs: r.decodeMs, base: r.base};
@@ -1248,6 +1271,7 @@ vec3 starAt(vec3 p, int l) {`)
     let rs;
     try { rs = await Promise.all(VEL_COMP_KEYS.map(c => loader.load("gas", c, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}))); }
     finally { PROG.delete(key); progressSoon(); }
+    if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
     /* the user left the velocity views while this level downloaded: do not upload it (freeVel already ran). A velocity
        view still shown while another field loads keeps it (the user may come back) */
     if (!cmpPreloadingVel && !isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
@@ -1284,6 +1308,7 @@ vec3 starAt(vec3 p, int l) {`)
     let rs;
     try { rs = await Promise.all(deps.map(d => loader.load("gas", d, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}))); }
     finally { PROG.delete(key); progressSoon(); }
+    if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
     const rawCubes = {}, ranges = {};
     deps.forEach((d, i) => { rawCubes[d] = rs[i].data; if (F[d]) ranges[d] = [F[d].vmin, F[d].vmax]; });
     if (VELI) ranges.velV = VELI.V;
@@ -1308,6 +1333,7 @@ vec3 starAt(vec3 p, int l) {`)
         ...deps.map(d => loader.load("gas", d, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}))
       ]);
     } finally { PROG.delete(key); progressSoon(); }
+    if (disposed) throw Object.assign(new Error("viewer disposed"), {cancelled: true});
     const rawCubes = {}, ranges = {};
     deps.forEach((d, i) => { rawCubes[d] = rs[i].data; if (F[d]) ranges[d] = [F[d].vmin, F[d].vmax]; });
     const syn = computeCloudyEmissivityCube(lineId, rawCubes, ranges, lutBytes);
@@ -1372,8 +1398,8 @@ vec3 starAt(vec3 p, int l) {`)
     if (!manifest || (!species && mode !== "emission")) return 0;
     const hv = hVis(), emis = mode === "emission", vel = !emis && isVel(species);
     const hasG = L => emis ? TEX.has(keyOf("cloudy", emisLine, L)) : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
-    const th1 = 0.88 * half("L2");
-    const th2 = 0.88 * half("L3");
+    const th1 = (curWinIdx >= 1 ? 0.96 : 0.84) * half("L2");
+    const th2 = (curWinIdx >= 2 ? 0.96 : 0.84) * half("L3");
     if (GAS_L.includes("L4") && hv <= th2 && hasG("L4") && hasG("L3")) return 2;
     if (GAS_L.includes("L3") && hv <= th1 && hasG("L3")) return 1;
     return 0;
@@ -1384,13 +1410,14 @@ vec3 starAt(vec3 p, int l) {`)
     return SLOT.gas.some(s => U[s].value === t) || SLOT.w.some(s => U[s].value === t); };
   /* bind every resident level of the current field (and weights, stars) in the active 3-level sliding window; new bindings
      fade in over 300 ms, except the weights of a Weight switch (wInstant) or a sliding-window shift (winChanged) */
-  function bindAll(wInstant = false) {
-    if (!manifest) return;
+  function bindAll(wInstant = false, skipRender = false) {
+    if (disposed || !manifest) return;
     const winIdx = calcWinIdx(), winChanged = winIdx !== curWinIdx; curWinIdx = winIdx;
     const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
     const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
     U.uMask0.value = winIdx === 0 ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }
@@ -1411,7 +1438,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (vel) U.uVelV.value = VELI.V;
     if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
     sWin.forEach((S, i) => { const c = manifest.stars?.cubes?.[S]; if (c) U["uStarRange" + i].value.set(c.vmin, c.vmax); });
-    applyTfMode(); syncTfCard(true); lodStatus(); aria(); render();
+    applyTfMode(); syncTfCard(true); lodStatus(); aria(); if (!skipRender) render();
   }
   function stepFades(now) {
     let active = false;
@@ -1461,6 +1488,7 @@ vec3 starAt(vec3 p, int l) {`)
   function waitKey(key) { if (TEX.has(key)) return Promise.resolve(); if (failed.has(key)) return Promise.reject(failed.get(key));
     return new Promise((res, rej) => { if (!waiters.has(key)) waiters.set(key, []); waiters.get(key).push([res, rej]); }); }
   function pump() {
+    if (disposed) return;
     for (const key of plan) {
       if (TEX.has(key) || PEND.has(key) || failed.has(key)) continue;
       const first = planFirst.has(key); if (!first && active >= LOAD_PAR) break;
@@ -1469,8 +1497,8 @@ vec3 starAt(vec3 p, int l) {`)
         x => { if (x instanceof HostError) hostErr = x; failed.set(key, x); settle(key, x);
           /* a background level that stalled or failed is retried twice (3 s, 6 s later) while the view still wants it */
           const n = (tries.get(key) || 0) + 1; tries.set(key, n);
-          if (!first && n <= 2) setTimeout(() => { if (failed.get(key) === x) { failed.delete(key); pump(); } }, 3000 * n); })
-        .finally(() => { active--; bindAll(); pump(); });
+          if (!first && n <= 2 && !disposed) setTimeout(() => { if (!disposed && failed.get(key) === x) { failed.delete(key); pump(); } }, 3000 * n); })
+        .finally(() => { active--; if (!disposed) { bindAll(); pump(); } });
     }
   }
   async function ensure() {
@@ -1867,7 +1895,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (canvas.getAttribute("aria-label") !== al) canvas.setAttribute("aria-label", al); }
 
   /* ---- render on demand: moving frames (adaptive 60->30->24 fps ladder) then progressive exact refine frames ---- */
-  let rq = false, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
+  let rq = false, rqId = 0, moving = false, quietT = null, calResizeT = 0, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
     movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
@@ -1877,13 +1905,13 @@ vec3 starAt(vec3 p, int l) {`)
     if (lastMoveRaf > 0) { const dt = now - lastMoveRaf; if (dt > 2 && dt < 250) syncMovingRung(movGov.push(dt)); }
     lastMoveRaf = now;
   }
-  function render() { accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
-    requestAnimationFrame(now => { rq = false; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
+  function render() { if (disposed) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
+    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
   /* tune2: progressive refine frames while the view is still (each blends 1/(k+1) into the accumulation target) */
-  function refineLater() { if (accT) return; accT = requestAnimationFrame(() => { accT = 0;
-    if (moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
-  function setPR(pr) { if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth || 600, stage.clientHeight || 400, false); }
-  function motion() { if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
+  function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
+    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
+  function setPR(pr) { if (disposed || stage.clientWidth < 2 || stage.clientHeight < 2) return; if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth, stage.clientHeight, false); }
+  function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
@@ -1896,9 +1924,10 @@ vec3 starAt(vec3 p, int l) {`)
     bloomStrength: 0.0, bloomThreshold: 0.72, vignette: 0.0, backdrop: "deep-space",
   };
   function draw(exact = true, acc = false) {
+    if (disposed) return;
     const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
-    if (manifest && species && calcWinIdx() !== curWinIdx) bindAll();
-    const th = docked === "thumb"; setPR(th ? PR : exact ? exactPR : Math.min(movingPR, exactPR));
+    if (manifest && (species || mode === "emission") && calcWinIdx() !== curWinIdx) bindAll(false, true);
+    const th = docked === "thumb"; setPR(th ? PR : exactPR);
     if (!acc) accK = 0;
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
@@ -1906,6 +1935,7 @@ vec3 starAt(vec3 p, int l) {`)
     const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
     const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
     if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
     if (U.uStarBloom) U.uStarBloom.value = layer.starBloom;
@@ -1920,7 +1950,10 @@ vec3 starAt(vec3 p, int l) {`)
     if (guides.visible) guideFit();
     selUniforms();
     renderer.getDrawingBufferSize(accSize);
-    U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(accSize.y, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(accSize.y, 1);
+    const useMoveRT = !exact && !th && !isSoftGL && exactPR > 0 && movingPR < exactPR - 1e-4 && accSize.x > 1 && accSize.y > 1;
+    const moveScale = useMoveRT ? Math.max(0.25, Math.min(1.0, movingPR / exactPR)) : 1.0;
+    const volH = useMoveRT ? Math.max(1, Math.round(accSize.y * moveScale)) : accSize.y;
+    U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(volH, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(volH, 1);
     U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, Math.max(0.25, effectiveStarLodC()));
     const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0);
     U.uNear.value.set(0.35 * nearD, nearD);
@@ -1929,7 +1962,16 @@ vec3 starAt(vec3 p, int l) {`)
       const k = accK, [sx, sy] = SUB[k % ACC_N]; U.uSub.value.set(2 * sx / accSize.x, 2 * sy / accSize.y); U.uAccW.value = 1 / (k + 1);
       renderer.setRenderTarget(accRT); if (k === 0) renderer.clear(true, false, false);
       renderer.autoClear = false; renderer.render(volScene, camera); renderer.setRenderTarget(null);
+      blitMat.uniforms.uTex.value = accRT.texture;
       renderer.autoClear = true; renderer.render(blitScene, blitCam); accK = k + 1;
+    } else if (useMoveRT) {
+      const mw = Math.max(1, Math.round(accSize.x * moveScale)), mh = volH;
+      if (moveRT.width !== mw || moveRT.height !== mh) moveRT.setSize(mw, mh);
+      U.uSub.value.set(0, 0); U.uAccW.value = 1;
+      renderer.setRenderTarget(moveRT); renderer.autoClear = true; renderer.render(volScene, camera); renderer.setRenderTarget(null);
+      blitMat.uniforms.uTex.value = moveRT.texture;
+      renderer.autoClear = true; renderer.render(blitScene, blitCam);
+      blitMat.uniforms.uTex.value = accRT.texture;
     } else { U.uSub.value.set(0, 0); U.uAccW.value = 1; renderer.autoClear = true; renderer.render(volScene, camera); }
     if (trimGrad) { U.uTF2D.value = keepTF2D; U.uShade.value = keepShade; }
     renderer.autoClear = false; renderer.render(scene, camera); renderer.autoClear = true; if (exact || !scaleW) scale();
@@ -1960,12 +2002,13 @@ vec3 starAt(vec3 p, int l) {`)
     if (scaleHidden !== !scaleOn) sc.hidden = scaleHidden = !scaleOn;
     const w = (best * pxPerKpc).toFixed(1) + "px"; if (w !== scaleW) sc.querySelector("i").style.width = scaleW = w;
     if (best !== scaleL) { scaleL = best; sc.querySelector("span").textContent = best < 1 ? `${Math.round(best * 1000)} pc` : `${best} kpc`; } }
-  function resize() { const p = calcPR(); scaleH = stage.clientHeight || 400;
+  function resize() { if (disposed || stage.clientWidth < 2 || stage.clientHeight < 2) return;
+    const p = calcPR(); scaleH = stage.clientHeight;
     if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; syncMovingRung(); calibrated = ""; }
-    const w = stage.clientWidth || 600, h = scaleH, aspect = w / Math.max(h, 1); curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false);
+    const w = stage.clientWidth, h = scaleH, aspect = w / Math.max(h, 1); curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false);
     perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
     const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
-    if (calibrated && species && docked === "full") setTimeout(calibrate, 0);
+    if (calibrated && species && docked === "full") { clearTimeout(calResizeT); calResizeT = setTimeout(calibrate, 250); }
     render(); }
   let dprMq = null; const onDpr = () => { watchDpr(); resize(); };
   function watchDpr() { try { dprMq?.removeEventListener("change", onDpr); dprMq = matchMedia(`(resolution: ${devicePixelRatio || 1}dppx)`); dprMq.addEventListener("change", onDpr); } catch { dprMq = null; } }
@@ -1973,8 +2016,8 @@ vec3 starAt(vec3 p, int l) {`)
   const ro = new ResizeObserver(resize); ro.observe(stage);
   controls.addEventListener("change", motion);
   let lastH = 0, endT = 0;
-  controls.addEventListener("end", () => { const h = hVis(); if (Math.abs(h - lastH) / Math.max(h, 0.05) > 0.02) { lastH = h;
-    if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
+  controls.addEventListener("end", () => { if (disposed) return; const h = hVis(); if (Math.abs(h - lastH) / Math.max(h, 0.05) > 0.02) { lastH = h;
+    if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (!disposed && manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
 
   /* moving-frame path (design §5.5): exact samples while moving if they reach 30 fps, else the hardware path */
   let calPoll = 0;
@@ -1997,11 +2040,11 @@ vec3 starAt(vec3 p, int l) {`)
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
   function calibrate() {
-    if (docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
-    const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : ""); if (!species || sig === calibrated) return; calibrated = sig;
+    if (disposed || docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
+    const bufPx = (stage.clientWidth || 600) * (stage.clientHeight || 400) * PR * PR, pr0 = exactPR;
+    const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : "") + `|px${Math.round(bufPx / 2e5)}`; if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
-    const bufPx = (stage.clientWidth || 600) * (stage.clientHeight || 400) * PR * PR, pr0 = exactPR;
     const p0 = camera.position.clone();
     if (tq && gl.createQuery) {
       benching = true; movingPR = PR * 0.5; movingSpv = 0.5; movingShade = 1;
@@ -3301,6 +3344,7 @@ vec3 starAt(vec3 p, int l) {`)
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
     dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
+      if (rqId) cancelAnimationFrame(rqId); rqId = 0; rq = false; clearTimeout(endT); endT = 0; clearTimeout(calResizeT); calResizeT = 0;
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
@@ -3333,7 +3377,7 @@ vec3 starAt(vec3 p, int l) {`)
       for (const o of TEX.values()) disposeObj(o.tex);
       TEX.clear();
       disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex);
-      disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(blitMat); controls.dispose();
+      disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(moveRT); disposeObj(blitMat); controls.dispose();
       renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
   setStars({}); setGuides({ring: false, scale: true}); markMode(mode);

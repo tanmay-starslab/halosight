@@ -1094,15 +1094,25 @@ def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
     assert "rascas" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "smart" in mcp.CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    for tk in (
+        "galapy",
+        "galax",
+        "halox",
+        "pyigm",
+        "pianistpy",
+        "linetools",
+        "thor",
+        "voigtfit",
+        "msaexp",
+        "rbcodes",
+    ):
+        tool_key = f"halosight_{tk}_run"
+        assert tool_key in mcp.BRIDGE_TOOL_SPECS, f"missing MCP tool spec {tool_key}"
+        assert mcp.BRIDGE_TOOL_SPECS[tool_key]["read_only"] is True
+        assert mcp.BRIDGE_TOOL_SPECS[tool_key]["requires_confirmation"] is False
     assert "halosight_agama_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_galapy_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_galax_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_pyigm_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_pianistpy_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_linetools_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_rascas_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_smart_run" in mcp.BRIDGE_TOOL_SPECS
-    assert "halosight_thor_run" in mcp.BRIDGE_TOOL_SPECS
     assert "halosight_grizli_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
@@ -1120,6 +1130,9 @@ def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
         ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
         ("GET", f"{base}/api/toolkits/pianistpy/status"): (200, {"engine": "pianistpy"}),
         ("POST", f"{base}/api/toolkits/pianistpy/run"): (200, {"profile": "nfw", "virial": {"virial_ratio_2t_over_w": 1.0}}),
+        ("POST", f"{base}/api/toolkits/voigtfit/run"): (200, {"preset_id": "dla_z25"}),
+        ("POST", f"{base}/api/toolkits/msaexp/run"): (200, {"preset_id": "ceers_z2_balmer"}),
+        ("POST", f"{base}/api/toolkits/rbcodes/run"): (200, {"preset_id": "cos_civ_1548"}),
         ("GET", f"{base}/api/toolkits/agama/status"): (200, {"engine": "agama"}),
         ("POST", f"{base}/api/toolkits/agama/run"): (200, {"df_kind": "quasi_isothermal", "summary": {"v_circ_solar_kms": 230.0}}),
     }
@@ -1163,10 +1176,27 @@ def test_mcp_46_toolkit_enum_and_status_subpath_routing() -> None:
     assert run_resp["result"]["structuredContent"]["profile"] == "nfw"
     assert mock.calls[-1][1].endswith("/api/toolkits/pianistpy/run")
 
+    for tool_name, expected_path, preset_id in [
+        ("halosight_voigtfit_run", "/api/toolkits/voigtfit/run", "dla_z25"),
+        ("halosight_msaexp_run", "/api/toolkits/msaexp/run", "ceers_z2_balmer"),
+        ("halosight_rbcodes_run", "/api/toolkits/rbcodes/run", "cos_civ_1548"),
+    ]:
+        tk_resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {"preset_id": preset_id}},
+            }
+        )
+        assert tk_resp is not None and tk_resp["result"]["isError"] is False
+        assert tk_resp["result"]["structuredContent"]["preset_id"] == preset_id
+        assert mock.calls[-1][1].endswith(expected_path)
+
     agama_resp = server.handle_message(
         {
             "jsonrpc": "2.0",
-            "id": 102,
+            "id": 103,
             "method": "tools/call",
             "params": {
                 "name": "halosight_agama_run",
@@ -1433,3 +1463,107 @@ def test_mcp_nan_json_rejection_and_http_hardening() -> None:
         )
     assert status_idem == 200 and body_idem == {"ok": True}
     assert fake_opener_idem.open.call_count == 2
+
+
+def test_wave72c_mcp_parity_validation_and_schemas() -> None:
+    base = "http://127.0.0.1:8790"
+    routes = {
+        ("POST", f"{base}/api/toolkits/msaexp/run"): (200, {"ok": True, "toolkit": "msaexp"}),
+        ("POST", f"{base}/api/toolkits/voigtfit/run"): (200, {"ok": True, "toolkit": "voigtfit"}),
+        ("POST", f"{base}/api/toolkits/rbcodes/run"): (200, {"ok": True, "toolkit": "rbcodes"}),
+        ("POST", f"{base}/api/obs-archive/fetch"): (200, {"ok": True}),
+    }
+    mock_http = MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock_http)
+
+    # 1. Non-object JSON-RPC params rejected with -32602
+    for bad_params in ([1, 2], "not-an-object", 42, True):
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 901, "method": "ping", "params": bad_params}
+        )
+        assert resp is not None
+        assert resp["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # 2. CANONICAL_TOOLKIT_SLUGS is sorted, count in descriptions matches, unknown slug rejected
+    assert list(mcp.CANONICAL_TOOLKIT_SLUGS) == sorted(mcp.CANONICAL_TOOLKIT_SLUGS)
+    expected_count_str = f"one of the {len(mcp.CANONICAL_TOOLKIT_SLUGS)} mounted toolkits"
+    for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
+        desc = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["description"]
+        assert expected_count_str in desc
+    with pytest.raises(ValueError, match="Unknown toolkit_id"):
+        mcp.validate_toolkit_id("nonexistent_toolkit_slug")
+    bad_slug_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 902,
+            "method": "tools/call",
+            "params": {"name": "halosight_toolkit_status", "arguments": {"toolkit_id": "nonexistent_slug"}},
+        }
+    )
+    assert bad_slug_resp is not None
+    assert bad_slug_resp["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # 3. Complete bridge schemas (halox, maps_fits, maps_panel_grid, obs_archive_fetch)
+    halox_props = mcp.BRIDGE_TOOL_SPECS["halosight_halox_run"]["input_schema"]["properties"]
+    for key in ("mdef", "hmf_model", "conc_model", "n_mass_bins"):
+        assert key in halox_props and halox_props[key].get("description")
+    fits_props = mcp.BRIDGE_TOOL_SPECS["halosight_maps_fits"]["input_schema"]["properties"]
+    assert "width_rvir" in fits_props and "scale" in fits_props
+    panel_obj_props = mcp.BRIDGE_TOOL_SPECS["halosight_maps_panel_grid"]["input_schema"]["properties"]["panels"]["items"]["oneOf"][1]["properties"]
+    for key in ("field", "weight", "method"):
+        assert panel_obj_props[key].get("description")
+    obs_schema = mcp.BRIDGE_TOOL_SPECS["halosight_obs_archive_fetch"]["input_schema"]
+    assert {"required": ["target_id"]} in obs_schema.get("anyOf", [])
+    assert {"required": ["url"]} in obs_schema.get("anyOf", [])
+    missing_obs = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 903,
+            "method": "tools/call",
+            "params": {"name": "halosight_obs_archive_fetch", "arguments": {"confirmed": True}},
+        }
+    )
+    assert missing_obs is not None
+    assert missing_obs["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # 4. Uniform policy metadata for pure-compute toolkit bridge tools + new msaexp/voigtfit/rbcodes tools
+    for tool_name in (
+        "halosight_dsps_run",
+        "halosight_galapy_run",
+        "halosight_galax_run",
+        "halosight_halox_run",
+        "halosight_pyigm_run",
+        "halosight_linetools_run",
+        "halosight_rascas_run",
+        "halosight_thor_run",
+        "halosight_pianistpy_run",
+        "halosight_msaexp_run",
+        "halosight_voigtfit_run",
+        "halosight_rbcodes_run",
+    ):
+        spec = mcp.BRIDGE_TOOL_SPECS[tool_name]
+        assert spec["read_only"] is True
+        assert spec["requires_confirmation"] is False
+
+    rbcodes_inst = mcp.BRIDGE_TOOL_SPECS["halosight_rbcodes_run"]["input_schema"]["properties"]["instrument"]
+    assert rbcodes_inst["enum"] == ["cos", "hires", "uves", "muse", "jwst"]
+
+    for tool_name, expected_path in (
+        ("halosight_msaexp_run", "/api/toolkits/msaexp/run"),
+        ("halosight_voigtfit_run", "/api/toolkits/voigtfit/run"),
+        ("halosight_rbcodes_run", "/api/toolkits/rbcodes/run"),
+    ):
+        ok = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 904,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {}},
+            }
+        )
+        assert ok is not None and ok["result"]["isError"] is False
+        assert mock_http.calls[-1][1].endswith(expected_path)
+
+    # 5. Invalid policy raises ValueError instead of silent fallback
+    with pytest.raises(ValueError, match="Invalid policy"):
+        mcp.CgsMcpServer(base_url=base, policy="ask_always", http_request=mock_http)
