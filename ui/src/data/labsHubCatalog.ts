@@ -43,6 +43,7 @@ export type LabHubActionKey =
   | 'onOpenHaloxToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenGalapyToolkit'
+  | 'onOpenGalaxToolkit'
   | 'onOpenMsaexpToolkit'
   | 'onOpenPyigmToolkit'
   | 'onOpenPianistpyToolkit'
@@ -354,6 +355,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['galapy', 'panchromatic', 'sed', 'charlot', 'fall', 'dust', 'mbb', 'pah', 'synchrotron', 'free-free', 'radio', 'dsfg', 'photometry'],
+  },
+  {
+    id: 'galax',
+    actionKey: 'onOpenGalaxToolkit',
+    title: 'galax Differentiable Dynamics Studio',
+    description: 'Symplectic Yoshida4/Leapfrog Milky Way orbits, Chen+25/Fardal+15 streams, and forward-mode gradients.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['galax', 'jax', 'autodiff', 'jacfwd', 'yoshida4', 'leapfrog', 'symplectic', 'chen25', 'fardal15', 'tidal stream', 'nfw', 'gradient'],
   },
   {
     id: 'halox',

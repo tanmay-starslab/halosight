@@ -92,6 +92,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
+    "galax",
     "galfit",
     "galapy",
     "galpy-gala",
@@ -1285,6 +1286,20 @@ class CgsClient:
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("galapy", body)
+
+    def galax_status(self) -> dict[str, Any]:
+        """Query Dual-Engine galax (GalacticDynamics/galax) status (`GET /api/toolkits/galax/status`)."""
+        return self.toolkit_status("galax")
+
+    def galax_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine galax symplectic orbit, tidal stream spray, and autodiff gradient analysis."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("galax", body)
 
     def halox_status(self) -> dict[str, Any]:
         """Query Dual-Engine halox native autodiff and optional Python/JAX bridge status."""

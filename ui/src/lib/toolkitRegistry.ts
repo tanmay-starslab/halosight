@@ -695,6 +695,43 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'galax',
+    name: 'galax',
+    domain: 'dynamics',
+    domainLabel: 'Differentiable Galactic Dynamics',
+    summary:
+      'Composite Milky Way potentials, symplectic Leapfrog/Yoshida4 orbits, Chen+25/Fardal+15 tidal streams, and forward-mode autodiff gradients.',
+    citation: 'Starkman et al. (2024), GalacticDynamics/galax; Chen et al. (2025), ApJS, 276, 32',
+    bibtex: `@software{Starkman2024galax,
+  author    = {Starkman, Nathaniel and Nibauer, Jacob and Price-Whelan, Adrian M. and Brooks, Lucy},
+  title     = {galax: Galactic Dynamics in JAX},
+  year      = {2024},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.10887574}
+}`,
+    nativeEngineLabel: 'Instant Rust Symplectic Dual-Number Engine',
+    externalCodeName: 'galax + JAX',
+    installCmd: 'pip install galax jax diffrax unxt',
+    canonicalDeckFilename: 'run_galax.py',
+    supportsPopout: true,
+    deepLinkLabId: 'galax',
+    keywords: [
+      'galax',
+      'jax',
+      'autodiff',
+      'jacfwd',
+      'yoshida4',
+      'leapfrog',
+      'symplectic',
+      'chen25',
+      'fardal15',
+      'tidal stream',
+      'milky way',
+      'nfw',
+      'gradient',
+    ],
+  },
+  {
     id: 'colossus',
     name: 'COLOSSUS',
     domain: 'cosmology',
@@ -1541,6 +1578,15 @@ export function generateCanonicalDeckPreview(
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `gxy = GXY(age=4.5e8, redshift=${z.toFixed(4)}, sfh={"model": "insitu"}, synchrotron=True)`,
         `wl_obs, fnu_mjy = gxy.wl(obs=True), gxy.get_SED()`,
+      ].join('\n');
+    case 'galax':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import jax, jax.numpy as jnp, unxt as u`,
+        `import galax.potential as gp, galax.dynamics as gd`,
+        `# Target: ${target} | Scale: ${scale}`,
+        `pot = gp.MilkyWayPotential()`,
+        `# Evaluate symplectic orbit & forward-mode jax.jacfwd sensitivities d(orbit)/d(M_vir, R_s)`,
       ].join('\n');
 
     case 'linetools':

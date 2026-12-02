@@ -35,6 +35,7 @@ export type ToolkitGlassIconId =
   | 'rockstar'
   | 'pynbody-tangos'
   | 'galpy-gala'
+  | 'galax'
   | 'colossus'
   | 'halotools'
   | 'halox'
@@ -1072,6 +1073,38 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <circle cx="38.2" cy="29.4" r="1.45" fill="#d8b4fe"/>`,
   ),
 
+  // 39. galax — JAX-Differentiable Galactic Dynamics, Symplectic Orbits & Tidal Streams
+  galax: buildGlassIcon(
+    'galax',
+    {
+      bg0: '#172554',
+      bg1: '#0c1636',
+      bg2: '#050816',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#a78bfa',
+      bounce: '#fbbf24',
+    },
+    `<linearGradient id="hstk-galax-orb" x1="8" y1="10" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <radialGradient id="hstk-galax-core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#7dd3fc"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>`,
+    `<ellipse cx="24" cy="24.5" rx="15" ry="6.2" transform="rotate(-24 24 24.5)" stroke="url(#hstk-galax-orb)" stroke-opacity="0.88" stroke-width="1.45"/>
+     <ellipse cx="24" cy="24.5" rx="14" ry="5.6" transform="rotate(36 24 24.5)" stroke="url(#hstk-galax-orb)" stroke-opacity="0.72" stroke-width="1.25"/>
+     <path d="M11 30.5C15.5 23.2 22.8 18.8 36.5 16.5" stroke="#fbbf24" stroke-width="1.4" stroke-linecap="round" stroke-dasharray="2.4 2.2"/>
+     <circle cx="14.5" cy="26.2" r="1.45" fill="#fbbf24"/>
+     <circle cx="33.8" cy="17.3" r="1.45" fill="#c4b5fd"/>
+     <circle cx="24" cy="24.5" r="5.2" fill="url(#hstk-galax-core)"/>
+     <circle cx="24" cy="24.5" r="2.1" fill="#ffffff"/>
+     <path d="M29.5 29.5L36.5 34.5M36.5 34.5L32.8 34.8M36.5 34.5L35.6 30.9" stroke="#7dd3fc" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
+
   // 38. halox — Differentiable JAX Halo Mass Function, Bias & Cosmological Sensitivities
   halox: buildGlassIcon(
     'halox',
@@ -1175,6 +1208,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'galax-toolkit': 'galax',
+  'galax-jax': 'galax',
   'halox-toolkit': 'halox',
   'halox-jax': 'halox',
   'pyigm-toolkit': 'pyigm',

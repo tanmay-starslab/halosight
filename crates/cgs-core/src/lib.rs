@@ -63,6 +63,7 @@ pub mod frame;
 pub mod frb_tomography;
 pub mod galactic_dynamics;
 pub mod galaxy_props;
+pub mod galax_toolkit;
 pub mod galfit_toolkit;
 pub mod galapy_toolkit;
 pub mod galpy_toolkit;

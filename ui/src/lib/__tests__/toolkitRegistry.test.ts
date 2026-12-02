@@ -120,9 +120,9 @@ describe('ExternalToolkitSpec registry', () => {
     assert.equal(normalizeToolkitId('bagpipes-toolkit'), 'bagpipes');
   });
 
-  it('has zero duplicate IDs across all 37 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
+  it('has zero duplicate IDs across all 38 toolkits and round-trips every deepLinkLabId and *-toolkit alias', () => {
     const combined = [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS];
-    assert.equal(combined.length, 38, 'Expected all 38 Dual-Engine toolkits across flagship + extended');
+    assert.equal(combined.length, 39, 'Expected all 39 Dual-Engine toolkits across flagship + extended');
 
     const seenIds = new Set<string>();
     for (const spec of combined) {
@@ -140,7 +140,7 @@ describe('ExternalToolkitSpec registry', () => {
         `Alias "${spec.id}-toolkit" must normalize to "${spec.id}"`,
       );
     }
-    assert.equal(getToolkitRegistry().length, 38);
+    assert.equal(getToolkitRegistry().length, 39);
 
     const explicitAliases: ReadonlyArray<readonly [string, string]> = [
       ['cloudy-toolkit', 'cloudy'],
@@ -217,11 +217,11 @@ describe('ExternalToolkitSpec registry', () => {
     }
 
     assert.equal(getToolkitRegistry().length, PLANNED_TOOLKIT_CAPACITY);
-    assert.equal(normalizeToolkitId('PLANNED-TOOLKIT-48'), 'planned-toolkit-48');
-    assert.equal(getToolkitById('planned-toolkit-48')?.externalCodeName, 'ExternalCode 48');
+    assert.equal(normalizeToolkitId(`PLANNED-TOOLKIT-${PLANNED_TOOLKIT_CAPACITY}`), `planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`);
+    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`)?.externalCodeName, `ExternalCode ${PLANNED_TOOLKIT_CAPACITY}`);
 
-    assert.equal(unregisterToolkitSpec('planned-toolkit-48'), true);
-    assert.equal(getToolkitById('planned-toolkit-48'), null);
+    assert.equal(unregisterToolkitSpec(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), true);
+    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), null);
 
     assert.throws(() => {
       registerToolkitSpec({
