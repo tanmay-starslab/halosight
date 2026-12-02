@@ -116,6 +116,7 @@ pub mod radex_toolkit;
 pub mod radio;
 pub mod ramses_toolkit;
 pub mod raycast;
+pub mod rbcodes_toolkit;
 pub mod rebound_toolkit;
 pub mod regions;
 pub mod reionization;

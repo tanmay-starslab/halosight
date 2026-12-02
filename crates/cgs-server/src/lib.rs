@@ -49,6 +49,7 @@ pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
 pub mod radex_toolkit_api;
+pub mod rbcodes_toolkit_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod maps_api;
@@ -1576,6 +1577,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/galpy-gala/run",
             post(galpy_toolkit_api::galpy_run_handler),
+        )
+        // Dual-Engine rbcodes CGM Absorption-Line Spectroscopy Toolkit (rongmon/rbcodes)
+        .route(
+            "/api/toolkits/rbcodes/status",
+            get(rbcodes_toolkit_api::rbcodes_status_handler),
+        )
+        .route(
+            "/api/toolkits/rbcodes/run",
+            post(rbcodes_toolkit_api::rbcodes_run_handler),
         )
         // External Astronomy Toolkits: galax (GalacticDynamics/galax) Differentiable Galactic Dynamics
         .route(

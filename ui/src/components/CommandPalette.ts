@@ -200,6 +200,7 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenGalapyToolkit?: () => void;
+  onOpenRbcodesToolkit?: () => void;
   onOpenGalaxToolkit?: () => void;
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
@@ -1116,6 +1117,15 @@ export class CommandPalette {
       'galapy panchromatic sed uv radio charlot fall dust mbb pah synchrotron free-free dsfg photometry',
       31,
       () => this.extraActions.onOpenGalapyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'rbcodes CGM Absorption-Line Spectroscopy Toolkit',
+      'Dual-Engine Toolkit — Legendre/Chebyshev continuum fitting, equivalent width, AODM column density & v90 kinematics',
+      'rbcodes rb_spec bordoloi toolkit dual engine continuum legendre chebyshev aodm equivalent width v90 cos hires uves muse jwst',
+      31,
+      () => this.extraActions.onOpenRbcodesToolkit?.(),
     );
     this.pushItem(
       items,

@@ -217,6 +217,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "rbcodes",
+            discovery_route: "/api/toolkits/rbcodes/status",
+            run_route: "/api/toolkits/rbcodes/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "rebound",
             discovery_route: "/api/toolkits/rebound/status",
             run_route: "/api/toolkits/rebound/run",
@@ -432,7 +438,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 39, "expected all 39 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 40, "expected all 40 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(
