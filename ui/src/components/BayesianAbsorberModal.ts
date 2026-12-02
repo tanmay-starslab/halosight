@@ -1158,15 +1158,15 @@ export class BayesianAbsorberModal {
               </div>
               <div class="ba-grid2">
                 <div class="ba-field">
-                  <label>CLOUDY UVB Grid</label>
-                  <select class="ba-select" data-input="cloudy-model">
+                  <label for="ba-cloudy-model">CLOUDY UVB Grid</label>
+                  <select id="ba-cloudy-model" class="ba-select" data-input="cloudy-model">
                     <option value="c23-fg20">FG20 approx. (c17.03 + offsets)</option>
                     <option value="c17-fg11">c17.03 / FG11</option>
                   </select>
                 </div>
                 <div class="ba-field">
-                  <label>Ionization Model</label>
-                  <select class="ba-select" data-input="model-kind">
+                  <label for="ba-model-kind">Ionization Model</label>
+                  <select id="ba-model-kind" class="ba-select" data-input="model-kind">
                     <option value="single_phase_pie">Single-Phase PIE</option>
                     <option value="two_phase_pie_cie">Two-Phase PIE+CIE</option>
                     <option value="pure_cie">Pure CIE</option>
@@ -1175,16 +1175,16 @@ export class BayesianAbsorberModal {
               </div>
               <div class="ba-grid3">
                 <div class="ba-field">
-                  <label>${formatMathHtml('Redshift z')}</label>
-                  <input type="number" step="0.05" min="0" max="3" class="ba-input" data-input="redshift" />
+                  <label for="ba-redshift">${formatMathHtml('Redshift z')}</label>
+                  <input id="ba-redshift" type="number" step="0.05" min="0" max="3" class="ba-input" data-input="redshift" />
                 </div>
                 <div class="ba-field">
-                  <label>Walkers</label>
-                  <input type="number" step="4" min="16" max="128" class="ba-input" data-input="walkers" />
+                  <label for="ba-walkers">Walkers</label>
+                  <input id="ba-walkers" type="number" step="4" min="16" max="128" class="ba-input" data-input="walkers" />
                 </div>
                 <div class="ba-field">
-                  <label>Steps</label>
-                  <input type="number" step="40" min="80" max="2000" class="ba-input" data-input="steps" />
+                  <label for="ba-steps">Steps</label>
+                  <input id="ba-steps" type="number" step="40" min="80" max="2000" class="ba-input" data-input="steps" />
                 </div>
               </div>
               <div class="ba-grid2" style="align-items:center;">
@@ -1193,39 +1193,39 @@ export class BayesianAbsorberModal {
                   <span>Free ${formatMathHtml('[C/α]')} abundance</span>
                 </label>
                 <div class="ba-field">
-                  <label>PRNG Seed</label>
-                  <input type="number" step="1" min="1" class="ba-input" data-input="seed" />
+                  <label for="ba-seed">PRNG Seed</label>
+                  <input id="ba-seed" type="number" step="1" min="1" class="ba-input" data-input="seed" />
                 </div>
               </div>
               <details class="ba-prior-details">
                 <summary>Uniform Prior Bounds (${formatMathHtml('$\\log n_{\\rm H},\\,[Z/\\mathrm{H}],\\,\\log T,\\,\\log N_{\\rm HI}$')})</summary>
                 <div class="ba-prior-grid">
                   <div class="ba-field">
-                    <label>${formatMathHtml('log n_H')} min / max</label>
+                    <label for="ba-prior-nh-lo">${formatMathHtml('log n_H')} min / max</label>
                     <div style="display:flex;gap:4px;">
-                      <input type="number" step="0.2" class="ba-input" data-prior="nh-lo" value="-5.5" />
-                      <input type="number" step="0.2" class="ba-input" data-prior="nh-hi" value="0.0" />
+                      <input id="ba-prior-nh-lo" type="number" step="0.2" class="ba-input" data-prior="nh-lo" value="-5.5" aria-label="log n_H prior minimum" />
+                      <input id="ba-prior-nh-hi" type="number" step="0.2" class="ba-input" data-prior="nh-hi" value="0.0" aria-label="log n_H prior maximum" />
                     </div>
                   </div>
                   <div class="ba-field">
-                    <label>${formatMathHtml('[Z/H]')} min / max</label>
+                    <label for="ba-prior-z-lo">${formatMathHtml('[Z/H]')} min / max</label>
                     <div style="display:flex;gap:4px;">
-                      <input type="number" step="0.2" class="ba-input" data-prior="z-lo" value="-3.0" />
-                      <input type="number" step="0.2" class="ba-input" data-prior="z-hi" value="0.8" />
+                      <input id="ba-prior-z-lo" type="number" step="0.2" class="ba-input" data-prior="z-lo" value="-3.0" aria-label="Metallicity [Z/H] prior minimum" />
+                      <input id="ba-prior-z-hi" type="number" step="0.2" class="ba-input" data-prior="z-hi" value="0.8" aria-label="Metallicity [Z/H] prior maximum" />
                     </div>
                   </div>
                   <div class="ba-field">
-                    <label>${formatMathHtml('log T')} min / max</label>
+                    <label for="ba-prior-t-lo">${formatMathHtml('log T')} min / max</label>
                     <div style="display:flex;gap:4px;">
-                      <input type="number" step="0.1" class="ba-input" data-prior="t-lo" value="3.6" />
-                      <input type="number" step="0.1" class="ba-input" data-prior="t-hi" value="5.2" />
+                      <input id="ba-prior-t-lo" type="number" step="0.1" class="ba-input" data-prior="t-lo" value="3.6" aria-label="log T prior minimum" />
+                      <input id="ba-prior-t-hi" type="number" step="0.1" class="ba-input" data-prior="t-hi" value="5.2" aria-label="log T prior maximum" />
                     </div>
                   </div>
                   <div class="ba-field">
-                    <label>${formatMathHtml('log N_HI')} min / max</label>
+                    <label for="ba-prior-nhi-lo">${formatMathHtml('log N_HI')} min / max</label>
                     <div style="display:flex;gap:4px;">
-                      <input type="number" step="0.5" class="ba-input" data-prior="nhi-lo" value="13.0" />
-                      <input type="number" step="0.5" class="ba-input" data-prior="nhi-hi" value="20.5" />
+                      <input id="ba-prior-nhi-lo" type="number" step="0.5" class="ba-input" data-prior="nhi-lo" value="13.0" aria-label="log N_HI prior minimum" />
+                      <input id="ba-prior-nhi-hi" type="number" step="0.5" class="ba-input" data-prior="nhi-hi" value="20.5" aria-label="log N_HI prior maximum" />
                     </div>
                   </div>
                 </div>

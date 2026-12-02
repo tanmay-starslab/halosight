@@ -26,43 +26,46 @@ use cgs_core::volume::VolumeField;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const SVO_CACHE_MAX_ENTRIES: usize = 8;
 
+/// Single-flight map coalescing concurrent cold-cache `AdaptiveSvo::build` calls for the same key.
+pub type SvoInflightMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>;
+
 /// Bounded in-memory cache of recently built `AdaptiveSvo` trees keyed by snapshot + config tuple.
+/// Uses atomic LRU timestamps so hot cache reads run under `RwLock::read()` without contention.
 #[derive(Default)]
 pub struct SvoCache {
-    entries: HashMap<String, (u64, Arc<AdaptiveSvo>)>,
-    clock: u64,
+    entries: HashMap<String, (AtomicU64, Arc<AdaptiveSvo>)>,
+    clock: AtomicU64,
 }
 
 impl SvoCache {
-    pub fn get(&mut self, key: &str) -> Option<Arc<AdaptiveSvo>> {
-        self.clock = self.clock.saturating_add(1);
-        let now = self.clock;
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.0 = now;
-            return Some(Arc::clone(&entry.1));
+    pub fn get(&self, key: &str) -> Option<Arc<AdaptiveSvo>> {
+        if let Some((ts, svo)) = self.entries.get(key) {
+            let now = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            ts.store(now, Ordering::Relaxed);
+            return Some(Arc::clone(svo));
         }
         None
     }
 
     pub fn insert(&mut self, key: String, svo: Arc<AdaptiveSvo>) {
-        self.clock = self.clock.saturating_add(1);
-        let now = self.clock;
+        let now = self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         if self.entries.len() >= SVO_CACHE_MAX_ENTRIES && !self.entries.contains_key(&key) {
             if let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
+                .min_by_key(|(_, (ts, _))| ts.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&oldest_key);
             }
         }
-        self.entries.insert(key, (now, svo));
+        self.entries.insert(key, (AtomicU64::new(now), svo));
     }
 }
 
@@ -326,20 +329,80 @@ async fn get_or_build_svo(
         .load(std::sync::atomic::Ordering::Relaxed);
     let key = make_svo_cache_key(&loaded.source, snap_ver, &cfg);
 
-    if let Ok(mut guard) = state.svo_cache.write() {
-        if let Some(hit) = guard.get(&key) {
-            return Ok((hit, true));
+    enum SvoInflightSlot {
+        Leader(SvoInflightGuard),
+        Follower(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    }
+
+    struct SvoInflightGuard {
+        inflight: SvoInflightMap,
+        key: String,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl Drop for SvoInflightGuard {
+        fn drop(&mut self) {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.key);
+            drop(map);
+            self.notify.notify_waiters();
         }
     }
 
-    let built = tokio::task::spawn_blocking(move || Arc::new(AdaptiveSvo::build(&loaded.snapshot, cfg)))
+    loop {
+        if let Ok(guard) = state.svo_cache.read() {
+            if let Some(hit) = guard.get(&key) {
+                return Ok((hit, true));
+            }
+        }
+
+        let slot = {
+            let mut map = state
+                .svo_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(notify) = map.get(&key) {
+                let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+                notified.as_mut().enable();
+                SvoInflightSlot::Follower(notified)
+            } else {
+                let notify = Arc::new(tokio::sync::Notify::new());
+                map.insert(key.clone(), Arc::clone(&notify));
+                SvoInflightSlot::Leader(SvoInflightGuard {
+                    inflight: Arc::clone(&state.svo_inflight),
+                    key: key.clone(),
+                    notify,
+                })
+            }
+        };
+
+        let _inflight_guard = match slot {
+            SvoInflightSlot::Follower(notified) => {
+                notified.await;
+                continue;
+            }
+            SvoInflightSlot::Leader(guard) => guard,
+        };
+
+        // Re-check under read lock in case a sibling populated the cache right before we took the slot
+        if let Ok(guard) = state.svo_cache.read() {
+            if let Some(hit) = guard.get(&key) {
+                return Ok((hit, true));
+            }
+        }
+
+        let loaded_w = Arc::clone(&loaded);
+        let built = tokio::task::spawn_blocking(move || {
+            Arc::new(AdaptiveSvo::build(&loaded_w.snapshot, cfg))
+        })
         .await
         .map_err(|e| format!("SVO builder task failed: {e}"))?;
 
-    if let Ok(mut guard) = state.svo_cache.write() {
-        guard.insert(key, Arc::clone(&built));
+        if let Ok(mut guard) = state.svo_cache.write() {
+            guard.insert(key, Arc::clone(&built));
+        }
+        return Ok((built, false));
     }
-    Ok((built, false))
 }
 
 /// `POST /api/volume/svo-manifest` — Build/cache the Simulation-Driven Adaptive SVO page table.

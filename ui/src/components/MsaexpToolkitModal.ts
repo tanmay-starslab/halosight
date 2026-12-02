@@ -1,8 +1,9 @@
 import { API_BASE } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
-import { escapeHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
@@ -580,8 +581,8 @@ export class MsaexpToolkitModal {
   private activeRequestSeq = 0;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && this.isOpen && !this.isPopout) {
-      e.preventDefault();
+    if (e.key === 'Escape' && !e.defaultPrevented && this.isOpen && !this.isPopout) {
+      consumeEscapeEvent(e);
       this.close();
     }
   };
@@ -1249,9 +1250,13 @@ export class MsaexpToolkitModal {
 
     ctx.fillStyle = peakColor;
     ctx.font = `11px ${UI_MONO}`;
-    ctx.textAlign = zx > padL + plotW * 0.72 ? 'right' : 'left';
+    const labelAlign = zx > padL + plotW * 0.72 ? 'right' : 'left';
+    ctx.textAlign = labelAlign;
     const labelX = zx > padL + plotW * 0.72 ? zx - 6 : zx + 6;
-    ctx.fillText(`z_spec = ${res.z_spec.toFixed(4)}`, labelX, padT + 14);
+    drawMathText(ctx, `z_{spec} = ${res.z_spec.toFixed(4)}`, labelX, padT + 14, {
+      color: peakColor,
+      align: labelAlign,
+    });
 
     // Axes
     ctx.strokeStyle = axisColor;

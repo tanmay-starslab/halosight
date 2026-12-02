@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+"""HaloSight Scientific Backends & Upstream Dependency Probe.
+
+Pure-stdlib Python 3 probe invoked by `cgs-server` (`GET /api/backends/status`)
+to inspect the active Python environment and detect installed upstream
+astrophysics packages and scientific CLI binaries without performing slow or
+side-effecting top-level module imports.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata as importlib_metadata
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class BackendSpec:
+    id: str
+    toolkit_id: str
+    name: str
+    category: str
+    import_name: str
+    pip_package: str
+    install_cmd: str
+    upgrade_cmd: str
+    mamba_cmd: str
+    kind: str = "python"  # "python" | "binary"
+    binary_names: tuple[str, ...] = ()
+    dist_names: tuple[str, ...] = ()
+
+
+BACKEND_CATALOG: tuple[BackendSpec, ...] = (
+    # --- CGM & Spectroscopy ---
+    BackendSpec(
+        id="yt",
+        toolkit_id="trident-yt",
+        name="yt",
+        category="CGM & Spectroscopy",
+        import_name="yt",
+        pip_package="yt",
+        install_cmd="pip install yt",
+        upgrade_cmd="pip install --upgrade yt",
+        mamba_cmd="mamba install -c conda-forge yt",
+    ),
+    BackendSpec(
+        id="trident",
+        toolkit_id="trident-yt",
+        name="Trident",
+        category="CGM & Spectroscopy",
+        import_name="trident",
+        pip_package="trident",
+        install_cmd="pip install trident",
+        upgrade_cmd="pip install --upgrade trident",
+        mamba_cmd="mamba install -c conda-forge trident",
+    ),
+    BackendSpec(
+        id="linetools",
+        toolkit_id="linetools",
+        name="linetools",
+        category="CGM & Spectroscopy",
+        import_name="linetools",
+        pip_package="linetools",
+        install_cmd="pip install linetools",
+        upgrade_cmd="pip install --upgrade linetools",
+        mamba_cmd="mamba install -c conda-forge linetools",
+    ),
+    BackendSpec(
+        id="voigtfit",
+        toolkit_id="voigtfit",
+        name="VoigtFit",
+        category="CGM & Spectroscopy",
+        import_name="VoigtFit",
+        pip_package="VoigtFit",
+        install_cmd="pip install VoigtFit",
+        upgrade_cmd="pip install --upgrade VoigtFit",
+        mamba_cmd="mamba install -c conda-forge voigtfit",
+        dist_names=("VoigtFit", "voigtfit"),
+    ),
+    BackendSpec(
+        id="pyigm",
+        toolkit_id="pyigm",
+        name="pyigm",
+        category="CGM & Spectroscopy",
+        import_name="pyigm",
+        pip_package="pyigm",
+        install_cmd="pip install pyigm",
+        upgrade_cmd="pip install --upgrade pyigm",
+        mamba_cmd="mamba install -c conda-forge pyigm",
+    ),
+    BackendSpec(
+        id="rbcodes",
+        toolkit_id="rbcodes",
+        name="rbcodes",
+        category="CGM & Spectroscopy",
+        import_name="rbcodes",
+        pip_package="rbcodes",
+        install_cmd="pip install rbcodes",
+        upgrade_cmd="pip install --upgrade rbcodes",
+        mamba_cmd="pip install rbcodes",
+    ),
+    BackendSpec(
+        id="cloudy",
+        toolkit_id="cloudy",
+        name="CLOUDY",
+        category="CGM & Spectroscopy",
+        import_name="cloudy",
+        pip_package="cloudy",
+        install_cmd="mamba install -c conda-forge cloudy",
+        upgrade_cmd="mamba update -c conda-forge cloudy",
+        mamba_cmd="mamba install -c conda-forge cloudy",
+        kind="binary",
+        binary_names=("cloudy", "cloudy.exe"),
+    ),
+    BackendSpec(
+        id="vpfit",
+        toolkit_id="vpfit",
+        name="VPFIT",
+        category="CGM & Spectroscopy",
+        import_name="vpfit",
+        pip_package="vpfit",
+        install_cmd="mamba install -c conda-forge vpfit",
+        upgrade_cmd="mamba update -c conda-forge vpfit",
+        mamba_cmd="mamba install -c conda-forge vpfit",
+        kind="binary",
+        binary_names=("vpfit", "vpfit12"),
+    ),
+    BackendSpec(
+        id="msaexp",
+        toolkit_id="msaexp",
+        name="msaexp",
+        category="CGM & Spectroscopy",
+        import_name="msaexp",
+        pip_package="msaexp",
+        install_cmd="pip install msaexp",
+        upgrade_cmd="pip install --upgrade msaexp",
+        mamba_cmd="pip install msaexp",
+    ),
+    BackendSpec(
+        id="grizli",
+        toolkit_id="grizli",
+        name="Grizli",
+        category="CGM & Spectroscopy",
+        import_name="grizli",
+        pip_package="grizli",
+        install_cmd="pip install grizli",
+        upgrade_cmd="pip install --upgrade grizli",
+        mamba_cmd="mamba install -c conda-forge grizli",
+    ),
+    BackendSpec(
+        id="rascas",
+        toolkit_id="rascas",
+        name="RASCAS",
+        category="CGM & Spectroscopy",
+        import_name="rascas",
+        pip_package="rascas",
+        install_cmd="pip install rascas",
+        upgrade_cmd="pip install --upgrade rascas",
+        mamba_cmd="pip install rascas",
+        binary_names=("rascas",),
+    ),
+    # --- Galaxy, ISM & Stars ---
+    BackendSpec(
+        id="pyneb",
+        toolkit_id="pyneb",
+        name="PyNeb",
+        category="Galaxy, ISM & Stars",
+        import_name="pyneb",
+        pip_package="PyNeb",
+        install_cmd="pip install PyNeb",
+        upgrade_cmd="pip install --upgrade PyNeb",
+        mamba_cmd="mamba install -c conda-forge pyneb",
+        dist_names=("PyNeb", "pyneb"),
+    ),
+    BackendSpec(
+        id="ppxf",
+        toolkit_id="ppxf",
+        name="pPXF",
+        category="Galaxy, ISM & Stars",
+        import_name="ppxf",
+        pip_package="ppxf",
+        install_cmd="pip install ppxf",
+        upgrade_cmd="pip install --upgrade ppxf",
+        mamba_cmd="mamba install -c conda-forge ppxf",
+    ),
+    BackendSpec(
+        id="prospector",
+        toolkit_id="prospector",
+        name="Prospector",
+        category="Galaxy, ISM & Stars",
+        import_name="prospect",
+        pip_package="astro-prospector",
+        install_cmd="pip install astro-prospector",
+        upgrade_cmd="pip install --upgrade astro-prospector",
+        mamba_cmd="mamba install -c conda-forge astro-prospector",
+        dist_names=("astro-prospector", "prospector"),
+    ),
+    BackendSpec(
+        id="bagpipes",
+        toolkit_id="bagpipes",
+        name="BAGPIPES",
+        category="Galaxy, ISM & Stars",
+        import_name="bagpipes",
+        pip_package="bagpipes",
+        install_cmd="pip install bagpipes",
+        upgrade_cmd="pip install --upgrade bagpipes",
+        mamba_cmd="mamba install -c conda-forge bagpipes",
+    ),
+    BackendSpec(
+        id="cigale",
+        toolkit_id="cigale",
+        name="CIGALE",
+        category="Galaxy, ISM & Stars",
+        import_name="pcigale",
+        pip_package="pcigale",
+        install_cmd="pip install pcigale",
+        upgrade_cmd="pip install --upgrade pcigale",
+        mamba_cmd="pip install pcigale",
+    ),
+    BackendSpec(
+        id="dsps",
+        toolkit_id="dsps",
+        name="DSPS / Diffstar",
+        category="Galaxy, ISM & Stars",
+        import_name="dsps",
+        pip_package="dsps",
+        install_cmd="pip install dsps",
+        upgrade_cmd="pip install --upgrade dsps",
+        mamba_cmd="mamba install -c conda-forge dsps",
+    ),
+    BackendSpec(
+        id="galapy",
+        toolkit_id="galapy",
+        name="GalaPy",
+        category="Galaxy, ISM & Stars",
+        import_name="galapy",
+        pip_package="galapy-fit",
+        install_cmd="pip install galapy-fit",
+        upgrade_cmd="pip install --upgrade galapy-fit",
+        mamba_cmd="pip install galapy-fit",
+        dist_names=("galapy-fit", "galapy"),
+    ),
+    BackendSpec(
+        id="powderday",
+        toolkit_id="powderday",
+        name="powderday",
+        category="Galaxy, ISM & Stars",
+        import_name="powderday",
+        pip_package="powderday",
+        install_cmd="pip install powderday",
+        upgrade_cmd="pip install --upgrade powderday",
+        mamba_cmd="pip install powderday",
+    ),
+    BackendSpec(
+        id="skirt",
+        toolkit_id="skirt",
+        name="SKIRT",
+        category="Galaxy, ISM & Stars",
+        import_name="pts",
+        pip_package="skirt-pts",
+        install_cmd="mamba install -c conda-forge skirt",
+        upgrade_cmd="mamba update -c conda-forge skirt",
+        mamba_cmd="mamba install -c conda-forge skirt",
+        kind="binary",
+        binary_names=("skirt",),
+    ),
+    BackendSpec(
+        id="radex",
+        toolkit_id="radex",
+        name="RADEX",
+        category="Galaxy, ISM & Stars",
+        import_name="spectralradex",
+        pip_package="spectralradex",
+        install_cmd="pip install spectralradex",
+        upgrade_cmd="pip install --upgrade spectralradex",
+        mamba_cmd="pip install spectralradex",
+        binary_names=("radex",),
+    ),
+    BackendSpec(
+        id="galfit",
+        toolkit_id="galfit",
+        name="GALFIT",
+        category="Galaxy, ISM & Stars",
+        import_name="galfit",
+        pip_package="galfit",
+        install_cmd="mamba install -c conda-forge galfit",
+        upgrade_cmd="mamba update -c conda-forge galfit",
+        mamba_cmd="mamba install -c conda-forge galfit",
+        kind="binary",
+        binary_names=("galfit",),
+    ),
+    BackendSpec(
+        id="eazy-sextractor",
+        toolkit_id="eazy-sextractor",
+        name="EAZY / SExtractor",
+        category="Galaxy, ISM & Stars",
+        import_name="eazy",
+        pip_package="eazy",
+        install_cmd="pip install eazy sep",
+        upgrade_cmd="pip install --upgrade eazy sep",
+        mamba_cmd="mamba install -c conda-forge eazy sep",
+        dist_names=("eazy", "eazy-py"),
+    ),
+    BackendSpec(
+        id="mesa",
+        toolkit_id="mesa",
+        name="MESA",
+        category="Galaxy, ISM & Stars",
+        import_name="mesa_reader",
+        pip_package="mesa_reader",
+        install_cmd="pip install mesa_reader",
+        upgrade_cmd="pip install --upgrade mesa_reader",
+        mamba_cmd="pip install mesa_reader",
+    ),
+    BackendSpec(
+        id="phoebe",
+        toolkit_id="phoebe",
+        name="PHOEBE",
+        category="Galaxy, ISM & Stars",
+        import_name="phoebe",
+        pip_package="phoebe",
+        install_cmd="pip install phoebe",
+        upgrade_cmd="pip install --upgrade phoebe",
+        mamba_cmd="mamba install -c conda-forge phoebe",
+    ),
+    BackendSpec(
+        id="agama",
+        toolkit_id="agama",
+        name="AGAMA",
+        category="Galaxy, ISM & Stars",
+        import_name="agama",
+        pip_package="agama",
+        install_cmd="pip install agama",
+        upgrade_cmd="pip install --upgrade agama",
+        mamba_cmd="mamba install -c conda-forge agama",
+    ),
+    BackendSpec(
+        id="galax",
+        toolkit_id="galax",
+        name="Galax",
+        category="Galaxy, ISM & Stars",
+        import_name="galax",
+        pip_package="galax",
+        install_cmd="pip install galax",
+        upgrade_cmd="pip install --upgrade galax",
+        mamba_cmd="pip install galax",
+    ),
+    BackendSpec(
+        id="gala",
+        toolkit_id="galpy-gala",
+        name="gala",
+        category="Galaxy, ISM & Stars",
+        import_name="gala",
+        pip_package="gala",
+        install_cmd="pip install gala",
+        upgrade_cmd="pip install --upgrade gala",
+        mamba_cmd="mamba install -c conda-forge gala",
+    ),
+    BackendSpec(
+        id="galpy",
+        toolkit_id="galpy-gala",
+        name="galpy",
+        category="Galaxy, ISM & Stars",
+        import_name="galpy",
+        pip_package="galpy",
+        install_cmd="pip install galpy",
+        upgrade_cmd="pip install --upgrade galpy",
+        mamba_cmd="mamba install -c conda-forge galpy",
+    ),
+    # --- High-Energy & Clusters ---
+    BackendSpec(
+        id="xspec",
+        toolkit_id="xspec",
+        name="XSPEC",
+        category="High-Energy & Clusters",
+        import_name="xspec",
+        pip_package="pyxspec",
+        install_cmd="mamba install -c conda-forge heasoft",
+        upgrade_cmd="mamba update -c conda-forge heasoft",
+        mamba_cmd="mamba install -c conda-forge heasoft",
+        kind="binary",
+        binary_names=("xspec",),
+    ),
+    BackendSpec(
+        id="lenstronomy",
+        toolkit_id="lenstronomy",
+        name="lenstronomy",
+        category="High-Energy & Clusters",
+        import_name="lenstronomy",
+        pip_package="lenstronomy",
+        install_cmd="pip install lenstronomy",
+        upgrade_cmd="pip install --upgrade lenstronomy",
+        mamba_cmd="mamba install -c conda-forge lenstronomy",
+    ),
+    BackendSpec(
+        id="halox",
+        toolkit_id="halox",
+        name="HaloX",
+        category="High-Energy & Clusters",
+        import_name="halox",
+        pip_package="halox",
+        install_cmd="pip install halox",
+        upgrade_cmd="pip install --upgrade halox",
+        mamba_cmd="pip install halox",
+    ),
+    BackendSpec(
+        id="pianistpy",
+        toolkit_id="pianistpy",
+        name="pianistpy",
+        category="High-Energy & Clusters",
+        import_name="pianistpy",
+        pip_package="pianistpy",
+        install_cmd="pip install pianistpy",
+        upgrade_cmd="pip install --upgrade pianistpy",
+        mamba_cmd="pip install pianistpy",
+    ),
+    # --- Cosmology & Exoplanets ---
+    BackendSpec(
+        id="colossus",
+        toolkit_id="colossus",
+        name="Colossus",
+        category="Cosmology & Exoplanets",
+        import_name="colossus",
+        pip_package="colossus",
+        install_cmd="pip install colossus",
+        upgrade_cmd="pip install --upgrade colossus",
+        mamba_cmd="mamba install -c conda-forge colossus",
+    ),
+    BackendSpec(
+        id="camb-class",
+        toolkit_id="camb-class",
+        name="CAMB / CLASS",
+        category="Cosmology & Exoplanets",
+        import_name="camb",
+        pip_package="camb",
+        install_cmd="pip install camb classy",
+        upgrade_cmd="pip install --upgrade camb classy",
+        mamba_cmd="mamba install -c conda-forge camb classy",
+    ),
+    BackendSpec(
+        id="halotools",
+        toolkit_id="halotools",
+        name="Halotools",
+        category="Cosmology & Exoplanets",
+        import_name="halotools",
+        pip_package="halotools",
+        install_cmd="pip install halotools",
+        upgrade_cmd="pip install --upgrade halotools",
+        mamba_cmd="mamba install -c conda-forge halotools",
+    ),
+    BackendSpec(
+        id="rebound",
+        toolkit_id="rebound",
+        name="REBOUND",
+        category="Cosmology & Exoplanets",
+        import_name="rebound",
+        pip_package="rebound",
+        install_cmd="pip install rebound",
+        upgrade_cmd="pip install --upgrade rebound",
+        mamba_cmd="mamba install -c conda-forge rebound",
+    ),
+    BackendSpec(
+        id="smart",
+        toolkit_id="smart",
+        name="SMART",
+        category="Cosmology & Exoplanets",
+        import_name="smart",
+        pip_package="smart-astro",
+        install_cmd="pip install smart-astro",
+        upgrade_cmd="pip install --upgrade smart-astro",
+        mamba_cmd="pip install smart-astro",
+        dist_names=("smart-astro", "smart"),
+    ),
+    BackendSpec(
+        id="thor",
+        toolkit_id="thor",
+        name="THOR",
+        category="Cosmology & Exoplanets",
+        import_name="thor",
+        pip_package="thor-orbit",
+        install_cmd="pip install thor-orbit",
+        upgrade_cmd="pip install --upgrade thor-orbit",
+        mamba_cmd="pip install thor-orbit",
+        dist_names=("thor-orbit", "thor"),
+    ),
+    # --- Simulations & Data / Compute ---
+    BackendSpec(
+        id="arepo-sublink",
+        toolkit_id="arepo-sublink",
+        name="Arepo / SubLink",
+        category="Data & Compute",
+        import_name="illustris_python",
+        pip_package="illustris_python",
+        install_cmd="pip install h5py illustris_python",
+        upgrade_cmd="pip install --upgrade h5py illustris_python",
+        mamba_cmd="mamba install -c conda-forge h5py",
+    ),
+    BackendSpec(
+        id="athena",
+        toolkit_id="athena",
+        name="Athena++",
+        category="Data & Compute",
+        import_name="athena_read",
+        pip_package="athena-read",
+        install_cmd="pip install athena-read",
+        upgrade_cmd="pip install --upgrade athena-read",
+        mamba_cmd="pip install athena-read",
+    ),
+    BackendSpec(
+        id="enzo-grackle",
+        toolkit_id="enzo-grackle",
+        name="Enzo / Grackle",
+        category="Data & Compute",
+        import_name="pygrackle",
+        pip_package="pygrackle",
+        install_cmd="pip install pygrackle",
+        upgrade_cmd="pip install --upgrade pygrackle",
+        mamba_cmd="mamba install -c conda-forge grackle",
+    ),
+    BackendSpec(
+        id="gizmo-fire",
+        toolkit_id="gizmo-fire",
+        name="GIZMO / FIRE",
+        category="Data & Compute",
+        import_name="gizmo_analysis",
+        pip_package="gizmo_analysis",
+        install_cmd="pip install gizmo_analysis",
+        upgrade_cmd="pip install --upgrade gizmo_analysis",
+        mamba_cmd="pip install gizmo_analysis",
+    ),
+    BackendSpec(
+        id="pynbody-tangos",
+        toolkit_id="pynbody-tangos",
+        name="pynbody / tangos",
+        category="Data & Compute",
+        import_name="pynbody",
+        pip_package="pynbody",
+        install_cmd="pip install pynbody tangos",
+        upgrade_cmd="pip install --upgrade pynbody tangos",
+        mamba_cmd="mamba install -c conda-forge pynbody tangos",
+    ),
+    BackendSpec(
+        id="ramses",
+        toolkit_id="ramses",
+        name="RAMSES",
+        category="Data & Compute",
+        import_name="pymses",
+        pip_package="pymses",
+        install_cmd="pip install pymses",
+        upgrade_cmd="pip install --upgrade pymses",
+        mamba_cmd="mamba install -c conda-forge yt",
+    ),
+    BackendSpec(
+        id="rockstar",
+        toolkit_id="rockstar",
+        name="Rockstar",
+        category="Data & Compute",
+        import_name="rockstar",
+        pip_package="rockstar",
+        install_cmd="mamba install -c conda-forge rockstar",
+        upgrade_cmd="mamba update -c conda-forge rockstar",
+        mamba_cmd="mamba install -c conda-forge rockstar",
+        kind="binary",
+        binary_names=("rockstar",),
+    ),
+    BackendSpec(
+        id="swift",
+        toolkit_id="swift",
+        name="SWIFT / swiftsimio",
+        category="Data & Compute",
+        import_name="swiftsimio",
+        pip_package="swiftsimio",
+        install_cmd="pip install swiftsimio",
+        upgrade_cmd="pip install --upgrade swiftsimio",
+        mamba_cmd="mamba install -c conda-forge swiftsimio",
+    ),
+    BackendSpec(
+        id="emcee",
+        toolkit_id="emcee-dynesty",
+        name="emcee",
+        category="Data & Compute",
+        import_name="emcee",
+        pip_package="emcee",
+        install_cmd="pip install emcee",
+        upgrade_cmd="pip install --upgrade emcee",
+        mamba_cmd="mamba install -c conda-forge emcee",
+    ),
+    BackendSpec(
+        id="dynesty",
+        toolkit_id="emcee-dynesty",
+        name="dynesty",
+        category="Data & Compute",
+        import_name="dynesty",
+        pip_package="dynesty",
+        install_cmd="pip install dynesty",
+        upgrade_cmd="pip install --upgrade dynesty",
+        mamba_cmd="mamba install -c conda-forge dynesty",
+    ),
+    # --- Core Scientific Python ---
+    BackendSpec(
+        id="astropy",
+        toolkit_id="core",
+        name="Astropy",
+        category="Core Scientific Python",
+        import_name="astropy",
+        pip_package="astropy",
+        install_cmd="pip install astropy",
+        upgrade_cmd="pip install --upgrade astropy",
+        mamba_cmd="mamba install -c conda-forge astropy",
+    ),
+    BackendSpec(
+        id="scipy",
+        toolkit_id="core",
+        name="SciPy",
+        category="Core Scientific Python",
+        import_name="scipy",
+        pip_package="scipy",
+        install_cmd="pip install scipy",
+        upgrade_cmd="pip install --upgrade scipy",
+        mamba_cmd="mamba install -c conda-forge scipy",
+    ),
+)
+
+_VERSION_TOKEN_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[a-zA-Z0-9._-]*)?)\b")
+
+
+def detect_env_info() -> tuple[str, str | None]:
+    """Detect active Python environment type (mamba/conda/venv/system) and name."""
+    conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
+    mamba_root = os.environ.get("MAMBA_ROOT_PREFIX", "").strip()
+    conda_env = os.environ.get("CONDA_DEFAULT_ENV", "").strip()
+    virtual_env = os.environ.get("VIRTUAL_ENV", "").strip()
+    prefix_lower = sys.prefix.lower()
+    exe_lower = sys.executable.lower()
+
+    if mamba_root or "mamba" in conda_prefix.lower() or "mamba" in prefix_lower or "mamba" in exe_lower:
+        name = conda_env or os.path.basename(conda_prefix or sys.prefix) or "mamba"
+        return "mamba", name
+
+    if conda_prefix or os.path.isdir(os.path.join(sys.prefix, "conda-meta")):
+        name = conda_env or os.path.basename(conda_prefix or sys.prefix) or "conda"
+        return "conda", name
+
+    if virtual_env or (getattr(sys, "base_prefix", sys.prefix) != sys.prefix):
+        name = os.path.basename(virtual_env or sys.prefix) or "venv"
+        return "venv", name
+
+    return "system", None
+
+
+def _lookup_dist_version(spec: BackendSpec) -> str | None:
+    candidates = list(spec.dist_names) + [spec.pip_package, spec.import_name, spec.id]
+    seen: set[str] = set()
+    for dist_name in candidates:
+        key = dist_name.strip()
+        if not key or key.lower() in seen:
+            continue
+        seen.add(key.lower())
+        try:
+            ver = importlib_metadata.version(key)
+            if ver:
+                return ver.strip()[:48]
+        except importlib_metadata.PackageNotFoundError:
+            continue
+        except Exception:
+            continue
+    return None
+
+
+def _probe_binary_version(binary_path: str) -> str | None:
+    for flag in ("--version", "-v"):
+        try:
+            proc = subprocess.run(
+                [binary_path, flag],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=0.75,
+                check=False,
+            )
+            combined = f"{proc.stdout}\n{proc.stderr}".strip()
+            match = _VERSION_TOKEN_RE.search(combined)
+            if match:
+                return match.group(1)[:48]
+        except Exception:
+            continue
+    return None
+
+
+def probe_spec(spec: BackendSpec) -> dict[str, Any]:
+    installed = False
+    version: str | None = None
+    binary_path: str | None = None
+
+    if spec.kind == "binary":
+        for bin_name in spec.binary_names or (spec.id,):
+            found = shutil.which(bin_name)
+            if found:
+                installed = True
+                binary_path = found
+                version = _probe_binary_version(found) or "installed"
+                break
+        if not installed and spec.import_name:
+            try:
+                if importlib.util.find_spec(spec.import_name) is not None:
+                    installed = True
+                    version = _lookup_dist_version(spec) or "installed"
+            except Exception:
+                pass
+    else:
+        try:
+            found_spec = importlib.util.find_spec(spec.import_name)
+        except Exception:
+            found_spec = None
+        if found_spec is not None:
+            installed = True
+            version = _lookup_dist_version(spec) or "installed"
+        elif spec.binary_names:
+            for bin_name in spec.binary_names:
+                found = shutil.which(bin_name)
+                if found:
+                    installed = True
+                    binary_path = found
+                    version = _probe_binary_version(found) or "installed"
+                    break
+
+    return {
+        "id": spec.id,
+        "toolkit_id": spec.toolkit_id,
+        "name": spec.name,
+        "category": spec.category,
+        "kind": spec.kind,
+        "import_name": spec.import_name,
+        "pip_package": spec.pip_package,
+        "binary_name": spec.binary_names[0] if spec.binary_names else None,
+        "binary_path": binary_path,
+        "installed": installed,
+        "version": version,
+        "mode": "auto",
+        "effective_mode": "upstream" if installed else "preview",
+        "install_cmd": spec.install_cmd,
+        "upgrade_cmd": spec.upgrade_cmd,
+        "mamba_cmd": spec.mamba_cmd,
+    }
+
+
+def probe_all(package_filter: str | None = None) -> dict[str, Any]:
+    t0 = time.monotonic()
+    env_type, env_name = detect_env_info()
+    specs = BACKEND_CATALOG
+    if package_filter:
+        needle = package_filter.strip().lower()
+        specs = tuple(
+            s
+            for s in BACKEND_CATALOG
+            if s.id.lower() == needle or s.toolkit_id.lower() == needle
+        )
+
+    packages = [probe_spec(spec) for spec in specs]
+    installed_count = sum(1 for p in packages if p["installed"])
+    toolkit_ids = {s.toolkit_id for s in BACKEND_CATALOG if s.toolkit_id != "core"}
+    duration_ms = int(round((time.monotonic() - t0) * 1000.0))
+
+    return {
+        "ok": True,
+        "python_version": ".".join(str(x) for x in sys.version_info[:3]),
+        "python_executable": sys.executable,
+        "env_type": env_type,
+        "env_name": env_name,
+        "probe_duration_ms": duration_ms,
+        "total_packages": len(packages),
+        "installed_packages": installed_count,
+        "toolkit_count": len(toolkit_ids),
+        "packages": packages,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Probe active Python environment for HaloSight upstream astrophysics backends."
+    )
+    parser.add_argument(
+        "--package",
+        default=None,
+        help="Optional package or toolkit ID to probe individually.",
+    )
+    parser.add_argument(
+        "--pretty",
+        action="store_true",
+        help="Pretty-print JSON output.",
+    )
+    args = parser.parse_args(argv)
+    payload = probe_all(package_filter=args.package)
+    if args.pretty:
+        print(json.dumps(payload, indent=2, sort_keys=False))
+    else:
+        print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

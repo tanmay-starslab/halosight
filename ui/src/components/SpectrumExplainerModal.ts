@@ -1,4 +1,5 @@
 import { toServerAssetUrl } from '../api/client';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { store } from '../state/store';
 import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -650,9 +651,8 @@ export class SpectrumExplainerModal {
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openState) return;
 
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      consumeEscapeEvent(e);
       if (this.fullscreenState) {
         void this.exitFullscreen();
       } else {

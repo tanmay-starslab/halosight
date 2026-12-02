@@ -20,7 +20,7 @@ void main() { vPos = position; gl_Position = projectionMatrix * modelViewMatrix 
 
 export const FRAG = `precision highp float; precision highp int; precision highp sampler3D;
 uniform sampler3D uGas0, uGas1, uGas2, uW0, uW1, uW2, uStar0, uStar1, uStar2;
-uniform vec3 uHalf; uniform float uN;
+uniform vec3 uHalf; uniform float uBoxHalf, uN;
 uniform vec3 uGasHave, uWHave, uStarHave;
 uniform vec2 uGasRange, uWRange, uStarRange0, uStarRange1, uStarRange2;
 uniform float uMask0;
@@ -183,8 +183,11 @@ vec3 lupton(vec3 S) {        /* S = (Σ_i, Σ_r, Σ_g) [L_AB0 kpc^-2] -> sRGB (d
   return c; }
 
 void main() {
-  vec3 o = uCamDisk, d = normalize(vPos - uCamDisk);
-  if (uOrtho == 1) { d = normalize(uCamDir); o = vPos - d * (4.0 * uHalf.x); }
+  vec3 o = uCamDisk, dv = vPos - uCamDisk;
+  float dlen = length(dv);
+  if (uOrtho != 1 && dlen < 1e-6) { fragColor = vec4(uBg, uAccW); return; }
+  vec3 d = uOrtho == 1 ? normalize(uCamDir) : dv / max(dlen, 1e-6);
+  if (uOrtho == 1) { o = vPos - d * (4.0 * uBoxHalf); }
   d = mix(d, vec3(1e-7), vec3(lessThan(abs(d), vec3(1e-7))));
   vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;
   if (t1 <= t0) { fragColor = vec4(uBg, uAccW); return; }
@@ -272,7 +275,7 @@ void main() {
               if (uShade > 0.0 && uTF2D != 1) { g = gradAt(p, lg); if (cg >= 0 && mg < 1.0) g = mix(gradAt(p, cg), g, mg); gn = length(g) * gdiv; }
               float a = 1.0 - exp(-kappa * tf.a * hw), W = 1.0;
               if (tfW && lw >= 0) { float w = wVal(p, lw); if (cw >= 0) w = mix(wVal(p, cw), w, mw);
-                W = w > 0.0 ? exp2(uGamma * (log2(w) - LOG2_10 * uWRef)) : 0.0; }
+                W = w > 0.0 ? exp2(clamp(uGamma * (log2(w) - LOG2_10 * uWRef), -40.0, 40.0)) : 0.0; }
               C += (1.0 - A) * a * W * shadeTF(tf.rgb, g, gn, d); A += (1.0 - A) * a; }
           }
         } else if (v > 0.0) {
@@ -288,7 +291,7 @@ void main() {
     if (uMode == 1) {
       /* emissive TF (density-weighted): soft knee instead of clipping, hue kept: linear up to 0.6 in the brightest
          channel, then 0.6 + 0.4 (1 − exp(−(m − 0.6) / 0.4)), so dense clouds and the disk stay coloured, not white */
-      vec3 e = C * uVolGain; float m = max(e.r, max(e.g, e.b));
+      vec3 e = min(C * uVolGain, vec3(1e30)); float m = max(e.r, max(e.g, e.b));
       if (tfW && m > 0.6) e *= (0.6 + 0.4 * (1.0 - exp(-(m - 0.6) / 0.4))) / m;
       gas = min(e, vec3(1.0)) + (1.0 - A) * uBg; }
     else if (velMode) {
@@ -319,6 +322,7 @@ void main() {
   /* tune2: the gas layer is mixed toward the background (was: scaled toward black), so an empty column inside the
      box is exactly uBg and the box silhouette no longer shows as a darker hexagon */
   float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);
+  bool lightBg = dot(uBg, vec3(0.299, 0.587, 0.114)) > 0.5;
   if (uCompMode == 1) {
     /* tune3 composite: bright starlight attenuates the gas layer toward the background (occ), then the stars screen over
        it. No hue replacement, so the faint stellar envelope adds light over the gas instead of tinting it olive, and the
@@ -326,9 +330,10 @@ void main() {
     /* fix-ui V1: uGasW (< 1 in close views, from the viewer) lowers the gas layer under the stars, so a near-white gas
        disk at the top of the LUT leaves the screen blend room for the stellar colours */
     vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));
-    fragColor = vec4(1.0 - (1.0 - g) * (1.0 - star), uAccW);
+    fragColor = vec4(lightBg ? mix(g, star, clamp(sm, 0.0, 1.0)) : (1.0 - (1.0 - g) * (1.0 - star)), uAccW);
   } else {
-    vec3 base = 1.0 - (1.0 - mix(uBg, gas, gm)) * (1.0 - star);
+    vec3 g0 = mix(uBg, gas, gm);
+    vec3 base = lightBg ? mix(g0, star, clamp(sm, 0.0, 1.0)) : (1.0 - (1.0 - g0) * (1.0 - star));
     vec3 tint = star / max(sm, 1e-4) * max(sm, 0.7 * max(base.r, max(base.g, base.b)));
     /* tune2: alpha = uAccW, the running-mean weight of this refine frame (1 for a single frame) */
     fragColor = vec4(mix(base, tint, occ), uAccW);
@@ -375,7 +380,7 @@ export function makeMaterial(T, opts = {}) {
   const u = v => ({value: v}), V2 = (a, b) => new T.Vector2(a, b), V3 = (a, b, c) => new T.Vector3(a, b, c);
   const uniforms = {
     uGas0: u(e1), uGas1: u(e1), uGas2: u(e1), uW0: u(e1), uW1: u(e1), uW2: u(e1), uStar0: u(e4), uStar1: u(e4), uStar2: u(e4),
-    uHalf: u(V3(400, 100, 25)), uN: u(opts.n || 256),
+    uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uN: u(opts.n || 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
     uMask0: u(400), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
@@ -440,7 +445,10 @@ vec2 capT(vec3 o, vec3 d) {
   else { float ta = (uCap.x - ol) / dl, tb = (uCap.y - ol) / dl; tl = vec2(min(ta, tb), max(ta, tb)); }
   return vec2(max(tr.x, tl.x), min(tr.y, tl.y)); }
 void main() {
-  vec3 o = uCamDisk, d = normalize(vPos - uCamDisk);
+  vec3 o = uCamDisk, dv = vPos - uCamDisk;
+  float dlen = length(dv);
+  if (dlen < 1e-6) { fragColor = vec4(0.0); return; }
+  vec3 d = dv / dlen;
   d = mix(d, vec3(1e-7), vec3(lessThan(abs(d), vec3(1e-7))));
   vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;
   fragColor = vec4(0.0);
@@ -492,13 +500,13 @@ void main() {
           if (tf.a > 0.0) {
             if (uShade > 0.0 && uTF2D != 1) { g = gradAt(p, lg); if (cg >= 0 && mg < 1.0) g = mix(gradAt(p, cg), g, mg); gn = length(g) * gdiv; }
             float a = 1.0 - exp(-kappa * tf.a * hw), W = 1.0;
-            if (tfW && lw >= 0) { float w = wVal(p, lw); if (cw >= 0) w = mix(wVal(p, cw), w, mw); W = w > 0.0 ? exp2(uGamma * (log2(w) - LOG2_10 * uWRef)) : 0.0; }
+            if (tfW && lw >= 0) { float w = wVal(p, lw); if (cw >= 0) w = mix(wVal(p, cw), w, mw); W = w > 0.0 ? exp2(clamp(uGamma * (log2(w) - LOG2_10 * uWRef), -40.0, 40.0)) : 0.0; }
             C += (1.0 - A) * a * W * fogw * shadeTF(tf.rgb, g, gn, d); A += (1.0 - A) * a; }
         }
       }
     }
   }
-  vec3 e = C * uVolGain; float m = max(e.r, max(e.g, e.b));
+  vec3 e = min(C * uVolGain, vec3(1e30)); float m = max(e.r, max(e.g, e.b));
   float k0 = uKnee.x, k1 = uKnee.y;
   if (k1 > k0 && m > k0) e *= (k0 + (k1 - k0) * (1.0 - exp(-(m - k0) / (k1 - k0)))) / m;
   fragColor = vec4(min(e, vec3(1.0)), A);

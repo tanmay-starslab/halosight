@@ -4472,7 +4472,7 @@ use std::io::Read;
                     .unwrap(),
             )
         };
-        let casts = || state.counters.read().unwrap().total_raycasts;
+        let casts = || state.counters.total_raycasts.load(Ordering::Relaxed);
 
         // Warm the snapshot so the aborted request enters the blocking worker directly.
         assert_eq!(cast().await.unwrap().status(), StatusCode::OK);
@@ -7677,7 +7677,7 @@ use std::io::Read;
                 "all concurrent callers must receive the exact same Arc<LoadedSnapshot>"
             );
         }
-        let counters = state.counters.read().unwrap();
+        let counters = &state.counters;
         assert_eq!(counters.object_cache_misses.load(Ordering::Relaxed), 1);
         assert_eq!(counters.object_cache_hits.load(Ordering::Relaxed), 5);
     }
@@ -7727,8 +7727,6 @@ use std::io::Read;
         assert!(
             state
                 .counters
-                .read()
-                .unwrap()
                 .disk_cache_hits
                 .load(Ordering::Relaxed)
                 >= 1
