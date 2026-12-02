@@ -65,6 +65,7 @@ import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
 export type SettingsCategoryId =
   | 'appearance'
@@ -2744,6 +2745,7 @@ export class SettingsModal {
       if (controller.signal.aborted) return;
       this.backendsPayload = data;
       this.backendsError = data.probe_error ?? null;
+      setCachedBackendsStatus(data);
 
       // Merge any server-persisted modes into local settings store without clobbering
       if (data.modes && typeof data.modes === 'object') {

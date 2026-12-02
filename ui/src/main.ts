@@ -1138,7 +1138,7 @@ function bootstrap(): void {
 
   const labsHubActions: LabsHubActions = {};
 
-  let openSettingsModal: () => void = () => {};
+  let openSettingsModal: (tab?: import('./components/SettingsModal').SettingsTabId) => void = () => {};
   let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
     store.setUiMode(mode);
   };
@@ -4997,12 +4997,12 @@ function bootstrap(): void {
     void shortcutsModal.open();
   };
 
-  openSettingsModal = () => {
-    if (settingsModal.isOpen()) {
+  openSettingsModal = (tab?: import('./components/SettingsModal').SettingsTabId) => {
+    if (settingsModal.isOpen() && !tab) {
       modalManager.close('settings');
       return;
     }
-    void settingsModal.open();
+    void settingsModal.open(tab);
   };
 
   const restoreHistoryEntry = async (
@@ -5906,7 +5906,12 @@ function bootstrap(): void {
       popOutToolkit(toolkitId);
     },
     onFloatToolkit: (toolkitId: string) => {
-      openFloatingToolkitWindow(toolkitId);
+      openFloatingToolkitWindow(toolkitId, floatingWindowManager, {
+        onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
+      });
+    },
+    onOpenBackendSettings: () => {
+      openSettingsModal('scientific_backends');
     },
     onOpenToolkit: (toolkitId: string) => {
       void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
