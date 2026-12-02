@@ -46,6 +46,7 @@ export type ToolkitGlassIconId =
   | 'mesa'
   | 'msaexp'
   | 'swift'
+  | 'rbcodes'
   | 'pyigm'
   | 'pianistpy'
   | 'linetools'
@@ -893,6 +894,37 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+  // 38. rbcodes — Interactive Continuum Fitting, EW/AODM Trough & v_90 Velocity Window
+  rbcodes: buildGlassIcon(
+    'rbcodes',
+    {
+      bg0: '#10324a',
+      bg1: '#0a1c30',
+      bg2: '#050c19',
+      glow: '#22d3ee',
+      rim0: '#67e8f9',
+      rim1: '#38bdf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-rbcodes-ew" x1="24" y1="18" x2="24" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="hstk-rbcodes-cont" x1="8" y1="18" x2="40" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>`,
+    `<rect x="15.5" y="13.5" width="17" height="23.5" rx="2.2" fill="#38bdf8" fill-opacity="0.14"/>
+     <line x1="15.5" y1="13.5" x2="15.5" y2="37" stroke="#67e8f9" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="2 2"/>
+     <line x1="32.5" y1="13.5" x2="32.5" y2="37" stroke="#67e8f9" stroke-opacity="0.7" stroke-width="1" stroke-dasharray="2 2"/>
+     <path d="M15.5 18.2L19 18.8C20.6 19.6 21.8 31.5 23.4 33.4C24.8 35 26 26.8 27.6 29.2C29 31.2 30.6 20 32.5 18.2Z" fill="url(#hstk-rbcodes-ew)"/>
+     <path d="M8.5 19.2C14.5 17.8 21 17.6 27 17.9C32 18.2 36.2 18.8 39.5 19.4" stroke="url(#hstk-rbcodes-cont)" stroke-width="1.35" stroke-linecap="round"/>
+     <path d="M8.5 19.4L13.5 18.5L16.5 18.4C19.5 18.4 21.2 31.8 23.3 33.5C24.9 34.8 26.2 26.4 27.8 29.2C29.4 31.8 30.8 18.8 33.5 18.5L39.5 19.5" stroke="#ffffff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+     <line x1="24.2" y1="15.2" x2="24.2" y2="35.8" stroke="#fbbf24" stroke-width="1.1" stroke-opacity="0.88"/>
+     <circle cx="11.5" cy="18.7" r="1.4" fill="#67e8f9"/>
+     <circle cx="36.5" cy="18.9" r="1.4" fill="#34d399"/>`,
+  ),
   // 35. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
   msaexp: buildGlassIcon(
     'msaexp',
@@ -1169,6 +1201,7 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'rbcodes-toolkit': 'rbcodes',
   'galax-toolkit': 'galax',
   'galax-jax': 'galax',
   'halox-toolkit': 'halox',

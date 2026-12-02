@@ -458,6 +458,42 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with = "python")]
         json: bool,
     },
+    /// Run the Dual-Engine rbcodes CGM spectroscopy toolkit (Legendre/Chebyshev continuum, W_r, AODM log N, v_90).
+    Rbcodes {
+        /// Curated CGM/IGM absorber preset (cos_ovi_cgm, hires_mgii_outflow, uves_civ_highz, muse_mgii_downbarrel, jwst_hi_lya_highz).
+        #[arg(long, default_value = "cos_ovi_cgm")]
+        preset: String,
+        /// Optional spectrograph override (cos, hires, uves, muse, jwst).
+        #[arg(long)]
+        instrument: Option<String>,
+        /// Continuum polynomial basis (legendre or chebyshev).
+        #[arg(long)]
+        basis: Option<String>,
+        /// Continuum polynomial order (0..=6).
+        #[arg(long)]
+        order: Option<usize>,
+        /// Velocity integration lower bound in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        vmin: Option<f64>,
+        /// Velocity integration upper bound in km/s.
+        #[arg(long, allow_hyphen_values = true)]
+        vmax: Option<f64>,
+        /// Continuum S/N per pixel for synthetic spectrum.
+        #[arg(long)]
+        snr: Option<f64>,
+        /// Absorber redshift override.
+        #[arg(long)]
+        z_abs: Option<f64>,
+        /// Probe local Python rbcodes bridge status and exit.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit canonical reproducible run_rbcodes.py script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python_script: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python_script")]
+        json: bool,
+    },
 }
 
 fn escape_latex(input: &str) -> String {
@@ -2048,6 +2084,131 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         d.sb_scale_length_kpc
                     );
                 }
+            }
+        }
+        Commands::Rbcodes {
+            preset,
+            instrument,
+            basis,
+            order,
+            vmin,
+            vmax,
+            snr,
+            z_abs,
+            status,
+            python_script,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::rbcodes_toolkit::detect_local_rbcodes_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!("Dual-Engine rbcodes Status");
+                    println!("  Native Engine : {}", st.native_engine_label);
+                    println!(
+                        "  Python Bridge : {}",
+                        if st.python_bridge_available {
+                            st.rbcodes_version
+                                .as_deref()
+                                .unwrap_or("installed")
+                        } else {
+                            "not installed (using native Rust fallback)"
+                        }
+                    );
+                    println!("  Install Cmd   : {}", st.install_command);
+                }
+                return Ok(());
+            }
+
+            let mut req = cgs_core::rbcodes_toolkit::RbcodesToolkitRequest::from_preset(&preset);
+            if let Some(inst_raw) = instrument {
+                req.instrument = match inst_raw.trim().to_ascii_lowercase().as_str() {
+                    "cos" => cgs_core::rbcodes_toolkit::InstrumentPreset::Cos,
+                    "hires" => cgs_core::rbcodes_toolkit::InstrumentPreset::Hires,
+                    "uves" => cgs_core::rbcodes_toolkit::InstrumentPreset::Uves,
+                    "muse" => cgs_core::rbcodes_toolkit::InstrumentPreset::Muse,
+                    "jwst" => cgs_core::rbcodes_toolkit::InstrumentPreset::Jwst,
+                    other => {
+                        return Err(format!(
+                            "Unknown --instrument '{other}' (expected cos, hires, uves, muse, jwst)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(basis_raw) = basis {
+                req.continuum_basis = match basis_raw.trim().to_ascii_lowercase().as_str() {
+                    "legendre" => cgs_core::rbcodes_toolkit::ContinuumBasis::Legendre,
+                    "chebyshev" => cgs_core::rbcodes_toolkit::ContinuumBasis::Chebyshev,
+                    other => {
+                        return Err(format!(
+                            "Unknown --basis '{other}' (expected legendre or chebyshev)"
+                        )
+                        .into())
+                    }
+                };
+            }
+            if let Some(o) = order {
+                req.poly_order = o;
+            }
+            if let Some(v0) = vmin {
+                req.v_min_kms = v0;
+            }
+            if let Some(v1) = vmax {
+                req.v_max_kms = v1;
+            }
+            if let Some(s) = snr {
+                req.snr = s;
+            }
+            if let Some(z) = z_abs {
+                req.z_abs = z;
+            }
+
+            let res = cgs_core::rbcodes_toolkit::run_rbcodes_toolkit(&req)
+                .map_err(|e| format!("rbcodes analysis failed: {e}"))?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if python_script {
+                println!("{}", res.run_rbcodes_py);
+            } else {
+                let m = &res.measurements;
+                println!("=== Dual-Engine rbcodes CGM Spectroscopy ===");
+                println!(
+                    "Preset     : {} | Instrument: {} (R = {:.0})",
+                    res.preset_id, res.instrument.name, res.instrument.resolving_power
+                );
+                println!(
+                    "Transition : {} (lambda_0 = {:.4} A, f = {:.5}, z_abs = {:.5})",
+                    res.transition_name, res.rest_wavelength_a, res.f_osc, res.z_abs
+                );
+                println!(
+                    "Continuum  : {:?} order {} (RMS = {:.4}, chi2_red = {:.2}, clipped = {})",
+                    res.continuum.basis,
+                    res.continuum.poly_order,
+                    res.continuum.continuum_rms,
+                    res.continuum.continuum_chi2_red,
+                    res.continuum.n_clipped_pixels
+                );
+                println!(
+                    "Window     : [{:+.1}, {:+.1}] km/s ({} px) | S/N = {:.1}",
+                    m.v_min_kms, m.v_max_kms, m.n_window_pixels, m.measured_snr
+                );
+                println!(
+                    "W_r        : {:.1} +/- {:.1} mA (SNR = {:.1}, 3-sigma = {:.1} mA)",
+                    m.ew_rest_ma, m.ew_rest_err_ma, m.ew_snr, m.ew_rest_3sigma_ma
+                );
+                println!(
+                    "log10 N    : {:.2} +/- {:.2} cm^-2 (AODM{})",
+                    m.log_n_aodm,
+                    m.log_n_aodm_err,
+                    if m.is_saturated { ", saturated lower limit" } else { "" }
+                );
+                println!(
+                    "Kinematics : v_cent = {:+.1} +/- {:.1} km/s | v_90 = {:.1} km/s (v05={:+.1}, v50={:+.1}, v95={:+.1})",
+                    m.v_centroid_kms, m.v_centroid_err_kms, m.v_90_kms, m.v_05_kms, m.v_50_kms, m.v_95_kms
+                );
             }
         }
     }

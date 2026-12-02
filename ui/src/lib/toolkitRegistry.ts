@@ -81,7 +81,7 @@ export interface ToolkitDeckContext {
   fitsPath?: string;
 }
 
-export const PLANNED_TOOLKIT_CAPACITY = 40;
+export const PLANNED_TOOLKIT_CAPACITY = 42;
 
 export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   {
@@ -980,6 +980,44 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'baryon fraction',
       'gsmf',
       'sfrd',
+    ],
+  },
+  {
+    id: 'rbcodes',
+    name: 'rbcodes',
+    domain: 'absorption-lines',
+    domainLabel: 'CGM Absorption Spectroscopy',
+    summary:
+      'Interactive Legendre/Chebyshev continuum fitting with sigma-clipping, velocity-window equivalent width W_r, AODM log10 N, centroid velocity, and v_90 kinematics.',
+    citation: 'Bordoloi et al. (2022), rongmon/rbcodes; Savage & Sembach (1991), ApJ, 379, 245',
+    bibtex: `@misc{Bordoloi2022rbcodes,
+  author       = {Bordoloi, Rongmon and Clark, Andrew and Tejos, Nicolas},
+  title        = {rbcodes: Python tools for absorption line spectroscopy of the CGM and IGM},
+  howpublished = {GitHub Repository, \\url{https://github.com/rongmon/rbcodes}},
+  year         = {2022}
+}`,
+    nativeEngineLabel: 'Instant Rust rbcodes Engine',
+    externalCodeName: 'rongmon/rbcodes',
+    installCmd: 'pip install git+https://github.com/rongmon/rbcodes.git',
+    canonicalDeckFilename: 'run_rbcodes.py',
+    supportsPopout: true,
+    deepLinkLabId: 'rbcodes',
+    keywords: [
+      'rbcodes',
+      'rb_spec',
+      'bordoloi',
+      'continuum',
+      'legendre',
+      'chebyshev',
+      'aodm',
+      'equivalent width',
+      'v90',
+      'cos',
+      'hires',
+      'uves',
+      'muse',
+      'jwst',
+      'cgm',
     ],
   },
   {

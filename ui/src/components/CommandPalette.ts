@@ -199,6 +199,7 @@ export interface CommandPaletteActions {
   onOpenEnzoGrackleToolkit?: () => void;
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
+  onOpenRbcodesToolkit?: () => void;
   onOpenGalaxToolkit?: () => void;
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
@@ -1106,6 +1107,15 @@ export class CommandPalette {
       'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
       31,
       () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'rbcodes CGM Absorption-Line Spectroscopy Toolkit',
+      'Dual-Engine Toolkit — Legendre/Chebyshev continuum fitting, equivalent width, AODM column density & v90 kinematics',
+      'rbcodes rb_spec bordoloi toolkit dual engine continuum legendre chebyshev aodm equivalent width v90 cos hires uves muse jwst',
+      31,
+      () => this.extraActions.onOpenRbcodesToolkit?.(),
     );
     this.pushItem(
       items,
