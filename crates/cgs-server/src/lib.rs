@@ -1577,7 +1577,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/notebook/snippets",
             get(jupyter_bridge::notebook_snippets_handler),
         )
-        // Opt-In Local Terminal & CLI Workbench
+        // Opt-In Local Terminal & Interactive Science Terminal Workbench (Phase B / Phase C1)
         .route(
             "/api/terminal/status",
             get(terminal_api::terminal_status_handler),
@@ -1585,6 +1585,30 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/terminal/exec",
             post(terminal_api::terminal_exec_handler),
+        )
+        .route(
+            "/api/terminal/sessions",
+            get(terminal_api::list_sessions_handler).post(terminal_api::create_session_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}",
+            delete(terminal_api::delete_session_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/exec",
+            post(terminal_api::session_exec_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/output",
+            get(terminal_api::session_output_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/cancel",
+            post(terminal_api::session_cancel_handler),
+        )
+        .route(
+            "/api/terminal/sessions/{id}/clear",
+            post(terminal_api::session_clear_handler),
         )
         // Toolkits: Bagpipes Dual-Engine Spectro-Photometric Galaxy Studio
         .route("/api/toolkits/bagpipes/run", post(bagpipes_run_handler))

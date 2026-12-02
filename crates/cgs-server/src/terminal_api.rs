@@ -19,22 +19,30 @@
 use crate::jupyter_bridge;
 use crate::AppState;
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::sync::{
+    atomic::{AtomicU32, AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 /// Environment variable that must be set (`=1`) to opt in to local terminal execution.
 pub const ENABLE_LOCAL_TERMINAL_ENV: &str = "CGS_ENABLE_LOCAL_TERMINAL";
-/// Hard combined output cap (512 KiB) across stdout + stderr.
+/// Optional environment variable pointing to a Python/Mamba/Conda environment prefix to auto-activate.
+pub const PYTHON_ENV_PREFIX_VAR: &str = "CGS_PYTHON_ENV";
+/// Hard combined output cap (512 KiB) across stdout + stderr per execution.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 /// Maximum accepted command string length (16 KiB).
 pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
@@ -42,23 +50,424 @@ pub const MAX_COMMAND_BYTES: usize = 16 * 1024;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Maximum allowed command timeout in seconds.
 pub const MAX_TIMEOUT_SECS: u64 = 60;
+/// Maximum concurrent interactive terminal sessions.
+pub const MAX_TERMINAL_SESSIONS: usize = 16;
+/// Maximum buffered chunks retained per session ring buffer.
+pub const MAX_SESSION_RING_CHUNKS: usize = 512;
+/// Maximum buffered bytes retained per session ring buffer (512 KiB).
+pub const MAX_SESSION_RING_BYTES: usize = 512 * 1024;
 
-/// Shared state stored in `AppState` for the opt-in Local Terminal API.
-#[derive(Clone, Default)]
+/// Pre-built quick-command snippet for astrophysics & cluster workflows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalQuickSnippet {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub command: String,
+    pub description: String,
+}
+
+/// Canonical quick-command snippets exposed to the Science Terminal Workbench.
+pub fn quick_command_snippets() -> Vec<TerminalQuickSnippet> {
+    vec![
+        TerminalQuickSnippet {
+            id: "squeue-me".to_string(),
+            label: "squeue --me".to_string(),
+            category: "Slurm".to_string(),
+            command: "squeue --me".to_string(),
+            description: "List active and queued Slurm jobs for the current user".to_string(),
+        },
+        TerminalQuickSnippet {
+            id: "sinfo-s".to_string(),
+            label: "sinfo -s".to_string(),
+            category: "Slurm".to_string(),
+            command: "sinfo -s".to_string(),
+            description: "Summarize Slurm cluster partitions and node availability".to_string(),
+        },
+        TerminalQuickSnippet {
+            id: "yt-version".to_string(),
+            label: "yt version".to_string(),
+            category: "Astrophysics".to_string(),
+            command: r#"python3 -c "import yt; print(yt.__version__)""#.to_string(),
+            description: "Verify the active Python environment and yt version".to_string(),
+        },
+        TerminalQuickSnippet {
+            id: "cgs-cli-help".to_string(),
+            label: "cgs-cli --help".to_string(),
+            category: "HaloSight".to_string(),
+            command: "cgs-cli --help".to_string(),
+            description: "Display HaloSight CLI subcommands and usage".to_string(),
+        },
+        TerminalQuickSnippet {
+            id: "ls-lh".to_string(),
+            label: "ls -lh".to_string(),
+            category: "Workspace".to_string(),
+            command: "ls -lh".to_string(),
+            description: "List files and sizes in the current working directory".to_string(),
+        },
+    ]
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Detected Python/Mamba/Conda environment prefix ready for PATH activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivatedPythonEnv {
+    pub prefix: PathBuf,
+    pub bin_dir: PathBuf,
+    pub name: String,
+    pub kind: &'static str,
+}
+
+fn inspect_python_env_dir(prefix: &Path) -> Option<ActivatedPythonEnv> {
+    let canonical = std::fs::canonicalize(prefix).ok()?;
+    if !canonical.is_dir() {
+        return None;
+    }
+    #[cfg(windows)]
+    let bin_dir = {
+        let scripts = canonical.join("Scripts");
+        if scripts.is_dir() {
+            scripts
+        } else {
+            canonical.join("bin")
+        }
+    };
+    #[cfg(not(windows))]
+    let bin_dir = canonical.join("bin");
+
+    if !bin_dir.is_dir() {
+        return None;
+    }
+    let name = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python-env")
+        .to_string();
+    let kind = if canonical.join("conda-meta").is_dir() {
+        "conda"
+    } else {
+        "venv"
+    };
+    Some(ActivatedPythonEnv {
+        prefix: canonical,
+        bin_dir,
+        name,
+        kind,
+    })
+}
+
+/// Output chunk stored in a per-session bounded ring buffer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalOutputChunk {
+    pub seq: u64,
+    pub command_id: u64,
+    pub stream: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+}
+
+/// Bounded ring buffer enforcing strict chunk-count and byte-size caps per terminal session.
+#[derive(Debug)]
+pub struct TerminalRingBuffer {
+    chunks: VecDeque<TerminalOutputChunk>,
+    next_seq: u64,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_chunks: usize,
+    dropped_chunks: u64,
+}
+
+impl TerminalRingBuffer {
+    pub fn new(max_bytes: usize, max_chunks: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            next_seq: 1,
+            total_bytes: 0,
+            max_bytes: max_bytes.max(1024),
+            max_chunks: max_chunks.max(8),
+            dropped_chunks: 0,
+        }
+    }
+
+    pub fn push(&mut self, command_id: u64, stream: &str, text: String) -> u64 {
+        let mut bounded_text = text;
+        if bounded_text.len() > self.max_bytes {
+            let mut cut = self.max_bytes;
+            while cut > 0 && !bounded_text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            bounded_text.truncate(cut);
+        }
+        let chunk_bytes = bounded_text.len();
+        while !self.chunks.is_empty()
+            && (self.chunks.len() >= self.max_chunks
+                || self.total_bytes.saturating_add(chunk_bytes) > self.max_bytes)
+        {
+            if let Some(evicted) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.text.len());
+                self.dropped_chunks = self.dropped_chunks.saturating_add(1);
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(chunk_bytes);
+        self.chunks.push_back(TerminalOutputChunk {
+            seq,
+            command_id,
+            stream: stream.to_string(),
+            text: bounded_text,
+            timestamp_ms: now_epoch_ms(),
+        });
+        seq
+    }
+
+    pub fn since(&self, since_seq: Option<u64>) -> Vec<TerminalOutputChunk> {
+        let floor = since_seq.unwrap_or(0);
+        self.chunks
+            .iter()
+            .filter(|c| c.seq > floor)
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn dropped_chunks(&self) -> u64 {
+        self.dropped_chunks
+    }
+
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+}
+
+/// Cwd confinement validation error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CwdConfinementError {
+    NotFound(String),
+    OutsideAllowedRoots(String),
+}
+
+/// Validate that `target` exists, is a directory, and resolves (after symlink/.. canonicalization)
+/// inside at least one of `allowed_roots`.
+pub fn validate_confined_cwd(
+    target: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, CwdConfinementError> {
+    if allowed_roots.is_empty() {
+        return Err(CwdConfinementError::OutsideAllowedRoots(
+            "No allowed workspace roots are configured.".to_string(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(target).map_err(|_| {
+        CwdConfinementError::NotFound(format!(
+            "Requested working directory does not exist: {}",
+            target.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(CwdConfinementError::NotFound(format!(
+            "Requested working directory is not a directory: {}",
+            target.display()
+        )));
+    }
+    if allowed_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        Ok(canonical)
+    } else {
+        Err(CwdConfinementError::OutsideAllowedRoots(format!(
+            "Working directory '{}' is outside allowed home/workspace/scratch roots.",
+            canonical.display()
+        )))
+    }
+}
+
+struct TerminalSessionInner {
+    label: String,
+    cwd: PathBuf,
+    activate_env: bool,
+    python_env: Option<ActivatedPythonEnv>,
+    running: bool,
+    active_command: Option<String>,
+    active_cancel: Option<CancellationToken>,
+    command_seq: u64,
+    last_exit_code: Option<i32>,
+    updated_at_ms: u64,
+    ring: TerminalRingBuffer,
+}
+
+/// Interactive terminal session with cwd tracking, bounded output ring buffer,
+/// active cancellation token, and guaranteed process-group cleanup on drop.
+pub struct TerminalSession {
+    pub id: String,
+    pub created_at_ms: u64,
+    inner: Mutex<TerminalSessionInner>,
+    active_pgid: Arc<AtomicU32>,
+    exec_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl TerminalSession {
+    fn new(
+        id: String,
+        label: String,
+        cwd: PathBuf,
+        activate_env: bool,
+        python_env: Option<ActivatedPythonEnv>,
+    ) -> Self {
+        let now = now_epoch_ms();
+        Self {
+            id,
+            created_at_ms: now,
+            inner: Mutex::new(TerminalSessionInner {
+                label,
+                cwd,
+                activate_env,
+                python_env,
+                running: false,
+                active_command: None,
+                active_cancel: None,
+                command_seq: 0,
+                last_exit_code: None,
+                updated_at_ms: now,
+                ring: TerminalRingBuffer::new(MAX_SESSION_RING_BYTES, MAX_SESSION_RING_CHUNKS),
+            }),
+            active_pgid: Arc::new(AtomicU32::new(0)),
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Cancel any running command in this session and SIGKILL its process group immediately.
+    pub fn cancel_active(&self) -> bool {
+        let mut had_active = false;
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(token) = guard.active_cancel.take() {
+                token.cancel();
+                had_active = true;
+            }
+        }
+        let pgid = self.active_pgid.swap(0, Ordering::AcqRel);
+        if pgid > 1 {
+            kill_process_group(pgid);
+            had_active = true;
+        }
+        had_active
+    }
+
+    fn summary(&self) -> TerminalSessionSummary {
+        let guard = self.inner.lock().expect("terminal session lock poisoned");
+        TerminalSessionSummary {
+            id: self.id.clone(),
+            label: guard.label.clone(),
+            cwd: guard.cwd.to_string_lossy().to_string(),
+            activate_env: guard.activate_env,
+            active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+            active_env_prefix: guard
+                .python_env
+                .as_ref()
+                .map(|e| e.prefix.to_string_lossy().to_string()),
+            running: guard.running,
+            active_command: guard.active_command.clone(),
+            command_count: guard.command_seq,
+            last_exit_code: guard.last_exit_code,
+            buffered_bytes: guard.ring.total_bytes(),
+            next_seq: guard.ring.next_seq(),
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: guard.updated_at_ms,
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        let _ = self.cancel_active();
+    }
+}
+
+/// Shared state stored in `AppState` for the opt-in Local Terminal & Interactive Workbench API.
+#[derive(Clone)]
 pub struct TerminalState {
     /// Deterministic test override for `CGS_ENABLE_LOCAL_TERMINAL` so unit tests do not
     /// race on process-global environment variables.
     enabled_override: Option<bool>,
+    /// Optional working directory override for deterministic tests.
+    cwd_override: Option<PathBuf>,
+    /// Optional allowed workspace roots override for deterministic cwd-confinement tests.
+    allowed_roots_override: Option<Vec<PathBuf>>,
+    /// Optional Python/Mamba environment prefix override for deterministic env tests.
+    python_env_override: Option<PathBuf>,
+    /// Active interactive terminal sessions keyed by session ID.
+    sessions: Arc<RwLock<HashMap<String, Arc<TerminalSession>>>>,
+    /// Monotonic counter for session IDs.
+    next_session_seq: Arc<AtomicU64>,
+}
+
+impl Default for TerminalState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TerminalState {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            enabled_override: None,
+            cwd_override: None,
+            allowed_roots_override: None,
+            python_env_override: None,
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            next_session_seq: Arc::new(AtomicU64::new(1)),
+        }
     }
 
     /// Override opt-in flag explicitly (primarily for deterministic security tests).
     pub fn with_enabled_override(mut self, enabled: bool) -> Self {
         self.enabled_override = Some(enabled);
+        self
+    }
+
+    /// Override default working directory.
+    pub fn with_cwd_override(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd_override = Some(cwd.into());
+        self
+    }
+
+    /// Override allowed cwd confinement roots (for deterministic tests).
+    pub fn with_allowed_roots_override(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_roots_override = Some(roots);
+        self
+    }
+
+    /// Override auto-activated Python/Mamba environment prefix (for deterministic tests).
+    pub fn with_python_env_override(mut self, prefix: impl Into<PathBuf>) -> Self {
+        self.python_env_override = Some(prefix.into());
         self
     }
 
@@ -72,7 +481,84 @@ impl TerminalState {
 
     /// Resolve default working directory for terminal commands.
     pub fn default_cwd(&self) -> PathBuf {
+        if let Some(ref dir) = self.cwd_override {
+            return dir.clone();
+        }
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+    }
+
+    /// Resolve canonicalized allowed workspace roots (home, workspace/default cwd, scratch).
+    pub fn allowed_roots(&self) -> Vec<PathBuf> {
+        let candidates: Vec<PathBuf> = if let Some(ref forced) = self.allowed_roots_override {
+            forced.clone()
+        } else {
+            let mut dirs = Vec::new();
+            dirs.push(self.default_cwd());
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "SCRATCH",
+                "CGS_SCRATCH_DIR",
+                "CGS_WORKSPACE_DIR",
+            ] {
+                if let Ok(raw) = std::env::var(key) {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        dirs.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            if let Ok(user) = std::env::var("USER") {
+                let u = user.trim();
+                if !u.is_empty()
+                    && !u.contains('/')
+                    && !u.contains('\\')
+                    && !u.contains("..")
+                {
+                    let scratch_user = PathBuf::from("/scratch").join(u);
+                    if scratch_user.is_dir() {
+                        dirs.push(scratch_user);
+                    }
+                }
+            }
+            dirs
+        };
+
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for dir in candidates {
+            if let Ok(canon) = std::fs::canonicalize(&dir) {
+                if canon.is_dir() && !roots.contains(&canon) {
+                    roots.push(canon);
+                }
+            }
+        }
+        roots
+    }
+
+    /// Resolve the Python/Mamba/Conda environment to auto-activate for sessions.
+    pub fn resolve_python_env(&self, explicit_override: Option<&str>) -> Option<ActivatedPythonEnv> {
+        if let Some(raw) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return inspect_python_env_dir(Path::new(raw));
+        }
+        if let Some(ref forced) = self.python_env_override {
+            return inspect_python_env_dir(forced);
+        }
+        for key in [
+            PYTHON_ENV_PREFIX_VAR,
+            "MAMBA_PREFIX",
+            "CONDA_PREFIX",
+            "VIRTUAL_ENV",
+        ] {
+            if let Ok(raw) = std::env::var(key) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    if let Some(env) = inspect_python_env_dir(Path::new(trimmed)) {
+                        return Some(env);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Evaluate strict execution policy: requires BOTH loopback bind AND explicit opt-in.
@@ -90,6 +576,15 @@ impl TerminalState {
             );
         }
         Ok(())
+    }
+
+    /// Cancel and drop all active sessions (used for deterministic cleanup).
+    pub fn shutdown_all_sessions(&self) {
+        if let Ok(mut map) = self.sessions.write() {
+            for (_, session) in map.drain() {
+                let _ = session.cancel_active();
+            }
+        }
     }
 }
 
@@ -153,13 +648,115 @@ pub struct TerminalStatusResponse {
     pub shell: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_env: Option<String>,
     pub requires_auth: bool,
     pub loopback_bind: bool,
     pub max_output_bytes: usize,
     pub default_timeout_secs: u64,
     pub max_timeout_secs: u64,
+    pub max_sessions: usize,
+    pub snippets: Vec<TerminalQuickSnippet>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TerminalSessionSummary {
+    pub id: String,
+    pub label: String,
+    pub cwd: String,
+    pub activate_env: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_env_prefix: Option<String>,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_command: Option<String>,
+    pub command_count: u64,
+    pub last_exit_code: Option<i32>,
+    pub buffered_bytes: usize,
+    pub next_seq: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateTerminalSessionRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub activate_env: Option<bool>,
+    #[serde(default)]
+    pub python_env: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListTerminalSessionsResponse {
+    pub enabled: bool,
+    pub requires_auth: bool,
+    pub loopback_bind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_roots: Vec<String>,
+    pub snippets: Vec<TerminalQuickSnippet>,
+    pub sessions: Vec<TerminalSessionSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionExecRequest {
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub cancel_running: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionExecResponse {
+    pub session_id: String,
+    pub command_id: u64,
+    pub command: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_env: Option<String>,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    pub next_seq: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SessionOutputQuery {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SessionOutputResponse {
+    pub session_id: String,
+    pub label: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_env: Option<String>,
+    pub running: bool,
+    pub chunks: Vec<TerminalOutputChunk>,
+    pub next_seq: u64,
+    pub dropped_chunks: u64,
+    pub total_bytes: usize,
+    pub max_bytes: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,24 +788,28 @@ pub async fn terminal_status_handler(State(state): State<AppState>) -> Response 
     let enabled = policy.is_ok();
     let disabled_reason = policy.err();
 
-    let (shell, cwd) = if enabled {
+    let (shell, cwd, active_env) = if enabled {
         (
             Some(resolve_shell()),
             Some(state.terminal.default_cwd().to_string_lossy().to_string()),
+            state.terminal.resolve_python_env(None).map(|e| e.name),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let resp = TerminalStatusResponse {
         enabled,
         shell,
         cwd,
+        active_env,
         requires_auth: state.auth_token.is_some(),
         loopback_bind,
         max_output_bytes: MAX_OUTPUT_BYTES,
         default_timeout_secs: DEFAULT_TIMEOUT_SECS,
         max_timeout_secs: MAX_TIMEOUT_SECS,
+        max_sessions: MAX_TERMINAL_SESSIONS,
+        snippets: quick_command_snippets(),
         disabled_reason,
     };
     Json(resp).into_response()
@@ -241,6 +842,196 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
         }
     }
     (buf, truncated)
+}
+
+/// Length (in bytes) of the longest suffix of `haystack` that is a prefix of `needle`.
+fn longest_prefix_overlap(haystack: &str, needle: &str) -> usize {
+    let max_len = haystack.len().min(needle.len());
+    for len in (1..=max_len).rev() {
+        let start = haystack.len() - len;
+        if haystack.is_char_boundary(start)
+            && needle.is_char_boundary(len)
+            && haystack[start..] == needle[..len]
+        {
+            return len;
+        }
+    }
+    0
+}
+
+/// Incrementally decode bytes into UTF-8, holding incomplete trailing multi-byte sequences in `tail`.
+fn decode_utf8_incremental(tail: &mut Vec<u8>, incoming: &[u8]) -> String {
+    tail.extend_from_slice(incoming);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(tail) {
+            Ok(valid) => {
+                out.push_str(valid);
+                tail.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&tail[..valid_up_to]) {
+                        out.push_str(valid);
+                    }
+                    tail.drain(..valid_up_to);
+                }
+                if let Some(err_len) = err.error_len() {
+                    out.push('\u{FFFD}');
+                    tail.drain(..err_len);
+                } else {
+                    // Incomplete multi-byte sequence at the end; wait for more bytes.
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read up to `limit` bytes from an async reader while incrementally publishing
+/// decoded chunks to `session`'s bounded ring buffer. When `sentinel` is `Some((prefix, suffix))`,
+/// holds back any trailing suffix that could be part of the CWD sentinel so the marker never
+/// leaks into the ring buffer.
+async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    session: Arc<TerminalSession>,
+    command_id: u64,
+    stream: &'static str,
+    sentinel: Option<(String, String)>,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    let mut utf8_tail: Vec<u8> = Vec::new();
+    let mut pending = String::new();
+    let mut sentinel_seen = false;
+    let hold_with_nl = sentinel
+        .as_ref()
+        .map(|(prefix, _)| format!("\n{prefix}"));
+
+    let push_to_ring = |text: String| {
+        if !text.is_empty() {
+            if let Ok(mut inner) = session.inner.lock() {
+                inner.ring.push(command_id, stream, text);
+                inner.updated_at_ms = now_epoch_ms();
+            }
+        }
+    };
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = limit.saturating_sub(buf.len());
+                let take = n.min(remaining);
+                if take > 0 {
+                    buf.extend_from_slice(&chunk[..take]);
+                    let decoded = decode_utf8_incremental(&mut utf8_tail, &chunk[..take]);
+                    if !decoded.is_empty() {
+                        if let Some((ref marker_prefix, _)) = sentinel {
+                            if !sentinel_seen {
+                                pending.push_str(&decoded);
+                                if let Some(pos) = pending.find(marker_prefix.as_str()) {
+                                    let emit_end = if pos > 0
+                                        && pending.as_bytes()[pos - 1] == b'\n'
+                                    {
+                                        pos - 1
+                                    } else {
+                                        pos
+                                    };
+                                    if emit_end > 0 {
+                                        push_to_ring(pending[..emit_end].to_string());
+                                        pending.drain(..emit_end);
+                                    }
+                                    sentinel_seen = true;
+                                } else {
+                                    let hold = hold_with_nl
+                                        .as_deref()
+                                        .map(|h| longest_prefix_overlap(&pending, h))
+                                        .unwrap_or(0)
+                                        .max(longest_prefix_overlap(&pending, marker_prefix));
+                                    let safe_end = pending.len().saturating_sub(hold);
+                                    if safe_end > 0 {
+                                        push_to_ring(pending[..safe_end].to_string());
+                                        pending.drain(..safe_end);
+                                    }
+                                }
+                            } else {
+                                pending.push_str(&decoded);
+                            }
+                        } else {
+                            push_to_ring(decoded);
+                        }
+                    }
+                    if n > remaining {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !utf8_tail.is_empty() {
+        let flushed = String::from_utf8_lossy(&utf8_tail).into_owned();
+        if sentinel.is_some() {
+            pending.push_str(&flushed);
+        } else {
+            push_to_ring(flushed);
+        }
+    }
+
+    if let Some((ref marker_prefix, ref marker_suffix)) = sentinel {
+        if !pending.is_empty() {
+            let (tail_clean, _) =
+                extract_cwd_sentinel(&pending, marker_prefix, marker_suffix);
+            if !tail_clean.is_empty() {
+                push_to_ring(tail_clean);
+            }
+        }
+    }
+
+    (buf, truncated)
+}
+
+/// RAII guard that resets session running state if `session_exec_handler` is dropped
+/// mid-execution (e.g., on HTTP client disconnect).
+struct SessionExecDropGuard {
+    session: Arc<TerminalSession>,
+    active: bool,
+}
+
+impl SessionExecDropGuard {
+    fn new(session: Arc<TerminalSession>) -> Self {
+        Self {
+            session,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SessionExecDropGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.session.active_pgid.store(0, Ordering::Release);
+            if let Ok(mut inner) = self.session.inner.lock() {
+                inner.running = false;
+                inner.active_command = None;
+                inner.active_cancel = None;
+                inner.updated_at_ms = now_epoch_ms();
+            }
+        }
+    }
 }
 
 /// Send `SIGKILL` to the dedicated Unix process group (`-pgid`).
@@ -511,6 +1302,792 @@ pub async fn terminal_exec_handler(
         duration_ms,
     };
     Json(resp).into_response()
+}
+
+fn forbidden_policy_response(reason: String) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": reason,
+            "enabled": false,
+            "opt_in_env": format!("{ENABLE_LOCAL_TERMINAL_ENV}=1"),
+        })),
+    )
+        .into_response()
+}
+
+fn confinement_error_response(err: CwdConfinementError) -> Response {
+    match err {
+        CwdConfinementError::NotFound(msg) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+        }
+        CwdConfinementError::OutsideAllowedRoots(msg) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}
+
+fn apply_python_env(cmd: &mut Command, env: &ActivatedPythonEnv) {
+    let mut paths = vec![env.bin_dir.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+    if env.kind == "conda" {
+        cmd.env("CONDA_PREFIX", &env.prefix);
+        cmd.env("CONDA_DEFAULT_ENV", &env.name);
+    } else {
+        cmd.env("VIRTUAL_ENV", &env.prefix);
+    }
+    cmd.env("PYTHONUNBUFFERED", "1");
+}
+
+/// Detect simple standalone `cd [target]` commands (without shell metacharacters) so we can
+/// validate cwd confinement immediately without even spawning a shell.
+fn parse_standalone_cd(command: &str) -> Option<Option<String>> {
+    let trimmed = command.trim();
+    if trimmed.contains('\n')
+        || trimmed.contains(';')
+        || trimmed.contains('&')
+        || trimmed.contains('|')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+    {
+        return None;
+    }
+    if trimmed == "cd" {
+        return Some(None);
+    }
+    let rest = trimmed.strip_prefix("cd ")?.trim();
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let unquoted = if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
+        || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
+    {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    Some(Some(unquoted.to_string()))
+}
+
+fn expand_cd_target(current_cwd: &Path, raw_target: Option<&str>, fallback_root: &Path) -> PathBuf {
+    match raw_target.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("~") => std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| fallback_root.to_path_buf()),
+        Some(target) => {
+            if let Some(rest) = target.strip_prefix("~/") {
+                if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+                    return PathBuf::from(home).join(rest);
+                }
+            }
+            let p = PathBuf::from(target);
+            if p.is_absolute() {
+                p
+            } else {
+                current_cwd.join(p)
+            }
+        }
+    }
+}
+
+/// Extract the trailing CWD sentinel line from stdout if present, returning `(clean_stdout, parsed_cwd)`.
+fn extract_cwd_sentinel(stdout: &str, marker_prefix: &str, marker_suffix: &str) -> (String, Option<PathBuf>) {
+    if let Some(start_idx) = stdout.rfind(marker_prefix) {
+        let after_prefix = &stdout[start_idx + marker_prefix.len()..];
+        if let Some(end_rel) = after_prefix.find(marker_suffix) {
+            let raw_path = after_prefix[..end_rel].trim();
+            let parsed = if raw_path.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(raw_path))
+            };
+            // Trim the sentinel (and optional leading newline right before it).
+            let mut clean_end = start_idx;
+            if clean_end > 0 && stdout.as_bytes()[clean_end - 1] == b'\n' {
+                clean_end -= 1;
+            }
+            let tail_start = start_idx + marker_prefix.len() + end_rel + marker_suffix.len();
+            let tail = stdout[tail_start..].trim_start_matches(['\r', '\n']);
+            let mut cleaned = String::with_capacity(clean_end + tail.len());
+            cleaned.push_str(&stdout[..clean_end]);
+            if !tail.is_empty() {
+                if !cleaned.is_empty() && !cleaned.ends_with('\n') {
+                    cleaned.push('\n');
+                }
+                cleaned.push_str(tail);
+            }
+            return (cleaned, parsed);
+        }
+    }
+    (stdout.to_string(), None)
+}
+
+/// `GET /api/terminal/sessions`
+pub async fn list_sessions_handler(State(state): State<AppState>) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    let loopback_bind = jupyter_bridge::is_loopback_bind_addr(&bind_addr);
+    let policy = state.terminal.execution_policy(&bind_addr);
+    let enabled = policy.is_ok();
+    let disabled_reason = policy.err();
+
+    let (sessions, allowed_roots, active_env) = if enabled {
+        let mut list: Vec<TerminalSessionSummary> = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned")
+            .values()
+            .map(|s| s.summary())
+            .collect();
+        list.sort_by_key(|s| s.created_at_ms);
+        let roots = state
+            .terminal
+            .allowed_roots()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let env_name = state.terminal.resolve_python_env(None).map(|e| e.name);
+        (list, roots, env_name)
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
+
+    Json(ListTerminalSessionsResponse {
+        enabled,
+        requires_auth: state.auth_token.is_some(),
+        loopback_bind,
+        active_env,
+        allowed_roots,
+        snippets: quick_command_snippets(),
+        sessions,
+        disabled_reason,
+    })
+    .into_response()
+}
+
+/// `POST /api/terminal/sessions`
+pub async fn create_session_handler(
+    State(state): State<AppState>,
+    payload: Option<Json<CreateTerminalSessionRequest>>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let req = payload.map(|Json(v)| v).unwrap_or_default();
+    let allowed_roots = state.terminal.allowed_roots();
+
+    let target_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => PathBuf::from(raw),
+        None => state.terminal.default_cwd(),
+    };
+    let cwd = match validate_confined_cwd(&target_cwd, &allowed_roots) {
+        Ok(valid) => valid,
+        Err(err) => return confinement_error_response(err),
+    };
+
+    let activate_env = req.activate_env.unwrap_or(true);
+    let python_env = if activate_env {
+        state
+            .terminal
+            .resolve_python_env(req.python_env.as_deref())
+    } else {
+        None
+    };
+
+    let seq = state
+        .terminal
+        .next_session_seq
+        .fetch_add(1, Ordering::Relaxed);
+    let id = format!("term-{seq}");
+    let label = req
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(48).collect::<String>())
+        .unwrap_or_else(|| format!("Shell {seq}"));
+
+    let session = Arc::new(TerminalSession::new(
+        id.clone(),
+        label,
+        cwd,
+        activate_env,
+        python_env,
+    ));
+
+    {
+        let mut sessions = state
+            .terminal
+            .sessions
+            .write()
+            .expect("terminal sessions lock poisoned");
+        if sessions.len() >= MAX_TERMINAL_SESSIONS {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!("Maximum concurrent terminal sessions ({MAX_TERMINAL_SESSIONS}) reached. Close a tab before creating another.")
+                })),
+            )
+                .into_response();
+        }
+        sessions.insert(id, Arc::clone(&session));
+    }
+
+    let summary = session.summary();
+    (StatusCode::CREATED, Json(summary)).into_response()
+}
+
+/// `GET /api/terminal/sessions/{id}/output`
+pub async fn session_output_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<SessionOutputQuery>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let session = {
+        let sessions = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned");
+        sessions.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    let guard = session.inner.lock().expect("terminal session lock poisoned");
+    let resp = SessionOutputResponse {
+        session_id: session.id.clone(),
+        label: guard.label.clone(),
+        cwd: guard.cwd.to_string_lossy().to_string(),
+        active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+        running: guard.running,
+        chunks: guard.ring.since(query.since_seq),
+        next_seq: guard.ring.next_seq(),
+        dropped_chunks: guard.ring.dropped_chunks(),
+        total_bytes: guard.ring.total_bytes(),
+        max_bytes: guard.ring.max_bytes(),
+    };
+    Json(resp).into_response()
+}
+
+/// `POST /api/terminal/sessions/{id}/cancel`
+pub async fn session_cancel_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let session = {
+        let sessions = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned");
+        sessions.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    let cancelled = session.cancel_active();
+    Json(json!({
+        "session_id": id,
+        "cancelled": cancelled,
+    }))
+    .into_response()
+}
+
+/// `POST /api/terminal/sessions/{id}/clear`
+pub async fn session_clear_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let session = {
+        let sessions = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned");
+        sessions.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    let next_seq = {
+        let mut guard = session.inner.lock().expect("terminal session lock poisoned");
+        guard.ring.clear();
+        guard.updated_at_ms = now_epoch_ms();
+        guard.ring.next_seq()
+    };
+    Json(json!({
+        "session_id": id,
+        "cleared": true,
+        "next_seq": next_seq,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/terminal/sessions/{id}`
+pub async fn delete_session_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let removed = {
+        let mut sessions = state
+            .terminal
+            .sessions
+            .write()
+            .expect("terminal sessions lock poisoned");
+        sessions.remove(&id)
+    };
+    let Some(session) = removed else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    let cancelled_active = session.cancel_active();
+    drop(session);
+
+    Json(json!({
+        "deleted": true,
+        "session_id": id,
+        "cancelled_active": cancelled_active,
+    }))
+    .into_response()
+}
+
+/// `POST /api/terminal/sessions/{id}/exec`
+pub async fn session_exec_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SessionExecRequest>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let command = req.command.trim();
+    if command.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not be empty." })),
+        )
+            .into_response();
+    }
+    if command.len() > MAX_COMMAND_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Command exceeds maximum length of {MAX_COMMAND_BYTES} bytes.")
+            })),
+        )
+            .into_response();
+    }
+
+    let session = {
+        let sessions = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned");
+        sessions.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    if req.cancel_running {
+        let _ = session.cancel_active();
+    }
+
+    let _exec_guard = session.exec_lock.lock().await;
+    let allowed_roots = state.terminal.allowed_roots();
+
+    // Determine effective starting cwd (validating any explicit override against allowed roots).
+    let (start_cwd, active_env_cfg, command_id, cancel_token) = {
+        let mut guard = session.inner.lock().expect("terminal session lock poisoned");
+        let base_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => match validate_confined_cwd(Path::new(raw), &allowed_roots) {
+                Ok(valid) => {
+                    guard.cwd = valid.clone();
+                    valid
+                }
+                Err(err) => return confinement_error_response(err),
+            },
+            None => guard.cwd.clone(),
+        };
+
+        guard.command_seq = guard.command_seq.saturating_add(1);
+        let cmd_id = guard.command_seq;
+        guard.ring.push(cmd_id, "command", command.to_string());
+        guard.updated_at_ms = now_epoch_ms();
+
+        // Fast-path standalone `cd` commands with strict confinement enforcement.
+        if let Some(cd_target) = parse_standalone_cd(command) {
+            let fallback = allowed_roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| base_cwd.clone());
+            let candidate = expand_cd_target(&base_cwd, cd_target.as_deref(), &fallback);
+            match validate_confined_cwd(&candidate, &allowed_roots) {
+                Ok(new_cwd) => {
+                    guard.cwd = new_cwd.clone();
+                    guard.last_exit_code = Some(0);
+                    let next_seq = guard.ring.next_seq();
+                    return Json(SessionExecResponse {
+                        session_id: session.id.clone(),
+                        command_id: cmd_id,
+                        command: command.to_string(),
+                        cwd: new_cwd.to_string_lossy().to_string(),
+                        active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 0,
+                        next_seq,
+                    })
+                    .into_response();
+                }
+                Err(err) => {
+                    let msg = match err {
+                        CwdConfinementError::NotFound(m)
+                        | CwdConfinementError::OutsideAllowedRoots(m) => m,
+                    };
+                    guard.last_exit_code = Some(1);
+                    guard.ring.push(cmd_id, "stderr", msg.clone());
+                    let next_seq = guard.ring.next_seq();
+                    return Json(SessionExecResponse {
+                        session_id: session.id.clone(),
+                        command_id: cmd_id,
+                        command: command.to_string(),
+                        cwd: base_cwd.to_string_lossy().to_string(),
+                        active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: msg,
+                        truncated: false,
+                        timed_out: false,
+                        cancelled: false,
+                        duration_ms: 0,
+                        next_seq,
+                    })
+                    .into_response();
+                }
+            }
+        }
+
+        let token = CancellationToken::new();
+        guard.running = true;
+        guard.active_command = Some(command.to_string());
+        guard.active_cancel = Some(token.clone());
+        let env_cfg = if guard.activate_env {
+            guard.python_env.clone()
+        } else {
+            None
+        };
+        (base_cwd, env_cfg, cmd_id, token)
+    };
+
+    let mut session_drop_guard = SessionExecDropGuard::new(Arc::clone(&session));
+
+    let timeout_secs = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(1, MAX_TIMEOUT_SECS);
+    let shell = resolve_shell();
+
+    let marker_prefix = format!("__CGS_CWD_{}_{}__", std::process::id(), command_id);
+    let marker_suffix = "__END__";
+
+    let mut cmd = Command::new(&shell);
+    #[cfg(windows)]
+    {
+        cmd.arg("/C").arg(command);
+    }
+    #[cfg(not(windows))]
+    {
+        let wrapped = format!(
+            "{{ {command}\n}}; __cgs_rc=$?; printf '\\n{marker_prefix}%s{marker_suffix}\\n' \"$PWD\"; exit $__cgs_rc"
+        );
+        cmd.arg("-c").arg(wrapped);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    cmd.current_dir(&start_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    for (k, _) in std::env::vars() {
+        if should_redact_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+    if let Some(ref env) = active_env_cfg {
+        apply_python_env(&mut cmd, env);
+    }
+
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            session_drop_guard.disarm();
+            if let Ok(mut guard) = session.inner.lock() {
+                guard.running = false;
+                guard.active_command = None;
+                guard.active_cancel = None;
+                guard
+                    .ring
+                    .push(command_id, "stderr", format!("Failed to spawn shell: {err}"));
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Failed to spawn local shell: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let child_pid = child.id();
+    if let Some(pid) = child_pid {
+        session.active_pgid.store(pid, Ordering::Release);
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_session = Arc::clone(&session);
+    let stdout_marker_prefix = marker_prefix.clone();
+    let stdout_marker_suffix = marker_suffix.to_string();
+    let stdout_task = tokio::spawn(async move {
+        match stdout_pipe {
+            Some(pipe) => {
+                read_bounded_streaming(
+                    pipe,
+                    MAX_OUTPUT_BYTES,
+                    stdout_session,
+                    command_id,
+                    "stdout",
+                    Some((stdout_marker_prefix, stdout_marker_suffix)),
+                )
+                .await
+            }
+            None => (Vec::new(), false),
+        }
+    });
+    let stderr_session = Arc::clone(&session);
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(pipe) => {
+                read_bounded_streaming(
+                    pipe,
+                    MAX_OUTPUT_BYTES,
+                    stderr_session,
+                    command_id,
+                    "stderr",
+                    None,
+                )
+                .await
+            }
+            None => (Vec::new(), false),
+        }
+    });
+
+    let mut guard = ProcessGroupGuard::new(
+        child_pid,
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    );
+
+    let (exit_code, timed_out, cancelled) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
+            match res {
+                Ok(Ok(status)) => (status.code(), false, false),
+                Ok(Err(_)) => (None, false, false),
+                Err(_) => {
+                    guard.kill_group();
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                    (None, true, false)
+                }
+            }
+        }
+        _ = cancel_token.cancelled() => {
+            guard.kill_group();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            (None, false, true)
+        }
+    };
+
+    session.active_pgid.store(0, Ordering::Release);
+
+    let drain_budget = if timed_out || cancelled {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(2)
+    };
+    let ((mut stdout_bytes, stdout_trunc), (mut stderr_bytes, stderr_trunc)) =
+        match tokio::time::timeout(drain_budget, async {
+            let (out, err) = tokio::join!(stdout_task, stderr_task);
+            (out.unwrap_or_default(), err.unwrap_or_default())
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                guard.kill_group();
+                guard.abort_readers();
+                ((Vec::new(), false), (Vec::new(), false))
+            }
+        };
+
+    if timed_out || cancelled {
+        guard.kill_group();
+        guard.abort_readers();
+    }
+    guard.disarm();
+
+    let mut truncated = stdout_trunc || stderr_trunc;
+    if stdout_bytes.len().saturating_add(stderr_bytes.len()) > MAX_OUTPUT_BYTES {
+        truncated = true;
+        if stdout_bytes.len() > MAX_OUTPUT_BYTES {
+            stdout_bytes.truncate(MAX_OUTPUT_BYTES);
+            stderr_bytes.clear();
+        } else {
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(stdout_bytes.len());
+            stderr_bytes.truncate(remaining);
+        }
+    }
+
+    let raw_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let (stdout_clean, maybe_new_cwd) =
+        extract_cwd_sentinel(&raw_stdout, &marker_prefix, marker_suffix);
+    let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    let (final_cwd, active_env_name, next_seq) = {
+        let mut inner = session.inner.lock().expect("terminal session lock poisoned");
+        inner.running = false;
+        inner.active_command = None;
+        inner.active_cancel = None;
+        inner.last_exit_code = exit_code;
+        inner.updated_at_ms = now_epoch_ms();
+
+        if let Some(parsed_cwd) = maybe_new_cwd {
+            match validate_confined_cwd(&parsed_cwd, &allowed_roots) {
+                Ok(valid_cwd) => {
+                    inner.cwd = valid_cwd;
+                }
+                Err(_) => {
+                    let note = format!(
+                        "Working directory change rejected: '{}' is outside allowed workspace roots.",
+                        parsed_cwd.display()
+                    );
+                    if !stderr_str.is_empty() && !stderr_str.ends_with('\n') {
+                        stderr_str.push('\n');
+                    }
+                    stderr_str.push_str(&note);
+                    inner.ring.push(command_id, "stderr", note);
+                }
+            }
+        }
+
+        if cancelled {
+            inner
+                .ring
+                .push(command_id, "system", "Command cancelled.".to_string());
+        } else if timed_out {
+            inner.ring.push(
+                command_id,
+                "system",
+                format!("Command timed out after {timeout_secs}s."),
+            );
+        }
+
+        session_drop_guard.disarm();
+
+        (
+            inner.cwd.to_string_lossy().to_string(),
+            inner.python_env.as_ref().map(|e| e.name.clone()),
+            inner.ring.next_seq(),
+        )
+    };
+
+    Json(SessionExecResponse {
+        session_id: session.id.clone(),
+        command_id,
+        command: command.to_string(),
+        cwd: final_cwd,
+        active_env: active_env_name,
+        exit_code,
+        stdout: stdout_clean,
+        stderr: stderr_str,
+        truncated,
+        timed_out,
+        cancelled,
+        duration_ms,
+        next_seq,
+    })
+    .into_response()
 }
 
 #[cfg(test)]
@@ -942,6 +2519,578 @@ mod tests {
         assert!(
             !is_pid_alive(bg_pid),
             "backgrounded child pid {bg_pid} survived client disconnect drop guard"
+        );
+    }
+
+    #[test]
+    fn quick_command_snippets_include_required_astro_and_slurm_workflows() {
+        let snippets = quick_command_snippets();
+        let commands: Vec<&str> = snippets.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(
+            commands,
+            vec![
+                "squeue --me",
+                "sinfo -s",
+                r#"python3 -c "import yt; print(yt.__version__)""#,
+                "cgs-cli --help",
+                "ls -lh",
+            ]
+        );
+    }
+
+    #[test]
+    fn ring_buffer_enforces_byte_and_chunk_bounds_and_since_cursor() {
+        let mut ring = TerminalRingBuffer::new(1024, 8);
+        for i in 1..=12 {
+            ring.push(i, "stdout", format!("line-{i:02}-{}", "x".repeat(120)));
+        }
+        assert!(ring.total_bytes() <= 1024);
+        assert!(ring.len() <= 8);
+        assert!(ring.dropped_chunks() >= 4);
+
+        let all = ring.since(None);
+        assert!(!all.is_empty());
+        let last_seq = all.last().unwrap().seq;
+        let tail = ring.since(Some(last_seq - 1));
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].seq, last_seq);
+
+        // Single oversized UTF-8 chunk is safely truncated on a char boundary.
+        let big = "α".repeat(900);
+        ring.push(99, "stdout", big);
+        assert!(ring.total_bytes() <= 1024);
+        ring.clear();
+        assert!(ring.is_empty());
+        assert_eq!(ring.total_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_sessions_lifecycle_cwd_tracking_and_confinement() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-confined");
+        let allowed_sub = root.join("workspace_a");
+        let nested_sub = allowed_sub.join("runs");
+        let forbidden_sibling = root.join("outside_secret");
+        std::fs::create_dir_all(&nested_sub).unwrap();
+        std::fs::create_dir_all(&forbidden_sibling).unwrap();
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(allowed_sub.clone())
+            .with_allowed_roots_override(vec![allowed_sub.clone()]);
+        let app = build_router(state);
+
+        // 1. Creating a session outside allowed roots -> 403 Forbidden
+        let bad_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "label": "Escape",
+                            "cwd": forbidden_sibling.to_string_lossy(),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_create.status(), StatusCode::FORBIDDEN);
+
+        // 2. Creating a valid session inside allowed roots -> 201 Created
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"Astro Shell"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created = read_json(create_resp).await;
+        let session_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["label"], "Astro Shell");
+
+        // 3. List sessions includes created session & quick snippets
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = read_json(list_resp).await;
+        assert_eq!(list_body["enabled"], true);
+        assert_eq!(list_body["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(list_body["snippets"].as_array().unwrap().len(), 5);
+
+        // 4. Valid standalone `cd runs` updates persistent cwd
+        let cd_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"cd runs"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cd_ok.status(), StatusCode::OK);
+        let cd_ok_body = read_json(cd_ok).await;
+        assert_eq!(cd_ok_body["exit_code"], 0);
+        assert_eq!(
+            PathBuf::from(cd_ok_body["cwd"].as_str().unwrap()),
+            std::fs::canonicalize(&nested_sub).unwrap()
+        );
+
+        // 5. Standalone `cd ../..` escaping allowed roots is rejected and cwd stays in `runs`
+        let cd_escape = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"cd ../.."}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cd_escape.status(), StatusCode::OK);
+        let cd_escape_body = read_json(cd_escape).await;
+        assert_eq!(cd_escape_body["exit_code"], 1);
+        assert!(cd_escape_body["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("outside allowed"));
+        assert_eq!(
+            PathBuf::from(cd_escape_body["cwd"].as_str().unwrap()),
+            std::fs::canonicalize(&nested_sub).unwrap()
+        );
+
+        // 6. Compound command escaping cwd keeps confined cwd and appends stderr warning
+        let compound_escape = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "command": format!("cd '{}' && echo ran", forbidden_sibling.display()),
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(compound_escape.status(), StatusCode::OK);
+        let compound_body = read_json(compound_escape).await;
+        assert_eq!(compound_body["stdout"].as_str().unwrap().trim(), "ran");
+        assert!(compound_body["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("outside allowed"));
+        assert_eq!(
+            PathBuf::from(compound_body["cwd"].as_str().unwrap()),
+            std::fs::canonicalize(&nested_sub).unwrap()
+        );
+
+        // 7. Fetch buffered output via GET /output and clear via POST /clear
+        let out_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_resp.status(), StatusCode::OK);
+        let out_body = read_json(out_resp).await;
+        assert!(!out_body["chunks"].as_array().unwrap().is_empty());
+
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/clear"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+
+        // 8. Delete session -> 200 OK, subsequent GET /output -> 404 Not Found
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/terminal/sessions/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_body = read_json(del_resp).await;
+        assert_eq!(del_body["deleted"], true);
+
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn terminal_session_activates_configured_python_mamba_env() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-pyenv");
+        let work_dir = root.join("work");
+        let env_prefix = root.join("mamba-astro");
+        let env_bin = env_prefix.join("bin");
+        let conda_meta = env_prefix.join("conda-meta");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&env_bin).unwrap();
+        std::fs::create_dir_all(&conda_meta).unwrap();
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(work_dir.clone())
+            .with_allowed_roots_override(vec![work_dir.clone()])
+            .with_python_env_override(env_prefix.clone());
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"activate_env":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created = read_json(create_resp).await;
+        let session_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["active_env"], "mamba-astro");
+
+        let exec_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"command":"printf '%s|%s' \"$CONDA_DEFAULT_ENV\" \"$PATH\""}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let body = read_json(exec_resp).await;
+        let out = body["stdout"].as_str().unwrap();
+        assert!(out.starts_with("mamba-astro|"), "unexpected stdout: {out}");
+        assert!(
+            out.contains(&std::fs::canonicalize(&env_bin).unwrap().to_string_lossy().to_string()),
+            "expected activated env bin dir in PATH: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_sessions_enforce_auth_and_loopback_policy() {
+        // 1. Auth token required
+        let auth_state = test_state()
+            .with_terminal_enabled(true)
+            .with_auth_token("phase-c1-secret");
+        let auth_app = build_router(auth_state);
+        let unauth = auth_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Non-loopback rejected with 403
+        let non_loopback = test_state().with_terminal_enabled(true);
+        non_loopback.notebook.set_bind_addr("0.0.0.0:8790");
+        let nl_app = build_router(non_loopback);
+        let nl_resp = nl_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nl_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_session_cancel_and_delete_kill_background_process_group() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-cancel");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(root.clone())
+            .with_allowed_roots_override(vec![root.clone()]);
+        let app = build_router(state);
+
+        // Create session
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"Cancel Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let pid_file = root.join("bg_cancel.pid");
+        let pid_tmp = root.join("bg_cancel.pid.tmp");
+        let cmd = format!(
+            "sleep 300 & pid=$!; echo \"$pid\" > '{}' && mv '{}' '{}'; wait",
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display()
+        );
+
+        let exec_app = app.clone();
+        let exec_sid = session_id.clone();
+        let exec_handle = tokio::spawn(async move {
+            exec_app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "command": cmd, "timeout_secs": 30 }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        let mut bg_pid: Option<i32> = None;
+        while Instant::now() < wait_deadline {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = raw.trim().parse::<i32>() {
+                    if parsed > 1 {
+                        bg_pid = Some(parsed);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let bg_pid = bg_pid.expect("background child pid should be written before cancel");
+
+        // Cancel via POST /api/terminal/sessions/{id}/cancel
+        let cancel_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        let cancel_body = read_json(cancel_resp).await;
+        assert_eq!(cancel_body["cancelled"], true);
+
+        let exec_resp = exec_handle.await.unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_body = read_json(exec_resp).await;
+        assert_eq!(exec_body["cancelled"], true);
+
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while is_pid_alive(bg_pid) && Instant::now() < kill_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !is_pid_alive(bg_pid),
+            "background child pid {bg_pid} survived session cancellation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_streams_output_incrementally_while_running() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-stream");
+        let _ = std::fs::create_dir_all(&root);
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(root.clone())
+            .with_allowed_roots_override(vec![root.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"StreamTest"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let exec_app = app.clone();
+        let exec_sid = session_id.clone();
+        let exec_handle = tokio::spawn(async move {
+            exec_app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "command": "printf 'progress-step-1\\n'; sleep 0.6; printf 'progress-step-2\\n'",
+                                "timeout_secs": 15
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_incremental_while_running = false;
+        while Instant::now() < deadline {
+            let out_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(out_resp.status(), StatusCode::OK);
+            let out_body = read_json(out_resp).await;
+            let running = out_body["running"].as_bool().unwrap_or(false);
+            let stdout_text: String = out_body["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["stream"] == "stdout")
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            if running && stdout_text.contains("progress-step-1") {
+                saw_incremental_while_running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            saw_incremental_while_running,
+            "expected incremental stdout chunk in ring buffer while running == true"
+        );
+
+        let exec_resp = exec_handle.await.unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_body = read_json(exec_resp).await;
+        assert_eq!(exec_body["exit_code"], 0);
+        assert!(exec_body["stdout"].as_str().unwrap().contains("progress-step-1"));
+        assert!(exec_body["stdout"].as_str().unwrap().contains("progress-step-2"));
+
+        // Verify final ring output has both steps and no leaked CWD sentinel
+        let final_out = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let final_body = read_json(final_out).await;
+        assert_eq!(final_body["running"], false);
+        let all_stdout: String = final_body["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["stream"] == "stdout")
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        assert!(all_stdout.contains("progress-step-1"));
+        assert!(all_stdout.contains("progress-step-2"));
+        assert!(
+            !all_stdout.contains("__CGS_CWD_"),
+            "CWD sentinel leaked into streamed ring output: {all_stdout}"
         );
     }
 }
