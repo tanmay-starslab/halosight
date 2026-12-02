@@ -199,6 +199,7 @@ export interface CommandPaletteActions {
   onOpenEnzoGrackleToolkit?: () => void;
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
+  onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -1098,6 +1099,15 @@ export class CommandPalette {
       'galpy toolkit dual engine galactic dynamics orbits mwpotential2014 action angle streams',
       31,
       () => this.extraActions.onOpenGalpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'linetools CGM Absorption Line Studio',
+      'Dual-Engine Toolkit — Morton 2003 / Cashman+17 catalog, velocity stacks, AODM N_a(v), W_r & multi-ion AbsSystem',
+      'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
+      31,
+      () => this.extraActions.onOpenLinetoolsToolkit?.(),
     );
     this.pushItem(
       items,

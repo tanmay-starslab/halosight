@@ -97,6 +97,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "gizmo-fire",
     "halotools",
     "lenstronomy",
+    "linetools",
     "mesa",
     "phoebe",
     "ppxf",
@@ -1263,3 +1264,17 @@ class CgsClient:
         """Run a HaloSight dual-engine toolkit (`POST /api/toolkits/{toolkit_id}/run`)."""
         slug = validate_toolkit_id(toolkit_id)
         return self._request_json("POST", f"/api/toolkits/{slug}/run", dict(payload) if payload is not None else {})
+
+    def linetools_status(self) -> dict[str, Any]:
+        """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
+        return self.toolkit_status("linetools")
+
+    def run_linetools(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine linetools UV/optical absorption line analysis (`POST /api/toolkits/linetools/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("linetools", body)

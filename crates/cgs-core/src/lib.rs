@@ -78,6 +78,7 @@ pub mod jwst_nebular;
 pub mod kinematics;
 pub mod lensing;
 pub mod lenstronomy_toolkit;
+pub mod linetools_toolkit;
 pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
