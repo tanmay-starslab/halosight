@@ -27,6 +27,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import math
 import os
 import re
 import sys
@@ -233,14 +234,14 @@ def _safe_default_json(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):
-            return None
-        return value
+        return value if math.isfinite(value) else None
     if isinstance(value, (list, tuple)) and len(value) <= 32:
         items = []
         for item in value:
-            if item is None or isinstance(item, (bool, int, float, str)):
+            if item is None or isinstance(item, (bool, int, str)):
                 items.append(item)
+            elif isinstance(item, float):
+                items.append(item if math.isfinite(item) else None)
             else:
                 return None
         return items
@@ -531,6 +532,239 @@ def _to_json_safe(obj: Any, depth: int = 0) -> Any:
     return repr(obj)[:1024]
 
 
+_OUTPUT_PATH_KEYS: frozenset[str] = frozenset(
+    {
+        "output",
+        "output_path",
+        "output_file",
+        "output_dir",
+        "output_filename",
+        "output_prefix",
+        "out_path",
+        "out_file",
+        "out_dir",
+        "outfile",
+        "outdir",
+        "save_path",
+        "save_file",
+        "save_to",
+        "savefile",
+        "dest",
+        "destination",
+        "dest_path",
+        "export_path",
+        "write_path",
+        "target_path",
+        "log_file",
+        "logfile",
+        "archive_file",
+        "cache_dir",
+        "working_dir",
+        "workdir",
+        "cwd",
+        "prefix",
+    }
+)
+_OUTPUT_PATH_SUFFIXES: tuple[str, ...] = (
+    "_out",
+    "_outfile",
+    "_outdir",
+    "_output",
+    "_output_path",
+    "_output_dir",
+    "_output_file",
+    "_save_path",
+    "_dest",
+    "_destination",
+)
+_INPUT_PATH_KEYS: frozenset[str] = frozenset(
+    {
+        "path",
+        "file",
+        "filename",
+        "filepath",
+        "file_path",
+        "fn",
+        "fname",
+        "input",
+        "input_path",
+        "input_file",
+        "input_dir",
+        "infile",
+        "indir",
+        "dataset",
+        "dataset_path",
+        "data_path",
+        "data_dir",
+        "data_file",
+        "dir",
+        "directory",
+        "folder",
+        "snapshot",
+        "snapshot_path",
+        "snap",
+        "catalog",
+        "catalog_path",
+        "table",
+        "table_path",
+        "spectrum",
+        "spectrum_path",
+        "model_path",
+        "config",
+        "config_path",
+        "param_file",
+        "parameter_file",
+        "hdf5",
+        "fits",
+        "fits_file",
+        "h5_file",
+        "ray_file",
+        "lightray_file",
+        "cube_path",
+        "map_path",
+        "mask_path",
+        "weights_path",
+        "src",
+        "source_path",
+    }
+)
+_INPUT_PATH_SUFFIXES: tuple[str, ...] = (
+    "_path",
+    "_file",
+    "_filename",
+    "_filepath",
+    "_dir",
+    "_directory",
+    "_folder",
+    "_hdf5",
+    "_fits",
+    "_h5",
+    "_csv",
+    "_txt",
+    "_dat",
+)
+
+
+def _is_output_path_key(key: str) -> bool:
+    low = key.lower()
+    return low in _OUTPUT_PATH_KEYS or low.endswith(_OUTPUT_PATH_SUFFIXES)
+
+
+def _is_input_path_key(key: str) -> bool:
+    low = key.lower()
+    return low in _INPUT_PATH_KEYS or low.endswith(_INPUT_PATH_SUFFIXES)
+
+
+def _parse_allowed_roots(allowed_roots: list[Path] | None = None) -> list[Path]:
+    if allowed_roots is not None:
+        return [p.resolve() for p in allowed_roots]
+    raw = os.environ.get("CGS_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return []
+    roots: list[Path] = []
+    for entry in raw.split(os.pathsep):
+        entry = entry.strip()
+        if entry:
+            try:
+                roots.append(Path(entry).resolve())
+            except OSError:
+                continue
+    return roots
+
+
+def _is_within_roots(target: Path, roots: list[Path]) -> bool:
+    for root in roots:
+        try:
+            target.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _confine_kwarg_value(
+    key: str | None,
+    val: Any,
+    allowed_roots: list[Path],
+    output_dir: Path | None,
+    depth: int = 0,
+) -> Any:
+    if depth > 12:
+        raise ValidationError("kwargs nesting depth exceeds maximum allowed limit")
+    if isinstance(val, dict):
+        return {
+            k: _confine_kwarg_value(str(k), v, allowed_roots, output_dir, depth + 1)
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [
+            _confine_kwarg_value(key, item, allowed_roots, output_dir, depth + 1)
+            for item in val
+        ]
+    if isinstance(val, str):
+        trimmed = val.strip()
+        if "\x00" in trimmed:
+            raise ValidationError("kwargs string contains NUL byte")
+        if key and _is_output_path_key(key):
+            if not trimmed:
+                raise ValidationError(f"Output path kwarg {key!r} cannot be empty")
+            if (
+                trimmed.startswith(("/", "\\", "~"))
+                or (len(trimmed) >= 2 and trimmed[1] == ":")
+                or ".." in Path(trimmed).parts
+            ):
+                raise ValidationError(
+                    f"Output path kwarg {key!r} must be a relative path confined to the job artifact directory",
+                    code="path_not_confined",
+                )
+            if output_dir is not None:
+                resolved_out = (output_dir / trimmed).resolve()
+                if not _is_within_roots(resolved_out, [output_dir.resolve()]):
+                    raise ValidationError(
+                        f"Output path kwarg {key!r} escapes the job artifact directory",
+                        code="path_not_confined",
+                    )
+            return trimmed
+        if key and _is_input_path_key(key) and trimmed:
+            if ".." in Path(trimmed).parts:
+                raise ValidationError(
+                    f"Path traversal ('..') is not permitted in kwarg {key!r}",
+                    code="path_not_confined",
+                )
+            if allowed_roots:
+                expanded = Path(trimmed).expanduser()
+                try:
+                    resolved = expanded.resolve(strict=True)
+                except OSError as exc:
+                    raise ValidationError(
+                        f"Input path kwarg {key!r} does not exist",
+                        code="path_not_confined",
+                    ) from exc
+                if not _is_within_roots(resolved, allowed_roots):
+                    raise ValidationError(
+                        f"Input path kwarg {key!r} is outside allowed user data roots",
+                        code="path_not_confined",
+                    )
+                return str(resolved)
+            return trimmed
+        if trimmed in ("..",) or "../" in trimmed or "..\\" in trimmed or trimmed.endswith("/.."):
+            raise ValidationError(
+                "Path traversal ('..') is not permitted in kwargs",
+                code="path_not_confined",
+            )
+        if allowed_roots and (trimmed == "~" or trimmed.startswith(("~/", "/"))):
+            expanded = Path(trimmed).expanduser()
+            if expanded.exists():
+                resolved = expanded.resolve()
+                if not _is_within_roots(resolved, allowed_roots):
+                    raise ValidationError(
+                        "Path argument in kwargs is outside allowed user data roots",
+                        code="path_not_confined",
+                    )
+                return str(resolved)
+    return val
+
+
 def run_upstream(
     module: str,
     method: str,
@@ -551,6 +785,10 @@ def run_upstream(
         kwargs = {}
     if not isinstance(kwargs, dict):
         raise ValidationError("kwargs must be a JSON object")
+
+    allowed_roots = _parse_allowed_roots()
+    out_path_obj = Path(output_dir).resolve() if output_dir else None
+    kwargs = _confine_kwarg_value(None, kwargs, allowed_roots, out_path_obj)
 
     spec = importlib.util.find_spec(root_pkg)
     if spec is None:
@@ -594,16 +832,22 @@ def run_upstream(
         except (TypeError, ValueError):
             pass
 
-    if output_dir:
-        out_path = Path(output_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
-        os.environ["CGS_OUTPUT_DIR"] = str(out_path)
+    prev_cwd: Path | None = None
+    if out_path_obj is not None:
+        out_path_obj.mkdir(parents=True, exist_ok=True)
+        os.environ["CGS_OUTPUT_DIR"] = str(out_path_obj)
+        prev_cwd = Path.cwd()
+        os.chdir(out_path_obj)
 
     print(
         f"[halosight] invoking {norm_module}.{'.'.join(symbol_parts)} (toolkit={toolkit_id})",
         flush=True,
     )
-    result = target(*call_args, **call_kwargs)
+    try:
+        result = target(*call_args, **call_kwargs)
+    finally:
+        if prev_cwd is not None:
+            os.chdir(prev_cwd)
     safe_result = _to_json_safe(result)
 
     payload: dict[str, Any] = {
@@ -617,8 +861,8 @@ def run_upstream(
         "result": safe_result,
     }
 
-    if output_dir:
-        result_file = Path(output_dir) / "result.json"
+    if out_path_obj is not None:
+        result_file = out_path_obj / "result.json"
         encoded = json.dumps(payload, indent=2, default=str)
         if len(encoded.encode("utf-8")) > MAX_RESULT_JSON_BYTES:
             payload["result"] = repr(result)[:1024]

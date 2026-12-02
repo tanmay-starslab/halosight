@@ -458,13 +458,13 @@ pub fn validate_upstream_symbol(raw: &str) -> Result<String, String> {
 pub fn locate_inspect_script(override_path: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
         if p.is_file() {
-            return Ok(p.to_path_buf());
+            return Ok(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         }
     }
     if let Ok(env_path) = std::env::var("CGS_UPSTREAM_INSPECT_SCRIPT") {
         let p = PathBuf::from(env_path.trim());
         if p.is_file() {
-            return Ok(p);
+            return Ok(std::fs::canonicalize(&p).unwrap_or(p));
         }
     }
     let candidates = [
@@ -475,7 +475,7 @@ pub fn locate_inspect_script(override_path: Option<&Path>) -> Result<PathBuf, St
     ];
     for c in candidates {
         if c.is_file() {
-            return Ok(c);
+            return Ok(std::fs::canonicalize(&c).unwrap_or(c));
         }
     }
     Err(
@@ -569,6 +569,268 @@ pub fn validate_upstream_local_path(
         ));
     }
     Ok(canon)
+}
+
+fn is_output_path_kwarg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "output"
+            | "output_path"
+            | "output_file"
+            | "output_dir"
+            | "output_filename"
+            | "output_prefix"
+            | "out_path"
+            | "out_file"
+            | "out_dir"
+            | "outfile"
+            | "outdir"
+            | "save_path"
+            | "save_file"
+            | "save_to"
+            | "savefile"
+            | "dest"
+            | "destination"
+            | "dest_path"
+            | "export_path"
+            | "write_path"
+            | "target_path"
+            | "log_file"
+            | "logfile"
+            | "archive_file"
+            | "cache_dir"
+            | "working_dir"
+            | "workdir"
+            | "cwd"
+            | "prefix"
+    ) || lower.ends_with("_out")
+        || lower.ends_with("_outfile")
+        || lower.ends_with("_outdir")
+        || lower.ends_with("_output")
+        || lower.ends_with("_output_path")
+        || lower.ends_with("_output_dir")
+        || lower.ends_with("_output_file")
+        || lower.ends_with("_save_path")
+        || lower.ends_with("_dest")
+        || lower.ends_with("_destination")
+}
+
+fn is_input_path_kwarg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "path"
+            | "file"
+            | "filename"
+            | "filepath"
+            | "file_path"
+            | "fn"
+            | "fname"
+            | "input"
+            | "input_path"
+            | "input_file"
+            | "input_dir"
+            | "infile"
+            | "indir"
+            | "dataset"
+            | "dataset_path"
+            | "data_path"
+            | "data_dir"
+            | "data_file"
+            | "dir"
+            | "directory"
+            | "folder"
+            | "snapshot"
+            | "snapshot_path"
+            | "snap"
+            | "catalog"
+            | "catalog_path"
+            | "table"
+            | "table_path"
+            | "spectrum"
+            | "spectrum_path"
+            | "model_path"
+            | "config"
+            | "config_path"
+            | "param_file"
+            | "parameter_file"
+            | "hdf5"
+            | "fits"
+            | "fits_file"
+            | "h5_file"
+            | "ray_file"
+            | "lightray_file"
+            | "cube_path"
+            | "map_path"
+            | "mask_path"
+            | "weights_path"
+            | "src"
+            | "source_path"
+    ) || lower.ends_with("_path")
+        || lower.ends_with("_file")
+        || lower.ends_with("_filename")
+        || lower.ends_with("_filepath")
+        || lower.ends_with("_dir")
+        || lower.ends_with("_directory")
+        || lower.ends_with("_folder")
+        || lower.ends_with("_hdf5")
+        || lower.ends_with("_fits")
+        || lower.ends_with("_h5")
+        || lower.ends_with("_csv")
+        || lower.ends_with("_txt")
+        || lower.ends_with("_dat")
+}
+
+fn validate_confined_output_kwarg(key: &str, raw: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Output path kwarg '{key}' cannot be empty"),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Output path kwarg '{key}' contains NUL byte"),
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "Output path kwarg '{key}' must be a relative path confined to the job artifact directory"
+            ),
+        ));
+    }
+    let path = Path::new(trimmed);
+    for comp in path.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Output path kwarg '{key}' cannot traverse outside the job artifact directory"),
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn looks_like_system_abs_path(s: &str) -> bool {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/etc", "/proc", "/sys", "/root", "/var", "/usr", "/bin", "/sbin", "/dev", "/home",
+        "/Users", "/scratch", "/tmp", "/opt", "/mnt", "/media", "/boot", "/lib", "/run",
+    ];
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|pfx| s == *pfx || s.starts_with(&format!("{pfx}/")))
+}
+
+fn confine_kwargs_value(
+    key: Option<&str>,
+    val: &mut serde_json::Value,
+    allowed_roots: &[PathBuf],
+    depth: usize,
+) -> Result<(), (StatusCode, String)> {
+    if depth > 12 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "kwargs nesting depth exceeds maximum allowed limit".to_string(),
+        ));
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                confine_kwargs_value(Some(k.as_str()), v, allowed_roots, depth + 1)?;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                confine_kwargs_value(key, item, allowed_roots, depth + 1)?;
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.contains('\0') {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "kwargs string value contains NUL byte".to_string(),
+                ));
+            }
+            if let Some(k) = key {
+                if is_output_path_kwarg_key(k) {
+                    let safe = validate_confined_output_kwarg(k, trimmed)?;
+                    *s = safe;
+                    return Ok(());
+                }
+                if is_input_path_kwarg_key(k) {
+                    if !trimmed.is_empty() {
+                        let canon = validate_upstream_local_path(trimmed, allowed_roots, false)?;
+                        *s = canon.to_string_lossy().to_string();
+                    }
+                    return Ok(());
+                }
+            }
+            // Defense-in-depth for any string value under an arbitrary key:
+            // reject path traversal sequences and filesystem paths outside allowed roots.
+            if trimmed == ".."
+                || trimmed.starts_with("../")
+                || trimmed.starts_with("..\\")
+                || trimmed.contains("/../")
+                || trimmed.contains("\\..\\")
+                || trimmed.ends_with("/..")
+                || trimmed.ends_with("\\..")
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Path traversal ('..') is not permitted in kwargs".to_string(),
+                ));
+            }
+            if trimmed == "~" || trimmed.starts_with("~/") {
+                let canon = validate_upstream_local_path(trimmed, allowed_roots, false)?;
+                *s = canon.to_string_lossy().to_string();
+            } else if trimmed.starts_with('/') {
+                if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                    if !security::is_within_allowed_roots(&canon, allowed_roots) {
+                        let label = security::sanitized_path_label(&canon);
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            format!("Access denied: '{label}' is outside allowed user data roots"),
+                        ));
+                    }
+                    *s = canon.to_string_lossy().to_string();
+                } else if looks_like_system_abs_path(trimmed) {
+                    let label = security::sanitized_path_label(Path::new(trimmed));
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        format!("Access denied: '{label}' is outside allowed user data roots"),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Validate and confine path-bearing values inside `kwargs` against `allowed_roots`
+/// (for input paths) and relative job-artifact confinement (for output paths).
+pub fn validate_upstream_kwargs_paths(
+    kwargs: &mut serde_json::Value,
+    allowed_roots: &[PathBuf],
+) -> Result<(), (StatusCode, String)> {
+    confine_kwargs_value(None, kwargs, allowed_roots, 0)
 }
 
 fn file_extension_lower(path: &Path) -> Option<String> {
@@ -710,6 +972,19 @@ pub(crate) async fn upstream_run_handler(
     State(state): State<AppState>,
     Json(req): Json<UpstreamRunRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+                "security_mode": "blocked-non-loopback"
+            })),
+        )
+            .into_response();
+    }
+
     let module = match validate_upstream_module(&req.module) {
         Ok(m) => m,
         Err(msg) => {
@@ -726,7 +1001,7 @@ pub(crate) async fn upstream_run_handler(
         }
     };
 
-    let kwargs_val = if req.kwargs.is_null() {
+    let mut kwargs_val = if req.kwargs.is_null() {
         serde_json::json!({})
     } else if req.kwargs.is_object() {
         req.kwargs
@@ -737,6 +1012,11 @@ pub(crate) async fn upstream_run_handler(
         )
             .into_response();
     };
+
+    let allowed_roots = allowed_upstream_data_roots(Some(state.cache.root()));
+    if let Err((code, msg)) = validate_upstream_kwargs_paths(&mut kwargs_val, &allowed_roots) {
+        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
 
     let kwargs_json = match serde_json::to_string(&kwargs_val) {
         Ok(s) if s.len() <= MAX_KWARGS_JSON_BYTES => s,
@@ -763,8 +1043,7 @@ pub(crate) async fn upstream_run_handler(
         if trimmed.is_empty() {
             None
         } else {
-            let roots = allowed_upstream_data_roots(Some(state.cache.root()));
-            match validate_upstream_local_path(trimmed, &roots, false) {
+            match validate_upstream_local_path(trimmed, &allowed_roots, false) {
                 Ok(canon) => Some(canon.to_string_lossy().to_string()),
                 Err((code, msg)) => {
                     return (code, Json(serde_json::json!({ "error": msg }))).into_response();
@@ -833,6 +1112,7 @@ pub(crate) async fn upstream_run_handler(
             method,
             kwargs_json,
             dataset_path,
+            allowed_roots,
             Duration::from_secs(timeout_secs),
             cancel_requested,
             cancel_notify,
@@ -859,6 +1139,7 @@ async fn execute_upstream_job(
     method: String,
     kwargs_json: String,
     dataset_path: Option<String>,
+    allowed_roots: Vec<PathBuf>,
     timeout: Duration,
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -866,7 +1147,7 @@ async fn execute_upstream_job(
     // 1. Wait for concurrency permit (cancellable while queued).
     let _permit = tokio::select! {
         biased;
-        _ = cancel_notify.notified(), if !cancel_requested.load(Ordering::SeqCst) => {
+        _ = wait_for_cancel(&cancel_requested, &cancel_notify) => {
             runner.mark_finished(&job_id, UpstreamJobStatus::Cancelled, None, Some("Job cancelled while queued".to_string()), Vec::new());
             return;
         }
@@ -922,7 +1203,11 @@ async fn execute_upstream_job(
     if let Some(ref ds) = dataset_path {
         cmd.arg("--dataset-path").arg(ds);
     }
-    cmd.stdin(Stdio::null())
+    if let Ok(joined_roots) = std::env::join_paths(&allowed_roots) {
+        cmd.env("CGS_ALLOWED_ROOTS", joined_roots);
+    }
+    cmd.current_dir(&output_dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1885,6 +2170,152 @@ else:
             .await
             .unwrap();
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_run_enforces_local_python_execution_policy_and_kwargs_path_confinement() {
+        let tmp = make_test_dir("http-run-policy");
+        let allowed_file = tmp.join("snap.h5");
+        std::fs::write(&allowed_file, b"hdf5").unwrap();
+
+        // 1. Token-protected server without CGS_ALLOW_LOCAL_PYTHON=1 must reject POST /api/upstream/run with 403
+        let mut protected_state = AppState::new(tmp.join("ui"), tmp.clone());
+        protected_state.notebook = crate::jupyter_bridge::NotebookBridgeState::new()
+            .with_token_protected(true);
+        let protected_app = crate::build_router(protected_state);
+        if std::env::var("CGS_ALLOW_LOCAL_PYTHON")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            let resp = protected_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/upstream/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "module": "yt",
+                                "method": "load",
+                                "kwargs": {}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let body = read_json_body(resp).await;
+            assert_eq!(body["security_mode"], "blocked-non-loopback");
+        }
+
+        // 2. Kwargs input/output path confinement checks
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        let app = crate::build_router(state);
+
+        // Input kwarg pointing outside allowed roots (/etc/passwd) -> 403
+        if Path::new("/etc/passwd").exists() {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/upstream/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "module": "yt",
+                                "method": "load",
+                                "kwargs": { "fn": "/etc/passwd" }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            // Arbitrary non-path kwarg containing /etc/passwd -> 403
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/upstream/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "module": "yt",
+                                "method": "load",
+                                "kwargs": { "custom_arg": "/etc/passwd" }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Absolute output path kwarg -> 403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "yt",
+                            "method": "load",
+                            "kwargs": { "output_path": "/tmp/outside_job.fits" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Traversal in output path kwarg -> 400
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "yt",
+                            "method": "load",
+                            "kwargs": { "output_file": "../escape.fits" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Direct unit check on validate_upstream_kwargs_paths for valid confined input + relative output
+        let mut ok_kwargs = serde_json::json!({
+            "fn": allowed_file.to_string_lossy(),
+            "output_file": "spectrum.fits",
+            "lines": ["H I", "O VI"]
+        });
+        let roots = vec![std::fs::canonicalize(&tmp).unwrap()];
+        validate_upstream_kwargs_paths(&mut ok_kwargs, &roots)
+            .expect("confined input path and relative output path should pass");
+        assert_eq!(ok_kwargs["output_file"], "spectrum.fits");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

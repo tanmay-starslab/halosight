@@ -80,9 +80,19 @@ def test_inspect_mock_installed_allowlisted_package(monkeypatch: pytest.MonkeyPa
     fake_mod.__version__ = "4.4.3"
     fake_mod.__doc__ = "Fake REBOUND N-body package for unit testing."
 
-    def integrate(tmax: float, exact_finish_time: int = 1, save_archive: bool = False) -> dict:
+    def integrate(
+        tmax: float,
+        exact_finish_time: int = 1,
+        save_archive: bool = False,
+        bounds: tuple[float, float] = (0.0, float("inf")),
+    ) -> dict:
         """Integrate the N-body simulation forward to tmax."""
-        return {"tmax": tmax, "exact": exact_finish_time, "archive": save_archive}
+        return {
+            "tmax": tmax,
+            "exact": exact_finish_time,
+            "archive": save_archive,
+            "bounds": bounds,
+        }
 
     class Simulation:
         """Primary REBOUND Simulation container."""
@@ -118,6 +128,8 @@ def test_inspect_mock_installed_allowlisted_package(monkeypatch: pytest.MonkeyPa
     assert params["exact_finish_time"]["default_json"] == 1
     assert params["save_archive"]["input_type"] == "boolean"
     assert params["save_archive"]["default_json"] is False
+    assert params["bounds"]["default_json"] == [0.0, None]
+    json.dumps(fn_info, allow_nan=False)
 
 
 def test_run_mode_executes_callable_and_writes_result_artifact(
@@ -176,3 +188,56 @@ def test_cli_subprocess_allowlist_and_rejection() -> None:
     err = json.loads(bad_proc.stderr)
     assert err["ok"] is False
     assert err["code"] == "disallowed_module"
+
+
+def test_run_mode_confines_kwargs_input_and_output_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_mod = types.ModuleType("yt")
+    fake_mod.__version__ = "4.3.0"
+    fake_mod.load = lambda fn=None, output_file=None: {"fn": fn, "out": output_file}  # type: ignore[attr-defined]
+    monkeypatch.setattr(cui.importlib.util, "find_spec", lambda name: object() if name == "yt" else None)
+    monkeypatch.setattr(cui.importlib, "import_module", lambda name: fake_mod)
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    ok_file = allowed_dir / "snap.h5"
+    ok_file.write_bytes(b"h5")
+    secret_file = outside_dir / "secret.h5"
+    secret_file.write_bytes(b"nope")
+    out_dir = tmp_path / "job_out"
+
+    monkeypatch.setenv("CGS_ALLOWED_ROOTS", str(allowed_dir))
+
+    # Input path outside CGS_ALLOWED_ROOTS rejected
+    with pytest.raises(cui.ValidationError) as exc_in:
+        cui.run_upstream(
+            module="yt",
+            method="load",
+            kwargs_json=json.dumps({"fn": str(secret_file)}),
+            output_dir=str(out_dir),
+        )
+    assert exc_in.value.code == "path_not_confined"
+
+    # Absolute output path rejected
+    with pytest.raises(cui.ValidationError) as exc_out:
+        cui.run_upstream(
+            module="yt",
+            method="load",
+            kwargs_json=json.dumps({"fn": str(ok_file), "output_file": "/tmp/escape.fits"}),
+            output_dir=str(out_dir),
+        )
+    assert exc_out.value.code == "path_not_confined"
+
+    # Confined input path + relative output path succeeds
+    res = cui.run_upstream(
+        module="yt",
+        method="load",
+        kwargs_json=json.dumps({"fn": str(ok_file), "output_file": "spectrum.fits"}),
+        output_dir=str(out_dir),
+    )
+    assert res["ok"] is True
+    assert res["result"]["fn"] == str(ok_file.resolve())
+    assert res["result"]["out"] == "spectrum.fits"
