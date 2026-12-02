@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { it } from 'node:test';
 import { getDefaultSettings } from '../../state/settings';
 import { DEFAULT_SPLIT_RATIO, MIN_SPLIT_RATIO } from '../SplitPane';
-import { tooltipSlots } from '../TooltipManager';
+import { tooltipSlots } from '../../lib/unifiedTooltip';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 

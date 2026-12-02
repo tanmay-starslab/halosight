@@ -12,7 +12,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 axum = { version = "0.8" }
 cgs-core = { path = "../crates/cgs-core" }
-cgs-server = { path = "../crates/cgs-server" }
-tokio = { version = "1.44", features = ["full"] }
+cgs-server = { path = "../crates/cgs-server", default-features = false }
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"

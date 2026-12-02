@@ -5,6 +5,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
+import { downloadTextFile } from '../lib/exportUtils';
 export type EnzoGracklePresetId =
   | 'pop3_minihalo'
   | 'dcbh_lw_halo'
@@ -356,18 +357,6 @@ export function fmtLengthPc(pc: number): string {
   if (pc >= 1e-3) return `${(pc * 1e3).toFixed(2)} mpc`;
   const au = pc * 206264.8;
   return `${au.toFixed(1)} AU`;
-}
-
-function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const FOCUSABLE_SELECTOR =
@@ -756,10 +745,10 @@ export class EnzoGrackleToolkitModal {
       if (action === 'close') {
         this.close();
       } else if (action === 'download-enzo' && this.data) {
-        downloadTextFile('enzo.param', this.data.enzo_param);
+        downloadTextFile(this.data.enzo_param, 'enzo.param');
         this.opts.onNotify?.('Exported enzo.param', this.data.run_name);
       } else if (action === 'download-grackle' && this.data) {
-        downloadTextFile('run_grackle.py', this.data.run_grackle_py);
+        downloadTextFile(this.data.run_grackle_py, 'run_grackle.py');
         this.opts.onNotify?.('Exported run_grackle.py', this.data.run_name);
       } else if (action === 'copy-bibtex' && this.data) {
         const write = navigator.clipboard?.writeText(this.data.bibtex);

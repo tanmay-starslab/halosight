@@ -3245,26 +3245,33 @@ mod tests {
         )
         .await;
         // Let the server receive the message and park the spawned task on the semaphore
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(state.live_rpc.connected_count(), 1);
 
         // Disconnect client while render task is parked on semaphore
         drop(ws);
 
-        // Wait briefly for handle_ws_live to observe EOF, drop StreamCancelGuard, and abort the parked task
-        let mut disconnected = false;
-        for _ in 0..40 {
-            if state.live_rpc.connected_count() == 0 {
-                disconnected = true;
-                break;
+        // Wait for handle_ws_live to observe EOF, drop StreamCancelGuard, and abort the parked task
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.live_rpc.connected_count() != 0 {
+                tokio::task::yield_now().await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        assert!(disconnected, "expected WS handler to exit on disconnect");
+        })
+        .await
+        .expect("expected WS handler to exit on disconnect");
 
         // Releasing held permits should restore all permits immediately (no leaked/running aborted task)
         drop(held_permits);
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.live_rpc.render_semaphore.available_permits() != MAX_CONCURRENT_LIVE_RENDERS
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("expected all render semaphore permits to be restored");
         assert_eq!(
             state.live_rpc.render_semaphore.available_permits(),
             MAX_CONCURRENT_LIVE_RENDERS
@@ -3552,15 +3559,18 @@ mod tests {
         let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
         let state_for_route = state.clone();
 
+        let handler_done = Arc::new(tokio::sync::Notify::new());
+        let handler_done_for_route = Arc::clone(&handler_done);
         let app = Router::new().route(
             "/ws/live-test",
             get(move |ws: WebSocketUpgrade| {
                 let st = state_for_route.clone();
+                let done = Arc::clone(&handler_done_for_route);
                 async move {
                     let guard = st.live_rpc.try_acquire_client_guard().unwrap();
                     ws.max_message_size(LIVE_WS_MAX_MESSAGE_BYTES)
                         .max_frame_size(LIVE_WS_MAX_FRAME_BYTES)
-                        .on_upgrade(move |socket| {
+                        .on_upgrade(move |socket| async move {
                             handle_ws_live_with_timeouts(
                                 socket,
                                 st,
@@ -3569,6 +3579,8 @@ mod tests {
                                 Duration::from_millis(120),
                                 Duration::from_millis(500),
                             )
+                            .await;
+                            done.notify_one();
                         })
                 }
             }),
@@ -3620,7 +3632,9 @@ mod tests {
         );
 
         // ClientGuard must have been dropped and slot released
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(2), handler_done.notified())
+            .await
+            .expect("live WS handler must complete and drop ClientGuard");
         assert_eq!(
             state.live_rpc.connected_count(),
             0,

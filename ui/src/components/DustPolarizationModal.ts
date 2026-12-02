@@ -5,6 +5,9 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
+import { downloadTextFile } from '../lib/exportUtils';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -202,8 +205,6 @@ const UI_SANS =
   "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
-type RgbStop = readonly [number, number, number];
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [10, 8, 28],
   [54, 16, 102],
@@ -298,32 +299,6 @@ const PRESET_DEFAULTS: Record<
   },
 };
 
-function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
-  const scaled = t * (stops.length - 1);
-  const idx = Math.min(stops.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = stops[idx];
-  const b = stops[idx + 1];
-  return [
-    Math.round(a[0] + (b[0] - a[0]) * frac),
-    Math.round(a[1] + (b[1] - a[1]) * frac),
-    Math.round(a[2] + (b[2] - a[2]) * frac),
-  ];
-}
-
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 interface PlotTheme {
   isLight: boolean;
   bg: string;
@@ -394,25 +369,6 @@ function getPlotTheme(): PlotTheme {
     orange: '#fb923c',
     slate: '#94a3b8',
   };
-}
-
-function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  const w = Math.max(220, Math.floor(rect.width || canvas.clientWidth || 540));
-  const h = Math.max(150, Math.floor(rect.height || canvas.clientHeight || 300));
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
 }
 
 function fmtCompact(val: number, digits = 2): string {
@@ -1127,7 +1083,7 @@ export class DustPolarizationModal {
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : 'text/plain;charset=utf-8';
-      downloadTextFile(data.filename, data.content, mime);
+      downloadTextFile(data.content, data.filename, mime);
       uisfx.play('select');
       this.opts.onNotify?.(`Exported ${data.filename}`, `Format: ${format.toUpperCase()}`);
     } catch (err) {

@@ -22,6 +22,7 @@ import {
   renderScorecardIntoElement,
 } from './ObsOverlayPicker';
 
+import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 const STYLES_ID = 'cgs-radial-profiles-w30a-styles';
 const UI_SANS =
   '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", system-ui, sans-serif';
@@ -501,19 +502,6 @@ function fmtCompact(val: number, digits = 1): string {
   return val.toExponential(1);
 }
 
-function triggerDownload(filename: string, content: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export class RadialProfilesPanel {
   readonly el: HTMLElement;
 
@@ -751,11 +739,7 @@ export class RadialProfilesPanel {
       if (!this.data) return;
       uisfx.play('click');
       const slug = this.safeSlug();
-      triggerDownload(
-        `halosight_radial_profile_${slug}_${this.sector}.csv`,
-        this.data.csv,
-        'text/csv;charset=utf-8',
-      );
+      triggerDownload(this.data.csv, `halosight_radial_profile_${slug}_${this.sector}.csv`, 'text/csv;charset=utf-8');
       this.flashExportButton(this.csvBtnEl, 'CSV');
     });
 
@@ -763,11 +747,7 @@ export class RadialProfilesPanel {
       if (!this.data) return;
       uisfx.play('click');
       const slug = this.safeSlug();
-      triggerDownload(
-        `halosight_radial_profile_${slug}_${this.sector}.tex`,
-        this.data.latex,
-        'application/x-tex;charset=utf-8',
-      );
+      triggerDownload(this.data.latex, `halosight_radial_profile_${slug}_${this.sector}.tex`, 'application/x-tex;charset=utf-8');
       if (navigator.clipboard?.writeText) {
         navigator.clipboard.writeText(this.data.latex).catch(() => {});
       }

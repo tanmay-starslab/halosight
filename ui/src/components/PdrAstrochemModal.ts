@@ -5,6 +5,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 export type PdrTabId = 'depth' | 'sled' | 'diagnostics' | 'benchmarks';
 export type PdrPresetId =
   | 'orion_bar_pdr'
@@ -378,18 +379,6 @@ function fmtSuperExp(exp: number): string {
     .split('')
     .map((c) => map[c] ?? c)
     .join('')}`;
-}
-
-function triggerDownload(filename: string, content: string, mime: string): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const PRESET_DEFAULTS: Record<
@@ -1131,7 +1120,7 @@ export class PdrAstrochemModal {
           : format === 'latex'
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
-      triggerDownload(payload.filename, payload.content, mime);
+      triggerDownload(payload.content, payload.filename, mime);
       this.opts.onNotify?.(`Exported ${payload.filename}`, `PDR / XDR ${format.toUpperCase()}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Export failed';

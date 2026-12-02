@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import * as THREE from 'three';
 import {
   RAYMARCH_COMPUTE_WGSL,
   computeCameraBasis,
@@ -87,26 +86,32 @@ test('3D-to-2D sightline picking clips segments against near plane in all 4 port
     assert.match(src, /else if \(v1\.z > zNear\) \{ const t = \(zNear - v1\.z\) \/ \(v0\.z - v1\.z\); v1\.lerp\(v0, t\); \}/, `${rel}: missing v1 near clip`);
   }
 
-  // Numerical verification with a real Three.js PerspectiveCamera
-  const cam = new THREE.PerspectiveCamera(45, 1, 0.5, 5000);
-  cam.position.set(0, 0, 50);
-  cam.lookAt(0, 0, 0);
-  cam.updateMatrixWorld(true);
-  cam.updateProjectionMatrix();
-
-  // Sightline spanning from behind the camera (+400) to in front (-400) along z, offset at x=0, y=0
-  const v0 = new THREE.Vector3(0, 0, 400).applyMatrix4(cam.matrixWorldInverse);
-  const v1 = new THREE.Vector3(0, 0, -400).applyMatrix4(cam.matrixWorldInverse);
-  const zNear = -cam.near;
-  assert.ok(v0.z > zNear && v1.z < zNear, 'test setup: one endpoint behind near plane, one in front');
-  const t = (zNear - v0.z) / (v1.z - v0.z);
-  v0.lerp(v1, t);
-  assert.ok(Math.abs(v0.z - zNear) < 1e-6);
-  v0.applyMatrix4(cam.projectionMatrix);
-  v1.applyMatrix4(cam.projectionMatrix);
-  assert.ok(Number.isFinite(v0.x) && Number.isFinite(v0.y));
-  assert.ok(Number.isFinite(v1.x) && Number.isFinite(v1.y));
-  assert.ok(Math.abs(v0.x) < 1e-6 && Math.abs(v0.y) < 1e-6, 'clipped segment projects to viewport center');
+  // Numerical verification of perspective near-plane clipping (camera at (0, 0, 50) looking at origin)
+  const near = 0.5;
+  const far = 5000;
+  const fovRad = (45 * Math.PI) / 180;
+  const f = 1 / Math.tan(fovRad / 2);
+  const camZ = 50;
+  // View-space coordinates for camera at (0, 0, 50) looking down -Z: v = world - camPos
+  const v0 = [0, 0, 400 - camZ];
+  const v1 = [0, 0, -400 - camZ];
+  const zNear = -near;
+  assert.ok(v0[2] > zNear && v1[2] < zNear, 'test setup: one endpoint behind near plane, one in front');
+  const t = (zNear - v0[2]) / (v1[2] - v0[2]);
+  v0[0] += (v1[0] - v0[0]) * t;
+  v0[1] += (v1[1] - v0[1]) * t;
+  v0[2] += (v1[2] - v0[2]) * t;
+  assert.ok(Math.abs(v0[2] - zNear) < 1e-6);
+  const projectNdc = (v: number[]) => {
+    const w = -v[2];
+    const zNdc = (-(far + near) * v[2] - 2 * far * near) / ((far - near) * w);
+    return { x: (f * v[0]) / w, y: (f * v[1]) / w, z: zNdc };
+  };
+  const p0 = projectNdc(v0);
+  const p1 = projectNdc(v1);
+  assert.ok(Number.isFinite(p0.x) && Number.isFinite(p0.y) && Number.isFinite(p0.z));
+  assert.ok(Number.isFinite(p1.x) && Number.isFinite(p1.y) && Number.isFinite(p1.z));
+  assert.ok(Math.abs(p0.x) < 1e-6 && Math.abs(p0.y) < 1e-6, 'clipped segment projects to viewport center');
 });
 
 test('Custom ray picker handles OrthographicCamera without NaN and cleans up GPU + keydown listener', () => {
@@ -123,9 +128,8 @@ test('Custom ray picker handles OrthographicCamera without NaN and cleans up GPU
     assert.match(src, /for \(const o of \[G\.disc, G\.ring, G\.h0, G\.h1, G\.line, G\.cone\]\)/, `${rel}: missing geometry/material disposal in destroy()`);
   }
 
-  // Numerical check with real Three.js OrthographicCamera
-  const ortho = new THREE.OrthographicCamera(-200, 200, 150, -150, 0.1, 5000);
-  ortho.zoom = 2;
+  // Numerical check for orthographic camera scale (top=150, bottom=-150, zoom=2)
+  const ortho = { isOrthographicCamera: true, top: 150, bottom: -150, zoom: 2 };
   const h = 600;
   const kpcPerPx = Math.abs(ortho.top - ortho.bottom) / (Math.max(1e-6, ortho.zoom || 1) * h);
   assert.ok(Number.isFinite(kpcPerPx) && Math.abs(kpcPerPx - 0.25) < 1e-12);
@@ -147,18 +151,40 @@ test('Keyboard pitch orbit clamps polar angle away from poles and goTo guards an
 
   // Simulate repeated ArrowDown presses toward north pole: never crosses POLAR_EPS or produces NaN
   const POLAR_EPS = 0.02;
-  const upN = new THREE.Vector3(0, 1, 0);
-  const off = new THREE.Vector3(0, 0, 500);
+  const upN = [0, 1, 0];
+  let off = [0, 0, 500];
+  const cross3 = (a: number[], b: number[]): number[] => [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+  const angleTo = (a: number[], b: number[]): number => {
+    const denom = len3(a) * len3(b);
+    if (denom === 0) return Math.PI / 2;
+    const cos = Math.max(-1, Math.min(1, dot3(a, b) / denom));
+    return Math.acos(cos);
+  };
+  const rotateAxisAngle = (v: number[], axis: number[], angle: number): number[] => {
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const kCrossV = cross3(axis, v);
+    const kDotV = dot3(axis, v);
+    return [
+      v[0] * c + kCrossV[0] * s + axis[0] * kDotV * (1 - c),
+      v[1] * c + kCrossV[1] * s + axis[1] * kDotV * (1 - c),
+      v[2] * c + kCrossV[2] * s + axis[2] * kDotV * (1 - c),
+    ];
+  };
   for (let i = 0; i < 40; i++) {
-    const right = new THREE.Vector3().crossVectors(off, upN);
-    if (right.lengthSq() < 1e-10) right.set(1, 0, 0);
-    right.normalize();
-    const phi = off.angleTo(upN);
-    const targetPhi = Math.max(POLAR_EPS, Math.min(Math.PI - POLAR_EPS, phi - 5 * Math.PI / 180));
+    let right = cross3(off, upN);
+    const rLen = len3(right);
+    right = rLen * rLen < 1e-10 ? [1, 0, 0] : [right[0] / rLen, right[1] / rLen, right[2] / rLen];
+    const phi = angleTo(off, upN);
+    const targetPhi = Math.max(POLAR_EPS, Math.min(Math.PI - POLAR_EPS, phi - (5 * Math.PI) / 180));
     const delta = phi - targetPhi;
-    if (Math.abs(delta) > 1e-7) off.applyAxisAngle(right, delta);
+    if (Math.abs(delta) > 1e-7) off = rotateAxisAngle(off, right, delta);
   }
-  const finalPhi = off.angleTo(upN);
+  const finalPhi = angleTo(off, upN);
   assert.ok(Number.isFinite(finalPhi), 'final polar angle must be finite');
   assert.ok(Math.abs(finalPhi - POLAR_EPS) < 1e-5, `expected clamped phi ~ ${POLAR_EPS}, got ${finalPhi}`);
 });

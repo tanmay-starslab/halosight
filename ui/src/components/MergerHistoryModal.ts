@@ -11,7 +11,7 @@ import {
 } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
@@ -149,14 +149,6 @@ function sampleGasFracColor(fgas: number, isLight: boolean, isCvd: boolean): str
   const g = Math.round(a[1] + (b[1] - a[1]) * frac);
   const bl = Math.round(a[2] + (b[2] - a[2]) * frac);
   return `rgb(${r}, ${g}, ${bl})`;
-}
-
-function escapeHtml(raw: string): string {
-  return raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 function safeLog10(v: number, floor = -16): number {
