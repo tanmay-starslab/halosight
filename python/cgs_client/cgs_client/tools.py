@@ -28,6 +28,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Literal,
     Mapping,
@@ -39,6 +40,7 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 
 DEFAULT_TOOL_TIMEOUT_S = 10.0
@@ -488,8 +490,14 @@ def _coerce_value_for_annotation(value: Any, annotation: Any) -> Any:
                 return _coerce_value_for_annotation(value, branch)
         return value
 
-    if origin in (list, Sequence, set, frozenset) and args and isinstance(value, (list, tuple)):
+    if origin in (list, Sequence) and args and isinstance(value, (list, tuple)):
         return [_coerce_value_for_annotation(item, args[0]) for item in value]
+
+    if origin is set and args and isinstance(value, (list, tuple, set, frozenset)):
+        return {_coerce_value_for_annotation(item, args[0]) for item in value}
+
+    if origin is frozenset and args and isinstance(value, (list, tuple, set, frozenset)):
+        return frozenset(_coerce_value_for_annotation(item, args[0]) for item in value)
 
     if origin is tuple and args and isinstance(value, (list, tuple)):
         if args == ((),):
@@ -785,6 +793,36 @@ class ToolRegistry:
 DEFAULT_REGISTRY = ToolRegistry()
 
 
+@overload
+def halosight_tool(
+    func: F,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    read_only: bool = True,
+    requires_confirmation: bool = False,
+    timeout_s: float = DEFAULT_TOOL_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    registry: Optional[ToolRegistry] = None,
+    replace: bool = False,
+) -> F: ...
+
+
+@overload
+def halosight_tool(
+    func: None = None,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    read_only: bool = True,
+    requires_confirmation: bool = False,
+    timeout_s: float = DEFAULT_TOOL_TIMEOUT_S,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+    registry: Optional[ToolRegistry] = None,
+    replace: bool = False,
+) -> Callable[[F], F]: ...
+
+
 def halosight_tool(
     func: Optional[F] = None,
     *,
@@ -864,7 +902,7 @@ def halosight_tool(
 def load_user_tools_module(
     module_spec: str,
     *,
-    reserved_names: Optional[Sequence[str]] = None,
+    reserved_names: Optional[Iterable[str]] = None,
 ) -> ToolRegistry:
     """Safely import one or more opt-in Python modules and collect their ``@halosight_tool`` specs.
 
