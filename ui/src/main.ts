@@ -1037,6 +1037,7 @@ function bootstrap(): void {
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openRascasToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
   let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1682,6 +1683,16 @@ function bootstrap(): void {
       new m.RascasToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('rascas'),
+      }),
+    lazyModalBase,
+  );
+  const smartToolkitModal = createLazyModal(
+    'smartToolkit',
+    () => import('./components/SmartToolkitModal'),
+    (m) =>
+      new m.SmartToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('smart'),
       }),
     lazyModalBase,
   );
@@ -3322,6 +3333,12 @@ function bootstrap(): void {
       case 'colt':
         openRascasToolkit({ presetId: presetId ?? null });
         return true;
+      case 'smart':
+      case 'smart-toolkit':
+      case 'smart-sed':
+      case 'ch-var-smart':
+        openSmartToolkit();
+        return true;
       case 'thor':
       case 'thor-toolkit':
       case 'thor-mcrt':
@@ -4508,6 +4525,10 @@ function bootstrap(): void {
     void rascasToolkitModal.open(opts);
   };
 
+  openSmartToolkit = (opts?: { popout?: boolean }) => {
+    void smartToolkitModal.open(opts);
+  };
+
   openThorToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void thorToolkitModal.open(opts);
   };
@@ -5592,6 +5613,7 @@ function bootstrap(): void {
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenRascasToolkit: () => openRascasToolkit(),
+      onOpenSmartToolkit: () => openSmartToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenMsaexpToolkit: () => openMsaexpToolkit(),
@@ -5711,6 +5733,7 @@ function bootstrap(): void {
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenRascasToolkit: () => openRascasToolkit(),
+    onOpenSmartToolkit: () => openSmartToolkit(),
     onOpenThorToolkit: () => openThorToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),

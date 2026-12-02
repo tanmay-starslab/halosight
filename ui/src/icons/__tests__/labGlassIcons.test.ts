@@ -47,6 +47,7 @@ const TOOLKIT_CATALOG_IDS = new Set([
   'pianistpy',
   'linetools',
   'rascas',
+  'smart',
   'galapy',
   'thor',
 ]);

@@ -1234,6 +1234,45 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     ],
   },
   {
+    id: 'smart',
+    name: 'SMART',
+    domain: 'sed-sps',
+    domainLabel: 'SED & Stellar Populations',
+    summary:
+      'Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies (z = 0..15): starburst, AGN torus, and cirrus-host decomposition across NIRCam, MIRI, HST, and ALMA bands.',
+    citation: 'Varnava & Efstathiou (2024), MNRAS, 528, 6997; Efstathiou et al. (2022), MNRAS, 512, 5183',
+    bibtex: `@article{Varnava2024SMART,
+  author  = {Varnava, Charalambia and Efstathiou, Andreas},
+  title   = {SMART: Spectral energy distribution Markov chain Monte Carlo analysis with radiative transfer models},
+  journal = {MNRAS},
+  year    = {2024},
+  volume  = {528},
+  pages   = {6997--7017},
+  doi     = {10.1093/mnras/stae419}
+}`,
+    nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
+    externalCodeName: 'ch-var/SMART + emcee',
+    installCmd: 'pip install git+https://github.com/ch-var/SMART.git emcee astropy',
+    canonicalDeckFilename: 'run_smart.py',
+    supportsPopout: true,
+    deepLinkLabId: 'smart',
+    keywords: [
+      'smart',
+      'jwst',
+      'nircam',
+      'miri',
+      'alma',
+      'radiative transfer',
+      'sed',
+      'mcmc',
+      'agn torus',
+      'starburst',
+      'cirrus',
+      'silicate',
+      'cygnus',
+    ],
+  },
+  {
     id: 'galapy',
     name: 'GalaPy',
     domain: 'sed-sps',
@@ -1728,6 +1767,17 @@ export function generateCanonicalDeckPreview(
         `REDSHIFT = ${z.toFixed(4)}`,
         `LINE = "HI-1216"`,
         `INSTRUMENT = "VLT/MUSE WFM-AO"`,
+      ].join('\n');
+
+    case 'smart':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `# ch-var/SMART Radiative-Transfer Bayesian MCMC SED Fit`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `from cgs_client import CgsClient`,
+        `client = CgsClient("http://127.0.0.1:8790")`,
+        `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
+        `print("logM* =", res["posterior"]["log10_m_star"]["median"], "f_AGN =", res["posterior"]["f_agn"]["median"])`,
       ].join('\n');
 
     case 'thor':

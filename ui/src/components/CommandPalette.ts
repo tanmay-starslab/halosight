@@ -206,6 +206,7 @@ export interface CommandPaletteActions {
   onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenRascasToolkit?: () => void;
+  onOpenSmartToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
@@ -1173,6 +1174,15 @@ export class CommandPalette {
       'rascas colt mcrt lya lyman alpha mgii civ muse kcwi ifu cube moment map escape fraction cgm halo',
       31,
       () => this.extraActions.onOpenRascasToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'SMART JWST RT-SED MCMC Fitter',
+      'Dual-Engine Toolkit — Radiative-transfer starburst, AGN torus, and cirrus-host Bayesian MCMC SED fitting across z = 0..15',
+      'smart jwst nircam miri alma hst radiative transfer sed mcmc agn torus starburst cirrus silicate cygnus',
+      31,
+      () => this.extraActions.onOpenSmartToolkit?.(),
     );
     this.pushItem(
       items,

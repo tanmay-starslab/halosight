@@ -515,6 +515,33 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["python", "cfg"])]
         json: bool,
     },
+    /// Run Dual-Engine SMART (ch-var/SMART) Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies.
+    Smart {
+        /// Curated preset (ceers_obscured_agn, jwst_highz_starburst, little_red_dot_z5, local_ulirg_arp220, z11_primordial_break).
+        #[arg(long, default_value = "ceers_obscured_agn")]
+        preset: String,
+        /// Optional galaxy redshift override z (0.0..=15.0).
+        #[arg(long)]
+        z: Option<f64>,
+        /// Number of ensemble MCMC walkers (even, 8..=32).
+        #[arg(long)]
+        walkers: Option<usize>,
+        /// Number of MCMC steps per walker (100..=1200).
+        #[arg(long)]
+        steps: Option<usize>,
+        /// Deterministic PRNG seed.
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Print local Python SMART bridge status instead of running MCMC fit.
+        #[arg(long, default_value_t = false)]
+        status: bool,
+        /// Emit reproducible Python SMART script.
+        #[arg(long, default_value_t = false, conflicts_with = "json")]
+        python: bool,
+        /// Emit machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "python")]
+        json: bool,
+    },
     /// Run Dual-Engine VoigtFit (jkrogager/VoigtFit) multi-component QSO/CGM/DLA Voigt fitting.
     Voigtfit {
         /// Astrophysical preset (dla_z25, sub_dla_z18, cgm_civ_siiv, mgii_outflow).
@@ -2416,6 +2443,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         res.diagnostics.half_light_radius_kpc,
                         res.diagnostics.half_light_radius_arcsec
                     );
+                }
+            }
+        }
+        Commands::Smart {
+            preset,
+            z,
+            walkers,
+            steps,
+            seed,
+            status,
+            python,
+            json,
+        } => {
+            if status {
+                let st = cgs_core::smart_toolkit::detect_local_smart_bridge();
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "Toolkit: {} | Native: {} ({}) | Python bridge: {}",
+                        st.toolkit_id,
+                        st.native_available,
+                        st.native_engine,
+                        st.python_bridge_available
+                    );
+                    println!("Note: {}", st.probe_note);
+                }
+            } else {
+                let presets = cgs_core::smart_toolkit::smart_presets();
+                let mut req = presets
+                    .iter()
+                    .find(|p| p.id == preset)
+                    .map(|p| p.request.clone())
+                    .ok_or_else(|| {
+                        let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+                        format!(
+                            "unknown SMART preset '{preset}'. Valid presets: {}",
+                            valid.join(", ")
+                        )
+                    })?;
+                if let Some(zv) = z {
+                    req.redshift = zv;
+                }
+                if let Some(w) = walkers {
+                    req.n_walkers = w;
+                }
+                if let Some(s) = steps {
+                    req.n_steps = s;
+                }
+                if let Some(sd) = seed {
+                    req.seed = sd;
+                }
+                let res = cgs_core::smart_toolkit::run_smart_toolkit(&req)
+                    .map_err(|e| format!("SMART toolkit error: {e}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if python {
+                    println!("{}", res.run_smart_py);
+                } else {
+                    println!(
+                        "SMART RT-SED MCMC Fit | preset={} | z={:.4} | d_L={:.1} Mpc | chi2_red={:.2} (dof={}) | acc={:.1}%",
+                        res.preset_id,
+                        res.redshift,
+                        res.diagnostics.luminosity_distance_mpc,
+                        res.diagnostics.reduced_chi2,
+                        res.diagnostics.dof,
+                        res.diagnostics.acceptance_rate * 100.0
+                    );
+                    println!(
+                        "{:<18} {:>10} {:>10} {:>10} {:>10} {:>10}",
+                        "Parameter", "Best-Fit", "P16", "Median", "P84", "Unit"
+                    );
+                    for p in &res.posteriors {
+                        println!(
+                            "{:<18} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10}",
+                            p.name, p.best_fit, p.p16, p.p50, p.p84, p.unit
+                        );
+                    }
                 }
             }
         }
