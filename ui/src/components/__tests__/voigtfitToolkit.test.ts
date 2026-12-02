@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  VOIGTFIT_PRESET_IDS,
+  defaultVoigtfitRequest,
+  fmtFinite,
+} from '../VoigtfitToolkitModal';
+import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
+import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../../icons/toolkitGlassIcons';
+import { parseToolkitFromSearch } from '../../state/workspaceRouter';
+
+const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+
+describe('VoigtfitToolkitModal configuration, registration, icon, and UI invariants', () => {
+  it('exposes all 4 QSO/CGM/DLA presets and a valid default request', () => {
+    assert.deepEqual(VOIGTFIT_PRESET_IDS, [
+      'dla_z25',
+      'sub_dla_z18',
+      'cgm_civ_siiv',
+      'mgii_outflow',
+    ]);
+    const req = defaultVoigtfitRequest();
+    assert.equal(req.preset_id, 'dla_z25');
+    assert.ok(req.z_sys >= 0 && req.z_sys <= 15);
+    assert.ok(req.resolving_power >= 500 && req.resolving_power <= 300000);
+    assert.ok(req.snr >= 2 && req.snr <= 500);
+    assert.ok(req.components.length >= 2);
+    assert.ok(req.line_tags.includes('HI_1215'));
+  });
+
+  it('formats finite and non-finite KPI values safely', () => {
+    assert.equal(fmtFinite(1.045, 2), '1.04');
+    assert.equal(fmtFinite(-28.5, 1), '\u221228.5');
+    assert.equal(fmtFinite(Number.NaN, 2), '--');
+    assert.equal(fmtFinite(Number.POSITIVE_INFINITY, 2), '--');
+  });
+
+  it('satisfies WCAG 2.2 AA modal semantics, AbortController lifecycle, and clean typography', () => {
+    const modalSrc = src('components/VoigtfitToolkitModal.ts');
+    assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
+    assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
+    assert.ok(!modalSrc.includes('title="'), 'Must use data-tooltip, never native title');
+    assert.match(modalSrc, /role="dialog"/);
+    assert.match(modalSrc, /aria-modal="true"/);
+    assert.match(modalSrc, /role="tablist"/);
+    assert.match(modalSrc, /role="tab"/);
+    assert.match(modalSrc, /aria-selected=/);
+    assert.match(modalSrc, /:focus-visible/);
+    assert.match(modalSrc, /prefers-reduced-motion:\s*reduce/);
+    assert.match(modalSrc, /\/api\/toolkits\/voigtfit\/status/);
+    assert.match(modalSrc, /\/api\/toolkits\/voigtfit\/run/);
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /runRequestGen/);
+    assert.match(modalSrc, /statusRequestGen/);
+    assert.match(modalSrc, /abortPendingRequests\(\)/);
+    assert.match(modalSrc, /\[data-theme="light"\]\s+\.vf-tk-badge\s*\{/);
+    assert.match(modalSrc, /\[data-theme="light"\]\s+\.vf-tk-code\s*\{/);
+  });
+
+  it('is registered in toolkitRegistry, toolkitGlassIcons, LabsHubModal, CommandPalette, and main.ts', () => {
+    const entry = LABS_HUB_CATALOG.find((e) => e.id === 'voigtfit');
+    assert.ok(entry, 'voigtfit entry missing from LABS_HUB_CATALOG');
+    assert.equal(entry.actionKey, 'onOpenVoigtfitToolkit');
+
+    const spec = getToolkitById('voigtfit');
+    assert.ok(spec, 'voigtfit entry missing from toolkitRegistry');
+    assert.equal(spec.deepLinkLabId, 'voigtfit');
+    assert.equal(normalizeToolkitId('voigtfit'), 'voigtfit');
+    assert.equal(normalizeToolkitId('voigtfit-toolkit'), 'voigtfit');
+    assert.equal(parseToolkitFromSearch('?toolkit=voigtfit'), 'voigtfit');
+
+    assert.equal(hasToolkitGlassIcon('voigtfit'), true);
+    const svg = getToolkitGlassIcon('voigtfit', 30);
+    assert.ok(svg.includes('<svg') && svg.includes('width="30"'));
+
+    const mainSrc = src('main.ts');
+    assert.match(mainSrc, /createLazyModal\(\s*'voigtfitToolkit'/);
+    assert.match(mainSrc, /onPopOut:\s*\(\)\s*=>\s*popOutToolkit\('voigtfit'\)/);
+    assert.match(mainSrc, /onOpenVoigtfitToolkit:/);
+  });
+});

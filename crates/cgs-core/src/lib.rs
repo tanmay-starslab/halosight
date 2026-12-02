@@ -140,6 +140,7 @@ pub mod universal_import;
 pub mod vo_interop;
 pub mod voigt;
 pub mod voigt_fit;
+pub mod voigtfit_toolkit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod vpfit_toolkit;
