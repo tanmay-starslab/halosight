@@ -85,6 +85,7 @@ import {
   workspaceRouter,
 } from './state/workspaceRouter';
 import { resolveRemoteDisplayTarget } from './lib/remoteQueue';
+import { mapIonToStoreField } from './lib/fitsWorkspaceSync';
 import { formatGalaxyFrame, recenterLocalGalaxy } from './lib/galaxyFrame';
 import {
   formatObservatoryWindow,
@@ -6022,6 +6023,10 @@ function bootstrap(): void {
     const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
     if (typeof ionCandidate === 'string' && ionCandidate.trim().length > 0) {
       spectra.getAnalysisView().setSelectedIon(ionCandidate);
+      const mappedField = mapIonToStoreField(detail?.ionKey ?? ionCandidate);
+      if (mappedField && store.get().activeField !== mappedField) {
+        store.patch({ activeField: mappedField });
+      }
     }
   });
   window.addEventListener('cgs:select-sightline', (ev) => {

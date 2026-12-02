@@ -871,9 +871,11 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             post(pdr_astrochem_api::pdr_export_handler),
         )
         // Wave 65A: Pure-Rust Standard FITS 4.0 WCS 2D/3D Exporter (DS9 / CARTA / Astropy)
+        // Bounded 256 MiB body limit so direct 2D exports up to 4096x4096 JSON arrays are accepted.
         .route(
             "/api/export/fits-2d",
-            post(fits_export_api::export_fits_2d_handler),
+            post(fits_export_api::export_fits_2d_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
         .route(
             "/api/export/fits-cube",
