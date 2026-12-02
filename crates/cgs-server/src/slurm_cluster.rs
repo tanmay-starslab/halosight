@@ -215,6 +215,9 @@ pub trait SlurmBackend: Send + Sync {
     fn probe_binaries(&self) -> SlurmBinariesStatus;
     fn query_squeue(&self) -> BoxFuture<'_, Result<String, String>>;
     fn query_sinfo(&self) -> BoxFuture<'_, Result<String, String>>;
+    fn query_sacct(&self, _job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move { Err("sacct query not supported by backend".to_string()) })
+    }
     fn submit_sbatch(&self, script_path: &Path) -> BoxFuture<'_, Result<String, String>>;
 }
 
@@ -305,6 +308,29 @@ impl SlurmBackend for SystemSlurmBackend {
             run_argv_command(
                 bin,
                 &["-h", "-o", "%P|%a|%l|%D|%t|%c|%m|%G"],
+                SLURM_QUERY_TIMEOUT,
+            )
+            .await
+        })
+    }
+
+    fn query_sacct(&self, job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let job_id = job_id.to_string();
+        Box::pin(async move {
+            let Some(bin) = find_executable_in_path("sacct") else {
+                return Err("sacct binary not found".to_string());
+            };
+            run_argv_command(
+                bin,
+                &[
+                    "-j",
+                    &job_id,
+                    "-X",
+                    "-n",
+                    "-P",
+                    "-o",
+                    "JobIDRaw,State,ExitCode",
+                ],
                 SLURM_QUERY_TIMEOUT,
             )
             .await
@@ -1172,6 +1198,8 @@ pub struct SlurmJobLiveStatus {
     pub slurm_available: bool,
     pub binaries: SlurmBinariesStatus,
     pub queue_state: String,
+    #[serde(default)]
+    pub exit_code: Option<String>,
     pub queue_job: Option<SlurmJobInfo>,
     pub script_path: Option<String>,
     pub log_available: bool,
@@ -1215,6 +1243,14 @@ pub async fn dispatch_sbatch_spec(
     cluster: &SlurmClusterState,
     req: &SbatchPreviewRequest,
 ) -> SlurmDispatchOutcome {
+    dispatch_sbatch_spec_with_options(cluster, req, true).await
+}
+
+async fn dispatch_sbatch_spec_with_options(
+    cluster: &SlurmClusterState,
+    req: &SbatchPreviewRequest,
+    write_offline_script: bool,
+) -> SlurmDispatchOutcome {
     let mut spec = match validate_sbatch_spec(req, &cluster.jobs_dir) {
         Ok(s) => s,
         Err(msg) => {
@@ -1231,7 +1267,8 @@ pub async fn dispatch_sbatch_spec(
         let script_filename = format!("{}.sbatch", spec.job_name);
         let mut written_path: Option<String> = None;
 
-        if std::fs::create_dir_all(&cluster.jobs_dir).is_ok()
+        if write_offline_script
+            && std::fs::create_dir_all(&cluster.jobs_dir).is_ok()
             && std::fs::create_dir_all(&spec.output_dir).is_ok()
         {
             let mut allowed = security::allowed_data_roots(Some(&cluster.jobs_dir), true);
@@ -1399,6 +1436,49 @@ pub async fn dispatch_sbatch_spec(
     })
 }
 
+/// Parse `sacct -j <id> -X -n -P -o JobIDRaw,State,ExitCode` output for a specific `job_id`.
+///
+/// Returns `(normalized_state, exit_code)` where `completed` is only returned when
+/// Slurm reports `COMPLETED` and `ExitCode` is `0:0` (or absent).
+pub fn parse_sacct_job_state(output: &str, job_id: &str) -> Option<(String, Option<String>)> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('|');
+        let id = cols.next()?.trim();
+        if id != job_id {
+            continue;
+        }
+        let raw_state = cols.next()?.trim();
+        if raw_state.is_empty() {
+            continue;
+        }
+        let primary_state = raw_state
+            .split_whitespace()
+            .next()
+            .unwrap_or(raw_state)
+            .trim_end_matches('+')
+            .to_ascii_lowercase();
+        let exit_code = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let normalized_state = if primary_state == "completed" {
+            match exit_code.as_deref() {
+                Some(code) if code != "0:0" => "failed".to_string(),
+                _ => "completed".to_string(),
+            }
+        } else {
+            primary_state
+        };
+        return Some((normalized_state, exit_code));
+    }
+    None
+}
+
 /// Query live Slurm queue state and bounded log tail for a specific `job_id`.
 pub async fn query_slurm_job_live_status(
     cluster: &SlurmClusterState,
@@ -1446,18 +1526,33 @@ pub async fn query_slurm_job_live_status(
         .map(|(text, _)| text)
         .unwrap_or_default();
 
+    let mut exit_code: Option<String> = None;
     let queue_state = if let Some(ref j) = queue_job {
         j.state.to_ascii_lowercase()
     } else if !slurm_available {
         "slurm_unavailable".to_string()
-    } else if squeue_succeeded {
-        if log_available {
-            "completed".to_string()
-        } else {
-            "completed_or_exited".to_string()
-        }
     } else {
-        "unknown".to_string()
+        let mut sacct_state: Option<String> = None;
+        if binaries.sacct {
+            match cluster.backend.query_sacct(job_id).await {
+                Ok(out) => {
+                    if let Some((st, code)) = parse_sacct_job_state(&out, job_id) {
+                        sacct_state = Some(st);
+                        exit_code = code;
+                    }
+                }
+                Err(e) => warnings.push(format!("sacct query failed: {e}")),
+            }
+        }
+        if let Some(st) = sacct_state {
+            st
+        } else if squeue_succeeded {
+            // Do not infer success from log file presence alone: Slurm creates stdout/stderr
+            // files on job start regardless of whether the job failed, timed out, or was cancelled.
+            "exited_unknown".to_string()
+        } else {
+            "unknown".to_string()
+        }
     };
 
     SlurmJobLiveStatus {
@@ -1465,6 +1560,7 @@ pub async fn query_slurm_job_live_status(
         slurm_available,
         binaries,
         queue_state,
+        exit_code,
         queue_job,
         script_path,
         log_available,
@@ -1529,7 +1625,7 @@ pub async fn sbatch_submit_handler(
         );
     }
 
-    match dispatch_sbatch_spec(&state.slurm_cluster, &req.spec).await {
+    match dispatch_sbatch_spec_with_options(&state.slurm_cluster, &req.spec, false).await {
         SlurmDispatchOutcome::Submitted(resp) => (StatusCode::OK, Json(resp)).into_response(),
         SlurmDispatchOutcome::SlurmUnavailable { .. } => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
