@@ -53,12 +53,16 @@ pub async fn blind_find_handler(
         if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
             Some(existing)
         } else {
-            Some(state.get_or_build_object_snapshot(
-                "native-tng50-472",
-                Some("CGM"),
-                Some("TNG50-1"),
-                Some(320.0),
-            ))
+            Some(
+                state
+                    .get_or_build_object_snapshot_async(
+                        "native-tng50-472",
+                        Some("CGM"),
+                        Some("TNG50-1"),
+                        Some(320.0),
+                    )
+                    .await,
+            )
         }
     } else {
         None

@@ -1,4 +1,4 @@
-//! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
+//! HaloSight — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod agn_smbh_api;
 pub mod ai_workspace;
@@ -144,21 +144,21 @@ use cgs_core::{
     ENGINE_VERSION,
 };
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, Instant};
-use tower_http::compression::CompressionLayer;
+use tower_http::compression::{CompressionLayer, DefaultPredicate, Predicate};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/tanmay-starslab/cosmic-gas-studio/releases/latest";
+    "https://api.github.com/repos/tanmay-starslab/halosight/releases/latest";
 const GITHUB_RELEASES_PAGE_URL: &str =
-    "https://github.com/tanmay-starslab/cosmic-gas-studio/releases";
+    "https://github.com/tanmay-starslab/halosight/releases";
 const HF_ALLOWED_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
 const OBJECT_CACHE_LIMIT: usize = 16;
 const OBJECT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -265,6 +265,7 @@ pub struct TelemetrySnapshot {
 
 pub type StatsCache = Arc<Mutex<Option<(Instant, StatsResponse)>>>;
 pub type SysinfoTelemetryCache = Arc<Mutex<Option<(Instant, TelemetrySnapshot)>>>;
+pub type ObjectSnapshotInflightMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CachedTelemetryStats {
@@ -294,7 +295,9 @@ pub struct AppState {
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub local_viz_inflight: local_viz::LocalVizInflightLevels,
+    pub hosted_inflight: routes_hosted::HostedInflightMap,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
+    pub object_inflight: ObjectSnapshotInflightMap,
     pub counters: Arc<RwLock<PerfCounters>>,
     pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
     pub stats_cache: StatsCache,
@@ -348,7 +351,7 @@ impl AppState {
         #[cfg(test)]
         let test_temp_guards = test_temp::guards_for_paths(&[&ui_dir_buf, &cache_dir_buf]);
         let http_client = reqwest::Client::builder()
-            .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+            .user_agent(format!("halosight/{ENGINE_VERSION}"))
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -370,11 +373,13 @@ impl AppState {
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             local_viz_inflight: local_viz::new_local_viz_inflight(),
+            hosted_inflight: routes_hosted::new_hosted_inflight(),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
                 OBJECT_CACHE_LIMIT,
                 OBJECT_CACHE_MAX_BYTES,
                 OBJECT_CACHE_TTL,
             ))),
+            object_inflight: Arc::new(Mutex::new(HashMap::new())),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
             latency_tracker: Arc::new(cgs_core::perf_accel::EndpointLatencyTracker::new()),
             stats_cache: Arc::new(Mutex::new(None)),
@@ -679,6 +684,94 @@ impl AppState {
         Some(ver)
     }
 
+    /// Swap in `entry` only while the currently loaded snapshot still has `expected_version`.
+    /// Keying the CAS on version allows callers to drop their local `Arc<LoadedSnapshot>` before
+    /// allocating replacement structures, avoiding duplicate peak memory.
+    pub fn replace_loaded_snapshot_if_version(
+        &self,
+        expected_version: u64,
+        mut entry: Arc<LoadedSnapshot>,
+    ) -> Option<u64> {
+        let ver = {
+            let mut guard = self.loaded.write().ok()?;
+            if !guard
+                .as_ref()
+                .is_some_and(|cur| cur.version == expected_version)
+            {
+                return None;
+            }
+            let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(inner) = Arc::get_mut(&mut entry) {
+                inner.version = ver;
+            }
+            *guard = Some(entry);
+            ver
+        };
+        self.clear_local_viz_caches();
+        Some(ver)
+    }
+
+    /// Apply `frame` to the loaded snapshot iff its version still equals `expected_version`.
+    /// When no other reader holds a clone of the `Arc<LoadedSnapshot>` (`strong_count == 1`),
+    /// drops the old `SpatialIndex` first and mutates `GasSnapshot` in-place (zero snapshot
+    /// clone, avoiding 2x peak RAM on multi-million-cell HDF5 snapshots). Falls back to
+    /// out-of-lock clone + version-CAS when concurrent readers are active.
+    pub fn recenter_loaded_snapshot_if_version(
+        &self,
+        expected_version: u64,
+        frame: &cgs_core::frame::GalaxyFrame,
+    ) -> Option<(cgs_core::snapshot::SnapshotMeta, bool)> {
+        let shared_fallback = {
+            let mut guard = self.loaded.write().ok()?;
+            let cur = guard.as_ref()?;
+            if cur.version != expected_version {
+                return None;
+            }
+            if Arc::strong_count(cur) == 1 {
+                let old = guard.take()?;
+                let LoadedSnapshot {
+                    mut snapshot,
+                    index,
+                    source,
+                    version: _,
+                } = Arc::try_unwrap(old).ok()?;
+                // Free the old KD-tree before applying the frame and building the new index.
+                drop(index);
+                snapshot.apply_frame(frame);
+                let meta = snapshot.meta.clone();
+                let new_index = SpatialIndex::build(&snapshot);
+                let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+                *guard = Some(Arc::new(LoadedSnapshot {
+                    snapshot,
+                    index: new_index,
+                    source,
+                    version: ver,
+                }));
+                drop(guard);
+                self.clear_local_viz_caches();
+                return Some((meta, true));
+            }
+            Arc::clone(cur)
+        };
+
+        // Concurrent reader holds an Arc clone: clone snapshot out-of-lock, drop our ref to the
+        // old Arc before building the new KD-tree, then CAS-swap by version.
+        let source = shared_fallback.source.clone();
+        let mut snapshot = shared_fallback.snapshot.clone();
+        drop(shared_fallback);
+        snapshot.apply_frame(frame);
+        let meta = snapshot.meta.clone();
+        let index = SpatialIndex::build(&snapshot);
+        let entry = Arc::new(LoadedSnapshot {
+            snapshot,
+            index,
+            source,
+            version: 0,
+        });
+        self.replace_loaded_snapshot_if_version(expected_version, entry)?;
+        Some((meta, false))
+    }
+
     fn clear_local_viz_caches(&self) {
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
@@ -764,6 +857,149 @@ impl AppState {
         }
 
         entry
+    }
+
+    /// Async single-flight version of [`Self::get_or_build_object_snapshot`]:
+    /// coalesces concurrent cache misses for the same `(object_id, scale, suite, box_size)`
+    /// and runs deterministic snapshot synthesis + KD-tree construction inside
+    /// `tokio::task::spawn_blocking` so Tokio async worker threads are never blocked.
+    pub async fn get_or_build_object_snapshot_async(
+        &self,
+        object_id: &str,
+        scale: Option<&str>,
+        suite: Option<&str>,
+        box_size: Option<f64>,
+    ) -> Arc<LoadedSnapshot> {
+        let id_clean = object_id.trim().to_string();
+        let scale_clean = scale.map(str::trim).unwrap_or("");
+        let suite_clean = suite.map(str::trim).unwrap_or("");
+        let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
+        let cache_key = format!("{id_clean}|{scale_clean}|{suite_clean}|{box_key:.6}");
+
+        enum ObjectInflightSlot {
+            Leader(ObjectInflightGuard),
+            Follower(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+        }
+
+        struct ObjectInflightGuard {
+            inflight: ObjectSnapshotInflightMap,
+            key: String,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl Drop for ObjectInflightGuard {
+            fn drop(&mut self) {
+                let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&self.key);
+                drop(map);
+                self.notify.notify_waiters();
+            }
+        }
+
+        loop {
+            if let Ok(mut guard) = self.object_cache.write() {
+                let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+                if expired_evicted > 0 {
+                    self.add_object_cache_evictions(expired_evicted as u64);
+                }
+                if let Some(hit) = hit {
+                    drop(guard);
+                    self.inc_object_cache_hit();
+                    return hit;
+                }
+            }
+
+            let slot = {
+                let mut map = self
+                    .object_inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(notify) = map.get(&cache_key) {
+                    // Pin and register the waiter while still holding `map` so a leader dropping
+                    // `ObjectInflightGuard` immediately after lookup cannot lose our wakeup.
+                    let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+                    notified.as_mut().enable();
+                    ObjectInflightSlot::Follower(notified)
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    map.insert(cache_key.clone(), Arc::clone(&notify));
+                    ObjectInflightSlot::Leader(ObjectInflightGuard {
+                        inflight: Arc::clone(&self.object_inflight),
+                        key: cache_key.clone(),
+                        notify,
+                    })
+                }
+            };
+
+            let _inflight_guard = match slot {
+                ObjectInflightSlot::Follower(notified) => {
+                    notified.await;
+                    continue;
+                }
+                ObjectInflightSlot::Leader(guard) => guard,
+            };
+
+            // Re-check cache in case a sibling populated it just before we took the leader slot.
+            if let Ok(mut guard) = self.object_cache.write() {
+                let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+                if expired_evicted > 0 {
+                    self.add_object_cache_evictions(expired_evicted as u64);
+                }
+                if let Some(hit) = hit {
+                    drop(guard);
+                    self.inc_object_cache_hit();
+                    return hit;
+                }
+            }
+
+            self.inc_object_cache_miss();
+            let id_w = id_clean.clone();
+            let scale_w = scale.map(str::to_string);
+            let suite_w = suite.map(str::to_string);
+            let entry = tokio::task::spawn_blocking(move || {
+                let snapshot = GasSnapshot::generate_for_object(
+                    &id_w,
+                    scale_w.as_deref(),
+                    suite_w.as_deref(),
+                    box_size,
+                    OBJECT_SYNTH_CELLS,
+                );
+                let index = SpatialIndex::build(&snapshot);
+                Arc::new(LoadedSnapshot {
+                    snapshot,
+                    index,
+                    source: format!("rust-object:{id_w}"),
+                    version: 0,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| {
+                let snapshot = GasSnapshot::generate_for_object(
+                    &id_clean,
+                    scale,
+                    suite,
+                    box_size,
+                    OBJECT_SYNTH_CELLS,
+                );
+                let index = SpatialIndex::build(&snapshot);
+                Arc::new(LoadedSnapshot {
+                    snapshot,
+                    index,
+                    source: format!("rust-object:{id_clean}"),
+                    version: 0,
+                })
+            });
+
+            let byte_size = estimate_loaded_snapshot_bytes(&entry);
+            if let Ok(mut guard) = self.object_cache.write() {
+                let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+                if evicted > 0 {
+                    self.add_object_cache_evictions(evicted as u64);
+                }
+            }
+
+            return entry;
+        }
     }
 }
 
@@ -1420,7 +1656,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
 
     let router = if ui_dir.exists() {
         let static_service = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(index_html));
-        api.fallback_service(static_service)
+        let static_router = Router::new()
+            .fallback_service(static_service)
+            .layer(axum::middleware::from_fn(static_ui_cache_headers_middleware));
+        api.fallback_service(static_router)
     } else {
         api
     };
@@ -1442,8 +1681,168 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             guard_state,
             host_origin_guard,
         ))
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(CgsCompressionPredicate::default()))
         .layer(cors)
+}
+
+/// Custom HTTP compression predicate that skips already-compressed or incompressible binary
+/// payloads (`application/octet-stream`, `application/gzip`, `font/woff2`, `audio/*`, `video/*`,
+/// or responses carrying `x-cgs-precompressed`), while preserving gzip compression for JSON,
+/// HTML, JS, CSS, SVG, CSV, and other compressible responses.
+#[derive(Clone, Default)]
+pub(crate) struct CgsCompressionPredicate {
+    default: DefaultPredicate,
+}
+
+impl Predicate for CgsCompressionPredicate {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        if response.headers().contains_key("x-cgs-precompressed") {
+            return false;
+        }
+        if let Some(ct) = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if matches!(
+                mime.as_str(),
+                "application/octet-stream"
+                    | "application/gzip"
+                    | "application/x-gzip"
+                    | "font/woff2"
+                    | "font/woff"
+            ) || mime.starts_with("audio/")
+                || mime.starts_with("video/")
+            {
+                return false;
+            }
+        }
+        self.default.should_compress(response)
+    }
+}
+
+/// Attach `Cache-Control` headers to `ui/dist` static assets served via `ServeDir`:
+/// - Vite content-hashed `/assets/*` bundles get `public, max-age=31536000, immutable`
+/// - `index.html`, `/`, and HTML fallbacks get `no-cache`
+/// - Other static files get `public, max-age=3600` if not already set.
+async fn static_ui_cache_headers_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    if !resp.status().is_success() {
+        return resp;
+    }
+    if resp.headers().contains_key(axum::http::header::CACHE_CONTROL) {
+        return resp;
+    }
+    let is_html = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+    let cc = if path.starts_with("/assets/") && !is_html {
+        HeaderValue::from_static("public, max-age=31536000, immutable")
+    } else if is_html || path == "/" || path.ends_with(".html") {
+        HeaderValue::from_static("no-cache")
+    } else {
+        HeaderValue::from_static("public, max-age=3600")
+    };
+    resp.headers_mut()
+        .insert(axum::http::header::CACHE_CONTROL, cc);
+    resp
+}
+
+/// Fast deterministic strong ETag (`"<fnv1a64>-<len>"`) for static/immutable HTTP responses.
+pub(crate) fn compute_etag(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{h:016x}-{}\"", bytes.len())
+}
+
+/// Return `true` when the request `If-None-Match` header matches `etag` (supporting comma-separated
+/// lists, weak `W/` tags, and `*`).
+pub(crate) fn if_none_match_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    for hdr in headers.get_all(axum::http::header::IF_NONE_MATCH) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let clean = item.trim();
+            if clean == "*" {
+                return true;
+            }
+            let normalized = clean.strip_prefix("W/").unwrap_or(clean);
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Build an HTTP response for static/immutable bytes with `Cache-Control`, `ETag`, and
+/// `304 Not Modified` handling when `If-None-Match` matches.
+pub(crate) fn bytes_cached_with_etag(
+    req_headers: &axum::http::HeaderMap,
+    content_type: &'static str,
+    cache_control: &'static str,
+    extra_headers: &[(&'static str, &'static str)],
+    bytes: Vec<u8>,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+
+    let etag = compute_etag(&bytes);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
+    if let Ok(etag_val) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, etag_val);
+    }
+    for &(name, val) in extra_headers {
+        if let Ok(hn) = header::HeaderName::from_bytes(name.as_bytes()) {
+            headers.insert(hn, HeaderValue::from_static(val));
+        }
+    }
+    if if_none_match_matches(req_headers, &etag) {
+        return (StatusCode::NOT_MODIFIED, headers).into_response();
+    }
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+/// Serialize `payload` to JSON with `Cache-Control: public, max-age=<max_age_secs>`, strong `ETag`,
+/// and `304 Not Modified` support on `If-None-Match`.
+pub(crate) fn json_cached_with_etag<T: Serialize>(
+    req_headers: &axum::http::HeaderMap,
+    payload: &T,
+    cache_control: &'static str,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => {
+            bytes_cached_with_etag(req_headers, "application/json", cache_control, &[], bytes)
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("JSON serialization failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1485,6 +1884,30 @@ fn verify_auth_token(
     false
 }
 
+/// Downgrade `public` Cache-Control directives to `private` so token-protected responses
+/// are never stored by a shared reverse proxy when `CGS_AUTH_TOKEN` is enabled.
+fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
+    let mut changed = false;
+    let parts: Vec<&str> = raw
+        .split(',')
+        .map(|part| {
+            let trimmed = part.trim();
+            if trimmed.eq_ignore_ascii_case("public") {
+                changed = true;
+                "private"
+            } else {
+                trimmed
+            }
+        })
+        .filter(|part| !part.is_empty())
+        .collect();
+    if changed {
+        Some(parts.join(", "))
+    } else {
+        None
+    }
+}
+
 /// Reject API/WS/portal requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
 /// or `?token=` for WebSockets). The static UI fallback is mounted after this layer and stays
 /// unauthenticated.
@@ -1497,8 +1920,50 @@ async fn auth_token_middleware(
     let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
         .ok()
         .and_then(|q| q.0.token);
+    let auth_enabled = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
     if verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers()) {
-        return next.run(req).await;
+        let mut resp = next.run(req).await;
+        if auth_enabled {
+            if let Some(new_cc) = resp
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .and_then(rewrite_public_cache_control_to_private)
+            {
+                if let Ok(val) = HeaderValue::from_str(&new_cc) {
+                    resp.headers_mut()
+                        .insert(axum::http::header::CACHE_CONTROL, val);
+                }
+            }
+            // When a browser/iframe authenticates via `?token=` (e.g., Tauri embedded portal
+            // iframes), mint an HttpOnly SameSite=Lax `cgs_token` cookie so same-origin portal
+            // subresources (CSS/JS/API fetches) inherit authentication seamlessly.
+            if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let matches_expected = state
+                    .auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|expected| {
+                        live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
+                    });
+                let safe_cookie_val = !qtok
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
+                if matches_expected && safe_cookie_val {
+                    if let Ok(cookie_val) = HeaderValue::from_str(&format!(
+                        "cgs_token={qtok}; Path=/; HttpOnly; SameSite=Lax"
+                    )) {
+                        resp.headers_mut()
+                            .append(axum::http::header::SET_COOKIE, cookie_val);
+                    }
+                }
+            }
+        }
+        return resp;
     }
     (
         axum::http::StatusCode::UNAUTHORIZED,
@@ -1509,20 +1974,117 @@ async fn auth_token_middleware(
         .into_response()
 }
 
+const TOOLKIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+const TOOLKIT_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+static PPXF_STATUS_CACHE: OnceLock<
+    tokio::sync::Mutex<Option<(Instant, cgs_core::ppxf_toolkit::PpxfBridgeStatus)>>,
+> = OnceLock::new();
+static GALFIT_STATUS_CACHE: OnceLock<
+    tokio::sync::Mutex<Option<(Instant, cgs_core::ExternalMorphologyBridgeStatus)>>,
+> = OnceLock::new();
+static CLOUDY_STATUS_CACHE: OnceLock<
+    tokio::sync::Mutex<Option<(Instant, cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus)>>,
+> = OnceLock::new();
+static SKIRT_STATUS_CACHE: OnceLock<
+    tokio::sync::Mutex<Option<(Instant, cgs_core::skirt_toolkit::SkirtExternalEngineStatus)>>,
+> = OnceLock::new();
+
+async fn cached_toolkit_status_response<T, F, Fallback>(
+    cache: &'static OnceLock<tokio::sync::Mutex<Option<(Instant, T)>>>,
+    probe: F,
+    fallback: Fallback,
+) -> axum::response::Response
+where
+    T: Clone + Serialize + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    Fallback: FnOnce() -> T,
+{
+    use axum::response::IntoResponse;
+    let mutex = cache.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = mutex.lock().await;
+    if let Some((cached_at, ref status)) = *guard {
+        if cached_at.elapsed() < TOOLKIT_STATUS_CACHE_TTL {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()))
+                .into_response();
+        }
+    }
+    let status = match tokio::time::timeout(
+        TOOLKIT_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(probe),
+    )
+    .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback(),
+    };
+    *guard = Some((Instant::now(), status.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
+}
+
+fn fallback_ppxf_status() -> cgs_core::ppxf_toolkit::PpxfBridgeStatus {
+    cgs_core::ppxf_toolkit::PpxfBridgeStatus {
+        native_engine: "HaloSight Native Rust VarPro-LM pPXF".to_string(),
+        external_code: "ppxf".to_string(),
+        external_available: false,
+        external_version: None,
+        python_bin: None,
+        install_cmd: "pip install ppxf".to_string(),
+        citation: "Cappellari (2017, MNRAS, 466, 798; 2023, MNRAS, 526, 3273)".to_string(),
+    }
+}
+
+fn fallback_galfit_status() -> cgs_core::ExternalMorphologyBridgeStatus {
+    cgs_core::ExternalMorphologyBridgeStatus {
+        engine_mode: "native_rust".to_string(),
+        native_engine: "HaloSight Rust 2D Sersic LM + CAS/Gini-M20".to_string(),
+        galfit_available: false,
+        galfit_path: None,
+        statmorph_available: false,
+        python_path: None,
+        install_hint: "pip install statmorph photutils astropy  |  galfit: https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html".to_string(),
+    }
+}
+
+fn fallback_cloudy_status() -> cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
+    cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
+        available: false,
+        binary_path: None,
+        engine_mode: "Native Rust Engine".to_string(),
+        install_hint: "Install CLOUDY c23.01 (https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local bridge runs.".to_string(),
+    }
+}
+
+fn fallback_skirt_status() -> cgs_core::skirt_toolkit::SkirtExternalEngineStatus {
+    cgs_core::skirt_toolkit::SkirtExternalEngineStatus {
+        active_engine: "native_rust".to_string(),
+        dual_engine_mode: "native_plus_export".to_string(),
+        skirt_cli_detected: false,
+        radmc3d_cli_detected: false,
+        recommended_skirt_command: "skirt halosight.ski".to_string(),
+        recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
+    }
+}
+
 /// `GET /api/toolkits/ppxf/status` — Dual-Engine bridge status reporting the native Rust
 /// VarPro-LM engine and whether the optional local Python `ppxf` package is installed.
 pub async fn ppxf_toolkit_status_handler() -> axum::response::Response {
-    use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(cgs_core::ppxf_toolkit::detect_external_ppxf).await {
-        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
-        Err(join_err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("pPXF status probe failed: {join_err}")
-            })),
-        )
-            .into_response(),
-    }
+    cached_toolkit_status_response(
+        &PPXF_STATUS_CACHE,
+        cgs_core::ppxf_toolkit::detect_external_ppxf,
+        fallback_ppxf_status,
+    )
+    .await
 }
 
 /// `POST /api/toolkits/ppxf/run` — Run pPXF full-spectrum stellar kinematics & gas fitting
@@ -1562,7 +2124,7 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
     routes_simulation::prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
-    tracing::info!("Cosmic Gas Studio server listening on http://{bind_addr}");
+    tracing::info!("HaloSight server listening on http://{bind_addr}");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -1717,17 +2279,12 @@ pub async fn galfit_toolkit_run_handler(
 /// `GET /api/toolkits/galfit/status` — Detect local external GALFIT / `statmorph`
 /// availability for the Dual-Engine bridge (read-only, zero user-controlled arguments).
 pub async fn galfit_toolkit_status_handler() -> impl axum::response::IntoResponse {
-    let result = tokio::task::spawn_blocking(cgs_core::detect_external_galfit_bridge).await;
-    match result {
-        Ok(status) => (
-            axum::http::StatusCode::OK,
-            axum::Json(serde_json::json!(status)),
-        ),
-        Err(join_err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("GALFIT status probe failed: {join_err}") })),
-        ),
-    }
+    cached_toolkit_status_response(
+        &GALFIT_STATUS_CACHE,
+        cgs_core::detect_external_galfit_bridge,
+        fallback_galfit_status,
+    )
+    .await
 }
 
 async fn xspec_toolkit_run_handler(
@@ -1890,9 +2447,14 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
 async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
     let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = cache.lock().await;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
     if let Some((cached_at, ref status)) = *guard {
         if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
-            return (axum::http::StatusCode::OK, axum::Json(status.clone()));
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()));
         }
     }
     let status = match tokio::time::timeout(
@@ -1905,7 +2467,7 @@ async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
         _ => fallback_vpfit_bridge_status(),
     };
     *guard = Some((std::time::Instant::now(), status.clone()));
-    (axum::http::StatusCode::OK, axum::Json(status))
+    (axum::http::StatusCode::OK, headers, axum::Json(status))
 }
 
 /// Strip raw host filesystem paths from CLOUDY external bridge status before serializing HTTP responses.
@@ -1941,21 +2503,12 @@ async fn cloudy_toolkit_run_handler(
 
 /// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
 async fn cloudy_toolkit_status_handler() -> axum::response::Response {
-    use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(|| {
-        redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
-    })
+    cached_toolkit_status_response(
+        &CLOUDY_STATUS_CACHE,
+        || redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge()),
+        fallback_cloudy_status,
+    )
     .await
-    {
-        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("CLOUDY bridge probe worker failed: {e}")
-            })),
-        )
-            .into_response(),
-    }
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -2254,18 +2807,12 @@ async fn skirt_toolkit_run_handler(
 /// `GET /api/toolkits/skirt/engines` — Report Dual-Engine availability for native Rust preview
 /// and optional local `skirt` / `radmc3d` binaries on `PATH`.
 async fn skirt_toolkit_engines_handler() -> axum::response::Response {
-    use axum::response::IntoResponse;
-
-    match tokio::task::spawn_blocking(cgs_core::skirt_toolkit::detect_local_rt_engines).await {
-        Ok(status) => (axum::http::StatusCode::OK, axum::Json(status)).into_response(),
-        Err(join_err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("SKIRT engine probe failed: {join_err}")
-            })),
-        )
-            .into_response(),
-    }
+    cached_toolkit_status_response(
+        &SKIRT_STATUS_CACHE,
+        cgs_core::skirt_toolkit::detect_local_rt_engines,
+        fallback_skirt_status,
+    )
+    .await
 }
 
 #[cfg(test)]
