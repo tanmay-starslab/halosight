@@ -474,7 +474,7 @@ function ensureStyles(): void {
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   background: #0b1220;
   color: #e2e8f0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   overflow-x: auto;
   white-space: pre;

@@ -394,7 +394,7 @@ function ensureStyles(): void {
   font-size: 12px;
 }
 .msaexp-field label { color: var(--text-secondary, #b2c2de); font-weight: 500; }
-.msaexp-field output { font-family: ui-monospace, SFMono-Regular, monospace; font-weight: 600; }
+.msaexp-field output { font-family: var(--font-mono); font-weight: 600; }
 .msaexp-select {
   width: 100%;
   padding: 6px 8px;
@@ -425,7 +425,7 @@ function ensureStyles(): void {
 .msaexp-kpi-value {
   font-size: 15px;
   font-weight: 700;
-  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-family: var(--font-mono);
   margin-top: 2px;
 }
 .msaexp-canvas-wrap {
