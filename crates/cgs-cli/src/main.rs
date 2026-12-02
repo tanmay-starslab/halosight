@@ -2258,6 +2258,9 @@ mod tests {
                 assert_eq!(conc_model.as_deref(), Some("diemer19"));
                 assert!(json);
             }
+            _ => panic!("Expected Halox subcommand"),
+        }
+    }
 
     #[test]
     fn test_msaexp_subcommand_parses_and_runs() {
