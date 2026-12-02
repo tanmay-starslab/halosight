@@ -200,6 +200,7 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
@@ -1109,6 +1110,15 @@ export class CommandPalette {
       'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
       31,
       () => this.extraActions.onOpenLinetoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'THOR Voronoi MCRT Studio',
+      'Dual-Engine Toolkit — Byrohl & Nelson Voronoi resonant-line MCRT (Ly-α, Mg II, C IV), core-skipping, f_esc & SB(r)',
+      'thor byrohl nelson voronoi mcrt lya lyman mgii civ resonant radiative transfer f_esc surface brightness halo',
+      31,
+      () => this.extraActions.onOpenThorToolkit?.(),
     );
     this.pushItem(
       items,

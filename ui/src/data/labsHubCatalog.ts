@@ -42,6 +42,7 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenLinetoolsToolkit'
+  | 'onOpenThorToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -339,6 +340,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
+  },
+  {
+    id: 'thor',
+    actionKey: 'onOpenThorToolkit',
+    title: 'THOR Voronoi MCRT Studio',
+    description: 'Byrohl & Nelson (2023) Voronoi Monte Carlo radiative transfer for Ly-α, Mg II, and C IV halos with core-skipping and SB(r) profiles.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['thor', 'byrohl', 'nelson', 'voronoi', 'mcrt', 'lya', 'lyman', 'mgii', 'civ', 'resonant', 'radiative transfer', 'f_esc', 'surface brightness'],
   },
   {
     id: 'camels-suite',
