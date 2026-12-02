@@ -60,10 +60,13 @@ fn terminate_process_group(pgid: u32) {
 #[cfg(not(unix))]
 fn terminate_process_group(_pgid: u32) {}
 
+type PipeDrainResult = io::Result<(Vec<u8>, bool)>;
+type PipeDrainReceiver = mpsc::Receiver<PipeDrainResult>;
+
 fn drain_pipe_bounded<R: Read + Send + 'static>(
     mut pipe: R,
     limit: usize,
-) -> mpsc::Receiver<io::Result<(Vec<u8>, bool)>> {
+) -> PipeDrainReceiver {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
@@ -94,7 +97,7 @@ fn drain_pipe_bounded<R: Read + Send + 'static>(
 }
 
 fn recv_pipe_until(
-    rx: Option<mpsc::Receiver<io::Result<(Vec<u8>, bool)>>>,
+    rx: Option<PipeDrainReceiver>,
     deadline: Instant,
     stream_name: &str,
 ) -> Result<(Vec<u8>, bool), BoundedProbeError> {
