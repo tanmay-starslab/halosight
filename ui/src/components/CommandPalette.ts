@@ -205,6 +205,7 @@ export interface CommandPaletteActions {
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenSmartToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
@@ -1163,6 +1164,15 @@ export class CommandPalette {
       'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
       31,
       () => this.extraActions.onOpenLinetoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'SMART JWST RT-SED MCMC Fitter',
+      'Dual-Engine Toolkit — Radiative-transfer starburst, AGN torus, and cirrus-host Bayesian MCMC SED fitting across z = 0..15',
+      'smart jwst nircam miri alma hst radiative transfer sed mcmc agn torus starburst cirrus silicate cygnus',
+      31,
+      () => this.extraActions.onOpenSmartToolkit?.(),
     );
     this.pushItem(
       items,

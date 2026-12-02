@@ -431,10 +431,10 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 41
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 42
     assert "grizli" in CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in CANONICAL_TOOLKIT_SLUGS
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
@@ -445,7 +445,7 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
     assert "thor" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
-    assert "thor" in CANONICAL_TOOLKIT_SLUGS
+    assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
     assert TOOLKIT_STATUS_SUBPATH == {
         "prospector": "bridge",
@@ -481,9 +481,10 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
+    assert "/api/toolkits/smart/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
-    assert len(seen_paths) == 41
+    assert len(seen_paths) == 42
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -529,6 +530,24 @@ def test_toolkit_status_routes_all_34_toolkits_including_bridge_and_engines() ->
         "/api/toolkits/grizli/run",
         {"grism": "niriss_gr150r", "z_true": 1.85},
     )
+
+
+def test_smart_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.smart_status()
+        c.run_smart(preset_id="ceers_obscured_agn", redshift=2.4)
+
+    assert calls == [
+        ("GET", "/api/toolkits/smart/status", None),
+        ("POST", "/api/toolkits/smart/run", {"preset_id": "ceers_obscured_agn", "redshift": 2.4}),
+    ]
 
 
 def test_galapy_convenience_methods() -> None:
