@@ -474,7 +474,7 @@ export class ScaleRail {
                 data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
                 data-tip-shortcut="F"
                 data-tip-placement="right"
-              >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
+              >${renderRailFavoritesSvg()}<span>Saved (0)</span></button>
             </div>
 
             <div class="rail-param-bar" data-slot="param-bar">
