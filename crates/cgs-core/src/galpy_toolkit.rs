@@ -888,7 +888,7 @@ fn integrate_orbit(req: &GalpyToolkitRequest) -> (Vec<OrbitPoint>, f64, f64, f64
     let mut r_apo2 = r_init2;
     let mut z_max = pos[2].abs();
 
-    // Downsample to at most 600 points for compact JSON payload while tracking extrema on every step
+    // Downsample to at most 600 points for compact JSON payload while checking drift and extrema on every step
     let stride = (req.n_steps / 600).max(1);
     let mut pts = Vec::with_capacity((req.n_steps / stride) + 2);
     pts.push(p0);
@@ -909,6 +909,21 @@ fn integrate_orbit(req: &GalpyToolkitRequest) -> (Vec<OrbitPoint>, f64, f64, f64
             IntegratorKind::Rk4 => step_rk4(&pot, &mut pos, &mut vel, t_prev, dt),
         }
 
+        let phi = pot.potential(pos[0], pos[1], pos[2], t_now);
+        let ke = 0.5 * (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+        let energy = ke + phi;
+        let lz = pos[0] * vel[1] - pos[1] * vel[0];
+        let jacobi = energy - omega_b * lz;
+
+        let rel_e = ((energy - e0) * inv_e_scale).abs();
+        let rel_ej = ((jacobi - ej0) * inv_ej_scale).abs();
+        if rel_e > max_rel_e {
+            max_rel_e = rel_e;
+        }
+        if rel_ej > max_rel_ej {
+            max_rel_ej = rel_ej;
+        }
+
         let r2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
         if r2 < r_peri2 {
             r_peri2 = r2;
@@ -922,16 +937,19 @@ fn integrate_orbit(req: &GalpyToolkitRequest) -> (Vec<OrbitPoint>, f64, f64, f64
         }
 
         if step % stride == 0 || step == req.n_steps {
-            let pt = make_point(t_now, pos, vel);
-            let rel_e = ((pt.energy_kms2 - e0) * inv_e_scale).abs();
-            let rel_ej = ((pt.jacobi_kms2 - ej0) * inv_ej_scale).abs();
-            if rel_e > max_rel_e {
-                max_rel_e = rel_e;
-            }
-            if rel_ej > max_rel_ej {
-                max_rel_ej = rel_ej;
-            }
-            pts.push(pt);
+            pts.push(OrbitPoint {
+                t_gyr: t_now,
+                x_kpc: pos[0],
+                y_kpc: pos[1],
+                z_kpc: pos[2],
+                r_cyl_kpc: pos[0].hypot(pos[1]),
+                vx_kms: vel[0],
+                vy_kms: vel[1],
+                vz_kms: vel[2],
+                energy_kms2: energy,
+                jacobi_kms2: jacobi,
+                lz_kpc_kms: lz,
+            });
         }
     }
 
