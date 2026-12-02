@@ -21,6 +21,7 @@ pub mod compare_api;
 pub mod cosmo_evo_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
+pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
 pub mod enzo_grackle_api;
@@ -79,6 +80,7 @@ pub mod security;
 pub mod pyneb_toolkit_api;
 pub mod radio_api;
 pub mod ramses_toolkit_api;
+pub mod rascas_toolkit_api;
 pub mod rebound_toolkit_api;
 pub mod regions_api;
 pub mod reionization_api;
@@ -1573,6 +1575,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/halox/run",
             post(halox_toolkit_api::halox_run_handler),
         )
+        // External Astronomy Toolkits: DSPS / Diffstar Differentiable SPS & SFH Studio (ArgonneCPAC/dsps)
+        .route(
+            "/api/toolkits/dsps/status",
+            get(dsps_toolkit_api::dsps_status_handler),
+        )
+        .route(
+            "/api/toolkits/dsps/run",
+            post(dsps_toolkit_api::dsps_run_handler),
+        )
         // External Astronomy Toolkits: Powderday / Firefly 3D Dust-RT & Full-Spectrum Inversion Studio
         .route(
             "/api/toolkits/powderday/status",
@@ -1689,6 +1700,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
+        )
+        // Dual-Engine RASCAS / COLT Cosmological Resonant-Line MCRT & Mock MUSE/KCWI IFU Studio
+        .route(
+            "/api/toolkits/rascas/status",
+            get(rascas_toolkit_api::rascas_status_handler),
+        )
+        .route(
+            "/api/toolkits/rascas/run",
+            post(rascas_toolkit_api::rascas_run_handler),
         )
         // Dual-Engine THOR Voronoi Monte Carlo Radiative Transfer Studio (Byrohl & Nelson 2023)
         .route(
@@ -2430,6 +2450,7 @@ pub const CANONICAL_TOOLKIT_SLUGS: &[&str] = &[
     "cigale",
     "cloudy",
     "colossus",
+    "dsps",
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
@@ -2455,6 +2476,7 @@ pub const CANONICAL_TOOLKIT_SLUGS: &[&str] = &[
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",

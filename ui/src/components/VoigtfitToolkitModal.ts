@@ -4,6 +4,8 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS } from '../utils/typography';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 export type VoigtfitLsfMode = 'gaussian' | 'cos_g130m_lp4' | 'cos_g160m_lp4';
 
@@ -825,10 +827,10 @@ export class VoigtfitToolkitModal {
     backdrop.innerHTML = `
       <div class="vf-tk-dialog" role="dialog" aria-modal="true" aria-labelledby="vf-tk-title">
         <header class="vf-tk-header">
-          <div class="vf-tk-title-group">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('voigtfit', 30)}</span><div class="vf-tk-title-group">
             <h2 id="vf-tk-title" class="vf-tk-title">VoigtFit QSO, CGM &amp; DLA Multi-Component Fitter</h2>
             <p class="vf-tk-subtitle">Tied-kinematics multi-ion Faddeeva Voigt synthesis, thermal/turbulent b decomposition, and Levenberg-Marquardt fitting</p>
-          </div>
+          </div></div>
           <div class="vf-tk-header-actions">
             <span id="vf-tk-bridge-badge" class="vf-tk-badge" data-tooltip="Native Rust Faddeeva + LM engine status and optional local Python VoigtFit bridge">Native Rust Engine</span>
             <button type="button" id="vf-tk-popout" class="vf-tk-btn" data-tooltip="Open VoigtFit in a dedicated browser window">Pop Out</button>
@@ -1467,7 +1469,7 @@ export class VoigtfitToolkitModal {
 
     // Axis labels (Unicode typography, zero raw LaTeX)
     ctx.fillStyle = text;
-    ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     const lsfTag = line.used_cos_lsf ? 'COS LSF' : `R = ${Math.round(res.resolving_power)}`;
     ctx.fillText(
@@ -1477,7 +1479,7 @@ export class VoigtfitToolkitModal {
     );
 
     ctx.fillStyle = axis;
-    ctx.font = '10px system-ui, -apple-system, sans-serif';
+    ctx.font = `10px ${UI_SANS}`;
     ctx.textAlign = 'right';
     for (const fTick of [0, 0.5, 1.0]) {
       ctx.fillText(fTick.toFixed(1), padL - 6, yFlux(fTick) + 3);

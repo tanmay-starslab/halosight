@@ -6,6 +6,7 @@ import { safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 type TempDiagId = 'oiii4363_5007' | 'nii5755_6584';
 type DensityDiagId = 'sii6716_6731' | 'oii3729_3726' | 'ariv4711_4740';
 type PynebPresetId = 'orion' | 'izw18' | 'ngc7027' | 'm101_ngc5471';
@@ -751,22 +752,22 @@ export class PynebToolkitModal {
       badge.dataset.engineUsed = d.engine_used;
       badge.classList.toggle('is-fallback', fellBack);
       if (d.external_engine_note) {
-        badge.title = d.external_engine_note;
+        badge.dataset.tooltip = d.external_engine_note;
       } else if (fellBack) {
-        badge.title = `Requested Local PyNeb; executed with ${label}.`;
+        badge.dataset.tooltip = `Requested Local PyNeb; executed with ${label}.`;
       } else {
-        badge.removeAttribute('title');
+        badge.removeAttribute('data-tooltip');
       }
     } else if (this.loading) {
       badge.textContent = 'Engine: Running...';
       delete badge.dataset.engineUsed;
       badge.classList.remove('is-fallback');
-      badge.removeAttribute('title');
+      badge.removeAttribute('data-tooltip');
     } else {
       badge.textContent = 'Engine: Pending';
       delete badge.dataset.engineUsed;
       badge.classList.remove('is-fallback');
-      badge.removeAttribute('title');
+      badge.removeAttribute('data-tooltip');
     }
     return fellBack;
   }
@@ -1025,7 +1026,7 @@ export class PynebToolkitModal {
     // Gridlines and ticks
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1;
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.fillStyle = axis;
 
     for (let lne = 1; lne <= 5; lne += 1) {
@@ -1054,7 +1055,7 @@ export class PynebToolkitModal {
 
     // Axis titles (Unicode subscripts/superscripts, zero raw LaTeX)
     ctx.fillStyle = textCol;
-    ctx.font = '600 12px system-ui, -apple-system, sans-serif';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('log₁₀(nₑ / cm⁻³)', padL + plotW / 2, h - 10);
 
@@ -1138,7 +1139,7 @@ export class PynebToolkitModal {
 
     // Compact legend (top-left inside plot)
     let ly = padT + 14;
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const curve of this.data.curves) {
       const col = palette[curve.id] ?? '#38bdf8';

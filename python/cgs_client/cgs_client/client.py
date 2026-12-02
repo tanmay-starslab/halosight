@@ -94,6 +94,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "cigale",
     "cloudy",
     "colossus",
+    "dsps",
     "eazy-sextractor",
     "emcee-dynesty",
     "enzo-grackle",
@@ -119,6 +120,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
@@ -1490,6 +1492,20 @@ class CgsClient:
         body.update(kwargs)
         return self.toolkit_run("halox", body)
 
+    def dsps_status(self) -> dict[str, Any]:
+        """Query Dual-Engine DSPS/Diffstar native engine and optional Python/JAX bridge status."""
+        return self.toolkit_status("dsps")
+
+    def dsps_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine DSPS/Diffstar differentiable SFH(t), SSP SED, photometry, and gradients."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("dsps", body)
+
     def powderday_status(self) -> dict[str, Any]:
         """Query Dual-Engine Powderday/Firefly native dust-RT and optional Python bridge status."""
         return self.toolkit_status("powderday")
@@ -1611,6 +1627,28 @@ class CgsClient:
     ) -> dict[str, Any]:
         """Alias for :meth:`linetools_run`."""
         return self.linetools_run(payload, **kwargs)
+
+    def rascas_status(self) -> dict[str, Any]:
+        """Check Dual-Engine RASCAS/COLT availability (`GET /api/toolkits/rascas/status`)."""
+        return self.toolkit_status("rascas")
+
+    def rascas_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine RASCAS/COLT resonant-line MCRT & mock MUSE/KCWI IFU cube synthesis (`POST /api/toolkits/rascas/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("rascas", body)
+
+    def run_rascas(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Alias for :meth:`rascas_run`."""
+        return self.rascas_run(payload, **kwargs)
 
     def smart_status(self) -> dict[str, Any]:
         """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""

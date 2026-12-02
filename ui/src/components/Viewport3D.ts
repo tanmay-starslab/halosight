@@ -687,6 +687,7 @@ export class Viewport3D {
         changed.has('tooltipDelayMs') ||
         changed.has('tooltipShowShortcuts') ||
         changed.has('tooltipShowPhysics') ||
+        changed.has('tooltipShowDetails') ||
         changed.has('reducedMotion') ||
         changed.has('mathTypography') ||
         changed.has('rendererPreference') ||

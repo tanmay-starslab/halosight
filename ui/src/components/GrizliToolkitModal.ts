@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
 export type GrizliGrismId =
@@ -1254,7 +1255,7 @@ export class GrizliToolkitModal {
     panels.forEach((p, idx) => {
       const y0 = padT + idx * (panelH + gap);
       ctx.fillStyle = textPrimary;
-      ctx.font = `600 11px var(--font-sans), sans-serif`;
+      ctx.font = `600 11px ${UI_SANS}`;
       ctx.fillText(p.title, padL, y0 + 11);
 
       const imgY = y0 + 15;
@@ -1288,7 +1289,7 @@ export class GrizliToolkitModal {
 
     // Wavelength axis label at bottom
     ctx.fillStyle = textMuted;
-    ctx.font = `11px var(--font-mono), monospace`;
+    ctx.font = `11px ${UI_MONO}`;
     const nTicks = 5;
     for (let i = 0; i <= nTicks; i++) {
       const frac = i / nTicks;
@@ -1343,7 +1344,7 @@ export class GrizliToolkitModal {
     ctx.setLineDash([4, 4]);
     ctx.strokeStyle = light ? '#b45309' : '#f59e0b';
     ctx.fillStyle = light ? '#92400e' : '#fcd34d';
-    ctx.font = `600 10px var(--font-sans), sans-serif`;
+    ctx.font = `600 10px ${UI_SANS}`;
     for (const m of markers) {
       const obs = m.rest * (1 + zMap);
       if (obs >= wMin && obs <= wMax) {
@@ -1382,7 +1383,7 @@ export class GrizliToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = textPrimary;
-    ctx.font = `600 11px var(--font-sans), sans-serif`;
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText('Optimal 1D Extracted Spectrum (blue) & Forward Model (rose) [1e-19 cgs/A]', padL, topY - 7);
 
     // --- BOTTOM: Joint 2D Redshift Posterior p(z) ---
@@ -1423,7 +1424,7 @@ export class GrizliToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = textPrimary;
-    ctx.font = `600 11px var(--font-sans), sans-serif`;
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillText(
       `Joint Multi-PA 2D Redshift Posterior p(z) | z_MAP = ${zMap.toFixed(4)} | z_risk = ${this.result.redshift_fit.z_risk.toFixed(3)}`,
       padL,
@@ -1431,7 +1432,7 @@ export class GrizliToolkitModal {
     );
 
     ctx.fillStyle = textMuted;
-    ctx.font = `11px var(--font-mono), monospace`;
+    ctx.font = `11px ${UI_MONO}`;
     for (let i = 0; i <= 4; i++) {
       const frac = i / 4;
       const zv = zMin + frac * (zMax - zMin);
@@ -1459,7 +1460,7 @@ export class GrizliToolkitModal {
       const x0 = pad + idx * (availW + gap) + (availW - boxSize) * 0.5;
       const y0 = 28;
       ctx.fillStyle = textPrimary;
-      ctx.font = `600 11px var(--font-sans), sans-serif`;
+      ctx.font = `600 11px ${UI_SANS}`;
       ctx.fillText(
         `${lm.label} ${lm.in_bandpass ? `(S/N ${lm.snr.toFixed(1)})` : '(Out of band)'}`,
         x0,
@@ -1506,7 +1507,7 @@ export class GrizliToolkitModal {
       ctx.strokeRect(x0, y0, boxSize, boxSize);
 
       ctx.fillStyle = textMuted;
-      ctx.font = `10px var(--font-mono), monospace`;
+      ctx.font = `10px ${UI_MONO}`;
       ctx.fillText(`Re_line=${lm.r_eff_line_arcsec.toFixed(2)}" (${lm.r_eff_ratio.toFixed(2)}x cont)`, x0, y0 + boxSize + 15);
     });
   }

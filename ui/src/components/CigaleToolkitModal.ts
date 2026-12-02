@@ -398,6 +398,19 @@ export class CigaleToolkitModal {
   }
 
   private renderShell(): void {
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-cigale-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-cigale-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .cigale-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .cigale-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .cigale-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+          .cigale-lower-grid { grid-template-columns: 1fr !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     this.el.innerHTML = `
       <div class="cigale-card" role="dialog" aria-modal="true" aria-label="CIGALE UV-to-Radio Energy-Balance SED Studio" tabindex="-1">
         <header class="cigale-header">

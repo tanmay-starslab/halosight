@@ -431,14 +431,17 @@ def test_new_typed_sdk_wrappers_and_slug_validation() -> None:
             c.cancel_ai_task(bad_task)
 
 
-def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() -> None:
+def test_toolkit_status_routes_all_45_toolkits_including_bridge_and_engines() -> None:
     from cgs_client import CANONICAL_TOOLKIT_SLUGS, TOOLKIT_STATUS_SUBPATH
 
-    assert len(CANONICAL_TOOLKIT_SLUGS) == 44
+    assert len(CANONICAL_TOOLKIT_SLUGS) == 46
+    assert "dsps" in CANONICAL_TOOLKIT_SLUGS
+    assert "powderday" in CANONICAL_TOOLKIT_SLUGS
     assert "agama" in CANONICAL_TOOLKIT_SLUGS
     assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "grizli" in CANONICAL_TOOLKIT_SLUGS
     assert "galapy" in CANONICAL_TOOLKIT_SLUGS
+    assert "rascas" in CANONICAL_TOOLKIT_SLUGS
     assert "rbcodes" in CANONICAL_TOOLKIT_SLUGS
     assert "galax" in CANONICAL_TOOLKIT_SLUGS
     assert "halox" in CANONICAL_TOOLKIT_SLUGS
@@ -446,8 +449,9 @@ def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() ->
     assert "msaexp" in CANONICAL_TOOLKIT_SLUGS
     assert "pyigm" in CANONICAL_TOOLKIT_SLUGS
     assert "pianistpy" in CANONICAL_TOOLKIT_SLUGS
-    assert "thor" in CANONICAL_TOOLKIT_SLUGS
     assert "linetools" in CANONICAL_TOOLKIT_SLUGS
+    assert "thor" in CANONICAL_TOOLKIT_SLUGS
+    assert "rascas" in CANONICAL_TOOLKIT_SLUGS
     assert "smart" in CANONICAL_TOOLKIT_SLUGS
     assert "voigtfit" in CANONICAL_TOOLKIT_SLUGS
     assert TOOLKIT_STATUS_SUBPATH == {
@@ -475,6 +479,7 @@ def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/skirt/engines" in seen_paths
     assert "/api/toolkits/eazy-sextractor/engines" in seen_paths
     assert "/api/toolkits/cloudy/status" in seen_paths
+    assert "/api/toolkits/dsps/status" in seen_paths
     assert "/api/toolkits/galapy/status" in seen_paths
     assert "/api/toolkits/rbcodes/status" in seen_paths
     assert "/api/toolkits/galax/status" in seen_paths
@@ -485,13 +490,14 @@ def test_toolkit_status_routes_all_42_toolkits_including_bridge_and_engines() ->
     assert "/api/toolkits/pyigm/status" in seen_paths
     assert "/api/toolkits/pianistpy/status" in seen_paths
     assert "/api/toolkits/linetools/status" in seen_paths
+    assert "/api/toolkits/rascas/status" in seen_paths
     assert "/api/toolkits/smart/status" in seen_paths
     assert "/api/toolkits/thor/status" in seen_paths
     assert "/api/toolkits/voigtfit/status" in seen_paths
     assert "/api/toolkits/agama/status" in seen_paths
     assert "/api/toolkits/grizli/status" in seen_paths
     assert "/api/toolkits/smart/status" in seen_paths
-    assert len(seen_paths) == 44
+    assert len(seen_paths) == 46
 
     # Convenience methods rbcodes_status() and rbcodes_run()
     rb_calls: list[tuple[str, str, Any]] = []
@@ -597,6 +603,24 @@ def test_galax_client_methods_route_correctly() -> None:
     ]
 
 
+def test_rascas_convenience_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"ok": True}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.rascas_status()
+        c.run_rascas(preset_id="muse_lya_outflow_z3", redshift=3.15)
+
+    assert calls == [
+        ("GET", "/api/toolkits/rascas/status", None),
+        ("POST", "/api/toolkits/rascas/run", {"preset_id": "muse_lya_outflow_z3", "redshift": 3.15}),
+    ]
+
+
 def test_thor_convenience_methods() -> None:
     c = CgsClient("http://127.0.0.1:8790")
     calls: list[tuple[str, str, Any]] = []
@@ -646,6 +670,24 @@ def test_halox_client_status_and_run_helpers() -> None:
     assert calls == [
         ("GET", "/api/toolkits/halox/status", None),
         ("POST", "/api/toolkits/halox/run", {"preset_id": "planck18_z0", "sigma8": 0.8111, "mdef": "200m"}),
+    ]
+
+
+def test_dsps_client_status_and_run_helpers() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body))
+        return {"preset_id": "mw_starforming_z0"}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        c.dsps_status()
+        c.dsps_run({"preset_id": "quenched_elliptical_z05"}, lgm_crit=11.9, a_v=0.2)
+
+    assert calls == [
+        ("GET", "/api/toolkits/dsps/status", None),
+        ("POST", "/api/toolkits/dsps/run", {"preset_id": "quenched_elliptical_z05", "lgm_crit": 11.9, "a_v": 0.2}),
     ]
 
 
