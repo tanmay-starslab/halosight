@@ -197,6 +197,19 @@ export class TopHeader {
   private workspaceBar!: WorkspaceBar;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
+  private unsubStore: (() => void) | null = null;
+  private unsubSound: (() => void) | null = null;
+  private unsubMacro: (() => void) | null = null;
+  private unsubSettings: (() => void) | null = null;
+  private readonly onWindowClick = (): void => {
+    if (this.openMenu) this.setMenu(null);
+  };
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.openMenu) {
+      e.preventDefault();
+      this.closeMenuAndRestoreFocus();
+    }
+  };
 
   constructor(actions: TopHeaderActions) {
     ensureTopHeaderStyles();
@@ -208,10 +221,10 @@ export class TopHeader {
     this.syncSound(uisfx.isEnabled());
     this.syncMacro(macroStore.get());
     this.syncSettings();
-    store.subscribe((state) => this.sync(state));
-    uisfx.subscribe((enabled) => this.syncSound(enabled));
-    macroStore.subscribe((mState) => this.syncMacro(mState));
-    settingsStore.subscribe(() => this.syncSettings());
+    this.unsubStore = store.subscribe((state) => this.sync(state));
+    this.unsubSound = uisfx.subscribe((enabled) => this.syncSound(enabled));
+    this.unsubMacro = macroStore.subscribe((mState) => this.syncMacro(mState));
+    this.unsubSettings = settingsStore.subscribe(() => this.syncSettings());
   }
 
   private render(): void {
@@ -742,16 +755,8 @@ export class TopHeader {
       });
     });
 
-    window.addEventListener('click', () => {
-      if (this.openMenu) this.setMenu(null);
-    });
-
-    window.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.openMenu) {
-        e.preventDefault();
-        this.closeMenuAndRestoreFocus();
-      }
-    });
+    window.addEventListener('click', this.onWindowClick);
+    window.addEventListener('keydown', this.onWindowKeyDown);
   }
 
   private adjacentMenu(current: OpenMenuName, delta: -1 | 1): OpenMenuName {
@@ -1318,5 +1323,20 @@ export class TopHeader {
     } else {
       this.macroPillCountEl.hidden = true;
     }
+  }
+
+  destroy(): void {
+    this.unsubStore?.();
+    this.unsubStore = null;
+    this.unsubSound?.();
+    this.unsubSound = null;
+    this.unsubMacro?.();
+    this.unsubMacro = null;
+    this.unsubSettings?.();
+    this.unsubSettings = null;
+    window.removeEventListener('click', this.onWindowClick);
+    window.removeEventListener('keydown', this.onWindowKeyDown);
+    this.workspaceBar?.destroy();
+    this.el.remove();
   }
 }

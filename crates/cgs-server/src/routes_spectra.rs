@@ -152,6 +152,15 @@ pub(crate) async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery
         Err(resp) => return *resp,
     };
     let z = q.z.unwrap_or(0.0);
+    if !z.is_finite() || z < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'z' must be a finite non-negative number, got {z}"),
+            })),
+        )
+            .into_response();
+    }
     match ion_fraction_slice_with_model(&q.ion, z, model) {
         Some(slice) => (StatusCode::OK, Json::<CloudyIonSlice>(slice)).into_response(),
         None => (
@@ -182,7 +191,25 @@ pub(crate) async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery
         Err(resp) => return *resp,
     };
     let z = q.z.unwrap_or(0.0);
+    if !z.is_finite() || z < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'z' must be a finite non-negative number, got {z}"),
+            })),
+        )
+            .into_response();
+    }
     let log_z = q.log_z.unwrap_or(-0.5);
+    if !log_z.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'log_z' must be a finite number, got {log_z}"),
+            })),
+        )
+            .into_response();
+    }
     match compute_cloudy_ion_ratio_with_model(&q.ion_num, &q.ion_den, z, log_z, model) {
         Some(ratio) => (StatusCode::OK, Json::<CloudyIonRatio>(ratio)).into_response(),
         None => (
@@ -1401,6 +1428,56 @@ pub(crate) async fn ray_cast_handler(
     Query(q): Query<RayCastQuery>,
     Json(mut req): Json<RayCastApiRequest>,
 ) -> Response {
+    let bad = |msg: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response()
+    };
+
+    if !req.ray.origin_kpc.iter().all(|v| v.is_finite()) {
+        return bad("ray.origin_kpc must contain finite coordinates".to_string());
+    }
+    if !req.ray.direction.iter().all(|v| v.is_finite()) {
+        return bad("ray.direction must contain finite components".to_string());
+    }
+    let dir_norm = (req.ray.direction[0].powi(2)
+        + req.ray.direction[1].powi(2)
+        + req.ray.direction[2].powi(2))
+    .sqrt();
+    if dir_norm <= 1e-12 {
+        return bad("ray.direction must be non-zero".to_string());
+    }
+    if !req.ray.length_kpc.is_finite() || req.ray.length_kpc <= 0.0 {
+        return bad(format!(
+            "ray.length_kpc must be a finite positive number, got {}",
+            req.ray.length_kpc
+        ));
+    }
+    if let Some(step) = req.ray.step_kpc {
+        if !step.is_finite() || step <= 0.0 {
+            return bad(format!(
+                "ray.step_kpc must be a finite positive number, got {step}"
+            ));
+        }
+    }
+    if let Some(n) = req.ray.num_samples {
+        if n == 0 {
+            return bad("ray.num_samples must be >= 1".to_string());
+        }
+    }
+    if let Some(z) = req.ray.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return bad(format!(
+                "ray.redshift must be a finite non-negative number, got {z}"
+            ));
+        }
+    }
+    if req.synthesis.num_pixels == 0 {
+        return bad("synthesis.num_pixels must be >= 1".to_string());
+    }
+
     // Same upper bound as GET; attribution synthesizes once per cell, so cost scales with n_pix.
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
     let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {

@@ -784,6 +784,8 @@ export class FrbTomographyModal {
   private fetchSeqMacquart = 0;
   private fetchSeqHalo = 0;
   private debounceTimer: number | null = null;
+  private dirtyMacquart = false;
+  private dirtyHalo = false;
   private resizeObserver: ResizeObserver | null = null;
   private hoverFrb: LocalizedFrbEntry | null = null;
 
@@ -817,10 +819,10 @@ export class FrbTomographyModal {
     this.el.classList.add('open');
     uisfx.play('popover-open');
     this.syncTabVisibility();
-    if (!this.macquartData) {
+    if (!this.macquartData || this.dirtyMacquart) {
       void this.fetchMacquart();
     }
-    if (!this.haloData) {
+    if (!this.haloData || this.dirtyHalo) {
       void this.fetchHaloProfile();
     }
     requestAnimationFrame(() => {
@@ -830,6 +832,10 @@ export class FrbTomographyModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.debounceTimer !== null) {
+      window.clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
     this.el.setAttribute('aria-hidden', 'true');
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
@@ -1257,6 +1263,11 @@ export class FrbTomographyModal {
   }
 
   private scheduleFetch(target: 'macquart' | 'halo'): void {
+    if (target === 'macquart') {
+      this.dirtyMacquart = true;
+    } else {
+      this.dirtyHalo = true;
+    }
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
     }
@@ -1294,6 +1305,7 @@ export class FrbTomographyModal {
   }
 
   private async fetchMacquart(): Promise<void> {
+    this.dirtyMacquart = false;
     const seq = ++this.fetchSeqMacquart;
     this.setStatus('Solving Planck18 Macquart relation and 2D (f_IGM, f_CGM) posterior...');
     try {
@@ -1327,6 +1339,7 @@ export class FrbTomographyModal {
   }
 
   private async fetchHaloProfile(): Promise<void> {
+    this.dirtyHalo = false;
     const seq = ++this.fetchSeqHalo;
     this.setStatus('Ray-tracing free-electron CGM halo profiles across 5 feedback regimes...');
     try {

@@ -277,7 +277,7 @@ impl MilkyWayPotential {
     #[inline]
     pub fn nfw_scale_mass_msun(&self) -> f64 {
         let c = (self.r_vir_kpc() / self.r_s_halo_kpc).max(1.0);
-        let g_c = (1.0 + c).ln() - c / (1.0 + c);
+        let g_c = crate::profiles::nfw_mass_fn(c);
         self.m_vir_halo_msun / g_c.max(1e-6)
     }
 
@@ -349,11 +349,12 @@ impl MilkyWayPotential {
         let m2 = r2_cyl + z * z * inv_qz2;
         let m = (m2 + 1e-14).sqrt();
         let u = m / self.r_s_halo_kpc;
-        let halo_pref = if u < 1e-4 {
-            let g_over_u3 = 0.5 / u.max(1e-8) - (2.0 / 3.0) + 0.75 * u;
+        let halo_pref = if u < 1e-3 {
+            let g_over_u3 =
+                0.5 / u.max(1e-8) - (2.0 / 3.0) + u * (0.75 + u * (-0.8 + u * (5.0 / 6.0)));
             -(G_GALDYN * m_h / self.r_s_halo_kpc.powi(3)) * g_over_u3
         } else {
-            let g_u = (1.0 + u).ln() - u / (1.0 + u);
+            let g_u = crate::profiles::nfw_mass_fn(u);
             -(G_GALDYN * m_h / (m * m * m)) * g_u
         };
         let ax_h = halo_pref * x;
@@ -374,11 +375,7 @@ impl MilkyWayPotential {
 
         let m_h = self.nfw_scale_mass_msun();
         let u = r / self.r_s_halo_kpc;
-        let g_u = if u < 1e-4 {
-            0.5 * u * u - (2.0 / 3.0) * u * u * u
-        } else {
-            (1.0 + u).ln() - u / (1.0 + u)
-        };
+        let g_u = crate::profiles::nfw_mass_fn(u);
         let vc2_halo = G_GALDYN * m_h * g_u / r;
 
         let vc2_tot = (vc2_disk + vc2_bulge + vc2_halo).max(0.0);

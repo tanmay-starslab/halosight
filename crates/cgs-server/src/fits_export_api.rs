@@ -233,11 +233,30 @@ pub async fn export_fits_2d_handler(
         } else {
             bunit_raw
         };
-        let half_kpc = req
-            .half_extent_kpc
-            .filter(|h| h.is_finite() && *h > 0.0)
-            .unwrap_or(100.0);
-        let redshift = req.redshift.filter(|z| z.is_finite()).unwrap_or(0.0);
+        if let Some(h) = req.half_extent_kpc {
+            if !h.is_finite() || h <= 0.0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("half_extent_kpc must be a finite positive number, got {h}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        if let Some(z) = req.redshift {
+            if !z.is_finite() || z < 0.0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("redshift must be a finite non-negative number, got {z}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        let half_kpc = req.half_extent_kpc.unwrap_or(100.0);
+        let redshift = req.redshift.unwrap_or(0.0);
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
         let axis_label = req
             .axis
@@ -345,9 +364,76 @@ pub async fn export_fits_2d_handler(
         }
     };
 
-    let default_n = req.size.unwrap_or(128).clamp(16, 512);
-    let nx = req.nx.unwrap_or(default_n).clamp(16, 512);
-    let ny = req.ny.unwrap_or(default_n).clamp(16, 512);
+    if let Some(s) = req.size {
+        if !(16..=512).contains(&s) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("size must be in 16..=512, got {s}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(v) = req.nx {
+        if !(16..=512).contains(&v) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("nx must be in 16..=512, got {v}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(v) = req.ny {
+        if !(16..=512).contains(&v) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("ny must be in 16..=512, got {v}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(h) = req.half_extent_kpc {
+        if !h.is_finite() || h <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("half_extent_kpc must be a finite positive number, got {h}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(z) = req.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("redshift must be a finite non-negative number, got {z}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(center) = req.center_kpc {
+        if !center.iter().all(|v| v.is_finite()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "center_kpc must contain finite coordinates"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let default_n = req.size.unwrap_or(128);
+    let nx = req.nx.unwrap_or(default_n);
+    let ny = req.ny.unwrap_or(default_n);
 
     let (loaded, source) = match resolve_snapshot_or_default(
         &state,
@@ -432,7 +518,7 @@ pub async fn export_fits_2d_handler(
             build_fits_response(bytes, &format!("cgs_{slug}_2d.fits"), &format!("{nx}x{ny}"))
         }
         Ok(Err(msg)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
@@ -480,7 +566,52 @@ pub async fn export_fits_cube_handler(
             .into_response();
     };
 
-    let grid_n = req.grid_n.unwrap_or(48).clamp(8, 128);
+    if let Some(n) = req.grid_n {
+        if !(8..=128).contains(&n) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("grid_n must be in 8..=128, got {n}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(h) = req.half_extent_kpc {
+        if !h.is_finite() || h <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("half_extent_kpc must be a finite positive number, got {h}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(z) = req.redshift {
+        if !z.is_finite() || z < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("redshift must be a finite non-negative number, got {z}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(center) = req.center_kpc {
+        if !center.iter().all(|v| v.is_finite()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "center_kpc must contain finite coordinates"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let grid_n = req.grid_n.unwrap_or(48);
     let (loaded, source) = match resolve_snapshot_or_default(
         &state,
         req.object_id,
@@ -557,7 +688,7 @@ pub async fn export_fits_cube_handler(
             &format!("{grid_n}x{grid_n}x{grid_n}"),
         ),
         Ok(Err(msg)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": msg })),
         )
             .into_response(),
