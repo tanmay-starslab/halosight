@@ -1,0 +1,1438 @@
+import { triggerBlobDownload } from '../lib/exportUtils';
+import { API_BASE } from '../api/client';
+import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
+import { workspaceRouter } from '../state/workspaceRouter';
+import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+
+export interface AtomicTransition {
+  id: string;
+  ion: string;
+  ion_key: string;
+  lambda_rest_a: number;
+  f_osc: number;
+  gamma_s_inv: number;
+  ip_ev: number;
+  phase: 'neutral' | 'low' | 'intermediate' | 'high' | string;
+  source: string;
+  doublet_partner: string | null;
+}
+
+export interface VelocitySlicePixel {
+  v_kms: number;
+  lambda_obs_a: number;
+  flux: number;
+  error: number;
+  tau_a: number;
+  n_a_v: number;
+  sigma_n_a_v: number;
+  in_window: boolean;
+  saturated: boolean;
+}
+
+export interface TransitionAnalysis {
+  transition: AtomicTransition;
+  lambda_obs_center_a: number;
+  ew_rest_ma: number;
+  sigma_ew_rest_ma: number;
+  ew_rest_a: number;
+  snr_ew: number;
+  n_a_cm2: number;
+  sigma_n_a_cm2: number;
+  log_n_a: number;
+  sigma_log_n_a: number;
+  log_n_3sigma_limit: number;
+  peak_tau_a: number;
+  min_flux: number;
+  v_centroid_kms: number;
+  dv90_kms: number;
+  b_eff_kms: number;
+  flag: 'detected' | 'saturated' | 'upper_limit' | string;
+  slice: VelocitySlicePixel[];
+}
+
+export interface IonSystemSummary {
+  ion: string;
+  ion_key: string;
+  phase: string;
+  ip_ev: number;
+  transitions_used: string[];
+  adopted_log_n: number;
+  sigma_log_n: number;
+  measurement_flag: string;
+  doublet_ratio: number | null;
+  hidden_saturation_warning: boolean;
+  v_centroid_kms: number;
+  dv90_kms: number;
+}
+
+export interface IonicRatioDiagnostic {
+  label: string;
+  numerator_ion: string;
+  denominator_ion: string;
+  log_ratio: number;
+  sigma_log_ratio: number;
+  limit_flag?: 'detected' | 'lower_limit' | 'upper_limit' | string;
+  physical_interpretation: string;
+}
+
+export interface CgmAbsSystem {
+  name: string;
+  z_abs: number;
+  v_int_min_kms: number;
+  v_int_max_kms: number;
+  n_transitions: number;
+  n_ions: number;
+  n_detected: number;
+  n_saturated: number;
+  n_upper_limits: number;
+  ions: IonSystemSummary[];
+  ionic_ratios: IonicRatioDiagnostic[];
+  median_v_centroid_kms: number;
+  max_dv90_kms: number;
+}
+
+export interface LinetoolsToolkitRequest {
+  preset_id: string;
+  z_abs: number;
+  transitions: string[];
+  v_window_kms: number;
+  v_int_min_kms: number;
+  v_int_max_kms: number;
+  resolving_power: number;
+  snr: number;
+  seed: number;
+  catalog_query?: string | null;
+}
+
+export interface LinetoolsPreset {
+  id: string;
+  name: string;
+  summary: string;
+  request: LinetoolsToolkitRequest;
+}
+
+export interface LinetoolsBridgeStatus {
+  toolkit_id: string;
+  native_available: boolean;
+  native_engine: string;
+  python_bridge_available: boolean;
+  linetools_version: string | null;
+  astropy_version: string | null;
+  install_command: string;
+  probe_note: string;
+}
+
+export interface LinetoolsToolkitResult {
+  preset_id: string;
+  z_abs: number;
+  resolving_power: number;
+  snr: number;
+  v_window_kms: number;
+  v_int_min_kms: number;
+  v_int_max_kms: number;
+  engine: string;
+  used_custom_spectrum: boolean;
+  analyses: TransitionAnalysis[];
+  abs_system: CgmAbsSystem;
+  catalog_matches: AtomicTransition[];
+  presets: LinetoolsPreset[];
+  run_linetools_py: string;
+  bibtex: string;
+}
+
+export const LINETOOLS_PRESET_IDS: readonly string[] = [
+  'cos_halos_lstar',
+  'dla_metal_rich',
+  'high_ion_warm_hot',
+  'mgii_outflow_doublet',
+  'weak_igm_lyman_forest',
+] as const;
+
+export function defaultLinetoolsRequest(): LinetoolsToolkitRequest {
+  return {
+    preset_id: 'cos_halos_lstar',
+    z_abs: 0.226,
+    transitions: [
+      'HI 1215',
+      'HI 1025',
+      'SiII 1260',
+      'SiIII 1206',
+      'CIV 1548',
+      'OVI 1031',
+      'OVI 1037',
+    ],
+    v_window_kms: 350,
+    v_int_min_kms: -150,
+    v_int_max_kms: 150,
+    resolving_power: 18000,
+    snr: 24,
+    seed: 226,
+    catalog_query: null,
+  };
+}
+
+export function fmtFinite(val: number | null | undefined, digits = 2): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '--';
+  const fixed = val.toFixed(digits);
+  return val < 0 ? `\u2212${fixed.slice(1)}` : fixed;
+}
+
+export function fmtSci(val: number | null | undefined, digits = 2): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '--';
+  if (val === 0) return '0';
+  return val.toExponential(digits);
+}
+
+type LinetoolsTab = 'stack' | 'aodm' | 'catalog' | 'export';
+
+export interface LinetoolsToolkitModalOptions {
+  onNotify?: (title: string, subtitle?: string) => void;
+  onPopOut?: () => void;
+}
+
+const STYLE_ID = 'hs-linetools-toolkit-modal-styles';
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+.lt-tk-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(6, 10, 18, 0.72);
+  backdrop-filter: blur(8px);
+}
+.lt-tk-backdrop.popout-mode {
+  position: static;
+  inset: auto;
+  z-index: 1;
+  padding: 0;
+  background: transparent;
+  backdrop-filter: none;
+  min-height: 100vh;
+}
+.lt-tk-dialog {
+  width: min(1240px, 96vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.24));
+  background: var(--bg-panel, #0f172a);
+  color: var(--text-primary, #f1f5f9);
+  box-shadow: 0 24px 64px rgba(2, 6, 23, 0.6);
+  overflow: hidden;
+}
+.lt-tk-backdrop.popout-mode .lt-tk-dialog {
+  width: 100%;
+  max-height: none;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+.lt-tk-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  background: var(--bg-elevated, rgba(15, 23, 42, 0.92));
+}
+.lt-tk-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.lt-tk-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary, #f8fafc);
+}
+.lt-tk-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary, #cbd5e1);
+}
+.lt-tk-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lt-tk-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.26);
+  color: #bae6fd;
+}
+.lt-tk-badge.bridge-ready {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(6, 95, 70, 0.34);
+  color: #a7f3d0;
+}
+.lt-tk-btn {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
+  background: var(--bg-surface, rgba(30, 41, 59, 0.85));
+  color: var(--text-primary, #f1f5f9);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lt-tk-btn.primary {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+.lt-tk-btn:focus-visible,
+.lt-tk-tab:focus-visible,
+.lt-tk-input:focus-visible,
+.lt-tk-select:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+.lt-tk-body {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  .lt-tk-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+}
+.lt-tk-sidebar {
+  padding: 14px;
+  border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.lt-tk-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.lt-tk-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #cbd5e1);
+}
+.lt-tk-input,
+.lt-tk-select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.3));
+  background: var(--bg-surface, rgba(15, 23, 42, 0.85));
+  color: var(--text-primary, #f8fafc);
+  font-size: 12px;
+}
+.lt-tk-grid2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.lt-tk-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lt-tk-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.25);
+  color: #e0f2fe;
+  cursor: pointer;
+}
+.lt-tk-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: 14px 16px;
+  gap: 12px;
+}
+.lt-tk-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .lt-tk-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.lt-tk-kpi {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  background: var(--bg-surface, rgba(30, 41, 59, 0.55));
+}
+.lt-tk-kpi-label {
+  font-size: 11px;
+  color: var(--text-secondary, #cbd5e1);
+}
+.lt-tk-kpi-val {
+  margin-top: 3px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary, #f8fafc);
+}
+.lt-tk-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  padding-bottom: 8px;
+  flex-wrap: wrap;
+}
+.lt-tk-tab {
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary, #cbd5e1);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lt-tk-tab[aria-selected="true"] {
+  background: rgba(14, 116, 144, 0.34);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+.lt-tk-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.lt-tk-canvas-card {
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  background: rgba(9, 14, 26, 0.72);
+  padding: 10px 12px;
+}
+.lt-tk-canvas-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary, #cbd5e1);
+  margin-bottom: 6px;
+}
+.lt-tk-canvas {
+  width: 100%;
+  height: 360px;
+  display: block;
+}
+.lt-tk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.lt-tk-table th,
+.lt-tk-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
+}
+.lt-tk-table th {
+  color: var(--text-secondary, #cbd5e1);
+  font-weight: 700;
+}
+.lt-tk-code {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  background: #0b1220;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  overflow-x: auto;
+  white-space: pre;
+}
+.lt-tk-error {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(127, 29, 29, 0.35);
+  color: #fecaca;
+  font-size: 12px;
+}
+.lt-tk-flag {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.lt-tk-flag.detected {
+  background: rgba(6, 95, 70, 0.35);
+  color: #a7f3d0;
+}
+.lt-tk-flag.saturated {
+  background: rgba(146, 64, 14, 0.4);
+  color: #fde68a;
+}
+.lt-tk-flag.upper_limit {
+  background: rgba(51, 65, 85, 0.55);
+  color: #cbd5e1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .lt-tk-backdrop,
+  .lt-tk-btn,
+  .lt-tk-tab {
+    transition: none;
+    animation: none;
+  }
+}
+
+/* Light-theme WCAG 2.2 AA overrides (>= 4.5:1 contrast) */
+[data-theme="light"] .lt-tk-dialog {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .lt-tk-header {
+  background: #f8fafc;
+  border-bottom-color: #cbd5e1;
+}
+[data-theme="light"] .lt-tk-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #075985;
+}
+[data-theme="light"] .lt-tk-badge.bridge-ready {
+  background: #d1fae5;
+  border-color: #059669;
+  color: #065f46;
+}
+[data-theme="light"] .lt-tk-btn {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+[data-theme="light"] .lt-tk-btn.primary {
+  background: #0369a1;
+  border-color: #075985;
+  color: #ffffff;
+}
+[data-theme="light"] .lt-tk-input,
+[data-theme="light"] .lt-tk-select {
+  background: #ffffff;
+  border-color: #94a3b8;
+  color: #0f172a;
+}
+[data-theme="light"] .lt-tk-chip {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #075985;
+}
+[data-theme="light"] .lt-tk-kpi {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .lt-tk-tab[aria-selected="true"] {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #075985;
+}
+[data-theme="light"] .lt-tk-canvas-card {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+[data-theme="light"] .lt-tk-code {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+[data-theme="light"] .lt-tk-error {
+  background: #fee2e2;
+  border-color: #dc2626;
+  color: #991b1b;
+}
+[data-theme="light"] .lt-tk-flag.detected {
+  background: #d1fae5;
+  color: #065f46;
+}
+[data-theme="light"] .lt-tk-flag.saturated {
+  background: #fef3c7;
+  color: #92400e;
+}
+[data-theme="light"] .lt-tk-flag.upper_limit {
+  background: #e2e8f0;
+  color: #334155;
+}
+`;
+  document.head.appendChild(style);
+}
+
+const PALETTE_DARK = ['#38bdf8', '#f59e0b', '#34d399', '#f472b6', '#a78bfa', '#fb7185', '#2dd4bf'];
+const PALETTE_LIGHT = ['#0369a1', '#b45309', '#047857', '#be185d', '#6d28d9', '#be123c', '#0f766e'];
+
+export class LinetoolsToolkitModal {
+  public readonly el: HTMLDivElement;
+  private readonly opts: LinetoolsToolkitModalOptions;
+  private popoutMode = false;
+  private isOpen = false;
+  private activeTab: LinetoolsTab = 'stack';
+  private request: LinetoolsToolkitRequest = defaultLinetoolsRequest();
+  private result: LinetoolsToolkitResult | null = null;
+  private bridgeStatus: LinetoolsBridgeStatus | null = null;
+  private errorMessage: string | null = null;
+  private catalogFilter = '';
+  private runController: AbortController | null = null;
+  private statusController: AbortController | null = null;
+  private runRequestGen = 0;
+  private statusRequestGen = 0;
+  private resizeObserver: ResizeObserver | null = null;
+  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
+
+  constructor(opts: LinetoolsToolkitModalOptions = {}) {
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'lt-tk-backdrop';
+    this.el.style.display = 'none';
+    this.el.setAttribute('aria-hidden', 'true');
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el && !this.popoutMode) {
+        this.close();
+      }
+    });
+    document.body.appendChild(this.el);
+
+    this.keydownHandler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && this.isOpen && !this.popoutMode) {
+        this.close();
+      }
+    };
+    window.addEventListener('keydown', this.keydownHandler);
+  }
+
+  public open(options?: { popout?: boolean }): void {
+    ensureStyles();
+    this.previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.popoutMode = Boolean(options?.popout);
+    this.isOpen = true;
+    this.el.style.display = 'flex';
+    this.el.setAttribute('aria-hidden', 'false');
+    this.el.classList.toggle('popout-mode', this.popoutMode);
+    uisfx.play('popover-open');
+    this.render();
+    void this.fetchStatus();
+    void this.runAnalysis();
+  }
+
+  public close(opts?: { silent?: boolean }): void {
+    this.abortPendingRequests();
+    this.isOpen = false;
+    this.el.style.display = 'none';
+    this.el.setAttribute('aria-hidden', 'true');
+    if (!opts?.silent) uisfx.play('popover-close');
+    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
+  }
+
+  public destroy(): void {
+    this.abortPendingRequests();
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+    if (this.keydownHandler) {
+      window.removeEventListener('keydown', this.keydownHandler);
+      this.keydownHandler = null;
+    }
+    this.el.remove();
+    this.isOpen = false;
+  }
+
+  private abortPendingRequests(): void {
+    if (this.runController) {
+      this.runController.abort();
+      this.runController = null;
+    }
+    if (this.statusController) {
+      this.statusController.abort();
+      this.statusController = null;
+    }
+  }
+
+  private async fetchStatus(): Promise<void> {
+    if (this.statusController) this.statusController.abort();
+    const ctrl = new AbortController();
+    this.statusController = ctrl;
+    const gen = ++this.statusRequestGen;
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/linetools/status`, {
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || gen !== this.statusRequestGen) return;
+      this.bridgeStatus = (await resp.json()) as LinetoolsBridgeStatus;
+      this.render();
+    } catch {
+      // Keep native badge fallback silently when aborted or offline
+    }
+  }
+
+  private async runAnalysis(): Promise<void> {
+    if (this.runController) this.runController.abort();
+    const ctrl = new AbortController();
+    this.runController = ctrl;
+    const gen = ++this.runRequestGen;
+    this.errorMessage = null;
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/linetools/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(this.request),
+        signal: ctrl.signal,
+      });
+      if (gen !== this.runRequestGen) return;
+      if (!resp.ok) {
+        const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+        this.errorMessage = errJson.error ?? `Request failed (HTTP ${resp.status})`;
+        this.render();
+        return;
+      }
+      this.result = (await resp.json()) as LinetoolsToolkitResult;
+      this.render();
+    } catch (err) {
+      if (gen !== this.runRequestGen) return;
+      if ((err as Error).name !== 'AbortError') {
+        this.errorMessage = 'Unable to reach linetools backend endpoint.';
+        this.render();
+      }
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.result) return;
+    const header =
+      'transition,ion,lambda_rest_A,lambda_obs_A,W_r_mA,sigma_W_r_mA,log10_N_a,sigma_log10_N_a,dv90_kms,v_centroid_kms,flag\n';
+    const rows = this.result.analyses
+      .map(
+        (a) =>
+          `${a.transition.id},${a.transition.ion},${a.transition.lambda_rest_a.toFixed(4)},${a.lambda_obs_center_a.toFixed(4)},${a.ew_rest_ma.toFixed(2)},${a.sigma_ew_rest_ma.toFixed(2)},${a.log_n_a.toFixed(3)},${a.sigma_log_n_a.toFixed(3)},${a.dv90_kms.toFixed(2)},${a.v_centroid_kms.toFixed(2)},${a.flag}`,
+      )
+      .join('\n');
+    triggerBlobDownload(
+      new Blob([`${header}${rows}\n`], { type: 'text/csv;charset=utf-8' }),
+      `linetools_${this.result.preset_id}.csv`,
+    );
+    this.opts.onNotify?.('Exported linetools CSV', `${this.result.analyses.length} transitions`);
+  }
+
+  private exportJson(): void {
+    if (!this.result) return;
+    triggerBlobDownload(
+      new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+      `linetools_${this.result.preset_id}.json`,
+    );
+    this.opts.onNotify?.('Exported linetools JSON', this.result.abs_system.name);
+  }
+
+  private exportPython(): void {
+    if (!this.result) return;
+    triggerBlobDownload(
+      new Blob([this.result.run_linetools_py], { type: 'text/x-python;charset=utf-8' }),
+      'run_linetools.py',
+    );
+    this.opts.onNotify?.('Exported run_linetools.py', 'Reproducible Python linetools script');
+  }
+
+  private isLightTheme(): boolean {
+    return typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light';
+  }
+
+  private render(): void {
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
+
+    const res = this.result;
+    const bridgeReady = Boolean(this.bridgeStatus?.python_bridge_available);
+    const bridgeLabel = bridgeReady
+      ? `Python linetools ${escapeHtml(this.bridgeStatus?.linetools_version ?? 'ready')}`
+      : 'Native Rust AODM Engine';
+
+    const presets = res?.presets ?? [
+      { id: 'cos_halos_lstar', name: 'COS-Halos L* Multi-Phase CGM', summary: '', request: defaultLinetoolsRequest() },
+      { id: 'dla_metal_rich', name: 'High-z Metal-Rich DLA', summary: '', request: defaultLinetoolsRequest() },
+      { id: 'high_ion_warm_hot', name: 'Warm-Hot CGM Corona (O VI + Ne VIII)', summary: '', request: defaultLinetoolsRequest() },
+      { id: 'mgii_outflow_doublet', name: 'Starburst Mg II / Fe II Outflow', summary: '', request: defaultLinetoolsRequest() },
+      { id: 'weak_igm_lyman_forest', name: 'Optically Thin IGM Ly-alpha Forest', summary: '', request: defaultLinetoolsRequest() },
+    ];
+
+    const iconSvg = getToolkitGlassIcon('linetools', 30);
+
+    this.el.innerHTML = `
+      <div class="lt-tk-dialog" role="dialog" aria-modal="true" aria-label="linetools UV and Optical CGM Absorption Line Studio">
+        <header class="lt-tk-header">
+          <div class="lt-tk-title-wrap">
+            ${iconSvg}
+            <div>
+              <h2 class="lt-tk-title">linetools CGM Absorption Line Studio</h2>
+              <p class="lt-tk-subtitle">Morton 2003 / Cashman+17 Atomic Catalog, Velocity Slicing, AODM N<sub>a</sub>(v) &amp; Multi-Ion AbsSystem</p>
+            </div>
+          </div>
+          <div class="lt-tk-header-actions">
+            <span class="lt-tk-badge ${bridgeReady ? 'bridge-ready' : ''}" data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Instant Rust linetools engine active')}">${bridgeLabel}</span>
+            ${
+              !this.popoutMode && this.opts.onPopOut
+                ? '<button type="button" class="lt-tk-btn" data-act="popout" data-tooltip="Open linetools in a dedicated window">Pop Out</button>'
+                : ''
+            }
+            ${
+              !this.popoutMode
+                ? '<button type="button" class="lt-tk-btn" data-act="close" aria-label="Close linetools studio">Close</button>'
+                : ''
+            }
+          </div>
+        </header>
+
+        <div class="lt-tk-body">
+          <aside class="lt-tk-sidebar">
+            <div class="lt-tk-field">
+              <label class="lt-tk-label" for="lt-preset">Astrophysical Preset</label>
+              <select id="lt-preset" class="lt-tk-select">
+                ${presets
+                  .map(
+                    (p) =>
+                      `<option value="${escapeHtml(p.id)}" ${p.id === this.request.preset_id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </div>
+
+            <div class="lt-tk-grid2">
+              <div class="lt-tk-field">
+                <label class="lt-tk-label" for="lt-zabs">Redshift z<sub>abs</sub></label>
+                <input id="lt-zabs" class="lt-tk-input" type="number" step="0.005" min="0" max="12" value="${this.request.z_abs}" />
+              </div>
+              <div class="lt-tk-field">
+                <label class="lt-tk-label" for="lt-vwin">Slice &plusmn;v (km s<sup>&minus;1</sup>)</label>
+                <input id="lt-vwin" class="lt-tk-input" type="number" step="25" min="30" max="1500" value="${this.request.v_window_kms}" />
+              </div>
+            </div>
+
+            <div class="lt-tk-grid2">
+              <div class="lt-tk-field">
+                <label class="lt-tk-label" for="lt-vmin">v<sub>min</sub> (km s<sup>&minus;1</sup>)</label>
+                <input id="lt-vmin" class="lt-tk-input" type="number" step="10" min="-1500" max="1400" value="${this.request.v_int_min_kms}" />
+              </div>
+              <div class="lt-tk-field">
+                <label class="lt-tk-label" for="lt-vmax">v<sub>max</sub> (km s<sup>&minus;1</sup>)</label>
+                <input id="lt-vmax" class="lt-tk-input" type="number" step="10" min="-1400" max="1500" value="${this.request.v_int_max_kms}" />
+              </div>
+            </div>
+
+            <div class="lt-tk-grid2">
+              <div class="lt-tk-field">
+                <label class="lt-tk-label" for="lt-res">Resolving R</label>
+                <input id="lt-res" class="lt-tk-input" type="number" step="1000" min="1000" max="150000" value="${this.request.resolving_power}" />
+              </div>
+              <div class="lt-tk-field">
+                <label class="lt-tk-label" for="lt-snr">Continuum S/N</label>
+                <input id="lt-snr" class="lt-tk-input" type="number" step="2" min="3" max="500" value="${this.request.snr}" />
+              </div>
+            </div>
+
+            <div class="lt-tk-field">
+              <span class="lt-tk-label">Active Transitions (${this.request.transitions.length})</span>
+              <div class="lt-tk-chips">
+                ${this.request.transitions
+                  .map(
+                    (id) =>
+                      `<button type="button" class="lt-tk-chip" data-remove-line="${escapeHtml(id)}" data-tooltip="Remove ${escapeHtml(id)} from sightline">${escapeHtml(id)} &times;</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <button type="button" class="lt-tk-btn primary" data-act="run">Run linetools Analysis</button>
+
+            <div class="lt-tk-grid2">
+              <button type="button" class="lt-tk-btn" data-act="csv" data-tooltip="Download AODM &amp; equivalent width table as CSV">Export CSV</button>
+              <button type="button" class="lt-tk-btn" data-act="json" data-tooltip="Download full AbsSystem payload as JSON">Export JSON</button>
+            </div>
+            <button type="button" class="lt-tk-btn" data-act="python" data-tooltip="Download reproducible run_linetools.py script">Export Python Script</button>
+          </aside>
+
+          <section class="lt-tk-main">
+            ${this.errorMessage ? `<div class="lt-tk-error" role="alert">${escapeHtml(this.errorMessage)}</div>` : ''}
+
+            <div class="lt-tk-kpis">
+              <div class="lt-tk-kpi">
+                <div class="lt-tk-kpi-label">AbsSystem z<sub>abs</sub></div>
+                <div class="lt-tk-kpi-val">${fmtFinite(res?.z_abs ?? this.request.z_abs, 4)}</div>
+              </div>
+              <div class="lt-tk-kpi">
+                <div class="lt-tk-kpi-label">Detected / Saturated</div>
+                <div class="lt-tk-kpi-val">${res ? `${res.abs_system.n_detected} / ${res.abs_system.n_saturated}` : '--'}</div>
+              </div>
+              <div class="lt-tk-kpi">
+                <div class="lt-tk-kpi-label">Median v<sub>centroid</sub></div>
+                <div class="lt-tk-kpi-val">${res ? `${fmtFinite(res.abs_system.median_v_centroid_kms, 1)} km s<sup>&minus;1</sup>` : '--'}</div>
+              </div>
+              <div class="lt-tk-kpi">
+                <div class="lt-tk-kpi-label">Max &Delta;v<sub>90</sub></div>
+                <div class="lt-tk-kpi-val">${res ? `${fmtFinite(res.abs_system.max_dv90_kms, 1)} km s<sup>&minus;1</sup>` : '--'}</div>
+              </div>
+            </div>
+
+            <div class="lt-tk-tabs" role="tablist" aria-label="linetools analysis views">
+              <button type="button" class="lt-tk-tab" role="tab" data-tab="stack" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
+              <button type="button" class="lt-tk-tab" role="tab" data-tab="aodm" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
+              <button type="button" class="lt-tk-tab" role="tab" data-tab="catalog" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
+              <button type="button" class="lt-tk-tab" role="tab" data-tab="export" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
+            </div>
+
+            <div class="lt-tk-panel">
+              ${this.renderTabContent()}
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    this.bindEvents();
+    this.drawCanvases();
+  }
+
+  private renderTabContent(): string {
+    const res = this.result;
+    if (!res) {
+      return '<div class="lt-tk-canvas-card"><div class="lt-tk-canvas-title">Running native Rust linetools engine...</div></div>';
+    }
+
+    if (this.activeTab === 'stack') {
+      return `
+        <div class="lt-tk-canvas-card">
+          <div class="lt-tk-canvas-title">Multi-Ion Rest-Frame Velocity Stack (Normalized Flux vs Velocity)</div>
+          <canvas id="lt-stack-canvas" class="lt-tk-canvas" style="height: ${Math.max(300, res.analyses.length * 76)}px"></canvas>
+        </div>
+        <div class="lt-tk-canvas-card">
+          <div class="lt-tk-canvas-title">Transition Measurements (W<sub>r</sub>, AODM log<sub>10</sub> N<sub>a</sub>, Kinematics)</div>
+          <table class="lt-tk-table">
+            <thead>
+              <tr>
+                <th>Transition</th>
+                <th>&lambda;<sub>0</sub> (&Aring;)</th>
+                <th>W<sub>r</sub> (m&Aring;)</th>
+                <th>log<sub>10</sub>(N<sub>a</sub> / cm<sup>&minus;2</sup>)</th>
+                <th>&Delta;v<sub>90</sub> (km s<sup>&minus;1</sup>)</th>
+                <th>Flag</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${res.analyses
+                .map((a) => {
+                  const logN =
+                    a.flag === 'saturated'
+                      ? `&gt;${fmtFinite(a.log_n_a, 2)}`
+                      : a.flag === 'upper_limit'
+                        ? `&lt;${fmtFinite(a.log_n_a, 2)}`
+                        : `${fmtFinite(a.log_n_a, 2)} &plusmn; ${fmtFinite(a.sigma_log_n_a, 2)}`;
+                  return `<tr>
+                    <td><strong>${escapeHtml(a.transition.id)}</strong></td>
+                    <td>${fmtFinite(a.transition.lambda_rest_a, 2)}</td>
+                    <td>${fmtFinite(a.ew_rest_ma, 1)} &plusmn; ${fmtFinite(a.sigma_ew_rest_ma, 1)}</td>
+                    <td>${logN}</td>
+                    <td>${fmtFinite(a.dv90_kms, 1)}</td>
+                    <td><span class="lt-tk-flag ${escapeHtml(a.flag)}">${escapeHtml(a.flag)}</span></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    if (this.activeTab === 'aodm') {
+      return `
+        <div class="lt-tk-canvas-card">
+          <div class="lt-tk-canvas-title">Apparent Column Density Profile log<sub>10</sub> N<sub>a</sub>(v) vs Velocity</div>
+          <canvas id="lt-aodm-canvas" class="lt-tk-canvas"></canvas>
+        </div>
+        <div class="lt-tk-canvas-card">
+          <div class="lt-tk-canvas-title">Reconciled CGM AbsSystem: ${escapeHtml(res.abs_system.name)} (${res.abs_system.n_ions} ions)</div>
+          <table class="lt-tk-table">
+            <thead>
+              <tr>
+                <th>Ion</th>
+                <th>Phase</th>
+                <th>IP (eV)</th>
+                <th>Adopted log<sub>10</sub> N</th>
+                <th>Doublet Ratio</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${res.abs_system.ions
+                .map((ion) => {
+                  const dr =
+                    ion.doublet_ratio !== null
+                      ? `${fmtFinite(ion.doublet_ratio, 2)}${ion.hidden_saturation_warning ? ' (hidden sat.)' : ''}`
+                      : '--';
+                  const adoptedStr =
+                    ion.measurement_flag === 'upper_limit'
+                      ? `&lt; ${fmtFinite(ion.adopted_log_n, 2)}`
+                      : ion.measurement_flag === 'lower_limit'
+                        ? `&gt; ${fmtFinite(ion.adopted_log_n, 2)}`
+                        : `${fmtFinite(ion.adopted_log_n, 2)} &plusmn; ${fmtFinite(ion.sigma_log_n, 2)}`;
+                  return `<tr>
+                    <td><strong>${escapeHtml(ion.ion)}</strong></td>
+                    <td>${escapeHtml(ion.phase)}</td>
+                    <td>${fmtFinite(ion.ip_ev, 1)}</td>
+                    <td>${adoptedStr}</td>
+                    <td>${dr}</td>
+                    <td><span class="lt-tk-flag ${escapeHtml(ion.measurement_flag === 'lower_limit' ? 'saturated' : ion.measurement_flag)}">${escapeHtml(ion.measurement_flag)}</span></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+        ${
+          res.abs_system.ionic_ratios.length > 0
+            ? `<div class="lt-tk-canvas-card">
+                <div class="lt-tk-canvas-title">Diagnostic Ionic Column Ratios</div>
+                <table class="lt-tk-table">
+                  <thead><tr><th>Ratio</th><th>log<sub>10</sub> Ratio</th><th>Physical Diagnostic</th></tr></thead>
+                  <tbody>
+                    ${res.abs_system.ionic_ratios
+                      .map((r) => {
+                        const ratioStr =
+                          r.limit_flag === 'upper_limit'
+                            ? `&lt; ${fmtFinite(r.log_ratio, 2)}`
+                            : r.limit_flag === 'lower_limit'
+                              ? `&gt; ${fmtFinite(r.log_ratio, 2)}`
+                              : `${fmtFinite(r.log_ratio, 2)} &plusmn; ${fmtFinite(r.sigma_log_ratio, 2)}`;
+                        return `<tr>
+                          <td><strong>${escapeHtml(r.label)}</strong></td>
+                          <td>${ratioStr}</td>
+                          <td>${escapeHtml(r.physical_interpretation)}</td>
+                        </tr>`;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>`
+            : ''
+        }
+      `;
+    }
+
+    if (this.activeTab === 'catalog') {
+      const q = this.catalogFilter.trim().toLowerCase();
+      const filtered = res.catalog_matches.filter((t) => {
+        if (!q) return true;
+        return (
+          t.id.toLowerCase().includes(q) ||
+          t.ion.toLowerCase().includes(q) ||
+          t.source.toLowerCase().includes(q)
+        );
+      });
+      return `
+        <div class="lt-tk-canvas-card">
+          <div class="lt-tk-field" style="margin-bottom: 10px;">
+            <label class="lt-tk-label" for="lt-cat-filter">Filter Morton 2003 / Cashman+17 Transitions (${filtered.length} shown)</label>
+            <input id="lt-cat-filter" class="lt-tk-input" type="text" placeholder="Search ion, wavelength, or source (e.g. OVI, SiII, Cashman)..." value="${escapeHtml(this.catalogFilter)}" />
+          </div>
+          <table class="lt-tk-table">
+            <thead>
+              <tr>
+                <th>Line ID</th>
+                <th>Ion</th>
+                <th>&lambda;<sub>0</sub> (&Aring;)</th>
+                <th>&lambda;<sub>obs</sub> (&Aring;)</th>
+                <th>f<sub>osc</sub></th>
+                <th>Source</th>
+                <th>Sightline</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filtered
+                .map((t) => {
+                  const active = this.request.transitions.includes(t.id);
+                  const lObs = t.lambda_rest_a * (1 + this.request.z_abs);
+                  return `<tr>
+                    <td><strong>${escapeHtml(t.id)}</strong></td>
+                    <td>${escapeHtml(t.ion)}</td>
+                    <td>${fmtFinite(t.lambda_rest_a, 4)}</td>
+                    <td>${fmtFinite(lObs, 2)}</td>
+                    <td>${fmtFinite(t.f_osc, 4)}</td>
+                    <td>${escapeHtml(t.source)}</td>
+                    <td><button type="button" class="lt-tk-btn" data-toggle-line="${escapeHtml(t.id)}">${active ? 'Remove' : 'Add'}</button></td>
+                  </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="lt-tk-canvas-card">
+        <div class="lt-tk-canvas-title">Reproducible Python Script (run_linetools.py)</div>
+        <pre class="lt-tk-code">${escapeHtml(res.run_linetools_py)}</pre>
+      </div>
+      <div class="lt-tk-canvas-card">
+        <div class="lt-tk-canvas-title">BibTeX Citations (Prochaska+17, Morton 2003, Cashman+17, Savage &amp; Sembach 1991)</div>
+        <pre class="lt-tk-code">${escapeHtml(res.bibtex)}</pre>
+      </div>
+    `;
+  }
+
+  private bindEvents(): void {
+    const root = this.el;
+
+    root.querySelector('[data-act="close"]')?.addEventListener('click', () => this.close());
+    root.querySelector('[data-act="popout"]')?.addEventListener('click', () => {
+      if (this.opts.onPopOut) {
+        this.opts.onPopOut();
+      } else {
+        workspaceRouter.popOutToolkit('linetools');
+      }
+    });
+    root.querySelector('[data-act="run"]')?.addEventListener('click', () => {
+      this.readInputsIntoRequest();
+      void this.runAnalysis();
+    });
+    root.querySelector('[data-act="csv"]')?.addEventListener('click', () => this.exportCsv());
+    root.querySelector('[data-act="json"]')?.addEventListener('click', () => this.exportJson());
+    root.querySelector('[data-act="python"]')?.addEventListener('click', () => this.exportPython());
+
+    const presetEl = root.querySelector<HTMLSelectElement>('#lt-preset');
+    presetEl?.addEventListener('change', () => {
+      const chosen = this.result?.presets.find((p) => p.id === presetEl.value);
+      if (chosen) {
+        this.request = { ...chosen.request, transitions: [...chosen.request.transitions] };
+      } else {
+        this.request.preset_id = presetEl.value;
+      }
+      void this.runAnalysis();
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.tab as LinetoolsTab | undefined;
+        if (next && next !== this.activeTab) {
+          this.activeTab = next;
+          this.render();
+        }
+      });
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-remove-line]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.removeLine;
+        if (id && this.request.transitions.length > 1) {
+          this.request.transitions = this.request.transitions.filter((t) => t !== id);
+          void this.runAnalysis();
+        }
+      });
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-toggle-line]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.toggleLine;
+        if (!id) return;
+        if (this.request.transitions.includes(id)) {
+          if (this.request.transitions.length > 1) {
+            this.request.transitions = this.request.transitions.filter((t) => t !== id);
+          }
+        } else if (this.request.transitions.length < 24) {
+          this.request.transitions = [...this.request.transitions, id];
+        }
+        void this.runAnalysis();
+      });
+    });
+
+    const catInput = root.querySelector<HTMLInputElement>('#lt-cat-filter');
+    catInput?.addEventListener('input', () => {
+      this.catalogFilter = catInput.value;
+      this.render();
+      const restored = this.el.querySelector<HTMLInputElement>('#lt-cat-filter');
+      if (restored) {
+        restored.focus();
+        restored.setSelectionRange(restored.value.length, restored.value.length);
+      }
+    });
+  }
+
+  private readInputsIntoRequest(): void {
+    const root = this.el;
+    const readNum = (sel: string, fallback: number): number => {
+      const el = root.querySelector<HTMLInputElement>(sel);
+      const val = el ? Number(el.value) : fallback;
+      return Number.isFinite(val) ? val : fallback;
+    };
+    this.request.z_abs = readNum('#lt-zabs', this.request.z_abs);
+    this.request.v_window_kms = readNum('#lt-vwin', this.request.v_window_kms);
+    this.request.v_int_min_kms = readNum('#lt-vmin', this.request.v_int_min_kms);
+    this.request.v_int_max_kms = readNum('#lt-vmax', this.request.v_int_max_kms);
+    this.request.resolving_power = readNum('#lt-res', this.request.resolving_power);
+    this.request.snr = readNum('#lt-snr', this.request.snr);
+  }
+
+  private drawCanvases(): void {
+    if (!this.result) return;
+    if (this.activeTab === 'stack') {
+      const canvas = this.el.querySelector<HTMLCanvasElement>('#lt-stack-canvas');
+      if (canvas) {
+        this.drawVelocityStack(canvas, this.result);
+        this.resizeObserver = observeElementResize(canvas, () => {
+          if (this.result) this.drawVelocityStack(canvas, this.result);
+        });
+      }
+    } else if (this.activeTab === 'aodm') {
+      const canvas = this.el.querySelector<HTMLCanvasElement>('#lt-aodm-canvas');
+      if (canvas) {
+        this.drawAodmCurves(canvas, this.result);
+        this.resizeObserver = observeElementResize(canvas, () => {
+          if (this.result) this.drawAodmCurves(canvas, this.result);
+        });
+      }
+    }
+  }
+
+  private drawVelocityStack(canvas: HTMLCanvasElement, res: LinetoolsToolkitResult): void {
+    const prep = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!prep) return;
+    const { ctx, w, h } = prep;
+    const light = this.isLightTheme();
+    const palette = light ? PALETTE_LIGHT : PALETTE_DARK;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = light ? '#ffffff' : '#090e1a';
+    ctx.fillRect(0, 0, w, h);
+
+    const n = res.analyses.length;
+    if (n === 0) return;
+
+    const padL = 56;
+    const padR = 16;
+    const padT = 14;
+    const padB = 34;
+    const plotW = Math.max(80, w - padL - padR);
+    const panelH = Math.max(46, (h - padT - padB) / n);
+    const vMin = -res.v_window_kms;
+    const vMax = res.v_window_kms;
+
+    const xOf = (v: number) => padL + ((v - vMin) / Math.max(1, vMax - vMin)) * plotW;
+
+    res.analyses.forEach((a, idx) => {
+      const yTop = padT + idx * panelH;
+      const yBot = yTop + panelH - 6;
+      const yOf = (f: number) => {
+        const clamped = Math.max(-0.15, Math.min(1.25, f));
+        return yBot - ((clamped + 0.15) / 1.4) * (yBot - yTop);
+      };
+
+      // Integration window highlight
+      const xInt0 = xOf(res.v_int_min_kms);
+      const xInt1 = xOf(res.v_int_max_kms);
+      ctx.fillStyle = light ? 'rgba(2, 132, 199, 0.08)' : 'rgba(56, 189, 248, 0.10)';
+      ctx.fillRect(xInt0, yTop, xInt1 - xInt0, yBot - yTop);
+
+      // Panel border
+      ctx.strokeStyle = light ? '#cbd5e1' : 'rgba(148, 163, 184, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(padL, yTop, plotW, yBot - yTop);
+
+      // Continuum F = 1.0 dashed line
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = light ? '#94a3b8' : 'rgba(148, 163, 184, 0.45)';
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(1.0));
+      ctx.lineTo(padL + plotW, yOf(1.0));
+      ctx.stroke();
+
+      // Systemic v = 0 line
+      const x0 = xOf(0);
+      ctx.strokeStyle = light ? '#64748b' : 'rgba(248, 250, 252, 0.35)';
+      ctx.beginPath();
+      ctx.moveTo(x0, yTop);
+      ctx.lineTo(x0, yBot);
+      ctx.stroke();
+      ctx.restore();
+
+      // Flux histogram step profile
+      ctx.strokeStyle = palette[idx % palette.length];
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      a.slice.forEach((p, i) => {
+        const x = xOf(p.v_kms);
+        const y = yOf(p.flux);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // Transition label & AODM summary
+      ctx.fillStyle = light ? '#0f172a' : '#f1f5f9';
+      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(a.transition.id, padL + 8, yTop + 14);
+
+      ctx.fillStyle = light ? '#334155' : '#cbd5e1';
+      ctx.textAlign = 'right';
+      const summary = `W_r = ${fmtFinite(a.ew_rest_ma, 0)} m\u212b | log\u2081\u2080 N\u2090 = ${fmtFinite(a.log_n_a, 2)}`;
+      ctx.fillText(summary, padL + plotW - 8, yTop + 14);
+
+      // Y-axis ticks (0 and 1)
+      ctx.fillStyle = light ? '#475569' : '#94a3b8';
+      ctx.font = '10px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText('1.0', padL - 6, yOf(1.0) + 3);
+      ctx.fillText('0.0', padL - 6, yOf(0.0) + 3);
+    });
+
+    // Bottom velocity axis
+    ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
+    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    for (let k = 0; k <= 4; k++) {
+      const v = vMin + (k / 4) * (vMax - vMin);
+      ctx.fillText(`${Math.round(v)}`, xOf(v), h - 18);
+    }
+    ctx.fillText('Rest-Frame Velocity v (km s\u207b\u00b9)', padL + plotW / 2, h - 4);
+  }
+
+  private drawAodmCurves(canvas: HTMLCanvasElement, res: LinetoolsToolkitResult): void {
+    const prep = prepareHiDpiCanvas(canvas, { minSize: 16 });
+    if (!prep) return;
+    const { ctx, w, h } = prep;
+    const light = this.isLightTheme();
+    const palette = light ? PALETTE_LIGHT : PALETTE_DARK;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = light ? '#ffffff' : '#090e1a';
+    ctx.fillRect(0, 0, w, h);
+
+    const padL = 62;
+    const padR = 20;
+    const padT = 22;
+    const padB = 40;
+    const plotW = Math.max(80, w - padL - padR);
+    const plotH = Math.max(80, h - padT - padB);
+    const vMin = res.v_int_min_kms - 40;
+    const vMax = res.v_int_max_kms + 40;
+
+    let yMin = 10.5;
+    let yMax = 13.8;
+    for (const a of res.analyses) {
+      for (const p of a.slice) {
+        if (p.in_window && p.n_a_v > 0) {
+          const lg = Math.log10(p.n_a_v);
+          if (Number.isFinite(lg)) {
+            yMin = Math.min(yMin, Math.floor(lg));
+            yMax = Math.max(yMax, Math.ceil(lg) + 0.3);
+          }
+        }
+      }
+    }
+
+    const xOf = (v: number) => padL + ((v - vMin) / Math.max(1, vMax - vMin)) * plotW;
+    const yOf = (lg: number) => padT + plotH - ((lg - yMin) / Math.max(0.5, yMax - yMin)) * plotH;
+
+    // Grid
+    ctx.strokeStyle = light ? '#e2e8f0' : 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL, padT, plotW, plotH);
+
+    // Curves
+    res.analyses.forEach((a, idx) => {
+      ctx.strokeStyle = palette[idx % palette.length];
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      let started = false;
+      for (const p of a.slice) {
+        if (p.v_kms < vMin || p.v_kms > vMax || p.n_a_v <= 0) continue;
+        const lg = Math.log10(p.n_a_v);
+        if (!Number.isFinite(lg)) continue;
+        const x = xOf(p.v_kms);
+        const y = yOf(Math.max(yMin, Math.min(yMax, lg)));
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+
+      // Legend chip
+      const lx = padL + 10 + (idx % 4) * 110;
+      const ly = padT + 14 + Math.floor(idx / 4) * 15;
+      ctx.fillStyle = palette[idx % palette.length];
+      ctx.fillRect(lx, ly - 8, 10, 3);
+      ctx.fillStyle = light ? '#0f172a' : '#e2e8f0';
+      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(a.transition.id, lx + 14, ly - 4);
+    });
+
+    // Axes labels
+    ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
+    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    for (let k = 0; k <= 4; k++) {
+      const v = vMin + (k / 4) * (vMax - vMin);
+      ctx.fillText(`${Math.round(v)}`, xOf(v), h - 22);
+    }
+    ctx.fillText('Rest-Frame Velocity v (km s\u207b\u00b9)', padL + plotW / 2, h - 6);
+
+    ctx.textAlign = 'right';
+    for (let k = 0; k <= 3; k++) {
+      const lg = yMin + (k / 3) * (yMax - yMin);
+      ctx.fillText(lg.toFixed(1), padL - 8, yOf(lg) + 4);
+    }
+    ctx.save();
+    ctx.translate(16, padT + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('log\u2081\u2080 N\u2090(v) [cm\u207b\u00b2 (km s\u207b\u00b9)\u207b\u00b9]', 0, 0);
+    ctx.restore();
+  }
+}

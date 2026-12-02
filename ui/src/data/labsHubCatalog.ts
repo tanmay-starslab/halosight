@@ -41,6 +41,7 @@ export type LabHubActionKey =
   | 'onOpenSwiftToolkit'
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
+  | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -329,6 +330,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'compare',
     keywords: ['galpy', 'gala', 'bovy', 'price-whelan', 'orbit', 'staeckel', 'action', 'jacobi', 'stream', 'fardal', 'gd-1', 'pal5', 'bar'],
+  },
+  {
+    id: 'linetools',
+    actionKey: 'onOpenLinetoolsToolkit',
+    title: 'linetools CGM Absorption Studio',
+    description: 'Morton 2003 / Cashman+17 UV & optical line catalog, velocity slicing, AODM, W_r, and multi-ion CGM AbsSystem builder.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
   },
   {
     id: 'camels-suite',

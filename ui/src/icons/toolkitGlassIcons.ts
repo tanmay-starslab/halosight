@@ -42,7 +42,8 @@ export type ToolkitGlassIconId =
   | 'phoebe'
   | 'gizmo-fire'
   | 'mesa'
-  | 'swift';
+  | 'swift'
+  | 'linetools';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -886,6 +887,38 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+  linetools: buildGlassIcon(
+    'linetools',
+    {
+      bg0: '#0a2240',
+      bg1: '#07162e',
+      bg2: '#040b18',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#818cf8',
+      bounce: '#34d399',
+    },
+    `<linearGradient id="hstk-linetools-spec1" x1="8" y1="18" x2="40" y2="18" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#7dd3fc"/>
+       <stop offset="100%" stop-color="#34d399"/>
+     </linearGradient>
+     <linearGradient id="hstk-linetools-spec2" x1="8" y1="30" x2="40" y2="30" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#a78bfa"/>
+       <stop offset="50%" stop-color="#f472b6"/>
+       <stop offset="100%" stop-color="#fbbf24"/>
+     </linearGradient>
+     <linearGradient id="hstk-linetools-win" x1="24" y1="11" x2="24" y2="38" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+       <stop offset="100%" stop-color="#34d399" stop-opacity="0.08"/>
+     </linearGradient>`,
+    `<rect x="17.5" y="11" width="13" height="27" rx="2" fill="url(#hstk-linetools-win)" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="0.75"/>
+     <line x1="24" y1="10.5" x2="24" y2="38.5" stroke="#e0f2fe" stroke-opacity="0.55" stroke-width="0.8" stroke-dasharray="2 2"/>
+     <path d="M9 16.5 H16.5 L19.2 22.8 L22.2 17.5 L25.6 24.4 L29 17.2 H39" stroke="url(#hstk-linetools-spec1)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <path d="M9 29 H17 L20 34.5 L23.5 30 L26.5 35.8 L29.8 29.4 H39" stroke="url(#hstk-linetools-spec2)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <circle cx="25.6" cy="24.4" r="1.5" fill="#ffffff"/>
+     <circle cx="26.5" cy="35.8" r="1.5" fill="#fde68a"/>`,
+  ),
   // 31. VoigtFit — Multi-Component QSO/DLA Absorption Profile & Lorentzian Damping Wings
   voigtfit: buildGlassIcon(
     'voigtfit',
@@ -952,6 +985,7 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'gizmo-fire-toolkit': 'gizmo-fire',
   'mesa-toolkit': 'mesa',
   'swift-swiftsimio': 'swift',
+  'linetools-toolkit': 'linetools',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

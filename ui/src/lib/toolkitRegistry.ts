@@ -921,6 +921,41 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'sfrd',
     ],
   },
+  {
+    id: 'linetools',
+    name: 'linetools',
+    domain: 'absorption-lines',
+    domainLabel: 'CGM Absorption Line Analysis',
+    summary:
+      'Morton 2003 / Cashman+17 UV & optical atomic transition catalog, velocity slicing, AODM column densities, rest-frame equivalent width, and multi-ion CGM AbsSystem builder.',
+    citation: 'Prochaska et al. (2017), Zenodo 1036773; Morton (2003), ApJS, 149, 205; Cashman et al. (2017), ApJS, 230, 8',
+    bibtex: `@software{Prochaska2017linetools,
+  author    = {Prochaska, J. Xavier and Tejos, Nicolas and Crighton, Neil and Burchett, Joseph and Tuo-Ji and Murphy, Michael T. and O'Meara, John M. and Fumagalli, Michele},
+  title     = {linetools/linetools: Release v0.3},
+  year      = {2017},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.1036773}
+}`,
+    nativeEngineLabel: 'Instant Rust AODM & LineList Core',
+    externalCodeName: 'pypeit/linetools + Astropy',
+    installCmd: 'pip install linetools astropy',
+    canonicalDeckFilename: 'run_linetools.py',
+    supportsPopout: true,
+    deepLinkLabId: 'linetools',
+    keywords: [
+      'linetools',
+      'morton',
+      'cashman',
+      'aodm',
+      'equivalent width',
+      'velocity stack',
+      'abssystem',
+      'cgm',
+      'igm',
+      'dla',
+      'doublet',
+    ],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -1296,6 +1331,18 @@ export function generateCanonicalDeckPreview(
         `pot = gp.MilkyWayPotential()`,
         `ham = gp.Hamiltonian(pot)`,
         `# Integrate orbit & Staeckel actions via galpy.actionAngle.actionAngleStaeckel`,
+      ].join('\n');
+
+    case 'linetools':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `from astropy import units as u`,
+        `from linetools.lists.linelist import LineList`,
+        `from linetools.spectralline import AbsLine`,
+        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `ism = LineList("ISM")`,
+        `aline = AbsLine("OVI 1031", z=${z.toFixed(4)}, linelist=ism)`,
+        `aline.limits.set([-150.0, 150.0] * u.km / u.s)`,
       ].join('\n');
 
     case 'pynbody-tangos':
