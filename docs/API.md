@@ -166,7 +166,7 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ### Zero-Dependency Python SDK (`python/cgs_client/`)
 
-`CgsClient` exposes **74 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, and 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+`CgsClient` exposes **84 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, and 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
 ### MCP Server (`scripts/cgs_mcp_server.py`, 30 Tools)
 
@@ -182,11 +182,14 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ---
 
-## 6. Headless CLI (`cgs`) — 20 Subcommands
+## 6. Headless CLI (`cgs`) — 24 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **4 core workstation/spectroscopy commands** and **16 Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+`crates/cgs-cli` (`cgs`) provides **8 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
-### Core Commands (4)
+### Core &amp; Workflow Commands (8)
+
+- `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting, radial statistics, and benchmarks
+- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, and `N^3` volume voxelization
 
 ```bash
 # Start workstation server

@@ -162,19 +162,19 @@ class TestDocsAccuracy(unittest.TestCase):
         for slug in slugs:
             self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
 
-        # 2. All 20 cgs-cli Commands variants
+        # 2. All 24 cgs-cli Commands variants
         cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
         cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
         self.assertIsNotNone(cmd_m)
         variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
-        self.assertEqual(len(variants), 20)
+        self.assertEqual(len(variants), 24)
         for v in variants:
             cli_name = re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower()
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
 
-        # 3. All 30 MCP server tools
+        # 3. All 30 unique MCP server tools
         mcp_py = (ROOT / "scripts" / "cgs_mcp_server.py").read_text(encoding="utf-8")
-        mcp_tools = re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)
+        mcp_tools = list(dict.fromkeys(re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)))
         self.assertEqual(len(mcp_tools), 30)
         for tool in mcp_tools:
             self.assertIn(f"`{tool}`", api_md, f"Missing MCP tool '{tool}' in docs/API.md")
