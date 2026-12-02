@@ -83,6 +83,40 @@ import {
 import { MapPanel } from './MapPanel';
 import { RadialProfilesPanel } from './RadialProfilesPanel';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import {
+  computeCoveringFractionBMax,
+  computeLosPathBounds,
+  computePlotRect,
+  computeRadialPlotRanges,
+  computeTooltipPosition,
+  createPlotMappers,
+  drawPlotCardFrame,
+  drawPlotGridAndFrame,
+  getPhaseBoundsForScale,
+  mapObsXToPhysB as mapObsXToPhysBHelper,
+} from './analysis/analysisPlotLayout';
+import {
+  drawRightAlignedLegendItems,
+  fitsHeaderRightLegend,
+  selectTitleAndCompareLegend,
+} from './analysis/analysisPlotLegend';
+import {
+  buildDopplerRayProfile as buildDopplerRayProfileSeries,
+  buildIonIonPointsSeries,
+  buildRadialPointsSeries,
+  buildRefRadialPoints as buildRefRadialPointsSeries,
+  buildSynthesizedLosProfile,
+  buildSynthesizedPhaseParcels,
+  getActiveSpectrumLogN as resolveActiveSpectrumLogN,
+} from './analysis/analysisSeriesBuilder';
+import {
+  findNearestAzBinIndex,
+  findNearestFcBinIndex,
+  findNearestLosSampleIndex,
+  findNearestObsScreenHit,
+  findNearestPhasePoint,
+  findNearestScreenPoint,
+} from './analysis/analysisHitTest';
 
 export interface AnalysisIonOption {
   key: AnalysisIonKey;
@@ -1567,23 +1601,6 @@ function getCloudyBandCanvas(
 }
 
 
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function boxMuller(rng: () => number): number {
-  const u1 = Math.max(1e-7, rng());
-  const u2 = rng();
-  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
-}
-
 function quantileSorted(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   if (sorted.length === 1) return sorted[0];
@@ -2763,73 +2780,11 @@ export class AnalysisView {
     source: string;
     vMaxKms: number;
   } | null {
-    const src = this.losSamples;
-    if (!src || src.length < 2) return null;
-    const sMin = src[0].s_kpc;
-    const sMax = src[src.length - 1].s_kpc;
-    const sSpan = Math.max(1e-6, sMax - sMin);
-
-    let maxLogNh = -99;
-    for (let i = 0; i < src.length; i++) {
-      if (Number.isFinite(src[i].log_nh) && src[i].log_nh > maxLogNh) {
-        maxLogNh = src[i].log_nh;
-      }
-    }
-    const floorLogNh = Math.max(-7.0, maxLogNh - 3.2);
-    const denom = Math.max(0.45, maxLogNh - floorLogNh);
-
-    const maxPoints = 128;
-    const step = src.length > maxPoints ? Math.ceil(src.length / maxPoints) : 1;
-    const parcels: Array<{ s_frac: number; v_los_kms: number; log_nh: number; log_t?: number; weight: number }> = [];
-
-    for (let i = 0; i < src.length; i += step) {
-      let pick = src[i];
-      if (step > 1) {
-        const end = Math.min(src.length, i + step);
-        for (let j = i + 1; j < end; j++) {
-          if (src[j].isCloudPeak || src[j].log_nh > pick.log_nh) {
-            pick = src[j];
-          }
-        }
-      }
-      const safeNum = (v: unknown, digits: number, fallback = 0): number =>
-        typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
-      const rawSFrac = Number.isFinite(pick.s_kpc) ? (pick.s_kpc - sMin) / sSpan : 0;
-      const sFrac = Number.isFinite(rawSFrac) ? Math.max(0, Math.min(1, rawSFrac)) : 0;
-      const rawRelNh = Number.isFinite(pick.log_nh) ? (pick.log_nh - floorLogNh) / denom : 0;
-      const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-      const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (pick.isCloudPeak ? 0.14 : 0)));
-      parcels.push({
-        s_frac: safeNum(sFrac, 4),
-        v_los_kms: safeNum(pick.v_los_kms, 2),
-        log_nh: safeNum(pick.log_nh, 3),
-        ...(Number.isFinite(pick.log_t) ? { log_t: Number(pick.log_t.toFixed(3)) } : {}),
-        weight: safeNum(weight, 4),
-      });
-    }
-
-    const last = src[src.length - 1];
-    if (parcels.length > 0 && parcels[parcels.length - 1].s_frac < 0.995) {
-      const safeNum = (v: unknown, digits: number, fallback = 0): number =>
-        typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
-      const rawRelNh = Number.isFinite(last.log_nh) ? (last.log_nh - floorLogNh) / denom : 0;
-      const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-      const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (last.isCloudPeak ? 0.14 : 0)));
-      parcels.push({
-        s_frac: 1,
-        v_los_kms: safeNum(last.v_los_kms, 2),
-        log_nh: safeNum(last.log_nh, 3),
-        ...(Number.isFinite(last.log_t) ? { log_t: Number(last.log_t.toFixed(3)) } : {}),
-        weight: safeNum(weight, 4),
-      });
-    }
-
-    return {
-      parcels,
-      sightlineId: this.lastUpdate?.activeHosted?.sid ?? null,
-      source: this.losFromSalsa ? 'salsa-los' : 'hosted-los',
-      vMaxKms: 250,
-    };
+    return buildDopplerRayProfileSeries(
+      this.losSamples,
+      this.lastUpdate?.activeHosted?.sid ?? null,
+      this.losFromSalsa,
+    );
   }
 
   private emitDopplerRayProfile(): void {
@@ -4489,232 +4444,14 @@ export class AnalysisView {
       return;
     }
 
-    const { activeObject: obj, ray } = u.state;
-    const bounds = getPhysicalRayBounds(obj);
-    const toKpc = unitToKpcFactor(bounds.unit);
-    const halfBoxKpc = Math.max(0.01, bounds.halfBox * toKpc);
-    const bKpc =
-      u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
-        ? Math.max(0, u.activeHosted.bKpc)
-        : Math.max(0, ray.impactB * halfBoxKpc);
-    const r200Kpc =
-      (this.activeCatalog?.galaxy?.R200c_kpc && this.activeCatalog.galaxy.R200c_kpc > 0
-        ? this.activeCatalog.galaxy.R200c_kpc
-        : null) ??
-      (obj.r200c && obj.r200c > 0 ? obj.r200c : halfBoxKpc);
-    const rRayKpc = Math.max(halfBoxKpc * 1.05, bKpc * 1.35, 0.02);
-    const bNorm = Math.max(0.02, Math.min(2.0, bKpc / Math.max(1e-4, r200Kpc)));
-
-    const seedStr = `${obj.id}|${u.activeHosted?.sid ?? 'custom'}|${bKpc.toFixed(2)}|${Math.round(ray.azimuthDeg)}|${Math.round(ray.inclinationDeg)}|los-v1`;
-    const rng = mulberry32(hashSeed(seedStr));
-
-    // Scale-dependent ambient virial halo parameters (beta-model density + virial T + metallicity gradient)
-    const baseLogP =
-      obj.scale === 'ISM'
-        ? 3.85 - 0.65 * bNorm
-        : obj.scale === 'ICM'
-          ? 4.45 - 1.35 * Math.min(1.4, bNorm)
-          : obj.scale === 'IGM'
-            ? 0.45 - 0.45 * Math.min(1.4, bNorm)
-            : 2.35 - 1.25 * Math.min(1.4, bNorm);
-
-    const baseLogTvir =
-      obj.scale === 'ISM'
-        ? 5.35
-        : obj.scale === 'ICM'
-          ? 7.55
-          : obj.scale === 'IGM'
-            ? 5.65
-            : obj.m200c && obj.m200c > 0
-              ? Math.max(5.55, Math.min(7.25, 6.08 + 0.64 * (Math.log10(obj.m200c) - 12.0)))
-              : 6.12;
-
-    const vScale =
-      obj.scale === 'ICM' ? 420 : obj.scale === 'ISM' ? 28 : obj.scale === 'IGM' ? 120 : 145;
-    const radVelAmp = (rng() > 0.45 ? -1 : 1) * (0.28 + rng() * 0.34) * vScale;
-    const rotShearAmp = (rng() - 0.5) * 0.45 * vScale;
-    const turbPhase1 = rng() * Math.PI * 2;
-    const turbPhase2 = rng() * Math.PI * 2;
-    const turbPhase3 = rng() * Math.PI * 2;
-
-    // Collect distinct multiphase cloud structures from the active sightline's real Voigt components
-    interface CloudStruct {
-      sCenter: number;
-      sigmaS: number;
-      targetLogNh: number;
-      targetLogT: number;
-      targetLogZ: number;
-      vCenter: number;
-      weight: number;
-      ionTag: string;
-    }
-
-    const rawClouds: Array<{
-      vCenter: number;
-      logN: number;
-      bDoppler: number;
-      logTpeak: number;
-      ionShort: string;
-      priority: number;
-    }> = [];
-
-    for (const spec of u.spectra) {
-      if (!(spec.logNTotal > 10.8) && spec.components.length === 0) continue;
-      const meta = ION_META_BY_ID.get(spec.ionId);
-      const logTpeak = meta?.logTpeak ?? 5.0;
-      const ionShort = spec.label.split(' ')[0];
-      const comps =
-        spec.components.length > 0
-          ? spec.components.slice(0, 5)
-          : [{ vCenter: 0, logN: spec.logNTotal, bDoppler: 24 }];
-      for (const comp of comps) {
-        if (!(comp.logN > 10.6)) continue;
-        // Favor lower-T dense clouds slightly for crisp multiphase contrast alongside warm-hot OVI/CIV
-        const priority = comp.logN + (logTpeak <= 4.5 ? 1.5 : logTpeak <= 5.6 ? 0.9 : 0.2);
-        rawClouds.push({
-          vCenter: comp.vCenter,
-          logN: comp.logN,
-          bDoppler: comp.bDoppler,
-          logTpeak,
-          ionShort,
-          priority,
-        });
-      }
-    }
-
-    rawClouds.sort((a, b) => b.priority - a.priority);
-
-    // Deduplicate overlapping co-spatial velocity components across ions so each physical cloud is crisp
-    const clouds: CloudStruct[] = [];
-    for (const rc of rawClouds) {
-      if (clouds.length >= 9) break;
-      const isDup = clouds.some(
-        (existing) =>
-          Math.abs(existing.vCenter - rc.vCenter) < 18 &&
-          Math.abs(existing.targetLogT - rc.logTpeak) < 0.45,
-      );
-      if (isDup) continue;
-
-      const cRng = mulberry32(
-        hashSeed(`${seedStr}|${rc.ionShort}|${rc.vCenter.toFixed(1)}|${rc.logN.toFixed(2)}`),
-      );
-      // Map cloud along sightline biased toward inner halo (near s = 0) and correlated with v_los
-      const vFrac = Math.max(-0.78, Math.min(0.78, rc.vCenter / Math.max(80, vScale * 1.45)));
-      const radialSpread = 0.22 + cRng() * 0.52;
-      const sFrac = Math.max(
-        -0.84,
-        Math.min(0.84, vFrac * 0.55 + (cRng() * 2 - 1) * radialSpread * 0.65),
-      );
-      const sCenter = sFrac * rRayKpc;
-
-      const isCool = rc.logTpeak <= 4.55;
-      const isWarm = rc.logTpeak > 4.55 && rc.logTpeak <= 5.65;
-      const sigmaFrac = isCool
-        ? 0.026 + cRng() * 0.022
-        : isWarm
-          ? 0.048 + cRng() * 0.036
-          : 0.085 + cRng() * 0.055;
-      const sigmaS = sigmaFrac * rRayKpc;
-
-      const bFactor = Math.max(
-        -0.22,
-        Math.min(0.28, Math.log10(Math.max(8, rc.bDoppler) / 26) * 0.4),
-      );
-      const targetLogT = Math.max(3.75, Math.min(7.8, rc.logTpeak + bFactor));
-      const r3dCloud = Math.hypot(bKpc, sCenter);
-      const xCloud = Math.max(0.08, r3dCloud / Math.max(1e-4, r200Kpc));
-      const localLogP = baseLogP - 0.85 * Math.log10(Math.max(0.18, xCloud / Math.max(0.12, bNorm)));
-      const colBoost = Math.max(-0.25, Math.min(0.85, (rc.logN - 13.8) * 0.16));
-      const targetLogNh = Math.max(
-        -6.2,
-        Math.min(1.8, localLogP - targetLogT + colBoost + (isCool ? 0.35 : 0.1)),
-      );
-      const metalBoost = rc.ionShort === 'HI' ? -0.15 : 0.32;
-      const targetLogZ = Math.max(
-        -2.4,
-        Math.min(0.32, -0.35 - 0.5 * Math.min(1.5, xCloud) + metalBoost + (cRng() - 0.5) * 0.25),
-      );
-
-      clouds.push({
-        sCenter,
-        sigmaS,
-        targetLogNh,
-        targetLogT,
-        targetLogZ,
-        vCenter: rc.vCenter,
-        weight: Math.max(0.55, Math.min(0.98, 0.62 + (rc.logN - 12.0) * 0.07)),
-        ionTag: `${rc.ionShort} (logN ${rc.logN.toFixed(1)})`,
-      });
-    }
-
-    const nPts = 220;
-    const samples: LosProfileSample[] = [];
-    for (let i = 0; i < nPts; i++) {
-      const uFrac = i / (nPts - 1);
-      const sNorm = uFrac * 2 - 1; // [-1, +1]
-      const sKpc = sNorm * rRayKpc;
-      const r3d = Math.hypot(bKpc, sKpc);
-      const xR = Math.max(0.05, r3d / Math.max(1e-4, r200Kpc));
-
-      // Smooth radial ambient halo baseline
-      const coreTerm = Math.log10(1 + (xR / 0.22) * (xR / 0.22));
-      const nhScaleZero =
-        obj.scale === 'ISM'
-          ? -0.85
-          : obj.scale === 'ICM'
-            ? -2.35
-            : obj.scale === 'IGM'
-              ? -4.85
-              : -3.15;
-      const nhSlope = obj.scale === 'ICM' ? 1.15 : obj.scale === 'ISM' ? 0.95 : 1.35;
-      const turb =
-        0.11 * Math.sin(sNorm * 7.5 + turbPhase1) +
-        0.065 * Math.sin(sNorm * 16.3 + turbPhase2) +
-        0.035 * Math.cos(sNorm * 29.1 + turbPhase3);
-
-      let logNh = nhScaleZero - nhSlope * coreTerm + turb * 1.15;
-      let logT = baseLogTvir - 0.28 * Math.log10(Math.max(0.18, xR)) - turb * 0.55;
-      let logZ = -0.42 - 0.78 * Math.min(1.65, xR) + turb * 0.65;
-
-      // Coherent background radial + shear kinematics
-      const radProj = sKpc / Math.max(1e-4, r3d);
-      let vLos =
-        radVelAmp * radProj * Math.min(1.0, 0.35 + 0.65 * Math.exp(-xR * 0.35)) +
-        rotShearAmp * Math.exp(-xR * 0.9) +
-        (0.16 * vScale) * Math.sin(sNorm * 5.2 + turbPhase2) +
-        (0.08 * vScale) * Math.cos(sNorm * 12.8 + turbPhase3);
-
-      // Blend multiphase absorber cloud profiles smoothly into the ambient halo
-      let bestCloudW = 0;
-      let bestCloudTag: string | undefined;
-      for (const cl of clouds) {
-        const ds = (sKpc - cl.sCenter) / Math.max(1e-4, cl.sigmaS);
-        if (Math.abs(ds) > 4.2) continue;
-        const g = Math.exp(-0.5 * ds * ds);
-        const blend = Math.max(0, Math.min(0.96, g * cl.weight));
-        logNh = logNh + (cl.targetLogNh - logNh) * blend;
-        logT = logT + (cl.targetLogT - logT) * blend;
-        logZ = logZ + (cl.targetLogZ - logZ) * (blend * 0.88);
-        vLos = vLos + (cl.vCenter - vLos) * Math.min(0.95, g * 0.92);
-        if (g > 0.88 && blend > bestCloudW) {
-          bestCloudW = blend;
-          bestCloudTag = cl.ionTag;
-        }
-      }
-
-      samples.push({
-        s_kpc: sKpc,
-        log_nh: Math.max(-7.4, Math.min(2.6, logNh)),
-        log_t: Math.max(3.4, Math.min(8.4, logT)),
-        log_z: Math.max(-2.6, Math.min(0.35, logZ)),
-        v_los_kms: vLos,
-        dl_kpc: (rRayKpc * 2) / nPts,
-        ionTag: bestCloudTag,
-        isCloudPeak: bestCloudW > 0.55,
-      });
-    }
-
-    this.losSamples = samples;
+    this.losSamples = buildSynthesizedLosProfile({
+      activeObject: u.state.activeObject,
+      ray: u.state.ray,
+      activeHosted: u.activeHosted,
+      spectra: u.spectra,
+      catalogR200Kpc: this.activeCatalog?.galaxy?.R200c_kpc,
+      ionMetaById: ION_META_BY_ID,
+    });
     this.losFromSalsa = false;
   }
 
@@ -4722,16 +4459,7 @@ export class AnalysisView {
     const u = this.lastUpdate;
     if (!u) return null;
     const opt = ION_OPTION_MAP.get(ionKey);
-    const match = u.spectra.find(
-      (s) =>
-        (opt && s.ionId === opt.ionId) ||
-        s.ionId.startsWith(`${ionKey}_`) ||
-        s.label.split(' ')[0] === ionKey,
-    );
-    if (match && Number.isFinite(match.logNTotal) && match.logNTotal > 0) {
-      return match.logNTotal;
-    }
-    return null;
+    return resolveActiveSpectrumLogN(u.spectra, ionKey, opt?.ionId);
   }
 
   private rebuildRadialPoints(): void {
@@ -4742,188 +4470,38 @@ export class AnalysisView {
     }
 
     const { activeObject: obj, ray } = u.state;
-    const bounds = getPhysicalRayBounds(obj);
-    const toKpc = unitToKpcFactor(bounds.unit);
     const ionKey = this.selectedIon;
+    const ionOpt = ION_OPTION_MAP.get(ionKey)!;
     const activeSid = this.optimisticSid ?? u.activeHosted?.sid ?? null;
 
-    if (this.activeCatalog && this.activeCatalog.entries.length > 0) {
-      const pts: RadialSightlinePoint[] = [];
-      let estimatedCount = 0;
+    const built = buildRadialPointsSeries({
+      activeObject: obj,
+      ray,
+      ionKey,
+      ionOpt,
+      activeSid,
+      activeCatalog: this.activeCatalog,
+      activeSpectrumLogN: this.getActiveSpectrumLogN(ionKey),
+      estimateMissingIon: estimateMissingIonLogN,
+      deriveAzimuthDeg: deriveSightlineAzimuthDeg,
+      orientationToIncDeg,
+    });
 
-      for (let i = 0; i < this.activeCatalog.entries.length; i++) {
-        const entry = this.activeCatalog.entries[i];
-        const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
-        const bPhys = toKpc > 0 ? bKpc / toKpc : bKpc;
-        const directLogN = entry.logN?.[ionKey] ?? entry.logN_aod?.[ionKey];
-        let logN: number | null =
-          typeof directLogN === 'number' && Number.isFinite(directLogN) && directLogN > 0
-            ? directLogN
-            : null;
-        let isEstimated = false;
-        if (logN === null) {
-          logN = estimateMissingIonLogN(entry, ionKey, obj);
-          isEstimated = logN !== null;
-        }
-        if (logN === null || !Number.isFinite(logN)) continue;
-        if (isEstimated) estimatedCount++;
-
-        const az = deriveSightlineAzimuthDeg(entry);
-        const inc =
-          typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
-            ? entry.inclination_deg
-            : orientationToIncDeg(entry.orientation);
-        const nComp =
-          entry.ions?.[ionKey]?.n_comp ??
-          entry.n_fit?.[ionKey] ??
-          0;
-
-        pts.push({
-          id: entry.id,
-          index: i,
-          bPhys,
-          bKpc,
-          logN,
-          azimuthDeg: az,
-          inclinationDeg: inc,
-          orientation: entry.orientation || 'random',
-          isActive: activeSid !== null && entry.id === activeSid,
-          isStarred: Boolean(entry.star || entry.showcase),
-          isEstimated,
-          nComp: Number.isFinite(nComp) ? nComp : 0,
-        });
-      }
-
-      // If custom ray is active on a hosted object, append the active custom ray dot too
-      if (!pts.some((p) => p.isActive)) {
-        const activeLogN = this.getActiveSpectrumLogN(ionKey);
-        if (activeLogN !== null) {
-          const bPhys = Math.max(0, Math.min(bounds.maxImpact, ray.impactB * bounds.halfBox));
-          pts.push({
-            id: 'custom-ray',
-            index: -1,
-            bPhys,
-            bKpc: bPhys * toKpc,
-            logN: activeLogN,
-            azimuthDeg: ray.azimuthDeg,
-            inclinationDeg: ray.inclinationDeg,
-            orientation: 'custom',
-            isActive: true,
-            isStarred: false,
-            isEstimated: false,
-            nComp: 0,
-          });
-        }
-      }
-
-      this.radialPoints = pts;
-      this.radialIsEstimated = estimatedCount > pts.length * 0.5;
-      if (this.analysisMode !== 'los') {
+    this.radialPoints = built.points;
+    this.radialIsEstimated = built.isEstimated;
+    if (this.analysisMode !== 'los') {
+      if (built.fromCatalog) {
         if (this.localSurveyMeta && this.localSurveyObjectId === obj.id) {
           const ms = this.localSurveyMeta.elapsedMs;
           const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
           this.countPillEl.textContent = `${this.localSurveyMeta.nRays} SALSA rays (${timeStr})`;
         } else {
           const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
-          this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
+          this.countPillEl.textContent = `${built.points.length} sightlines${suffix}`;
         }
+      } else {
+        this.countPillEl.textContent = `${Math.max(0, built.points.length - 1)} multi-ray samples`;
       }
-      this.syncThresholdSliderBounds();
-      this.rebuildIonIonPoints();
-      this.azimuthalResultKey = null;
-      if (this.analysisMode === 'azimuthal') {
-        this.refreshAzimuthalProfile();
-      }
-      return;
-    }
-
-    // Local HDF5 or offline fallback: physically calibrated multi-ray radial sample
-    const rng = mulberry32(hashSeed(`${obj.id}|${ionKey}|radial-v1`));
-    const opt = ION_OPTION_MAP.get(ionKey)!;
-    const activePhysB = Math.max(0, Math.min(bounds.maxImpact, ray.impactB * bounds.halfBox));
-    const activeSpecLogN = this.getActiveSpectrumLogN(ionKey);
-
-    // Physical radial decline slope by ionization stage & cosmic scale
-    const baseLogN0 =
-      ionKey === 'HI'
-        ? 18.8
-        : ionKey === 'MgII' || ionKey === 'SiII'
-          ? 14.9
-          : ionKey === 'SiIII'
-            ? 14.5
-            : ionKey === 'CIV'
-              ? 14.6
-              : ionKey === 'OVI'
-                ? 14.9
-                : ionKey === 'NeVIII'
-                  ? 14.2
-                  : ionKey === 'OVII'
-                    ? 16.0
-                    : ionKey === 'OVIII'
-                      ? 15.7
-                      : 15.1;
-    const scaleOffset =
-      obj.scale === 'ISM' ? 0.65 : obj.scale === 'ICM' ? (opt.logTpeak >= 6.0 ? 0.95 : -0.75) : obj.scale === 'IGM' ? -0.85 : 0;
-    const slope =
-      ionKey === 'HI' ? 3.8 : opt.logTpeak < 4.7 ? 2.6 : opt.logTpeak < 5.7 ? 1.55 : 1.05;
-
-    // Anchor profile level smoothly to the active ray's real spectrum if available
-    const activeFrac = Math.max(0.02, Math.min(0.92, activePhysB / Math.max(1e-6, bounds.halfBox)));
-    const rawAtActive = baseLogN0 + scaleOffset - slope * Math.pow(activeFrac, 0.85);
-    const anchorShift = activeSpecLogN !== null ? (activeSpecLogN - rawAtActive) * 0.65 : 0;
-
-    const nSample = 64;
-    const pts: RadialSightlinePoint[] = [];
-    for (let i = 0; i < nSample; i++) {
-      const frac = 0.03 + (i / (nSample - 1)) * 0.87 + (rng() - 0.5) * 0.014;
-      const clampedFrac = Math.max(0.02, Math.min(0.92, frac));
-      const bPhys = clampedFrac * bounds.halfBox;
-      const scatter = boxMuller(rng) * (ionKey === 'HI' ? 0.72 : opt.logTpeak < 4.7 ? 0.52 : 0.34);
-      const logN = Math.max(
-        10.4,
-        baseLogN0 + scaleOffset + anchorShift - slope * Math.pow(clampedFrac, 0.85) + scatter,
-      );
-      const az = Math.round(rng() * 360);
-      const inc = Math.round(12 + rng() * 156);
-      pts.push({
-        id: `sample_${String(i + 1).padStart(2, '0')}`,
-        index: i,
-        bPhys,
-        bKpc: bPhys * toKpc,
-        logN,
-        azimuthDeg: az,
-        inclinationDeg: inc,
-        orientation: 'multi-ray',
-        isActive: false,
-        isStarred: false,
-        isEstimated: false,
-        nComp: Math.max(1, Math.round(1 + (1 - clampedFrac) * 4)),
-      });
-    }
-
-    // Active ray marker
-    const activeLogN =
-      activeSpecLogN ??
-      Math.max(10.5, baseLogN0 + scaleOffset + anchorShift - slope * Math.pow(activeFrac, 0.85));
-    pts.push({
-      id: 'active-ray',
-      index: nSample,
-      bPhys: activePhysB,
-      bKpc: activePhysB * toKpc,
-      logN: activeLogN,
-      azimuthDeg: ray.azimuthDeg,
-      inclinationDeg: ray.inclinationDeg,
-      orientation: 'active',
-      isActive: true,
-      isStarred: true,
-      isEstimated: false,
-      nComp: 0,
-    });
-
-    this.radialPoints = pts;
-    this.radialIsEstimated = false;
-    if (this.analysisMode !== 'los') {
-      this.countPillEl.textContent = `${nSample} multi-ray samples`;
     }
     this.syncThresholdSliderBounds();
     this.rebuildIonIonPoints();
@@ -4987,34 +4565,6 @@ export class AnalysisView {
       });
   }
 
-  private getFallbackIonParams(ionKey: AnalysisIonKey, scale: ScaleId): { baseLogN0: number; scaleOffset: number; slope: number; sigma: number } {
-    const opt = ION_OPTION_MAP.get(ionKey)!;
-    const baseLogN0 =
-      ionKey === 'HI'
-        ? 18.8
-        : ionKey === 'MgII' || ionKey === 'SiII'
-          ? 14.9
-          : ionKey === 'SiIII'
-            ? 14.5
-            : ionKey === 'CIV'
-              ? 14.6
-              : ionKey === 'OVI'
-                ? 14.9
-                : ionKey === 'NeVIII'
-                  ? 14.2
-                  : ionKey === 'OVII'
-                    ? 16.0
-                    : ionKey === 'OVIII'
-                      ? 15.7
-                      : 15.1;
-    const scaleOffset =
-      scale === 'ISM' ? 0.65 : scale === 'ICM' ? (opt.logTpeak >= 6.0 ? 0.95 : -0.75) : scale === 'IGM' ? -0.85 : 0;
-    const slope =
-      ionKey === 'HI' ? 3.8 : opt.logTpeak < 4.7 ? 2.6 : opt.logTpeak < 5.7 ? 1.55 : 1.05;
-    const sigma = ionKey === 'HI' ? 0.72 : opt.logTpeak < 4.7 ? 0.52 : 0.34;
-    return { baseLogN0, scaleOffset, slope, sigma };
-  }
-
   private rebuildIonIonPoints(): void {
     const u = this.lastUpdate;
     if (!u) {
@@ -5022,148 +4572,24 @@ export class AnalysisView {
       return;
     }
 
-    const { activeObject: obj, ray } = u.state;
-    const bounds = getPhysicalRayBounds(obj);
-    const toKpc = unitToKpcFactor(bounds.unit);
     const ionX = this.selectedIonX;
     const ionY = this.selectedIon;
-    const activeSid = this.optimisticSid ?? u.activeHosted?.sid ?? null;
-
-    if (this.activeCatalog && this.activeCatalog.entries.length > 0) {
-      const out: IonIonPoint[] = [];
-      for (let i = 0; i < this.activeCatalog.entries.length; i++) {
-        const entry = this.activeCatalog.entries[i];
-        const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
-        const bPhys = toKpc > 0 ? bKpc / toKpc : bKpc;
-
-        const directY = entry.logN?.[ionY] ?? entry.logN_aod?.[ionY];
-        let logNY: number | null =
-          typeof directY === 'number' && Number.isFinite(directY) && directY > 0 ? directY : null;
-        let isEstimatedY = false;
-        if (logNY === null) {
-          logNY = estimateMissingIonLogN(entry, ionY, obj);
-          isEstimatedY = logNY !== null;
-        }
-
-        const directX = entry.logN?.[ionX] ?? entry.logN_aod?.[ionX];
-        let logNX: number | null =
-          typeof directX === 'number' && Number.isFinite(directX) && directX > 0 ? directX : null;
-        let isEstimatedX = false;
-        if (logNX === null) {
-          logNX = estimateMissingIonLogN(entry, ionX, obj);
-          isEstimatedX = logNX !== null;
-        }
-
-        if (logNX === null || logNY === null || !Number.isFinite(logNX) || !Number.isFinite(logNY)) continue;
-
-        const az = deriveSightlineAzimuthDeg(entry);
-        const inc =
-          typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
-            ? entry.inclination_deg
-            : orientationToIncDeg(entry.orientation);
-        const nComp = entry.ions?.[ionY]?.n_comp ?? entry.n_fit?.[ionY] ?? 0;
-
-        const pt: RadialSightlinePoint = {
-          id: entry.id,
-          index: i,
-          bPhys,
-          bKpc,
-          logN: logNY,
-          azimuthDeg: az,
-          inclinationDeg: inc,
-          orientation: entry.orientation || 'random',
-          isActive: activeSid !== null && entry.id === activeSid,
-          isStarred: Boolean(entry.star || entry.showcase),
-          isEstimated: isEstimatedY,
-          nComp: Number.isFinite(nComp) ? nComp : 0,
-        };
-
-        out.push({
-          pt,
-          logNX,
-          logNY,
-          logRatio: logNY - logNX,
-          isEstimatedX,
-          isEstimatedY,
-        });
-      }
-
-      // Append active custom ray when not matched to a hosted catalog sightline
-      if (!out.some((item) => item.pt.isActive)) {
-        const activeLogNY = this.getActiveSpectrumLogN(ionY);
-        const activeLogNX = this.getActiveSpectrumLogN(ionX);
-        if (activeLogNY !== null && activeLogNX !== null) {
-          const bPhys = Math.max(0, Math.min(bounds.maxImpact, ray.impactB * bounds.halfBox));
-          const pt: RadialSightlinePoint = {
-            id: 'custom-ray',
-            index: -1,
-            bPhys,
-            bKpc: bPhys * toKpc,
-            logN: activeLogNY,
-            azimuthDeg: ray.azimuthDeg,
-            inclinationDeg: ray.inclinationDeg,
-            orientation: 'custom',
-            isActive: true,
-            isStarred: false,
-            isEstimated: false,
-            nComp: 0,
-          };
-          out.push({
-            pt,
-            logNX: activeLogNX,
-            logNY: activeLogNY,
-            logRatio: activeLogNY - activeLogNX,
-            isEstimatedX: false,
-            isEstimatedY: false,
-          });
-        }
-      }
-
-      this.ionIonPoints = out;
-      return;
-    }
-
-    // Fallback multi-ray pairing: compute sightline-consistent logNX paired to each point in radialPoints
-    const px = this.getFallbackIonParams(ionX, obj.scale);
-    const py = this.getFallbackIonParams(ionY, obj.scale);
-    const activePhysB = Math.max(0, Math.min(bounds.maxImpact, ray.impactB * bounds.halfBox));
-    const activeFrac = Math.max(0.02, Math.min(0.92, activePhysB / Math.max(1e-6, bounds.halfBox)));
-    const activeSpecX = this.getActiveSpectrumLogN(ionX);
-    const rawXAtActive = px.baseLogN0 + px.scaleOffset - px.slope * Math.pow(activeFrac, 0.85);
-    const anchorShiftX = activeSpecX !== null ? (activeSpecX - rawXAtActive) * 0.65 : 0;
-
-    const out: IonIonPoint[] = [];
-    for (const pt of this.radialPoints) {
-      let logNX: number;
-      if (ionX === ionY) {
-        logNX = pt.logN;
-      } else if (pt.isActive && activeSpecX !== null) {
-        logNX = activeSpecX;
-      } else {
-        const clampedFrac = Math.max(0.02, Math.min(0.92, pt.bPhys / Math.max(1e-6, bounds.halfBox)));
-        const trendY = py.baseLogN0 + py.scaleOffset - py.slope * Math.pow(clampedFrac, 0.85);
-        const trendX = px.baseLogN0 + px.scaleOffset + anchorShiftX - px.slope * Math.pow(clampedFrac, 0.85);
-        // Mild physical correlation between co-spatial column-density fluctuations along the same ray
-        const residY = (pt.logN - trendY) / Math.max(0.15, py.sigma);
-        const rng = mulberry32(hashSeed(`${obj.id}|${pt.id}|${ionX}|ion-pair-v1`));
-        const indep = boxMuller(rng);
-        const optX = ION_OPTION_MAP.get(ionX)!;
-        const optY = ION_OPTION_MAP.get(ionY)!;
-        const rho = Math.max(0.18, 0.78 - Math.abs(optX.logTpeak - optY.logTpeak) * 0.25);
-        const zX = rho * Math.max(-2.5, Math.min(2.5, residY)) + Math.sqrt(1 - rho * rho) * indep;
-        logNX = Math.max(10.4, trendX + zX * px.sigma);
-      }
-
-      out.push({
-        pt,
-        logNX,
-        logNY: pt.logN,
-        logRatio: pt.logN - logNX,
-        isEstimatedX: false,
-        isEstimatedY: pt.isEstimated,
-      });
-    }
-    this.ionIonPoints = out;
+    this.ionIonPoints = buildIonIonPointsSeries({
+      activeObject: u.state.activeObject,
+      ray: u.state.ray,
+      ionX,
+      ionY,
+      ionOptX: ION_OPTION_MAP.get(ionX)!,
+      ionOptY: ION_OPTION_MAP.get(ionY)!,
+      activeSid: this.optimisticSid ?? u.activeHosted?.sid ?? null,
+      activeCatalog: this.activeCatalog,
+      radialPoints: this.radialPoints,
+      activeSpectrumLogNX: this.getActiveSpectrumLogN(ionX),
+      activeSpectrumLogNY: this.getActiveSpectrumLogN(ionY),
+      estimateMissingIon: estimateMissingIonLogN,
+      deriveAzimuthDeg: deriveSightlineAzimuthDeg,
+      orientationToIncDeg,
+    });
   }
 
   private computeCoveringFractionBins(
@@ -5303,146 +4729,14 @@ export class AnalysisView {
       return;
     }
 
-    const { activeObject: obj, ray } = u.state;
-    const bounds = getPhysicalRayBounds(obj);
-    const toKpc = unitToKpcFactor(bounds.unit);
-    const bKpc =
-      u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
-        ? u.activeHosted.bKpc
-        : ray.impactB * bounds.halfBox * toKpc;
-    const r200Kpc =
-      (this.activeCatalog?.galaxy?.R200c_kpc && this.activeCatalog.galaxy.R200c_kpc > 0
-        ? this.activeCatalog.galaxy.R200c_kpc
-        : null) ??
-      (obj.r200c && obj.r200c > 0 ? obj.r200c : bounds.halfBox * toKpc);
-    const bNorm = Math.max(0.02, Math.min(2.0, bKpc / Math.max(1e-4, r200Kpc)));
-
-    const rng = mulberry32(
-      hashSeed(`${obj.id}|${u.activeHosted?.sid ?? 'custom'}|${bNorm.toFixed(3)}|${Math.round(ray.azimuthDeg)}`),
-    );
-
-    const parcels: PhaseParcelPoint[] = [];
-
-    // Scale-characteristic ambient thermal pressure log10(P / k_B [K cm^-3])
-    const baseLogP =
-      obj.scale === 'ISM'
-        ? 3.85 - 0.65 * bNorm
-        : obj.scale === 'ICM'
-          ? 4.45 - 1.35 * Math.min(1.4, bNorm)
-          : obj.scale === 'IGM'
-            ? 0.45 - 0.45 * Math.min(1.4, bNorm)
-            : 2.35 - 1.25 * Math.min(1.4, bNorm);
-
-    const baseLogTvir =
-      obj.scale === 'ISM'
-        ? 5.6
-        : obj.scale === 'ICM'
-          ? 7.55
-          : obj.scale === 'IGM'
-            ? 5.75
-            : obj.m200c && obj.m200c > 0
-              ? Math.max(5.5, Math.min(7.3, 6.05 + 0.66 * (Math.log10(obj.m200c) - 12.0)))
-              : 6.15;
-
-    // 1) Multiphase parcels anchored directly to the active sightline's Voigt components
-    for (const spec of u.spectra) {
-      if (!(spec.logNTotal > 10.6) && spec.components.length === 0) continue;
-      const meta = ION_META_BY_ID.get(spec.ionId);
-      const logTpeak = meta?.logTpeak ?? 5.0;
-      const ionShort = spec.label.split(' ')[0];
-      const comps =
-        spec.components.length > 0
-          ? spec.components.slice(0, 6)
-          : [{ vCenter: 0, logN: spec.logNTotal, bDoppler: 25 }];
-
-      for (const comp of comps) {
-        if (!(comp.logN > 10.5)) continue;
-        // Infer parcel temperature from ion ionization peak nudged by Doppler width
-        const bFactor = Math.max(-0.25, Math.min(0.32, Math.log10(Math.max(8, comp.bDoppler) / 26) * 0.45));
-        const compLogT = Math.max(3.6, Math.min(8.2, logTpeak + bFactor + boxMuller(rng) * 0.1));
-        // Isobaric density with column-density boost for dense cool clouds
-        const colBoost = Math.max(-0.35, Math.min(0.85, (comp.logN - 14.0) * 0.16));
-        const compLogNh = Math.max(
-          -6.8,
-          Math.min(2.2, baseLogP - compLogT + colBoost + boxMuller(rng) * 0.18),
-        );
-        const compLogZ = Math.max(
-          -2.5,
-          Math.min(0.35, -0.35 - 0.55 * Math.min(1.5, bNorm) + (compLogNh + 3.5) * 0.18 + boxMuller(rng) * 0.22),
-        );
-
-        // Anchor marker for the Voigt component itself
-        parcels.push({
-          logNh: compLogNh,
-          logT: compLogT,
-          logZ: compLogZ,
-          dlKpc: Math.max(0.2, Math.min(18, Math.pow(10, (comp.logN - 13.5) * 0.25))),
-          vLosKms: comp.vCenter,
-          weight: Math.min(1, Math.max(0.35, (comp.logN - 11.0) / 7.5)),
-          ionTag: `${ionShort} (logN ${comp.logN.toFixed(1)})`,
-          isComponent: true,
-        });
-
-        // Surrounding sightline gas cells contributing to this absorber cloud
-        const cloudCells = Math.min(10, Math.max(3, Math.round((comp.logN - 11.2) * 1.1)));
-        for (let k = 0; k < cloudCells; k++) {
-          const dT = boxMuller(rng) * 0.18;
-          const dNh = -dT * 0.65 + boxMuller(rng) * 0.26;
-          parcels.push({
-            logNh: Math.max(-7.0, Math.min(2.5, compLogNh + dNh)),
-            logT: Math.max(3.4, Math.min(8.3, compLogT + dT)),
-            logZ: Math.max(-2.6, Math.min(0.4, compLogZ + boxMuller(rng) * 0.2)),
-            dlKpc: 0.4 + rng() * 2.8,
-            vLosKms: comp.vCenter + boxMuller(rng) * Math.max(8, comp.bDoppler * 0.6),
-            weight: 0.25 + rng() * 0.4,
-            ionTag: ionShort,
-          });
-        }
-      }
-    }
-
-    // 2) Diffuse volume-filling halo / ICM / IGM / disk background gas along the sightline chord
-    const nAmbient = 90;
-    for (let i = 0; i < nAmbient; i++) {
-      const sFrac = rng() * 2 - 1; // [-1, 1] along sightline
-      const r3d = Math.hypot(bNorm, sFrac * 1.15);
-      const localLogP = baseLogP - 0.85 * Math.log10(Math.max(0.15, r3d / Math.max(0.12, bNorm)));
-
-      let logT: number;
-      let logNh: number;
-      if (obj.scale === 'ISM' && r3d < 0.65 && rng() < 0.45) {
-        // Dense cold/warm ISM + eEOS polytrope
-        logNh = -0.6 + rng() * 3.2;
-        logT = logNh > -0.2 ? 3.8 + 0.34 * (logNh + 0.2) + boxMuller(rng) * 0.16 : 3.7 + boxMuller(rng) * 0.35;
-      } else if (obj.scale === 'CGM' && bNorm < 0.18 && rng() < 0.22) {
-        // Inner star-forming eEOS disk intersection at small impact parameter
-        logNh = -0.85 + rng() * 1.75;
-        logT = 4.0 + 0.36 * (logNh + 0.85) + boxMuller(rng) * 0.14;
-      } else if (rng() < 0.32 && obj.scale !== 'ICM') {
-        // Photoionized cool-warm locus (~10^4 - 10^4.6 K)
-        logT = 4.15 + boxMuller(rng) * 0.24;
-        logNh = localLogP - logT + boxMuller(rng) * 0.42;
-      } else {
-        // Volume-filling virial / WHIM / ICM hot phase
-        logT = baseLogTvir - 0.32 * Math.log10(Math.max(0.25, r3d)) + boxMuller(rng) * 0.34;
-        logNh = localLogP - logT + boxMuller(rng) * 0.36;
-      }
-
-      const logZ = Math.max(
-        -2.6,
-        Math.min(0.35, -0.65 - 0.65 * Math.min(1.6, r3d) + (logNh + 4.0) * 0.14 + boxMuller(rng) * 0.28),
-      );
-      parcels.push({
-        logNh: Math.max(-7.2, Math.min(3.8, logNh)),
-        logT: Math.max(2.2, Math.min(8.5, logT)),
-        logZ,
-        dlKpc: 1.0 + rng() * 9.0,
-        vLosKms: sFrac * (obj.scale === 'ICM' ? 520 : obj.scale === 'ISM' ? 35 : 165) + boxMuller(rng) * 30,
-        weight: 0.22 + rng() * 0.35,
-      });
-    }
-
-    this.phaseParcels = parcels;
+    this.phaseParcels = buildSynthesizedPhaseParcels({
+      activeObject: u.state.activeObject,
+      ray: u.state.ray,
+      activeHosted: u.activeHosted,
+      spectra: u.spectra,
+      catalogR200Kpc: this.activeCatalog?.galaxy?.R200c_kpc,
+      ionMetaById: ION_META_BY_ID,
+    });
   }
 
   private buildRefRadialPoints(
@@ -5450,68 +4744,13 @@ export class AnalysisView {
     ionKey: AnalysisIonKey,
     targetUnit: CosmicObject['unit'],
   ): RadialSightlinePoint[] {
-    const toKpc = unitToKpcFactor(targetUnit);
-    if (ref.catalog.length > 0) {
-      const refObj: CosmicObject = ref.object ?? {
-        id: ref.id,
-        name: ref.label,
-        scale: ref.scale,
-        suite: ref.suite,
-        redshift: 0,
-        massLabel: '',
-        boxSize: 320,
-        unit: ref.unit ?? targetUnit,
-        cells: 0,
-      };
-      const pts: RadialSightlinePoint[] = [];
-      for (let i = 0; i < ref.catalog.length; i++) {
-        const entry = ref.catalog[i];
-        const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
-        const bPhys = toKpc > 0 ? bKpc / toKpc : bKpc;
-        const directLogN = entry.logN?.[ionKey] ?? entry.logN_aod?.[ionKey];
-        let logN: number | null =
-          typeof directLogN === 'number' && Number.isFinite(directLogN) && directLogN > 0
-            ? directLogN
-            : null;
-        let isEstimated = false;
-        if (logN === null) {
-          logN = estimateMissingIonLogN(entry, ionKey, refObj);
-          isEstimated = logN !== null;
-        }
-        if (logN === null || !Number.isFinite(logN)) continue;
-
-        pts.push({
-          id: entry.id,
-          index: i,
-          bPhys,
-          bKpc,
-          logN,
-          azimuthDeg: Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0,
-          inclinationDeg:
-            typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
-              ? entry.inclination_deg
-              : orientationToIncDeg(entry.orientation),
-          orientation: entry.orientation || 'random',
-          isActive: false,
-          isStarred: Boolean(entry.star || entry.showcase),
-          isEstimated,
-          nComp: entry.ions?.[ionKey]?.n_comp ?? entry.n_fit?.[ionKey] ?? 0,
-        });
-      }
-      return pts;
-    }
-
-    if (ref.fallbackRadial && ref.fallbackRadial.ion === ionKey && ref.fallbackRadial.points.length > 0) {
-      return ref.fallbackRadial.points
-        .filter((p) => p.id !== 'custom-ray' && p.id !== 'active-ray')
-        .map((p) => ({
-          ...p,
-          bPhys: toKpc > 0 ? p.bKpc / toKpc : p.bKpc,
-          isActive: false,
-        }));
-    }
-
-    return [];
+    return buildRefRadialPointsSeries(
+      ref,
+      ionKey,
+      targetUnit,
+      estimateMissingIonLogN,
+      orientationToIncDeg,
+    );
   }
 
   private computeRunningIqrProfile(
@@ -5572,10 +4811,7 @@ export class AnalysisView {
   }
 
   private getPhaseBounds(scale: ScaleId): { xMin: number; xMax: number; yMin: number; yMax: number } {
-    if (scale === 'ISM') return { xMin: -3.2, xMax: 4.2, yMin: 2.0, yMax: 7.4 };
-    if (scale === 'ICM') return { xMin: -6.4, xMax: 0.6, yMin: 3.8, yMax: 8.6 };
-    if (scale === 'IGM') return { xMin: -7.2, xMax: -0.6, yMin: 3.2, yMax: 7.8 };
-    return { xMin: -6.4, xMax: 1.2, yMin: 3.4, yMax: 7.8 };
+    return getPhaseBoundsForScale(scale);
   }
 
   private draw(target: 'both' | 'radial' | 'phase' = 'both'): void {
@@ -5863,21 +5099,10 @@ export class AnalysisView {
 
     // Card frame
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawPlotCardFrame(ctx, card, pal.cardBg, pal.borderHairline, 8);
     }
 
-    const plot: PlotRect = {
-      x: card.x + 60,
-      y: card.y + 30,
-      w: Math.max(60, card.w - 74),
-      h: Math.max(40, card.h - 68),
-    };
+    const plot = computePlotRect(card, { left: 60, top: 30, right: 14, bottom: 38 });
 
     // Compute optional pinned reference radial median + IQR profile
     const ref = this.pinnedRef;
@@ -5885,53 +5110,17 @@ export class AnalysisView {
     const refProfile = refPts.length >= 4 ? this.computeRunningIqrProfile(refPts) : [];
     const hasRefOverlay = ref !== null && refProfile.length >= 2;
 
-    // Determine data ranges
-    let dataBMax = bounds.maxImpact;
-    let dataYMin = Infinity;
-    let dataYMax = -Infinity;
-    for (const p of this.radialPoints) {
-      if (p.bPhys > dataBMax) dataBMax = p.bPhys;
-      if (p.logN < dataYMin) dataYMin = p.logN;
-      if (p.logN > dataYMax) dataYMax = p.logN;
-    }
-    if (hasRefOverlay && ref) {
-      let refBMax = 0;
-      for (const rp of refProfile) {
-        if (rp.b > refBMax) refBMax = rp.b;
-        if (rp.p25 < dataYMin) dataYMin = rp.p25;
-        if (rp.p75 > dataYMax) dataYMax = rp.p75;
-      }
-      if ((ref.scale === obj.scale || refBMax <= bounds.maxImpact * 4) && refBMax > dataBMax) {
-        dataBMax = refBMax;
-      }
-    }
-    const bMin = 0;
-    const bMax = Math.max(1e-3, dataBMax * 1.05);
-
     const obsPts = this.getActiveObsPoints('radial');
-    if (obsPts.length > 0 && this.activeObsSurvey) {
-      for (const op of obsPts) {
-        if (Number.isFinite(op.y)) {
-          if (op.y - op.y_err_lo < dataYMin) dataYMin = op.y - op.y_err_lo;
-          if (op.y + op.y_err_hi > dataYMax) dataYMax = op.y + op.y_err_hi;
-        }
-      }
-    }
+    const { bMin, bMax, yMin, yMax } = computeRadialPlotRanges(
+      this.radialPoints,
+      bounds.maxImpact,
+      refProfile,
+      hasRefOverlay && ref ? ref.scale : null,
+      obj.scale,
+      this.activeObsSurvey ? obsPts : [],
+    );
 
-    if (!Number.isFinite(dataYMin) || !Number.isFinite(dataYMax)) {
-      dataYMin = 12.0;
-      dataYMax = 16.0;
-    }
-    let yMin = Math.floor((dataYMin - 0.45) * 2) / 2;
-    let yMax = Math.ceil((dataYMax + 0.55) * 2) / 2;
-    if (yMax - yMin < 2.8) {
-      const mid = (yMin + yMax) * 0.5;
-      yMin = Math.floor((mid - 1.5) * 2) / 2;
-      yMax = Math.ceil((mid + 1.5) * 2) / 2;
-    }
-
-    const mapX = (b: number) => plot.x + ((b - bMin) / Math.max(1e-9, bMax - bMin)) * plot.w;
-    const mapY = (logN: number) => plot.y + (1 - (logN - yMin) / Math.max(1e-9, yMax - yMin)) * plot.h;
+    const { mapX, mapY } = createPlotMappers(plot, bMin, bMax, yMin, yMax);
 
     // Header title + non-overlapping compact top-right legend
     const fullTitleStr = `Radial Column Density — log₁₀ N(${this.selectedIon}) vs. b`;
@@ -5944,31 +5133,28 @@ export class AnalysisView {
       const refName14 = formatShortCompareLabel(ref.label, undefined, 13);
       const actName8 = formatShortCompareLabel(obj.name, undefined, 8);
       const refName8 = formatShortCompareLabel(ref.label, undefined, 8);
-      const legendVariants: Array<{ act: string; refLbl: string }> = [
+      const legendVariants = [
         { act: `━ Active: ${actName14}`, refLbl: `┅ Ref: ${refName14}` },
         { act: `━ Active: ${actName8}`, refLbl: `┅ Ref: ${refName8}` },
         { act: '━ Active', refLbl: '┅ Ref' },
       ];
       const titleVariants = [fullTitleStr, midTitleStr, shortTitleStr];
-
-      let chosenTitle = shortTitleStr;
-      let chosenLegend: { act: string; refLbl: string } | null = null;
       const legendGap = 12;
-
-      outer: for (const tCandidate of titleVariants) {
-        ctx.font = `600 13.5px ${UI_SANS}`;
-        const tw = ctx.measureText(tCandidate).width;
-        const availW = rightEdge - (plot.x + tw + 12);
-        ctx.font = `500 11.5px ${UI_MONO}`;
-        for (const lv of legendVariants) {
-          const totalW = ctx.measureText(lv.act).width + legendGap + ctx.measureText(lv.refLbl).width;
-          if (totalW <= availW) {
-            chosenTitle = tCandidate;
-            chosenLegend = lv;
-            break outer;
-          }
-        }
-      }
+      const { title: chosenTitle, legend: chosenLegend } = selectTitleAndCompareLegend(
+        titleVariants,
+        legendVariants,
+        plot.x,
+        rightEdge,
+        legendGap,
+        (t) => {
+          ctx.font = `600 13.5px ${UI_SANS}`;
+          return ctx.measureText(t).width;
+        },
+        (l) => {
+          ctx.font = `500 11.5px ${UI_MONO}`;
+          return ctx.measureText(l).width;
+        },
+      );
 
       ctx.font = `600 13.5px ${UI_SANS}`;
       ctx.fillStyle = pal.textPrimary;
@@ -5977,14 +5163,17 @@ export class AnalysisView {
       ctx.fillText(chosenTitle, plot.x, card.y + 19);
 
       if (chosenLegend) {
-        ctx.font = `500 11.5px ${UI_MONO}`;
-        ctx.textAlign = 'right';
-        ctx.fillStyle = pal.compareText;
-        ctx.fillText(chosenLegend.refLbl, rightEdge, card.y + 18.5);
-        const wRef = ctx.measureText(chosenLegend.refLbl).width;
-        ctx.fillStyle = pal.activeCompareText;
-        ctx.fillText(chosenLegend.act, rightEdge - wRef - legendGap, card.y + 18.5);
-        ctx.textAlign = 'left';
+        drawRightAlignedLegendItems(
+          ctx,
+          [
+            { text: chosenLegend.refLbl, color: pal.compareText },
+            { text: chosenLegend.act, color: pal.activeCompareText },
+          ],
+          rightEdge,
+          card.y + 18.5,
+          legendGap,
+          `500 11.5px ${UI_MONO}`,
+        );
       }
     } else {
       ctx.font = `600 13.5px ${UI_SANS}`;
@@ -6005,14 +5194,18 @@ export class AnalysisView {
         ctx.font = `600 13.5px ${UI_SANS}`;
         return ctx.measureText(useTitle).width;
       })();
-      if (plot.x + usedTitleW + 16 + wActive + 12 + wMed <= rightEdge) {
-        ctx.font = `500 11.5px ${UI_MONO}`;
-        ctx.textAlign = 'right';
-        ctx.fillStyle = pal.accentText;
-        ctx.fillText(actLbl, rightEdge, card.y + 18.5);
-        ctx.fillStyle = pal.medianStroke;
-        ctx.fillText(medLbl, rightEdge - wActive - 12, card.y + 18.5);
-        ctx.textAlign = 'left';
+      if (fitsHeaderRightLegend(plot.x, usedTitleW, wActive + 12 + wMed, rightEdge, 16)) {
+        drawRightAlignedLegendItems(
+          ctx,
+          [
+            { text: actLbl, color: pal.accentText },
+            { text: medLbl, color: pal.medianStroke },
+          ],
+          rightEdge,
+          card.y + 18.5,
+          12,
+          `500 11.5px ${UI_MONO}`,
+        );
       }
     }
 
@@ -6020,28 +5213,7 @@ export class AnalysisView {
     const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 70))));
     const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of yTicks) {
-      const gy = Math.round(mapY(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    // Plot frame hairline
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, xTicks, yTicks, mapX, mapY, pal.gridLine, pal.borderHairline);
 
     // Clipped plot content
     ctx.save();
@@ -6523,13 +5695,7 @@ export class AnalysisView {
 
     // Card frame
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawPlotCardFrame(ctx, card, pal.cardBg, pal.borderHairline, 8);
     }
 
     const activeLocus = this.activeCloudySlice;
@@ -6540,15 +5706,8 @@ export class AnalysisView {
       (this.phaseColorMode === 'metallicity' || this.phaseColorMode === 'fion') && card.w >= 320;
     const cbWidth = showColorbar ? (this.phaseColorMode === 'fion' ? 60 : 52) : 0;
 
-    const plot: PlotRect = {
-      x: card.x + 60,
-      y: card.y + 30,
-      w: Math.max(60, card.w - 74 - cbWidth),
-      h: Math.max(40, card.h - 68),
-    };
-
-    const mapX = (logNh: number) => plot.x + ((logNh - xMin) / (xMax - xMin)) * plot.w;
-    const mapY = (logT: number) => plot.y + (1 - (logT - yMin) / (yMax - yMin)) * plot.h;
+    const plot = computePlotRect(card, { left: 60, top: 30, right: 14 + cbWidth, bottom: 38 });
+    const { mapX, mapY } = createPlotMappers(plot, xMin, xMax, yMin, yMax);
 
     // Header title + phase/source legend
     ctx.font = `600 13.5px ${UI_SANS}`;
@@ -6569,15 +5728,19 @@ export class AnalysisView {
       const wHot = ctx.measureText(hotLbl).width;
       const wWarm = ctx.measureText(warmLbl).width;
       const wCold = ctx.measureText(coldLbl).width;
-      if (plot.x + phaseTitleW + 16 + wHot + wWarm + wCold + 24 <= phaseRightEdge) {
-        ctx.textAlign = 'right';
-        ctx.fillStyle = pal.phaseHot;
-        ctx.fillText(hotLbl, phaseRightEdge, card.y + 18.5);
-        ctx.fillStyle = pal.phaseWarm;
-        ctx.fillText(warmLbl, phaseRightEdge - wHot - 12, card.y + 18.5);
-        ctx.fillStyle = pal.phaseCold;
-        ctx.fillText(coldLbl, phaseRightEdge - wHot - wWarm - 24, card.y + 18.5);
-        ctx.textAlign = 'left';
+      if (fitsHeaderRightLegend(plot.x, phaseTitleW, wHot + wWarm + wCold + 24, phaseRightEdge, 16)) {
+        drawRightAlignedLegendItems(
+          ctx,
+          [
+            { text: hotLbl, color: pal.phaseHot },
+            { text: warmLbl, color: pal.phaseWarm },
+            { text: coldLbl, color: pal.phaseCold },
+          ],
+          phaseRightEdge,
+          card.y + 18.5,
+          12,
+          `500 11.5px ${UI_MONO}`,
+        );
       }
     } else if (this.phaseColorMode === 'metallicity') {
       ctx.font = `500 11.5px ${UI_MONO}`;
@@ -7074,21 +6237,10 @@ export class AnalysisView {
     const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
 
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawPlotCardFrame(ctx, card, pal.cardBg, pal.borderHairline, 8);
     }
 
-    const plot: PlotRect = {
-      x: card.x + 60,
-      y: card.y + 32,
-      w: Math.max(60, card.w - 74),
-      h: Math.max(40, card.h - 70),
-    };
+    const plot = computePlotRect(card, { left: 60, top: 32, right: 14, bottom: 38 });
 
     // Compute optional pinned reference covering fraction with the exact same N_th slider and ionY
     const ref = this.pinnedRef;
@@ -7096,29 +6248,22 @@ export class AnalysisView {
     const refFcData = refPts.length > 0 ? this.computeCoveringFractionBins(refPts, this.fcThreshold) : null;
     const hasRefOverlay = ref !== null && refFcData !== null && refFcData.bins.length >= 1;
 
-    let dataBMax = bounds.maxImpact;
-    for (const p of this.radialPoints) {
-      if (p.bPhys > dataBMax) dataBMax = p.bPhys;
-    }
-    if (hasRefOverlay && ref && refFcData) {
-      let refBMax = 0;
-      for (const b of refFcData.bins) {
-        if (b.bHi > refBMax) refBMax = b.bHi;
-      }
-      if ((ref.scale === obj.scale || refBMax <= bounds.maxImpact * 4) && refBMax > dataBMax) {
-        dataBMax = refBMax;
-      }
-    }
     const bMin = 0;
-    const bMax = Math.max(1e-3, dataBMax * 1.05);
+    const bMax = computeCoveringFractionBMax(
+      this.radialPoints,
+      bounds.maxImpact,
+      refFcData?.bins ?? null,
+      hasRefOverlay && ref ? ref.scale : null,
+      obj.scale,
+    );
 
     const { bins, overallK, overallN, overallFc, overallLo, overallHi } =
       this.computeCoveringFractionBins(this.radialPoints, this.fcThreshold);
 
     // Slight vertical margin inside plot so markers at f_c = 0.0 and 1.0 are never clipped in half
     const yPad = Math.max(6, Math.min(10, plot.h * 0.055));
-    const mapX = (b: number) => plot.x + ((b - bMin) / Math.max(1e-9, bMax - bMin)) * plot.w;
-    const mapY = (fc: number) => plot.y + yPad + (1 - Math.max(0, Math.min(1, fc))) * (plot.h - yPad * 2);
+    const { mapX, mapY: rawMapY } = createPlotMappers(plot, bMin, bMax, 0, 1, yPad);
+    const mapY = (fc: number) => rawMapY(Math.max(0, Math.min(1, fc)));
 
     // Header title + top-right legend / overall f_c pill (zero overlap guaranteed)
     const titleStr = `Radial Covering Fraction — f_c(${ionOpt.key} > 10^${this.fcThreshold.toFixed(1)} cm⁻²)`;
@@ -7128,7 +6273,7 @@ export class AnalysisView {
     if (hasRefOverlay && ref && refFcData) {
       const rightEdge = card.x + card.w - 10;
       const refShort = formatShortCompareLabel(ref.label, undefined, 10);
-      const legendPairs: Array<{ act: string; refLbl: string }> = [
+      const legendPairs = [
         { act: `━ Active ${overallFc.toFixed(2)}`, refLbl: `┅ Ref ${refShort} ${refFcData.overallFc.toFixed(2)}` },
         { act: `━ Active ${overallFc.toFixed(2)}`, refLbl: `┅ Ref ${refFcData.overallFc.toFixed(2)}` },
         { act: '━ Active', refLbl: '┅ Ref' },
@@ -7136,22 +6281,22 @@ export class AnalysisView {
       const titleCandidates = [titleStr, compactTitleStr, miniTitleStr];
       const sepGap = 12;
 
-      let chosenTitle = miniTitleStr;
-      let chosenPair: { act: string; refLbl: string } | null = null;
-      outerFc: for (const tc of titleCandidates) {
-        ctx.font = `600 13.5px ${UI_SANS}`;
-        const tw = measureMathText(ctx, tc).width;
-        const availW = rightEdge - (plot.x + tw + 12);
-        ctx.font = `500 11.5px ${UI_MONO}`;
-        for (const lp of legendPairs) {
-          const pillW = ctx.measureText(lp.act).width + sepGap + ctx.measureText(lp.refLbl).width + 16;
-          if (pillW <= availW) {
-            chosenTitle = tc;
-            chosenPair = lp;
-            break outerFc;
-          }
-        }
-      }
+      const { title: chosenTitle, legend: chosenPair } = selectTitleAndCompareLegend(
+        titleCandidates,
+        legendPairs,
+        plot.x,
+        rightEdge,
+        sepGap,
+        (tc) => {
+          ctx.font = `600 13.5px ${UI_SANS}`;
+          return measureMathText(ctx, tc).width;
+        },
+        (txt) => {
+          ctx.font = `500 11.5px ${UI_MONO}`;
+          return ctx.measureText(txt).width;
+        },
+        16,
+      );
 
       ctx.font = `600 13.5px ${UI_SANS}`;
       drawMathText(ctx, chosenTitle, plot.x, card.y + 20, {
@@ -8451,24 +7596,7 @@ export class AnalysisView {
   }
 
   private getLosPathBounds(): { sMin: number; sMax: number } {
-    if (this.losSamples.length >= 2) {
-      let lo = Infinity;
-      let hi = -Infinity;
-      for (const s of this.losSamples) {
-        if (s.s_kpc < lo) lo = s.s_kpc;
-        if (s.s_kpc > hi) hi = s.s_kpc;
-      }
-      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo + 1e-6) {
-        return { sMin: lo, sMax: hi };
-      }
-    }
-    const obj = this.lastUpdate?.state.activeObject;
-    if (obj) {
-      const bounds = getPhysicalRayBounds(obj);
-      const halfKpc = Math.max(0.05, bounds.halfBox * bounds.toKpc * 1.05);
-      return { sMin: -halfKpc, sMax: halfKpc };
-    }
-    return { sMin: -200, sMax: 200 };
+    return computeLosPathBounds(this.losSamples, this.lastUpdate?.state.activeObject);
   }
 
   private drawLosPhysicalState(
@@ -10071,19 +9199,7 @@ export class AnalysisView {
 
   private findNearestAzPolar(x: number, y: number, maxRadius = 16): number | null {
     if (!this.azPolarCache) return null;
-    let bestIdx: number | null = null;
-    let bestD2 = maxRadius * maxRadius;
-    for (let i = 0; i < this.azPolarCache.screenPts.length; i++) {
-      const p = this.azPolarCache.screenPts[i];
-      const dx = p.sx - x;
-      const dy = p.sy - y;
-      const d2 = dx * dx + dy * dy;
-      if (d2 <= bestD2) {
-        bestD2 = d2;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
+    return findNearestScreenPoint(this.azPolarCache.screenPts, x, y, maxRadius);
   }
 
   private handleAzPolarPointerMove(e: PointerEvent): void {
@@ -10157,23 +9273,7 @@ export class AnalysisView {
   private findNearestAzBin(x: number, y: number): number | null {
     const cache = this.azProfileCache;
     if (!cache) return null;
-    const inTop =
-      x >= cache.topRect.x &&
-      x <= cache.topRect.x + cache.topRect.w &&
-      y >= cache.topRect.y &&
-      y <= cache.topRect.y + cache.topRect.h;
-    const inBot =
-      x >= cache.botRect.x &&
-      x <= cache.botRect.x + cache.botRect.w &&
-      y >= cache.botRect.y &&
-      y <= cache.botRect.y + cache.botRect.h;
-    if (!inTop && !inBot) return null;
-
-    for (let i = 0; i < cache.bins.length; i++) {
-      const b = cache.bins[i];
-      if (x >= b.sxLo && x <= b.sxHi + 0.5) return i;
-    }
-    return null;
+    return findNearestAzBinIndex(cache.bins, cache.topRect, cache.botRect, x, y);
   }
 
   private handleAzProfilePointerMove(e: PointerEvent): void {
@@ -10240,130 +9340,32 @@ export class AnalysisView {
   private findNearestRadial(x: number, y: number, maxRadius = 14): number | null {
     const rc = this.radialCache;
     if (!rc) return null;
-    if (
-      x < rc.rect.x - 10 ||
-      x > rc.rect.x + rc.rect.w + 10 ||
-      y < rc.rect.y - 10 ||
-      y > rc.rect.y + rc.rect.h + 10
-    ) {
-      return null;
-    }
-    let bestIdx: number | null = null;
-    let bestD2 = maxRadius * maxRadius;
-    for (let i = 0; i < rc.screenPts.length; i++) {
-      const sp = rc.screenPts[i];
-      const dx = sp.sx - x;
-      const dy = sp.sy - y;
-      const d2 = dx * dx + dy * dy;
-      if (d2 <= bestD2) {
-        bestD2 = d2;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
+    return findNearestScreenPoint(rc.screenPts, x, y, maxRadius, rc.rect, 10);
   }
 
   private findNearestPhase(x: number, y: number, maxRadius = 12): number | null {
     const pc = this.phaseCache;
     if (!pc) return null;
-    if (
-      x < pc.rect.x - 6 ||
-      x > pc.rect.x + pc.rect.w + 6 ||
-      y < pc.rect.y - 6 ||
-      y > pc.rect.y + pc.rect.h + 6
-    ) {
-      return null;
-    }
-    let bestIdx: number | null = null;
-    let bestD2 = maxRadius * maxRadius;
-    // Prefer Voigt component anchors when overlapping
-    for (let i = 0; i < pc.screenPts.length; i++) {
-      const sp = pc.screenPts[i];
-      const dx = sp.sx - x;
-      const dy = sp.sy - y;
-      const d2 = dx * dx + dy * dy;
-      const bias = sp.parcel.isComponent ? 0.65 : 1.0;
-      if (d2 * bias <= bestD2) {
-        bestD2 = d2 * bias;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
+    return findNearestPhasePoint(pc.screenPts, x, y, maxRadius, pc.rect);
   }
 
   private findNearestFcBin(x: number, y: number): number | null {
     const fc = this.fcCache;
     if (!fc) return null;
-    if (
-      x < fc.rect.x - 6 ||
-      x > fc.rect.x + fc.rect.w + 6 ||
-      y < fc.rect.y - 6 ||
-      y > fc.rect.y + fc.rect.h + 6
-    ) {
-      return null;
-    }
-    for (let i = 0; i < fc.bins.length; i++) {
-      const b = fc.bins[i];
-      if (x >= b.sxLo - 2 && x <= b.sxHi + 2) {
-        return i;
-      }
-    }
-    let bestIdx: number | null = null;
-    let bestDist = 24;
-    for (let i = 0; i < fc.bins.length; i++) {
-      const d = Math.abs(fc.bins[i].sxMid - x);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
+    return findNearestFcBinIndex(fc.bins, fc.rect, x, y);
   }
 
   private findNearestIonIon(x: number, y: number, maxRadius = 16): number | null {
     const ic = this.ionIonCache;
     if (!ic) return null;
-    if (
-      x < ic.rect.x - 10 ||
-      x > ic.rect.x + ic.rect.w + 10 ||
-      y < ic.rect.y - 10 ||
-      y > ic.rect.y + ic.rect.h + 10
-    ) {
-      return null;
-    }
-    let bestIdx: number | null = null;
-    let bestD2 = maxRadius * maxRadius;
-    for (let i = 0; i < ic.screenPts.length; i++) {
-      const sp = ic.screenPts[i];
-      const dx = sp.sx - x;
-      const dy = sp.sy - y;
-      const d2 = dx * dx + dy * dy;
-      if (d2 <= bestD2) {
-        bestD2 = d2;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
+    return findNearestScreenPoint(ic.screenPts, x, y, maxRadius, ic.rect, 10);
   }
 
   private findNearestLosIndex(canvasEl: HTMLCanvasElement, x: number, y: number): number | null {
     const isTop = canvasEl === this.radialCanvas;
     const cache = isTop ? this.losStateCache : this.losKinCache;
-    if (!cache || cache.screenPts.length === 0) return null;
-    const r = cache.rect;
-    if (x < r.x - 6 || x > r.x + r.w + 6 || y < r.y - 6 || y > r.y + r.h + 6) {
-      return null;
-    }
-    let bestIdx = 0;
-    let bestDx = Infinity;
-    for (let i = 0; i < cache.screenPts.length; i++) {
-      const dx = Math.abs(cache.screenPts[i].sx - x);
-      if (dx < bestDx) {
-        bestDx = dx;
-        bestIdx = i;
-      }
-    }
-    return bestIdx;
+    if (!cache) return null;
+    return findNearestLosSampleIndex(cache.screenPts, cache.rect, x, y);
   }
 
   private handleLosPointerMove(e: PointerEvent, canvasEl: HTMLCanvasElement): void {
@@ -10645,25 +9647,7 @@ export class AnalysisView {
     obj: CosmicObject,
     unit: CosmicObject['unit'],
   ): number {
-    const toKpc = unitToKpcFactor(unit);
-    const r200Kpc =
-      this.activeCatalog?.galaxy?.R200c_kpc ??
-      (obj.r200c && obj.r200c > 0 ? obj.r200c : null);
-    const xUnitLow = survey.x_unit.toLowerCase();
-    if (xUnitLow.includes('r_vir') || xUnitLow.includes('r200') || xUnitLow.includes('rvir')) {
-      if (r200Kpc && toKpc > 0) {
-        return (x * r200Kpc) / toKpc;
-      }
-      if (xAlt !== null && Number.isFinite(xAlt) && toKpc > 0) {
-        return xAlt / toKpc;
-      }
-      const bounds = getPhysicalRayBounds(obj);
-      return x * bounds.maxImpact;
-    }
-    if (xUnitLow === 'kpc' && toKpc > 0) {
-      return x / toKpc;
-    }
-    return x;
+    return mapObsXToPhysBHelper(x, xAlt, survey, obj, unit, this.activeCatalog?.galaxy?.R200c_kpc);
   }
 
   private refreshObsCrossmatch(): void {
@@ -10776,18 +9760,7 @@ export class AnalysisView {
     my: number,
     maxDistPx: number,
   ): ObsScreenHit | null {
-    let best: ObsScreenHit | null = null;
-    let bestD2 = maxDistPx * maxDistPx;
-    for (const h of hits) {
-      const dx = h.sx - mx;
-      const dy = h.sy - my;
-      const d2 = dx * dx + dy * dy;
-      if (d2 < bestD2) {
-        bestD2 = d2;
-        best = h;
-      }
-    }
-    return best;
+    return findNearestObsScreenHit(hits, mx, my, maxDistPx);
   }
 
   private handleRadialPointerMove(e: PointerEvent): void {
@@ -10984,29 +9957,20 @@ export class AnalysisView {
     const tipW = this.cachedTipW;
     const tipH = this.cachedTipH;
 
-    let tipX: number;
-    let tipY: number;
-    if (clampRect) {
-      const plotLeft = offsetX + clampRect.x;
-      const plotRight = plotLeft + clampRect.w;
-      const plotTop = offsetY + clampRect.y;
-      const plotBottom = plotTop + clampRect.h;
-      const preferredX = gx + 12 + tipW <= plotRight - 8 ? gx + 12 : gx - tipW - 12;
-      const minX = plotLeft + 8;
-      const maxX = Math.max(minX, plotRight - tipW - 8);
-      tipX = Math.max(minX, Math.min(maxX, preferredX));
+    const { tipX, tipY } = computeTooltipPosition(
+      gx,
+      gy,
+      tipW,
+      tipH,
+      wrapW,
+      wrapH,
+      offsetX,
+      offsetY,
+      clampRect,
+    );
 
-      const preferredY = gy - tipH - 10 >= plotTop + 4 ? gy - tipH - 10 : gy + 12;
-      const minY = Math.max(6, plotTop + 4);
-      const maxY = Math.max(minY, Math.min(wrapH - tipH - 8, plotBottom - tipH - 4));
-      tipY = Math.max(minY, Math.min(maxY, preferredY));
-    } else {
-      tipX = Math.max(8, Math.min(wrapW - tipW - 8, gx + 12));
-      tipY = gy - tipH - 10 >= 6 ? gy - tipH - 10 : Math.min(wrapH - tipH - 8, gy + 14);
-    }
-
-    this.tooltipEl.style.left = `${Math.round(tipX)}px`;
-    this.tooltipEl.style.top = `${Math.round(tipY)}px`;
+    this.tooltipEl.style.left = `${tipX}px`;
+    this.tooltipEl.style.top = `${tipY}px`;
   }
 
   private hideTooltip(): void {
