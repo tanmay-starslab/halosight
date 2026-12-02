@@ -1072,12 +1072,19 @@ def test_bridge_tools_policy_enforcement_and_slug_validation() -> None:
         mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", user_tools_registry=bad_reg)
 
 
-def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
-    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 31
+def test_mcp_35_toolkit_enum_and_status_subpath_routing() -> None:
+    assert len(mcp.CANONICAL_TOOLKIT_SLUGS) == 35
     assert "rbcodes" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "pyigm" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "pianistpy" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "linetools" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "voigtfit" in mcp.CANONICAL_TOOLKIT_SLUGS
+    assert "halosight_pyigm_run" in mcp.BRIDGE_TOOL_SPECS
+    assert "halosight_pianistpy_run" in mcp.BRIDGE_TOOL_SPECS
+    assert "halosight_linetools_run" in mcp.BRIDGE_TOOL_SPECS
     for tool_name in ("halosight_toolkit_status", "halosight_toolkit_run"):
         enum_vals = mcp.BRIDGE_TOOL_SPECS[tool_name]["input_schema"]["properties"]["toolkit_id"]["enum"]
-        assert len(enum_vals) == 31
+        assert len(enum_vals) == 35
         assert set(enum_vals) == set(mcp.CANONICAL_TOOLKIT_SLUGS)
 
     base = "http://127.0.0.1:8790"
@@ -1085,9 +1092,12 @@ def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
         ("GET", f"{base}/api/ai/tools"): (200, {"tools": []}),
         ("GET", f"{base}/api/toolkits/prospector/bridge"): (200, {"engine": "prospector"}),
         ("GET", f"{base}/api/toolkits/vpfit/bridge"): (200, {"engine": "vpfit"}),
+        ("GET", f"{base}/api/toolkits/voigtfit/status"): (200, {"engine": "voigtfit"}),
         ("GET", f"{base}/api/toolkits/skirt/engines"): (200, {"engine": "skirt"}),
         ("GET", f"{base}/api/toolkits/eazy-sextractor/engines"): (200, {"engine": "eazy-sextractor"}),
         ("GET", f"{base}/api/toolkits/cloudy/status"): (200, {"engine": "cloudy"}),
+        ("GET", f"{base}/api/toolkits/pianistpy/status"): (200, {"engine": "pianistpy"}),
+        ("POST", f"{base}/api/toolkits/pianistpy/run"): (200, {"profile": "nfw", "virial": {"virial_ratio_2t_over_w": 1.0}}),
     }
     mock = MockHttpClient(routes)
     server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock)
@@ -1095,9 +1105,11 @@ def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
     for slug, expected_path in [
         ("prospector", "/api/toolkits/prospector/bridge"),
         ("vpfit", "/api/toolkits/vpfit/bridge"),
+        ("voigtfit", "/api/toolkits/voigtfit/status"),
         ("skirt", "/api/toolkits/skirt/engines"),
         ("eazy-sextractor", "/api/toolkits/eazy-sextractor/engines"),
         ("cloudy", "/api/toolkits/cloudy/status"),
+        ("pianistpy", "/api/toolkits/pianistpy/status"),
     ]:
         resp = server.handle_message(
             {
@@ -1110,6 +1122,21 @@ def test_mcp_30_toolkit_enum_and_status_subpath_routing() -> None:
         assert resp is not None and resp["result"]["isError"] is False
         assert resp["result"]["structuredContent"] == {"engine": slug}
         assert mock.calls[-1][1].endswith(expected_path)
+
+    run_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_pianistpy_run",
+                "arguments": {"profile": "nfw", "anisotropy": "osipkov_merritt", "n_particles": 256},
+            },
+        }
+    )
+    assert run_resp is not None and run_resp["result"]["isError"] is False
+    assert run_resp["result"]["structuredContent"]["profile"] == "nfw"
+    assert mock.calls[-1][1].endswith("/api/toolkits/pianistpy/run")
 
 
 def test_mcp_maps_jwst_camels_export_and_ai_tasks_tools() -> None:

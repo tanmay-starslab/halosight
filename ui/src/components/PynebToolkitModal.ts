@@ -274,7 +274,7 @@ function injectPynebStyles(): void {
       background: var(--bg-panel, #0f172a);
       color: var(--text-primary, #f8fafc);
       font-size: 12px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: var(--font-mono);
     }
     .pyneb-main {
       display: flex;
@@ -344,7 +344,7 @@ function injectPynebStyles(): void {
       padding: 4px 8px;
       border-radius: 6px;
       font-size: 11px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: var(--font-mono);
       background: var(--bg-panel, rgba(15, 23, 42, 0.88));
       color: var(--text-primary, #f8fafc);
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -375,7 +375,7 @@ function injectPynebStyles(): void {
       background: var(--bg-surface, #0b101b);
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
       color: var(--text-primary, #e2e8f0);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: var(--font-mono);
       font-size: 11.5px;
       line-height: 1.45;
       overflow: auto;
@@ -421,7 +421,7 @@ function injectPynebStyles(): void {
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: var(--font-mono);
       background: rgba(56, 189, 248, 0.14);
       border: 1px solid rgba(56, 189, 248, 0.35);
       color: #bae6fd;

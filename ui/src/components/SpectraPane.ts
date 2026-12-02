@@ -135,6 +135,7 @@ import type {
   TngSightlineEntry,
   TngSpectrumPayload,
 } from '../lib/tngSpectraClient';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 const C_KMS = 299792.458;
 
@@ -175,8 +176,6 @@ export interface ObsArchiveSpectrumPayload {
   };
 }
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_SANS = UI_FONT;
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 function sanitizeDots(text: string): string {
   return text.replace(/\s*[\u00b7\u2022]\s*/g, ' / ');

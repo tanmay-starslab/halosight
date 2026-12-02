@@ -40,6 +40,7 @@ pub mod jupyter_bridge;
 pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod lenstronomy_toolkit_api;
+pub mod linetools_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
@@ -59,10 +60,12 @@ pub mod obs_api;
 pub mod obs_archive_api;
 pub mod outflows_api;
 pub mod pdr_astrochem_api;
+pub mod pianistpy_toolkit_api;
 pub mod perf_api;
 pub mod phoebe_toolkit_api;
 pub mod project_api;
 pub mod proto_disk_api;
+pub mod pyigm_toolkit_api;
 pub mod pynbody_toolkit_api;
 pub mod security;
 pub mod pyneb_toolkit_api;
@@ -93,6 +96,7 @@ pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
+pub mod voigtfit_toolkit_api;
 pub mod xray_binary_api;
 pub mod xray_maps_api;
 pub mod xrism_sz_api;
@@ -1569,6 +1573,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/rbcodes/run",
             post(rbcodes_toolkit_api::rbcodes_run_handler),
         )
+        // External Astronomy Toolkits: PIANISTpy Anisotropic Phase-Space Halo & N-Body IC Studio
+        .route(
+            "/api/toolkits/pianistpy/status",
+            get(pianistpy_toolkit_api::pianistpy_status_handler),
+        )
+        .route(
+            "/api/toolkits/pianistpy/run",
+            post(pianistpy_toolkit_api::pianistpy_run_handler),
+        )
         // GIZMO / FIRE-2 Feedback & Outflow Analysis Studio (Hopkins 2015, Wetzel+23)
         .route(
             "/api/toolkits/gizmo-fire/status",
@@ -1577,6 +1590,33 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
+        )
+        // Dual-Engine linetools UV/Optical CGM Absorption Line Studio (Prochaska+17, Morton 03, Cashman+17)
+        .route(
+            "/api/toolkits/linetools/status",
+            get(linetools_toolkit_api::linetools_status_handler),
+        )
+        .route(
+            "/api/toolkits/linetools/run",
+            post(linetools_toolkit_api::linetools_run_handler),
+        )
+        // VoigtFit QSO / CGM / DLA Multi-Component Absorber Fitter (Krogager 2018)
+        .route(
+            "/api/toolkits/voigtfit/status",
+            get(voigtfit_toolkit_api::voigtfit_status_handler),
+        )
+        .route(
+            "/api/toolkits/voigtfit/run",
+            post(voigtfit_toolkit_api::voigtfit_run_handler),
+        )
+        // pyigm IGM/CGM H I CDDF, Incidence, Covering Fraction & Mean Free Path Studio
+        .route(
+            "/api/toolkits/pyigm/status",
+            get(pyigm_toolkit_api::pyigm_status_handler),
+        )
+        .route(
+            "/api/toolkits/pyigm/run",
+            post(pyigm_toolkit_api::pyigm_run_handler),
         )
         // Broadband SED Bayesian MCMC Fitter Lab
         .route("/api/sed-fitter/run", post(sed_fitter_api::sed_fitter_run_handler))

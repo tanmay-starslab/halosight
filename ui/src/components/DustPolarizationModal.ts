@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -201,9 +202,6 @@ export interface DustPolarizationModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [10, 8, 28],

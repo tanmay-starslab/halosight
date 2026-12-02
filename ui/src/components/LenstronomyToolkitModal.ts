@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
   | 'he0435_cross'
@@ -326,8 +327,6 @@ export function fmtMassSci(val: number): string {
   return `${mant.toFixed(2)} × 10<sup>${exp}</sup> M<sub>☉</sub>`;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 const TAB_ORDER: readonly LenstronomyTabId[] = ['image', 'maps', 'cosmography', 'export'];
 

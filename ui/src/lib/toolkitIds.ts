@@ -9,6 +9,7 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'cloudy',
   'trident',
   'galfit',
+  'voigtfit',
   'vpfit',
   'ppxf',
   'radex',
@@ -36,6 +37,9 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'mesa',
   'swift',
   'rbcodes',
+  'pyigm',
+  'pianistpy',
+  'linetools',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -53,6 +57,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   swiftsimio: 'swift',
   'swift-simio': 'swift',
   'swift-toolkit': 'swift',
+  'pyigm-toolkit': 'pyigm',
+  pyigm_toolkit: 'pyigm',
   despotic: 'radex',
   'radex-despotic': 'radex',
   'radex-toolkit': 'radex',
@@ -118,7 +124,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'skirt-radmc3d-toolkit': 'skirt',
   radmc3d: 'skirt',
   'vpfit-toolkit': 'vpfit',
-  voigtfit: 'vpfit',
+  'voigtfit-toolkit': 'voigtfit',
+  'voigtfit-studio': 'voigtfit',
+  'jkrogager-voigtfit': 'voigtfit',
   gizmo_fire: 'gizmo-fire',
   'gizmo-fire-toolkit': 'gizmo-fire',
   fire2: 'gizmo-fire',
@@ -129,6 +137,12 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   dynesty: 'emcee-dynesty',
   'rbcodes-toolkit': 'rbcodes',
   rb_spec: 'rbcodes',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
+  pianist: 'pianistpy',
+  'linetools-toolkit': 'linetools',
+  'pypeit-linetools': 'linetools',
+  aodm: 'linetools',
 };
 
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);

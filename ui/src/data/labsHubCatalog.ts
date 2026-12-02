@@ -26,6 +26,7 @@ export const LABS_HUB_CATEGORIES: readonly LabsHubCategoryMeta[] = [
 
 export type LabHubActionKey =
   | 'onOpenVoigtLab'
+  | 'onOpenVoigtfitToolkit'
   | 'onOpenVpfitToolkit'
   | 'onOpenCloudyToolkit'
   | 'onOpenReboundToolkit'
@@ -41,6 +42,9 @@ export type LabHubActionKey =
   | 'onOpenHalotoolsToolkit'
   | 'onOpenGalpyToolkit'
   | 'onOpenRbcodesToolkit'
+  | 'onOpenPyigmToolkit'
+  | 'onOpenPianistpyToolkit'
+  | 'onOpenLinetoolsToolkit'
   | 'onOpenScalingExplorer'
   | 'onOpenIfuViewer'
   | 'onOpenFrbTomography'
@@ -205,6 +209,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
   },
   {
+    id: 'voigtfit',
+    actionKey: 'onOpenVoigtfitToolkit',
+    title: 'VoigtFit QSO & DLA Fitter',
+    description: 'Multi-component, multi-ion tied-kinematics Voigt synthesis, LM fitting, and thermal/turbulent b decomposition.',
+    category: 'cgm-spectroscopy',
+    icon: 'explainer',
+    keywords: ['voigtfit', 'jkrogager', 'dla', 'sub-dla', 'cgm', 'qso', 'voigt', 'levenberg-marquardt', 'thermal', 'turbulent', 'cos'],
+  },
+  {
     id: 'vpfit-toolkit',
     actionKey: 'onOpenVpfitToolkit',
     title: 'VPFIT / VoigtFit Studio',
@@ -304,6 +317,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['yt', 'trident', 'salsa', 'turk', 'hummels', 'boyd', 'light ray', 'tng', 'fire', 'eagle', 'simba', 'enzo', 'ramses', 'swift'],
   },
   {
+    id: 'pyigm',
+    actionKey: 'onOpenPyigmToolkit',
+    title: 'pyigm IGM & CGM Statistics Studio',
+    description: 'H I CDDF f(N_HI, X), pLLS/LLS/DLA incidence l(z), Worseck+14 mean free path, and CGM covering fraction.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['pyigm', 'igm', 'cgm', 'cddf', 'lls', 'plls', 'dla', 'mean free path', 'worseck', 'inoue', 'prochaska', 'cos-halos', 'covering fraction'],
+  },
+  {
     id: 'swift',
     actionKey: 'onOpenSwiftToolkit',
     title: 'SWIFT / swiftsimio SPH Studio',
@@ -329,6 +351,24 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'cgm-spectroscopy',
     icon: 'compare',
     keywords: ['rbcodes', 'rb_spec', 'bordoloi', 'continuum', 'legendre', 'chebyshev', 'aodm', 'equivalent width', 'v90', 'cos', 'hires', 'uves', 'muse', 'jwst'],
+  },
+  {
+    id: 'pianistpy',
+    actionKey: 'onOpenPianistpyToolkit',
+    title: 'PIANISTpy Anisotropic Halo IC Studio',
+    description: 'Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L), LOS dispersion, and seeded N-body ICs.',
+    category: 'galaxy-ism',
+    icon: 'compare',
+    keywords: ['pianistpy', 'anisotropy', 'osipkov-merritt', 'cuddeford', 'eddington', 'n-body', 'ic', 'virial', 'jeans', 'nfw', 'hernquist', 'dehnen', 'plummer'],
+  },
+  {
+    id: 'linetools',
+    actionKey: 'onOpenLinetoolsToolkit',
+    title: 'linetools CGM Absorption Studio',
+    description: 'Morton 2003 / Cashman+17 UV & optical line catalog, velocity slicing, AODM, W_r, and multi-ion CGM AbsSystem builder.',
+    category: 'cgm-spectroscopy',
+    icon: 'compare',
+    keywords: ['linetools', 'pypeit', 'morton', 'cashman', 'aodm', 'equivalent width', 'velocity stack', 'abssystem', 'cgm', 'dla', 'doublet'],
   },
   {
     id: 'camels-suite',

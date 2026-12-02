@@ -379,8 +379,12 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertNotIn("exposure_ks", echo_xr)
 
     def test_parity_wrappers_toolkits_ai_maps_camels_obs_jwst_and_waves_59b_65b(self) -> None:
-        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 31)
+        self.assertEqual(len(cgs_live_client.CANONICAL_TOOLKIT_SLUGS), 35)
         self.assertIn("rbcodes", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("pyigm", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("pianistpy", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("linetools", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
+        self.assertIn("voigtfit", cgs_live_client.CANONICAL_TOOLKIT_SLUGS)
 
         # Toolkit status routing for /bridge, /engines, and /status
         self.assertEqual(self.client.toolkit_status("prospector")["path"], "/api/toolkits/prospector/bridge")

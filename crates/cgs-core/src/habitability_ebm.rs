@@ -760,10 +760,13 @@ struct LatGrid {
     lat_deg: [f64; EBM_N_LAT],
     sin_lat: [f64; EBM_N_LAT],
     cos_lat: [f64; EBM_N_LAT],
-    dx: [f64; EBM_N_LAT],
+    inv_dx: [f64; EBM_N_LAT],
     weight: [f64; EBM_N_LAT],
     /// Face diffusion conductances $c_{i+1/2} = (1 - x_{i+1/2}^2) / (x_{i+1} - x_i)$ for $i=0..N-2$.
     face_geom: [f64; EBM_N_LAT - 1],
+    /// Precomputed cell-normalized left/right diffusion geometry factors `face_geom / dx[i]`.
+    diff_left: [f64; EBM_N_LAT],
+    diff_right: [f64; EBM_N_LAT],
 }
 
 fn build_lat_grid() -> LatGrid {
@@ -772,8 +775,11 @@ fn build_lat_grid() -> LatGrid {
     let mut sin_lat = [0.0; EBM_N_LAT];
     let mut cos_lat = [0.0; EBM_N_LAT];
     let mut dx = [0.0; EBM_N_LAT];
+    let mut inv_dx = [0.0; EBM_N_LAT];
     let mut weight = [0.0; EBM_N_LAT];
     let mut face_geom = [0.0; EBM_N_LAT - 1];
+    let mut diff_left = [0.0; EBM_N_LAT];
+    let mut diff_right = [0.0; EBM_N_LAT];
 
     for i in 0..EBM_N_LAT {
         let phi_lo = -0.5 * PI + (i as f64) * dphi;
@@ -785,6 +791,7 @@ fn build_lat_grid() -> LatGrid {
         sin_lat[i] = phi_c.sin();
         cos_lat[i] = phi_c.cos().max(1.0e-6);
         dx[i] = (x_hi - x_lo).max(1.0e-8);
+        inv_dx[i] = 1.0 / dx[i];
         weight[i] = 0.5 * dx[i];
     }
     for i in 0..(EBM_N_LAT - 1) {
@@ -794,14 +801,24 @@ fn build_lat_grid() -> LatGrid {
         let dist = (sin_lat[i + 1] - sin_lat[i]).max(1.0e-8);
         face_geom[i] = one_minus_x2 / dist;
     }
+    for i in 0..EBM_N_LAT {
+        if i > 0 {
+            diff_left[i] = face_geom[i - 1] * inv_dx[i];
+        }
+        if i + 1 < EBM_N_LAT {
+            diff_right[i] = face_geom[i] * inv_dx[i];
+        }
+    }
 
     LatGrid {
         lat_deg,
         sin_lat,
         cos_lat,
-        dx,
+        inv_dx,
         weight,
         face_geom,
+        diff_left,
+        diff_right,
     }
 }
 
@@ -866,10 +883,12 @@ fn ebm_olr_and_deriv(temp_k: f64, olr_a: f64, olr_b: f64) -> (f64, f64) {
     }
 }
 
-/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$.
-fn solve_ebm_implicit_step(
+/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$
+/// using caller-supplied precomputed surface albedos `alb_prev`.
+fn solve_ebm_implicit_step_with_albedo(
     grid: &LatGrid,
     temp_prev: &[f64; EBM_N_LAT],
+    alb_prev: &[f64; EBM_N_LAT],
     insol: &[f64; EBM_N_LAT],
     dt_over_c: f64,
     params: EbmRadiativeParams,
@@ -879,18 +898,10 @@ fn solve_ebm_implicit_step(
     let mut upper = [0.0; EBM_N_LAT];
     let mut rhs = [0.0; EBM_N_LAT];
 
+    let gamma_d = dt_over_c * params.diffusion_d;
     for i in 0..EBM_N_LAT {
-        let inv_dx = 1.0 / grid.dx[i];
-        let c_left = if i > 0 {
-            dt_over_c * params.diffusion_d * grid.face_geom[i - 1] * inv_dx
-        } else {
-            0.0
-        };
-        let c_right = if i + 1 < EBM_N_LAT {
-            dt_over_c * params.diffusion_d * grid.face_geom[i] * inv_dx
-        } else {
-            0.0
-        };
+        let c_left = gamma_d * grid.diff_left[i];
+        let c_right = gamma_d * grid.diff_right[i];
 
         let (olr_val, d_olr_dt) = ebm_olr_and_deriv(temp_prev[i], params.olr_a, params.olr_b);
 
@@ -898,8 +909,7 @@ fn solve_ebm_implicit_step(
         upper[i] = -c_right;
         diag[i] = 1.0 + c_left + c_right + dt_over_c * d_olr_dt;
 
-        let alb = surface_albedo(temp_prev[i], params.alpha_ocean, params.alpha_ice);
-        let absorbed = insol[i] * (1.0 - alb);
+        let absorbed = insol[i] * (1.0 - alb_prev[i]);
         rhs[i] = temp_prev[i] + dt_over_c * (absorbed - olr_val + d_olr_dt * temp_prev[i]);
     }
 
@@ -923,6 +933,21 @@ fn solve_ebm_implicit_step(
     next
 }
 
+/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$.
+fn solve_ebm_implicit_step(
+    grid: &LatGrid,
+    temp_prev: &[f64; EBM_N_LAT],
+    insol: &[f64; EBM_N_LAT],
+    dt_over_c: f64,
+    params: EbmRadiativeParams,
+) -> [f64; EBM_N_LAT] {
+    let mut alb = [0.0; EBM_N_LAT];
+    for i in 0..EBM_N_LAT {
+        alb[i] = surface_albedo(temp_prev[i], params.alpha_ocean, params.alpha_ice);
+    }
+    solve_ebm_implicit_step_with_albedo(grid, temp_prev, &alb, insol, dt_over_c, params)
+}
+
 /// Converge the annual-mean 1D EBM PDE from an initial temperature profile `t_init`.
 ///
 /// Uses monotone pseudo-time stepping (`dt / C = 0.35`) while the ice-albedo line is moving to
@@ -936,26 +961,32 @@ fn converge_annual_ebm(
     params: EbmRadiativeParams,
 ) -> [f64; EBM_N_LAT] {
     let mut t = t_init;
+    let mut alb = [0.0; EBM_N_LAT];
+    for i in 0..EBM_N_LAT {
+        alb[i] = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
+    }
     let mut dt_over_c = 0.35_f64;
     for _ in 0..400 {
-        let next = solve_ebm_implicit_step(grid, &t, insol, dt_over_c, params);
+        let next =
+            solve_ebm_implicit_step_with_albedo(grid, &t, &alb, insol, dt_over_c, params);
         let mut max_diff = 0.0_f64;
         let mut max_alb_diff = 0.0_f64;
+        let mut next_alb = [0.0; EBM_N_LAT];
         for i in 0..EBM_N_LAT {
             max_diff = max_diff.max((next[i] - t[i]).abs());
-            let alb_prev = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
             let alb_next = surface_albedo(next[i], params.alpha_ocean, params.alpha_ice);
-            max_alb_diff = max_alb_diff.max((alb_next - alb_prev).abs());
+            max_alb_diff = max_alb_diff.max((alb_next - alb[i]).abs());
+            next_alb[i] = alb_next;
         }
         t = next;
+        alb = next_alb;
 
         // Check actual discrete PDE flux residual (W m^-2), accounting for clamped boundary states.
         let div = meridional_divergence(grid, &t, params.diffusion_d);
         let mut max_flux_resid = 0.0_f64;
         for i in 0..EBM_N_LAT {
-            let alb = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
             let (olr_val, _) = ebm_olr_and_deriv(t[i], params.olr_a, params.olr_b);
-            let net = insol[i] * (1.0 - alb) + div[i] - olr_val;
+            let net = insol[i] * (1.0 - alb[i]) + div[i] - olr_val;
             let clamped_floor = t[i] <= 2.725 + 1.0e-9 && net < 0.0;
             let clamped_ceil = t[i] >= 900.0 - 1.0e-9 && net > 0.0;
             if !clamped_floor && !clamped_ceil {
@@ -1007,7 +1038,7 @@ fn meridional_divergence(grid: &LatGrid, t: &[f64; EBM_N_LAT], diffusion_d: f64)
     for i in 0..EBM_N_LAT {
         let f_hi = if i + 1 < EBM_N_LAT { flux[i] } else { 0.0 };
         let f_lo = if i > 0 { flux[i - 1] } else { 0.0 };
-        div[i] = (f_hi - f_lo) / grid.dx[i];
+        div[i] = (f_hi - f_lo) * grid.inv_dx[i];
     }
     div
 }
@@ -2047,6 +2078,44 @@ mod tests {
                 b.olr_w_m2,
                 resid
             );
+        }
+    }
+
+    #[test]
+    fn test_ebm_precomputed_grid_and_cached_albedo_step_parity() {
+        let grid = build_lat_grid();
+        for i in 0..EBM_N_LAT {
+            let expected_left = if i > 0 {
+                grid.face_geom[i - 1] * grid.inv_dx[i]
+            } else {
+                0.0
+            };
+            let expected_right = if i + 1 < EBM_N_LAT {
+                grid.face_geom[i] * grid.inv_dx[i]
+            } else {
+                0.0
+            };
+            assert!((grid.diff_left[i] - expected_left).abs() < 1e-15);
+            assert!((grid.diff_right[i] - expected_right).abs() < 1e-15);
+        }
+
+        let params = EbmRadiativeParams {
+            diffusion_d: 0.58,
+            olr_a: 203.3,
+            olr_b: 2.09,
+            alpha_ocean: 0.28,
+            alpha_ice: 0.62,
+        };
+        let insol = annual_mean_insolation_profile(&grid, 1361.0, 0.0167, 23.44);
+        let t0 = [285.0; EBM_N_LAT];
+        let mut alb0 = [0.0; EBM_N_LAT];
+        for i in 0..EBM_N_LAT {
+            alb0[i] = surface_albedo(t0[i], params.alpha_ocean, params.alpha_ice);
+        }
+        let s1 = solve_ebm_implicit_step(&grid, &t0, &insol, 0.35, params);
+        let s2 = solve_ebm_implicit_step_with_albedo(&grid, &t0, &alb0, &insol, 0.35, params);
+        for i in 0..EBM_N_LAT {
+            assert!((s1[i] - s2[i]).abs() < 1e-15);
         }
     }
 }

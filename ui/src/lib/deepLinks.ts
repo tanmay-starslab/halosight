@@ -154,7 +154,9 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   statmorph: 'galfit',
   vpfit: 'vpfit',
   'vpfit-toolkit': 'vpfit',
-  voigtfit: 'vpfit',
+  voigtfit: 'voigtfit',
+  'voigtfit-toolkit': 'voigtfit',
+  'voigtfit-studio': 'voigtfit',
   ppxf: 'ppxf',
   'ppxf-toolkit': 'ppxf',
   radex: 'radex',
@@ -218,6 +220,11 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   rbcodes: 'rbcodes',
   'rbcodes-toolkit': 'rbcodes',
   rb_spec: 'rbcodes',
+  pyigm: 'pyigm',
+  'pyigm-toolkit': 'pyigm',
+  linetools: 'linetools',
+  'linetools-toolkit': 'linetools',
+  'pypeit-linetools': 'linetools',
   colossus: 'colossus',
   'colossus-toolkit': 'colossus',
   'colossus-studio': 'colossus',
@@ -242,6 +249,10 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   swiftsimio: 'swift',
   'swift-simio': 'swift',
   'swift-toolkit': 'swift',
+  pianistpy: 'pianistpy',
+  'pianistpy-toolkit': 'pianistpy',
+  'pianistpy-studio': 'pianistpy',
+  pianist: 'pianistpy',
 };
 
 export interface ParsedDeepLinkParams {

@@ -7,6 +7,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type MhdSourceId = 'demo_turbulent_dynamo' | 'demo_icm_cluster' | 'demo_burn_slab' | 'active';
 export type MhdSliceAxis = 'z' | 'y' | 'x';
 export type MhdOverlayId = 'b_mag' | 'plasma_beta' | 'alfven_mach' | 'current_density';
@@ -156,9 +157,6 @@ export interface MhdTopologyModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const CMAP_INFERNO: readonly RgbStop[] = [
   [12, 8, 34],

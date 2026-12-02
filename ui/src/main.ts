@@ -1028,7 +1028,11 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openPyigmToolkit = (): void => {};
+  let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
+  let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
+  let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVpfitToolkit = (_opts?: { preset?: string | null; popout?: boolean }): void => {};
   let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
@@ -1591,6 +1595,34 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const pyigmToolkitModal = createLazyModal(
+    'pyigmToolkit',
+    () => import('./components/PyigmToolkitModal'),
+    (m) =>
+      new m.PyigmToolkitModal({
+        onPopOut: () => popOutToolkit('pyigm'),
+      }),
+    lazyModalBase,
+  );
+  const pianistpyToolkitModal = createLazyModal(
+    'pianistpyToolkit',
+    () => import('./components/PianistpyToolkitModal'),
+    (m) =>
+      new m.PianistpyToolkitModal({
+        onPopOut: () => popOutToolkit('pianistpy'),
+      }),
+    lazyModalBase,
+  );
+  const linetoolsToolkitModal = createLazyModal(
+    'linetoolsToolkit',
+    () => import('./components/LinetoolsToolkitModal'),
+    (m) =>
+      new m.LinetoolsToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('linetools'),
+      }),
+    lazyModalBase,
+  );
   const voigtLabModal = createLazyModal(
     'voigtLab',
     () => import('./components/VoigtLabModal'),
@@ -1598,6 +1630,16 @@ function bootstrap(): void {
       new m.VoigtLabModal({
         getActiveSpectra: () => spectra.getActiveSpectra(),
         onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
+  const voigtfitToolkitModal = createLazyModal(
+    'voigtfitToolkit',
+    () => import('./components/VoigtfitToolkitModal'),
+    (m) =>
+      new m.VoigtfitToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('voigtfit'),
       }),
     lazyModalBase,
   );
@@ -2993,8 +3035,12 @@ function bootstrap(): void {
         return true;
       case 'vpfit':
       case 'vpfit-toolkit':
-      case 'voigtfit':
         openVpfitToolkit({ preset: presetId ?? undefined });
+        return true;
+      case 'voigtfit':
+      case 'voigtfit-toolkit':
+      case 'voigtfit-studio':
+        openVoigtfitToolkit();
         return true;
       case 'agn-smbh':
       case 'agn':
@@ -3156,6 +3202,21 @@ function bootstrap(): void {
       case 'rbcodes-toolkit':
       case 'rb_spec':
         openRbcodesToolkit(presetId ? { presetId } : undefined);
+        return true;
+      case 'pyigm':
+      case 'pyigm-toolkit':
+        openPyigmToolkit();
+        return true;
+      case 'pianistpy':
+      case 'pianistpy-toolkit':
+      case 'pianistpy-studio':
+      case 'pianist':
+        openPianistpyToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
+      case 'linetools':
+      case 'linetools-toolkit':
+      case 'pypeit-linetools':
+        openLinetoolsToolkit();
         return true;
       case 'eazy-sextractor':
       case 'eazy':
@@ -4302,6 +4363,18 @@ function bootstrap(): void {
     void rbcodesToolkitModal.open(opts);
   };
 
+  openPyigmToolkit = () => {
+    void pyigmToolkitModal.open();
+  };
+
+  openPianistpyToolkit = (opts?: { preset?: string }) => {
+    void pianistpyToolkitModal.open(opts);
+  };
+
+  openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
+    void linetoolsToolkitModal.open(opts);
+  };
+
   openJwstAlma = () => {
     void jwstAlmaModal.open();
   };
@@ -4504,6 +4577,10 @@ function bootstrap(): void {
 
   openVoigtLab = () => {
     void voigtLabModal.open('demo_cos_ovi');
+  };
+
+  openVoigtfitToolkit = (opts?: { popout?: boolean }) => {
+    void voigtfitToolkitModal.open(opts);
   };
 
   openVpfitToolkit = (opts?: { preset?: string | null; popout?: boolean }) => {
@@ -5368,11 +5445,14 @@ function bootstrap(): void {
       onOpenGalfitToolkit: () => openGalfitToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+      onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
       onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
+      onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
+      onOpenPianistpyToolkit: () => openPianistpyToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
@@ -5384,6 +5464,7 @@ function bootstrap(): void {
       onOpenSkirtToolkit: () => openSkirtToolkit(),
       onOpenSwiftToolkit: () => openSwiftToolkit(),
       onOpenTridentYtToolkit: () => openTridentYtToolkit(),
+      onOpenVoigtfitToolkit: () => openVoigtfitToolkit(),
       onOpenVpfitToolkit: () => openVpfitToolkit(),
       onOpenXspecToolkit: () => openXspecToolkit(),
       onLaunchWorkflow: (workflowId) => launchWorkflowById(workflowId),
@@ -5460,6 +5541,7 @@ function bootstrap(): void {
 
   const labsHubModalOptions: LabsHubModalOptions = {
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenVoigtfitToolkit: () => openVoigtfitToolkit(),
     onOpenVpfitToolkit: () => openVpfitToolkit(),
     onOpenCloudyToolkit: () => openCloudyToolkit(),
     onOpenReboundToolkit: () => openReboundToolkit(),
@@ -5476,6 +5558,9 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+    onOpenPyigmToolkit: () => openPyigmToolkit(),
+    onOpenPianistpyToolkit: () => openPianistpyToolkit(),
+    onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenFrbTomography: () => openFrbTomography(),

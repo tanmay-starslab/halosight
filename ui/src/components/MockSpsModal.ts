@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
+import { UI_SANS } from '../utils/typography';
 export type MockSpsTabId = 'imaging' | 'spectrum' | 'kauffmann' | 'gradients';
 export type SpsPresetId =
   | 'fire2_spiral'
@@ -204,8 +205,6 @@ export interface MockSpsModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 
 const PRESET_DEFAULTS: Record<
   SpsPresetId,
