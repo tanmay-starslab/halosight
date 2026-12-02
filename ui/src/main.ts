@@ -1028,6 +1028,7 @@ function bootstrap(): void {
   let openHalotoolsToolkit = (_opts?: { popout?: boolean; presetId?: HodSurveyPresetId }): void => {};
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalaxToolkit = (): void => {};
+  let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -1589,6 +1590,15 @@ function bootstrap(): void {
     (m) =>
       new m.GalaxToolkitModal({
         onPopOut: () => popOutToolkit('galax'),
+      }),
+    lazyModalBase,
+  );
+  const pianistpyToolkitModal = createLazyModal(
+    'pianistpyToolkit',
+    () => import('./components/PianistpyToolkitModal'),
+    (m) =>
+      new m.PianistpyToolkitModal({
+        onPopOut: () => popOutToolkit('pianistpy'),
       }),
     lazyModalBase,
   );
@@ -3182,6 +3192,12 @@ function bootstrap(): void {
       case 'galax-jax':
         openGalaxToolkit();
         return true;
+      case 'pianistpy':
+      case 'pianistpy-toolkit':
+      case 'pianistpy-studio':
+      case 'pianist':
+        openPianistpyToolkit(presetId ? { preset: presetId } : undefined);
+        return true;
       case 'linetools':
       case 'linetools-toolkit':
       case 'pypeit-linetools':
@@ -4332,6 +4348,10 @@ function bootstrap(): void {
     void galaxToolkitModal.open();
   };
 
+  openPianistpyToolkit = (opts?: { preset?: string }) => {
+    void pianistpyToolkitModal.open(opts);
+  };
+
   openLinetoolsToolkit = (opts?: { popout?: boolean }) => {
     void linetoolsToolkitModal.open(opts);
   };
@@ -5412,6 +5432,7 @@ function bootstrap(): void {
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
       onOpenPhoebeToolkit: () => openPhoebeToolkit(),
+      onOpenPianistpyToolkit: () => openPianistpyToolkit(),
       onOpenPpxfToolkit: () => openPpxfToolkit(),
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
@@ -5517,6 +5538,7 @@ function bootstrap(): void {
     onOpenHalotoolsToolkit: () => openHalotoolsToolkit(),
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalaxToolkit: () => openGalaxToolkit(),
+    onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenIfuViewer: () => openIfuViewer(),

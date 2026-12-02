@@ -471,16 +471,19 @@ pub fn classify_tweb_from_grid(
 
     let rs2_half = 0.5 * smoothing_mpc.max(0.0).powi(2);
 
-    // Compute smoothed overdensity field in real space
+    // Precompute 1D separable Gaussian smoothing kernel exp(-k^2 R_s^2 / 2) and apply once in place
+    // to delta_k so both delta_smooth and all 6 tidal tensor components reuse the smoothed spectrum.
+    let gauss_1d: Vec<f64> = k_diag.iter().map(|&k| (-k * k * rs2_half).exp()).collect();
     let mut work = vec![C64::default(); total];
-    for (iz, &kz) in k_diag.iter().enumerate() {
-        for (iy, &ky) in k_diag.iter().enumerate() {
+    for (iz, &gz) in gauss_1d.iter().enumerate() {
+        for (iy, &gy) in gauss_1d.iter().enumerate() {
+            let g_zy = gz * gy;
             let row_base = (iz * grid_n + iy) * grid_n;
-            for (ix, &kx) in k_diag.iter().enumerate() {
-                let k2 = kx * kx + ky * ky + kz * kz;
+            for (ix, &gx) in gauss_1d.iter().enumerate() {
                 let idx = row_base + ix;
-                let w = (-k2 * rs2_half).exp();
-                work[idx] = delta_k[idx].scale(w);
+                let smoothed = delta_k[idx].scale(g_zy * gx);
+                delta_k[idx] = smoothed;
+                work[idx] = smoothed;
             }
         }
     }
@@ -501,16 +504,18 @@ pub fn classify_tweb_from_grid(
         let b_diag = bi == bj;
         for iz in 0..grid_n {
             let kz_d = k_diag[iz];
+            let kz2 = kz_d * kz_d;
             let kz_a = if a_diag { k_diag[iz] } else { k_off[iz] };
             let kz_b = if b_diag { k_diag[iz] } else { k_off[iz] };
             for iy in 0..grid_n {
                 let ky_d = k_diag[iy];
+                let kyz2 = ky_d * ky_d + kz2;
                 let ky_a = if a_diag { k_diag[iy] } else { k_off[iy] };
                 let ky_b = if b_diag { k_diag[iy] } else { k_off[iy] };
                 let row_base = (iz * grid_n + iy) * grid_n;
                 for ix in 0..grid_n {
                     let kx_d = k_diag[ix];
-                    let k2 = kx_d * kx_d + ky_d * ky_d + kz_d * kz_d;
+                    let k2 = kx_d * kx_d + kyz2;
                     let idx = row_base + ix;
                     if k2 <= 0.0 {
                         work[idx] = C64::default();
@@ -519,10 +524,10 @@ pub fn classify_tweb_from_grid(
                         let kx_b = if b_diag { k_diag[ix] } else { k_off[ix] };
                         let ka = [kx_a, ky_a, kz_a];
                         let kb = [kx_b, ky_b, kz_b];
-                        let gauss_over_k2 = (-k2 * rs2_half).exp() / k2;
-                        let fa = (ka[ai] * ka[aj]) * gauss_over_k2;
-                        let fb = (kb[bi] * kb[bj]) * gauss_over_k2;
-                        // delta_k * (fa + i * fb) = (re*fa - im*fb) + i*(im*fa + re*fb)
+                        let inv_k2 = 1.0 / k2;
+                        let fa = (ka[ai] * ka[aj]) * inv_k2;
+                        let fb = (kb[bi] * kb[bj]) * inv_k2;
+                        // delta_k (already Gaussian-smoothed) * (fa + i * fb)
                         let dk_c = delta_k[idx];
                         work[idx] = C64::new(
                             dk_c.re * fa - dk_c.im * fb,
@@ -802,49 +807,70 @@ fn build_synthetic_cosmic_web_grid(
         ),
     };
 
+    // Precompute 1D separable Gaussian tables to avoid 7 * grid_n^3 exp() calls inside the 3D loop.
+    let coords: Vec<f64> = (0..grid_n)
+        .map(|i| (i as f64 + 0.5) / n_f * box_mpc)
+        .collect();
+    let gauss1d = |center: f64, sigma: f64| -> Vec<f64> {
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        coords
+            .iter()
+            .map(|&c| {
+                let d = pdist(c, center);
+                (-d * d * inv_2s2).exp()
+            })
+            .collect()
+    };
+
+    let na_x = gauss1d(node_a[0], 1.95);
+    let na_y = gauss1d(node_a[1], 1.95);
+    let na_z = gauss1d(node_a[2], 1.95);
+    let nb_x = gauss1d(node_b[0], 2.1);
+    let nb_y = gauss1d(node_b[1], 2.1);
+    let nb_z = gauss1d(node_b[2], 2.1);
+
+    let va_x = gauss1d(void_a[0], 3.8);
+    let va_y = gauss1d(void_a[1], 3.8);
+    let va_z = gauss1d(void_a[2], 3.8);
+    let vb_x = gauss1d(void_b[0], 3.6);
+    let vb_y = gauss1d(void_b[1], 3.6);
+    let vb_z = gauss1d(void_b[2], 3.6);
+
+    let fil_main_z = gauss1d(12.0, 1.85);
+    let inv_2s2_fil_main = 1.0 / (2.0 * 1.85 * 1.85);
+    // pdist(coords[ix], coords[iy]) depends only on |ix - iy| on a uniform periodic grid
+    let fil_main_diag: Vec<f64> = (0..grid_n)
+        .map(|delta| {
+            let d_diag = pdist(coords[delta], coords[0]) * std::f64::consts::FRAC_1_SQRT_2;
+            (-d_diag * d_diag * inv_2s2_fil_main).exp()
+        })
+        .collect();
+
+    let fil_sub_x = gauss1d(node_a[0], 1.65);
+    let fil_sub_z = gauss1d(12.0, 1.65);
+    let sheet_z = gauss1d(12.0, 2.8);
+
     for iz in 0..grid_n {
-        let z = (iz as f64 + 0.5) / n_f * box_mpc;
+        let na_z_c = 6.8 * na_z[iz];
+        let nb_z_c = 5.2 * nb_z[iz];
+        let va_z_c = 0.34 * va_z[iz];
+        let vb_z_c = 0.32 * vb_z[iz];
+        let fil_main_z_c = 2.65 * fil_main_z[iz];
+        let fil_sub_z_c = 1.55 * fil_sub_z[iz];
+        let sheet_term = 0.55 * sheet_z[iz];
+        let base_z = 0.45 + sheet_term;
         for iy in 0..grid_n {
-            let y = (iy as f64 + 0.5) / n_f * box_mpc;
+            let na_zy = na_z_c * na_y[iy];
+            let nb_zy = nb_z_c * nb_y[iy];
+            let va_zy = va_z_c * va_y[iy];
+            let vb_zy = vb_z_c * vb_y[iy];
+            let row_base = (iz * grid_n + iy) * grid_n;
             for ix in 0..grid_n {
-                let x = (ix as f64 + 0.5) / n_f * box_mpc;
-
-                // Two cluster nodes (3D spherical Gaussian overdensities)
-                let r2_na = pdist(x, node_a[0]).powi(2)
-                    + pdist(y, node_a[1]).powi(2)
-                    + pdist(z, node_a[2]).powi(2);
-                let r2_nb = pdist(x, node_b[0]).powi(2)
-                    + pdist(y, node_b[1]).powi(2)
-                    + pdist(z, node_b[2]).powi(2);
-                let node_term =
-                    6.8 * (-r2_na / (2.0 * 1.95 * 1.95)).exp()
-                        + 5.2 * (-r2_nb / (2.0 * 2.1 * 2.1)).exp();
-
-                // Primary diagonal filament passing through center (x ~= y, z ~= 12)
-                let d_diag = pdist(x, y) * std::f64::consts::FRAC_1_SQRT_2;
-                let dz = pdist(z, 12.0);
-                let fil_main = 2.65 * (-(d_diag * d_diag + dz * dz) / (2.0 * 1.85 * 1.85)).exp();
-
-                // Secondary orthogonal filament feeding Node A
-                let dx_f2 = pdist(x, node_a[0]);
-                let fil_sub =
-                    1.55 * (-(dx_f2 * dx_f2 + dz * dz) / (2.0 * 1.65 * 1.65)).exp();
-
-                // Subtle sheet plane around z = 12 Mpc
-                let sheet_term = 0.55 * (-(dz * dz) / (2.0 * 2.8 * 2.8)).exp();
-
-                // Two prominent cosmic voids (underdense cavities)
-                let r2_va = pdist(x, void_a[0]).powi(2)
-                    + pdist(y, void_a[1]).powi(2)
-                    + pdist(z, void_a[2]).powi(2);
-                let r2_vb = pdist(x, void_b[0]).powi(2)
-                    + pdist(y, void_b[1]).powi(2)
-                    + pdist(z, void_b[2]).powi(2);
-                let void_dip = 0.34 * (-r2_va / (2.0 * 3.8 * 3.8)).exp()
-                    + 0.32 * (-r2_vb / (2.0 * 3.6 * 3.6)).exp();
-
-                let idx = (iz * grid_n + iy) * grid_n + ix;
-                rho[idx] = (0.45 + node_term + fil_main + fil_sub + sheet_term - void_dip).max(0.03);
+                let node_term = na_zy * na_x[ix] + nb_zy * nb_x[ix];
+                let fil_main = fil_main_z_c * fil_main_diag[ix.abs_diff(iy)];
+                let fil_sub = fil_sub_z_c * fil_sub_x[ix];
+                let void_dip = va_zy * va_x[ix] + vb_zy * vb_x[ix];
+                rho[row_base + ix] = (base_z + node_term + fil_main + fil_sub - void_dip).max(0.03);
             }
         }
     }
@@ -1373,5 +1399,66 @@ mod tests {
             );
         }
         assert!(max_ev_err < 1e-11, "T-Web paired IFFT eigenvalue max err = {max_ev_err:.3e}");
+    }
+
+    #[test]
+    fn synthetic_cosmic_web_separable_tables_match_direct_3d_formula() {
+        let grid_n = 16usize;
+        let (rho, box_mpc, _, _) = build_synthetic_cosmic_web_grid("spiral_disk", grid_n);
+        let n_f = grid_n as f64;
+        let pdist = |a: f64, b: f64| -> f64 {
+            let mut d = (a - b).abs();
+            if d > 0.5 * box_mpc {
+                d = box_mpc - d;
+            }
+            d
+        };
+        let node_a = [5.2_f64, 6.0, 12.0];
+        let node_b = [18.8_f64, 18.0, 12.0];
+        let void_a = [18.5_f64, 5.5, 12.0];
+        let void_b = [5.5_f64, 18.5, 12.0];
+
+        let mut max_err = 0.0_f64;
+        for iz in 0..grid_n {
+            let z = (iz as f64 + 0.5) / n_f * box_mpc;
+            for iy in 0..grid_n {
+                let y = (iy as f64 + 0.5) / n_f * box_mpc;
+                for ix in 0..grid_n {
+                    let x = (ix as f64 + 0.5) / n_f * box_mpc;
+                    let r2_na = pdist(x, node_a[0]).powi(2)
+                        + pdist(y, node_a[1]).powi(2)
+                        + pdist(z, node_a[2]).powi(2);
+                    let r2_nb = pdist(x, node_b[0]).powi(2)
+                        + pdist(y, node_b[1]).powi(2)
+                        + pdist(z, node_b[2]).powi(2);
+                    let node_term = 6.8 * (-r2_na / (2.0 * 1.95 * 1.95)).exp()
+                        + 5.2 * (-r2_nb / (2.0 * 2.1 * 2.1)).exp();
+                    let d_diag = pdist(x, y) * std::f64::consts::FRAC_1_SQRT_2;
+                    let dz = pdist(z, 12.0);
+                    let fil_main =
+                        2.65 * (-(d_diag * d_diag + dz * dz) / (2.0 * 1.85 * 1.85)).exp();
+                    let dx_f2 = pdist(x, node_a[0]);
+                    let fil_sub =
+                        1.55 * (-(dx_f2 * dx_f2 + dz * dz) / (2.0 * 1.65 * 1.65)).exp();
+                    let sheet_term = 0.55 * (-(dz * dz) / (2.0 * 2.8 * 2.8)).exp();
+                    let r2_va = pdist(x, void_a[0]).powi(2)
+                        + pdist(y, void_a[1]).powi(2)
+                        + pdist(z, void_a[2]).powi(2);
+                    let r2_vb = pdist(x, void_b[0]).powi(2)
+                        + pdist(y, void_b[1]).powi(2)
+                        + pdist(z, void_b[2]).powi(2);
+                    let void_dip = 0.34 * (-r2_va / (2.0 * 3.8 * 3.8)).exp()
+                        + 0.32 * (-r2_vb / (2.0 * 3.6 * 3.6)).exp();
+                    let ref_val =
+                        (0.45 + node_term + fil_main + fil_sub + sheet_term - void_dip).max(0.03);
+                    let idx = (iz * grid_n + iy) * grid_n + ix;
+                    max_err = max_err.max((rho[idx] - ref_val).abs());
+                }
+            }
+        }
+        assert!(
+            max_err < 1e-12,
+            "Separable cosmic web grid mismatch: max_err={max_err:.3e}"
+        );
     }
 }

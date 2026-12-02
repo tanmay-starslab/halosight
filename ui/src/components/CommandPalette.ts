@@ -200,6 +200,7 @@ export interface CommandPaletteActions {
   onOpenGalfitToolkit?: () => void;
   onOpenGalpyToolkit?: () => void;
   onOpenGalaxToolkit?: () => void;
+  onOpenPianistpyToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
@@ -1164,6 +1165,15 @@ export class CommandPalette {
       'phoebe toolkit dual engine eclipsing binary roche light curve radial velocity limb darkening',
       31,
       () => this.extraActions.onOpenPhoebeToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'PIANISTpy Anisotropic Halo IC Toolkit',
+      'Dual-Engine Toolkit — Osipkov-Merritt & Cuddeford equilibrium halos, Eddington DF f(E,L) & seeded N-body ICs',
+      'pianistpy toolkit dual engine anisotropy osipkov merritt cuddeford eddington df nbody ic virial jeans nfw hernquist dehnen plummer',
+      31,
+      () => this.extraActions.onOpenPianistpyToolkit?.(),
     );
     this.pushItem(
       items,
