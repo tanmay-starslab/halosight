@@ -3,4 +3,4 @@
 import {smoothCube} from "./vizdata.js?v=20261124c";
 self.onmessage = ev => { const {id, q, n, vmin, vmax, passes, ch} = ev.data;
   try { const out = smoothCube(q, n, vmin, vmax, passes, ch || 1); self.postMessage({id, q: out}, [out.buffer]); }
-  catch (x) { self.postMessage({id, error: String(x && x.message || x)}); } };
+  catch (x) { self.postMessage({id, error: String(x && x.message || x), q}, q?.buffer ? [q.buffer] : []); } };

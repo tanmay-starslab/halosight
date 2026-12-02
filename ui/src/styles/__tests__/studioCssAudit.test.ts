@@ -569,4 +569,131 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(vpfitSrc, /\.vpfit-left\s*\{[^}]*min-width:\s*0;/);
     assert.match(vpfitSrc, /\.vpfit-right\s*\{[^}]*min-width:\s*0;/);
   });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for all Science Lab pills on standard and active/highlighted rows in Dark and Light themes', () => {
+    const parseCssColorBg = (
+      ruleBody: string,
+      rowBg: [number, number, number],
+      selector: string,
+    ): [number, number, number] => {
+      const hexMatch = ruleBody.match(/background:\s*(#[0-9a-fA-F]{6});/);
+      if (hexMatch) return parseHexRgb(hexMatch[1]);
+      const rgbaMatch = ruleBody.match(
+        /background:\s*rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\);/,
+      );
+      assert.ok(rgbaMatch, `Expected hex or rgba() background on ${selector}`);
+      return blendRgbaOver(
+        [
+          Number(rgbaMatch[1]),
+          Number(rgbaMatch[2]),
+          Number(rgbaMatch[3]),
+          Number(rgbaMatch[4]),
+        ],
+        rowBg,
+      );
+    };
+
+    const parseRgbaString = (val: string): [number, number, number, number] => {
+      const m = val.match(/rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\)/);
+      assert.ok(m, `Expected rgba() value, got "${val}"`);
+      return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    };
+
+    const darkStandardBg: [number, number, number] = [26, 28, 36];
+    const lightStandardBg: [number, number, number] = [255, 255, 255];
+
+    const darkRowSurfaces: Array<[string, [number, number, number]]> = [
+      ['dark-standard', darkStandardBg],
+      ['dark-default-active', blendRgbaOver(parseRgbaString(getVarValue(darkThemeBlock, '--accent-soft')), darkStandardBg)],
+      ['dark-sapphire-active', blendRgbaOver([59, 130, 246, 0.16], darkStandardBg)],
+      ['dark-solar-active', blendRgbaOver([217, 164, 65, 0.15], darkStandardBg)],
+      ['dark-emerald-active', blendRgbaOver([16, 185, 129, 0.16], darkStandardBg)],
+      ['dark-amethyst-active', blendRgbaOver([139, 92, 246, 0.18], darkStandardBg)],
+      ['dark-graphite-active', blendRgbaOver([212, 212, 216, 0.14], darkStandardBg)],
+    ];
+
+    const lightRowSurfaces: Array<[string, [number, number, number]]> = [
+      ['light-standard', lightStandardBg],
+      ['light-default-active', blendRgbaOver(parseRgbaString(getVarValue(lightThemeBlock, '--accent-soft')), lightStandardBg)],
+      ['light-sapphire-active', blendRgbaOver([29, 78, 216, 0.12], lightStandardBg)],
+      ['light-solar-active', blendRgbaOver([154, 101, 8, 0.14], lightStandardBg)],
+      ['light-emerald-active', blendRgbaOver([4, 120, 87, 0.13], lightStandardBg)],
+      ['light-amethyst-active', blendRgbaOver([109, 40, 217, 0.12], lightStandardBg)],
+      ['light-graphite-active', blendRgbaOver([39, 39, 42, 0.10], lightStandardBg)],
+    ];
+
+    const darkPillSelectors = [
+      '.blz-pill-high',
+      '.blz-pill-low',
+      '.ns-pass',
+      '.ns-fail',
+      '.xrb-pill-soft',
+      '.xrb-pill-hard',
+      '.hab-pill-good',
+      '.hab-pill-warn',
+      '.hab-pill-cold',
+      '.grb-pill-long',
+      '.grb-pill-short',
+      '.pdr-pill-pdr',
+      '.pdr-pill-xdr',
+      '.swind-pill-good',
+      '.swind-pill-warn',
+    ];
+
+    for (const sel of darkPillSelectors) {
+      const rule = extractRuleBody(studioCss, sel);
+      const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
+      assert.ok(fgMatch, `Expected hex color on ${sel}`);
+      const fg = parseHexRgb(fgMatch[1]);
+      for (const [surfaceName, rowBg] of darkRowSurfaces) {
+        const effectiveBg = parseCssColorBg(rule, rowBg, sel);
+        const ratio = contrastRatio(fg, effectiveBg);
+        assert.ok(
+          ratio >= 4.5,
+          `Expected >= 4.5:1 contrast for ${sel} on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+
+    const lightPillSelectors = darkPillSelectors.map((sel) => `[data-theme='light'] ${sel}`);
+    for (const sel of lightPillSelectors) {
+      const rule = extractRuleBody(studioCss, sel);
+      const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
+      assert.ok(fgMatch, `Expected hex color on ${sel}`);
+      const fg = parseHexRgb(fgMatch[1]);
+      for (const [surfaceName, rowBg] of lightRowSurfaces) {
+        const effectiveBg = parseCssColorBg(rule, rowBg, sel);
+        const ratio = contrastRatio(fg, effectiveBg);
+        assert.ok(
+          ratio >= 4.5,
+          `Expected >= 4.5:1 contrast for ${sel} on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+
+    const lightThemeModalFiles = [
+      'src/components/CosmoEvolutionModal.ts',
+      'src/components/ReionizationModal.ts',
+      'src/components/StellarEvoModal.ts',
+    ];
+    for (const relPath of lightThemeModalFiles) {
+      const src = readFileSync(resolve(process.cwd(), relPath), 'utf8');
+      const lightBranchMatch = src.match(/if\s*\(isLight\)\s*\{\s*return\s*\{([\s\S]*?)\};\s*\}/);
+      assert.ok(lightBranchMatch, `Expected isLight getPlotTheme() block in ${relPath}`);
+      const lightBlock = lightBranchMatch[1];
+
+      for (const token of ['emerald', 'amber'] as const) {
+        const tokenMatch = lightBlock.match(new RegExp(`${token}:\\s*'(#[0-9a-fA-F]{6})'`));
+        assert.ok(tokenMatch, `Expected hex token "${token}" in Light getPlotTheme() of ${relPath}`);
+        const fg = parseHexRgb(tokenMatch[1]);
+        for (const [surfaceName, rowBg] of lightRowSurfaces) {
+          const ratio = contrastRatio(fg, rowBg);
+          assert.ok(
+            ratio >= 4.5,
+            `Expected >= 4.5:1 contrast for ${relPath} light.${token} (${tokenMatch[1]}) on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
+          );
+        }
+      }
+    }
+  });
 });

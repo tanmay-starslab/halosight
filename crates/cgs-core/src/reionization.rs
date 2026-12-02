@@ -553,31 +553,111 @@ pub fn effective_sigma_uv(z: f64, sigma_uv_param: f64) -> f64 {
     (s * z_weight).clamp(0.0, 2.2)
 }
 
+/// Precomputed redshift-invariant UVLF parameters (Schechter / Double Power Law).
+#[derive(Clone, Copy)]
+struct UvlfZParams {
+    m_star: f64,
+    alpha_p1_04: f64,
+    beta_p1_04: f64,
+    schechter_pref: f64,
+    dpl_pref: f64,
+}
+
+impl UvlfZParams {
+    #[inline]
+    fn new(z: f64) -> Self {
+        let (m_star, log10_phi_star, alpha, beta_dpl) = uvlf_base_params(z);
+        let ln10 = std::f64::consts::LN_10;
+        let phi_star = (log10_phi_star * ln10).exp();
+        Self {
+            m_star,
+            alpha_p1_04: 0.4 * (alpha + 1.0),
+            beta_p1_04: 0.4 * (beta_dpl + 1.0),
+            schechter_pref: 0.4 * ln10 * phi_star,
+            dpl_pref: phi_star * 0.68,
+        }
+    }
+
+    #[inline]
+    fn eval_raw(&self, m_uv: f64, model: UvlfModelKind) -> f64 {
+        let ln10 = std::f64::consts::LN_10;
+        let dm = self.m_star - m_uv; // > 0 for bright galaxies (M < M_star)
+
+        let phi = match model {
+            UvlfModelKind::Schechter => {
+                let x_exp = (0.4 * dm).clamp(-20.0, 1.8);
+                let x = (x_exp * ln10).exp();
+                let power_log = (dm * self.alpha_p1_04).clamp(-30.0, 20.0);
+                self.schechter_pref * (power_log * ln10).exp() * (-x).exp()
+            }
+            UvlfModelKind::DoublePowerLaw => {
+                // Bowler+20 / Harikane+23 DPL: Phi(M) = phi_star / (10^(0.4*(alpha+1)*(M-M*)) + 10^(0.4*(beta+1)*(M-M*)))
+                let m_minus_mstar = -dm;
+                let t_faint = ((self.alpha_p1_04 * m_minus_mstar).clamp(-30.0, 30.0) * ln10).exp();
+                let t_bright = ((self.beta_p1_04 * m_minus_mstar).clamp(-30.0, 30.0) * ln10).exp();
+                // Scale normalization slightly to match Schechter knee density at M = M*
+                self.dpl_pref / (t_faint + t_bright).max(1.0e-30)
+            }
+        };
+        if phi.is_finite() {
+            phi.max(1.0e-30)
+        } else {
+            1.0e-30
+        }
+    }
+}
+
+/// Precomputed 25-point Gaussian quadrature nodes `u_i = offset / sigma` and weights
+/// `w_trap * (du / sqrt(2*pi)) * exp(-0.5 * u_i^2)` (independent of `sigma`).
+fn uvlf_gauss_quad_table() -> &'static [(f64, f64); 25] {
+    static TABLE: std::sync::OnceLock<[(f64, f64); 25]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        const N_QUAD: usize = 25;
+        let du = 8.4 / ((N_QUAD - 1) as f64);
+        let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+        let mut out = [(0.0_f64, 0.0_f64); N_QUAD];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let u = -4.2 + (i as f64) * du;
+            let w_trap = if i == 0 || i == N_QUAD - 1 { 0.5 } else { 1.0 };
+            let weight = w_trap * inv_sqrt_2pi * (-0.5 * u * u).exp() * du;
+            *slot = (u, weight);
+        }
+        out
+    })
+}
+
 /// Unconvolved intrinsic UVLF Phi_0(M_UV, z) in Mpc^-3 mag^-1 (Schechter or DPL).
 pub fn uvlf_intrinsic_raw(m_uv: f64, z: f64, model: UvlfModelKind) -> f64 {
-    let (m_star, log10_phi_star, alpha, beta_dpl) = uvlf_base_params(z);
-    let phi_star = 10.0_f64.powf(log10_phi_star);
-    let ln10_04 = 0.4 * std::f64::consts::LN_10;
-    let dm = m_star - m_uv; // > 0 for bright galaxies (M < M_star)
+    UvlfZParams::new(z).eval_raw(m_uv, model)
+}
 
-    let phi = match model {
-        UvlfModelKind::Schechter => {
-            let x_exp = (0.4 * dm).clamp(-20.0, 1.8);
-            let x = 10.0_f64.powf(x_exp);
-            let power_log = 0.4 * dm * (alpha + 1.0);
-            ln10_04 * phi_star * 10.0_f64.powf(power_log.clamp(-30.0, 20.0)) * (-x).exp()
-        }
-        UvlfModelKind::DoublePowerLaw => {
-            // Bowler+20 / Harikane+23 DPL: Phi(M) = phi_star / (10^(0.4*(alpha+1)*(M-M*)) + 10^(0.4*(beta+1)*(M-M*)))
-            let t_faint = 10.0_f64.powf((0.4 * (alpha + 1.0) * (m_uv - m_star)).clamp(-30.0, 30.0));
-            let t_bright =
-                10.0_f64.powf((0.4 * (beta_dpl + 1.0) * (m_uv - m_star)).clamp(-30.0, 30.0));
-            // Scale normalization slightly to match Schechter knee density at M = M*
-            (phi_star * 0.68) / (t_faint + t_bright).max(1.0e-30)
-        }
-    };
-    if phi.is_finite() {
-        phi.max(1.0e-30)
+#[inline]
+fn evaluate_uvlf_with_params(
+    m_eval: f64,
+    z_params: &UvlfZParams,
+    model: UvlfModelKind,
+    sigma: f64,
+) -> f64 {
+    if sigma < 0.02 {
+        return z_params.eval_raw(m_eval, model);
+    }
+
+    // 25-point quadrature over [-4.2 sigma, +4.2 sigma] with Shen+23 Eq. 7 mean-luminosity-conserving
+    // log-normal shift (+0.5 * 0.4 * ln(10) * sigma^2) so faint-end normalization is preserved while
+    // Eddington bias strongly boosts the exponential bright end at z >= 10.
+    let mean_lum_shift = 0.5 * 0.4 * std::f64::consts::LN_10 * sigma * sigma;
+    let m_center = m_eval - mean_lum_shift;
+    let quad = uvlf_gauss_quad_table();
+
+    let mut sum = 0.0;
+    for &(u, weight) in quad {
+        let m_prime = m_center + u * sigma;
+        let phi_prime = z_params.eval_raw(m_prime, model);
+        sum += phi_prime * weight;
+    }
+
+    if sum.is_finite() {
+        sum.max(1.0e-30)
     } else {
         1.0e-30
     }
@@ -599,36 +679,9 @@ pub fn evaluate_uvlf(
     } else {
         m_uv
     };
-
+    let z_params = UvlfZParams::new(z);
     let sigma = effective_sigma_uv(z, sigma_uv_param);
-    if sigma < 0.02 {
-        return uvlf_intrinsic_raw(m_eval, z, model);
-    }
-
-    // 25-point quadrature over [-4.2 sigma, +4.2 sigma] with Shen+23 Eq. 7 mean-luminosity-conserving
-    // log-normal shift (+0.5 * 0.4 * ln(10) * sigma^2) so faint-end normalization is preserved while
-    // Eddington bias strongly boosts the exponential bright end at z >= 10.
-    const N_QUAD: usize = 25;
-    let half_span = 4.2 * sigma;
-    let dm_step = (2.0 * half_span) / ((N_QUAD - 1) as f64);
-    let inv_norm = 1.0 / ((2.0 * std::f64::consts::PI).sqrt() * sigma);
-    let mean_lum_shift = 0.5 * 0.4 * std::f64::consts::LN_10 * sigma * sigma;
-
-    let mut sum = 0.0;
-    for i in 0..N_QUAD {
-        let offset = -half_span + (i as f64) * dm_step;
-        let w_trap = if i == 0 || i == N_QUAD - 1 { 0.5 } else { 1.0 };
-        let m_prime = m_eval - mean_lum_shift + offset;
-        let kernel = inv_norm * (-0.5 * (offset / sigma) * (offset / sigma)).exp();
-        let phi_prime = uvlf_intrinsic_raw(m_prime, z, model);
-        sum += w_trap * phi_prime * kernel * dm_step;
-    }
-
-    if sum.is_finite() {
-        sum.max(1.0e-30)
-    } else {
-        1.0e-30
-    }
+    evaluate_uvlf_with_params(m_eval, &z_params, model, sigma)
 }
 
 /// Integrate cosmic UV luminosity density rho_UV(z) = integral_{-24.5}^{M_lim} L_UV(M) * Phi(M, z) dM
@@ -638,7 +691,7 @@ pub fn integrate_rho_uv_cgs_mpc3(
     model: UvlfModelKind,
     m_uv_lim: f64,
     sigma_uv_param: f64,
-    dust_scale: f64,
+    _dust_scale: f64,
 ) -> f64 {
     let m_min = -24.5;
     let m_max = m_uv_lim.clamp(-20.0, -9.0);
@@ -647,12 +700,14 @@ pub fn integrate_rho_uv_cgs_mpc3(
     }
     const N_STEPS: usize = 48;
     let dm = (m_max - m_min) / (N_STEPS as f64);
+    let z_params = UvlfZParams::new(z);
+    let sigma = effective_sigma_uv(z, sigma_uv_param);
     let mut integral = 0.0;
 
     for i in 0..=N_STEPS {
         let m = m_min + (i as f64) * dm;
         let w = if i == 0 || i == N_STEPS { 0.5 } else { 1.0 };
-        let phi = evaluate_uvlf(m, z, model, sigma_uv_param, dust_scale, false);
+        let phi = evaluate_uvlf_with_params(m, &z_params, model, sigma);
         let l_uv = m_uv_to_l_uv_cgs(m);
         integral += w * l_uv * phi * dm;
     }
@@ -1578,15 +1633,17 @@ pub fn analyze_reionization(req: &ReionizationRequest) -> ReionizationResult {
     let mut uvlf_slices = Vec::with_capacity(slice_redshifts.len());
     for &z in &slice_redshifts {
         let (m_star, log10_phi_star, alpha_faint, _) = uvlf_base_params(z);
+        let z_params = UvlfZParams::new(z);
         let sigma_uv_eff = effective_sigma_uv(z, sigma_uv);
         let rho_uv = integrate_rho_uv_cgs_mpc3(z, uvlf_model, m_uv_lim, sigma_uv, dust_scale);
         let mut points = Vec::with_capacity(N_MUV);
         for j in 0..N_MUV {
             let m_uv = -23.5 + (j as f64) * 0.25;
-            let phi_int = evaluate_uvlf(m_uv, z, uvlf_model, sigma_uv, dust_scale, false);
-            let phi_obs = evaluate_uvlf(m_uv, z, uvlf_model, sigma_uv, dust_scale, true);
-            let phi_no_burst = evaluate_uvlf(m_uv, z, uvlf_model, 0.0, dust_scale, true);
             let a_uv_mag = uv_dust_attenuation_mag(m_uv, z, dust_scale);
+            let m_obs = m_uv - a_uv_mag;
+            let phi_int = evaluate_uvlf_with_params(m_uv, &z_params, uvlf_model, sigma_uv_eff);
+            let phi_obs = evaluate_uvlf_with_params(m_obs, &z_params, uvlf_model, sigma_uv_eff);
+            let phi_no_burst = z_params.eval_raw(m_obs, uvlf_model);
             points.push(UvlfCurvePoint {
                 m_uv,
                 log10_phi_intrinsic: phi_int.log10(),
@@ -2040,5 +2097,30 @@ mod tests {
         );
         assert!(!direct.is_empty());
         assert!(direct.iter().all(|h| h.q_hii.is_finite()));
+    }
+
+    #[test]
+    fn test_uvlf_precomputed_quadrature_matches_direct_convolution() {
+        for &model in &[UvlfModelKind::Schechter, UvlfModelKind::DoublePowerLaw] {
+            for &z in &[6.0, 10.0, 14.0] {
+                let sigma = effective_sigma_uv(z, 0.85);
+                let half_span = 4.2 * sigma;
+                let dm_step = (2.0 * half_span) / 24.0;
+                let inv_norm = 1.0 / ((2.0 * std::f64::consts::PI).sqrt() * sigma);
+                let shift = 0.5 * 0.4 * std::f64::consts::LN_10 * sigma * sigma;
+                for &m_uv in &[-22.0, -19.5, -16.0] {
+                    let mut ref_sum = 0.0;
+                    for i in 0..25 {
+                        let offset = -half_span + (i as f64) * dm_step;
+                        let w_trap = if i == 0 || i == 24 { 0.5 } else { 1.0 };
+                        let kernel = inv_norm * (-0.5 * (offset / sigma).powi(2)).exp();
+                        ref_sum += w_trap * uvlf_intrinsic_raw(m_uv - shift + offset, z, model) * kernel * dm_step;
+                    }
+                    let fast = evaluate_uvlf(m_uv, z, model, 0.85, 1.0, false);
+                    let rel = (fast - ref_sum).abs() / ref_sum.max(1.0e-30);
+                    assert!(rel < 1.0e-12, "UVLF quadrature mismatch for {model:?} z={z} M={m_uv}: {rel:.3e}");
+                }
+            }
+        }
     }
 }

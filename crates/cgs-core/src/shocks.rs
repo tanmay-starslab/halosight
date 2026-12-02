@@ -2220,61 +2220,68 @@ where
     let sigma_thresh = sigma_thresh.clamp(1.5, 5.0);
 
     // 1. Robust azimuthal median radial profile (resistant to negative cavity depressions!)
+    //    Precompute per-pixel radius and radial bin once to avoid redundant sqrt/floor passes.
     let n_rbins = 32usize;
     let r_fit_max = half_extent_kpc * 0.96;
     let dr = r_fit_max / n_rbins as f64;
-    let mut ring_vals: Vec<Vec<f64>> = vec![Vec::new(); n_rbins];
+    let inv_dr = 1.0 / dr;
+    let mut r_kpc_map = vec![0.0_f64; n_pix];
+    let mut bin_map = vec![0_u8; n_pix];
+    let mut ring_bufs: Vec<Vec<f64>> = (0..n_rbins)
+        .map(|_| Vec::with_capacity((n_pix / n_rbins).max(16)))
+        .collect();
+
     for iy in 0..size {
         let y = -half_extent_kpc + (iy as f64 + 0.5) * pix_kpc;
+        let y2 = y * y;
+        let row = iy * size;
         for ix in 0..size {
             let x = -half_extent_kpc + (ix as f64 + 0.5) * pix_kpc;
-            let r = (x * x + y * y).sqrt();
-            if r >= r_fit_max {
-                continue;
-            }
-            let v = sb_map[iy * size + ix] as f64;
-            if v.is_finite() && v > 0.0 {
-                let bi = ((r / dr).floor() as usize).min(n_rbins - 1);
-                ring_vals[bi].push(v);
+            let r = (x * x + y2).sqrt();
+            let p = row + ix;
+            r_kpc_map[p] = r;
+            let bi = ((r * inv_dr).floor() as usize).min(n_rbins - 1);
+            bin_map[p] = bi as u8;
+            if r < r_fit_max {
+                let v = sb_map[p] as f64;
+                if v.is_finite() && v > 0.0 {
+                    ring_bufs[bi].push(v);
+                }
             }
         }
     }
 
     let mut fit_pts: Vec<(f64, f64)> = Vec::with_capacity(n_rbins);
-    for (b, vals) in ring_vals.iter_mut().enumerate() {
+    for (b, vals) in ring_bufs.iter_mut().enumerate() {
         if vals.len() < 4 {
+            vals.clear();
             continue;
         }
-        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        // Use 60th percentile slightly above median so negative cavities never pull the beta-model down
+        // Use 58th percentile slightly above median so negative cavities never pull the beta-model down
         let idx = ((vals.len() as f64 * 0.58) as usize).min(vals.len() - 1);
+        let (_, nth, _) = vals.select_nth_unstable_by(idx, f64::total_cmp);
         let r_mid = (b as f64 + 0.5) * dr;
-        fit_pts.push((r_mid, vals[idx]));
+        fit_pts.push((r_mid, *nth));
+        vals.clear();
     }
 
     let beta_fit = fit_beta_model_robust(&fit_pts, half_extent_kpc);
 
     // 2. Evaluate fitted beta-model map & azimuthal MAD-scaled residual significance map
+    //    Reuses `ring_bufs` for per-ring residuals to avoid 32 fresh Vec allocations.
     let mut beta_model_map = vec![0.0_f32; n_pix];
-    let mut raw_res_rings: Vec<Vec<f64>> = vec![Vec::new(); n_rbins];
-    for iy in 0..size {
-        let y = -half_extent_kpc + (iy as f64 + 0.5) * pix_kpc;
-        for ix in 0..size {
-            let x = -half_extent_kpc + (ix as f64 + 0.5) * pix_kpc;
-            let r = (x * x + y * y).sqrt();
-            let sb_mod = beta_model_sb(r, beta_fit.s0_sb, beta_fit.rc_kpc, beta_fit.beta);
-            beta_model_map[iy * size + ix] = sb_mod as f32;
-            let bi = ((r / dr).floor() as usize).min(n_rbins - 1);
-            let diff = sb_map[iy * size + ix] as f64 - sb_mod;
-            if diff.is_finite() {
-                raw_res_rings[bi].push(diff);
-            }
+    for p in 0..n_pix {
+        let sb_mod = beta_model_sb(r_kpc_map[p], beta_fit.s0_sb, beta_fit.rc_kpc, beta_fit.beta);
+        beta_model_map[p] = sb_mod as f32;
+        let diff = sb_map[p] as f64 - sb_mod;
+        if diff.is_finite() {
+            ring_bufs[bin_map[p] as usize].push(diff);
         }
     }
 
     // Robust azimuthal RMS per radial ring via 1.4826 * MAD (resistant to cavity pixels!)
     let mut ring_sigma = vec![1.0_f64; n_rbins];
-    for (b, diffs) in raw_res_rings.iter_mut().enumerate() {
+    for (b, diffs) in ring_bufs.iter_mut().enumerate() {
         let r_mid = (b as f64 + 0.5) * dr;
         let sb_mod = beta_model_sb(r_mid, beta_fit.s0_sb, beta_fit.rc_kpc, beta_fit.beta);
         let floor_sig = (0.035 * sb_mod).max(1e-30);
@@ -2282,26 +2289,24 @@ where
             ring_sigma[b] = floor_sig;
             continue;
         }
-        diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        let med = diffs[diffs.len() / 2];
-        let mut abs_dev: Vec<f64> = diffs.iter().map(|d| (d - med).abs()).collect();
-        abs_dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        let mad = abs_dev[abs_dev.len() / 2];
+        let mid = diffs.len() / 2;
+        let (_, med_ref, _) = diffs.select_nth_unstable_by(mid, f64::total_cmp);
+        let med = *med_ref;
+        for d in diffs.iter_mut() {
+            *d = (*d - med).abs();
+        }
+        let (_, mad_ref, _) = diffs.select_nth_unstable_by(mid, f64::total_cmp);
+        let mad = *mad_ref;
         ring_sigma[b] = (1.4826 * mad).max(floor_sig);
     }
 
     let mut residual_sigma_map = vec![0.0_f32; n_pix];
-    for iy in 0..size {
-        let y = -half_extent_kpc + (iy as f64 + 0.5) * pix_kpc;
-        for ix in 0..size {
-            let x = -half_extent_kpc + (ix as f64 + 0.5) * pix_kpc;
-            let r = (x * x + y * y).sqrt();
-            let bi = ((r / dr).floor() as usize).min(n_rbins - 1);
-            let sb_mod = beta_model_map[iy * size + ix] as f64;
-            let diff = sb_map[iy * size + ix] as f64 - sb_mod;
-            let sig = (diff / ring_sigma[bi]).clamp(-25.0, 25.0);
-            residual_sigma_map[iy * size + ix] = sig as f32;
-        }
+    for p in 0..n_pix {
+        let bi = bin_map[p] as usize;
+        let sb_mod = beta_model_map[p] as f64;
+        let diff = sb_map[p] as f64 - sb_mod;
+        let sig = (diff / ring_sigma[bi]).clamp(-25.0, 25.0);
+        residual_sigma_map[p] = sig as f32;
     }
 
     // 3. Unsharp-mask residual map (narrow sigma=1.5 pix minus broad sigma=6.5 pix normalized by broad)
@@ -2322,6 +2327,8 @@ where
     let r_detect_max = half_extent_kpc * 0.84;
     let mut visited = vec![false; n_pix];
     let mut cavities: Vec<DetectedXrayCavity> = Vec::new();
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut pixels: Vec<(usize, usize)> = Vec::new();
 
     for iy in 1..(size.saturating_sub(1)) {
         for ix in 1..(size.saturating_sub(1)) {
@@ -2329,15 +2336,13 @@ where
             if visited[p0] || (residual_sigma_map[p0] as f64) > -sigma_thresh {
                 continue;
             }
-            let x0 = -half_extent_kpc + (ix as f64 + 0.5) * pix_kpc;
-            let y0 = -half_extent_kpc + (iy as f64 + 0.5) * pix_kpc;
-            if (x0 * x0 + y0 * y0).sqrt() > r_detect_max {
+            if r_kpc_map[p0] > r_detect_max {
                 continue;
             }
 
-            // 8-connected BFS flood fill
-            let mut queue = VecDeque::new();
-            let mut pixels: Vec<(usize, usize)> = Vec::new();
+            // 8-connected BFS flood fill reusing scratch containers
+            queue.clear();
+            pixels.clear();
             visited[p0] = true;
             queue.push_back((ix, iy));
 
@@ -2348,6 +2353,8 @@ where
                     if ny < 0 || ny >= size as isize {
                         continue;
                     }
+                    let ny_u = ny as usize;
+                    let ny_row = ny_u * size;
                     for dx in -1..=1_isize {
                         if dx == 0 && dy == 0 {
                             continue;
@@ -2356,18 +2363,14 @@ where
                         if nx < 0 || nx >= size as isize {
                             continue;
                         }
-                        let np = (ny as usize) * size + (nx as usize);
-                        if visited[np] {
-                            continue;
-                        }
-                        let px_k = -half_extent_kpc + (nx as f64 + 0.5) * pix_kpc;
-                        let py_k = -half_extent_kpc + (ny as f64 + 0.5) * pix_kpc;
-                        if (px_k * px_k + py_k * py_k).sqrt() > r_detect_max {
+                        let nx_u = nx as usize;
+                        let np = ny_row + nx_u;
+                        if visited[np] || r_kpc_map[np] > r_detect_max {
                             continue;
                         }
                         if (residual_sigma_map[np] as f64) <= -sigma_thresh {
                             visited[np] = true;
-                            queue.push_back((nx as usize, ny as usize));
+                            queue.push_back((nx_u, ny_u));
                         }
                     }
                 }
@@ -3534,5 +3537,32 @@ mod tests {
             index.nearest_k_into(pt, 18, &mut scratch);
             assert_eq!(scratch, ref_nbs);
         }
+    }
+
+    #[test]
+    fn test_xray_cavity_detector_fused_pass_detects_synthetic_cavities() {
+        let size = 64usize;
+        let half_extent = 100.0_f64;
+        let pix = (2.0 * half_extent) / size as f64;
+        let mut sb = vec![0.0_f32; size * size];
+        for iy in 0..size {
+            let y = -half_extent + (iy as f64 + 0.5) * pix;
+            for ix in 0..size {
+                let x = -half_extent + (ix as f64 + 0.5) * pix;
+                let r = (x * x + y * y).sqrt();
+                let mut val = beta_model_sb(r, 1.0, 22.0, 0.65);
+                // Carve two symmetric bipolar cavities at (+/-30, 0) kpc
+                let d1 = ((x - 30.0).powi(2) + y * y).sqrt();
+                let d2 = ((x + 30.0).powi(2) + y * y).sqrt();
+                if d1 < 12.0 || d2 < 12.0 {
+                    val *= 0.45;
+                }
+                sb[iy * size + ix] = val as f32;
+            }
+        }
+        let res = detect_xray_cavities_from_map("test", "synthetic", &sb, size, half_extent, 2.5, |_| (1.0e-10, 800.0));
+        assert!(res.cavities.len() >= 2, "Expected >=2 cavities, got {}", res.cavities.len());
+        assert!(res.beta_model_map.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(res.residual_sigma_map.iter().all(|v| v.is_finite()));
     }
 }

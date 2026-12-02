@@ -29697,18 +29697,18 @@ html[data-font-scale='120'] {
 }
 
 .ns-fail {
-  background: rgba(251, 113, 133, 0.16);
-  color: #fb7185;
+  background: rgba(159, 18, 57, 0.34);
+  color: #fecdd3;
 }
 
 [data-theme='light'] .ns-pass {
-  background: rgba(21, 128, 61, 0.12);
-  color: #15803d;
+  background: #dcfce7;
+  color: #14532d;
 }
 
 [data-theme='light'] .ns-fail {
-  background: rgba(190, 18, 60, 0.12);
-  color: #be123c;
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 [data-theme='light'] .ns-card {
@@ -31484,23 +31484,23 @@ html[data-font-scale='120'] {
 }
 
 .xrb-pill-soft {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
+  background: rgba(3, 105, 161, 0.34);
+  color: #7dd3fc;
 }
 
 .xrb-pill-hard {
-  background: rgba(251, 146, 60, 0.18);
-  color: #fb923c;
+  background: rgba(154, 52, 18, 0.34);
+  color: #fdba74;
 }
 
 [data-theme='light'] .xrb-pill-soft {
-  background: rgba(3, 105, 161, 0.12);
-  color: #0369a1;
+  background: #e0f2fe;
+  color: #075985;
 }
 
 [data-theme='light'] .xrb-pill-hard {
-  background: rgba(194, 65, 12, 0.12);
-  color: #c2410c;
+  background: #ffedd5;
+  color: #9a3412;
 }
 
 [data-theme='light'] .xrb-card {
@@ -32633,23 +32633,23 @@ html[data-font-scale='120'] {
 }
 
 .grb-pill-long {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
+  background: rgba(3, 105, 161, 0.34);
+  color: #7dd3fc;
 }
 
 .grb-pill-short {
-  background: rgba(251, 113, 133, 0.18);
-  color: #fb7185;
+  background: rgba(159, 18, 57, 0.34);
+  color: #fecdd3;
 }
 
 [data-theme='light'] .grb-pill-long {
-  background: rgba(3, 105, 161, 0.12);
-  color: #0369a1;
+  background: #e0f2fe;
+  color: #075985;
 }
 
 [data-theme='light'] .grb-pill-short {
-  background: rgba(190, 18, 60, 0.12);
-  color: #be123c;
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 [data-theme='light'] .grb-card {
@@ -33167,18 +33167,18 @@ html[data-font-scale='120'] {
 }
 
 .swind-pill-warn {
-  background: rgba(251, 113, 133, 0.18);
-  color: #fb7185;
+  background: rgba(159, 18, 57, 0.34);
+  color: #fecdd3;
 }
 
 [data-theme='light'] .swind-pill-good {
-  background: rgba(21, 128, 61, 0.14);
-  color: #15803d;
+  background: #dcfce7;
+  color: #14532d;
 }
 
 [data-theme='light'] .swind-pill-warn {
-  background: rgba(190, 18, 60, 0.14);
-  color: #be123c;
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 [data-theme='light'] .swind-card {
@@ -33767,18 +33767,18 @@ html[data-font-scale='120'] {
 }
 
 .blz-pill-low {
-  background: rgba(148, 163, 184, 0.16);
-  color: #94a3b8;
+  background: rgba(71, 85, 105, 0.34);
+  color: #cbd5e1;
 }
 
 [data-theme='light'] .blz-pill-high {
-  background: rgba(21, 128, 61, 0.12);
-  color: #15803d;
+  background: #dcfce7;
+  color: #14532d;
 }
 
 [data-theme='light'] .blz-pill-low {
-  background: rgba(71, 85, 105, 0.12);
-  color: #475569;
+  background: #e2e8f0;
+  color: #334155;
 }
 
 [data-theme='light'] .blz-card {
@@ -34377,23 +34377,23 @@ html[data-font-scale='120'] {
 }
 
 .pdr-pill-pdr {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
+  background: rgba(3, 105, 161, 0.34);
+  color: #7dd3fc;
 }
 
 .pdr-pill-xdr {
-  background: rgba(251, 113, 133, 0.18);
-  color: #fb7185;
+  background: rgba(159, 18, 57, 0.34);
+  color: #fecdd3;
 }
 
 [data-theme='light'] .pdr-pill-pdr {
-  background: rgba(3, 105, 161, 0.12);
-  color: #0369a1;
+  background: #e0f2fe;
+  color: #075985;
 }
 
 [data-theme='light'] .pdr-pill-xdr {
-  background: rgba(190, 18, 60, 0.12);
-  color: #be123c;
+  background: #ffe4e6;
+  color: #9f1239;
 }
 
 [data-theme='light'] .pdr-card {
@@ -34998,28 +34998,28 @@ html[data-font-scale='120'] {
 }
 
 .hab-pill-warn {
-  background: rgba(245, 158, 11, 0.18);
-  color: #f59e0b;
+  background: rgba(146, 64, 14, 0.34);
+  color: #fcd34d;
 }
 
 .hab-pill-cold {
-  background: rgba(56, 189, 248, 0.16);
-  color: #38bdf8;
+  background: rgba(3, 105, 161, 0.34);
+  color: #7dd3fc;
 }
 
 [data-theme='light'] .hab-pill-good {
-  background: rgba(4, 120, 87, 0.12);
-  color: #047857;
+  background: #d1fae5;
+  color: #064e3b;
 }
 
 [data-theme='light'] .hab-pill-warn {
-  background: rgba(180, 83, 9, 0.12);
-  color: #b45309;
+  background: #fef3c7;
+  color: #92400e;
 }
 
 [data-theme='light'] .hab-pill-cold {
-  background: rgba(3, 105, 161, 0.12);
-  color: #0369a1;
+  background: #e0f2fe;
+  color: #075985;
 }
 
 [data-theme='light'] .hab-card {

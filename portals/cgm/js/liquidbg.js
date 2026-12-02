@@ -147,17 +147,31 @@ export function initLiquidBg(opts = {}) {
   /* frame budget: if the page's own frames slow down (median rAF interval over the last 40 frames > SLOW_MS: the 3D
      ray-marcher or anything else is busy) or the host reports a heavy view (opts.heavy(): the explorer passes the 3D
      view's measured frame time), the background drops to a static frame, so it never competes. Re-armed on a tab change. */
-  const iv = [];
+  const IDLE_MS = Math.max(2000, Number(opts.idleMs) || 12000);
+  const ivBuf = new Float64Array(40), ivSort = new Float64Array(40);
+  let ivCount = 0, lastActivity = performance.now();
   const animated = () => !lite && !prefersReduced() && !S.slow && !(opts.heavy && opts.heavy());
   const shown = () => !opts.showWhen || !!opts.showWhen();
   const shouldPause = () => { if (document.hidden) S.paused.add("hidden"); else S.paused.delete("hidden");
     if ((opts.pauseWhen && opts.pauseWhen()) || !shown()) S.paused.add("host"); else S.paused.delete("host");
     return S.paused.size > 0; };
   function vis() { const on = shown(); S.visible = on; cv.style.visibility = on ? "visible" : "hidden"; if (on) calm(); return on; }
+  function markActive() {
+    lastActivity = performance.now();
+    if (S.paused.has("idle")) { S.paused.delete("idle"); kick(); }
+  }
   function loop(now) { raf = 0; if (S.destroyed || S.mode !== "anim") return;
+    if (now - lastActivity >= IDLE_MS) { S.paused.add("idle"); S.running = false; S.fps = 0; return; }
     if (shouldPause()) { S.running = false; S.fps = 0; return; }
-    if (lastRaf) { iv.push(now - lastRaf); if (iv.length > 40) iv.shift();
-      if (iv.length === 40) { const med = [...iv].sort((a, b) => a - b)[20]; if (med > SLOW_MS) { S.slow = true; S.slowMs = Math.round(med); } } }
+    if (lastRaf) {
+      ivBuf[ivCount++] = now - lastRaf;
+      if (ivCount === 40) {
+        ivSort.set(ivBuf); ivSort.sort();
+        const med = ivSort[20];
+        ivCount = 0;
+        if (med > SLOW_MS) { S.slow = true; S.slowMs = Math.round(med); }
+      }
+    }
     lastRaf = now;
     if (!animated()) { kick(); return; }
     raf = requestAnimationFrame(loop);
@@ -170,7 +184,7 @@ export function initLiquidBg(opts = {}) {
     if (want === "static") { cancelAnimationFrame(raf); raf = 0; S.mode = "static"; S.running = false; S.fps = 0; t = STATIC_T; mouse.push = mouse.tpush = 0; draw(); return; }
     if (S.mode === "static") t = Math.max(t, STATIC_T);
     S.mode = "anim"; if (shouldPause()) { S.running = false; S.fps = 0; return; }
-    if (!raf) { last = 0; lastRaf = 0; iv.length = 0; fpsT = performance.now(); fpsN = 0; S.running = true; raf = requestAnimationFrame(loop); } }
+    if (!raf) { last = 0; lastRaf = 0; ivCount = 0; fpsT = performance.now(); fpsN = 0; S.running = true; raf = requestAnimationFrame(loop); } }
   const redraw = () => { if (S.mode === "static") draw(); else kick(); };
 
   /* listeners (all removed by destroy) */
@@ -178,15 +192,18 @@ export function initLiquidBg(opts = {}) {
   const on = (tgt, ev, f, o) => { tgt.addEventListener(ev, f, o); offs.push(() => tgt.removeEventListener(ev, f, o)); };
   const mo = (tgt, f, o) => { const m = new MutationObserver(f); m.observe(tgt, o); offs.push(() => m.disconnect()); };
   function listen() {
-    on(document, "visibilitychange", kick);
+    on(document, "visibilitychange", () => { if (!document.hidden) { lastActivity = performance.now(); S.paused.delete("idle"); } kick(); });
     on(cv, "webglcontextlost", e => { e.preventDefault(); S.lost = true; fallback(); });
-    on(window, "scroll", () => { rect = null; }, {passive: true});
-    on(window, "pointermove", e => { if (S.mode !== "anim") return; const r = rect || (rect = cv.getBoundingClientRect());
+    on(window, "scroll", () => { rect = null; markActive(); }, {passive: true});
+    on(window, "pointerdown", markActive, {passive: true});
+    on(window, "keydown", markActive, {passive: true});
+    on(window, "wheel", markActive, {passive: true});
+    on(window, "pointermove", e => { markActive(); if (S.mode !== "anim") return; const r = rect || (rect = cv.getBoundingClientRect());
       mouse.tx = (e.clientX - r.left) * SCALE; mouse.ty = (r.bottom - e.clientY) * SCALE; mouse.tpush = 1; if (!mouse.seen) { mouse.x = mouse.tx; mouse.y = mouse.ty; mouse.seen = true; } }, {passive: true});
     const rmq = matchMedia("(prefers-reduced-motion: reduce)"), dmq = matchMedia("(prefers-color-scheme: dark)");
     on(rmq, "change", kick); on(dmq, "change", () => { applyTheme(); redraw(); });
     mo(document.documentElement, () => { applyTheme(); kick(); redraw(); }, {attributes: true, attributeFilter: ["data-theme", "class"]});
-    mo(document.body, () => { S.slow = false; kick(); }, {attributes: true, attributeFilter: ["data-tab"]});
+    mo(document.body, () => { S.slow = false; markActive(); kick(); }, {attributes: true, attributeFilter: ["data-tab"]});
     if (typeof ResizeObserver === "function") { const ro = new ResizeObserver(() => { size(); redraw(); }); ro.observe(cv); const c = opts.calm && opts.calm(); if (c) ro.observe(c);
       for (const el of opts.observe || []) ro.observe(el); offs.push(() => ro.disconnect()); }
     else on(window, "resize", () => { size(); redraw(); });
