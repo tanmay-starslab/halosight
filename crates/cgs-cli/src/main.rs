@@ -167,6 +167,39 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["latex", "csv"])]
         json: bool,
     },
+    /// Run Dual-Engine msaexp JWST NIRSpec MSA spectroscopy & redshift template fitting.
+    Msaexp {
+        /// JWST NIRSpec grating/filter (prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp).
+        #[arg(long, default_value = "prism_clear")]
+        grating: String,
+        /// Preset identifier (glass_z7_oiii, jades_gs_z14, gn_z11, ceers_z2_balmer, cosmos_z08_pa_alpha).
+        #[arg(long, default_value = "glass_z7_oiii")]
+        preset: String,
+        /// True redshift for synthetic NIRSpec MSA observation (0.05..=15.0).
+        #[arg(long, default_value_t = 7.20)]
+        redshift: f64,
+        /// Lower bound of redshift search grid (0.0..=14.9).
+        #[arg(long, default_value_t = 0.1)]
+        z_min: f64,
+        /// Upper bound of redshift search grid (0.1..=15.0).
+        #[arg(long, default_value_t = 15.0)]
+        z_max: f64,
+        /// Continuum SNR per pixel (2.0..=200.0).
+        #[arg(long, default_value_t = 18.0)]
+        snr: f64,
+        /// Nebular dust reddening E(B-V) in mag (0.0..=2.0).
+        #[arg(long, default_value_t = 0.12)]
+        dust_ebv: f64,
+        /// Emission-line strength scale factor (0.0..=10.0).
+        #[arg(long, default_value_t = 1.6)]
+        line_strength: f64,
+        /// Compact-source MSA shutter LSF scale factor (0.5..=2.5).
+        #[arg(long, default_value_t = 1.3)]
+        lsf_scale: f64,
+        /// Output full structured JSON result.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 fn escape_latex(input: &str) -> String {
@@ -972,6 +1005,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::Msaexp {
+            grating,
+            preset,
+            redshift,
+            z_min,
+            z_max,
+            snr,
+            dust_ebv,
+            line_strength,
+            lsf_scale,
+            json,
+        } => {
+            let parsed_grating = cgs_core::msaexp_toolkit::NirspecGrating::from_str_loose(&grating)
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown NIRSpec grating '{grating}'. Expected one of: prism_clear, g140m_f100lp, g235m_f170lp, g395m_f290lp"
+                    )
+                })?;
+            let req = cgs_core::msaexp_toolkit::MsaexpToolkitRequest {
+                preset_id: preset,
+                grating: parsed_grating,
+                true_redshift: redshift,
+                z_min,
+                z_max,
+                snr_continuum: snr,
+                dust_ebv,
+                line_strength,
+                lsf_scale,
+                ..Default::default()
+            };
+            let result = cgs_core::msaexp_toolkit::run_msaexp_toolkit(&req)
+                .map_err(|e| format!("msaexp error: {e}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "=== HaloSight msaexp JWST NIRSpec MSA ({}) ===",
+                    result.grating_label
+                );
+                println!(
+                    "z_spec = {:.4} +/- {:.4}  |  chi2_red = {:.2} (dof = {})  |  median R = {:.0}",
+                    result.z_spec, result.z_err, result.reduced_chi2, result.dof, result.median_lsf_r
+                );
+                if let (Some(ratio), Some(ebv)) = (result.balmer.ha_hb_ratio, result.balmer.ebv_mag) {
+                    println!(
+                        "Balmer decrement: H-alpha/H-beta = {:.2}  |  E(B-V) = {:.3} mag",
+                        ratio, ebv
+                    );
+                }
+                println!(
+                    "{:<12} {:>9} {:>9} {:>12} {:>7} {:>9}",
+                    "Line", "Rest(um)", "Obs(um)", "Flux(1e-18)", "SNR", "EW_r(A)"
+                );
+                for line in &result.lines {
+                    if !line.in_coverage {
+                        continue;
+                    }
+                    println!(
+                        "{:<12} {:>9.4} {:>9.4} {:>12.2} {:>7.1} {:>9.1}",
+                        line.label,
+                        line.rest_wave_um,
+                        line.obs_wave_um,
+                        line.flux_1e18_cgs,
+                        line.snr,
+                        line.ew_rest_angstrom
+                    );
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1420,5 +1522,40 @@ mod tests {
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--latex", "--csv", "--json"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "radial-stats", "--json"]).is_ok());
+    }
+
+    #[test]
+    fn test_msaexp_subcommand_parses_and_runs() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "msaexp",
+            "--grating",
+            "g235m_f170lp",
+            "--redshift",
+            "2.30",
+            "--z-min",
+            "1.5",
+            "--z-max",
+            "3.5",
+            "--json",
+        ])
+        .expect("cgs msaexp should parse");
+        match parsed.command {
+            Commands::Msaexp {
+                grating,
+                redshift,
+                z_min,
+                z_max,
+                json,
+                ..
+            } => {
+                assert_eq!(grating, "g235m_f170lp");
+                assert!((redshift - 2.30).abs() < 1e-9);
+                assert!((z_min - 1.5).abs() < 1e-9);
+                assert!((z_max - 3.5).abs() < 1e-9);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Msaexp"),
+        }
     }
 }

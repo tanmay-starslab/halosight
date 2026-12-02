@@ -91,6 +91,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "halotools",
     "lenstronomy",
     "mesa",
+    "msaexp",
     "phoebe",
     "ppxf",
     "prospector",

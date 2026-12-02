@@ -883,6 +883,46 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
       'sfrd',
     ],
   },
+  {
+    id: 'msaexp',
+    name: 'msaexp (JWST NIRSpec MSA)',
+    domain: 'synthetic-spectra',
+    domainLabel: 'JWST NIRSpec MSA Spectroscopy',
+    summary:
+      'JWST NIRSpec MSA PRISM/G140M/G235M/G395M optimal 1D extraction, wavelength-dependent LSF R(lambda), spline+line redshift fitting (z = 0 to 15), and Balmer decrement E(B-V).',
+    citation: 'Brammer (2022), Zenodo (gbrammer/msaexp); Jakobsen et al. (2022), A&A, 661, A80',
+    bibtex: `@software{Brammer2022msaexp,
+  author    = {Brammer, Gabriel},
+  title     = {msaexp: NIRSpec analysis tools},
+  year      = {2022},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.7299500},
+  url       = {https://github.com/gbrammer/msaexp}
+}`,
+    nativeEngineLabel: 'Instant Rust JWST NIRSpec MSA Core',
+    externalCodeName: 'msaexp (gbrammer/msaexp)',
+    installCmd: 'pip install msaexp astropy',
+    canonicalDeckFilename: 'run_msaexp.py',
+    supportsPopout: true,
+    deepLinkLabId: 'msaexp',
+    keywords: [
+      'msaexp',
+      'jwst',
+      'nirspec',
+      'msa',
+      'prism',
+      'g140m',
+      'g235m',
+      'g395m',
+      'redshift',
+      'z_spec',
+      'balmer',
+      'brammer',
+      'oiii',
+      'lya',
+      'pa-alpha',
+    ],
+  },
 ] as const;
 
 const registryMap = new Map<string, ExternalToolkitSpec>();
@@ -1465,6 +1505,20 @@ export function generateCanonicalDeckPreview(
         `sampler.run_mcmc(p0, 360, progress=False)`,
         `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3, nlive=60)`,
         `dsampler.run_nested(dlogz_init=0.10, print_progress=False)`,
+      ].join('\n');
+
+    case 'msaexp':
+      return [
+        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
+        `import msaexp.spectrum`,
+        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `spec, zgrid, chi2 = msaexp.spectrum.fit_redshift(`,
+        `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
+        `    z0=[0.1, 15.0],`,
+        `    nspline=6,`,
+        `    scale_disp=1.3,`,
+        `    is_prism=True,`,
+        `)`,
       ].join('\n');
 
     default:
