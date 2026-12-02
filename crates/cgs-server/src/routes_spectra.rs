@@ -82,11 +82,12 @@ pub struct CloudyModelsResponse {
     pub models: Vec<IonizationModelInfo>,
 }
 
-pub(crate) async fn cloudy_models_handler() -> Json<CloudyModelsResponse> {
-    Json(CloudyModelsResponse {
+pub(crate) async fn cloudy_models_handler(req_headers: axum::http::HeaderMap) -> Response {
+    let payload = CloudyModelsResponse {
         default_model: IonizationModel::default().id().to_string(),
         models: ionization_model_catalog(),
-    })
+    };
+    crate::json_cached_with_etag(&req_headers, &payload, "public, max-age=3600")
 }
 
 pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationModel, Box<Response>> {
@@ -1374,26 +1375,9 @@ pub(crate) async fn resolve_snapshot_for_request(
     box_size: Option<f64>,
 ) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
     if let Some(oid) = object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let oid_owned = oid.to_string();
-        let state_clone = state.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            state_clone.get_or_build_object_snapshot(
-                &oid_owned,
-                scale.as_deref(),
-                suite.as_deref(),
-                box_size,
-            )
-        })
-        .await
-        .map_err(|e| {
-            Box::new(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("Object snapshot worker failed: {e}") })),
-                )
-                    .into_response(),
-            )
-        })?;
+        let loaded = state
+            .get_or_build_object_snapshot_async(oid, scale.as_deref(), suite.as_deref(), box_size)
+            .await;
         return Ok((loaded, "rust-object-local".to_string()));
     }
 
