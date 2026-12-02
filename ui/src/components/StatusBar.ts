@@ -1,7 +1,9 @@
 import { store } from '../state/store';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
+import { settingsStore } from '../state/settingsStore';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
+import { MAP_2D_FIELD_BY_ID, mapStoreFieldTo2DField } from '../lib/fitsWorkspaceSync';
 import { getToolkitRegistry } from '../lib/toolkitRegistry';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -253,13 +255,14 @@ export class StatusBar {
   private telemetrySample: StatusBarTelemetrySample = { fps: null, renderer: 'WebGL2' };
   private map2DState: StatusBarMap2DState = {
     axis: 'XY',
-    fieldLabel: 'nH',
+    fieldLabel:
+      MAP_2D_FIELD_BY_ID[mapStoreFieldTo2DField(store.get().activeField)]?.label ?? 'O VI',
     liveSync: true,
     pvSlitActive: false,
   };
   private spectraState: StatusBarSpectraState = {
     activeIon: 'O VI',
-    frameMode: 'rest',
+    frameMode: settingsStore.get().velocityFrame === 'observed' ? 'obs' : 'rest',
   };
   private macroState: MacroStoreState = macroStore.get();
   private unsubStore: (() => void) | null = null;
@@ -267,6 +270,7 @@ export class StatusBar {
   private unsubWorkspace: (() => void) | null = null;
   private unsubSound: (() => void) | null = null;
   private unsubMacro: (() => void) | null = null;
+  private unsubSettings: (() => void) | null = null;
 
   constructor(actions: StatusBarActions = {}) {
     ensureStatusBarStyles();
@@ -299,6 +303,16 @@ export class StatusBar {
       this.macroState = mState;
       if (this.activeWorkspace === 'studio') {
         this.sync(store.get());
+      }
+    });
+    this.unsubSettings = settingsStore.subscribe((settings) => {
+      const nextFrame: SpectraFrameMode =
+        settings.velocityFrame === 'observed' ? 'obs' : 'rest';
+      if (this.spectraState.frameMode !== nextFrame) {
+        this.spectraState = { ...this.spectraState, frameMode: nextFrame };
+        if (this.activeWorkspace === 'spectra') {
+          this.sync(store.get());
+        }
       }
     });
   }
@@ -480,23 +494,32 @@ export class StatusBar {
       case 'cycle-axis': {
         const idx = PROJECTION_AXES.indexOf(this.map2DState.axis);
         const nextAxis = PROJECTION_AXES[(idx + 1) % PROJECTION_AXES.length];
-        this.map2DState = { ...this.map2DState, axis: nextAxis };
         tactileSound.playTab();
-        this.actions.onCycleProjectionAxis?.(nextAxis);
-        this.sync(st);
+        if (this.actions.onCycleProjectionAxis) {
+          this.actions.onCycleProjectionAxis(nextAxis);
+        } else {
+          this.map2DState = { ...this.map2DState, axis: nextAxis };
+          this.sync(st);
+        }
         break;
       }
       case 'toggle-live-sync':
-        this.map2DState = { ...this.map2DState, liveSync: !this.map2DState.liveSync };
-        tactileSound.playToggle(this.map2DState.liveSync);
-        this.actions.onToggleLive3DSync?.();
-        this.sync(st);
+        tactileSound.playToggle(!this.map2DState.liveSync);
+        if (this.actions.onToggleLive3DSync) {
+          this.actions.onToggleLive3DSync();
+        } else {
+          this.map2DState = { ...this.map2DState, liveSync: !this.map2DState.liveSync };
+          this.sync(st);
+        }
         break;
       case 'toggle-pv-slit':
-        this.map2DState = { ...this.map2DState, pvSlitActive: !this.map2DState.pvSlitActive };
-        tactileSound.playToggle(this.map2DState.pvSlitActive);
-        this.actions.onTogglePvSlit?.();
-        this.sync(st);
+        tactileSound.playToggle(!this.map2DState.pvSlitActive);
+        if (this.actions.onTogglePvSlit) {
+          this.actions.onTogglePvSlit();
+        } else {
+          this.map2DState = { ...this.map2DState, pvSlitActive: !this.map2DState.pvSlitActive };
+          this.sync(st);
+        }
         break;
       case 'export-fits':
         tactileSound.playClick();
@@ -508,9 +531,16 @@ export class StatusBar {
         break;
       case 'toggle-spectra-frame': {
         const nextFrame: SpectraFrameMode = this.spectraState.frameMode === 'rest' ? 'obs' : 'rest';
-        this.spectraState = { ...this.spectraState, frameMode: nextFrame };
         tactileSound.playTab();
-        this.actions.onToggleSpectraFrame?.(nextFrame);
+        if (this.actions.onToggleSpectraFrame) {
+          this.actions.onToggleSpectraFrame(nextFrame);
+        } else {
+          settingsStore.update({ velocityFrame: nextFrame === 'obs' ? 'observed' : 'rest' });
+        }
+        this.spectraState = {
+          ...this.spectraState,
+          frameMode: settingsStore.get().velocityFrame === 'observed' ? 'obs' : 'rest',
+        };
         this.sync(st);
         break;
       }
@@ -808,6 +838,8 @@ export class StatusBar {
     this.unsubSound = null;
     this.unsubMacro?.();
     this.unsubMacro = null;
+    this.unsubSettings?.();
+    this.unsubSettings = null;
     this.el.remove();
   }
 }

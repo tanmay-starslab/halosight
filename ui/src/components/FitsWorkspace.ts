@@ -36,10 +36,18 @@ import {
   prepareStretchContext,
 } from './Observatory2DInspector';
 
+export interface FitsWorkspaceStatusSnapshot {
+  axis: 'XY' | 'XZ' | 'YZ';
+  fieldLabel: string;
+  liveSync: boolean;
+  pvSlitActive: boolean;
+}
+
 export interface FitsWorkspaceOptions {
   onOpenIfuViewer?: (initialPath?: string) => void;
   onNotify?: (message: string, sub?: string) => void;
   onFitsChange?: (fitsPath: string | null) => void;
+  onStatusChange?: (status: FitsWorkspaceStatusSnapshot) => void;
 }
 
 interface BackendFieldMapResponse {
@@ -446,6 +454,7 @@ export class FitsWorkspace {
       isHostOpen: () => this.active,
       getActiveMap: () => this.currentMap,
       onRedraw: () => this.redrawCanvas(),
+      onToolChange: () => this.emitStatusChange(),
       onNotify: this.opts.onNotify,
     });
 
@@ -658,6 +667,27 @@ export class FitsWorkspace {
     }
   }
 
+  getStatusSnapshot(): FitsWorkspaceStatusSnapshot {
+    const snap = this.syncCtrl.getSnapshot();
+    const axis = snap.axis.toUpperCase() as 'XY' | 'XZ' | 'YZ';
+    const fieldLabel = MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field;
+    return {
+      axis,
+      fieldLabel,
+      liveSync: this.syncCtrl.isLiveSynced(),
+      pvSlitActive: this.inspector.getTool() === 'slit',
+    };
+  }
+
+  togglePvSlit(): void {
+    const nextTool = this.inspector.getTool() === 'slit' ? 'cursor' : 'slit';
+    this.inspector.setTool(nextTool);
+  }
+
+  private emitStatusChange(): void {
+    this.opts.onStatusChange?.(this.getStatusSnapshot());
+  }
+
   private syncToolbarUi(): void {
     const snap = this.syncCtrl.getSnapshot();
     const isSynced = this.syncCtrl.isLiveSynced();
@@ -675,6 +705,7 @@ export class FitsWorkspace {
     if (this.fieldSelectEl.value !== snap.field) {
       this.fieldSelectEl.value = snap.field;
     }
+    this.emitStatusChange();
   }
 
   setActive(next: boolean): void {

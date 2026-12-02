@@ -249,4 +249,35 @@ describe('Tactile Elevated Design System & Workbench Shell Revamp', () => {
       `Expected Light Crimson Coral accentText >= 4.5:1, got solid=${lightRatioSolid.toFixed(2)}:1 canvas=${lightRatioCanvas.toFixed(2)}:1`,
     );
   });
+
+  it('wires StatusBar 2D map state, spectra velocityFrame, ref-counted telemetry, and Tauri font CSP cleanly', () => {
+    const mainSrc = readUi('src/main.ts');
+    const fitsSrc = readUi('src/components/FitsWorkspace.ts');
+    const viewportSrc = readUi('src/components/Viewport3D.ts');
+    const tauriConf = readFileSync(resolve(uiRoot, '..', 'src-tauri', 'tauri.conf.json'), 'utf8');
+
+    // P1: 2D status state driven from FitsWorkspace snapshot & PV slit toggles cleanly
+    assert.match(fitsSrc, /getStatusSnapshot\(\)/);
+    assert.match(fitsSrc, /togglePvSlit\(\)/);
+    assert.match(mainSrc, /onStatusChange:\s*\(mapState\)\s*=>\s*statusBar\.setMap2DState\(mapState\)/);
+    assert.match(mainSrc, /statusBar\.setMap2DState\(fitsWorkspace\.getStatusSnapshot\(\)\)/);
+    assert.match(mainSrc, /onTogglePvSlit:\s*\(\)\s*=>\s*fitsWorkspaceRef\?\.togglePvSlit\(\)/);
+
+    // P1: Spectra frame toggles real settingsStore.velocityFrame (no dead DOM selector)
+    assert.match(mainSrc, /settingsStore\.update\(\{\s*velocityFrame:/);
+    assert.ok(
+      !mainSrc.includes('[data-spectra-frame]'),
+      'Dead [data-spectra-frame] selector must not be used in main.ts',
+    );
+    assert.match(statusBarSrc, /settingsStore\.subscribe/);
+
+    // P2: Ref-counted telemetry subscription keeps StatusBar FPS live across Perf HUD toggle
+    assert.match(viewportSrc, /telemetryConsumerKeys/);
+    assert.match(mainSrc, /viewport\.setTelemetrySubscribed\(true,\s*'status-bar'\)/);
+    assert.match(mainSrc, /viewport\.setTelemetrySubscribed\(visible,\s*'perf-hud'\)/);
+
+    // P2: Desktop CSP allows Google Fonts stylesheet + font files
+    assert.match(tauriConf, /style-src[^"]*https:\/\/fonts\.googleapis\.com/);
+    assert.match(tauriConf, /font-src[^"]*https:\/\/fonts\.gstatic\.com/);
+  });
 });

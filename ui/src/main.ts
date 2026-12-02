@@ -1329,11 +1329,7 @@ function bootstrap(): void {
       }
     },
     onToggleLive3DSync: () => fitsWorkspaceRef?.toggleLiveSync(),
-    onTogglePvSlit: () => {
-      fitsWorkspaceRef?.el
-        .querySelector<HTMLButtonElement>('[data-obs2d-tool="slit"], [data-tool="slit"]')
-        ?.click();
-    },
+    onTogglePvSlit: () => fitsWorkspaceRef?.togglePvSlit(),
     onExportFits: () => {
       fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]')?.click();
     },
@@ -1341,17 +1337,7 @@ function bootstrap(): void {
       fitsWorkspaceRef?.el.querySelector<HTMLButtonElement>('[data-action="export-png"]')?.click();
     },
     onToggleSpectraFrame: (nextFrame) => {
-      const frameBtn = spectra.el.querySelector<HTMLButtonElement>(
-        '[data-action="toggle-frame"], [data-spectra-frame]',
-      );
-      if (frameBtn) {
-        frameBtn.click();
-      } else {
-        showToast(
-          'Wavelength Frame',
-          nextFrame === 'obs' ? 'Observed frame display active' : 'Rest frame display active',
-        );
-      }
+      settingsStore.update({ velocityFrame: nextFrame === 'obs' ? 'observed' : 'rest' });
     },
     onOpenVoigtLab: () => openVoigtLab(),
     onExportSpectraCsv: () => spectra.exportCsv(),
@@ -1365,6 +1351,7 @@ function bootstrap(): void {
   viewport.onTelemetry(({ fps, renderer }) => {
     statusBar.setTelemetry({ fps, renderer });
   });
+  viewport.setTelemetrySubscribed(true, 'status-bar');
   const bgActivityDrawer = new BackgroundActivityDrawer(activityStore);
   bgActivityDrawer.attachTrigger(statusBar.getActivityTriggerEl());
   root.appendChild(bgActivityDrawer.el);
@@ -5673,7 +5660,7 @@ function bootstrap(): void {
     store.get().telemetry.voxelizeLatencyMs,
   );
   perfHud.onVisibilityChange((visible) => {
-    viewport.setTelemetrySubscribed(visible);
+    viewport.setTelemetrySubscribed(visible, 'perf-hud');
     if (perfToggleBtn) {
       perfToggleBtn.classList.toggle('active', visible);
       perfToggleBtn.setAttribute('aria-pressed', String(visible));
@@ -5712,8 +5699,10 @@ function bootstrap(): void {
     },
     onNotify: (msg, sub) => showToast(msg, sub),
     onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
+    onStatusChange: (mapState) => statusBar.setMap2DState(mapState),
   });
   fitsWorkspaceRef = fitsWorkspace;
+  statusBar.setMap2DState(fitsWorkspace.getStatusSnapshot());
   const studioWorkspace = new StudioWorkspace({
     actions: labsHubModal.getActions(),
   });

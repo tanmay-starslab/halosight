@@ -419,6 +419,7 @@ export class Viewport3D {
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
+  private telemetryConsumerKeys = new Set<string>();
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
@@ -1602,8 +1603,14 @@ export class Viewport3D {
     });
   }
 
-  setTelemetrySubscribed(enabled: boolean): void {
-    const next = Boolean(enabled);
+  setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
+    if (enabled) {
+      this.telemetryConsumerKeys.add(consumerKey);
+    } else {
+      this.telemetryConsumerKeys.delete(consumerKey);
+    }
+    const next = this.telemetryConsumerKeys.size > 0;
+    if (this.telemetrySubscribed === next) return;
     this.telemetrySubscribed = next;
     this.postRaw({ type: 'cgs:telemetry-subscribe', enabled: next });
   }
@@ -1685,6 +1692,7 @@ export class Viewport3D {
     this.telemetryListeners.clear();
     this.rayPickListeners.clear();
     this.roiListeners.clear();
+    this.telemetryConsumerKeys.clear();
     this.telemetrySubscribed = false;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
