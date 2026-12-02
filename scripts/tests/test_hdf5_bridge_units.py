@@ -332,6 +332,111 @@ def test_multishard_optional_field_mismatch_and_write_cgs1_guard():
             assert "bx_ug" in str(exc)
 
 
+def test_eagle_units_group_cgs_attrs_sfr_and_nested_elements():
+    # HDF5-01 & HDF5-02: EAGLE stores Mpc units in `Units`, SFR in g/s, and nested ElementAbundance/*
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "eagle_snap.hdf5")
+        h = 0.6777
+        a = 1.0
+        with h5py.File(p, "w") as f:
+            hdr = f.create_group("Header")
+            hdr.attrs["BoxSize"] = 25.0  # 25 cMpc/h
+            hdr.attrs["Redshift"] = 0.0
+            hdr.attrs["Time"] = a
+            hdr.attrs["HubbleParam"] = h
+            hdr.attrs["Omega0"] = 0.307
+            hdr.attrs["OmegaLambda"] = 0.693
+            u = f.create_group("Units")
+            u.attrs["UnitLength_in_cm"] = MPC_CM
+            u.attrs["UnitMass_in_g"] = 1.989e43
+            u.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+
+            pt0 = f.create_group("PartType0")
+            # 0.01 Mpc/h spacing -> 10 / h kpc physical (not 0.01 / h kpc!)
+            coords = np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.02, 0.0, 0.0], [0.03, 0.0, 0.0]])
+            ds_c = pt0.create_dataset("Coordinates", data=coords)
+            ds_c.attrs["CGSConversionFactor"] = MPC_CM
+            ds_c.attrs["aexp-scale-exponent"] = 1.0
+            ds_c.attrs["h-scale-exponent"] = -1.0
+            pt0.create_dataset("Velocities", data=np.zeros((4, 3)))
+            ds_rho = pt0.create_dataset("Density", data=np.full(4, 1.0e2))
+            ds_rho.attrs["CGSConversionFactor"] = 1.989e43 / (MPC_CM ** 3)
+            ds_rho.attrs["aexp-scale-exponent"] = -3.0
+            ds_rho.attrs["h-scale-exponent"] = 2.0
+            pt0.create_dataset("Masses", data=np.full(4, 1.0e-4))
+            pt0.create_dataset("Temperature", data=np.full(4, 1.5e4))
+            pt0.create_dataset("SmoothedMetallicity", data=np.full(4, 0.0127))
+            # 1.0 Msun/yr expressed in g/s
+            sfr_gs = br.MSUN_G / br.YR_TO_S
+            ds_sfr = pt0.create_dataset("StarFormationRate", data=np.full(4, sfr_gs))
+            ds_sfr.attrs["CGSConversionFactor"] = 1.0
+            ds_sfr.attrs["aexp-scale-exponent"] = 0.0
+            ds_sfr.attrs["h-scale-exponent"] = 0.0
+
+            eg = pt0.create_group("SmoothedElementAbundance")
+            eg.create_dataset("Hydrogen", data=np.full(4, 0.72))
+            eg.create_dataset("Carbon", data=np.full(4, 2.5e-3))
+            eg.create_dataset("Nitrogen", data=np.full(4, 7.0e-4))
+            eg.create_dataset("Oxygen", data=np.full(4, 6.0e-3))
+            eg.create_dataset("Neon", data=np.full(4, 1.2e-3))
+            eg.create_dataset("Magnesium", data=np.full(4, 7.0e-4))
+            eg.create_dataset("Silicon", data=np.full(4, 6.5e-4))
+            eg.create_dataset("Iron", data=np.full(4, 1.3e-3))
+
+        meta, arrays, _stars, _stats = br.load_parttype0_multifile(p)
+        assert meta["code_type"] == 4  # EAGLE
+        # Spacing must be ~14.756 kpc (0.01 Mpc / h), NOT 0.014756 kpc!
+        pos = np.stack([arrays["x_kpc"], arrays["y_kpc"], arrays["z_kpc"]], axis=1).astype(np.float64)
+        step_kpc = np.linalg.norm(pos[1] - pos[0])
+        np.testing.assert_allclose(step_kpc, 10.0 / h, rtol=1e-4)
+        # Density with Mpc units and X_H = 0.72
+        expected_rho = 1.0e2 * (1.989e43 / (MPC_CM ** 3)) * (h ** 2)
+        expected_nh = expected_rho * 0.72 / br.PROTON_MASS_G
+        np.testing.assert_allclose(arrays["nh_cm3"], expected_nh, rtol=1e-4)
+        # SFR converted from g/s -> 1.0 Msun/yr
+        np.testing.assert_allclose(arrays["sfr_msun_yr"], 1.0, rtol=1e-4)
+        # Per-element mass fractions extracted
+        np.testing.assert_allclose(arrays["elem_o_frac"], 6.0e-3, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_fe_frac"], 1.3e-3, rtol=1e-5)
+
+
+def test_fire2_mhd_bfield_gauss_to_ug_and_elements():
+    # HDF5-03 & HDF5-02: FIRE-2 MHD MagneticField is physical Gauss -> *1e6 uG (not AREPO 2.60*h/a^2)
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "fire2_mhd.hdf5")
+        z = 1.0
+        a = 0.5
+        h = 0.702
+        hdr = {
+            "BoxSize": 60000.0,
+            "Redshift": z,
+            "Time": a,
+            "HubbleParam": h,
+            "Omega0": 0.272,
+            "OmegaLambda": 0.728,
+            "Flag_Sfr": 1,
+            "Flag_Metals": 11,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        pt0 = _gas(n=4, coord=10.0)
+        # 5e-6 Gauss = 5.0 uG
+        pt0["MagneticField"] = np.tile([3.0e-6, 4.0e-6, 0.0], (4, 1))
+        # FIRE-2 11-col Metallicity: [Z_tot, He, C, N, O, Ne, Mg, Si, S, Ca, Fe]
+        met = np.tile([0.0127, 0.25, 2.1e-3, 6.5e-4, 5.8e-3, 1.1e-3, 6.8e-4, 6.2e-4, 3.0e-4, 6.0e-5, 1.1e-3], (4, 1))
+        pt0["Metallicity"] = met
+        _write(p, hdr, pt0=pt0)
+
+        meta, arrays, _stars, _stats = br.load_parttype0_multifile(p)
+        assert meta["code_type"] == 2  # GIZMO/FIRE-2
+        b_mag = np.sqrt(arrays["bx_ug"] ** 2 + arrays["by_ug"] ** 2 + arrays["bz_ug"] ** 2)
+        np.testing.assert_allclose(b_mag, 5.0, rtol=1e-4)
+        np.testing.assert_allclose(arrays["elem_c_frac"], 2.1e-3, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_o_frac"], 5.8e-3, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_fe_frac"], 1.1e-3, rtol=1e-5)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

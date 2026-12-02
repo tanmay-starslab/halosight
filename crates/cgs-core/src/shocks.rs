@@ -1002,6 +1002,7 @@ pub fn build_demo_icm_merger_snapshot() -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -1126,6 +1127,7 @@ pub fn build_demo_cgm_outflow_snapshot() -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: None,
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -1219,15 +1221,7 @@ pub struct RpsAnalysisResult {
     pub elapsed_ms: f64,
 }
 
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn norm3(v: [f64; 3]) -> f64 {
-    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-}
+use crate::math_util::{dot3, norm3};
 
 /// Analyze Gunn & Gott (1972) ram-pressure stripping and Jellyfish morphology for a snapshot.
 pub fn analyze_rps(
@@ -1891,6 +1885,7 @@ pub fn build_demo_jellyfish_snapshot() -> GasSnapshot {
         dust_msun: Vec::new(),
         stars: Some(stars),
         black_holes: None,
+        element_abundances: None,
     }
 }
 
@@ -2831,6 +2826,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         }
     }
 
@@ -2929,6 +2925,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
+            element_abundances: None,
         };
 
         let res = analyze_shocks(&snap, None, &ShockAnalysisRequest::default(), "shear");
@@ -3039,6 +3036,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: Some(stars),
             black_holes: None,
+            element_abundances: None,
         };
 
         // Pick P_ram corresponding to analytic R_strip = 8.5 kpc
@@ -3297,6 +3295,7 @@ mod tests {
             dust_msun: Vec::new(),
             stars: Some(stars),
             black_holes: None,
+            element_abundances: None,
         };
 
         // Pick P_ram intermediate between inner ring P_rest and outer ring P_rest
@@ -3406,6 +3405,7 @@ mod tests {
                 dust_msun: Vec::new(),
                 stars: None,
                 black_holes: None,
+                element_abundances: None,
             }
         };
 

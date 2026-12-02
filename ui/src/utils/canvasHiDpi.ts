@@ -154,3 +154,55 @@ export function observeElementResize(
   ro.observe(target);
   return ro;
 }
+
+export interface BindHiDpiCanvasResizeOptions {
+  /** Optional debounce interval in ms (default: 0 = immediate callback). */
+  debounceMs?: number;
+}
+
+/**
+ * Observe resize events on a canvas (or its parent container) and invoke `onRedraw`,
+ * returning a single idempotent cleanup function that disconnects the observer and
+ * clears any pending debounce timer.
+ */
+export function bindHiDpiCanvasResize(
+  canvas: HTMLCanvasElement | null | undefined,
+  onRedraw: () => void,
+  options: BindHiDpiCanvasResizeOptions = {},
+): () => void {
+  if (!canvas || typeof ResizeObserver === 'undefined') {
+    return () => {};
+  }
+  const debounceMs = Math.max(0, options.debounceMs ?? 0);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const schedule = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+    ? window.setTimeout.bind(window)
+    : setTimeout;
+  const cancel = typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+    ? window.clearTimeout.bind(window)
+    : clearTimeout;
+
+  const ro = new ResizeObserver(() => {
+    if (debounceMs <= 0) {
+      onRedraw();
+      return;
+    }
+    if (timer !== null) cancel(timer);
+    timer = schedule(() => {
+      timer = null;
+      onRedraw();
+    }, debounceMs);
+  });
+  ro.observe(canvas);
+
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (timer !== null) {
+      cancel(timer);
+      timer = null;
+    }
+    ro.disconnect();
+  };
+}

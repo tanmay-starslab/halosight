@@ -9,6 +9,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
+import { getPlotTheme } from '../utils/plotTheme';
 export type XrismSzTabId = 'spectrum' | 'sz_maps' | 'hydrostatic' | 'benchmarks';
 export type XrismPresetId =
   | 'perseus'
@@ -204,7 +205,6 @@ export interface XrismSzModalOptions {
   onClose?: () => void;
 }
 
-
 const CMAP_INFERNO: readonly RgbStop[] = [
   [10, 7, 26],
   [54, 15, 102],
@@ -293,64 +293,6 @@ const PRESET_DEFAULTS: Record<
     label: 'TNG-Cluster Active Snapshot',
   },
 };
-
-interface PlotTheme {
-  isLight: boolean;
-  bg: string;
-  panelBg: string;
-  border: string;
-  grid: string;
-  text: string;
-  textSec: string;
-  textMuted: string;
-  accent: string;
-  cyan: string;
-  emerald: string;
-  rose: string;
-  violet: string;
-  orange: string;
-  slate: string;
-}
-
-function getPlotTheme(): PlotTheme {
-  const isLight = store.get().theme === 'light';
-  if (isLight) {
-    return {
-      isLight: true,
-      bg: '#f8f8f5',
-      panelBg: '#ffffff',
-      border: 'rgba(17, 19, 24, 0.22)',
-      grid: 'rgba(17, 19, 24, 0.10)',
-      text: '#111318',
-      textSec: '#2c313c',
-      textMuted: '#4b515e',
-      accent: '#9a6508',
-      cyan: '#0369a1',
-      emerald: '#15803d',
-      rose: '#be123c',
-      violet: '#6d28d9',
-      orange: '#c2410c',
-      slate: '#475569',
-    };
-  }
-  return {
-    isLight: false,
-    bg: '#090b10',
-    panelBg: '#0d1017',
-    border: 'rgba(255, 255, 255, 0.16)',
-    grid: 'rgba(255, 255, 255, 0.08)',
-    text: '#f4f5f7',
-    textSec: '#c4cbd8',
-    textMuted: '#8d96a8',
-    accent: '#eab308',
-    cyan: '#38bdf8',
-    emerald: '#4ade80',
-    rose: '#fb7185',
-    violet: '#a78bfa',
-    orange: '#fb923c',
-    slate: '#94a3b8',
-  };
-}
 
 export class XrismSzModal {
   private _focusTrap: ModalFocusTrap | null = null;

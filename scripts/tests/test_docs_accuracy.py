@@ -92,8 +92,8 @@ class TestDocsAccuracy(unittest.TestCase):
 
         reg_ts = (ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts").read_text(encoding="utf-8")
         toolkit_ids = re.findall(r"^\s+id:\s*['\"]([^'\"]+)['\"]", reg_ts, re.MULTILINE)
-        self.assertEqual(len(toolkit_ids), 46)
-        self.assertIn("46/46 Dual-Engine", guide)
+        self.assertEqual(len(toolkit_ids), 47)
+        self.assertIn("47/47 Dual-Engine", guide)
 
         # Verify all 11 previously omitted toolkits + newest toolkits are documented in GUIDE.md
         for token in (
@@ -142,11 +142,14 @@ class TestDocsAccuracy(unittest.TestCase):
         main_ts = _strip_ts_comments((ROOT / "ui" / "src" / "main.ts").read_text(encoding="utf-8"))
         lazy_modal_count = len(re.findall(r"\bcreateLazyModal\s*\(", main_ts))
 
+        labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
+        total_tools = sum(Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts)).values())
+
         self.assertIn(f"{pub_mod_count} public modules", citation)
         self.assertIn(f"{server_rs_count}-file Tokio/Axum", citation)
         self.assertIn(f"{lazy_modal_count} registered lazy-split modals", citation)
-        self.assertIn("46 Dual-Engine Astronomy Toolkits", citation)
-        self.assertIn("114 Labs Hub", citation)
+        self.assertIn("47 Dual-Engine Astronomy Toolkits", citation)
+        self.assertIn(f"{total_tools} Labs Hub", citation)
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
         self.assertIn("6-Style live-switchable Icon System", citation)
 
