@@ -35,8 +35,8 @@ pub const R_SUN_KPC: f64 = 8.2;
 /// Solar vertical height above the Galactic midplane (Bennett & Bovy 2019), kpc.
 pub const Z_SUN_KPC: f64 = 0.0208;
 
-/// Critical density of the Universe at z = 0 (Planck 2018, H0 = 67.4 km/s/Mpc) in M_sun / kpc^3.
-pub const RHO_CRIT_Z0_MSUN_KPC3: f64 = 126.05;
+/// Critical density of the Universe at z = 0 (Planck 2018, H0 = 67.36 km/s/Mpc) in M_sun / kpc^3.
+pub const RHO_CRIT_Z0_MSUN_KPC3: f64 = crate::cosmology::PLANCK18_RHO_CRIT_0_MSUN_KPC3;
 
 /// Default Miyamoto-Nagai disk mass (M_sun).
 pub const DEFAULT_M_DISK_MSUN: f64 = 6.8e10;
