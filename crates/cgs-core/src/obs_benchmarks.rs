@@ -384,10 +384,10 @@ fn build_cos_halos() -> ObsSurvey {
         id: "cos_halos".to_string(),
         name: "COS-Halos (Tumlinson+11; Werk+13)".to_string(),
         short_label: "COS-Halos (Tumlinson+11)".to_string(),
-        citation: "Tumlinson et al. 2011, Science 334, 948; Tumlinson et al. 2013, ApJ 777, 59; Werk et al. 2013, ApJS 204, 17".to_string(),
+        citation: "Tumlinson et al. 2011, Science 334, 948; Tumlinson et al. 2013, ApJ 777, 59; Werk et al. 2013, ApJS 204, 17; C IV comparisons: Bordoloi et al. 2014, ApJ 796, 136; Burchett et al. 2016, ApJ 832, 124".to_string(),
         bibcode: "2011Sci...334..948T".to_string(),
         doi: Some("10.1126/science.1209840".to_string()),
-        bibtex: "@ARTICLE{2011Sci...334..948T,\n  author = {{Tumlinson}, Jason and {Thom}, Christopher and {Werk}, Jessica K. and {Prochaska}, J. Xavier and {Tripp}, Todd M. and {Weinberg}, David H. and {Peeples}, Molly S. and {O'Meara}, John M. and {Oppenheimer}, Benjamin D. and {Meiring}, Joseph D. and {Katz}, Neal S. and {Dav{\\'e}}, Romeel and {Ford}, Amanda Brady and {Sembach}, Kenneth R.},\n  title = \"{The Large, Oxygen-Rich Halos of Star-Forming Galaxies Are a Major Reservoir of Galactic Metals}\",\n  journal = {Science},\n  year = 2011,\n  volume = {334},\n  number = {6058},\n  pages = {948},\n  doi = {10.1126/science.1209840}\n}".to_string(),
+        bibtex: "@ARTICLE{2011Sci...334..948T,\n  author = {{Tumlinson}, Jason and {Thom}, Christopher and {Werk}, Jessica K. and {Prochaska}, J. Xavier and {Tripp}, Todd M. and {Weinberg}, David H. and {Peeples}, Molly S. and {O'Meara}, John M. and {Oppenheimer}, Benjamin D. and {Meiring}, Joseph D. and {Katz}, Neal S. and {Dav{\\'e}}, Romeel and {Ford}, Amanda Brady and {Sembach}, Kenneth R.},\n  title = \"{The Large, Oxygen-Rich Halos of Star-Forming Galaxies Are a Major Reservoir of Galactic Metals}\",\n  journal = {Science},\n  year = 2011,\n  volume = {334},\n  number = {6058},\n  pages = {948},\n  doi = {10.1126/science.1209840}\n}\n@ARTICLE{2014ApJ...796..136B,\n  author = {{Bordoloi}, Rongmon and {Tumlinson}, Jason and {Werk}, Jessica K. and {Oppenheimer}, Benjamin D. and {Peeples}, Molly S. and {Prochaska}, J. Xavier and {Tripp}, Todd M. and {Katz}, Neal and {Dav{\\'e}}, Romeel and {Fox}, Andrew J. and {Thom}, Christopher and {Ford}, Amanda Brady and {Weinberg}, David H. and {Burchett}, Joseph N. and {Kollmeier}, Juna A.},\n  title = \"{The COS-Dwarfs Survey: The Carbon Reservoir around Sub-L* Galaxies}\",\n  journal = {\\apj},\n  year = 2014,\n  volume = {796},\n  number = {2},\n  eid = {136},\n  pages = {136},\n  doi = {10.1088/0004-637X/796/2/136}\n}\n@ARTICLE{2016ApJ...832..124B,\n  author = {{Burchett}, Joseph N. and {Tripp}, Todd M. and {Bordoloi}, Rongmon and {Werk}, Jessica K. and {Prochaska}, J. Xavier and {Tumlinson}, Jason and {Willmer}, Christopher N. A. and {O'Meara}, John and {Katz}, Neal},\n  title = \"{A Deep Search for Faint Galaxies Associated with Very Low-redshift C IV Absorbers. III. The Mass- and Environment-dependent Circumgalactic Medium}\",\n  journal = {\\apj},\n  year = 2016,\n  volume = {832},\n  number = {2},\n  eid = {124},\n  pages = {124},\n  doi = {10.3847/0004-637X/832/2/124}\n}".to_string(),
         redshift_range: "0.14 - 0.36".to_string(),
         domain: ObsDomain::CgmRadial,
         x_label: "b / R_vir".to_string(),
@@ -2390,6 +2390,16 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
                 "z > 0.16 sightline '{lbl}' cannot have COS FUV C IV"
             );
         }
+        assert!(
+            cos_halos.citation.contains("Bordoloi et al. 2014")
+                && cos_halos.citation.contains("Burchett et al. 2016"),
+            "COS-Halos citation must include Bordoloi+14 and Burchett+16 for C IV comparisons"
+        );
+        assert!(
+            cos_halos.bibtex.contains("2014ApJ...796..136B")
+                && cos_halos.bibtex.contains("2016ApJ...832..124B"),
+            "COS-Halos BibTeX must include Bordoloi+14 and Burchett+16 entries"
+        );
 
         // 2. TNG-Cluster (Lehle+24): every advertised (ion, sub_sample) has both points and a band
         let tng = surveys

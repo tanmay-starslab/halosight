@@ -130,7 +130,7 @@ pub fn validate_catalog_path_confined(
 
 /// Validate a user-supplied catalog file or directory path against default allowed data roots.
 pub fn validate_catalog_path(raw: &str) -> Result<PathBuf, String> {
-    let allowed_roots = crate::security::allowed_data_roots(None, false);
+    let allowed_roots = crate::security::allowed_data_roots(None, true);
     validate_catalog_path_confined(raw, &allowed_roots)
 }
 
@@ -576,7 +576,7 @@ pub async fn catalog_inspect_handler(
     Json(req): Json<CatalogInspectRequest>,
 ) -> Response {
     let path = req.path;
-    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
     let res = tokio::task::spawn_blocking(move || inspect_catalog_blocking(&path, &allowed_roots))
         .await;
     match res {
@@ -599,7 +599,7 @@ pub async fn catalog_load_handler(
     Json(req): Json<CatalogLoadRequest>,
 ) -> Response {
     let state_clone = state.clone();
-    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), false);
+    let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
     let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let new_tables = load_catalog_tables_blocking(&req, &allowed_roots)?;
         let mut combined = if req.append {
@@ -1039,7 +1039,7 @@ mod tests {
             demo_bundle: None,
             max_rows: None,
         };
-        let allowed_roots = crate::security::allowed_data_roots(None, false);
+        let allowed_roots = crate::security::allowed_data_roots(None, true);
         let cap_err = load_catalog_tables_blocking(&req, &allowed_roots)
             .expect_err("more than MAX_CATALOG_FILES paths must be rejected");
         assert!(
