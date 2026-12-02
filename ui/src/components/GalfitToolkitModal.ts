@@ -274,17 +274,22 @@ function ensureGalfitStyles(): void {
       background: #eef1f5;
     }
     .gf-btn-primary {
-      background: #0284c7;
-      border-color: #0284c7;
+      background: #0369a1;
+      border-color: #0369a1;
       color: #ffffff;
     }
     .gf-btn-primary:hover {
-      background: #0369a1;
+      background: #075985;
+      border-color: #075985;
     }
     [data-theme='light'] .gf-btn-primary {
       background: #0369a1;
       border-color: #0369a1;
       color: #ffffff;
+    }
+    [data-theme='light'] .gf-btn-primary:hover {
+      background: #075985;
+      border-color: #075985;
     }
     .gf-body {
       flex: 1 1 auto;

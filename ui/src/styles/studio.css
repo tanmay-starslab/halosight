@@ -39909,9 +39909,14 @@ html[data-font-scale='120'] {
 }
 
 .enzo-btn-primary {
-  background: #0284c7;
-  border-color: #0284c7;
+  background: #0369a1;
+  border-color: #0369a1;
   color: #ffffff;
+}
+
+.enzo-btn-primary:hover {
+  background: #075985;
+  border-color: #075985;
 }
 
 .enzo-close {
