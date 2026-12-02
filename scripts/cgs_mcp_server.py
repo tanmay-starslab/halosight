@@ -44,6 +44,7 @@ _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
+    "agama",
     "arepo-sublink",
     "athena",
     "bagpipes",
@@ -60,6 +61,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "galpy-gala",
     "gizmo-fire",
     "halotools",
+    "grizli",
     "lenstronomy",
     "linetools",
     "mesa",
@@ -67,6 +69,7 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "msaexp",
     "phoebe",
     "pianistpy",
+    "powderday",
     "ppxf",
     "prospector",
     "pyigm",
@@ -74,10 +77,12 @@ CANONICAL_TOOLKIT_SLUGS: Tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
     "skirt",
+    "smart",
     "swift",
     "thor",
     "trident-yt",
@@ -305,6 +310,29 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "halosight_powderday_run": {
+        "name": "halosight_powderday_run",
+        "description": "Run the Dual-Engine Powderday/Firefly 3D dust radiative transfer, multi-band mock imaging (UV/Optical/JWST/ALMA), and Firefly full-spectrum chi^2 stellar population inversion solver via POST /api/toolkits/powderday/run.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Preset ID (fire2_m12i_z0, tng50_starburst_z2, simba_smg_z3, fire2_dwarf_z6)."},
+                "snapshot_suite": {"type": "string", "enum": ["fire2", "illustris_tng", "gizmo_simba", "custom"]},
+                "log10_mstar_msun": {"type": "number", "description": "Total stellar mass log10(M_star/M_sun)."},
+                "sfr_msun_yr": {"type": "number", "description": "Star formation rate in M_sun/yr."},
+                "metallicity_z_solar": {"type": "number", "description": "Metallicity Z/Z_sun."},
+                "dust_to_metals_ratio": {"type": "number", "description": "Dust-to-metals ratio DTM."},
+                "inclination_deg": {"type": "number", "description": "Viewing inclination in degrees (0-90)."},
+                "redshift": {"type": "number", "description": "Cosmological redshift z."},
+                "dust_law": {"type": "string", "enum": ["draine_mw", "calzetti", "smc"]},
+                "firefly_snr": {"type": "number", "description": "Firefly optical spectrum S/N per pixel."},
+                "payload": {"type": "object", "description": "Optional full Powderday/Firefly request payload."},
+            },
+        },
+    },
     "halosight_pyigm_run": {
         "name": "halosight_pyigm_run",
         "description": (
@@ -342,6 +370,34 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "halosight_grizli_run": {
+        "name": "halosight_grizli_run",
+        "description": (
+            "Run Dual-Engine grizli JWST NIRISS/NIRCam WFSS & HST WFC3 slitless 2D dispersed grism "
+            "forward-modeling, contamination subtraction, joint 2D p(z) fitting, and 2D emission-line "
+            "maps (H-alpha, [OIII], [OII]) via POST /api/toolkits/grizli/run."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Preset ID (niriss_glass_z185, nircam_fresco_z52, nircam_eiger_z61, hst_wfc3_g141_z135)."},
+                "grism": {"type": "string", "enum": ["niriss_gr150r", "niriss_gr150c", "nircam_wfss_f356w", "nircam_wfss_f444w", "hst_wfc3_g102", "hst_wfc3_g141"]},
+                "z_true": {"type": "number", "description": "Target galaxy redshift z_true."},
+                "z_min": {"type": "number", "description": "Minimum redshift for p(z) scan."},
+                "z_max": {"type": "number", "description": "Maximum redshift for p(z) scan."},
+                "position_angles_deg": {"type": "array", "items": {"type": "number"}, "description": "Observing position angles in degrees (1-4 entries)."},
+                "contam_strength": {"type": "number", "description": "Relative contamination flux strength."},
+                "r_eff_arcsec": {"type": "number", "description": "Continuum morphological half-light radius in arcsec."},
+                "line_flux_ha_1e17": {"type": "number", "description": "H-alpha flux in 1e-17 erg s^-1 cm^-2."},
+                "line_flux_oiii_1e17": {"type": "number", "description": "[OIII] 5007 flux in 1e-17 erg s^-1 cm^-2."},
+                "line_flux_oii_1e17": {"type": "number", "description": "[OII] 3727 flux in 1e-17 erg s^-1 cm^-2."},
+                "payload": {"type": "object", "description": "Optional full grizli request payload."},
+            },
+        },
+    },
     "halosight_linetools_run": {
         "name": "halosight_linetools_run",
         "description": (
@@ -368,6 +424,37 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "resolving_power": {"type": "number", "description": "Spectrograph resolving power R."},
                 "snr": {"type": "number", "description": "Continuum signal-to-noise ratio per pixel."},
                 "catalog_query": {"type": "string", "description": "Optional Morton03/Cashman17 catalog filter."},
+                "payload": {"type": "object", "description": "Optional raw request payload override."},
+            },
+        },
+    },
+    "halosight_rascas_run": {
+        "name": "halosight_rascas_run",
+        "description": (
+            "Run Dual-Engine RASCAS/COLT cosmological resonant-line MCRT (Ly-alpha, Mg II, C IV) "
+            "and mock MUSE/KCWI 3D IFU cube synthesis, narrowband SB & moment-1/2 maps, "
+            "blue/red peak asymmetry diagnostics, and escape fraction f_esc via POST /api/toolkits/rascas/run."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Curated preset ID (e.g. 'muse_lya_outflow_z3')."},
+                "line": {"type": "string", "enum": ["lya", "mgii", "civ"], "description": "Resonant emission line."},
+                "instrument": {
+                    "type": "string",
+                    "enum": ["muse_wide", "muse_deep", "kcwi_medium", "kcwi_small"],
+                    "description": "IFU instrument PSF/LSF preset.",
+                },
+                "redshift": {"type": "number", "description": "Halo systemic redshift z (0.05..10)."},
+                "log_nhi_cm2": {"type": "number", "description": "log10(N_HI / cm^-2) (16..22)."},
+                "v_exp_kms": {"type": "number", "description": "Radial outflow (>0) or inflow (<0) velocity in km/s."},
+                "v_turb_kms": {"type": "number", "description": "Turbulent velocity dispersion in km/s."},
+                "temperature_k": {"type": "number", "description": "Gas kinetic temperature in K."},
+                "tau_dust": {"type": "number", "description": "Dust absorption optical depth (0..5)."},
+                "halo_scale_kpc": {"type": "number", "description": "Exponential CGM halo scale length in kpc."},
                 "payload": {"type": "object", "description": "Optional raw request payload override."},
             },
         },
@@ -419,6 +506,32 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                     "type": "object",
                     "description": "Optional full JSON payload forwarded to /api/camels/export.",
                 },
+            },
+        },
+    },
+    "halosight_smart_run": {
+        "name": "halosight_smart_run",
+        "description": "Run Dual-Engine SMART (ch-var/SMART) Bayesian MCMC radiative-transfer SED fitting for JWST-era galaxies via POST /api/toolkits/smart/run.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {
+                    "type": "string",
+                    "description": "Curated JWST-era preset ID (e.g. 'ceers_obscured_agn', 'jwst_highz_starburst', 'little_red_dot_z5').",
+                },
+                "redshift": {"type": "number", "description": "Galaxy redshift z in [0.0, 15.0]."},
+                "n_walkers": {"type": "integer", "description": "Even number of MCMC ensemble walkers (8..32)."},
+                "n_steps": {"type": "integer", "description": "Number of MCMC steps per walker (100..1200)."},
+                "seed": {"type": "integer", "description": "Deterministic PRNG seed."},
+                "photometry": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Optional observed broadband photometry list ({band, flux_ujy, err_ujy}).",
+                },
+                "payload": {"type": "object", "description": "Optional raw request payload override."},
             },
         },
     },
@@ -692,6 +805,46 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "continuum_basis": {"type": "string", "enum": ["legendre", "polynomial"], "description": "Continuum fitting polynomial basis."},
                 "prefer_python_bridge": {"type": "boolean", "description": "Prefer local Python rbcodes bridge when available."},
                 "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/toolkits/rbcodes/run."},
+            },
+        },
+    },
+    "halosight_agama_run": {
+        "name": "halosight_agama_run",
+        "description": (
+            "Run the Dual-Engine Agama action-angle galactic dynamics solver "
+            "(Staeckel-fudge J_r/J_z/J_phi, DoublePowerLaw & QuasiIsothermal f(J), "
+            "iterative self-consistent bulge+disk+halo potential-density model, "
+            "rotation curve & velocity ellipsoid profiles, and seeded mock stars) via "
+            "POST /api/toolkits/agama/run."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "preset_id": {"type": "string", "description": "Optional preset ID (e.g., mw_mcmillan_qiso)."},
+                "df_kind": {
+                    "type": "string",
+                    "enum": ["quasi_isothermal", "double_power_law"],
+                    "description": "Action-based distribution function family.",
+                },
+                "bulge_mass_msun": {"type": "number", "description": "Hernquist bulge mass in M_sun."},
+                "disk_mass_msun": {"type": "number", "description": "Miyamoto-Nagai disk mass in M_sun."},
+                "halo_mass_msun": {"type": "number", "description": "NFW dark halo characteristic mass in M_sun."},
+                "disk_scale_r_kpc": {"type": "number", "description": "Disk radial scale length in kpc."},
+                "disk_scale_z_kpc": {"type": "number", "description": "Disk vertical scale height in kpc."},
+                "halo_scale_kpc": {"type": "number", "description": "NFW dark halo scale radius in kpc."},
+                "sigma_r0_kms": {"type": "number", "description": "Central radial dispersion sigma_r0 in km/s."},
+                "sigma_z0_kms": {"type": "number", "description": "Central vertical dispersion sigma_z0 in km/s."},
+                "n_iterations": {"type": "integer", "description": "Self-consistent iterations (1..15)."},
+                "n_radial": {"type": "integer", "description": "Radial profile grid points (16..160)."},
+                "n_particles": {"type": "integer", "description": "Mock phase-space stars to sample (64..4000)."},
+                "seed": {"type": "integer", "description": "Deterministic PRNG seed."},
+                "payload": {
+                    "type": "object",
+                    "description": "Optional full JSON payload forwarded to /api/toolkits/agama/run.",
+                },
             },
         },
     },
@@ -1457,6 +1610,19 @@ class CgsMcpServer:
                         payload[k] = v
             else:
                 payload = dict(arguments)
+        elif tool_name == "halosight_agama_run":
+            http_method = "POST"
+            path = "/api/toolkits/agama/run"
+            raw_payload = arguments.get("payload")
+            if raw_payload is not None:
+                if not isinstance(raw_payload, dict):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_agama_run 'payload' must be an object")
+                payload = dict(raw_payload)
+                for k, v in arguments.items():
+                    if k != "payload" and k not in payload:
+                        payload[k] = v
+            else:
+                payload = dict(arguments)
         elif tool_name in (
             "halosight_camels_export",
             "halosight_galapy_run",
@@ -1465,16 +1631,22 @@ class CgsMcpServer:
             "halosight_linetools_run",
             "halosight_msaexp_run",
             "halosight_rbcodes_run",
+            "halosight_rascas_run",
+            "halosight_smart_run",
             "halosight_thor_run",
             "halosight_voigtfit_run",
             "halosight_maps_render",
             "halosight_maps_fits",
             "halosight_maps_panel_grid",
             "halosight_halox_run",
+            "halosight_powderday_run",
+            "halosight_grizli_run",
             "halosight_pyigm_run",
         ):
             endpoint_map = {
                 "halosight_halox_run": "/api/toolkits/halox/run",
+                "halosight_powderday_run": "/api/toolkits/powderday/run",
+                "halosight_grizli_run": "/api/toolkits/grizli/run",
                 "halosight_camels_export": "/api/camels/export",
                 "halosight_galapy_run": "/api/toolkits/galapy/run",
                 "halosight_galax_run": "/api/toolkits/galax/run",
@@ -1482,6 +1654,8 @@ class CgsMcpServer:
                 "halosight_linetools_run": "/api/toolkits/linetools/run",
                 "halosight_msaexp_run": "/api/toolkits/msaexp/run",
                 "halosight_rbcodes_run": "/api/toolkits/rbcodes/run",
+                "halosight_rascas_run": "/api/toolkits/rascas/run",
+                "halosight_smart_run": "/api/toolkits/smart/run",
                 "halosight_thor_run": "/api/toolkits/thor/run",
                 "halosight_voigtfit_run": "/api/toolkits/voigtfit/run",
                 "halosight_maps_render": "/api/maps/render",

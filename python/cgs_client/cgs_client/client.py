@@ -82,6 +82,7 @@ def _json_dumps_strict(obj: Any) -> str:
     return json.dumps(obj, allow_nan=False)
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
+    "agama",
     "arepo-sublink",
     "athena",
     "bagpipes",
@@ -97,6 +98,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "galapy",
     "galpy-gala",
     "gizmo-fire",
+    "grizli",
     "halotools",
     "halox",
     "lenstronomy",
@@ -105,6 +107,7 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "msaexp",
     "phoebe",
     "pianistpy",
+    "powderday",
     "ppxf",
     "prospector",
     "pyigm",
@@ -112,10 +115,12 @@ CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "pyneb",
     "radex",
     "ramses",
+    "rascas",
     "rbcodes",
     "rebound",
     "rockstar",
     "skirt",
+    "smart",
     "swift",
     "thor",
     "trident-yt",
@@ -1362,6 +1367,34 @@ class CgsClient:
         """Alias for `halox_run` (`POST /api/toolkits/halox/run`)."""
         return self.halox_run(payload, **kwargs)
 
+    def powderday_status(self) -> dict[str, Any]:
+        """Query Dual-Engine Powderday/Firefly native dust-RT and optional Python bridge status."""
+        return self.toolkit_status("powderday")
+
+    def powderday_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine Powderday/Firefly 3D dust-RT, mock imaging, and Firefly full-spectrum inversion."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("powderday", body)
+
+    def grizli_status(self) -> dict[str, Any]:
+        """Query Dual-Engine grizli JWST/HST slitless grism bridge readiness (`GET /api/toolkits/grizli/status`)."""
+        return self.toolkit_status("grizli")
+
+    def grizli_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine grizli multi-PA 2D grism forward-modeling, p(z) fitting, and 2D line maps."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("grizli", body)
+
     def msaexp_status(self) -> dict[str, Any]:
         """Query Dual-Engine msaexp JWST NIRSpec MSA bridge readiness (`GET /api/toolkits/msaexp/status`)."""
         return self.toolkit_status("msaexp")
@@ -1428,6 +1461,20 @@ class CgsClient:
         """Alias for `pianistpy_run` (`POST /api/toolkits/pianistpy/run`)."""
         return self.pianistpy_run(payload, **kwargs)
 
+    def agama_status(self) -> dict[str, Any]:
+        """Query Dual-Engine Agama native & local Python `agama` bridge availability (`GET /api/toolkits/agama/status`)."""
+        return self.toolkit_status("agama")
+
+    def agama_run(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine Agama Staeckel-fudge action-angle & self-consistent galaxy solver (`POST /api/toolkits/agama/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("agama", body)
+
     def linetools_status(self) -> dict[str, Any]:
         """Check Dual-Engine linetools availability (`GET /api/toolkits/linetools/status`)."""
         return self.toolkit_status("linetools")
@@ -1449,6 +1496,34 @@ class CgsClient:
     ) -> dict[str, Any]:
         """Alias for `run_linetools` (`POST /api/toolkits/linetools/run`)."""
         return self.run_linetools(payload, **kwargs)
+
+    def rascas_status(self) -> dict[str, Any]:
+        """Check Dual-Engine RASCAS/COLT availability (`GET /api/toolkits/rascas/status`)."""
+        return self.toolkit_status("rascas")
+
+    def run_rascas(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine RASCAS/COLT resonant-line MCRT & mock MUSE/KCWI IFU cube synthesis (`POST /api/toolkits/rascas/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("rascas", body)
+
+    def smart_status(self) -> dict[str, Any]:
+        """Check Dual-Engine SMART availability (`GET /api/toolkits/smart/status`)."""
+        return self.toolkit_status("smart")
+
+    def run_smart(
+        self,
+        payload: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Dual-Engine SMART Bayesian MCMC radiative-transfer SED fit (`POST /api/toolkits/smart/run`)."""
+        body: dict[str, Any] = dict(payload) if payload is not None else {}
+        body.update(kwargs)
+        return self.toolkit_run("smart", body)
 
     def voigtfit_status(self) -> dict[str, Any]:
         """Query Dual-Engine VoigtFit native/Python bridge status (`GET /api/toolkits/voigtfit/status`)."""

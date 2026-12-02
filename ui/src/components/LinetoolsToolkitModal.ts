@@ -5,6 +5,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS } from '../utils/typography';
 
 export interface AtomicTransition {
   id: string;
@@ -1314,7 +1315,7 @@ export class LinetoolsToolkitModal {
 
       // Transition label & AODM summary
       ctx.fillStyle = light ? '#0f172a' : '#f1f5f9';
-      ctx.font = '600 11px system-ui, -apple-system, sans-serif';
+      ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.fillText(a.transition.id, padL + 8, yTop + 14);
 
@@ -1325,7 +1326,7 @@ export class LinetoolsToolkitModal {
 
       // Y-axis ticks (0 and 1)
       ctx.fillStyle = light ? '#475569' : '#94a3b8';
-      ctx.font = '10px system-ui, -apple-system, sans-serif';
+      ctx.font = `10px ${UI_SANS}`;
       ctx.textAlign = 'right';
       ctx.fillText('1.0', padL - 6, yOf(1.0) + 3);
       ctx.fillText('0.0', padL - 6, yOf(0.0) + 3);
@@ -1333,7 +1334,7 @@ export class LinetoolsToolkitModal {
 
     // Bottom velocity axis
     ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let k = 0; k <= 4; k++) {
       const v = vMin + (k / 4) * (vMax - vMin);
@@ -1411,14 +1412,14 @@ export class LinetoolsToolkitModal {
       ctx.fillStyle = palette[idx % palette.length];
       ctx.fillRect(lx, ly - 8, 10, 3);
       ctx.fillStyle = light ? '#0f172a' : '#e2e8f0';
-      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+      ctx.font = `600 10px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.fillText(a.transition.id, lx + 14, ly - 4);
     });
 
     // Axes labels
     ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
-    ctx.font = '11px system-ui, -apple-system, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let k = 0; k <= 4; k++) {
       const v = vMin + (k / 4) * (vMax - vMin);

@@ -204,11 +204,16 @@ export interface CommandPaletteActions {
   onOpenGalaxToolkit?: () => void;
   onOpenPyigmToolkit?: () => void;
   onOpenPianistpyToolkit?: () => void;
+  onOpenAgamaToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenRascasToolkit?: () => void;
+  onOpenSmartToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
   onOpenHalotoolsToolkit?: () => void;
   onOpenHaloxToolkit?: () => void;
+  onOpenPowderdayToolkit?: () => void;
+  onOpenGrizliToolkit?: () => void;
   onOpenLenstronomyToolkit?: () => void;
   onOpenMesaToolkit?: () => void;
   onOpenMsaexpToolkit?: () => void;
@@ -1166,6 +1171,24 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
+      'Dual-Engine Toolkit — Michel-Dansac+20 / Smith+15 Lyα, Mg II, C IV CGM halos, MUSE/KCWI cubes, moment maps & f_esc',
+      'rascas colt mcrt lya lyman alpha mgii civ muse kcwi ifu cube moment map escape fraction cgm halo',
+      31,
+      () => this.extraActions.onOpenRascasToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'SMART JWST RT-SED MCMC Fitter',
+      'Dual-Engine Toolkit — Radiative-transfer starburst, AGN torus, and cirrus-host Bayesian MCMC SED fitting across z = 0..15',
+      'smart jwst nircam miri alma hst radiative transfer sed mcmc agn torus starburst cirrus silicate cygnus',
+      31,
+      () => this.extraActions.onOpenSmartToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'THOR Voronoi MCRT Studio',
       'Dual-Engine Toolkit — Byrohl & Nelson Voronoi resonant-line MCRT (Ly-α, Mg II, C IV), core-skipping, f_esc & SB(r)',
       'thor byrohl nelson voronoi mcrt lya lyman mgii civ resonant radiative transfer f_esc surface brightness halo',
@@ -1202,6 +1225,24 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Powderday / Firefly Dust-RT & Spectral Inversion Toolkit',
+      'Dual-Engine Toolkit — FIRE-2/TNG/GIZMO FSPS SEDs, 3D dust-RT T_dust(r), UV/Optical/JWST/ALMA mock images & Firefly chi-squared inversion',
+      'powderday firefly dust radiative transfer fsps fire2 tng gizmo jwst alma pah sed inversion age metallicity',
+      31,
+      () => this.extraActions.onOpenPowderdayToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'grizli JWST & HST Slitless Grism Toolkit',
+      'Dual-Engine Toolkit — NIRISS GR150R/C, NIRCam WFSS, HST WFC3 G102/G141 multi-PA 2D beams, p(z) & 2D line maps',
+      'grizli jwst hst niriss gr150r gr150c nircam wfss wfc3 g102 g141 grism slitless contamination redshift pz line map brammer',
+      31,
+      () => this.extraActions.onOpenGrizliToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'lenstronomy Strong Gravitational Lensing Toolkit',
       'Dual-Engine Toolkit — SIE/NFW lens modeling, Einstein rings, time delays H0 & caustic/critical curves',
       'lenstronomy toolkit dual engine gravitational lensing einstein ring caustic sie time delay h0',
@@ -1234,6 +1275,15 @@ export class CommandPalette {
       'pianistpy toolkit dual engine anisotropy osipkov merritt cuddeford eddington df nbody ic virial jeans nfw hernquist dehnen plummer',
       31,
       () => this.extraActions.onOpenPianistpyToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Agama Action-Angle Galaxy Toolkit',
+      'Dual-Engine Toolkit — Staeckel-fudge actions (J_r, J_z, J_phi), DoublePowerLaw & QuasiIsothermal f(J) & self-consistent models',
+      'agama toolkit dual engine vasiliev action angle staeckel fudge doublepowerlaw quasiisothermal distribution function rotation curve velocity ellipsoid',
+      31,
+      () => this.extraActions.onOpenAgamaToolkit?.(),
     );
     this.pushItem(
       items,

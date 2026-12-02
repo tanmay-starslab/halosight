@@ -5,6 +5,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS } from '../utils/typography';
 
 export type PianistpyProfileKind = 'nfw' | 'hernquist' | 'dehnen' | 'plummer';
 export type PianistpyAnisotropyModel = 'isotropic' | 'osipkov_merritt' | 'cuddeford';
@@ -1099,7 +1100,7 @@ export class PianistpyToolkitModal {
 
     if (!this.lastResult) {
       ctx.fillStyle = muted;
-      ctx.font = '13px system-ui, sans-serif';
+      ctx.font = `13px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.fillText('Run PIANISTpy solver to visualize equilibrium halo profiles.', width / 2, height / 2);
       return;
@@ -1179,7 +1180,7 @@ export class PianistpyToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = fg;
-    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Density Profile log₁₀ ρ(r) [M☉ kpc⁻³] (solid: truncated, dashed: analytic)', padL, padT - 8);
 
@@ -1215,11 +1216,11 @@ export class PianistpyToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = fg;
-    ctx.font = '600 12px system-ui, sans-serif';
+    ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('Velocity Anisotropy Profile β(r) = 1 - σₜ² / σᵣ²', padL, top2 - 8);
 
     ctx.fillStyle = muted;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText(`log₁₀(r / kpc)  [${minLogR.toFixed(2)} to ${maxLogR.toFixed(2)}]`, padL + plotW / 2, h - 10);
   }
@@ -1284,12 +1285,12 @@ export class PianistpyToolkitModal {
     }
 
     ctx.fillStyle = fg;
-    ctx.font = '600 13px system-ui, sans-serif';
+    ctx.font = `600 13px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Phase-Space Distribution Function log₁₀ f(Q) vs Normalized Energy Q / Ψ₀', padL, padT - 12);
 
     ctx.fillStyle = muted;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Normalized Augmented Energy Q / Ψ₀', padL + plotW / 2, h - 12);
   }
@@ -1367,12 +1368,12 @@ export class PianistpyToolkitModal {
     ctx.stroke();
 
     ctx.fillStyle = fg;
-    ctx.font = '600 13px system-ui, sans-serif';
+    ctx.font = `600 13px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Velocity Dispersions [km s⁻¹]: σ_LOS(R) (rose), σᵣ(r) (sky), σₜ(r) (teal)', padL, padT - 12);
 
     ctx.fillStyle = muted;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText(`Projected / 3D Radius log₁₀(R / kpc)  [max σ = ${maxV.toFixed(1)} km s⁻¹]`, padL + plotW / 2, h - 12);
   }
@@ -1434,12 +1435,12 @@ export class PianistpyToolkitModal {
     }
 
     ctx.fillStyle = fg;
-    ctx.font = '600 13px system-ui, sans-serif';
+    ctx.font = `600 13px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText(`3D N-Body Halo IC Preview (N = ${pts.length}, drag to rotate)`, 16, 24);
 
     ctx.fillStyle = muted;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('Color: radial velocity vᵣ (sky: infall, amber: outflow) | dashed: r₁/₂, solid: rₜ', 16, h - 12);
   }
 }
