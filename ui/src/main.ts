@@ -932,6 +932,7 @@ function bootstrap(): void {
   let openGalpyToolkit = (_opts?: { popout?: boolean }): void => {};
   let openGalapyToolkit = (_presetId?: string): void => {};
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
+  let openUpstreamSpecPipeline = (): void => {};
   let openGalaxToolkit = (): void => {};
   let openHaloxToolkit = (): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
@@ -1098,6 +1099,7 @@ function bootstrap(): void {
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
     onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -1515,6 +1517,15 @@ function bootstrap(): void {
       new m.RbcodesToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('rbcodes'),
+      }),
+    lazyModalBase,
+  );
+  const upstreamSpecPipelineModal = createLazyModal(
+    'upstreamSpecPipeline',
+    () => import('./components/UpstreamSpecPipelineModal'),
+    (m) =>
+      new m.UpstreamSpecPipelineModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
   );
@@ -4444,6 +4455,10 @@ function bootstrap(): void {
     void rbcodesToolkitModal.open(opts);
   };
 
+  openUpstreamSpecPipeline = () => {
+    void upstreamSpecPipelineModal.open();
+  };
+
   openGalaxToolkit = () => {
     void galaxToolkitModal.open();
   };
@@ -5567,6 +5582,7 @@ function bootstrap(): void {
       onOpenGalapyToolkit: () => openGalapyToolkit(),
       onOpenGalpyToolkit: () => openGalpyToolkit(),
       onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+      onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
       onOpenGalaxToolkit: () => openGalaxToolkit(),
       onOpenPyigmToolkit: () => openPyigmToolkit(),
       onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
@@ -5695,6 +5711,7 @@ function bootstrap(): void {
     onOpenGalpyToolkit: () => openGalpyToolkit(),
     onOpenGalapyToolkit: () => openGalapyToolkit(),
     onOpenRbcodesToolkit: () => openRbcodesToolkit(),
+    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
     onOpenGalaxToolkit: () => openGalaxToolkit(),
     onOpenMsaexpToolkit: () => openMsaexpToolkit(),
     onOpenPyigmToolkit: () => openPyigmToolkit(),
@@ -6528,6 +6545,9 @@ function bootstrap(): void {
   });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
+  });
+  window.addEventListener('cgs:open-upstream-spec-pipeline', () => {
+    openUpstreamSpecPipeline();
   });
   window.addEventListener('cgs:open-voigt-lab', (ev) => {
     const detail = (

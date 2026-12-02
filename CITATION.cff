@@ -49,7 +49,7 @@ abstract: >-
   136 public modules), modular 125-file Tokio/Axum HTTP and WebSocket workstation
   server (cgs-server, 96 /api/toolkits/* dual-engine routes), 24-subcommand headless
   CLI (cgs-cli), 30-tool MCP server, and zero-framework TypeScript/WebGL2/WebGPU
-  plus Tauri 2.0 desktop observatory (119 registered lazy-split modals, 114 Labs Hub
+  plus Tauri 2.0 desktop observatory (120 registered lazy-split modals, 115 Labs Hub
   tools, 46 Dual-Engine Astronomy Toolkits, 6-Tab Pro 3D Render Studio, Tactile
   Elevated Design System, 6-Style live-switchable Icon System, and 10 Guided
   Science Workflows) for interactive multi-scale 3D volumetric exploration and

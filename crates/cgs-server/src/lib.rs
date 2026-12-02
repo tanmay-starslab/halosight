@@ -110,6 +110,7 @@ pub mod trident_yt_api;
 pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod upstream_runner;
+pub mod upstream_spec_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod voigtfit_toolkit_api;
@@ -1751,6 +1752,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/rbcodes/run",
             post(rbcodes_toolkit_api::rbcodes_run_handler),
+        )
+        // Phase B2: Real Upstream Absorption Spectroscopy Pipeline Wrapper
+        .route(
+            "/api/upstream-spec/status",
+            get(upstream_spec_api::upstream_spec_status_handler),
+        )
+        .route(
+            "/api/upstream-spec/load-spectrum",
+            post(upstream_spec_api::upstream_spec_load_spectrum_handler),
+        )
+        .route(
+            "/api/upstream-spec/run-step",
+            post(upstream_spec_api::upstream_spec_run_step_handler),
         )
         // External Astronomy Toolkits: galax (GalacticDynamics/galax) Differentiable Galactic Dynamics
         .route(
