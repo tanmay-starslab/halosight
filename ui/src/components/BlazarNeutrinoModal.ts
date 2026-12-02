@@ -2431,7 +2431,7 @@ export class BlazarNeutrinoModal {
             row.icecube_sigma >= 3.0 ? 'blz-pill-high' : 'blz-pill-low';
           const decSign = row.declination_deg >= 0 ? '+' : '';
           return `
-            <tr class="blz-row-click ${active ? 'blz-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}">
+            <tr class="blz-row-click ${active ? 'blz-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
               <td><strong>${escapeHtml(row.name)}</strong></td>
               <td>${escapeHtml(row.source_class)}</td>
               <td class="mono">${row.redshift < 0.05 ? row.redshift.toFixed(4) : row.redshift.toFixed(3)}</td>
@@ -2452,13 +2452,20 @@ export class BlazarNeutrinoModal {
         .join('');
 
       this.catalogBodyEl.querySelectorAll<HTMLTableRowElement>('[data-load-preset]').forEach((tr) => {
-        tr.addEventListener('click', () => {
+        const activate = () => {
           const id = tr.dataset.loadPreset as BlazarPresetId;
           if (!id) return;
           this.preset = id;
           uisfx.play('click');
           this.applyPresetDefaults(id);
           void this.fetchAnalysis();
+        };
+        tr.addEventListener('click', activate);
+        tr.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activate();
+          }
         });
       });
 

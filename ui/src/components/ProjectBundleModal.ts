@@ -933,7 +933,17 @@ function ensureStyles(): void {
       border-color: rgba(15, 23, 42, 0.11);
       color: #1e293b;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .pb-tab-btn,
+      .pb-btn,
+      .pb-dropzone,
+      .pb-template-card {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 
@@ -1127,7 +1137,7 @@ export class ProjectBundleModal {
                   <input type="file" accept=".json,.cgsproj.json,application/json" data-slot="file-input" hidden />
                 </div>
 
-                <div class="pb-status-banner" data-slot="status-banner" hidden></div>
+                <div class="pb-status-banner" data-slot="status-banner" role="status" aria-live="polite" hidden></div>
               </div>
             </div>
           </section>

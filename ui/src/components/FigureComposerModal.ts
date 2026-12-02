@@ -463,7 +463,14 @@ function ensureComposerStyles(): void {
       gap: 8px;
       flex-wrap: wrap;
     }
-  `;
+  
+    @media (prefers-reduced-motion: reduce) {
+      .modal-backdrop.open .composer-card {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+`;
   document.head.appendChild(style);
 }
 

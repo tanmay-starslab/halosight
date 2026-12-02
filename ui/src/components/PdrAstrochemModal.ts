@@ -619,7 +619,7 @@ export class PdrAstrochemModal {
             <div class="pdr-slider-row">
               <div class="pdr-slider-head">
                 <span>Gas Density log<sub>10</sub> n<sub>H</sub></span>
-                <span class="mono" data-val="logNh">4.70 cm<sup>-3</sup></span>
+                <span class="mono" data-val="logNh">10<sup>4.70</sup> cm<sup>-3</sup></span>
               </div>
               <input type="range" min="1.0" max="7.0" step="0.05" value="4.7" data-param="logNh" aria-label="Log10 Gas Hydrogen Density" />
             </div>
@@ -645,7 +645,7 @@ export class PdrAstrochemModal {
             <div class="pdr-slider-row">
               <div class="pdr-slider-head">
                 <span>Cosmic Rays log<sub>10</sub> &#950;<sub>CR</sub></span>
-                <span class="mono" data-val="logZeta">-16.50 s<sup>-1</sup></span>
+                <span class="mono" data-val="logZeta">10<sup>-16.50</sup> s<sup>-1</sup></span>
               </div>
               <input type="range" min="-17.5" max="-13.0" step="0.1" value="-16.5" data-param="logZeta" aria-label="Log10 Cosmic Ray Ionization Rate" />
             </div>
@@ -927,8 +927,8 @@ export class PdrAstrochemModal {
       });
     });
 
-    this.benchBodyEl.addEventListener('click', (e) => {
-      const tr = (e.target as HTMLElement | null)?.closest('tr[data-preset-id]') as HTMLElement | null;
+    const activateBenchRow = (target: EventTarget | null) => {
+      const tr = (target as HTMLElement | null)?.closest('tr[data-preset-id]') as HTMLElement | null;
       if (!tr) return;
       const pid = tr.dataset.presetId as PdrPresetId;
       if (pid in PRESET_DEFAULTS) {
@@ -936,6 +936,17 @@ export class PdrAstrochemModal {
         this.presetSelect.value = pid;
         this.applyPresetDefaults(pid);
         this.scheduleFetch(0);
+      }
+    };
+    this.benchBodyEl.addEventListener('click', (e) => {
+      activateBenchRow(e.target);
+    });
+    this.benchBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const tr = (e.target as HTMLElement | null)?.closest('tr[data-preset-id]');
+        if (!tr) return;
+        e.preventDefault();
+        activateBenchRow(tr);
       }
     });
 
@@ -989,10 +1000,10 @@ export class PdrAstrochemModal {
       const el = this.el.querySelector<HTMLElement>(`[data-val="${valKey}"]`);
       if (el) el.innerHTML = html;
     };
-    setHtml('logNh', `${this.log10Nh.toFixed(2)} cm<sup>-3</sup>`);
+    setHtml('logNh', `10<sup>${this.log10Nh.toFixed(2)}</sup> cm<sup>-3</sup>`);
     setHtml('logG0', `${this.log10G0.toFixed(2)}`);
     setHtml('metallicity', `${this.metallicity.toFixed(2)} Z<sub>&#9737;</sub>`);
-    setHtml('logZeta', `${this.log10ZetaCr.toFixed(2)} s<sup>-1</sup>`);
+    setHtml('logZeta', `10<sup>${this.log10ZetaCr.toFixed(2)}</sup> s<sup>-1</sup>`);
     setHtml('xrayFlux', `${this.xrayFlux.toFixed(1)} erg s<sup>-1</sup> cm<sup>-2</sup>`);
     setHtml('deltaV', `${this.deltaV.toFixed(1)} km s<sup>-1</sup>`);
     setHtml('redshift', `${this.redshift.toFixed(2)}`);
@@ -2267,7 +2278,7 @@ export class PdrAstrochemModal {
         const isAct = row.preset_id === this.preset;
         const pillCls = row.xray_flux_cgs >= 5 ? 'pdr-pill-xdr' : 'pdr-pill-pdr';
         return `
-          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}">
+          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${isAct}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td><span class="pdr-regime-pill ${pillCls}">${escapeHtml(row.regime)}</span></td>
             <td class="mono">${row.log10_nh_cm3.toFixed(2)}</td>

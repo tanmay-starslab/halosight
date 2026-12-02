@@ -23,12 +23,12 @@ use std::time::Instant;
 // Physical & Planck 2018 Cosmological Constants
 // ---------------------------------------------------------------------------
 
-/// Planck 2018 Hubble constant [km s^-1 Mpc^-1].
-pub const PLANCK18_H0_KMS_MPC: f64 = 67.4;
-/// Planck 2018 total matter density parameter.
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
-/// Planck 2018 dark energy density parameter.
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+/// Canonical Planck 2018 Hubble constant [km s^-1 Mpc^-1].
+pub const PLANCK18_H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
+/// Canonical Planck 2018 total matter density parameter.
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+/// Canonical Planck 2018 dark energy density parameter.
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Planck 2018 cosmic baryon density parameter ($\Omega_b h^2 = 0.02237$).
 pub const PLANCK18_OMEGA_B: f64 = 0.0493;
 /// Cosmic baryon fraction $f_b = \Omega_b / \Omega_m$.

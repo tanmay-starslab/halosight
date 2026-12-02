@@ -586,6 +586,25 @@ def test_maps_and_jwst_presets_wrappers() -> None:
     assert fits_raw.startswith(b"SIMPLE")
 
 
+def test_client_rejects_nan_and_inf_in_json_bodies_and_rpc() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    with pytest.raises(ValueError):
+        c._request_json("POST", "/api/test", body={"value": float("nan")})
+    with pytest.raises(ValueError):
+        c._request_bytes("POST", "/api/test", body={"value": float("inf")})
+
+    class _DummyWs:
+        def send_text(self, _text: str) -> None:
+            raise AssertionError("send_text must not be called for non-finite JSON")
+
+        def close(self) -> None:
+            return
+
+    c._ws = _DummyWs()  # type: ignore[assignment]
+    with pytest.raises(ValueError):
+        c._rpc("set_camera", {"fov": float("-inf")})
+
+
 def test_client_hardening_nan_http_error_close_ipv6_timeout_tls_retry() -> None:
     import io
     import ssl

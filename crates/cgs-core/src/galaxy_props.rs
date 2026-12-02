@@ -449,14 +449,15 @@ pub fn synthesize_demo_disk_bulge_stars(
 }
 
 /// Infer an analytic NFW dark-matter halo mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and $z$
-/// using Planck 2015 cosmology ($H_0 = 67.74\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3089$).
+/// using canonical Planck 2018 cosmology ($H_0 = 67.36\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3153$).
 pub fn infer_m200c_from_rvir(rvir_kpc: f64, redshift: f64) -> f64 {
     if !rvir_kpc.is_finite() || rvir_kpc <= 0.0 {
         return 0.0;
     }
     let z = redshift.max(0.0);
-    let h0_kms_kpc = 67.74e-3; // km/s/kpc
-    let ez2 = 0.3089 * (1.0 + z).powi(3) + 0.6911;
+    let h0_kms_kpc = crate::cosmology::PLANCK18_H0_KMS_MPC * 1.0e-3; // km/s/kpc
+    let ez2 =
+        crate::cosmology::PLANCK18_OMEGA_M * (1.0 + z).powi(3) + crate::cosmology::PLANCK18_OMEGA_L;
     let hz = h0_kms_kpc * ez2.sqrt();
     // rho_crit = 3 H(z)^2 / (8 pi G) in Msun / kpc^3
     let rho_crit = (3.0 * hz * hz) / (8.0 * std::f64::consts::PI * G_KPC_KMS2_PER_MSUN);
@@ -464,14 +465,15 @@ pub fn infer_m200c_from_rvir(rvir_kpc: f64, redshift: f64) -> f64 {
 }
 
 /// Invert `infer_m200c_from_rvir`: compute $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and $z$
-/// using Planck 2015 cosmology ($H_0 = 67.74\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3089$).
+/// using canonical Planck 2018 cosmology ($H_0 = 67.36\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3153$).
 pub fn infer_rvir_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
     if !m200c_msun.is_finite() || m200c_msun <= 0.0 {
         return 0.0;
     }
     let z = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
-    let h0_kms_kpc = 67.74e-3; // km/s/kpc
-    let ez2 = 0.3089 * (1.0 + z).powi(3) + 0.6911;
+    let h0_kms_kpc = crate::cosmology::PLANCK18_H0_KMS_MPC * 1.0e-3; // km/s/kpc
+    let ez2 =
+        crate::cosmology::PLANCK18_OMEGA_M * (1.0 + z).powi(3) + crate::cosmology::PLANCK18_OMEGA_L;
     let hz = h0_kms_kpc * ez2.sqrt();
     // rho_crit = 3 H(z)^2 / (8 pi G) in Msun / kpc^3
     let rho_crit = (3.0 * hz * hz) / (8.0 * std::f64::consts::PI * G_KPC_KMS2_PER_MSUN);

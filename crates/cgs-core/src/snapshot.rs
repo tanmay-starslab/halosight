@@ -1108,7 +1108,7 @@ impl GasSnapshot {
             None
         };
 
-        Ok(Self {
+        let mut snap = Self {
             meta: SnapshotMeta {
                 name,
                 format: SimFormat::from_code_id(code_id),
@@ -1143,7 +1143,90 @@ impl GasSnapshot {
             dust_msun,
             stars,
             black_holes,
-        })
+        };
+        snap.sanitize_particles();
+        Ok(snap)
+    }
+
+    /// Sanitize all particle arrays in place so non-finite (`NaN`/`Inf`) or physically
+    /// invalid (non-positive density/temperature/smoothing-length/mass) entries cannot
+    /// poison downstream SVO, voxelization, or bounding-box kernels.
+    pub fn sanitize_particles(&mut self) {
+        #[inline]
+        fn sanitize_finite(slice: &mut [f32]) {
+            for v in slice.iter_mut() {
+                if !v.is_finite() {
+                    *v = 0.0;
+                }
+            }
+        }
+        #[inline]
+        fn sanitize_non_neg(slice: &mut [f32]) {
+            for v in slice.iter_mut() {
+                if !v.is_finite() || *v < 0.0 {
+                    *v = 0.0;
+                }
+            }
+        }
+        #[inline]
+        fn sanitize_positive(slice: &mut [f32], fallback: f32) {
+            for v in slice.iter_mut() {
+                if !v.is_finite() || *v <= 0.0 {
+                    *v = fallback;
+                }
+            }
+        }
+
+        sanitize_finite(&mut self.x_kpc);
+        sanitize_finite(&mut self.y_kpc);
+        sanitize_finite(&mut self.z_kpc);
+        sanitize_finite(&mut self.vx_kms);
+        sanitize_finite(&mut self.vy_kms);
+        sanitize_finite(&mut self.vz_kms);
+        sanitize_positive(&mut self.nh_cm3, 1.0e-12);
+        sanitize_positive(&mut self.temp_k, 1.0e4);
+        sanitize_non_neg(&mut self.metallicity_zsun);
+        sanitize_positive(&mut self.hsml_kpc, 1.0e-3);
+        sanitize_positive(&mut self.mass_msun, 1.0);
+        for v in self.x_hi.iter_mut() {
+            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        sanitize_finite(&mut self.bx_ug);
+        sanitize_finite(&mut self.by_ug);
+        sanitize_finite(&mut self.bz_ug);
+        sanitize_non_neg(&mut self.ne_cm3);
+        sanitize_non_neg(&mut self.sfr_msun_yr);
+        sanitize_non_neg(&mut self.dust_msun);
+
+        if let Some(stars) = &mut self.stars {
+            sanitize_finite(&mut stars.x_kpc);
+            sanitize_finite(&mut stars.y_kpc);
+            sanitize_finite(&mut stars.z_kpc);
+            sanitize_positive(&mut stars.hsml_kpc, 1.0e-3);
+            sanitize_non_neg(&mut stars.lum_g);
+            sanitize_non_neg(&mut stars.lum_r);
+            sanitize_non_neg(&mut stars.lum_i);
+            sanitize_finite(&mut stars.vx_kms);
+            sanitize_finite(&mut stars.vy_kms);
+            sanitize_finite(&mut stars.vz_kms);
+            sanitize_non_neg(&mut stars.mass_msun);
+            sanitize_non_neg(&mut stars.age_gyr);
+            sanitize_non_neg(&mut stars.metallicity_zsun);
+        }
+
+        if let Some(bhs) = &mut self.black_holes {
+            sanitize_finite(&mut bhs.x_kpc);
+            sanitize_finite(&mut bhs.y_kpc);
+            sanitize_finite(&mut bhs.z_kpc);
+            sanitize_finite(&mut bhs.vx_kms);
+            sanitize_finite(&mut bhs.vy_kms);
+            sanitize_finite(&mut bhs.vz_kms);
+            sanitize_non_neg(&mut bhs.mass_msun);
+            sanitize_non_neg(&mut bhs.mdot_msun_yr);
+            sanitize_non_neg(&mut bhs.cum_egy_therm);
+            sanitize_non_neg(&mut bhs.cum_egy_kin);
+            sanitize_non_neg(&mut bhs.eddington_ratio);
+        }
     }
 
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {
@@ -1287,28 +1370,21 @@ impl GasSnapshot {
         let x_hi =
             read_checked_col("x_hi", &["x_hi", "NeutralHydrogenAbundance", "xHI"], 0.0)?;
 
-        let max_r = x_kpc
-            .iter()
-            .zip(y_kpc.iter())
-            .zip(z_kpc.iter())
-            .map(|((&x, &y), &z)| (x * x + y * y + z * z).sqrt() as f64)
-            .fold(1.0_f64, f64::max);
-
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("snapshot.npz")
             .to_string();
 
-        Ok(Self {
+        let mut snap = Self {
             meta: SnapshotMeta {
                 name,
                 format: SimFormat::NumpyNpz,
                 num_cells: n,
                 redshift: 0.0,
-                box_size_kpc: max_r * 2.0,
+                box_size_kpc: 2.0,
                 center_kpc: [0.0, 0.0, 0.0],
-                rvir_kpc: max_r * 0.85,
+                rvir_kpc: 0.85,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
                 xhat: default_xhat(),
@@ -1335,7 +1411,27 @@ impl GasSnapshot {
             dust_msun: Vec::new(),
             stars: None,
             black_holes: None,
-        })
+        };
+        snap.sanitize_particles();
+
+        // Compute max radius in f64 after sanitization so f32 squaring cannot overflow to Inf.
+        let max_r = snap
+            .x_kpc
+            .iter()
+            .zip(snap.y_kpc.iter())
+            .zip(snap.z_kpc.iter())
+            .filter_map(|((&x, &y), &z)| {
+                let x64 = x as f64;
+                let y64 = y as f64;
+                let z64 = z as f64;
+                let r = (x64 * x64 + y64 * y64 + z64 * z64).sqrt();
+                r.is_finite().then_some(r)
+            })
+            .fold(1.0_f64, f64::max);
+        snap.meta.box_size_kpc = max_r * 2.0;
+        snap.meta.rvir_kpc = max_r * 0.85;
+
+        Ok(snap)
     }
 
     /// Stream an HDF5 simulation snapshot into Rust via `scripts/hdf5_mmap_bridge.py`.
@@ -3007,6 +3103,110 @@ mod tests {
             "unexpected error for max_cells: {err_cells:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cgs1_and_npz_particle_sanitization_and_finite_bbox() {
+        // 1. CGS1 round-trip with poisoned NaN / Inf / non-positive particle arrays
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 7);
+        snap.x_kpc[0] = f32::NAN;
+        snap.y_kpc[1] = f32::INFINITY;
+        snap.z_kpc[2] = f32::NEG_INFINITY;
+        snap.vx_kms[0] = f32::NAN;
+        snap.nh_cm3[0] = -5.0;
+        snap.nh_cm3[1] = f32::NAN;
+        snap.temp_k[0] = 0.0;
+        snap.temp_k[1] = f32::INFINITY;
+        snap.hsml_kpc[0] = 0.0;
+        snap.hsml_kpc[1] = f32::INFINITY;
+        snap.mass_msun[0] = -10.0;
+        snap.mass_msun[1] = f32::NAN;
+        snap.metallicity_zsun[0] = -1.0;
+        snap.x_hi[0] = 2.5;
+        snap.x_hi[1] = f32::NAN;
+        snap.bx_ug[0] = f32::INFINITY;
+        snap.ne_cm3[0] = -3.0;
+        snap.sfr_msun_yr[0] = f32::NAN;
+        snap.dust_msun[0] = -2.0;
+
+        let bytes = snap.to_cgs1_bytes().unwrap();
+        let dec = GasSnapshot::from_cgs1_bytes(&bytes, "poisoned.cgs1".into()).unwrap();
+        for i in 0..dec.len() {
+            assert!(dec.x_kpc[i].is_finite());
+            assert!(dec.y_kpc[i].is_finite());
+            assert!(dec.z_kpc[i].is_finite());
+            assert!(dec.vx_kms[i].is_finite());
+            assert!(dec.nh_cm3[i].is_finite() && dec.nh_cm3[i] > 0.0);
+            assert!(dec.temp_k[i].is_finite() && dec.temp_k[i] > 0.0);
+            assert!(dec.hsml_kpc[i].is_finite() && dec.hsml_kpc[i] > 0.0);
+            assert!(dec.mass_msun[i].is_finite() && dec.mass_msun[i] > 0.0);
+            assert!(dec.metallicity_zsun[i].is_finite() && dec.metallicity_zsun[i] >= 0.0);
+            assert!(dec.x_hi[i].is_finite() && (0.0..=1.0).contains(&dec.x_hi[i]));
+            assert!(dec.bx_ug[i].is_finite());
+            assert!(dec.ne_cm3[i].is_finite() && dec.ne_cm3[i] >= 0.0);
+            assert!(dec.sfr_msun_yr[i].is_finite() && dec.sfr_msun_yr[i] >= 0.0);
+            assert!(dec.dust_msun[i].is_finite() && dec.dust_msun[i] >= 0.0);
+        }
+
+        // 2. NPZ with Inf/NaN and >1.8e19 coordinates (which would overflow f32 squaring)
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_npz_sanitize_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        let npz_path = dir.join("poisoned.npz");
+        {
+            let file = File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, vals) in [
+                ("x_kpc.npy", vec![f32::INFINITY, 1.0e25_f32, f32::NAN]),
+                ("y_kpc.npy", vec![0.0_f32, 1.0e25_f32, 2.0_f32]),
+                ("z_kpc.npy", vec![0.0_f32, 0.0_f32, -1.0_f32]),
+                ("nh_cm3.npy", vec![-1.0_f32, f32::NAN, 1.0e-3_f32]),
+                ("hsml_kpc.npy", vec![0.0_f32, f32::INFINITY, 1.0_f32]),
+                ("mass_msun.npy", vec![-5.0_f32, f32::NAN, 1.0e4_f32]),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&make_npy_f32(&vals)).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let npz_snap = GasSnapshot::load_npz_file(&npz_path).unwrap();
+        assert!(npz_snap.meta.box_size_kpc.is_finite());
+        assert!(npz_snap.meta.rvir_kpc.is_finite());
+        for i in 0..npz_snap.len() {
+            assert!(npz_snap.x_kpc[i].is_finite());
+            assert!(npz_snap.nh_cm3[i].is_finite() && npz_snap.nh_cm3[i] > 0.0);
+            assert!(npz_snap.hsml_kpc[i].is_finite() && npz_snap.hsml_kpc[i] > 0.0);
+            assert!(npz_snap.mass_msun[i].is_finite() && npz_snap.mass_msun[i] > 0.0);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
