@@ -115,4 +115,10 @@ describe('Phase A1: SettingsModal Scientific Backends UI invariants', () => {
     assert.equal(renderBlock.includes('\u00b7'), false, 'renderBackendsList must not contain middle dots');
     assert.equal(renderBlock.includes('\u2022'), false, 'renderBackendsList must not contain bullets');
   });
+
+  it('resets server backend modes via POST { reset: true } and preserves catalog bulk commands', () => {
+    assert.match(modalSrc, /this\.resetBackendModes\(\)/);
+    assert.match(modalSrc, /JSON\.stringify\(\{ reset: true \}\)/);
+    assert.match(modalSrc, /buildBulkMissingBackendsCommand/);
+  });
 });

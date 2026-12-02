@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,12 @@ use tokio::sync::{Mutex, Semaphore};
 
 use crate::pyneb_toolkit_api::{run_bounded_command, BoundedCommandError};
 use crate::AppState;
+
+/// Embedded copy of `scripts/cgs_backends_probe.py` so packaged desktop releases
+/// (e.g. Tauri bundles) and standalone binaries can probe Python backends even
+/// when the repository source tree is not present on disk.
+const EMBEDDED_PROBE_SCRIPT: &str = include_str!("../../../scripts/cgs_backends_probe.py");
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded timeout for running `scripts/cgs_backends_probe.py`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -215,19 +222,24 @@ struct PersistedBackendsConfig {
 
 #[derive(Clone)]
 pub struct BackendsState {
+    cache_dir: PathBuf,
     config_path: PathBuf,
     modes: Arc<RwLock<BTreeMap<String, BackendExecutionMode>>>,
+    persist_lock: Arc<Mutex<()>>,
     probe_cache: Arc<Mutex<Option<(Instant, BackendsStatusResponse)>>>,
     semaphore: Arc<Semaphore>,
 }
 
 impl BackendsState {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
-        let config_path = cache_dir.into().join("backends_modes.json");
+        let cache_dir = cache_dir.into();
+        let config_path = cache_dir.join("backends_modes.json");
         let loaded_modes = load_persisted_modes(&config_path);
         Self {
+            cache_dir,
             config_path,
             modes: Arc::new(RwLock::new(loaded_modes)),
+            persist_lock: Arc::new(Mutex::new(())),
             probe_cache: Arc::new(Mutex::new(None)),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
         }
@@ -240,20 +252,40 @@ impl BackendsState {
             .unwrap_or_default()
     }
 
-    fn persist_modes(&self, snapshot: &BTreeMap<String, BackendExecutionMode>) {
+    /// Returns the persisted execution mode preference for a package or toolkit ID
+    /// (defaults to `BackendExecutionMode::Auto` when unset).
+    pub fn mode_for(&self, id: &str) -> BackendExecutionMode {
+        let normalized = id.trim().to_ascii_lowercase();
+        self.modes
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&normalized).copied())
+            .unwrap_or(BackendExecutionMode::Auto)
+    }
+
+    fn persist_modes(&self, snapshot: &BTreeMap<String, BackendExecutionMode>) -> Result<(), String> {
         let cfg = PersistedBackendsConfig {
             modes: snapshot.clone(),
         };
-        let Ok(payload) = serde_json::to_vec_pretty(&cfg) else {
-            return;
-        };
+        let payload = serde_json::to_vec_pretty(&cfg)
+            .map_err(|e| format!("Failed to serialize backend modes: {e}"))?;
         if let Some(parent) = self.config_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create backend config directory: {e}"))?;
         }
-        let tmp_path = self.config_path.with_extension("json.tmp");
-        if std::fs::write(&tmp_path, payload).is_ok() {
-            let _ = std::fs::rename(&tmp_path, &self.config_path);
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "backends_modes.json.tmp.{}.{seq}",
+            std::process::id()
+        );
+        let tmp_path = self.config_path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, payload)
+            .map_err(|e| format!("Failed to write backend modes temp file: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, &self.config_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to persist backend modes: {e}"));
         }
+        Ok(())
     }
 }
 
@@ -307,7 +339,33 @@ pub fn resolve_python_executable() -> String {
     resolve_python_from_env(cgs_py.as_deref(), venv.as_deref(), conda.as_deref())
 }
 
-fn locate_probe_script() -> Option<PathBuf> {
+fn materialize_embedded_probe(cache_dir: &Path) -> Option<PathBuf> {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return None;
+    }
+    let target = cache_dir.join("cgs_backends_probe.py");
+    if let Ok(existing) = std::fs::read_to_string(&target) {
+        if existing == EMBEDDED_PROBE_SCRIPT {
+            return Some(target);
+        }
+    }
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(
+        "cgs_backends_probe.py.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp_path, EMBEDDED_PROBE_SCRIPT).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    if std::fs::rename(&tmp_path, &target).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return None;
+    }
+    Some(target)
+}
+
+fn locate_probe_script(cache_dir: &Path) -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CGS_BACKENDS_PROBE") {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
@@ -320,7 +378,10 @@ fn locate_probe_script() -> Option<PathBuf> {
         PathBuf::from("../../scripts/cgs_backends_probe.py"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cgs_backends_probe.py"),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    materialize_embedded_probe(cache_dir)
 }
 
 fn compute_effective_mode(mode: BackendExecutionMode, installed: bool) -> &'static str {
@@ -409,11 +470,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
 
 async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
     let py_bin = resolve_python_executable();
-    let Some(script_path) = locate_probe_script() else {
+    let Some(script_path) = locate_probe_script(&backends.cache_dir) else {
         return (
             fallback_status(
                 &py_bin,
-                "Could not locate scripts/cgs_backends_probe.py".to_string(),
+                "Could not locate or materialize scripts/cgs_backends_probe.py".to_string(),
             ),
             false,
         );
@@ -546,7 +607,8 @@ pub async fn backends_mode_handler(
     Json(req): Json<BackendsModeRequest>,
 ) -> Response {
     if req.reset.unwrap_or(false) {
-        let snapshot = {
+        let _persist_guard = state.backends.persist_lock.lock().await;
+        let (previous, snapshot) = {
             let Ok(mut guard) = state.backends.modes.write() else {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -554,10 +616,20 @@ pub async fn backends_mode_handler(
                 )
                     .into_response();
             };
+            let prev = guard.clone();
             guard.clear();
-            guard.clone()
+            (prev, guard.clone())
         };
-        state.backends.persist_modes(&snapshot);
+        if let Err(err) = state.backends.persist_modes(&snapshot) {
+            if let Ok(mut guard) = state.backends.modes.write() {
+                *guard = previous;
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::OK,
             Json(BackendsModeResponse {
@@ -652,7 +724,8 @@ pub async fn backends_mode_handler(
     }
 
     let mut updated = Vec::with_capacity(pending.len());
-    let snapshot = {
+    let _persist_guard = state.backends.persist_lock.lock().await;
+    let (previous, snapshot) = {
         let Ok(mut guard) = state.backends.modes.write() else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -660,6 +733,7 @@ pub async fn backends_mode_handler(
             )
                 .into_response();
         };
+        let prev = guard.clone();
         for (id, mode) in pending {
             if mode == BackendExecutionMode::Auto {
                 guard.remove(&id);
@@ -668,10 +742,19 @@ pub async fn backends_mode_handler(
             }
             updated.push(id);
         }
-        guard.clone()
+        (prev, guard.clone())
     };
 
-    state.backends.persist_modes(&snapshot);
+    if let Err(err) = state.backends.persist_modes(&snapshot) {
+        if let Ok(mut guard) = state.backends.modes.write() {
+            *guard = previous;
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
         Json(BackendsModeResponse {
@@ -897,6 +980,7 @@ mod tests {
         assert_eq!(bad_mode.status(), StatusCode::BAD_REQUEST);
 
         let bad_id = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -908,5 +992,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Persisted 'preview' mode overrides external_pyneb in POST /api/toolkits/pyneb/run
+        let pyneb_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/pyneb/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"engine_mode":"external_pyneb"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pyneb_resp.status(), StatusCode::OK);
+        let pyneb_body = axum::body::to_bytes(pyneb_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap();
+        let pyneb_json: serde_json::Value = serde_json::from_slice(&pyneb_body).unwrap();
+        assert_eq!(pyneb_json["engine_used"], "native_rust");
+        assert!(pyneb_json["external_engine_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Fast Preview"));
+
+        // 7. Reset clears persisted modes
+        let reset_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"reset":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+        assert!(state.backends.snapshot_modes().is_empty());
+        assert_eq!(state.backends.mode_for("pyneb"), BackendExecutionMode::Auto);
+    }
+
+    #[test]
+    fn materialize_embedded_probe_writes_valid_script() {
+        let dir = crate::test_temp::unique_test_dir("cgs_backends_embedded_probe");
+        let path = materialize_embedded_probe(&dir).expect("should materialize embedded probe");
+        assert!(path.is_file());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("BACKEND_CATALOG"));
+        // Calling a second time is idempotent
+        let path2 = materialize_embedded_probe(&dir).expect("idempotent materialize");
+        assert_eq!(path, path2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mode_persistence_failure_rolls_back_in_memory_state() {
+        // Point cache_dir at an existing regular file so creating/writing backends_modes.json fails
+        let dir = crate::test_temp::unique_test_dir("cgs_backends_persist_fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocking_file = dir.join("not_a_dir");
+        std::fs::write(&blocking_file, b"blocker").unwrap();
+
+        let ui_dir = crate::test_temp::unique_test_dir("cgs_backends_persist_fail_ui");
+        let state = crate::AppState::new(ui_dir, blocking_file);
+        let app = crate::build_router(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"toolkit":"pyneb","mode":"preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.backends.mode_for("pyneb"), BackendExecutionMode::Auto);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

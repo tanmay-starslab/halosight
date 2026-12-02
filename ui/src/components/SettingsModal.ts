@@ -165,7 +165,80 @@ export interface BackendsStatusPayload {
 }
 
 type BackendFilterStatus = 'all' | 'installed' | 'preview';
-type BackendCmdFlavor = 'pip' | 'mamba' | 'upgrade';
+export type BackendCmdFlavor = 'pip' | 'mamba' | 'upgrade';
+
+function resolveBackendPackageCommand(
+  pkg: BackendPackageStatusItem,
+  flavor: BackendCmdFlavor,
+): string {
+  if (flavor === 'upgrade') {
+    return (pkg.upgrade_cmd || `pip install --upgrade ${pkg.pip_package}`).trim();
+  }
+  if (flavor === 'mamba') {
+    return (pkg.mamba_cmd || pkg.install_cmd).trim();
+  }
+  return pkg.install_cmd.trim();
+}
+
+/**
+ * Builds a bulk install/upgrade command for missing non-binary backends while
+ * preserving catalog-specific companion packages (e.g., `h5py illustris_python`)
+ * and installer-specific fallbacks (e.g., `pip install ...` entries inside `mamba_cmd`).
+ */
+export function buildBulkMissingBackendsCommand(
+  packages: readonly BackendPackageStatusItem[],
+  flavor: BackendCmdFlavor,
+): string | null {
+  const missingPy = packages.filter((p) => !p.installed && p.kind !== 'binary');
+  if (missingPy.length === 0) return null;
+
+  const mambaForgePkgs: string[] = [];
+  const pipUpgradePkgs: string[] = [];
+  const pipInstallPkgs: string[] = [];
+  const extraCmds: string[] = [];
+
+  const pushUnique = (target: string[], items: readonly string[]) => {
+    for (const item of items) {
+      if (item && !target.includes(item)) target.push(item);
+    }
+  };
+
+  for (const pkg of missingPy) {
+    const raw = resolveBackendPackageCommand(pkg, flavor);
+    if (!raw) continue;
+    const mambaMatch = /^mamba\s+install\s+-c\s+conda-forge\s+(.+)$/.exec(raw);
+    if (mambaMatch) {
+      pushUnique(mambaForgePkgs, mambaMatch[1].trim().split(/\s+/));
+      continue;
+    }
+    const pipUpgradeMatch = /^pip\s+install\s+--upgrade\s+(.+)$/.exec(raw);
+    if (pipUpgradeMatch) {
+      pushUnique(pipUpgradePkgs, pipUpgradeMatch[1].trim().split(/\s+/));
+      continue;
+    }
+    const pipMatch = /^pip\s+install\s+(.+)$/.exec(raw);
+    if (pipMatch) {
+      pushUnique(pipInstallPkgs, pipMatch[1].trim().split(/\s+/));
+      continue;
+    }
+    pushUnique(extraCmds, [raw]);
+  }
+
+  const parts: string[] = [];
+  if (mambaForgePkgs.length > 0) {
+    parts.push(`mamba install -c conda-forge ${mambaForgePkgs.join(' ')}`);
+  }
+  if (pipUpgradePkgs.length > 0) {
+    parts.push(`pip install --upgrade ${pipUpgradePkgs.join(' ')}`);
+  }
+  if (pipInstallPkgs.length > 0) {
+    parts.push(`pip install ${pipInstallPkgs.join(' ')}`);
+  }
+  for (const cmd of extraCmds) {
+    parts.push(cmd);
+  }
+  return parts.length > 0 ? parts.join(' && ') : null;
+}
 
 function normalizeTabId(tab: SettingsTabId): SettingsCategoryId {
   if (tab === 'tooltips' || tab === 'audio') return 'appearance';
@@ -2236,6 +2309,7 @@ export class SettingsModal {
       btn.addEventListener('click', () => {
         uisfx.play('select');
         settingsStore.reset();
+        this.resetBackendModes();
         this.opts.onNotify?.('Settings restored to defaults', 'All categories reset');
       });
     });
@@ -2531,18 +2605,14 @@ export class SettingsModal {
 
     this.el.querySelector('[data-action="copy-missing-backends"]')?.addEventListener('click', () => {
       if (!this.backendsPayload) return;
-      const missingPy = this.backendsPayload.packages.filter(
-        (p) => !p.installed && p.kind !== 'binary' && p.pip_package,
+      const cmd = buildBulkMissingBackendsCommand(
+        this.backendsPayload.packages,
+        this.backendsCmdFlavor,
       );
-      if (missingPy.length === 0) {
+      if (!cmd) {
         this.opts.onNotify?.('All Python backends installed', 'No missing Python packages detected');
         return;
       }
-      const pkgs = Array.from(new Set(missingPy.map((p) => p.pip_package)));
-      const cmd =
-        this.backendsCmdFlavor === 'mamba'
-          ? `mamba install -c conda-forge ${pkgs.join(' ')}`
-          : `pip install ${pkgs.join(' ')}`;
       void this.copyBackendCommand(cmd, 'Bulk install command copied');
     });
 
@@ -2598,13 +2668,25 @@ export class SettingsModal {
   }
 
   private resolveCommandForPackage(pkg: BackendPackageStatusItem): string {
-    if (this.backendsCmdFlavor === 'upgrade') {
-      return pkg.upgrade_cmd || `pip install --upgrade ${pkg.pip_package}`;
+    return resolveBackendPackageCommand(pkg, this.backendsCmdFlavor);
+  }
+
+  private resetBackendModes(): void {
+    if (this.backendsPayload) {
+      this.backendsPayload.modes = {};
+      for (const pkg of this.backendsPayload.packages) {
+        pkg.mode = 'auto';
+        pkg.effective_mode = pkg.installed ? 'upstream' : 'preview';
+      }
+      this.renderBackendsList();
     }
-    if (this.backendsCmdFlavor === 'mamba') {
-      return pkg.mamba_cmd || pkg.install_cmd;
-    }
-    return pkg.install_cmd;
+    void fetch(`${API_BASE}/api/backends/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reset: true }),
+    }).catch(() => {
+      // Offline mode: local settingsStore is already cleared
+    });
   }
 
   private async handleBackendModeSelect(
