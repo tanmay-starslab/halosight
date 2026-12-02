@@ -13,6 +13,7 @@ import { LABS_HUB_CATALOG } from '../data/labsHubCatalog';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 import { GITHUB_REPO_URL } from './TopHeader';
 
@@ -54,26 +55,20 @@ export interface StatusBarSpectraState {
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
 
-const SVG_GPU =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2"/><rect x="6" y="6" width="4" height="4" rx="0.6"/><path d="M6 1.5V3M10 1.5V3M6 13v1.5M10 13v1.5M1.5 6H3M1.5 10H3M13 6h1.5M13 10h1.5"/></svg>';
-const SVG_ORBIT =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.2" ry="3.1" transform="rotate(-24 8 8)"/><circle cx="8" cy="8" r="1.6" fill="currentColor" stroke="none"/></svg>';
-const SVG_VIRIAL =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8" stroke-dasharray="2.6 2"/><circle cx="8" cy="8" r="2.2"/></svg>';
-const SVG_CAMERA =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 5.2h2.2l1.1-1.7h5l1.1 1.7h2.2v7.3H2.2Z"/><circle cx="8" cy="8.7" r="2.2"/></svg>';
-const SVG_SYNC =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5.5A5.4 5.4 0 0 0 3.7 4.2"/><path d="M3 2.6v2.8h2.8"/><path d="M3 10.5a5.4 5.4 0 0 0 9.3 1.3"/><path d="M13 13.4v-2.8h-2.8"/></svg>';
-const SVG_SLIT =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 12.6 13.4 3.4"/><circle cx="4.2" cy="11.2" r="1.4"/><circle cx="11.8" cy="4.8" r="1.4"/></svg>';
-const SVG_WAVE =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8h2.4l1.5-4.4 2.2 8.6 1.8-5.6 1.5 1.4h3"/></svg>';
-const SVG_FRAME =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.2h11M10.5 2.6 13.5 5.2 10.5 7.8M13.5 10.8h-11M5.5 8.2 2.5 10.8 5.5 13.4"/></svg>';
-const SVG_REC =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="2.4" fill="currentColor" stroke="none"/></svg>';
-const SVG_ENGINE =
-  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.4 5.2v5.6L8 13.8 2.6 10.8V5.2Z"/><path d="M8 8v5.8M2.6 5.2 8 8l5.4-2.8"/></svg>';
+const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 14, 'sb-icon');
+const SB_CREDITS_ICON = renderShellGlassIcon('help-compass', 14, 'sb-icon');
+const renderSbGpuIcon = () => renderShellGlassIcon('status-gpu', 14, 'sb-icon');
+const renderSbOrbitIcon = () => renderShellGlassIcon('status-orbit', 14, 'sb-icon');
+const renderSbVirialIcon = () => renderShellGlassIcon('status-grid', 14, 'sb-icon');
+const renderSbCameraIcon = () => renderShellGlassIcon('status-camera-snap', 14, 'sb-icon');
+const renderSbSyncIcon = () => renderShellGlassIcon('status-sync', 14, 'sb-icon');
+const renderSbFitsIcon = () => renderShellGlassIcon('status-fits', 14, 'sb-icon');
+const renderSbPngIcon = () => renderShellGlassIcon('status-png', 14, 'sb-icon');
+const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 14, 'sb-icon');
+const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 14, 'sb-icon');
+const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 14, 'sb-icon');
+const renderSbSoundIcon = (enabled: boolean) =>
+  renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 14, 'sb-icon');
 
 function resolveEffectiveWorkspace(
   ws: WorkspaceId,
@@ -386,6 +381,7 @@ export class StatusBar {
           data-tip-title="Background Activity"
           data-tip="Inspect live background activity, LOD streaming, downloads, and tasks."
         >
+          ${SB_ACTIVITY_ICON}
           <span class="sb-activity-led" data-slot="activity-led" aria-hidden="true"></span>
           <span class="sb-btn-label">Activity</span>
           <span class="sb-activity-count" data-slot="activity-count" hidden>0</span>
@@ -400,7 +396,7 @@ export class StatusBar {
           data-tip-title="Tactile Sound"
           data-tip="Toggle subtle WebAudio micro-click feedback."
         >
-          ${iconSvg('sound-off', 13)}
+          ${renderSbSoundIcon(false)}
         </button>
         <span class="status-sep sb-sep" aria-hidden="true"></span>
         <a
@@ -428,7 +424,8 @@ export class StatusBar {
           data-tip-title="Simulation Data Credits"
           data-tip="View simulation data provenance and BibTeX citations."
         >
-          Data Credits
+          ${SB_CREDITS_ICON}
+          <span>Data Credits</span>
         </button>
       </div>
     `;
@@ -580,7 +577,7 @@ export class StatusBar {
 
   private syncSound(enabled: boolean): void {
     if (!this.soundBtnEl) return;
-    this.soundBtnEl.innerHTML = iconSvg(enabled ? 'sound-on' : 'sound-off', 13);
+    this.soundBtnEl.innerHTML = renderSbSoundIcon(enabled);
     this.soundBtnEl.setAttribute('aria-pressed', String(enabled));
     const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
     this.soundBtnEl.setAttribute('aria-label', label);
@@ -609,7 +606,7 @@ export class StatusBar {
       const rendererLabel = escapeHtml(this.telemetrySample.renderer || 'WebGL2');
       this.leftCtxEl.innerHTML = `
         <span class="sb-pill" data-slot="gpu-fps" data-tooltip="3D Renderer and Frame Rate">
-          ${SVG_GPU}
+          ${renderSbGpuIcon()}
           <span>${rendererLabel}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>${fpsText}</span>
@@ -628,7 +625,7 @@ export class StatusBar {
           data-tip-title="Auto-Orbit"
           data-tip-shortcut="O"
         >
-          ${SVG_ORBIT}
+          ${renderSbOrbitIcon()}
           <span class="sb-btn-label">Orbit</span>
         </button>
         <button
@@ -640,7 +637,7 @@ export class StatusBar {
           data-tooltip="Toggle Virial Ring and Grid"
           data-tip-title="Virial Ring and Grid"
         >
-          ${SVG_VIRIAL}
+          ${renderSbVirialIcon()}
           <span class="sb-btn-label">Virial Ring</span>
         </button>
         <button
@@ -651,7 +648,7 @@ export class StatusBar {
           data-tooltip="Save 3D Snapshot (PNG)"
           data-tip-title="Save 3D Snapshot"
         >
-          ${SVG_CAMERA}
+          ${renderSbCameraIcon()}
           <span class="sb-btn-label">Snapshot</span>
         </button>
       `;
@@ -685,7 +682,7 @@ export class StatusBar {
           data-tooltip="Live 3D Sync"
           data-tip-title="Live 3D Sync"
         >
-          ${SVG_SYNC}
+          ${renderSbSyncIcon()}
           <span class="sb-btn-label">3D Sync</span>
         </button>
         <button
@@ -697,7 +694,7 @@ export class StatusBar {
           data-tooltip="Toggle PV Slit Inspector"
           data-tip-title="PV Slit"
         >
-          ${SVG_SLIT}
+          ${renderSbVirialIcon()}
           <span class="sb-btn-label">PV Slit</span>
         </button>
         <button
@@ -708,7 +705,7 @@ export class StatusBar {
           data-tooltip="Export FITS"
           data-tip-title="Export FITS"
         >
-          ${iconSvg('download', 13)}
+          ${renderSbFitsIcon()}
           <span class="sb-btn-label">FITS</span>
         </button>
         <button
@@ -719,7 +716,7 @@ export class StatusBar {
           data-tooltip="Export PNG"
           data-tip-title="Export PNG"
         >
-          ${SVG_CAMERA}
+          ${renderSbPngIcon()}
           <span class="sb-btn-label">PNG</span>
         </button>
       `;
@@ -733,7 +730,7 @@ export class StatusBar {
       const isObs = this.spectraState.frameMode === 'obs';
       this.leftCtxEl.innerHTML = `
         <span class="sb-pill" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
-          ${SVG_WAVE}
+          ${renderSbVoigtIcon()}
           <span>${escapeHtml(this.spectraState.activeIon)}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>z = ${obj.redshift.toFixed(2)}</span>
@@ -754,7 +751,7 @@ export class StatusBar {
           data-tooltip="Switch Rest / Observed Frame"
           data-tip-title="Wavelength Frame"
         >
-          ${SVG_FRAME}
+          ${renderSbSyncIcon()}
           <span class="sb-btn-label">${isObs ? 'Obs Frame' : 'Rest Frame'}</span>
         </button>
         <button
@@ -765,7 +762,7 @@ export class StatusBar {
           data-tooltip="Open Voigt Fitting Lab"
           data-tip-title="Voigt Lab"
         >
-          ${iconSvg('sliders', 13)}
+          ${renderSbVoigtIcon()}
           <span class="sb-btn-label">Voigt Lab</span>
         </button>
         <button
@@ -776,7 +773,7 @@ export class StatusBar {
           data-tooltip="Export Spectrum (CSV)"
           data-tip-title="Export Spectrum"
         >
-          ${iconSvg('download', 13)}
+          ${renderSbFitsIcon()}
           <span class="sb-btn-label">Export</span>
         </button>
       `;
@@ -792,7 +789,7 @@ export class StatusBar {
       <span class="sb-pill" data-slot="studio-toolkits" data-tooltip="Dual-Engine Astrophysics Toolkits">${toolkitsCount} Toolkits</span>
       <span class="sb-sep" aria-hidden="true"></span>
       <span class="status-val sb-inline-group" data-slot="engine-label" data-tooltip="Compute Engine Status">
-        ${SVG_ENGINE}
+        ${t.connected && this.remoteHost ? renderSbSyncIcon() : renderSbGpuIcon()}
         <span>${escapeHtml(engineLabel)}</span>
       </span>
     `;
@@ -806,7 +803,7 @@ export class StatusBar {
         data-tip-title="Quick Search"
         data-tip-shortcut="⌘K"
       >
-        ${iconSvg('search', 13)}
+        ${renderSbSearchIcon()}
         <span class="sb-btn-label">Quick Search</span>
       </button>
       <button
@@ -818,7 +815,7 @@ export class StatusBar {
         data-tooltip="Macro Recorder Studio"
         data-tip-title="Macro Recorder"
       >
-        ${SVG_REC}
+        ${renderSbMacroIcon()}
         <span class="sb-btn-label">${isRec ? 'Recording' : 'Macro Recorder'}</span>
       </button>
     `;
