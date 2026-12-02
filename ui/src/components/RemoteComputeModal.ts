@@ -499,9 +499,9 @@ export class RemoteComputeModal {
               <div class="rcm-sliders-grid">
                 <div class="rcm-slider-card">
                   <div class="rcm-slider-top">
-                    <span class="rcm-label">CPU Cores</span>
+                    <label class="rcm-label" for="rcm-cpus-num">CPU Cores</label>
                     <div class="rcm-num-wrap">
-                      <input type="number" class="rcm-num-input" data-field="cpus_num" min="1" max="256" step="1" />
+                      <input id="rcm-cpus-num" type="number" class="rcm-num-input" data-field="cpus_num" min="1" max="256" step="1" aria-label="CPU Cores count" />
                       <span class="rcm-unit">cores</span>
                     </div>
                   </div>
@@ -515,9 +515,9 @@ export class RemoteComputeModal {
 
                 <div class="rcm-slider-card">
                   <div class="rcm-slider-top">
-                    <span class="rcm-label">Memory</span>
+                    <label class="rcm-label" for="rcm-ram-num">Memory</label>
                     <div class="rcm-num-wrap">
-                      <input type="number" class="rcm-num-input" data-field="ram_num" min="4" max="1024" step="4" />
+                      <input id="rcm-ram-num" type="number" class="rcm-num-input" data-field="ram_num" min="4" max="1024" step="4" aria-label="Memory in GB" />
                       <span class="rcm-unit">GB</span>
                     </div>
                   </div>
@@ -531,9 +531,9 @@ export class RemoteComputeModal {
 
                 <div class="rcm-slider-card">
                   <div class="rcm-slider-top">
-                    <span class="rcm-label">GPUs</span>
+                    <label class="rcm-label" for="rcm-gpus-num">GPUs</label>
                     <div class="rcm-num-wrap">
-                      <input type="number" class="rcm-num-input" data-field="gpus_num" min="0" max="8" step="1" />
+                      <input id="rcm-gpus-num" type="number" class="rcm-num-input" data-field="gpus_num" min="0" max="8" step="1" aria-label="GPU count" />
                       <span class="rcm-unit">GPU</span>
                     </div>
                   </div>

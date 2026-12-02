@@ -1,4 +1,6 @@
 import { API_BASE } from '../api/client';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import {
   escapeCsvCell,
   escapePythonString,
@@ -1456,6 +1458,7 @@ export class ExportModal {
       this.opts.onOpenVoInterop?.('votable');
     });
 
+    bindRovingTablist(this.el.querySelector<HTMLElement>('.export-mode-seg[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const raw = btn.dataset.exportMode;
@@ -1752,9 +1755,8 @@ export class ExportModal {
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openState) return;
 
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      consumeEscapeEvent(e);
       this.close();
       return;
     }
