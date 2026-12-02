@@ -545,6 +545,37 @@ fn interp_increasing(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
 }
 
+/// Linear interpolation on a monotonically increasing `xs` slice using a downward-moving
+/// upper-bracket cursor (`1 <= *cursor <= xs.len() - 1`) for O(1) amortized decreasing queries.
+#[inline]
+fn interp_increasing_cursor_down(xs: &[f64], ys: &[f64], x: f64, cursor: &mut usize) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    if x <= xs[0] {
+        *cursor = 1.min(xs.len().saturating_sub(1));
+        return ys[0];
+    }
+    let last = xs.len() - 1;
+    if x >= xs[last] {
+        *cursor = last;
+        return ys[last];
+    }
+    let mut idx = (*cursor).clamp(1, last);
+    while idx > 1 && xs[idx - 1] >= x {
+        idx -= 1;
+    }
+    *cursor = idx;
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let t = if (x1 - x0).abs() > 1.0e-30 {
+        (x - x0) / (x1 - x0)
+    } else {
+        0.0
+    };
+    ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
+}
+
 /// Internal high-resolution spherical halo solution on a logarithmic radial grid.
 struct HaloGrid {
     r: Vec<f64>,
@@ -788,6 +819,29 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
     //     integral_0^Q rho''(Psi) / (Q - Psi)^alpha dPsi
     //       = (Q^(1 - alpha) / (1 - alpha)) * integral_0^1 rho''(Q * (1 - u^(1 / (1 - alpha)))) du
     let alpha = 0.5 - beta_0_eff;
+    let one_minus_alpha = 1.0 - alpha;
+    const N_QUAD: usize = 64;
+    let prefactor = if alpha > 1.0e-3 && one_minus_alpha > 1.0e-3 {
+        1.0 / (2.0_f64.powf(1.5 - beta_0_eff)
+            * PI.powf(1.5)
+            * gamma_fn(1.0 - beta_0_eff)
+            * gamma_fn(0.5 + beta_0_eff))
+    } else {
+        0.0
+    };
+    let mut quad_nodes = [0.0_f64; N_QUAD + 1];
+    let mut quad_weights = [0.0_f64; N_QUAD + 1];
+    if alpha > 1.0e-3 && one_minus_alpha > 1.0e-3 {
+        let exp_u = 1.0 / one_minus_alpha;
+        let du = 1.0 / (N_QUAD as f64);
+        for m in 0..=N_QUAD {
+            let u = (m as f64) * du;
+            quad_nodes[m] = (1.0 - u.powf(exp_u)).clamp(0.0, 1.0);
+            let w = if m == 0 || m == N_QUAD { 0.5 } else { 1.0 };
+            quad_weights[m] = w * du;
+        }
+    }
+
     let eval_f_q = |q: f64| -> f64 {
         if q <= 1.0e-18 {
             return 0.0;
@@ -797,27 +851,17 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
             let d1 = interp_increasing(&psi_inc, &drho_dpsi, q);
             return d1 / (2.0 * PI * PI);
         }
-        if (1.0 - alpha) <= 1.0e-3 {
+        if one_minus_alpha <= 1.0e-3 {
             // Exact beta_0 -> -0.5 limit
             let d2 = interp_increasing(&psi_inc, &d2rho_dpsi2, q);
             return d2 / (2.0 * PI * PI);
         }
-        let prefactor = 1.0
-            / (2.0_f64.powf(1.5 - beta_0_eff)
-                * PI.powf(1.5)
-                * gamma_fn(1.0 - beta_0_eff)
-                * gamma_fn(0.5 + beta_0_eff));
-        let one_minus_alpha = 1.0 - alpha;
-        let exp_u = 1.0 / one_minus_alpha;
-        let n_quad = 64usize;
-        let du = 1.0 / (n_quad as f64);
+        let mut cursor = psi_inc.partition_point(|&v| v < q).clamp(1, psi_inc.len() - 1);
         let mut integral_u = 0.0;
-        for m in 0..=n_quad {
-            let u = (m as f64) * du;
-            let psi_val = (q * (1.0 - u.powf(exp_u))).clamp(0.0, q);
-            let d2 = interp_increasing(&psi_inc, &d2rho_dpsi2, psi_val);
-            let w = if m == 0 || m == n_quad { 0.5 } else { 1.0 };
-            integral_u += w * d2 * du;
+        for m in 0..=N_QUAD {
+            let psi_val = (q * quad_nodes[m]).clamp(0.0, q);
+            let d2 = interp_increasing_cursor_down(&psi_inc, &d2rho_dpsi2, psi_val, &mut cursor);
+            integral_u += quad_weights[m] * d2;
         }
         let integral = (q.powf(one_minus_alpha) / one_minus_alpha) * integral_u;
         let boundary = drho_dpsi[0] / q.powf(alpha).max(1.0e-18);
@@ -843,7 +887,7 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
         f_q_grid.push(if fq.is_finite() { fq } else { 0.0 });
     }
 
-    // 2. Sample 48 diagnostic points for API / UI plotting.
+    // 2. Sample 48 diagnostic points for API / UI plotting by interpolating the dense 192-point table.
     let n_df = 48usize;
     let mut points = Vec::with_capacity(n_df);
     let mut pos_count = 0usize;
@@ -853,7 +897,7 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
         let t = (k as f64) / ((n_df - 1) as f64);
         let q_norm = (0.02_f64.ln() + t * (0.96_f64.ln() - 0.02_f64.ln())).exp();
         let q = q_norm * psi_max;
-        let f_q = eval_f_q(q);
+        let f_q = interp_increasing(&q_grid, &f_q_grid, q);
         let is_positive = f_q >= 0.0 && f_q.is_finite();
         if is_positive {
             pos_count += 1;
@@ -965,6 +1009,15 @@ fn sample_particles_and_virial(
     let mut w_vals = [0.0_f64; N_W_BINS + 1];
     let mut w_cdf = [0.0_f64; N_W_BINS + 1];
 
+    // Precompute j^(2 - 2*beta_0) once across all particles (dw^w_power cancels in CDF normalization)
+    let mut j_pow = [0.0_f64; N_W_BINS + 1];
+    let is_iso_w = beta_0_eff.abs() < 1.0e-12;
+    for (j, slot) in j_pow.iter_mut().enumerate().skip(1) {
+        let jf = j as f64;
+        *slot = if is_iso_w { jf * jf } else { jf.powf(w_power) };
+    }
+    let q_last = df.q_grid.len().saturating_sub(1);
+
     for _ in 0..n_p {
         // 1. Sample radius via inverse-CDF of M(<r)/M_tot
         let u_m = rng.next_f64() * 0.9995;
@@ -1000,19 +1053,26 @@ fn sample_particles_and_virial(
         let dw = w_max / (N_W_BINS as f64);
         w_vals[0] = 0.0;
         w_cdf[0] = 0.0;
+        let mut q_cursor = df.q_grid.partition_point(|&v| v < psi_i).clamp(1, q_last);
         let mut prev_pdf = 0.0;
         for j in 1..=N_W_BINS {
             let wj = (j as f64) * dw;
             w_vals[j] = wj;
             let qj = (psi_i - 0.5 * wj * wj).max(0.0);
-            let fq = interp_increasing(&df.q_grid, &df.f_q_grid, qj).max(0.0);
-            let pdf = wj.powf(w_power) * fq;
-            w_cdf[j] = w_cdf[j - 1] + 0.5 * (prev_pdf + pdf) * dw;
+            let fq = interp_increasing_cursor_down(&df.q_grid, &df.f_q_grid, qj, &mut q_cursor)
+                .max(0.0);
+            let pdf = j_pow[j] * fq;
+            w_cdf[j] = w_cdf[j - 1] + 0.5 * (prev_pdf + pdf);
             prev_pdf = pdf;
         }
         let w_total = w_cdf[N_W_BINS];
+        let dw_scale = if is_iso_w {
+            dw * dw * dw
+        } else {
+            dw.powf(w_power + 1.0)
+        };
 
-        let (vr, vth, vph) = if w_total > 1.0e-30 && w_total.is_finite() {
+        let (vr, vth, vph) = if w_total * dw_scale > 1.0e-30 && w_total.is_finite() {
             // Exact inverse-CDF draw for rescaled speed w in [0, w_max]
             let target = rng.next_f64() * w_total;
             let w_draw = interp_increasing(&w_cdf, &w_vals, target).clamp(0.0, 0.9999 * w_max);
@@ -1793,5 +1853,18 @@ mod tests {
         assert!(res.run_pianistpy_py.contains("sample_with_pianistpy"));
         assert!(res.run_pianistpy_py.contains("sample_df_equilibrium"));
         assert!(res.run_pianistpy_py.contains("csv.writer"));
+    }
+
+    #[test]
+    fn perf_b19_cursor_down_interp_matches_binary_search() {
+        let xs: Vec<f64> = (0..192).map(|i| (i as f64) * (i as f64) * 0.01).collect();
+        let ys: Vec<f64> = xs.iter().map(|&x| (x + 1.0).ln()).collect();
+        let mut cursor = xs.len() - 1;
+        for step in (0..=400).rev() {
+            let x = (step as f64) * 0.95 - 5.0;
+            let exact = interp_increasing(&xs, &ys, x);
+            let fast = interp_increasing_cursor_down(&xs, &ys, x, &mut cursor);
+            assert!((fast - exact).abs() < 1.0e-15, "mismatch at x={x}: {fast} vs {exact}");
+        }
     }
 }
