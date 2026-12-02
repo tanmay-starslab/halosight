@@ -8830,19 +8830,29 @@ window.addEventListener("message", (ev) => {
       void applyFirstAvailable(["Bmag", "Pth", "OVI", "T", "nH"]);
     }
   } else if (msg.type === "cgs:set-star-render") {
+    const finiteStarNum = (v) => (v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v))) ? Number(v) : null;
     const patch = {};
     if (typeof msg.on === "boolean") patch.on = msg.on;
     if (typeof msg.dust === "boolean") patch.dust = msg.dust;
     if (typeof msg.dustLaw === "string") patch.dustLaw = msg.dustLaw;
-    if (Number.isFinite(Number(msg.dustStrength ?? msg.dustOpacity))) patch.dustStrength = Number(msg.dustStrength ?? msg.dustOpacity);
-    if (Number.isFinite(Number(msg.mix ?? msg.starMix))) patch.mix = Number(msg.mix ?? msg.starMix);
-    if (Number.isFinite(Number(msg.gasMix))) patch.gasMix = Number(msg.gasMix);
-    if (Number.isFinite(Number(msg.mu0 ?? msg.starMu0))) patch.mu0 = Number(msg.mu0 ?? msg.starMu0);
-    if (Number.isFinite(Number(msg.Q))) patch.Q = Number(msg.Q);
-    if (Number.isFinite(Number(msg.sat))) patch.sat = Number(msg.sat);
-    if (Number.isFinite(Number(msg.crispness ?? msg.starCrispness))) patch.crispness = Number(msg.crispness ?? msg.starCrispness);
-    if (Number.isFinite(Number(msg.pointSize ?? msg.starPointSize))) patch.pointSize = Number(msg.pointSize ?? msg.starPointSize);
-    if (Number.isFinite(Number(msg.bloomStrength ?? msg.starBloom))) patch.bloomStrength = Number(msg.bloomStrength ?? msg.starBloom);
+    const dustStrength = finiteStarNum(msg.dustStrength ?? msg.dustOpacity);
+    if (dustStrength !== null) patch.dustStrength = dustStrength;
+    const mix = finiteStarNum(msg.mix ?? msg.starMix);
+    if (mix !== null) patch.mix = mix;
+    const gasMix = finiteStarNum(msg.gasMix);
+    if (gasMix !== null) patch.gasMix = gasMix;
+    const mu0 = finiteStarNum(msg.mu0 ?? msg.starMu0);
+    if (mu0 !== null) patch.mu0 = mu0;
+    const qVal = finiteStarNum(msg.Q);
+    if (qVal !== null) patch.Q = qVal;
+    const satVal = finiteStarNum(msg.sat);
+    if (satVal !== null) patch.sat = satVal;
+    const crispness = finiteStarNum(msg.crispness ?? msg.starCrispness);
+    if (crispness !== null) patch.crispness = crispness;
+    const pointSize = finiteStarNum(msg.pointSize ?? msg.starPointSize);
+    if (pointSize !== null) patch.pointSize = pointSize;
+    const bloomStrength = finiteStarNum(msg.bloomStrength ?? msg.starBloom);
+    if (bloomStrength !== null) patch.bloomStrength = bloomStrength;
     if (Object.keys(patch).length > 0) {
       viewer?.setStars?.(patch);
       if (cmp3dMode !== "off") {
@@ -8914,17 +8924,17 @@ window.addEventListener("message", (ev) => {
       viewer?.setStars?.({ dust: msg.value });
     } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
       viewer?.setStars?.({ dustLaw: msg.value });
-    } else if ((msg.layer === "dustOpacity" || msg.layer === "dustStrength") && Number.isFinite(Number(msg.value))) {
+    } else if ((msg.layer === "dustOpacity" || msg.layer === "dustStrength") && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
       viewer?.setStars?.({ dustStrength: Number(msg.value) });
-    } else if (msg.layer === "starMix" && Number.isFinite(Number(msg.value))) {
+    } else if (msg.layer === "starMix" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
       viewer?.setStars?.({ mix: Number(msg.value) });
-    } else if (msg.layer === "starMu0" && Number.isFinite(Number(msg.value))) {
+    } else if (msg.layer === "starMu0" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
       viewer?.setStars?.({ mu0: Number(msg.value) });
-    } else if (msg.layer === "starCrispness" && Number.isFinite(Number(msg.value))) {
+    } else if (msg.layer === "starCrispness" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
       viewer?.setStars?.({ crispness: Number(msg.value) });
-    } else if (msg.layer === "starPointSize" && Number.isFinite(Number(msg.value))) {
+    } else if (msg.layer === "starPointSize" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
       viewer?.setStars?.({ pointSize: Number(msg.value) });
-    } else if (msg.layer === "starBloom" && Number.isFinite(Number(msg.value))) {
+    } else if (msg.layer === "starBloom" && msg.value !== null && msg.value !== "" && typeof msg.value !== "boolean" && Number.isFinite(Number(msg.value))) {
       viewer?.setStars?.({ bloomStrength: Number(msg.value) });
     } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
       if (viewer?.setGuides) {

@@ -622,8 +622,7 @@ export class Viewport3D {
         this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
         this.post({ type: 'cgs-toggle-layer', layer: 'dust', value: state.layers.dust });
         this.post({ type: 'cgs-toggle-layer', layer: 'dustLaw', value: state.layers.dustLaw });
-        this.post({
-          type: 'cgs:set-star-render',
+        this.setStarRender({
           mix: state.layers.starMix,
           mu0: state.layers.starMu0,
           dustStrength: state.layers.dustOpacity,
@@ -990,6 +989,12 @@ export class Viewport3D {
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post(settingsStore.getIframeSyncPayload());
+    this.post({
+      type: 'cgs:set-star-render',
+      mix: state.layers.starMix,
+      mu0: state.layers.starMu0,
+      dustStrength: state.layers.dustOpacity,
+    });
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;

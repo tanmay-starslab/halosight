@@ -129,4 +129,21 @@ test('HaloSight store defaults and Viewport3D bridge match CGM Atlas stellar par
   assert.match(vpSrc, /export interface StarRenderConfig/, 'Viewport3D must export StarRenderConfig');
   assert.match(vpSrc, /setStarRender\(params: StarRenderConfig\): void/, 'Viewport3D must expose setStarRender()');
   assert.match(vpSrc, /type:\s*'cgs:set-star-render'/, 'Viewport3D must emit cgs:set-star-render postMessage');
+  assert.match(
+    vpSrc,
+    /changed\.has\('layers'\)[\s\S]{0,400}this\.setStarRender\(\{/,
+    'Layer updates must route star render settings through setStarRender() so they queue before iframe readiness',
+  );
+  assert.match(
+    vpSrc,
+    /syncLiveStateAfterReady\(\)[\s\S]{0,500}dustStrength:\s*state\.layers\.dustOpacity/,
+    'syncLiveStateAfterReady() must replay store layer star render settings on iframe ready',
+  );
+
+  const html = readRepoFile('portals/unified3d/index.html');
+  assert.match(
+    html,
+    /const finiteStarNum\s*=\s*\(v\)\s*=>/,
+    'cgs:set-star-render must reject null/empty/boolean coercion when parsing numeric star controls',
+  );
 });
