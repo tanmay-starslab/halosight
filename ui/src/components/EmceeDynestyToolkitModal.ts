@@ -4,6 +4,7 @@ import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist'
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type EmceeDynestyPresetId =
   | 'exoplanet_rv'
@@ -447,6 +448,18 @@ export class EmceeDynestyToolkitModal {
     dialog.setAttribute('aria-label', 'emcee / dynesty Bayesian MCMC and Nested Sampling Studio');
     dialog.tabIndex = -1;
 
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-emcee-dynesty-responsive-styles')) {
+      const style = document.createElement('style');
+      style.id = 'cgs-emcee-dynesty-responsive-styles';
+      style.textContent = `
+        @media (max-width: 1024px) {
+          .emcee-dynesty-body { grid-template-columns: 1fr !important; overflow-y: auto; }
+          .emcee-dynesty-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
+          .emcee-dynesty-body .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+        }
+      `;
+      document.head.appendChild(style);
+    }
     dialog.innerHTML = `
       <div class="modal-header emcee-dynesty-header">
         <div class="modal-title-group">
@@ -790,7 +803,7 @@ export class EmceeDynestyToolkitModal {
         } else {
           pill.textContent = 'Native Rust Dual-Engine';
         }
-        pill.title = data.message;
+        pill.dataset.tooltip = data.message;
       }
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
@@ -995,7 +1008,7 @@ export class EmceeDynestyToolkitModal {
           }
 
           ctx.fillStyle = '#e2e8f0';
-          ctx.font = '11px monospace';
+          ctx.font = `11px ${UI_MONO}`;
           ctx.fillText(`${formatEmceeSymbol(p.symbol)} = ${fmtFinite(p.mcmc_median, 2)}`, x0 + 6, y0 + 14);
         } else {
           const pair = resp.corner_pairs.find((c) => c.param_x === col && c.param_y === row);
@@ -1020,19 +1033,19 @@ export class EmceeDynestyToolkitModal {
               }
             }
             ctx.fillStyle = '#cbd5e1';
-            ctx.font = '10px monospace';
+            ctx.font = `10px ${UI_MONO}`;
             ctx.fillText(`r = ${fmtSigned(pair.correlation, 2)}`, x0 + 6, y0 + 13);
           }
         }
 
         if (row === n - 1) {
           ctx.fillStyle = '#94a3b8';
-          ctx.font = '11px sans-serif';
+          ctx.font = `11px ${UI_SANS}`;
           ctx.fillText(formatEmceeSymbol(resp.parameters[col].symbol), x0 + 4, h - 10);
         }
         if (col === 0 && row > 0) {
           ctx.fillStyle = '#94a3b8';
-          ctx.font = '11px sans-serif';
+          ctx.font = `11px ${UI_SANS}`;
           ctx.fillText(formatEmceeSymbol(resp.parameters[row].symbol), 6, y0 + cellH * 0.5);
         }
       }
@@ -1042,7 +1055,7 @@ export class EmceeDynestyToolkitModal {
     ctx.fillStyle = '#38bdf8';
     ctx.fillRect(w - 170, 26, 12, 8);
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('emcee MCMC', w - 152, 34);
 
     ctx.strokeStyle = '#f59e0b';
@@ -1090,7 +1103,7 @@ export class EmceeDynestyToolkitModal {
 
     if (xs.length === 0 || ys.length === 0) {
       ctx.fillStyle = '#9ca3af';
-      ctx.font = '12px ui-sans-serif, system-ui, sans-serif';
+      ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('No finite model-fit points available for this run', w / 2, h / 2);
@@ -1180,7 +1193,7 @@ export class EmceeDynestyToolkitModal {
     }
 
     ctx.fillStyle = '#cbd5e1';
-    ctx.font = '12px sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.fillText(formatEmceeCanvasLabel(resp.x_label), padL + pw * 0.42, h - 12);
     ctx.fillText(formatEmceeCanvasLabel(resp.y_label), padL + 8, padT + 14);
   }
@@ -1239,7 +1252,7 @@ export class EmceeDynestyToolkitModal {
       ctx.setLineDash([]);
     }
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillText(
       `emcee Walker Traces (${resp.parameters[0]?.symbol ?? 'param 0'})  |  Red line: burn-in`,
       padL + 8,

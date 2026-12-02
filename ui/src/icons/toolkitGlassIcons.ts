@@ -52,6 +52,7 @@ export type ToolkitGlassIconId =
   | 'pianistpy'
   | 'powderday'
   | 'linetools'
+  | 'rascas'
   | 'smart'
   | 'galapy'
   | 'thor'
@@ -108,19 +109,19 @@ function buildGlassIcon(
     `<stop offset="100%" stop-color="${palette.bounce}" stop-opacity="0"/>`,
     `</linearGradient>`,
     `<clipPath id="${p}-clip">`,
-    `<rect x="2.5" y="2.5" width="43" height="43" rx="11.5"/>`,
+    `<rect x="0" y="0" width="48" height="48" rx="12.5"/>`,
     `</clipPath>`,
     extraDefs,
     `</defs>`,
     `<g clip-path="url(#${p}-clip)">`,
-    `<rect x="2.5" y="2.5" width="43" height="43" rx="11.5" fill="url(#${p}-bg)"/>`,
-    `<rect x="2.5" y="2.5" width="43" height="43" rx="11.5" fill="url(#${p}-glow)"/>`,
-    `<ellipse cx="24" cy="43" rx="17" ry="6.5" fill="url(#${p}-bounce)"/>`,
+    `<rect class="hs-glass-base" x="0" y="0" width="48" height="48" rx="12.5" fill="url(#${p}-bg)"/>`,
+    `<rect x="0" y="0" width="48" height="48" rx="12.5" fill="url(#${p}-glow)"/>`,
+    `<ellipse cx="24" cy="44" rx="18" ry="6.5" fill="url(#${p}-bounce)"/>`,
     foreground,
-    `<path d="M5 13.5C5 7.7 9.7 3.5 15.5 3.5H32.5C38.3 3.5 43 7.7 43 13.5V16.8C36.6 20.4 30.5 21.8 24 21.8C17.5 21.8 11.4 20.4 5 16.8V13.5Z" fill="url(#${p}-spec)"/>`,
-    `<path d="M12.5 4.4H35.5" stroke="#ffffff" stroke-opacity="0.65" stroke-width="1.05" stroke-linecap="round"/>`,
+    `<path class="hs-glass-sheen" d="M2 12C2 5.6 6.8 1.5 13 1.5H35C41.2 1.5 46 5.6 46 12V16C38.6 20.0 31.6 21.6 24 21.6C16.4 21.6 9.4 20.0 2 16V12Z" fill="url(#${p}-spec)"/>`,
+    `<path class="hs-glass-sheen" d="M11.5 2.4H36.5" stroke="#ffffff" stroke-opacity="0.65" stroke-width="1.05" stroke-linecap="round"/>`,
     `</g>`,
-    `<rect x="2.5" y="2.5" width="43" height="43" rx="11.5" stroke="url(#${p}-rim)" stroke-width="1.25"/>`,
+    `<rect class="hs-glass-rim" x="0.65" y="0.65" width="46.7" height="46.7" rx="11.85" stroke="url(#${p}-rim)" stroke-width="1.25"/>`,
     `</svg>`,
   ].join('');
 }
@@ -1074,6 +1075,37 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  /** RASCAS / COLT: Resonant-scattering CGM Ly-alpha halo + photon walk + double-peaked emergent profile */
+  rascas: buildGlassIcon(
+    'rascas',
+    {
+      bg0: '#10224a',
+      bg1: '#0a1432',
+      bg2: '#160c30',
+      glow: '#38bdf8',
+      rim0: '#67e8f9',
+      rim1: '#818cf8',
+      bounce: '#c084fc',
+    },
+    `<radialGradient id="hstk-rascas-halo" cx="0.5" cy="0.42" r="0.38">
+      <stop offset="0%" stop-color="#e0f2fe" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#38bdf8" stop-opacity="0.55"/>
+      <stop offset="72%" stop-color="#818cf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hstk-rascas-lyaspec" x1="9" y1="39" x2="39" y2="39" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>`,
+    `<circle cx="24" cy="20" r="13.5" fill="url(#hstk-rascas-halo)"/>
+    <circle cx="24" cy="20" r="10.2" stroke="#67e8f9" stroke-opacity="0.32" stroke-width="0.9" stroke-dasharray="2.4 2.2"/>
+    <circle cx="24" cy="20" r="6.2" stroke="#c084fc" stroke-opacity="0.48" stroke-width="0.9"/>
+    <circle cx="24" cy="20" r="2.4" fill="#f8fafc"/>
+    <path d="M24 20L20.5 16.5L26 14.5L29.5 18.8L34.5 14" stroke="#fde047" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="34.5" cy="14" r="1.4" fill="#fde047"/>
+    <path d="M9 39.5C13 39.5 15.2 38.8 17.5 34.4C19 31.6 20.6 33.4 22.4 37.6C24 38.6 25.4 37.8 27 32.2C28.8 26.8 31 28.5 33.2 35.8C34.8 38.8 36.8 39.5 39 39.5" stroke="url(#hstk-rascas-lyaspec)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
   // 32. SMART — JWST Radiative-Transfer SED Decomposition & Bayesian MCMC Torus Prism
   smart: buildGlassIcon(
     'smart',
@@ -1429,6 +1461,9 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'powderday-firefly': 'powderday',
   firefly: 'powderday',
   'linetools-toolkit': 'linetools',
+  'rascas-toolkit': 'rascas',
+  'rascas-colt': 'rascas',
+  'colt': 'rascas',
   'smart-toolkit': 'smart',
   'smart-sed': 'smart',
   'ch-var-smart': 'smart',

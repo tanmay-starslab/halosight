@@ -1039,6 +1039,7 @@ function bootstrap(): void {
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openRascasToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
   let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
@@ -1703,6 +1704,16 @@ function bootstrap(): void {
       new m.LinetoolsToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('linetools'),
+      }),
+    lazyModalBase,
+  );
+  const rascasToolkitModal = createLazyModal(
+    'rascasToolkit',
+    () => import('./components/RascasToolkitModal'),
+    (m) =>
+      new m.RascasToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onPopOut: () => popOutToolkit('rascas'),
       }),
     lazyModalBase,
   );
@@ -3364,6 +3375,12 @@ function bootstrap(): void {
       case 'pypeit-linetools':
         openLinetoolsToolkit();
         return true;
+      case 'rascas':
+      case 'rascas-toolkit':
+      case 'rascas-colt':
+      case 'colt':
+        openRascasToolkit({ presetId: presetId ?? null });
+        return true;
       case 'smart':
       case 'smart-toolkit':
       case 'smart-sed':
@@ -3373,7 +3390,7 @@ function bootstrap(): void {
       case 'thor':
       case 'thor-toolkit':
       case 'thor-mcrt':
-        openThorToolkit();
+        openThorToolkit({ presetId: presetId ?? null });
         return true;
       case 'eazy-sextractor':
       case 'eazy':
@@ -4564,6 +4581,10 @@ function bootstrap(): void {
     void linetoolsToolkitModal.open(opts);
   };
 
+  openRascasToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
+    void rascasToolkitModal.open(opts);
+  };
+
   openSmartToolkit = (opts?: { popout?: boolean }) => {
     void smartToolkitModal.open(opts);
   };
@@ -5653,6 +5674,7 @@ function bootstrap(): void {
       onOpenGrizliToolkit: () => openGrizliToolkit(),
       onOpenLenstronomyToolkit: () => openLenstronomyToolkit(),
       onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
+      onOpenRascasToolkit: () => openRascasToolkit(),
       onOpenSmartToolkit: () => openSmartToolkit(),
       onOpenThorToolkit: () => openThorToolkit(),
       onOpenMesaToolkit: () => openMesaToolkit(),
@@ -5776,6 +5798,7 @@ function bootstrap(): void {
     onOpenPianistpyToolkit: () => openPianistpyToolkit(),
     onOpenAgamaToolkit: () => openAgamaToolkit(),
     onOpenLinetoolsToolkit: () => openLinetoolsToolkit(),
+    onOpenRascasToolkit: () => openRascasToolkit(),
     onOpenSmartToolkit: () => openSmartToolkit(),
     onOpenThorToolkit: () => openThorToolkit(),
     onOpenScalingExplorer: () => openScalingExplorer(),

@@ -9,6 +9,7 @@ import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
 export type PpxfPresetId =
@@ -721,7 +722,7 @@ export class PpxfToolkitModal {
             <span class="ppxf-status" data-ppxf-status></span>
           </div>
           <div class="ppxf-header-actions">
-            <button type="button" class="ppxf-btn" data-ppxf-popout title="Open full-window toolkit">
+            <button type="button" class="ppxf-btn" data-ppxf-popout data-tooltip="Open full-window toolkit">
               ${iconSvg('fullscreen', 14)}
               <span>Pop out</span>
             </button>
@@ -1246,7 +1247,7 @@ export class PpxfToolkitModal {
     const r = this.result;
     if (!r || r.wavelength_a.length < 2) {
       ctx.fillStyle = t.textMuted;
-      ctx.font = '13px sans-serif';
+      ctx.font = `13px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.fillText(this.loading ? 'Running pPXF fit...' : 'No spectrum loaded', w / 2, h / 2);
       return;
@@ -1310,7 +1311,7 @@ export class PpxfToolkitModal {
 
     // Stellar absorption feature markers
     ctx.save();
-    ctx.font = '10.5px sans-serif';
+    ctx.font = `10.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.setLineDash([3, 3]);
     ctx.strokeStyle = t.feature;
@@ -1367,12 +1368,12 @@ export class PpxfToolkitModal {
 
     // Axes labels
     ctx.fillStyle = t.textSec;
-    ctx.font = '11px monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'center';
     for (let lam = 4000; lam <= 6500; lam += 500) {
       ctx.fillText(`${lam}`, xToPx(lam), h - 14);
     }
-    ctx.font = '11.5px sans-serif';
+    ctx.font = `11.5px ${UI_SANS}`;
     ctx.fillText('Rest Wavelength (Å)', padL + plotW / 2, h - 2);
 
     ctx.save();
@@ -1397,7 +1398,7 @@ export class PpxfToolkitModal {
       { label: 'Residual', color: t.residual },
     ];
     let lx = padL + plotW - 10;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'right';
     for (let i = legendItems.length - 1; i >= 0; i--) {
       const item = legendItems[i];
@@ -1480,16 +1481,16 @@ export class PpxfToolkitModal {
 
     // Title & axes
     ctx.fillStyle = t.text;
-    ctx.font = '12px sans-serif';
+    ctx.font = `12px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Gauss-Hermite LOSVD L(v)', padL, padT - 10);
 
     ctx.fillStyle = t.textSec;
-    ctx.font = '11px sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Velocity v (km s⁻¹)', padL + plotW / 2, h - 6);
 
-    ctx.font = '10.5px monospace';
+    ctx.font = `10.5px ${UI_MONO}`;
     for (let k = 0; k <= 4; k++) {
       const v = vMin + (k / 4) * (vMax - vMin);
       ctx.fillText(`${v.toFixed(0)}`, xToPx(v), padT + plotH + 14);

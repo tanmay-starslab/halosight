@@ -206,6 +206,7 @@ export interface CommandPaletteActions {
   onOpenPianistpyToolkit?: () => void;
   onOpenAgamaToolkit?: () => void;
   onOpenLinetoolsToolkit?: () => void;
+  onOpenRascasToolkit?: () => void;
   onOpenSmartToolkit?: () => void;
   onOpenThorToolkit?: () => void;
   onOpenGizmoFireToolkit?: () => void;
@@ -1167,6 +1168,15 @@ export class CommandPalette {
       'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
       31,
       () => this.extraActions.onOpenLinetoolsToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
+      'Dual-Engine Toolkit — Michel-Dansac+20 / Smith+15 Lyα, Mg II, C IV CGM halos, MUSE/KCWI cubes, moment maps & f_esc',
+      'rascas colt mcrt lya lyman alpha mgii civ muse kcwi ifu cube moment map escape fraction cgm halo',
+      31,
+      () => this.extraActions.onOpenRascasToolkit?.(),
     );
     this.pushItem(
       items,

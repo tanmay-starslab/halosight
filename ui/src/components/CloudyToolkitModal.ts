@@ -685,7 +685,7 @@ export class CloudyToolkitModal {
             <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="export-in">Export .in</button>
             <button type="button" class="cloudy-tk-btn" data-action="export-sh">run_cloudy.sh</button>
             <button type="button" class="cloudy-tk-btn" data-action="export-bib">BibTeX</button>
-            <button type="button" class="cloudy-tk-btn" data-action="popout" title="Open full-window toolkit">Pop-out</button>
+            <button type="button" class="cloudy-tk-btn" data-action="popout" data-tooltip="Open full-window toolkit">Pop-out</button>
             <button type="button" class="cloudy-tk-close" data-action="close" aria-label="Close">&times;</button>
           </div>
         </div>
@@ -1070,7 +1070,7 @@ export class CloudyToolkitModal {
 
     if (d.external_bridge) {
       this.engineBadgeEl.textContent = d.external_bridge.engine_mode;
-      this.engineBadgeEl.title = d.external_bridge.binary_path
+      this.engineBadgeEl.dataset.tooltip = d.external_bridge.binary_path
         ? `Local CLOUDY binary: ${d.external_bridge.binary_path}`
         : d.external_bridge.install_hint;
     }

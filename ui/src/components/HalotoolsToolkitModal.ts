@@ -5,6 +5,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_SANS } from '../utils/typography';
 
 export type HaloModelFamilyId = 'tinker10' | 'sheth_tormen';
 
@@ -1183,7 +1184,7 @@ export class HalotoolsToolkitModal {
 
     // Tick labels
     ctx.fillStyle = '#94a3b8';
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (let lx = Math.ceil(lxMin); lx <= Math.floor(lxMax); lx += 1) {
       ctx.fillText(String(lx), toX(lx), padT + plotH + 14);
@@ -1234,7 +1235,7 @@ export class HalotoolsToolkitModal {
     // Legend (top-right inside plot)
     let legX = padL + 10;
     const legY = padT + 14;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const s of series) {
       ctx.fillStyle = s.color;

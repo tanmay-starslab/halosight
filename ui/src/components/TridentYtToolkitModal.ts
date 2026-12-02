@@ -6,6 +6,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import { UI_MONO } from '../utils/typography';
 
 export type SimCodeId =
   | 'IllustrisTNG'
@@ -762,7 +763,7 @@ export class TridentYtToolkitModal {
       ? `Local yt ${this.engineStatus.yt_version ?? ''} / Trident ${this.engineStatus.trident_version ?? ''}`.trim()
       : 'Local yt/Trident: Script Export';
     badge.textContent = `Native Rust | ${extLabel}`;
-    badge.title = this.engineStatus.external_bridge_ready
+    badge.dataset.tooltip = this.engineStatus.external_bridge_ready
       ? `Python bridge detected at ${this.engineStatus.python_executable ?? 'python3'}`
       : `Optional external bridge not detected. Install locally with: ${this.engineStatus.install_command}`;
   }
@@ -829,7 +830,7 @@ export class TridentYtToolkitModal {
             ${
               this.popoutMode
                 ? ''
-                : '<button type="button" class="tyt-btn" data-act="popout" title="Open in full window">Pop Out</button>'
+                : '<button type="button" class="tyt-btn" data-act="popout" data-tooltip="Open in full window">Pop Out</button>'
             }
             ${
               this.popoutMode
@@ -1315,7 +1316,7 @@ export class TridentYtToolkitModal {
 
     // Axis labels
     ctx.fillStyle = text;
-    ctx.font = '11px ui-monospace, SFMono-Regular, monospace';
+    ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'right';
     ctx.fillText('1.0', padL - 6, yOf(1.0) + 4);
     ctx.fillText('0.5', padL - 6, yOf(0.5) + 4);
@@ -1391,7 +1392,7 @@ export class TridentYtToolkitModal {
     });
     ctx.stroke();
 
-    ctx.font = '10.5px ui-monospace, SFMono-Regular, monospace';
+    ctx.font = `10.5px ${UI_MONO}`;
     drawMathText(ctx, 'n_H', 4, padT + 10, { align: 'left', color: cyan });
     ctx.fillStyle = coral;
     ctx.textAlign = 'right';
@@ -1444,7 +1445,7 @@ export class TridentYtToolkitModal {
     }
 
     ctx.fillStyle = text;
-    ctx.font = '10.5px ui-monospace, SFMono-Regular, monospace';
+    ctx.font = `10.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
     ctx.fillText(m.x_label, padL + pw * 0.5, h - 7);
   }
