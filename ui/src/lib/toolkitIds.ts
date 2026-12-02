@@ -35,10 +35,12 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'phoebe',
   'gizmo-fire',
   'mesa',
+  'msaexp',
   'swift',
   'pyigm',
   'pianistpy',
   'linetools',
+  'thor',
 ] as const;
 
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
@@ -63,6 +65,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'radex-toolkit': 'radex',
   'mesa-toolkit': 'mesa',
   'mesa-studio': 'mesa',
+  'msaexp-toolkit': 'msaexp',
+  'nirspec-msa': 'msaexp',
+  nirspec: 'msaexp',
   'athena-toolkit': 'athena',
   'athena-pluto': 'athena',
   pluto: 'athena',
@@ -138,6 +143,8 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'pianistpy-studio': 'pianistpy',
   pianist: 'pianistpy',
   'linetools-toolkit': 'linetools',
+  'thor-toolkit': 'thor',
+  'thor-mcrt': 'thor',
   'pypeit-linetools': 'linetools',
   aodm: 'linetools',
 };

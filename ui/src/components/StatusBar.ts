@@ -14,7 +14,6 @@ import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { iconSvg } from './IconSprite';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 import { escapeHtml } from '../utils/mathFormat';
@@ -55,20 +54,21 @@ export interface StatusBarSpectraState {
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
 
-const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 14, 'sb-icon');
-const SB_CREDITS_ICON = renderShellGlassIcon('help-compass', 14, 'sb-icon');
-const renderSbGpuIcon = () => renderShellGlassIcon('status-gpu', 14, 'sb-icon');
-const renderSbOrbitIcon = () => renderShellGlassIcon('status-orbit', 14, 'sb-icon');
-const renderSbVirialIcon = () => renderShellGlassIcon('status-grid', 14, 'sb-icon');
-const renderSbCameraIcon = () => renderShellGlassIcon('status-camera-snap', 14, 'sb-icon');
-const renderSbSyncIcon = () => renderShellGlassIcon('status-sync', 14, 'sb-icon');
-const renderSbFitsIcon = () => renderShellGlassIcon('status-fits', 14, 'sb-icon');
-const renderSbPngIcon = () => renderShellGlassIcon('status-png', 14, 'sb-icon');
-const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 14, 'sb-icon');
-const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 14, 'sb-icon');
-const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 14, 'sb-icon');
+const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 18, 'sb-icon');
+const SB_CREDITS_ICON = renderShellGlassIcon('status-credits', 18, 'sb-icon');
+const SB_GITHUB_ICON = renderShellGlassIcon('status-github', 18, 'sb-icon');
+const renderSbGpuIcon = () => renderShellGlassIcon('status-gpu', 18, 'sb-icon');
+const renderSbOrbitIcon = () => renderShellGlassIcon('status-orbit', 18, 'sb-icon');
+const renderSbVirialIcon = () => renderShellGlassIcon('status-grid', 18, 'sb-icon');
+const renderSbCameraIcon = () => renderShellGlassIcon('status-camera-snap', 18, 'sb-icon');
+const renderSbSyncIcon = () => renderShellGlassIcon('status-sync', 18, 'sb-icon');
+const renderSbFitsIcon = () => renderShellGlassIcon('status-fits', 18, 'sb-icon');
+const renderSbPngIcon = () => renderShellGlassIcon('status-png', 18, 'sb-icon');
+const renderSbVoigtIcon = () => renderShellGlassIcon('status-voigt', 18, 'sb-icon');
+const renderSbMacroIcon = () => renderShellGlassIcon('status-macro', 18, 'sb-icon');
+const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 18, 'sb-icon');
 const renderSbSoundIcon = (enabled: boolean) =>
-  renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 14, 'sb-icon');
+  renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 18, 'sb-icon');
 
 function resolveEffectiveWorkspace(
   ws: WorkspaceId,
@@ -408,7 +408,7 @@ export class StatusBar {
           style="text-decoration:none;"
           data-action="open-github"
         >
-          ${iconSvg('github', 12)}
+          ${SB_GITHUB_ICON}
           <span class="sb-btn-label">GitHub</span>
         </a>
         <span class="status-sep sb-sep" data-sep="credits" aria-hidden="true"></span>

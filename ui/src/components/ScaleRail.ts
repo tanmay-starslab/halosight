@@ -38,13 +38,13 @@ import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGla
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
-const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 15);
-const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 15);
-const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 15);
-const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 15, 'rail-shortcut-icon');
+const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 16);
+const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 16);
+const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 16);
+const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 16, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
-const renderHexLocalSvg = () => renderShellGlassIcon('status-fits', 14, 'obj-local-icon');
+const renderHexLocalSvg = () => renderShellGlassIcon('object-local-hdf5', 16, 'obj-local-icon');
 
 function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
   switch (icon) {
@@ -70,16 +70,16 @@ function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
   }
 }
 
-const ACTIVITY_EXPLORE_SVG = renderShellGlassIcon('rail-explore', 17);
-const ACTIVITY_RENDER3D_SVG = renderShellGlassIcon('rail-render3d', 17);
-const ACTIVITY_LAYERS_SVG = renderShellGlassIcon('rail-layers', 17);
-const ACTIVITY_LABS_SVG = renderShellGlassIcon('rail-labs', 17);
-const ACTIVITY_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 17);
-const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('star-pin', 17);
-const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 16);
-const ACTIVITY_KEYBOARD_SVG = renderShellGlassIcon('shortcuts-keys', 16);
-const ACTIVITY_HELP_SVG = renderShellGlassIcon('help-compass', 16);
-const ACTIVITY_SETTINGS_SVG = renderShellGlassIcon('settings-gear', 16);
+const ACTIVITY_EXPLORE_SVG = renderShellGlassIcon('rail-explore', 24);
+const ACTIVITY_RENDER3D_SVG = renderShellGlassIcon('rail-render3d', 24);
+const ACTIVITY_LAYERS_SVG = renderShellGlassIcon('rail-layers', 24);
+const ACTIVITY_LABS_SVG = renderShellGlassIcon('rail-labs', 24);
+const ACTIVITY_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 24);
+const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('rail-shortcuts', 24);
+const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 22);
+const ACTIVITY_KEYBOARD_SVG = renderShellGlassIcon('shortcuts-keys', 22);
+const ACTIVITY_HELP_SVG = renderShellGlassIcon('help-compass', 22);
+const ACTIVITY_SETTINGS_SVG = renderShellGlassIcon('settings-gear', 22);
 
 export type ActivityRailSection =
   | 'explore'
@@ -373,7 +373,7 @@ export class ScaleRail {
             data-tip="Toggle subtle WebAudio micro-click feedback."
             data-tip-placement="right"
           >
-            ${renderShellGlassIcon('sound-off', 16)}
+            ${renderShellGlassIcon('sound-off', 22)}
           </button>
           <button
             type="button"
@@ -384,7 +384,7 @@ export class ScaleRail {
             data-tip-shortcut="T"
             data-tip-placement="right"
           >
-            ${renderShellGlassIcon('theme-light', 16)}
+            ${renderShellGlassIcon('theme-light', 22)}
           </button>
           <button
             type="button"
@@ -835,7 +835,7 @@ export class ScaleRail {
 
   private syncSoundButton(enabled: boolean): void {
     if (!this.soundToggleBtn) return;
-    this.soundToggleBtn.innerHTML = renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 16);
+    this.soundToggleBtn.innerHTML = renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 22);
     this.soundToggleBtn.classList.toggle('is-on', enabled);
     this.soundToggleBtn.setAttribute('aria-pressed', String(enabled));
     const label = enabled ? 'Disable Tactile Sound' : 'Enable Tactile Sound';
@@ -847,7 +847,7 @@ export class ScaleRail {
     if (!this.themeToggleBtn) return;
     const isDark = theme === 'dark';
     const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
-    this.themeToggleBtn.innerHTML = renderShellGlassIcon(isDark ? 'theme-light' : 'theme-dark', 16);
+    this.themeToggleBtn.innerHTML = renderShellGlassIcon(isDark ? 'theme-light' : 'theme-dark', 22);
     this.themeToggleBtn.setAttribute('aria-label', label);
     this.themeToggleBtn.dataset.tipTitle = label;
   }

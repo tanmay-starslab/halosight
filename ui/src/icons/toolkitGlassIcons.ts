@@ -42,10 +42,12 @@ export type ToolkitGlassIconId =
   | 'phoebe'
   | 'gizmo-fire'
   | 'mesa'
+  | 'msaexp'
   | 'swift'
   | 'pyigm'
   | 'pianistpy'
-  | 'linetools';
+  | 'linetools'
+  | 'thor';
 
 interface GlassPalette {
   readonly bg0: string;
@@ -889,6 +891,21 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
      <circle cx="18.2" cy="33.5" r="2.7" fill="#67e8f9" fill-opacity="0.52" stroke="#e0f2fe" stroke-width="0.85"/>
      <circle cx="24" cy="24.5" r="2.3" fill="#ffffff"/>`,
   ),
+  // 35. msaexp — JWST NIRSpec MSA Micro-Shutter Array & Dispersed IR Spectrum
+  msaexp: buildGlassIcon(
+    'msaexp',
+    {
+      bg0: '#1f2354',
+      bg1: '#0f1636',
+      bg2: '#070a1c',
+      glow: '#f59e0b',
+      rim0: '#fcd34d',
+      rim1: '#38bdf8',
+      bounce: '#f472b6',
+    },
+    `<linearGradient id="hstk-msaexp-gold" x1="10" y1="8" x2="26" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fef08a"/><stop offset="50%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#b45309"/></linearGradient><linearGradient id="hstk-msaexp-specbar" x1="9" y1="33" x2="39" y2="33" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="38%" stop-color="#34d399"/><stop offset="72%" stop-color="#fbbf24"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>`,
+    `<polygon points="16.5,9.5 21.5,12.4 21.5,18.2 16.5,21.1 11.5,18.2 11.5,12.4" fill="url(#hstk-msaexp-gold)" fill-opacity="0.28" stroke="url(#hstk-msaexp-gold)" stroke-width="1.35"/><polygon points="16.5,12.2 19.2,13.7 19.2,16.9 16.5,18.4 13.8,16.9 13.8,13.7" fill="url(#hstk-msaexp-gold)" fill-opacity="0.65"/><g stroke="#93c5fd" stroke-opacity="0.72" stroke-width="0.9"><rect x="25.5" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="30.2" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.85"/><rect x="34.9" y="10.5" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#fbbf24" fill-opacity="0.9"/><rect x="34.9" y="14.2" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="25.5" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.22"/><rect x="30.2" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#38bdf8" fill-opacity="0.25"/><rect x="34.9" y="17.9" width="3.5" height="2.4" rx="0.6" fill="#fb7185" fill-opacity="0.75"/></g><rect x="9.5" y="25.5" width="29" height="4.2" rx="2.1" fill="url(#hstk-msaexp-specbar)" fill-opacity="0.34"/><path d="M9.5 36.5H16.2L18.4 31.2L20.4 36.5H25.2L27.6 26.8L29.8 36.5H33.4L35.1 32.8L36.8 36.5H38.8" stroke="url(#hstk-msaexp-specbar)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+  ),
   // 31. pyigm — Quasar Sightline Piercing CGM Halo & H I CDDF Broken Power-Law
   pyigm: buildGlassIcon(
     'pyigm',
@@ -1017,6 +1034,41 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
     <line x1="29.6" y1="9.5" x2="29.6" y2="13.2" stroke="#c084fc" stroke-width="1.35" stroke-linecap="round"/>
     <path d="M9 39.2L14 38.4L19 40.1L24 38.7L29 39.8L34 38.5L39 39.4" stroke="#34d399" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`,
   ),
+  // 33. THOR — Voronoi CGM Halo & Resonant-Line Monte Carlo Photon Scattering
+  thor: buildGlassIcon(
+    'thor',
+    {
+      bg0: '#10244a',
+      bg1: '#0a1632',
+      bg2: '#040a18',
+      glow: '#38bdf8',
+      rim0: '#7dd3fc',
+      rim1: '#f59e0b',
+      bounce: '#22d3ee',
+    },
+    `<linearGradient id="hstk-thor-ray" x1="10" y1="34" x2="39" y2="12" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8"/>
+       <stop offset="50%" stop-color="#fde047"/>
+       <stop offset="100%" stop-color="#fb923c"/>
+     </linearGradient>
+     <radialGradient id="hstk-thor-halo" cx="24" cy="24" r="15" gradientUnits="userSpaceOnUse">
+       <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34"/>
+       <stop offset="65%" stop-color="#6366f1" stop-opacity="0.14"/>
+       <stop offset="100%" stop-color="#0f172a" stop-opacity="0"/>
+     </radialGradient>`,
+    `<circle cx="24" cy="24" r="15" fill="url(#hstk-thor-halo)"/>
+     <polygon points="24,10 34,16 32,29 21,36 12,28 14,16" fill="none" stroke="#7dd3fc" stroke-opacity="0.52" stroke-width="1.1"/>
+     <line x1="24" y1="10" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="34" y1="16" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="32" y1="29" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="21" y1="36" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="12" y1="28" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <line x1="14" y1="16" x2="22" y2="23" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="0.85"/>
+     <path d="M11 32 L18.5 26.5 L22 23 L27.5 18.5 L31 24 L37.5 13.5" stroke="url(#hstk-thor-ray)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+     <circle cx="22" cy="23" r="2.2" fill="#ffffff"/>
+     <circle cx="27.5" cy="18.5" r="1.5" fill="#fde047"/>
+     <circle cx="37.5" cy="13.5" r="1.7" fill="#fb923c"/>`,
+  ),
 };
 
 /**
@@ -1024,6 +1076,8 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
  * canonical Dual-Engine Toolkit icon key.
  */
 const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
+  'msaexp-toolkit': 'msaexp',
+  'nirspec-msa': 'msaexp',
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
   'trident-yt': 'trident',
@@ -1056,6 +1110,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'pianistpy-toolkit': 'pianistpy',
   'pianistpy-studio': 'pianistpy',
   'linetools-toolkit': 'linetools',
+  'thor-toolkit': 'thor',
+  'thor-mcrt': 'thor',
 };
 
 export function resolveToolkitGlassIconId(id: string): ToolkitGlassIconId | null {

@@ -41,6 +41,7 @@ pub mod jwst_nebular_api;
 pub mod lensing_api;
 pub mod lenstronomy_toolkit_api;
 pub mod linetools_toolkit_api;
+pub mod thor_toolkit_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lss_bao_api;
@@ -53,6 +54,7 @@ pub mod mhd_api;
 pub mod ml_phase_space_api;
 pub mod mock_sps_api;
 pub mod morph_env_api;
+pub mod msaexp_toolkit_api;
 pub mod nebular_sed_api;
 pub mod neutron_star_api;
 pub mod obs_api;
@@ -1581,6 +1583,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/gizmo-fire/run",
             post(gizmo_fire_toolkit_api::gizmo_fire_run_handler),
         )
+        // Dual-Engine msaexp JWST NIRSpec MSA Spectroscopy & Redshift Studio (Brammer 2022)
+        .route(
+            "/api/toolkits/msaexp/status",
+            get(msaexp_toolkit_api::msaexp_status_handler),
+        )
+        .route(
+            "/api/toolkits/msaexp/run",
+            post(msaexp_toolkit_api::msaexp_run_handler),
+        )
         // Dual-Engine linetools UV/Optical CGM Absorption Line Studio (Prochaska+17, Morton 03, Cashman+17)
         .route(
             "/api/toolkits/linetools/status",
@@ -1598,6 +1609,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
+        )
+        // Dual-Engine THOR Voronoi Monte Carlo Radiative Transfer Studio (Byrohl & Nelson 2023)
+        .route(
+            "/api/toolkits/thor/status",
+            get(thor_toolkit_api::thor_status_handler),
+        )
+        .route(
+            "/api/toolkits/thor/run",
+            post(thor_toolkit_api::thor_run_handler),
         )
         // pyigm IGM/CGM H I CDDF, Incidence, Covering Fraction & Mean Free Path Studio
         .route(

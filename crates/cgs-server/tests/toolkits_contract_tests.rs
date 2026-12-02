@@ -145,6 +145,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             default_payload: empty_object,
         },
         ToolkitContractSpec {
+            name: "msaexp",
+            discovery_route: "/api/toolkits/msaexp/status",
+            run_route: "/api/toolkits/msaexp/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
             name: "phoebe",
             discovery_route: "/api/toolkits/phoebe/status",
             run_route: "/api/toolkits/phoebe/run",
@@ -214,6 +220,12 @@ fn all_toolkits() -> Vec<ToolkitContractSpec> {
             name: "swift",
             discovery_route: "/api/toolkits/swift/status",
             run_route: "/api/toolkits/swift/run",
+            default_payload: empty_object,
+        },
+        ToolkitContractSpec {
+            name: "thor",
+            discovery_route: "/api/toolkits/thor/status",
+            run_route: "/api/toolkits/thor/run",
             default_payload: empty_object,
         },
         ToolkitContractSpec {
@@ -402,7 +414,7 @@ fn audit_finite_scientific_json(route: &str, value: &Value, path: &str) -> usize
 async fn toolkits_discovery_endpoints_return_200_json_without_host_path_leaks() {
     let (app, cache_dir) = build_test_app("discovery", None);
     let toolkits = all_toolkits();
-    assert_eq!(toolkits.len(), 34, "expected all 34 merged Dual-Engine toolkits");
+    assert_eq!(toolkits.len(), 36, "expected all 36 merged Dual-Engine toolkits");
 
     for tk in &toolkits {
         let (status, raw) = send_raw_request(
