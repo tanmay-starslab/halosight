@@ -16,8 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1225,43 +1224,17 @@ fn run_cmd_with_deadline(
     args: &[&str],
     deadline: Instant,
 ) -> Option<(bool, String)> {
-    let now = Instant::now();
-    if now >= deadline {
-        return None;
-    }
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let poll_step = Duration::from_millis(25);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                return Some((status.success(), out));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(poll_step);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let output = crate::subprocess_probe::run_bounded_command_until(
+        &mut cmd,
+        deadline,
+        crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        0,
+    )
+    .ok()?;
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some((output.status.success(), out))
 }
 
 /// Execute an uncached, shared-deadline (<= 2.5s), path-free local probe for

@@ -1293,42 +1293,48 @@ fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
 }
 
 fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, String> {
+    let allowed_roots = crate::security::allowed_data_roots(None, true);
+    list_local_fs_dir_with_roots(requested_dir, &allowed_roots)
+}
+
+pub(crate) fn list_local_fs_dir_with_roots(
+    requested_dir: Option<String>,
+    allowed_roots: &[PathBuf],
+) -> Result<FsListResponse, String> {
     let home_dir = std::env::var("HOME")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .and_then(|p| std::fs::canonicalize(p).ok())
-        .filter(|p| p.is_dir());
+        .filter(|p| p.is_dir() && crate::security::is_within_allowed_roots(p, allowed_roots));
 
     let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let expanded = if raw == "~" {
-                home_dir
-                    .clone()
-                    .ok_or_else(|| "HOME directory is not set".to_string())?
-            } else if let Some(rest) = raw.strip_prefix("~/") {
-                home_dir
-                    .as_ref()
-                    .ok_or_else(|| "HOME directory is not set".to_string())?
-                    .join(rest)
-            } else {
-                PathBuf::from(raw)
-            };
-            std::fs::canonicalize(&expanded).map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => "Requested directory does not exist".to_string(),
-                std::io::ErrorKind::PermissionDenied => {
+        Some(raw) => crate::security::validate_confined_local_path(raw, allowed_roots, false)
+            .map_err(|msg| {
+                if msg.contains("Path traversal") {
+                    "Path traversal ('..') is not permitted".to_string()
+                } else if msg.contains("outside allowed data roots") {
+                    "Requested directory is outside allowed data roots".to_string()
+                } else if msg.contains("HOME environment variable") {
+                    "HOME directory is not set".to_string()
+                } else if msg.contains("NUL byte") {
+                    "Invalid path: contains NUL byte".to_string()
+                } else if msg.contains("Permission denied") {
                     "Permission denied accessing requested directory".to_string()
+                } else if msg.contains("No such file") || msg.contains("not found") {
+                    "Requested directory does not exist".to_string()
+                } else {
+                    "Cannot resolve requested directory".to_string()
                 }
-                _ => "Cannot resolve requested directory".to_string(),
-            })?
-        }
+            })?,
         None => std::env::current_dir()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok())
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() && crate::security::is_within_allowed_roots(p, allowed_roots))
             .or_else(|| home_dir.clone())
-            .unwrap_or_else(|| PathBuf::from("/")),
+            .or_else(|| allowed_roots.first().cloned())
+            .ok_or_else(|| "No allowed data root directory is available".to_string())?,
     };
 
     if !canonical.is_dir() {
@@ -1400,8 +1406,8 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
 
         let resolved_path = if is_symlink {
             match std::fs::canonicalize(&entry_path) {
-                Ok(p) => p,
-                Err(_) => continue,
+                Ok(p) if crate::security::is_within_allowed_roots(&p, allowed_roots) => p,
+                _ => continue,
             }
         } else {
             canonical.join(&name)
@@ -1504,8 +1510,14 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
 
     let parent_dir = canonical
         .parent()
+        .filter(|p| crate::security::is_within_allowed_roots(p, allowed_roots))
         .map(|p| p.to_string_lossy().into_owned());
-    let shortcuts = collect_fs_shortcuts(home_dir.as_deref());
+    let shortcuts: Vec<FsShortcut> = collect_fs_shortcuts(home_dir.as_deref())
+        .into_iter()
+        .filter(|s| {
+            crate::security::is_within_allowed_roots(std::path::Path::new(&s.path), allowed_roots)
+        })
+        .collect();
 
     Ok(FsListResponse {
         current_dir: canonical.to_string_lossy().into_owned(),

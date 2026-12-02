@@ -56,10 +56,10 @@ pub const T_WARM_MAX_K: f64 = 316_227.766_016_837_9;
 /// Conversion factor from $(M_\odot \cdot \mathrm{km\,s^{-1}} / \mathrm{kpc})$ to $M_\odot\,\mathrm{yr}^{-1}$.
 pub const MDOT_KMS_OVER_KPC_TO_PER_YR: f64 = (1.0e5 * YR_S) / KPC_CM;
 
-/// Planck15 cosmology constants matching IllustrisTNG.
-const H0_KMS_MPC: f64 = 67.74;
-const OMEGA_M: f64 = 0.3089;
-const OMEGA_L: f64 = 0.6911;
+/// Canonical Planck 2018 cosmology constants shared across `cgs-core`.
+const H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
+const OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
+const OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 
 /// Minimum allowed radial bin count.
 pub const MIN_PROFILE_BINS: usize = 8;

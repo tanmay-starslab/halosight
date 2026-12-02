@@ -41,13 +41,60 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+fn sanitize_fits_ascii(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '₀' => out.push('0'),
+            '₁' => out.push('1'),
+            '₂' => out.push('2'),
+            '₃' => out.push('3'),
+            '₄' => out.push('4'),
+            '₅' => out.push('5'),
+            '₆' => out.push('6'),
+            '₇' => out.push('7'),
+            '₈' => out.push('8'),
+            '₉' => out.push('9'),
+            '⁰' => out.push_str("^0"),
+            '¹' => out.push_str("^1"),
+            '²' => out.push_str("^2"),
+            '³' => out.push_str("^3"),
+            '⁴' => out.push_str("^4"),
+            '⁵' => out.push_str("^5"),
+            '⁶' => out.push_str("^6"),
+            '⁷' => out.push_str("^7"),
+            '⁸' => out.push_str("^8"),
+            '⁹' => out.push_str("^9"),
+            '⁻' => out.push_str("^-"),
+            '⁺' => out.push_str("^+"),
+            '☉' => out.push_str("sun"),
+            'σ' => out.push_str("sigma"),
+            '°' => out.push_str("deg"),
+            '×' => out.push('x'),
+            '−' | '–' | '—' => out.push('-'),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => {}
+        }
+    }
+    // Collapse consecutive `^-^2` -> `^-2` when both sign and digit were superscripts
+    out.replace("^-^", "^-").replace("^+^", "^+")
+}
+
+fn direct_axis_ctypes(axis: Option<&str>) -> [&'static str; 2] {
+    match axis.map(|a| a.trim().to_ascii_lowercase()).as_deref() {
+        Some("xz") | Some("y") => ["X-KPC", "Z-KPC"],
+        Some("yz") | Some("x") => ["Y-KPC", "Z-KPC"],
+        _ => ["X-KPC", "Y-KPC"],
+    }
+}
+
 /// Request payload for `POST /api/export/fits-2d`.
 #[derive(Debug, Deserialize)]
 pub struct FitsExport2DRequest {
     /// Physical field name (`nH`, `T`, `Z`, `OVI`, `MgII`, `HI`, `CIV`, `Xray`, etc.).
     #[serde(default, alias = "layer")]
     pub field: Option<String>,
-    /// Projection line-of-sight axis (`"x"`, `"y"`, `"z"`; default `"z"`).
+    /// Projection line-of-sight axis (`"x"`, `"y"`, `"z"`, `"xy"`, `"xz"`, `"yz"`; default `"z"`).
     #[serde(default)]
     pub axis: Option<String>,
     /// Image width (`NAXIS1`, default `128`, clamped `16..=512`).
@@ -86,6 +133,12 @@ pub struct FitsExport2DRequest {
     /// Optional explicit object / map title (`OBJECT`) when exporting client-supplied 2D arrays.
     #[serde(default)]
     pub object_label: Option<String>,
+    /// Optional celestial Right Ascension [deg] for TAN WCS export of client-supplied 2D arrays.
+    #[serde(default)]
+    pub ra_deg: Option<f64>,
+    /// Optional celestial Declination [deg] for TAN WCS export of client-supplied 2D arrays.
+    #[serde(default)]
+    pub dec_deg: Option<f64>,
 }
 
 /// Request payload for `POST /api/export/fits-cube`.
@@ -145,7 +198,7 @@ pub async fn export_fits_2d_handler(
     if let Some(raw_vals) = req.values {
         let nx = req.nx.or(req.size).unwrap_or(0);
         let ny = req.ny.or(req.size).unwrap_or(0);
-        if nx == 0 || ny == 0 || nx > 2048 || ny > 2048 || raw_vals.len() != nx * ny {
+        if nx == 0 || ny == 0 || nx > 4096 || ny > 4096 || raw_vals.len() != nx * ny {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -157,24 +210,29 @@ pub async fn export_fits_2d_handler(
             )
                 .into_response();
         }
-        let layer_raw = req
-            .field
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("observatory_2d")
-            .to_string();
-        let object_label = req
-            .object_label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&layer_raw)
-            .to_string();
-        let bunit = req
-            .bunit
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("dimensionless")
-            .to_string();
+        let layer_raw = sanitize_fits_ascii(
+            req.field
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("observatory_2d"),
+        );
+        let object_label = sanitize_fits_ascii(
+            req.object_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&layer_raw),
+        );
+        let bunit_raw = sanitize_fits_ascii(
+            req.bunit
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("dimensionless"),
+        );
+        let bunit = if bunit_raw.trim().is_empty() {
+            "dimensionless".to_string()
+        } else {
+            bunit_raw
+        };
         if let Some(h) = req.half_extent_kpc {
             if !h.is_finite() || h <= 0.0 {
                 return (
@@ -199,6 +257,19 @@ pub async fn export_fits_2d_handler(
         }
         let half_kpc = req.half_extent_kpc.unwrap_or(100.0);
         let redshift = req.redshift.unwrap_or(0.0);
+        let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
+        let axis_label = req
+            .axis
+            .as_deref()
+            .map(sanitize_fits_ascii)
+            .filter(|s| !s.trim().is_empty());
+        let celestial_wcs = match (
+            req.ra_deg.filter(|v| v.is_finite()),
+            req.dec_deg.filter(|v| v.is_finite()),
+        ) {
+            (Some(ra), Some(dec)) => Some((ra, dec)),
+            _ => None,
+        };
         let slug = sanitize_slug(&layer_raw);
 
         let res = tokio::task::spawn_blocking(move || {
@@ -216,9 +287,34 @@ pub async fn export_fits_2d_handler(
                 half_kpc,
                 half_kpc,
                 [0.0, 0.0],
-                ["X-KPC", "Y-KPC"],
+                axis_ctypes,
                 redshift,
             );
+            if let Some((ra_deg, dec_deg)) = celestial_wcs {
+                let kpc_per_arcsec =
+                    cgs_core::regions::wcs_kpc_per_arcsec_or_distance(redshift, 20.0).max(1e-6);
+                let deg_per_px_x = ((2.0 * half_kpc) / (nx as f64)) / kpc_per_arcsec / 3600.0;
+                let deg_per_px_y = ((2.0 * half_kpc) / (ny as f64)) / kpc_per_arcsec / 3600.0;
+                meta.ctype = [
+                    "RA---TAN".to_string(),
+                    "DEC--TAN".to_string(),
+                    "Z-KPC".to_string(),
+                ];
+                meta.crval = [ra_deg, dec_deg, 0.0];
+                meta.cdelt = [-deg_per_px_x, deg_per_px_y, 1.0];
+                meta.cunit = ["deg".to_string(), "deg".to_string(), "kpc".to_string()];
+                meta.comments.push(format!(
+                    "Celestial TAN WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg (half_extent={half_kpc:.2} kpc)"
+                ));
+            }
+            if let Some(ax) = axis_label {
+                meta.comments.push(format!(
+                    "Projection axis: {} ({} / {})",
+                    ax.to_ascii_uppercase(),
+                    axis_ctypes[0],
+                    axis_ctypes[1]
+                ));
+            }
             meta.comments
                 .push("Exported from Cosmic Gas Studio 2D Observatory Inspector".to_string());
             meta.history
@@ -840,5 +936,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_export_fits_2d_direct_ascii_axis_and_celestial_wcs() {
+        let app = test_router();
+        let vals: Vec<f32> = (0..64).map(|i| i as f32).collect();
+
+        // 1. XZ projection with Unicode BUNIT must sanitize to 7-bit ASCII and set X-KPC / Z-KPC
+        let resp_xz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "field": "OVI",
+                            "object_label": "Halo 0",
+                            "bunit": "log₁₀(cm⁻²)",
+                            "axis": "xz",
+                            "nx": 8,
+                            "ny": 8,
+                            "half_extent_kpc": 150.0,
+                            "redshift": 0.2,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_xz.status(), StatusCode::OK);
+        let bytes_xz = resp_xz.into_body().collect().await.unwrap().to_bytes();
+        let hdr_xz = inspect_fits_header(&bytes_xz).expect("valid XZ direct FITS");
+        assert!(hdr_xz.bunit.is_ascii(), "BUNIT must be 7-bit ASCII");
+        assert_eq!(hdr_xz.bunit, "log10(cm^-2)");
+        assert_eq!(hdr_xz.ctype[0], "X-KPC");
+        assert_eq!(hdr_xz.ctype[1], "Z-KPC");
+
+        // 2. Celestial RA/Dec must emit RA---TAN / DEC--TAN WCS
+        let resp_sky = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "field": "NGC 4258",
+                            "object_label": "NGC 4258",
+                            "bunit": "log₁₀(Z/Z☉)",
+                            "nx": 8,
+                            "ny": 8,
+                            "half_extent_kpc": 50.0,
+                            "redshift": 0.01,
+                            "ra_deg": 184.7396,
+                            "dec_deg": 47.3037,
+                            "values": vals
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sky.status(), StatusCode::OK);
+        let bytes_sky = resp_sky.into_body().collect().await.unwrap().to_bytes();
+        let hdr_sky = inspect_fits_header(&bytes_sky).expect("valid celestial direct FITS");
+        assert_eq!(hdr_sky.bunit, "log10(Z/Zsun)");
+        assert_eq!(hdr_sky.ctype[0], "RA---TAN");
+        assert_eq!(hdr_sky.ctype[1], "DEC--TAN");
+        assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
+        assert!((hdr_sky.crval[1] - 47.3037).abs() < 1e-4);
     }
 }
