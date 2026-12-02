@@ -13133,7 +13133,9 @@ input[type='range'].studio-range:focus-visible {
 }
 
 /* Prevent any stray CSS attr() pseudo-tooltip from double-rendering alongside .cgs-tooltip-card */
-[data-tooltip]::after {
+[data-tooltip]::after,
+[data-tip]::after,
+[data-tip-title]::after {
   content: none !important;
 }
 

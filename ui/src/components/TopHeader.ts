@@ -235,7 +235,6 @@ export class TopHeader {
           type="button"
           class="icon-btn-flat header-sidebar-toggle"
           data-action="toggle-rail"
-          data-tooltip="Toggle Sidebar (⌘B)"
           data-tip-title="Toggle Sidebar"
           data-tip="Show or hide the workbench catalog drawer."
           data-tip-shortcut="⌘B"
@@ -551,7 +550,6 @@ export class TopHeader {
           type="button"
           class="header-pill-btn header-ask-btn"
           data-action="toggle-ask"
-          data-tooltip="Ask about the current sightline (A)"
           data-tip-title="Ask about the current sightline"
           data-tip-shortcut="A"
           aria-label="Ask HaloSight"
@@ -1210,7 +1208,6 @@ export class TopHeader {
       this.railToggleBtn.setAttribute('aria-expanded', String(expanded));
       const label = expanded ? 'Collapse Sidebar' : 'Expand Sidebar';
       this.railToggleBtn.setAttribute('aria-label', label);
-      this.railToggleBtn.dataset.tooltip = `${label} (⌘B)`;
       this.railToggleBtn.dataset.tipTitle = label;
     }
 

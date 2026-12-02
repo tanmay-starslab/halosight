@@ -10,6 +10,10 @@ const ANCHOR_GAP = 8;
 const TOOLTIP_ELEMENT_ID = 'cgs-unified-tooltip';
 const AUTO_ARIA_LABEL_ATTR = 'data-cgs-auto-aria-label';
 const AUTO_TOOLTIP_ATTR = 'data-cgs-auto-tooltip';
+const CROSS_FRAME_HIDE_MSG_TYPE = 'cgs-hide-tooltip';
+
+// Strict per-document singleton registry so two tooltip controllers can NEVER coexist on document
+const activeControllerByDoc = new WeakMap<object, UnifiedTooltipController>();
 
 export interface ParsedTooltipPayload {
   title: string;
@@ -306,6 +310,8 @@ export class UnifiedTooltipController {
   private onKeyDownBound: (e: Event) => void;
   private onScrollBound: () => void;
   private onBlurBound: () => void;
+  private onMessageBound: (e: Event) => void;
+  private installedDoc: object | null = null;
 
   constructor() {
     this.onPointerEnterBound = (e) => {
@@ -328,6 +334,27 @@ export class UnifiedTooltipController {
     };
     this.onScrollBound = () => this.hide();
     this.onBlurBound = () => this.hide();
+    this.onMessageBound = (e) => {
+      const data = (e as MessageEvent)?.data;
+      if (data && typeof data === 'object' && data.type === CROSS_FRAME_HIDE_MSG_TYPE) {
+        this.hide();
+      }
+    };
+  }
+
+  private broadcastHideToChildFrames(): void {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const frames = document.querySelectorAll('iframe');
+    for (let i = 0; i < frames.length; i++) {
+      try {
+        (frames[i] as HTMLIFrameElement).contentWindow?.postMessage(
+          { type: CROSS_FRAME_HIDE_MSG_TYPE },
+          '*',
+        );
+      } catch {
+        // Ignore cross-origin or detached iframe postMessage errors
+      }
+    }
   }
 
   isVisible(): boolean {
@@ -340,11 +367,22 @@ export class UnifiedTooltipController {
 
   install(): void {
     if (this.installed || typeof document === 'undefined' || !document.body) return;
+
+    // Enforce strictly ONE active tooltip controller per document
+    const existingController = activeControllerByDoc.get(document);
+    if (existingController && existingController !== this) {
+      existingController.dispose();
+    }
+
     this.installed = true;
+    this.installedDoc = document;
+    activeControllerByDoc.set(document, this);
 
     // Deduplicate any stale tooltip surfaces so strictly ONE unified tooltip exists in DOM
     if (typeof document.querySelectorAll === 'function') {
-      const existing = document.querySelectorAll('[data-cgs-tooltip]');
+      const existing = document.querySelectorAll(
+        '[data-cgs-tooltip], #cgs-unified-tooltip, #cgs-tooltip',
+      );
       for (let i = 0; i < existing.length; i++) {
         existing[i].remove();
       }
@@ -450,6 +488,7 @@ export class UnifiedTooltipController {
       window.addEventListener('scroll', this.onScrollBound, true);
       window.addEventListener('resize', this.onScrollBound);
       window.addEventListener('blur', this.onBlurBound);
+      window.addEventListener('message', this.onMessageBound);
     }
 
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
@@ -531,6 +570,11 @@ export class UnifiedTooltipController {
       return;
     }
     if (isElementLike(e.target)) {
+      // Immediately hide parent tooltip when pointer enters an embedded iframe portal
+      if (e.target.tagName.toUpperCase() === 'IFRAME') {
+        this.hide();
+        return;
+      }
       promoteAncestorTitles(e.target);
     }
     const anchor = findTooltipAnchor(e.target);
@@ -589,6 +633,11 @@ export class UnifiedTooltipController {
 
   private handleFocusIn(e: FocusEvent): void {
     if (isElementLike(e.target)) {
+      // Immediately hide parent tooltip when pointer enters an embedded iframe portal
+      if (e.target.tagName.toUpperCase() === 'IFRAME') {
+        this.hide();
+        return;
+      }
       promoteAncestorTitles(e.target);
     }
     const anchor = findTooltipAnchor(e.target);
@@ -777,6 +826,7 @@ export class UnifiedTooltipController {
     this.el.classList.add('visible');
     this.visible = true;
     this.linkDescribedBy(anchor);
+    this.broadcastHideToChildFrames();
   }
 
   hide(): void {
@@ -817,9 +867,14 @@ export class UnifiedTooltipController {
       window.removeEventListener('scroll', this.onScrollBound, true);
       window.removeEventListener('resize', this.onScrollBound);
       window.removeEventListener('blur', this.onBlurBound);
+      window.removeEventListener('message', this.onMessageBound);
     }
     this.el?.remove();
     this.el = null;
+    if (this.installedDoc && activeControllerByDoc.get(this.installedDoc) === this) {
+      activeControllerByDoc.delete(this.installedDoc);
+    }
+    this.installedDoc = null;
     this.installed = false;
   }
 }
