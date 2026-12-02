@@ -545,9 +545,14 @@ pub fn validate_request(req: &MsaexpToolkitRequest) -> Result<(), String> {
                     .to_string(),
             );
         }
+        let (g_min, g_max) = req.grating.wave_bounds_um();
+        const WAVE_BOUND_EPS: f64 = 1e-6;
         for i in 0..w.len() {
-            if !w[i].is_finite() || w[i] <= 0.1 || w[i] > 30.0 {
-                return Err(format!("custom_wave_um[{i}] must be finite in (0.1, 30.0]"));
+            if !w[i].is_finite() || w[i] < g_min - WAVE_BOUND_EPS || w[i] > g_max + WAVE_BOUND_EPS {
+                return Err(format!(
+                    "custom_wave_um[{i}] must be finite and within {} coverage [{g_min:.2}, {g_max:.2}] um",
+                    req.grating.label()
+                ));
             }
             if !f[i].is_finite() {
                 return Err(format!("custom_flux_ujy[{i}] must be finite"));
@@ -1630,5 +1635,38 @@ mod tests {
             ..Default::default()
         };
         assert!(run_msaexp_toolkit(&bad3).is_err());
+
+        // Custom wavelengths outside the selected grating coverage must be rejected
+        let oob_wave: Vec<f64> = (0..24).map(|i| 10.0 + (i as f64) * 0.4).collect();
+        let oob_flux = vec![1.0; oob_wave.len()];
+        let oob_err = vec![0.1; oob_wave.len()];
+        let bad_oob = MsaexpToolkitRequest {
+            grating: NirspecGrating::PrismClear,
+            custom_wave_um: Some(oob_wave),
+            custom_flux_ujy: Some(oob_flux),
+            custom_err_ujy: Some(oob_err),
+            ..Default::default()
+        };
+        let err = run_msaexp_toolkit(&bad_oob).unwrap_err();
+        assert!(
+            err.contains("PRISM/CLEAR"),
+            "expected grating coverage error, got: {err}"
+        );
+
+        // An in-band custom wavelength subset for G235M/F170LP (1.66..3.17 um) must succeed
+        let sub_wave: Vec<f64> = (0..32).map(|i| 1.80 + (i as f64) * 0.03).collect();
+        let sub_flux = vec![0.8; sub_wave.len()];
+        let sub_err = vec![0.05; sub_wave.len()];
+        let ok_sub = MsaexpToolkitRequest {
+            grating: NirspecGrating::G235mF170lp,
+            z_min: 1.5,
+            z_max: 3.5,
+            custom_wave_um: Some(sub_wave),
+            custom_flux_ujy: Some(sub_flux),
+            custom_err_ujy: Some(sub_err),
+            ..Default::default()
+        };
+        let sub_res = run_msaexp_toolkit(&ok_sub).expect("in-band custom subset should succeed");
+        assert_eq!(sub_res.spectrum.len(), 32);
     }
 }

@@ -121,6 +121,12 @@ mod tests {
             serde_json::json!({ "z_min": 8.0, "z_max": 3.0 }),
             serde_json::json!({ "preset_id": "bad\"\nimport os" }),
             serde_json::json!({ "n_spline": 99 }),
+            serde_json::json!({
+                "grating": "prism_clear",
+                "custom_wave_um": (0..20).map(|i| 10.0 + i as f64 * 0.5).collect::<Vec<f64>>(),
+                "custom_flux_ujy": vec![1.0; 20],
+                "custom_err_ujy": vec![0.1; 20],
+            }),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
