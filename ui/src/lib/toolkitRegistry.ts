@@ -81,7 +81,7 @@ export interface ToolkitDeckContext {
   fitsPath?: string;
 }
 
-export const PLANNED_TOOLKIT_CAPACITY = 38;
+export const PLANNED_TOOLKIT_CAPACITY = 40;
 
 export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   {

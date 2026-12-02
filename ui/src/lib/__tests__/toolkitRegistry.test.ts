@@ -82,7 +82,7 @@ describe('ExternalToolkitSpec registry', () => {
     const expectedFlagshipIds = ['prospector', 'cloudy', 'trident', 'galfit', 'voigtfit', 'vpfit', 'ppxf', 'radex', 'eazy-sextractor', 'pyneb', 'cigale', 'enzo-grackle', 'ramses', 'camb-class', 'lenstronomy', 'xspec', 'skirt', 'emcee-dynesty', 'arepo-sublink'];
     const expectedIds = [...expectedFlagshipIds, ...EXTENDED_TOOLKIT_SPECS.map((s) => s.id)];
     assert.equal(FLAGSHIP_TOOLKIT_SPECS.length, expectedFlagshipIds.length);
-    assert.equal(PLANNED_TOOLKIT_CAPACITY, 38);
+    assert.equal(PLANNED_TOOLKIT_CAPACITY, 40);
 
     const registry = getToolkitRegistry();
     const registryIds = registry.map((s) => s.id);
@@ -217,11 +217,11 @@ describe('ExternalToolkitSpec registry', () => {
     }
 
     assert.equal(getToolkitRegistry().length, PLANNED_TOOLKIT_CAPACITY);
-    assert.equal(normalizeToolkitId('PLANNED-TOOLKIT-38'), 'planned-toolkit-38');
-    assert.equal(getToolkitById('planned-toolkit-38')?.externalCodeName, 'ExternalCode 38');
+    assert.equal(normalizeToolkitId(`PLANNED-TOOLKIT-${PLANNED_TOOLKIT_CAPACITY}`), `planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`);
+    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`)?.externalCodeName, `ExternalCode ${PLANNED_TOOLKIT_CAPACITY}`);
 
-    assert.equal(unregisterToolkitSpec('planned-toolkit-38'), true);
-    assert.equal(getToolkitById('planned-toolkit-38'), null);
+    assert.equal(unregisterToolkitSpec(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), true);
+    assert.equal(getToolkitById(`planned-toolkit-${PLANNED_TOOLKIT_CAPACITY}`), null);
 
     assert.throws(() => {
       registerToolkitSpec({
