@@ -6,6 +6,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -228,9 +229,6 @@ export interface HabitabilityEbmModalOptions {
   onClose?: () => void;
 }
 
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace";
 
 interface PlotTheme {
   isLight: boolean;

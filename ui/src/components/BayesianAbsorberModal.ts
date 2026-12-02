@@ -5,6 +5,7 @@ import type { CosmicObject, IonSpectrum } from '../types';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 
 export type ObsCensorFlag = 'detection' | 'upper_limit' | 'lower_limit';
 export type AbsorberModelKind = 'single_phase_pie' | 'two_phase_pie_cie' | 'pure_cie';
@@ -192,9 +193,6 @@ const ALL_16_IONS = [
 ] as const;
 
 const STYLE_ID = 'cgs-bayesian-lab-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const FALLBACK_PRESETS: AbsorberPreset[] = [
   {

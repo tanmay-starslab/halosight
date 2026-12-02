@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { UI_SANS, UI_MONO } from '../utils/typography';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -207,9 +208,6 @@ export interface CosmicRaysModalOptions {
 }
 
 const STYLE_ID = 'cgs-cosmic-rays-modal-styles';
-const UI_SANS =
-  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
-const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 const FALLBACK_PRESETS: Array<{ id: string; name: string; sfr: number; logK: number; eps: number; mode: CrTransportMode }> = [
   { id: 'fire2_m12i', name: 'FIRE-2 MW-Mass CR Halo (m12i)', sfr: 2.5, logK: 29.48, eps: 0.1, mode: 'combined' },
