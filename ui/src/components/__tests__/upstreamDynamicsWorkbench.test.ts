@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
+import { LAB_GLASS_ICONS, getLabGlassIcon } from '../../icons/labGlassIcons';
+import {
+  DYNAMICS_ENGINES,
+  DYNAMICS_PRESET_IDS,
+  defaultUpstreamDynamicsRequest,
+  formatDynamicsResultsCsv,
+  resolveDynamicsPresetRequest,
+} from '../UpstreamDynamicsWorkbenchModal';
+
+describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () => {
+  it('provides valid defaults, all 6 engines, and 4 curated presets', () => {
+    const req = defaultUpstreamDynamicsRequest();
+    assert.equal(req.engine, 'agama');
+    assert.equal(req.workflow, 'actions');
+    assert.equal(req.potential_components.length, 3);
+    assert.equal(req.initial_conditions.length, 3);
+    assert.equal(DYNAMICS_ENGINES.length, 6);
+    assert.deepEqual(
+      DYNAMICS_ENGINES.map((e) => e.id),
+      ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus'],
+    );
+    assert.equal(DYNAMICS_PRESET_IDS.length, 4);
+
+    const streamPreset = resolveDynamicsPresetRequest('gd1_tidal_stream');
+    assert.ok(streamPreset);
+    assert.equal(streamPreset.engine, 'gala');
+    assert.equal(streamPreset.workflow, 'stream');
+
+    const hmfPreset = resolveDynamicsPresetRequest('planck18_tinker08_hmf');
+    assert.ok(hmfPreset);
+    assert.equal(hmfPreset.engine, 'colossus');
+    assert.equal(hmfPreset.workflow, 'hmf');
+
+    assert.equal(resolveDynamicsPresetRequest('nonexistent'), null);
+  });
+
+  it('formats deterministic CSV exports for actions, streams, and HMF results', () => {
+    const baseResp = {
+      engine_requested: 'agama',
+      engine_used: 'agama_preview',
+      engine_mode: 'builtin_preview' as const,
+      upstream_version: null,
+      fallback_reason: 'agama not installed',
+      workflow: 'actions' as const,
+      potential_components: [],
+      potential_profile: [],
+      orbits: [],
+      actions: [
+        {
+          label: 'Solar_Orbit',
+          j_r_kpc_kms: 12.443,
+          l_z_kpc_kms: -1994.763,
+          j_z_kpc_kms: 0.446,
+          energy_kms2: -136181.57,
+          omega_r_kms_kpc: 34.835,
+          omega_phi_kms_kpc: 24.984,
+          omega_z_kms_kpc: 60.482,
+          r_peri_kpc: 8.0498,
+          r_apo_kpc: 9.7455,
+          eccentricity: 0.0953,
+        },
+      ],
+      stream: [],
+      hmf: [],
+      summary: {
+        v_circ_solar_kms: 227.2,
+        n_orbits: 1,
+        n_stream_particles: 0,
+        n_hmf_bins: 0,
+        max_energy_drift_rel: 1e-5,
+        median_lz_kpc_kms: -1994.76,
+        median_jr_kpc_kms: 12.44,
+        stream_span_kpc: 0,
+      },
+      reproducible_script: '#!/usr/bin/env python3\n',
+      bibtex: '@ARTICLE{Vasiliev2019Agama}',
+    };
+
+    const actionsCsv = formatDynamicsResultsCsv(baseResp);
+    assert.ok(actionsCsv.startsWith('label,j_r_kpc_kms,l_z_kpc_kms,j_z_kpc_kms,'));
+    assert.ok(actionsCsv.includes('Solar_Orbit,12.443,-1994.763,0.446'));
+
+    const hmfCsv = formatDynamicsResultsCsv({
+      ...baseResp,
+      workflow: 'hmf',
+      hmf: [
+        {
+          log10_m_msun: 12.0,
+          dn_dlog10m_mpc3: 1.25e-2,
+          sigma_m: 1.42,
+          c_200: 8.4,
+          bias: 1.15,
+        },
+      ],
+    });
+    assert.ok(hmfCsv.startsWith('log10_m_msun,dn_dlog10m_mpc3,sigma_m,c_200,bias'));
+    assert.ok(hmfCsv.includes('12.0000,1.2500e-2,1.42000,8.400,1.150'));
+  });
+
+  it('is registered in Labs Hub with a prismatic glass icon and respects UI invariants', () => {
+    const entry = LABS_HUB_CATALOG.find((item) => item.id === 'upstream-dynamics-workbench');
+    assert.ok(entry, 'Expected upstream-dynamics-workbench in LABS_HUB_CATALOG');
+    assert.equal(entry.actionKey, 'onOpenUpstreamDynamicsWorkbench');
+    assert.ok(LAB_GLASS_ICONS['upstream-dynamics-workbench']);
+    assert.ok((getLabGlassIcon('upstream-dynamics-workbench', 28) ?? '').includes('<svg'));
+
+    const modalSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/UpstreamDynamicsWorkbenchModal.ts'),
+      'utf-8',
+    );
+    assert.equal(modalSrc.includes('title="'), false, 'Must use unified data-tooltip, never raw title=');
+    assert.equal(modalSrc.includes('\u00b7'), false, 'Must not contain middle dots');
+    assert.equal(modalSrc.includes('\u2022'), false, 'Must not contain bullets');
+  });
+});
