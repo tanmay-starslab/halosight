@@ -1051,8 +1051,8 @@ pub use voigt_fit::{
     lookup_line, normalize_continuum_nodes, parse_ascii_spectrum, parse_fits_1d_spectrum,
     parse_observed_spectrum, AodLineProfile, AodRequest, AodResult, AodTransitionInput,
     AtomicLineEntry, ContinuumNode, ContinuumNormResult, FittedVoigtComponent, LineIdMatch,
-    ParsedDoubletPartner, ParsedObservedSpectrum, TransitionFitOutput, TransitionSpectrumInput,
-    VoigtComponentGuess, VoigtLmRequest, VoigtLmResult, LINE_ID_CATALOG,
+    ParsedDoubletPartner, ParsedObservedSpectrum, ScaleLinePreset, TransitionFitOutput,
+    TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest, VoigtLmResult, LINE_ID_CATALOG,
 };
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,
