@@ -103,6 +103,7 @@ export interface CommandPaletteActions {
   onCopyLatexTable?: () => void;
   onCopyCitationsBibtex?: () => void;
   onOpenShortcuts?: () => void;
+  onOpenDocs?: () => void;
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
@@ -2071,6 +2072,21 @@ export class CommandPalette {
         const next = !settingsStore.get().showPerfFooter;
         uisfx.play(next ? 'toggle-on' : 'toggle-off');
         settingsStore.update({ showPerfFooter: next });
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Open Documentation Portal (/docs)',
+      'Full searchable docs — Install, 3D Studio, 46 Toolkits, SDK, CLI, MCP & API',
+      'docs documentation portal guide api reference cli sdk mcp benchmarks search /docs',
+      21,
+      () => {
+        if (this.extraActions.onOpenDocs) {
+          this.extraActions.onOpenDocs();
+        } else {
+          window.open('/docs', '_blank', 'noopener,noreferrer');
+        }
       },
     );
     this.pushItem(

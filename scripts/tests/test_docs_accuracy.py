@@ -311,6 +311,41 @@ class TestDocsAccuracy(unittest.TestCase):
                     broken.append(f"{doc.relative_to(ROOT)}: broken link '{link}'")
         self.assertEqual(broken, [], "\n".join(broken))
 
+    def test_docs_site_completeness_and_zero_cdn(self) -> None:
+        docs_dir = ROOT / "docs-site"
+        index_html = (docs_dir / "index.html").read_text(encoding="utf-8")
+        styles_css = (docs_dir / "styles.css").read_text(encoding="utf-8")
+        docs_js = (docs_dir / "docs.js").read_text(encoding="utf-8")
+
+        # Zero external CDN dependencies and zero forbidden middle dots
+        for name, content in (
+            ("index.html", index_html),
+            ("styles.css", styles_css),
+            ("docs.js", docs_js),
+        ):
+            self.assertNotIn("\u00b7", content, f"Forbidden middle dot in docs-site/{name}")
+            self.assertNotIn("\u2022", content, f"Forbidden bullet in docs-site/{name}")
+            for cdn in ("cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com"):
+                self.assertNotIn(cdn, content, f"External CDN '{cdn}' found in docs-site/{name}")
+
+        # Verify all 7 required documentation domains are present
+        for marker in (
+            "Getting Started",
+            "ASU Sol",
+            "3D Render Studio",
+            "2D Maps",
+            "yt",
+            "46 Dual-Engine",
+            "Astro-Orca",
+            "cgs_client",
+            "cgs-cli",
+            "MCP",
+            "REST API",
+            ".halosight.json",
+            "Golden Science",
+        ):
+            self.assertIn(marker, index_html, f"Missing '{marker}' in docs-site/index.html")
+
 
 if __name__ == "__main__":
     unittest.main()
