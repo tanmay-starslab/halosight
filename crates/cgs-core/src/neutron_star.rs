@@ -632,9 +632,9 @@ pub fn solve_tov_star_with_profile(
     // Stop cleanly at outer crust surface (rho ~ 1e4 g cm^-3 -> P ~ 10^-14 P_c)
     let p_surf = eos.pressure_from_rho(1.0e4) * P_CGS_TO_KM2;
     let mut raw_profile: Vec<(f64, f64, f64, f64, f64, f64)> = if record_profile {
-        let mut v = Vec::with_capacity(1024);
-        v.push((0.0, rho_c, p_c_cgs, 0.0, cs2_c, 2.0));
-        v
+        let mut buf = Vec::with_capacity(1024);
+        buf.push((0.0, rho_c, p_c_cgs, 0.0, cs2_c, 2.0));
+        buf
     } else {
         Vec::new()
     };
@@ -770,22 +770,22 @@ pub fn solve_tov_star_with_profile(
     // Downsample interior profile cleanly to ~80 points spanning [0, R]
     let profile = if record_profile && raw_profile.len() >= 2 {
         let n_out = 80_usize;
-        let inv_n_out = 1.0 / (n_out as f64);
+        let dr_out = radius_km / (n_out as f64);
         let inv_radius_km = 1.0 / radius_km;
         let m_hi = if mass_msun.is_finite() {
             mass_msun.max(0.0)
         } else {
             0.0
         };
-        let last_idx = raw_profile.len() - 1;
-        let mut cursor = 0_usize;
+        let raw_last = raw_profile.len() - 1;
         let mut out = Vec::with_capacity(n_out + 1);
+        let mut idx = 0_usize;
         for i in 0..=n_out {
-            let target_r = radius_km * ((i as f64) * inv_n_out);
-            while cursor < last_idx && raw_profile[cursor].0 < target_r {
-                cursor += 1;
+            let target_r = dr_out * (i as f64);
+            // Monotonic linear two-pointer advance replaces O(log N) binary search per output bin
+            while idx < raw_last && raw_profile[idx].0 < target_r {
+                idx += 1;
             }
-            let idx = cursor;
             let (r_i, rho_i, p_i, m_i, cs2_i, y_i) = if idx == 0 {
                 raw_profile[0]
             } else {
@@ -833,18 +833,17 @@ pub fn solve_tov_star_with_profile(
 /// 3.0e14 to 4.0e15 g cm^-3, stopping cleanly just past the M_TOV maximum.
 pub fn compute_mr_sequence(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<TovStarSolution> {
     let n = n_points.clamp(20, 60);
-    let log_min = 3.0e14_f64.log10();
-    let log_max = 4.0e15_f64.log10();
+    let rho_min = 3.0e14_f64;
+    let rho_max = 4.0e15_f64;
+    let rho_step = (rho_max / rho_min).powf(1.0 / ((n - 1) as f64));
 
-    let mut all = Vec::with_capacity(n);
+    let mut all = Vec::with_capacity(n + 1);
     let mut peak_mass = 0.0_f64;
     let mut peak_idx = 0_usize;
-
-    let dlog = (log_max - log_min) / ((n - 1) as f64);
-    let rho_step = (dlog * std::f64::consts::LN_10).exp();
-    let mut rho_c = 3.0e14_f64;
+    let mut rho_c = rho_min;
     for i in 0..n {
-        let sol = solve_tov_star(eos, rho_c, false);
+        let rho_eval = if i + 1 == n { rho_max } else { rho_c };
+        let sol = solve_tov_star(eos, rho_eval, false);
         if sol.mass_msun > peak_mass {
             peak_mass = sol.mass_msun;
             peak_idx = i;
@@ -880,14 +879,11 @@ pub fn compute_mr_sequence(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<
     }
     let best_peak = if f1.mass_msun >= f2.mass_msun { f1 } else { f2 };
 
-    // Keep stable branch up to M_TOV (plus exact peak point)
-    let mut stable: Vec<TovStarSolution> = all
-        .into_iter()
-        .filter(|s| s.rho_c_g_cm3 < best_peak.rho_c_g_cm3 * 0.995)
-        .collect();
-    stable.push(best_peak);
-    stable.sort_unstable_by(|a, b| a.rho_c_g_cm3.total_cmp(&b.rho_c_g_cm3));
-    stable
+    // Keep stable branch up to M_TOV (plus exact peak point); `all` is already sorted ascending
+    let peak_cutoff = best_peak.rho_c_g_cm3 * 0.995;
+    all.retain(|s| s.rho_c_g_cm3 < peak_cutoff);
+    all.push(best_peak);
+    all
 }
 
 /// Interpolate radius R(M) and tidal deformability Lambda(M) on the stable M(R) branch.
@@ -1629,9 +1625,10 @@ fn compute_radio_dispersion_bundle(
 
     // 1. Exact dispersion & scattering sweep across 300-1500 MHz
     let n_sweep = 49_usize;
+    let dnu_sweep = 1200.0 / ((n_sweep - 1) as f64);
     let mut sweep = Vec::with_capacity(n_sweep);
     for i in 0..n_sweep {
-        let nu = 300.0 + (1200.0 * (i as f64) / ((n_sweep - 1) as f64));
+        let nu = 300.0 + dnu_sweep * (i as f64);
         sweep.push(DispersionSweepPoint {
             nu_mhz: nu,
             delay_ms: dm_disp_const * (1.0 / (nu * nu) - inv_nu_ref2),
@@ -1653,7 +1650,6 @@ fn compute_radio_dispersion_bundle(
     let t_right = (5.0 * sw + 4.5 * tau_400.min(18.0 * sw)).max(8.0 * sw);
     const N_PROF: usize = 120;
     let mut pulse_profiles = Vec::with_capacity(N_PROF);
-
     let dt_prof = (t_right - t_left) / ((N_PROF - 1) as f64);
     let mut max_400 = 1.0e-30_f64;
     let mut max_800 = 1.0e-30_f64;
@@ -2570,6 +2566,56 @@ mod tests {
         assert_eq!(prof.len(), 81);
         assert!((prof.last().unwrap().r_over_r_star - 1.0).abs() <= 1.0e-12);
         assert!(sol.mass_msun > 1.0 && sol.radius_km > 8.0);
+    }
+
+    #[test]
+    fn test_wave107f_neutron_star_golden_parity() {
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Ap4, 1.0);
+        let (sol, profile) = solve_tov_star_with_profile(&eos, 1.1e15, true);
+        assert_eq!(profile.len(), 81);
+        assert!((profile[0].r_km).abs() <= 1.0e-12);
+        assert!((profile[80].r_km - sol.radius_km).abs() / sol.radius_km <= 1.0e-12);
+        for w in profile.windows(2) {
+            assert!(w[1].r_km >= w[0].r_km);
+            assert!(w[1].r_over_r_star >= w[0].r_over_r_star);
+        }
+
+        // Geometric rho_c stepping & in-place stable branch retention parity
+        let mr = compute_mr_sequence(&eos, 32);
+        assert!(!mr.is_empty());
+        for w in mr.windows(2) {
+            assert!(w[1].rho_c_g_cm3 > w[0].rho_c_g_cm3);
+        }
+        let log_min = 3.0e14_f64.log10();
+        let log_max = 4.0e15_f64.log10();
+        for (i, pt) in mr.iter().take(mr.len() - 1).enumerate() {
+            let rho_ref = 10.0_f64.powf(log_min + (i as f64 / 31.0) * (log_max - log_min));
+            assert!(
+                (pt.rho_c_g_cm3 - rho_ref).abs() / rho_ref <= 1.0e-12,
+                "MR geometric rho_c mismatch at i={i}: {} vs {}",
+                pt.rho_c_g_cm3,
+                rho_ref
+            );
+        }
+
+        // Single-pass normalized pulse profile parity vs direct EmgKernel evaluation
+        let (sweep, profiles, _wf) = compute_radio_dispersion_bundle(120.0, 2.5);
+        assert_eq!(sweep.len(), 49);
+        assert_eq!(profiles.len(), 120);
+        let tau_400 = scattering_tau_ms(120.0, 400.0);
+        let k_400 = EmgKernel::new(2.5, tau_400);
+        let ref_vals: Vec<f64> = profiles.iter().map(|p| k_400.eval(p.t_ms)).collect();
+        let ref_max = ref_vals.iter().copied().fold(0.0_f64, f64::max).max(1.0e-30);
+        for (pt, &rv) in profiles.iter().zip(ref_vals.iter()) {
+            let norm_ref = rv / ref_max;
+            assert!(
+                (pt.flux_400mhz - norm_ref).abs() <= 1.0e-12 * norm_ref.max(1.0),
+                "pulse profile parity mismatch at t={}: {} vs {}",
+                pt.t_ms,
+                pt.flux_400mhz,
+                norm_ref
+            );
+        }
     }
 
     #[test]

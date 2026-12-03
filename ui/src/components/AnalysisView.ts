@@ -1,3 +1,4 @@
+import '../styles/lab-modal-scrollability.css';
 import '../styles/analysis-view.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {

@@ -1,0 +1,91 @@
+/* Global Lab Modal Scrollability & Lazy Modal Focus Rings — lazy-loaded by modalManager.ts & AnalysisView.ts (Wave-108F) */
+
+/* Wave 4 Enhanced Keyboard Focus Rings (Obsidian Dark & Alabaster Light Parity) */
+.ion-zoom-backdrop button:focus-visible,
+.ion-zoom-backdrop input:focus-visible,
+.ion-zoom-backdrop select:focus-visible,
+.hdf5-fs-pill:focus-visible,
+.analysis-toolbar button:focus-visible,
+.analysis-toolbar select:focus-visible,
+.analysis-chip:focus-visible,
+.analysis-select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+.hdf5-fs-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+[role='dialog']:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* ===== Global Lab Modal Scrollability & Zero Bottom Clipping ===== */
+.modal-backdrop.open,
+.arch-backdrop.open,
+.ion-zoom-backdrop.open,
+.vo-backdrop.open {
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+}
+
+.modal-backdrop:not(.palette-backdrop),
+.arch-backdrop,
+.ion-zoom-backdrop,
+.vo-backdrop {
+  align-items: center;
+  padding: 16px;
+}
+
+.modal-backdrop > [role='dialog']:not(.is-fullscreen):not(:fullscreen):not(.agent-ws-dialog):not(.sim-modal-card),
+.modal-backdrop > [class$='-card']:not(.is-fullscreen):not(:fullscreen):not(.sim-modal-card),
+.modal-backdrop > .diskism-dialog,
+.modal-backdrop > .labs-hub-window,
+.arch-backdrop > .arch-card,
+.ion-zoom-backdrop > .ion-zoom-card,
+.vo-backdrop > .vo-card {
+  max-height: calc(100vh - 32px) !important;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modal-backdrop > .sim-modal-card {
+  max-height: calc(100vh - 32px) !important;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.modal-backdrop > .agent-ws-dialog {
+  max-height: calc(100vh - 32px) !important;
+  overflow: hidden;
+}
+
+.modal-backdrop > [role='dialog'] > [class$='-body'],
+.modal-backdrop > [class$='-card'] > [class$='-body'],
+.modal-backdrop > [role='dialog'] > .modal-body,
+.modal-backdrop > [class$='-card'] > .modal-body,
+.modal-backdrop > [role='dialog'] > [class$='-workspace'],
+.modal-backdrop > [class$='-card'] > [class$='-workspace'],
+.modal-backdrop > [role='dialog'] > [class$='-layout'],
+.modal-backdrop > [class$='-card'] > [class$='-layout'],
+.modal-backdrop > [role='dialog'] > [class$='-content'],
+.modal-backdrop > [class$='-card'] > [class$='-content'],
+.modal-backdrop > [role='dialog'] > .of-grid,
+.modal-backdrop > [class$='-card'] > .of-grid,
+.modal-backdrop > .labs-hub-window > .labs-hub-body,
+.arch-backdrop > .arch-card > .arch-body,
+.ion-zoom-backdrop > .ion-zoom-card > .ion-zoom-body,
+.vo-backdrop > .vo-card > .vo-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+}
