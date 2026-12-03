@@ -116,27 +116,28 @@ impl CosLsf {
         let lam = lambda_a.clamp(wl[0], wl[wl.len() - 1]);
         let hi = wl.partition_point(|&w| w < lam).clamp(1, wl.len() - 1);
         let frac = ((lam - wl[hi - 1]) / (wl[hi] - wl[hi - 1])).clamp(0.0, 1.0);
-        let prof: Vec<f64> = t.columns[hi - 1]
-            .iter()
-            .zip(&t.columns[hi])
-            .map(|(a, b)| (a + frac * (b - a)).max(0.0))
-            .collect();
-        let pix_kms = t.disp_a / lam * C_KMS;
-
-        // Cumulative area at pixel edges; pixel k spans [k - 0.5, k + 0.5] in pixel units.
-        let mut cdf = Vec::with_capacity(prof.len() + 1);
-        cdf.push(0.0);
-        for p in &prof {
-            cdf.push(cdf[cdf.len() - 1] + p);
+        let prof_len = 2 * HALF_PIX + 1;
+        let col_lo = &t.columns[hi - 1];
+        let col_hi = &t.columns[hi];
+        let mut prof = [0.0_f64; 2 * HALF_PIX + 1];
+        let mut cdf = [0.0_f64; 2 * HALF_PIX + 2];
+        let mut acc = 0.0_f64;
+        for k in 0..prof_len {
+            let p = (col_lo[k] + frac * (col_hi[k] - col_lo[k])).max(0.0);
+            prof[k] = p;
+            acc += p;
+            cdf[k + 1] = acc;
         }
-        let total = cdf[prof.len()];
+        let pix_kms = t.disp_a / lam * C_KMS;
+        let inv_pix_kms = 1.0 / pix_kms;
+        let total = acc;
         let area_below = |v_kms: f64| -> f64 {
-            let x = v_kms / pix_kms + HALF_PIX as f64 + 0.5;
+            let x = v_kms * inv_pix_kms + HALF_PIX as f64 + 0.5;
             if x <= 0.0 {
                 return 0.0;
             }
             let i = x.floor() as usize;
-            if i >= prof.len() {
+            if i >= prof_len {
                 return total;
             }
             cdf[i] + (x - i as f64) * prof[i]
@@ -145,15 +146,21 @@ impl CosLsf {
         let radius = ((HALF_PIX as f64 + 0.5) * pix_kms / dv_kms)
             .ceil()
             .clamp(1.0, max_radius.max(1) as f64) as isize;
-        let mut kernel: Vec<f64> = (-radius..=radius)
-            .map(|j| {
-                let v = j as f64 * dv_kms;
-                area_below(v + 0.5 * dv_kms) - area_below(v - 0.5 * dv_kms)
-            })
-            .collect();
-        let sum: f64 = kernel.iter().sum();
+        let klen = (2 * radius + 1) as usize;
+        let mut kernel = Vec::with_capacity(klen);
+        let half_dv = 0.5 * dv_kms;
+        let mut prev_area = area_below((-radius as f64) * dv_kms - half_dv);
+        let mut sum = 0.0_f64;
+        for j in -radius..=radius {
+            let next_area = area_below((j as f64) * dv_kms + half_dv);
+            let w = next_area - prev_area;
+            kernel.push(w);
+            sum += w;
+            prev_area = next_area;
+        }
+        let inv_sum = 1.0 / sum;
         for w in &mut kernel {
-            *w /= sum;
+            *w *= inv_sum;
         }
         kernel
     }
@@ -321,43 +328,22 @@ fn dot_product(a: &[f64], b: &[f64]) -> f64 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
-/// Direct edge-clamped 1D convolution split into branchless interior and boundary regions,
-/// writing into a pre-allocated output slice `out`.
-fn convolve_direct_with_kernel_into(
+/// Maximum kernel length (`2 * radius + 1`) handled on the stack in direct convolution
+/// with zero heap allocations.
+const DIRECT_STACK_MAX_KLEN: usize = 257;
+
+fn convolve_direct_with_buffers(
     flux: &[f64],
-    kernel: &[f64],
+    k_rev: &[f64],
+    prefix: &[f64],
+    suffix: &[f64],
     radius: usize,
     out: &mut [f64],
 ) {
     let n = flux.len();
-    let klen = kernel.len();
-    debug_assert_eq!(klen, 2 * radius + 1);
-    debug_assert_eq!(out.len(), n);
-
+    let klen = k_rev.len();
     let left_end = radius.min(n);
     let right_start = n.saturating_sub(radius).max(left_end);
-
-    // True convolution computes `out[i] = sum_{j=0}^{klen-1} flux[i - (j - radius)] * kernel[j]`,
-    // which equals `sum_{m=0}^{klen-1} flux[i + m - radius] * k_rev[m]` with
-    // `k_rev[m] = kernel[klen - 1 - m]`. Reversing `kernel` preserves asymmetric COS LSF wing
-    // orientation while keeping contiguous forward dot products.
-    let k_rev: Vec<f64> = kernel.iter().rev().copied().collect();
-
-    // Prefix sums of `k_rev` (`prefix[k] = sum(k_rev[0..k])`) and suffix sums
-    // (`suffix[k] = sum(k_rev[k..klen])`) avoid per-tap clamping on boundaries.
-    let mut prefix = Vec::with_capacity(klen + 1);
-    let mut acc = 0.0_f64;
-    prefix.push(0.0);
-    for &w in &k_rev {
-        acc += w;
-        prefix.push(acc);
-    }
-    let mut suffix = vec![0.0_f64; klen + 1];
-    let mut s_acc = 0.0_f64;
-    for j in (0..klen).rev() {
-        s_acc += k_rev[j];
-        suffix[j] = s_acc;
-    }
 
     let first_val = flux[0];
     let last_val = flux[n - 1];
@@ -377,7 +363,7 @@ fn convolve_direct_with_kernel_into(
 
     // Interior: completely branchless contiguous slice dot products.
     for i in left_end..right_start {
-        out[i] = dot_product(&flux[(i - radius)..=(i + radius)], &k_rev);
+        out[i] = dot_product(&flux[(i - radius)..=(i + radius)], k_rev);
     }
 
     // Right boundary: `i >= n - radius` (and `i >= left_end`, so `i >= radius`).
@@ -388,6 +374,66 @@ fn convolve_direct_with_kernel_into(
         *slot = dot_product(&flux[flux_lo..(flux_lo + in_len)], &k_rev[..right_clamp_j])
             + last_val * suffix[right_clamp_j];
     }
+}
+
+/// Direct edge-clamped 1D convolution split into branchless interior and boundary regions,
+/// writing into a pre-allocated output slice `out`.
+fn convolve_direct_with_kernel_into(
+    flux: &[f64],
+    kernel: &[f64],
+    radius: usize,
+    out: &mut [f64],
+) {
+    let n = flux.len();
+    let klen = kernel.len();
+    debug_assert_eq!(klen, 2 * radius + 1);
+    debug_assert_eq!(out.len(), n);
+
+    // True convolution computes `out[i] = sum_{j=0}^{klen-1} flux[i - (j - radius)] * kernel[j]`,
+    // which equals `sum_{m=0}^{klen-1} flux[i + m - radius] * k_rev[m]` with
+    // `k_rev[m] = kernel[klen - 1 - m]`. Reversing `kernel` preserves asymmetric COS LSF wing
+    // orientation while keeping contiguous forward dot products.
+    if klen <= DIRECT_STACK_MAX_KLEN {
+        let mut k_rev = [0.0_f64; DIRECT_STACK_MAX_KLEN];
+        let mut prefix = [0.0_f64; DIRECT_STACK_MAX_KLEN + 1];
+        let mut suffix = [0.0_f64; DIRECT_STACK_MAX_KLEN + 1];
+        let mut p_acc = 0.0_f64;
+        for (m, &w) in kernel.iter().rev().enumerate() {
+            k_rev[m] = w;
+            p_acc += w;
+            prefix[m + 1] = p_acc;
+        }
+        let mut s_acc = 0.0_f64;
+        for j in (0..klen).rev() {
+            s_acc += k_rev[j];
+            suffix[j] = s_acc;
+        }
+        convolve_direct_with_buffers(
+            flux,
+            &k_rev[..klen],
+            &prefix[..=klen],
+            &suffix[..=klen],
+            radius,
+            out,
+        );
+        return;
+    }
+
+    let k_rev: Vec<f64> = kernel.iter().rev().copied().collect();
+    let mut prefix = Vec::with_capacity(klen + 1);
+    let mut acc = 0.0_f64;
+    prefix.push(0.0);
+    for &w in &k_rev {
+        acc += w;
+        prefix.push(acc);
+    }
+    let mut suffix = vec![0.0_f64; klen + 1];
+    let mut s_acc = 0.0_f64;
+    for j in (0..klen).rev() {
+        s_acc += k_rev[j];
+        suffix[j] = s_acc;
+    }
+    convolve_direct_with_buffers(flux, &k_rev, &prefix, &suffix, radius, out);
 }
 
 #[cfg(test)]
@@ -1232,5 +1278,88 @@ mod tests {
         // Confirm positive wing is strictly larger than negative wing (not mirror-flipped)
         assert!(direct[i0 + 10] > 3.0 * direct[i0 - 10]);
         assert!(fft[i0 + 10] > 3.0 * fft[i0 - 10]);
+    }
+
+    #[test]
+    fn golden_parity_kernel_and_direct_convolve_within_1e12() {
+        for (lsf, lam) in [
+            (CosLsf::CosG130mLp4, 1260.4221),
+            (CosLsf::CosG160mLp4, 1548.195),
+        ] {
+            for dv_kms in [5.0, 2.0, 0.75] {
+                let got_k = lsf.kernel(lam, dv_kms, 256);
+
+                // Unoptimized reference kernel evaluation (two area_below calls per bin).
+                let t = lsf.table();
+                let wl = &t.wavelengths;
+                let lam_c = lam.clamp(wl[0], wl[wl.len() - 1]);
+                let hi = wl.partition_point(|&w| w < lam_c).clamp(1, wl.len() - 1);
+                let frac = ((lam_c - wl[hi - 1]) / (wl[hi] - wl[hi - 1])).clamp(0.0, 1.0);
+                let prof: Vec<f64> = t.columns[hi - 1]
+                    .iter()
+                    .zip(&t.columns[hi])
+                    .map(|(a, b)| (a + frac * (b - a)).max(0.0))
+                    .collect();
+                let pix_kms = t.disp_a / lam_c * C_KMS;
+                let mut cdf = Vec::with_capacity(prof.len() + 1);
+                cdf.push(0.0);
+                for p in &prof {
+                    cdf.push(cdf[cdf.len() - 1] + p);
+                }
+                let total = cdf[prof.len()];
+                let area_below = |v_kms: f64| -> f64 {
+                    let x = v_kms / pix_kms + HALF_PIX as f64 + 0.5;
+                    if x <= 0.0 {
+                        return 0.0;
+                    }
+                    let i = x.floor() as usize;
+                    if i >= prof.len() {
+                        return total;
+                    }
+                    cdf[i] + (x - i as f64) * prof[i]
+                };
+                let radius = ((HALF_PIX as f64 + 0.5) * pix_kms / dv_kms)
+                    .ceil()
+                    .clamp(1.0, 256.0) as isize;
+                let mut ref_k: Vec<f64> = (-radius..=radius)
+                    .map(|j| {
+                        let v = j as f64 * dv_kms;
+                        area_below(v + 0.5 * dv_kms) - area_below(v - 0.5 * dv_kms)
+                    })
+                    .collect();
+                let sum: f64 = ref_k.iter().sum();
+                for w in &mut ref_k {
+                    *w /= sum;
+                }
+
+                assert_eq!(got_k.len(), ref_k.len());
+                for (i, (&g, &r)) in got_k.iter().zip(ref_k.iter()).enumerate() {
+                    let err = (g - r).abs() / r.abs().max(1.0);
+                    assert!(
+                        err <= 1e-12,
+                        "{lsf:?} dv={dv_kms} kernel[{i}] rel err {err} (got={g}, ref={r})"
+                    );
+                }
+
+                // Compare direct convolution (exercises stack buffer path for klen <= 257 and
+                // heap fallback for klen > 257) against naive edge-clamped O(N*K) convolution.
+                let flux = synthetic_asymmetric_flux(256);
+                let got_conv = convolve_direct_with_kernel(&flux, &got_k, got_k.len() / 2);
+                let r_i = (ref_k.len() / 2) as isize;
+                let n = flux.len() as isize;
+                for (i, &got_val) in got_conv.iter().enumerate() {
+                    let mut ref_val = 0.0_f64;
+                    for (j, &kw) in ref_k.iter().enumerate() {
+                        let src = (i as isize - (j as isize - r_i)).clamp(0, n - 1) as usize;
+                        ref_val += flux[src] * kw;
+                    }
+                    let err = (got_val - ref_val).abs() / ref_val.abs().max(1.0);
+                    assert!(
+                        err <= 1e-12,
+                        "{lsf:?} dv={dv_kms} conv[{i}] rel err {err} (got={got_val}, ref={ref_val})"
+                    );
+                }
+            }
+        }
     }
 }

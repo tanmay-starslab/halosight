@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  type ActivityStore,
   computeHitRatePct,
   createActivityStore,
   formatBytes,
@@ -16,10 +17,31 @@ function mockJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 6; i += 1) {
-    await Promise.resolve();
-  }
+async function flushAsync(): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  await Promise.resolve();
+}
+
+async function waitForPollIdle(store: ActivityStore, timeoutMs = 2000): Promise<void> {
+  if (!store.get().isPolling) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsubscribe();
+      reject(new Error(`Timed out after ${timeoutMs}ms waiting for activityStore poll to finish`));
+    }, timeoutMs);
+    const unsubscribe = store.subscribe((snapshot) => {
+      if (!snapshot.isPolling) {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      }
+    });
+    if (!store.get().isPolling) {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    }
+  });
 }
 
 describe('activityStore helpers', () => {
@@ -184,8 +206,8 @@ describe('activityStore lifecycle and polling', () => {
     });
 
     store.open();
-    // Flush microtasks for immediate initial poll
-    await flushMicrotasks();
+    // Wait for immediate initial poll to settle (Response.prototype.json() uses Web Streams in Node 22+)
+    await waitForPollIdle(store);
 
     const snap = store.get();
     assert.equal(snap.isOpen, true);
@@ -301,7 +323,7 @@ describe('activityStore lifecycle and polling', () => {
     for (const req of poll1) {
       req.reject(new DOMException('Aborted', 'AbortError'));
     }
-    await flushMicrotasks();
+    await flushAsync();
 
     assert.equal(store.get().isPolling, true);
     assert.equal(store.get().online, false);
@@ -321,7 +343,7 @@ describe('activityStore lifecycle and polling', () => {
         req.resolve(mockJsonResponse({ tasks: [] }));
       }
     }
-    await flushMicrotasks();
+    await waitForPollIdle(store);
 
     assert.equal(store.get().isPolling, false);
     assert.equal(store.get().online, true);
