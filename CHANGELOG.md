@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-03
+
+### Fixed
+- **macOS Desktop `.dmg` 3D Viewport & WKWebView Auth/CSP (#1382):** Unblocked the embedded 3D WebGL2/WebGPU viewport iframe on macOS Apple Silicon and Intel `.dmg` builds by passing the session auth token cleanly across the WKWebView iframe boundary and updating Tauri's Content Security Policy (`frame-src` / `connect-src`) for local sidecar communication.
+
+### Changed
+- **Core Physics Performance Batches 70–71 (#1378, #1380):** Optimized `halotools_toolkit`, `pyigm_toolkit`, `swift_toolkit`, `mock_sps`, `eazy_sextractor_toolkit`, `chem_evo`, `habitability_ebm`, `gizmo_fire_toolkit`, `arepo_sublink_toolkit`, and `multisim_compare` in `cgs-core` while preserving strict numerical parity.
+
 ## [0.8.0] - 2026-12-03
 
 See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full narrative release notes, benchmark summaries, and PR index covering all 114 pull requests merged since `v0.7.0`.
@@ -86,7 +94,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tanmay-starslab/halosight/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/tanmay-starslab/halosight/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/tanmay-starslab/halosight/compare/v0.5.0...v0.6.0
