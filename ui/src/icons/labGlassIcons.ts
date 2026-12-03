@@ -509,6 +509,17 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
     `,
   },
 
+  'upstream-sed-workbench': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <path d="M8 32C12 20 17 14 23 19C28 23 33 15 40 27" fill="none" stroke="url(#${p}-fg1)" stroke-width="2.2" stroke-linecap="round"/>
+      <rect x="11" y="25" width="9" height="9" rx="2" fill="none" stroke="#38bdf8" stroke-width="1.4"/>
+      <circle cx="15.5" cy="29.5" r="2.2" fill="#38bdf8" fill-opacity="0.7"/>
+      <circle cx="24" cy="18.5" r="2.1" fill="#fbbf24"/>
+      <circle cx="34" cy="19.5" r="2.1" fill="#34d399"/>
+    `,
+  },
+
   'time-series': {
     palette: PAL_EMERALD_COSMO,
     renderArtwork: (p) => `
@@ -1058,6 +1069,29 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
       <circle cx="20" cy="13.8" r="1.1" fill="#34d399"/>
       <path d="M14.5 23L19.5 27L14.5 31" fill="none" stroke="#34d399" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
       <line x1="22.5" y1="31" x2="31.5" y2="31" stroke="#38bdf8" stroke-width="2.1" stroke-linecap="round"/>
+    `,
+  },
+
+  'upstream-rt-workbench': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <polygon points="24,10 37,33 11,33" fill="none" stroke="url(#${p}-fg1)" stroke-width="1.7" stroke-linejoin="round"/>
+      <line x1="8" y1="24" x2="18.5" y2="21.5" stroke="#fde68a" stroke-width="1.8" stroke-linecap="round"/>
+      <line x1="29.5" y1="20.5" x2="40" y2="16" stroke="#38bdf8" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="30.5" y1="23.5" x2="40.5" y2="24" stroke="#34d399" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="29.5" y1="26.5" x2="40" y2="32" stroke="#f472b6" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="24" cy="24" r="3" fill="url(#${p}-fg2)"/>
+    `,
+  },
+
+  'upstream-dynamics-workbench': {
+    palette: PAL_VIOLET_ASTRO,
+    renderArtwork: (p) => `
+      <ellipse cx="24" cy="24" rx="14.5" ry="7.2" transform="rotate(-26 24 24)" fill="none" stroke="url(#${p}-fg1)" stroke-width="1.7"/>
+      <ellipse cx="24" cy="24" rx="12.2" ry="5.5" transform="rotate(34 24 24)" fill="none" stroke="url(#${p}-fg2)" stroke-width="1.4" stroke-dasharray="2.4 2"/>
+      <circle cx="24" cy="24" r="3.4" fill="#fde68a" stroke="#ffffff" stroke-width="1"/>
+      <circle cx="35.2" cy="18.2" r="2.1" fill="#38bdf8"/>
+      <circle cx="13.6" cy="29.4" r="1.8" fill="#f472b6"/>
     `,
   },
 };

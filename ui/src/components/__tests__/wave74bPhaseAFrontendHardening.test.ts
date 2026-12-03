@@ -320,20 +320,42 @@ describe('Wave-74B Phase A: FloatingWindowManager hardening', () => {
     const dom = installMiniDom();
     try {
       const calls: Array<{ url: string; features: string }> = [];
+      const broadcasts: unknown[] = [];
+      const popOutEvents: Array<{ id: string; popup: Window | null; opened?: boolean }> = [];
       const mgr = new FloatingWindowManager({
-        broadcastChannelFactory: () => null,
+        broadcastChannelFactory: () => ({
+          onmessage: null,
+          postMessage: (msg: unknown) => broadcasts.push(msg),
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          close: () => {},
+        }),
         windowOpener: (url, _target, features) => {
           calls.push({ url, features });
+          // Simulates real browser behavior when `noopener` is set: returns null even on success.
           return null;
         },
         syncStore: false,
       });
-      const h = mgr.openWindow({ id: 'pop-sec', title: 'Popout Sec', popOutUrl: 'javascript:void(0)' });
+      const h = mgr.openWindow({
+        id: 'pop-sec',
+        title: 'Popout Sec',
+        popOutUrl: 'javascript:void(0)',
+        onPopOut: (id, popup, opened) => popOutEvents.push({ id, popup, opened }),
+      });
       mgr.popOutWindow(h.id);
       assert.equal(calls.length, 1);
       assert.ok(!calls[0].url.startsWith('javascript:'));
       assert.ok(calls[0].features.includes('noopener'));
       assert.ok(!calls[0].features.includes('noopener=no'));
+      assert.equal(h.getSnapshot()?.poppedOut, true, 'noopener returning null must still mark poppedOut=true');
+      assert.ok(broadcasts.length >= 1, 'noopener returning null must still broadcast initial sync state');
+      assert.deepEqual(popOutEvents, [{ id: 'pop-sec', popup: null, opened: true }]);
+
+      // Verify closeFloatingOnSuccess works when noopener returns null
+      const h2 = mgr.openWindow({ id: 'pop-close', title: 'Popout Close' });
+      mgr.popOutWindow(h2.id, { closeFloatingOnSuccess: true });
+      assert.equal(mgr.getWindow('pop-close'), null, 'closeFloatingOnSuccess must close window even when noopener returns null');
       mgr.dispose();
     } finally {
       dom.restore();

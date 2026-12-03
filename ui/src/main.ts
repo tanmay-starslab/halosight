@@ -940,6 +940,7 @@ function bootstrap(): void {
   let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
   let openMsaexpToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openUpstreamSedWorkbench = (): void => {};
   let openPyigmToolkit = (): void => {};
   let openPianistpyToolkit = (_opts?: { preset?: string }): void => {};
   let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
@@ -1000,6 +1001,7 @@ function bootstrap(): void {
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openPynebToolkit = (): void => {};
+  let openUpstreamRtWorkbench = (): void => {};
   let openXrismSz = (): void => {};
   let openJwstNebular = (): void => {};
   let openGwSmbh = (): void => {};
@@ -1037,7 +1039,7 @@ function bootstrap(): void {
 
   const labsHubActions: LabsHubActions = {};
 
-  let openSettingsModal: () => void = () => {};
+  let openSettingsModal: (tab?: import('./components/SettingsModal').SettingsTabId) => void = () => {};
   let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
     store.setUiMode(mode);
   };
@@ -1402,6 +1404,12 @@ function bootstrap(): void {
     (m) => new m.PynebToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
+  const upstreamRtWorkbenchModal = createLazyModal(
+    'upstreamRtWorkbench',
+    () => import('./components/UpstreamRtWorkbenchModal'),
+    (m) => new m.UpstreamRtWorkbenchModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
   const xspecToolkitModal = createLazyModal(
     'xspecToolkit',
     () => import('./components/XspecToolkitModal'),
@@ -1594,6 +1602,15 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const upstreamSedWorkbenchModal = createLazyModal(
+    'upstreamSedWorkbench',
+    () => import('./components/UpstreamSedWorkbenchModal'),
+    (m) =>
+      new m.UpstreamSedWorkbenchModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
   const pyigmToolkitModal = createLazyModal(
     'pyigmToolkit',
     () => import('./components/PyigmToolkitModal'),
@@ -1619,6 +1636,15 @@ function bootstrap(): void {
       new m.AgamaToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('agama'),
+      }),
+    lazyModalBase,
+  );
+  const upstreamDynamicsWorkbenchModal = createLazyModal(
+    'upstreamDynamicsWorkbench',
+    () => import('./components/UpstreamDynamicsWorkbenchModal'),
+    (m) =>
+      new m.UpstreamDynamicsWorkbenchModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
       }),
     lazyModalBase,
   );
@@ -3336,6 +3362,10 @@ function bootstrap(): void {
       case 'pyneb':
         openPynebToolkit();
         return true;
+      case 'upstream-rt-workbench':
+      case 'upstream-rt':
+        openUpstreamRtWorkbench();
+        return true;
       case 'cigale':
       case 'cigale-toolkit':
       case 'pcigale':
@@ -4505,6 +4535,10 @@ function bootstrap(): void {
     void msaexpToolkitModal.open(opts);
   };
 
+  openUpstreamSedWorkbench = () => {
+    void upstreamSedWorkbenchModal.open();
+  };
+
   openPyigmToolkit = () => {
     void pyigmToolkitModal.open();
   };
@@ -4579,6 +4613,10 @@ function bootstrap(): void {
 
   openPynebToolkit = () => {
     void pynebToolkitModal.open();
+  };
+
+  openUpstreamRtWorkbench = () => {
+    void upstreamRtWorkbenchModal.open();
   };
 
   openJwstNebular = () => {
@@ -4931,12 +4969,12 @@ function bootstrap(): void {
     void shortcutsModal.open();
   };
 
-  openSettingsModal = () => {
-    if (settingsModal.isOpen()) {
+  openSettingsModal = (tab?: import('./components/SettingsModal').SettingsTabId) => {
+    if (settingsModal.isOpen() && !tab) {
       modalManager.close('settings');
       return;
     }
-    void settingsModal.open();
+    void settingsModal.open(tab);
   };
 
   const restoreHistoryEntry = async (
@@ -5521,6 +5559,9 @@ function bootstrap(): void {
         void agentDashboardModal.open();
       },
       onToggleLocalTerminal: () => toggleTerminalDrawer(),
+      onOpenUpstreamDynamicsWorkbench: () => {
+        void upstreamDynamicsWorkbenchModal.open();
+      },
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
@@ -5589,6 +5630,7 @@ function bootstrap(): void {
       onOpenProjectBundler: () => openProjectBundler(),
       onOpenLabsHub: () => openLabsHub(),
       onOpenSedFitter: () => openSedFitter(),
+    onOpenUpstreamSedWorkbench: () => openUpstreamSedWorkbench(),
       onOpenCamelsSuite: () => openCamelsSuite(),
       onOpenArepoSublinkToolkit: () => openArepoSublinkToolkit(),
       onOpenAthenaToolkit: () => openAthenaToolkit(),
@@ -5627,6 +5669,7 @@ function bootstrap(): void {
       onOpenProspectorToolkit: () => openProspectorToolkit(),
       onOpenPynbodyToolkit: () => openPynbodyToolkit(),
       onOpenPynebToolkit: () => openPynebToolkit(),
+      onOpenUpstreamRtWorkbench: () => openUpstreamRtWorkbench(),
       onOpenRadexToolkit: () => openRadexToolkit(),
       onOpenRamsesToolkit: () => openRamsesToolkit(),
       onOpenReboundToolkit: () => openReboundToolkit(),
@@ -5774,6 +5817,7 @@ function bootstrap(): void {
     onOpenGizmoFireToolkit: () => openGizmoFireToolkit(),
     onOpenEmceeDynestyToolkit: () => openEmceeDynestyToolkit(),
     onOpenSedFitter: () => openSedFitter(),
+    onOpenUpstreamSedWorkbench: () => openUpstreamSedWorkbench(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenScaleLadder: () => openScaleLadder(),
     onOpenMergerHistory: () => openMergerHistory(),
@@ -5786,6 +5830,7 @@ function bootstrap(): void {
     onOpenStellarWind: () => openStellarWind(),
     onOpenEazySextractor: () => openEazySextractor(),
     onOpenPynebToolkit: () => openPynebToolkit(),
+    onOpenUpstreamRtWorkbench: () => openUpstreamRtWorkbench(),
     onOpenXrismSz: () => openXrismSz(),
     onOpenGwSmbh: () => openGwSmbh(),
     onOpenAgnSmbh: () => openAgnSmbh(),
@@ -5831,6 +5876,9 @@ function bootstrap(): void {
       void agentDashboardModal.open();
     },
     onToggleLocalTerminal: () => toggleTerminalDrawer(),
+    onOpenUpstreamDynamicsWorkbench: () => {
+      void upstreamDynamicsWorkbenchModal.open();
+    },
     onStartMissionBeginnerHalo: () => {
       activateWorkspace('cgm');
       store.setUiMode('explorer');
@@ -5844,7 +5892,12 @@ function bootstrap(): void {
       popOutToolkit(toolkitId);
     },
     onFloatToolkit: (toolkitId: string) => {
-      openFloatingToolkitWindow(toolkitId);
+      openFloatingToolkitWindow(toolkitId, floatingWindowManager, {
+        onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
+      });
+    },
+    onOpenBackendSettings: () => {
+      openSettingsModal('scientific_backends');
     },
     onOpenToolkit: (toolkitId: string) => {
       void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {

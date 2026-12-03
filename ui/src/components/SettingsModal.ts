@@ -65,6 +65,7 @@ import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
 export type SettingsCategoryId =
   | 'appearance'
@@ -2800,7 +2801,21 @@ export class SettingsModal {
         pkg.mode = 'auto';
         pkg.effective_mode = pkg.installed ? 'upstream' : 'preview';
       }
+      setCachedBackendsStatus(this.backendsPayload);
       this.renderBackendsList();
+    } else {
+      const cached = getCachedBackendsStatus();
+      if (cached) {
+        setCachedBackendsStatus({
+          ...cached,
+          modes: {},
+          packages: cached.packages.map((pkg) => ({
+            ...pkg,
+            mode: 'auto',
+            effective_mode: pkg.installed ? 'upstream' : 'preview',
+          })),
+        });
+      }
     }
     void fetch(`${API_BASE}/api/backends/mode`, {
       method: 'POST',
@@ -2824,6 +2839,10 @@ export class SettingsModal {
     const normId = pkgId.trim().toLowerCase();
     const prevMode = settingsStore.getBackendMode(normId);
     if (this.backendsPayload) {
+      this.backendsPayload.modes = {
+        ...(this.backendsPayload.modes ?? {}),
+        [normId]: mode,
+      };
       const target = this.backendsPayload.packages.find(
         (p) => p.id.trim().toLowerCase() === normId,
       );
@@ -2832,6 +2851,7 @@ export class SettingsModal {
         target.effective_mode =
           mode === 'preview' ? 'preview' : target.installed ? 'upstream' : 'preview';
       }
+      setCachedBackendsStatus(this.backendsPayload);
     }
     this.pendingBackendModeKeys.add(normId);
     settingsStore.setBackendMode(normId, mode);
@@ -2895,6 +2915,7 @@ export class SettingsModal {
         packages: Array.isArray(data.packages) ? data.packages : [],
       };
       this.backendsError = data.probe_error ?? null;
+      setCachedBackendsStatus(data);
 
       // Merge server-persisted modes into local settings store without clobbering local overrides
       if (data.modes && typeof data.modes === 'object') {

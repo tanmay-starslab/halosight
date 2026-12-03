@@ -14,8 +14,15 @@
  */
 
 import { CATALOG_OBJECTS } from '../data/catalog';
+import {
+  fetchBackendsStatus,
+  getCachedBackendsStatus,
+  resolveToolkitBackendProvenance,
+  subscribeBackendsStatus,
+} from '../lib/backendProvenance';
 import { hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { ColormapId, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
@@ -116,7 +123,7 @@ export interface OpenFloatingWindowOptions {
   onClose?: (id: string) => void;
   onDock?: (id: string) => void;
   onFocus?: (id: string) => void;
-  onPopOut?: (id: string, popup: Window | null) => void;
+  onPopOut?: (id: string, popup: Window | null, opened?: boolean) => void;
 }
 
 export interface FloatElementOptions extends Omit<OpenFloatingWindowOptions, 'content'> {
@@ -194,7 +201,7 @@ interface InternalFloatingWindow {
   onClose?: (id: string) => void;
   onDock?: (id: string) => void;
   onFocus?: (id: string) => void;
-  onPopOut?: (id: string, popup: Window | null) => void;
+  onPopOut?: (id: string, popup: Window | null, opened?: boolean) => void;
   cleanupFns: Array<() => void>;
 }
 
@@ -624,6 +631,7 @@ export class FloatingWindowManager {
   private readonly syncListeners = new Set<(state: Partial<WindowSyncState>, msg: WindowSyncMessage) => void>();
   private readonly broadcastChannelFactory: BroadcastChannelFactory;
   private readonly windowOpener: (url: string, target: string, features: string) => Window | null;
+  private readonly hasCustomWindowOpener: boolean;
   private readonly getViewport: () => ViewportBounds;
   private readonly mountContainer: () => HTMLElement | null;
   private readonly shouldSyncStore: boolean;
@@ -669,6 +677,7 @@ export class FloatingWindowManager {
           return null;
         }
       });
+    this.hasCustomWindowOpener = typeof opts.windowOpener === 'function';
     this.windowOpener =
       opts.windowOpener ??
       ((url: string, target: string, features: string) => {
@@ -1493,8 +1502,23 @@ export class FloatingWindowManager {
     const target = `halosight-popout-${win.toolkitId ?? win.id}`;
     const features = `popup=yes,noopener,width=${width},height=${height},resizable=yes,scrollbars=yes`;
 
-    const popup = this.windowOpener(url, target, features);
-    if (popup) {
+    let opened = false;
+    let popup: Window | null = null;
+    if (
+      this.hasCustomWindowOpener ||
+      (typeof window !== 'undefined' && typeof window.open === 'function')
+    ) {
+      try {
+        popup = this.windowOpener(url, target, features);
+        // Per the HTML spec, `window.open(..., '...,noopener,...')` always returns
+        // `null` even when the popup opens successfully, so a non-throwing call
+        // must be treated as opened rather than gating on a non-null Window handle.
+        opened = true;
+      } catch {
+        opened = false;
+      }
+    }
+    if (opened) {
       win.poppedOut = true;
       win.popupRef = popup;
       this.broadcastSyncState(syncState, win.id);
@@ -1502,7 +1526,7 @@ export class FloatingWindowManager {
         this.closeWindow(id);
       }
     }
-    win.onPopOut?.(id, popup);
+    win.onPopOut?.(id, popup, opened);
     return popup;
   }
 
@@ -1847,6 +1871,10 @@ export class FloatingWindowManager {
   }
 }
 
+export interface OpenFloatingToolkitOptions {
+  onOpenBackendSettings?: (toolkitId: string) => void;
+}
+
 /**
  * Open a Dual-Engine Astronomy Toolkit inside a live, store-synchronized
  * floating workbench window so users can float and tile multiple toolkits side-by-side.
@@ -1854,6 +1882,7 @@ export class FloatingWindowManager {
 export function openFloatingToolkitWindow(
   toolkitId: string,
   manager: FloatingWindowManager = floatingWindowManager,
+  opts?: OpenFloatingToolkitOptions,
 ): FloatingWindowHandle | null {
   const spec = getToolkitById(toolkitId);
   if (!spec) return null;
@@ -1884,6 +1913,12 @@ export function openFloatingToolkitWindow(
       azimuthDeg: ray.azimuthDeg,
       inclinationDeg: ray.inclinationDeg,
     });
+    const prov = resolveToolkitBackendProvenance(
+      spec.id,
+      getCachedBackendsStatus(),
+      settingsStore.get().backendModeByToolkit,
+    );
+    const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
 
     container.innerHTML = `
       <div class="cgs-fw-toolkit-meta">
@@ -1900,11 +1935,30 @@ export function openFloatingToolkitWindow(
       <div class="cgs-fw-toolkit-footer">
         <span class="cgs-fw-badge"><span class="cgs-fw-sync-dot" aria-hidden="true"></span>Live Synced</span>
         <span class="cgs-fw-badge">${escapeHtml(spec.nativeEngineLabel)}</span>
+        <button
+          type="button"
+          class="cgs-fw-provenance-pill ${provClass}"
+          data-action="open-backend-settings"
+          data-toolkit-id="${escapeHtml(spec.id)}"
+          data-provenance="${prov.kind}"
+          aria-label="${escapeHtml(spec.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
+          data-tooltip="${escapeHtml(prov.tooltip)}"
+        >${escapeHtml(prov.label)}</button>
       </div>
     `;
   };
 
+  container.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest?.<HTMLButtonElement>('[data-action="open-backend-settings"]');
+    if (!btn) return;
+    e.stopPropagation();
+    opts?.onOpenBackendSettings?.(spec.id);
+  });
+
   renderContent();
+  void fetchBackendsStatus();
+
   const unsub = store.subscribe((_state, changed) => {
     if (
       changed.has('activeObject') ||
@@ -1913,6 +1967,14 @@ export function openFloatingToolkitWindow(
       changed.has('transfer') ||
       changed.has('theme')
     ) {
+      renderContent();
+    }
+  });
+  const unsubBackends = subscribeBackendsStatus(() => {
+    renderContent();
+  });
+  const unsubSettings = settingsStore.subscribe((_next, changed) => {
+    if (changed.has('backendModeByToolkit')) {
       renderContent();
     }
   });
@@ -1927,6 +1989,8 @@ export function openFloatingToolkitWindow(
     height: 450,
     onClose: () => {
       unsub();
+      unsubBackends();
+      unsubSettings();
     },
   });
 }

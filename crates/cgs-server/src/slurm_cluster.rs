@@ -215,6 +215,9 @@ pub trait SlurmBackend: Send + Sync {
     fn probe_binaries(&self) -> SlurmBinariesStatus;
     fn query_squeue(&self) -> BoxFuture<'_, Result<String, String>>;
     fn query_sinfo(&self) -> BoxFuture<'_, Result<String, String>>;
+    fn query_sacct(&self, _job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move { Err("sacct query not supported by backend".to_string()) })
+    }
     fn submit_sbatch(&self, script_path: &Path) -> BoxFuture<'_, Result<String, String>>;
 }
 
@@ -305,6 +308,29 @@ impl SlurmBackend for SystemSlurmBackend {
             run_argv_command(
                 bin,
                 &["-h", "-o", "%P|%a|%l|%D|%t|%c|%m|%G"],
+                SLURM_QUERY_TIMEOUT,
+            )
+            .await
+        })
+    }
+
+    fn query_sacct(&self, job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let job_id = job_id.to_string();
+        Box::pin(async move {
+            let Some(bin) = find_executable_in_path("sacct") else {
+                return Err("sacct binary not found".to_string());
+            };
+            run_argv_command(
+                bin,
+                &[
+                    "-j",
+                    &job_id,
+                    "-X",
+                    "-n",
+                    "-P",
+                    "-o",
+                    "JobIDRaw,State,ExitCode",
+                ],
                 SLURM_QUERY_TIMEOUT,
             )
             .await
@@ -1150,18 +1176,48 @@ pub async fn cluster_status_handler(State(state): State<AppState>) -> Response {
     (StatusCode::OK, Json(resp)).into_response()
 }
 
-/// `POST /api/cluster/sbatch/preview`
-pub async fn sbatch_preview_handler(
-    State(state): State<AppState>,
-    Json(req): Json<SbatchPreviewRequest>,
-) -> Response {
-    let spec = match validate_sbatch_spec(&req, &state.slurm_cluster.jobs_dir) {
-        Ok(s) => s,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-    };
+/// Result of attempting to dispatch a validated `sbatch` spec via `SlurmClusterState`.
+#[derive(Debug, Clone)]
+pub enum SlurmDispatchOutcome {
+    Submitted(SbatchSubmitResponse),
+    SlurmUnavailable {
+        preview: SbatchPreviewResponse,
+        script_path: Option<String>,
+        reason: String,
+    },
+    Failed {
+        status: StatusCode,
+        message: String,
+    },
+}
 
+/// Live queue and log-tail snapshot for a single Slurm job ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlurmJobLiveStatus {
+    pub job_id: String,
+    pub slurm_available: bool,
+    pub binaries: SlurmBinariesStatus,
+    pub queue_state: String,
+    #[serde(default)]
+    pub exit_code: Option<String>,
+    pub queue_job: Option<SlurmJobInfo>,
+    pub script_path: Option<String>,
+    pub log_available: bool,
+    pub stdout_path: Option<String>,
+    pub stderr_path: Option<String>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub warnings: Vec<String>,
+}
+
+/// Validate an `SbatchPreviewRequest` and render its reproducible `sbatch` script.
+pub fn preview_sbatch_for_spec(
+    req: &SbatchPreviewRequest,
+    default_jobs_dir: &Path,
+) -> Result<SbatchPreviewResponse, String> {
+    let spec = validate_sbatch_spec(req, default_jobs_dir)?;
     let (script, estimated_command, warnings) = render_sbatch_script(&spec);
-    let resp = SbatchPreviewResponse {
+    Ok(SbatchPreviewResponse {
         toolkit: spec.toolkit,
         job_name: spec.job_name.clone(),
         partition: spec.partition,
@@ -1175,8 +1231,356 @@ pub async fn sbatch_preview_handler(
         script,
         estimated_command,
         warnings,
+    })
+}
+
+/// Dispatch a validated `SbatchPreviewRequest` through `SlurmClusterState`.
+///
+/// When `sbatch` is unavailable on the host, gracefully writes a ready-to-run script
+/// artifact into the confined workspace directory (if writable) and returns
+/// `SlurmDispatchOutcome::SlurmUnavailable` instead of panicking or erroring.
+pub async fn dispatch_sbatch_spec(
+    cluster: &SlurmClusterState,
+    req: &SbatchPreviewRequest,
+) -> SlurmDispatchOutcome {
+    dispatch_sbatch_spec_with_options(cluster, req, true).await
+}
+
+async fn dispatch_sbatch_spec_with_options(
+    cluster: &SlurmClusterState,
+    req: &SbatchPreviewRequest,
+    write_offline_script: bool,
+) -> SlurmDispatchOutcome {
+    let mut spec = match validate_sbatch_spec(req, &cluster.jobs_dir) {
+        Ok(s) => s,
+        Err(msg) => {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::BAD_REQUEST,
+                message: msg,
+            };
+        }
     };
-    (StatusCode::OK, Json(resp)).into_response()
+
+    let binaries = cluster.backend.probe_binaries();
+    if !binaries.sbatch {
+        let (script, estimated_command, warnings) = render_sbatch_script(&spec);
+        let script_filename = format!("{}.sbatch", spec.job_name);
+        let mut written_path: Option<String> = None;
+
+        if write_offline_script
+            && std::fs::create_dir_all(&cluster.jobs_dir).is_ok()
+            && std::fs::create_dir_all(&spec.output_dir).is_ok()
+        {
+            let mut allowed = security::allowed_data_roots(Some(&cluster.jobs_dir), true);
+            if let Ok(canon_jobs) = std::fs::canonicalize(&cluster.jobs_dir) {
+                if !allowed.contains(&canon_jobs) {
+                    allowed.push(canon_jobs);
+                }
+            }
+            if let Ok(canon_out) = std::fs::canonicalize(&spec.output_dir) {
+                if security::is_within_allowed_roots(&canon_out, &allowed) {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let pid = std::process::id();
+                    if let Ok(p) = write_unique_sbatch_script(
+                        &canon_out,
+                        &spec.job_name,
+                        now_ms,
+                        pid,
+                        script.as_bytes(),
+                    ) {
+                        written_path = Some(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+
+        let preview = SbatchPreviewResponse {
+            toolkit: spec.toolkit,
+            job_name: spec.job_name,
+            partition: spec.partition,
+            nodes: spec.nodes,
+            cpus_per_task: spec.cpus_per_task,
+            mem_gb: spec.mem_gb,
+            gpus: spec.gpus,
+            walltime: spec.walltime,
+            output_dir: spec.output_dir.to_string_lossy().to_string(),
+            script_filename,
+            script,
+            estimated_command,
+            warnings,
+        };
+        return SlurmDispatchOutcome::SlurmUnavailable {
+            preview,
+            script_path: written_path,
+            reason: "Slurm sbatch is not available on this host; ready-to-run sbatch script artifact saved for HPC login node submission.".to_string(),
+        };
+    }
+
+    if let Err(e) = std::fs::create_dir_all(&cluster.jobs_dir) {
+        return SlurmDispatchOutcome::Failed {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("Failed to prepare workspace jobs directory: {e}"),
+        };
+    }
+    if let Err(e) = std::fs::create_dir_all(&spec.output_dir) {
+        return SlurmDispatchOutcome::Failed {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("Failed to prepare job output directory: {e}"),
+        };
+    }
+
+    // Re-verify canonicalized output_dir stays inside allowed workspace roots (prevents symlink escapes).
+    let mut allowed = security::allowed_data_roots(Some(&cluster.jobs_dir), true);
+    if let Ok(canon_jobs) = std::fs::canonicalize(&cluster.jobs_dir) {
+        if !allowed.contains(&canon_jobs) {
+            allowed.push(canon_jobs);
+        }
+    }
+    let canon_out_dir = match std::fs::canonicalize(&spec.output_dir) {
+        Ok(p) if security::is_within_allowed_roots(&p, &allowed) => p,
+        Ok(_) => {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::BAD_REQUEST,
+                message: "Invalid output_dir: resolved path is outside allowed workspace roots"
+                    .to_string(),
+            };
+        }
+        Err(e) => {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("Failed to canonicalize job output directory: {e}"),
+            };
+        }
+    };
+
+    spec.output_dir = canon_out_dir;
+
+    let (script, _cmd, _warnings) = render_sbatch_script(&spec);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let pid = std::process::id();
+    let script_path = match write_unique_sbatch_script(
+        &spec.output_dir,
+        &spec.job_name,
+        now_ms,
+        pid,
+        script.as_bytes(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("Failed to write sbatch script: {e}"),
+            };
+        }
+    };
+
+    let raw_out = match cluster.backend.submit_sbatch(&script_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!("Slurm sbatch submission failed: {e}"),
+            };
+        }
+    };
+
+    let job_id = match parse_sbatch_job_id(&raw_out) {
+        Ok(id) => id,
+        Err(e) => {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::BAD_GATEWAY,
+                message: e,
+            };
+        }
+    };
+
+    let log_path = spec
+        .output_dir
+        .join(format!("halosight-{}-{job_id}.out", spec.job_name));
+    let err_path = spec
+        .output_dir
+        .join(format!("halosight-{}-{job_id}.err", spec.job_name));
+
+    let record = SubmittedJobRecord {
+        job_id: job_id.clone(),
+        job_name: spec.job_name.clone(),
+        toolkit: spec.toolkit.clone(),
+        script_path: script_path.clone(),
+        log_path: log_path.clone(),
+        err_path: err_path.clone(),
+        submitted_at_ms: now_ms,
+    };
+
+    if let Ok(mut guard) = cluster.submitted_jobs.write() {
+        guard.insert(job_id.clone(), record.clone());
+    }
+    if let Ok(meta_json) = serde_json::to_vec_pretty(&record) {
+        let meta_path = cluster.jobs_dir.join(format!("{job_id}.meta.json"));
+        let _ = std::fs::write(meta_path, meta_json);
+    }
+
+    SlurmDispatchOutcome::Submitted(SbatchSubmitResponse {
+        job_id,
+        job_name: spec.job_name,
+        toolkit: spec.toolkit,
+        script_path: script_path.to_string_lossy().to_string(),
+        log_path: log_path.to_string_lossy().to_string(),
+        err_path: err_path.to_string_lossy().to_string(),
+        script,
+    })
+}
+
+/// Parse `sacct -j <id> -X -n -P -o JobIDRaw,State,ExitCode` output for a specific `job_id`.
+///
+/// Returns `(normalized_state, exit_code)` where `completed` is only returned when
+/// Slurm reports `COMPLETED` and `ExitCode` is `0:0` (or absent).
+pub fn parse_sacct_job_state(output: &str, job_id: &str) -> Option<(String, Option<String>)> {
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split('|');
+        let id = cols.next()?.trim();
+        if id != job_id {
+            continue;
+        }
+        let raw_state = cols.next()?.trim();
+        if raw_state.is_empty() {
+            continue;
+        }
+        let primary_state = raw_state
+            .split_whitespace()
+            .next()
+            .unwrap_or(raw_state)
+            .trim_end_matches('+')
+            .to_ascii_lowercase();
+        let exit_code = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let normalized_state = if primary_state == "completed" {
+            match exit_code.as_deref() {
+                Some(code) if code != "0:0" => "failed".to_string(),
+                _ => "completed".to_string(),
+            }
+        } else {
+            primary_state
+        };
+        return Some((normalized_state, exit_code));
+    }
+    None
+}
+
+/// Query live Slurm queue state and bounded log tail for a specific `job_id`.
+pub async fn query_slurm_job_live_status(
+    cluster: &SlurmClusterState,
+    job_id: &str,
+) -> SlurmJobLiveStatus {
+    let binaries = cluster.backend.probe_binaries();
+    let slurm_available = binaries.any_available();
+    let mut warnings = Vec::new();
+    let mut queue_job: Option<SlurmJobInfo> = None;
+    let mut squeue_succeeded = false;
+
+    let known = cluster
+        .submitted_jobs
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let script_path = known
+        .get(job_id)
+        .map(|r| r.script_path.to_string_lossy().to_string());
+
+    if binaries.squeue {
+        match cluster.backend.query_squeue().await {
+            Ok(out) => {
+                squeue_succeeded = true;
+                let jobs = parse_squeue_pipe_output(&out, &known, &cluster.jobs_dir);
+                queue_job = jobs.into_iter().find(|j| j.job_id == job_id);
+            }
+            Err(e) => warnings.push(format!("squeue query failed: {e}")),
+        }
+    }
+
+    let (stdout_path, stderr_path) =
+        find_job_log_files(job_id, &known, &cluster.jobs_dir).unwrap_or((None, None));
+    let log_available = stdout_path.is_some() || stderr_path.is_some();
+
+    let stdout_tail = stdout_path
+        .as_deref()
+        .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
+        .map(|(text, _)| text)
+        .unwrap_or_default();
+    let stderr_tail = stderr_path
+        .as_deref()
+        .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
+        .map(|(text, _)| text)
+        .unwrap_or_default();
+
+    let mut exit_code: Option<String> = None;
+    let queue_state = if let Some(ref j) = queue_job {
+        j.state.to_ascii_lowercase()
+    } else if !slurm_available {
+        "slurm_unavailable".to_string()
+    } else {
+        let mut sacct_state: Option<String> = None;
+        if binaries.sacct {
+            match cluster.backend.query_sacct(job_id).await {
+                Ok(out) => {
+                    if let Some((st, code)) = parse_sacct_job_state(&out, job_id) {
+                        sacct_state = Some(st);
+                        exit_code = code;
+                    }
+                }
+                Err(e) => warnings.push(format!("sacct query failed: {e}")),
+            }
+        }
+        if let Some(st) = sacct_state {
+            st
+        } else if squeue_succeeded {
+            // Do not infer success from log file presence alone: Slurm creates stdout/stderr
+            // files on job start regardless of whether the job failed, timed out, or was cancelled.
+            "exited_unknown".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    };
+
+    SlurmJobLiveStatus {
+        job_id: job_id.to_string(),
+        slurm_available,
+        binaries,
+        queue_state,
+        exit_code,
+        queue_job,
+        script_path,
+        log_available,
+        stdout_path: stdout_path.map(|p| p.to_string_lossy().to_string()),
+        stderr_path: stderr_path.map(|p| p.to_string_lossy().to_string()),
+        stdout_tail,
+        stderr_tail,
+        warnings,
+    }
+}
+
+/// `POST /api/cluster/sbatch/preview`
+pub async fn sbatch_preview_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SbatchPreviewRequest>,
+) -> Response {
+    match preview_sbatch_for_spec(&req, &state.slurm_cluster.jobs_dir) {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(msg) => json_error(StatusCode::BAD_REQUEST, msg),
+    }
 }
 
 fn write_unique_sbatch_script(
@@ -1221,133 +1625,14 @@ pub async fn sbatch_submit_handler(
         );
     }
 
-    let mut spec = match validate_sbatch_spec(&req.spec, &state.slurm_cluster.jobs_dir) {
-        Ok(s) => s,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
-    };
-
-    let binaries = state.slurm_cluster.backend.probe_binaries();
-    if !binaries.sbatch {
-        return json_error(
+    match dispatch_sbatch_spec_with_options(&state.slurm_cluster, &req.spec, false).await {
+        SlurmDispatchOutcome::Submitted(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        SlurmDispatchOutcome::SlurmUnavailable { .. } => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Slurm sbatch is not available on this host; download or copy the preview script to run on an HPC login node",
-        );
+        ),
+        SlurmDispatchOutcome::Failed { status, message } => json_error(status, message),
     }
-
-    if let Err(e) = std::fs::create_dir_all(&state.slurm_cluster.jobs_dir) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to prepare workspace jobs directory: {e}"),
-        );
-    }
-    if let Err(e) = std::fs::create_dir_all(&spec.output_dir) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to prepare job output directory: {e}"),
-        );
-    }
-
-    // Re-verify canonicalized output_dir stays inside allowed workspace roots (prevents symlink escapes).
-    let mut allowed = security::allowed_data_roots(Some(&state.slurm_cluster.jobs_dir), true);
-    if let Ok(canon_jobs) = std::fs::canonicalize(&state.slurm_cluster.jobs_dir) {
-        if !allowed.contains(&canon_jobs) {
-            allowed.push(canon_jobs);
-        }
-    }
-    let canon_out_dir = match std::fs::canonicalize(&spec.output_dir) {
-        Ok(p) if security::is_within_allowed_roots(&p, &allowed) => p,
-        Ok(_) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                "Invalid output_dir: resolved path is outside allowed workspace roots",
-            );
-        }
-        Err(e) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to canonicalize job output directory: {e}"),
-            );
-        }
-    };
-
-    spec.output_dir = canon_out_dir;
-
-    let (script, _cmd, _warnings) = render_sbatch_script(&spec);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let pid = std::process::id();
-    let script_path = match write_unique_sbatch_script(
-        &spec.output_dir,
-        &spec.job_name,
-        now_ms,
-        pid,
-        script.as_bytes(),
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to write sbatch script: {e}"),
-            );
-        }
-    };
-
-    let raw_out = match state.slurm_cluster.backend.submit_sbatch(&script_path).await {
-        Ok(s) => s,
-        Err(e) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                format!("Slurm sbatch submission failed: {e}"),
-            );
-        }
-    };
-
-    let job_id = match parse_sbatch_job_id(&raw_out) {
-        Ok(id) => id,
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
-    };
-
-    let log_path = spec
-        .output_dir
-        .join(format!("halosight-{}-{job_id}.out", spec.job_name));
-    let err_path = spec
-        .output_dir
-        .join(format!("halosight-{}-{job_id}.err", spec.job_name));
-
-    let record = SubmittedJobRecord {
-        job_id: job_id.clone(),
-        job_name: spec.job_name.clone(),
-        toolkit: spec.toolkit.clone(),
-        script_path: script_path.clone(),
-        log_path: log_path.clone(),
-        err_path: err_path.clone(),
-        submitted_at_ms: now_ms,
-    };
-
-    if let Ok(mut guard) = state.slurm_cluster.submitted_jobs.write() {
-        guard.insert(job_id.clone(), record.clone());
-    }
-    if let Ok(meta_json) = serde_json::to_vec_pretty(&record) {
-        let meta_path = state
-            .slurm_cluster
-            .jobs_dir
-            .join(format!("{job_id}.meta.json"));
-        let _ = std::fs::write(meta_path, meta_json);
-    }
-
-    let resp = SbatchSubmitResponse {
-        job_id,
-        job_name: spec.job_name,
-        toolkit: spec.toolkit,
-        script_path: script_path.to_string_lossy().to_string(),
-        log_path: log_path.to_string_lossy().to_string(),
-        err_path: err_path.to_string_lossy().to_string(),
-        script,
-    };
-
-    (StatusCode::OK, Json(resp)).into_response()
 }
 
 /// `GET /api/cluster/jobs/{id}/logs`
