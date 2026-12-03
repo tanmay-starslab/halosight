@@ -15,7 +15,7 @@ use cgs_server::{
     default_cache_dir, invoke_local_api_json, serve, toolkit_status_subpath, AppState,
     CANONICAL_TOOLKIT_SLUGS,
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use std::f64::consts::TAU;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -612,6 +612,20 @@ enum Commands {
     Camels(Box<CamelsArgs>),
     /// Voxelize a 3D gas snapshot into an N^3 uniform grid offline.
     Voxelize(Box<VoxelizeArgs>),
+    /// Generate shell completion scripts for bash, zsh, or fish.
+    Completions {
+        /// Target shell (`bash`, `zsh`, or `fish`).
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+}
+
+/// Supported target shells for `cgs completions <shell>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(clap::Args)]
@@ -1409,7 +1423,7 @@ fn run_radial_stats_on_snapshot(
 impl Cli {
     fn wants_json(&self) -> bool {
         match &self.command {
-            Commands::Serve { .. } => false,
+            Commands::Serve { .. } | Commands::Completions { .. } => false,
             Commands::Bench { json, .. }
             | Commands::Raycast { json, .. }
             | Commands::RadialStats { json, .. }
@@ -4114,9 +4128,375 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 );
             }
         }
+        Commands::Completions { shell } => {
+            let script = generate_shell_completions(shell);
+            print_with_single_trailing_newline(&script);
+        }
     }
 
     Ok(())
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn escape_zsh_desc(text: &str) -> String {
+    collapse_whitespace(text)
+        .replace('\\', "\\\\")
+        .replace('\'', "'\\''")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(':', "\\:")
+}
+
+fn escape_fish_single_quoted(text: &str) -> String {
+    collapse_whitespace(text)
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+}
+
+fn collect_visible_subcommands(cmd: &clap::Command) -> Vec<&clap::Command> {
+    cmd.get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+        .collect()
+}
+
+fn collect_arg_flags(cmd: &clap::Command) -> Vec<String> {
+    let mut flags = Vec::new();
+    for arg in cmd.get_arguments() {
+        if arg.is_hide_set() || arg.is_positional() {
+            continue;
+        }
+        if let Some(short) = arg.get_short() {
+            flags.push(format!("-{short}"));
+        }
+        if let Some(long) = arg.get_long() {
+            flags.push(format!("--{long}"));
+        }
+    }
+    flags
+}
+
+fn collect_positional_possible_values(cmd: &clap::Command) -> Vec<String> {
+    let mut vals = Vec::new();
+    for arg in cmd.get_arguments() {
+        if arg.is_hide_set() || !arg.is_positional() {
+            continue;
+        }
+        for pv in arg.get_possible_values() {
+            if !pv.is_hide_set() {
+                vals.push(pv.get_name().to_string());
+            }
+        }
+    }
+    vals
+}
+
+fn generate_bash_completions(cmd: &clap::Command) -> String {
+    let subcommands = collect_visible_subcommands(cmd);
+    let sub_names: Vec<&str> = subcommands.iter().map(|s| s.get_name()).collect();
+    let global_opts = collect_arg_flags(cmd).join(" ");
+
+    let mut out = String::new();
+    out.push_str("# Bash completion for cgs (HaloSight CLI)\n");
+    out.push_str("# Generated dynamically by `cgs completions bash`\n");
+    out.push_str("# Install: eval \"$(cgs completions bash)\"\n\n");
+    out.push_str("_cgs_completions() {\n");
+    out.push_str("    local i cur prev opts cmd subcommands\n");
+    out.push_str("    COMPREPLY=()\n");
+    out.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
+    out.push_str("    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n");
+    out.push_str("    cmd=\"\"\n");
+    out.push_str(&format!("    opts=\"{global_opts}\"\n"));
+    out.push_str(&format!("    subcommands=\"{}\"\n\n", sub_names.join(" ")));
+    out.push_str("    for ((i=1; i < COMP_CWORD; i++)); do\n");
+    out.push_str("        case \"${COMP_WORDS[i]}\" in\n");
+    out.push_str("            -*)\n");
+    out.push_str("                ;;\n");
+    out.push_str("            *)\n");
+    out.push_str("                cmd=\"${COMP_WORDS[i]}\"\n");
+    out.push_str("                break\n");
+    out.push_str("                ;;\n");
+    out.push_str("        esac\n");
+    out.push_str("    done\n\n");
+    out.push_str("    if [[ -z \"${cmd}\" ]]; then\n");
+    out.push_str("        if [[ \"${cur}\" == -* ]]; then\n");
+    out.push_str("            COMPREPLY=( $(compgen -W \"${opts}\" -- \"${cur}\") )\n");
+    out.push_str("        else\n");
+    out.push_str("            COMPREPLY=( $(compgen -W \"${subcommands}\" -- \"${cur}\") )\n");
+    out.push_str("        fi\n");
+    out.push_str("        return 0\n");
+    out.push_str("    fi\n\n");
+    out.push_str("    case \"${cmd}\" in\n");
+
+    for sub in &subcommands {
+        let name = sub.get_name();
+        let flags = collect_arg_flags(sub);
+        let pos_vals = collect_positional_possible_values(sub);
+        out.push_str(&format!("        {name})\n"));
+        if !pos_vals.is_empty() {
+            out.push_str(&format!(
+                "            local cmd_opts=\"{}\"\n",
+                flags.join(" ")
+            ));
+            out.push_str(&format!(
+                "            local pos_vals=\"{}\"\n",
+                pos_vals.join(" ")
+            ));
+            out.push_str("            if [[ \"${cur}\" == -* ]]; then\n");
+            out.push_str(
+                "                COMPREPLY=( $(compgen -W \"${cmd_opts}\" -- \"${cur}\") )\n",
+            );
+            out.push_str("            else\n");
+            out.push_str(
+                "                COMPREPLY=( $(compgen -W \"${pos_vals}\" -- \"${cur}\") )\n",
+            );
+            out.push_str("            fi\n");
+        } else {
+            out.push_str(&format!(
+                "            local cmd_opts=\"{}\"\n",
+                flags.join(" ")
+            ));
+            out.push_str(
+                "            COMPREPLY=( $(compgen -W \"${cmd_opts}\" -- \"${cur}\") )\n",
+            );
+        }
+        out.push_str("            return 0\n");
+        out.push_str("            ;;\n");
+    }
+
+    out.push_str("    esac\n");
+    out.push_str("}\n\n");
+    out.push_str("complete -F _cgs_completions -o bashdefault -o default cgs\n");
+    out
+}
+
+fn format_zsh_arg_spec(arg: &clap::Arg) -> Option<String> {
+    if arg.is_hide_set() || arg.is_positional() {
+        return None;
+    }
+    let short = arg.get_short();
+    let long = arg.get_long();
+    let desc = arg
+        .get_help()
+        .map(|h| escape_zsh_desc(&h.to_string()))
+        .unwrap_or_default();
+    let takes_value = arg.get_action().takes_values();
+    let value_suffix = if takes_value {
+        let pvs: Vec<String> = arg
+            .get_possible_values()
+            .into_iter()
+            .filter(|pv| !pv.is_hide_set())
+            .map(|pv| pv.get_name().to_string())
+            .collect();
+        if pvs.is_empty() {
+            ":value:".to_string()
+        } else {
+            format!(":value:({})", pvs.join(" "))
+        }
+    } else {
+        String::new()
+    };
+
+    match (short, long) {
+        (Some(s), Some(l)) => Some(format!(
+            "'(-{s} --{l})'{{-{s},--{l}}}'[{desc}]{value_suffix}'"
+        )),
+        (None, Some(l)) => Some(format!("'--{l}[{desc}]{value_suffix}'")),
+        (Some(s), None) => Some(format!("'-{s}[{desc}]{value_suffix}'")),
+        (None, None) => None,
+    }
+}
+
+fn generate_zsh_completions(cmd: &clap::Command) -> String {
+    let subcommands = collect_visible_subcommands(cmd);
+
+    let mut out = String::new();
+    out.push_str("#compdef cgs\n");
+    out.push_str("# Zsh completion for cgs (HaloSight CLI)\n");
+    out.push_str("# Generated dynamically by `cgs completions zsh`\n");
+    out.push_str("# Install: eval \"$(cgs completions zsh)\"\n\n");
+    out.push_str("_cgs() {\n");
+    out.push_str("    local -a commands\n");
+    out.push_str("    commands=(\n");
+    for sub in &subcommands {
+        let name = sub.get_name();
+        let about = sub
+            .get_about()
+            .map(|a| escape_zsh_desc(&a.to_string()))
+            .unwrap_or_default();
+        out.push_str(&format!("        '{name}:{about}'\n"));
+    }
+    out.push_str("    )\n\n");
+    out.push_str("    _arguments -C \\\n");
+    for arg in cmd.get_arguments() {
+        if let Some(spec) = format_zsh_arg_spec(arg) {
+            out.push_str(&format!("        {spec} \\\n"));
+        }
+    }
+    out.push_str("        '1:command:->cmd' \\\n");
+    out.push_str("        '*::arg:->args'\n\n");
+    out.push_str("    case \"$state\" in\n");
+    out.push_str("        cmd)\n");
+    out.push_str("            _describe -t commands 'cgs command' commands\n");
+    out.push_str("            ;;\n");
+    out.push_str("        args)\n");
+    out.push_str("            case \"${words[1]}\" in\n");
+
+    for sub in &subcommands {
+        let name = sub.get_name();
+        out.push_str(&format!("                {name})\n"));
+        let mut specs: Vec<String> = Vec::new();
+        let mut pos_idx = 1usize;
+        for arg in sub.get_arguments() {
+            if arg.is_hide_set() {
+                continue;
+            }
+            if arg.is_positional() {
+                let pvs: Vec<String> = arg
+                    .get_possible_values()
+                    .into_iter()
+                    .filter(|pv| !pv.is_hide_set())
+                    .map(|pv| pv.get_name().to_string())
+                    .collect();
+                let label = arg.get_id().as_str();
+                if pvs.is_empty() {
+                    specs.push(format!("'{pos_idx}:{label}:'"));
+                } else {
+                    specs.push(format!("'{pos_idx}:{label}:({})'", pvs.join(" ")));
+                }
+                pos_idx += 1;
+            } else if let Some(spec) = format_zsh_arg_spec(arg) {
+                specs.push(spec);
+            }
+        }
+        if specs.is_empty() {
+            out.push_str("                    _arguments\n");
+        } else {
+            out.push_str("                    _arguments \\\n");
+            for (idx, spec) in specs.iter().enumerate() {
+                if idx + 1 == specs.len() {
+                    out.push_str(&format!("                        {spec}\n"));
+                } else {
+                    out.push_str(&format!("                        {spec} \\\n"));
+                }
+            }
+        }
+        out.push_str("                    ;;\n");
+    }
+
+    out.push_str("            esac\n");
+    out.push_str("            ;;\n");
+    out.push_str("    esac\n");
+    out.push_str("}\n\n");
+    out.push_str("if [ \"$funcstack[1]\" = \"_cgs\" ]; then\n");
+    out.push_str("    _cgs \"$@\"\n");
+    out.push_str("else\n");
+    out.push_str("    compdef _cgs cgs\n");
+    out.push_str("fi\n");
+    out
+}
+
+fn generate_fish_completions(cmd: &clap::Command) -> String {
+    let subcommands = collect_visible_subcommands(cmd);
+
+    let mut out = String::new();
+    out.push_str("# Fish completion for cgs (HaloSight CLI)\n");
+    out.push_str("# Generated dynamically by `cgs completions fish`\n");
+    out.push_str("# Install: cgs completions fish | source\n\n");
+
+    out.push_str("# Global options\n");
+    for arg in cmd.get_arguments() {
+        if arg.is_hide_set() || arg.is_positional() {
+            continue;
+        }
+        let mut line = String::from("complete -c cgs -n \"__fish_use_subcommand\"");
+        if let Some(s) = arg.get_short() {
+            line.push_str(&format!(" -s {s}"));
+        }
+        if let Some(l) = arg.get_long() {
+            line.push_str(&format!(" -l {l}"));
+        }
+        if let Some(help) = arg.get_help() {
+            line.push_str(&format!(
+                " -d '{}'",
+                escape_fish_single_quoted(&help.to_string())
+            ));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    out.push_str("\n# Subcommands\n");
+    for sub in &subcommands {
+        let name = sub.get_name();
+        let about = sub
+            .get_about()
+            .map(|a| escape_fish_single_quoted(&a.to_string()))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "complete -c cgs -n \"__fish_use_subcommand\" -f -a \"{name}\" -d '{about}'\n"
+        ));
+    }
+
+    for sub in &subcommands {
+        let name = sub.get_name();
+        out.push_str(&format!("\n# Subcommand: {name}\n"));
+        let pos_vals = collect_positional_possible_values(sub);
+        if !pos_vals.is_empty() {
+            out.push_str(&format!(
+                "complete -c cgs -n \"__fish_seen_subcommand_from {name}\" -f -a \"{}\"\n",
+                pos_vals.join(" ")
+            ));
+        }
+        for arg in sub.get_arguments() {
+            if arg.is_hide_set() || arg.is_positional() {
+                continue;
+            }
+            let mut line = format!(
+                "complete -c cgs -n \"__fish_seen_subcommand_from {name}\""
+            );
+            if let Some(s) = arg.get_short() {
+                line.push_str(&format!(" -s {s}"));
+            }
+            if let Some(l) = arg.get_long() {
+                line.push_str(&format!(" -l {l}"));
+            }
+            if arg.get_action().takes_values() {
+                line.push_str(" -r");
+                let pvs: Vec<String> = arg
+                    .get_possible_values()
+                    .into_iter()
+                    .filter(|pv| !pv.is_hide_set())
+                    .map(|pv| pv.get_name().to_string())
+                    .collect();
+                if !pvs.is_empty() {
+                    line.push_str(&format!(" -f -a \"{}\"", pvs.join(" ")));
+                }
+            }
+            if let Some(help) = arg.get_help() {
+                line.push_str(&format!(
+                    " -d '{}'",
+                    escape_fish_single_quoted(&help.to_string())
+                ));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+fn generate_shell_completions(shell: CompletionShell) -> String {
+    let mut cmd = Cli::command();
+    cmd.build();
+    match shell {
+        CompletionShell::Bash => generate_bash_completions(&cmd),
+        CompletionShell::Zsh => generate_zsh_completions(&cmd),
+        CompletionShell::Fish => generate_fish_completions(&cmd),
+    }
 }
 
 #[cfg(test)]
@@ -5147,6 +5527,73 @@ mod tests {
                     prop_name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_completions_cli_parsing_and_dynamic_scripts() {
+        for (shell_arg, expected_shell) in [
+            ("bash", CompletionShell::Bash),
+            ("zsh", CompletionShell::Zsh),
+            ("fish", CompletionShell::Fish),
+        ] {
+            let parsed = Cli::try_parse_from(["cgs", "completions", shell_arg])
+                .expect("completions subcommand should parse");
+            assert!(!parsed.wants_json());
+            match parsed.command {
+                Commands::Completions { shell } => assert_eq!(shell, expected_shell),
+                _ => panic!("expected Commands::Completions"),
+            }
+        }
+        assert!(Cli::try_parse_from(["cgs", "completions", "powershell"]).is_err());
+
+        let mut cmd = Cli::command();
+        cmd.build();
+        let all_subcommands: Vec<String> = collect_visible_subcommands(&cmd)
+            .into_iter()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        assert!(
+            all_subcommands.len() >= 25,
+            "expected at least 25 subcommands, got {}",
+            all_subcommands.len()
+        );
+
+        let bash = generate_shell_completions(CompletionShell::Bash);
+        assert!(bash.contains("complete -F _cgs_completions"));
+        assert!(bash.contains("--snapshot"));
+        assert!(bash.contains("--preset"));
+        assert!(bash.contains("--json"));
+        assert!(bash.contains("bash zsh fish"));
+
+        let zsh = generate_shell_completions(CompletionShell::Zsh);
+        assert!(zsh.starts_with("#compdef cgs\n"));
+        assert!(zsh.contains("_describe -t commands 'cgs command' commands"));
+        assert!(zsh.contains("--snapshot"));
+        assert!(zsh.contains("--preset"));
+        assert!(zsh.contains("(bash zsh fish)"));
+
+        let fish = generate_shell_completions(CompletionShell::Fish);
+        assert!(fish.contains("complete -c cgs -n \"__fish_use_subcommand\""));
+        assert!(fish.contains("__fish_seen_subcommand_from completions"));
+        assert!(fish.contains("bash zsh fish"));
+        assert!(fish.contains("-l snapshot"));
+        assert!(fish.contains("-l preset"));
+        assert!(fish.contains("-l json"));
+
+        for sub in &all_subcommands {
+            assert!(
+                bash.contains(&format!("{sub})")),
+                "bash completion missing case arm for '{sub}'"
+            );
+            assert!(
+                zsh.contains(&format!("'{sub}:")),
+                "zsh completion missing command entry for '{sub}'"
+            );
+            assert!(
+                fish.contains(&format!("-a \"{sub}\"")),
+                "fish completion missing subcommand entry for '{sub}'"
+            );
         }
     }
 }

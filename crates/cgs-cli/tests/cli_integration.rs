@@ -234,3 +234,95 @@ fn test_cli_serve_starts_with_portals_dir_and_responds_health() {
 
     assert!(healthy, "cgs serve did not respond 200 on /api/health");
 }
+
+#[test]
+fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands() {
+    let expected_core = [
+        "serve",
+        "bench",
+        "raycast",
+        "radial-stats",
+        "toolkit",
+        "maps",
+        "camels",
+        "voxelize",
+        "completions",
+    ];
+    let expected_toolkits = [
+        "agama",
+        "dsps",
+        "galapy",
+        "galax",
+        "grizli",
+        "halox",
+        "linetools",
+        "msaexp",
+        "pianistpy",
+        "powderday",
+        "pyigm",
+        "rascas",
+        "rbcodes",
+        "smart",
+        "thor",
+        "voigtfit",
+    ];
+
+    for (shell, marker) in [
+        ("bash", "complete -F _cgs_completions"),
+        ("zsh", "#compdef cgs"),
+        ("fish", "complete -c cgs"),
+    ] {
+        let out = Command::new(cgs_bin())
+            .args(["completions", shell])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run cgs completions {shell}: {e}"));
+        assert!(
+            out.status.success(),
+            "cgs completions {shell} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(marker),
+            "cgs completions {shell} missing marker '{marker}'"
+        );
+        for cmd_name in expected_core.iter().chain(expected_toolkits.iter()) {
+            assert!(
+                stdout.contains(cmd_name),
+                "cgs completions {shell} missing subcommand '{cmd_name}'"
+            );
+        }
+
+        // Validate generated bash script syntax directly with `bash -n` when bash is available
+        if shell == "bash" {
+            let mut child = Command::new("bash")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bash -n");
+            child
+                .stdin
+                .as_mut()
+                .expect("bash stdin")
+                .write_all(&out.stdout)
+                .expect("write bash completion script to stdin");
+            let check = child.wait_with_output().expect("wait for bash -n");
+            assert!(
+                check.status.success(),
+                "generated bash completion script has syntax errors: {}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+    }
+
+    let invalid = Command::new(cgs_bin())
+        .args(["completions", "invalid-shell"])
+        .output()
+        .expect("run cgs completions invalid-shell");
+    assert!(
+        !invalid.status.success(),
+        "invalid shell must exit non-zero"
+    );
+}

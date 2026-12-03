@@ -30,7 +30,7 @@ HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIR
 - **Multi-Ion Absorption Spectroscopy:** 16-ion UV/EUV/X-ray Voigt synthesis using FP64 Weideman quadrature, instrumental LSF convolution (e.g., HST/COS, Keck/HIRES, XRISM), component decomposition, apparent optical depth (AOD), and `Δv_90` kinematics.
 - **2D Field Maps & Phase Analysis:** Projected column density, temperature, metallicity, pressure, entropy, and cooling-time maps with halo-centric `R_vir` framing, plus radial `N(b)` profiles and sightline `T-n_H` phase diagrams.
 - **114 Labs Hub Tools & 46 Dual-Engine Astronomy Toolkits:** Unified access to **114 astrophysics tools** across 5 science categories, including **46 Dual-Engine Toolkits** pairing fast pure-Rust numerical kernels with optional local Python/CLI engines (`GalaPy`, `rbcodes`, `galax`, `halox`, `DSPS / Diffstar`, `Powderday / Firefly`, `grizli`, `msaexp`, `pyigm`, `PIANISTpy`, `Agama`, `linetools`, `RASCAS / COLT`, `SMART`, `VoigtFit`, `THOR`, `CLOUDY`, `Prospector`, `BAGPIPES`, `CIGALE`, `SKIRT`, `pPXF`, `RADEX`, `PyNeb`, `XSPEC`, and more).
-- **Scripting, MCP & Reproducibility:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 30-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 24-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, and FITS/CSV/LaTeX exports.
+- **Scripting, MCP & Reproducibility:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 30-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 25-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, and FITS/CSV/LaTeX exports.
 - **Tactile Elevated Design System & Workspace Modes:** Built on the **Tactile Elevated Design System** with Atomic Obsidian Dark / Alabaster Light themes (`T`) and a **6-Style live-switchable Icon System** (`Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
 
 ### Physics Scope and Assumptions
@@ -125,7 +125,7 @@ make check
 ./target/release/cgs dsps --preset mw_starforming_z0 --json
 ```
 
-See [docs/API.md](docs/API.md) for all 24 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 84-method Python SDK, and 30-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
+See [docs/API.md](docs/API.md) for all 25 `cgs` subcommands, 96 `/api/toolkits/*` Dual-Engine HTTP endpoints, 84-method Python SDK, and 30-tool MCP server, and [Makefile](Makefile) for `make test`, `make qa`, `make bench`, and `make desktop`.
 
 ---
 

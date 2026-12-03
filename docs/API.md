@@ -182,14 +182,14 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ---
 
-## 6. Headless CLI (`cgs`) — 24 Subcommands
+## 6. Headless CLI (`cgs`) — 25 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **8 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+`crates/cgs-cli` (`cgs`) provides **9 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
-### Core &amp; Workflow Commands (8)
+### Core &amp; Workflow Commands (9)
 
 - `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting, radial statistics, and benchmarks
-- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, and `N^3` volume voxelization
+- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs completions` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, `N^3` volume voxelization, and dynamic `bash`/`zsh`/`fish` shell completions
 
 ```bash
 # Start workstation server
@@ -209,6 +209,9 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 # Benchmark KD-tree build, SALSA raycast + 16-ion Voigt, and N^3 TEMET voxelizer
 ./target/release/cgs bench --cells 200000 --resolution 128
+
+# Generate dynamic shell completions for bash, zsh, or fish
+eval "$(./target/release/cgs completions bash)"
 ```
 
 ### Dual-Engine Toolkit Subcommands (16)
