@@ -1052,6 +1052,37 @@ function bootstrap(): void {
   let statusBarRef: StatusBar | null = null;
   let fitsWorkspaceRef: import('./components/FitsWorkspace').FitsWorkspace | null = null;
 
+  const openDocsPortal = (): void => {
+    const theme = store.get().theme === 'light' ? 'light' : 'dark';
+    const docsUrl = `/docs?theme=${theme}`;
+    void ensureFloatingWindowManager()
+      .then(({ floatingWindowManager }) => {
+        const frame = document.createElement('iframe');
+        frame.src = docsUrl;
+        frame.title = 'HaloSight Documentation';
+        frame.className = 'cgs-docs-iframe';
+        frame.style.width = '100%';
+        frame.style.height = '100%';
+        frame.style.border = '0';
+        frame.style.display = 'block';
+        floatingWindowManager.openWindow({
+          id: 'docs-portal',
+          title: 'HaloSight Documentation',
+          badge: '/docs',
+          content: frame,
+          width: 980,
+          height: 680,
+          minWidth: 520,
+          minHeight: 380,
+          flushBody: true,
+          popOutUrl: docsUrl,
+        });
+      })
+      .catch(() => {
+        window.open(docsUrl, '_blank', 'noopener,noreferrer');
+      });
+  };
+
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
     labActions: labsHubActions,
@@ -1061,6 +1092,7 @@ function bootstrap(): void {
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenSettings: () => openSettingsModal(),
+    onOpenDocs: () => openDocsPortal(),
     onSelectWorkspace: (ws) => activateWorkspace(ws),
   });
   const viewport = new Viewport3D();
@@ -5720,6 +5752,7 @@ function bootstrap(): void {
       onOpenTransients: () => openTransients(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
+      onOpenDocs: () => openDocsPortal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
