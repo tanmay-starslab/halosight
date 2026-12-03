@@ -1,3 +1,4 @@
+import '../styles/lenstronomy-toolkit-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { isValidImageDataDimensions } from '../utils/canvasHiDpi';
