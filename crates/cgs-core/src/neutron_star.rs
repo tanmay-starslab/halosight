@@ -515,15 +515,15 @@ pub fn compute_love_k2_and_lambda(compactness: f64, y_r: f64) -> (f64, f64) {
     if !c.is_finite() || !y_r.is_finite() || c <= 1.0e-5 || c >= 0.499 {
         return (0.0, 0.0);
     }
+    let c2 = c * c;
+    let c5 = c2 * c2 * c;
     let k2 = if c < 0.01 {
         // Exact analytical C -> 0 Newtonian limit avoiding catastrophic cancellation
         0.5 * (2.0 - y_r) / (y_r + 3.0)
     } else {
         let one_m_2c = 1.0 - 2.0 * c;
         let one_m_2c_sq = one_m_2c * one_m_2c;
-        let c2 = c * c;
         let c3 = c2 * c;
-        let c5 = c3 * c2;
         let num = (8.0 * c5 / 5.0) * one_m_2c_sq * (2.0 + 2.0 * c * (y_r - 1.0) - y_r);
         let term1 = 2.0 * c * (6.0 - 3.0 * y_r + 3.0 * c * (5.0 * y_r - 8.0));
         let term2 = 4.0 * c3 * (13.0 - 11.0 * y_r + c * (3.0 * y_r - 2.0) + 2.0 * c2 * (1.0 + y_r));
@@ -536,7 +536,7 @@ pub fn compute_love_k2_and_lambda(compactness: f64, y_r: f64) -> (f64, f64) {
         }
     };
     let k2_clamped = k2.clamp(0.0, 0.75);
-    let lambda = (2.0 / 3.0) * k2_clamped / c.powi(5);
+    let lambda = (2.0 / 3.0) * k2_clamped / c5;
     let lambda_clean = if lambda.is_finite() { lambda } else { 0.0 };
     (k2_clamped, lambda_clean)
 }
@@ -547,8 +547,12 @@ pub fn binary_lambda_tilde(m1: f64, m2: f64, lambda1: f64, lambda2: f64) -> f64 
     if m_tot <= 0.0 || !lambda1.is_finite() || !lambda2.is_finite() {
         return 0.0;
     }
-    let num = (m1 + 12.0 * m2) * m1.powi(4) * lambda1 + (m2 + 12.0 * m1) * m2.powi(4) * lambda2;
-    let val = (16.0 / 13.0) * num / m_tot.powi(5);
+    let m1_2 = m1 * m1;
+    let m2_2 = m2 * m2;
+    let mt2 = m_tot * m_tot;
+    let num =
+        (m1 + 12.0 * m2) * (m1_2 * m1_2) * lambda1 + (m2 + 12.0 * m1) * (m2_2 * m2_2) * lambda2;
+    let val = (16.0 / 13.0) * num / (mt2 * mt2 * m_tot);
     if val.is_finite() && val >= 0.0 {
         val
     } else {
@@ -768,7 +772,6 @@ pub fn solve_tov_star_with_profile(
         let n_out = 80_usize;
         let dr_out = radius_km / (n_out as f64);
         let inv_radius_km = 1.0 / radius_km;
-        let inv_rho_nuc = 1.0 / RHO_NUC_CGS;
         let m_hi = if mass_msun.is_finite() {
             mass_msun.max(0.0)
         } else {
@@ -806,7 +809,7 @@ pub fn solve_tov_star_with_profile(
                 r_over_r_star: (r_i * inv_radius_km).clamp(0.0, 1.0),
                 rho_g_cm3: rho_safe,
                 log10_rho: rho_safe.log10(),
-                rho_over_rho_nuc: rho_safe * inv_rho_nuc,
+                rho_over_rho_nuc: rho_safe * INV_RHO_NUC_CGS,
                 p_dyne_cm2: p_safe,
                 log10_p: p_safe.log10(),
                 enclosed_mass_msun: if m_i.is_finite() {
@@ -838,7 +841,6 @@ pub fn compute_mr_sequence(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<
     let mut peak_mass = 0.0_f64;
     let mut peak_idx = 0_usize;
     let mut rho_c = rho_min;
-
     for i in 0..n {
         let rho_eval = if i + 1 == n { rho_max } else { rho_c };
         let sol = solve_tov_star(eos, rho_eval, false);
@@ -996,7 +998,7 @@ pub fn compute_eos_curve(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<Eo
     let log_max = 15.602_f64; // 4e15 g cm^-3
     let d_log = (log_max - log_min) / ((n - 1) as f64);
     let rho_step = (d_log * std::f64::consts::LN_10).exp();
-    let mut rho_cur = 10.0_f64.powf(log_min);
+    let mut rho_cur = 1.0e13_f64;
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
         let log_rho = log_min + (i as f64) * d_log;
@@ -1533,10 +1535,17 @@ impl EmgKernel {
         let z = t_ms * self.inv_sw;
         let gauss_arg = -0.5 * z * z;
         if self.pure_gaussian {
-            return self.gauss_norm * gauss_arg.exp();
+            return if gauss_arg < -745.0 {
+                0.0
+            } else {
+                self.gauss_norm * gauss_arg.exp()
+            };
         }
         let u = self.u_offset - t_ms * self.inv_sqrt2_sw;
         if u >= 0.0 {
+            if gauss_arg < -745.0 {
+                return 0.0;
+            }
             let val = self.half_inv_tau * gauss_arg.exp() * erfcx_nonneg(u);
             if val.is_finite() && val >= 0.0 {
                 val
@@ -1546,7 +1555,11 @@ impl EmgKernel {
         } else {
             let exp_arg = (self.half_sw_over_tau_sq - t_ms * self.inv_tau).clamp(-700.0, 50.0);
             let term1 = self.inv_tau * exp_arg.exp();
-            let term2 = self.half_inv_tau * gauss_arg.exp() * erfcx_nonneg(-u);
+            let term2 = if gauss_arg < -745.0 {
+                0.0
+            } else {
+                self.half_inv_tau * gauss_arg.exp() * erfcx_nonneg(-u)
+            };
             let val = (term1 - term2).max(0.0);
             if val.is_finite() {
                 val
@@ -1702,10 +1715,10 @@ fn compute_radio_dispersion_bundle(
         let kernel = EmgKernel::new(eff_sw, tau_nu);
         let row_start = f_idx * n_time;
         let row = &mut intensity[row_start..row_start + n_time];
-        let t_shift = t_min - dt;
+        let t_start = t_min - dt;
         let mut row_max = 1.0e-30_f64;
         for (t_idx, slot) in row.iter_mut().enumerate() {
-            let val = kernel.eval(t_shift + dt_wf * (t_idx as f64));
+            let val = kernel.eval(t_start + dt_wf * (t_idx as f64));
             *slot = val;
             if val > row_max {
                 row_max = val;
@@ -2516,6 +2529,43 @@ mod tests {
         assert!(csv.contains("rho_c_g_cm3,p_c_dyne_cm2,mass_msun"));
         let tex = format_neutron_star_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("(Active)"));
+    }
+
+    #[test]
+    fn test_batch60_neutron_star_golden_parity() {
+        // 1. Love number k2, Lambda, and binary Lambda_tilde parity
+        let (k2, lam) = compute_love_k2_and_lambda(0.175, 0.42);
+        let lam_ref = (2.0 / 3.0) * k2 / 0.175_f64.powi(5);
+        assert!((lam - lam_ref).abs() / lam_ref <= 1.0e-12);
+        let lt = binary_lambda_tilde(1.46, 1.27, 320.0, 580.0);
+        let lt_ref = (16.0 / 13.0)
+            * ((1.46 + 12.0 * 1.27) * 1.46_f64.powi(4) * 320.0
+                + (1.27 + 12.0 * 1.46) * 1.27_f64.powi(4) * 580.0)
+            / (1.46_f64 + 1.27).powi(5);
+        assert!((lt - lt_ref).abs() / lt_ref <= 1.0e-12);
+
+        // 2. EmgKernel deep-wing underflow fast path parity
+        let k_emg = EmgKernel::new(1.5, 6.0);
+        assert_eq!(k_emg.eval(-200.0), 0.0);
+        let k_gauss = EmgKernel::new(1.5, 0.0);
+        assert_eq!(k_gauss.eval(-200.0), 0.0);
+        assert!(k_emg.eval(150.0) > 0.0);
+
+        // 3. Single-pass pulse profile normalization & interior profile monotonic cursor parity
+        let (sweep, pulses, wf) = compute_radio_dispersion_bundle(85.0, 2.5);
+        assert_eq!(sweep.len(), 49);
+        assert_eq!(pulses.len(), 120);
+        assert_eq!(wf.intensity.len(), wf.n_freq * wf.n_time);
+        let peak_400 = pulses.iter().map(|p| p.flux_400mhz).fold(0.0_f64, f64::max);
+        let peak_int = pulses.iter().map(|p| p.flux_intrinsic).fold(0.0_f64, f64::max);
+        assert!((peak_400 - 1.0).abs() <= 1.0e-12);
+        assert!((peak_int - 1.0).abs() <= 1.0e-12);
+
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Sly4, 1.0);
+        let (sol, prof) = solve_tov_star_with_profile(&eos, 1.0e15, true);
+        assert_eq!(prof.len(), 81);
+        assert!((prof.last().unwrap().r_over_r_star - 1.0).abs() <= 1.0e-12);
+        assert!(sol.mass_msun > 1.0 && sol.radius_km > 8.0);
     }
 
     #[test]
