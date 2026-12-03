@@ -14,8 +14,15 @@
  */
 
 import { CATALOG_OBJECTS } from '../data/catalog';
+import {
+  fetchBackendsStatus,
+  getCachedBackendsStatus,
+  resolveToolkitBackendProvenance,
+  subscribeBackendsStatus,
+} from '../lib/backendProvenance';
 import { hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { ColormapId, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
@@ -1773,6 +1780,10 @@ export class FloatingWindowManager {
   }
 }
 
+export interface OpenFloatingToolkitOptions {
+  onOpenBackendSettings?: (toolkitId: string) => void;
+}
+
 /**
  * Open a Dual-Engine Astronomy Toolkit inside a live, store-synchronized
  * floating workbench window so users can float and tile multiple toolkits side-by-side.
@@ -1780,6 +1791,7 @@ export class FloatingWindowManager {
 export function openFloatingToolkitWindow(
   toolkitId: string,
   manager: FloatingWindowManager = floatingWindowManager,
+  opts?: OpenFloatingToolkitOptions,
 ): FloatingWindowHandle | null {
   const spec = getToolkitById(toolkitId);
   if (!spec) return null;
@@ -1810,6 +1822,12 @@ export function openFloatingToolkitWindow(
       azimuthDeg: ray.azimuthDeg,
       inclinationDeg: ray.inclinationDeg,
     });
+    const prov = resolveToolkitBackendProvenance(
+      spec.id,
+      getCachedBackendsStatus(),
+      settingsStore.get().backendModeByToolkit,
+    );
+    const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
 
     container.innerHTML = `
       <div class="cgs-fw-toolkit-meta">
@@ -1826,11 +1844,30 @@ export function openFloatingToolkitWindow(
       <div class="cgs-fw-toolkit-footer">
         <span class="cgs-fw-badge"><span class="cgs-fw-sync-dot" aria-hidden="true"></span>Live Synced</span>
         <span class="cgs-fw-badge">${escapeHtml(spec.nativeEngineLabel)}</span>
+        <button
+          type="button"
+          class="cgs-fw-provenance-pill ${provClass}"
+          data-action="open-backend-settings"
+          data-toolkit-id="${escapeHtml(spec.id)}"
+          data-provenance="${prov.kind}"
+          aria-label="${escapeHtml(spec.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
+          data-tooltip="${escapeHtml(prov.tooltip)}"
+        >${escapeHtml(prov.label)}</button>
       </div>
     `;
   };
 
+  container.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest?.<HTMLButtonElement>('[data-action="open-backend-settings"]');
+    if (!btn) return;
+    e.stopPropagation();
+    opts?.onOpenBackendSettings?.(spec.id);
+  });
+
   renderContent();
+  void fetchBackendsStatus();
+
   const unsub = store.subscribe((_state, changed) => {
     if (
       changed.has('activeObject') ||
@@ -1839,6 +1876,14 @@ export function openFloatingToolkitWindow(
       changed.has('transfer') ||
       changed.has('theme')
     ) {
+      renderContent();
+    }
+  });
+  const unsubBackends = subscribeBackendsStatus(() => {
+    renderContent();
+  });
+  const unsubSettings = settingsStore.subscribe((_next, changed) => {
+    if (changed.has('backendModeByToolkit')) {
       renderContent();
     }
   });
@@ -1853,6 +1898,8 @@ export function openFloatingToolkitWindow(
     height: 450,
     onClose: () => {
       unsub();
+      unsubBackends();
+      unsubSettings();
     },
   });
 }

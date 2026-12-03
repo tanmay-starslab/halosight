@@ -187,6 +187,7 @@ export interface CommandPaletteActions {
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
   onOpenSedFitter?: () => void;
+  onOpenUpstreamSedWorkbench?: () => void;
   onOpenCamelsSuite?: () => void;
   onOpenArepoSublinkToolkit?: () => void;
   onOpenAthenaToolkit?: () => void;
@@ -999,6 +1000,15 @@ export class CommandPalette {
       'sed fitter panchromatic photometry uv ir fir dust sfh stellar mass sfr',
       31,
       () => this.extraActions.onOpenSedFitter?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Upstream JWST, Broadband SED & Cosmology Workbench',
+      'Real upstream msaexp, grizli, GalaPy, DSPS, Prospector, Bagpipes, pPXF, lenstronomy, emcee & dynesty workbench',
+      'upstream jwst sed msaexp grizli galapy dsps prospector bagpipes ppxf lenstronomy emcee dynesty photometry fits corner',
+      31,
+      () => this.extraActions.onOpenUpstreamSedWorkbench?.(),
     );
     this.pushItem(
       items,

@@ -1,4 +1,10 @@
 import { getLabGlassIcon } from '../icons/labGlassIcons';
+import {
+  fetchBackendsStatus,
+  getCachedBackendsStatus,
+  resolveToolkitBackendProvenance,
+  subscribeBackendsStatus,
+} from '../lib/backendProvenance';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -13,7 +19,7 @@ import {
   writeExplainerCollapsed,
 } from '../lib/scienceExplainer';
 import { syncSwipePillIndicator } from '../lib/swipePill';
-import { filterToolkitSpecs, getToolkitRegistry } from '../lib/toolkitRegistry';
+import { filterToolkitSpecs, getToolkitById, getToolkitRegistry } from '../lib/toolkitRegistry';
 import {
   favoriteKeyForLab,
   favoriteKeyForToolkit,
@@ -22,6 +28,7 @@ import {
   subscribeLabFavorites,
   toggleLabFavorite,
 } from '../state/labFavorites';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
@@ -111,9 +118,14 @@ const LABS_HUB_SHORT_CATEGORY_LABELS: Record<LabHubScienceCategory, string> = {
   'data-compute': 'Data & HPC',
 };
 
+const FLOAT_WINDOW_ICON_SVG =
+  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M2.5 6.2h11" stroke="currentColor" stroke-width="1.25"/><rect x="8.2" y="8" width="4" height="3.2" rx="0.7" fill="currentColor"/></svg>';
+
 export class LabsHubModal {
   private _unsubStore: (() => void) | null = null;
   private _unsubFavorites: (() => void) | null = null;
+  private _unsubBackends: (() => void) | null = null;
+  private _unsubSettings: (() => void) | null = null;
   readonly el: HTMLElement;
   private windowEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
@@ -165,10 +177,24 @@ export class LabsHubModal {
       this.syncStarredFilterBtn();
       this.renderGrid();
     });
+    this._unsubBackends = subscribeBackendsStatus(() => {
+      this.renderGrid();
+    });
+    this._unsubSettings = settingsStore.subscribe((_next, changed) => {
+      if (changed.has('backendModeByToolkit')) {
+        this.renderGrid();
+      }
+    });
   }
 
   getActions(): LabsHubActions {
     return this.actions;
+  }
+
+  private openBackendSettings(toolkitId?: string): void {
+    uisfx.play('popover-open');
+    this.close({ silent: true });
+    this.actions.onOpenBackendSettings?.(toolkitId);
   }
 
   private renderShell(): void {
@@ -371,9 +397,18 @@ export class LabsHubModal {
             data-slot="dual-engine-toolkits"
             aria-label="Dual-Engine Astronomy Toolkits"
           >
-            <div class="labs-hub-missions-head">
-              <h3 class="labs-hub-missions-title">Dual-Engine Toolkits</h3>
-              <span class="labs-hub-missions-sub">Instant Rust engine paired with external code bridge</span>
+            <div class="labs-hub-missions-head labs-hub-toolkits-head">
+              <div class="labs-hub-toolkits-head-copy">
+                <h3 class="labs-hub-missions-title">Dual-Engine Toolkits</h3>
+                <span class="labs-hub-missions-sub">Instant Rust engine paired with external code bridge</span>
+              </div>
+              <button
+                type="button"
+                class="labs-hub-backends-shortcut"
+                data-action="open-backend-settings"
+                aria-label="Open Settings Scientific Backends"
+                data-tooltip="Configure Native Upstream Python packages and execution modes in Settings"
+              >Scientific Backends</button>
             </div>
             <div class="labs-hub-toolkits-grid" data-slot="toolkits-grid"></div>
           </section>
@@ -457,8 +492,23 @@ export class LabsHubModal {
       this.renderGrid();
     });
 
+    this.toolkitsEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
+      if (backendBtn) {
+        e.stopPropagation();
+        this.openBackendSettings(backendBtn.dataset.toolkitId);
+      }
+    });
+
     this.toolkitsGridEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
+      if (backendBtn) {
+        e.stopPropagation();
+        this.openBackendSettings(backendBtn.dataset.toolkitId);
+        return;
+      }
       const starBtn = target.closest<HTMLButtonElement>('[data-action="toggle-star"]');
       if (starBtn) {
         e.stopPropagation();
@@ -485,7 +535,9 @@ export class LabsHubModal {
         if (this.actions.onFloatToolkit) {
           this.actions.onFloatToolkit(tkId);
         } else {
-          openFloatingToolkitWindow(tkId);
+          openFloatingToolkitWindow(tkId, undefined, {
+            onOpenBackendSettings: this.actions.onOpenBackendSettings,
+          });
         }
         return;
       }
@@ -559,6 +611,28 @@ export class LabsHubModal {
 
     this.gridEl.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
+      if (backendBtn) {
+        e.stopPropagation();
+        this.openBackendSettings(backendBtn.dataset.toolkitId);
+        return;
+      }
+      const floatBtn = target.closest<HTMLButtonElement>('[data-action="float-toolkit"]');
+      if (floatBtn) {
+        e.stopPropagation();
+        const tkId = floatBtn.dataset.toolkitId;
+        if (!tkId) return;
+        uisfx.play('popover-open');
+        this.close({ silent: true });
+        if (this.actions.onFloatToolkit) {
+          this.actions.onFloatToolkit(tkId);
+        } else {
+          openFloatingToolkitWindow(tkId, undefined, {
+            onOpenBackendSettings: this.actions.onOpenBackendSettings,
+          });
+        }
+        return;
+      }
       const starBtn = target.closest<HTMLButtonElement>('[data-action="toggle-star"]');
       if (starBtn) {
         e.stopPropagation();
@@ -700,10 +774,15 @@ export class LabsHubModal {
       return 0;
     }
 
+    const backendsPayload = getCachedBackendsStatus();
+    const localModes = settingsStore.get().backendModeByToolkit;
+
     this.toolkitsGridEl.innerHTML = visibleToolkits
       .map((spec) => {
         const favKey = favoriteKeyForToolkit(spec.id);
         const starred = favorites.has(favKey);
+        const prov = resolveToolkitBackendProvenance(spec.id, backendsPayload, localModes);
+        const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
         return `
           <div class="labs-hub-toolkit-card${starred ? ' is-starred' : ''}" data-toolkit-id="${escapeHtml(spec.id)}">
             <div class="labs-hub-toolkit-top">
@@ -737,6 +816,7 @@ export class LabsHubModal {
                   aria-label="Float ${escapeHtml(spec.name)} toolkit in floating workbench window"
                   data-tooltip="Float ${escapeHtml(spec.name)} in draggable, tileable window"
                 >
+                  ${FLOAT_WINDOW_ICON_SVG}
                   <span>Float Window</span>
                 </button>
                 ${
@@ -758,6 +838,15 @@ export class LabsHubModal {
             </div>
             <p class="labs-hub-toolkit-summary">${escapeHtml(spec.summary)}</p>
             <div class="labs-hub-toolkit-badges">
+              <button
+                type="button"
+                class="labs-hub-provenance-pill ${provClass}"
+                data-action="open-backend-settings"
+                data-toolkit-id="${escapeHtml(spec.id)}"
+                data-provenance="${prov.kind}"
+                aria-label="${escapeHtml(spec.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
+                data-tooltip="${escapeHtml(prov.tooltip)}"
+              ><span class="labs-hub-provenance-indicator" aria-hidden="true"></span><span>${escapeHtml(prov.label)}</span></button>
               <span class="labs-hub-toolkit-badge is-rust">${escapeHtml(spec.nativeEngineLabel)}</span>
               <span class="labs-hub-toolkit-badge is-bridge">${escapeHtml(spec.externalCodeName)}</span>
             </div>
@@ -826,6 +915,8 @@ export class LabsHubModal {
     }
 
     this.emptyEl.hidden = true;
+    const backendsPayload = getCachedBackendsStatus();
+    const localModes = settingsStore.get().backendModeByToolkit;
     this.gridEl.innerHTML = visible
       .map((entry) => {
         const isGlassToolkit = hasToolkitGlassIcon(entry.id);
@@ -839,8 +930,40 @@ export class LabsHubModal {
         const favKey = favoriteKeyForLab(entry.id);
         const starred = favorites.has(favKey);
         const catLabel = LABS_HUB_SHORT_CATEGORY_LABELS[entry.category] ?? entry.category;
+        const linkedToolkit = getToolkitById(entry.id);
+        const toolkitBarHtml = linkedToolkit
+          ? (() => {
+              const prov = resolveToolkitBackendProvenance(
+                linkedToolkit.id,
+                backendsPayload,
+                localModes,
+              );
+              const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
+              return `
+                <div class="labs-hub-card-toolkit-bar">
+                  <button
+                    type="button"
+                    class="labs-hub-provenance-pill ${provClass}"
+                    data-action="open-backend-settings"
+                    data-toolkit-id="${escapeHtml(linkedToolkit.id)}"
+                    data-provenance="${prov.kind}"
+                    aria-label="${escapeHtml(linkedToolkit.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
+                    data-tooltip="${escapeHtml(prov.tooltip)}"
+                  ><span class="labs-hub-provenance-indicator" aria-hidden="true"></span><span>${escapeHtml(prov.label)}</span></button>
+                  <button
+                    type="button"
+                    class="labs-hub-toolkit-float is-compact"
+                    data-action="float-toolkit"
+                    data-toolkit-id="${escapeHtml(linkedToolkit.id)}"
+                    aria-label="Float ${escapeHtml(linkedToolkit.name)} in floating workbench window"
+                    data-tooltip="Float ${escapeHtml(linkedToolkit.name)} in draggable, tileable window"
+                  >${FLOAT_WINDOW_ICON_SVG}<span>Float</span></button>
+                </div>
+              `;
+            })()
+          : '';
         return `
-          <div class="labs-hub-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
+          <div class="labs-hub-card-shell${starred ? ' is-starred' : ''}${linkedToolkit ? ' has-toolkit-bar' : ''}" data-lab-id="${escapeHtml(entry.id)}">
             <button
               type="button"
               class="labs-hub-card"
@@ -865,6 +988,7 @@ export class LabsHubModal {
               aria-label="${starred ? `Unstar ${escapeHtml(entry.title)}` : `Star ${escapeHtml(entry.title)}`}"
               data-tooltip="${starred ? 'Remove from Starred labs' : 'Pin to Starred labs'}"
             >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
+            ${toolkitBarHtml}
           </div>
         `;
       })
@@ -924,6 +1048,7 @@ export class LabsHubModal {
     this.syncTabs();
     this.renderGrid();
     this.syncPhysicalIntuition(store.get().uiMode);
+    void fetchBackendsStatus();
 
     this.openState = true;
     this.el.classList.add('open');
@@ -969,6 +1094,10 @@ export class LabsHubModal {
     this._unsubStore = null;
     this._unsubFavorites?.();
     this._unsubFavorites = null;
+    this._unsubBackends?.();
+    this._unsubBackends = null;
+    this._unsubSettings?.();
+    this._unsubSettings = null;
     this.el.remove();
   }
 }
