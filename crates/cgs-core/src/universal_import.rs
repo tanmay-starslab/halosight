@@ -3663,7 +3663,6 @@ fn build_histogram_1d_owned(
     }
     let bins = n_bins.clamp(4, 64);
     let step = (vmax - vmin) / bins as f64;
-    let inv_step = 1.0 / step;
     let mut edges = Vec::with_capacity(bins + 1);
     for i in 0..=bins {
         edges.push(vmin + step * i as f64);
@@ -3671,7 +3670,7 @@ fn build_histogram_1d_owned(
     let mut counts = vec![0u64; bins];
     let max_bin = (bins - 1) as isize;
     for &v in &finite {
-        let idx = (((v - vmin) * inv_step).floor() as isize).clamp(0, max_bin) as usize;
+        let idx = (((v - vmin) / step).floor() as isize).clamp(0, max_bin) as usize;
         counts[idx] += 1;
     }
     Histogram1D {
@@ -6026,5 +6025,10 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         assert_eq!(summary.sample_min, 1.0);
         assert_eq!(summary.sample_max, 9.0);
         assert_eq!(summary.sample_median, 5.0);
+
+        // Regression (Codex P2): exact bin-edge membership preserved without reciprocal drift
+        let edge_vals = vec![0.0, 250_000_000.25, 500_000_000.5, 750_000_000.75, 1_000_000_001.0];
+        let edge_hist = build_histogram_1d_owned("edge", "u", edge_vals, 4);
+        assert_eq!(edge_hist.counts, vec![1, 1, 1, 2]);
     }
 }

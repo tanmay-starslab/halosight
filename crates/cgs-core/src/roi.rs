@@ -353,10 +353,9 @@ fn compute_histogram_from_owned_finite(
     }
 
     let mut counts = vec![0u64; bins];
-    let inv_width = 1.0 / width;
     let last_bin = bins - 1;
     for &v in &sorted {
-        let raw_idx = ((v - lo) * inv_width).floor();
+        let raw_idx = ((v - lo) / width).floor();
         let idx = if raw_idx <= 0.0 {
             0
         } else {
@@ -571,8 +570,12 @@ pub fn compute_bundle_summary(
             (0.0, 0.0, 0.0, 0.0, 0.0)
         } else {
             let inv_len = 1.0 / (valid_log_ns.len() as f64);
-            let first_covered = valid_log_ns.partition_point(|&v| v < log_n_thresh);
-            let covered = valid_log_ns.len() - first_covered;
+            let covered = if log_n_thresh.is_nan() {
+                0
+            } else {
+                let first_covered = valid_log_ns.partition_point(|&v| v < log_n_thresh);
+                valid_log_ns.len() - first_covered
+            };
             let fc = (covered as f64) * inv_len;
             let mean = valid_log_ns.iter().sum::<f64>() * inv_len;
             (
@@ -1170,5 +1173,14 @@ mod tests {
             assert!((summary.p84_tau[vi] - ref_p84).abs() <= 1e-12 * ref_p84.abs().max(1.0));
         }
         assert!((summary.covering_fraction - 4.0 / 6.0).abs() <= 1e-12);
+
+        // Regression: NaN threshold must report 0.0 covering fraction, not 1.0
+        let nan_summary = compute_bundle_summary("OVI", &v_kms, &fluxes, &log_ns, f64::NAN);
+        assert_eq!(nan_summary.covering_fraction, 0.0);
+
+        // Regression (Codex P2): exact bin-edge membership preserved without reciprocal drift
+        let edge_hist =
+            compute_histogram_from_values("edge_test", "u", &[0.0, 500_000_000.5, 1_000_000_001.0], 2);
+        assert_eq!(edge_hist.counts, vec![1, 2]);
     }
 }
