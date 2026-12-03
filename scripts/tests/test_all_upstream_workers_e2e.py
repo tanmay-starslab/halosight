@@ -32,7 +32,11 @@ from typing import Any, Dict, List, Optional
 import h5py
 import numpy as np
 import pytest
-from astropy.io import fits
+
+try:
+    from astropy.io import fits as _astropy_fits
+except ImportError:  # pragma: no cover - optional in minimal CI without astropy
+    _astropy_fits = None
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -149,13 +153,16 @@ def _synthetic_spectrum_arrays() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _write_spectrum_fits(path: Path) -> Path:
+    assert _astropy_fits is not None
     wave, flux, err = _synthetic_spectrum_arrays()
     cols = [
-        fits.Column(name="WAVE", format="D", array=wave, unit="Angstrom"),
-        fits.Column(name="FLUX", format="D", array=flux),
-        fits.Column(name="ERR", format="D", array=err),
+        _astropy_fits.Column(name="WAVE", format="D", array=wave, unit="Angstrom"),
+        _astropy_fits.Column(name="FLUX", format="D", array=flux),
+        _astropy_fits.Column(name="ERR", format="D", array=err),
     ]
-    hdul = fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols, name="SPECTRUM")])
+    hdul = _astropy_fits.HDUList(
+        [_astropy_fits.PrimaryHDU(), _astropy_fits.BinTableHDU.from_columns(cols, name="SPECTRUM")]
+    )
     hdul.writeto(path, overwrite=True)
     return path
 
@@ -190,16 +197,19 @@ def _write_dynamics_csv(path: Path) -> Path:
 
 
 def _write_dynamics_fits(path: Path) -> Path:
+    assert _astropy_fits is not None
     cols = [
-        fits.Column(name="label", format="20A", array=np.array(["gc_1", "gc_2"])),
-        fits.Column(name="ra", format="D", array=np.array([250.42, 198.23])),
-        fits.Column(name="dec", format="D", array=np.array([36.46, 18.17])),
-        fits.Column(name="dist", format="D", array=np.array([7.1, 10.4])),
-        fits.Column(name="pmra", format="D", array=np.array([-3.18, -0.15])),
-        fits.Column(name="pmdec", format="D", array=np.array([-2.56, -2.67])),
-        fits.Column(name="rv", format="D", array=np.array([-244.5, -62.3])),
+        _astropy_fits.Column(name="label", format="20A", array=np.array(["gc_1", "gc_2"])),
+        _astropy_fits.Column(name="ra", format="D", array=np.array([250.42, 198.23])),
+        _astropy_fits.Column(name="dec", format="D", array=np.array([36.46, 18.17])),
+        _astropy_fits.Column(name="dist", format="D", array=np.array([7.1, 10.4])),
+        _astropy_fits.Column(name="pmra", format="D", array=np.array([-3.18, -0.15])),
+        _astropy_fits.Column(name="pmdec", format="D", array=np.array([-2.56, -2.67])),
+        _astropy_fits.Column(name="rv", format="D", array=np.array([-244.5, -62.3])),
     ]
-    hdul = fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols, name="IC")])
+    hdul = _astropy_fits.HDUList(
+        [_astropy_fits.PrimaryHDU(), _astropy_fits.BinTableHDU.from_columns(cols, name="IC")]
+    )
     hdul.writeto(path, overwrite=True)
     return path
 
@@ -223,48 +233,51 @@ def _write_photometry_csv(path: Path) -> Path:
 
 
 def _write_photometry_fits(path: Path) -> Path:
+    assert _astropy_fits is not None
     bands = np.array(["F090W", "F150W", "F200W", "F277W", "F356W", "F444W"])
     waves = np.array([0.902, 1.501, 1.989, 2.762, 3.568, 4.421], dtype=np.float64)
     flux = np.array([0.45, 1.30, 1.88, 2.42, 2.80, 2.55], dtype=np.float64)
     ferr = np.array([0.04, 0.07, 0.09, 0.11, 0.13, 0.14], dtype=np.float64)
     cols = [
-        fits.Column(name="band", format="10A", array=bands),
-        fits.Column(name="wave_um", format="D", array=waves),
-        fits.Column(name="flux_ujy", format="D", array=flux),
-        fits.Column(name="flux_err_ujy", format="D", array=ferr),
+        _astropy_fits.Column(name="band", format="10A", array=bands),
+        _astropy_fits.Column(name="wave_um", format="D", array=waves),
+        _astropy_fits.Column(name="flux_ujy", format="D", array=flux),
+        _astropy_fits.Column(name="flux_err_ujy", format="D", array=ferr),
     ]
-    hdul = fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols, name="PHOT")])
+    hdul = _astropy_fits.HDUList(
+        [_astropy_fits.PrimaryHDU(), _astropy_fits.BinTableHDU.from_columns(cols, name="PHOT")]
+    )
     hdul.writeto(path, overwrite=True)
     return path
 
 
 @pytest.fixture(scope="module")
-def e2e_workspace(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Path]:
+def e2e_workspace(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Optional[Path]]:
     base = tmp_path_factory.mktemp("wave77a_e2e")
     allowed = base / "allowed_root"
     outside = base / "outside_root"
     allowed.mkdir()
     outside.mkdir()
 
-    # Valid files inside allowed_root
+    # Valid files inside allowed_root (FITS files generated when astropy is available)
     yt_h5 = _write_yt_arepo_hdf5(allowed / "snap_tng.hdf5")
-    spec_fits = _write_spectrum_fits(allowed / "qso_spec.fits")
+    spec_fits = _write_spectrum_fits(allowed / "qso_spec.fits") if _astropy_fits is not None else None
     spec_csv = _write_spectrum_csv(allowed / "qso_spec.csv")
     spec_h5 = _write_spectrum_hdf5(allowed / "qso_spec.h5")
     dyn_csv = _write_dynamics_csv(allowed / "stars_cart.csv")
-    dyn_fits = _write_dynamics_fits(allowed / "stars_icrs.fits")
+    dyn_fits = _write_dynamics_fits(allowed / "stars_icrs.fits") if _astropy_fits is not None else None
     sed_csv = _write_photometry_csv(allowed / "jwst_phot.csv")
-    sed_fits = _write_photometry_fits(allowed / "jwst_phot.fits")
+    sed_fits = _write_photometry_fits(allowed / "jwst_phot.fits") if _astropy_fits is not None else None
 
     # Outside-root files + symlinks inside allowed_root escaping to outside_root
     out_h5 = _write_yt_arepo_hdf5(outside / "secret_snap.hdf5")
-    out_spec = _write_spectrum_fits(outside / "secret_spec.fits")
+    out_spec = _write_spectrum_csv(outside / "secret_spec.csv")
     out_dyn = _write_dynamics_csv(outside / "secret_stars.csv")
     out_sed = _write_photometry_csv(outside / "secret_phot.csv")
 
     link_h5 = allowed / "escape_snap.hdf5"
     link_h5.symlink_to(out_h5)
-    link_spec = allowed / "escape_spec.fits"
+    link_spec = allowed / "escape_spec.csv"
     link_spec.symlink_to(out_spec)
     link_dyn = allowed / "escape_stars.csv"
     link_dyn.symlink_to(out_dyn)
@@ -411,9 +424,10 @@ def test_upstream_spec_worker_e2e_fits_csv_hdf5_and_confinement(
     st = parse_strict_json(st_proc.stdout)
     assert isinstance(st.get("packages"), dict) and len(st["packages"]) > 0
 
-    # --load-spectrum on real FITS, CSV, and HDF5
-    loaded_fits: Dict[str, Any] = {}
-    for key in ("spec_fits", "spec_csv", "spec_h5"):
+    # --load-spectrum on real FITS (when astropy installed), CSV, and HDF5
+    loaded_spec: Dict[str, Any] = {}
+    spec_keys = [k for k in ("spec_fits", "spec_csv", "spec_h5") if e2e_workspace.get(k) is not None]
+    for key in spec_keys:
         proc = run_worker(
             SPEC_WORKER,
             ["--load-spectrum"],
@@ -424,15 +438,15 @@ def test_upstream_spec_worker_e2e_fits_csv_hdf5_and_confinement(
         data = parse_strict_json(proc.stdout)
         assert len(data["wave_a"]) >= 100
         assert len(data["flux"]) == len(data["wave_a"])
-        if key == "spec_fits":
-            loaded_fits = data
+        if not loaded_spec:
+            loaded_spec = data
 
     # Path confinement: traversal, symlink escape, outside root
     bad_paths = [
-        str(allowed / ".." / "outside_root" / "secret_spec.fits"),
+        str(allowed / ".." / "outside_root" / "secret_spec.csv"),
         str(e2e_workspace["link_spec"]),
         str(e2e_workspace["out_spec"]),
-        "-bad.fits",
+        "-bad.csv",
     ]
     for bad in bad_paths:
         proc = run_worker(
@@ -442,15 +456,15 @@ def test_upstream_spec_worker_e2e_fits_csv_hdf5_and_confinement(
         )
         assert proc.returncode != 0, f"Expected rejection for {bad}"
 
-    # --run-step across all 6 pipeline steps using real loaded FITS spectrum
+    # --run-step across all 6 pipeline steps using real loaded spectrum
     base_spec = {
-        "wave_a": loaded_fits["wave_a"],
-        "flux": loaded_fits["flux"],
-        "err": loaded_fits["err"],
-        "continuum": loaded_fits["continuum"],
+        "wave_a": loaded_spec["wave_a"],
+        "flux": loaded_spec["flux"],
+        "err": loaded_spec["err"],
+        "continuum": loaded_spec["continuum"],
         "z_abs": 0.25,
         "ion": "C IV 1548",
-        "filename": "qso_spec.fits",
+        "filename": "qso_spec.fits" if e2e_workspace.get("spec_fits") is not None else "qso_spec.csv",
     }
     for step in ("continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "pianist_ew"):
         payload = dict(base_spec, step=step)
@@ -536,14 +550,15 @@ def test_upstream_dynamics_worker_e2e_csv_fits_and_confinement(
     csv_ic = parse_strict_json(csv_proc.stdout)
     assert csv_ic["count"] == 3
 
-    fits_proc = run_worker(
-        DYNAMICS_WORKER,
-        ["load-ic"],
-        stdin_payload={"path": str(e2e_workspace["dyn_fits"]), "allowed_roots": [str(allowed)]},
-    )
-    assert fits_proc.returncode == 0, fits_proc.stderr
-    fits_ic = parse_strict_json(fits_proc.stdout)
-    assert fits_ic["count"] == 2
+    if e2e_workspace.get("dyn_fits") is not None:
+        fits_proc = run_worker(
+            DYNAMICS_WORKER,
+            ["load-ic"],
+            stdin_payload={"path": str(e2e_workspace["dyn_fits"]), "allowed_roots": [str(allowed)]},
+        )
+        assert fits_proc.returncode == 0, fits_proc.stderr
+        fits_ic = parse_strict_json(fits_proc.stdout)
+        assert fits_ic["count"] == 2
 
     # Path confinement: traversal, symlink escape, outside root, leading dash
     for bad in (
@@ -613,14 +628,15 @@ def test_upstream_sed_worker_e2e_csv_fits_and_confinement(
     csv_phot = parse_strict_json(csv_proc.stdout)
     assert csv_phot["n_points"] == 7
 
-    fits_proc = run_worker(
-        SED_WORKER,
-        ["--mode", "load-photometry"],
-        stdin_payload={"path": str(e2e_workspace["sed_fits"]), "allowed_roots": [str(allowed)]},
-    )
-    assert fits_proc.returncode == 0, fits_proc.stderr
-    fits_phot = parse_strict_json(fits_proc.stdout)
-    assert fits_phot["n_points"] == 6
+    if e2e_workspace.get("sed_fits") is not None:
+        fits_proc = run_worker(
+            SED_WORKER,
+            ["--mode", "load-photometry"],
+            stdin_payload={"path": str(e2e_workspace["sed_fits"]), "allowed_roots": [str(allowed)]},
+        )
+        assert fits_proc.returncode == 0, fits_proc.stderr
+        fits_phot = parse_strict_json(fits_proc.stdout)
+        assert fits_phot["n_points"] == 6
 
     # Path confinement: traversal, symlink escape, outside root, leading dash
     for bad in (

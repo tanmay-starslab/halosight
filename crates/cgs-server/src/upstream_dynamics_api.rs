@@ -606,9 +606,14 @@ pub async fn load_ic_handler(
         }
     }
 
+    let allowed_root_strings: Vec<String> = allowed_roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let worker_payload = serde_json::json!({
         "path": canonical.to_string_lossy(),
         "frame": frame,
+        "allowed_roots": allowed_root_strings,
     });
     let payload_str = match serde_json::to_string(&worker_payload) {
         Ok(s) => s,
