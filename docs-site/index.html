@@ -213,8 +213,9 @@ cd src-tauri &amp;&amp; cargo tauri build</code></pre>
               <h4>Option B: Build a Signed or Local <code>.dmg</code> from Source</h4>
               <p>
                 Run the one-command macOS packager <code>./scripts/build-macos-dmg.sh</code> from the repository root
-                to compile the release <code>cgs-server</code> sidecar, bundle <code>ui/dist</code>, and emit a ready-to-install
-                Tauri <code>.dmg</code> in <code>src-tauri/target/release/bundle/dmg/</code>.
+                to build <code>ui/dist</code> and emit a ready-to-install Tauri <code>.dmg</code> via
+                <code>cargo tauri build --bundles dmg</code> in <code>src-tauri/target/release/bundle/dmg/</code>
+                (supports <code>--target &lt;triple&gt;</code>, <code>--skip-ui</code>, and <code>--upload &lt;tag&gt;</code>).
               </p>
             </div>
           </div>
@@ -375,18 +376,26 @@ ssh -N -L 41234:127.0.0.1:41234 -J &lt;user&gt;@sol.asu.edu &lt;user&gt;@&lt;com
             </table>
           </div>
 
-          <h3 id="cgspack1-format" data-keywords="cgspack1 binary header toc crc32 packfile cgs-pack cache offline"><code>CGSPACK1</code> Binary Format &amp; Local Cache Management</h3>
+          <h3 id="cgspack1-format" data-keywords="cgspack1 binary header toc crc32 packfile cgs-pack cache offline build_offline_preview_pack.py verify"><code>CGSPACK1</code> Binary Format &amp; Local Cache Management</h3>
           <p>
             Each <code>.cgs-pack</code> archive begins with a deterministic <strong>40-byte <code>CGSPACK1</code> header</strong>
             followed by compressed or raw volumetric bricks and a strictly sorted Table of Contents (TOC) protected by a
             <strong>CRC32 integrity checksum</strong>. Corrupt, truncated, or oversized entries are rejected before touching GPU memory.
+            Use <code>scripts/build_offline_preview_pack.py</code> to downsample <code>256&sup3;</code> volumes into
+            <code>64&sup3;</code> preview packs and verify CRC32 integrity and microsecond TOC lookup latency.
           </p>
           <div class="code-block" data-lang="bash">
-            <pre><code># Point HaloSight at a shared SSD or laptop offline pack cache directory
-export CGS_CACHE_DIR="$HOME/.cache/halosight/packs"
+            <pre><code># Build a deterministic 64^3 CGSPACK1 offline preview pack (from local volumes via --input or synthetic demo halos)
+python3 scripts/build_offline_preview_pack.py \
+  --synthetic 4 \
+  --output "$HOME/.cache/halosight/preview.cgs-pack"
 
-# Start cgs-server using local Tier 1 + Tier 2 .cgs-pack caches (zero network required)
-CGS_CACHE_DIR="$CGS_CACHE_DIR" CGS_SNAPSHOT=demo-cgm cgs serve</code></pre>
+# Verify CGSPACK1 header, CRC32 TOC/payload integrity, and microsecond TOC binary-search latency
+python3 scripts/build_offline_preview_pack.py \
+  --verify "$HOME/.cache/halosight/preview.cgs-pack"
+
+# Launch HaloSight locally with a persistent SSD cache directory and demo preset
+cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code></pre>
           </div>
           <div class="callout">
             <strong>Seamless Zoom Refinement:</strong> As you orbit or zoom from cosmological filaments into a galaxy disk,

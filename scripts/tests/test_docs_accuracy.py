@@ -338,6 +338,8 @@ class TestDocsAccuracy(unittest.TestCase):
             "offline-packs-lod",
             "CGSPACK1",
             ".cgs-pack",
+            "scripts/build_offline_preview_pack.py",
+            "cgs serve --snapshot demo-cgm",
             "Hugging Face",
             "ASU Sol",
             "3D Render Studio",

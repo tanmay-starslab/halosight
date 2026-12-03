@@ -94,6 +94,18 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
     assert.ok(html.includes('id="cgspack1-format"'), 'index.html must contain #cgspack1-format');
     assert.ok(html.includes('CGSPACK1'), 'Offline guide must document CGSPACK1 format');
     assert.ok(html.includes('.cgs-pack'), 'Offline guide must document local .cgs-pack cache');
+    assert.ok(
+      html.includes('scripts/build_offline_preview_pack.py'),
+      'Offline guide must document scripts/build_offline_preview_pack.py'
+    );
+    assert.ok(
+      html.includes('cgs serve --snapshot demo-cgm'),
+      'Offline guide must document valid cgs serve --snapshot invocation'
+    );
+    assert.ok(
+      !html.includes('CGS_SNAPSHOT=demo-cgm cgs serve'),
+      'Offline guide must not document unsupported CGS_SNAPSHOT env var with cgs serve'
+    );
     assert.ok(html.includes('&lt;1 ms'), 'Offline guide must document Tier 1 <1 ms instant prior');
     assert.ok(html.includes('~15 MB'), 'Offline guide must document ~15 MB 64^3 preview pack');
     assert.ok(html.includes('256&sup3;'), 'Offline guide must document Tier 2 256^3 local cache');
