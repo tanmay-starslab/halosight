@@ -17,15 +17,17 @@ import {
   type MassBandId,
 } from '../lib/objectFilter';
 import {
-  LABS_HUB_CATALOG,
-  LABS_HUB_CATEGORIES,
-  filterLabsHubEntries,
-  type LabHubActionKey,
-  type LabHubEntry,
-  type LabsHubActions,
+  LABS_HUB_CATEGORIES_LITE,
+  LABS_HUB_COUNT,
+} from '../data/defaultShortcuts';
+import type {
+  LabHubActionKey,
+  LabHubEntry,
+  LabsHubActions,
 } from '../data/labsHubCatalog';
 import {
   SHORTCUTS_STORAGE_KEY,
+  hasUnresolvedShortcutIds,
   shortcutsStore,
 } from '../state/shortcutsStore';
 import { store } from '../state/store';
@@ -34,9 +36,7 @@ import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types
 import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
-import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
-import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
@@ -92,7 +92,7 @@ export type ActivityRailSection =
   | 'shortcuts';
 
 const CATEGORY_SHORT_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
-  LABS_HUB_CATEGORIES.map((c) => [c.id, c.label]),
+  LABS_HUB_CATEGORIES_LITE.map((c) => [c.id, c.label]),
 );
 
 export interface ScaleRailActions {
@@ -207,6 +207,13 @@ export class ScaleRail {
   private unsubSound: (() => void) | null = null;
   private unsubWorkspace: (() => void) | null = null;
   private unsubCatalog: (() => void) | null = null;
+  private lazyLabsCatalogMod: typeof import('../data/labsHubCatalog') | null = null;
+  private lazyLabsCatalogLoading = false;
+  private lazyLabIconsMod: typeof import('../icons/labGlassIcons') | null = null;
+  private lazyToolkitIconsMod: typeof import('../icons/toolkitGlassIcons') | null = null;
+  private lazyIconsLoading = false;
+  private iconHydrateTimer: number | null = null;
+  private destroyed = false;
   private readonly onWindowStorage = (ev: StorageEvent): void => {
     if (ev.key === FAVORITES_STORAGE_KEY) {
       this.favorites = readSavedFavorites();
@@ -226,11 +233,18 @@ export class ScaleRail {
     this.el.setAttribute('aria-label', 'Workbench Activity Rail and Catalog');
     this.render();
     this.renderShortcuts();
+    if (hasUnresolvedShortcutIds(shortcutsStore.getIds())) {
+      this.ensureLabsCatalogLoaded();
+    }
+    this.scheduleShortcutGlassIconsHydration();
     this.sync(store.get());
     this.syncSoundButton(tactileSound.isEnabled());
     this.syncActivityHighlight(workspaceRouter.getActive(), store.get());
     this.unsubStore = store.subscribe((state) => this.sync(state));
     this.unsubShortcuts = shortcutsStore.subscribe(() => {
+      if (hasUnresolvedShortcutIds(shortcutsStore.getIds())) {
+        this.ensureLabsCatalogLoaded();
+      }
       this.renderShortcuts();
       if (this.customizeOpen) this.renderShortcutPicker();
     });
@@ -534,7 +548,7 @@ export class ScaleRail {
                 aria-expanded="false"
                 aria-controls="rail-shortcuts-customizer"
                 data-tip-title="Customize Quick Shortcuts"
-                data-tip="Pin or unpin any of the ${LABS_HUB_CATALOG.length} registered labs to your sidebar."
+                data-tip="Pin or unpin any of the ${LABS_HUB_COUNT} registered labs to your sidebar."
                 data-tip-placement="right"
               >Customize</button>
             </div>
@@ -549,7 +563,7 @@ export class ScaleRail {
                 type="search"
                 class="studio-input rail-shortcuts-search"
                 data-slot="shortcuts-search"
-                placeholder="Filter ${LABS_HUB_CATALOG.length} labs…"
+                placeholder="Filter ${LABS_HUB_COUNT} labs…"
                 aria-label="Filter labs to pin"
               />
               <div class="rail-customizer-meta">
@@ -905,7 +919,7 @@ export class ScaleRail {
     allLabsBtn.className = 'rail-shortcut-btn rail-shortcut-primary';
     allLabsBtn.dataset.shortcut = 'labs-hub';
     allLabsBtn.dataset.tipTitle = 'All Labs';
-    allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_CATALOG.length} tools).`;
+    allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_COUNT} tools).`;
     allLabsBtn.dataset.tipShortcut = '⌘⇧L';
     allLabsBtn.dataset.tipPlacement = 'right';
     allLabsBtn.innerHTML = `${RAIL_LABS_SVG}<span>All Labs</span>`;
@@ -915,6 +929,10 @@ export class ScaleRail {
     });
     frag.appendChild(allLabsBtn);
 
+    const getToolkitGlassIcon = this.lazyToolkitIconsMod?.getToolkitGlassIcon;
+    const hasToolkitGlassIcon = this.lazyToolkitIconsMod?.hasToolkitGlassIcon;
+    const getLabGlassIcon = this.lazyLabIconsMod?.getLabGlassIcon;
+
     for (const entry of pinnedEntries) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -923,10 +941,11 @@ export class ScaleRail {
       btn.dataset.tipTitle = entry.title;
       btn.dataset.tip = entry.description;
       btn.dataset.tipPlacement = 'right';
-      const shortcutIcon = hasToolkitGlassIcon(entry.id)
-        ? getToolkitGlassIcon(entry.id, 16)
-        : (getLabGlassIcon(entry.id, 16, 'rail') ??
-            renderShellGlassIcon(mapLabShortcutGlassIcon(entry.icon), 16, 'rail-shortcut-icon'));
+      const shortcutIcon =
+        hasToolkitGlassIcon && getToolkitGlassIcon && hasToolkitGlassIcon(entry.id)
+          ? getToolkitGlassIcon(entry.id, 16)
+          : ((getLabGlassIcon ? getLabGlassIcon(entry.id, 16, 'rail') : null) ??
+              renderShellGlassIcon(mapLabShortcutGlassIcon(entry.icon), 16, 'rail-shortcut-icon'));
       btn.innerHTML = `${shortcutIcon}<span>${escapeHtml(entry.title)}</span>`;
       btn.addEventListener('click', () => this.launchLabEntry(entry));
       frag.appendChild(btn);
@@ -936,12 +955,63 @@ export class ScaleRail {
     this.shortcutsGridEl.appendChild(frag);
   }
 
+  private ensureLabsCatalogLoaded(): void {
+    if (this.lazyLabsCatalogMod || this.lazyLabsCatalogLoading) return;
+    this.lazyLabsCatalogLoading = true;
+    void import('../data/labsHubCatalog')
+      .then((mod) => {
+        this.lazyLabsCatalogMod = mod;
+        this.lazyLabsCatalogLoading = false;
+        if (this.destroyed) return;
+        this.renderShortcuts();
+        if (this.customizeOpen) this.renderShortcutPicker();
+      })
+      .catch(() => {
+        this.lazyLabsCatalogLoading = false;
+      });
+  }
+
+  private scheduleShortcutGlassIconsHydration(): void {
+    if (this.lazyIconsLoading || (this.lazyLabIconsMod && this.lazyToolkitIconsMod)) return;
+    if (typeof window === 'undefined') return;
+    this.iconHydrateTimer = window.setTimeout(() => {
+      this.iconHydrateTimer = null;
+      if (this.destroyed || this.lazyIconsLoading) return;
+      this.lazyIconsLoading = true;
+      void Promise.all([
+        import('../icons/labGlassIcons'),
+        import('../icons/toolkitGlassIcons'),
+      ])
+        .then(([labIcons, toolkitIcons]) => {
+          this.lazyLabIconsMod = labIcons;
+          this.lazyToolkitIconsMod = toolkitIcons;
+          this.lazyIconsLoading = false;
+          if (this.destroyed) return;
+          this.renderShortcuts();
+        })
+        .catch(() => {
+          this.lazyIconsLoading = false;
+        });
+    }, 200);
+  }
+
   private renderShortcutPicker(): void {
     const pinnedCount = shortcutsStore.getIds().length;
     this.shortcutsCountEl.textContent = `${pinnedCount} pinned`;
     this.resetShortcutsBtn.disabled = shortcutsStore.isDefault();
 
-    const matches = filterLabsHubEntries(LABS_HUB_CATALOG, 'all', this.shortcutFilterQuery);
+    if (!this.lazyLabsCatalogMod) {
+      this.ensureLabsCatalogLoaded();
+      this.shortcutsPickerListEl.innerHTML =
+        '<div class="rail-empty-state">Loading labs catalog…</div>';
+      return;
+    }
+
+    const matches = this.lazyLabsCatalogMod.filterLabsHubEntries(
+      this.lazyLabsCatalogMod.LABS_HUB_CATALOG,
+      'all',
+      this.shortcutFilterQuery,
+    );
     const frag = document.createDocumentFragment();
 
     if (matches.length === 0) {
@@ -1356,6 +1426,11 @@ export class ScaleRail {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.iconHydrateTimer !== null) {
+      window.clearTimeout(this.iconHydrateTimer);
+      this.iconHydrateTimer = null;
+    }
     this.unsubStore?.();
     this.unsubStore = null;
     this.unsubShortcuts?.();

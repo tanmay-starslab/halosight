@@ -23,7 +23,8 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
 use crate::AppState;
 
@@ -31,6 +32,9 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_SPECTRUM_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 const MAX_SPECTRUM_PIXELS: usize = 32_768;
+const MAX_WORKER_STDOUT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
+const MAX_WORKER_STDERR_BYTES: usize = 256 * 1024; // 256 KiB
+const MAX_CONCURRENT_WORKERS: usize = 4;
 
 const ALLOWED_STEPS: &[&str] = &[
     "continuum_fit",
@@ -109,6 +113,13 @@ pub struct RunStepRequest {
     pub log_n: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub b_kms: Option<f64>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub allowed_roots: Option<Vec<String>>,
+}
+
+fn worker_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_WORKERS))
 }
 
 fn status_cache() -> &'static Mutex<Option<(Instant, serde_json::Value)>> {
@@ -162,10 +173,22 @@ async fn invoke_worker(
         )
     })?;
 
-    let python_bin = std::env::var("CGS_PYTHON_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "python3".to_string());
+    let _permit = tokio::time::timeout(WORKER_TIMEOUT, worker_semaphore().acquire())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Upstream spectroscopy worker queue timed out".to_string(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Upstream spectroscopy worker semaphore closed".to_string(),
+            )
+        })?;
+
+    let python_bin = crate::resolve_python_executable();
 
     let mut cmd = tokio::process::Command::new(&python_bin);
     cmd.arg(&script)
@@ -196,23 +219,68 @@ async fn invoke_worker(
         drop(child.stdin.take());
     }
 
-    let output = tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                "Upstream spectroscopy worker timed out".to_string(),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Upstream spectroscopy worker failed: {e}"),
-            )
-        })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let io_future = async {
+        let stdout_task = async {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(out) = stdout_pipe {
+                let mut limited = out.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
+                limited.read_to_end(&mut buf).await?;
+                if buf.len() > MAX_WORKER_STDOUT_BYTES {
+                    truncated = true;
+                    buf.truncate(MAX_WORKER_STDOUT_BYTES);
+                    let mut remaining = limited.into_inner();
+                    let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
+                }
+            }
+            Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated))
+        };
+        let stderr_task = async {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr_pipe {
+                let mut limited = err.take(MAX_WORKER_STDERR_BYTES as u64);
+                limited.read_to_end(&mut buf).await?;
+                if buf.len() >= MAX_WORKER_STDERR_BYTES {
+                    let mut remaining = limited.into_inner();
+                    let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
+                }
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (stdout_res, stderr_res, status_res) =
+            tokio::join!(stdout_task, stderr_task, child.wait());
+        let (stdout, stdout_truncated) = stdout_res?;
+        let stderr = stderr_res?;
+        let status = status_res?;
+        Ok::<(std::process::ExitStatus, Vec<u8>, bool, Vec<u8>), std::io::Error>((
+            status,
+            stdout,
+            stdout_truncated,
+            stderr,
+        ))
+    };
+
+    let (status, stdout, stdout_truncated, stderr_bytes) =
+        tokio::time::timeout(WORKER_TIMEOUT, io_future)
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Upstream spectroscopy worker timed out".to_string(),
+                )
+            })?
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Upstream spectroscopy worker failed: {e}"),
+                )
+            })?;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let msg = stderr
             .lines()
             .rev()
@@ -228,7 +296,17 @@ async fn invoke_worker(
         return Err((code, msg));
     }
 
-    serde_json::from_slice(&output.stdout).map_err(|e| {
+    if stdout_truncated {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "Upstream spectroscopy worker output exceeded {} MiB limit",
+                MAX_WORKER_STDOUT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+
+    serde_json::from_slice(&stdout).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Invalid JSON returned by upstream spectroscopy worker: {e}"),
@@ -302,6 +380,34 @@ fn validate_run_step_request(req: &RunStepRequest) -> Result<(), String> {
             return Err("`z_abs` must be finite and within [-0.5, 20.0]".to_string());
         }
     }
+    if let Some(gamma) = req.gamma_s_inv {
+        if !gamma.is_finite() || gamma < 0.0 {
+            return Err("`gamma_s_inv` must be finite and >= 0".to_string());
+        }
+    }
+    if let Some(log_n) = req.log_n {
+        if !log_n.is_finite() || !(5.0..=25.0).contains(&log_n) {
+            return Err("`log_n` must be finite and within [5.0, 25.0]".to_string());
+        }
+    }
+    if let Some(b) = req.b_kms {
+        if !b.is_finite() || !(0.5..=1000.0).contains(&b) {
+            return Err("`b_kms` must be finite and within [0.5, 1000.0]".to_string());
+        }
+    }
+    if let Some(ref ion) = req.ion_name {
+        let trimmed = ion.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 48
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '.' | '+' | '-'))
+        {
+            return Err(
+                "`ion_name` must be 1..48 characters matching [A-Za-z0-9_ .+-]".to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -343,33 +449,39 @@ pub async fn upstream_spec_load_spectrum_handler(
     }
 
     let cache_root = state.cache.root().to_path_buf();
-    let canonical = match tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-        let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
-        let canon = crate::security::validate_confined_local_path(&raw_path, &roots, true)?;
-        if !is_allowed_spectrum_extension(&canon) {
-            let label = crate::security::sanitized_path_label(&canon);
-            return Err(format!(
-                "Unsupported spectrum file extension for '{label}'. Allowed: FITS, HDF5, CSV, TSV, TXT, DAT, ASCII"
-            ));
-        }
-        let meta = std::fs::metadata(&canon).map_err(|_| {
-            let label = crate::security::sanitized_path_label(&canon);
-            format!("Spectrum file '{label}' is not accessible")
-        })?;
-        if !meta.is_file() {
-            return Err("Spectrum path must point to a regular file".to_string());
-        }
-        if meta.len() > MAX_SPECTRUM_FILE_BYTES {
-            return Err(format!(
-                "Spectrum file exceeds maximum size of {} MiB",
-                MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
-            ));
-        }
-        Ok(canon)
-    })
+    let (canonical, allowed_root_strs) = match tokio::task::spawn_blocking(
+        move || -> Result<(PathBuf, Vec<String>), String> {
+            let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
+            let canon = crate::security::validate_confined_local_path(&raw_path, &roots, true)?;
+            if !is_allowed_spectrum_extension(&canon) {
+                let label = crate::security::sanitized_path_label(&canon);
+                return Err(format!(
+                    "Unsupported spectrum file extension for '{label}'. Allowed: FITS, HDF5, CSV, TSV, TXT, DAT, ASCII"
+                ));
+            }
+            let meta = std::fs::metadata(&canon).map_err(|_| {
+                let label = crate::security::sanitized_path_label(&canon);
+                format!("Spectrum file '{label}' is not accessible")
+            })?;
+            if !meta.is_file() {
+                return Err("Spectrum path must point to a regular file".to_string());
+            }
+            if meta.len() > MAX_SPECTRUM_FILE_BYTES {
+                return Err(format!(
+                    "Spectrum file exceeds maximum size of {} MiB",
+                    MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
+                ));
+            }
+            let root_strs = roots
+                .iter()
+                .map(|r| r.to_string_lossy().into_owned())
+                .collect();
+            Ok((canon, root_strs))
+        },
+    )
     .await
     {
-        Ok(Ok(p)) => p,
+        Ok(Ok(pair)) => pair,
         Ok(Err(msg)) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -388,6 +500,7 @@ pub async fn upstream_spec_load_spectrum_handler(
 
     let worker_req = serde_json::json!({
         "path": canonical.to_string_lossy(),
+        "allowed_roots": allowed_root_strs,
         "hdu": req.hdu,
         "max_points": req.max_points.unwrap_or(4096).clamp(128, 16_384),
     });
@@ -429,7 +542,7 @@ pub async fn upstream_spec_run_step_handler(
         .map(str::to_string)
     {
         let cache_root = state.cache.root().to_path_buf();
-        match tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        match tokio::task::spawn_blocking(move || -> Result<(PathBuf, Vec<String>), String> {
             let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
             let canon = crate::security::validate_confined_local_path(&raw_source, &roots, true)?;
             if !is_allowed_spectrum_extension(&canon) {
@@ -451,12 +564,17 @@ pub async fn upstream_spec_run_step_handler(
                     MAX_SPECTRUM_FILE_BYTES / (1024 * 1024)
                 ));
             }
-            Ok(canon)
+            let root_strs = roots
+                .iter()
+                .map(|r| r.to_string_lossy().into_owned())
+                .collect();
+            Ok((canon, root_strs))
         })
         .await
         {
-            Ok(Ok(canon)) => {
+            Ok(Ok((canon, root_strs))) => {
                 req.source_path = Some(canon.to_string_lossy().into_owned());
+                req.allowed_roots = Some(root_strs);
             }
             Ok(Err(msg)) => {
                 return (
@@ -716,5 +834,55 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validate_run_step_rejects_ion_injection_and_out_of_bounds_physics() {
+        let base = super::RunStepRequest {
+            step: "voigt_fit".into(),
+            wave_a: vec![1214.0, 1215.0, 1216.0, 1217.0],
+            flux: vec![1.0, 0.5, 0.6, 1.0],
+            err: None,
+            continuum: None,
+            filename: None,
+            source_path: None,
+            hdu: None,
+            poly_order: None,
+            sigma_low: None,
+            sigma_high: None,
+            n_iter: None,
+            basis: None,
+            z_abs: Some(0.1),
+            snr_threshold: None,
+            velocity_tol_kms: None,
+            ion_name: Some("O VI 1031.93".into()),
+            rest_wave_a: Some(1031.9261),
+            f_osc: Some(0.13254),
+            gamma_s_inv: Some(4.149e8),
+            v_min_kms: Some(-150.0),
+            v_max_kms: Some(150.0),
+            n_components: Some(1),
+            fwhm_kms: Some(17.0),
+            log_n: Some(14.3),
+            b_kms: Some(25.0),
+            allowed_roots: None,
+        };
+        assert!(super::validate_run_step_request(&base).is_ok());
+
+        let mut bad_ion = base.clone();
+        bad_ion.ion_name = Some("O VI\"); import os; os.system('id') #".into());
+        assert!(super::validate_run_step_request(&bad_ion).is_err());
+
+        let mut bad_gamma = base.clone();
+        bad_gamma.gamma_s_inv = Some(-1.0);
+        assert!(super::validate_run_step_request(&bad_gamma).is_err());
+
+        let mut bad_logn = base.clone();
+        bad_logn.log_n = Some(500.0);
+        assert!(super::validate_run_step_request(&bad_logn).is_err());
+
+        let mut bad_b = base.clone();
+        bad_b.b_kms = Some(0.1);
+        assert!(super::validate_run_step_request(&bad_b).is_err());
     }
 }

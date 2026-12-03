@@ -539,4 +539,24 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.ok(code.includes('taskId: this.agentResult?.task?.id'), 'confirm button must resume paused task_id');
     assert.ok(code.includes('data-open-artifact='), 'must expose 1-click Artifact links');
   });
+
+  it('Wave-74E: enforces AgentDashboardModal lifecycle for clusterPanel and orcaPanel', () => {
+    const code = readSrc('components/AgentDashboardModal.ts');
+    assert.ok(
+      code.includes('this.clusterPanel?.unmount()'),
+      'close() must unmount clusterPanel to avoid post-close DOM mutations',
+    );
+    assert.ok(
+      code.includes('this.orcaPanel?.destroy()'),
+      'destroy() must call orcaPanel.destroy() to abort in-flight requests',
+    );
+    assert.ok(
+      code.includes('this.clusterPanel?.isMountedIn(this.bodyEl)'),
+      'renderBody() must preserve mounted clusterPanel across background refreshAll()',
+    );
+    assert.ok(
+      code.includes('this.orcaPanel.isMountedIn(this.bodyEl)'),
+      'renderBody() must preserve mounted orcaPanel across background refreshAll()',
+    );
+  });
 });

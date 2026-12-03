@@ -1,4 +1,4 @@
-import { SCALE_PHYSICS } from '../api/client';
+import { SCALE_PHYSICS } from '../api/coreClient';
 import {
   CATALOG_OBJECTS,
   NATIVE_BENCHMARK_CLUSTER,
