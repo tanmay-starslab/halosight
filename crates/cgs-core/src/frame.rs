@@ -50,6 +50,7 @@ const SHRINK: f64 = 0.975;
 const KIN_RADIUS_KPC: f64 = 10.0;
 const KIN_MAX_RADIUS_KPC: f64 = 30.0;
 const COLD_NH_CM3: f32 = 0.1;
+const PAR_THRESHOLD: usize = 16_384;
 
 struct Tracers {
     pos: Vec<[f64; 3]>,
@@ -87,36 +88,35 @@ fn gather(snap: &GasSnapshot, tracer: FrameTracer) -> (Tracers, FrameTracer) {
             }
         }
     }
-
-    let n = snap.len();
+    let n_gas = snap.len();
     if tracer != FrameTracer::All {
-        let mut pos = Vec::new();
-        let mut vel = Vec::new();
-        let mut mass = Vec::new();
-        for i in 0..n {
-            if snap.nh_cm3[i] > COLD_NH_CM3 {
-                pos.push([
-                    snap.x_kpc[i] as f64,
-                    snap.y_kpc[i] as f64,
-                    snap.z_kpc[i] as f64,
-                ]);
-                vel.push([
-                    snap.vx_kms[i] as f64,
-                    snap.vy_kms[i] as f64,
-                    snap.vz_kms[i] as f64,
-                ]);
-                mass.push(snap.mass_msun[i] as f64);
+        let cold_count = snap.nh_cm3.iter().filter(|&&nh| nh > COLD_NH_CM3).count();
+        if cold_count >= MIN_TRACERS {
+            let mut pos = Vec::with_capacity(cold_count);
+            let mut vel = Vec::with_capacity(cold_count);
+            let mut mass = Vec::with_capacity(cold_count);
+            for i in 0..n_gas {
+                if snap.nh_cm3[i] > COLD_NH_CM3 {
+                    pos.push([
+                        snap.x_kpc[i] as f64,
+                        snap.y_kpc[i] as f64,
+                        snap.z_kpc[i] as f64,
+                    ]);
+                    vel.push([
+                        snap.vx_kms[i] as f64,
+                        snap.vy_kms[i] as f64,
+                        snap.vz_kms[i] as f64,
+                    ]);
+                    mass.push(snap.mass_msun[i] as f64);
+                }
             }
-        }
-        if pos.len() >= MIN_TRACERS {
             return (Tracers { pos, vel, mass }, FrameTracer::ColdGas);
         }
     }
-
-    let mut pos = Vec::with_capacity(n);
-    let mut vel = Vec::with_capacity(n);
-    let mut mass = Vec::with_capacity(n);
-    for i in 0..n {
+    let mut pos = Vec::with_capacity(n_gas);
+    let mut vel = Vec::with_capacity(n_gas);
+    let mut mass = Vec::with_capacity(n_gas);
+    for i in 0..n_gas {
         pos.push([
             snap.x_kpc[i] as f64,
             snap.y_kpc[i] as f64,
@@ -142,35 +142,49 @@ fn finite_mass(m: f64) -> f64 {
 }
 
 #[inline]
-fn dist_sq(p: [f64; 3], c: [f64; 3]) -> f64 {
+fn dist2_3(p: [f64; 3], c: [f64; 3]) -> f64 {
     let dx = p[0] - c[0];
     let dy = p[1] - c[1];
     let dz = p[2] - c[2];
     dx * dx + dy * dy + dz * dz
 }
 
-/// Mass-weighted mean of `vals` over all tracers; `None` when total mass is zero.
+/// Mass-weighted mean of all `vals`; `None` when total mass is zero.
 fn weighted_mean_all(vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
-    let (w, s) = vals
-        .par_iter()
-        .zip(mass.par_iter())
-        .map(|(&v, &m_raw)| {
+    let (w, s) = if vals.len() >= PAR_THRESHOLD {
+        vals.par_iter()
+            .zip(mass.par_iter())
+            .fold(
+                || (0.0_f64, [0.0_f64; 3]),
+                |(mut w, mut s), (&v, &m_raw)| {
+                    let m = finite_mass(m_raw);
+                    if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                        w += m;
+                        s[0] += m * v[0];
+                        s[1] += m * v[1];
+                        s[2] += m * v[2];
+                    }
+                    (w, s)
+                },
+            )
+            .reduce(
+                || (0.0_f64, [0.0_f64; 3]),
+                |a, b| (a.0 + b.0, [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]]),
+            )
+    } else {
+        let mut w = 0.0_f64;
+        let mut s = [0.0_f64; 3];
+        for (&v, &m_raw) in vals.iter().zip(mass.iter()) {
             let m = finite_mass(m_raw);
-            if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                (m, [m * v[0], m * v[1], m * v[2]])
-            } else {
-                (0.0, [0.0; 3])
+            if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                w += m;
+                s[0] += m * v[0];
+                s[1] += m * v[1];
+                s[2] += m * v[2];
             }
-        })
-        .reduce(
-            || (0.0, [0.0; 3]),
-            |a, b| {
-                (
-                    a.0 + b.0,
-                    [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]],
-                )
-            },
-        );
+        }
+        (w, s)
+    };
     (w > 0.0).then(|| {
         let inv_w = 1.0 / w;
         [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w]
@@ -179,26 +193,41 @@ fn weighted_mean_all(vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
 
 /// Mass-weighted mean of `vals` over tracer indices `idx`; `None` when total mass is zero.
 fn weighted_mean(idx: &[usize], vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
-    let (w, s) = idx
-        .par_iter()
-        .map(|&i| {
+    let (w, s) = if idx.len() >= PAR_THRESHOLD {
+        idx.par_iter()
+            .fold(
+                || (0.0_f64, [0.0_f64; 3]),
+                |(mut w, mut s), &i| {
+                    let m = finite_mass(mass[i]);
+                    let v = vals[i];
+                    if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                        w += m;
+                        s[0] += m * v[0];
+                        s[1] += m * v[1];
+                        s[2] += m * v[2];
+                    }
+                    (w, s)
+                },
+            )
+            .reduce(
+                || (0.0_f64, [0.0_f64; 3]),
+                |a, b| (a.0 + b.0, [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]]),
+            )
+    } else {
+        let mut w = 0.0_f64;
+        let mut s = [0.0_f64; 3];
+        for &i in idx {
             let m = finite_mass(mass[i]);
             let v = vals[i];
-            if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
-                (m, [m * v[0], m * v[1], m * v[2]])
-            } else {
-                (0.0, [0.0; 3])
+            if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                w += m;
+                s[0] += m * v[0];
+                s[1] += m * v[1];
+                s[2] += m * v[2];
             }
-        })
-        .reduce(
-            || (0.0, [0.0; 3]),
-            |a, b| {
-                (
-                    a.0 + b.0,
-                    [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]],
-                )
-            },
-        );
+        }
+        (w, s)
+    };
     (w > 0.0).then(|| {
         let inv_w = 1.0 / w;
         [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w]
@@ -207,20 +236,90 @@ fn weighted_mean(idx: &[usize], vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64;
 
 fn within_all(pos: &[[f64; 3]], c: [f64; 3], r: f64) -> Vec<usize> {
     let r2 = r * r;
-    (0..pos.len())
-        .into_par_iter()
-        .filter(|&i| dist_sq(pos[i], c) <= r2)
-        .collect()
+    if pos.len() >= PAR_THRESHOLD {
+        pos.par_iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (dist2_3(p, c) <= r2).then_some(i))
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for (i, &p) in pos.iter().enumerate() {
+            if dist2_3(p, c) <= r2 {
+                out.push(i);
+            }
+        }
+        out
+    }
 }
 
-fn within_into(idx: &[usize], pos: &[[f64; 3]], c: [f64; 3], r: f64, out: &mut Vec<usize>) {
+fn within_all_and_vsys(
+    pos: &[[f64; 3]],
+    vel: &[[f64; 3]],
+    mass: &[f64],
+    c: [f64; 3],
+    r: f64,
+) -> (Vec<usize>, [f64; 3]) {
     let r2 = r * r;
-    out.clear();
-    if idx.len() < 16_384 {
-        out.extend(idx.iter().copied().filter(|&i| dist_sq(pos[i], c) <= r2));
+    let (kin, w, s) = if pos.len() >= PAR_THRESHOLD {
+        pos.par_iter()
+            .enumerate()
+            .fold(
+                || (Vec::new(), 0.0_f64, [0.0_f64; 3]),
+                |(mut ids, mut w, mut s), (i, &p)| {
+                    if dist2_3(p, c) <= r2 {
+                        ids.push(i);
+                        let m = finite_mass(mass[i]);
+                        let v = vel[i];
+                        if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                            w += m;
+                            s[0] += m * v[0];
+                            s[1] += m * v[1];
+                            s[2] += m * v[2];
+                        }
+                    }
+                    (ids, w, s)
+                },
+            )
+            .reduce(
+                || (Vec::new(), 0.0_f64, [0.0_f64; 3]),
+                |(mut a_ids, aw, as_), (mut b_ids, bw, bs)| {
+                    if a_ids.len() < b_ids.len() {
+                        std::mem::swap(&mut a_ids, &mut b_ids);
+                    }
+                    a_ids.append(&mut b_ids);
+                    (
+                        a_ids,
+                        aw + bw,
+                        [as_[0] + bs[0], as_[1] + bs[1], as_[2] + bs[2]],
+                    )
+                },
+            )
     } else {
-        out.par_extend(idx.par_iter().copied().filter(|&i| dist_sq(pos[i], c) <= r2));
-    }
+        let mut ids = Vec::new();
+        let mut w = 0.0_f64;
+        let mut s = [0.0_f64; 3];
+        for (i, &p) in pos.iter().enumerate() {
+            if dist2_3(p, c) <= r2 {
+                ids.push(i);
+                let m = finite_mass(mass[i]);
+                let v = vel[i];
+                if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                    w += m;
+                    s[0] += m * v[0];
+                    s[1] += m * v[1];
+                    s[2] += m * v[2];
+                }
+            }
+        }
+        (ids, w, s)
+    };
+    let vsys = if w > 0.0 {
+        let inv_w = 1.0 / w;
+        [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w]
+    } else {
+        [0.0; 3]
+    };
+    (kin, vsys)
 }
 
 /// Solve the galaxy centre, systemic velocity and disk basis without modifying the snapshot.
@@ -233,59 +332,116 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
     let mut r = match opts.radius_kpc.filter(|r| r.is_finite() && *r > 0.0) {
         Some(r) => r,
         None => {
-            t.pos
-                .par_iter()
-                .map(|&p| {
-                    let d2 = dist_sq(p, c);
-                    if d2.is_finite() {
-                        d2
-                    } else {
-                        0.0
+            let max_d2 = if t.pos.len() >= PAR_THRESHOLD {
+                t.pos
+                    .par_iter()
+                    .map(|&p| {
+                        let d2 = dist2_3(p, c);
+                        if d2.is_finite() {
+                            d2
+                        } else {
+                            0.0
+                        }
+                    })
+                    .reduce(|| 0.0, f64::max)
+            } else {
+                let mut acc = 0.0_f64;
+                for &p in &t.pos {
+                    let d2 = dist2_3(p, c);
+                    if d2.is_finite() && d2 > acc {
+                        acc = d2;
                     }
-                })
-                .reduce(|| 0.0, f64::max)
-                .sqrt()
-                * 0.5
+                }
+                acc
+            };
+            max_d2.sqrt() * 0.5
         }
     };
     // Shrinking sphere: recompute the centroid inside r, shrink r by 2.5%, keep only members.
     let mut members = within_all(&t.pos, c, r);
-    let mut next_members = Vec::with_capacity(members.len());
+    let mut next_members = Vec::new();
     while members.len() >= MIN_TRACERS && r > MIN_RADIUS_KPC {
         match weighted_mean(&members, &t.pos, &t.mass) {
             Some(nc) => c = nc,
             None => break,
         }
         r *= SHRINK;
-        within_into(&members, &t.pos, c, r, &mut next_members);
-        std::mem::swap(&mut members, &mut next_members);
+        let r2 = r * r;
+        if members.len() >= PAR_THRESHOLD {
+            next_members.clear();
+            next_members.par_extend(
+                members
+                    .par_iter()
+                    .copied()
+                    .filter(|&i| dist2_3(t.pos[i], c) <= r2),
+            );
+            std::mem::swap(&mut members, &mut next_members);
+        } else {
+            members.retain(|&i| dist2_3(t.pos[i], c) <= r2);
+        }
     }
 
     // Cap the aperture so an early stop (sparse tracers) does not average over the whole box.
-    let kin = within_all(&t.pos, c, r.clamp(KIN_RADIUS_KPC, KIN_MAX_RADIUS_KPC));
-    let vsys = weighted_mean(&kin, &t.vel, &t.mass).unwrap_or([0.0; 3]);
-    let l = kin
-        .par_iter()
-        .map(|&i| {
+    let (kin, vsys) = within_all_and_vsys(
+        &t.pos,
+        &t.vel,
+        &t.mass,
+        c,
+        r.clamp(KIN_RADIUS_KPC, KIN_MAX_RADIUS_KPC),
+    );
+    let l = if kin.len() >= PAR_THRESHOLD {
+        kin.par_iter()
+            .fold(
+                || [0.0_f64; 3],
+                |mut acc, &i| {
+                    let m = finite_mass(t.mass[i]);
+                    if m > 0.0 {
+                        let p = t.pos[i];
+                        let vel = t.vel[i];
+                        let dx = p[0] - c[0];
+                        let dy = p[1] - c[1];
+                        let dz = p[2] - c[2];
+                        let vx = vel[0] - vsys[0];
+                        let vy = vel[1] - vsys[1];
+                        let vz = vel[2] - vsys[2];
+                        let jx = dy * vz - dz * vy;
+                        let jy = dz * vx - dx * vz;
+                        let jz = dx * vy - dy * vx;
+                        if jx.is_finite() && jy.is_finite() && jz.is_finite() {
+                            acc[0] += m * jx;
+                            acc[1] += m * jy;
+                            acc[2] += m * jz;
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(|| [0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]])
+    } else {
+        let mut acc = [0.0_f64; 3];
+        for &i in &kin {
             let m = finite_mass(t.mass[i]);
-            let d = [t.pos[i][0] - c[0], t.pos[i][1] - c[1], t.pos[i][2] - c[2]];
-            let v = [
-                t.vel[i][0] - vsys[0],
-                t.vel[i][1] - vsys[1],
-                t.vel[i][2] - vsys[2],
-            ];
-            let j = [
-                d[1] * v[2] - d[2] * v[1],
-                d[2] * v[0] - d[0] * v[2],
-                d[0] * v[1] - d[1] * v[0],
-            ];
-            if j.iter().all(|x| x.is_finite()) {
-                [m * j[0], m * j[1], m * j[2]]
-            } else {
-                [0.0; 3]
+            if m > 0.0 {
+                let p = t.pos[i];
+                let vel = t.vel[i];
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                let dz = p[2] - c[2];
+                let vx = vel[0] - vsys[0];
+                let vy = vel[1] - vsys[1];
+                let vz = vel[2] - vsys[2];
+                let jx = dy * vz - dz * vy;
+                let jy = dz * vx - dx * vz;
+                let jz = dx * vy - dy * vx;
+                if jx.is_finite() && jy.is_finite() && jz.is_finite() {
+                    acc[0] += m * jx;
+                    acc[1] += m * jy;
+                    acc[2] += m * jz;
+                }
             }
-        })
-        .reduce(|| [0.0; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+        }
+        acc
+    };
     // Keep the old major axis as the hint so a re-solve does not spin the face-on image.
     let [xhat, yhat, lhat] = build_orthonormal_frame(l, Some(snap.meta.xhat));
     Some(GalaxyFrame {
@@ -313,7 +469,13 @@ impl GasSnapshot {
         // Subtract in f64 so a ~1e4 kpc box coordinate keeps its f32 precision near the origin.
         let shift = |by: [f64; 3], x: &mut [f32], y: &mut [f32], z: &mut [f32]| {
             for (a, o) in [(x, by[0]), (y, by[1]), (z, by[2])] {
-                a.par_iter_mut().for_each(|v| *v = (*v as f64 - o) as f32);
+                if a.len() >= PAR_THRESHOLD {
+                    a.par_iter_mut().for_each(|v| *v = (*v as f64 - o) as f32);
+                } else {
+                    for v in a.iter_mut() {
+                        *v = (*v as f64 - o) as f32;
+                    }
+                }
             }
         };
         let (c, v) = (f.center_kpc, f.vsys_kms);
@@ -494,6 +656,136 @@ mod tests {
     }
 
     #[test]
+    fn frame_wave103c_golden_parity() {
+        let c0 = [23.5, -17.2, 41.8];
+        let l0 = [0.35, -0.45, 0.8215838362577492];
+        let v0 = [-65.0, 112.0, -28.0];
+        let s = tilted_disk(c0, l0, v0);
+
+        for tracer in [FrameTracer::ColdGas, FrameTracer::All] {
+            let got = solve_galaxy_frame(
+                &s,
+                &FrameOpts {
+                    tracer,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            // Unoptimized scalar reference shrinking-sphere solver.
+            let idx: Vec<usize> = if tracer == FrameTracer::ColdGas {
+                (0..s.len()).filter(|&i| s.nh_cm3[i] > COLD_NH_CM3).collect()
+            } else {
+                (0..s.len()).collect()
+            };
+            let pos: Vec<[f64; 3]> = idx
+                .iter()
+                .map(|&i| [s.x_kpc[i] as f64, s.y_kpc[i] as f64, s.z_kpc[i] as f64])
+                .collect();
+            let vel: Vec<[f64; 3]> = idx
+                .iter()
+                .map(|&i| [s.vx_kms[i] as f64, s.vy_kms[i] as f64, s.vz_kms[i] as f64])
+                .collect();
+            let mass: Vec<f64> = idx.iter().map(|&i| s.mass_msun[i] as f64).collect();
+            let mean_ref = |ids: &[usize], vals: &[[f64; 3]]| -> [f64; 3] {
+                let mut w = 0.0;
+                let mut acc = [0.0; 3];
+                for &i in ids {
+                    let m = finite_mass(mass[i]);
+                    let v = vals[i];
+                    if v.iter().all(|x| x.is_finite()) {
+                        w += m;
+                        for k in 0..3 {
+                            acc[k] += m * v[k];
+                        }
+                    }
+                }
+                [acc[0] / w, acc[1] / w, acc[2] / w]
+            };
+            let all: Vec<usize> = (0..pos.len()).collect();
+            let mut c = mean_ref(&all, &pos);
+            let mut r = all
+                .iter()
+                .map(|&i| {
+                    (pos[i][0] - c[0]).powi(2)
+                        + (pos[i][1] - c[1]).powi(2)
+                        + (pos[i][2] - c[2]).powi(2)
+                })
+                .fold(0.0_f64, f64::max)
+                .sqrt()
+                * 0.5;
+            let mut members: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    (pos[i][0] - c[0]).powi(2)
+                        + (pos[i][1] - c[1]).powi(2)
+                        + (pos[i][2] - c[2]).powi(2)
+                        <= r * r
+                })
+                .collect();
+            while members.len() >= MIN_TRACERS && r > MIN_RADIUS_KPC {
+                c = mean_ref(&members, &pos);
+                r *= SHRINK;
+                members.retain(|&i| {
+                    (pos[i][0] - c[0]).powi(2)
+                        + (pos[i][1] - c[1]).powi(2)
+                        + (pos[i][2] - c[2]).powi(2)
+                        <= r * r
+                });
+            }
+            let r_kin = r.clamp(KIN_RADIUS_KPC, KIN_MAX_RADIUS_KPC);
+            let kin: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    (pos[i][0] - c[0]).powi(2)
+                        + (pos[i][1] - c[1]).powi(2)
+                        + (pos[i][2] - c[2]).powi(2)
+                        <= r_kin * r_kin
+                })
+                .collect();
+            let vsys = mean_ref(&kin, &vel);
+            let mut l = [0.0; 3];
+            for &i in &kin {
+                let m = finite_mass(mass[i]);
+                let d = [pos[i][0] - c[0], pos[i][1] - c[1], pos[i][2] - c[2]];
+                let v = [vel[i][0] - vsys[0], vel[i][1] - vsys[1], vel[i][2] - vsys[2]];
+                l[0] += m * (d[1] * v[2] - d[2] * v[1]);
+                l[1] += m * (d[2] * v[0] - d[0] * v[2]);
+                l[2] += m * (d[0] * v[1] - d[1] * v[0]);
+            }
+            let [xhat, yhat, lhat] = build_orthonormal_frame(l, Some(s.meta.xhat));
+            let inc = lhat[2].clamp(-1.0, 1.0).acos().to_degrees();
+
+            assert_eq!(got.n_tracer, members.len());
+            for k in 0..3 {
+                assert!(
+                    (got.center_kpc[k] - c[k]).abs() <= 1e-12 * c[k].abs().max(1.0),
+                    "{tracer:?} center[{k}]"
+                );
+                assert!(
+                    (got.vsys_kms[k] - vsys[k]).abs() <= 1e-12 * vsys[k].abs().max(1.0),
+                    "{tracer:?} vsys[{k}]"
+                );
+                assert!(
+                    (got.xhat[k] - xhat[k]).abs() <= 1e-12,
+                    "{tracer:?} xhat[{k}]"
+                );
+                assert!(
+                    (got.yhat[k] - yhat[k]).abs() <= 1e-12,
+                    "{tracer:?} yhat[{k}]"
+                );
+                assert!(
+                    (got.lhat[k] - lhat[k]).abs() <= 1e-12,
+                    "{tracer:?} lhat[{k}]"
+                );
+            }
+            assert!((got.inclination_deg - inc).abs() <= 1e-12 * inc.abs().max(1.0));
+        }
+    }
+
+    #[test]
     fn golden_parity_solve_galaxy_frame_matches_reference_within_1e12() {
         let c0 = [23.5, -18.25, 44.75];
         let l0 = {
@@ -578,9 +870,14 @@ mod tests {
                 .iter()
                 .map(|&i| {
                     let p = pos[i];
-                    let d2 =
-                        (p[0] - ref_c[0]).powi(2) + (p[1] - ref_c[1]).powi(2) + (p[2] - ref_c[2]).powi(2);
-                    if d2.is_finite() { d2 } else { 0.0 }
+                    let d2 = (p[0] - ref_c[0]).powi(2)
+                        + (p[1] - ref_c[1]).powi(2)
+                        + (p[2] - ref_c[2]).powi(2);
+                    if d2.is_finite() {
+                        d2
+                    } else {
+                        0.0
+                    }
                 })
                 .fold(0.0_f64, f64::max)
                 .sqrt()
@@ -599,7 +896,11 @@ mod tests {
             let mut ref_l = [0.0_f64; 3];
             for &i in &ref_kin {
                 let m = finite_mass(mass[i]);
-                let d = [pos[i][0] - ref_c[0], pos[i][1] - ref_c[1], pos[i][2] - ref_c[2]];
+                let d = [
+                    pos[i][0] - ref_c[0],
+                    pos[i][1] - ref_c[1],
+                    pos[i][2] - ref_c[2],
+                ];
                 let v = [
                     vel[i][0] - ref_vsys[0],
                     vel[i][1] - ref_vsys[1],

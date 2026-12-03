@@ -263,19 +263,30 @@ impl GasFeatureSample {
 /// following Sutherland & Dopita (1993) / Wiersma et al. (2009) CIE shape.
 #[inline]
 pub fn approx_cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
-    let lt = temp_k.max(100.0).log10();
+    const LN_10: f64 = std::f64::consts::LN_10;
+    let t_safe = temp_k.max(100.0);
+    let lt = t_safe.log10();
     let z = if z_zsun.is_finite() {
         z_zsun.clamp(0.0, 10.0)
     } else {
         0.0
     };
     // H/He peak near logT ~ 4.2 + metal line bump near logT ~ 5.2 + bremsstrahlung > 6.5
-    let h_peak = 10.0_f64.powf(-21.6 - 5.5 * (lt - 4.25).powi(2));
-    let metal_peak = z * 10.0_f64.powf(-21.1 - 1.55 * (lt - 5.15).powi(2));
-    let fe_peak = z * 10.0_f64.powf(-22.1 - 1.8 * (lt - 6.10).powi(2));
-    let brem = 1.6e-27 * temp_k.max(100.0).sqrt();
-    let low_t = if lt < 4.0 {
-        z * 1e-26 * (temp_k / 1e3).clamp(0.05, 5.0)
+    let d_h = lt - 4.25;
+    let h_peak = ((-21.6 - 5.5 * d_h * d_h) * LN_10).exp();
+    let (metal_peak, fe_peak) = if z > 0.0 {
+        let d_m = lt - 5.15;
+        let d_fe = lt - 6.10;
+        (
+            z * ((-21.1 - 1.55 * d_m * d_m) * LN_10).exp(),
+            z * ((-22.1 - 1.8 * d_fe * d_fe) * LN_10).exp(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let brem = 1.6e-27 * t_safe.sqrt();
+    let low_t = if lt < 4.0 && z > 0.0 {
+        z * 1e-26 * (temp_k * 1e-3).clamp(0.05, 5.0)
     } else {
         0.0
     };
@@ -704,13 +715,34 @@ fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
+fn median_of_mut(tmp: &mut [f64]) -> f64 {
+    let n = tmp.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return tmp[0];
+    }
+    let mid = n / 2;
+    if n % 2 == 1 {
+        *tmp.select_nth_unstable_by(mid, f64::total_cmp).1
+    } else {
+        let (left, &mut hi, _) = tmp.select_nth_unstable_by(mid, f64::total_cmp);
+        let lo = left
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
+            .unwrap_or(hi);
+        0.5 * (lo + hi)
+    }
+}
+
 fn median_of(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
     let mut tmp = values.to_vec();
-    tmp.sort_by(|a, b| a.total_cmp(b));
-    sorted_quantile(&tmp, 0.5)
+    median_of_mut(&mut tmp)
 }
 
 /// Build standardized feature matrix using Z-score or robust Median/IQR scaling.
@@ -1926,6 +1958,7 @@ pub fn fit_gmm(
 }
 
 /// Evaluate the GMM inlier log-density $\log \mathcal{L}_{\rm in}(\mathbf{x})$ for sample `row`.
+#[cfg(test)]
 fn gmm_log_density(gmm: &GmmFit, row: &[f64]) -> f64 {
     let d = row.len();
     let d_log_2pi = (d as f64) * (2.0 * PI).ln();
@@ -2152,7 +2185,7 @@ pub fn isolation_c_factor(n: usize) -> f64 {
 
 fn build_iso_tree(
     mat: &StandardizedMatrix,
-    indices: &[usize],
+    indices: &mut [usize],
     depth: usize,
     max_depth: usize,
     rng: &mut SplitMix64,
@@ -2175,7 +2208,7 @@ fn build_iso_tree(
         let feat = (start_f + offset) % d;
         let mut min_v = f64::INFINITY;
         let mut max_v = f64::NEG_INFINITY;
-        for &idx in indices {
+        for &idx in indices.iter() {
             let v = mat.row(idx)[feat];
             if v < min_v {
                 min_v = v;
@@ -2186,18 +2219,18 @@ fn build_iso_tree(
         }
         if (max_v - min_v) > 1e-9 {
             let split_value = min_v + rng.next_f64() * (max_v - min_v);
-            let mut left_idx = Vec::new();
-            let mut right_idx = Vec::new();
-            for &idx in indices {
-                if mat.row(idx)[feat] < split_value {
-                    left_idx.push(idx);
-                } else {
-                    right_idx.push(idx);
+            // Zero-allocation in-place partition of `indices` into `< split_value` and `>= split_value`.
+            let mut split_pos = 0usize;
+            for i in 0..indices.len() {
+                if mat.row(indices[i])[feat] < split_value {
+                    indices.swap(split_pos, i);
+                    split_pos += 1;
                 }
             }
-            if !left_idx.is_empty() && !right_idx.is_empty() {
-                let left = Box::new(build_iso_tree(mat, &left_idx, depth + 1, max_depth, rng));
-                let right = Box::new(build_iso_tree(mat, &right_idx, depth + 1, max_depth, rng));
+            if split_pos > 0 && split_pos < indices.len() {
+                let (left_idx, right_idx) = indices.split_at_mut(split_pos);
+                let left = Box::new(build_iso_tree(mat, left_idx, depth + 1, max_depth, rng));
+                let right = Box::new(build_iso_tree(mat, right_idx, depth + 1, max_depth, rng));
                 return IsoNode::Internal {
                     split_feature: feat,
                     split_value,
@@ -2213,19 +2246,24 @@ fn build_iso_tree(
     }
 }
 
-fn iso_path_length(node: &IsoNode, row: &[f64], depth: usize) -> f64 {
-    match node {
-        IsoNode::External { size } => (depth as f64) + isolation_c_factor(*size),
-        IsoNode::Internal {
-            split_feature,
-            split_value,
-            left,
-            right,
-        } => {
-            if row[*split_feature] < *split_value {
-                iso_path_length(left, row, depth + 1)
-            } else {
-                iso_path_length(right, row, depth + 1)
+#[inline]
+fn iso_path_length(mut node: &IsoNode, row: &[f64]) -> f64 {
+    let mut depth = 0usize;
+    loop {
+        match node {
+            IsoNode::External { size } => return (depth as f64) + isolation_c_factor(*size),
+            IsoNode::Internal {
+                split_feature,
+                split_value,
+                left,
+                right,
+            } => {
+                depth += 1;
+                node = if row[*split_feature] < *split_value {
+                    left
+                } else {
+                    right
+                };
             }
         }
     }
@@ -2264,20 +2302,17 @@ pub fn compute_isolation_forest_scores(
                     sub_idx.push(pool[i]);
                 }
             }
-            build_iso_tree(mat, &sub_idx, 0, max_depth, &mut rng)
+            build_iso_tree(mat, &mut sub_idx, 0, max_depth, &mut rng)
         })
         .collect();
 
+    let neg_ln2_over_trees_c = -std::f64::consts::LN_2 / ((trees.len() as f64) * c_psi);
     (0..n)
         .into_par_iter()
         .map(|i| {
             let row = mat.row(i);
-            let mean_h = trees
-                .iter()
-                .map(|tr| iso_path_length(tr, row, 0))
-                .sum::<f64>()
-                / (trees.len() as f64);
-            (2.0_f64.powf(-mean_h / c_psi)).clamp(0.0, 1.0)
+            let sum_h: f64 = trees.iter().map(|tr| iso_path_length(tr, row)).sum();
+            (sum_h * neg_ln2_over_trees_c).exp().clamp(0.0, 1.0)
         })
         .collect()
 }
@@ -2325,58 +2360,98 @@ pub fn compute_bayesian_outlier_probabilities(
 ) -> (Vec<f64>, Vec<f64>) {
     let n = mat.n_samples;
     let d = mat.n_features;
+    let k = gmm.k;
     let eps = outlier_prior.clamp(1e-4, 0.45);
     let sig_out = outlier_sigma.clamp(1.8, 12.0);
     let var_out = sig_out * sig_out;
+    let inv_var_out = 1.0 / var_out;
+    let inv_d = 1.0 / (d.max(1) as f64);
     let log_eps = eps.ln();
     let log_1_minus_eps = (1.0 - eps).ln();
+    let d_log_2pi = (d as f64) * (2.0 * PI).ln();
     let d_log_2pi_var = (d as f64) * (2.0 * PI * var_out).ln();
 
-    // Compute robust center of standardized data for broad outlier distribution
+    // Compute robust center of standardized data for broad outlier distribution in O(N) per feature
     let mut out_mean = vec![0.0; d];
+    let mut col_buf = Vec::with_capacity(n);
     for (j, om_j) in out_mean.iter_mut().enumerate() {
-        let mut col: Vec<f64> = (0..n).map(|i| mat.row(i)[j]).collect();
-        col.sort_by(|a, b| a.total_cmp(b));
-        *om_j = sorted_quantile(&col, 0.5);
+        col_buf.clear();
+        for i in 0..n {
+            col_buf.push(mat.row(i)[j]);
+        }
+        *om_j = median_of_mut(&mut col_buf);
+    }
+
+    // Hoist per-component log-normalizations and inverse variances out of the O(N) sample loop
+    let mut comp_log_norm = Vec::with_capacity(k);
+    let mut comp_inv_vars = Vec::with_capacity(k * d);
+    let mut comp_inv_vars_maha = Vec::with_capacity(k * d);
+    for c in 0..k {
+        let lw = gmm.weights[c].max(1e-12).ln();
+        let mut log_det = 0.0;
+        for &raw_v in gmm.diag_vars[c].iter().take(d) {
+            let v = raw_v.max(1e-3);
+            log_det += v.ln();
+            comp_inv_vars.push(1.0 / v);
+            comp_inv_vars_maha.push(1.0 / raw_v.max(0.05));
+        }
+        comp_log_norm.push(lw - 0.5 * (d_log_2pi + log_det));
     }
 
     let results: Vec<(f64, f64)> = (0..n)
         .into_par_iter()
-        .map(|i| {
-            let row = mat.row(i);
-            let log_l_in = gmm_log_density(gmm, row);
-            let mut quad_out = 0.0;
-            for j in 0..d {
-                let df = row[j] - out_mean[j];
-                quad_out += (df * df) / var_out;
-            }
-            let log_l_out = -0.5 * (d_log_2pi_var + quad_out);
-
-            let a = log_eps + log_l_out;
-            let b = log_1_minus_eps + log_l_in;
-            let denom = log_sum_exp(&[a, b]);
-            let p_out = (a - denom).exp().clamp(0.0, 1.0);
-
-            // Minimum Mahalanobis distance to nearest GMM component in sigma units
-            let mut min_maha = f64::INFINITY;
-            for c in 0..gmm.k {
-                let mut q = 0.0;
+        .map_init(
+            || Vec::with_capacity(k),
+            |terms, i| {
+                let row = mat.row(i);
+                terms.clear();
+                let mut min_maha_sq = f64::INFINITY;
+                for c in 0..k {
+                    let mean_c = &gmm.means[c];
+                    let base = c * d;
+                    let inv_v = &comp_inv_vars[base..base + d];
+                    let inv_vm = &comp_inv_vars_maha[base..base + d];
+                    let mut quad = 0.0;
+                    let mut q_maha = 0.0;
+                    for j in 0..d {
+                        let df = row[j] - mean_c[j];
+                        let df2 = df * df;
+                        quad += df2 * inv_v[j];
+                        q_maha += df2 * inv_vm[j];
+                    }
+                    terms.push(comp_log_norm[c] - 0.5 * quad);
+                    if q_maha < min_maha_sq {
+                        min_maha_sq = q_maha;
+                    }
+                }
+                let log_l_in = log_sum_exp(terms);
+                let mut quad_out = 0.0;
                 for j in 0..d {
-                    let v = gmm.diag_vars[c][j].max(0.05);
-                    let df = row[j] - gmm.means[c][j];
-                    q += (df * df) / v;
+                    let df = row[j] - out_mean[j];
+                    quad_out += df * df;
                 }
-                let m = (q / (d.max(1) as f64)).sqrt();
-                if m < min_maha {
-                    min_maha = m;
-                }
-            }
-            (p_out, min_maha.min(30.0))
-        })
+                let log_l_out = -0.5 * (d_log_2pi_var + quad_out * inv_var_out);
+
+                let a = log_eps + log_l_out;
+                let b = log_1_minus_eps + log_l_in;
+                let denom = log_sum_exp(&[a, b]);
+                let p_out = (a - denom).exp().clamp(0.0, 1.0);
+                let min_maha = if min_maha_sq.is_finite() {
+                    (min_maha_sq * inv_d).sqrt()
+                } else {
+                    f64::INFINITY
+                };
+                (p_out, min_maha.min(30.0))
+            },
+        )
         .collect();
 
-    let p_out = results.iter().map(|r| r.0).collect();
-    let sigmas = results.iter().map(|r| r.1).collect();
+    let mut p_out = Vec::with_capacity(n);
+    let mut sigmas = Vec::with_capacity(n);
+    for (p, s) in results {
+        p_out.push(p);
+        sigmas.push(s);
+    }
     (p_out, sigmas)
 }
 
@@ -4091,5 +4166,101 @@ mod tests {
         let fit = fit_dbscan(&mat, Some(1.6), Some(6));
         assert_eq!(fit.n_clusters, 3);
         assert!(fit.n_noise < 10);
+    }
+
+    #[test]
+    fn test_ml_phase_space_perf_batch46_golden_parity() {
+        // 1. approx_cooling_lambda_cgs exp(x * LN_10) parity against 10.0_f64.powf(x)
+        for &temp in &[300.0, 1.5e4, 1.4e5, 1.2e6, 5.0e7] {
+            for &z in &[0.0, 0.3, 1.0, 3.0] {
+                let got = approx_cooling_lambda_cgs(temp, z);
+                let lt = temp.max(100.0).log10();
+                let zc = z.clamp(0.0, 10.0);
+                let ref_v = (10.0_f64.powf(-21.6 - 5.5 * (lt - 4.25).powi(2))
+                    + zc * 10.0_f64.powf(-21.1 - 1.55 * (lt - 5.15).powi(2))
+                    + zc * 10.0_f64.powf(-22.1 - 1.8 * (lt - 6.10).powi(2))
+                    + 1.6e-27 * temp.max(100.0).sqrt()
+                    + if lt < 4.0 {
+                        zc * 1e-26 * (temp / 1e3).clamp(0.05, 5.0)
+                    } else {
+                        0.0
+                    })
+                .max(1e-28);
+                assert!(
+                    (got - ref_v).abs() <= 1e-12 * ref_v.abs().max(1e-30),
+                    "cooling parity mismatch at T={temp}, Z={z}: got={got}, ref={ref_v}"
+                );
+            }
+        }
+
+        // 2. compute_bayesian_outlier_probabilities hoisted GMM density vs direct gmm_log_density
+        let mut rng = SplitMix64::new(0xB46_0046);
+        let n = 96usize;
+        let d = 4usize;
+        let mut data = Vec::with_capacity(n * d);
+        for i in 0..n {
+            let c = if i < 84 { (i % 3) as f64 * 2.8 } else { 11.0 };
+            for j in 0..d {
+                data.push(c + (j as f64) * 0.3 + rng.next_gaussian() * 0.45);
+            }
+        }
+        let mat = StandardizedMatrix {
+            n_samples: n,
+            n_features: d,
+            features: MlFeatureId::ALL[..d].to_vec(),
+            centers: vec![0.0; d],
+            scales: vec![1.0; d],
+            data,
+        };
+        let gmm = fit_gmm(&mat, 3, GmmCovariance::Diagonal, 42);
+        let (p_opt, s_opt) = compute_bayesian_outlier_probabilities(&mat, &gmm, 0.05, 4.0);
+
+        let var_out = 16.0_f64;
+        let log_eps = 0.05_f64.ln();
+        let log_1m_eps = 0.95_f64.ln();
+        let d_log_2pi_var = (d as f64) * (2.0 * PI * var_out).ln();
+        let mut out_mean = vec![0.0; d];
+        for (j, om_j) in out_mean.iter_mut().enumerate() {
+            let mut col: Vec<f64> = (0..n).map(|i| mat.row(i)[j]).collect();
+            col.sort_by(|a, b| a.total_cmp(b));
+            *om_j = sorted_quantile(&col, 0.5);
+        }
+        for i in 0..n {
+            let row = mat.row(i);
+            let log_l_in = gmm_log_density(&gmm, row);
+            let quad_out: f64 = (0..d).map(|j| (row[j] - out_mean[j]).powi(2) / var_out).sum();
+            let a = log_eps - 0.5 * (d_log_2pi_var + quad_out);
+            let b = log_1m_eps + log_l_in;
+            let p_ref = (a - log_sum_exp(&[a, b])).exp().clamp(0.0, 1.0);
+            let mut min_m = f64::INFINITY;
+            for c in 0..gmm.k {
+                let q: f64 = (0..d)
+                    .map(|j| (row[j] - gmm.means[c][j]).powi(2) / gmm.diag_vars[c][j].max(0.05))
+                    .sum();
+                min_m = min_m.min((q / (d as f64)).sqrt());
+            }
+            let s_ref = min_m.min(30.0);
+            assert!(
+                (p_opt[i] - p_ref).abs() <= 1e-12 * p_ref.max(1.0),
+                "p_out mismatch at i={i}: opt={}, ref={p_ref}",
+                p_opt[i]
+            );
+            assert!(
+                (s_opt[i] - s_ref).abs() <= 1e-12 * s_ref.max(1.0),
+                "sigma mismatch at i={i}: opt={}, ref={s_ref}",
+                s_opt[i]
+            );
+        }
+
+        // 3. Isolation forest in-place partition & exp(-ln2 * h / c) produces finite, deterministic scores
+        let iso1 = compute_isolation_forest_scores(&mat, 32, 99);
+        let iso2 = compute_isolation_forest_scores(&mat, 32, 99);
+        assert_eq!(iso1, iso2);
+        let mean_inlier: f64 = iso1[..84].iter().sum::<f64>() / 84.0;
+        let mean_outlier: f64 = iso1[84..].iter().sum::<f64>() / 12.0;
+        assert!(
+            mean_outlier > mean_inlier,
+            "outliers should score higher than inliers: {mean_outlier} vs {mean_inlier}"
+        );
     }
 }
