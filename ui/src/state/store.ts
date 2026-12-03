@@ -370,8 +370,8 @@ export class StudioStore {
         dust: true,
         dustLaw: 'skirt',
         dustOpacity: 1.0,
-        virialShell: true,
-        sightline: true,
+        virialShell: false,
+        sightline: false,
         boundingBox: true,
       },
       transfer: {
@@ -684,6 +684,12 @@ export class StudioStore {
 
   toggleSpectraPane(): LayoutMode {
     const next: LayoutMode = this.state.layoutMode === '3d' ? 'split' : '3d';
+    this.patch({ layoutMode: next });
+    return next;
+  }
+
+  toggleSplitView(fallbackMode: '3d' | 'spectra' = '3d'): LayoutMode {
+    const next: LayoutMode = this.state.layoutMode === 'split' ? fallbackMode : 'split';
     this.patch({ layoutMode: next });
     return next;
   }

@@ -410,14 +410,14 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
     assert.match(uiSrc('components/SplitPane.ts'), /setAttribute\('role', 'tabpanel'\)/);
   });
 
-  it('Codex P2: workspace tab selection and SplitPane tabpanel semantics stay synchronized across layout transitions', () => {
-    // resolveEffectiveWorkspaceTab maps split/spectra layout transitions cleanly
+  it('Codex P2: workspace tab selection stays predictable and SplitPane tabpanel semantics stay synchronized across layout transitions', () => {
+    // resolveEffectiveWorkspaceTab never silently hijacks the active workspace tab based on layoutMode
     assert.equal(resolveEffectiveWorkspaceTab('cgm', 'split'), 'cgm');
     assert.equal(resolveEffectiveWorkspaceTab('cgm', '3d'), 'cgm');
-    assert.equal(resolveEffectiveWorkspaceTab('cgm', 'spectra'), 'spectra');
+    assert.equal(resolveEffectiveWorkspaceTab('cgm', 'spectra'), 'cgm');
     assert.equal(resolveEffectiveWorkspaceTab('spectra', 'spectra'), 'spectra');
-    assert.equal(resolveEffectiveWorkspaceTab('spectra', 'split'), 'cgm');
-    assert.equal(resolveEffectiveWorkspaceTab('spectra', '3d'), 'cgm');
+    assert.equal(resolveEffectiveWorkspaceTab('spectra', 'split'), 'spectra');
+    assert.equal(resolveEffectiveWorkspaceTab('spectra', '3d'), 'spectra');
     assert.equal(resolveEffectiveWorkspaceTab('fits', 'spectra'), 'fits');
     assert.equal(resolveEffectiveWorkspaceTab('studio', 'spectra'), 'studio');
 

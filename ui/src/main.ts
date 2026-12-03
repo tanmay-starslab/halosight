@@ -72,6 +72,8 @@ import {
 import {
   buildMainWindowUrl,
   isPopoutSearch,
+  isSplitViewActive,
+  resolveEffectiveSplitLayout,
   type WorkspaceId,
   workspaceRouter,
 } from './state/workspaceRouter';
@@ -96,7 +98,7 @@ import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
 import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
-import { store } from './state/store';
+import { parseWorkspaceHash, store } from './state/store';
 import {
   isEditableShortcutTarget,
   UndoHistoryStack,
@@ -1164,6 +1166,19 @@ function bootstrap(): void {
     onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
+    onToggleSplitView: () => {
+      const activeWs = workspaceRouter.getActive();
+      const splitActive = isSplitViewActive(activeWs, store.get().layoutMode);
+      uisfx.play(splitActive ? 'toggle-off' : 'toggle-on');
+      if (splitActive) {
+        store.patch({ layoutMode: '3d' });
+      } else {
+        if (activeWs !== 'cgm') {
+          activateWorkspace('cgm');
+        }
+        store.patch({ layoutMode: 'split' });
+      }
+    },
     onSelectWorkspace: (ws) => activateWorkspace(ws),
     onPopOutWorkspace: (ws) => popOutWorkspace(ws),
   });
@@ -3352,9 +3367,6 @@ function bootstrap(): void {
         applyPaletteFromParam,
         openLabByDeepLinkId,
         activateWorkspace,
-        setPrevCgmLayoutMode: (mode) => {
-          prevCgmLayoutMode = mode;
-        },
       });
       return new m.ProjectBundleModal({
         captureCurrentBundle: handlers.captureCurrentBundle,
@@ -4427,7 +4439,8 @@ function bootstrap(): void {
           railCollapsed: preset.railCollapsed,
         };
         if (preset.activeField) patch.activeField = preset.activeField;
-        if (typeof preset.autoOrbit === 'boolean') patch.autoOrbit = preset.autoOrbit;
+        // Never stop an active orbit when switching workspace presets; only explicit user orbit toggles stop orbit.
+        if (preset.autoOrbit === true && !st.autoOrbit) patch.autoOrbit = true;
         store.patch(patch);
         if (preset.layoutMode === 'split') {
           split.setRatio(preset.splitRatio, true);
@@ -5574,16 +5587,10 @@ function bootstrap(): void {
     return studioWorkspacePromise;
   };
 
-  let prevCgmLayoutMode: 'split' | '3d' | 'spectra' = store.get().layoutMode;
-
   activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => {
     const st = store.get();
     if (ws !== 'cgm' && st.uiMode === 'explorer') {
       setUiMode('research', { silentToast: true });
-    }
-    const prevWs = workspaceRouter.getActive();
-    if (prevWs === 'cgm' && ws !== 'cgm') {
-      prevCgmLayoutMode = store.get().layoutMode;
     }
 
     const isPopoutActive = document.documentElement.dataset.popout === 'true';
@@ -5624,37 +5631,13 @@ function bootstrap(): void {
     }
 
     if (ws === 'spectra') {
-      if (store.get().layoutMode !== 'spectra') {
-        store.patch({ layoutMode: 'spectra' });
-      }
       setActiveRightTab(spectra.el, 'spectra');
-    } else if (ws === 'cgm') {
-      const targetLayout = prevCgmLayoutMode === 'spectra' ? 'split' : prevCgmLayoutMode;
-      if (store.get().layoutMode !== targetLayout) {
-        store.patch({ layoutMode: targetLayout });
-      }
     }
 
     requestAnimationFrame(() => {
       handleResize();
     });
   };
-
-  store.subscribe((st) => {
-    const activeWs = workspaceRouter.getActive();
-    const isPopoutActive = document.documentElement.dataset.popout === 'true';
-    if (activeWs === 'cgm' && st.layoutMode === 'spectra') {
-      if (prevCgmLayoutMode === 'spectra') {
-        prevCgmLayoutMode = 'split';
-      }
-      workspaceRouter.setActive('spectra', { updateUrl: false, popout: isPopoutActive });
-      document.documentElement.dataset.workspace = 'spectra';
-    } else if (activeWs === 'spectra' && st.layoutMode !== 'spectra') {
-      prevCgmLayoutMode = st.layoutMode;
-      workspaceRouter.setActive('cgm', { updateUrl: false, popout: isPopoutActive });
-      document.documentElement.dataset.workspace = 'cgm';
-    }
-  });
 
   popOutWorkspace = (ws?: WorkspaceId) => {
     const target = ws ?? workspaceRouter.getActive();
@@ -6198,15 +6181,17 @@ function bootstrap(): void {
           break;
         case 'menu:layout-split':
           uisfx.play('select');
+          if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
           store.patch({ layoutMode: 'split' });
           break;
         case 'menu:layout-3d':
           uisfx.play('select');
+          if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
           store.patch({ layoutMode: '3d' });
           break;
         case 'menu:layout-spectra':
           uisfx.play('select');
-          store.patch({ layoutMode: 'spectra' });
+          if (workspaceRouter.getActive() !== 'spectra') activateWorkspace('spectra');
           break;
         case 'menu:tab-analysis':
           uisfx.play('select');
@@ -6495,19 +6480,22 @@ function bootstrap(): void {
       }
       if (e.code === 'Digit1' || e.key === '1') {
         e.preventDefault();
-        if (st.layoutMode !== 'split') uisfx.play('select');
+        if (st.layoutMode !== 'split' || workspaceRouter.getActive() !== 'cgm') uisfx.play('select');
+        if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
         store.patch({ layoutMode: 'split' });
         return;
       }
       if (e.code === 'Digit2' || e.key === '2') {
         e.preventDefault();
-        if (st.layoutMode !== '3d') uisfx.play('select');
+        if (st.layoutMode !== '3d' || workspaceRouter.getActive() !== 'cgm') uisfx.play('select');
+        if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
         store.patch({ layoutMode: '3d' });
         return;
       }
       if (e.code === 'Digit3' || e.key === '3') {
         e.preventDefault();
-        if (st.layoutMode !== 'spectra') uisfx.play('select');
+        if (st.layoutMode !== 'spectra' || workspaceRouter.getActive() !== 'spectra') uisfx.play('select');
+        if (workspaceRouter.getActive() !== 'spectra') activateWorkspace('spectra');
         store.patch({ layoutMode: 'spectra' });
         return;
       }
@@ -6589,7 +6577,10 @@ function bootstrap(): void {
       e.preventDefault();
       applyCameraPreset('reset');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'v') {
-      if (st.layoutMode !== '3d' && getActiveRightTab(spectra.el) === 'spectra') {
+      if (
+        resolveEffectiveSplitLayout(workspaceRouter.getActive(), st.layoutMode) !== '3d' &&
+        getActiveRightTab(spectra.el) === 'spectra'
+      ) {
         e.preventDefault();
         const nextMode = spectra.toggleSpectraViewMode();
         showToast(
@@ -6642,7 +6633,7 @@ function bootstrap(): void {
       // When a comparison reference is pinned and user is in Spectra Focus (or right pane focused),
       // B cycles Overlay -> Δ Diff -> Blink (or toggles blink frame); otherwise B toggles 3D ROI Probe.
       const inRightPane =
-        st.layoutMode === 'spectra' ||
+        resolveEffectiveSplitLayout(workspaceRouter.getActive(), st.layoutMode) === 'spectra' ||
         Boolean(!e.fromIframe && target?.closest('.spectra-root, .analysis-root'));
       if (getPinnedRef() && inRightPane) {
         if (getCompareMode() === 'blink') {
@@ -6766,8 +6757,11 @@ function bootstrap(): void {
 
   // Activate URL-selected workspace (?workspace=cgm|fits|spectra|studio) on boot
   const initialWs = workspaceRouter.getActive();
+  const hashLayout = parseWorkspaceHash().layoutMode;
   if (initialWs !== 'cgm') {
     activateWorkspace(initialWs, { updateUrl: false });
+  } else if (hashLayout === 'spectra') {
+    activateWorkspace('spectra', { updateUrl: false });
   } else {
     document.documentElement.dataset.workspace = 'cgm';
   }
