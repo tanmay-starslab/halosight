@@ -1,3 +1,4 @@
+import '../../styles/spectra-caliper-overlay.css';
 import { getPhysicalRayBounds, type VelocityXcorrResult } from '../../api/coreClient';
 import { escapeLatex } from '../../lib/exportUtils';
 import {

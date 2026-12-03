@@ -63,10 +63,11 @@ def find_cargo() -> str:
     found = shutil.which("cargo")
     if found:
         return found
-    candidates = [
-        Path("/scratch/tsingh65/.cargo/bin/cargo"),
-        Path.home() / ".cargo" / "bin" / "cargo",
-    ]
+    candidates: list[Path] = []
+    cargo_home = os.environ.get("CARGO_HOME", "").strip()
+    if cargo_home:
+        candidates.append(Path(cargo_home) / "bin" / "cargo")
+    candidates.append(Path.home() / ".cargo" / "bin" / "cargo")
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)

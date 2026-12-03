@@ -70,6 +70,8 @@ describe('UI minute-bug audit regressions', () => {
       readUi('styles/settings-modal.css'),
       readUi('styles/remote-compute-modal.css'),
       readUi('styles/scaling-explorer-modal.css'),
+      readUi('styles/spectra-caliper-overlay.css'),
+      readUi('styles/velocity-stack-xcorr.css'),
     ].join('\n');
 
     assert.match(

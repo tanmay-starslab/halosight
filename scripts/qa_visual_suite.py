@@ -8291,12 +8291,30 @@ def run_suite(args: argparse.Namespace) -> int:
                         _step_live_rpc_ws_bridge,
                     )
 
-                    # Step 52: Real-Simulation Live Inspector API (POST /api/simulation/inspect on real Sol datasets)
-                    real_sim_fire_dir = Path("/scratch/tsingh65/FIRE/snapdir_600")
-                    real_sim_fire_shard0 = Path("/scratch/tsingh65/FIRE/snapdir_600/snapshot_600.0.hdf5")
-                    real_sim_tng50 = Path("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5")
-                    real_sim_fits = Path(
-                        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits"
+                    # Step 52: Real-Simulation Live Inspector API (POST /api/simulation/inspect on optional local datasets)
+                    qa_data_dir = os.environ.get("CGS_QA_DATA_DIR", "").strip()
+                    qa_data_root = Path(qa_data_dir) if qa_data_dir else None
+
+                    def _opt_qa_path(env_key: str, rel_subpath: str) -> Path | None:
+                        val = os.environ.get(env_key, "").strip()
+                        if val:
+                            return Path(val)
+                        if qa_data_root is not None:
+                            return qa_data_root / rel_subpath
+                        return None
+
+                    real_sim_fire_dir = _opt_qa_path("HALOSIGHT_QA_FIRE_DIR", "FIRE/snapdir_600")
+                    real_sim_fire_shard0 = (
+                        real_sim_fire_dir / "snapshot_600.0.hdf5"
+                        if real_sim_fire_dir is not None
+                        else None
+                    )
+                    real_sim_tng50 = _opt_qa_path(
+                        "HALOSIGHT_QA_TNG50_CUTOUT", "FIRE_FINESST/cutout_590218.hdf5"
+                    )
+                    real_sim_fits = _opt_qa_path(
+                        "HALOSIGHT_QA_FITS_CUBE",
+                        "FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
                     )
 
                     def _extract_sim_inspect_metrics(payload: dict[str, Any]) -> dict[str, Any]:
@@ -8404,10 +8422,14 @@ def run_suite(args: argparse.Namespace) -> int:
                         }
 
                     real_inspect_targets: list[tuple[str, Path, dict[str, Any]]] = [
-                        ("fire2_snapdir", real_sim_fire_dir, {"expect_shards": 8, "expect_pt014": True}),
-                        ("fire2_shard0", real_sim_fire_shard0, {"expect_shards": 8, "expect_pt014": True}),
-                        ("tng50_cutout", real_sim_tng50, {"expect_pt014": True}),
-                        ("fits_3d_cube", real_sim_fits, {"expect_fits": True}),
+                        (label, path, checks)
+                        for label, path, checks in [
+                            ("fire2_snapdir", real_sim_fire_dir, {"expect_shards": 8, "expect_pt014": True}),
+                            ("fire2_shard0", real_sim_fire_shard0, {"expect_shards": 8, "expect_pt014": True}),
+                            ("tng50_cutout", real_sim_tng50, {"expect_pt014": True}),
+                            ("fits_3d_cube", real_sim_fits, {"expect_fits": True}),
+                        ]
+                        if path is not None
                     ]
                     present_inspect_targets = [t for t in real_inspect_targets if t[1].exists()]
 
