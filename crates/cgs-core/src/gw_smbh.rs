@@ -19,6 +19,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 // ============================================================================
@@ -434,12 +436,19 @@ pub fn planck18_comoving_distance_mpc(z: f64) -> f64 {
     let z_clamped = z.max(1e-6);
     let n = 200usize;
     let dz = z_clamped / (n as f64);
-    let mut sum = 1.0 / planck18_e_z(0.0) + 1.0 / planck18_e_z(z_clamped);
-    for i in 1..n {
-        let zi = (i as f64) * dz;
-        let w = if i % 2 == 0 { 2.0 } else { 4.0 };
-        sum += w / planck18_e_z(zi);
+    let mut sum_odd = 0.0_f64;
+    let mut sum_even = 0.0_f64;
+    let mut i = 1usize;
+    while i < n - 1 {
+        sum_odd += 1.0 / planck18_e_z((i as f64) * dz);
+        sum_even += 1.0 / planck18_e_z(((i + 1) as f64) * dz);
+        i += 2;
     }
+    sum_odd += 1.0 / planck18_e_z(((n - 1) as f64) * dz);
+    let sum = 1.0 / planck18_e_z(0.0)
+        + 1.0 / planck18_e_z(z_clamped)
+        + 4.0 * sum_odd
+        + 2.0 * sum_even;
     let integral = sum * dz / 3.0;
     let c_kms = C_SI * 1e-3;
     (c_kms / PLANCK18_H0) * integral
@@ -459,12 +468,16 @@ pub fn planck18_lookback_time_gyr(z: f64) -> f64 {
     let n = 200usize;
     let dz = z_clamped / (n as f64);
     let f = |zi: f64| 1.0 / ((1.0 + zi) * planck18_e_z(zi));
-    let mut sum = f(0.0) + f(z_clamped);
-    for i in 1..n {
-        let zi = (i as f64) * dz;
-        let w = if i % 2 == 0 { 2.0 } else { 4.0 };
-        sum += w * f(zi);
+    let mut sum_odd = 0.0_f64;
+    let mut sum_even = 0.0_f64;
+    let mut i = 1usize;
+    while i < n - 1 {
+        sum_odd += f((i as f64) * dz);
+        sum_even += f(((i + 1) as f64) * dz);
+        i += 2;
     }
+    sum_odd += f(((n - 1) as f64) * dz);
+    let sum = f(0.0) + f(z_clamped) + 4.0 * sum_odd + 2.0 * sum_even;
     let integral = sum * dz / 3.0;
     let h0_s = PLANCK18_H0 * 1e3 / MPC_M;
     let t_h_gyr = 1.0 / (h0_s * GYR_S);
@@ -565,12 +578,16 @@ pub fn peters_coalescence_time_s(m1_msun: f64, m2_msun: f64, a0_m: f64, e0: f64)
         let omx2 = 1.0 - x2;
         x.powf(29.0 / 19.0) * (1.0 + k * x2).powf(1181.0 / 2299.0) / (omx2 * omx2.sqrt())
     };
-    let mut sum = integrand(0.0) + integrand(e);
-    for i in 1..n {
-        let xi = (i as f64) * h;
-        let w = if i % 2 == 0 { 2.0 } else { 4.0 };
-        sum += w * integrand(xi);
+    let mut sum_odd = 0.0_f64;
+    let mut sum_even = 0.0_f64;
+    let mut i = 1usize;
+    while i < n - 1 {
+        sum_odd += integrand((i as f64) * h);
+        sum_even += integrand(((i + 1) as f64) * h);
+        i += 2;
     }
+    sum_odd += integrand(((n - 1) as f64) * h);
+    let sum = integrand(0.0) + integrand(e) + 4.0 * sum_odd + 2.0 * sum_even;
     let integral = sum * h / 3.0;
     t_circ * factor * integral
 }
@@ -1061,10 +1078,20 @@ pub fn compute_hardening_evolution(
     let ln_a_end = a_end_m.ln();
     let dln_a = (ln_a_start - ln_a_end) / ((n_steps - 1) as f64);
 
-    // Environmental hardening rates depend only on `a_m`, not on eccentricity `e`.
-    // Separating env_rates(a_m) allows RK4 k2/k3 (same a_mid) and k4/next-k1 (same a_next)
-    // to share environmental rate evaluations without redundant exp()/powf(0.2) calls.
-    let eval_env_rates = |a_m: f64| -> (f64, f64, f64, f64, f64, &'static str) {
+    // Precompute e-independent environmental rates and circular GW timescale at a given separation a_m.
+    // Sharing these across k2/k3 (same midpoint a) and k4->next k1 eliminates ~60% of exp/powf/div work.
+    #[derive(Clone, Copy)]
+    struct EnvRatesAtA {
+        t_df: f64,
+        t_lc: f64,
+        t_gas: f64,
+        rate_env: f64,
+        max_env_rate: f64,
+        env_regime: &'static str,
+        inv_t_gw_circ: f64,
+    }
+
+    let env_at_a = |a_m: f64| -> EnvRatesAtA {
         let t_df = t_df_fn(a_m);
         let t_lc = t_lc_fn(a_m);
         let t_gas = t_gas_fn(a_m);
@@ -1080,28 +1107,36 @@ pub fn compute_hardening_evolution(
         } else {
             "Dynamical Friction"
         };
-        (t_df, t_lc, t_gas, rate_env, max_env_rate, env_regime)
+        let a = a_m.max(1.0);
+        let a2 = a * a;
+        let inv_t_gw_circ = 1.0 / (t_gw_circ_4coeff * (a2 * a2));
+        EnvRatesAtA {
+            t_df,
+            t_lc,
+            t_gas,
+            rate_env,
+            max_env_rate,
+            env_regime,
+            inv_t_gw_circ,
+        }
     };
 
-    let derivs_with_env =
-        |a_m: f64, rate_env: f64, max_env_rate: f64, env_regime: &'static str, e: f64|
-         -> (f64, f64, &'static str) {
-            let e_clamped = e.clamp(0.0, 0.995);
-            let t_gw = t_gw_fn(a_m, e_clamped);
-            let rate_gw = 1.0 / t_gw;
-            let t_eff = 1.0 / (rate_env + rate_gw);
-            let regime = if rate_gw >= max_env_rate {
-                "GW Inspiral"
-            } else {
-                env_regime
-            };
-            let de_du = if e_clamped > 0.0 {
-                -(t_eff * rate_gw) * peters_de_dlna(e_clamped)
-            } else {
-                0.0
-            };
-            (t_eff, de_du, regime)
+    let derivs_with_env = |env: EnvRatesAtA, e: f64| -> (f64, f64, &'static str) {
+        let e_clamped = e.clamp(0.0, 0.995);
+        let rate_gw = env.inv_t_gw_circ * peters_eccentricity_enhancement(e_clamped);
+        let t_eff = 1.0 / (env.rate_env + rate_gw);
+        let de_du = if e_clamped > 0.0 {
+            -(t_eff * rate_gw) * peters_de_dlna(e_clamped)
+        } else {
+            0.0
         };
+        let regime = if rate_gw >= env.max_env_rate {
+            "GW Inspiral"
+        } else {
+            env.env_regime
+        };
+        (t_eff, de_du, regime)
+    };
 
     let mut track = Vec::with_capacity(n_steps);
     let mut t_cum_s = 0.0;
@@ -1122,47 +1157,29 @@ pub fn compute_hardening_evolution(
     let inv_pc_m = 1.0 / PC_M;
 
     let mut a_curr = a_start_m;
-    let mut env_curr = eval_env_rates(a_curr);
+    let mut env_curr = env_at_a(a_curr);
 
     for i in 0..n_steps {
         if i > 0 {
-            let mut a_sub = a_curr;
-            let mut env_sub = env_curr;
             for _ in 0..RK4_SUBSTEPS {
-                let a_mid = a_sub * half_step_ratio;
-                let a_next = a_sub * full_step_ratio;
-                let env_mid = eval_env_rates(a_mid);
-                let env_next = eval_env_rates(a_next);
+                let a_mid = a_curr * half_step_ratio;
+                let a_next = a_curr * full_step_ratio;
+                let env_mid = env_at_a(a_mid);
+                let env_next = env_at_a(a_next);
 
-                let (k1_t, k1_e, _) =
-                    derivs_with_env(a_sub, env_sub.3, env_sub.4, env_sub.5, e_curr);
-                let (k2_t, k2_e, regime_mid) = derivs_with_env(
-                    a_mid,
-                    env_mid.3,
-                    env_mid.4,
-                    env_mid.5,
-                    (e_curr + half_h * k1_e).clamp(0.0, 0.995),
-                );
-                let (k3_t, k3_e, _) = derivs_with_env(
-                    a_mid,
-                    env_mid.3,
-                    env_mid.4,
-                    env_mid.5,
-                    (e_curr + half_h * k2_e).clamp(0.0, 0.995),
-                );
-                let (k4_t, k4_e, _) = derivs_with_env(
-                    a_next,
-                    env_next.3,
-                    env_next.4,
-                    env_next.5,
-                    (e_curr + h * k3_e).clamp(0.0, 0.995),
-                );
+                let (k1_t, k1_e, _) = derivs_with_env(env_curr, e_curr);
+                let (k2_t, k2_e, regime_mid) =
+                    derivs_with_env(env_mid, (e_curr + half_h * k1_e).clamp(0.0, 0.995));
+                let (k3_t, k3_e, _) =
+                    derivs_with_env(env_mid, (e_curr + half_h * k2_e).clamp(0.0, 0.995));
+                let (k4_t, k4_e, _) =
+                    derivs_with_env(env_next, (e_curr + h * k3_e).clamp(0.0, 0.995));
 
                 let dt_sub = h_over_6 * (k1_t + 2.0 * k2_t + 2.0 * k3_t + k4_t);
                 e_curr = (e_curr + h_over_6 * (k1_e + 2.0 * k2_e + 2.0 * k3_e + k4_e))
                     .clamp(0.0, 0.995);
-                a_sub = a_next;
-                env_sub = env_next;
+                a_curr = a_next;
+                env_curr = env_next;
 
                 t_cum_s += dt_sub;
                 match regime_mid {
@@ -1172,30 +1189,27 @@ pub fn compute_hardening_evolution(
                     _ => t_gw_acc += dt_sub,
                 }
             }
-            a_curr = a_sub;
-            env_curr = env_sub;
         }
 
-        let a_m = a_curr;
-        let (t_df, t_lc, t_gas, _rate_env, max_env_rate, env_regime) = env_curr;
-        let t_gw = t_gw_fn(a_m, e_curr);
-        let regime = if (1.0 / t_gw) >= max_env_rate {
+        let rate_gw = env_curr.inv_t_gw_circ * peters_eccentricity_enhancement(e_curr);
+        let t_gw = 1.0 / rate_gw;
+        let regime = if rate_gw >= env_curr.max_env_rate {
             "GW Inspiral"
         } else {
-            env_regime
+            env_curr.env_regime
         };
 
         // Keplerian GW frequency f_GW = 2 * f_orb = (1/pi) * sqrt(G M / a^3)
-        let f_gw = inv_pi * (gm_tot_m3_s2 / (a_m * a_m * a_m)).sqrt();
+        let f_gw = inv_pi * (gm_tot_m3_s2 / (a_curr * a_curr * a_curr)).sqrt();
 
         track.push(HardeningTrackPoint {
             time_gyr: t_cum_s * inv_gyr_s,
-            separation_pc: a_m * inv_pc_m,
+            separation_pc: a_curr * inv_pc_m,
             freq_gw_hz: f_gw,
             regime: regime.to_string(),
-            t_df_gyr: (t_df * inv_gyr_s).min(1e6),
-            t_lc_gyr: (t_lc * inv_gyr_s).min(1e6),
-            t_gas_gyr: (t_gas * inv_gyr_s).min(1e6),
+            t_df_gyr: (env_curr.t_df * inv_gyr_s).min(1e6),
+            t_lc_gyr: (env_curr.t_lc * inv_gyr_s).min(1e6),
+            t_gas_gyr: (env_curr.t_gas * inv_gyr_s).min(1e6),
             t_gw_gyr: (t_gw * inv_gyr_s).min(1e6),
         });
     }
@@ -1355,22 +1369,30 @@ pub fn compute_recoil_and_counterpart(
     // Synthetic post-merger multi-band EM counterpart lightcurve over t in [0.01, 100] * t_delay
     let t_delay_yr = (flare_delay_days / 365.25).max(1e-4);
     let mut lightcurve = Vec::with_capacity(64);
+    let ln10 = std::f64::consts::LN_10;
+    let ln_065 = 0.65_f64.ln();
+    let ln_42 = 4.2_f64.ln();
+    let inv_42 = 1.0 / 4.2;
+    let uv_scale = 1.6 * flare_peak_xray;
     for i in 0..64 {
         let frac = (i as f64) / 63.0;
-        let t_yr = t_delay_yr * 10.0_f64.powf(-1.4 + 3.2 * frac);
-        let u = t_yr / t_delay_yr;
+        let ln_u = (-1.4 + 3.2 * frac) * ln10;
+        let u = ln_u.exp();
+        let t_yr = t_delay_yr * u;
 
         // X-ray prompt cavity refill + recoil shock rise/decay
-        let x_env = (u.powf(1.8) / (1.0 + u.powf(3.0))).max(1e-4);
+        let u3 = u * u * u;
+        let x_env = ((1.8 * ln_u).exp() / (1.0 + u3)).max(1e-4);
         let l_xray = (flare_peak_xray * (0.04 + 1.85 * x_env)).max(1e34);
 
         // UV / optical thermal disk + recoil-bound broad-line afterglow (slower decay)
-        let uv_env = (u.powf(1.2) / (1.0 + (0.65 * u).powf(2.1))).max(1e-4);
-        let l_uv = (1.6 * flare_peak_xray * (0.06 + 1.35 * uv_env)).max(1e34);
+        let uv_env = ((1.2 * ln_u).exp() / (1.0 + (2.1 * (ln_u + ln_065)).exp())).max(1e-4);
+        let l_uv = (uv_scale * (0.06 + 1.35 * uv_env)).max(1e34);
 
         // Radio jet / CGM bow-shock synchrotron afterglow peaks ~4x later
-        let ur = u / 4.2;
-        let r_env = (ur.powf(1.5) / (1.0 + ur.powf(2.4))).max(1e-4);
+        let ur = u * inv_42;
+        let ln_ur = ln_u - ln_42;
+        let r_env = ((ur * ur.sqrt()) / (1.0 + (2.4 * ln_ur).exp())).max(1e-4);
         let l_radio = (radio_afterglow * (0.05 + 2.1 * r_env)).max(1e32);
 
         lightcurve.push(EmLightcurvePoint {
@@ -1588,13 +1610,12 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
     let r_g_m = gm_tot / (C_SI * C_SI);
     let inv_r_g_m = 1.0 / r_g_m;
     let pi_one_plus_z = PI * (1.0 + redshift);
-    let mc_s = mc_z.max(1e-6) * T_SUN_S;
-    let f_gw_tau_coeff = (1.0 / PI) * (5.0_f64 / 256.0).powf(0.375) * mc_s.powf(-0.625);
-    let mut tau_yr = 1.0e4_f64;
     let tau_yr_step = (-8.0 * std::f64::consts::LN_10 / 63.0).exp();
+    let f_gw_step = tau_yr_step.powf(-0.375);
+    let mut tau_yr = 1.0e4_f64;
+    let mut f_circ = circular_gw_freq_hz(mc_z, tau_yr * YR_S);
     for _ in 0..64 {
-        let tau_s = (tau_yr * YR_S).max(1e-3);
-        let f = (f_gw_tau_coeff * tau_s.powf(-0.375)).min(f_ring);
+        let f = f_circ.min(f_ring);
         let pi_f_src = pi_one_plus_z * f;
         let a_m = (gm_tot / (pi_f_src * pi_f_src)).cbrt();
         let hc = phenom.eval(f);
@@ -1605,6 +1626,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
             h_c: hc,
         });
         tau_yr *= tau_yr_step;
+        f_circ *= f_gw_step;
     }
 
     let (hardening, hardening_track) =
@@ -1736,49 +1758,56 @@ pub fn get_gw_smbh_benchmarks() -> GwBenchmarksBundle {
         })
         .collect();
 
-    // LISA Mass-Redshift Horizon Map (equal-mass q = 1, 24 mass bins x 16 redshift bins)
-    let n_m = 24usize;
-    let n_z = 16usize;
-    let log10_mtot_grid: Vec<f64> = (0..n_m)
-        .map(|i| 3.5 + 5.5 * (i as f64) / ((n_m - 1) as f64))
-        .collect();
-    let redshift_grid: Vec<f64> = (0..n_z)
-        .map(|j| 10.0_f64.powf(-1.2 + 2.4 * (j as f64) / ((n_z - 1) as f64)))
-        .collect();
-    let mut snr_grid = Vec::with_capacity(n_m * n_z);
-    for &z in &redshift_grid {
-        let dl = planck18_luminosity_distance_mpc(z);
-        for &lm in &log10_mtot_grid {
-            let mtot = 10.0_f64.powf(lm);
-            let m1 = 0.5 * mtot;
-            let mc_z = (1.0 + z) * chirp_mass_msun(m1, m1);
-            let mtot_z = (1.0 + z) * mtot;
-            let f_start = circular_gw_freq_hz(mc_z, 4.0 * YR_S).clamp(1.0e-5, 0.5);
-            let snr = matched_filter_snr(
-                f_start,
-                1.0,
-                96,
-                mc_z,
-                mtot_z,
-                0.25,
-                dl,
-                0.0,
-                0.0,
-                lisa_sn_hz_inv,
-            );
-            snr_grid.push(snr);
-        }
-    }
+    // LISA Mass-Redshift Horizon Map (equal-mass q = 1, 24 mass bins x 16 redshift bins),
+    // cached via OnceLock since the grid is completely deterministic and input-independent.
+    static HORIZON_MAP: OnceLock<HorizonMapGrid> = OnceLock::new();
+    let lisa_horizon_map = HORIZON_MAP
+        .get_or_init(|| {
+            let n_m = 24usize;
+            let n_z = 16usize;
+            let log10_mtot_grid: Vec<f64> = (0..n_m)
+                .map(|i| 3.5 + 5.5 * (i as f64) / ((n_m - 1) as f64))
+                .collect();
+            let redshift_grid: Vec<f64> = (0..n_z)
+                .map(|j| 10.0_f64.powf(-1.2 + 2.4 * (j as f64) / ((n_z - 1) as f64)))
+                .collect();
+            let mut snr_grid = Vec::with_capacity(n_m * n_z);
+            for &z in &redshift_grid {
+                let dl = planck18_luminosity_distance_mpc(z);
+                for &lm in &log10_mtot_grid {
+                    let mtot = 10.0_f64.powf(lm);
+                    let m1 = 0.5 * mtot;
+                    let mc_z = (1.0 + z) * chirp_mass_msun(m1, m1);
+                    let mtot_z = (1.0 + z) * mtot;
+                    let f_start = circular_gw_freq_hz(mc_z, 4.0 * YR_S).clamp(1.0e-5, 0.5);
+                    let snr = matched_filter_snr(
+                        f_start,
+                        1.0,
+                        96,
+                        mc_z,
+                        mtot_z,
+                        0.25,
+                        dl,
+                        0.0,
+                        0.0,
+                        lisa_sn_hz_inv,
+                    );
+                    snr_grid.push(snr);
+                }
+            }
+            HorizonMapGrid {
+                log10_mtot_grid,
+                redshift_grid,
+                snr_grid,
+            }
+        })
+        .clone();
 
     GwBenchmarksBundle {
         presets,
         pta_sgwb_benchmarks,
         nanograv15_free_spectrum,
-        lisa_horizon_map: HorizonMapGrid {
-            log10_mtot_grid,
-            redshift_grid,
-            snr_grid,
-        },
+        lisa_horizon_map,
         references: gw_smbh_bibtex_refs(),
     }
 }
@@ -1835,34 +1864,48 @@ pub fn gw_smbh_bibtex_refs() -> Vec<GwBibtexRef> {
 // ============================================================================
 
 pub fn format_gw_smbh_csv(res: &GwSmbhAnalysisResult) -> String {
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(4096 + res.strain_curve.len() * 64);
     out.push_str("# Cosmic Gas Studio - Wave 54B GW SMBH Binary & Multi-Messenger Summary\n");
-    out.push_str(&format!("# Preset: {} ({})\n", res.preset_label, res.preset_id));
-    out.push_str(&format!(
-        "# M1={:.4e} Msun, M2={:.4e} Msun, q={:.4}, Mc={:.4e} Msun, z={:.4}, DL={:.2} Mpc\n",
-        res.m1_msun, res.m2_msun, res.mass_ratio_q, res.chirp_mass_msun, res.redshift, res.luminosity_distance_mpc
-    ));
-    out.push_str(&format!(
-        "# SNR_LISA={:.2}, SNR_LVK={:.2}, PTA_CW_ratio={:.4}, v_kick={:.1} km/s, v_esc={:.1} km/s, t_hard_tot={:.3} Gyr\n",
+    let _ = writeln!(out, "# Preset: {} ({})", res.preset_label, res.preset_id);
+    let _ = writeln!(
+        out,
+        "# M1={:.4e} Msun, M2={:.4e} Msun, q={:.4}, Mc={:.4e} Msun, z={:.4}, DL={:.2} Mpc",
+        res.m1_msun,
+        res.m2_msun,
+        res.mass_ratio_q,
+        res.chirp_mass_msun,
+        res.redshift,
+        res.luminosity_distance_mpc
+    );
+    let _ = writeln!(
+        out,
+        "# SNR_LISA={:.2}, SNR_LVK={:.2}, PTA_CW_ratio={:.4}, v_kick={:.1} km/s, v_esc={:.1} km/s, t_hard_tot={:.3} Gyr",
         res.snr_lisa,
         res.snr_lvk,
         res.pta_cw_strain_ratio,
         res.recoil.v_kick_kms,
         res.recoil.v_esc_kms,
         res.hardening.t_total_gyr
-    ));
+    );
     out.push_str("freq_hz,h_c_binary,h_n_lisa,h_n_pta,h_n_lvk,h_c_sgwb\n");
     for pt in &res.strain_curve {
-        let opt = |v: Option<f64>| v.map(|x| format!("{x:.6e}")).unwrap_or_default();
-        out.push_str(&format!(
-            "{:.6e},{:.6e},{},{},{},{}\n",
-            pt.freq_hz,
-            pt.h_c_binary,
-            opt(pt.h_n_lisa),
-            opt(pt.h_n_pta),
-            opt(pt.h_n_lvk),
-            opt(pt.h_c_sgwb)
-        ));
+        let _ = write!(out, "{:.6e},{:.6e},", pt.freq_hz, pt.h_c_binary);
+        if let Some(x) = pt.h_n_lisa {
+            let _ = write!(out, "{x:.6e}");
+        }
+        out.push(',');
+        if let Some(x) = pt.h_n_pta {
+            let _ = write!(out, "{x:.6e}");
+        }
+        out.push(',');
+        if let Some(x) = pt.h_n_lvk {
+            let _ = write!(out, "{x:.6e}");
+        }
+        out.push(',');
+        if let Some(x) = pt.h_c_sgwb {
+            let _ = write!(out, "{x:.6e}");
+        }
+        out.push('\n');
     }
     out
 }
@@ -2575,5 +2618,81 @@ mod tests {
         assert!(
             (res.hardening.t_gw_at_agw_gyr - agw_ref_gyr).abs() / agw_ref_gyr.max(1e-30) <= 1e-12
         );
+    }
+
+    #[test]
+    fn wave106b_gw_smbh_rk4_snr_horizon_and_lightcurve_golden_parity() {
+        // 1. Branch-free Simpson comoving distance & lookback time match direct Simpson reference
+        for &z in &[0.09_f64, 0.5, 1.0, 3.0, 7.0] {
+            let dc = planck18_comoving_distance_mpc(z);
+            let n = 200usize;
+            let dz = z / (n as f64);
+            let mut sum = 1.0 / planck18_e_z(0.0) + 1.0 / planck18_e_z(z);
+            for i in 1..n {
+                let w = if i % 2 == 0 { 2.0 } else { 4.0 };
+                sum += w / planck18_e_z((i as f64) * dz);
+            }
+            let dc_ref = (C_SI * 1e-3 / PLANCK18_H0) * sum * dz / 3.0;
+            let rel = (dc - dc_ref).abs() / dc_ref;
+            assert!(rel <= 1e-12, "D_C parity z={z}: rel={rel:.3e}");
+        }
+
+        // 2. Multiplicative matched-filter SNR matches direct exp(ln_lo + i*dln) reference
+        let res = analyze_gw_smbh_binary(&GwSmbhAnalysisRequest::default());
+        let phenom = PhenomACache::new(
+            res.chirp_mass_z_msun,
+            (1.0 + res.redshift) * res.m_tot_msun,
+            res.eta,
+            res.luminosity_distance_mpc,
+            res.eccentricity,
+            (res.spin_a1 * res.spin_tilt_deg.to_radians().cos()
+                + res.mass_ratio_q * res.spin_a2 * (0.85 * res.spin_tilt_deg.to_radians()).cos())
+                / (1.0 + res.mass_ratio_q),
+        );
+        let f_lo = res.f_lisa_4yr_start_hz.clamp(1.0e-5, 0.5);
+        let hi = 1.0_f64.min(phenom.f3 * 1.02);
+        let dln = (hi.ln() - f_lo.ln()) / 359.0;
+        let mut rho2_ref = 0.0_f64;
+        let mut prev = 0.0_f64;
+        for i in 0..360 {
+            let f = (f_lo.ln() + (i as f64) * dln).exp();
+            let sn = lisa_sn_hz_inv(f);
+            let val = if sn.is_finite() && sn > 0.0 {
+                let hc = phenom.eval(f);
+                (hc * hc) / (f * sn)
+            } else {
+                0.0
+            };
+            if i > 0 {
+                rho2_ref += 0.5 * (prev + val) * dln;
+            }
+            prev = val;
+        }
+        let snr_ref = rho2_ref.max(0.0).sqrt();
+        let rel_snr = (res.snr_lisa - snr_ref).abs() / snr_ref.max(1e-30);
+        assert!(rel_snr <= 1e-12, "LISA SNR parity: rel={rel_snr:.3e}");
+
+        // 3. EM lightcurve shared-ln_u matches powf reference & cached horizon map is deterministic
+        let (recoil, lc) = compute_recoil_and_counterpart(1e6, 0.6e6, 0.7, 0.5, 35.0, 120.0, 0.2);
+        assert_eq!(lc.len(), 64);
+        let t_delay_yr = (recoil.flare_delay_days / 365.25).max(1e-4);
+        let u_mid = 10.0_f64.powf(-1.4 + 3.2 * (32.0 / 63.0));
+        assert!(
+            ((lc[32].time_yr - t_delay_yr * u_mid) / (t_delay_yr * u_mid)).abs() <= 1e-12,
+            "EM lightcurve time_yr parity mismatch"
+        );
+        let x_env = (u_mid.powf(1.8) / (1.0 + u_mid.powf(3.0))).max(1e-4);
+        let lx_ref = (recoil.flare_peak_xray_erg_s * (0.04 + 1.85 * x_env))
+            .max(1e34)
+            .log10();
+        assert!(
+            (lc[32].log10_l_xray_erg_s - lx_ref).abs() <= 1e-12,
+            "EM lightcurve parity mismatch"
+        );
+        let b1 = get_gw_smbh_benchmarks();
+        let b2 = get_gw_smbh_benchmarks();
+        assert_eq!(b1.lisa_horizon_map.snr_grid, b2.lisa_horizon_map.snr_grid);
+        let csv = format_gw_smbh_csv(&res);
+        assert!(csv.contains("freq_hz,h_c_binary,h_n_lisa,h_n_pta,h_n_lvk,h_c_sgwb\n"));
     }
 }

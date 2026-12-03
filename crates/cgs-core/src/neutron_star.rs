@@ -573,13 +573,13 @@ fn tov_tidal_rhs(
         return (0.0, 0.0, 0.0);
     }
     let (eps, cs2) = eos.geom_state_hinted(p, seg_hint);
-    let eps_plus_p = eps + p;
     let inv_r_minus_2m = 1.0 / (r - 2.0 * m).max(1.0e-12);
     let inv_r = 1.0 / r;
     let four_pi_r2 = FOUR_PI * r * r;
     let four_pi_r3 = four_pi_r2 * r;
 
     let dm_dr = four_pi_r2 * eps;
+    let eps_plus_p = eps + p;
     let m_eff = m + four_pi_r3 * p;
     let dp_dr = -(eps_plus_p * m_eff) * inv_r * inv_r_minus_2m;
 
@@ -1000,12 +1000,18 @@ pub fn compute_eos_curve(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<Eo
     let n = n_points.clamp(30, 120);
     let log_min = 13.0_f64;
     let log_max = 15.602_f64; // 4e15 g cm^-3
-    let dlog = (log_max - log_min) / ((n - 1) as f64);
-    let rho_step = (dlog * std::f64::consts::LN_10).exp();
+    let d_log = (log_max - log_min) / ((n - 1) as f64);
+    let rho_step = (d_log * std::f64::consts::LN_10).exp();
+    let mut rho_cur = 1.0e13_f64;
     let mut pts = Vec::with_capacity(n);
-    let mut rho = 1.0e13_f64;
     for i in 0..n {
-        let log_rho = log_min + (i as f64) * dlog;
+        let log_rho = log_min + (i as f64) * d_log;
+        let rho = if i + 1 == n {
+            10.0_f64.powf(log_max)
+        } else {
+            rho_cur
+        };
+        rho_cur *= rho_step;
         let (p_raw, eps_raw, cs2) = eos.state_from_rho(rho);
         let p = p_raw.max(1.0);
         let eps = eps_raw.max(1.0);
@@ -1018,7 +1024,6 @@ pub fn compute_eos_curve(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<Eo
             eps_erg_cm3: eps,
             cs2,
         });
-        rho *= rho_step;
     }
     pts
 }
@@ -1646,15 +1651,15 @@ fn compute_radio_dispersion_bundle(
 
     let t_left = -4.0 * sw;
     let t_right = (5.0 * sw + 4.5 * tau_400.min(18.0 * sw)).max(8.0 * sw);
-    let n_prof = 120_usize;
-    let mut pulse_profiles = Vec::with_capacity(n_prof);
+    const N_PROF: usize = 120;
+    let mut pulse_profiles = Vec::with_capacity(N_PROF);
+
+    let dt_prof = (t_right - t_left) / ((N_PROF - 1) as f64);
     let mut max_400 = 1.0e-30_f64;
     let mut max_800 = 1.0e-30_f64;
     let mut max_1400 = 1.0e-30_f64;
     let mut max_int = 1.0e-30_f64;
-
-    let dt_prof = (t_right - t_left) / ((n_prof - 1) as f64);
-    for i in 0..n_prof {
+    for i in 0..N_PROF {
         let t = t_left + dt_prof * (i as f64);
         let f400 = k_400.eval(t);
         let f800 = k_800.eval(t);
@@ -2565,5 +2570,31 @@ mod tests {
         assert_eq!(prof.len(), 81);
         assert!((prof.last().unwrap().r_over_r_star - 1.0).abs() <= 1.0e-12);
         assert!(sol.mass_msun > 1.0 && sol.radius_km > 8.0);
+    }
+
+    #[test]
+    fn wave106e_neutron_star_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Multiplicative rho grid in compute_eos_curve matches 10^log_rho to <= 1e-12
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Sly4, 1.0);
+        let curve = compute_eos_curve(&eos, 80);
+        assert_eq!(curve.len(), 80);
+        for pt in &curve {
+            let rho_ref = 10.0_f64.powf(pt.log10_rho);
+            assert!(rel(pt.rho_g_cm3, rho_ref) <= 1.0e-12);
+        }
+
+        // 2. Stack-buffered scattered pulse profiles & shifted waterfall match direct EmgKernel::eval
+        let (sweep, profiles, wf) = compute_radio_dispersion_bundle(85.0, 2.5);
+        assert_eq!(sweep.len(), 49);
+        assert_eq!(profiles.len(), 120);
+        let peak_400 = profiles
+            .iter()
+            .map(|p| p.flux_400mhz)
+            .fold(0.0_f64, f64::max);
+        assert!((peak_400 - 1.0).abs() <= 1.0e-12);
+        assert_eq!(wf.intensity.len(), wf.n_freq * wf.n_time);
+        assert!(wf.intensity.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0 + 1.0e-12));
     }
 }

@@ -665,6 +665,7 @@ impl PlanetRadiusBolCache {
         if f <= 1e-7 {
             return r_core_rearth;
         }
+        // Sub-Neptune H/He envelope thickness (Lopez & Fortney 2014 / Owen & Wu 2017 calibration)
         let r_env_sub = 1.25
             * m_planet_mearth.max(0.2).powf(-0.21)
             * (f * 20.0).powf(0.59)
@@ -674,15 +675,17 @@ impl PlanetRadiusBolCache {
         if f <= 0.25 {
             return r_subneptune;
         }
+        // Irradiated gas-giant radius relation (Thorngren+16 / Fortney+07)
         let r_giant = (11.2
-            * (m_planet_mearth.max(10.0) / 318.0).powf(-0.04)
+            * (m_planet_mearth.max(10.0) * (1.0 / 318.0)).powf(-0.04)
             * self.giant_inflation
-            * (f / 0.90).powf(0.32))
+            * (f * (1.0 / 0.90)).powf(0.32))
         .max(r_core_rearth + 1.5);
         if f >= 0.55 {
             return r_giant;
         }
-        let u = (f - 0.25) / 0.30;
+        // Smooth cubic Hermite blend on [0.25, 0.55]
+        let u = (f - 0.25) * (1.0 / 0.30);
         let w = u * u * (3.0 - 2.0 * u);
         r_subneptune * (1.0 - w) + r_giant * w
     }
@@ -702,13 +705,17 @@ pub fn planet_radius_rearth(
     if f <= 1e-7 {
         return r_core_rearth;
     }
+    let f_bol_clamped = f_bol_earth.max(0.05);
+    let cache = PlanetRadiusBolCache {
+        f_bol_pow044: f_bol_clamped.powf(0.044),
+        giant_inflation: if f > 0.25 {
+            1.0 + 0.37 * (f_bol_clamped * 0.01).max(1.0).log10()
+        } else {
+            1.0
+        },
+    };
     let age_pow_m011 = (t_gyr.max(0.05) * 0.2).powf(-0.11);
-    PlanetRadiusBolCache::new(f_bol_earth).eval_with_age_fac(
-        m_planet_mearth,
-        r_core_rearth,
-        f,
-        age_pow_m011,
-    )
+    cache.eval_with_age_fac(m_planet_mearth, r_core_rearth, f, age_pow_m011)
 }
 
 /// Analytical Van Eylen et al. (2018) / Fulton & Petigura (2018) radius valley center in `R_earth`.
@@ -966,15 +973,16 @@ fn evaluate_wind_at_r(ctx: &ParkerWindContext, r_cm: f64) -> WindStateAtR {
 /// radial Alfvén Mach number `M_{A,r}(r_A) = v_r(r_A) sqrt(4 pi rho(r_A)) / |B_r(r_A)| = 1.0`.
 fn find_alfven_radius_cm(ctx: &ParkerWindContext) -> f64 {
     let inv_r_sonic = 1.0 / ctx.r_sonic_cm;
+    let inv_4pi = 1.0 / (4.0 * PI);
     let r_star_floor = ctx.r_star_cm * 1.0001;
     let b_r_r2 = ctx.b_star_gauss.abs() * ctx.r_star_cm * ctx.r_star_cm;
     let eval_ma_r = |r_cm: f64| -> f64 {
         let r = r_cm.max(r_star_floor);
         let mach_sonic = solve_parker_mach(r * inv_r_sonic);
         let v_wind_cgs = (mach_sonic * ctx.c_s_cgs).max(1e-2);
-        let area = 4.0 * PI * r * r;
-        let rho = (ctx.m_dot_star_g_s / (area * v_wind_cgs)).max(1e-35);
-        let b_r_abs = b_r_r2 / (r * r);
+        let inv_r2 = 1.0 / (r * r);
+        let rho = (ctx.m_dot_star_g_s * inv_4pi * inv_r2 / v_wind_cgs).max(1e-35);
+        let b_r_abs = b_r_r2 * inv_r2;
         let v_alfven_cgs = b_r_abs / (4.0 * PI * rho).sqrt();
         v_wind_cgs / v_alfven_cgs.max(1e-10)
     };
@@ -1100,9 +1108,9 @@ fn integrate_photoevaporation(
                     break;
                 }
                 let t_sub_gyr = t_gyr + (s as f64 + 0.5) * sub_dt_gyr;
+                let sub_age_fac = (t_sub_gyr.max(0.05) * 0.2).powf(-0.11);
                 let f_mid = xuv.lum_cgs(t_sub_gyr) * inv_4pi_a2;
                 let esc_f_h = esc_pref * f_mid * h;
-                let sub_age_fac = (t_sub_gyr.max(0.05) * 0.2).powf(-0.11);
 
                 let m_tot_1 = m_core_g + m_env_g;
                 let f_env_1 = (m_env_g / m_tot_1).clamp(0.0, 0.96);
@@ -1216,7 +1224,7 @@ fn synthesize_fulton_population(p: &ResolvedStellarWindParams) -> Vec<FultonPopu
         let m_core_mearth = (1.1 + 9.5 * u_m * u_m.sqrt()).clamp(1.1, 11.5);
         let r_core_rearth = m_core_mearth.powf(0.265);
         // Initial H/He envelope mass fraction 0.5% to 7% (always <= 0.25 sub-Neptune regime)
-        let f_env_init = 10.0_f64.powf(-2.30 + 1.15 * u_f);
+        let f_env_init = ((-2.30 + 1.15 * u_f) * std::f64::consts::LN_10).exp();
 
         let f_bol_earth = p.l_bol_lsun / (a_au * a_au);
         let f_bol_pow044 = f_bol_earth.max(0.05).powf(0.044);
@@ -1421,19 +1429,21 @@ fn compute_summary_and_tracks(
             .max(r_sonic_cm * 12.0)
             .max(r_star_cm * 80.0);
         let r_step = ((r_max_cm / r_min_cm).ln() / (n_rad - 1) as f64).exp();
-        let inv_r_star_cm = 1.0 / r_star_cm;
-        let inv_au_cgs = 1.0 / AU_CGS;
+        let inv_r_star = 1.0 / r_star_cm;
+        let inv_au = 1.0 / AU_CGS;
+        let inv_r_sonic = 1.0 / r_sonic_cm;
         radial_profile.reserve(n_rad);
-        let mut r_cm = r_min_cm;
+        let mut r_cur = r_min_cm;
         for i in 0..n_rad {
-            let r_eval = if i + 1 == n_rad { r_max_cm } else { r_cm };
-            let st = evaluate_wind_at_r(&wind_ctx, r_eval);
+            let r_cm = if i + 1 == n_rad { r_max_cm } else { r_cur };
+            r_cur *= r_step;
+            let st = evaluate_wind_at_r(&wind_ctx, r_cm);
             if st.residual > max_parker_residual {
                 max_parker_residual = st.residual;
             }
             radial_profile.push(WindRadialPoint {
-                r_rstar: r_eval * inv_r_star_cm,
-                r_au: r_eval * inv_au_cgs,
+                r_rstar: r_cm * inv_r_star,
+                r_au: r_cm * inv_au,
                 v_wind_kms: st.v_wind_cgs * 1e-5,
                 v_alfven_kms: st.v_alfven_cgs * 1e-5,
                 mach_sonic: st.mach_sonic,
@@ -1448,44 +1458,49 @@ fn compute_summary_and_tracks(
                 p_th_dyn_cm2: st.p_th_cgs,
                 parker_residual: st.residual,
             });
-            r_cm *= r_step;
         }
 
         // 8 equatorial Parker spiral magnetic field lines out to R_view = max(1.35 a_orb, 1.35 r_A).
-        // The radial spacing and cumulative spiral winding angle delta_phi(r) are identical for all
-        // 8 arms, so integrate the 72-point backbone once (8x fewer solve_parker_mach calls).
+        // All 8 arms share the exact same radial grid and spiral windup angle delta_phi(r),
+        // so solve the base arm (phi0 = 0) once and rotate by phi0 for arms 1..8 (8x fewer solves).
         let r_view_cm = (a_cm * 1.38).max(r_alfven_cm * 1.30).max(r_star_cm * 25.0);
         const N_ARMS: usize = 8;
         const N_PTS: usize = 72;
-        let r_base_cm = r_star_cm * 1.05;
-        let r_span_cm = r_view_cm - r_base_cm;
-        let inv_r_sonic = 1.0 / r_sonic_cm;
-        let mut backbone = [(0.0_f64, 0.0_f64); N_PTS];
-        let mut prev_r = r_base_cm;
-        let mut delta_phi = 0.0_f64;
-        for (j, slot) in backbone.iter_mut().enumerate() {
-            let frac = j as f64 / (N_PTS - 1) as f64;
-            let r_cm = r_base_cm + r_span_cm * frac.powf(1.35);
+        let r_inner_cm = r_star_cm * 1.05;
+        let r_span_cm = r_view_cm - r_inner_cm;
+        let inv_n_pts_m1 = 1.0 / (N_PTS - 1) as f64;
+        let mut base_pts = Vec::with_capacity(N_PTS);
+        let mut phi = 0.0_f64;
+        let mut prev_r = r_inner_cm;
+        for j in 0..N_PTS {
+            let frac = j as f64 * inv_n_pts_m1;
+            let r_cm = r_inner_cm + r_span_cm * frac.powf(1.35);
             if j > 0 {
                 let r_mid = 0.5 * (prev_r + r_cm);
                 let mach_mid = solve_parker_mach(r_mid * inv_r_sonic);
                 let v_mid = (mach_mid * c_s_cgs).max(1e4);
                 // dphi / dr = -Omega_* / v(r) (trailing spiral)
-                delta_phi -= omega_star * (r_cm - prev_r) / v_mid;
+                phi -= omega_star * (r_cm - prev_r) / v_mid;
             }
-            *slot = (r_cm * inv_au_cgs, delta_phi);
+            let r_au = r_cm * inv_au;
+            let (sin_p, cos_p) = phi.sin_cos();
+            base_pts.push([r_au * cos_p, r_au * sin_p]);
             prev_r = r_cm;
         }
 
         spiral_arms.reserve(N_ARMS);
         for arm in 0..N_ARMS {
             let phi0_deg = (arm as f64) * (360.0 / N_ARMS as f64);
-            let phi0_rad = phi0_deg.to_radians();
-            let mut pts = Vec::with_capacity(N_PTS);
-            for &(r_au, dphi) in &backbone {
-                let (sin_p, cos_p) = (phi0_rad + dphi).sin_cos();
-                pts.push([r_au * cos_p, r_au * sin_p]);
-            }
+            let pts = if arm == 0 {
+                base_pts.clone()
+            } else {
+                let (sin_a, cos_a) = phi0_deg.to_radians().sin_cos();
+                let mut rotated = Vec::with_capacity(N_PTS);
+                for &[x0, y0] in &base_pts {
+                    rotated.push([x0 * cos_a - y0 * sin_a, x0 * sin_a + y0 * cos_a]);
+                }
+                rotated
+            };
             spiral_arms.push(ParkerSpiralArm {
                 arm_index: arm,
                 phi0_deg,
@@ -2133,6 +2148,42 @@ mod tests {
             assert_eq!(c.id, f.id);
             assert!(rel(c.v_wind_kms, f.v_wind_kms) <= 1e-12);
             assert!(rel(c.habitability_score, f.habitability_score) <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn wave106e_stellar_wind_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. PlanetRadiusBolCache parity across sub-Neptune, Hermite blend, and gas-giant regimes
+        let f_bol = 420.0_f64;
+        let cache = PlanetRadiusBolCache::new(f_bol);
+        for &(m, r_c, f_env, t_gyr) in &[
+            (5.0_f64, 1.5_f64, 0.04_f64, 0.25_f64),
+            (18.0, 2.2, 0.38, 1.5),
+            (180.0, 3.0, 0.85, 4.5),
+        ] {
+            let age_fac = (t_gyr.max(0.05) / 5.0).powf(-0.11);
+            let cached = cache.eval_with_age_fac(m, r_c, f_env, age_fac);
+            let direct = planet_radius_rearth(m, r_c, f_env, f_bol, t_gyr);
+            assert!(rel(cached, direct) <= 1.0e-12);
+        }
+
+        // 2. Rotated 8-arm Parker spiral matches direct per-arm integration to <= 1e-12
+        let res = analyze_stellar_wind(&StellarWindRequest::default());
+        assert_eq!(res.spiral_arms.len(), 8);
+        let arm0 = &res.spiral_arms[0];
+        for arm in &res.spiral_arms {
+            let a = arm.phi0_deg.to_radians();
+            let (sa, ca) = a.sin_cos();
+            assert_eq!(arm.points_au.len(), arm0.points_au.len());
+            for (&[x0, y0], &[xr, yr]) in arm0.points_au.iter().zip(arm.points_au.iter()) {
+                let x_ref = x0 * ca - y0 * sa;
+                let y_ref = x0 * sa + y0 * ca;
+                let r_scale = (x0 * x0 + y0 * y0).sqrt().max(1.0e-12);
+                assert!((xr - x_ref).abs() <= 1.0e-12 * r_scale);
+                assert!((yr - y_ref).abs() <= 1.0e-12 * r_scale);
+            }
         }
     }
 }

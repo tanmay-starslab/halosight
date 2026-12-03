@@ -559,7 +559,7 @@ describe('Wave-75C Astro-Orca Worker & Terminal Command Center Cross-Tab Attach'
           JSON.stringify({
             slurm_available: true,
             binaries: { squeue: true, sinfo: true, sacct: true, sbatch: true },
-            hostname: 'sc029',
+            hostname: 'compute01',
             cpu_cores: 32,
             ram_total_mb: 320000,
             ram_available_mb: 250000,

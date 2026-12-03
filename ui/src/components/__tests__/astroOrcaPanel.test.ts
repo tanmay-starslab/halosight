@@ -922,7 +922,7 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
         timelimit: '08:00:00',
         nodes: 1,
         cpus: 16,
-        nodelist_or_reason: 'sc029',
+        nodelist_or_reason: 'compute01',
         log_available: true,
       },
       log_available: true,
@@ -950,7 +950,7 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     assert.equal(fetched?.slurm_status, 'running');
     assert.equal(
       panel.getNodeSlurmStatus('dag-0002', 'prospector-posterior')?.queue_job?.nodelist_or_reason,
-      'sc029',
+      'compute01',
     );
     assert.ok(
       calls.some((u) =>

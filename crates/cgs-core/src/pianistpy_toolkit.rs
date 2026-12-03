@@ -415,6 +415,7 @@ fn validate_request(req: &PianistpyToolkitRequest) -> Result<(), String> {
 }
 
 /// Evaluate untruncated spherical density `rho(r)` in `M_sun kpc^-3`.
+#[cfg(test)]
 fn eval_raw_density(
     profile: HaloProfileKind,
     r: f64,
@@ -423,29 +424,34 @@ fn eval_raw_density(
     dehnen_gamma: f64,
 ) -> f64 {
     let x = (r / r_s).max(1.0e-8);
+    let r_s3 = r_s * r_s * r_s;
     match profile {
         HaloProfileKind::Nfw => {
             // Normalize so M_NFW(< 10 r_s) = mass_msun when untruncated
             let c_ref: f64 = 10.0;
             let f_c = (1.0 + c_ref).ln() - c_ref / (1.0 + c_ref);
-            let rho_0 = mass_msun / (4.0 * PI * r_s.powi(3) * f_c);
-            rho_0 / (x * (1.0 + x).powi(2))
+            let rho_0 = mass_msun / (4.0 * PI * r_s3 * f_c);
+            let xp1 = 1.0 + x;
+            rho_0 / (x * xp1 * xp1)
         }
         HaloProfileKind::Hernquist => {
-            (mass_msun / (2.0 * PI * r_s.powi(3))) / (x * (1.0 + x).powi(3))
+            let xp1 = 1.0 + x;
+            (mass_msun / (2.0 * PI * r_s3)) / (x * xp1 * xp1 * xp1)
         }
         HaloProfileKind::Dehnen => {
             let g = dehnen_gamma.clamp(0.0, 2.5);
-            ((3.0 - g) * mass_msun / (4.0 * PI * r_s.powi(3)))
+            ((3.0 - g) * mass_msun / (4.0 * PI * r_s3))
                 / (x.powf(g) * (1.0 + x).powf(4.0 - g))
         }
         HaloProfileKind::Plummer => {
-            (3.0 * mass_msun / (4.0 * PI * r_s.powi(3))) * (1.0 + x * x).powf(-2.5)
+            let t = 1.0 + x * x;
+            (3.0 * mass_msun / (4.0 * PI * r_s3)) / (t * t * t.sqrt())
         }
     }
 }
 
 /// Smooth energy/radius truncation taper factor in `[0, 1]`.
+#[cfg(test)]
 fn truncation_taper(r: f64, r_t: f64, smooth: bool) -> f64 {
     if r >= r_t {
         return 0.0;
@@ -455,35 +461,44 @@ fn truncation_taper(r: f64, r_t: f64, smooth: bool) -> f64 {
     }
     let u = r / r_t;
     // Smoothly vanishes as r -> r_t while staying ~1 for r << r_t
-    let cos_taper = (0.5 * PI * u).cos().max(0.0).powi(2);
+    let c = (0.5 * PI * u).cos().max(0.0);
+    let cos_taper = c * c;
     let exp_taper = (-0.5 * u * u).exp();
     cos_taper * exp_taper
 }
 
 /// Velocity anisotropy profile `beta(r)`.
+#[cfg(test)]
 fn eval_beta(anisotropy: AnisotropyModel, r: f64, r_a: f64, beta_0: f64) -> f64 {
     match anisotropy {
         AnisotropyModel::Isotropic => 0.0,
         AnisotropyModel::OsipkovMerritt => {
-            let u2 = (r / r_a).powi(2);
+            let u = r / r_a;
+            let u2 = u * u;
             u2 / (1.0 + u2)
         }
         AnisotropyModel::Cuddeford => {
-            let u2 = (r / r_a).powi(2);
+            let u = r / r_a;
+            let u2 = u * u;
             (u2 + beta_0) / (1.0 + u2)
         }
     }
 }
 
 /// Jeans equation integrating factor `I(r) = exp(2 * integral beta(r)/r dr)`.
+#[cfg(test)]
 fn eval_jeans_integrating_factor(anisotropy: AnisotropyModel, r: f64, r_a: f64, beta_0: f64) -> f64 {
     let r_safe = r.max(1.0e-9);
     match anisotropy {
         AnisotropyModel::Isotropic => 1.0,
-        AnisotropyModel::OsipkovMerritt => 1.0 + (r_safe / r_a).powi(2),
+        AnisotropyModel::OsipkovMerritt => {
+            let u = r_safe / r_a;
+            1.0 + u * u
+        }
         AnisotropyModel::Cuddeford => {
-            let u2 = (r_safe / r_a).powi(2);
-            (r_safe / r_a).powf(2.0 * beta_0) * (1.0 + u2).powf(1.0 - beta_0)
+            let u = r_safe / r_a;
+            let u2 = u * u;
+            u.powf(2.0 * beta_0) * (1.0 + u2).powf(1.0 - beta_0)
         }
     }
 }
@@ -545,6 +560,37 @@ fn interp_increasing(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
 }
 
+/// Linear interpolation on a monotonically increasing `xs` slice using an upward-moving
+/// upper-bracket cursor (`1 <= *cursor <= xs.len() - 1`) for O(1) amortized increasing queries.
+#[inline]
+fn interp_increasing_cursor_up(xs: &[f64], ys: &[f64], x: f64, cursor: &mut usize) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    if x <= xs[0] {
+        *cursor = 1.min(xs.len().saturating_sub(1));
+        return ys[0];
+    }
+    let last = xs.len() - 1;
+    if x >= xs[last] {
+        *cursor = last;
+        return ys[last];
+    }
+    let mut idx = (*cursor).clamp(1, last);
+    while idx < last && xs[idx] < x {
+        idx += 1;
+    }
+    *cursor = idx;
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let t = if (x1 - x0).abs() > 1.0e-30 {
+        (x - x0) / (x1 - x0)
+    } else {
+        0.0
+    };
+    ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
+}
+
 /// Linear interpolation on a monotonically increasing `xs` slice using a downward-moving
 /// upper-bracket cursor (`1 <= *cursor <= xs.len() - 1`) for O(1) amortized decreasing queries.
 #[inline]
@@ -576,6 +622,35 @@ fn interp_increasing_cursor_down(xs: &[f64], ys: &[f64], x: f64, cursor: &mut us
     ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
 }
 
+/// Bracket `x` on a monotonically increasing `xs` slice using an upward-moving cursor
+/// (`1 <= *cursor <= xs.len() - 1`) for O(1) amortized increasing queries, returning `(idx, t)`
+/// such that `y(x) = ys[idx - 1] + t * (ys[idx] - ys[idx - 1])`.
+#[inline]
+fn bracket_increasing_cursor_up(xs: &[f64], x: f64, cursor: &mut usize) -> (usize, f64) {
+    let last = xs.len() - 1;
+    if x <= xs[0] {
+        *cursor = 1.min(last);
+        return (1.min(last), 0.0);
+    }
+    if x >= xs[last] {
+        *cursor = last;
+        return (last, 1.0);
+    }
+    let mut idx = (*cursor).clamp(1, last);
+    while idx < last && xs[idx] < x {
+        idx += 1;
+    }
+    *cursor = idx;
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let t = if (x1 - x0).abs() > 1.0e-30 {
+        (x - x0) / (x1 - x0)
+    } else {
+        0.0
+    };
+    (idx, t)
+}
+
 /// Internal high-resolution spherical halo solution on a logarithmic radial grid.
 struct HaloGrid {
     r: Vec<f64>,
@@ -596,7 +671,27 @@ fn build_halo_grid(req: &PianistpyToolkitRequest) -> HaloGrid {
     let r_min = (req.r_s_kpc * 2.0e-3).max(1.0e-6);
     let r_max = req.r_t_kpc;
     let ln_min = r_min.ln();
-    let ln_max = r_max.ln();
+    let d_ln = (r_max.ln() - ln_min) / ((n - 1) as f64);
+    let four_pi = 4.0 * PI;
+
+    // Hoist profile normalization and reciprocal scale lengths across all grid points
+    let inv_r_s = 1.0 / req.r_s_kpc;
+    let inv_r_t = 1.0 / req.r_t_kpc;
+    let inv_r_a = 1.0 / req.r_a_kpc;
+    let inv_r_a2 = inv_r_a * inv_r_a;
+    let r_s3 = req.r_s_kpc * req.r_s_kpc * req.r_s_kpc;
+    let dehnen_g = req.dehnen_gamma.clamp(0.0, 2.5);
+    let dehnen_4mg = 4.0 - dehnen_g;
+    let rho_norm = match req.profile {
+        HaloProfileKind::Nfw => {
+            let c_ref: f64 = 10.0;
+            let f_c = (1.0 + c_ref).ln() - c_ref / (1.0 + c_ref);
+            req.mass_msun / (four_pi * r_s3 * f_c)
+        }
+        HaloProfileKind::Hernquist => req.mass_msun / (2.0 * PI * r_s3),
+        HaloProfileKind::Dehnen => (3.0 - dehnen_g) * req.mass_msun / (four_pi * r_s3),
+        HaloProfileKind::Plummer => 3.0 * req.mass_msun / (four_pi * r_s3),
+    };
 
     let mut r = Vec::with_capacity(n);
     let mut rho_raw = Vec::with_capacity(n);
@@ -604,14 +699,48 @@ fn build_halo_grid(req: &PianistpyToolkitRequest) -> HaloGrid {
     let mut beta = Vec::with_capacity(n);
 
     for i in 0..n {
-        let frac = (i as f64) / ((n - 1) as f64);
-        let ri = (ln_min + frac * (ln_max - ln_min)).exp();
-        let raw = eval_raw_density(req.profile, ri, req.mass_msun, req.r_s_kpc, req.dehnen_gamma);
-        let tr = raw * truncation_taper(ri, req.r_t_kpc, req.smooth_truncation);
+        let ri = (ln_min + (i as f64) * d_ln).exp();
+        let x = (ri * inv_r_s).max(1.0e-8);
+        let raw = match req.profile {
+            HaloProfileKind::Nfw => {
+                let op = 1.0 + x;
+                rho_norm / (x * op * op)
+            }
+            HaloProfileKind::Hernquist => {
+                let op = 1.0 + x;
+                rho_norm / (x * op * op * op)
+            }
+            HaloProfileKind::Dehnen => rho_norm / (x.powf(dehnen_g) * (1.0 + x).powf(dehnen_4mg)),
+            HaloProfileKind::Plummer => {
+                let op = 1.0 + x * x;
+                rho_norm / (op * op * op.sqrt())
+            }
+        };
+        let taper = if ri >= req.r_t_kpc {
+            0.0
+        } else if !req.smooth_truncation {
+            1.0
+        } else {
+            let u = ri * inv_r_t;
+            let c = (0.5 * PI * u).cos().max(0.0);
+            (c * c) * (-0.5 * u * u).exp()
+        };
+        let tr = raw * taper;
+        let bi = match req.anisotropy {
+            AnisotropyModel::Isotropic => 0.0,
+            AnisotropyModel::OsipkovMerritt => {
+                let u2 = ri * ri * inv_r_a2;
+                u2 / (1.0 + u2)
+            }
+            AnisotropyModel::Cuddeford => {
+                let u2 = ri * ri * inv_r_a2;
+                (u2 + req.beta_0) / (1.0 + u2)
+            }
+        };
         r.push(ri);
         rho_raw.push(raw);
         rho.push(tr);
-        beta.push(eval_beta(req.anisotropy, ri, req.r_a_kpc, req.beta_0));
+        beta.push(bi);
     }
 
     // 1. Enclosed mass M(<r) = integral_0^r 4 pi r'^2 rho(r') dr'
@@ -623,64 +752,77 @@ fn build_halo_grid(req: &PianistpyToolkitRequest) -> HaloGrid {
         1.0
     }
     .clamp(0.0, 2.7);
-    m_enc[0] = 4.0 * PI * rho[0] * r[0].powi(3) / (3.0 - inner_slope).max(0.25);
+    let r0 = r[0];
+    m_enc[0] = four_pi * rho[0] * (r0 * r0 * r0) / (3.0 - inner_slope).max(0.25);
 
+    let mut prev_f = four_pi * r0 * r0 * rho[0];
     for i in 1..n {
         let dr = r[i] - r[i - 1];
-        let f0 = 4.0 * PI * r[i - 1] * r[i - 1] * rho[i - 1];
-        let f1 = 4.0 * PI * r[i] * r[i] * rho[i];
-        m_enc[i] = m_enc[i - 1] + 0.5 * (f0 + f1) * dr;
+        let f1 = four_pi * r[i] * r[i] * rho[i];
+        m_enc[i] = m_enc[i - 1] + 0.5 * (prev_f + f1) * dr;
+        prev_f = f1;
     }
     let m_total = m_enc[n - 1].max(1.0e-12);
 
-    // 2. Self-consistent gravitational potential:
+    // 2. Self-consistent gravitational potential fused with outer integral and relative potential Psi:
     //    Phi(r) = -G [ M(<r)/r + integral_r^{r_t} 4 pi r' rho(r') dr' ]
-    let mut outer_int = vec![0.0; n];
-    for i in (0..(n - 1)).rev() {
-        let dr = r[i + 1] - r[i];
-        let f0 = 4.0 * PI * r[i] * rho[i];
-        let f1 = 4.0 * PI * r[i + 1] * rho[i + 1];
-        outer_int[i] = outer_int[i + 1] + 0.5 * (f0 + f1) * dr;
-    }
-
     let mut phi = vec![0.0; n];
-    for i in 0..n {
-        phi[i] = -G_KPC_KMS2_MSUN * (m_enc[i] / r[i] + outer_int[i]);
-    }
-    let phi_trunc = phi[n - 1];
-    let psi: Vec<f64> = phi.iter().map(|&p| (phi_trunc - p).max(0.0)).collect();
-
-    // 3. Spherical Jeans equation for sigma_r(r) and sigma_t(r):
-    //    I(r) rho(r) sigma_r^2(r) = integral_r^{r_t} I(r') rho(r') G M(<r') / r'^2 dr'
-    let mut jeans_int = vec![0.0; n];
-    let mut i_fac = vec![0.0; n];
-    for i in 0..n {
-        i_fac[i] = eval_jeans_integrating_factor(req.anisotropy, r[i], req.r_a_kpc, req.beta_0);
-    }
+    let mut psi = vec![0.0; n];
+    let phi_trunc = -G_KPC_KMS2_MSUN * (m_enc[n - 1] / r[n - 1]);
+    phi[n - 1] = phi_trunc;
+    psi[n - 1] = 0.0;
+    let mut outer_acc = 0.0;
+    let mut next_f = four_pi * r[n - 1] * rho[n - 1];
     for i in (0..(n - 1)).rev() {
         let dr = r[i + 1] - r[i];
-        let g0 = i_fac[i] * rho[i] * G_KPC_KMS2_MSUN * m_enc[i] / (r[i] * r[i]);
-        let g1 = i_fac[i + 1] * rho[i + 1] * G_KPC_KMS2_MSUN * m_enc[i + 1] / (r[i + 1] * r[i + 1]);
-        jeans_int[i] = jeans_int[i + 1] + 0.5 * (g0 + g1) * dr;
+        let f0 = four_pi * r[i] * rho[i];
+        outer_acc += 0.5 * (f0 + next_f) * dr;
+        next_f = f0;
+        let p = -G_KPC_KMS2_MSUN * (m_enc[i] / r[i] + outer_acc);
+        phi[i] = p;
+        psi[i] = (phi_trunc - p).max(0.0);
     }
 
+    // 3. Spherical Jeans equation fused into a single backward pass (eliminates jeans_int & i_fac Vecs):
+    //    I(r) rho(r) sigma_r^2(r) = integral_r^{r_t} I(r') rho(r') G M(<r') / r'^2 dr'
     let mut sigma_r = vec![0.0; n];
     let mut sigma_t = vec![0.0; n];
-    for i in 0..n {
-        let denom = i_fac[i] * rho[i];
-        let sr2 = if denom > 1.0e-30 && jeans_int[i] > 0.0 {
-            jeans_int[i] / denom
+    let eval_i_fac = |ri: f64| -> f64 {
+        let r_safe = ri.max(1.0e-9);
+        match req.anisotropy {
+            AnisotropyModel::Isotropic => 1.0,
+            AnisotropyModel::OsipkovMerritt => {
+                let u = r_safe * inv_r_a;
+                1.0 + u * u
+            }
+            AnisotropyModel::Cuddeford => {
+                let u = r_safe * inv_r_a;
+                u.powf(2.0 * req.beta_0) * (1.0 + u * u).powf(1.0 - req.beta_0)
+            }
+        }
+    };
+
+    let mut jeans_acc = 0.0;
+    let i_last = eval_i_fac(r[n - 1]);
+    let mut next_g =
+        i_last * rho[n - 1] * G_KPC_KMS2_MSUN * m_enc[n - 1] / (r[n - 1] * r[n - 1]);
+    for i in (0..(n - 1)).rev() {
+        let dr = r[i + 1] - r[i];
+        let i_fac_i = eval_i_fac(r[i]);
+        let denom = i_fac_i * rho[i];
+        let g0 = denom * G_KPC_KMS2_MSUN * m_enc[i] / (r[i] * r[i]);
+        jeans_acc += 0.5 * (g0 + next_g) * dr;
+        next_g = g0;
+
+        let sr2 = if denom > 1.0e-30 && jeans_acc > 0.0 {
+            jeans_acc / denom
         } else {
             0.0
         };
         let sr = sr2.max(0.0).sqrt();
-        // Clamp to local escape velocity / sqrt(3) in degenerate outer boundary
+        // Clamp to local escape velocity in degenerate outer boundary
         let v_esc = (2.0 * psi[i]).max(0.0).sqrt();
-        let sr_clamped = if v_esc > 0.0 {
-            sr.min(v_esc)
-        } else {
-            0.0
-        };
+        let sr_clamped = if v_esc > 0.0 { sr.min(v_esc) } else { 0.0 };
         sigma_r[i] = sr_clamped;
         sigma_t[i] = sr_clamped * (1.0 - beta[i]).max(0.0).sqrt();
     }
@@ -779,14 +921,19 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
     // - Osipkov-Merritt: rho_Q(r) = (1 + r^2 / r_a^2) * rho(r)
     // - Cuddeford:       rho_Q(r) = r^(2 beta_0) * (1 + r^2 / r_a^2)^(1 - beta_0) * rho(r)
     //   corresponding to f(E, L) = L^(-2 beta_0) f_Q(Q) with L = r v_t in kpc km/s.
+    let inv_r_a = 1.0 / req.r_a_kpc;
     let mut rho_aug = Vec::with_capacity(n);
     for i in 0..n {
         let r_safe = grid.r[i].max(1.0e-9);
         let fac = match req.anisotropy {
             AnisotropyModel::Isotropic => 1.0,
-            AnisotropyModel::OsipkovMerritt => 1.0 + (r_safe / req.r_a_kpc).powi(2),
+            AnisotropyModel::OsipkovMerritt => {
+                let u = r_safe * inv_r_a;
+                1.0 + u * u
+            }
             AnisotropyModel::Cuddeford => {
-                let u2 = (r_safe / req.r_a_kpc).powi(2);
+                let u = r_safe * inv_r_a;
+                let u2 = u * u;
                 r_safe.powf(2.0 * beta_0_eff) * (1.0 + u2).powf(1.0 - beta_0_eff)
             }
         };
@@ -891,13 +1038,18 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
     let n_df = 48usize;
     let mut points = Vec::with_capacity(n_df);
     let mut pos_count = 0usize;
+    let ln_002 = 0.02_f64.ln();
+    let ln_span = 0.96_f64.ln() - ln_002;
+    let inv_n_df_m1 = 1.0 / ((n_df - 1) as f64);
+    let mut q_cursor = 1usize;
+    let mut psi_cursor = 1usize;
 
     for k in 0..n_df {
         // Sample Q from 0.02 * Psi_max to 0.96 * Psi_max on a log-spaced grid
-        let t = (k as f64) / ((n_df - 1) as f64);
-        let q_norm = (0.02_f64.ln() + t * (0.96_f64.ln() - 0.02_f64.ln())).exp();
+        let t = (k as f64) * inv_n_df_m1;
+        let q_norm = (ln_002 + t * ln_span).exp();
         let q = q_norm * psi_max;
-        let f_q = interp_increasing(&q_grid, &f_q_grid, q);
+        let f_q = interp_increasing_cursor_up(&q_grid, &f_q_grid, q, &mut q_cursor);
         let is_positive = f_q >= 0.0 && f_q.is_finite();
         if is_positive {
             pos_count += 1;
@@ -907,7 +1059,7 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
         } else {
             -30.0
         };
-        let r_equiv = interp_increasing(&psi_inc, &r_dec, q);
+        let r_equiv = interp_increasing_cursor_up(&psi_inc, &r_dec, q, &mut psi_cursor);
         points.push(PianistpyDfPoint {
             q_kms2: if f_q.is_finite() { q } else { 0.0 },
             q_norm,
@@ -931,40 +1083,47 @@ fn compute_df_profile(req: &PianistpyToolkitRequest, grid: &HaloGrid) -> DfTable
 
 /// Compute projected surface density `Sigma(R)` and line-of-sight velocity dispersion `sigma_LOS(R)`.
 fn compute_los_profile(grid: &HaloGrid, n_out: usize) -> Vec<PianistpyLosPoint> {
+    let last = grid.r.len() - 1;
     let r_min = grid.r[0] * 1.5;
-    let r_max = grid.r[grid.r.len() - 1] * 0.92;
+    let r_t = grid.r[last];
+    let r_max = r_t * 0.92;
     let ln_min = r_min.ln();
-    let ln_max = r_max.ln();
-    let r_t = grid.r[grid.r.len() - 1];
+    let d_ln = (r_max.ln() - ln_min) / ((n_out - 1).max(1) as f64);
 
     let mut out = Vec::with_capacity(n_out);
+    let mut outer_cursor = 1usize;
     for i in 0..n_out {
-        let frac = (i as f64) / ((n_out - 1).max(1) as f64);
-        let r_proj = (ln_min + frac * (ln_max - ln_min)).exp();
+        let r_proj = (ln_min + (i as f64) * d_ln).exp();
 
         // Hyperbolic substitution s = R * sinh(t), r = R * cosh(t), ds = r * dt.
         // Removes the 1/sqrt(r^2 - R^2) singularity AND logarithmically resolves the
         // inner cusp scale s ~ R up to r_t, preserving projected mass conservation.
         let ratio = (r_t / r_proj.max(1.0e-30)).max(1.0);
         let t_max = ratio.acosh();
-        let n_s = 64usize;
-        let dt = t_max / (n_s as f64);
+        const N_S: usize = 64;
+        let dt = t_max / (N_S as f64);
+        let two_dt = 2.0 * dt;
         let mut surf = 0.0;
         let mut los_num = 0.0;
 
         if t_max > 0.0 {
-            for j in 0..=n_s {
+            // Advance outer_cursor to r_proj once, then sweep inner cursor monotonically up to r_t
+            let _ = bracket_increasing_cursor_up(&grid.r, r_proj, &mut outer_cursor);
+            let mut cursor = outer_cursor;
+            for j in 0..=N_S {
                 let t = (j as f64) * dt;
                 let cosh_t = t.cosh();
                 let r = (r_proj * cosh_t).min(r_t);
-                let rho = interp_increasing(&grid.r, &grid.rho, r);
-                let sr = interp_increasing(&grid.r, &grid.sigma_r, r);
-                let beta = interp_increasing(&grid.r, &grid.beta, r);
+                let (idx, frac) = bracket_increasing_cursor_up(&grid.r, r, &mut cursor);
+                let rho = grid.rho[idx - 1] + frac * (grid.rho[idx] - grid.rho[idx - 1]);
+                let sr = grid.sigma_r[idx - 1] + frac * (grid.sigma_r[idx] - grid.sigma_r[idx - 1]);
+                let beta = grid.beta[idx - 1] + frac * (grid.beta[idx] - grid.beta[idx - 1]);
                 let geom = (1.0 - beta / (cosh_t * cosh_t)).max(0.0);
-                let w = if j == 0 || j == n_s { 0.5 } else { 1.0 };
-                let ds_eff = r * dt;
-                surf += 2.0 * w * rho * ds_eff;
-                los_num += 2.0 * w * geom * rho * sr * sr * ds_eff;
+                let w = if j == 0 || j == N_S { 0.5 } else { 1.0 };
+                let ds_w = two_dt * w * r;
+                let rho_ds = rho * ds_w;
+                surf += rho_ds;
+                los_num += geom * rho_ds * sr * sr;
             }
         }
 
@@ -1001,10 +1160,11 @@ fn sample_particles_and_virial(
     let sin_power = 1.0 - 2.0 * beta_0_eff;
 
     // Build normalized cumulative mass CDF
+    let inv_m_total = 1.0 / grid.m_total;
     let cdf: Vec<f64> = grid
         .m_enc
         .iter()
-        .map(|&m| (m / grid.m_total).clamp(0.0, 1.0))
+        .map(|&m| (m * inv_m_total).clamp(0.0, 1.0))
         .collect();
 
     let mut raw_pos = Vec::with_capacity(n_p);
@@ -1023,21 +1183,25 @@ fn sample_particles_and_virial(
         *slot = if is_iso_w { jf * jf } else { jf.powf(w_power) };
     }
     let q_last = df.q_grid.len().saturating_sub(1);
+    let inv_r_a2 = 1.0 / (req.r_a_kpc * req.r_a_kpc);
+    const INV_N_W_BINS: f64 = 1.0 / (N_W_BINS as f64);
+    let r_lo = grid.r[0];
+    let r_hi = grid.r[grid.r.len() - 1] * 0.999;
 
     for _ in 0..n_p {
         // 1. Sample radius via inverse-CDF of M(<r)/M_tot
         let u_m = rng.next_f64() * 0.9995;
-        let r_i = interp_increasing(&cdf, &grid.r, u_m)
-            .clamp(grid.r[0], grid.r[grid.r.len() - 1] * 0.999);
+        let r_i = interp_increasing(&cdf, &grid.r, u_m).clamp(r_lo, r_hi);
 
-        // 2. Isotropic spherical angles
+        // 2. Isotropic spherical angles (sin_cos halves trig evaluations)
         let cos_th = 2.0 * rng.next_f64() - 1.0;
         let sin_th = (1.0 - cos_th * cos_th).max(0.0).sqrt();
         let phi_ang = 2.0 * PI * rng.next_f64();
+        let (sin_phi, cos_phi) = phi_ang.sin_cos();
 
-        let er = [sin_th * phi_ang.cos(), sin_th * phi_ang.sin(), cos_th];
-        let eth = [cos_th * phi_ang.cos(), cos_th * phi_ang.sin(), -sin_th];
-        let eph = [-phi_ang.sin(), phi_ang.cos(), 0.0];
+        let er = [sin_th * cos_phi, sin_th * sin_phi, cos_th];
+        let eth = [cos_th * cos_phi, cos_th * sin_phi, -sin_th];
+        let eph = [-sin_phi, cos_phi, 0.0];
 
         let x = r_i * er[0];
         let y = r_i * er[1];
@@ -1052,11 +1216,11 @@ fn sample_particles_and_virial(
         let kappa = match req.anisotropy {
             AnisotropyModel::Isotropic => 1.0,
             AnisotropyModel::OsipkovMerritt | AnisotropyModel::Cuddeford => {
-                1.0 + (r_i / req.r_a_kpc).powi(2)
+                1.0 + r_i * r_i * inv_r_a2
             }
         };
 
-        let dw = w_max / (N_W_BINS as f64);
+        let dw = w_max * INV_N_W_BINS;
         w_vals[0] = 0.0;
         w_cdf[0] = 0.0;
         let mut q_cursor = df.q_grid.partition_point(|&v| v < psi_i).clamp(1, q_last);
@@ -1084,7 +1248,7 @@ fn sample_particles_and_virial(
             let w_draw = interp_increasing(&w_cdf, &w_vals, target).clamp(0.0, 0.9999 * w_max);
 
             // Exact draw for polar angle eta in [0, pi] with PDF ~ sin(eta)^(1 - 2 beta_0)
-            let (cos_eta, sin_eta) = if beta_0_eff.abs() < 1.0e-12 {
+            let (cos_eta, sin_eta) = if is_iso_w {
                 let c = 2.0 * rng.next_f64() - 1.0;
                 (c, (1.0 - c * c).max(0.0).sqrt())
             } else {
@@ -1097,13 +1261,15 @@ fn sample_particles_and_virial(
                         break;
                     }
                 }
-                (chosen.cos(), chosen.sin().max(0.0))
+                let (s_c, c_c) = chosen.sin_cos();
+                (c_c, s_c.max(0.0))
             };
 
             let phi_v = 2.0 * PI * rng.next_f64();
+            let (sin_pv, cos_pv) = phi_v.sin_cos();
             let vr_s = w_draw * cos_eta;
             let vt_s = (w_draw * sin_eta) / kappa.sqrt();
-            (vr_s, vt_s * phi_v.cos(), vt_s * phi_v.sin())
+            (vr_s, vt_s * cos_pv, vt_s * sin_pv)
         } else {
             // Fallback only for unphysical models where f_Q <= 0 everywhere at this radius
             let sr = interp_increasing(&grid.r, &grid.sigma_r, r_i);
@@ -1149,18 +1315,18 @@ fn sample_particles_and_virial(
 
     // Compute exact spherical-shell potential energy W = -sum_i G m_part * M_enc(<r_i) / r_i
     // and kinetic energy T = 0.5 * sum_i m_part * v_i^2 (no artificial virial rescaling).
-    let mut order: Vec<usize> = (0..n_p).collect();
-    order.sort_by(|&a, &b| raw_r[a].total_cmp(&raw_r[b]));
+    let mut sorted_r = raw_r;
+    sorted_r.sort_unstable_by(f64::total_cmp);
 
-    let mut w_total = 0.0;
-    for (rank, &idx) in order.iter().enumerate() {
-        let m_inner = (rank as f64 + 0.5) * m_part;
-        w_total -= G_KPC_KMS2_MSUN * m_part * m_inner / raw_r[idx].max(1.0e-9);
+    let mut w_sum = 0.0;
+    for (rank, &ri) in sorted_r.iter().enumerate() {
+        w_sum += (rank as f64 + 0.5) / ri.max(1.0e-9);
     }
+    let w_total = -(G_KPC_KMS2_MSUN * m_part * m_part) * w_sum;
 
     // Assemble final particle list and final diagnostics
     let mut particles = Vec::with_capacity(n_p);
-    let mut t_final = 0.0;
+    let mut sum_v2 = 0.0;
     let mut bound_count = 0usize;
     let mut sum_vr2 = 0.0;
     let mut sum_vt2 = 0.0;
@@ -1183,7 +1349,7 @@ fn sample_particles_and_virial(
         let lz = x * vy - y * vx;
         let l_mag = (lx * lx + ly * ly + lz * lz).sqrt();
 
-        t_final += 0.5 * m_part * v2;
+        sum_v2 += v2;
         sum_vr2 += vr * vr;
         sum_vt2 += vt2;
 
@@ -1203,6 +1369,7 @@ fn sample_particles_and_virial(
             mass_msun: m_part,
         });
     }
+    let t_final = 0.5 * m_part * sum_v2;
 
     let virial_ratio = if w_total.abs() > 1.0e-30 {
         (2.0 * t_final) / w_total.abs()
@@ -1920,5 +2087,137 @@ mod tests {
             pt.sigma_surf_msun_kpc2,
             sigma_nfw_inf
         );
+    }
+
+    #[test]
+    fn perf_b55_cursor_up_los_and_plummer_density_golden_parity() {
+        let req = PianistpyToolkitRequest {
+            profile: HaloProfileKind::Plummer,
+            anisotropy: AnisotropyModel::OsipkovMerritt,
+            ..PianistpyToolkitRequest::default()
+        };
+        let grid = build_halo_grid(&req);
+
+        // 1. Algebraic Plummer density vs powf(-2.5) reference
+        for &r in &[0.05, 1.0, 12.5, 80.0] {
+            let x = (r / req.r_s_kpc).max(1.0e-8);
+            let ref_rho = (3.0 * req.mass_msun / (4.0 * PI * req.r_s_kpc.powi(3)))
+                * (1.0 + x * x).powf(-2.5);
+            let opt_rho = eval_raw_density(
+                HaloProfileKind::Plummer,
+                r,
+                req.mass_msun,
+                req.r_s_kpc,
+                req.dehnen_gamma,
+            );
+            let rel = (opt_rho - ref_rho).abs() / ref_rho.abs().max(1.0e-30);
+            assert!(rel <= 1.0e-12, "Plummer density parity mismatch at r={r}: rel={rel:.3e}");
+        }
+
+        // 2. Simultaneous 3-array upward cursor vs 3x independent binary searches on LOS quadrature
+        let los = compute_los_profile(&grid, 24);
+        let r_t = grid.r[grid.r.len() - 1];
+        for pt in &los {
+            let r_proj = pt.r_proj_kpc;
+            let t_max = (r_t / r_proj.max(1.0e-30)).max(1.0).acosh();
+            let n_s = 64usize;
+            let dt = t_max / (n_s as f64);
+            let mut ref_surf = 0.0;
+            let mut ref_los_num = 0.0;
+            for j in 0..=n_s {
+                let t = (j as f64) * dt;
+                let cosh_t = t.cosh();
+                let r = (r_proj * cosh_t).min(r_t);
+                let rho = interp_increasing(&grid.r, &grid.rho, r);
+                let sr = interp_increasing(&grid.r, &grid.sigma_r, r);
+                let beta = interp_increasing(&grid.r, &grid.beta, r);
+                let geom = (1.0 - beta / (cosh_t * cosh_t)).max(0.0);
+                let w = if j == 0 || j == n_s { 0.5 } else { 1.0 };
+                let ds_eff = r * dt;
+                ref_surf += 2.0 * w * rho * ds_eff;
+                ref_los_num += 2.0 * w * geom * rho * sr * sr * ds_eff;
+            }
+            let ref_sigma = if ref_surf > 1.0e-30 && ref_los_num > 0.0 {
+                (ref_los_num / ref_surf).sqrt()
+            } else {
+                0.0
+            };
+            let rel_s = (pt.sigma_surf_msun_kpc2 - ref_surf).abs() / ref_surf.abs().max(1.0e-30);
+            let rel_v = (pt.sigma_los_kms - ref_sigma).abs() / ref_sigma.abs().max(1.0e-30);
+            assert!(rel_s <= 1.0e-12, "LOS surf parity mismatch at R={r_proj}: rel={rel_s:.3e}");
+            assert!(rel_v <= 1.0e-12, "LOS sigma parity mismatch at R={r_proj}: rel={rel_v:.3e}");
+        }
+    }
+
+    #[test]
+    fn wave106a_pianistpy_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        for preset in pianistpy_presets() {
+            let req = &preset.request;
+            let grid = build_halo_grid(req);
+            // Verify hoisted density, taper, beta, and Jeans integrating factor parity
+            for i in (0..grid.r.len()).step_by(17) {
+                let ri = grid.r[i];
+                let raw_ref = eval_raw_density(req.profile, ri, req.mass_msun, req.r_s_kpc, req.dehnen_gamma);
+                let rho_ref = raw_ref * truncation_taper(ri, req.r_t_kpc, req.smooth_truncation);
+                let beta_ref = eval_beta(req.anisotropy, ri, req.r_a_kpc, req.beta_0);
+                assert!(rel(grid.rho_raw[i], raw_ref) <= 1.0e-12, "rho_raw mismatch in {}", preset.id);
+                assert!(rel(grid.rho[i], rho_ref) <= 1.0e-12, "rho mismatch in {}", preset.id);
+                assert!(rel(grid.beta[i], beta_ref) <= 1.0e-12, "beta mismatch in {}", preset.id);
+            }
+            // Verify cursor-up LOS quadrature matches direct binary-search interpolation
+            let los = compute_los_profile(&grid, 24);
+            let r_t = grid.r[grid.r.len() - 1];
+            for pt in &los {
+                let ratio = (r_t / pt.r_proj_kpc.max(1.0e-30)).max(1.0);
+                let t_max = ratio.acosh();
+                let dt = t_max / 64.0;
+                let mut surf_ref = 0.0;
+                let mut los_ref = 0.0;
+                for j in 0..=64 {
+                    let t = (j as f64) * dt;
+                    let cosh_t = t.cosh();
+                    let r = (pt.r_proj_kpc * cosh_t).min(r_t);
+                    let rho = interp_increasing(&grid.r, &grid.rho, r);
+                    let sr = interp_increasing(&grid.r, &grid.sigma_r, r);
+                    let b = interp_increasing(&grid.r, &grid.beta, r);
+                    let geom = (1.0 - b / (cosh_t * cosh_t)).max(0.0);
+                    let w = if j == 0 || j == 64 { 0.5 } else { 1.0 };
+                    let ds_eff = r * dt;
+                    surf_ref += 2.0 * w * rho * ds_eff;
+                    los_ref += 2.0 * w * geom * rho * sr * sr * ds_eff;
+                }
+                let sig_ref = if surf_ref > 1.0e-30 && los_ref > 0.0 {
+                    (los_ref / surf_ref).sqrt()
+                } else {
+                    0.0
+                };
+                assert!(rel(pt.sigma_surf_msun_kpc2, surf_ref.max(0.0)) <= 1.0e-12, "Sigma(R) mismatch");
+                assert!(rel(pt.sigma_los_kms, sig_ref) <= 1.0e-12, "sigma_LOS(R) mismatch");
+            }
+            // Verify Jeans equilibrium backward pass vs independent two-pass integration
+            let n = grid.r.len();
+            let mut i_fac = vec![0.0; n];
+            let mut j_int = vec![0.0; n];
+            for i in 0..n {
+                i_fac[i] = eval_jeans_integrating_factor(req.anisotropy, grid.r[i], req.r_a_kpc, req.beta_0);
+            }
+            for i in (0..(n - 1)).rev() {
+                let dr = grid.r[i + 1] - grid.r[i];
+                let g0 = i_fac[i] * grid.rho[i] * G_KPC_KMS2_MSUN * grid.m_enc[i] / (grid.r[i] * grid.r[i]);
+                let g1 = i_fac[i + 1] * grid.rho[i + 1] * G_KPC_KMS2_MSUN * grid.m_enc[i + 1]
+                    / (grid.r[i + 1] * grid.r[i + 1]);
+                j_int[i] = j_int[i + 1] + 0.5 * (g0 + g1) * dr;
+            }
+            for i in (0..(n - 1)).step_by(23) {
+                let denom = i_fac[i] * grid.rho[i];
+                let sr_ref = if denom > 1.0e-30 && j_int[i] > 0.0 {
+                    (j_int[i] / denom).sqrt().min((2.0 * grid.psi[i]).max(0.0).sqrt())
+                } else {
+                    0.0
+                };
+                assert!(rel(grid.sigma_r[i], sr_ref) <= 1.0e-12, "sigma_r mismatch in {}", preset.id);
+            }
+        }
     }
 }

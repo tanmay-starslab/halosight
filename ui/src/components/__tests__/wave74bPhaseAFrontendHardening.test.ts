@@ -459,7 +459,7 @@ describe('Wave-74B Phase A: ClusterWorkbenchPanel hardening', () => {
     const validStatus: ClusterStatusResponse = {
       slurm_available: true,
       binaries: { squeue: true, sinfo: true, sacct: true, sbatch: true },
-      hostname: 'sc029',
+      hostname: 'compute01',
       cpu_cores: 32,
       ram_total_mb: 320000,
       ram_available_mb: 250000,

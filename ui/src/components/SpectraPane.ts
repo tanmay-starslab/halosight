@@ -1098,6 +1098,11 @@ export class SpectraPane {
   private retryBarEl!: HTMLElement;
   private retryMsgEl!: HTMLElement;
   private salsaBannerEl!: HTMLElement;
+  private salsaBannerCssLoaded = false;
+  private localSurveyCssLoaded = false;
+  private physicalIntuitionCssLoaded = false;
+  private controlsPopoverCssLoaded = false;
+  private obsDetectabilityCssLoaded = false;
   private salsaBannerTextEl!: HTMLElement;
   private salsaBannerMetricsEl!: HTMLElement;
   private salsaInfoBtn!: HTMLButtonElement;
@@ -2049,6 +2054,12 @@ export class SpectraPane {
       this.salsaInfoPopoverEl.hidden = true;
       this.salsaInfoBtn.setAttribute('aria-expanded', 'false');
       return;
+    }
+    if (!this.salsaBannerCssLoaded) {
+      this.salsaBannerCssLoaded = true;
+      void import('../styles/tng-salsa-banner.css').catch(() => {
+        this.salsaBannerCssLoaded = false;
+      });
     }
     this.salsaBannerEl.hidden = false;
     const rayPart =
@@ -3836,6 +3847,12 @@ export class SpectraPane {
     if (!this.intuitionStripEl) return;
     const showOverride = readShowExplanationsOverride();
     const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
+    if (visible && !this.physicalIntuitionCssLoaded) {
+      this.physicalIntuitionCssLoaded = true;
+      void import('../styles/physical-intuition-strip.css').catch(() => {
+        this.physicalIntuitionCssLoaded = false;
+      });
+    }
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
     this.intuitionBodyEl.hidden = this.intuitionCollapsed;
@@ -3982,6 +3999,10 @@ export class SpectraPane {
 
   private setControlsOpen(open: boolean): void {
     if (this.controlsOpen === open) return;
+    if (open) {
+      this.ensureControlsPopoverCss();
+      this.ensureObsDetectabilityCss();
+    }
     if (open && this.sightlineFinderOpen) {
       this.closeSightlineFinder({ silent: true });
     }
@@ -3991,6 +4012,22 @@ export class SpectraPane {
     this.controlsBtn.classList.toggle('active', open);
     this.controlsBtn.setAttribute('aria-expanded', String(open));
     uisfx.play(open ? 'popover-open' : 'popover-close');
+  }
+
+  private ensureControlsPopoverCss(): void {
+    if (this.controlsPopoverCssLoaded) return;
+    this.controlsPopoverCssLoaded = true;
+    void import('../styles/spectra-controls-popover.css').catch(() => {
+      this.controlsPopoverCssLoaded = false;
+    });
+  }
+
+  private ensureObsDetectabilityCss(): void {
+    if (this.obsDetectabilityCssLoaded) return;
+    this.obsDetectabilityCssLoaded = true;
+    void import('../styles/obs-detectability-controls.css').catch(() => {
+      this.obsDetectabilityCssLoaded = false;
+    });
   }
 
   isSightlineFinderOpen(): boolean {
@@ -4024,6 +4061,7 @@ export class SpectraPane {
     if (this.sightlineFinderOpen) return;
     if (this.controlsOpen) this.setControlsOpen(false);
     this.sightlineFinderOpen = true;
+    void this.ensureSightlineFinderTools().catch(() => {});
     this.sightlineFinderPopover.classList.add('open');
     this.sightlineFinderPopover.setAttribute('aria-hidden', 'false');
     this.sightlineIndexEl.classList.add('active');
@@ -4368,6 +4406,8 @@ export class SpectraPane {
       return;
     }
 
+    void this.ensureCaliperExportTools().catch(() => {});
+
     const [v1, v2] = this.caliperRange;
     const vLo = Math.min(v1, v2);
     const vHi = Math.max(v1, v2);
@@ -4498,6 +4538,8 @@ export class SpectraPane {
       this.syncXcorrPopoverVisibility();
       return;
     }
+
+    void this.ensureVelocityStackRenderer().catch(() => {});
 
     const activeRefLower = pair.refLabel.toLowerCase();
     const availableSpecies = new Set(ordered.map((s) => this.getIonSpeciesKey(s).toLowerCase()));
@@ -5325,6 +5367,7 @@ export class SpectraPane {
         this.syncComparisonUi();
         this.syncInspector();
         if (isDetectability) {
+          this.ensureObsDetectabilityCss();
           this.syncObservatoryUi(getObservatoryState());
           this.syncDetectabilityIonRail();
         }
@@ -5909,6 +5952,12 @@ export class SpectraPane {
       Boolean(state.activeObject.hdf5Path) ||
       state.activeObject.id.startsWith('native-');
     if (this.localSurveyWrapEl) {
+      if (isLocal && !this.localSurveyCssLoaded) {
+        this.localSurveyCssLoaded = true;
+        void import('../styles/local-survey-control.css').catch(() => {
+          this.localSurveyCssLoaded = false;
+        });
+      }
       this.localSurveyWrapEl.hidden = !isLocal;
     }
     if (!isLocal) {

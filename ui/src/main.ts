@@ -446,7 +446,12 @@ function createToastController(root: HTMLElement): (message: string, sub?: strin
   root.appendChild(toastEl);
 
   let hideTimer: number | null = null;
-  return (message: string, sub?: string) => {
+  let toastCssLoaded = false;
+  let toastCssPromise: Promise<void> | null = null;
+  let toastSeq = 0;
+
+  const showNow = (seq: number, message: string, sub?: string) => {
+    if (seq !== toastSeq) return;
     toastEl.innerHTML = '';
     const dot = document.createElement('span');
     dot.className = 'cgs-toast-dot';
@@ -468,6 +473,28 @@ function createToastController(root: HTMLElement): (message: string, sub?: strin
       toastEl.classList.remove('visible');
       hideTimer = null;
     }, 2400);
+  };
+
+  return (message: string, sub?: string) => {
+    const seq = ++toastSeq;
+    if (toastCssLoaded) {
+      showNow(seq, message, sub);
+      return;
+    }
+    if (!toastCssPromise) {
+      toastCssPromise = import('./styles/cgs-toast.css')
+        .then(() => {
+          toastCssLoaded = true;
+          toastCssPromise = null;
+        })
+        .catch(() => {
+          toastCssLoaded = false;
+          toastCssPromise = null;
+        });
+    }
+    void toastCssPromise.then(() => {
+      showNow(seq, message, sub);
+    });
   };
 }
 
@@ -502,47 +529,44 @@ function installWindowHdf5DropOverlay(
   showToast: (message: string, sub?: string) => void,
   handlers: GlobalDropRouteHandlers,
 ): () => void {
-  const overlay = document.createElement('div');
-  overlay.className = 'cgs-dnd-overlay';
-  overlay.dataset.slot = 'window-dnd-overlay';
-  overlay.setAttribute('role', 'region');
-  overlay.setAttribute(
-    'aria-label',
-    'Drop astronomy data file (.fits, .fits.gz, .hdf5, .h5, .csv, .tsv, .reg)',
-  );
-  overlay.setAttribute('aria-hidden', 'true');
-  overlay.innerHTML = `
-    <div class="cgs-dnd-card">
-      <div class="cgs-dnd-icon" aria-hidden="true">
-        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3v11"/>
-          <path d="M7.5 9.5L12 14l4.5-4.5"/>
-          <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
-        </svg>
-      </div>
-      <div class="cgs-dnd-title">Drop FITS, HDF5, Spectrum Table, or DS9 Region</div>
-      <div class="cgs-dnd-sub">
-        Auto-routes to 2D Maps, Spectra, or 3D View workspace
-      </div>
-      <div class="cgs-dnd-badges mono">
-        <span>.fits / .fits.gz</span>
-        <span>.hdf5 / .h5</span>
-        <span>.csv / .tsv</span>
-        <span>.reg</span>
-        <span>.npz / .npy</span>
-      </div>
-    </div>
-  `;
-  root.appendChild(overlay);
-
+  let overlay: HTMLElement | null = null;
+  let overlayLoading: Promise<HTMLElement | null> | null = null;
+  let disposed = false;
   let dragDepth = 0;
   let visible = false;
+
+  const ensureOverlayMounted = (): Promise<HTMLElement | null> => {
+    if (overlay) return Promise.resolve(overlay);
+    if (!overlayLoading) {
+      overlayLoading = import('./lib/dndOverlay')
+        .then(({ mountWindowDndOverlay }) => {
+          const el = mountWindowDndOverlay(root);
+          if (disposed) {
+            el.remove();
+            return null;
+          }
+          overlay = el;
+          el.classList.toggle('visible', visible);
+          el.setAttribute('aria-hidden', String(!visible));
+          return el;
+        })
+        .catch(() => {
+          overlayLoading = null;
+          return null;
+        });
+    }
+    return overlayLoading;
+  };
 
   const setVisible = (next: boolean) => {
     if (visible === next) return;
     visible = next;
-    overlay.classList.toggle('visible', next);
-    overlay.setAttribute('aria-hidden', String(!next));
+    if (overlay) {
+      overlay.classList.toggle('visible', next);
+      overlay.setAttribute('aria-hidden', String(!next));
+    } else if (next) {
+      void ensureOverlayMounted();
+    }
   };
 
   const resetOverlay = () => {
@@ -779,8 +803,10 @@ function installWindowHdf5DropOverlay(
     window.removeEventListener('dragend', resetOverlay, true);
     window.removeEventListener('blur', resetOverlay);
     window.removeEventListener('keydown', onKeyDown, true);
+    disposed = true;
     disposeTauriListenerBag(tauriBag);
-    overlay.remove();
+    overlay?.remove();
+    overlay = null;
   };
 }
 

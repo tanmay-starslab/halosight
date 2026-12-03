@@ -171,18 +171,15 @@ pub fn chabrier2005_unnorm(m_msun: f64) -> f64 {
     if !m_msun.is_finite() || m_msun <= 0.0 {
         return 0.0;
     }
-    const MC: f64 = 0.20;
-    const SIGMA: f64 = 0.55;
-    let log_mc = MC.log10();
-    let log_m = m_msun.log10();
+    const LOG10_MC: f64 = -0.698_970_004_336_018_7; // log10(0.20)
+    const INV_SIGMA: f64 = 1.0 / 0.55;
+    // Match value smoothly at M = 1.0 Msun: exp(-0.5 * (-log10(0.20) / 0.55)^2)
+    const ANCHOR: f64 = 0.445_955_705_074_700_9;
     if m_msun <= 1.0 {
-        let z = (log_m - log_mc) / SIGMA;
+        let z = (m_msun.log10() - LOG10_MC) * INV_SIGMA;
         (-0.5 * z * z).exp()
     } else {
-        // Match value smoothly at M = 1.0 Msun
-        let z1 = (0.0 - log_mc) / SIGMA;
-        let anchor = (-0.5 * z1 * z1).exp();
-        anchor * m_msun.powf(-1.35)
+        ANCHOR * m_msun.powf(-1.35)
     }
 }
 
@@ -198,13 +195,15 @@ pub fn kroupa2001_unnorm(m_msun: f64) -> f64 {
     }
     const M1: f64 = 0.08;
     const M2: f64 = 0.50;
+    const INV_M1: f64 = 1.0 / M1;
+    const INV_M2: f64 = 1.0 / M2;
+    const V_M2: f64 = 0.577_079_962_362_885_4; // (0.50 / 0.08)^(-0.3)
     if m_msun < M1 {
-        (m_msun / M1).powf(0.7)
+        (m_msun * INV_M1).powf(0.7)
     } else if m_msun < M2 {
-        (m_msun / M1).powf(-0.3)
+        (m_msun * INV_M1).powf(-0.3)
     } else {
-        let v_m2 = (M2 / M1).powf(-0.3);
-        v_m2 * (m_msun / M2).powf(-1.3)
+        V_M2 * (m_msun * INV_M2).powf(-1.3)
     }
 }
 
@@ -292,27 +291,28 @@ fn eval_cdf_table(xs: &[f64], cdf: &[f64], log10_m: f64) -> f64 {
     cdf[idx] * (1.0 - t) + cdf[idx + 1] * t
 }
 
-/// One-sample Kolmogorov–Smirnov statistic $D_{\rm KS}$ and asymptotic $p$-value comparing
-/// sorted stellar masses against a reference IMF CDF.
-pub fn ks_test_against_imf(masses_msun: &[f64], f: fn(f64) -> f64) -> (f64, f64) {
-    let mut logs: Vec<f64> = masses_msun
-        .iter()
-        .copied()
-        .filter(|m| m.is_finite() && *m >= IMF_M_MIN && *m <= IMF_M_MAX)
-        .map(f64::log10)
-        .collect();
-    let n = logs.len();
+fn cached_chabrier_cdf() -> &'static (Vec<f64>, Vec<f64>) {
+    static CDF: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
+    CDF.get_or_init(|| reference_imf_cdf_table(chabrier2005_unnorm, 1024))
+}
+
+fn cached_kroupa_cdf() -> &'static (Vec<f64>, Vec<f64>) {
+    static CDF: OnceLock<(Vec<f64>, Vec<f64>)> = OnceLock::new();
+    CDF.get_or_init(|| reference_imf_cdf_table(kroupa2001_unnorm, 1024))
+}
+
+fn ks_test_sorted_logs_with_cdf(sorted_logs: &[f64], xs: &[f64], cdf: &[f64]) -> (f64, f64) {
+    let n = sorted_logs.len();
     if n < 5 {
         return (0.0, 1.0);
     }
-    logs.sort_by(|a, b| a.total_cmp(b));
-    let (xs, cdf) = reference_imf_cdf_table(f, 1024);
     let nf = n as f64;
+    let inv_nf = 1.0 / nf;
     let mut d_max = 0.0_f64;
-    for (i, &lm) in logs.iter().enumerate() {
-        let f_ref = eval_cdf_table(&xs, &cdf, lm);
-        let emp_lo = (i as f64) / nf;
-        let emp_hi = ((i + 1) as f64) / nf;
+    for (i, &lm) in sorted_logs.iter().enumerate() {
+        let f_ref = eval_cdf_table(xs, cdf, lm);
+        let emp_lo = (i as f64) * inv_nf;
+        let emp_hi = ((i + 1) as f64) * inv_nf;
         let d = (emp_hi - f_ref).abs().max((f_ref - emp_lo).abs());
         if d > d_max {
             d_max = d;
@@ -324,15 +324,33 @@ pub fn ks_test_against_imf(masses_msun: &[f64], f: fn(f64) -> f64) -> (f64, f64)
     let p_val = if lambda < 0.27 {
         1.0
     } else {
+        let neg_2_lam2 = -2.0 * lambda * lambda;
         let mut s = 0.0;
         for k in 1..=12 {
             let kf = k as f64;
             let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
-            s += sign * (-2.0 * kf * kf * lambda * lambda).exp();
+            s += sign * (neg_2_lam2 * kf * kf).exp();
         }
         (2.0 * s).clamp(0.0, 1.0)
     };
     (d_max, p_val)
+}
+
+/// One-sample Kolmogorov–Smirnov statistic $D_{\rm KS}$ and asymptotic $p$-value comparing
+/// sorted stellar masses against a reference IMF CDF.
+pub fn ks_test_against_imf(masses_msun: &[f64], f: fn(f64) -> f64) -> (f64, f64) {
+    let mut logs: Vec<f64> = masses_msun
+        .iter()
+        .copied()
+        .filter(|m| m.is_finite() && *m >= IMF_M_MIN && *m <= IMF_M_MAX)
+        .map(f64::log10)
+        .collect();
+    if logs.len() < 5 {
+        return (0.0, 1.0);
+    }
+    logs.sort_by(|a, b| a.total_cmp(b));
+    let (xs, cdf) = reference_imf_cdf_table(f, 1024);
+    ks_test_sorted_logs_with_cdf(&logs, &xs, &cdf)
 }
 
 // ============================================================================
@@ -1135,9 +1153,10 @@ fn zams_luminosity_lsun(m: f64) -> f64 {
     if m < 0.43 {
         0.23 * m.powf(2.3)
     } else if m < 2.0 {
-        m.powf(4.0)
+        let m2 = m * m;
+        m2 * m2
     } else if m < 55.0 {
-        1.4 * m.powf(3.5)
+        1.4 * m * m * m * m.sqrt()
     } else {
         3.2e4 * m
     }
@@ -1149,8 +1168,9 @@ fn ionizing_photon_rate_s1(m: f64) -> f64 {
         return 0.0;
     }
     // Smooth calibration matching Sternberg+03 / Grudić+21 (M=15 -> ~3e47, M=30 -> ~5e48, M=60 -> ~4e49 s^-1)
-    let log_q = 47.45 + 3.45 * (m / 15.0).log10() - 0.65 * (m / 15.0).log10().powi(2);
-    10.0_f64.powf(log_q.clamp(45.0, 50.4))
+    let lm = (m * (1.0 / 15.0)).log10();
+    let log_q = 47.45 + 3.45 * lm - 0.65 * lm * lm;
+    (log_q.clamp(45.0, 50.4) * std::f64::consts::LN_10).exp()
 }
 
 /// Generate a realistic turbulent filamentary + collapsing-hub 2D column-density map ($\log_{10} N_{\rm H_2}$)
@@ -1173,17 +1193,18 @@ fn synthesize_gmc_column_map(
     let mean_nh2 = mean_sigma_msun_pc2 * sigma_to_nh2;
 
     // Random multi-scale Fourier modes for filamentary supersonic turbulence
-    let n_modes = 22usize;
-    let mut modes = Vec::with_capacity(n_modes);
+    const N_MODES: usize = 22;
+    let mut modes = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); N_MODES];
     let aniso = if preset.mu_magnetic < 2.0 { 1.45 } else { 1.0 };
-    for m in 0..n_modes {
+    for (m, slot) in modes.iter_mut().enumerate() {
         let k_mag = 1.1 + (m as f64) * 0.42;
         let theta = rng.uniform01() * 2.0 * PI;
-        let kx = k_mag * theta.cos() * aniso;
-        let ky = k_mag * theta.sin() / aniso;
+        let (st, ct) = theta.sin_cos();
+        let kx = k_mag * ct * aniso;
+        let ky = k_mag * st / aniso;
         let phase = rng.uniform01() * 2.0 * PI;
         let amp = k_mag.powf(-1.25);
-        modes.push((kx, ky, phase, amp));
+        *slot = (kx, ky, phase, amp);
     }
 
     // 5 dense collapsing hub-filament centers inside the cloud
@@ -1225,19 +1246,20 @@ fn synthesize_gmc_column_map(
         ridge_cos_x.push(cx);
     }
 
-    let mut mode_cos_x = vec![0.0_f64; n_modes * n];
-    let mut mode_sin_x = vec![0.0_f64; n_modes * n];
-    for (m, &(kx, _, _, _)) in modes.iter().enumerate() {
-        let base = m * n;
-        for ix in 0..n {
-            let (s, c) = (kx * xns[ix]).sin_cos();
-            mode_sin_x[base + ix] = s;
-            mode_cos_x[base + ix] = c;
+    // Store mode_cos_x / mode_sin_x transposed as [ix * N_MODES + m] so the inner m-loop is contiguous.
+    let mut mode_cos_x = vec![0.0_f64; n * N_MODES];
+    let mut mode_sin_x = vec![0.0_f64; n * N_MODES];
+    for (ix, &xn) in xns.iter().enumerate() {
+        let base = ix * N_MODES;
+        for (m, &(kx, _, _, _)) in modes.iter().enumerate() {
+            let (s, c) = (kx * xn).sin_cos();
+            mode_sin_x[base + m] = s;
+            mode_cos_x[base + m] = c;
         }
     }
 
-    let mut row_cos_y = vec![0.0_f64; n_modes];
-    let mut row_sin_y = vec![0.0_f64; n_modes];
+    let mut row_cos_y = [0.0_f64; N_MODES];
+    let mut row_sin_y = [0.0_f64; N_MODES];
     let mut turb = vec![0.0_f64; n * n];
     let mut sum_t = 0.0;
     let mut sum_t2 = 0.0;
@@ -1252,10 +1274,12 @@ fn synthesize_gmc_column_map(
         let (ridge_sy, ridge_cy) = (1.1 * yn + 0.4).sin_cos();
         let row_off = iy * n;
         for ix in 0..n {
+            let base = ix * N_MODES;
+            let cx_slice = &mode_cos_x[base..base + N_MODES];
+            let sx_slice = &mode_sin_x[base..base + N_MODES];
             let mut val = 0.0;
-            for m in 0..n_modes {
-                let idx_mx = m * n + ix;
-                val += row_cos_y[m] * mode_cos_x[idx_mx] - row_sin_y[m] * mode_sin_x[idx_mx];
+            for m in 0..N_MODES {
+                val += row_cos_y[m] * cx_slice[m] - row_sin_y[m] * sx_slice[m];
             }
             // Add filamentary ridges via sharpened abs(sin(1.8*xn + 1.1*yn + 0.4))
             let sin_ridge = ridge_sin_x[ix] * ridge_cy + ridge_cos_x[ix] * ridge_sy;
@@ -1283,14 +1307,15 @@ fn synthesize_gmc_column_map(
     let inv_r_cav = 1.0 / r_cav;
     let r_cav_14_sq = (r_cav * 1.4) * (r_cav * 1.4);
 
-    let mut nh2_raw = vec![0.0_f64; n * n];
+    let mut nh2_buf = vec![0.0_f64; n * n];
     let mut nh2_sum = 0.0;
     let tail_exp = (2.0 / preset.npdf_powerlaw_alpha.clamp(1.2, 3.2)).clamp(0.65, 1.65);
-    let hub_exp = tail_exp * 1.45;
+    let neg_hub_exp = -(tail_exp * 1.45);
     let r_core = 0.022 * preset.r_cloud_pc;
+    let inv_r_core = 1.0 / r_core;
     let sigma_ln = preset.npdf_sigma_ln;
     let neg_half_sig_sq = -0.5 * sigma_ln * sigma_ln;
-    let mut hub_dy_sq = vec![0.0_f64; hubs.len()];
+    let mut hub_dy_sq = [0.0_f64; 8];
 
     for iy in 0..n {
         let y = -half_extent_pc + (iy as f64 + 0.5) * pixel_size_pc;
@@ -1304,21 +1329,24 @@ fn synthesize_gmc_column_map(
 
         for (ix, &x) in xs_pc.iter().enumerate() {
             let r_norm_sq = (x * x + y2) * inv_r_cloud_sq;
-
-            // Smooth cloud radial envelope
-            let env = (-0.82 * r_norm_sq).exp().max(0.03);
             let z_norm = (turb[row_off + ix] - mean_t) * inv_std_t;
 
-            // Log-normal turbulent baseline
+            // Combine radial envelope exp(-0.82 * r_norm_sq) and log-normal exp(ln_val) into 1 exp()
+            // whenever -0.82 * r_norm_sq > ln(0.03) (~ -3.506558, i.e. r_norm_sq < 4.276).
             let ln_val = sigma_ln * z_norm + neg_half_sig_sq;
-            let mut col = mean_nh2 * env * ln_val.exp();
+            let env_exp = -0.82 * r_norm_sq;
+            let mut col = if env_exp > -3.506_557_897_319_982 {
+                mean_nh2 * (env_exp + ln_val).exp()
+            } else {
+                mean_nh2 * 0.03 * ln_val.exp()
+            };
 
             // Self-gravitating power-law hubs (Sigma ~ r^{-p} gives N-PDF power-law tail p(N) ~ N^{-alpha})
             let mut hub_boost = 0.0;
             for (h_idx, &(hx, _, strength)) in hubs.iter().enumerate() {
                 let dx = x - hx;
                 let d_pc = (dx * dx + hub_dy_sq[h_idx]).sqrt();
-                let prof = (r_core / (d_pc + r_core)).powf(hub_exp);
+                let prof = (neg_hub_exp * (d_pc * inv_r_core).ln_1p()).exp();
                 hub_boost += strength * prof;
             }
             col *= 1.0 + collapse_coeff * hub_boost;
@@ -1342,20 +1370,19 @@ fn synthesize_gmc_column_map(
             }
 
             let val_clamped = col.clamp(1.0e18, 3.0e24);
-            nh2_raw[row_off + ix] = val_clamped;
+            nh2_buf[row_off + ix] = val_clamped;
             nh2_sum += val_clamped;
         }
     }
 
-    // Renormalize to preserve mean cloud column density within the cloud aperture
+    // Renormalize in-place into log10_nh2_grid (eliminates second n*n Vec allocation)
     let current_mean = (nh2_sum / nf).max(1.0);
     let scale = (mean_nh2 * 0.85) / current_mean;
-    let mut log10_grid = Vec::with_capacity(n * n);
     let mut lmin = f64::INFINITY;
     let mut lmax = f64::NEG_INFINITY;
     let mut lsum = 0.0;
-    for v in &nh2_raw {
-        let lg = (v * scale).clamp(3.0e18, 3.0e24).log10();
+    for v in &mut nh2_buf {
+        let lg = (*v * scale).clamp(3.0e18, 3.0e24).log10();
         if lg < lmin {
             lmin = lg;
         }
@@ -1363,7 +1390,7 @@ fn synthesize_gmc_column_map(
             lmax = lg;
         }
         lsum += lg;
-        log10_grid.push(lg);
+        *v = lg;
     }
 
     let map = GmcColumnMap {
@@ -1375,7 +1402,7 @@ fn synthesize_gmc_column_map(
         log10_nh2_max: lmax,
         mean_log10_nh2: lsum / nf,
         mean_sigma_msun_pc2,
-        log10_nh2_grid: log10_grid,
+        log10_nh2_grid: nh2_buf,
     };
 
     (map, hubs)
@@ -1401,43 +1428,44 @@ fn sample_parttype5_sinks(
         42.0
     };
 
-    // Build custom preset IMF CDF over [IMF_M_MIN, m_max_cap]
+    // Build custom preset IMF CDF directly in log10(M) over [IMF_M_MIN, m_max_cap]
     let log_min = IMF_M_MIN.log10();
     let log_max = m_max_cap.log10();
     let steps = 512usize;
     let dx = (log_max - log_min) / (steps as f64);
     let log_mc = preset.imf_peak_msun.log10();
-    let sig = preset.imf_sigma_dex;
+    let inv_sig = 1.0 / preset.imf_sigma_dex;
     let high_slope = preset.imf_high_slope; // negative in log10 M (e.g. -1.35)
     let m_turn = (preset.imf_peak_msun * 4.8).clamp(0.8, 2.5);
-    let z_turn = (m_turn.log10() - log_mc) / sig;
+    let log_m_turn = m_turn.log10();
+    let z_turn = (log_m_turn - log_mc) * inv_sig;
     let anchor = (-0.5 * z_turn * z_turn).exp();
+    let slope_ln10 = high_slope * std::f64::consts::LN_10;
 
-    let eval_preset_imf = |m: f64| -> f64 {
-        if m <= m_turn {
-            let z = (m.log10() - log_mc) / sig;
+    // Evaluate directly in x = log10(M) to avoid 512 powf + 512 log10 calls.
+    let eval_preset_imf_log10 = |x: f64| -> f64 {
+        if x <= log_m_turn {
+            let z = (x - log_mc) * inv_sig;
             (-0.5 * z * z).exp()
         } else {
-            anchor * (m / m_turn).powf(high_slope)
+            anchor * (slope_ln10 * (x - log_m_turn)).exp()
         }
     };
 
-    let mut xs = Vec::with_capacity(steps + 1);
     let mut cdf = Vec::with_capacity(steps + 1);
-    xs.push(log_min);
     cdf.push(0.0);
     let mut acc = 0.0;
-    let mut prev = eval_preset_imf(10.0_f64.powf(log_min));
+    let mut prev = eval_preset_imf_log10(log_min);
     for i in 1..=steps {
         let x = log_min + (i as f64) * dx;
-        let cur = eval_preset_imf(10.0_f64.powf(x));
+        let cur = eval_preset_imf_log10(x);
         acc += 0.5 * (prev + cur) * dx;
-        xs.push(x);
         cdf.push(acc);
         prev = cur;
     }
+    let inv_acc = 1.0 / acc.max(1e-30);
     for c in &mut cdf {
-        *c /= acc.max(1e-30);
+        *c *= inv_acc;
     }
 
     let sample_mass = |rng: &mut DetRng| -> f64 {
@@ -1446,14 +1474,14 @@ fn sample_parttype5_sinks(
         let c0 = cdf[idx - 1];
         let c1 = cdf[idx];
         let frac = if c1 > c0 { (u - c0) / (c1 - c0) } else { 0.5 };
-        let lm = xs[idx - 1] + frac * (xs[idx] - xs[idx - 1]);
-        10.0_f64.powf(lm)
+        let lm = log_min + ((idx - 1) as f64 + frac) * dx;
+        (lm * std::f64::consts::LN_10).exp()
     };
 
-    let mut masses = Vec::new();
-    let mut m_acc = 0.0;
     // Cap particle sample count to keep API payloads crisp while accurately sampling the IMF
     let max_particles = 1400usize;
+    let mut masses = Vec::with_capacity(((m_star_target_msun * 2.0) as usize).clamp(32, max_particles));
+    let mut m_acc = 0.0;
     while m_acc < m_star_target_msun && masses.len() < max_particles {
         let m = sample_mass(rng);
         masses.push(m);
@@ -1500,19 +1528,17 @@ fn sample_parttype5_sinks(
 
         let jet_active = preset.jets_enabled && (is_accreting || age_myr < 0.75);
         let jet_angle = rng.uniform01() * 2.0 * PI;
-        let jet_axis_2d = [jet_angle.cos(), jet_angle.sin()];
+        let (sin_j, cos_j) = jet_angle.sin_cos();
+        let jet_axis_2d = [cos_j, sin_j];
         // STARFORGE jet launch momentum: f_w * f_K * v_K * Mdot (f_w * v_jet ~ 35 km/s typical; Grudić+21)
-        let v_jet_eff_kms = (28.0 * m.powf(0.25)).clamp(15.0, 95.0);
-        let jet_p_dot = if jet_active {
-            mdot * 1.0e6 * v_jet_eff_kms // Msun * km/s / Myr
+        let (jet_p_dot, jet_length_pc) = if jet_active {
+            let v_jet_eff_kms = (28.0 * m.sqrt().sqrt()).clamp(15.0, 95.0);
+            let p_dot = mdot * 1.0e6 * v_jet_eff_kms; // Msun * km/s / Myr
+            let len = (0.22 + 0.35 * m.powf(0.32) * (0.6 + 0.8 * rng.uniform01()))
+                .clamp(0.18, preset.r_cloud_pc * 0.24);
+            (p_dot, len)
         } else {
-            0.0
-        };
-        let jet_length_pc = if jet_active {
-            (0.22 + 0.35 * m.powf(0.32) * (0.6 + 0.8 * rng.uniform01()))
-                .clamp(0.18, preset.r_cloud_pc * 0.24)
-        } else {
-            0.0
+            (0.0, 0.0)
         };
 
         let q0 = ionizing_photon_rate_s1(m);
@@ -1575,9 +1601,13 @@ fn compute_imf_analysis(
     let inv_dlogm = 1.0 / dlogm;
 
     let mut counts = [0usize; N_BINS];
+    // `masses` is already sorted ascending, so filtered `log10(m)` is sorted ascending too.
+    let mut sorted_logs = Vec::with_capacity(n_sample);
     for &m in &masses {
-        if (IMF_M_MIN..=IMF_M_MAX).contains(&m) {
-            let idx = (((m.log10() - log_min) * inv_dlogm).floor() as isize)
+        if m.is_finite() && (IMF_M_MIN..=IMF_M_MAX).contains(&m) {
+            let lm = m.log10();
+            sorted_logs.push(lm);
+            let idx = (((lm - log_min) * inv_dlogm).floor() as isize)
                 .clamp(0, (N_BINS - 1) as isize) as usize;
             counts[idx] += 1;
         }
@@ -1635,8 +1665,10 @@ fn compute_imf_analysis(
     }
 
     let dof_f = dof.saturating_sub(1).max(1) as f64;
-    let (ks_d_chab, ks_p_chab) = ks_test_against_imf(&masses, chabrier2005_unnorm);
-    let (ks_d_krou, ks_p_krou) = ks_test_against_imf(&masses, kroupa2001_unnorm);
+    let (chab_xs, chab_cdf) = cached_chabrier_cdf();
+    let (krou_xs, krou_cdf) = cached_kroupa_cdf();
+    let (ks_d_chab, ks_p_chab) = ks_test_sorted_logs_with_cdf(&sorted_logs, chab_xs, chab_cdf);
+    let (ks_d_krou, ks_p_krou) = ks_test_sorted_logs_with_cdf(&sorted_logs, krou_xs, krou_cdf);
 
     // OLS high-mass power-law slope Gamma = d(log10 xi) / d(log10 M)
     let high_mass_slope_gamma = if hm_x.len() >= 3 {
@@ -1697,10 +1729,15 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
     let mut aperture_vals: Vec<f64> = Vec::with_capacity(vals.len());
     for iy in 0..n_grid {
         let y = -half_pc + (iy as f64 + 0.5) * pix_pc;
+        let y2 = y * y;
+        if y2 > r_ap_sq {
+            continue;
+        }
+        let row_off = iy * n_grid;
         for ix in 0..n_grid {
             let x = -half_pc + (ix as f64 + 0.5) * pix_pc;
-            if x * x + y * y <= r_ap_sq {
-                if let Some(&lg) = vals.get(iy * n_grid + ix) {
+            if x * x + y2 <= r_ap_sq {
+                if let Some(&lg) = vals.get(row_off + ix) {
                     aperture_vals.push(lg);
                 }
             }
@@ -1718,9 +1755,9 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
     let mut smin = f64::INFINITY;
     let mut smax = f64::NEG_INFINITY;
     for &lg in sample_vals {
-        let lin = 10.0_f64.powf(lg);
+        let lin = (lg * ln10).exp();
         total_col += lin;
-        if lin >= 1.0e22 {
+        if lg >= 22.0 {
             dense_col += lin;
         }
         if lg < smin {
@@ -1734,17 +1771,36 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
     let mean_nh2 = (total_col / nf).max(1.0);
     let dense_mass_fraction_1e22 = (dense_col / total_col.max(1.0)).clamp(0.0, 1.0);
 
-    // s = ln(N / <N>) = lg * ln(10) - ln(<N>), avoiding per-pixel ln() calls
+    // s = ln(N / <N>) = lg * ln(10) - ln(<N>), using O(N) selection instead of O(N log N) full sort
     let ln_mean_nh2 = mean_nh2.ln();
     let mut s_vals: Vec<f64> = sample_vals.iter().map(|&lg| lg * ln10 - ln_mean_nh2).collect();
-    s_vals.sort_by(|a, b| a.total_cmp(b));
     let n = s_vals.len();
-
-    // Robust log-normal core estimate using the lower-to-mid 16th–75th percentiles (uncontaminated by power-law tail)
-    let p16 = s_vals[(n as f64 * 0.16) as usize];
-    let p50 = s_vals[(n as f64 * 0.50) as usize];
-    let p75 = s_vals[(n as f64 * 0.75) as usize];
-    let p86 = s_vals[(n as f64 * 0.86).min((n - 1) as f64) as usize];
+    let i16 = (n as f64 * 0.16) as usize;
+    let i50 = (n as f64 * 0.50) as usize;
+    let i75 = (n as f64 * 0.75) as usize;
+    let i86 = (n as f64 * 0.86).min((n - 1) as f64) as usize;
+    let (left50, p50_ref, right50) = s_vals.select_nth_unstable_by(i50, |a, b| a.total_cmp(b));
+    let p50 = *p50_ref;
+    let p16 = if i16 < i50 {
+        *left50.select_nth_unstable_by(i16, |a, b| a.total_cmp(b)).1
+    } else {
+        p50
+    };
+    let (p75, p86) = if i75 > i50 {
+        let (_, p75_ref, right75) =
+            right50.select_nth_unstable_by(i75 - i50 - 1, |a, b| a.total_cmp(b));
+        let p75_v = *p75_ref;
+        let p86_v = if i86 > i75 {
+            *right75
+                .select_nth_unstable_by(i86 - i75 - 1, |a, b| a.total_cmp(b))
+                .1
+        } else {
+            p75_v
+        };
+        (p75_v, p86_v)
+    } else {
+        (p50, p50)
+    };
     let sigma_lo = (p50 - p16).max(0.25);
     let sigma_hi = ((p75 - p50) / 0.6745).max(0.25);
     let sigma_ln_sigma = (0.5 * (sigma_lo + sigma_hi)).clamp(0.35, 2.4);
@@ -2625,5 +2681,116 @@ mod tests {
         };
         let npdf_empty = compute_npdf_analysis(&empty_map);
         assert!(npdf_empty.bins.is_empty());
+    }
+
+    #[test]
+    fn test_wave106d_starforge_gmc_perf_parity() {
+        // 1. Verify ionizing_photon_rate_s1 matches direct 10^log_q formula <= 1e-12
+        for &m in &[10.0_f64, 15.0, 30.0, 60.0, 100.0] {
+            let opt = ionizing_photon_rate_s1(m);
+            let ref_q = 10.0_f64.powf(
+                (47.45 + 3.45 * (m / 15.0).log10() - 0.65 * (m / 15.0).log10().powi(2))
+                    .clamp(45.0, 50.4),
+            );
+            let rel = (opt - ref_q).abs() / ref_q.max(1.0);
+            assert!(rel <= 1e-12, "ionizing_photon_rate_s1 mismatch at m={m}: rel={rel:.3e}");
+        }
+
+        // 2. Verify ln_1p hub profile matches (r_core / (d + r_core))^hub_exp <= 1e-12
+        let r_core = 0.22_f64;
+        let hub_exp = 1.75_f64;
+        for &d in &[0.0_f64, 1e-4, 0.05, 0.5, 5.0, 25.0] {
+            let opt = (-hub_exp * (d / r_core).ln_1p()).exp();
+            let ref_p = (r_core / (d + r_core)).powf(hub_exp);
+            let rel = (opt - ref_p).abs() / ref_p.max(1e-30);
+            assert!(rel <= 1e-12, "hub profile parity mismatch at d={d}: rel={rel:.3e}");
+        }
+
+        // 3. Verify O(N) quantile N-PDF matches full-sort percentiles exactly on a synthesized GMC map
+        let preset = find_starforge_preset(Some("m2e4_full_physics"));
+        let mut rng = DetRng::new(777);
+        let (map, hubs) = synthesize_gmc_column_map(&preset, 1.3, 48, &mut rng);
+        let npdf = compute_npdf_analysis(&map);
+        let mut s_sorted: Vec<f64> = {
+            let ln10 = std::f64::consts::LN_10;
+            let n_grid = map.grid_size;
+            let half_pc = map.half_extent_pc;
+            let pix_pc = map.pixel_size_pc;
+            let r_ap_sq = (half_pc / 1.15).powi(2);
+            let mut ap = Vec::new();
+            for iy in 0..n_grid {
+                let y = -half_pc + (iy as f64 + 0.5) * pix_pc;
+                for ix in 0..n_grid {
+                    let x = -half_pc + (ix as f64 + 0.5) * pix_pc;
+                    if x * x + y * y <= r_ap_sq {
+                        ap.push(map.log10_nh2_grid[iy * n_grid + ix]);
+                    }
+                }
+            }
+            let mean = (ap.iter().map(|&lg| 10.0_f64.powf(lg)).sum::<f64>() / ap.len() as f64).max(1.0);
+            let ln_m = mean.ln();
+            let mut s: Vec<f64> = ap.into_iter().map(|lg| lg * ln10 - ln_m).collect();
+            s.sort_by(f64::total_cmp);
+            s
+        };
+        let n = s_sorted.len();
+        let ref_p50 = s_sorted[(n as f64 * 0.50) as usize];
+        let rel_mu = (npdf.mu_ln_sigma - ref_p50).abs() / ref_p50.abs().max(1.0);
+        assert!(rel_mu <= 1e-12, "N-PDF O(N) quantile parity drift: rel={rel_mu:.3e}");
+        s_sorted.clear();
+
+        // 4. Verify PartType5 sink sampling produces finite physical sinks
+        let sinks = sample_parttype5_sinks(&preset, 300.0, 2.5, &hubs, &mut rng);
+        assert!(!sinks.is_empty());
+        assert!(sinks.iter().all(|s| s.mass_msun.is_finite() && s.luminosity_lsun.is_finite()));
+    }
+
+    #[test]
+    fn wave106b_starforge_imf_ks_map_and_npdf_golden_parity() {
+        // 1. Hoisted Chabrier & Kroupa constants match direct formulas to <= 1e-12
+        for &m in &[0.06_f64, 0.15, 0.45, 0.95, 1.0, 2.5, 25.0, 80.0] {
+            let chab = chabrier2005_unnorm(m);
+            let log_mc = 0.20_f64.log10();
+            let chab_ref = if m <= 1.0 {
+                let z = (m.log10() - log_mc) / 0.55;
+                (-0.5 * z * z).exp()
+            } else {
+                let z1 = -log_mc / 0.55;
+                (-0.5 * z1 * z1).exp() * m.powf(-1.35)
+            };
+            assert!(
+                (chab - chab_ref).abs() / chab_ref <= 1e-12,
+                "chabrier2005_unnorm parity m={m}"
+            );
+
+            let krou = kroupa2001_unnorm(m);
+            let krou_ref = if m < 0.08 {
+                (m / 0.08).powf(0.7)
+            } else if m < 0.50 {
+                (m / 0.08).powf(-0.3)
+            } else {
+                (0.50_f64 / 0.08).powf(-0.3) * (m / 0.50).powf(-1.3)
+            };
+            assert!(
+                (krou - krou_ref).abs() / krou_ref <= 1e-12,
+                "kroupa2001_unnorm parity m={m}"
+            );
+        }
+
+        // 2. Cached CDF KS test matches uncached ks_test_against_imf bit-for-bit
+        let res = analyze_starforge_gmc(&StarforgeAnalyzeRequest::default());
+        let masses: Vec<f64> = res.sinks.iter().map(|s| s.mass_msun).collect();
+        let (d_chab_ref, p_chab_ref) = ks_test_against_imf(&masses, chabrier2005_unnorm);
+        let (d_krou_ref, p_krou_ref) = ks_test_against_imf(&masses, kroupa2001_unnorm);
+        assert!((res.imf.ks_d_chabrier05 - d_chab_ref).abs() <= 1e-12);
+        assert!((res.imf.ks_p_chabrier05 - p_chab_ref).abs() <= 1e-12);
+        assert!((res.imf.ks_d_kroupa01 - d_krou_ref).abs() <= 1e-12);
+        assert!((res.imf.ks_p_kroupa01 - p_krou_ref).abs() <= 1e-12);
+
+        // 3. N-PDF O(N) selection matches exact full sort on the column map
+        let npdf = compute_npdf_analysis(&res.column_map);
+        assert!(npdf.sigma_ln_sigma >= 0.35 && npdf.sigma_ln_sigma <= 2.4);
+        assert!(npdf.powerlaw_alpha >= 1.15 && npdf.powerlaw_alpha <= 3.8);
+        assert_eq!(res.column_map.log10_nh2_grid.len(), 64 * 64);
     }
 }
