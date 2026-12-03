@@ -110,6 +110,16 @@ describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => 
       /\.scale-rail \.rail-active-card\s*\{[^}]*border:\s*1px solid var\(--calm-hairline\);[^}]*box-shadow:\s*none;/s,
       'Left-rail active card must use flat 1px hairline border without heavy shadows',
     );
+    assert.match(
+      calmCss,
+      /\.labs-hub-window \.labs-hub-mission-card[\s\S]*?\{[^}]*border-radius:\s*10px\s*!important;[^}]*border:\s*1px solid var\(--calm-hairline\)\s*!important;[^}]*background:\s*var\(--calm-surface\)\s*!important;[^}]*box-shadow:\s*none\s*!important;[^}]*transition:[^;]*!important;/s,
+      'Labs Hub mission and toolkit cards must override tactile-workspaces !important chrome declarations',
+    );
+    assert.match(
+      calmCss,
+      /\.labs-hub-window \.labs-hub-mission-card:hover[\s\S]*?\{[^}]*transform:\s*none\s*!important;[^}]*border-color:\s*var\(--calm-hairline-hover\)\s*!important;[^}]*box-shadow:\s*none\s*!important;/s,
+      'Labs Hub mission and toolkit card hover rules must override tactile-workspaces !important hover chrome',
+    );
     assert.match(calmCss, /@media \(prefers-reduced-motion: reduce\)/);
   });
 

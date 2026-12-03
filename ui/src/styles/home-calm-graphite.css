@@ -514,19 +514,26 @@
 }
 
 .labs-hub-window .labs-hub-card-shell,
-.labs-hub-window .labs-hub-mission-card {
-  border-radius: 10px;
-  border: 1px solid var(--calm-hairline);
-  background: var(--calm-surface);
-  box-shadow: none;
-  transition: border-color 140ms ease, background-color 140ms ease;
+.labs-hub-window .labs-hub-mission-card,
+.labs-hub-window .labs-hub-toolkit-card {
+  border-radius: 10px !important;
+  border: 1px solid var(--calm-hairline) !important;
+  background: var(--calm-surface) !important;
+  box-shadow: none !important;
+  transition: border-color 140ms ease, background-color 140ms ease !important;
 }
 
 .labs-hub-window .labs-hub-card-shell:hover,
-.labs-hub-window .labs-hub-mission-card:hover {
-  transform: none;
-  border-color: var(--calm-hairline-hover);
-  box-shadow: none;
+.labs-hub-window .labs-hub-mission-card:hover,
+.labs-hub-window .labs-hub-toolkit-card:hover {
+  transform: none !important;
+  border-color: var(--calm-hairline-hover) !important;
+  background: var(--calm-surface) !important;
+  box-shadow: none !important;
+}
+
+.labs-hub-window .labs-hub-toolkit-card.is-starred {
+  border-color: var(--calm-hairline-hover) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -537,7 +544,8 @@
   .scale-rail .rail-saved-btn,
   .scale-rail .rail-shortcut-btn,
   .labs-hub-window .labs-hub-card-shell,
-  .labs-hub-window .labs-hub-mission-card {
+  .labs-hub-window .labs-hub-mission-card,
+  .labs-hub-window .labs-hub-toolkit-card {
     transition: none !important;
   }
 }
