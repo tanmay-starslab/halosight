@@ -8,42 +8,46 @@ This directory contains the Elsevier `elsarticle` manuscript draft for **HaloSig
 
 ## Files
 
-- `manuscript.tex` — Elsevier `elsarticle` (`preprint,12pt,authoryear`) LaTeX source.
+- `manuscript.tex` — Elsevier `elsarticle` (`preprint,12pt,authoryear`) LaTeX source referencing `figures/fig1_moment_conservation_lod.pdf`, `figures/fig2_psnr_vs_prefix_budget.pdf`, `figures/fig3_build_and_render_scaling.pdf`, and `figures/table1_benchmarks.tex`.
 - `references.bib` — Verified BibTeX bibliography (all DOIs cross-checked against `paper/paper.bib` and primary publisher records).
-- `README.md` — Build and benchmark reproduction instructions (this file).
+- `README.md` — Build and benchmark/figure reproduction instructions (this file).
+- `figures/` *(generated, not committed)* — Publication-grade Okabe-Ito vector `.pdf`, 300 DPI `.png`, and `table1_benchmarks.tex` artifacts produced by `scripts/generate_ac_paper_figures.py`.
 
-## Reproducing All Benchmark Tables
+## Reproducing All Manuscript Figures and Benchmark Tables
 
 Run all commands from the repository root.
 
-### 1. Table 2: Astro-3DGS Hierarchical LOD, Moment Conservation, 2D PSNR, Memory, and Build Latency
+### 1. One-Command Reproduction of All Figures & `table1_benchmarks.tex`
+
+**Full paper-scale sweep** ($N \in \{10^4, 3\times 10^4, 10^5\}$, $128\times 128$ EWA projection, seed 42) emitting `paper/ac_astro3dgs/figures/fig1_moment_conservation_lod.{pdf,png}`, `fig2_psnr_vs_prefix_budget.{pdf,png}` (*Independent Octree LOD 2D Fidelity* & `CGSSPLT1` payload footprint), `fig3_build_and_render_scaling.{pdf,png}`, and `table1_benchmarks.tex` (`\label{tab:astro3dgs_benchmarks}`):
 
 ```bash
 python3 scripts/benchmark_astro_3dgs.py \
-  --counts 10000 30000 100000 \
-  --ratios 1 4 16 64 \
-  --seed 42 \
-  --grid-size 128 \
-  --fov-kpc 70.0
-```
-
-To also emit machine-readable JSON and Markdown outputs:
-
-```bash
-python3 scripts/benchmark_astro_3dgs.py \
-  --counts 10000 30000 100000 \
-  --ratios 1 4 16 64 \
+  --counts 10000 30000 100000 --ratios 1 4 16 64 --seed 42 --grid-size 128 --fov-kpc 70.0 \
   --json-out paper/ac_astro3dgs/astro3dgs_bench.json \
-  --md-out paper/ac_astro3dgs/astro3dgs_bench.md
+  --md-out paper/ac_astro3dgs/astro3dgs_bench.md && \
+python3 scripts/generate_ac_paper_figures.py \
+  --bench-json paper/ac_astro3dgs/astro3dgs_bench.json \
+  --out-dir paper/ac_astro3dgs/figures
 ```
 
-To run the same benchmark on a local FIRE-2/GIZMO, IllustrisTNG/Arepo, or EAGLE/SIMBA HDF5 snapshot (requires `h5py`):
+**Quick synthetic 1-command smoke reproduction** ($N \in \{2\text{k}, 5\text{k}, 10\text{k}\}$, $64\times 64$ grid, no pre-computed JSON required):
+
+```bash
+python3 scripts/generate_ac_paper_figures.py --out-dir paper/ac_astro3dgs/figures
+```
+
+To run the same benchmark and figure generator on a local FIRE-2/GIZMO, IllustrisTNG/Arepo, or EAGLE/SIMBA HDF5 snapshot (requires `h5py`):
 
 ```bash
 python3 scripts/benchmark_astro_3dgs.py \
   --hdf5 /path/to/snap_600.hdf5 \
   --ratios 1 4 16 64 \
-  --center
+  --center \
+  --json-out paper/ac_astro3dgs/astro3dgs_hdf5_bench.json && \
+python3 scripts/generate_ac_paper_figures.py \
+  --bench-json paper/ac_astro3dgs/astro3dgs_hdf5_bench.json \
+  --out-dir paper/ac_astro3dgs/figures
 ```
 
 ### 2. Core Physics Verification Suite (`paper_benchmarks.rs`)
@@ -74,7 +78,7 @@ cargo test -p cgs-core packfile
 
 ## Compiling the Manuscript PDF
 
-Requires a LaTeX distribution with `elsarticle` (`texlive-publishers` / TeX Live) and `bibtex`:
+First generate `paper/ac_astro3dgs/figures/` using the one-command reproduction above, then compile with a LaTeX distribution providing `elsarticle` (`texlive-publishers` / TeX Live) and `bibtex`:
 
 ```bash
 cd paper/ac_astro3dgs

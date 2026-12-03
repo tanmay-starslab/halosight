@@ -210,43 +210,38 @@ Specifically, whenever a user places or drags a 3D sightline in the observatory,
 \label{sec:benchmarks}
 %% ============================================================================
 
-To evaluate conservation, visual fidelity, memory footprint, and build latency reproducibly, \halosight{} ships a zero-external-dependency Python/NumPy benchmark harness (\texttt{scripts/benchmark\_astro\_3dgs.py}) mirroring the exact \cgssplt{} binary layout and parallel-axis octree merging of \texttt{crates/cgs-core/src/gaussian\_splat.rs}. The benchmark generates a deterministic multiphase galaxy (\texttt{seed = 42}, normalized to $10^{10}\,M_\odot$) comprising a 50\% tangentially elongated exponential spiral disk, 30\% curved strongly anisotropic CGM filaments, and 20\% compact triaxial cold clumps across $N \in \{10^4, 3 \times 10^4, 10^5\}$ particles and target LOD compression ratios $\{1\times, 4\times, 16\times, 64\times\}$. Each level is projected analytically via EWA onto a $128 \times 128$ column-density map ($70\,\mathrm{kpc}$ field of view, $35^\circ$ inclination) and compared against the exact $1\times$ particle projection.
+To evaluate conservation, visual fidelity, memory footprint, and build latency reproducibly, \halosight{} ships a zero-external-dependency Python/NumPy benchmark harness (\texttt{scripts/benchmark\_astro\_3dgs.py}) mirroring the exact \cgssplt{} binary layout and parallel-axis octree merging of \texttt{crates/cgs-core/src/gaussian\_splat.rs}, paired with a deterministic publication figure and LaTeX table generator (\texttt{scripts/generate\_ac\_paper\_figures.py}). The benchmark generates a deterministic multiphase galaxy (\texttt{seed = 42}, normalized to $10^{10}\,M_\odot$) comprising a 50\% tangentially elongated exponential spiral disk, 30\% curved strongly anisotropic CGM filaments, and 20\% compact triaxial cold clumps across $N \in \{10^4, 3 \times 10^4, 10^5\}$ particles and target LOD compression ratios $\{1\times, 4\times, 16\times, 64\times\}$. Each level is projected analytically via EWA onto a $128 \times 128$ column-density map ($70\,\mathrm{kpc}$ field of view, $35^\circ$ inclination) and compared against the exact $1\times$ particle projection.
 
-Table~\ref{tab:bench} reports the complete measured results. Across all 12 configurations:
+Table~\ref{tab:astro3dgs_benchmarks} and Figures~\ref{fig:moment_conservation}--\ref{fig:scaling} report the complete measured results. Across all 12 configurations:
 \begin{itemize}
-  \item \textbf{Exact pre-quantization \texttt{f64} moment conservation:} Evaluated on the pre-quantization \texttt{f64} node moments (\texttt{GaussianMoments64}), relative 0th-moment (total mass) error is $0.00$ across all levels; 1st-moment (center of mass) error is $\le 1.00 \times 10^{-15}$; and 2nd-moment (anisotropic $3\times 3$ covariance Frobenius norm) error is $\le 6.65 \times 10^{-15}$, comfortably below the $10^{-12}$ acceptance bound.
-  \item \textbf{\cgssplt{} 64-byte round-trip accuracy:} Quantizing positions, scales, and quaternions to \texttt{f32} while retaining \texttt{f64} weights yields $0.00$ mass error and $\le 1.58 \times 10^{-8}$ relative position/covariance error across all levels (acceptance bound $< 10^{-5}$).
-  \item \textbf{2D column-density fidelity:} At $N = 10^5$ particles, $4\times$ compression ($25{,}000$ splats) achieves $0.98\%$ relative $L_2$ error ($66.73\,\mathrm{dB}$ PSNR); $16\times$ ($6{,}250$ splats) achieves $1.74\%$ $L_2$ error ($61.76\,\mathrm{dB}$); and even $64\times$ ($1{,}560$ splats) preserves $51.30\,\mathrm{dB}$ PSNR.
-  \item \textbf{Memory and training-free build latency:} Storing $10^5$ particles at $4\times$--$64\times$ LOD in \cgssplt{} requires $0.095$--$1.526\,\mathrm{MiB}$, a $41.9\times$--$671.9\times$ reduction versus a uniform $256^3$ \texttt{f32} voxel grid ($64.0\,\mathrm{MiB}$) and $10.5\times$--$168.0\times$ versus a $256^3$ \texttt{u8} grid ($16.0\,\mathrm{MiB}$), built in $31.4$--$41.6\,\mathrm{ms}$ on CPU with zero GPU training.
+  \item \textbf{Exact pre-quantization \texttt{f64} moment conservation:} Evaluated on the pre-quantization \texttt{f64} node moments (\texttt{GaussianMoments64}), relative 0th-moment (total mass) error is $0.00$ across all levels; 1st-moment (center of mass) error is $\le 1.00 \times 10^{-15}$; and 2nd-moment (anisotropic $3\times 3$ covariance Frobenius norm) error is $\le 6.65 \times 10^{-15}$, comfortably below the $10^{-12}$ acceptance bound (Figure~\ref{fig:moment_conservation}).
+  \item \textbf{\cgssplt{} 64-byte round-trip accuracy:} Quantizing positions, scales, and quaternions to \texttt{f32} while retaining \texttt{f64} weights yields $0.00$ mass error and $\le 1.58 \times 10^{-8}$ relative position/covariance error across all levels (acceptance bound $< 10^{-5}$; Figure~\ref{fig:moment_conservation}).
+  \item \textbf{Independent Octree LOD 2D fidelity:} At $N = 10^5$ particles, $4\times$ compression ($25{,}000$ splats) achieves $0.98\%$ relative $L_2$ error ($66.73\,\mathrm{dB}$ PSNR); $16\times$ ($6{,}250$ splats) achieves $1.74\%$ $L_2$ error ($61.76\,\mathrm{dB}$); and even $64\times$ ($1{,}560$ splats) preserves $51.30\,\mathrm{dB}$ PSNR (Figure~\ref{fig:psnr_budget}).
+  \item \textbf{Memory and training-free build latency:} Storing $10^5$ particles at $4\times$--$64\times$ LOD in \cgssplt{} requires $0.095$--$1.526\,\mathrm{MiB}$, a $41.9\times$--$671.9\times$ reduction versus a uniform $256^3$ \texttt{f32} voxel grid ($64.0\,\mathrm{MiB}$) and $10.5\times$--$168.0\times$ versus a $256^3$ \texttt{u8} grid ($16.0\,\mathrm{MiB}$), built in $31.4$--$41.6\,\mathrm{ms}$ on CPU with $\mathcal{O}(N \log N)$ scaling and zero GPU training (Figure~\ref{fig:scaling}).
 \end{itemize}
 
-\begin{table*}[t]
+\input{figures/table1_benchmarks.tex}
+
+\begin{figure}[t]
 \centering
-\caption{Reproducible \astrogs{} hierarchical LOD benchmark (\texttt{scripts/benchmark\_astro\_3dgs.py --counts 10000 30000 100000 --ratios 1 4 16 64}, seed 42, $128\times 128$ EWA projection, $70\,\mathrm{kpc}$ FOV, $35^\circ$ inclination). All 0th-moment errors in \texttt{f64} and \cgssplt{} mass round-trip errors are identically $0.00$. Compression ratios are relative to uniform $256^3$ \texttt{f32} ($64.0\,\mathrm{MiB}$) and \texttt{u8} ($16.0\,\mathrm{MiB}$) voxel grids.}
-\label{tab:bench}
-\scriptsize
-\begin{tabular}{@{}rrrrrrrrrrr@{}}
-\toprule
-$N$ & LOD & Splats & 1st Err & 2nd Err & \cgssplt{} & 2D Rel & PSNR & Size & vs.\ $256^3$ & Build \\
- &  & ($M$) & (\texttt{f64}) & (\texttt{f64}) & \texttt{f32} Err & $L_2$ & (dB) & (MiB) & \texttt{f32} / \texttt{u8} & (ms) \\
-\midrule
-10,000  & $1\times$  & 10,000 & $0.00$ & $0.00$ & $7.43\times 10^{-10}$ & 0.0000 & $\infty$ & 0.610 & $104.9\times$ / $26.2\times$ & 0.01 \\
-10,000  & $4\times$  & 2,499  & $3.51\times 10^{-16}$ & $2.75\times 10^{-15}$ & $2.27\times 10^{-9}$  & 0.0425 & 52.23 & 0.153 & $419.5\times$ / $104.9\times$ & 4.23 \\
-10,000  & $16\times$ & 620    & $1.16\times 10^{-16}$ & $1.29\times 10^{-15}$ & $1.03\times 10^{-8}$  & 0.1217 & 43.08 & 0.038 & $1689.5\times$ / $422.4\times$ & 3.24 \\
-10,000  & $64\times$ & 154    & $1.01\times 10^{-16}$ & $1.85\times 10^{-15}$ & $1.58\times 10^{-8}$  & 0.2697 & 36.17 & 0.009 & $6781.4\times$ / $1695.4\times$ & 3.08 \\
-\addlinespace
-30,000  & $1\times$  & 30,000 & $0.00$ & $0.00$ & $9.06\times 10^{-10}$ & 0.0000 & $\infty$ & 1.831 & $35.0\times$ / $8.7\times$ & 0.00 \\
-30,000  & $4\times$  & 7,500  & $8.58\times 10^{-16}$ & $2.23\times 10^{-15}$ & $9.07\times 10^{-10}$ & 0.0224 & 56.61 & 0.458 & $139.8\times$ / $34.9\times$ & 11.57 \\
-30,000  & $16\times$ & 1,872  & $3.66\times 10^{-16}$ & $3.24\times 10^{-15}$ & $3.08\times 10^{-9}$  & 0.0661 & 47.20 & 0.114 & $559.9\times$ / $140.0\times$ & 9.27 \\
-30,000  & $64\times$ & 467    & $2.15\times 10^{-16}$ & $4.65\times 10^{-15}$ & $8.30\times 10^{-9}$  & 0.1610 & 39.47 & 0.029 & $2242.3\times$ / $560.6\times$ & 7.66 \\
-\addlinespace
-100,000 & $1\times$  & 100,000 & $0.00$ & $0.00$ & $6.02\times 10^{-10}$ & 0.0000 & $\infty$ & 6.104 & $10.5\times$ / $2.6\times$ & 0.00 \\
-100,000 & $4\times$  & 25,000  & $4.52\times 10^{-16}$ & $6.65\times 10^{-15}$ & $7.52\times 10^{-10}$ & 0.0098 & 66.73 & 1.526 & $41.9\times$ / $10.5\times$ & 41.64 \\
-100,000 & $16\times$ & 6,250   & $1.00\times 10^{-15}$ & $3.37\times 10^{-15}$ & $2.72\times 10^{-9}$  & 0.0174 & 61.76 & 0.382 & $167.8\times$ / $41.9\times$ & 36.46 \\
-100,000 & $64\times$ & 1,560   & $5.80\times 10^{-16}$ & $4.55\times 10^{-15}$ & $4.53\times 10^{-9}$  & 0.0579 & 51.30 & 0.095 & $671.9\times$ / $168.0\times$ & 31.36 \\
-\bottomrule
-\end{tabular}
-\end{table*}
+\includegraphics[width=0.82\linewidth]{figures/fig1_moment_conservation_lod.pdf}
+\caption{Exact hierarchical moment conservation across octree LOD compression ratios ($N_{\mathrm{particles}} / N_{\mathrm{splats}}$) for the largest benchmark sweep. Pre-quantization \texttt{f64} 0th-moment (mass $M$), 1st-moment (center of mass $\boldsymbol{\mu}$), and 2nd-moment (anisotropic covariance $\boldsymbol{\Sigma}$) relative errors remain near machine precision ($\epsilon_{\mathrm{f64}} \approx 2.2 \times 10^{-16}$) and well below the $10^{-12}$ conservation bound, while \cgssplt{} 64-byte \texttt{f32} position/covariance round-trip errors stay bounded at $\lesssim 10^{-8}$. Generated by \texttt{scripts/generate\_ac\_paper\_figures.py}. Scientific boundary: \astrogs{} is strictly for 3D and 2D rendering; 1D QSO absorption spectroscopy remains 100\% on native Voronoi/SPH cells.}
+\label{fig:moment_conservation}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_psnr_vs_prefix_budget.pdf}
+\caption{Independent Octree LOD 2D Fidelity (left) and \cgssplt{} payload footprint by LOD (right) as a function of LOD splat budget fraction ($N_{\mathrm{splats}} / N_{\mathrm{particles}}$). Across independently built octree LOD levels, 2D column-density PSNR exceeds the $30\,\mathrm{dB}$ visual-fidelity threshold at all tested compression ratios (with $100\%$ budget recovering exact $1\times$ projection, $\mathrm{PSNR} \to \infty$), while \cgssplt{} archive sizes remain orders of magnitude smaller than uniform $256^3$ \texttt{float32} ($64\,\mathrm{MB}$) and $256^3$ \texttt{uint8} ($16\,\mathrm{MB}$) voxel grids. Generated by \texttt{scripts/generate\_ac\_paper\_figures.py}.}
+\label{fig:psnr_budget}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_build_and_render_scaling.pdf}
+\caption{Training-free octree build scaling (left) and \cgssplt{} memory scaling versus uniform voxel grids (right) across input gas particle counts $N_{\mathrm{particles}}$ and LOD compression ratios. Deterministic CPU octree construction tracks the $\mathcal{O}(N \log N)$ reference guide in tens of milliseconds with zero neural training, while \cgssplt{} payload sizes remain far below uniform $256^3$ \texttt{f32} ($64\,\mathrm{MB}$) and $256^3$ \texttt{u8} ($16\,\mathrm{MB}$) grids. Generated by \texttt{scripts/generate\_ac\_paper\_figures.py}.}
+\label{fig:scaling}
+\end{figure*}
 
 Complementing the \astrogs{} suite, \halosight{}'s deterministic physics verification harness (\texttt{scripts/reproduce\_paper\_benchmarks.py} invoking \texttt{crates/cgs-core/tests/paper\_benchmarks.rs}) validates 10 core numerical kernels, including \texttt{f64} Weideman Voigt normalization ($3.10 \times 10^{-8}$ error), 16-ion CLOUDY~c17.03/FG11 lookup consistency across $6{,}720$ evaluations, censored-likelihood Bayesian MCMC recovery ($0.001\,\mathrm{dex}$ in $\log n_{\mathrm{H}}$, $0.018\,\mathrm{dex}$ in $\log Z$), and 63-bit Morton brick culling ($98.4\%$ culled, $61.0\times$ KD-tree nearest-neighbor speedup). On a $2{,}028{,}706$-cell TNG50-1 cutout (release build, 8 CPU cores), native Voronoi sightline ray-casting takes $1.01\,\mathrm{ms}$ (512 samples) and 16-ion Voigt synthesis takes $58.06\,\mathrm{ms}$ (501 velocity pixels), enabling live 3D-to-1D interactive exploration without compromising native-cell spectral fidelity.
 
@@ -308,7 +303,7 @@ Software & Primary Focus & 3D Rendering Engine & LOD / Streaming & 1D QSO Spectr
 
 We have presented the rendering, progressive streaming, and scientific-boundary architecture of \halosight{} (v0.8.0). By replacing neural optimization with exact double-precision parallel-axis moment matching, \astrogs{} delivers deterministic, mass- and covariance-conserving hierarchical 3D Gaussian splatting directly from cosmological hydrodynamic snapshots in tens of milliseconds on CPU, paired with \cgssplt{} $O(k)$ prefix streaming, WebGPU compute EWA / WebGL2 fallback rendering, and 3-tier \cgspack{} progressive volume exploration. Enforcing an explicit architectural boundary that confines \astrogs{} to 3D and 2D rendering while keeping all 1D QSO absorption spectroscopy on native Voronoi/SPH elements ensures both responsive interactive exploration and uncompromised spectroscopic accuracy.
 
-\halosight{} is open-source under the MIT License at \url{https://github.com/tanmay-starslab/halosight}. Complete commands to reproduce every benchmark metric in this manuscript are provided in \texttt{paper/ac\_astro3dgs/README.md}.
+\halosight{} is open-source under the MIT License at \url{https://github.com/tanmay-starslab/halosight}. Complete commands to reproduce every benchmark metric, table, and figure in this manuscript are provided in \texttt{paper/ac\_astro3dgs/README.md}.
 
 \section*{Acknowledgements}
 The author thanks the StarsLab research group and the School of Earth and Space Exploration at Arizona State University for scientific feedback and high-performance computing support on the ASU Sol supercomputer. \halosight{} builds upon publicly released simulation datasets from the IllustrisTNG, TNG-Cluster, FIRE-2, EAGLE, SIMBA, and FOGGIE collaborations, as well as the CLOUDY photoionization code and the open-source Rust and WebGPU/WebGL communities.
