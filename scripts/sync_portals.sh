@@ -3,18 +3,19 @@ set -euo pipefail
 
 # Reproducible sync script: copies ONLY the lightweight production web code,
 # metadata, and CLOUDY LUTs from the 4 sibling portal repos (read-only!) into
-# cosmic-gas-studio/portals/{cgm,icm,igm,ism}/ while keeping total size < 15 MB.
+# halosight/portals/{cgm,icm,igm,ism}/ while keeping total size < 15 MB.
 # Multi-GB 3D cubes, sightline .bin archives, and MediaPipe weights are streamed
 # on demand and cached on local SSD by cgs-server (/api/hf-cache & portal fallback).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORTALS_DIR="${REPO_ROOT}/portals"
 
+PORTALS_SRC_ROOT="${CGS_PORTALS_SRC:-./portals-src}"
 declare -A SOURCES=(
-  [cgm]="/scratch/tsingh65/cgm_work/scratch/hfpolish/docs/tng50"
-  [icm]="/scratch/tsingh65/icm-atlas/docs/tng50"
-  [igm]="/scratch/tsingh65/igm-atlas/docs/igm"
-  [ism]="/scratch/tsingh65/ism-absorber-explorer/docs/ism"
+  [cgm]="${CGM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/cgm}"
+  [icm]="${ICM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/icm}"
+  [igm]="${IGM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/igm}"
+  [ism]="${ISM_PORTAL_SRC:-${PORTALS_SRC_ROOT}/ism}"
 )
 
 DEDUP_ONLY=0
@@ -80,7 +81,7 @@ copy_portal() {
 
   # Install transparent local SSD Hugging Face cache hook into js/cgs-hf-cache.js
   cat > "${dst}/js/cgs-hf-cache.js" <<'EOF'
-/* Cosmic Gas Studio: Transparent Local SSD Hugging Face Cache Proxy Hook */
+/* HaloSight: Transparent Local SSD Hugging Face Cache Proxy Hook */
 (function () {
   if (typeof window === "undefined" || window.__CGS_HF_CACHE_HOOKED__) return;
   window.__CGS_HF_CACHE_HOOKED__ = true;

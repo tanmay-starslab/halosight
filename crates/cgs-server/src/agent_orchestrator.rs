@@ -3978,7 +3978,7 @@ mod tests {
         let backend = Arc::new(MockSlurmBackend::new(
             true,
             "774201",
-            "774201|hs_prospector|public|RUNNING|0:14:22|08:00:00|1|16|sc029\n",
+            "774201|hs_prospector|public|RUNNING|0:14:22|08:00:00|1|16|compute01\n",
         ));
         app_state.slurm_cluster = SlurmClusterState::with_backend(
             jobs_dir.clone(),
@@ -4112,7 +4112,7 @@ mod tests {
         assert_eq!(live["slurm_status"], "running");
         assert_eq!(live["node_status"], "running");
         assert_eq!(live["dag_status"], "running");
-        assert_eq!(live["queue_job"]["nodelist_or_reason"], "sc029");
+        assert_eq!(live["queue_job"]["nodelist_or_reason"], "compute01");
         assert_eq!(live["log_available"], true);
         assert!(live["stdout_tail"]
             .as_str()

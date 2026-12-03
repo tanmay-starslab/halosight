@@ -3301,7 +3301,7 @@ publicgpu|64|515000|gpu:a100:4|2-00:00:00
 "
                 .to_string(),
                 submit_stdout: "9876543;sol\n".to_string(),
-                rendezvous_stdout: "c042.sol.asu.edu:18890\n".to_string(),
+                rendezvous_stdout: "c042.hpc.example.edu:18890\n".to_string(),
                 commands_seen: Arc::new(Mutex::new(Vec::new())),
                 stdin_seen: Arc::new(Mutex::new(Vec::new())),
                 next_pid: AtomicU32::new(42001),
@@ -3450,8 +3450,8 @@ Host *
     IdentityFile ~/.ssh/id_ed25519
 
 Host sol
-    HostName sol.asu.edu
-    User tsingh65
+    HostName hpc.example.edu
+    User researcher
     Port 2222
     IdentityFile ~/.ssh/id_sol
 
@@ -3469,8 +3469,8 @@ Host raven
         let hosts = parse_ssh_config(cfg);
         assert_eq!(hosts.len(), 4);
         assert_eq!(hosts[0].alias, "sol");
-        assert_eq!(hosts[0].hostname.as_deref(), Some("sol.asu.edu"));
-        assert_eq!(hosts[0].user.as_deref(), Some("tsingh65"));
+        assert_eq!(hosts[0].hostname.as_deref(), Some("hpc.example.edu"));
+        assert_eq!(hosts[0].user.as_deref(), Some("researcher"));
         assert_eq!(hosts[0].port, Some(2222));
         assert_eq!(hosts[0].identity_file.as_deref(), Some("~/.ssh/id_sol"));
 
@@ -3494,7 +3494,7 @@ Host raven
         assert!(validate_ssh_host("-oProxyCommand=evil").is_err());
         assert!(validate_ssh_host("sol\nmalicious").is_err());
         assert!(validate_ssh_host("sol..edu").is_err());
-        assert!(validate_ssh_host("sol.asu.edu").is_ok());
+        assert!(validate_ssh_host("hpc.example.edu").is_ok());
 
         // Partition / account / path traversal attempts
         assert!(validate_optional_partition(Some("general;scancel")).is_err());
@@ -3524,7 +3524,7 @@ Host raven
             id: "sol-gpu".into(),
             name: "ASU Sol GPU".into(),
             ssh_host: "sol".into(),
-            user: Some("tsingh65".into()),
+            user: Some("researcher".into()),
             port: Some(22),
             scheduler: SchedulerKind::Slurm,
             cpus: 16,
@@ -3534,8 +3534,8 @@ Host raven
             partition: Some("publicgpu".into()),
             account: Some("grp_sborthak".into()),
             walltime: "04:00:00".into(),
-            remote_binary: "/home/tsingh65/.cargo/bin/cgs-server".into(),
-            remote_cache_dir: Some("/scratch/tsingh65/cgs-cache".into()),
+            remote_binary: "/home/researcher/.cargo/bin/cgs-server".into(),
+            remote_cache_dir: Some("/scratch/researcher/cgs-cache".into()),
             remote_snapshot: None,
         };
 
@@ -3700,9 +3700,9 @@ Host raven
     #[test]
     fn test_rendezvous_poll_parser_reads_endpoint_and_scheduler_state() {
         assert_eq!(
-            parse_rendezvous_poll("c042.sol.asu.edu:18890\n---\nRUNNING\n"),
+            parse_rendezvous_poll("c042.hpc.example.edu:18890\n---\nRUNNING\n"),
             (
-                Some(("c042.sol.asu.edu".to_string(), 18890)),
+                Some(("c042.hpc.example.edu".to_string(), 18890)),
                 Some("RUNNING".to_string())
             )
         );
@@ -3862,7 +3862,7 @@ Host raven
         let probe = mgr
             .probe_host(ProbeRequest {
                 ssh_host: "sol".into(),
-                user: Some("tsingh65".into()),
+                user: Some("researcher".into()),
                 port: None,
                 remote_binary: None,
             })
@@ -3877,7 +3877,7 @@ Host raven
                 profile_id: Some("sol".into()),
                 profile_name: Some("ASU Sol".into()),
                 ssh_host: "sol".into(),
-                user: Some("tsingh65".into()),
+                user: Some("researcher".into()),
                 port: None,
                 scheduler: SchedulerKind::Auto,
                 cpus: 16,
@@ -3899,7 +3899,7 @@ Host raven
         assert_eq!(status.state, ConnectionStateKind::Connected);
         assert_eq!(status.scheduler, Some(SchedulerKind::Slurm));
         assert_eq!(status.job_id.as_deref(), Some("9876543"));
-        assert_eq!(status.remote_node.as_deref(), Some("c042.sol.asu.edu"));
+        assert_eq!(status.remote_node.as_deref(), Some("c042.hpc.example.edu"));
         assert_eq!(status.local_endpoint.as_deref(), Some("http://127.0.0.1:19101"));
         assert_eq!(status.allocated_cpus, Some(16));
         assert_eq!(status.allocated_ram_gb, Some(64));
@@ -3999,7 +3999,7 @@ Host raven
         let ssh_cfg = tmp_dir.join("ssh_config");
         std::fs::write(
             &ssh_cfg,
-            "Host sol\n  HostName sol.asu.edu\n  User tsingh65\n\nHost *\n  ForwardAgent no\n",
+            "Host sol\n  HostName hpc.example.edu\n  User researcher\n\nHost *\n  ForwardAgent no\n",
         )
         .unwrap();
 
@@ -4033,7 +4033,7 @@ Host raven
         let create_payload = serde_json::json!({
             "name": "ASU Sol Cluster",
             "ssh_host": "sol",
-            "user": "tsingh65",
+            "user": "researcher",
             "scheduler": "slurm",
             "cpus": 32,
             "ram_gb": 128,
