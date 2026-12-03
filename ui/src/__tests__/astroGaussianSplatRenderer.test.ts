@@ -231,6 +231,46 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
     }
   });
 
+  test('projectSplatCov2D truncatedNorm2D conserves exact unit flux inside uSigmaRadius disk across cutoffs', () => {
+    const cov3d = computeSplatCov3D([10.0, 1.0, 1.0], quatFromAxisAngle([0.3, 0.7, -0.5], 1.3));
+    const viewMat = viewMatrixFromQuatAndTranslation(quatFromAxisAngle([1, -0.4, 0.2], 0.8), [0, 0, -30]);
+
+    for (const sigmaRadius of [2.0, 3.0, 4.0]) {
+      const proj = projectSplatCov2D(cov3d, viewMat, 2.0, 2.0, { sigmaRadius });
+      const expectedRetained = 1.0 - Math.exp(-0.5 * sigmaRadius * sigmaRadius);
+      assert.ok(Math.abs(proj.retainedMass - expectedRetained) < 1e-14);
+      assert.ok(Math.abs(proj.truncatedNorm2D - proj.norm2D / expectedRetained) < 1e-14);
+
+      // Numerical 2D integral strictly inside quad <= sigmaRadius^2
+      const N = 160;
+      const du = (2 * sigmaRadius) / N;
+      const s1 = Math.sqrt(proj.lambda1);
+      const s2 = Math.sqrt(proj.lambda2);
+      const [e1x, e1y] = proj.eigenvector1;
+      const [e2x, e2y] = proj.eigenvector2;
+      const [c00, c01, c11] = proj.conic;
+      const r2 = sigmaRadius * sigmaRadius;
+
+      let integral = 0;
+      for (let i = 0; i < N; i++) {
+        const u = -sigmaRadius + (i + 0.5) * du;
+        for (let j = 0; j < N; j++) {
+          const v = -sigmaRadius + (j + 0.5) * du;
+          const dx = u * s1 * e1x + v * s2 * e2x;
+          const dy = u * s1 * e1y + v * s2 * e2y;
+          const quad = dx * (c00 * dx + c01 * dy) + dy * (c01 * dx + c11 * dy);
+          if (quad <= r2) {
+            integral += proj.truncatedNorm2D * Math.exp(-0.5 * quad) * (du * s1) * (du * s2);
+          }
+        }
+      }
+      assert.ok(
+        Math.abs(integral - 1.0) < 2e-3,
+        `Truncated 2D Gaussian integral at sigmaRadius=${sigmaRadius} must equal 1.0 (got ${integral})`,
+      );
+    }
+  });
+
   test('projectSplatCov2D supports perspective EWA Jacobian projection', () => {
     const cov3d = computeSplatCov3D([2.0, 1.0, 0.5], [0, 0, 0, 1]);
     const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, -10]);
@@ -375,6 +415,7 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
       assert.equal(opens, closes, `${name} shader has unbalanced braces`);
     }
     assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('exp(-0.5 * quad)'));
+    assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('1.0 - exp(-0.5 * r2)'));
     assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('1.0 - exp(-tau)'));
 
     // Mock WebGL2 lifecycle test

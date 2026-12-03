@@ -369,10 +369,13 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
   const majorAxis = [e1x * r1, e1y * r1];
   const minorAxis = [e2x * r2, e2y * r2];
 
-  // Inverse 2x2 covariance (conic) and exact 2D Gaussian normalization 1 / (2*pi*sqrt(det))
+  // Inverse 2x2 covariance (conic), exact infinite-support 2D Gaussian normalization
+  // 1 / (2*pi*sqrt(det)), and retained-mass renormalization for truncation at sigmaRadius
   const invDet = 1.0 / det;
   const conic = [cyy * invDet, -cxy * invDet, cxx * invDet];
   const norm2D = 1.0 / (TWO_PI * Math.sqrt(det));
+  const retainedMass = Math.max(1e-6, 1.0 - Math.exp(-0.5 * sigmaRadius * sigmaRadius));
+  const truncatedNorm2D = norm2D / retainedMass;
 
   return {
     cxx,
@@ -388,6 +391,8 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
     minorAxis,
     radiusPx: r1,
     norm2D,
+    truncatedNorm2D,
+    retainedMass,
     sigmaRadius,
   };
 }
@@ -950,18 +955,23 @@ void main() {
     vConic.y * vDeltaPx.x + vConic.z * vDeltaPx.y
   );
   float quad = dot(vDeltaPx, covInvDelta);
-  if (quad > uSigmaRadius * uSigmaRadius) {
+  float r2 = uSigmaRadius * uSigmaRadius;
+  if (quad > r2) {
     discard;
   }
 
   float g = exp(-0.5 * quad);
+  // Renormalize by the retained radial mass (1 - exp(-0.5 * R^2)) inside the
+  // uSigmaRadius truncation disk so integrated 2D flux is strictly conserved.
+  float retainedMass = max(1e-6, 1.0 - exp(-0.5 * r2));
+  float truncNorm = vNorm / retainedMass;
   if (uMode == 0) {
     // Optically thin additive mode: exact flux-conserving column density / SB
-    float intensity = max(0.0, vWeight) * vNorm * g * uDimmingFactor;
+    float intensity = max(0.0, vWeight) * truncNorm * g * uDimmingFactor;
     fragColor = vec4(vColor.rgb * intensity, intensity);
   } else {
     // Beer-Lambert dust/star radiative transfer: alpha = 1 - exp(-tau)
-    float tau = max(0.0, vWeight) * vNorm * g;
+    float tau = max(0.0, vWeight) * truncNorm * g;
     float alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999) * clamp(vColor.a, 0.0, 1.0);
     if (alpha <= 1e-5) {
       discard;
@@ -1011,8 +1021,8 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   let mode = options.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
     ? ASTRO_SPLAT_MODE_BEER_LAMBERT
     : ASTRO_SPLAT_MODE_OPTICALLY_THIN;
-  let sigmaRadius = Number.isFinite(options.sigmaRadius) ? options.sigmaRadius : 3.0;
-  let lowPassVar = Number.isFinite(options.lowPassVar) ? options.lowPassVar : 0.3;
+  let sigmaRadius = Math.max(0.5, Number.isFinite(options.sigmaRadius) ? options.sigmaRadius : 3.0);
+  let lowPassVar = Math.max(0.0, Number.isFinite(options.lowPassVar) ? options.lowPassVar : 0.3);
   let disposed = false;
 
   const vertShader = compileShader(gl, gl.VERTEX_SHADER, ASTRO_SPLAT_VERTEX_SHADER);
@@ -1249,8 +1259,16 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     gl.uniformMatrix4fv(uniforms.uProjMatrix, false, projMat);
     gl.uniform2f(uniforms.uViewport, frame.viewport[0], frame.viewport[1]);
     gl.uniform2f(uniforms.uFocal, frame.focal[0], frame.focal[1]);
-    gl.uniform1f(uniforms.uSigmaRadius, frame.sigmaRadius ?? sigmaRadius);
-    gl.uniform1f(uniforms.uLowPassVar, frame.lowPassVar ?? lowPassVar);
+    const activeSigmaRadius = Math.max(
+      0.5,
+      Number.isFinite(frame.sigmaRadius) ? frame.sigmaRadius : sigmaRadius,
+    );
+    const activeLowPassVar = Math.max(
+      0.0,
+      Number.isFinite(frame.lowPassVar) ? frame.lowPassVar : lowPassVar,
+    );
+    gl.uniform1f(uniforms.uSigmaRadius, activeSigmaRadius);
+    gl.uniform1f(uniforms.uLowPassVar, activeLowPassVar);
     gl.uniform1i(uniforms.uMode, isBeerLambert ? 1 : 0);
     gl.uniform1f(uniforms.uDimmingFactor, frame.dimmingFactor ?? 1.0);
 
