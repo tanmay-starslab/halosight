@@ -195,24 +195,16 @@ pub fn kang07_thermal_efficiency(mach: f64) -> f64 {
 }
 
 /// Kang et al. (2007, ApJ 669, 729) diffusive shock acceleration cosmic-ray efficiency $\eta_{\rm CR}(\mathcal{M}_s)$
-/// (pre-existing CRs negligible, Table 1 / Eq. 4 fit).
+/// (pre-existing CRs negligible, Table 1 / Eq. 4 fit in ascending powers of $x = \mathcal{M}_s - 1$).
 #[inline]
 pub fn kang07_cr_efficiency(mach: f64) -> f64 {
     if !mach.is_finite() || mach < 2.0 {
         return 0.0;
     }
     let x = mach - 1.0;
-    let eta = (5.46 * x.powi(4) - 9.78 * x.powi(3) + 4.17 * x.powi(2) - 0.334 * x + 0.570)
-        / (mach.powi(4));
-    // Clamp smoothly to the physical Kang+07 high-Mach asymptote ~0.5
-    if mach < 3.0 {
-        (0.03 * (mach - 2.0).powi(2) + 0.04 * (mach - 2.0)).clamp(0.0, 0.12)
-    } else if mach < 5.0 {
-        let t = (mach - 3.0) / 2.0;
-        0.07 + 0.18 * t * t
-    } else {
-        (0.25 + 0.25 * (1.0 - (-(mach - 5.0) / 6.0).exp())).min(eta.clamp(0.25, 0.50))
-    }
+    let eta = (5.46 - 9.78 * x + 4.17 * x.powi(2) - 0.334 * x.powi(3) + 0.570 * x.powi(4))
+        / mach.powi(4);
+    eta.clamp(0.0, 0.57)
 }
 
 /// Ideal gas mass density $\rho$ [g cm^-3] from hydrogen number density $n_{\rm H}$ [cm^-3].
@@ -3647,6 +3639,30 @@ mod tests {
         assert!(res.cavities.len() >= 2, "Expected >=2 cavities, got {}", res.cavities.len());
         assert!(res.beta_model_map.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert!(res.residual_sigma_map.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_a56c09_kang07_cr_efficiency_literature_values() {
+        // Kang & Jones (2007, ApJ 669, 729, Table 1 / Eq. 4):
+        // eta(M) = (5.46 - 9.78*x + 4.17*x^2 - 0.334*x^3 + 0.570*x^4) / M^4 for x = M - 1, M >= 2.
+        assert_eq!(kang07_cr_efficiency(1.5), 0.0);
+        assert_eq!(kang07_cr_efficiency(f64::NAN), 0.0);
+        let expected_cases = [
+            (2.0_f64, 0.086 / 16.0),
+            (3.0_f64, 9.028 / 81.0),
+            (4.0_f64, 50.802 / 256.0),
+            (10.0_f64, (5.46 - 9.78 * 9.0 + 4.17 * 81.0 - 0.334 * 729.0 + 0.570 * 6561.0) / 10000.0),
+        ];
+        for &(m, exp) in &expected_cases {
+            let got = kang07_cr_efficiency(m);
+            assert!(
+                (got - exp).abs() < 1e-12,
+                "KJ07 efficiency at M={m}: got={got:.10}, expected={exp:.10}"
+            );
+        }
+        // High-Mach asymptote approaches 0.570
+        let high = kang07_cr_efficiency(1000.0);
+        assert!((high - 0.570).abs() < 5e-3, "M=1000 asymptote={high:.6}");
     }
 
     #[test]
