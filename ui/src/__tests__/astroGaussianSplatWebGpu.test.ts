@@ -1,7 +1,6 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  CGS_SPLAT_HEADER_BYTES,
   CGS_SPLAT_RECORD_STRIDE_F32,
   ASTRO_SPLAT_MODE_OPTICALLY_THIN,
   ASTRO_SPLAT_MODE_BEER_LAMBERT,
@@ -387,7 +386,7 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     }
   });
 
-  test('packSplatsToWebGPUStorageBuffer matches CGSSPLT1 64-byte payload layout byte-for-byte', () => {
+  test('packSplatsToWebGPUStorageBuffer converts canonical physical CGSSPLT1 records cleanly and matches decoded SoA byte-for-byte', () => {
     assert.equal(ASTRO_SPLAT_STORAGE_STRIDE_BYTES, CGS_SPLAT_RECORD_STRIDE_F32);
     assert.equal(ASTRO_SPLAT_STORAGE_STRIDE_BYTES, 64);
     assert.equal(ASTRO_SPLAT_PROJECTED_STRIDE_BYTES, 64);
@@ -398,21 +397,25 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
         position: [1.5, -2.25, -14.0],
         scale: [3.0, 0.75, 0.5],
         quaternion: [0.1, -0.2, 0.3, 0.92736185],
-        color: [0.9, 0.6, 0.3, 0.85],
         weight: 12.5,
-        importance: 100.0,
+        temperatureK: 1.2e6,
+        metallicityZsun: 0.4,
+        opacityKappa: 0.0,
+        phase: 0,
       },
       {
         position: [-4.0, 5.5, -30.0],
         scale: [1.2, 1.1, 0.9],
         quaternion: [0.0, 0.0, 0.0, 1.0],
-        color: [0.2, 0.5, 1.0, 0.7],
         weight: 4.25,
-        importance: 50.0,
+        temperatureK: 5778.0,
+        metallicityZsun: 1.0,
+        opacityKappa: 0.0,
+        phase: 1,
       },
     ];
 
-    const packedCgs = packCgsSplats(rawSplats, { boxHalfKpc: 250, redshift: 0.15 });
+    const packedCgs = packCgsSplats(rawSplats, { boundingRadiusKpc: 250 });
     const decoded = decodeProgressiveSplatPrefix(packedCgs, 1.0);
 
     const fromRawCgs = packSplatsToWebGPUStorageBuffer(packedCgs);
@@ -423,8 +426,7 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     assert.equal(fromSoA.count, 2);
     assert.equal(fromSoA.byteLength, 2 * 64);
 
-    // Verify exact byte-for-byte parity with the CGSSPLT1 payload after the 40-byte header
-    const cgsPayloadBytes = packedCgs.subarray(CGS_SPLAT_HEADER_BYTES);
+    // Raw CGSSPLT1 binary path and decoded SoA path produce byte-identical GPU storage buffers
     const rawGpuBytes = new Uint8Array(
       fromRawCgs.buffer.buffer,
       fromRawCgs.buffer.byteOffset,
@@ -435,8 +437,17 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
       fromSoA.buffer.byteOffset,
       fromSoA.byteLength,
     );
-    assert.deepEqual(rawGpuBytes, cgsPayloadBytes);
-    assert.deepEqual(soaGpuBytes, cgsPayloadBytes);
+    assert.deepEqual(rawGpuBytes, soaGpuBytes);
+
+    // Physical weights and display RGBA colors are preserved (never zeroed from opacity_kappa!)
+    assert.ok(Math.abs(fromRawCgs.buffer[14] - 12.5) < 1e-5);
+    assert.ok(Math.abs(fromRawCgs.buffer[16 + 14] - 4.25) < 1e-5);
+    for (let i = 0; i < 2; i++) {
+      for (let c = 10; c < 14; c++) {
+        const ch = fromRawCgs.buffer[i * 16 + c];
+        assert.ok(Number.isFinite(ch) && ch >= 0 && ch <= 1, `RGBA channel ${c} out of [0,1]: ${ch}`);
+      }
+    }
   });
 
   test('WebGPU renderer bypasses bitonic sort in optically-thin mode, dispatches it in Beer-Lambert mode, and leaks zero GPUBuffers on dispose()', () => {
@@ -741,5 +752,125 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     assert.equal(backend.isDisposed(), true);
     assert.deepEqual(mockGlReplacement.deleted.buffers, mockGlReplacement.allocated.buffers);
     assert.deepEqual(mockGlReplacement.deleted.vaos, mockGlReplacement.allocated.vaos);
+  });
+
+  test('F-05 & F-06: WGSL rejects NaN splats/fragments and backend tears down GPUDevice + GPUCanvasContext on dispose and fallback', async () => {
+    // F-05 WGSL NaN/Inf culling & discard assertions
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('fn isFiniteF32'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!(camPos.z < -1e-4)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!(abs(clipCenter.w) >= 1e-6)'));
+    assert.ok(ASTRO_SPLAT_RENDER_WGSL.includes('!(quad <= r2)'));
+
+    // F-06 Case 1: Normal dispose() calls context.unconfigure() and device.destroy()
+    let unconfigureCount = 0;
+    let destroyCount = 0;
+    const mockGpu1 = createMockWebGPUDevice();
+    (mockGpu1.device as unknown as { destroy: () => void }).destroy = () => {
+      destroyCount++;
+    };
+    const mockCanvas1 = {
+      getContext(kind: string) {
+        if (kind === 'webgpu') {
+          return {
+            configure: () => {},
+            unconfigure: () => {
+              unconfigureCount++;
+            },
+            getCurrentTexture: () => ({ createView: () => ({}) }),
+          };
+        }
+        return null;
+      },
+    };
+    const backend1 = await createAstroSplatBackend({
+      canvas: mockCanvas1 as unknown as HTMLCanvasElement,
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => mockGpu1.device,
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    });
+    assert.equal(backend1.backend, 'webgpu');
+    backend1.dispose();
+    assert.equal(unconfigureCount, 1, 'dispose() must unconfigure owned GPUCanvasContext');
+    assert.equal(destroyCount, 1, 'dispose() must destroy owned GPUDevice');
+
+    // F-06 Case 2: Validation failure fallback calls context.unconfigure() and device.destroy()
+    let fallbackUnconfigure = 0;
+    let fallbackDestroy = 0;
+    const mockGpu2 = createMockWebGPUDevice();
+    const dev2 = mockGpu2.device as unknown as {
+      destroy: () => void;
+      pushErrorScope: (filter: string) => void;
+      popErrorScope: () => Promise<{ message: string } | null>;
+    };
+    dev2.destroy = () => {
+      fallbackDestroy++;
+    };
+    dev2.pushErrorScope = () => {};
+    dev2.popErrorScope = async () => ({ message: 'simulated pipeline validation error' });
+
+    const mockGl = createMockWebGL2Context();
+    const mockCanvas2 = {
+      getContext(kind: string) {
+        if (kind === 'webgpu') {
+          return {
+            configure: () => {},
+            unconfigure: () => {
+              fallbackUnconfigure++;
+            },
+            getCurrentTexture: () => ({ createView: () => ({}) }),
+          };
+        }
+        if (kind === 'webgl2') return mockGl.gl;
+        return null;
+      },
+    };
+    const backend2 = await createAstroSplatBackend({
+      canvas: mockCanvas2 as unknown as HTMLCanvasElement,
+      gpu: {
+        requestAdapter: async () => ({
+          requestDevice: async () => mockGpu2.device,
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    });
+    assert.equal(backend2.backend, 'webgl2');
+    assert.equal(fallbackUnconfigure, 1, 'validation fallback must unconfigure GPUCanvasContext');
+    assert.equal(fallbackDestroy, 1, 'validation fallback must destroy leaked GPUDevice');
+    backend2.dispose();
+  });
+
+  test('Beer-Lambert WebGPU storage buffer and WGSL compute shader carry opacity_kappa into tau = kappa * w * G', () => {
+    const packed = packCgsSplats([
+      {
+        position: [0, 0, -10],
+        scale: [1, 1, 1],
+        weight: 100.0,
+        opacityKappa: 0.0,
+        phase: 2,
+      },
+      {
+        position: [1, 0, -12],
+        scale: [1, 1, 1],
+        weight: 50.0,
+        opacityKappa: 1.0e-7,
+        phase: 2,
+      },
+    ]);
+    const gpuBuf = packSplatsToWebGPUStorageBuffer(packed);
+    assert.equal(gpuBuf.count, 2);
+    // Record 0 (weight 100) has kappa = 0.0; Record 1 (weight 50) has kappa = 1e-7
+    assert.equal(gpuBuf.buffer[14], 100.0);
+    assert.equal(gpuBuf.buffer[15], 0.0);
+    assert.equal(gpuBuf.buffer[16 + 14], 50.0);
+    assert.ok(Math.abs(gpuBuf.buffer[16 + 15] - 1.0e-7) < 1e-12);
+
+    // WGSL compute shader validates opacityKappa and scales effectiveWeight in Beer-Lambert mode
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('opacityKappa: f32'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!isFiniteF32(s.opacityKappa)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('max(0.0, s.weight) * max(0.0, s.opacityKappa)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('u.mode != 0u'));
   });
 });

@@ -27,7 +27,7 @@
 //!    64-byte splat records deterministically sorted by descending physical importance,
 //!    bounded safety limits, and `O(k)` prefix streaming via [`read_splat_pack_prefix`].
 
-use crate::packfile::crc32_ieee;
+use crate::packfile::{crc32_ieee, crc32_ieee_update};
 use crate::snapshot::GasSnapshot;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
@@ -183,10 +183,13 @@ impl ProjectedGaussian2D {
     /// Evaluate the normalized 2D Gaussian probability density $G_2(x, y)$ ($\mathrm{kpc}^{-2}$).
     #[inline]
     pub fn evaluate_density(&self, x: f64, y: f64) -> f64 {
+        if !x.is_finite() || !y.is_finite() || !self.norm_2d.is_finite() {
+            return 0.0;
+        }
         let dx = x - self.center[0];
         let dy = y - self.center[1];
         let q = self.inv_xx * dx * dx + 2.0 * self.inv_xy * dx * dy + self.inv_yy * dy * dy;
-        if q > 100.0 {
+        if !q.is_finite() || q > 100.0 {
             return 0.0;
         }
         self.norm_2d * (-0.5 * q).exp()
@@ -352,8 +355,8 @@ impl AstroGaussianSplat {
         let sx = (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
         let sy = (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
         let sz = (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
-        let area_proxy = (sx * sy * sz).powf(2.0 / 3.0);
-        self.weight.abs() * area_proxy
+        let c = (sx * sy * sz).cbrt();
+        self.weight.abs() * (c * c)
     }
 
     /// Exact 3D symmetric positive-definite covariance matrix
@@ -546,7 +549,28 @@ fn projected_pixel_bounds(
     dx: f64,
     dy: f64,
 ) -> Option<(usize, usize, usize, usize)> {
-    if grid.nx == 0 || grid.ny == 0 || dx <= 0.0 || dy <= 0.0 {
+    if grid.nx == 0
+        || grid.ny == 0
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || dx <= 0.0
+        || dy <= 0.0
+        || !grid.x_min_kpc.is_finite()
+        || !grid.x_max_kpc.is_finite()
+        || !grid.y_min_kpc.is_finite()
+        || !grid.y_max_kpc.is_finite()
+    {
+        return None;
+    }
+    if !proj.center[0].is_finite()
+        || !proj.center[1].is_finite()
+        || !proj.det.is_finite()
+        || proj.det <= 0.0
+        || !proj.norm_2d.is_finite()
+        || !proj.inv_xx.is_finite()
+        || !proj.inv_xy.is_finite()
+        || !proj.inv_yy.is_finite()
+    {
         return None;
     }
     let cutoff = if grid.cutoff_sigma.is_finite() && grid.cutoff_sigma > 0.0 {
@@ -555,13 +579,23 @@ fn projected_pixel_bounds(
         DEFAULT_CUTOFF_SIGMA
     };
     let (half_x, half_y) = proj.bounding_half_extents(cutoff);
+    if !half_x.is_finite() || !half_y.is_finite() {
+        return None;
+    }
 
     let x_lo = proj.center[0] - half_x;
     let x_hi = proj.center[0] + half_x;
     let y_lo = proj.center[1] - half_y;
     let y_hi = proj.center[1] + half_y;
+    if !x_lo.is_finite() || !x_hi.is_finite() || !y_lo.is_finite() || !y_hi.is_finite() {
+        return None;
+    }
 
-    if x_hi < grid.x_min_kpc
+    if !x_lo.is_finite()
+        || !x_hi.is_finite()
+        || !y_lo.is_finite()
+        || !y_hi.is_finite()
+        || x_hi < grid.x_min_kpc
         || x_lo > grid.x_max_kpc
         || y_hi < grid.y_min_kpc
         || y_lo > grid.y_max_kpc
@@ -597,9 +631,20 @@ pub fn render_optically_thin_map(
     let mut map = vec![0.0_f64; n_pix];
     let mut input_total_weight = 0.0_f64;
 
-    if n_pix == 0 || dx <= 0.0 || dy <= 0.0 {
+    if n_pix == 0
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || dx <= 0.0
+        || dy <= 0.0
+        || !grid.x_min_kpc.is_finite()
+        || !grid.x_max_kpc.is_finite()
+        || !grid.y_min_kpc.is_finite()
+        || !grid.y_max_kpc.is_finite()
+    {
         for s in splats {
-            input_total_weight += s.weight;
+            if s.weight.is_finite() {
+                input_total_weight += s.weight;
+            }
         }
         return OpticallyThinMapResult {
             nx: grid.nx,
@@ -612,24 +657,46 @@ pub fn render_optically_thin_map(
         };
     }
 
+    let x0 = grid.x_min_kpc + 0.5 * dx;
+    let y0 = grid.y_min_kpc + 0.5 * dy;
+    let nx = grid.nx;
+
     for splat in splats {
-        input_total_weight += splat.weight;
-        if splat.weight == 0.0 || !splat.weight.is_finite() {
+        if !splat.weight.is_finite() || splat.weight == 0.0 {
             continue;
         }
         let proj = splat.project_orthographic(view_rot);
+        if !proj.center[0].is_finite()
+            || !proj.center[1].is_finite()
+            || !proj.det.is_finite()
+            || proj.det <= 0.0
+            || !proj.norm_2d.is_finite()
+        {
+            continue;
+        }
+        input_total_weight += splat.weight;
         let Some((ix_min, ix_max, iy_min, iy_max)) = projected_pixel_bounds(&proj, grid, dx, dy)
         else {
             continue;
         };
 
-        let weight = splat.weight;
+        let w_norm = splat.weight * proj.norm_2d;
+        let cx = proj.center[0];
+        let cy = proj.center[1];
+        let inv_xx = proj.inv_xx;
+        let two_inv_xy = 2.0 * proj.inv_xy;
+        let inv_yy = proj.inv_yy;
         for iy in iy_min..=iy_max {
-            let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
-            let row_offset = iy * grid.nx;
-            for ix in ix_min..=ix_max {
-                let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
-                map[row_offset + ix] += weight * proj.evaluate_density(x, y);
+            let dy_c = (y0 + (iy as f64) * dy) - cy;
+            let q_yy = inv_yy * dy_c * dy_c;
+            let b_row = two_inv_xy * dy_c;
+            let row = &mut map[iy * nx..(iy + 1) * nx];
+            for (ix, cell) in row[ix_min..=ix_max].iter_mut().enumerate() {
+                let dx_c = (x0 + ((ix_min + ix) as f64) * dx) - cx;
+                let q = (inv_xx * dx_c + b_row) * dx_c + q_yy;
+                if q.is_finite() && q <= 100.0 {
+                    *cell += w_norm * (-0.5 * q).exp();
+                }
             }
         }
     }
@@ -675,7 +742,17 @@ pub fn render_beer_lambert_map(
     let mut transmittance = vec![1.0_f64; n_pix];
     let mut optical_depth = vec![0.0_f64; n_pix];
 
-    if n_pix == 0 || dx <= 0.0 || dy <= 0.0 || splats.is_empty() {
+    if n_pix == 0
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || dx <= 0.0
+        || dy <= 0.0
+        || !grid.x_min_kpc.is_finite()
+        || !grid.x_max_kpc.is_finite()
+        || !grid.y_min_kpc.is_finite()
+        || !grid.y_max_kpc.is_finite()
+        || splats.is_empty()
+    {
         return BeerLambertMapResult {
             nx: grid.nx,
             ny: grid.ny,
@@ -695,6 +772,10 @@ pub fn render_beer_lambert_map(
         .collect();
     projected.sort_by(|(ia, pa), (ib, pb)| pa.depth_z.total_cmp(&pb.depth_z).then_with(|| ia.cmp(ib)));
 
+    let x0 = grid.x_min_kpc + 0.5 * dx;
+    let y0 = grid.y_min_kpc + 0.5 * dy;
+    let nx = grid.nx;
+
     for (idx, proj) in projected {
         let splat = &splats[idx];
         if splat.weight == 0.0 || !splat.weight.is_finite() {
@@ -706,19 +787,34 @@ pub fn render_beer_lambert_map(
         };
 
         let weight = splat.weight;
+        if !splat.opacity_kappa.is_finite() {
+            continue;
+        }
+        let w_norm = weight * proj.norm_2d;
         let kappa = (splat.opacity_kappa as f64).max(0.0);
         let is_dust = splat.phase == SplatPhase::Dust;
+        let cx = proj.center[0];
+        let cy = proj.center[1];
+        let inv_xx = proj.inv_xx;
+        let two_inv_xy = 2.0 * proj.inv_xy;
+        let inv_yy = proj.inv_yy;
 
         for iy in iy_min..=iy_max {
-            let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
-            let row_offset = iy * grid.nx;
+            let dy_c = (y0 + (iy as f64) * dy) - cy;
+            let q_yy = inv_yy * dy_c * dy_c;
+            let b_row = two_inv_xy * dy_c;
+            let row_offset = iy * nx;
             for ix in ix_min..=ix_max {
-                let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
-                let g2 = proj.evaluate_density(x, y);
-                if g2 <= 0.0 {
+                let dx_c = (x0 + (ix as f64) * dx) - cx;
+                let q = (inv_xx * dx_c + b_row) * dx_c + q_yy;
+                if !q.is_finite() || q > 100.0 {
                     continue;
                 }
-                let sigma = weight * g2;
+                let exp_term = (-0.5 * q).exp();
+                let sigma = w_norm * exp_term;
+                if !sigma.is_finite() || sigma == 0.0 {
+                    continue;
+                }
                 let p_idx = row_offset + ix;
                 let t_curr = transmittance[p_idx];
                 let tau = (kappa * sigma).max(0.0);
@@ -1093,24 +1189,53 @@ pub fn read_splat_pack<R: Read>(
     read_splat_pack_with_limits(reader, SplatPackLimits::default())
 }
 
+/// Fixed number of 64-byte splat records streamed per I/O chunk (1024 * 64 = 64 KiB).
+const STREAM_CHUNK_RECORDS: usize = 1024;
+const STREAM_CHUNK_BYTES: usize = STREAM_CHUNK_RECORDS * (SPLAT_RECORD_BYTES as usize);
+
 /// Read and fully verify a `CGSSPLT1` binary pack with custom [`SplatPackLimits`].
 pub fn read_splat_pack_with_limits<R: Read>(
     reader: &mut R,
     limits: SplatPackLimits,
 ) -> Result<(SplatPackHeader, Vec<AstroGaussianSplat>), SplatError> {
     let header = read_header(reader, limits)?;
-    let expected_payload_bytes = (header.splat_count as usize)
+    let total_records = header.splat_count as usize;
+    let _expected_payload_bytes = total_records
         .checked_mul(SPLAT_RECORD_BYTES as usize)
         .ok_or_else(|| SplatError::InvalidSplat("payload size overflow".into()))?;
 
-    let mut payload = vec![0u8; expected_payload_bytes];
-    reader.read_exact(&mut payload).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            SplatError::Truncated("incomplete CGSSPLT1 payload".into())
-        } else {
-            SplatError::Io(e)
+    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut splats = Vec::with_capacity(total_records.min(STREAM_CHUNK_RECORDS));
+    let mut computed_crc = 0u32;
+    let mut remaining = total_records;
+    let mut first_decode_err: Option<SplatError> = None;
+
+    while remaining > 0 {
+        let batch_records = remaining.min(STREAM_CHUNK_RECORDS);
+        let batch_bytes = batch_records * (SPLAT_RECORD_BYTES as usize);
+        reader.read_exact(&mut chunk[..batch_bytes]).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                SplatError::Truncated("incomplete CGSSPLT1 payload".into())
+            } else {
+                SplatError::Io(e)
+            }
+        })?;
+
+        computed_crc = crc32_ieee_update(computed_crc, &chunk[..batch_bytes]);
+        if first_decode_err.is_none() {
+            let (records, _) = chunk[..batch_bytes].as_chunks::<64>();
+            for rec in records {
+                match decode_splat_record(rec) {
+                    Ok(s) => splats.push(s),
+                    Err(e) => {
+                        first_decode_err = Some(e);
+                        break;
+                    }
+                }
+            }
         }
-    })?;
+        remaining -= batch_records;
+    }
 
     // Reject trailing bytes beyond the declared payload.
     let mut extra = [0u8; 1];
@@ -1118,7 +1243,6 @@ pub fn read_splat_pack_with_limits<R: Read>(
         return Err(SplatError::TrailingBytes);
     }
 
-    let computed_crc = crc32_ieee(&payload);
     if computed_crc != header.payload_crc32 {
         return Err(SplatError::PayloadCrcMismatch {
             expected: header.payload_crc32,
@@ -1126,10 +1250,8 @@ pub fn read_splat_pack_with_limits<R: Read>(
         });
     }
 
-    let mut splats = Vec::with_capacity(header.splat_count as usize);
-    let (records, _) = payload.as_chunks::<64>();
-    for rec in records {
-        splats.push(decode_splat_record(rec)?);
+    if let Some(err) = first_decode_err {
+        return Err(err);
     }
 
     Ok((header, splats))
@@ -1155,36 +1277,62 @@ pub fn read_splat_pack_prefix_with_limits<R: Read>(
 ) -> Result<(SplatPackHeader, Vec<AstroGaussianSplat>), SplatError> {
     let header = read_header(reader, limits)?;
     let to_read = max_splats.min(header.splat_count as usize);
-    let prefix_bytes = to_read
+    let _prefix_bytes = to_read
         .checked_mul(SPLAT_RECORD_BYTES as usize)
         .ok_or_else(|| SplatError::InvalidSplat("prefix byte size overflow".into()))?;
 
-    let mut buf = vec![0u8; prefix_bytes];
-    reader.read_exact(&mut buf).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            SplatError::Truncated(format!(
-                "incomplete CGSSPLT1 prefix (requested {to_read} splats)"
-            ))
-        } else {
-            SplatError::Io(e)
-        }
-    })?;
+    let verify_full_crc = to_read == header.splat_count as usize;
+    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut splats = Vec::with_capacity(to_read.min(STREAM_CHUNK_RECORDS));
+    let mut computed_crc = 0u32;
+    let mut remaining = to_read;
+    let mut first_decode_err: Option<SplatError> = None;
 
-    // If the prefix covers the entire pack, verify payload CRC32 as well.
-    if to_read == header.splat_count as usize {
-        let computed_crc = crc32_ieee(&buf);
-        if computed_crc != header.payload_crc32 {
-            return Err(SplatError::PayloadCrcMismatch {
-                expected: header.payload_crc32,
-                actual: computed_crc,
-            });
+    while remaining > 0 {
+        let batch_records = remaining.min(STREAM_CHUNK_RECORDS);
+        let batch_bytes = batch_records * (SPLAT_RECORD_BYTES as usize);
+        reader.read_exact(&mut chunk[..batch_bytes]).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                SplatError::Truncated(format!(
+                    "incomplete CGSSPLT1 prefix (requested {to_read} splats)"
+                ))
+            } else {
+                SplatError::Io(e)
+            }
+        })?;
+
+        if verify_full_crc {
+            computed_crc = crc32_ieee_update(computed_crc, &chunk[..batch_bytes]);
         }
+        if first_decode_err.is_none() {
+            let (records, _) = chunk[..batch_bytes].as_chunks::<64>();
+            for rec in records {
+                match decode_splat_record(rec) {
+                    Ok(s) => splats.push(s),
+                    Err(e) => {
+                        if verify_full_crc {
+                            first_decode_err = Some(e);
+                            break;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        remaining -= batch_records;
     }
 
-    let mut splats = Vec::with_capacity(to_read);
-    let (records, _) = buf.as_chunks::<64>();
-    for rec in records {
-        splats.push(decode_splat_record(rec)?);
+    // If the prefix covers the entire pack, verify payload CRC32 as well.
+    if verify_full_crc && computed_crc != header.payload_crc32 {
+        return Err(SplatError::PayloadCrcMismatch {
+            expected: header.payload_crc32,
+            actual: computed_crc,
+        });
+    }
+
+    if let Some(err) = first_decode_err {
+        return Err(err);
     }
 
     Ok((header, splats))
@@ -1266,7 +1414,16 @@ pub fn splats_from_snapshot(
     };
 
     let mut out = Vec::with_capacity(n_gas + n_stars);
-    let min_scale = config.min_scale_kpc.max(1.0e-6);
+    let min_scale = if config.min_scale_kpc.is_finite() {
+        config.min_scale_kpc.max(MIN_SCALE_KPC as f32)
+    } else {
+        MIN_SCALE_KPC as f32
+    };
+    let dust_kappa = if config.dust_opacity_kappa.is_finite() {
+        config.dust_opacity_kappa.max(0.0)
+    } else {
+        0.0
+    };
     let max_aniso = config.max_anisotropy.max(1.0) as f64;
     let v_scale = config.shear_v_scale_kms.max(1.0) as f64;
     let hsml_factor = config.hsml_to_sigma.max(1.0e-4);
@@ -1310,8 +1467,9 @@ pub fn splats_from_snapshot(
         let (scale_kpc, quat, phase) = if max_aniso > 1.0 && v_mag > 1.0e-3 {
             let stretch = 1.0 + (max_aniso - 1.0) * (v_mag / (v_mag + v_scale));
             // Preserve ellipsoid volume: (s_major) * (s_perp)^2 = s0^3
-            let s_major = s0 * stretch.powf(2.0 / 3.0);
-            let s_perp = (s0 / stretch.powf(1.0 / 3.0)).max(min_scale as f64);
+            let stretch_cbrt = stretch.cbrt();
+            let s_major = s0 * (stretch_cbrt * stretch_cbrt);
+            let s_perp = (s0 / stretch_cbrt).max(min_scale as f64);
             let q = quat_align_x_to_dir([vx, vy, vz]);
             let ph = if stretch >= 1.5 {
                 SplatPhase::Filament
@@ -1359,7 +1517,7 @@ pub fn splats_from_snapshot(
                     weight: dust_m,
                     temperature_k: temp_k.min(100.0),
                     metallicity_zsun: z_zsun,
-                    opacity_kappa: config.dust_opacity_kappa.max(0.0),
+                    opacity_kappa: dust_kappa,
                     phase: SplatPhase::Dust,
                 });
             }
@@ -1373,8 +1531,13 @@ pub fn splats_from_snapshot(
                 if !pos.iter().all(|v| v.is_finite()) {
                     continue;
                 }
-                let s0 = (stars.hsml_kpc.get(i).copied().unwrap_or(0.2) * hsml_factor)
-                    .max(min_scale);
+                let star_hsml = stars
+                    .hsml_kpc
+                    .get(i)
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.2);
+                let s0 = (star_hsml * hsml_factor).max(min_scale);
                 let weight = stars
                     .mass_msun
                     .get(i)
@@ -1393,6 +1556,7 @@ pub fn splats_from_snapshot(
                     .metallicity_zsun
                     .get(i)
                     .copied()
+                    .filter(|v| v.is_finite())
                     .unwrap_or(1.0)
                     .max(0.0);
                 out.push(AstroGaussianSplat::isotropic(
@@ -1877,9 +2041,11 @@ struct Aabb3 {
     max: [f64; 3],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_octree_recursive(
     splats: &[AstroGaussianSplat],
     indices: &mut [usize],
+    scratch: &mut [usize],
     start: usize,
     end: usize,
     bounds: Aabb3,
@@ -1923,26 +2089,27 @@ fn build_octree_recursive(
         return node_idx;
     }
 
-    let mid = [
+    let mut use_min = bmin;
+    let mut use_max = bmax;
+    let mut use_mid = [
         0.5 * (bmin[0] + bmax[0]),
         0.5 * (bmin[1] + bmax[1]),
         0.5 * (bmin[2] + bmax[2]),
     ];
 
-    // Stable deterministic bucket partition into 8 octants.
-    let mut buckets: [Vec<usize>; 8] = std::array::from_fn(|_| Vec::new());
+    // Stable zero-allocation 2-pass counting partition into 8 octants.
+    let mut counts = [0usize; 8];
     for &idx in &indices[start..end] {
         let p = splats[idx].position_kpc;
-        let ox = usize::from((p[0] as f64) >= mid[0]);
-        let oy = usize::from((p[1] as f64) >= mid[1]);
-        let oz = usize::from((p[2] as f64) >= mid[2]);
-        let oct = ox | (oy << 1) | (oz << 2);
-        buckets[oct].push(idx);
+        let oct = usize::from((p[0] as f64) >= use_mid[0])
+            | (usize::from((p[1] as f64) >= use_mid[1]) << 1)
+            | (usize::from((p[2] as f64) >= use_mid[2]) << 2);
+        counts[oct] += 1;
     }
 
-    let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+    let mut non_empty = counts.iter().filter(|&&c| c > 0).count();
     if non_empty <= 1 {
-        // All splats landed in a single octant; tighten to exact bounding box and recurse once.
+        // All splats landed in a single octant; tighten to exact bounding box and retry once.
         let mut tight_min = [f64::INFINITY; 3];
         let mut tight_max = [f64::NEG_INFINITY; 3];
         for &idx in &indices[start..end] {
@@ -1963,87 +2130,66 @@ fn build_octree_recursive(
         if tight_ext <= 1.0e-12 {
             return node_idx;
         }
-        let tight_mid = [
+        use_min = tight_min;
+        use_max = tight_max;
+        use_mid = [
             0.5 * (tight_min[0] + tight_max[0]),
             0.5 * (tight_min[1] + tight_max[1]),
             0.5 * (tight_min[2] + tight_max[2]),
         ];
-        for b in &mut buckets {
-            b.clear();
-        }
+        counts = [0usize; 8];
         for &idx in &indices[start..end] {
             let p = splats[idx].position_kpc;
-            let ox = usize::from((p[0] as f64) >= tight_mid[0]);
-            let oy = usize::from((p[1] as f64) >= tight_mid[1]);
-            let oz = usize::from((p[2] as f64) >= tight_mid[2]);
-            let oct = ox | (oy << 1) | (oz << 2);
-            buckets[oct].push(idx);
+            let oct = usize::from((p[0] as f64) >= use_mid[0])
+                | (usize::from((p[1] as f64) >= use_mid[1]) << 1)
+                | (usize::from((p[2] as f64) >= use_mid[2]) << 2);
+            counts[oct] += 1;
         }
-        if buckets.iter().filter(|b| !b.is_empty()).count() <= 1 {
+        non_empty = counts.iter().filter(|&&c| c > 0).count();
+        if non_empty <= 1 {
             return node_idx;
         }
-        let mut cursor = start;
-        let mut child_ids = Vec::new();
-        for (oct, bucket) in buckets.iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let c_start = cursor;
-            for &idx in bucket {
-                indices[cursor] = idx;
-                cursor += 1;
-            }
-            let c_end = cursor;
-            let c_min = [
-                if (oct & 1) == 0 { tight_min[0] } else { tight_mid[0] },
-                if (oct & 2) == 0 { tight_min[1] } else { tight_mid[1] },
-                if (oct & 4) == 0 { tight_min[2] } else { tight_mid[2] },
-            ];
-            let c_max = [
-                if (oct & 1) == 0 { tight_mid[0] } else { tight_max[0] },
-                if (oct & 2) == 0 { tight_mid[1] } else { tight_max[1] },
-                if (oct & 4) == 0 { tight_mid[2] } else { tight_max[2] },
-            ];
-            let child = build_octree_recursive(
-                splats,
-                indices,
-                c_start,
-                c_end,
-                Aabb3 { min: c_min, max: c_max },
-                depth + 1,
-                nodes,
-            );
-            child_ids.push(child);
-        }
-        nodes[node_idx].children = child_ids;
-        return node_idx;
     }
 
-    let mut cursor = start;
+    let mut offsets = [0usize; 8];
+    let mut acc = start;
+    for oct in 0..8 {
+        offsets[oct] = acc;
+        acc += counts[oct];
+    }
+    let mut cursors = offsets;
+    for &idx in &indices[start..end] {
+        let p = splats[idx].position_kpc;
+        let oct = usize::from((p[0] as f64) >= use_mid[0])
+            | (usize::from((p[1] as f64) >= use_mid[1]) << 1)
+            | (usize::from((p[2] as f64) >= use_mid[2]) << 2);
+        scratch[cursors[oct]] = idx;
+        cursors[oct] += 1;
+    }
+    indices[start..end].copy_from_slice(&scratch[start..end]);
+
     let mut child_ids = Vec::with_capacity(non_empty);
-    for (oct, bucket) in buckets.iter().enumerate() {
-        if bucket.is_empty() {
+    for oct in 0..8 {
+        let c_len = counts[oct];
+        if c_len == 0 {
             continue;
         }
-        let c_start = cursor;
-        for &idx in bucket {
-            indices[cursor] = idx;
-            cursor += 1;
-        }
-        let c_end = cursor;
+        let c_start = offsets[oct];
+        let c_end = c_start + c_len;
         let c_min = [
-            if (oct & 1) == 0 { bmin[0] } else { mid[0] },
-            if (oct & 2) == 0 { bmin[1] } else { mid[1] },
-            if (oct & 4) == 0 { bmin[2] } else { mid[2] },
+            if (oct & 1) == 0 { use_min[0] } else { use_mid[0] },
+            if (oct & 2) == 0 { use_min[1] } else { use_mid[1] },
+            if (oct & 4) == 0 { use_min[2] } else { use_mid[2] },
         ];
         let c_max = [
-            if (oct & 1) == 0 { mid[0] } else { bmax[0] },
-            if (oct & 2) == 0 { mid[1] } else { bmax[1] },
-            if (oct & 4) == 0 { mid[2] } else { bmax[2] },
+            if (oct & 1) == 0 { use_mid[0] } else { use_max[0] },
+            if (oct & 2) == 0 { use_mid[1] } else { use_max[1] },
+            if (oct & 4) == 0 { use_mid[2] } else { use_max[2] },
         ];
         let child = build_octree_recursive(
             splats,
             indices,
+            scratch,
             c_start,
             c_end,
             Aabb3 { min: c_min, max: c_max },
@@ -2106,10 +2252,12 @@ pub fn build_hierarchical_splat_lod_with_moments(
 
     let mut indices = valid_indices;
     let n_valid = indices.len();
+    let mut partition_scratch = vec![0usize; n_valid];
     let mut nodes = Vec::with_capacity(n_valid.saturating_mul(2));
     let root = build_octree_recursive(
         splats,
         &mut indices,
+        &mut partition_scratch,
         0,
         n_valid,
         Aabb3 { min: bmin, max: bmax },
@@ -2170,9 +2318,19 @@ pub fn build_hierarchical_splat_lod_with_moments(
         } else {
             scratch.clear();
             scratch.extend(slice.iter().map(|&i| splats[i]));
-            if let Ok((merged, m)) = merge_splats_moment_conserving_with_moments(&scratch) {
-                out_splats.push(merged);
-                out_moments.push(m);
+            match merge_splats_moment_conserving_with_moments(&scratch) {
+                Ok((merged, m)) => {
+                    out_splats.push(merged);
+                    out_moments.push(m);
+                }
+                Err(_) => {
+                    for &s in &scratch {
+                        if let Ok(m) = GaussianMoments64::from_splat(&s) {
+                            out_splats.push(s);
+                            out_moments.push(m);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2920,5 +3078,274 @@ mod tests {
             assert!(q_rel_mu < 1.0e-5, "{label} quantized mu err {q_rel_mu:.3e}");
             assert!(q_rel_cov < 1.0e-5, "{label} quantized cov err {q_rel_cov:.3e}");
         }
+    }
+
+    #[test]
+    fn test_f02_truncated_50m_splat_bomb_rejects_without_preallocation() {
+        // Construct a valid 40-byte header claiming 50,000,000 splats (3.2 GiB) with 0 payload bytes.
+        let hdr = encode_splat_pack_header(DEFAULT_MAX_SPLAT_COUNT, 0, 1.0, 100.0)
+            .expect("valid header");
+        let err_full = read_splat_pack(&mut Cursor::new(&hdr));
+        assert!(
+            matches!(err_full, Err(SplatError::Truncated(_))),
+            "expected Truncated on 40-byte 50M-splat bomb, got {err_full:?}"
+        );
+        let err_prefix = read_splat_pack_prefix(&mut Cursor::new(&hdr), DEFAULT_MAX_SPLAT_COUNT as usize);
+        assert!(
+            matches!(err_prefix, Err(SplatError::Truncated(_))),
+            "expected Truncated on prefix 50M-splat bomb, got {err_prefix:?}"
+        );
+    }
+
+    #[test]
+    fn test_f04_nan_inf_splats_do_not_poison_2d_maps() {
+        let valid = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.5, 42.0, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let nan_pos = AstroGaussianSplat::isotropic([f32::NAN, 0.0, 0.0], 1.0, 10.0, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let inf_scale = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], f32::INFINITY, 10.0, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let nan_weight = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, f64::NAN, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let nan_kappa = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, 10.0, 1e4, 0.5, f32::NAN, SplatPhase::Dust);
+
+        let grid = ProjectionGridSpec::centered(16, 16, 10.0);
+        let rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        let thin_clean = render_optically_thin_map(&[valid], &rot, &grid);
+        let thin_dirty = render_optically_thin_map(&[valid, nan_pos, inf_scale, nan_weight], &rot, &grid);
+        assert!(thin_dirty.input_total_weight.is_finite());
+        assert!((thin_dirty.input_total_weight - 42.0).abs() < 1e-12);
+        assert!(thin_dirty.integrated_weight.is_finite());
+        assert!(thin_dirty.map.iter().all(|v| v.is_finite()));
+        assert!((thin_dirty.map[0] - thin_clean.map[0]).abs() < 1e-12);
+
+        let bl_dirty = render_beer_lambert_map(&[valid, nan_pos, inf_scale, nan_weight, nan_kappa], &rot, &grid);
+        assert!(bl_dirty.intensity.iter().all(|v| v.is_finite()));
+        assert!(bl_dirty.transmittance.iter().all(|v| v.is_finite()));
+        assert!(bl_dirty.optical_depth.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_f07_au_scale_floor_star_inf_filter_and_octree_merge_fallback() {
+        use crate::snapshot::StarParticles;
+
+        let mut snap = GasSnapshot::generate_synthetic_cgm(1, 42);
+        snap.x_kpc = vec![0.0];
+        snap.y_kpc = vec![0.0];
+        snap.z_kpc = vec![0.0];
+        snap.vx_kms = vec![0.0];
+        snap.vy_kms = vec![0.0];
+        snap.vz_kms = vec![0.0];
+        snap.mass_msun = vec![1.0];
+        snap.hsml_kpc = vec![1.0e-8];
+        snap.temp_k = vec![1.0e4];
+        snap.metallicity_zsun = vec![0.5];
+        snap.stars = Some(StarParticles {
+            x_kpc: vec![1.0],
+            y_kpc: vec![2.0],
+            z_kpc: vec![3.0],
+            hsml_kpc: vec![f32::INFINITY],
+            lum_g: vec![1.0],
+            lum_r: vec![1.0],
+            lum_i: vec![1.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![10.0],
+            age_gyr: vec![1.0],
+            metallicity_zsun: vec![f32::INFINITY],
+        });
+
+        let cfg = SnapshotSplatConfig {
+            hsml_to_sigma: 0.5,
+            min_scale_kpc: 5.0e-9, // ~1 AU
+            max_anisotropy: 1.0,
+            include_stars: true,
+            include_dust: false,
+            ..SnapshotSplatConfig::default()
+        };
+        let splats = splats_from_snapshot(&snap, &cfg);
+        assert_eq!(splats.len(), 2);
+        // AU-scale gas splat is not inflated to 1e-6 kpc (206 AU)
+        assert!(splats[0].scale_kpc[0] < 1.0e-7, "AU scale inflated: {}", splats[0].scale_kpc[0]);
+        assert!(splats[0].scale_kpc[0] >= 5.0e-9 * 0.99);
+        // Star with Inf hsml/metallicity produces a valid finite splat
+        splats[1].validate().expect("star splat with Inf inputs must be sanitized");
+
+        // Octree merge error fallback: two splats whose combined f64 weight overflows f64::MAX
+        let huge_a = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, f64::MAX * 0.75, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let huge_b = AstroGaussianSplat::isotropic([0.1, 0.0, 0.0], 1.0, f64::MAX * 0.75, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let (lod_splats, lod_moments) = build_hierarchical_splat_lod_with_moments(&[huge_a, huge_b], 1);
+        assert_eq!(lod_splats.len(), 2, "unmergeable node must preserve children rather than silently dropping mass");
+        assert_eq!(lod_moments.len(), 2);
+    }
+
+    #[test]
+    fn test_gaussian_splat_perf_batch46_golden_parity() {
+        // Verify row-hoisted optically-thin & Beer-Lambert rasterizers, cbrt importance score,
+        // and zero-alloc counting-partition octree LOD preserve <= 1e-12 relative parity.
+        let view_rot = rotation_matrix_from_euler_zyx(0.42, -0.31, 0.17);
+        let grid = ProjectionGridSpec::centered(24, 24, 18.0);
+        let splats = vec![
+            AstroGaussianSplat {
+                position_kpc: [-3.2, 1.8, -2.5],
+                scale_kpc: [2.8, 1.4, 0.9],
+                quat: quat_from_axis_angle([0.3, 0.7, 0.6], 0.8),
+                weight: 4.5,
+                temperature_k: 3.2e4,
+                metallicity_zsun: 0.4,
+                opacity_kappa: 0.35,
+                phase: SplatPhase::Gas,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.5, -2.1, -6.0],
+                scale_kpc: [3.2, 2.0, 1.1],
+                quat: quat_from_axis_angle([0.8, -0.2, 0.5], 1.2),
+                weight: 6.2,
+                temperature_k: 100.0,
+                metallicity_zsun: 1.0,
+                opacity_kappa: 0.9,
+                phase: SplatPhase::Dust,
+            },
+            AstroGaussianSplat {
+                position_kpc: [0.8, 0.4, 3.1],
+                scale_kpc: [1.9, 1.2, 0.7],
+                quat: quat_from_axis_angle([-0.4, 0.9, 0.1], 0.5),
+                weight: 9.0,
+                temperature_k: 6500.0,
+                metallicity_zsun: 0.9,
+                opacity_kappa: 0.0,
+                phase: SplatPhase::Star,
+            },
+        ];
+
+        // 1. importance_score cbrt^2 vs powf(2/3)
+        for s in &splats {
+            let sx = (s.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
+            let sy = (s.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
+            let sz = (s.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
+            let ref_imp = s.weight.abs() * (sx * sy * sz).powf(2.0 / 3.0);
+            let got_imp = s.importance_score();
+            assert!(
+                (got_imp - ref_imp).abs() <= 1e-12 * ref_imp.max(1e-12),
+                "importance_score mismatch: got={got_imp}, ref={ref_imp}"
+            );
+        }
+
+        // 2. Optically thin map vs direct evaluate_density loop
+        let thin_opt = render_optically_thin_map(&splats, &view_rot, &grid);
+        let dx = grid.dx();
+        let dy = grid.dy();
+        let mut thin_ref = vec![0.0_f64; grid.nx * grid.ny];
+        for s in &splats {
+            let proj = s.project_orthographic(&view_rot);
+            if let Some((ix_min, ix_max, iy_min, iy_max)) =
+                projected_pixel_bounds(&proj, &grid, dx, dy)
+            {
+                for iy in iy_min..=iy_max {
+                    let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
+                    for ix in ix_min..=ix_max {
+                        let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
+                        thin_ref[iy * grid.nx + ix] += s.weight * proj.evaluate_density(x, y);
+                    }
+                }
+            }
+        }
+        for (p, (&o, &r)) in thin_opt.map.iter().zip(thin_ref.iter()).enumerate() {
+            assert!(
+                (o - r).abs() <= 1e-12 * r.abs().max(1e-12),
+                "optically thin pixel {p} mismatch: opt={o}, ref={r}"
+            );
+        }
+
+        // 3. Beer-Lambert map vs direct evaluate_density loop
+        let bl_opt = render_beer_lambert_map(&splats, &view_rot, &grid);
+        let mut proj_sorted: Vec<(usize, ProjectedGaussian2D)> = splats
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.project_orthographic(&view_rot)))
+            .collect();
+        proj_sorted.sort_by(|(ia, pa), (ib, pb)| pa.depth_z.total_cmp(&pb.depth_z).then_with(|| ia.cmp(ib)));
+        let mut i_ref = vec![0.0_f64; grid.nx * grid.ny];
+        let mut t_ref = vec![1.0_f64; grid.nx * grid.ny];
+        let mut tau_ref = vec![0.0_f64; grid.nx * grid.ny];
+        for (idx, proj) in proj_sorted {
+            let s = &splats[idx];
+            let kappa = (s.opacity_kappa as f64).max(0.0);
+            let is_dust = s.phase == SplatPhase::Dust;
+            if let Some((ix_min, ix_max, iy_min, iy_max)) =
+                projected_pixel_bounds(&proj, &grid, dx, dy)
+            {
+                for iy in iy_min..=iy_max {
+                    let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
+                    for ix in ix_min..=ix_max {
+                        let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
+                        let g2 = proj.evaluate_density(x, y);
+                        if g2 <= 0.0 {
+                            continue;
+                        }
+                        let sigma = s.weight * g2;
+                        let p = iy * grid.nx + ix;
+                        let tc = t_ref[p];
+                        let tau = (kappa * sigma).max(0.0);
+                        if tau > 0.0 {
+                            let alpha = -(-tau).exp_m1();
+                            if !is_dust {
+                                let sa = if tau < 1e-7 {
+                                    1.0 - 0.5 * tau + (tau * tau) / 6.0
+                                } else {
+                                    alpha / tau
+                                };
+                                i_ref[p] += tc * sigma * sa;
+                            }
+                            t_ref[p] = tc * (1.0 - alpha);
+                            tau_ref[p] += tau;
+                        } else if !is_dust {
+                            i_ref[p] += tc * sigma;
+                        }
+                    }
+                }
+            }
+        }
+        for p in 0..(grid.nx * grid.ny) {
+            assert!(
+                (bl_opt.intensity[p] - i_ref[p]).abs() <= 1e-12 * i_ref[p].abs().max(1e-12),
+                "Beer-Lambert intensity mismatch at pixel {p}"
+            );
+            assert!(
+                (bl_opt.transmittance[p] - t_ref[p]).abs() <= 1e-12 * t_ref[p].abs().max(1e-12),
+                "Beer-Lambert transmittance mismatch at pixel {p}"
+            );
+            assert!(
+                (bl_opt.optical_depth[p] - tau_ref[p]).abs() <= 1e-12 * tau_ref[p].abs().max(1e-12),
+                "Beer-Lambert optical_depth mismatch at pixel {p}"
+            );
+        }
+
+        // 4. NaN/Inf splat safety in both rasterizers (must not poison finite pixels)
+        let mut splats_with_bad = splats.clone();
+        splats_with_bad.push(AstroGaussianSplat {
+            position_kpc: [f32::NAN, 0.0, 0.0],
+            scale_kpc: [1.0, 1.0, 1.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 5.0,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.4,
+            phase: SplatPhase::Gas,
+        });
+        splats_with_bad.push(AstroGaussianSplat {
+            position_kpc: [f32::INFINITY, 0.0, 0.0],
+            scale_kpc: [1.0, 1.0, 1.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 5.0,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.4,
+            phase: SplatPhase::Dust,
+        });
+        let thin_bad = render_optically_thin_map(&splats_with_bad, &view_rot, &grid);
+        let bl_bad = render_beer_lambert_map(&splats_with_bad, &view_rot, &grid);
+        assert_eq!(thin_bad.map, thin_opt.map);
+        assert_eq!(bl_bad.intensity, bl_opt.intensity);
+        assert_eq!(bl_bad.transmittance, bl_opt.transmittance);
+        assert_eq!(bl_bad.optical_depth, bl_opt.optical_depth);
     }
 }
