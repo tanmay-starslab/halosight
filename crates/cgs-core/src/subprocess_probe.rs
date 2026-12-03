@@ -63,34 +63,47 @@ fn terminate_process_group(_pgid: u32) {}
 type PipeDrainResult = io::Result<(Vec<u8>, bool)>;
 type PipeDrainReceiver = mpsc::Receiver<PipeDrainResult>;
 
+/// Initial capture-buffer reservation: covers typical probe output (version strings,
+/// small JSON payloads) in one allocation without eagerly reserving the full cap.
+const DRAIN_INITIAL_CAPACITY: usize = 8192;
+
+/// Synchronously drain `pipe` to EOF, retaining at most `limit` bytes.
+///
+/// The capture buffer is reserved up front (`min(limit, 8 KiB)`) and, once the cap is
+/// reached, further reads skip all `remaining`/`min` bookkeeping and simply discard data
+/// (the pipe must still be drained so the child never blocks on a full pipe).
+fn drain_reader_bounded<R: Read>(pipe: &mut R, limit: usize) -> PipeDrainResult {
+    let mut buf = Vec::with_capacity(limit.min(DRAIN_INITIAL_CAPACITY));
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Ok((buf, truncated)),
+            Ok(n) => {
+                if truncated {
+                    continue;
+                }
+                let remaining = limit - buf.len();
+                if n <= remaining {
+                    buf.extend_from_slice(&chunk[..n]);
+                } else {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn drain_pipe_bounded<R: Read + Send + 'static>(
     mut pipe: R,
     limit: usize,
 ) -> PipeDrainReceiver {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let mut truncated = false;
-        let res = loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => break Ok((buf, truncated)),
-                Ok(n) => {
-                    let remaining = limit.saturating_sub(buf.len());
-                    if remaining > 0 {
-                        let take = n.min(remaining);
-                        buf.extend_from_slice(&chunk[..take]);
-                        if n > remaining {
-                            truncated = true;
-                        }
-                    } else {
-                        truncated = true;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => break Err(e),
-            }
-        };
+        let res = drain_reader_bounded(&mut pipe, limit);
         let _ = tx.send(res);
     });
     rx
@@ -369,5 +382,101 @@ mod tests {
         assert!(out.status.success());
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed["sum"], 42);
+    }
+
+    /// Reader yielding `data` in caller-specified chunk sizes, injecting `Interrupted`
+    /// before every third chunk and an optional terminal hard error.
+    struct ScriptedReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk_sizes: Vec<usize>,
+        call: usize,
+        fail_at_end: bool,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.call += 1;
+            if self.call.is_multiple_of(3) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+            }
+            if self.pos >= self.data.len() {
+                if self.fail_at_end {
+                    return Err(io::Error::other("boom"));
+                }
+                return Ok(0);
+            }
+            let want = self.chunk_sizes[self.call % self.chunk_sizes.len()].max(1);
+            let n = want.min(out.len()).min(self.data.len() - self.pos);
+            out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn drain_reference<R: Read>(pipe: &mut R, limit: usize) -> PipeDrainResult {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut truncated = false;
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return Ok((buf, truncated)),
+                Ok(n) => {
+                    let remaining = limit.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if n > remaining {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn wave114b_subprocess_probe_golden_parity() {
+        let lens = [0usize, 1, 7, 4095, 4096, 4097, 8192, 8193, 65_536, 70_001];
+        let limits = [0usize, 1, 100, 4096, 8192, 16_384, 65_536, 1 << 20];
+        let chunk_plans: [&[usize]; 4] = [&[8192], &[1, 3, 4096], &[100, 8192, 7], &[4096]];
+        for &len in &lens {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            for &limit in &limits {
+                for plan in chunk_plans {
+                    for fail_at_end in [false, true] {
+                        let mk = || ScriptedReader {
+                            data: data.clone(),
+                            pos: 0,
+                            chunk_sizes: plan.to_vec(),
+                            call: 0,
+                            fail_at_end,
+                        };
+                        let got = drain_reader_bounded(&mut mk(), limit);
+                        let want = drain_reference(&mut mk(), limit);
+                        match (got, want) {
+                            (Ok((gb, gt)), Ok((wb, wt))) => {
+                                assert_eq!(gb, wb, "bytes len={len} limit={limit} plan={plan:?}");
+                                assert_eq!(gt, wt, "trunc len={len} limit={limit} plan={plan:?}");
+                                assert!(gb.len() <= limit);
+                            }
+                            (Err(ge), Err(we)) => assert_eq!(ge.kind(), we.kind()),
+                            (g, w) => panic!("result kind mismatch: {g:?} vs {w:?}"),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Threaded path delivers the same result as the synchronous drain.
+        let data = vec![b'Z'; 20_000];
+        let rx = drain_pipe_bounded(io::Cursor::new(data.clone()), 12_345);
+        let (bytes, truncated) = rx.recv().unwrap().unwrap();
+        assert_eq!(bytes, data[..12_345]);
+        assert!(truncated);
     }
 }
