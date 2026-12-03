@@ -781,7 +781,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
     const pairs: Array<[string, string, string, string]> = [
       ['src/components/ProjectBundleModal.ts', '../styles/project-bundle-modal.css', projectBundleModalCss, '.pb-card'],
-      ['src/components/CommandPalette.ts', '../styles/command-palette.css', commandPaletteCss, '.palette-card'],
+      ['src/components/CommandPalette.ts', '../styles/command-palette.css', commandPaletteCss, '.palette-input-wrap'],
       ['src/components/PerfProfilerModal.ts', '../styles/perf-profiler-modal.css', perfProfilerModalCss, '.pp-card'],
       ['src/components/HelpModal.ts', '../styles/help-modal.css', helpModalCss, '.help-card'],
     ];
@@ -814,6 +814,20 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(
       studioCss.includes('.modal-backdrop:not(.palette-backdrop)'),
       'Expected global .modal-backdrop:not(.palette-backdrop) rule to remain in studio.css',
+    );
+    // Shared .palette-card shell (used by Hdf5Modal, HelpModal update dialog, and CommandPalette)
+    // must remain in studio.css so modals opened before CommandPalette stay styled
+    assert.ok(
+      studioCss.includes('.palette-card {'),
+      'Expected shared .palette-card shell rule to remain in studio.css',
+    );
+    assert.ok(
+      studioCss.includes('.modal-backdrop.open .palette-card'),
+      'Expected shared .modal-backdrop.open .palette-card animation rule to remain in studio.css',
+    );
+    assert.ok(
+      !commandPaletteCss.includes('.palette-card {'),
+      'Expected .palette-card not to be duplicated in command-palette.css',
     );
   });
 
