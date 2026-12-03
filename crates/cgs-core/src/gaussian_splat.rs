@@ -952,6 +952,11 @@ fn read_header<R: Read>(
     })
 }
 
+/// Decode and validate a single 64-byte little-endian `CGSSPLT1` splat record.
+pub fn decode_splat_record_bytes(buf: &[u8; 64]) -> Result<AstroGaussianSplat, SplatError> {
+    decode_splat_record(buf)
+}
+
 /// Read and validate the 40-byte little-endian `CGSSPLT1` header from `reader`.
 pub fn read_splat_pack_header<R: Read>(
     reader: &mut R,
@@ -1498,6 +1503,14 @@ impl GaussianMoments64 {
             }
         }
 
+        if !mean_kpc.iter().all(|v| v.is_finite())
+            || !cov.iter().flatten().all(|v| v.is_finite())
+        {
+            return Err(SplatError::InvalidSplat(
+                "combined moments overflowed to non-finite value".into(),
+            ));
+        }
+
         Ok(Self {
             weight: total_w,
             mean_kpc,
@@ -1564,6 +1577,14 @@ pub fn compute_splat_moments_f64(
         }
     }
 
+    if !mean_kpc.iter().all(|v| v.is_finite())
+        || !cov.iter().flatten().all(|v| v.is_finite())
+    {
+        return Err(SplatError::InvalidSplat(
+            "computed moments overflowed to non-finite value".into(),
+        ));
+    }
+
     Ok(GaussianMoments64 {
         weight: total_w,
         mean_kpc,
@@ -1615,9 +1636,9 @@ pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         let apq = a[p][q];
         let tau = (aqq - app) / (2.0 * apq);
         let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
+            1.0 / (tau + tau.hypot(1.0))
         } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            -1.0 / (-tau + tau.hypot(1.0))
         };
         let c = (1.0 + t * t).sqrt().recip();
         let s = t * c;

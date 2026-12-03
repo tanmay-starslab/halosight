@@ -16,10 +16,10 @@ use axum::{
     Json,
 };
 use cgs_core::gaussian_splat::{
-    encode_splat_pack_header, read_splat_pack_header, SplatError, SplatPackLimits,
-    SPLAT_PACK_HEADER_SIZE, SPLAT_RECORD_BYTES,
+    decode_splat_record_bytes, encode_splat_pack_header, read_splat_pack_header, SplatError,
+    SplatPackLimits, SPLAT_PACK_HEADER_SIZE, SPLAT_RECORD_BYTES,
 };
-use cgs_core::packfile::crc32_ieee;
+use cgs_core::packfile::{crc32_ieee, crc32_ieee_update};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -40,6 +40,12 @@ pub const MAX_PREFIX_FRACTION: f64 = 1.0;
 
 /// Default maximum number of concurrent blocking `.cgs-splat` prefix reads per server.
 pub const MAX_CONCURRENT_SPLAT_STREAMS: usize = 4;
+
+/// Maximum buffered response payload size (64 MiB, >1,000,000 splats) per prefix request.
+pub const MAX_PREFIX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Chunk size (64 KiB) used for streaming CRC32 verification during status scans.
+const STATUS_CRC_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Canonical response headers returned on successful `GET /api/splats/prefix` responses.
 pub const HEADER_SPLAT_TOTAL: &str = "x-cgs-splat-total";
@@ -197,6 +203,51 @@ fn open_file_nofollow(path: &Path) -> Result<File, OpenNoFollowError> {
     Ok(file)
 }
 
+fn expected_pack_file_bytes(splat_count: u32) -> Option<u64> {
+    (splat_count as u64)
+        .checked_mul(SPLAT_RECORD_BYTES as u64)?
+        .checked_add(SPLAT_PACK_HEADER_SIZE as u64)
+}
+
+fn verify_pack_payload_crc32(
+    file: &mut File,
+    expected_payload_bytes: u64,
+    expected_crc32: u32,
+) -> Result<(), String> {
+    let mut buf = [0u8; STATUS_CRC_CHUNK_BYTES];
+    let mut remaining = expected_payload_bytes;
+    let mut crc = 0u32;
+
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|err| format!("failed to read CGSSPLT1 payload: {err}"))?;
+        if n == 0 {
+            return Err("truncated CGSSPLT1 payload before declared end of file".to_string());
+        }
+        crc = crc32_ieee_update(crc, &buf[..n]);
+        remaining -= n as u64;
+    }
+
+    let mut trailing = [0u8; 1];
+    let extra = file
+        .read(&mut trailing)
+        .map_err(|err| format!("failed to verify CGSSPLT1 EOF: {err}"))?;
+    if extra > 0 {
+        return Err("CGSSPLT1 file contains unexpected trailing bytes".to_string());
+    }
+
+    if crc != expected_crc32 {
+        return Err(SplatError::PayloadCrcMismatch {
+            expected: expected_crc32,
+            actual: crc,
+        }
+        .to_string());
+    }
+    Ok(())
+}
+
 fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
     let Some(dir) = splat_dir else {
         return SplatsStatusResponse {
@@ -267,17 +318,46 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
 
         match read_splat_pack_header(&mut file, SplatPackLimits::default()) {
             Ok(hdr) => {
-                total_splats = total_splats.saturating_add(hdr.splat_count as u64);
-                files.push(SplatFileInfo {
-                    filename: filename.to_owned(),
-                    splat_count: hdr.splat_count,
-                    size_bytes,
-                    version: hdr.version,
-                    total_weight: hdr.total_weight,
-                    bounding_radius_kpc: hdr.bounding_radius_kpc,
-                    valid: true,
-                    error: None,
-                });
+                let expected_file_bytes = expected_pack_file_bytes(hdr.splat_count);
+                let payload_check = match expected_file_bytes {
+                    Some(expected_len) if size_bytes == expected_len => {
+                        let expected_payload = expected_len - SPLAT_PACK_HEADER_SIZE as u64;
+                        verify_pack_payload_crc32(&mut file, expected_payload, hdr.payload_crc32)
+                    }
+                    Some(expected_len) => Err(format!(
+                        "CGSSPLT1 file length mismatch: expected {expected_len} bytes for {} splats, found {size_bytes}",
+                        hdr.splat_count
+                    )),
+                    None => Err("CGSSPLT1 declared file size overflow".to_string()),
+                };
+
+                match payload_check {
+                    Ok(()) => {
+                        total_splats = total_splats.saturating_add(hdr.splat_count as u64);
+                        files.push(SplatFileInfo {
+                            filename: filename.to_owned(),
+                            splat_count: hdr.splat_count,
+                            size_bytes,
+                            version: hdr.version,
+                            total_weight: hdr.total_weight,
+                            bounding_radius_kpc: hdr.bounding_radius_kpc,
+                            valid: true,
+                            error: None,
+                        });
+                    }
+                    Err(err_msg) => {
+                        files.push(SplatFileInfo {
+                            filename: filename.to_owned(),
+                            splat_count: 0,
+                            size_bytes,
+                            version: hdr.version,
+                            total_weight: 0.0,
+                            bounding_radius_kpc: 0.0,
+                            valid: false,
+                            error: Some(err_msg),
+                        });
+                    }
+                }
             }
             Err(err) => {
                 files.push(SplatFileInfo {
@@ -332,6 +412,7 @@ struct PrefixStreamOutcome {
 enum PrefixReadError {
     NotFound(String),
     TraversalRejected,
+    PayloadTooLarge(String),
     CorruptOrIo(String),
 }
 
@@ -365,8 +446,23 @@ fn read_splat_prefix_blocking(
         }
     })?;
 
+    let file_len = file
+        .metadata()
+        .map_err(|err| PrefixReadError::CorruptOrIo(format!("failed to stat splat pack: {err}")))?
+        .len();
+
     let header = read_splat_pack_header(&mut file, SplatPackLimits::default())
         .map_err(|err| PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 header: {err}")))?;
+
+    let expected_full_len = expected_pack_file_bytes(header.splat_count).ok_or_else(|| {
+        PrefixReadError::CorruptOrIo("CGSSPLT1 declared file size overflow".to_string())
+    })?;
+    if file_len != expected_full_len {
+        return Err(PrefixReadError::CorruptOrIo(format!(
+            "CGSSPLT1 file length mismatch: expected {expected_full_len} bytes for {} splats, found {file_len}",
+            header.splat_count
+        )));
+    }
 
     let total = header.splat_count as usize;
     let returned = if total == 0 {
@@ -380,8 +476,16 @@ fn read_splat_prefix_blocking(
     let payload_bytes_len = returned
         .checked_mul(SPLAT_RECORD_BYTES as usize)
         .ok_or_else(|| PrefixReadError::CorruptOrIo("prefix payload size overflow".to_string()))?;
+    let total_response_bytes = SPLAT_PACK_HEADER_SIZE
+        .checked_add(payload_bytes_len)
+        .ok_or_else(|| PrefixReadError::CorruptOrIo("prefix response size overflow".to_string()))?;
+    if total_response_bytes > MAX_PREFIX_RESPONSE_BYTES {
+        return Err(PrefixReadError::PayloadTooLarge(format!(
+            "requested prefix ({returned} splats, {total_response_bytes} bytes) exceeds maximum response size of {MAX_PREFIX_RESPONSE_BYTES} bytes; request a smaller fraction"
+        )));
+    }
 
-    let mut out = vec![0u8; SPLAT_PACK_HEADER_SIZE + payload_bytes_len];
+    let mut out = vec![0u8; total_response_bytes];
     file.read_exact(&mut out[SPLAT_PACK_HEADER_SIZE..])
         .map_err(|err| {
             PrefixReadError::CorruptOrIo(format!("truncated CGSSPLT1 prefix payload: {err}"))
@@ -398,11 +502,37 @@ fn read_splat_prefix_blocking(
         ));
     }
 
+    // Recompute summary metadata from the exact returned records so the sealed prefix
+    // pack is self-consistent as a standalone CGSSPLT1 buffer (even when fraction < 1.0).
+    let mut prefix_total_weight = 0.0_f64;
+    let mut prefix_bounding_radius = 0.0_f64;
+    let (record_chunks, remainder) =
+        out[SPLAT_PACK_HEADER_SIZE..].as_chunks::<{ SPLAT_RECORD_BYTES as usize }>();
+    if !remainder.is_empty() {
+        return Err(PrefixReadError::CorruptOrIo(
+            "misaligned CGSSPLT1 record slice".to_string(),
+        ));
+    }
+    for rec_bytes in record_chunks {
+        let s = decode_splat_record_bytes(rec_bytes).map_err(|err| {
+            PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 record in prefix: {err}"))
+        })?;
+        prefix_total_weight += s.weight;
+        let r = ((s.position_kpc[0] as f64).powi(2)
+            + (s.position_kpc[1] as f64).powi(2)
+            + (s.position_kpc[2] as f64).powi(2))
+        .sqrt();
+        let max_s = (s.scale_kpc[0] as f64)
+            .max(s.scale_kpc[1] as f64)
+            .max(s.scale_kpc[2] as f64);
+        prefix_bounding_radius = prefix_bounding_radius.max(r + 3.0 * max_s);
+    }
+
     let sealed_header = encode_splat_pack_header(
         returned as u32,
         payload_crc32,
-        header.total_weight,
-        header.bounding_radius_kpc,
+        prefix_total_weight,
+        prefix_bounding_radius as f32,
     )
     .map_err(|err| PrefixReadError::CorruptOrIo(format!("failed to encode CGSSPLT1 header: {err}")))?;
     out[..SPLAT_PACK_HEADER_SIZE].copy_from_slice(&sealed_header);
@@ -468,6 +598,9 @@ pub async fn splats_prefix_handler(
         Ok(Err(PrefixReadError::NotFound(msg))) => json_error(StatusCode::NOT_FOUND, msg),
         Ok(Err(PrefixReadError::TraversalRejected)) => {
             bad_request("splat pack filename resolves to a symlink or outside configured directory")
+        }
+        Ok(Err(PrefixReadError::PayloadTooLarge(msg))) => {
+            json_error(StatusCode::PAYLOAD_TOO_LARGE, msg)
         }
         Ok(Err(PrefixReadError::CorruptOrIo(msg))) => internal_error(msg),
         Err(err) => internal_error(format!("splats prefix task failed: {err}")),

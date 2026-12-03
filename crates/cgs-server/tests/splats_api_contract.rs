@@ -4,8 +4,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use cgs_core::gaussian_splat::{
-    quat_from_axis_angle, read_splat_pack, write_splat_pack_to_bytes, AstroGaussianSplat,
-    SplatPhase, SPLAT_PACK_HEADER_SIZE, SPLAT_PACK_MAGIC, SPLAT_RECORD_BYTES,
+    encode_splat_pack_header, quat_from_axis_angle, read_splat_pack, write_splat_pack_to_bytes,
+    AstroGaussianSplat, SplatPhase, SPLAT_PACK_HEADER_SIZE, SPLAT_PACK_MAGIC, SPLAT_RECORD_BYTES,
 };
 use cgs_server::splats_api::{
     SplatsStatusResponse, HEADER_SPLAT_FRACTION, HEADER_SPLAT_RETURNED, HEADER_SPLAT_TOTAL,
@@ -224,12 +224,105 @@ async fn test_splats_prefix_streaming_10_50_100_percent() {
         );
         assert_eq!(&body[0..8], &SPLAT_PACK_MAGIC);
 
-        // Must decode cleanly as a CRC32-valid CGSSPLT1 pack matching exact top-k splats!
+        // Must decode cleanly as a CRC32-valid CGSSPLT1 pack matching exact top-k splats
+        // AND recomputed summary metadata (total_weight & bounding_radius_kpc).
         let (decoded_hdr, decoded_splats) =
             read_splat_pack(&mut Cursor::new(&body)).expect("valid CGSSPLT1 prefix stream");
         assert_eq!(decoded_hdr.splat_count as usize, expected_count);
         assert_eq!(decoded_splats.len(), expected_count);
         assert_eq!(&decoded_splats[..], &canonical_sorted[..expected_count]);
+
+        let expected_prefix_weight: f64 = canonical_sorted[..expected_count]
+            .iter()
+            .map(|s| s.weight)
+            .sum();
+        let expected_prefix_radius: f64 = canonical_sorted[..expected_count]
+            .iter()
+            .fold(0.0_f64, |acc, s| {
+                let r = ((s.position_kpc[0] as f64).powi(2)
+                    + (s.position_kpc[1] as f64).powi(2)
+                    + (s.position_kpc[2] as f64).powi(2))
+                .sqrt();
+                let max_s = (s.scale_kpc[0] as f64)
+                    .max(s.scale_kpc[1] as f64)
+                    .max(s.scale_kpc[2] as f64);
+                acc.max(r + 3.0 * max_s)
+            });
+        assert!(
+            (decoded_hdr.total_weight - expected_prefix_weight).abs()
+                <= 1.0e-9 * expected_prefix_weight.max(1.0),
+            "fraction={frac_str}: header total_weight {} != prefix sum {}",
+            decoded_hdr.total_weight,
+            expected_prefix_weight
+        );
+        assert!(
+            (decoded_hdr.bounding_radius_kpc as f64 - expected_prefix_radius).abs() <= 1.0e-4,
+            "fraction={frac_str}: header bounding_radius_kpc {} != prefix radius {}",
+            decoded_hdr.bounding_radius_kpc,
+            expected_prefix_radius
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_splats_status_and_prefix_reject_truncated_crc_corrupt_and_header_bomb_packs() {
+    let tmp = TempDirGuard::new("splats-integrity");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let valid_bytes = write_splat_pack_to_bytes(&sample_splats(10)).unwrap();
+
+    // 1. Valid 40-byte header with truncated payload
+    let truncated = &valid_bytes[..SPLAT_PACK_HEADER_SIZE + SPLAT_RECORD_BYTES as usize * 3];
+    std::fs::write(splat_dir.join("truncated.cgs-splat"), truncated).unwrap();
+
+    // 2. Valid 40-byte header + exact length but flipped payload byte (CRC mismatch)
+    let mut crc_bad = valid_bytes.clone();
+    let last_idx = crc_bad.len() - 1;
+    crc_bad[last_idx] ^= 0xFF;
+    std::fs::write(splat_dir.join("crc_bad.cgs-splat"), &crc_bad).unwrap();
+
+    // 3. Header-only bomb declaring 50,000,000 splats (would allocate ~3.2 GB without length check)
+    let bomb_hdr = encode_splat_pack_header(50_000_000, 0x1234_5678, 1.0e12, 100.0).unwrap();
+    std::fs::write(splat_dir.join("header_bomb.cgs-splat"), bomb_hdr).unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+
+    // /api/splats/status must mark all three invalid and report ready == false
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let st: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!st.ready, "corrupt/truncated packs must not mark status ready");
+    assert_eq!(st.file_count, 3);
+    assert_eq!(st.total_splats, 0);
+    for entry in &st.files {
+        assert!(!entry.valid, "{} must be marked invalid", entry.filename);
+        assert!(entry.error.is_some());
+    }
+
+    // /api/splats/prefix must reject all three cleanly without OOM
+    for pack in ["truncated.cgs-splat", "crc_bad.cgs-splat", "header_bomb.cgs-splat"] {
+        let uri = format!("/api/splats/prefix?pack={pack}&fraction=1.0");
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "expected 500 for corrupt/truncated pack {pack}"
+        );
     }
 }
 
