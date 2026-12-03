@@ -2325,6 +2325,14 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
 /// (or Trident `hm2012`/`fg2020`) HDF5 or binary grid table.
 pub const TABLE_SOURCE_EXTERNAL_C23_FG20: &str = "external_cloudy_c23_fg20";
 
+/// Provenance tag when evaluating against an external `CLOUDY c17.03 / FG11` grid table
+/// (e.g., canonical shipped `cloudy_ions_16.bin` or c17.03 HDF5 table).
+pub const TABLE_SOURCE_EXTERNAL_C17_FG11: &str = "external_cloudy_c17_fg11";
+
+/// Provenance tag when evaluating against a headerless external raw `u8` LUT whose CLOUDY/UVB
+/// version is not embedded in the payload.
+pub const TABLE_SOURCE_EXTERNAL_RAW_U8: &str = "external_raw_u8_lut";
+
 /// Provenance tag for the built-in embedded `CLOUDY c17.03 / FG11` lookup table.
 pub const TABLE_SOURCE_EMBEDDED_C17_FG11: &str = "embedded_c17_fg11";
 
@@ -2814,6 +2822,9 @@ impl ExternalCloudyGridTable {
         }
 
         // Format 2: Raw quantized u8 LUT with canonical [16, 5, 56, 6, 61] layout (1,639,680 bytes).
+        // Headerless raw bytes carry no embedded provenance metadata: match the canonical shipped
+        // c17.03/FG11 payload explicitly, and label any other headerless raw LUT as unknown rather
+        // than asserting c23.01/FG20.
         let raw_len = NUM_IONS * Z_RED_LEN * NH_LEN * Z_LEN * T_LEN;
         if bytes.len() == raw_len {
             let redshifts = REDSHIFT_GRID.to_vec();
@@ -2827,19 +2838,30 @@ impl ExternalCloudyGridTable {
                 .map(|i| T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64))
                 .collect();
             let log10_fractions: Vec<f64> = bytes.iter().map(|&q| decode_u8_logf(q)).collect();
+            let provenance = if bytes == CLOUDY_ION_LUT {
+                CloudyGridProvenance {
+                    table_source: TABLE_SOURCE_EXTERNAL_C17_FG11.to_string(),
+                    source_path,
+                    cloudy_version: "c17.03".to_string(),
+                    uvb_model: "FG11".to_string(),
+                    is_external: true,
+                }
+            } else {
+                CloudyGridProvenance {
+                    table_source: TABLE_SOURCE_EXTERNAL_RAW_U8.to_string(),
+                    source_path,
+                    cloudy_version: "unknown".to_string(),
+                    uvb_model: "unknown".to_string(),
+                    is_external: true,
+                }
+            };
             return Self::from_axes_and_log10_fractions(
                 redshifts,
                 log_nh,
                 log_z,
                 log_t,
                 log10_fractions,
-                CloudyGridProvenance {
-                    table_source: TABLE_SOURCE_EXTERNAL_C23_FG20.to_string(),
-                    source_path,
-                    cloudy_version: "c23.01".to_string(),
-                    uvb_model: "FG20".to_string(),
-                    is_external: true,
-                },
+                provenance,
             );
         }
 
@@ -2911,24 +2933,33 @@ import numpy as np
 import h5py
 
 path = sys.argv[1]
+# (canonical_ion, full_element_name, element_symbol, 0_based_state_idx, 1_based_str, roman_str)
 ION_MAP = [
-    ("HI", ("H", "1", "I")),
-    ("OI", ("O", "1", "I")),
-    ("MgII", ("Mg", "2", "II")),
-    ("FeII", ("Fe", "2", "II")),
-    ("SiII", ("Si", "2", "II")),
-    ("CII", ("C", "2", "II")),
-    ("SiIII", ("Si", "3", "III")),
-    ("CIII", ("C", "3", "III")),
-    ("SiIV", ("Si", "4", "IV")),
-    ("CIV", ("C", "4", "IV")),
-    ("NV", ("N", "5", "V")),
-    ("OVI", ("O", "6", "VI")),
-    ("NeVIII", ("Ne", "8", "VIII")),
-    ("OVII", ("O", "7", "VII")),
-    ("OVIII", ("O", "8", "VIII")),
-    ("FeXVII", ("Fe", "17", "XVII")),
+    ("HI", "Hydrogen", "H", 0, "1", "I"),
+    ("OI", "Oxygen", "O", 0, "1", "I"),
+    ("MgII", "Magnesium", "Mg", 1, "2", "II"),
+    ("FeII", "Iron", "Fe", 1, "2", "II"),
+    ("SiII", "Silicon", "Si", 1, "2", "II"),
+    ("CII", "Carbon", "C", 1, "2", "II"),
+    ("SiIII", "Silicon", "Si", 2, "3", "III"),
+    ("CIII", "Carbon", "C", 2, "3", "III"),
+    ("SiIV", "Silicon", "Si", 3, "4", "IV"),
+    ("CIV", "Carbon", "C", 3, "4", "IV"),
+    ("NV", "Nitrogen", "N", 4, "5", "V"),
+    ("OVI", "Oxygen", "O", 5, "6", "VI"),
+    ("NeVIII", "Neon", "Ne", 7, "8", "VIII"),
+    ("OVII", "Oxygen", "O", 6, "7", "VII"),
+    ("OVIII", "Oxygen", "O", 7, "8", "VIII"),
+    ("FeXVII", "Iron", "Fe", 16, "17", "XVII"),
 ]
+
+def decode_attr(val, default):
+    if val is None:
+        return default
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
+        return val.decode("utf-8", errors="replace").strip() or default
+    s = str(val).strip()
+    return s if s else default
 
 def read_axis(hf, keys):
     for k in keys:
@@ -2948,18 +2979,29 @@ with h5py.File(path, "r") as hf:
 
     nz, nnh, nmet, nt = len(redshifts), len(log_nh), len(log_z), len(log_t)
     out = np.full((16, nz, nnh, nmet, nt), -12.0, dtype=np.float64)
+    missing = []
 
-    for idx, (ion_name, (elem, num_s, rom_s)) in enumerate(ION_MAP):
+    for idx, (ion_name, full_elem, elem, state_idx, num_s, rom_s) in enumerate(ION_MAP):
         arr = None
-        if elem in hf:
-            grp = hf[elem]
-            for st in (num_s, rom_s, f"{elem}_{num_s}", f"{elem}{rom_s}", ion_name):
-                if st in grp:
-                    arr = np.asarray(grp[st][()], dtype=np.float64)
+        for key in (full_elem, elem):
+            if key not in hf:
+                continue
+            obj = hf[key]
+            if isinstance(obj, h5py.Dataset):
+                if obj.ndim >= 4 and 0 <= state_idx < obj.shape[0]:
+                    arr = np.asarray(obj[state_idx], dtype=np.float64)
                     break
-        elif ion_name in hf:
+            elif isinstance(obj, h5py.Group):
+                for st in (num_s, rom_s, str(state_idx), f"{elem}_{num_s}", f"{elem}{rom_s}", ion_name):
+                    if st in obj and isinstance(obj[st], h5py.Dataset):
+                        arr = np.asarray(obj[st][()], dtype=np.float64)
+                        break
+                if arr is not None:
+                    break
+        if arr is None and ion_name in hf and isinstance(hf[ion_name], h5py.Dataset):
             arr = np.asarray(hf[ion_name][()], dtype=np.float64)
         if arr is None:
+            missing.append(ion_name)
             continue
         if arr.ndim == 3 and arr.shape == (nz, nnh, nt):
             arr = np.broadcast_to(arr[:, :, None, :], (nz, nnh, nmet, nt))
@@ -2967,11 +3009,21 @@ with h5py.File(path, "r") as hf:
             raise ValueError(f"Ion {ion_name} shape {arr.shape} != {(nz, nnh, nmet, nt)}")
         out[idx] = np.clip(np.where(np.isfinite(arr), arr, -12.0), -12.0, 0.0)
 
-    cloudy_ver = str(hf.attrs.get("cloudy_version", "c23.01"))
-    uvb_model = str(hf.attrs.get("uvb", hf.attrs.get("uvb_model", "FG20")))
+    if missing:
+        raise KeyError(f"Missing required ion datasets in HDF5 CLOUDY grid: {', '.join(missing)}")
+
+    cloudy_ver = decode_attr(hf.attrs.get("cloudy_version"), "c23.01")
+    uvb_model = decode_attr(hf.attrs.get("uvb", hf.attrs.get("uvb_model")), "FG20")
+    explicit_src = decode_attr(hf.attrs.get("table_source"), "")
+    if explicit_src:
+        table_source = explicit_src
+    elif cloudy_ver.lower().startswith("c17") and uvb_model.upper() == "FG11":
+        table_source = "external_cloudy_c17_fg11"
+    else:
+        table_source = "external_cloudy_c23_fg20"
 
 header = json.dumps({
-    "table_source": "external_cloudy_c23_fg20",
+    "table_source": table_source,
     "cloudy_version": cloudy_ver,
     "uvb_model": uvb_model,
     "shape": [16, nz, nnh, nmet, nt],
@@ -3320,7 +3372,12 @@ pub fn surface_brightness_from_emissivity(
     let path_cm = path_length_kpc * ATOMIC_CM_PER_KPC;
     let dimming = tolman_sb_dimming_factor(redshift);
     let denom = 4.0 * std::f64::consts::PI * ATOMIC_ARCSEC2_PER_SR;
-    (emissivity_erg_s_cm3 * path_cm / denom) * dimming
+    let sb = (emissivity_erg_s_cm3 * (path_cm / denom)) * dimming;
+    if sb.is_finite() && sb > 0.0 {
+        sb
+    } else {
+        0.0
+    }
 }
 
 /// Complete line-specific atomic emissivity and surface brightness evaluation result.
@@ -5025,7 +5082,7 @@ mod tests {
         let fb_fg11 = load_cloudy_grid_table_or_fallback(None, IonizationModel::Cloudy17Fg11);
         assert_eq!(fb_fg11.table_source(), TABLE_SOURCE_EMBEDDED_C17_FG11);
 
-        // Verify raw u8 LUT loading via load_external_cloudy_grid_table matches embedded c17.03.
+        // Verify raw u8 LUT loading via load_external_cloudy_grid_table preserves c17.03/FG11 provenance.
         let raw_path = std::env::temp_dir().join(format!(
             "cgs_wave87a_raw_u8_{}.bin",
             std::process::id()
@@ -5034,13 +5091,107 @@ mod tests {
         let loaded_raw =
             load_external_cloudy_grid_table(&raw_path).expect("load raw u8 LUT");
         let _ = std::fs::remove_file(&raw_path);
-        assert_eq!(loaded_raw.table_source(), TABLE_SOURCE_EXTERNAL_C23_FG20);
+        assert_eq!(loaded_raw.table_source(), TABLE_SOURCE_EXTERNAL_C17_FG11);
+        assert_eq!(loaded_raw.provenance().cloudy_version, "c17.03");
+        assert_eq!(loaded_raw.provenance().uvb_model, "FG11");
+        assert!(loaded_raw.provenance().is_external);
         let f_ref = ion_fraction_cloudy(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
         let f_raw = loaded_raw.eval_fraction(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
         assert!(
             (f_raw - f_ref).abs() < 1e-12,
             "Raw u8 external table mismatch: {f_raw} vs {f_ref}"
         );
+
+        // A modified headerless raw u8 LUT carries explicit unknown provenance, not c23.01/FG20.
+        let mut custom_raw = CLOUDY_ION_LUT.to_vec();
+        custom_raw[0] = custom_raw[0].wrapping_add(1);
+        let custom_raw_path = std::env::temp_dir().join(format!(
+            "cgs_wave87a_custom_raw_u8_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&custom_raw_path, &custom_raw).expect("write custom raw u8 LUT");
+        let loaded_custom_raw =
+            load_external_cloudy_grid_table(&custom_raw_path).expect("load custom raw u8 LUT");
+        let _ = std::fs::remove_file(&custom_raw_path);
+        assert_eq!(loaded_custom_raw.table_source(), TABLE_SOURCE_EXTERNAL_RAW_U8);
+        assert_eq!(loaded_custom_raw.provenance().cloudy_version, "unknown");
+        assert_eq!(loaded_custom_raw.provenance().uvb_model, "unknown");
+
+        // Verify HDF5 canonical root element dataset layout (Hydrogen/Oxygen/Carbon/... with leading state index)
+        // AND rejection of incomplete HDF5 files when python3 + h5py is available.
+        let h5_ok = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import h5py, numpy")
+            .status()
+            .is_ok_and(|s| s.success());
+        if h5_ok {
+            let h5_path = std::env::temp_dir().join(format!(
+                "cgs_wave87a_grid_ions_{}.hdf5",
+                std::process::id()
+            ));
+            let h5_missing_path = std::env::temp_dir().join(format!(
+                "cgs_wave87a_grid_ions_missing_{}.hdf5",
+                std::process::id()
+            ));
+            let create_script = r#"
+import sys, numpy as np, h5py
+ok_path, bad_path = sys.argv[1], sys.argv[2]
+z = np.array([0.0, 1.0], dtype=np.float64)
+nh = np.array([-5.0, -1.0], dtype=np.float64)
+met = np.array([-2.0, 0.0], dtype=np.float64)
+t = np.array([4.0, 6.0], dtype=np.float64)
+elems = {
+    "Hydrogen": 2, "Oxygen": 9, "Magnesium": 3, "Iron": 18,
+    "Silicon": 5, "Carbon": 5, "Nitrogen": 6, "Neon": 9,
+}
+with h5py.File(ok_path, "w") as hf:
+    hf.attrs["redshift"] = z
+    hf.attrs["dens"] = nh
+    hf.attrs["metal"] = met
+    hf.attrs["temp"] = t
+    hf.attrs["cloudy_version"] = "c23.01"
+    hf.attrs["uvb"] = "FG20"
+    for name, n_states in elems.items():
+        arr = np.full((n_states, len(z), len(nh), len(met), len(t)), -2.5, dtype=np.float64)
+        if name == "Oxygen":
+            arr[5] = -0.75  # O VI
+        hf.create_dataset(name, data=arr)
+with h5py.File(bad_path, "w") as hf:
+    hf.attrs["redshift"] = z
+    hf.attrs["dens"] = nh
+    hf.attrs["metal"] = met
+    hf.attrs["temp"] = t
+    hf.create_dataset("Hydrogen", data=np.full((2, len(z), len(nh), len(met), len(t)), -1.0))
+"#;
+            let status = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(create_script)
+                .arg(&h5_path)
+                .arg(&h5_missing_path)
+                .status()
+                .expect("run python3 h5py fixture generator");
+            assert!(status.success(), "h5py fixture generator failed");
+
+            let loaded_h5 = load_external_cloudy_grid_table(&h5_path)
+                .expect("load canonical root-element-dataset grid_ions.hdf5");
+            assert_eq!(loaded_h5.table_source(), TABLE_SOURCE_EXTERNAL_C23_FG20);
+            assert_eq!(loaded_h5.provenance().cloudy_version, "c23.01");
+            assert_eq!(loaded_h5.provenance().uvb_model, "FG20");
+            let logf_ovi = loaded_h5.eval_log10_fraction(IonId::OVI, -3.0, -1.0, 5.0, 0.5);
+            assert!(
+                (logf_ovi - (-0.75)).abs() < 1e-12,
+                "HDF5 Oxygen[5] (O VI) should read -0.75, got {logf_ovi}"
+            );
+
+            let err_missing = load_external_cloudy_grid_table(&h5_missing_path);
+            assert!(
+                err_missing.is_err(),
+                "HDF5 grid missing required ions must be rejected"
+            );
+
+            let _ = std::fs::remove_file(&h5_path);
+            let _ = std::fs::remove_file(&h5_missing_path);
+        }
 
         // Verify missing file returns a clean error.
         let missing = load_external_cloudy_grid_table(std::path::Path::new(
