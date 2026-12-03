@@ -1519,6 +1519,17 @@
     border-color: var(--cgs-gold-border);
   }
 
+  /* ===== Wave 99E: Live Astro-3DGS Overlay Canvas ===== */
+  #v3d-astro-splat-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 6;
+    pointer-events: none;
+    display: none;
+  }
+
   /* ===== All-PartType 3D Overlays (NFW DM Halo & SMBH) ===== */
   #v3d-parttype-canvas {
     position: absolute;
@@ -2209,6 +2220,8 @@
 <div id="unified3d-shell">
   <div id="v3d-stage">
     <div id="v3d-root"></div>
+    <!-- Wave 99E: Live Astro-3DGS Overlay Canvas (hidden & inactive in default volume-raymarch mode) -->
+    <canvas id="v3d-astro-splat-canvas" aria-hidden="true" hidden data-splat-active="false"></canvas>
     <!-- All-PartType 3D Scientific Overlay Canvas (NFW DM Halo & SMBH) -->
     <canvas id="v3d-parttype-canvas" aria-hidden="true" data-dm-active="false" data-smbh-active="false"></canvas>
     <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
@@ -2419,6 +2432,7 @@
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
+import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
 import {
   isWebGpuAvailable,
   WebGpuRaymarchEngine,
@@ -6060,7 +6074,60 @@ const splatRenderModeState = {
   engineMode: "volume-raymarch",
   radiativeTransfer: "optically-thin",
   scope: "3d-2d-rendering-only",
+  active: false,
+  backend: "none",
+  fallbackReason: null,
+  splatCount: 0,
+  progressiveFraction: 0,
+  pack: null,
+  status: "idle",
 };
+
+const astroSplatCanvasEl = document.getElementById("v3d-astro-splat-canvas");
+const astroSplatStageController = createAstroSplatStageController({
+  canvas: astroSplatCanvasEl,
+  stageEl: document.getElementById("v3d-stage"),
+  getViewer: () => viewer,
+  getApiBase: () => (typeof app?.apiBase === "string" ? app.apiBase : ""),
+  getDatasetContext: () => ({
+    objectId: qs.get("object_id") || "",
+    subhaloId: viewer?.manifest?.galaxy?.subhalo_id || app?.meta?.galaxy?.subhalo_id || "",
+    galaxyName: qs.get("galaxy_name") || viewer?.manifest?.galaxy?.name || "",
+    suite: qs.get("suite") || viewer?.manifest?.galaxy?.sim || app?.meta?.galaxy?.sim || "",
+    loadId: loadId > 0 ? String(loadId) : "",
+  }),
+  onRender: (renderMs) => {
+    recordTelemetryFrame(renderMs);
+  },
+  onStateChange: (st) => {
+    splatRenderModeState.engineMode = st.engineMode;
+    splatRenderModeState.radiativeTransfer = st.radiativeTransfer;
+    splatRenderModeState.scope = st.scope;
+    splatRenderModeState.active = Boolean(st.active);
+    splatRenderModeState.backend = st.backend || "none";
+    splatRenderModeState.fallbackReason = st.fallbackReason || null;
+    splatRenderModeState.splatCount = Number(st.splatCount) || 0;
+    splatRenderModeState.progressiveFraction = Number(st.progressiveFraction) || 0;
+    splatRenderModeState.pack = st.pack || null;
+    splatRenderModeState.status = st.status || "idle";
+    document.documentElement.dataset.splatEngineMode = splatRenderModeState.engineMode;
+    document.documentElement.dataset.splatRadiativeTransfer = splatRenderModeState.radiativeTransfer;
+    document.documentElement.dataset.splatBackend = splatRenderModeState.backend;
+    postToParent({
+      type: "cgs:splat-render-mode-state",
+      engineMode: splatRenderModeState.engineMode,
+      radiativeTransfer: splatRenderModeState.radiativeTransfer,
+      scope: splatRenderModeState.scope,
+      active: splatRenderModeState.active,
+      backend: splatRenderModeState.backend,
+      fallbackReason: splatRenderModeState.fallbackReason,
+      splatCount: splatRenderModeState.splatCount,
+      progressiveFraction: splatRenderModeState.progressiveFraction,
+      pack: splatRenderModeState.pack,
+      status: splatRenderModeState.status,
+    });
+  },
+});
 
 function applySplatRenderMode3D(msg) {
   if (!msg || typeof msg !== "object") return { ...splatRenderModeState };
@@ -6078,7 +6145,13 @@ function applySplatRenderMode3D(msg) {
   document.documentElement.dataset.splatRadiativeTransfer = splatRenderModeState.radiativeTransfer;
 
   // Strictly preserve Wave 85B invariants: never touch overlays, user settings, or active auto-orbit.
+  // 1D spectroscopy remains 100% on native simulation cells/particles (scope: 3d-2d-rendering-only).
   viewer?.setSplatRenderMode?.({ ...splatRenderModeState });
+  void astroSplatStageController.setRenderMode({
+    engineMode: splatRenderModeState.engineMode,
+    radiativeTransfer: splatRenderModeState.radiativeTransfer,
+    pack: typeof msg.pack === "string" && msg.pack ? msg.pack : undefined,
+  });
   try {
     window.dispatchEvent(
       new CustomEvent("cgs:splat-render-mode-changed", { detail: { ...splatRenderModeState } }),
@@ -6091,12 +6164,20 @@ function applySplatRenderMode3D(msg) {
     engineMode: splatRenderModeState.engineMode,
     radiativeTransfer: splatRenderModeState.radiativeTransfer,
     scope: splatRenderModeState.scope,
+    active: splatRenderModeState.engineMode !== "volume-raymarch",
+    backend: splatRenderModeState.backend,
+    fallbackReason: splatRenderModeState.fallbackReason,
+    splatCount: splatRenderModeState.splatCount,
+    progressiveFraction: splatRenderModeState.progressiveFraction,
+    pack: splatRenderModeState.pack,
+    status: splatRenderModeState.status,
   });
   return { ...splatRenderModeState };
 }
 
 window.__cgsSetSplatRenderMode = applySplatRenderMode3D;
 window.__cgsGetSplatRenderMode = () => ({ ...splatRenderModeState });
+window.__cgsAstroSplatController = astroSplatStageController;
 
 function attachPartTypeControls() {
   const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
@@ -9070,6 +9151,11 @@ function disposeStage() {
     svoWireframeGroup = null;
   }
   try {
+    astroSplatStageController.dispose();
+  } catch {
+    // ignore Astro-3DGS disposal error during navigation
+  }
+  try {
     disposeWebGpuHook?.();
   } catch {
     // ignore WebGPU disposal error during navigation
@@ -9130,6 +9216,7 @@ app.loadHostedCatalog().finally(() => {
     populateCompareFieldOptions(v);
     attachSuperresCameraHooks(v);
     attachWebGpuViewerHook?.(v);
+    astroSplatStageController.attachViewer(() => viewer);
     if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
       scheduleSuperresRender(0);
     }
@@ -9156,6 +9243,7 @@ app.loadHostedCatalog().finally(() => {
           scheduleCompareCapture(CMP_SETTLE_MS);
         }
         scheduleWebGpuRenderHook?.();
+        astroSplatStageController.scheduleRender();
         postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
       };
       v.hooks.onColorbarAutoRangeChanged = (info) => {
@@ -9914,6 +10002,7 @@ window.addEventListener("message", (ev) => {
     if (activeGpuMode === "webgpu") {
       webgpuCtrl.scheduleRender();
     }
+    astroSplatStageController.scheduleRender();
   };
 
   toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
@@ -9936,6 +10025,7 @@ function handleUnifiedDprChange() {
   invalidateOverlayLayoutCache();
   viewer?.resize?.();
   resizeWebGpuOverlayHook?.();
+  astroSplatStageController.handleResize();
   if (dopplerRayState.enabled) {
     syncDopplerRibbonUniforms();
     viewer?.render?.();
@@ -9962,6 +10052,7 @@ window.addEventListener("resize", () => {
   invalidateOverlayLayoutCache();
   viewer?.resize?.();
   resizeWebGpuOverlayHook?.();
+  astroSplatStageController.handleResize();
   if (currentRenderMode !== "clipmap") {
     scheduleSuperresRender(SUPERRES_SETTLE_MS);
   }

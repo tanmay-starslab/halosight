@@ -517,16 +517,21 @@ pub fn legendre_p(n: usize, x: f64) -> f64 {
 }
 
 /// Evaluate the Gauss-Hermite LOSVD $\mathcal{L}(v; V, \sigma, h_3, h_4)$
+const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7; // 1 / sqrt(2 * pi)
+const INV_SQRT_3: f64 = 0.577_350_269_189_625_7; // 1 / sqrt(3)
+const INV_SQRT_24: f64 = 0.204_124_145_231_931_5; // 1 / sqrt(24)
+
 /// (van der Marel & Franx 1993, eq. 5-6; Cappellari 2017, eq. 2).
 #[inline]
 pub fn gauss_hermite_losvd(v: f64, vel: f64, sigma: f64, h3: f64, h4: f64) -> f64 {
     let s = sigma.max(1.0);
-    let y = (v - vel) / s;
+    let inv_s = 1.0 / s;
+    let y = (v - vel) * inv_s;
     let y2 = y * y;
-    let gauss = (-0.5 * y2).exp() / (s * (2.0 * std::f64::consts::PI).sqrt());
+    let gauss = (-0.5 * y2).exp() * (INV_SQRT_2PI * inv_s);
     // Orthonormalized Hermite polynomials H3 and H4 (van der Marel & Franx 1993)
-    let h3_poly = y * (2.0 * y2 - 3.0) / 3.0_f64.sqrt();
-    let h4_poly = (4.0 * y2 * y2 - 12.0 * y2 + 3.0) / 24.0_f64.sqrt();
+    let h3_poly = y * (2.0 * y2 - 3.0) * INV_SQRT_3;
+    let h4_poly = (4.0 * y2 * y2 - 12.0 * y2 + 3.0) * INV_SQRT_24;
     gauss * (1.0 + h3 * h3_poly + h4 * h4_poly)
 }
 
@@ -541,31 +546,47 @@ pub fn build_losvd_kernel(
     h4: f64,
 ) -> (Vec<f64>, isize) {
     let s = sigma.max(5.0);
+    let inv_s = 1.0 / s;
     let half_v = vel.abs() + 5.0 * s + 2.0 * velscale_kms;
     let half_px = ((half_v / velscale_kms).ceil() as isize).clamp(8, 180);
     let len = (2 * half_px + 1) as usize;
     let mut kernel = vec![0.0_f64; len];
     const SUB: usize = 5;
-    let sub_f = SUB as f64;
-    let dv_sub = velscale_kms / sub_f;
+    const SUB_FRACS: [f64; SUB] = [-0.4, -0.2, 0.0, 0.2, 0.4];
+    let dv_sub = velscale_kms * (1.0 / SUB as f64);
+    let norm_pref = INV_SQRT_2PI * inv_s * dv_sub;
+    let h3_c = h3 * INV_SQRT_3;
+    let h4_c = h4 * INV_SQRT_24;
+    let sub_dy: [f64; SUB] = [
+        SUB_FRACS[0] * velscale_kms * inv_s,
+        SUB_FRACS[1] * velscale_kms * inv_s,
+        SUB_FRACS[2] * velscale_kms * inv_s,
+        SUB_FRACS[3] * velscale_kms * inv_s,
+        SUB_FRACS[4] * velscale_kms * inv_s,
+    ];
+    let step_y = velscale_kms * inv_s;
 
     let mut sum = 0.0;
     for (idx, slot) in kernel.iter_mut().enumerate() {
         let offset = idx as isize - half_px;
-        let v_center = offset as f64 * velscale_kms;
+        let y_center = (offset as f64) * step_y - vel * inv_s;
         let mut acc = 0.0;
-        for j in 0..SUB {
-            let frac = (j as f64 + 0.5) / sub_f - 0.5;
-            let v = v_center + frac * velscale_kms;
-            acc += gauss_hermite_losvd(v, vel, s, h3, h4) * dv_sub;
+        for &dy in &sub_dy {
+            let y = y_center + dy;
+            let y2 = y * y;
+            let h3_term = h3_c * (y * (2.0 * y2 - 3.0));
+            let h4_term = h4_c * (4.0 * y2 * y2 - 12.0 * y2 + 3.0);
+            acc += (-0.5 * y2).exp() * (1.0 + h3_term + h4_term);
         }
-        *slot = acc;
-        sum += acc;
+        let val = acc * norm_pref;
+        *slot = val;
+        sum += val;
     }
 
     if sum.abs() > 1e-12 {
+        let inv_sum = 1.0 / sum;
         for val in &mut kernel {
-            *val /= sum;
+            *val *= inv_sum;
         }
     }
     (kernel, half_px)
@@ -576,9 +597,45 @@ pub fn build_losvd_kernel(
 pub fn convolve_losvd(spectrum: &[f64], kernel: &[f64], half_px: isize) -> Vec<f64> {
     let n = spectrum.len();
     let mut out = vec![0.0_f64; n];
+    if n == 0 || kernel.is_empty() {
+        return out;
+    }
     let n_isize = n as isize;
-    for (i, dst) in out.iter_mut().enumerate() {
+    let k_len = kernel.len();
+    let k_rev: Vec<f64> = kernel.iter().copied().rev().collect();
+
+    // Interior range where every tap src = i + half_px - k_idx lies in [0, n - 1]
+    let min_i = ((k_len as isize - 1 - half_px).max(0) as usize).min(n);
+    let max_i = ((n_isize - half_px).max(0) as usize).min(n);
+    let interior_end = max_i.max(min_i);
+
+    for (i, dst) in out[..min_i].iter_mut().enumerate() {
         let i_isize = i as isize;
+        let mut acc = 0.0;
+        for (k_idx, &w) in kernel.iter().enumerate() {
+            let lag = k_idx as isize - half_px;
+            let src = (i_isize - lag).clamp(0, n_isize - 1) as usize;
+            acc += spectrum[src] * w;
+        }
+        *dst = acc;
+    }
+
+    if min_i < interior_end {
+        let shift = (k_len as isize - 1) - half_px;
+        for (idx, dst) in out[min_i..interior_end].iter_mut().enumerate() {
+            let i = min_i + idx;
+            let start = (i as isize - shift) as usize;
+            let src_slice = &spectrum[start..start + k_len];
+            let mut acc = 0.0;
+            for (&s, &w) in src_slice.iter().zip(k_rev.iter()) {
+                acc += s * w;
+            }
+            *dst = acc;
+        }
+    }
+
+    for (idx, dst) in out[interior_end..n].iter_mut().enumerate() {
+        let i_isize = (interior_end + idx) as isize;
         let mut acc = 0.0;
         for (k_idx, &w) in kernel.iter().enumerate() {
             let lag = k_idx as isize - half_px;
@@ -600,7 +657,14 @@ pub fn build_log_wavelength_grid(
     let ln_min = lambda_min_a.ln();
     let ln_max = lambda_max_a.ln();
     let n = (((ln_max - ln_min) / dln).floor() as usize).max(16) + 1;
-    (0..n).map(|i| (ln_min + i as f64 * dln).exp()).collect()
+    let step = dln.exp();
+    let mut grid = Vec::with_capacity(n);
+    let mut cur = lambda_min_a;
+    for _ in 0..n {
+        grid.push(cur);
+        cur *= step;
+    }
+    grid
 }
 
 /// Metadata for the 3 built-in synthetic SSP templates.
@@ -673,33 +737,53 @@ const ABSORPTION_LINES: [(f64, f64); 14] = [
 /// Build the 3 synthetic stellar continuum templates on the given wavelength grid (Å).
 /// Each template is normalized to mean flux 1.0 over the grid.
 pub fn build_stellar_templates(wavelength_a: &[f64]) -> Vec<Vec<f64>> {
-    let mut templates = Vec::with_capacity(SSP_TEMPLATES.len());
-    for meta in &SSP_TEMPLATES {
-        let mut spec = Vec::with_capacity(wavelength_a.len());
-        let mut mean_acc = 0.0;
-        for &lam in wavelength_a {
-            let ratio = lam / 5000.0;
-            // Smooth continuum + 4000 A break
-            let break_step = 1.0 / (1.0 + (-(lam - 4000.0) / 45.0).exp());
-            let cont = ratio.powf(meta.slope) * (1.0 - meta.d4000_drop * (1.0 - break_step));
-            // Multiplicative absorption troughs
+    let n = wavelength_a.len();
+    let n_t = SSP_TEMPLATES.len();
+    let mut templates: Vec<Vec<f64>> = (0..n_t).map(|_| Vec::with_capacity(n)).collect();
+    let mut mean_accs = [0.0_f64; 3];
+
+    let ln_5000 = 5000.0_f64.ln();
+    let inv_45 = 1.0 / 45.0;
+    let line_precomp: [(f64, f64, f64); 14] = std::array::from_fn(|j| {
+        let (lam0, sig_int) = ABSORPTION_LINES[j];
+        (lam0.ln(), 1.0 / sig_int, 6.0 * sig_int)
+    });
+
+    for &lam in wavelength_a {
+        let ln_lam = lam.ln();
+        let ln_ratio = ln_lam - ln_5000;
+        let one_minus_break = 1.0 - 1.0 / (1.0 + (-(lam - 4000.0) * inv_45).exp());
+
+        // Evaluate the 14 line Gaussians once per pixel and reuse across all 3 SSP templates
+        let mut active_lines = [(0usize, 0.0_f64); 14];
+        let mut n_active = 0usize;
+        for (j, &(ln_lam0, inv_sig, cut)) in line_precomp.iter().enumerate() {
+            let dv = C_KMS * (ln_lam - ln_lam0);
+            if dv.abs() < cut {
+                let arg = dv * inv_sig;
+                active_lines[n_active] = (j, (-0.5 * arg * arg).exp());
+                n_active += 1;
+            }
+        }
+
+        for (t_idx, meta) in SSP_TEMPLATES.iter().enumerate() {
+            let cont = (ln_ratio * meta.slope).exp() * (1.0 - meta.d4000_drop * one_minus_break);
             let mut trans = 1.0;
-            for (&(lam0, sig_int), &depth) in ABSORPTION_LINES.iter().zip(meta.depths.iter()) {
-                let dv = C_KMS * (lam / lam0).ln();
-                if dv.abs() < 6.0 * sig_int {
-                    let arg = dv / sig_int;
-                    trans *= 1.0 - depth * (-0.5 * arg * arg).exp();
-                }
+            for &(j, gauss) in &active_lines[..n_active] {
+                trans *= 1.0 - meta.depths[j] * gauss;
             }
             let val = (cont * trans).max(0.02);
-            spec.push(val);
-            mean_acc += val;
+            templates[t_idx].push(val);
+            mean_accs[t_idx] += val;
         }
-        let mean = (mean_acc / wavelength_a.len().max(1) as f64).max(1e-9);
-        for v in &mut spec {
-            *v /= mean;
+    }
+
+    let inv_n = 1.0 / (n.max(1) as f64);
+    for (t_idx, spec) in templates.iter_mut().enumerate() {
+        let inv_mean = 1.0 / (mean_accs[t_idx] * inv_n).max(1e-9);
+        for v in spec.iter_mut() {
+            *v *= inv_mean;
         }
-        templates.push(spec);
     }
     templates
 }
@@ -714,30 +798,56 @@ pub fn build_gas_templates(
     velscale_kms: f64,
 ) -> Vec<Vec<f64>> {
     let s = gas_sigma_kms.max(10.0);
+    let inv_s = 1.0 / s;
     let mut templates = Vec::with_capacity(EMISSION_GROUPS.len());
     const SUB: usize = 5;
-    let sub_f = SUB as f64;
-    let dln = velscale_kms / C_KMS;
+    const INV_SUB: f64 = 1.0 / SUB as f64;
+    const SUB_FRACS: [f64; SUB] = [-0.4, -0.2, 0.0, 0.2, 0.4];
+    let sub_dv: [f64; SUB] = [
+        SUB_FRACS[0] * velscale_kms,
+        SUB_FRACS[1] * velscale_kms,
+        SUB_FRACS[2] * velscale_kms,
+        SUB_FRACS[3] * velscale_kms,
+        SUB_FRACS[4] * velscale_kms,
+    ];
+    let dv_cut = 6.0 * s + 2.0 * velscale_kms;
+    let is_sorted = wavelength_a.windows(2).all(|w| w[0] <= w[1]);
+    let inv_c = 1.0 / C_KMS;
 
     for group in EMISSION_GROUPS {
         let mut col = vec![0.0_f64; wavelength_a.len()];
-        for (i, &lam) in wavelength_a.iter().enumerate() {
-            let ln_lam = lam.ln();
-            let mut val = 0.0;
-            for &(lam0, rel_amp) in group.components {
-                let dv_center = C_KMS * (ln_lam - lam0.ln()) - gas_v_kms;
-                if dv_center.abs() < 6.0 * s + 2.0 * velscale_kms {
-                    let mut acc = 0.0;
-                    for j in 0..SUB {
-                        let frac = (j as f64 + 0.5) / sub_f - 0.5;
-                        let dv = C_KMS * ((ln_lam + frac * dln) - lam0.ln()) - gas_v_kms;
-                        let y = dv / s;
-                        acc += (-0.5 * y * y).exp();
+        for &(lam0, rel_amp) in group.components {
+            let ln_lam0 = lam0.ln();
+            let scale = rel_amp * INV_SUB;
+            if is_sorted {
+                let lam_lo = (ln_lam0 + (gas_v_kms - dv_cut) * inv_c).exp();
+                let lam_hi = (ln_lam0 + (gas_v_kms + dv_cut) * inv_c).exp();
+                let i_lo = wavelength_a.partition_point(|&lam| lam < lam_lo);
+                let i_hi = wavelength_a.partition_point(|&lam| lam <= lam_hi);
+                for i in i_lo..i_hi {
+                    let dv_center = C_KMS * (wavelength_a[i].ln() - ln_lam0) - gas_v_kms;
+                    if dv_center.abs() < dv_cut {
+                        let mut acc = 0.0;
+                        for &sdv in &sub_dv {
+                            let y = (dv_center + sdv) * inv_s;
+                            acc += (-0.5 * y * y).exp();
+                        }
+                        col[i] += scale * acc;
                     }
-                    val += rel_amp * (acc / sub_f);
+                }
+            } else {
+                for (i, &lam) in wavelength_a.iter().enumerate() {
+                    let dv_center = C_KMS * (lam.ln() - ln_lam0) - gas_v_kms;
+                    if dv_center.abs() < dv_cut {
+                        let mut acc = 0.0;
+                        for &sdv in &sub_dv {
+                            let y = (dv_center + sdv) * inv_s;
+                            acc += (-0.5 * y * y).exp();
+                        }
+                        col[i] += scale * acc;
+                    }
                 }
             }
-            col[i] = val;
         }
         templates.push(col);
     }
@@ -1241,30 +1351,27 @@ fn evaluate_varpro_light(
         &mut scratch.weights,
     );
 
+    // Reuse mult_poly as model accumulator (no longer needed after scaled_stars is built)
+    scratch.mult_poly.fill(0.0);
+    for (c_idx, col) in cols.iter().enumerate() {
+        let w = scratch.weights[c_idx];
+        if w != 0.0 {
+            for (dst, &c_val) in scratch.mult_poly.iter_mut().zip(col.iter()) {
+                *dst += w * c_val;
+            }
+        }
+    }
+
     let mut chi2 = 0.0;
     if let Some(res_out) = out_residuals {
         for i in 0..n {
-            let mut m = 0.0;
-            for (c_idx, col) in cols.iter().enumerate() {
-                let w = scratch.weights[c_idx];
-                if w != 0.0 {
-                    m += w * col[i];
-                }
-            }
-            let r = (ctx.data_flux[i] - m) * ctx.inv_err[i];
+            let r = (ctx.data_flux[i] - scratch.mult_poly[i]) * ctx.inv_err[i];
             res_out[i] = r;
             chi2 += r * r;
         }
     } else {
         for i in 0..n {
-            let mut m = 0.0;
-            for (c_idx, col) in cols.iter().enumerate() {
-                let w = scratch.weights[c_idx];
-                if w != 0.0 {
-                    m += w * col[i];
-                }
-            }
-            let r = (ctx.data_flux[i] - m) * ctx.inv_err[i];
+            let r = (ctx.data_flux[i] - scratch.mult_poly[i]) * ctx.inv_err[i];
             chi2 += r * r;
         }
     }
@@ -2821,6 +2928,82 @@ mod tests {
                 res_buf[i],
                 full.weighted_residuals[i]
             );
+        }
+    }
+
+    #[test]
+    fn test_wave99d_ppxf_toolkit_golden_parity() {
+        // 1. Log wavelength grid geometric stepping parity <= 1e-12
+        let wave = build_log_wavelength_grid(3600.0, 6800.0, DEFAULT_VELSCALE_KMS);
+        let dln = DEFAULT_VELSCALE_KMS / C_KMS;
+        let ln_min = 3600.0_f64.ln();
+        for (i, &w) in wave.iter().enumerate() {
+            let w_ref = (ln_min + i as f64 * dln).exp();
+            assert!(
+                (w - w_ref).abs() <= 1e-12 * w_ref,
+                "log wave mismatch at {i}: {w} vs {w_ref}"
+            );
+        }
+
+        // 2. LOSVD kernel & interior/boundary convolution parity <= 1e-12
+        let (kern, half_px) = build_losvd_kernel(DEFAULT_VELSCALE_KMS, 45.0, 140.0, 0.04, -0.02);
+        let sub_f = 5.0_f64;
+        let dv_sub = DEFAULT_VELSCALE_KMS / sub_f;
+        let mut ref_k = vec![0.0_f64; kern.len()];
+        let mut ref_sum = 0.0;
+        for (idx, slot) in ref_k.iter_mut().enumerate() {
+            let v_c = (idx as isize - half_px) as f64 * DEFAULT_VELSCALE_KMS;
+            let mut acc = 0.0;
+            for j in 0..5 {
+                let frac = (j as f64 + 0.5) / sub_f - 0.5;
+                acc += gauss_hermite_losvd(v_c + frac * DEFAULT_VELSCALE_KMS, 45.0, 140.0, 0.04, -0.02) * dv_sub;
+            }
+            *slot = acc;
+            ref_sum += acc;
+        }
+        for (idx, (&k, &kr)) in kern.iter().zip(ref_k.iter()).enumerate() {
+            let kr_norm = kr / ref_sum;
+            assert!((k - kr_norm).abs() <= 1e-12 * kr_norm.abs().max(1.0), "kernel mismatch at {idx}");
+        }
+
+        let stars = build_stellar_templates(&wave);
+        let conv = convolve_losvd(&stars[0], &kern, half_px);
+        let n_i = stars[0].len() as isize;
+        for (i, &c) in conv.iter().enumerate() {
+            let mut ref_c = 0.0;
+            for (k_idx, &w) in kern.iter().enumerate() {
+                let src = (i as isize - (k_idx as isize - half_px)).clamp(0, n_i - 1) as usize;
+                ref_c += stars[0][src] * w;
+            }
+            assert!((c - ref_c).abs() <= 1e-12 * ref_c.abs().max(1.0), "conv mismatch at {i}");
+        }
+
+        // 3. Gas template partition_point window matches direct scan <= 1e-12
+        let gas = build_gas_templates(&wave, -35.0, 95.0, DEFAULT_VELSCALE_KMS);
+        let dln_gas = DEFAULT_VELSCALE_KMS / C_KMS;
+        for (g_idx, group) in EMISSION_GROUPS.iter().enumerate() {
+            for (i, &lam) in wave.iter().enumerate() {
+                let ln_lam = lam.ln();
+                let mut ref_val = 0.0;
+                for &(lam0, rel_amp) in group.components {
+                    let dv_c = C_KMS * (ln_lam - lam0.ln()) - (-35.0);
+                    if dv_c.abs() < 6.0 * 95.0 + 2.0 * DEFAULT_VELSCALE_KMS {
+                        let mut acc = 0.0;
+                        for j in 0..5 {
+                            let frac = (j as f64 + 0.5) / 5.0 - 0.5;
+                            let dv = C_KMS * ((ln_lam + frac * dln_gas) - lam0.ln()) - (-35.0);
+                            let y = dv / 95.0;
+                            acc += (-0.5 * y * y).exp();
+                        }
+                        ref_val += rel_amp * (acc / 5.0);
+                    }
+                }
+                assert!(
+                    (gas[g_idx][i] - ref_val).abs() <= 1e-12 * ref_val.abs().max(1.0),
+                    "gas mismatch group {g_idx} px {i}: {} vs {ref_val}",
+                    gas[g_idx][i]
+                );
+            }
         }
     }
 }
