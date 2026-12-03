@@ -1998,3 +1998,41 @@ class CgsClient:
     ) -> dict[str, Any]:
         """Alias for :meth:`thor_run`."""
         return self.thor_run(payload, **kwargs)
+
+    # ── Phase A/B/C: Backends, HPC Cluster, Orchestrator & Upstream Status ────
+
+    def backends_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Query local Python/native backend availability and execution modes (`GET /api/backends/status`)."""
+        query = {"refresh": "true"} if refresh else None
+        return self._request_json("GET", "/api/backends/status", query=query)
+
+    def cluster_status(self) -> dict[str, Any]:
+        """Query local host & Slurm HPC cluster status (`GET /api/cluster/status`)."""
+        return self._request_json("GET", "/api/cluster/status")
+
+    def orchestrator_templates(self) -> dict[str, Any]:
+        """List curated multi-step Agent Orchestrator DAG templates (`GET /api/orchestrator/templates`)."""
+        return self._request_json("GET", "/api/orchestrator/templates")
+
+    def yt_workbench_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Query Phase B1 native yt Workbench environment status (`GET /api/yt-workbench/status`)."""
+        query = {"refresh": 1} if refresh else None
+        return self._request_json("GET", "/api/yt-workbench/status", query=query)
+
+    def upstream_spec_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Query Phase B2 upstream absorption spectroscopy pipeline status (`GET /api/upstream-spec/status`)."""
+        query = {"refresh": "true"} if refresh else None
+        return self._request_json("GET", "/api/upstream-spec/status", query=query)
+
+    def upstream_rt_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Query Phase B3 upstream radiative-transfer pipeline status (`GET /api/upstream-rt/status`)."""
+        query = {"refresh": "true"} if refresh else None
+        return self._request_json("GET", "/api/upstream-rt/status", query=query)
+
+    def upstream_dynamics_status(self) -> dict[str, Any]:
+        """Query Phase B4 upstream galactic dynamics pipeline status (`GET /api/upstream-dynamics/status`)."""
+        return self._request_json("GET", "/api/upstream-dynamics/status")
+
+    def upstream_sed_status(self) -> dict[str, Any]:
+        """Query Phase B5 upstream panchromatic SED pipeline status (`GET /api/upstream-sed/status`)."""
+        return self._request_json("GET", "/api/upstream-sed/status")

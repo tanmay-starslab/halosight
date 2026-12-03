@@ -117,4 +117,74 @@ describe('Phase B4 Upstream Galactic Dynamics & Dark Matter Halo Workbench', () 
     assert.equal(modalSrc.includes('\u00b7'), false, 'Must not contain middle dots');
     assert.equal(modalSrc.includes('\u2022'), false, 'Must not contain bullets');
   });
+
+  it('escapes commas, quotes, newlines, and formula prefixes in CSV export and exposes full backend controls (B4-UX-01, B4-UX-02)', () => {
+    const csv = formatDynamicsResultsCsv({
+      engine_requested: 'agama',
+      engine_used: 'agama_preview',
+      engine_mode: 'builtin_preview',
+      upstream_version: null,
+      fallback_reason: null,
+      workflow: 'actions',
+      potential_components: [],
+      potential_profile: [],
+      orbits: [],
+      actions: [
+        {
+          label: 'Star, "A"\nline2',
+          j_r_kpc_kms: 1.0,
+          l_z_kpc_kms: -1000.0,
+          j_z_kpc_kms: 0.5,
+          energy_kms2: -100000.0,
+          omega_r_kms_kpc: 30.0,
+          omega_phi_kms_kpc: 25.0,
+          omega_z_kms_kpc: 50.0,
+          r_peri_kpc: 7.5,
+          r_apo_kpc: 9.0,
+          eccentricity: 0.09,
+        },
+        {
+          label: '=SUM(A1:A2)',
+          j_r_kpc_kms: 2.0,
+          l_z_kpc_kms: -1100.0,
+          j_z_kpc_kms: 0.6,
+          energy_kms2: -99000.0,
+          omega_r_kms_kpc: 31.0,
+          omega_phi_kms_kpc: 26.0,
+          omega_z_kms_kpc: 51.0,
+          r_peri_kpc: 7.6,
+          r_apo_kpc: 9.1,
+          eccentricity: 0.09,
+        },
+      ],
+      stream: [],
+      hmf: [],
+      summary: {
+        v_circ_solar_kms: 220.0,
+        n_orbits: 2,
+        n_stream_particles: 0,
+        n_hmf_bins: 0,
+        max_energy_drift_rel: 1e-6,
+        median_lz_kpc_kms: -1050.0,
+        median_jr_kpc_kms: 1.5,
+        stream_span_kpc: 0,
+      },
+      reproducible_script: '',
+      bibtex: '',
+    });
+    assert.ok(csv.includes('"Star, ""A""\nline2",1.000'));
+    assert.ok(csv.includes('"\'=SUM(A1:A2)",2.000'));
+
+    const modalSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/UpstreamDynamicsWorkbenchModal.ts'),
+      'utf-8',
+    );
+    assert.ok(modalSrc.includes('AbortController'));
+    assert.ok(modalSrc.includes('data-udw-comp-b'));
+    assert.ok(modalSrc.includes('data-udw-comp-conc'));
+    assert.ok(modalSrc.includes('udw-cosmo-mdef'));
+    assert.ok(modalSrc.includes('watson13'));
+    assert.ok(modalSrc.includes('udw-stream-particles'));
+    assert.ok(modalSrc.includes('udw-prog-mass'));
+  });
 });

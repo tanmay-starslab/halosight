@@ -137,7 +137,13 @@ export const WORKER_STATUS_LABELS: Record<WorkerSlotStatus, string> = {
 export const WORKER_LAUNCHER_PLACEHOLDERS: Record<WorkerKind, string> = {
   python_science: 'Allowlisted module (e.g. yt, astropy, platform) or confined .py script',
   slurm_job: 'squeue, sinfo, sacct, sbatch, scancel, or scontrol',
-  cli_agent: 'cgs, cgs-cli, claude, codex, gemini, orca, git, or pytest',
+  cli_agent: 'cgs, cgs-cli, claude, codex, gemini, orca, or git',
+};
+
+export const DEFAULT_LAUNCHER_BY_KIND: Record<WorkerKind, string> = {
+  python_science: 'platform',
+  slurm_job: 'squeue',
+  cli_agent: 'cgs',
 };
 
 /** Format a worker heartbeat age in milliseconds into a compact human-readable label. */
@@ -162,13 +168,60 @@ export function formatHeartbeatAge(ageMs: number): string {
   return remMins > 0 ? `${hours}h ${remMins}m ago` : `${hours}h ago`;
 }
 
-/** Parse whitespace-delimited argv tokens (no shell expansion). */
+/** Parse argv tokens with quote & backslash-escape support (no shell expansion). */
 export function parseArgvTokens(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return [];
+  const tokens: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  let escapeNext = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escapeNext) {
+      current += ch;
+      inToken = true;
+      escapeNext = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escapeNext = true;
+      inToken = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
   }
-  return trimmed.split(/\s+/).filter((tok) => tok.length > 0);
+
+  if (escapeNext) {
+    current += '\\';
+    inToken = true;
+  }
+  if (inToken) {
+    tokens.push(current);
+  }
+  return tokens;
 }
 
 /** Build a validated JSON payload for `POST /api/workers/spawn`. */
@@ -498,7 +551,11 @@ export class WorkerSupervisorPanel {
       }
       this.loading = false;
       if (this.mounted && !this.destroyed) {
-        this.render();
+        if (silent && this.isUserEditingInsidePanel()) {
+          this.patchLiveRegionsWithoutLosingFocus();
+        } else {
+          this.render();
+        }
       }
     }
   }
@@ -640,10 +697,57 @@ export class WorkerSupervisorPanel {
     }
   }
 
+  private isUserEditingInsidePanel(): boolean {
+    if (!this.container) {
+      return false;
+    }
+    const active = document.activeElement;
+    if (!active || !this.container.contains(active)) {
+      return false;
+    }
+    const tag = active.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  }
+
+  /**
+   * Incrementally patch health metrics, roster cards, and live log tail during background
+   * polling without detaching focused form inputs or resetting log scroll position.
+   */
+  private patchLiveRegionsWithoutLosingFocus(): void {
+    if (!this.container || !this.mounted || this.destroyed) {
+      return;
+    }
+    const existingHealth = this.container.querySelector('.worker-sup-health-strip');
+    if (existingHealth) {
+      existingHealth.replaceWith(this.buildHealthStrip());
+    }
+    const existingRoster = this.container.querySelector('.worker-sup-roster');
+    if (existingRoster) {
+      existingRoster.replaceWith(this.buildRosterColumn());
+    }
+    const existingLog = this.container.querySelector<HTMLElement>('[data-worker-log-tail]');
+    if (existingLog && this.selectedDetail) {
+      const prevScrollTop = existingLog.scrollTop;
+      const tailText =
+        this.selectedDetail.stdout_tail.length > 0
+          ? this.selectedDetail.stdout_tail.join('\n')
+          : 'No stdout or stderr lines recorded yet.';
+      if (existingLog.textContent !== tailText) {
+        existingLog.textContent = tailText;
+      }
+      existingLog.scrollTop = prevScrollTop;
+    }
+  }
+
   private render(): void {
     if (!this.container || !this.mounted || this.destroyed) {
       return;
     }
+    const prevLogEl = this.container.querySelector<HTMLElement>('[data-worker-log-tail]');
+    const prevLogScrollTop = prevLogEl ? prevLogEl.scrollTop : null;
+    const prevFeedEl = this.container.querySelector<HTMLElement>('[data-worker-message-feed]');
+    const prevFeedScrollTop = prevFeedEl ? prevFeedEl.scrollTop : null;
+
     const root = document.createElement('div');
     root.className = 'worker-sup-panel';
     root.setAttribute('data-worker-supervisor-panel', '');
@@ -676,6 +780,19 @@ export class WorkerSupervisorPanel {
 
     this.container.innerHTML = '';
     this.container.append(root);
+
+    if (prevLogScrollTop !== null) {
+      const nextLogEl = this.container.querySelector<HTMLElement>('[data-worker-log-tail]');
+      if (nextLogEl) {
+        nextLogEl.scrollTop = prevLogScrollTop;
+      }
+    }
+    if (prevFeedScrollTop !== null) {
+      const nextFeedEl = this.container.querySelector<HTMLElement>('[data-worker-message-feed]');
+      if (nextFeedEl) {
+        nextFeedEl.scrollTop = prevFeedScrollTop;
+      }
+    }
   }
 
   private buildToolbar(): HTMLElement {
@@ -884,9 +1001,16 @@ export class WorkerSupervisorPanel {
       kindSelect.append(opt);
     });
     kindSelect.addEventListener('change', () => {
-      this.formState.kind = kindSelect.value as WorkerKind;
-      if (this.formState.kind === 'slurm_job' && !this.formState.launcher) {
-        this.formState.launcher = 'squeue';
+      const prevKind = this.formState.kind;
+      const nextKind = kindSelect.value as WorkerKind;
+      this.formState.kind = nextKind;
+      const currentLauncher = this.formState.launcher.trim();
+      const isDefaultLauncher =
+        !currentLauncher ||
+        currentLauncher === DEFAULT_LAUNCHER_BY_KIND[prevKind] ||
+        (Object.values(DEFAULT_LAUNCHER_BY_KIND) as string[]).includes(currentLauncher);
+      if (isDefaultLauncher) {
+        this.formState.launcher = DEFAULT_LAUNCHER_BY_KIND[nextKind];
       }
       this.render();
     });

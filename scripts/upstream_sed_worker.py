@@ -372,7 +372,9 @@ def _load_fits_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
             )
 
         data_kind = "photometry" if band_col is not None else "spectrum_1d"
-        wave_is_angstrom = wave_col is not None and "angstrom" in wave_col.lower()
+        wave_is_angstrom = wave_col is not None and (
+            "angstrom" in wave_col.lower() or wave_col.lower().endswith("_aa")
+        )
 
         rows = table_hdu.data
         for idx in range(len(rows)):
@@ -386,7 +388,7 @@ def _load_fits_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
             if wave_um is not None:
                 if wave_unit is not None:
                     wave_um = float((wave_um * wave_unit).to_value(u.um))
-                elif wave_is_angstrom or wave_um > 200.0:
+                elif wave_is_angstrom:
                     wave_um = wave_um / 1e4
             if wave_um is None and band_col is not None:
                 wave_um = _resolve_filter_wavelength_um(label)
@@ -465,7 +467,9 @@ def _load_delimited_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
         raise ValueError("Input table missing required flux column (flux_ujy or flux)")
 
     data_kind = "photometry" if band_col is not None else "spectrum_1d"
-    wave_is_angstrom = wave_col is not None and "angstrom" in wave_col
+    wave_is_angstrom = wave_col is not None and (
+        "angstrom" in wave_col or wave_col.endswith("_aa")
+    )
 
     points: List[Dict[str, Any]] = []
     for idx, row in enumerate(raw_rows):
@@ -478,7 +482,7 @@ def _load_delimited_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
 
         label = str(row.get(band_col, "")).strip() if band_col else f"ch_{idx + 1}"
         wave_um = _parse_float(row.get(wave_col)) if wave_col else None
-        if wave_um is not None and (wave_is_angstrom or wave_um > 200.0):
+        if wave_um is not None and wave_is_angstrom:
             wave_um = wave_um / 1e4
         if wave_um is None and band_col:
             wave_um = _resolve_filter_wavelength_um(label)
@@ -535,6 +539,18 @@ def handle_load_photometry(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _age_of_universe_gyr(z: float) -> float:
+    """Exact flat LambdaCDM age of the Universe in Gyr (Planck18: H0=67.4, Om=0.315, Ol=0.685)."""
+    z_clamped = max(0.0, float(z))
+    h0 = 67.4
+    om = 0.315
+    ol = 1.0 - om
+    # 1 / H0 in Gyr: 977.7922216731284 / H0
+    t_h_gyr = 977.7922216731284 / h0
+    x = math.sqrt(ol / (om * ((1.0 + z_clamped) ** 3)))
+    return (2.0 * t_h_gyr / (3.0 * math.sqrt(ol))) * math.asinh(x)
+
+
 def _luminosity_distance_mpc(z: float) -> float:
     """Flat LambdaCDM luminosity distance in Mpc (Planck18: H0=67.4, Om=0.315)."""
     if z <= 1e-6:
@@ -582,6 +598,7 @@ def _eval_sed_flux_ujy(
     log_age_gyr: float,
     log_z_zsun: float,
     include_lines: bool = True,
+    spectral_r: float = 100.0,
 ) -> Tuple[float, float]:
     """Physically motivated broadband + nebular SED forward model in microJanskys.
 
@@ -627,19 +644,22 @@ def _eval_sed_flux_ujy(
 
     continuum = norm * (f_young + f_old) * break_factor * dust_atten * igm_trans
 
-    # Nebular emission lines (Ly-alpha, [O II], H-beta, [O III], H-alpha)
+    # Nebular emission lines (Ly-alpha, [O II], H-beta, [O III], H-alpha).
+    # IGM attenuation is already applied once via `continuum` above, so Ly-alpha is not
+    # multiplied by `igm_trans` a second time. Line width scales with spectral resolution R.
     line_boost = 0.0
     if include_lines and young_weight > 0.05:
         line_specs = (
-            (0.12157, 0.45 * igm_trans),
+            (0.12157, 0.45),
             (0.37270, 0.28),
             (0.48613, 0.35),
             (0.49589, 0.55),
             (0.50068, 1.55),
             (0.65628, 1.15),
         )
-        sigma_rest = 0.008  # broad enough for prism/photometry bandwidth response
+        r_eff = max(float(spectral_r), 10.0)
         for lam0, amp in line_specs:
+            sigma_rest = lam0 / (2.354820045 * r_eff)
             dw = (wave_rest - lam0) / sigma_rest
             if abs(dw) < 4.5:
                 line_boost += amp * young_weight * math.exp(-0.5 * dw * dw)
@@ -720,9 +740,18 @@ def _run_affine_mcmc_numpy(
     spans = np.maximum(highs - lows, 1e-6)
     center = np.clip(np.array(init_theta, dtype=float), lows + 1e-4 * spans, highs - 1e-4 * spans)
 
-    # Initialize walkers in a compact ball around initial optimum
+    # Initialize walkers in a compact ball around initial optimum, keeping every walker inside
+    # the physically allowed prior support (finite log_prob).
     p0 = center[None, :] + rng.normal(0.0, 0.03, size=(n_walkers, ndim)) * spans[None, :]
     p0 = np.clip(p0, lows + 1e-5 * spans, highs - 1e-5 * spans)
+    for i in range(n_walkers):
+        if not math.isfinite(log_prob_fn(p0[i])):
+            # Clamp log_age_gyr (index 3) below age of Universe at walker's redshift (index 0)
+            if ndim >= 4:
+                max_age_log = math.log10(max(_age_of_universe_gyr(float(p0[i, 0])), 1e-3)) - 1e-3
+                p0[i, 3] = min(float(p0[i, 3]), max(lows[3] + 1e-5 * spans[3], max_age_log))
+            if not math.isfinite(log_prob_fn(p0[i])):
+                p0[i] = center.copy()
 
     if use_emcee:
         import emcee  # type: ignore[import-not-found]
@@ -761,6 +790,8 @@ def _run_affine_mcmc_numpy(
                 if np.any(prop < lows) or np.any(prop > highs):
                     continue
                 prop_lp = log_prob_fn(prop)
+                if not math.isfinite(prop_lp):
+                    continue
                 log_acc = (ndim - 1) * math.log(z_val) + (prop_lp - lp[w_i])
                 if log_acc >= 0.0 or math.log(max(rng.random(), 1e-300)) < log_acc:
                     pos[w_i] = prop
@@ -1092,12 +1123,39 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     def log_prob(theta: Sequence[float]) -> float:
         for val, (lo, hi) in zip(theta, bounds):
-            if val < lo or val > hi:
-                return -1e30
+            if not math.isfinite(val) or val < lo or val > hi:
+                return -math.inf
+        # Physical cosmology constraint: stellar age cannot exceed age of the Universe at z
+        if (10.0 ** float(theta[3])) > _age_of_universe_gyr(float(theta[0])):
+            return -math.inf
         return log_likelihood(theta)
 
+    age_lo, age_hi = priors["log_age_gyr"]
+    z_lo, z_hi = priors["z"]
+    max_t_u_gyr = _age_of_universe_gyr(z_lo)
+    min_age_gyr = 10.0 ** age_lo
+    if min_age_gyr >= max_t_u_gyr:
+        raise ValueError(
+            f"No physical support in joint (z, log_age_gyr) prior: minimum stellar age "
+            f"({min_age_gyr:.4g} Gyr) exceeds age of the Universe at z_min={z_lo:.3g} "
+            f"({max_t_u_gyr:.4g} Gyr)."
+        )
+
+    # Restrict effective upper redshift to the region where t_universe(z) >= 10**age_lo
+    if _age_of_universe_gyr(z_hi) >= min_age_gyr:
+        z_eff_hi = z_hi
+    else:
+        lo_b, hi_b = z_lo, z_hi
+        for _ in range(48):
+            mid_b = 0.5 * (lo_b + hi_b)
+            if _age_of_universe_gyr(mid_b) >= min_age_gyr:
+                lo_b = mid_b
+            else:
+                hi_b = mid_b
+        z_eff_hi = lo_b
+
     # Coarse grid search for redshift, stellar mass, and dust to avoid low-z/high-z Balmer-Lyman degeneracy
-    z_grid = np.linspace(priors["z"][0], priors["z"][1], 36)
+    z_grid = np.linspace(z_lo, z_eff_hi, 36)
     m_grid = np.linspace(priors["log_mstar"][0], priors["log_mstar"][1], 12)
     av_lo, av_hi = priors["av_mag"]
     av_grid = [
@@ -1105,22 +1163,30 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         av_lo + 0.45 * (av_hi - av_lo),
         av_lo + 0.80 * (av_hi - av_lo),
     ]
-    age_mid = 0.5 * (priors["log_age_gyr"][0] + priors["log_age_gyr"][1])
     met_mid = 0.5 * (priors["log_z_zsun"][0] + priors["log_z_zsun"][1])
 
-    best_lp = -1e30
+    def _safe_age_for_z(zv: float) -> float:
+        t_u_log = math.log10(max(_age_of_universe_gyr(zv), 1e-6))
+        hi_eff = min(age_hi, t_u_log - 1e-4)
+        if hi_eff < age_lo:
+            return age_lo
+        return 0.5 * (age_lo + hi_eff)
+
+    z_mid = 0.5 * (z_lo + z_eff_hi)
+    best_lp = -math.inf
     best_init = [
-        0.5 * (priors["z"][0] + priors["z"][1]),
+        z_mid,
         0.5 * (priors["log_mstar"][0] + priors["log_mstar"][1]),
         av_grid[0],
-        age_mid,
+        _safe_age_for_z(z_mid),
         met_mid,
     ]
     for zv in z_grid:
+        age_for_z = _safe_age_for_z(float(zv))
         for mv in m_grid:
             for avv in av_grid:
-                cand = [float(zv), float(mv), float(avv), age_mid, met_mid]
-                lp_val = log_likelihood(cand)
+                cand = [float(zv), float(mv), float(avv), age_for_z, met_mid]
+                lp_val = log_prob(cand)
                 if lp_val > best_lp:
                     best_lp = lp_val
                     best_init = cand
@@ -1129,8 +1195,12 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     try:
         from scipy.optimize import minimize  # type: ignore[import-not-found]
 
+        def _neg_log_prob_finite(x: Sequence[float]) -> float:
+            val = log_prob(x)
+            return 1e30 if not math.isfinite(val) else -val
+
         res = minimize(
-            lambda x: -log_prob(x),
+            _neg_log_prob_finite,
             x0=np.array(best_init, dtype=float),
             method="Nelder-Mead",
             options={"maxiter": 180, "xatol": 1e-3, "fatol": 1e-2},
@@ -1140,7 +1210,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 float(np.clip(res.x[i], bounds[i][0] + 1e-5, bounds[i][1] - 1e-5))
                 for i in range(len(bounds))
             ]
-            if log_likelihood(cand) > best_lp:
+            max_age_log = math.log10(max(_age_of_universe_gyr(cand[0]), 1e-6)) - 1e-4
+            cand[3] = min(cand[3], max_age_log)
+            if cand[3] >= bounds[3][0] and log_prob(cand) > best_lp:
                 best_init = cand
     except Exception:
         pass
@@ -1153,17 +1225,29 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         import dynesty  # type: ignore[import-not-found]
 
         def prior_transform(u: Sequence[float]) -> List[float]:
-            return [lo + float(ui) * (hi - lo) for ui, (lo, hi) in zip(u, bounds)]
+            z_val = z_lo + float(u[0]) * (z_eff_hi - z_lo)
+            m_val = bounds[1][0] + float(u[1]) * (bounds[1][1] - bounds[1][0])
+            av_val = bounds[2][0] + float(u[2]) * (bounds[2][1] - bounds[2][0])
+            # Enforce physical stellar age <= t_universe(z) without violating declared age_lo
+            t_u_log = math.log10(max(_age_of_universe_gyr(z_val), 1e-6))
+            age_hi_eff = max(bounds[3][0], min(bounds[3][1], t_u_log))
+            age_val = bounds[3][0] + float(u[3]) * (age_hi_eff - bounds[3][0])
+            met_val = bounds[4][0] + float(u[4]) * (bounds[4][1] - bounds[4][0])
+            return [z_val, m_val, av_val, age_val, met_val]
 
         rng_dyn = np.random.default_rng(seed)
         dsampler = dynesty.NestedSampler(
             log_likelihood,
             prior_transform,
             ndim=len(bounds),
-            nlive=min(100, max(40, n_walkers * 2)),
+            nlive=min(120, max(50, n_walkers * 2)),
             rstate=rng_dyn,
         )
-        dsampler.run_nested(maxiter=min(600, n_steps * 4), print_progress=False)
+        dsampler.run_nested(
+            dlogz=0.5,
+            maxiter=max(2500, n_steps * 20),
+            print_progress=False,
+        )
         dres = dsampler.results
         raw_samples = np.asarray(dres.samples, dtype=float)
         raw_logl = np.asarray(dres.logl, dtype=float)
@@ -1346,7 +1430,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 result = handle_load_photometry(payload)
             else:
                 result = handle_run(payload)
-        sys.stdout.write(json.dumps(result))
+        sys.stdout.write(json.dumps(result, allow_nan=False))
         sys.stdout.flush()
         return 0
     except Exception as exc:

@@ -124,4 +124,35 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
     assert.ok(src.includes('data-tooltip='), 'must provide unified data-tooltip attributes');
     assert.ok(src.includes('consumeEscapeEvent'), 'must wire Escape handling via consumeEscapeEvent');
   });
+
+  it('escapes LaTeX underscores, RFC-4180 quotes CSV labels, preserves file path, and guards runFit (B5-UX-01, B5-UX-02)', () => {
+    const tex = serializeUpstreamSedLatex(SAMPLE_RESPONSE);
+    assert.ok(tex.includes('builtin\\_preview'), 'must escape underscore in engine_mode');
+    assert.ok(tex.includes('builtin\\_affine\\_mcmc'), 'must escape underscores in sampler_used');
+    assert.equal(tex.includes('builtin_preview'), false);
+    assert.equal(tex.includes('builtin_affine_mcmc'), false);
+
+    const trickyRes: UpstreamSedRunResponse = {
+      ...SAMPLE_RESPONSE,
+      obs_residuals: [
+        {
+          label: 'Band, "F150W"',
+          wave_um: 1.501,
+          obs_ujy: 0.172,
+          err_ujy: 0.017,
+          model_ujy: 0.17,
+          residual_sigma: 0.12,
+        },
+      ],
+    };
+    const csv = serializeUpstreamSedCsv(trickyRes);
+    assert.ok(csv.includes('residual,"Band, ""F150W""",1.50100'));
+
+    const src = readFileSync(resolve(process.cwd(), 'src/components/UpstreamSedWorkbenchModal.ts'), 'utf8');
+    assert.ok(src.includes('filePathInput'));
+    assert.ok(src.includes('fitAbort'));
+    assert.ok(src.includes("this.runningFit ? 'disabled' : ''"));
+    assert.ok(src.includes('nXTicks'));
+    assert.ok(src.includes('nYTicks'));
+  });
 });
