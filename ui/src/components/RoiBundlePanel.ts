@@ -1,3 +1,4 @@
+import '../styles/roi-bundle-panel.css';
 import { hashSeed } from '../utils/sharedHelpers';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { API_BASE, type HostedSightlineEntry } from '../api/client';

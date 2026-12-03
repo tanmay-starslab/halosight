@@ -653,8 +653,10 @@ impl PreparedPotential {
             let t_minus = (u_minus * u_minus + s_perp2).sqrt();
             let t_plus = (u_plus * u_plus + s_perp2).sqrt();
 
-            let dphi_dxp = self.bar_pre * (1.0 / t_minus - 1.0 / t_plus);
-            let perp_term = self.bar_pre * (u_plus / t_plus - u_minus / t_minus) / s_perp2;
+            let inv_t_minus = 1.0 / t_minus;
+            let inv_t_plus = 1.0 / t_plus;
+            let dphi_dxp = self.bar_pre * (inv_t_minus - inv_t_plus);
+            let perp_term = self.bar_pre * (u_plus * inv_t_plus - u_minus * inv_t_minus) / s_perp2;
             let dphi_dyp = perp_term * yp;
             let dphi_dz = perp_term * z * (b_zc / zc);
 
@@ -682,6 +684,7 @@ pub fn acceleration(cfg: &PotentialConfig, x: f64, y: f64, z: f64, t_gyr: f64) -
 
 /// Evaluate axisymmetric potential (with bar disabled and halo sphericalized to `q_y = 1`)
 /// for Staeckel-fudge action-angle estimation.
+#[allow(dead_code)]
 fn axisymmetric_potential_rz(cfg: &PotentialConfig, r_cyl: f64, z: f64) -> f64 {
     PreparedPotential::new(cfg).axisymmetric_rz(r_cyl, z)
 }
@@ -691,51 +694,63 @@ pub fn compute_rotation_curve(cfg: &PotentialConfig) -> Vec<RotationCurvePoint> 
     let n = 60;
     let r_min = 0.25_f64;
     let r_max = 35.0_f64;
+    let inv_nm1 = 1.0 / (n - 1) as f64;
+    let r_span = r_max - r_min;
     let mut out = Vec::with_capacity(n);
 
+    // Hoist component constants and optional bar-only PreparedPotential out of the radial loop.
+    let gm_b = G_GALACTIC * cfg.bulge_mass_1e10 * 1.0e10;
+    let gm_d = G_GALACTIC * cfg.disk_mass_1e10 * 1.0e10;
+    let ab = cfg.disk_a_kpc + cfg.disk_b_kpc;
+    let ab2 = ab * ab;
+    let gm_h = G_GALACTIC * cfg.halo_mass_1e10 * 1.0e10;
+    let inv_halo_rs = 1.0 / cfg.halo_rs_kpc;
+    let bar_pot = if cfg.include_bar && cfg.bar_mass_1e10 > 0.0 {
+        let mut bar_only = PotentialConfig {
+            bulge_mass_1e10: 0.0,
+            disk_mass_1e10: 0.0,
+            halo_mass_1e10: 0.0,
+            ..cfg.clone()
+        };
+        bar_only.bar_angle_deg = 0.0;
+        Some(PreparedPotential::new(&bar_only))
+    } else {
+        None
+    };
+
     for i in 0..n {
-        let frac = i as f64 / (n - 1) as f64;
-        let r = r_min + frac * (r_max - r_min);
+        let frac = i as f64 * inv_nm1;
+        let r = r_min + frac * r_span;
+        let r2 = r * r;
 
         // Bulge
-        let m_b = cfg.bulge_mass_1e10 * 1.0e10;
-        let v2_b = if m_b > 0.0 {
+        let v2_b = if gm_b > 0.0 {
             let ra = r + cfg.bulge_a_kpc;
-            G_GALACTIC * m_b * r / (ra * ra)
+            gm_b * r / (ra * ra)
         } else {
             0.0
         };
 
         // Disk
-        let m_d = cfg.disk_mass_1e10 * 1.0e10;
-        let v2_d = if m_d > 0.0 {
-            let ab = cfg.disk_a_kpc + cfg.disk_b_kpc;
-            let d2 = r * r + ab * ab;
-            G_GALACTIC * m_d * r * r / (d2 * d2.sqrt())
+        let v2_d = if gm_d > 0.0 {
+            let d2 = r2 + ab2;
+            gm_d * r2 / (d2 * d2.sqrt())
         } else {
             0.0
         };
 
         // Halo (azimuthally averaged along x-axis)
-        let m_h = cfg.halo_mass_1e10 * 1.0e10;
-        let v2_h = if m_h > 0.0 {
-            let u = r / cfg.halo_rs_kpc;
-            G_GALACTIC * m_h * crate::profiles::nfw_mass_fn(u) / r
+        let v2_h = if gm_h > 0.0 {
+            let u = r * inv_halo_rs;
+            gm_h * crate::profiles::nfw_mass_fn(u) / r
         } else {
             0.0
         };
 
         // Bar (azimuthal average of x and y radial force)
-        let v2_bar = if cfg.include_bar && cfg.bar_mass_1e10 > 0.0 {
-            let mut bar_only = PotentialConfig {
-                bulge_mass_1e10: 0.0,
-                disk_mass_1e10: 0.0,
-                halo_mass_1e10: 0.0,
-                ..cfg.clone()
-            };
-            bar_only.bar_angle_deg = 0.0;
-            let ax_x = -acceleration(&bar_only, r, 0.0, 0.0, 0.0)[0];
-            let ay_y = -acceleration(&bar_only, 0.0, r, 0.0, 0.0)[1];
+        let v2_bar = if let Some(ref bpot) = bar_pot {
+            let ax_x = -bpot.acceleration(r, 0.0, 0.0, 0.0)[0];
+            let ay_y = -bpot.acceleration(0.0, r, 0.0, 0.0)[1];
             (0.5 * (ax_x + ay_y) * r).max(0.0)
         } else {
             0.0
@@ -793,6 +808,8 @@ fn step_rk4(
     dt_gyr: f64,
 ) {
     let h = dt_gyr * KMS_GYR_TO_KPC;
+    let half_h = 0.5 * h;
+    let h_over_6 = h * (1.0 / 6.0);
     let half_t = t_gyr + 0.5 * dt_gyr;
     let end_t = t_gyr + dt_gyr;
 
@@ -800,26 +817,26 @@ fn step_rk4(
     let k1v = pot.acceleration(pos[0], pos[1], pos[2], t_gyr);
 
     let p2 = [
-        pos[0] + 0.5 * h * k1x[0],
-        pos[1] + 0.5 * h * k1x[1],
-        pos[2] + 0.5 * h * k1x[2],
+        pos[0] + half_h * k1x[0],
+        pos[1] + half_h * k1x[1],
+        pos[2] + half_h * k1x[2],
     ];
     let k2x = [
-        vel[0] + 0.5 * h * k1v[0],
-        vel[1] + 0.5 * h * k1v[1],
-        vel[2] + 0.5 * h * k1v[2],
+        vel[0] + half_h * k1v[0],
+        vel[1] + half_h * k1v[1],
+        vel[2] + half_h * k1v[2],
     ];
     let k2v = pot.acceleration(p2[0], p2[1], p2[2], half_t);
 
     let p3 = [
-        pos[0] + 0.5 * h * k2x[0],
-        pos[1] + 0.5 * h * k2x[1],
-        pos[2] + 0.5 * h * k2x[2],
+        pos[0] + half_h * k2x[0],
+        pos[1] + half_h * k2x[1],
+        pos[2] + half_h * k2x[2],
     ];
     let k3x = [
-        vel[0] + 0.5 * h * k2v[0],
-        vel[1] + 0.5 * h * k2v[1],
-        vel[2] + 0.5 * h * k2v[2],
+        vel[0] + half_h * k2v[0],
+        vel[1] + half_h * k2v[1],
+        vel[2] + half_h * k2v[2],
     ];
     let k3v = pot.acceleration(p3[0], p3[1], p3[2], half_t);
 
@@ -836,8 +853,8 @@ fn step_rk4(
     let k4v = pot.acceleration(p4[0], p4[1], p4[2], end_t);
 
     for i in 0..3 {
-        pos[i] += (h / 6.0) * (k1x[i] + 2.0 * k2x[i] + 2.0 * k3x[i] + k4x[i]);
-        vel[i] += (h / 6.0) * (k1v[i] + 2.0 * k2v[i] + 2.0 * k3v[i] + k4v[i]);
+        pos[i] += h_over_6 * (k1x[i] + 2.0 * k2x[i] + 2.0 * k3x[i] + k4x[i]);
+        vel[i] += h_over_6 * (k1v[i] + 2.0 * k2v[i] + 2.0 * k3v[i] + k4v[i]);
     }
 }
 
@@ -1003,28 +1020,31 @@ const GL16_W: [f64; 16] = [
     0.027_152_459_411_754_1,
 ];
 
-/// Estimate Staeckel focal length `Delta` (kpc) using Sanders (2012) Eq. (9).
-fn estimate_staeckel_delta(cfg: &PotentialConfig, r_cyl: f64, z: f64) -> f64 {
+/// Estimate Staeckel focal length `Delta` (kpc) using Sanders (2012) Eq. (9)
+/// with a precomputed `PreparedPotential`.
+fn estimate_staeckel_delta_prepared(pot: &PreparedPotential, r_cyl: f64, z: f64) -> f64 {
     let r = r_cyl.max(0.5);
     let z_eval = z.abs().max(0.25 * r).min(20.0);
     let dr = (0.01 * r).max(0.02);
     let dz = (0.01 * z_eval).max(0.02);
+    let r_m = (r - dr).max(0.05);
+    let z_m = (z_eval - dz).max(0.01);
 
-    let phi0 = axisymmetric_potential_rz(cfg, r, z_eval);
-    let phi_rp = axisymmetric_potential_rz(cfg, r + dr, z_eval);
-    let phi_rm = axisymmetric_potential_rz(cfg, (r - dr).max(0.05), z_eval);
-    let phi_zp = axisymmetric_potential_rz(cfg, r, z_eval + dz);
-    let phi_zm = axisymmetric_potential_rz(cfg, r, (z_eval - dz).max(0.01));
+    let phi0 = pot.axisymmetric_rz(r, z_eval);
+    let phi_rp = pot.axisymmetric_rz(r + dr, z_eval);
+    let phi_rm = pot.axisymmetric_rz(r_m, z_eval);
+    let phi_zp = pot.axisymmetric_rz(r, z_eval + dz);
+    let phi_zm = pot.axisymmetric_rz(r, z_m);
 
     let phi_r = (phi_rp - phi_rm) / (2.0 * dr);
     let phi_z = (phi_zp - phi_zm) / (2.0 * dz);
     let phi_rr = (phi_rp - 2.0 * phi0 + phi_rm) / (dr * dr);
     let phi_zz = (phi_zp - 2.0 * phi0 + phi_zm) / (dz * dz);
 
-    let phi_pp = axisymmetric_potential_rz(cfg, r + dr, z_eval + dz);
-    let phi_pm = axisymmetric_potential_rz(cfg, r + dr, (z_eval - dz).max(0.01));
-    let phi_mp = axisymmetric_potential_rz(cfg, (r - dr).max(0.05), z_eval + dz);
-    let phi_mm = axisymmetric_potential_rz(cfg, (r - dr).max(0.05), (z_eval - dz).max(0.01));
+    let phi_pp = pot.axisymmetric_rz(r + dr, z_eval + dz);
+    let phi_pm = pot.axisymmetric_rz(r + dr, z_m);
+    let phi_mp = pot.axisymmetric_rz(r_m, z_eval + dz);
+    let phi_mm = pot.axisymmetric_rz(r_m, z_m);
     let phi_rz = (phi_pp - phi_pm - phi_mp + phi_mm) / (4.0 * dr * dz);
 
     if phi_rz.abs() < 1.0e-6 {
@@ -1040,7 +1060,7 @@ fn estimate_staeckel_delta(cfg: &PotentialConfig, r_cyl: f64, z: f64) -> f64 {
 }
 
 /// Find guiding-center radius `R_g` where `R * v_c(R) = |L_z|` by bisection.
-fn find_guiding_radius(cfg: &PotentialConfig, abs_lz: f64) -> f64 {
+fn find_guiding_radius_prepared(pot: &PreparedPotential, abs_lz: f64) -> f64 {
     if abs_lz < 1.0 {
         return 0.1;
     }
@@ -1048,7 +1068,7 @@ fn find_guiding_radius(cfg: &PotentialConfig, abs_lz: f64) -> f64 {
     let mut hi = 120.0_f64;
     for _ in 0..60 {
         let mid = 0.5 * (lo + hi);
-        let a = acceleration(cfg, mid, 0.0, 0.0, 0.0);
+        let a = pot.acceleration(mid, 0.0, 0.0, 0.0);
         let vc = (-a[0] * mid).max(0.0).sqrt();
         let l_mid = mid * vc;
         if l_mid < abs_lz {
@@ -1060,9 +1080,23 @@ fn find_guiding_radius(cfg: &PotentialConfig, abs_lz: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+#[allow(dead_code)]
+fn find_guiding_radius(cfg: &PotentialConfig, abs_lz: f64) -> f64 {
+    let pot = PreparedPotential::new(cfg);
+    find_guiding_radius_prepared(&pot, abs_lz)
+}
+
 /// Compute Staeckel-fudge actions `(J_R, L_z, J_z)` in `kpc km/s` (Binney 2012).
 pub fn compute_staeckel_actions(
     cfg: &PotentialConfig,
+    init: &InitialPhaseSpace,
+) -> (f64, f64, f64, f64) {
+    let pot = PreparedPotential::new(cfg);
+    compute_staeckel_actions_prepared(&pot, init)
+}
+
+fn compute_staeckel_actions_prepared(
+    pot: &PreparedPotential,
     init: &InitialPhaseSpace,
 ) -> (f64, f64, f64, f64) {
     let r_cyl = init.x_kpc.hypot(init.y_kpc).max(1.0e-4);
@@ -1072,21 +1106,23 @@ pub fn compute_staeckel_actions(
     let v_z = init.vz_kms;
     let v2 = init.vx_kms * init.vx_kms + init.vy_kms * init.vy_kms + init.vz_kms * init.vz_kms;
 
-    let phi_axi = axisymmetric_potential_rz(cfg, r_cyl, z);
+    let phi_axi = pot.axisymmetric_rz(r_cyl, z);
     let e_tot = 0.5 * v2 + phi_axi;
     if e_tot >= 0.0 {
         // Unbound orbit: actions undefined; return 0 for J_R, J_z
         return (0.0, lz, 0.0, 3.6);
     }
 
-    let delta = estimate_staeckel_delta(cfg, r_cyl, z);
+    let delta = estimate_staeckel_delta_prepared(pot, r_cyl, z);
     let d2 = delta * delta;
+    let two_d2 = 2.0 * d2;
+    let lz2_over_2d2 = (lz * lz) / two_d2;
 
     // Convert (R, z) to prolate spheroidal (u, v):
     // R = Delta sinh(u) sin(v), z = Delta cosh(u) cos(v)
     let r2_z2_d2 = r_cyl * r_cyl + z * z + d2;
     let disc = (r2_z2_d2 * r2_z2_d2 - 4.0 * d2 * z * z).max(0.0).sqrt();
-    let cosh2_u = ((r2_z2_d2 + disc) / (2.0 * d2)).max(1.0 + 1.0e-12);
+    let cosh2_u = ((r2_z2_d2 + disc) / two_d2).max(1.0 + 1.0e-12);
     let sinh2_u = (cosh2_u - 1.0).max(1.0e-12);
     let cosh_u = cosh2_u.sqrt();
     let sinh_u = sinh2_u.sqrt();
@@ -1107,35 +1143,28 @@ pub fn compute_staeckel_actions(
     let p_v0 = delta * (v_r * sinh_u * cos_v - v_z * cosh_u * sin_v);
 
     // Binney (2012, MNRAS 426, 1324, Eqs. 7-8) Staeckel fudge:
-    // At the midplane v = pi/2, sinh^2(u) + sin^2(pi/2) = sinh^2(u) + 1 = cosh^2(u).
-    // U_eff(u) = (sinh^2(u) + 1) * Phi(Delta sinh(u), 0)
-    // dPhi_v(v) = (sinh^2(u0) + sin^2(v)) * Phi(Delta sinh(u0) sin(v), Delta cosh(u0) cos(v))
-    //             - (sinh^2(u0) + 1) * Phi(Delta sinh(u0), 0)
-    let phi_u0_mid = axisymmetric_potential_rz(cfg, delta * sinh_u, 0.0);
-    let chi_v = |v: f64| -> f64 {
-        let sv = v.sin();
-        let cv = v.cos();
-        let rv = delta * sinh_u * sv;
-        let zv = delta * cosh_u * cv;
-        (sinh2_u + sv * sv) * axisymmetric_potential_rz(cfg, rv.max(1.0e-5), zv)
-            - (sinh2_u + 1.0) * phi_u0_mid
+    let delta_sinh_u = delta * sinh_u;
+    let delta_cosh_u = delta * cosh_u;
+    let phi_u0_mid = pot.axisymmetric_rz(delta_sinh_u, 0.0);
+    let phi_u0_offset = (sinh2_u + 1.0) * phi_u0_mid;
+    let chi_v_sc = |sv: f64, cv: f64| -> f64 {
+        let rv = delta_sinh_u * sv;
+        let zv = delta_cosh_u * cv;
+        (sinh2_u + sv * sv) * pot.axisymmetric_rz(rv.max(1.0e-5), zv) - phi_u0_offset
     };
 
     // Third integral I_3 from vertical momentum equation at (u0, v0):
-    // p_v^2 / (2 Delta^2) = E sin^2(v) - I_3 - chi_v(v) - L_z^2 / (2 Delta^2 sin^2(v))
-    let i3 = e_tot * sin2_v - p_v0 * p_v0 / (2.0 * d2) - chi_v(v0) - lz * lz / (2.0 * d2 * sin2_v);
+    let i3 = e_tot * sin2_v - p_v0 * p_v0 / two_d2 - chi_v_sc(sin_v, cos_v) - lz2_over_2d2 / sin2_v;
 
     // Radial momentum squared:
-    // p_u^2(u) / (2 Delta^2) = E sinh^2(u) + I_3 - U_eff(u) - L_z^2 / (2 Delta^2 sinh^2(u))
-    // Note: calibrate U_offset so p_u^2(u0) matches p_u0^2 exactly (eliminates fudge offset).
     let raw_pu2 = |u: f64| -> f64 {
         let su = u.sinh();
         let su2 = su * su;
         if su2 < 1.0e-12 {
             return -1.0e12;
         }
-        let u_eff = (su2 + 1.0) * axisymmetric_potential_rz(cfg, delta * su, 0.0);
-        2.0 * d2 * (e_tot * su2 + i3 - u_eff - lz * lz / (2.0 * d2 * su2))
+        let u_eff = (su2 + 1.0) * pot.axisymmetric_rz(delta * su, 0.0);
+        two_d2 * (e_tot * su2 + i3 - u_eff - lz2_over_2d2 / su2)
     };
     let pu_offset = p_u0 * p_u0 - raw_pu2(u0);
     let pu2 = |u: f64| -> f64 { raw_pu2(u) + pu_offset };
@@ -1190,12 +1219,12 @@ pub fn compute_staeckel_actions(
             // Change of variable u = u_mid + u_half * sin(theta), theta in [-pi/2, pi/2]
             let mut sum = 0.0;
             for k in 0..16 {
-                let theta = 0.5 * PI * GL16_X[k];
-                let u = u_mid + u_half * theta.sin();
-                let integrand = pu2(u).max(0.0).sqrt() * u_half * theta.cos();
+                let (st, ct) = (0.5 * PI * GL16_X[k]).sin_cos();
+                let u = u_mid + u_half * st;
+                let integrand = pu2(u).max(0.0).sqrt() * ct;
                 sum += GL16_W[k] * integrand;
             }
-            (0.5 * sum).max(0.0)
+            (0.5 * u_half * sum).max(0.0)
         } else {
             0.0
         }
@@ -1205,12 +1234,12 @@ pub fn compute_staeckel_actions(
 
     // Vertical action J_z = (2 / pi) * integral_{v_min}^{pi/2} p_v(v) dv
     let pv2 = |v: f64| -> f64 {
-        let sv = v.sin();
+        let (sv, cv) = v.sin_cos();
         let sv2 = sv * sv;
         if sv2 < 1.0e-12 {
             return -1.0e12;
         }
-        2.0 * d2 * (e_tot * sv2 - i3 - chi_v(v) - lz * lz / (2.0 * d2 * sv2))
+        two_d2 * (e_tot * sv2 - i3 - chi_v_sc(sv, cv) - lz2_over_2d2 / sv2)
     };
 
     let v0_sym = if v0 > 0.5 * PI { PI - v0 } else { v0 };
@@ -1245,13 +1274,13 @@ pub fn compute_staeckel_actions(
             let v_half = 0.5 * (v_max - v_min);
             let mut sum = 0.0;
             for k in 0..16 {
-                let theta = 0.5 * PI * GL16_X[k];
-                let v = v_mid + v_half * theta.sin();
-                let integrand = pv2(v).max(0.0).sqrt() * v_half * theta.cos();
+                let (st, ct) = (0.5 * PI * GL16_X[k]).sin_cos();
+                let v = v_mid + v_half * st;
+                let integrand = pv2(v).max(0.0).sqrt() * ct;
                 sum += GL16_W[k] * integrand;
             }
-            // Integral over [v_min, pi/2] is 0.5 * PI * sum; multiply by 2/pi -> sum
-            sum.max(0.0)
+            // Integral over [v_min, pi/2] is 0.5 * PI * v_half * sum; multiply by 2/pi -> v_half * sum
+            (v_half * sum).max(0.0)
         } else {
             0.0
         }
@@ -1264,8 +1293,8 @@ pub fn compute_staeckel_actions(
 
 /// Estimate orbital frequencies `(Omega_R, Omega_phi, Omega_z)` in `Gyr^-1` from
 /// the integrated orbit using zero-crossing / turning-point counting (with epicyclic fallback).
-fn estimate_frequencies(
-    cfg: &PotentialConfig,
+fn estimate_frequencies_prepared(
+    pot: &PreparedPotential,
     orbit: &[OrbitPoint],
     r_guiding: f64,
 ) -> (f64, f64, f64) {
@@ -1273,79 +1302,94 @@ fn estimate_frequencies(
         return (0.0, 0.0, 0.0);
     }
 
-    // Azimuthal frequency from unwrapped angle
+    // Azimuthal frequency from unwrapped angle (single atan2 per orbit point).
+    let two_pi = 2.0 * PI;
     let mut total_dphi = 0.0;
-    for w in orbit.windows(2) {
-        let phi0 = w[0].y_kpc.atan2(w[0].x_kpc);
-        let phi1 = w[1].y_kpc.atan2(w[1].x_kpc);
-        let mut dp = phi1 - phi0;
+    let mut prev_phi = orbit[0].y_kpc.atan2(orbit[0].x_kpc);
+    for pt in &orbit[1..] {
+        let phi = pt.y_kpc.atan2(pt.x_kpc);
+        let mut dp = phi - prev_phi;
         if dp > PI {
-            dp -= 2.0 * PI;
+            dp -= two_pi;
         } else if dp < -PI {
-            dp += 2.0 * PI;
+            dp += two_pi;
         }
         total_dphi += dp;
+        prev_phi = phi;
     }
     let dt_tot = (orbit.last().unwrap().t_gyr - orbit[0].t_gyr).max(1.0e-6);
     let omega_phi = (total_dphi / dt_tot).abs();
 
-    // Radial turning-point counting
-    let mut r_peaks = Vec::new();
+    // Radial turning-point counting (zero heap allocation: track count + first/last timestamps).
+    let mut r_peak_count = 0usize;
+    let mut r_peak_first = 0.0_f64;
+    let mut r_peak_last = 0.0_f64;
     for i in 1..orbit.len() - 1 {
-        if orbit[i].r_cyl_kpc > orbit[i - 1].r_cyl_kpc
-            && orbit[i].r_cyl_kpc >= orbit[i + 1].r_cyl_kpc
-        {
-            r_peaks.push(orbit[i].t_gyr);
+        let r_cur = orbit[i].r_cyl_kpc;
+        if r_cur > orbit[i - 1].r_cyl_kpc && r_cur >= orbit[i + 1].r_cyl_kpc {
+            let t = orbit[i].t_gyr;
+            if r_peak_count == 0 {
+                r_peak_first = t;
+            }
+            r_peak_last = t;
+            r_peak_count += 1;
         }
     }
-    let omega_r = if r_peaks.len() >= 2 {
-        let span = r_peaks.last().unwrap() - r_peaks[0];
+    let omega_r = if r_peak_count >= 2 {
+        let span = r_peak_last - r_peak_first;
         if span > 1.0e-5 {
-            2.0 * PI * (r_peaks.len() - 1) as f64 / span
+            two_pi * (r_peak_count - 1) as f64 / span
         } else {
-            epicyclic_kappa(cfg, r_guiding)
+            epicyclic_kappa_prepared(pot, r_guiding)
         }
     } else {
-        epicyclic_kappa(cfg, r_guiding)
+        epicyclic_kappa_prepared(pot, r_guiding)
     };
 
-    // Vertical upward zero-crossings
-    let mut z_crossings = Vec::new();
+    // Vertical upward zero-crossings (zero heap allocation).
+    let mut z_cross_count = 0usize;
+    let mut z_cross_first = 0.0_f64;
+    let mut z_cross_last = 0.0_f64;
     for w in orbit.windows(2) {
         if w[0].z_kpc <= 0.0 && w[1].z_kpc > 0.0 {
             let frac = -w[0].z_kpc / (w[1].z_kpc - w[0].z_kpc).max(1.0e-12);
-            z_crossings.push(w[0].t_gyr + frac * (w[1].t_gyr - w[0].t_gyr));
+            let t = w[0].t_gyr + frac * (w[1].t_gyr - w[0].t_gyr);
+            if z_cross_count == 0 {
+                z_cross_first = t;
+            }
+            z_cross_last = t;
+            z_cross_count += 1;
         }
     }
-    let omega_z = if z_crossings.len() >= 2 {
-        let span = z_crossings.last().unwrap() - z_crossings[0];
+    let omega_z = if z_cross_count >= 2 {
+        let span = z_cross_last - z_cross_first;
         if span > 1.0e-5 {
-            2.0 * PI * (z_crossings.len() - 1) as f64 / span
+            two_pi * (z_cross_count - 1) as f64 / span
         } else {
-            vertical_nu(cfg, r_guiding)
+            vertical_nu_prepared(pot, r_guiding)
         }
     } else {
-        vertical_nu(cfg, r_guiding)
+        vertical_nu_prepared(pot, r_guiding)
     };
 
     (omega_r, omega_phi, omega_z)
 }
 
-fn epicyclic_kappa(cfg: &PotentialConfig, r: f64) -> f64 {
+fn epicyclic_kappa_prepared(pot: &PreparedPotential, r: f64) -> f64 {
     let r0 = r.max(0.3);
     let dr = (0.01 * r0).max(0.02);
-    let fr = -acceleration(cfg, r0, 0.0, 0.0, 0.0)[0];
-    let fr_p = -acceleration(cfg, r0 + dr, 0.0, 0.0, 0.0)[0];
-    let fr_m = -acceleration(cfg, (r0 - dr).max(0.05), 0.0, 0.0, 0.0)[0];
+    let fr = -pot.acceleration(r0, 0.0, 0.0, 0.0)[0];
+    let fr_p = -pot.acceleration(r0 + dr, 0.0, 0.0, 0.0)[0];
+    let fr_m = -pot.acceleration((r0 - dr).max(0.05), 0.0, 0.0, 0.0)[0];
     let dfr_dr = (fr_p - fr_m) / (2.0 * dr);
     let kappa2 = (3.0 * fr / r0 + dfr_dr).max(0.0);
     kappa2.sqrt() * KMS_GYR_TO_KPC
 }
 
-fn vertical_nu(cfg: &PotentialConfig, r: f64) -> f64 {
+fn vertical_nu_prepared(pot: &PreparedPotential, r: f64) -> f64 {
     let r0 = r.max(0.3);
     let dz = 0.02;
-    let az_p = acceleration(cfg, r0, 0.0, dz, 0.0)[2];
+    let az_p = pot.acceleration(r0, 0.0, dz, 0.0)[2];
     let nu2 = (-az_p / dz).max(0.0);
     nu2.sqrt() * KMS_GYR_TO_KPC
 }
@@ -2062,11 +2106,12 @@ pub fn run_galpy_toolkit(req: &GalpyToolkitRequest) -> Result<GalpyToolkitResult
     let t_start = Instant::now();
     validate_request(req)?;
 
+    let pot = PreparedPotential::new(&req.potential);
     let (orbit, r_peri, r_apo, z_max, max_rel_e, max_rel_ej, ej0) = integrate_orbit(req);
     let rotation_curve = compute_rotation_curve(&req.potential);
-    let (j_r, l_z, j_z, delta) = compute_staeckel_actions(&req.potential, &req.initial);
-    let r_guiding = find_guiding_radius(&req.potential, l_z.abs());
-    let (omega_r, omega_phi, omega_z) = estimate_frequencies(&req.potential, &orbit, r_guiding);
+    let (j_r, l_z, j_z, delta) = compute_staeckel_actions_prepared(&pot, &req.initial);
+    let r_guiding = find_guiding_radius_prepared(&pot, l_z.abs());
+    let (omega_r, omega_phi, omega_z) = estimate_frequencies_prepared(&pot, &orbit, r_guiding);
 
     let e0 = orbit.first().map(|p| p.energy_kms2).unwrap_or(0.0);
     let ecc = if r_apo + r_peri > 1.0e-9 {
@@ -2076,9 +2121,9 @@ pub fn run_galpy_toolkit(req: &GalpyToolkitRequest) -> Result<GalpyToolkitResult
     };
 
     // Solar-circle reference v_c(8 kpc) and v_esc(8 kpc)
-    let a_sun = acceleration(&req.potential, 8.0, 0.0, 0.0, 0.0);
+    let a_sun = pot.acceleration(8.0, 0.0, 0.0, 0.0);
     let v_circ_solar = (-a_sun[0] * 8.0).max(0.0).sqrt();
-    let phi_sun = potential_value(&req.potential, 8.0, 0.0, 0.0, 0.0);
+    let phi_sun = pot.potential(8.0, 0.0, 0.0, 0.0);
     let v_esc_solar = (-2.0 * phi_sun).max(0.0).sqrt();
 
     let stream_particles = generate_fardal_stream(req);
@@ -2705,5 +2750,62 @@ mod tests {
             mean_lead < prog_lz && mean_trail > prog_lz,
             "Fardal+15 stream must have mean L_z(leading)={mean_lead:.1} < L_z(prog)={prog_lz:.1} < L_z(trailing)={mean_trail:.1}"
         );
+    }
+
+    #[test]
+    fn wave103d_galpy_hoisted_potential_and_frequencies_golden_parity() {
+        let mut req = GalpyToolkitRequest::default();
+        req.potential.include_bar = true;
+        req.potential.bar_mass_1e10 = 0.85;
+        req.integrator = IntegratorKind::Rk4;
+        req.t_total_gyr = 1.5;
+        req.n_steps = 600;
+        req.stream.enabled = false;
+
+        let res = run_galpy_toolkit(&req).expect("galpy toolkit run with bar should succeed");
+        let pot = PreparedPotential::new(&req.potential);
+
+        // 1. Verify hoisted bar-only rotation curve matches direct acceleration reference to <= 1e-12
+        let mut bar_only = PotentialConfig {
+            bulge_mass_1e10: 0.0,
+            disk_mass_1e10: 0.0,
+            halo_mass_1e10: 0.0,
+            ..req.potential.clone()
+        };
+        bar_only.bar_angle_deg = 0.0;
+        for pt in &res.rotation_curve {
+            let ax_x = -acceleration(&bar_only, pt.r_kpc, 0.0, 0.0, 0.0)[0];
+            let ay_y = -acceleration(&bar_only, 0.0, pt.r_kpc, 0.0, 0.0)[1];
+            let expected_bar = (0.5 * (ax_x + ay_y) * pt.r_kpc).max(0.0).sqrt();
+            let rel = (pt.v_bar_kms - expected_bar).abs() / expected_bar.abs().max(1.0);
+            assert!(rel <= 1e-12, "bar rotation curve parity mismatch: rel={rel}");
+        }
+
+        // 2. Verify Staeckel actions via PreparedPotential match public entry point identically
+        let (jr_pub, lz_pub, jz_pub, d_pub) =
+            compute_staeckel_actions(&req.potential, &req.initial);
+        let (jr_prep, lz_prep, jz_prep, d_prep) =
+            compute_staeckel_actions_prepared(&pot, &req.initial);
+        assert!((jr_pub - jr_prep).abs() <= 1e-12 * jr_pub.abs().max(1.0));
+        assert!((lz_pub - lz_prep).abs() <= 1e-12 * lz_pub.abs().max(1.0));
+        assert!((jz_pub - jz_prep).abs() <= 1e-12 * jz_pub.abs().max(1.0));
+        assert!((d_pub - d_prep).abs() <= 1e-12 * d_pub.abs().max(1.0));
+
+        // 3. Verify zero-alloc frequency estimator matches reference unwrapped atan2 sum
+        let mut ref_dphi = 0.0;
+        for w in res.orbit.windows(2) {
+            let mut dp = w[1].y_kpc.atan2(w[1].x_kpc) - w[0].y_kpc.atan2(w[0].x_kpc);
+            if dp > PI {
+                dp -= 2.0 * PI;
+            } else if dp < -PI {
+                dp += 2.0 * PI;
+            }
+            ref_dphi += dp;
+        }
+        let dt_tot = (res.orbit.last().unwrap().t_gyr - res.orbit[0].t_gyr).max(1.0e-6);
+        let ref_omega_phi = (ref_dphi / dt_tot).abs();
+        let rel_ophi = (res.actions.omega_phi_gyr_inv - ref_omega_phi).abs()
+            / ref_omega_phi.abs().max(1.0);
+        assert!(rel_ophi <= 1e-12, "omega_phi parity mismatch: rel={rel_ophi}");
     }
 }

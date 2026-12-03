@@ -8,7 +8,7 @@ function readRepoFile(relFromUi: string): string {
 }
 
 describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regressions (Audit 55B)', () => {
-  it('A55B-01: .cgs-cam-preset-pill clears #v3d-left-rail (top >= 374px) and hides below 512px height', () => {
+  it('A55B-01: .cgs-cam-preset-pill clears #v3d-left-rail (top >= 374px) and hides below 564px height', () => {
     const vpSrc = readRepoFile('src/components/Viewport3D.ts');
     const pillRule = vpSrc.match(/\.cgs-cam-preset-pill\s*\{([^}]*)\}/)?.[1] ?? '';
     const topMatch = pillRule.match(/top:\s*(\d+)px/);
@@ -16,8 +16,8 @@ describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regre
     assert.ok(Number(topMatch[1]) >= 374, `Expected .cgs-cam-preset-pill top >= 374px, got ${topMatch[1]}px`);
     assert.doesNotMatch(pillRule, /top:\s*246px/, 'Stale top: 246px must be removed');
     assert.ok(
-      vpSrc.includes('height < 512'),
-      'updatePresetPillVisibility() must hide pill when viewport height < 512px',
+      vpSrc.includes('height < 564'),
+      'updatePresetPillVisibility() must hide pill when viewport height < 564px',
     );
   });
 
