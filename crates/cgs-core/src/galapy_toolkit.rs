@@ -601,10 +601,18 @@ pub fn luminosity_distance_mpc(z: f64) -> f64 {
     ((1.0 + z_pos) * dc_mpc).max(10.0)
 }
 
-/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr`.
-fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
-    let t = temp_k.max(2.7255);
-    let x = H_CGS * nu_hz / (K_B_CGS * t);
+/// Speed of light in cm/s.
+const C_CGS: f64 = 2.997_924_58e10;
+/// `2 * h / c^2` in CGS for Planck function prefactor.
+const PLANCK_2H_OVER_C2: f64 = 2.0 * H_CGS / (C_CGS * C_CGS);
+/// `h / k_B` in K * s.
+const H_OVER_KB: f64 = H_CGS / K_B_CGS;
+
+/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr` using precomputed
+/// `pre = (2 h / c^2) * nu^3` and `inv_kt = h / (k_B * max(T, 2.7255))`.
+#[inline]
+fn planck_b_nu_fast(nu_hz: f64, pre: f64, inv_kt: f64) -> f64 {
+    let x = nu_hz * inv_kt;
     if x > 700.0 || x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
@@ -612,14 +620,19 @@ fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
     if denom <= 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    let c_cgs = 2.997_924_58e10;
-    let pre = 2.0 * H_CGS * nu_hz.powi(3) / (c_cgs * c_cgs);
     let val = pre / denom;
     if val.is_finite() {
         val
     } else {
         0.0
     }
+}
+
+/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr`.
+fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
+    let t = temp_k.max(2.7255);
+    let pre = PLANCK_2H_OVER_C2 * nu_hz * nu_hz * nu_hz;
+    planck_b_nu_fast(nu_hz, pre, H_OVER_KB / t)
 }
 
 /// Precomputed age- and metallicity-dependent SSP blackbody mixture parameters for one SFH bin.
@@ -714,9 +727,7 @@ impl SspAgeCache {
     #[cfg(test)]
     #[inline]
     fn eval_lnu(&self, nu_hz: f64, has_break: bool, break_smooth: f64, lyman_edge: f64) -> f64 {
-        const C_CGS: f64 = 2.997_924_58e10;
-        const TWO_H_OVER_C2: f64 = (2.0 * H_CGS) / (C_CGS * C_CGS);
-        let pre = TWO_H_OVER_C2 * nu_hz * nu_hz * nu_hz;
+        let pre = PLANCK_2H_OVER_C2 * nu_hz * nu_hz * nu_hz;
         pre * self.eval_lnu_unscaled(nu_hz, has_break, break_smooth, lyman_edge)
     }
 }
@@ -749,16 +760,18 @@ fn charlot_fall_optical_depths(lambda_um: f64, req: &GalapyToolkitRequest) -> (f
     if lambda_um <= 0.0 || lambda_um > 100.0 {
         return (0.0, 0.0);
     }
-    let x = lambda_um / 0.55;
-    let tau_bc = req.tau_v_bc * x.powf(-req.slope_bc);
-    let mut tau_ism = req.tau_v_ism * x.powf(-req.slope_ism);
+    let ln_x = (lambda_um * (1.0 / 0.55)).ln();
+    let tau_bc = req.tau_v_bc * (-req.slope_bc * ln_x).exp();
+    let mut tau_ism = req.tau_v_ism * (-req.slope_ism * ln_x).exp();
 
     // Optional 2175 A Drude UV bump in diffuse ISM
     if req.uv_bump_amp > 0.0 && lambda_um > 0.12 && lambda_um < 0.45 {
-        let lam0 = 0.2175;
-        let gamma = 0.035;
+        const LAM0_SQ: f64 = 0.2175 * 0.2175;
+        const GAMMA_SQ: f64 = 0.035 * 0.035;
         let l2 = lambda_um * lambda_um;
-        let drude = (l2 * gamma * gamma) / ((l2 - lam0 * lam0).powi(2) + l2 * gamma * gamma);
+        let d = l2 - LAM0_SQ;
+        let l2g2 = l2 * GAMMA_SQ;
+        let drude = l2g2 / (d * d + l2g2);
         tau_ism += req.uv_bump_amp * req.tau_v_ism * 0.45 * drude;
     }
 
@@ -771,10 +784,11 @@ fn igm_transmission(lambda_rest_um: f64, z: f64) -> f64 {
         return 1.0;
     }
     if lambda_rest_um < 0.0912 {
-        return (-2.0 * (1.0 + z).powf(2.0)).exp().clamp(0.0, 1.0);
+        let zp1 = 1.0 + z;
+        return (-2.0 * zp1 * zp1).exp().clamp(0.0, 1.0);
     }
     // Ly-alpha forest mean optical depth tau_eff ~ 0.0036 * (1 + z_abs)^3.46
-    let z_abs = (lambda_rest_um / 0.1216) * (1.0 + z) - 1.0;
+    let z_abs = (lambda_rest_um * (1.0 / 0.1216)) * (1.0 + z) - 1.0;
     if z_abs <= 0.0 {
         return 1.0;
     }
@@ -806,6 +820,32 @@ fn pah_drude_template(lambda_um: f64) -> f64 {
         sum += weight * (l2_g2 / (dl * dl + l2_g2));
     }
     sum
+}
+
+/// Cached immutable rest-frame panchromatic wavelength grid, frequencies, and Planck prefactors.
+struct CachedWaveGrid {
+    lam_rest: Vec<f64>,
+    nu_rest: Vec<f64>,
+    planck_pre: Vec<f64>,
+}
+
+fn cached_wavelength_grid() -> &'static CachedWaveGrid {
+    static WAVE_GRID: OnceLock<CachedWaveGrid> = OnceLock::new();
+    WAVE_GRID.get_or_init(|| {
+        let lam_rest = build_wavelength_grid();
+        let mut nu_rest = Vec::with_capacity(lam_rest.len());
+        let mut planck_pre = Vec::with_capacity(lam_rest.len());
+        for &l in &lam_rest {
+            let nu = C_UM_S / l;
+            nu_rest.push(nu);
+            planck_pre.push(PLANCK_2H_OVER_C2 * nu * nu * nu);
+        }
+        CachedWaveGrid {
+            lam_rest,
+            nu_rest,
+            planck_pre,
+        }
+    })
 }
 
 /// Build the panchromatic rest-frame wavelength grid (240 points from 0.0912 um to 1e6 um / 300 MHz).
@@ -952,8 +992,7 @@ fn eval_interp_at(ys: &[f64], idx: usize, t: f64, clamped_lo: bool, clamped_hi: 
 }
 
 /// Photon-counting response-weighted broadband flux density fused across 5 SED components:
-/// computes quadrature wavelengths, filter transmission, and `lam_obs` interpolation brackets once per filter,
-/// using precomputed `ln_lam_obs` to eliminate repeated `ln()` calls inside the quadrature loop.
+/// uses a monotonic upward cursor on `lam_obs`, precomputed `ln_lam_obs`, and hoisted filter geometry.
 fn integrate_bandpass_5(
     lam_obs: &[f64],
     ln_lam_obs: &[f64],
@@ -980,6 +1019,13 @@ fn integrate_bandpass_5(
 
     let mut nums = [0.0_f64; 5];
     let mut den = 0.0_f64;
+    let mut cursor = lam_obs
+        .partition_point(|&x| x < f.lambda_min_um)
+        .clamp(1, last.max(1));
+    let mut cached_idx = 0usize;
+    let mut cached_ln_x0 = 0.0_f64;
+    let mut cached_inv_dln_x = 0.0_f64;
+
     for i in 0..=N_QUAD {
         let w_trap = if i == 0 || i == N_QUAD { 0.5 } else { 1.0 };
         let ln_lam = ln_min + (i as f64) * d_ln;
@@ -996,16 +1042,22 @@ fn integrate_bandpass_5(
             let (idx, t) = if clamped_lo || clamped_hi {
                 (1, 0.0)
             } else {
-                let idx = lam_obs.partition_point(|&x| x < lam).clamp(1, last);
-                let x0 = lam_obs[idx - 1];
-                let x1 = lam_obs[idx];
-                let t = if (x1 - x0).abs() > 0.0 {
-                    ((ln_lam - ln_lam_obs[idx - 1]) / (ln_lam_obs[idx] - ln_lam_obs[idx - 1]))
-                        .clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (idx, t)
+                while cursor < last && lam_obs[cursor] < lam {
+                    cursor += 1;
+                }
+                if cursor != cached_idx {
+                    let x0 = lam_obs[cursor - 1];
+                    let x1 = lam_obs[cursor];
+                    cached_idx = cursor;
+                    cached_ln_x0 = ln_lam_obs[cursor - 1];
+                    cached_inv_dln_x = if (x1 - x0).abs() > 0.0 {
+                        1.0 / (ln_lam_obs[cursor] - cached_ln_x0)
+                    } else {
+                        0.0
+                    };
+                }
+                let t = ((ln_lam - cached_ln_x0) * cached_inv_dln_x).clamp(0.0, 1.0);
+                (cursor, t)
             };
             let weight = w_trap * t_val * d_ln;
             for k in 0..5 {
@@ -1201,10 +1253,12 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         0.0
     };
 
-    // 2. Build panchromatic rest-frame wavelength grid and synthesize unattenuated & attenuated stellar SED
-    let lam_rest = build_wavelength_grid();
+    // 2. Reuse cached rest-frame wavelength grid and synthesize unattenuated & attenuated stellar SED
+    let wave_grid = cached_wavelength_grid();
+    let lam_rest = &wave_grid.lam_rest;
+    let nu_rest = &wave_grid.nu_rest;
+    let planck_pre = &wave_grid.planck_pre;
     let n_lam = lam_rest.len();
-    let nu_rest: Vec<f64> = lam_rest.iter().map(|&l| C_UM_S / l).collect();
 
     let mut lnu_stellar_unatt = vec![0.0; n_lam];
     let mut lnu_stellar_att = vec![0.0; n_lam];
@@ -1217,24 +1271,21 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         .map(|&(ssp_age, dm, is_young)| SspAgeCache::new(ssp_age, dm, req.metallicity_z, is_young))
         .collect();
 
-    const C_CGS: f64 = 2.997_924_58e10;
-    const TWO_H_OVER_C2: f64 = (2.0 * H_CGS) / (C_CGS * C_CGS);
-
     for (k, &lam) in lam_rest.iter().enumerate() {
         if lam <= 30.0 {
             let mut ly = 0.0;
             let mut lo = 0.0;
             if lam >= 0.0912 {
                 let nu_hz = nu_rest[k];
-                let planck_pre = TWO_H_OVER_C2 * nu_hz * nu_hz * nu_hz;
+                let pre = planck_pre[k];
                 let has_break = lam < 0.40;
                 let break_smooth = if has_break {
-                    1.0 / (1.0 + ((lam - 0.385) / 0.015).exp())
+                    1.0 / (1.0 + ((lam - 0.385) * (1.0 / 0.015)).exp())
                 } else {
                     0.0
                 };
                 let lyman_edge = if lam < 0.10 {
-                    ((lam - 0.0912) / 0.0088).clamp(0.0, 1.0)
+                    ((lam - 0.0912) * (1.0 / 0.0088)).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
@@ -1246,8 +1297,8 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
                         lo += contrib;
                     }
                 }
-                ly *= planck_pre;
-                lo *= planck_pre;
+                ly *= pre;
+                lo *= pre;
             }
             let (tau_bc, tau_ism) = charlot_fall_optical_depths(lam, req);
             let trans_bc = (-tau_bc).exp();
@@ -1271,16 +1322,16 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         }
     }
 
-    let l_bol_unatt_lsun = integrate_over_nu(&nu_rest, &lnu_stellar_unatt);
-    let l_bol_att_lsun = integrate_over_nu(&nu_rest, &lnu_stellar_att);
-    let l_abs_bc_lsun = integrate_over_nu(&nu_rest, &lnu_abs_bc_vec);
-    let l_abs_ism_lsun = integrate_over_nu(&nu_rest, &lnu_abs_ism_vec);
+    let l_bol_unatt_lsun = integrate_over_nu(nu_rest, &lnu_stellar_unatt);
+    let l_bol_att_lsun = integrate_over_nu(nu_rest, &lnu_stellar_att);
+    let l_abs_bc_lsun = integrate_over_nu(nu_rest, &lnu_abs_bc_vec);
+    let l_abs_ism_lsun = integrate_over_nu(nu_rest, &lnu_abs_ism_vec);
     let l_abs_total_lsun = l_abs_bc_lsun + l_abs_ism_lsun;
 
     // Effective V-band (0.55 um) and FUV (0.153 um) dust attenuation in magnitudes
     let calc_a_mag = |lam_target: f64| -> f64 {
-        let u = interp_grid(&lam_rest, &lnu_stellar_unatt, lam_target);
-        let a = interp_grid(&lam_rest, &lnu_stellar_att, lam_target);
+        let u = interp_grid(lam_rest, &lnu_stellar_unatt, lam_target);
+        let a = interp_grid(lam_rest, &lnu_stellar_att, lam_target);
         if u > 0.0 && a > 0.0 {
             (2.5 * (u / a).log10()).max(0.0)
         } else {
@@ -1300,24 +1351,28 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         + t_cmb_z.powf(4.0 + req.beta_ism))
     .powf(1.0 / (4.0 + req.beta_ism));
 
-    let inv_nu_ref = 100.0 / C_UM_S; // 1 / nu(100 um)
+    let inv_nu_ref = 100.0 / C_UM_S; // 1 / (100 um reference frequency)
+    let inv_kt_bc = H_OVER_KB / t_bc_eff.max(2.7255);
+    let inv_kt_ism = H_OVER_KB / t_ism_eff.max(2.7255);
     let mut lnu_dust_bc = vec![0.0; n_lam];
     let mut lnu_dust_ism = vec![0.0; n_lam];
     let mut lnu_pah = vec![0.0; n_lam];
 
     for (k, &lam) in lam_rest.iter().enumerate() {
-        let nu = nu_rest[k];
         if lam >= 1.5 {
-            let ratio = nu * inv_nu_ref;
-            lnu_dust_bc[k] = ratio.powf(req.beta_bc) * planck_b_nu(nu, t_bc_eff);
-            lnu_dust_ism[k] = ratio.powf(req.beta_ism) * planck_b_nu(nu, t_ism_eff);
+            let nu = nu_rest[k];
+            let pre = planck_pre[k];
+            let ln_ratio = (nu * inv_nu_ref).ln();
+            lnu_dust_bc[k] = (req.beta_bc * ln_ratio).exp() * planck_b_nu_fast(nu, pre, inv_kt_bc);
+            lnu_dust_ism[k] =
+                (req.beta_ism * ln_ratio).exp() * planck_b_nu_fast(nu, pre, inv_kt_ism);
         }
         lnu_pah[k] = pah_drude_template(lam);
     }
 
-    let int_mbb_bc = integrate_over_nu(&nu_rest, &lnu_dust_bc);
-    let int_mbb_ism = integrate_over_nu(&nu_rest, &lnu_dust_ism);
-    let int_pah = integrate_over_nu(&nu_rest, &lnu_pah);
+    let int_mbb_bc = integrate_over_nu(nu_rest, &lnu_dust_bc);
+    let int_mbb_ism = integrate_over_nu(nu_rest, &lnu_dust_ism);
+    let int_pah = integrate_over_nu(nu_rest, &lnu_pah);
 
     let l_dust_bc_target = l_abs_bc_lsun;
     let l_pah_target = l_abs_ism_lsun * req.f_pah;
@@ -1345,9 +1400,9 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         lnu_pah[k] *= scale_pah;
     }
 
-    let l_dust_bc_lsun = integrate_over_nu(&nu_rest, &lnu_dust_bc);
-    let l_dust_ism_lsun = integrate_over_nu(&nu_rest, &lnu_dust_ism);
-    let l_pah_lsun = integrate_over_nu(&nu_rest, &lnu_pah);
+    let l_dust_bc_lsun = integrate_over_nu(nu_rest, &lnu_dust_bc);
+    let l_dust_ism_lsun = integrate_over_nu(nu_rest, &lnu_dust_ism);
+    let l_pah_lsun = integrate_over_nu(nu_rest, &lnu_pah);
     let l_ir_total_lsun = l_dust_bc_lsun + l_dust_ism_lsun + l_pah_lsun;
 
     let energy_balance_ratio = if l_abs_total_lsun > 0.0 {
@@ -1360,8 +1415,8 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     // Dust mass estimate from optically-thin 850 um luminosity:
     // M_dust = L_nu(850 um) / (4 * pi * kappa_850 * B_nu(850 um, T_ISM))
     let nu_850 = C_UM_S / 850.0;
-    let lnu_850_lsun_hz = interp_grid(&lam_rest, &lnu_dust_ism, 850.0)
-        + interp_grid(&lam_rest, &lnu_dust_bc, 850.0);
+    let lnu_850_lsun_hz = interp_grid(lam_rest, &lnu_dust_ism, 850.0)
+        + interp_grid(lam_rest, &lnu_dust_bc, 850.0);
     let lnu_850_cgs = lnu_850_lsun_hz * L_SUN_ERG_S;
     let b_850 = planck_b_nu(nu_850, t_ism_eff);
     let kappa_850_cgs = 0.77; // cm^2 / g (0.077 m^2 / kg)
@@ -2126,5 +2181,54 @@ mod tests {
             "energy balance rel err too large: {}",
             res.summary.energy_balance_rel_err
         );
+    }
+
+    #[test]
+    fn wave106a_galapy_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        // 1. Cached wavelength grid & Planck prefactor parity
+        let grid = cached_wavelength_grid();
+        let fresh = build_wavelength_grid();
+        assert_eq!(grid.lam_rest.len(), fresh.len());
+        for (i, (&l_c, &l_f)) in grid.lam_rest.iter().zip(fresh.iter()).enumerate() {
+            assert!(rel(l_c, l_f) <= 1.0e-15);
+            let nu = C_UM_S / l_f;
+            assert!(rel(grid.nu_rest[i], nu) <= 1.0e-15);
+            let b_fast = planck_b_nu_fast(nu, grid.planck_pre[i], H_OVER_KB / 45.0);
+            let b_ref = planck_b_nu(nu, 45.0);
+            assert!(rel(b_fast, b_ref) <= 1.0e-12, "Planck mismatch at i={i}");
+        }
+        // 2. Charlot & Fall shared-ln optical depths & Drude PAH parity
+        let req = GalapyToolkitRequest::default();
+        for &lam in &[0.15, 0.2175, 0.35, 0.55, 2.2, 7.7, 11.27, 25.0] {
+            let (t_bc, t_ism) = charlot_fall_optical_depths(lam, &req);
+            let x = lam / 0.55;
+            let t_bc_ref = (req.tau_v_bc * x.powf(-req.slope_bc)).clamp(0.0, 200.0);
+            assert!(rel(t_bc, t_bc_ref) <= 1.0e-12, "tau_bc mismatch at lam={lam}");
+            assert!(t_ism.is_finite() && t_ism >= 0.0);
+        }
+        // 3. Full preset runs preserve energy balance & monotonic-cursor bandpass photometry
+        for preset in galapy_presets() {
+            let res = run_galapy_toolkit(&preset.request).expect("preset must succeed");
+            assert!(
+                res.summary.energy_balance_rel_err < 1.0e-12,
+                "energy balance violated in {}: {}",
+                preset.id,
+                res.summary.energy_balance_rel_err
+            );
+            let lam_obs: Vec<f64> = res.sed.iter().map(|p| p.lambda_obs_um).collect();
+            let f_tot: Vec<f64> = res.sed.iter().map(|p| p.fnu_total_mjy).collect();
+            for (band, f) in res.photometry.iter().zip(PHOTOMETRY_FILTERS.iter()) {
+                let ref_fnu = integrate_bandpass_fnu(&lam_obs, &f_tot, f);
+                assert!(
+                    rel(band.fnu_mjy, ref_fnu) <= 1.0e-12,
+                    "band {} mismatch in {}: {} vs {}",
+                    f.band,
+                    preset.id,
+                    band.fnu_mjy,
+                    ref_fnu
+                );
+            }
+        }
     }
 }

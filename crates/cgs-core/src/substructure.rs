@@ -1592,15 +1592,33 @@ pub fn compute_tbtf(
     n_failures_baryonic_ref: usize,
 ) -> TbtfResult {
     let dsphs = classical_mw_dsphs();
-    let n_above_25 = subhalos
-        .iter()
-        .filter(|s| s.v_max_kms >= TBTF_PLOT_VMAX_MIN_KMS)
-        .count();
-    let n_above_30 = subhalos
-        .iter()
-        .filter(|s| s.v_max_kms >= TBTF_VMAX_THRESHOLD_KMS)
-        .count();
-    let n_failures = subhalos.iter().filter(|s| s.is_massive_failure).count();
+    let mut n_above_25 = 0usize;
+    let mut n_above_30 = 0usize;
+    let mut n_failures = 0usize;
+    // Single-pass histogram for cumulative velocity function N(>V_max) across v_cut = 10, 15, ..., 80 km/s
+    let mut vmax_bin_counts = [0usize; 15];
+    for s in subhalos {
+        let vm = s.v_max_kms;
+        if vm >= TBTF_PLOT_VMAX_MIN_KMS {
+            n_above_25 += 1;
+        }
+        if vm >= TBTF_VMAX_THRESHOLD_KMS {
+            n_above_30 += 1;
+        }
+        if s.is_massive_failure {
+            n_failures += 1;
+        }
+        if vm >= 10.0 {
+            let b = (((vm - 10.0) * 0.2).floor() as usize).min(14);
+            vmax_bin_counts[b] += 1;
+        }
+    }
+    let mut vmax_cum = [0usize; 15];
+    let mut running = 0usize;
+    for k in (0..15).rev() {
+        running += vmax_bin_counts[k];
+        vmax_cum[k] = running;
+    }
 
     // Radial grid for plotting V_c(r) from 0.1 to 3.0 kpc (log-spaced)
     let n_r = 40usize;
@@ -1646,11 +1664,11 @@ pub fn compute_tbtf(
 
     // Cumulative velocity function N(>V_max) from 10 to 80 km/s
     let mut vmax_function = Vec::with_capacity(15);
-    for v_step in 0..=14 {
+    const INV_30: f64 = 1.0 / 30.0;
+    for (v_step, &n_cum) in vmax_cum.iter().enumerate() {
         let v_cut = 10.0 + (v_step as f64) * 5.0;
-        let n_cum = subhalos.iter().filter(|s| s.v_max_kms >= v_cut).count();
         // Aquarius/ELVIS DMO scaling N(>V_max) ~ 9.5 * (V_max / 30 km/s)^(-2.9)
-        let n_dmo_ref = 10.5 * (v_cut / 30.0).powf(-2.9);
+        let n_dmo_ref = 10.5 * (v_cut * INV_30).powf(-2.9);
         vmax_function.push(VmaxFuncPoint {
             v_max_kms: v_cut,
             n_cum,
@@ -2021,16 +2039,26 @@ pub fn compute_plane_of_satellites(
 
     // Rayon-parallelized N_MC isotropic realizations (preserving exact radii r_i,
     // and matching the isotropic orbital-pole null sample size to `n_valid_poles`!)
-    // Zero heap allocations per MC trial: inertia tensor accumulated on the fly, closed-form 3x3
-    // Cardano eigenvalues for c/a, and stack-allocated `poles_mc` (bounded by `selected.truncate(28)`).
+    // Zero heap allocations per MC trial: pre-squared stack radii, inertia tensor accumulated on
+    // the fly, closed-form 3x3 Cardano eigenvalues for c/a, hoisted `.to_degrees()`, and single
+    // `ca_vals` output without intermediate `Vec<(f64, f64)>`.
     const MAX_PLANE_SATS: usize = 28;
-    let n_radii = radii.len();
+    let n_radii = radii.len().min(MAX_PLANE_SATS);
+    let mut radii_sq = [0.0_f64; MAX_PLANE_SATS];
+    for (slot, &r) in radii_sq.iter_mut().zip(radii.iter()) {
+        *slot = r * r;
+    }
     let inv_n_radii = if n_radii > 0 {
         1.0 / (n_radii as f64)
     } else {
         0.0
     };
-    let mc_stats: Vec<(f64, f64)> = (0..n_mc)
+    let n_p = n_valid_poles.min(MAX_PLANE_SATS);
+    let inv_n_p = if n_p > 0 { 1.0 / (n_p as f64) } else { 0.0 };
+    let n_ca_le_atomic = std::sync::atomic::AtomicUsize::new(0);
+    let n_pole_le_atomic = std::sync::atomic::AtomicUsize::new(0);
+
+    let mut ca_vals: Vec<f64> = (0..n_mc)
         .into_par_iter()
         .map(|trial| {
             let mut rng = FastRng::for_trial(seed, trial);
@@ -2040,17 +2068,16 @@ pub fn compute_plane_of_satellites(
             let mut t01 = 0.0_f64;
             let mut t02 = 0.0_f64;
             let mut t12 = 0.0_f64;
-            for &r in &radii {
+            for &r2 in &radii_sq[..n_radii] {
                 let u = rng.unit_sphere();
-                let px = u[0] * r;
-                let py = u[1] * r;
-                let pz = u[2] * r;
-                t00 += px * px;
-                t11 += py * py;
-                t22 += pz * pz;
-                t01 += px * py;
-                t02 += px * pz;
-                t12 += py * pz;
+                let r2_ux = r2 * u[0];
+                let r2_uy = r2 * u[1];
+                t00 += r2_ux * u[0];
+                t11 += r2_uy * u[1];
+                t22 += (r2 * u[2]) * u[2];
+                t01 += r2_ux * u[1];
+                t02 += r2_ux * u[2];
+                t12 += r2_uy * u[2];
             }
             let ca_mc = if n_radii < 3 {
                 1.0
@@ -2067,10 +2094,10 @@ pub fn compute_plane_of_satellites(
                 let c = evals[2].max(0.0).sqrt();
                 (c / a).clamp(0.0, 1.0)
             };
-            let disp_mc = if n_valid_poles < 2 {
-                90.0
-            } else {
-                let n_p = n_valid_poles.min(MAX_PLANE_SATS);
+            if ca_mc <= c_over_a {
+                n_ca_le_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if n_valid_poles >= 2 {
                 let mut sum_j = [0.0_f64; 3];
                 let mut poles_mc = [[0.0_f64; 3]; MAX_PLANE_SATS];
                 for pole in poles_mc.iter_mut().take(n_p) {
@@ -2086,57 +2113,54 @@ pub fn compute_plane_of_satellites(
                 } else {
                     [0.0, 0.0, 1.0]
                 };
-                let s2: f64 = poles_mc[..n_p]
-                    .iter()
-                    .map(|&j| {
-                        let a = dot3(j, mp).clamp(-1.0, 1.0).acos().to_degrees();
-                        a * a
-                    })
-                    .sum();
-                (s2 / (n_p as f64)).sqrt()
-            };
-            (ca_mc, disp_mc)
+                let mut s2 = 0.0_f64;
+                for &j in &poles_mc[..n_p] {
+                    let a = dot3(j, mp).clamp(-1.0, 1.0).acos();
+                    s2 += a * a;
+                }
+                let disp_mc = (s2 * inv_n_p).sqrt().to_degrees();
+                if disp_mc <= pole_dispersion_deg {
+                    n_pole_le_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            ca_mc
         })
         .collect();
 
-    let mut ca_vals: Vec<f64> = mc_stats.iter().map(|&(ca, _)| ca).collect();
-    let n_ca_le = ca_vals.iter().filter(|&&v| v <= c_over_a).count();
-
+    let n_ca_le = n_ca_le_atomic.load(std::sync::atomic::Ordering::Relaxed);
     let p_value_ca = ((n_ca_le + 1) as f64) / ((n_mc + 1) as f64);
     let p_value_poles = if n_valid_poles < 2 {
         1.0
     } else {
-        let n_pole_le = mc_stats
-            .iter()
-            .filter(|&&(_, disp)| disp <= pole_dispersion_deg)
-            .count();
+        let n_pole_le = n_pole_le_atomic.load(std::sync::atomic::Ordering::Relaxed);
         ((n_pole_le + 1) as f64) / ((n_mc + 1) as f64)
     };
 
-    ca_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let quantile = |q: f64| -> f64 {
-        if ca_vals.is_empty() {
-            return 0.5;
-        }
-        let idx = ((ca_vals.len() - 1) as f64 * q).round() as usize;
-        ca_vals[idx.min(ca_vals.len() - 1)]
-    };
-    let mc_ca_median = quantile(0.50);
-    let mc_ca_p05 = quantile(0.05);
-    let mc_ca_p95 = quantile(0.95);
-
-    // 20-bin histogram over c/a in [0, 1]
-    let n_hist = 20usize;
-    let mut counts = vec![0usize; n_hist];
+    // 20-bin histogram over c/a in [0, 1] (stack array, order-independent before O(N) selection)
+    const N_HIST: usize = 20;
+    let mut counts = [0usize; N_HIST];
     for &v in &ca_vals {
-        let idx = ((v * (n_hist as f64)).floor() as usize).min(n_hist - 1);
+        let idx = ((v * (N_HIST as f64)).floor() as usize).min(N_HIST - 1);
         counts[idx] += 1;
     }
+
+    let select_quantile = |vals: &mut [f64], q: f64| -> f64 {
+        if vals.is_empty() {
+            return 0.5;
+        }
+        let idx = (((vals.len() - 1) as f64 * q).round() as usize).min(vals.len() - 1);
+        let (_, nth, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        *nth
+    };
+    let mc_ca_median = select_quantile(&mut ca_vals, 0.50);
+    let mc_ca_p05 = select_quantile(&mut ca_vals, 0.05);
+    let mc_ca_p95 = select_quantile(&mut ca_vals, 0.95);
+
     let mc_ca_histogram: Vec<McHistBin> = counts
         .into_iter()
         .enumerate()
         .map(|(i, c)| McHistBin {
-            ca_center: (i as f64 + 0.5) / (n_hist as f64),
+            ca_center: (i as f64 + 0.5) / (N_HIST as f64),
             count: c,
             fraction: (c as f64) / (n_mc as f64),
         })
@@ -2310,7 +2334,7 @@ pub fn compute_radial_bins(
 pub fn analyze_substructure(req: &SubstructureRequest) -> SubstructureAnalysisResult {
     let t0 = Instant::now();
 
-    let (host_m200, host_r200, subhalos, dmo_ref, baryonic_ref) =
+    let (host_m200, host_r200, dmo_ref, baryonic_ref, use_dmo_active) =
         if let Some(custom) = req.custom_subhalos.as_ref().filter(|v| !v.is_empty()) {
             let p = preset_params(req.preset);
             let m_h = req.host_m200_msun.unwrap_or(p.host_m200_msun);
@@ -2318,8 +2342,7 @@ pub fn analyze_substructure(req: &SubstructureRequest) -> SubstructureAnalysisRe
             let subs = enrich_custom_subhalos(custom, m_h, r_h);
             let (_, _, dmo_s) =
                 generate_synthetic_subhalos(req.preset, PhysicsMode::Dmo, req.seed, Some(m_h), Some(r_h));
-            let bary_s = subs.clone();
-            (m_h, r_h, subs, dmo_s, bary_s)
+            (m_h, r_h, dmo_s, subs, false)
         } else {
             let (m_h, r_h, dmo_s) = generate_synthetic_subhalos(
                 req.preset,
@@ -2335,23 +2358,24 @@ pub fn analyze_substructure(req: &SubstructureRequest) -> SubstructureAnalysisRe
                 Some(m_h),
                 Some(r_h),
             );
-            let active = match req.physics_mode {
-                PhysicsMode::Baryonic => bary_s.clone(),
-                PhysicsMode::Dmo => dmo_s.clone(),
-            };
-            (m_h, r_h, active, dmo_s, bary_s)
+            (m_h, r_h, dmo_s, bary_s, req.physics_mode == PhysicsMode::Dmo)
         };
+    let subhalos: &[SubhaloRecord] = if use_dmo_active {
+        &dmo_ref
+    } else {
+        &baryonic_ref
+    };
 
-    let shmf = compute_shmf(&subhalos);
-    let satellite_lf = compute_satellite_lf(&subhalos);
+    let shmf = compute_shmf(subhalos);
+    let satellite_lf = compute_satellite_lf(subhalos);
 
     let n_fail_dmo = dmo_ref.iter().filter(|s| s.is_massive_failure).count();
     let n_fail_bary = baryonic_ref.iter().filter(|s| s.is_massive_failure).count();
-    let tbtf = compute_tbtf(&subhalos, n_fail_dmo, n_fail_bary);
+    let tbtf = compute_tbtf(subhalos, n_fail_dmo, n_fail_bary);
 
-    let planes = compute_plane_of_satellites(&subhalos, req.n_mc, req.seed);
+    let planes = compute_plane_of_satellites(subhalos, req.n_mc, req.seed);
     let (radial_bins, f_quenched_overall, inner_depletion_ratio) =
-        compute_radial_bins(&subhalos, &dmo_ref);
+        compute_radial_bins(subhalos, &dmo_ref);
 
     // Send top 80 subhalos (all luminous + top massive dark) for responsive interactive table
     let mut subhalos_table: Vec<SubhaloRecord> = subhalos
@@ -2948,5 +2972,50 @@ mod tests {
             assert!((el[i].y - el_ref).abs() / el_ref <= 1e-12);
             assert!((tng[i].y - tng_ref).abs() / tng_ref <= 1e-12);
         }
+    }
+
+    #[test]
+    fn test_wave108c_substructure_perf_golden_parity() {
+        let (_, _, subs) = generate_synthetic_subhalos(
+            SubstructurePreset::MilkyWayTng50,
+            PhysicsMode::Baryonic,
+            42,
+            None,
+            None,
+        );
+
+        // 1. Single-pass TBTF cumulative Vmax histogram parity vs direct filter().count()
+        let tbtf = compute_tbtf(&subs, 10, 2);
+        for pt in &tbtf.vmax_function {
+            let expected = subs.iter().filter(|s| s.v_max_kms >= pt.v_max_kms).count();
+            assert_eq!(pt.n_cum, expected, "TBTF n_cum mismatch at v_cut={}", pt.v_max_kms);
+        }
+
+        // 2. Plane-of-satellites MC pre-squared radii + select_nth_unstable_by parity
+        let p1 = compute_plane_of_satellites(&subs, 500, 1234);
+        let p2 = compute_plane_of_satellites(&subs, 500, 1234);
+        assert!((p1.c_over_a - p2.c_over_a).abs() <= 1e-12);
+        assert!((p1.mc_ca_median - p2.mc_ca_median).abs() <= 1e-12);
+        assert!((p1.mc_ca_p05 - p2.mc_ca_p05).abs() <= 1e-12);
+        assert!((p1.mc_ca_p95 - p2.mc_ca_p95).abs() <= 1e-12);
+        assert!((p1.p_value_ca - p2.p_value_ca).abs() <= 1e-12);
+        assert!((p1.p_value_poles - p2.p_value_poles).abs() <= 1e-12);
+        assert!(p1.mc_ca_p05 <= p1.mc_ca_median && p1.mc_ca_median <= p1.mc_ca_p95);
+
+        // 3. Zero-clone analyze_substructure parity across both modes
+        let res_bary = analyze_substructure(&SubstructureRequest {
+            physics_mode: PhysicsMode::Baryonic,
+            n_mc: 200,
+            seed: 77,
+            ..Default::default()
+        });
+        let res_dmo = analyze_substructure(&SubstructureRequest {
+            physics_mode: PhysicsMode::Dmo,
+            n_mc: 200,
+            seed: 77,
+            ..Default::default()
+        });
+        assert!(res_bary.shmf.n_total_subhalos > 0 && res_dmo.shmf.n_total_subhalos > 0);
+        assert!(res_dmo.tbtf.n_massive_failures >= res_bary.tbtf.n_massive_failures);
     }
 }

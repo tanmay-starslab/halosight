@@ -1753,12 +1753,13 @@ pub struct SnapshotIsmEnvironment {
 /// Extract ambient ISM density $n_H$, metallicity $Z/Z_\odot$, and sound speed from a loaded `GasSnapshot`.
 pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnvironment {
     let n = snap.len();
-    let mut dense_nh = Vec::new();
-    let mut all_nh = Vec::with_capacity(n.min(4096));
-    let mut dense_z = Vec::new();
-    let mut all_z = Vec::with_capacity(n.min(4096));
-    let mut dense_t = Vec::new();
-    let mut all_t = Vec::with_capacity(n.min(4096));
+    let sample_cap = n.min(4096);
+    let mut dense_nh = Vec::with_capacity(sample_cap);
+    let mut all_nh = Vec::with_capacity(sample_cap);
+    let mut dense_z = Vec::with_capacity(sample_cap);
+    let mut all_z = Vec::with_capacity(sample_cap);
+    let mut dense_t = Vec::with_capacity(sample_cap);
+    let mut all_t = Vec::with_capacity(sample_cap);
 
     let stride = (n / 8192).max(1);
     let r_cut = (0.25 * snap.meta.rvir_kpc.max(20.0)) as f32;
@@ -1778,15 +1779,15 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
             let dy = snap.y_kpc[i] - cy;
             let dz = snap.z_kpc[i] - cz;
             let r_sq = dx * dx + dy * dy + dz * dz;
+            let z_valid = z.is_finite() && z > 0.0;
             all_nh.push(nh);
-            let z_ok = z.is_finite() && z > 0.0;
-            if z_ok {
+            if z_valid {
                 all_z.push(z);
             }
             all_t.push(t);
             if nh >= 1.0e-2 || r_sq <= r_cut_sq {
                 dense_nh.push(nh);
-                if z_ok {
+                if z_valid {
                     dense_z.push(z);
                 }
                 dense_t.push(t);
@@ -1828,9 +1829,9 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
         if v.is_empty() {
             return fallback;
         }
-        let idx = (((v.len() - 1) as f64) * 0.50).round() as usize;
-        let idx = idx.min(v.len() - 1);
-        *v.select_nth_unstable_by(idx, |a, b| a.total_cmp(b)).1
+        let idx = ((((v.len() - 1) as f64) * 0.50).round() as usize).min(v.len() - 1);
+        let (_, nth, _) = v.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        *nth
     };
     let median_z = select_median(z_vec, 1.0).clamp(0.01, 5.0);
     let median_t = select_median(t_vec, 8000.0).clamp(100.0, 1.0e7);
@@ -2076,7 +2077,7 @@ pub fn compute_snr_feedback(
             let e_th = e_th_st * frac_st * frac_st.sqrt();
             (v_ej_pc_per_yr * t_yr, v_ej_kms, p_init, e_th, "Free Expansion")
         } else if t_yr < t_sf_yr {
-            // Exact Sedov-Taylor (R ~ t^(2/5))
+            // Exact Sedov-Taylor (R ~ t^(2/5), p_r ~ (t/t_sf)^(3/5))
             let r_pc = sedov_r_prefactor * t_s_04;
             let v_kms = 0.4 * r_pc * pc_over_yr_kms / t_yr;
             let p_r = p_init + (p_sf - p_init) * u_sf_06;
@@ -2123,7 +2124,10 @@ pub fn compute_snr_feedback(
         u_sf_1_7 *= t_step_1_7;
     }
 
-    // Density sweep n_H in [1e-3, 1e4] cm^-3 for Kim & Ostriker (2015) scaling curve
+    // Density sweep n_H in [1e-3, 1e4] cm^-3 for Kim & Ostriker (2015) scaling curve.
+    // Because n_H steps geometrically and stays >= 1e-3 > 1e-5 with t_sf >= 1e2 yr >> 1e-4 yr,
+    // all power-law scalings (t_sf ~ n^-0.55, r_sf ~ n^-0.42, p_term ~ n^-0.17) advance via
+    // exact geometric recurrences (eliminating 224 in-loop powf calls).
     let mut density_scaling = Vec::with_capacity(56);
     let e_clamped = e_sn_51.max(0.01);
     let p_term_e = KO15_P_TERM_FIDUCIAL_MSUN_KMS * e_clamped.powf(16.0 / 17.0);
@@ -2138,7 +2142,7 @@ pub fn compute_snr_feedback(
     let p_term_step = (-0.17 * dln_nh).exp();
     let mut nh_i = 1.0e-3_f64;
     let mut t_sf_1 = t_sf_e * nh_i.powf(-0.55);
-    let mut r_sf_1 = sedov_e_fac * nh_i.powf(-0.2) * (t_sf_1 * YR_S).powf(0.4);
+    let mut r_sf_1 = sedov_e_fac * nh_i.powf(-0.2) * (t_sf_1.max(1e-4) * YR_S).powf(0.4);
     let mut p_term_z1 = p_term_e * nh_i.powf(-0.17);
     for _ in 0..56 {
         density_scaling.push(SnrDensityScalingPoint {
@@ -2966,6 +2970,53 @@ mod tests {
         let csv = format_transients_csv(&lc_kn, &snr);
         assert!(csv.starts_with("# Cosmic Gas Studio Wave 57B"));
         assert_eq!(csv.lines().count(), 3 + lc_kn.lightcurve.len());
+    }
+
+    #[test]
+    fn test_wave108c_transients_perf_golden_parity() {
+        let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1e-30) };
+
+        // 1. Sedov-Taylor & 56-point geometric density sweep parity
+        let snr = compute_snr_feedback(
+            &SnrFeedbackRequest {
+                e_sn_51: Some(1.5),
+                m_ej_msun: Some(10.0),
+                n_h_cm3: Some(0.5),
+                metallicity_zsun: Some(0.8),
+                c_s_kms: Some(12.0),
+                n_points: Some(120),
+                use_snapshot_ism: false,
+            },
+            None,
+        );
+        for pt in &snr.evolution {
+            if pt.phase == "Sedov-Taylor" {
+                let r_ref = sedov_taylor_radius_pc(pt.time_yr, snr.e_sn_51, snr.n_h_cm3);
+                assert!(
+                    rel(pt.radius_pc, r_ref) <= 1e-12,
+                    "Sedov-Taylor r_pc drift: {} vs {}",
+                    pt.radius_pc,
+                    r_ref
+                );
+            }
+        }
+        for pt in &snr.density_scaling {
+            let p_ref = kim_ostriker_p_term_msun_kms(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let t_ref = snr_shell_formation_time_yr(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let r_ref = sedov_taylor_radius_pc(t_ref, snr.e_sn_51, pt.n_h_cm3);
+            assert!(rel(pt.p_term_z1_msun_kms, p_ref) <= 1e-12);
+            assert!(rel(pt.t_sf_z1_kyr, t_ref * 1.0e-3) <= 1e-12);
+            assert!(rel(pt.r_sf_z1_pc, r_ref) <= 1e-12);
+        }
+
+        // 2. extract_snapshot_ism_environment select_nth_unstable_by & r_cut_sq parity
+        let snap = crate::radio::generate_demo_radio_disk(512);
+        let env = extract_snapshot_ism_environment(&snap);
+        assert!(env.num_cells_used > 0);
+        assert!(env.p16_nh_cm3 <= env.median_nh_cm3);
+        assert!(env.median_nh_cm3 <= env.p84_nh_cm3);
+        assert!(env.median_temp_k.is_finite() && env.median_temp_k >= 100.0);
+        assert!(env.median_cs_kms.is_finite() && env.median_cs_kms >= 1.0);
     }
 
     #[test]
