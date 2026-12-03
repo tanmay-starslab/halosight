@@ -1,4 +1,5 @@
 import type { IconName } from '../components/IconSprite';
+import { registerLabsHubCatalog } from '../state/shortcutsStore';
 
 export type LabsHubCategoryId =
   | 'all'
@@ -143,6 +144,7 @@ export type LabHubActionKey =
   | 'onToggleNotebookConsole'
   | 'onOpenAgentDashboard'
   | 'onToggleLocalTerminal'
+  | 'onOpenLocalDataBrowser'
   | 'onOpenUpstreamDynamicsWorkbench'
   | 'onStartMissionBeginnerHalo'
   | 'onStartMissionFitsGalaxy';
@@ -1153,6 +1155,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['open', 'hdf5', 'fits', 'npz', 'tng', 'cutout', 'snapshot'],
   },
   {
+    id: 'local-data-browser',
+    actionKey: 'onOpenLocalDataBrowser',
+    title: 'Universal Local Data Browser',
+    description: 'Browse confined /home, /scratch, and CGS_DATA_DIR directories and open HDF5, FITS, CSV/DAT, or yt snapshots in one click.',
+    category: 'data-compute',
+    icon: 'folder-layers',
+    keywords: ['browse', 'local', 'data', 'picker', 'hpc', 'scratch', 'home', 'hdf5', 'fits', 'csv', 'dat', 'yt', 'snapshot'],
+  },
+  {
     id: 'universal-importer',
     actionKey: 'onOpenUniversalImporter',
     title: 'Import Simulation',
@@ -1314,6 +1325,9 @@ export function filterLabsHubEntries(
 }
 
 export const LABS_HUB_PANEL_ID = 'labs-hub-panel';
+
+// Hydrate shortcutsStore with the full catalog once this lazy chunk loads.
+registerLabsHubCatalog(LABS_HUB_CATALOG);
 
 export function labsHubTabId(category: LabsHubCategoryId): string {
   return `labs-hub-tab-${category}`;

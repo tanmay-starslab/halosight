@@ -6,7 +6,7 @@
  * Python (`.py`), Jupyter Notebook (`.ipynb`, nbformat 4.5), and Batch Sweep compilers.
  */
 
-import { API_BASE } from '../api/client';
+import { API_BASE } from '../api/coreClient';
 import { APP_VERSION } from '../data/catalog';
 
 export type MacroParamKind = 'string' | 'integer' | 'float' | 'boolean';

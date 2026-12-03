@@ -111,6 +111,7 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenAgentDashboard?: () => void;
   onToggleLocalTerminal?: () => void;
+  onOpenLocalDataBrowser?: () => void;
   onOpenUpstreamDynamicsWorkbench?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
@@ -505,6 +506,15 @@ export class CommandPalette {
       'local terminal shell cli bash python squeue slurm drawer ctrl backtick artifact',
       29,
       () => this.extraActions.onToggleLocalTerminal?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Universal Local Data Browser & HPC Picker',
+      'Browse confined local/HPC directories (/home, /scratch, CGS_DATA_DIR) and open datasets in yt, Spectroscopy, Dynamics, or JWST/SED',
+      'local data browser picker hpc scratch home cgs_data_dir browse hdf5 h5 fits csv dat yt snapshot open workbench',
+      30,
+      () => this.extraActions.onOpenLocalDataBrowser?.(),
     );
     this.pushItem(
       items,
