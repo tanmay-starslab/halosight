@@ -242,7 +242,8 @@ pub struct PyigmToolkitResult {
 /// Dimensionless Hubble parameter `E(z) = H(z) / H_0` for flat LambdaCDM.
 #[inline]
 pub fn hubble_e(z: f64) -> f64 {
-    let zp1 = 1.0 + z;
+    let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
+    let zp1 = 1.0 + z_safe;
     (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt()
 }
 
@@ -250,15 +251,17 @@ pub fn hubble_e(z: f64) -> f64 {
 /// (Bahcall & Peebles 1969).
 #[inline]
 pub fn absorption_dx_dz(z: f64) -> f64 {
-    let zp1 = 1.0 + z;
-    (zp1 * zp1) / hubble_e(z)
+    let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
+    let zp1 = 1.0 + z_safe;
+    (zp1 * zp1) / hubble_e(z_safe)
 }
 
 /// Proper line-of-sight path length derivative `dl_p / dz` in proper Mpc.
 #[inline]
 pub fn dl_proper_dz_pmpc(z: f64) -> f64 {
+    let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
     let d_h_mpc = C_KMS / H0_KMS_MPC;
-    d_h_mpc / ((1.0 + z) * hubble_e(z))
+    d_h_mpc / ((1.0 + z_safe) * hubble_e(z_safe))
 }
 
 /// Classify a `log10(N_HI / cm^-2)` value into its standard IGM/CGM regime.
@@ -284,12 +287,13 @@ pub fn eval_log_f_nx(
     dpl_beta_1: f64,
     dpl_beta_2: f64,
 ) -> f64 {
+    let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
     match model {
-        CddfModel::Prochaska2014 => eval_prochaska14_log_f_nx(log_nhi, z, gamma_z),
-        CddfModel::Inoue2014 => eval_inoue14_log_f_nx(log_nhi, z),
+        CddfModel::Prochaska2014 => eval_prochaska14_log_f_nx(log_nhi, z_safe, gamma_z),
+        CddfModel::Inoue2014 => eval_inoue14_log_f_nx(log_nhi, z_safe),
         CddfModel::DoublePowerLaw => eval_double_power_law_log_f_nx(
             log_nhi,
-            z,
+            z_safe,
             gamma_z,
             dpl_log_n_star,
             dpl_beta_1,
@@ -414,10 +418,19 @@ fn eval_double_power_law_log_f_nx(
 /// in proper Mpc: `lambda_mfp(z) = 37 * ((1+z) / 5)^(-5.4)` (smoothly capped at low `z`
 /// where horizon/recombination limits apply so values stay finite and physically sensible).
 pub fn lambda_mfp_worseck14_pmpc(z: f64) -> f64 {
-    let raw = 37.0 * ((1.0 + z) / 5.0).powf(-5.4);
+    let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
     // Smooth harmonic cap against the Hubble horizon c / H(z)
-    let horizon_pmpc = C_KMS / (H0_KMS_MPC * hubble_e(z));
-    (raw * horizon_pmpc) / (raw + horizon_pmpc)
+    let horizon_pmpc = C_KMS / (H0_KMS_MPC * hubble_e(z_safe));
+    let raw = 37.0 * ((1.0 + z_safe) / 5.0).powf(-5.4);
+    if !raw.is_finite() || raw <= 0.0 {
+        return horizon_pmpc;
+    }
+    let combined = (raw * horizon_pmpc) / (raw + horizon_pmpc);
+    if combined.is_finite() {
+        combined
+    } else {
+        horizon_pmpc
+    }
 }
 
 /// Integrate `l(X) = integral f(N_HI, X) dN_HI` between `log_n_lo` and `log_n_hi`
@@ -1285,5 +1298,29 @@ mod tests {
         assert!(!json_str.contains("/usr/bin/"));
         assert!(!json_str.contains("/home/"));
         assert!(!json_str.contains("python_executable"));
+    }
+
+    #[test]
+    fn a56a_23_public_cosmology_mfp_cddf_guard_invalid_z() {
+        let bad_zs = [-1.0, -2.5, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        for &z in &bad_zs {
+            let e = hubble_e(z);
+            let dxdz = absorption_dx_dz(z);
+            let dlp = dl_proper_dz_pmpc(z);
+            let mfp = lambda_mfp_worseck14_pmpc(z);
+            assert!(e.is_finite() && e > 0.0, "hubble_e({z}) = {e}");
+            assert!(dxdz.is_finite() && dxdz > 0.0, "absorption_dx_dz({z}) = {dxdz}");
+            assert!(dlp.is_finite() && dlp > 0.0, "dl_proper_dz_pmpc({z}) = {dlp}");
+            assert!(mfp.is_finite() && mfp > 0.0, "lambda_mfp({z}) = {mfp}");
+
+            for model in [
+                CddfModel::Prochaska2014,
+                CddfModel::Inoue2014,
+                CddfModel::DoublePowerLaw,
+            ] {
+                let lf = eval_log_f_nx(model, 17.2, z, 1.5, 20.5, 1.4, 2.8);
+                assert!(lf.is_finite(), "eval_log_f_nx({model:?}, z={z}) = {lf}");
+            }
+        }
     }
 }

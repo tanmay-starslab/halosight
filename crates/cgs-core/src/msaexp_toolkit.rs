@@ -901,11 +901,15 @@ pub fn validate_request(req: &MsaexpToolkitRequest) -> Result<(), String> {
                     req.grating.label()
                 ));
             }
-            if !f[i].is_finite() {
-                return Err(format!("custom_flux_ujy[{i}] must be finite"));
+            if !f[i].is_finite() || f[i].abs() > 1e12 {
+                return Err(format!(
+                    "custom_flux_ujy[{i}] must be finite and within [-1e12, 1e12] uJy"
+                ));
             }
-            if !e[i].is_finite() || e[i] <= 0.0 {
-                return Err(format!("custom_err_ujy[{i}] must be finite and > 0"));
+            if !e[i].is_finite() || !(1e-9..=1e12).contains(&e[i]) {
+                return Err(format!(
+                    "custom_err_ujy[{i}] must be finite and within [1e-9, 1e12] uJy"
+                ));
             }
             if i > 0 && w[i] <= w[i - 1] {
                 return Err("custom_wave_um must be strictly increasing".to_string());
@@ -933,6 +937,51 @@ fn igm_lyman_transmission(wave_um: f64, z: f64) -> f64 {
         let tau = (0.0036 * (1.0 + z).powf(3.46)).min(12.0);
         (-tau).exp().max(0.01)
     }
+}
+
+/// Abramowitz & Stegun (1964) Eq. 7.1.26 error function `erf(x)` (max error < 1.5e-7).
+#[inline]
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    let y = 1.0
+        - (((((1.061_405_429 * t - 1.453_152_027) * t + 1.421_413_741) * t - 0.284_496_736) * t
+            + 0.254_829_592)
+            * t)
+            * (-ax * ax).exp();
+    sign * y
+}
+
+/// Pixel bin edges `[w_lo, w_hi]` for pixel `i` on a strictly increasing wavelength grid.
+#[inline]
+fn pixel_bin_edges(wave: &[f64], i: usize) -> (f64, f64) {
+    let n = wave.len();
+    if n <= 1 {
+        return (wave[0] - 0.5e-3, wave[0] + 0.5e-3);
+    }
+    let w_lo = if i == 0 {
+        wave[0] - 0.5 * (wave[1] - wave[0])
+    } else {
+        0.5 * (wave[i - 1] + wave[i])
+    };
+    let w_hi = if i + 1 == n {
+        wave[n - 1] + 0.5 * (wave[n - 1] - wave[n - 2])
+    } else {
+        0.5 * (wave[i] + wave[i + 1])
+    };
+    (w_lo, w_hi)
+}
+
+/// Pixel-bin-averaged unit-area Gaussian:
+/// `(1 / dw_i) * int_{w_lo}^{w_hi} N(w; mu, sigma) dw`.
+/// Strictly conserves integrated line flux even when `dw >> sigma` on undersampled gratings.
+#[inline]
+fn bin_averaged_gaussian(w_lo: f64, w_hi: f64, mu: f64, inv_sqrt2_sig: f64) -> f64 {
+    let dw = (w_hi - w_lo).max(1e-12);
+    let cdf_hi = 0.5 * erf_approx((w_hi - mu) * inv_sqrt2_sig);
+    let cdf_lo = 0.5 * erf_approx((w_lo - mu) * inv_sqrt2_sig);
+    ((cdf_hi - cdf_lo) / dw).max(0.0)
 }
 
 /// Synthesize a 2D rectified NIRSpec MSA cutout and perform Horne (1986) optimal
@@ -998,12 +1047,13 @@ fn synthesize_and_extract_1d(
         let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
 
         let area_ujy_um = line_flux_1e18_to_area_ujy_um(line_flux, obs_w);
-        let amp_ujy = area_ujy_um / ((2.0 * PI).sqrt() * sig_tot);
+        let inv_sqrt2_sig = 1.0 / (std::f64::consts::SQRT_2 * sig_tot);
+        let half_win = 6.0 * sig_tot;
 
-        for i in 0..n_w {
-            let dx = (wave[i] - obs_w) / sig_tot;
-            if dx.abs() < 6.0 {
-                f_true[i] += amp_ujy * (-0.5 * dx * dx).exp();
+        for (i, slot) in f_true.iter_mut().enumerate().take(n_w) {
+            let (w_lo, w_hi) = pixel_bin_edges(&wave, i);
+            if w_hi >= obs_w - half_win && w_lo <= obs_w + half_win {
+                *slot += area_ujy_um * bin_averaged_gaussian(w_lo, w_hi, obs_w, inv_sqrt2_sig);
             }
         }
     }
@@ -1387,16 +1437,18 @@ fn fit_at_redshift(
             let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
             let sig_vel = obs_w * (velocity_disp_kms / C_KMS);
             let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
-            let inv_sig = 1.0 / sig_tot;
-            let norm = 1.0 / ((2.0 * PI).sqrt() * sig_tot);
+            let inv_sqrt2_sig = 1.0 / (std::f64::consts::SQRT_2 * sig_tot);
             let half_win = 6.0 * sig_tot;
-            let i_lo = wave.partition_point(|&w| w < obs_w - half_win);
-            let i_hi = wave.partition_point(|&w| w <= obs_w + half_win);
+            let i_lo = wave
+                .partition_point(|&w| w < obs_w - half_win)
+                .saturating_sub(1);
+            let i_hi = (wave.partition_point(|&w| w <= obs_w + half_win) + 1).min(n_w);
             let val_off = ws.line_vals.len();
-            for &w in &wave[i_lo..i_hi] {
-                let dx = (w - obs_w) * inv_sig;
-                if dx.abs() < 6.0 {
-                    ws.line_vals.push(norm * (-0.5 * dx * dx).exp());
+            for i in i_lo..i_hi {
+                let (w_lo, w_hi) = pixel_bin_edges(wave, i);
+                if w_hi >= obs_w - half_win && w_lo <= obs_w + half_win {
+                    ws.line_vals
+                        .push(bin_averaged_gaussian(w_lo, w_hi, obs_w, inv_sqrt2_sig));
                 } else {
                     ws.line_vals.push(0.0);
                 }
@@ -1623,6 +1675,9 @@ fn fit_at_redshift(
     for i in 0..n_w {
         let resid = (flux[i] - ws.model_buf[i]) * ctx.inv_err[i];
         chi2 += resid * resid;
+    }
+    if !chi2.is_finite() {
+        chi2 = 1.0e30;
     }
 
     let model = if compute_full_outputs {
@@ -1917,9 +1972,16 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
     pz_raw.push((z_best, chi2_min));
     pz_raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
+    let chi2_min_safe = if chi2_min.is_finite() { chi2_min } else { 0.0 };
     let mut unnorm_pdf: Vec<f64> = pz_raw
         .iter()
-        .map(|&(_, c2)| (-0.5 * (c2 - chi2_min).max(0.0)).exp())
+        .map(|&(_, c2)| {
+            if c2.is_finite() {
+                (-0.5 * (c2 - chi2_min_safe).max(0.0)).exp()
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     // Trapezoidal integral of p(z)
@@ -2349,5 +2411,60 @@ mod tests {
         assert!((ceers_override.true_redshift - 2.55).abs() < 1e-9);
         assert!((ceers_override.snr_continuum - 40.0).abs() < 1e-9);
         assert!((ceers_override.dust_ebv - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a56a_15_bin_averaged_gaussian_conserves_flux_on_undersampled_grating() {
+        // G235M has dw ~ 0.00291 um; at lsf_scale = 2.5, v_disp = 20 km/s, sigma_tot ~ 0.00043 um
+        // (dw / sigma_tot ~ 6.8). Point sampling lost 98.3% flux between pixels and overshot 270% on-pixel.
+        let wave = nirspec_wave_grid_um(NirspecGrating::G235mF170lp);
+        let mid = wave.len() / 2;
+        let obs_w_on_pix = wave[mid];
+        let obs_w_mid_pix = 0.5 * (wave[mid] + wave[mid + 1]);
+
+        for &obs_w in &[obs_w_on_pix, obs_w_mid_pix] {
+            let r_eff = nirspec_lsf_r(NirspecGrating::G235mF170lp, obs_w, 2.5);
+            let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
+            let sig_vel = obs_w * (20.0 / C_KMS);
+            let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt();
+            let inv_sqrt2_sig = 1.0 / (std::f64::consts::SQRT_2 * sig_tot);
+
+            let mut integral = 0.0;
+            for i in 0..wave.len() {
+                let (w_lo, w_hi) = pixel_bin_edges(&wave, i);
+                integral += bin_averaged_gaussian(w_lo, w_hi, obs_w, inv_sqrt2_sig) * (w_hi - w_lo);
+            }
+            assert!(
+                (integral - 1.0).abs() < 1.0e-5,
+                "bin-averaged Gaussian must conserve unit area at obs_w={obs_w:.5} (got {integral:.8})"
+            );
+        }
+    }
+
+    #[test]
+    fn a56a_28_custom_flux_bounds_prevent_overflow() {
+        let wave = nirspec_wave_grid_um(NirspecGrating::PrismClear);
+        let n = wave.len();
+        let bad_flux = MsaexpToolkitRequest {
+            custom_wave_um: Some(wave.clone()),
+            custom_flux_ujy: Some(vec![1.0e200; n]),
+            custom_err_ujy: Some(vec![1.0; n]),
+            ..Default::default()
+        };
+        assert!(
+            run_msaexp_toolkit(&bad_flux).is_err(),
+            "extreme custom_flux_ujy (> 1e12) must be rejected"
+        );
+
+        let bad_err = MsaexpToolkitRequest {
+            custom_wave_um: Some(wave),
+            custom_flux_ujy: Some(vec![1.0; n]),
+            custom_err_ujy: Some(vec![1.0e-20; n]),
+            ..Default::default()
+        };
+        assert!(
+            run_msaexp_toolkit(&bad_err).is_err(),
+            "sub-1e-9 custom_err_ujy must be rejected"
+        );
     }
 }
