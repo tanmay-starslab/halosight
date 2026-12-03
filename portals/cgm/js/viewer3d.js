@@ -877,7 +877,7 @@ vec3 starAt(vec3 p, int l) {`)
       `if (starOn && uStarFloor > 0.0) { float s0 = max(star.r, max(star.g, star.b)); star *= smoothstep(uStarFloor, 3.0 * uStarFloor, s0); }
   if (starOn && uStarCrisp != 1.0) {
     float sMax = max(star.r, max(star.g, star.b));
-    float crispGain = clamp(uStarCrisp, 0.5, 2.0);
+    float crispGain = clamp(uStarCrisp, 0.2, 2.5);
     if (sMax > 1e-4) {
       float lift = pow(clamp(sMax, 0.0, 1.0), mix(1.0, 0.82, clamp(crispGain - 1.0, -0.5, 1.0)));
       star = clamp(star * (lift / sMax), 0.0, 1.0);
@@ -916,9 +916,57 @@ vec3 starAt(vec3 p, int l) {`)
   const moveRT = new T.WebGLRenderTarget(1, 1, {type: accType, format: T.RGBAFormat, depthBuffer: false, stencilBuffer: false,
     minFilter: T.LinearFilter, magFilter: T.LinearFilter, generateMipmaps: false});
   const blitScene = new T.Scene(), blitCam = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-  const blitMat = new T.ShaderMaterial({uniforms: {uTex: {value: accRT.texture}}, depthTest: false, depthWrite: false,
+  const blitMat = new T.ShaderMaterial({
+    uniforms: {
+      uTex: {value: accRT.texture},
+      uExposure: {value: 1.0},
+      uContrast: {value: 1.0},
+      uSaturation: {value: 1.0},
+      uToneMode: {value: 0},
+      uBloomStr: {value: 0.0},
+      uBloomThr: {value: 0.72},
+      uTexel: {value: new T.Vector2(1 / 512, 1 / 512)},
+    },
+    depthTest: false,
+    depthWrite: false,
     vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-    fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`, glslVersion: T.GLSL3});
+    fragmentShader: `uniform sampler2D uTex;
+uniform float uExposure, uContrast, uSaturation, uBloomStr, uBloomThr;
+uniform int uToneMode;
+uniform vec2 uTexel;
+in vec2 vUv;
+out vec4 o;
+vec3 acesFilm(vec3 x) {
+  const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+vec3 bloomTap(vec2 uv) {
+  vec3 c = texture(uTex, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  return c * smoothstep(uBloomThr, uBloomThr + 0.25, l);
+}
+void main() {
+  vec3 col = texture(uTex, vUv).rgb;
+  if (uBloomStr > 0.005) {
+    vec2 t1 = uTexel * 2.5, t2 = uTexel * 5.5;
+    vec3 glow = (
+      bloomTap(vUv + vec2( t1.x,  0.0)) + bloomTap(vUv + vec2(-t1.x,  0.0)) +
+      bloomTap(vUv + vec2( 0.0,  t1.y)) + bloomTap(vUv + vec2( 0.0, -t1.y)) +
+      bloomTap(vUv + vec2( t2.x,  t2.y)) + bloomTap(vUv + vec2(-t2.x,  t2.y)) +
+      bloomTap(vUv + vec2( t2.x, -t2.y)) + bloomTap(vUv + vec2(-t2.x, -t2.y))
+    ) * 0.125;
+    col += glow * (uBloomStr * 0.65);
+  }
+  col *= uExposure;
+  if (uToneMode == 2) col = acesFilm(col);
+  else if (uToneMode == 1) col = col / (vec3(1.0) + col);
+  col = (col - 0.5) * uContrast + 0.5;
+  float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  col = mix(vec3(luma), col, uSaturation);
+  o = vec4(clamp(col, 0.0, 1.0), 1.0);
+}`,
+    glslVersion: T.GLSL3,
+  });
   const blitGeom = new T.PlaneGeometry(2, 2);
   blitScene.add(new T.Mesh(blitGeom, blitMat));
   const ACC_N = 8, SUB = Array.from({length: ACC_N}, (_, i) => i ? [((0.5 + i * 0.7548776662) % 1) - 0.5, ((0.5 + i * 0.5698402910) % 1) - 0.5] : [0, 0]);   // R2 sequence, px
@@ -1652,14 +1700,14 @@ vec3 starAt(vec3 p, int l) {`)
     if (Number.isFinite(+mu0Val) && mu0Val) layer.mu0 = Math.min(28, Math.max(14, +mu0Val));
     if (Number.isFinite(+o.gasMix) && o.gasMix !== null && o.gasMix !== undefined) layer.gasMix = Math.min(1, Math.max(0, +o.gasMix));
     const crispVal = o.crispness ?? o.starCrispness;
-    if (Number.isFinite(+crispVal) && crispVal !== null && crispVal !== undefined) layer.starCrispness = Math.min(2.0, Math.max(0.5, +crispVal));
+    if (Number.isFinite(+crispVal) && crispVal !== null && crispVal !== undefined) layer.starCrispness = Math.min(2.5, Math.max(0.2, +crispVal));
     const ptVal = o.pointSize ?? o.starPointSize;
     if (Number.isFinite(+ptVal) && ptVal !== null && ptVal !== undefined) {
-      layer.starPointSize = Math.min(2.0, Math.max(0.5, +ptVal));
+      layer.starPointSize = Math.min(3.0, Math.max(0.5, +ptVal));
       studioStarPointSize = layer.starPointSize;
     }
     const bloomVal = o.bloomStrength ?? o.starBloom;
-    if (Number.isFinite(+bloomVal) && bloomVal !== null && bloomVal !== undefined) layer.starBloom = Math.min(1.0, Math.max(0, +bloomVal));
+    if (Number.isFinite(+bloomVal) && bloomVal !== null && bloomVal !== undefined) layer.starBloom = Math.min(1.5, Math.max(0, +bloomVal));
     q("#v3-stars").checked = layer.stars; if (q("#v3-dust")) q("#v3-dust").checked = layer.dust;
     if (q("#v3-dust-law")) q("#v3-dust-law").value = layer.dustLaw;
     q("#v3-starmix").value = layer.starMix; q("#v3-starmix-o").textContent = layer.starMix.toFixed(2);
@@ -1938,7 +1986,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
     if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
-    if (U.uStarBloom) U.uStarBloom.value = layer.starBloom;
+    if (U.uStarBloom) U.uStarBloom.value = Math.max(layer.starBloom, Number.isFinite(+studioPostFx.bloomStrength) ? Math.max(0, Math.min(1.5, +studioPostFx.bloomStrength)) : 0);
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
     const c = camera.position; U.uCamDisk.value.set(c.dot(Xv), c.dot(Yv), c.dot(Lv)); if (exact) U.uFrame.value = (++frameNo) % 1024;
@@ -1946,7 +1994,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (U.uCamDir) { _vdScratch.subVectors(controls.target, c); if (_vdScratch.lengthSq() < 1e-8) _vdScratch.set(0, 0, -1); else _vdScratch.normalize(); U.uCamDir.value.set(_vdScratch.dot(Xv), _vdScratch.dot(Yv), _vdScratch.dot(Lv)); }
     if (U.uDepthBounds) U.uDepthBounds.value.set(depthBounds[0], depthBounds[1]);
     U.uGasMix.value = (species || mode === "emission") ? layer.gasMix : 0; U.uStarMix.value = layer.stars ? layer.starMix : 0;
-    U.uStarQ.value = layer.Q; U.uStarSat.value = layer.sat * (Number.isFinite(+studioPostFx.saturation) ? +studioPostFx.saturation : 1.0); U.uStarS0.value = 10 ** (0.4 * (MU_ZERO - mu0Eff())); U.uStarBal.value.set(...layer.balance);
+    U.uStarQ.value = layer.Q; U.uStarSat.value = layer.sat; U.uStarS0.value = 10 ** (0.4 * (MU_ZERO - mu0Eff())); U.uStarBal.value.set(...layer.balance);
     if (guides.visible) guideFit();
     selUniforms();
     renderer.getDrawingBufferSize(accSize);
@@ -1957,19 +2005,27 @@ vec3 starAt(vec3 p, int l) {`)
     U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, Math.max(0.25, effectiveStarLodC()));
     const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0);
     U.uNear.value.set(0.35 * nearD, nearD);
+    const hasShaderPostFx =
+      Math.abs(blitMat.uniforms.uExposure.value - 1) > 1e-3 ||
+      Math.abs(blitMat.uniforms.uContrast.value - 1) > 1e-3 ||
+      Math.abs(blitMat.uniforms.uSaturation.value - 1) > 1e-3 ||
+      blitMat.uniforms.uToneMode.value !== 0 ||
+      blitMat.uniforms.uBloomStr.value > 0.005;
     if (exact && !isSoftGL) {
       if (accRT.width !== accSize.x || accRT.height !== accSize.y) { accRT.setSize(accSize.x, accSize.y); accK = 0; }
       const k = accK, [sx, sy] = SUB[k % ACC_N]; U.uSub.value.set(2 * sx / accSize.x, 2 * sy / accSize.y); U.uAccW.value = 1 / (k + 1);
       renderer.setRenderTarget(accRT); if (k === 0) renderer.clear(true, false, false);
       renderer.autoClear = false; renderer.render(volScene, camera); renderer.setRenderTarget(null);
       blitMat.uniforms.uTex.value = accRT.texture;
+      blitMat.uniforms.uTexel.value.set(1 / Math.max(1, accSize.x), 1 / Math.max(1, accSize.y));
       renderer.autoClear = true; renderer.render(blitScene, blitCam); accK = k + 1;
-    } else if (useMoveRT) {
+    } else if (useMoveRT || (hasShaderPostFx && accSize.x > 1 && accSize.y > 1)) {
       const mw = Math.max(1, Math.round(accSize.x * moveScale)), mh = volH;
       if (moveRT.width !== mw || moveRT.height !== mh) moveRT.setSize(mw, mh);
       U.uSub.value.set(0, 0); U.uAccW.value = 1;
       renderer.setRenderTarget(moveRT); renderer.autoClear = true; renderer.render(volScene, camera); renderer.setRenderTarget(null);
       blitMat.uniforms.uTex.value = moveRT.texture;
+      blitMat.uniforms.uTexel.value.set(1 / Math.max(1, mw), 1 / Math.max(1, mh));
       renderer.autoClear = true; renderer.render(blitScene, blitCam);
       blitMat.uniforms.uTex.value = accRT.texture;
     } else { U.uSub.value.set(0, 0); U.uAccW.value = 1; renderer.autoClear = true; renderer.render(volScene, camera); }
@@ -2152,7 +2208,10 @@ vec3 starAt(vec3 p, int l) {`)
       if (side.length() < 1e-6) side = new T.Vector3(1, 0, 0).cross(n); side.normalize();
       let up = Lv.clone().sub(side.clone().multiplyScalar(Lv.dot(side))); if (up.length() < 1e-6) up = n.clone(); up.normalize();
       goTo(c.clone().addScaledVector(side, Math.max(D, 1100)), c, up); }
-    else goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
+    else {
+      if (orthoCam) { orthoCam.zoom = 1; orthoCam.updateProjectionMatrix(); }
+      goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
+    }
     return true;
   }
   camera.position.copy(DEF_DIR.clone().multiplyScalar(DEF_D)); camera.up.copy(upFor(DEF_DIR)); camera.lookAt(0, 0, 0); controls.update(); lastH = hVis();
@@ -2656,8 +2715,24 @@ vec3 starAt(vec3 p, int l) {`)
     if (snap.transfer && typeof snap.transfer === "object") setTransfer(snap.transfer);
     if (snap.tf) setTf(snap.tf);
     if (snap.layers && typeof snap.layers === "object") {
-      setStars({on: snap.layers.stars, dust: snap.layers.dust, dustLaw: snap.layers.dustLaw, gasMix: snap.layers.gasMix, mix: snap.layers.starMix, mu0: snap.layers.mu0, Q: snap.layers.Q, sat: snap.layers.sat});
+      setStars({
+        on: snap.layers.stars,
+        dust: snap.layers.dust,
+        dustLaw: snap.layers.dustLaw,
+        dustStrength: snap.layers.dustStrength,
+        gasMix: snap.layers.gasMix,
+        mix: snap.layers.starMix,
+        mu0: snap.layers.mu0,
+        Q: snap.layers.Q,
+        sat: snap.layers.sat,
+        crispness: snap.layers.starCrispness,
+        pointSize: snap.layers.starPointSize,
+        bloomStrength: snap.layers.starBloom,
+      });
       setGuides({ring: snap.layers.guides, scale: snap.layers.scaleBar});
+    }
+    if (Array.isArray(snap.depthBounds) && snap.depthBounds.length === 2) {
+      setDepthBounds(+snap.depthBounds[0], +snap.depthBounds[1]);
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
@@ -2665,6 +2740,12 @@ vec3 starAt(vec3 p, int l) {`)
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
     if (snap.camera && typeof snap.camera === "object") {
+      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
+        setProjectionMode(snap.camera.projection);
+      }
+      if (Number.isFinite(+snap.camera.fov)) {
+        setFov(+snap.camera.fov);
+      }
       if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
       if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
       if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
@@ -3138,14 +3219,23 @@ vec3 starAt(vec3 p, int l) {`)
     const bloomThr = Number.isFinite(+studioPostFx.bloomThreshold) ? Math.max(0.2, Math.min(1.0, +studioPostFx.bloomThreshold)) : 0.72;
     const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0.0;
 
-    if (studioPostFx.toneMapping === "reinhard" && T.ReinhardToneMapping !== undefined) {
+    const toneMode = studioPostFx.toneMapping === "aces" ? 2 : studioPostFx.toneMapping === "reinhard" ? 1 : 0;
+    if (toneMode === 1 && T.ReinhardToneMapping !== undefined) {
       renderer.toneMapping = T.ReinhardToneMapping;
-    } else if (studioPostFx.toneMapping === "aces" && T.ACESFilmicToneMapping !== undefined) {
+    } else if (toneMode === 2 && T.ACESFilmicToneMapping !== undefined) {
       renderer.toneMapping = T.ACESFilmicToneMapping;
     } else if (T.NoToneMapping !== undefined) {
       renderer.toneMapping = T.NoToneMapping;
     }
     renderer.toneMappingExposure = exposure;
+
+    blitMat.uniforms.uExposure.value = exposure;
+    blitMat.uniforms.uContrast.value = contrast;
+    blitMat.uniforms.uSaturation.value = saturation;
+    blitMat.uniforms.uToneMode.value = toneMode;
+    blitMat.uniforms.uBloomStr.value = bloomStr;
+    blitMat.uniforms.uBloomThr.value = bloomThr;
+    if (U.uStarBloom) U.uStarBloom.value = Math.max(layer.starBloom, bloomStr);
 
     if (studioPostFx.backdrop === "pure-black") {
       U.uBg.value.set(0, 0, 0);
@@ -3161,20 +3251,7 @@ vec3 starAt(vec3 p, int l) {`)
       el.style.background = "#05070b";
     }
 
-    const bloomBoost = bloomStr > 0.01 ? 1 + bloomStr * Math.max(0.05, 1.15 - bloomThr) * 0.22 : 1;
-    const effBright = +(exposure * bloomBoost).toFixed(3);
-    const isNeutralFilter = Math.abs(effBright - 1) < 1e-3 && Math.abs(contrast - 1) < 1e-3 && Math.abs(saturation - 1) < 1e-3 && bloomStr <= 0.02;
-    if (isNeutralFilter) {
-      canvas.style.filter = "";
-    } else {
-      const filters = [`brightness(${effBright})`, `contrast(${contrast.toFixed(3)})`, `saturate(${saturation.toFixed(3)})`];
-      if (bloomStr > 0.02) {
-        const blurPx = (2 + bloomStr * 7).toFixed(1);
-        const glowAlpha = Math.min(0.65, bloomStr * 0.35).toFixed(2);
-        filters.push(`drop-shadow(0 0 ${blurPx}px rgba(255, 224, 165, ${glowAlpha}))`);
-      }
-      canvas.style.filter = filters.join(" ");
-    }
+    canvas.style.filter = "";
 
     if (vignette > 0.005) {
       const edgeAlpha = Math.min(0.88, vignette * 0.78).toFixed(3);
@@ -3183,7 +3260,6 @@ vec3 starAt(vec3 p, int l) {`)
     } else {
       vignetteOv.style.opacity = "0";
     }
-    if (U.uStarSat) U.uStarSat.value = layer.sat * saturation;
     render();
   }
 
@@ -3303,16 +3379,17 @@ vec3 starAt(vec3 p, int l) {`)
       const gasMix = Math.min(1, Math.max(0, (1 - blend) * 1.7));
       const starMix = Math.min(1, Math.max(0, blend * 1.8));
       const bright = Number.isFinite(+s.brightness) ? Math.max(0.2, Math.min(3.0, +s.brightness)) : 1.0;
-      const crisp = Number.isFinite(+s.crispness) ? Math.max(0.5, Math.min(2.0, +s.crispness)) : 1.0;
+      const crisp = Number.isFinite(+s.crispness) ? Math.max(0.2, Math.min(2.5, +s.crispness)) : 1.0;
       const mu0 = Math.max(14, Math.min(28, STAR_DEFAULT.mu0 + 2.5 * Math.log10(bright)));
       const Q = Math.max(0.5, Math.min(40, 8 * crisp));
       const dustStr = Number.isFinite(+s.dustStrength) ? Math.max(0, Math.min(2.0, +s.dustStrength)) : undefined;
-      const ptSize = Number.isFinite(+s.pointSize) ? Math.max(0.5, Math.min(2.0, +s.pointSize)) : undefined;
+      const ptSize = Number.isFinite(+s.pointSize) ? Math.max(0.5, Math.min(3.0, +s.pointSize)) : undefined;
       if (dustStr !== undefined) studioDustStrength = dustStr;
       if (ptSize !== undefined) studioStarPointSize = ptSize;
       setStars({
         on: s.starsVisible,
         dust: s.dustVisible,
+        ...(typeof s.dustLaw === "string" ? { dustLaw: s.dustLaw } : {}),
         gasMix,
         mix: starMix,
         mu0,
@@ -3458,12 +3535,18 @@ vec3 starAt(vec3 p, int l) {`)
       const ax = th ? Lv : orbitAxisVec();
       _spinOff.subVectors(camera.position, controls.target).applyAxisAngle(ax, ang);
       if (turntableSweepOn && !th) {
-        turntablePhase += Math.min(dt, 250) / 1000;
+        const dtSec = Math.min(dt, 250) / 1000;
+        turntablePhase += dtSec;
         _spinElevAxis.crossVectors(_spinOff, ax);
         if (_spinElevAxis.lengthSq() > 1e-6) {
           _spinElevAxis.normalize();
-          const elevDelta = Math.cos(turntablePhase * 0.9) * 0.0045;
-          _spinOff.applyAxisAngle(_spinElevAxis, elevDelta);
+          const curPolar = Math.acos(Math.max(-1, Math.min(1, _spinOff.dot(ax) / Math.max(_spinOff.length(), 1e-6))));
+          const rawDelta = Math.cos(turntablePhase * 0.9) * 0.27 * dtSec;
+          const nextPolar = Math.max(0.15, Math.min(Math.PI - 0.15, curPolar + rawDelta));
+          const elevDelta = nextPolar - curPolar;
+          if (Math.abs(elevDelta) > 1e-6) {
+            _spinOff.applyAxisAngle(_spinElevAxis, elevDelta);
+          }
         }
       }
       if (ax !== Lv) camera.up.applyAxisAngle(ax, ang).normalize();   // a tumble turns the whole view rigidly
