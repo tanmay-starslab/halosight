@@ -1,4 +1,5 @@
 import { store } from '../state/store';
+import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 
@@ -55,6 +56,7 @@ export class SplitPane {
   private lastSwapped: boolean | null = null;
   private onResizeCb?: () => void;
   private unsubStore: (() => void) | null = null;
+  private unsubWorkspace: (() => void) | null = null;
   private resizeTimer: number | null = null;
   private resizeRaf: number | null = null;
   private abortActiveDrag: (() => void) | null = null;
@@ -62,7 +64,8 @@ export class SplitPane {
     if (ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
     this.ratio = readPersistedSplitRatio();
     const cur = store.get();
-    this.applySizes(cur.layoutMode, cur.swapPanes);
+    const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+    this.applySizes(effectiveMode, cur.swapPanes);
     this.scheduleResizeTimeout();
   };
   private readonly onWindowResize = (): void => {
@@ -105,6 +108,7 @@ export class SplitPane {
     this.bindDrag();
     this.sync(store.get());
     this.unsubStore = store.subscribe((state) => this.sync(state));
+    this.unsubWorkspace = workspaceRouter.subscribe(() => this.sync(store.get()));
 
     window.addEventListener('storage', this.onWindowStorage);
     window.addEventListener('resize', this.onWindowResize);
@@ -170,7 +174,8 @@ export class SplitPane {
     this.ratio = clampSplitRatio(nextRatio);
     if (persist) persistSplitRatio(this.ratio);
     const cur = store.get();
-    this.applySizes(cur.layoutMode, cur.swapPanes);
+    const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+    this.applySizes(effectiveMode, cur.swapPanes);
     this.onResizeCb?.();
     this.scheduleResizeTimeout();
   }
@@ -193,7 +198,8 @@ export class SplitPane {
         if (rect.width <= 0) return;
         this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
       }
-      this.applySizes(cur.layoutMode, cur.swapPanes);
+      const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+      this.applySizes(effectiveMode, cur.swapPanes);
       this.onResizeCb?.();
     };
 
@@ -235,7 +241,7 @@ export class SplitPane {
 
     this.divider.addEventListener('keydown', (e) => {
       const cur = store.get();
-      if (cur.layoutMode !== 'split') return;
+      if (resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode) !== 'split') return;
       const vertical = this.isVerticalStack();
       const step = cur.swapPanes ? -0.02 : 0.02;
       const decKey = vertical ? 'ArrowUp' : 'ArrowLeft';
@@ -255,14 +261,15 @@ export class SplitPane {
   }
 
   private sync(state: StudioState): void {
-    const modeChanged = this.lastLayout !== null && this.lastLayout !== state.layoutMode;
+    const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), state.layoutMode);
+    const modeChanged = this.lastLayout !== null && this.lastLayout !== effectiveMode;
     const swapChanged = this.lastSwapped !== null && this.lastSwapped !== state.swapPanes;
-    this.applySizes(state.layoutMode, state.swapPanes);
+    this.applySizes(effectiveMode, state.swapPanes);
     if (modeChanged || swapChanged) {
-      this.triggerLayoutTransition(state.layoutMode);
+      this.triggerLayoutTransition(effectiveMode);
       this.scheduleResizeTimeout();
     }
-    this.lastLayout = state.layoutMode;
+    this.lastLayout = effectiveMode;
     this.lastSwapped = state.swapPanes;
     this.scheduleResizeRaf();
   }
@@ -343,6 +350,8 @@ export class SplitPane {
     this.clearResizeRaf();
     this.unsubStore?.();
     this.unsubStore = null;
+    this.unsubWorkspace?.();
+    this.unsubWorkspace = null;
     window.removeEventListener('storage', this.onWindowStorage);
     window.removeEventListener('resize', this.onWindowResize);
     this.el.remove();

@@ -811,9 +811,6 @@ export class ScaleRail {
         break;
       case 'render3d':
         this.opts.onSelectWorkspace?.('cgm');
-        if (st.layoutMode === 'spectra') {
-          store.patch({ layoutMode: 'split' });
-        }
         break;
       case 'layers':
         this.opts.onSelectWorkspace?.('cgm');
