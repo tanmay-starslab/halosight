@@ -1392,34 +1392,42 @@ struct C64 {
 }
 
 impl C64 {
+    #[inline(always)]
     const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
+    #[inline(always)]
     fn add_re(self, x: f64) -> Self {
         Self::new(self.re + x, self.im)
     }
+    #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         Self::new(self.re - rhs.re, self.im - rhs.im)
     }
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.re * rhs.re - self.im * rhs.im,
             self.re * rhs.im + self.im * rhs.re,
         )
     }
+    #[inline(always)]
     fn scale(self, s: f64) -> Self {
         Self::new(self.re * s, self.im * s)
     }
+    #[inline(always)]
     fn div(self, rhs: Self) -> Self {
-        let denom = (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
+        let inv_denom = 1.0 / (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
         Self::new(
-            (self.re * rhs.re + self.im * rhs.im) / denom,
-            (self.im * rhs.re - self.re * rhs.im) / denom,
+            (self.re * rhs.re + self.im * rhs.im) * inv_denom,
+            (self.im * rhs.re - self.re * rhs.im) * inv_denom,
         )
     }
+    #[inline(always)]
     fn exp(self) -> Self {
         let r = self.re.clamp(-700.0, 700.0).exp();
-        Self::new(r * self.im.cos(), r * self.im.sin())
+        let (s, c) = self.im.sin_cos();
+        Self::new(r * c, r * s)
     }
 }
 
@@ -2879,5 +2887,69 @@ mod tests {
         // Verify format_py_float_array produces exact expected formatting
         let formatted = format_py_float_array(&[1.23456, -2.5, 0.0], 4);
         assert_eq!(formatted, "[\n    1.2346, -2.5000, 0.0000,\n]");
+    }
+
+    #[test]
+    fn golden_parity_synthesize_velocity_slice_and_py_array_format() {
+        let t = find_transition_by_id("CIV 1548").expect("CIV 1548");
+        let comps = preset_components("cos_halos_multiphase");
+        let z_abs = 0.25;
+        let v_window = 180.0;
+        let r_pow = 20_000.0;
+        let snr = 1e6; // high SNR to isolate deterministic Voigt + LSF parity
+        let buf = synthesize_velocity_slice(&t, z_abs, v_window, r_pow, snr, 42, &comps);
+
+        // Naive unhoisted reference
+        let fwhm_kms = C_KMS / r_pow;
+        let sigma_lsf_kms = fwhm_kms / 2.354_820_045;
+        let dv_target = (fwhm_kms / 3.0).clamp(1.5, 8.0);
+        let n_pix = ((2.0 * v_window / dv_target).round() as usize).clamp(81, MAX_VELOCITY_PIXELS);
+        let dv = (2.0 * v_window) / ((n_pix - 1) as f64);
+        let half_kernel = ((4.0 * sigma_lsf_kms / dv).ceil() as usize).clamp(1, 2048);
+        let n_padded = n_pix + 2 * half_kernel;
+        let lambda_cm = t.lambda_rest_a * 1e-8;
+        let flux_intr: Vec<f64> = (0..n_padded)
+            .map(|p| {
+                let v = -v_window + ((p as isize - half_kernel as isize) as f64) * dv;
+                let mut tau = 0.0;
+                for comp in &comps {
+                    if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
+                        let n_col = 10.0_f64.powf(log_n);
+                        let b_kms = comp.b_kms.max(1.0);
+                        let tau_0 = (n_col * t.f_osc * t.lambda_rest_a)
+                            / (AODM_PREFACTOR * b_kms * PI.sqrt());
+                        let u = (v - comp.v_offset_kms) / b_kms;
+                        let a_damp = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * b_kms * 1e5);
+                        tau += tau_0 * voigt_h(a_damp, u);
+                    }
+                }
+                (-tau.min(80.0)).exp()
+            })
+            .collect();
+        let mut kern: Vec<f64> = (-(half_kernel as isize)..=(half_kernel as isize))
+            .map(|k| {
+                let x = (k as f64) * dv / sigma_lsf_kms;
+                (-0.5 * x * x).exp()
+            })
+            .collect();
+        let ksum: f64 = kern.iter().sum();
+        for w in &mut kern {
+            *w /= ksum;
+        }
+        let mut rng = Rng64::new(
+            42_u64.wrapping_mul(6_364_136_223_846_793_005) ^ ((t.lambda_rest_a * 100.0) as u64),
+        );
+        for i in 0..n_pix {
+            let conv: f64 = kern.iter().enumerate().map(|(k, &w)| flux_intr[i + k] * w).sum();
+            let sigma = (1.0 / snr) * (0.35 + 0.65 * conv.clamp(0.0, 1.5)).sqrt();
+            let expected = (conv + sigma * rng.next_gaussian()).clamp(-0.25, 1.6);
+            let rel = (buf.flux[i] - expected).abs() / expected.abs().max(1e-12);
+            assert!(rel <= 1e-12, "linetools flux parity mismatch at {i}: rel={rel}");
+        }
+
+        assert_eq!(
+            format_py_float_array(&[1.23456, -2.5, 0.0], 3),
+            "[\n    1.235, -2.500, 0.000,\n]"
+        );
     }
 }

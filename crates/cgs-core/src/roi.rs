@@ -168,6 +168,63 @@ pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
     }
 }
 
+/// Compute exact median of `|v - med|` for a non-empty sorted slice in O(N) time with zero
+/// heap allocations by merging the two monotonically ordered halves radiating outward from `med`.
+#[inline]
+fn sorted_mad(sorted: &[f64], med: f64) -> f64 {
+    let n = sorted.len();
+    if n <= 1 {
+        return 0.0;
+    }
+    let pos = 0.5 * ((n - 1) as f64);
+    let target_lo = pos.floor() as usize;
+    let target_hi = pos.ceil() as usize;
+
+    let split = sorted.partition_point(|&v| v <= med);
+    let mut left = split; // next left index is left - 1
+    let mut right = split; // next right index is right
+
+    let mut val_lo = 0.0_f64;
+    let mut val_hi = 0.0_f64;
+    for k in 0..=target_hi {
+        let next_dev = match (left > 0, right < n) {
+            (true, true) => {
+                let dl = (sorted[left - 1] - med).abs();
+                let dr = (sorted[right] - med).abs();
+                if dl <= dr {
+                    left -= 1;
+                    dl
+                } else {
+                    right += 1;
+                    dr
+                }
+            }
+            (true, false) => {
+                left -= 1;
+                (sorted[left] - med).abs()
+            }
+            (false, true) => {
+                let dr = (sorted[right] - med).abs();
+                right += 1;
+                dr
+            }
+            (false, false) => 0.0,
+        };
+        if k == target_lo {
+            val_lo = next_dev;
+        }
+        if k == target_hi {
+            val_hi = next_dev;
+        }
+    }
+    if target_lo == target_hi {
+        val_lo
+    } else {
+        let frac = pos - (target_lo as f64);
+        val_lo * (1.0 - frac) + val_hi * frac
+    }
+}
+
 /// Compute robust iterative `sigma`-clipped `(mean, std)` on a sorted finite slice.
 ///
 /// Pass 0 anchors on the median and MAD-scaled dispersion (`1.4826 * MAD`) when the MAD
@@ -184,33 +241,30 @@ pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize)
     }
 
     let sigma_k = sigma_clip.max(0.5);
-    let mut active: Vec<f64> = sorted.to_vec();
+    let mut active: &[f64] = sorted;
 
-    // Pass 0: robust median + MAD rejection to guard against extreme leverage outliers
-    let med = sorted_quantile(&active, 0.5);
-    let mut abs_devs: Vec<f64> = active.iter().map(|&v| (v - med).abs()).collect();
-    abs_devs.sort_by(|a, b| a.total_cmp(b));
-    let mad = sorted_quantile(&abs_devs, 0.5);
+    // Pass 0: robust median + MAD rejection via O(N) zero-alloc MAD and O(log N) slice bounds
+    let med = sorted_quantile(active, 0.5);
+    let mad = sorted_mad(active, med);
     let robust_sigma = 1.4826 * mad;
     if robust_sigma > 0.0 {
         let bound = sigma_k * robust_sigma;
-        let filtered: Vec<f64> = active
-            .iter()
-            .copied()
-            .filter(|&v| (v - med).abs() <= bound)
-            .collect();
-        if filtered.len() * 2 >= active.len() && !filtered.is_empty() {
-            active = filtered;
+        let lo = active.partition_point(|&v| v < med && (v - med).abs() > bound);
+        let hi = active.partition_point(|&v| v <= med || (v - med).abs() <= bound);
+        let kept = hi.saturating_sub(lo);
+        if kept * 2 >= active.len() && kept > 0 {
+            active = &active[lo..hi];
         }
     }
 
-    // Iterative mean + standard deviation clipping
+    // Iterative mean + standard deviation clipping on contiguous sub-slices (zero heap allocations)
     for _ in 0..max_iters.max(1) {
         let m = active.len();
         if m <= 2 {
             break;
         }
-        let mean = active.iter().sum::<f64>() / (m as f64);
+        let inv_m = 1.0 / (m as f64);
+        let mean = active.iter().sum::<f64>() * inv_m;
         let var = active
             .iter()
             .map(|&v| {
@@ -218,25 +272,23 @@ pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize)
                 d * d
             })
             .sum::<f64>()
-            / (m as f64);
+            * inv_m;
         let std = var.sqrt();
         if std <= 0.0 {
             return (mean, 0.0);
         }
         let bound = sigma_k * std;
-        let next: Vec<f64> = active
-            .iter()
-            .copied()
-            .filter(|&v| (v - mean).abs() <= bound)
-            .collect();
-        if next.is_empty() || next.len() == m {
+        let lo = active.partition_point(|&v| v < mean && (v - mean).abs() > bound);
+        let hi = active.partition_point(|&v| v <= mean || (v - mean).abs() <= bound);
+        let kept = hi.saturating_sub(lo);
+        if kept == 0 || kept == m {
             return (mean, std);
         }
-        active = next;
+        active = &active[lo..hi];
     }
 
-    let m = active.len() as f64;
-    let mean = active.iter().sum::<f64>() / m;
+    let inv_m = 1.0 / (active.len() as f64);
+    let mean = active.iter().sum::<f64>() * inv_m;
     let var = active
         .iter()
         .map(|&v| {
@@ -244,22 +296,20 @@ pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize)
             d * d
         })
         .sum::<f64>()
-        / m;
+        * inv_m;
     (mean, var.sqrt())
 }
 
-/// Build a uniform-width histogram and summary statistics from already-transformed finite values
-/// (e.g. `log10` values or projected 2D pixel intensities).
-pub fn compute_histogram_from_values(
+fn compute_histogram_from_owned_finite(
     field: &str,
     unit: &str,
-    values: &[f64],
+    mut sorted: Vec<f64>,
     n_bins: usize,
 ) -> HistogramDist {
     let bins = n_bins.max(1);
-    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
     if sorted.is_empty() {
-        let bin_edges: Vec<f64> = (0..=bins).map(|i| i as f64 / bins as f64).collect();
+        let inv_bins = 1.0 / (bins as f64);
+        let bin_edges: Vec<f64> = (0..=bins).map(|i| (i as f64) * inv_bins).collect();
         let bin_centers: Vec<f64> = (0..bins)
             .map(|i| 0.5 * (bin_edges[i] + bin_edges[i + 1]))
             .collect();
@@ -281,7 +331,7 @@ pub fn compute_histogram_from_values(
         };
     }
 
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted.sort_unstable_by(|a, b| a.total_cmp(b));
     let sample_count = sorted.len();
     let min_val = sorted[0];
     let max_val = sorted[sample_count - 1];
@@ -303,12 +353,13 @@ pub fn compute_histogram_from_values(
     }
 
     let mut counts = vec![0u64; bins];
+    let last_bin = bins - 1;
     for &v in &sorted {
         let raw_idx = ((v - lo) / width).floor();
         let idx = if raw_idx <= 0.0 {
             0
         } else {
-            (raw_idx as usize).min(bins - 1)
+            (raw_idx as usize).min(last_bin)
         };
         counts[idx] += 1;
     }
@@ -337,6 +388,18 @@ pub fn compute_histogram_from_values(
     }
 }
 
+/// Build a uniform-width histogram and summary statistics from already-transformed finite values
+/// (e.g. `log10` values or projected 2D pixel intensities).
+pub fn compute_histogram_from_values(
+    field: &str,
+    unit: &str,
+    values: &[f64],
+    n_bins: usize,
+) -> HistogramDist {
+    let sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    compute_histogram_from_owned_finite(field, unit, sorted, n_bins)
+}
+
 /// Compute log10-binned distributions for 3D intersected gas cells (`n_H [cm^-3]`, `T [K]`,
 /// `Z [Z_sun]`) along with exact `sample_count`, `median`, `p16`, `p84`, and `3σ` sigma-clipped
 /// mean/std.
@@ -352,30 +415,39 @@ pub fn compute_roi_3d_histogram(
 ) -> RoiHistogramResult {
     let bins = n_bins.max(1);
 
-    let log_nh_vals: Vec<f64> = cells_nh
-        .iter()
-        .copied()
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .map(f64::log10)
-        .collect();
+    let mut log_nh_vals = Vec::with_capacity(cells_nh.len());
+    for &v in cells_nh {
+        if v.is_finite() && v > 0.0 {
+            log_nh_vals.push(v.log10());
+        }
+    }
 
-    let log_t_vals: Vec<f64> = cells_t
-        .iter()
-        .copied()
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .map(f64::log10)
-        .collect();
+    let mut log_t_vals = Vec::with_capacity(cells_t.len());
+    for &v in cells_t {
+        if v.is_finite() && v > 0.0 {
+            log_t_vals.push(v.log10());
+        }
+    }
 
-    let log_z_vals: Vec<f64> = cells_z
-        .iter()
-        .copied()
-        .filter(|&v| v.is_finite() && v >= 0.0)
-        .map(|v| v.max(1e-6).log10())
-        .collect();
+    let mut log_z_vals = Vec::with_capacity(cells_z.len());
+    for &v in cells_z {
+        if v.is_finite() && v >= 0.0 {
+            log_z_vals.push(v.max(1e-6).log10());
+        }
+    }
 
-    let log_nh = compute_histogram_from_values("log_nh", "log10(cm^-3)", &log_nh_vals, bins);
-    let log_t = compute_histogram_from_values("log_t", "log10(K)", &log_t_vals, bins);
-    let log_z = compute_histogram_from_values("log_z", "log10(Z/Zsun)", &log_z_vals, bins);
+    build_roi_histogram_from_logs(log_nh_vals, log_t_vals, log_z_vals, bins)
+}
+
+fn build_roi_histogram_from_logs(
+    log_nh_vals: Vec<f64>,
+    log_t_vals: Vec<f64>,
+    log_z_vals: Vec<f64>,
+    bins: usize,
+) -> RoiHistogramResult {
+    let log_nh = compute_histogram_from_owned_finite("log_nh", "log10(cm^-3)", log_nh_vals, bins);
+    let log_t = compute_histogram_from_owned_finite("log_t", "log10(K)", log_t_vals, bins);
+    let log_z = compute_histogram_from_owned_finite("log_z", "log10(Z/Zsun)", log_z_vals, bins);
 
     let sample_count = log_nh
         .sample_count
@@ -431,19 +503,44 @@ pub fn compute_bundle_summary(
     let mut p16_tau = Vec::with_capacity(n_vel);
     let mut p84_tau = Vec::with_capacity(n_vel);
 
+    // Exact tau(f) = -ln(clamp(f, 1e-6, 1.0)) is monotonically non-increasing in f, so the
+    // sorted tau array is the exact reverse of sorted `col_flux` mapped through `flux_to_tau`.
+    // Evaluating `ln` only at the quantile endpoints eliminates O(n_rays) `ln()` calls and
+    // a second full sort per velocity bin.
+    #[inline]
+    fn flux_to_tau(f: f64) -> f64 {
+        -f.clamp(1e-6, 1.0).ln()
+    }
+    #[inline]
+    fn sorted_tau_quantile_from_flux(sorted_flux: &[f64], q: f64) -> f64 {
+        let len = sorted_flux.len();
+        if len == 0 {
+            return 0.0;
+        }
+        if len == 1 {
+            return flux_to_tau(sorted_flux[0]);
+        }
+        let pos = q.clamp(0.0, 1.0) * ((len - 1) as f64);
+        let lo = pos.floor() as usize;
+        let hi = pos.ceil() as usize;
+        let tau_lo = flux_to_tau(sorted_flux[len - 1 - lo]);
+        if lo == hi {
+            tau_lo
+        } else {
+            let tau_hi = flux_to_tau(sorted_flux[len - 1 - hi]);
+            let frac = pos - (lo as f64);
+            tau_lo * (1.0 - frac) + tau_hi * frac
+        }
+    }
+
     let mut col_flux = Vec::with_capacity(fluxes.len());
-    let mut col_tau = Vec::with_capacity(fluxes.len());
 
     for vi in 0..n_vel {
         col_flux.clear();
-        col_tau.clear();
         for ray in fluxes {
             if let Some(&f_raw) = ray.get(vi) {
                 if f_raw.is_finite() {
-                    let f = f_raw.clamp(0.0, 1.5);
-                    let tau = -f.clamp(1e-6, 1.0).ln();
-                    col_flux.push(f);
-                    col_tau.push(tau);
+                    col_flux.push(f_raw.clamp(0.0, 1.5));
                 }
             }
         }
@@ -455,30 +552,32 @@ pub fn compute_bundle_summary(
             p16_tau.push(0.0);
             p84_tau.push(0.0);
         } else {
-            col_flux.sort_by(|a, b| a.total_cmp(b));
-            col_tau.sort_by(|a, b| a.total_cmp(b));
+            col_flux.sort_unstable_by(|a, b| a.total_cmp(b));
             median_flux.push(sorted_quantile(&col_flux, 0.5));
             p16_flux.push(sorted_quantile(&col_flux, 0.16));
             p84_flux.push(sorted_quantile(&col_flux, 0.84));
-            median_tau.push(sorted_quantile(&col_tau, 0.5));
-            p16_tau.push(sorted_quantile(&col_tau, 0.16));
-            p84_tau.push(sorted_quantile(&col_tau, 0.84));
+            median_tau.push(sorted_tau_quantile_from_flux(&col_flux, 0.5));
+            p16_tau.push(sorted_tau_quantile_from_flux(&col_flux, 0.16));
+            p84_tau.push(sorted_tau_quantile_from_flux(&col_flux, 0.84));
         }
     }
 
     let mut valid_log_ns: Vec<f64> = log_ns.iter().copied().filter(|v| v.is_finite()).collect();
-    valid_log_ns.sort_by(|a, b| a.total_cmp(b));
+    valid_log_ns.sort_unstable_by(|a, b| a.total_cmp(b));
 
     let (covering_fraction, median_log_n, p16_log_n, p84_log_n, mean_log_n) =
         if valid_log_ns.is_empty() {
             (0.0, 0.0, 0.0, 0.0, 0.0)
         } else {
-            let covered = valid_log_ns
-                .iter()
-                .filter(|&&v| v >= log_n_thresh)
-                .count();
-            let fc = (covered as f64) / (valid_log_ns.len() as f64);
-            let mean = valid_log_ns.iter().sum::<f64>() / (valid_log_ns.len() as f64);
+            let inv_len = 1.0 / (valid_log_ns.len() as f64);
+            let covered = if log_n_thresh.is_nan() {
+                0
+            } else {
+                let first_covered = valid_log_ns.partition_point(|&v| v < log_n_thresh);
+                valid_log_ns.len() - first_covered
+            };
+            let fc = (covered as f64) * inv_len;
+            let mean = valid_log_ns.iter().sum::<f64>() * inv_len;
             (
                 fc,
                 sorted_quantile(&valid_log_ns, 0.5),
@@ -528,34 +627,42 @@ pub fn extract_roi_3d_histogram_from_snapshot(
     let y_hi = cy + b.y1_kpc;
 
     let n = snapshot.len();
-    let selected: Vec<(f64, f64, f64)> = (0..n)
+    let (log_nh_vals, log_t_vals, log_z_vals) = (0..n)
         .into_par_iter()
-        .filter_map(|i| {
-            let x = snapshot.x_kpc[i] as f64;
-            let y = snapshot.y_kpc[i] as f64;
-            let z = snapshot.z_kpc[i] as f64;
-            if x >= x_lo && x <= x_hi && y >= y_lo && y <= y_hi && z >= z_lo && z <= z_hi {
-                Some((
-                    snapshot.nh_cm3[i] as f64,
-                    snapshot.temp_k[i] as f64,
-                    snapshot.metallicity_zsun[i] as f64,
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
+        .fold(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(mut lnh, mut lt, mut lz), i| {
+                let x = snapshot.x_kpc[i] as f64;
+                let y = snapshot.y_kpc[i] as f64;
+                let z = snapshot.z_kpc[i] as f64;
+                if x >= x_lo && x <= x_hi && y >= y_lo && y <= y_hi && z >= z_lo && z <= z_hi {
+                    let nh = snapshot.nh_cm3[i] as f64;
+                    if nh.is_finite() && nh > 0.0 {
+                        lnh.push(nh.log10());
+                    }
+                    let t = snapshot.temp_k[i] as f64;
+                    if t.is_finite() && t > 0.0 {
+                        lt.push(t.log10());
+                    }
+                    let zv = snapshot.metallicity_zsun[i] as f64;
+                    if zv.is_finite() && zv >= 0.0 {
+                        lz.push(zv.max(1e-6).log10());
+                    }
+                }
+                (lnh, lt, lz)
+            },
+        )
+        .reduce(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(mut a_nh, mut a_t, mut a_z), (b_nh, b_t, b_z)| {
+                a_nh.extend(b_nh);
+                a_t.extend(b_t);
+                a_z.extend(b_z);
+                (a_nh, a_t, a_z)
+            },
+        );
 
-    let mut cells_nh = Vec::with_capacity(selected.len());
-    let mut cells_t = Vec::with_capacity(selected.len());
-    let mut cells_z = Vec::with_capacity(selected.len());
-    for (nh, t, z) in selected {
-        cells_nh.push(nh);
-        cells_t.push(t);
-        cells_z.push(z);
-    }
-
-    compute_roi_3d_histogram(&cells_nh, &cells_t, &cells_z, n_bins)
+    build_roi_histogram_from_logs(log_nh_vals, log_t_vals, log_z_vals, n_bins.max(1))
 }
 
 /// Cast a `rayon`-parallel `grid_n × grid_n` sightline bundle through `roi` along the `+z`
@@ -973,5 +1080,107 @@ mod tests {
                 "bridged bundle log N {b} != recentred {a}"
             );
         }
+    }
+
+    #[test]
+    fn test_wave101a_roi_golden_parity() {
+        // Verify zero-alloc sigma_clipped_mean_std against reference explicit-filter implementation
+        let mut sorted: Vec<f64> = (0..120)
+            .map(|i| -3.0 + 0.02 * (i as f64) + 0.003 * ((i * 7) % 11) as f64)
+            .collect();
+        sorted.extend_from_slice(&[-25.0, -18.5, 42.0, 99.0]);
+        sorted.sort_by(|a, b| a.total_cmp(b));
+
+        let (opt_mean, opt_std) = sigma_clipped_mean_std(&sorted, 3.0, 5);
+
+        // Reference explicit-vector implementation
+        let ref_sigma_clip = |s: &[f64], sigma_clip: f64, max_iters: usize| -> (f64, f64) {
+            let mut active = s.to_vec();
+            let med = sorted_quantile(&active, 0.5);
+            let mut devs: Vec<f64> = active.iter().map(|&v| (v - med).abs()).collect();
+            devs.sort_by(|a, b| a.total_cmp(b));
+            let robust_sigma = 1.4826 * sorted_quantile(&devs, 0.5);
+            if robust_sigma > 0.0 {
+                let bound = sigma_clip * robust_sigma;
+                let filtered: Vec<f64> = active
+                    .iter()
+                    .copied()
+                    .filter(|&v| (v - med).abs() <= bound)
+                    .collect();
+                if filtered.len() * 2 >= active.len() && !filtered.is_empty() {
+                    active = filtered;
+                }
+            }
+            for _ in 0..max_iters {
+                let m = active.len();
+                if m <= 2 {
+                    break;
+                }
+                let mean = active.iter().sum::<f64>() / (m as f64);
+                let var = active.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (m as f64);
+                let std = var.sqrt();
+                if std <= 0.0 {
+                    return (mean, 0.0);
+                }
+                let next: Vec<f64> = active
+                    .iter()
+                    .copied()
+                    .filter(|&v| (v - mean).abs() <= sigma_clip * std)
+                    .collect();
+                if next.is_empty() || next.len() == m {
+                    return (mean, std);
+                }
+                active = next;
+            }
+            let m = active.len() as f64;
+            let mean = active.iter().sum::<f64>() / m;
+            let var = active.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / m;
+            (mean, var.sqrt())
+        };
+        let (ref_mean, ref_std) = ref_sigma_clip(&sorted, 3.0, 5);
+        assert!(
+            (opt_mean - ref_mean).abs() <= 1e-12 * ref_mean.abs().max(1.0),
+            "sigma-clipped mean drift: opt={opt_mean} ref={ref_mean}"
+        );
+        assert!(
+            (opt_std - ref_std).abs() <= 1e-12 * ref_std.abs().max(1.0),
+            "sigma-clipped std drift: opt={opt_std} ref={ref_std}"
+        );
+
+        // Verify monotonic-reverse tau quantiles in compute_bundle_summary match explicit sorted tau
+        let v_kms = vec![-100.0, -50.0, 0.0, 50.0, 100.0];
+        let fluxes = vec![
+            vec![0.95, 0.42, 0.08, 0.61, 0.99],
+            vec![0.98, 0.71, 0.25, 0.80, 1.02],
+            vec![0.90, 0.15, 1e-7, 0.33, 0.92],
+            vec![1.10, 0.55, 0.12, 0.75, 0.97],
+            vec![0.88, 0.30, 0.04, 0.50, 0.95],
+            vec![0.93, 0.62, 0.19, 0.68, 0.96],
+        ];
+        let log_ns = vec![13.1, 13.8, 14.5, 12.9, 14.1, 13.5];
+        let summary = compute_bundle_summary("OVI", &v_kms, &fluxes, &log_ns, 13.5);
+        for vi in 0..v_kms.len() {
+            let mut ref_taus: Vec<f64> = fluxes
+                .iter()
+                .map(|r| -r[vi].clamp(0.0, 1.5).clamp(1e-6, 1.0).ln())
+                .collect();
+            ref_taus.sort_by(|a, b| a.total_cmp(b));
+            let ref_med = sorted_quantile(&ref_taus, 0.5);
+            let ref_p16 = sorted_quantile(&ref_taus, 0.16);
+            let ref_p84 = sorted_quantile(&ref_taus, 0.84);
+            assert!((summary.median_tau[vi] - ref_med).abs() <= 1e-12 * ref_med.abs().max(1.0));
+            assert!((summary.p16_tau[vi] - ref_p16).abs() <= 1e-12 * ref_p16.abs().max(1.0));
+            assert!((summary.p84_tau[vi] - ref_p84).abs() <= 1e-12 * ref_p84.abs().max(1.0));
+        }
+        assert!((summary.covering_fraction - 4.0 / 6.0).abs() <= 1e-12);
+
+        // Regression: NaN threshold must report 0.0 covering fraction, not 1.0
+        let nan_summary = compute_bundle_summary("OVI", &v_kms, &fluxes, &log_ns, f64::NAN);
+        assert_eq!(nan_summary.covering_fraction, 0.0);
+
+        // Regression (Codex P2): exact bin-edge membership preserved without reciprocal drift
+        let edge_hist =
+            compute_histogram_from_values("edge_test", "u", &[0.0, 500_000_000.5, 1_000_000_001.0], 2);
+        assert_eq!(edge_hist.counts, vec![1, 2]);
     }
 }

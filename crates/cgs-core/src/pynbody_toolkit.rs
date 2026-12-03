@@ -1119,6 +1119,7 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let log_r_min = r_min_kpc.ln();
     let log_r_max = r_max_kpc.ln();
     let d_log_r = (log_r_max - log_r_min) / (n_radial_bins - 1) as f64;
+    let r_step = d_log_r.exp();
     let inv_r_s = 1.0 / r_s;
     let m200_over_fc = m200_msun / f_c.max(1e-9);
     let g_m200_over_fc = G_KPC_KMS2_MSUN * m200_over_fc;
@@ -1140,8 +1141,8 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let mut sig_star_arr = Vec::with_capacity(n_radial_bins);
     let mut sig_gas_arr = Vec::with_capacity(n_radial_bins);
 
-    for i in 0..n_radial_bins {
-        let r = (log_r_min + (i as f64) * d_log_r).exp();
+    let mut r = r_min_kpc;
+    for _ in 0..n_radial_bins {
         radii.push(r);
 
         // NFW DM
@@ -1197,6 +1198,7 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
         v_bulge_arr.push(v2_bulge.sqrt());
         v_circ_arr.push(v_tot);
         ln_vc_arr.push(v_tot.max(1e-3).ln());
+        r *= r_step;
     }
 
     // 3. Peak circular velocity V_max and its radius (computed before Toomre-Q loop)

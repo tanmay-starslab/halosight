@@ -517,9 +517,7 @@ pub fn interpolate_frames(a: &[f32], b: &[f32], alpha: f64) -> Vec<f32> {
     let w0 = 1.0 - a_clamped;
     let w1 = a_clamped;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let va = a[i];
-        let vb = b[i];
+    for (&va, &vb) in a[..n].iter().zip(&b[..n]) {
         let val = match (va.is_finite(), vb.is_finite()) {
             (true, true) => (w0 * (va as f64) + w1 * (vb as f64)) as f32,
             (true, false) => va,
@@ -533,24 +531,64 @@ pub fn interpolate_frames(a: &[f32], b: &[f32], alpha: f64) -> Vec<f32> {
 
 /// Exact temporal linear interpolation between two aligned 3D [`VolumeCube`] volumes.
 pub fn interpolate_volume_cubes(a: &VolumeCube, b: &VolumeCube, alpha: f64) -> VolumeCube {
-    let data = interpolate_frames(&a.data, &b.data, alpha);
+    let n = a.data.len().min(b.data.len());
+    let a_clamped = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut data = Vec::with_capacity(n);
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
-    for &v in &data {
-        if v.is_finite() {
-            if v < min_val {
-                min_val = v;
+    if a_clamped <= 0.0 {
+        for &v in &a.data[..n] {
+            if v.is_finite() {
+                if v < min_val {
+                    min_val = v;
+                }
+                if v > max_val {
+                    max_val = v;
+                }
             }
-            if v > max_val {
-                max_val = v;
+            data.push(v);
+        }
+    } else if a_clamped >= 1.0 {
+        for &v in &b.data[..n] {
+            if v.is_finite() {
+                if v < min_val {
+                    min_val = v;
+                }
+                if v > max_val {
+                    max_val = v;
+                }
             }
+            data.push(v);
+        }
+    } else {
+        let w0 = 1.0 - a_clamped;
+        let w1 = a_clamped;
+        for (&va, &vb) in a.data[..n].iter().zip(&b.data[..n]) {
+            let val = match (va.is_finite(), vb.is_finite()) {
+                (true, true) => (w0 * (va as f64) + w1 * (vb as f64)) as f32,
+                (true, false) => va,
+                (false, true) => vb,
+                (false, false) => f32::NAN,
+            };
+            if val.is_finite() {
+                if val < min_val {
+                    min_val = val;
+                }
+                if val > max_val {
+                    max_val = val;
+                }
+            }
+            data.push(val);
         }
     }
     if !min_val.is_finite() || !max_val.is_finite() {
         min_val = 0.0;
         max_val = 0.0;
     }
-    let a_clamped = alpha.clamp(0.0, 1.0);
     let lerp = |x: f64, y: f64| (1.0 - a_clamped) * x + a_clamped * y;
     VolumeCube {
         resolution: a.resolution,
@@ -1083,7 +1121,8 @@ fn build_cgm_outflow_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
     let sfr_msun_yr_tot = (2.6 + 29.5 * outflow_strength + 6.5 * (1.0 - u)).max(1.8);
     let central_ne_cm3 = 0.048 * (0.75 + 0.95 * outflow_strength) * (1.0 - 0.35 * u);
     let t_sl_kev = 0.18 + 0.34 * outflow_strength + 0.14 * u;
-    let k0_kev_cm2 = t_sl_kev / central_ne_cm3.max(1e-5).powf(2.0 / 3.0);
+    let central_ne_cbrt = central_ne_cm3.max(1e-5).cbrt();
+    let k0_kev_cm2 = t_sl_kev / (central_ne_cbrt * central_ne_cbrt);
     let log_n_ovi = 14.08 + 0.62 * outflow_strength + 0.18 * u;
     let log_n_hi = 17.85 - 1.35 * u + 0.25 * outflow_strength;
     let frb_dm_pc_cm3 = 52.0 + 48.0 * outflow_strength + 22.0 * (1.0 - u);
@@ -1363,7 +1402,8 @@ fn build_cluster_merger_epoch(idx: usize) -> (GasSnapshot, EpochMetrics) {
     let sfr_msun_yr_tot = (14.0 * (1.0 - 0.65 * u) + 18.0 * merger_activity).max(2.2);
     let central_ne_cm3 = 0.036 * (1.0 - 0.45 * merger_activity) + 0.012 * u;
     let t_sl_kev = 4.6 + 6.8 * merger_activity + 1.4 * u;
-    let k0_kev_cm2 = t_sl_kev / central_ne_cm3.max(1e-5).powf(2.0 / 3.0);
+    let central_ne_cbrt = central_ne_cm3.max(1e-5).cbrt();
+    let k0_kev_cm2 = t_sl_kev / (central_ne_cbrt * central_ne_cbrt);
     let log_n_ovi = 13.45 + 0.25 * (1.0 - u) - 0.18 * merger_activity;
     let log_n_hi = 15.10 - 0.55 * u - 0.22 * merger_activity;
     let frb_dm_pc_cm3 = 420.0 + 380.0 * merger_activity + 140.0 * u;
@@ -1515,24 +1555,70 @@ pub fn render_epoch_2d_frame(
                     };
 
                     let inv_r = 1.0 / r_pix;
-                    for py in y0..=y1 {
-                        let dy = (py as f64) - py_f;
-                        let dy2 = dy * dy;
-                        let row = (py as usize) * n;
-                        for px in x0..=x1 {
-                            let dx = (px as f64) - px_f;
-                            let q = (dx * dx + dy2).sqrt() * inv_r;
-                            if q >= 1.0 {
+                    let r_pix2 = r_pix * r_pix;
+                    let val_weight = val_lin * weight;
+                    if slice_w > 0.0 {
+                        let slice_weight = weight * slice_w;
+                        let val_slice_weight = val_lin * slice_weight;
+                        for py in y0..=y1 {
+                            let dy = (py as f64) - py_f;
+                            let dy2 = dy * dy;
+                            if dy2 >= r_pix2 {
                                 continue;
                             }
-                            let wk = m4_kernel_2d(q) * weight;
-                            let idx = row + (px as usize);
-                            p_num[idx] += val_lin * wk;
-                            p_den[idx] += wk;
-                            if slice_w > 0.0 {
-                                let wks = wk * slice_w;
-                                s_num[idx] += val_lin * wks;
-                                s_den[idx] += wks;
+                            let max_dx = (r_pix2 - dy2).sqrt();
+                            let rx0 = ((px_f - max_dx).ceil() as i32).max(x0);
+                            let rx1 = ((px_f + max_dx).floor() as i32).min(x1);
+                            if rx0 > rx1 {
+                                continue;
+                            }
+                            let row = (py as usize) * n;
+                            for px in rx0..=rx1 {
+                                let dx = (px as f64) - px_f;
+                                let d2 = dx * dx + dy2;
+                                if d2 >= r_pix2 {
+                                    continue;
+                                }
+                                let q = d2.sqrt() * inv_r;
+                                if q >= 1.0 {
+                                    continue;
+                                }
+                                let k = m4_kernel_2d(q);
+                                let idx = row + (px as usize);
+                                p_num[idx] += k * val_weight;
+                                p_den[idx] += k * weight;
+                                s_num[idx] += k * val_slice_weight;
+                                s_den[idx] += k * slice_weight;
+                            }
+                        }
+                    } else {
+                        for py in y0..=y1 {
+                            let dy = (py as f64) - py_f;
+                            let dy2 = dy * dy;
+                            if dy2 >= r_pix2 {
+                                continue;
+                            }
+                            let max_dx = (r_pix2 - dy2).sqrt();
+                            let rx0 = ((px_f - max_dx).ceil() as i32).max(x0);
+                            let rx1 = ((px_f + max_dx).floor() as i32).min(x1);
+                            if rx0 > rx1 {
+                                continue;
+                            }
+                            let row = (py as usize) * n;
+                            for px in rx0..=rx1 {
+                                let dx = (px as f64) - px_f;
+                                let d2 = dx * dx + dy2;
+                                if d2 >= r_pix2 {
+                                    continue;
+                                }
+                                let q = d2.sqrt() * inv_r;
+                                if q >= 1.0 {
+                                    continue;
+                                }
+                                let k = m4_kernel_2d(q);
+                                let idx = row + (px as usize);
+                                p_num[idx] += k * val_weight;
+                                p_den[idx] += k * weight;
                             }
                         }
                     }
@@ -1652,7 +1738,7 @@ pub fn compute_metrics_from_snapshot(
                         acc.sfr_sum += s;
                     }
                 } else if nh >= 0.13 && temp <= 2.5e4 {
-                    acc.sfr_sum += mass * 1.2e-10 * (nh / 0.13).sqrt();
+                    acc.sfr_sum += mass * 1.2e-10 * (nh * (1.0 / 0.13)).sqrt();
                 }
 
                 if r2 <= core_r2 {
@@ -1669,8 +1755,9 @@ pub fn compute_metrics_from_snapshot(
                 let n_ovi = ion_number_density(IonId::OVI, nh, temp, met, z);
                 acc.ovi_vol_int += n_ovi * vol_kpc3;
                 acc.hi_vol_int += nh * xhi * vol_kpc3;
-                acc.ne_vol_int += ne * vol_kpc3;
-                acc.y_vol_int += ne * temp * vol_kpc3 * y_prefactor;
+                let ne_vol = ne * vol_kpc3;
+                acc.ne_vol_int += ne_vol;
+                acc.y_vol_int += ne_vol * temp;
             }
             acc
         })
@@ -1715,11 +1802,12 @@ pub fn compute_metrics_from_snapshot(
     } else {
         0.2
     };
-    let k0_kev_cm2 = t_sl_kev / central_ne_cm3.powf(2.0 / 3.0);
+    let central_ne_cbrt = central_ne_cm3.cbrt();
+    let k0_kev_cm2 = t_sl_kev / (central_ne_cbrt * central_ne_cbrt);
     let n_ovi_col = (ovi_vol_int / area_kpc2) * KPC_TO_CM;
     let n_hi_col = (hi_vol_int / area_kpc2) * KPC_TO_CM;
     let frb_dm_pc_cm3 = (ne_vol_int / area_kpc2) * KPC_TO_PC;
-    let compton_y = (y_vol_int / area_kpc2).max(1e-10);
+    let compton_y = ((y_vol_int * y_prefactor) / area_kpc2).max(1e-10);
 
     EpochMetrics {
         epoch_idx,
@@ -2693,5 +2781,60 @@ mod tests {
             m_empty.log_n_hi,
             m_zero.log_n_hi
         );
+    }
+
+    #[test]
+    fn wave98d_timeseries_splat_and_metrics_golden_parity() {
+        let (snap, _) = build_synthetic_epoch_snapshot(TimeSeriesPreset::EvolvingCgmOutflow, 3);
+        let frame = render_epoch_2d_frame(&snap, TimeSeriesField::Temp, TimeSeriesView::Face, 32, 120.0);
+        assert_eq!(frame.projection.len(), 32 * 32);
+        assert_eq!(frame.slice.len(), 32 * 32);
+        assert!(frame.projection.iter().all(|v| v.is_finite()));
+        assert!(frame.slice.iter().all(|v| v.is_finite()));
+
+        // Verify cbrt^2 K0 entropy parity against powf(2.0/3.0)
+        let metrics = compute_metrics_from_snapshot(&snap, 3, 50);
+        let ref_k0 = metrics.t_sl_kev / metrics.central_ne_cm3.powf(2.0 / 3.0);
+        let rel_k0 = (metrics.k0_kev_cm2 - ref_k0).abs() / ref_k0.max(1.0e-30);
+        assert!(
+            rel_k0 <= 1.0e-12,
+            "k0_kev_cm2 parity drift: opt={} ref={} rel={}",
+            metrics.k0_kev_cm2,
+            ref_k0,
+            rel_k0
+        );
+
+        // Verify fused interpolate_volume_cubes matches interpolate_frames + min/max
+        let cube_a = VolumeCube {
+            resolution: 4,
+            center_kpc: [0.0, 0.0, 0.0],
+            half_width_kpc: 100.0,
+            field: crate::volume::VolumeField::NH,
+            units: "log10(cm^-3)".to_string(),
+            min_val: 1.0,
+            max_val: 64.0,
+            active_cells_used: 64,
+            elapsed_ms: 0.0,
+            data: (1..=64).map(|i| i as f32).collect(),
+        };
+        let cube_b = VolumeCube {
+            resolution: 4,
+            center_kpc: [10.0, -5.0, 2.0],
+            half_width_kpc: 120.0,
+            field: crate::volume::VolumeField::NH,
+            units: "log10(cm^-3)".to_string(),
+            min_val: 2.0,
+            max_val: 128.0,
+            active_cells_used: 64,
+            elapsed_ms: 0.0,
+            data: (1..=64).map(|i| (i * 2) as f32).collect(),
+        };
+        let interp = interpolate_volume_cubes(&cube_a, &cube_b, 0.35);
+        let ref_data = interpolate_frames(&cube_a.data, &cube_b.data, 0.35);
+        assert_eq!(interp.data, ref_data);
+        let ref_min = ref_data.iter().copied().fold(f32::INFINITY, f32::min);
+        let ref_max = ref_data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!(interp.min_val, ref_min);
+        assert_eq!(interp.max_val, ref_max);
     }
 }
