@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type SedFitterTabId = 'sed' | 'posteriors' | 'photometry';
 export type SedDustLawId = 'calzetti2000' | 'smc' | 'charlot_fall2000';
 
@@ -392,6 +393,20 @@ function injectStylesOnce(): void {
 }
 
 export class SedFitterModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
@@ -459,9 +474,11 @@ export class SedFitterModal {
     } else {
       requestAnimationFrame(() => this.redrawCanvases());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -1183,6 +1200,7 @@ export class SedFitterModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

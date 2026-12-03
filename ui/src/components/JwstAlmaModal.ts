@@ -384,7 +384,7 @@ export class JwstAlmaModal {
           <div class="ja-header-left">
             <span class="ja-header-icon">${iconSvg('jwst-prism', 15)}</span>
             <h2 id="cgs-jwst-alma-title" class="ja-title">JWST &amp; ALMA Nebular / SED Observatory</h2>
-            <span class="ja-status mono" data-slot="ja-status">Ready</span>
+            <span class="ja-status mono" data-slot="ja-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="ja-header-controls">

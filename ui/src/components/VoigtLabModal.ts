@@ -16,6 +16,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 /** Maximum uploaded 1D spectrum size (16 MB) to prevent main-thread stalls / tab OOM. */
 export const MAX_VOIGT_UPLOAD_BYTES = 16 * 1024 * 1024;
 
@@ -935,6 +936,7 @@ export class VoigtLabModal {
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -980,7 +982,7 @@ export class VoigtLabModal {
             <div class="vl-title-group">
               <span class="vl-header-icon">${iconSvg('sliders', 14)}</span>
               <h2 id="cgs-voigt-lab-title" class="vl-title">Voigt &amp; AOD Fitting Lab</h2>
-              <span class="vl-status-pill mono" data-slot="vl-status">Ready</span>
+              <span class="vl-status-pill mono" data-slot="vl-status" role="status" aria-live="polite">Ready</span>
             </div>
             <button
               type="button"

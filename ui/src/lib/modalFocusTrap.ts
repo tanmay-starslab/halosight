@@ -1,9 +1,18 @@
 /**
  * Shared WCAG 2.1 keyboard focus trap and focus restoration helper for studio modals.
  *
- * Traps `Tab` / `Shift+Tab` inside the active dialog container, saves the previously
- * focused `document.activeElement` on open, and restores it cleanly on close.
+ * Traps `Tab` / `Shift+Tab` inside the active dialog container, optionally handles
+ * `Escape` via `consumeEscapeEvent`, saves the previously focused `document.activeElement`
+ * on open, and restores it cleanly on close.
  */
+import { consumeEscapeEvent } from './modalOverlayGuard';
+
+export interface ModalFocusTrapOptions {
+  /** Optional Escape handler invoked (after consumeEscapeEvent) when this trap is topmost. */
+  onEscape?: (ev: KeyboardEvent) => void;
+}
+
+const activeTrapStack: ModalFocusTrap[] = [];
 
 export const MODAL_FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -95,17 +104,30 @@ export function resolveModalFocusTrapTarget<T>(
 
 export class ModalFocusTrap {
   private readonly container: HTMLElement;
+  private readonly onEscape?: (ev: KeyboardEvent) => void;
   private openerEl: HTMLElement | null = null;
   private active = false;
 
   private readonly onKeyDown = (ev: KeyboardEvent): void => {
-    if (!this.active || ev.key !== 'Tab') return;
-    if (this.container.getAttribute('aria-hidden') === 'true') return;
+    if (!this.active) return;
+    if (activeTrapStack.length > 0 && activeTrapStack[activeTrapStack.length - 1] !== this) {
+      return;
+    }
+    if (typeof this.container.getAttribute === 'function' && this.container.getAttribute('aria-hidden') === 'true') return;
+    if (ev.key === 'Escape' && this.onEscape) {
+      consumeEscapeEvent(ev);
+      this.onEscape(ev);
+      return;
+    }
+    if (ev.key !== 'Tab') return;
     if (typeof document === 'undefined') return;
 
     const focusables = getModalFocusableElements(this.container);
-    const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const activeInside = activeEl !== null && this.container.contains(activeEl);
+    const activeEl =
+      typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const activeInside = activeEl !== null && typeof this.container.contains === 'function' && this.container.contains(activeEl);
     const target = resolveModalFocusTrapTarget(focusables, activeEl, activeInside, ev.shiftKey);
 
     if (target === 'container') {
@@ -121,8 +143,9 @@ export class ModalFocusTrap {
     }
   };
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, options?: ModalFocusTrapOptions) {
     this.container = container;
+    this.onEscape = options?.onEscape;
   }
 
   private focusContainer(): void {
@@ -140,28 +163,39 @@ export class ModalFocusTrap {
     if (this.active) return;
     if (typeof document !== 'undefined') {
       const current = document.activeElement;
+      const isEl = typeof HTMLElement !== 'undefined' && current instanceof HTMLElement;
       if (
-        current instanceof HTMLElement &&
+        isEl &&
         current !== document.body &&
         current !== document.documentElement &&
-        !this.container.contains(current)
+        !(typeof this.container.contains === 'function' && this.container.contains(current))
       ) {
         this.openerEl = current;
       } else {
         this.openerEl = null;
       }
-      document.addEventListener('keydown', this.onKeyDown, true);
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('keydown', this.onKeyDown, true);
+      }
     }
     this.active = true;
+    const existingIdx = activeTrapStack.indexOf(this);
+    if (existingIdx >= 0) activeTrapStack.splice(existingIdx, 1);
+    activeTrapStack.push(this);
 
     if (opts?.focusFirst !== false && typeof document !== 'undefined') {
-      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      if (!activeEl || !this.container.contains(activeEl)) {
+      const activeEl =
+        typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      if (!activeEl || !(typeof this.container.contains === 'function' && this.container.contains(activeEl))) {
         const focusTarget = () => {
           if (!this.active) return;
           const nowActive =
-            document.activeElement instanceof HTMLElement ? document.activeElement : null;
-          if (nowActive && this.container.contains(nowActive)) return;
+            typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+          if (nowActive && typeof this.container.contains === 'function' && this.container.contains(nowActive)) return;
           const focusables = getModalFocusableElements(this.container);
           if (focusables.length > 0) {
             try {
@@ -185,7 +219,9 @@ export class ModalFocusTrap {
   deactivate(opts?: { restoreFocus?: boolean }): void {
     if (!this.active) return;
     this.active = false;
-    if (typeof document !== 'undefined') {
+    const idx = activeTrapStack.indexOf(this);
+    if (idx >= 0) activeTrapStack.splice(idx, 1);
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('keydown', this.onKeyDown, true);
     }
     const opener = this.openerEl;

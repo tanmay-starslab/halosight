@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type StellarEvoTabId = 'cmd' | 'tracks' | 'seismo' | 'benchmarks';
 export type GaiaClusterPresetId = 'm67' | 'pleiades' | 'hyades' | '47_tuc' | 'ngc6791';
 export type SeismicTargetId = 'solar' | 'subgiant' | 'rgb' | 'red_clump';
@@ -277,6 +278,20 @@ const CLUSTER_DEFAULTS: Record<GaiaClusterPresetId, ClusterPresetDefaults> = {
 };
 
 export class StellarEvoModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -351,9 +366,11 @@ export class StellarEvoModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -366,6 +383,7 @@ export class StellarEvoModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -417,7 +435,7 @@ export class StellarEvoModal {
           <div class="stevo-header-left">
             <span class="stevo-header-icon" aria-hidden="true">${iconSvg('star', 14)}</span>
             <h2 class="stevo-title">Stellar Evolution, Gaia DR3 CMD &amp; Asteroseismology</h2>
-            <span class="stevo-status mono" data-slot="status">Ready</span>
+            <span class="stevo-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="stevo-header-controls">
             <label class="stevo-select-wrap" data-tip-title="Gaia DR3 Cluster Benchmark" data-tip="Switch across 5 calibrated Gaia DR3 open &amp; globular clusters: M67, Pleiades, Hyades, 47 Tucanae, and NGC 6791.">

@@ -240,7 +240,7 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
     assert.match(tngSrc, /editBtn\.className = 'tng-filter-chip-text'/);
     assert.match(tngSrc, /editBtn\.setAttribute\('aria-label', `Edit \$\{spec\?\.label \?\? filter\.field\} filter`\)/);
 
-    const css = uiSrc('styles/studio.css');
+    const css = uiSrc('styles/hdf5-modal.css');
     assert.match(css, /\.tng-filter-chip-text\s*\{[^}]*appearance:\s*none;/s);
     assert.match(css, /\.tng-filter-chip-text:focus-visible\s*\{/);
   });

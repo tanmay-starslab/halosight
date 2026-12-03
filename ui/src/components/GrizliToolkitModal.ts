@@ -1,6 +1,8 @@
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
@@ -663,8 +665,9 @@ export class GrizliToolkitModal {
   private runSeq = 0;
   private activeAbortController: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private escHandler: ((e: KeyboardEvent) => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
+  private readonly focusTrap: ModalFocusTrap;
+  private unbindTablist: (() => void) | null = null;
 
   constructor(options: GrizliToolkitModalOptions = {}) {
     this.onPopOut = options.onPopOut;
@@ -677,12 +680,13 @@ export class GrizliToolkitModal {
     backdrop.setAttribute('aria-label', 'grizli JWST and HST Slitless Grism Studio');
     this.el = backdrop;
     this.backdrop = backdrop;
+    this.focusTrap = new ModalFocusTrap(backdrop, { onEscape: () => this.close() });
   }
 
   public async open(opts?: { preset?: string }): Promise<void> {
     ensureStyles();
     this.previouslyFocused =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      typeof document !== 'undefined' && typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
     if (opts?.preset && Object.prototype.hasOwnProperty.call(GRIZLI_PRESET_REQUESTS, opts.preset)) {
@@ -696,6 +700,7 @@ export class GrizliToolkitModal {
       this.backdrop.hidden = false;
       this.backdrop.setAttribute('aria-hidden', 'false');
     }
+    this.focusTrap.activate();
     uisfx.play('popover-open');
     void this.fetchBridgeStatus();
     await this.runSolver();
@@ -714,11 +719,20 @@ export class GrizliToolkitModal {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    this.focusTrap.deactivate({ restoreFocus: false });
     uisfx.play('popover-close');
     if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
       this.previouslyFocused.focus();
       this.previouslyFocused = null;
     }
+  }
+
+  public destroy(): void {
+    this.close();
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    this.focusTrap.destroy();
+    this.backdrop?.remove();
   }
 
   private mountIfNeeded(): void {
@@ -729,14 +743,6 @@ export class GrizliToolkitModal {
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) this.close();
     });
-
-    this.escHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.backdrop && !this.backdrop.hidden) {
-        e.stopPropagation();
-        this.close();
-      }
-    };
-    window.addEventListener('keydown', this.escHandler);
 
     document.body.appendChild(backdrop);
     this.renderShell();
@@ -890,7 +896,7 @@ export class GrizliToolkitModal {
             </div>
           </aside>
           <section class="hs-grizli-stage">
-            <div data-role="error-banner" hidden class="hs-grizli-error"></div>
+            <div data-role="error-banner" hidden class="hs-grizli-error" role="alert" aria-live="assertive"></div>
             <div class="hs-grizli-kpi-row" data-role="kpi-row"></div>
             <div class="hs-grizli-tabs">
               <div class="hs-grizli-tab-group" role="tablist">
@@ -908,6 +914,8 @@ export class GrizliToolkitModal {
     `;
 
     this.bindControls();
+    this.unbindTablist?.();
+    this.unbindTablist = bindRovingTablist(this.backdrop.querySelector<HTMLElement>('[role="tablist"]'));
     this.syncControlsFromRequest();
   }
 

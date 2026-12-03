@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ReionizationTabId = 'history' | 'uvlf' | 'signal21' | 'benchmarks';
 export type ReionizationPresetId =
   | 'fiducial_jwst_planck'
@@ -261,6 +262,20 @@ function formatProbeHtml(raw: string): string {
 }
 
 export class ReionizationModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -340,9 +355,11 @@ export class ReionizationModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -366,6 +383,7 @@ export class ReionizationModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.dispose();
   }
 
@@ -405,7 +423,7 @@ export class ReionizationModal {
           <div class="reion-header-left">
             <span class="reion-header-icon" aria-hidden="true">${iconSvg('morph-web', 14)}</span>
             <h2 class="reion-title">Cosmic Dawn, JWST UVLF &amp; Reionization Lab</h2>
-            <span class="reion-status mono" data-slot="status">Ready</span>
+            <span class="reion-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="reion-header-controls">
             <label class="reion-select-wrap" data-tip-title="Reionization &amp; Cosmic Dawn Preset" data-tip="Switch between 5 physically calibrated reionization &amp; 21 cm scenarios spanning Planck18 fiducial, FIRE-2 bursty UV stochasticity, THESAN late EoR, early high escape fraction, and cold low-X-ray IGM.">

@@ -453,8 +453,13 @@ pub struct AppState {
     pub upstream_runner: upstream_runner::UpstreamRunnerState,
     pub worker_runtime: worker_runtime::WorkerRuntimeState,
     pub backends: backends_api::BackendsState,
+    /// Per-server 2-slot concurrency semaphore guarding `POST /api/export/fits-2d` before body buffering.
+    pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
+    /// Short-lived, single-use browser authentication handoff tickets minted via
+    /// `POST /api/auth/embed-ticket` and redeemed via `GET /auth/embed`.
+    pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
@@ -547,7 +552,9 @@ impl AppState {
             upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf.clone()),
             worker_runtime: worker_runtime::WorkerRuntimeState::new(cache_dir_buf),
             backends,
+            fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
+            embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
             #[cfg(test)]
@@ -1298,6 +1305,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let core_routes = Router::new()
         // Health, Chat, Telemetry, Performance & Cache Administration
         .route("/api/health", get(routes_system::health_handler))
+        .route("/api/auth/embed-ticket", post(auth_embed_ticket_handler))
+        .route("/auth/embed", get(auth_embed_redeem_handler))
         .route("/api/chat", post(chat::chat_post_handler))
         .route("/api/chat/status", get(chat::chat_status_handler))
         // Orca-Style Extensible BYO-AI Science Workspace
@@ -2133,7 +2142,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
-    let api = routes_labs::mount_science_lab_routes(core_routes)
+    let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             remote_ssh::remote_tunnel_proxy_middleware,
@@ -2617,6 +2626,11 @@ async fn auth_token_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    // `/auth/embed` performs its own constant-time single-use ticket verification before minting
+    // the `HttpOnly` `cgs_token` cookie, so browsers can redeem a ticket without already holding it.
+    if req.uri().path() == "/auth/embed" {
+        return next.run(req).await;
+    }
     let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
         .ok()
         .and_then(|q| q.0.token);
@@ -2672,6 +2686,213 @@ async fn auth_token_middleware(
         ),
     )
         .into_response()
+}
+
+const EMBED_AUTH_TICKET_TTL: Duration = Duration::from_secs(60);
+const MAX_PENDING_EMBED_AUTH_TICKETS: usize = 128;
+
+#[derive(Debug, serde::Deserialize)]
+struct EmbedRedeemQuery {
+    ticket: Option<String>,
+    next: Option<String>,
+}
+
+fn generate_embed_auth_ticket() -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    let mut urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed opening /dev/urandom for embed ticket: {e}"))?;
+    std::io::Read::read_exact(&mut urandom, &mut buf)
+        .map_err(|e| format!("failed reading embed ticket from /dev/urandom: {e}"))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn sanitize_embed_next(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "/".to_string();
+    };
+    if !candidate.starts_with('/')
+        || candidate.starts_with("//")
+        || candidate.starts_with("/\\")
+        || candidate.contains('\\')
+        || candidate.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return "/".to_string();
+    }
+    candidate.to_string()
+}
+
+/// Mint a short-lived, single-use browser authentication handoff ticket so JupyterLab / IPython
+/// `CgsClient.embed()` iframes can establish an `HttpOnly` `cgs_token` cookie without ever placing
+/// `CGS_AUTH_TOKEN` into HTML or notebook outputs.
+async fn auth_embed_ticket_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let auth_enabled = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty());
+    if !auth_enabled {
+        let mut resp = axum::Json(serde_json::json!({
+            "auth_required": false,
+            "ticket": serde_json::Value::Null,
+            "expires_in_secs": 0,
+            "redeem_path": "/auth/embed",
+        }))
+        .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        return resp;
+    }
+
+    let ticket = match generate_embed_auth_ticket() {
+        Ok(t) => t,
+        Err(err) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    let now = Instant::now();
+    let expires_at = now + EMBED_AUTH_TICKET_TTL;
+    {
+        let mut guard = state
+            .embed_auth_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        if guard.len() >= MAX_PENDING_EMBED_AUTH_TICKETS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(ticket.clone(), expires_at);
+    }
+
+    let mut resp = axum::Json(serde_json::json!({
+        "auth_required": true,
+        "ticket": ticket,
+        "expires_in_secs": EMBED_AUTH_TICKET_TTL.as_secs(),
+        "redeem_path": "/auth/embed",
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+/// Redeem a single-use embed handoff ticket, mint the `HttpOnly; SameSite=Lax` `cgs_token` cookie,
+/// and redirect to the requested local workbench path (`next`).
+async fn auth_embed_redeem_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<EmbedRedeemQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let next_target = sanitize_embed_next(query.next.as_deref());
+    let location_val =
+        HeaderValue::from_str(&next_target).unwrap_or_else(|_| HeaderValue::from_static("/"));
+
+    let expected_token = state
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(token) = expected_token else {
+        let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
+        resp.headers_mut()
+            .insert(axum::http::header::LOCATION, location_val);
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        return resp;
+    };
+
+    let Some(presented) = query
+        .ticket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "error": "Unauthorized: missing embed authentication ticket"
+            })),
+        )
+            .into_response();
+    };
+
+    let now = Instant::now();
+    let consumed = {
+        let mut guard = state
+            .embed_auth_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        let matched_key = guard
+            .keys()
+            .find(|k| live_rpc::constant_time_eq(k.as_bytes(), presented.as_bytes()))
+            .cloned();
+        if let Some(key) = matched_key {
+            guard.remove(&key).is_some()
+        } else {
+            false
+        }
+    };
+
+    if !consumed {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "error": "Unauthorized: invalid or expired embed authentication ticket"
+            })),
+        )
+            .into_response();
+    }
+
+    let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
+    resp.headers_mut()
+        .insert(axum::http::header::LOCATION, location_val);
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    let safe_cookie_val = !token
+        .bytes()
+        .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
+    if safe_cookie_val {
+        if let Ok(cookie_val) = HeaderValue::from_str(&format!(
+            "cgs_token={token}; Path=/; HttpOnly; SameSite=Lax"
+        )) {
+            resp.headers_mut()
+                .append(axum::http::header::SET_COOKIE, cookie_val);
+        }
+    }
+    resp
 }
 
 const TOOLKIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);

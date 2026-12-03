@@ -7,6 +7,8 @@ import { safeExp, safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type CambClassPresetId =
   | 'planck18_lcdm'
   | 'desi_dr1_w0wa'
@@ -476,6 +478,7 @@ function ensureStyles(): void {
 
 export class CambClassToolkitModal {
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: CambClassToolkitModalOptions;
   private root: HTMLDivElement | null = null;
   private params: CambClassParams = { ...CAMB_CLASS_PRESETS.planck18_lcdm };
@@ -539,6 +542,7 @@ export class CambClassToolkitModal {
     }
     this.root.classList.remove('hidden');
     this.root.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.isOpenState = true;
     this.attachGlobalListeners();
 
@@ -550,6 +554,7 @@ export class CambClassToolkitModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this.cancelPendingWork();
@@ -566,6 +571,7 @@ export class CambClassToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.cancelPendingWork();
     this.detachGlobalListeners();
     this.resizeObserver?.disconnect();
@@ -601,6 +607,7 @@ export class CambClassToolkitModal {
       this.boundKeydown = (e: KeyboardEvent) => {
         if (!this.isOpenState || !this.root) return;
         if (!e.defaultPrevented && e.key === 'Escape') {
+          consumeEscapeEvent(e);
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();

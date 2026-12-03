@@ -9,6 +9,9 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ColossusMassDef = '200m' | '200c' | 'vir';
 export type ColossusHmfModel = 'tinker08' | 'despali16';
 export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
@@ -451,7 +454,22 @@ function ensureStyles(): void {
 }
 
 export class ColossusToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: ColossusToolkitModalOptions;
   private backdrop: HTMLDivElement | null = null;
   private params: ColossusToolkitParams = { ...DEFAULT_COLOSSUS_PARAMS };
@@ -513,6 +531,7 @@ export class ColossusToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.backdrop.classList.toggle('popout', Boolean(opts?.popout));
     this.backdrop.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     this.isOpen = true;
     const dialog = this.backdrop.querySelector<HTMLElement>('.colossus-tk-card') ?? this.backdrop;
@@ -532,9 +551,12 @@ export class ColossusToolkitModal {
 
     void this.fetchBridgeStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.clearDebounceTimer();
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -556,6 +578,8 @@ export class ColossusToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     this.unsubSettings?.();
     this.unsubSettings = null;
@@ -581,7 +605,7 @@ export class ColossusToolkitModal {
           <div class="colossus-tk-header-left">
             <span aria-hidden="true">${iconSvg('scatter', 14)}</span>
             <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback Studio</h2>
-            <span class="colossus-tk-badge" data-slot="engine">Native Rust Engine</span>
+            <span class="colossus-tk-badge" data-slot="engine" role="status" aria-live="polite">Native Rust Engine</span>
           </div>
           <div class="colossus-tk-header-right">
             <label for="colossus-preset-select" class="sr-only">Preset</label>
@@ -689,6 +713,7 @@ export class ColossusToolkitModal {
 
     this.keyHandler = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && this.isOpen && e.key === 'Escape') {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();

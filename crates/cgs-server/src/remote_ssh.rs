@@ -2915,9 +2915,31 @@ pub async fn status_handler(State(state): State<AppState>) -> Response {
 // Remote Tunnel Reverse Proxy Middleware (/api/* -> 127.0.0.1:<local_port>)
 // ============================================================================
 
+const DEFAULT_PROXY_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROXY_FALLBACK_RETAIN_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_LARGE_PROXY_BODIES: usize = 4;
 const PROXY_LOOP_HEADER: &str = "x-cgs-proxied";
 const COMPUTE_TARGET_HEADER: &str = "x-cgs-compute-target";
+
+fn large_proxy_body_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LARGE_PROXY_BODIES)))
+}
+
+/// Endpoint-aware request body byte cap for the remote SSH tunnel proxy.
+/// Standard endpoints match Axum's 2 MiB default limit; only explicit large export/upload
+/// endpoints allow up to 64 MiB.
+pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
+    if matches!(
+        path,
+        "/api/export/fits-2d" | "/api/export/paper-package" | "/api/ifu/load" | "/api/upload"
+    ) {
+        MAX_PROXY_BODY_BYTES
+    } else {
+        DEFAULT_PROXY_BODY_BYTES
+    }
+}
 
 /// Returns `true` when an `/api/*` request should be forwarded through the active remote SSH
 /// tunnel. Control-plane, local workstation telemetry/filesystem, external-internet archive
@@ -2940,6 +2962,7 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     }
     const LOCAL_ONLY_EXACT: &[&str] = &[
         "/api/health",
+        "/api/auth/embed-ticket",
         "/api/check-update",
         "/api/stats",
         "/api/telemetry",
@@ -3058,13 +3081,31 @@ async fn remote_tunnel_proxy_middleware_with_limit(
         return next.run(req).await;
     };
 
+    let max_req_bytes = remote_proxy_request_limit_for_path(path);
+    let _large_body_permit = if max_req_bytes > DEFAULT_PROXY_BODY_BYTES {
+        match Arc::clone(large_proxy_body_semaphore()).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many concurrent large remote tunnel proxy requests in progress; retry shortly",
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let (parts, body) = req.into_parts();
-    let body_bytes = match axum::body::to_bytes(body, MAX_PROXY_BODY_BYTES).await {
+    let body_bytes = match axum::body::to_bytes(body, max_req_bytes).await {
         Ok(b) => b,
         Err(_) => {
             return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "Request body exceeds remote tunnel proxy limit (64 MiB)",
+                format!(
+                    "Request body exceeds remote tunnel proxy limit ({} MiB)",
+                    max_req_bytes / (1024 * 1024)
+                ),
             );
         }
     };
@@ -3104,8 +3145,12 @@ async fn remote_tunnel_proxy_middleware_with_limit(
         }
     }
 
+    // Only retain a fallback copy for small request bodies (<= 1 MiB) so large uploads do not
+    // double-allocate RAM in the proxy middleware.
+    let fallback_body = (body_bytes.len() <= MAX_PROXY_FALLBACK_RETAIN_BYTES)
+        .then(|| body_bytes.clone());
     if !body_bytes.is_empty() {
-        builder = builder.body(body_bytes.clone());
+        builder = builder.body(body_bytes);
     }
 
     let upstream_resp = match builder.send().await {
@@ -3117,9 +3162,15 @@ async fn remote_tunnel_proxy_middleware_with_limit(
             state
                 .remote_ssh
                 .mark_tunnel_lost("SSH tunnel connection lost");
-            let fallback =
-                axum::extract::Request::from_parts(parts, axum::body::Body::from(body_bytes));
-            return next.run(fallback).await;
+            if let Some(fb) = fallback_body {
+                let fallback =
+                    axum::extract::Request::from_parts(parts, axum::body::Body::from(fb));
+                return next.run(fallback).await;
+            }
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "Remote compute tunnel dropped while forwarding large request body; retry request",
+            );
         }
         Err(err) if err.is_timeout() => {
             return json_error(
@@ -5058,6 +5109,30 @@ Host raven
             started.elapsed() < Duration::from_secs(2),
             "timeout helper should terminate hung subprocess promptly, took {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn remote_proxy_request_limit_is_route_scoped() {
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/cloudy/models"),
+            DEFAULT_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/ray-cast"),
+            DEFAULT_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/export/fits-2d"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/export/paper-package"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert!(
+            remote_proxy_request_limit_for_path("/api/ray-cast")
+                < remote_proxy_request_limit_for_path("/api/export/fits-2d")
         );
     }
 }

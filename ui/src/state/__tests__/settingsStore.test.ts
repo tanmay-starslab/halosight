@@ -364,6 +364,7 @@ describe('settingsStore', () => {
   it('SettingsModal includes all 6 Orca-style categories, WCAG 2.2 AA ARIA wiring, instant search, and zero dot separators', () => {
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
     const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8');
 
     for (const cat of ['appearance', 'rendering', 'spectra', 'data_hpc', 'ai_providers', 'shortcuts']) {
       assert.ok(modalSrc.includes(`data-settings-nav="${cat}"`), `Missing nav tab ${cat}`);
@@ -399,7 +400,7 @@ describe('settingsStore', () => {
     assert.ok(!modalSrc.includes('\u2022'), 'SettingsModal must not contain bullet dot separators');
 
     assert.ok(cssSrc.includes('var(--cgs-font-scale'), 'studio.css must wire var(--cgs-font-scale)');
-    assert.ok(cssSrc.includes('264px'), 'studio.css must widen settings sidebar rail to at least 264px');
+    assert.ok(settingsCss.includes('264px'), 'settings-modal.css must widen settings sidebar rail to at least 264px');
   });
 
   it('defaults brandLogo to solar_sapphire, validates variants, persists, and syncs favicon + DOM', () => {
@@ -687,7 +688,7 @@ describe('settingsStore', () => {
 
   it('SettingsModal aborts in-flight probes and clears/remasks key input on provider switch, and meets 24px target size on .settings-link-btn', () => {
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
-    const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8');
 
     const cardBlockMatch = modalSrc.match(
       /\[data-ai-provider-card\][\s\S]*?settingsStore\.update\(\{\s*aiProvider:\s*nextProvider\s*\}\);/,
@@ -708,8 +709,8 @@ describe('settingsStore', () => {
     assert.ok(resetHelperMatch[0].includes("aiKeyInput.value = '';"));
     assert.ok(resetHelperMatch[0].includes("aiKeyInput.type = 'password';"));
 
-    const linkBtnMatch = cssSrc.match(/\.settings-link-btn\s*\{[\s\S]*?\}/);
-    assert.ok(linkBtnMatch, 'Expected .settings-link-btn rule in studio.css');
+    const linkBtnMatch = settingsCss.match(/\.settings-link-btn\s*\{[\s\S]*?\}/);
+    assert.ok(linkBtnMatch, 'Expected .settings-link-btn rule in settings-modal.css');
     assert.ok(
       linkBtnMatch[0].includes('min-height: 24px'),
       '.settings-link-btn must enforce WCAG 2.2 AA 24px min-height',
@@ -976,8 +977,9 @@ describe('settingsStore', () => {
       assert.ok(cssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
       assert.ok(cssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
     }
-    assert.ok(cssSrc.includes('var(--cgs-terminal-height'));
-    assert.ok(cssSrc.includes('var(--cgs-terminal-font-size'));
+    const termCssSrc = readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8');
+    assert.ok(termCssSrc.includes('var(--cgs-terminal-height'));
+    assert.ok(termCssSrc.includes('var(--cgs-terminal-font-size'));
     assert.ok(cssSrc.includes("[data-beginner-explanations='false']"));
   });
 });

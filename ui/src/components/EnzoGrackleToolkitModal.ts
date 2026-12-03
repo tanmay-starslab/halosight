@@ -7,6 +7,8 @@ import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type EnzoGracklePresetId =
   | 'pop3_minihalo'
   | 'dcbh_lw_halo'
@@ -363,6 +365,7 @@ const FOCUSABLE_SELECTOR =
 
 export class EnzoGrackleToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: EnzoGrackleTabId = 'cooling';
   private activeExportKind: 'enzo' | 'grackle' = 'enzo';
@@ -421,6 +424,7 @@ export class EnzoGrackleToolkitModal {
       this.previousFocus = active instanceof HTMLElement ? active : null;
       this.openFlag = true;
       this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
       this.el.setAttribute('aria-hidden', 'false');
       document.addEventListener('keydown', this.boundKeydown);
       uisfx.play('popover-open');
@@ -444,6 +448,7 @@ export class EnzoGrackleToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -461,6 +466,7 @@ export class EnzoGrackleToolkitModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -483,6 +489,7 @@ export class EnzoGrackleToolkitModal {
   private handleKeydown(e: KeyboardEvent): void {
     if (!this.openFlag) return;
     if (!e.defaultPrevented && e.key === 'Escape') {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();

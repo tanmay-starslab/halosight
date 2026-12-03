@@ -15,6 +15,7 @@ import {
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
 export type RadioLayerId = 'stokes_i' | 'polarized_p' | 'f_pol' | 'spectral_alpha';
@@ -287,6 +288,7 @@ export class RadioObservatoryModal {
   private ro: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
+      consumeEscapeEvent(e);
       if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
       e.preventDefault();
       e.stopPropagation();
@@ -390,7 +392,7 @@ export class RadioObservatoryModal {
           <div class="ro-header-left">
             <span class="ro-header-icon">${iconSvg('radio-dish', 15)}</span>
             <h2 id="cgs-radio-obs-title" class="ro-title">Radio &amp; HI 21 cm Observatory</h2>
-            <span class="ro-status mono" data-slot="ro-status">Ready</span>
+            <span class="ro-status mono" data-slot="ro-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="ro-header-controls">

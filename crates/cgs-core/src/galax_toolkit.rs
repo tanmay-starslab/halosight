@@ -825,9 +825,17 @@ impl GalaxPotentialCache {
             let rt2 = x * x + y * y * self.inv_qy2 + z * z * self.inv_qz2 + soft2;
             let rt = rt2.sqrt();
             let u = rt / rs_dual;
-            let one = Dual2::c(1.0);
-            let bracket = (one + u).ln() - u / (one + u);
-            let radial_over_rt = gm_s * bracket / (rt2 * rt);
+            let radial_over_rt = if u.v < 1.0e-4 {
+                // Taylor expansion of (ln(1+u) - u/(1+u)) / (R_s^3 u^3) avoids
+                // catastrophic O(u) cancellation in both primal and dual tangents.
+                let inv_rs3 = Dual2::c(1.0) / (rs_dual * rs_dual * rs_dual);
+                let series = Dual2::c(0.5) - u * (2.0 / 3.0) + u * u * 0.75 - u * u * u * 0.8;
+                gm_s * inv_rs3 * series / u
+            } else {
+                let one = Dual2::c(1.0);
+                let bracket = (one + u).ln() - u / (one + u);
+                gm_s * bracket / (rt2 * rt)
+            };
             ax = ax - radial_over_rt * x;
             ay = ay - radial_over_rt * y * self.inv_qy2;
             az = az - radial_over_rt * z * self.inv_qz2;
@@ -1880,5 +1888,63 @@ mod tests {
         let a_tot = eval_acceleration(&req.potential, mid.r_kpc, 0.0, 0.0);
         let v_expected = (-mid.r_kpc * a_tot[0]).max(0.0).sqrt();
         assert!((mid.v_total_kms - v_expected).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn a56a_17_eval_acceleration_dual_small_u_matches_primal_and_fd() {
+        // Near Galactic center with large R_s: r = 0.001 kpc, R_s = 120 kpc => u = 8.33e-6 < 1e-4
+        let pot = GalaxPotentialConfig {
+            bulge_mass_1e10: 0.0,
+            disk_mass_1e10: 0.0,
+            halo_mvir_1e12: 1.5,
+            halo_rs_kpc: 120.0,
+            halo_qy: 1.0,
+            halo_qz: 1.0,
+            ..Default::default()
+        };
+        let cache = GalaxPotentialCache::from_config(&pot);
+        let (x, y, z) = (0.001, 0.0, 0.0);
+        let a_primal = cache.eval_acceleration(x, y, z);
+        let a_dual = cache.eval_acceleration_dual(Dual2::c(x), Dual2::c(y), Dual2::c(z));
+
+        // Primal match to < 1e-10 relative error
+        let rel_primal = ((a_dual[0].v - a_primal[0]) / a_primal[0]).abs();
+        assert!(
+            rel_primal < 1.0e-10,
+            "small-u dual primal ({}) must match eval_acceleration ({}), rel={rel_primal:.3e}",
+            a_dual[0].v,
+            a_primal[0]
+        );
+
+        // Central finite-difference check for d(a_x)/d(M_vir) and d(a_x)/d(R_s)
+        let eps_m = 1.0e-5;
+        let mut pot_mp = pot.clone();
+        pot_mp.halo_mvir_1e12 += eps_m;
+        let mut pot_mm = pot.clone();
+        pot_mm.halo_mvir_1e12 -= eps_m;
+        let fd_dm = (eval_acceleration(&pot_mp, x, y, z)[0]
+            - eval_acceleration(&pot_mm, x, y, z)[0])
+            / (2.0 * eps_m);
+        let rel_dm = ((a_dual[0].dm - fd_dm) / fd_dm).abs();
+        assert!(
+            rel_dm < 1.0e-6,
+            "small-u d(a_x)/d(M_vir) dual ({}) must match FD ({fd_dm}), rel={rel_dm:.3e}",
+            a_dual[0].dm
+        );
+
+        let eps_rs = 1.0e-3;
+        let mut pot_rp = pot.clone();
+        pot_rp.halo_rs_kpc += eps_rs;
+        let mut pot_rm = pot;
+        pot_rm.halo_rs_kpc -= eps_rs;
+        let fd_drs = (eval_acceleration(&pot_rp, x, y, z)[0]
+            - eval_acceleration(&pot_rm, x, y, z)[0])
+            / (2.0 * eps_rs);
+        let rel_drs = ((a_dual[0].drs - fd_drs) / fd_drs).abs();
+        assert!(
+            rel_drs < 1.0e-5,
+            "small-u d(a_x)/d(R_s) dual ({}) must match FD ({fd_drs}), rel={rel_drs:.3e}",
+            a_dual[0].drs
+        );
     }
 }

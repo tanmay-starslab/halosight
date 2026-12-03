@@ -4,6 +4,25 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+const hdf5ModalCss = readFileSync(resolve(process.cwd(), 'src/styles/hdf5-modal.css'), 'utf8');
+const ionZoomModalCss = readFileSync(resolve(process.cwd(), 'src/styles/ion-zoom-modal.css'), 'utf8');
+const exportModalCss = readFileSync(resolve(process.cwd(), 'src/styles/export-modal.css'), 'utf8');
+const askChatDrawerCss = readFileSync(resolve(process.cwd(), 'src/styles/ask-chat-drawer.css'), 'utf8');
+const labsHubModalCss = readFileSync(resolve(process.cwd(), 'src/styles/labs-hub-modal.css'), 'utf8');
+const allModalCss = [
+  studioCss,
+  readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/remote-compute-modal.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/notebook-console-drawer.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/universal-importer-modal.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/agent-dashboard.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8'),
+  hdf5ModalCss,
+  ionZoomModalCss,
+  exportModalCss,
+  askChatDrawerCss,
+  labsHubModalCss,
+].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -122,7 +141,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(zToast < zTooltip, 'global toast must stack below unified tooltip');
 
     for (const sel of ['.nb-drawer', '.terminal-drawer', '.wf-stepper']) {
-      assert.match(extractRuleBody(studioCss, sel), /z-index:\s*var\(--z-drawer\);/);
+      assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-drawer\);/);
     }
     assert.match(extractRuleBody(studioCss, '.local-survey-menu'), /z-index:\s*var\(--z-menu\);/);
 
@@ -146,10 +165,10 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       '.enzo-backdrop',
     ];
     for (const sel of modalSelectors) {
-      assert.match(extractRuleBody(studioCss, sel), /z-index:\s*var\(--z-modal\);/);
+      assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-modal\);/);
     }
 
-    assert.match(extractRuleBody(studioCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
+    assert.match(extractRuleBody(allModalCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
     assert.match(extractRuleBody(studioCss, '.palette-backdrop'), /z-index:\s*var\(--z-palette\);/);
     const commandPaletteTs = readFileSync(
       resolve(process.cwd(), 'src/components/CommandPalette.ts'),
@@ -227,18 +246,18 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /\[data-theme='light'\] button:focus-visible,[\s\S]*?\[data-theme='light'\] input:focus-visible,[\s\S]*?\[data-theme='light'\] textarea:focus-visible,[\s\S]*?\[data-theme='light'\] summary:focus-visible,[\s\S]*?\{\s*outline-color:\s*var\(--focus-ring\);/,
     );
 
-    const filterFocus = extractRuleBody(studioCss, '.tng-salsa-files-filter:focus-visible');
+    const filterFocus = extractRuleBody(hdf5ModalCss, '.tng-salsa-files-filter:focus-visible');
     assert.doesNotMatch(filterFocus, /outline:\s*none;/);
     assert.match(filterFocus, /outline:\s*2px solid var\(--focus-ring\);/);
 
     const itemHoverFocus = extractRuleBody(
-      studioCss,
+      hdf5ModalCss,
       '.tng-salsa-file-item:hover,\n.tng-salsa-file-item:focus-visible',
     );
     assert.doesNotMatch(itemHoverFocus, /outline:\s*none;/);
 
     const itemFocusMatches = [
-      ...studioCss.matchAll(/(?:^|\n)\.tng-salsa-file-item:focus-visible\s*\{([^}]*)\}/g),
+      ...hdf5ModalCss.matchAll(/(?:^|\n)\.tng-salsa-file-item:focus-visible\s*\{([^}]*)\}/g),
     ].map((m) => m[1]);
     assert.ok(itemFocusMatches.length >= 1, 'Expected standalone .tng-salsa-file-item:focus-visible rule');
     const itemFocusCombined = itemFocusMatches.join('\n');
@@ -393,11 +412,11 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('prevents horizontal clipping in .labs-hub-controls and .labs-hub-search-wrap on narrow viewports', () => {
-    const controls = extractRuleBody(studioCss, '.labs-hub-controls');
+    const controls = extractRuleBody(labsHubModalCss, '.labs-hub-controls');
     assert.match(controls, /flex-wrap:\s*wrap;/);
     assert.match(controls, /min-width:\s*0;/);
 
-    const searchWrap = extractRuleBody(studioCss, '.labs-hub-search-wrap');
+    const searchWrap = extractRuleBody(labsHubModalCss, '.labs-hub-search-wrap');
     assert.match(searchWrap, /flex:\s*1\s+1\s+180px;/);
     assert.match(searchWrap, /min-width:\s*0;/);
     assert.match(searchWrap, /max-width:\s*340px;/);
@@ -421,7 +440,11 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('positions .terminal-drawer above .status-bar without overlap', () => {
-    const drawer = extractRuleBody(studioCss, '.terminal-drawer');
+    const terminalDrawerCss = readFileSync(
+      resolve(process.cwd(), 'src/styles/terminal-drawer.css'),
+      'utf8',
+    );
+    const drawer = extractRuleBody(terminalDrawerCss, '.terminal-drawer');
     const bottomMatch = drawer.match(/bottom:\s*(\d+)px;/);
     assert.ok(bottomMatch, 'Expected pixel bottom offset on .terminal-drawer');
     assert.ok(
@@ -704,6 +727,106 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
           `Expected >= 4.5:1 contrast for plotTheme.ts light.${token} (${tokenMatch[1]}) on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
         );
       }
+    }
+  });
+
+  it('keeps Wave-79B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/Hdf5Modal.ts', '../styles/hdf5-modal.css', hdf5ModalCss, '.hdf5-dropzone'],
+      ['src/components/IonZoomModal.ts', '../styles/ion-zoom-modal.css', ionZoomModalCss, '.ion-zoom-lsf-picker'],
+      ['src/components/ExportModal.ts', '../styles/export-modal.css', exportModalCss, '.export-card [data-export-catalog-csv]'],
+      ['src/components/AskChatDrawer.ts', '../styles/ask-chat-drawer.css', askChatDrawerCss, '#ask-chat-drawer'],
+      ['src/components/LabsHubModal.ts', '../styles/labs-hub-modal.css', labsHubModalCss, '.labs-hub-window'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Shared eager SpectraPane classes must remain in studio.css
+    assert.ok(studioCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner to remain in studio.css');
+    assert.ok(studioCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap to remain in studio.css');
+  });
+
+  it('extracts lazy-loaded modal stylesheets out of studio.css and imports them directly in their lazy modals', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const lazyCssModules: Array<{
+      component: string;
+      stylesheet: string;
+      markerSelector: string;
+    }> = [
+      {
+        component: 'src/components/SettingsModal.ts',
+        stylesheet: 'settings-modal.css',
+        markerSelector: '.settings-modal-backdrop',
+      },
+      {
+        component: 'src/components/RemoteComputeModal.ts',
+        stylesheet: 'remote-compute-modal.css',
+        markerSelector: '.rcm-backdrop',
+      },
+      {
+        component: 'src/components/NotebookConsoleDrawer.ts',
+        stylesheet: 'notebook-console-drawer.css',
+        markerSelector: '.nb-drawer',
+      },
+      {
+        component: 'src/components/UniversalImporterModal.ts',
+        stylesheet: 'universal-importer-modal.css',
+        markerSelector: '.uimp-card',
+      },
+      {
+        component: 'src/components/AgentDashboardModal.ts',
+        stylesheet: 'agent-dashboard.css',
+        markerSelector: '.agent-ws-backdrop',
+      },
+      {
+        component: 'src/components/TerminalDrawer.ts',
+        stylesheet: 'terminal-drawer.css',
+        markerSelector: '.terminal-drawer',
+      },
+    ];
+
+    for (const entry of lazyCssModules) {
+      const compSrc = readFileSync(resolve(process.cwd(), entry.component), 'utf8');
+      const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles', entry.stylesheet), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '../styles/${entry.stylesheet}';`),
+        `${entry.component} must directly import ../styles/${entry.stylesheet}`,
+      );
+      assert.ok(
+        !mainSrc.includes(entry.stylesheet),
+        `src/main.ts must not eagerly import lazy stylesheet ${entry.stylesheet}`,
+      );
+      assert.ok(
+        cssSrc.includes(entry.markerSelector),
+        `${entry.stylesheet} must contain ${entry.markerSelector}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${entry.markerSelector} {`),
+        `studio.css must not duplicate extracted rule ${entry.markerSelector}`,
+      );
     }
   });
 });

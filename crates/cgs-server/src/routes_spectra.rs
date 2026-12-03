@@ -1051,8 +1051,17 @@ pub(crate) async fn analysis_radial_profiles_handler(
                     };
                     compute_virial_reference_profile(&meta, &profile_req)
                 }
+            } else if let Some(meta) = halo_meta {
+                compute_virial_reference_profile(&meta, &profile_req)
             } else {
-                let meta = halo_meta.unwrap();
+                let meta = HaloReferenceMeta {
+                    name: Some("Milky Way CGM Reference".to_string()),
+                    scale: Some("CGM".to_string()),
+                    m200c: profile_req.m200c_msun,
+                    r200c: profile_req.r200c_kpc,
+                    mstar: profile_req.mstar_msun,
+                    redshift: Some(0.0),
+                };
                 compute_virial_reference_profile(&meta, &profile_req)
             };
 
@@ -2417,7 +2426,14 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     // attribution, so an attribution request always synthesizes locally.
     if req.remote_hf.unwrap_or(false) && req.attribution.is_none() {
         let rel = format!("spectra/{oid}.json");
-        if let Some(bytes) = try_fetch_remote_hf_bytes(&state, Some(&scale_label), &rel).await {
+        if let Some(bytes) = try_fetch_remote_hf_bytes(
+            &state,
+            Some(&scale_label),
+            &rel,
+            crate::routes_hosted::MAX_HOSTED_JSON_ASSET_BYTES,
+        )
+        .await
+        {
             if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 return (StatusCode::OK, Json(json_val)).into_response();
             }
