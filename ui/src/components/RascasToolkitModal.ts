@@ -7,6 +7,7 @@
  * radial SB profile, and CSV / JSON / Python / RASCAS namelist export.
  */
 
+import { API_BASE } from '../api/coreClient';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_SANS } from '../utils/typography';
@@ -1008,7 +1009,7 @@ export class RascasToolkitModal {
     const ctrl = new AbortController();
     this.statusController = ctrl;
     try {
-      const resp = await fetch('/api/toolkits/rascas/status', { signal: ctrl.signal });
+      const resp = await fetch(`${API_BASE}/api/toolkits/rascas/status`, { signal: ctrl.signal });
       if (!resp.ok || gen !== this.statusRequestGen) return;
       this.bridgeStatus = (await resp.json()) as RascasBridgeStatus;
       const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
@@ -1031,7 +1032,7 @@ export class RascasToolkitModal {
     this.runController = ctrl;
     this.setError(null);
     try {
-      const resp = await fetch('/api/toolkits/rascas/run', {
+      const resp = await fetch(`${API_BASE}/api/toolkits/rascas/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),

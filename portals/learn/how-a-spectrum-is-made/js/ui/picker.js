@@ -76,14 +76,20 @@ export function gateCards(index, story) {
 }
 export function caseHref(id, index) {
   const def = sid(index && index.default_story) || "full";
-  const base = id === def && id === "full" ? "index.html" : `index.html?story=${encodeURIComponent(id)}`;
+  const params = new URLSearchParams();
+  if (!(id === def && id === "full")) {
+    params.set("story", id);
+  }
   if (typeof location !== "undefined") {
     const q = new URLSearchParams(location.search);
-    if (q.get("embed") === "1") {
-      return base.includes("?") ? `${base}&embed=1` : `${base}?embed=1`;
-    }
+    if (q.get("embed") === "1") params.set("embed", "1");
+    const theme = q.get("theme");
+    if (theme === "light" || theme === "dark") params.set("theme", theme);
+    const token = (q.get("token") || "").trim();
+    if (token) params.set("token", token);
   }
-  return base;
+  const qs = params.toString();
+  return qs ? `index.html?${qs}` : "index.html";
 }
 
 /* "rand_b062_a062" -> "impact 62 kpc, azimuth 62°" (the explorer's id grammar); anything else stays as the id */

@@ -233,7 +233,9 @@ async function boot() {
   const lToP = l => { for (const b of beats) { if (b.l0 == null || b.l1 == null) continue; if (l >= Math.min(b.l0, b.l1) && l <= Math.max(b.l0, b.l1)) return b.p0 + (b.p1 - b.p0) * (l - b.l0) / ((b.l1 - b.l0) || 1); } return null; };
   const explorerHref = () => {
     const fs = lastFs, ov = explore.overrides;
-    return "../../index.html#" + entryFragment({g: data.meta.galaxy, ray: data.meta.ray, R: ov.R ?? (fs && fs.spec.R), sn: ov.sn ?? (fs && fs.spec.sn)});
+    const base = location.pathname.indexOf("/portals/learn/") === 0 ? "../../cgm/index.html" : "../../index.html";
+    const tok = (Q.get("token") || "").trim();
+    return base + (tok ? `?token=${encodeURIComponent(tok)}` : "") + "#" + entryFragment({g: data.meta.galaxy, ray: data.meta.ray, R: ov.R ?? (fs && fs.spec.R), sn: ov.sn ?? (fs && fs.spec.sn)});
   };
   // the back arrow (owner 2026-11-16) returns to this story's gate: same ?story= and entry, minus the time; the history entry is
   // replaced, so the browser's back from the gate still goes where the reader came from (the gate's own arrow: the explorer)
@@ -257,10 +259,24 @@ async function boot() {
     watchHint: () => (watch ? Math.round(watch.remaining()) : null),
     watchRemaining: () => (watch ? watch.remaining() : null),
     explore: () => { const b = beats[beats.length - 1]; input ? input.jumpTo(b.p0 + 1e-4, "beat") : clock.setTarget(b.p0); },
-    pick: s => { const em = Q.get("embed") === "1" ? "?embed=1" : ""; location.href = `index.html${em}#${entryFragment({g: s.galaxy, ray: s.ray})}`; location.reload(); },
+    pick: s => {
+      const nextParams = new URLSearchParams();
+      if (Q.get("embed") === "1") nextParams.set("embed", "1");
+      const qt = Q.get("theme");
+      if (qt === "light" || qt === "dark") nextParams.set("theme", qt);
+      const tok = (Q.get("token") || "").trim();
+      if (tok) nextParams.set("token", tok);
+      const qs = nextParams.toString();
+      location.href = `index.html${qs ? `?${qs}` : ""}#${entryFragment({g: s.galaxy, ray: s.ray})}`;
+      location.reload();
+    },
     physics: () => { const on = !html.classList.contains("physics"); html.classList.toggle("physics", on); try { localStorage.setItem("story.physics", on ? "1" : "0"); } catch (e) { /* none */ } kick(); },
-    share: () => { const u = location.href.split("#")[0] + "#" + entryFragment({g: data.meta.galaxy, ray: data.meta.ray, t: clock.state.p});
-      if (navigator.clipboard) navigator.clipboard.writeText(u).catch(() => {}); say("Link copied."); },
+    share: () => {
+      let cleanBase = location.href.split("#")[0];
+      try { const cu = new URL(cleanBase); cu.searchParams.delete("token"); cleanBase = cu.href; } catch {}
+      const u = cleanBase + "#" + entryFragment({g: data.meta.galaxy, ray: data.meta.ray, t: clock.state.p});
+      if (navigator.clipboard) navigator.clipboard.writeText(u).catch(() => {}); say("Link copied.");
+    },
     explorerHref,
     tf: () => { const order = ["density", "halo", "phases", "ion:HI", "ion:OVI", "metals", "speed"], cur = explore.overrides.tf;
       const i = cur ? order.indexOf(cur) : -1; explore.set("tf", i + 1 >= order.length ? null : order[i + 1]); },
@@ -646,15 +662,31 @@ async function boot() {
   // a state() that reflects the page's tier (stills) for the a11y walk
   const st0 = api.state; api.state = () => { const s = st0(); if (tier !== "3d") s.quality = "stills"; return s; };
   if (Q.get("embed") === "1" && window.parent && window.parent !== window) {
+    const isLoopHost = /^(127\.0\.0\.1|localhost|::1|\[::1\])$/.test(location.hostname);
+    const resolveEmbedParentOrigin = () => {
+      if (window.__cgsParentOrigin) return window.__cgsParentOrigin;
+      try {
+        const anc = location.ancestorOrigins && location.ancestorOrigins[0];
+        if (anc && (anc === location.origin || (isLoopHost && /^https?:\/\/tauri\.localhost$|^tauri:\/\/localhost$/.test(anc)))) return anc;
+      } catch {}
+      if (document.referrer) {
+        try {
+          const ru = new URL(document.referrer);
+          const ro = ru.protocol === "tauri:" && ru.host === "localhost" ? "tauri://localhost" : ru.origin;
+          if (ro === location.origin || (isLoopHost && /^https?:\/\/tauri\.localhost$|^tauri:\/\/localhost$/.test(ro))) return ro;
+        } catch {}
+      }
+      return isLoopHost ? "*" : location.origin;
+    };
     document.addEventListener("click", e => {
       const a = e.target && e.target.closest ? e.target.closest('a.sg-back, a[data-id="explorer"], a[data-end="open_spectra"], a[href^="../../"]') : null;
       if (!a) return;
       e.preventDefault();
-      try { window.parent.postMessage({type: "cgs:explainer-return-studio", galaxy: data.meta.galaxy, ray: data.meta.ray}, location.origin); } catch {}
+      try { window.parent.postMessage({type: "cgs:explainer-return-studio", galaxy: data.meta.galaxy, ray: data.meta.ray}, resolveEmbedParentOrigin()); } catch {}
     }, true);
     window.addEventListener("keydown", e => {
       if (e.key === "Escape" && !e.defaultPrevented) {
-        try { window.parent.postMessage({type: "cgs:explainer-escape"}, location.origin); } catch {}
+        try { window.parent.postMessage({type: "cgs:explainer-escape"}, resolveEmbedParentOrigin()); } catch {}
       }
     }, false);
   }
