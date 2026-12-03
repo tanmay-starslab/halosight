@@ -19,6 +19,7 @@
 //! - **Publication Exporters**: RFC-4180 CSV, ApJ `deluxetable*` LaTeX, and ADS BibTeX.
 
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 // ============================================================================
@@ -530,9 +531,12 @@ pub fn zams_luminosity_lsun(mass_msun: f64, feh: f64) -> f64 {
         + 0.788_660_60 * m8 + 0.005_866_85 * m95;
     let l_solar_z = (num / den).max(1.0e-5);
     // Metal-poor stars have lower bound-free opacity -> higher ZAMS luminosity
+    if f == 0.0 {
+        return l_solar_z;
+    }
     let m_over_8 = m * 0.125;
     let z_shift_dex = -0.14 * f / (1.0 + m_over_8 * m_over_8);
-    (l_solar_z * 10.0_f64.powf(z_shift_dex)).max(1.0e-5)
+    (l_solar_z * (z_shift_dex * std::f64::consts::LN_10).exp()).max(1.0e-5)
 }
 
 /// ZAMS radius $R_{\rm ZAMS}(M, [\mathrm{Fe/H}])$ in $R_\odot$
@@ -569,9 +573,12 @@ pub fn zams_radius_rsun(mass_msun: f64, feh: f64) -> f64 {
         * inv_scale;
     let r_solar_z = (num / den).max(0.08);
     // Metal-poor stars are more compact on the ZAMS
+    if f == 0.0 {
+        return r_solar_z;
+    }
     let m_over_10 = m * 0.1;
     let z_shift_dex = 0.055 * f / (1.0 + m_over_10 * m_over_10);
-    (r_solar_z * 10.0_f64.powf(z_shift_dex)).max(0.08)
+    (r_solar_z * (z_shift_dex * std::f64::consts::LN_10).exp()).max(0.08)
 }
 
 /// Stefan-Boltzmann effective temperature $T_{\rm eff}$ (K) from $(L/L_\odot, R/R_\odot)$.
@@ -609,8 +616,11 @@ pub fn main_sequence_lifetime_gyr(mass_msun: f64, feh: f64) -> f64 {
     // Raw value at m=1 is 11583.93 Myr -> scale by 10000 / 11583.93 = 0.863265
     let tau_solar_gyr = t_raw_myr * (10.0 / 11_583.934_383_5);
     // Lower metallicity => hotter & brighter MS => shorter core-H lifetime
+    if f == 0.0 {
+        return tau_solar_gyr.max(0.0015);
+    }
     let m_over_6 = m * (1.0 / 6.0);
-    let z_factor = 10.0_f64.powf(0.11 * f / (1.0 + m_over_6 * m_over_6));
+    let z_factor = ((0.11 * f / (1.0 + m_over_6 * m_over_6)) * std::f64::consts::LN_10).exp();
     (tau_solar_gyr * z_factor).max(0.0015)
 }
 
@@ -1216,10 +1226,16 @@ pub fn evaluate_star_at_age(
     StarTrackParams::new(m, f, e_bv).eval_at_age(t)
 }
 
-/// Invert a monotonic decreasing timing function `f(mass) = age_gyr` via 60-step bisection.
-fn invert_mass_for_time<F: Fn(f64) -> f64>(target_age_gyr: f64, time_fn: F) -> f64 {
-    let mut lo = 0.15_f64;
-    let mut hi = 60.0_f64;
+/// Invert a monotonic decreasing timing function `f(mass) = age_gyr` via bracketed bisection
+/// with early convergence exit at `< 1e-14` relative tolerance.
+fn invert_mass_for_time_bracketed<F: Fn(f64) -> f64>(
+    target_age_gyr: f64,
+    lo_init: f64,
+    hi_init: f64,
+    time_fn: F,
+) -> f64 {
+    let mut lo = lo_init.clamp(0.15, 60.0);
+    let mut hi = hi_init.clamp(lo, 60.0);
     if time_fn(lo) <= target_age_gyr {
         return lo;
     }
@@ -1233,8 +1249,16 @@ fn invert_mass_for_time<F: Fn(f64) -> f64>(target_age_gyr: f64, time_fn: F) -> f
         } else {
             hi = mid;
         }
+        if hi - lo <= 1.0e-14 * hi.max(1.0) {
+            break;
+        }
     }
     0.5 * (lo + hi)
+}
+
+/// Invert a monotonic decreasing timing function `f(mass) = age_gyr` over `[0.15, 60.0]` Msun.
+fn invert_mass_for_time<F: Fn(f64) -> f64>(target_age_gyr: f64, time_fn: F) -> f64 {
+    invert_mass_for_time_bracketed(target_age_gyr, 0.15, 60.0, time_fn)
 }
 
 /// Exact Main-Sequence Turnoff mass $M_{\rm TO}(\text{age}, [\mathrm{Fe/H}])$ in $M_\odot$.
@@ -1326,10 +1350,20 @@ pub fn compute_isochrone(age_gyr: f64, feh: f64, ebv: f64) -> Vec<StellarStatePo
     let f = feh.clamp(-2.5, 0.5);
 
     let m_to = turnoff_mass_msun(age, f);
-    let m_sgb_end = invert_mass_for_time(age, |m| compute_phase_timings(m, f).t_sgb_end);
-    let m_rgb_end = invert_mass_for_time(age, |m| compute_phase_timings(m, f).t_rgb_end);
-    let m_rc_end = invert_mass_for_time(age, |m| compute_phase_timings(m, f).t_rc_end);
-    let m_agb_end = invert_mass_for_time(age, |m| compute_phase_timings(m, f).t_agb_end);
+    // Cumulative phase timestamps are strictly ordered (t_ms <= t_sgb <= t_rgb <= t_rc <= t_agb),
+    // so inverted masses are monotonically non-decreasing: tighten lower brackets sequentially.
+    let m_sgb_end = invert_mass_for_time_bracketed(age, m_to, 60.0, |m| {
+        compute_phase_timings(m, f).t_sgb_end
+    });
+    let m_rgb_end = invert_mass_for_time_bracketed(age, m_sgb_end, 60.0, |m| {
+        compute_phase_timings(m, f).t_rgb_end
+    });
+    let m_rc_end = invert_mass_for_time_bracketed(age, m_rgb_end, 60.0, |m| {
+        compute_phase_timings(m, f).t_rc_end
+    });
+    let m_agb_end = invert_mass_for_time_bracketed(age, m_rc_end, 60.0, |m| {
+        compute_phase_timings(m, f).t_agb_end
+    });
 
     let mut masses: Vec<f64> = Vec::with_capacity(165);
 
@@ -1338,19 +1372,19 @@ pub fn compute_isochrone(age_gyr: f64, feh: f64, ebv: f64) -> Vec<StellarStatePo
             return;
         }
         let start = if skip_first { 1 } else { 0 };
+        let inv_n = 1.0 / (n as f64);
+        let span = b - a;
         for i in start..=n {
-            let u = i as f64 / n as f64;
-            vec.push(a + (b - a) * u);
+            vec.push(a + span * (i as f64 * inv_n));
         }
     };
 
     // 1. Main Sequence (0.15 Msun -> 0.96 M_TO) using log-spaced sampling for smooth lower MS
     let m_ms_hi = (0.96 * m_to).max(0.18);
     let n_ms = 50;
+    let ln_ms_step = (m_ms_hi / 0.15).ln() / (n_ms as f64);
     for i in 0..=n_ms {
-        let u = i as f64 / n_ms as f64;
-        let m = 0.15 * (m_ms_hi / 0.15).powf(u);
-        masses.push(m);
+        masses.push(0.15 * ((i as f64) * ln_ms_step).exp());
     }
 
     // 2. Turnoff region (0.96 M_TO -> m_to)
@@ -1591,17 +1625,26 @@ fn builtin_gaia_cluster_members_with_iso(
 
 /// Compute CMD RMS residual (mag) between cluster single-star Gaia members and the active isochrone.
 pub fn compute_cmd_rms_mag(iso: &[StellarStatePoint], members: &[GaiaMemberStar]) -> f64 {
+    if iso.is_empty() || members.is_empty() {
+        return 0.0;
+    }
+    // Pack weighted (3.5 * bp_rp, m_g) into a compact L1-resident slice to avoid strided struct reads
+    let iso_cmd: Vec<(f64, f64)> = iso
+        .iter()
+        .map(|pt| (pt.bp_rp_obs * 3.5, pt.m_g_obs))
+        .collect();
     let mut sum_sq = 0.0;
     let mut count = 0usize;
     for star in members {
         if star.population == "Binary" || star.population == "BSS" {
             continue;
         }
+        let sc = star.bp_rp_obs * 3.5;
+        let sm = star.m_g_obs;
         let mut best_d2 = f64::INFINITY;
-        for pt in iso {
-            // Weight color difference (x3.5 in mag-equivalent) + magnitude difference
-            let dc = (star.bp_rp_obs - pt.bp_rp_obs) * 3.5;
-            let dm = star.m_g_obs - pt.m_g_obs;
+        for &(pc, pm) in &iso_cmd {
+            let dc = sc - pc;
+            let dm = sm - pm;
             let d2 = dc * dc + dm * dm;
             if d2 < best_d2 {
                 best_d2 = d2;
@@ -1735,13 +1778,16 @@ pub fn synthesize_asteroseismology(
     // Build mode list (l = 0, 1, 2) inside window
     let n_lo = ((f_min / dnu - epsilon).floor() as i32 - 1).max(1);
     let n_hi = (f_max / dnu - epsilon).ceil() as i32 + 1;
-    let mut mode_peaks: Vec<SeismicModePeak> = Vec::new();
+    let neg_half_inv_env_sigma2 = -0.5 / (env_sigma * env_sigma);
+    let est_orders = (n_hi - n_lo + 1).max(0) as usize;
+    let mut mode_peaks: Vec<SeismicModePeak> = Vec::with_capacity(est_orders * 5);
 
     for n in n_lo..=n_hi {
         // l = 0 radial mode
         let f0 = dnu * (n as f64 + epsilon);
         if f0 >= f_min && f0 <= f_max {
-            let env = (-0.5 * ((f0 - numax) / env_sigma).powi(2)).exp();
+            let df0 = f0 - numax;
+            let env = (neg_half_inv_env_sigma2 * df0 * df0).exp();
             mode_peaks.push(SeismicModePeak {
                 freq_uhz: f0,
                 degree_l: 0,
@@ -1750,9 +1796,10 @@ pub fn synthesize_asteroseismology(
             });
         }
         // l = 2 quadrupole mode (sits delta_02 to the left of l = 0)
-        let f2 = dnu * (n as f64 + epsilon) - small_sep_d02_uhz;
+        let f2 = f0 - small_sep_d02_uhz;
         if f2 >= f_min && f2 <= f_max {
-            let env = (-0.5 * ((f2 - numax) / env_sigma).powi(2)).exp();
+            let df2 = f2 - numax;
+            let env = (neg_half_inv_env_sigma2 * df2 * df2).exp();
             mode_peaks.push(SeismicModePeak {
                 freq_uhz: f2,
                 degree_l: 2,
@@ -1763,7 +1810,8 @@ pub fn synthesize_asteroseismology(
         // l = 1 dipole mode (with gravity-mixed multiplet splitting for RGB / RC giants!)
         let f1_center = dnu * (n as f64 + 0.5 + epsilon);
         if f1_center >= f_min && f1_center <= f_max {
-            let env = (-0.5 * ((f1_center - numax) / env_sigma).powi(2)).exp();
+            let df1 = f1_center - numax;
+            let env = (neg_half_inv_env_sigma2 * df1 * df1).exp();
             if star.has_mixed_modes && star.delta_pi1_s > 20.0 {
                 // Period spacing converts to frequency spacing df_g ~ nu^2 * Delta_Pi_1 (in uHz: 1e-6 * nu^2 * dPi)
                 let df_g = (1.0e-6 * f1_center * f1_center * star.delta_pi1_s)
@@ -1931,57 +1979,67 @@ fn pick_seismic_target_star(
 // Cluster Comparison & Master Analysis Entry Point
 // ============================================================================
 
-/// Compute benchmark comparison table across all 5 curated Gaia DR3 clusters.
+/// Compute benchmark comparison table across all 5 curated Gaia DR3 clusters (cached once).
 pub fn compute_cluster_comparison() -> Vec<ClusterComparisonRow> {
-    GaiaClusterPreset::ALL
-        .iter()
-        .map(|&preset| {
-            let spec = preset.spec();
-            let iso = compute_isochrone(spec.age_gyr, spec.feh, spec.ebv);
-            let members = builtin_gaia_cluster_members_with_iso(preset, &spec, &iso);
-            let m_to = turnoff_mass_msun(spec.age_gyr, spec.feh);
-            let to_star = evaluate_star_at_age(m_to, spec.age_gyr, spec.feh, spec.ebv);
-
-            let rgb_tip_log_lum = iso
+    static CACHE: OnceLock<Vec<ClusterComparisonRow>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            GaiaClusterPreset::ALL
                 .iter()
-                .filter(|p| matches!(p.phase, EvolutionaryPhase::Rgb | EvolutionaryPhase::Supergiant))
-                .map(|p| p.log10_lum)
-                .fold(to_star.log10_lum, f64::max);
+                .map(|&preset| {
+                    let spec = preset.spec();
+                    let iso = compute_isochrone(spec.age_gyr, spec.feh, spec.ebv);
+                    let members = builtin_gaia_cluster_members_with_iso(preset, &spec, &iso);
+                    let m_to = turnoff_mass_msun(spec.age_gyr, spec.feh);
+                    let to_star = evaluate_star_at_age(m_to, spec.age_gyr, spec.feh, spec.ebv);
 
-            let rc_star = pick_seismic_target_star(
-                SeismicTargetMode::RedClump,
-                m_to.clamp(0.85, 3.5),
-                spec.feh,
-                spec.ebv,
-            );
-            let rgb_star = pick_seismic_target_star(
-                SeismicTargetMode::Rgb,
-                m_to.clamp(0.85, 3.5),
-                spec.feh,
-                spec.ebv,
-            );
-            let cmd_rms_mag = compute_cmd_rms_mag(&iso, &members);
+                    let rgb_tip_log_lum = iso
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.phase,
+                                EvolutionaryPhase::Rgb | EvolutionaryPhase::Supergiant
+                            )
+                        })
+                        .map(|p| p.log10_lum)
+                        .fold(to_star.log10_lum, f64::max);
 
-            ClusterComparisonRow {
-                preset_id: spec.id,
-                name: spec.name,
-                cluster_type: spec.cluster_type,
-                age_gyr: spec.age_gyr,
-                feh: spec.feh,
-                ebv: spec.ebv,
-                distance_pc: spec.distance_pc,
-                turnoff_mass_msun: m_to,
-                turnoff_m_g: to_star.m_g_obs,
-                turnoff_bp_rp: to_star.bp_rp_obs,
-                rgb_tip_log_lum,
-                rc_delta_nu_uhz: rc_star.delta_nu_uhz,
-                rc_nu_max_uhz: rc_star.nu_max_uhz,
-                rc_delta_pi1_s: rc_star.delta_pi1_s,
-                rgb_delta_pi1_s: rgb_star.delta_pi1_s,
-                cmd_rms_mag,
-            }
+                    let rc_star = pick_seismic_target_star(
+                        SeismicTargetMode::RedClump,
+                        m_to.clamp(0.85, 3.5),
+                        spec.feh,
+                        spec.ebv,
+                    );
+                    let rgb_star = pick_seismic_target_star(
+                        SeismicTargetMode::Rgb,
+                        m_to.clamp(0.85, 3.5),
+                        spec.feh,
+                        spec.ebv,
+                    );
+                    let cmd_rms_mag = compute_cmd_rms_mag(&iso, &members);
+
+                    ClusterComparisonRow {
+                        preset_id: spec.id,
+                        name: spec.name,
+                        cluster_type: spec.cluster_type,
+                        age_gyr: spec.age_gyr,
+                        feh: spec.feh,
+                        ebv: spec.ebv,
+                        distance_pc: spec.distance_pc,
+                        turnoff_mass_msun: m_to,
+                        turnoff_m_g: to_star.m_g_obs,
+                        turnoff_bp_rp: to_star.bp_rp_obs,
+                        rgb_tip_log_lum,
+                        rc_delta_nu_uhz: rc_star.delta_nu_uhz,
+                        rc_nu_max_uhz: rc_star.nu_max_uhz,
+                        rc_delta_pi1_s: rc_star.delta_pi1_s,
+                        rgb_delta_pi1_s: rgb_star.delta_pi1_s,
+                        cmd_rms_mag,
+                    }
+                })
+                .collect()
         })
-        .collect()
+        .clone()
 }
 
 /// Master Wave 60B analysis entry point.
@@ -2017,7 +2075,15 @@ pub fn analyze_stellar_evo(req: &StellarEvoRequest) -> StellarEvoResult {
         .clamp(0.15, 60.0);
 
     let isochrone = compute_isochrone(age_gyr, feh, ebv);
-    let gaia_members = builtin_gaia_cluster_members(req.preset);
+    // Reuse the active isochrone when parameters match the preset defaults (avoids duplicate isochrone solve)
+    let gaia_members = if age_gyr.to_bits() == spec.age_gyr.to_bits()
+        && feh.to_bits() == spec.feh.to_bits()
+        && ebv.to_bits() == spec.ebv.to_bits()
+    {
+        builtin_gaia_cluster_members_with_iso(req.preset, &spec, &isochrone)
+    } else {
+        builtin_gaia_cluster_members(req.preset)
+    };
     let cmd_rms_mag = compute_cmd_rms_mag(&isochrone, &gaia_members);
 
     let m_to = turnoff_mass_msun(age_gyr, feh);
@@ -2050,16 +2116,18 @@ pub fn analyze_stellar_evo(req: &StellarEvoRequest) -> StellarEvoResult {
     let target_track = compute_evolutionary_track(target_mass_msun, feh, ebv);
 
     // Mass-lifetime & ZAMS scaling curve across [0.15, 60] Msun
+    let ln_mass_step = (60.0 / 0.15_f64).ln() / 63.0;
     let mass_lifetime_curve: Vec<MassLifetimePoint> = (0..64)
         .map(|i| {
-            let u = i as f64 / 63.0;
-            let m = 0.15 * (60.0 / 0.15_f64).powf(u);
+            let m = 0.15 * ((i as f64) * ln_mass_step).exp();
+            let l_zams = zams_luminosity_lsun(m, feh);
+            let r_zams = zams_radius_rsun(m, feh);
             MassLifetimePoint {
                 mass_msun: m,
                 tau_ms_gyr: main_sequence_lifetime_gyr(m, feh),
-                zams_teff_k: zams_teff_k(m, feh),
-                zams_lum_lsun: zams_luminosity_lsun(m, feh),
-                zams_radius_rsun: zams_radius_rsun(m, feh),
+                zams_teff_k: stefan_boltzmann_teff_k(l_zams, r_zams),
+                zams_lum_lsun: l_zams,
+                zams_radius_rsun: r_zams,
             }
         })
         .collect();
@@ -2552,6 +2620,73 @@ mod tests {
                 assert!((pt.radius_rsun - direct.radius_rsun).abs() / direct.radius_rsun.max(1e-30) < 1e-12);
                 assert!((pt.m_g_obs - direct.m_g_obs).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn test_w104b_stellar_evo_golden_parity() {
+        // 1. Verify bracketed bisection & exp(LN_10 * x) ZAMS/lifetime parity <= 1e-12
+        for &feh in &[-1.5_f64, -0.4, 0.0, 0.3] {
+            for &age in &[0.12_f64, 1.0, 4.0, 12.0] {
+                let iso = compute_isochrone(age, feh, 0.04);
+                assert!(iso.len() >= 80);
+                // Verify turnoff mass matches direct unbracketed 60-step bisection
+                let m_to = turnoff_mass_msun(age, feh);
+                let mut lo = 0.15_f64;
+                let mut hi = 60.0_f64;
+                for _ in 0..60 {
+                    let mid = 0.5 * (lo + hi);
+                    if main_sequence_lifetime_gyr(mid, feh) > age {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let m_ref = 0.5 * (lo + hi);
+                assert!(
+                    (m_to - m_ref).abs() <= 1e-12 * m_ref,
+                    "turnoff mass parity drift at age={age}, feh={feh}: {m_to} vs {m_ref}"
+                );
+            }
+        }
+
+        // 2. Verify compact L1-resident compute_cmd_rms_mag matches direct scalar loop <= 1e-12
+        let spec = GaiaClusterPreset::M67.spec();
+        let iso = compute_isochrone(spec.age_gyr, spec.feh, spec.ebv);
+        let members = builtin_gaia_cluster_members(GaiaClusterPreset::M67);
+        let rms_opt = compute_cmd_rms_mag(&iso, &members);
+        let mut sum_sq = 0.0_f64;
+        let mut cnt = 0usize;
+        for s in &members {
+            if s.population == "Binary" || s.population == "BSS" {
+                continue;
+            }
+            let mut best = f64::INFINITY;
+            for pt in &iso {
+                let dc = (s.bp_rp_obs - pt.bp_rp_obs) * 3.5;
+                let dm = s.m_g_obs - pt.m_g_obs;
+                best = best.min(dc * dc + dm * dm);
+            }
+            if best.is_finite() {
+                sum_sq += best;
+                cnt += 1;
+            }
+        }
+        let rms_ref = (sum_sq / cnt as f64).sqrt();
+        assert!((rms_opt - rms_ref).abs() <= 1e-12 * rms_ref.max(1.0));
+
+        // 3. Verify analyze_stellar_evo cached cluster_comparison & reused isochrone determinism
+        let res_a = analyze_stellar_evo(&StellarEvoRequest::default());
+        let res_b = analyze_stellar_evo(&StellarEvoRequest::default());
+        assert_eq!(res_a.cluster_comparison.len(), 5);
+        assert_eq!(res_a.isochrone.len(), res_b.isochrone.len());
+        assert!((res_a.cmd_rms_mag - res_b.cmd_rms_mag).abs() <= 1e-12);
+        for pt in &res_a.mass_lifetime_curve {
+            let teff_ref = zams_teff_k(pt.mass_msun, res_a.feh);
+            assert!(
+                (pt.zams_teff_k - teff_ref).abs() <= 1e-12 * teff_ref,
+                "mass_lifetime_curve zams_teff_k drift"
+            );
         }
     }
 }

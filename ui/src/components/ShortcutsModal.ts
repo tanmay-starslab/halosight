@@ -1,3 +1,4 @@
+import '../styles/shortcuts-modal.css';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';

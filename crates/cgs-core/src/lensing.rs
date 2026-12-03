@@ -141,7 +141,48 @@ impl FftPlan1D {
             &self.twiddles_fwd
         };
 
-        let mut len = 2usize;
+        // Specialized radix-2 stage (len == 2): twiddle is identically (1, 0)
+        for chunk in buf.as_chunks_mut::<2>().0 {
+            let u = chunk[0];
+            let v = chunk[1];
+            chunk[0] = u.add(v);
+            chunk[1] = u.sub(v);
+        }
+
+        // Specialized radix-2 stage (len == 4): twiddles are (1, 0) and (0, +-1)
+        if n >= 4 {
+            if inverse {
+                for chunk in buf.as_chunks_mut::<4>().0 {
+                    let u0 = chunk[0];
+                    let v0 = chunk[2];
+                    chunk[0] = u0.add(v0);
+                    chunk[2] = u0.sub(v0);
+
+                    let u1 = chunk[1];
+                    let h1 = chunk[3];
+                    // h1 * (0, +1) = (-h1.im, h1.re)
+                    let v1 = C64::new(-h1.im, h1.re);
+                    chunk[1] = u1.add(v1);
+                    chunk[3] = u1.sub(v1);
+                }
+            } else {
+                for chunk in buf.as_chunks_mut::<4>().0 {
+                    let u0 = chunk[0];
+                    let v0 = chunk[2];
+                    chunk[0] = u0.add(v0);
+                    chunk[2] = u0.sub(v0);
+
+                    let u1 = chunk[1];
+                    let h1 = chunk[3];
+                    // h1 * (0, -1) = (h1.im, -h1.re)
+                    let v1 = C64::new(h1.im, -h1.re);
+                    chunk[1] = u1.add(v1);
+                    chunk[3] = u1.sub(v1);
+                }
+            }
+        }
+
+        let mut len = 8usize;
         while len <= n {
             let half = len >> 1;
             let stage_tw = &twiddles[half - 1..half - 1 + half];
@@ -229,6 +270,70 @@ fn fft2d_radix2_with_scratch(data: &mut [C64], scratch: &mut [C64], n: usize, in
         plan.fft_in_place(col, inverse);
     });
     transpose_square_par(scratch, data, n);
+}
+
+/// Forward 2D FFT for zero-padded inputs whose rows `active_rows..n` are identically zero:
+/// skips 50% of the initial row 1D FFTs while producing the exact full `n x n` spectrum.
+fn fft2d_forward_top_half(data: &mut [C64], scratch: &mut [C64], n: usize, active_rows: usize) {
+    debug_assert_eq!(data.len(), n * n);
+    debug_assert_eq!(scratch.len(), n * n);
+    debug_assert!(active_rows <= n);
+    let plan = get_or_build_fft_plan(n);
+
+    data[..active_rows * n]
+        .par_chunks_exact_mut(n)
+        .for_each(|row| {
+            plan.fft_in_place(row, false);
+        });
+
+    transpose_square_par(data, scratch, n);
+    scratch.par_chunks_exact_mut(n).for_each(|col| {
+        plan.fft_in_place(col, false);
+    });
+    transpose_square_par(scratch, data, n);
+}
+
+/// Inverse 2D FFT when only the top `active_rows` rows (`0..active_rows`) of the spatial output
+/// are read: performs column IFFTs first, then transposes and row-IFFTs only the top `active_rows`,
+/// cutting both the second transpose and second-pass 1D IFFTs in half.
+fn fft2d_inverse_top_half(data: &mut [C64], scratch: &mut [C64], n: usize, active_rows: usize) {
+    debug_assert_eq!(data.len(), n * n);
+    debug_assert_eq!(scratch.len(), n * n);
+    debug_assert!(active_rows <= n);
+    let plan = get_or_build_fft_plan(n);
+
+    transpose_square_par(data, scratch, n);
+    scratch.par_chunks_exact_mut(n).for_each(|col| {
+        plan.fft_in_place(col, true);
+    });
+
+    const TILE: usize = 16;
+    let strip_rows = TILE.min(active_rows).max(1);
+    data[..active_rows * n]
+        .par_chunks_mut(strip_rows * n)
+        .enumerate()
+        .for_each(|(strip_idx, dst_strip)| {
+            let y0 = strip_idx * strip_rows;
+            let rows = dst_strip.len() / n;
+            let mut x0 = 0usize;
+            while x0 < n {
+                let x_end = (x0 + TILE).min(n);
+                for ly in 0..rows {
+                    let y = y0 + ly;
+                    let dst_row = ly * n;
+                    for x in x0..x_end {
+                        dst_strip[dst_row + x] = scratch[x * n + y];
+                    }
+                }
+                x0 = x_end;
+            }
+        });
+
+    data[..active_rows * n]
+        .par_chunks_exact_mut(n)
+        .for_each(|row| {
+            plan.fft_in_place(row, true);
+        });
 }
 
 /// Precomputed Fourier transforms of the exact open-boundary 2D lensing Green's kernels
@@ -1150,7 +1255,7 @@ pub fn solve_lensing_fft_2d(
         }
     }
     let mut scratch = vec![C64::default(); total];
-    fft2d_radix2_with_scratch(&mut kappa_hat, &mut scratch, m, false);
+    fft2d_forward_top_half(&mut kappa_hat, &mut scratch, m, grid_n);
 
     // Pair 1: (alpha_x, alpha_y) via a single complex 2D IFFT of kappa_hat * (k_ax_hat + i * k_ay_hat)
     let mut work = vec![C64::default(); total];
@@ -1160,17 +1265,38 @@ pub fn solve_lensing_fft_2d(
         .for_each(|((w, &kh), &ka)| {
             *w = kh.mul(ka);
         });
-    fft2d_radix2_with_scratch(&mut work, &mut scratch, m, true);
+    fft2d_inverse_top_half(&mut work, &mut scratch, m, grid_n);
+
+    // Optional external shear perturbation: psi_ext = 0.5*g1*(x^2 - y^2) + g2*x*y
+    let [ge1, ge2] = ext_shear;
+    let has_ext_shear = ge1.abs() > 0.0 || ge2.abs() > 0.0;
+    let half_n = 0.5 * (grid_n as f64);
 
     let mut alpha_x = vec![0.0f64; grid_n * grid_n];
     let mut alpha_y = vec![0.0f64; grid_n * grid_n];
-    for iy in 0..grid_n {
-        let src_row = iy * m;
-        let dst_row = iy * grid_n;
-        for ix in 0..grid_n {
-            let c = work[src_row + ix];
-            alpha_x[dst_row + ix] = c.re * pixel_scale_arcsec;
-            alpha_y[dst_row + ix] = c.im * pixel_scale_arcsec;
+    if has_ext_shear {
+        for iy in 0..grid_n {
+            let src_row = iy * m;
+            let dst_row = iy * grid_n;
+            let ty = ((iy as f64 + 0.5) - half_n) * pixel_scale_arcsec;
+            let ge2_ty = ge2 * ty;
+            let neg_ge1_ty = -ge1 * ty;
+            for ix in 0..grid_n {
+                let c = work[src_row + ix];
+                let tx = ((ix as f64 + 0.5) - half_n) * pixel_scale_arcsec;
+                alpha_x[dst_row + ix] = c.re * pixel_scale_arcsec + ge1 * tx + ge2_ty;
+                alpha_y[dst_row + ix] = c.im * pixel_scale_arcsec + ge2 * tx + neg_ge1_ty;
+            }
+        }
+    } else {
+        for iy in 0..grid_n {
+            let src_row = iy * m;
+            let dst_row = iy * grid_n;
+            for ix in 0..grid_n {
+                let c = work[src_row + ix];
+                alpha_x[dst_row + ix] = c.re * pixel_scale_arcsec;
+                alpha_y[dst_row + ix] = c.im * pixel_scale_arcsec;
+            }
         }
     }
 
@@ -1183,33 +1309,28 @@ pub fn solve_lensing_fft_2d(
         .for_each(|(kh, &kg)| {
             *kh = kh.mul(kg);
         });
-    fft2d_radix2_with_scratch(&mut kappa_hat, &mut work, m, true);
+    fft2d_inverse_top_half(&mut kappa_hat, &mut work, m, grid_n);
 
     let mut gamma_1 = vec![0.0f64; grid_n * grid_n];
     let mut gamma_2 = vec![0.0f64; grid_n * grid_n];
-    for iy in 0..grid_n {
-        let src_row = iy * m;
-        let dst_row = iy * grid_n;
-        for ix in 0..grid_n {
-            let c = kappa_hat[src_row + ix];
-            gamma_1[dst_row + ix] = c.re;
-            gamma_2[dst_row + ix] = c.im;
-        }
-    }
-
-    // Optional external shear perturbation: psi_ext = 0.5*g1*(x^2 - y^2) + g2*x*y
-    let [ge1, ge2] = ext_shear;
-    if ge1.abs() > 0.0 || ge2.abs() > 0.0 {
-        let half_n = 0.5 * (grid_n as f64);
+    if has_ext_shear {
         for iy in 0..grid_n {
-            let ty = ((iy as f64 + 0.5) - half_n) * pixel_scale_arcsec;
+            let src_row = iy * m;
+            let dst_row = iy * grid_n;
             for ix in 0..grid_n {
-                let tx = ((ix as f64 + 0.5) - half_n) * pixel_scale_arcsec;
-                let idx = iy * grid_n + ix;
-                alpha_x[idx] += ge1 * tx + ge2 * ty;
-                alpha_y[idx] += ge2 * tx - ge1 * ty;
-                gamma_1[idx] += ge1;
-                gamma_2[idx] += ge2;
+                let c = kappa_hat[src_row + ix];
+                gamma_1[dst_row + ix] = c.re + ge1;
+                gamma_2[dst_row + ix] = c.im + ge2;
+            }
+        }
+    } else {
+        for iy in 0..grid_n {
+            let src_row = iy * m;
+            let dst_row = iy * grid_n;
+            for ix in 0..grid_n {
+                let c = kappa_hat[src_row + ix];
+                gamma_1[dst_row + ix] = c.re;
+                gamma_2[dst_row + ix] = c.im;
             }
         }
     }
@@ -1262,10 +1383,14 @@ fn extract_critical_and_caustic(
 
     // Horizontal & vertical grid-edge zero crossings (clean sub-pixel interpolation)
     for iy in 0..grid_n {
+        let row = iy * grid_n;
+        let next_row = row + grid_n;
+        let iy_f = iy as f64;
+        let has_next_y = iy + 1 < grid_n;
         for ix in 0..grid_n {
-            let v0 = lambda[iy * grid_n + ix];
+            let v0 = lambda[row + ix];
             if ix + 1 < grid_n {
-                let vx = lambda[iy * grid_n + ix + 1];
+                let vx = lambda[row + ix + 1];
                 if (v0 <= 0.0 && vx > 0.0) || (v0 > 0.0 && vx <= 0.0) {
                     let denom = vx - v0;
                     let t = if denom.abs() > 1e-12 {
@@ -1273,11 +1398,11 @@ fn extract_critical_and_caustic(
                     } else {
                         0.5
                     };
-                    push_crossing(ix as f64 + t, iy as f64);
+                    push_crossing(ix as f64 + t, iy_f);
                 }
             }
-            if iy + 1 < grid_n {
-                let vy = lambda[(iy + 1) * grid_n + ix];
+            if has_next_y {
+                let vy = lambda[next_row + ix];
                 if (v0 <= 0.0 && vy > 0.0) || (v0 > 0.0 && vy <= 0.0) {
                     let denom = vy - v0;
                     let t = if denom.abs() > 1e-12 {
@@ -1285,7 +1410,7 @@ fn extract_critical_and_caustic(
                     } else {
                         0.5
                     };
-                    push_crossing(ix as f64, iy as f64 + t);
+                    push_crossing(ix as f64, iy_f + t);
                 }
             }
         }
@@ -1570,6 +1695,9 @@ pub fn raytrace_mock_source(
         (total_i, core)
     };
 
+    let tx_minus_bx0: Vec<f64> = (0..grid_n)
+        .map(|ix| ((ix as f64 + 0.5) - half_n) * pixel_arcsec - bx0)
+        .collect();
     let mut lensed_flux = vec![0.0f32; total];
     let mut lensed_core = vec![0.0f32; total];
 
@@ -1578,18 +1706,14 @@ pub fn raytrace_mock_source(
         .zip(lensed_core.par_chunks_mut(grid_n))
         .enumerate()
         .map(|(iy, (flux_row, core_row))| {
-            let ty = ((iy as f64 + 0.5) - half_n) * pixel_arcsec;
+            let ty_minus_by0 = ((iy as f64 + 0.5) - half_n) * pixel_arcsec - by0;
             let row = iy * grid_n;
             let mut row_lensed = 0.0_f64;
             let mut row_peak = 0.0_f64;
             for ix in 0..grid_n {
-                let tx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec;
                 let idx = row + ix;
-
-                let ax = alpha_x_arcsec[idx] as f64;
-                let ay = alpha_y_arcsec[idx] as f64;
-                let dbx = (tx - ax) - bx0;
-                let dby = (ty - ay) - by0;
+                let dbx = tx_minus_bx0[ix] - (alpha_x_arcsec[idx] as f64);
+                let dby = ty_minus_by0 - (alpha_y_arcsec[idx] as f64);
                 let (i_tot, i_core) = eval_source(dbx, dby);
 
                 flux_row[ix] = i_tot as f32;
@@ -1615,8 +1739,7 @@ pub fn raytrace_mock_source(
     let mut sum_unlensed = 0.0_f64;
     for iy in iy_min..iy_max {
         let dby = ((iy as f64 + 0.5) - half_n) * pixel_arcsec - by0;
-        for ix in ix_min..ix_max {
-            let dbx = ((ix as f64 + 0.5) - half_n) * pixel_arcsec - bx0;
+        for &dbx in &tx_minus_bx0[ix_min..ix_max] {
             let (u_tot, _) = eval_source(dbx, dby);
             sum_unlensed += u_tot;
         }
@@ -1625,11 +1748,9 @@ pub fn raytrace_mock_source(
     // Normalize maps to [0, 1] relative to peak for clean rendering while preserving exact magnification ratio
     if peak_flux > 1e-12 {
         let inv_peak = (1.0 / peak_flux) as f32;
-        for v in &mut lensed_flux {
-            *v *= inv_peak;
-        }
-        for v in &mut lensed_core {
-            *v *= inv_peak;
+        for (vf, vc) in lensed_flux.iter_mut().zip(lensed_core.iter_mut()) {
+            *vf *= inv_peak;
+            *vc *= inv_peak;
         }
     }
 
@@ -2940,6 +3061,73 @@ mod tests {
                 arc.total_magnification
             );
             assert!(arc.peak_flux.is_finite() && arc.peak_flux > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_w104b_lensing_golden_parity() {
+        // 1. Verify top-half forward & inverse 2D FFTs match full 2D FFT to <= 1e-12
+        let grid_n = 32usize;
+        let m = grid_n * 2;
+        let total = m * m;
+        let mut input = vec![C64::default(); total];
+        for iy in 0..grid_n {
+            for ix in 0..grid_n {
+                let v = ((iy * 7 + ix * 13) as f64 * 0.17).sin() + 0.5;
+                input[iy * m + ix] = C64::new(v, 0.0);
+            }
+        }
+        let mut ref_fwd = input.clone();
+        let mut opt_fwd = input.clone();
+        let mut scratch_a = vec![C64::default(); total];
+        let mut scratch_b = vec![C64::default(); total];
+        fft2d_radix2_with_scratch(&mut ref_fwd, &mut scratch_a, m, false);
+        fft2d_forward_top_half(&mut opt_fwd, &mut scratch_b, m, grid_n);
+        for i in 0..total {
+            let dr = (opt_fwd[i].re - ref_fwd[i].re).abs();
+            let di = (opt_fwd[i].im - ref_fwd[i].im).abs();
+            let scale = ref_fwd[i].re.abs().max(ref_fwd[i].im.abs()).max(1.0);
+            assert!(dr <= 1e-12 * scale && di <= 1e-12 * scale, "forward FFT mismatch at {i}");
+        }
+
+        // Inverse FFT top-half parity vs full inverse FFT
+        let mut ref_inv = ref_fwd.clone();
+        let mut opt_inv = opt_fwd.clone();
+        fft2d_radix2_with_scratch(&mut ref_inv, &mut scratch_a, m, true);
+        fft2d_inverse_top_half(&mut opt_inv, &mut scratch_b, m, grid_n);
+        for iy in 0..grid_n {
+            for ix in 0..grid_n {
+                let i = iy * m + ix;
+                let dr = (opt_inv[i].re - ref_inv[i].re).abs();
+                let di = (opt_inv[i].im - ref_inv[i].im).abs();
+                let scale = ref_inv[i].re.abs().max(ref_inv[i].im.abs()).max(1.0);
+                assert!(dr <= 1e-12 * scale && di <= 1e-12 * scale, "inverse FFT mismatch at ({ix},{iy})");
+            }
+        }
+
+        // 2. Verify fused external-shear solve_lensing_fft_2d matches separate addition to <= 1e-12
+        let kappa: Vec<f64> = (0..grid_n * grid_n)
+            .map(|i| 0.8 * (-((i % grid_n) as f64 - 16.0).powi(2) * 0.02 - ((i / grid_n) as f64 - 16.0).powi(2) * 0.02).exp())
+            .collect();
+        let pix = 0.25_f64;
+        let (ax0, ay0, g10, g20) = solve_lensing_fft_2d(&kappa, grid_n, pix, [0.0, 0.0]);
+        let ext = [0.045_f64, -0.028_f64];
+        let (ax1, ay1, g11, g21) = solve_lensing_fft_2d(&kappa, grid_n, pix, ext);
+        let half_n = 0.5 * grid_n as f64;
+        for iy in 0..grid_n {
+            let ty = ((iy as f64 + 0.5) - half_n) * pix;
+            for ix in 0..grid_n {
+                let tx = ((ix as f64 + 0.5) - half_n) * pix;
+                let i = iy * grid_n + ix;
+                let exp_ax = ax0[i] + ext[0] * tx + ext[1] * ty;
+                let exp_ay = ay0[i] + ext[1] * tx - ext[0] * ty;
+                let exp_g1 = g10[i] + ext[0];
+                let exp_g2 = g20[i] + ext[1];
+                assert!((ax1[i] - exp_ax).abs() <= 1e-12 * exp_ax.abs().max(1.0));
+                assert!((ay1[i] - exp_ay).abs() <= 1e-12 * exp_ay.abs().max(1.0));
+                assert!((g11[i] - exp_g1).abs() <= 1e-12 * exp_g1.abs().max(1.0));
+                assert!((g21[i] - exp_g2).abs() <= 1e-12 * exp_g2.abs().max(1.0));
+            }
         }
     }
 }

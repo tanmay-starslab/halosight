@@ -241,7 +241,7 @@ use std::io::Read;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let upd: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(upd["current_version"], "0.6.0");
+        assert_eq!(upd["current_version"], "0.8.0");
         assert!(upd["latest_version"].is_string());
         assert!(upd["update_available"].is_boolean());
         assert!(upd["release_url"]
