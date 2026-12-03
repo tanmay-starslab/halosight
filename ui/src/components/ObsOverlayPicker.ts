@@ -583,10 +583,10 @@ export class ObsOverlayPicker {
           ? ` ${this.selectedSubSample}`
           : '';
       this.btnEl.innerHTML = `<span class="obs-picker-dot" aria-hidden="true"></span><span>${escapeHtml(short)}${escapeHtml(subTag)}</span><span class="obs-picker-caret" aria-hidden="true">▾</span>`;
-      this.btnEl.title = `Active Overlay: ${active.name} (${active.citation})`;
+      this.btnEl.setAttribute('data-tooltip', `Active Overlay: ${active.name} (${active.citation})`);
     } else {
       this.btnEl.innerHTML = `<span>${escapeHtml(this.opts.label)}</span><span class="obs-picker-caret" aria-hidden="true">▾</span>`;
-      this.btnEl.title = 'Overlay literature observational benchmarks or upload custom CSV/TSV';
+      this.btnEl.setAttribute('data-tooltip', 'Overlay literature observational benchmarks or upload custom CSV/TSV');
     }
   }
 
@@ -1302,13 +1302,16 @@ export function renderScorecardIntoElement(
   const sign = result.median_offset >= 0 ? '+' : '';
   const offStr = `${sign}${result.median_offset.toFixed(2)}${unitSuffix ? ` ${unitSuffix}` : ''}`;
   el.hidden = false;
-  el.title = [
-    `${result.survey_name} (${result.survey_citation})`,
-    `2-Sample KS: D = ${result.ks_d.toFixed(3)}, p = ${result.ks_p.toExponential(2)} (N_sim=${result.n_sim}, N_det=${result.n_det}, N_lim=${result.n_limits})`,
-    `Survival-Aware Chi2_nu = ${result.chi2_red.toFixed(2)} (dof=${result.dof}, limits satisfied ${(result.limit_satisfaction_frac * 100).toFixed(0)}%)`,
-    `Median Offset = ${offStr}, MAD Scatter = ${result.mad_scatter.toFixed(2)} ${unitSuffix}`,
-    `ApJ LaTeX: ${result.latex_row}`,
-  ].join('\n');
+  el.setAttribute(
+    'data-tooltip',
+    [
+      `${result.survey_name} (${result.survey_citation})`,
+      `2-Sample KS: D = ${result.ks_d.toFixed(3)}, p = ${result.ks_p.toExponential(2)} (N_sim=${result.n_sim}, N_det=${result.n_det}, N_lim=${result.n_limits})`,
+      `Survival-Aware Chi2_nu = ${result.chi2_red.toFixed(2)} (dof=${result.dof}, limits satisfied ${(result.limit_satisfaction_frac * 100).toFixed(0)}%)`,
+      `Median Offset = ${offStr}, MAD Scatter = ${result.mad_scatter.toFixed(2)} ${unitSuffix}`,
+      `ApJ LaTeX: ${result.latex_row}`,
+    ].join('\n'),
+  );
 
   el.innerHTML = `
     <span>KS <span class="obs-scorecard-val cgs-math"><var class="cgs-var">D</var>=${result.ks_d.toFixed(2)} <var class="cgs-var">p</var>=${pStr}</span></span>
@@ -1317,7 +1320,7 @@ export function renderScorecardIntoElement(
     <span class="obs-scorecard-sep">|</span>
     <span>Δ=<span class="obs-scorecard-val">${offStr}</span></span>
     <span class="obs-scorecard-sep">|</span>
-    <button type="button" class="obs-bibtex-btn" data-obs-copy-bibtex title="Copy BibTeX citation & ApJ LaTeX row">BibTeX</button>
+    <button type="button" class="obs-bibtex-btn" data-obs-copy-bibtex data-tooltip="Copy BibTeX citation & ApJ LaTeX row">BibTeX</button>
   `;
 
   const btn = el.querySelector<HTMLButtonElement>('[data-obs-copy-bibtex]');
