@@ -57,4 +57,4 @@ __all__ = [
     "validate_toolkit_id",
     "virial_radius_kpc",
 ]
-__version__ = "0.6.0"
+__version__ = "0.8.0"

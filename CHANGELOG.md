@@ -5,7 +5,9 @@ All notable changes to **HaloSight** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] / v0.8.0
+## [Unreleased]
+
+## [0.8.0] - 2026-12-03
 
 See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full narrative release notes, benchmark summaries, and PR index covering all 80 pull requests merged since `v0.7.0`.
 
@@ -82,7 +84,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/tanmay-starslab/halosight/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/tanmay-starslab/halosight/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/tanmay-starslab/halosight/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/tanmay-starslab/halosight/compare/v0.4.0...v0.5.0

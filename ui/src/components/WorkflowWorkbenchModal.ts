@@ -1,3 +1,4 @@
+import '../styles/workflow-workbench-modal.css';
 import {
   buildWorkflowShareUrl,
   exportWorkflowPython,

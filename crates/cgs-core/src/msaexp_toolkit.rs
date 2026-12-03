@@ -977,11 +977,23 @@ fn pixel_bin_edges(wave: &[f64], i: usize) -> (f64, f64) {
 /// `(1 / dw_i) * int_{w_lo}^{w_hi} N(w; mu, sigma) dw`.
 /// Strictly conserves integrated line flux even when `dw >> sigma` on undersampled gratings.
 #[inline]
-fn bin_averaged_gaussian(w_lo: f64, w_hi: f64, mu: f64, inv_sqrt2_sig: f64) -> f64 {
-    let dw = (w_hi - w_lo).max(1e-12);
+/// Evaluate bin-averaged unit-area Gaussian using precomputed `inv_dw = 1.0 / (w_hi - w_lo).max(1e-12)`.
+fn bin_averaged_gaussian_inv_dw(
+    w_lo: f64,
+    w_hi: f64,
+    inv_dw: f64,
+    mu: f64,
+    inv_sqrt2_sig: f64,
+) -> f64 {
     let cdf_hi = 0.5 * erf_approx((w_hi - mu) * inv_sqrt2_sig);
     let cdf_lo = 0.5 * erf_approx((w_lo - mu) * inv_sqrt2_sig);
-    ((cdf_hi - cdf_lo) / dw).max(0.0)
+    ((cdf_hi - cdf_lo) * inv_dw).max(0.0)
+}
+
+#[inline]
+fn bin_averaged_gaussian(w_lo: f64, w_hi: f64, mu: f64, inv_sqrt2_sig: f64) -> f64 {
+    let inv_dw = 1.0 / (w_hi - w_lo).max(1e-12);
+    bin_averaged_gaussian_inv_dw(w_lo, w_hi, inv_dw, mu, inv_sqrt2_sig)
 }
 
 /// Synthesize a 2D rectified NIRSpec MSA cutout and perform Horne (1986) optimal
@@ -998,38 +1010,47 @@ fn synthesize_and_extract_1d(
     let mut sigma_1d_target = vec![0.0_f64; n_w];
 
     let pivot_um = 0.5 * (wave[0] + wave[n_w - 1]);
+    let inv_pivot_um = 1.0 / pivot_um;
+    let one_plus_z = 1.0 + z;
+    let inv_one_plus_z = 1.0 / one_plus_z;
+    let inv_nm1 = 1.0 / ((n_w - 1) as f64);
+    let base_err = (req.continuum_ujy / req.snr_continuum).max(1e-4);
+    let neg_04_ebv_ln10 = -0.4 * req.dust_ebv * std::f64::consts::LN_10;
     // Power-law UV/optical continuum slope beta ~ -1.8 for high-z, redder for dusty low-z
     let beta_nu = (0.25 + 0.55 * req.dust_ebv - 0.03 * z).clamp(-0.35, 1.4);
 
     for i in 0..n_w {
         let w = wave[i];
-        let w_rest = w / (1.0 + z);
+        let w_rest = w * inv_one_plus_z;
         let k_lam = ccm89_k_lambda(w_rest);
-        let dust_atten = 10.0_f64.powf(-0.4 * k_lam * req.dust_ebv);
+        let dust_atten = (neg_04_ebv_ln10 * k_lam).exp();
         let igm = igm_lyman_transmission(w, z);
         // Gentle Balmer break around rest 0.3646 um
         let balmer_break = if w_rest < 0.3646 { 0.82 } else { 1.0 };
-        let cont = req.continuum_ujy * (w / pivot_um).powf(beta_nu) * dust_atten * igm * balmer_break;
+        let cont =
+            req.continuum_ujy * (w * inv_pivot_um).powf(beta_nu) * dust_atten * igm * balmer_break;
         f_true[i] = cont.max(0.0);
 
         // Wavelength-dependent noise floor (slight sensitivity roll-off at detector edges)
-        let frac = (i as f64) / ((n_w - 1) as f64);
-        let edge_penalty = 1.0 + 0.55 * (2.0 * frac - 1.0).powi(4);
-        let base_err = (req.continuum_ujy / req.snr_continuum).max(1e-4);
+        let frac = (i as f64) * inv_nm1;
+        let x_edge = 2.0 * frac - 1.0;
+        let x2 = x_edge * x_edge;
+        let edge_penalty = 1.0 + 0.55 * x2 * x2;
         sigma_1d_target[i] = base_err * edge_penalty;
     }
 
-    // Add LSF-convolved nebular emission lines
+    // Add LSF-convolved nebular emission lines (only over local +/-6*sigma wavelength window)
     // Fiducial H-alpha flux scaled from continuum_ujy and line_strength
     let fiducial_ha_flux_1e18 = req.continuum_ujy * req.line_strength * 4.5;
+    let vel_over_c = req.velocity_disp_kms / C_KMS;
     for line in EMISSION_LINES {
-        let obs_w = line.rest_wave_um * (1.0 + z);
+        let obs_w = line.rest_wave_um * one_plus_z;
         if obs_w < wave[0] || obs_w > wave[n_w - 1] {
             continue;
         }
         // Dust attenuation at line rest wavelength
         let k_line = ccm89_k_lambda(line.rest_wave_um);
-        let atten = 10.0_f64.powf(-0.4 * k_line * req.dust_ebv);
+        let atten = (neg_04_ebv_ln10 * k_line).exp();
         // Suppress Ly-alpha strongly at z > 8 due to neutral IGM damping wing
         let lya_esc = if line.name == "lya" && z > 7.5 {
             0.08
@@ -1043,14 +1064,18 @@ fn synthesize_and_extract_1d(
 
         let r_eff = nirspec_lsf_r(req.grating, obs_w, req.lsf_scale);
         let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
-        let sig_vel = obs_w * (req.velocity_disp_kms / C_KMS);
+        let sig_vel = obs_w * vel_over_c;
         let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
 
         let area_ujy_um = line_flux_1e18_to_area_ujy_um(line_flux, obs_w);
         let inv_sqrt2_sig = 1.0 / (std::f64::consts::SQRT_2 * sig_tot);
         let half_win = 6.0 * sig_tot;
+        let i_lo = wave
+            .partition_point(|&w| w < obs_w - half_win)
+            .saturating_sub(1);
+        let i_hi = (wave.partition_point(|&w| w <= obs_w + half_win) + 1).min(n_w);
 
-        for (i, slot) in f_true.iter_mut().enumerate().take(n_w) {
+        for (i, slot) in f_true.iter_mut().enumerate().take(i_hi).skip(i_lo) {
             let (w_lo, w_hi) = pixel_bin_edges(&wave, i);
             if w_hi >= obs_w - half_win && w_lo <= obs_w + half_win {
                 *slot += area_ujy_um * bin_averaged_gaussian(w_lo, w_hi, obs_w, inv_sqrt2_sig);
@@ -1094,33 +1119,44 @@ fn synthesize_and_extract_1d(
         col_map.push(idx);
         trace_wave.push(wave[idx]);
     }
-    let mut full_2d_snr = vec![0.0_f64; n_spatial * n_w];
+
+    // Stream directly into downsampled `image_snr` without allocating full `n_spatial * n_w` buffer.
+    let mut next_c = 0usize;
+    let mut col_snr_buf = [0.0_f64; 15];
 
     for i in 0..n_w {
         // Per-pixel 2D variance chosen so Horne optimal extraction yields err_1d == sigma_1d_target
         let var_2d = (sigma_1d_target[i] * sigma_1d_target[i]) * prof_sq_sum;
         let sig_2d = var_2d.sqrt().max(1e-6);
+        let inv_sig_2d = 1.0 / sig_2d;
+        let f_true_i = f_true[i];
+        let capture_col = next_c < n_2d_cols && col_map[next_c] == i;
 
         let mut num = 0.0_f64;
         let mut den = 0.0_f64;
         for row in 0..n_spatial {
             let p = profile[row];
             // Include slight shot noise from bright emission lines
-            let signal = p * f_true[i];
-            let pix_sig = (var_2d + 0.04 * signal.abs() * sig_2d).sqrt();
+            let signal = p * f_true_i;
+            let pix_var = var_2d + 0.04 * signal.abs() * sig_2d;
+            let pix_sig = pix_var.sqrt();
             let d_pix = signal + pix_sig * rng.next_normal();
-            let inv_v = 1.0 / (pix_sig * pix_sig);
+            let inv_v = 1.0 / pix_var;
             num += p * d_pix * inv_v;
             den += p * p * inv_v;
-            full_2d_snr[row * n_w + i] = (d_pix / sig_2d).clamp(-6.0, 25.0);
+            if capture_col {
+                col_snr_buf[row] = (d_pix * inv_sig_2d).clamp(-6.0, 25.0);
+            }
         }
-        flux_1d[i] = num / den.max(1e-18);
-        err_1d[i] = (1.0 / den.max(1e-18)).sqrt();
-    }
+        let inv_den = 1.0 / den.max(1e-18);
+        flux_1d[i] = num * inv_den;
+        err_1d[i] = inv_den.sqrt();
 
-    for row in 0..n_spatial {
-        for (c, &idx) in col_map.iter().enumerate() {
-            image_snr[row * n_2d_cols + c] = full_2d_snr[row * n_w + idx];
+        while next_c < n_2d_cols && col_map[next_c] == i {
+            for (row, &snr_val) in col_snr_buf.iter().enumerate() {
+                image_snr[row * n_2d_cols + next_c] = snr_val;
+            }
+            next_c += 1;
         }
     }
 
@@ -1178,13 +1214,12 @@ fn build_trace_2d_from_1d(wave: &[f64], flux: &[f64], err: &[f64]) -> MsaexpTrac
 }
 
 /// Evaluate `k`-th cubic B-spline-like smooth radial basis function across `[0, 1]`.
+#[inline]
 fn spline_basis(t: f64, k: usize, n_basis: usize) -> f64 {
     if n_basis <= 1 {
         return 1.0;
     }
-    let center = (k as f64) / ((n_basis - 1) as f64);
-    let h = 1.0 / ((n_basis - 1) as f64);
-    let u = (t - center).abs() / h;
+    let u = (t * ((n_basis - 1) as f64) - (k as f64)).abs();
     if u < 1.0 {
         1.0 - 1.5 * u * u + 0.75 * u * u * u
     } else if u < 2.0 {
@@ -1203,8 +1238,11 @@ fn cholesky_factor_into(a_in: &[f64], n: usize, l_out: &mut [f64]) {
         for j in 0..=i {
             let j_off = j * n;
             let mut sum = a_in[i_off + j];
-            for k in 0..j {
-                sum -= l_out[i_off + k] * l_out[j_off + k];
+            for (&lik, &ljk) in l_out[i_off..i_off + j]
+                .iter()
+                .zip(l_out[j_off..j_off + j].iter())
+            {
+                sum -= lik * ljk;
             }
             if i == j {
                 l_out[i_off + j] = sum.max(1e-12).sqrt();
@@ -1220,8 +1258,8 @@ fn cholesky_solve_into(l: &[f64], b_in: &[f64], n: usize, y_buf: &mut [f64], x_o
     for i in 0..n {
         let i_off = i * n;
         let mut sum = b_in[i];
-        for k in 0..i {
-            sum -= l[i_off + k] * y_buf[k];
+        for (&lik, &yk) in l[i_off..i_off + i].iter().zip(y_buf[..i].iter()) {
+            sum -= lik * yk;
         }
         y_buf[i] = sum / l[i_off + i].max(1e-12);
     }
@@ -1279,6 +1317,10 @@ struct MsaexpFitContext {
     wmax: f64,
     /// Flat row-major `[n_spline][n_w]` unattenuated B-spline basis values.
     raw_spline: Vec<f64>,
+    /// Per-spline non-zero pixel support `[lo, hi)` for sparse continuum evaluation.
+    spline_bounds: Vec<(usize, usize)>,
+    /// Precomputed pixel bin edges `(w_lo, w_hi, inv_dw)` for fast multi-z line integration.
+    bin_edges: Vec<(f64, f64, f64)>,
     /// Per-pixel `1.0 / (err[i]^2).max(1e-18)`.
     inv_var: Vec<f64>,
     /// Per-pixel `1.0 / err[i].max(1e-9)`.
@@ -1296,21 +1338,35 @@ impl MsaexpFitContext {
         let n_w = wave.len();
         let wmin = wave[0];
         let wmax = wave[n_w - 1];
-        let wspan = (wmax - wmin).max(1e-6);
+        let inv_wspan = 1.0 / (wmax - wmin).max(1e-6);
 
         let mut raw_spline = vec![0.0_f64; n_spline * n_w];
+        let mut spline_bounds = vec![(n_w, 0usize); n_spline];
+        let mut bin_edges = Vec::with_capacity(n_w);
         let mut inv_var = Vec::with_capacity(n_w);
         let mut inv_err = Vec::with_capacity(n_w);
         let mut yw = Vec::with_capacity(n_w);
 
         for i in 0..n_w {
+            let (w_lo, w_hi) = pixel_bin_edges(wave, i);
+            bin_edges.push((w_lo, w_hi, 1.0 / (w_hi - w_lo).max(1e-12)));
             let iv = 1.0 / (err[i] * err[i]).max(1e-18);
             inv_var.push(iv);
             inv_err.push(1.0 / err[i].max(1e-9));
             yw.push(flux[i] * iv);
-            let t = (wave[i] - wmin) / wspan;
+            let t = (wave[i] - wmin) * inv_wspan;
             for k in 0..n_spline {
-                raw_spline[k * n_w + i] = spline_basis(t, k, n_spline);
+                let val = spline_basis(t, k, n_spline);
+                raw_spline[k * n_w + i] = val;
+                if val != 0.0 {
+                    let bnd = &mut spline_bounds[k];
+                    if i < bnd.0 {
+                        bnd.0 = i;
+                    }
+                    if i + 1 > bnd.1 {
+                        bnd.1 = i + 1;
+                    }
+                }
             }
         }
 
@@ -1346,6 +1402,8 @@ impl MsaexpFitContext {
             wmin,
             wmax,
             raw_spline,
+            spline_bounds,
+            bin_edges,
             inv_var,
             inv_err,
             yw,
@@ -1429,26 +1487,32 @@ fn fit_at_redshift(
     ws.line_meta.clear();
     ws.line_vals.clear();
     let mut line_in_cov = [false; 9];
+    let one_plus_z = 1.0 + z;
+    let vel_over_c = velocity_disp_kms / C_KMS;
     for (idx, line) in EMISSION_LINES.iter().enumerate() {
-        let obs_w = line.rest_wave_um * (1.0 + z);
+        let obs_w = line.rest_wave_um * one_plus_z;
         if obs_w >= wmin + 0.002 && obs_w <= wmax - 0.002 {
             line_in_cov[idx] = true;
             let r_eff = nirspec_lsf_r(grating, obs_w, lsf_scale);
             let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
-            let sig_vel = obs_w * (velocity_disp_kms / C_KMS);
+            let sig_vel = obs_w * vel_over_c;
             let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
             let inv_sqrt2_sig = 1.0 / (std::f64::consts::SQRT_2 * sig_tot);
             let half_win = 6.0 * sig_tot;
-            let i_lo = wave
-                .partition_point(|&w| w < obs_w - half_win)
-                .saturating_sub(1);
-            let i_hi = (wave.partition_point(|&w| w <= obs_w + half_win) + 1).min(n_w);
+            let win_lo = obs_w - half_win;
+            let win_hi = obs_w + half_win;
+            let i_lo = wave.partition_point(|&w| w < win_lo).saturating_sub(1);
+            let i_hi = (wave.partition_point(|&w| w <= win_hi) + 1).min(n_w);
             let val_off = ws.line_vals.len();
-            for i in i_lo..i_hi {
-                let (w_lo, w_hi) = pixel_bin_edges(wave, i);
-                if w_hi >= obs_w - half_win && w_lo <= obs_w + half_win {
-                    ws.line_vals
-                        .push(bin_averaged_gaussian(w_lo, w_hi, obs_w, inv_sqrt2_sig));
+            for &(w_lo, w_hi, inv_dw) in &ctx.bin_edges[i_lo..i_hi] {
+                if w_hi >= win_lo && w_lo <= win_hi {
+                    ws.line_vals.push(bin_averaged_gaussian_inv_dw(
+                        w_lo,
+                        w_hi,
+                        inv_dw,
+                        obs_w,
+                        inv_sqrt2_sig,
+                    ));
                 } else {
                     ws.line_vals.push(0.0);
                 }
@@ -1497,23 +1561,31 @@ fn fit_at_redshift(
         }
     }
     if lya_idx > 0 {
-        for i in 0..lya_idx {
-            let igm = igm_at(i);
+        let lyc_end = lyc_idx.min(lya_idx);
+        for &(range_start, range_end, igm) in &[
+            (0usize, lyc_end, 0.005_f64),
+            (lyc_end, lya_idx, t_forest),
+        ] {
+            if range_start >= range_end {
+                continue;
+            }
             let d_igm = igm - 1.0;
             let d_igm2 = igm * igm - 1.0;
-            let iv_d = ctx.inv_var[i] * d_igm2;
-            let yw_d = ctx.yw[i] * d_igm;
-            for a in 0..n_spline {
-                let ba = ctx.raw_spline[a * n_w + i];
-                if ba == 0.0 {
-                    continue;
-                }
-                ws.aty[a] += ba * yw_d;
-                let ba_iv = ba * iv_d;
-                for b in a..n_spline {
-                    let bb = ctx.raw_spline[b * n_w + i];
-                    if bb != 0.0 {
-                        ws.ata[a * n_basis + b] += ba_iv * bb;
+            for i in range_start..range_end {
+                let iv_d = ctx.inv_var[i] * d_igm2;
+                let yw_d = ctx.yw[i] * d_igm;
+                for a in 0..n_spline {
+                    let ba = ctx.raw_spline[a * n_w + i];
+                    if ba == 0.0 {
+                        continue;
+                    }
+                    ws.aty[a] += ba * yw_d;
+                    let ba_iv = ba * iv_d;
+                    for b in a..n_spline {
+                        let bb = ctx.raw_spline[b * n_w + i];
+                        if bb != 0.0 {
+                            ws.ata[a * n_basis + b] += ba_iv * bb;
+                        }
                     }
                 }
             }
@@ -1633,21 +1705,29 @@ fn fit_at_redshift(
         }
     }
 
-    // Evaluate continuum into model_buf
+    // Evaluate continuum into model_buf over each spline's compact non-zero support
     ws.model_buf[..n_w].fill(0.0);
     for k in 0..n_spline {
         let ck = ws.coeffs[k];
         if ck == 0.0 {
             continue;
         }
-        let s_col = &ctx.raw_spline[k * n_w..(k + 1) * n_w];
-        for i in 0..n_w {
-            ws.model_buf[i] += ck * s_col[i];
+        let (s_lo, s_hi) = ctx.spline_bounds[k];
+        if s_lo >= s_hi {
+            continue;
+        }
+        let s_col = &ctx.raw_spline[k * n_w + s_lo..k * n_w + s_hi];
+        for (dst, &sv) in ws.model_buf[s_lo..s_hi].iter_mut().zip(s_col.iter()) {
+            *dst += ck * sv;
         }
     }
     if lya_idx > 0 {
-        for (i, slot) in ws.model_buf.iter_mut().enumerate().take(lya_idx) {
-            *slot *= igm_at(i);
+        let lyc_end = lyc_idx.min(lya_idx);
+        for slot in &mut ws.model_buf[..lyc_end] {
+            *slot *= 0.005;
+        }
+        for slot in &mut ws.model_buf[lyc_end..lya_idx] {
+            *slot *= t_forest;
         }
     }
 
@@ -2466,5 +2546,54 @@ mod tests {
             run_msaexp_toolkit(&bad_err).is_err(),
             "sub-1e-9 custom_err_ujy must be rejected"
         );
+    }
+
+    #[test]
+    fn wave103d_msaexp_spline_streaming_2d_and_fit_golden_parity() {
+        // 1. Verify division-free spline_basis matches exact center/h definition to <= 1e-12
+        for &n_basis in &[4usize, 8, 14] {
+            let h = 1.0 / ((n_basis - 1) as f64);
+            for k in 0..n_basis {
+                let center = (k as f64) * h;
+                for step in 0..=40 {
+                    let t = (step as f64) / 40.0;
+                    let got = spline_basis(t, k, n_basis);
+                    let u = (t - center).abs() / h;
+                    let expected = if u < 1.0 {
+                        1.0 - 1.5 * u * u + 0.75 * u * u * u
+                    } else if u < 2.0 {
+                        let v = 2.0 - u;
+                        0.25 * v * v * v
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        (got - expected).abs() <= 1e-12,
+                        "spline_basis parity mismatch: n={n_basis}, k={k}, t={t}, got={got}, expected={expected}"
+                    );
+                }
+            }
+        }
+
+        // 2. Verify full msaexp synthesis + multi-z redshift recovery & precomputed bin-edge fit
+        let req = MsaexpToolkitRequest {
+            grating: NirspecGrating::PrismClear,
+            true_redshift: 7.45,
+            z_min: 6.8,
+            z_max: 8.2,
+            n_spline: 6,
+            seed: 4242,
+            ..Default::default()
+        };
+        let res = run_msaexp_toolkit(&req).expect("msaexp toolkit run should succeed");
+        assert!(
+            (res.z_spec - req.true_redshift).abs() < 0.05,
+            "recovered z={} should track true z={}",
+            res.z_spec,
+            req.true_redshift
+        );
+        assert_eq!(res.trace_2d.image_snr.len(), res.trace_2d.n_spatial * res.trace_2d.n_wave);
+        assert!(res.trace_2d.image_snr.iter().all(|v| v.is_finite()));
+        assert!(res.chi2_min.is_finite() && res.chi2_min > 0.0);
     }
 }

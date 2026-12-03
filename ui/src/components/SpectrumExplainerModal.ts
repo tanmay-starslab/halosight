@@ -1,3 +1,4 @@
+import '../styles/spectrum-explainer-modal.css';
 import { toServerAssetUrl } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';

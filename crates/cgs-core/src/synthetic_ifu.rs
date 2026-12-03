@@ -592,43 +592,59 @@ impl<'a> PreparedKernel1D<'a> {
             Self::Direct { kernel, radius } => {
                 let r = *radius;
                 let radius_i = r as isize;
-                let left_end = r.min(n);
-                let right_start = n.saturating_sub(r).max(left_end);
+                let n_i = n as isize;
+                let two_n_m1 = 2 * n_i - 1;
+                let interior_end = n.saturating_sub(r);
 
-                // Left reflecting boundary.
-                for (i, &val) in input.iter().enumerate().take(left_end) {
+                // Left boundary: i in 0..r (guaranteed r < n, so idx in [-r, 2*r - 1] subset (-n, 2*n))
+                for (i, &val) in input.iter().enumerate().take(r) {
                     if val == 0.0 {
                         continue;
                     }
-                    let center = i as isize;
+                    let base_idx = i as isize - radius_i;
                     for (k_idx, &kw) in kernel.iter().enumerate() {
-                        let offset = k_idx as isize - radius_i;
-                        let dst = reflect_half_sample(center + offset, n);
+                        let idx = base_idx + k_idx as isize;
+                        let dst = if idx < 0 {
+                            (-idx - 1) as usize
+                        } else if idx >= n_i {
+                            (two_n_m1 - idx) as usize
+                        } else {
+                            idx as usize
+                        };
                         out[dst] += val * kw;
                     }
                 }
 
-                // Interior: completely branchless contiguous slice accumulation (zero rem_euclid).
-                for i in left_end..right_start {
-                    let val = input[i];
+                // Interior: i in r..n-r (100% in-bounds, zero reflection or modulo)
+                for (i, &val) in input.iter().enumerate().take(interior_end).skip(r) {
                     if val == 0.0 {
                         continue;
                     }
-                    let dst_slice = &mut out[(i - r)..=(i + r)];
-                    for (dst, &kw) in dst_slice.iter_mut().zip(kernel.iter()) {
-                        *dst += val * kw;
+                    let start = i - r;
+                    for (dst_slot, &kw) in out[start..start + kernel.len()]
+                        .iter_mut()
+                        .zip(kernel.iter())
+                    {
+                        *dst_slot += val * kw;
                     }
                 }
 
-                // Right reflecting boundary.
+                // Right boundary: i in max(r, n-r)..n
+                let right_start = interior_end.max(r);
                 for (i, &val) in input.iter().enumerate().skip(right_start) {
                     if val == 0.0 {
                         continue;
                     }
-                    let center = i as isize;
+                    let base_idx = i as isize - radius_i;
                     for (k_idx, &kw) in kernel.iter().enumerate() {
-                        let offset = k_idx as isize - radius_i;
-                        let dst = reflect_half_sample(center + offset, n);
+                        let idx = base_idx + k_idx as isize;
+                        let dst = if idx < 0 {
+                            (-idx - 1) as usize
+                        } else if idx >= n_i {
+                            (two_n_m1 - idx) as usize
+                        } else {
+                            idx as usize
+                        };
                         out[dst] += val * kw;
                     }
                 }
@@ -1054,7 +1070,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                             }
                         }
                     }
-                    breaks.sort_by(|a, b| a.total_cmp(b));
+                    breaks.sort_unstable_by(|a, b| a.total_cmp(b));
 
                     let mut trans_integral = 0.0_f64;
                     for seg in breaks.windows(2) {
@@ -1228,16 +1244,18 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let inv_gain_t = 1.0 / gain_t;
     let mut rng = SplitMix64::new(req.seed);
 
-    for idx in 0..cube.len() {
-        let signal = cube[idx].max(0.0);
-        let photon_var = signal * inv_gain_t;
-        let sigma = (photon_var + bg_var).sqrt();
-        noise_sigma_cube[idx] = sigma;
-        if req.include_noise {
+    if req.include_noise {
+        for (c_slot, n_slot) in cube.iter_mut().zip(noise_sigma_cube.iter_mut()) {
+            let signal = c_slot.max(0.0);
+            *n_slot = (signal * inv_gain_t + bg_var).sqrt();
             let mean_counts = signal * gain_t;
             let sampled_counts = rng.next_poisson(mean_counts);
-            let source_flux = sampled_counts * inv_gain_t;
-            cube[idx] = source_flux + bg_sigma * rng.next_normal();
+            *c_slot = sampled_counts * inv_gain_t + bg_sigma * rng.next_normal();
+        }
+    } else {
+        for (&c_val, n_slot) in cube.iter().zip(noise_sigma_cube.iter_mut()) {
+            let signal = c_val.max(0.0);
+            *n_slot = (signal * inv_gain_t + bg_var).sqrt();
         }
     }
     let final_total_flux = sum_cube_flux(&cube);
@@ -1368,9 +1386,11 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             if dx * dx + dy2 <= aperture_r2 {
                 n_ap_spaxels += 1;
                 let base = (row_base + ix) * nw;
+                let c_slice = &cube[base..base + nw];
+                let n_slice = &noise_sigma_cube[base..base + nw];
                 for iw in 0..nw {
-                    ap_flux[iw] += cube[base + iw];
-                    let e = noise_sigma_cube[base + iw];
+                    ap_flux[iw] += c_slice[iw];
+                    let e = n_slice[iw];
                     ap_var[iw] += e * e;
                 }
             }
@@ -1395,9 +1415,11 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
         }
         n_ap_spaxels = 1;
         let base = best_spax * nw;
+        let c_slice = &cube[base..base + nw];
+        let n_slice = &noise_sigma_cube[base..base + nw];
         for iw in 0..nw {
-            ap_flux[iw] = cube[base + iw];
-            let e = noise_sigma_cube[base + iw];
+            ap_flux[iw] = c_slice[iw];
+            let e = n_slice[iw];
             ap_var[iw] = e * e;
         }
     }
@@ -2257,6 +2279,78 @@ mod tests {
         assert!(res.moments.moment1_vel_kms.iter().all(|v| v.is_finite()));
         assert!(res.moments.moment2_disp_kms.iter().all(|v| v.is_finite()));
         assert!(res.aperture_spectrum.flux.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn wave103d_synthetic_ifu_kernel_and_cube_golden_parity() {
+        // 1. Verify split interior/boundary PreparedKernel1D::Direct matches direct reflect_half_sample reference
+        for &(n, sigma) in &[(13usize, 1.35_f64), (32, 2.2), (9, 0.9)] {
+            let kernel = build_gaussian_kernel(sigma);
+            let radius = kernel.len() / 2;
+            assert!(radius < n, "expected Direct branch for n={n}, sigma={sigma}");
+            let input: Vec<f64> = (0..n)
+                .map(|i| 1.2 + ((i as f64) * 0.73).sin() + if i == 2 { 5.0 } else { 0.0 })
+                .collect();
+            let mut got = vec![0.0_f64; n];
+            PreparedKernel1D::new(&kernel, n).apply(&input, &mut got);
+
+            let mut expected = vec![0.0_f64; n];
+            let radius_i = radius as isize;
+            for (i, &val) in input.iter().enumerate() {
+                for (k_idx, &kw) in kernel.iter().enumerate() {
+                    let dst = reflect_half_sample(i as isize + (k_idx as isize - radius_i), n);
+                    expected[dst] += val * kw;
+                }
+            }
+            for i in 0..n {
+                let rel = (got[i] - expected[i]).abs() / expected[i].abs().max(1.0);
+                assert!(
+                    rel <= 1e-12,
+                    "kernel parity mismatch at n={n}, i={i}: got={} expected={} rel={rel}",
+                    got[i],
+                    expected[i]
+                );
+            }
+        }
+
+        // 2. Verify full emission+absorption cube synthesis preserves exact flux conservation & parity
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            nx: 12,
+            ny: 12,
+            n_wave: 48,
+            redshift: 0.25,
+            half_window_kms: 450.0,
+            continuum_sb: 8.5,
+            peak_surface_brightness: 24.0,
+            include_noise: false,
+            include_cube: true,
+            features: vec![
+                SpectralFeatureSpec {
+                    name: "Halpha".to_string(),
+                    rest_wavelength_a: 6562.801,
+                    amplitude: 24.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(55.0),
+                },
+                SpectralFeatureSpec {
+                    name: "NaD_abs".to_string(),
+                    rest_wavelength_a: 6560.5,
+                    amplitude: 0.65,
+                    is_absorption: true,
+                    intrinsic_sigma_kms: Some(25.0),
+                },
+            ],
+            ..SyntheticIfuRequest::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("cube synthesis should succeed");
+        assert!(
+            res.diagnostics.convolution_flux_rel_err <= 1e-12,
+            "flux conservation rel err = {}",
+            res.diagnostics.convolution_flux_rel_err
+        );
+        assert!(res.aperture_spectrum.integrated_flux > 0.0);
+        assert!(res.aperture_spectrum.flux_err.iter().all(|&e| e > 0.0 && e.is_finite()));
     }
 
     #[test]
