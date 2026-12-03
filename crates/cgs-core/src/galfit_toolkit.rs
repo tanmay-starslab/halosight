@@ -524,17 +524,22 @@ pub fn build_gaussian_psf_1d(fwhm_px: f64) -> Vec<f64> {
         return vec![1.0];
     }
     let sigma = fwhm_px / (2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt());
-    let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as isize;
-    let mut k = Vec::with_capacity((2 * half + 1) as usize);
-    let mut sum = 0.0;
+    let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as usize;
+    let len = 2 * half + 1;
+    let mut k = vec![0.0_f64; len];
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    for dx in -half..=half {
-        let v = (-(dx as f64 * dx as f64) * inv_2s2).exp();
-        k.push(v);
-        sum += v;
+    k[half] = 1.0;
+    let mut sum = 1.0;
+    for dx in 1..=half {
+        let dxf = dx as f64;
+        let v = (-(dxf * dxf) * inv_2s2).exp();
+        k[half - dx] = v;
+        k[half + dx] = v;
+        sum += 2.0 * v;
     }
+    let inv_sum = 1.0 / sum;
     for v in &mut k {
-        *v /= sum;
+        *v *= inv_sum;
     }
     k
 }
@@ -1080,7 +1085,7 @@ pub fn fit_galfit_2d_lm(
     let two_comp = initial.exp_disk.is_some();
     let npar = if two_comp { 14 } else { 8 };
 
-    // Estimate per-pixel 1-sigma weight from border MAD + Poisson floor
+    // Estimate per-pixel 1-sigma weight from border MAD + Poisson floor (O(N) median via select_nth)
     let sky_est = estimate_border_sky(data, width, height);
     let border_cap = width
         .saturating_mul(6)
@@ -1108,7 +1113,9 @@ pub fn fit_galfit_2d_lm(
         1e-3
     } else {
         let mid = border_abs_dev.len() / 2;
-        *border_abs_dev.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
+        *border_abs_dev
+            .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+            .1
     };
     let peak = data
         .iter()
@@ -1955,14 +1962,15 @@ pub fn compute_radial_profile(
         for x in 0..width {
             let dx = x as f64 - x0;
             let r2 = dx * dx + dy2;
-            if r2 < max_r2 {
-                let b = (r2.sqrt() * inv_dr).floor() as usize;
-                if b < bins {
-                    let idx = row + x;
-                    sum_d[b] += data[idx] - sky;
-                    sum_m[b] += model[idx] - sky;
-                    counts[b] += 1;
-                }
+            if r2 >= max_r2 {
+                continue;
+            }
+            let b = (r2.sqrt() * inv_dr) as usize;
+            if b < bins {
+                let idx = row + x;
+                sum_d[b] += data[idx] - sky;
+                sum_m[b] += model[idx] - sky;
+                counts[b] += 1;
             }
         }
     }
@@ -1970,9 +1978,9 @@ pub fn compute_radial_profile(
     let mut out = Vec::with_capacity(bins);
     for b in 0..bins {
         if counts[b] > 0 {
-            let c = counts[b] as f64;
-            let df = sum_d[b] / c;
-            let mf = sum_m[b] / c;
+            let inv_c = 1.0 / (counts[b] as f64);
+            let df = sum_d[b] * inv_c;
+            let mf = sum_m[b] * inv_c;
             out.push(RadialProfilePoint {
                 r_px: (b as f64 + 0.5) * dr,
                 data_flux: df,
@@ -3239,6 +3247,72 @@ mod tests {
             "Circular galaxy at q=1.0 must have finite, bounded uncertainty.q, got {}",
             unc_circ.q
         );
+    }
+
+    #[test]
+    fn perf_b53_galfit_symmetric_psf_and_culled_radial_profile_parity() {
+        // 1. Symmetric PSF kernel matches direct -half..=half formula to <= 1e-14
+        let fwhm = 2.8;
+        let k_opt = build_gaussian_psf_1d(fwhm);
+        let sigma = fwhm / (2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt());
+        let half = (3.5 * sigma).ceil().clamp(1.0, 18.0) as isize;
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        let mut k_ref = Vec::with_capacity((2 * half + 1) as usize);
+        let mut sum = 0.0;
+        for dx in -half..=half {
+            let v = (-(dx as f64 * dx as f64) * inv_2s2).exp();
+            k_ref.push(v);
+            sum += v;
+        }
+        for v in &mut k_ref {
+            *v /= sum;
+        }
+        assert_eq!(k_opt.len(), k_ref.len());
+        for (a, b) in k_opt.iter().zip(k_ref.iter()) {
+            assert!((a - b).abs() <= 1e-14 * b.abs().max(1.0));
+        }
+
+        // 2. Squared-radius culled radial profile matches naive sqrt+sky-subtract loop to <= 1e-12
+        let width = 48usize;
+        let height = 48usize;
+        let x0 = 23.5;
+        let y0 = 24.0;
+        let sky = 12.5;
+        let mut data = vec![0.0_f64; width * height];
+        let mut model = vec![0.0_f64; width * height];
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x as f64 - x0).powi(2) + (y as f64 - y0).powi(2)).sqrt();
+                data[y * width + x] = sky + 80.0 * (-r / 6.0).exp();
+                model[y * width + x] = sky + 78.0 * (-r / 6.1).exp();
+            }
+        }
+        let prof = compute_radial_profile(&data, &model, width, height, x0, y0, sky, 16);
+        assert!(!prof.is_empty());
+
+        let max_r = (width.min(height) as f64) * 0.48;
+        let dr = max_r / 16.0;
+        let mut ref_d = [0.0_f64; 16];
+        let mut ref_m = [0.0_f64; 16];
+        let mut ref_c = [0usize; 16];
+        for y in 0..height {
+            for x in 0..width {
+                let r = ((x as f64 - x0).powi(2) + (y as f64 - y0).powi(2)).sqrt();
+                let b = (r / dr).floor() as usize;
+                if b < 16 {
+                    ref_d[b] += data[y * width + x] - sky;
+                    ref_m[b] += model[y * width + x] - sky;
+                    ref_c[b] += 1;
+                }
+            }
+        }
+        for pt in &prof {
+            let b = ((pt.r_px / dr) - 0.5).round() as usize;
+            let exp_d = ref_d[b] / (ref_c[b] as f64);
+            let exp_m = ref_m[b] / (ref_c[b] as f64);
+            assert!((pt.data_flux - exp_d).abs() <= 1e-12 * exp_d.abs().max(1.0));
+            assert!((pt.model_flux - exp_m).abs() <= 1e-12 * exp_m.abs().max(1.0));
+        }
     }
 
     #[test]

@@ -5,6 +5,10 @@
 <h1 align="center">HaloSight</h1>
 
 <p align="center">
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml"><img src="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml/badge.svg" alt="GitHub Actions CI"></a>
+</p>
+
+<p align="center">
   <strong>Real-time 3D volumetric visualization, synthetic quasar absorption spectroscopy, and multiphase gas analysis for cosmological hydrodynamical simulations.</strong>
 </p>
 
@@ -30,17 +34,18 @@
 
 HaloSight loads cosmological hydrodynamical simulations (IllustrisTNG/AREPO, FIRE-2/GIZMO, SWIFT/EAGLE, SIMBA, RAMSES, Enzo/FOGGIE, Tipsy, and FITS cubes) into a local Rust engine and links 3D volumetric rendering directly to synthetic absorption spectra, 2D projected field maps, and phase-space diagnostics.
 
-- **Volumetric 3D & Pro Render Studio:** Interactive WebGL2/WebGPU raymarching over nested `256^3` grids alongside exact SALSA Voronoi ray-stepping through unstructured gas cells in `cgs-core`, paired with the **6-Tab Pro 3D Render Studio** (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`).
+- **Volumetric 3D, Progressive LOD & Astro-3DGS:** Interactive WebGL2/WebGPU raymarching over nested `256^3` grids, **Google-Earth Progressive 3D LOD (`CGSPACK1`)** streaming, and **Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1`)** with WebGPU compute EWA splatting and WebGL2 fallback. Astro-3DGS is used strictly for real-time 3D/2D rendering, while 1D QSO absorption spectroscopy always samples native simulation gas cell/particle properties directly via SALSA Voronoi bisector ray-stepping in `cgs-core` (exact Voronoi cells for Voronoi meshes and the induced Voronoi tessellation over particle seeds for SPH inputs, never splat surrogates). Paired with the **6-Tab Pro 3D Render Studio** (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`).
 - **Multi-Ion Absorption Spectroscopy:** 16-ion UV/EUV/X-ray Voigt synthesis using FP64 Weideman quadrature, instrumental LSF convolution (e.g., HST/COS, Keck/HIRES, XRISM), component decomposition, apparent optical depth (AOD), and `Δv_90` kinematics.
-- **2D Field Maps & Phase Analysis:** Projected column density, temperature, metallicity, pressure, entropy, and cooling-time maps with halo-centric `R_vir` framing, plus radial `N(b)` profiles and sightline `T-n_H` phase diagrams.
+- **Crisp `yt`-Grade `256^3` 2D Maps, DS9 `.reg` & Blink:** Projected column density, temperature, metallicity, pressure, entropy, and cooling-time maps at crisp `yt`-grade `256^3` resolution with halo-centric `R_vir` framing, DS9 `.reg` region overlays, multi-frame Blink comparison, radial `N(b)` profiles, and sightline `T-n_H` phase diagrams.
 - **120 Labs Hub Tools & 46 Dual-Engine Astronomy Toolkits:** Unified access to **120 astrophysics tools** across 5 science categories, including **46 Dual-Engine Toolkits** pairing fast pure-Rust numerical kernels with optional local Python/CLI engines (`GalaPy`, `rbcodes`, `galax`, `halox`, `DSPS / Diffstar`, `Powderday / Firefly`, `grizli`, `msaexp`, `pyigm`, `PIANISTpy`, `Agama`, `linetools`, `RASCAS / COLT`, `SMART`, `VoigtFit`, `THOR`, `CLOUDY`, `Prospector`, `BAGPIPES`, `CIGALE`, `SKIRT`, `pPXF`, `RADEX`, `PyNeb`, `XSPEC`, and more).
-- **Scripting, MCP & Reproducibility:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 30-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 28-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, and FITS/CSV/LaTeX exports.
-- **Calm Graphite Design System & Workspace Modes:** Built on the **Calm Graphite** Dark (`#171717` / `#212121` / `#2a2a2a`) and **Warm-Neutral** Light (`#f9f9f9` / `#ffffff` / `#f4f4f4`) theme system (`T`) with a **7-Style live-switchable Icon System** (`Monochrome Integrated` default, plus `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
+- **Scripting, MCP & Reproducible Benchmarks:** Live Python/Jupyter SDK (`cgs_client` with 46-toolkit helpers), 30-tool Model Context Protocol server (`scripts/cgs_mcp_server.py`), 28-subcommand headless CLI (`cgs`), `.ipynb` export, `.cgsproj.json` project bundles, IVOA VOTable/SAMP/TAP interop, FITS/CSV/LaTeX exports, and the reproducible *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) and [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)).
+- **Calm Graphite Workbench UX, Zero-CDN `/docs` & Workspace Modes:** Built on the **Calm Graphite** Dark (`#171717` / `#212121` / `#2a2a2a`) and **Warm-Neutral** Light (`#f9f9f9` / `#ffffff` / `#f4f4f4`) theme system (`T`), an offline Zero-CDN `/docs` portal ([docs-site/index.html](docs-site/index.html)), and a **7-Style live-switchable Icon System** (`Monochrome Integrated` default, plus `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). Opens in full **Research Mode** for quantitative analysis; an optional simplified **Explorer Mode** (`Shift+E`) is available for classroom demos and outreach.
 
 ### Physics Scope and Assumptions
 
 - **Ionization Tables:** Embedded CLOUDY c17.03 lookup tables assume steady-state collisional and photoionization equilibrium (CIE + PIE) under a spatially uniform Faucher-Giguère (2011) UV background with density self-shielding. Non-equilibrium ionization (NEI), local ionizing radiation from star clusters or AGN, and cosmic-ray ionization are not modeled in the default tables.
 - **Line Emission:** 2D line surface brightness maps integrate optically thin volume emissivity; resonance-line radiative transfer (such as Lyα scattering) is not applied in the 2D projection integrator.
+- **Astro-3DGS Rendering Scope:** Training-free, moment-conserving hierarchical Gaussian splats (`CGSSPLT1`, WebGPU compute EWA + WebGL2 fallback) are used strictly for real-time 3D and 2D rendering; 1D QSO absorption spectroscopy never uses splat surrogates and instead samples native simulation gas cell/particle properties directly via SALSA Voronoi bisector ray-stepping (exact Voronoi geometry for Voronoi meshes and the induced Voronoi tessellation over particle seeds for SPH inputs, rather than SPH smoothing-kernel integration).
 - **Benchmarks vs. Simulations:** Synthetic presets such as `demo-cgm` are explicitly labeled in the UI and CLI and kept separate from cosmological simulation cutouts. See [USEOFDATA.md](USEOFDATA.md) for simulation DOIs, atomic data references, and quantization bounds.
 
 ---
@@ -141,14 +146,15 @@ See [docs/API.md](docs/API.md) for all 28 `cgs` subcommands, 96 `/api/toolkits/*
 | **Core Rust Engine (`cgs-core`)** | 136 public scientific modules: exact Voronoi ray-stepping, Morton Z-order flat BVH multi-sightline queries, FP64 Weideman Voigt profiles, CLOUDY c17.03 ionization and emissivity tables, on-demand `N^3` voxelizer, and Arrow IPC streaming. |
 | **Spectroscopy & Analysis** | 16-ion absorption grids, Ion Zoom Voigt fitting, blind line finding, Bayesian CLOUDY photoionization MCMC, radial/azimuthal profiles, covering fractions, and linked 3D/2D brushing. |
 | **120 Labs Hub Tools & 46 Dual-Engine Toolkits** | 120 categorized astrophysics tools across 5 science domains and 46/46 Dual-Engine Toolkits (`/api/toolkits/<slug>/{status,run}`), pairing pure-Rust kernels with optional local Python/CLI engines across SED synthesis, CGM spectroscopy, galactic dynamics, MCRT, lensing, cosmology, and compact objects. |
-| **3D Render Studio & Visual System** | 6-Tab Pro 3D Render Studio (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`), Calm Graphite Dark / Warm-Neutral Light themes, quiet borderless chrome, and 7-Style live-switchable Icon System (`Monochrome Integrated` default, `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). |
-| **Remote Compute, SDK & MCP Interop** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter SDK (`cgs_client`), 30-tool MCP server (`scripts/cgs_mcp_server.py`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), and live IVOA TAP/ADQL queries. |
+| **3D Render Studio, LOD & Astro-3DGS** | 6-Tab Pro 3D Render Studio (`Volume`, `Stars`, `Camera`, `Post-FX`, `Slice`, `Presets`), Google-Earth Progressive 3D LOD (`CGSPACK1`), Training-Free Moment-Conserving Hierarchical Astro-3DGS (`CGSSPLT1`, WebGPU compute EWA + WebGL2 fallback for 3D/2D rendering only), crisp `yt`-grade `256^3` 2D maps, DS9 `.reg` overlays, and Frame Blink. |
+| **Calm Graphite Workbench & Zero-CDN `/docs`** | Calm Graphite Dark / Warm-Neutral Light themes, quiet borderless chrome, offline Zero-CDN `/docs` portal ([docs-site/index.html](docs-site/index.html)), and 7-Style live-switchable Icon System (`Monochrome Integrated` default, `Liquid Crystal`, `Obsidian Titanium`, `Tactile 3D`, `Enamel Cloisonne`, `Spatial Frosted`, `Satin Vibrant`). |
+| **Remote Compute, SDK & Benchmarks** | Remote SSH / HPC tunnel routing (Slurm/PBS/LSF), IllustrisTNG API search builder, Live Python/Jupyter SDK (`cgs_client`), 30-tool MCP server (`scripts/cgs_mcp_server.py`), IVOA VOTable 1.4, SAMP 1.3 (TOPCAT/Aladin/DS9), live IVOA TAP/ADQL queries, and the *Astronomy & Computing* benchmark harness ([scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) + [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py)). |
 
 ---
 
 ## Architecture
 
-HaloSight separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum HTTP + WebSocket workstation server (`cgs-server`) and the lazy code-split TypeScript + WebGL2 frontend (`ui/`), with off-thread WebWorker binary volume decoding. See [ARCHITECTURE.md](ARCHITECTURE.md) for system invariants (C1–C6), binary wire formats (`CGS1`, `CGS3`, `TNGS`), and ADRs.
+HaloSight separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum HTTP + WebSocket workstation server (`cgs-server`) and the lazy code-split TypeScript + WebGL2/WebGPU frontend (`ui/`), with off-thread WebWorker binary volume decoding. See [ARCHITECTURE.md](ARCHITECTURE.md) for system invariants (C1–C6), binary wire formats (`CGS1`, `CGS3`, `TNGS`), and ADRs, and [docs-site/index.html](docs-site/index.html) for `CGSPACK1` / `CGSSPLT1` offline pack specifications.
 
 <img src="assets/diagrams/architecture.svg" alt="HaloSight four-tier architecture diagram" width="900">
 
@@ -165,7 +171,7 @@ HaloSight separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-ti
 
 ## Measured Performance
 
-Release builds (`cargo build --release --workspace`) measured against `cgs-server` endpoints and local simulation cutouts ([paper/paper.md](paper/paper.md) documents the workstation timing measurements, `make bench` reproduces local raycast and voxelizer timings, and [paper/benchmark_summary.md](paper/benchmark_summary.md) covers the 10 automated physics-accuracy verification benchmarks):
+Release builds (`cargo build --release --workspace`) measured against `cgs-server` endpoints and local simulation cutouts ([paper/paper.md](paper/paper.md) documents the workstation timing measurements, `make bench` reproduces local raycast and voxelizer timings, [paper/benchmark_summary.md](paper/benchmark_summary.md) covers the 10 automated physics-accuracy verification benchmarks, and [scripts/benchmark_astro_3dgs.py](scripts/benchmark_astro_3dgs.py) + [scripts/generate_ac_paper_figures.py](scripts/generate_ac_paper_figures.py) reproduce the *Astronomy & Computing* Astro-3DGS moment-conservation benchmarks and paper figures):
 
 | Operation | Dataset / Scope | Measured Result |
 | :--- | :--- | ---: |
@@ -201,6 +207,7 @@ Standalone desktop installers bundle `cgs-core`, the embedded `cgs-server`, and 
 | Document | Scope |
 | :--- | :--- |
 | [docs/README.md](docs/README.md) | Documentation index |
+| [docs-site/index.html](docs-site/index.html) | Offline Zero-CDN `/docs` workstation documentation portal |
 | [docs/GUIDE.md](docs/GUIDE.md) | User guide, Research and Explorer workflows, keyboard shortcuts |
 | [docs/API.md](docs/API.md) | REST HTTP and WebSocket (`/ws/telemetry`, `/ws/live`) API reference |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System invariants, crate/UI layout, wire contracts, and ADRs |

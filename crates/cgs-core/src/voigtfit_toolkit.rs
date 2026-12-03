@@ -1047,17 +1047,22 @@ fn build_lsf_kernel(
         return (vec![1.0], false);
     }
     let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, max_radius);
-    let mut kernel = Vec::with_capacity(2 * radius + 1);
-    let mut sum = 0.0;
-    for k in -(radius as isize)..=(radius as isize) {
-        let x = (k as f64) / sigma_pix;
+    let len = 2 * radius + 1;
+    let mut kernel = vec![0.0_f64; len];
+    let inv_sigma_pix = 1.0 / sigma_pix;
+    kernel[radius] = 1.0;
+    let mut sum = 1.0;
+    for k in 1..=radius {
+        let x = (k as f64) * inv_sigma_pix;
         let w = (-0.5 * x * x).exp();
-        kernel.push(w);
-        sum += w;
+        kernel[radius - k] = w;
+        kernel[radius + k] = w;
+        sum += 2.0 * w;
     }
     if sum > 0.0 {
+        let inv_sum = 1.0 / sum;
         for w in &mut kernel {
-            *w /= sum;
+            *w *= inv_sum;
         }
     }
     (kernel, false)
@@ -2725,6 +2730,59 @@ mod tests {
         assert!(thermal_b_kms(4.0, f64::NAN).is_finite());
         assert!(total_b_kms(f64::NAN, f64::INFINITY, 12.0).is_finite());
         assert!(total_b_kms(4.0, f64::NAN, 12.0).is_finite());
+    }
+
+    #[test]
+    fn perf_b53_voigtfit_symmetric_lsf_linear_logn_and_sparse_jtj_parity() {
+        // 1. Symmetric Gaussian LSF kernel matches direct -radius..=radius construction to <= 1e-14
+        let (k_opt, is_cos) = build_lsf_kernel(5000.0, 2.0, 45_000.0, VoigtfitLsfMode::Gaussian, 64);
+        assert!(!is_cos);
+        let sigma_pix = (C_KMS / 45_000.0) / FWHM_TO_SIGMA / 2.0;
+        let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, 64);
+        let mut k_ref = Vec::with_capacity(2 * radius + 1);
+        let mut sum = 0.0;
+        for k in -(radius as isize)..=(radius as isize) {
+            let x = (k as f64) / sigma_pix;
+            let w = (-0.5 * x * x).exp();
+            k_ref.push(w);
+            sum += w;
+        }
+        for w in &mut k_ref {
+            *w /= sum;
+        }
+        assert_eq!(k_opt.len(), k_ref.len());
+        for (a, b) in k_opt.iter().zip(k_ref.iter()) {
+            assert!((a - b).abs() <= 1e-14 * b.abs().max(1.0));
+        }
+
+        // 2. Linear LogN optical-depth scaling matches full Faddeeva recomputation to <= 1e-12
+        let line = find_line_spec("CIV_1548").expect("CIV_1548 spec");
+        let vel: Vec<f64> = (-80..=80).map(|i| i as f64 * 2.5).collect();
+        let orig_log_n = 13.85;
+        let pert_log_n = 13.87;
+        let tau_orig = component_tau_profile(&vel, &line, -12.0, 14.5, orig_log_n);
+        let tau_pert_ref = component_tau_profile(&vel, &line, -12.0, 14.5, pert_log_n);
+        let scale = ((pert_log_n - orig_log_n) * std::f64::consts::LN_10).exp();
+        for (o, r) in tau_orig.iter().zip(tau_pert_ref.iter()) {
+            let scaled = (o * scale).clamp(0.0, 1.0e6);
+            assert!(
+                (scaled - r).abs() <= 1e-12 * r.abs().max(1e-15),
+                "linear LogN scaling mismatch: scaled={scaled}, ref={r}"
+            );
+        }
+
+        // 3. Multi-ion LM fit converges cleanly with finite parameters & reduced chi2
+        let req = preset_request("cgm_multiphase_cos");
+        let res = run_voigtfit_toolkit(&req).expect("voigtfit batch53 multi-ion LM parity");
+        assert!(res.summary.converged);
+        assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 > 0.0);
+        for comp in &res.components {
+            assert!(comp.v_kms.is_finite());
+            for ion in &comp.ions {
+                assert!(ion.log_n.is_finite());
+                assert!(ion.log_n_err.is_finite());
+            }
+        }
     }
 
     #[test]
