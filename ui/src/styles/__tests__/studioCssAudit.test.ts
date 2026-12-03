@@ -33,6 +33,11 @@ const gwSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/gw-smbh-m
 const cmbSpectraModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cmb-spectra-modal.css'), 'utf8');
 const galacticDynamicsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/galactic-dynamics-modal.css'), 'utf8');
 const stellarWindModalCss = readFileSync(resolve(process.cwd(), 'src/styles/stellar-wind-modal.css'), 'utf8');
+const radioObservatoryModalCss = readFileSync(resolve(process.cwd(), 'src/styles/radio-observatory-modal.css'), 'utf8');
+const jwstAlmaModalCss = readFileSync(resolve(process.cwd(), 'src/styles/jwst-alma-modal.css'), 'utf8');
+const xrismSzModalCss = readFileSync(resolve(process.cwd(), 'src/styles/xrism-sz-modal.css'), 'utf8');
+const agnSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/agn-smbh-modal.css'), 'utf8');
+const neutronStarModalCss = readFileSync(resolve(process.cwd(), 'src/styles/neutron-star-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -75,6 +80,11 @@ const allModalCss = [
   cmbSpectraModalCss,
   galacticDynamicsModalCss,
   stellarWindModalCss,
+  radioObservatoryModalCss,
+  jwstAlmaModalCss,
+  xrismSzModalCss,
+  agnSmbhModalCss,
+  neutronStarModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1125,6 +1135,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/CmbSpectraModal.ts', '../styles/cmb-spectra-modal.css', cmbSpectraModalCss, '.cmb-backdrop'],
       ['src/components/GalacticDynamicsModal.ts', '../styles/galactic-dynamics-modal.css', galacticDynamicsModalCss, '.gal-dyn-card'],
       ['src/components/StellarWindModal.ts', '../styles/stellar-wind-modal.css', stellarWindModalCss, '.swind-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-101B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/RadioObservatoryModal.ts', '../styles/radio-observatory-modal.css', radioObservatoryModalCss, '.ro-backdrop'],
+      ['src/components/JwstAlmaModal.ts', '../styles/jwst-alma-modal.css', jwstAlmaModalCss, '.ja-backdrop'],
+      ['src/components/XrismSzModal.ts', '../styles/xrism-sz-modal.css', xrismSzModalCss, '.xrism-backdrop'],
+      ['src/components/AgnSmbhModal.ts', '../styles/agn-smbh-modal.css', agnSmbhModalCss, '.agn-backdrop'],
+      ['src/components/NeutronStarModal.ts', '../styles/neutron-star-modal.css', neutronStarModalCss, '.ns-backdrop'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
