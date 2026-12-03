@@ -257,6 +257,36 @@ def test_pack_symlink_escape_rejected(tmp_path: Path) -> None:
     assert any(e.code == "PACK_SYMLINK_ESCAPE" for e in report.errors)
 
 
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "a..b.cgs-pack",
+        ".cgs-pack",
+    ],
+)
+def test_invalid_pack_filename_rejected_in_dir(tmp_path: Path, bad_name: str) -> None:
+    sim_dir = tmp_path / "bad_pack_name"
+    sim_dir.mkdir()
+    (sim_dir / "catalog.json").write_text(json.dumps(make_valid_catalog()), encoding="utf-8")
+    write_valid_pack(sim_dir / bad_name)
+
+    report = validator.validate_local_sim_dir(sim_dir, lookup_iterations=5)
+    assert report.valid is False
+    assert report.launch_command is None
+    assert len(report.packs) == 1
+    assert report.packs[0].valid is False
+    assert any(e.code == "INVALID_PACK_FILENAME" for e in report.errors)
+
+
+def test_validate_pack_filename_rejects_oversized_and_unsafe_names() -> None:
+    assert validator.validate_pack_filename("valid_pack.cgs-pack") is None
+    assert validator.validate_pack_filename("a" * 247 + ".cgs-pack") is not None  # 256 bytes > 255
+    assert validator.validate_pack_filename("a..b.cgs-pack") is not None
+    assert validator.validate_pack_filename(".cgs-pack") is not None
+    assert validator.validate_pack_filename("sub/pack.cgs-pack") is not None
+    assert validator.validate_pack_filename("pack\x00.cgs-pack") is not None
+
+
 # ---------------------------------------------------------------------------
 # Invalid redshift, mass, unit consistency, and finite bounds rejection
 # ---------------------------------------------------------------------------
@@ -311,6 +341,21 @@ def test_non_finite_json_token_rejected_strictly(tmp_path: Path) -> None:
     summary, issues = validator.validate_catalog_file(cat_path)
     assert summary is None
     assert any(i.code == "INVALID_CATALOG_JSON" for i in issues)
+
+
+def test_oversized_json_integer_rejected_without_crashing(tmp_path: Path) -> None:
+    cat = make_valid_catalog()
+    cat["galaxy"]["redshift"] = 10**400
+    cat["galaxy"]["M200c_Msun"] = 10**400
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(json.dumps(cat), encoding="utf-8")
+
+    summary, issues = validator.validate_catalog_file(cat_path)
+    assert summary is not None
+    assert summary.valid is False
+    codes = {i.code for i in issues if i.severity == "error"}
+    assert "INVALID_REDSHIFT" in codes
+    assert "INVALID_M200C" in codes
 
 
 def test_invalid_sightline_geometry_and_finite_bounds_rejected() -> None:

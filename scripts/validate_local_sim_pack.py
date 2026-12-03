@@ -58,6 +58,7 @@ except ImportError:  # pragma: no cover
 # ---------------------------------------------------------------------------
 
 PACKFILE_EXTENSION = ".cgs-pack"
+MAX_PACK_FILENAME_BYTES = 255
 
 MIN_REDSHIFT = 0.0
 MAX_REDSHIFT = 1100.0  # Up to CMB recombination
@@ -235,7 +236,10 @@ def _is_finite_number(val: object) -> bool:
     if isinstance(val, bool):
         return False
     if isinstance(val, (int, float, np.integer, np.floating)):
-        return math.isfinite(float(val))
+        try:
+            return math.isfinite(float(val))
+        except (OverflowError, ValueError):
+            return False
     return False
 
 
@@ -897,6 +901,31 @@ def validate_catalog_file(
 # ---------------------------------------------------------------------------
 
 
+def validate_pack_filename(filename: str) -> str | None:
+    """Validate a ``.cgs-pack`` filename against ``cgs-server`` restrictions.
+
+    Mirrors ``crates/cgs-server/src/packfile_api.rs::validate_pack_filename``:
+    - Valid UTF-8 with encoded length in ``1..=255`` bytes.
+    - Must not contain ``\\0``, ``/``, ``\\``, or ``..``.
+    - Must end with ``.cgs-pack`` and have a non-empty stem before the suffix.
+
+    Returns ``None`` if valid, or a human-readable error message if invalid.
+    """
+    try:
+        encoded = filename.encode("utf-8")
+    except UnicodeEncodeError:
+        return "pack filename must be valid UTF-8"
+    if not encoded or len(encoded) > MAX_PACK_FILENAME_BYTES:
+        return f"pack filename must be 1..={MAX_PACK_FILENAME_BYTES} UTF-8 bytes"
+    if "\0" in filename or "/" in filename or "\\" in filename or ".." in filename:
+        return "pack filename must not contain path separators, null bytes, or '..'"
+    if not filename.endswith(PACKFILE_EXTENSION) or len(filename) == len(PACKFILE_EXTENSION):
+        return f"pack filename must end with {PACKFILE_EXTENSION} and have a non-empty stem"
+    if filename in (".", ".."):
+        return "pack filename must be a single plain filename"
+    return None
+
+
 def validate_pack_file(
     pack_path: str | os.PathLike[str],
     *,
@@ -906,6 +935,36 @@ def validate_pack_file(
     """Validate a single ``CGSPACK1`` ``.cgs-pack`` file using ``build_offline_preview_pack``."""
     path = Path(pack_path)
     issues: list[ValidationIssue] = []
+
+    filename_err = validate_pack_filename(path.name)
+    if filename_err is not None:
+        msg = f"packfile {path.name!r} will be rejected by cgs-server: {filename_err}"
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_PACK_FILENAME",
+                location=str(path),
+                message=msg,
+            )
+        )
+        size = path.stat().st_size if path.exists() and path.is_file() else 0
+        return (
+            PackValidationSummary(
+                filename=path.name,
+                path=str(path),
+                valid=False,
+                entry_count=0,
+                total_bytes=size,
+                total_raw_bytes=0,
+                total_compressed_bytes=0,
+                toc_crc32=None,
+                mean_lookup_us=None,
+                p95_lookup_us=None,
+                keys=(),
+                error=msg,
+            ),
+            issues,
+        )
 
     if pack_dir is not None:
         try:
