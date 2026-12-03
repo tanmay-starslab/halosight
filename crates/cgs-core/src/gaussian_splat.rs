@@ -561,7 +561,11 @@ fn projected_pixel_bounds(
     let y_lo = proj.center[1] - half_y;
     let y_hi = proj.center[1] + half_y;
 
-    if x_hi < grid.x_min_kpc
+    if !x_lo.is_finite()
+        || !x_hi.is_finite()
+        || !y_lo.is_finite()
+        || !y_hi.is_finite()
+        || x_hi < grid.x_min_kpc
         || x_lo > grid.x_max_kpc
         || y_hi < grid.y_min_kpc
         || y_lo > grid.y_max_kpc
@@ -641,7 +645,7 @@ pub fn render_optically_thin_map(
             for (ix, cell) in row[ix_min..=ix_max].iter_mut().enumerate() {
                 let dx_c = (x0 + ((ix_min + ix) as f64) * dx) - cx;
                 let q = (inv_xx * dx_c + b_row) * dx_c + q_yy;
-                if q <= 100.0 {
+                if q.is_finite() && q <= 100.0 {
                     *cell += w_norm * (-0.5 * q).exp();
                 }
             }
@@ -741,12 +745,12 @@ pub fn render_beer_lambert_map(
             for ix in ix_min..=ix_max {
                 let dx_c = (x0 + (ix as f64) * dx) - cx;
                 let q = (inv_xx * dx_c + b_row) * dx_c + q_yy;
-                if q > 100.0 {
+                if !q.is_finite() || q > 100.0 {
                     continue;
                 }
                 let exp_term = (-0.5 * q).exp();
                 let sigma = w_norm * exp_term;
-                if sigma == 0.0 {
+                if !sigma.is_finite() || sigma == 0.0 {
                     continue;
                 }
                 let p_idx = row_offset + ix;
@@ -3078,5 +3082,34 @@ mod tests {
                 "Beer-Lambert optical_depth mismatch at pixel {p}"
             );
         }
+
+        // 4. NaN/Inf splat safety in both rasterizers (must not poison finite pixels)
+        let mut splats_with_bad = splats.clone();
+        splats_with_bad.push(AstroGaussianSplat {
+            position_kpc: [f32::NAN, 0.0, 0.0],
+            scale_kpc: [1.0, 1.0, 1.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 5.0,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.4,
+            phase: SplatPhase::Gas,
+        });
+        splats_with_bad.push(AstroGaussianSplat {
+            position_kpc: [f32::INFINITY, 0.0, 0.0],
+            scale_kpc: [1.0, 1.0, 1.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 5.0,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.4,
+            phase: SplatPhase::Dust,
+        });
+        let thin_bad = render_optically_thin_map(&splats_with_bad, &view_rot, &grid);
+        let bl_bad = render_beer_lambert_map(&splats_with_bad, &view_rot, &grid);
+        assert_eq!(thin_bad.map, thin_opt.map);
+        assert_eq!(bl_bad.intensity, bl_opt.intensity);
+        assert_eq!(bl_bad.transmittance, bl_opt.transmittance);
+        assert_eq!(bl_bad.optical_depth, bl_opt.optical_depth);
     }
 }
