@@ -122,13 +122,16 @@ export interface SlurmBinariesStatus {
   sinfo: boolean;
   sacct: boolean;
   sbatch: boolean;
+  scancel?: boolean;
 }
 
 export interface SlurmPartitionInfo {
   name: string;
+  is_default?: boolean;
   availability: string;
   timelimit: string;
   nodes: number;
+  idle_nodes?: number;
   state: string;
   cpus_per_node: string;
   memory_mb: string;
@@ -148,6 +151,16 @@ export interface SlurmJobInfo {
   log_available: boolean;
 }
 
+export interface SlurmRecentJobInfo {
+  job_id: string;
+  name: string;
+  partition: string;
+  state: string;
+  exit_code: string;
+  elapsed: string;
+  log_available: boolean;
+}
+
 export interface ClusterStatusResponse {
   slurm_available: boolean;
   binaries: SlurmBinariesStatus;
@@ -158,6 +171,7 @@ export interface ClusterStatusResponse {
   workspace_jobs_dir: string;
   partitions: SlurmPartitionInfo[];
   active_jobs: SlurmJobInfo[];
+  recent_jobs?: SlurmRecentJobInfo[];
   warnings: string[];
 }
 
@@ -166,14 +180,19 @@ export interface SbatchFormDraft {
   jobName: string;
   partition: string;
   account: string;
+  qos: string;
   nodes: number;
+  ntasksPerNode: number;
   cpusPerTask: number;
   memGb: number;
   gpus: number;
   gpuType: string;
   walltime: string;
   outputDir: string;
+  workingDir: string;
   inputPath: string;
+  modules: string;
+  condaEnv: string;
   pythonCommand: string;
 }
 
@@ -182,14 +201,19 @@ export interface SbatchPreviewPayload {
   job_name?: string;
   partition?: string;
   account?: string;
+  qos?: string;
   nodes: number;
+  ntasks_per_node?: number;
   cpus_per_task: number;
   mem_gb: number;
   gpus: number;
   gpu_type?: string;
   walltime: string;
   output_dir?: string;
+  working_dir?: string;
   input_path?: string;
+  modules?: string[];
+  conda_env?: string;
   python_command?: string;
 }
 
@@ -251,6 +275,15 @@ export interface SlurmDagNodeEntry {
   slurmJobId: string | null;
   slurmSpec: DagSlurmSpecSummary | null;
   sbatchPreview: string | null;
+}
+
+export interface ClusterDagFocusTarget {
+  dagId: string;
+  dagName: string;
+  nodeId: string;
+  nodeLabel: string;
+  slurmJobId?: string | null;
+  slurmSpec?: DagSlurmSpecSummary | null;
 }
 
 export interface WorkflowDagSlurmProjection {
@@ -325,14 +358,19 @@ export function createDefaultSbatchDraft(toolkit: SlurmToolkitId = 'yt'): Sbatch
     jobName: `halosight_${preset.id}`,
     partition: 'public',
     account: '',
+    qos: '',
     nodes: 1,
+    ntasksPerNode: preset.id === 'rascas' ? 4 : 1,
     cpusPerTask: preset.defaultCpus,
     memGb: preset.defaultMemGb,
     gpus: preset.defaultGpus,
     gpuType: '',
     walltime: preset.defaultWalltime,
     outputDir: '',
+    workingDir: '',
     inputPath: preset.defaultInputPath,
+    modules: '',
+    condaEnv: '',
     pythonCommand:
       preset.id === 'custom_python' ? 'scripts/run_analysis.py --snapshot snap_099.hdf5' : '',
   };
@@ -344,24 +382,73 @@ export function formatRamGb(mb: number): string {
   return gb >= 10 ? `${Math.round(gb)} GB` : `${gb.toFixed(1)} GB`;
 }
 
+export function parseWalltimeSeconds(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'infinite') return null;
+  const m = WALLTIME_RE.exec(trimmed);
+  if (!m) return null;
+  const days = m[1] ? Number.parseInt(m[1], 10) : 0;
+  const hours = Number.parseInt(m[2], 10);
+  const mins = Number.parseInt(m[3], 10);
+  const secs = Number.parseInt(m[4], 10);
+  return ((days * 24 + hours) * 60 + mins) * 60 + secs;
+}
+
+export function checkPartitionTimelimitWarning(
+  draft: SbatchFormDraft,
+  partitions: ReadonlyArray<SlurmPartitionInfo>,
+): string | null {
+  const partName = draft.partition.trim();
+  if (!partName) return null;
+  const part = partitions.find((p) => p.name === partName);
+  if (!part || !part.timelimit || part.timelimit.toLowerCase() === 'infinite') return null;
+  const reqSec = parseWalltimeSeconds(draft.walltime);
+  const limSec = parseWalltimeSeconds(part.timelimit);
+  if (reqSec !== null && limSec !== null && reqSec > limSec) {
+    return `Requested walltime (${draft.walltime.trim()}) exceeds partition '${part.name}' limit (${part.timelimit}).`;
+  }
+  return null;
+}
+
+export function parseModulesInput(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
 export function validateSbatchFormDraft(draft: SbatchFormDraft): string | null {
   if (!SLURM_TOOLKIT_PRESETS.some((p) => p.id === draft.toolkit)) {
     return `Unsupported toolkit: ${draft.toolkit}`;
   }
-  if (draft.jobName.trim() && SHELL_META_RE.test(draft.jobName)) {
-    return 'Job name must not contain shell metacharacters.';
+  const checkIdent = (label: string, raw: string | undefined): string | null => {
+    const t = (raw ?? '').trim();
+    if (!t) return null;
+    if (t.startsWith('-')) return `${label} must not start with '-'.`;
+    if (SHELL_META_RE.test(t) || /\s/.test(t)) {
+      return `${label} must not contain shell metacharacters or whitespace.`;
+    }
+    return null;
+  };
+
+  for (const [label, val] of [
+    ['Job name', draft.jobName],
+    ['Partition', draft.partition],
+    ['Account', draft.account],
+    ['QOS', draft.qos],
+    ['GPU type', draft.gpuType],
+    ['Conda environment', draft.condaEnv],
+  ] as const) {
+    const err = checkIdent(label, val);
+    if (err) return err;
   }
-  if (draft.partition.trim() && SHELL_META_RE.test(draft.partition)) {
-    return 'Partition must not contain shell metacharacters.';
-  }
-  if (draft.account.trim() && SHELL_META_RE.test(draft.account)) {
-    return 'Account must not contain shell metacharacters.';
-  }
-  if (draft.gpuType.trim() && SHELL_META_RE.test(draft.gpuType)) {
-    return 'GPU type must not contain shell metacharacters.';
-  }
+
   if (!Number.isInteger(draft.nodes) || draft.nodes < 1 || draft.nodes > 64) {
     return 'Nodes must be an integer between 1 and 64.';
+  }
+  const ntasks = draft.ntasksPerNode ?? 1;
+  if (!Number.isInteger(ntasks) || ntasks < 1 || ntasks > 256) {
+    return 'Tasks per node must be an integer between 1 and 256.';
   }
   if (
     !Number.isInteger(draft.cpusPerTask) ||
@@ -376,15 +463,69 @@ export function validateSbatchFormDraft(draft: SbatchFormDraft): string | null {
   if (!Number.isInteger(draft.gpus) || draft.gpus < 0 || draft.gpus > 16) {
     return 'GPUs must be an integer between 0 and 16.';
   }
-  if (!WALLTIME_RE.test(draft.walltime.trim())) {
+  if ((draft.gpuType ?? '').trim() && draft.gpus === 0) {
+    return 'Set GPUs >= 1 when specifying a GPU type.';
+  }
+
+  const wt = draft.walltime.trim();
+  const wtMatch = WALLTIME_RE.exec(wt);
+  if (!wtMatch) {
     return 'Walltime must match HH:MM:SS or D-HH:MM:SS.';
   }
-  if (draft.outputDir.trim() && (SHELL_META_RE.test(draft.outputDir) || draft.outputDir.includes('..'))) {
-    return 'Output directory cannot contain shell metacharacters or parent traversal.';
+  const hasDays = Boolean(wtMatch[1]);
+  const days = wtMatch[1] ? Number.parseInt(wtMatch[1], 10) : 0;
+  const hours = Number.parseInt(wtMatch[2], 10);
+  const mins = Number.parseInt(wtMatch[3], 10);
+  const secs = Number.parseInt(wtMatch[4], 10);
+  if (hasDays && days > 14) {
+    return 'Walltime cannot exceed 14 days.';
   }
-  if (draft.inputPath.trim() && (SHELL_META_RE.test(draft.inputPath) || draft.inputPath.includes('..'))) {
-    return 'Input path cannot contain shell metacharacters or parent traversal.';
+  if (hasDays && hours >= 24) {
+    return 'Walltime hours must be 00..23 when days are specified.';
   }
+  if (!hasDays && hours > 336) {
+    return 'Walltime cannot exceed 336 hours (14 days).';
+  }
+  if (days === 0 && hours === 0 && mins === 0 && secs === 0) {
+    return 'Walltime duration must be greater than 00:00:00.';
+  }
+
+  const checkDir = (label: string, raw: string | undefined): string | null => {
+    const t = (raw ?? '').trim();
+    if (!t) return null;
+    if (t.startsWith('-') || t.startsWith('~')) {
+      return `${label} must not start with '-' or '~'.`;
+    }
+    if (t.includes('%')) {
+      return `${label} must not contain '%' tokens.`;
+    }
+    if (SHELL_META_RE.test(t) || t.includes('..') || /\s/.test(t)) {
+      return `${label} cannot contain shell metacharacters, whitespace, or parent traversal.`;
+    }
+    return null;
+  };
+  const outErr = checkDir('Output directory', draft.outputDir);
+  if (outErr) return outErr;
+  const workErr = checkDir('Working directory', draft.workingDir);
+  if (workErr) return workErr;
+
+  if (draft.inputPath.trim()) {
+    const ip = draft.inputPath.trim();
+    if (ip.startsWith('-') || SHELL_META_RE.test(ip) || ip.includes('..') || /\s/.test(ip)) {
+      return 'Input path cannot start with \'-\' or contain shell metacharacters, whitespace, or parent traversal.';
+    }
+  }
+
+  const mods = parseModulesInput(draft.modules ?? '');
+  if (mods.length > 16) {
+    return 'At most 16 environment modules may be specified.';
+  }
+  for (const mod of mods) {
+    if (mod.startsWith('-') || mod.includes('..') || SHELL_META_RE.test(mod)) {
+      return `Invalid module name '${mod}'.`;
+    }
+  }
+
   if (draft.toolkit === 'custom_python') {
     const cmd = draft.pythonCommand.trim();
     if (!cmd) {
@@ -401,6 +542,7 @@ export function buildSbatchPreviewPayload(draft: SbatchFormDraft): SbatchPreview
   const payload: SbatchPreviewPayload = {
     toolkit: draft.toolkit,
     nodes: Math.max(1, Math.min(64, Math.round(draft.nodes))),
+    ntasks_per_node: Math.max(1, Math.min(256, Math.round(draft.ntasksPerNode ?? 1))),
     cpus_per_task: Math.max(1, Math.min(256, Math.round(draft.cpusPerTask))),
     mem_gb: Math.max(1, Math.min(2048, Math.round(draft.memGb))),
     gpus: Math.max(0, Math.min(16, Math.round(draft.gpus))),
@@ -409,8 +551,13 @@ export function buildSbatchPreviewPayload(draft: SbatchFormDraft): SbatchPreview
   if (draft.jobName.trim()) payload.job_name = draft.jobName.trim();
   if (draft.partition.trim()) payload.partition = draft.partition.trim();
   if (draft.account.trim()) payload.account = draft.account.trim();
+  if ((draft.qos ?? '').trim()) payload.qos = draft.qos.trim();
   if (draft.gpuType.trim()) payload.gpu_type = draft.gpuType.trim();
   if (draft.outputDir.trim()) payload.output_dir = draft.outputDir.trim();
+  if ((draft.workingDir ?? '').trim()) payload.working_dir = draft.workingDir.trim();
+  const mods = parseModulesInput(draft.modules ?? '');
+  if (mods.length > 0) payload.modules = mods;
+  if ((draft.condaEnv ?? '').trim()) payload.conda_env = draft.condaEnv.trim();
   if (draft.toolkit === 'custom_python') {
     if (draft.pythonCommand.trim()) payload.python_command = draft.pythonCommand.trim();
   } else if (draft.inputPath.trim()) {
@@ -440,8 +587,10 @@ export class ClusterWorkbenchPanel {
   private loadingStatus = false;
   private statusError = '';
   private dagSlurmNodes: SlurmDagNodeEntry[] = [];
+  private focusedDagTarget: ClusterDagFocusTarget | null = null;
 
   private draft: SbatchFormDraft = createDefaultSbatchDraft('yt');
+  private partitionUserEdited = false;
   private preview: SbatchPreviewResponse | null = null;
   private previewPayloadJson: string | null = null;
   private previewError = '';
@@ -451,6 +600,7 @@ export class ClusterWorkbenchPanel {
   private submitting = false;
   private submitResult: SbatchSubmitResponse | null = null;
   private submitError = '';
+  private cancellingJobId: string | null = null;
 
   private selectedLogJobId = '';
   private logData: JobLogsResponse | null = null;
@@ -460,6 +610,7 @@ export class ClusterWorkbenchPanel {
   private statusAbort: AbortController | null = null;
   private previewAbort: AbortController | null = null;
   private submitAbort: AbortController | null = null;
+  private cancelAbort: AbortController | null = null;
   private logAbort: AbortController | null = null;
 
   constructor(options: ClusterWorkbenchPanelOptions = {}) {
@@ -475,6 +626,40 @@ export class ClusterWorkbenchPanel {
 
   getSlurmDagNodes(): SlurmDagNodeEntry[] {
     return this.dagSlurmNodes;
+  }
+
+  getFocusedDagTarget(): ClusterDagFocusTarget | null {
+    return this.focusedDagTarget;
+  }
+
+  /**
+   * Focus a Slurm-targeted Astro-Orca DAG node when jumping from the Orchestrator tab.
+   */
+  focusDagNode(target: ClusterDagFocusTarget): void {
+    this.focusedDagTarget = { ...target };
+    if (target.slurmSpec?.partition?.trim()) {
+      this.draft.partition = target.slurmSpec.partition.trim();
+      this.invalidatePreview();
+    }
+    const focusedJobId = target.slurmJobId?.trim() ?? '';
+    if (focusedJobId) {
+      const switchingJob =
+        this.selectedLogJobId !== focusedJobId ||
+        (this.logData !== null && this.logData.job_id !== focusedJobId);
+      if (switchingJob) {
+        this.logAbort?.abort();
+        this.logLoading = false;
+        this.logData = null;
+        this.logError = '';
+      }
+      this.selectedLogJobId = focusedJobId;
+      if (this.containerEl) {
+        void this.loadJobLogs(this.selectedLogJobId);
+      }
+    }
+    if (this.containerEl) {
+      this.render();
+    }
   }
 
   hasCurrentPreview(): boolean {
@@ -497,6 +682,10 @@ export class ClusterWorkbenchPanel {
     if (!this.status && !this.loadingStatus) {
       void this.refreshStatus();
     }
+    const focusedJobId = this.focusedDagTarget?.slurmJobId?.trim() ?? '';
+    if (focusedJobId && this.logData?.job_id !== focusedJobId && !this.logLoading) {
+      void this.loadJobLogs(focusedJobId);
+    }
   }
 
   unmount(): void {
@@ -512,10 +701,15 @@ export class ClusterWorkbenchPanel {
     this.containerEl = null;
   }
 
+  isMountedIn(container: HTMLElement): boolean {
+    return this.containerEl === container && container.querySelector('[data-cluster-workbench]') !== null;
+  }
+
   destroy(): void {
     this.statusAbort?.abort();
     this.previewAbort?.abort();
     this.submitAbort?.abort();
+    this.cancelAbort?.abort();
     this.logAbort?.abort();
     this.containerEl = null;
   }
@@ -583,9 +777,12 @@ export class ClusterWorkbenchPanel {
         throw new Error('Invalid cluster status payload from server');
       }
       this.status = data;
-      if (data.partitions.length > 0 && !this.draft.partition.trim()) {
-        this.draft.partition = data.partitions[0].name;
-        this.invalidatePreview();
+      if (data.partitions.length > 0 && (!this.partitionUserEdited || !this.draft.partition.trim())) {
+        const defaultPart = data.partitions.find((p) => p.is_default) ?? data.partitions[0];
+        if (defaultPart && defaultPart.name !== this.draft.partition) {
+          this.draft.partition = defaultPart.name;
+          this.invalidatePreview();
+        }
       }
       this.onJobCountChange?.(data.active_jobs.length);
       try {
@@ -695,6 +892,10 @@ export class ClusterWorkbenchPanel {
       );
       if (ctrl.signal.aborted) return;
       this.submitResult = data;
+      if (this.selectedLogJobId !== data.job_id) {
+        this.logData = null;
+        this.logError = '';
+      }
       this.selectedLogJobId = data.job_id;
       this.confirmChecked = false;
       this.onNotify?.('Slurm job submitted', `Job ${data.job_id} (${data.job_name})`);
@@ -705,6 +906,35 @@ export class ClusterWorkbenchPanel {
     } finally {
       if (!ctrl.signal.aborted) {
         this.submitting = false;
+        this.render();
+      }
+    }
+  }
+
+  async cancelJob(jobId: string): Promise<void> {
+    const trimmed = jobId.trim();
+    if (!trimmed || this.cancellingJobId) return;
+    this.cancelAbort?.abort();
+    const ctrl = new AbortController();
+    this.cancelAbort = ctrl;
+    this.cancellingJobId = trimmed;
+    this.statusError = '';
+    this.render();
+    try {
+      await this.fetchJson<{ job_id: string; cancelled: boolean; message?: string }>(
+        `/api/cluster/jobs/${encodeURIComponent(trimmed)}/cancel`,
+        { method: 'POST' },
+        ctrl.signal,
+      );
+      if (ctrl.signal.aborted) return;
+      this.onNotify?.('Slurm job cancelled', `Cancellation requested for job ${trimmed}`);
+      void this.refreshStatus();
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      this.statusError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (!ctrl.signal.aborted) {
+        this.cancellingJobId = null;
         this.render();
       }
     }
@@ -831,10 +1061,10 @@ export class ClusterWorkbenchPanel {
 
     const bins = st?.binaries;
     const binSummary = bins
-      ? ['squeue', 'sinfo', 'sacct', 'sbatch']
+      ? (['squeue', 'sinfo', 'sacct', 'sbatch', 'scancel'] as const)
           .map(
             (name) =>
-              `<span class="cluster-wb-bin-tag ${bins[name as keyof SlurmBinariesStatus] ? 'is-ok' : 'is-miss'}">${name}</span>`,
+              `<span class="cluster-wb-bin-tag ${bins[name] ? 'is-ok' : 'is-miss'}">${name}</span>`,
           )
           .join('')
       : '';
@@ -903,6 +1133,7 @@ export class ClusterWorkbenchPanel {
     queueCard.className = 'agent-ws-card cluster-wb-card';
     queueCard.setAttribute('aria-label', 'Active Slurm Queue');
     const jobs = this.status?.active_jobs ?? [];
+    const canCancel = this.status?.binaries.scancel !== false;
 
     const jobsBody =
       jobs.length === 0
@@ -920,7 +1151,7 @@ export class ClusterWorkbenchPanel {
                 <th>State</th>
                 <th>Elapsed / Limit</th>
                 <th>Res</th>
-                <th>Logs</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -934,9 +1165,22 @@ export class ClusterWorkbenchPanel {
                     <td>${escapeHtml(j.elapsed)} / ${escapeHtml(j.timelimit)}</td>
                     <td>${j.nodes}N ${j.cpus}C</td>
                     <td>
-                      <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(j.job_id)}" data-tooltip="Load bounded stdout and stderr tail for job ${escapeHtml(j.job_id)}">
-                        Tail Logs
-                      </button>
+                      <div class="agent-ws-form-actions">
+                        <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(j.job_id)}" data-tooltip="${
+                          j.log_available
+                            ? `Load bounded stdout and stderr tail for job ${escapeHtml(j.job_id)}`
+                            : `No workspace log files found yet for job ${escapeHtml(j.job_id)}`
+                        }" ${j.log_available ? '' : 'disabled'}>
+                          ${j.log_available ? 'Tail Logs' : 'No Logs'}
+                        </button>
+                        <button type="button" class="agent-ws-btn is-danger cluster-wb-btn-sm" data-cluster-cancel-job="${escapeHtml(j.job_id)}" data-tooltip="${
+                          canCancel
+                            ? `Cancel Slurm job ${escapeHtml(j.job_id)} via scancel`
+                            : 'scancel binary is unavailable on this host'
+                        }" ${!canCancel || this.cancellingJobId === j.job_id ? 'disabled' : ''}>
+                          ${this.cancellingJobId === j.job_id ? 'Cancelling...' : 'Cancel'}
+                        </button>
+                      </div>
                     </td>
                   </tr>`,
                 )
@@ -944,17 +1188,74 @@ export class ClusterWorkbenchPanel {
             </tbody>
           </table></div>`;
 
+    const recentJobs = this.status?.recent_jobs ?? [];
+    const recentHtml =
+      recentJobs.length > 0
+        ? `<div class="cluster-wb-recent-block" data-cluster-recent-jobs>
+            <div class="agent-ws-section-head">
+              <h5>Recent Completed / Failed Jobs (24h sacct: ${recentJobs.length})</h5>
+            </div>
+            <div class="cluster-wb-table-wrap"><table class="cluster-wb-table">
+              <thead>
+                <tr>
+                  <th>Job ID</th>
+                  <th>Name</th>
+                  <th>Partition</th>
+                  <th>State</th>
+                  <th>Exit</th>
+                  <th>Elapsed</th>
+                  <th>Logs</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${recentJobs
+                  .slice(0, 20)
+                  .map(
+                    (rj) => `<tr>
+                      <td><code>${escapeHtml(rj.job_id)}</code></td>
+                      <td>${escapeHtml(rj.name)}</td>
+                      <td>${escapeHtml(rj.partition)}</td>
+                      <td><span class="cluster-wb-state-badge">${escapeHtml(rj.state)}</span></td>
+                      <td><code>${escapeHtml(rj.exit_code)}</code></td>
+                      <td>${escapeHtml(rj.elapsed)}</td>
+                      <td>
+                        <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(rj.job_id)}" data-tooltip="${
+                          rj.log_available
+                            ? `Load stdout and stderr tail for completed job ${escapeHtml(rj.job_id)}`
+                            : `No workspace log files found for job ${escapeHtml(rj.job_id)}`
+                        }" ${rj.log_available ? '' : 'disabled'}>
+                          ${rj.log_available ? 'Tail Logs' : 'No Logs'}
+                        </button>
+                      </td>
+                    </tr>`,
+                  )
+                  .join('')}
+              </tbody>
+            </table></div>
+          </div>`
+        : '';
+
     queueCard.innerHTML = `
       <div class="agent-ws-section-head">
         <h4>Active User Queue (${jobs.length})</h4>
       </div>
       ${jobsBody}
+      ${recentHtml}
     `;
 
     queueCard.querySelectorAll<HTMLButtonElement>('[data-cluster-tail-job]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.disabled) return;
         const jid = btn.getAttribute('data-cluster-tail-job') ?? '';
         void this.loadJobLogs(jid);
+      });
+    });
+
+    queueCard.querySelectorAll<HTMLButtonElement>('[data-cluster-cancel-job]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const jid = btn.getAttribute('data-cluster-cancel-job') ?? '';
+        void this.cancelJob(jid);
       });
     });
 
@@ -977,7 +1278,7 @@ export class ClusterWorkbenchPanel {
                 <th>Partition</th>
                 <th>Avail</th>
                 <th>State</th>
-                <th>Nodes</th>
+                <th>Nodes (Idle/Tot)</th>
                 <th>CPUs</th>
                 <th>GRES</th>
                 <th>Limit</th>
@@ -985,13 +1286,12 @@ export class ClusterWorkbenchPanel {
             </thead>
             <tbody>
               ${parts
-                .slice(0, 20)
                 .map(
                   (p) => `<tr class="cluster-wb-part-row" tabindex="0" role="button" aria-label="Use partition ${escapeHtml(p.name)} in sbatch builder" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click or press Enter to use partition ${escapeHtml(p.name)} in sbatch builder">
-                    <td><strong>${escapeHtml(p.name)}</strong></td>
+                    <td><strong>${escapeHtml(p.name)}</strong>${p.is_default ? ' <span class="cluster-wb-state-badge" data-cluster-default-part>default</span>' : ''}</td>
                     <td>${escapeHtml(p.availability)}</td>
                     <td>${escapeHtml(p.state)}</td>
-                    <td>${p.nodes}</td>
+                    <td>${typeof p.idle_nodes === 'number' ? `${p.idle_nodes} / ${p.nodes}` : String(p.nodes)}</td>
                     <td>${escapeHtml(p.cpus_per_node)}</td>
                     <td><code>${escapeHtml(p.gres)}</code></td>
                     <td>${escapeHtml(p.timelimit)}</td>
@@ -1013,6 +1313,7 @@ export class ClusterWorkbenchPanel {
         const name = row.getAttribute('data-cluster-pick-part') ?? '';
         if (name && name !== this.draft.partition) {
           this.draft.partition = name;
+          this.partitionUserEdited = true;
           this.invalidatePreview();
           this.render();
         }
@@ -1037,14 +1338,27 @@ export class ClusterWorkbenchPanel {
     card.setAttribute('data-cluster-dag-nodes', '');
 
     const items = this.dagSlurmNodes;
+    const focused = this.focusedDagTarget;
+    const focusedKey = focused ? `${focused.dagId}:${focused.nodeId}` : null;
+    const focusBannerHtml = focused
+      ? `<div class="cluster-wb-handoff-banner" role="status" data-cluster-handoff-banner="${escapeHtml(focused.dagId)}:${escapeHtml(focused.nodeId)}">
+          <div>
+            <strong>Focused DAG Node: ${escapeHtml(focused.nodeLabel)}</strong>
+            <span class="cluster-wb-muted"> (${escapeHtml(focused.dagName)}${focused.slurmJobId ? ` | Job ${escapeHtml(focused.slurmJobId)}` : ''})</span>
+          </div>
+          <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-handoff-dismiss data-tooltip="Dismiss focused DAG node highlight">Dismiss</button>
+        </div>`
+      : '';
     const bodyHtml =
       items.length === 0
         ? '<div class="cluster-wb-empty">No Slurm-targeted Astro-Orca DAG nodes instantiated yet. Instantiate a pipeline with Slurm nodes in the Orchestrator DAG tab to inspect its sbatch preview and cluster status here.</div>'
         : `<div class="cluster-wb-dag-list">
             ${items
-              .map(
-                (item) => `
-                  <div class="cluster-wb-dag-item" data-cluster-dag-node="${escapeHtml(item.dagId)}:${escapeHtml(item.nodeId)}">
+              .map((item) => {
+                const key = `${item.dagId}:${item.nodeId}`;
+                const isFocused = focusedKey === key;
+                return `
+                  <div class="cluster-wb-dag-item${isFocused ? ' is-focused' : ''}" data-cluster-dag-node="${escapeHtml(item.dagId)}:${escapeHtml(item.nodeId)}"${isFocused ? ' data-cluster-dag-focused="true"' : ''}>
                     <div class="agent-ws-section-head">
                       <div class="cluster-wb-head-group">
                         <span class="cluster-wb-pill is-slurm" data-cluster-target-badge="slurm">Slurm</span>
@@ -1070,8 +1384,8 @@ export class ClusterWorkbenchPanel {
                         : ''
                     }
                   </div>
-                `,
-              )
+                `;
+              })
               .join('')}
           </div>`;
 
@@ -1079,8 +1393,14 @@ export class ClusterWorkbenchPanel {
       <div class="agent-ws-section-head">
         <h4>Orchestrator DAG Slurm Pipelines (${items.length})</h4>
       </div>
+      ${focusBannerHtml}
       ${bodyHtml}
     `;
+
+    card.querySelector<HTMLButtonElement>('[data-cluster-handoff-dismiss]')?.addEventListener('click', () => {
+      this.focusedDagTarget = null;
+      this.render();
+    });
 
     card.querySelectorAll<HTMLButtonElement>('[data-cluster-tail-dag-job]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1138,6 +1458,13 @@ export class ClusterWorkbenchPanel {
         </div>`
       : '';
 
+    const timelimitWarn = checkPartitionTimelimitWarning(
+      this.draft,
+      this.status?.partitions ?? [],
+    );
+
+    const numVal = (n: number): string => (Number.isFinite(n) ? String(n) : '');
+
     card.innerHTML = `
       <div class="agent-ws-section-head">
         <h4>Reproducible sbatch Script Builder</h4>
@@ -1155,7 +1482,11 @@ export class ClusterWorkbenchPanel {
         </label>
         <label class="agent-ws-field">
           <span>Partition</span>
-          <input type="text" data-cluster-field="partition" value="${escapeHtml(this.draft.partition)}" placeholder="public" />
+          <input type="text" data-cluster-field="partition" value="${escapeHtml(this.draft.partition)}" placeholder="htc" />
+        </label>
+        <label class="agent-ws-field">
+          <span>QOS (optional)</span>
+          <input type="text" data-cluster-field="qos" value="${escapeHtml(this.draft.qos)}" placeholder="public / debug" />
         </label>
         <label class="agent-ws-field">
           <span>Account (optional)</span>
@@ -1166,19 +1497,23 @@ export class ClusterWorkbenchPanel {
       <div class="agent-ws-form-row">
         <label class="agent-ws-field">
           <span>Nodes</span>
-          <input type="number" min="1" max="64" data-cluster-field="nodes" value="${Number.isFinite(this.draft.nodes) ? this.draft.nodes : ''}" />
+          <input type="number" min="1" max="64" data-cluster-field="nodes" value="${numVal(this.draft.nodes)}" />
+        </label>
+        <label class="agent-ws-field">
+          <span>Tasks / Node</span>
+          <input type="number" min="1" max="256" data-cluster-field="ntasksPerNode" value="${numVal(this.draft.ntasksPerNode)}" />
         </label>
         <label class="agent-ws-field">
           <span>CPUs per Task</span>
-          <input type="number" min="1" max="256" data-cluster-field="cpusPerTask" value="${Number.isFinite(this.draft.cpusPerTask) ? this.draft.cpusPerTask : ''}" />
+          <input type="number" min="1" max="256" data-cluster-field="cpusPerTask" value="${numVal(this.draft.cpusPerTask)}" />
         </label>
         <label class="agent-ws-field">
           <span>Memory (GB)</span>
-          <input type="number" min="1" max="2048" data-cluster-field="memGb" value="${Number.isFinite(this.draft.memGb) ? this.draft.memGb : ''}" />
+          <input type="number" min="1" max="2048" data-cluster-field="memGb" value="${numVal(this.draft.memGb)}" />
         </label>
         <label class="agent-ws-field">
           <span>GPUs</span>
-          <input type="number" min="0" max="16" data-cluster-field="gpus" value="${Number.isFinite(this.draft.gpus) ? this.draft.gpus : ''}" />
+          <input type="number" min="0" max="16" data-cluster-field="gpus" value="${numVal(this.draft.gpus)}" />
         </label>
         <label class="agent-ws-field">
           <span>GPU Type (optional)</span>
@@ -1206,8 +1541,24 @@ export class ClusterWorkbenchPanel {
           <span>Output Subdirectory (optional)</span>
           <input type="text" data-cluster-field="outputDir" value="${escapeHtml(this.draft.outputDir)}" placeholder="defaults to workspace slurm_jobs" />
         </label>
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Working Dir --chdir (optional)</span>
+          <input type="text" data-cluster-field="workingDir" value="${escapeHtml(this.draft.workingDir)}" placeholder="defaults to output dir" />
+        </label>
       </div>
 
+      <div class="agent-ws-form-row">
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Environment Modules (optional, space/comma separated)</span>
+          <input type="text" data-cluster-field="modules" value="${escapeHtml(this.draft.modules)}" placeholder="mamba/latest openmpi/4.1.5" />
+        </label>
+        <label class="agent-ws-field agent-ws-grow">
+          <span>Conda / Mamba Env (optional)</span>
+          <input type="text" data-cluster-field="condaEnv" value="${escapeHtml(this.draft.condaEnv)}" placeholder="astro-sol" />
+        </label>
+      </div>
+
+      ${timelimitWarn ? `<div class="cluster-wb-notice" role="status" data-cluster-timelimit-warn>${escapeHtml(timelimitWarn)}</div>` : ''}
       ${this.previewError ? `<div class="agent-ws-status is-error" role="alert">${escapeHtml(this.previewError)}</div>` : ''}
 
       <div class="agent-ws-form-actions">
@@ -1243,9 +1594,15 @@ export class ClusterWorkbenchPanel {
       const next = (ev.target as HTMLSelectElement).value as SlurmToolkitId;
       const prevPartition = this.draft.partition;
       const prevAccount = this.draft.account;
+      const prevQos = this.draft.qos;
+      const prevModules = this.draft.modules;
+      const prevConda = this.draft.condaEnv;
       this.draft = createDefaultSbatchDraft(next);
       if (prevPartition) this.draft.partition = prevPartition;
       if (prevAccount) this.draft.account = prevAccount;
+      if (prevQos) this.draft.qos = prevQos;
+      if (prevModules) this.draft.modules = prevModules;
+      if (prevConda) this.draft.condaEnv = prevConda;
       this.invalidatePreview();
       this.render();
     });
@@ -1277,29 +1634,41 @@ export class ClusterWorkbenchPanel {
     const bindText = (field: keyof SbatchFormDraft, attr: string) => {
       card.querySelector<HTMLInputElement>(`[data-cluster-field="${attr}"]`)?.addEventListener('input', (ev) => {
         (this.draft as unknown as Record<string, string>)[field] = (ev.target as HTMLInputElement).value;
+        if (field === 'partition') {
+          this.partitionUserEdited = true;
+        }
         syncDraftEditedState();
       });
     };
     const bindNum = (field: keyof SbatchFormDraft, attr: string) => {
       card.querySelector<HTMLInputElement>(`[data-cluster-field="${attr}"]`)?.addEventListener('input', (ev) => {
         const raw = (ev.target as HTMLInputElement).value.trim();
-        const parsed = raw === '' ? Number.NaN : Number(raw);
-        (this.draft as unknown as Record<string, number>)[field] = Number.isFinite(parsed)
-          ? parsed
-          : Number.NaN;
+        if (!raw) {
+          (this.draft as unknown as Record<string, number>)[field] = Number.NaN;
+        } else {
+          const parsed = Number(raw);
+          (this.draft as unknown as Record<string, number>)[field] = Number.isInteger(parsed)
+            ? parsed
+            : Number.NaN;
+        }
         syncDraftEditedState();
       });
     };
 
     bindText('jobName', 'jobName');
     bindText('partition', 'partition');
+    bindText('qos', 'qos');
     bindText('account', 'account');
     bindText('gpuType', 'gpuType');
     bindText('walltime', 'walltime');
     bindText('outputDir', 'outputDir');
+    bindText('workingDir', 'workingDir');
+    bindText('modules', 'modules');
+    bindText('condaEnv', 'condaEnv');
     bindText('inputPath', 'inputPath');
     bindText('pythonCommand', 'pythonCommand');
     bindNum('nodes', 'nodes');
+    bindNum('ntasksPerNode', 'ntasksPerNode');
     bindNum('cpusPerTask', 'cpusPerTask');
     bindNum('memGb', 'memGb');
     bindNum('gpus', 'gpus');
@@ -1326,11 +1695,12 @@ export class ClusterWorkbenchPanel {
 
     card.querySelector<HTMLInputElement>('[data-cluster-confirm-check]')?.addEventListener('change', (ev) => {
       this.confirmChecked = (ev.target as HTMLInputElement).checked;
+      // Update submit button state in-place without rebuilding DOM so keyboard focus remains on the checkbox.
       const submitEl = card.querySelector<HTMLButtonElement>('[data-cluster-submit-btn]');
       if (submitEl) {
-        const slurmReady = Boolean(this.status?.binaries.sbatch);
-        const ready = slurmReady && this.hasCurrentPreview() && this.confirmChecked && !this.submitting;
-        submitEl.disabled = !ready;
+        const currentPreview = this.hasCurrentPreview();
+        const canSub = Boolean(this.status?.binaries.sbatch) && currentPreview && this.confirmChecked && !this.submitting;
+        submitEl.disabled = !canSub;
       }
     });
 

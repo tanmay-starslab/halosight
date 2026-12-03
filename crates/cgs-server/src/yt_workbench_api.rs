@@ -14,7 +14,10 @@
 use crate::{
     pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES},
     resolve_python_executable,
-    security::{allowed_data_roots, sanitized_path_label, validate_confined_local_path},
+    security::{
+        allowed_data_roots, is_within_allowed_roots, sanitized_path_label,
+        validate_confined_local_path,
+    },
     AppState,
 };
 use axum::{
@@ -454,6 +457,60 @@ fn validate_field_ident(s: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_alias_ident(s: &str) -> Result<(), String> {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 48 {
+        return Err("Derived field alias must be 1..48 characters".into());
+    }
+    let mut chars = t.chars();
+    let first = chars.next().unwrap_or(' ');
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(format!("Invalid derived field alias '{t}'"));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("Invalid derived field alias '{t}'"));
+    }
+    Ok(())
+}
+
+fn validate_unit_str(s: &str, label: &str) -> Result<(), String> {
+    if s.len() > 64 {
+        return Err(format!("{label} exceeds 64 character limit"));
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err(format!("{label} contains control characters"));
+    }
+    Ok(())
+}
+
+fn validate_center_value(val: &serde_json::Value, label: &str) -> Result<(), String> {
+    match val {
+        serde_json::Value::String(s) => {
+            if matches!(s.as_str(), "c" | "center" | "max" | "min") {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label} must be 'c', 'center', 'max', 'min', or a finite 3-float array"
+                ))
+            }
+        }
+        serde_json::Value::Array(arr) if arr.len() == 3 => {
+            for elem in arr {
+                let Some(v) = elem.as_f64() else {
+                    return Err(format!("{label} array elements must be finite numbers"));
+                };
+                if !v.is_finite() {
+                    return Err(format!("{label} coordinates must be finite"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "{label} must be 'c', 'center', 'max', 'min', or a finite 3-float array"
+        )),
+    }
+}
+
 pub fn validate_container_ast(node: &YtContainerAst) -> Result<(), String> {
     let mut total_nodes = 0usize;
     fn walk(n: &YtContainerAst, depth: usize, total: &mut usize) -> Result<(), String> {
@@ -470,18 +527,37 @@ pub fn validate_container_ast(node: &YtContainerAst) -> Result<(), String> {
         }
         match n {
             YtContainerAst::AllData {} => Ok(()),
-            YtContainerAst::Sphere { radius, .. } => {
+            YtContainerAst::Sphere {
+                center,
+                center_units,
+                radius,
+                radius_units,
+            } => {
+                validate_center_value(center, "Sphere center")?;
+                if let Some(cu) = center_units {
+                    validate_unit_str(cu, "Sphere center_units")?;
+                }
+                validate_unit_str(radius_units, "Sphere radius_units")?;
                 if !radius.is_finite() || *radius <= 0.0 {
                     return Err("Sphere radius must be positive and finite".into());
                 }
                 Ok(())
             }
             YtContainerAst::Disk {
+                center,
+                center_units,
                 normal,
                 radius,
+                radius_units,
                 height,
-                ..
+                height_units,
             } => {
+                validate_center_value(center, "Disk center")?;
+                if let Some(cu) = center_units {
+                    validate_unit_str(cu, "Disk center_units")?;
+                }
+                validate_unit_str(radius_units, "Disk radius_units")?;
+                validate_unit_str(height_units, "Disk height_units")?;
                 if !normal.iter().all(|v| v.is_finite())
                     || normal.iter().map(|v| v * v).sum::<f64>() <= 0.0
                 {
@@ -495,8 +571,9 @@ pub fn validate_container_ast(node: &YtContainerAst) -> Result<(), String> {
             YtContainerAst::Box {
                 left_edge,
                 right_edge,
-                ..
+                units,
             } => {
+                validate_unit_str(units, "Box units")?;
                 if !left_edge.iter().all(|v| v.is_finite())
                     || !right_edge.iter().all(|v| v.is_finite())
                 {
@@ -512,8 +589,9 @@ pub fn validate_container_ast(node: &YtContainerAst) -> Result<(), String> {
             YtContainerAst::Ray {
                 start_point,
                 end_point,
-                ..
+                units,
             } => {
+                validate_unit_str(units, "Ray units")?;
                 if !start_point.iter().all(|v| v.is_finite())
                     || !end_point.iter().all(|v| v.is_finite())
                 {
@@ -530,7 +608,12 @@ pub fn validate_container_ast(node: &YtContainerAst) -> Result<(), String> {
                 }
                 Ok(())
             }
-            YtContainerAst::OrthoRay { axis, coords, .. } => {
+            YtContainerAst::OrthoRay {
+                axis,
+                coords,
+                units,
+            } => {
+                validate_unit_str(units, "ortho_ray units")?;
                 if !matches!(axis.as_str(), "x" | "y" | "z" | "0" | "1" | "2") {
                     return Err("ortho_ray axis must be one of x, y, z".into());
                 }
@@ -634,6 +717,15 @@ pub fn validate_execute_request(req: &YtExecuteRequest) -> Result<(), String> {
         if !matches!(df.sampling_type.as_str(), "local" | "cell" | "particle") {
             return Err("sampling_type must be local, cell, or particle".into());
         }
+        validate_unit_str(&df.units, "derived field units")?;
+        if df.aliases.len() > 12 {
+            return Err("Derived field supports at most 12 aliases".into());
+        }
+        for (alias, fpair) in &df.aliases {
+            validate_alias_ident(alias)?;
+            validate_field_ident(&fpair[0], "derived field alias ftype")?;
+            validate_field_ident(&fpair[1], "derived field alias fname")?;
+        }
     }
 
     let mode = req.plot.mode.trim().to_ascii_lowercase();
@@ -645,6 +737,57 @@ pub fn validate_execute_request(req: &YtExecuteRequest) -> Result<(), String> {
     }
     validate_field_ident(&req.plot.field[0], "plot field type")?;
     validate_field_ident(&req.plot.field[1], "plot field name")?;
+    if let Some(ref xf) = req.plot.x_field {
+        validate_field_ident(&xf[0], "plot x_field type")?;
+        validate_field_ident(&xf[1], "plot x_field name")?;
+    }
+    if let Some(ref yf) = req.plot.y_field {
+        validate_field_ident(&yf[0], "plot y_field type")?;
+        validate_field_ident(&yf[1], "plot y_field name")?;
+    }
+    if let Some(ref zf) = req.plot.z_field {
+        validate_field_ident(&zf[0], "plot z_field type")?;
+        validate_field_ident(&zf[1], "plot z_field name")?;
+    }
+    if let Some(ref wf) = req.plot.weight_field {
+        validate_field_ident(&wf[0], "plot weight_field type")?;
+        validate_field_ident(&wf[1], "plot weight_field name")?;
+    }
+    if let Some(ref center) = req.plot.center {
+        validate_center_value(center, "plot center")?;
+    }
+    if let Some(ref cu) = req.plot.center_units {
+        validate_unit_str(cu, "plot center_units")?;
+    }
+    if let Some(w) = req.plot.width {
+        if !w.is_finite() || w <= 0.0 {
+            return Err("plot width must be positive and finite".into());
+        }
+    }
+    if let Some(ref wu) = req.plot.width_units {
+        validate_unit_str(wu, "plot width_units")?;
+    }
+    if let Some(ref ptype) = req.plot.ptype {
+        validate_field_ident(ptype, "plot ptype")?;
+    }
+    if req.plot.annotations.len() > 16 {
+        return Err("plot annotations supports at most 16 items".into());
+    }
+    for ann in &req.plot.annotations {
+        if !matches!(
+            ann.as_str(),
+            "grids"
+                | "velocity"
+                | "magnetic_field"
+                | "particles"
+                | "timestamp"
+                | "scale"
+                | "sphere"
+                | "contour"
+        ) {
+            return Err(format!("Unsupported plot annotation '{ann}'"));
+        }
+    }
     if !matches!(req.plot.axis.as_str(), "x" | "y" | "z" | "0" | "1" | "2") {
         return Err("plot axis must be x, y, or z".into());
     }
@@ -829,7 +972,27 @@ fn worker_manager() -> Arc<YtWorkerManager> {
 // Dataset Auto-Detection Hints for Local Browser
 // ---------------------------------------------------------------------------
 
+fn path_confined_if_roots(path: &Path, allowed_roots: Option<&[PathBuf]>) -> bool {
+    let Some(roots) = allowed_roots else {
+        return true;
+    };
+    match std::fs::canonicalize(path) {
+        Ok(canon) => is_within_allowed_roots(&canon, roots),
+        Err(_) => false,
+    }
+}
+
 pub fn detect_yt_dataset_hint(entry_path: &Path) -> Option<YtDatasetHint> {
+    detect_yt_dataset_hint_confined(entry_path, None)
+}
+
+pub fn detect_yt_dataset_hint_confined(
+    entry_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Option<YtDatasetHint> {
+    if !path_confined_if_roots(entry_path, allowed_roots) {
+        return None;
+    }
     let name = entry_path.file_name()?.to_str()?;
     let low = name.to_ascii_lowercase();
 
@@ -838,7 +1001,7 @@ pub fn detect_yt_dataset_hint(entry_path: &Path) -> Option<YtDatasetHint> {
         if let Some(suffix) = name.strip_prefix("output_") {
             if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
                 let info = entry_path.join(format!("info_{suffix}.txt"));
-                if info.is_file() {
+                if path_confined_if_roots(&info, allowed_roots) && info.is_file() {
                     return Some(YtDatasetHint {
                         detected: true,
                         code: "RAMSES".into(),
@@ -855,7 +1018,11 @@ pub fn detect_yt_dataset_hint(entry_path: &Path) -> Option<YtDatasetHint> {
         {
             let param = entry_path.join(name);
             let hier = entry_path.join(format!("{name}.hierarchy"));
-            if param.is_file() && hier.is_file() {
+            if path_confined_if_roots(&param, allowed_roots)
+                && path_confined_if_roots(&hier, allowed_roots)
+                && param.is_file()
+                && hier.is_file()
+            {
                 return Some(YtDatasetHint {
                     detected: true,
                     code: "Enzo".into(),
@@ -865,7 +1032,13 @@ pub fn detect_yt_dataset_hint(entry_path: &Path) -> Option<YtDatasetHint> {
             }
         }
         // Nyx / AMReX: pltXXXXX/Header + Level_0
-        if entry_path.join("Header").is_file() && entry_path.join("Level_0").is_dir() {
+        let header = entry_path.join("Header");
+        let level0 = entry_path.join("Level_0");
+        if path_confined_if_roots(&header, allowed_roots)
+            && path_confined_if_roots(&level0, allowed_roots)
+            && header.is_file()
+            && level0.is_dir()
+        {
             return Some(YtDatasetHint {
                 detected: true,
                 code: "Nyx".into(),
@@ -878,6 +1051,9 @@ pub fn detect_yt_dataset_hint(entry_path: &Path) -> Option<YtDatasetHint> {
             if let Ok(rd) = std::fs::read_dir(entry_path) {
                 for sub in rd.flatten() {
                     let p = sub.path();
+                    if !path_confined_if_roots(&p, allowed_roots) {
+                        continue;
+                    }
                     if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
                         if n.ends_with(".0.hdf5") || n.ends_with(".0.h5") {
                             let code = if n.to_ascii_lowercase().starts_with("snapshot_") {
@@ -1031,80 +1207,78 @@ pub async fn yt_workbench_browse_handler(
     State(state): State<AppState>,
     Query(q): Query<BrowseQuery>,
 ) -> Response {
-    let roots = allowed_data_roots(Some(state.cache.root()), true);
-    let target_dir = match q.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => match validate_confined_local_path(raw, &roots, true) {
-            Ok(p) => p,
-            Err(msg) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": msg })),
-                )
-                    .into_response();
-            }
-        },
-        None => match roots.first() {
-            Some(r) => r.clone(),
-            None => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({ "error": "No allowed data roots configured" })),
-                )
-                    .into_response();
-            }
-        },
-    };
+    let cache_root = state.cache.root().to_path_buf();
+    let requested_path = q.path.clone();
 
-    if !target_dir.is_dir() {
-        let label = sanitized_path_label(&target_dir);
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("'{label}' is not a directory") })),
-        )
-            .into_response();
-    }
+    let browse_result = tokio::task::spawn_blocking(move || -> Result<YtBrowseResponse, String> {
+        let roots = allowed_data_roots(Some(&cache_root), true);
+        let target_dir = match requested_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => validate_confined_local_path(raw, &roots, true)?,
+            None => roots
+                .first()
+                .cloned()
+                .ok_or_else(|| "No allowed data roots configured".to_string())?,
+        };
 
-    let mut entries = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&target_dir) {
-        for entry in rd.flatten().take(250) {
-            let p = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let hint = detect_yt_dataset_hint(&p);
-            entries.push(YtBrowseEntry {
-                name,
-                path: p.to_string_lossy().into_owned(),
-                is_dir: meta.is_dir(),
-                size_bytes: if meta.is_file() { meta.len() } else { 0 },
-                yt_dataset_hint: hint,
-            });
+        if !target_dir.is_dir() {
+            let label = sanitized_path_label(&target_dir);
+            return Err(format!("'{label}' is not a directory"));
         }
-    }
-    entries.sort_by(|a, b| {
-        b.yt_dataset_hint
-            .is_some()
-            .cmp(&a.yt_dataset_hint.is_some())
-            .then_with(|| b.is_dir.cmp(&a.is_dir))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
 
-    let parent_path = target_dir.parent().and_then(|parent| {
-        if roots.iter().any(|r| parent.starts_with(r)) {
-            Some(parent.to_string_lossy().into_owned())
-        } else {
-            None
+        let mut entries = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&target_dir) {
+            for entry in rd.flatten().take(250) {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let sym_meta = match std::fs::symlink_metadata(&p) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if sym_meta.file_type().is_symlink() {
+                    // Never traverse or expose symlinks escaping allowed data roots
+                    match std::fs::canonicalize(&p) {
+                        Ok(canon) if is_within_allowed_roots(&canon, &roots) => {}
+                        _ => continue,
+                    }
+                }
+                let meta = match std::fs::metadata(&p) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let hint = detect_yt_dataset_hint_confined(&p, Some(&roots));
+                entries.push(YtBrowseEntry {
+                    name,
+                    path: p.to_string_lossy().into_owned(),
+                    is_dir: meta.is_dir(),
+                    size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                    yt_dataset_hint: hint,
+                });
+            }
         }
-    });
+        entries.sort_by(|a, b| {
+            b.yt_dataset_hint
+                .is_some()
+                .cmp(&a.yt_dataset_hint.is_some())
+                .then_with(|| b.is_dir.cmp(&a.is_dir))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
 
-    (
-        StatusCode::OK,
-        Json(YtBrowseResponse {
+        let parent_path = target_dir.parent().and_then(|parent| {
+            if roots.iter().any(|r| parent.starts_with(r)) {
+                Some(parent.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        });
+
+        Ok(YtBrowseResponse {
             current_path: target_dir.to_string_lossy().into_owned(),
             parent_path,
             roots: roots
@@ -1112,9 +1286,23 @@ pub async fn yt_workbench_browse_handler(
                 .map(|r| r.to_string_lossy().into_owned())
                 .collect(),
             entries,
-        }),
-    )
-        .into_response()
+        })
+    })
+    .await;
+
+    match browse_result {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Directory browse task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 fn map_worker_response(val: serde_json::Value) -> Response {
@@ -1536,5 +1724,108 @@ mod tests {
         assert_eq!(browse_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browse_and_hint_reject_symlinks_escaping_allowed_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (allowed, state) = make_temp_state();
+        let outside = std::env::temp_dir().join(format!(
+            "cgs-yt-outside-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ramses_out = outside.join("output_00001");
+        std::fs::create_dir_all(&ramses_out).unwrap();
+        std::fs::write(ramses_out.join("info_00001.txt"), b"ncpu = 1").unwrap();
+
+        let escape_link = allowed.join("output_00001");
+        symlink(&ramses_out, &escape_link).unwrap();
+
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+        assert!(
+            detect_yt_dataset_hint_confined(&escape_link, Some(&roots)).is_none(),
+            "Symlink escaping allowed root must not return a dataset hint"
+        );
+
+        // Symlink to /etc (guaranteed outside allowed_data_roots) must be filtered out by /browse
+        let sys_escape_link = allowed.join("etc_escape");
+        symlink("/etc", &sys_escape_link).unwrap();
+
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/yt-workbench/browse?path={}", allowed.display()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let entries = body["entries"].as_array().unwrap();
+        assert!(
+            !entries.iter().any(|e| e["name"] == "etc_escape"),
+            "Escaping symlink must be filtered out of browse entries"
+        );
+
+        let _ = std::fs::remove_dir_all(&allowed);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn validate_execute_request_enforces_center_units_aliases_and_plot_bounds() {
+        let mut req = YtExecuteRequest {
+            dataset_id: Some("ds-1".into()),
+            path: None,
+            container: YtContainerAst::Sphere {
+                center: serde_json::json!("bad_center"),
+                center_units: None,
+                radius: 0.25,
+                radius_units: "code_length".into(),
+            },
+            derived_fields: vec![],
+            plot: YtPlotSpec::default(),
+        };
+        assert!(validate_execute_request(&req).is_err());
+
+        req.container = YtContainerAst::Sphere {
+            center: serde_json::json!([0.5, 0.5, 0.5]),
+            center_units: Some("kpc".into()),
+            radius: 0.25,
+            radius_units: "kpc".into(),
+        };
+        assert!(validate_execute_request(&req).is_ok());
+
+        // Bad alias identifier
+        req.derived_fields = vec![YtDerivedFieldSpec {
+            ftype: "gas".into(),
+            name: "test_f".into(),
+            formula: "1.0".into(),
+            units: "dimensionless".into(),
+            aliases: BTreeMap::from([("123bad".into(), ["gas".into(), "density".into()])]),
+            sampling_type: "local".into(),
+        }];
+        assert!(validate_execute_request(&req).is_err());
+
+        // Non-positive plot width
+        req.derived_fields.clear();
+        req.plot.width = Some(-10.0);
+        assert!(validate_execute_request(&req).is_err());
+
+        // Disallowed annotation
+        req.plot.width = Some(50.0);
+        req.plot.annotations = vec!["exec_shell".into()];
+        assert!(validate_execute_request(&req).is_err());
+
+        req.plot.annotations = vec!["grids".into(), "scale".into()];
+        assert!(validate_execute_request(&req).is_ok());
     }
 }

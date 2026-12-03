@@ -60,6 +60,7 @@ MAX_CONTAINER_DEPTH = 6
 MAX_CONTAINER_NODES = 16
 MAX_DERIVED_FIELDS = 16
 MAX_FRB_JSON_DIM = 128
+MAX_POW_EXPONENT = 100.0
 LRU_CAPACITY = 3
 DEFAULT_MAX_RSS_MB = 8192
 
@@ -90,7 +91,7 @@ WHITELISTED_FUNC_NAMES = frozenset(
     }
 )
 BUILTIN_CONSTANT_NAMES = frozenset(
-    {"k_B", "m_p", "m_e", "G", "c", "M_sun", "Z_sun", "pi"}
+    {"k_B", "m_p", "m_e", "G", "c", "M_sun", "Z_sun", "pi", "rho_0"}
 )
 
 ALLOWED_ANNOTATIONS = frozenset(
@@ -127,6 +128,16 @@ def _pkg_version(name: str) -> Optional[str]:
 
 
 def _get_rss_mb() -> float:
+    # Prefer current resident set size (VmRSS) on Linux over lifetime peak ru_maxrss
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(float(parts[1]) / 1024.0, 2)
+    except OSError:
+        pass
     try:
         usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         # On Linux ru_maxrss is in KiB; on macOS it is in bytes.
@@ -172,7 +183,9 @@ def validate_confined_path(
         ) from exc
 
     roots: List[Path] = []
-    if allowed_roots:
+    confinement_requested = False
+    if allowed_roots is not None:
+        confinement_requested = True
         for r in allowed_roots:
             try:
                 rc = Path(os.path.expanduser(r)).resolve(strict=True)
@@ -183,6 +196,7 @@ def validate_confined_path(
     else:
         env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
         if env_roots:
+            confinement_requested = True
             for r in env_roots.split(os.pathsep):
                 r = r.strip()
                 if not r:
@@ -193,6 +207,12 @@ def validate_confined_path(
                         roots.append(rc)
                 except OSError:
                     continue
+
+    if confinement_requested and not roots:
+        raise WorkerError(
+            "PATH_CONFINEMENT",
+            "No valid allowed data roots configured",
+        )
 
     if roots:
         inside = False
@@ -317,6 +337,7 @@ def _build_math_env(np: Any, unyt: Any) -> Tuple[Dict[str, Any], Dict[str, Calla
         "M_sun": unyt.Msun_cgs,
         "Z_sun": unyt.unyt_quantity(0.0127, "dimensionless"),
         "pi": math.pi,
+        "rho_0": unyt.unyt_quantity(1e-28, "g/cm**3"),
     }
     funcs: Dict[str, Callable] = {
         "abs": np.abs,
@@ -373,7 +394,37 @@ def evaluate_ast_safe(
             if isinstance(node.op, ast.Div):
                 return left / right
             if isinstance(node.op, ast.Pow):
-                return left**right
+                # Enforce strict exponent bound & avoid Python bignum DoS (e.g. 9**9**9)
+                raw_exp = getattr(right, "v", right)
+                if isinstance(raw_exp, (int, float)):
+                    if not math.isfinite(float(raw_exp)) or abs(float(raw_exp)) > MAX_POW_EXPONENT:
+                        raise WorkerError(
+                            "INVALID_FIELD",
+                            f"Exponent magnitude exceeds safe bound ({int(MAX_POW_EXPONENT)})",
+                        )
+                else:
+                    try:
+                        import numpy as _np
+
+                        exp_arr = _np.asarray(raw_exp, dtype=float)
+                        if not _np.all(_np.isfinite(exp_arr)) or _np.any(_np.abs(exp_arr) > MAX_POW_EXPONENT):
+                            raise WorkerError(
+                                "INVALID_FIELD",
+                                f"Exponent magnitude exceeds safe bound ({int(MAX_POW_EXPONENT)})",
+                            )
+                    except WorkerError:
+                        raise
+                    except Exception as exc:
+                        raise WorkerError("INVALID_FIELD", f"Invalid exponent: {exc}") from exc
+                if isinstance(left, int):
+                    left = float(left)
+                try:
+                    res = left**right
+                except OverflowError as exc:
+                    raise WorkerError("INVALID_FIELD", "Arithmetic overflow in exponentiation") from exc
+                if isinstance(res, (int, float)) and not math.isfinite(float(res)):
+                    raise WorkerError("INVALID_FIELD", "Non-finite result in exponentiation")
+                return res
             if isinstance(node.op, ast.Mod):
                 return left % right
             raise WorkerError("INVALID_FIELD", "Unsupported binary op")
@@ -486,11 +537,25 @@ def _validate_container_ast_limits(node: Any) -> None:
     _walk(node, 1)
 
 
-def _resolve_center(ds: Any, center_spec: Any, units: Optional[str]) -> Any:
+def _resolve_center(
+    ds: Any,
+    center_spec: Any,
+    units: Optional[str],
+    fallback_field: Optional[Tuple[str, str]] = None,
+) -> Any:
     if center_spec is None or center_spec == "c" or center_spec == "center":
         return ds.domain_center
     if center_spec in ("max", "min"):
-        return center_spec
+        known = set(getattr(ds, "derived_field_list", [])) | set(getattr(ds, "field_list", []))
+        target_field = ("gas", "density") if ("gas", "density") in known else fallback_field
+        if target_field is not None and target_field in known:
+            try:
+                if center_spec == "max":
+                    return ds.find_max(target_field)[1]
+                return ds.find_min(target_field)[1]
+            except Exception:
+                return ds.domain_center
+        return ds.domain_center
     if isinstance(center_spec, (list, tuple)) and len(center_spec) == 3:
         vals = [float(v) for v in center_spec]
         if not all(math.isfinite(v) for v in vals):
@@ -499,6 +564,15 @@ def _resolve_center(ds: Any, center_spec: Any, units: Optional[str]) -> Any:
             return ds.arr(vals, units)
         return vals
     raise WorkerError("INVALID_CONTAINER", f"Unsupported center spec: {center_spec!r}")
+
+
+def _in_plane_axes(axis: Any) -> Tuple[int, int, str, str]:
+    """Return (ax_x_idx, ax_y_idx, x_label, y_label) for a slice/projection/particle axis."""
+    if axis in ("x", 0):
+        return (1, 2, "y", "z")
+    if axis in ("y", 1):
+        return (2, 0, "z", "x")
+    return (0, 1, "x", "y")
 
 
 def _resolve_quantity(ds: Any, value: Any, units: Optional[str]) -> Any:
@@ -1052,13 +1126,15 @@ def generate_reproducible_script(
                 f"@yt.derived_field(name=({ft!r}, {fn!r}), units={units!r}, "
                 f"sampling_type={stype!r}, force_override=True)"
             )
-            lines.append(f"def _{fn}(field, data):")
+            safe_fn = re.sub(r"[^A-Za-z0-9_]", "_", fn)
+            lines.append(f"def _{safe_fn}(field, data):")
             for alias, fspec in aliases.items():
                 aft, afn = _validate_field_tuple(fspec)
                 lines.append(f"    {alias} = data[({aft!r}, {afn!r})]")
             lines.append("    k_B, m_p, m_e = unyt.kb_cgs, unyt.mp_cgs, unyt.me_cgs")
             lines.append("    G, c, M_sun = unyt.G_cgs, unyt.c_cgs, unyt.Msun_cgs")
             lines.append("    Z_sun, pi = unyt.unyt_quantity(0.0127, 'dimensionless'), np.pi")
+            lines.append("    rho_0 = unyt.unyt_quantity(1e-28, 'g/cm**3')")
             lines.append("    abs, sqrt, exp, log, log10, log2 = np.abs, np.sqrt, np.exp, np.log, np.log10, np.log2")
             lines.append("    sin, cos, tan, arcsin, arccos, arctan, arctan2 = np.sin, np.cos, np.tan, np.arcsin, np.arccos, np.arctan, np.arctan2")
             lines.append("    minimum, maximum, clip, where = np.minimum, np.maximum, np.clip, np.where")
@@ -1121,9 +1197,10 @@ def generate_reproducible_script(
         lines.append("p.save('halosight_yt_phase2d.png')")
     elif mode == "particle":
         ptype = str(plot_spec.get("ptype", "all"))
+        _, _, ax_x_lbl, ax_y_lbl = _in_plane_axes(axis)
         lines.append(
-            f"p = yt.ParticlePlot(ds, ({ptype!r}, 'particle_position_x'), "
-            f"({ptype!r}, 'particle_position_y'), data_source={c_var})"
+            f"p = yt.ParticlePlot(ds, ({ptype!r}, 'particle_position_{ax_x_lbl}'), "
+            f"({ptype!r}, 'particle_position_{ax_y_lbl}'), data_source={c_var})"
         )
         lines.append("p.save('halosight_yt_particle.png')")
     else:
@@ -1175,16 +1252,19 @@ class YtWorkbenchWorker:
         self._datasets: "collections.OrderedDict[str, Tuple[Any, str, str]]" = (
             collections.OrderedDict()
         )
+        self._user_derived_fields: Dict[str, List[Tuple[str, str]]] = {}
         self.max_rss_mb = int(os.environ.get("CGS_YT_MAX_RSS_MB", str(DEFAULT_MAX_RSS_MB)))
 
     def _evict_if_needed(self) -> None:
         while len(self._datasets) >= self.lru_capacity:
-            _, (old_ds, _, _) = self._datasets.popitem(last=False)
+            old_id, (old_ds, _, _) = self._datasets.popitem(last=False)
+            self._user_derived_fields.pop(old_id, None)
             with contextlib.suppress(Exception):
                 old_ds.close()
             gc.collect()
         if _get_rss_mb() > self.max_rss_mb and len(self._datasets) > 1:
-            _, (old_ds, _, _) = self._datasets.popitem(last=False)
+            old_id, (old_ds, _, _) = self._datasets.popitem(last=False)
+            self._user_derived_fields.pop(old_id, None)
             with contextlib.suppress(Exception):
                 old_ds.close()
             gc.collect()
@@ -1347,6 +1427,7 @@ class YtWorkbenchWorker:
         ds_id = str(params.get("dataset_id", "")).strip()
         if ds_id in self._datasets:
             ds, _, _ = self._datasets.pop(ds_id)
+            self._user_derived_fields.pop(ds_id, None)
             with contextlib.suppress(Exception):
                 ds.close()
             gc.collect()
@@ -1379,7 +1460,23 @@ class YtWorkbenchWorker:
             )
 
         derived_fields = params.get("derived_fields") or []
+        prev_user_fields = self._user_derived_fields.get(ds_id, [])
+        next_keys = {
+            (str(df.get("ftype", "gas")).strip() or "gas", str(df.get("name", "")).strip())
+            for df in derived_fields
+            if isinstance(df, dict) and str(df.get("name", "")).strip()
+        }
+        for stale_key in prev_user_fields:
+            if stale_key not in next_keys:
+                with contextlib.suppress(Exception):
+                    ds.field_info.pop(stale_key, None)
+                with contextlib.suppress(Exception):
+                    if stale_key in ds.derived_field_list:
+                        ds.derived_field_list.remove(stale_key)
         registered_fields = _register_derived_fields(ds, derived_fields, unyt, np)
+        self._user_derived_fields[ds_id] = [
+            (r["field"][0], r["field"][1]) for r in registered_fields
+        ]
 
         container_ast = params.get("container") or {"kind": "all_data"}
         _validate_container_ast_limits(container_ast)
@@ -1425,10 +1522,11 @@ class YtWorkbenchWorker:
         width_units = str(plot_spec.get("width_units", "code_length")).strip() or "code_length"
         width_arg = (float(width_val), width_units) if width_val is not None else None
         center_arg = (
-            _resolve_center(ds, plot_spec.get("center"), plot_spec.get("center_units"))
+            _resolve_center(ds, plot_spec.get("center"), plot_spec.get("center_units"), fallback_field=field)
             if plot_spec.get("center") is not None
             else ds.domain_center
         )
+        ax_x_idx, ax_y_idx, ax_x_lbl, ax_y_lbl = _in_plane_axes(axis)
 
         png_base64: Optional[str] = None
         frb_payload: Optional[Dict[str, Any]] = None
@@ -1438,20 +1536,24 @@ class YtWorkbenchWorker:
         with contextlib.redirect_stdout(sys.stderr):
             if mode == "slice":
                 slc = ds.slice(axis, center_arg[0 if axis in ("x", 0) else (1 if axis in ("y", 1) else 2)], data_source=data_source)
-                w = ds.domain_width[0] if width_arg is None else ds.quan(width_arg[0], width_arg[1])
+                if width_arg is None:
+                    w: Any = (ds.domain_width[ax_x_idx], ds.domain_width[ax_y_idx])
+                    w_units = ds.domain_width.units
+                else:
+                    w = ds.quan(width_arg[0], width_arg[1])
+                    w_units = w.units
                 frb = slc.to_frb(w, resolution, center=center_arg)
                 img = frb[field]
                 z_units = str(img.units)
-                bounds = [float(b.in_units(w.units).v) for b in frb.bounds]
-                ax_labels = {"x": ("y", "z"), "y": ("z", "x"), "z": ("x", "y"), 0: ("y", "z"), 1: ("z", "x"), 2: ("x", "y")}[axis]
+                bounds = [float(b.in_units(w_units).v) for b in frb.bounds]
                 png_base64, vmin, vmax, axes_bounds = _render_matplotlib_2d(
                     img.v,
                     bounds[0],
                     bounds[1],
                     bounds[2],
                     bounds[3],
-                    f"{ax_labels[0]} [{w.units}]",
-                    f"{ax_labels[1]} [{w.units}]",
+                    f"{ax_x_lbl} [{w_units}]",
+                    f"{ax_y_lbl} [{w_units}]",
                     f"{field[1]} [{z_units}]",
                     f"Slice ({axis}) {field[0]}:{field[1]}",
                     colormap,
@@ -1468,10 +1570,10 @@ class YtWorkbenchWorker:
                     "xmax": bounds[1],
                     "ymin": bounds[2],
                     "ymax": bounds[3],
-                    "x_label": ax_labels[0],
-                    "y_label": ax_labels[1],
-                    "x_units": str(w.units),
-                    "y_units": str(w.units),
+                    "x_label": ax_x_lbl,
+                    "y_label": ax_y_lbl,
+                    "x_units": str(w_units),
+                    "y_units": str(w_units),
                     "z_units": z_units,
                     "vmin": vmin,
                     "vmax": vmax,
@@ -1488,20 +1590,24 @@ class YtWorkbenchWorker:
                     data_source=data_source,
                     method=yt_method,
                 )
-                w = ds.domain_width[0] if width_arg is None else ds.quan(width_arg[0], width_arg[1])
+                if width_arg is None:
+                    w = (ds.domain_width[ax_x_idx], ds.domain_width[ax_y_idx])
+                    w_units = ds.domain_width.units
+                else:
+                    w = ds.quan(width_arg[0], width_arg[1])
+                    w_units = w.units
                 frb = proj.to_frb(w, resolution, center=center_arg)
                 img = frb[field]
                 z_units = str(img.units)
-                bounds = [float(b.in_units(w.units).v) for b in frb.bounds]
-                ax_labels = {"x": ("y", "z"), "y": ("z", "x"), "z": ("x", "y"), 0: ("y", "z"), 1: ("z", "x"), 2: ("x", "y")}[axis]
+                bounds = [float(b.in_units(w_units).v) for b in frb.bounds]
                 png_base64, vmin, vmax, axes_bounds = _render_matplotlib_2d(
                     img.v,
                     bounds[0],
                     bounds[1],
                     bounds[2],
                     bounds[3],
-                    f"{ax_labels[0]} [{w.units}]",
-                    f"{ax_labels[1]} [{w.units}]",
+                    f"{ax_x_lbl} [{w_units}]",
+                    f"{ax_y_lbl} [{w_units}]",
                     f"{field[1]} [{z_units}]",
                     f"Projection ({method}, {axis}) {field[0]}:{field[1]}",
                     colormap,
@@ -1518,10 +1624,10 @@ class YtWorkbenchWorker:
                     "xmax": bounds[1],
                     "ymin": bounds[2],
                     "ymax": bounds[3],
-                    "x_label": ax_labels[0],
-                    "y_label": ax_labels[1],
-                    "x_units": str(w.units),
-                    "y_units": str(w.units),
+                    "x_label": ax_x_lbl,
+                    "y_label": ax_y_lbl,
+                    "x_units": str(w_units),
+                    "y_units": str(w_units),
                     "z_units": z_units,
                     "vmin": vmin,
                     "vmax": vmax,
@@ -1637,8 +1743,8 @@ class YtWorkbenchWorker:
                     "xmax": xmax,
                     "ymin": ymin,
                     "ymax": ymax,
-                    "x_label": x_field[1],
-                    "y_label": y_field[1],
+                    "x_label": f"log10({x_field[1]})" if x_log else x_field[1],
+                    "y_label": f"log10({y_field[1]})" if y_log else y_field[1],
                     "x_units": str(prof.x.units),
                     "y_units": str(prof.y.units),
                     "z_units": str(prof[z_field].units),
@@ -1650,8 +1756,8 @@ class YtWorkbenchWorker:
 
             elif mode == "particle":
                 ptype = str(plot_spec.get("ptype", "all")).strip() or "all"
-                px_field = (ptype, "particle_position_x")
-                py_field = (ptype, "particle_position_y")
+                px_field = (ptype, f"particle_position_{ax_x_lbl}")
+                py_field = (ptype, f"particle_position_{ax_y_lbl}")
                 if px_field not in known_fields or py_field not in known_fields:
                     raise WorkerError(
                         "PLOT_ERROR",
@@ -1671,10 +1777,10 @@ class YtWorkbenchWorker:
                     float(xedges[-1]),
                     float(yedges[0]),
                     float(yedges[-1]),
-                    f"x [{data_source[px_field].units}]",
-                    f"y [{data_source[py_field].units}]",
+                    f"{ax_x_lbl} [{data_source[px_field].units}]",
+                    f"{ax_y_lbl} [{data_source[py_field].units}]",
                     f"{ptype} count",
-                    f"Particle Map ({ptype}, N={px.size})",
+                    f"Particle Map ({ptype}, {axis}, N={px.size})",
                     colormap,
                     log_scale,
                     zlim,
@@ -1689,8 +1795,8 @@ class YtWorkbenchWorker:
                     "xmax": float(xedges[-1]),
                     "ymin": float(yedges[0]),
                     "ymax": float(yedges[-1]),
-                    "x_label": "particle_position_x",
-                    "y_label": "particle_position_y",
+                    "x_label": px_field[1],
+                    "y_label": py_field[1],
                     "x_units": str(data_source[px_field].units),
                     "y_units": str(data_source[py_field].units),
                     "z_units": "count",

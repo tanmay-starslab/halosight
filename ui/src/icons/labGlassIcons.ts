@@ -1094,6 +1094,16 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
       <circle cx="13.6" cy="29.4" r="1.8" fill="#f472b6"/>
     `,
   },
+
+  'local-data-browser': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <path d="M11 16.5A2.5 2.5 0 0 1 13.5 14h6.2l2.6 2.8h12.2A2.5 2.5 0 0 1 37 19.3v13.2A2.5 2.5 0 0 1 34.5 35h-21A2.5 2.5 0 0 1 11 32.5v-16Z" fill="none" stroke="url(#${p}-fg1)" stroke-width="1.8" stroke-linejoin="round"/>
+      <line x1="16" y1="23" x2="29" y2="23" stroke="#7dd3fc" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="16" y1="27.5" x2="25" y2="27.5" stroke="#34d399" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="31.5" cy="28" r="2.4" fill="url(#${p}-fg2)"/>
+    `,
+  },
 };
 
 export const SCIENCE_LAB_GLASS_IDS: readonly string[] = Object.keys(LAB_GLASS_SPECS);

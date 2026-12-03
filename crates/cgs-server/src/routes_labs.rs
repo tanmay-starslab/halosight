@@ -12,7 +12,7 @@ use crate::{
     galactic_dynamics_api, galaxy_props_api, grb_afterglow_api,
     gw_smbh_api, habitability_api, history_api, igm_eor_api, interop_api, lensing_api, lss_bao_api, lya_mcrt_api,
     macro_api, mhd_api, ml_phase_space_api, mock_sps_api, morph_env_api, nebular_sed_api,
-    neutron_star_api, obs_api, outflows_api, pdr_astrochem_api, project_api, proto_disk_api,
+    neutron_star_api, obs_api, outflows_api, paper_package_api, pdr_astrochem_api, project_api, proto_disk_api,
     radio_api, regions_api, reionization_api, selection_api, shocks_api, starforge_api,
     stellar_evo_api, stellar_wind_api, substructure_api,
     svo_api, tap_archive_api, timeseries_api, tng_api, tng_spectra,
@@ -880,6 +880,12 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/export/fits-cube",
             post(fits_export_api::export_fits_cube_handler),
+        )
+        // Wave 74H: One-Click Reproducible Astrophysics Paper Package (.zip)
+        .route(
+            "/api/export/paper-package",
+            post(paper_package_api::export_paper_package_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         // Wave 65B: Planetary Habitability, Kopparapu+13 HZ, 1D Climate EBM & Tidal-Locking Studio
         .route(

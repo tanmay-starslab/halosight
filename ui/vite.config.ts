@@ -22,6 +22,25 @@ export default defineConfig({
           if (id.includes('src/data/catalog_901.json')) {
             return 'catalog-901';
           }
+          if (id.includes('src/lib/toolkitRegistry.ts')) {
+            return 'toolkit-registry';
+          }
+          if (id.includes('src/data/labsHubCatalog.ts')) {
+            return 'labs-catalog';
+          }
+          if (
+            id.includes('src/icons/toolkitGlassIcons.ts') ||
+            id.includes('src/icons/labGlassIcons.ts')
+          ) {
+            return 'glass-icons-lazy';
+          }
+          if (
+            id.includes('src/api/client.ts') ||
+            id.includes('src/api/tngClient.ts') ||
+            id.includes('src/api/analysisClient.ts')
+          ) {
+            return 'api-extended';
+          }
           return undefined;
         },
       },

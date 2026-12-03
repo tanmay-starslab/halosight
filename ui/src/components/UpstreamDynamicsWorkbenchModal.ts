@@ -453,7 +453,7 @@ export class UpstreamDynamicsWorkbenchModal {
     return this.overlay !== null && this.overlay.style.display !== 'none';
   }
 
-  public open(): void {
+  public open(options?: { skipAutoRun?: boolean }): void {
     if (!this.overlay) {
       this.mount();
     }
@@ -465,11 +465,28 @@ export class UpstreamDynamicsWorkbenchModal {
     if (!this.statusData) {
       void this.fetchStatus();
     }
-    if (!this.resultData && !this.isRunning) {
+    if (!options?.skipAutoRun && !this.resultData && !this.isRunning) {
       void this.runDynamics();
     } else {
+      this.renderShell();
       this.renderCanvas();
     }
+  }
+
+  public openWithPath(path: string): void {
+    const trimmed = path.trim();
+    if (!trimmed) {
+      this.open();
+      return;
+    }
+    this.icPathInputValue = trimmed;
+    this.resultData = null;
+    this.open({ skipAutoRun: true });
+    void this.loadInitialConditions().then((loaded) => {
+      if (loaded && !this.isRunning) {
+        void this.runDynamics();
+      }
+    });
   }
 
   public close(): void {
@@ -592,12 +609,12 @@ export class UpstreamDynamicsWorkbenchModal {
     }
   }
 
-  private async loadInitialConditions(): Promise<void> {
+  private async loadInitialConditions(): Promise<boolean> {
     const trimmed = this.icPathInputValue.trim();
     if (!trimmed) {
       this.errorBanner = 'Enter a local CSV or FITS path inside an allowed data root.';
       this.renderShell();
-      return;
+      return false;
     }
     this.icAbort?.abort();
     const ctrl = new AbortController();
@@ -607,6 +624,7 @@ export class UpstreamDynamicsWorkbenchModal {
     this.isLoadingIc = true;
     this.errorBanner = null;
     this.renderShell();
+    let ok = false;
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-dynamics/load-ic`, {
         method: 'POST',
@@ -631,6 +649,7 @@ export class UpstreamDynamicsWorkbenchModal {
       }));
       this.icLoadSummary = `Loaded ${loaded.count} stars from ${loaded.file_name} (${loaded.detected_frame})`;
       this.opts.onNotify?.('Initial conditions loaded', this.icLoadSummary);
+      ok = true;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (reqId !== this.icReqId) return;
@@ -642,6 +661,7 @@ export class UpstreamDynamicsWorkbenchModal {
         this.renderShell();
       }
     }
+    return ok;
   }
 
   private async runDynamics(): Promise<void> {

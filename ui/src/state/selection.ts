@@ -1,4 +1,4 @@
-import { API_BASE } from '../api/client';
+import { API_BASE } from '../api/coreClient';
 
 export type SelectionField =
   | 'log10_nh'
