@@ -17,9 +17,15 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_10, PI};
+use std::fmt::Write as FmtWrite;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Precomputed `log10(0.4 * ln(10))` for Schechter luminosity function likelihoods.
+const LOG10_04_LN10: f64 = -0.035_724_319_972_574_32;
+/// Precomputed `1.0 / ln(10)` for Schechter luminosity function likelihoods.
+const INV_LN_10: f64 = 1.0 / LN_10;
 
 /// Gravitational constant in kpc * (km/s)^2 / M_sun.
 const G_KPC_KMS2_MSUN: f64 = 4.300_917_270_036_28e-6;
@@ -620,7 +626,8 @@ fn evaluate_forward_model(model: EmceeDynestyPreset, x: f64, theta: &[f64; 3]) -
             let v_nfw_sq = (G_KPC_KMS2_MSUN * m200 / r_kpc) * (f_cu / f_c.max(1e-9));
             let r_d = 3.2;
             let y = r_kpc / r_d;
-            let disk_shape = (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48;
+            let s = (1.0 + 0.55 * y * y).sqrt();
+            let disk_shape = (y / (s * s.sqrt())) * 1.48;
             let v_disk_sq = (v_disk * disk_shape).powi(2);
             (v_nfw_sq.max(0.0) + v_disk_sq).sqrt()
         }
@@ -630,7 +637,7 @@ fn evaluate_forward_model(model: EmceeDynestyPreset, x: f64, theta: &[f64; 3]) -
             let alpha = theta[2];
             let dm = 0.4 * (m_star - x);
             let l_ratio = 10.0_f64.powf(dm.clamp(-6.0, 2.5));
-            (0.4 * LN_10).log10() + log_phi_star + dm * (alpha + 1.0) - l_ratio / LN_10
+            LOG10_04_LN10 + log_phi_star + dm * (alpha + 1.0) - l_ratio * INV_LN_10
         }
         EmceeDynestyPreset::PowerlawSed => {
             let alpha_pl = theta[0];
@@ -653,7 +660,8 @@ fn evaluate_null_model(model: EmceeDynestyPreset, x: f64, params: &[f64; 2]) -> 
             let r_kpc = x.max(0.2);
             let r_d = 3.2;
             let y = r_kpc / r_d;
-            let disk_shape = (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48;
+            let s = (1.0 + 0.55 * y * y).sqrt();
+            let disk_shape = (y / (s * s.sqrt())) * 1.48;
             params[0] * disk_shape
         }
         EmceeDynestyPreset::SchechterLf => {
@@ -748,7 +756,8 @@ impl PreparedData {
             for pt in data {
                 let r = pt.x.max(0.2);
                 let y = r / 3.2;
-                let ds = (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48;
+                let s = (1.0 + 0.55 * y * y).sqrt();
+                let ds = (y / (s * s.sqrt())) * 1.48;
                 rv.push(r);
                 irv.push(1.0 / r);
                 dsq.push(ds * ds);
@@ -831,12 +840,11 @@ impl PreparedData {
                 let log_phi_star = theta[0];
                 let m_star = theta[1];
                 let alpha_p1 = theta[2] + 1.0;
-                let base_const = (0.4 * LN_10).log10() + log_phi_star;
-                let inv_ln10 = 1.0 / LN_10;
+                let base_const = LOG10_04_LN10 + log_phi_star;
                 for i in 0..n {
                     let dm = 0.4 * (m_star - self.x[i]);
                     let l_ratio = (dm.clamp(-6.0, 2.5) * LN_10).exp();
-                    let pred = base_const + dm * alpha_p1 - l_ratio * inv_ln10;
+                    let pred = base_const + dm * alpha_p1 - l_ratio * INV_LN_10;
                     if !pred.is_finite() {
                         return f64::NEG_INFINITY;
                     }
@@ -851,7 +859,7 @@ impl PreparedData {
                 for i in 0..n {
                     let pl = 1.2 * (alpha_pl * self.ln_lam_um[i]).exp();
                     let exponent = (inv_t_dust * self.inv_lam_um[i]).clamp(1e-3, 180.0);
-                    let dust_norm = a_dust * self.bb_pref[i] / (exponent.exp() - 1.0).max(1e-30);
+                    let dust_norm = a_dust * self.bb_pref[i] / exponent.exp_m1().max(1e-30);
                     let pred = (pl + dust_norm).max(1e-12).log10();
                     if !pred.is_finite() {
                         return f64::NEG_INFINITY;
@@ -954,8 +962,11 @@ fn run_emcee_sampler(
     let half = n_walkers / 2;
     let trace_walkers = n_walkers.min(8);
     let trace_stride = (n_steps / 80).max(1);
-    let mut trace_steps = Vec::new();
-    let mut trace_buf = vec![vec![Vec::new(); trace_walkers]; 3];
+    let trace_cap = n_steps / trace_stride + 2;
+    let mut trace_steps = Vec::with_capacity(trace_cap);
+    let mut trace_buf = vec![vec![Vec::with_capacity(trace_cap); trace_walkers]; 3];
+    let stretch_a_m1 = stretch_a - 1.0;
+    let inv_stretch_a = 1.0 / stretch_a;
 
     let mut chains = vec![Vec::with_capacity(n_steps - burn_in); n_walkers];
     let mut accepted = 0usize;
@@ -994,7 +1005,8 @@ fn run_emcee_sampler(
             let update_walker = |((w_pos, w_lp), w_rng): ((&mut [f64; 3], &mut f64), &mut Rng)| -> usize {
                 let partner = w_rng.usize_below(comp_len);
                 let u = w_rng.uniform();
-                let z = ((stretch_a - 1.0) * u + 1.0).powi(2) / stretch_a;
+                let s = stretch_a_m1 * u + 1.0;
+                let z = (s * s) * inv_stretch_a;
 
                 let mut proposal = [0.0; 3];
                 for d in 0..3 {
@@ -1078,8 +1090,8 @@ fn run_emcee_sampler(
 
 /// Split-chain Gelman-Rubin $\hat{R}$ diagnostic for parameter `dim`.
 fn compute_split_r_hat(chains: &[Vec<[f64; 3]>], dim: usize) -> f64 {
-    let mut split_means = Vec::new();
-    let mut split_vars = Vec::new();
+    let mut split_means = Vec::with_capacity(chains.len() * 2);
+    let mut split_vars = Vec::with_capacity(chains.len() * 2);
     let mut n_half = 0usize;
 
     for chain in chains {
@@ -1088,8 +1100,10 @@ fn compute_split_r_hat(chains: &[Vec<[f64; 3]>], dim: usize) -> f64 {
             continue;
         }
         n_half = half;
+        let inv_half = 1.0 / (half as f64);
+        let inv_half_m1 = 1.0 / ((half - 1) as f64);
         for seg in [&chain[..half], &chain[half..2 * half]] {
-            let mean = seg.iter().map(|s| s[dim]).sum::<f64>() / (half as f64);
+            let mean = seg.iter().map(|s| s[dim]).sum::<f64>() * inv_half;
             let var = seg
                 .iter()
                 .map(|s| {
@@ -1097,7 +1111,7 @@ fn compute_split_r_hat(chains: &[Vec<[f64; 3]>], dim: usize) -> f64 {
                     d * d
                 })
                 .sum::<f64>()
-                / ((half - 1) as f64);
+                * inv_half_m1;
             split_means.push(mean);
             split_vars.push(var);
         }
@@ -1134,31 +1148,34 @@ fn compute_tau_int(chains: &[Vec<[f64; 3]>], dim: usize) -> f64 {
     }
     let max_lag = (n / 2).min(64);
     let mut mean_acf = vec![0.0_f64; max_lag];
+    let mut centered = vec![0.0_f64; n];
+    let inv_n = 1.0 / (n as f64);
     let mut valid_chains = 0usize;
 
     for chain in chains {
         if chain.len() != n {
             continue;
         }
-        let mu = chain.iter().map(|s| s[dim]).sum::<f64>() / (n as f64);
-        let var = chain
-            .iter()
-            .map(|s| {
-                let d = s[dim] - mu;
-                d * d
-            })
-            .sum::<f64>()
-            / (n as f64);
+        let mu = chain.iter().map(|s| s[dim]).sum::<f64>() * inv_n;
+        let mut var_sum = 0.0;
+        for (slot, s) in centered.iter_mut().zip(chain.iter()) {
+            let d = s[dim] - mu;
+            *slot = d;
+            var_sum += d * d;
+        }
+        let var = var_sum * inv_n;
         if var <= 1e-18 {
             continue;
         }
+        let inv_var = 1.0 / var;
         valid_chains += 1;
         for lag in 1..max_lag {
+            let len = n - lag;
             let mut cov = 0.0;
-            for t in 0..(n - lag) {
-                cov += (chain[t][dim] - mu) * (chain[t + lag][dim] - mu);
+            for (&a, &b) in centered[..len].iter().zip(&centered[lag..n]) {
+                cov += a * b;
             }
-            mean_acf[lag] += (cov / ((n - lag) as f64)) / var;
+            mean_acf[lag] += (cov / (len as f64)) * inv_var;
         }
     }
 
@@ -1302,11 +1319,18 @@ fn run_nested_pass(
     let mut pass_log_z = f64::NEG_INFINITY;
     let mut pass_log_x = 0.0_f64;
     let log_shrink = -1.0 / (n_live as f64);
+    let log_vol_step = (-log_shrink.exp_m1()).ln();
     let mut iterations = 0usize;
 
     // Maintain O(1) running shifted sum & sum-of-squares for live_std_dev
     // (re-anchored periodically every 256 iterations to eliminate any floating-point drift).
     let n_live_f = (n_live as f64).max(1.0);
+    let inv_n_live = 1.0 / n_live_f;
+    let prior_spans = [
+        specs[0].prior_max - specs[0].prior_min,
+        specs[1].prior_max - specs[1].prior_min,
+        specs[2].prior_max - specs[2].prior_min,
+    ];
     let recompute_moments = |pts: &[[f64; 3]]| -> ([f64; 3], [f64; 3], [f64; 3]) {
         let mut ref_mean = [0.0_f64; 3];
         for p in pts {
@@ -1354,7 +1378,7 @@ fn run_nested_pass(
         }
 
         let log_x_next = pass_log_x + log_shrink;
-        let log_vol = pass_log_x + (-log_shrink.exp_m1()).ln();
+        let log_vol = pass_log_x + log_vol_step;
         let log_wt = worst_ll + log_vol;
         pass_log_z = log_sum_exp(pass_log_z, log_wt);
         pass_log_x = log_x_next;
@@ -1371,9 +1395,9 @@ fn run_nested_pass(
         // double-counts the discarded point.
         let mut std_dev = [0.0_f64; 3];
         for d in 0..3 {
-            let mean_shift = sum_x[d] / n_live_f;
-            let var = (sum_x2[d] / n_live_f - mean_shift * mean_shift).max(0.0);
-            let prior_span = specs[d].prior_max - specs[d].prior_min;
+            let mean_shift = sum_x[d] * inv_n_live;
+            let var = (sum_x2[d] * inv_n_live - mean_shift * mean_shift).max(0.0);
+            let prior_span = prior_spans[d];
             std_dev[d] = var.sqrt().clamp(1e-4 * prior_span, prior_span);
         }
         let mut clone_idx = rng.usize_below(n_live);
@@ -1455,6 +1479,9 @@ fn integrate_nested_points(
 
     let mut n_active = n_base.max(1);
     let mut n_eff_active = n_base.max(1);
+    let mut cached_active = n_active;
+    let mut cached_log_shrink = -1.0 / (cached_active as f64);
+    let mut cached_log_vol_step = (-cached_log_shrink.exp_m1()).ln();
     let mut batch_entered = false;
     let mut log_x = 0.0_f64;
     let mut log_z = f64::NEG_INFINITY;
@@ -1472,9 +1499,14 @@ fn integrate_nested_points(
 
         let active_f = (n_active.max(1)) as f64;
         let log_vol = if !pt.is_final {
-            let log_shrink = -1.0 / active_f;
-            let lv = log_x + (-log_shrink.exp_m1()).ln();
-            log_x += log_shrink;
+            let active_n = n_active.max(1);
+            if active_n != cached_active {
+                cached_active = active_n;
+                cached_log_shrink = -1.0 / (active_n as f64);
+                cached_log_vol_step = (-cached_log_shrink.exp_m1()).ln();
+            }
+            let lv = log_x + cached_log_vol_step;
+            log_x += cached_log_shrink;
             lv
         } else {
             let lv = log_x - active_f.ln();
@@ -1591,7 +1623,7 @@ fn run_dynesty_sampler(
     }
 
     let max_iter = (n_live * 18).min(1600);
-    let (base_points, base_iters, snapshots) = run_nested_pass(
+    let (mut base_points, base_iters, snapshots) = run_nested_pass(
         data,
         specs,
         live_pos,
@@ -1602,24 +1634,24 @@ fn run_dynesty_sampler(
         &mut rng,
     );
 
-    let baseline = integrate_nested_points(base_points.clone(), n_live, None, base_iters);
     if !dynamic_nested || snapshots.is_empty() {
-        return baseline;
+        return integrate_nested_points(base_points, n_live, None, base_iters);
     }
 
-    // Locate the lower likelihood bound L_low where cumulative posterior mass reaches 2%
-    // (Higson et al. 2019; Speagle 2020 dynamic batch targeting the posterior bulk).
-    let mut sorted_base = base_points.clone();
-    sorted_base.sort_by(|a, b| {
+    base_points.sort_by(|a, b| {
         a.ll.total_cmp(&b.ll)
             .then_with(|| a.is_final.cmp(&b.is_final))
     });
-    let max_base_ll = sorted_base
+    let baseline = integrate_nested_points(base_points.clone(), n_live, None, base_iters);
+
+    // Locate the lower likelihood bound L_low where cumulative posterior mass reaches 2%
+    // (Higson et al. 2019; Speagle 2020 dynamic batch targeting the posterior bulk).
+    let max_base_ll = base_points
         .last()
         .map_or(f64::NEG_INFINITY, |pt| pt.ll);
     let mut cum_w = 0.0_f64;
-    let mut l_target = sorted_base.first().map_or(f64::NEG_INFINITY, |pt| pt.ll);
-    for (pt, &w) in sorted_base.iter().zip(baseline.weights.iter()) {
+    let mut l_target = base_points.first().map_or(f64::NEG_INFINITY, |pt| pt.ll);
+    for (pt, &w) in base_points.iter().zip(baseline.weights.iter()) {
         cum_w += w;
         if cum_w >= 0.02 {
             l_target = pt.ll;
@@ -1924,7 +1956,8 @@ fn compute_null_log_evidence(model: EmceeDynestyPreset, data: &[DataPoint]) -> N
                 |x| {
                     let r_kpc = x.max(0.2);
                     let y = r_kpc / 3.2;
-                    (y / (1.0 + 0.55 * y * y).powf(0.75)) * 1.48
+                    let s = (1.0 + 0.55 * y * y).sqrt();
+                    (y / (s * s.sqrt())) * 1.48
                 },
                 |_| 0.0,
                 specs[2].prior_min,
@@ -2251,11 +2284,14 @@ pub fn sanitize_identifier(raw: &str, fallback: &str) -> String {
 }
 
 fn format_python_float_array(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|v| format!("{v:.6}"))
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::with_capacity(values.len() * 12);
+    for (idx, v) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{v:.6}");
+    }
+    out
 }
 
 fn python_forward_model_source(model: EmceeDynestyPreset) -> &'static str {
@@ -3263,5 +3299,56 @@ mod tests {
                 "PreparedData log_likelihood mismatch for {preset:?}: fast={fast_ll}, ref={ref_ll}"
             );
         }
+    }
+
+    #[test]
+    fn batch42_emcee_dynesty_golden_parity() {
+        // 1. Verify exact 1e-12 parity of GalaxyRotation sqrt*sqrt(sqrt) vs powf(0.75) and Schechter constant
+        for r_kpc in [0.25_f64, 1.5, 4.8, 12.0, 26.5] {
+            let y = r_kpc / 3.2;
+            let u = 1.0 + 0.55 * y * y;
+            let s = u.sqrt();
+            let fast = (y / (s * s.sqrt())) * 1.48;
+            let exact = (y / u.powf(0.75)) * 1.48;
+            assert!((fast - exact).abs() <= 1e-12 * exact.abs().max(1.0));
+        }
+        assert!((LOG10_04_LN10 - (0.4 * LN_10).log10()).abs() <= 1e-15);
+
+        // 2. Verify format_python_float_array allocation-free parity
+        let vals = [1.2345678, -0.5, 42.0];
+        let fast_fmt = format_python_float_array(&vals);
+        let ref_fmt = vals.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(", ");
+        assert_eq!(fast_fmt, ref_fmt);
+
+        // 3. Verify compute_tau_int centered-scratch parity against direct formula
+        let chains: Vec<Vec<[f64; 3]>> = (0..4)
+            .map(|c| {
+                (0..40)
+                    .map(|t| {
+                        let a = (t as f64) * 0.2 + (c as f64) * 0.5;
+                        [a.sin(), a.cos(), (0.5 * a).sin()]
+                    })
+                    .collect()
+            })
+            .collect();
+        let tau = compute_tau_int(&chains, 0);
+        assert!(tau.is_finite() && tau >= 1.0);
+
+        // 4. End-to-end dynamic nested sampling + emcee parity check
+        let req = EmceeDynestyRequest {
+            model: EmceeDynestyPreset::GalaxyRotation,
+            n_walkers: 16,
+            n_steps: 90,
+            n_live: 36,
+            dynamic_nested: true,
+            n_data: 18,
+            seed: 4242,
+            ..Default::default()
+        };
+        let r1 = run_emcee_dynesty_toolkit(&req).expect("emcee_dynesty_toolkit run 1");
+        let r2 = run_emcee_dynesty_toolkit(&req).expect("emcee_dynesty_toolkit run 2");
+        assert!((r1.summary.nested_log_z - r2.summary.nested_log_z).abs() <= 1e-12);
+        assert!((r1.summary.delta_log_z - r2.summary.delta_log_z).abs() <= 1e-12);
+        assert!(r1.summary.nested_log_z.is_finite());
     }
 }

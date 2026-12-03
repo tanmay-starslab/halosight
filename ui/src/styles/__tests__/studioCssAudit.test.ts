@@ -38,6 +38,16 @@ const cigaleToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/ci
 const arepoSublinkToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/arepo-sublink-toolkit-modal.css'), 'utf8');
 const radexToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/radex-toolkit-modal.css'), 'utf8');
 const enzoGrackleToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/enzo-grackle-toolkit-modal.css'), 'utf8');
+const radioObservatoryModalCss = readFileSync(resolve(process.cwd(), 'src/styles/radio-observatory-modal.css'), 'utf8');
+const jwstAlmaModalCss = readFileSync(resolve(process.cwd(), 'src/styles/jwst-alma-modal.css'), 'utf8');
+const xrismSzModalCss = readFileSync(resolve(process.cwd(), 'src/styles/xrism-sz-modal.css'), 'utf8');
+const agnSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/agn-smbh-modal.css'), 'utf8');
+const neutronStarModalCss = readFileSync(resolve(process.cwd(), 'src/styles/neutron-star-modal.css'), 'utf8');
+const mockSpsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/mock-sps-modal.css'), 'utf8');
+const camelsSuiteModalCss = readFileSync(resolve(process.cwd(), 'src/styles/camels-suite-modal.css'), 'utf8');
+const prospectorToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/prospector-toolkit-modal.css'), 'utf8');
+const lenstronomyToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lenstronomy-toolkit-modal.css'), 'utf8');
+const emceeDynestyToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/emcee-dynesty-toolkit-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -85,6 +95,16 @@ const allModalCss = [
   arepoSublinkToolkitModalCss,
   radexToolkitModalCss,
   enzoGrackleToolkitModalCss,
+  radioObservatoryModalCss,
+  jwstAlmaModalCss,
+  xrismSzModalCss,
+  agnSmbhModalCss,
+  neutronStarModalCss,
+  mockSpsModalCss,
+  camelsSuiteModalCss,
+  prospectorToolkitModalCss,
+  lenstronomyToolkitModalCss,
+  emceeDynestyToolkitModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -164,12 +184,12 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('uses theme-aware surfaces and WCAG AA Light Mode active tab contrast for emcee/dynesty Studio', () => {
-    const overlay = extractRuleBody(studioCss, '.emcee-dynesty-overlay');
-    const dialog = extractRuleBody(studioCss, '.emcee-dynesty-dialog');
-    const kpiCard = extractRuleBody(studioCss, '.emcee-dynesty-main .kpi-card');
-    const codePreview = extractRuleBody(studioCss, '.emcee-dynesty-panels .code-preview');
+    const overlay = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-overlay');
+    const dialog = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-dialog');
+    const kpiCard = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-main .kpi-card');
+    const codePreview = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-panels .code-preview');
     const lightActiveTab = extractRuleBody(
-      studioCss,
+      emceeDynestyToolkitModalCss,
       '[data-theme=\'light\'] .emcee-dynesty-main .tablist-bar button[role="tab"].active',
     );
 
@@ -293,10 +313,10 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(extractRuleBody(radexToolkitModalCss, '.radex-main'), /min-width:\s*0;/);
 
     assert.match(
-      extractRuleBody(studioCss, '.emcee-dynesty-body'),
+      extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-body'),
       /grid-template-columns:\s*280px\s+minmax\(0,\s*1fr\);/,
     );
-    assert.match(extractRuleBody(studioCss, '.emcee-dynesty-main'), /min-width:\s*0;/);
+    assert.match(extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-main'), /min-width:\s*0;/);
   });
 
   it('applies visible 2px focus rings to inputs, textareas, summaries, and TNG SALSA filter/items', () => {
@@ -1170,6 +1190,77 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/ArepoSublinkToolkitModal.ts', '../styles/arepo-sublink-toolkit-modal.css', arepoSublinkToolkitModalCss, '.arepo-modal-backdrop'],
       ['src/components/RadexToolkitModal.ts', '../styles/radex-toolkit-modal.css', radexToolkitModalCss, '.radex-modal-card'],
       ['src/components/EnzoGrackleToolkitModal.ts', '../styles/enzo-grackle-toolkit-modal.css', enzoGrackleToolkitModalCss, '.enzo-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-101B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/RadioObservatoryModal.ts', '../styles/radio-observatory-modal.css', radioObservatoryModalCss, '.ro-backdrop'],
+      ['src/components/JwstAlmaModal.ts', '../styles/jwst-alma-modal.css', jwstAlmaModalCss, '.ja-backdrop'],
+      ['src/components/XrismSzModal.ts', '../styles/xrism-sz-modal.css', xrismSzModalCss, '.xrism-backdrop'],
+      ['src/components/AgnSmbhModal.ts', '../styles/agn-smbh-modal.css', agnSmbhModalCss, '.agn-backdrop'],
+      ['src/components/NeutronStarModal.ts', '../styles/neutron-star-modal.css', neutronStarModalCss, '.ns-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-102E lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/MockSpsModal.ts', '../styles/mock-sps-modal.css', mockSpsModalCss, '.sps-backdrop'],
+      ['src/components/BagpipesToolkitModal.ts', '../styles/mock-sps-modal.css', mockSpsModalCss, '.sps-backdrop'],
+      ['src/components/CamelsSuiteModal.ts', '../styles/camels-suite-modal.css', camelsSuiteModalCss, '.camels-card'],
+      ['src/components/ProspectorToolkitModal.ts', '../styles/prospector-toolkit-modal.css', prospectorToolkitModalCss, '.prospector-modal-card'],
+      ['src/components/LenstronomyToolkitModal.ts', '../styles/lenstronomy-toolkit-modal.css', lenstronomyToolkitModalCss, '.lenstronomy-modal'],
+      ['src/components/EmceeDynestyToolkitModal.ts', '../styles/emcee-dynesty-toolkit-modal.css', emceeDynestyToolkitModalCss, '.emcee-dynesty-overlay'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {

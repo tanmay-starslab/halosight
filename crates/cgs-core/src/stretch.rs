@@ -436,7 +436,11 @@ pub fn quantize_with_stretch_and_transfer(
 ) -> Vec<u8> {
     let z1_f64 = z1 as f64;
     let z2_f64 = z2 as f64;
+    let span = (z2_f64 - z1_f64).max(1e-12);
+    let inv_span = 1.0 / span;
     let limits_finite = z1_f64.is_finite() && z2_f64.is_finite();
+
+    // Hoist contrast/bias clamping and quantization scaling out of the per-voxel loop.
     let c = if contrast.is_finite() {
         contrast.clamp(0.05, 10.0)
     } else {
@@ -447,7 +451,7 @@ pub fn quantize_with_stretch_and_transfer(
     } else {
         DEFAULT_BIAS
     };
-    let (q_offset, q_scale, q_min) = if reserve_zero_empty {
+    let (q_offset, q_scale, q_lo) = if reserve_zero_empty {
         (1.0_f64, 254.0_f64, 1.0_f64)
     } else {
         (0.0_f64, 255.0_f64, 0.0_f64)
@@ -458,18 +462,17 @@ pub fn quantize_with_stretch_and_transfer(
         } else {
             0.0
         };
-        (q_offset + t * q_scale).round().clamp(q_min, 255.0) as u8
+        (q_offset + t * q_scale).round().clamp(q_lo, 255.0) as u8
     };
 
     let mut out = Vec::with_capacity(data.len());
     match mode {
         StretchMode::Asinh => {
-            let inv_span = 1.0 / (z2_f64 - z1_f64).max(1e-12);
-            let s = DEFAULT_ASINH_SOFTEN.clamp(1e-6, 1e3);
-            let inv_s = 1.0 / s;
+            // Hoist loop-invariant asinh normalization denominator (1/s).asinh().
+            let inv_s = 1.0 / DEFAULT_ASINH_SOFTEN.clamp(1e-6, 1e3);
             let denom = inv_s.asinh();
-            let inv_denom = 1.0 / denom;
             let use_asinh = denom > 1e-12;
+            let inv_denom = if use_asinh { 1.0 / denom } else { 0.0 };
             let fallback_u8 = quantize_base(0.0);
             for &v in data {
                 if !v.is_finite() {
@@ -488,7 +491,7 @@ pub fn quantize_with_stretch_and_transfer(
             }
         }
         StretchMode::Log => {
-            let inv_span = 1.0 / (z2_f64 - z1_f64).max(1e-12);
+            // Hoist loop-invariant ln(1 + alpha) denominator out of the per-voxel loop.
             let a = DEFAULT_LOG_ALPHA.clamp(1.0, 1e6);
             let inv_ln_1pa = 1.0 / (1.0 + a).ln();
             let fallback_u8 = quantize_base(0.0);
@@ -505,7 +508,6 @@ pub fn quantize_with_stretch_and_transfer(
             }
         }
         StretchMode::Sqrt => {
-            let inv_span = 1.0 / (z2_f64 - z1_f64).max(1e-12);
             let fallback_u8 = quantize_base(0.0);
             for &v in data {
                 if !v.is_finite() {
@@ -532,8 +534,6 @@ pub fn quantize_with_stretch_and_transfer(
         | StretchMode::MinMax
         | StretchMode::ZScale
         | StretchMode::Percentile => {
-            let span = ((z2 - z1) as f64).max(1e-12);
-            let inv_span = 1.0 / span;
             for &v in data {
                 if !v.is_finite() {
                     out.push(0u8);
@@ -771,7 +771,7 @@ mod tests {
                     reserve_zero,
                 );
                 assert_eq!(got.len(), data.len());
-                let span = ((z2 - z1) as f64).max(1e-12);
+                let span = ((z2 as f64) - (z1 as f64)).max(1e-12);
                 for (idx, (&v, &q)) in data.iter().zip(got.iter()).enumerate() {
                     let expected = if !v.is_finite() {
                         0u8
@@ -798,6 +798,82 @@ mod tests {
                         q, expected,
                         "stretch parity mismatch at idx={idx}, mode={mode:?}, reserve_zero={reserve_zero}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave102b_stretch_golden_parity() {
+        let data: Vec<f32> = (0..256)
+            .map(|i| match i {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => {
+                    let u = (i as f32) / 255.0;
+                    -2.5 + 15.0 * u * u
+                }
+            })
+            .collect();
+        let z1 = -2.0_f32;
+        let z2 = 12.0_f32;
+        let modes = [
+            StretchMode::Manifest,
+            StretchMode::MinMax,
+            StretchMode::ZScale,
+            StretchMode::Percentile,
+            StretchMode::Asinh,
+            StretchMode::Log,
+            StretchMode::Sqrt,
+            StretchMode::HistogramEqualization,
+        ];
+        let hist_ref = histogram_equalize(&data, z1, z2);
+        for &mode in &modes {
+            for &reserve_zero in &[false, true] {
+                for &(contrast, bias) in &[(1.0, 0.5), (1.75, 0.35), (0.6, 0.7)] {
+                    let got = quantize_with_stretch_and_transfer(
+                        &data,
+                        mode,
+                        z1,
+                        z2,
+                        contrast,
+                        bias,
+                        reserve_zero,
+                    );
+                    let span = ((z2 - z1) as f64).max(1e-12);
+                    for (idx, &v) in data.iter().enumerate() {
+                        let expected = if !v.is_finite() {
+                            0u8
+                        } else {
+                            let base = match mode {
+                                StretchMode::Asinh => {
+                                    asinh_stretch(v as f64, z1 as f64, z2 as f64, DEFAULT_ASINH_SOFTEN)
+                                }
+                                StretchMode::Log => {
+                                    log_stretch(v as f64, z1 as f64, z2 as f64, DEFAULT_LOG_ALPHA)
+                                }
+                                StretchMode::Sqrt => sqrt_stretch(v as f64, z1 as f64, z2 as f64),
+                                StretchMode::HistogramEqualization => hist_ref[idx],
+                                StretchMode::Manifest
+                                | StretchMode::MinMax
+                                | StretchMode::ZScale
+                                | StretchMode::Percentile => {
+                                    (((v as f64) - (z1 as f64)) / span).clamp(0.0, 1.0)
+                                }
+                            };
+                            let t = apply_contrast_bias(base, contrast, bias);
+                            if reserve_zero {
+                                (1.0 + t * 254.0).round().clamp(1.0, 255.0) as u8
+                            } else {
+                                (t * 255.0).round().clamp(0.0, 255.0) as u8
+                            }
+                        };
+                        assert_eq!(
+                            got[idx], expected,
+                            "parity mismatch mode={mode:?} reserve={reserve_zero} idx={idx}"
+                        );
+                    }
                 }
             }
         }

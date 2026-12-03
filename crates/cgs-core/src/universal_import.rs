@@ -22,6 +22,7 @@ use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta, StarParticles};
 use byteorder::{BigEndian, LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
@@ -705,7 +706,7 @@ impl UnitConversionSpec {
         match self.metallicity_unit {
             MetallicityUnit::ZSolar => val,
             MetallicityUnit::MassFraction => val / zsun,
-            MetallicityUnit::LogZSolar => 10.0_f64.powf(val.clamp(-6.0, 3.0)),
+            MetallicityUnit::LogZSolar => (val.clamp(-6.0, 3.0) * std::f64::consts::LN_10).exp(),
         }
     }
 
@@ -2463,7 +2464,11 @@ pub fn parse_astropy_ecsv(
             "ECSV column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
         )));
     }
-    let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let row_cap = data_lines
+        .len()
+        .saturating_sub(1)
+        .min(MAX_TEXT_TABLE_CELLS / ncols);
+    let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
     for row_line in &data_lines[1..] {
         let cells = split_row(row_line, delimiter);
@@ -2914,7 +2919,11 @@ fn parse_raw_delimited_columns(
                 "IPAC table column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
             )));
         }
-        let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+        let row_cap = lines
+            .len()
+            .saturating_sub(start_row)
+            .min(MAX_TEXT_TABLE_CELLS / ncols);
+        let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
         let mut total_cells: usize = 0;
         for row in &lines[start_row..] {
             let cells: Vec<&str> = row.split_whitespace().collect();
@@ -2965,7 +2974,11 @@ fn parse_raw_delimited_columns(
             "Delimited table column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
         )));
     }
-    let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let row_cap = lines
+        .len()
+        .saturating_sub(1)
+        .min(MAX_TEXT_TABLE_CELLS / ncols);
+    let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
     for row in &lines[1..] {
         let cells = split_row(row, delim);
@@ -3423,6 +3436,171 @@ fn target_for_column(mapping: &SchemaMapping, col: &str) -> Option<String> {
     None
 }
 
+/// Precomputed multiplicative unit-conversion factors hoisted once before per-particle loops
+/// in [`convert_to_gas_snapshot`], eliminating repeated branch dispatch, divisions, and `sqrt`s.
+struct HoistedUnitFactors {
+    length_scale: f64,
+    velocity_scale: f64,
+    mass_scale: f64,
+    density_scale: f64,
+    thermal_scale: f64,
+    thermal_uses_mu: bool,
+    default_mu: f64,
+    mu_c0: f64,
+    mu_c1: f64,
+    metallicity_is_log: bool,
+    metallicity_scale: f64,
+    bfield_scale: f64,
+}
+
+impl HoistedUnitFactors {
+    fn from_spec(u: &UnitConversionSpec) -> Self {
+        let a = u.safe_a();
+        let h = u.safe_h();
+        let xh = if u.hydrogen_mass_fraction.is_finite() && u.hydrogen_mass_fraction > 0.0 {
+            u.hydrogen_mass_fraction
+        } else {
+            DEFAULT_XH
+        };
+        let gamma = if u.gamma.is_finite() && u.gamma > 1.0 {
+            u.gamma
+        } else {
+            DEFAULT_GAMMA
+        };
+        let default_mu = if u.mu.is_finite() && u.mu > 0.0 {
+            u.mu
+        } else {
+            DEFAULT_MU_IONIZED
+        };
+
+        let len_base = match u.length_unit {
+            LengthUnit::Kpc => 1.0,
+            LengthUnit::Mpc => 1.0e3,
+            LengthUnit::Pc => 1.0e-3,
+            LengthUnit::Cm => 1.0 / KPC_CM,
+            LengthUnit::CodeUnit => u.unit_length_cm / KPC_CM,
+        };
+        let len_a = if u.comoving_a_scaling { a } else { 1.0 };
+        let len_h = if u.little_h_scaling { 1.0 / h } else { 1.0 };
+        let length_scale = len_base * len_a * len_h;
+
+        let vel_base = match u.velocity_unit {
+            VelocityUnit::KmPerS => 1.0,
+            VelocityUnit::CmPerS => 1.0e-5,
+            VelocityUnit::CodeUnit => u.effective_unit_velocity_cms() * 1.0e-5,
+        };
+        let vel_a = if u.comoving_a_scaling && matches!(u.preset, UnitPreset::Gadget4) {
+            a.sqrt()
+        } else {
+            1.0
+        };
+        let velocity_scale = vel_base * vel_a;
+
+        let mass_base = match u.mass_unit {
+            MassUnit::Msun => 1.0,
+            MassUnit::Msun1e10 => 1.0e10,
+            MassUnit::Gram => 1.0 / MSUN_G,
+            MassUnit::CodeUnit => u.unit_mass_g / MSUN_G,
+        };
+        let mass_h = if u.little_h_scaling { 1.0 / h } else { 1.0 };
+        let mass_scale = mass_base * mass_h;
+
+        let xh_over_mp = xh / M_PROTON_G;
+        let dens_base = match u.density_unit {
+            DensityUnit::NhCm3 => 1.0,
+            DensityUnit::GPerCm3 => xh_over_mp,
+            DensityUnit::MsunPerKpc3 => (MSUN_G / (KPC_CM * KPC_CM * KPC_CM)) * xh_over_mp,
+            DensityUnit::Msun1e10PerKpc3 => {
+                (1.0e10 * MSUN_G / (KPC_CM * KPC_CM * KPC_CM)) * xh_over_mp
+            }
+            DensityUnit::CodeUnit => u.effective_unit_density_cgs() * xh_over_mp,
+        };
+        let dens_a = if u.comoving_a_scaling {
+            1.0 / (a * a * a)
+        } else {
+            1.0
+        };
+        let dens_h = if u.little_h_scaling { h * h } else { 1.0 };
+        let density_scale = dens_base * dens_a * dens_h;
+
+        let u_to_t_base = (gamma - 1.0) * M_PROTON_G / K_BOLTZMANN_CGS;
+        let (thermal_scale, thermal_uses_mu) = match u.thermal_unit {
+            ThermalUnit::Kelvin => (1.0, false),
+            ThermalUnit::ElectronVolt => (KELVIN_PER_EV, false),
+            ThermalUnit::SpecificInternalEnergyKms2 => (1.0e10 * u_to_t_base, true),
+            ThermalUnit::SpecificInternalEnergyCgs => (u_to_t_base, true),
+            ThermalUnit::CodeUnit => {
+                let uv = u.effective_unit_velocity_cms();
+                let a_fac = if u.comoving_a_scaling && matches!(u.preset, UnitPreset::Swift) {
+                    1.0 / (a * a)
+                } else {
+                    1.0
+                };
+                (uv * uv * a_fac * u_to_t_base, true)
+            }
+        };
+
+        let zsun = if u.solar_metallicity.is_finite() && u.solar_metallicity > 0.0 {
+            u.solar_metallicity
+        } else {
+            DEFAULT_SOLAR_Z
+        };
+        let (metallicity_is_log, metallicity_scale) = match u.metallicity_unit {
+            MetallicityUnit::ZSolar => (false, 1.0),
+            MetallicityUnit::MassFraction => (false, 1.0 / zsun),
+            MetallicityUnit::LogZSolar => (true, 1.0),
+        };
+
+        let bfield_scale = match u.bfield_unit {
+            BFieldUnit::MicroGauss => 1.0,
+            BFieldUnit::Gauss => 1.0e6,
+            BFieldUnit::CodeUnit => {
+                let rho_cgs = u.effective_unit_density_cgs();
+                let v_cms = u.effective_unit_velocity_cms();
+                let bh = if u.little_h_scaling { h } else { 1.0 };
+                let ba = if u.comoving_a_scaling { 1.0 / (a * a) } else { 1.0 };
+                rho_cgs.sqrt() * v_cms * bh * ba * 1.0e6
+            }
+        };
+
+        Self {
+            length_scale,
+            velocity_scale,
+            mass_scale,
+            density_scale,
+            thermal_scale,
+            thermal_uses_mu,
+            default_mu,
+            mu_c0: 1.0 + 3.0 * xh,
+            mu_c1: 4.0 * xh,
+            metallicity_is_log,
+            metallicity_scale,
+            bfield_scale,
+        }
+    }
+
+    #[inline]
+    fn thermal_to_temp_k(&self, val: f64, xe_opt: Option<f64>) -> f64 {
+        if !self.thermal_uses_mu {
+            return val * self.thermal_scale;
+        }
+        let mu = match xe_opt {
+            Some(xe) if xe.is_finite() => 4.0 / (self.mu_c0 + self.mu_c1 * xe.max(0.0)),
+            _ => self.default_mu,
+        };
+        val * self.thermal_scale * mu
+    }
+
+    #[inline]
+    fn metallicity_to_zsun(&self, val: f64) -> f64 {
+        if self.metallicity_is_log {
+            10.0_f64.powf(val.clamp(-6.0, 3.0))
+        } else {
+            val * self.metallicity_scale
+        }
+    }
+}
+
 fn summarize_column(
     name: &str,
     data: &[f64],
@@ -3432,18 +3610,27 @@ fn summarize_column(
 ) -> DiscoveredColumn {
     let mut finite: Vec<f64> = Vec::with_capacity(data.len().min(4096));
     let mut non_finite = 0usize;
+    let mut sample_min = f64::INFINITY;
+    let mut sample_max = f64::NEG_INFINITY;
     for &v in data {
         if v.is_finite() {
+            if v < sample_min {
+                sample_min = v;
+            }
+            if v > sample_max {
+                sample_max = v;
+            }
             finite.push(v);
         } else {
             non_finite += 1;
         }
     }
-    finite.sort_by(|a, b| a.total_cmp(b));
     let (sample_min, sample_max, sample_median) = if finite.is_empty() {
         (0.0, 0.0, 0.0)
     } else {
-        (finite[0], finite[finite.len() - 1], finite[finite.len() / 2])
+        let mid = finite.len() / 2;
+        let (_, &mut med, _) = finite.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        (sample_min, sample_max, med)
     };
     DiscoveredColumn {
         name: name.to_string(),
@@ -3457,8 +3644,12 @@ fn summarize_column(
     }
 }
 
-fn build_histogram_1d(label: &str, unit: &str, values: &[f64], n_bins: usize) -> Histogram1D {
-    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+fn build_histogram_1d_owned(
+    label: &str,
+    unit: &str,
+    mut finite: Vec<f64>,
+    n_bins: usize,
+) -> Histogram1D {
     if finite.is_empty() {
         return Histogram1D {
             label: label.into(),
@@ -3472,7 +3663,7 @@ fn build_histogram_1d(label: &str, unit: &str, values: &[f64], n_bins: usize) ->
             p84: 0.0,
         };
     }
-    finite.sort_by(|a, b| a.total_cmp(b));
+    finite.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = finite.len();
     let p16 = finite[((n - 1) as f64 * 0.16).round() as usize];
     let p50 = finite[n / 2];
@@ -3489,8 +3680,9 @@ fn build_histogram_1d(label: &str, unit: &str, values: &[f64], n_bins: usize) ->
         edges.push(vmin + step * i as f64);
     }
     let mut counts = vec![0u64; bins];
+    let max_bin = (bins - 1) as isize;
     for &v in &finite {
-        let idx = (((v - vmin) / step).floor() as isize).clamp(0, (bins - 1) as isize) as usize;
+        let idx = (((v - vmin) / step).floor() as isize).clamp(0, max_bin) as usize;
         counts[idx] += 1;
     }
     Histogram1D {
@@ -3598,15 +3790,17 @@ pub fn convert_to_gas_snapshot(
     let mut by_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
     let mut bz_ug = if has_bfield { Vec::with_capacity(n) } else { Vec::new() };
 
+    let hoisted = HoistedUnitFactors::from_spec(units);
+
     let mut bmin = [f64::INFINITY; 3];
     let mut bmax = [f64::NEG_INFINITY; 3];
     let mut sum_pos = [0.0_f64; 3];
     let mut clamped_non_pos = 0usize;
 
     for i in 0..n {
-        let px_f32 = finite_f32_or(units.length_to_kpc(col_x[i]), 0.0);
-        let py_f32 = finite_f32_or(units.length_to_kpc(col_y[i]), 0.0);
-        let pz_f32 = finite_f32_or(units.length_to_kpc(col_z[i]), 0.0);
+        let px_f32 = finite_f32_or(col_x[i] * hoisted.length_scale, 0.0);
+        let py_f32 = finite_f32_or(col_y[i] * hoisted.length_scale, 0.0);
+        let pz_f32 = finite_f32_or(col_z[i] * hoisted.length_scale, 0.0);
         let px = px_f32 as f64;
         let py = py_f32 as f64;
         let pz = pz_f32 as f64;
@@ -3625,15 +3819,15 @@ pub fn convert_to_gas_snapshot(
 
         let vx = col_vx
             .and_then(|c| c.get(i).copied())
-            .map(|v| finite_f32_or(units.velocity_to_kms(v), 0.0))
+            .map(|v| finite_f32_or(v * hoisted.velocity_scale, 0.0))
             .unwrap_or(0.0);
         let vy = col_vy
             .and_then(|c| c.get(i).copied())
-            .map(|v| finite_f32_or(units.velocity_to_kms(v), 0.0))
+            .map(|v| finite_f32_or(v * hoisted.velocity_scale, 0.0))
             .unwrap_or(0.0);
         let vz = col_vz
             .and_then(|c| c.get(i).copied())
-            .map(|v| finite_f32_or(units.velocity_to_kms(v), 0.0))
+            .map(|v| finite_f32_or(v * hoisted.velocity_scale, 0.0))
             .unwrap_or(0.0);
         vx_kms.push(vx);
         vy_kms.push(vy);
@@ -3641,7 +3835,7 @@ pub fn convert_to_gas_snapshot(
 
         let nh_raw = col_dens
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.density_to_nh_cm3(v))
+            .map(|v| v * hoisted.density_scale)
             .unwrap_or(1.0e-3);
         let nh = if nh_raw.is_finite() && nh_raw > 0.0 {
             nh_raw.clamp(1.0e-11, 1.0e6)
@@ -3651,15 +3845,10 @@ pub fn convert_to_gas_snapshot(
         };
         nh_cm3.push(nh as f32);
 
+        let xe_i = col_xe.and_then(|c| c.get(i).copied());
         let t_raw = col_temp
             .and_then(|c| c.get(i).copied())
-            .map(|v| {
-                let mu = col_xe
-                    .and_then(|c| c.get(i).copied())
-                    .filter(|xe| xe.is_finite())
-                    .map_or(units.mu, |xe| units.mu_from_electron_abundance(xe));
-                units.thermal_to_temp_k_with_mu(v, mu)
-            })
+            .map(|v| hoisted.thermal_to_temp_k(v, xe_i))
             .unwrap_or(1.0e5);
         let t = if t_raw.is_finite() && t_raw > 0.0 {
             t_raw.clamp(10.0, 1.0e9)
@@ -3671,7 +3860,7 @@ pub fn convert_to_gas_snapshot(
 
         let z_raw = col_met
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.metallicity_to_zsun(v))
+            .map(|v| hoisted.metallicity_to_zsun(v))
             .unwrap_or(0.3);
         let z_sol = if z_raw.is_finite() && z_raw >= 0.0 {
             z_raw.clamp(1.0e-5, 20.0)
@@ -3682,13 +3871,13 @@ pub fn convert_to_gas_snapshot(
 
         let h_raw = col_hsml
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.length_to_kpc(v))
+            .map(|v| v * hoisted.length_scale)
             .and_then(positive_finite_f32);
         hsml_kpc.push(h_raw.unwrap_or(0.0));
 
         let m_raw = col_mass
             .and_then(|c| c.get(i).copied())
-            .map(|v| units.mass_to_msun(v))
+            .map(|v| v * hoisted.mass_scale)
             .and_then(positive_finite_f32);
         mass_msun.push(m_raw.unwrap_or(0.0));
 
@@ -3708,9 +3897,9 @@ pub fn convert_to_gas_snapshot(
             });
         x_hi.push(xhi as f32);
 
-        if let Some(xe_col) = col_xe {
+        if col_xe.is_some() {
             let fallback_ne = (nh * (1.0 - xhi).max(1.0e-4) * 1.16) as f32;
-            let ne = match xe_col.get(i).copied().filter(|v| v.is_finite()) {
+            let ne = match xe_i.filter(|v| v.is_finite()) {
                 Some(xe) => finite_f32_or(xe.max(0.0) * nh, fallback_ne),
                 None => fallback_ne,
             };
@@ -3731,15 +3920,15 @@ pub fn convert_to_gas_snapshot(
         if has_bfield {
             let bx = col_bx
                 .and_then(|c| c.get(i).copied())
-                .map(|v| finite_f32_or(units.bfield_to_ug(v), 0.0))
+                .map(|v| finite_f32_or(v * hoisted.bfield_scale, 0.0))
                 .unwrap_or(0.0);
             let by = col_by
                 .and_then(|c| c.get(i).copied())
-                .map(|v| finite_f32_or(units.bfield_to_ug(v), 0.0))
+                .map(|v| finite_f32_or(v * hoisted.bfield_scale, 0.0))
                 .unwrap_or(0.0);
             let bz = col_bz
                 .and_then(|c| c.get(i).copied())
-                .map(|v| finite_f32_or(units.bfield_to_ug(v), 0.0))
+                .map(|v| finite_f32_or(v * hoisted.bfield_scale, 0.0))
                 .unwrap_or(0.0);
             bx_ug.push(bx);
             by_ug.push(by);
@@ -3790,19 +3979,19 @@ pub fn convert_to_gas_snapshot(
         }
     }
 
-    // Fill fallback smoothing lengths & masses cleanly
+    // Fill fallback smoothing lengths & masses cleanly (hoist constant CGS-to-Msun factor)
     let default_hsml = positive_finite_f32((box_size_kpc / (n as f64).cbrt()).max(1e-3) * 0.85)
         .unwrap_or(1.0);
     let xh = units.hydrogen_mass_fraction.max(0.1);
+    let mass_est_factor = (M_PROTON_G / xh) * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G;
     let mut total_gas_mass_msun = 0.0_f64;
     for i in 0..n {
         if !hsml_kpc[i].is_finite() || hsml_kpc[i] <= 0.0 {
             hsml_kpc[i] = default_hsml;
         }
         if !mass_msun[i].is_finite() || mass_msun[i] <= 0.0 {
-            let rho_cgs = (nh_cm3[i] as f64) * M_PROTON_G / xh;
-            let vol_cm3 = (hsml_kpc[i] as f64 * KPC_CM).powi(3);
-            let est_m = (rho_cgs * vol_cm3 / MSUN_G).max(1.0);
+            let h = hsml_kpc[i] as f64;
+            let est_m = ((nh_cm3[i] as f64) * (h * h * h) * mass_est_factor).max(1.0);
             mass_msun[i] = positive_finite_f32(est_m).unwrap_or(1.0e30);
         }
         total_gas_mass_msun += mass_msun[i] as f64;
@@ -3812,9 +4001,9 @@ pub fn convert_to_gas_snapshot(
     let log_t_vals: Vec<f64> = temp_k.iter().map(|&v| (v as f64).max(1.0).log10()).collect();
     let log_m_vals: Vec<f64> = mass_msun.iter().map(|&v| (v as f64).max(1e-6).log10()).collect();
 
-    let log_nh_hist = build_histogram_1d("log10 n_H", "cm^-3", &log_nh_vals, 24);
-    let log_temp_hist = build_histogram_1d("log10 T", "K", &log_t_vals, 24);
-    let log_mass_hist = build_histogram_1d("log10 M_cell", "Msun", &log_m_vals, 20);
+    let log_nh_hist = build_histogram_1d_owned("log10 n_H", "cm^-3", log_nh_vals, 24);
+    let log_temp_hist = build_histogram_1d_owned("log10 T", "K", log_t_vals, 24);
+    let log_mass_hist = build_histogram_1d_owned("log10 M_cell", "Msun", log_m_vals, 20);
     let median_temp_k = 10.0_f64.powf(log_temp_hist.p50);
     let inferred_scale = infer_cosmic_scale(box_size_kpc, median_temp_k).to_string();
 
@@ -3828,24 +4017,24 @@ pub fn convert_to_gas_snapshot(
         if raw.detection.format == DatasetFormat::TipsyBinary {
             let ns = sp.len();
             for i in 0..ns {
-                let sx = units.length_to_kpc(sp.x_kpc[i] as f64);
-                let sy = units.length_to_kpc(sp.y_kpc[i] as f64);
-                let sz = units.length_to_kpc(sp.z_kpc[i] as f64);
+                let sx = (sp.x_kpc[i] as f64) * hoisted.length_scale;
+                let sy = (sp.y_kpc[i] as f64) * hoisted.length_scale;
+                let sz = (sp.z_kpc[i] as f64) * hoisted.length_scale;
                 sp.x_kpc[i] = finite_f32_or(sx, 0.0);
                 sp.y_kpc[i] = finite_f32_or(sy, 0.0);
                 sp.z_kpc[i] = finite_f32_or(sz, 0.0);
 
-                let sh = units.length_to_kpc(sp.hsml_kpc[i] as f64);
+                let sh = (sp.hsml_kpc[i] as f64) * hoisted.length_scale;
                 sp.hsml_kpc[i] = positive_finite_f32(sh).map_or(0.05, |v| v.max(0.05));
 
-                let svx = units.velocity_to_kms(sp.vx_kms[i] as f64);
-                let svy = units.velocity_to_kms(sp.vy_kms[i] as f64);
-                let svz = units.velocity_to_kms(sp.vz_kms[i] as f64);
+                let svx = (sp.vx_kms[i] as f64) * hoisted.velocity_scale;
+                let svy = (sp.vy_kms[i] as f64) * hoisted.velocity_scale;
+                let svz = (sp.vz_kms[i] as f64) * hoisted.velocity_scale;
                 sp.vx_kms[i] = finite_f32_or(svx, 0.0);
                 sp.vy_kms[i] = finite_f32_or(svy, 0.0);
                 sp.vz_kms[i] = finite_f32_or(svz, 0.0);
 
-                let sm = units.mass_to_msun(sp.mass_msun[i] as f64);
+                let sm = (sp.mass_msun[i] as f64) * hoisted.mass_scale;
                 let m_phys = positive_finite_f32(sm).map_or(1.0, |v| v.max(1.0));
                 sp.mass_msun[i] = m_phys;
                 let lum = finite_f32_or((m_phys as f64 * 0.45).max(1.0), 1.0);
@@ -3853,7 +4042,7 @@ pub fn convert_to_gas_snapshot(
                 sp.lum_r[i] = finite_f32_or(lum as f64 * 1.15, lum);
                 sp.lum_i[i] = finite_f32_or(lum as f64 * 1.25, lum);
 
-                let sz_raw = units.metallicity_to_zsun(sp.metallicity_zsun[i] as f64);
+                let sz_raw = hoisted.metallicity_to_zsun(sp.metallicity_zsun[i] as f64);
                 sp.metallicity_zsun[i] = if sz_raw.is_finite() && sz_raw >= 0.0 {
                     sz_raw.clamp(1.0e-5, 20.0) as f32
                 } else {
@@ -4448,7 +4637,7 @@ fn build_gadget4_arepo_fixture_json(n: usize, seed: u64) -> String {
         metals.push(z_sol * DEFAULT_SOLAR_Z);
         hsmls.push((1.2 + 0.03 * r_phys) * h / a);
 
-        let b_mag = (6.5 * (nh_phys / 0.1).powf(0.5)).clamp(0.05, 18.0);
+        let b_mag = (6.5 * (nh_phys * 10.0).sqrt()).clamp(0.05, 18.0);
         bfield.push([-b_mag * phi.sin(), b_mag * phi.cos(), 0.25 * b_mag * rng.next_normal()]);
     }
 
@@ -4506,13 +4695,18 @@ unit_t      =  {unit_t:.12E}\n\
 x,y,z,vx,vy,vz,rho,P,Z,dx\n"
     );
 
+    out.reserve(n * 112);
+    let p_prefac = K_BOLTZMANN_CGS / (DEFAULT_MU_IONIZED * M_PROTON_G * unit_v * unit_v);
+    let ln10 = std::f64::consts::LN_10;
+
     for i in 0..n {
         let arm = (i % 2) as f64 * std::f64::consts::PI;
         let r_kpc = 0.6 + 13.5 * rng.next_f64().powf(0.8);
         let theta = arm + 0.42 * r_kpc + 0.45 * rng.next_normal();
         let z_kpc = (0.35 + 0.06 * r_kpc) * rng.next_normal();
-        let x_kpc = r_kpc * theta.cos();
-        let y_kpc = r_kpc * theta.sin();
+        let (sin_t, cos_t) = theta.sin_cos();
+        let x_kpc = r_kpc * cos_t;
+        let y_kpc = r_kpc * sin_t;
 
         // RAMSES box coordinates in [0, 1] centered at 0.5
         let x_code = (0.5 + x_kpc / 32.0).clamp(0.01, 0.99);
@@ -4520,31 +4714,31 @@ x,y,z,vx,vy,vz,rho,P,Z,dx\n"
         let z_code = (0.5 + z_kpc / 32.0).clamp(0.01, 0.99);
 
         let v_rot = 210.0 * (r_kpc / (r_kpc + 2.2));
-        let vx_code = (-v_rot * theta.sin() + 14.0 * rng.next_normal()) / 100.0;
-        let vy_code = (v_rot * theta.cos() + 14.0 * rng.next_normal()) / 100.0;
-        let vz_code = (12.0 * rng.next_normal()) / 100.0;
+        let vx_code = (-v_rot * sin_t + 14.0 * rng.next_normal()) * 0.01;
+        let vy_code = (v_rot * cos_t + 14.0 * rng.next_normal()) * 0.01;
+        let vz_code = (12.0 * rng.next_normal()) * 0.01;
 
         let is_hot_bubble = i % 7 == 0;
         let nh = if is_hot_bubble {
-            10.0_f64.powf(-2.2 + 0.35 * rng.next_normal()).clamp(1e-3, 0.05)
+            ((-2.2 + 0.35 * rng.next_normal()) * ln10).exp().clamp(1e-3, 0.05)
         } else {
-            (4.5 * (-r_kpc / 4.2).exp() * (-z_kpc.abs() / 0.5).exp() + 0.02).clamp(0.01, 25.0)
+            (4.5 * (-r_kpc / 4.2 - z_kpc.abs() * 2.0).exp() + 0.02).clamp(0.01, 25.0)
         };
         let rho_code = nh; // because unit_d = m_p / X_H
         let temp_k = if is_hot_bubble {
-            10.0_f64.powf(5.8 + 0.3 * rng.next_normal()).clamp(8e4, 4e6)
+            ((5.8 + 0.3 * rng.next_normal()) * ln10).exp().clamp(8e4, 4e6)
         } else {
-            10.0_f64.powf(3.35 + 0.35 * rng.next_normal()).clamp(150.0, 2.5e4)
+            ((3.35 + 0.35 * rng.next_normal()) * ln10).exp().clamp(150.0, 2.5e4)
         };
         // P_code = rho_code * (T_K * k_B / (mu * m_p)) / unit_v^2
-        let p_code =
-            rho_code * (temp_k * K_BOLTZMANN_CGS / (DEFAULT_MU_IONIZED * M_PROTON_G)) / (unit_v * unit_v);
+        let p_code = rho_code * temp_k * p_prefac;
         let z_mass_frac = (1.6 * (-r_kpc / 11.0).exp() + 0.35).clamp(0.1, 2.5) * DEFAULT_SOLAR_Z;
         let dx_code = if r_kpc < 5.0 { 1.0 / 256.0 } else { 1.0 / 128.0 };
 
-        out.push_str(&format!(
-            "{x_code:.6},{y_code:.6},{z_code:.6},{vx_code:.5},{vy_code:.5},{vz_code:.5},{rho_code:.6e},{p_code:.6e},{z_mass_frac:.6e},{dx_code:.6}\n"
-        ));
+        let _ = writeln!(
+            out,
+            "{x_code:.6},{y_code:.6},{z_code:.6},{vx_code:.5},{vy_code:.5},{vz_code:.5},{rho_code:.6e},{p_code:.6e},{z_mass_frac:.6e},{dx_code:.6}"
+        );
     }
     out
 }
@@ -4572,6 +4766,9 @@ TopGridDimensions           = 64 64 64\n\
 # ENZO_GRIDS\n\
 level,x,y,z,dx,x-velocity,y-velocity,z-velocity,Density,Temperature,Metallicity\n"
     );
+    out.reserve(n * 112);
+    let nh_to_rho_code = (M_PROTON_G / DEFAULT_XH) / density_units;
+    let ln10 = std::f64::consts::LN_10;
 
     for i in 0..n {
         let s = rng.next_f64() - 0.5; // along main filament spine
@@ -4579,41 +4776,44 @@ level,x,y,z,dx,x-velocity,y-velocity,z-velocity,Density,Temperature,Metallicity\
         let (x_c, y_c, z_c, level) = if is_node {
             let r = 0.045 * rng.next_f64().powf(0.6);
             let th = rng.next_f64() * std::f64::consts::TAU;
+            let (sin_th, cos_th) = th.sin_cos();
             let cz = 2.0 * rng.next_f64() - 1.0;
             let sz = (1.0 - cz * cz).max(0.0).sqrt();
-            (0.5 + r * sz * th.cos(), 0.5 + r * sz * th.sin(), 0.5 + r * cz, 3)
+            (0.5 + r * sz * cos_th, 0.5 + r * sz * sin_th, 0.5 + r * cz, 3)
         } else {
             let perp_r = 0.085 * rng.next_f64().powf(0.7);
             let phi = rng.next_f64() * std::f64::consts::TAU;
+            let (sin_p, cos_p) = phi.sin_cos();
             let wave = 0.08 * (s * std::f64::consts::TAU).sin();
             (
                 (0.5 + 0.85 * s).clamp(0.02, 0.98),
-                (0.5 + wave + perp_r * phi.cos()).clamp(0.02, 0.98),
-                (0.5 - 0.5 * wave + perp_r * phi.sin()).clamp(0.02, 0.98),
+                (0.5 + wave + perp_r * cos_p).clamp(0.02, 0.98),
+                (0.5 - 0.5 * wave + perp_r * sin_p).clamp(0.02, 0.98),
                 if perp_r < 0.035 { 2 } else { 1 },
             )
         };
-        let dx = 1.0 / (32.0 * 2.0_f64.powi(level));
+        let dx = 1.0 / (32.0 * (1u32 << level as u32) as f64);
         let vx = -1.2 * (x_c - 0.5) + 0.45 * rng.next_normal();
         let vy = -1.6 * (y_c - 0.5) + 0.45 * rng.next_normal();
         let vz = -1.6 * (z_c - 0.5) + 0.45 * rng.next_normal();
 
         let nh = if is_node {
-            10.0_f64.powf(-3.3 + 0.4 * rng.next_normal()).clamp(5e-5, 5e-2)
+            ((-3.3 + 0.4 * rng.next_normal()) * ln10).exp().clamp(5e-5, 5e-2)
         } else {
-            10.0_f64.powf(-4.7 + 0.55 * rng.next_normal()).clamp(2e-6, 3e-3)
+            ((-4.7 + 0.55 * rng.next_normal()) * ln10).exp().clamp(2e-6, 3e-3)
         };
-        let rho_code = (nh * M_PROTON_G / DEFAULT_XH) / density_units;
+        let rho_code = nh * nh_to_rho_code;
         let temp_k = if is_node {
-            10.0_f64.powf(5.7 + 0.35 * rng.next_normal()).clamp(5e4, 8e6)
+            ((5.7 + 0.35 * rng.next_normal()) * ln10).exp().clamp(5e4, 8e6)
         } else {
-            10.0_f64.powf(4.35 + 0.35 * rng.next_normal()).clamp(6e3, 4e5)
+            ((4.35 + 0.35 * rng.next_normal()) * ln10).exp().clamp(6e3, 4e5)
         };
         let z_frac = (if is_node { 0.12 } else { 0.015 } * (0.5 + rng.next_f64())) * DEFAULT_SOLAR_Z;
 
-        out.push_str(&format!(
-            "{level},{x_c:.6},{y_c:.6},{z_c:.6},{dx:.6},{vx:.5},{vy:.5},{vz:.5},{rho_code:.6e},{temp_k:.2},{z_frac:.6e}\n"
-        ));
+        let _ = writeln!(
+            out,
+            "{level},{x_c:.6},{y_c:.6},{z_c:.6},{dx:.6},{vx:.5},{vy:.5},{vz:.5},{rho_code:.6e},{temp_k:.2},{z_frac:.6e}"
+        );
     }
     out
 }
@@ -4671,7 +4871,7 @@ fn build_tipsy_changa_fixture_binary(
 
     let mut dark = Vec::with_capacity(ndark);
     for _ in 0..ndark {
-        let r = 5.0 + 95.0 * rng.next_f64().powf(0.5);
+        let r = 5.0 + 95.0 * rng.next_f64().sqrt();
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let phi = rng.next_f64() * std::f64::consts::TAU;
@@ -4751,6 +4951,8 @@ fn build_astropy_ecsv_fixture_text(n: usize, seed: u64) -> String {
 x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
     );
 
+    out.reserve(n * 128);
+    let ln10 = std::f64::consts::LN_10;
     for i in 0..n {
         let is_clump = i % 3 == 0;
         let r = if is_clump {
@@ -4761,35 +4963,37 @@ x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let phi = rng.next_f64() * std::f64::consts::TAU;
-        let x = r * sin_t * phi.cos();
-        let y = r * sin_t * phi.sin();
+        let (sin_p, cos_p) = phi.sin_cos();
+        let x = r * sin_t * cos_p;
+        let y = r * sin_t * sin_p;
         let z = r * cos_t;
 
-        let vx = -140.0 * phi.sin() + 45.0 * rng.next_normal();
-        let vy = 140.0 * phi.cos() + 45.0 * rng.next_normal();
+        let vx = -140.0 * sin_p + 45.0 * rng.next_normal();
+        let vy = 140.0 * cos_p + 45.0 * rng.next_normal();
         let vz = 55.0 * rng.next_normal();
 
         let nh = if is_clump {
-            10.0_f64.powf(-1.9 + 0.45 * rng.next_normal()).clamp(5e-4, 0.4)
+            ((-1.9 + 0.45 * rng.next_normal()) * ln10).exp().clamp(5e-4, 0.4)
         } else {
-            10.0_f64.powf(-3.6 + 0.4 * rng.next_normal()).clamp(5e-6, 0.01)
+            ((-3.6 + 0.4 * rng.next_normal()) * ln10).exp().clamp(5e-6, 0.01)
         };
         let temp = if is_clump {
-            10.0_f64.powf(4.15 + 0.22 * rng.next_normal()).clamp(5e3, 6e4)
+            ((4.15 + 0.22 * rng.next_normal()) * ln10).exp().clamp(5e3, 6e4)
         } else {
-            10.0_f64.powf(5.95 + 0.25 * rng.next_normal()).clamp(1e5, 5e6)
+            ((5.95 + 0.25 * rng.next_normal()) * ln10).exp().clamp(1e5, 5e6)
         };
         let mass = if is_clump { 2.5e5 } else { 1.4e6 };
         let zsun = (0.75 * (-r / 90.0).exp() + 0.1).clamp(0.05, 2.0);
         let hsml = 1.8 + 0.025 * r;
-        let bmag = (3.5 * (nh / 1e-2).powf(0.45)).clamp(0.05, 10.0);
-        let bx = -bmag * phi.sin();
-        let by = bmag * phi.cos();
+        let bmag = (3.5 * (nh * 100.0).powf(0.45)).clamp(0.05, 10.0);
+        let bx = -bmag * sin_p;
+        let by = bmag * cos_p;
         let bz = 0.2 * bmag * rng.next_normal();
 
-        out.push_str(&format!(
-            "{x:.4},{y:.4},{z:.4},{vx:.3},{vy:.3},{vz:.3},{nh:.6e},{temp:.2},{mass:.4e},{zsun:.4},{hsml:.3},{bx:.4},{by:.4},{bz:.4}\n"
-        ));
+        let _ = writeln!(
+            out,
+            "{x:.4},{y:.4},{z:.4},{vx:.3},{vy:.3},{vz:.3},{nh:.6e},{temp:.2},{mass:.4e},{zsun:.4},{hsml:.3},{bx:.4},{by:.4},{bz:.4}"
+        );
     }
     out
 }
@@ -5760,5 +5964,122 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
             assert!(snap.by_ug[i].is_finite(), "by[{i}] not finite");
             assert!(snap.bz_ug[i].is_finite(), "bz[{i}] not finite");
         }
+    }
+
+    #[test]
+    fn test_wave101a_universal_import_hoisted_unit_parity() {
+        for preset in [
+            UnitPreset::Cgs,
+            UnitPreset::AstroKpcMsunKms,
+            UnitPreset::Gadget4,
+            UnitPreset::Swift,
+            UnitPreset::Ramses,
+            UnitPreset::Enzo,
+            UnitPreset::Tipsy,
+        ] {
+            let mut spec = UnitConversionSpec::from_preset(preset);
+            spec.scale_factor_a = 0.72;
+            spec.hubble_h = 0.6774;
+            let h = HoistedUnitFactors::from_spec(&spec);
+
+            let sample_len = 123.456;
+            let sample_vel = -87.654;
+            let sample_mass = 0.0456;
+            let sample_dens = 1.23e-4;
+            let sample_u = 4.56e3;
+            let sample_z = 0.0085;
+            let sample_b = 2.34e-6;
+            let sample_xe = 1.15;
+
+            assert_rel_close(
+                sample_len * h.length_scale,
+                spec.length_to_kpc(sample_len),
+                1e-12,
+                "length_to_kpc",
+            );
+            assert_rel_close(
+                sample_vel * h.velocity_scale,
+                spec.velocity_to_kms(sample_vel),
+                1e-12,
+                "velocity_to_kms",
+            );
+            assert_rel_close(
+                sample_mass * h.mass_scale,
+                spec.mass_to_msun(sample_mass),
+                1e-12,
+                "mass_to_msun",
+            );
+            assert_rel_close(
+                sample_dens * h.density_scale,
+                spec.density_to_nh_cm3(sample_dens),
+                1e-12,
+                "density_to_nh_cm3",
+            );
+            let mu_ref = spec.mu_from_electron_abundance(sample_xe);
+            assert_rel_close(
+                h.thermal_to_temp_k(sample_u, Some(sample_xe)),
+                spec.thermal_to_temp_k_with_mu(sample_u, mu_ref),
+                1e-12,
+                "thermal_to_temp_k_with_mu",
+            );
+            assert_rel_close(
+                h.thermal_to_temp_k(sample_u, None),
+                spec.thermal_to_temp_k(sample_u),
+                1e-12,
+                "thermal_to_temp_k",
+            );
+            assert_rel_close(
+                h.metallicity_to_zsun(sample_z),
+                spec.metallicity_to_zsun(sample_z),
+                1e-12,
+                "metallicity_to_zsun",
+            );
+            assert_rel_close(
+                sample_b * h.bfield_scale,
+                spec.bfield_to_ug(sample_b),
+                1e-12,
+                "bfield_to_ug",
+            );
+        }
+
+        // Verify summarize_column O(N) select_nth_unstable matches sorted median exactly
+        let col_vals = vec![5.0, f64::NAN, 1.0, 9.0, 3.0, 7.0, 2.0];
+        let summary = summarize_column("test", &col_vals, "f64", None, None);
+        assert_eq!(summary.non_finite_count, 1);
+        assert_eq!(summary.sample_min, 1.0);
+        assert_eq!(summary.sample_max, 9.0);
+        assert_eq!(summary.sample_median, 5.0);
+
+        // Regression (Codex P2): exact bin-edge membership preserved without reciprocal drift
+        let edge_vals = vec![0.0, 250_000_000.25, 500_000_000.5, 750_000_000.75, 1_000_000_001.0];
+        let edge_hist = build_histogram_1d_owned("edge", "u", edge_vals, 4);
+        assert_eq!(edge_hist.counts, vec![1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn test_wave102b_universal_import_golden_parity() {
+        // 1. Verify LogZSolar exp(val * LN_10) parity against 10.0_f64.powf to <= 1e-12
+        let units = UnitConversionSpec {
+            metallicity_unit: MetallicityUnit::LogZSolar,
+            ..Default::default()
+        };
+        for &log_z in &[-5.5, -2.0, -0.5, 0.0, 0.35, 1.8] {
+            let got = units.metallicity_to_zsun(log_z);
+            let expected = 10.0_f64.powf(log_z);
+            assert_rel_close(got, expected, 1e-12, "LogZSolar parity");
+        }
+
+        // 2. Verify ECSV, RAMSES, and Enzo fixture generation + parsing parity
+        let ecsv_txt = build_astropy_ecsv_fixture_text(48, 2026);
+        let parsed_ecsv = parse_astropy_ecsv(&ecsv_txt, "w102b.ecsv").expect("ECSV fixture must parse");
+        assert_eq!(parsed_ecsv.columns["n_H"].len(), 48);
+
+        let ramses_txt = build_ramses_disk_fixture_text(32, 2026);
+        let parsed_ramses = parse_ramses_dataset(&ramses_txt, "w102b_ramses").expect("RAMSES fixture must parse");
+        assert_eq!(parsed_ramses.columns.values().next().unwrap().len(), 32);
+
+        let enzo_txt = build_enzo_filament_fixture_text(32, 2026);
+        let parsed_enzo = parse_enzo_dataset(&enzo_txt, "w102b_enzo").expect("Enzo fixture must parse");
+        assert_eq!(parsed_enzo.columns.values().next().unwrap().len(), 32);
     }
 }

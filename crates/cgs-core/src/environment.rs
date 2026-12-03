@@ -434,21 +434,30 @@ pub fn classify_tweb_from_grid(
     }
 
     let sum_rho: f64 = density.iter().map(|&v| v.max(0.0)).sum();
-    let mean_rho = if sum_rho > 0.0 {
-        sum_rho / (total as f64)
+    let has_pos_rho = sum_rho > 0.0;
+    let inv_mean_rho = if has_pos_rho {
+        (total as f64) / sum_rho
     } else {
-        1.0
+        0.0
     };
 
     // Overdensity delta = rho / mean_rho - 1
     let mut delta_k = Vec::with_capacity(total);
-    for &rho in density {
-        let d = if sum_rho > 0.0 {
-            rho.max(0.0) / mean_rho - 1.0
+    if has_pos_rho && inv_mean_rho.is_finite() {
+        for &rho in density {
+            delta_k.push(C64::new(rho.max(0.0) * inv_mean_rho - 1.0, 0.0));
+        }
+    } else if has_pos_rho {
+        let mean_rho = sum_rho / (total as f64);
+        if mean_rho > 0.0 {
+            for &rho in density {
+                delta_k.push(C64::new(rho.max(0.0) / mean_rho - 1.0, 0.0));
+            }
         } else {
-            0.0
-        };
-        delta_k.push(C64::new(d, 0.0));
+            delta_k.resize(total, C64::default());
+        }
+    } else {
+        delta_k.resize(total, C64::default());
     }
     let mut scratch = vec![C64::default(); total];
     fft3d_radix2_with_scratch(&mut delta_k, &mut scratch, grid_n, false);
@@ -500,19 +509,32 @@ pub fn classify_tweb_from_grid(
     let mut t_comps: Vec<Vec<f64>> = Vec::with_capacity(6);
 
     for &((ai, aj), (bi, bj)) in &paired_comps {
-        let a_diag = ai == aj;
-        let b_diag = bi == bj;
+        let ka_tbl: &[f64] = if ai == aj { &k_diag } else { &k_off };
+        let kb_tbl: &[f64] = if bi == bj { &k_diag } else { &k_off };
         for iz in 0..grid_n {
             let kz_d = k_diag[iz];
             let kz2 = kz_d * kz_d;
-            let kz_a = if a_diag { k_diag[iz] } else { k_off[iz] };
-            let kz_b = if b_diag { k_diag[iz] } else { k_off[iz] };
+            let kz_a = ka_tbl[iz];
+            let kz_b = kb_tbl[iz];
             for iy in 0..grid_n {
                 let ky_d = k_diag[iy];
                 let kyz2 = ky_d * ky_d + kz2;
-                let ky_a = if a_diag { k_diag[iy] } else { k_off[iy] };
-                let ky_b = if b_diag { k_diag[iy] } else { k_off[iy] };
+                let ky_a = ka_tbl[iy];
+                let ky_b = kb_tbl[iy];
                 let row_base = (iz * grid_n + iy) * grid_n;
+                // Precompute axis-independent factors outside the innermost ix loop
+                let a_fixed = match (ai, aj) {
+                    (1, 1) => ky_a * ky_a,
+                    (2, 2) => kz_a * kz_a,
+                    (1, 2) => ky_a * kz_a,
+                    _ => 0.0,
+                };
+                let b_fixed = match (bi, bj) {
+                    (1, 1) => ky_b * ky_b,
+                    (2, 2) => kz_b * kz_b,
+                    (1, 2) => ky_b * kz_b,
+                    _ => 0.0,
+                };
                 for ix in 0..grid_n {
                     let kx_d = k_diag[ix];
                     let k2 = kx_d * kx_d + kyz2;
@@ -520,13 +542,23 @@ pub fn classify_tweb_from_grid(
                     if k2 <= 0.0 {
                         work[idx] = C64::default();
                     } else {
-                        let kx_a = if a_diag { k_diag[ix] } else { k_off[ix] };
-                        let kx_b = if b_diag { k_diag[ix] } else { k_off[ix] };
-                        let ka = [kx_a, ky_a, kz_a];
-                        let kb = [kx_b, ky_b, kz_b];
+                        let kx_a = ka_tbl[ix];
+                        let kx_b = kb_tbl[ix];
+                        let num_a = match (ai, aj) {
+                            (0, 0) => kx_a * kx_a,
+                            (0, 1) => kx_a * ky_a,
+                            (0, 2) => kx_a * kz_a,
+                            _ => a_fixed,
+                        };
+                        let num_b = match (bi, bj) {
+                            (0, 0) => kx_b * kx_b,
+                            (0, 1) => kx_b * ky_b,
+                            (0, 2) => kx_b * kz_b,
+                            _ => b_fixed,
+                        };
                         let inv_k2 = 1.0 / k2;
-                        let fa = (ka[ai] * ka[aj]) * inv_k2;
-                        let fb = (kb[bi] * kb[bj]) * inv_k2;
+                        let fa = num_a * inv_k2;
+                        let fb = num_b * inv_k2;
                         // delta_k (already Gaussian-smoothed) * (fa + i * fb)
                         let dk_c = delta_k[idx];
                         work[idx] = C64::new(
@@ -633,43 +665,56 @@ pub fn deposit_snapshot_cic(snap: &GasSnapshot, grid_n: usize) -> (Vec<f64>, f64
     let total = grid_n * grid_n * grid_n;
     let mut grid = vec![0.0f64; total];
     let box_kpc = snap.meta.box_size_kpc.max(100.0);
+    let inv_box_kpc = 1.0 / box_kpc;
     let half = 0.5 * box_kpc;
     let n_f = grid_n as f64;
+    let n_sq = grid_n * grid_n;
 
     for i in 0..snap.len() {
         let m = (snap.mass_msun[i] as f64).max(1.0);
         if !m.is_finite() {
             continue;
         }
-        let ux = (((snap.x_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
-        let uy = (((snap.y_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
-        let uz = (((snap.z_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+        let ux = (((snap.x_kpc[i] as f64) + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
+        let uy = (((snap.y_kpc[i] as f64) + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
+        let uz = (((snap.z_kpc[i] as f64) + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
 
-        let ix0 = (ux.floor() as usize) % grid_n;
-        let iy0 = (uy.floor() as usize) % grid_n;
-        let iz0 = (uz.floor() as usize) % grid_n;
-        let ix1 = (ix0 + 1) % grid_n;
-        let iy1 = (iy0 + 1) % grid_n;
-        let iz1 = (iz0 + 1) % grid_n;
+        let fx = ux.floor();
+        let fy = uy.floor();
+        let fz = uz.floor();
+        let ix0 = (fx as usize) % grid_n;
+        let iy0 = (fy as usize) % grid_n;
+        let iz0 = (fz as usize) % grid_n;
+        let ix1 = if ix0 + 1 == grid_n { 0 } else { ix0 + 1 };
+        let iy1 = if iy0 + 1 == grid_n { 0 } else { iy0 + 1 };
+        let iz1 = if iz0 + 1 == grid_n { 0 } else { iz0 + 1 };
 
-        let dx = ux - ux.floor();
-        let dy = uy - uy.floor();
-        let dz = uz - uz.floor();
-        let wx = [1.0 - dx, dx];
-        let wy = [1.0 - dy, dy];
-        let wz = [1.0 - dz, dz];
-        let ix = [ix0, ix1];
-        let iy = [iy0, iy1];
-        let iz = [iz0, iz1];
+        let dx = ux - fx;
+        let dy = uy - fy;
+        let dz = uz - fz;
+        let wx0 = 1.0 - dx;
+        let wy0 = 1.0 - dy;
+        let m_wz0 = m * (1.0 - dz);
+        let m_wz1 = m * dz;
 
-        for a in 0..2 {
-            for b in 0..2 {
-                for c in 0..2 {
-                    let idx = (iz[c] * grid_n + iy[b]) * grid_n + ix[a];
-                    grid[idx] += m * wx[a] * wy[b] * wz[c];
-                }
-            }
-        }
+        let z0_base = iz0 * n_sq;
+        let z1_base = iz1 * n_sq;
+        let y0_off = iy0 * grid_n;
+        let y1_off = iy1 * grid_n;
+
+        let w00 = m_wz0 * wy0;
+        let w01 = m_wz0 * dy;
+        let w10 = m_wz1 * wy0;
+        let w11 = m_wz1 * dy;
+
+        grid[z0_base + y0_off + ix0] += w00 * wx0;
+        grid[z0_base + y0_off + ix1] += w00 * dx;
+        grid[z0_base + y1_off + ix0] += w01 * wx0;
+        grid[z0_base + y1_off + ix1] += w01 * dx;
+        grid[z1_base + y0_off + ix0] += w10 * wx0;
+        grid[z1_base + y0_off + ix1] += w10 * dx;
+        grid[z1_base + y1_off + ix0] += w11 * wx0;
+        grid[z1_base + y1_off + ix1] += w11 * dx;
     }
 
     // Add a tiny uniform cosmic background floor so completely empty cells don't dominate ratios
@@ -679,7 +724,7 @@ pub fn deposit_snapshot_cic(snap: &GasSnapshot, grid_n: usize) -> (Vec<f64>, f64
         *v += floor;
     }
 
-    (grid, box_kpc / 1000.0)
+    (grid, box_kpc * 1e-3)
 }
 
 /// Compute $N$-th nearest-neighbor local overdensity $\delta_N = \frac{N / (\frac{4}{3}\pi r_N^3)}{\bar{n}} - 1$.
@@ -698,19 +743,18 @@ pub fn compute_delta_n(
         return None;
     }
     let p0 = positions_mpc[target_idx];
-    let mut dists: Vec<f64> = positions_mpc
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != target_idx)
-        .map(|(_, p)| {
-            let dx = p[0] - p0[0];
-            let dy = p[1] - p0[1];
-            let dz = p[2] - p0[2];
-            (dx * dx + dy * dy + dz * dz).sqrt()
-        })
-        .collect();
-    dists.sort_by(|a, b| a.total_cmp(b));
-    let r_n = dists[n_neighbors - 1].max(1e-4);
+    let mut dists_sq: Vec<f64> = Vec::with_capacity(positions_mpc.len() - 1);
+    for (i, p) in positions_mpc.iter().enumerate() {
+        if i == target_idx {
+            continue;
+        }
+        let dx = p[0] - p0[0];
+        let dy = p[1] - p0[1];
+        let dz = p[2] - p0[2];
+        dists_sq.push(dx * dx + dy * dy + dz * dz);
+    }
+    let (_, nth_sq, _) = dists_sq.select_nth_unstable_by(n_neighbors - 1, |a, b| a.total_cmp(b));
+    let r_n = nth_sq.sqrt().max(1e-4);
     let vol = (4.0 / 3.0) * PI * r_n * r_n * r_n;
     let local_n = (n_neighbors as f64) / vol;
     Some(local_n / mean_number_density_mpc3 - 1.0)
@@ -891,11 +935,10 @@ fn lookup_disperse_from_catalog(
 
     let find_col = |candidates: &[&str]| -> Option<&[f64]> {
         for cand in candidates {
-            let cl = cand.to_ascii_lowercase();
             for col in &store.columns {
-                let kl = col.meta.key.to_ascii_lowercase();
-                let stripped = kl.rsplit('.').next().unwrap_or(&kl);
-                if kl == cl || stripped == cl {
+                let key = col.meta.key.as_str();
+                let stripped = key.rsplit('.').next().unwrap_or(key);
+                if key.eq_ignore_ascii_case(cand) || stripped.eq_ignore_ascii_case(cand) {
                     return Some(&col.values);
                 }
             }
@@ -1459,6 +1502,119 @@ mod tests {
         assert!(
             max_err < 1e-12,
             "Separable cosmic web grid mismatch: max_err={max_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_wave100c_environment_golden_parity() {
+        // 1. Verify O(N) quickselect compute_delta_n matches naive full-sort + per-element sqrt.
+        let mut pts = Vec::with_capacity(64);
+        for i in 0..64 {
+            let f = i as f64;
+            pts.push([
+                (f * 1.37).sin() * 10.0,
+                (f * 2.19).cos() * 10.0,
+                (f * 0.83).sin() * 10.0,
+            ]);
+        }
+        let mean_n = 0.015;
+        for &k in &[1usize, 5, 12] {
+            let got = compute_delta_n(&pts, 7, k, mean_n).expect("valid delta_n");
+            let p0 = pts[7];
+            let mut ref_dists: Vec<f64> = pts
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != 7)
+                .map(|(_, p)| {
+                    ((p[0] - p0[0]).powi(2) + (p[1] - p0[1]).powi(2) + (p[2] - p0[2]).powi(2))
+                        .sqrt()
+                })
+                .collect();
+            ref_dists.sort_by(|a, b| a.total_cmp(b));
+            let r_n = ref_dists[k - 1].max(1e-4);
+            let ref_delta = (k as f64) / ((4.0 / 3.0) * PI * r_n.powi(3)) / mean_n - 1.0;
+            let rel = (got - ref_delta).abs() / ref_delta.abs().max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "compute_delta_n parity failed for k={k}: got={got}, ref={ref_delta}, rel={rel:.3e}"
+            );
+        }
+
+        // 2. Verify unrolled CIC deposition matches naive 2x2x2 loop + background floor.
+        let snap = crate::snapshot::GasSnapshot::generate_for_object(
+            "spiral_disk",
+            None,
+            None,
+            None,
+            200,
+        );
+        let grid_n = 16usize;
+        let (got_grid, got_box_mpc) = deposit_snapshot_cic(&snap, grid_n);
+        let box_kpc = snap.meta.box_size_kpc.max(100.0);
+        let half = 0.5 * box_kpc;
+        let n_f = grid_n as f64;
+        let total = grid_n * grid_n * grid_n;
+        let mut ref_grid = vec![0.0f64; total];
+        for i in 0..snap.len() {
+            let m = (snap.mass_msun[i] as f64).max(1.0);
+            if !m.is_finite() {
+                continue;
+            }
+            let ux = (((snap.x_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+            let uy = (((snap.y_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+            let uz = (((snap.z_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+            let ix0 = (ux.floor() as usize) % grid_n;
+            let iy0 = (uy.floor() as usize) % grid_n;
+            let iz0 = (uz.floor() as usize) % grid_n;
+            let ix = [ix0, (ix0 + 1) % grid_n];
+            let iy = [iy0, (iy0 + 1) % grid_n];
+            let iz = [iz0, (iz0 + 1) % grid_n];
+            let wx = [1.0 - (ux - ux.floor()), ux - ux.floor()];
+            let wy = [1.0 - (uy - uy.floor()), uy - uy.floor()];
+            let wz = [1.0 - (uz - uz.floor()), uz - uz.floor()];
+            for a in 0..2 {
+                for b in 0..2 {
+                    for c in 0..2 {
+                        let idx = (iz[c] * grid_n + iy[b]) * grid_n + ix[a];
+                        ref_grid[idx] += m * wx[a] * wy[b] * wz[c];
+                    }
+                }
+            }
+        }
+        let mean_v: f64 = ref_grid.iter().sum::<f64>() / (total as f64);
+        let floor = (mean_v * 0.02).max(1e-6);
+        for v in &mut ref_grid {
+            *v += floor;
+        }
+        assert!((got_box_mpc - box_kpc / 1000.0).abs() <= 1e-12);
+        for (idx, (&g, &r)) in got_grid.iter().zip(ref_grid.iter()).enumerate() {
+            let rel = (g - r).abs() / r.abs().max(1.0);
+            assert!(
+                rel <= 1e-12,
+                "CIC mismatch at voxel {idx}: got={g}, ref={r}, rel={rel:.3e}"
+            );
+        }
+
+        // 3. Verify T-Web spectral classification invariants on the deposited grid.
+        let tweb = classify_tweb_from_grid(&got_grid, grid_n, got_box_mpc, 0.25, 0.08)
+            .expect("tweb classification");
+        let f_vol = tweb.fractions.f_vol_void
+            + tweb.fractions.f_vol_sheet
+            + tweb.fractions.f_vol_filament
+            + tweb.fractions.f_vol_node;
+        assert!((f_vol - 1.0).abs() <= 1e-12, "f_vol sum={f_vol}");
+
+        // 4. Verify subnormal positive density grid does not overflow inv_mean_rho into NaN/Inf.
+        let subnormal_grid = vec![1e-320_f64; 8 * 8 * 8];
+        let sub_tweb = classify_tweb_from_grid(&subnormal_grid, 8, 1.0, 0.25, 0.08)
+            .expect("subnormal tweb classification");
+        let sub_f_vol = sub_tweb.fractions.f_vol_void
+            + sub_tweb.fractions.f_vol_sheet
+            + sub_tweb.fractions.f_vol_filament
+            + sub_tweb.fractions.f_vol_node;
+        assert!(
+            sub_f_vol.is_finite() && (sub_f_vol - 1.0).abs() <= 1e-12,
+            "subnormal f_vol={sub_f_vol}"
         );
     }
 }
