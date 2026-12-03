@@ -334,8 +334,21 @@ export class GalacticDynamicsModal {
       this._bindRovingTablists();
   }
 
+  private destroyed = false;
+  private integrateAbortController: AbortController | null = null;
+  private exportAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.reqSeq += 1;
+    this.integrateAbortController?.abort();
+    this.integrateAbortController = null;
+    this.exportAbortController?.abort();
+    this.exportAbortController = null;
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -844,7 +857,11 @@ export class GalacticDynamicsModal {
   }
 
   private async refreshAll(): Promise<void> {
+    if (this.destroyed) return;
     this.pendingRefresh = false;
+    this.integrateAbortController?.abort();
+    const controller = new AbortController();
+    this.integrateAbortController = controller;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Integrating…';
     try {
@@ -852,10 +869,13 @@ export class GalacticDynamicsModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.buildPayload()),
+        signal: controller.signal,
       });
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) throw new Error(`Integrate HTTP ${resp.status}`);
-      this.data = (await resp.json()) as GalacticDynamicsResult;
+      const res = (await resp.json()) as GalacticDynamicsResult;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.data = res;
 
       const d = this.data.diagnostics;
       const errStr = d.max_rel_energy_err.toExponential(1);
@@ -865,13 +885,21 @@ export class GalacticDynamicsModal {
       this.renderBenchmarkTable();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Galactic Dynamics API Error', String(err));
+    } finally {
+      if (this.integrateAbortController === controller) {
+        this.integrateAbortController = null;
+      }
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortController?.abort();
+    const controller = new AbortController();
+    this.exportAbortController = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/galactic-dynamics/export`, {
         method: 'POST',
@@ -880,9 +908,12 @@ export class GalacticDynamicsModal {
           format,
           params: this.buildPayload(),
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) throw new Error(`Export HTTP ${resp.status}`);
       const json = (await resp.json()) as { filename: string; content: string; format: string };
+      if (this.destroyed || controller.signal.aborted) return;
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
       downloadTextFile(json.content, json.filename, mime);
       uisfx.play('click');
@@ -891,7 +922,12 @@ export class GalacticDynamicsModal {
         `Galactic Dynamics (${json.format.toUpperCase()})`,
       );
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted) return;
       this.opts.onNotify?.('Export failed', String(err));
+    } finally {
+      if (this.exportAbortController === controller) {
+        this.exportAbortController = null;
+      }
     }
   }
 
@@ -2169,8 +2205,10 @@ export class GalacticDynamicsModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
+    this.abortPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.resizeObserver?.disconnect();

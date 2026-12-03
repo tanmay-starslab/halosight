@@ -826,8 +826,25 @@ export class LensingPhaseSpaceModal {
       this._bindRovingTablists();
   }
 
+  private destroyed = false;
+  private analyzeAbortController: AbortController | null = null;
+  private fitsAbortController: AbortController | null = null;
+  private raytraceAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.reqSeq += 1;
+    this.analyzeAbortController?.abort();
+    this.analyzeAbortController = null;
+    this.fitsAbortController?.abort();
+    this.fitsAbortController = null;
+    this.raytraceAbortController?.abort();
+    this.raytraceAbortController = null;
+    this.raytraceInFlight = false;
+  }
+
   close(options: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.lensDebounceTimer !== null) {
       window.clearTimeout(this.lensDebounceTimer);
       this.lensDebounceTimer = null;
@@ -845,7 +862,9 @@ export class LensingPhaseSpaceModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.lensDebounceTimer !== null) {
       window.clearTimeout(this.lensDebounceTimer);
       this.lensDebounceTimer = null;
@@ -1129,7 +1148,11 @@ export class LensingPhaseSpaceModal {
   }
 
   private async fetchLensingAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     this.pendingLensRefresh = false;
+    this.analyzeAbortController?.abort();
+    const controller = new AbortController();
+    this.analyzeAbortController = controller;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.lensingData) {
@@ -1145,24 +1168,33 @@ export class LensingPhaseSpaceModal {
           z_s: this.zSource,
           grid_n: 128,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as LensingMapsResult;
-      if (seq !== this.reqSeq || this.activeTab !== 'lensing') return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq || this.activeTab !== 'lensing') return;
       this.lensingData = data;
       this.renderLensingBody();
     } catch (e) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.errorMsg = e instanceof Error ? e.message : String(e);
       this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Lensing computation failed: ${escapeHtml(this.errorMsg)}</div>`;
+    } finally {
+      if (this.analyzeAbortController === controller) {
+        this.analyzeAbortController = null;
+      }
     }
   }
 
   private async downloadLensingFits(): Promise<void> {
-    if (!this.lensingData) return;
+    if (this.destroyed || !this.lensingData) return;
+    this.fitsAbortController?.abort();
+    const controller = new AbortController();
+    this.fitsAbortController = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/lensing/fits`, {
         method: 'POST',
@@ -1177,20 +1209,32 @@ export class LensingPhaseSpaceModal {
           beta_x_arcsec: this.lensingData.mock_arcs.beta_x_arcsec,
           beta_y_arcsec: this.lensingData.mock_arcs.beta_y_arcsec,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const blob = await resp.blob();
+      if (this.destroyed || controller.signal.aborted || !this.lensingData) return;
       const fname = `halosight_lensing_${this.lensingData.preset}_${this.mapLayer}.fits`;
       downloadBlobFile(fname, blob);
       this.opts.onNotify?.('Downloaded 2D FITS/WCS Map', fname);
     } catch (e) {
+      if (this.destroyed || controller.signal.aborted) return;
       this.opts.onNotify?.('FITS Export Failed', e instanceof Error ? e.message : String(e));
+    } finally {
+      if (this.fitsAbortController === controller) {
+        this.fitsAbortController = null;
+      }
     }
   }
 
   private async fetchPhaseSpaceAnalysis(): Promise<void> {
+    if (this.destroyed) return;
+    this.analyzeAbortController?.abort();
+    const controller = new AbortController();
+    this.analyzeAbortController = controller;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.phaseData) {
@@ -1203,20 +1247,26 @@ export class LensingPhaseSpaceModal {
         body: JSON.stringify({
           preset: this.phasePreset,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as PhaseSpaceResult;
-      if (seq !== this.reqSeq || this.activeTab !== 'phase-space') return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq || this.activeTab !== 'phase-space') return;
       this.phaseData = data;
       this.hoveredSat = null;
       this.renderPhaseSpaceBody();
     } catch (e) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.errorMsg = e instanceof Error ? e.message : String(e);
       this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Phase-space analysis failed: ${escapeHtml(this.errorMsg)}</div>`;
+    } finally {
+      if (this.analyzeAbortController === controller) {
+        this.analyzeAbortController = null;
+      }
     }
   }
 
@@ -1371,6 +1421,10 @@ export class LensingPhaseSpaceModal {
     const gridN = this.lensingData.grid_n;
 
     void (async () => {
+      if (this.destroyed) return;
+      this.raytraceAbortController?.abort();
+      const controller = new AbortController();
+      this.raytraceAbortController = controller;
       try {
         const resp = await fetch(`${API_BASE}/api/lensing/raytrace`, {
           method: 'POST',
@@ -1384,9 +1438,11 @@ export class LensingPhaseSpaceModal {
             beta_x_arcsec: bx,
             beta_y_arcsec: by,
           }),
+          signal: controller.signal,
         });
-        if (resp.ok && this.lensingData && this.lensingData.cache_key === cacheKey) {
+        if (!this.destroyed && !controller.signal.aborted && resp.ok && this.lensingData && this.lensingData.cache_key === cacheKey) {
           const arc = (await resp.json()) as LensedArcResult;
+          if (this.destroyed || controller.signal.aborted || !this.lensingData || this.lensingData.cache_key !== cacheKey) return;
           this.lensingData.mock_arcs = arc;
           const betaKpi = this.bodyEl.querySelector('[data-slot="beta-kpi"]');
           if (betaKpi) {

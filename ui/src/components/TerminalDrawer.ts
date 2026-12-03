@@ -216,6 +216,11 @@ export class TerminalDrawer {
   private unsubSettings: (() => void) | null = null;
   private destroyed = false;
   private savingEntryIds = new Set<string>();
+  private statusAbortController: AbortController | null = null;
+  private execAbortController: AbortController | null = null;
+  private artifactAbortControllers = new Set<AbortController>();
+  private statusSeq = 0;
+  private execSeq = 0;
 
   constructor(opts: TerminalDrawerOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
@@ -580,27 +585,51 @@ export class TerminalDrawer {
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
+  private abortPendingRequests(): void {
+    this.statusSeq += 1;
+    this.execSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.execAbortController?.abort();
+    this.execAbortController = null;
+    for (const ctrl of this.artifactAbortControllers) {
+      ctrl.abort();
+    }
+    this.artifactAbortControllers.clear();
+  }
+
   async refreshStatus(): Promise<void> {
+    if (this.destroyed) return;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
+    const seq = ++this.statusSeq;
     try {
       const resp = await fetch(`${this.apiBase}/api/terminal/status`, {
         credentials: 'same-origin',
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
       if (!resp.ok) {
         return;
       }
       const data = (await resp.json()) as TerminalStatusPayload;
-      if (this.destroyed) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
       this.status = data;
       this.renderStatus();
       this.renderLog();
     } catch {
       // keep existing status
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
   async runCommand(command: string): Promise<void> {
     const trimmed = command.trim();
-    if (!trimmed || this.running) return;
+    if (!trimmed || this.running || this.destroyed) return;
 
     if (this.commandHistory[this.commandHistory.length - 1] !== trimmed) {
       this.commandHistory.push(trimmed);
@@ -615,16 +644,23 @@ export class TerminalDrawer {
     this.renderStatus();
 
     const id = `term-${this.entrySeq++}`;
+    this.execAbortController?.abort();
+    const controller = new AbortController();
+    this.execAbortController = controller;
+    const seq = ++this.execSeq;
     try {
       const resp = await fetch(`${this.apiBase}/api/terminal/exec`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify({ command: trimmed }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
       const data = (await resp.json().catch(() => ({}))) as Partial<TerminalExecPayload> & {
         error?: string;
       };
+      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
 
       if (!resp.ok) {
         this.entries.push({
@@ -661,6 +697,7 @@ export class TerminalDrawer {
         }
       }
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
       this.entries.push({
         id,
         command: trimmed,
@@ -674,6 +711,9 @@ export class TerminalDrawer {
         error: err instanceof Error ? err.message : 'Network error executing command',
       });
     } finally {
+      if (this.execAbortController === controller) {
+        this.execAbortController = null;
+      }
       this.running = false;
       if (this.destroyed) return;
       this.renderStatus();
@@ -689,6 +729,8 @@ export class TerminalDrawer {
     this.savingEntryIds.add(entry.id);
     btn.disabled = true;
     btn.textContent = 'Saving...';
+    const controller = new AbortController();
+    this.artifactAbortControllers.add(controller);
     try {
       const payload = buildTerminalArtifactPayload(entry);
       const resp = await fetch(`${this.apiBase}/api/ai/artifacts`, {
@@ -696,20 +738,22 @@ export class TerminalDrawer {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) {
         const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
         throw new Error(errBody.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as { artifact?: { name: string; version: number } };
-      if (this.destroyed) return;
+      if (this.destroyed || controller.signal.aborted) return;
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       btn.textContent = entry.savedArtifactLabel;
       uisfx.play('click');
       this.onNotify?.('Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
     } catch (err) {
-      if (!this.destroyed) {
+      if (!this.destroyed && !controller.signal.aborted) {
         btn.disabled = false;
         btn.textContent = 'Save as Artifact';
         this.onNotify?.(
@@ -718,6 +762,7 @@ export class TerminalDrawer {
         );
       }
     } finally {
+      this.artifactAbortControllers.delete(controller);
       this.savingEntryIds.delete(entry.id);
     }
   }
@@ -746,6 +791,7 @@ export class TerminalDrawer {
   }
 
   close(): void {
+    this.abortPendingRequests();
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
@@ -765,6 +811,8 @@ export class TerminalDrawer {
   private async autoSaveEntryArtifact(entry: TerminalEntry): Promise<void> {
     if (this.destroyed || entry.savedArtifactLabel || this.savingEntryIds.has(entry.id)) return;
     this.savingEntryIds.add(entry.id);
+    const controller = new AbortController();
+    this.artifactAbortControllers.add(controller);
     try {
       const payload = buildTerminalArtifactPayload(entry);
       const resp = await fetch(`${this.apiBase}/api/ai/artifacts`, {
@@ -772,16 +820,18 @@ export class TerminalDrawer {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
-      if (!resp.ok) return;
+      if (this.destroyed || controller.signal.aborted || !resp.ok) return;
       const data = (await resp.json()) as { artifact?: { name: string; version: number } };
-      if (this.destroyed) return;
+      if (this.destroyed || controller.signal.aborted) return;
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       this.onNotify?.('Auto-Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
     } catch {
       // silent fallback for auto-save
     } finally {
+      this.artifactAbortControllers.delete(controller);
       this.savingEntryIds.delete(entry.id);
       if (!this.destroyed) {
         this.renderLog();
@@ -790,8 +840,9 @@ export class TerminalDrawer {
   }
 
   destroy(): void {
-    this.focusTrap?.destroy();
     this.destroyed = true;
+    this.abortPendingRequests();
+    this.focusTrap?.destroy();
     this.savingEntryIds.clear();
     this.unsubSettings?.();
     this.unsubSettings = null;

@@ -411,8 +411,21 @@ export class DustPolarizationModal {
       this._bindRovingTablists();
   }
 
+  private destroyed = false;
+  private refreshAbortController: AbortController | null = null;
+  private exportAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.reqSeq += 1;
+    this.refreshAbortController?.abort();
+    this.refreshAbortController = null;
+    this.exportAbortController?.abort();
+    this.exportAbortController = null;
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -951,7 +964,11 @@ export class DustPolarizationModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.pendingRefresh = false;
+    this.refreshAbortController?.abort();
+    const controller = new AbortController();
+    this.refreshAbortController = controller;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Synthesizing Stokes & HRO...';
     const payload = JSON.stringify(this.buildRequestPayload());
@@ -962,19 +979,21 @@ export class DustPolarizationModal {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
+          signal: controller.signal,
         }),
         fetch(`${API_BASE}/api/dust-pol/hro-dcf`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
+          signal: controller.signal,
         }),
       ];
       if (loadBenchmarks || !this.benchmarks) {
-        jobs.push(fetch(`${API_BASE}/api/dust-pol/benchmarks`));
+        jobs.push(fetch(`${API_BASE}/api/dust-pol/benchmarks`, { signal: controller.signal }));
       }
 
       const responses = await Promise.all(jobs);
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
 
       if (!responses[0].ok || !responses[1].ok) {
         throw new Error(`HTTP ${responses[0].status} / ${responses[1].status}`);
@@ -985,7 +1004,7 @@ export class DustPolarizationModal {
       if (responses[2]?.ok) {
         this.benchmarks = await responses[2].json();
       }
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
 
       this.synthData = synth;
       this.hroDcfData = hroDcf;
@@ -1003,14 +1022,22 @@ export class DustPolarizationModal {
       this.updateHoverReadout();
       this.redrawActiveTab();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `Error: ${msg}`;
       this.opts.onNotify?.('Dust Polarization API error', msg);
+    } finally {
+      if (this.refreshAbortController === controller) {
+        this.refreshAbortController = null;
+      }
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortController?.abort();
+    const controller = new AbortController();
+    this.exportAbortController = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/dust-pol/export`, {
         method: 'POST',
@@ -1019,9 +1046,12 @@ export class DustPolarizationModal {
           format,
           params: this.buildRequestPayload(),
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data: { filename: string; content: string } = await resp.json();
+      if (this.destroyed || controller.signal.aborted) return;
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
@@ -1030,8 +1060,13 @@ export class DustPolarizationModal {
       uisfx.play('select');
       this.opts.onNotify?.(`Exported ${data.filename}`, `Format: ${format.toUpperCase()}`);
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortController === controller) {
+        this.exportAbortController = null;
+      }
     }
   }
 
@@ -2297,8 +2332,10 @@ export class DustPolarizationModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
+    this.abortPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.resizeObserver?.disconnect();
