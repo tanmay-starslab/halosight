@@ -8237,5 +8237,159 @@ use std::io::Read;
         assert_eq!(sub.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn embed_auth_ticket_handoff_mints_cookie_is_single_use_and_blocks_open_redirect() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_embed_auth_ticket");
+        let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("s3cret-embed-tok");
+        let app = build_router(state);
+
+        // 1. Unauthenticated POST /api/auth/embed-ticket is rejected with 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/embed-ticket")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated POST /api/auth/embed-ticket returns a 64-hex single-use ticket
+        let minted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/embed-ticket")
+                    .header(header::AUTHORIZATION, "Bearer s3cret-embed-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(minted.status(), StatusCode::OK);
+        assert_eq!(
+            minted
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let minted_bytes = axum::body::to_bytes(minted.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let minted_json: serde_json::Value = serde_json::from_slice(&minted_bytes).unwrap();
+        assert_eq!(minted_json["auth_required"], true);
+        let ticket = minted_json["ticket"]
+            .as_str()
+            .expect("ticket string")
+            .to_string();
+        assert_eq!(ticket.len(), 64);
+        assert!(ticket.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // 3. Redeeming via GET /auth/embed (without Bearer or Cookie) sets HttpOnly cgs_token
+        //    cookie and redirects to the requested relative workbench path.
+        let redeem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/auth/embed?ticket={ticket}&next=%2F%3Fworkspace%3Dspectra%26object%3Dcgm-488530"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redeem.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            redeem
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/?workspace=spectra&object=cgm-488530")
+        );
+        let set_cookie = redeem
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header should be minted on embed ticket redeem");
+        assert!(set_cookie.contains("cgs_token=s3cret-embed-tok"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+
+        // 4. Replaying the exact same ticket fails with 401 (single-use!)
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/embed?ticket={ticket}&next=%2F"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Subsequent API call using the minted cgs_token cookie succeeds
+        let health = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::COOKIE, "cgs_token=s3cret-embed-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // 6. Open-redirect attempts in `next` are sanitized to `/`
+        let minted2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/embed-ticket")
+                    .header(header::AUTHORIZATION, "Bearer s3cret-embed-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let minted2_bytes = axum::body::to_bytes(minted2.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let minted2_json: serde_json::Value = serde_json::from_slice(&minted2_bytes).unwrap();
+        let ticket2 = minted2_json["ticket"].as_str().unwrap();
+
+        let evil_redir = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/auth/embed?ticket={ticket2}&next=https%3A%2F%2Fevil.example.org%2Fphish"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evil_redir.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            evil_redir
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+    }
+
 
 

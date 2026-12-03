@@ -90,10 +90,14 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"Cosmology &amp; Exoplanets (`{cats['cosmology-exoplanets']}` tools)", guide)
         self.assertIn(f"Data &amp; Compute (`{cats['data-compute']}` tools)", guide)
 
-        reg_ts = (ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts").read_text(encoding="utf-8")
-        toolkit_ids = re.findall(r"^\s+id:\s*['\"]([^'\"]+)['\"]", reg_ts, re.MULTILINE)
-        self.assertEqual(len(toolkit_ids), 47)
-        self.assertIn("47/47 Dual-Engine", guide)
+        server_slugs = {
+            m.group(1)
+            for p in (ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")
+            for m in re.finditer(r"/api/toolkits/([a-z0-9_-]+)/", p.read_text(encoding="utf-8", errors="replace"))
+        }
+        self.assertEqual(len(server_slugs), 46)
+        self.assertIn("46/46 Dual-Engine", guide)
+        self.assertNotIn("47/47 Dual-Engine", guide)
 
         # Verify all 11 previously omitted toolkits + newest toolkits are documented in GUIDE.md
         for token in (
@@ -148,10 +152,49 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"{pub_mod_count} public modules", citation)
         self.assertIn(f"{server_rs_count}-file Tokio/Axum", citation)
         self.assertIn(f"{lazy_modal_count} registered lazy-split modals", citation)
-        self.assertIn("47 Dual-Engine Astronomy Toolkits", citation)
+        self.assertIn("46 Dual-Engine Astronomy Toolkits", citation)
+        self.assertNotIn("47 Dual-Engine Astronomy Toolkits", citation)
         self.assertIn(f"{total_tools} Labs Hub", citation)
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
         self.assertIn("6-Style live-switchable Icon System", citation)
+
+    def test_cross_doc_toolkit_and_labs_hub_count_parity(self) -> None:
+        labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
+        total_tools = sum(Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts)).values())
+        server_slugs = {
+            m.group(1)
+            for p in (ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")
+            for m in re.finditer(r"/api/toolkits/([a-z0-9_-]+)/", p.read_text(encoding="utf-8", errors="replace"))
+        }
+        toolkit_count = len(server_slugs)
+        self.assertEqual(toolkit_count, 46)
+
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
+        guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        deploy = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+        citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        paper = (ROOT / "paper" / "paper.md").read_text(encoding="utf-8")
+        py_readme = (ROOT / "python" / "cgs_client" / "README.md").read_text(encoding="utf-8")
+
+        self.assertIn(f"{total_tools} Labs Hub Tools & {toolkit_count} Dual-Engine Astronomy Toolkits", readme)
+        self.assertIn(f"**{total_tools} astrophysics tools**", readme)
+        self.assertIn(f"{total_tools} categorized astrophysics tools", readme)
+        self.assertNotIn("114 Labs Hub", readme)
+
+        self.assertIn(f"**{toolkit_count} Dual-Engine Astronomy Toolkits**", api_md)
+        self.assertIn(f"{toolkit_count}/46 Dual-Engine", guide)
+        self.assertIn(f"all {toolkit_count} Dual-Engine Astronomy Toolkits", deploy)
+        self.assertIn(f"{toolkit_count} Dual-Engine Astronomy Toolkits", citation)
+        self.assertIn(f"{total_tools} Labs Hub", citation)
+        self.assertIn(f"{total_tools} categorized Labs Hub tools including {toolkit_count} Dual-Engine Astronomy Toolkits", paper)
+        self.assertIn(f"across all {toolkit_count} toolkits", paper)
+        self.assertIn(f"inside its {total_tools}-tool Labs Hub", paper)
+        self.assertNotIn("115-tool Labs Hub", paper)
+        self.assertNotIn("47 Dual-Engine", paper)
+        self.assertIn(f"**{toolkit_count} Dual-Engine Astronomy Toolkits:**", py_readme)
+        self.assertIn(f"any of the {toolkit_count} Dual-Engine Toolkits", py_readme)
+        self.assertIn(f"all {toolkit_count} canonical slugs", py_readme)
 
     def test_api_md_46_toolkits_cli_and_mcp_parity(self) -> None:
         api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
@@ -165,12 +208,12 @@ class TestDocsAccuracy(unittest.TestCase):
         for slug in slugs:
             self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
 
-        # 2. All 27 cgs-cli Commands variants
+        # 2. All 28 cgs-cli Commands variants
         cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
         cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
         self.assertIsNotNone(cmd_m)
         variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
-        self.assertEqual(len(variants), 27)
+        self.assertEqual(len(variants), 28)
         for v in variants:
             cli_name = re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower()
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")

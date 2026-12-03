@@ -892,7 +892,7 @@ export class YtWorkbenchModal {
                   <div class="ytwb-row" style="justify-content:space-between;">
                     <h3>cut_region Predicates</h3>
                     <div class="ytwb-row">
-                      <select class="ytwb-select" data-input="cut-combinator" style="width:auto;">
+                      <select class="ytwb-select" data-input="cut-combinator" aria-label="Cut region predicate combinator" style="width:auto;">
                         <option value="and">Match ALL (AND)</option>
                         <option value="or">Match ANY (OR)</option>
                       </select>

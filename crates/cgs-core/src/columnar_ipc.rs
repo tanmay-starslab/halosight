@@ -150,51 +150,116 @@ pub enum ColumnarArray {
 }
 
 impl ColumnarArray {
-    /// Construct an Arrow-native `Utf8` array from an iterator of string slices.
-    pub fn utf8_from_iter<S: AsRef<str>>(iter: impl IntoIterator<Item = S>) -> Self {
+    /// Fallible constructor for an Arrow-native `Utf8` array from an iterator of string slices.
+    /// Returns `Err(ColumnarIpcError::CorruptFraming)` instead of panicking if any string, row
+    /// count, or the cumulative byte buffer exceeds bounds or memory allocation fails.
+    pub fn try_utf8_from_iter<S: AsRef<str>>(
+        iter: impl IntoIterator<Item = S>,
+    ) -> Result<Self, ColumnarIpcError> {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut offsets = Vec::with_capacity(lower.saturating_add(1));
-        let mut data = Vec::with_capacity(lower.saturating_mul(8));
+        if lower > MAX_ROWS_PER_BATCH {
+            return Err(ColumnarIpcError::CorruptFraming(format!(
+                "utf8 row count {lower} exceeds limit {MAX_ROWS_PER_BATCH}"
+            )));
+        }
+        let mut offsets = Vec::new();
+        let initial_offsets = lower.saturating_add(1).min(MAX_ROWS_PER_BATCH.saturating_add(1));
+        offsets
+            .try_reserve(initial_offsets)
+            .map_err(|_| ColumnarIpcError::CorruptFraming("utf8 offsets allocation failed".into()))?;
+        let mut data = Vec::new();
+        let initial_data = lower.saturating_mul(8).min(64 * 1024 * 1024);
+        data.try_reserve(initial_data)
+            .map_err(|_| ColumnarIpcError::CorruptFraming("utf8 data allocation failed".into()))?;
         offsets.push(0u32);
         let mut acc = 0u32;
+        let mut rows = 0usize;
         for s in iter {
+            rows += 1;
+            if rows > MAX_ROWS_PER_BATCH {
+                return Err(ColumnarIpcError::CorruptFraming(format!(
+                    "utf8 row count exceeds limit {MAX_ROWS_PER_BATCH}"
+                )));
+            }
             let bytes = s.as_ref().as_bytes();
-            acc = acc
-                .checked_add(u32::try_from(bytes.len()).expect("utf8 string exceeds u32"))
-                .expect("utf8 column exceeds 4 GiB");
+            let len = u32::try_from(bytes.len()).map_err(|_| {
+                ColumnarIpcError::CorruptFraming("utf8 string exceeds u32 length limit".into())
+            })?;
+            acc = acc.checked_add(len).ok_or_else(|| {
+                ColumnarIpcError::CorruptFraming("utf8 column exceeds 4 GiB".into())
+            })?;
+            if data.capacity() - data.len() < bytes.len() {
+                data.try_reserve(bytes.len()).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming("utf8 data allocation failed".into())
+                })?;
+            }
+            if offsets.capacity() == offsets.len() {
+                offsets.try_reserve(1).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming("utf8 offsets allocation failed".into())
+                })?;
+            }
             data.extend_from_slice(bytes);
             offsets.push(acc);
         }
-        Self::Utf8 { offsets, data }
+        Ok(Self::Utf8 { offsets, data })
     }
 
-    /// Construct an Arrow-native `Utf8` array repeating `val` `count` times without per-row heap allocations.
-    pub fn utf8_repeated(val: &str, count: usize) -> Self {
+    /// Construct an Arrow-native `Utf8` array from an iterator of string slices.
+    /// Prefer [`Self::try_utf8_from_iter`] for untrusted or large inputs.
+    pub fn utf8_from_iter<S: AsRef<str>>(iter: impl IntoIterator<Item = S>) -> Self {
+        Self::try_utf8_from_iter(iter).expect("utf8 column exceeds 4 GiB")
+    }
+
+    /// Fallible constructor for an Arrow-native `Utf8` array repeating `val` `count` times without
+    /// per-row heap allocations. Returns `Err(ColumnarIpcError::CorruptFraming)` instead of
+    /// panicking if the string length, offset count, or total byte buffer exceeds bounds.
+    pub fn try_utf8_repeated(val: &str, count: usize) -> Result<Self, ColumnarIpcError> {
         let bytes = val.as_bytes();
-        let step = u32::try_from(bytes.len()).expect("utf8 string exceeds u32");
-        let total_bytes = bytes
-            .len()
-            .checked_mul(count)
-            .expect("utf8 column exceeds addressable memory");
-        assert!(
-            u32::try_from(total_bytes).is_ok(),
-            "utf8 column exceeds 4 GiB"
-        );
-        let mut offsets = Vec::with_capacity(count + 1);
+        let step = u32::try_from(bytes.len()).map_err(|_| {
+            ColumnarIpcError::CorruptFraming("utf8 string exceeds u32 length limit".into())
+        })?;
+        let total_bytes = bytes.len().checked_mul(count).ok_or_else(|| {
+            ColumnarIpcError::CorruptFraming("utf8 column exceeds addressable memory".into())
+        })?;
+        if u32::try_from(total_bytes).is_err() {
+            return Err(ColumnarIpcError::CorruptFraming(
+                "utf8 column exceeds 4 GiB".into(),
+            ));
+        }
+        let offsets_len = count.checked_add(1).ok_or_else(|| {
+            ColumnarIpcError::CorruptFraming("utf8 offsets count overflow".into())
+        })?;
+        if count > MAX_ROWS_PER_BATCH {
+            return Err(ColumnarIpcError::CorruptFraming(format!(
+                "utf8 row count {count} exceeds limit {MAX_ROWS_PER_BATCH}"
+            )));
+        }
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(offsets_len)
+            .map_err(|_| ColumnarIpcError::CorruptFraming("utf8 offsets allocation failed".into()))?;
         let mut acc = 0u32;
         offsets.push(0u32);
         for _ in 0..count {
             acc += step;
             offsets.push(acc);
         }
-        let mut data = Vec::with_capacity(total_bytes);
+        let mut data = Vec::new();
+        data.try_reserve_exact(total_bytes)
+            .map_err(|_| ColumnarIpcError::CorruptFraming("utf8 data allocation failed".into()))?;
         if !bytes.is_empty() && count > 0 {
             for _ in 0..count {
                 data.extend_from_slice(bytes);
             }
         }
-        Self::Utf8 { offsets, data }
+        Ok(Self::Utf8 { offsets, data })
+    }
+
+    /// Construct an Arrow-native `Utf8` array repeating `val` `count` times without per-row heap allocations.
+    /// Prefer [`Self::try_utf8_repeated`] for untrusted or large inputs.
+    pub fn utf8_repeated(val: &str, count: usize) -> Self {
+        Self::try_utf8_repeated(val, count).expect("utf8 column exceeds 4 GiB")
     }
 
     /// Borrow row `row_idx` as `&str` if this is a `Utf8` column.
@@ -2337,6 +2402,54 @@ mod tests {
             matches!(inspect_err, ColumnarIpcError::CorruptFraming(_))
                 && inspect_err.to_string().contains("cumulative row count"),
             "expected inspect CorruptFraming for cumulative row cap, got {inspect_err:?}"
+        );
+    }
+
+    #[test]
+    fn try_utf8_constructors_enforce_bounds_without_panicking() {
+        // Happy paths
+        let arr = ColumnarArray::try_utf8_from_iter(["cgm", "ism", "igm"]).unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr.utf8_get(0), Some("cgm"));
+        assert_eq!(arr.utf8_get(2), Some("igm"));
+
+        let rep = ColumnarArray::try_utf8_repeated("gas", 4).unwrap();
+        assert_eq!(rep.len(), 4);
+        assert_eq!(rep.utf8_get(3), Some("gas"));
+
+        let empty_rep = ColumnarArray::try_utf8_repeated("", 0).unwrap();
+        assert_eq!(empty_rep.len(), 0);
+
+        // Overflow > 4 GiB total byte length fails cleanly with CorruptFraming without allocating
+        let over_4gib_count = (u32::MAX as usize / 4) + 1;
+        let err = ColumnarArray::try_utf8_repeated("abcd", over_4gib_count).unwrap_err();
+        assert!(
+            matches!(err, ColumnarIpcError::CorruptFraming(_))
+                && err.to_string().contains("4 GiB"),
+            "expected 4 GiB CorruptFraming error, got {err:?}"
+        );
+
+        // Multiplication overflow on usize::MAX fails cleanly
+        let mul_err = ColumnarArray::try_utf8_repeated("ab", usize::MAX).unwrap_err();
+        assert!(
+            matches!(mul_err, ColumnarIpcError::CorruptFraming(_)),
+            "expected CorruptFraming on multiplication overflow, got {mul_err:?}"
+        );
+
+        // Empty-string excessive row count fails cleanly without OOM
+        let row_err = ColumnarArray::try_utf8_repeated("", MAX_ROWS_PER_BATCH + 1).unwrap_err();
+        assert!(
+            matches!(row_err, ColumnarIpcError::CorruptFraming(_)),
+            "expected CorruptFraming on excessive row count, got {row_err:?}"
+        );
+
+        // Iterator with lower size_hint exceeding MAX_ROWS_PER_BATCH fails cleanly without allocating
+        let iter_row_err =
+            ColumnarArray::try_utf8_from_iter(std::iter::repeat_n("", MAX_ROWS_PER_BATCH + 1))
+                .unwrap_err();
+        assert!(
+            matches!(iter_row_err, ColumnarIpcError::CorruptFraming(_)),
+            "expected CorruptFraming on excessive iter row count, got {iter_row_err:?}"
         );
     }
 }

@@ -566,23 +566,6 @@ fn evaluate_cell_linear(
     }
 }
 
-/// Cell physical volume `V_cell [kpc^3]` from cell mass and density, falling back to `(4/3) pi (h/2)^3`.
-#[inline]
-fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
-    let m = mass_msun as f64;
-    let nh = nh_cm3 as f64;
-    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
-        if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
-            return vol_kpc3;
-        }
-    }
-    let r = (hsml_kpc as f64 * 0.5).max(1e-4);
-    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
-}
-
 /// Gas smoothing length `h_gas = 2.0 * (3 * V / (4 * pi))^(1/3)` [kpc], matching `tngsight/volume.py`.
 #[inline]
 fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
@@ -682,35 +665,69 @@ fn clamp_x_span(gx: f32, dx_lim: f32, ix0: usize, ix1: usize) -> Option<(usize, 
     }
 }
 
+/// Precomputed constants for [`radial_cosine_taper`] so $N^3$ voxel loops avoid per-voxel
+/// squaring and division.
+#[derive(Clone, Copy)]
+struct RadialTaper {
+    r_mask2: f64,
+    r_inner: f64,
+    r_inner2: f64,
+    inv_width: f64,
+}
+
+impl RadialTaper {
+    #[inline]
+    fn new(r_mask: f64) -> Self {
+        let r_inner = 0.82 * r_mask;
+        Self {
+            r_mask2: r_mask * r_mask,
+            r_inner,
+            r_inner2: r_inner * r_inner,
+            inv_width: 1.0 / (r_mask - r_inner),
+        }
+    }
+
+    #[inline(always)]
+    fn eval_r2(self, r2: f64) -> f64 {
+        if r2 >= self.r_mask2 {
+            return 0.0;
+        }
+        if r2 <= self.r_inner2 {
+            return 1.0;
+        }
+        let r = r2.sqrt();
+        let t = ((r - self.r_inner) * self.inv_width).clamp(0.0, 1.0);
+        0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+    }
+}
+
 /// Smooth raised-cosine radial edge taper on `[0.82 * r_mask, 1.0 * r_mask]`.
 /// Returns `1.0` inside `0.82 * r_mask`, smoothly decays to `0.0` at `r_mask`,
 /// and `0.0` outside `r_mask` so there is no hard circular boundary ring artifact.
 #[inline]
+#[cfg(test)]
 fn radial_cosine_taper(r2: f64, r_mask: f64) -> f64 {
-    let r_mask2 = r_mask * r_mask;
-    if r2 >= r_mask2 {
-        return 0.0;
+    RadialTaper::new(r_mask).eval_r2(r2)
+}
+
+#[inline(always)]
+fn quantize_log10_raymarch_inv(val: f32, lo: f32, inv_span: f32) -> u8 {
+    if !val.is_finite() {
+        return 0;
     }
-    let r_inner = 0.82 * r_mask;
-    if r2 <= r_inner * r_inner {
-        return 1.0;
-    }
-    let r = r2.sqrt();
-    let t = ((r - r_inner) / (r_mask - r_inner)).clamp(0.0, 1.0);
-    0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+    let t = ((val - lo) * inv_span).clamp(0.0, 1.0);
+    1u8.saturating_add((t * 254.0).round() as u8)
 }
 
 /// Exact `raymarch.js` quantization: `0 = empty`, `1..=255 = linear in [lo, hi]`
 /// matching `dec(q, [lo, hi]) = q < 0.5 ? 0 : 10^(lo + (q - 1) * (hi - lo) / 254)`.
 #[inline]
 pub fn quantize_log10_raymarch(val: f32, lo: f32, hi: f32) -> u8 {
-    if !val.is_finite() {
-        return 0;
-    }
-    let span = (hi - lo).max(1e-6);
-    let t = ((val - lo) / span).clamp(0.0, 1.0);
-    1u8.saturating_add((t * 254.0).round() as u8)
+    let inv_span = 1.0 / (hi - lo).max(1e-6);
+    quantize_log10_raymarch_inv(val, lo, inv_span)
 }
+
+const INV_DUST_SPAN: f32 = 1.0 / (DUST_LOG_VMAX - DUST_LOG_VMIN);
 
 /// Exact `viewer3d.js` 3D dust quantization: `0 = empty`, `1..=254 = log10(kappa_V) in [-4.5, 1.5]`.
 /// Never emits `255` (reserved sentinel for no-dust legacy cubes).
@@ -719,51 +736,60 @@ pub fn quantize_dust_raymarch(log_kappa_v: f32) -> u8 {
     if !log_kappa_v.is_finite() {
         return 0;
     }
-    let span = (DUST_LOG_VMAX - DUST_LOG_VMIN).max(1e-6);
-    let t = ((log_kappa_v - DUST_LOG_VMIN) / span).clamp(0.0, 1.0);
+    let t = ((log_kappa_v - DUST_LOG_VMIN) * INV_DUST_SPAN).clamp(0.0, 1.0);
     (1 + (t * 253.0).round() as u16).min(254) as u8
+}
+
+#[inline(always)]
+fn quantize_linear_velocity_inv(v_kms: f32, cap: f32, inv_2cap: f32) -> u8 {
+    if !v_kms.is_finite() {
+        return 0;
+    }
+    let t = ((v_kms.clamp(-cap, cap) + cap) * inv_2cap).clamp(0.0, 1.0);
+    1u8.saturating_add((t * 254.0).round() as u8)
 }
 
 /// Exact `raymarch.js` linear velocity quantization: `0 = empty`, `1..=255 = linear in [-v_cap, +v_cap]`.
 #[inline]
 pub fn quantize_linear_velocity(v_kms: f32, v_cap: f32) -> u8 {
-    if !v_kms.is_finite() {
-        return 0;
-    }
     let cap = v_cap.max(1e-3);
-    let t = ((v_kms.clamp(-cap, cap) + cap) / (2.0 * cap)).clamp(0.0, 1.0);
-    1u8.saturating_add((t * 254.0).round() as u8)
+    quantize_linear_velocity_inv(v_kms, cap, 1.0 / (2.0 * cap))
 }
 
-/// Trilinearly sample a coarse x-fastest grid (`nc^3`) at fine voxel coordinate `(fx, fy, fz)`
-/// where `fx = ix + 0.5` in `[0, n]`.
-#[inline]
-fn sample_coarse_trilinear(grid: &[f64], nc: usize, fx: f64, fy: f64, fz: f64, scale: f64) -> f64 {
+/// Precompute 1D coarse-grid trilinear bracket `(i0, i1, t)` for coordinate `f = idx + 0.5`.
+#[inline(always)]
+fn coarse_axis_bracket(f: f64, nc: usize, scale: f64) -> (usize, usize, f64) {
     let nc_f = nc as f64;
-    let cx = (fx * scale - 0.5).clamp(0.0, nc_f - 1.0001);
-    let cy = (fy * scale - 0.5).clamp(0.0, nc_f - 1.0001);
-    let cz = (fz * scale - 0.5).clamp(0.0, nc_f - 1.0001);
+    let c = (f * scale - 0.5).clamp(0.0, nc_f - 1.0001);
+    let i0 = c.floor() as usize;
+    let i1 = (i0 + 1).min(nc - 1);
+    (i0, i1, c - i0 as f64)
+}
 
-    let x0 = cx.floor() as usize;
-    let y0 = cy.floor() as usize;
-    let z0 = cz.floor() as usize;
-    let x1 = (x0 + 1).min(nc - 1);
-    let y1 = (y0 + 1).min(nc - 1);
-    let z1 = (z0 + 1).min(nc - 1);
-
-    let tx = cx - x0 as f64;
-    let ty = cy - y0 as f64;
-    let tz = cz - z0 as f64;
-
-    let nc2 = nc * nc;
-    let c000 = grid[x0 + nc * y0 + nc2 * z0];
-    let c100 = grid[x1 + nc * y0 + nc2 * z0];
-    let c010 = grid[x0 + nc * y1 + nc2 * z0];
-    let c110 = grid[x1 + nc * y1 + nc2 * z0];
-    let c001 = grid[x0 + nc * y0 + nc2 * z1];
-    let c101 = grid[x1 + nc * y0 + nc2 * z1];
-    let c011 = grid[x0 + nc * y1 + nc2 * z1];
-    let c111 = grid[x1 + nc * y1 + nc2 * z1];
+/// Trilinearly sample a coarse x-fastest grid (`nc^3`) using pre-hoisted `y/z` row offsets
+/// `(b00, b10, b01, b11)` and precomputed `(x0, x1, tx, ty, tz)`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_coarse_trilinear_hoisted(
+    grid: &[f64],
+    b00: usize,
+    b10: usize,
+    b01: usize,
+    b11: usize,
+    x0: usize,
+    x1: usize,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> f64 {
+    let c000 = grid[b00 + x0];
+    let c100 = grid[b00 + x1];
+    let c010 = grid[b10 + x0];
+    let c110 = grid[b10 + x1];
+    let c001 = grid[b01 + x0];
+    let c101 = grid[b01 + x1];
+    let c011 = grid[b11 + x0];
+    let c111 = grid[b11 + x1];
 
     let c00 = c000 + (c100 - c000) * tx;
     let c10 = c010 + (c110 - c010) * tx;
@@ -772,6 +798,29 @@ fn sample_coarse_trilinear(grid: &[f64], nc: usize, fx: f64, fy: f64, fz: f64, s
     let c0 = c00 + (c10 - c00) * ty;
     let c1 = c01 + (c11 - c01) * ty;
     c0 + (c1 - c0) * tz
+}
+
+/// Trilinearly sample a coarse x-fastest grid (`nc^3`) at fine voxel coordinate `(fx, fy, fz)`
+/// where `fx = ix + 0.5` in `[0, n]`.
+#[inline]
+#[cfg(test)]
+fn sample_coarse_trilinear(grid: &[f64], nc: usize, fx: f64, fy: f64, fz: f64, scale: f64) -> f64 {
+    let (x0, x1, tx) = coarse_axis_bracket(fx, nc, scale);
+    let (y0, y1, ty) = coarse_axis_bracket(fy, nc, scale);
+    let (z0, z1, tz) = coarse_axis_bracket(fz, nc, scale);
+    let nc2 = nc * nc;
+    sample_coarse_trilinear_hoisted(
+        grid,
+        nc * y0 + nc2 * z0,
+        nc * y1 + nc2 * z0,
+        nc * y0 + nc2 * z1,
+        nc * y1 + nc2 * z1,
+        x0,
+        x1,
+        tx,
+        ty,
+        tz,
+    )
 }
 
 /// Deposit gas cells into an $N^3$ voxel cube around `req.center_kpc` with half-width `req.half_width_kpc`,
@@ -1249,11 +1298,23 @@ fn deposit_gas_level(
 
     let inv_v_vox = 1.0 / v_vox_kpc3;
     let half_n = 0.5 * n as f64;
+    let taper_cfg = RadialTaper::new(half_n);
+    let nc2 = nc * nc;
+    let vol_ratio = coarse_scale * coarse_scale * coarse_scale;
+    // Precompute 1D x-axis trilinear brackets once (<= 256 entries) when coarse cells exist.
+    let coarse_x_lut: Vec<(usize, usize, f64)> = if coarse_num.is_some() {
+        (0..n)
+            .map(|ix| coarse_axis_bracket(ix as f64 + 0.5, nc, coarse_scale))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut data = vec![f32::NAN; total_voxels];
-    data.par_chunks_mut(n2)
+    let (min_val, max_val) = data
+        .par_chunks_mut(n2)
         .enumerate()
-        .for_each_init(
+        .map_init(
             || {
                 (
                     vec![0.0_f64; n2],
@@ -1349,92 +1410,122 @@ fn deposit_gas_level(
                     }
                 }
 
-            let dz_c = (iz as f64 + 0.5) - half_n;
-            let dz_c2 = dz_c * dz_c;
-            for iy in 0..n {
-                let dy_c = (iy as f64 + 0.5) - half_n;
-                let dyz_c2 = dz_c2 + dy_c * dy_c;
-                let row_off = iy * n;
-                for ix in 0..n {
-                    let taper = if apply_radial_mask {
-                        let dx_c = (ix as f64 + 0.5) - half_n;
-                        radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n)
-                    } else {
-                        1.0
-                    };
-                    if taper <= 0.0 {
+                let dz_c = (iz as f64 + 0.5) - half_n;
+                let dz_c2 = dz_c * dz_c;
+                let mut slab_min = f32::INFINITY;
+                let mut slab_max = f32::NEG_INFINITY;
+                if apply_radial_mask && dz_c2 >= taper_cfg.r_mask2 {
+                    return (slab_min, slab_max);
+                }
+
+                let (z0, z1, tz) = if coarse_num.is_some() {
+                    coarse_axis_bracket(iz as f64 + 0.5, nc, coarse_scale)
+                } else {
+                    (0, 0, 0.0)
+                };
+                let z0_off = nc2 * z0;
+                let z1_off = nc2 * z1;
+
+                for iy in 0..n {
+                    let dy_c = (iy as f64 + 0.5) - half_n;
+                    let dyz_c2 = dz_c2 + dy_c * dy_c;
+                    if apply_radial_mask && dyz_c2 >= taper_cfg.r_mask2 {
                         continue;
                     }
-                    let idx = row_off + ix;
-                    if is_extensive {
-                        let mut val = num_slab[idx] * inv_v_vox;
-                        if let Some(ref c_num) = coarse_num {
-                            val += sample_coarse_trilinear(
-                                c_num,
-                                nc,
-                                ix as f64 + 0.5,
-                                iy as f64 + 0.5,
-                                iz as f64 + 0.5,
-                                coarse_scale,
-                            );
-                        }
-                        val *= taper;
-                        if val > 1e-55 && val.is_finite() {
-                            slab[idx] = val.log10() as f32;
-                        }
+                    let (b00, b10, b01, b11, ty) = if coarse_num.is_some() {
+                        let (y0, y1, ty) = coarse_axis_bracket(iy as f64 + 0.5, nc, coarse_scale);
+                        let y0_off = nc * y0;
+                        let y1_off = nc * y1;
+                        (
+                            z0_off + y0_off,
+                            z0_off + y1_off,
+                            z1_off + y0_off,
+                            z1_off + y1_off,
+                            ty,
+                        )
                     } else {
-                        let mut n_tot = num_slab[idx];
-                        let mut d_tot = den_slab[idx];
-                        if let (Some(ref c_num), Some(ref c_den)) = (&coarse_num, &coarse_den) {
-                            let cn = sample_coarse_trilinear(
-                                c_num,
-                                nc,
-                                ix as f64 + 0.5,
-                                iy as f64 + 0.5,
-                                iz as f64 + 0.5,
-                                coarse_scale,
-                            );
-                            let cd = sample_coarse_trilinear(
-                                c_den,
-                                nc,
-                                ix as f64 + 0.5,
-                                iy as f64 + 0.5,
-                                iz as f64 + 0.5,
-                                coarse_scale,
-                            );
-                            // Weight coarse mass by volume ratio so fine + coarse combine consistently
-                            let vol_ratio = coarse_scale * coarse_scale * coarse_scale;
-                            n_tot += cn * vol_ratio;
-                            d_tot += cd * vol_ratio;
+                        (0, 0, 0, 0, 0.0)
+                    };
+                    let row_off = iy * n;
+                    #[allow(clippy::needless_range_loop)]
+                    for ix in 0..n {
+                        let taper = if apply_radial_mask {
+                            let dx_c = (ix as f64 + 0.5) - half_n;
+                            taper_cfg.eval_r2(dyz_c2 + dx_c * dx_c)
+                        } else {
+                            1.0
+                        };
+                        if taper <= 0.0 {
+                            continue;
                         }
-                        if d_tot > 0.0 {
-                            let mean = n_tot / d_tot;
-                            if is_vel {
-                                let v = mean * taper;
-                                if v.is_finite() {
-                                    slab[idx] = v as f32;
+                        let idx = row_off + ix;
+                        let out_val = if is_extensive {
+                            let mut val = num_slab[idx] * inv_v_vox;
+                            if let Some(ref c_num) = coarse_num {
+                                let (x0, x1, tx) = coarse_x_lut[ix];
+                                val += sample_coarse_trilinear_hoisted(
+                                    c_num, b00, b10, b01, b11, x0, x1, tx, ty, tz,
+                                );
+                            }
+                            val *= taper;
+                            if val > 1e-55 && val.is_finite() {
+                                Some(val.log10() as f32)
+                            } else {
+                                None
+                            }
+                        } else {
+                            let mut n_tot = num_slab[idx];
+                            let mut d_tot = den_slab[idx];
+                            if let (Some(ref c_num), Some(ref c_den)) = (&coarse_num, &coarse_den) {
+                                let (x0, x1, tx) = coarse_x_lut[ix];
+                                let cn = sample_coarse_trilinear_hoisted(
+                                    c_num, b00, b10, b01, b11, x0, x1, tx, ty, tz,
+                                );
+                                let cd = sample_coarse_trilinear_hoisted(
+                                    c_den, b00, b10, b01, b11, x0, x1, tx, ty, tz,
+                                );
+                                // Weight coarse mass by volume ratio so fine + coarse combine consistently
+                                n_tot += cn * vol_ratio;
+                                d_tot += cd * vol_ratio;
+                            }
+                            if d_tot > 0.0 {
+                                let mean = n_tot / d_tot;
+                                if is_vel {
+                                    let v = mean * taper;
+                                    if v.is_finite() {
+                                        Some(v as f32)
+                                    } else {
+                                        None
+                                    }
+                                } else if mean > 1e-55 && mean.is_finite() {
+                                    Some(mean.log10() as f32)
+                                } else {
+                                    None
                                 }
-                            } else if mean > 1e-55 && mean.is_finite() {
-                                slab[idx] = mean.log10() as f32;
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(v) = out_val {
+                            slab[idx] = v;
+                            if v.is_finite() {
+                                if v < slab_min {
+                                    slab_min = v;
+                                }
+                                if v > slab_max {
+                                    slab_max = v;
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
-
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
-    for &v in &data {
-        if v.is_finite() {
-            if v < min_val {
-                min_val = v;
-            }
-            if v > max_val {
-                max_val = v;
-            }
-        }
-    }
+                (slab_min, slab_max)
+            },
+        )
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |(mn1, mx1), (mn2, mx2)| (mn1.min(mn2), mx1.max(mx2)),
+        );
 
     RawGasLevel {
         level_index,
@@ -1508,13 +1599,15 @@ pub fn estimate_adaptive_star_hsml_kpc(x: &[f32], y: &[f32], z: &[f32]) -> Vec<f
         radii.push(if r.is_finite() { r } else { 1.0 });
     }
     let mut sorted = radii.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let r_med = sorted[n / 2].max(0.5);
+    let (_, med, _) = sorted.select_nth_unstable_by(n / 2, f64::total_cmp);
+    let r_med = (*med).max(0.5);
     let n_cbrt = (n as f64).cbrt().max(1.0);
+    let h_scale = 0.12 * (r_med / n_cbrt);
+    let inv_r_med = 1.0 / r_med;
     radii
         .into_iter()
         .map(|r| {
-            let h = 0.12 * (r_med / n_cbrt) * (1.0 + 3.0 * (r / r_med).powf(1.35));
+            let h = h_scale * (1.0 + 3.0 * (r * inv_r_med).powf(1.35));
             h.clamp(0.02, 25.0) as f32
         })
         .collect()
@@ -1718,7 +1811,7 @@ fn build_stars_and_dust_emitters(
             let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
             let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
             let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
-            let h_kpc = gas_smoothing_length_kpc(
+            let (vol, h_kpc) = cell_volume_and_h_kpc(
                 snapshot.mass_msun[cid],
                 snapshot.nh_cm3[cid],
                 snapshot.hsml_kpc[cid],
@@ -1734,11 +1827,6 @@ fn build_stars_and_dust_emitters(
                 return None;
             }
 
-            let vol = cell_volume_kpc3(
-                snapshot.mass_msun[cid],
-                snapshot.nh_cm3[cid],
-                snapshot.hsml_kpc[cid],
-            );
             let r_f64 = rad_vox as f64;
             Some(ActiveDustCell {
                 gx,
@@ -1899,8 +1987,10 @@ fn deposit_stars_gri_level_quantized_with_minmax(
     }
 
     let half_n = 0.5 * n as f64;
+    let taper_cfg = RadialTaper::new(half_n);
     let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
     let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
+    let inv_star_span = 1.0 / (lvl_hi - lvl_lo).max(1e-6);
 
     let mut out = vec![0u8; total_voxels * 4];
     let (non_empty_total, min_ch, max_ch) = out
@@ -1933,18 +2023,25 @@ fn deposit_stars_gri_level_quantized_with_minmax(
                 let mut slab_non_empty = 0usize;
                 let mut slab_min = f32::INFINITY;
                 let mut slab_max = f32::NEG_INFINITY;
+                if apply_radial_mask && dz_c2 >= taper_cfg.r_mask2 {
+                    return (slab_non_empty, slab_min, slab_max);
+                }
                 for iy in 0..n {
                     let dy_c = (iy as f64 + 0.5) - half_n;
                     let dyz_c2 = dz_c2 + dy_c * dy_c;
+                    if apply_radial_mask && dyz_c2 >= taper_cfg.r_mask2 {
+                        continue;
+                    }
                     let row_off = iy * n;
+                    #[allow(clippy::needless_range_loop)]
                     for ix in 0..n {
                         let (star_taper, dust_taper) = if apply_radial_mask {
                             let dx_c = (ix as f64 + 0.5) - half_n;
-                            let t = radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n);
+                            let t = taper_cfg.eval_r2(dyz_c2 + dx_c * dx_c);
                             (t, t)
                         } else if taper_dust_edge {
                             let dx_c = (ix as f64 + 0.5) - half_n;
-                            (1.0, radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n))
+                            (1.0, taper_cfg.eval_r2(dyz_c2 + dx_c * dx_c))
                         } else {
                             (1.0, 1.0)
                         };
@@ -1969,17 +2066,17 @@ fn deposit_stars_gri_level_quantized_with_minmax(
                             }
                         }
                         let qi = if vi >= star_floor {
-                            quantize_log10_raymarch(vi.log10(), lvl_lo, lvl_hi)
+                            quantize_log10_raymarch_inv(vi.log10(), lvl_lo, inv_star_span)
                         } else {
                             0
                         };
                         let qr = if vr >= star_floor {
-                            quantize_log10_raymarch(vr.log10(), lvl_lo, lvl_hi)
+                            quantize_log10_raymarch_inv(vr.log10(), lvl_lo, inv_star_span)
                         } else {
                             0
                         };
                         let qg = if vg >= star_floor {
-                            quantize_log10_raymarch(vg.log10(), lvl_lo, lvl_hi)
+                            quantize_log10_raymarch_inv(vg.log10(), lvl_lo, inv_star_span)
                         } else {
                             0
                         };
@@ -2094,6 +2191,7 @@ fn deposit_stars_gri_level(
     }
 
     let half_n = 0.5 * n as f64;
+    let taper_cfg = RadialTaper::new(half_n);
     let taper_dust_edge = level_index == 1;
 
     // Deposit in x-fastest order: slab[iy * n + ix] corresponds to ix + n*(iy + n*iz).
@@ -2129,18 +2227,25 @@ fn deposit_stars_gri_level(
                 let dz_c2 = dz_c * dz_c;
                 let mut slab_min = f32::INFINITY;
                 let mut slab_max = f32::NEG_INFINITY;
+                if apply_radial_mask && dz_c2 >= taper_cfg.r_mask2 {
+                    return (slab_min, slab_max);
+                }
                 for iy in 0..n {
                     let dy_c = (iy as f64 + 0.5) - half_n;
                     let dyz_c2 = dz_c2 + dy_c * dy_c;
+                    if apply_radial_mask && dyz_c2 >= taper_cfg.r_mask2 {
+                        continue;
+                    }
                     let row_off = iy * n;
+                    #[allow(clippy::needless_range_loop)]
                     for ix in 0..n {
                         let (star_taper, dust_taper) = if apply_radial_mask {
                             let dx_c = (ix as f64 + 0.5) - half_n;
-                            let t = radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n);
+                            let t = taper_cfg.eval_r2(dyz_c2 + dx_c * dx_c);
                             (t, t)
                         } else if taper_dust_edge {
                             let dx_c = (ix as f64 + 0.5) - half_n;
-                            (1.0, radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n))
+                            (1.0, taper_cfg.eval_r2(dyz_c2 + dx_c * dx_c))
                         } else {
                             (1.0, 1.0)
                         };
@@ -2205,6 +2310,7 @@ fn quantize_stars_level(rl: RawStarsLevel, lvl_lo: f32, lvl_hi: f32) -> Multilev
     let mut out = vec![0u8; rl.rgba_linear.len()];
     let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
     let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
+    let inv_star_span = 1.0 / (lvl_hi - lvl_lo).max(1e-6);
     // Parallelize log10 + quantization across voxel chunks (65,536 RGBA voxels per chunk).
     let chunk_elems = 65_536 * 4;
     let non_empty: usize = out
@@ -2221,17 +2327,17 @@ fn quantize_stars_level(rl: RawStarsLevel, lvl_lo: f32, lvl_hi: f32) -> Multilev
                 // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
                 // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
                 let qi = if src[0] >= star_floor {
-                    quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
+                    quantize_log10_raymarch_inv(src[0].log10(), lvl_lo, inv_star_span)
                 } else {
                     0
                 };
                 let qr = if src[1] >= star_floor {
-                    quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
+                    quantize_log10_raymarch_inv(src[1].log10(), lvl_lo, inv_star_span)
                 } else {
                     0
                 };
                 let qg = if src[2] >= star_floor {
-                    quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
+                    quantize_log10_raymarch_inv(src[2].log10(), lvl_lo, inv_star_span)
                 } else {
                     0
                 };
@@ -2273,19 +2379,34 @@ fn quantize_gas_level(
     is_vel: bool,
 ) -> MultilevelLevel {
     let v_cap = global_hi.abs().max(global_lo.abs()).max(1.0);
-    let mut out = Vec::with_capacity(rl.data.len());
-    let mut non_empty = 0usize;
-    for &v in &rl.data {
-        let q = if is_vel {
-            quantize_linear_velocity(v, v_cap)
-        } else {
-            quantize_log10_raymarch(v, global_lo, global_hi)
-        };
-        if q > 0 {
-            non_empty += 1;
-        }
-        out.push(q);
-    }
+    let inv_2cap = 1.0 / (2.0 * v_cap);
+    let inv_span = 1.0 / (global_hi - global_lo).max(1e-6);
+    let mut out = vec![0u8; rl.data.len()];
+    let non_empty: usize = out
+        .par_chunks_mut(65_536)
+        .zip(rl.data.par_chunks(65_536))
+        .map(|(dst, src)| {
+            let mut count = 0usize;
+            if is_vel {
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    let q = quantize_linear_velocity_inv(v, v_cap, inv_2cap);
+                    *d = q;
+                    if q > 0 {
+                        count += 1;
+                    }
+                }
+            } else {
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    let q = quantize_log10_raymarch_inv(v, global_lo, inv_span);
+                    *d = q;
+                    if q > 0 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        })
+        .sum();
     let byte_length = out.len();
     MultilevelLevel {
         level_index: rl.level_index,
@@ -3330,6 +3451,120 @@ mod tests {
             assert_eq!(lvl.non_empty_voxels, ref_lvl.non_empty_voxels);
             assert_eq!(lvl.lo.to_bits(), ref_lvl.lo.to_bits());
             assert_eq!(lvl.hi.to_bits(), ref_lvl.hi.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_batch23_hoisted_trilinear_radial_taper_and_quantize_parity() {
+        // 1. Hoisted trilinear sampling must be bit-identical to sample_coarse_trilinear
+        let nc = 16usize;
+        let n = 64usize;
+        let scale = nc as f64 / n as f64;
+        let nc2 = nc * nc;
+        let grid: Vec<f64> = (0..(nc * nc2))
+            .map(|i| ((i as f64) * 0.0137).sin() + 2.0)
+            .collect();
+        let x_lut: Vec<(usize, usize, f64)> = (0..n)
+            .map(|ix| coarse_axis_bracket(ix as f64 + 0.5, nc, scale))
+            .collect();
+        for iz in (0..n).step_by(7) {
+            let (z0, z1, tz) = coarse_axis_bracket(iz as f64 + 0.5, nc, scale);
+            for iy in (0..n).step_by(5) {
+                let (y0, y1, ty) = coarse_axis_bracket(iy as f64 + 0.5, nc, scale);
+                let (b00, b10, b01, b11) = (
+                    nc2 * z0 + nc * y0,
+                    nc2 * z0 + nc * y1,
+                    nc2 * z1 + nc * y0,
+                    nc2 * z1 + nc * y1,
+                );
+                for (ix, &(x0, x1, tx)) in x_lut.iter().enumerate() {
+                    let fast = sample_coarse_trilinear_hoisted(
+                        &grid, b00, b10, b01, b11, x0, x1, tx, ty, tz,
+                    );
+                    let ref_v = sample_coarse_trilinear(
+                        &grid,
+                        nc,
+                        ix as f64 + 0.5,
+                        iy as f64 + 0.5,
+                        iz as f64 + 0.5,
+                        scale,
+                    );
+                    assert_eq!(fast.to_bits(), ref_v.to_bits());
+                }
+            }
+        }
+
+        // 2. RadialTaper must match radial_cosine_taper across interior, taper band, and exterior
+        let r_mask = 32.0;
+        let taper = RadialTaper::new(r_mask);
+        for i in 0..=400 {
+            let r = (i as f64) * 0.1;
+            let r2 = r * r;
+            assert_eq!(taper.eval_r2(r2).to_bits(), radial_cosine_taper(r2, r_mask).to_bits());
+        }
+
+        // 3. Parallel deposit_gas_level fused min/max and parallel quantize_gas_level parity
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+        let idx = SpatialIndex::build(&snap);
+        for &(field, is_vel) in &[
+            (VolumeField::NH, false),
+            (VolumeField::T, false),
+            (VolumeField::Vz, true),
+        ] {
+            let rl = deposit_gas_level(&snap, &idx, [0.0; 3], 150.0, 24, field, 0.0, 0);
+            let mut seq_min = f32::INFINITY;
+            let mut seq_max = f32::NEG_INFINITY;
+            for &v in &rl.data {
+                if v.is_finite() {
+                    seq_min = seq_min.min(v);
+                    seq_max = seq_max.max(v);
+                }
+            }
+            assert_eq!(rl.min_val.to_bits(), seq_min.to_bits());
+            assert_eq!(rl.max_val.to_bits(), seq_max.to_bits());
+
+            let v_cap = rl.max_val.abs().max(rl.min_val.abs()).max(1.0);
+            let expected_q: Vec<u8> = rl
+                .data
+                .iter()
+                .map(|&v| {
+                    if is_vel {
+                        quantize_linear_velocity(v, v_cap)
+                    } else {
+                        quantize_log10_raymarch(v, rl.min_val, rl.max_val)
+                    }
+                })
+                .collect();
+            let exp_non_empty = expected_q.iter().filter(|&&b| b > 0).count();
+            let ql = quantize_gas_level(rl, seq_min, seq_max, is_vel);
+            assert_eq!(ql.data, expected_q);
+            assert_eq!(ql.non_empty_voxels, exp_non_empty);
+        }
+    }
+
+    #[test]
+    fn test_batch23_adaptive_star_hsml_select_nth_parity() {
+        let n = 513usize;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.37).sin()) * 40.0).collect();
+        let y: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.71).cos()) * 35.0).collect();
+        let z: Vec<f32> = (0..n).map(|i| ((i as f32 * 1.13).sin()) * 15.0).collect();
+        let got = estimate_adaptive_star_hsml_kpc(&x, &y, &z);
+
+        let mut radii: Vec<f64> = (0..n)
+            .map(|i| ((x[i] as f64).powi(2) + (y[i] as f64).powi(2) + (z[i] as f64).powi(2)).sqrt())
+            .collect();
+        let mut sorted = radii.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let r_med = sorted[n / 2].max(0.5);
+        let n_cbrt = (n as f64).cbrt().max(1.0);
+        for (i, r) in radii.drain(..).enumerate() {
+            let ref_h = (0.12 * (r_med / n_cbrt) * (1.0 + 3.0 * (r / r_med).powf(1.35)))
+                .clamp(0.02, 25.0) as f32;
+            assert!(
+                (got[i] - ref_h).abs() <= 1e-6,
+                "star {i}: got={} vs ref={ref_h}",
+                got[i]
+            );
         }
     }
 }

@@ -8,6 +8,7 @@ A lightweight, stdlib-first Python SDK for driving a local or HPC **HaloSight (`
 - **`yt` / `Trident` LightRay import:** Send any `.h5` LightRay straight into HaloSight's 16-ion exact Voigt synthesizer (`load_trident_lightray`).
 - **3D FITS IFU Moment Maps & Spaxels:** Load MUSE / KCWI / iMaNGA / ALMA / VLA FITS datacubes and query Moment-0/1/2 maps and 1D spaxel spectra (`load_ifu`, `ifu_moments`, `ifu_spaxel`).
 - **46 Dual-Engine Astronomy Toolkits:** Uniform `toolkit_status(slug)` and `toolkit_run(slug, payload)` access across all 46 canonical slugs in `CANONICAL_TOOLKIT_SLUGS`, plus dedicated convenience wrappers for 16 toolkits (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`).
+- **First-class JupyterLab / IPython Ergonomics:** Embed the interactive HaloSight Workbench directly in notebook cells with `embed_workbench(...)` / `HaloSightWidget` / `client.embed(...)`, and inspect structured API responses as clean, strictly HTML-escaped `_repr_html_()` summary cards (`CgsResponse`) with zero extra dependencies.
 
 ## Quickstart
 
@@ -40,6 +41,31 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
 
 - **Generic API (all 46 slugs):** `cgs.toolkit_status(slug)` and `cgs.toolkit_run(slug, payload)` work for every slug in `CANONICAL_TOOLKIT_SLUGS`.
 - **Dedicated Convenience Pairs (16 toolkits):** `agama_status`/`agama_run`, `dsps_status`/`dsps_run`, `galapy_status`/`run_galapy`, `galax_status`/`galax_run`, `grizli_status`/`grizli_run`, `halox_status`/`halox_run`, `linetools_status`/`run_linetools`, `msaexp_status`/`run_msaexp`, `pianistpy_status`/`pianistpy_run`, `powderday_status`/`powderday_run`, `pyigm_status`/`run_pyigm`, `rascas_status`/`run_rascas`, `rbcodes_status`/`rbcodes_run`, `smart_status`/`run_smart`, `thor_status`/`run_thor`, and `voigtfit_status`/`voigtfit_run`.
+
+## JupyterLab & IPython Notebook Ergonomics
+
+`cgs_client` implements IPython's `_repr_html_()` protocol using only the Python standard library (zero `ipywidgets` or external frontend dependencies):
+
+```python
+from cgs_client import CgsClient, embed_workbench
+
+# 1. Embed the HaloSight Workbench iframe directly in a notebook cell
+embed_workbench(
+    "http://127.0.0.1:8790",
+    workspace="spectra",
+    object_id="cgm-488530",
+    height=680,
+)
+
+# 2. Or embed directly from an existing client and inspect rich response cards
+client = CgsClient("http://127.0.0.1:8790")
+client          # renders a connection summary card (never exposes bearer tokens)
+client.health() # returns a dict-compatible CgsResponse with a status badge card
+client.embed(workspace="3d", object_id="cgm-488530", height=720)
+```
+
+- **Strict XSS safety & secure auth handoff:** All URLs are validated to `http://` or `https://` without embedded credentials, `iframe` elements include `sandbox`, `allow="clipboard-write; fullscreen"`, `allowfullscreen`, and `referrerpolicy="no-referrer"`, and every user- or server-supplied string is escaped via `html.escape(..., quote=True)`. When `CgsClient` holds a `CGS_AUTH_TOKEN`, `client.embed()` mints a short-lived single-use `/api/auth/embed-ticket` handoff ticket (redeemed via `/auth/embed` into an `HttpOnly` `cgs_token` cookie) instead of exposing the bearer token in HTML or notebook outputs.
+- **100% `dict` compatibility:** `CgsResponse` subclasses `dict`, so `isinstance(resp, dict)`, `resp == {...}`, indexing, and `json.dumps(resp)` continue to work identically.
 
 ## Error Handling
 

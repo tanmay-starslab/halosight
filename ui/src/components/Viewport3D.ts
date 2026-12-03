@@ -71,6 +71,11 @@ function ensureRenderStudioToggleStyles(): void {
   background: var(--bg-surface-2);
   border-color: var(--accent-border);
 }
+@media (max-height: 560px) {
+  .cgs-rs-root {
+    bottom: clamp(12px, 14vh, 168px);
+  }
+}
 `;
   document.head.appendChild(style);
 }
@@ -301,16 +306,16 @@ function ensureCameraPresetStyles(): void {
 .cgs-cam-preset-pill {
   position: absolute;
   left: 12px;
-  top: 246px;
+  top: 374px;
   z-index: 15;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  width: 48px;
+  width: 44px;
   box-sizing: border-box;
-  gap: 3px;
-  padding: 5px 4px;
-  border-radius: 12px;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 11px;
   background: rgba(14, 14, 17, 0.78);
   backdrop-filter: blur(20px) saturate(165%);
   -webkit-backdrop-filter: blur(20px) saturate(165%);
@@ -947,10 +952,10 @@ export class Viewport3D {
 
   private updatePresetPillVisibility(): void {
     if (!this.presetPillEl) return;
-    // Left-docked camera rail (left: 12px, width: 48px) always clears the left-docked
-    // controls drawer (left: 68px); hide only if viewport height cannot fit the vertical rail.
+    // Left-docked camera rail (left: 12px, top: 374px, width: 44px) clears #v3d-left-rail (y=52..366px);
+    // hide when viewport height cannot fit both vertical rails cleanly.
     const height = this.el.clientHeight || 0;
-    const hideForTinyHeight = height > 0 && height < 390;
+    const hideForTinyHeight = height > 0 && height < 512;
     this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
@@ -1074,6 +1079,7 @@ export class Viewport3D {
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post(settingsStore.getIframeSyncPayload());
+    this.post({ type: 'cgs-toggle-layer', layer: 'gas', value: state.layers.gas });
     this.post({
       type: 'cgs:set-star-render',
       on: state.layers.stars,
@@ -1083,6 +1089,8 @@ export class Viewport3D {
       mu0: state.layers.starMu0,
       dustStrength: state.layers.dustOpacity,
     });
+    this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
+    this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
@@ -1329,12 +1337,24 @@ export class Viewport3D {
 
   applyRenderStudio(state: RenderStudioState): void {
     this.pendingRenderStudio = state;
+    this.pendingStudioPostFx = null;
+    this.pendingStudioClip = null;
     this.post({ type: 'cgs:renderStudio', state });
+  }
+
+  onRenderStudioOpenChange(open: boolean): void {
+    if (!open || !this.drawerOpen) return;
+    const width = this.el.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0);
+    if (width > 0 && width < 720) {
+      this.post({ type: 'cgs-toggle-controls', open: false });
+    }
   }
 
   applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void {
     const { reset, ...persistentCamera } = camera;
-    this.pendingStudioCamera = this.iframeReady ? persistentCamera : camera;
+    this.pendingStudioCamera = this.iframeReady
+      ? { ...persistentCamera, bookmark: null }
+      : camera;
     if (store.get().autoOrbit !== camera.autoOrbit) {
       this.ignoreNextOrbitSync = true;
       store.patch({ autoOrbit: camera.autoOrbit });
@@ -1542,9 +1562,16 @@ export class Viewport3D {
         this.syncActivePresetUI(p);
       } else {
         this.syncActivePresetUI(null);
+        this.renderStudioPanel?.clearActiveCameraBookmark();
       }
     } else if (msg.type === 'cgs-drawer-state') {
       this.drawerOpen = Boolean(msg.open);
+      if (this.drawerOpen && this.renderStudioPanel?.isOpen()) {
+        const width = this.el.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0);
+        if (width > 0 && width < 720) {
+          this.renderStudioPanel.setOpen(false);
+        }
+      }
       this.updatePresetPillVisibility();
     } else if (msg.type === 'cgs-render-mode-state') {
       const rm = msg.mode;
@@ -1610,12 +1637,13 @@ export class Viewport3D {
 
   setRenderMode(mode: RenderMode): void {
     if (mode !== 'clipmap' && mode !== 'voronoi' && mode !== 'slice') return;
-    if (mode !== 'clipmap' && !this.voronoiCapable) return;
-    this.activeRenderMode = mode;
     if (!this.iframeReady) {
+      this.activeRenderMode = mode;
       this.pendingRenderMode = mode;
       return;
     }
+    if (mode !== 'clipmap' && !this.voronoiCapable) return;
+    this.activeRenderMode = mode;
     this.pendingRenderMode = null;
     this.post({ type: 'cgs:set-render-mode', mode });
   }
@@ -1647,6 +1675,7 @@ export class Viewport3D {
 
   stepCamera(step: CameraStepCommand): void {
     this.syncActivePresetUI(null);
+    this.renderStudioPanel?.clearActiveCameraBookmark();
     if (!this.iframeReady) return;
     this.post({ type: 'cgs:camera-step', ...step });
   }
@@ -1677,7 +1706,7 @@ export class Viewport3D {
     if (typeof params.dust === 'boolean') clean.dust = params.dust;
     if (typeof params.dustLaw === 'string' && params.dustLaw.trim()) clean.dustLaw = params.dustLaw.trim();
     if (params.dustStrength !== undefined && Number.isFinite(params.dustStrength)) {
-      clean.dustStrength = Math.max(0, Math.min(1.5, params.dustStrength));
+      clean.dustStrength = Math.max(0, Math.min(2.0, params.dustStrength));
     }
     if (params.mix !== undefined && Number.isFinite(params.mix)) {
       clean.mix = Math.max(0, Math.min(1, params.mix));
@@ -1695,13 +1724,13 @@ export class Viewport3D {
       clean.sat = Math.max(0, Math.min(3, params.sat));
     }
     if (params.crispness !== undefined && Number.isFinite(params.crispness)) {
-      clean.crispness = Math.max(0.5, Math.min(2.0, params.crispness));
+      clean.crispness = Math.max(0.2, Math.min(2.5, params.crispness));
     }
     if (params.pointSize !== undefined && Number.isFinite(params.pointSize)) {
-      clean.pointSize = Math.max(0.5, Math.min(2.0, params.pointSize));
+      clean.pointSize = Math.max(0.5, Math.min(3.0, params.pointSize));
     }
     if (params.bloomStrength !== undefined && Number.isFinite(params.bloomStrength)) {
-      clean.bloomStrength = Math.max(0, Math.min(1.0, params.bloomStrength));
+      clean.bloomStrength = Math.max(0, Math.min(1.5, params.bloomStrength));
     }
     if (Object.keys(clean).length === 0) return;
     if (!this.iframeReady) {

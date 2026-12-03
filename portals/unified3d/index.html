@@ -268,13 +268,13 @@
   [data-theme="light"] #v3d-stage .v3d-doppler-leg .v3d-doppler-hi {
     color: #c8550e;
   }
-  /* Fade right-edge legends gracefully only when stage width < 520px and left drawer is open */
+  /* Fade right-edge legends gracefully when stage width < 560px and left drawer is open */
   @media (min-width: 560px) and (max-width: 700px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
       width: min(296px, calc(100% - 360px)) !important;
     }
   }
-  @media (max-width: 519px) {
+  @media (max-width: 559px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-doppler-leg,
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
       opacity: 0;
@@ -1862,7 +1862,7 @@
   }
   #v3d-compare-badge {
     position: absolute;
-    top: 48px;
+    top: 88px;
     right: 12px;
     z-index: 9;
     display: inline-flex;
@@ -1994,7 +1994,7 @@
     top: -9999px;
     left: -9999px;
     z-index: var(--z-tooltip, 9500);
-    max-width: 280px;
+    max-width: min(280px, calc(100vw - 76px));
     min-width: 100px;
     padding: 8px 10px;
     border-radius: 9px;
@@ -2625,12 +2625,22 @@ function showV3dTooltipFor(anchor) {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const pref = anchor.getAttribute("data-tip-placement") || "bottom";
-  let left = pref === "right" ? r.right + 8 : r.left + r.width / 2 - w / 2;
-  let top = pref === "right" ? r.top + r.height / 2 - h / 2 : r.bottom + 8;
-  if (top + h > vh - 10) top = r.top - h - 8;
-  if (left + w > vw - 10) left = vw - w - 10;
-  if (left < 10) left = 10;
-  if (top < 10) top = 10;
+  let left;
+  let top;
+  if (pref === "right") {
+    left = r.right + 8;
+    top = r.top + r.height / 2 - h / 2;
+    if (top + h > vh - 10) top = vh - h - 10;
+    if (top < 10) top = 10;
+    if (left + w > vw - 10) left = Math.max(r.right + 6, vw - w - 10);
+  } else {
+    left = r.left + r.width / 2 - w / 2;
+    top = r.bottom + 8;
+    if (top + h > vh - 10) top = r.top - h - 8;
+    if (left + w > vw - 10) left = vw - w - 10;
+    if (left < 10) left = 10;
+    if (top < 10) top = 10;
+  }
 
   v3dTipEl.style.left = `${Math.round(left)}px`;
   v3dTipEl.style.top = `${Math.round(top)}px`;
@@ -2796,11 +2806,12 @@ function enrichMounted3dTooltips() {
     el.removeAttribute("title");
   };
   setTip("#v3-orbit", "Auto-Orbit 3D Volume", "Smoothly rotate the 3D halo or cluster around its vertical axis.", "O");
-  setTip(".v3d-pv", "Save 3D View (PNG)", "Capture a high-resolution snapshot of the current 3D rendering.", "");
-  setTip(".v3d-fsb", "Toggle 3D Fullscreen", "Expand the WebGL2 3D volume canvas to fill your display.", "");
+  setTip("#v3-pivot", "Re-centre on Galaxy", "Reset the 3D orbit pivot back to the galaxy center.", "R");
+  setTip("#v3-save-stage", "Save 3D View (PNG)", "Capture a high-resolution snapshot of the current 3D rendering.", "");
+  setTip("#v3-fs-stage", "Toggle 3D Fullscreen", "Expand the WebGL2 3D volume canvas to fill your display.", "");
   setTip("#v3-fov", "Camera Field of View (FOV)", "Adjust perspective lens opening angle from telephoto (15°) to wide (90°).", "", "FOV θ_cam [deg]");
-  setTip('[data-proj="ortho"]', "Orthographic Projection", "Zero-parallax parallel projection ideal for exact scale & impact parameter comparisons.", "");
-  setTip('[data-proj="persp"]', "Perspective Projection", "Natural 3D depth foreshortening with adjustable camera FOV.", "");
+  setTip('[data-v3d-proj="ortho"]', "Orthographic Projection", "Zero-parallax parallel projection ideal for exact scale & impact parameter comparisons.", "");
+  setTip('[data-v3d-proj="persp"]', "Perspective Projection", "Natural 3D depth foreshortening with adjustable camera FOV.", "");
   setTip("#v3-depth-near, #v3-slab-near", "3D Depth Slab Bounds", "Slice along the line-of-sight axis to isolate foreground, midplane, or background gas.", "", "s / L_box ∈ [0.00, 1.00]");
   stashV3dSubtree(document.body);
 }
