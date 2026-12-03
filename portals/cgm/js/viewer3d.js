@@ -1764,6 +1764,8 @@ void main() {
   const onCtxLost = ev => {
     if (disposed) return;
     ev.preventDefault(); ctxLost = true; losses++;
+    if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
     try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
@@ -2312,7 +2314,12 @@ void main() {
     if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (!disposed && manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
 
   /* moving-frame path (design §5.5): exact samples while moving if they reach 30 fps, else the hardware path */
-  let calPoll = 0;
+  let calPoll = 0, calQueries = [];
+  function clearCalQueries() {
+    const g = renderer.getContext?.();
+    if (g && calQueries.length) { for (const qy of calQueries) g.deleteQuery(qy); }
+    calQueries = [];
+  }
   function timeFrames(n, exact, movingExact) {
     const gl = renderer.getContext(), px = new Uint8Array(4), ts = [], keep = useMovingExact; useMovingExact = movingExact;
     for (let i = 0; i < n; i++) { const off = camera.position.clone().sub(controls.target).applyAxisAngle(camera.up, 2 * Math.PI / Math.max(n, 12));
@@ -2336,6 +2343,7 @@ void main() {
     const bufPx = (stage.clientWidth || 600) * (stage.clientHeight || 400) * PR * PR, pr0 = exactPR;
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : "") + `|px${Math.round(bufPx / 2e5)}`; if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
     const p0 = camera.position.clone();
     if (tq && gl.createQuery) {
@@ -2363,8 +2371,9 @@ void main() {
       applyCalibration(median(mCpu), bufPx > CAL_EXACT_PX ? median(eCpu) : NaN, pr0, bufPx);
       draw(true);
       const allQ = [...mQueries, ...eQueries], tStart = performance.now();
+      calQueries = allQ;
       const poll = () => {
-        calPoll = 0; if (ctxLost || calibrated !== sig) { allQ.forEach(qy => gl.deleteQuery(qy)); return; }
+        calPoll = 0; if (disposed || ctxLost || calibrated !== sig) { clearCalQueries(); return; }
         const ready = allQ.every(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT_AVAILABLE));
         if (!ready && performance.now() - tStart < 500) { calPoll = requestAnimationFrame(poll); return; }
         const dis = gl.getParameter(tq.GPU_DISJOINT_EXT);
@@ -2373,7 +2382,7 @@ void main() {
           const te = eQueries.length ? median(eQueries.map(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT) / 1e6)) : NaN;
           if (tm > 0) { applyCalibration(tm, te, pr0, bufPx); if (!moving && !spinRaf) draw(true); }
         }
-        allQ.forEach(qy => gl.deleteQuery(qy));
+        clearCalQueries();
       };
       calPoll = requestAnimationFrame(poll);
       return;
@@ -2794,6 +2803,7 @@ void main() {
     const next = (m === "ortho" || m === "orthographic") ? "ortho" : "persp";
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     if (next !== projMode) {
+      anim++;
       const hv = hVis();
       if (next === "ortho") {
         orthoCam.position.copy(perspCam.position); orthoCam.up.copy(perspCam.up).normalize();
@@ -2945,6 +2955,7 @@ void main() {
   async function applySceneSnapshot(snap = {}) {
     if (!snap || typeof snap !== "object") return false;
     if (snap.species && canShow(snap.species)) await setSpecies(snap.species);
+    if (disposed) return false;
     if (snap.emissionLine && isCloudyLine(snap.emissionLine)) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
@@ -2972,6 +2983,7 @@ void main() {
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
+    anim++;
     if (Array.isArray(snap.pivot) && snap.pivot.length === 3) {
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
@@ -3665,7 +3677,7 @@ void main() {
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
-      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0;
+      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0; clearCalQueries();
       if (fallbackFs) toggleFullscreen(false); else if (fsEl() === el) document.exitFullscreen?.().catch(() => {});
       try { dprMq?.removeEventListener("change", onDpr); } catch { /* ignore */ }
       if (smoothW) { smoothW.terminate(); smoothW = null; for (const [, p] of smoothP) p[1](new Error("viewer disposed")); smoothP.clear(); }
@@ -3821,7 +3833,8 @@ void main() {
   }
   function _attachThumb(host, o = {}) {
     if (!host) throw new Error("mountThumb: no host element");
-    if (thumbHost && thumbHost !== host) { if (thumbClick) thumbHost.removeEventListener("click", thumbClick); io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
+    if (thumbHost && thumbClick) { thumbHost.removeEventListener("click", thumbClick); thumbClick = null; }
+    if (thumbHost && thumbHost !== host) { io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
     thumbHost = host; thumbSpin = o.spin !== false; io?.observe(host); el.classList.toggle("v3d-notags", o.tags === false);
     if (typeof o.onOpen === "function") { thumbClick = ev => { ev.preventDefault(); o.onOpen(); }; host.addEventListener("click", thumbClick); }
     if (!docked || (docked === "full" && !onScreen("full") && shown(host))) dock("thumb");

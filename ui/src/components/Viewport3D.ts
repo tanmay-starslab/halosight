@@ -1149,7 +1149,10 @@ export class Viewport3D {
     this.voronoiCapable = false;
     this.activeRenderMode = 'clipmap';
     this.pendingRenderMode = null;
-    this.pendingStudioCamera = null;
+    if (this.pendingStudioCamera) {
+      const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
+      this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
+    }
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -1251,6 +1254,16 @@ export class Viewport3D {
       this.pendingDepthBounds = null;
       this.post({ type: 'cgs:set-depth-bounds', startFrac: db.startFrac, endFrac: db.endFrac });
     }
+    if (this.pendingStudioCamera) {
+      const syncedCam = {
+        ...this.pendingStudioCamera,
+        autoOrbit: state.autoOrbit,
+        explicitOrbit: false,
+      };
+      const { reset: _dropReset, ...persistentCamera } = syncedCam;
+      this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
+      this.post({ type: 'cgs:camera', ...syncedCam });
+    }
     if (this.pendingProjection) {
       const proj = this.pendingProjection;
       this.pendingProjection = null;
@@ -1316,15 +1329,6 @@ export class Viewport3D {
       };
       this.pendingRenderStudio = syncedStudio;
       this.post({ type: 'cgs:renderStudio', state: syncedStudio });
-    }
-    if (this.pendingStudioCamera) {
-      const syncedCam = {
-        ...this.pendingStudioCamera,
-        autoOrbit: state.autoOrbit,
-        explicitOrbit: false,
-      };
-      this.pendingStudioCamera = syncedCam;
-      this.post({ type: 'cgs:camera', ...syncedCam });
     }
     if (this.pendingStudioPostFx) {
       this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
