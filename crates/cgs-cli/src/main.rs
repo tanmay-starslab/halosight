@@ -612,6 +612,12 @@ enum Commands {
     Camels(Box<CamelsArgs>),
     /// Voxelize a 3D gas snapshot into an N^3 uniform grid offline.
     Voxelize(Box<VoxelizeArgs>),
+    /// Probe local Python/native scientific backends and execution modes.
+    Backends(Box<BackendsArgs>),
+    /// Inspect local host resources and Slurm HPC cluster availability, partitions, and active jobs.
+    Cluster(Box<ClusterArgs>),
+    /// List curated multi-step Agent Orchestrator workflow DAG templates.
+    Orchestrator(Box<OrchestratorArgs>),
 }
 
 #[derive(clap::Args)]
@@ -993,6 +999,30 @@ struct VoxelizeArgs {
     #[arg(long, default_value_t = 180.0)]
     half_width_kpc: f64,
     /// Emit full machine-readable JSON summary output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct BackendsArgs {
+    /// Bypass cached backend probe results and re-probe local Python packages.
+    #[arg(long, default_value_t = false)]
+    refresh: bool,
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct ClusterArgs {
+    /// Emit full machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct OrchestratorArgs {
+    /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false)]
     json: bool,
 }
@@ -1433,6 +1463,9 @@ impl Cli {
             Commands::Maps(args) => args.json,
             Commands::Camels(args) => args.json,
             Commands::Voxelize(args) => args.json,
+            Commands::Backends(args) => args.json,
+            Commands::Cluster(args) => args.json,
+            Commands::Orchestrator(args) => args.json,
         }
     }
 }
@@ -4114,6 +4147,165 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 );
             }
         }
+        Commands::Backends(args) => {
+            let BackendsArgs { refresh, json } = *args;
+            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let uri = if refresh {
+                "/api/backends/status?refresh=true"
+            } else {
+                "/api/backends/status"
+            };
+            let (code, body) = invoke_local_api_json(state, "GET", uri, None)
+                .await
+                .map_err(CliError::Runtime)?;
+            if code >= 400 {
+                let msg = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("backends status failed with HTTP {code}: {body}"));
+                return Err(CliError::Runtime(msg));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let py_ver = body
+                    .get("python_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let py_exec = body
+                    .get("python_executable")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let env_type = body
+                    .get("env_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                let installed = body
+                    .get("installed_packages")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let total = body
+                    .get("total_packages")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let toolkits = body
+                    .get("toolkit_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let duration_ms = body
+                    .get("probe_duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                println!("=== HaloSight Scientific Backends ===");
+                println!("Python: {py_ver} ({env_type}) -> {py_exec}");
+                println!(
+                    "Packages: {installed}/{total} installed across {toolkits} toolkits (probe {duration_ms} ms)"
+                );
+                if let Some(err) = body.get("probe_error").and_then(|v| v.as_str()) {
+                    println!("Probe warning: {err}");
+                }
+            }
+        }
+        Commands::Cluster(args) => {
+            let ClusterArgs { json } = *args;
+            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let (code, body) = invoke_local_api_json(state, "GET", "/api/cluster/status", None)
+                .await
+                .map_err(CliError::Runtime)?;
+            if code >= 400 {
+                let msg = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("cluster status failed with HTTP {code}: {body}"));
+                return Err(CliError::Runtime(msg));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let hostname = body
+                    .get("hostname")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("localhost");
+                let cores = body.get("cpu_cores").and_then(|v| v.as_u64()).unwrap_or(0);
+                let ram_avail = body
+                    .get("ram_available_mb")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let ram_total = body
+                    .get("ram_total_mb")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let slurm_avail = body
+                    .get("slurm_available")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let n_parts = body
+                    .get("partitions")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let n_jobs = body
+                    .get("active_jobs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                println!("=== HaloSight HPC Cluster Status ===");
+                println!(
+                    "Host: {hostname} | CPUs: {cores} | RAM: {ram_avail}/{ram_total} MiB available"
+                );
+                println!(
+                    "Slurm: {} | Partitions: {n_parts} | Active jobs: {n_jobs}",
+                    if slurm_avail { "available" } else { "unavailable" }
+                );
+            }
+        }
+        Commands::Orchestrator(args) => {
+            let OrchestratorArgs { json } = *args;
+            let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+            let (code, body) =
+                invoke_local_api_json(state, "GET", "/api/orchestrator/templates", None)
+                    .await
+                    .map_err(CliError::Runtime)?;
+            if code >= 400 {
+                let msg = body
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        format!("orchestrator templates failed with HTTP {code}: {body}")
+                    });
+                return Err(CliError::Runtime(msg));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&body)?);
+            } else {
+                let templates = body
+                    .get("templates")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]);
+                println!(
+                    "=== HaloSight Agent Orchestrator Templates ({}) ===",
+                    templates.len()
+                );
+                for tpl in templates {
+                    let id = tpl.get("id").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    let name = tpl
+                        .get("name")
+                        .or_else(|| tpl.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id);
+                    let nodes = tpl
+                        .get("nodes")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    println!("  {id:<28} ({nodes} nodes) — {name}");
+                }
+            }
+        }
     }
 
     Ok(())
@@ -5148,5 +5340,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_cli_phase_abc_backends_cluster_orchestrator_subcommands() {
+        let b_plain = Cli::try_parse_from(["cgs", "backends"]).expect("parse backends");
+        assert!(!b_plain.wants_json());
+        let b_json = Cli::try_parse_from(["cgs", "backends", "--refresh", "--json"])
+            .expect("parse backends --refresh --json");
+        assert!(b_json.wants_json());
+
+        let c_plain = Cli::try_parse_from(["cgs", "cluster"]).expect("parse cluster");
+        assert!(!c_plain.wants_json());
+        let c_json = Cli::try_parse_from(["cgs", "cluster", "--json"]).expect("parse cluster --json");
+        assert!(c_json.wants_json());
+
+        let o_plain = Cli::try_parse_from(["cgs", "orchestrator"]).expect("parse orchestrator");
+        assert!(!o_plain.wants_json());
+        let o_json = Cli::try_parse_from(["cgs", "orchestrator", "--json"])
+            .expect("parse orchestrator --json");
+        assert!(o_json.wants_json());
+    }
+
+    #[tokio::test]
+    async fn test_cli_phase_abc_local_api_routes() {
+        let state = AppState::new("ui/dist".to_string(), default_cache_dir());
+        let (cluster_code, cluster_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/cluster/status", None)
+                .await
+                .expect("cluster status invoke");
+        assert_eq!(cluster_code, 200);
+        assert!(cluster_body.get("hostname").and_then(|v| v.as_str()).is_some());
+        assert!(cluster_body.get("cpu_cores").and_then(|v| v.as_u64()).is_some());
+
+        let (orch_code, orch_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/orchestrator/templates", None)
+                .await
+                .expect("orchestrator templates invoke");
+        assert_eq!(orch_code, 200);
+        assert!(
+            orch_body
+                .get("templates")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "expected non-empty orchestrator templates list"
+        );
+
+        let (backends_code, backends_body) =
+            invoke_local_api_json(state, "GET", "/api/backends/status", None)
+                .await
+                .expect("backends status invoke");
+        assert_eq!(backends_code, 200);
+        assert!(backends_body.get("packages").and_then(|v| v.as_array()).is_some());
     }
 }
