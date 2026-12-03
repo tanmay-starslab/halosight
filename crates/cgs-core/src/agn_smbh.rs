@@ -26,7 +26,9 @@
 
 use crate::snapshot::GasSnapshot;
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -120,6 +122,7 @@ pub fn dust_sublimation_radius_pc(l_bol_erg_s: f64, t_sub_k: f64) -> f64 {
 
 /// Planck spectral radiance $B_\nu(T)$ in $\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$,
 /// guarded against exp overflow/underflow.
+#[cfg(test)]
 #[inline]
 fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
     if temp_k <= 1.0 || nu_hz <= 0.0 {
@@ -351,6 +354,124 @@ fn xray_photoelectric_sigma_cm2(energy_kev: f64) -> f64 {
     }
 }
 
+struct AgnSedGrid {
+    lambda_um: Vec<f64>,
+    nu_hz: Vec<f64>,
+    energy_ev: Vec<f64>,
+    two_h_nu3_c2: Vec<f64>,
+    dust_a_over_av: Vec<f64>,
+    q_abs_torus: Vec<f64>,
+    sil_profile: Vec<f64>,
+    corona_low_turn: Vec<f64>,
+    corona_refl_cut: Vec<f64>,
+    corona_ln_e_over_2: Vec<f64>,
+    xray_sigma: Vec<f64>,
+    radio_shape: Vec<f64>,
+    spin_curve: Vec<SpinEfficiencyPoint>,
+    log_lam_max: f64,
+    inv_d_log_lam: f64,
+    d_ln_nu: f64,
+}
+
+fn agn_sed_grid() -> &'static AgnSedGrid {
+    static GRID: OnceLock<AgnSedGrid> = OnceLock::new();
+    GRID.get_or_init(|| {
+        let n_grid = 240usize;
+        let log_lam_max = 5.477_121_25_f64;
+        let log_lam_min = -5.0_f64;
+        let d_log_lam = (log_lam_min - log_lam_max) / (n_grid - 1) as f64;
+        let inv_d_log_lam = 1.0 / d_log_lam;
+        let two_h_over_c2 = 2.0 * H_PLANCK_CGS / (C_CGS * C_CGS);
+        let ln_30 = 30.0_f64.ln();
+        let e_cut_kev = 150.0_f64;
+        let nu_5ghz = 5.0e9_f64;
+        let nu_break_jet = 3.0e11_f64;
+
+        let mut lambda_um = Vec::with_capacity(n_grid);
+        let mut nu_hz = Vec::with_capacity(n_grid);
+        let mut energy_ev = Vec::with_capacity(n_grid);
+        let mut two_h_nu3_c2 = Vec::with_capacity(n_grid);
+        let mut dust_a_over_av = Vec::with_capacity(n_grid);
+        let mut q_abs_torus = Vec::with_capacity(n_grid);
+        let mut sil_profile = Vec::with_capacity(n_grid);
+        let mut corona_low_turn = Vec::with_capacity(n_grid);
+        let mut corona_refl_cut = Vec::with_capacity(n_grid);
+        let mut corona_ln_e_over_2 = Vec::with_capacity(n_grid);
+        let mut xray_sigma = Vec::with_capacity(n_grid);
+        let mut radio_shape = Vec::with_capacity(n_grid);
+
+        for i in 0..n_grid {
+            let log_lam = log_lam_max + i as f64 * d_log_lam;
+            let lam = 10.0_f64.powf(log_lam);
+            let nu = C_CGS / (lam * 1.0e-4);
+            let ev = (H_PLANCK_CGS * nu) / EV_ERG;
+            let e_kev = ev * 1.0e-3;
+
+            lambda_um.push(lam);
+            nu_hz.push(nu);
+            energy_ev.push(ev);
+            two_h_nu3_c2.push(two_h_over_c2 * nu * nu * nu);
+            dust_a_over_av.push(agn_dust_a_over_av(lam));
+            q_abs_torus.push(if lam > 22.0 {
+                (22.0 / lam).powf(1.65)
+            } else {
+                1.0
+            });
+            let d97 = (lam - 9.7) / 1.55;
+            let d18 = (lam - 18.0) / 3.4;
+            sil_profile.push((-0.5 * d97 * d97).exp() + 0.42 * (-0.5 * d18 * d18).exp());
+
+            if e_kev >= 0.015 {
+                let r_turn = 0.12 / e_kev;
+                let low_turn = 1.0 / (1.0 + r_turn * r_turn * r_turn);
+                let dl = (e_kev.ln() - ln_30) / 0.65;
+                let refl = 1.0 + 0.45 * (-0.5 * dl * dl).exp();
+                corona_low_turn.push(low_turn);
+                corona_refl_cut.push((-e_kev / e_cut_kev).exp() * low_turn * refl);
+                corona_ln_e_over_2.push((e_kev * 0.5).ln());
+                xray_sigma.push(xray_photoelectric_sigma_cm2(e_kev));
+            } else {
+                corona_low_turn.push(0.0);
+                corona_refl_cut.push(0.0);
+                corona_ln_e_over_2.push(0.0);
+                xray_sigma.push(0.0);
+            }
+            radio_shape.push((nu / nu_5ghz).powf(-0.28) * (-nu / nu_break_jet).exp());
+        }
+        let d_ln_nu = (nu_hz[1] / nu_hz[0]).ln().abs();
+
+        let spin_samples = 49usize;
+        let mut spin_curve = Vec::with_capacity(spin_samples);
+        for k in 0..spin_samples {
+            let a = -0.998 + (k as f64 / (spin_samples - 1) as f64) * (0.998 - (-0.998));
+            spin_curve.push(SpinEfficiencyPoint {
+                spin_a: a,
+                r_isco_rg: kerr_r_isco_rg(a),
+                eta: kerr_radiative_efficiency(a),
+            });
+        }
+
+        AgnSedGrid {
+            lambda_um,
+            nu_hz,
+            energy_ev,
+            two_h_nu3_c2,
+            dust_a_over_av,
+            q_abs_torus,
+            sil_profile,
+            corona_low_turn,
+            corona_refl_cut,
+            corona_ln_e_over_2,
+            xray_sigma,
+            radio_shape,
+            spin_curve,
+            log_lam_max,
+            inv_d_log_lam,
+            d_ln_nu,
+        }
+    })
+}
+
 /// Compute complete multi-wavelength AGN broadband SED ($\nu L_\nu$ from radio $1\,\mathrm{GHz}$
 /// to $124\,\mathrm{keV}$ X-rays).
 pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
@@ -377,11 +498,9 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
     let r_sub_pc = dust_sublimation_radius_pc(l_bol, 1500.0);
 
     // Clumpy torus angular obscuration model (Nenkova et al. 2008)
-    // Torus scale height sigma_torus ~ 30 deg measured from equatorial plane (90 - inc_deg)
     let sigma_torus_deg = 22.0 + 22.0 * c_torus;
     let beta_eq = (90.0 - inc_deg).max(0.0);
     let n_clouds_los = 7.5 * (-(beta_eq / sigma_torus_deg).powi(2)).exp();
-    // Smooth optical extinction A_V [mag] and gas column N_H [cm^-2] along sightline
     let a_v_mag = if inc_deg < 32.0 {
         0.04 * (inc_deg / 32.0).powi(2)
     } else {
@@ -398,38 +517,24 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
         "Type 2 (Torus-Obscured)".to_string()
     };
 
-    // Build 240-point log-spaced wavelength grid from 30 cm (1 GHz) down to 1e-5 um (124 keV)
-    let n_grid = 240usize;
-    let log_lam_max = 5.477_121_25_f64; // 3e5 um = 30 cm (~1 GHz)
-    let log_lam_min = -5.0_f64; // 1e-5 um (~124 keV)
-    let mut lambda_um = Vec::with_capacity(n_grid);
-    let mut nu_hz = Vec::with_capacity(n_grid);
-    let mut energy_ev = Vec::with_capacity(n_grid);
-    for i in 0..n_grid {
-        let frac = i as f64 / (n_grid - 1) as f64;
-        let log_lam = log_lam_max + frac * (log_lam_min - log_lam_max);
-        let lam = 10.0_f64.powf(log_lam);
-        let nu = C_CGS / (lam * 1.0e-4);
-        let ev = (H_PLANCK_CGS * nu) / EV_ERG;
-        lambda_um.push(lam);
-        nu_hz.push(nu);
-        energy_ev.push(ev);
-    }
+    let grid = agn_sed_grid();
+    let n_grid = grid.lambda_um.len();
+    let nu_hz = &grid.nu_hz;
+    let energy_ev = &grid.energy_ev;
 
     // 1. Shakura-Sunyaev (1973) Multi-Temperature Blackbody Accretion Disk
-    // Radial rings from R_ISCO to R_out = 10^4 r_g
     let n_rings = 96usize;
     let r_min = r_isco_cm * 1.005;
     let r_max = 1.0e4 * r_g;
     let ln_r_min = r_min.ln();
     let ln_r_max = r_max.ln();
     let d_ln_r = (ln_r_max - ln_r_min) / (n_rings - 1) as f64;
+    const H_OVER_K: f64 = H_PLANCK_CGS / K_BOLTZ_CGS;
+    let four_pi2_dlnr = 4.0 * PI * PI * d_ln_r;
 
-    let mut ring_r = Vec::with_capacity(n_rings);
-    let mut ring_t = Vec::with_capacity(n_rings);
+    let mut active_rings: Vec<(f64, f64)> = Vec::with_capacity(n_rings);
     let mut t_disk_max_k = 0.0_f64;
     let pref_t4 = (3.0 * G_CGS * m_bh_msun * M_SUN_G * mdot_g_s) / (8.0 * PI * SIGMA_SB_CGS);
-    // Low-Eddington RIAF/ADAF transition: inner disk truncates gently for lambda_edd < 1e-3
     let riaf_trunc = if lambda_edd < 1.0e-3 {
         (1.0e-3 / lambda_edd).powf(0.30).min(15.0)
     } else {
@@ -444,41 +549,41 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
         } else {
             0.0
         };
-        let t_eff = (pref_t4 * factor / (r * r * r)).max(0.0).powf(0.25);
+        let t_eff = (pref_t4 * factor / (r * r * r)).max(0.0).sqrt().sqrt();
         if t_eff > t_disk_max_k {
             t_disk_max_k = t_eff;
         }
-        ring_r.push(r);
-        ring_t.push(t_eff);
+        if t_eff >= 20.0 {
+            let w = if j == 0 || j == n_rings - 1 { 0.5 } else { 1.0 };
+            active_rings.push((w * four_pi2_dlnr * r * r, H_OVER_K / t_eff));
+        }
     }
     if t_disk_max_k < 100.0 {
         t_disk_max_k = 100.0;
     }
 
-    // Integrate isotropic disk luminosity nu*L_nu = nu * 4*pi * integral[ 2*pi*r * B_nu(T(r)) dr ]
-    // Note: each face emits pi*B_nu per unit area, two faces => 2*pi*B_nu * 2*pi*r dr = 4*pi^2*r*B_nu dr
     let mut nu_lnu_disk_int = vec![0.0_f64; n_grid];
-    let mut disk_bol_raw = 0.0_f64;
     for i in 0..n_grid {
         let nu = nu_hz[i];
-        let mut l_nu = 0.0_f64;
-        for j in 0..n_rings {
-            let t = ring_t[j];
-            if t < 20.0 {
+        let mut sum_inv_expm1 = 0.0_f64;
+        for &(ring_w, inv_kt) in &active_rings {
+            let x = nu * inv_kt;
+            if x >= 700.0 {
                 continue;
             }
-            let r = ring_r[j];
-            let w = if j == 0 || j == n_rings - 1 { 0.5 } else { 1.0 };
-            let dr = r * d_ln_r;
-            l_nu += w * 4.0 * PI * PI * r * dr * planck_b_nu(nu, t);
+            let inv_denom = if x < 1.0e-5 {
+                1.0 / (x + 0.5 * x * x).max(1.0e-30)
+            } else {
+                1.0 / x.exp_m1()
+            };
+            sum_inv_expm1 += ring_w * inv_denom;
         }
-        nu_lnu_disk_int[i] = (nu * l_nu).max(0.0);
+        nu_lnu_disk_int[i] = (nu * grid.two_h_nu3_c2[i] * sum_inv_expm1).max(0.0);
     }
+    let mut disk_bol_raw = 0.0_f64;
     for i in 0..(n_grid - 1) {
-        let d_ln_nu = (nu_hz[i + 1] / nu_hz[i]).ln().abs();
-        disk_bol_raw += 0.5 * (nu_lnu_disk_int[i] + nu_lnu_disk_int[i + 1]) * d_ln_nu;
+        disk_bol_raw += 0.5 * (nu_lnu_disk_int[i] + nu_lnu_disk_int[i + 1]) * grid.d_ln_nu;
     }
-    // Scale disk luminosity so intrinsic disk + corona conserve L_bol cleanly
     let disk_target = 0.85 * l_bol;
     let disk_norm = if disk_bol_raw > 0.0 {
         disk_target / disk_bol_raw
@@ -489,22 +594,16 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
         *v *= disk_norm;
     }
 
-    // Extract intrinsic L_nu(2500 A) and L_5100 = nu L_nu(5100 A)
+    // O(1) log-linear interpolation on the uniform log10(lambda) grid
     let interp_nu_lnu = |target_lam_um: f64, vals: &[f64]| -> f64 {
         let log_t = target_lam_um.log10();
-        for i in 0..(n_grid - 1) {
-            let l0 = lambda_um[i].log10();
-            let l1 = lambda_um[i + 1].log10();
-            if (l0 >= log_t && log_t >= l1) || (l0 <= log_t && log_t <= l1) {
-                let frac = if (l1 - l0).abs() > 1e-12 {
-                    (log_t - l0) / (l1 - l0)
-                } else {
-                    0.0
-                };
-                return vals[i] * (1.0 - frac) + vals[i + 1] * frac;
-            }
+        let pos = (log_t - grid.log_lam_max) * grid.inv_d_log_lam;
+        if !pos.is_finite() || pos < 0.0 || pos > (n_grid - 1) as f64 {
+            return vals[n_grid / 2];
         }
-        vals[n_grid / 2]
+        let i = (pos.floor() as usize).min(n_grid - 2);
+        let frac = pos - i as f64;
+        vals[i] * (1.0 - frac) + vals[i + 1] * frac
     };
 
     let l_5100_erg_s = interp_nu_lnu(0.5100, &nu_lnu_disk_int).max(1.0e32);
@@ -515,57 +614,56 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
 
     // Disk observed inclination & dust extinction
     let cos_i = inc_deg.to_radians().cos().clamp(0.0, 1.0);
-    // Eddington limb-darkened projection (Netzer 1987):
-    // f(mu) = (6/7) * mu * (1 + 2*mu), satisfying int_0^1 f(mu) dmu = 1 (4*pi flux conservation).
     let inc_proj = (6.0 / 7.0) * cos_i * (1.0 + 2.0 * cos_i);
     let mut nu_lnu_disk_obs = vec![0.0_f64; n_grid];
     for i in 0..n_grid {
-        let a_lam = a_v_mag * agn_dust_a_over_av(lambda_um[i]);
-        let atten = 10.0_f64.powf((-0.4 * a_lam).max(-45.0));
-        // Add tiny 1.5% scattered polarized light floor from narrow-line / polar cone
+        let a_lam = a_v_mag * grid.dust_a_over_av[i];
+        let atten = ((-0.4 * a_lam).max(-45.0) * LN_10).exp();
         let scattered = 0.015 * nu_lnu_disk_int[i];
         nu_lnu_disk_obs[i] = (nu_lnu_disk_int[i] * inc_proj * atten + scattered).max(0.0);
     }
 
-    // 2. Clumpy Dusty Torus IR Re-emission (Multi-temperature 60 K - 1500 K + silicate 9.7/18 um)
-    // Radial clumpy temperature profile T(r) = T_sub * (r/R_sub)^(-0.42) across 32 dust shells
-    let n_dust = 32usize;
-    let t_sub = 1480.0_f64;
-    let t_cold = 52.0_f64;
+    // 2. Clumpy Dusty Torus IR Re-emission (hoist 32 dust shells outside 240-wavelength loop)
+    const N_DUST: usize = 32;
+    let ln_t_sub = 1480.0_f64.ln();
+    let ln_t_cold = 52.0_f64.ln();
+    let hot_bias = 1.0 - 0.65 * (inc_deg / 90.0).powi(2);
+    let weight_exp = -1.55 + 0.55 * hot_bias;
+    let mut dust_shells = [(0.0_f64, 0.0_f64); N_DUST];
+    for (d, slot) in dust_shells.iter_mut().enumerate() {
+        let f = d as f64 / (N_DUST - 1) as f64;
+        let t_d = (ln_t_sub * (1.0 - f) + ln_t_cold * f).exp();
+        let weight = (t_d / 320.0).powf(weight_exp);
+        *slot = (weight, H_OVER_K / t_d);
+    }
+
     let mut nu_lnu_torus = vec![0.0_f64; n_grid];
-    let mut torus_bol_raw = 0.0_f64;
-    // Silicate 9.7 um feature: emission in Type 1, absorption in Type 2
     let sil_strength = 0.36 * (1.0 - (inc_deg / 48.0).powi(2)).clamp(-1.8, 1.0);
     for i in 0..n_grid {
-        let lam = lambda_um[i];
-        let nu = nu_hz[i];
-        if lam < 0.8 {
+        if grid.lambda_um[i] < 0.8 {
             continue;
         }
+        let nu = nu_hz[i];
         let mut sum_l = 0.0_f64;
-        for d in 0..n_dust {
-            let f = d as f64 / (n_dust - 1) as f64;
-            let t_d = (t_sub.ln() * (1.0 - f) + t_cold.ln() * f).exp();
-            // Weight more warmly for face-on (direct view of hot inner wall) and cooler for edge-on
-            let hot_bias = 1.0 - 0.65 * (inc_deg / 90.0).powi(2);
-            let weight = (t_d / 320.0).powf(-1.55 + 0.55 * hot_bias);
-            // Modified blackbody emissivity Q_abs ~ (lambda / 20 um)^(-beta) for lambda > 20 um
-            let q_abs = if lam > 22.0 {
-                (22.0 / lam).powf(1.65)
+        for &(weight, inv_kt) in &dust_shells {
+            let x = nu * inv_kt;
+            if x >= 700.0 {
+                continue;
+            }
+            let inv_denom = if x < 1.0e-5 {
+                1.0 / (x + 0.5 * x * x).max(1.0e-30)
             } else {
-                1.0
+                1.0 / x.exp_m1()
             };
-            sum_l += weight * q_abs * planck_b_nu(nu, t_d);
+            sum_l += weight * inv_denom;
         }
-        // Silicate 9.7 um & 18 um resonance
-        let g97 = (-0.5 * ((lam - 9.7) / 1.55).powi(2)).exp();
-        let g18 = (-0.5 * ((lam - 18.0) / 3.4).powi(2)).exp();
-        let sil_mod = (1.0 + sil_strength * (g97 + 0.42 * g18)).clamp(0.18, 1.65);
-        nu_lnu_torus[i] = (nu * sum_l * sil_mod).max(0.0);
+        let sil_mod = (1.0 + sil_strength * grid.sil_profile[i]).clamp(0.18, 1.65);
+        nu_lnu_torus[i] =
+            (nu * grid.two_h_nu3_c2[i] * grid.q_abs_torus[i] * sum_l * sil_mod).max(0.0);
     }
+    let mut torus_bol_raw = 0.0_f64;
     for i in 0..(n_grid - 1) {
-        let d_ln_nu = (nu_hz[i + 1] / nu_hz[i]).ln().abs();
-        torus_bol_raw += 0.5 * (nu_lnu_torus[i] + nu_lnu_torus[i + 1]) * d_ln_nu;
+        torus_bol_raw += 0.5 * (nu_lnu_torus[i] + nu_lnu_torus[i + 1]) * grid.d_ln_nu;
     }
     let l_ir_torus_erg_s = c_torus * disk_target;
     if torus_bol_raw > 0.0 {
@@ -579,8 +677,7 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
     let (log_l2kev_lnu, alpha_ox) = lusso_risaliti_alpha_ox(lnu_2500);
     let lnu_2kev = 10.0_f64.powf(log_l2kev_lnu);
     let gamma_xray = (1.85 + 0.28 * (lambda_edd / 0.1).max(1.0e-5).log10()).clamp(1.55, 2.35);
-    let alpha_x = gamma_xray - 1.0; // F_nu ~ nu^(-alpha_x)
-    let e_cut_kev = 150.0_f64;
+    let alpha_x = gamma_xray - 1.0;
 
     let mut nu_lnu_corona_int = vec![0.0_f64; n_grid];
     let mut nu_lnu_corona_obs = vec![0.0_f64; n_grid];
@@ -588,19 +685,14 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
     let mut l_2_10_kev_obs_erg_s = 0.0_f64;
 
     for i in 0..n_grid {
-        let e_kev = energy_ev[i] * 1.0e-3;
-        if e_kev < 0.015 {
+        let low_turn = grid.corona_low_turn[i];
+        if low_turn <= 0.0 {
             continue;
         }
-        // Smooth low-energy seed photon turnover below 0.15 keV
-        let low_turn = 1.0 / (1.0 + (0.12 / e_kev).powi(3));
-        // Compton reflection hump peaking near ~30 keV
-        let refl = 1.0 + 0.45 * (-0.5 * ((e_kev.ln() - 30.0_f64.ln()) / 0.65).powi(2)).exp();
-        let l_nu_x = lnu_2kev * (e_kev / 2.0).powf(-alpha_x) * (-e_kev / e_cut_kev).exp() * low_turn * refl;
+        let l_nu_x = lnu_2kev * (-alpha_x * grid.corona_ln_e_over_2[i]).exp() * grid.corona_refl_cut[i];
         let val_int = (nu_hz[i] * l_nu_x).max(0.0);
-        let tau_x = nh_obsc_cm2 * xray_photoelectric_sigma_cm2(e_kev);
+        let tau_x = nh_obsc_cm2 * grid.xray_sigma[i];
         let trans = (-tau_x.min(50.0)).exp();
-        // Scattered soft X-ray component (~2%)
         let val_obs = (val_int * trans + 0.02 * val_int * low_turn).max(0.0);
         nu_lnu_corona_int[i] = val_int;
         nu_lnu_corona_obs[i] = val_obs;
@@ -608,13 +700,10 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
 
     // Integrate 2-10 keV luminosity accurately
     for i in 0..(n_grid - 1) {
-        let e0 = energy_ev[i] * 1.0e-3;
-        let e1 = energy_ev[i + 1] * 1.0e-3;
-        let emid = 0.5 * (e0 + e1);
+        let emid = 0.5e-3 * (energy_ev[i] + energy_ev[i + 1]);
         if (2.0..=10.0).contains(&emid) {
-            let d_ln_nu = (nu_hz[i + 1] / nu_hz[i]).ln().abs();
-            l_2_10_kev_int_erg_s += 0.5 * (nu_lnu_corona_int[i] + nu_lnu_corona_int[i + 1]) * d_ln_nu;
-            l_2_10_kev_obs_erg_s += 0.5 * (nu_lnu_corona_obs[i] + nu_lnu_corona_obs[i + 1]) * d_ln_nu;
+            l_2_10_kev_int_erg_s += 0.5 * (nu_lnu_corona_int[i] + nu_lnu_corona_int[i + 1]) * grid.d_ln_nu;
+            l_2_10_kev_obs_erg_s += 0.5 * (nu_lnu_corona_obs[i] + nu_lnu_corona_obs[i + 1]) * grid.d_ln_nu;
         }
     }
     let kappa_x_bol = if l_2_10_kev_int_erg_s > 0.0 {
@@ -627,16 +716,9 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
     let nu_4400 = C_CGS / (0.4400 * 1.0e-4);
     let lnu_4400 = interp_nu_lnu(0.4400, &nu_lnu_disk_int).max(1.0e32) / nu_4400;
     let lnu_5ghz = radio_loudness * lnu_4400;
-    let nu_5ghz = 5.0e9_f64;
-    let nu_break_jet = 3.0e11_f64; // 300 GHz (1 mm) synchrotron self-absorption / cooling turnover
     let mut nu_lnu_radio_jet = vec![0.0_f64; n_grid];
     for i in 0..n_grid {
-        let nu = nu_hz[i];
-        // Flat core synchrotron (alpha_r = 0.25) turning over above sub-mm
-        let l_nu_r = lnu_5ghz
-            * (nu / nu_5ghz).powf(-0.28)
-            * (-nu / nu_break_jet).exp();
-        nu_lnu_radio_jet[i] = (nu * l_nu_r).max(0.0);
+        nu_lnu_radio_jet[i] = (nu_hz[i] * lnu_5ghz * grid.radio_shape[i]).max(0.0);
     }
 
     // Combine total observed & intrinsic SEDs
@@ -678,17 +760,10 @@ pub fn compute_agn_sed(req: &AgnSedRequest) -> AgnSedResult {
         })
         .collect();
 
-    // Exact spin-efficiency curve for inset plot
-    let spin_samples = 49usize;
-    let mut spin_curve = Vec::with_capacity(spin_samples);
-    for k in 0..spin_samples {
-        let a = -0.998 + (k as f64 / (spin_samples - 1) as f64) * (0.998 - (-0.998));
-        spin_curve.push(SpinEfficiencyPoint {
-            spin_a: a,
-            r_isco_rg: kerr_r_isco_rg(a),
-            eta: kerr_radiative_efficiency(a),
-        });
-    }
+    let spin_curve = grid.spin_curve.clone();
+    let lambda_um = grid.lambda_um.clone();
+    let nu_hz = grid.nu_hz.clone();
+    let energy_ev = grid.energy_ev.clone();
 
     let label = req
         .preset_label
@@ -2616,16 +2691,18 @@ pub fn format_agn_csv(
     out.push_str("# Cosmic Gas Studio - Wave 52A AGN & SMBH Observatory Export\n");
 
     if let Some(s) = sed {
-        out.push_str(&format!(
-            "# SED_SUMMARY: label=\"{}\", log_M_BH={:.3}, lambda_Edd={:.4e}, spin_a={:.3}, inc_deg={:.1}, r_ISCO_rg={:.3}, eta={:.4}, L_Edd={:.4e}, L_bol={:.4e}, alpha_OX={:.3}, type=\"{}\"\n",
+        let _ = writeln!(
+            out,
+            "# SED_SUMMARY: label=\"{}\", log_M_BH={:.3}, lambda_Edd={:.4e}, spin_a={:.3}, inc_deg={:.1}, r_ISCO_rg={:.3}, eta={:.4}, L_Edd={:.4e}, L_bol={:.4e}, alpha_OX={:.3}, type=\"{}\"",
             s.label, s.log_m_bh, s.eddington_ratio, s.spin_a, s.inclination_deg,
             s.r_isco_rg, s.eta_radiative, s.l_edd_erg_s, s.l_bol_erg_s, s.alpha_ox, s.agn_type
-        ));
+        );
         out.push_str("section,lambda_um,nu_hz,nu_lnu_total_obs,nu_lnu_disk_obs,nu_lnu_torus,nu_lnu_corona_obs,nu_lnu_radio_jet\n");
         let stride = (s.lambda_um.len() / 60).max(1);
         for i in (0..s.lambda_um.len()).step_by(stride) {
-            out.push_str(&format!(
-                "sed,{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}\n",
+            let _ = writeln!(
+                out,
+                "sed,{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
                 s.lambda_um[i],
                 s.nu_hz[i],
                 s.nu_lnu_total_obs[i],
@@ -2633,34 +2710,37 @@ pub fn format_agn_csv(
                 s.nu_lnu_torus[i],
                 s.nu_lnu_corona_obs[i],
                 s.nu_lnu_radio_jet[i],
-            ));
+            );
         }
     }
 
     if let Some(r) = reverb {
-        out.push_str(&format!(
-            "# REVERBERATION_SUMMARY: geometry={}, line=\"{}\", tau_true_d={:.3}, tau_cent_d={:.3}, tau_err_d={:.3}, r_max={:.4}, rel_err={:.4}, log_M_BH_true={:.3}, log_M_BH_vir={:.3}, FWHM_kms={:.1}\n",
+        let _ = writeln!(
+            out,
+            "# REVERBERATION_SUMMARY: geometry={}, line=\"{}\", tau_true_d={:.3}, tau_cent_d={:.3}, tau_err_d={:.3}, r_max={:.4}, rel_err={:.4}, log_M_BH_true={:.3}, log_M_BH_vir={:.3}, FWHM_kms={:.1}",
             r.geometry, r.line_species, r.tau_true_days, r.tau_cent_days, r.tau_cent_err_days,
             r.r_max_iccf, r.lag_recovery_rel_err, r.log_m_bh_true, r.log_m_bh_virial, r.fwhm_kms
-        ));
+        );
         out.push_str("section,lag_days,r_iccf,r_line_interp,r_cont_interp\n");
         let stride = (r.iccf.len() / 60).max(1);
         for p in r.iccf.iter().step_by(stride) {
-            out.push_str(&format!(
-                "iccf,{:.4},{:.5},{:.5},{:.5}\n",
+            let _ = writeln!(
+                out,
+                "iccf,{:.4},{:.5},{:.5},{:.5}",
                 p.lag_days, p.r_iccf, p.r_line_interp, p.r_cont_interp
-            ));
+            );
         }
     }
 
     if let Some(sc) = scaling {
-        out.push_str(&format!(
-            "# SCALING_FEEDBACK_SUMMARY: target=\"{}\", log_M_BH={:.3}, log_M_star={:.3}, sigma_kms={:.1}, dM_sigma_dex={:.3}, dM_Mstar_RV15_dex={:.3}, Mdot_Bondi={:.4e}, R_Bondi_pc={:.3}, mode={}, P_jet={:.4e}, L_cool={:.4e}, P_jet_over_L_cool={:.3}, E_AGN_over_E_bind={:.3}\n",
+        let _ = writeln!(
+            out,
+            "# SCALING_FEEDBACK_SUMMARY: target=\"{}\", log_M_BH={:.3}, log_M_star={:.3}, sigma_kms={:.1}, dM_sigma_dex={:.3}, dM_Mstar_RV15_dex={:.3}, Mdot_Bondi={:.4e}, R_Bondi_pc={:.3}, mode={}, P_jet={:.4e}, L_cool={:.4e}, P_jet_over_L_cool={:.3}, E_AGN_over_E_bind={:.3}",
             sc.target_label, sc.log_m_bh, sc.log_m_star, sc.sigma_star_kms,
             sc.delta_m_sigma_dex, sc.delta_m_mstar_reines_dex,
             sc.mdot_bondi_msun_yr, sc.r_bondi_pc, sc.feedback_mode,
             sc.p_jet_erg_s, sc.l_cool_erg_s, sc.p_jet_over_l_cool, sc.e_agn_over_e_bind
-        ));
+        );
     }
 
     out
@@ -2681,56 +2761,68 @@ pub fn format_agn_apj_latex(
     out.push_str("\\startdata\n");
 
     if let Some(s) = sed {
-        out.push_str(&format!(
-            "Accretion Disk & $\\log_{{10}}(M_{{\\rm BH}}/M_\\odot)$ & ${:.2}$ & $a_* = {:.3}$, $r_{{\\rm ISCO}} = {:.2}\\,r_g$ \\\\\n",
+        let _ = writeln!(
+            out,
+            "Accretion Disk & $\\log_{{10}}(M_{{\\rm BH}}/M_\\odot)$ & ${:.2}$ & $a_* = {:.3}$, $r_{{\\rm ISCO}} = {:.2}\\,r_g$ \\\\",
             s.log_m_bh, s.spin_a, s.r_isco_rg
-        ));
-        out.push_str(&format!(
-            "Accretion Disk & Radiative Efficiency $\\eta(a_*)$ & ${:.4}$ & Novikov--Thorne (1973) \\\\\n",
+        );
+        let _ = writeln!(
+            out,
+            "Accretion Disk & Radiative Efficiency $\\eta(a_*)$ & ${:.4}$ & Novikov--Thorne (1973) \\\\",
             s.eta_radiative
-        ));
-        out.push_str(&format!(
-            "Accretion Disk & $L_{{\\rm Edd}}$ / $L_{{\\rm bol}}$ & ${:.2} \\times 10^{{{}}}$ / ${:.2} \\times 10^{{{}}}$ & $\\mathrm{{erg\\,s^{{-1}}}}$ ($\\lambda_{{\\rm Edd}} = {:.3}$) \\\\\n",
-            s.l_edd_erg_s / 10.0_f64.powi(s.l_edd_erg_s.log10().floor() as i32),
-            s.l_edd_erg_s.log10().floor() as i32,
-            s.l_bol_erg_s / 10.0_f64.powi(s.l_bol_erg_s.log10().floor() as i32),
-            s.l_bol_erg_s.log10().floor() as i32,
+        );
+        let edd_exp = s.l_edd_erg_s.log10().floor() as i32;
+        let bol_exp = s.l_bol_erg_s.log10().floor() as i32;
+        let _ = writeln!(
+            out,
+            "Accretion Disk & $L_{{\\rm Edd}}$ / $L_{{\\rm bol}}$ & ${:.2} \\times 10^{{{}}}$ / ${:.2} \\times 10^{{{}}}$ & $\\mathrm{{erg\\,s^{{-1}}}}$ ($\\lambda_{{\\rm Edd}} = {:.3}$) \\\\",
+            s.l_edd_erg_s / 10.0_f64.powi(edd_exp),
+            edd_exp,
+            s.l_bol_erg_s / 10.0_f64.powi(bol_exp),
+            bol_exp,
             s.eddington_ratio
-        ));
-        out.push_str(&format!(
-            "Torus \\& Corona & $\\alpha_{{\\rm OX}}$ / $A_V$ & ${:.3}$ / ${:.2}$ & mag ({}, $i = {:.0}^\\circ$) \\\\\n",
+        );
+        let _ = writeln!(
+            out,
+            "Torus \\& Corona & $\\alpha_{{\\rm OX}}$ / $A_V$ & ${:.3}$ / ${:.2}$ & mag ({}, $i = {:.0}^\\circ$) \\\\",
             s.alpha_ox, s.a_v_mag, s.agn_type, s.inclination_deg
-        ));
+        );
     }
 
     if let Some(r) = reverb {
-        out.push_str(&format!(
-            "BLR Reverberation & Injected / ICCF Centroid Lag $\\tau_{{\\rm cent}}$ & ${:.2}$ / ${:.2} \\pm {:.2}$ & days ({}, $r_{{\\max}} = {:.3}$) \\\\\n",
+        let _ = writeln!(
+            out,
+            "BLR Reverberation & Injected / ICCF Centroid Lag $\\tau_{{\\rm cent}}$ & ${:.2}$ / ${:.2} \\pm {:.2}$ & days ({}, $r_{{\\max}} = {:.3}$) \\\\",
             r.tau_true_days, r.tau_cent_days, r.tau_cent_err_days, r.geometry_label, r.r_max_iccf
-        ));
-        out.push_str(&format!(
-            "BLR Reverberation & Virial $\\log_{{10}}(M_{{\\rm BH,vir}}/M_\\odot)$ & ${:.2} \\pm {:.2}$ & $f = {:.2}$, $\\mathrm{{FWHM}} = {:.0}\\,\\mathrm{{km\\,s^{{-1}}}}$ \\\\\n",
+        );
+        let _ = writeln!(
+            out,
+            "BLR Reverberation & Virial $\\log_{{10}}(M_{{\\rm BH,vir}}/M_\\odot)$ & ${:.2} \\pm {:.2}$ & $f = {:.2}$, $\\mathrm{{FWHM}} = {:.0}\\,\\mathrm{{km\\,s^{{-1}}}}$ \\\\",
             r.log_m_bh_virial, r.log_m_bh_virial_err, r.virial_factor_f, r.fwhm_kms
-        ));
+        );
     }
 
     if let Some(sc) = scaling {
-        out.push_str(&format!(
-            "SMBH--Host Scaling & $\\Delta M_{{\\rm BH}}(\\sigma_*)$ / $\\Delta M_{{\\rm BH}}(M_\\star)$ & ${:+.2}$ / ${:+.2}$ & dex (KH13 / RV15) \\\\\n",
+        let _ = writeln!(
+            out,
+            "SMBH--Host Scaling & $\\Delta M_{{\\rm BH}}(\\sigma_*)$ / $\\Delta M_{{\\rm BH}}(M_\\star)$ & ${:+.2}$ / ${:+.2}$ & dex (KH13 / RV15) \\\\",
             sc.delta_m_sigma_dex, sc.delta_m_mstar_reines_dex
-        ));
-        out.push_str(&format!(
-            "Bondi \\& Feedback & $\\dot{{M}}_{{\\rm Bondi}}$ / $R_{{\\rm Bondi}}$ & ${:.2e}$ / ${:.2}$ & $M_\\odot\\,\\mathrm{{yr^{{-1}}}}$ / pc ({}) \\\\\n",
+        );
+        let _ = writeln!(
+            out,
+            "Bondi \\& Feedback & $\\dot{{M}}_{{\\rm Bondi}}$ / $R_{{\\rm Bondi}}$ & ${:.2e}$ / ${:.2}$ & $M_\\odot\\,\\mathrm{{yr^{{-1}}}}$ / pc ({}) \\\\",
             sc.mdot_bondi_msun_yr, sc.r_bondi_pc, sc.feedback_mode_label
-        ));
-        out.push_str(&format!(
-            "Heating Balance & $P_{{\\rm jet}}/L_{{\\rm cool}}$ & ${:.2}$ & {} ($t_{{\\rm cool}} = {:.2}\\,\\mathrm{{Gyr}}$) \\\\\n",
+        );
+        let _ = writeln!(
+            out,
+            "Heating Balance & $P_{{\\rm jet}}/L_{{\\rm cool}}$ & ${:.2}$ & {} ($t_{{\\rm cool}} = {:.2}\\,\\mathrm{{Gyr}}$) \\\\",
             sc.p_jet_over_l_cool, sc.cooling_balance_status, sc.t_cool_gyr
-        ));
-        out.push_str(&format!(
-            "Quenching Balance & $E_{{\\rm AGN}}/E_{{\\rm bind}}$ & ${:.2}$ & {} \\\\\n",
+        );
+        let _ = writeln!(
+            out,
+            "Quenching Balance & $E_{{\\rm AGN}}/E_{{\\rm bind}}$ & ${:.2}$ & {} \\\\",
             sc.e_agn_over_e_bind, sc.quenching_status
-        ));
+        );
     }
 
     out.push_str("\\enddata\n");
@@ -3053,5 +3145,64 @@ mod tests {
             assert!((p.r_line_interp - r1_ref).abs() < 1.0e-13);
             assert!((p.r_cont_interp - r2_ref).abs() < 1.0e-13);
         }
+    }
+
+    #[test]
+    fn test_wave93d_agn_smbh_golden_parity() {
+        let req = AgnSedRequest {
+            log_m_bh: 8.6,
+            eddington_ratio: 0.15,
+            spin_a: 0.85,
+            inclination_deg: 25.0,
+            torus_covering_factor: 0.45,
+            radio_loudness: 12.0,
+            preset_label: Some("Parity AGN".into()),
+        };
+        let sed = compute_agn_sed(&req);
+        let grid = agn_sed_grid();
+
+        // Verify hoisted Planck disk ring integral matches direct planck_b_nu to <= 1e-12
+        let m_bh_msun = 10.0_f64.powf(req.log_m_bh);
+        let r_g = gravitational_radius_cm(m_bh_msun);
+        let r_isco_cm = kerr_r_isco_rg(req.spin_a) * r_g;
+        let mdot_g_s = req.eddington_ratio * eddington_mdot_msun_yr(m_bh_msun, req.spin_a) * M_SUN_G / YR_S;
+        let pref_t4 = (3.0 * G_CGS * m_bh_msun * M_SUN_G * mdot_g_s) / (8.0 * PI * SIGMA_SB_CGS);
+        let ln_r_min = (r_isco_cm * 1.005).ln();
+        let ln_r_max = (1.0e4 * r_g).ln();
+        let d_ln_r = (ln_r_max - ln_r_min) / 95.0;
+        let mut raw_disk = vec![0.0_f64; grid.nu_hz.len()];
+        for (i, &nu) in grid.nu_hz.iter().enumerate() {
+            let mut l_nu = 0.0;
+            for j in 0..96 {
+                let r = (ln_r_min + j as f64 * d_ln_r).exp();
+                let factor = if r > r_isco_cm { (1.0 - (r_isco_cm / r).sqrt()).max(0.0) } else { 0.0 };
+                let t = (pref_t4 * factor / (r * r * r)).max(0.0).powf(0.25);
+                if t < 20.0 {
+                    continue;
+                }
+                let w = if j == 0 || j == 95 { 0.5 } else { 1.0 };
+                l_nu += w * 4.0 * PI * PI * r * (r * d_ln_r) * planck_b_nu(nu, t);
+            }
+            raw_disk[i] = (nu * l_nu).max(0.0);
+        }
+        let mut bol_raw = 0.0;
+        for i in 0..(grid.nu_hz.len() - 1) {
+            let d_ln_nu = (grid.nu_hz[i + 1] / grid.nu_hz[i]).ln().abs();
+            bol_raw += 0.5 * (raw_disk[i] + raw_disk[i + 1]) * d_ln_nu;
+        }
+        let norm = (0.85 * sed.l_bol_erg_s) / bol_raw;
+        for (i, &v_ref_raw) in raw_disk.iter().enumerate() {
+            let v_ref = v_ref_raw * norm;
+            if v_ref > 1.0e30 {
+                let rel = (sed.nu_lnu_disk_int[i] - v_ref).abs() / v_ref;
+                assert!(rel < 1.0e-12, "AGN disk parity mismatch at i={i}: rel={rel:.3e}");
+            }
+        }
+
+        // Verify allocation-free CSV & LaTeX exporters
+        let csv = format_agn_csv(Some(&sed), None, None);
+        assert!(csv.contains("# SED_SUMMARY:") && csv.contains("sed,"));
+        let tex = format_agn_apj_latex(Some(&sed), None, None);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
     }
 }

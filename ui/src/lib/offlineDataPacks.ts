@@ -58,6 +58,7 @@ export const OFFLINE_PACK_TIERS: readonly OfflinePackTierDescriptor[] = [
 
 export interface OptionalPackServerPayload {
   pack_count?: number;
+  file_count?: number;
   packs?: unknown[];
   files?: unknown[];
   total_entries?: number;
@@ -231,9 +232,15 @@ export function buildOfflinePacksStatusSummary(opts: {
   if (typeof opts.packStatus?.pack_count === 'number' && Number.isFinite(opts.packStatus.pack_count)) {
     localPackCount = Math.max(0, Math.round(opts.packStatus.pack_count));
   } else if (Array.isArray(opts.packStatus?.packs)) {
-    localPackCount = opts.packStatus.packs.length;
+    localPackCount = opts.packStatus.packs.filter(
+      (entry) => !(entry && typeof entry === 'object' && (entry as { valid?: unknown }).valid === false),
+    ).length;
   } else if (Array.isArray(opts.packStatus?.files)) {
-    localPackCount = opts.packStatus.files.length;
+    localPackCount = opts.packStatus.files.filter(
+      (entry) => !(entry && typeof entry === 'object' && (entry as { valid?: unknown }).valid === false),
+    ).length;
+  } else if (typeof opts.packStatus?.file_count === 'number' && Number.isFinite(opts.packStatus.file_count)) {
+    localPackCount = Math.max(0, Math.round(opts.packStatus.file_count));
   }
 
   const totalEntries =
@@ -319,12 +326,21 @@ export async function probeOfflinePacksStatus(
       : true;
   const preferLocalPacks = getPreferLocalOfflinePacks();
 
+  const isAbortLikeError = (err: unknown): boolean =>
+    Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+
   const safeFetchJson = async <T>(path: string): Promise<T | null> => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
     try {
       const res = await fetchImpl(`${apiBase}${path}`, { signal });
       if (!res.ok) return null;
       return (await res.json()) as T;
-    } catch {
+    } catch (err) {
+      if (signal?.aborted || isAbortLikeError(err)) {
+        throw err;
+      }
       return null;
     }
   };
@@ -332,6 +348,9 @@ export async function probeOfflinePacksStatus(
   const probePackStatus = async (): Promise<OptionalPackServerPayload | null> => {
     const primary = await safeFetchJson<OptionalPackServerPayload>('/api/packfile/status');
     if (primary !== null) return primary;
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
     return safeFetchJson<OptionalPackServerPayload>('/api/offline-packs/status');
   };
 

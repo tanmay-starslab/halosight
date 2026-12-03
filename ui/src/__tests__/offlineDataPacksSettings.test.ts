@@ -240,6 +240,58 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
     const tiersHtml = renderOfflinePackTiersHtml(offlineBrowser);
     assert.match(tiersHtml, /Paused Offline/);
   });
+
+  it('propagates AbortSignal cancellation without firing fallback fetch and excludes invalid packfiles', async () => {
+    const calledUrls: string[] = [];
+    const ac = new AbortController();
+    const abortingFetch = (async (input: RequestInfo | URL) => {
+      calledUrls.push(String(input));
+      ac.abort();
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      throw err;
+    }) as typeof fetch;
+
+    let threwAbort = false;
+    try {
+      await probeOfflinePacksStatus('http://127.0.0.1:8790', abortingFetch, ac.signal, null);
+    } catch (err) {
+      threwAbort = Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+    }
+    assert.equal(threwAbort, true, 'probeOfflinePacksStatus must propagate AbortError');
+    assert.equal(
+      calledUrls.some((u) => u.endsWith('/api/offline-packs/status')),
+      false,
+      'must not issue fallback /api/offline-packs/status fetch after abort',
+    );
+
+    const summary = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        files: [
+          { filename: 'corrupt.cgs-pack', valid: false },
+          { filename: 'good.cgs-pack', valid: true },
+        ],
+        offline_ready: true,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(summary.localPackCount, 1, 'corrupt packfile (valid: false) must not be counted');
+
+    const corruptOnly = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        files: [{ filename: 'corrupt.cgs-pack', valid: false }],
+        offline_ready: false,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(corruptOnly.localPackCount, 0);
+    const html = renderOfflinePackTiersHtml(corruptOnly);
+    assert.match(html, /0 packs cached/);
+  });
 });
 
 describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {

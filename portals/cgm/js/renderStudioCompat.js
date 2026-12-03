@@ -280,10 +280,88 @@ export function attachRenderStudioParity(ctx) {
   }
 
   let studioQualitySpv = null;
+  let studioTf2d = null;
+  let studioTf2dTex = null;
+  let studioTf2dPrevTex = null;
   let turntableSweepOn = false;
   let turntablePhase = 0;
   const _spinElevAxis = new T.Vector3();
   let moveRT = null;
+
+  function applyStudioTf2dUniforms() {
+    if (!studioTf2d?.enabled || !U) return false;
+    if (U.uTFOn) U.uTFOn.value = 1;
+    if (U.uTF2D) U.uTF2D.value = 1;
+    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
+    if (U.uShade) U.uShade.value = studioTf2d.shade;
+    if (U.uTFW) U.uTFW.value = 0;
+    if (U.uGamma) U.uGamma.value = 0;
+    return true;
+  }
+
+  function setTransferFunction2D(msg = {}) {
+    const enabled = Boolean(msg && msg.enabled && msg.lut && msg.lut.rgba);
+    if (!enabled) {
+      studioTf2d = null;
+      if (studioTf2dTex) {
+        if (U?.uTF && U.uTF.value === studioTf2dTex && studioTf2dPrevTex) {
+          U.uTF.value = studioTf2dPrevTex;
+        }
+        studioTf2dTex.dispose?.();
+        studioTf2dTex = null;
+        studioTf2dPrevTex = null;
+      }
+      if (U?.uTFOn) U.uTFOn.value = 0;
+      if (U?.uTF2D) U.uTF2D.value = 0;
+      if (U?.uShade) U.uShade.value = 0;
+      render();
+      return { enabled: false, presetId: null };
+    }
+    const w = Math.max(2, Math.round(Number(msg.lut.valueBins) || 256));
+    const h = Math.max(2, Math.round(Number(msg.lut.gradientBins) || 64));
+    const raw = msg.lut.rgba instanceof Uint8Array ? msg.lut.rgba : new Uint8Array(msg.lut.rgba);
+    const expected = w * h * 4;
+    if (raw.length < expected) return { enabled: false, presetId: null };
+    const existingTex = (U?.uTF?.value && U.uTF.value !== studioTf2dTex ? U.uTF.value : null) || RM?.tfTex || null;
+    if (existingTex?.image?.data?.length === expected) {
+      if (studioTf2dTex) {
+        studioTf2dTex.dispose?.();
+        studioTf2dTex = null;
+        studioTf2dPrevTex = null;
+      }
+      existingTex.image.data.set(raw.subarray(0, expected));
+      existingTex.needsUpdate = true;
+      if (U?.uTF && U.uTF.value !== existingTex) U.uTF.value = existingTex;
+    } else if (T?.DataTexture) {
+      if (!studioTf2dPrevTex && U?.uTF?.value && U.uTF.value !== studioTf2dTex) {
+        studioTf2dPrevTex = U.uTF.value;
+      }
+      if (studioTf2dTex) studioTf2dTex.dispose?.();
+      studioTf2dTex = new T.DataTexture(new Uint8Array(raw.subarray(0, expected)), w, h, T.RGBAFormat, T.UnsignedByteType);
+      studioTf2dTex.minFilter = studioTf2dTex.magFilter = T.LinearFilter;
+      studioTf2dTex.wrapS = studioTf2dTex.wrapT = T.ClampToEdgeWrapping;
+      studioTf2dTex.needsUpdate = true;
+      if (U?.uTF) U.uTF.value = studioTf2dTex;
+    }
+    const shading = msg.config?.shading || {};
+    const gradEmph = Number.isFinite(+shading.gradientEmphasis) ? Math.max(0.25, Math.min(4.0, +shading.gradientEmphasis)) : 1.0;
+    const gradMax = Math.max(0.08, Math.min(2.0, 0.5 / gradEmph));
+    const diff = Number.isFinite(+shading.diffuse) ? Math.max(0, Math.min(1, +shading.diffuse)) : 0.62;
+    const spec = Number.isFinite(+shading.specular) ? Math.max(0, Math.min(1, +shading.specular)) : 0.25;
+    const shade = Math.max(0, Math.min(1, diff * 0.7 + spec * 0.5));
+    studioTf2d = {
+      enabled: true,
+      presetId: typeof msg.presetId === "string" ? msg.presetId : "custom",
+      gradMax,
+      shade,
+      width: w,
+      height: h,
+    };
+    applyStudioTf2dUniforms();
+    render();
+    return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
+  }
 
   function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
     const out = new Uint8Array(256 * 4);
@@ -451,7 +529,8 @@ export function attachRenderStudioParity(ctx) {
           setLastCmap?.("__studio_custom__");
         }
       }
-      if (U?.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
+      if (studioTf2d?.enabled) applyStudioTf2dUniforms();
+      else if (U?.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
     }
     if (state.stars && typeof state.stars === "object") {
       const s = state.stars;
@@ -482,6 +561,11 @@ export function attachRenderStudioParity(ctx) {
       moveRT.dispose();
       moveRT = null;
     }
+    if (studioTf2dTex) {
+      studioTf2dTex.dispose?.();
+      studioTf2dTex = null;
+      studioTf2dPrevTex = null;
+    }
     vignetteOv?.remove();
     vignetteOv = null;
   }
@@ -491,6 +575,7 @@ export function attachRenderStudioParity(ctx) {
     setCameraControls,
     setPostFx,
     setClipPlanes,
+    setTransferFunction2D,
     setStudioOverlays,
     compositePostFxToCanvas,
     setStars: setStarsCompat,

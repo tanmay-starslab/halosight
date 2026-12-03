@@ -20,7 +20,12 @@ import type {
   RenderStudioClipState,
   RenderStudioPostFxState,
   RenderStudioState,
+  RenderStudioTransferFunction2DPayload,
 } from './RenderStudioPanel';
+import {
+  applyTransferFunction2DPresetToState,
+  type TransferFunction2DPresetId,
+} from '../lib/transferFunction2d';
 
 function isLocalHdf5Object(obj: CosmicObject): boolean {
   return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -590,6 +595,7 @@ export class Viewport3D {
   private ignoreNextLayerSync = false;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
+  private pendingTransferFunction2D: RenderStudioTransferFunction2DPayload | null = null;
   private renderStudioPanel: RenderStudioPanel | null = null;
   private renderStudioPlaceholderEl: HTMLElement | null = null;
   private renderStudioLoading: Promise<RenderStudioPanel | null> | null = null;
@@ -1382,6 +1388,9 @@ export class Viewport3D {
     if (this.pendingStudioClip) {
       this.post({ type: 'cgs:clip', ...this.pendingStudioClip });
     }
+    if (this.pendingTransferFunction2D) {
+      this.postTransferFunction2D(this.pendingTransferFunction2D);
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -1550,6 +1559,33 @@ export class Viewport3D {
     this.pendingRenderStudio = nextState;
     this.pendingStudioPostFx = null;
     this.pendingStudioClip = null;
+    const tf2dPreset = nextState.volume.transferFunction2dPreset;
+    if (tf2dPreset) {
+      if (
+        !this.pendingTransferFunction2D ||
+        !this.pendingTransferFunction2D.enabled ||
+        this.pendingTransferFunction2D.presetId !== tf2dPreset ||
+        !this.pendingTransferFunction2D.lut
+      ) {
+        const applied = applyTransferFunction2DPresetToState(
+          nextState as unknown as Record<string, unknown>,
+          tf2dPreset,
+        );
+        this.pendingTransferFunction2D = {
+          enabled: true,
+          presetId: tf2dPreset,
+          config: applied.config,
+          lut: applied.lut,
+        };
+      }
+    } else if (this.pendingTransferFunction2D?.enabled) {
+      this.pendingTransferFunction2D = {
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      };
+    }
     if (
       st.layers.virialShell !== nextState.overlays.showVirialSphere ||
       st.layers.sightline !== nextState.overlays.showSightlines
@@ -1602,6 +1638,62 @@ export class Viewport3D {
   applyStudioClip(clip: RenderStudioClipState): void {
     this.pendingStudioClip = clip;
     this.post({ type: 'cgs:clip', ...clip });
+  }
+
+  private postTransferFunction2D(payload: RenderStudioTransferFunction2DPayload): void {
+    if (!payload.enabled || !payload.presetId || !payload.config || !payload.lut) {
+      this.post({
+        type: 'cgs:set-transfer-function-2d',
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      });
+      return;
+    }
+    this.post({
+      type: 'cgs:set-transfer-function-2d',
+      enabled: true,
+      presetId: payload.presetId,
+      config: payload.config,
+      lut: {
+        valueBins: payload.lut.valueBins,
+        gradientBins: payload.lut.gradientBins,
+        rgba: payload.lut.rgba,
+        stats: payload.lut.stats,
+      },
+    });
+  }
+
+  /**
+   * Forward Drishti 2D value-vs-gradient transfer function preset & RGBA8 LUT
+   * to the unified 3D iframe without touching overlay toggles or active auto-orbit.
+   */
+  applyStudioTransferFunction2D(payload: RenderStudioTransferFunction2DPayload): void {
+    this.pendingTransferFunction2D = payload;
+    this.postTransferFunction2D(payload);
+  }
+
+  setTransferFunction2DPreset(presetId: TransferFunction2DPresetId | null): void {
+    if (presetId === null) {
+      this.applyStudioTransferFunction2D({
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      });
+      return;
+    }
+    const applied = applyTransferFunction2DPresetToState(
+      (this.pendingRenderStudio ?? {}) as Record<string, unknown>,
+      presetId,
+    );
+    this.applyStudioTransferFunction2D({
+      enabled: true,
+      presetId,
+      config: applied.config,
+      lut: applied.lut,
+    });
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -2453,6 +2545,7 @@ export class Viewport3D {
     this.pendingStudioCamera = null;
     this.pendingStudioPostFx = null;
     this.pendingStudioClip = null;
+    this.pendingTransferFunction2D = null;
     this.staleFrameEl?.remove();
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
