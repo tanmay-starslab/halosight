@@ -37,11 +37,20 @@ void main() {
   o = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
+const EXTRA_STUDIO_LUTS = {
+  turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
+  "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
+};
+
 export function attachRenderStudioParity(ctx) {
   const {
     T,
     RM,
     U,
+    accRT,
+    accType,
+    blitScene,
+    blitCam,
     blitMat,
     renderer,
     canvas,
@@ -49,6 +58,9 @@ export function attachRenderStudioParity(ctx) {
     layer,
     STAR_DEFAULT,
     CMAPS,
+    lut,
+    getLastCmap,
+    setLastCmap,
     setTransfer,
     baseSetStars,
     setGuides,
@@ -56,6 +68,7 @@ export function attachRenderStudioParity(ctx) {
     setProjectionMode,
     setFov,
     setOrbit,
+    getFullOrbit,
     getOrbitDeg,
     setOrbitDeg,
     getMode,
@@ -262,6 +275,113 @@ export function attachRenderStudioParity(ctx) {
     render();
   }
 
+  let studioQualitySpv = null;
+  let turntableSweepOn = false;
+  let turntablePhase = 0;
+  const _spinElevAxis = new T.Vector3();
+  let moveRT = null;
+
+  function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
+    const out = new Uint8Array(256 * 4);
+    const stops = EXTRA_STUDIO_LUTS[cmapId];
+    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
+    const isLin = scaleMode === "linear";
+    const isoOn = Boolean(isoEnabled);
+    const isoT = Math.max(0.02, Math.min(0.98, Number(isoThreshold) || 0.45));
+    for (let i = 0; i < 256; i++) {
+      let t = i / 255;
+      if (isLin) t = Math.pow(t, 0.72);
+      t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
+      let r = 0, gr = 0, b = 0;
+      if (stops) {
+        const pos = t * (stops.length - 1);
+        const idx = Math.min(stops.length - 2, Math.floor(pos));
+        const frac = pos - idx;
+        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
+        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
+        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
+      } else {
+        const src = Math.min(255, Math.round(t * 255)) * 4;
+        r = base[src]; gr = base[src + 1]; b = base[src + 2];
+      }
+      if (isoOn) {
+        const dist = (i / 255) - isoT;
+        const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
+        const scale = 0.22 + 0.78 * band;
+        r = Math.min(255, r * scale + band * 75);
+        gr = Math.min(255, gr * scale + band * 75);
+        b = Math.min(255, b * scale + band * 75);
+      }
+      out[i * 4] = Math.round(Math.max(0, Math.min(255, r)));
+      out[i * 4 + 1] = Math.round(Math.max(0, Math.min(255, gr)));
+      out[i * 4 + 2] = Math.round(Math.max(0, Math.min(255, b)));
+      out[i * 4 + 3] = 255;
+    }
+    return out;
+  }
+
+  function hasShaderPostFx() {
+    if (!blitMat?.uniforms) return false;
+    return (
+      Math.abs(blitMat.uniforms.uExposure.value - 1) > 1e-3 ||
+      Math.abs(blitMat.uniforms.uContrast.value - 1) > 1e-3 ||
+      Math.abs(blitMat.uniforms.uSaturation.value - 1) > 1e-3 ||
+      blitMat.uniforms.uToneMode.value !== 0 ||
+      blitMat.uniforms.uBloomStr.value > 0.005
+    );
+  }
+
+  function renderWithPostFx(volScene, camera, accSize) {
+    if (!renderer || !blitScene || !blitCam || !blitMat?.uniforms) return false;
+    if (!moveRT) {
+      moveRT = new T.WebGLRenderTarget(1, 1, {
+        type: accType ?? T.UnsignedByteType,
+        format: T.RGBAFormat,
+        depthBuffer: false,
+        stencilBuffer: false,
+        minFilter: T.LinearFilter,
+        magFilter: T.LinearFilter,
+        generateMipmaps: false,
+      });
+    }
+    const mw = Math.max(1, accSize.x), mh = Math.max(1, accSize.y);
+    if (moveRT.width !== mw || moveRT.height !== mh) moveRT.setSize(mw, mh);
+    renderer.setRenderTarget(moveRT);
+    renderer.autoClear = true;
+    renderer.render(volScene, camera);
+    renderer.setRenderTarget(null);
+    blitMat.uniforms.uTex.value = moveRT.texture;
+    if (blitMat.uniforms.uTexel) blitMat.uniforms.uTexel.value.set(1 / mw, 1 / mh);
+    renderer.autoClear = true;
+    renderer.render(blitScene, blitCam);
+    if (accRT) blitMat.uniforms.uTex.value = accRT.texture;
+    return true;
+  }
+
+  function effectiveStarLodC(baseStarLodC) {
+    const crisp = Number.isFinite(+layer.starCrispness) ? +layer.starCrispness : 1.0;
+    const pt = Number.isFinite(+layer.starPointSize) ? +layer.starPointSize : 1.0;
+    return Math.max(0.25, baseStarLodC / Math.max(0.5, Math.min(2.0, crisp / Math.max(0.5, pt))));
+  }
+
+  function applyTurntableSweep(spinOff, ax, dt, th) {
+    if (!turntableSweepOn || th) return;
+    const dtSec = Math.min(dt, 250) / 1000;
+    turntablePhase += dtSec;
+    _spinElevAxis.crossVectors(spinOff, ax);
+    if (_spinElevAxis.lengthSq() > 1e-6) {
+      _spinElevAxis.normalize();
+      const curPolar = Math.acos(Math.max(-1, Math.min(1, spinOff.dot(ax) / Math.max(spinOff.length(), 1e-6))));
+      const rawDelta = Math.cos(turntablePhase * 0.9) * 0.27 * dtSec;
+      const nextPolar = Math.max(0.15, Math.min(Math.PI - 0.15, curPolar + rawDelta));
+      const elevDelta = nextPolar - curPolar;
+      if (Math.abs(elevDelta) > 1e-6) {
+        spinOff.applyAxisAngle(_spinElevAxis, elevDelta);
+      }
+    }
+  }
+
   function setCameraControls(cam = {}) {
     if (Number.isFinite(+cam.orbitSpeed)) {
       const spd = Math.max(0, Math.min(60, +cam.orbitSpeed));
@@ -269,7 +389,14 @@ export function attachRenderStudioParity(ctx) {
     } else if (typeof cam.orbitReverse === "boolean") {
       setOrbitDeg(Math.abs(getOrbitDeg()) * (cam.orbitReverse ? -1 : 1));
     }
-    if (typeof cam.autoOrbit === "boolean") setOrbit(cam.autoOrbit);
+    if (typeof cam.turntableSweep === "boolean") {
+      turntableSweepOn = cam.turntableSweep;
+    }
+    if (typeof cam.autoOrbit === "boolean") {
+      setOrbit(cam.autoOrbit || turntableSweepOn);
+    } else if (turntableSweepOn && !getFullOrbit?.()) {
+      setOrbit(true);
+    }
     if (typeof cam.projection === "string") setProjectionMode(cam.projection === "ortho" ? "ortho" : "persp");
     if (Number.isFinite(+cam.fov)) setFov(+cam.fov);
     render();
@@ -287,6 +414,31 @@ export function attachRenderStudioParity(ctx) {
       }
       if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
+      if (v.quality === "draft") studioQualitySpv = 0.65;
+      else if (v.quality === "ultra") studioQualitySpv = 2.2;
+      else if (v.quality === "balanced") studioQualitySpv = null;
+      if (studioQualitySpv !== null && U?.uSpv) U.uSpv.value = studioQualitySpv;
+      if (RM?.lutTex?.image?.data && typeof lut === "function") {
+        const curLast = getLastCmap ? getLastCmap() : null;
+        const needsCustomLut =
+          (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+          Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
+          (v.scaleMode ?? "log") !== "log" ||
+          Boolean(v.isoEnabled) ||
+          curLast === "__studio_custom__";
+        if (needsCustomLut) {
+          const lutBytes = buildStudioLutBytes(
+            typeof v.colormap === "string" ? v.colormap : "inferno",
+            v.gamma ?? 1.0,
+            v.scaleMode ?? "log",
+            v.isoEnabled ?? false,
+            v.isoThreshold ?? 0.45,
+          );
+          RM.lutTex.image.data.set(lutBytes);
+          RM.lutTex.needsUpdate = true;
+          setLastCmap?.("__studio_custom__");
+        }
+      }
       if (U?.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
     }
     if (state.stars && typeof state.stars === "object") {
@@ -313,6 +465,15 @@ export function attachRenderStudioParity(ctx) {
     render();
   }
 
+  function disposeParity() {
+    if (moveRT) {
+      moveRT.dispose();
+      moveRT = null;
+    }
+    vignetteOv?.remove();
+    vignetteOv = null;
+  }
+
   return {
     applyRenderStudio,
     setCameraControls,
@@ -321,5 +482,11 @@ export function attachRenderStudioParity(ctx) {
     setStudioOverlays,
     compositePostFxToCanvas,
     setStars: setStarsCompat,
+    hasShaderPostFx,
+    renderWithPostFx,
+    effectiveStarLodC,
+    getQualitySpv: () => studioQualitySpv,
+    applyTurntableSweep,
+    disposeParity,
   };
 }

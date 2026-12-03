@@ -35,6 +35,11 @@ describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regre
       'uClipMax',
       'uStarCrisp',
       'uStarBloom',
+      'hasShaderPostFx',
+      'renderWithPostFx',
+      'buildStudioLutBytes',
+      'effectiveStarLodC',
+      'applyTurntableSweep',
     ]) {
       assert.ok(compatSrc.includes(sym), `renderStudioCompat.js must implement ${sym}`);
     }
@@ -43,6 +48,26 @@ describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regre
       assert.ok(
         src.includes('attachRenderStudioParity'),
         `portals/${scale}/js/viewer3d.js must wire attachRenderStudioParity`,
+      );
+      assert.ok(
+        src.includes('studioParity?.hasShaderPostFx()') && src.includes('studioParity.renderWithPostFx('),
+        `portals/${scale}/js/viewer3d.js must route moving/softGL frames through Post-FX pass`,
+      );
+      assert.ok(
+        src.includes('layer.dust ? (layer.dustStrength ?? 1.0) : 0.0'),
+        `portals/${scale}/js/viewer3d.js must preserve layer.dustStrength during draw()`,
+      );
+      assert.ok(
+        src.includes('studioParity.effectiveStarLodC(LOD_C.stars)'),
+        `portals/${scale}/js/viewer3d.js must wire layer.starPointSize into uLodC`,
+      );
+      assert.ok(
+        src.includes('studioParity?.applyTurntableSweep(_spinOff, ax, dt, th)'),
+        `portals/${scale}/js/viewer3d.js must apply turntableSweep in spinTick()`,
+      );
+      assert.ok(
+        src.includes('studioParity?.getQualitySpv?.()'),
+        `portals/${scale}/js/viewer3d.js must apply Render Studio quality sampling`,
       );
     }
   });
