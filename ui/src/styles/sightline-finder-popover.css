@@ -383,17 +383,6 @@
 }
 
 @media (max-width: 1180px) {
-  .studio-shell .sightline-scrubber button.sightline-finder-trigger {
-    min-height: 24px;
-    height: 24px;
-    padding: 0 5px;
-    font-size: 11px;
-  }
-
-  .sightline-filtered-tag {
-    font-size: 11px;
-  }
-
   .sightline-finder-popover {
     right: 6px;
     width: min(420px, calc(100% - 12px), calc(100vw - 16px));

@@ -4353,6 +4353,19 @@ input[type='range'].studio-range:focus-visible {
   letter-spacing: 0.01em;
 }
 
+@media (max-width: 1180px) {
+  .studio-shell .sightline-scrubber button.sightline-finder-trigger {
+    min-height: 24px;
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
+  }
+
+  .sightline-filtered-tag {
+    font-size: 11px;
+  }
+}
+
 /* Closed popover stays out of layout until spectra/sightlineFinderTools.ts lazy-loads sightline-finder-popover.css */
 .sightline-finder-popover:not(.open) {
   display: none;
