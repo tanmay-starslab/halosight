@@ -600,10 +600,10 @@ fn cre_energy_integral(p: f64) -> f64 {
     }
 }
 
-/// Separable 2D Gaussian convolution (reflect-clamped boundary) for synthesized-beam smoothing.
-fn convolve_gaussian_2d(src: &[f64], size: usize, sigma_pix: f64) -> Vec<f64> {
-    if !sigma_pix.is_finite() || sigma_pix < 0.25 || size < 2 {
-        return src.to_vec();
+/// Build a normalized 1D Gaussian convolution kernel for `sigma_pix`.
+fn build_gaussian_kernel_1d(sigma_pix: f64) -> Option<(Vec<f64>, isize)> {
+    if !sigma_pix.is_finite() || sigma_pix < 0.25 {
+        return None;
     }
     let radius = ((sigma_pix * 3.0).ceil() as isize).clamp(1, 16);
     let klen = (2 * radius + 1) as usize;
@@ -615,43 +615,120 @@ fn convolve_gaussian_2d(src: &[f64], size: usize, sigma_pix: f64) -> Vec<f64> {
         kernel.push(w);
         ksum += w;
     }
+    let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
-        *w /= ksum;
+        *w *= inv_ksum;
     }
+    Some((kernel, radius))
+}
 
+/// Separable 2D Gaussian convolution (reflect-clamped boundary) using a precomputed 1D kernel.
+fn convolve_gaussian_2d_with_kernel(
+    src: &[f64],
+    size: usize,
+    kernel: &[f64],
+    radius: isize,
+    parallel_rows: bool,
+) -> Vec<f64> {
+    if size < 2 {
+        return src.to_vec();
+    }
     let n_pix = size * size;
     let mut tmp = vec![0.0_f64; n_pix];
     let max_idx = (size - 1) as isize;
+    let r_u = radius as usize;
 
-    // Horizontal pass
-    tmp.par_chunks_mut(size).enumerate().for_each(|(y, row_out)| {
+    let horiz_row = |y: usize, row_out: &mut [f64]| {
         let row_in = &src[y * size..(y + 1) * size];
-        for (x, out_val) in row_out.iter_mut().enumerate() {
-            let xi = x as isize;
-            let mut acc = 0.0_f64;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sx = (xi + ki as isize - radius).clamp(0, max_idx) as usize;
-                acc += row_in[sx] * kw;
+        if size > 2 * r_u {
+            // Left border
+            for (x, out_val) in row_out[..r_u].iter_mut().enumerate() {
+                let xi = x as isize;
+                let mut acc = 0.0_f64;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (xi + ki as isize - radius).clamp(0, max_idx) as usize;
+                    acc += row_in[sx] * kw;
+                }
+                *out_val = acc;
             }
-            *out_val = acc;
+            // Interior (no clamping required)
+            let interior_end = size - r_u;
+            for (base, out_val) in row_out[r_u..interior_end].iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    acc += row_in[base + ki] * kw;
+                }
+                *out_val = acc;
+            }
+            // Right border
+            for (offset, out_val) in row_out[interior_end..].iter_mut().enumerate() {
+                let xi = (interior_end + offset) as isize;
+                let mut acc = 0.0_f64;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (xi + ki as isize - radius).clamp(0, max_idx) as usize;
+                    acc += row_in[sx] * kw;
+                }
+                *out_val = acc;
+            }
+        } else {
+            for (x, out_val) in row_out.iter_mut().enumerate() {
+                let xi = x as isize;
+                let mut acc = 0.0_f64;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (xi + ki as isize - radius).clamp(0, max_idx) as usize;
+                    acc += row_in[sx] * kw;
+                }
+                *out_val = acc;
+            }
         }
-    });
+    };
 
-    // Vertical pass
-    let mut dst = vec![0.0_f64; n_pix];
-    dst.par_chunks_mut(size).enumerate().for_each(|(y, row_out)| {
-        let yi = y as isize;
-        for (x, out_val) in row_out.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let sy = (yi + ki as isize - radius).clamp(0, max_idx) as usize;
-                acc += tmp[sy * size + x] * kw;
-            }
-            *out_val = acc;
+    if parallel_rows {
+        tmp.par_chunks_mut(size)
+            .enumerate()
+            .for_each(|(y, row_out)| horiz_row(y, row_out));
+    } else {
+        for (y, row_out) in tmp.chunks_mut(size).enumerate() {
+            horiz_row(y, row_out);
         }
-    });
+    }
+
+    // Vertical pass: outer loop over kernel taps enables sequential row-slice MACs
+    let mut dst = vec![0.0_f64; n_pix];
+    let vert_row = |y: usize, row_out: &mut [f64]| {
+        let yi = y as isize;
+        for (ki, &kw) in kernel.iter().enumerate() {
+            let sy = (yi + ki as isize - radius).clamp(0, max_idx) as usize;
+            let row_in = &tmp[sy * size..(sy + 1) * size];
+            for (out_val, &in_val) in row_out.iter_mut().zip(row_in.iter()) {
+                *out_val += in_val * kw;
+            }
+        }
+    };
+
+    if parallel_rows {
+        dst.par_chunks_mut(size)
+            .enumerate()
+            .for_each(|(y, row_out)| vert_row(y, row_out));
+    } else {
+        for (y, row_out) in dst.chunks_mut(size).enumerate() {
+            vert_row(y, row_out);
+        }
+    }
 
     dst
+}
+
+/// Separable 2D Gaussian convolution (reflect-clamped boundary) for synthesized-beam smoothing.
+#[allow(dead_code)]
+fn convolve_gaussian_2d(src: &[f64], size: usize, sigma_pix: f64) -> Vec<f64> {
+    if size < 2 {
+        return src.to_vec();
+    }
+    match build_gaussian_kernel_1d(sigma_pix) {
+        Some((kernel, radius)) => convolve_gaussian_2d_with_kernel(src, size, &kernel, radius, true),
+        None => src.to_vec(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -663,6 +740,8 @@ struct PreparedRadioCell {
     los_kpc: f64,
     /// Reciprocal kernel radius in pixels (`1.0 / r_pix`).
     inv_r_pix: f64,
+    /// Squared kernel radius in pixels (`r_pix * r_pix`) for fast rejection before `sqrt`.
+    r_pix2: f64,
     /// Precomputed normalized M4 kernel sum across overlapped integer pixels.
     inv_wsum: f64,
     /// Reference integrated specific intensity * pixel area: $j_{\nu,\mathrm{ref}}\, V_{\rm cm^3} / dA_{\rm cm^2}$
@@ -675,8 +754,8 @@ struct PreparedRadioCell {
     p0_cell: f64,
     /// Per-cell Faraday RM column contribution `0.8119 * n_e * B_par * (V_kpc3 / dA_kpc2) * 1000` [rad m^-2].
     drm_rad_m2: f64,
-    /// Intrinsic electric vector position angle $\chi_0 = \mathrm{atan2}(B_y', B_x') + \pi/2$ [rad].
-    chi0_rad: f64,
+    /// Twice the intrinsic electric vector position angle $2\chi_0 = 2(\mathrm{atan2}(B_y', B_x') + \pi/2)$ [rad].
+    two_chi0_rad: f64,
     px0: usize,
     px1: usize,
     py0: usize,
@@ -779,6 +858,26 @@ pub fn compute_synchrotron_maps(
     let ratio_10g_1400 = nu_10g_hz / nu_ref_hz;
     let scale_150_base = ratio_150_1400.powf(alpha_theory);
     let scale_10g_base = ratio_10g_1400.powf(alpha_theory);
+    let ln_ratio_150 = ratio_150_1400.ln();
+    let ln_ratio_10g = ratio_10g_1400.ln();
+
+    // Hoist loop-invariant cosmology, frequency, and CGS conversion factors outside Stage 1.
+    let b_cmb_z2 = b_cmb_z * b_cmb_z;
+    let nu_rest_hz = nu_ref_hz * one_plus_z;
+    let ln_nu_rest = nu_rest_hz.ln();
+    let nu_rest_pow_base = nu_rest_hz.powf(alpha_theory);
+    let k_sync_div_mec2_ip_base = k_sync_base / (ME_C2_ERG * i_p_base);
+    let base_emissivity_prefactor = k_sync_div_mec2_ip_base * nu_rest_pow_base;
+    let p_base_b_exp = 0.5 * (p_base + 1.0);
+    let inv_one_plus_z3 = 1.0 / one_plus_z.powi(3);
+    let dl_cm_dimmed_scale = KPC_TO_CM * inv_one_plus_z3;
+    let drm_scale = RM_PREFACTOR * KPC_TO_PC / (one_plus_z * one_plus_z);
+    let equipartition_scale = eta_cr * 1.0e-12 / (8.0 * PI);
+    let thermal_scale = zeta_cr * 1.5 * K_B_ERG_K;
+    let inv_092 = 1.0 / 0.92;
+    let two_lam2_150 = 2.0 * lam2_150;
+    let two_lam2_1400 = 2.0 * lam2_1400;
+    let two_lam2_10g = 2.0 * lam2_10g;
 
     // Stage 1 (rayon-parallel): prepare visible emitting/rotating cells and their pixel footprints.
     let mut prepared: Vec<PreparedRadioCell> = (0..snapshot.len())
@@ -805,9 +904,8 @@ pub fn compute_synchrotron_maps(
 
             let [bx, by, bz] = snapshot.b_field_ug(i);
             let b_sq_ug = bx * bx + by * by + bz * bz;
-            let b_mag_ug = b_sq_ug.sqrt();
             let ne = snapshot.electron_density(i);
-            if b_mag_ug <= 1.0e-12 && ne <= 1.0e-12 {
+            if b_sq_ug <= 1.0e-24 && ne <= 1.0e-12 {
                 return None;
             }
 
@@ -822,61 +920,56 @@ pub fn compute_synchrotron_maps(
                 return None;
             }
             let dl_kpc = vol_kpc3 * inv_pix_area_kpc2;
-            let dl_cm = dl_kpc * KPC_TO_CM;
 
             // Optional radiative aging: in outer low-B regions dominated by IC off CMB, p steepens smoothly.
             let p_eff = if req.enable_aging {
-                let ic_frac = (b_cmb_z * b_cmb_z) / (b_sq_ug + b_cmb_z * b_cmb_z);
+                let ic_frac = b_cmb_z2 / (b_sq_ug + b_cmb_z2);
                 (p_base + 0.9 * ic_frac).clamp(1.5, 4.2)
             } else {
                 p_base
             };
 
             let u_cre = match req.cre_model {
-                CreModel::Equipartition => {
-                    let b_g = b_mag_ug * 1.0e-6;
-                    eta_cr * (b_g * b_g) / (8.0 * PI)
-                }
+                CreModel::Equipartition => equipartition_scale * b_sq_ug,
                 CreModel::ThermalFraction => {
                     let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
                     let temp = (snapshot.temp_k[i] as f64).max(10.0);
-                    let n_tot = ne + nh / 0.92;
-                    zeta_cr * 1.5 * n_tot * K_B_ERG_K * temp
+                    let n_tot = ne + nh * inv_092;
+                    thermal_scale * n_tot * temp
                 }
             };
 
-            let (k_sync, i_p) = if (p_eff - p_base).abs() < 1.0e-9 {
-                (k_sync_base, i_p_base)
-            } else {
-                (synchrotron_prefactor_cgs(p_eff), cre_energy_integral(p_eff))
-            };
-            let c_e = u_cre / (ME_C2_ERG * i_p);
+            let is_base_p = (p_eff - p_base).abs() < 1.0e-9;
             let b_perp_g = b_perp_ug * 1.0e-6;
             // Evaluate rest-frame synchrotron emissivity at nu_rest = nu_obs * (1 + z)
             // and apply cosmological specific-intensity dimming (1 + z)^-3 -> combined (1 + z)^(alpha - 3).
-            let nu_rest_hz = nu_ref_hz * one_plus_z;
-            let j_1400 = if b_perp_g > 0.0 && c_e > 0.0 {
-                k_sync
-                    * c_e
-                    * b_perp_g.powf(0.5 * (p_eff + 1.0))
-                    * nu_rest_hz.powf(-0.5 * (p_eff - 1.0))
+            let j_1400 = if b_perp_g > 0.0 && u_cre > 0.0 {
+                if is_base_p {
+                    base_emissivity_prefactor * u_cre * b_perp_g.powf(p_base_b_exp)
+                } else {
+                    let k_sync = synchrotron_prefactor_cgs(p_eff);
+                    let i_p = cre_energy_integral(p_eff);
+                    let c_e = u_cre / (ME_C2_ERG * i_p);
+                    let a_cell = -0.5 * (p_eff - 1.0);
+                    k_sync * c_e * b_perp_g.powf(0.5 * (p_eff + 1.0)) * (a_cell * ln_nu_rest).exp()
+                }
             } else {
                 0.0
             };
-            let di_1400_cgs = (j_1400 * dl_cm) / one_plus_z.powi(3);
+            let di_1400_cgs = j_1400 * (dl_kpc * dl_cm_dimmed_scale);
             // Observed Faraday Rotation Measure scales as RM_obs = RM_rest / (1 + z)^2.
-            let drm_rad_m2 =
-                RM_PREFACTOR * ne * b_par * (dl_kpc * KPC_TO_PC) / (one_plus_z * one_plus_z);
+            let drm_rad_m2 = drm_scale * ne * b_par * dl_kpc;
 
             if di_1400_cgs <= 0.0 && drm_rad_m2.abs() <= 1.0e-15 {
                 return None;
             }
 
-            let chi0_rad = b_uy.atan2(b_rx) + 0.5 * PI;
+            let two_chi0_rad = 2.0 * (b_uy.atan2(b_rx) + 0.5 * PI);
 
             let px_f = (x_sky + half_ext) * inv_pix_kpc - 0.5;
             let py_f = (half_ext - y_sky) * inv_pix_kpc - 0.5;
             let r_pix = (r_kpc * inv_pix_kpc).clamp(0.75, MAX_RADIO_KERNEL_RADIUS_PIX as f64);
+            let r_pix2 = r_pix * r_pix;
             let r_i = r_pix.ceil() as i32;
 
             let px0 = (px_f.floor() as i32 - r_i).max(0);
@@ -892,11 +985,15 @@ pub fn compute_synchrotron_maps(
             let mut wsum = 0.0_f64;
             for py in py0..=py1 {
                 let dpy = py as f64 - py_f;
+                let dpy2 = dpy * dpy;
                 for px in px0..=px1 {
                     let dpx = px as f64 - px_f;
-                    let q = (dpx * dpx + dpy * dpy).sqrt() * inv_r;
-                    if q < 1.0 {
-                        wsum += m4_kernel_weight(q);
+                    let r2 = dpx * dpx + dpy2;
+                    if r2 < r_pix2 {
+                        let q = r2.sqrt() * inv_r;
+                        if q < 1.0 {
+                            wsum += m4_kernel_weight(q);
+                        }
                     }
                 }
             }
@@ -904,13 +1001,13 @@ pub fn compute_synchrotron_maps(
                 return None;
             }
 
-            let (s_150, s_10g, p0_cell) = if (p_eff - p_base).abs() < 1.0e-9 {
+            let (s_150, s_10g, p0_cell) = if is_base_p {
                 (scale_150_base, scale_10g_base, p0_intrinsic)
             } else {
                 let a_cell = -0.5 * (p_eff - 1.0);
                 (
-                    ratio_150_1400.powf(a_cell),
-                    ratio_10g_1400.powf(a_cell),
+                    (a_cell * ln_ratio_150).exp(),
+                    (a_cell * ln_ratio_10g).exp(),
                     (p_eff + 1.0) / (p_eff + 7.0 / 3.0),
                 )
             };
@@ -920,13 +1017,14 @@ pub fn compute_synchrotron_maps(
                 py_f,
                 los_kpc,
                 inv_r_pix: inv_r,
+                r_pix2,
                 inv_wsum: 1.0 / wsum,
                 di_1400_cgs,
                 s_150,
                 s_10g,
                 p0_cell,
                 drm_rad_m2,
-                chi0_rad,
+                two_chi0_rad,
                 px0: px0 as usize,
                 px1: px1 as usize,
                 py0: py0 as usize,
@@ -1008,7 +1106,11 @@ pub fn compute_synchrotron_maps(
 
                     for px in c.px0..=c.px1 {
                         let dpx = px as f64 - c.px_f;
-                        let q = (dpx * dpx + dpy2).sqrt() * inv_r;
+                        let r2 = dpx * dpx + dpy2;
+                        if r2 >= c.r_pix2 {
+                            continue;
+                        }
+                        let q = r2.sqrt() * inv_r;
                         if q >= 1.0 {
                             continue;
                         }
@@ -1027,7 +1129,7 @@ pub fn compute_synchrotron_maps(
                             // 150 MHz LOFAR reference
                             let dphi_150 = drm * lam2_150;
                             let amp_150 = di_150 * c.p0_cell * sinc_rad(dphi_150);
-                            let (sin150, cos150) = (2.0 * (c.chi0_rad + rm_mid * lam2_150)).sin_cos();
+                            let (sin150, cos150) = (c.two_chi0_rad + rm_mid * two_lam2_150).sin_cos();
                             i_150_row[px] += di_150;
                             q_150_row[px] += amp_150 * cos150;
                             u_150_row[px] += amp_150 * sin150;
@@ -1035,7 +1137,7 @@ pub fn compute_synchrotron_maps(
                             // 1.4 GHz VLA/MeerKAT reference
                             let dphi_1400 = drm * lam2_1400;
                             let amp_1400 = di_1400 * c.p0_cell * sinc_rad(dphi_1400);
-                            let (sin1400, cos1400) = (2.0 * (c.chi0_rad + rm_mid * lam2_1400)).sin_cos();
+                            let (sin1400, cos1400) = (c.two_chi0_rad + rm_mid * two_lam2_1400).sin_cos();
                             i_1400_row[px] += di_1400;
                             q_1400_row[px] += amp_1400 * cos1400;
                             u_1400_row[px] += amp_1400 * sin1400;
@@ -1043,7 +1145,7 @@ pub fn compute_synchrotron_maps(
                             // 10 GHz SKA reference
                             let dphi_10g = drm * lam2_10g;
                             let amp_10g = di_10g * c.p0_cell * sinc_rad(dphi_10g);
-                            let (sin10g, cos10g) = (2.0 * (c.chi0_rad + rm_mid * lam2_10g)).sin_cos();
+                            let (sin10g, cos10g) = (c.two_chi0_rad + rm_mid * two_lam2_10g).sin_cos();
                             i_10g_row[px] += di_10g;
                             q_10g_row[px] += amp_10g * cos10g;
                             u_10g_row[px] += amp_10g * sin10g;
@@ -1097,20 +1199,22 @@ pub fn compute_synchrotron_maps(
     // Optional synthesized-beam Gaussian convolution on Stokes (I, Q, U) separately
     // (preserving authentic beam depolarization as well as internal LOS Faraday depolarization).
     if req.convolve_beam {
-        let to_convolve: [&mut Vec<f64>; 9] = [
-            &mut i_150,
-            &mut q_150,
-            &mut u_150,
-            &mut i_1400,
-            &mut q_1400,
-            &mut u_1400,
-            &mut i_10g,
-            &mut q_10g,
-            &mut u_10g,
-        ];
-        to_convolve.into_par_iter().for_each(|grid| {
-            *grid = convolve_gaussian_2d(grid, size, sigma_beam_pix);
-        });
+        if let Some((kernel, radius)) = build_gaussian_kernel_1d(sigma_beam_pix) {
+            let to_convolve: [&mut Vec<f64>; 9] = [
+                &mut i_150,
+                &mut q_150,
+                &mut u_150,
+                &mut i_1400,
+                &mut q_1400,
+                &mut u_1400,
+                &mut i_10g,
+                &mut q_10g,
+                &mut u_10g,
+            ];
+            to_convolve.into_par_iter().for_each(|grid| {
+                *grid = convolve_gaussian_2d_with_kernel(grid, size, &kernel, radius, false);
+            });
+        }
     }
 
     let (i_band, q_band, u_band): (&[f64], &[f64], &[f64]) = match band_ref_match {
@@ -1563,28 +1667,32 @@ pub fn compute_hi21cm_profile(
     let vel_kms: Vec<f64> = (0..n_bins).map(|j| v_min + (j as f64) * dv).collect();
 
     // Pass 2 (rayon-parallel fold/reduce): exact CDF-normalized Gaussian binning into velocity channels.
+    // Reuses per-worker scratch buffer and shares adjacent bin-edge `erf_approx` evaluations (2x fewer erf calls).
     let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let inv_dv = 1.0 / dv;
+    let max_bin_isize = (n_bins - 1) as isize;
     let hi_mass_bin_msun: Vec<f64> = hi_cells
         .par_iter()
         .fold(
-            || vec![0.0_f64; n_bins],
-            |mut bins, c| {
+            || (vec![0.0_f64; n_bins], Vec::<f64>::with_capacity(64)),
+            |(mut bins, mut local_w), c| {
                 let half_span = (5.0 * c.sigma_v).max(2.0 * dv);
-                let j0 = (((c.v_los - half_span - v_min) / dv).floor() as isize)
-                    .clamp(0, (n_bins - 1) as isize) as usize;
-                let j1 = (((c.v_los + half_span - v_min) / dv).ceil() as isize)
-                    .clamp(0, (n_bins - 1) as isize) as usize;
+                let j0 = (((c.v_los - half_span - v_min) * inv_dv).floor() as isize)
+                    .clamp(0, max_bin_isize) as usize;
+                let j1 = (((c.v_los + half_span - v_min) * inv_dv).ceil() as isize)
+                    .clamp(0, max_bin_isize) as usize;
                 let inv_s = inv_sqrt2 / c.sigma_v;
 
-                // Evaluate Gaussian CDF over active bins and normalize so sum(w) == 1 exactly
+                // Evaluate Gaussian CDF over active bins sharing adjacent bin edges and normalize so sum(w) == 1
+                local_w.clear();
                 let mut w_sum = 0.0_f64;
-                let count = j1 - j0 + 1;
-                let mut local_w = Vec::with_capacity(count);
+                let v_edge0 = v_min + (j0 as f64 - 0.5) * dv;
+                let mut erf_prev = erf_approx((v_edge0 - c.v_los) * inv_s);
                 for j in j0..=j1 {
-                    let vc = v_min + (j as f64) * dv;
-                    let z_lo = ((vc - 0.5 * dv) - c.v_los) * inv_s;
-                    let z_hi = ((vc + 0.5 * dv) - c.v_los) * inv_s;
-                    let w = (0.5 * (erf_approx(z_hi) - erf_approx(z_lo))).max(0.0);
+                    let v_hi = v_min + (j as f64 + 0.5) * dv;
+                    let erf_next = erf_approx((v_hi - c.v_los) * inv_s);
+                    let w = (0.5 * (erf_next - erf_prev)).max(0.0);
+                    erf_prev = erf_next;
                     local_w.push(w);
                     w_sum += w;
                 }
@@ -1594,13 +1702,14 @@ pub fn compute_hi21cm_profile(
                         bins[j0 + k] += w * scale;
                     }
                 } else {
-                    let j_near = (((c.v_los - v_min) / dv).round() as isize)
-                        .clamp(0, (n_bins - 1) as isize) as usize;
+                    let j_near = (((c.v_los - v_min) * inv_dv).round() as isize)
+                        .clamp(0, max_bin_isize) as usize;
                     bins[j_near] += c.m_hi;
                 }
-                bins
+                (bins, local_w)
             },
         )
+        .map(|(bins, _)| bins)
         .reduce(
             || vec![0.0_f64; n_bins],
             |mut a, b| {
@@ -1938,10 +2047,11 @@ pub fn generate_demo_radio_disk(num_cells: usize) -> GasSnapshot {
     let mut raw_hi_weights = Vec::with_capacity(n_disk);
     let mut raw_hi_sum = 0.0_f64;
 
+    let exp_rmax_cdf = 1.0 - (-26.0 / r_scale).exp();
     for i in 0..n_disk {
         // Exponential radial sampling out to R_max = 26 kpc: r = -R_d ln(1 - u * (1 - exp(-R_max/R_d)))
         let u = rng.next_f64();
-        let r_cyl = (r_scale * (-(1.0 - u * (1.0 - (-26.0 / r_scale).exp())).ln())).max(0.25);
+        let r_cyl = (r_scale * (-(1.0 - u * exp_rmax_cdf).ln())).max(0.25);
         let phi = rng.next_f64() * TAU;
         let z_scale = 0.45 + 0.04 * r_cyl;
         let z_h = rng.next_gauss() * z_scale;
@@ -2819,5 +2929,103 @@ mod tests {
             "Source at y_sky=+10 kpc must land in upper FITS rows (y > {}) when CDELT2 > 0, got y={best_y}",
             cube.ny / 2
         );
+    }
+
+    #[test]
+    fn test_wave96d_radio_golden_parity() {
+        // 1. Verify separable Gaussian convolution parity vs naive reference (<= 1e-12 rel)
+        let size = 32usize;
+        let mut img = vec![0.0_f64; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                img[y * size + x] = ((x as f64 * 0.37).sin() + (y as f64 * 0.23).cos()).powi(2);
+            }
+        }
+        let sigma = 1.85;
+        let opt = convolve_gaussian_2d(&img, size, sigma);
+        let radius = ((sigma * 3.0).ceil() as isize).clamp(1, 16);
+        let mut k = Vec::new();
+        let mut ksum = 0.0;
+        for d in -radius..=radius {
+            let w = (-(d as f64 * d as f64) / (2.0 * sigma * sigma)).exp();
+            k.push(w);
+            ksum += w;
+        }
+        for w in &mut k {
+            *w /= ksum;
+        }
+        let mut tmp = vec![0.0; size * size];
+        let max_i = (size - 1) as isize;
+        for y in 0..size {
+            for x in 0..size {
+                let mut acc = 0.0;
+                for (ki, &kw) in k.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - radius).clamp(0, max_i) as usize;
+                    acc += img[y * size + sx] * kw;
+                }
+                tmp[y * size + x] = acc;
+            }
+        }
+        let mut ref_out = vec![0.0; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let mut acc = 0.0;
+                for (ki, &kw) in k.iter().enumerate() {
+                    let sy = (y as isize + ki as isize - radius).clamp(0, max_i) as usize;
+                    acc += tmp[sy * size + x] * kw;
+                }
+                ref_out[y * size + x] = acc;
+            }
+        }
+        for i in 0..(size * size) {
+            let rel = (opt[i] - ref_out[i]).abs() / ref_out[i].abs().max(1e-30);
+            assert!(
+                rel <= 1e-12,
+                "convolve_gaussian_2d parity mismatch at {i}: opt={} ref={} rel={rel:.3e}",
+                opt[i],
+                ref_out[i]
+            );
+        }
+
+        // 2. Verify shared-edge erf_approx HI 21 cm CDF binning parity vs independent edge evaluation
+        let v_min = -300.0_f64;
+        let dv = 5.0_f64;
+        let v_los = 42.3_f64;
+        let sigma_v = 11.7_f64;
+        let inv_s = std::f64::consts::FRAC_1_SQRT_2 / sigma_v;
+        let j0 = 55usize;
+        let j1 = 80usize;
+        let mut erf_prev = erf_approx((v_min + (j0 as f64 - 0.5) * dv - v_los) * inv_s);
+        for j in j0..=j1 {
+            let vc = v_min + j as f64 * dv;
+            let w_ref = (0.5
+                * (erf_approx(((vc + 0.5 * dv) - v_los) * inv_s)
+                    - erf_approx(((vc - 0.5 * dv) - v_los) * inv_s)))
+            .max(0.0);
+            let erf_next = erf_approx((v_min + (j as f64 + 0.5) * dv - v_los) * inv_s);
+            let w_opt = (0.5 * (erf_next - erf_prev)).max(0.0);
+            erf_prev = erf_next;
+            let rel = (w_opt - w_ref).abs() / w_ref.abs().max(1e-15);
+            assert!(
+                rel <= 1e-12,
+                "HI 21cm erf binning parity mismatch at j={j}: opt={w_opt} ref={w_ref} rel={rel:.3e}"
+            );
+        }
+
+        // 3. Verify synchrotron aging & non-aging deterministic parity
+        let snap = generate_demo_radio_disk(4_000);
+        for enable_aging in [false, true] {
+            let req = SynchrotronRequest {
+                size: 32,
+                enable_aging,
+                convolve_beam: true,
+                ..Default::default()
+            };
+            let r1 = compute_synchrotron_maps(&snap, &req);
+            let r2 = compute_synchrotron_maps(&snap, &req);
+            assert!((r1.peak_i_jy_beam - r2.peak_i_jy_beam).abs() <= 1e-12 * r1.peak_i_jy_beam.max(1e-30));
+            assert!((r1.mean_fpol - r2.mean_fpol).abs() <= 1e-12);
+            assert!((r1.depolarization_ratio - r2.depolarization_ratio).abs() <= 1e-12);
+        }
     }
 }
