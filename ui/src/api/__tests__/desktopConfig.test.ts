@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import {
   API_BASE,
@@ -88,5 +90,89 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.equal(calls.length, 2);
     assert.equal(calls[0].auth, 'Bearer deadbeefcafebabe');
     assert.equal(calls[1].auth, null);
+  });
+
+  it('portals/unified3d/index.html and cgs-hf-cache.js forward Bearer token on same-origin /api/* without leaking to external hosts', async () => {
+    const repoRoot = resolve(process.cwd(), '..');
+    const unifiedHtml = readFileSync(resolve(repoRoot, 'portals/unified3d/index.html'), 'utf8');
+    const hfCacheJs = readFileSync(resolve(repoRoot, 'portals/shared/js/cgs-hf-cache.js'), 'utf8');
+
+    // Extract the leading inline auth script from <head> in portals/unified3d/index.html
+    const inlineMatch = unifiedHtml.match(/<title>[^<]*<\/title>\s*<script>([\s\S]*?)<\/script>/);
+    assert.ok(inlineMatch, 'portals/unified3d/index.html must contain the leading inline API auth script');
+    const inlineAuthJs = inlineMatch[1];
+
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    const baseFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      calls.push({ url, auth: headers.get('Authorization') });
+      return new Response('{}', { status: 200 });
+    };
+
+    const sandboxWin: Record<string, unknown> = {
+      location: {
+        href: 'http://127.0.0.1:49152/portals/unified3d/index.html?load_id=1&token=wkwebview-tok',
+        origin: 'http://127.0.0.1:49152',
+        search: '?load_id=1&token=wkwebview-tok',
+      },
+      fetch: baseFetch,
+    };
+
+    const runInSandbox = (script: string) => {
+      const fn = new Function(
+        'window',
+        'URL',
+        'URLSearchParams',
+        'Headers',
+        'Request',
+        'Response',
+        script,
+      );
+      fn(sandboxWin, URL, URLSearchParams, Headers, Request, Response);
+    };
+    runInSandbox(inlineAuthJs);
+    runInSandbox(hfCacheJs);
+
+    const hookedFetch = sandboxWin.fetch as typeof fetch;
+
+    // 1. Same-origin /api/* relative path gets Authorization: Bearer
+    await hookedFetch('/api/local-viz/manifest_v2.json');
+    // 2. HF dataset URL is proxied to same-origin /api/hf-cache AND gets Authorization: Bearer
+    await hookedFetch('https://huggingface.co/datasets/tanmay-starslab/tng50-cgm/resolve/main/cube.bin');
+    // 3. Static /portals/* path does NOT attach Bearer token
+    await hookedFetch('/portals/cgm/data/catalog.json');
+    // 4. Third-party origin /api/* path NEVER receives the Bearer token
+    await hookedFetch('https://evil.example/api/steal');
+    // 5. Protocol-relative external host NEVER receives the Bearer token
+    await hookedFetch('//evil.example/api/steal');
+
+    assert.equal(calls.length, 5);
+    assert.equal(calls[0].url, '/api/local-viz/manifest_v2.json');
+    assert.equal(calls[0].auth, 'Bearer wkwebview-tok');
+    assert.match(calls[1].url, /^http:\/\/127\.0\.0\.1:49152\/api\/hf-cache\?url=/);
+    assert.equal(calls[1].auth, 'Bearer wkwebview-tok');
+    assert.equal(calls[2].url, '/portals/cgm/data/catalog.json');
+    assert.equal(calls[2].auth, null);
+    assert.equal(calls[3].url, 'https://evil.example/api/steal');
+    assert.equal(calls[3].auth, null);
+    assert.equal(calls[4].url, '//evil.example/api/steal');
+    assert.equal(calls[4].auth, null);
+  });
+
+  it('src-tauri/tauri.conf.json CSP allows local loopback scripts and Hugging Face LFS redirects', () => {
+    const repoRoot = resolve(process.cwd(), '..');
+    const tauriConf = JSON.parse(readFileSync(resolve(repoRoot, 'src-tauri/tauri.conf.json'), 'utf8')) as {
+      app: { security: { csp: string } };
+      bundle: { resources: Record<string, string> };
+    };
+    const csp = tauriConf.app.security.csp;
+    assert.match(csp, /script-src[^;]*http:\/\/127\.0\.0\.1:\*/);
+    assert.match(csp, /connect-src[^;]*https:\/\/\*\.huggingface\.co/);
+    assert.match(csp, /connect-src[^;]*https:\/\/\*\.xethub\.hf\.co/);
+    assert.equal(tauriConf.bundle.resources['../portals'], 'portals');
+    assert.equal(tauriConf.bundle.resources['../docs-site'], 'docs-site');
   });
 });

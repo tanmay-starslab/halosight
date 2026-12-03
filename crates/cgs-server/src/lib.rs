@@ -2893,9 +2893,9 @@ fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
     }
 }
 
-/// Reject API/WS/portal requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
-/// or `?token=` for WebSockets). The static UI fallback is mounted after this layer and stays
-/// unauthenticated.
+/// Reject API/WS requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
+/// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` read-only
+/// assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
 async fn auth_token_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -2904,9 +2904,17 @@ async fn auth_token_middleware(
     use axum::response::IntoResponse;
     // `/auth/embed` performs its own constant-time single-use ticket verification before minting
     // the `HttpOnly` `cgs_token` cookie, so browsers can redeem a ticket without already holding it.
-    // Static documentation under `/docs` is public like the static UI bundle.
+    // Static documentation under `/docs` and read-only static portal UI assets under `/portals`
+    // are public like the static UI bundle (required for cross-site macOS WKWebView iframes where
+    // ITP blocks third-party `SameSite=Lax` cookies on subresources). All `/api/*`, `/ws*`, and
+    // `/live*` endpoints remain strictly authenticated.
     let req_path = req.uri().path();
-    if req_path == "/auth/embed" || req_path == "/docs" || req_path.starts_with("/docs/") {
+    if req_path == "/auth/embed"
+        || req_path == "/docs"
+        || req_path.starts_with("/docs/")
+        || req_path == "/portals"
+        || req_path.starts_with("/portals/")
+    {
         return next.run(req).await;
     }
     let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
