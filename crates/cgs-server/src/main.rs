@@ -11,11 +11,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = std::env::var("CGS_BIND").unwrap_or_else(|_| "127.0.0.1:8790".into());
     let ui_dir = std::env::var("CGS_UI_DIR").unwrap_or_else(|_| "ui/dist".into());
     let portals_dir = std::env::var("CGS_PORTALS_DIR").unwrap_or_else(|_| "portals".into());
+    let docs_dir = std::env::var("CGS_DOCS_DIR").ok();
     let cache_dir = std::env::var("CGS_CACHE_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| default_cache_dir());
 
-    let state = AppState::new(ui_dir, cache_dir).with_portals_dir(portals_dir);
+    let mut state = AppState::new(ui_dir, cache_dir).with_portals_dir(portals_dir);
+    if let Some(dir) = docs_dir {
+        state = state.with_docs_dir(dir);
+    }
 
     if let Ok(snap_path) = std::env::var("CGS_SNAPSHOT") {
         let snap = GasSnapshot::load_preset(&snap_path, None)
