@@ -9,6 +9,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
 
 interface ActiveSnapshotPerf {
@@ -716,6 +717,20 @@ function ensurePerfProfilerStyles(): void {
 }
 
 export class PerfProfilerModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
 
@@ -794,9 +809,11 @@ export class PerfProfilerModal {
       void this.fetchHdf5Plan();
     }
     requestAnimationFrame(() => this.redrawVisibleCharts());
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -811,6 +828,7 @@ export class PerfProfilerModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -838,7 +856,7 @@ export class PerfProfilerModal {
           <div class="pp-head-left">
             <span class="pp-title">Performance &amp; Memory Profiler Studio</span>
             <span class="pp-badge is-gold mono" data-slot="engine-badge">Pure-Rust Rayon Engine</span>
-            <span class="pp-badge mono" data-slot="live-status">Connecting</span>
+            <span class="pp-badge mono" data-slot="live-status" role="status" aria-live="polite">Connecting</span>
           </div>
           <div class="pp-head-right">
             <button
@@ -896,7 +914,7 @@ export class PerfProfilerModal {
           <!-- TAB 1: Live Telemetry & Latency Waterfall -->
           <section class="pp-panel active" data-panel="telemetry">
             <div class="pp-kpi-grid">
-              <div class="pp-kpi" data-tip-title="Server Process RSS" data-tip="Live resident set size read from /proc/self/status (VmRSS) on Linux or sysinfo fallback.">
+              <div class="pp-kpi" data-tip-title="Server Process RSS" data-tip="Live resident set size read from /proc/self/status (VmRSS) on Linux or sysinfo fallback." role="status" aria-live="polite">
                 <span class="pp-kpi-label">Process RSS</span>
                 <span class="pp-kpi-val" data-slot="kpi-rss">-- MB</span>
                 <span class="pp-kpi-sub" data-slot="kpi-rss-sub">Peak HWM: --</span>
@@ -1033,7 +1051,7 @@ export class PerfProfilerModal {
             <div class="pp-section">
               <div class="pp-section-head">
                 <div class="pp-section-title">Stage-by-Stage Benchmark Breakdown</div>
-                <div class="pp-section-sub" data-slot="bench-status-note">Click "Run Engine Benchmark" to execute all 5 pure-Rust kernels</div>
+                <div class="pp-section-sub" data-slot="bench-status-note" role="status" aria-live="polite">Click "Run Engine Benchmark" to execute all 5 pure-Rust kernels</div>
               </div>
               <table class="pp-table" aria-label="Micro-benchmark stage breakdown">
                 <thead>
@@ -1055,7 +1073,7 @@ export class PerfProfilerModal {
               <div class="pp-toolbar">
                 <div>
                   <div class="pp-section-title">Adaptive Spatial SVO LOD Benchmark</div>
-                  <div class="pp-section-sub" data-slot="svo-status-note">Measures octree construction, Rayon parallel brick voxelization, sparse VRAM compression, and 16-ray sightline traversal</div>
+                  <div class="pp-section-sub" data-slot="svo-status-note" role="status" aria-live="polite">Measures octree construction, Rayon parallel brick voxelization, sparse VRAM compression, and 16-ray sightline traversal</div>
                 </div>
                 <div class="pp-btn-group">
                   <button type="button" class="pp-btn" data-svo-depth="3"

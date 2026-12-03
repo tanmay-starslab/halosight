@@ -6,6 +6,8 @@ import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type EmceeDynestyPresetId =
   | 'exoplanet_rv'
   | 'galaxy_rotation'
@@ -289,6 +291,7 @@ const FOCUSABLE_SELECTOR =
 
 export class EmceeDynestyToolkitModal {
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: EmceeDynestyToolkitModalOptions;
   private dialog: HTMLDivElement | null = null;
   private previouslyFocused: HTMLElement | null = null;
@@ -334,6 +337,7 @@ export class EmceeDynestyToolkitModal {
     }
     this.isOpen = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     this.attachGlobalListeners();
     this.syncControlsFromParams();
@@ -347,6 +351,7 @@ export class EmceeDynestyToolkitModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelPendingWork();
@@ -361,6 +366,7 @@ export class EmceeDynestyToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.cancelPendingWork();
     this.detachGlobalListeners();
     this.resizeObserver?.disconnect();
@@ -392,6 +398,7 @@ export class EmceeDynestyToolkitModal {
       this.keydownHandler = (e: KeyboardEvent) => {
         if (!this.isOpen || !this.dialog) return;
         if (!e.defaultPrevented && e.key === 'Escape') {
+          consumeEscapeEvent(e);
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();

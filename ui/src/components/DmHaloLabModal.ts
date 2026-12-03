@@ -288,7 +288,7 @@ export class DmHaloLabModal {
           <div class="dmh-header-left">
             <span class="dmh-header-icon">${iconSvg('scatter', 15)}</span>
             <h2 id="cgs-dm-halo-title" class="dmh-title">Dark Matter Halo &amp; SPARC Lab</h2>
-            <span class="dmh-status mono" data-slot="dmh-status">Ready</span>
+            <span class="dmh-status mono" data-slot="dmh-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="dmh-header-controls">

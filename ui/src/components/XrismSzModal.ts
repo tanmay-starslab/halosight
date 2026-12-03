@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type XrismSzTabId = 'spectrum' | 'sz_maps' | 'hydrostatic' | 'benchmarks';
 export type XrismPresetId =
   | 'perseus'
@@ -295,6 +296,20 @@ const PRESET_DEFAULTS: Record<
 };
 
 export class XrismSzModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
@@ -373,9 +388,11 @@ export class XrismSzModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -420,7 +437,7 @@ export class XrismSzModal {
           <div class="xrism-header-left">
             <span class="xrism-header-icon" aria-hidden="true">${iconSvg('explainer', 14)}</span>
             <h2 class="xrism-title">${formatMathHtml('XRISM Resolve Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab')}</h2>
-            <span class="xrism-status mono" data-slot="status">Ready</span>
+            <span class="xrism-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="xrism-header-controls">
             <label class="xrism-preset-wrap">
@@ -2315,6 +2332,7 @@ export class XrismSzModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

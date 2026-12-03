@@ -1,3 +1,4 @@
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   fetchObsSurveys,
@@ -793,10 +794,10 @@ export class ObsOverlayPicker {
     `;
 
     let closed = false;
+    const focusTrap = new ModalFocusTrap(backdrop);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+        consumeEscapeEvent(e);
         closeModal();
       }
     };
@@ -813,6 +814,7 @@ export class ObsOverlayPicker {
     const closeModal = (restoreFocus = true) => {
       if (closed) return;
       closed = true;
+      focusTrap.destroy();
       if (this.closeActiveUploadModal === disposeModal) {
         this.closeActiveUploadModal = null;
       }
@@ -830,6 +832,7 @@ export class ObsOverlayPicker {
     this.closeActiveUploadModal = disposeModal;
 
     window.addEventListener('keydown', onKeyDown, true);
+    focusTrap.activate({ focusFirst: false });
 
     backdrop.addEventListener('click', (e) => {
       if (e.target === backdrop) closeModal();

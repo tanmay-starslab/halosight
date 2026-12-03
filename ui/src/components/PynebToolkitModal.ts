@@ -7,6 +7,9 @@ import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 type TempDiagId = 'oiii4363_5007' | 'nii5755_6584';
 type DensityDiagId = 'sii6716_6731' | 'oii3729_3726' | 'ariv4711_4740';
 type PynebPresetId = 'orion' | 'izw18' | 'ngc7027' | 'm101_ngc5471';
@@ -476,7 +479,22 @@ export interface PynebToolkitModalOptions {
 }
 
 export class PynebToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: PynebTabId = 'diagnostics';
   private req: PynebRequest = { ...PYNEB_PRESETS.orion.req };
@@ -493,6 +511,7 @@ export class PynebToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openFlag && e.key === 'Escape') {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -527,6 +546,7 @@ export class PynebToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
     const dialog = this.el.querySelector<HTMLElement>('.pyneb-modal-dialog') ?? this.el;
@@ -552,9 +572,12 @@ export class PynebToolkitModal {
     } else {
       window.requestAnimationFrame(() => this.drawDiagnosticCanvas());
     }
+      this._bindRovingTablists();
   }
 
   close(_opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.openFlag = false;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
@@ -577,6 +600,8 @@ export class PynebToolkitModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.handleKeyDown);
     this.unsubscribeTheme?.();

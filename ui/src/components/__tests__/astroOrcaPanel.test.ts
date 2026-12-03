@@ -761,7 +761,7 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
 
   it('obeys HaloSight UI invariants: zero dots/emojis, unified data-tooltip only, WCAG AA CSS, wired into AgentDashboardModal', () => {
     const src = readSrc('components/AstroOrcaPanel.ts');
-    const css = readSrc('styles/studio.css');
+    const css = readSrc('styles/agent-dashboard.css');
     const modalSrc = readSrc('components/AgentDashboardModal.ts');
 
     assert.ok(!src.includes('\u00b7'), 'must not contain middle dot separators');

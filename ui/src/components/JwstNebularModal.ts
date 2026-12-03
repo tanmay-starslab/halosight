@@ -6,6 +6,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type JwstDiagramTab = 'bpt_nii' | 'vo87_sii' | 'vo87_oi' | 'whan';
 export type DustLawId = 'cardelli89' | 'calzetti00';
 export type JwstPresetId =
@@ -550,6 +551,20 @@ function ensureStyles(): void {
 }
 
 export class JwstNebularModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly onNotify?: (msg: string, sub?: string) => void;
@@ -786,9 +801,11 @@ export class JwstNebularModal {
     } else {
       this.renderCanvas();
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.runGeneration += 1;
     this.analyzeAbort?.abort();
@@ -1195,6 +1212,7 @@ export class JwstNebularModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

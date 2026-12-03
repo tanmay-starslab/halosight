@@ -8,6 +8,7 @@ import { UI_MONO } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type ThorResonantLine = 'lya' | 'mgii' | 'civ';
 export type ThorVelocityProfile = 'constant_shell' | 'linear_hubble' | 'beta_wind';
 
@@ -184,6 +185,7 @@ export function buildThorCsv(result: ThorToolkitResult): string {
 
 export class ThorToolkitModal {
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: ThorToolkitModalOptions;
   private isOpen = false;
   private isPopout = false;
@@ -209,6 +211,7 @@ export class ThorToolkitModal {
     this.isPopout = Boolean(options?.popout);
     this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('thor-modal-popout', this.isPopout);
     this.isOpen = true;
@@ -224,6 +227,7 @@ export class ThorToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
@@ -236,6 +240,7 @@ export class ThorToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.runAbortController?.abort();
     this.runAbortController = null;
     for (const ro of this.resizeObservers) {
@@ -750,7 +755,7 @@ export class ThorToolkitModal {
           </aside>
 
           <main class="thor-main">
-            <div class="thor-error" data-thor-error hidden></div>
+            <div class="thor-error" data-thor-error hidden role="alert" aria-live="assertive"></div>
             <section class="thor-kpi-grid" data-thor-kpis></section>
 
             <section class="thor-canvas-grid">

@@ -593,7 +593,7 @@ export class MlPhaseSpaceModal {
         </div>
 
         <div class="mlps-footer">
-          <span class="mlps-status mono" data-slot="status-text">Ready</span>
+          <span class="mlps-status mono" data-slot="status-text" role="status" aria-live="polite">Ready</span>
           <span class="mlps-footer-note">${formatMathHtml('100% Pure-Rust Rayon Engine | Features: $\\log n_{\\rm H}, \\log T, Z/Z_\\odot, r/R_{200}, v_r, v_{\\rm rot}, P_{\\rm th}, t_{\\rm cool}/t_{\\rm ff}, |B|$')}</span>
         </div>
       </div>

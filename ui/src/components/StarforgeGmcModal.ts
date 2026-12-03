@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS } from '../utils/typography';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type StarforgeTabId = 'map' | 'imf' | 'npdf' | 'sfe';
 export type StarforgeColormapId = 'inferno' | 'viridis' | 'cividis';
 
@@ -296,6 +297,20 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 export class StarforgeGmcModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: StarforgeGmcModalOptions;
@@ -380,7 +395,7 @@ export class StarforgeGmcModal {
             <span class="sfg-header-icon">${iconSvg('star', 15)}</span>
             <h2 id="cgs-starforge-title" class="sfg-title">STARFORGE Sub-pc GMC &amp; Star Formation Lab</h2>
             <span class="sfg-tier-badge">10 AU – 20 pc</span>
-            <span class="sfg-status mono" data-slot="sfg-status">Ready</span>
+            <span class="sfg-status mono" data-slot="sfg-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="sfg-header-controls">
@@ -543,9 +558,9 @@ export class StarforgeGmcModal {
                 <div class="sfg-canvas-wrap sfg-canvas-wrap-half">
                   <canvas class="sfg-canvas" data-slot="sfg-sfe-canvas"></canvas>
                 </div>
-                <div class="sfg-feedback-section">
+                <div class="sfg-feedback-section" role="status" aria-live="polite">
                   <div class="sfg-subhead">${formatMathHtml('Feedback Momentum Injection Budget ($\\dot{P}_{\\rm jet}$, H II $Q_0$, Winds, SNe)')}</div>
-                  <div class="sfg-feedback-bars" data-slot="sfg-feedback-bars"></div>
+                  <div class="sfg-feedback-bars" data-slot="sfg-feedback-bars" role="status" aria-live="polite"></div>
                 </div>
               </div>
 
@@ -677,9 +692,11 @@ export class StarforgeGmcModal {
     this.attachResizeObserver();
     uisfx.play('popover-open');
     void this.fetchAnalysis();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -696,6 +713,7 @@ export class StarforgeGmcModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openState = false;
     this.cancelPendingRequests();
     this.detachResizeObserver();
@@ -954,7 +972,7 @@ export class StarforgeGmcModal {
       { label: formatMathHtml('Thermal $E_{\\rm th}$'), val: v.e_th_erg, color: '#34d399' },
     ];
     this.virialCardEl.innerHTML = `
-      <div class="sfg-regime-banner">${escapeHtml(v.virial_regime)}</div>
+      <div class="sfg-regime-banner" role="status" aria-live="polite">${escapeHtml(v.virial_regime)}</div>
       <div class="sfg-kv-grid">
         <div class="sfg-kv"><span>${formatMathHtml('$\\alpha_{\\rm vir} = 5\\sigma_{1\\mathrm{D}}^2 R/(GM)$')}</span><strong class="mono">${v.alpha_vir.toFixed(3)}</strong></div>
         <div class="sfg-kv"><span>${formatMathHtml('$\\sigma_{1\\mathrm{D}}$ / $\\sigma_{3\\mathrm{D}}$')}</span><strong class="mono">${v.sigma_1d_kms.toFixed(2)} / ${v.sigma_3d_kms.toFixed(2)} km/s</strong></div>

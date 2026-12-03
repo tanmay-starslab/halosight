@@ -36,7 +36,6 @@ const MAX_NODE_ID_LEN: usize = 64;
 const MAX_SHORT_FIELD_LEN: usize = 256;
 const MAX_TEXT_FIELD_LEN: usize = 2048;
 const MAX_NODE_PARAMS_BYTES: usize = 16 * 1024;
-const MAX_EXECUTION_LOG_ENTRIES: usize = 512;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -271,6 +270,9 @@ pub struct ExecutionLogEntry {
     pub message: String,
 }
 
+/// Maximum number of retained `ExecutionLogEntry` items per `WorkflowDag` (AUDIT53B-07).
+pub const MAX_EXECUTION_LOG_ENTRIES: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDag {
     pub id: String,
@@ -289,6 +291,18 @@ pub struct WorkflowDag {
     pub execution_log: Vec<ExecutionLogEntry>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl WorkflowDag {
+    /// Append an execution log entry while bounding `execution_log` to
+    /// `MAX_EXECUTION_LOG_ENTRIES` by draining the oldest entries when at capacity.
+    pub fn push_log(&mut self, entry: ExecutionLogEntry) {
+        if self.execution_log.len() >= MAX_EXECUTION_LOG_ENTRIES {
+            let drain_count = self.execution_log.len() - MAX_EXECUTION_LOG_ENTRIES + 1;
+            self.execution_log.drain(0..drain_count);
+        }
+        self.execution_log.push(entry);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,14 +451,6 @@ fn is_valid_node_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-fn push_execution_log(dag: &mut WorkflowDag, entry: ExecutionLogEntry) {
-    if dag.execution_log.len() >= MAX_EXECUTION_LOG_ENTRIES {
-        let overflow = dag.execution_log.len() + 1 - MAX_EXECUTION_LOG_ENTRIES;
-        dag.execution_log.drain(0..overflow);
-    }
-    dag.execution_log.push(entry);
 }
 
 /// Validate a workflow DAG and compute a deterministic topological ordering using
@@ -1456,32 +1462,26 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                                     "Review validated Slurm sbatch script before dispatch."
                                         .to_string()
                                 });
-                            push_execution_log(
-                                dag,
-                                ExecutionLogEntry {
-                                    timestamp_ms: ts,
-                                    node_id: Some(node_id.clone()),
-                                    event: "pending_approval".to_string(),
-                                    message: format!(
-                                        "Generated validated Slurm sbatch preview ({summary}). Paused at approval gate: {prompt}"
-                                    ),
-                                },
-                            );
+                            dag.push_log(ExecutionLogEntry {
+                                timestamp_ms: ts,
+                                node_id: Some(node_id.clone()),
+                                event: "pending_approval".to_string(),
+                                message: format!(
+                                    "Generated validated Slurm sbatch preview ({summary}). Paused at approval gate: {prompt}"
+                                ),
+                            });
                         }
                         Err(err_msg) => {
                             node.slurm_status = Some("invalid_spec".to_string());
                             node.status = NodeStatus::Failed;
                             node.worker_state = WorkerState::Failed;
                             node.error = Some(err_msg.clone());
-                            push_execution_log(
-                                dag,
-                                ExecutionLogEntry {
-                                    timestamp_ms: ts,
-                                    node_id: Some(node_id.clone()),
-                                    event: "slurm_spec_invalid".to_string(),
-                                    message: format!("Slurm sbatch validation failed: {err_msg}"),
-                                },
-                            );
+                            dag.push_log(ExecutionLogEntry {
+                                timestamp_ms: ts,
+                                node_id: Some(node_id.clone()),
+                                event: "slurm_spec_invalid".to_string(),
+                                message: format!("Slurm sbatch validation failed: {err_msg}"),
+                            });
                         }
                     }
                     made_progress = true;
@@ -1519,17 +1519,14 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                     .as_ref()
                     .map(|g| g.prompt.clone())
                     .unwrap_or_else(|| "Human approval required.".to_string());
-                push_execution_log(
-                    dag,
-                    ExecutionLogEntry {
-                        timestamp_ms: ts,
-                        node_id: Some(node_id.clone()),
-                        event: "pending_approval".to_string(),
-                        message: format!(
-                            "Produced candidate artifact for review ({summary}). Paused at approval gate: {prompt}"
-                        ),
-                    },
-                );
+                dag.push_log(ExecutionLogEntry {
+                    timestamp_ms: ts,
+                    node_id: Some(node_id.clone()),
+                    event: "pending_approval".to_string(),
+                    message: format!(
+                        "Produced candidate artifact for review ({summary}). Paused at approval gate: {prompt}"
+                    ),
+                });
                 made_progress = true;
                 continue;
             }
@@ -1569,20 +1566,17 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
             node.worker_state = WorkerState::Completed;
             node.completed_at_ms = Some(ts);
 
-            push_execution_log(
-                dag,
-                ExecutionLogEntry {
-                    timestamp_ms: ts,
-                    node_id: Some(node_id.clone()),
-                    event: "node_completed".to_string(),
-                    message: format!(
-                        "Completed '{}' (handed off {} upstream artifact(s)): {}",
-                        node_label,
-                        upstream_artifacts.len(),
-                        summary
-                    ),
-                },
-            );
+            dag.push_log(ExecutionLogEntry {
+                timestamp_ms: ts,
+                node_id: Some(node_id.clone()),
+                event: "node_completed".to_string(),
+                message: format!(
+                    "Completed '{}' (handed off {} upstream artifact(s)): {}",
+                    node_label,
+                    upstream_artifacts.len(),
+                    summary
+                ),
+            });
             made_progress = true;
         }
 
@@ -2140,17 +2134,14 @@ impl AgentOrchestratorState {
             node.worker_state = WorkerState::Completed;
             node.completed_at_ms = Some(ts);
             let node_label = node.label.clone();
-            push_execution_log(
-                dag,
-                ExecutionLogEntry {
-                    timestamp_ms: ts,
-                    node_id: Some(node_id.to_string()),
-                    event: "gate_approved".to_string(),
-                    message: format!(
-                        "Approval gate for '{node_label}' approved by {decided_by}; artifact released to downstream nodes."
-                    ),
-                },
-            );
+            dag.push_log(ExecutionLogEntry {
+                timestamp_ms: ts,
+                node_id: Some(node_id.to_string()),
+                event: "gate_approved".to_string(),
+                message: format!(
+                    "Approval gate for '{node_label}' approved by {decided_by}; artifact released to downstream nodes."
+                ),
+            });
             if req.auto_resume {
                 advance_dag(dag);
             } else {
@@ -2232,15 +2223,12 @@ impl AgentOrchestratorState {
             }
 
             dag.updated_at_ms = ts;
-            push_execution_log(
-                dag,
-                ExecutionLogEntry {
-                    timestamp_ms: ts,
-                    node_id: Some(node_id.to_string()),
-                    event: "gate_rejected".to_string(),
-                    message: format!("Approval gate rejected by {decided_by}."),
-                },
-            );
+            dag.push_log(ExecutionLogEntry {
+                timestamp_ms: ts,
+                node_id: Some(node_id.to_string()),
+                event: "gate_rejected".to_string(),
+                message: format!("Approval gate rejected by {decided_by}."),
+            });
         }
 
         let result = dag.clone();
@@ -2594,17 +2582,14 @@ impl AgentOrchestratorState {
                 dag.worker_state = WorkerState::Running;
                 dag.ready_nodes = compute_ready_nodes(dag);
                 dag.updated_at_ms = ts;
-                push_execution_log(
-                    dag,
-                    ExecutionLogEntry {
-                        timestamp_ms: ts,
-                        node_id: Some(node_id.to_string()),
-                        event: "slurm_submitted".to_string(),
-                        message: format!(
-                            "Approval gate for '{node_label}' approved by {decided_by}; dispatched Slurm job {job_id_log} (awaiting completion)."
-                        ),
-                    },
-                );
+                dag.push_log(ExecutionLogEntry {
+                    timestamp_ms: ts,
+                    node_id: Some(node_id.to_string()),
+                    event: "slurm_submitted".to_string(),
+                    message: format!(
+                        "Approval gate for '{node_label}' approved by {decided_by}; dispatched Slurm job {job_id_log} (awaiting completion)."
+                    ),
+                });
             }
             SlurmDispatchOutcome::SlurmUnavailable {
                 preview,
@@ -2656,18 +2641,15 @@ impl AgentOrchestratorState {
                 dag.worker_state = WorkerState::Idle;
                 dag.ready_nodes = compute_ready_nodes(dag);
                 dag.updated_at_ms = ts;
-                push_execution_log(
-                    dag,
-                    ExecutionLogEntry {
-                        timestamp_ms: ts,
-                        node_id: Some(node_id.to_string()),
-                        event: "slurm_unavailable".to_string(),
-                        message: format!(
-                            "Approved '{node_label}' by {decided_by}; Slurm is unavailable on this host (status=slurm_unavailable). Ready-to-run sbatch script '{}' attached as artifact.",
-                            preview.script_filename
-                        ),
-                    },
-                );
+                dag.push_log(ExecutionLogEntry {
+                    timestamp_ms: ts,
+                    node_id: Some(node_id.to_string()),
+                    event: "slurm_unavailable".to_string(),
+                    message: format!(
+                        "Approved '{node_label}' by {decided_by}; Slurm is unavailable on this host (status=slurm_unavailable). Ready-to-run sbatch script '{}' attached as artifact.",
+                        preview.script_filename
+                    ),
+                });
             }
             SlurmDispatchOutcome::Failed { message, .. } => {
                 node.slurm_status = Some("submission_failed".to_string());
@@ -2678,15 +2660,12 @@ impl AgentOrchestratorState {
                 dag.worker_state = WorkerState::Failed;
                 dag.ready_nodes.clear();
                 dag.updated_at_ms = ts;
-                push_execution_log(
-                    dag,
-                    ExecutionLogEntry {
-                        timestamp_ms: ts,
-                        node_id: Some(node_id.to_string()),
-                        event: "slurm_failed".to_string(),
-                        message: format!("Slurm dispatch failed for '{node_label}': {message}"),
-                    },
-                );
+                dag.push_log(ExecutionLogEntry {
+                    timestamp_ms: ts,
+                    node_id: Some(node_id.to_string()),
+                    event: "slurm_failed".to_string(),
+                    message: format!("Slurm dispatch failed for '{node_label}': {message}"),
+                });
             }
         }
 
@@ -2781,17 +2760,14 @@ impl AgentOrchestratorState {
                                 dag.nodes[node_idx].status = NodeStatus::Completed;
                                 dag.nodes[node_idx].worker_state = WorkerState::Completed;
                                 dag.nodes[node_idx].completed_at_ms = Some(ts);
-                                push_execution_log(
-                                    dag,
-                                    ExecutionLogEntry {
-                                        timestamp_ms: ts,
-                                        node_id: Some(node_id.to_string()),
-                                        event: "slurm_completed".to_string(),
-                                        message: format!(
-                                            "Slurm job {job_id} for '{node_label}' verified completed via accounting; advancing downstream nodes."
-                                        ),
-                                    },
-                                );
+                                dag.push_log(ExecutionLogEntry {
+                                    timestamp_ms: ts,
+                                    node_id: Some(node_id.to_string()),
+                                    event: "slurm_completed".to_string(),
+                                    message: format!(
+                                        "Slurm job {job_id} for '{node_label}' verified completed via accounting; advancing downstream nodes."
+                                    ),
+                                });
                                 advance_dag_with_slurm_dir(dag, &slurm_cluster.jobs_dir);
                             } else if is_running
                                 && matches!(
@@ -2822,15 +2798,12 @@ impl AgentOrchestratorState {
                                 dag.worker_state = WorkerState::Failed;
                                 dag.ready_nodes.clear();
                                 dag.updated_at_ms = ts;
-                                push_execution_log(
-                                    dag,
-                                    ExecutionLogEntry {
-                                        timestamp_ms: ts,
-                                        node_id: Some(node_id.to_string()),
-                                        event: "slurm_failed".to_string(),
-                                        message: format!("Slurm job for '{node_label}' failed: {err_msg}"),
-                                    },
-                                );
+                                dag.push_log(ExecutionLogEntry {
+                                    timestamp_ms: ts,
+                                    node_id: Some(node_id.to_string()),
+                                    event: "slurm_failed".to_string(),
+                                    message: format!("Slurm job for '{node_label}' failed: {err_msg}"),
+                                });
                             }
                             node_snapshot = dag.nodes[node_idx].clone();
                             dag_status = dag.status;
@@ -2919,15 +2892,12 @@ impl AgentOrchestratorState {
         dag.worker_state = WorkerState::Cancelled;
         dag.ready_nodes.clear();
         dag.updated_at_ms = ts;
-        push_execution_log(
-            dag,
-            ExecutionLogEntry {
-                timestamp_ms: ts,
-                node_id: None,
-                event: "dag_cancelled".to_string(),
-                message: format!("Workflow DAG '{dag_id}' cancelled."),
-            },
-        );
+        dag.push_log(ExecutionLogEntry {
+            timestamp_ms: ts,
+            node_id: None,
+            event: "dag_cancelled".to_string(),
+            message: format!("Workflow DAG '{dag_id}' cancelled."),
+        });
 
         let result = dag.clone();
         drop(guard);
@@ -4282,6 +4252,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_audit53b07_workflow_dag_execution_log_is_bounded() {
+        let mut dag = WorkflowDag {
+            id: "dag-cap-test".into(),
+            name: "Bounded Log".into(),
+            description: "Verifies execution_log ring cap".into(),
+            template_id: None,
+            execution_mode: ExecutionMode::default(),
+            status: WorkerState::Idle,
+            worker_state: WorkerState::Idle,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            topological_order: Vec::new(),
+            ready_nodes: Vec::new(),
+            execution_log: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let total = MAX_EXECUTION_LOG_ENTRIES + 75;
+        for i in 0..total {
+            dag.push_log(ExecutionLogEntry {
+                timestamp_ms: i as u64,
+                node_id: None,
+                event: "step".into(),
+                message: format!("entry-{i}"),
+            });
+        }
+        assert_eq!(dag.execution_log.len(), MAX_EXECUTION_LOG_ENTRIES);
+        assert_eq!(dag.execution_log.first().unwrap().message, "entry-75");
+        assert_eq!(
+            dag.execution_log.last().unwrap().message,
+            format!("entry-{}", total - 1)
+        );
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type LensingPhaseModalTab = 'lensing' | 'phase-space';
 export type LensingPresetId = 'cluster_macs_nfw' | 'galaxy_sie_lens' | 'active';
 export type LensingLayerId = 'lensed_arc' | 'kappa' | 'gamma' | 'mu';
@@ -737,6 +738,20 @@ interface MapViewportRect {
 }
 
 export class LensingPhaseSpaceModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: LensingPhaseSpaceModalOptions;
@@ -808,9 +823,11 @@ export class LensingPhaseSpaceModal {
     this.syncTabButtons();
     this.renderSubbar();
     void this.ensureActiveTabData();
+      this._bindRovingTablists();
   }
 
   close(options: { silent?: boolean } = {}): void {
+    this._unbindRovingTablists();
     if (this.lensDebounceTimer !== null) {
       window.clearTimeout(this.lensDebounceTimer);
       this.lensDebounceTimer = null;
@@ -828,6 +845,7 @@ export class LensingPhaseSpaceModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     if (this.lensDebounceTimer !== null) {
       window.clearTimeout(this.lensDebounceTimer);
       this.lensDebounceTimer = null;

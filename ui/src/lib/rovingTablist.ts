@@ -121,9 +121,9 @@ export function bindRovingTablist(
     const tabs = Array.from(tablistEl.querySelectorAll<HTMLButtonElement>(tabSelector));
     handleRovingTablistKeydown(tabs, target, ev, orientation);
   };
-  tablistEl.addEventListener('keydown', onKeyDown);
+  tablistEl.addEventListener?.('keydown', onKeyDown);
   return () => {
-    tablistEl.removeEventListener('keydown', onKeyDown);
+    tablistEl.removeEventListener?.('keydown', onKeyDown);
   };
 }
 

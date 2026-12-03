@@ -10,6 +10,8 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
@@ -458,6 +460,7 @@ function downloadText(filename: string, content: string, mime = 'text/plain;char
 
 export class CloudyToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private popoutFlag = false;
   private previousFocus: HTMLElement | null = null;
@@ -481,6 +484,7 @@ export class CloudyToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openFlag && !this.popoutFlag) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -542,6 +546,7 @@ export class CloudyToolkitModal {
         : null;
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', this.onKeyDown);
@@ -553,6 +558,7 @@ export class CloudyToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     if (this.fetchTimer !== null) {
@@ -582,7 +588,7 @@ export class CloudyToolkitModal {
             <span class="cloudy-tk-icon">${iconSvg('scatter', 14)}</span>
             <h2 class="cloudy-tk-title">CLOUDY Photoionization &amp; Cooling Studio</h2>
             <span class="cloudy-tk-engine-badge" data-slot="engine">Native Rust Engine</span>
-            <span class="cloudy-tk-status" data-slot="status">Ready</span>
+            <span class="cloudy-tk-status" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="cloudy-tk-header-controls">
             <select class="cloudy-tk-select" data-slot="preset" aria-label="Model Preset">
@@ -1302,6 +1308,7 @@ export class CloudyToolkitModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     this.unsubStore?.();
     this.unsubStore = null;

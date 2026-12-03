@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ExoplanetTabId = 'transmission' | 'opacity' | 'tp-eclipse' | 'benchmarks';
 export type ExoplanetPresetId = 'wasp39b' | 'k2_18b' | 'trappist1e' | 'hd209458b' | 'wasp96b';
 export type JwstInstrumentId = 'nirspec_prism' | 'nirspec_g395h' | 'miri_lrs';
@@ -301,6 +302,20 @@ const PRESET_DEFAULTS: Record<ExoplanetPresetId, LocalPresetDefaults> = {
 };
 
 export class ExoplanetSpecModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
@@ -387,9 +402,11 @@ export class ExoplanetSpecModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -433,7 +450,7 @@ export class ExoplanetSpecModal {
           <div class="exospec-header-left">
             <span class="exospec-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
             <h2 class="exospec-title">Exoplanet Spectroscopy &amp; JWST Biosignatures</h2>
-            <span class="exospec-status mono" data-slot="status">Ready</span>
+            <span class="exospec-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="exospec-header-controls">
             <label class="exospec-select-wrap" data-tip-title="JWST Benchmark Exoplanet" data-tip="Switch between 5 curated JWST benchmark atmospheres spanning hot Jupiters, warm Saturns, Hycean sub-Neptunes, and rocky terrestrial worlds.">
@@ -2371,6 +2388,7 @@ export class ExoplanetSpecModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

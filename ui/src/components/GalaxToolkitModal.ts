@@ -8,6 +8,8 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
 
@@ -755,7 +757,22 @@ function injectGalaxStyles(): void {
 }
 
 export class GalaxToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: GalaxToolkitModalOptions;
   private backdrop: HTMLDivElement | null = null;
   private mounted = false;
@@ -800,6 +817,7 @@ export class GalaxToolkitModal {
     if (!this.backdrop) return;
     this.openState = true;
     this.backdrop.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     if (typeof document !== 'undefined') {
       document.addEventListener('keydown', this.handleKeyDown);
@@ -810,9 +828,12 @@ export class GalaxToolkitModal {
     } else {
       this.redrawCanvases();
     }
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     this.openState = false;
     if (typeof document !== 'undefined') {
@@ -830,6 +851,8 @@ export class GalaxToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     if (typeof document !== 'undefined') {
       document.removeEventListener('keydown', this.handleKeyDown);
     }

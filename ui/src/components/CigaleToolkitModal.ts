@@ -8,6 +8,8 @@ import { iconSvg } from './IconSprite';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml as fmtSci } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export { fmtSci };
 export type CigalePresetId =
   | 'star_forming_spiral'
@@ -271,6 +273,7 @@ export function fmtFluxMjy(val: number): string {
 
 export class CigaleToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private params: CigaleParams = { ...PRESET_DEFAULTS.star_forming_spiral };
   private data: CigaleResponse | null = null;
@@ -298,6 +301,7 @@ export class CigaleToolkitModal {
   private engineChecked = false;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openFlag && e.key === 'Escape') {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -328,6 +332,7 @@ export class CigaleToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
     if (this.canvas) {
@@ -350,6 +355,7 @@ export class CigaleToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -374,6 +380,7 @@ export class CigaleToolkitModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
