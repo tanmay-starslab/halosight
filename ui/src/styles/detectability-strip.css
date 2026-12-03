@@ -30,6 +30,7 @@
   min-width: 0;
   flex: 1 1 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
