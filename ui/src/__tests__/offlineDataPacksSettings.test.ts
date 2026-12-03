@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  clearClientDatasetCache,
+  fetchHostedCatalog,
+  getClientCacheBytes,
+  toServerAssetUrl,
+} from '../api/coreClient';
+import {
   OFFLINE_PACK_CLI_COMMAND,
   OFFLINE_PACK_TIERS,
   OFFLINE_PREFER_LOCAL_PACKS_KEY,
@@ -100,9 +106,56 @@ describe('Wave 84E: Offline Data Packs localStorage persistence', () => {
 });
 
 describe('Wave 84E: Offline Data Packs status probing and graceful degradation', () => {
-  it('combines telemetry and optional /api/offline-packs/status when both succeed', async () => {
+  it('probes Wave 86B /api/packfile/status first and surfaces live packfile metrics', async () => {
+    const requestedPaths: string[] = [];
     const mockFetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
+      requestedPaths.push(url);
+      if (url.endsWith('/api/packfile/status')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            pack_dir: '/data/cgs-packs',
+            packs: ['preview64.cgs-pack', 'tng50_256.cgs-pack'],
+            total_entries: 42,
+            total_bytes: 16 * 1024 * 1024,
+            offline_ready: true,
+          }),
+        } as unknown as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          cache_files: 4,
+          cache_mb: 0,
+          engine_mode: 'rust-engine',
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+
+    const status = await probeOfflinePacksStatus('http://127.0.0.1:8790', mockFetch);
+    assert.equal(status.serverReachable, true);
+    assert.equal(status.localPackCount, 2);
+    assert.equal(status.totalEntries, 42);
+    assert.equal(status.cacheMb, 16);
+    assert.equal(status.previewPackReady, true);
+    assert.equal(status.cacheDir, '/data/cgs-packs');
+    assert.equal(
+      requestedPaths.some((p) => p.endsWith('/api/offline-packs/status')),
+      false,
+      'Should not fall back to /api/offline-packs/status when /api/packfile/status succeeds',
+    );
+    assert.match(renderOfflinePackTiersHtml(status), /Ready Offline/);
+  });
+
+  it('falls back to /api/offline-packs/status when /api/packfile/status returns 404', async () => {
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/packfile/status')) {
+        return { ok: false, status: 404 } as unknown as Response;
+      }
       if (url.endsWith('/api/offline-packs/status')) {
         return {
           ok: true,
@@ -136,10 +189,10 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
     assert.match(status.summaryLine, /142\.5 MB local cache/);
   });
 
-  it('degrades cleanly when optional /api/offline-packs/status returns 404', async () => {
+  it('degrades cleanly and marks previewPackReady unknown when pack endpoints return 404', async () => {
     const mockFetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith('/api/offline-packs/status')) {
+      if (url.endsWith('/api/packfile/status') || url.endsWith('/api/offline-packs/status')) {
         return { ok: false, status: 404 } as unknown as Response;
       }
       return {
@@ -152,10 +205,14 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
     const status = await probeOfflinePacksStatus('http://127.0.0.1:8790', mockFetch);
     assert.equal(status.serverReachable, true);
     assert.equal(status.localPackCount, null);
+    assert.equal(status.previewPackReady, null);
     assert.equal(status.cacheFiles, 7);
     assert.equal(status.cacheMb, 18.4);
     assert.match(status.summaryLine, /7 cached SSD files/);
     assert.match(status.summaryLine, /18\.4 MB local cache/);
+    const html = renderOfflinePackTiersHtml(status);
+    assert.match(html, /Analytic Ready/);
+    assert.equal(html.includes('Ready Offline'), false);
   });
 
   it('remains offline-ready when server is unreachable or browser is offline', async () => {
@@ -221,5 +278,61 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
     assert.equal(sectionHtml.includes('\u00b7'), false, 'Must not contain middle dots');
     assert.equal(sectionHtml.includes('\u2022'), false, 'Must not contain bullet characters');
     assert.equal(/\p{Extended_Pictographic}/u.test(sectionHtml), false, 'Must not contain emojis');
+  });
+
+  it('wires preferLocalPacks into Hugging Face asset URLs and guards cache clears against in-flight loads', async () => {
+    const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+    const prevFetch = globalThis.fetch;
+    const storage = new MemoryStorage();
+    (globalThis as Record<string, unknown>).localStorage = storage;
+
+    try {
+      const hfUrl = 'https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json';
+      setPreferLocalOfflinePacks(true, storage);
+      assert.match(toServerAssetUrl(hfUrl), /prefer_local=1/);
+      setPreferLocalOfflinePacks(false, storage);
+      assert.match(toServerAssetUrl(hfUrl), /prefer_local=0/);
+
+      // Generation guard: clearing the cache while a catalog load is in flight must prevent repopulation
+      clearClientDatasetCache();
+      let releaseFetch!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseFetch = resolve;
+      });
+      globalThis.fetch = (async () => {
+        await gate;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'x-cgs-cache': 'HIT' }),
+          json: async () => ({
+            entries: [{ id: 'sl-001', b_kpc: 25 }],
+          }),
+        } as unknown as Response;
+      }) as typeof fetch;
+
+      const inflight = fetchHostedCatalog({
+        id: 'cgm-test-gen-guard',
+        scale: 'CGM',
+        baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/',
+      } as never);
+
+      clearClientDatasetCache();
+      releaseFetch();
+      const loaded = await inflight;
+      assert.ok(loaded && loaded.entries.length === 1);
+      assert.equal(
+        getClientCacheBytes(),
+        0,
+        'In-flight load started before clearClientDatasetCache() must not repopulate cache',
+      );
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        (globalThis as Record<string, unknown>).localStorage = prevStorage;
+      }
+    }
   });
 });

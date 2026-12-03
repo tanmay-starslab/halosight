@@ -59,9 +59,15 @@ export const OFFLINE_PACK_TIERS: readonly OfflinePackTierDescriptor[] = [
 export interface OptionalPackServerPayload {
   pack_count?: number;
   packs?: unknown[];
+  files?: unknown[];
+  total_entries?: number;
   preview_pack_ready?: boolean;
+  offline_ready?: boolean;
   total_mb?: number;
-  cache_dir?: string;
+  total_bytes?: number;
+  total_size_bytes?: number;
+  cache_dir?: string | null;
+  pack_dir?: string | null;
 }
 
 export interface TelemetryLikePayload {
@@ -81,7 +87,8 @@ export interface OfflinePacksStatusSummary {
   cacheFiles: number | null;
   cacheMb: number | null;
   localPackCount: number | null;
-  previewPackReady: boolean;
+  totalEntries: number | null;
+  previewPackReady: boolean | null;
   cacheDir: string | null;
   browserMemoryCacheBytes: number;
   summaryLine: string;
@@ -200,29 +207,49 @@ export function buildOfflinePacksStatusSummary(opts: {
     typeof opts.telemetry?.cache_files === 'number' && Number.isFinite(opts.telemetry.cache_files)
       ? Math.max(0, Math.round(opts.telemetry.cache_files))
       : null;
-  const cacheMb =
+  const packMb =
+    typeof opts.packStatus?.total_mb === 'number' && Number.isFinite(opts.packStatus.total_mb)
+      ? Math.max(0, opts.packStatus.total_mb)
+      : typeof opts.packStatus?.total_bytes === 'number' && Number.isFinite(opts.packStatus.total_bytes)
+        ? Math.max(0, opts.packStatus.total_bytes / (1024 * 1024))
+        : typeof opts.packStatus?.total_size_bytes === 'number' &&
+            Number.isFinite(opts.packStatus.total_size_bytes)
+          ? Math.max(0, opts.packStatus.total_size_bytes / (1024 * 1024))
+          : null;
+
+  const telemetryCacheMb =
     typeof opts.telemetry?.cache_mb === 'number' && Number.isFinite(opts.telemetry.cache_mb)
       ? Math.max(0, opts.telemetry.cache_mb)
-      : typeof opts.packStatus?.total_mb === 'number' && Number.isFinite(opts.packStatus.total_mb)
-        ? Math.max(0, opts.packStatus.total_mb)
-        : null;
+      : null;
+
+  const cacheMb =
+    telemetryCacheMb !== null && (telemetryCacheMb > 0 || packMb === null)
+      ? telemetryCacheMb
+      : packMb;
 
   let localPackCount: number | null = null;
   if (typeof opts.packStatus?.pack_count === 'number' && Number.isFinite(opts.packStatus.pack_count)) {
     localPackCount = Math.max(0, Math.round(opts.packStatus.pack_count));
   } else if (Array.isArray(opts.packStatus?.packs)) {
     localPackCount = opts.packStatus.packs.length;
+  } else if (Array.isArray(opts.packStatus?.files)) {
+    localPackCount = opts.packStatus.files.length;
   }
 
-  const previewPackReady =
+  const totalEntries =
+    typeof opts.packStatus?.total_entries === 'number' && Number.isFinite(opts.packStatus.total_entries)
+      ? Math.max(0, Math.round(opts.packStatus.total_entries))
+      : null;
+
+  const previewPackReady: boolean | null =
     typeof opts.packStatus?.preview_pack_ready === 'boolean'
       ? opts.packStatus.preview_pack_ready
-      : true;
+      : typeof opts.packStatus?.offline_ready === 'boolean'
+        ? opts.packStatus.offline_ready
+        : null;
 
-  const cacheDir =
-    typeof opts.packStatus?.cache_dir === 'string' && opts.packStatus.cache_dir.trim().length > 0
-      ? opts.packStatus.cache_dir.trim()
-      : null;
+  const rawDir = opts.packStatus?.pack_dir ?? opts.packStatus?.cache_dir;
+  const cacheDir = typeof rawDir === 'string' && rawDir.trim().length > 0 ? rawDir.trim() : null;
 
   const connectivity: OfflineConnectivityMode = !opts.browserOnline
     ? 'offline-browser'
@@ -268,6 +295,7 @@ export function buildOfflinePacksStatusSummary(opts: {
     cacheFiles,
     cacheMb,
     localPackCount,
+    totalEntries,
     previewPackReady,
     cacheDir,
     browserMemoryCacheBytes,
@@ -301,11 +329,17 @@ export async function probeOfflinePacksStatus(
     }
   };
 
+  const probePackStatus = async (): Promise<OptionalPackServerPayload | null> => {
+    const primary = await safeFetchJson<OptionalPackServerPayload>('/api/packfile/status');
+    if (primary !== null) return primary;
+    return safeFetchJson<OptionalPackServerPayload>('/api/offline-packs/status');
+  };
+
   const [telemetry, packStatus] = await Promise.all([
     existingTelemetry !== undefined
       ? Promise.resolve(existingTelemetry)
       : safeFetchJson<TelemetryLikePayload>('/api/telemetry'),
-    safeFetchJson<OptionalPackServerPayload>('/api/offline-packs/status'),
+    probePackStatus(),
   ]);
 
   return buildOfflinePacksStatusSummary({
@@ -327,8 +361,16 @@ export function renderOfflinePackTiersHtml(status?: OfflinePacksStatusSummary | 
     let badgeState: 'ready' | 'local' | 'optional' = 'optional';
 
     if (tier.id === 'tier1') {
-      badgeText = status?.previewPackReady === false ? 'Analytic Ready' : 'Ready Offline';
-      badgeState = 'ready';
+      if (status?.previewPackReady === true) {
+        badgeText = 'Ready Offline';
+        badgeState = 'ready';
+      } else if (status?.previewPackReady === false) {
+        badgeText = 'Analytic Only';
+        badgeState = 'local';
+      } else {
+        badgeText = 'Analytic Ready';
+        badgeState = 'local';
+      }
     } else if (tier.id === 'tier2') {
       if (status && status.localPackCount !== null) {
         badgeText = `${status.localPackCount} pack${status.localPackCount === 1 ? '' : 's'} cached`;
