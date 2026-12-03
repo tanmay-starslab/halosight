@@ -1377,5 +1377,13 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
       );
     }
+
+    const camelsSrc = readFileSync(resolve(process.cwd(), 'src/components/CamelsSuiteModal.ts'), 'utf8');
+    const lssImportIdx = camelsSrc.indexOf("import '../styles/lss-bao-modal.css';");
+    const camelsImportIdx = camelsSrc.indexOf("import '../styles/camels-suite-modal.css';");
+    assert.ok(
+      lssImportIdx !== -1 && camelsImportIdx !== -1 && lssImportIdx < camelsImportIdx,
+      'Expected CamelsSuiteModal.ts to import ../styles/lss-bao-modal.css before ../styles/camels-suite-modal.css so CAMELS overrides win the cascade',
+    );
   });
 });
