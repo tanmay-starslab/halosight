@@ -329,26 +329,26 @@
     .obs-window-summary {
       font-size: 11px;
       font-weight: 500;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--bg-surface-2);
-      border: 1px solid var(--border-hairline);
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
       color: var(--text-secondary);
       white-space: nowrap;
     }
     .obs-inband-count {
       font-size: 11px;
       font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: rgba(74, 222, 128, 0.12);
-      border: 1px solid rgba(74, 222, 128, 0.40);
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
       color: var(--emerald);
       white-space: nowrap;
     }
     [data-theme='light'] .obs-inband-count {
-      background: rgba(21, 128, 61, 0.10);
-      border-color: rgba(21, 128, 61, 0.36);
+      background: var(--bg-surface);
+      border-color: var(--border-subtle);
       color: #15803d;
     }
     .obs-inband-count.is-empty {
@@ -651,22 +651,22 @@
     }
     .obs-band-badge {
       font-size: 9px;
-      font-weight: 700;
+      font-weight: 600;
       letter-spacing: 0.03em;
       padding: 1px 6px;
-      border-radius: 999px;
+      border-radius: 5px;
       white-space: nowrap;
       flex-shrink: 0;
-      border: 1px solid transparent;
+      border: 1px solid var(--border-subtle);
     }
     .obs-band-badge.is-in {
-      background: rgba(74, 222, 128, 0.14);
-      border-color: rgba(74, 222, 128, 0.45);
+      background: var(--bg-surface);
+      border-color: var(--border-subtle);
       color: var(--emerald);
     }
     [data-theme='light'] .obs-band-badge.is-in {
-      background: rgba(21, 128, 61, 0.11);
-      border-color: rgba(21, 128, 61, 0.38);
+      background: var(--bg-surface);
+      border-color: var(--border-subtle);
       color: #15803d;
     }
     .obs-band-badge.is-out {
@@ -811,12 +811,12 @@
       gap: 5px;
       font-size: 11px;
       font-weight: 600;
-      background: rgba(20, 18, 13, 0.94);
+      background: var(--bg-surface);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
-      border: 1px solid rgba(220, 168, 67, 0.56);
+      border: 1px solid var(--border-subtle);
       box-shadow: var(--shadow-float);
-      color: #f5dfa8;
+      color: var(--accent-text);
       white-space: nowrap;
       overflow: hidden;
       z-index: 8;
@@ -825,10 +825,10 @@
       display: none !important;
     }
     [data-theme='light'] .spectra-caliper-badge {
-      background: rgba(255, 253, 247, 0.96);
-      border-color: rgba(154, 101, 8, 0.52);
-      color: #5c3b00;
-      box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+      background: var(--bg-surface);
+      border-color: var(--border-subtle);
+      color: var(--accent-text);
+      box-shadow: var(--shadow-float);
     }
     .spectra-toolbar .spectra-subset-strip {
       display: flex;
@@ -853,9 +853,9 @@
       gap: 6px;
       font-size: 11px;
       font-weight: 600;
-      background: rgba(14, 17, 25, 0.92);
-      border: 1px solid rgba(56, 189, 248, 0.52);
-      color: #e0f2fe;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-primary);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -864,9 +864,9 @@
       display: none !important;
     }
     [data-theme='light'] .spectra-subset-badge {
-      background: rgba(248, 252, 255, 0.96);
-      border-color: rgba(2, 132, 199, 0.50);
-      color: #0c4a6e;
+      background: var(--bg-surface);
+      border-color: var(--border-subtle);
+      color: var(--text-primary);
     }
     .spectra-subset-swatch {
       width: 7px;

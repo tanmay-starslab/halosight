@@ -244,14 +244,15 @@
           node = node.nextElementSibling;
         }
         const subTitle = h3.textContent.trim();
+        const subKeywords = `${keywords} ${h3.getAttribute('data-keywords') || ''}`.trim();
         const subText = chunks.join(' ').replace(/\s+/g, ' ').trim();
         entries.push({
           id: h3.id,
           title: subTitle,
           section: secTitle,
-          keywords: keywords.toLowerCase(),
+          keywords: subKeywords.toLowerCase(),
           text: subText,
-          textLower: `${subTitle} ${secTitle} ${keywords} ${subText}`.toLowerCase(),
+          textLower: `${subTitle} ${secTitle} ${subKeywords} ${subText}`.toLowerCase(),
         });
       });
     });
@@ -298,21 +299,14 @@
     return highlightTerms(`${prefix}${raw}${suffix}`, terms);
   }
 
-  function runSearch(rawQuery) {
-    if (!resultsEl) return;
-    const query = rawQuery.trim().toLowerCase();
-    if (!query) {
-      resultsEl.hidden = true;
-      resultsEl.innerHTML = '';
-      currentMatches = [];
-      selectedIdx = -1;
-      return;
-    }
+  function searchEntries(rawQuery, entries) {
+    const query = (rawQuery || '').trim().toLowerCase();
+    if (!query) return [];
 
     const terms = query.split(/\s+/).filter(Boolean);
     const scored = [];
 
-    for (const entry of searchIndex) {
+    for (const entry of entries) {
       const allMatch = terms.every((t) => entry.textLower.includes(t));
       if (!allMatch) continue;
       let score = 0;
@@ -327,6 +321,22 @@
     }
 
     scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }
+
+  function runSearch(rawQuery) {
+    if (!resultsEl) return;
+    const query = rawQuery.trim().toLowerCase();
+    if (!query) {
+      resultsEl.hidden = true;
+      resultsEl.innerHTML = '';
+      currentMatches = [];
+      selectedIdx = -1;
+      return;
+    }
+
+    const terms = query.split(/\s+/).filter(Boolean);
+    const scored = searchEntries(query, searchIndex);
     currentMatches = scored.slice(0, 12).map((s) => s.entry);
     selectedIdx = currentMatches.length > 0 ? 0 : -1;
 
@@ -447,4 +457,21 @@
       }
     }
   });
+
+  // Support deep-link search queries via /docs?q=CGSPACK1 or /docs?q=macos
+  try {
+    const initialQuery = new URLSearchParams(window.location.search).get('q');
+    if (initialQuery && searchInput) {
+      searchInput.value = initialQuery;
+      runSearch(initialQuery);
+    }
+  } catch (_) {
+    // ignore URL parsing errors
+  }
+
+  window.HaloSightDocsSearch = {
+    buildSearchIndex,
+    searchEntries,
+    getIndex: () => searchIndex,
+  };
 })();
