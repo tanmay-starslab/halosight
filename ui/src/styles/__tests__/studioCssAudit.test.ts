@@ -23,6 +23,11 @@ const grbAfterglowModalCss = readFileSync(resolve(process.cwd(), 'src/styles/grb
 const blazarNeutrinoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/blazar-neutrino-modal.css'), 'utf8');
 const pdrAstrochemModalCss = readFileSync(resolve(process.cwd(), 'src/styles/pdr-astrochem-modal.css'), 'utf8');
 const habitabilityEbmModalCss = readFileSync(resolve(process.cwd(), 'src/styles/habitability-ebm-modal.css'), 'utf8');
+const chemEvoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/chem-evo-modal.css'), 'utf8');
+const gwSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/gw-smbh-modal.css'), 'utf8');
+const cmbSpectraModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cmb-spectra-modal.css'), 'utf8');
+const galacticDynamicsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/galactic-dynamics-modal.css'), 'utf8');
+const stellarWindModalCss = readFileSync(resolve(process.cwd(), 'src/styles/stellar-wind-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -55,6 +60,11 @@ const allModalCss = [
   blazarNeutrinoModalCss,
   pdrAstrochemModalCss,
   habitabilityEbmModalCss,
+  chemEvoModalCss,
+  gwSmbhModalCss,
+  cmbSpectraModalCss,
+  galacticDynamicsModalCss,
+  stellarWindModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1010,6 +1020,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/BlazarNeutrinoModal.ts', '../styles/blazar-neutrino-modal.css', blazarNeutrinoModalCss, '.blz-backdrop'],
       ['src/components/PdrAstrochemModal.ts', '../styles/pdr-astrochem-modal.css', pdrAstrochemModalCss, '.pdr-backdrop'],
       ['src/components/HabitabilityEbmModal.ts', '../styles/habitability-ebm-modal.css', habitabilityEbmModalCss, '.hab-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-99A lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/ChemEvoModal.ts', '../styles/chem-evo-modal.css', chemEvoModalCss, '.ce-backdrop'],
+      ['src/components/GwSmbhModal.ts', '../styles/gw-smbh-modal.css', gwSmbhModalCss, '.gw-backdrop'],
+      ['src/components/CmbSpectraModal.ts', '../styles/cmb-spectra-modal.css', cmbSpectraModalCss, '.cmb-backdrop'],
+      ['src/components/GalacticDynamicsModal.ts', '../styles/galactic-dynamics-modal.css', galacticDynamicsModalCss, '.gal-dyn-card'],
+      ['src/components/StellarWindModal.ts', '../styles/stellar-wind-modal.css', stellarWindModalCss, '.swind-card'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
