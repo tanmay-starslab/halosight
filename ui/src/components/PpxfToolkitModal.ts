@@ -12,6 +12,9 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
 export type PpxfPresetId =
   | 'early_type_elliptical'
@@ -165,7 +168,22 @@ export const PPXF_PRESETS: readonly PresetDefaults[] = [
 }
 
 export class PpxfToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: PpxfToolkitModalOptions;
   private openState = false;
   private fullWindowMode = false;
@@ -201,6 +219,7 @@ export class PpxfToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openState && e.key === 'Escape' && !this.fullWindowMode) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -264,6 +283,7 @@ export class PpxfToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
     const dialog = this.el.querySelector<HTMLElement>('.ppxf-dialog') ?? this.el;
@@ -281,6 +301,7 @@ export class PpxfToolkitModal {
     } else {
       requestAnimationFrame(() => this.drawActiveCanvas());
     }
+      this._bindRovingTablists();
   }
 
   private cancelInFlightFit(): void {
@@ -297,6 +318,8 @@ export class PpxfToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.cancelInFlightFit();
     document.removeEventListener('keydown', this.handleKeyDown);
     if (!this.openState) return;
@@ -313,6 +336,8 @@ export class PpxfToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.cancelInFlightFit();
     document.removeEventListener('keydown', this.handleKeyDown);
     this.unsubscribeTheme?.();

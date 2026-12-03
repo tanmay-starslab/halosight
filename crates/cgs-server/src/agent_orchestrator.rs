@@ -210,6 +210,9 @@ pub struct ExecutionLogEntry {
     pub message: String,
 }
 
+/// Maximum number of retained `ExecutionLogEntry` items per `WorkflowDag` (AUDIT53B-07).
+pub const MAX_EXECUTION_LOG_ENTRIES: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowDag {
     pub id: String,
@@ -226,6 +229,18 @@ pub struct WorkflowDag {
     pub execution_log: Vec<ExecutionLogEntry>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl WorkflowDag {
+    /// Append an execution log entry while bounding `execution_log` to
+    /// `MAX_EXECUTION_LOG_ENTRIES` by draining the oldest entries when at capacity.
+    pub fn push_log(&mut self, entry: ExecutionLogEntry) {
+        if self.execution_log.len() >= MAX_EXECUTION_LOG_ENTRIES {
+            let drain_count = self.execution_log.len() - MAX_EXECUTION_LOG_ENTRIES + 1;
+            self.execution_log.drain(0..drain_count);
+        }
+        self.execution_log.push(entry);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1215,7 +1230,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                                     "Review validated Slurm sbatch script before dispatch."
                                         .to_string()
                                 });
-                            dag.execution_log.push(ExecutionLogEntry {
+                            dag.push_log(ExecutionLogEntry {
                                 timestamp_ms: ts,
                                 node_id: Some(node_id.clone()),
                                 event: "pending_approval".to_string(),
@@ -1229,7 +1244,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                             node.status = NodeStatus::Failed;
                             node.worker_state = WorkerState::Failed;
                             node.error = Some(err_msg.clone());
-                            dag.execution_log.push(ExecutionLogEntry {
+                            dag.push_log(ExecutionLogEntry {
                                 timestamp_ms: ts,
                                 node_id: Some(node_id.clone()),
                                 event: "slurm_spec_invalid".to_string(),
@@ -1252,7 +1267,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                     .as_ref()
                     .map(|g| g.prompt.clone())
                     .unwrap_or_else(|| "Human approval required.".to_string());
-                dag.execution_log.push(ExecutionLogEntry {
+                dag.push_log(ExecutionLogEntry {
                     timestamp_ms: ts,
                     node_id: Some(node_id.clone()),
                     event: "pending_approval".to_string(),
@@ -1273,18 +1288,19 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
             node.input_artifacts = upstream_artifacts.clone();
             let artifact = synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
             let summary = artifact.summary.clone();
+            let node_label = node.label.clone();
             node.output_artifact = Some(artifact);
             node.status = NodeStatus::Completed;
             node.worker_state = WorkerState::Completed;
             node.completed_at_ms = Some(ts);
 
-            dag.execution_log.push(ExecutionLogEntry {
+            dag.push_log(ExecutionLogEntry {
                 timestamp_ms: ts,
                 node_id: Some(node_id.clone()),
                 event: "node_completed".to_string(),
                 message: format!(
                     "Completed '{}' (handed off {} upstream artifact(s)): {}",
-                    node.label,
+                    node_label,
                     upstream_artifacts.len(),
                     summary
                 ),
@@ -1625,7 +1641,7 @@ impl AgentOrchestratorState {
             node.worker_state = WorkerState::Completed;
             node.completed_at_ms = Some(ts);
             let node_label = node.label.clone();
-            dag.execution_log.push(ExecutionLogEntry {
+            dag.push_log(ExecutionLogEntry {
                 timestamp_ms: ts,
                 node_id: Some(node_id.to_string()),
                 event: "gate_approved".to_string(),
@@ -1677,7 +1693,7 @@ impl AgentOrchestratorState {
             dag.worker_state = WorkerState::Failed;
             dag.ready_nodes.clear();
             dag.updated_at_ms = ts;
-            dag.execution_log.push(ExecutionLogEntry {
+            dag.push_log(ExecutionLogEntry {
                 timestamp_ms: ts,
                 node_id: Some(node_id.to_string()),
                 event: "gate_rejected".to_string(),
@@ -1867,7 +1883,7 @@ impl AgentOrchestratorState {
                 dag.worker_state = WorkerState::Running;
                 dag.ready_nodes = compute_ready_nodes(dag);
                 dag.updated_at_ms = ts;
-                dag.execution_log.push(ExecutionLogEntry {
+                dag.push_log(ExecutionLogEntry {
                     timestamp_ms: ts,
                     node_id: Some(node_id.to_string()),
                     event: "slurm_submitted".to_string(),
@@ -1926,7 +1942,7 @@ impl AgentOrchestratorState {
                 dag.worker_state = WorkerState::Idle;
                 dag.ready_nodes = compute_ready_nodes(dag);
                 dag.updated_at_ms = ts;
-                dag.execution_log.push(ExecutionLogEntry {
+                dag.push_log(ExecutionLogEntry {
                     timestamp_ms: ts,
                     node_id: Some(node_id.to_string()),
                     event: "slurm_unavailable".to_string(),
@@ -1945,7 +1961,7 @@ impl AgentOrchestratorState {
                 dag.worker_state = WorkerState::Failed;
                 dag.ready_nodes.clear();
                 dag.updated_at_ms = ts;
-                dag.execution_log.push(ExecutionLogEntry {
+                dag.push_log(ExecutionLogEntry {
                     timestamp_ms: ts,
                     node_id: Some(node_id.to_string()),
                     event: "slurm_failed".to_string(),
@@ -2044,7 +2060,7 @@ impl AgentOrchestratorState {
                                 dag.nodes[node_idx].status = NodeStatus::Completed;
                                 dag.nodes[node_idx].worker_state = WorkerState::Completed;
                                 dag.nodes[node_idx].completed_at_ms = Some(ts);
-                                dag.execution_log.push(ExecutionLogEntry {
+                                dag.push_log(ExecutionLogEntry {
                                     timestamp_ms: ts,
                                     node_id: Some(node_id.to_string()),
                                     event: "slurm_completed".to_string(),
@@ -2082,7 +2098,7 @@ impl AgentOrchestratorState {
                                 dag.worker_state = WorkerState::Failed;
                                 dag.ready_nodes.clear();
                                 dag.updated_at_ms = ts;
-                                dag.execution_log.push(ExecutionLogEntry {
+                                dag.push_log(ExecutionLogEntry {
                                     timestamp_ms: ts,
                                     node_id: Some(node_id.to_string()),
                                     event: "slurm_failed".to_string(),
@@ -2167,7 +2183,7 @@ impl AgentOrchestratorState {
         dag.worker_state = WorkerState::Cancelled;
         dag.ready_nodes.clear();
         dag.updated_at_ms = ts;
-        dag.execution_log.push(ExecutionLogEntry {
+        dag.push_log(ExecutionLogEntry {
             timestamp_ms: ts,
             node_id: None,
             event: "dag_cancelled".to_string(),
@@ -3261,5 +3277,39 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_audit53b07_workflow_dag_execution_log_is_bounded() {
+        let mut dag = WorkflowDag {
+            id: "dag-cap-test".into(),
+            name: "Bounded Log".into(),
+            description: "Verifies execution_log ring cap".into(),
+            template_id: None,
+            status: WorkerState::Idle,
+            worker_state: WorkerState::Idle,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            topological_order: Vec::new(),
+            ready_nodes: Vec::new(),
+            execution_log: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let total = MAX_EXECUTION_LOG_ENTRIES + 75;
+        for i in 0..total {
+            dag.push_log(ExecutionLogEntry {
+                timestamp_ms: i as u64,
+                node_id: None,
+                event: "step".into(),
+                message: format!("entry-{i}"),
+            });
+        }
+        assert_eq!(dag.execution_log.len(), MAX_EXECUTION_LOG_ENTRIES);
+        assert_eq!(dag.execution_log.first().unwrap().message, "entry-75");
+        assert_eq!(
+            dag.execution_log.last().unwrap().message,
+            format!("entry-{}", total - 1)
+        );
     }
 }

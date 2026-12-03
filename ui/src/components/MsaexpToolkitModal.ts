@@ -8,6 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type MsaexpGrating =
   | 'prism_clear'
   | 'g140m_f100lp'
@@ -568,6 +569,7 @@ function isLightTheme(): boolean {
 export class MsaexpToolkitModal {
   private readonly options: MsaexpToolkitModalOptions;
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private state: MsaexpToolkitRequest = defaultMsaexpRequest();
   private lastResult: MsaexpToolkitResponse | null = null;
   private bridgeStatus: MsaexpBridgeStatus | null = null;
@@ -618,6 +620,7 @@ export class MsaexpToolkitModal {
         : null;
     this.el.classList.remove('hidden');
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.toggle('msaexp-popout', this.isPopout);
     this.isOpen = true;
     window.addEventListener('keydown', this.handleKeyDown);
@@ -629,6 +632,7 @@ export class MsaexpToolkitModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
     window.removeEventListener('keydown', this.handleKeyDown);
@@ -641,6 +645,7 @@ export class MsaexpToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     window.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserverSpec?.disconnect();
     this.resizeObserverPz?.disconnect();

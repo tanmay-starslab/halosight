@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ObsCensorFlag = 'detection' | 'upper_limit' | 'lower_limit';
 export type AbsorberModelKind = 'single_phase_pie' | 'two_phase_pie_cie' | 'pure_cie';
 export type BayesianTabId = 'corner' | 'predictive' | 'evidence' | 'chains';
@@ -968,6 +969,20 @@ function kdeHeatColor(t: number, isLight: boolean, cvd: boolean): [number, numbe
 }
 
 export class BayesianAbsorberModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
   private opts: BayesianAbsorberModalOptions;
   private openState = false;
@@ -1090,9 +1105,11 @@ export class BayesianAbsorberModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveCanvas());
     }
+      this._bindRovingTablists();
   }
 
   close(options?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1113,7 +1130,7 @@ export class BayesianAbsorberModal {
             <div class="ba-title-group">
               <span class="ba-icon">${iconSvg('scatter', 14)}</span>
               <h2 class="ba-title">Bayesian Photoionization &amp; MCMC Absorber Lab</h2>
-              <span class="ba-status-pill" data-slot="status-pill">Ready (FG20 approx.)</span>
+              <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (FG20 approx.)</span>
             </div>
             <div class="ba-header-actions">
               <button type="button" class="ba-btn" data-action="export-latex" title="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
@@ -2985,6 +3002,7 @@ export class BayesianAbsorberModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this.focusTrap.destroy();
     this.resizeObserver?.disconnect();

@@ -8,6 +8,8 @@ import { formatSciUnicode } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type PianistpyProfileKind = 'nfw' | 'hernquist' | 'dehnen' | 'plummer';
 export type PianistpyAnisotropyModel = 'isotropic' | 'osipkov_merritt' | 'cuddeford';
 export type PianistpyTabId = 'density' | 'df' | 'los' | 'particles';
@@ -556,7 +558,22 @@ export interface PianistpyToolkitModalOptions {
 }
 
 export class PianistpyToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private req: PianistpyToolkitRequest = defaultPianistpyRequest();
   private lastResult: PianistpyToolkitResponse | null = null;
   private activeTab: PianistpyTabId = 'density';
@@ -938,6 +955,7 @@ export class PianistpyToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
     uisfx.play('popover-open');
@@ -957,9 +975,12 @@ export class PianistpyToolkitModal {
     closeBtn?.focus();
     void this.fetchBridgeStatus();
     await this.runSolver();
+      this._bindRovingTablists();
   }
 
   close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
     this.activeController?.abort();
@@ -978,6 +999,8 @@ export class PianistpyToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.activeController?.abort();
     this.activeController = null;
     document.removeEventListener('keydown', this.handleKeyDown);

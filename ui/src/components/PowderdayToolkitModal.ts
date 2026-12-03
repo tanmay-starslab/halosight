@@ -1,6 +1,8 @@
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 
@@ -597,6 +599,8 @@ export class PowderdayToolkitModal {
   private runRequestSeq = 0;
   private resizeObserver: ResizeObserver | null = null;
   private previousFocus: HTMLElement | null = null;
+  private readonly focusTrap: ModalFocusTrap;
+  private unbindTablist: (() => void) | null = null;
 
   constructor(options: PowderdayToolkitModalOptions = {}) {
     ensureStyles();
@@ -687,7 +691,7 @@ export class PowderdayToolkitModal {
               <canvas class="pd-canvas" data-pd-canvas></canvas>
             </div>
             <div class="pd-footer">
-              <div class="pd-status-text" data-pd-status>Ready for 3D dust radiative transfer and Firefly spectral inversion.</div>
+              <div class="pd-status-text" data-pd-status role="status" aria-live="polite">Ready for 3D dust radiative transfer and Firefly spectral inversion.</div>
               <div class="pd-export-row">
                 <button type="button" class="pd-btn" data-pd-export-csv data-tooltip="Download panchromatic SED table as CSV">Export CSV</button>
                 <button type="button" class="pd-btn" data-pd-export-json data-tooltip="Download full Powderday/Firefly JSON result">Export JSON</button>
@@ -705,6 +709,7 @@ export class PowderdayToolkitModal {
     this.statusText = this.backdrop.querySelector('[data-pd-status]') as HTMLDivElement;
     this.bridgeBadge = this.backdrop.querySelector('[data-pd-bridge]') as HTMLSpanElement;
 
+    this.focusTrap = new ModalFocusTrap(this.backdrop, { onEscape: () => this.close() });
     document.body.appendChild(this.backdrop);
     this.bindEvents();
   }
@@ -832,9 +837,8 @@ export class PowderdayToolkitModal {
       this.statusText.textContent = 'Copied Powderday + Firefly + FSPS BibTeX citations to clipboard.';
     });
 
-    window.addEventListener('keydown', (e) => {
-      if (this.isOpen && e.key === 'Escape') this.close();
-    });
+    this.unbindTablist?.();
+    this.unbindTablist = bindRovingTablist(this.backdrop.querySelector<HTMLElement>('[role="tablist"]'));
   }
 
   private syncControlsFromRequest(): void {
@@ -881,10 +885,12 @@ export class PowderdayToolkitModal {
         this.syncControlsFromRequest();
       }
     }
-    this.previousFocus = document.activeElement as HTMLElement | null;
+    this.previousFocus =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     this.isOpen = true;
     this.backdrop.hidden = false;
     this.backdrop.setAttribute('aria-hidden', 'false');
+    this.focusTrap.activate({ focusFirst: false });
     if (!this.resizeObserver) {
       this.resizeObserver = observeElementResize(this.canvas.parentElement ?? this.canvas, () => {
         if (this.isOpen) this.renderCanvas();
@@ -907,8 +913,19 @@ export class PowderdayToolkitModal {
     this.isOpen = false;
     this.backdrop.hidden = true;
     this.backdrop.setAttribute('aria-hidden', 'true');
-    this.previousFocus?.focus();
+    this.focusTrap.deactivate({ restoreFocus: false });
+    this.previousFocus?.focus?.();
     this.previousFocus = null;
+  }
+
+  public destroy(): void {
+    this.close();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    this.focusTrap.destroy();
+    this.backdrop.remove();
   }
 
   private async fetchBridgeStatus(): Promise<void> {

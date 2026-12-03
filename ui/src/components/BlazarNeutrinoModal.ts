@@ -11,6 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type BlazarTabId = 'sed' | 'neutrino' | 'sequence' | 'catalog';
 export type BlazarPresetId =
   | 'txs0506_056'
@@ -264,6 +265,20 @@ function fmtEnergyTev(tev: number): string {
 }
 
 export class BlazarNeutrinoModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -345,9 +360,11 @@ export class BlazarNeutrinoModal {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -360,6 +377,7 @@ export class BlazarNeutrinoModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -392,7 +410,7 @@ export class BlazarNeutrinoModal {
           <div class="blz-header-left">
             <span class="blz-header-icon">${iconSvg('shockwave', 14)}</span>
             <h2 class="blz-title">Multi-Messenger Blazar &amp; IceCube Neutrino Lab</h2>
-            <span class="blz-status mono" data-slot="status">Ready</span>
+            <span class="blz-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="blz-header-controls">
             <div class="blz-select-wrap">

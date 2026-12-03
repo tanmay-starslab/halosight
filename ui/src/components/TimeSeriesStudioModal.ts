@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
   consumeEscapeEvent,
   isEditableKeyTarget,
@@ -867,6 +868,8 @@ export class TimeSeriesStudioModal {
     this.exportAbort = null;
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   isOpen(): boolean {
     return this.openState;
   }
@@ -878,6 +881,7 @@ export class TimeSeriesStudioModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     const dialog = this.el.querySelector<HTMLElement>('.ts-card');
     if (dialog) {
       if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -896,6 +900,7 @@ export class TimeSeriesStudioModal {
 
   close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.stopPlayback();
     this.abortPendingRequests();
     this.openState = false;
@@ -912,6 +917,7 @@ export class TimeSeriesStudioModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.stopPlayback();
     this.abortPendingRequests();
     this.unsubStore?.();
@@ -931,11 +937,11 @@ export class TimeSeriesStudioModal {
           <div class="ts-title-group">
             <span class="ts-icon-badge">${iconSvg('timeseries', 15)}</span>
             <h2 class="ts-title">Evolution Time-Series &amp; Movie Studio</h2>
-            <span class="ts-pill" data-slot="status-pill">Loading sequence...</span>
+            <span class="ts-pill" data-slot="status-pill" role="status" aria-live="polite">Loading sequence...</span>
             <span class="ts-pill ts-pill-locked" data-slot="locked-badge">Locked Range</span>
           </div>
           <div class="ts-header-right">
-            <span class="ts-export-status" data-slot="export-status"></span>
+            <span class="ts-export-status" data-slot="export-status" role="status" aria-live="polite"></span>
             <button type="button" class="ts-btn" data-action="export-webm" title="Record WebM movie using MediaRecorder">
               ${iconSvg('download', 12)}<span>Export WebM</span>
             </button>

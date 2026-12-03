@@ -11,6 +11,9 @@ import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export interface GalfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -510,7 +513,22 @@ function fmtFinite(v: number, digits: number): string {
 }
 
 export class GalfitToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: GalfitToolkitModalOptions;
   private isOpenFlag = false;
   private fullWindowMode = false;
@@ -530,6 +548,7 @@ export class GalfitToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
     if (!ev.defaultPrevented && ev.key === 'Escape' && this.isOpenFlag && !this.fullWindowMode) {
+      consumeEscapeEvent(ev);
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
@@ -579,6 +598,7 @@ export class GalfitToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.classList.toggle('gf-fullwindow', this.fullWindowMode);
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     this.el.style.display = 'flex';
     this.isOpenFlag = true;
@@ -597,9 +617,12 @@ export class GalfitToolkitModal {
     } else {
       this.renderAll();
     }
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.fitRequestGen += 1;
@@ -621,6 +644,8 @@ export class GalfitToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     window.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();

@@ -7,6 +7,8 @@ import { iconSvg } from './IconSprite';
 
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
   | 'he0435_cross'
@@ -366,6 +368,7 @@ function divergingColor(signedNorm: number): [number, number, number] {
 
 export class LenstronomyToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: LenstronomyTabId = 'image';
   private params: LenstronomyParams = { ...LENSTRONOMY_PRESETS.rxj1131_quad };
@@ -792,6 +795,7 @@ export class LenstronomyToolkitModal {
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openFlag) return;
     if (!e.defaultPrevented && e.key === 'Escape') {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -869,6 +873,7 @@ export class LenstronomyToolkitModal {
     }
     this.openFlag = true;
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     window.addEventListener('keydown', this.onKeyDownBound);
@@ -889,6 +894,7 @@ export class LenstronomyToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.hidden = true;
@@ -906,6 +912,7 @@ export class LenstronomyToolkitModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close();
     this.el.remove();
   }

@@ -1,4 +1,5 @@
 import { API_BASE } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import {
@@ -1625,6 +1626,8 @@ export class ExportModal {
     return this.openState;
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   open(initialMode?: ExportModalMode): void {
     const wasOpen = this.openState;
     if (!wasOpen) {
@@ -1664,6 +1667,7 @@ export class ExportModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
 
     if (!wasOpen) {
       uisfx.play('popover-open');
@@ -1685,6 +1689,7 @@ export class ExportModal {
 
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -1725,6 +1730,7 @@ export class ExportModal {
   }
 
   dispose(): void {
+    this.focusTrap?.destroy();
     document.removeEventListener('keydown', this.onKeyDownBound, true);
     if (this.ensembleCopyTimer !== null) {
       window.clearTimeout(this.ensembleCopyTimer);

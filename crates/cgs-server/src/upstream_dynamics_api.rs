@@ -353,6 +353,7 @@ async fn run_worker_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -360,6 +361,7 @@ async fn run_worker_command(
             format!("Failed to launch upstream dynamics worker: {e}"),
         )
     })?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     if let Some(body) = stdin_json {
         if let Some(mut stdin) = child.stdin.take() {
@@ -391,14 +393,22 @@ async fn run_worker_command(
     };
 
     let (out_res, err_res, status_res) =
-        tokio::time::timeout(Duration::from_secs(timeout_secs), work)
-            .await
-            .map_err(|_| {
-                (
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), work).await {
+            Ok(tuple) => {
+                pg_guard.disarm();
+                tuple
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                pg_guard.disarm();
+                return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     format!("Upstream dynamics worker timed out after {timeout_secs}s"),
-                )
-            })?;
+                ));
+            }
+        };
 
     let status = status_res.map_err(|e| {
         (

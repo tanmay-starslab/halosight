@@ -663,7 +663,7 @@ export class MultiSimCompareModal {
           <div class="ms-header-left">
             <span class="ms-header-icon">${iconSvg('compare', 15)}</span>
             <h2 id="cgs-multisim-title" class="ms-title">Multi-Sim Comparison Studio</h2>
-            <span class="ms-status mono" data-slot="ms-status">Ready</span>
+            <span class="ms-status mono" data-slot="ms-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="ms-header-controls">

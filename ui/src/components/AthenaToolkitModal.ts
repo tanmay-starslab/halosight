@@ -6,6 +6,9 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type AthenaPresetId =
   | 'sod_shock_tube'
   | 'brio_wu_mhd'
@@ -238,7 +241,22 @@ function infernoColor(t: number): [number, number, number] {
 }
 
 export class AthenaToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: AthenaToolkitModalOptions;
   private domInitialized = false;
   private openState = false;
@@ -313,6 +331,7 @@ export class AthenaToolkitModal {
     this.ensureDom();
     this.syncControlsFromConfig();
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
@@ -329,9 +348,12 @@ export class AthenaToolkitModal {
       void this.probeBridgeStatus();
     }
     void this.runSimulation();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -351,6 +373,8 @@ export class AthenaToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     if (this.unsubTheme) {
       this.unsubTheme();
@@ -800,6 +824,7 @@ export class AthenaToolkitModal {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && this.openState && !this.popoutMode && e.key === 'Escape') {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();

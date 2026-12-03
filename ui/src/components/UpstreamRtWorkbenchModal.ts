@@ -1,11 +1,14 @@
 import { API_BASE } from '../api/client';
 import { downloadTextFile } from '../lib/exportUtils';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { iconSvg } from './IconSprite';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type UpstreamRtEngineId = 'cloudy' | 'pyneb' | 'rascas' | 'powderday' | 'thor' | 'smart';
 type CloudyVersion = 'c23' | 'c17';
 type RadiationField = 'hm12' | 'fg20' | 'agn' | 'blackbody' | 'starburst';
@@ -604,6 +607,20 @@ export interface UpstreamRtWorkbenchModalOptions {
 }
 
 export class UpstreamRtWorkbenchModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
   private readonly options: UpstreamRtWorkbenchModalOptions;
   private modalOpen = false;
@@ -642,6 +659,8 @@ export class UpstreamRtWorkbenchModal {
     this.el.appendChild(dialog);
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   public isOpen(): boolean {
     return this.modalOpen;
   }
@@ -654,10 +673,12 @@ export class UpstreamRtWorkbenchModal {
     if (!this.el.isConnected) {
       document.body.appendChild(this.el);
     }
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
 
     if (!this.keydownHandler) {
       this.keydownHandler = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
+          consumeEscapeEvent(e);
           this.close();
           return;
         }
@@ -685,9 +706,12 @@ export class UpstreamRtWorkbenchModal {
     this.render();
     void this.fetchStatus(false);
     void this.generateDeck();
+      this._bindRovingTablists();
   }
 
   public close(_opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.modalOpen = false;
     this.busy = false;
     this.el.setAttribute('aria-hidden', 'true');
@@ -949,7 +973,7 @@ export class UpstreamRtWorkbenchModal {
             <button type="button" class="urt-btn" id="urt-gen-deck" data-tooltip="Generate a validated native input deck from current parameters">Generate Deck</button>
             <button type="button" class="urt-btn urt-btn-primary" id="urt-run-btn"${this.busy ? ' disabled' : ''} data-tooltip="Execute upstream engine or analytical preview">${this.busy ? 'Running...' : 'Run Pipeline'}</button>
           </div>
-          <div class="urt-status-note">${escapeHtml(this.statusData?.message ?? 'Probing local upstream environment...')}</div>
+          <div class="urt-status-note" role="status" aria-live="polite">${escapeHtml(this.statusData?.message ?? 'Probing local upstream environment...')}</div>
         </aside>
 
         <section class="urt-main">
@@ -990,7 +1014,7 @@ export class UpstreamRtWorkbenchModal {
 
   private renderTabContent(): string {
     if (!this.lastRun) {
-      return '<div class="urt-status-note">Click <strong>Run Pipeline</strong> to compute cooling curves, ionization fractions, nebular line ratios, and emergent spectra.</div>';
+      return '<div class="urt-status-note" role="status" aria-live="polite">Click <strong>Run Pipeline</strong> to compute cooling curves, ionization fractions, nebular line ratios, and emergent spectra.</div>';
     }
     if (this.activeTab === 'script') {
       return `<pre class="urt-script-pre">${escapeHtml(this.lastRun.reproducible_script)}</pre>`;

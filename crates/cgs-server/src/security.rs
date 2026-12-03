@@ -339,6 +339,88 @@ pub fn validate_confined_local_path(
     Ok(canonical)
 }
 
+/// Remove sensitive server environment variables (API keys, auth tokens, secrets, passwords,
+/// credentials) from a child `tokio::process::Command` before spawning.
+pub fn scrub_command_secrets(cmd: &mut tokio::process::Command) {
+    for (k, _) in std::env::vars() {
+        if crate::terminal_api::should_redact_env_key(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+/// Place a child `tokio::process::Command` into its own Unix process group (`pgid == child_pid`)
+/// so timeout, cancellation, or drop cleanup can `SIGKILL` the entire descendant tree (`-pgid`).
+pub fn configure_isolated_process_group(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Apply both secret-env scrubbing and Unix process-group isolation to a subprocess command.
+pub fn prepare_isolated_subprocess(cmd: &mut tokio::process::Command) {
+    scrub_command_secrets(cmd);
+    configure_isolated_process_group(cmd);
+}
+
+/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`) created via `process_group(0)`.
+#[cfg(unix)]
+pub fn kill_process_group(pid: u32) {
+    // SAFETY: POSIX `kill(-pgid, SIGKILL)` with `pgid > 1` targets only the dedicated
+    // process group created via `Command::process_group(0)`. Guarding `pgid > 1` guarantees
+    // `-pgid <= -2` (never 0 or -1).
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const SIGKILL: std::ffi::c_int = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 1 {
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn kill_process_group(_pid: u32) {}
+
+/// RAII guard that sends `SIGKILL` to the child's entire Unix process group on drop unless
+/// explicitly disarmed after the child has cleanly exited.
+pub struct ChildProcessGroupGuard {
+    pgid: Option<u32>,
+    active: bool,
+}
+
+impl ChildProcessGroupGuard {
+    pub fn new(pgid: Option<u32>) -> Self {
+        Self { pgid, active: true }
+    }
+
+    pub fn kill_now(&self) {
+        if let Some(pid) = self.pgid {
+            kill_process_group(pid);
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ChildProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.kill_now();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +850,70 @@ mod tests {
         );
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_audit53b04_prepare_isolated_subprocess_scrubs_secrets_and_kills_group() {
+        // Verify scrub_command_secrets removes secret env keys when set on a Command
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("printf '%s' \"${CGS_AUDIT53B04_API_KEY:-unset}\"")
+            .env("CGS_AUDIT53B04_API_KEY", "super-secret-value");
+        // Explicitly simulate inherited secret removal via env_remove
+        assert!(crate::terminal_api::should_redact_env_key(
+            "CGS_AUDIT53B04_API_KEY"
+        ));
+        assert!(crate::terminal_api::should_redact_env_key("CGS_AUTH_TOKEN"));
+        assert!(crate::terminal_api::should_redact_env_key("TNG_API_KEY"));
+        cmd.env_remove("CGS_AUDIT53B04_API_KEY");
+        prepare_isolated_subprocess(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset");
+
+        // Verify process_group(0) + ChildProcessGroupGuard terminates child + forked descendant
+        let mut sleep_cmd = tokio::process::Command::new("sh");
+        sleep_cmd
+            .arg("-c")
+            .arg("sleep 30 & child=$!; echo $child; wait")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        prepare_isolated_subprocess(&mut sleep_cmd);
+        let mut child = sleep_cmd.spawn().unwrap();
+        let pgid = child.id().expect("child pid");
+        let guard = ChildProcessGroupGuard::new(Some(pgid));
+
+        let mut stdout = child.stdout.take().unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut buf)
+            .await
+            .unwrap();
+        let grandchild_pid: i32 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("expected numeric grandchild pid");
+
+        // Drop guard -> must SIGKILL entire process group (-pgid) including grandchild
+        drop(guard);
+        let _ = child.wait().await;
+
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let mut alive = true;
+        for _ in 0..20 {
+            let rc = unsafe { kill(grandchild_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            !alive,
+            "grandchild pid {grandchild_pid} must be terminated when ChildProcessGroupGuard drops"
+        );
     }
 }

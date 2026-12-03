@@ -174,6 +174,7 @@ async fn invoke_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -181,6 +182,7 @@ async fn invoke_worker(
             format!("Failed to launch upstream spectroscopy worker: {e}"),
         )
     })?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     if let Some(bytes) = stdin_payload {
         if let Some(mut stdin) = child.stdin.take() {
@@ -196,20 +198,27 @@ async fn invoke_worker(
         drop(child.stdin.take());
     }
 
-    let output = tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                "Upstream spectroscopy worker timed out".to_string(),
-            )
-        })?
-        .map_err(|e| {
-            (
+    let output = match tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) => {
+            pg_guard.disarm();
+            out
+        }
+        Ok(Err(e)) => {
+            pg_guard.kill_now();
+            return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Upstream spectroscopy worker failed: {e}"),
-            )
-        })?;
+            ));
+        }
+        Err(_) => {
+            pg_guard.kill_now();
+            pg_guard.disarm();
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "Upstream spectroscopy worker timed out".to_string(),
+            ));
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

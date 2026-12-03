@@ -7,6 +7,9 @@ import { formatSciUnicode } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
 export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence';
 
@@ -582,7 +585,22 @@ export interface AgamaToolkitModalOptions {
 }
 
 export class AgamaToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: AgamaToolkitModalOptions;
   private isOpenFlag = false;
   private isPopout = false;
@@ -614,6 +632,7 @@ export class AgamaToolkitModal {
 
     this.onKeyDown = (e: KeyboardEvent) => {
       if (this.isOpenFlag && !this.isPopout && e.key === 'Escape') {
+        consumeEscapeEvent(e);
         e.preventDefault();
         this.close();
       }
@@ -641,6 +660,7 @@ export class AgamaToolkitModal {
     }
     this.isOpenFlag = true;
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.onKeyDown);
     uisfx.play('popover-open');
@@ -656,9 +676,12 @@ export class AgamaToolkitModal {
 
     void this.fetchBridgeStatus();
     await this.runModel();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.el.hidden = true;
@@ -675,6 +698,8 @@ export class AgamaToolkitModal {
   }
 
   dispose(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -778,7 +803,7 @@ export class AgamaToolkitModal {
               </div>
             </div>
             <button type="button" class="hs-agama-btn hs-agama-btn-primary" data-action="run">Solve Self-Consistent Model</button>
-            <div class="hs-agama-error" data-slot="error" hidden></div>
+            <div class="hs-agama-error" data-slot="error" hidden role="alert" aria-live="assertive"></div>
           </aside>
           <section class="hs-agama-main">
             <div class="hs-agama-tabs">

@@ -20,7 +20,7 @@ import {
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
 } from '../lib/backendProvenance';
-import { hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
@@ -1551,8 +1551,9 @@ export class FloatingWindowManager {
     const top = this.findTopVisibleWindow();
     if (!top || !top.dismissOnEscape) return false;
 
-    ev?.preventDefault?.();
-    ev?.stopPropagation?.();
+    if (ev) {
+      consumeEscapeEvent(ev);
+    }
     return this.closeWindow(top.id);
   }
 

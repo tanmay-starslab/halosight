@@ -550,7 +550,7 @@ export class DiskIsmModal {
           </div>
         </div>
 
-        <div class="diskism-status" data-slot="status">Ready</div>
+        <div class="diskism-status" data-slot="status" role="status" aria-live="polite">Ready</div>
 
         <div class="diskism-grid">
           <section class="diskism-panel" data-panel="circularity">

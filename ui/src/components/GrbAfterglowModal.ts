@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type GrbTabId = 'lightcurves' | 'sed' | 'closure' | 'benchmarks';
 export type GrbPresetId =
   | 'grb170817a_gw'
@@ -264,6 +265,20 @@ function fmtSuperExp(exp: number): string {
 }
 
 export class GrbAfterglowModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -346,9 +361,11 @@ export class GrbAfterglowModal {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -361,6 +378,7 @@ export class GrbAfterglowModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -393,7 +411,7 @@ export class GrbAfterglowModal {
           <div class="grb-header-left">
             <span class="grb-header-icon">${iconSvg('shockwave', 14)}</span>
             <h2 class="grb-title">GRB Relativistic Jets &amp; Afterglow Observatory</h2>
-            <span class="grb-status mono" data-slot="status">Ready</span>
+            <span class="grb-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="grb-header-controls">
             <div class="grb-select-wrap">

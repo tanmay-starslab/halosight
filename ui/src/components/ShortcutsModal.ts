@@ -1,3 +1,4 @@
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -357,7 +358,7 @@ export class ShortcutsModal {
           </div>
         </div>
 
-        <div class="shortcuts-footer">
+        <div class="shortcuts-footer" role="status" aria-live="polite">
           <span class="shortcuts-footer-hint">
             Press <kbd class="shortcuts-kbd">?</kbd> to toggle
           </span>
@@ -384,6 +385,8 @@ export class ShortcutsModal {
     });
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   isOpen(): boolean {
     return this.openState;
   }
@@ -401,6 +404,7 @@ export class ShortcutsModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
 
     uisfx.play('popover-open');
     document.addEventListener('keydown', this.onKeyDownBound, true);
@@ -413,7 +417,7 @@ export class ShortcutsModal {
 
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
-
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -445,6 +449,7 @@ export class ShortcutsModal {
   }
 
   dispose(): void {
+    this.focusTrap?.destroy();
     document.removeEventListener('keydown', this.onKeyDownBound, true);
     this.el.remove();
   }

@@ -12,10 +12,13 @@
 
 import { API_BASE } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export const YT_PLOT_MODES = [
   'slice',
   'projection',
@@ -630,6 +633,20 @@ function ensureYtWorkbenchStyles(): void {
 }
 
 export class YtWorkbenchModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
   private readonly opts: YtWorkbenchModalOptions;
   private backdropEl: HTMLDivElement | null = null;
@@ -648,10 +665,12 @@ export class YtWorkbenchModal {
   private loadRequestGen = 0;
   private execRequestGen = 0;
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   private readonly onKeyDown = (ev: KeyboardEvent): void => {
     if (!this.isOpenFlag) return;
     if (ev.key === 'Escape') {
-      ev.preventDefault();
+      consumeEscapeEvent(ev);
       this.close();
       return;
     }
@@ -721,12 +740,16 @@ export class YtWorkbenchModal {
     this.isOpenFlag = true;
     this.backdropEl.classList.add('open');
     this.backdropEl.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.backdropEl)).activate();
     document.addEventListener('keydown', this.onKeyDown);
     void this.refreshStatus();
     void this.browseDirectory();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.isOpenFlag = false;
     this.abortPendingRequests();
     this.backdropEl?.classList.remove('open');

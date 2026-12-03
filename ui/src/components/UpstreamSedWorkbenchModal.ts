@@ -1,5 +1,6 @@
 import { API_BASE } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
@@ -364,12 +365,24 @@ export class UpstreamSedWorkbenchModal {
   private sedCanvas: HTMLCanvasElement | null = null;
   private cornerCanvas: HTMLCanvasElement | null = null;
   private resizeObservers: ResizeObserver[] = [];
-  private escListener: ((ev: KeyboardEvent) => void) | null = null;
+  private readonly focusTrap: ModalFocusTrap;
+  private statusAbortController: AbortController | null = null;
+  private statusReqSeq = 0;
+  private fileAbortController: AbortController | null = null;
+  private fileReqSeq = 0;
+  private fitAbortController: AbortController | null = null;
+  private fitReqSeq = 0;
   private readonly opts: UpstreamSedWorkbenchModalOptions;
 
   constructor(opts: UpstreamSedWorkbenchModalOptions = {}) {
     this.opts = opts;
     this.el = this.createOverlay();
+    this.focusTrap = new ModalFocusTrap(this.el, {
+      onEscape: (ev) => {
+        consumeEscapeEvent(ev);
+        this.close();
+      },
+    });
   }
 
   public get openState(): boolean {
@@ -384,7 +397,7 @@ export class UpstreamSedWorkbenchModal {
     }
     this.el.style.display = 'flex';
     this.el.setAttribute('aria-hidden', 'false');
-    this.bindEscape();
+    this.focusTrap.activate();
     void this.fetchStatus();
     if (!this.result) {
       void this.runFit();
@@ -396,50 +409,33 @@ export class UpstreamSedWorkbenchModal {
   public close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.abortPendingRequests();
     this.teardownResizeObservers();
-    if (this.escListener) {
-      window.removeEventListener('keydown', this.escListener, true);
-      this.escListener = null;
-    }
+    this.focusTrap.deactivate();
     this.el.style.display = 'none';
     this.el.setAttribute('aria-hidden', 'true');
   }
 
   public destroy(): void {
     this.close();
+    this.abortPendingRequests();
+    this.focusTrap.destroy();
     this.el.remove();
   }
 
-  private bindEscape(): void {
-    if (this.escListener) {
-      window.removeEventListener('keydown', this.escListener, true);
-    }
-    this.escListener = (ev: KeyboardEvent) => {
-      if (!this.isOpen) return;
-      if (ev.key === 'Escape') {
-        consumeEscapeEvent(ev);
-        this.close();
-        return;
-      }
-      if (ev.key === 'Tab') {
-        const focusables = Array.from(
-          this.el.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (ev.shiftKey && document.activeElement === first) {
-          ev.preventDefault();
-          last.focus();
-        } else if (!ev.shiftKey && document.activeElement === last) {
-          ev.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', this.escListener, true);
+  private abortPendingRequests(): void {
+    this.statusReqSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.fileReqSeq += 1;
+    this.fileAbortController?.abort();
+    this.fileAbortController = null;
+    this.fitReqSeq += 1;
+    this.fitAbortController?.abort();
+    this.fitAbortController = null;
+    this.loadingStatus = false;
+    this.loadingFile = false;
+    this.runningFit = false;
   }
 
   private teardownResizeObservers(): void {
@@ -481,19 +477,35 @@ export class UpstreamSedWorkbenchModal {
   }
 
   private async fetchStatus(): Promise<void> {
+    const seq = ++this.statusReqSeq;
+    this.statusAbortController?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.statusAbortController = controller;
     this.loadingStatus = true;
     this.renderBody();
     try {
-      const resp = await fetch(`${API_BASE}/api/upstream-sed/status`);
+      const resp = await fetch(`${API_BASE}/api/upstream-sed/status`, {
+        signal: controller?.signal,
+      });
+      if (!this.isOpen || seq !== this.statusReqSeq) return;
       if (!resp.ok) {
         throw new Error(`Status probe failed (${resp.status})`);
       }
-      this.status = (await resp.json()) as UpstreamSedStatusResponse;
+      const nextStatus = (await resp.json()) as UpstreamSedStatusResponse;
+      if (!this.isOpen || seq !== this.statusReqSeq) return;
+      this.status = nextStatus;
     } catch (err) {
+      if (!this.isOpen || seq !== this.statusReqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
-      this.loadingStatus = false;
-      this.renderBody();
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
+      if (this.isOpen && seq === this.statusReqSeq) {
+        this.loadingStatus = false;
+        this.renderBody();
+      }
     }
   }
 
@@ -504,6 +516,10 @@ export class UpstreamSedWorkbenchModal {
       this.renderBody();
       return;
     }
+    const seq = ++this.fileReqSeq;
+    this.fileAbortController?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.fileAbortController = controller;
     this.loadingFile = true;
     this.errorMessage = null;
     this.renderBody();
@@ -512,8 +528,11 @@ export class UpstreamSedWorkbenchModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: trimmed }),
+        signal: controller?.signal,
       });
+      if (!this.isOpen || seq !== this.fileReqSeq) return;
       const data = (await resp.json()) as LoadPhotometryResponse & { error?: string };
+      if (!this.isOpen || seq !== this.fileReqSeq) return;
       if (!resp.ok) {
         throw new Error(data.error || `Failed to load photometry (${resp.status})`);
       }
@@ -523,14 +542,25 @@ export class UpstreamSedWorkbenchModal {
       uisfx.play('click');
       this.opts.onNotify?.('Photometry Loaded', data.summary);
     } catch (err) {
+      if (!this.isOpen || seq !== this.fileReqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
-      this.loadingFile = false;
-      this.renderBody();
+      if (this.fileAbortController === controller) {
+        this.fileAbortController = null;
+      }
+      if (this.isOpen && seq === this.fileReqSeq) {
+        this.loadingFile = false;
+        this.renderBody();
+      }
     }
   }
 
   private async runFit(): Promise<void> {
+    const seq = ++this.fitReqSeq;
+    this.fitAbortController?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.fitAbortController = controller;
     this.runningFit = true;
     this.errorMessage = null;
     this.renderBody();
@@ -539,18 +569,28 @@ export class UpstreamSedWorkbenchModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
+        signal: controller?.signal,
       });
+      if (!this.isOpen || seq !== this.fitReqSeq) return;
       const data = (await resp.json()) as UpstreamSedRunResponse & { error?: string };
+      if (!this.isOpen || seq !== this.fitReqSeq) return;
       if (!resp.ok) {
         throw new Error(data.error || `SED run failed (${resp.status})`);
       }
       this.result = data;
       uisfx.play('click');
     } catch (err) {
+      if (!this.isOpen || seq !== this.fitReqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
-      this.runningFit = false;
-      this.renderBody();
+      if (this.fitAbortController === controller) {
+        this.fitAbortController = null;
+      }
+      if (this.isOpen && seq === this.fitReqSeq) {
+        this.runningFit = false;
+        this.renderBody();
+      }
     }
   }
 

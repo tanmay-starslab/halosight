@@ -6,6 +6,9 @@ import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type BagpipesTabId = 'joint' | 'sfh' | 'script';
 export type BagpipesPresetId =
   | 'quiescent_z1'
@@ -249,7 +252,22 @@ export function formatBagpipesParamLabelHtml(name: string, fallback: string): st
 }
 
 export class BagpipesToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: BagpipesTabId = 'joint';
 
@@ -280,6 +298,7 @@ export class BagpipesToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openFlag && e.key === 'Escape') {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -311,6 +330,7 @@ export class BagpipesToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.observe(this.el);
@@ -329,9 +349,12 @@ export class BagpipesToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq++;
@@ -357,6 +380,8 @@ export class BagpipesToolkitModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();

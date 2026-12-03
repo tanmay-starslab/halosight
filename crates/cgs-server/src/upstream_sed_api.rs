@@ -283,6 +283,7 @@ async fn invoke_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -290,6 +291,7 @@ async fn invoke_worker(
             format!("Failed to spawn Python upstream SED worker: {e}"),
         )
     })?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     if let Some(bytes) = stdin_payload {
         if let Some(mut stdin) = child.stdin.take() {
@@ -331,8 +333,13 @@ async fn invoke_worker(
 
     let (o_res, _e_res, status_res, out_buf, err_buf) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut).await {
-            Ok(tuple) => tuple,
+            Ok(tuple) => {
+                pg_guard.disarm();
+                tuple
+            }
             Err(_) => {
+                pg_guard.kill_now();
+                pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     format!("Upstream SED worker timed out after {timeout_secs}s"),

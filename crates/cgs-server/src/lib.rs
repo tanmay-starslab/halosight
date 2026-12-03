@@ -452,6 +452,8 @@ pub struct AppState {
     pub upstream_runner: upstream_runner::UpstreamRunnerState,
     pub worker_runtime: worker_runtime::WorkerRuntimeState,
     pub backends: backends_api::BackendsState,
+    /// Per-server 2-slot concurrency semaphore guarding `POST /api/export/fits-2d` before body buffering.
+    pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
     pub ui_dir: PathBuf,
@@ -544,6 +546,7 @@ impl AppState {
             upstream_runner: upstream_runner::UpstreamRunnerState::new(cache_dir_buf.clone()),
             worker_runtime: worker_runtime::WorkerRuntimeState::new(cache_dir_buf),
             backends,
+            fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
@@ -2114,7 +2117,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
-    let api = routes_labs::mount_science_lab_routes(core_routes)
+    let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             remote_ssh::remote_tunnel_proxy_middleware,

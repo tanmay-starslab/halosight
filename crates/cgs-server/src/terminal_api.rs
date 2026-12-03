@@ -1141,19 +1141,14 @@ pub async fn terminal_exec_handler(
             .into_response();
     }
 
-    let cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if !p.is_dir() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "Requested working directory does not exist." })),
-                )
-                    .into_response();
-            }
-            p
-        }
+    let allowed_roots = state.terminal.allowed_roots();
+    let target_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => PathBuf::from(raw),
         None => state.terminal.default_cwd(),
+    };
+    let cwd = match validate_confined_cwd(&target_cwd, &allowed_roots) {
+        Ok(valid) => valid,
+        Err(err) => return confinement_error_response(err),
     };
 
     let timeout_secs = req
@@ -1957,10 +1952,17 @@ pub async fn session_exec_handler(
     );
 
     let (exit_code, timed_out, cancelled) = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => {
+            guard.kill_group();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            (None, false, true)
+        }
         res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
             match res {
-                Ok(Ok(status)) => (status.code(), false, false),
-                Ok(Err(_)) => (None, false, false),
+                Ok(Ok(status)) => (status.code(), false, cancel_token.is_cancelled()),
+                Ok(Err(_)) => (None, false, cancel_token.is_cancelled()),
                 Err(_) => {
                     guard.kill_group();
                     let _ = child.kill().await;
@@ -1968,12 +1970,6 @@ pub async fn session_exec_handler(
                     (None, true, false)
                 }
             }
-        }
-        _ = cancel_token.cancelled() => {
-            guard.kill_group();
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-            (None, false, true)
         }
     };
 
@@ -3092,5 +3088,67 @@ mod tests {
             !all_stdout.contains("__CGS_CWD_"),
             "CWD sentinel leaked into streamed ring output: {all_stdout}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_audit53b03_terminal_exec_enforces_confined_cwd() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-exec-confine");
+        let outside = crate::test_temp::unique_test_dir("cgs-term-exec-outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut state = AppState::new(root.join("ui"), root.join("cache"));
+        state.terminal = state
+            .terminal
+            .with_enabled_override(true)
+            .with_cwd_override(&root)
+            .with_allowed_roots_override(vec![root.clone()]);
+        let app = crate::build_router(state);
+
+        // Requesting a cwd outside allowed_roots must be rejected with 403 FORBIDDEN
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "command": "pwd",
+                            "cwd": outside.to_string_lossy()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Requesting a confined cwd inside allowed_roots succeeds
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "command": "echo confined-ok",
+                            "cwd": root.to_string_lossy()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = read_json(ok_resp).await;
+        assert!(body["stdout"].as_str().unwrap_or("").contains("confined-ok"));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

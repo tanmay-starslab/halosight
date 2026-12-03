@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import type { ObsArchiveSpectrumPayload } from './SpectraPane';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ArchiveCollectorTabId = 'cone' | 'adql' | 'crossmatch' | 'cache' | 'spectra';
 
 export interface ArchiveCollectorModalOptions {
@@ -712,6 +713,20 @@ function ensureArchiveCollectorStyles(): void {
  * (Wave 47A — SIMBAD, VizieR, MAST, Gaia DR3, NED).
  */
 export class ArchiveCollectorModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
   private readonly opts: ArchiveCollectorModalOptions;
   private openState = false;
@@ -907,9 +922,11 @@ export class ArchiveCollectorModal {
       this.el.querySelector<HTMLElement>('.arch-card')?.focus({ preventScroll: true });
     });
     void this.bootstrapData();
+      this._bindRovingTablists();
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._unbindRovingTablists();
     if (!this.openState) return;
     this.openState = false;
     this.abortAllOps();
@@ -923,6 +940,7 @@ export class ArchiveCollectorModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.abortAllOps();
     this.focusTrap.destroy();
     this.el.remove();
