@@ -443,9 +443,18 @@ pub fn classify_tweb_from_grid(
 
     // Overdensity delta = rho / mean_rho - 1
     let mut delta_k = Vec::with_capacity(total);
-    if has_pos_rho {
+    if has_pos_rho && inv_mean_rho.is_finite() {
         for &rho in density {
             delta_k.push(C64::new(rho.max(0.0) * inv_mean_rho - 1.0, 0.0));
+        }
+    } else if has_pos_rho {
+        let mean_rho = sum_rho / (total as f64);
+        if mean_rho > 0.0 {
+            for &rho in density {
+                delta_k.push(C64::new(rho.max(0.0) / mean_rho - 1.0, 0.0));
+            }
+        } else {
+            delta_k.resize(total, C64::default());
         }
     } else {
         delta_k.resize(total, C64::default());
@@ -1594,5 +1603,18 @@ mod tests {
             + tweb.fractions.f_vol_filament
             + tweb.fractions.f_vol_node;
         assert!((f_vol - 1.0).abs() <= 1e-12, "f_vol sum={f_vol}");
+
+        // 4. Verify subnormal positive density grid does not overflow inv_mean_rho into NaN/Inf.
+        let subnormal_grid = vec![1e-320_f64; 8 * 8 * 8];
+        let sub_tweb = classify_tweb_from_grid(&subnormal_grid, 8, 1.0, 0.25, 0.08)
+            .expect("subnormal tweb classification");
+        let sub_f_vol = sub_tweb.fractions.f_vol_void
+            + sub_tweb.fractions.f_vol_sheet
+            + sub_tweb.fractions.f_vol_filament
+            + sub_tweb.fractions.f_vol_node;
+        assert!(
+            sub_f_vol.is_finite() && (sub_f_vol - 1.0).abs() <= 1e-12,
+            "subnormal f_vol={sub_f_vol}"
+        );
     }
 }
