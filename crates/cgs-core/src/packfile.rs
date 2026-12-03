@@ -1,0 +1,1527 @@
+//! Deterministic offline volume packfile engine (`CGSPACK1` binary format).
+//!
+//! Stores multi-object, multi-LOD astrophysical volume datasets (such as `64^3`
+//! coarse offline preview packs and `256^3` volumetric bricks) in a single
+//! self-contained binary packfile with:
+//!
+//! - Deterministic 40-byte `CGSPACK1` magic header with TOC integrity CRC32.
+//! - Strictly sorted Table of Contents (TOC) keyed by `(object_id, level, field)`.
+//! - Zero-allocation `O(log N)` binary-search TOC lookup.
+//! - Bounded safety validation on open: rejects invalid magic/version/flags,
+//!   truncated files, oversized TOC/entries, unsorted or duplicate TOC keys,
+//!   out-of-bounds payloads, and overlapping payload byte ranges.
+//! - End-to-end IEEE 802.3 CRC32 verification on both the TOC and every decoded
+//!   payload, plus decompression-bomb protection (`take(raw_len + 1)`).
+//! - Lossless round-trip read/write for raw bytes, `u8` quantized cubes, and
+//!   `f32` scientific volumes (`64^3` previews, `256^3` bricks, and arbitrary
+//!   3D dimensions) with optional `flate2` zlib compression.
+
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use thiserror::Error;
+
+/// 8-byte magic header identifying the `CGSPACK1` binary packfile format.
+pub const PACKFILE_MAGIC: [u8; 8] = *b"CGSPACK1";
+
+/// Current `CGSPACK1` format version.
+pub const PACKFILE_VERSION: u16 = 1;
+
+/// Fixed byte length of the `CGSPACK1` file header.
+pub const PACKFILE_HEADER_SIZE: u64 = 40;
+
+/// Standard side length for coarse offline preview volumes (`64^3` = 262,144 voxels).
+pub const COARSE_PREVIEW_DIM: u32 = 64;
+
+/// Standard side length for full-resolution volumetric bricks (`256^3` = 16,777,216 voxels).
+pub const BRICK_DIM: u32 = 256;
+
+/// Default maximum number of TOC entries accepted when opening a packfile.
+pub const DEFAULT_MAX_PACKFILE_ENTRIES: u32 = 262_144;
+
+/// Default maximum serialized TOC byte length accepted when opening a packfile (64 MiB).
+pub const DEFAULT_MAX_TOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Default maximum uncompressed payload size per entry (512 MiB).
+pub const DEFAULT_MAX_ENTRY_RAW_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Default maximum compressed payload size per entry (512 MiB).
+pub const DEFAULT_MAX_ENTRY_COMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length of `object_id` or `field` in a TOC key.
+pub const MAX_KEY_PART_BYTES: usize = 256;
+
+/// Configurable safety bounds enforced while opening and reading a packfile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackfileLimits {
+    pub max_entries: u32,
+    pub max_toc_bytes: u64,
+    pub max_entry_raw_bytes: u64,
+    pub max_entry_compressed_bytes: u64,
+}
+
+impl Default for PackfileLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_PACKFILE_ENTRIES,
+            max_toc_bytes: DEFAULT_MAX_TOC_BYTES,
+            max_entry_raw_bytes: DEFAULT_MAX_ENTRY_RAW_BYTES,
+            max_entry_compressed_bytes: DEFAULT_MAX_ENTRY_COMPRESSED_BYTES,
+        }
+    }
+}
+
+/// Payload compression codec recorded in each TOC entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CompressionCodec {
+    /// Raw uncompressed payload bytes.
+    None = 0,
+    /// RFC 1950 zlib-compressed payload (fast default level via `flate2`).
+    Zlib = 1,
+}
+
+impl CompressionCodec {
+    fn from_u8(v: u8) -> Result<Self, PackfileError> {
+        match v {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Zlib),
+            other => Err(PackfileError::UnsupportedCodec(other)),
+        }
+    }
+}
+
+/// Element representation recorded in each TOC entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum PackDtype {
+    /// Opaque byte buffer (`dims` typically `[len, 1, 1]`).
+    Bytes = 0,
+    /// Quantized unsigned 8-bit volume (`1` byte per voxel).
+    U8 = 1,
+    /// Little-endian IEEE 754 `f32` volume (`4` bytes per voxel).
+    F32Le = 2,
+    /// Little-endian IEEE 754 `f64` volume (`8` bytes per voxel).
+    F64Le = 3,
+    /// Little-endian unsigned 16-bit volume (`2` bytes per voxel).
+    U16Le = 4,
+}
+
+impl PackDtype {
+    fn from_u8(v: u8) -> Result<Self, PackfileError> {
+        match v {
+            0 => Ok(Self::Bytes),
+            1 => Ok(Self::U8),
+            2 => Ok(Self::F32Le),
+            3 => Ok(Self::F64Le),
+            4 => Ok(Self::U16Le),
+            other => Err(PackfileError::UnsupportedDtype(other)),
+        }
+    }
+
+    /// Bytes per scalar element for this dtype.
+    pub const fn elem_size(self) -> usize {
+        match self {
+            Self::Bytes | Self::U8 => 1,
+            Self::U16Le => 2,
+            Self::F32Le => 4,
+            Self::F64Le => 8,
+        }
+    }
+}
+
+/// Canonical TOC lookup key: `(object_id, level, field)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PackKey {
+    pub object_id: String,
+    pub level: u16,
+    pub field: String,
+}
+
+impl PackKey {
+    pub fn new(object_id: impl Into<String>, level: u16, field: impl Into<String>) -> Self {
+        Self {
+            object_id: object_id.into(),
+            level,
+            field: field.into(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), PackfileError> {
+        if self.object_id.is_empty() || self.object_id.len() > MAX_KEY_PART_BYTES {
+            return Err(PackfileError::InvalidKey(format!(
+                "object_id length {} out of bounds (1..={})",
+                self.object_id.len(),
+                MAX_KEY_PART_BYTES
+            )));
+        }
+        if self.field.is_empty() || self.field.len() > MAX_KEY_PART_BYTES {
+            return Err(PackfileError::InvalidKey(format!(
+                "field length {} out of bounds (1..={})",
+                self.field.len(),
+                MAX_KEY_PART_BYTES
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Decoded `CGSPACK1` file header metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackfileHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub entry_count: u32,
+    pub toc_offset: u64,
+    pub toc_len: u64,
+    pub toc_crc32: u32,
+}
+
+/// Single Table of Contents record mapping `(object_id, level, field)` to its payload range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackTocEntry {
+    pub key: PackKey,
+    pub codec: CompressionCodec,
+    pub dtype: PackDtype,
+    pub dims: [u32; 3],
+    pub offset: u64,
+    pub compressed_len: u64,
+    pub raw_len: u64,
+    pub crc32: u32,
+}
+
+/// Summary produced by [`PackfileReader::verify_all`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackfileVerifyReport {
+    pub entry_count: usize,
+    pub total_compressed_bytes: u64,
+    pub total_raw_bytes: u64,
+}
+
+/// Structured error type for `CGSPACK1` packfile operations.
+#[derive(Debug, Error)]
+pub enum PackfileError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("invalid packfile magic header")]
+    InvalidMagic,
+
+    #[error("unsupported packfile version {0} (expected {PACKFILE_VERSION})")]
+    UnsupportedVersion(u16),
+
+    #[error("unsupported packfile header flags {0:#06x}")]
+    UnsupportedFlags(u16),
+
+    #[error("non-zero reserved header field {0:#010x}")]
+    InvalidReservedField(u32),
+
+    #[error("truncated packfile: {0}")]
+    Truncated(String),
+
+    #[error("oversized TOC: {0}")]
+    OversizedToc(String),
+
+    #[error("invalid TOC bounds: {0}")]
+    InvalidTocBounds(String),
+
+    #[error("TOC CRC32 mismatch: expected {expected:#010x}, computed {actual:#010x}")]
+    TocCrcMismatch { expected: u32, actual: u32 },
+
+    #[error("corrupt TOC: {0}")]
+    CorruptToc(String),
+
+    #[error("unsorted TOC entry at index {index}")]
+    UnsortedToc { index: usize },
+
+    #[error("duplicate TOC key: ({object_id}, level={level}, {field})")]
+    DuplicateKey {
+        object_id: String,
+        level: u16,
+        field: String,
+    },
+
+    #[error("invalid TOC key: {0}")]
+    InvalidKey(String),
+
+    #[error("unsupported compression codec id {0}")]
+    UnsupportedCodec(u8),
+
+    #[error("unsupported dtype id {0}")]
+    UnsupportedDtype(u8),
+
+    #[error("oversized entry payload: {0}")]
+    OversizedEntry(String),
+
+    #[error("entry payload out of bounds: {0}")]
+    EntryOutOfBounds(String),
+
+    #[error("overlapping payload ranges: previous ended at {prev_end}, next starts at {next_start}")]
+    OverlappingEntries { prev_end: u64, next_start: u64 },
+
+    #[error("entry not found: ({object_id}, level={level}, {field})")]
+    NotFound {
+        object_id: String,
+        level: u16,
+        field: String,
+    },
+
+    #[error("dtype mismatch: expected {expected:?}, found {found:?}")]
+    DtypeMismatch {
+        expected: PackDtype,
+        found: PackDtype,
+    },
+
+    #[error("dimension/length mismatch: {0}")]
+    DimensionMismatch(String),
+
+    #[error("decompressed length mismatch: expected {expected} bytes, got {actual} bytes")]
+    DecompressedLengthMismatch { expected: u64, actual: u64 },
+
+    #[error("payload CRC32 mismatch for ({object_id}, level={level}, {field}): expected {expected:#010x}, computed {actual:#010x}")]
+    PayloadCrcMismatch {
+        object_id: String,
+        level: u16,
+        field: String,
+        expected: u32,
+        actual: u32,
+    },
+}
+
+// ── Pure-Rust IEEE 802.3 CRC32 (const lookup table, zero extra dependencies) ──
+
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+/// Compute the standard IEEE 802.3 CRC32 checksum of `data`.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        let idx = ((crc ^ (byte as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
+
+fn checked_voxel_count(dims: [u32; 3]) -> Result<u64, PackfileError> {
+    (dims[0] as u64)
+        .checked_mul(dims[1] as u64)
+        .and_then(|v| v.checked_mul(dims[2] as u64))
+        .ok_or_else(|| {
+            PackfileError::DimensionMismatch(format!("dimensions {:?} overflow u64", dims))
+        })
+}
+
+fn expected_raw_len_for_typed(dtype: PackDtype, dims: [u32; 3]) -> Result<Option<u64>, PackfileError> {
+    if dtype == PackDtype::Bytes {
+        return Ok(None);
+    }
+    let count = checked_voxel_count(dims)?;
+    let bytes = count
+        .checked_mul(dtype.elem_size() as u64)
+        .ok_or_else(|| {
+            PackfileError::DimensionMismatch(format!(
+                "dimensions {:?} with dtype {:?} overflow u64 byte length",
+                dims, dtype
+            ))
+        })?;
+    Ok(Some(bytes))
+}
+
+fn encode_header(header: &PackfileHeader) -> [u8; PACKFILE_HEADER_SIZE as usize] {
+    let mut buf = [0u8; PACKFILE_HEADER_SIZE as usize];
+    buf[0..8].copy_from_slice(&PACKFILE_MAGIC);
+    buf[8..10].copy_from_slice(&header.version.to_le_bytes());
+    buf[10..12].copy_from_slice(&header.flags.to_le_bytes());
+    buf[12..16].copy_from_slice(&header.entry_count.to_le_bytes());
+    buf[16..24].copy_from_slice(&header.toc_offset.to_le_bytes());
+    buf[24..32].copy_from_slice(&header.toc_len.to_le_bytes());
+    buf[32..36].copy_from_slice(&header.toc_crc32.to_le_bytes());
+    buf[36..40].copy_from_slice(&0u32.to_le_bytes());
+    buf
+}
+
+fn decode_header(buf: &[u8; PACKFILE_HEADER_SIZE as usize]) -> Result<PackfileHeader, PackfileError> {
+    if buf[0..8] != PACKFILE_MAGIC {
+        return Err(PackfileError::InvalidMagic);
+    }
+    let version = u16::from_le_bytes([buf[8], buf[9]]);
+    if version != PACKFILE_VERSION {
+        return Err(PackfileError::UnsupportedVersion(version));
+    }
+    let flags = u16::from_le_bytes([buf[10], buf[11]]);
+    if flags != 0 {
+        return Err(PackfileError::UnsupportedFlags(flags));
+    }
+    let entry_count = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let toc_offset = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let toc_len = u64::from_le_bytes(buf[24..32].try_into().unwrap());
+    let toc_crc32 = u32::from_le_bytes(buf[32..36].try_into().unwrap());
+    let reserved = u32::from_le_bytes(buf[36..40].try_into().unwrap());
+    if reserved != 0 {
+        return Err(PackfileError::InvalidReservedField(reserved));
+    }
+    Ok(PackfileHeader {
+        version,
+        flags,
+        entry_count,
+        toc_offset,
+        toc_len,
+        toc_crc32,
+    })
+}
+
+fn serialize_toc(entries: &[PackTocEntry]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 64);
+    for entry in entries {
+        let obj_bytes = entry.key.object_id.as_bytes();
+        let fld_bytes = entry.key.field.as_bytes();
+        out.extend_from_slice(&(obj_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(obj_bytes);
+        out.extend_from_slice(&entry.key.level.to_le_bytes());
+        out.extend_from_slice(&(fld_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(fld_bytes);
+        out.push(entry.codec as u8);
+        out.push(entry.dtype as u8);
+        out.extend_from_slice(&entry.dims[0].to_le_bytes());
+        out.extend_from_slice(&entry.dims[1].to_le_bytes());
+        out.extend_from_slice(&entry.dims[2].to_le_bytes());
+        out.extend_from_slice(&entry.offset.to_le_bytes());
+        out.extend_from_slice(&entry.compressed_len.to_le_bytes());
+        out.extend_from_slice(&entry.raw_len.to_le_bytes());
+        out.extend_from_slice(&entry.crc32.to_le_bytes());
+    }
+    out
+}
+
+fn take_slice<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], PackfileError> {
+    let end = pos
+        .checked_add(n)
+        .ok_or_else(|| PackfileError::CorruptToc("TOC cursor overflow".to_string()))?;
+    if end > buf.len() {
+        return Err(PackfileError::CorruptToc(format!(
+            "unexpected end of TOC at byte {} (needed {} bytes, len {})",
+            *pos,
+            n,
+            buf.len()
+        )));
+    }
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn take_u8(buf: &[u8], pos: &mut usize) -> Result<u8, PackfileError> {
+    Ok(take_slice(buf, pos, 1)?[0])
+}
+
+fn take_u16(buf: &[u8], pos: &mut usize) -> Result<u16, PackfileError> {
+    let s = take_slice(buf, pos, 2)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn take_u32(buf: &[u8], pos: &mut usize) -> Result<u32, PackfileError> {
+    let s = take_slice(buf, pos, 4)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn take_u64(buf: &[u8], pos: &mut usize) -> Result<u64, PackfileError> {
+    let s = take_slice(buf, pos, 8)?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn parse_and_validate_toc(
+    toc_bytes: &[u8],
+    header: &PackfileHeader,
+    limits: PackfileLimits,
+) -> Result<Vec<PackTocEntry>, PackfileError> {
+    let count = header.entry_count as usize;
+    let mut entries: Vec<PackTocEntry> = Vec::with_capacity(count.min(4096));
+    let mut pos = 0usize;
+
+    for idx in 0..count {
+        let obj_len = take_u16(toc_bytes, &mut pos)? as usize;
+        if obj_len == 0 || obj_len > MAX_KEY_PART_BYTES {
+            return Err(PackfileError::InvalidKey(format!(
+                "TOC entry {} has object_id length {} (allowed 1..={})",
+                idx, obj_len, MAX_KEY_PART_BYTES
+            )));
+        }
+        let obj_slice = take_slice(toc_bytes, &mut pos, obj_len)?;
+        let object_id = std::str::from_utf8(obj_slice)
+            .map_err(|_| PackfileError::CorruptToc(format!("non-UTF-8 object_id at entry {}", idx)))?
+            .to_owned();
+
+        let level = take_u16(toc_bytes, &mut pos)?;
+
+        let fld_len = take_u16(toc_bytes, &mut pos)? as usize;
+        if fld_len == 0 || fld_len > MAX_KEY_PART_BYTES {
+            return Err(PackfileError::InvalidKey(format!(
+                "TOC entry {} has field length {} (allowed 1..={})",
+                idx, fld_len, MAX_KEY_PART_BYTES
+            )));
+        }
+        let fld_slice = take_slice(toc_bytes, &mut pos, fld_len)?;
+        let field = std::str::from_utf8(fld_slice)
+            .map_err(|_| PackfileError::CorruptToc(format!("non-UTF-8 field at entry {}", idx)))?
+            .to_owned();
+
+        let codec = CompressionCodec::from_u8(take_u8(toc_bytes, &mut pos)?)?;
+        let dtype = PackDtype::from_u8(take_u8(toc_bytes, &mut pos)?)?;
+        let dims = [
+            take_u32(toc_bytes, &mut pos)?,
+            take_u32(toc_bytes, &mut pos)?,
+            take_u32(toc_bytes, &mut pos)?,
+        ];
+        let offset = take_u64(toc_bytes, &mut pos)?;
+        let compressed_len = take_u64(toc_bytes, &mut pos)?;
+        let raw_len = take_u64(toc_bytes, &mut pos)?;
+        let crc32 = take_u32(toc_bytes, &mut pos)?;
+
+        let key = PackKey {
+            object_id,
+            level,
+            field,
+        };
+
+        // Enforce strict ascending sort order (guarantees O(log N) binary search and uniqueness).
+        if let Some(prev) = entries.last() {
+            match prev.key.cmp(&key) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => {
+                    return Err(PackfileError::DuplicateKey {
+                        object_id: key.object_id,
+                        level: key.level,
+                        field: key.field,
+                    });
+                }
+                std::cmp::Ordering::Greater => {
+                    return Err(PackfileError::UnsortedToc { index: idx });
+                }
+            }
+        }
+
+        // Enforce bounded payload sizes.
+        if raw_len > limits.max_entry_raw_bytes {
+            return Err(PackfileError::OversizedEntry(format!(
+                "entry {} raw_len {} exceeds limit {}",
+                idx, raw_len, limits.max_entry_raw_bytes
+            )));
+        }
+        if compressed_len > limits.max_entry_compressed_bytes {
+            return Err(PackfileError::OversizedEntry(format!(
+                "entry {} compressed_len {} exceeds limit {}",
+                idx, compressed_len, limits.max_entry_compressed_bytes
+            )));
+        }
+
+        // Enforce codec/length consistency.
+        if codec == CompressionCodec::None && compressed_len != raw_len {
+            return Err(PackfileError::CorruptToc(format!(
+                "uncompressed entry {} has compressed_len {} != raw_len {}",
+                idx, compressed_len, raw_len
+            )));
+        }
+        if codec == CompressionCodec::Zlib && raw_len > 0 && compressed_len == 0 {
+            return Err(PackfileError::CorruptToc(format!(
+                "zlib entry {} has non-zero raw_len {} with zero compressed_len",
+                idx, raw_len
+            )));
+        }
+
+        // Enforce typed volume dimension consistency.
+        if let Some(expected_bytes) = expected_raw_len_for_typed(dtype, dims)? {
+            if raw_len != expected_bytes {
+                return Err(PackfileError::DimensionMismatch(format!(
+                    "entry {} dtype {:?} dims {:?} expects {} bytes, TOC has {}",
+                    idx, dtype, dims, expected_bytes, raw_len
+                )));
+            }
+        }
+
+        // Enforce payload lies strictly inside [PACKFILE_HEADER_SIZE, header.toc_offset].
+        if offset < PACKFILE_HEADER_SIZE {
+            return Err(PackfileError::EntryOutOfBounds(format!(
+                "entry {} offset {} overlaps file header (< {})",
+                idx, offset, PACKFILE_HEADER_SIZE
+            )));
+        }
+        let end = offset.checked_add(compressed_len).ok_or_else(|| {
+            PackfileError::EntryOutOfBounds(format!("entry {} offset + compressed_len overflow", idx))
+        })?;
+        if end > header.toc_offset {
+            return Err(PackfileError::EntryOutOfBounds(format!(
+                "entry {} range {}..{} exceeds toc_offset {}",
+                idx, offset, end, header.toc_offset
+            )));
+        }
+
+        entries.push(PackTocEntry {
+            key,
+            codec,
+            dtype,
+            dims,
+            offset,
+            compressed_len,
+            raw_len,
+            crc32,
+        });
+    }
+
+    if pos != toc_bytes.len() {
+        return Err(PackfileError::CorruptToc(format!(
+            "TOC has {} trailing unconsumed bytes",
+            toc_bytes.len() - pos
+        )));
+    }
+
+    // Verify no two payload ranges overlap.
+    let mut ranges: Vec<(u64, u64)> = entries
+        .iter()
+        .map(|e| (e.offset, e.offset + e.compressed_len))
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    for pair in ranges.windows(2) {
+        let (_, prev_end) = pair[0];
+        let (next_start, _) = pair[1];
+        if prev_end > next_start {
+            return Err(PackfileError::OverlappingEntries {
+                prev_end,
+                next_start,
+            });
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Streaming writer for `CGSPACK1` offline volume packfiles.
+///
+/// Payloads are written sequentially to the underlying sink, and [`PackfileWriter::finish`]
+/// writes the strictly sorted TOC + final `CGSPACK1` header with TOC CRC32.
+pub struct PackfileWriter<W: Write + Seek> {
+    writer: W,
+    entries: Vec<PackTocEntry>,
+    seen_keys: HashSet<PackKey>,
+    cursor: u64,
+    compression_level: Compression,
+    limits: PackfileLimits,
+}
+
+impl PackfileWriter<File> {
+    /// Create a new packfile on disk at `path`.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, PackfileError> {
+        let file = File::create(path)?;
+        Self::new(file)
+    }
+}
+
+impl<W: Write + Seek> PackfileWriter<W> {
+    /// Initialize a `CGSPACK1` writer over any `Write + Seek` sink (such as `File` or `Cursor<Vec<u8>>`).
+    pub fn new(mut writer: W) -> Result<Self, PackfileError> {
+        writer.seek(SeekFrom::Start(0))?;
+        let placeholder = [0u8; PACKFILE_HEADER_SIZE as usize];
+        writer.write_all(&placeholder)?;
+        Ok(Self {
+            writer,
+            entries: Vec::new(),
+            seen_keys: HashSet::new(),
+            cursor: PACKFILE_HEADER_SIZE,
+            compression_level: Compression::fast(),
+            limits: PackfileLimits::default(),
+        })
+    }
+
+    /// Override the `flate2` zlib compression level used for `CompressionCodec::Zlib` entries.
+    pub fn with_compression_level(mut self, level: Compression) -> Self {
+        self.compression_level = level;
+        self
+    }
+
+    /// Override safety limits enforced during writes.
+    pub fn with_limits(mut self, limits: PackfileLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Write an opaque byte-slice entry into the packfile.
+    pub fn write_entry(
+        &mut self,
+        key: PackKey,
+        raw_bytes: &[u8],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        let dim0 = u32::try_from(raw_bytes.len()).unwrap_or(u32::MAX);
+        self.write_typed_entry(key, PackDtype::Bytes, [dim0, 1, 1], raw_bytes, codec)
+    }
+
+    /// Write a typed 3D volume payload into the packfile.
+    pub fn write_typed_entry(
+        &mut self,
+        key: PackKey,
+        dtype: PackDtype,
+        dims: [u32; 3],
+        raw_bytes: &[u8],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        key.validate()?;
+        if self.entries.len() >= self.limits.max_entries as usize {
+            return Err(PackfileError::OversizedToc(format!(
+                "entry count would exceed limit {}",
+                self.limits.max_entries
+            )));
+        }
+        if self.seen_keys.contains(&key) {
+            return Err(PackfileError::DuplicateKey {
+                object_id: key.object_id,
+                level: key.level,
+                field: key.field,
+            });
+        }
+
+        let raw_len = raw_bytes.len() as u64;
+        if raw_len > self.limits.max_entry_raw_bytes {
+            return Err(PackfileError::OversizedEntry(format!(
+                "raw_len {} exceeds limit {}",
+                raw_len, self.limits.max_entry_raw_bytes
+            )));
+        }
+        if let Some(expected) = expected_raw_len_for_typed(dtype, dims)? {
+            if raw_len != expected {
+                return Err(PackfileError::DimensionMismatch(format!(
+                    "dtype {:?} dims {:?} expects {} bytes, got {}",
+                    dtype, dims, expected, raw_len
+                )));
+            }
+        }
+
+        let crc32 = crc32_ieee(raw_bytes);
+        let offset = self.cursor;
+
+        let compressed_len = match codec {
+            CompressionCodec::None => {
+                self.writer.write_all(raw_bytes)?;
+                raw_len
+            }
+            CompressionCodec::Zlib => {
+                let mut encoder = ZlibEncoder::new(Vec::new(), self.compression_level);
+                encoder.write_all(raw_bytes)?;
+                let compressed = encoder.finish()?;
+                let clen = compressed.len() as u64;
+                if clen > self.limits.max_entry_compressed_bytes {
+                    return Err(PackfileError::OversizedEntry(format!(
+                        "compressed_len {} exceeds limit {}",
+                        clen, self.limits.max_entry_compressed_bytes
+                    )));
+                }
+                self.writer.write_all(&compressed)?;
+                clen
+            }
+        };
+
+        self.cursor = self.cursor.checked_add(compressed_len).ok_or_else(|| {
+            PackfileError::EntryOutOfBounds("packfile byte offset overflow".to_string())
+        })?;
+
+        let entry = PackTocEntry {
+            key: key.clone(),
+            codec,
+            dtype,
+            dims,
+            offset,
+            compressed_len,
+            raw_len,
+            crc32,
+        };
+        self.seen_keys.insert(key);
+        self.entries.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Write a quantized `u8` 3D volume with arbitrary `dims`.
+    pub fn write_u8_volume(
+        &mut self,
+        object_id: impl Into<String>,
+        level: u16,
+        field: impl Into<String>,
+        dims: [u32; 3],
+        voxels: &[u8],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        self.write_typed_entry(
+            PackKey::new(object_id, level, field),
+            PackDtype::U8,
+            dims,
+            voxels,
+            codec,
+        )
+    }
+
+    /// Write a little-endian `f32` 3D volume with arbitrary `dims`.
+    pub fn write_f32_volume(
+        &mut self,
+        object_id: impl Into<String>,
+        level: u16,
+        field: impl Into<String>,
+        dims: [u32; 3],
+        voxels: &[f32],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        let mut raw = Vec::with_capacity(voxels.len().saturating_mul(4));
+        for &v in voxels {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_typed_entry(
+            PackKey::new(object_id, level, field),
+            PackDtype::F32Le,
+            dims,
+            &raw,
+            codec,
+        )
+    }
+
+    /// Write a `64^3` coarse offline preview pack (`u8` quantized voxels).
+    pub fn write_coarse_preview_u8(
+        &mut self,
+        object_id: impl Into<String>,
+        field: impl Into<String>,
+        voxels: &[u8],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        self.write_u8_volume(
+            object_id,
+            0,
+            field,
+            [COARSE_PREVIEW_DIM; 3],
+            voxels,
+            codec,
+        )
+    }
+
+    /// Write a `64^3` coarse offline preview pack (`f32` scientific voxels).
+    pub fn write_coarse_preview_f32(
+        &mut self,
+        object_id: impl Into<String>,
+        field: impl Into<String>,
+        voxels: &[f32],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        self.write_f32_volume(
+            object_id,
+            0,
+            field,
+            [COARSE_PREVIEW_DIM; 3],
+            voxels,
+            codec,
+        )
+    }
+
+    /// Write a `256^3` volumetric brick (`u8` quantized voxels).
+    pub fn write_brick_u8(
+        &mut self,
+        object_id: impl Into<String>,
+        level: u16,
+        field: impl Into<String>,
+        voxels: &[u8],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        self.write_u8_volume(object_id, level, field, [BRICK_DIM; 3], voxels, codec)
+    }
+
+    /// Write a `256^3` volumetric brick (`f32` scientific voxels).
+    pub fn write_brick_f32(
+        &mut self,
+        object_id: impl Into<String>,
+        level: u16,
+        field: impl Into<String>,
+        voxels: &[f32],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        self.write_f32_volume(object_id, level, field, [BRICK_DIM; 3], voxels, codec)
+    }
+
+    /// Finalize the packfile: sort TOC entries deterministically by `(object_id, level, field)`,
+    /// append the serialized TOC, seek back to byte 0 to write the `CGSPACK1` header, flush,
+    /// and return `(inner_writer, header)`.
+    pub fn finish(mut self) -> Result<(W, PackfileHeader), PackfileError> {
+        self.entries.sort_by(|a, b| a.key.cmp(&b.key));
+        let toc_bytes = serialize_toc(&self.entries);
+        let toc_len = toc_bytes.len() as u64;
+        if toc_len > self.limits.max_toc_bytes {
+            return Err(PackfileError::OversizedToc(format!(
+                "serialized TOC length {} exceeds limit {}",
+                toc_len, self.limits.max_toc_bytes
+            )));
+        }
+
+        let toc_offset = self.cursor;
+        let toc_crc32 = crc32_ieee(&toc_bytes);
+        self.writer.write_all(&toc_bytes)?;
+
+        let header = PackfileHeader {
+            version: PACKFILE_VERSION,
+            flags: 0,
+            entry_count: self.entries.len() as u32,
+            toc_offset,
+            toc_len,
+            toc_crc32,
+        };
+        let header_bytes = encode_header(&header);
+        self.writer.seek(SeekFrom::Start(0))?;
+        self.writer.write_all(&header_bytes)?;
+        self.writer.flush()?;
+
+        Ok((self.writer, header))
+    }
+}
+
+/// Indexed reader for `CGSPACK1` offline volume packfiles.
+///
+/// Validates the header, TOC CRC32, strict sort order, payload bounds, and
+/// non-overlapping ranges on open, then serves `O(log N)` binary-search lookups
+/// and CRC32-verified reads.
+pub struct PackfileReader<R: Read + Seek> {
+    reader: R,
+    header: PackfileHeader,
+    entries: Vec<PackTocEntry>,
+}
+
+impl PackfileReader<File> {
+    /// Open and validate a `CGSPACK1` packfile from disk with default safety limits.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, PackfileError> {
+        Self::open_with_limits(path, PackfileLimits::default())
+    }
+
+    /// Open and validate a `CGSPACK1` packfile from disk with custom safety limits.
+    pub fn open_with_limits(
+        path: impl AsRef<Path>,
+        limits: PackfileLimits,
+    ) -> Result<Self, PackfileError> {
+        let file = File::open(path)?;
+        Self::from_reader_with_limits(file, limits)
+    }
+}
+
+impl<R: Read + Seek> PackfileReader<R> {
+    /// Open and validate a `CGSPACK1` packfile from any `Read + Seek` source.
+    pub fn from_reader(reader: R) -> Result<Self, PackfileError> {
+        Self::from_reader_with_limits(reader, PackfileLimits::default())
+    }
+
+    /// Open and validate a `CGSPACK1` packfile from any `Read + Seek` source with custom limits.
+    pub fn from_reader_with_limits(
+        mut reader: R,
+        limits: PackfileLimits,
+    ) -> Result<Self, PackfileError> {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        if file_len < PACKFILE_HEADER_SIZE {
+            return Err(PackfileError::Truncated(format!(
+                "file length {} is smaller than {}-byte header",
+                file_len, PACKFILE_HEADER_SIZE
+            )));
+        }
+
+        reader.seek(SeekFrom::Start(0))?;
+        let mut header_buf = [0u8; PACKFILE_HEADER_SIZE as usize];
+        reader.read_exact(&mut header_buf)?;
+        let header = decode_header(&header_buf)?;
+
+        if header.entry_count > limits.max_entries {
+            return Err(PackfileError::OversizedToc(format!(
+                "entry_count {} exceeds limit {}",
+                header.entry_count, limits.max_entries
+            )));
+        }
+        if header.toc_len > limits.max_toc_bytes {
+            return Err(PackfileError::OversizedToc(format!(
+                "toc_len {} exceeds limit {}",
+                header.toc_len, limits.max_toc_bytes
+            )));
+        }
+        if header.toc_offset < PACKFILE_HEADER_SIZE {
+            return Err(PackfileError::InvalidTocBounds(format!(
+                "toc_offset {} overlaps file header",
+                header.toc_offset
+            )));
+        }
+        let toc_end = header.toc_offset.checked_add(header.toc_len).ok_or_else(|| {
+            PackfileError::InvalidTocBounds("toc_offset + toc_len overflow".to_string())
+        })?;
+        if toc_end > file_len {
+            return Err(PackfileError::Truncated(format!(
+                "TOC end {} exceeds file length {}",
+                toc_end, file_len
+            )));
+        }
+        if toc_end != file_len {
+            return Err(PackfileError::InvalidTocBounds(format!(
+                "TOC end {} does not match file length {}",
+                toc_end, file_len
+            )));
+        }
+
+        reader.seek(SeekFrom::Start(header.toc_offset))?;
+        let mut toc_bytes = vec![0u8; header.toc_len as usize];
+        reader.read_exact(&mut toc_bytes)?;
+
+        let actual_toc_crc = crc32_ieee(&toc_bytes);
+        if actual_toc_crc != header.toc_crc32 {
+            return Err(PackfileError::TocCrcMismatch {
+                expected: header.toc_crc32,
+                actual: actual_toc_crc,
+            });
+        }
+
+        let entries = parse_and_validate_toc(&toc_bytes, &header, limits)?;
+        Ok(Self {
+            reader,
+            header,
+            entries,
+        })
+    }
+
+    /// Return the parsed `CGSPACK1` file header.
+    pub fn header(&self) -> &PackfileHeader {
+        &self.header
+    }
+
+    /// Return the sorted slice of all TOC entries.
+    pub fn entries(&self) -> &[PackTocEntry] {
+        &self.entries
+    }
+
+    /// Number of indexed entries in the packfile.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the packfile contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Zero-allocation `O(log N)` binary-search lookup by `(object_id, level, field)`.
+    pub fn lookup(&self, object_id: &str, level: u16, field: &str) -> Option<&PackTocEntry> {
+        let idx = self
+            .entries
+            .binary_search_by(|entry| {
+                entry
+                    .key
+                    .object_id
+                    .as_str()
+                    .cmp(object_id)
+                    .then_with(|| entry.key.level.cmp(&level))
+                    .then_with(|| entry.key.field.as_str().cmp(field))
+            })
+            .ok()?;
+        self.entries.get(idx)
+    }
+
+    /// Read, decompress (if zlib-encoded), and CRC32-verify the raw bytes for `(object_id, level, field)`.
+    pub fn read_bytes(
+        &mut self,
+        object_id: &str,
+        level: u16,
+        field: &str,
+    ) -> Result<Vec<u8>, PackfileError> {
+        let entry = self
+            .lookup(object_id, level, field)
+            .cloned()
+            .ok_or_else(|| PackfileError::NotFound {
+                object_id: object_id.to_owned(),
+                level,
+                field: field.to_owned(),
+            })?;
+        self.read_entry_bytes(&entry)
+    }
+
+    /// Read, decompress, and CRC32-verify the raw bytes for an already-located TOC entry.
+    pub fn read_entry_bytes(&mut self, entry: &PackTocEntry) -> Result<Vec<u8>, PackfileError> {
+        self.reader.seek(SeekFrom::Start(entry.offset))?;
+        let mut encoded = vec![0u8; entry.compressed_len as usize];
+        self.reader.read_exact(&mut encoded).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                PackfileError::Truncated(format!(
+                    "unexpected EOF reading payload for ({}, {}, {})",
+                    entry.key.object_id, entry.key.level, entry.key.field
+                ))
+            } else {
+                PackfileError::Io(e)
+            }
+        })?;
+
+        let raw = match entry.codec {
+            CompressionCodec::None => encoded,
+            CompressionCodec::Zlib => {
+                // Bounded decompression prevents decompression bombs.
+                let decoder = ZlibDecoder::new(encoded.as_slice());
+                let mut bounded = decoder.take(entry.raw_len.saturating_add(1));
+                let mut decoded = Vec::with_capacity(entry.raw_len as usize);
+                bounded.read_to_end(&mut decoded)?;
+                if decoded.len() as u64 != entry.raw_len {
+                    return Err(PackfileError::DecompressedLengthMismatch {
+                        expected: entry.raw_len,
+                        actual: decoded.len() as u64,
+                    });
+                }
+                decoded
+            }
+        };
+
+        let actual_crc = crc32_ieee(&raw);
+        if actual_crc != entry.crc32 {
+            return Err(PackfileError::PayloadCrcMismatch {
+                object_id: entry.key.object_id.clone(),
+                level: entry.key.level,
+                field: entry.key.field.clone(),
+                expected: entry.crc32,
+                actual: actual_crc,
+            });
+        }
+
+        Ok(raw)
+    }
+
+    /// Read and CRC32-verify a quantized `u8` 3D volume, returning `(dims, voxels)`.
+    pub fn read_u8_volume(
+        &mut self,
+        object_id: &str,
+        level: u16,
+        field: &str,
+    ) -> Result<([u32; 3], Vec<u8>), PackfileError> {
+        let entry = self
+            .lookup(object_id, level, field)
+            .cloned()
+            .ok_or_else(|| PackfileError::NotFound {
+                object_id: object_id.to_owned(),
+                level,
+                field: field.to_owned(),
+            })?;
+        if entry.dtype != PackDtype::U8 {
+            return Err(PackfileError::DtypeMismatch {
+                expected: PackDtype::U8,
+                found: entry.dtype,
+            });
+        }
+        let raw = self.read_entry_bytes(&entry)?;
+        Ok((entry.dims, raw))
+    }
+
+    /// Read and CRC32-verify a little-endian `f32` 3D volume, returning `(dims, voxels)`.
+    pub fn read_f32_volume(
+        &mut self,
+        object_id: &str,
+        level: u16,
+        field: &str,
+    ) -> Result<([u32; 3], Vec<f32>), PackfileError> {
+        let entry = self
+            .lookup(object_id, level, field)
+            .cloned()
+            .ok_or_else(|| PackfileError::NotFound {
+                object_id: object_id.to_owned(),
+                level,
+                field: field.to_owned(),
+            })?;
+        if entry.dtype != PackDtype::F32Le {
+            return Err(PackfileError::DtypeMismatch {
+                expected: PackDtype::F32Le,
+                found: entry.dtype,
+            });
+        }
+        let raw = self.read_entry_bytes(&entry)?;
+        if !raw.len().is_multiple_of(4) {
+            return Err(PackfileError::DimensionMismatch(format!(
+                "f32 payload byte length {} is not divisible by 4",
+                raw.len()
+            )));
+        }
+        let mut voxels = Vec::with_capacity(raw.len() / 4);
+        for chunk in raw.as_chunks::<4>().0 {
+            voxels.push(f32::from_le_bytes(*chunk));
+        }
+        Ok((entry.dims, voxels))
+    }
+
+    /// Read and verify CRC32 integrity of every entry in the packfile.
+    pub fn verify_all(&mut self) -> Result<PackfileVerifyReport, PackfileError> {
+        let entries = self.entries.clone();
+        let mut total_compressed_bytes = 0u64;
+        let mut total_raw_bytes = 0u64;
+        for entry in &entries {
+            let _ = self.read_entry_bytes(entry)?;
+            total_compressed_bytes = total_compressed_bytes.saturating_add(entry.compressed_len);
+            total_raw_bytes = total_raw_bytes.saturating_add(entry.raw_len);
+        }
+        Ok(PackfileVerifyReport {
+            entry_count: entries.len(),
+            total_compressed_bytes,
+            total_raw_bytes,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::Instant;
+
+    #[test]
+    fn test_crc32_ieee_known_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+    }
+
+    #[test]
+    fn test_round_trip_64_cubed_coarse_preview_u8_and_f32() {
+        let n = (COARSE_PREVIEW_DIM as usize).pow(3);
+        let u8_cube: Vec<u8> = (0..n).map(|i| ((i * 31 + 17) & 0xFF) as u8).collect();
+        let f32_cube: Vec<f32> = (0..n)
+            .map(|i| ((i % 1024) as f32) * 0.0125 - 6.4)
+            .collect();
+
+        let cursor = Cursor::new(Vec::<u8>::new());
+        let mut writer = PackfileWriter::new(cursor).unwrap();
+        // Insert out of sorted order to verify deterministic TOC sorting.
+        writer
+            .write_coarse_preview_f32("tng50_halo_001", "temperature", &f32_cube, CompressionCodec::Zlib)
+            .unwrap();
+        writer
+            .write_coarse_preview_u8("tng50_halo_001", "density", &u8_cube, CompressionCodec::Zlib)
+            .unwrap();
+        writer
+            .write_coarse_preview_u8("eagle_halo_000", "density", &u8_cube, CompressionCodec::None)
+            .unwrap();
+
+        let (cursor, header) = writer.finish().unwrap();
+        assert_eq!(header.version, PACKFILE_VERSION);
+        assert_eq!(header.entry_count, 3);
+
+        let bytes = cursor.into_inner();
+        assert_eq!(&bytes[0..8], &PACKFILE_MAGIC);
+
+        let mut reader = PackfileReader::from_reader(Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.len(), 3);
+        // TOC must be strictly sorted by (object_id, level, field).
+        assert_eq!(reader.entries()[0].key.object_id, "eagle_halo_000");
+        assert_eq!(reader.entries()[1].key.field, "density");
+        assert_eq!(reader.entries()[2].key.field, "temperature");
+
+        let (dims_u8, decoded_u8) = reader.read_u8_volume("tng50_halo_001", 0, "density").unwrap();
+        assert_eq!(dims_u8, [64, 64, 64]);
+        assert_eq!(decoded_u8, u8_cube);
+
+        let (dims_f32, decoded_f32) = reader
+            .read_f32_volume("tng50_halo_001", 0, "temperature")
+            .unwrap();
+        assert_eq!(dims_f32, [64, 64, 64]);
+        assert_eq!(decoded_f32.len(), f32_cube.len());
+        for (a, b) in decoded_f32.iter().zip(f32_cube.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "bit-exact lossless f32 round-trip");
+        }
+
+        let report = reader.verify_all().unwrap();
+        assert_eq!(report.entry_count, 3);
+    }
+
+    #[test]
+    fn test_round_trip_256_cubed_brick_lossless() {
+        let n = (BRICK_DIM as usize).pow(3); // 16,777,216 voxels (16 MiB u8 brick)
+        let mut brick = vec![0u8; n];
+        // Realistic structured halo gradient + deterministic filaments (compresses fast & well).
+        for z in 0..256usize {
+            let base = z * 256 * 256;
+            for y in 0..256usize {
+                let row = base + y * 256;
+                let val_base = ((z ^ y) & 0x7F) as u8;
+                for x in 0..256usize {
+                    brick[row + x] = val_base.wrapping_add((x >> 3) as u8);
+                }
+            }
+        }
+
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::<u8>::new())).unwrap();
+        let meta = writer
+            .write_brick_u8("tng50_subhalo_96762", 3, "density", &brick, CompressionCodec::Zlib)
+            .unwrap();
+        assert_eq!(meta.dims, [256, 256, 256]);
+        assert_eq!(meta.raw_len, n as u64);
+        assert!(meta.compressed_len < meta.raw_len);
+
+        let (cursor, _) = writer.finish().unwrap();
+        let mut reader = PackfileReader::from_reader(Cursor::new(cursor.into_inner())).unwrap();
+        let (dims, decoded) = reader
+            .read_u8_volume("tng50_subhalo_96762", 3, "density")
+            .unwrap();
+        assert_eq!(dims, [256, 256, 256]);
+        assert_eq!(decoded, brick);
+    }
+
+    #[test]
+    fn test_microsecond_binary_search_toc_lookup() {
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::<u8>::new())).unwrap();
+        let payload = [42u8; 16];
+        let n_entries = 4_096usize;
+        for i in 0..n_entries {
+            let obj = format!("halo_{:05}", i / 8);
+            let level = (i % 4) as u16;
+            let field = if (i / 4).is_multiple_of(2) { "density" } else { "temperature" };
+            writer
+                .write_entry(PackKey::new(obj, level, field), &payload, CompressionCodec::None)
+                .unwrap();
+        }
+        let (cursor, _) = writer.finish().unwrap();
+        let reader = PackfileReader::from_reader(Cursor::new(cursor.into_inner())).unwrap();
+        assert_eq!(reader.len(), n_entries);
+
+        // Warm lookup and verify accuracy across hits & misses.
+        assert!(reader.lookup("halo_00255", 2, "temperature").is_some());
+        assert!(reader.lookup("halo_99999", 0, "density").is_none());
+
+        let queries = 2_000usize;
+        let t0 = Instant::now();
+        let mut hits = 0usize;
+        for q in 0..queries {
+            let idx = (q * 131) % n_entries;
+            let obj = format!("halo_{:05}", idx / 8);
+            let level = (idx % 4) as u16;
+            let field = if (idx / 4).is_multiple_of(2) { "density" } else { "temperature" };
+            if reader.lookup(&obj, level, field).is_some() {
+                hits += 1;
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(hits, queries);
+        let avg_us = elapsed.as_secs_f64() * 1e6 / (queries as f64);
+        assert!(
+            avg_us < 50.0,
+            "expected microsecond O(log N) lookup, got avg {avg_us:.2} us/query"
+        );
+    }
+
+    #[test]
+    fn test_crc32_payload_and_toc_corruption_detection() {
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::<u8>::new())).unwrap();
+        let data = b"astrophysical-cgm-packfile-integrity-check";
+        let entry = writer
+            .write_entry(
+                PackKey::new("halo_01", 1, "density"),
+                data,
+                CompressionCodec::None,
+            )
+            .unwrap();
+        let (cursor, header) = writer.finish().unwrap();
+        let original = cursor.into_inner();
+
+        // 1. Flip a single bit in the payload -> PayloadCrcMismatch on read.
+        let mut corrupted_payload = original.clone();
+        corrupted_payload[entry.offset as usize + 5] ^= 0x01;
+        let mut reader = PackfileReader::from_reader(Cursor::new(corrupted_payload)).unwrap();
+        let err = reader.read_bytes("halo_01", 1, "density").unwrap_err();
+        assert!(matches!(err, PackfileError::PayloadCrcMismatch { .. }));
+
+        // 2. Flip a single bit in the TOC -> TocCrcMismatch on open.
+        let mut corrupted_toc = original;
+        corrupted_toc[header.toc_offset as usize + 2] ^= 0x80;
+        let err = PackfileReader::from_reader(Cursor::new(corrupted_toc))
+            .err()
+            .expect("expected TOC CRC mismatch");
+        assert!(matches!(err, PackfileError::TocCrcMismatch { .. }));
+    }
+
+    #[test]
+    fn test_truncation_rejection() {
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::<u8>::new())).unwrap();
+        writer
+            .write_entry(
+                PackKey::new("halo_01", 0, "density"),
+                &[7u8; 128],
+                CompressionCodec::Zlib,
+            )
+            .unwrap();
+        let (cursor, _) = writer.finish().unwrap();
+        let full = cursor.into_inner();
+
+        // Shorter than header.
+        let err = PackfileReader::from_reader(Cursor::new(full[..12].to_vec()))
+            .err()
+            .expect("expected truncation error");
+        assert!(matches!(err, PackfileError::Truncated(_)));
+
+        // Truncated inside TOC.
+        let err = PackfileReader::from_reader(Cursor::new(full[..full.len() - 5].to_vec()))
+            .err()
+            .expect("expected TOC truncation error");
+        assert!(matches!(err, PackfileError::Truncated(_)));
+
+        // Extra trailing garbage after TOC -> InvalidTocBounds.
+        let mut with_trailing = full;
+        with_trailing.push(0xAA);
+        let err = PackfileReader::from_reader(Cursor::new(with_trailing))
+            .err()
+            .expect("expected invalid TOC bounds");
+        assert!(matches!(err, PackfileError::InvalidTocBounds(_)));
+    }
+
+    #[test]
+    fn test_rejects_oversized_unsorted_and_overlapping_toc_entries() {
+        // Helper to assemble a raw packfile with custom TOC entries (for adversarial testing).
+        fn assemble_raw(payload: &[u8], entries: &[PackTocEntry]) -> Vec<u8> {
+            let toc = serialize_toc(entries);
+            let toc_offset = PACKFILE_HEADER_SIZE + payload.len() as u64;
+            let header = PackfileHeader {
+                version: PACKFILE_VERSION,
+                flags: 0,
+                entry_count: entries.len() as u32,
+                toc_offset,
+                toc_len: toc.len() as u64,
+                toc_crc32: crc32_ieee(&toc),
+            };
+            let mut out = Vec::new();
+            out.extend_from_slice(&encode_header(&header));
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&toc);
+            out
+        }
+
+        let payload = vec![1u8; 64];
+
+        // 1. Overlapping payload ranges: [40..60] and [50..70].
+        let overlapping = vec![
+            PackTocEntry {
+                key: PackKey::new("a", 0, "density"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::Bytes,
+                dims: [20, 1, 1],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 20,
+                raw_len: 20,
+                crc32: crc32_ieee(&payload[0..20]),
+            },
+            PackTocEntry {
+                key: PackKey::new("b", 0, "density"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::Bytes,
+                dims: [20, 1, 1],
+                offset: PACKFILE_HEADER_SIZE + 10,
+                compressed_len: 20,
+                raw_len: 20,
+                crc32: crc32_ieee(&payload[10..30]),
+            },
+        ];
+        let bytes = assemble_raw(&payload, &overlapping);
+        let err = PackfileReader::from_reader(Cursor::new(bytes))
+            .err()
+            .expect("expected overlapping entries error");
+        assert!(matches!(err, PackfileError::OverlappingEntries { .. }));
+
+        // 2. Unsorted TOC entries ("z" before "a").
+        let unsorted = vec![
+            PackTocEntry {
+                key: PackKey::new("z", 0, "density"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::Bytes,
+                dims: [16, 1, 1],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 16,
+                raw_len: 16,
+                crc32: crc32_ieee(&payload[0..16]),
+            },
+            PackTocEntry {
+                key: PackKey::new("a", 0, "density"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::Bytes,
+                dims: [16, 1, 1],
+                offset: PACKFILE_HEADER_SIZE + 16,
+                compressed_len: 16,
+                raw_len: 16,
+                crc32: crc32_ieee(&payload[16..32]),
+            },
+        ];
+        let bytes = assemble_raw(&payload, &unsorted);
+        let err = PackfileReader::from_reader(Cursor::new(bytes))
+            .err()
+            .expect("expected unsorted TOC error");
+        assert!(matches!(err, PackfileError::UnsortedToc { index: 1 }));
+
+        // 3. Oversized entry exceeding configured PackfileLimits.
+        let valid_single = vec![PackTocEntry {
+            key: PackKey::new("a", 0, "density"),
+            codec: CompressionCodec::None,
+            dtype: PackDtype::Bytes,
+            dims: [64, 1, 1],
+            offset: PACKFILE_HEADER_SIZE,
+            compressed_len: 64,
+            raw_len: 64,
+            crc32: crc32_ieee(&payload),
+        }];
+        let bytes = assemble_raw(&payload, &valid_single);
+        let tight_limits = PackfileLimits {
+            max_entry_raw_bytes: 32,
+            ..PackfileLimits::default()
+        };
+        let err = PackfileReader::from_reader_with_limits(Cursor::new(bytes), tight_limits)
+            .err()
+            .expect("expected oversized entry error");
+        assert!(matches!(err, PackfileError::OversizedEntry(_)));
+    }
+
+    #[test]
+    fn test_rejects_duplicate_key_on_write_and_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!("cgs_packfile_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test_offline.cgspack");
+
+        {
+            let mut writer = PackfileWriter::create(&path).unwrap();
+            writer
+                .write_entry(
+                    PackKey::new("halo_disk", 0, "density"),
+                    b"first",
+                    CompressionCodec::None,
+                )
+                .unwrap();
+            let dup_err = writer
+                .write_entry(
+                    PackKey::new("halo_disk", 0, "density"),
+                    b"second",
+                    CompressionCodec::None,
+                )
+                .unwrap_err();
+            assert!(matches!(dup_err, PackfileError::DuplicateKey { .. }));
+            writer.finish().unwrap();
+        }
+
+        let mut reader = PackfileReader::open(&path).unwrap();
+        let got = reader.read_bytes("halo_disk", 0, "density").unwrap();
+        assert_eq!(got, b"first");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
