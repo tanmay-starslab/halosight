@@ -720,10 +720,16 @@ where
     // Using hypot(r_proj_kpc, l) prevents overflow at large u while driving tail truncation
     // below 2e-4 even at beta = 0.35 and below 1e-6 for all beta >= 0.42.
     let table = los_quad_table();
+    let r_proj2 = r_proj_kpc * r_proj_kpc;
+    let safe_r = r_proj_kpc.abs() < 1.0e150;
     let mut sum = 0.0;
     for &(sinh_u, cosh_u_du) in table {
         let l = a * sinh_u;
-        let r = r_proj_kpc.hypot(l);
+        let r = if safe_r && l.abs() < 1.0e150 {
+            (r_proj2 + l * l).sqrt()
+        } else {
+            r_proj_kpc.hypot(l)
+        };
         let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * cosh_u_du;
         if integrand.is_finite() {
             sum += integrand;
@@ -748,12 +754,18 @@ where
 {
     let a = r_proj_kpc.hypot(scale_kpc).max(1.0);
     let table = los_quad_table();
+    let r_proj2 = r_proj_kpc * r_proj_kpc;
+    let safe_r = r_proj_kpc.abs() < 1.0e150;
     let mut sum_y = 0.0_f64;
     let mut sum_tau = 0.0_f64;
     let mut sum_sx = 0.0_f64;
     for &(sinh_u, cosh_u_du) in table {
         let l = a * sinh_u;
-        let r = r_proj_kpc.hypot(l);
+        let r = if safe_r && l.abs() < 1.0e150 {
+            (r_proj2 + l * l).sqrt()
+        } else {
+            r_proj_kpc.hypot(l)
+        };
         let ne = ne_fn(r).max(0.0);
         let kt = kt_fn(r).max(0.0);
         let ne_w = ne * cosh_u_du;
@@ -890,6 +902,8 @@ pub fn compute_hse_mass_profile(
         unique
     };
 
+    const HSE_MASS_COEFF: f64 = -(XRISM_KPC_TO_CM * XRISM_KEV_TO_ERG)
+        / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G * XRISM_MSUN_G);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let dln_p = if !r_kpc[i].is_finite() || r_kpc[i] <= 0.0 {
@@ -927,10 +941,9 @@ pub fn compute_hse_mass_profile(
             }
         };
 
-        let r_cm = if r_kpc[i].is_finite() { r_kpc[i].max(0.0) } else { 0.0 } * XRISM_KPC_TO_CM;
-        let kt_erg = if kt_kev[i].is_finite() { kt_kev[i].max(0.0) } else { 0.0 } * XRISM_KEV_TO_ERG;
-        let m_g = -(r_cm * kt_erg / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G)) * dln_p;
-        let m_msun = m_g / XRISM_MSUN_G;
+        let r_val = if r_kpc[i].is_finite() { r_kpc[i].max(0.0) } else { 0.0 };
+        let kt_val = if kt_kev[i].is_finite() { kt_kev[i].max(0.0) } else { 0.0 };
+        let m_msun = HSE_MASS_COEFF * r_val * kt_val * dln_p;
         out.push(if m_msun.is_finite() { m_msun.max(0.0) } else { 0.0 });
     }
     out
@@ -947,22 +960,28 @@ pub fn polytropic_hydrostatic_profile(
     beta: f64,
     polytropic_gamma: f64,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    const HSE_MASS_COEFF: f64 = -(XRISM_KPC_TO_CM * XRISM_KEV_TO_ERG)
+        / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G * XRISM_MSUN_G);
+    let inv_rc = 1.0 / rc_kpc;
+    let neg_1p5_beta = -1.5 * beta;
+    let gam_m1 = polytropic_gamma - 1.0;
+    let slope_coeff = -3.0 * beta * polytropic_gamma;
     let mut ne = Vec::with_capacity(r_kpc.len());
     let mut kt = Vec::with_capacity(r_kpc.len());
     let mut m_true = Vec::with_capacity(r_kpc.len());
     for &r in r_kpc {
-        let x2 = (r / rc_kpc).powi(2);
-        let density_factor = (1.0 + x2).powf(-1.5 * beta);
+        let u = r * inv_rc;
+        let x2 = u * u;
+        let one_plus_x2 = 1.0 + x2;
+        let density_factor = one_plus_x2.powf(neg_1p5_beta);
         let n_i = ne0_cm3 * density_factor;
-        let t_i = kt0_kev * density_factor.powf(polytropic_gamma - 1.0);
+        let t_i = kt0_kev * density_factor.powf(gam_m1);
         // Exact analytic slope: d ln(n_e * T)/d ln r = Gamma * d ln n_e / d ln r = -3 * beta * Gamma * x^2 / (1 + x^2)
-        let slope = -3.0 * beta * polytropic_gamma * x2 / (1.0 + x2);
-        let r_cm = r * XRISM_KPC_TO_CM;
-        let kt_erg = t_i * XRISM_KEV_TO_ERG;
-        let m_g = -(r_cm * kt_erg / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G)) * slope;
+        let slope = slope_coeff * x2 / one_plus_x2;
+        let m_msun = HSE_MASS_COEFF * r * t_i * slope;
         ne.push(n_i);
         kt.push(t_i);
-        m_true.push((m_g / XRISM_MSUN_G).max(0.0));
+        m_true.push(m_msun.max(0.0));
     }
     (ne, kt, m_true)
 }
@@ -1519,9 +1538,9 @@ fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option
             a.swap(col, piv);
             b.swap(col, piv);
         }
-        let diag = a[col][col];
+        let inv_diag = 1.0 / a[col][col];
         for row in (col + 1)..N {
-            let f = a[row][col] / diag;
+            let f = a[row][col] * inv_diag;
             for k in col..N {
                 a[row][k] -= f * a[col][k];
             }
@@ -1684,23 +1703,39 @@ pub fn synthesize_xrism_fe_k_spectrum(
         let norm_ccd = total_comp_counts * de_kev * inv_sqrt_2pi / sigma_ccd_tot;
         let inv_2s2_ccd = 0.5 / (sigma_ccd_tot * sigma_ccd_tot);
 
+        const EXP_UNDERFLOW_ARG: f64 = 746.0;
         if idx == 0 {
             let norm_thin = total_thin_counts * de_kev * inv_sqrt_2pi / sigma_thin_kev;
             let inv_2s2_thin = 0.5 / (sigma_thin_kev * sigma_thin_kev);
             for (j, &e) in energy_rest_kev.iter().enumerate() {
                 let diff = e - e_shifted;
                 let diff2 = diff * diff;
-                comp_arrays[0][j] = norm * (-diff2 * inv_2s2).exp();
-                counts_ccd_comparison[j] += norm_ccd * (-diff2 * inv_2s2_ccd).exp();
-                comp_w_thin[j] = norm_thin * (-diff2 * inv_2s2_thin).exp();
+                let a_main = diff2 * inv_2s2;
+                if a_main < EXP_UNDERFLOW_ARG {
+                    comp_arrays[0][j] = norm * (-a_main).exp();
+                }
+                let a_ccd = diff2 * inv_2s2_ccd;
+                if a_ccd < EXP_UNDERFLOW_ARG {
+                    counts_ccd_comparison[j] += norm_ccd * (-a_ccd).exp();
+                }
+                let a_thin = diff2 * inv_2s2_thin;
+                if a_thin < EXP_UNDERFLOW_ARG {
+                    comp_w_thin[j] = norm_thin * (-a_thin).exp();
+                }
             }
         } else {
             let comp_dst = &mut comp_arrays[idx];
             for (j, &e) in energy_rest_kev.iter().enumerate() {
                 let diff = e - e_shifted;
                 let diff2 = diff * diff;
-                comp_dst[j] = norm * (-diff2 * inv_2s2).exp();
-                counts_ccd_comparison[j] += norm_ccd * (-diff2 * inv_2s2_ccd).exp();
+                let a_main = diff2 * inv_2s2;
+                if a_main < EXP_UNDERFLOW_ARG {
+                    comp_dst[j] = norm * (-a_main).exp();
+                }
+                let a_ccd = diff2 * inv_2s2_ccd;
+                if a_ccd < EXP_UNDERFLOW_ARG {
+                    counts_ccd_comparison[j] += norm_ccd * (-a_ccd).exp();
+                }
             }
         }
 
@@ -2063,76 +2098,90 @@ pub fn compute_xrism_sz_hydrostatic(
         let inv_c_kms = 1.0 / XRISM_C_KMS;
         let v_bulk_quarter = 0.25 * v_bulk_kms;
 
-        let rows: Vec<(f64, f64, f64)> = (0..total_px)
-            .into_par_iter()
-            .map(|idx| {
-                let py = idx / map_size;
-                let px = idx % map_size;
+        // Precompute 1D x-axis coordinates and eddy trig factors once (eliminates 2*N*(N-1) trig calls)
+        let x_table: Vec<(f64, f64, f64, f64)> = (0..map_size)
+            .map(|px| {
                 let x_kpc = -half_extent_kpc + ((px as f64) + 0.5) * pixel_kpc;
-                let y_kpc = -half_extent_kpc + ((py as f64) + 0.5) * pixel_kpc;
-                // Subtle realistic cluster triaxiality (ellipticity e ~ 0.12)
-                let xe = x_kpc * 0.94 + y_kpc * 0.14;
-                let ye = -x_kpc * 0.14 + y_kpc * 1.06;
-                let r_proj = (xe * xe + ye * ye).sqrt();
-                let phi = ye.atan2(xe);
-
-                // Subtle merger substructure clump at ~0.35 R500 for non-cool-core or sloshing spiral
-                let sub_x = x_kpc - sub_cx;
-                let sub_y = y_kpc - sub_cy;
-                let r_sub2 = sub_x * sub_x + sub_y * sub_y;
-                let sub_boost = sub_amp * (neg_half_inv_sub_sig2 * r_sub2).exp();
-
-                // Single-pass fused LOS quadrature for tSZ Compton-y, tau_e, and S_X
-                let (y_raw, tau_raw, sx_raw) =
-                    integrate_sz_and_sx_los(r_proj, rc_kpc, &ne_profile, &kt_profile);
-                let y_val = y_raw * (1.0 + sub_boost);
-                let tau_e = tau_raw * (1.0 + 0.5 * sub_boost);
-
-                // Coherent 2D LOS velocity field: bulk + sloshing dipole + multi-scale turbulent eddies
-                let r_norm = r_proj * inv_r500;
-                let spiral_phase = phi + 1.8 * (r_norm + 0.08).ln() + seed_phase;
-                let v_dipole = v_slosh
-                    * (r_norm / (r_norm + 0.14))
-                    * (-0.45 * r_norm * r_norm).exp()
-                    * spiral_phase.cos();
                 let x_eddy = x_kpc * inv_028_r500;
-                let y_eddy = y_kpc * inv_028_r500;
-                let eddy1 = (x_eddy + seed_phase).sin() * (y_eddy - 0.5 * seed_phase).cos();
-                let eddy2 =
-                    (1.9 * x_eddy - 0.7 * seed_phase).cos() * (1.9 * y_eddy + 0.9 * seed_phase).sin();
-                let v_turb_los = sigma_turb_0 * (0.65 * eddy1 + 0.35 * eddy2);
-                let v_los_eff = v_bulk_quarter + v_dipole + v_turb_los;
-
-                let ksz_uk = -XRISM_T_CMB_UK * tau_e * (v_los_eff * inv_c_kms);
-                let sx = sx_raw * (1.0 + 1.5 * sub_boost);
-
-                (y_val, ksz_uk, sx)
+                (
+                    x_kpc,
+                    (x_kpc - sub_cx) * (x_kpc - sub_cx),
+                    (x_eddy + seed_phase).sin(),
+                    (1.9 * x_eddy - 0.7 * seed_phase).cos(),
+                )
             })
             .collect();
 
-        let mut ym = Vec::with_capacity(total_px);
-        let mut km = Vec::with_capacity(total_px);
-        let mut sm = Vec::with_capacity(total_px);
-        for (yv, kv, sv) in rows {
-            ym.push(yv);
-            km.push(kv);
-            sm.push(sv);
-        }
+        // Populate the 3 output maps directly in row-parallel chunks (zero intermediate tuple Vec)
+        let mut ym = vec![0.0_f64; total_px];
+        let mut km = vec![0.0_f64; total_px];
+        let mut sm = vec![0.0_f64; total_px];
+
+        ym.par_chunks_exact_mut(map_size)
+            .zip(km.par_chunks_exact_mut(map_size))
+            .zip(sm.par_chunks_exact_mut(map_size))
+            .enumerate()
+            .for_each(|(py, ((y_row, k_row), s_row))| {
+                let y_kpc = -half_extent_kpc + ((py as f64) + 0.5) * pixel_kpc;
+                let sub_y = y_kpc - sub_cy;
+                let sub_y2 = sub_y * sub_y;
+                let y_eddy = y_kpc * inv_028_r500;
+                let cos_y1 = (y_eddy - 0.5 * seed_phase).cos();
+                let sin_y2 = (1.9 * y_eddy + 0.9 * seed_phase).sin();
+                let y_014 = y_kpc * 0.14;
+                let y_106 = y_kpc * 1.06;
+
+                for (px, &(x_kpc, sub_x2, sin_x1, cos_x2)) in x_table.iter().enumerate() {
+                    // Subtle realistic cluster triaxiality (ellipticity e ~ 0.12)
+                    let xe = x_kpc * 0.94 + y_014;
+                    let ye = -x_kpc * 0.14 + y_106;
+                    let r_proj = (xe * xe + ye * ye).sqrt();
+                    let phi = ye.atan2(xe);
+
+                    // Subtle merger substructure clump at ~0.35 R500 for non-cool-core or sloshing spiral
+                    let sub_boost = sub_amp * (neg_half_inv_sub_sig2 * (sub_x2 + sub_y2)).exp();
+
+                    // Single-pass fused LOS quadrature for tSZ Compton-y, tau_e, and S_X
+                    let (y_raw, tau_raw, sx_raw) =
+                        integrate_sz_and_sx_los(r_proj, rc_kpc, &ne_profile, &kt_profile);
+                    let y_val = y_raw * (1.0 + sub_boost);
+                    let tau_e = tau_raw * (1.0 + 0.5 * sub_boost);
+
+                    // Coherent 2D LOS velocity field: bulk + sloshing dipole + multi-scale turbulent eddies
+                    let r_norm = r_proj * inv_r500;
+                    let spiral_phase = phi + 1.8 * (r_norm + 0.08).ln() + seed_phase;
+                    let v_dipole = v_slosh
+                        * (r_norm / (r_norm + 0.14))
+                        * (-0.45 * r_norm * r_norm).exp()
+                        * spiral_phase.cos();
+                    let eddy1 = sin_x1 * cos_y1;
+                    let eddy2 = cos_x2 * sin_y2;
+                    let v_turb_los = sigma_turb_0 * (0.65 * eddy1 + 0.35 * eddy2);
+                    let v_los_eff = v_bulk_quarter + v_dipole + v_turb_los;
+
+                    y_row[px] = y_val;
+                    k_row[px] = -XRISM_T_CMB_UK * tau_e * (v_los_eff * inv_c_kms);
+                    s_row[px] = sx_raw * (1.0 + 1.5 * sub_boost);
+                }
+            });
         (ym, km, sm)
     };
 
     // Integrate Y_500 = \int_{R <= R_500} y dA [Mpc^2] directly from the 2D Compton-y map
     let pixel_mpc2 = (pixel_kpc * 1e-3) * (pixel_kpc * 1e-3);
-    let mut y500_mpc2 = 0.0_f64;
+    let r500_kpc2 = r500_kpc * r500_kpc;
+    let mut y500_sum = 0.0_f64;
     let mut y_peak = 0.0_f64;
     let mut y_min_pos = f64::INFINITY;
     let mut ksz_abs_max_uk = 0.0_f64;
 
     for py in 0..map_size {
         let y_kpc = -half_extent_kpc + ((py as f64) + 0.5) * pixel_kpc;
+        let y2 = y_kpc * y_kpc;
+        let row = py * map_size;
         for px in 0..map_size {
             let x_kpc = -half_extent_kpc + ((px as f64) + 0.5) * pixel_kpc;
-            let idx = py * map_size + px;
+            let idx = row + px;
             let yv = compton_y_map[idx];
             let kv = ksz_dt_uk_map[idx];
             if yv > y_peak {
@@ -2144,11 +2193,12 @@ pub fn compute_xrism_sz_hydrostatic(
             if kv.abs() > ksz_abs_max_uk {
                 ksz_abs_max_uk = kv.abs();
             }
-            if x_kpc * x_kpc + y_kpc * y_kpc <= r500_kpc * r500_kpc {
-                y500_mpc2 += yv * pixel_mpc2;
+            if x_kpc * x_kpc + y2 <= r500_kpc2 {
+                y500_sum += yv;
             }
         }
     }
+    let y500_mpc2 = y500_sum * pixel_mpc2;
     if !y_min_pos.is_finite() {
         y_min_pos = 1e-9;
     }
@@ -2248,14 +2298,17 @@ fn project_snapshot_sz_maps(
                 if t_k < 5.0e5 {
                     return acc;
                 }
-                let ne = snapshot.electron_density(i);
-                let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
-                if ne <= 0.0 || nh <= 0.0 {
-                    return acc;
-                }
                 let dx = snapshot.x_kpc[i] as f64 - center[0];
                 let dy = snapshot.y_kpc[i] as f64 - center[1];
                 if dx.abs() >= half_extent_kpc || dy.abs() >= half_extent_kpc {
+                    return acc;
+                }
+                let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
+                if nh <= 0.0 {
+                    return acc;
+                }
+                let ne = snapshot.electron_density(i);
+                if ne <= 0.0 {
                     return acc;
                 }
                 let px = (((dx + half_extent_kpc) * inv_pixel_kpc).floor() as isize)
@@ -3569,5 +3622,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_w104b_xrism_sz_golden_parity() {
+        // 1. LOS Compton-y fast sqrt vs strict hypot reference parity (<= 1e-12)
+        let ne0 = 0.025_f64;
+        let rc = 85.0_f64;
+        let beta = 0.65_f64;
+        let kt0 = 6.2_f64;
+        let ne_fn = |r: f64| ne0 * (1.0 + (r / rc).powi(2)).powf(-1.5 * beta);
+        let kt_fn = |r: f64| kt0 * (1.0 + (r / 600.0).powi(2)).powf(-0.2);
+        for &r_proj in &[0.0_f64, 25.0, 150.0, 500.0] {
+            let y_opt = integrate_compton_y_los(r_proj, rc, ne_fn, kt_fn);
+            // Reference using explicit hypot
+            let a = r_proj.hypot(rc).max(1.0);
+            let mut sum_ref = 0.0;
+            for &(sinh_u, cosh_u_du) in los_quad_table() {
+                let r = r_proj.hypot(a * sinh_u);
+                let ig = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * cosh_u_du;
+                if ig.is_finite() {
+                    sum_ref += ig;
+                }
+            }
+            let y_ref = (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * (2.0 * a * sum_ref) * XRISM_KPC_TO_CM;
+            let rel = (y_opt - y_ref).abs() / y_ref.abs().max(1e-30);
+            assert!(rel <= 1e-12, "LOS Compton-y parity drift at R={r_proj}: {rel}");
+        }
+
+        // 2. Polytropic hydrostatic mass profile parity against exact scalar formula (<= 1e-12)
+        //    and 4th-order Lagrange HSE recovery against m_true (< 5e-4 on coarse 24-pt log grid)
+        let r_grid: Vec<f64> = (0..24).map(|i| 15.0 * (1.22_f64).powi(i)).collect();
+        let (ne, kt, m_true) = polytropic_hydrostatic_profile(&r_grid, ne0, kt0, rc, beta, 1.15);
+        for (i, &r) in r_grid.iter().enumerate() {
+            let x2 = (r / rc).powi(2);
+            let df = (1.0 + x2).powf(-1.5 * beta);
+            let n_ref = ne0 * df;
+            let t_ref = kt0 * df.powf(0.15);
+            let slope = -3.0 * beta * 1.15 * x2 / (1.0 + x2);
+            let m_ref = (-(r * XRISM_KPC_TO_CM * t_ref * XRISM_KEV_TO_ERG
+                / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G))
+                * slope
+                / XRISM_MSUN_G)
+                .max(0.0);
+            assert!((ne[i] - n_ref).abs() <= 1e-12 * n_ref.abs().max(1e-30));
+            assert!((kt[i] - t_ref).abs() <= 1e-12 * t_ref.abs().max(1e-30));
+            assert!((m_true[i] - m_ref).abs() <= 1e-12 * m_ref.abs().max(1e-30));
+        }
+        let m_hse = compute_hse_mass_profile(&r_grid, &ne, &kt);
+        for i in 2..(r_grid.len() - 2) {
+            let rel = (m_hse[i] - m_true[i]).abs() / m_true[i].abs().max(1e-30);
+            assert!(rel < 5e-4, "HSE mass mismatch at i={i}: {rel}");
+        }
+
+        // 3. Row-parallel 2D tSZ/kSZ/SX map & Fe-K spectrum determinism + parity
+        let sz_req = XrismSzHydrostaticRequest {
+            preset: XrismClusterPreset::Perseus,
+            map_size: 48,
+            n_radial_bins: 24,
+            ..Default::default()
+        };
+        let sz_a = compute_xrism_sz_hydrostatic(None, &sz_req);
+        let sz_b = compute_xrism_sz_hydrostatic(None, &sz_req);
+        assert_eq!(sz_a.compton_y_map.len(), 48 * 48);
+        assert!((sz_a.y500_mpc2 - sz_b.y500_mpc2).abs() <= 1e-12 * sz_a.y500_mpc2.abs().max(1e-30));
+        for (a, b) in sz_a.ksz_dt_uk_map.iter().zip(sz_b.ksz_dt_uk_map.iter()) {
+            assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0));
+        }
+
+        let spec = synthesize_xrism_fe_k_spectrum(None, &XrismSpectrumRequest::default());
+        assert!(spec.total_counts > 1000.0);
+        assert!(spec.fwhm_recovery_error_pct < 5.0);
     }
 }
