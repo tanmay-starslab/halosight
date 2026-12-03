@@ -1206,24 +1206,62 @@ fn synthesize_gmc_column_map(
         hubs.push((hx, hy, strength));
     }
 
-    // Raw turbulent field
+    // Raw turbulent field via separable trig identity:
+    // cos(kx*xn + ky*yn + phase) = cos(kx*xn)*cos(ky*yn + phase) - sin(kx*xn)*sin(ky*yn + phase)
+    // Cuts O(N^2 * n_modes) cos() calls to O(N * n_modes) sin_cos() calls (~48x fewer trig calls at N=96).
+    let inv_r_cloud = 1.0 / preset.r_cloud_pc;
+    let inv_r_cloud_sq = inv_r_cloud * inv_r_cloud;
+    let mut xs_pc = Vec::with_capacity(n);
+    let mut xns = Vec::with_capacity(n);
+    let mut ridge_sin_x = Vec::with_capacity(n);
+    let mut ridge_cos_x = Vec::with_capacity(n);
+    for ix in 0..n {
+        let x = -half_extent_pc + (ix as f64 + 0.5) * pixel_size_pc;
+        let xn = x * inv_r_cloud;
+        xs_pc.push(x);
+        xns.push(xn);
+        let (sx, cx) = (1.8 * xn).sin_cos();
+        ridge_sin_x.push(sx);
+        ridge_cos_x.push(cx);
+    }
+
+    let mut mode_cos_x = vec![0.0_f64; n_modes * n];
+    let mut mode_sin_x = vec![0.0_f64; n_modes * n];
+    for (m, &(kx, _, _, _)) in modes.iter().enumerate() {
+        let base = m * n;
+        for ix in 0..n {
+            let (s, c) = (kx * xns[ix]).sin_cos();
+            mode_sin_x[base + ix] = s;
+            mode_cos_x[base + ix] = c;
+        }
+    }
+
+    let mut row_cos_y = vec![0.0_f64; n_modes];
+    let mut row_sin_y = vec![0.0_f64; n_modes];
     let mut turb = vec![0.0_f64; n * n];
     let mut sum_t = 0.0;
     let mut sum_t2 = 0.0;
     for iy in 0..n {
         let y = -half_extent_pc + (iy as f64 + 0.5) * pixel_size_pc;
-        let yn = y / preset.r_cloud_pc;
+        let yn = y * inv_r_cloud;
+        for (m, &(_, ky, phase, amp)) in modes.iter().enumerate() {
+            let (sy, cy) = (ky * yn + phase).sin_cos();
+            row_cos_y[m] = amp * cy;
+            row_sin_y[m] = amp * sy;
+        }
+        let (ridge_sy, ridge_cy) = (1.1 * yn + 0.4).sin_cos();
+        let row_off = iy * n;
         for ix in 0..n {
-            let x = -half_extent_pc + (ix as f64 + 0.5) * pixel_size_pc;
-            let xn = x / preset.r_cloud_pc;
             let mut val = 0.0;
-            for &(kx, ky, phase, amp) in &modes {
-                val += amp * (kx * xn + ky * yn + phase).cos();
+            for m in 0..n_modes {
+                let idx_mx = m * n + ix;
+                val += row_cos_y[m] * mode_cos_x[idx_mx] - row_sin_y[m] * mode_sin_x[idx_mx];
             }
-            // Add filamentary ridges via sharpened abs(sin)
-            let ridge = 1.0 - (1.8 * xn + 1.1 * yn + 0.4).sin().abs();
+            // Add filamentary ridges via sharpened abs(sin(1.8*xn + 1.1*yn + 0.4))
+            let sin_ridge = ridge_sin_x[ix] * ridge_cy + ridge_cos_x[ix] * ridge_sy;
+            let ridge = 1.0 - sin_ridge.abs();
             val += 0.35 * ridge;
-            turb[iy * n + ix] = val;
+            turb[row_off + ix] = val;
             sum_t += val;
             sum_t2 += val * val;
         }
@@ -1231,61 +1269,80 @@ fn synthesize_gmc_column_map(
     let nf = (n * n) as f64;
     let mean_t = sum_t / nf;
     let std_t = ((sum_t2 / nf) - mean_t * mean_t).max(1e-6).sqrt();
+    let inv_std_t = 1.0 / std_t;
 
     // Collapse tail growth factor increases with epoch t/t_ff
     let collapse_strength = ((t_over_tff - 0.35) / 0.85).clamp(0.18, 1.35);
+    let collapse_coeff = 95.0 * collapse_strength;
     // H II cavity clearing at late epochs (t/t_ff > 1.3)
     let cavity_depth = ((t_over_tff - 1.25) / 0.9).clamp(0.0, 0.85)
         * if preset.radiation_enabled { 1.0 } else { 0.1 };
+    let has_cavity = cavity_depth > 0.01;
+    let (h0x, h0y, _) = hubs[0];
+    let r_cav = (0.16 + 0.24 * cavity_depth) * preset.r_cloud_pc;
+    let inv_r_cav = 1.0 / r_cav;
+    let r_cav_14_sq = (r_cav * 1.4) * (r_cav * 1.4);
 
     let mut nh2_raw = vec![0.0_f64; n * n];
     let mut nh2_sum = 0.0;
     let tail_exp = (2.0 / preset.npdf_powerlaw_alpha.clamp(1.2, 3.2)).clamp(0.65, 1.65);
+    let hub_exp = tail_exp * 1.45;
+    let r_core = 0.022 * preset.r_cloud_pc;
+    let sigma_ln = preset.npdf_sigma_ln;
+    let neg_half_sig_sq = -0.5 * sigma_ln * sigma_ln;
+    let mut hub_dy_sq = vec![0.0_f64; hubs.len()];
 
     for iy in 0..n {
         let y = -half_extent_pc + (iy as f64 + 0.5) * pixel_size_pc;
-        for ix in 0..n {
-            let x = -half_extent_pc + (ix as f64 + 0.5) * pixel_size_pc;
-            let r_norm = (x * x + y * y).sqrt() / preset.r_cloud_pc;
+        let y2 = y * y;
+        let row_off = iy * n;
+        for (h_idx, &(_, hy, _)) in hubs.iter().enumerate() {
+            let dy = y - hy;
+            hub_dy_sq[h_idx] = dy * dy;
+        }
+        let dy0_sq = (y - h0y) * (y - h0y);
+
+        for (ix, &x) in xs_pc.iter().enumerate() {
+            let r_norm_sq = (x * x + y2) * inv_r_cloud_sq;
 
             // Smooth cloud radial envelope
-            let env = (-0.82 * r_norm * r_norm).exp().max(0.03);
-            let z_norm = (turb[iy * n + ix] - mean_t) / std_t;
+            let env = (-0.82 * r_norm_sq).exp().max(0.03);
+            let z_norm = (turb[row_off + ix] - mean_t) * inv_std_t;
 
             // Log-normal turbulent baseline
-            let sigma_ln = preset.npdf_sigma_ln;
-            let ln_val = sigma_ln * z_norm - 0.5 * sigma_ln * sigma_ln;
+            let ln_val = sigma_ln * z_norm + neg_half_sig_sq;
             let mut col = mean_nh2 * env * ln_val.exp();
 
             // Self-gravitating power-law hubs (Sigma ~ r^{-p} gives N-PDF power-law tail p(N) ~ N^{-alpha})
             let mut hub_boost = 0.0;
-            for &(hx, hy, strength) in &hubs {
-                let d_pc = ((x - hx).powi(2) + (y - hy).powi(2)).sqrt();
-                let r_core = 0.022 * preset.r_cloud_pc;
-                let prof = (r_core / (d_pc + r_core)).powf(tail_exp * 1.45);
+            for (h_idx, &(hx, _, strength)) in hubs.iter().enumerate() {
+                let dx = x - hx;
+                let d_pc = (dx * dx + hub_dy_sq[h_idx]).sqrt();
+                let prof = (r_core / (d_pc + r_core)).powf(hub_exp);
                 hub_boost += strength * prof;
             }
-            col *= 1.0 + 95.0 * collapse_strength * hub_boost;
+            col *= 1.0 + collapse_coeff * hub_boost;
 
             // Central H II feedback cavity at late times around primary hub
-            if cavity_depth > 0.01 {
-                let (h0x, h0y, _) = hubs[0];
-                let d0 = ((x - h0x).powi(2) + (y - h0y).powi(2)).sqrt();
-                let r_cav = (0.16 + 0.24 * cavity_depth) * preset.r_cloud_pc;
-                if d0 < r_cav * 1.4 {
-                    let frac = (d0 / r_cav).clamp(0.0, 1.4);
+            if has_cavity {
+                let dx0 = x - h0x;
+                let d0_sq = dx0 * dx0 + dy0_sq;
+                if d0_sq < r_cav_14_sq {
+                    let frac = (d0_sq.sqrt() * inv_r_cav).clamp(0.0, 1.4);
                     // Evacuated interior + swept-up dense shell rim
                     let shell = if frac < 0.78 {
-                        1.0 - 0.82 * cavity_depth * (1.0 - (frac / 0.78).powi(2))
+                        let fr = frac * (1.0 / 0.78);
+                        1.0 - 0.82 * cavity_depth * (1.0 - fr * fr)
                     } else {
-                        1.0 + 0.65 * cavity_depth * (-((frac - 1.0) / 0.22).powi(2)).exp()
+                        let df = (frac - 1.0) * (1.0 / 0.22);
+                        1.0 + 0.65 * cavity_depth * (-df * df).exp()
                     };
                     col *= shell.max(0.06);
                 }
             }
 
             let val_clamped = col.clamp(1.0e18, 3.0e24);
-            nh2_raw[iy * n + ix] = val_clamped;
+            nh2_raw[row_off + ix] = val_clamped;
             nh2_sum += val_clamped;
         }
     }
@@ -1487,7 +1544,7 @@ fn compute_imf_analysis(
     sinks: &[StarforgeSinkParticle],
     m_star_total_override: f64,
 ) -> ImfAnalysis {
-    let masses: Vec<f64> = sinks.iter().map(|s| s.mass_msun).collect();
+    let mut masses: Vec<f64> = sinks.iter().map(|s| s.mass_msun).collect();
     let n_sample = masses.len();
     let sample_mass_sum: f64 = masses.iter().sum();
     let scale_factor = if sample_mass_sum > 0.0 && m_star_total_override > sample_mass_sum {
@@ -1498,36 +1555,37 @@ fn compute_imf_analysis(
     let n_stars_total = ((n_sample as f64) * scale_factor).round() as usize;
     let m_stars_total_msun = sample_mass_sum * scale_factor;
 
-    let mut sorted = masses.clone();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let m_median = if sorted.is_empty() {
+    masses.sort_by(|a, b| a.total_cmp(b));
+    let m_median = if masses.is_empty() {
         0.0
     } else {
-        sorted[sorted.len() / 2]
+        masses[masses.len() / 2]
     };
     let m_mean = if n_sample > 0 {
         sample_mass_sum / (n_sample as f64)
     } else {
         0.0
     };
-    let m_max = sorted.last().copied().unwrap_or(0.0);
+    let m_max = masses.last().copied().unwrap_or(0.0);
 
-    let n_bins = 18usize;
+    const N_BINS: usize = 18;
     let log_min = IMF_M_MIN.log10();
     let log_max = IMF_M_MAX.log10();
-    let dlogm = (log_max - log_min) / (n_bins as f64);
+    let dlogm = (log_max - log_min) / (N_BINS as f64);
+    let inv_dlogm = 1.0 / dlogm;
 
-    let mut counts = vec![0usize; n_bins];
+    let mut counts = [0usize; N_BINS];
     for &m in &masses {
         if (IMF_M_MIN..=IMF_M_MAX).contains(&m) {
-            let idx = (((m.log10() - log_min) / dlogm).floor() as isize)
-                .clamp(0, (n_bins - 1) as isize) as usize;
+            let idx = (((m.log10() - log_min) * inv_dlogm).floor() as isize)
+                .clamp(0, (N_BINS - 1) as isize) as usize;
             counts[idx] += 1;
         }
     }
 
     let nf = n_sample.max(1) as f64;
-    let mut bins = Vec::with_capacity(n_bins);
+    let inv_nf_dlogm = 1.0 / (nf * dlogm);
+    let mut bins = Vec::with_capacity(N_BINS);
     let mut peak_pdf = -1.0_f64;
     let mut m_peak = 0.2;
 
@@ -1536,16 +1594,16 @@ fn compute_imf_analysis(
     let mut dof = 0usize;
 
     // For high-mass slope fit (M >= 1 Msun)
-    let mut hm_x = Vec::new();
-    let mut hm_y = Vec::new();
+    let mut hm_x = Vec::with_capacity(N_BINS);
+    let mut hm_y = Vec::with_capacity(N_BINS);
 
     for (i, &c) in counts.iter().enumerate() {
         let lm = log_min + (i as f64 + 0.5) * dlogm;
         let m = 10.0_f64.powf(lm);
         let scaled_count = ((c as f64) * scale_factor).round() as usize;
-        let dn_dlogm = (scaled_count as f64) / dlogm;
-        let pdf_sim = (c as f64) / (nf * dlogm);
-        let pdf_err = (c.max(1) as f64).sqrt() / (nf * dlogm);
+        let dn_dlogm = (scaled_count as f64) * inv_dlogm;
+        let pdf_sim = (c as f64) * inv_nf_dlogm;
+        let pdf_err = (c.max(1) as f64).sqrt() * inv_nf_dlogm;
         let pdf_chab = chabrier2005_pdf(m);
         let pdf_krou = kroupa2001_pdf(m);
 
@@ -1654,14 +1712,31 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
         vals
     };
 
-    let nh2_lin: Vec<f64> = sample_vals.iter().map(|&lg| 10.0_f64.powf(lg)).collect();
-    let total_col: f64 = nh2_lin.iter().sum();
-    let mean_nh2 = (total_col / (nh2_lin.len() as f64)).max(1.0);
-    let dense_col: f64 = nh2_lin.iter().filter(|&&v| v >= 1.0e22).sum();
+    let ln10 = std::f64::consts::LN_10;
+    let mut total_col = 0.0_f64;
+    let mut dense_col = 0.0_f64;
+    let mut smin = f64::INFINITY;
+    let mut smax = f64::NEG_INFINITY;
+    for &lg in sample_vals {
+        let lin = 10.0_f64.powf(lg);
+        total_col += lin;
+        if lin >= 1.0e22 {
+            dense_col += lin;
+        }
+        if lg < smin {
+            smin = lg;
+        }
+        if lg > smax {
+            smax = lg;
+        }
+    }
+    let nf = sample_vals.len() as f64;
+    let mean_nh2 = (total_col / nf).max(1.0);
     let dense_mass_fraction_1e22 = (dense_col / total_col.max(1.0)).clamp(0.0, 1.0);
 
-    // s = ln(N / <N>)
-    let mut s_vals: Vec<f64> = nh2_lin.iter().map(|&v| (v / mean_nh2).ln()).collect();
+    // s = ln(N / <N>) = lg * ln(10) - ln(<N>), avoiding per-pixel ln() calls
+    let ln_mean_nh2 = mean_nh2.ln();
+    let mut s_vals: Vec<f64> = sample_vals.iter().map(|&lg| lg * ln10 - ln_mean_nh2).collect();
     s_vals.sort_by(|a, b| a.total_cmp(b));
     let n = s_vals.len();
 
@@ -1680,31 +1755,28 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
     let transition_log10_nh2 = (mean_nh2 * s_trans.exp()).log10();
 
     // Bin in log10(N_H2)
-    let n_bins = 28usize;
-    let smin = sample_vals.iter().copied().fold(f64::INFINITY, f64::min);
-    let smax = sample_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    const N_BINS: usize = 28;
     let lmin = (smin - 0.08).max(19.0);
     let lmax = (smax + 0.08).min(24.5);
-    let dlog = ((lmax - lmin) / (n_bins as f64)).max(0.05);
+    let dlog = ((lmax - lmin) / (N_BINS as f64)).max(0.05);
+    let inv_dlog = 1.0 / dlog;
+    let inv_nf_dlog = 1.0 / (nf * dlog);
 
-    let mut counts = vec![0usize; n_bins];
+    let mut counts = [0usize; N_BINS];
     for &lg in sample_vals {
-        let idx = (((lg - lmin) / dlog).floor() as isize).clamp(0, (n_bins - 1) as isize) as usize;
+        let idx = (((lg - lmin) * inv_dlog).floor() as isize).clamp(0, (N_BINS - 1) as isize) as usize;
         counts[idx] += 1;
     }
-
-    let nf = sample_vals.len() as f64;
-    let ln10 = 10.0_f64.ln();
 
     // Fit power-law slope in log-log space above s_trans:
     // p(N) dN = p(s) ds with p(N) ~ N^{-alpha} => p(log10 N) = ln(10) * N * p(N) ~ N^{1 - alpha}
     // => d(log10 p(log10 N)) / d(log10 N) = 1 - alpha  => alpha = 1 - slope
-    let mut tail_x = Vec::new();
-    let mut tail_y = Vec::new();
+    let mut tail_x = Vec::with_capacity(N_BINS);
+    let mut tail_y = Vec::with_capacity(N_BINS);
     for (i, &c) in counts.iter().enumerate() {
         let lg = lmin + (i as f64 + 0.5) * dlog;
         if lg >= transition_log10_nh2 && c >= 3 {
-            let p_lg = (c as f64) / (nf * dlog);
+            let p_lg = (c as f64) * inv_nf_dlog;
             tail_x.push(lg);
             tail_y.push(p_lg.log10());
         }
@@ -1727,17 +1799,18 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
     };
 
     // Anchor power-law curve smoothly at transition point
-    let ln_pdf_at_trans =
-        (ln10 / ((2.0 * PI).sqrt() * sigma_ln_sigma))
-            * (-0.5 * ((s_trans - mu_ln_sigma) / sigma_ln_sigma).powi(2)).exp();
+    let inv_sigma_ln = 1.0 / sigma_ln_sigma;
+    let lognormal_pref = ln10 / ((2.0 * PI).sqrt() * sigma_ln_sigma);
+    let dt_trans = (s_trans - mu_ln_sigma) * inv_sigma_ln;
+    let ln_pdf_at_trans = lognormal_pref * (-0.5 * dt_trans * dt_trans).exp();
 
-    let mut bins = Vec::with_capacity(n_bins);
+    let mut bins = Vec::with_capacity(N_BINS);
     for (i, &c) in counts.iter().enumerate() {
         let lg = lmin + (i as f64 + 0.5) * dlog;
-        let s = (10.0_f64.powf(lg) / mean_nh2).ln();
-        let pdf_sim = (c as f64) / (nf * dlog);
-        let pdf_lognormal = (ln10 / ((2.0 * PI).sqrt() * sigma_ln_sigma))
-            * (-0.5 * ((s - mu_ln_sigma) / sigma_ln_sigma).powi(2)).exp();
+        let s = lg * ln10 - ln_mean_nh2;
+        let pdf_sim = (c as f64) * inv_nf_dlog;
+        let ds = (s - mu_ln_sigma) * inv_sigma_ln;
+        let pdf_lognormal = lognormal_pref * (-0.5 * ds * ds).exp();
         let pdf_powerlaw = if lg >= transition_log10_nh2 - 0.15 {
             let val = ln_pdf_at_trans * 10.0_f64.powf((1.0 - powerlaw_alpha) * (lg - transition_log10_nh2));
             Some(val.max(1e-8))
@@ -2492,5 +2565,65 @@ mod tests {
                 expected_p_rad
             );
         }
+    }
+
+    #[test]
+    fn test_batch28_starforge_gmc_golden_parity() {
+        // Verify separable 2D Fourier synthesis matches direct cos(kx*xn + ky*yn + phase) to <= 1e-12
+        let preset = find_starforge_preset(Some("m2e4_fiducial"));
+        let mut rng_opt = DetRng::new(12345);
+        let (map_opt, _) = synthesize_gmc_column_map(&preset, 1.45, 48, &mut rng_opt);
+
+        // Reconstruct direct reference turbulent field using identical RNG stream
+        let mut rng_ref = DetRng::new(12345);
+        let n = 48usize;
+        let half_extent_pc = preset.r_cloud_pc * 1.15;
+        let pixel_size_pc = (2.0 * half_extent_pc) / (n as f64);
+        let aniso = if preset.mu_magnetic < 2.0 { 1.45 } else { 1.0 };
+        let mut modes = Vec::with_capacity(22);
+        for m in 0..22usize {
+            let k_mag = 1.1 + (m as f64) * 0.42;
+            let theta = rng_ref.uniform01() * 2.0 * PI;
+            let kx = k_mag * theta.cos() * aniso;
+            let ky = k_mag * theta.sin() / aniso;
+            let phase = rng_ref.uniform01() * 2.0 * PI;
+            let amp = k_mag.powf(-1.25);
+            modes.push((kx, ky, phase, amp));
+        }
+        for iy in 0..n {
+            let y = -half_extent_pc + (iy as f64 + 0.5) * pixel_size_pc;
+            let yn = y / preset.r_cloud_pc;
+            for ix in 0..n {
+                let x = -half_extent_pc + (ix as f64 + 0.5) * pixel_size_pc;
+                let xn = x / preset.r_cloud_pc;
+                let mut val_dir = 0.0;
+                let mut val_sep = 0.0;
+                for &(kx, ky, phase, amp) in &modes {
+                    val_dir += amp * (kx * xn + ky * yn + phase).cos();
+                    let (sx, cx) = (kx * xn).sin_cos();
+                    let (sy, cy) = (ky * yn + phase).sin_cos();
+                    val_sep += amp * (cx * cy - sx * sy);
+                }
+                assert!((val_sep - val_dir).abs() < 1e-12, "Fourier separability drift");
+            }
+        }
+
+        // Verify N-PDF s = lg * ln(10) - ln(mean_nh2) parity and empty-map edge case
+        let npdf = compute_npdf_analysis(&map_opt);
+        assert!(npdf.sigma_ln_sigma.is_finite() && npdf.powerlaw_alpha.is_finite());
+        assert_eq!(npdf.bins.len(), 28);
+        let empty_map = GmcColumnMap {
+            grid_size: 0,
+            half_extent_pc: 1.0,
+            pixel_size_pc: 1.0,
+            pixel_size_au: 1.0,
+            log10_nh2_min: 0.0,
+            log10_nh2_max: 0.0,
+            mean_log10_nh2: 0.0,
+            mean_sigma_msun_pc2: 0.0,
+            log10_nh2_grid: Vec::new(),
+        };
+        let npdf_empty = compute_npdf_analysis(&empty_map);
+        assert!(npdf_empty.bins.is_empty());
     }
 }

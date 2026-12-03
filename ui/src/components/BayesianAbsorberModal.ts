@@ -373,6 +373,13 @@ export class BayesianAbsorberModal {
 
   private running = false;
   private comparing = false;
+  private destroyed = false;
+  private presetsAbortController: AbortController | null = null;
+  private inferAbortController: AbortController | null = null;
+  private compareAbortController: AbortController | null = null;
+  private presetsSeq = 0;
+  private inferSeq = 0;
+  private compareSeq = 0;
   private result: BayesianInferResult | null = null;
   private comparison: ModelComparisonResult | null = null;
   private hoverCell: { row: number; col: number; xVal: number; yVal: number; info: string } | null =
@@ -475,8 +482,21 @@ export class BayesianAbsorberModal {
       this._bindRovingTablists();
   }
 
+  private abortPendingRequests(): void {
+    this.presetsSeq += 1;
+    this.inferSeq += 1;
+    this.compareSeq += 1;
+    this.presetsAbortController?.abort();
+    this.presetsAbortController = null;
+    this.inferAbortController?.abort();
+    this.inferAbortController = null;
+    this.compareAbortController?.abort();
+    this.compareAbortController = null;
+  }
+
   close(options?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -862,16 +882,29 @@ export class BayesianAbsorberModal {
   }
 
   private async fetchPresets(): Promise<void> {
+    if (this.destroyed) return;
+    this.presetsAbortController?.abort();
+    const controller = new AbortController();
+    this.presetsAbortController = controller;
+    const seq = ++this.presetsSeq;
     try {
-      const resp = await fetch(`${API_BASE}/api/bayes/presets`);
+      const resp = await fetch(`${API_BASE}/api/bayes/presets`, {
+        signal: controller.signal,
+      });
+      if (this.destroyed || controller.signal.aborted || seq !== this.presetsSeq) return;
       if (!resp.ok) return;
       const data = (await resp.json()) as { presets?: AbsorberPreset[] };
+      if (this.destroyed || controller.signal.aborted || seq !== this.presetsSeq) return;
       if (Array.isArray(data.presets) && data.presets.length > 0) {
         this.presets = data.presets;
         this.renderPresetBar();
       }
     } catch {
       // Keep fallback presets
+    } finally {
+      if (this.presetsAbortController === controller) {
+        this.presetsAbortController = null;
+      }
     }
   }
 
@@ -1072,6 +1105,10 @@ export class BayesianAbsorberModal {
     this.runBtn.disabled = true;
     this.setStatus('Sampling CLOUDY posterior (Goodman-Weare MCMC)...', 'busy');
 
+    this.inferAbortController?.abort();
+    const controller = new AbortController();
+    this.inferAbortController = controller;
+    const seq = ++this.inferSeq;
     try {
       const payload = {
         observations: this.observations,
@@ -1092,12 +1129,15 @@ export class BayesianAbsorberModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.inferSeq) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as BayesianInferResult;
+      if (this.destroyed || controller.signal.aborted || seq !== this.inferSeq) return;
       this.result = data;
       if (data.evidence_summary && !this.comparison) {
         this.updateBayesFactorCard(data.evidence_summary);
@@ -1109,25 +1149,37 @@ export class BayesianAbsorberModal {
         `${data.model_label} | R̂max ${data.diagnostics.max_r_hat.toFixed(3)} | ${data.elapsed_ms.toFixed(0)} ms`,
         'ok',
       );
-      requestAnimationFrame(() => this.redrawActiveCanvas());
+      requestAnimationFrame(() => {
+        if (!this.destroyed && this.openState) this.redrawActiveCanvas();
+      });
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.inferSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Error: ${msg}`, 'err');
       this.opts.onNotify?.('Bayesian inference failed', msg);
     } finally {
+      if (this.inferAbortController === controller) {
+        this.inferAbortController = null;
+      }
       this.running = false;
-      this.runBtn.disabled = false;
+      if (!this.destroyed) {
+        this.runBtn.disabled = false;
+      }
     }
   }
 
   async runModelComparison(switchToTab: boolean): Promise<void> {
-    if (this.comparing) return;
+    if (this.comparing || this.destroyed) return;
     this.comparing = true;
     this.compareBtn.disabled = true;
     if (switchToTab) {
       this.switchTab('evidence');
     }
     this.setStatus('Running 4-model Skilling Nested Sampling (ln Z)...', 'busy');
+    this.compareAbortController?.abort();
+    const controller = new AbortController();
+    this.compareAbortController = controller;
+    const seq = ++this.compareSeq;
     try {
       const resp = await fetch(`${API_BASE}/api/bayes/model-compare`, {
         method: 'POST',
@@ -1141,23 +1193,34 @@ export class BayesianAbsorberModal {
           seed: this.seed,
           system_name: this.systemName,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.compareSeq) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const cmp = (await resp.json()) as ModelComparisonResult;
+      if (this.destroyed || controller.signal.aborted || seq !== this.compareSeq) return;
       this.comparison = cmp;
       this.updateBayesFactorCard(cmp);
       this.renderEvidenceTable();
       this.setStatus(`Nested Sampling complete (${cmp.elapsed_ms.toFixed(0)} ms)`, 'ok');
-      requestAnimationFrame(() => this.redrawActiveCanvas());
+      requestAnimationFrame(() => {
+        if (!this.destroyed && this.openState) this.redrawActiveCanvas();
+      });
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.compareSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Comparison error: ${msg}`, 'err');
     } finally {
+      if (this.compareAbortController === controller) {
+        this.compareAbortController = null;
+      }
       this.comparing = false;
-      this.compareBtn.disabled = false;
+      if (!this.destroyed) {
+        this.compareBtn.disabled = false;
+      }
     }
   }
 
@@ -2378,8 +2441,10 @@ export class BayesianAbsorberModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
+    this.abortPendingRequests();
     this.focusTrap.destroy();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;

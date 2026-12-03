@@ -631,7 +631,20 @@ export class MsaexpToolkitModal {
     await this.runFit();
   }
 
+  private destroyed = false;
+  private statusAbortController: AbortController | null = null;
+  private runAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.activeRequestSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+  }
+
   public close(): void {
+    this.abortPendingRequests();
     this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -645,7 +658,10 @@ export class MsaexpToolkitModal {
   }
 
   public destroy(): void {
+    this.destroyed = true;
+    this.abortPendingRequests();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     window.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserverSpec?.disconnect();
     this.resizeObserverPz?.disconnect();
@@ -928,10 +944,17 @@ export class MsaexpToolkitModal {
   }
 
   private async fetchBridgeStatus(): Promise<void> {
+    if (this.destroyed) return;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/msaexp/status`);
-      if (!resp.ok) return;
+      const resp = await fetch(`${API_BASE}/api/toolkits/msaexp/status`, {
+        signal: controller.signal,
+      });
+      if (this.destroyed || controller.signal.aborted || !resp.ok) return;
       const data = (await resp.json()) as MsaexpBridgeStatus;
+      if (this.destroyed || controller.signal.aborted) return;
       this.bridgeStatus = data;
       const pill = this.el?.querySelector<HTMLElement>('[data-slot="bridge-pill"]');
       if (pill) {
@@ -942,10 +965,18 @@ export class MsaexpToolkitModal {
       }
     } catch {
       // Non-fatal offline check
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
   public async runFit(): Promise<void> {
+    if (this.destroyed) return;
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
     const seq = ++this.activeRequestSeq;
     this.setStatusMessage('Running JWST NIRSpec MSA extraction and redshift template fit...');
     try {
@@ -953,22 +984,29 @@ export class MsaexpToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.state),
+        signal: controller.signal,
       });
-      if (seq !== this.activeRequestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
       if (!resp.ok) {
         const errText = await resp.text();
+        if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
         this.setStatusMessage(`Fit failed (${resp.status}): ${errText}`);
         return;
       }
       const data = (await resp.json()) as MsaexpToolkitResponse;
+      if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
       this.lastResult = data;
       this.renderResults(data);
       this.setStatusMessage(
         `Converged: ${data.grating_label}, z_spec = ${data.z_spec.toFixed(4)} +/- ${data.z_err.toFixed(4)}`,
       );
     } catch (err) {
-      if (seq !== this.activeRequestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;
       this.setStatusMessage(`Network error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
     }
   }
 
