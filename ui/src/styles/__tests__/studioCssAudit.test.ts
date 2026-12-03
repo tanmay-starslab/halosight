@@ -82,6 +82,11 @@ const spectraInspectorBarCss = readFileSync(resolve(process.cwd(), 'src/styles/s
 const paletteCardShellCss = readFileSync(resolve(process.cwd(), 'src/styles/palette-card-shell.css'), 'utf8');
 const explorerModeShellCss = readFileSync(resolve(process.cwd(), 'src/styles/explorer-mode-shell.css'), 'utf8');
 const labModalScrollabilityCss = readFileSync(resolve(process.cwd(), 'src/styles/lab-modal-scrollability.css'), 'utf8');
+const modalBackdropShellCss = readFileSync(resolve(process.cwd(), 'src/styles/modal-backdrop-shell.css'), 'utf8');
+const accentThemesOptionalCss = readFileSync(resolve(process.cwd(), 'src/styles/accent-themes-optional.css'), 'utf8');
+const modalTableScrollMarginsCss = readFileSync(resolve(process.cwd(), 'src/styles/modal-table-scroll-margins.css'), 'utf8');
+const spectraDockPopoverControlsCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-dock-popover-controls.css'), 'utf8');
+const ionZoomExportGlassCss = readFileSync(resolve(process.cwd(), 'src/styles/ion-zoom-export-glass.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -173,6 +178,11 @@ const allModalCss = [
   paletteCardShellCss,
   explorerModeShellCss,
   labModalScrollabilityCss,
+  modalBackdropShellCss,
+  accentThemesOptionalCss,
+  modalTableScrollMarginsCss,
+  spectraDockPopoverControlsCss,
+  ionZoomExportGlassCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -433,8 +443,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(msRatio >= 4.5, `Expected >= 4.5:1 for Light Mode .ms-header-icon, got ${msRatio.toFixed(2)}:1`);
   });
 
-  it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in studio.css', () => {
-    const modalCard = extractRuleBody(studioCss, '.modal-card');
+  it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in modal-backdrop-shell.css', () => {
+    const modalCard = extractRuleBody(modalBackdropShellCss, '.modal-card');
     assert.match(modalCard, /background:\s*var\(--bg-surface-solid\);/);
     assert.match(modalCard, /color:\s*var\(--text-primary\);/);
     assert.match(modalCard, /border:\s*1px solid var\(--border-strong\);/);
@@ -442,7 +452,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(modalCard, /box-shadow:\s*var\(--shadow-modal\);/);
     assert.match(modalCard, /overflow:\s*hidden;/);
 
-    const modalHeader = extractRuleBody(studioCss, '.modal-card > .modal-header');
+    const modalHeader = extractRuleBody(modalBackdropShellCss, '.modal-card > .modal-header');
     assert.match(modalHeader, /background:\s*var\(--bg-chrome\);/);
     assert.match(modalHeader, /padding:\s*12px 16px;/);
     assert.match(modalHeader, /border-bottom:\s*1px solid var\(--border-hairline\);/);
@@ -672,7 +682,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('unifies modal/popover z-indices across studio.css and all component stylesheets on the monotonic scale', () => {
-    assert.match(extractRuleBody(studioCss, '.modal-overlay'), /z-index:\s*var\(--z-modal\);/);
+    assert.match(extractRuleBody(modalBackdropShellCss, '.modal-overlay'), /z-index:\s*var\(--z-modal\);/);
 
     const ramsesSrc = readFileSync(
       resolve(process.cwd(), 'src/components/RamsesToolkitModal.ts'),
@@ -1652,6 +1662,80 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(
       studioCss.includes('.spectra-inspector-bar[hidden]'),
       'Expected .spectra-inspector-bar[hidden] hidden-state guard to remain in studio.css',
+    );
+  });
+
+  it('keeps Wave-109F lazy modal-shell, accent-theme, table-scroll, dock-popover, and glass stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const staticPairs: Array<[string, string, string, string]> = [
+      ['src/components/SettingsModal.ts', '../styles/accent-themes-optional.css', accentThemesOptionalCss, "[data-theme='dark'][data-accent-theme='solar']:not([data-cvd='true'])"],
+      ['src/components/AnalysisView.ts', '../styles/modal-table-scroll-margins.css', modalTableScrollMarginsCss, '.tng-table-wrap'],
+      ['src/components/AskChatDrawer.ts', '../styles/modal-table-scroll-margins.css', modalTableScrollMarginsCss, '.tng-table-wrap'],
+      ['src/components/IonZoomModal.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+      ['src/components/ExportModal.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+      ['src/components/PerfHud.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of staticPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    const dynamicPairs: Array<[string, string, string, string]> = [
+      ['src/state/modalManager.ts', '../styles/modal-backdrop-shell.css', modalBackdropShellCss, '.modal-backdrop'],
+      ['src/state/modalManager.ts', '../styles/modal-table-scroll-margins.css', modalTableScrollMarginsCss, '.tng-table-wrap'],
+      ['src/state/settingsStore.ts', '../styles/accent-themes-optional.css', accentThemesOptionalCss, "[data-theme='dark'][data-accent-theme='solar']:not([data-cvd='true'])"],
+      ['src/components/SpectraPane.ts', '../styles/spectra-dock-popover-controls.css', spectraDockPopoverControlsCss, '.field-chip'],
+      ['src/components/TopHeader.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of dynamicPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import('${cssImport}')`),
+        `Expected ${componentRel} to dynamically import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Eager display:none guard must remain in studio.css so unstyled modal backdrops never flash even if .open is added before modal-backdrop-shell.css finishes loading
+    assert.ok(
+      studioCss.includes('.modal-backdrop,\n.modal-overlay,\n.modal-overlay[hidden] {\n  display: none;\n}'),
+      'Expected eager .modal-backdrop / .modal-overlay display:none guard to remain in studio.css',
     );
   });
 });

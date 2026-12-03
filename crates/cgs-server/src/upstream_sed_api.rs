@@ -448,7 +448,16 @@ async fn invoke_worker(
 }
 
 /// `GET /api/upstream-sed/status`
-pub async fn upstream_sed_status_handler(State(_state): State<AppState>) -> Response {
+pub async fn upstream_sed_status_handler(State(state): State<AppState>) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     match invoke_worker("status", None, PROBE_TIMEOUT_SECS).await {
         Ok(bytes) => match serde_json::from_slice::<UpstreamSedStatusResponse>(&bytes) {
             Ok(parsed) => (StatusCode::OK, Json(parsed)).into_response(),
@@ -467,6 +476,15 @@ pub async fn upstream_sed_load_photometry_handler(
     State(state): State<AppState>,
     Json(req): Json<LoadPhotometryRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     let allowed_roots = upstream_runner::allowed_upstream_data_roots(Some(state.cache.root()));
     let canonical = match security::validate_confined_local_path(&req.path, &allowed_roots, true) {
         Ok(p) => p,
@@ -619,9 +637,18 @@ pub fn validate_run_request(req: &UpstreamSedRunRequest) -> Result<(), String> {
 
 /// `POST /api/upstream-sed/run`
 pub async fn upstream_sed_run_handler(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Json(req): Json<UpstreamSedRunRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     if let Err(msg) = validate_run_request(&req) {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
             .into_response();

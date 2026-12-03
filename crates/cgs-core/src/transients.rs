@@ -1317,9 +1317,20 @@ fn compute_lsst_r_horizon(l_peak_erg_s: f64, t_eff_peak_k: f64) -> (f64, f64) {
     if l_peak_erg_s <= 0.0 || t_eff_peak_k <= 100.0 {
         return (0.001, 4.4);
     }
+    let t2 = t_eff_peak_k * t_eff_peak_k;
+    let pi_r_ph_sq_over_mpc2 =
+        PI * (l_peak_erg_s * INV_FOUR_PI_SIGMA_SB / (t2 * t2)) / (MPC_CM * MPC_CM);
+    let h_over_kt = H_OVER_K_CGS / t_eff_peak_k;
+    const NU_R_OBS_HZ: f64 = C_CGS / (6223.0 * 1.0e-8);
     let mag_at_z = |z: f64| -> f64 {
         let dl = transient_luminosity_distance_mpc(z);
-        fnu_to_ab_mag_capped(blackbody_fnu_cgs(l_peak_erg_s, t_eff_peak_k, 6223.0, z, dl))
+        if dl <= 0.0 {
+            return 38.0;
+        }
+        let one_plus_z = 1.0 + z;
+        let b_nu = planck_b_nu_inv_t(NU_R_OBS_HZ * one_plus_z, h_over_kt);
+        let f_nu = one_plus_z * b_nu * pi_r_ph_sq_over_mpc2 / (dl * dl);
+        fnu_to_ab_mag_capped(f_nu)
     };
     let mut lo = 0.0005_f64;
     let mut hi = 4.0_f64;
@@ -2088,9 +2099,8 @@ pub fn compute_snr_feedback(
         } else if t_yr < t_merge_yr {
             // Pressure-Driven Snowplow (R ~ t^(2/7)): adiabatic γ=5/3 interior has
             // V ~ R^3 ~ u^(6/7), P ~ R^-5 ~ u^(-10/7), so E_th = (3/2) P V ~ R^-2 ~ u^(-4/7).
-            let u_1_7 = u_sf_1_7;
-            let u_2_7 = u_1_7 * u_1_7;
-            let inv_u_1_7 = 1.0 / u_1_7;
+            let u_2_7 = u_sf_1_7 * u_sf_1_7;
+            let inv_u_1_7 = 1.0 / u_sf_1_7;
             let inv_u_2_7 = inv_u_1_7 * inv_u_1_7;
             let r_pc = r_sf_pc * u_2_7;
             let v_kms = (2.0 / 7.0) * r_pc * pc_over_yr_kms / t_yr;
@@ -3020,6 +3030,111 @@ mod tests {
         assert!(env.median_nh_cm3 <= env.p84_nh_cm3);
         assert!(env.median_temp_k.is_finite() && env.median_temp_k >= 100.0);
         assert!(env.median_cs_kms.is_finite() && env.median_cs_kms >= 1.0);
+    }
+
+    #[test]
+    fn test_wave108e_transients_batch64_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. Arnett diffusion early & late-time branchless Simpson parity
+        for &(t_d, tau_m) in &[(12.0, 14.5), (30.0, 14.5), (95.0, 14.5)] {
+            let opt = arnett_diffusion_lum_erg_s(t_d, tau_m, |tp| {
+                radioactive_ni56_co56_lum_erg_s(tp, 0.6)
+            });
+            // Direct unoptimized Simpson reference
+            let tau2 = tau_m * tau_m;
+            let t2 = t_d * t_d;
+            let ref_val = if t_d <= 3.0 * tau_m {
+                let h = 1.0 / 96.0;
+                let mut s = 0.0;
+                for i in 1..=96 {
+                    let w = i as f64 * h;
+                    let tp = t_d * w * w;
+                    let weight = if i == 96 { 1.0 } else if i & 1 == 1 { 4.0 } else { 2.0 };
+                    s += weight
+                        * (w * w * w)
+                        * ((tp * tp - t2) / tau2).exp()
+                        * radioactive_ni56_co56_lum_erg_s(tp, 0.6);
+                }
+                (s * (4.0 * t2 / tau2) * (h / 3.0)).max(0.0)
+            } else {
+                let t_lo = (t2 - 36.0 * tau2).max(0.0).sqrt();
+                let h = (t_d - t_lo) / 96.0;
+                let mut s = 0.0;
+                for i in 0..=96 {
+                    let tp = t_lo + i as f64 * h;
+                    if tp <= 0.0 {
+                        continue;
+                    }
+                    let weight = if i == 0 || i == 96 { 1.0 } else if i & 1 == 1 { 4.0 } else { 2.0 };
+                    s += weight
+                        * tp
+                        * ((tp * tp - t2) / tau2).exp()
+                        * radioactive_ni56_co56_lum_erg_s(tp, 0.6);
+                }
+                (s * (2.0 / tau2) * (h / 3.0)).max(0.0)
+            };
+            assert!(rel(opt, ref_val) <= 1e-12, "arnett parity at t={t_d}: opt={opt} ref={ref_val}");
+        }
+
+        // 2. Hoisted LSST r-band horizon parity vs direct blackbody_fnu_cgs bisection
+        let (z_opt, dl_opt) = compute_lsst_r_horizon(1.4e43, 9500.0);
+        let mag_ref = |z: f64| {
+            let dl = transient_luminosity_distance_mpc(z);
+            fnu_to_ab_mag_capped(blackbody_fnu_cgs(1.4e43, 9500.0, 6223.0, z, dl))
+        };
+        let mut lo = 0.0005_f64;
+        let mut hi = 4.0_f64;
+        for _ in 0..36 {
+            let mid = 0.5 * (lo + hi);
+            if mag_ref(mid) <= 24.4 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let z_ref = 0.5 * (lo + hi);
+        let dl_ref = transient_luminosity_distance_mpc(z_ref);
+        assert!(rel(z_opt, z_ref) <= 1e-12);
+        assert!(rel(dl_opt, dl_ref) <= 1e-12);
+
+        // 3. SNR evolution (Sedov-Taylor & PDS geometric stepping) + density sweep parity
+        let snr = compute_snr_feedback(
+            &SnrFeedbackRequest {
+                e_sn_51: Some(1.5),
+                m_ej_msun: Some(8.0),
+                n_h_cm3: Some(0.5),
+                metallicity_zsun: Some(0.7),
+                c_s_kms: Some(12.0),
+                use_snapshot_ism: false,
+                n_points: Some(120),
+            },
+            None,
+        );
+        for pt in &snr.evolution {
+            if pt.phase == "Sedov-Taylor" {
+                let r_ref = sedov_taylor_radius_pc(pt.time_yr, snr.e_sn_51, snr.n_h_cm3);
+                assert!(rel(pt.radius_pc, r_ref) <= 1e-12);
+            } else if pt.phase == "Pressure-Driven Snowplow" {
+                let r_ref = snr.r_sf_pc * (pt.time_yr / snr.t_sf_yr).powf(2.0 / 7.0);
+                assert!(rel(pt.radius_pc, r_ref) <= 1e-12);
+            }
+        }
+        for pt in &snr.density_scaling {
+            let t_ref = snr_shell_formation_time_yr(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let r_ref = sedov_taylor_radius_pc(t_ref, snr.e_sn_51, pt.n_h_cm3);
+            let p_ref = kim_ostriker_p_term_msun_kms(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            assert!(rel(pt.t_sf_z1_kyr, t_ref * 1e-3) <= 1e-12);
+            assert!(rel(pt.r_sf_z1_pc, r_ref) <= 1e-12);
+            assert!(rel(pt.p_term_z1_msun_kms, p_ref) <= 1e-12);
+        }
+
+        // 4. Snapshot ISM environment single-sort / select_nth parity
+        let snap = GasSnapshot::generate_synthetic_cgm(2048, 42);
+        let env = extract_snapshot_ism_environment(&snap);
+        assert!(env.median_nh_cm3.is_finite() && env.p16_nh_cm3 <= env.median_nh_cm3);
+        assert!(env.median_nh_cm3 <= env.p84_nh_cm3);
+        assert!(env.median_z_zsun.is_finite() && env.median_temp_k.is_finite());
     }
 
     #[test]

@@ -463,22 +463,6 @@ impl CddfZContext {
         }
     }
 
-    /// Evaluate `f(N_HI, X) * N_HI` directly, avoiding `log10` -> `10^x` round-trips for Inoue+14.
-    #[inline]
-    fn eval_n_times_f_nx(&self, log_nhi: f64, nhi: f64) -> f64 {
-        match self.model {
-            CddfModel::Prochaska2014 => {
-                let log_f = self.eval_prochaska14_log_f_nx(log_nhi);
-                (LN_10 * (log_f + log_nhi)).exp()
-            }
-            CddfModel::Inoue2014 => self.eval_inoue14_f_nx_from_nhi(nhi) * nhi,
-            CddfModel::DoublePowerLaw => {
-                let log_f = self.eval_dpl_log_f_nx(log_nhi);
-                (LN_10 * (log_f + log_nhi)).exp()
-            }
-        }
-    }
-
     #[inline]
     fn lambda_mfp_worseck14_pmpc(&self, z_safe: f64) -> f64 {
         let raw = 37.0 * ((1.0 + z_safe) * 0.2).powf(-5.4);
@@ -527,220 +511,198 @@ pub fn lambda_mfp_worseck14_pmpc(z: f64) -> f64 {
     }
 }
 
-/// Precomputed redshift-independent quadrature grid for fast evaluation of CDDF integrals
-/// (`l(X)`, `Omega_HI`, and `lambda_mfp`) across an entire redshift curve without recomputing
-/// `N_HI`-only `powf`, `exp`, knot lookup, or Lyman-limit opacity factors at every redshift.
-enum CddfQuadGrid {
-    Prochaska2014 {
-        /// `(base_term_weighted, dla_scale_ln10)` per quadrature node.
-        nodes: Vec<(f64, f64)>,
-        ln10_dn: f64,
-    },
-    Inoue2014 {
-        /// `(g_laf_base, g_dla_raw, nhi_pow_weighted)` per quadrature node.
-        nodes: Vec<(f64, f64, f64)>,
-        ln10_dn: f64,
-    },
-    DoublePowerLaw {
-        /// Complete `z`-independent base integral `sum(w * f_base * N_HI^p * absorp) * ln(10) * dn`.
-        base_integral: f64,
-    },
+/// Precomputed redshift-independent quadrature node for fixed `log10(N_HI)` grids.
+#[derive(Clone, Copy)]
+struct CddfQuadNode {
+    log_n: f64,
+    w_scale: f64,
+    w_nhi: f64,
+    w_nhi2: f64,
+    w_ll: f64,
+    w_nhi_ll: f64,
+    p14_base_log_f: f64,
+    p14_gamma_factor: f64,
+    i14_g_laf_base: f64,
+    i14_g_dla_raw: f64,
 }
 
-impl CddfQuadGrid {
-    /// Build a reusable quadrature grid on `[log_lo, log_hi]` with `steps` trapezoidal intervals.
-    /// `nhi_power` is `1` for `l(X)` / `lambda_mfp` (`N_HI * f`) and `2` for `Omega_HI` (`N_HI^2 * f`).
-    /// When `with_ll_absorp` is true, multiplies each node weight by `(1 - exp(-N_HI * sigma_LL))`.
-    fn build(
-        model: CddfModel,
-        log_lo: f64,
-        log_hi: f64,
-        steps: usize,
-        nhi_power: u8,
-        with_ll_absorp: bool,
-        dpl: (f64, f64, f64),
-    ) -> Self {
-        let (dpl_log_n_star, dpl_beta_1, dpl_beta_2) = dpl;
+impl CddfQuadNode {
+    fn build_grid(log_lo: f64, log_hi: f64, steps: usize) -> Vec<Self> {
         let dn = (log_hi - log_lo) / (steps as f64);
         let ln10_dn = LN_10 * dn;
-        let p_f = nhi_power as f64;
-        match model {
-            CddfModel::Prochaska2014 => {
-                let mut nodes = Vec::with_capacity(steps + 1);
-                for i in 0..=steps {
-                    let log_n = log_lo + dn * (i as f64);
-                    let w_trap = if i == 0 || i == steps { 0.5 } else { 1.0 };
-                    let absorp = if with_ll_absorp {
-                        let tau = (LN_10 * log_n).exp() * SIGMA_LL_CM2;
-                        if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() }
-                    } else {
-                        1.0
-                    };
-                    let base_log_f = if log_n <= PROCHASKA_KNOTS[0].0 {
-                        PROCHASKA_KNOTS[0].1 + PROCHASKA_SLOPES[0] * (log_n - PROCHASKA_KNOTS[0].0)
-                    } else if log_n >= PROCHASKA_KNOTS[7].0 {
-                        PROCHASKA_KNOTS[7].1 + PROCHASKA_SLOPES[6] * (log_n - PROCHASKA_KNOTS[7].0)
-                    } else {
-                        let mut idx = 0usize;
-                        while idx < 6 && log_n > PROCHASKA_KNOTS[idx + 1].0 {
-                            idx += 1;
-                        }
-                        PROCHASKA_KNOTS[idx].1
-                            + PROCHASKA_SLOPES[idx] * (log_n - PROCHASKA_KNOTS[idx].0)
-                    };
-                    let dla_weight = 1.0 / (1.0 + (-2.0 * (log_n - 20.0)).exp());
-                    let base_term = (LN_10 * (base_log_f + p_f * log_n)).exp() * (w_trap * absorp);
-                    let dla_scale_ln10 = LN_10 * (1.0 - 0.65 * dla_weight);
-                    nodes.push((base_term, dla_scale_ln10));
-                }
-                Self::Prochaska2014 { nodes, ln10_dn }
-            }
-            CddfModel::Inoue2014 => {
-                let mut nodes = Vec::with_capacity(steps + 1);
-                for i in 0..=steps {
-                    let log_n = log_lo + dn * (i as f64);
-                    let nhi = (LN_10 * log_n).exp();
-                    let w_trap = if i == 0 || i == steps { 0.5 } else { 1.0 };
-                    let absorp = if with_ll_absorp {
-                        let tau = nhi * SIGMA_LL_CM2;
-                        if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() }
-                    } else {
-                        1.0
-                    };
-                    let g_laf_base = nhi.powf(-1.7) * (-(nhi * INV_INOUE_1E21).powf(1.2)).exp();
-                    let x_c = nhi * INV_INOUE_N_C;
-                    let g_dla_raw = (x_c.powf(-0.9)
-                        * (-(nhi * INV_INOUE_3P5E21)).exp()
-                        * (1.0 - (-x_c).exp()))
-                    .max(0.0);
-                    let nhi_pow = if nhi_power == 2 { nhi * nhi } else { nhi };
-                    nodes.push((g_laf_base, g_dla_raw, w_trap * absorp * nhi_pow));
-                }
-                Self::Inoue2014 { nodes, ln10_dn }
-            }
-            CddfModel::DoublePowerLaw => {
-                let dpl_log_f_star = -23.05 - 1.48 * (dpl_log_n_star - 20.5);
-                let dpl_delta_beta = (dpl_beta_2 - dpl_beta_1).max(0.05);
-                let mut sum = 0.0;
-                for i in 0..=steps {
-                    let log_n = log_lo + dn * (i as f64);
-                    let w_trap = if i == 0 || i == steps { 0.5 } else { 1.0 };
-                    let absorp = if with_ll_absorp {
-                        let tau = (LN_10 * log_n).exp() * SIGMA_LL_CM2;
-                        if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() }
-                    } else {
-                        1.0
-                    };
-                    let x = log_n - dpl_log_n_star;
-                    let u = dpl_delta_beta * x;
-                    let log10_denom = if u > 20.0 {
-                        u
-                    } else if u < -20.0 {
-                        0.0
-                    } else {
-                        (1.0 + (LN_10 * u).exp()).log10()
-                    };
-                    let log_f_base = dpl_log_f_star - dpl_beta_1 * x - log10_denom;
-                    sum += w_trap * absorp * (LN_10 * (log_f_base + p_f * log_n)).exp();
-                }
-                Self::DoublePowerLaw {
-                    base_integral: sum * ln10_dn,
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn eval(&self, ctx: &CddfZContext) -> f64 {
-        match self {
-            Self::Prochaska2014 { nodes, ln10_dn } => {
-                let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
-                let mut sum = 0.0;
-                for &(base_term, dla_scale_ln10) in nodes {
-                    sum += base_term * (z_coeff * dla_scale_ln10).exp();
-                }
-                sum * ln10_dn
-            }
-            Self::Inoue2014 { nodes, ln10_dn } => {
-                let f_laf = ctx.f_laf_z_norm;
-                let f_dla = ctx.f_dla_z_scaled;
-                let inv_dx = ctx.inv_dx_dz;
-                let mut sum = 0.0;
-                for &(g_laf_base, g_dla_raw, nhi_pow_w) in nodes {
-                    let d2n = (f_laf * g_laf_base + f_dla * g_dla_raw).max(1.0e-40);
-                    let f_nx = (d2n * inv_dx).max(1.0e-40);
-                    sum += f_nx * nhi_pow_w;
-                }
-                sum * ln10_dn
-            }
-            Self::DoublePowerLaw { base_integral } => {
-                base_integral * (LN_10 * ctx.dpl_z_shift).exp()
-            }
-        }
-    }
-}
-
-/// Integrate `l(X) = integral f(N_HI, X) dN_HI` between `log_n_lo` and `log_n_hi`
-/// using composite trapezoidal rule in `log10(N_HI)` (`dN_HI = ln(10) * N_HI * d(log N_HI)`).
-fn integrate_l_x_ctx(ctx: &CddfZContext, log_n_lo: f64, log_n_hi: f64, steps: usize) -> f64 {
-    let dn = (log_n_hi - log_n_lo) / (steps as f64);
-    let is_inoue = ctx.model == CddfModel::Inoue2014;
-    let mut sum = 0.0;
-    for i in 0..=steps {
-        let log_n = log_n_lo + dn * (i as f64);
-        let nhi = if is_inoue { (LN_10 * log_n).exp() } else { 0.0 };
-        let integrand = ctx.eval_n_times_f_nx(log_n, nhi);
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w * integrand;
-    }
-    (sum * (LN_10 * dn)).max(0.0)
-}
-
-/// Integrate cosmic H I mass density `Omega_HI(z) * 10^3` over DLA+sub-DLA columns (`19.0..22.5`):
-/// `Omega_HI = (H_0 * m_p) / (c * rho_crit,0) * integral N_HI f(N_HI, X) dN_HI`.
-#[cfg(test)]
-fn integrate_omega_hi_1e3_ctx(ctx: &CddfZContext) -> f64 {
-    let log_lo = 19.0;
-    let log_hi = 22.5;
-    let steps = 70;
-    let dn = (log_hi - log_lo) / (steps as f64);
-    let is_inoue = ctx.model == CddfModel::Inoue2014;
-    let mut sum = 0.0;
-    for i in 0..=steps {
-        let log_n = log_lo + dn * (i as f64);
-        let term = if is_inoue {
+        let mut nodes = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let log_n = log_lo + dn * (i as f64);
             let nhi = (LN_10 * log_n).exp();
-            ctx.eval_inoue14_f_nx_from_nhi(nhi) * (nhi * nhi)
-        } else {
-            let log_f = ctx.eval_log_f_nx(log_n);
-            (LN_10 * (log_f + 2.0 * log_n)).exp()
-        };
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w * term;
+            let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
+
+            // Prochaska+14 z-independent base & DLA evolution weight
+            let p14_base_log_f = if log_n <= PROCHASKA_KNOTS[0].0 {
+                PROCHASKA_KNOTS[0].1 + PROCHASKA_SLOPES[0] * (log_n - PROCHASKA_KNOTS[0].0)
+            } else if log_n >= PROCHASKA_KNOTS[7].0 {
+                PROCHASKA_KNOTS[7].1 + PROCHASKA_SLOPES[6] * (log_n - PROCHASKA_KNOTS[7].0)
+            } else {
+                let mut idx = 0usize;
+                while idx < 6 && log_n > PROCHASKA_KNOTS[idx + 1].0 {
+                    idx += 1;
+                }
+                PROCHASKA_KNOTS[idx].1 + PROCHASKA_SLOPES[idx] * (log_n - PROCHASKA_KNOTS[idx].0)
+            };
+            let dla_weight = 1.0 / (1.0 + (-2.0 * (log_n - 20.0)).exp());
+            let p14_gamma_factor = 1.0 - 0.65 * dla_weight;
+
+            // Inoue+14 z-independent LAF and DLA N_HI kernels
+            let i14_g_laf_base = nhi.powf(-1.7) * (-(nhi * INV_INOUE_1E21).powf(1.2)).exp();
+            let x_c = nhi * INV_INOUE_N_C;
+            let i14_g_dla_raw =
+                (x_c.powf(-0.9) * (-(nhi * INV_INOUE_3P5E21)).exp() * (1.0 - (-x_c).exp()))
+                    .max(0.0);
+
+            // Lyman-limit opacity factor (1 - exp(-N_HI * sigma_LL))
+            let tau = nhi * SIGMA_LL_CM2;
+            let ll_absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+            let w_scale = w * ln10_dn;
+            let w_nhi = w_scale * nhi;
+
+            nodes.push(Self {
+                log_n,
+                w_scale,
+                w_nhi,
+                w_nhi2: w_nhi * nhi,
+                w_ll: w_scale * ll_absorp,
+                w_nhi_ll: w_nhi * ll_absorp,
+                p14_base_log_f,
+                p14_gamma_factor,
+                i14_g_laf_base,
+                i14_g_dla_raw,
+            });
+        }
+        nodes
     }
-    let integral_cm_inv = sum * (LN_10 * dn);
-    (OMEGA_HI_PREFACTOR_1E3 * integral_cm_inv).clamp(0.0, 100.0)
 }
 
-/// Self-consistent CDDF-integrated Lyman-limit mean free path `lambda_mfp(z)` in proper Mpc:
-/// `kappa_LL = (dz / dl_p) * (dX / dz) * integral f(N_HI, X) * (1 - exp(-N_HI * sigma_LL)) dN_HI`.
-#[cfg(test)]
-fn compute_lambda_mfp_cddf_pmpc_ctx(ctx: &CddfZContext) -> f64 {
-    let log_lo = 14.0;
-    let log_hi = 22.0;
-    let steps = 80;
-    let dn = (log_hi - log_lo) / (steps as f64);
+struct PyigmFixedGrids {
+    plls_24: Vec<CddfQuadNode>,
+    lls_36: Vec<CddfQuadNode>,
+    dla_32: Vec<CddfQuadNode>,
+    plls_32: Vec<CddfQuadNode>,
+    lls_48: Vec<CddfQuadNode>,
+    dla_40: Vec<CddfQuadNode>,
+    omega_70: Vec<CddfQuadNode>,
+    mfp_80: Vec<CddfQuadNode>,
+}
+
+static FIXED_GRIDS: OnceLock<PyigmFixedGrids> = OnceLock::new();
+
+#[inline]
+fn fixed_grids() -> &'static PyigmFixedGrids {
+    FIXED_GRIDS.get_or_init(|| PyigmFixedGrids {
+        plls_24: CddfQuadNode::build_grid(16.2, 17.2, 24),
+        lls_36: CddfQuadNode::build_grid(17.2, 20.3, 36),
+        dla_32: CddfQuadNode::build_grid(20.3, 22.5, 32),
+        plls_32: CddfQuadNode::build_grid(16.2, 17.2, 32),
+        lls_48: CddfQuadNode::build_grid(17.2, 20.3, 48),
+        dla_40: CddfQuadNode::build_grid(20.3, 22.5, 40),
+        omega_70: CddfQuadNode::build_grid(19.0, 22.5, 70),
+        mfp_80: CddfQuadNode::build_grid(14.0, 22.0, 80),
+    })
+}
+
+/// Integrate `l(X) = integral f(N_HI, X) dN_HI` on a precomputed `CddfQuadNode` grid.
+fn integrate_l_x_nodes(ctx: &CddfZContext, nodes: &[CddfQuadNode]) -> f64 {
     let mut sum = 0.0;
-    for i in 0..=steps {
-        let log_n = log_lo + dn * (i as f64);
-        let nhi = (LN_10 * log_n).exp();
-        let tau = nhi * SIGMA_LL_CM2;
-        let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
-        let term = ctx.eval_n_times_f_nx(log_n, nhi) * absorp;
-        let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        sum += w * term;
+    match ctx.model {
+        CddfModel::Prochaska2014 => {
+            let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
+            for node in nodes {
+                let log_f = node.p14_base_log_f + node.p14_gamma_factor * z_coeff;
+                sum += node.w_scale * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
+        CddfModel::Inoue2014 => {
+            let f_laf = ctx.f_laf_z_norm;
+            let f_dla = ctx.f_dla_z_scaled;
+            let inv_dx = ctx.inv_dx_dz;
+            for node in nodes {
+                let d2n_dndz =
+                    (f_laf * node.i14_g_laf_base + f_dla * node.i14_g_dla_raw).max(1.0e-40);
+                let f_nx = (d2n_dndz * inv_dx).max(1.0e-40);
+                sum += f_nx * node.w_nhi;
+            }
+        }
+        CddfModel::DoublePowerLaw => {
+            for node in nodes {
+                let log_f = ctx.eval_dpl_log_f_nx(node.log_n);
+                sum += node.w_scale * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
     }
-    let tau_eff_per_dx = sum * (LN_10 * dn);
+    sum.max(0.0)
+}
+
+/// Integrate cosmic H I mass density `Omega_HI(z) * 10^3` over DLA+sub-DLA columns (`19.0..22.5`)
+/// using precomputed quadrature nodes.
+fn integrate_omega_hi_1e3_nodes(ctx: &CddfZContext, nodes: &[CddfQuadNode]) -> f64 {
+    let mut sum = 0.0;
+    match ctx.model {
+        CddfModel::Prochaska2014 => {
+            let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
+            for node in nodes {
+                let log_f = node.p14_base_log_f + node.p14_gamma_factor * z_coeff;
+                sum += node.w_scale * (LN_10 * (log_f + 2.0 * node.log_n)).exp();
+            }
+        }
+        CddfModel::Inoue2014 => {
+            let f_laf = ctx.f_laf_z_norm;
+            let f_dla = ctx.f_dla_z_scaled;
+            let inv_dx = ctx.inv_dx_dz;
+            for node in nodes {
+                let d2n_dndz =
+                    (f_laf * node.i14_g_laf_base + f_dla * node.i14_g_dla_raw).max(1.0e-40);
+                let f_nx = (d2n_dndz * inv_dx).max(1.0e-40);
+                sum += f_nx * node.w_nhi2;
+            }
+        }
+        CddfModel::DoublePowerLaw => {
+            for node in nodes {
+                let log_f = ctx.eval_dpl_log_f_nx(node.log_n);
+                sum += node.w_scale * (LN_10 * (log_f + 2.0 * node.log_n)).exp();
+            }
+        }
+    }
+    (OMEGA_HI_PREFACTOR_1E3 * sum).clamp(0.0, 100.0)
+}
+
+/// Self-consistent CDDF-integrated Lyman-limit mean free path `lambda_mfp(z)` in proper Mpc
+/// using precomputed quadrature nodes (including `1 - exp(-N_HI * sigma_LL)`).
+fn compute_lambda_mfp_cddf_pmpc_nodes(ctx: &CddfZContext, nodes: &[CddfQuadNode]) -> f64 {
+    let mut tau_eff_per_dx = 0.0;
+    match ctx.model {
+        CddfModel::Prochaska2014 => {
+            let z_coeff = ctx.gamma_minus_half * ctx.log10_zp1_over_3p4;
+            for node in nodes {
+                let log_f = node.p14_base_log_f + node.p14_gamma_factor * z_coeff;
+                tau_eff_per_dx += node.w_ll * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
+        CddfModel::Inoue2014 => {
+            let f_laf = ctx.f_laf_z_norm;
+            let f_dla = ctx.f_dla_z_scaled;
+            let inv_dx = ctx.inv_dx_dz;
+            for node in nodes {
+                let d2n_dndz =
+                    (f_laf * node.i14_g_laf_base + f_dla * node.i14_g_dla_raw).max(1.0e-40);
+                let f_nx = (d2n_dndz * inv_dx).max(1.0e-40);
+                tau_eff_per_dx += f_nx * node.w_nhi_ll;
+            }
+        }
+        CddfModel::DoublePowerLaw => {
+            for node in nodes {
+                let log_f = ctx.eval_dpl_log_f_nx(node.log_n);
+                tau_eff_per_dx += node.w_ll * (LN_10 * (log_f + node.log_n)).exp();
+            }
+        }
+    }
     let kappa_pmpc_inv = (tau_eff_per_dx * ctx.dx_dz) / ctx.dl_dz;
     if kappa_pmpc_inv <= 1.0e-12 {
         return ctx.horizon_pmpc;
@@ -1266,52 +1228,107 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
     }
 
     // 2. Evaluate cosmic incidence l(z) and mean free path lambda_mfp(z) across [z_min, z_max]
-    //    Precompute all redshift-independent N_HI quadrature grids once outside the z loop.
-    let dpl_params = (req.dpl_log_n_star, req.dpl_beta_1, req.dpl_beta_2);
-    let grid_plls = CddfQuadGrid::build(req.cddf_model, 16.2, 17.2, 24, 1, false, dpl_params);
-    let grid_lls = CddfQuadGrid::build(req.cddf_model, 17.2, 20.3, 36, 1, false, dpl_params);
-    let grid_dla = CddfQuadGrid::build(req.cddf_model, 20.3, 22.5, 32, 1, false, dpl_params);
-    let grid_omega = CddfQuadGrid::build(req.cddf_model, 19.0, 22.5, 70, 2, false, dpl_params);
-    let grid_mfp = CddfQuadGrid::build(req.cddf_model, 14.0, 22.0, 80, 1, true, dpl_params);
-
+    let grids = fixed_grids();
     let mut incidence_curve = Vec::with_capacity(req.n_z_bins);
     let z_step = (req.z_max - req.z_min) / ((req.n_z_bins - 1) as f64);
-    for i in 0..req.n_z_bins {
-        let z = req.z_min + (i as f64) * z_step;
-        let z_ctx = CddfZContext::new(
-            req.cddf_model,
-            z,
+    if req.cddf_model == CddfModel::DoublePowerLaw {
+        // For DoublePowerLaw, f(N_HI, X; z) = f_base(N_HI) * 10^{dpl_z_shift(z)}:
+        // integrate once at z = 2.4 (where log10((1+z)/3.4) == 0) and scale analytically per z.
+        let dpl_base_ctx = CddfZContext::new(
+            CddfModel::DoublePowerLaw,
+            2.4,
             req.gamma_z,
             req.dpl_log_n_star,
             req.dpl_beta_1,
             req.dpl_beta_2,
         );
-        let z_dx_dz = z_ctx.dx_dz;
-        let l_x_plls = grid_plls.eval(&z_ctx).max(0.0);
-        let l_x_lls = grid_lls.eval(&z_ctx).max(0.0);
-        let l_x_dla = grid_dla.eval(&z_ctx).max(0.0);
-        let omega_hi_1e3 = (OMEGA_HI_PREFACTOR_1E3 * grid_omega.eval(&z_ctx)).clamp(0.0, 100.0);
-        let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
-        let tau_eff_per_dx = grid_mfp.eval(&z_ctx);
-        let kappa_pmpc_inv = (tau_eff_per_dx * z_ctx.dx_dz) / z_ctx.dl_dz;
-        let lambda_mfp_cddf_pmpc = if kappa_pmpc_inv <= 1.0e-12 {
-            z_ctx.horizon_pmpc
-        } else {
-            let raw = 1.0 / kappa_pmpc_inv;
-            (raw * z_ctx.horizon_pmpc) / (raw + z_ctx.horizon_pmpc)
+        let base_plls = integrate_l_x_nodes(&dpl_base_ctx, &grids.plls_24);
+        let base_lls = integrate_l_x_nodes(&dpl_base_ctx, &grids.lls_36);
+        let base_dla = integrate_l_x_nodes(&dpl_base_ctx, &grids.dla_32);
+        let base_omega_sum = {
+            let mut s = 0.0;
+            for node in &grids.omega_70 {
+                let log_f = dpl_base_ctx.eval_dpl_log_f_nx(node.log_n);
+                s += node.w_scale * (LN_10 * (log_f + 2.0 * node.log_n)).exp();
+            }
+            s
         };
-        incidence_curve.push(IncidenceZPoint {
-            z,
-            dx_dz: z_dx_dz,
-            l_z_plls: l_x_plls * z_dx_dz,
-            l_z_lls: l_x_lls * z_dx_dz,
-            l_z_dla: l_x_dla * z_dx_dz,
-            l_x_lls,
-            l_x_dla,
-            omega_hi_1e3,
-            lambda_mfp_w14_pmpc,
-            lambda_mfp_cddf_pmpc,
-        });
+        let base_tau_dx = {
+            let mut s = 0.0;
+            for node in &grids.mfp_80 {
+                let log_f = dpl_base_ctx.eval_dpl_log_f_nx(node.log_n);
+                s += node.w_ll * (LN_10 * (log_f + node.log_n)).exp();
+            }
+            s
+        };
+        for i in 0..req.n_z_bins {
+            let z = req.z_min + (i as f64) * z_step;
+            let z_ctx = CddfZContext::new(
+                req.cddf_model,
+                z,
+                req.gamma_z,
+                req.dpl_log_n_star,
+                req.dpl_beta_1,
+                req.dpl_beta_2,
+            );
+            let z_scale = (LN_10 * z_ctx.dpl_z_shift).exp();
+            let z_dx_dz = z_ctx.dx_dz;
+            let l_x_plls = (base_plls * z_scale).max(0.0);
+            let l_x_lls = (base_lls * z_scale).max(0.0);
+            let l_x_dla = (base_dla * z_scale).max(0.0);
+            let omega_hi_1e3 = (OMEGA_HI_PREFACTOR_1E3 * base_omega_sum * z_scale).clamp(0.0, 100.0);
+            let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
+            let kappa_pmpc_inv = ((base_tau_dx * z_scale) * z_dx_dz) / z_ctx.dl_dz;
+            let lambda_mfp_cddf_pmpc = if kappa_pmpc_inv <= 1.0e-12 {
+                z_ctx.horizon_pmpc
+            } else {
+                let raw = 1.0 / kappa_pmpc_inv;
+                (raw * z_ctx.horizon_pmpc) / (raw + z_ctx.horizon_pmpc)
+            };
+            incidence_curve.push(IncidenceZPoint {
+                z,
+                dx_dz: z_dx_dz,
+                l_z_plls: l_x_plls * z_dx_dz,
+                l_z_lls: l_x_lls * z_dx_dz,
+                l_z_dla: l_x_dla * z_dx_dz,
+                l_x_lls,
+                l_x_dla,
+                omega_hi_1e3,
+                lambda_mfp_w14_pmpc,
+                lambda_mfp_cddf_pmpc,
+            });
+        }
+    } else {
+        for i in 0..req.n_z_bins {
+            let z = req.z_min + (i as f64) * z_step;
+            let z_ctx = CddfZContext::new(
+                req.cddf_model,
+                z,
+                req.gamma_z,
+                req.dpl_log_n_star,
+                req.dpl_beta_1,
+                req.dpl_beta_2,
+            );
+            let z_dx_dz = z_ctx.dx_dz;
+            let l_x_plls = integrate_l_x_nodes(&z_ctx, &grids.plls_24);
+            let l_x_lls = integrate_l_x_nodes(&z_ctx, &grids.lls_36);
+            let l_x_dla = integrate_l_x_nodes(&z_ctx, &grids.dla_32);
+            let omega_hi_1e3 = integrate_omega_hi_1e3_nodes(&z_ctx, &grids.omega_70);
+            let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
+            let lambda_mfp_cddf_pmpc = compute_lambda_mfp_cddf_pmpc_nodes(&z_ctx, &grids.mfp_80);
+            incidence_curve.push(IncidenceZPoint {
+                z,
+                dx_dz: z_dx_dz,
+                l_z_plls: l_x_plls * z_dx_dz,
+                l_z_lls: l_x_lls * z_dx_dz,
+                l_z_dla: l_x_dla * z_dx_dz,
+                l_x_lls,
+                l_x_dla,
+                omega_hi_1e3,
+                lambda_mfp_w14_pmpc,
+                lambda_mfp_cddf_pmpc,
+            });
+        }
     }
 
     // 3. Evaluate radial CGM covering fraction profile f_c(R / R_vir) for x in [0.05, 2.0]
@@ -1329,20 +1346,13 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
         cgm_profile.push(cgm_ctx.eval(x));
     }
 
-    // 4. Summary KPIs at requested redshift (reuse grid_omega and grid_mfp directly)
-    let l_x_plls_now = integrate_l_x_ctx(&z_now_ctx, 16.2, 17.2, 32);
-    let l_x_lls_now = integrate_l_x_ctx(&z_now_ctx, 17.2, 20.3, 48);
-    let l_x_dla_now = integrate_l_x_ctx(&z_now_ctx, 20.3, 22.5, 40);
-    let omega_hi_now = (OMEGA_HI_PREFACTOR_1E3 * grid_omega.eval(&z_now_ctx)).clamp(0.0, 100.0);
+    // 4. Summary KPIs at requested redshift
+    let l_x_plls_now = integrate_l_x_nodes(&z_now_ctx, &grids.plls_32);
+    let l_x_lls_now = integrate_l_x_nodes(&z_now_ctx, &grids.lls_48);
+    let l_x_dla_now = integrate_l_x_nodes(&z_now_ctx, &grids.dla_40);
+    let omega_hi_now = integrate_omega_hi_1e3_nodes(&z_now_ctx, &grids.omega_70);
     let lambda_w14_now = z_now_ctx.lambda_mfp_worseck14_pmpc(req.redshift);
-    let tau_eff_now = grid_mfp.eval(&z_now_ctx);
-    let kappa_now = (tau_eff_now * z_now_ctx.dx_dz) / z_now_ctx.dl_dz;
-    let lambda_cddf_now = if kappa_now <= 1.0e-12 {
-        z_now_ctx.horizon_pmpc
-    } else {
-        let raw = 1.0 / kappa_now;
-        (raw * z_now_ctx.horizon_pmpc) / (raw + z_now_ctx.horizon_pmpc)
-    };
+    let lambda_cddf_now = compute_lambda_mfp_cddf_pmpc_nodes(&z_now_ctx, &grids.mfp_80);
     let cgm_0p5 = cgm_ctx.eval(0.5).covering_fraction;
     let cgm_1p0 = cgm_ctx.eval(1.0).covering_fraction;
 
@@ -1624,8 +1634,10 @@ mod tests {
 
     #[test]
     fn wave109h_batch70_pyigm_golden_parity() {
-        // Verify precomputed CddfQuadGrid against direct integrate_l_x_ctx, integrate_omega_hi_1e3_ctx,
-        // and compute_lambda_mfp_cddf_pmpc_ctx across all 3 CDDF models and multiple redshifts to <= 1e-12.
+        // Verify precomputed PyigmFixedGrids (with pre-multiplied w_nhi/w_nhi2/w_ll/w_nhi_ll)
+        // against direct eval_log_f_nx trapezoidal quadrature across all 3 CDDF models & redshifts to <= 1e-12.
+        let grids = fixed_grids();
+        let ln10 = 10.0_f64.ln();
         for model in [
             CddfModel::Prochaska2014,
             CddfModel::Inoue2014,
@@ -1635,43 +1647,143 @@ mod tests {
             let log_n_star = 20.4;
             let beta_1 = 1.45;
             let beta_2 = 2.55;
-            let dpl = (log_n_star, beta_1, beta_2);
-            let g_lls = CddfQuadGrid::build(model, 17.2, 20.3, 36, 1, false, dpl);
-            let g_omega = CddfQuadGrid::build(model, 19.0, 22.5, 70, 2, false, dpl);
-            let g_mfp = CddfQuadGrid::build(model, 14.0, 22.0, 80, 1, true, dpl);
-
             for &z in &[0.3, 2.4, 4.8] {
                 let ctx = CddfZContext::new(model, z, gamma_z, log_n_star, beta_1, beta_2);
 
-                let opt_lls = g_lls.eval(&ctx).max(0.0);
-                let ref_lls = integrate_l_x_ctx(&ctx, 17.2, 20.3, 36);
+                let opt_lls = integrate_l_x_nodes(&ctx, &grids.lls_36);
+                let dn_lls = (20.3 - 17.2) / 36.0;
+                let mut ref_lls = 0.0;
+                for i in 0..=36 {
+                    let log_n = 17.2 + dn_lls * (i as f64);
+                    let w = if i == 0 || i == 36 { 0.5 } else { 1.0 };
+                    let lf = eval_log_f_nx(model, log_n, z, gamma_z, log_n_star, beta_1, beta_2);
+                    ref_lls += w * ln10 * 10.0_f64.powf(lf + log_n);
+                }
+                ref_lls = (ref_lls * dn_lls).max(0.0);
                 let rel_lls = (opt_lls - ref_lls).abs() / ref_lls.abs().max(1e-30);
-                assert!(
-                    rel_lls <= 1e-12,
-                    "{model:?} z={z} l_x_lls rel={rel_lls:.3e}"
-                );
+                assert!(rel_lls <= 1e-12, "{model:?} z={z} l_x_lls rel={rel_lls:.3e}");
 
-                let opt_omega = (OMEGA_HI_PREFACTOR_1E3 * g_omega.eval(&ctx)).clamp(0.0, 100.0);
-                let ref_omega = integrate_omega_hi_1e3_ctx(&ctx);
+                let opt_omega = integrate_omega_hi_1e3_nodes(&ctx, &grids.omega_70);
+                let dn_om = (22.5 - 19.0) / 70.0;
+                let mut ref_om_sum = 0.0;
+                for i in 0..=70 {
+                    let log_n = 19.0 + dn_om * (i as f64);
+                    let w = if i == 0 || i == 70 { 0.5 } else { 1.0 };
+                    let lf = eval_log_f_nx(model, log_n, z, gamma_z, log_n_star, beta_1, beta_2);
+                    ref_om_sum += w * ln10 * 10.0_f64.powf(lf + 2.0 * log_n);
+                }
+                let ref_omega = (OMEGA_HI_PREFACTOR_1E3 * ref_om_sum * dn_om).clamp(0.0, 100.0);
                 let rel_omega = (opt_omega - ref_omega).abs() / ref_omega.abs().max(1e-30);
                 assert!(
                     rel_omega <= 1e-12,
                     "{model:?} z={z} omega_hi rel={rel_omega:.3e}"
                 );
 
-                let tau_eff = g_mfp.eval(&ctx);
-                let kappa = (tau_eff * ctx.dx_dz) / ctx.dl_dz;
-                let opt_mfp = if kappa <= 1.0e-12 {
+                let opt_mfp = compute_lambda_mfp_cddf_pmpc_nodes(&ctx, &grids.mfp_80);
+                let dn_mfp = (22.0 - 14.0) / 80.0;
+                let mut ref_tau = 0.0;
+                for i in 0..=80 {
+                    let log_n = 14.0 + dn_mfp * (i as f64);
+                    let w = if i == 0 || i == 80 { 0.5 } else { 1.0 };
+                    let tau = 10.0_f64.powf(log_n) * SIGMA_LL_CM2;
+                    let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+                    let lf = eval_log_f_nx(model, log_n, z, gamma_z, log_n_star, beta_1, beta_2);
+                    ref_tau += w * ln10 * 10.0_f64.powf(lf + log_n) * absorp;
+                }
+                let kappa = ((ref_tau * dn_mfp) * ctx.dx_dz) / ctx.dl_dz;
+                let ref_mfp = if kappa <= 1.0e-12 {
                     ctx.horizon_pmpc
                 } else {
                     let raw = 1.0 / kappa;
                     (raw * ctx.horizon_pmpc) / (raw + ctx.horizon_pmpc)
                 };
-                let ref_mfp = compute_lambda_mfp_cddf_pmpc_ctx(&ctx);
                 let rel_mfp = (opt_mfp - ref_mfp).abs() / ref_mfp.abs().max(1e-30);
                 assert!(
                     rel_mfp <= 1e-12,
                     "{model:?} z={z} lambda_mfp rel={rel_mfp:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave109e_batch68_pyigm_golden_parity() {
+        // Verify precomputed CddfQuadNode grids & DPL analytic z-factorization match
+        // direct node-by-node trapezoidal integration across all 3 CDDF models within <= 1e-12.
+        let ln10 = 10.0_f64.ln();
+        for preset_id in ["kbss_z24", "inoue14_igm_z3", "quiescent_dla_z1"] {
+            let req = pyigm_preset_request(preset_id);
+            let res = run_pyigm_toolkit(&req).expect("pyigm preset run should succeed");
+            for &idx in &[0usize, res.incidence_curve.len() / 2, res.incidence_curve.len() - 1] {
+                let pt = &res.incidence_curve[idx];
+                // Direct reference lambda_mfp_cddf_pmpc (80 steps on [14.0, 22.0])
+                let dn = (22.0 - 14.0) / 80.0;
+                let mut sum_mfp = 0.0;
+                for j in 0..=80 {
+                    let log_n = 14.0 + dn * (j as f64);
+                    let nhi = 10.0_f64.powf(log_n);
+                    let tau = nhi * SIGMA_LL_CM2;
+                    let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
+                    let lf = eval_log_f_nx(
+                        req.cddf_model,
+                        log_n,
+                        pt.z,
+                        req.gamma_z,
+                        req.dpl_log_n_star,
+                        req.dpl_beta_1,
+                        req.dpl_beta_2,
+                    );
+                    let w = if j == 0 || j == 80 { 0.5 } else { 1.0 };
+                    sum_mfp += w * ln10 * 10.0_f64.powf(lf + log_n) * absorp;
+                }
+                let tau_eff = sum_mfp * dn;
+                let dx_dz = absorption_dx_dz(pt.z);
+                let dl_dz = dl_proper_dz_pmpc(pt.z);
+                let horizon = D_H_MPC / hubble_e(pt.z);
+                let kappa = (tau_eff * dx_dz) / dl_dz;
+                let exp_mfp = if kappa <= 1.0e-12 {
+                    horizon
+                } else {
+                    let raw = 1.0 / kappa;
+                    (raw * horizon) / (raw + horizon)
+                };
+                let rel_mfp =
+                    (pt.lambda_mfp_cddf_pmpc - exp_mfp).abs() / exp_mfp.abs().max(1.0e-30);
+                assert!(
+                    rel_mfp <= 1.0e-12,
+                    "pyigm {preset_id} z={} lambda_mfp_cddf parity mismatch: got={:.15e}, exp={:.15e}, rel={:.3e}",
+                    pt.z,
+                    pt.lambda_mfp_cddf_pmpc,
+                    exp_mfp,
+                    rel_mfp
+                );
+
+                // Direct reference l_x_lls (36 steps on [17.2, 20.3])
+                let dn_lls = (20.3 - 17.2) / 36.0;
+                let mut sum_lls = 0.0;
+                for j in 0..=36 {
+                    let log_n = 17.2 + dn_lls * (j as f64);
+                    let lf = eval_log_f_nx(
+                        req.cddf_model,
+                        log_n,
+                        pt.z,
+                        req.gamma_z,
+                        req.dpl_log_n_star,
+                        req.dpl_beta_1,
+                        req.dpl_beta_2,
+                    );
+                    let w = if j == 0 || j == 36 { 0.5 } else { 1.0 };
+                    sum_lls += w * ln10 * 10.0_f64.powf(lf + log_n);
+                }
+                let exp_lls = (sum_lls * dn_lls).max(0.0);
+                let rel_lls = (pt.l_x_lls - exp_lls).abs() / exp_lls.max(1.0e-30);
+                assert!(
+                    rel_lls <= 1.0e-12,
+                    "pyigm {preset_id} z={} l_x_lls parity mismatch: got={:.15e}, exp={:.15e}, rel={:.3e}",
+                    pt.z,
+                    pt.l_x_lls,
+                    exp_lls,
+                    rel_lls
                 );
             }
         }

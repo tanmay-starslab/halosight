@@ -1,5 +1,6 @@
 import '../styles/settings-modal.css';
 import '../styles/settings-accent-theme.css';
+import '../styles/accent-themes-optional.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';

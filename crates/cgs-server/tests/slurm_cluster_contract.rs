@@ -388,6 +388,26 @@ async fn cluster_cancel_sacct_history_and_outage_recovery() {
     assert_eq!(st_json["recent_jobs"].as_array().unwrap().len(), 2);
     assert_eq!(st_json["recent_jobs"][0]["job_id"], "419901");
 
+    // Mark 420001 as a workspace-tracked job via its persisted SubmittedJobRecord metadata file in jobs_dir.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let tracked_record = cgs_server::slurm_cluster::SubmittedJobRecord {
+        job_id: "420001".to_string(),
+        job_name: "contract_cancel_job".to_string(),
+        toolkit: "yt".to_string(),
+        script_path: online_dir.join("contract_cancel_job.sbatch"),
+        log_path: online_dir.join("halosight-contract_cancel_job-420001.out"),
+        err_path: online_dir.join("halosight-contract_cancel_job-420001.err"),
+        submitted_at_ms: now_ms,
+    };
+    std::fs::write(
+        online_dir.join("420001.meta.json"),
+        serde_json::to_vec(&tracked_record).unwrap(),
+    )
+    .unwrap();
+
     let (cancel_code, cancel_json) = send_json(
         &online_app,
         Request::builder()
@@ -437,8 +457,22 @@ async fn cluster_cancel_sacct_history_and_outage_recovery() {
     );
     let _ = std::fs::remove_dir_all(online_dir.parent().unwrap());
 
-    // 2. Offline cancel returns 503
+    // 2. Offline cancel returns 503 (for a workspace-tracked job)
     let (off_app, off_dir) = make_test_app(Arc::new(OfflineSlurmBackend), "w74e-offline");
+    let offline_tracked = cgs_server::slurm_cluster::SubmittedJobRecord {
+        job_id: "420001".to_string(),
+        job_name: "offline_cancel_job".to_string(),
+        toolkit: "yt".to_string(),
+        script_path: off_dir.join("offline_cancel_job.sbatch"),
+        log_path: off_dir.join("halosight-offline_cancel_job-420001.out"),
+        err_path: off_dir.join("halosight-offline_cancel_job-420001.err"),
+        submitted_at_ms: now_ms,
+    };
+    std::fs::write(
+        off_dir.join("420001.meta.json"),
+        serde_json::to_vec(&offline_tracked).unwrap(),
+    )
+    .unwrap();
     let (off_cancel_code, _) = send_json(
         &off_app,
         Request::builder()

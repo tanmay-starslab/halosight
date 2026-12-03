@@ -1018,12 +1018,16 @@ fn build_snapshot_background(
     let mut total_sfr = 0.0_f64;
     let mut inner_gas_mass_msun = 0.0_f64;
     let r_disk_kpc = (0.08 * r200).clamp(4.0, 18.0);
+    let r_disk_kpc_sq = r_disk_kpc * r_disk_kpc;
+    let n_f64 = n as f64;
+    const EQUIPART_SCALE: f64 = 8.0 * PI * XTOT_FULLY_IONIZED * K_B_CGS / 15.0;
 
     for i in 0..snap.len() {
         let dx = snap.x_kpc[i] as f64 - cx;
         let dy = snap.y_kpc[i] as f64 - cy;
         let dz = snap.z_kpc[i] as f64 - cz;
-        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let r = r2.sqrt();
         if !r.is_finite() || r <= 1.0e-4 {
             continue;
         }
@@ -1042,8 +1046,7 @@ fn build_snapshot_background(
             (bx * bx + by * by + bz * bz).sqrt().max(0.02)
         } else {
             // Equipartition fallback with plasma beta ~ 15
-            let p_th = nh * XTOT_FULLY_IONIZED * K_B_CGS * tk;
-            ((8.0 * PI * p_th / 15.0).sqrt() * 1.0e6).clamp(0.05, 100.0)
+            ((EQUIPART_SCALE * nh * tk).sqrt() * 1.0e6).clamp(0.05, 100.0)
         };
         let vr = (dx * snap.vx_kms[i] as f64
             + dy * snap.vy_kms[i] as f64
@@ -1056,7 +1059,7 @@ fn build_snapshot_background(
                 total_sfr += s;
             }
         }
-        if r <= r_disk_kpc {
+        if r2 <= r_disk_kpc_sq {
             inner_gas_mass_msun += m;
         }
         let zz = snap.metallicity_zsun[i] as f64;
@@ -1066,7 +1069,7 @@ fn build_snapshot_background(
         }
 
         let idx_f = ((r.ln() - ln_min) * inv_dln).round();
-        if idx_f >= 0.0 && idx_f < n as f64 {
+        if idx_f >= 0.0 && idx_f < n_f64 {
             let k = idx_f as usize;
             w_sum[k] += m;
             nh_acc[k] += m * nh;
@@ -1077,16 +1080,19 @@ fn build_snapshot_background(
         }
     }
 
+    let use_snap_b0 = req.b0_ug.filter(|v| v.is_finite()).is_none();
+    let use_snap_vadv = req.v_adv0_kms.filter(|v| v.is_finite()).is_none();
     for k in 0..n {
         if w_sum[k] > 0.0 {
-            bg.nh_cm3[k] = (nh_acc[k] / w_sum[k]).clamp(1.0e-6, 1.0e4);
-            bg.ne_cm3[k] = (ne_acc[k] / w_sum[k]).clamp(1.0e-7, 1.0e4);
-            bg.temp_k[k] = (t_acc[k] / w_sum[k]).clamp(1.0e4, 1.0e8);
-            if req.b0_ug.filter(|v| v.is_finite()).is_none() {
-                bg.b_ug[k] = (b_acc[k] / w_sum[k]).clamp(0.03, 500.0);
+            let inv_w = 1.0 / w_sum[k];
+            bg.nh_cm3[k] = (nh_acc[k] * inv_w).clamp(1.0e-6, 1.0e4);
+            bg.ne_cm3[k] = (ne_acc[k] * inv_w).clamp(1.0e-7, 1.0e4);
+            bg.temp_k[k] = (t_acc[k] * inv_w).clamp(1.0e4, 1.0e8);
+            if use_snap_b0 {
+                bg.b_ug[k] = (b_acc[k] * inv_w).clamp(0.03, 500.0);
             }
-            if req.v_adv0_kms.filter(|v| v.is_finite()).is_none() {
-                bg.v_adv_kms[k] = (vr_acc[k] / w_sum[k]).clamp(0.0, 2000.0);
+            if use_snap_vadv {
+                bg.v_adv_kms[k] = (vr_acc[k] * inv_w).clamp(0.0, 2000.0);
             }
         }
     }
@@ -1393,6 +1399,8 @@ pub fn compute_gamma_calorimetry(
     let n_locus = 32;
     let ln_sfr_min = 0.02_f64.ln();
     let ln_sfr_max = 400.0_f64.ln();
+    let dln_sfr = (ln_sfr_max - ln_sfr_min) / (n_locus - 1) as f64;
+    let sfr_step = dln_sfr.exp();
     // CTA 50-hour point-source sensitivity ~ 3e-13 erg cm^-2 s^-1 (extrapolated to 0.1-100 GeV band ~ 8e-13)
     let cta_flux_cgs = 8.0e-13_f64;
     let d3p5_cm = 3.5e6 * PC_CM;
@@ -1400,24 +1408,29 @@ pub fn compute_gamma_calorimetry(
     let cta_l_d3p5 = 4.0 * PI * d3p5_cm * d3p5_cm * cta_flux_cgs;
     let cta_l_d10 = 4.0 * PI * d10_cm * d10_cm * cta_flux_cgs;
 
+    const INV_1P65: f64 = 1.0 / 1.65;
+    const INV_12: f64 = 1.0 / 12.0;
+    const DISK_NH_SCALE: f64 = (MSUN_G / (PC_CM * PC_CM)) / (2.0 * 0.30 * KPC_CM * MU_H * M_P_G);
+    let eps_ref = if eps_cr > 0.0 { eps_cr } else { 0.10 };
+    let l_cal_per_sfr = GAMMA_BAND_FRACTION * sn_cr_injection_erg_s(1.0, eps_ref);
+
     let mut sfr_locus = Vec::with_capacity(n_locus);
-    for i in 0..n_locus {
-        let frac = i as f64 / (n_locus - 1) as f64;
-        let sfr_i = (ln_sfr_min + frac * (ln_sfr_max - ln_sfr_min)).exp();
+    let mut sfr_i = 0.02_f64;
+    for _ in 0..n_locus {
         // Kennicutt-Schmidt average Sigma_gas(SFR) scaling across the galaxy sequence
-        let sigma_i = (12.0 * (sfr_i / 1.65).powf(0.85)).clamp(2.5, 2.5e4);
-        let b_i = (8.0 * (sigma_i / 12.0).powf(0.42)).clamp(2.0, 200.0);
-        let nh_i = (sigma_i * MSUN_G / (PC_CM * PC_CM)) / (2.0 * 0.30 * KPC_CM * MU_H * M_P_G);
+        let sfr_ratio = sfr_i * INV_1P65;
+        let sigma_i = (12.0 * sfr_ratio.powf(0.85)).clamp(2.5, 2.5e4);
+        let b_i = (8.0 * (sigma_i * INV_12).powf(0.42)).clamp(2.0, 200.0);
+        let nh_i = sigma_i * DISK_NH_SCALE;
         let va_i = alfven_speed_kms(b_i, nh_i.max(0.05));
-        let v_adv_i = (35.0 * (sfr_i / 1.65).powf(0.35)).clamp(15.0, 600.0);
+        let v_adv_i = (35.0 * sfr_ratio.powf(0.35)).clamp(15.0, 600.0);
         let v_esc_i = match mode {
             CrTransportMode::Diffusion => 0.0,
             CrTransportMode::Streaming => va_i,
             CrTransportMode::Combined => v_adv_i + va_i,
         };
         let f_i = disk_calorimetric_fraction(sigma_i, kappa_eff, v_esc_i, mode);
-        let eps_ref = if eps_cr > 0.0 { eps_cr } else { 0.10 };
-        let l_cal_i = GAMMA_BAND_FRACTION * sn_cr_injection_erg_s(sfr_i, eps_ref);
+        let l_cal_i = l_cal_per_sfr * sfr_i;
         sfr_locus.push(CtaSensitivityPoint {
             sfr_msun_yr: sfr_i,
             l_gamma_cal_erg_s: l_cal_i,
@@ -1426,6 +1439,7 @@ pub fn compute_gamma_calorimetry(
             cta_threshold_d3p5_erg_s: cta_l_d3p5,
             cta_threshold_d10_erg_s: cta_l_d10,
         });
+        sfr_i *= sfr_step;
     }
 
     GammaCalorimetryResult {
@@ -1464,22 +1478,45 @@ fn compute_ion_phase_shifts(
     let z_shift = (metallicity_zsun.clamp(0.05, 2.0) / 0.35).log10() * 0.45;
 
     let sample_ratio = |r_target_kpc: f64| -> f64 {
-        if shells.is_empty() {
+        let n = shells.len();
+        if n == 0 {
             return 0.0;
         }
-        let mut best_idx = 0;
-        let mut best_d = f64::INFINITY;
-        for (i, s) in shells.iter().enumerate() {
-            let d = (s.r_kpc - r_target_kpc).abs();
-            if d < best_d {
-                best_d = d;
-                best_idx = i;
-            }
-        }
+        let idx = shells.partition_point(|s| s.r_kpc < r_target_kpc);
+        let best_idx = if idx == 0 {
+            0
+        } else if idx >= n {
+            n - 1
+        } else if (shells[idx].r_kpc - r_target_kpc).abs()
+            < (shells[idx - 1].r_kpc - r_target_kpc).abs()
+        {
+            idx
+        } else {
+            idx - 1
+        };
         shells[best_idx].p_cr_over_p_th.max(0.0)
     };
 
     let mut profile = Vec::with_capacity(b_fracs.len());
+    // Accumulate inner-to-mid CGM (b <= 0.5 R_vir) sums in the same pass without allocating a Vec.
+    let mut inner_count = 0usize;
+    let mut s_fc_mgii_th = 0.0_f64;
+    let mut s_fc_mgii_cr = 0.0_f64;
+    let mut s_ln_mgii_th = 0.0_f64;
+    let mut s_ln_mgii_cr = 0.0_f64;
+    let mut s_fc_civ_th = 0.0_f64;
+    let mut s_fc_civ_cr = 0.0_f64;
+    let mut s_ln_civ_th = 0.0_f64;
+    let mut s_ln_civ_cr = 0.0_f64;
+    let mut s_fc_ovi_th = 0.0_f64;
+    let mut s_fc_ovi_cr = 0.0_f64;
+    let mut s_ln_ovi_th = 0.0_f64;
+    let mut s_ln_ovi_cr = 0.0_f64;
+
+    const INV_036: f64 = 1.0 / 0.36;
+    const INV_032: f64 = 1.0 / 0.32;
+    const INV_030: f64 = 1.0 / 0.30;
+
     for &bf in &b_fracs {
         let b_kpc = bf * r200c_kpc;
         let pr = sample_ratio(b_kpc);
@@ -1502,17 +1539,33 @@ fn compute_ion_phase_shifts(
         let log_n_civ_cr = log_n_civ_th + boost_civ;
         let log_n_ovi_cr = log_n_ovi_th + boost_ovi;
 
-        let sigmoid = |log_n: f64, thresh: f64, width: f64| -> f64 {
-            1.0 / (1.0 + (-(log_n - thresh) / width).exp())
+        let sigmoid = |log_n: f64, thresh: f64, inv_width: f64| -> f64 {
+            1.0 / (1.0 + (-(log_n - thresh) * inv_width).exp())
         };
 
         // Thresholds: Mg II (>10^12.5), C IV (>10^13.5), O VI (>10^14.0 cm^-2)
-        let fc_mgii_th = sigmoid(log_n_mgii_th, 12.65, 0.36).clamp(0.01, 0.99);
-        let fc_mgii_cr = sigmoid(log_n_mgii_cr, 12.65, 0.36).clamp(0.01, 0.99);
-        let fc_civ_th = sigmoid(log_n_civ_th, 13.50, 0.32).clamp(0.01, 0.99);
-        let fc_civ_cr = sigmoid(log_n_civ_cr, 13.50, 0.32).clamp(0.01, 0.99);
-        let fc_ovi_th = sigmoid(log_n_ovi_th, 14.00, 0.30).clamp(0.01, 0.99);
-        let fc_ovi_cr = sigmoid(log_n_ovi_cr, 14.00, 0.30).clamp(0.01, 0.99);
+        let fc_mgii_th = sigmoid(log_n_mgii_th, 12.65, INV_036).clamp(0.01, 0.99);
+        let fc_mgii_cr = sigmoid(log_n_mgii_cr, 12.65, INV_036).clamp(0.01, 0.99);
+        let fc_civ_th = sigmoid(log_n_civ_th, 13.50, INV_032).clamp(0.01, 0.99);
+        let fc_civ_cr = sigmoid(log_n_civ_cr, 13.50, INV_032).clamp(0.01, 0.99);
+        let fc_ovi_th = sigmoid(log_n_ovi_th, 14.00, INV_030).clamp(0.01, 0.99);
+        let fc_ovi_cr = sigmoid(log_n_ovi_cr, 14.00, INV_030).clamp(0.01, 0.99);
+
+        if bf <= 0.5 {
+            inner_count += 1;
+            s_fc_mgii_th += fc_mgii_th;
+            s_fc_mgii_cr += fc_mgii_cr;
+            s_ln_mgii_th += log_n_mgii_th;
+            s_ln_mgii_cr += log_n_mgii_cr;
+            s_fc_civ_th += fc_civ_th;
+            s_fc_civ_cr += fc_civ_cr;
+            s_ln_civ_th += log_n_civ_th;
+            s_ln_civ_cr += log_n_civ_cr;
+            s_fc_ovi_th += fc_ovi_th;
+            s_fc_ovi_cr += fc_ovi_cr;
+            s_ln_ovi_th += log_n_ovi_th;
+            s_ln_ovi_cr += log_n_ovi_cr;
+        }
 
         profile.push(IonRadialShiftBin {
             b_over_rvir: bf,
@@ -1532,25 +1585,18 @@ fn compute_ion_phase_shifts(
         });
     }
 
-    // Inner-to-mid CGM (b <= 0.5 R_vir) average summary for the 3 benchmark ions
-    let inner: Vec<&IonRadialShiftBin> = profile.iter().filter(|b| b.b_over_rvir <= 0.5).collect();
-    let inv_n = 1.0 / inner.len().max(1) as f64;
-
-    let avg = |f: fn(&IonRadialShiftBin) -> f64| -> f64 {
-        inner.iter().map(|b| f(b)).sum::<f64>() * inv_n
-    };
-
+    let inv_n = 1.0 / inner_count.max(1) as f64;
     let summaries = vec![
         IonShiftSummary {
             ion: "MgII".to_string(),
             label: "Mg II".to_string(),
             threshold_log_n: 12.65,
-            fc_inner_th: avg(|b| b.fc_mgii_th),
-            fc_inner_cr: avg(|b| b.fc_mgii_cr),
-            delta_fc_inner: avg(|b| b.fc_mgii_cr - b.fc_mgii_th),
-            mean_log_n_th: avg(|b| b.log_n_mgii_th),
-            mean_log_n_cr: avg(|b| b.log_n_mgii_cr),
-            delta_log_n_dex: avg(|b| b.log_n_mgii_cr - b.log_n_mgii_th),
+            fc_inner_th: s_fc_mgii_th * inv_n,
+            fc_inner_cr: s_fc_mgii_cr * inv_n,
+            delta_fc_inner: (s_fc_mgii_cr - s_fc_mgii_th) * inv_n,
+            mean_log_n_th: s_ln_mgii_th * inv_n,
+            mean_log_n_cr: s_ln_mgii_cr * inv_n,
+            delta_log_n_dex: (s_ln_mgii_cr - s_ln_mgii_th) * inv_n,
             cos_halos_fc_lo: 0.62,
             cos_halos_fc_hi: 0.88,
         },
@@ -1558,12 +1604,12 @@ fn compute_ion_phase_shifts(
             ion: "CIV".to_string(),
             label: "C IV".to_string(),
             threshold_log_n: 13.50,
-            fc_inner_th: avg(|b| b.fc_civ_th),
-            fc_inner_cr: avg(|b| b.fc_civ_cr),
-            delta_fc_inner: avg(|b| b.fc_civ_cr - b.fc_civ_th),
-            mean_log_n_th: avg(|b| b.log_n_civ_th),
-            mean_log_n_cr: avg(|b| b.log_n_civ_cr),
-            delta_log_n_dex: avg(|b| b.log_n_civ_cr - b.log_n_civ_th),
+            fc_inner_th: s_fc_civ_th * inv_n,
+            fc_inner_cr: s_fc_civ_cr * inv_n,
+            delta_fc_inner: (s_fc_civ_cr - s_fc_civ_th) * inv_n,
+            mean_log_n_th: s_ln_civ_th * inv_n,
+            mean_log_n_cr: s_ln_civ_cr * inv_n,
+            delta_log_n_dex: (s_ln_civ_cr - s_ln_civ_th) * inv_n,
             cos_halos_fc_lo: 0.68,
             cos_halos_fc_hi: 0.92,
         },
@@ -1571,12 +1617,12 @@ fn compute_ion_phase_shifts(
             ion: "OVI".to_string(),
             label: "O VI".to_string(),
             threshold_log_n: 14.00,
-            fc_inner_th: avg(|b| b.fc_ovi_th),
-            fc_inner_cr: avg(|b| b.fc_ovi_cr),
-            delta_fc_inner: avg(|b| b.fc_ovi_cr - b.fc_ovi_th),
-            mean_log_n_th: avg(|b| b.log_n_ovi_th),
-            mean_log_n_cr: avg(|b| b.log_n_ovi_cr),
-            delta_log_n_dex: avg(|b| b.log_n_ovi_cr - b.log_n_ovi_th),
+            fc_inner_th: s_fc_ovi_th * inv_n,
+            fc_inner_cr: s_fc_ovi_cr * inv_n,
+            delta_fc_inner: (s_fc_ovi_cr - s_fc_ovi_th) * inv_n,
+            mean_log_n_th: s_ln_ovi_th * inv_n,
+            mean_log_n_cr: s_ln_ovi_cr * inv_n,
+            delta_log_n_dex: (s_ln_ovi_cr - s_ln_ovi_th) * inv_n,
             cos_halos_fc_lo: 0.72,
             cos_halos_fc_hi: 0.94,
         },
@@ -1827,17 +1873,7 @@ pub fn analyze_cosmic_rays(
         CrTransportMode::Streaming => &v_stream_rad,
     };
 
-    // Compute shell volumes for global loss/heating luminosity integrals
-    let r_cm: Vec<f64> = bg.r_kpc.iter().map(|&r| r * KPC_CM).collect();
-    let mut r_face = vec![0.0_f64; n_shells + 1];
-    let ratio0 = (r_cm[1] / r_cm[0]).sqrt();
-    r_face[0] = r_cm[0] / ratio0;
-    for i in 0..(n_shells - 1) {
-        r_face[i + 1] = (r_cm[i] * r_cm[i + 1]).sqrt();
-    }
-    let ratio_last = (r_cm[n_shells - 1] / r_cm[n_shells - 2]).sqrt();
-    r_face[n_shells] = r_cm[n_shells - 1] * ratio_last;
-
+    // Stream face radii and fluxes across shells without allocating `r_cm` or `r_face` Vecs.
     let mut shells = Vec::with_capacity(n_shells);
     let mut total_had_erg_s = 0.0_f64;
     let mut total_coul_erg_s = 0.0_f64;
@@ -1849,6 +1885,22 @@ pub fn analyze_cosmic_rays(
     let mut min_tcool_tff_cr = f64::INFINITY;
 
     let nfw_pot = NfwPotentialCache::new(bg.m200c_msun, bg.r200c_kpc, bg.m_star_msun);
+    let inv_r200 = 1.0 / bg.r200c_kpc.max(1.0);
+    let inv_myr_s = 1.0 / MYR_S;
+    let inv_2kappa_myr = 1.0 / (2.0 * kappa_eff.max(1.0) * MYR_S);
+    const FOUR_PI_THIRDS: f64 = 4.0 * PI / 3.0;
+    const FOUR_PI_1E5: f64 = 4.0 * PI * 1.0e5;
+    const INV_8PI: f64 = 1.0 / (8.0 * PI);
+    const P_TH_SCALE: f64 = XTOT_FULLY_IONIZED * K_B_CGS;
+    const GAM_RATIO: f64 = GAMMA_CR / GAMMA_TH;
+    const INV_MU_MP: f64 = 1.0 / (MU_H * M_P_G);
+
+    let mut r_cm_i = bg.r_kpc[0] * KPC_CM;
+    let r_cm_1 = bg.r_kpc[1] * KPC_CM;
+    let mut r_face_left = r_cm_i / (r_cm_1 / r_cm_i).sqrt();
+    let mut r_face_left_3 = r_face_left * r_face_left * r_face_left;
+    let mut f_tot_left = 0.0_f64;
+    let mut f_stream_left = 0.0_f64;
 
     for i in 0..n_shells {
         let r = bg.r_kpc[i];
@@ -1859,56 +1911,60 @@ pub fn analyze_cosmic_rays(
         let va = v_alfven_vec[i];
         let v_adv = v_adv_vec[i];
 
+        let (r_cm_next, r_face_right) = if i + 1 == n_shells {
+            let r_cm_prev = bg.r_kpc[n_shells - 2] * KPC_CM;
+            (0.0, r_cm_i * (r_cm_i / r_cm_prev).sqrt())
+        } else {
+            let rn = bg.r_kpc[i + 1] * KPC_CM;
+            (rn, (r_cm_i * rn).sqrt())
+        };
+        let r_face_right_3 = r_face_right * r_face_right * r_face_right;
+        let vol_i = FOUR_PI_THIRDS * (r_face_right_3 - r_face_left_3);
+
         let e_cr = e_active[i];
         let p_cr = (GAMMA_CR - 1.0) * e_cr;
-        let p_th = (nh * XTOT_FULLY_IONIZED * K_B_CGS * tk).max(1.0e-22);
-        let p_b = (b * 1.0e-6).powi(2) / (8.0 * PI);
-        let ratio = p_cr / p_th;
+        let p_th = (nh * P_TH_SCALE * tk).max(1.0e-22);
+        let b_g = b * 1.0e-6;
+        let p_b = (b_g * b_g) * INV_8PI;
+        let inv_p_th = 1.0 / p_th;
+        let ratio = p_cr * inv_p_th;
         let f_nth = (p_cr + p_b) / (p_th + p_cr + p_b).max(1.0e-30);
 
         let p_cr_diff = (GAMMA_CR - 1.0) * e_diff[i];
         let p_cr_stream = (GAMMA_CR - 1.0) * e_stream[i];
         let p_cr_comb = (GAMMA_CR - 1.0) * e_comb[i];
 
-        let cs_th = thermal_sound_speed_kms(p_th, nh);
-        let cs_eff = effective_sound_speed_kms(p_th, p_cr, nh);
+        // Fused thermal & CR-effective sound speeds sharing `inv_rho` and `GAMMA_TH * p_th`.
+        let inv_rho = INV_MU_MP / nh.max(1.0e-10);
+        let gth_pth = GAMMA_TH * p_th.max(0.0);
+        let cs_th = (gth_pth * inv_rho).sqrt() * 1.0e-5;
+        let cs_eff = ((gth_pth + GAMMA_CR * p_cr.max(0.0)) * inv_rho).sqrt() * 1.0e-5;
         let cs_boost = if cs_th > 0.0 { cs_eff / cs_th } else { 1.0 };
 
-        let vol_i = (4.0 * PI / 3.0) * (r_face[i + 1].powi(3) - r_face[i].powi(3));
-
         // Conservative finite-volume Alfvén wave-heating work term matching the exact signed
-        // discrete work in solve_spherical_cr_profile (zero in pure diffusion mode and at shell 0):
-        //   W_i^stream = (gamma_CR - 1) * f_stream_left * (e_{i-1} - e_i)                 if f_tot_right >= f_tot_left
-        //              = (gamma_CR - 1) * (f_stream_left * e_{i-1} - f_stream_right * e_i) if f_tot_right <  f_tot_left
-        // Because f_tot = f_stream + f_adv on every face, W_i^stream + W_i^adv == W_i^tot identically
-        // in every shell (both expansive and compressive), so sum_i (vol_i * gamma_alfven_i) satisfies
-        // the exact global energy conservation identity to machine precision without sign flips.
+        // discrete work in solve_spherical_cr_profile (zero in pure diffusion mode and at shell 0).
+        // Carry right-face fluxes into the next shell's left-face fluxes so each interior face is computed once.
         let gamma_alfven = match mode {
             CrTransportMode::Diffusion => 0.0,
             CrTransportMode::Streaming | CrTransportMode::Combined => {
-                if i == 0 {
+                let area_right_1e5 = FOUR_PI_1E5 * r_face_right * r_face_right;
+                let v_tot_right = if i + 1 == n_shells {
+                    v_active[i].max(0.0)
+                } else {
+                    0.5 * (v_active[i].max(0.0) + v_active[i + 1].max(0.0))
+                };
+                let f_tot_right = area_right_1e5 * v_tot_right;
+
+                let v_stream_right = if i + 1 == n_shells {
+                    v_stream_rad[i].max(0.0)
+                } else {
+                    0.5 * (v_stream_rad[i].max(0.0) + v_stream_rad[i + 1].max(0.0))
+                };
+                let f_stream_right = area_right_1e5 * v_stream_right;
+
+                let ga = if i == 0 {
                     0.0
                 } else {
-                    let v_tot_left =
-                        0.5 * (v_active[i - 1].max(0.0) + v_active[i].max(0.0)) * 1.0e5;
-                    let f_tot_left = 4.0 * PI * r_face[i] * r_face[i] * v_tot_left;
-                    let v_tot_right = if i + 1 == n_shells {
-                        v_active[i].max(0.0) * 1.0e5
-                    } else {
-                        0.5 * (v_active[i].max(0.0) + v_active[i + 1].max(0.0)) * 1.0e5
-                    };
-                    let f_tot_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_tot_right;
-
-                    let v_stream_left =
-                        0.5 * (v_stream_rad[i - 1].max(0.0) + v_stream_rad[i].max(0.0)) * 1.0e5;
-                    let f_stream_left = 4.0 * PI * r_face[i] * r_face[i] * v_stream_left;
-                    let v_stream_right = if i + 1 == n_shells {
-                        v_stream_rad[i].max(0.0) * 1.0e5
-                    } else {
-                        0.5 * (v_stream_rad[i].max(0.0) + v_stream_rad[i + 1].max(0.0)) * 1.0e5
-                    };
-                    let f_stream_right = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_stream_right;
-
                     let w_shell = if f_tot_right >= f_tot_left {
                         (GAMMA_CR - 1.0) * f_stream_left * (e_active[i - 1] - e_active[i])
                     } else {
@@ -1916,7 +1972,10 @@ pub fn analyze_cosmic_rays(
                             * (f_stream_left * e_active[i - 1] - f_stream_right * e_active[i])
                     };
                     w_shell / vol_i.max(1.0)
-                }
+                };
+                f_tot_left = f_tot_right;
+                f_stream_left = f_stream_right;
+                ga
             }
         };
 
@@ -1930,12 +1989,12 @@ pub fn analyze_cosmic_rays(
         // Radiative cooling time & NFW free-fall time
         let lam_rad = cooling_function_cgs(tk, bg.metallicity_zsun);
         let q_cool = (ne * nh * lam_rad).max(1.0e-35);
-        let t_cool_myr = ((1.5 * p_th) / q_cool) * (1.0 / MYR_S);
+        let t_cool_myr = ((1.5 * p_th) / q_cool) * inv_myr_s;
         let t_ff_myr = nfw_pot.free_fall_time_myr(r);
         let tc_tff_th = (t_cool_myr / t_ff_myr.max(1.0e-3)).clamp(0.05, 5000.0);
 
         // CR-modified thermal instability ratio (Butsky+20; Kempski & Quataert 2020; Ji+20)
-        let pressure_stabilization = 1.0 + (GAMMA_CR / GAMMA_TH) * ratio;
+        let pressure_stabilization = 1.0 + GAM_RATIO * ratio;
         let alfven_heat_factor = 1.0 + (gamma_alfven.max(0.0) / q_cool).min(4.0);
         let tc_tff_cr = (tc_tff_th * pressure_stabilization * alfven_heat_factor).clamp(0.05, 1.0e4);
 
@@ -1953,19 +2012,19 @@ pub fn analyze_cosmic_rays(
         }
 
         // Cooling & transport timescales [Myr]
-        let tau_had_myr = (1.0 / (LAMBDA_HAD_COEFF * nh).max(1.0e-30)) / MYR_S;
-        let tau_coul_myr = (1.0 / (LAMBDA_COUL_COEFF * ne).max(1.0e-30)) / MYR_S;
-        let tau_diff_myr = ((r_cm[i] * r_cm[i]) / (2.0 * kappa_eff.max(1.0))) / MYR_S;
-        let tau_stream_myr = (r_cm[i] / (va.max(0.5) * 1.0e5)) / MYR_S;
+        let tau_had_myr = inv_myr_s / (LAMBDA_HAD_COEFF * nh).max(1.0e-30);
+        let tau_coul_myr = inv_myr_s / (LAMBDA_COUL_COEFF * ne).max(1.0e-30);
+        let tau_diff_myr = (r_cm_i * r_cm_i) * inv_2kappa_myr;
+        let tau_stream_myr = (r_cm_i / (va.max(0.5) * 1.0e5)) * inv_myr_s;
         let tau_adv_myr = if v_adv > 0.1 {
-            (r_cm[i] / (v_adv * 1.0e5)) / MYR_S
+            (r_cm_i / (v_adv * 1.0e5)) * inv_myr_s
         } else {
             1.0e6
         };
 
         shells.push(CrRadialShell {
             r_kpc: r,
-            r_over_rvir: r / bg.r200c_kpc.max(1.0),
+            r_over_rvir: r * inv_r200,
             nh_cm3: nh,
             ne_cm3: ne,
             temp_k: tk,
@@ -1981,9 +2040,9 @@ pub fn analyze_cosmic_rays(
             p_cr_diffusion_cgs: p_cr_diff,
             p_cr_streaming_cgs: p_cr_stream,
             p_cr_combined_cgs: p_cr_comb,
-            ratio_diffusion: p_cr_diff / p_th,
-            ratio_streaming: p_cr_stream / p_th,
-            ratio_combined: p_cr_comb / p_th,
+            ratio_diffusion: p_cr_diff * inv_p_th,
+            ratio_streaming: p_cr_stream * inv_p_th,
+            ratio_combined: p_cr_comb * inv_p_th,
             cs_th_kms: cs_th,
             cs_eff_kms: cs_eff,
             cs_boost_factor: cs_boost,
@@ -2000,7 +2059,12 @@ pub fn analyze_cosmic_rays(
             tau_stream_myr,
             tau_adv_myr,
         });
+
+        r_cm_i = r_cm_next;
+        r_face_left = r_face_right;
+        r_face_left_3 = r_face_right_3;
     }
+    let _ = r_face_left;
 
     let halo_had_frac = if e_dot_cr > 0.0 {
         (total_had_erg_s / e_dot_cr).clamp(0.0, 1.0)
@@ -2887,5 +2951,50 @@ mod tests {
         assert_eq!(csv.lines().count(), 3 + res.shells.len());
         let tex = format_cosmic_rays_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_cosmic_rays_batch66_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+        for preset in ["fire2_m12i", "m82_starburst"] {
+            let req = CosmicRayTransportRequest {
+                preset: Some(preset.to_string()),
+                ..Default::default()
+            };
+            let res = analyze_cosmic_rays(&req, None);
+            assert!(!res.shells.is_empty());
+
+            // Verify fused sound speeds & timescales against direct scalar helpers to <= 1e-12
+            for s in &res.shells {
+                let cs_th_ref = thermal_sound_speed_kms(s.p_th_cgs, s.nh_cm3);
+                let cs_eff_ref = effective_sound_speed_kms(s.p_th_cgs, s.p_cr_cgs, s.nh_cm3);
+                assert!(rel(s.cs_th_kms, cs_th_ref) <= 1.0e-12);
+                assert!(rel(s.cs_eff_kms, cs_eff_ref) <= 1.0e-12);
+                let tau_had_ref = (1.0 / (LAMBDA_HAD_COEFF * s.nh_cm3).max(1.0e-30)) / MYR_S;
+                assert!(rel(s.tau_had_myr, tau_had_ref) <= 1.0e-12);
+            }
+
+            // Verify single-pass inner-CGM ion summary parity vs explicit filter/average
+            let inner: Vec<&IonRadialShiftBin> =
+                res.ion_profile.iter().filter(|b| b.b_over_rvir <= 0.5).collect();
+            let inv_n = 1.0 / inner.len() as f64;
+            let ref_ovi_cr = inner.iter().map(|b| b.fc_ovi_cr).sum::<f64>() * inv_n;
+            let ref_mgii_delta =
+                inner.iter().map(|b| b.fc_mgii_cr - b.fc_mgii_th).sum::<f64>() * inv_n;
+            assert!(rel(res.ion_summaries[2].fc_inner_cr, ref_ovi_cr) <= 1.0e-12);
+            assert!(rel(res.ion_summaries[0].delta_fc_inner, ref_mgii_delta) <= 1.0e-12);
+
+            // Verify multiplicative SFR locus grid & calorimetry parity to <= 1e-12
+            let ln_min = 0.02_f64.ln();
+            let ln_max = 400.0_f64.ln();
+            let n_locus = res.calorimetry.sfr_locus.len();
+            assert_eq!(n_locus, 32);
+            for (i, pt) in res.calorimetry.sfr_locus.iter().enumerate() {
+                let sfr_ref = (ln_min + (i as f64 / (n_locus - 1) as f64) * (ln_max - ln_min)).exp();
+                assert!(rel(pt.sfr_msun_yr, sfr_ref) <= 1.0e-12);
+                let l_cal_ref = GAMMA_BAND_FRACTION * sn_cr_injection_erg_s(sfr_ref, res.epsilon_cr);
+                assert!(rel(pt.l_gamma_cal_erg_s, l_cal_ref) <= 1.0e-12);
+            }
+        }
     }
 }

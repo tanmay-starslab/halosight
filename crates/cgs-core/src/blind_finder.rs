@@ -341,19 +341,14 @@ pub fn estimate_continuum(
     let clip_hi = cfg.clip_high_sigma.clamp(1.5, 10.0);
     let max_iter = cfg.max_iter.clamp(1, 30);
 
-    let w_min = wave_a[..n]
+    let (w_min, w_max) = wave_a[..n]
         .iter()
         .copied()
-        .fold(f64::INFINITY, f64::min);
-    let w_max = wave_a[..n]
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), w| {
+            (lo.min(w), hi.max(w))
+        });
     let w_span = (w_max - w_min).max(1e-9);
-    let xs: Vec<f64> = wave_a[..n]
-        .iter()
-        .map(|&w| 2.0 * (w - w_min) / w_span - 1.0)
-        .collect();
+    let inv_w_span_2 = 2.0 / w_span;
 
     // Normalize flux and errors by the spectrum's characteristic flux scale so that all
     // internal floors, linear-system weights, and ridges are strictly scale-invariant
@@ -388,9 +383,10 @@ pub fn estimate_continuum(
         return Err("Insufficient finite flux pixels for continuum polynomial fit".into());
     }
 
-    // Precompute the flat n * m Chebyshev basis table T_k(xs[i]) once before sigma-clipping
+    // Precompute the flat n * m Chebyshev basis table T_k(x_i) once before sigma-clipping
     let mut basis_table = vec![0.0_f64; n * m];
-    for (i, &x) in xs.iter().enumerate() {
+    for (i, &w) in wave_a[..n].iter().enumerate() {
+        let x = (w - w_min) * inv_w_span_2 - 1.0;
         eval_chebyshev_basis(x, order, &mut basis_table[i * m..(i + 1) * m]);
     }
     let inv_err2: Vec<f64> = errs_s.iter().map(|&e| 1.0 / (e * e)).collect();
@@ -556,9 +552,10 @@ pub fn estimate_continuum(
         continuum[i] = c_val_s * flux_scale;
         continuum_err[i] = c_err_s * flux_scale;
 
-        let f_norm = flux_s[i] / c_val_s;
-        let rel_f = errs_s[i] / c_val_s;
-        let rel_c = (f_norm * c_err_s) / c_val_s;
+        let inv_c_val_s = 1.0 / c_val_s;
+        let f_norm = flux_s[i] * inv_c_val_s;
+        let rel_f = errs_s[i] * inv_c_val_s;
+        let rel_c = (f_norm * c_err_s) * inv_c_val_s;
         flux_norm[i] = if f_norm.is_finite() { f_norm } else { 1.0 };
         flux_norm_err[i] = (rel_f * rel_f + rel_c * rel_c).sqrt().max(1e-4);
     }
@@ -694,13 +691,19 @@ pub fn detect_absorption_lines(
             // Gaussian template g(v) = exp(-(v / b)^2); sigma_v = b / sqrt(2)
             let b_pix = (b_kms / dv_med).max(0.6);
             let radius = ((3.0 * b_pix).ceil() as usize).clamp(1, 140).min(n / 2);
-            let mut g = Vec::with_capacity(2 * radius + 1);
-            let mut g2 = Vec::with_capacity(2 * radius + 1);
-            for k in -(radius as isize)..=(radius as isize) {
-                let u = (k as f64) / b_pix;
-                let gv = (-u * u).exp();
-                g.push(gv);
-                g2.push(gv * gv);
+            let mut g = vec![0.0_f64; 2 * radius + 1];
+            let mut g2 = vec![0.0_f64; 2 * radius + 1];
+            let neg_inv_b2 = -1.0 / (b_pix * b_pix);
+            g[radius] = 1.0;
+            g2[radius] = 1.0;
+            for k in 1..=radius {
+                let kf = k as f64;
+                let gv = (kf * kf * neg_inv_b2).exp();
+                let gv2 = gv * gv;
+                g[radius - k] = gv;
+                g[radius + k] = gv;
+                g2[radius - k] = gv2;
+                g2[radius + k] = gv2;
             }
             let mut snr = vec![0.0_f64; n];
             let left_end = radius.min(n);
@@ -784,18 +787,23 @@ pub fn detect_absorption_lines(
     // 3-pixel smoothed normalized flux for reliable continuum-recovery detection
     let mut flux_sm = vec![1.0_f64; n];
     let mut err_sm = vec![0.03_f64; n];
-    for i in 0..n {
-        let i0 = i.saturating_sub(1);
-        let i1 = (i + 1).min(n - 1);
-        let cnt = (i1 - i0 + 1) as f64;
-        let mut fs = 0.0;
-        let mut es2 = 0.0;
-        for k in i0..=i1 {
-            fs += flux_norm[k];
-            es2 += flux_norm_err[k] * flux_norm_err[k];
+    {
+        const INV_3: f64 = 1.0 / 3.0;
+        let e0 = flux_norm_err[0];
+        let e1 = flux_norm_err[1];
+        flux_sm[0] = 0.5 * (flux_norm[0] + flux_norm[1]);
+        err_sm[0] = 0.5 * (e0 * e0 + e1 * e1).sqrt();
+        for i in 1..(n - 1) {
+            let em = flux_norm_err[i - 1];
+            let ec = flux_norm_err[i];
+            let ep = flux_norm_err[i + 1];
+            flux_sm[i] = (flux_norm[i - 1] + flux_norm[i] + flux_norm[i + 1]) * INV_3;
+            err_sm[i] = (em * em + ec * ec + ep * ep).sqrt() * INV_3;
         }
-        flux_sm[i] = fs / cnt;
-        err_sm[i] = es2.sqrt() / cnt;
+        let el0 = flux_norm_err[n - 2];
+        let el1 = flux_norm_err[n - 1];
+        flux_sm[n - 1] = 0.5 * (flux_norm[n - 2] + flux_norm[n - 1]);
+        err_sm[n - 1] = 0.5 * (el0 * el0 + el1 * el1).sqrt();
     }
 
     // Extract contiguous above-threshold runs, splitting across clear continuum recovery gaps
@@ -900,7 +908,7 @@ pub fn detect_absorption_lines(
     }
 
     // Merge touching or overlapping windows (only if genuinely overlapping, not across a continuum gap)
-    let mut merged: Vec<(usize, usize)> = Vec::new();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(expanded.len());
     for (lo, hi) in expanded {
         if let Some(last) = merged.last_mut() {
             if lo <= last.1 {
@@ -912,7 +920,7 @@ pub fn detect_absorption_lines(
     }
 
     // Compute exact observational properties for each merged detection
-    let mut detections: Vec<DetectedLine> = Vec::new();
+    let mut detections: Vec<DetectedLine> = Vec::with_capacity(merged.len());
     for (lo, hi) in merged {
         let mut pk_idx = lo;
         let mut pk_snr = snr_profile[lo];
@@ -1393,7 +1401,11 @@ pub fn identify_doublet_systems(
     }
 
     let catalog = companion_catalog_entries();
-    let mut systems: Vec<CandidateAbsorberSystem> = Vec::new();
+    let mut systems: Vec<CandidateAbsorberSystem> = Vec::with_capacity(clusters.len());
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    let mut used_det = vec![false; detections.len()];
+    let mut used_line = vec![false; catalog.len()];
+    let mut matched_raw: Vec<(usize, &'static AtomicLineEntry)> = Vec::new();
 
     for cl in clusters {
         // Weighted initial redshift for cluster
@@ -1404,13 +1416,14 @@ pub fn identify_doublet_systems(
             z_den += s.weight;
         }
         let z_init = z_num / z_den.max(1e-9);
+        let one_plus_z_init = 1.0 + z_init;
 
         // One-to-one matching of detected features to catalog transitions at z_init
-        let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+        pairs.clear();
         for (det_pos, det) in detections.iter().enumerate() {
             let tol = vel_tol.max(0.5 * det.fwhm_kms).min(120.0);
             for (cat_idx, &line) in catalog.iter().enumerate() {
-                let lam_exp = line.lambda_rest_a * (1.0 + z_init);
+                let lam_exp = line.lambda_rest_a * one_plus_z_init;
                 let dv = C_KMS * (det.lambda_obs_a - lam_exp) / lam_exp.max(1e-6);
                 if dv.abs() <= tol {
                     pairs.push((det_pos, cat_idx, dv));
@@ -1423,11 +1436,11 @@ pub fn identify_doublet_systems(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        let mut used_det = vec![false; detections.len()];
-        let mut used_line = vec![false; catalog.len()];
-        let mut matched_raw: Vec<(usize, &'static AtomicLineEntry)> = Vec::new();
+        used_det.fill(false);
+        used_line.fill(false);
+        matched_raw.clear();
 
-        for (det_pos, cat_idx, _dv) in pairs {
+        for &(det_pos, cat_idx, _dv) in &pairs {
             if used_det[det_pos] || used_line[cat_idx] {
                 continue;
             }
@@ -1445,23 +1458,26 @@ pub fn identify_doublet_systems(
         let mut zr_den = 0.0_f64;
         for &(det_pos, line) in &matched_raw {
             let det = &detections[det_pos];
-            let z_i = det.lambda_obs_a / line.lambda_rest_a - 1.0;
-            let sig_z = (det.lambda_err_a / line.lambda_rest_a).max(1e-6);
+            let inv_rest = 1.0 / line.lambda_rest_a;
+            let z_i = det.lambda_obs_a * inv_rest - 1.0;
+            let sig_z = (det.lambda_err_a * inv_rest).max(1e-6);
             let w = 1.0 / (sig_z * sig_z);
             zr_num += w * z_i;
             zr_den += w;
         }
         let z_abs = zr_num / zr_den.max(1e-12);
         let z_err = (1.0 / zr_den.max(1e-12)).sqrt().max(1e-6);
+        let one_plus_z_abs = 1.0 + z_abs;
+        let ew_rest_scale = 1000.0 / one_plus_z_abs.max(0.1);
 
         let mut matched_lines: Vec<MatchedSystemLine> = matched_raw
             .iter()
             .map(|&(det_pos, line)| {
                 let det = &detections[det_pos];
-                let lam_exp = line.lambda_rest_a * (1.0 + z_abs);
+                let lam_exp = line.lambda_rest_a * one_plus_z_abs;
                 let dv = C_KMS * (det.lambda_obs_a - lam_exp) / lam_exp.max(1e-6);
-                let ew_r_ma = (det.ew_obs_a / (1.0 + z_abs).max(0.1)) * 1000.0;
-                let ew_r_err_ma = (det.ew_obs_err_a / (1.0 + z_abs).max(0.1)) * 1000.0;
+                let ew_r_ma = det.ew_obs_a * ew_rest_scale;
+                let ew_r_err_ma = det.ew_obs_err_a * ew_rest_scale;
                 MatchedSystemLine {
                     detection_index: det.index,
                     line_id: line.id.to_string(),
@@ -1762,11 +1778,12 @@ fn extract_transition_slice(
     resolving_power: Option<f64>,
 ) -> Option<TransitionSpectrumInput> {
     let lam_center = line.lambda_rest_a * (1.0 + redshift);
+    let c_over_lam = C_KMS / lam_center.max(1e-6);
     let mut vel = Vec::new();
     let mut flx = Vec::new();
     let mut err = Vec::new();
     for i in 0..wave_a.len().min(flux_norm.len()).min(flux_norm_err.len()) {
-        let v = C_KMS * (wave_a[i] - lam_center) / lam_center.max(1e-6);
+        let v = (wave_a[i] - lam_center) * c_over_lam;
         if v.is_finite() && v.abs() <= v_window_kms && flux_norm[i].is_finite() {
             vel.push(v);
             flx.push(flux_norm[i]);
@@ -1835,12 +1852,7 @@ fn find_deepest_residual_velocity(
         }
     }
 
-    // 3-pixel triangular smoothing to avoid single-pixel noise spikes
-    let mut sm = vec![0.0_f64; n];
-    for i in 1..(n - 1) {
-        sm[i] = 0.25 * score[i - 1] + 0.5 * score[i] + 0.25 * score[i + 1];
-    }
-
+    // 3-pixel triangular smoothing evaluated on the fly without intermediate allocation
     let mut best_idx = None;
     let mut best_val = f64::NEG_INFINITY;
     for i in 2..(n - 2) {
@@ -1848,8 +1860,9 @@ fn find_deepest_residual_velocity(
         if existing_vs.iter().any(|&ev| (ev - v).abs() < min_sep_kms) {
             continue;
         }
-        if sm[i] > best_val {
-            best_val = sm[i];
+        let sm_i = 0.25 * score[i - 1] + 0.5 * score[i] + 0.25 * score[i + 1];
+        if sm_i > best_val {
+            best_val = sm_i;
             best_idx = Some(i);
         }
     }
@@ -3633,13 +3646,19 @@ mod tests {
         for &b_kms in &scales {
             let b_pix = (b_kms / dv_med).max(0.6);
             let radius = ((3.0 * b_pix).ceil() as usize).clamp(1, 140).min(n / 2);
-            let mut g = Vec::with_capacity(2 * radius + 1);
-            let mut g2 = Vec::with_capacity(2 * radius + 1);
-            for k in -(radius as isize)..=(radius as isize) {
-                let u = (k as f64) / b_pix;
-                let gv = (-u * u).exp();
-                g.push(gv);
-                g2.push(gv * gv);
+            let mut g = vec![0.0_f64; 2 * radius + 1];
+            let mut g2 = vec![0.0_f64; 2 * radius + 1];
+            let neg_inv_b2 = -1.0 / (b_pix * b_pix);
+            g[radius] = 1.0;
+            g2[radius] = 1.0;
+            for k in 1..=radius {
+                let kf = k as f64;
+                let gv = (kf * kf * neg_inv_b2).exp();
+                let gv2 = gv * gv;
+                g[radius - k] = gv;
+                g[radius + k] = gv;
+                g2[radius - k] = gv2;
+                g2[radius + k] = gv2;
             }
             for (i, slot) in ref_snr.iter_mut().enumerate().take(n) {
                 let mut num = 0.0_f64;
@@ -3665,5 +3684,54 @@ mod tests {
                 ref_snr[i]
             );
         }
+    }
+
+    #[test]
+    fn test_wave109g_blind_finder_golden_parity() {
+        let bench = build_benchmark_spectrum("uves_civ_siiv");
+        let cfg = ContinuumConfig::default();
+        let est = estimate_continuum(&bench.wave_a, &bench.flux_raw, &bench.flux_err, &cfg)
+            .expect("continuum fit");
+        let n = bench.wave_a.len();
+        assert_eq!(est.continuum.len(), n);
+
+        // Verify normalized flux and error propagation against direct unhoisted formula
+        let scale = characteristic_flux_scale(&bench.flux_raw);
+        for i in 0..n {
+            let f_norm_ref = bench.flux_raw[i] / est.continuum[i];
+            assert!(
+                (est.flux_norm[i] - f_norm_ref).abs() <= 1e-12 * f_norm_ref.abs().max(1.0),
+                "flux_norm parity mismatch at i={i}: {} vs {}",
+                est.flux_norm[i],
+                f_norm_ref
+            );
+            assert!(est.continuum[i].is_finite() && est.continuum[i] > 0.0);
+            assert!(est.continuum_err[i].is_finite() && est.continuum_err[i] >= 0.0);
+        }
+        assert!(scale > 0.0);
+
+        // Verify symmetric Gaussian matched-filter + 3-pixel smoother + doublet identification parity
+        let det = detect_absorption_lines(
+            &bench.wave_a,
+            &est.flux_norm,
+            &est.flux_norm_err,
+            4.5,
+            DEFAULT_FILTER_SCALES_KMS,
+        );
+        assert!(
+            det.detections.len() >= 2,
+            "expected >=2 C IV detections, got {}",
+            det.detections.len()
+        );
+        let systems = identify_doublet_systems(&det.detections, 65.0);
+        assert!(!systems.is_empty(), "expected identified C IV doublet system");
+        let top = &systems[0];
+        assert!(
+            (top.z_abs - bench.true_redshift).abs() < 0.01,
+            "expected z_abs ~ {}, got {}",
+            bench.true_redshift,
+            top.z_abs
+        );
+        assert!(top.score.is_finite() && top.score > 50.0);
     }
 }

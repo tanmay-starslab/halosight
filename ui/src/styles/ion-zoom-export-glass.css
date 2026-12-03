@@ -1,0 +1,49 @@
+/* Lazy Ion Zoom, Export, Perf HUD & Menu Dropdown Glass / Focus Helpers (extracted from studio.css in Wave 109F, lazy-loaded by IonZoomModal.ts, ExportModal.ts, PerfHud.ts & TopHeader.ts) */
+
+.export-card button:focus-visible,
+.perf-hud button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+[data-zoom-copy-latex] {
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 150ms var(--ease-flow),
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+[data-zoom-copy-latex].active {
+  background: rgba(74, 222, 128, 0.14);
+  border-color: rgba(74, 222, 128, 0.46);
+  color: var(--emerald);
+}
+
+[data-theme='light'] [data-zoom-copy-latex].active {
+  background: rgba(21, 128, 61, 0.12);
+  border-color: rgba(21, 128, 61, 0.45);
+  color: #14532d;
+}
+
+[data-zoom-copy-latex]:focus-visible,
+[data-zoom-xaxis]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+/* Tier 2 Floating Liquid-Glass Modals & HUDs (24px blur + specular rim + deep shadow) */
+.menu-dropdown,
+.ion-zoom-card,
+#perf-hud {
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.ion-zoom-card [data-voigt-only][hidden],
+.ion-zoom-card [data-thermal-only][hidden] {
+  display: none !important;
+}

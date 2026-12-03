@@ -735,16 +735,27 @@ pub fn lisa_sn_hz_inv(freq_hz: f64) -> f64 {
     }
     const L_M: f64 = 2.5e9;
     const F_STAR: f64 = 19.09e-3;
+    const INV_F_STAR: f64 = 1.0 / F_STAR;
+    const P_OMS_0: f64 = 1.5e-11 * 1.5e-11;
+    const P_ACC_0: f64 = 3.0e-15 * 3.0e-15;
+    const S_INST_PRE: f64 = 10.0 / (3.0 * L_M * L_M);
+    const INV_8E_3: f64 = 1.0 / 8.0e-3;
 
-    let p_oms = (1.5e-11_f64).powi(2) * (1.0 + (2.0e-3 / f).powi(4));
-    let p_acc = (3.0e-15_f64).powi(2)
-        * (1.0 + (0.4e-3 / f).powi(2))
-        * (1.0 + (f / 8.0e-3).powi(4));
+    let inv_f = 1.0 / f;
+    let r_oms = 2.0e-3 * inv_f;
+    let r_oms2 = r_oms * r_oms;
+    let p_oms = P_OMS_0 * (1.0 + r_oms2 * r_oms2);
+    let r_acc1 = 0.4e-3 * inv_f;
+    let r_acc2 = f * INV_8E_3;
+    let r_acc2_sq = r_acc2 * r_acc2;
+    let p_acc = P_ACC_0 * (1.0 + r_acc1 * r_acc1) * (1.0 + r_acc2_sq * r_acc2_sq);
 
-    let f_ratio = f / F_STAR;
+    let f_ratio = f * INV_F_STAR;
     let two_pi_f = 2.0 * PI * f;
-    let s_inst = (10.0 / (3.0 * L_M * L_M))
-        * (p_oms + 2.0 * (1.0 + f_ratio.cos().powi(2)) * p_acc / two_pi_f.powi(4))
+    let two_pi_f2 = two_pi_f * two_pi_f;
+    let cos_fr = f_ratio.cos();
+    let s_inst = S_INST_PRE
+        * (p_oms + 2.0 * (1.0 + cos_fr * cos_fr) * p_acc / (two_pi_f2 * two_pi_f2))
         * (1.0 + 0.6 * f_ratio * f_ratio);
 
     // 4-year Galactic confusion foreground (Robson, Cornish & Liu 2019 Table 1)
@@ -756,7 +767,8 @@ pub fn lisa_sn_hz_inv(freq_hz: f64) -> f64 {
         let gamma = 1680.0;
         let f_k = 0.00113;
         let exponent = (-f.powf(alpha) + beta * f * (kappa * f).sin()).clamp(-60.0, 20.0);
-        let term = a * f.powf(-7.0 / 3.0) * exponent.exp() * (1.0 + (gamma * (f_k - f)).tanh());
+        let f_m73 = 1.0 / (f * f * f.cbrt());
+        let term = a * f_m73 * exponent.exp() * (1.0 + (gamma * (f_k - f)).tanh());
         term.max(0.0)
     } else {
         0.0
@@ -782,14 +794,17 @@ pub fn pta_hn(freq_hz: f64) -> f64 {
     if !(1.5e-9..=5.0e-7).contains(&f) {
         return f64::INFINITY;
     }
-    let f_opt = 8.0e-9; // ~8 nHz sweet spot for 15-yr baseline
-    let h_min = 6.5e-15; // NANOGrav 15-yr 95% CW strain sensitivity floor
-    let low_wall = (f_opt / f).powf(2.2);
-    let high_wall = (f / f_opt).powf(1.05);
+    const F_OPT: f64 = 8.0e-9; // ~8 nHz sweet spot for 15-yr baseline
+    const INV_F_OPT: f64 = 1.0 / F_OPT;
+    const H_MIN: f64 = 6.5e-15; // NANOGrav 15-yr 95% CW strain sensitivity floor
+    const INV_YR_WIDTH: f64 = 1.0 / (0.045 * F_YR_HZ);
+    let ln_r = (f * INV_F_OPT).ln();
+    let low_wall = (-2.2 * ln_r).exp();
+    let high_wall = (1.05 * ln_r).exp();
     // Annual Earth-orbit ephemeris / parallax sensitivity loss spike at f = 1 yr^-1
-    let dx_yr = (f - F_YR_HZ) / (0.045 * F_YR_HZ);
+    let dx_yr = (f - F_YR_HZ) * INV_YR_WIDTH;
     let yr_spike = 1.0 + 14.0 * (-0.5 * dx_yr * dx_yr).exp();
-    h_min * (0.45 * low_wall + 0.55 * high_wall).sqrt() * yr_spike
+    H_MIN * (0.45 * low_wall + 0.55 * high_wall).sqrt() * yr_spike
 }
 
 /// NANOGrav 15-yr / PTA Stochastic Gravitational-Wave Background characteristic strain:
@@ -799,7 +814,9 @@ pub fn sgwb_hc(freq_hz: f64, a_yr: f64) -> f64 {
     if freq_hz <= 0.0 {
         return 0.0;
     }
-    a_yr * (freq_hz / F_YR_HZ).powf(-2.0 / 3.0)
+    const INV_F_YR_HZ: f64 = 1.0 / F_YR_HZ;
+    let c = (freq_hz * INV_F_YR_HZ).cbrt();
+    a_yr / (c * c)
 }
 
 /// LIGO/Virgo/KAGRA (LVK O4 / A+ design) raw one-sided detector strain noise PSD
@@ -861,13 +878,11 @@ where
     let mut prev_val = 0.0;
     let mut f = f_min;
     for i in 0..n_pts {
-        if i == n_pts - 1 {
-            f = hi;
-        }
-        let sn = sn_fn(f);
+        let f_eval = if i + 1 == n_pts { hi } else { f };
+        let sn = sn_fn(f_eval);
         let val = if sn.is_finite() && sn > 0.0 {
-            let hc = phenom.eval(f);
-            (hc * hc) / (f * sn)
+            let hc = phenom.eval(f_eval);
+            (hc * hc) / (f_eval * sn)
         } else {
             0.0
         };
@@ -1039,6 +1054,9 @@ pub fn compute_hardening_evolution(
     let a_gw_m = (0.5 * (lo + hi)).exp();
 
     // Reference separation for Peters circular vs eccentric comparison (defaults to a_GW)
+    let ref_is_agw = a0_ref_pc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .is_none();
     let a_ref_m = a0_ref_pc
         .filter(|v| v.is_finite() && *v > 0.0)
         .map(|pc| pc * PC_M)
@@ -1067,10 +1085,9 @@ pub fn compute_hardening_evolution(
         t_df: f64,
         t_lc: f64,
         t_gas: f64,
-        rate_df: f64,
-        rate_lc: f64,
-        rate_gas: f64,
         rate_env: f64,
+        max_env_rate: f64,
+        env_regime: &'static str,
         inv_t_gw_circ: f64,
     }
 
@@ -1081,6 +1098,15 @@ pub fn compute_hardening_evolution(
         let rate_df = 1.0 / t_df;
         let rate_lc = 1.0 / t_lc;
         let rate_gas = 1.0 / t_gas;
+        let rate_env = rate_df + rate_lc + rate_gas;
+        let max_env_rate = rate_df.max(rate_lc).max(rate_gas);
+        let env_regime = if rate_gas >= rate_df && rate_gas >= rate_lc {
+            "Gas Disk"
+        } else if rate_lc >= rate_df {
+            "Stellar Loss-Cone"
+        } else {
+            "Dynamical Friction"
+        };
         let a = a_m.max(1.0);
         let a2 = a * a;
         let inv_t_gw_circ = 1.0 / (t_gw_circ_4coeff * (a2 * a2));
@@ -1088,10 +1114,9 @@ pub fn compute_hardening_evolution(
             t_df,
             t_lc,
             t_gas,
-            rate_df,
-            rate_lc,
-            rate_gas,
-            rate_env: rate_df + rate_lc + rate_gas,
+            rate_env,
+            max_env_rate,
+            env_regime,
             inv_t_gw_circ,
         }
     };
@@ -1105,16 +1130,11 @@ pub fn compute_hardening_evolution(
         } else {
             0.0
         };
-        let regime =
-            if rate_gw >= env.rate_df && rate_gw >= env.rate_lc && rate_gw >= env.rate_gas {
-                "GW Inspiral"
-            } else if env.rate_gas >= env.rate_df && env.rate_gas >= env.rate_lc {
-                "Gas Disk"
-            } else if env.rate_lc >= env.rate_df {
-                "Stellar Loss-Cone"
-            } else {
-                "Dynamical Friction"
-            };
+        let regime = if rate_gw >= env.max_env_rate {
+            "GW Inspiral"
+        } else {
+            env.env_regime
+        };
         (t_eff, de_du, regime)
     };
 
@@ -1127,12 +1147,14 @@ pub fn compute_hardening_evolution(
     let mut e_curr = e0;
     const RK4_SUBSTEPS: usize = 8;
     let h = dln_a / (RK4_SUBSTEPS as f64);
-    let a_half_step = (-0.5 * h).exp();
-    let a_full_step = (-h).exp();
+    let half_step_ratio = (-0.5 * h).exp();
+    let full_step_ratio = (-h).exp();
+    let h_over_6 = h / 6.0;
+    let half_h = 0.5 * h;
+    let gm_tot_m3_s2 = G_SI * (mtot * MSUN_KG);
+    let inv_pi = 1.0 / PI;
     let inv_gyr_s = 1.0 / GYR_S;
     let inv_pc_m = 1.0 / PC_M;
-    let gm_tot_si = G_SI * (mtot * MSUN_KG);
-    let inv_pi = 1.0 / PI;
 
     let mut a_curr = a_start_m;
     let mut env_curr = env_at_a(a_curr);
@@ -1140,21 +1162,21 @@ pub fn compute_hardening_evolution(
     for i in 0..n_steps {
         if i > 0 {
             for _ in 0..RK4_SUBSTEPS {
-                let a_mid = a_curr * a_half_step;
-                let a_next = a_curr * a_full_step;
+                let a_mid = a_curr * half_step_ratio;
+                let a_next = a_curr * full_step_ratio;
                 let env_mid = env_at_a(a_mid);
                 let env_next = env_at_a(a_next);
 
                 let (k1_t, k1_e, _) = derivs_with_env(env_curr, e_curr);
                 let (k2_t, k2_e, regime_mid) =
-                    derivs_with_env(env_mid, (e_curr + 0.5 * h * k1_e).clamp(0.0, 0.995));
+                    derivs_with_env(env_mid, (e_curr + half_h * k1_e).clamp(0.0, 0.995));
                 let (k3_t, k3_e, _) =
-                    derivs_with_env(env_mid, (e_curr + 0.5 * h * k2_e).clamp(0.0, 0.995));
+                    derivs_with_env(env_mid, (e_curr + half_h * k2_e).clamp(0.0, 0.995));
                 let (k4_t, k4_e, _) =
                     derivs_with_env(env_next, (e_curr + h * k3_e).clamp(0.0, 0.995));
 
-                let dt_sub = (h / 6.0) * (k1_t + 2.0 * k2_t + 2.0 * k3_t + k4_t);
-                e_curr = (e_curr + (h / 6.0) * (k1_e + 2.0 * k2_e + 2.0 * k3_e + k4_e))
+                let dt_sub = h_over_6 * (k1_t + 2.0 * k2_t + 2.0 * k3_t + k4_t);
+                e_curr = (e_curr + h_over_6 * (k1_e + 2.0 * k2_e + 2.0 * k3_e + k4_e))
                     .clamp(0.0, 0.995);
                 a_curr = a_next;
                 env_curr = env_next;
@@ -1171,21 +1193,14 @@ pub fn compute_hardening_evolution(
 
         let rate_gw = env_curr.inv_t_gw_circ * peters_eccentricity_enhancement(e_curr);
         let t_gw = 1.0 / rate_gw;
-        let regime = if rate_gw >= env_curr.rate_df
-            && rate_gw >= env_curr.rate_lc
-            && rate_gw >= env_curr.rate_gas
-        {
+        let regime = if rate_gw >= env_curr.max_env_rate {
             "GW Inspiral"
-        } else if env_curr.rate_gas >= env_curr.rate_df && env_curr.rate_gas >= env_curr.rate_lc {
-            "Gas Disk"
-        } else if env_curr.rate_lc >= env_curr.rate_df {
-            "Stellar Loss-Cone"
         } else {
-            "Dynamical Friction"
+            env_curr.env_regime
         };
 
         // Keplerian GW frequency f_GW = 2 * f_orb = (1/pi) * sqrt(G M / a^3)
-        let f_gw = inv_pi * (gm_tot_si / (a_curr * a_curr * a_curr)).sqrt();
+        let f_gw = inv_pi * (gm_tot_m3_s2 / (a_curr * a_curr * a_curr)).sqrt();
 
         track.push(HardeningTrackPoint {
             time_gyr: t_cum_s * inv_gyr_s,
@@ -1230,7 +1245,11 @@ pub fn compute_hardening_evolution(
         t_df_gyr: t_df_acc / GYR_S,
         t_lc_gyr: t_lc_acc / GYR_S,
         t_gas_gyr: t_gas_acc / GYR_S,
-        t_gw_at_agw_gyr: peters_coalescence_time_s(m1, m2, a_gw_m, e0) / GYR_S,
+        t_gw_at_agw_gyr: if ref_is_agw {
+            t_gw_ecc_ref_s * inv_gyr_s
+        } else {
+            peters_coalescence_time_s(m1, m2, a_gw_m, e0) * inv_gyr_s
+        },
         t_gw_circular_ref_yr: t_gw_circ_ref_s / YR_S,
         t_gw_eccentric_ref_yr: t_gw_ecc_ref_s / YR_S,
         eccentric_speedup_factor: ecc_speedup,
@@ -1500,7 +1519,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
     let log_f_min = -9.0_f64;
     let log_f_max = 3.4_f64;
     let dlf = (log_f_max - log_f_min) / ((n_freq - 1) as f64);
-    let f_step = 10.0_f64.powf(dlf);
+    let f_step = (dlf * std::f64::consts::LN_10).exp();
     let mut strain_curve = Vec::with_capacity(n_freq);
     let mut peak_h_c = 0.0_f64;
 
@@ -1555,8 +1574,8 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
     // PTA continuous-wave strain ratio (best strain ratio in [2 nHz, 200 nHz])
     let mut best_pta_ratio = 0.0_f64;
     let mut best_pta_freq = 8.0e-9_f64;
-    let pta_step = 10.0_f64.powf(2.1 / 79.0);
     let mut f_pta = 10.0_f64.powf(-8.75);
+    let f_pta_step = (2.1 * std::f64::consts::LN_10 / 79.0).exp();
     for _ in 0..80 {
         if f_pta >= f_isco {
             break;
@@ -1570,7 +1589,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
                 best_pta_freq = f_pta;
             }
         }
-        f_pta *= pta_step;
+        f_pta *= f_pta_step;
     }
 
     let primary_detector = if snr_lvk >= snr_lisa && snr_lvk >= 8.0 {
@@ -1590,14 +1609,14 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
     let gm_tot = G_SI * (m_tot * MSUN_KG);
     let r_g_m = gm_tot / (C_SI * C_SI);
     let inv_r_g_m = 1.0 / r_g_m;
-    let one_plus_z = 1.0 + redshift;
-    let tau_step = 10.0_f64.powf(-8.0 / 63.0);
-    let f_gw_step = tau_step.powf(-0.375);
+    let pi_one_plus_z = PI * (1.0 + redshift);
+    let tau_yr_step = (-8.0 * std::f64::consts::LN_10 / 63.0).exp();
+    let f_gw_step = tau_yr_step.powf(-0.375);
     let mut tau_yr = 1.0e4_f64;
     let mut f_circ = circular_gw_freq_hz(mc_z, tau_yr * YR_S);
     for _ in 0..64 {
         let f = f_circ.min(f_ring);
-        let pi_f_src = PI * f * one_plus_z;
+        let pi_f_src = pi_one_plus_z * f;
         let a_m = (gm_tot / (pi_f_src * pi_f_src)).cbrt();
         let hc = phenom.eval(f);
         inspiral_evolution.push(InspiralFreqPoint {
@@ -1606,7 +1625,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
             separation_rg: (a_m * inv_r_g_m).max(2.0),
             h_c: hc,
         });
-        tau_yr *= tau_step;
+        tau_yr *= tau_yr_step;
         f_circ *= f_gw_step;
     }
 
@@ -2546,6 +2565,59 @@ mod tests {
         assert_eq!(cache.eval(0.0), 0.0);
         assert_eq!(cache.eval(f64::NAN), 0.0);
         assert_eq!(cache.eval(f3 * 1.1), 0.0);
+    }
+
+    #[test]
+    fn test_batch60_gw_smbh_golden_parity() {
+        // 1. LISA, PTA, SGWB direct-powf parity
+        for &f in &[2e-5, 3e-4, 3e-3, 2e-2, 0.5] {
+            let opt = lisa_sn_hz_inv(f);
+            let p_oms = (1.5e-11_f64).powi(2) * (1.0 + (2.0e-3 / f).powi(4));
+            let p_acc = (3.0e-15_f64).powi(2)
+                * (1.0 + (0.4e-3 / f).powi(2))
+                * (1.0 + (f / 8.0e-3).powi(4));
+            let f_ratio = f / 19.09e-3;
+            let s_inst = (10.0 / (3.0 * 2.5e9_f64 * 2.5e9))
+                * (p_oms + 2.0 * (1.0 + f_ratio.cos().powi(2)) * p_acc / (2.0 * PI * f).powi(4))
+                * (1.0 + 0.6 * f_ratio * f_ratio);
+            let s_gal = if (1e-5..=1.5e-2).contains(&f) {
+                let exponent = (-f.powf(0.138) - 221.0 * f * (521.0 * f).sin()).clamp(-60.0, 20.0);
+                (9.0e-45 * f.powf(-7.0 / 3.0) * exponent.exp() * (1.0 + (1680.0 * (0.00113 - f)).tanh()))
+                    .max(0.0)
+            } else {
+                0.0
+            };
+            let ref_sn = s_inst + s_gal;
+            assert!((opt - ref_sn).abs() / ref_sn <= 1e-12, "lisa_sn_hz_inv drift at f={f}");
+        }
+        for &f in &[3e-9, 8e-9, 3.17e-8, 1.5e-7] {
+            let opt_pta = pta_hn(f);
+            let dx = (f - F_YR_HZ) / (0.045 * F_YR_HZ);
+            let ref_pta = 6.5e-15
+                * (0.45 * (8.0e-9 / f).powf(2.2) + 0.55 * (f / 8.0e-9).powf(1.05)).sqrt()
+                * (1.0 + 14.0 * (-0.5 * dx * dx).exp());
+            assert!((opt_pta - ref_pta).abs() / ref_pta <= 1e-12, "pta_hn drift at f={f}");
+
+            let opt_sgwb = sgwb_hc(f, 2.4e-15);
+            let ref_sgwb = 2.4e-15 * (f / F_YR_HZ).powf(-2.0 / 3.0);
+            assert!((opt_sgwb - ref_sgwb).abs() / ref_sgwb <= 1e-12, "sgwb_hc drift at f={f}");
+        }
+
+        // 2. End-to-end analyze_gw_smbh_binary luminosity distance & hardening consistency
+        let req = GwSmbhAnalysisRequest::default();
+        let res = analyze_gw_smbh_binary(&req);
+        let dl_ref = planck18_luminosity_distance_mpc(res.redshift);
+        assert!((res.luminosity_distance_mpc - dl_ref).abs() / dl_ref <= 1e-12);
+        assert!(res.snr_lisa > 10.0 && res.hardening.t_total_gyr > 0.0);
+        let agw_ref_gyr = peters_coalescence_time_s(
+            res.m1_msun,
+            res.m2_msun,
+            res.hardening.a_gw_pc * PC_M,
+            res.eccentricity,
+        ) / GYR_S;
+        assert!(
+            (res.hardening.t_gw_at_agw_gyr - agw_ref_gyr).abs() / agw_ref_gyr.max(1e-30) <= 1e-12
+        );
     }
 
     #[test]

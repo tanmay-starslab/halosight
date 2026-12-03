@@ -21,7 +21,10 @@ let menuDropdownCssPromise: Promise<boolean> | null = null;
 function ensureMenuDropdownStyles(): Promise<boolean> {
   if (menuDropdownCssReady) return Promise.resolve(true);
   if (!menuDropdownCssPromise) {
-    menuDropdownCssPromise = import('../styles/top-header-menu-dropdown.css')
+    menuDropdownCssPromise = Promise.all([
+      import('../styles/top-header-menu-dropdown.css'),
+      import('../styles/ion-zoom-export-glass.css'),
+    ])
       .then(() => {
         menuDropdownCssReady = true;
         return true;

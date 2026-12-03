@@ -1077,19 +1077,22 @@ fn compute_loading_profiles_with_meta(
                     let vy = snap.vy_kms[i] as f64;
                     let vz = snap.vz_kms[i] as f64;
                     let vr = vx * rhat[0] + vy * rhat[1] + vz * rhat[2];
-                    let v2 = vx * vx + vy * vy + vz * vz;
+                    if vr <= v_cut && vr >= v_cut_in {
+                        continue;
+                    }
                     let m = (snap.mass_msun[i] as f64).max(0.0);
                     if m <= 0.0 {
                         continue;
                     }
                     let temp = (snap.temp_k[i] as f64).max(10.0);
-                    let z_frac =
-                        (snap.metallicity_zsun[i] as f64).clamp(1.0e-5, 10.0) * Z_SOLAR_MASS_FRAC;
                     let phase3 = ThermalPhase3::classify(temp);
-                    let phase4 = ThermalPhase4::classify(temp);
 
                     let acc = &mut accs[bin];
                     if vr > v_cut {
+                        let v2 = vx * vx + vy * vy + vz * vz;
+                        let z_frac = (snap.metallicity_zsun[i] as f64).clamp(1.0e-5, 10.0)
+                            * Z_SOLAR_MASS_FRAC;
+                        let phase4 = ThermalPhase4::classify(temp);
                         let x_hi = snap.neutral_fraction(i);
                         // Outflow flux contribution: dM/dt = (m * vr / dr) * KMS_OVER_KPC_TO_YR_INV
                         let dmdot = m * vr * flux_scale;
@@ -1171,6 +1174,11 @@ fn compute_loading_profiles_with_meta(
     let mdot_z_ism_norm = z_ism_frac * sfr;
     let mdot_z_yield_norm = METAL_YIELD_YZ * sfr;
     let pdot_sn = P_STAR_OVER_M_STAR_KMS * sfr;
+    let inv_sfr = 1.0 / sfr;
+    let inv_edot_sn = 1.0 / edot_sn;
+    let inv_mdot_z_ism_norm = 1.0 / mdot_z_ism_norm;
+    let inv_mdot_z_yield_norm = 1.0 / mdot_z_yield_norm;
+    let inv_pdot_sn = 1.0 / pdot_sn;
 
     let mut bins = Vec::with_capacity(n_bins);
     let mut peak_eta_m = 0.0_f64;
@@ -1189,10 +1197,10 @@ fn compute_loading_profiles_with_meta(
         let mdot_z_out_total = acc.mdot_z_cold + acc.mdot_z_warm + acc.mdot_z_hot;
         let pdot_out_total = acc.pdot_cold + acc.pdot_warm + acc.pdot_hot;
 
-        let eta_m_total = mdot_out_total / sfr;
-        let eta_e_total = edot_out_total / edot_sn;
-        let eta_z_total = mdot_z_out_total / mdot_z_ism_norm;
-        let eta_p_total = pdot_out_total / pdot_sn;
+        let eta_m_total = mdot_out_total * inv_sfr;
+        let eta_e_total = edot_out_total * inv_edot_sn;
+        let eta_z_total = mdot_z_out_total * inv_mdot_z_ism_norm;
+        let eta_p_total = pdot_out_total * inv_pdot_sn;
 
         peak_eta_m = peak_eta_m.max(eta_m_total);
         peak_eta_e = peak_eta_e.max(eta_e_total);
@@ -1237,24 +1245,24 @@ fn compute_loading_profiles_with_meta(
             mdot_in_hot: acc.mdot_in_hot,
             mdot_net_total: mdot_out_total - mdot_in_total,
             eta_m_total,
-            eta_m_cold: acc.mdot_cold / sfr,
-            eta_m_warm: acc.mdot_warm / sfr,
-            eta_m_hot: acc.mdot_hot / sfr,
+            eta_m_cold: acc.mdot_cold * inv_sfr,
+            eta_m_warm: acc.mdot_warm * inv_sfr,
+            eta_m_hot: acc.mdot_hot * inv_sfr,
             edot_out_total_erg_s: edot_out_total,
             eta_e_total,
-            eta_e_cold: acc.edot_cold / edot_sn,
-            eta_e_warm: acc.edot_warm / edot_sn,
-            eta_e_hot: acc.edot_hot / edot_sn,
+            eta_e_cold: acc.edot_cold * inv_edot_sn,
+            eta_e_warm: acc.edot_warm * inv_edot_sn,
+            eta_e_hot: acc.edot_hot * inv_edot_sn,
             mdot_z_out_total,
             eta_z_total,
-            eta_z_cold: acc.mdot_z_cold / mdot_z_ism_norm,
-            eta_z_warm: acc.mdot_z_warm / mdot_z_ism_norm,
-            eta_z_hot: acc.mdot_z_hot / mdot_z_ism_norm,
-            eta_z_yield: mdot_z_out_total / mdot_z_yield_norm,
+            eta_z_cold: acc.mdot_z_cold * inv_mdot_z_ism_norm,
+            eta_z_warm: acc.mdot_z_warm * inv_mdot_z_ism_norm,
+            eta_z_hot: acc.mdot_z_hot * inv_mdot_z_ism_norm,
+            eta_z_yield: mdot_z_out_total * inv_mdot_z_yield_norm,
             eta_p_total,
-            eta_p_cold: acc.pdot_cold / pdot_sn,
-            eta_p_warm: acc.pdot_warm / pdot_sn,
-            eta_p_hot: acc.pdot_hot / pdot_sn,
+            eta_p_cold: acc.pdot_cold * inv_pdot_sn,
+            eta_p_warm: acc.pdot_warm * inv_pdot_sn,
+            eta_p_hot: acc.pdot_hot * inv_pdot_sn,
             v_out_mass_weighted_kms: v_out_mw,
             v_out_p90_kms: v_out_p90,
             v_esc_kms: v_esc,
@@ -1496,11 +1504,12 @@ fn compute_bernoulli_diagnostics_with_meta(
 
     let n_threads = rayon::current_num_threads().max(1);
     let chunk_size = (n / (n_threads * 2).max(1)).max(4096);
-    let chunk_starts: Vec<usize> = (0..n).step_by(chunk_size).collect();
+    let n_chunks = n.div_ceil(chunk_size);
 
-    let partials: Vec<BernoulliAcc> = chunk_starts
+    let partials: Vec<BernoulliAcc> = (0..n_chunks)
         .into_par_iter()
-        .map(|start| {
+        .map(|chunk_idx| {
+            let start = chunk_idx * chunk_size;
             let end = (start + chunk_size).min(n);
             let mut acc = make_acc();
 
@@ -1516,12 +1525,46 @@ fn compute_bernoulli_diagnostics_with_meta(
                 if m <= 0.0 {
                     continue;
                 }
+
+                // Edge-on projection coordinates: u along disk x_hat, v along polar axis l_hat, slab |y_hat| < 0.75 half_extent
+                let rel = [dx, dy, dz];
+                let u = dot3(rel, meta.x_hat);
+                let w_los = dot3(rel, meta.y_hat);
+                let z_polar = dot3(rel, meta.l_hat);
+                let in_map = w_los.abs() <= max_w_los
+                    && u.abs() < half_extent
+                    && z_polar.abs() < half_extent;
+
                 let r = r2.sqrt();
+                let in_shell = r >= r_min && r <= r_max;
+                if !in_map && !in_shell {
+                    continue;
+                }
+
                 let vx = snap.vx_kms[i] as f64;
                 let vy = snap.vy_kms[i] as f64;
                 let vz = snap.vz_kms[i] as f64;
                 let inv_r = 1.0 / r;
                 let vr = (vx * dx + vy * dy + vz * dz) * inv_r;
+
+                // Accumulate (r, vr) phase histogram first so non-outflowing particles outside
+                // the edge-on map skip potential/log10/Bernoulli work entirely.
+                if in_shell && vr >= vr_min && vr <= vr_max {
+                    let flux_w = m * vr.abs();
+                    let ix = ((r - r_min) * inv_r_span)
+                        .floor()
+                        .clamp(0.0, (pbins - 1) as f64) as usize;
+                    let iy = ((vr - vr_min) * inv_vr_span)
+                        .floor()
+                        .clamp(0.0, (pbins - 1) as f64) as usize;
+                    acc.hist_rvr[iy * pbins + ix] += flux_w;
+                }
+
+                let is_outflow_shell = in_shell && vr > v_cut;
+                if !in_map && !is_outflow_shell {
+                    continue;
+                }
+
                 let v2 = vx * vx + vy * vy + vz * vz;
                 let temp = (snap.temp_k[i] as f64).max(10.0);
                 let x_hi = snap.neutral_fraction(i);
@@ -1537,16 +1580,7 @@ fn compute_bernoulli_diagnostics_with_meta(
                 let escaping = be > 0.0;
                 let vb_ratio = vb_pos / v_esc;
 
-                // Edge-on projection coordinates: u along disk x_hat, v along polar axis l_hat, slab |y_hat| < 0.75 half_extent
-                let rel = [dx, dy, dz];
-                let u = dot3(rel, meta.x_hat);
-                let w_los = dot3(rel, meta.y_hat);
-                let z_polar = dot3(rel, meta.l_hat);
-
-                if w_los.abs() <= max_w_los
-                    && u.abs() < half_extent
-                    && z_polar.abs() < half_extent
-                {
+                if in_map {
                     let fx = (u + half_extent) * inv_pix_size;
                     let fy = (half_extent - z_polar) * inv_pix_size; // top = +z_polar
                     let ix = (fx.floor() as isize).clamp(0, map_size as isize - 1) as usize;
@@ -1556,7 +1590,10 @@ fn compute_bernoulli_diagnostics_with_meta(
                     let hsml = (snap.hsml_kpc[i] as f64).clamp(0.35 * pix_size, 2.2 * pix_size);
                     let rad_pix = ((hsml * inv_pix_size).ceil() as isize).clamp(1, 2);
                     // Weight edge-on map by outflow flux priority so fast wind isn't washed out by static background
-                    let weight = m * (1.0 + (vr.abs() / 120.0));
+                    let weight = m * (1.0 + (vr.abs() * (1.0 / 120.0)));
+                    let w_vr = weight * vr;
+                    let w_vbr = weight * vb_ratio;
+                    let w_logt = weight * log_t;
                     if rad_pix == 1 {
                         for (ky, dy_p) in (-1isize..=1).enumerate() {
                             let py = iy as isize + dy_p;
@@ -1570,12 +1607,12 @@ fn compute_bernoulli_diagnostics_with_meta(
                                 if px < 0 || px >= map_size as isize {
                                     continue;
                                 }
-                                let w = weight * krow[kx];
+                                let kw = krow[kx];
                                 let idx = row_off + (px as usize);
-                                acc.w_map[idx] += w;
-                                acc.vr_map[idx] += w * vr;
-                                acc.vbr_map[idx] += w * vb_ratio;
-                                acc.logt_map[idx] += w * log_t;
+                                acc.w_map[idx] += weight * kw;
+                                acc.vr_map[idx] += w_vr * kw;
+                                acc.vbr_map[idx] += w_vbr * kw;
+                                acc.logt_map[idx] += w_logt * kw;
                             }
                         }
                     } else {
@@ -1591,82 +1628,68 @@ fn compute_bernoulli_diagnostics_with_meta(
                                 if px < 0 || px >= map_size as isize {
                                     continue;
                                 }
-                                let w = weight * krow[kx];
+                                let kw = krow[kx];
                                 let idx = row_off + (px as usize);
-                                acc.w_map[idx] += w;
-                                acc.vr_map[idx] += w * vr;
-                                acc.vbr_map[idx] += w * vb_ratio;
-                                acc.logt_map[idx] += w * log_t;
+                                acc.w_map[idx] += weight * kw;
+                                acc.vr_map[idx] += w_vr * kw;
+                                acc.vbr_map[idx] += w_vbr * kw;
+                                acc.logt_map[idx] += w_logt * kw;
                             }
                         }
                     }
                 }
 
-                // Accumulate global outflow escape / fountain statistics & 2D phase histograms
-                if r >= r_min && r <= r_max {
-                    let flux_w = m * vr.abs();
-                    // (r, vr) histogram includes both outflow (vr > 0) and inflow (vr < 0)
-                    if vr >= vr_min && vr <= vr_max {
-                        let ix = ((r - r_min) * inv_r_span)
-                            .floor()
-                            .clamp(0.0, (pbins - 1) as f64) as usize;
-                        let iy = ((vr - vr_min) * inv_vr_span)
-                            .floor()
-                            .clamp(0.0, (pbins - 1) as f64) as usize;
-                        acc.hist_rvr[iy * pbins + ix] += flux_w;
+                // Accumulate global outflow escape / fountain statistics & 2D (T, v_B) histogram
+                if is_outflow_shell {
+                    let dmdot = m * vr;
+                    let enth = 2.5 * cs2_iso;
+                    let dedot = dmdot * (0.5 * v2 + enth);
+
+                    acc.total_out_m += dmdot;
+                    acc.total_out_e += dedot;
+                    if escaping {
+                        acc.total_esc_m += dmdot;
+                        acc.total_esc_e += dedot;
                     }
 
-                    if vr > v_cut {
-                        let dmdot = m * vr;
-                        let enth = 2.5 * cs2_iso;
-                        let dedot = dmdot * (0.5 * v2 + enth);
-
-                        acc.total_out_m += dmdot;
-                        acc.total_out_e += dedot;
-                        if escaping {
-                            acc.total_esc_m += dmdot;
-                            acc.total_esc_e += dedot;
-                        }
-
-                        match ThermalPhase3::classify(temp) {
-                            ThermalPhase3::Cold => {
-                                acc.cold_out_m += dmdot;
-                                if escaping {
-                                    acc.cold_esc_m += dmdot;
-                                }
-                            }
-                            ThermalPhase3::Warm => {
-                                acc.warm_out_m += dmdot;
-                                if escaping {
-                                    acc.warm_esc_m += dmdot;
-                                }
-                            }
-                            ThermalPhase3::Hot => {
-                                acc.hot_out_m += dmdot;
-                                if escaping {
-                                    acc.hot_esc_m += dmdot;
-                                }
+                    match ThermalPhase3::classify(temp) {
+                        ThermalPhase3::Cold => {
+                            acc.cold_out_m += dmdot;
+                            if escaping {
+                                acc.cold_esc_m += dmdot;
                             }
                         }
-
-                        if log_t >= log_t_min
-                            && log_t <= log_t_max
-                            && vb_signed >= vb_min
-                            && vb_signed <= vb_max
-                        {
-                            let ix = ((log_t - log_t_min) * inv_logt_span)
-                                .floor()
-                                .clamp(0.0, (pbins - 1) as f64) as usize;
-                            let iy = ((vb_signed - vb_min) * inv_vb_span)
-                                .floor()
-                                .clamp(0.0, (pbins - 1) as f64) as usize;
-                            acc.hist_tvb[iy * pbins + ix] += dmdot;
+                        ThermalPhase3::Warm => {
+                            acc.warm_out_m += dmdot;
+                            if escaping {
+                                acc.warm_esc_m += dmdot;
+                            }
                         }
-
-                        if acc.vb_out_samples.len() < 4096 {
-                            acc.vb_out_samples.push(vb_pos);
-                            acc.vesc_out_samples.push(v_esc);
+                        ThermalPhase3::Hot => {
+                            acc.hot_out_m += dmdot;
+                            if escaping {
+                                acc.hot_esc_m += dmdot;
+                            }
                         }
+                    }
+
+                    if log_t >= log_t_min
+                        && log_t <= log_t_max
+                        && vb_signed >= vb_min
+                        && vb_signed <= vb_max
+                    {
+                        let ix = ((log_t - log_t_min) * inv_logt_span)
+                            .floor()
+                            .clamp(0.0, (pbins - 1) as f64) as usize;
+                        let iy = ((vb_signed - vb_min) * inv_vb_span)
+                            .floor()
+                            .clamp(0.0, (pbins - 1) as f64) as usize;
+                        acc.hist_tvb[iy * pbins + ix] += dmdot;
+                    }
+
+                    if acc.vb_out_samples.len() < 4096 {
+                        acc.vb_out_samples.push(vb_pos);
+                        acc.vesc_out_samples.push(v_esc);
                     }
                 }
             }
@@ -1860,15 +1883,18 @@ impl GaussianKernel1D {
             return None;
         }
         let sigma = fwhm_kms / 2.354_820_045;
-        let inv_sigma = 1.0 / sigma;
-        let half = ((3.5 * sigma / dv_kms).ceil() as usize).clamp(1, 64);
-        let mut weights = Vec::with_capacity(2 * half + 1);
-        let mut ksum = 0.0;
-        for k in -(half as isize)..=(half as isize) {
-            let x = (k as f64) * dv_kms * inv_sigma;
-            let w = (-0.5 * x * x).exp();
-            weights.push(w);
-            ksum += w;
+        let step = dv_kms / sigma;
+        let neg_half_step2 = -0.5 * step * step;
+        let half = ((3.5 / step).ceil() as usize).clamp(1, 64);
+        let mut weights = vec![0.0_f64; 2 * half + 1];
+        weights[half] = 1.0;
+        let mut ksum = 1.0;
+        for k in 1..=half {
+            let kf = k as f64;
+            let w = (kf * kf * neg_half_step2).exp();
+            weights[half - k] = w;
+            weights[half + k] = w;
+            ksum += 2.0 * w;
         }
         let inv_ksum = 1.0 / ksum;
         for w in &mut weights {
@@ -1884,8 +1910,29 @@ impl GaussianKernel1D {
         }
         let mut out = vec![0.0; n];
         let max_i = n as isize - 1;
-        let half_i = self.half as isize;
-        for (i, slot) in out.iter_mut().enumerate() {
+        let half = self.half;
+        let half_i = half as isize;
+        let left_end = half.min(n);
+        let right_start = n.saturating_sub(half).max(left_end);
+
+        for (i, slot) in out.iter_mut().enumerate().take(left_end) {
+            let mut acc = 0.0;
+            let base = i as isize - half_i;
+            for (j, &w) in self.weights.iter().enumerate() {
+                let idx = (base + j as isize).clamp(0, max_i) as usize;
+                acc += vals[idx] * w;
+            }
+            *slot = acc;
+        }
+        for (i, slot) in out.iter_mut().enumerate().take(right_start).skip(left_end) {
+            let slice = &vals[i - half..=i + half];
+            let mut acc = 0.0;
+            for (&v, &w) in slice.iter().zip(self.weights.iter()) {
+                acc += v * w;
+            }
+            *slot = acc;
+        }
+        for (i, slot) in out.iter_mut().enumerate().take(n).skip(right_start) {
             let mut acc = 0.0;
             let base = i as isize - half_i;
             for (j, &w) in self.weights.iter().enumerate() {
@@ -2064,8 +2111,9 @@ fn synthesize_down_the_barrel_with_meta(
             let v = dot3(rel, e2);
 
             // Physical cell volume $V_i = m_i / \rho_i$ [kpc^3] (matching `projections.rs` & `fits_export.rs`).
+            const THREE_OVER_4PI: f64 = 3.0 / (4.0 * PI);
             let vol_kpc3 = cell_volume_kpc3(snap, i);
-            let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * PI)).cbrt();
+            let r_cell_kpc = (THREE_OVER_4PI * vol_kpc3).cbrt();
             // Full 2D kernel support radius: respect physical `hsml_kpc`, floored at
             // `MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc` for gap-free coverage without artificially
             // inflating compact cold ISM/outflow cells to a fixed 0.45 kpc floor.
@@ -2075,10 +2123,12 @@ fn synthesize_down_the_barrel_with_meta(
 
             // Cull cells outside the continuum aperture and P-Cygni scattering halo BEFORE
             // paying the CLOUDY LUT / neutral_fraction evaluation cost.
-            let r_perp = (u * u + v * v).sqrt();
-            if r_perp > r_ap_45 + h_eff {
+            let r_perp2 = u * u + v * v;
+            let max_perp = r_ap_45 + h_eff;
+            if r_perp2 > max_perp * max_perp {
                 return None;
             }
+            let r_perp = r_perp2.sqrt();
 
             let nh = (snap.nh_cm3[i] as f64).max(0.0);
             let temp = (snap.temp_k[i] as f64).max(10.0);
@@ -4275,5 +4325,72 @@ mod tests {
         );
         assert!((full.dtb.ew_abs_ang - dtb_direct.ew_abs_ang).abs() <= 1e-12);
         assert!((full.dtb.ew_em_ang - dtb_direct.ew_em_ang).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn test_wave109g_outflows_golden_parity() {
+        // 1. Symmetric GaussianKernel1D::new + split interior/boundary convolve vs naive reference
+        let signal: Vec<f64> = (0..251)
+            .map(|i| {
+                let v = -1000.0 + i as f64 * 8.0;
+                1.0 - 0.72 * (-((v + 180.0) / 95.0).powi(2)).exp()
+                    + 0.18 * (-((v - 110.0) / 70.0).powi(2)).exp()
+            })
+            .collect();
+        let dv = 8.0_f64;
+        let fwhm = 42.0_f64;
+        let kernel = GaussianKernel1D::new(dv, fwhm).expect("valid LSF kernel");
+        let got = kernel.convolve(&signal);
+
+        let sigma = fwhm / 2.354_820_045;
+        let half = ((3.5 * sigma / dv).ceil() as usize).clamp(1, 64);
+        let mut ref_w = Vec::with_capacity(2 * half + 1);
+        let mut ksum = 0.0;
+        for k in -(half as isize)..=(half as isize) {
+            let x = (k as f64) * dv / sigma;
+            let w = (-0.5 * x * x).exp();
+            ref_w.push(w);
+            ksum += w;
+        }
+        for w in &mut ref_w {
+            *w /= ksum;
+        }
+        for (i, &got_val) in got.iter().enumerate() {
+            let mut acc = 0.0;
+            for (j, &w) in ref_w.iter().enumerate() {
+                let idx = (i as isize + j as isize - half as isize)
+                    .clamp(0, signal.len() as isize - 1) as usize;
+                acc += signal[idx] * w;
+            }
+            assert!(
+                (got_val - acc).abs() <= 1e-12 * acc.abs().max(1.0),
+                "LSF convolve parity mismatch at i={i}: got={got_val} vs ref={acc}"
+            );
+        }
+
+        // 2. Verify deferred Bernoulli/loading classification & hoisted inverse normalizations
+        let snap = build_demo_outflow_snapshot(OutflowDemoPreset::StarburstWind, 6_000);
+        let req = OutflowAnalysisRequest::default();
+        let loading = compute_loading_profiles(&snap, &req);
+        let bern = compute_bernoulli_diagnostics(&snap, &req);
+        let sfr = loading.sfr_msun_yr.max(1e-6);
+        for bin in &loading.bins {
+            let eta_ref = bin.mdot_out_total / sfr;
+            assert!(
+                (bin.eta_m_total - eta_ref).abs() <= 1e-12 * eta_ref.abs().max(1.0),
+                "eta_m_total parity mismatch: {} vs {}",
+                bin.eta_m_total,
+                eta_ref
+            );
+            let sum_phases = bin.eta_m_cold + bin.eta_m_warm + bin.eta_m_hot;
+            assert!(
+                (bin.eta_m_total - sum_phases).abs() <= 1e-12 * bin.eta_m_total.abs().max(1.0),
+                "phase sum mismatch: {} vs {}",
+                bin.eta_m_total,
+                sum_phases
+            );
+        }
+        assert!(bern.global_f_escape_mass.is_finite() && (0.0..=1.0).contains(&bern.global_f_escape_mass));
+        assert!(bern.map_vr_kms.iter().all(|v| v.is_none_or(f64::is_finite)));
     }
 }

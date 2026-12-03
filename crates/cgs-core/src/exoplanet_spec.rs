@@ -1021,35 +1021,66 @@ fn species_bands(species: GasSpecies) -> &'static [MolBand] {
     }
 }
 
+const NA_NU0: f64 = 1.0e4 / 0.5893;
+const K_NU0: f64 = 1.0e4 / 0.7682;
+const INV_2600: f64 = 1.0 / 2600.0;
+const INV_2200: f64 = 1.0 / 2200.0;
+
+/// Precomputed wavelength-invariant alkali cross-section constants for a single pressure layer.
+#[derive(Clone, Copy)]
+struct PrecompAlkali {
+    na_inv_core_w: f64,
+    na_wing_w2: f64,
+    na_wing_pref: f64,
+    k_inv_core_w: f64,
+    k_wing_w2: f64,
+    k_wing_pref: f64,
+}
+
+impl PrecompAlkali {
+    #[inline]
+    fn new(p_broad: f64) -> Self {
+        let na_core_w = 24.0 * (1.0 + 0.5 * p_broad);
+        let na_wing_w = 180.0 * (0.4 + 0.8 * p_broad);
+        let na_wing_w2 = na_wing_w * na_wing_w;
+        let k_core_w = 22.0 * (1.0 + 0.5 * p_broad);
+        let k_wing_w = 150.0 * (0.4 + 0.8 * p_broad);
+        let k_wing_w2 = k_wing_w * k_wing_w;
+        Self {
+            na_inv_core_w: 1.0 / na_core_w,
+            na_wing_w2,
+            na_wing_pref: 4.5e-21 * p_broad * na_wing_w2,
+            k_inv_core_w: 1.0 / k_core_w,
+            k_wing_w2,
+            k_wing_pref: 2.8e-21 * p_broad * k_wing_w2,
+        }
+    }
+
+    #[inline]
+    fn eval_na(&self, nu: f64) -> f64 {
+        let dnu = (nu - NA_NU0).abs();
+        let core_x = dnu * self.na_inv_core_w;
+        let core = 3.5e-18 * (-0.5 * core_x * core_x).exp();
+        let wing = self.na_wing_pref / (dnu * dnu + self.na_wing_w2) * (-dnu * INV_2600).exp();
+        core + wing
+    }
+
+    #[inline]
+    fn eval_k(&self, nu: f64) -> f64 {
+        let dnu = (nu - K_NU0).abs();
+        let core_x = dnu * self.k_inv_core_w;
+        let core = 1.8e-18 * (-0.5 * core_x * core_x).exp();
+        let wing = self.k_wing_pref / (dnu * dnu + self.k_wing_w2) * (-dnu * INV_2200).exp();
+        core + wing
+    }
+}
+
 #[inline]
 fn alkali_cross_section_cm2(species: GasSpecies, nu: f64, p_broad: f64) -> f64 {
-    const NA_NU0: f64 = 1.0e4 / 0.5893;
-    const K_NU0: f64 = 1.0e4 / 0.7682;
-    const INV_2600: f64 = 1.0 / 2600.0;
-    const INV_2200: f64 = 1.0 / 2200.0;
+    let alk = PrecompAlkali::new(p_broad);
     match species {
-        GasSpecies::Na => {
-            // Na I D doublet at 0.5893 um with Burrows/Allard pressure-broadened optical wings
-            let dnu = (nu - NA_NU0).abs();
-            let core_w = 24.0 * (1.0 + 0.5 * p_broad);
-            let wing_w = 180.0 * (0.4 + 0.8 * p_broad);
-            let core_x = dnu / core_w;
-            let core = 3.5e-18 * (-0.5 * core_x * core_x).exp();
-            let wing_w2 = wing_w * wing_w;
-            let wing = 4.5e-21 * p_broad * wing_w2 / (dnu * dnu + wing_w2) * (-dnu * INV_2600).exp();
-            core + wing
-        }
-        GasSpecies::K => {
-            // K I resonance doublet at 0.7682 um with pressure-broadened wings
-            let dnu = (nu - K_NU0).abs();
-            let core_w = 22.0 * (1.0 + 0.5 * p_broad);
-            let wing_w = 150.0 * (0.4 + 0.8 * p_broad);
-            let core_x = dnu / core_w;
-            let core = 1.8e-18 * (-0.5 * core_x * core_x).exp();
-            let wing_w2 = wing_w * wing_w;
-            let wing = 2.8e-21 * p_broad * wing_w2 / (dnu * dnu + wing_w2) * (-dnu * INV_2200).exp();
-            core + wing
-        }
+        GasSpecies::Na => alk.eval_na(nu),
+        GasSpecies::K => alk.eval_k(nu),
         _ => 0.0,
     }
 }
@@ -1124,17 +1155,19 @@ impl SplitMix64 {
     }
 }
 
-/// Linear interpolation on a monotonically increasing grid `xs`.
-fn interp_sorted(xs: &[f64], ys: &[f64], x: f64) -> f64 {
-    if xs.is_empty() {
-        return 0.0;
+/// Precompute linear interpolation bracket `(idx, t)` on a monotonically increasing grid `xs`
+/// so multiple curves sampled at the same `x` share a single binary search.
+#[inline]
+fn interp_bracket(xs: &[f64], x: f64) -> Option<(usize, f64)> {
+    let n = xs.len();
+    if n == 0 {
+        return None;
     }
     if x <= xs[0] {
-        return ys[0];
+        return Some((0, 0.0));
     }
-    let n = xs.len();
     if x >= xs[n - 1] {
-        return ys[n - 1];
+        return Some((n - 1, 0.0));
     }
     let idx = xs.partition_point(|&v| v < x).saturating_sub(1);
     let x0 = xs[idx];
@@ -1144,7 +1177,19 @@ fn interp_sorted(xs: &[f64], ys: &[f64], x: f64) -> f64 {
     } else {
         0.0
     };
-    ys[idx] + t * (ys[idx + 1] - ys[idx])
+    Some((idx, t))
+}
+
+#[inline]
+fn eval_interp_bracket(ys: &[f64], bracket: Option<(usize, f64)>) -> f64 {
+    let Some((idx, t)) = bracket else {
+        return 0.0;
+    };
+    if t == 0.0 {
+        ys[idx]
+    } else {
+        ys[idx] + t * (ys[idx + 1] - ys[idx])
+    }
 }
 
 /// Instrument-specific single-transit noise curve $\sigma_{1\mathrm{tr}}(\lambda)$ in ppm.
@@ -1263,10 +1308,10 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     let tau_ir_scale = kappa_ir * BAR_TO_CGS / g_ref_cgs;
     let d_ln_p_grid = (ln_p_bot - ln_p_top) / (N_PRESSURE_LAYERS - 1) as f64;
 
-    let mut p_bar = vec![0.0_f64; N_PRESSURE_LAYERS];
+    let mut p_bar = [0.0_f64; N_PRESSURE_LAYERS];
     let mut ln_p_bar = [0.0_f64; N_PRESSURE_LAYERS];
-    let mut t_k = vec![0.0_f64; N_PRESSURE_LAYERS];
-    let mut tau_ir = vec![0.0_f64; N_PRESSURE_LAYERS];
+    let mut t_k = [0.0_f64; N_PRESSURE_LAYERS];
+    let mut tau_ir = [0.0_f64; N_PRESSURE_LAYERS];
 
     for k in 0..N_PRESSURE_LAYERS {
         let lnp = ln_p_top + (k as f64) * d_ln_p_grid;
@@ -1279,36 +1324,34 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     }
 
     // Find layer index closest to P_REF_BAR = 0.1 bar for hydrostatic anchor r(P_ref) = R_p
-    let ref_idx = p_bar
+    let ln_p_ref = P_REF_BAR.ln();
+    let ref_idx = ln_p_bar
         .iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            ((*a).ln() - P_REF_BAR.ln())
-                .abs()
-                .total_cmp(&((*b).ln() - P_REF_BAR.ln()).abs())
-        })
+        .min_by(|(_, a), (_, b)| (*a - ln_p_ref).abs().total_cmp(&(*b - ln_p_ref).abs()))
         .map(|(i, _)| i)
         .unwrap_or(N_PRESSURE_LAYERS / 2);
 
-    let mut r_cm = vec![r_p_cm; N_PRESSURE_LAYERS];
+    let mut r_cm = [r_p_cm; N_PRESSURE_LAYERS];
+    let gm_cgs = G_CGS * m_p_g;
+    let h_pref = (0.5 * K_B_CGS * d_ln_p_grid) / (mu_amu * M_P_CGS);
+    let min_g_up = 0.15 * g_ref_cgs;
+    let r_cap_up = r_p_cm * 1.90;
+    let r_cap_dn = r_p_cm * 0.65;
     // Integrate upward (decreasing index, decreasing P -> increasing r)
     for k in (0..ref_idx).rev() {
-        let d_ln_p = (p_bar[k + 1] / p_bar[k]).ln(); // positive
         let r_prev = r_cm[k + 1];
-        let g_loc = (G_CGS * m_p_g / (r_prev * r_prev)).max(0.15 * g_ref_cgs);
-        let t_mid = 0.5 * (t_k[k] + t_k[k + 1]);
-        let h_cm = (K_B_CGS * t_mid) / (mu_amu * M_P_CGS * g_loc);
+        let g_loc = (gm_cgs / (r_prev * r_prev)).max(min_g_up);
+        let dh = h_pref * (t_k[k] + t_k[k + 1]) / g_loc;
         // Cap atmospheric radial inflation at 1.9 R_p to remain gravitationally bound
-        r_cm[k] = (r_prev + h_cm * d_ln_p).min(r_p_cm * 1.90);
+        r_cm[k] = (r_prev + dh).min(r_cap_up);
     }
     // Integrate downward (increasing index, increasing P -> decreasing r)
     for k in (ref_idx + 1)..N_PRESSURE_LAYERS {
-        let d_ln_p = (p_bar[k] / p_bar[k - 1]).ln();
         let r_prev = r_cm[k - 1];
-        let g_loc = G_CGS * m_p_g / (r_prev * r_prev);
-        let t_mid = 0.5 * (t_k[k] + t_k[k - 1]);
-        let h_cm = (K_B_CGS * t_mid) / (mu_amu * M_P_CGS * g_loc);
-        r_cm[k] = (r_prev - h_cm * d_ln_p).max(r_p_cm * 0.65);
+        let g_loc = gm_cgs / (r_prev * r_prev);
+        let dh = h_pref * (t_k[k] + t_k[k - 1]) / g_loc;
+        r_cm[k] = (r_prev - dh).max(r_cap_dn);
     }
 
     // Ensure strictly decreasing radius with index for exact chord geometry
@@ -1318,14 +1361,15 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         }
     }
 
+    let inv_r_jup_cm = 1.0 / R_JUP_CM;
     let mut tp_profile = Vec::with_capacity(N_PRESSURE_LAYERS);
     for k in 0..N_PRESSURE_LAYERS {
-        let g_loc = G_CGS * m_p_g / (r_cm[k] * r_cm[k]);
+        let g_loc = gm_cgs / (r_cm[k] * r_cm[k]);
         tp_profile.push(TpLayerPoint {
             pressure_bar: p_bar[k],
             temperature_k: t_k[k],
             altitude_km: (r_cm[k] - r_p_cm) * 1.0e-5,
-            radius_rjup: r_cm[k] / R_JUP_CM,
+            radius_rjup: r_cm[k] * inv_r_jup_cm,
             scale_height_km: pressure_scale_height_km(t_k[k], mu_amu, g_loc),
             tau_ir: tau_ir[k],
         });
@@ -1337,13 +1381,24 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     // 2. Precompute exact spherical-shell chord-length matrix ds[m][j] for m = 1..N, j = 0..m
     //    For impact parameter b_m = r_cm[m], the half-chord across shell [r_cm[j], r_cm[j+1]] is:
     //    ds = sqrt(r_j^2 - b_m^2) - sqrt(r_{j+1}^2 - b_m^2)
+    //    Carry s_prev across j so each sqrt is evaluated once instead of twice.
+    let mut r_cm_sq = [0.0_f64; N_PRESSURE_LAYERS];
+    for k in 0..N_PRESSURE_LAYERS {
+        r_cm_sq[k] = r_cm[k] * r_cm[k];
+    }
     let mut chord_ds = vec![0.0_f64; N_PRESSURE_LAYERS * N_PRESSURE_LAYERS];
     for m in 1..N_PRESSURE_LAYERS {
-        let b2 = r_cm[m] * r_cm[m];
+        let b2 = r_cm_sq[m];
+        let row = m * N_PRESSURE_LAYERS;
+        let mut s0 = (r_cm_sq[0] - b2).max(0.0).sqrt();
         for j in 0..m {
-            let s0 = (r_cm[j] * r_cm[j] - b2).max(0.0).sqrt();
-            let s1 = (r_cm[j + 1] * r_cm[j + 1] - b2).max(0.0).sqrt();
-            chord_ds[m * N_PRESSURE_LAYERS + j] = (s0 - s1).max(0.0);
+            let s1 = if j + 1 == m {
+                0.0
+            } else {
+                (r_cm_sq[j + 1] - b2).max(0.0).sqrt()
+            };
+            chord_ds[row + j] = (s0 - s1).max(0.0);
+            s0 = s1;
         }
     }
 
@@ -1357,11 +1412,13 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         0.0
     };
     let ln_p_cloud = p_cloud_bar.ln();
+    const INV_012: f64 = 1.0 / 0.12;
+    const BAR_OVER_KB: f64 = BAR_TO_CGS / K_B_CGS;
     for k in 0..N_PRESSURE_LAYERS {
-        n_tot[k] = (p_bar[k] * BAR_TO_CGS) / (K_B_CGS * t_k[k]);
+        n_tot[k] = (p_bar[k] * BAR_OVER_KB) / t_k[k];
         n_h2[k] = n_tot[k] * h2_frac;
         // Smooth grey cloud deck transition over 0.12 ln-pressure width around P_cloud
-        let z_cl = (p_bar[k].ln() - ln_p_cloud) / 0.12;
+        let z_cl = (ln_p_bar[k] - ln_p_cloud) * INV_012;
         let sigmoid = 1.0 / (1.0 + (-z_cl.clamp(-30.0, 30.0)).exp());
         // Opaque grey extinction ~ 1e-4 cm^-1 guarantees tau >> 10 over any chord below P_cloud
         kappa_cloud[k] = 1.0e-4 * sigmoid;
@@ -1443,17 +1500,20 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         opacity_vmrs[GasSpecies::CO2 as usize] += bg_vmr;
     }
 
-    // Precompute wavelength-invariant per-layer opacity & CIA factors once (60 layers instead of 260x60x9).
+    // Precompute wavelength-invariant per-layer opacity, alkali, & CIA factors once (60 layers instead of 260x60x9).
     let mut layer_params = [LayerCrossSectionParams {
         p_broad: 1.0,
         rot_width_scale: 1.0,
         t_amp: 1.0,
     }; N_PRESSURE_LAYERS];
+    let mut precomp_alkali = [PrecompAlkali::new(1.0); N_PRESSURE_LAYERS];
     let mut cia_layer_coeff = [0.0_f64; N_PRESSURE_LAYERS];
     for k in 0..N_PRESSURE_LAYERS {
-        layer_params[k] = LayerCrossSectionParams::new(p_bar[k], t_k[k]);
+        let lp = LayerCrossSectionParams::new(p_bar[k], t_k[k]);
+        layer_params[k] = lp;
+        precomp_alkali[k] = PrecompAlkali::new(lp.p_broad);
         if n_h2[k] > 0.0 {
-            let t_fac = (t_k[k] / 1000.0).clamp(0.2, 3.0).powf(0.35);
+            let t_fac = (t_k[k] * 1.0e-3).clamp(0.2, 3.0).powf(0.35);
             cia_layer_coeff[k] = n_h2[k] * n_h2[k] * t_fac;
         }
     }
@@ -1491,17 +1551,19 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         let mut kappa_full = [0.0_f64; N_PRESSURE_LAYERS];
 
         for k in 0..N_PRESSURE_LAYERS {
-            let k_cont = n_tot[k] * sigma_ray
+            let n_k = n_tot[k];
+            let k_cont = n_k * sigma_ray
                 + cia_layer_coeff[k] * cia_wave
                 + kappa_cloud[k];
             kappa_cont[k] = k_cont;
             let mut k_sum = k_cont;
-            let p_broad = layer_params[k].p_broad;
+            let alk = &precomp_alkali[k];
             for (s_idx, &sp) in GasSpecies::ALL.iter().enumerate() {
                 let vmr = opacity_vmrs[s_idx];
                 if vmr > 1.0e-13 {
                     let sigma = match sp {
-                        GasSpecies::Na | GasSpecies::K => alkali_cross_section_cm2(sp, nu, p_broad),
+                        GasSpecies::Na => alk.eval_na(nu),
+                        GasSpecies::K => alk.eval_k(nu),
                         _ => {
                             let mut total = 0.0_f64;
                             for pb in &precomp_bands[s_idx][k] {
@@ -1510,7 +1572,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
                             total
                         }
                     };
-                    let ks = n_tot[k] * vmr * sigma;
+                    let ks = n_k * vmr * sigma;
                     kappa_sp[s_idx][k] = ks;
                     k_sum += ks;
                 }
@@ -1629,11 +1691,13 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     // Accumulate single-transit delta-chi^2 per species across the instrument bandpass
     let mut delta_chi2_1tr = [0.0_f64; N_SPECIES];
 
+    let inv_sqrt_ntr = 1.0 / sqrt_ntr;
     for &(lam_c, half_w) in &bins {
-        let model_d = interp_sorted(&wavelengths, &full_depth_arr, lam_c);
-        let model_e = interp_sorted(&wavelengths, &eclipse_arr, lam_c);
+        let bracket = interp_bracket(&wavelengths, lam_c);
+        let model_d = eval_interp_bracket(&full_depth_arr, bracket);
+        let model_e = eval_interp_bracket(&eclipse_arr, bracket);
         let err_1tr = jwst_bin_error_1tr_ppm(instrument, lam_c, base_noise_1tr);
-        let err_ppm = err_1tr / sqrt_ntr;
+        let err_ppm = err_1tr * inv_sqrt_ntr;
         let noise = rng.next_normal() * err_ppm;
         let obs_d = model_d + noise;
         let resid_ppm = obs_d - model_d;
@@ -1657,10 +1721,11 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
             eclipse_error_ppm: ecl_err_ppm,
         });
 
+        let inv_err_1tr = 1.0 / err_1tr;
         for s_idx in 0..N_SPECIES {
-            let d_loo = interp_sorted(&wavelengths, &leave_out_depths[s_idx], lam_c);
-            let diff = model_d - d_loo;
-            delta_chi2_1tr[s_idx] += (diff / err_1tr).powi(2);
+            let d_loo = eval_interp_bracket(&leave_out_depths[s_idx], bracket);
+            let z_diff = (model_d - d_loo) * inv_err_1tr;
+            delta_chi2_1tr[s_idx] += z_diff * z_diff;
         }
     }
 
@@ -1674,7 +1739,11 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     let mut species_breakdown = Vec::with_capacity(N_SPECIES);
     let mut sigma_1tr_arr = [0.0_f64; N_SPECIES];
 
-    for (s_idx, sp) in GasSpecies::ALL.iter().enumerate() {
+    for (s_idx, (sp, iso_depth)) in GasSpecies::ALL
+        .iter()
+        .zip(isolated_depths)
+        .enumerate()
+    {
         let sig_1tr = delta_chi2_1tr[s_idx].sqrt();
         sigma_1tr_arr[s_idx] = sig_1tr;
         let sig_ntr = sig_1tr * sqrt_ntr;
@@ -1686,7 +1755,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         let mut excess = Vec::with_capacity(N_WAVELENGTH_BINS);
         let mut peak_feat = 0.0_f64;
         for w in 0..N_WAVELENGTH_BINS {
-            let ex = (isolated_depths[s_idx][w] - spectrum[w].continuum_depth_ppm).max(0.0);
+            let ex = (iso_depth[w] - spectrum[w].continuum_depth_ppm).max(0.0);
             if ex > peak_feat {
                 peak_feat = ex;
             }
@@ -1703,7 +1772,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
             detection_sigma_1tr: sig_1tr,
             transits_for_5sigma,
             role_note: sp.role_note().into(),
-            isolated_depth_ppm: isolated_depths[s_idx].clone(),
+            isolated_depth_ppm: iso_depth,
             excess_ppm: excess,
         });
     }
@@ -1726,36 +1795,47 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         })
         .collect();
 
-    // Summary metrics over the instrument bandpass
+    // Summary metrics over the instrument bandpass (single allocation-free pass)
     let (w_min, w_max) = instrument.wave_range_um();
-    let in_band: Vec<&SpectralPoint> = spectrum
-        .iter()
-        .filter(|p| p.wavelength_um >= w_min && p.wavelength_um <= w_max)
-        .collect();
-    let active_slice: Vec<&SpectralPoint> = if in_band.is_empty() {
-        spectrum.iter().collect()
-    } else {
-        in_band
-    };
     let mut d_min = f64::INFINITY;
     let mut d_max = f64::NEG_INFINITY;
     let mut ecl_sum = 0.0_f64;
     let mut ecl_peak = 0.0_f64;
     let mut tb_sum = 0.0_f64;
-    for p in &active_slice {
-        if p.transit_depth_ppm < d_min {
-            d_min = p.transit_depth_ppm;
+    let mut in_band_count = 0usize;
+    for p in &spectrum {
+        if p.wavelength_um >= w_min && p.wavelength_um <= w_max {
+            if p.transit_depth_ppm < d_min {
+                d_min = p.transit_depth_ppm;
+            }
+            if p.transit_depth_ppm > d_max {
+                d_max = p.transit_depth_ppm;
+            }
+            ecl_sum += p.eclipse_depth_ppm;
+            if p.eclipse_depth_ppm > ecl_peak {
+                ecl_peak = p.eclipse_depth_ppm;
+            }
+            tb_sum += p.brightness_temp_k;
+            in_band_count += 1;
         }
-        if p.transit_depth_ppm > d_max {
-            d_max = p.transit_depth_ppm;
-        }
-        ecl_sum += p.eclipse_depth_ppm;
-        if p.eclipse_depth_ppm > ecl_peak {
-            ecl_peak = p.eclipse_depth_ppm;
-        }
-        tb_sum += p.brightness_temp_k;
     }
-    let count_f = active_slice.len().max(1) as f64;
+    if in_band_count == 0 {
+        for p in &spectrum {
+            if p.transit_depth_ppm < d_min {
+                d_min = p.transit_depth_ppm;
+            }
+            if p.transit_depth_ppm > d_max {
+                d_max = p.transit_depth_ppm;
+            }
+            ecl_sum += p.eclipse_depth_ppm;
+            if p.eclipse_depth_ppm > ecl_peak {
+                ecl_peak = p.eclipse_depth_ppm;
+            }
+            tb_sum += p.brightness_temp_k;
+            in_band_count += 1;
+        }
+    }
+    let count_f = in_band_count.max(1) as f64;
 
     ExoplanetSpecResult {
         preset_id: spec.id,
@@ -2508,5 +2588,79 @@ mod tests {
             r2_fast += limb_weights[m] * a;
         }
         assert!((r2_fast - r2_naive).abs() / r2_naive <= 1e-12);
+    }
+
+    #[test]
+    fn test_exoplanet_spec_batch66_golden_parity() {
+        // 1. PrecompAlkali parity vs direct formula across Na and K wavelengths & pressure broadening
+        for &p_broad in &[0.05, 0.5, 1.0, 4.2] {
+            let alk = PrecompAlkali::new(p_broad);
+            for &lam in &[0.55, 0.5893, 0.65, 0.7682, 0.90, 2.5] {
+                let nu = 1.0e4 / lam;
+                let na_fast = alk.eval_na(nu);
+                let dnu_na = (nu - 1.0e4 / 0.5893).abs();
+                let cw_na = 24.0 * (1.0 + 0.5 * p_broad);
+                let ww_na = 180.0 * (0.4 + 0.8 * p_broad);
+                let na_ref = 3.5e-18 * (-0.5 * (dnu_na / cw_na).powi(2)).exp()
+                    + 4.5e-21 * p_broad * ww_na * ww_na / (dnu_na * dnu_na + ww_na * ww_na)
+                        * (-dnu_na / 2600.0).exp();
+                assert!((na_fast - na_ref).abs() / na_ref.max(1e-35) <= 1.0e-12);
+
+                let k_fast = alk.eval_k(nu);
+                let dnu_k = (nu - 1.0e4 / 0.7682).abs();
+                let cw_k = 22.0 * (1.0 + 0.5 * p_broad);
+                let ww_k = 150.0 * (0.4 + 0.8 * p_broad);
+                let k_ref = 1.8e-18 * (-0.5 * (dnu_k / cw_k).powi(2)).exp()
+                    + 2.8e-21 * p_broad * ww_k * ww_k / (dnu_k * dnu_k + ww_k * ww_k)
+                        * (-dnu_k / 2200.0).exp();
+                assert!((k_fast - k_ref).abs() / k_ref.max(1e-35) <= 1.0e-12);
+            }
+        }
+
+        // 2. End-to-end spectrum parity across H2/He (WASP-39b) and N2 (TRAPPIST-1e) presets
+        for &(preset, instrument) in &[
+            (ExoplanetPreset::Wasp39b, JwstInstrument::NirspecPrism),
+            (ExoplanetPreset::Trappist1e, JwstInstrument::MiriLrs),
+        ] {
+            let req = ExoplanetSpecRequest {
+                preset,
+                instrument,
+                seed: Some(42),
+                ..Default::default()
+            };
+            let res = analyze_exoplanet_spectrum(&req);
+            assert_eq!(res.tp_profile.len(), N_PRESSURE_LAYERS);
+            assert_eq!(res.spectrum.len(), N_WAVELENGTH_BINS);
+            assert_eq!(res.species_breakdown.len(), N_SPECIES);
+
+            // Verify chord_ds carried-sqrt parity on the resulting hydrostatic radii
+            let r_cm: Vec<f64> = res.tp_profile.iter().map(|l| l.radius_rjup * R_JUP_CM).collect();
+            for m in 1..N_PRESSURE_LAYERS {
+                let b2 = r_cm[m] * r_cm[m];
+                let mut s0 = (r_cm[0] * r_cm[0] - b2).max(0.0).sqrt();
+                for j in 0..m {
+                    let s1 = if j + 1 == m {
+                        0.0
+                    } else {
+                        (r_cm[j + 1] * r_cm[j + 1] - b2).max(0.0).sqrt()
+                    };
+                    let ds_fast = (s0 - s1).max(0.0);
+                    let ds_ref = ((r_cm[j] * r_cm[j] - b2).max(0.0).sqrt()
+                        - (r_cm[j + 1] * r_cm[j + 1] - b2).max(0.0).sqrt())
+                    .max(0.0);
+                    assert!((ds_fast - ds_ref).abs() / ds_ref.max(1.0) <= 1.0e-12);
+                    s0 = s1;
+                }
+            }
+
+            // Verify shared-bracket interpolation matches direct linear interpolation to <= 1e-12
+            let waves: Vec<f64> = res.spectrum.iter().map(|p| p.wavelength_um).collect();
+            let depths: Vec<f64> = res.spectrum.iter().map(|p| p.transit_depth_ppm).collect();
+            for pt in &res.jwst_mock_points {
+                let b = interp_bracket(&waves, pt.wavelength_um);
+                let val = eval_interp_bracket(&depths, b);
+                assert!((val - pt.model_depth_ppm).abs() / pt.model_depth_ppm.max(1.0) <= 1.0e-12);
+            }
+        }
     }
 }

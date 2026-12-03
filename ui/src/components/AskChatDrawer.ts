@@ -1,3 +1,4 @@
+import '../styles/modal-table-scroll-margins.css';
 import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
