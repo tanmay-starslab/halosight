@@ -48,6 +48,7 @@ export interface DetectedOllamaStatus {
 
 export interface DetectedAiProviders {
   source: 'env';
+  server_env_allowed?: boolean;
   env_keys: DetectedEnvKeys;
   local_clis: DetectedLocalCli[];
   ollama: DetectedOllamaStatus;
@@ -200,6 +201,9 @@ export async function detectLocalAiProviders(
   const data = (await res.json()) as Partial<DetectedAiProviders>;
   return {
     source: 'env',
+    ...(typeof data.server_env_allowed === 'boolean'
+      ? { server_env_allowed: data.server_env_allowed }
+      : {}),
     env_keys: {
       anthropic: Boolean(data.env_keys?.anthropic),
       openai: Boolean(data.env_keys?.openai),
