@@ -1,5 +1,5 @@
 import type { ScaleId, ThemeMode } from '../types';
-import { applyClientCacheQuota } from '../api/client';
+import { applyClientCacheQuota } from '../api/coreClient';
 import { setObservatoryPreset } from '../lib/observatories';
 import { uisfx } from '../utils/uisfx';
 import { isValidScale, isValidTheme, store } from './store';

@@ -260,9 +260,11 @@ describe('subset overlay data resolution & fallback', () => {
 
   it('docks .spectra-subset-badge in the spectra toolbar outside .spectra-canvas-wrap (zero header occlusion)', () => {
     const spectraPanePath = resolve(process.cwd(), 'src/components/SpectraPane.ts');
+    const spectraCssPath = resolve(process.cwd(), 'src/styles/spectra-observatory.css');
     const src = readFileSync(spectraPanePath, 'utf8');
+    const cssSrc = readFileSync(spectraCssPath, 'utf8');
 
-    const badgeCssMatch = src.match(/\.spectra-subset-badge\s*\{[^}]*\}/);
+    const badgeCssMatch = cssSrc.match(/\.spectra-subset-badge\s*\{[^}]*\}/);
     assert.ok(badgeCssMatch, '.spectra-subset-badge CSS rule must exist');
     assert.ok(
       !badgeCssMatch[0].includes('position: absolute'),

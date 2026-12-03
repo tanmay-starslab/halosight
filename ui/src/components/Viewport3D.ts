@@ -1,13 +1,14 @@
-import { toServerAssetUrl, type HostedSightlineEntry } from '../api/client';
+import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
-import {
+import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import type {
   RenderStudioPanel,
-  type RenderStudioCameraState,
-  type RenderStudioClipState,
-  type RenderStudioPostFxState,
-  type RenderStudioState,
+  RenderStudioCameraState,
+  RenderStudioClipState,
+  RenderStudioPostFxState,
+  RenderStudioState,
 } from './RenderStudioPanel';
 
 function isLocalHdf5Object(obj: CosmicObject): boolean {
@@ -16,6 +17,63 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
+const RENDER_STUDIO_TOGGLE_STYLE_ID = 'cgs-render-studio-toggle-styles';
+
+function ensureRenderStudioToggleStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(RENDER_STUDIO_TOGGLE_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = RENDER_STUDIO_TOGGLE_STYLE_ID;
+  style.textContent = `
+.cgs-rs-root {
+  position: absolute;
+  top: 48px;
+  right: 12px;
+  bottom: 168px;
+  width: min(332px, calc(100% - 76px));
+  max-width: calc(100% - 76px);
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+  font-family: var(--font-sans);
+}
+.cgs-rs-root[hidden] {
+  display: none !important;
+}
+.cgs-rs-toggle {
+  pointer-events: auto;
+  flex-shrink: 0;
+  max-width: 100%;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow: var(--shadow-float), var(--glass-specular);
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
+}
+.cgs-rs-toggle:hover {
+  background: var(--bg-surface-2);
+  border-color: var(--accent-border);
+}
+`;
+  document.head.appendChild(style);
+}
 
 export type CameraPreset =
   | 'face-on'
@@ -440,6 +498,9 @@ export class Viewport3D {
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
   private renderStudioPanel: RenderStudioPanel | null = null;
+  private renderStudioPlaceholderEl: HTMLElement | null = null;
+  private renderStudioLoading: Promise<RenderStudioPanel | null> | null = null;
+  private destroyed = false;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -601,9 +662,7 @@ export class Viewport3D {
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
-    this.renderStudioPanel = new RenderStudioPanel(this);
-    this.renderStudioPanel.setHidden(store.get().uiMode === 'explorer');
-    this.el.appendChild(this.renderStudioPanel.el);
+    this.mountRenderStudioTogglePlaceholder();
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
       this.resizeObserver.observe(this.el);
@@ -623,7 +682,7 @@ export class Viewport3D {
 
       if (changed.has('uiMode')) {
         this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
-        this.renderStudioPanel?.setHidden(state.uiMode === 'explorer');
+        this.setRenderStudioHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
       }
 
@@ -1197,6 +1256,71 @@ export class Viewport3D {
 
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
     return this.pendingAdaptiveLod;
+  }
+
+  private setRenderStudioHidden(hidden: boolean): void {
+    if (this.renderStudioPanel) {
+      this.renderStudioPanel.setHidden(hidden);
+    } else if (this.renderStudioPlaceholderEl) {
+      this.renderStudioPlaceholderEl.hidden = hidden;
+    }
+  }
+
+  private mountRenderStudioTogglePlaceholder(): void {
+    ensureRenderStudioToggleStyles();
+    const root = document.createElement('div');
+    root.className = 'cgs-rs-root';
+    root.setAttribute('data-render-studio', '');
+    root.dataset.open = 'false';
+    root.hidden = store.get().uiMode === 'explorer';
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'cgs-rs-toggle';
+    toggle.setAttribute('data-rs-toggle', '');
+    toggle.setAttribute('data-tooltip', 'Open 3D Render Studio controls');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.setAttribute('aria-controls', 'cgs-render-studio-panel');
+    toggle.innerHTML = `${renderShellGlassIcon('rail-render3d', 16)}<span>Render Studio</span>`;
+    toggle.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      void this.ensureRenderStudioPanel(true);
+    });
+
+    root.appendChild(toggle);
+    this.renderStudioPlaceholderEl = root;
+    this.el.appendChild(root);
+  }
+
+  async ensureRenderStudioPanel(openOnMount = false): Promise<RenderStudioPanel | null> {
+    if (this.renderStudioPanel) {
+      if (openOnMount) this.renderStudioPanel.setOpen(true);
+      return this.renderStudioPanel;
+    }
+    if (this.renderStudioLoading) {
+      const panel = await this.renderStudioLoading;
+      if (panel && openOnMount) panel.setOpen(true);
+      return panel;
+    }
+    this.renderStudioLoading = import('./RenderStudioPanel')
+      .then(({ RenderStudioPanel: PanelCtor }) => {
+        if (this.destroyed) return null;
+        const panel = new PanelCtor(this, { initialOpen: openOnMount });
+        panel.setHidden(store.get().uiMode === 'explorer');
+        this.renderStudioPanel = panel;
+        if (this.renderStudioPlaceholderEl) {
+          this.renderStudioPlaceholderEl.replaceWith(panel.el);
+          this.renderStudioPlaceholderEl = null;
+        } else {
+          this.el.appendChild(panel.el);
+        }
+        return panel;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.renderStudioLoading = null;
+      });
+    return this.renderStudioLoading;
   }
 
   getRenderStudioPanel(): RenderStudioPanel | null {
@@ -1847,6 +1971,9 @@ export class Viewport3D {
     this.presetButtons.clear();
     this.presetPillEl?.remove();
     this.presetPillEl = null;
+    this.destroyed = true;
+    this.renderStudioPlaceholderEl?.remove();
+    this.renderStudioPlaceholderEl = null;
     this.renderStudioPanel?.dispose();
     this.renderStudioPanel = null;
     this.pendingRenderStudio = null;

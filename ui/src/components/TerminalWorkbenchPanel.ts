@@ -15,6 +15,75 @@ export interface TerminalQuickSnippet {
   readonly description: string;
 }
 
+export interface TerminalAttachContext {
+  cwd: string;
+  label?: string;
+  workerId?: string;
+  workerName?: string;
+  workerKind?: 'python_science' | 'slurm_job' | 'cli_agent' | string;
+  pid?: number | null;
+}
+
+export function normalizeWorkbenchPath(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  if (!trimmed) return '';
+  if (trimmed === '/') return '/';
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Build worker-scoped quick inspection snippets surfaced when attaching a
+ * terminal session to a worker's confined `workdir`.
+ */
+export function buildWorkerInspectionSnippets(
+  ctx: TerminalAttachContext,
+): TerminalQuickSnippet[] {
+  const workerTag = ctx.workerName?.trim() || ctx.workerId?.trim() || 'worker';
+  const snippets: TerminalQuickSnippet[] = [
+    {
+      id: 'worker-inspect-workdir',
+      label: 'Inspect Workdir',
+      category: 'Worker',
+      command: 'pwd && ls -lah',
+      description: `List files and permissions in ${workerTag} confined workdir`,
+    },
+    {
+      id: 'worker-recent-artifacts',
+      label: 'Recent Artifacts',
+      category: 'Worker',
+      command: 'ls -lt | head -n 20',
+      description: `Show newest output artifacts produced by ${workerTag}`,
+    },
+    {
+      id: 'worker-tail-logs',
+      label: 'Tail Worker Logs',
+      category: 'Worker',
+      command: 'tail -n 40 *.log *.out *.err 2>/dev/null || ls -la',
+      description: `Tail recent stdout/stderr log files in ${workerTag} workdir`,
+    },
+  ];
+  if (typeof ctx.pid === 'number' && Number.isFinite(ctx.pid) && ctx.pid > 0) {
+    const pidInt = Math.floor(ctx.pid);
+    snippets.push({
+      id: 'worker-inspect-pid',
+      label: `Inspect PID ${pidInt}`,
+      category: 'Worker',
+      command: `ps -p ${pidInt} -o pid,ppid,stat,etime,pcpu,pmem,comm`,
+      description: `Check live process state and resource usage for PID ${pidInt}`,
+    });
+  }
+  if (ctx.workerKind === 'slurm_job') {
+    snippets.push({
+      id: 'worker-slurm-queue',
+      label: 'Worker Slurm Queue',
+      category: 'Slurm',
+      command: 'squeue --me -o "%.12i %.9P %.20j %.8T %.10M %.6D %R"',
+      description: `Inspect Slurm queue status for ${workerTag}`,
+    });
+  }
+  return snippets;
+}
+
 export interface TerminalSessionSummary {
   id: string;
   label: string;
@@ -670,6 +739,9 @@ export class TerminalWorkbenchPanel {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight = false;
   private destroyed = false;
+  private attachedContext: TerminalAttachContext | null = null;
+  private attachedSessionId: string | null = null;
+  private attachInFlight = false;
 
   constructor(opts: TerminalWorkbenchPanelOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
@@ -1110,14 +1182,24 @@ export class TerminalWorkbenchPanel {
     }
   }
 
+  getActiveSession(): TerminalSessionSummary | null {
+    if (!this.activeTabId) return null;
+    return this.tabs.get(this.activeTabId)?.session ?? null;
+  }
+
+  getAttachedContext(): TerminalAttachContext | null {
+    return this.attachedContext;
+  }
+
   focusInput(): void {
     if (!this.inputEl.disabled) {
       this.inputEl.focus();
     }
   }
 
-  async refresh(): Promise<void> {
+  async refresh(opts?: { autoCreateIfEmpty?: boolean }): Promise<void> {
     if (this.destroyed) return;
+    const autoCreateIfEmpty = (opts?.autoCreateIfEmpty ?? true) && !this.attachInFlight;
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
         method: 'GET',
@@ -1167,7 +1249,7 @@ export class TerminalWorkbenchPanel {
         if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
           this.activeTabId = this.tabOrder[0] ?? null;
         }
-        if (this.tabOrder.length === 0) {
+        if (this.tabOrder.length === 0 && autoCreateIfEmpty) {
           await this.createSession();
           return;
         }
@@ -1184,6 +1266,88 @@ export class TerminalWorkbenchPanel {
     this.renderSnippets();
     this.renderAll();
     this.syncPolling();
+  }
+
+  /**
+   * Open or focus a terminal session rooted in a worker's confined `workdir`
+   * and surface worker-specific quick inspection commands.
+   */
+  async attachToWorkdir(ctx: TerminalAttachContext): Promise<TerminalSessionSummary | null> {
+    if (this.destroyed) return null;
+    this.attachInFlight = true;
+    try {
+      const cleanCwd = ctx.cwd.trim();
+      const normalizedTarget = normalizeWorkbenchPath(cleanCwd);
+      const label =
+        ctx.label?.trim() ||
+        (ctx.workerName?.trim() ? `worker: ${ctx.workerName.trim()}` : 'Worker Shell');
+
+      this.attachedContext = {
+        ...ctx,
+        cwd: cleanCwd,
+        label,
+      };
+
+      await this.refresh({ autoCreateIfEmpty: false });
+      if (this.destroyed) return null;
+
+      if (!this.enabled) {
+        this.renderSnippets();
+        this.renderAll();
+        this.onNotify?.(
+          'Local Terminal Disabled',
+          `Restart cgs-server with ${WORKBENCH_OPT_IN_SNIPPET} to attach to ${cleanCwd || 'worker workdir'}.`,
+        );
+        return null;
+      }
+
+      // Reuse an existing session already rooted in the worker's confined workdir if present.
+      let matchedId: string | null = null;
+      if (normalizedTarget) {
+        for (const id of this.tabOrder) {
+          const tab = this.tabs.get(id);
+          if (!tab) continue;
+          if (normalizeWorkbenchPath(tab.session.cwd) === normalizedTarget) {
+            matchedId = id;
+            if (tab.session.label === label) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (matchedId) {
+        this.attachedSessionId = matchedId;
+        this.activeTabId = matchedId;
+        const tab = this.tabs.get(matchedId);
+        if (tab) {
+          this.inputEl.value = tab.historyDraft;
+        }
+        await this.fetchSessionOutput(matchedId);
+        if (this.destroyed) return null;
+        this.renderSnippets();
+        this.renderAll();
+        this.syncPolling();
+        this.focusInput();
+        const summary = this.tabs.get(matchedId)?.session ?? null;
+        if (summary) {
+          this.onNotify?.('Terminal Attached', `${summary.label} (${summary.cwd})`);
+        }
+        return summary;
+      }
+
+      const created = await this.createSession({ label, cwd: cleanCwd || undefined });
+      if (created && !this.destroyed) {
+        this.attachedSessionId = created.id;
+        this.renderSnippets();
+        this.renderAll();
+        this.focusInput();
+        this.onNotify?.('Terminal Attached', `${created.label} (${created.cwd})`);
+      }
+      return created;
+    } finally {
+      this.attachInFlight = false;
+    }
   }
 
   pausePolling(): void {
@@ -1248,13 +1412,23 @@ export class TerminalWorkbenchPanel {
     }
   }
 
-  async createSession(label?: string): Promise<TerminalSessionSummary | null> {
+  async createSession(
+    labelOrOpts?: string | { label?: string; cwd?: string },
+  ): Promise<TerminalSessionSummary | null> {
     if (this.destroyed || !this.enabled) return null;
+    const opts = typeof labelOrOpts === 'string' ? { label: labelOrOpts } : (labelOrOpts ?? {});
+    const bodyPayload: Record<string, unknown> = { activate_env: true };
+    if (opts.label?.trim()) {
+      bodyPayload.label = opts.label.trim();
+    }
+    if (opts.cwd?.trim()) {
+      bodyPayload.cwd = opts.cwd.trim();
+    }
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(label ? { label, activate_env: true } : { activate_env: true }),
+        body: JSON.stringify(bodyPayload),
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -1326,6 +1500,7 @@ export class TerminalWorkbenchPanel {
     }
     await this.fetchSessionOutput(sessionId);
     this.connectSessionStream(sessionId);
+    this.renderSnippets();
     this.renderAll();
     this.syncPolling();
     this.focusInput();
@@ -1569,14 +1744,41 @@ export class TerminalWorkbenchPanel {
     }
   }
 
+  private isAttachedContextActive(): boolean {
+    if (!this.attachedContext) return false;
+    if (this.attachedSessionId && this.activeTabId === this.attachedSessionId) {
+      return true;
+    }
+    const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (!activeTab) return !this.enabled;
+    const targetCwd = normalizeWorkbenchPath(this.attachedContext.cwd);
+    return Boolean(targetCwd && normalizeWorkbenchPath(activeTab.session.cwd) === targetCwd);
+  }
+
   private renderSnippets(): void {
     this.snippetsEl.innerHTML = '';
+    const combined: Array<{ snip: TerminalQuickSnippet; isWorker: boolean }> = [];
+    const seenCmds = new Set<string>();
+    if (this.attachedContext && this.isAttachedContextActive()) {
+      for (const snip of buildWorkerInspectionSnippets(this.attachedContext)) {
+        seenCmds.add(snip.command);
+        combined.push({ snip, isWorker: true });
+      }
+    }
     for (const snip of this.snippets) {
+      if (seenCmds.has(snip.command)) continue;
+      seenCmds.add(snip.command);
+      combined.push({ snip, isWorker: false });
+    }
+    for (const { snip, isWorker } of combined) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'tw-snippet-btn';
+      btn.className = isWorker ? 'tw-snippet-btn is-worker-snippet' : 'tw-snippet-btn';
       btn.disabled = !this.enabled;
       btn.setAttribute('data-snippet-id', snip.id);
+      if (isWorker) {
+        btn.setAttribute('data-worker-snippet', 'true');
+      }
       btn.setAttribute('data-tooltip', `${snip.description} (${snip.command})`);
 
       const cat = document.createElement('span');
@@ -1655,6 +1857,21 @@ export class TerminalWorkbenchPanel {
     prefix.className = 'tw-crumb-prefix';
     prefix.textContent = 'CWD';
     this.breadcrumbEl.append(prefix);
+
+    if (this.attachedContext && this.isAttachedContextActive()) {
+      const badge = document.createElement('span');
+      badge.className = 'tw-attached-worker-badge';
+      badge.setAttribute(
+        'data-tw-attached-worker',
+        this.attachedContext.workerId || this.attachedContext.workerName || 'worker',
+      );
+      badge.setAttribute(
+        'data-tooltip',
+        `Attached to worker workdir: ${this.attachedContext.cwd}`,
+      );
+      badge.textContent = `Worker: ${this.attachedContext.workerName || this.attachedContext.workerId || 'attached'}`;
+      this.breadcrumbEl.append(badge);
+    }
 
     const crumbs = buildCwdBreadcrumbs(tab.session.cwd);
     crumbs.forEach((crumb, idx) => {
