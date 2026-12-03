@@ -253,6 +253,15 @@ export interface SlurmDagNodeEntry {
   sbatchPreview: string | null;
 }
 
+export interface ClusterDagFocusTarget {
+  dagId: string;
+  dagName: string;
+  nodeId: string;
+  nodeLabel: string;
+  slurmJobId?: string | null;
+  slurmSpec?: DagSlurmSpecSummary | null;
+}
+
 export interface WorkflowDagSlurmProjection {
   id: string;
   name: string;
@@ -437,6 +446,7 @@ export class ClusterWorkbenchPanel {
   private loadingStatus = false;
   private statusError = '';
   private dagSlurmNodes: SlurmDagNodeEntry[] = [];
+  private focusedDagTarget: ClusterDagFocusTarget | null = null;
 
   private draft: SbatchFormDraft = createDefaultSbatchDraft('yt');
   private preview: SbatchPreviewResponse | null = null;
@@ -474,6 +484,30 @@ export class ClusterWorkbenchPanel {
     return this.dagSlurmNodes;
   }
 
+  getFocusedDagTarget(): ClusterDagFocusTarget | null {
+    return this.focusedDagTarget;
+  }
+
+  /**
+   * Focus a Slurm-targeted Astro-Orca DAG node when jumping from the Orchestrator tab.
+   */
+  focusDagNode(target: ClusterDagFocusTarget): void {
+    this.focusedDagTarget = { ...target };
+    if (target.slurmSpec?.partition?.trim()) {
+      this.draft.partition = target.slurmSpec.partition.trim();
+      this.invalidatePreview();
+    }
+    if (target.slurmJobId?.trim()) {
+      this.selectedLogJobId = target.slurmJobId.trim();
+      if (this.containerEl) {
+        void this.loadJobLogs(this.selectedLogJobId);
+      }
+    }
+    if (this.containerEl) {
+      this.render();
+    }
+  }
+
   hasCurrentPreview(): boolean {
     if (!this.preview || this.previewPayloadJson === null) return false;
     return this.previewPayloadJson === JSON.stringify(buildSbatchPreviewPayload(this.draft));
@@ -490,6 +524,9 @@ export class ClusterWorkbenchPanel {
     this.render();
     if (!this.status && !this.loadingStatus) {
       void this.refreshStatus();
+    }
+    if (this.focusedDagTarget?.slurmJobId && !this.logData && !this.logLoading) {
+      void this.loadJobLogs(this.focusedDagTarget.slurmJobId);
     }
   }
 
@@ -944,14 +981,27 @@ export class ClusterWorkbenchPanel {
     card.setAttribute('data-cluster-dag-nodes', '');
 
     const items = this.dagSlurmNodes;
+    const focused = this.focusedDagTarget;
+    const focusedKey = focused ? `${focused.dagId}:${focused.nodeId}` : null;
+    const focusBannerHtml = focused
+      ? `<div class="cluster-wb-handoff-banner" role="status" data-cluster-handoff-banner="${escapeHtml(focused.dagId)}:${escapeHtml(focused.nodeId)}">
+          <div>
+            <strong>Focused DAG Node: ${escapeHtml(focused.nodeLabel)}</strong>
+            <span class="cluster-wb-muted"> (${escapeHtml(focused.dagName)}${focused.slurmJobId ? ` | Job ${escapeHtml(focused.slurmJobId)}` : ''})</span>
+          </div>
+          <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-handoff-dismiss data-tooltip="Dismiss focused DAG node highlight">Dismiss</button>
+        </div>`
+      : '';
     const bodyHtml =
       items.length === 0
         ? '<div class="cluster-wb-empty">No Slurm-targeted Astro-Orca DAG nodes instantiated yet. Instantiate a pipeline with Slurm nodes in the Orchestrator DAG tab to inspect its sbatch preview and cluster status here.</div>'
         : `<div class="cluster-wb-dag-list">
             ${items
-              .map(
-                (item) => `
-                  <div class="cluster-wb-dag-item" data-cluster-dag-node="${escapeHtml(item.dagId)}:${escapeHtml(item.nodeId)}">
+              .map((item) => {
+                const key = `${item.dagId}:${item.nodeId}`;
+                const isFocused = focusedKey === key;
+                return `
+                  <div class="cluster-wb-dag-item${isFocused ? ' is-focused' : ''}" data-cluster-dag-node="${escapeHtml(item.dagId)}:${escapeHtml(item.nodeId)}"${isFocused ? ' data-cluster-dag-focused="true"' : ''}>
                     <div class="agent-ws-section-head">
                       <div class="cluster-wb-head-group">
                         <span class="cluster-wb-pill is-slurm" data-cluster-target-badge="slurm">Slurm</span>
@@ -977,8 +1027,8 @@ export class ClusterWorkbenchPanel {
                         : ''
                     }
                   </div>
-                `,
-              )
+                `;
+              })
               .join('')}
           </div>`;
 
@@ -986,8 +1036,14 @@ export class ClusterWorkbenchPanel {
       <div class="agent-ws-section-head">
         <h4>Orchestrator DAG Slurm Pipelines (${items.length})</h4>
       </div>
+      ${focusBannerHtml}
       ${bodyHtml}
     `;
+
+    card.querySelector<HTMLButtonElement>('[data-cluster-handoff-dismiss]')?.addEventListener('click', () => {
+      this.focusedDagTarget = null;
+      this.render();
+    });
 
     card.querySelectorAll<HTMLButtonElement>('[data-cluster-tail-dag-job]').forEach((btn) => {
       btn.addEventListener('click', () => {

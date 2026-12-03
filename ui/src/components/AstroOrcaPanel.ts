@@ -776,6 +776,12 @@ export function resolveKeyboardNextNodeId(
   return null;
 }
 
+export interface DagNodeHandoffTarget {
+  dagId: string;
+  dagName: string;
+  node: DagNode;
+}
+
 export interface AstroOrcaPanelOptions {
   apiBase?: string;
   fetchImpl?: typeof fetch;
@@ -783,6 +789,8 @@ export interface AstroOrcaPanelOptions {
   onDagCountChange?: (count: number) => void;
   floatingWindowManager?: FloatingWindowManager;
   onFloatChange?: (floated: boolean) => void;
+  onViewInWorkers?: (target: DagNodeHandoffTarget) => void;
+  onOpenSlurmTab?: (target: DagNodeHandoffTarget) => void;
 }
 
 export class AstroOrcaPanel {
@@ -792,6 +800,8 @@ export class AstroOrcaPanel {
   private readonly onDagCountChange?: (count: number) => void;
   private readonly windowManager: FloatingWindowManager;
   private readonly onFloatChange?: (floated: boolean) => void;
+  private readonly onViewInWorkers?: (target: DagNodeHandoffTarget) => void;
+  private readonly onOpenSlurmTab?: (target: DagNodeHandoffTarget) => void;
 
   private containerEl: HTMLElement | null = null;
   private floatingHostEl: HTMLElement | null = null;
@@ -817,6 +827,8 @@ export class AstroOrcaPanel {
     this.onDagCountChange = options.onDagCountChange;
     this.windowManager = options.floatingWindowManager ?? defaultFloatingWindowManager;
     this.onFloatChange = options.onFloatChange;
+    this.onViewInWorkers = options.onViewInWorkers;
+    this.onOpenSlurmTab = options.onOpenSlurmTab;
   }
 
   private apiUrl(path: string): string {
@@ -1859,6 +1871,40 @@ export class AstroOrcaPanel {
         }
         slurmMeta.textContent = resParts.join(' / ');
         nodeEl.append(slurmMeta);
+
+        const navRow = document.createElement('div');
+        navRow.className = 'astro-orca-slurm-nav-actions';
+
+        const viewWorkersBtn = document.createElement('button');
+        viewWorkersBtn.type = 'button';
+        viewWorkersBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+        viewWorkersBtn.textContent = 'View in Workers';
+        viewWorkersBtn.setAttribute('data-orca-view-workers', node.id);
+        viewWorkersBtn.setAttribute(
+          'data-tooltip',
+          `Jump to the Workers tab for ${node.label}`,
+        );
+        viewWorkersBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.onViewInWorkers?.({ dagId: dag.id, dagName: dag.name, node });
+        });
+
+        const openSlurmBtn = document.createElement('button');
+        openSlurmBtn.type = 'button';
+        openSlurmBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+        openSlurmBtn.textContent = 'Open Slurm Tab';
+        openSlurmBtn.setAttribute('data-orca-open-slurm', node.id);
+        openSlurmBtn.setAttribute(
+          'data-tooltip',
+          `Jump to the Cluster / Slurm tab for ${node.label}`,
+        );
+        openSlurmBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.onOpenSlurmTab?.({ dagId: dag.id, dagName: dag.name, node });
+        });
+
+        navRow.append(viewWorkersBtn, openSlurmBtn);
+        nodeEl.append(navRow);
       }
 
       // One-click Approve / Reject controls directly on gated nodes awaiting review
@@ -2058,7 +2104,37 @@ export class AstroOrcaPanel {
           void this.refreshNodeSlurmStatus(dag.id, selected.id);
         });
 
-        slurmBar.append(summaryText, refreshSlurmBtn);
+        const slurmBarActions = document.createElement('div');
+        slurmBarActions.className = 'agent-ws-card-actions';
+
+        const viewWorkersBtn = document.createElement('button');
+        viewWorkersBtn.type = 'button';
+        viewWorkersBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+        viewWorkersBtn.textContent = 'View in Workers';
+        viewWorkersBtn.setAttribute('data-orca-inspector-view-workers', selected.id);
+        viewWorkersBtn.setAttribute(
+          'data-tooltip',
+          `Jump to the Workers tab for ${selected.label}`,
+        );
+        viewWorkersBtn.addEventListener('click', () => {
+          this.onViewInWorkers?.({ dagId: dag.id, dagName: dag.name, node: selected });
+        });
+
+        const openSlurmBtn = document.createElement('button');
+        openSlurmBtn.type = 'button';
+        openSlurmBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+        openSlurmBtn.textContent = 'Open Slurm Tab';
+        openSlurmBtn.setAttribute('data-orca-inspector-open-slurm', selected.id);
+        openSlurmBtn.setAttribute(
+          'data-tooltip',
+          `Jump to the Cluster / Slurm tab for ${selected.label}`,
+        );
+        openSlurmBtn.addEventListener('click', () => {
+          this.onOpenSlurmTab?.({ dagId: dag.id, dagName: dag.name, node: selected });
+        });
+
+        slurmBarActions.append(refreshSlurmBtn, viewWorkersBtn, openSlurmBtn);
+        slurmBar.append(summaryText, slurmBarActions);
         drawer.append(slurmBar);
 
         const live = this.getNodeSlurmStatus(dag.id, selected.id);

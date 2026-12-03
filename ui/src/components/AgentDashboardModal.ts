@@ -17,11 +17,14 @@ import {
 } from '../state/settingsStore';
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
+import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
 import { WorkerSupervisorPanel } from './WorkerSupervisorPanel';
+import type { WorkerRecord } from './WorkerSupervisorPanel';
 import {
   TerminalWorkbenchDrawer,
   TerminalWorkbenchPanel,
+  type TerminalSessionSummary,
 } from './TerminalWorkbenchPanel';
 
 export type AgentDashboardTab =
@@ -795,6 +798,7 @@ export class AgentDashboardModal {
   private readonly orcaPanel: AstroOrcaPanel;
   private readonly workerPanel: WorkerSupervisorPanel;
   private activeWorkerCount = 0;
+  private suppressNextTerminalAutoRefresh = false;
 
   constructor(options: AgentDashboardModalOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
@@ -809,6 +813,12 @@ export class AgentDashboardModal {
       onDagCountChange: () => {
         if (this.openState) this.renderNav();
       },
+      onViewInWorkers: (target) => {
+        this.openWorkersForDagNode(target);
+      },
+      onOpenSlurmTab: (target) => {
+        this.openClusterForDagNode(target);
+      },
     });
     this.workerPanel = new WorkerSupervisorPanel({
       apiBase: this.apiBase,
@@ -819,6 +829,9 @@ export class AgentDashboardModal {
         if (this.openState && !this.destroyed) {
           this.renderNav();
         }
+      },
+      onAttachTerminal: (worker) => {
+        void this.attachWorkerTerminal(worker);
       },
     });
     this.getToolAllowlist =
@@ -1118,6 +1131,106 @@ export class AgentDashboardModal {
     this.renderBody();
   }
 
+  getActiveTab(): AgentDashboardTab {
+    return this.activeTab;
+  }
+
+  getOrcaPanel(): AstroOrcaPanel {
+    return this.orcaPanel;
+  }
+
+  getWorkerPanel(): WorkerSupervisorPanel {
+    return this.workerPanel;
+  }
+
+  getClusterPanel(): ClusterWorkbenchPanel {
+    return this.clusterPanel;
+  }
+
+  getTerminalPanel(): TerminalWorkbenchPanel | null {
+    return this.terminalPanel;
+  }
+
+  private ensureTerminalPanel(): TerminalWorkbenchPanel {
+    if (!this.terminalPanel) {
+      this.terminalPanel = new TerminalWorkbenchPanel({
+        apiBase: this.apiBase,
+        fetchImpl: this.fetchImpl,
+        mode: 'embedded',
+        onNotify: this.onNotify,
+        onToggleFloatingDrawer: () => this.toggleFloatingTerminal(),
+      });
+    }
+    return this.terminalPanel;
+  }
+
+  /**
+   * Cross-tab Command Center handoff: switch to the Terminal tab and open or
+   * focus a terminal session rooted in the worker's confined `workdir` with
+   * worker quick-inspection commands.
+   */
+  async attachWorkerTerminal(worker: WorkerRecord): Promise<TerminalSessionSummary | null> {
+    if (this.destroyed) return null;
+    const panel = this.ensureTerminalPanel();
+    this.suppressNextTerminalAutoRefresh = true;
+    if (this.activeTab !== 'terminal') {
+      this.setTab('terminal');
+    } else {
+      this.renderBody();
+    }
+    this.suppressNextTerminalAutoRefresh = false;
+
+    const session = await panel.attachToWorkdir({
+      cwd: worker.workdir,
+      label: `worker: ${worker.name}`,
+      workerId: worker.id,
+      workerName: worker.name,
+      workerKind: worker.kind,
+      pid: worker.pid ?? null,
+    });
+    if (!this.destroyed && this.openState) {
+      this.renderNav();
+    }
+    return session;
+  }
+
+  /**
+   * Cross-tab Command Center handoff: jump from an Astro-Orca DAG node to the
+   * Workers tab with matching worker selection or pre-filled spawn context.
+   */
+  openWorkersForDagNode(target: DagNodeHandoffTarget): void {
+    if (this.destroyed) return;
+    this.workerPanel.focusForDagNode({
+      dagId: target.dagId,
+      dagName: target.dagName,
+      nodeId: target.node.id,
+      nodeLabel: target.node.label,
+      tool: target.node.tool,
+      slurmJobId: target.node.slurm_job_id ?? null,
+      kind: isSlurmTargetedNode(target.node) ? 'slurm_job' : 'python_science',
+    });
+    this.setTab('workers');
+    this.onNotify?.('Switched to Workers', `${target.node.label} (${target.dagName})`);
+  }
+
+  /**
+   * Cross-tab Command Center handoff: jump from a Slurm-targeted Astro-Orca
+   * DAG node directly to the Cluster / Slurm tab and highlight the node/job.
+   */
+  openClusterForDagNode(target: DagNodeHandoffTarget): void {
+    if (this.destroyed) return;
+    this.clusterPanel.focusDagNode({
+      dagId: target.dagId,
+      dagName: target.dagName,
+      nodeId: target.node.id,
+      nodeLabel: target.node.label,
+      slurmJobId: target.node.slurm_job_id ?? null,
+      slurmSpec: target.node.slurm_spec ?? null,
+    });
+    this.setTab('cluster');
+    this.onNotify?.('Switched to Cluster / Slurm', `${target.node.label} (${target.dagName})`);
+  }
+
   async refreshAll(): Promise<void> {
     if (this.destroyed) return;
     this.refreshAbortCtrl?.abort();
@@ -1366,21 +1479,15 @@ export class AgentDashboardModal {
   }
 
   private renderTerminalPane(): void {
-    if (!this.terminalPanel) {
-      this.terminalPanel = new TerminalWorkbenchPanel({
-        apiBase: this.apiBase,
-        fetchImpl: this.fetchImpl,
-        mode: 'embedded',
-        onNotify: this.onNotify,
-        onToggleFloatingDrawer: () => this.toggleFloatingTerminal(),
+    const panel = this.ensureTerminalPanel();
+    this.bodyEl.append(panel.el);
+    if (!this.suppressNextTerminalAutoRefresh) {
+      void panel.refresh().then(() => {
+        if (!this.destroyed && this.openState) {
+          this.renderNav();
+        }
       });
     }
-    this.bodyEl.append(this.terminalPanel.el);
-    void this.terminalPanel.refresh().then(() => {
-      if (!this.destroyed && this.openState) {
-        this.renderNav();
-      }
-    });
   }
 
   private renderGoalRunnerCard(): void {
