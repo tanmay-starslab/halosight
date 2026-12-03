@@ -69,6 +69,7 @@ describe('UI minute-bug audit regressions', () => {
       readUi('styles/hdf5-modal.css'),
       readUi('styles/settings-modal.css'),
       readUi('styles/remote-compute-modal.css'),
+      readUi('styles/scaling-explorer-modal.css'),
     ].join('\n');
 
     assert.match(

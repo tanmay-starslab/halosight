@@ -1220,8 +1220,13 @@ pub fn fit_galfit_2d_lm(
                             col[i] = d_mag_factor * cur_disk_ref[i];
                         }
                     } else if j < 7 {
-                        // Perturb only the Sérsic component
-                        let h = STEP_SIZES[j];
+                        // Perturb only the Sérsic component; step backward at the q = 1.0 upper
+                        // boundary so the finite-difference Jacobian column does not vanish.
+                        let h = if j == 5 && params_snap[j] + STEP_SIZES[j] > 1.0 {
+                            -STEP_SIZES[j]
+                        } else {
+                            STEP_SIZES[j]
+                        };
                         let mut p_pert = params_snap;
                         p_pert[j] += h;
                         let spec_p = params_to_spec(&p_pert[..npar], zp, psf_fwhm, two_comp);
@@ -1235,8 +1240,13 @@ pub fn fit_galfit_2d_lm(
                             col[i] = (local_conv[i] - cur_sersic_ref[i]) * inv_h;
                         }
                     } else {
-                        // Perturb only the exponential disk component (j in 8..14, j != 10)
-                        let h = STEP_SIZES[j];
+                        // Perturb only the exponential disk component (j in 8..14, j != 10);
+                        // step backward at the q = 1.0 upper boundary.
+                        let h = if j == 12 && params_snap[j] + STEP_SIZES[j] > 1.0 {
+                            -STEP_SIZES[j]
+                        } else {
+                            STEP_SIZES[j]
+                        };
                         let mut p_pert = params_snap;
                         p_pert[j] += h;
                         let spec_p = params_to_spec(&p_pert[..npar], zp, psf_fwhm, two_comp);
@@ -3101,6 +3111,63 @@ mod tests {
             "SAT smoothness mismatch: got={}, ref={}",
             diag.smoothness_s,
             s_ref
+        );
+    }
+
+    #[test]
+    fn test_lm_fit_at_q_one_boundary_escapes_and_has_finite_uncertainty() {
+        let width = 48usize;
+        let height = 48usize;
+
+        // 1. True elliptical galaxy (q = 0.72) initialized right at the q = 1.0 upper boundary.
+        //    With backward finite differences at q = 1.0, LM must escape q = 1.0 and recover q ~ 0.72.
+        let true_ellip = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 23.5,
+                y0: 23.5,
+                m_tot: 15.0,
+                r_e: 6.0,
+                n: 2.0,
+                q: 0.72,
+                pa_deg: 30.0,
+            },
+            exp_disk: None,
+            sky_level: 1.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let data_ellip = render_galfit_model(&true_ellip, width, height);
+        let mut init_at_q1 = true_ellip.clone();
+        init_at_q1.sersic.q = 1.0;
+
+        let (best_ellip, unc_ellip, _, _) =
+            fit_galfit_2d_lm(&data_ellip, width, height, &init_at_q1, 35);
+        assert!(
+            (best_ellip.sersic.q - 0.72).abs() < 0.05,
+            "LM initialized at q=1.0 must escape boundary and recover q~0.72, got {}",
+            best_ellip.sersic.q
+        );
+        assert!(
+            unc_ellip.q.is_finite() && unc_ellip.q < 0.1,
+            "Uncertainties.q should be small and finite, got {}",
+            unc_ellip.q
+        );
+
+        // 2. Truly circular galaxy (q = 1.0) fitted from q = 1.0 must NOT produce a zero
+        //    Jacobian column or explode uncertainties.q to >= 31,623.
+        let true_circ = GalfitModelSpec {
+            sersic: SersicComponent {
+                q: 1.0,
+                ..true_ellip.sersic
+            },
+            ..true_ellip
+        };
+        let data_circ = render_galfit_model(&true_circ, width, height);
+        let (_, unc_circ, _, _) = fit_galfit_2d_lm(&data_circ, width, height, &true_circ, 15);
+        assert!(
+            unc_circ.q.is_finite() && unc_circ.q < 1.0,
+            "Circular galaxy at q=1.0 must have finite, bounded uncertainty.q, got {}",
+            unc_circ.q
         );
     }
 }

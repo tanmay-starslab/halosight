@@ -1,3 +1,4 @@
+import '../styles/help-modal.css';
 import { API_BASE, checkForUpdates } from '../api/client';
 import { APP_VERSION } from '../data/catalog';
 import { getBrandLogoOption, settingsStore } from '../state/settings';
@@ -150,7 +151,6 @@ async function copyTextReliable(text: string): Promise<boolean> {
   }
 }
 
-const HELP_CACHE_STYLE_ID = 'cgs-help-cache-styles';
 const SCALE_ORDER = ['ISM', 'CGM', 'ICM', 'IGM'] as const;
 
 interface CacheStatsPayload {
@@ -224,118 +224,6 @@ function extractScaleBreakdown(
   return entries;
 }
 
-function ensureHelpModalCacheStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(HELP_CACHE_STYLE_ID)) return;
-  const style = document.createElement('style');
-  style.id = HELP_CACHE_STYLE_ID;
-  style.textContent = `
-    .help-cache-section {
-      flex-shrink: 0;
-      padding: 10px 16px;
-      border-top: 1px solid var(--border-hairline);
-      background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-    .help-cache-info {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      min-width: 0;
-      flex: 1 1 320px;
-    }
-    .help-cache-header-row {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .help-cache-title {
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--text-secondary);
-    }
-    .help-cache-summary {
-      display: inline-flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 8px;
-      font-size: 12.5px;
-      color: var(--text-primary);
-      line-height: 1.4;
-      word-break: break-word;
-    }
-    .help-cache-summary.is-muted {
-      color: var(--text-muted);
-    }
-    :where(.sep-rule) {
-      display: inline-block;
-      width: 1px;
-      height: 11px;
-      background: var(--border-strong);
-      flex-shrink: 0;
-    }
-    .help-cache-scales {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .help-cache-scale-pill {
-      font-size: 11.5px;
-      line-height: 1;
-      padding: 3px 7px;
-      border-radius: 5px;
-      background: var(--bg-surface-2);
-      border: 1px solid var(--border-hairline);
-      color: var(--text-secondary);
-    }
-    .help-cache-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-      flex-wrap: wrap;
-    }
-    .help-cache-feedback {
-      font-size: 12px;
-      color: var(--text-secondary);
-    }
-    .help-cache-feedback.is-ok {
-      color: var(--emerald);
-    }
-    .help-cache-feedback.is-error {
-      color: #f87171;
-    }
-    .help-cache-clear-btn {
-      height: 27px;
-      padding: 0 11px;
-      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
-    }
-    .help-cache-clear-btn.is-confirm {
-      border-color: rgba(248, 113, 113, 0.55);
-      background: rgba(248, 113, 113, 0.16);
-      color: #fca5a5;
-    }
-    [data-theme='light'] .help-cache-clear-btn.is-confirm {
-      border-color: rgba(220, 38, 38, 0.45);
-      background: rgba(220, 38, 38, 0.1);
-      color: #b91c1c;
-    }
-  
-    @media (prefers-reduced-motion: reduce) {
-      .help-cache-clear-btn {
-        animation: none !important;
-        transition: none !important;
-      }
-    }
-`;
-  document.head.appendChild(style);
-}
-
 export class HelpModal {
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
@@ -356,7 +244,6 @@ export class HelpModal {
   private openingFromMethod = false;
 
   constructor() {
-    ensureHelpModalCacheStyles();
 
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
