@@ -16,13 +16,22 @@ import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { WorkspaceBar } from './WorkspaceBar';
 
-let menuDropdownCssLoaded = false;
-function ensureMenuDropdownStyles(): void {
-  if (menuDropdownCssLoaded) return;
-  menuDropdownCssLoaded = true;
-  void import('../styles/top-header-menu-dropdown.css').catch(() => {
-    menuDropdownCssLoaded = false;
-  });
+let menuDropdownCssReady = false;
+let menuDropdownCssPromise: Promise<boolean> | null = null;
+function ensureMenuDropdownStyles(): Promise<boolean> {
+  if (menuDropdownCssReady) return Promise.resolve(true);
+  if (!menuDropdownCssPromise) {
+    menuDropdownCssPromise = import('../styles/top-header-menu-dropdown.css')
+      .then(() => {
+        menuDropdownCssReady = true;
+        return true;
+      })
+      .catch(() => {
+        menuDropdownCssPromise = null;
+        return false;
+      });
+  }
+  return menuDropdownCssPromise;
 }
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
@@ -261,6 +270,8 @@ export class TopHeader {
   private macroPillCountEl!: HTMLElement;
   private workspaceBar!: WorkspaceBar;
   private openMenu: MenuName = null;
+  private pendingMenu: MenuName = null;
+  private menuOpenSeq = 0;
   private actions: TopHeaderActions;
   private unsubStore: (() => void) | null = null;
   private unsubWorkspace: (() => void) | null = null;
@@ -268,7 +279,7 @@ export class TopHeader {
   private unsubMacro: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
   private readonly onWindowClick = (): void => {
-    if (this.openMenu) this.setMenu(null);
+    if (this.openMenu || this.pendingMenu) this.setMenu(null);
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'Escape' && !e.defaultPrevented && this.openMenu && !hasOpenModalOverlay()) {
@@ -706,10 +717,7 @@ export class TopHeader {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const nextMenu = this.openMenu === menu ? null : menu;
-        this.setMenu(nextMenu);
-        if (nextMenu && e.detail === 0) {
-          this.focusMenuItem(nextMenu, 0);
-        }
+        this.setMenu(nextMenu, true, nextMenu && e.detail === 0 ? 0 : undefined);
       });
       btn.addEventListener('mouseenter', () => {
         if (this.openMenu && this.openMenu !== menu) {
@@ -720,13 +728,11 @@ export class TopHeader {
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           e.stopPropagation();
-          this.setMenu(menu);
-          this.focusMenuItem(menu, 0);
+          this.setMenu(menu, true, 0);
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
           e.stopPropagation();
-          this.setMenu(menu);
-          this.focusMenuItem(menu, -1);
+          this.setMenu(menu, true, -1);
         } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
           e.preventDefault();
           e.stopPropagation();
@@ -847,17 +853,7 @@ export class TopHeader {
     }
   }
 
-  private setMenu(name: MenuName, playCloseSound = true): void {
-    const wasOpen = this.openMenu !== null;
-    this.openMenu = name;
-    if (name !== null) {
-      ensureMenuDropdownStyles();
-    }
-    if (!wasOpen && name !== null) {
-      uisfx.play('popover-open');
-    } else if (wasOpen && name === null && playCloseSound) {
-      uisfx.play('popover-close');
-    }
+  private applyMenuDom(name: MenuName): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       const isOpen = btn.dataset.menu === name;
       btn.classList.toggle('open', isOpen);
@@ -866,6 +862,43 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLElement>('[data-dropdown]').forEach((dd) => {
       dd.classList.toggle('open', dd.dataset.dropdown === name);
     });
+  }
+
+  private setMenu(name: MenuName, playCloseSound = true, focusIndex?: number): void {
+    const seq = ++this.menuOpenSeq;
+    const wasOpen = this.openMenu !== null;
+    if (name !== null && !menuDropdownCssReady) {
+      // Keep dropdown hidden until lazy stylesheet resolves so it never flashes unpositioned/unstyled.
+      this.openMenu = null;
+      this.pendingMenu = name;
+      this.applyMenuDom(null);
+      void ensureMenuDropdownStyles().then((ok) => {
+        if (seq !== this.menuOpenSeq) return;
+        this.pendingMenu = null;
+        if (!ok) return;
+        this.openMenu = name;
+        if (!wasOpen) {
+          uisfx.play('popover-open');
+        }
+        this.applyMenuDom(name);
+        if (focusIndex !== undefined) {
+          this.focusMenuItem(name, focusIndex);
+        }
+      });
+      return;
+    }
+
+    this.pendingMenu = null;
+    this.openMenu = name;
+    if (!wasOpen && name !== null) {
+      uisfx.play('popover-open');
+    } else if (wasOpen && name === null && playCloseSound) {
+      uisfx.play('popover-close');
+    }
+    this.applyMenuDom(name);
+    if (name !== null && focusIndex !== undefined) {
+      this.focusMenuItem(name, focusIndex);
+    }
   }
 
   private syncSound(enabled: boolean): void {

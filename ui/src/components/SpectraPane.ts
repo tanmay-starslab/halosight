@@ -1,6 +1,22 @@
 import '../styles/spectra-observatory.css';
 
-let spectraInspectorCssLoaded = false;
+let spectraInspectorCssReady = false;
+let spectraInspectorCssPromise: Promise<boolean> | null = null;
+function ensureSpectraInspectorStyles(): Promise<boolean> {
+  if (spectraInspectorCssReady) return Promise.resolve(true);
+  if (!spectraInspectorCssPromise) {
+    spectraInspectorCssPromise = import('../styles/spectra-inspector-bar.css')
+      .then(() => {
+        spectraInspectorCssReady = true;
+        return true;
+      })
+      .catch(() => {
+        spectraInspectorCssPromise = null;
+        return false;
+      });
+  }
+  return spectraInspectorCssPromise;
+}
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   API_BASE,
@@ -4890,11 +4906,12 @@ export class SpectraPane {
       return;
     }
 
-    if (!spectraInspectorCssLoaded) {
-      spectraInspectorCssLoaded = true;
-      void import('../styles/spectra-inspector-bar.css').catch(() => {
-        spectraInspectorCssLoaded = false;
+    if (!spectraInspectorCssReady) {
+      this.inspectorEl.hidden = true;
+      void ensureSpectraInspectorStyles().then((ok) => {
+        if (ok) this.syncInspector();
       });
+      return;
     }
 
     const st = store.get();
