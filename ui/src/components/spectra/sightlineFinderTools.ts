@@ -1,3 +1,4 @@
+import '../../styles/sightline-finder-popover.css';
 import { foldAzimuthDeg, type HostedSightlineEntry } from '../../api/coreClient';
 import { escapeHtml } from '../../utils/mathFormat';
 
