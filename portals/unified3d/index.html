@@ -6032,6 +6032,48 @@ function applyAdaptiveQuality3D(msg) {
   }
 }
 
+const splatRenderModeState = {
+  engineMode: "volume-raymarch",
+  radiativeTransfer: "optically-thin",
+  scope: "3d-2d-rendering-only",
+};
+
+function applySplatRenderMode3D(msg) {
+  if (!msg || typeof msg !== "object") return { ...splatRenderModeState };
+  if (
+    msg.engineMode === "volume-raymarch" ||
+    msg.engineMode === "astro-3dgs" ||
+    msg.engineMode === "hybrid-volume-3dgs"
+  ) {
+    splatRenderModeState.engineMode = msg.engineMode;
+  }
+  if (msg.radiativeTransfer === "optically-thin" || msg.radiativeTransfer === "beer-lambert") {
+    splatRenderModeState.radiativeTransfer = msg.radiativeTransfer;
+  }
+  document.documentElement.dataset.splatEngineMode = splatRenderModeState.engineMode;
+  document.documentElement.dataset.splatRadiativeTransfer = splatRenderModeState.radiativeTransfer;
+
+  // Strictly preserve Wave 85B invariants: never touch overlays, user settings, or active auto-orbit.
+  viewer?.setSplatRenderMode?.({ ...splatRenderModeState });
+  try {
+    window.dispatchEvent(
+      new CustomEvent("cgs:splat-render-mode-changed", { detail: { ...splatRenderModeState } }),
+    );
+  } catch {
+    // ignore CustomEvent errors in restricted contexts
+  }
+  postToParent({
+    type: "cgs:splat-render-mode-state",
+    engineMode: splatRenderModeState.engineMode,
+    radiativeTransfer: splatRenderModeState.radiativeTransfer,
+    scope: splatRenderModeState.scope,
+  });
+  return { ...splatRenderModeState };
+}
+
+window.__cgsSetSplatRenderMode = applySplatRenderMode3D;
+window.__cgsGetSplatRenderMode = () => ({ ...splatRenderModeState });
+
 function attachPartTypeControls() {
   const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
   if (!layersCard) return;
@@ -9299,6 +9341,8 @@ window.addEventListener("message", (ev) => {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
     setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:set-splat-render-mode") {
+    applySplatRenderMode3D(msg);
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:renderStudio") {

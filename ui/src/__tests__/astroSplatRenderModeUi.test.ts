@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   ASTRO_RENDER_ENGINE_MODES,
@@ -642,6 +644,38 @@ describe('Wave 94B: Astro-3DGS Render Engine Mode & Radiative Transfer selector 
       assert.match(scopeTip, /1D absorption spectroscopy/i);
 
       panel.dispose();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('wires cgs:set-splat-render-mode in portals/unified3d/index.html and syncs incoming cgs:splat-render-mode-state', () => {
+    const portalHtml = readFileSync(
+      resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html'),
+      'utf8',
+    );
+    assert.match(portalHtml, /msg\.type === "cgs:set-splat-render-mode"/);
+    assert.match(portalHtml, /function applySplatRenderMode3D\(/);
+    assert.match(portalHtml, /type: "cgs:splat-render-mode-state"/);
+
+    const env = installFakeBrowserEnv();
+    try {
+      const viewport = new Viewport3D();
+      const iframe = (viewport.el as unknown as FakeElement).querySelector('iframe')!;
+      env.dispatchWindowMessage(
+        {
+          type: 'cgs:splat-render-mode-state',
+          engineMode: 'hybrid-volume-3dgs',
+          radiativeTransfer: 'beer-lambert',
+          scope: '3d-2d-rendering-only',
+        },
+        iframe.contentWindow,
+      );
+      assert.deepEqual(viewport.getSplatRenderMode(), {
+        engineMode: 'hybrid-volume-3dgs',
+        radiativeTransfer: 'beer-lambert',
+      });
+      viewport.dispose();
     } finally {
       env.cleanup();
     }
