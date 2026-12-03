@@ -4024,6 +4024,7 @@ export class SpectraPane {
     if (this.sightlineFinderOpen) return;
     if (this.controlsOpen) this.setControlsOpen(false);
     this.sightlineFinderOpen = true;
+    void this.ensureSightlineFinderTools().catch(() => {});
     this.sightlineFinderPopover.classList.add('open');
     this.sightlineFinderPopover.setAttribute('aria-hidden', 'false');
     this.sightlineIndexEl.classList.add('active');
@@ -4368,6 +4369,8 @@ export class SpectraPane {
       return;
     }
 
+    void this.ensureCaliperExportTools().catch(() => {});
+
     const [v1, v2] = this.caliperRange;
     const vLo = Math.min(v1, v2);
     const vHi = Math.max(v1, v2);
@@ -4498,6 +4501,8 @@ export class SpectraPane {
       this.syncXcorrPopoverVisibility();
       return;
     }
+
+    void this.ensureVelocityStackRenderer().catch(() => {});
 
     const activeRefLower = pair.refLabel.toLowerCase();
     const availableSpecies = new Set(ordered.map((s) => this.getIonSpeciesKey(s).toLowerCase()));

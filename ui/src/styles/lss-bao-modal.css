@@ -1,0 +1,489 @@
+/* Wave-105D: Extracted from studio.css — lazy-loaded by LssBaoModal.ts & CamelsSuiteModal.ts */
+
+/* ============================================================================
+ * Wave 58A: Large-Scale Structure, BAO & RSD Observatory (Issue #244)
+ * ============================================================================ */
+.lss-backdrop {
+  align-items: center;
+  padding: 12px;
+}
+
+.lss-card {
+  width: min(1380px, calc(100vw - 24px));
+  height: min(860px, calc(100vh - 24px));
+  max-height: calc(100vh - 24px);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+}
+
+.modal-backdrop.open .lss-card {
+  animation: modal-glass-in 200ms var(--ease-flow) both;
+}
+
+.lss-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  min-height: 46px;
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.lss-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.lss-header-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.lss-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.lss-status {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+}
+
+.lss-header-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.lss-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.lss-ctrl-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.lss-select {
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+  font-size: 11.2px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.lss-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.lss-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-border);
+}
+
+.lss-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.lss-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.lss-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.lss-tab-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.lss-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.lss-tab-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.lss-body {
+  display: grid;
+  grid-template-columns: 266px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.lss-sidebar {
+  border-right: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+
+.lss-section-head {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.lss-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lss-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.lss-slider-head .mono {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.lss-slider-row input[type='range'] {
+  width: 100%;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.lss-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lss-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.lss-check input[type='checkbox'] {
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.lss-physics-box {
+  margin-top: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lss-physics-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.lss-physics-line {
+  font-size: 10.6px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.lss-main {
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lss-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.lss-kpi {
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lss-kpi-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lss-kpi-val {
+  font-size: 12.8px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lss-kpi-sub {
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lss-panel {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.lss-panel.active {
+  display: flex;
+}
+
+.lss-dual-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.lss-canvas-card,
+.lss-table-card {
+  border-radius: 10px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.lss-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.lss-card-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.lss-card-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.lss-canvas-wrap {
+  position: relative;
+  width: 100%;
+  height: 315px;
+}
+
+.lss-canvas-tall .lss-canvas-wrap {
+  height: 345px;
+}
+
+.lss-canvas-wrap canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.lss-table-scroll {
+  overflow-x: auto;
+}
+
+.lss-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.3px;
+}
+
+.lss-table th,
+.lss-table td {
+  padding: 6px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.lss-table th {
+  font-size: 10.4px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+}
+
+.lss-table td strong {
+  color: var(--text-primary);
+}
+
+.lss-row-highlight td {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.lss-row-click {
+  cursor: pointer;
+}
+
+.lss-row-click:hover td {
+  background: var(--bg-hover);
+}
+
+[data-theme='light'] .lss-card {
+  background: #fcfcf9;
+}
+
+[data-theme='light'] .lss-kpi,
+[data-theme='light'] .lss-canvas-card,
+[data-theme='light'] .lss-table-card,
+[data-theme='light'] .lss-physics-box,
+[data-theme='light'] .lss-select {
+  background: #ffffff;
+}
+
+[data-theme='light'] .lss-sidebar,
+[data-theme='light'] .lss-tabs,
+[data-theme='light'] .lss-card-head,
+[data-theme='light'] .lss-table th {
+  background: #f5f5f0;
+}
+
+@media (max-width: 1120px) {
+  .lss-header {
+    flex-wrap: wrap;
+  }
+  .lss-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+  .lss-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .lss-dual-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -48,6 +48,11 @@ const camelsSuiteModalCss = readFileSync(resolve(process.cwd(), 'src/styles/came
 const prospectorToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/prospector-toolkit-modal.css'), 'utf8');
 const lenstronomyToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lenstronomy-toolkit-modal.css'), 'utf8');
 const emceeDynestyToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/emcee-dynesty-toolkit-modal.css'), 'utf8');
+const spectraCaliperOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-caliper-overlay.css'), 'utf8');
+const detectabilityStripCss = readFileSync(resolve(process.cwd(), 'src/styles/detectability-strip.css'), 'utf8');
+const velocityStackXcorrCss = readFileSync(resolve(process.cwd(), 'src/styles/velocity-stack-xcorr.css'), 'utf8');
+const sightlineFinderPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/sightline-finder-popover.css'), 'utf8');
+const lssBaoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lss-bao-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -105,6 +110,11 @@ const allModalCss = [
   prospectorToolkitModalCss,
   lenstronomyToolkitModalCss,
   emceeDynestyToolkitModalCss,
+  spectraCaliperOverlayCss,
+  detectabilityStripCss,
+  velocityStackXcorrCss,
+  sightlineFinderPopoverCss,
+  lssBaoModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1286,5 +1296,47 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
       );
     }
+  });
+
+  it('keeps Wave-105D lazy component & SpectraPane sub-tool stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/LssBaoModal.ts', '../styles/lss-bao-modal.css', lssBaoModalCss, '.lss-backdrop'],
+      ['src/components/CamelsSuiteModal.ts', '../styles/lss-bao-modal.css', lssBaoModalCss, '.lss-backdrop'],
+      ['src/components/spectra/sightlineFinderTools.ts', '../../styles/sightline-finder-popover.css', sightlineFinderPopoverCss, '.sf-header'],
+      ['src/components/spectra/detectabilityRenderer.ts', '../../styles/detectability-strip.css', detectabilityStripCss, '.studio-shell .spectra-root [data-emission-sb-strip]'],
+      ['src/components/spectra/velocityStackRenderer.ts', '../../styles/velocity-stack-xcorr.css', velocityStackXcorrCss, '.spectra-xcorr-strip'],
+      ['src/components/spectra/caliperExportTools.ts', '../../styles/spectra-caliper-overlay.css', spectraCaliperOverlayCss, '.spectra-caliper-badge'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Closed sightline-finder popover guard must remain in studio.css so initial render has zero flash
+    assert.ok(
+      studioCss.includes('.sightline-finder-popover:not(.open)'),
+      'Expected .sightline-finder-popover:not(.open) closed-state guard to remain in studio.css',
+    );
   });
 });

@@ -1,3 +1,4 @@
+import '../../styles/velocity-stack-xcorr.css';
 import { selectionStore } from '../../state/selection';
 import {
   extractActiveVelocityRange,

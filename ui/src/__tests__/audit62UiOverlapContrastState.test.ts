@@ -211,7 +211,8 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
   });
 
   it('A62-08: light-theme .spectra-xcorr-status.is-aligned and .wf-scale-igm achieve >= 4.5:1 contrast', () => {
-    const xcorrMatch = studioCss.match(
+    const velocityStackXcorrCss = readUi('src/styles/velocity-stack-xcorr.css');
+    const xcorrMatch = velocityStackXcorrCss.match(
       /\[data-theme='light'\]\s+\.spectra-xcorr-status\.is-aligned\s*\{([^}]*)\}/,
     );
     assert.ok(xcorrMatch, 'Expected [data-theme="light"] .spectra-xcorr-status.is-aligned rule');
