@@ -26,6 +26,11 @@ const allModalCss = [
   exportModalCss,
   askChatDrawerCss,
   labsHubModalCss,
+  readFileSync(resolve(process.cwd(), 'src/styles/observatory-2d-inspector.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/archive-collector-modal.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/voigt-lab-modal.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/bayesian-absorber-modal.css'), 'utf8'),
+  readFileSync(resolve(process.cwd(), 'src/styles/scaling-explorer-modal.css'), 'utf8'),
   projectBundleModalCss,
   commandPaletteCss,
   perfProfilerModalCss,
@@ -315,11 +320,11 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /@media\s*\(max-height:\s*760px\)\s*\{\s*\.cgs-fits-body\s*>\s*\.obs2d-pv-panel\.visible\s*\{[^}]*height:\s*136px;[^}]*min-height:\s*112px;/,
     );
 
-    const obs2dSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/Observatory2DInspector.ts'),
+    const obs2dCss = readFileSync(
+      resolve(process.cwd(), 'src/styles/observatory-2d-inspector.css'),
       'utf8',
     );
-    const pvCanvasWrap = extractRuleBody(obs2dSrc, '.obs2d-pv-panel.visible .obs2d-pv-canvas-wrap');
+    const pvCanvasWrap = extractRuleBody(obs2dCss, '.obs2d-pv-panel.visible .obs2d-pv-canvas-wrap');
     assert.match(pvCanvasWrap, /flex:\s*1 1 auto;/);
     assert.match(pvCanvasWrap, /min-height:\s*96px;/);
   });
@@ -867,6 +872,31 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         component: 'src/components/TerminalDrawer.ts',
         stylesheet: 'terminal-drawer.css',
         markerSelector: '.terminal-drawer',
+      },
+      {
+        component: 'src/components/Observatory2DInspector.ts',
+        stylesheet: 'observatory-2d-inspector.css',
+        markerSelector: '.obs2d-drawer',
+      },
+      {
+        component: 'src/components/ArchiveCollectorModal.ts',
+        stylesheet: 'archive-collector-modal.css',
+        markerSelector: '.arch-backdrop',
+      },
+      {
+        component: 'src/components/VoigtLabModal.ts',
+        stylesheet: 'voigt-lab-modal.css',
+        markerSelector: '.vl-backdrop',
+      },
+      {
+        component: 'src/components/BayesianAbsorberModal.ts',
+        stylesheet: 'bayesian-absorber-modal.css',
+        markerSelector: '.ba-backdrop',
+      },
+      {
+        component: 'src/components/ScalingExplorerModal.ts',
+        stylesheet: 'scaling-explorer-modal.css',
+        markerSelector: '.scaling-explorer-backdrop',
       },
     ];
 
