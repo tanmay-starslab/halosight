@@ -1,0 +1,1309 @@
+// Wave 91B: WebGL2 Hardware-Accelerated Instanced Astro-3DGS Renderer
+// Scientifically exact, mass- and flux-conserving Anisotropic 3D Gaussian Splatting
+// for HaloSight.
+//
+// Pure-JS mathematical & binary streaming helpers (runnable in Node without WebGL2):
+//   - computeSplatCov3D(scale, quat)
+//   - projectSplatCov2D(cov3d, viewMatrix, focalX, focalY, options)
+//   - sortSplatsByDepth(positions, viewMatrix, options)
+//   - computeCrc32(bytes)
+//   - packCgsSplats(splats, metadata)
+//   - parseCgsSplatHeader(buffer)
+//   - decodeProgressiveSplatPrefix(buffer, fraction, options)
+//
+// Hardware-accelerated WebGL2 instanced renderer:
+//   - createAstroSplatWebGL2Renderer(gl, options)
+//   - ASTRO_SPLAT_VERTEX_SHADER / ASTRO_SPLAT_FRAGMENT_SHADER (GLSL ES 3.00)
+
+export const CGS_SPLAT_MAGIC = "CGSSPLT1";
+export const CGS_SPLAT_HEADER_BYTES = 40;
+export const CGS_SPLAT_VERSION = 1;
+export const CGS_SPLAT_RECORD_STRIDE_F32 = 64; // 16 x float32
+export const CGS_SPLAT_FLAG_IMPORTANCE_SORTED = 1 << 0;
+export const CGS_SPLAT_FLAG_OPTICALLY_THIN = 1 << 1;
+export const CGS_SPLAT_FLAG_BEER_LAMBERT = 1 << 2;
+
+export const ASTRO_SPLAT_MODE_OPTICALLY_THIN = "optically-thin";
+export const ASTRO_SPLAT_MODE_BEER_LAMBERT = "beer-lambert";
+
+const TWO_PI = 2.0 * Math.PI;
+const MIN_SCALE = 1e-8;
+const MIN_EIGENVALUE = 1e-18;
+
+// ---------------------------------------------------------------------------
+// IEEE 802.3 CRC32 (lazy-initialized 256-entry lookup table)
+// ---------------------------------------------------------------------------
+let _crc32Table = null;
+function getCrc32Table() {
+  if (_crc32Table) return _crc32Table;
+  const tbl = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    tbl[i] = c >>> 0;
+  }
+  _crc32Table = tbl;
+  return tbl;
+}
+
+/**
+ * Compute standard IEEE CRC32 checksum over a byte slice.
+ * @param {Uint8Array} bytes
+ * @returns {number} unsigned 32-bit CRC32
+ */
+export function computeCrc32(bytes) {
+  const tbl = getCrc32Table();
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = tbl[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function toUint8View(buffer) {
+  if (buffer instanceof Uint8Array) {
+    return buffer;
+  }
+  if (ArrayBuffer.isView(buffer)) {
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  }
+  if (buffer instanceof ArrayBuffer) {
+    return new Uint8Array(buffer);
+  }
+  throw new TypeError("Expected ArrayBuffer or ArrayBufferView for CGSSPLT1 buffer");
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exact 3D Anisotropic Covariance Matrix: Sigma_3D = R * S * S^T * R^T
+// ---------------------------------------------------------------------------
+
+/**
+ * Compute the exact symmetric positive-definite 3x3 covariance matrix of an
+ * anisotropic 3D Gaussian from its principal standard deviations and unit
+ * orientation quaternion.
+ *
+ * @param {ArrayLike<number>} scale [sx, sy, sz] standard deviations (clamped >= 1e-8)
+ * @param {ArrayLike<number>} [quat=[0,0,0,1]] quaternion [qx, qy, qz, qw]
+ * @returns {{
+ *   xx: number, xy: number, xz: number,
+ *   yy: number, yz: number, zz: number,
+ *   upper6: Float64Array,
+ *   matrix3x3: Float64Array,
+ *   det: number,
+ *   rotation: Float64Array,
+ * }}
+ */
+export function computeSplatCov3D(scale, quat = [0, 0, 0, 1]) {
+  const sx = Math.max(MIN_SCALE, Number(scale?.[0]) || MIN_SCALE);
+  const sy = Math.max(MIN_SCALE, Number(scale?.[1]) || MIN_SCALE);
+  const sz = Math.max(MIN_SCALE, Number(scale?.[2]) || MIN_SCALE);
+
+  let qx = Number(quat?.[0] ?? 0);
+  let qy = Number(quat?.[1] ?? 0);
+  let qz = Number(quat?.[2] ?? 0);
+  let qw = Number(quat?.[3] ?? 1);
+  const qNorm = Math.hypot(qx, qy, qz, qw);
+  if (qNorm > 1e-15 && Number.isFinite(qNorm)) {
+    qx /= qNorm;
+    qy /= qNorm;
+    qz /= qNorm;
+    qw /= qNorm;
+  } else {
+    qx = 0;
+    qy = 0;
+    qz = 0;
+    qw = 1;
+  }
+
+  // Orthonormal 3x3 rotation matrix R (row-major) from unit quaternion (qx, qy, qz, qw)
+  const xx2 = 2 * qx * qx;
+  const yy2 = 2 * qy * qy;
+  const zz2 = 2 * qz * qz;
+  const xy2 = 2 * qx * qy;
+  const xz2 = 2 * qx * qz;
+  const yz2 = 2 * qy * qz;
+  const xw2 = 2 * qx * qw;
+  const yw2 = 2 * qy * qw;
+  const zw2 = 2 * qz * qw;
+
+  const r00 = 1 - (yy2 + zz2);
+  const r01 = xy2 - zw2;
+  const r02 = xz2 + yw2;
+
+  const r10 = xy2 + zw2;
+  const r11 = 1 - (xx2 + zz2);
+  const r12 = yz2 - xw2;
+
+  const r20 = xz2 - yw2;
+  const r21 = yz2 + xw2;
+  const r22 = 1 - (xx2 + yy2);
+
+  // M = R * diag(sx, sy, sz)
+  const m00 = r00 * sx, m01 = r01 * sy, m02 = r02 * sz;
+  const m10 = r10 * sx, m11 = r11 * sy, m12 = r12 * sz;
+  const m20 = r20 * sx, m21 = r21 * sy, m22 = r22 * sz;
+
+  // Sigma = M * M^T (symmetric)
+  const xx = m00 * m00 + m01 * m01 + m02 * m02;
+  const xy = m00 * m10 + m01 * m11 + m02 * m12;
+  const xz = m00 * m20 + m01 * m21 + m02 * m22;
+  const yy = m10 * m10 + m11 * m11 + m12 * m12;
+  const yz = m10 * m20 + m11 * m21 + m12 * m22;
+  const zz = m20 * m20 + m21 * m21 + m22 * m22;
+
+  const det =
+    xx * (yy * zz - yz * yz) -
+    xy * (xy * zz - yz * xz) +
+    xz * (xy * yz - yy * xz);
+
+  return {
+    xx,
+    xy,
+    xz,
+    yy,
+    yz,
+    zz,
+    upper6: new Float64Array([xx, xy, xz, yy, yz, zz]),
+    matrix3x3: new Float64Array([
+      xx, xy, xz,
+      xy, yy, yz,
+      xz, yz, zz,
+    ]),
+    det,
+    rotation: new Float64Array([
+      r00, r01, r02,
+      r10, r11, r12,
+      r20, r21, r22,
+    ]),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Exact EWA 2D Projected Covariance, Eigenvalues, 3-Sigma Quad & Norm
+// ---------------------------------------------------------------------------
+
+function extractCov3DComponents(cov3d) {
+  if (cov3d && typeof cov3d === "object" && "xx" in cov3d) {
+    return [cov3d.xx, cov3d.xy, cov3d.xz, cov3d.yy, cov3d.yz, cov3d.zz];
+  }
+  if (cov3d && cov3d.length === 6) {
+    return [cov3d[0], cov3d[1], cov3d[2], cov3d[3], cov3d[4], cov3d[5]];
+  }
+  if (cov3d && cov3d.length === 9) {
+    return [cov3d[0], cov3d[1], cov3d[2], cov3d[4], cov3d[5], cov3d[8]];
+  }
+  throw new TypeError("cov3d must be a computeSplatCov3D result, 6-element upper-triangular array, or 9-element 3x3 array");
+}
+
+function extractViewRotation3x3(viewMatrix) {
+  if (!viewMatrix) {
+    return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  }
+  if (viewMatrix.length === 16) {
+    // Column-major 4x4 WebGL view matrix -> row-major 3x3 rotation block W
+    return [
+      viewMatrix[0], viewMatrix[4], viewMatrix[8],
+      viewMatrix[1], viewMatrix[5], viewMatrix[9],
+      viewMatrix[2], viewMatrix[6], viewMatrix[10],
+    ];
+  }
+  if (viewMatrix.length === 9) {
+    // Row-major 3x3 rotation matrix
+    return [
+      viewMatrix[0], viewMatrix[1], viewMatrix[2],
+      viewMatrix[3], viewMatrix[4], viewMatrix[5],
+      viewMatrix[6], viewMatrix[7], viewMatrix[8],
+    ];
+  }
+  throw new TypeError("viewMatrix must be a 16-element column-major 4x4 matrix or 9-element 3x3 matrix");
+}
+
+/**
+ * Project a 3D Gaussian covariance into 2D screen/image space using exact
+ * EWA (Elliptical Weighted Average) marginalization along the viewing axis.
+ *
+ * When `options.perspective` is true (or `options.meanWorld` / `options.zCam` is
+ * supplied without `perspective: false`), applies the Zwicker et al. (2001)
+ * local affine perspective Jacobian J at camera-space center (tx, ty, tz).
+ * Otherwise computes the exact orthographic line-of-sight marginal covariance
+ * scaled by (focalX, focalY), conserving integrated 2D flux identically under
+ * any orthonormal camera rotation.
+ *
+ * @param {object|ArrayLike<number>} cov3d
+ * @param {ArrayLike<number>} viewMatrix 16-element column-major 4x4 or 9-element 3x3 matrix
+ * @param {number} [focalX=1]
+ * @param {number} [focalY=1]
+ * @param {object} [options]
+ * @param {ArrayLike<number>} [options.meanWorld] optional world-space center [x,y,z] for perspective EWA
+ * @param {number} [options.zCam] optional positive camera depth for perspective EWA
+ * @param {boolean} [options.perspective] explicitly enable/disable perspective Jacobian
+ * @param {number} [options.lowPassVariance=0] optional screen-space anti-aliasing variance (px^2)
+ * @param {number} [options.sigmaRadius=3.0] bounding quad radius in standard deviations
+ */
+export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0, options = {}) {
+  const [s00, s01, s02, s11, s12, s22] = extractCov3DComponents(cov3d);
+  const [
+    w00, w01, w02,
+    w10, w11, w12,
+    w20, w21, w22,
+  ] = extractViewRotation3x3(viewMatrix);
+
+  const fx = Number.isFinite(focalX) ? focalX : 1.0;
+  const fy = Number.isFinite(focalY) ? focalY : 1.0;
+  const lowPass = Math.max(0.0, Number(options.lowPassVariance) || 0.0);
+  const sigmaRadius = Math.max(0.5, Number(options.sigmaRadius) || 3.0);
+
+  // Camera-space 3D covariance: Sigma_cam = W * Sigma_3D * W^T
+  // First compute T = W * Sigma_3D (3x3)
+  const t00 = w00 * s00 + w01 * s01 + w02 * s02;
+  const t01 = w00 * s01 + w01 * s11 + w02 * s12;
+  const t02 = w00 * s02 + w01 * s12 + w02 * s22;
+
+  const t10 = w10 * s00 + w11 * s01 + w12 * s02;
+  const t11 = w10 * s01 + w11 * s11 + w12 * s12;
+  const t12 = w10 * s02 + w11 * s12 + w12 * s22;
+
+  const t20 = w20 * s00 + w21 * s01 + w22 * s02;
+  const t21 = w20 * s01 + w21 * s11 + w22 * s12;
+  const t22 = w20 * s02 + w21 * s12 + w22 * s22;
+
+  // Symmetric entries of Sigma_cam = T * W^T
+  const c00 = t00 * w00 + t01 * w01 + t02 * w02;
+  const c01 = t00 * w10 + t01 * w11 + t02 * w12;
+  const c02 = t00 * w20 + t01 * w21 + t02 * w22;
+  const c11 = t10 * w10 + t11 * w11 + t12 * w12;
+  const c12 = t10 * w20 + t11 * w21 + t12 * w22;
+  const c22 = t20 * w20 + t21 * w21 + t22 * w22;
+
+  const usePerspective =
+    options.perspective === true ||
+    (options.perspective !== false && (options.meanWorld != null || options.zCam != null));
+
+  let cxx, cxy, cyy;
+  if (usePerspective) {
+    let tx = 0;
+    let ty = 0;
+    let tz = -1;
+    if (options.meanWorld && viewMatrix && viewMatrix.length === 16) {
+      const mx = Number(options.meanWorld[0]) || 0;
+      const my = Number(options.meanWorld[1]) || 0;
+      const mz = Number(options.meanWorld[2]) || 0;
+      tx = viewMatrix[0] * mx + viewMatrix[4] * my + viewMatrix[8] * mz + viewMatrix[12];
+      ty = viewMatrix[1] * mx + viewMatrix[5] * my + viewMatrix[9] * mz + viewMatrix[13];
+      tz = viewMatrix[2] * mx + viewMatrix[6] * my + viewMatrix[10] * mz + viewMatrix[14];
+    } else if (options.zCam != null) {
+      tz = -Math.abs(Number(options.zCam) || 1.0);
+    }
+    const z = Math.max(1e-6, Math.abs(tz));
+    const invZ = 1.0 / z;
+    const invZ2 = invZ * invZ;
+    // OpenGL camera looks down -Z: x_screen = fx * tx / (-tz), y_screen = fy * ty / (-tz)
+    // d(x_screen)/d(tx, ty, tz) = (fx/z, 0, fx*tx/z^2) when tz < 0
+    const sgn = tz <= 0 ? 1.0 : -1.0;
+    const j00 = fx * invZ;
+    const j02 = sgn * fx * tx * invZ2;
+    const j11 = fy * invZ;
+    const j12 = sgn * fy * ty * invZ2;
+
+    // 2x3 Jacobian J applied to Sigma_cam: Sigma_2D = J * Sigma_cam * J^T
+    const jc00 = j00 * c00 + j02 * c02;
+    const jc01 = j00 * c01 + j02 * c12;
+    const jc02 = j00 * c02 + j02 * c22;
+
+    const jc10 = j11 * c01 + j12 * c02;
+    const jc11 = j11 * c11 + j12 * c12;
+    const jc12 = j11 * c12 + j12 * c22;
+
+    cxx = jc00 * j00 + jc02 * j02 + lowPass;
+    cxy = jc01 * j11 + jc02 * j12;
+    cyy = jc11 * j11 + jc12 * j12 + lowPass;
+    void jc10;
+  } else {
+    // Exact orthographic line-of-sight marginalization scaled by (focalX, focalY)
+    cxx = fx * fx * c00 + lowPass;
+    cxy = fx * fy * c01;
+    cyy = fy * fy * c11 + lowPass;
+  }
+
+  // Numerically stable symmetric 2x2 eigen-decomposition
+  // Avoids catastrophic cancellation for extreme aspect ratios (e.g. 10:1:1 filaments)
+  const mid = 0.5 * (cxx + cyy);
+  const halfDiff = 0.5 * (cxx - cyy);
+  const disc = Math.hypot(halfDiff, cxy);
+
+  const lambda1 = Math.max(MIN_EIGENVALUE, mid + disc);
+  const lambda2 = Math.max(MIN_EIGENVALUE, mid - disc);
+  const det = Math.max(MIN_EIGENVALUE * MIN_EIGENVALUE, cxx * cyy - cxy * cxy);
+
+  // Unit major eigenvector e1 corresponding to lambda1
+  let e1x, e1y;
+  if (Math.abs(cxy) <= 1e-15 * lambda1) {
+    if (cxx >= cyy) {
+      e1x = 1.0;
+      e1y = 0.0;
+    } else {
+      e1x = 0.0;
+      e1y = 1.0;
+    }
+  } else if (cxx >= cyy) {
+    const vx = lambda1 - cyy;
+    const vy = cxy;
+    const invLen = 1.0 / Math.hypot(vx, vy);
+    e1x = vx * invLen;
+    e1y = vy * invLen;
+  } else {
+    const vx = cxy;
+    const vy = lambda1 - cxx;
+    const invLen = 1.0 / Math.hypot(vx, vy);
+    e1x = vx * invLen;
+    e1y = vy * invLen;
+  }
+  const e2x = -e1y;
+  const e2y = e1x;
+
+  // 3-sigma (or sigmaRadius) bounding quad half-axes
+  const r1 = sigmaRadius * Math.sqrt(lambda1);
+  const r2 = sigmaRadius * Math.sqrt(lambda2);
+  const majorAxis = [e1x * r1, e1y * r1];
+  const minorAxis = [e2x * r2, e2y * r2];
+
+  // Inverse 2x2 covariance (conic) and exact 2D Gaussian normalization 1 / (2*pi*sqrt(det))
+  const invDet = 1.0 / det;
+  const conic = [cyy * invDet, -cxy * invDet, cxx * invDet];
+  const norm2D = 1.0 / (TWO_PI * Math.sqrt(det));
+
+  return {
+    cxx,
+    cxy,
+    cyy,
+    det,
+    conic,
+    lambda1,
+    lambda2,
+    eigenvector1: [e1x, e1y],
+    eigenvector2: [e2x, e2y],
+    majorAxis,
+    minorAxis,
+    radiusPx: r1,
+    norm2D,
+    sigmaRadius,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fast Typed-Array Depth Sort (Radix Sort for Beer-Lambert; Bypassed for Thin)
+// ---------------------------------------------------------------------------
+
+const _f32Scratch = new Float32Array(1);
+const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+
+/**
+ * Convert an IEEE-754 float32 into an order-preserving unsigned 32-bit integer key.
+ * Ascending uint32 order corresponds identically to ascending float32 order.
+ */
+function floatToSortableUint32(val) {
+  _f32Scratch[0] = val;
+  const bits = _u32Scratch[0];
+  return (bits & 0x80000000) ? (~bits >>> 0) : ((bits ^ 0x80000000) >>> 0);
+}
+
+/**
+ * Sort splats by camera-space depth for Beer-Lambert dust/star radiative transfer.
+ * Completely bypassed (O(1) no-sort) in optically-thin additive mode.
+ *
+ * In OpenGL right-handed camera coordinates (camera looking along -Z):
+ *   z_cam = V[2]*x + V[6]*y + V[10]*z + V[14]
+ *   - 'back-to-front' (default, for ONE / ONE_MINUS_SRC_ALPHA): farthest first
+ *     (smallest z_cam -> largest z_cam).
+ *   - 'front-to-back': closest first (largest z_cam -> smallest z_cam).
+ *
+ * @param {Float32Array|ArrayLike<number>} positions flat [x0,y0,z0, ...]
+ * @param {ArrayLike<number>} viewMatrix 16-element column-major 4x4 view matrix
+ * @param {object} [options]
+ * @param {'optically-thin'|'beer-lambert'} [options.mode='beer-lambert']
+ * @param {'back-to-front'|'front-to-back'} [options.order='back-to-front']
+ * @param {number} [options.count] optional splat count override
+ * @returns {{
+ *   indices: Uint32Array,
+ *   depths: Float32Array|null,
+ *   bypassed: boolean,
+ *   order: string,
+ *   count: number,
+ * }}
+ */
+export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
+  const count = options.count != null
+    ? Math.max(0, Math.min(Math.floor(positions.length / 3), Math.floor(options.count)))
+    : Math.floor(positions.length / 3);
+  const mode = options.mode || ASTRO_SPLAT_MODE_BEER_LAMBERT;
+  const order = options.order || "back-to-front";
+
+  // Optically-thin additive projection is strictly order-independent: bypass sort!
+  if (mode === ASTRO_SPLAT_MODE_OPTICALLY_THIN) {
+    const indices = new Uint32Array(count);
+    for (let i = 0; i < count; i++) indices[i] = i;
+    return { indices, depths: null, bypassed: true, order: "none", count };
+  }
+
+  const indices = new Uint32Array(count);
+  const depths = new Float32Array(count);
+  if (count === 0) {
+    return { indices, depths, bypassed: false, order, count: 0 };
+  }
+
+  const m2 = viewMatrix ? viewMatrix[2] : 0;
+  const m6 = viewMatrix ? viewMatrix[6] : 0;
+  const m10 = viewMatrix ? viewMatrix[10] : 1;
+  const m14 = viewMatrix ? viewMatrix[14] : 0;
+
+  const frontToBack = order === "front-to-back";
+  const keys = new Uint32Array(count);
+
+  for (let i = 0; i < count; i++) {
+    const off = i * 3;
+    const zCam = m2 * positions[off] + m6 * positions[off + 1] + m10 * positions[off + 2] + m14;
+    depths[i] = zCam;
+    indices[i] = i;
+    // back-to-front => ascending zCam; front-to-back => descending zCam (invert bits)
+    const k = floatToSortableUint32(zCam);
+    keys[i] = frontToBack ? (~k >>> 0) : k;
+  }
+
+  if (count <= 1) {
+    return { indices, depths, bypassed: false, order, count };
+  }
+
+  // 2-pass 16-bit LSD radix sort (O(N), zero heap object churn)
+  const RADIX = 65536;
+  const counts = new Uint32Array(RADIX);
+  const tmpIndices = new Uint32Array(count);
+  const tmpKeys = new Uint32Array(count);
+
+  // Pass 0: lower 16 bits
+  for (let i = 0; i < count; i++) {
+    counts[keys[i] & 0xffff]++;
+  }
+  let sum = 0;
+  for (let b = 0; b < RADIX; b++) {
+    const c = counts[b];
+    counts[b] = sum;
+    sum += c;
+  }
+  for (let i = 0; i < count; i++) {
+    const k = keys[i];
+    const dst = counts[k & 0xffff]++;
+    tmpIndices[dst] = indices[i];
+    tmpKeys[dst] = k;
+  }
+
+  // Pass 1: upper 16 bits
+  counts.fill(0);
+  for (let i = 0; i < count; i++) {
+    counts[(tmpKeys[i] >>> 16) & 0xffff]++;
+  }
+  sum = 0;
+  for (let b = 0; b < RADIX; b++) {
+    const c = counts[b];
+    counts[b] = sum;
+    sum += c;
+  }
+  for (let i = 0; i < count; i++) {
+    const k = tmpKeys[i];
+    const dst = counts[(k >>> 16) & 0xffff]++;
+    indices[dst] = tmpIndices[i];
+  }
+
+  return { indices, depths, bypassed: false, order, count };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Progressive Importance-Sorted CGSSPLT1 Binary Format Parser & Packer
+// ---------------------------------------------------------------------------
+
+/**
+ * Pack an array of splat objects into a `CGSSPLT1` binary buffer with a 40-byte
+ * header, IEEE CRC32 checksums, and descending importance ordering for
+ * Google-Earth progressive prefix streaming.
+ *
+ * @param {Array<{
+ *   position: ArrayLike<number>,
+ *   scale: ArrayLike<number>,
+ *   quaternion?: ArrayLike<number>,
+ *   color?: ArrayLike<number>,
+ *   weight?: number,
+ *   importance?: number,
+ * }>} splats
+ * @param {object} [metadata]
+ * @returns {Uint8Array}
+ */
+export function packCgsSplats(splats, metadata = {}) {
+  const list = Array.isArray(splats) ? splats.slice() : [];
+  const sortByImportance = metadata.sortByImportance !== false;
+
+  const normalized = list.map((s) => {
+    const pos = s.position || [0, 0, 0];
+    const sc = s.scale || [1, 1, 1];
+    const q = s.quaternion || [0, 0, 0, 1];
+    const col = s.color || [1, 1, 1, 1];
+    const weight = Number.isFinite(s.weight) ? s.weight : 1.0;
+    const defaultImp = Math.abs(weight) * Math.cbrt(
+      Math.max(MIN_SCALE, sc[0]) * Math.max(MIN_SCALE, sc[1]) * Math.max(MIN_SCALE, sc[2]),
+    );
+    const importance = Number.isFinite(s.importance) ? s.importance : defaultImp;
+    return { pos, sc, q, col, weight, importance };
+  });
+
+  if (sortByImportance) {
+    normalized.sort((a, b) => b.importance - a.importance);
+  }
+
+  const count = normalized.length;
+  const stride = CGS_SPLAT_RECORD_STRIDE_F32;
+  const totalBytes = CGS_SPLAT_HEADER_BYTES + count * stride;
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+  let totalWeight = 0;
+  for (let i = 0; i < count; i++) {
+    const s = normalized[i];
+    totalWeight += s.weight;
+    const off = CGS_SPLAT_HEADER_BYTES + i * stride;
+    view.setFloat32(off + 0, s.pos[0], true);
+    view.setFloat32(off + 4, s.pos[1], true);
+    view.setFloat32(off + 8, s.pos[2], true);
+
+    view.setFloat32(off + 12, s.sc[0], true);
+    view.setFloat32(off + 16, s.sc[1], true);
+    view.setFloat32(off + 20, s.sc[2], true);
+
+    view.setFloat32(off + 24, s.q[0], true);
+    view.setFloat32(off + 28, s.q[1], true);
+    view.setFloat32(off + 32, s.q[2], true);
+    view.setFloat32(off + 36, s.q[3], true);
+
+    view.setFloat32(off + 40, s.col[0], true);
+    view.setFloat32(off + 44, s.col[1], true);
+    view.setFloat32(off + 48, s.col[2], true);
+    view.setFloat32(off + 52, s.col[3], true);
+
+    view.setFloat32(off + 56, s.weight, true);
+    view.setFloat32(off + 60, s.importance, true);
+  }
+
+  // Write 40-byte CGSSPLT1 header
+  for (let i = 0; i < 8; i++) {
+    out[i] = CGS_SPLAT_MAGIC.charCodeAt(i);
+  }
+  const flags =
+    (sortByImportance ? CGS_SPLAT_FLAG_IMPORTANCE_SORTED : 0) |
+    (metadata.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
+      ? CGS_SPLAT_FLAG_BEER_LAMBERT
+      : CGS_SPLAT_FLAG_OPTICALLY_THIN);
+
+  view.setUint16(8, CGS_SPLAT_VERSION, true);
+  view.setUint16(10, flags, true);
+  view.setUint32(12, count, true);
+  view.setUint32(16, stride, true);
+  view.setFloat32(20, Number(metadata.boxHalfKpc) || 200.0, true);
+  view.setFloat32(24, Number(metadata.redshift) || 0.0, true);
+  view.setFloat32(28, Number.isFinite(metadata.totalWeight) ? metadata.totalWeight : totalWeight, true);
+
+  const payloadCrc32 = computeCrc32(out.subarray(CGS_SPLAT_HEADER_BYTES));
+  view.setUint32(32, payloadCrc32, true);
+
+  const headerCrc32 = computeCrc32(out.subarray(0, 36));
+  view.setUint32(36, headerCrc32, true);
+
+  return out;
+}
+
+/**
+ * Parse and validate the 40-byte `CGSSPLT1` binary header.
+ * Throws a descriptive Error on truncated input, invalid magic, unsupported
+ * version/stride, or CRC32 header corruption.
+ *
+ * @param {ArrayBuffer|ArrayBufferView} buffer
+ */
+export function parseCgsSplatHeader(buffer) {
+  const bytes = toUint8View(buffer);
+  if (bytes.byteLength < CGS_SPLAT_HEADER_BYTES) {
+    throw new Error(
+      `Invalid CGSSPLT1 header: buffer too short (${bytes.byteLength} < ${CGS_SPLAT_HEADER_BYTES} bytes)`,
+    );
+  }
+
+  let magic = "";
+  for (let i = 0; i < 8; i++) {
+    magic += String.fromCharCode(bytes[i]);
+  }
+  if (magic !== CGS_SPLAT_MAGIC) {
+    throw new Error(`Invalid CGSSPLT1 magic: expected "${CGS_SPLAT_MAGIC}", got "${magic}"`);
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = view.getUint16(8, true);
+  if (version !== CGS_SPLAT_VERSION) {
+    throw new Error(`Unsupported CGSSPLT1 version: ${version} (expected ${CGS_SPLAT_VERSION})`);
+  }
+
+  const flags = view.getUint16(10, true);
+  const splatCount = view.getUint32(12, true);
+  const recordStride = view.getUint32(16, true);
+  if (recordStride !== CGS_SPLAT_RECORD_STRIDE_F32) {
+    throw new Error(
+      `Unsupported CGSSPLT1 record stride: ${recordStride} bytes (expected ${CGS_SPLAT_RECORD_STRIDE_F32})`,
+    );
+  }
+
+  const boxHalfKpc = view.getFloat32(20, true);
+  const redshift = view.getFloat32(24, true);
+  const totalWeight = view.getFloat32(28, true);
+  const payloadCrc32 = view.getUint32(32, true);
+  const headerCrc32 = view.getUint32(36, true);
+
+  const computedHeaderCrc = computeCrc32(bytes.subarray(0, 36));
+  if (computedHeaderCrc !== headerCrc32) {
+    throw new Error(
+      `CGSSPLT1 header CRC32 mismatch: expected 0x${headerCrc32.toString(16)}, computed 0x${computedHeaderCrc.toString(16)}`,
+    );
+  }
+
+  return {
+    magic,
+    version,
+    flags,
+    splatCount,
+    recordStride,
+    boxHalfKpc,
+    redshift,
+    totalWeight,
+    payloadCrc32,
+    headerCrc32,
+    headerBytes: CGS_SPLAT_HEADER_BYTES,
+    expectedByteLength: CGS_SPLAT_HEADER_BYTES + splatCount * recordStride,
+    importanceSorted: Boolean(flags & CGS_SPLAT_FLAG_IMPORTANCE_SORTED),
+    defaultMode: (flags & CGS_SPLAT_FLAG_BEER_LAMBERT)
+      ? ASTRO_SPLAT_MODE_BEER_LAMBERT
+      : ASTRO_SPLAT_MODE_OPTICALLY_THIN,
+  };
+}
+
+/**
+ * Decode a progressive prefix (`0.1 -> 0.4 -> 1.0`) of an importance-sorted
+ * `CGSSPLT1` pack into tightly-packed SoA Float32Arrays for zero-jank GPU
+ * hot-swap without resetting camera, orbit, or user overlays.
+ *
+ * Works seamlessly on both complete buffers (e.g., slicing `fraction = 0.1`
+ * for fast LOD warm-up) and streaming HTTP partial buffers.
+ *
+ * @param {ArrayBuffer|ArrayBufferView} buffer
+ * @param {number} [fraction=1.0] fraction in [0, 1] of splats to decode
+ * @param {object} [options]
+ * @param {boolean} [options.verifyPayloadCrc=true] validate payload CRC32 when full pack is decoded
+ */
+export function decodeProgressiveSplatPrefix(buffer, fraction = 1.0, options = {}) {
+  const header = parseCgsSplatHeader(buffer);
+  const fracNum = Number(fraction);
+  if (!Number.isFinite(fracNum) || fracNum < 0) {
+    throw new RangeError(`Invalid progressive decode fraction: ${fraction}`);
+  }
+  const clampedFrac = Math.min(1.0, fracNum);
+
+  const bytes = toUint8View(buffer);
+  const availableBytes = Math.max(0, bytes.byteLength - CGS_SPLAT_HEADER_BYTES);
+  const availableCount = Math.min(
+    header.splatCount,
+    Math.floor(availableBytes / header.recordStride),
+  );
+
+  let requestedCount = 0;
+  if (clampedFrac >= 1.0) {
+    requestedCount = header.splatCount;
+  } else if (clampedFrac > 0 && header.splatCount > 0) {
+    requestedCount = Math.min(
+      header.splatCount,
+      Math.max(1, Math.round(header.splatCount * clampedFrac)),
+    );
+  }
+
+  const count = Math.min(requestedCount, availableCount);
+  const isComplete = count === header.splatCount && bytes.byteLength >= header.expectedByteLength;
+
+  if (isComplete && options.verifyPayloadCrc !== false) {
+    const computedPayloadCrc = computeCrc32(
+      bytes.subarray(CGS_SPLAT_HEADER_BYTES, header.expectedByteLength),
+    );
+    if (computedPayloadCrc !== header.payloadCrc32) {
+      throw new Error(
+        `CGSSPLT1 payload CRC32 mismatch: expected 0x${header.payloadCrc32.toString(16)}, computed 0x${computedPayloadCrc.toString(16)}`,
+      );
+    }
+  }
+
+  const positions = new Float32Array(count * 3);
+  const scales = new Float32Array(count * 3);
+  const quaternions = new Float32Array(count * 4);
+  const colors = new Float32Array(count * 4);
+  const weights = new Float32Array(count);
+  const importances = new Float32Array(count);
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < count; i++) {
+    const off = CGS_SPLAT_HEADER_BYTES + i * header.recordStride;
+    const p3 = i * 3;
+    const p4 = i * 4;
+
+    positions[p3 + 0] = view.getFloat32(off + 0, true);
+    positions[p3 + 1] = view.getFloat32(off + 4, true);
+    positions[p3 + 2] = view.getFloat32(off + 8, true);
+
+    scales[p3 + 0] = view.getFloat32(off + 12, true);
+    scales[p3 + 1] = view.getFloat32(off + 16, true);
+    scales[p3 + 2] = view.getFloat32(off + 20, true);
+
+    quaternions[p4 + 0] = view.getFloat32(off + 24, true);
+    quaternions[p4 + 1] = view.getFloat32(off + 28, true);
+    quaternions[p4 + 2] = view.getFloat32(off + 32, true);
+    quaternions[p4 + 3] = view.getFloat32(off + 36, true);
+
+    colors[p4 + 0] = view.getFloat32(off + 40, true);
+    colors[p4 + 1] = view.getFloat32(off + 44, true);
+    colors[p4 + 2] = view.getFloat32(off + 48, true);
+    colors[p4 + 3] = view.getFloat32(off + 52, true);
+
+    weights[i] = view.getFloat32(off + 56, true);
+    importances[i] = view.getFloat32(off + 60, true);
+  }
+
+  return {
+    header,
+    count,
+    totalCount: header.splatCount,
+    fraction: header.splatCount > 0 ? count / header.splatCount : 1.0,
+    isComplete,
+    preserveViewState: true,
+    positions,
+    scales,
+    quaternions,
+    colors,
+    weights,
+    importances,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. GLSL ES 3.00 Instanced Astro-3DGS Shaders
+// ---------------------------------------------------------------------------
+
+export const ASTRO_SPLAT_VERTEX_SHADER = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aQuadCorner;
+layout(location = 1) in vec3 aSplatPos;
+layout(location = 2) in vec3 aSplatScale;
+layout(location = 3) in vec4 aSplatQuat;
+layout(location = 4) in vec4 aSplatColor;
+layout(location = 5) in float aSplatWeight;
+
+uniform mat4 uViewMatrix;
+uniform mat4 uProjMatrix;
+uniform vec2 uViewport;
+uniform vec2 uFocal;
+uniform float uSigmaRadius;
+uniform float uLowPassVar;
+
+out vec2 vDeltaPx;
+out vec3 vConic;
+out float vNorm;
+out vec4 vColor;
+out float vWeight;
+
+const float TWO_PI = 6.283185307179586;
+
+mat3 quatToMat3(vec4 q) {
+  float len = length(q);
+  vec4 nq = (len > 1e-8) ? (q / len) : vec4(0.0, 0.0, 0.0, 1.0);
+  float x = nq.x;
+  float y = nq.y;
+  float z = nq.z;
+  float w = nq.w;
+  float xx = 2.0 * x * x;
+  float yy = 2.0 * y * y;
+  float zz = 2.0 * z * z;
+  float xy = 2.0 * x * y;
+  float xz = 2.0 * x * z;
+  float yz = 2.0 * y * z;
+  float xw = 2.0 * x * w;
+  float yw = 2.0 * y * w;
+  float zw = 2.0 * z * w;
+  // GLSL mat3 is column-major: mat3(col0, col1, col2)
+  return mat3(
+    vec3(1.0 - (yy + zz), xy + zw, xz - yw),
+    vec3(xy - zw, 1.0 - (xx + zz), yz + xw),
+    vec3(xz + yw, yz - xw, 1.0 - (xx + yy))
+  );
+}
+
+void main() {
+  vec4 camPos = uViewMatrix * vec4(aSplatPos, 1.0);
+  if (camPos.z >= -1e-4) {
+    gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+    vDeltaPx = vec2(0.0);
+    vConic = vec3(1.0, 0.0, 1.0);
+    vNorm = 0.0;
+    vColor = vec4(0.0);
+    vWeight = 0.0;
+    return;
+  }
+
+  vec4 clipCenter = uProjMatrix * camPos;
+  vec3 ndcCenter = clipCenter.xyz / max(abs(clipCenter.w), 1e-6);
+
+  mat3 rot = quatToMat3(aSplatQuat);
+  vec3 safeScale = max(aSplatScale, vec3(1e-6));
+  mat3 M = mat3(rot[0] * safeScale.x, rot[1] * safeScale.y, rot[2] * safeScale.z);
+  mat3 cov3d = M * transpose(M);
+
+  mat3 W = mat3(uViewMatrix);
+  mat3 covCam = W * cov3d * transpose(W);
+
+  float z = max(1e-4, -camPos.z);
+  float invZ = 1.0 / z;
+  float invZ2 = invZ * invZ;
+  float j00 = uFocal.x * invZ;
+  float j02 = uFocal.x * camPos.x * invZ2;
+  float j11 = uFocal.y * invZ;
+  float j12 = uFocal.y * camPos.y * invZ2;
+
+  float c00 = covCam[0][0];
+  float c01 = covCam[1][0];
+  float c02 = covCam[2][0];
+  float c11 = covCam[1][1];
+  float c12 = covCam[2][1];
+  float c22 = covCam[2][2];
+
+  float jc00 = j00 * c00 + j02 * c02;
+  float jc01 = j00 * c01 + j02 * c12;
+  float jc02 = j00 * c02 + j02 * c22;
+  float jc11 = j11 * c11 + j12 * c12;
+  float jc12 = j11 * c12 + j12 * c22;
+
+  float cxx = jc00 * j00 + jc02 * j02 + uLowPassVar;
+  float cxy = jc01 * j11 + jc02 * j12;
+  float cyy = jc11 * j11 + jc12 * j12 + uLowPassVar;
+
+  float det = max(1e-12, cxx * cyy - cxy * cxy);
+  float invDet = 1.0 / det;
+  vConic = vec3(cyy * invDet, -cxy * invDet, cxx * invDet);
+  vNorm = 1.0 / (TWO_PI * sqrt(det));
+
+  float mid = 0.5 * (cxx + cyy);
+  float halfDiff = 0.5 * (cxx - cyy);
+  float disc = length(vec2(halfDiff, cxy));
+  float lambda1 = max(1e-8, mid + disc);
+  float lambda2 = max(1e-8, mid - disc);
+
+  vec2 e1;
+  if (abs(cxy) <= 1e-12 * lambda1) {
+    e1 = (cxx >= cyy) ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+  } else if (cxx >= cyy) {
+    e1 = normalize(vec2(lambda1 - cyy, cxy));
+  } else {
+    e1 = normalize(vec2(cxy, lambda1 - cxx));
+  }
+  vec2 e2 = vec2(-e1.y, e1.x);
+
+  vec2 majorAxis = e1 * (uSigmaRadius * sqrt(lambda1));
+  vec2 minorAxis = e2 * (uSigmaRadius * sqrt(lambda2));
+  vec2 offsetPx = aQuadCorner.x * majorAxis + aQuadCorner.y * minorAxis;
+
+  vec2 safeViewport = max(uViewport, vec2(1.0));
+  vec2 offsetNdc = (2.0 * offsetPx) / safeViewport;
+
+  gl_Position = vec4(ndcCenter.xy + offsetNdc, ndcCenter.z, 1.0);
+  vDeltaPx = offsetPx;
+  vColor = aSplatColor;
+  vWeight = aSplatWeight;
+}
+`;
+
+export const ASTRO_SPLAT_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+
+in vec2 vDeltaPx;
+in vec3 vConic;
+in float vNorm;
+in vec4 vColor;
+in float vWeight;
+
+uniform int uMode;
+uniform float uSigmaRadius;
+uniform float uDimmingFactor;
+
+out vec4 fragColor;
+
+void main() {
+  vec2 covInvDelta = vec2(
+    vConic.x * vDeltaPx.x + vConic.y * vDeltaPx.y,
+    vConic.y * vDeltaPx.x + vConic.z * vDeltaPx.y
+  );
+  float quad = dot(vDeltaPx, covInvDelta);
+  if (quad > uSigmaRadius * uSigmaRadius) {
+    discard;
+  }
+
+  float g = exp(-0.5 * quad);
+  if (uMode == 0) {
+    // Optically thin additive mode: exact flux-conserving column density / SB
+    float intensity = max(0.0, vWeight) * vNorm * g * uDimmingFactor;
+    fragColor = vec4(vColor.rgb * intensity, intensity);
+  } else {
+    // Beer-Lambert dust/star radiative transfer: alpha = 1 - exp(-tau)
+    float tau = max(0.0, vWeight) * vNorm * g;
+    float alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999) * clamp(vColor.a, 0.0, 1.0);
+    if (alpha <= 1e-5) {
+      discard;
+    }
+    fragColor = vec4(vColor.rgb * alpha * uDimmingFactor, alpha);
+  }
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 6. Hardware-Accelerated WebGL2 Instanced Astro-3DGS Renderer
+// ---------------------------------------------------------------------------
+
+function compileShader(gl, type, source) {
+  const shader = gl.createShader(type);
+  if (!shader) {
+    throw new Error("Failed to allocate WebGL2 shader object");
+  }
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader) || "Unknown shader compilation error";
+    gl.deleteShader(shader);
+    throw new Error(`Astro-3DGS shader compile error: ${log}`);
+  }
+  return shader;
+}
+
+/**
+ * Create a hardware-accelerated WebGL2 instanced Astro-3DGS renderer.
+ * Supports `optically-thin` (additive ONE, ONE, zero sort overhead) and
+ * `beer-lambert` (depth-sorted ONE, ONE_MINUS_SRC_ALPHA) radiative transfer
+ * modes, progressive prefix hot-swaps without resetting camera/orbit state,
+ * and deterministic `dispose()` releasing all GPU VAOs/VBOs/shaders/programs.
+ *
+ * @param {WebGL2RenderingContext} gl
+ * @param {object} [options]
+ * @param {'optically-thin'|'beer-lambert'} [options.mode='optically-thin']
+ * @param {number} [options.sigmaRadius=3.0]
+ * @param {number} [options.lowPassVar=0.3]
+ */
+export function createAstroSplatWebGL2Renderer(gl, options = {}) {
+  if (!gl) {
+    throw new Error("createAstroSplatWebGL2Renderer requires a valid WebGL2RenderingContext");
+  }
+
+  let mode = options.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
+    ? ASTRO_SPLAT_MODE_BEER_LAMBERT
+    : ASTRO_SPLAT_MODE_OPTICALLY_THIN;
+  let sigmaRadius = Number.isFinite(options.sigmaRadius) ? options.sigmaRadius : 3.0;
+  let lowPassVar = Number.isFinite(options.lowPassVar) ? options.lowPassVar : 0.3;
+  let disposed = false;
+
+  const vertShader = compileShader(gl, gl.VERTEX_SHADER, ASTRO_SPLAT_VERTEX_SHADER);
+  let fragShader = null;
+  let program = null;
+  try {
+    fragShader = compileShader(gl, gl.FRAGMENT_SHADER, ASTRO_SPLAT_FRAGMENT_SHADER);
+    program = gl.createProgram();
+    if (!program) {
+      throw new Error("Failed to allocate WebGL2 program object");
+    }
+    gl.attachShader(program, vertShader);
+    gl.attachShader(program, fragShader);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(program) || "Unknown program link error";
+      throw new Error(`Astro-3DGS program link error: ${log}`);
+    }
+  } catch (err) {
+    if (program) gl.deleteProgram(program);
+    if (fragShader) gl.deleteShader(fragShader);
+    gl.deleteShader(vertShader);
+    throw err;
+  }
+
+  const uniforms = {
+    uViewMatrix: gl.getUniformLocation(program, "uViewMatrix"),
+    uProjMatrix: gl.getUniformLocation(program, "uProjMatrix"),
+    uViewport: gl.getUniformLocation(program, "uViewport"),
+    uFocal: gl.getUniformLocation(program, "uFocal"),
+    uSigmaRadius: gl.getUniformLocation(program, "uSigmaRadius"),
+    uLowPassVar: gl.getUniformLocation(program, "uLowPassVar"),
+    uMode: gl.getUniformLocation(program, "uMode"),
+    uDimmingFactor: gl.getUniformLocation(program, "uDimmingFactor"),
+  };
+
+  // Allocate VAO + per-vertex quad VBO + per-instance attribute VBOs
+  const vao = gl.createVertexArray();
+  const quadVbo = gl.createBuffer();
+  const posVbo = gl.createBuffer();
+  const scaleVbo = gl.createBuffer();
+  const quatVbo = gl.createBuffer();
+  const colorVbo = gl.createBuffer();
+  const weightVbo = gl.createBuffer();
+
+  const allVbos = [quadVbo, posVbo, scaleVbo, quatVbo, colorVbo, weightVbo];
+
+  gl.bindVertexArray(vao);
+
+  // Location 0: Unit quad corners (TRIANGLE_STRIP, divisor 0)
+  const quadVerts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(0, 0);
+
+  const bindInstancedAttrib = (vbo, loc, size) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribDivisor(loc, 1);
+  };
+
+  bindInstancedAttrib(posVbo, 1, 3);
+  bindInstancedAttrib(scaleVbo, 2, 3);
+  bindInstancedAttrib(quatVbo, 3, 4);
+  bindInstancedAttrib(colorVbo, 4, 4);
+  bindInstancedAttrib(weightVbo, 5, 1);
+
+  gl.bindVertexArray(null);
+  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+
+  // Host-side mirrors for Beer-Lambert depth re-ordering
+  let splatCount = 0;
+  let hostData = null;
+  let sortedScratch = null;
+
+  function ensureNotDisposed() {
+    if (disposed) {
+      throw new Error("Astro-3DGS WebGL2 renderer has been disposed");
+    }
+  }
+
+  function uploadBuffersToGpu(positions, scales, quaternions, colors, weights) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, posVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, scaleVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, scales, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, quatVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, quaternions, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, colorVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, colors, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, weightVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, weights, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  }
+
+  /**
+   * Upload SoA splat buffers in place without touching camera, orbit, or overlays.
+   */
+  function uploadSplats(splatData) {
+    ensureNotDisposed();
+    const count = splatData?.count ?? Math.floor((splatData?.positions?.length || 0) / 3);
+    splatCount = Math.max(0, count);
+    if (splatCount === 0) {
+      hostData = null;
+      return { count: 0, preserveViewState: true };
+    }
+    const positions = splatData.positions instanceof Float32Array
+      ? splatData.positions
+      : new Float32Array(splatData.positions);
+    const scales = splatData.scales instanceof Float32Array
+      ? splatData.scales
+      : new Float32Array(splatData.scales);
+    const quaternions = splatData.quaternions instanceof Float32Array
+      ? splatData.quaternions
+      : new Float32Array(splatData.quaternions);
+    const colors = splatData.colors instanceof Float32Array
+      ? splatData.colors
+      : new Float32Array(splatData.colors);
+    const weights = splatData.weights instanceof Float32Array
+      ? splatData.weights
+      : new Float32Array(splatData.weights);
+
+    hostData = { positions, scales, quaternions, colors, weights };
+    sortedScratch = null;
+    uploadBuffersToGpu(positions, scales, quaternions, colors, weights);
+    return { count: splatCount, preserveViewState: true };
+  }
+
+  /**
+   * Decode a progressive prefix of a `CGSSPLT1` buffer and hot-swap GPU buffers
+   * in place without resetting camera, orbit, or user overlays.
+   */
+  function uploadProgressivePrefix(buffer, fraction = 1.0, decodeOpts = {}) {
+    ensureNotDisposed();
+    const decoded = decodeProgressiveSplatPrefix(buffer, fraction, decodeOpts);
+    uploadSplats(decoded);
+    return decoded;
+  }
+
+  function reorderForBeerLambert(viewMatrix) {
+    if (!hostData || splatCount <= 1) return false;
+    const { indices } = sortSplatsByDepth(hostData.positions, viewMatrix, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+      order: "back-to-front",
+      count: splatCount,
+    });
+    if (!sortedScratch || sortedScratch.count !== splatCount) {
+      sortedScratch = {
+        count: splatCount,
+        positions: new Float32Array(splatCount * 3),
+        scales: new Float32Array(splatCount * 3),
+        quaternions: new Float32Array(splatCount * 4),
+        colors: new Float32Array(splatCount * 4),
+        weights: new Float32Array(splatCount),
+      };
+    }
+    const dst = sortedScratch;
+    const src = hostData;
+    for (let i = 0; i < splatCount; i++) {
+      const s = indices[i];
+      const d3 = i * 3, s3 = s * 3;
+      const d4 = i * 4, s4 = s * 4;
+      dst.positions[d3] = src.positions[s3];
+      dst.positions[d3 + 1] = src.positions[s3 + 1];
+      dst.positions[d3 + 2] = src.positions[s3 + 2];
+
+      dst.scales[d3] = src.scales[s3];
+      dst.scales[d3 + 1] = src.scales[s3 + 1];
+      dst.scales[d3 + 2] = src.scales[s3 + 2];
+
+      dst.quaternions[d4] = src.quaternions[s4];
+      dst.quaternions[d4 + 1] = src.quaternions[s4 + 1];
+      dst.quaternions[d4 + 2] = src.quaternions[s4 + 2];
+      dst.quaternions[d4 + 3] = src.quaternions[s4 + 3];
+
+      dst.colors[d4] = src.colors[s4];
+      dst.colors[d4 + 1] = src.colors[s4 + 1];
+      dst.colors[d4 + 2] = src.colors[s4 + 2];
+      dst.colors[d4 + 3] = src.colors[s4 + 3];
+
+      dst.weights[i] = src.weights[s];
+    }
+    uploadBuffersToGpu(dst.positions, dst.scales, dst.quaternions, dst.colors, dst.weights);
+    return true;
+  }
+
+  /**
+   * Render all uploaded splats with hardware instancing.
+   * @param {object} frame
+   * @param {Float32Array|ArrayLike<number>} frame.viewMatrix
+   * @param {Float32Array|ArrayLike<number>} frame.projMatrix
+   * @param {[number, number]} frame.viewport [width, height]
+   * @param {[number, number]} frame.focal [fx, fy]
+   * @param {'optically-thin'|'beer-lambert'} [frame.mode]
+   * @param {number} [frame.dimmingFactor=1.0]
+   * @param {number} [frame.sigmaRadius]
+   * @param {number} [frame.lowPassVar]
+   */
+  function render(frame) {
+    ensureNotDisposed();
+    const activeMode = frame?.mode || mode;
+    const isBeerLambert = activeMode === ASTRO_SPLAT_MODE_BEER_LAMBERT;
+    if (splatCount === 0) {
+      return { mode: activeMode, splatCount: 0, sorted: false };
+    }
+
+    let sorted = false;
+    if (isBeerLambert) {
+      sorted = reorderForBeerLambert(frame.viewMatrix);
+    }
+
+    gl.useProgram(program);
+    gl.bindVertexArray(vao);
+
+    gl.enable(gl.BLEND);
+    gl.depthMask(false);
+    if (isBeerLambert) {
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.blendFunc(gl.ONE, gl.ONE);
+    }
+
+    const viewMat = frame.viewMatrix instanceof Float32Array
+      ? frame.viewMatrix
+      : new Float32Array(frame.viewMatrix);
+    const projMat = frame.projMatrix instanceof Float32Array
+      ? frame.projMatrix
+      : new Float32Array(frame.projMatrix);
+
+    gl.uniformMatrix4fv(uniforms.uViewMatrix, false, viewMat);
+    gl.uniformMatrix4fv(uniforms.uProjMatrix, false, projMat);
+    gl.uniform2f(uniforms.uViewport, frame.viewport[0], frame.viewport[1]);
+    gl.uniform2f(uniforms.uFocal, frame.focal[0], frame.focal[1]);
+    gl.uniform1f(uniforms.uSigmaRadius, frame.sigmaRadius ?? sigmaRadius);
+    gl.uniform1f(uniforms.uLowPassVar, frame.lowPassVar ?? lowPassVar);
+    gl.uniform1i(uniforms.uMode, isBeerLambert ? 1 : 0);
+    gl.uniform1f(uniforms.uDimmingFactor, frame.dimmingFactor ?? 1.0);
+
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splatCount);
+
+    gl.bindVertexArray(null);
+    gl.depthMask(true);
+    return { mode: activeMode, splatCount, sorted };
+  }
+
+  function setMode(nextMode) {
+    if (
+      nextMode !== ASTRO_SPLAT_MODE_OPTICALLY_THIN &&
+      nextMode !== ASTRO_SPLAT_MODE_BEER_LAMBERT
+    ) {
+      throw new Error(`Invalid Astro-3DGS mode: ${nextMode}`);
+    }
+    mode = nextMode;
+  }
+
+  /**
+   * Release all GPU VAOs, VBOs, shaders, and WebGL2 program cleanly (idempotent).
+   */
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    gl.useProgram(null);
+    if (vao) gl.deleteVertexArray(vao);
+    for (const vbo of allVbos) {
+      if (vbo) gl.deleteBuffer(vbo);
+    }
+    if (vertShader) gl.deleteShader(vertShader);
+    if (fragShader) gl.deleteShader(fragShader);
+    if (program) gl.deleteProgram(program);
+    hostData = null;
+    sortedScratch = null;
+    splatCount = 0;
+  }
+
+  return {
+    uploadSplats,
+    uploadProgressivePrefix,
+    render,
+    setMode,
+    getMode: () => mode,
+    getSplatCount: () => splatCount,
+    isDisposed: () => disposed,
+    getShaderSources: () => ({
+      vertex: ASTRO_SPLAT_VERTEX_SHADER,
+      fragment: ASTRO_SPLAT_FRAGMENT_SHADER,
+    }),
+    dispose,
+  };
+}
