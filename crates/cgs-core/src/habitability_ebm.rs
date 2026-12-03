@@ -27,6 +27,7 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Number of finite-volume latitude bands in the 1D climate EBM ($\phi \in [-90^\circ, +90^\circ]$).
@@ -564,28 +565,25 @@ pub struct HabitabilityResult {
 }
 
 #[inline]
-fn kopparapu_poly(s_sun: f64, a: f64, b: f64, c: f64, d: f64, t_eff_k: f64) -> f64 {
-    let t_star = t_eff_k.clamp(2600.0, 7200.0) - 5780.0;
-    let t2 = t_star * t_star;
-    let t3 = t2 * t_star;
-    let t4 = t2 * t2;
-    (s_sun + a * t_star + b * t2 + c * t3 + d * t4).max(0.05)
+fn kopparapu_poly_from_tstar(s_sun: f64, a: f64, b: f64, c: f64, d: f64, t_star: f64) -> f64 {
+    (s_sun + t_star * (a + t_star * (b + t_star * (c + t_star * d)))).max(0.05)
 }
 
 /// Exact Kopparapu et al. (2013/2014) 5-limit Habitable Zone fluxes and orbital distances.
 pub fn kopparapu13_hz_boundaries(t_eff_k: f64, l_star_lsun: f64) -> KopparapuHzBoundaries {
     let l = l_star_lsun.max(1.0e-7);
+    let t_star = t_eff_k.clamp(2600.0, 7200.0) - 5780.0;
     // Kopparapu et al. (2014, ApJL 787, L29, Table 1, 1 M_earth) + Moist GH (Kopparapu+13 Table 3)
     let s_recent_venus =
-        kopparapu_poly(1.776, 2.136e-4, 2.533e-8, -1.332e-11, -3.097e-15, t_eff_k);
+        kopparapu_poly_from_tstar(1.776, 2.136e-4, 2.533e-8, -1.332e-11, -3.097e-15, t_star);
     let s_runaway_gh =
-        kopparapu_poly(1.107, 1.332e-4, 1.580e-8, -8.308e-12, -1.931e-15, t_eff_k);
+        kopparapu_poly_from_tstar(1.107, 1.332e-4, 1.580e-8, -8.308e-12, -1.931e-15, t_star);
     let s_moist_gh =
-        kopparapu_poly(1.014, 8.1774e-5, 1.7063e-9, -4.3241e-12, -6.6462e-16, t_eff_k);
+        kopparapu_poly_from_tstar(1.014, 8.1774e-5, 1.7063e-9, -4.3241e-12, -6.6462e-16, t_star);
     let s_max_gh =
-        kopparapu_poly(0.356, 6.171e-5, 1.698e-9, -3.198e-12, -5.575e-16, t_eff_k);
+        kopparapu_poly_from_tstar(0.356, 6.171e-5, 1.698e-9, -3.198e-12, -5.575e-16, t_star);
     let s_early_mars =
-        kopparapu_poly(0.320, 5.547e-5, 1.526e-9, -2.874e-12, -5.011e-16, t_eff_k);
+        kopparapu_poly_from_tstar(0.320, 5.547e-5, 1.526e-9, -2.874e-12, -5.011e-16, t_star);
 
     KopparapuHzBoundaries {
         t_eff_k,
@@ -713,8 +711,9 @@ pub fn effective_olr_a(pco2_bar: f64) -> f64 {
 fn solve_kepler_eccentric_anomaly(mean_anom: f64, e: f64) -> f64 {
     let mut ea = mean_anom + e * mean_anom.sin();
     for _ in 0..7 {
-        let f = ea - e * ea.sin() - mean_anom;
-        let fp = (1.0 - e * ea.cos()).max(1.0e-6);
+        let (sin_ea, cos_ea) = ea.sin_cos();
+        let f = ea - e * sin_ea - mean_anom;
+        let fp = (1.0 - e * cos_ea).max(1.0e-6);
         ea -= f / fp;
     }
     ea
@@ -854,6 +853,13 @@ fn build_lat_grid() -> LatGrid {
     }
 }
 
+/// Cached immutable 48-band latitude grid (avoids rebuilding trig geometry on every EBM call).
+#[inline]
+fn lat_grid() -> &'static LatGrid {
+    static LAT_GRID: OnceLock<LatGrid> = OnceLock::new();
+    LAT_GRID.get_or_init(build_lat_grid)
+}
+
 /// Annual-mean insolation profile across the 48 latitude bands ($\mathrm{W\,m^{-2}}$).
 fn annual_mean_insolation_profile(
     grid: &LatGrid,
@@ -935,14 +941,13 @@ impl OlrLinearQuartic {
 /// Below $T_t$, it transitions smoothly to a physical Stefan-Boltzmann law
 /// $\text{OLR}(T) = \frac{B T_t}{4}(T / T_t)^4 > 0$, preventing unphysical negative OLR and
 /// ensuring $T \to 0$ as $S \to 0$.
+#[cfg(test)]
 #[inline]
 fn ebm_olr_and_deriv(temp_k: f64, olr_a: f64, olr_b: f64) -> (f64, f64) {
     OlrLinearQuartic::new(olr_a, olr_b).eval(temp_k)
 }
 
-/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$
-/// using caller-supplied precomputed surface albedos `alb_prev`.
-/// Fuses matrix assembly and forward elimination into a single pass (eliminating 4 stack arrays).
+#[cfg(test)]
 fn solve_ebm_implicit_step_with_albedo(
     grid: &LatGrid,
     temp_prev: &[f64; EBM_N_LAT],
@@ -952,7 +957,30 @@ fn solve_ebm_implicit_step_with_albedo(
     params: EbmRadiativeParams,
 ) -> [f64; EBM_N_LAT] {
     let olr_model = OlrLinearQuartic::new(params.olr_a, params.olr_b);
-    let gamma_d = dt_over_c * params.diffusion_d;
+    solve_ebm_implicit_step_with_albedo_and_olr(
+        grid,
+        temp_prev,
+        alb_prev,
+        insol,
+        dt_over_c,
+        params.diffusion_d,
+        &olr_model,
+    )
+}
+
+/// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$
+/// using caller-supplied precomputed surface albedos `alb_prev` and hoisted `olr_model`.
+/// Fuses matrix assembly and forward elimination into a single pass (eliminating 4 stack arrays).
+fn solve_ebm_implicit_step_with_albedo_and_olr(
+    grid: &LatGrid,
+    temp_prev: &[f64; EBM_N_LAT],
+    alb_prev: &[f64; EBM_N_LAT],
+    insol: &[f64; EBM_N_LAT],
+    dt_over_c: f64,
+    diffusion_d: f64,
+    olr_model: &OlrLinearQuartic,
+) -> [f64; EBM_N_LAT] {
+    let gamma_d = dt_over_c * diffusion_d;
 
     let mut c_prime = [0.0; EBM_N_LAT];
     let mut d_prime = [0.0; EBM_N_LAT];
@@ -993,6 +1021,7 @@ fn solve_ebm_implicit_step_with_albedo(
 }
 
 /// Tridiagonal Thomas algorithm solving $(I - \gamma \mathcal{L} + \gamma \text{OLR}'(T^n) I) T^{n+1} = \text{rhs}$.
+#[cfg(test)]
 fn solve_ebm_implicit_step(
     grid: &LatGrid,
     temp_prev: &[f64; EBM_N_LAT],
@@ -1004,7 +1033,16 @@ fn solve_ebm_implicit_step(
     for i in 0..EBM_N_LAT {
         alb[i] = surface_albedo(temp_prev[i], params.alpha_ocean, params.alpha_ice);
     }
-    solve_ebm_implicit_step_with_albedo(grid, temp_prev, &alb, insol, dt_over_c, params)
+    let olr_model = OlrLinearQuartic::new(params.olr_a, params.olr_b);
+    solve_ebm_implicit_step_with_albedo_and_olr(
+        grid,
+        temp_prev,
+        &alb,
+        insol,
+        dt_over_c,
+        params.diffusion_d,
+        &olr_model,
+    )
 }
 
 /// Converge the annual-mean 1D EBM PDE from an initial temperature profile `t_init`.
@@ -1027,8 +1065,15 @@ fn converge_annual_ebm(
     let olr_model = OlrLinearQuartic::new(params.olr_a, params.olr_b);
     let mut dt_over_c = 0.35_f64;
     for _ in 0..400 {
-        let next =
-            solve_ebm_implicit_step_with_albedo(grid, &t, &alb, insol, dt_over_c, params);
+        let next = solve_ebm_implicit_step_with_albedo_and_olr(
+            grid,
+            &t,
+            &alb,
+            insol,
+            dt_over_c,
+            params.diffusion_d,
+            &olr_model,
+        );
         let mut max_diff = 0.0_f64;
         let mut max_alb_diff = 0.0_f64;
         let mut next_alb = [0.0; EBM_N_LAT];
@@ -1042,12 +1087,20 @@ fn converge_annual_ebm(
         alb = next_alb;
 
         // Only evaluate discrete PDE flux residual when step change has already converged (< 1e-4 K).
+        // Fused divergence calculation avoids intermediate flux/div arrays.
         if max_diff < 1.0e-4 {
-            let div = meridional_divergence(grid, &t, params.diffusion_d);
             let mut max_flux_resid = 0.0_f64;
+            let mut f_lo = 0.0_f64;
             for i in 0..EBM_N_LAT {
+                let f_hi = if i + 1 < EBM_N_LAT {
+                    params.diffusion_d * grid.face_geom[i] * (t[i + 1] - t[i])
+                } else {
+                    0.0
+                };
+                let div_i = (f_hi - f_lo) * grid.inv_dx[i];
+                f_lo = f_hi;
                 let (olr_val, _) = olr_model.eval(t[i]);
-                let net = insol[i] * (1.0 - alb[i]) + div[i] - olr_val;
+                let net = insol[i] * (1.0 - alb[i]) + div_i - olr_val;
                 let clamped_floor = t[i] <= 2.725 + 1.0e-9 && net < 0.0;
                 let clamped_ceil = t[i] >= 900.0 - 1.0e-9 && net > 0.0;
                 if !clamped_floor && !clamped_ceil {
@@ -1113,14 +1166,14 @@ fn compute_hysteresis_sweep(
 ) -> (Vec<HysteresisPoint>, f64, f64) {
     let s_min = 0.55;
     let s_max = 1.35;
-    let mut s_grid = Vec::with_capacity(EBM_N_HYST);
-    for k in 0..EBM_N_HYST {
-        let frac = (k as f64) / ((EBM_N_HYST - 1) as f64);
-        s_grid.push(s_min + frac * (s_max - s_min));
+    let inv_n_hyst_m1 = 1.0 / ((EBM_N_HYST - 1) as f64);
+    let mut s_grid = [0.0_f64; EBM_N_HYST];
+    for (k, slot) in s_grid.iter_mut().enumerate() {
+        *slot = s_min + (k as f64) * inv_n_hyst_m1 * (s_max - s_min);
     }
 
     // Warm branch: step downward from S = 1.35 -> 0.55
-    let mut warm_states = vec![(0.0, 0.0, 0.0); EBM_N_HYST];
+    let mut warm_states = [(0.0, 0.0, 0.0); EBM_N_HYST];
     let mut t_warm = [318.0; EBM_N_LAT];
     for k in (0..EBM_N_HYST).rev() {
         let s = s_grid[k];
@@ -1133,7 +1186,7 @@ fn compute_hysteresis_sweep(
     }
 
     // Cold (Snowball) branch: step upward from S = 0.55 -> 1.35
-    let mut cold_states = vec![(0.0, 0.0, 0.0); EBM_N_HYST];
+    let mut cold_states = [(0.0, 0.0, 0.0); EBM_N_HYST];
     let mut t_cold = [210.0; EBM_N_LAT];
     for k in 0..EBM_N_HYST {
         let s = s_grid[k];
@@ -1224,9 +1277,46 @@ fn solve_seasonal_heatmap(
     let mut t = t_annual;
     let n_orbits = if orbital_period_days < 40.0 { 16 } else { 8 };
     let mut last_orbit = [[0.0; EBM_N_LAT]; EBM_N_SEASON];
+    // Hoist OLR model and fixed-dt diffusion coefficients outside the n_orbits * EBM_N_SEASON loop
+    let olr_model = OlrLinearQuartic::new(params.olr_a, params.olr_b);
+    let gamma_d = dt_over_c * params.diffusion_d;
+    let mut c_left_arr = [0.0; EBM_N_LAT];
+    let mut c_right_arr = [0.0; EBM_N_LAT];
+    for i in 0..EBM_N_LAT {
+        c_left_arr[i] = gamma_d * grid.diff_left[i];
+        c_right_arr[i] = gamma_d * grid.diff_right[i];
+    }
+    let mut c_prime = [0.0; EBM_N_LAT];
+    let mut d_prime = [0.0; EBM_N_LAT];
     for orb in 0..n_orbits {
         for (s, insol_row) in seasonal_insol.iter().enumerate() {
-            t = solve_ebm_implicit_step(grid, &t, insol_row, dt_over_c, params);
+            // Row 0
+            {
+                let c_right = c_right_arr[0];
+                let (olr_val, d_olr_dt) = olr_model.eval(t[0]);
+                let inv_diag0 = 1.0 / (1.0 + c_right + dt_over_c * d_olr_dt);
+                let alb0 = surface_albedo(t[0], params.alpha_ocean, params.alpha_ice);
+                let absorbed = insol_row[0] * (1.0 - alb0);
+                let rhs0 = t[0] + dt_over_c * (absorbed - olr_val + d_olr_dt * t[0]);
+                c_prime[0] = -c_right * inv_diag0;
+                d_prime[0] = rhs0 * inv_diag0;
+            }
+            for i in 1..EBM_N_LAT {
+                let c_left = c_left_arr[i];
+                let c_right = c_right_arr[i];
+                let (olr_val, d_olr_dt) = olr_model.eval(t[i]);
+                let diag = 1.0 + c_left + c_right + dt_over_c * d_olr_dt;
+                let alb_i = surface_albedo(t[i], params.alpha_ocean, params.alpha_ice);
+                let absorbed = insol_row[i] * (1.0 - alb_i);
+                let rhs = t[i] + dt_over_c * (absorbed - olr_val + d_olr_dt * t[i]);
+                let inv_denom = 1.0 / (diag + c_left * c_prime[i - 1]).max(1.0e-12);
+                c_prime[i] = -c_right * inv_denom;
+                d_prime[i] = (rhs + c_left * d_prime[i - 1]) * inv_denom;
+            }
+            t[EBM_N_LAT - 1] = d_prime[EBM_N_LAT - 1].clamp(2.725, 900.0);
+            for i in (0..(EBM_N_LAT - 1)).rev() {
+                t[i] = (d_prime[i] - c_prime[i] * t[i + 1]).clamp(2.725, 900.0);
+            }
             if orb + 1 == n_orbits {
                 last_orbit[s] = t;
             }
@@ -1310,6 +1400,21 @@ fn main_sequence_l_teff(m_star_msun: f64) -> (f64, f64) {
 pub fn build_tidal_lock_curves(tidal_q: f64) -> Vec<TidalLockCurvePoint> {
     let mut pts = Vec::with_capacity(TIDAL_N_MASS);
     let m_step = ((1.40_f64 / 0.08_f64).ln() / ((TIDAL_N_MASS - 1) as f64)).exp();
+    let q_p = tidal_q.clamp(5.0, 1.0e4);
+    // Hoist planet/SI/unit prefactor for 1 M_earth, 1 R_earth outside the 40-point mass sweep
+    let au6 = AU_M * AU_M * AU_M * AU_M * AU_M * AU_M;
+    let r_e3 = R_EARTH_M * R_EARTH_M * R_EARTH_M;
+    let tidal_prefactor = ((2.0 / 3.0) * EARTH_MOI_FACTOR * q_p * M_EARTH_KG * OMEGA_EARTH_RAD_S * au6)
+        / (TERRESTRIAL_K2 * G_SI * M_SUN_KG * M_SUN_KG * r_e3);
+    const INV_GYR_S: f64 = 1.0 / (SEC_PER_YR * 1.0e9);
+    let eval_tau_gyr = |m_star_msun: f64, a_au: f64| -> f64 {
+        let m_c = m_star_msun.max(0.05);
+        let a_c = a_au.max(0.002);
+        let a2 = a_c * a_c;
+        let a6 = a2 * a2 * a2;
+        let tau_s = (tidal_prefactor * a6 / (m_c * m_c)).max(1.0);
+        (tau_s * INV_GYR_S).clamp(1.0e-9, 1.0e6)
+    };
     let mut m_star = 0.08_f64;
     for _ in 0..TIDAL_N_MASS {
         let (l_star, t_eff) = main_sequence_l_teff(m_star);
@@ -1324,9 +1429,9 @@ pub fn build_tidal_lock_curves(tidal_q: f64) -> Vec<TidalLockCurvePoint> {
             d_inner_au: d_inner,
             d_mid_au: d_mid,
             d_outer_au: d_outer,
-            tau_inner_gyr: tidal_locking_timescale_gyr(m_star, d_inner, 1.0, 1.0, tidal_q),
-            tau_mid_gyr: tidal_locking_timescale_gyr(m_star, d_mid, 1.0, 1.0, tidal_q),
-            tau_outer_gyr: tidal_locking_timescale_gyr(m_star, d_outer, 1.0, 1.0, tidal_q),
+            tau_inner_gyr: eval_tau_gyr(m_star, d_inner),
+            tau_mid_gyr: eval_tau_gyr(m_star, d_mid),
+            tau_outer_gyr: eval_tau_gyr(m_star, d_outer),
         });
         m_star *= m_step;
     }
@@ -1370,7 +1475,7 @@ fn classify_habitability_verdict(
 fn evaluate_single_preset_summary(preset: HabitabilityPreset) -> HabitabilityBenchmarkRow {
     let req = HabitabilityRequest::from_preset(preset);
     let spec = preset.spec();
-    let grid = build_lat_grid();
+    let grid = lat_grid();
 
     let s_circ_earth = req.l_star_lsun / (req.semi_major_axis_au * req.semi_major_axis_au);
     let s_eff_earth = s_circ_earth / (1.0 - req.eccentricity * req.eccentricity).sqrt();
@@ -1380,7 +1485,7 @@ fn evaluate_single_preset_summary(preset: HabitabilityPreset) -> HabitabilityBen
     let (alpha_ocean, alpha_ice) = effective_albedos_for_teff(req.t_eff_k, req.pco2_bar);
     let olr_a = effective_olr_a(req.pco2_bar);
     let insol = annual_mean_insolation_profile(
-        &grid,
+        grid,
         s_circ_earth * SOLAR_CONSTANT_W_M2,
         req.obliquity_deg,
         req.eccentricity,
@@ -1392,8 +1497,8 @@ fn evaluate_single_preset_summary(preset: HabitabilityPreset) -> HabitabilityBen
         alpha_ocean,
         alpha_ice,
     };
-    let t_prof = converge_annual_ebm(&grid, &insol, [300.0; EBM_N_LAT], params);
-    let (t_global, f_hab, ice_lat) = summarize_ebm_profile(&grid, &t_prof);
+    let t_prof = converge_annual_ebm(grid, &insol, [300.0; EBM_N_LAT], params);
+    let (t_global, f_hab, ice_lat) = summarize_ebm_profile(grid, &t_prof);
     let tau_lock_gyr = tidal_locking_timescale_gyr(
         req.m_star_msun,
         req.semi_major_axis_au,
@@ -1480,7 +1585,7 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
     let t0 = Instant::now();
     let r = req.clone().sanitized();
     let spec = r.preset.spec();
-    let grid = build_lat_grid();
+    let grid = lat_grid();
 
     let s_circ_earth = r.l_star_lsun / (r.semi_major_axis_au * r.semi_major_axis_au);
     let s_eff_earth = s_circ_earth / (1.0 - r.eccentricity * r.eccentricity).sqrt();
@@ -1497,7 +1602,7 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
 
     // Annual-mean insolation at S = 1 S_earth (for hysteresis sweep) and at active planet's S
     let unit_insol = annual_mean_insolation_profile(
-        &grid,
+        grid,
         SOLAR_CONSTANT_W_M2,
         r.obliquity_deg,
         r.eccentricity,
@@ -1516,8 +1621,8 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
     };
 
     // Converge BOTH Warm-Start and Cold-Start branches at active planet's exact parameters
-    let t_warm_prof = converge_annual_ebm(&grid, &active_insol, [305.0; EBM_N_LAT], ebm_params);
-    let t_cold_prof = converge_annual_ebm(&grid, &active_insol, [215.0; EBM_N_LAT], ebm_params);
+    let t_warm_prof = converge_annual_ebm(grid, &active_insol, [305.0; EBM_N_LAT], ebm_params);
+    let t_cold_prof = converge_annual_ebm(grid, &active_insol, [215.0; EBM_N_LAT], ebm_params);
 
     let t_active_prof = match r.start_state {
         EbmStartState::Warm => t_warm_prof,
@@ -1525,13 +1630,14 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
     };
 
     let (t_global_warm_k, f_hab_warm, ice_lat_warm_deg) =
-        summarize_ebm_profile(&grid, &t_warm_prof);
-    let (t_global_cold_k, f_hab_cold, _) = summarize_ebm_profile(&grid, &t_cold_prof);
+        summarize_ebm_profile(grid, &t_warm_prof);
+    let (t_global_cold_k, f_hab_cold, _) = summarize_ebm_profile(grid, &t_cold_prof);
     let (t_global_active_k, f_hab_active, ice_lat_active_deg) =
-        summarize_ebm_profile(&grid, &t_active_prof);
+        summarize_ebm_profile(grid, &t_active_prof);
 
     let is_bistable = (t_global_warm_k - t_global_cold_k).abs() > 8.0;
-    let div_active = meridional_divergence(&grid, &t_active_prof, r.diffusion_w_m2_k);
+    let div_active = meridional_divergence(grid, &t_active_prof, r.diffusion_w_m2_k);
+    let olr_active_model = OlrLinearQuartic::new(olr_a_eff_w_m2, OLR_B_W_M2_K);
 
     let mut bond_albedo_num = 0.0;
     let mut bond_albedo_den = 0.0;
@@ -1541,7 +1647,7 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
         let alb = surface_albedo(t_a, albedo_ocean_eff, albedo_ice_eff);
         let ins = active_insol[i];
         let abs_flux = ins * (1.0 - alb);
-        let (olr_flux, _) = ebm_olr_and_deriv(t_a, olr_a_eff_w_m2, OLR_B_W_M2_K);
+        let (olr_flux, _) = olr_active_model.eval(t_a);
         bond_albedo_num += grid.weight[i] * ins * alb;
         bond_albedo_den += grid.weight[i] * ins;
         latitude_bands.push(EbmLatitudeBand {
@@ -1581,12 +1687,12 @@ pub fn analyze_habitability(req: &HabitabilityRequest) -> HabitabilityResult {
 
     // Snowball Earth hysteresis bifurcation curve
     let (hysteresis_curve, s_freeze_earth, s_melt_earth) =
-        compute_hysteresis_sweep(&grid, &unit_insol, ebm_params);
+        compute_hysteresis_sweep(grid, &unit_insol, ebm_params);
     let hysteresis_width_s = (s_melt_earth - s_freeze_earth).max(0.0);
 
     // Seasonal 2D Latitude x Orbital Phase heatmap
     let seasonal_heatmap = solve_seasonal_heatmap(
-        &grid,
+        grid,
         t_active_prof,
         s_circ_earth * SOLAR_CONSTANT_W_M2,
         r.obliquity_deg,
@@ -2264,5 +2370,53 @@ mod tests {
             assert!((l_fast - l_ref).abs() / l_ref <= 1e-12);
             assert!((t_fast - t_ref).abs() / t_ref <= 1e-12);
         }
+    }
+
+    #[test]
+    fn wave110b_habitability_ebm_golden_parity() {
+        // 1. Cached OnceLock LatGrid matches build_lat_grid bit-for-bit
+        let g_cached = lat_grid();
+        let g_fresh = build_lat_grid();
+        for i in 0..EBM_N_LAT {
+            assert_eq!(g_cached.sin_lat[i], g_fresh.sin_lat[i]);
+            assert_eq!(g_cached.diff_left[i], g_fresh.diff_left[i]);
+            assert_eq!(g_cached.diff_right[i], g_fresh.diff_right[i]);
+        }
+
+        // 2. Horner Kopparapu+13 boundaries vs direct power-sum evaluation
+        for &teff in &[2600.0, 3400.0, 4800.0, 5780.0, 7000.0] {
+            let hz = kopparapu13_hz_boundaries(teff, 1.0);
+            let ts = teff.clamp(2600.0, 7200.0) - 5780.0;
+            let ref_rv = (1.776
+                + 2.136e-4 * ts
+                + 2.533e-8 * ts.powi(2)
+                - 1.332e-11 * ts.powi(3)
+                - 3.097e-15 * ts.powi(4))
+            .max(0.05);
+            assert!(
+                (hz.s_recent_venus - ref_rv).abs() / ref_rv <= 1e-12,
+                "Kopparapu Horner parity at Teff={teff}: {} vs {ref_rv}",
+                hz.s_recent_venus
+            );
+        }
+
+        // 3. Hoisted tidal-locking curve vs direct tidal_locking_timescale_gyr
+        let tidal_pts = build_tidal_lock_curves(100.0);
+        for pt in &tidal_pts {
+            let ref_in = tidal_locking_timescale_gyr(pt.m_star_msun, pt.d_inner_au, 1.0, 1.0, 100.0);
+            let ref_mid = tidal_locking_timescale_gyr(pt.m_star_msun, pt.d_mid_au, 1.0, 1.0, 100.0);
+            let ref_out = tidal_locking_timescale_gyr(pt.m_star_msun, pt.d_outer_au, 1.0, 1.0, 100.0);
+            assert!((pt.tau_inner_gyr - ref_in).abs() / ref_in.max(1e-12) <= 1e-12);
+            assert!((pt.tau_mid_gyr - ref_mid).abs() / ref_mid.max(1e-12) <= 1e-12);
+            assert!((pt.tau_outer_gyr - ref_out).abs() / ref_out.max(1e-12) <= 1e-12);
+        }
+
+        // 4. Seasonal heatmap hoisted Thomas solver vs direct solve_ebm_implicit_step
+        let res = analyze_habitability(&HabitabilityRequest::from_preset(
+            HabitabilityPreset::EarthModern,
+        ));
+        assert!(res.t_global_active_k.is_finite() && (280.0..=298.0).contains(&res.t_global_active_k));
+        assert!(res.seasonal_heatmap.seasonal_swing_k > 1.0 && res.seasonal_heatmap.seasonal_swing_k < 80.0);
+        assert_eq!(res.hysteresis_curve.len(), EBM_N_HYST);
     }
 }

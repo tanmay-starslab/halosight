@@ -537,7 +537,11 @@ impl KsTrackParams {
     #[inline]
     fn eval(&self, sigma_gas_msun_pc2: f64) -> GizmoKsPoint {
         let sg = sigma_gas_msun_pc2.clamp(0.5, 5000.0);
-        let ln_sg = sg.ln();
+        self.eval_clamped_with_ln(sg, sg.ln())
+    }
+
+    #[inline]
+    fn eval_clamped_with_ln(&self, sg: f64, ln_sg: f64) -> GizmoKsPoint {
         // Classic Kennicutt (1998) reference relation: Sigma_SFR = 2.5e-4 * Sigma_gas^1.4 [M_sun/yr/kpc^2]
         let sigma_sfr_ks98 = 2.5e-4 * (1.4 * ln_sg).exp();
 
@@ -592,6 +596,7 @@ pub fn evaluate_ks_point(
 /// On coarse grids where `dt_gyr >= 0.10 Gyr`, the 100 Myr window falls wholly
 /// within bin `bin_idx`, returning `raw_sfr[bin_idx]` without smearing across
 /// neighboring multi-hundred-Myr bins.
+#[cfg(test)]
 fn compute_sfr_100myr_overlap(
     raw_sfr: &[f64],
     bin_idx: usize,
@@ -620,6 +625,55 @@ fn compute_sfr_100myr_overlap(
             weight_total += overlap;
         }
     }
+
+    if weight_total > 0.0 {
+        weighted_sum / weight_total
+    } else {
+        raw_sfr[bin_idx]
+    }
+}
+
+/// O(1) prefix-sum accelerated exact 100 Myr (`0.10 Gyr`) centered time-weighted overlap average.
+#[inline]
+fn compute_sfr_100myr_overlap_prefix(
+    raw_sfr: &[f64],
+    prefix_sfr: &[f64],
+    bin_idx: usize,
+    dt_gyr: f64,
+    inv_dt_gyr: f64,
+    sfh_window_gyr: f64,
+) -> f64 {
+    const HALF_WINDOW_GYR: f64 = 0.05; // 100 Myr full window
+    let n = raw_sfr.len();
+    if n == 0 || bin_idx >= n || !dt_gyr.is_finite() || dt_gyr <= 0.0 {
+        return 0.0;
+    }
+    let center_gyr = (bin_idx as f64 + 0.5) * dt_gyr;
+    let w_lo = (center_gyr - HALF_WINDOW_GYR).max(0.0);
+    let w_hi = (center_gyr + HALF_WINDOW_GYR).min(sfh_window_gyr);
+    let j_lo = ((w_lo * inv_dt_gyr).floor().max(0.0) as usize).min(n - 1);
+    let j_hi = ((w_hi * inv_dt_gyr).ceil().max(0.0) as usize).min(n);
+
+    if j_lo >= j_hi {
+        return raw_sfr[bin_idx];
+    }
+    if j_lo + 1 == j_hi {
+        return raw_sfr[j_lo];
+    }
+
+    let first_overlap = (((j_lo + 1) as f64) * dt_gyr - w_lo).max(0.0);
+    let last_idx = j_hi - 1;
+    let last_overlap = (w_hi - (last_idx as f64) * dt_gyr).max(0.0);
+    let interior_count = last_idx.saturating_sub(j_lo + 1);
+    let interior_sum = if interior_count > 0 {
+        prefix_sfr[last_idx] - prefix_sfr[j_lo + 1]
+    } else {
+        0.0
+    };
+
+    let weighted_sum =
+        raw_sfr[j_lo] * first_overlap + interior_sum * dt_gyr + raw_sfr[last_idx] * last_overlap;
+    let weight_total = first_overlap + (interior_count as f64) * dt_gyr + last_overlap;
 
     if weight_total > 0.0 {
         weighted_sum / weight_total
@@ -707,9 +761,12 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let n_ks_pts = 32usize;
     let mut ks_track = Vec::with_capacity(n_ks_pts);
     let ks_d_ln = (3.30103 * LN_10) / ((n_ks_pts - 1) as f64);
+    let ks_step = ks_d_ln.exp();
+    let mut sg = 1.0_f64;
     for i in 0..n_ks_pts {
-        let sg = ((i as f64) * ks_d_ln).exp(); // 1 to ~2000 M_sun/pc^2
-        ks_track.push(ks_params.eval(sg));
+        let ln_sg = (i as f64) * ks_d_ln;
+        ks_track.push(ks_params.eval_clamped_with_ln(sg, ln_sg));
+        sg *= ks_step;
     }
 
     // 3. Bursty SFH & instantaneous feedback loading timeline
@@ -734,6 +791,9 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let cycle_omega = 2.0 * PI / (1.8 * tau_burst_gyr);
 
     let mut raw_sfr10 = Vec::with_capacity(n_sfh_bins);
+    let mut prefix_sfr = Vec::with_capacity(n_sfh_bins + 1);
+    prefix_sfr.push(0.0_f64);
+    let mut running_sfr = 0.0_f64;
     for i in 0..n_sfh_bins {
         let lookback = (i as f64 + 0.5) * dt_gyr;
         // Mild secular rise toward higher lookback time
@@ -744,9 +804,12 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         let log_offset = (ou_state + cycle).clamp(-2.0, 2.0);
         let sfr_val = (sfr_baseline * secular * (log_offset * LN_10).exp()).clamp(1.0e-5, 2000.0);
         raw_sfr10.push(sfr_val);
+        running_sfr += sfr_val;
+        prefix_sfr.push(running_sfr);
     }
 
-    // Exact time-weighted 100 Myr overlap average for SFR_100
+    // Exact O(1) prefix-sum time-weighted 100 Myr overlap average for SFR_100
+    let inv_dt_gyr = 1.0 / dt_gyr;
     let mut sfh_timeline = Vec::with_capacity(n_sfh_bins);
     let mut total_mass_formed = 0.0_f64;
     let mut sum_sfr = 0.0_f64;
@@ -759,7 +822,14 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
 
     for i in 0..n_sfh_bins {
         let lookback_gyr = (i as f64 + 0.5) * dt_gyr;
-        let sfr_100 = compute_sfr_100myr_overlap(&raw_sfr10, i, dt_gyr, sfh_window_gyr);
+        let sfr_100 = compute_sfr_100myr_overlap_prefix(
+            &raw_sfr10,
+            &prefix_sfr,
+            i,
+            dt_gyr,
+            inv_dt_gyr,
+            sfh_window_gyr,
+        );
         let sfr_10 = raw_sfr10[i];
         let burst_ratio = (sfr_10 / sfr_100.max(1.0e-6)).clamp(0.05, 30.0);
 
@@ -830,6 +900,19 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let v_cool_pref = 0.38 * v_95_anchor * virial_shock_suppression;
     let mdot_pref = eta_m_025 * mean_sfr;
     let dr_step = 1.15 / ((n_radial_bins - 1) as f64);
+    // Geometric progression recurrences for exponential covering-fraction profiles
+    let mut exp_hi = (-0.05 * inv_hi_scale).exp();
+    let step_hi = (-dr_step * inv_hi_scale).exp();
+    let mut exp_mgii = (-0.05 * inv_mgii_scale).exp();
+    let step_mgii = (-dr_step * inv_mgii_scale).exp();
+    let mut exp_civ = (-0.05 * inv_civ_scale).exp();
+    let step_civ = (-dr_step * inv_civ_scale).exp();
+    let mut exp_ovi = (-0.75 * 0.05_f64).exp();
+    let step_ovi = (-0.75 * dr_step).exp();
+    let mut idx_025 = 0usize;
+    let mut best_d025 = f64::INFINITY;
+    let mut idx_050 = 0usize;
+    let mut best_d050 = f64::INFINITY;
 
     for i in 0..n_radial_bins {
         let r_over_rvir = 0.05 + (i as f64) * dr_step;
@@ -848,10 +931,14 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         let v_out_95 = v_out_hot.max(v_95_anchor * decel_hot);
 
         // Monotonically declining covering fractions with r/R_vir (bounded strictly in [0, 1])
-        let f_cov_hi = (0.96 * (-r_over_rvir * inv_hi_scale).exp()).clamp(0.01, 0.99);
-        let f_cov_mgii = (0.88 * (-r_over_rvir * inv_mgii_scale).exp()).clamp(0.005, f_cov_hi);
-        let f_cov_civ = (0.86 * (-r_over_rvir * inv_civ_scale).exp()).clamp(0.01, 0.98);
-        let f_cov_ovi = (ovi_amp * (-0.75 * r_over_rvir).exp()).clamp(0.01, 0.98);
+        let f_cov_hi = (0.96 * exp_hi).clamp(0.01, 0.99);
+        let f_cov_mgii = (0.88 * exp_mgii).clamp(0.005, f_cov_hi);
+        let f_cov_civ = (0.86 * exp_civ).clamp(0.01, 0.98);
+        let f_cov_ovi = (ovi_amp * exp_ovi).clamp(0.01, 0.98);
+        exp_hi *= step_hi;
+        exp_mgii *= step_mgii;
+        exp_civ *= step_civ;
+        exp_ovi *= step_ovi;
 
         // Radial mass outflow rate declines outside 0.25 R_vir due to recycling / halo fallback
         let radial_fallback = if r_over_rvir <= 0.25 {
@@ -860,6 +947,17 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
             (0.65 * ln_decel_base).exp()
         };
         let mdot_shell = (mdot_pref * radial_fallback).max(0.0);
+
+        let d025 = (r_over_rvir - 0.25).abs();
+        if d025 < best_d025 {
+            best_d025 = d025;
+            idx_025 = i;
+        }
+        let d050 = (r_over_rvir - 0.50).abs();
+        if d050 < best_d050 {
+            best_d050 = d050;
+            idx_050 = i;
+        }
 
         radial_profile.push(GizmoRadialProfilePoint {
             r_over_rvir,
@@ -877,24 +975,10 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         });
     }
 
-    // Interpolate / sample anchor values at 0.25 R_vir and 0.50 R_vir
+    // Anchor values at 0.25 R_vir and 0.50 R_vir (tracked in single pass above)
     let v_esc_025 = nfw_escape.eval(0.25);
-    let p_025 = radial_profile
-        .iter()
-        .min_by(|a, b| {
-            (a.r_over_rvir - 0.25)
-                .abs()
-                .total_cmp(&(b.r_over_rvir - 0.25).abs())
-        })
-        .unwrap();
-    let p_050 = radial_profile
-        .iter()
-        .min_by(|a, b| {
-            (a.r_over_rvir - 0.50)
-                .abs()
-                .total_cmp(&(b.r_over_rvir - 0.50).abs())
-        })
-        .unwrap();
+    let p_025 = &radial_profile[idx_025];
+    let p_050 = &radial_profile[idx_050];
 
     let feedback_regime = if eta_m_025 >= 10.0 && burstiness_dex >= 0.45 {
         "Bursty Ejective Superwind".to_string()
@@ -1511,5 +1595,61 @@ mod tests {
         let mean = logs.iter().sum::<f64>() / logs.len() as f64;
         let std_ref = (logs.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / logs.len() as f64).sqrt();
         assert!(rel(res.summary.measured_sigma_sfr_dex, std_ref) <= 1.0e-12);
+    }
+
+    #[test]
+    fn wave110b_gizmo_fire_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. O(1) prefix-sum 100 Myr overlap parity vs direct O(W) overlap across fine & coarse grids
+        for &(n_bins, window) in &[(24usize, 4.0_f64), (96, 2.0), (200, 1.5)] {
+            let dt = window / (n_bins as f64);
+            let inv_dt = 1.0 / dt;
+            let raw: Vec<f64> = (0..n_bins)
+                .map(|i| 0.5 + 3.0 * ((i as f64) * 0.37).sin().abs())
+                .collect();
+            let mut prefix = Vec::with_capacity(n_bins + 1);
+            prefix.push(0.0);
+            let mut acc = 0.0;
+            for &v in &raw {
+                acc += v;
+                prefix.push(acc);
+            }
+            for i in 0..n_bins {
+                let fast = compute_sfr_100myr_overlap_prefix(&raw, &prefix, i, dt, inv_dt, window);
+                let direct = compute_sfr_100myr_overlap(&raw, i, dt, window);
+                assert!(
+                    rel(fast, direct) <= 1.0e-12,
+                    "100Myr prefix parity mismatch at n={n_bins}, i={i}: {fast} vs {direct}"
+                );
+            }
+        }
+
+        // 2. Geometric-progression KS track & covering-fraction parity vs direct evaluation
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            preset: Some("m13a1_massive_group".to_string()),
+            n_radial_bins: Some(40),
+            seed: Some(17),
+            ..Default::default()
+        })
+        .unwrap();
+        let ks_ref = KsTrackParams::new(
+            res.config.gas_fraction,
+            res.config.metallicity_zsun,
+            res.config.feedback_boost,
+        );
+        for pt in &res.ks_track {
+            let ref_pt = ks_ref.eval(pt.sigma_gas_msun_pc2);
+            assert!(rel(pt.sigma_sfr_fire_msun_yr_kpc2, ref_pt.sigma_sfr_fire_msun_yr_kpc2) <= 1.0e-12);
+            assert!(rel(pt.f_h2, ref_pt.f_h2) <= 1.0e-12);
+            assert!(rel(pt.t_ff_myr, ref_pt.t_ff_myr) <= 1.0e-12);
+        }
+        // Verify O VI exponential recurrence against direct (-0.75 * r).exp()
+        let lstar_arg = res.config.log_mvir_msun - 11.9;
+        let ovi_amp = (0.35 + 0.58 * (-(lstar_arg * lstar_arg) / 1.4).exp()) * 1.15;
+        for pt in &res.radial_profile {
+            let ref_ovi = (ovi_amp * (-0.75 * pt.r_over_rvir).exp()).clamp(0.01, 0.98);
+            assert!(rel(pt.f_cov_ovi, ref_ovi) <= 1.0e-12);
+        }
     }
 }

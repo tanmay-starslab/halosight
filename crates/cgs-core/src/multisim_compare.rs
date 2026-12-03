@@ -1088,8 +1088,19 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
         // Temperature profile: cool-core dip or AGN-heated core in inner 0.15 R_200c, gently declining outer halo
         let core_blend = (-r_frac * inv_011).exp();
         let r_over_03 = r_frac * inv_03;
+        // Share ln(r_over_03) when above both clamp floors (0.08 and 0.05) to avoid duplicate powf ln()
+        const LN_0P08: f64 = -2.525_728_644_308_255_6;
+        const LN_0P05: f64 = -2.995_732_273_553_991;
+        let (ln_r_t, ln_r_z) = if r_over_03 >= 0.08 {
+            let ln_r = r_over_03.ln();
+            (ln_r, ln_r)
+        } else if r_over_03 >= 0.05 {
+            (LN_0P08, r_over_03.ln())
+        } else {
+            (LN_0P08, LN_0P05)
+        };
         let t_profile = (1.0 - core_blend + core_blend * phys.core_temp_factor)
-            * r_over_03.max(0.08).powf(-0.14);
+            * (-0.14 * ln_r_t).exp();
         let cavity_heat = if polar_align > 0.72 && r_frac < 0.65 {
             cavity_heat_val
         } else {
@@ -1098,7 +1109,7 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
         let tt = (t_vir_boost * t_profile * cavity_heat * (s018_ln10 * rng.next_normal()).exp())
             .clamp(3.0e4, 3.5e8);
 
-        let met = (phys.z_norm * r_over_03.max(0.05).powf(phys.z_slope)
+        let met = (phys.z_norm * (phys.z_slope * ln_r_z).exp()
             * (s020_ln10 * rng.next_normal()).exp())
         .clamp(3.0e-3, 3.0);
 
@@ -1179,10 +1190,12 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
         let zz = r * cos_t;
 
         let r_over_03 = r_frac * inv_03;
-        let nh = (nh_warm_base * r_over_03.powf(-1.25) * (s032_ln10 * rng.next_normal()).exp())
+        let ln_r_over_03 = r_over_03.ln();
+        let ln_r_z = ln_r_over_03.max(-LN_10);
+        let nh = (nh_warm_base * (-1.25 * ln_r_over_03).exp() * (s032_ln10 * rng.next_normal()).exp())
             .clamp(2.0e-6, 0.08);
         let tt = (2.6e5 * (s022_ln10 * rng.next_normal()).exp()).clamp(6.0e4, 9.0e5);
-        let met = (met_warm_base * r_over_03.max(0.1).powf(z_slope_085)
+        let met = (met_warm_base * (z_slope_085 * ln_r_z).exp()
             * (s018_ln10 * rng.next_normal()).exp())
         .clamp(0.015, 2.8);
         let hsml = (hsml_warm_base * (0.5 + 1.0 * r_frac)).max(1.0);
@@ -1225,10 +1238,12 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
         let zz = r * dir_z;
 
         let r_over_03 = r_frac * inv_03;
-        let nh = (nh_bi_base * r_over_03.powf(-1.4) * (s030_ln10 * rng.next_normal()).exp())
+        let ln_r_over_03 = r_over_03.ln();
+        let ln_r_z = ln_r_over_03.max(-LN_10);
+        let nh = (nh_bi_base * (-1.4 * ln_r_over_03).exp() * (s030_ln10 * rng.next_normal()).exp())
             .clamp(3.0e-6, 0.05);
         let tt = (tt_bi_base * (s022_ln10 * rng.next_normal()).exp()).clamp(3.0e5, 4.0e8);
-        let met = (met_bi_base * r_over_03.max(0.1).powf(-0.22)
+        let met = (met_bi_base * (-0.22 * ln_r_z).exp()
             * (s016_ln10 * rng.next_normal()).exp())
         .clamp(0.05, 4.0);
         let hsml = (hsml_bi_base * (0.5 + 1.1 * r_frac)).max(1.0);
@@ -1682,6 +1697,7 @@ fn project_snapshot_matched(
 // Discrepancy Metrics: Pearson r, SSIM, RMSE, Phase-Space Wasserstein-1 (EMD)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn sorted_percentile(vals: &[f64], frac: f64) -> f64 {
     if vals.is_empty() {
         return 0.0;
@@ -1690,6 +1706,35 @@ fn sorted_percentile(vals: &[f64], frac: f64) -> f64 {
     s.sort_by(|a, b| a.total_cmp(b));
     let idx = ((s.len() - 1) as f64 * frac.clamp(0.0, 1.0)).round() as usize;
     s[idx]
+}
+
+/// Zero-allocation O(N) in-place percentile via quickselect (`select_nth_unstable_by`).
+fn select_percentile_in_place(vals: &mut [f64], frac: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let idx = ((vals.len() - 1) as f64 * frac.clamp(0.0, 1.0)).round() as usize;
+    let (_, nth, _) = vals.select_nth_unstable_by(idx, f64::total_cmp);
+    *nth
+}
+
+/// Zero-allocation O(N) in-place pair of percentiles (`frac_lo <= frac_hi`) in a single slice.
+fn select_two_percentiles_in_place(vals: &mut [f64], frac_lo: f64, frac_hi: f64) -> (f64, f64) {
+    if vals.is_empty() {
+        return (0.0, 0.0);
+    }
+    let last = (vals.len() - 1) as f64;
+    let idx_lo = (last * frac_lo.clamp(0.0, 1.0)).round() as usize;
+    let idx_hi = (last * frac_hi.clamp(0.0, 1.0)).round() as usize;
+    let (left, hi_val, _) = vals.select_nth_unstable_by(idx_hi, f64::total_cmp);
+    let hi = *hi_val;
+    let lo = if idx_lo == idx_hi {
+        hi
+    } else {
+        let (_, lo_val, _) = left.select_nth_unstable_by(idx_lo, f64::total_cmp);
+        *lo_val
+    };
+    (lo, hi)
 }
 
 fn compute_spatial_metrics(
@@ -1773,7 +1818,7 @@ fn compute_spatial_metrics(
         }
     };
 
-    let median_delta = sorted_percentile(&deltas, 0.5);
+    let median_delta = select_percentile_in_place(&mut deltas, 0.5);
     let (ks_d, ks_p) = two_sample_ks(&va, &vb);
 
     (pearson_r, ssim, rmse, mae, median_delta, ks_d, ks_p)
@@ -1792,6 +1837,7 @@ fn wasserstein_1d_grid(w_a: &[f64], w_b: &[f64], bin_width: f64) -> f64 {
 }
 
 /// Exact 1D Wasserstein-1 distance between two arbitrary weighted 1D distributions `[(x, w)]`.
+#[cfg(test)]
 fn wasserstein_1d_weighted(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -1807,11 +1853,20 @@ fn wasserstein_1d_weighted(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
             events.push((x, -w));
         }
     }
+    wasserstein_1d_from_events(&mut events)
+}
+
+/// Integrate exact 1D Wasserstein-1 from a pre-populated mutable `events` buffer (zero per-slice allocs).
+#[inline]
+fn wasserstein_1d_from_events(events: &mut [(f64, f64)]) -> f64 {
+    if events.len() < 2 {
+        return 0.0;
+    }
     events.sort_by(|u, v| u.0.total_cmp(&v.0));
 
     let mut cdf_diff = 0.0_f64;
     let mut w1 = 0.0_f64;
-    for i in 0..events.len().saturating_sub(1) {
+    for i in 0..(events.len() - 1) {
         cdf_diff += events[i].1;
         let dx = events[i + 1].0 - events[i].0;
         if dx > 0.0 {
@@ -1896,12 +1951,13 @@ fn compute_phase_space_diff(
     let w1_t = wasserstein_1d_grid(&marg_t_a, &marg_t_b, d_t);
 
     // 2D Sliced Wasserstein-1 (EMD) across 24 uniform directions on active support bins
-    let mut pts_a: Vec<(f64, f64, f64)> = Vec::new();
-    let mut pts_b: Vec<(f64, f64, f64)> = Vec::new();
+    let mut pts_a: Vec<(f64, f64, f64)> = Vec::with_capacity(n2 / 2);
+    let mut pts_b: Vec<(f64, f64, f64)> = Vec::with_capacity(n2 / 2);
     for by in 0..n_bins {
         let tc = PHASE_LOG_T_MIN + (by as f64 + 0.5) * d_t;
+        let row = by * n_bins;
         for bx in 0..n_bins {
-            let idx = by * n_bins + bx;
+            let idx = row + bx;
             let nhc = PHASE_LOG_NH_MIN + (bx as f64 + 0.5) * d_nh;
             if ha[idx] > 1.0e-12 {
                 pts_a.push((nhc, tc, ha[idx]));
@@ -1914,20 +1970,20 @@ fn compute_phase_space_diff(
 
     let n_slices = 24usize;
     let mut emd_sum = 0.0_f64;
-    let mut proj_a: Vec<(f64, f64)> = Vec::with_capacity(pts_a.len());
-    let mut proj_b: Vec<(f64, f64)> = Vec::with_capacity(pts_b.len());
-    for k in 0..n_slices {
-        let theta = (k as f64) * PI / (n_slices as f64);
-        let (st, ct) = theta.sin_cos();
-        proj_a.clear();
-        proj_b.clear();
-        for &(x, y, w) in &pts_a {
-            proj_a.push((x * ct + y * st, w));
+    if !pts_a.is_empty() && !pts_b.is_empty() {
+        let mut events: Vec<(f64, f64)> = Vec::with_capacity(pts_a.len() + pts_b.len());
+        let d_theta = PI / (n_slices as f64);
+        for k in 0..n_slices {
+            let (st, ct) = ((k as f64) * d_theta).sin_cos();
+            events.clear();
+            for &(x, y, w) in &pts_a {
+                events.push((x * ct + y * st, w));
+            }
+            for &(x, y, w) in &pts_b {
+                events.push((x * ct + y * st, -w));
+            }
+            emd_sum += wasserstein_1d_from_events(&mut events);
         }
-        for &(x, y, w) in &pts_b {
-            proj_b.push((x * ct + y * st, w));
-        }
-        emd_sum += wasserstein_1d_weighted(&proj_a, &proj_b);
     }
     // Scale by pi/2 so 2D Euclidean shift of delta produces EMD ~= delta
     let emd_2d = (emd_sum / (n_slices as f64)) * (PI * 0.5);
@@ -1966,6 +2022,7 @@ fn compute_phase_space_diff(
 
 /// Compute radial impact-parameter covering fraction comparison `f_c(b / R_200c)` for an ion
 /// directly from its matched `N×N` column-density maps.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_ion_covering_comparison(
     ion: &str,
@@ -2120,6 +2177,205 @@ fn compute_ion_covering_comparison(
     }
 }
 
+/// Fused single-pass covering fraction computation for all 4 CGM/ICM diagnostic ions
+/// (`H I`, `Mg II`, `C IV`, `O VI`), computing impact-parameter geometry `sqrt(u^2 + v^2)`
+/// and annulus indices once per pixel instead of 4x.
+#[allow(clippy::too_many_arguments)]
+fn compute_four_ion_covering_comparisons(
+    proj_a: &ProjectedBundle,
+    proj_b: &ProjectedBundle,
+    grid_size: usize,
+    scale_mode: CompareScaleMode,
+    half_extent: f64,
+    r200_a: f64,
+    r200_b: f64,
+) -> [IonCoveringComparison; 4] {
+    const N_ANNULI: usize = 10;
+    const ION_NAMES: [&str; 4] = ["HI", "MgII", "CIV", "OVI"];
+    const THRESHOLDS: [f64; 4] = [
+        COV_THRESH_HI,
+        COV_THRESH_MGII,
+        COV_THRESH_CIV,
+        COV_THRESH_OVI,
+    ];
+    let cols_a: [&[f32]; 4] = [
+        &proj_a.hi_col,
+        &proj_a.mgii_col,
+        &proj_a.civ_col,
+        &proj_a.ovi_col,
+    ];
+    let cols_b: [&[f32]; 4] = [
+        &proj_b.hi_col,
+        &proj_b.mgii_col,
+        &proj_b.civ_col,
+        &proj_b.ovi_col,
+    ];
+
+    let b_min = 0.05;
+    let b_max = 1.05;
+    let db = (b_max - b_min) / (N_ANNULI as f64);
+    let inv_db = 1.0 / db;
+    let pix_step = (2.0 * half_extent) / (grid_size as f64);
+    let inv_r200_a = 1.0 / r200_a.max(1.0);
+    let inv_r200_b = 1.0 / r200_b.max(1.0);
+    let is_virial = matches!(scale_mode, CompareScaleMode::Virial);
+
+    let mut tot_a = [0usize; N_ANNULI];
+    let mut tot_b = [0usize; N_ANNULI];
+    let mut det_a = [[0usize; N_ANNULI]; 4];
+    let mut det_b = [[0usize; N_ANNULI]; 4];
+
+    let mut inner_tot_a = 0usize;
+    let mut inner_tot_b = 0usize;
+    let mut vir_tot_a = 0usize;
+    let mut vir_tot_b = 0usize;
+    let mut inner_det_a = [0usize; 4];
+    let mut inner_det_b = [0usize; 4];
+    let mut vir_det_a = [0usize; 4];
+    let mut vir_det_b = [0usize; 4];
+
+    for py in 0..grid_size {
+        let v = half_extent - (py as f64 + 0.5) * pix_step;
+        let v2 = v * v;
+        let row = py * grid_size;
+        for px in 0..grid_size {
+            let u = -half_extent + (px as f64 + 0.5) * pix_step;
+            let b_units = (u * u + v2).sqrt();
+            let b_norm_a = if is_virial { b_units } else { b_units * inv_r200_a };
+            let b_norm_b = if is_virial { b_units } else { b_units * inv_r200_b };
+            let idx = row + px;
+
+            let in_ann_a = b_norm_a >= b_min && b_norm_a < b_max;
+            let in_ann_b = b_norm_b >= b_min && b_norm_b < b_max;
+            let in_inner_a = (0.05..=0.50).contains(&b_norm_a);
+            let in_inner_b = (0.05..=0.50).contains(&b_norm_b);
+            let in_vir_a = (0.05..=1.00).contains(&b_norm_a);
+            let in_vir_b = (0.05..=1.00).contains(&b_norm_b);
+
+            if !(in_ann_a || in_ann_b || in_inner_a || in_inner_b || in_vir_a || in_vir_b) {
+                continue;
+            }
+
+            let bi_a = if in_ann_a {
+                let bi = (((b_norm_a - b_min) * inv_db).floor() as usize).min(N_ANNULI - 1);
+                tot_a[bi] += 1;
+                Some(bi)
+            } else {
+                None
+            };
+            let bi_b = if in_ann_b {
+                let bi = (((b_norm_b - b_min) * inv_db).floor() as usize).min(N_ANNULI - 1);
+                tot_b[bi] += 1;
+                Some(bi)
+            } else {
+                None
+            };
+            if in_inner_a {
+                inner_tot_a += 1;
+            }
+            if in_inner_b {
+                inner_tot_b += 1;
+            }
+            if in_vir_a {
+                vir_tot_a += 1;
+            }
+            if in_vir_b {
+                vir_tot_b += 1;
+            }
+
+            for m in 0..4 {
+                let thresh = THRESHOLDS[m];
+                let hit_a = (cols_a[m][idx] as f64) >= thresh;
+                let hit_b = (cols_b[m][idx] as f64) >= thresh;
+                if hit_a {
+                    if let Some(bi) = bi_a {
+                        det_a[m][bi] += 1;
+                    }
+                    if in_inner_a {
+                        inner_det_a[m] += 1;
+                    }
+                    if in_vir_a {
+                        vir_det_a[m] += 1;
+                    }
+                }
+                if hit_b {
+                    if let Some(bi) = bi_b {
+                        det_b[m][bi] += 1;
+                    }
+                    if in_inner_b {
+                        inner_det_b[m] += 1;
+                    }
+                    if in_vir_b {
+                        vir_det_b[m] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    std::array::from_fn(|m| {
+        let mut bins = Vec::with_capacity(N_ANNULI);
+        for i in 0..N_ANNULI {
+            let b_mid = b_min + (i as f64 + 0.5) * db;
+            let fc_a = if tot_a[i] > 0 {
+                det_a[m][i] as f64 / tot_a[i] as f64
+            } else {
+                0.0
+            };
+            let fc_b = if tot_b[i] > 0 {
+                det_b[m][i] as f64 / tot_b[i] as f64
+            } else {
+                0.0
+            };
+            let (a_lo, a_hi) = wilson_ci68(det_a[m][i], tot_a[i]);
+            let (b_lo, b_hi) = wilson_ci68(det_b[m][i], tot_b[i]);
+            bins.push(CoveringFractionBin {
+                b_over_r200: b_mid,
+                fc_a,
+                fc_a_lo: a_lo,
+                fc_a_hi: a_hi,
+                fc_b,
+                fc_b_lo: b_lo,
+                fc_b_hi: b_hi,
+                delta_fc: fc_a - fc_b,
+                n_pix_a: tot_a[i],
+                n_pix_b: tot_b[i],
+            });
+        }
+        let fc_inner_a = if inner_tot_a > 0 {
+            inner_det_a[m] as f64 / inner_tot_a as f64
+        } else {
+            0.0
+        };
+        let fc_inner_b = if inner_tot_b > 0 {
+            inner_det_b[m] as f64 / inner_tot_b as f64
+        } else {
+            0.0
+        };
+        let fc_virial_a = if vir_tot_a > 0 {
+            vir_det_a[m] as f64 / vir_tot_a as f64
+        } else {
+            0.0
+        };
+        let fc_virial_b = if vir_tot_b > 0 {
+            vir_det_b[m] as f64 / vir_tot_b as f64
+        } else {
+            0.0
+        };
+        IonCoveringComparison {
+            ion: ION_NAMES[m].to_string(),
+            threshold_log_n: THRESHOLDS[m],
+            fc_inner_a,
+            fc_inner_b,
+            delta_fc_inner: fc_inner_a - fc_inner_b,
+            fc_virial_a,
+            fc_virial_b,
+            delta_fc_virial: fc_virial_a - fc_virial_b,
+            bins,
+        }
+    })
+}
+
 /// Compute CGM halo gas mass (`0.1 < r/R_200c < 1.0`), central entropy `K_0`, and
 /// Cold/Warm/Hot phase mass fractions directly from 3D gas cells.
 fn compute_cgm_budget(snap: &GasSnapshot, r200c_kpc: f64) -> (f64, f64, f64, f64, f64) {
@@ -2168,7 +2424,7 @@ fn compute_cgm_budget(snap: &GasSnapshot, r200c_kpc: f64) -> (f64, f64, f64, f64
     let k0 = if k0_samples.is_empty() {
         15.0
     } else {
-        sorted_percentile(&k0_samples, 0.5)
+        select_percentile_in_place(&mut k0_samples, 0.5)
     };
     (m_cgm, k0, f_cool, f_warm, f_hot)
 }
@@ -2253,7 +2509,7 @@ pub fn compare_two_snapshots(
         let frac = if d.abs() < 1.0e-7 {
             0.0_f32
         } else {
-            (10.0_f64.powf((d as f64).clamp(-6.0, 6.0)) - 1.0).clamp(-5.0, 5.0) as f32
+            (((d as f64).clamp(-6.0, 6.0) * LN_10).exp() - 1.0).clamp(-5.0, 5.0) as f32
         };
         frac_residual_map.push(frac);
 
@@ -2268,17 +2524,20 @@ pub fn compare_two_snapshots(
         }
     }
 
-    let a_min = sorted_percentile(&valid_a_vals, 0.02) as f32;
-    let a_max = sorted_percentile(&valid_a_vals, 0.99) as f32;
-    let b_min = sorted_percentile(&valid_b_vals, 0.02) as f32;
-    let b_max = sorted_percentile(&valid_b_vals, 0.99) as f32;
+    let (a_min_f64, a_max_f64) = select_two_percentiles_in_place(&mut valid_a_vals, 0.02, 0.99);
+    let (b_min_f64, b_max_f64) = select_two_percentiles_in_place(&mut valid_b_vals, 0.02, 0.99);
+    let a_min = a_min_f64 as f32;
+    let a_max = a_max_f64 as f32;
+    let b_min = b_min_f64 as f32;
+    let b_max = b_max_f64 as f32;
     let mut shared_min = a_min.min(b_min);
     let mut shared_max = a_max.max(b_max);
     if (shared_max - shared_min).abs() < 0.2 {
         shared_min -= 0.5;
         shared_max += 0.5;
     }
-    let residual_abs_max = (sorted_percentile(&abs_deltas, 0.985) as f32).clamp(0.25, 4.0);
+    let residual_abs_max =
+        (select_percentile_in_place(&mut abs_deltas, 0.985) as f32).clamp(0.25, 4.0);
 
     let (pearson_r, ssim, rmse_dex, mae_dex, median_delta_dex, ks_stat_field, ks_p_field) =
         compute_spatial_metrics(
@@ -2391,45 +2650,10 @@ pub fn compare_two_snapshots(
     let (ks_stat_nh, ks_p_nh) = two_sample_ks(&nh_rad_a, &nh_rad_b);
     let (ks_stat_temp, ks_p_temp) = two_sample_ks(&t_rad_a, &t_rad_b);
 
-    // Covering fraction comparisons for H I, Mg II, C IV, O VI
-    let cov_hi = compute_ion_covering_comparison(
-        "HI",
-        COV_THRESH_HI,
-        &proj_a.hi_col,
-        &proj_b.hi_col,
-        grid_size,
-        req.scale_mode,
-        half_extent,
-        meta_a.r200c_kpc,
-        meta_b.r200c_kpc,
-    );
-    let cov_mgii = compute_ion_covering_comparison(
-        "MgII",
-        COV_THRESH_MGII,
-        &proj_a.mgii_col,
-        &proj_b.mgii_col,
-        grid_size,
-        req.scale_mode,
-        half_extent,
-        meta_a.r200c_kpc,
-        meta_b.r200c_kpc,
-    );
-    let cov_civ = compute_ion_covering_comparison(
-        "CIV",
-        COV_THRESH_CIV,
-        &proj_a.civ_col,
-        &proj_b.civ_col,
-        grid_size,
-        req.scale_mode,
-        half_extent,
-        meta_a.r200c_kpc,
-        meta_b.r200c_kpc,
-    );
-    let cov_ovi = compute_ion_covering_comparison(
-        "OVI",
-        COV_THRESH_OVI,
-        &proj_a.ovi_col,
-        &proj_b.ovi_col,
+    // Covering fraction comparisons for H I, Mg II, C IV, O VI in a single fused geometry pass
+    let [cov_hi, cov_mgii, cov_civ, cov_ovi] = compute_four_ion_covering_comparisons(
+        &proj_a,
+        &proj_b,
         grid_size,
         req.scale_mode,
         half_extent,
@@ -2957,5 +3181,129 @@ mod tests {
         assert!(resp.csv_summary.contains("r_over_r200,log_ne_A"));
         assert!(resp.apj_latex.contains("\\begin{deluxetable}{lccc}"));
         assert!(resp.apj_latex.contains("\\end{deluxetable}"));
+    }
+
+    #[test]
+    fn wave110b_multisim_compare_golden_parity() {
+        // 1. O(N) in-place percentile selection exact parity vs full-sort reference
+        let sample: Vec<f64> = (0..257)
+            .map(|i| ((i * 73 + 19) % 257) as f64 * 0.13 - 10.0)
+            .collect();
+        let mut s1 = sample.clone();
+        assert_eq!(
+            select_percentile_in_place(&mut s1, 0.5),
+            sorted_percentile(&sample, 0.5)
+        );
+        let mut s2 = sample.clone();
+        let (p02, p99) = select_two_percentiles_in_place(&mut s2, 0.02, 0.99);
+        assert_eq!(p02, sorted_percentile(&sample, 0.02));
+        assert_eq!(p99, sorted_percentile(&sample, 0.99));
+
+        // 2. Zero-alloc Wasserstein-1 event buffer exact parity vs wasserstein_1d_weighted
+        let a = vec![(0.1, 0.25), (0.5, 0.45), (1.2, 0.30)];
+        let b = vec![(0.2, 0.40), (0.9, 0.35), (1.6, 0.25)];
+        let ref_w1 = wasserstein_1d_weighted(&a, &b);
+        let mut ev = Vec::with_capacity(a.len() + b.len());
+        for &(x, w) in &a {
+            ev.push((x, w));
+        }
+        for &(x, w) in &b {
+            ev.push((x, -w));
+        }
+        let fast_w1 = wasserstein_1d_from_events(&mut ev);
+        assert!((fast_w1 - ref_w1).abs() <= 1.0e-12 * ref_w1.abs().max(1.0));
+
+        // 3. Fused 4-ion covering-fraction pass exact parity vs 4 individual passes
+        let (snap_a, meta_a) = synthesize_suite_snapshot(&SimTargetSpec::preset_tng50_488530());
+        let (snap_b, meta_b) = synthesize_suite_snapshot(&SimTargetSpec::preset_fire2_m12i());
+        let basis = camera_basis_from_angles(0.0, 0.0);
+        let grid_size = 48usize;
+        let half_extent = 1.15;
+        let proj_a = project_snapshot_matched(
+            &snap_a,
+            meta_a.r200c_kpc,
+            CompareField::NH,
+            CompareScaleMode::Virial,
+            half_extent,
+            grid_size,
+            basis,
+        );
+        let proj_b = project_snapshot_matched(
+            &snap_b,
+            meta_b.r200c_kpc,
+            CompareField::NH,
+            CompareScaleMode::Virial,
+            half_extent,
+            grid_size,
+            basis,
+        );
+        let fused = compute_four_ion_covering_comparisons(
+            &proj_a,
+            &proj_b,
+            grid_size,
+            CompareScaleMode::Virial,
+            half_extent,
+            meta_a.r200c_kpc,
+            meta_b.r200c_kpc,
+        );
+        let refs = [
+            compute_ion_covering_comparison(
+                "HI",
+                COV_THRESH_HI,
+                &proj_a.hi_col,
+                &proj_b.hi_col,
+                grid_size,
+                CompareScaleMode::Virial,
+                half_extent,
+                meta_a.r200c_kpc,
+                meta_b.r200c_kpc,
+            ),
+            compute_ion_covering_comparison(
+                "MgII",
+                COV_THRESH_MGII,
+                &proj_a.mgii_col,
+                &proj_b.mgii_col,
+                grid_size,
+                CompareScaleMode::Virial,
+                half_extent,
+                meta_a.r200c_kpc,
+                meta_b.r200c_kpc,
+            ),
+            compute_ion_covering_comparison(
+                "CIV",
+                COV_THRESH_CIV,
+                &proj_a.civ_col,
+                &proj_b.civ_col,
+                grid_size,
+                CompareScaleMode::Virial,
+                half_extent,
+                meta_a.r200c_kpc,
+                meta_b.r200c_kpc,
+            ),
+            compute_ion_covering_comparison(
+                "OVI",
+                COV_THRESH_OVI,
+                &proj_a.ovi_col,
+                &proj_b.ovi_col,
+                grid_size,
+                CompareScaleMode::Virial,
+                half_extent,
+                meta_a.r200c_kpc,
+                meta_b.r200c_kpc,
+            ),
+        ];
+        for (got, expected) in fused.iter().zip(refs.iter()) {
+            assert_eq!(got.ion, expected.ion);
+            assert!((got.fc_inner_a - expected.fc_inner_a).abs() <= 1.0e-12);
+            assert!((got.fc_inner_b - expected.fc_inner_b).abs() <= 1.0e-12);
+            assert!((got.fc_virial_a - expected.fc_virial_a).abs() <= 1.0e-12);
+            assert!((got.fc_virial_b - expected.fc_virial_b).abs() <= 1.0e-12);
+            for (gb, eb) in got.bins.iter().zip(expected.bins.iter()) {
+                assert_eq!(gb.n_pix_a, eb.n_pix_a);
+                assert_eq!(gb.n_pix_b, eb.n_pix_b);
+                assert!((gb.fc_a - eb.fc_a).abs() <= 1.0e-12);
+                assert!((gb.fc_b - eb.fc_b).abs() <= 1.0e-12);
+            }
+        }
     }
 }
