@@ -630,17 +630,18 @@ fn agn_torus_nu(lambda_rest_um: f64) -> f64 {
 }
 
 /// Precomputed age- and metallicity-dependent properties for a single SSP quadrature bin,
-/// hoisted out of the wavelength/node loop so 8+ transcendentals are evaluated once per
-/// likelihood call instead of `3 * N_bands` times.
+/// hoisted out of the wavelength/node loop so 8+ transcendentals and Planck prefactors
+/// (`l_bol_cgs * f * PLANCK_NORM_CONST * (h/kT)^4`) are evaluated once per likelihood call
+/// instead of `3 * N_bands` times.
 #[derive(Debug, Clone, Copy, Default)]
 struct SspBinProps {
     is_young: bool,
-    /// `mass_weight * l_bol_per_msun * L_SUN_CGS`
-    l_bol_cgs: f64,
     h_over_kt_ms: f64,
     h_over_kt_rgb: f64,
-    f_ms: f64,
-    f_rgb: f64,
+    /// `l_bol_cgs * f_ms * PLANCK_NORM_CONST * h_over_kt_ms^4`
+    ms_planck_coeff: f64,
+    /// `l_bol_cgs * f_rgb * PLANCK_NORM_CONST * h_over_kt_rgb^4`
+    rgb_planck_coeff: f64,
     break_amp: f64,
     /// `0.22 * h_bump_age`
     h_bump_age_scaled: f64,
@@ -659,45 +660,33 @@ struct SfhQuadrature {
 
 const PLANCK_NORM_CONST: f64 = 15.0 / (PI * PI * PI * PI);
 
-#[inline]
-fn normalized_planck_nu_fast(nu_rest: f64, h_over_kt: f64) -> f64 {
-    let x = h_over_kt * nu_rest;
-    if x > 700.0 || x <= 1.0e-10 {
-        return 0.0;
-    }
-    let exp_m1 = x.exp_m1();
-    if exp_m1 <= 0.0 {
-        return 0.0;
-    }
-    PLANCK_NORM_CONST * h_over_kt * (x * x * x) / exp_m1
-}
-
 fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: f64) -> SfhQuadrature {
     // 10-point Gauss-Legendre nodes/weights on [0, 1], mapped with power-law spacing
-    // u -> s = u^2 so young populations (small t_ssp) are finely resolved!
-    const GL_X: [f64; 10] = [
-        0.013_046_735_741_414_14,
-        0.067_468_316_655_507_75,
-        0.160_295_215_850_487_8,
-        0.283_302_302_935_376_4,
-        0.425_562_830_509_184_4,
-        0.574_437_169_490_815_6,
-        0.716_697_697_064_623_6,
-        0.839_704_784_149_512_2,
-        0.932_531_683_344_492_3,
-        0.986_953_264_258_585_9,
+    // u -> s = u^2 so young populations (small t_ssp) are finely resolved.
+    // Pre-squared `GL_S = u^2` and Jacobian-weighted `GL_2XW = 2*u*w` avoid per-call multiplies.
+    const GL_S: [f64; 10] = [
+        0.013_046_735_741_414_14 * 0.013_046_735_741_414_14,
+        0.067_468_316_655_507_75 * 0.067_468_316_655_507_75,
+        0.160_295_215_850_487_8 * 0.160_295_215_850_487_8,
+        0.283_302_302_935_376_4 * 0.283_302_302_935_376_4,
+        0.425_562_830_509_184_4 * 0.425_562_830_509_184_4,
+        0.574_437_169_490_815_6 * 0.574_437_169_490_815_6,
+        0.716_697_697_064_623_6 * 0.716_697_697_064_623_6,
+        0.839_704_784_149_512_2 * 0.839_704_784_149_512_2,
+        0.932_531_683_344_492_3 * 0.932_531_683_344_492_3,
+        0.986_953_264_258_585_9 * 0.986_953_264_258_585_9,
     ];
-    const GL_W: [f64; 10] = [
-        0.033_335_672_154_344_07,
-        0.074_725_674_575_290_3,
-        0.109_543_181_257_991_02,
-        0.134_633_359_654_998_18,
-        0.147_762_112_357_376_44,
-        0.147_762_112_357_376_44,
-        0.134_633_359_654_998_18,
-        0.109_543_181_257_991_02,
-        0.074_725_674_575_290_3,
-        0.033_335_672_154_344_07,
+    const GL_2XW: [f64; 10] = [
+        2.0 * 0.013_046_735_741_414_14 * 0.033_335_672_154_344_07,
+        2.0 * 0.067_468_316_655_507_75 * 0.074_725_674_575_290_3,
+        2.0 * 0.160_295_215_850_487_8 * 0.109_543_181_257_991_02,
+        2.0 * 0.283_302_302_935_376_4 * 0.134_633_359_654_998_18,
+        2.0 * 0.425_562_830_509_184_4 * 0.147_762_112_357_376_44,
+        2.0 * 0.574_437_169_490_815_6 * 0.147_762_112_357_376_44,
+        2.0 * 0.716_697_697_064_623_6 * 0.134_633_359_654_998_18,
+        2.0 * 0.839_704_784_149_512_2 * 0.109_543_181_257_991_02,
+        2.0 * 0.932_531_683_344_492_3 * 0.074_725_674_575_290_3,
+        2.0 * 0.986_953_264_258_585_9 * 0.033_335_672_154_344_07,
     ];
 
     let age = age_gyr.max(0.01);
@@ -711,13 +700,9 @@ fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: 
     let mut w_sum = 0.0;
 
     for i in 0..10 {
-        let u = GL_X[i];
-        let s = u * u; // t_ssp / age
-        let ds_du = 2.0 * u;
-        let t_ssp = (s * age).max(0.002);
+        let t_ssp = (GL_S[i] * age).max(0.002);
         let t_form = (age - t_ssp).max(0.0);
-        let sfr_unnorm = t_form * (-t_form * inv_tau).exp();
-        let w = sfr_unnorm * ds_du * GL_W[i];
+        let w = t_form * (-t_form * inv_tau).exp() * GL_2XW[i];
         ssp_ages[i] = t_ssp;
         raw_w[i] = w;
         w_sum += w;
@@ -755,17 +740,23 @@ fn build_sfh_quadrature(log_mstar: f64, age_gyr: f64, tau_gyr: f64, log_z_zsun: 
         let t_ms = (t_ms_prefactor * (-0.26 * ln_t).exp()).clamp(3_900.0, 34_000.0);
         let t_rgb = (z_t_rgb * (1.0 - 0.04 * log_t.clamp(-2.0, 1.1))).clamp(2_850.0, 4_100.0);
         let f_rgb = (0.12 + 0.56 / (1.0 + (-2.4 * (log_t + 0.85)).exp())).clamp(0.08, 0.72);
+        let f_ms = 1.0 - f_rgb;
         let break_amp = (0.15 + 0.52 / (1.0 + (-2.2 * (log_t + 0.55)).exp()) + z_break)
             .clamp(0.05, 0.82);
         let h_bump_age = 1.0 / (1.0 + (-3.0 * (log_t + 1.0)).exp());
 
+        let h_over_kt_ms = H_OVER_K / t_ms;
+        let h_over_kt_rgb = H_OVER_K / t_rgb;
+        let h_ms2 = h_over_kt_ms * h_over_kt_ms;
+        let h_rgb2 = h_over_kt_rgb * h_over_kt_rgb;
+        let l_bol_planck = l_bol_cgs * PLANCK_NORM_CONST;
+
         bins[i] = SspBinProps {
             is_young: t <= 0.01,
-            l_bol_cgs,
-            h_over_kt_ms: H_OVER_K / t_ms,
-            h_over_kt_rgb: H_OVER_K / t_rgb,
-            f_ms: 1.0 - f_rgb,
-            f_rgb,
+            h_over_kt_ms,
+            h_over_kt_rgb,
+            ms_planck_coeff: l_bol_planck * f_ms * (h_ms2 * h_ms2),
+            rgb_planck_coeff: l_bol_planck * f_rgb * (h_rgb2 * h_rgb2),
             break_amp,
             h_bump_age_scaled: 0.22 * h_bump_age,
         };
@@ -820,6 +811,7 @@ fn evaluate_sed_flux_components_with_quad(
     let atten_young = (neg_04_av_ln10 * a_ratio_young).exp();
 
     let nu_rest = C_LIGHT_CGS / (lam_rest * 1.0e-4);
+    let nu_rest3 = nu_rest * nu_rest * nu_rest;
     let step_4000 = 1.0 / (1.0 + ((lam_rest - 0.388) / 0.018).exp());
     let h_bump_gauss = (-0.5 * ((lam_rest - 1.62) / 0.28).powi(2)).exp();
     let uv_scale = if lam_rest < 0.45 {
@@ -833,18 +825,39 @@ fn evaluate_sed_flux_components_with_quad(
     let mut l_nu_young = 0.0;
     let mut l_nu_old = 0.0;
     for bin in &quad.bins {
-        let shape = (bin.f_ms * normalized_planck_nu_fast(nu_rest, bin.h_over_kt_ms)
-            + bin.f_rgb * normalized_planck_nu_fast(nu_rest, bin.h_over_kt_rgb))
+        let x_ms = bin.h_over_kt_ms * nu_rest;
+        let p_ms = if x_ms > 1.0e-10 && x_ms <= 700.0 {
+            let em1 = x_ms.exp_m1();
+            if em1 > 0.0 {
+                bin.ms_planck_coeff / em1
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let x_rgb = bin.h_over_kt_rgb * nu_rest;
+        let p_rgb = if x_rgb > 1.0e-10 && x_rgb <= 700.0 {
+            let em1 = x_rgb.exp_m1();
+            if em1 > 0.0 {
+                bin.rgb_planck_coeff / em1
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let contrib = (p_ms + p_rgb)
             * (1.0 - bin.break_amp * step_4000)
             * (1.0 + bin.h_bump_age_scaled * h_bump_gauss);
-        let contrib = bin.l_bol_cgs * shape;
         if bin.is_young {
             l_nu_young += contrib;
         } else {
             l_nu_old += contrib;
         }
     }
-    let l_nu_stellar = (l_nu_young * atten_young + l_nu_old * atten_old) * uv_scale * lyman_scale;
+    let l_nu_stellar =
+        (l_nu_young * atten_young + l_nu_old * atten_old) * (uv_scale * lyman_scale * nu_rest3);
 
     // 2. Energy-balanced dust re-emission (approximate absorbed fraction from A_V)
     let f_abs = (1.0 - (-0.75 * params.a_v.max(0.0)).exp()).clamp(0.0, 0.96);
@@ -1354,8 +1367,8 @@ fn theta_to_params(theta: &[f64; 6], include_agn: bool) -> SedModelParams {
 /// Precomputed invariant quantities for a single wavelength / passband quadrature node.
 #[derive(Debug, Clone, Copy)]
 struct PrecomputedBandNode {
-    weight: f64,
     nu_rest: f64,
+    nu_rest3: f64,
     step_4000: f64,
     uv_weight: f64,
     h_bump_gauss: f64,
@@ -1367,6 +1380,7 @@ struct PrecomputedBandNode {
     agn_nu: f64,
     igm_t: f64,
     geom: f64,
+    weighted_geom: f64,
 }
 
 impl PrecomputedBandNode {
@@ -1384,6 +1398,7 @@ impl PrecomputedBandNode {
         let lam_obs_safe = lam_obs.max(0.05);
         let lam_rest = lam_obs_safe / zp1;
         let nu_rest = C_LIGHT_CGS / (lam_rest.max(0.01) * 1.0e-4);
+        let nu_rest3 = nu_rest * nu_rest * nu_rest;
         let step_4000 = 1.0 / (1.0 + ((lam_rest - 0.388) / 0.018).exp());
         let uv_weight = if lam_rest < 0.45 {
             ((0.45 - lam_rest) / 0.30).clamp(0.0, 1.0)
@@ -1404,8 +1419,8 @@ impl PrecomputedBandNode {
         };
         let geom = (zp1 * igm_t) * inv_area;
         Self {
-            weight,
             nu_rest,
+            nu_rest3,
             step_4000,
             uv_weight,
             h_bump_gauss,
@@ -1417,6 +1432,7 @@ impl PrecomputedBandNode {
             agn_nu,
             igm_t,
             geom,
+            weighted_geom: weight * geom,
         }
     }
 }
@@ -1454,9 +1470,9 @@ impl SedEvalContext {
     }
 }
 
-/// Evaluate `(f_stellar, f_dust, f_agn)` in uJy at a precomputed wavelength node.
+/// Evaluate raw rest-frame `(l_nu_stellar, l_nu_dust, l_nu_agn)` at a precomputed node.
 #[inline]
-fn eval_node_components(
+fn eval_node_lnu(
     node: &PrecomputedBandNode,
     ctx: &SedEvalContext,
     quad: &SfhQuadrature,
@@ -1468,11 +1484,11 @@ fn eval_node_components(
         (ctx.neg_04_av_ln10 * node.a_ratio_young).exp()
     };
 
-    // Node-level UV blanketing & Lyman break apply identically across all 10 SSP bins
+    // Node-level UV blanketing, Lyman break, and hoisted nu_rest^3 apply identically across all 10 SSP bins
     let node_uv_scale = if node.uv_weight > 0.0 {
-        (ctx.uv_z_coeff * node.uv_weight).exp() * node.lyman_scale
+        (ctx.uv_z_coeff * node.uv_weight).exp() * (node.lyman_scale * node.nu_rest3)
     } else {
-        node.lyman_scale
+        node.lyman_scale * node.nu_rest3
     };
 
     let mut l_nu_young = 0.0;
@@ -1482,11 +1498,31 @@ fn eval_node_components(
     let h_bump_gauss = node.h_bump_gauss;
 
     for bin in &quad.bins {
-        let shape = (bin.f_ms * normalized_planck_nu_fast(nu_rest, bin.h_over_kt_ms)
-            + bin.f_rgb * normalized_planck_nu_fast(nu_rest, bin.h_over_kt_rgb))
+        let x_ms = bin.h_over_kt_ms * nu_rest;
+        let p_ms = if x_ms > 1.0e-10 && x_ms <= 700.0 {
+            let em1 = x_ms.exp_m1();
+            if em1 > 0.0 {
+                bin.ms_planck_coeff / em1
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let x_rgb = bin.h_over_kt_rgb * nu_rest;
+        let p_rgb = if x_rgb > 1.0e-10 && x_rgb <= 700.0 {
+            let em1 = x_rgb.exp_m1();
+            if em1 > 0.0 {
+                bin.rgb_planck_coeff / em1
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let contrib = (p_ms + p_rgb)
             * (1.0 - bin.break_amp * step_4000)
             * (1.0 + bin.h_bump_age_scaled * h_bump_gauss);
-        let contrib = bin.l_bol_cgs * shape;
         if bin.is_young {
             l_nu_young += contrib;
         } else {
@@ -1501,8 +1537,19 @@ fn eval_node_components(
     } else {
         0.0
     };
+    (l_nu_stellar, l_nu_dust, l_nu_agn)
+}
+
+/// Evaluate `(f_stellar, f_dust, f_agn)` in uJy at a precomputed wavelength node.
+#[inline]
+fn eval_node_components(
+    node: &PrecomputedBandNode,
+    ctx: &SedEvalContext,
+    quad: &SfhQuadrature,
+) -> (f64, f64, f64) {
+    let (ls, ld, la) = eval_node_lnu(node, ctx, quad);
     let g = node.geom;
-    (l_nu_stellar * g, l_nu_dust * g, l_nu_agn * g)
+    (ls * g, ld * g, la * g)
 }
 
 /// Precomputed per-band table holding all redshift/dust-law/IGM/filter invariants across MCMC.
@@ -1577,8 +1624,8 @@ fn predict_band_flux_precomputed(
 ) -> f64 {
     let mut flux = 0.0;
     for node in &band.nodes {
-        let (fs, fd, fa) = eval_node_components(node, ctx, quad);
-        flux += node.weight * (fs + fd + fa);
+        let (ls, ld, la) = eval_node_lnu(node, ctx, quad);
+        flux += (ls + ld + la) * node.weighted_geom;
     }
     flux
 }
@@ -1833,8 +1880,12 @@ fn summarize_parameter(
     chains: &[Vec<f64>],
     map_value: f64,
 ) -> SedPosteriorSummary {
-    let mut all: Vec<f64> = chains.iter().flat_map(|c| c.iter().copied()).collect();
-    all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let total_len: usize = chains.iter().map(Vec::len).sum();
+    let mut all = Vec::with_capacity(total_len);
+    for c in chains {
+        all.extend_from_slice(c);
+    }
+    all.sort_unstable_by(|a, b| a.total_cmp(b));
     let n = all.len().max(1) as f64;
     let mean = all.iter().sum::<f64>() / n;
     let var = all.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / n;
@@ -2225,9 +2276,10 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
     let best_ctx = SedEvalContext::new(&best_fit, &best_quad);
 
     let n_wave = 120usize;
-    let log_lmin = 0.11_f64.log10();
-    let log_lmax = 30.0_f64.log10();
+    let ln_lmin = 0.11_f64.ln();
+    let d_ln_l = (30.0_f64.ln() - ln_lmin) / ((n_wave - 1) as f64);
     let zp1 = 1.0 + redshift.max(0.0);
+    let inv_zp1 = 1.0 / (1.0 + redshift);
     let t_dust_k = (26.0 + 4.0 * redshift.min(5.0)).clamp(24.0, 50.0);
     let inv_area = 1.0 / (4.0 * PI * dl_cm * dl_cm * UJY_TO_CGS);
     let dust_law = req.dust_law;
@@ -2235,44 +2287,46 @@ pub fn run_sed_mcmc(req: &SedFitterRequest) -> Result<SedFitterResult, String> {
 
     let sed_curve: Vec<SedCurvePoint> = (0..n_wave)
         .into_par_iter()
-        .map(|i| {
-            let frac = (i as f64) / ((n_wave - 1) as f64);
-            let lam_obs = 10.0_f64.powf(log_lmin + frac * (log_lmax - log_lmin));
-            let node = PrecomputedBandNode::new(
-                lam_obs, 1.0, redshift, zp1, t_dust_k, dust_law, apply_igm, inv_area,
-            );
-            let (fs, fd, fa) = eval_node_components(&node, &best_ctx, &best_quad);
-            let f_tot = fs + fd + fa;
+        .map_init(
+            || Vec::with_capacity(env_draws.len()),
+            |env_buf, i| {
+                let lam_obs = (ln_lmin + (i as f64) * d_ln_l).exp();
+                let node = PrecomputedBandNode::new(
+                    lam_obs, 1.0, redshift, zp1, t_dust_k, dust_law, apply_igm, inv_area,
+                );
+                let (fs, fd, fa) = eval_node_components(&node, &best_ctx, &best_quad);
+                let f_tot = fs + fd + fa;
 
-            let mut env_buf = Vec::with_capacity(env_draws.len());
-            for (ctx, q) in &env_draws {
-                let (es, ed, ea) = eval_node_components(&node, ctx, q);
-                env_buf.push(es + ed + ea);
-            }
-            env_buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let p16 = if env_buf.is_empty() {
-                f_tot
-            } else {
-                quantile_sorted(&env_buf, 0.16)
-            };
-            let p84 = if env_buf.is_empty() {
-                f_tot
-            } else {
-                quantile_sorted(&env_buf, 0.84)
-            };
+                env_buf.clear();
+                for (ctx, q) in &env_draws {
+                    let (es, ed, ea) = eval_node_lnu(&node, ctx, q);
+                    env_buf.push((es + ed + ea) * node.geom);
+                }
+                env_buf.sort_unstable_by(|a, b| a.total_cmp(b));
+                let p16 = if env_buf.is_empty() {
+                    f_tot
+                } else {
+                    quantile_sorted(env_buf, 0.16)
+                };
+                let p84 = if env_buf.is_empty() {
+                    f_tot
+                } else {
+                    quantile_sorted(env_buf, 0.84)
+                };
 
-            SedCurvePoint {
-                lambda_obs_um: lam_obs,
-                lambda_rest_um: lam_obs / (1.0 + redshift),
-                flux_total_ujy: f_tot,
-                flux_stellar_ujy: fs,
-                flux_dust_ujy: fd,
-                flux_agn_ujy: fa,
-                flux_p16_ujy: p16,
-                flux_p84_ujy: p84,
-                igm_transmission: node.igm_t,
-            }
-        })
+                SedCurvePoint {
+                    lambda_obs_um: lam_obs,
+                    lambda_rest_um: lam_obs * inv_zp1,
+                    flux_total_ujy: f_tot,
+                    flux_stellar_ujy: fs,
+                    flux_dust_ujy: fd,
+                    flux_agn_ujy: fa,
+                    flux_p16_ujy: p16,
+                    flux_p84_ujy: p84,
+                    igm_transmission: node.igm_t,
+                }
+            },
+        )
         .collect();
 
     let dof = bands.len().saturating_sub(dim).max(1);
@@ -2990,5 +3044,63 @@ mod tests {
                 / q11.total_bol_lum_cgs
                 <= 1.0e-12
         );
+    }
+
+    #[test]
+    fn test_wave108c_sed_fitter_perf_golden_parity() {
+        let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1e-30) };
+
+        // 1. Pre-folded Planck coefficient + hoisted nu_rest^3 parity vs direct evaluation
+        let params = SedModelParams {
+            log_mstar: 10.4,
+            age_gyr: 2.1,
+            tau_gyr: 0.8,
+            log_z_zsun: -0.15,
+            a_v: 0.65,
+            f_agn: 0.18,
+        };
+        let z = 1.8;
+        let dl_cm = luminosity_distance_mpc(z) * 3.085_677_581_491_367e24;
+        let quad = build_sfh_quadrature(
+            params.log_mstar,
+            params.age_gyr,
+            params.tau_gyr,
+            params.log_z_zsun,
+        );
+        let ctx = SedEvalContext::new(&params, &quad);
+        let zp1 = 1.0 + z;
+        let t_dust_k = (26.0 + 4.0 * z.min(5.0)).clamp(24.0, 50.0);
+        let inv_area = 1.0 / (4.0 * PI * dl_cm * dl_cm * UJY_TO_CGS);
+
+        for &lam_obs in &[0.35_f64, 0.9, 1.5, 4.4, 15.0] {
+            let (fs_dir, fd_dir, fa_dir, _) = evaluate_sed_flux_components_ujy(
+                lam_obs,
+                z,
+                &params,
+                DustLaw::Calzetti2000,
+                true,
+                dl_cm,
+            );
+            let node = PrecomputedBandNode::new(
+                lam_obs,
+                0.5,
+                z,
+                zp1,
+                t_dust_k,
+                DustLaw::Calzetti2000,
+                true,
+                inv_area,
+            );
+            let (fs_node, fd_node, fa_node) = eval_node_components(&node, &ctx, &quad);
+            assert!(rel(fs_node, fs_dir) <= 1e-12, "stellar drift at lam={lam_obs}");
+            assert!(rel(fd_node, fd_dir) <= 1e-12, "dust drift at lam={lam_obs}");
+            assert!(rel(fa_node, fa_dir) <= 1e-12, "agn drift at lam={lam_obs}");
+
+            // Verify weighted_geom single-multiply total flux matches component sum
+            let (ls, ld, la) = eval_node_lnu(&node, &ctx, &quad);
+            let w_tot = (ls + ld + la) * node.weighted_geom;
+            let w_ref = 0.5 * (fs_node + fd_node + fa_node);
+            assert!(rel(w_tot, w_ref) <= 1e-12, "weighted_geom drift at lam={lam_obs}");
+        }
     }
 }
