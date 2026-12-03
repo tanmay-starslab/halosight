@@ -16,6 +16,7 @@ use crate::stretch::{
 use crate::volume::VolumeField;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -245,22 +246,52 @@ fn median_in_place(vals: &mut [f32]) -> f32 {
 
 /// Transform a linear positive emission cube (`SB_*`) to `log10` for perceptually calibrated
 /// foreground bounds and quantization, preserving `NaN` for empty / `<= 0` background voxels.
-fn prepare_display_cube(cube: &[f32], unit_family: Option<CompareUnitFamily>) -> Vec<f32> {
+/// Returns a borrowed slice (zero-copy) when no transformation is required.
+fn prepare_display_cube<'a>(
+    cube: &'a [f32],
+    unit_family: Option<CompareUnitFamily>,
+) -> Cow<'a, [f32]> {
     if unit_family.is_some_and(CompareUnitFamily::is_linear_positive) {
         let floor = unit_family
             .and_then(CompareUnitFamily::physical_floor)
             .unwrap_or(1e-45);
-        cube.iter()
-            .map(|&v| {
-                if v.is_finite() && v > floor {
-                    (v as f64).log10() as f32
-                } else {
-                    f32::NAN
-                }
-            })
-            .collect()
+        Cow::Owned(
+            cube.iter()
+                .map(|&v| {
+                    if v.is_finite() && v > floor {
+                        (v as f64).log10() as f32
+                    } else {
+                        f32::NAN
+                    }
+                })
+                .collect(),
+        )
     } else {
-        cube.to_vec()
+        Cow::Borrowed(cube)
+    }
+}
+
+/// Zero-allocation joint finite `[min, max]` over two slices, matching `minmax_limits`.
+#[inline]
+fn joint_minmax_limits(a: &[f32], b: &[f32]) -> (f32, f32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for &v in a.iter().chain(b.iter()) {
+        if v.is_finite() {
+            if v < lo {
+                lo = v;
+            }
+            if v > hi {
+                hi = v;
+            }
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        (0.0, 1.0)
+    } else if (hi - lo).abs() < 1e-6 {
+        (lo, lo + 1.0)
+    } else {
+        (lo, hi)
     }
 }
 
@@ -271,14 +302,14 @@ pub fn filter_foreground_voxels(
     cube: &[f32],
     unit_family: Option<CompareUnitFamily>,
 ) -> Vec<f32> {
-    let mut finite = Vec::with_capacity(cube.len().min(16384));
+    let mut clean = Vec::with_capacity(cube.len().min(16384));
     for &v in cube {
         if v.is_finite() {
-            finite.push(v);
+            clean.push(v);
         }
     }
-    if finite.len() < 8 {
-        return finite;
+    if clean.len() < 8 {
+        return clean;
     }
 
     // 1. Apply physical floor when known (for already-log10 display cubes, SurfaceBrightness
@@ -290,24 +321,21 @@ pub fn filter_foreground_voxels(
         None => None,
     };
 
-    let mut clean: Vec<f32> = if let Some(fl) = phys_floor {
-        let above: Vec<f32> = finite.iter().copied().filter(|&v| v > fl).collect();
-        if above.len() >= 8 {
-            above
-        } else {
-            finite
+    if let Some(fl) = phys_floor {
+        let above_count = clean.iter().filter(|&&v| v > fl).count();
+        if above_count >= 8 {
+            clean.retain(|&v| v > fl);
         }
-    } else {
-        finite
-    };
+    }
 
     // 2. Strip constant sentinel floor plateaus (e.g. empty voxels pre-filled with `min_val` or `0.0`).
     let (v_min, v_max) = minmax_limits(&clean);
     if v_max - v_min > 1e-4 {
         let eps = 1e-5_f32.max((v_max - v_min) * 1e-5);
-        let floor_count = clean.iter().filter(|&&v| v <= v_min + eps).count();
+        let floor_thresh = v_min + eps;
+        let floor_count = clean.iter().filter(|&&v| v <= floor_thresh).count();
         if floor_count * 50 >= clean.len() && clean.len() - floor_count >= 8 {
-            clean.retain(|&v| v > v_min + eps);
+            clean.retain(|&v| v > floor_thresh);
         }
     }
 
@@ -321,13 +349,9 @@ pub fn filter_foreground_voxels(
             None => p10,
         };
         if p999 > fg_lo + 1e-5 {
-            let trimmed: Vec<f32> = clean
-                .iter()
-                .copied()
-                .filter(|&v| v >= fg_lo && v <= p999)
-                .collect();
-            if trimmed.len() >= 8 {
-                return trimmed;
+            let trimmed_count = clean.iter().filter(|&&v| v >= fg_lo && v <= p999).count();
+            if trimmed_count >= 8 {
+                clean.retain(|&v| v >= fg_lo && v <= p999);
             }
         }
     }
@@ -386,18 +410,7 @@ pub fn foreground_zscale_bounds(
 /// voxels from `a` and `b`.
 pub fn locked_joint_bounds(a: &[f32], b: &[f32], stretch: StretchMode) -> (f32, f32) {
     if stretch == StretchMode::MinMax || stretch == StretchMode::Manifest {
-        let mut joint = Vec::with_capacity((a.len() + b.len()).min(16384));
-        for &v in a {
-            if v.is_finite() {
-                joint.push(v);
-            }
-        }
-        for &v in b {
-            if v.is_finite() {
-                joint.push(v);
-            }
-        }
-        return compute_stretch_limits(&joint, StretchMode::MinMax, None);
+        return joint_minmax_limits(a, b);
     }
     locked_joint_foreground_bounds(a, b, stretch, None)
 }
@@ -417,18 +430,7 @@ pub fn locked_joint_foreground_bounds(
         stretch
     };
     if eff_mode == StretchMode::MinMax {
-        let mut joint = Vec::with_capacity((a.len() + b.len()).min(16384));
-        for &v in a {
-            if v.is_finite() {
-                joint.push(v);
-            }
-        }
-        for &v in b {
-            if v.is_finite() {
-                joint.push(v);
-            }
-        }
-        return compute_stretch_limits(&joint, StretchMode::MinMax, None);
+        return joint_minmax_limits(a, b);
     }
 
     let (lo_a, hi_a) = foreground_zscale_bounds(a, eff_mode, unit_family);
@@ -540,21 +542,16 @@ fn compare_cubes_internal(
         (la, ha, lb, hb, la.min(lb), ha.max(hb))
     };
 
-    let mut raw_diff = vec![f32::NAN; n];
     let mut valid_diffs = Vec::with_capacity(n / 2);
     let mut overlap_voxels = 0usize;
     let mut non_overlap_voxels = 0usize;
     let mut empty_both_voxels = 0usize;
 
-    for i in 0..n {
-        let va = cube_a[i];
-        let vb = cube_b[i];
+    for (&va, &vb) in cube_a.iter().zip(cube_b.iter()) {
         match (va.is_finite(), vb.is_finite()) {
             (true, true) => {
                 overlap_voxels += 1;
-                let d = vb - va;
-                raw_diff[i] = d;
-                valid_diffs.push(d);
+                valid_diffs.push(vb - va);
             }
             (true, false) | (false, true) => {
                 non_overlap_voxels += 1;
@@ -579,7 +576,8 @@ fn compare_cubes_internal(
     let robust_denom = if sigma_mad > 1e-12 {
         sigma_mad as f64
     } else if !valid_diffs.is_empty() {
-        let mean = valid_diffs.iter().map(|&v| v as f64).sum::<f64>() / (valid_diffs.len() as f64);
+        let inv_n = 1.0 / (valid_diffs.len() as f64);
+        let mean = valid_diffs.iter().map(|&v| v as f64).sum::<f64>() * inv_n;
         let var = valid_diffs
             .iter()
             .map(|&v| {
@@ -587,7 +585,7 @@ fn compare_cubes_internal(
                 d * d
             })
             .sum::<f64>()
-            / (valid_diffs.len() as f64);
+            * inv_n;
         let std_dev = var.sqrt();
         if std_dev > 1e-12 {
             std_dev
@@ -597,6 +595,7 @@ fn compare_cubes_internal(
     } else {
         1.0
     };
+    let inv_robust_denom = 1.0 / robust_denom;
 
     let mut data = vec![f32::NAN; n];
     let mut delta_min = f32::INFINITY;
@@ -619,7 +618,7 @@ fn compare_cubes_internal(
                     f32::NAN
                 }
             }
-            CompareMode::RobustSignificance => (((vb - va) as f64) / robust_denom) as f32,
+            CompareMode::RobustSignificance => (((vb - va) as f64) * inv_robust_denom) as f32,
         };
         if val.is_finite() {
             data[i] = val;
@@ -660,17 +659,19 @@ fn compare_cubes_internal(
             })
             .collect()
     } else {
-        let span_a = ((hi_a - lo_a) as f64).max(1e-12);
-        let span_b = ((hi_b - lo_b) as f64).max(1e-12);
-        (0..n)
-            .map(|i| {
-                let da = disp_a[i];
-                let db = disp_b[i];
+        let lo_a64 = lo_a as f64;
+        let lo_b64 = lo_b as f64;
+        let inv_span_a = 1.0 / ((hi_a - lo_a) as f64).max(1e-12);
+        let inv_span_b = 1.0 / ((hi_b - lo_b) as f64).max(1e-12);
+        disp_a
+            .iter()
+            .zip(disp_b.iter())
+            .map(|(&da, &db)| {
                 if !da.is_finite() || !db.is_finite() {
                     0u8
                 } else {
-                    let ta = (((da as f64) - (lo_a as f64)) / span_a).clamp(0.0, 1.0);
-                    let tb = (((db as f64) - (lo_b as f64)) / span_b).clamp(0.0, 1.0);
+                    let ta = (((da as f64) - lo_a64) * inv_span_a).clamp(0.0, 1.0);
+                    let tb = (((db as f64) - lo_b64) * inv_span_b).clamp(0.0, 1.0);
                     let q = 128.0 + (tb - ta) * 127.0;
                     q.round().clamp(1.0, 255.0) as u8
                 }
@@ -1056,8 +1057,15 @@ fn transpose_rect_par(src: &[Complex], dst: &mut [Complex], rows: usize, cols: u
         });
 }
 
-fn fft_2d(grid: &mut [Complex], width: usize, height: usize, inverse: bool) {
+fn fft_2d_with_scratch(
+    grid: &mut [Complex],
+    transposed: &mut [Complex],
+    width: usize,
+    height: usize,
+    inverse: bool,
+) {
     debug_assert_eq!(grid.len(), width * height);
+    debug_assert_eq!(transposed.len(), width * height);
     let plan_row = get_or_build_dft_plan(width);
     let plan_col = if height == width {
         Arc::clone(&plan_row)
@@ -1073,8 +1081,7 @@ fn fft_2d(grid: &mut [Complex], width: usize, height: usize, inverse: bool) {
         });
 
     // 2. Parallel transpose -> parallel column transforms -> parallel transpose back
-    let mut transposed = vec![Complex::default(); width * height];
-    transpose_rect_par(grid, &mut transposed, height, width);
+    transpose_rect_par(grid, transposed, height, width);
 
     let col_scratch_len = plan_col.scratch_len();
     transposed
@@ -1083,7 +1090,13 @@ fn fft_2d(grid: &mut [Complex], width: usize, height: usize, inverse: bool) {
             plan_col.execute(col, scratch, inverse);
         });
 
-    transpose_rect_par(&transposed, grid, width, height);
+    transpose_rect_par(transposed, grid, width, height);
+}
+
+#[cfg(test)]
+fn fft_2d(grid: &mut [Complex], width: usize, height: usize, inverse: bool) {
+    let mut transposed = vec![Complex::default(); width * height];
+    fft_2d_with_scratch(grid, &mut transposed, width, height, inverse);
 }
 
 /// Estimate 2D sub-pixel translational shift `(dx, dy)` between two aligned projections `img_a`
@@ -1138,10 +1151,12 @@ pub fn estimate_subpixel_shift_2d(
         })
         .collect();
 
-    fft_2d(&mut f_ab, width, height, false);
+    // Allocate second complex grid once; reuse as transpose scratch for forward FFT and then
+    // hold cross-power spectrum while reusing `f_ab` as transpose scratch for the inverse FFT.
+    let mut cross = vec![Complex::default(); expected];
+    fft_2d_with_scratch(&mut f_ab, &mut cross, width, height, false);
 
     // Unpack F_a, F_b via exact 2D Hermitian symmetry and form cross-power spectrum F_b * conj(F_a)
-    let mut cross = vec![Complex::default(); expected];
     let mut max_mag = 0.0_f64;
     for y in 0..height {
         let my = if y == 0 { 0 } else { height - y };
@@ -1174,12 +1189,12 @@ pub fn estimate_subpixel_shift_2d(
 
     let eps = max_mag * 1e-9;
     for c in &mut cross {
-        let denom = c.norm() + eps;
-        c.re /= denom;
-        c.im /= denom;
+        let inv_denom = 1.0 / (c.norm() + eps);
+        c.re *= inv_denom;
+        c.im *= inv_denom;
     }
 
-    fft_2d(&mut cross, width, height, true);
+    fft_2d_with_scratch(&mut cross, &mut f_ab, width, height, true);
 
     // Locate integer peak in real part of phase-correlation surface
     let mut best_x = 0usize;
@@ -1654,5 +1669,63 @@ mod tests {
                 "DFT_CACHE exceeded cap: len={len} > {MAX_DFT_CACHE_ENTRIES} after n={n}"
             );
         }
+    }
+
+    #[test]
+    fn test_wave101a_compare_golden_parity() {
+        let n = 64;
+        let mut a = Vec::with_capacity(n);
+        let mut b = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == 3 {
+                a.push(f32::NAN);
+                b.push(-3.0);
+            } else if i == 7 {
+                a.push(-2.5);
+                b.push(f32::NAN);
+            } else {
+                let va = -5.0 + 0.08 * (i as f32);
+                let vb = va + 0.15 + 0.01 * ((i % 5) as f32);
+                a.push(va);
+                b.push(vb);
+            }
+        }
+        let res = compare_cubes_with_units(
+            &a,
+            &b,
+            4,
+            CompareMode::RobustSignificance,
+            StretchMode::MinMax,
+            CompareUnitFamily::LogDensity,
+            CompareUnitFamily::LogDensity,
+        )
+        .expect("compare_cubes_with_units");
+
+        assert_eq!(res.overlap_voxels, n - 2);
+        assert_eq!(res.non_overlap_voxels, 2);
+        assert!(res.data[3].is_nan() && res.data[7].is_nan());
+        assert_eq!(res.quantized_delta[3], 0);
+        assert_eq!(res.quantized_delta[7], 0);
+        // Verify exact RobustSignificance scaling against explicit division
+        let denom = res.sigma_mad as f64;
+        assert!(denom > 0.0);
+        for i in 0..n {
+            if a[i].is_finite() && b[i].is_finite() {
+                let expected = ((b[i] - a[i]) as f64 / denom) as f32;
+                let diff = (res.data[i] as f64 - expected as f64).abs();
+                assert!(
+                    diff <= 1e-6 * (expected.abs() as f64).max(1.0),
+                    "robust significance mismatch at {i}: got={}, expected={expected}",
+                    res.data[i]
+                );
+            }
+        }
+        // Verify zero-alloc joint_minmax_limits matches minmax_limits on concatenated vec
+        let mut concat = a.clone();
+        concat.extend_from_slice(&b);
+        assert_eq!(
+            locked_joint_bounds(&a, &b, StretchMode::MinMax),
+            minmax_limits(&concat)
+        );
     }
 }
