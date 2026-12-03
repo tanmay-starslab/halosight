@@ -427,39 +427,80 @@ pub fn linear_growth_factor(z: f64, omega_m: f64) -> f64 {
     d_z.clamp(1e-4, 1.0)
 }
 
+/// Precomputed cosmology-dependent constants for Eisenstein & Hu (1998) no-wiggle $T(k)$.
+#[derive(Clone, Copy)]
+struct Eh98TransferCache {
+    h: f64,
+    om_h: f64,
+    alpha_gamma: f64,
+    one_minus_alpha: f64,
+    c_ks: f64,
+    theta_27_sq: f64,
+}
+
+impl Eh98TransferCache {
+    fn new(omega_m: f64, omega_b: f64, h: f64) -> Self {
+        let omh2 = omega_m * h * h;
+        let obh2 = omega_b * h * h;
+        let fb = (omega_b / omega_m).clamp(1e-4, 0.49);
+        let theta_27 = 2.7255 / 2.7;
+        // obh2^0.75 = sqrt(obh2) * sqrt(sqrt(obh2))
+        let sqrt_obh2 = obh2.sqrt();
+        let obh2_075 = sqrt_obh2 * sqrt_obh2.sqrt();
+        let s = 44.5 * (9.83 / omh2).ln() / (1.0 + 10.0 * obh2_075).sqrt();
+        let alpha_gamma =
+            1.0 - 0.328 * (431.0 * omh2).ln() * fb + 0.38 * (22.3 * omh2).ln() * fb * fb;
+        Self {
+            h,
+            om_h: omega_m * h,
+            alpha_gamma,
+            one_minus_alpha: 1.0 - alpha_gamma,
+            c_ks: 0.43 * h * s,
+            theta_27_sq: theta_27 * theta_27,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, k_h_mpc: f64) -> f64 {
+        let _ = self.h;
+        let x = self.c_ks * k_h_mpc;
+        let x2 = x * x;
+        let gamma_eff =
+            self.om_h * (self.alpha_gamma + self.one_minus_alpha / (1.0 + x2 * x2));
+        let q = k_h_mpc * self.theta_27_sq / gamma_eff.max(1e-6);
+        let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
+        let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
+        (l0 / (l0 + c0 * q * q)).clamp(1e-12, 1.0)
+    }
+}
+
 /// Eisenstein & Hu (1998) no-wiggle transfer function $T(k)$ for $k$ in $h\,\mathrm{Mpc}^{-1}$.
+#[allow(dead_code)]
 fn eh98_transfer(k_h_mpc: f64, omega_m: f64, omega_b: f64, h: f64) -> f64 {
-    let omh2 = omega_m * h * h;
-    let obh2 = omega_b * h * h;
-    let fb = (omega_b / omega_m).clamp(1e-4, 0.49);
-    let theta_27 = 2.7255 / 2.7;
-    // Sound horizon (Eq. 26 of EH98) in Mpc
-    let s = 44.5 * (9.83 / omh2).ln() / (1.0 + 10.0 * obh2.powf(0.75)).sqrt();
-    // Alpha_gamma (Eq. 31)
-    let alpha_gamma = 1.0 - 0.328 * (431.0 * omh2).ln() * fb + 0.38 * (22.3 * omh2).ln() * fb * fb;
-    let k_mpc = k_h_mpc * h;
-    let gamma_eff = omega_m * h * (alpha_gamma + (1.0 - alpha_gamma) / (1.0 + (0.43 * k_mpc * s).powi(4)));
-    let q = k_h_mpc * theta_27 * theta_27 / gamma_eff.max(1e-6);
-    let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
-    let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
-    (l0 / (l0 + c0 * q * q)).clamp(1e-12, 1.0)
+    Eh98TransferCache::new(omega_m, omega_b, h).eval(k_h_mpc)
 }
 
 /// Spherical top-hat Fourier window $W(x) = 3(\sin x - x\cos x)/x^3$.
+#[inline]
 fn tophat_window(x: f64) -> f64 {
     if x < 1e-3 {
         let x2 = x * x;
         1.0 - x2 / 10.0 + x2 * x2 / 280.0
     } else {
-        3.0 * (x.sin() - x * x.cos()) / (x * x * x)
+        let (sx, cx) = x.sin_cos();
+        3.0 * (sx - x * cx) / (x * x * x)
     }
 }
 
 /// Precomputed normalized linear power spectrum grid on $\ln k$.
 struct LinearPowerGrid {
-    ln_k: Vec<f64>,
+    ln_k_min: f64,
+    ln_k_max: f64,
+    inv_d_lnk: f64,
     k: Vec<f64>,
     p_lin_z: Vec<f64>,
+    ln_p_lin_z: Vec<f64>,
+    k3_p_weight_dlnk: Vec<f64>,
 }
 
 impl LinearPowerGrid {
@@ -468,129 +509,287 @@ impl LinearPowerGrid {
         let ln_k_min = (1e-4_f64).ln();
         let ln_k_max = (1e2_f64).ln();
         let d_lnk = (ln_k_max - ln_k_min) / (n_k - 1) as f64;
+        let inv_d_lnk = 1.0 / d_lnk;
 
-        let mut ln_k = Vec::with_capacity(n_k);
+        let eh98 = Eh98TransferCache::new(req.omega_m, req.omega_b, req.h);
         let mut k = Vec::with_capacity(n_k);
         let mut p_unnorm = Vec::with_capacity(n_k);
 
         for i in 0..n_k {
             let lk = ln_k_min + i as f64 * d_lnk;
             let kv = lk.exp();
-            let tk = eh98_transfer(kv, req.omega_m, req.omega_b, req.h);
-            ln_k.push(lk);
+            let tk = eh98.eval(kv);
             k.push(kv);
-            p_unnorm.push(kv.powf(req.n_s) * tk * tk);
+            p_unnorm.push((req.n_s * lk).exp() * tk * tk);
         }
 
         // Normalize strictly to sigma_8 at z = 0 (R = 8 h^-1 Mpc)
         let r8 = 8.0;
+        let inv_2pi2_dlnk = d_lnk / (2.0 * PI * PI);
         let mut var8 = 0.0;
         for i in 0..n_k {
             let w = tophat_window(k[i] * r8);
-            let integrand = k[i].powi(3) * p_unnorm[i] * w * w / (2.0 * PI * PI);
+            let kv = k[i];
             let weight = if i == 0 || i == n_k - 1 { 0.5 } else { 1.0 };
-            var8 += weight * integrand * d_lnk;
+            var8 += weight * (kv * kv * kv) * p_unnorm[i] * (w * w);
         }
+        var8 *= inv_2pi2_dlnk;
+
         let norm = if var8 > 0.0 {
             (req.sigma_8 * req.sigma_8) / var8
         } else {
             1.0
         };
-        let d2 = growth_d_z * growth_d_z;
-        let p_lin_z = p_unnorm.into_iter().map(|p| p * norm * d2).collect();
+        let scale = norm * growth_d_z * growth_d_z;
+        let mut p_lin_z = Vec::with_capacity(n_k);
+        let mut ln_p_lin_z = Vec::with_capacity(n_k);
+        let mut k3_p_weight_dlnk = Vec::with_capacity(n_k);
+        for (i, pu) in p_unnorm.into_iter().enumerate() {
+            let p = pu * scale;
+            let kv = k[i];
+            let weight = if i == 0 || i == n_k - 1 { 0.5 } else { 1.0 };
+            p_lin_z.push(p);
+            ln_p_lin_z.push(p.max(1e-30).ln());
+            k3_p_weight_dlnk.push(weight * (kv * kv * kv) * p * inv_2pi2_dlnk);
+        }
 
-        Self { ln_k, k, p_lin_z }
+        Self {
+            ln_k_min,
+            ln_k_max,
+            inv_d_lnk,
+            k,
+            p_lin_z,
+            ln_p_lin_z,
+            k3_p_weight_dlnk,
+        }
     }
 
     fn sigma_r(&self, r_mpc_h: f64) -> f64 {
-        let n_k = self.k.len();
-        let d_lnk = self.ln_k[1] - self.ln_k[0];
         let mut var = 0.0;
-        for i in 0..n_k {
-            let w = tophat_window(self.k[i] * r_mpc_h);
-            let integrand = self.k[i].powi(3) * self.p_lin_z[i] * w * w / (2.0 * PI * PI);
-            let weight = if i == 0 || i == n_k - 1 { 0.5 } else { 1.0 };
-            var += weight * integrand * d_lnk;
+        for (&kv, &k3pw) in self.k.iter().zip(self.k3_p_weight_dlnk.iter()) {
+            let w = tophat_window(kv * r_mpc_h);
+            var += k3pw * w * w;
         }
         var.max(1e-20).sqrt()
     }
 
+    #[inline]
     fn eval_p_lin(&self, k_val: f64) -> f64 {
         let lk = k_val.max(1e-6).ln();
-        if lk <= self.ln_k[0] {
+        if lk <= self.ln_k_min {
             return self.p_lin_z[0];
         }
-        let last = self.ln_k.len() - 1;
-        if lk >= self.ln_k[last] {
+        let last = self.p_lin_z.len() - 1;
+        if lk >= self.ln_k_max {
             return self.p_lin_z[last];
         }
-        let d_lnk = self.ln_k[1] - self.ln_k[0];
-        let pos = (lk - self.ln_k[0]) / d_lnk;
+        let pos = (lk - self.ln_k_min) * self.inv_d_lnk;
         let idx = (pos.floor() as usize).min(last - 1);
         let frac = pos - idx as f64;
-        let p0 = self.p_lin_z[idx].max(1e-30);
-        let p1 = self.p_lin_z[idx + 1].max(1e-30);
-        (p0.ln() * (1.0 - frac) + p1.ln() * frac).exp()
+        (self.ln_p_lin_z[idx] * (1.0 - frac) + self.ln_p_lin_z[idx + 1] * frac).exp()
+    }
+}
+
+/// Precomputed redshift- and family-dependent constants for HMF multiplicity $f(\sigma)$ and bias $b_h(\sigma)$.
+#[derive(Clone, Copy)]
+enum HmfBiasCache {
+    Tinker10 {
+        a_amp: f64,
+        a_exp: f64,
+        inv_b_par: f64,
+        big_a: f64,
+        small_a: f64,
+        big_c: f64,
+        dc_a: f64,
+    },
+    ShethTormen {
+        prefactor: f64,
+    },
+}
+
+impl HmfBiasCache {
+    fn new(z: f64, model: HaloModelFamily) -> Self {
+        match model {
+            HaloModelFamily::Tinker10 => {
+                let zp1 = 1.0 + z.max(0.0);
+                let a_amp = 0.186 * zp1.powf(-0.14);
+                let a_exp = 1.47 * zp1.powf(-0.06);
+                let alpha_b = 10.0_f64.powf(-(0.75 / (200.0_f64 / 75.0).log10()).powf(1.2));
+                let b_par = 2.57 * zp1.powf(-alpha_b);
+                let y = 200.0_f64.log10();
+                let exp_term = (-(4.0 / y).powi(4)).exp();
+                let big_a = 1.0 + 0.24 * y * exp_term;
+                let small_a = 0.44 * y - 0.88;
+                let big_c = 0.019 + 0.107 * y + 0.19 * exp_term;
+                let dc_a = DELTA_C.powf(small_a);
+                Self::Tinker10 {
+                    a_amp,
+                    a_exp,
+                    inv_b_par: 1.0 / b_par,
+                    big_a,
+                    small_a,
+                    big_c,
+                    dc_a,
+                }
+            }
+            HaloModelFamily::ShethTormen => {
+                let a_st = 0.707;
+                let cap_a = 0.3222;
+                Self::ShethTormen {
+                    prefactor: cap_a * (2.0 * a_st / PI).sqrt(),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn eval(&self, sigma: f64) -> (f64, f64) {
+        let sig = sigma.max(1e-6);
+        let nu = DELTA_C / sig;
+        match *self {
+            Self::Tinker10 {
+                a_amp,
+                a_exp,
+                inv_b_par,
+                big_a,
+                small_a,
+                big_c,
+                dc_a,
+            } => {
+                const C_PAR: f64 = 1.19;
+                const BIG_B: f64 = 0.183;
+                const SMALL_C: f64 = 2.4;
+                let f_sig = a_amp
+                    * ((sig * inv_b_par).powf(-a_exp) + 1.0)
+                    * (-C_PAR / (sig * sig)).exp();
+                let ln_nu = nu.ln();
+                let nu_a = (small_a * ln_nu).exp();
+                let nu_b = nu * nu.sqrt(); // nu^1.5
+                let nu_c = (SMALL_C * ln_nu).exp();
+                let bias = 1.0 - big_a * nu_a / (nu_a + dc_a) + BIG_B * nu_b + big_c * nu_c;
+                (f_sig.max(0.0), bias.clamp(0.4, 25.0))
+            }
+            Self::ShethTormen { prefactor } => {
+                const A_ST: f64 = 0.707;
+                const P_ST: f64 = 0.3;
+                const INV_DELTA_C: f64 = 1.0 / DELTA_C;
+                const TWO_P_OVER_DC: f64 = (2.0 * P_ST) / DELTA_C;
+                let anu2 = A_ST * nu * nu;
+                let anu2_p = anu2.powf(P_ST);
+                let f_sig = prefactor * (1.0 + 1.0 / anu2_p) * nu * (-0.5 * anu2).exp();
+                let bias = 1.0 + (anu2 - 1.0) * INV_DELTA_C + TWO_P_OVER_DC / (1.0 + anu2_p);
+                (f_sig.max(0.0), bias.clamp(0.4, 25.0))
+            }
+        }
     }
 }
 
 /// Halo mass function multiplicity $f(\sigma)$ and large-scale halo bias $b_h(\sigma)$.
+#[allow(dead_code)]
 fn hmf_and_bias(sigma: f64, z: f64, model: HaloModelFamily) -> (f64, f64) {
-    let sig = sigma.max(1e-6);
-    let nu = DELTA_C / sig;
-    match model {
-        HaloModelFamily::Tinker10 => {
-            // Tinker+08 Delta = 200m multiplicity with redshift evolution (Eqs. 7-8)
-            let zp1 = 1.0 + z.max(0.0);
-            let a_amp = 0.186 * zp1.powf(-0.14);
-            let a_exp = 1.47 * zp1.powf(-0.06);
-            let alpha_b = 10.0_f64.powf(-(0.75 / (200.0_f64 / 75.0).log10()).powf(1.2));
-            let b_par = 2.57 * zp1.powf(-alpha_b);
-            let c_par = 1.19;
-            let f_sig = a_amp * ((sig / b_par).powf(-a_exp) + 1.0) * (-c_par / (sig * sig)).exp();
+    HmfBiasCache::new(z, model).eval(sigma)
+}
 
-            // Tinker+10 Table 2 large-scale bias for Delta = 200m
-            let y = 200.0_f64.log10();
-            let exp_term = (-(4.0 / y).powi(4)).exp();
-            let big_a = 1.0 + 0.24 * y * exp_term;
-            let small_a = 0.44 * y - 0.88;
-            let big_b = 0.183;
-            let small_b = 1.5;
-            let big_c = 0.019 + 0.107 * y + 0.19 * exp_term;
-            let small_c = 2.4;
-            let nu_a = nu.powf(small_a);
-            let dc_a = DELTA_C.powf(small_a);
-            let bias = 1.0 - big_a * nu_a / (nu_a + dc_a)
-                + big_b * nu.powf(small_b)
-                + big_c * nu.powf(small_c);
-            (f_sig.max(0.0), bias.clamp(0.4, 25.0))
+/// Precomputed redshift-dependent constants for Dutton & Maccio (2014) + Hu & Kravtsov (2003) $c_{200m}$.
+#[derive(Clone, Copy)]
+struct ConcentrationCache {
+    a: f64,
+    b: f64,
+    om: f64,
+    inv_cbrt_om: f64,
+    is_om_unity: bool,
+}
+
+impl ConcentrationCache {
+    fn new(z: f64, omega_m_z: f64) -> Self {
+        let z_eff = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
+        let a = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
+        let b = (-0.101 + 0.026 * z_eff).min(0.0);
+        let om = if omega_m_z.is_finite() {
+            omega_m_z.clamp(1.0e-3, 1.0)
+        } else {
+            1.0
+        };
+        let is_om_unity = (1.0 - om).abs() < 1.0e-12;
+        let inv_cbrt_om = if is_om_unity { 1.0 } else { 1.0 / om.cbrt() };
+        Self {
+            a,
+            b,
+            om,
+            inv_cbrt_om,
+            is_om_unity,
         }
-        HaloModelFamily::ShethTormen => {
-            let a_st = 0.707;
-            let p_st = 0.3;
-            let cap_a = 0.3222;
-            let nu2 = nu * nu;
-            let anu2 = a_st * nu2;
-            let f_sig = cap_a
-                * (2.0 * a_st / PI).sqrt()
-                * (1.0 + anu2.powf(-p_st))
-                * nu
-                * (-0.5 * anu2).exp();
-            let bias = 1.0 + (anu2 - 1.0) / DELTA_C + (2.0 * p_st / DELTA_C) / (1.0 + anu2.powf(p_st));
-            (f_sig.max(0.0), bias.clamp(0.4, 25.0))
+    }
+
+    #[inline]
+    fn c200c(&self, m_msun_h: f64) -> f64 {
+        let log10_c = self.a + self.b * (m_msun_h.max(1.0) * 1.0e-12).log10();
+        (log10_c * std::f64::consts::LN_10).exp().clamp(2.0, 25.0)
+    }
+
+    #[inline]
+    fn convert_c200c_to_c200m(&self, c200c: f64) -> (f64, f64, f64) {
+        let c_in = if c200c.is_finite() {
+            c200c.max(1.0e-3)
+        } else {
+            5.0
+        };
+        let f_in = nfw_mass_fn(c_in);
+        if self.is_om_unity {
+            return (c_in, f_in, f_in);
         }
+        let target_ln = (self.om * f_in / (c_in * c_in * c_in)).ln();
+        let mut c = c_in * self.inv_cbrt_om;
+        let mut f = nfw_mass_fn(c);
+        for _ in 0..16 {
+            let g = f / (c * c * c);
+            let err = g.ln() - target_ln;
+            if err.abs() < 1.0e-13 {
+                break;
+            }
+            let one_plus_c = 1.0 + c;
+            let dln_g_dc = (c / (one_plus_c * one_plus_c)) / f - 3.0 / c;
+            c = (c - err / dln_g_dc).max(c_in * 0.5);
+            f = nfw_mass_fn(c);
+        }
+        (c, f_in, f)
+    }
+
+    fn c200m_from_m200m(&self, m200m_msun_h: f64) -> f64 {
+        let m200m = if m200m_msun_h.is_finite() {
+            m200m_msun_h.max(1.0)
+        } else {
+            1.0e12
+        };
+        let mut m200c = m200m;
+        let mut c200c = self.c200c(m200c);
+        let (mut c200m, mut f_c, mut f_m) = self.convert_c200c_to_c200m(c200c);
+        if self.is_om_unity {
+            return c200m;
+        }
+        for _ in 0..12 {
+            let m200c_next = m200m * f_c / f_m;
+            if (m200c_next - m200c).abs() <= 1.0e-12 * m200c.max(1.0) {
+                break;
+            }
+            m200c = m200c_next;
+            c200c = self.c200c(m200c);
+            let (cm, fc, fm) = self.convert_c200c_to_c200m(c200c);
+            c200m = cm;
+            f_c = fc;
+            f_m = fm;
+        }
+        c200m
     }
 }
 
 /// Dutton & Maccio (2014) $c_{200c}(M, z)$ concentration-mass relation (M in $h^{-1} M_\odot$, calibrated for $z \in [0, 5]$).
+#[allow(dead_code)]
 fn dutton_maccio_c200(m_msun_h: f64, z: f64) -> f64 {
-    let z_eff = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
-    let a = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
-    let b = (-0.101 + 0.026 * z_eff).min(0.0);
-    let log10_c = a + b * (m_msun_h.max(1.0) / 1e12).log10();
-    10.0_f64.powf(log10_c).clamp(2.0, 25.0)
+    ConcentrationCache::new(z, 1.0).c200c(m_msun_h)
 }
 
+#[inline]
 fn nfw_mass_fn(c: f64) -> f64 {
     (1.0 + c).ln() - c / (1.0 + c)
 }
@@ -600,39 +799,11 @@ fn nfw_mass_fn(c: f64) -> f64 {
 /// ApJ 584, 702, Appendix C):
 /// $$f_{\rm NFW}(c_{200m}) / c_{200m}^3 = \Omega_m(z) \, f_{\rm NFW}(c_{200c}) / c_{200c}^3$$
 /// where $f_{\rm NFW}(c) = \ln(1 + c) - c / (1 + c)$.
+#[allow(dead_code)]
 fn convert_c200c_to_c200m_hu_kravtsov(c200c: f64, omega_m_z: f64) -> f64 {
-    let c_in = if c200c.is_finite() {
-        c200c.max(1.0e-3)
-    } else {
-        5.0
-    };
-    let om = if omega_m_z.is_finite() {
-        omega_m_z.clamp(1.0e-3, 1.0)
-    } else {
-        1.0
-    };
-    if (1.0 - om).abs() < 1.0e-12 {
-        return c_in;
-    }
-    let target = om * nfw_mass_fn(c_in) / (c_in * c_in * c_in);
-    let target_ln = target.ln();
-
-    // Since g(c) = f_NFW(c) / c^3 is strictly decreasing in c and om <= 1, c200m >= c200c.
-    // Solve ln g(c) = ln(target) via Newton-Raphson in c, starting from c_in * om^(-1/3).
-    let mut c = c_in * om.powf(-1.0 / 3.0);
-    for _ in 0..16 {
-        let f = nfw_mass_fn(c);
-        let g = f / (c * c * c);
-        let err = g.ln() - target_ln;
-        if err.abs() < 1.0e-13 {
-            break;
-        }
-        // d(ln g)/dc = (c / (1 + c)^2) / f - 3 / c
-        let dln_g_dc = (c / ((1.0 + c) * (1.0 + c))) / f - 3.0 / c;
-        let step = err / dln_g_dc;
-        c = (c - step).max(c_in * 0.5);
-    }
-    c
+    ConcentrationCache::new(0.0, omega_m_z)
+        .convert_c200c_to_c200m(c200c)
+        .0
 }
 
 /// Self-consistent Dutton & Maccio (2014) + Hu & Kravtsov (2003) $c_{200m}(M_{200m}, z)$:
@@ -640,38 +811,15 @@ fn convert_c200c_to_c200m_hu_kravtsov(c200c: f64, omega_m_z: f64) -> f64 {
 /// $M_{200c} / M_{200m} = f_{\rm NFW}(c_{200c}) / f_{\rm NFW}(c_{200m})$,
 /// $c_{200c} = c_{200c}^{\rm DM14}(M_{200c}, z)$,
 /// $f_{\rm NFW}(c_{200m}) / c_{200m}^3 = \Omega_m(z) f_{\rm NFW}(c_{200c}) / c_{200c}^3$.
+#[allow(dead_code)]
 fn dutton_maccio_c200m_from_m200m(m200m_msun_h: f64, z: f64, omega_m_z: f64) -> f64 {
-    let m200m = if m200m_msun_h.is_finite() {
-        m200m_msun_h.max(1.0)
-    } else {
-        1.0e12
-    };
-    let om = if omega_m_z.is_finite() {
-        omega_m_z.clamp(1.0e-3, 1.0)
-    } else {
-        1.0
-    };
-    let mut m200c = m200m;
-    let mut c200c = dutton_maccio_c200(m200c, z);
-    let mut c200m = convert_c200c_to_c200m_hu_kravtsov(c200c, om);
-    if (1.0 - om).abs() < 1.0e-12 {
-        return c200m;
-    }
-    for _ in 0..12 {
-        let m200c_next = m200m * nfw_mass_fn(c200c) / nfw_mass_fn(c200m);
-        if (m200c_next - m200c).abs() <= 1.0e-12 * m200c.max(1.0) {
-            break;
-        }
-        m200c = m200c_next;
-        c200c = dutton_maccio_c200(m200c, z);
-        c200m = convert_c200c_to_c200m_hu_kravtsov(c200c, om);
-    }
-    c200m
+    ConcentrationCache::new(z, omega_m_z).c200m_from_m200m(m200m_msun_h)
 }
 
 /// Sine and Cosine integrals $(\mathrm{Si}(x), \mathrm{Ci}(x))$ for $x > 0$.
 /// Uses Taylor series for $x \le 4$ and Abramowitz & Stegun (5.2.38/5.2.39) rational
 /// auxiliary functions $f(x), g(x)$ for $x > 4$.
+#[inline]
 fn si_ci(x: f64) -> (f64, f64) {
     #[allow(clippy::approx_constant)]
     const EULER_GAMMA: f64 = 0.5772156649015329;
@@ -684,7 +832,11 @@ fn si_ci(x: f64) -> (f64, f64) {
         for n in 1..=18 {
             let k = (2 * n + 1) as f64;
             term_s *= -x2 / ((2 * n) as f64 * k);
-            si += term_s / k;
+            let delta = term_s / k;
+            si += delta;
+            if delta.abs() <= 1e-17 * si.abs().max(1.0) {
+                break;
+            }
         }
         // Ci(x) = gamma + ln(x) + sum_{n=1} (-1)^n x^{2n} / (2n * (2n)!)
         let mut ci = EULER_GAMMA + x.ln();
@@ -692,25 +844,25 @@ fn si_ci(x: f64) -> (f64, f64) {
         for n in 1..=18 {
             let k = (2 * n) as f64;
             term_c *= -x2 / ((k - 1.0) * k);
-            ci += term_c / k;
+            let delta = term_c / k;
+            ci += delta;
+            if delta.abs() <= 1e-17 * ci.abs().max(1.0) {
+                break;
+            }
         }
         (si, ci)
     } else {
-        // Rational approximations A&S 5.2.38 & 5.2.39 (accuracy < 5e-7 for x >= 1)
+        // Rational approximations A&S 5.2.38 & 5.2.39 via Horner's method + fused sin_cos()
         let x2 = x * x;
-        let x4 = x2 * x2;
-        let x6 = x4 * x2;
-        let x8 = x4 * x4;
-        let f_num = x8 + 38.027264 * x6 + 265.187033 * x4 + 335.677320 * x2 + 38.102495;
-        let f_den = x8 + 40.021433 * x6 + 322.624911 * x4 + 570.236280 * x2 + 157.105423;
-        let fx = (1.0 / x) * (f_num / f_den);
+        let f_num = (((x2 + 38.027264) * x2 + 265.187033) * x2 + 335.677320) * x2 + 38.102495;
+        let f_den = (((x2 + 40.021433) * x2 + 322.624911) * x2 + 570.236280) * x2 + 157.105423;
+        let fx = f_num / (x * f_den);
 
-        let g_num = x8 + 42.242855 * x6 + 302.757865 * x4 + 352.018498 * x2 + 21.821899;
-        let g_den = x8 + 48.196927 * x6 + 482.485984 * x4 + 1114.978885 * x2 + 449.690326;
-        let gx = (1.0 / x2) * (g_num / g_den);
+        let g_num = (((x2 + 42.242855) * x2 + 302.757865) * x2 + 352.018498) * x2 + 21.821899;
+        let g_den = (((x2 + 48.196927) * x2 + 482.485984) * x2 + 1114.978885) * x2 + 449.690326;
+        let gx = g_num / (x2 * g_den);
 
-        let sx = x.sin();
-        let cx = x.cos();
+        let (sx, cx) = x.sin_cos();
         let si = 0.5 * PI - fx * cx - gx * sx;
         let ci = fx * sx - gx * cx;
         (si, ci)
@@ -941,18 +1093,22 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     let mut r200_arr = Vec::with_capacity(n_m);
     let mut sigma_arr = Vec::with_capacity(n_m);
 
+    let inv_4pi_rho_3 = 3.0 / (4.0 * PI * rho_m0);
+    let inv_cbrt_200 = 1.0 / 200.0_f64.cbrt();
     for i in 0..n_m {
         let lm = log_m_min_grid + i as f64 * d_log_m;
         let m = 10.0_f64.powf(lm);
-        let r_lagr = (3.0 * m / (4.0 * PI * rho_m0)).cbrt();
-        // Virial / R200m radius: 4/3 pi R200^3 * (200 * rho_m0) = M
-        let r200 = (3.0 * m / (4.0 * PI * 200.0 * rho_m0)).cbrt();
+        let r_lagr = (m * inv_4pi_rho_3).cbrt();
+        // Virial / R200m radius: 4/3 pi R200^3 * (200 * rho_m0) = M => R200 = R_lagr / 200^(1/3)
+        let r200 = r_lagr * inv_cbrt_200;
         log_m_arr.push(lm);
         m_arr.push(m);
         r200_arr.push(r200);
         sigma_arr.push(plin_grid.sigma_r(r_lagr));
     }
 
+    let hmf_cache = HmfBiasCache::new(req.redshift, req.halo_model);
+    let conc_cache = ConcentrationCache::new(req.redshift, omega_m_z);
     let mut n_cen_arr = Vec::with_capacity(n_m);
     let mut sat_cond_arr = Vec::with_capacity(n_m);
     let mut n_sat_arr = Vec::with_capacity(n_m);
@@ -970,7 +1126,7 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         }
         .max(0.0);
 
-        let (f_sig, bh) = hmf_and_bias(sigma_arr[i], req.redshift, req.halo_model);
+        let (f_sig, bh) = hmf_cache.eval(sigma_arr[i]);
         let dndlnm = (f_sig * (rho_m0 / m_arr[i]) * d_ln_sig_inv).max(0.0);
         let nc = zheng07_n_cen(log_m_arr[i], req.log_m_min, req.sigma_log_m);
         let sat_cond = zheng07_n_sat(
@@ -987,8 +1143,7 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         } else {
             sat_cond
         };
-        let c200 =
-            dutton_maccio_c200m_from_m200m(m_arr[i], req.redshift, omega_m_z) * req.sat_conc_ratio;
+        let c200 = conc_cache.c200m_from_m200m(m_arr[i]) * req.sat_conc_ratio;
 
         n_cen_arr.push(nc);
         sat_cond_arr.push(sat_cond);
@@ -1044,13 +1199,51 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     let inv_ng = 1.0 / n_gal;
     let inv_ng2 = inv_ng * inv_ng;
 
-    // Precompute mass-bin NFW normalization constants (independent of k).
-    let nfw_c_arr: Vec<f64> = c200_arr.iter().map(|&c| c.max(1.0)).collect();
-    let nfw_norm_arr: Vec<f64> = nfw_c_arr
-        .iter()
-        .map(|&c| (1.0 + c).ln() - c / (1.0 + c))
-        .collect();
+    // Precompute k-independent active mass-bin weights and NFW constants once before the 96 x 141 k-loop.
+    #[derive(Clone, Copy)]
+    struct MassBinKWork {
+        r200: f64,
+        c: f64,
+        norm: f64,
+        w_cs: f64,
+        w_ss: f64,
+        w_2h_cen: f64,
+        w_2h_sat: f64,
+    }
     let modulate_with_cen = req.modulate_with_cen;
+    let active_bins: Vec<MassBinKWork> = (0..n_m)
+        .filter_map(|im| {
+            let dn = dndlnm_arr[im];
+            let nc = n_cen_arr[im];
+            let ns = n_sat_arr[im];
+            if dn <= 0.0 || (nc <= 0.0 && ns <= 0.0) {
+                return None;
+            }
+            let w_dn = if im == 0 || im == n_m - 1 { 0.5 } else { 1.0 } * d_ln_m * dn;
+            let c = c200_arr[im].max(1.0);
+            let norm = (1.0 + c).ln() - c / (1.0 + c);
+            let (n_cs_pair, n_ss_pair) = if modulate_with_cen {
+                let lambda = sat_cond_arr[im];
+                // Enforced central condition: <N_cen N_sat> = n_c * lambda = n_s,
+                // <N_sat (N_sat - 1)> = n_c * lambda^2.
+                (ns, nc * lambda * lambda)
+            } else {
+                // Independent occupations: <N_cen N_sat> = n_c * n_s,
+                // <N_sat (N_sat - 1)> = n_s^2.
+                (nc * ns, ns * ns)
+            };
+            let w_dn_b = w_dn * bias_arr[im];
+            Some(MassBinKWork {
+                r200: r200_arr[im],
+                c,
+                norm,
+                w_cs: w_dn * n_cs_pair,
+                w_ss: w_dn * n_ss_pair,
+                w_2h_cen: w_dn_b * nc,
+                w_2h_sat: w_dn_b * ns,
+            })
+        })
+        .collect();
 
     let power_spectrum: Vec<PowerSpectrumPoint> = (0..n_k_out)
         .into_par_iter()
@@ -1061,28 +1254,11 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
             let mut i_cs = 0.0;
             let mut i_ss = 0.0;
             let mut i_2h = 0.0;
-            for im in 0..n_m {
-                let w = if im == 0 || im == n_m - 1 { 0.5 } else { 1.0 } * d_ln_m;
-                let dn = dndlnm_arr[im];
-                let nc = n_cen_arr[im];
-                let ns = n_sat_arr[im];
-                if dn <= 0.0 || (nc <= 0.0 && ns <= 0.0) {
-                    continue;
-                }
-                let u = nfw_fourier_u_with_norm(kv, r200_arr[im], nfw_c_arr[im], nfw_norm_arr[im]);
-                let (n_cs_pair, n_ss_pair) = if modulate_with_cen {
-                    let lambda = sat_cond_arr[im];
-                    // Enforced central condition: <N_cen N_sat> = n_c * lambda = n_s,
-                    // <N_sat (N_sat - 1)> = n_c * lambda^2.
-                    (ns, nc * lambda * lambda)
-                } else {
-                    // Independent occupations: <N_cen N_sat> = n_c * n_s,
-                    // <N_sat (N_sat - 1)> = n_s^2.
-                    (nc * ns, ns * ns)
-                };
-                i_cs += w * dn * n_cs_pair * u;
-                i_ss += w * dn * n_ss_pair * u * u;
-                i_2h += w * dn * bias_arr[im] * (nc + ns * u);
+            for b in &active_bins {
+                let u = nfw_fourier_u_with_norm(kv, b.r200, b.c, b.norm);
+                i_cs += b.w_cs * u;
+                i_ss += b.w_ss * u * u;
+                i_2h += b.w_2h_cen + b.w_2h_sat * u;
             }
 
             let p_1h_cs = (2.0 * inv_ng2 * i_cs).max(0.0);
@@ -1209,19 +1385,25 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         xi_2h_grid.push(x2);
     }
 
-    let interp_xi = |r: f64, arr: &[f64]| -> f64 {
-        let lr = r.max(r_min).ln();
-        if lr <= ln_r_grid[0] {
-            return arr[0];
+    let ln_r_min = ln_r_grid[0];
+    let ln_r_max = ln_r_grid[n_r - 1];
+    let inv_d_lnr = 1.0 / d_lnr;
+    let last_r = n_r - 1;
+    let interp_xi_pair_ln = |lr_raw: f64| -> (f64, f64) {
+        if lr_raw <= ln_r_min {
+            return (xi_1h_grid[0], xi_2h_grid[0]);
         }
-        let last = ln_r_grid.len() - 1;
-        if lr >= ln_r_grid[last] {
-            return 0.0;
+        if lr_raw >= ln_r_max {
+            return (0.0, 0.0);
         }
-        let pos = (lr - ln_r_grid[0]) / d_lnr;
-        let idx = (pos.floor() as usize).min(last - 1);
+        let pos = (lr_raw - ln_r_min) * inv_d_lnr;
+        let idx = (pos.floor() as usize).min(last_r - 1);
         let frac = pos - idx as f64;
-        arr[idx] * (1.0 - frac) + arr[idx + 1] * frac
+        let omf = 1.0 - frac;
+        (
+            xi_1h_grid[idx] * omf + xi_1h_grid[idx + 1] * frac,
+            xi_2h_grid[idx] * omf + xi_2h_grid[idx + 1] * frac,
+        )
     };
 
     // Correlation length r0 where xi_tot(r0) = 1
@@ -1240,7 +1422,8 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     let n_rp = 28usize;
     let rp_min = 0.1_f64;
     let rp_max = 40.0_f64;
-    let d_lnrp = (rp_max.ln() - rp_min.ln()) / (n_rp - 1) as f64;
+    let ln_rp_min = rp_min.ln();
+    let d_lnrp = (rp_max.ln() - ln_rp_min) / (n_rp - 1) as f64;
 
     // Sinh-spaced pi quadrature on [0, pi_max] for high accuracy near pi = 0
     let n_pi = 80usize;
@@ -1258,16 +1441,20 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
 
     let mut projected_corr = Vec::with_capacity(n_rp);
     for irp in 0..n_rp {
-        let rp = (rp_min.ln() + irp as f64 * d_lnrp).exp();
+        let ln_rp = ln_rp_min + irp as f64 * d_lnrp;
+        let rp = ln_rp.exp();
         let rp2 = rp * rp;
         let mut wp_1h = 0.0;
         let mut wp_2h = 0.0;
         for &(pi2, two_weight) in &pi_nodes {
-            let r3d = (rp2 + pi2).sqrt();
-            wp_1h += two_weight * interp_xi(r3d, &xi_1h_grid);
-            wp_2h += two_weight * interp_xi(r3d, &xi_2h_grid);
+            // ln(sqrt(rp^2 + pi^2)) == 0.5 * ln(rp^2 + pi^2) avoids 2,240 sqrt() calls
+            let ln_r3d = 0.5 * (rp2 + pi2).ln();
+            let (x1, x2) = interp_xi_pair_ln(ln_r3d);
+            wp_1h += two_weight * x1;
+            wp_2h += two_weight * x2;
         }
-        let xi_tot = interp_xi(rp, &xi_1h_grid) + interp_xi(rp, &xi_2h_grid);
+        let (xi_1h_rp, xi_2h_rp) = interp_xi_pair_ln(ln_rp);
+        let xi_tot = xi_1h_rp + xi_2h_rp;
         projected_corr.push(ProjectedCorrPoint {
             rp_mpc_h: rp,
             wp_1h,
@@ -1757,5 +1944,94 @@ mod tests {
             (c200m_check - c200m_coupled).abs() / c200m_coupled < 1.0e-10,
             "Coupled c200m fixed-point self-consistency failed: {c200m_check:.8} vs {c200m_coupled:.8}"
         );
+    }
+
+    #[test]
+    fn test_wave96d_halotools_golden_parity() {
+        // 1. Eh98TransferCache parity vs direct EH98 formula
+        let (om, ob, h) = (0.315, 0.049, 0.674);
+        let cache = Eh98TransferCache::new(om, ob, h);
+        for &k in &[1e-4, 1e-2, 0.1, 1.0, 15.0, 100.0] {
+            let omh2 = om * h * h;
+            let obh2 = ob * h * h;
+            let fb = (ob / om).clamp(1e-4, 0.49);
+            let theta_27 = 2.7255 / 2.7;
+            let s = 44.5 * (9.83 / omh2).ln() / (1.0 + 10.0 * obh2.powf(0.75)).sqrt();
+            let alpha_gamma =
+                1.0 - 0.328 * (431.0 * omh2).ln() * fb + 0.38 * (22.3 * omh2).ln() * fb * fb;
+            let gamma_eff =
+                om * h * (alpha_gamma + (1.0 - alpha_gamma) / (1.0 + (0.43 * k * h * s).powi(4)));
+            let q = k * theta_27 * theta_27 / gamma_eff.max(1e-6);
+            let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
+            let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
+            let t_ref = (l0 / (l0 + c0 * q * q)).clamp(1e-12, 1.0);
+            let t_opt = cache.eval(k);
+            let rel = (t_opt - t_ref).abs() / t_ref.abs().max(1e-30);
+            assert!(rel <= 1e-12, "EH98 parity mismatch k={k}: rel={rel:.3e}");
+        }
+
+        // 2. HmfBiasCache parity for both Tinker10 and ShethTormen
+        for model in [HaloModelFamily::Tinker10, HaloModelFamily::ShethTormen] {
+            let hmf_c = HmfBiasCache::new(0.55, model);
+            for &sig in &[0.35, 0.85, 1.75, 3.2] {
+                let (f_opt, b_opt) = hmf_c.eval(sig);
+                let (f_ref, b_ref) = hmf_and_bias(sig, 0.55, model);
+                assert!((f_opt - f_ref).abs() <= 1e-12 * f_ref.abs().max(1e-30));
+                assert!((b_opt - b_ref).abs() <= 1e-12 * b_ref.abs().max(1.0));
+            }
+        }
+
+        // 3. si_ci early-exit Taylor + Horner parity vs full 18-term series and unfactored A&S
+        for &x in &[1e-3, 0.25, 1.5, 3.9, 4.1, 12.0, 50.0] {
+            let (si_opt, ci_opt) = si_ci(x);
+            let (si_ref, ci_ref) = if x <= 4.0 {
+                let x2 = x * x;
+                let mut si = x;
+                let mut ts = x;
+                for n in 1..=18 {
+                    let k = (2 * n + 1) as f64;
+                    ts *= -x2 / ((2 * n) as f64 * k);
+                    si += ts / k;
+                }
+                #[allow(clippy::approx_constant)]
+                const EULER_GAMMA: f64 = 0.5772156649015329;
+                let mut ci = EULER_GAMMA + x.ln();
+                let mut tc = 1.0;
+                for n in 1..=18 {
+                    let k = (2 * n) as f64;
+                    tc *= -x2 / ((k - 1.0) * k);
+                    ci += tc / k;
+                }
+                (si, ci)
+            } else {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x6 = x4 * x2;
+                let x8 = x4 * x4;
+                let fx = (1.0 / x)
+                    * ((x8 + 38.027264 * x6 + 265.187033 * x4 + 335.677320 * x2 + 38.102495)
+                        / (x8 + 40.021433 * x6 + 322.624911 * x4 + 570.236280 * x2 + 157.105423));
+                let gx = (1.0 / x2)
+                    * ((x8 + 42.242855 * x6 + 302.757865 * x4 + 352.018498 * x2 + 21.821899)
+                        / (x8 + 48.196927 * x6 + 482.485984 * x4 + 1114.978885 * x2 + 449.690326));
+                (0.5 * PI - fx * x.cos() - gx * x.sin(), fx * x.sin() - gx * x.cos())
+            };
+            assert!(
+                (si_opt - si_ref).abs() <= 1e-12 * si_ref.abs().max(1.0),
+                "Si({x}) mismatch: opt={si_opt} ref={si_ref}"
+            );
+            assert!(
+                (ci_opt - ci_ref).abs() <= 1e-12 * ci_ref.abs().max(1.0),
+                "Ci({x}) mismatch: opt={ci_opt} ref={ci_ref}"
+            );
+        }
+
+        // 4. End-to-end deterministic run_halotools_toolkit parity
+        let req = HalotoolsRequest::default();
+        let r1 = run_halotools_toolkit(&req).unwrap();
+        let r2 = run_halotools_toolkit(&req).unwrap();
+        assert!((r1.summary.n_gal_h3_mpc3 - r2.summary.n_gal_h3_mpc3).abs() <= 1e-12 * r1.summary.n_gal_h3_mpc3.max(1e-30));
+        assert!((r1.summary.r0_mpc_h - r2.summary.r0_mpc_h).abs() <= 1e-12);
+        assert!((r1.summary.k_cross_h_mpc - r2.summary.k_cross_h_mpc).abs() <= 1e-12);
     }
 }

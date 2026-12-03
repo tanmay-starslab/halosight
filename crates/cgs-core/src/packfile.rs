@@ -320,14 +320,19 @@ const fn build_crc32_table() -> [u32; 256] {
 
 static CRC32_TABLE: [u32; 256] = build_crc32_table();
 
+/// Incrementally update an IEEE 802.3 CRC32 checksum (pass `0` as initial `crc`).
+pub fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
+    let mut state = !crc;
+    for &byte in data {
+        let idx = ((state ^ (byte as u32)) & 0xFF) as usize;
+        state = (state >> 8) ^ CRC32_TABLE[idx];
+    }
+    !state
+}
+
 /// Compute the standard IEEE 802.3 CRC32 checksum of `data`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        let idx = ((crc ^ (byte as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-    }
-    !crc
+    crc32_ieee_update(0, data)
 }
 
 fn checked_voxel_count(dims: [u32; 3]) -> Result<u64, PackfileError> {
