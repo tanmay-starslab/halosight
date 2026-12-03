@@ -5,12 +5,18 @@ Pure-stdlib + NumPy CLI and library for:
 - Downsampling 256^3 u8/RGBA volume cubes into ultra-compact 64^3 offline
   preview cubes via deterministic integer 2x2x2 block-averaging stages
   (256^3 -> 128^3 -> 64^3).
-- Packing preview cubes into a deterministic ``CGSPACK1`` binary archive with:
-  * 64-byte CRC32-protected header
-  * Sorted fixed-stride TOC + UTF-8 key pool supporting O(log N) microsecond
-    binary-search lookup directly over ``mmap``/``memoryview``
-  * Deterministic ``zlib`` or ``gzip`` (``mtime=0``) compressed payloads
-  * Per-entry compressed and uncompressed CRC32 integrity checks
+- Packing preview cubes into the canonical ``CGSPACK1`` binary archive format
+  (100% wire-compatible with Rust ``cgs_core::packfile::PackfileReader``):
+  * 40-byte little-endian header: ``magic[8]``, ``version(u16)``, ``flags(u16)``,
+    ``entry_count(u32)``, ``toc_offset(u64)``, ``toc_len(u64)``,
+    ``toc_crc32(u32)``, ``reserved(u32=0)``
+  * Contiguous payload section starting at byte 40 (uncompressed or RFC 1950
+    ``zlib`` compressed)
+  * Trailing strictly sorted Table of Contents (TOC) keyed by
+    ``(object_id, level, field)`` supporting ``O(log N)`` microsecond
+    binary-search lookup
+  * End-to-end IEEE 802.3 CRC32 integrity checks on both the TOC and every
+    decoded payload, plus bounded decompression and trailing-byte rejection
 - Reporting exact compression ratios and per-object byte sizes.
 - Validating pack integrity and benchmarking TOC lookup latency via ``--verify``.
 """
@@ -19,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import gzip
 import json
 import mmap
 import os
@@ -33,7 +38,7 @@ from typing import Iterable, Sequence
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# CGSPACK1 binary format constants
+# CGSPACK1 binary format constants (matches crates/cgs-core/src/packfile.rs)
 # ---------------------------------------------------------------------------
 
 MAGIC = b"CGSPACK1"
@@ -41,35 +46,52 @@ FORMAT_VERSION = 1
 
 CODEC_NONE = 0
 CODEC_ZLIB = 1
-CODEC_GZIP = 2
 
 CODEC_NAME_TO_ID = {
     "none": CODEC_NONE,
     "zlib": CODEC_ZLIB,
-    "gzip": CODEC_GZIP,
 }
 CODEC_ID_TO_NAME = {v: k for k, v in CODEC_NAME_TO_ID.items()}
 
-# Header layout (64 bytes, little-endian):
-#   magic[8], version(u32), flags(u32), entry_count(u32), default_codec(u32),
-#   toc_offset(u64), toc_byte_len(u64), data_offset(u64), total_file_size(u64),
-#   toc_crc32(u32), header_crc32(u32)
-HEADER_STRUCT = struct.Struct("<8sIIIIQQQQII")
-HEADER_SIZE = HEADER_STRUCT.size  # 64 bytes
+DTYPE_BYTES = 0
+DTYPE_U8 = 1
+DTYPE_F32_LE = 2
+DTYPE_F64_LE = 3
+DTYPE_U16_LE = 4
 
-# Fixed-stride TOC entry layout (56 bytes, little-endian):
-#   key_offset(u64), key_len(u32),
-#   payload_offset(u64), compressed_len(u64), raw_len(u64),
-#   raw_crc32(u32), compressed_crc32(u32),
-#   codec(u8), channels(u8),
-#   dim_x(u16), dim_y(u16), dim_z(u16), level(u16), reserved(u16)
-TOC_ENTRY_STRUCT = struct.Struct("<QIQQQIIBBHHHHH")
-TOC_ENTRY_SIZE = TOC_ENTRY_STRUCT.size  # 56 bytes
-_KEY_REF_STRUCT = struct.Struct("<QI")
+DTYPE_ID_TO_NAME = {
+    DTYPE_BYTES: "bytes",
+    DTYPE_U8: "u8",
+    DTYPE_F32_LE: "f32le",
+    DTYPE_F64_LE: "f64le",
+    DTYPE_U16_LE: "u16le",
+}
+DTYPE_ELEM_SIZE = {
+    DTYPE_BYTES: 1,
+    DTYPE_U8: 1,
+    DTYPE_U16_LE: 2,
+    DTYPE_F32_LE: 4,
+    DTYPE_F64_LE: 8,
+}
 
-MAX_ENTRIES = 1_000_000
-MAX_KEY_BYTES = 1024
-MAX_ENTRY_RAW_BYTES = 256 * 256 * 256 * 4  # 64 MiB upper safety bound per entry
+# Header layout (40 bytes, little-endian):
+#   magic[8], version(u16), flags(u16), entry_count(u32),
+#   toc_offset(u64), toc_len(u64), toc_crc32(u32), reserved(u32)
+HEADER_STRUCT = struct.Struct("<8sHHIQQII")
+HEADER_SIZE = HEADER_STRUCT.size  # 40 bytes
+
+# Fixed tail of each variable-length TOC entry (42 bytes, little-endian):
+#   codec(u8), dtype(u8), dim_x(u32), dim_y(u32), dim_z(u32),
+#   offset(u64), compressed_len(u64), raw_len(u64), crc32(u32)
+TOC_TAIL_STRUCT = struct.Struct("<BBIIIQQQI")
+TOC_TAIL_SIZE = TOC_TAIL_STRUCT.size  # 42 bytes
+_U16_STRUCT = struct.Struct("<H")
+
+MAX_ENTRIES = 262_144
+MAX_TOC_BYTES = 64 * 1024 * 1024
+MAX_KEY_PART_BYTES = 256
+MAX_ENTRY_RAW_BYTES = 512 * 1024 * 1024
+MAX_ENTRY_COMPRESSED_BYTES = 512 * 1024 * 1024
 
 DEFAULT_TARGET_DIM = 64
 DEFAULT_COMPRESSION_LEVEL = 6
@@ -94,37 +116,60 @@ class PackHeader:
     version: int
     flags: int
     entry_count: int
-    default_codec: int
     toc_offset: int
-    toc_byte_len: int
-    data_offset: int
-    total_file_size: int
+    toc_len: int
     toc_crc32: int
-    header_crc32: int
+    reserved: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
 class TocEntry:
-    key: str
+    object_id: str
+    level: int
+    field: str
+    codec: int
+    dtype: int
+    dims: tuple[int, int, int]
     payload_offset: int
     compressed_len: int
     raw_len: int
     raw_crc32: int
-    compressed_crc32: int
-    codec: int
-    channels: int
-    dims: tuple[int, int, int]
-    level: int
+
+    @property
+    def sort_key(self) -> tuple[bytes, int, bytes]:
+        return (self.object_id.encode("utf-8"), self.level, self.field.encode("utf-8"))
+
+    @property
+    def key(self) -> str:
+        return canonical_key(self.object_id, self.level, self.field)
 
     @property
     def codec_name(self) -> str:
         return CODEC_ID_TO_NAME.get(self.codec, f"unknown({self.codec})")
 
     @property
+    def dtype_name(self) -> str:
+        return DTYPE_ID_TO_NAME.get(self.dtype, f"unknown({self.dtype})")
+
+    @property
+    def channels(self) -> int:
+        voxel_count = self.dims[0] * self.dims[1] * self.dims[2]
+        if self.dtype == DTYPE_U8:
+            return 1
+        if self.dtype == DTYPE_BYTES and voxel_count > 0 and self.raw_len % voxel_count == 0:
+            ch = self.raw_len // voxel_count
+            if ch in (1, 2, 3, 4):
+                return ch
+        return 1
+
+    @property
     def shape(self) -> tuple[int, ...]:
-        if self.channels == 1:
+        if self.dtype == DTYPE_U8:
             return self.dims
-        return (*self.dims, self.channels)
+        ch = self.channels
+        if ch == 1:
+            return self.dims
+        return (*self.dims, ch)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -140,6 +185,11 @@ class VolumeItem:
     def canonical_key(self) -> str:
         return canonical_key(self.object_id, self.level, self.field)
 
+    @property
+    def sort_key(self) -> tuple[bytes, int, bytes]:
+        obj, lvl, fld = validate_key_parts(self.object_id, self.level, self.field)
+        return (obj.encode("utf-8"), lvl, fld.encode("utf-8"))
+
 
 @dataclasses.dataclass(frozen=True)
 class ObjectBuildReport:
@@ -153,8 +203,8 @@ class ObjectBuildReport:
     preview_raw_bytes: int
     compressed_bytes: int
     codec: str
+    dtype: str
     raw_crc32: int
-    compressed_crc32: int
     downsample_ratio: float
     codec_compression_ratio: float
     overall_compression_ratio: float
@@ -171,8 +221,8 @@ class ObjectBuildReport:
             "preview_raw_bytes": self.preview_raw_bytes,
             "compressed_bytes": self.compressed_bytes,
             "codec": self.codec,
+            "dtype": self.dtype,
             "raw_crc32": f"0x{self.raw_crc32:08x}",
-            "compressed_crc32": f"0x{self.compressed_crc32:08x}",
             "downsample_ratio": round(self.downsample_ratio, 4),
             "codec_compression_ratio": round(self.codec_compression_ratio, 4),
             "overall_compression_ratio": round(self.overall_compression_ratio, 4),
@@ -262,24 +312,48 @@ class PackVerifyReport:
 # ---------------------------------------------------------------------------
 
 
-def canonical_key(object_id: str, level: int = 0, field: str = "density") -> str:
-    """Return canonical sorted TOC key ``{object_id}/L{level}/{field}``."""
+def validate_key_parts(object_id: str, level: int = 0, field: str = "density") -> tuple[str, int, str]:
+    """Validate and return canonical ``(object_id, level, field)`` tuple."""
     obj = object_id.strip()
     fld = field.strip()
     if not obj or not fld:
         raise ValueError("object_id and field must be non-empty strings")
     if "\x00" in obj or "\x00" in fld:
         raise ValueError("object_id and field must not contain NUL bytes")
+    if len(obj.encode("utf-8")) > MAX_KEY_PART_BYTES:
+        raise ValueError(f"object_id exceeds {MAX_KEY_PART_BYTES} UTF-8 bytes")
+    if len(fld.encode("utf-8")) > MAX_KEY_PART_BYTES:
+        raise ValueError(f"field exceeds {MAX_KEY_PART_BYTES} UTF-8 bytes")
     if level < 0 or level > 0xFFFF:
         raise ValueError(f"level must be in [0, 65535], got {level}")
-    key = f"{obj}/L{level}/{fld}"
-    if len(key.encode("utf-8")) > MAX_KEY_BYTES:
-        raise ValueError(f"canonical key exceeds {MAX_KEY_BYTES} UTF-8 bytes")
-    return key
+    return obj, int(level), fld
+
+
+def canonical_key(object_id: str, level: int = 0, field: str = "density") -> str:
+    """Return human-readable canonical key ``{object_id}/L{level}/{field}``."""
+    obj, lvl, fld = validate_key_parts(object_id, level, field)
+    return f"{obj}/L{lvl}/{fld}"
+
+
+def parse_canonical_key(key: str) -> tuple[str, int, str]:
+    """Parse ``{object_id}/L{level}/{field}`` into ``(object_id, level, field)``."""
+    parts = key.split("/")
+    if len(parts) != 3 or not parts[1].startswith("L"):
+        raise ValueError(f"invalid canonical key {key!r}; expected '{{object_id}}/L{{level}}/{{field}}'")
+    try:
+        level = int(parts[1][1:])
+    except ValueError as exc:
+        raise ValueError(f"invalid level in canonical key {key!r}") from exc
+    return validate_key_parts(parts[0], level, parts[2])
 
 
 def _validate_cube(cube: np.ndarray) -> tuple[np.ndarray, int]:
-    """Validate and return C-contiguous uint8 volume array and channel count."""
+    """Validate and return C-contiguous uint8 volume array and channel count.
+
+    Accepts 3D scalar cubes ``(D, H, W)`` (channels=1) and 4D multi-channel
+    cubes ``(D, H, W, C)`` with ``C in (2, 3, 4)``. Rejects 4D singleton-channel
+    cubes ``(D, H, W, 1)`` so round-trips never silently change array rank.
+    """
     arr = np.asarray(cube)
     if arr.dtype != np.uint8:
         raise ValueError(f"expected uint8 volume cube, got dtype={arr.dtype}")
@@ -287,8 +361,13 @@ def _validate_cube(cube: np.ndarray) -> tuple[np.ndarray, int]:
         channels = 1
     elif arr.ndim == 4:
         channels = int(arr.shape[3])
-        if channels not in (1, 2, 3, 4):
-            raise ValueError(f"expected 1..4 channels for 4D cube, got {channels}")
+        if channels == 1:
+            raise ValueError(
+                "4D singleton-channel cube (D, H, W, 1) is not supported; "
+                "squeeze to 3D (D, H, W) to preserve rank on round-trip"
+            )
+        if channels not in (2, 3, 4):
+            raise ValueError(f"expected 2..4 channels for 4D cube, got {channels}")
     else:
         raise ValueError(
             f"expected 3D (D,H,W) or 4D (D,H,W,C) volume cube, got shape={arr.shape}"
@@ -372,14 +451,11 @@ def compress_payload(raw_bytes: bytes, codec: int, level: int = DEFAULT_COMPRESS
         return raw_bytes
     if codec == CODEC_ZLIB:
         return zlib.compress(raw_bytes, level=level)
-    if codec == CODEC_GZIP:
-        # mtime=0 ensures byte-for-byte deterministic output across runs.
-        return gzip.compress(raw_bytes, compresslevel=level, mtime=0)
     raise ValueError(f"unsupported codec id: {codec}")
 
 
 def decompress_payload(compressed_bytes: bytes, codec: int, expected_raw_len: int) -> bytes:
-    """Decompress payload with bounded output length protection against zip bombs."""
+    """Decompress payload with bounded output length and trailing-byte rejection."""
     if expected_raw_len < 0 or expected_raw_len > MAX_ENTRY_RAW_BYTES:
         raise PackFormatError(
             f"entry raw_len {expected_raw_len} exceeds safety limit {MAX_ENTRY_RAW_BYTES}"
@@ -387,21 +463,20 @@ def decompress_payload(compressed_bytes: bytes, codec: int, expected_raw_len: in
     if codec == CODEC_NONE:
         raw = compressed_bytes
     elif codec == CODEC_ZLIB:
-        decompressor = zlib.decompressobj()
-        raw = decompressor.decompress(compressed_bytes, expected_raw_len + 1)
-        if not decompressor.eof or decompressor.unconsumed_tail:
-            raise PackFormatError(
-                f"zlib payload expanded beyond declared raw_len={expected_raw_len}"
-            )
-        raw += decompressor.flush()
-    elif codec == CODEC_GZIP:
-        decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
-        raw = decompressor.decompress(compressed_bytes, expected_raw_len + 1)
-        if not decompressor.eof or decompressor.unconsumed_tail:
-            raise PackFormatError(
-                f"gzip payload expanded beyond declared raw_len={expected_raw_len}"
-            )
-        raw += decompressor.flush()
+        try:
+            decompressor = zlib.decompressobj()
+            raw = decompressor.decompress(compressed_bytes, expected_raw_len + 1)
+            if not decompressor.eof or decompressor.unconsumed_tail:
+                raise PackFormatError(
+                    f"zlib payload expanded beyond declared raw_len={expected_raw_len}"
+                )
+            if decompressor.unused_data:
+                raise PackFormatError(
+                    f"zlib payload contains {len(decompressor.unused_data)} trailing bytes after stream end"
+                )
+            raw += decompressor.flush()
+        except zlib.error as exc:
+            raise PackFormatError(f"corrupt zlib payload: {exc}") from exc
     else:
         raise PackFormatError(f"unsupported codec id: {codec}")
 
@@ -414,6 +489,33 @@ def decompress_payload(compressed_bytes: bytes, codec: int, expected_raw_len: in
 
 def _crc32(data: bytes | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def serialize_toc(entries: Sequence[TocEntry]) -> bytes:
+    """Serialize TOC entries in the exact binary wire layout of Rust ``cgs-core::packfile``."""
+    out = bytearray()
+    for entry in entries:
+        obj_bytes = entry.object_id.encode("utf-8")
+        fld_bytes = entry.field.encode("utf-8")
+        out.extend(_U16_STRUCT.pack(len(obj_bytes)))
+        out.extend(obj_bytes)
+        out.extend(_U16_STRUCT.pack(entry.level))
+        out.extend(_U16_STRUCT.pack(len(fld_bytes)))
+        out.extend(fld_bytes)
+        out.extend(
+            TOC_TAIL_STRUCT.pack(
+                entry.codec,
+                entry.dtype,
+                entry.dims[0],
+                entry.dims[1],
+                entry.dims[2],
+                entry.payload_offset,
+                entry.compressed_len,
+                entry.raw_len,
+                entry.raw_crc32,
+            )
+        )
+    return bytes(out)
 
 
 # ---------------------------------------------------------------------------
@@ -439,136 +541,103 @@ def build_pack(
 
     codec_id = CODEC_NAME_TO_ID[codec]
 
-    # Sort deterministically by UTF-8 canonical key bytes and reject duplicates.
-    keyed: list[tuple[bytes, str, VolumeItem]] = []
-    seen_keys: set[bytes] = set()
+    # Sort deterministically by (object_id_utf8, level_u16, field_utf8) — identical to Rust PackKey Ord.
+    keyed: list[tuple[tuple[bytes, int, bytes], str, int, str, VolumeItem]] = []
+    seen_keys: set[tuple[bytes, int, bytes]] = set()
     for item in items:
-        key_str = item.canonical_key
-        key_bytes = key_str.encode("utf-8")
-        if key_bytes in seen_keys:
-            raise ValueError(f"duplicate canonical key in pack: {key_str!r}")
-        seen_keys.add(key_bytes)
-        keyed.append((key_bytes, key_str, item))
-    keyed.sort(key=lambda pair: pair[0])
+        obj, lvl, fld = validate_key_parts(item.object_id, item.level, item.field)
+        skey = (obj.encode("utf-8"), lvl, fld.encode("utf-8"))
+        if skey in seen_keys:
+            raise ValueError(f"duplicate canonical key in pack: {canonical_key(obj, lvl, fld)!r}")
+        seen_keys.add(skey)
+        keyed.append((skey, obj, lvl, fld, item))
+    keyed.sort(key=lambda row: row[0])
 
-    prepared: list[dict[str, object]] = []
-    key_pool_chunks: list[bytes] = []
-    key_cursor = 0
+    payload_cursor = HEADER_SIZE
+    payload_chunks: list[bytes] = []
+    toc_entries: list[TocEntry] = []
+    object_reports: list[ObjectBuildReport] = []
 
-    for key_bytes, key_str, item in keyed:
+    for _skey, obj, lvl, fld, item in keyed:
         src_arr, _ = _validate_cube(item.cube)
         preview = downsample_volume(src_arr, target_dim=target_dim)
         _, channels = _validate_cube(preview)
         raw_bytes = preview.tobytes(order="C")
         raw_len = len(raw_bytes)
         if raw_len > MAX_ENTRY_RAW_BYTES:
-            raise ValueError(f"preview entry {key_str!r} raw size {raw_len} exceeds safety limit")
+            raise ValueError(
+                f"preview entry {canonical_key(obj, lvl, fld)!r} raw size {raw_len} exceeds safety limit"
+            )
         raw_crc = _crc32(raw_bytes)
         compressed = compress_payload(raw_bytes, codec_id, level=compression_level)
-        comp_crc = _crc32(compressed)
+        comp_len = len(compressed)
+        if comp_len > MAX_ENTRY_COMPRESSED_BYTES:
+            raise ValueError(
+                f"preview entry {canonical_key(obj, lvl, fld)!r} compressed size {comp_len} exceeds safety limit"
+            )
 
-        prepared.append(
-            {
-                "key_str": key_str,
-                "key_offset": key_cursor,
-                "key_len": len(key_bytes),
-                "item": item,
-                "source_shape": src_arr.shape,
-                "preview_shape": preview.shape,
-                "source_raw_bytes": int(src_arr.nbytes),
-                "raw_len": raw_len,
-                "raw_crc32": raw_crc,
-                "compressed": compressed,
-                "compressed_len": len(compressed),
-                "compressed_crc32": comp_crc,
-                "channels": channels,
-                "dims": (int(preview.shape[0]), int(preview.shape[1]), int(preview.shape[2])),
-            }
-        )
-        key_pool_chunks.append(key_bytes)
-        key_cursor += len(key_bytes)
+        # Scalar 3D u8 cubes use PackDtype::U8 (compatible with Rust read_u8_volume).
+        # Multi-channel (e.g. RGBA) u8 cubes use PackDtype::Bytes so Rust PackfileReader
+        # accepts dims=[D, H, W] with raw_len=D*H*W*C without DimensionMismatch.
+        dtype = DTYPE_U8 if channels == 1 else DTYPE_BYTES
+        dims = (int(preview.shape[0]), int(preview.shape[1]), int(preview.shape[2]))
 
-    entry_count = len(prepared)
-    key_pool = b"".join(key_pool_chunks)
-    toc_offset = HEADER_SIZE
-    toc_byte_len = entry_count * TOC_ENTRY_SIZE + len(key_pool)
-    # 8-byte align payload section for clean mmap reads.
-    pad_len = (8 - ((toc_offset + toc_byte_len) % 8)) % 8
-    data_offset = toc_offset + toc_byte_len + pad_len
-
-    toc_records = bytearray()
-    payload_cursor = data_offset
-    object_reports: list[ObjectBuildReport] = []
-
-    for rec in prepared:
-        item = rec["item"]
-        assert isinstance(item, VolumeItem)
-        dims = rec["dims"]
-        assert isinstance(dims, tuple)
-        comp_len = int(rec["compressed_len"])
-        raw_len = int(rec["raw_len"])
-        src_bytes = int(rec["source_raw_bytes"])
-
-        toc_records.extend(
-            TOC_ENTRY_STRUCT.pack(
-                int(rec["key_offset"]),
-                int(rec["key_len"]),
-                payload_cursor,
-                comp_len,
-                raw_len,
-                int(rec["raw_crc32"]),
-                int(rec["compressed_crc32"]),
-                codec_id,
-                int(rec["channels"]),
-                dims[0],
-                dims[1],
-                dims[2],
-                item.level,
-                0,
+        toc_entries.append(
+            TocEntry(
+                object_id=obj,
+                level=lvl,
+                field=fld,
+                codec=codec_id,
+                dtype=dtype,
+                dims=dims,
+                payload_offset=payload_cursor,
+                compressed_len=comp_len,
+                raw_len=raw_len,
+                raw_crc32=raw_crc,
             )
         )
+        payload_chunks.append(compressed)
         payload_cursor += comp_len
 
+        src_bytes = int(src_arr.nbytes)
         object_reports.append(
             ObjectBuildReport(
-                key=str(rec["key_str"]),
-                object_id=item.object_id,
-                level=item.level,
-                field=item.field,
-                source_shape=rec["source_shape"],  # type: ignore[arg-type]
-                preview_shape=rec["preview_shape"],  # type: ignore[arg-type]
+                key=canonical_key(obj, lvl, fld),
+                object_id=obj,
+                level=lvl,
+                field=fld,
+                source_shape=src_arr.shape,
+                preview_shape=preview.shape,
                 source_raw_bytes=src_bytes,
                 preview_raw_bytes=raw_len,
                 compressed_bytes=comp_len,
                 codec=codec,
-                raw_crc32=int(rec["raw_crc32"]),
-                compressed_crc32=int(rec["compressed_crc32"]),
+                dtype=DTYPE_ID_TO_NAME[dtype],
+                raw_crc32=raw_crc,
                 downsample_ratio=(src_bytes / raw_len) if raw_len else 0.0,
                 codec_compression_ratio=(raw_len / comp_len) if comp_len else 0.0,
                 overall_compression_ratio=(src_bytes / comp_len) if comp_len else 0.0,
             )
         )
 
-    toc_bytes = bytes(toc_records) + key_pool
-    assert len(toc_bytes) == toc_byte_len
+    toc_offset = payload_cursor
+    toc_bytes = serialize_toc(toc_entries)
+    toc_len = len(toc_bytes)
+    if toc_len > MAX_TOC_BYTES:
+        raise ValueError(f"serialized TOC length {toc_len} exceeds MAX_TOC_BYTES={MAX_TOC_BYTES}")
     toc_crc32 = _crc32(toc_bytes)
-    total_file_size = payload_cursor
+    total_file_size = toc_offset + toc_len
 
-    header_prefix = struct.pack(
-        "<8sIIIIQQQQI",
+    header_bytes = HEADER_STRUCT.pack(
         MAGIC,
         FORMAT_VERSION,
         0,  # flags
-        entry_count,
-        codec_id,
+        len(toc_entries),
         toc_offset,
-        toc_byte_len,
-        data_offset,
-        total_file_size,
+        toc_len,
         toc_crc32,
+        0,  # reserved
     )
-    header_crc32 = _crc32(header_prefix)
-    header_bytes = header_prefix + struct.pack("<I", header_crc32)
     assert len(header_bytes) == HEADER_SIZE
 
     out_path = Path(output_path)
@@ -576,11 +645,9 @@ def build_pack(
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     with tmp_path.open("wb") as fh:
         fh.write(header_bytes)
+        for chunk in payload_chunks:
+            fh.write(chunk)
         fh.write(toc_bytes)
-        if pad_len:
-            fh.write(b"\x00" * pad_len)
-        for rec in prepared:
-            fh.write(rec["compressed"])  # type: ignore[arg-type]
     os.replace(tmp_path, out_path)
 
     total_src = sum(o.source_raw_bytes for o in object_reports)
@@ -592,9 +659,9 @@ def build_pack(
         codec=codec,
         compression_level=compression_level,
         target_dim=target_dim,
-        entry_count=entry_count,
+        entry_count=len(toc_entries),
         header_bytes=HEADER_SIZE,
-        toc_bytes=toc_byte_len,
+        toc_bytes=toc_len,
         payload_bytes=total_comp,
         pack_total_bytes=total_file_size,
         total_source_raw_bytes=total_src,
@@ -608,12 +675,12 @@ def build_pack(
 
 
 # ---------------------------------------------------------------------------
-# Reader & Verifier (O(log N) binary-search TOC lookup over mmap)
+# Reader & Verifier (O(log N) binary-search TOC lookup over validated index)
 # ---------------------------------------------------------------------------
 
 
 class PackReader:
-    """Zero-copy mmap reader for CGSPACK1 archives with O(log N) binary-search TOC."""
+    """Zero-copy mmap reader for canonical CGSPACK1 archives with O(log N) binary-search TOC."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
         self.path = Path(path)
@@ -622,16 +689,14 @@ class PackReader:
         if self._file_size < HEADER_SIZE:
             self._fh.close()
             raise PackFormatError(
-                f"file too small ({self._file_size} bytes) to contain CGSPACK1 header"
+                f"file too small ({self._file_size} bytes) to contain {HEADER_SIZE}-byte CGSPACK1 header"
             )
         self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
         self._buf = memoryview(self._mm)
         try:
             self.header = self._parse_and_validate_header()
-            self._toc_offset = self.header.toc_offset
-            self._entry_count = self.header.entry_count
-            self._key_pool_start = self._toc_offset + self._entry_count * TOC_ENTRY_SIZE
-            self._key_pool_end = self._toc_offset + self.header.toc_byte_len
+            self._entries: list[TocEntry] = self._parse_and_validate_toc()
+            self._sort_keys: list[tuple[bytes, int, bytes]] = [e.sort_key for e in self._entries]
         except Exception:
             self.close()
             raise
@@ -659,44 +724,35 @@ class PackReader:
             version,
             flags,
             entry_count,
-            default_codec,
             toc_offset,
-            toc_byte_len,
-            data_offset,
-            total_file_size,
+            toc_len,
             toc_crc32,
-            header_crc32,
+            reserved,
         ) = HEADER_STRUCT.unpack_from(self._buf, 0)
 
         if magic != MAGIC:
             raise PackFormatError(f"invalid magic: expected {MAGIC!r}, got {magic!r}")
         if version != FORMAT_VERSION:
             raise PackFormatError(f"unsupported CGSPACK1 version: {version}")
-        computed_header_crc = _crc32(self._buf[: HEADER_SIZE - 4])
-        if computed_header_crc != header_crc32:
-            raise PackFormatError(
-                f"header CRC32 mismatch: expected 0x{header_crc32:08x}, "
-                f"computed 0x{computed_header_crc:08x}"
-            )
-        if total_file_size != self._file_size:
-            raise PackFormatError(
-                f"file size mismatch (truncated or trailing bytes): "
-                f"header declares {total_file_size}, actual {self._file_size}"
-            )
+        if flags != 0:
+            raise PackFormatError(f"unsupported CGSPACK1 header flags: 0x{flags:04x}")
+        if reserved != 0:
+            raise PackFormatError(f"non-zero reserved header field: 0x{reserved:08x}")
         if entry_count > MAX_ENTRIES:
             raise PackFormatError(f"entry_count {entry_count} exceeds MAX_ENTRIES={MAX_ENTRIES}")
-        if toc_offset != HEADER_SIZE:
-            raise PackFormatError(f"unexpected toc_offset {toc_offset}; expected {HEADER_SIZE}")
-        if toc_offset + toc_byte_len > data_offset or data_offset > total_file_size:
+        if toc_len > MAX_TOC_BYTES:
+            raise PackFormatError(f"toc_len {toc_len} exceeds MAX_TOC_BYTES={MAX_TOC_BYTES}")
+        if toc_offset < HEADER_SIZE:
+            raise PackFormatError(f"toc_offset {toc_offset} overlaps {HEADER_SIZE}-byte header")
+        toc_end = toc_offset + toc_len
+        if toc_end != self._file_size:
             raise PackFormatError(
-                f"invalid section bounds: toc=({toc_offset}, +{toc_byte_len}), "
-                f"data_offset={data_offset}, total={total_file_size}"
+                f"file size mismatch (truncated or trailing bytes): "
+                f"toc_end={toc_end}, actual file_size={self._file_size}"
             )
-        if entry_count * TOC_ENTRY_SIZE > toc_byte_len:
-            raise PackFormatError(
-                f"toc_byte_len {toc_byte_len} smaller than {entry_count} fixed TOC entries"
-            )
-        computed_toc_crc = _crc32(self._buf[toc_offset : toc_offset + toc_byte_len])
+
+        with self._buf[toc_offset:toc_end] as toc_slice:
+            computed_toc_crc = _crc32(toc_slice)
         if computed_toc_crc != toc_crc32:
             raise PackFormatError(
                 f"TOC CRC32 mismatch: expected 0x{toc_crc32:08x}, computed 0x{computed_toc_crc:08x}"
@@ -705,108 +761,195 @@ class PackReader:
             version=version,
             flags=flags,
             entry_count=entry_count,
-            default_codec=default_codec,
             toc_offset=toc_offset,
-            toc_byte_len=toc_byte_len,
-            data_offset=data_offset,
-            total_file_size=total_file_size,
+            toc_len=toc_len,
             toc_crc32=toc_crc32,
-            header_crc32=header_crc32,
+            reserved=reserved,
         )
 
-    def _entry_at(self, index: int) -> TocEntry:
-        pos = self._toc_offset + index * TOC_ENTRY_SIZE
-        (
-            key_off,
-            key_len,
-            payload_off,
-            comp_len,
-            raw_len,
-            raw_crc,
-            comp_crc,
-            codec,
-            channels,
-            dx,
-            dy,
-            dz,
-            level,
-            _reserved,
-        ) = TOC_ENTRY_STRUCT.unpack_from(self._buf, pos)
-        k_start = self._key_pool_start + key_off
-        k_end = k_start + key_len
-        if key_len == 0 or key_len > MAX_KEY_BYTES or k_end > self._key_pool_end:
-            raise PackFormatError(f"TOC entry {index} has out-of-bounds key slice")
-        key_str = bytes(self._buf[k_start:k_end]).decode("utf-8")
-        return TocEntry(
-            key=key_str,
-            payload_offset=payload_off,
-            compressed_len=comp_len,
-            raw_len=raw_len,
-            raw_crc32=raw_crc,
-            compressed_crc32=comp_crc,
-            codec=codec,
-            channels=channels,
-            dims=(dx, dy, dz),
-            level=level,
-        )
+    def _parse_and_validate_toc(self) -> list[TocEntry]:
+        toc_start = self.header.toc_offset
+        toc_end = toc_start + self.header.toc_len
+        with self._buf[toc_start:toc_end] as toc_view:
+            toc_bytes = bytes(toc_view)
+        toc_len = len(toc_bytes)
+        pos = 0
+        entries: list[TocEntry] = []
+        prev_sort_key: tuple[bytes, int, bytes] | None = None
+        ranges: list[tuple[int, int, str]] = []
 
-    def lookup(self, key: str | bytes) -> TocEntry | None:
-        """O(log N) binary-search lookup directly over the mmap TOC."""
-        target = key.encode("utf-8") if isinstance(key, str) else key
+        for idx in range(self.header.entry_count):
+            if pos + 2 > toc_len:
+                raise PackFormatError(f"truncated TOC reading object_id length at entry {idx}")
+            (obj_len,) = _U16_STRUCT.unpack_from(toc_bytes, pos)
+            pos += 2
+            if obj_len == 0 or obj_len > MAX_KEY_PART_BYTES or pos + obj_len > toc_len:
+                raise PackFormatError(f"invalid object_id length {obj_len} at TOC entry {idx}")
+            obj_bytes = toc_bytes[pos : pos + obj_len]
+            pos += obj_len
+            try:
+                object_id = obj_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PackFormatError(f"non-UTF-8 object_id at TOC entry {idx}") from exc
+
+            if pos + 4 > toc_len:
+                raise PackFormatError(f"truncated TOC reading level/field_len at entry {idx}")
+            (level,) = _U16_STRUCT.unpack_from(toc_bytes, pos)
+            pos += 2
+            (fld_len,) = _U16_STRUCT.unpack_from(toc_bytes, pos)
+            pos += 2
+            if fld_len == 0 or fld_len > MAX_KEY_PART_BYTES or pos + fld_len > toc_len:
+                raise PackFormatError(f"invalid field length {fld_len} at TOC entry {idx}")
+            fld_bytes = toc_bytes[pos : pos + fld_len]
+            pos += fld_len
+            try:
+                field = fld_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PackFormatError(f"non-UTF-8 field at TOC entry {idx}") from exc
+
+            if pos + TOC_TAIL_SIZE > toc_len:
+                raise PackFormatError(f"truncated TOC tail at entry {idx}")
+            (
+                codec,
+                dtype,
+                dx,
+                dy,
+                dz,
+                offset,
+                comp_len,
+                raw_len,
+                raw_crc32,
+            ) = TOC_TAIL_STRUCT.unpack_from(toc_bytes, pos)
+            pos += TOC_TAIL_SIZE
+
+            if codec not in CODEC_ID_TO_NAME:
+                raise PackFormatError(f"unsupported codec id {codec} at TOC entry {idx}")
+            if dtype not in DTYPE_ID_TO_NAME:
+                raise PackFormatError(f"unsupported dtype id {dtype} at TOC entry {idx}")
+
+            skey = (obj_bytes, level, fld_bytes)
+            if prev_sort_key is not None:
+                if skey == prev_sort_key:
+                    raise PackFormatError(f"duplicate TOC key at entry {idx}: ({object_id!r}, {level}, {field!r})")
+                if skey < prev_sort_key:
+                    raise PackFormatError(f"TOC is not strictly sorted at entry {idx}")
+            prev_sort_key = skey
+
+            if raw_len > MAX_ENTRY_RAW_BYTES:
+                raise PackFormatError(f"entry {idx} raw_len {raw_len} exceeds limit")
+            if comp_len > MAX_ENTRY_COMPRESSED_BYTES:
+                raise PackFormatError(f"entry {idx} compressed_len {comp_len} exceeds limit")
+            if codec == CODEC_NONE and comp_len != raw_len:
+                raise PackFormatError(
+                    f"uncompressed entry {idx} has compressed_len {comp_len} != raw_len {raw_len}"
+                )
+            if codec == CODEC_ZLIB and raw_len > 0 and comp_len == 0:
+                raise PackFormatError(
+                    f"zlib entry {idx} has non-zero raw_len {raw_len} with zero compressed_len"
+                )
+            if dtype != DTYPE_BYTES:
+                expected_bytes = dx * dy * dz * DTYPE_ELEM_SIZE[dtype]
+                if raw_len != expected_bytes:
+                    raise PackFormatError(
+                        f"entry {idx} dtype {DTYPE_ID_TO_NAME[dtype]} dims {(dx, dy, dz)} "
+                        f"expects {expected_bytes} bytes, TOC has {raw_len}"
+                    )
+
+            if offset < HEADER_SIZE:
+                raise PackFormatError(f"entry {idx} offset {offset} overlaps header")
+            end = offset + comp_len
+            if end > self.header.toc_offset:
+                raise PackFormatError(
+                    f"entry {idx} payload range [{offset}, {end}) exceeds toc_offset {self.header.toc_offset}"
+                )
+            ranges.append((offset, end, f"{object_id}/L{level}/{field}"))
+
+            entries.append(
+                TocEntry(
+                    object_id=object_id,
+                    level=level,
+                    field=field,
+                    codec=codec,
+                    dtype=dtype,
+                    dims=(dx, dy, dz),
+                    payload_offset=offset,
+                    compressed_len=comp_len,
+                    raw_len=raw_len,
+                    raw_crc32=raw_crc32,
+                )
+            )
+
+        if pos != toc_len:
+            raise PackFormatError(f"TOC has {toc_len - pos} trailing unconsumed bytes")
+
+        # Verify non-overlapping payload ranges.
+        ranges.sort(key=lambda r: (r[0], r[1]))
+        for i in range(1, len(ranges)):
+            prev_start, prev_end, prev_k = ranges[i - 1]
+            cur_start, _cur_end, cur_k = ranges[i]
+            if cur_start < prev_end:
+                raise PackFormatError(
+                    f"overlapping payload ranges: {prev_k!r} [{prev_start}, {prev_end}) "
+                    f"and {cur_k!r} starting at {cur_start}"
+                )
+
+        return entries
+
+    def lookup(
+        self,
+        key_or_object_id: str | tuple[str, int, str],
+        level: int | None = None,
+        field: str | None = None,
+    ) -> TocEntry | None:
+        """O(log N) binary-search lookup by ``(object_id, level, field)`` or ``object_id/L{level}/field``."""
+        if level is not None and field is not None:
+            if not isinstance(key_or_object_id, str):
+                raise TypeError("object_id must be str when level and field are provided")
+            target = (key_or_object_id.encode("utf-8"), int(level), field.encode("utf-8"))
+        elif isinstance(key_or_object_id, tuple):
+            obj, lvl, fld = key_or_object_id
+            target = (obj.encode("utf-8"), int(lvl), fld.encode("utf-8"))
+        else:
+            obj, lvl, fld = parse_canonical_key(key_or_object_id)
+            target = (obj.encode("utf-8"), lvl, fld.encode("utf-8"))
+
+        keys = self._sort_keys
         lo = 0
-        hi = self._entry_count - 1
-        toc_offset = self._toc_offset
-        key_pool_start = self._key_pool_start
-        key_pool_end = self._key_pool_end
-        buf = self._buf
-        unpack_key_ref = _KEY_REF_STRUCT.unpack_from
-
+        hi = len(keys) - 1
         while lo <= hi:
             mid = (lo + hi) >> 1
-            pos = toc_offset + mid * TOC_ENTRY_SIZE
-            k_off, k_len = unpack_key_ref(buf, pos)
-            k_start = key_pool_start + k_off
-            k_end = k_start + k_len
-            if k_end > key_pool_end:
-                raise PackFormatError(f"corrupt key bounds at TOC index {mid}")
-            candidate = bytes(buf[k_start:k_end])
-            if candidate == target:
-                return self._entry_at(mid)
-            if candidate < target:
+            cand = keys[mid]
+            if cand == target:
+                return self._entries[mid]
+            if cand < target:
                 lo = mid + 1
             else:
                 hi = mid - 1
         return None
 
     def iter_entries(self) -> Iterable[TocEntry]:
-        for idx in range(self._entry_count):
-            yield self._entry_at(idx)
+        return iter(self._entries)
 
-    def read_cube(self, key: str) -> np.ndarray:
-        """Look up ``key``, verify both CRCs, decompress, and return uint8 ndarray."""
-        entry = self.lookup(key)
+    def read_bytes(
+        self,
+        key_or_object_id: str | tuple[str, int, str],
+        level: int | None = None,
+        field: str | None = None,
+    ) -> bytes:
+        """Look up entry, decompress, verify raw CRC32, and return raw bytes."""
+        entry = self.lookup(key_or_object_id, level=level, field=field)
         if entry is None:
-            raise KeyError(f"key not found in CGSPACK1 archive: {key!r}")
-        return self.read_entry_cube(entry)
+            raise KeyError(f"key not found in CGSPACK1 archive: {key_or_object_id!r}")
+        return self.read_entry_bytes(entry)
 
-    def read_entry_cube(self, entry: TocEntry) -> np.ndarray:
+    def read_entry_bytes(self, entry: TocEntry) -> bytes:
         end = entry.payload_offset + entry.compressed_len
-        if entry.payload_offset < self.header.data_offset or end > self.header.total_file_size:
+        if entry.payload_offset < HEADER_SIZE or end > self.header.toc_offset:
             raise PackFormatError(
                 f"entry {entry.key!r} payload range [{entry.payload_offset}, {end}) out of bounds"
             )
-        comp_bytes = bytes(self._buf[entry.payload_offset : end])
-        comp_crc = _crc32(comp_bytes)
-        if comp_crc != entry.compressed_crc32:
-            raise PackFormatError(
-                f"compressed CRC32 mismatch for {entry.key!r}: "
-                f"expected 0x{entry.compressed_crc32:08x}, got 0x{comp_crc:08x}"
-            )
-        expected_voxels = entry.dims[0] * entry.dims[1] * entry.dims[2] * entry.channels
-        if entry.raw_len != expected_voxels:
-            raise PackFormatError(
-                f"entry {entry.key!r} raw_len {entry.raw_len} != dims*channels {expected_voxels}"
-            )
+        with self._buf[entry.payload_offset : end] as payload_slice:
+            comp_bytes = bytes(payload_slice)
         raw_bytes = decompress_payload(comp_bytes, entry.codec, entry.raw_len)
         raw_crc = _crc32(raw_bytes)
         if raw_crc != entry.raw_crc32:
@@ -814,7 +957,46 @@ class PackReader:
                 f"raw CRC32 mismatch for {entry.key!r}: "
                 f"expected 0x{entry.raw_crc32:08x}, got 0x{raw_crc:08x}"
             )
-        return np.frombuffer(raw_bytes, dtype=np.uint8).reshape(entry.shape).copy()
+        return raw_bytes
+
+    def read_cube(
+        self,
+        key_or_object_id: str | tuple[str, int, str],
+        level: int | None = None,
+        field: str | None = None,
+    ) -> np.ndarray:
+        """Look up entry, decompress, verify CRC32, and return uint8 ndarray."""
+        entry = self.lookup(key_or_object_id, level=level, field=field)
+        if entry is None:
+            raise KeyError(f"key not found in CGSPACK1 archive: {key_or_object_id!r}")
+        return self.read_entry_cube(entry)
+
+    def read_entry_cube(self, entry: TocEntry) -> np.ndarray:
+        if entry.dtype not in (DTYPE_U8, DTYPE_BYTES):
+            raise PackFormatError(
+                f"entry {entry.key!r} has dtype {entry.dtype_name}, expected u8 or bytes"
+            )
+        if any(d == 0 for d in entry.dims):
+            raise PackFormatError(f"entry {entry.key!r} has zero dimension {entry.dims}")
+        voxel_count = entry.dims[0] * entry.dims[1] * entry.dims[2]
+        if entry.dtype == DTYPE_U8:
+            if entry.raw_len != voxel_count:
+                raise PackFormatError(
+                    f"entry {entry.key!r} raw_len {entry.raw_len} != dims {voxel_count}"
+                )
+            shape: tuple[int, ...] = entry.dims
+        else:
+            if entry.raw_len % voxel_count != 0:
+                raise PackFormatError(
+                    f"entry {entry.key!r} raw_len {entry.raw_len} is not a multiple of dims {voxel_count}"
+                )
+            ch = entry.raw_len // voxel_count
+            if ch not in (1, 2, 3, 4):
+                raise PackFormatError(f"entry {entry.key!r} has unsupported channel count {ch}")
+            shape = entry.dims if ch == 1 else (*entry.dims, ch)
+
+        raw_bytes = self.read_entry_bytes(entry)
+        return np.frombuffer(raw_bytes, dtype=np.uint8).reshape(shape).copy()
 
 
 def verify_pack(
@@ -825,45 +1007,26 @@ def verify_pack(
     """Validate header, sorted TOC, non-overlapping ranges, all CRCs, and TOC lookup speed."""
     with PackReader(path) as reader:
         entries = list(reader.iter_entries())
-
-        # Verify strict key ordering.
-        prev_key_bytes: bytes | None = None
-        ranges: list[tuple[int, int, str]] = []
         total_raw = 0
         total_comp = 0
         obj_summaries: list[dict[str, object]] = []
 
         for entry in entries:
-            kb = entry.key.encode("utf-8")
-            if prev_key_bytes is not None and kb <= prev_key_bytes:
-                raise PackFormatError(
-                    f"TOC is not strictly sorted: {entry.key!r} follows {prev_key_bytes!r}"
-                )
-            prev_key_bytes = kb
-
-            if entry.channels not in (1, 2, 3, 4):
-                raise PackFormatError(
-                    f"entry {entry.key!r} has unsupported channel count {entry.channels}"
-                )
             if any(d == 0 for d in entry.dims):
                 raise PackFormatError(f"entry {entry.key!r} has zero dimension {entry.dims}")
 
-            start = entry.payload_offset
-            end = start + entry.compressed_len
-            if start < reader.header.data_offset or end > reader.header.total_file_size:
-                raise PackFormatError(
-                    f"entry {entry.key!r} payload [{start}, {end}) outside data section"
-                )
-            ranges.append((start, end, entry.key))
-
-            # Full payload decompression + CRC verification.
-            _ = reader.read_entry_cube(entry)
+            # Full payload decompression + CRC32 verification.
+            _ = reader.read_entry_bytes(entry)
 
             total_raw += entry.raw_len
             total_comp += entry.compressed_len
             obj_summaries.append(
                 {
                     "key": entry.key,
+                    "object_id": entry.object_id,
+                    "level": entry.level,
+                    "field": entry.field,
+                    "dtype": entry.dtype_name,
                     "shape": list(entry.shape),
                     "codec": entry.codec_name,
                     "preview_raw_bytes": entry.raw_len,
@@ -875,30 +1038,21 @@ def verify_pack(
                 }
             )
 
-        # Verify non-overlapping payload ranges.
-        ranges.sort(key=lambda r: r[0])
-        for idx in range(1, len(ranges)):
-            prev_start, prev_end, prev_k = ranges[idx - 1]
-            cur_start, _cur_end, cur_k = ranges[idx]
-            if cur_start < prev_end:
-                raise PackFormatError(
-                    f"overlapping payload ranges: {prev_k!r} [{prev_start}, {prev_end}) "
-                    f"and {cur_k!r} starting at {cur_start}"
-                )
-
         # Microsecond TOC lookup benchmark.
         timings_us: list[float] = []
         iters = max(1, lookup_iterations) if entries else 0
         if entries:
-            keys_bytes = [e.key.encode("utf-8") for e in entries]
-            n_keys = len(keys_bytes)
+            tuples = [(e.object_id, e.level, e.field) for e in entries]
+            n_keys = len(tuples)
             for i in range(iters):
-                k = keys_bytes[i % n_keys]
+                obj, lvl, fld = tuples[i % n_keys]
                 t0 = time.perf_counter_ns()
-                found = reader.lookup(k)
+                found = reader.lookup(obj, lvl, fld)
                 t1 = time.perf_counter_ns()
                 if found is None:
-                    raise PackFormatError(f"binary-search lookup failed for existing key {k!r}")
+                    raise PackFormatError(
+                        f"binary-search lookup failed for existing key ({obj!r}, {lvl}, {fld!r})"
+                    )
                 timings_us.append((t1 - t0) / 1_000.0)
             timings_us.sort()
             mean_us = sum(timings_us) / len(timings_us)
@@ -911,7 +1065,7 @@ def verify_pack(
             pack_path=str(reader.path),
             valid=True,
             entry_count=len(entries),
-            pack_total_bytes=reader.header.total_file_size,
+            pack_total_bytes=reader._file_size,
             total_preview_raw_bytes=total_raw,
             total_compressed_bytes=total_comp,
             codec_compression_ratio=(total_raw / total_comp) if total_comp else 0.0,
@@ -1134,7 +1288,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--codec",
         choices=tuple(sorted(CODEC_NAME_TO_ID)),
         default="zlib",
-        help="Compression codec for payloads (default: zlib).",
+        help="Compression codec for payloads: zlib or none (default: zlib).",
     )
     parser.add_argument(
         "--level",

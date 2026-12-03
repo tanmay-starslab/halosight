@@ -66,10 +66,13 @@ def test_downsample_validation_errors() -> None:
         pack.downsample_volume(np.zeros((64, 64, 32), dtype=np.uint8))
     with pytest.raises(ValueError, match="larger target"):
         pack.downsample_volume(np.zeros((32, 32, 32), dtype=np.uint8), target_dim=64)
+    # 4D singleton-channel cubes must be rejected so round-trips preserve rank.
+    with pytest.raises(ValueError, match="singleton-channel"):
+        pack.downsample_volume(np.zeros((64, 64, 64, 1), dtype=np.uint8), target_dim=64)
 
 
 # ---------------------------------------------------------------------------
-# Deterministic CGSPACK1 pack/read/verify tests
+# Deterministic CGSPACK1 pack/read/verify tests (Rust wire-format parity)
 # ---------------------------------------------------------------------------
 
 
@@ -81,7 +84,7 @@ def synthetic_256_cubes() -> tuple[np.ndarray, np.ndarray]:
     )
 
 
-@pytest.mark.parametrize("codec", ["zlib", "gzip", "none"])
+@pytest.mark.parametrize("codec", ["zlib", "none"])
 def test_build_is_deterministic_and_roundtrips_losslessly(
     tmp_path: Path,
     codec: str,
@@ -105,7 +108,20 @@ def test_build_is_deterministic_and_roundtrips_losslessly(
     b1 = p1.read_bytes()
     b2 = p2.read_bytes()
     assert hashlib.sha256(b1).hexdigest() == hashlib.sha256(b2).hexdigest()
-    assert b1[:8] == b"CGSPACK1"
+
+    # Verify exact 40-byte canonical Rust CGSPACK1 header layout.
+    assert pack.HEADER_SIZE == 40
+    magic, version, flags, entry_count, toc_offset, toc_len, toc_crc32, reserved = (
+        struct.unpack_from("<8sHHIQQII", b1, 0)
+    )
+    assert magic == b"CGSPACK1"
+    assert version == 1
+    assert flags == 0
+    assert entry_count == 2
+    assert toc_offset >= 40
+    assert toc_offset + toc_len == len(b1)
+    assert toc_crc32 == (zlib.crc32(b1[toc_offset:]) & 0xFFFFFFFF)
+    assert reserved == 0
 
     # Sorted TOC order in report.
     assert [o.key for o in rep1.objects] == [
@@ -113,13 +129,16 @@ def test_build_is_deterministic_and_roundtrips_losslessly(
         "z-halo-02/L0/rgba",
     ]
     assert rep1.entry_count == 2
+    assert rep1.header_bytes == 40
     assert rep1.downsample_ratio == pytest.approx(64.0)
     assert rep1.pack_total_bytes == len(b1)
     assert rep1.objects[0].source_raw_bytes == 256**3
     assert rep1.objects[0].preview_raw_bytes == 64**3
+    assert rep1.objects[0].dtype == "u8"
     assert rep1.objects[1].source_raw_bytes == (256**3) * 4
     assert rep1.objects[1].preview_raw_bytes == (64**3) * 4
-    if codec in ("zlib", "gzip"):
+    assert rep1.objects[1].dtype == "bytes"
+    if codec == "zlib":
         assert rep1.codec_compression_ratio > 2.0
         assert rep1.archive_overall_ratio > 128.0
     assert rep2.pack_total_bytes == rep1.pack_total_bytes
@@ -130,9 +149,12 @@ def test_build_is_deterministic_and_roundtrips_losslessly(
 
     with pack.PackReader(p1) as reader:
         assert reader.lookup("nonexistent/L0/density") is None
+        assert reader.lookup("nonexistent", 0, "density") is None
         got_a = reader.read_cube("a-halo-01/L0/density")
+        got_a_tuple = reader.read_cube("a-halo-01", 0, "density")
         got_b = reader.read_cube("z-halo-02/L0/rgba")
         np.testing.assert_array_equal(got_a, expected_a)
+        np.testing.assert_array_equal(got_a_tuple, expected_a)
         np.testing.assert_array_equal(got_b, expected_b)
 
     # Verify mode passes and achieves microsecond TOC lookup.
@@ -140,7 +162,25 @@ def test_build_is_deterministic_and_roundtrips_losslessly(
     assert vrep.valid is True
     assert vrep.entry_count == 2
     assert vrep.lookup_iterations == 200
-    assert vrep.mean_lookup_us < 1000.0  # sub-millisecond (typically ~2-20 us)
+    assert vrep.mean_lookup_us < 1000.0  # sub-millisecond (typically ~1-20 us)
+
+
+def test_toc_sorting_matches_rust_packkey_tuple_order(tmp_path: Path) -> None:
+    """Ensure TOC sorts by (object_id, level_u16, field) exactly like Rust PackKey Ord."""
+    cube = np.zeros((16, 16, 16), dtype=np.uint8)
+    items = [
+        pack.VolumeItem(object_id="halo-1", cube=cube, level=0, field="density"),
+        pack.VolumeItem(object_id="halo", cube=cube, level=10, field="density"),
+        pack.VolumeItem(object_id="halo", cube=cube, level=2, field="density"),
+    ]
+    out = tmp_path / "order.cgspack"
+    rep = pack.build_pack(items, out, target_dim=16, codec="zlib")
+    assert [(o.object_id, o.level, o.field) for o in rep.objects] == [
+        ("halo", 2, "density"),
+        ("halo", 10, "density"),
+        ("halo-1", 0, "density"),
+    ]
+    assert pack.verify_pack(out).valid is True
 
 
 def test_duplicate_keys_rejected(tmp_path: Path) -> None:
@@ -176,17 +216,31 @@ def _build_small_pack(tmp_path: Path) -> Path:
 def test_verify_detects_header_corruption(tmp_path: Path) -> None:
     p = _build_small_pack(tmp_path)
     raw = bytearray(p.read_bytes())
-    raw[10] ^= 0xFF  # flip bit in version/flags inside header
+    raw[8] ^= 0xFF  # corrupt u16 version
     corrupt = tmp_path / "bad_header.cgspack"
     corrupt.write_bytes(raw)
-    with pytest.raises(pack.PackFormatError, match="version|header CRC32"):
+    with pytest.raises(pack.PackFormatError, match="version"):
         pack.verify_pack(corrupt)
+
+    raw_flags = bytearray(p.read_bytes())
+    raw_flags[10] = 1  # non-zero flags
+    bad_flags = tmp_path / "bad_flags.cgspack"
+    bad_flags.write_bytes(raw_flags)
+    with pytest.raises(pack.PackFormatError, match="flags"):
+        pack.verify_pack(bad_flags)
+
+    raw_res = bytearray(p.read_bytes())
+    raw_res[36] = 1  # non-zero reserved
+    bad_res = tmp_path / "bad_reserved.cgspack"
+    bad_res.write_bytes(raw_res)
+    with pytest.raises(pack.PackFormatError, match="reserved"):
+        pack.verify_pack(bad_res)
 
 
 def test_verify_detects_toc_corruption(tmp_path: Path) -> None:
     p = _build_small_pack(tmp_path)
     raw = bytearray(p.read_bytes())
-    raw[pack.HEADER_SIZE + 12] ^= 0x01  # flip bit in TOC
+    raw[-4] ^= 0x01  # flip bit inside trailing TOC
     corrupt = tmp_path / "bad_toc.cgspack"
     corrupt.write_bytes(raw)
     with pytest.raises(pack.PackFormatError, match="TOC CRC32"):
@@ -196,10 +250,10 @@ def test_verify_detects_toc_corruption(tmp_path: Path) -> None:
 def test_verify_detects_payload_corruption(tmp_path: Path) -> None:
     p = _build_small_pack(tmp_path)
     raw = bytearray(p.read_bytes())
-    raw[-10] ^= 0x55  # flip bit inside last payload
+    raw[pack.HEADER_SIZE + 8] ^= 0x55  # flip bit inside first payload
     corrupt = tmp_path / "bad_payload.cgspack"
     corrupt.write_bytes(raw)
-    with pytest.raises(pack.PackFormatError, match="compressed CRC32"):
+    with pytest.raises(pack.PackFormatError, match="corrupt zlib|raw CRC32"):
         pack.verify_pack(corrupt)
 
 
@@ -218,31 +272,78 @@ def test_verify_detects_truncation_and_trailing_bytes(tmp_path: Path) -> None:
         pack.verify_pack(trailing)
 
 
+def test_verify_detects_trailing_bytes_after_zlib_stream(tmp_path: Path) -> None:
+    """Reject valid zlib stream followed by extra unconsumed bytes inside compressed_len."""
+    cube = pack.generate_synthetic_halo_cube(dim=16, channels=1, seed=3)
+    raw_bytes = cube.tobytes(order="C")
+    raw_crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+    comp_with_junk = zlib.compress(raw_bytes, level=6) + b"JUNK"
+
+    entry = pack.TocEntry(
+        object_id="obj-0",
+        level=0,
+        field="density",
+        codec=pack.CODEC_ZLIB,
+        dtype=pack.DTYPE_U8,
+        dims=(16, 16, 16),
+        payload_offset=pack.HEADER_SIZE,
+        compressed_len=len(comp_with_junk),
+        raw_len=len(raw_bytes),
+        raw_crc32=raw_crc,
+    )
+    toc_bytes = pack.serialize_toc([entry])
+    toc_offset = pack.HEADER_SIZE + len(comp_with_junk)
+    header = pack.HEADER_STRUCT.pack(
+        pack.MAGIC,
+        pack.FORMAT_VERSION,
+        0,
+        1,
+        toc_offset,
+        len(toc_bytes),
+        zlib.crc32(toc_bytes) & 0xFFFFFFFF,
+        0,
+    )
+    out = tmp_path / "trailing_zlib.cgspack"
+    out.write_bytes(header + comp_with_junk + toc_bytes)
+    with pytest.raises(pack.PackFormatError, match="trailing bytes"):
+        pack.verify_pack(out)
+
+
 def test_verify_detects_overlapping_payload_ranges(tmp_path: Path) -> None:
     p = _build_small_pack(tmp_path)
+    with pack.PackReader(p) as reader:
+        entries = list(reader.iter_entries())
+        toc_offset = reader.header.toc_offset
     raw = bytearray(p.read_bytes())
+    payload_section = bytes(raw[pack.HEADER_SIZE : toc_offset])
 
-    # Point entry 1's payload_offset to entry 0's payload_offset and recompute TOC + header CRCs.
-    e0 = list(pack.TOC_ENTRY_STRUCT.unpack_from(raw, pack.HEADER_SIZE))
-    e1 = list(pack.TOC_ENTRY_STRUCT.unpack_from(raw, pack.HEADER_SIZE + pack.TOC_ENTRY_SIZE))
-    e1[2] = e0[2]  # payload_offset
-    e1[3] = e0[3]  # compressed_len
-    e1[4] = e0[4]  # raw_len
-    e1[5] = e0[5]  # raw_crc32
-    e1[6] = e0[6]  # compressed_crc32
-    pack.TOC_ENTRY_STRUCT.pack_into(raw, pack.HEADER_SIZE + pack.TOC_ENTRY_SIZE, *e1)
-
-    header = list(pack.HEADER_STRUCT.unpack_from(raw, 0))
-    toc_off = header[5]
-    toc_len = header[6]
-    new_toc_crc = zlib.crc32(raw[toc_off : toc_off + toc_len]) & 0xFFFFFFFF
-    header[9] = new_toc_crc
-    prefix = struct.pack("<8sIIIIQQQQI", *header[:10])
-    new_hdr_crc = zlib.crc32(prefix) & 0xFFFFFFFF
-    raw[: pack.HEADER_SIZE] = prefix + struct.pack("<I", new_hdr_crc)
-
+    # Point entry 1 at entry 0's payload range and rebuild TOC + header.
+    bad_entries = list(entries)
+    bad_entries[1] = pack.TocEntry(
+        object_id=entries[1].object_id,
+        level=entries[1].level,
+        field=entries[1].field,
+        codec=entries[0].codec,
+        dtype=entries[0].dtype,
+        dims=entries[0].dims,
+        payload_offset=entries[0].payload_offset,
+        compressed_len=entries[0].compressed_len,
+        raw_len=entries[0].raw_len,
+        raw_crc32=entries[0].raw_crc32,
+    )
+    new_toc = pack.serialize_toc(bad_entries)
+    new_header = pack.HEADER_STRUCT.pack(
+        pack.MAGIC,
+        pack.FORMAT_VERSION,
+        0,
+        len(bad_entries),
+        toc_offset,
+        len(new_toc),
+        zlib.crc32(new_toc) & 0xFFFFFFFF,
+        0,
+    )
     overlap = tmp_path / "overlap.cgspack"
-    overlap.write_bytes(raw)
+    overlap.write_bytes(new_header + payload_section + new_toc)
     with pytest.raises(pack.PackFormatError, match="overlapping payload"):
         pack.verify_pack(overlap)
 
@@ -275,7 +376,7 @@ def test_cli_build_and_verify_from_npy_raw_and_synthetic(
             "--output",
             str(out_pack),
             "--codec",
-            "gzip",
+            "zlib",
             "--json-report",
             str(build_json_path),
         ]
@@ -289,7 +390,7 @@ def test_cli_build_and_verify_from_npy_raw_and_synthetic(
     build_report = json.loads(build_json_path.read_text(encoding="utf-8"))
     assert build_report["format"] == "CGSPACK1"
     assert build_report["entry_count"] == 2
-    assert build_report["codec"] == "gzip"
+    assert build_report["codec"] == "zlib"
 
     rc_v = pack.main(
         [
