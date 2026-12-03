@@ -200,12 +200,12 @@ describe('Wave 88A Desktop Hands-Free Head & Hand Tracking Parity', () => {
       assert.match(headerSrc, /data-cmd="toggle-handsfree"[^>]*data-tooltip=/);
     });
 
-    it('fixes the sensitivity slider blue-fill bug across studio.css, unified3d/index.html, and headctl.js', () => {
-      const studioCss = readRepoFile('ui/src/styles/studio.css');
-      assert.match(studioCss, /\.cgs-hf-card\s*\{/);
-      assert.match(studioCss, /\.cgs-hf-slider::-webkit-slider-runnable-track/);
-      assert.match(studioCss, /\.cgs-hf-slider::-webkit-slider-thumb/);
-      assert.match(studioCss, /\.cgs-hf-slider::-moz-range-progress/);
+    it('fixes the sensitivity slider blue-fill bug across hands-free-card.css, unified3d/index.html, and headctl.js', () => {
+      const handsFreeCss = readRepoFile('ui/src/styles/hands-free-card.css');
+      assert.match(handsFreeCss, /\.cgs-hf-card\s*\{/);
+      assert.match(handsFreeCss, /\.cgs-hf-slider::-webkit-slider-runnable-track/);
+      assert.match(handsFreeCss, /\.cgs-hf-slider::-webkit-slider-thumb/);
+      assert.match(handsFreeCss, /\.cgs-hf-slider::-moz-range-progress/);
 
       for (const rel of ['portals/shared/js/headctl.js', 'portals/cgm/js/headctl.js']) {
         const src = readRepoFile(rel);

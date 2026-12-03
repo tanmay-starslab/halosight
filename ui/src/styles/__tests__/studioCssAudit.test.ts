@@ -43,6 +43,11 @@ const jwstAlmaModalCss = readFileSync(resolve(process.cwd(), 'src/styles/jwst-al
 const xrismSzModalCss = readFileSync(resolve(process.cwd(), 'src/styles/xrism-sz-modal.css'), 'utf8');
 const agnSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/agn-smbh-modal.css'), 'utf8');
 const neutronStarModalCss = readFileSync(resolve(process.cwd(), 'src/styles/neutron-star-modal.css'), 'utf8');
+const explorerHudCss = readFileSync(resolve(process.cwd(), 'src/styles/explorer-hud.css'), 'utf8');
+const workflowWorkbenchModalCss = readFileSync(resolve(process.cwd(), 'src/styles/workflow-workbench-modal.css'), 'utf8');
+const workflowStepperCss = readFileSync(resolve(process.cwd(), 'src/styles/workflow-stepper.css'), 'utf8');
+const handsFreeCardCss = readFileSync(resolve(process.cwd(), 'src/styles/hands-free-card.css'), 'utf8');
+const shortcutsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/shortcuts-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -95,6 +100,11 @@ const allModalCss = [
   xrismSzModalCss,
   agnSmbhModalCss,
   neutronStarModalCss,
+  explorerHudCss,
+  workflowWorkbenchModalCss,
+  workflowStepperCss,
+  handsFreeCardCss,
+  shortcutsModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1215,6 +1225,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/XrismSzModal.ts', '../styles/xrism-sz-modal.css', xrismSzModalCss, '.xrism-backdrop'],
       ['src/components/AgnSmbhModal.ts', '../styles/agn-smbh-modal.css', agnSmbhModalCss, '.agn-backdrop'],
       ['src/components/NeutronStarModal.ts', '../styles/neutron-star-modal.css', neutronStarModalCss, '.ns-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-104D lazy-component stylesheets modular, imported by their components, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/ExplorerHud.ts', '../styles/explorer-hud.css', explorerHudCss, '.explorer-hud'],
+      ['src/components/WorkflowWorkbenchModal.ts', '../styles/workflow-workbench-modal.css', workflowWorkbenchModalCss, '.wf-backdrop'],
+      ['src/components/WorkflowStepper.ts', '../styles/workflow-stepper.css', workflowStepperCss, '.wf-stepper'],
+      ['src/lib/handsFreeBridge.ts', '../styles/hands-free-card.css', handsFreeCardCss, '.cgs-hf-card'],
+      ['src/components/ShortcutsModal.ts', '../styles/shortcuts-modal.css', shortcutsModalCss, '#shortcuts-modal.shortcuts-modal-backdrop'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
