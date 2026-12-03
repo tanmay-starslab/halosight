@@ -87,8 +87,8 @@ describe('PhoebeToolkitModal (Dual-Engine Eclipsing Binary Studio)', () => {
     assert.ok(!main.includes('const dlToolkit ='), 'must not duplicate ?toolkit= handling');
   });
 
-  it('defines base .modal-overlay fixed positioning, .open, and [hidden] rules in studio.css', () => {
-    const css = readSrc('styles/studio.css');
+  it('defines base .modal-overlay fixed positioning, .open, and [hidden] rules in modal-backdrop-shell.css', () => {
+    const css = readSrc('styles/modal-backdrop-shell.css');
     assert.match(
       css,
       /\.modal-overlay\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*z-index:\s*var\(--z-modal\);[^}]*display:\s*none;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/s,

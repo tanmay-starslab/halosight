@@ -1,3 +1,4 @@
+import '../styles/ion-zoom-export-glass.css';
 import '../styles/perf-hud.css';
 
 export interface GpuTelemetryData {

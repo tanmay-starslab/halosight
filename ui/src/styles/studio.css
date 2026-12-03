@@ -1205,62 +1205,7 @@ button {
   margin: 0 3px;
 }
 
-/* Dock Popovers (appear cleanly above the bottom dock) */
-
-@keyframes dock-popover-in {
-  from {
-    opacity: 0;
-    transform: translateY(5px) scale(0.99);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.popover-sub {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--text-muted);
-}
-
-.popover-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.field-group-label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0;
-  color: var(--text-secondary);
-}
-
-.field-chip {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-hairline);
-  color: var(--text-secondary);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.field-chip:hover {
-  color: var(--text-primary);
-  border-color: var(--border-strong);
-}
-
-.field-chip.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-border);
-  color: var(--accent-text);
-}
+/* Extracted to ui/src/styles/spectra-dock-popover-controls.css (Wave-109F lazy-loaded by SpectraPane.ts) */
 
 /* ===== 16-Ion Spectra Pane ===== */
 .spectra-root {
@@ -1654,85 +1599,15 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 }
 
 /* ===== Modals (Command Palette, HDF5, Help/Docs, Update) ===== */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: var(--modal-scrim);
-  backdrop-filter: blur(10px) saturate(140%);
-  -webkit-backdrop-filter: blur(10px) saturate(140%);
-  display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  z-index: var(--z-modal);
-}
-
-.modal-backdrop.open {
-  display: flex;
-  animation: modal-scrim-in 130ms var(--ease-crisp) both;
-}
-
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: var(--z-modal);
-  display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: var(--modal-scrim, rgba(6, 10, 18, 0.72));
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.modal-overlay.open {
-  display: flex;
-}
-
+/* Keep modal backdrops/overlays hidden (even if .open is toggled synchronously) until modal-backdrop-shell.css loads and applies .open { display: flex } + fixed positioning */
+.modal-backdrop,
+.modal-overlay,
 .modal-overlay[hidden] {
   display: none;
 }
-
-.modal-card {
-  background: var(--bg-surface-solid);
-  color: var(--text-primary);
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  box-shadow: var(--shadow-modal);
-  overflow: hidden;
-}
-
-.modal-card > .modal-header {
-  background: var(--bg-chrome);
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border-hairline);
-}
+/* Extracted to ui/src/styles/modal-backdrop-shell.css (Wave-109F lazy-loaded by modalManager.ts) */
 
 /* Extracted to ui/src/styles/palette-card-shell.css (Wave-108F lazy-loaded by CommandPalette.ts, Hdf5Modal.ts & HelpModal.ts) */
-
-@keyframes modal-scrim-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-@keyframes modal-glass-in {
-  from {
-    opacity: 0;
-    transform: translateY(-6px) scale(0.99);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
 
 /* Extracted to ui/src/styles/tng-salsa-banner.css (Wave-106C lazy-loaded by tngSpectraClient.ts & TngApiTab.ts) */
 
@@ -1969,8 +1844,7 @@ input[type='range'].studio-range::-moz-range-thumb:hover {
 .mini-pill-btn,
 .toggle-chip,
 .icon-btn-flat,
-.menu-trigger,
-.field-chip {
+.menu-trigger {
   transition:
     background-color 160ms var(--ease-flow),
     border-color 160ms var(--ease-flow),
@@ -2036,8 +1910,7 @@ input[type='range'].studio-range:focus-visible {
 }
 
 /* WCAG 2.2 AA SC 2.4.11 (Focus Not Obscured): keep focused controls clear of sticky headers/bars */
-.spectra-root,
-.analysis-root {
+.spectra-root {
   scroll-padding-top: 56px;
   scroll-padding-bottom: 44px;
 }
@@ -2045,45 +1918,12 @@ input[type='range'].studio-range:focus-visible {
 .spectra-root button,
 .spectra-root select,
 .spectra-root input,
-.spectra-root [tabindex],
-.analysis-root button,
-.analysis-root select,
-.analysis-root input,
-.analysis-root [tabindex],
-.ask-drawer button,
-.ask-drawer textarea,
-.ask-drawer a,
-.ask-drawer [tabindex] {
+.spectra-root [tabindex] {
   scroll-margin-top: 56px;
   scroll-margin-bottom: 44px;
 }
 
-/* WCAG 2.2 AA SC 2.4.11: keep focused table rows and controls clear of sticky <thead> bars */
-.tng-table-wrap,
-.ja-table-scroll,
-.dmh-table-scroll,
-.sub-table-scroll,
-.uimp-table-wrap,
-.mlps-table-scroll,
-.gal-dyn-table-scroll,
-.swind-table-scroll {
-  scroll-padding-top: 36px;
-  scroll-padding-bottom: 12px;
-}
-
-:is(
-  .tng-results-table,
-  .ja-phot-table,
-  .dmh-score-table,
-  .sub-sat-table,
-  .uimp-table,
-  .mlps-table,
-  .gal-dyn-table,
-  .swind-table
-) tbody :is(tr, td, button, a, input, select, [tabindex]) {
-  scroll-margin-top: 36px;
-  scroll-margin-bottom: 12px;
-}
+/* Extracted to ui/src/styles/modal-table-scroll-margins.css (Wave-109F lazy-loaded by modalManager.ts, AnalysisView.ts & AskChatDrawer.ts) */
 
 .viewport-root.local3d-viewport-root:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -2736,14 +2576,13 @@ input[type='range'].studio-range:focus-visible {
 
 /* Extracted to ui/src/styles/perf-hud.css (Wave-104F lazy-loaded by PerfHud.ts) */
 
-.export-card button:focus-visible,
-.perf-hud button:focus-visible,
 .status-perf-btn:focus-visible,
 [data-open-export]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
 }
+/* Extracted lazy .export-card / .perf-hud focus rings to ui/src/styles/ion-zoom-export-glass.css (Wave-109F) */
 
 /* ===== Wave 10: Left-Edge Vertical 3D Camera Preset Rail (Jakob's Law), Ion Zoom & Observatory ===== */
 
@@ -2860,7 +2699,6 @@ input[type='range'].studio-range:focus-visible {
   background: rgba(17, 19, 24, 0.16);
 }
 
-[data-zoom-copy-latex],
 [data-spectra-copy-latex] {
   white-space: nowrap;
   flex-shrink: 0;
@@ -2870,27 +2708,24 @@ input[type='range'].studio-range:focus-visible {
     color 150ms ease;
 }
 
-[data-zoom-copy-latex].active,
 [data-spectra-copy-latex].active {
   background: rgba(74, 222, 128, 0.14);
   border-color: rgba(74, 222, 128, 0.46);
   color: var(--emerald);
 }
 
-[data-theme='light'] [data-zoom-copy-latex].active,
 [data-theme='light'] [data-spectra-copy-latex].active {
   background: rgba(21, 128, 61, 0.12);
   border-color: rgba(21, 128, 61, 0.45);
   color: #14532d;
 }
 
-[data-zoom-copy-latex]:focus-visible,
-[data-spectra-copy-latex]:focus-visible,
-[data-zoom-xaxis]:focus-visible {
+[data-spectra-copy-latex]:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
 }
+/* Extracted [data-zoom-copy-latex] & [data-zoom-xaxis] to ui/src/styles/ion-zoom-export-glass.css (Wave-109F) */
 
 @media (max-width: 1180px) {
   .viewport-root .cgs-cam-preset-pill {
@@ -2932,13 +2767,7 @@ input[type='range'].studio-range:focus-visible {
   -webkit-backdrop-filter: none;
 }
 
-/* Tier 2 Floating Liquid-Glass Modals & HUDs (24px blur + specular rim + deep shadow) */
-.menu-dropdown,
-.ion-zoom-card,
-#perf-hud {
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-}
+/* Extracted Tier-2 glass blur for .menu-dropdown, .ion-zoom-card & #perf-hud to ui/src/styles/ion-zoom-export-glass.css (Wave-109F) */
 
 /* Aligned Velocity Stack Segmented Toggle (Grid | Stack, hotkey V) */
 .spectra-root .spectra-layout-toggle {
@@ -3104,11 +2933,10 @@ input[type='range'].studio-range:focus-visible {
 
 /* Extracted to ui/src/styles/analysis-view.css (Wave-104F lazy-loaded by AnalysisView.ts) */
 
-.segmented[hidden],
-.ion-zoom-card [data-voigt-only][hidden],
-.ion-zoom-card [data-thermal-only][hidden] {
+.segmented[hidden] {
   display: none !important;
 }
+/* Extracted .ion-zoom-card [data-voigt-only][hidden] & [data-thermal-only][hidden] to ui/src/styles/ion-zoom-export-glass.css (Wave-109F) */
 
 /* Extracted to ui/src/styles/analysis-view.css and ui/src/styles/roi-bundle-panel.css (Wave-104F) */
 
@@ -3858,77 +3686,7 @@ html[data-font-scale='120'] {
   --focus-ring-soft: rgba(29, 78, 216, 0.18);
 }
 
-[data-theme='dark'][data-accent-theme='solar']:not([data-cvd='true']) {
-  --accent: #dca843;
-  --accent-soft: rgba(217, 164, 65, 0.15);
-  --accent-border: rgba(217, 164, 65, 0.46);
-  --accent-text: #f2cf80;
-  --focus-ring: rgba(220, 168, 67, 0.78);
-  --focus-ring-soft: rgba(220, 168, 67, 0.22);
-}
-
-[data-theme='light'][data-accent-theme='solar']:not([data-cvd='true']) {
-  --accent: #9a6508;
-  --accent-soft: rgba(154, 101, 8, 0.14);
-  --accent-border: rgba(154, 101, 8, 0.50);
-  --accent-text: #5c3b00;
-  --focus-ring: rgba(154, 101, 8, 0.80);
-  --focus-ring-soft: rgba(154, 101, 8, 0.18);
-}
-
-[data-theme='dark'][data-accent-theme='emerald']:not([data-cvd='true']) {
-  --accent: #34d399;
-  --accent-soft: rgba(16, 185, 129, 0.16);
-  --accent-border: rgba(52, 211, 153, 0.46);
-  --accent-text: #6ee7b7;
-  --focus-ring: rgba(52, 211, 153, 0.80);
-  --focus-ring-soft: rgba(52, 211, 153, 0.22);
-}
-
-[data-theme='light'][data-accent-theme='emerald']:not([data-cvd='true']) {
-  --accent: #047857;
-  --accent-soft: rgba(4, 120, 87, 0.13);
-  --accent-border: rgba(4, 120, 87, 0.48);
-  --accent-text: #065f46;
-  --focus-ring: rgba(4, 120, 87, 0.80);
-  --focus-ring-soft: rgba(4, 120, 87, 0.18);
-}
-
-[data-theme='dark'][data-accent-theme='amethyst']:not([data-cvd='true']) {
-  --accent: #a78bfa;
-  --accent-soft: rgba(139, 92, 246, 0.18);
-  --accent-border: rgba(167, 139, 250, 0.48);
-  --accent-text: #c4b5fd;
-  --focus-ring: rgba(167, 139, 250, 0.82);
-  --focus-ring-soft: rgba(167, 139, 250, 0.22);
-}
-
-[data-theme='light'][data-accent-theme='amethyst']:not([data-cvd='true']) {
-  --accent: #6d28d9;
-  --accent-soft: rgba(109, 40, 217, 0.12);
-  --accent-border: rgba(109, 40, 217, 0.48);
-  --accent-text: #5b21b6;
-  --focus-ring: rgba(109, 40, 217, 0.80);
-  --focus-ring-soft: rgba(109, 40, 217, 0.18);
-}
-
-[data-theme='dark'][data-accent-theme='graphite']:not([data-cvd='true']) {
-  --accent: #d4d4d8;
-  --accent-soft: rgba(212, 212, 216, 0.14);
-  --accent-border: rgba(212, 212, 216, 0.42);
-  --accent-text: #e4e4e7;
-  --focus-ring: rgba(228, 228, 231, 0.78);
-  --focus-ring-soft: rgba(228, 228, 231, 0.20);
-}
-
-[data-theme='light'][data-accent-theme='graphite']:not([data-cvd='true']) {
-  --accent: #27272a;
-  --accent-soft: rgba(39, 39, 42, 0.10);
-  --accent-border: rgba(39, 39, 42, 0.42);
-  --accent-text: #18181b;
-  --focus-ring: rgba(39, 39, 42, 0.78);
-  --focus-ring-soft: rgba(39, 39, 42, 0.16);
-}
+/* Extracted optional accent themes (solar, emerald, amethyst, graphite) to ui/src/styles/accent-themes-optional.css (Wave-109F lazy-loaded by settingsStore.ts & SettingsModal.ts) */
 
 /* Extracted to ui/src/styles/settings-accent-theme.css (Wave-106C lazy-loaded by SettingsModal.ts) */
 
@@ -4020,23 +3778,7 @@ html[data-font-scale='120'] {
    Tactile Elevated Design System & Workbench Shell Revamp
    ============================================================================ */
 
-[data-theme='dark'][data-accent-theme='crimson']:not([data-cvd='true']) {
-  --accent: #fb7185;
-  --accent-soft: rgba(244, 63, 94, 0.16);
-  --accent-border: rgba(251, 113, 133, 0.50);
-  --accent-text: #fda4af;
-  --focus-ring: rgba(251, 113, 133, 0.84);
-  --focus-ring-soft: rgba(244, 63, 94, 0.22);
-}
-
-[data-theme='light'][data-accent-theme='crimson']:not([data-cvd='true']) {
-  --accent: #be123c;
-  --accent-soft: rgba(190, 18, 60, 0.12);
-  --accent-border: rgba(190, 18, 60, 0.48);
-  --accent-text: #9f1239;
-  --focus-ring: rgba(190, 18, 60, 0.82);
-  --focus-ring-soft: rgba(190, 18, 60, 0.18);
-}
+/* Extracted crimson accent theme to ui/src/styles/accent-themes-optional.css (Wave-109F lazy-loaded by settingsStore.ts & SettingsModal.ts) */
 
 /* Elevated cards & crisp specular surfaces */
 .rail-active-card,
