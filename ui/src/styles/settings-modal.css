@@ -1149,6 +1149,118 @@
   gap: 6px;
 }
 
+.settings-auth-discovery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+}
+
+[data-theme='light'] .settings-auth-discovery {
+  background: var(--bg-surface-1);
+}
+
+.settings-auth-discovery-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-auth-discovery-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-auth-discovery-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-auth-discovery-oauth {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+}
+
+.settings-auth-discovery-headline {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.settings-auth-discovery-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-auth-discovery-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-1);
+}
+
+[data-theme='light'] .settings-auth-discovery-item {
+  background: var(--bg-surface-2);
+}
+
+.settings-auth-discovery-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.settings-auth-discovery-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-auth-discovery-name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-auth-discovery-detail {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.settings-auth-discovery-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-auth-use-btn {
+  min-height: 26px;
+}
+
+.settings-auth-discovery-empty {
+  font-size: var(--fs-xs);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
 /* Diagnostics Cards */
 
 .settings-diag-card {
