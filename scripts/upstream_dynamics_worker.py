@@ -1127,12 +1127,11 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     # dn / dlog10(M) = ln(10) * (rho_m0 / M) * f(sigma) * |d ln(1/sigma) / d ln M|
     dn_dlog10m = math.log(10.0) * (rho_m0 / m_arr) * f_sigma * np.abs(dln_inv_sigma_dlnm)
 
-    # Concentration-mass relation c(M, z) with high-z Diemer & Joyce (2019)-style upturn and mdef scaling
+    # Concentration-mass relation c_200c(M, z) with high-z Diemer & Joyce (2019)-style upturn.
+    # Kept consistently at 200c to match the response/CSV `c_200` label and native Colossus path.
     c_floor = 3.0 + 0.35 * np.maximum(nu - 2.0, 0.0) ** 1.3
     c_base = 8.4 * ((m_arr / 1.0e12) ** (-0.098)) * ((1.0 + z) ** (-0.65))
-    # Scale slightly for mdef relative to 200c (r_200m > r_200c -> larger c_mdef = r_mdef / r_s)
-    mdef_scale = (200.0 / (delta_m * om_z)) ** (1.0 / 3.0)
-    c_200 = np.clip(np.maximum(c_base, c_floor) * mdef_scale, 2.2, 24.0)
+    c_200 = np.clip(np.maximum(c_base, c_floor), 2.2, 24.0)
 
     # Tinker et al. (2010, ApJ 724, 878) Eq. (6) & Table 2 linear halo bias b(nu, Delta_m)
     y_t10 = math.log10(max(delta_m, 100.0))

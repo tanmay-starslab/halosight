@@ -1130,8 +1130,32 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             return -math.inf
         return log_likelihood(theta)
 
+    age_lo, age_hi = priors["log_age_gyr"]
+    z_lo, z_hi = priors["z"]
+    max_t_u_gyr = _age_of_universe_gyr(z_lo)
+    min_age_gyr = 10.0 ** age_lo
+    if min_age_gyr >= max_t_u_gyr:
+        raise ValueError(
+            f"No physical support in joint (z, log_age_gyr) prior: minimum stellar age "
+            f"({min_age_gyr:.4g} Gyr) exceeds age of the Universe at z_min={z_lo:.3g} "
+            f"({max_t_u_gyr:.4g} Gyr)."
+        )
+
+    # Restrict effective upper redshift to the region where t_universe(z) >= 10**age_lo
+    if _age_of_universe_gyr(z_hi) >= min_age_gyr:
+        z_eff_hi = z_hi
+    else:
+        lo_b, hi_b = z_lo, z_hi
+        for _ in range(48):
+            mid_b = 0.5 * (lo_b + hi_b)
+            if _age_of_universe_gyr(mid_b) >= min_age_gyr:
+                lo_b = mid_b
+            else:
+                hi_b = mid_b
+        z_eff_hi = lo_b
+
     # Coarse grid search for redshift, stellar mass, and dust to avoid low-z/high-z Balmer-Lyman degeneracy
-    z_grid = np.linspace(priors["z"][0], priors["z"][1], 36)
+    z_grid = np.linspace(z_lo, z_eff_hi, 36)
     m_grid = np.linspace(priors["log_mstar"][0], priors["log_mstar"][1], 12)
     av_lo, av_hi = priors["av_mag"]
     av_grid = [
@@ -1139,16 +1163,16 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         av_lo + 0.45 * (av_hi - av_lo),
         av_lo + 0.80 * (av_hi - av_lo),
     ]
-    age_lo, age_hi = priors["log_age_gyr"]
     met_mid = 0.5 * (priors["log_z_zsun"][0] + priors["log_z_zsun"][1])
 
     def _safe_age_for_z(zv: float) -> float:
-        t_u_log = math.log10(max(_age_of_universe_gyr(zv), 1e-3)) - 1e-3
-        hi_eff = min(age_hi, t_u_log)
-        lo_eff = min(age_lo, hi_eff - 1e-4)
-        return 0.5 * (lo_eff + hi_eff)
+        t_u_log = math.log10(max(_age_of_universe_gyr(zv), 1e-6))
+        hi_eff = min(age_hi, t_u_log - 1e-4)
+        if hi_eff < age_lo:
+            return age_lo
+        return 0.5 * (age_lo + hi_eff)
 
-    z_mid = 0.5 * (priors["z"][0] + priors["z"][1])
+    z_mid = 0.5 * (z_lo + z_eff_hi)
     best_lp = -math.inf
     best_init = [
         z_mid,
@@ -1186,9 +1210,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 float(np.clip(res.x[i], bounds[i][0] + 1e-5, bounds[i][1] - 1e-5))
                 for i in range(len(bounds))
             ]
-            max_age_log = math.log10(max(_age_of_universe_gyr(cand[0]), 1e-3)) - 1e-3
-            cand[3] = min(cand[3], max(bounds[3][0] + 1e-5, max_age_log))
-            if log_prob(cand) > best_lp:
+            max_age_log = math.log10(max(_age_of_universe_gyr(cand[0]), 1e-6)) - 1e-4
+            cand[3] = min(cand[3], max_age_log)
+            if cand[3] >= bounds[3][0] and log_prob(cand) > best_lp:
                 best_init = cand
     except Exception:
         pass
@@ -1201,14 +1225,13 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         import dynesty  # type: ignore[import-not-found]
 
         def prior_transform(u: Sequence[float]) -> List[float]:
-            z_val = bounds[0][0] + float(u[0]) * (bounds[0][1] - bounds[0][0])
+            z_val = z_lo + float(u[0]) * (z_eff_hi - z_lo)
             m_val = bounds[1][0] + float(u[1]) * (bounds[1][1] - bounds[1][0])
             av_val = bounds[2][0] + float(u[2]) * (bounds[2][1] - bounds[2][0])
-            # Enforce physical stellar age <= t_universe(z)
-            t_u_log = math.log10(max(_age_of_universe_gyr(z_val), 1e-3))
-            age_hi_eff = min(bounds[3][1], t_u_log)
-            age_lo_eff = min(bounds[3][0], age_hi_eff - 1e-4)
-            age_val = age_lo_eff + float(u[3]) * (age_hi_eff - age_lo_eff)
+            # Enforce physical stellar age <= t_universe(z) without violating declared age_lo
+            t_u_log = math.log10(max(_age_of_universe_gyr(z_val), 1e-6))
+            age_hi_eff = max(bounds[3][0], min(bounds[3][1], t_u_log))
+            age_val = bounds[3][0] + float(u[3]) * (age_hi_eff - bounds[3][0])
             met_val = bounds[4][0] + float(u[4]) * (bounds[4][1] - bounds[4][0])
             return [z_val, m_val, av_val, age_val, met_val]
 

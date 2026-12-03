@@ -293,7 +293,12 @@ def test_b4_phys_03_04_analytical_disk_density_and_tinker10_mdef_bias() -> None:
     rho_direct = float(udw._component_density(mn_only[0], np.array([0.3]), np.array([0.0]), np.array([0.0]))[0])
     assert prof[0]["rho_msun_kpc3"] == pytest.approx(rho_direct, rel=1e-3)
 
-    # B4-PHYS-04: Tinker et al. (2010) bias must respond to mdef changes
-    b_200m = [r["bias"] for r in udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200m", "n_mass_bins": 16})]
-    b_200c = [r["bias"] for r in udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200c", "n_mass_bins": 16})]
+    # B4-PHYS-04: Tinker et al. (2010) bias must respond to mdef changes, while c_200 stays consistent (200c)
+    rows_200m = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200m", "n_mass_bins": 16})
+    rows_200c = udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200c", "n_mass_bins": 16})
+    b_200m = [r["bias"] for r in rows_200m]
+    b_200c = [r["bias"] for r in rows_200c]
     assert any(abs(a - b) > 1e-3 for a, b in zip(b_200m, b_200c)), "Tinker10 bias must depend on mdef"
+    c_200m = [r["c_200"] for r in rows_200m]
+    c_200c = [r["c_200"] for r in rows_200c]
+    assert c_200m == pytest.approx(c_200c, rel=1e-6), "c_200 must stay consistent (200c) across mdef"

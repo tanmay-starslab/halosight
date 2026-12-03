@@ -1072,14 +1072,19 @@ impl WorkerRuntimeState {
 
     fn record_stdout_line(&self, id: &str, line: &str) {
         let now_ms = unix_now_ms();
-        let mut is_slurm = false;
+        let mut is_sbatch = false;
         if let Ok(mut slots) = self.inner.slots.write() {
             if let Some(slot) = slots.get_mut(id) {
-                is_slurm = slot.kind == WorkerKind::SlurmJob;
+                is_sbatch = slot.kind == WorkerKind::SlurmJob
+                    && slot
+                        .command_preview
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|cmd| cmd == "sbatch");
                 slot.push_stdout_line(line, now_ms);
             }
         }
-        if is_slurm {
+        if is_sbatch {
             if let Some(job_id) = extract_submitted_slurm_job_id(line) {
                 if let Ok(mut jobs) = self.inner.tracked_slurm_jobs.write() {
                     jobs.insert(job_id);
@@ -1480,12 +1485,13 @@ fn validate_python_science_launch(
 fn extract_submitted_slurm_job_id(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("Submitted batch job ") {
-        let token = rest.split_whitespace().next()?;
-        if !token.is_empty() && token.chars().all(|c| c.is_ascii_digit() || c == '_') {
-            return Some(token.to_string());
+        if let Some(token) = rest.split_whitespace().next() {
+            if let Ok(valid) = crate::slurm_cluster::validate_job_id(token) {
+                return Some(valid);
+            }
         }
     }
-    None
+    crate::slurm_cluster::parse_sbatch_job_id(trimmed).ok()
 }
 
 fn validate_confined_output_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
@@ -3076,5 +3082,33 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn test_extract_submitted_slurm_job_id_handles_standard_and_parsable() {
+        assert_eq!(
+            extract_submitted_slurm_job_id("Submitted batch job 12345"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("Submitted batch job 12345 on cluster sol"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("12345"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("12345;sol"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("12345_0;sol"),
+            Some("12345_0".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("sbatch: error: invalid partition"),
+            None
+        );
     }
 }

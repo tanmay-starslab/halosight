@@ -261,6 +261,22 @@ def test_b5_phys_01_age_cannot_exceed_universe_age_at_high_z() -> None:
     age_q = next(q for q in data["posterior_summary"] if q["name"] == "log_age_gyr")
     assert 10.0 ** age_q["p84"] <= mod._age_of_universe_gyr(6.5) + 1e-3
 
+    # Empty joint (z, log_age_gyr) prior support must be rejected rather than silently violating age_lo
+    rc_empty, _, err_empty = _run_worker(
+        "run",
+        {
+            "engine": "prospector",
+            "sampler": "builtin_affine_mcmc",
+            "data_kind": "photometry",
+            "priors": {"z": [10.0, 12.0], "log_age_gyr": [0.0, 0.8]},
+            "n_walkers": 12,
+            "n_steps": 40,
+            "seed": 42,
+        },
+    )
+    assert rc_empty != 0
+    assert "No physical support" in err_empty
+
 
 def test_b5_phys_02_single_igm_attenuation_and_resolution_scaled_line_width() -> None:
     import importlib.util
