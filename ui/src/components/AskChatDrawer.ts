@@ -1,3 +1,4 @@
+import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { formatInlineLatexHtml } from '../utils/mathFormat';

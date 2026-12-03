@@ -229,7 +229,8 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
 
   it('enforces focus-visible on .ion-zoom-lsf-select and responsive narrow-viewport CSS', () => {
     const css = uiSrc('styles', 'studio.css');
-    assert.match(css, /\.ion-zoom-lsf-select:focus-visible\s*\{/);
+    const ionZoomCss = uiSrc('styles', 'ion-zoom-modal.css');
+    assert.match(ionZoomCss, /\.ion-zoom-lsf-select:focus-visible\s*\{/);
     assert.match(css, /@media\s*\(max-width:\s*900px\)/);
     assert.match(css, /@media\s*\(max-width:\s*820px\)[\s\S]*?\.split-workspace\s*\{\s*flex-direction:\s*column;/);
 

@@ -1,3 +1,4 @@
+import '../styles/labs-hub-modal.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import {
   fetchBackendsStatus,
