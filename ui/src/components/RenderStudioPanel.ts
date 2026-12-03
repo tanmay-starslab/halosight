@@ -745,7 +745,7 @@ function ensureRenderStudioStyles(): void {
   position: absolute;
   top: 48px;
   right: 12px;
-  bottom: 168px;
+  bottom: 192px;
   width: min(332px, calc(100% - 76px));
   max-width: calc(100% - 76px);
   z-index: 18;
