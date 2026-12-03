@@ -678,7 +678,9 @@ fn pah_drude_profile(lambda_um: f64) -> f64 {
 #[derive(Debug, Clone, Copy)]
 struct PreparedNebular {
     l_ha_lsun: f64,
+    #[cfg_attr(not(test), allow(dead_code))]
     lines: [(f64, f64, f64); 8], // (center_um, inv_sigma_um, peak_l_lam)
+    line_lums: [(f64, f64); 8], // (center_um, line_lum_lsun)
 }
 
 impl PreparedNebular {
@@ -698,30 +700,104 @@ impl PreparedNebular {
             (1.8751, 0.0120, 0.12),
         ];
         let mut lines = [(0.0, 0.0, 0.0); 8];
+        let mut line_lums = [(0.0, 0.0); 8];
         for (i, (lam0, sigma, ratio)) in specs.into_iter().enumerate() {
             let inv_sigma = 1.0 / sigma;
-            let peak_l_lam = ratio * l_ha_lsun * inv_sigma * inv_sqrt_2pi;
+            let line_lum = ratio * l_ha_lsun;
+            let peak_l_lam = line_lum * inv_sigma * inv_sqrt_2pi;
             lines[i] = (lam0, inv_sigma, peak_l_lam);
+            line_lums[i] = (lam0, line_lum);
         }
-        Self { l_ha_lsun, lines }
+        Self {
+            l_ha_lsun,
+            lines,
+            line_lums,
+        }
     }
 
     #[inline]
+    fn eval_continuum_lambda_l(&self, lambda_um: f64) -> f64 {
+        if (0.12..=2.5).contains(&lambda_um) {
+            0.14 * self.l_ha_lsun * (0.36 / lambda_um).powf(0.4) * (-lambda_um / 2.2).exp()
+        } else {
+            0.0
+        }
+    }
+
+    /// Conservatively deposit each narrow nebular line's exact analytical luminosity into
+    /// its enclosing log-wavelength bin(s) so `integrate_dln_lambda` conserves total line
+    /// luminosity regardless of SED grid resolution.
+    fn deposit_lines_onto_grid(&self, lambdas: &[f64], l_int: &mut [f64]) {
+        let n = lambdas.len();
+        if n < 2 || l_int.len() != n {
+            return;
+        }
+        let trap_weight = |idx: usize| -> f64 {
+            if idx == 0 {
+                0.5 * (lambdas[1] / lambdas[0]).ln()
+            } else if idx == n - 1 {
+                0.5 * (lambdas[n - 1] / lambdas[n - 2]).ln()
+            } else {
+                0.5 * (lambdas[idx + 1] / lambdas[idx - 1]).ln()
+            }
+        };
+        for (lam0, line_lum) in self.line_lums {
+            if line_lum <= 0.0 || lam0 < lambdas[0] || lam0 > lambdas[n - 1] {
+                continue;
+            }
+            let hi = lambdas.partition_point(|&x| x < lam0).clamp(1, n - 1);
+            let lo = hi - 1;
+            let x0 = lambdas[lo].ln();
+            let x1 = lambdas[hi].ln();
+            let t = ((lam0.ln() - x0) / (x1 - x0).max(1e-12)).clamp(0.0, 1.0);
+            let w_lo = trap_weight(lo).max(1e-12);
+            let w_hi = trap_weight(hi).max(1e-12);
+            l_int[lo] += (1.0 - t) * line_lum / w_lo;
+            l_int[hi] += t * line_lum / w_hi;
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn eval_lambda_l(&self, lambda_um: f64) -> f64 {
-        let mut total = 0.0;
+        let mut total = self.eval_continuum_lambda_l(lambda_um);
         for (lam0, inv_sigma, peak_l_lam) in self.lines {
             let dz = (lambda_um - lam0) * inv_sigma;
             if dz.abs() < 6.0 {
                 total += lambda_um * peak_l_lam * (-0.5 * dz * dz).exp();
             }
         }
-        if (0.12..=2.5).contains(&lambda_um) {
-            let cont =
-                0.14 * self.l_ha_lsun * (0.36 / lambda_um).powf(0.4) * (-lambda_um / 2.2).exp();
-            total += cont;
-        }
         total
     }
+}
+
+/// Madau (1995) IGM transmission at rest-frame wavelength `lam_rest_um` for a source at redshift `z`,
+/// evaluating the Ly-alpha / Ly-beta forest optical depth at absorber redshift `z_abs`.
+#[inline]
+fn igm_transmission_madau95(lam_rest_um: f64, z: f64) -> f64 {
+    if !z.is_finite() || !lam_rest_um.is_finite() || z <= 0.05 || lam_rest_um >= 0.1216 {
+        return 1.0;
+    }
+    if lam_rest_um < 0.0912 {
+        return 0.0;
+    }
+    let z_abs_lya = (lam_rest_um / 0.1216) * (1.0 + z) - 1.0;
+    let tau_lya = if z_abs_lya > 0.0 {
+        0.0036 * (1.0 + z_abs_lya).powf(3.46)
+    } else {
+        0.0
+    };
+    let tau_lyb = if lam_rest_um < 0.1026 {
+        let z_abs_lyb = (lam_rest_um / 0.1026) * (1.0 + z) - 1.0;
+        if z_abs_lyb > 0.0 {
+            0.0017 * (1.0 + z_abs_lyb).powf(3.46)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    (-(tau_lya + tau_lyb)).exp().clamp(1.0e-5, 1.0)
 }
 
 /// Nebular emission-line `lambda * L_lambda` contribution scaled by SFR & metallicity.
@@ -932,8 +1008,11 @@ pub fn run_powderday_toolkit(
         let stellar = m_w_true[0] * ssp_true[0].eval_lambda_l(lam)
             + m_w_true[1] * ssp_true[1].eval_lambda_l(lam)
             + m_w_true[2] * ssp_true[2].eval_lambda_l(lam);
-        let neb = neb_prepared.map_or(0.0, |np| np.eval_lambda_l(lam));
-        l_int[idx] = (stellar + neb).max(0.0);
+        let neb_cont = neb_prepared.as_ref().map_or(0.0, |np| np.eval_continuum_lambda_l(lam));
+        l_int[idx] = (stellar + neb_cont).max(0.0);
+    }
+    if let Some(np) = neb_prepared.as_ref() {
+        np.deposit_lines_onto_grid(&lambdas, &mut l_int);
     }
 
     // 4. 3D Dust Radiative Transfer geometry & effective V-band optical depth
@@ -1028,18 +1107,20 @@ pub fn run_powderday_toolkit(
     let t_dust_lum_k = (t_lum_num / t_lum_den.max(1e-30)).clamp(5.0, 140.0);
 
     // 6. Multi-temperature modified blackbody + Draine & Li PAH dust re-emission (exact energy balance!)
+    // Normalize warm PDR/birth-cloud weight in bolometric luminosity space (~9% of MBB L_IR)
+    // so the emergent IR SED peak tracks the radially solved equilibrium T_dust(r) profile.
     let t_warm = (2.15 * t_dust_lum_k).clamp(45.0, 195.0);
-    let warm_weight = 0.025 * t_mass_den.max(1e-12);
+    let warm_weight = 0.10 * t_lum_den.max(1e-12) / t_warm.powf(exp_p).max(1e-30);
     let mut raw_mbb = vec![0.0; req.n_sed_bins];
     let mut raw_pah = vec![0.0; req.n_sed_bins];
     for (idx, &lam) in lambdas.iter().enumerate() {
         let mut mbb_sum = 0.0;
         let kappa = (100.0 / lam.max(1.0)).powf(beta_em);
         for pt in &dust_radial {
-            let w_shell = pt.r_kpc * pt.sigma_dust_msun_pc2;
+            let w_shell = 2.0 * PI * pt.r_kpc * pt.sigma_dust_msun_pc2;
             mbb_sum += w_shell * lambda_planck(lam, pt.t_dust_k);
         }
-        // Add warm PDR/birth-cloud component (~2.2x T_lum)
+        // Add warm PDR/birth-cloud component (~2.15x T_lum)
         let mbb_warm = warm_weight * lambda_planck(lam, t_warm);
         raw_mbb[idx] = (kappa * (mbb_sum + mbb_warm)).max(0.0);
         raw_pah[idx] = if req.include_pah {
@@ -1253,10 +1334,16 @@ fn synthesize_mock_images(
     let mut out = Vec::with_capacity(bands.len());
     for &(band_id, label, lam_um, instrument) in bands {
         let lam_rest_um = lam_um / (1.0 + req.redshift);
-        let band_lum = match band_id {
-            "uv_fuv" | "opt_r" => interp_sed_at(lambdas, l_atten, lam_rest_um),
-            "alma_b7" => interp_sed_at(lambdas, l_dust, lam_rest_um),
-            _ => interp_sed_at(lambdas, l_total, lam_rest_um),
+        let band_lum = if lam_rest_um < 0.0912 {
+            // Ionizing continuum below 912 A Lyman limit is absorbed by HI in ISM/IGM
+            0.0
+        } else {
+            let raw_lum = match band_id {
+                "uv_fuv" | "opt_r" => interp_sed_at(lambdas, l_atten, lam_rest_um),
+                "alma_b7" => interp_sed_at(lambdas, l_dust, lam_rest_um),
+                _ => interp_sed_at(lambdas, l_total, lam_rest_um),
+            };
+            raw_lum * igm_transmission_madau95(lam_rest_um, req.redshift)
         };
         let (flux_mjy, ab_mag) =
             flux_mjy_and_ab_mag_with_dl(band_lum, lam_rest_um, req.redshift, dl_mpc);
@@ -1887,6 +1974,76 @@ mod tests {
             let a = (-0.4 * ebv * std::f64::consts::LN_10 * k).exp();
             let b = 10.0_f64.powf(-0.4 * ebv * k);
             assert!((a - b).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn wave79e_shell_mbb_2pi_weight_preserves_radial_tdust_fir_peak() {
+        let req = PowderdayToolkitRequest::default();
+        let res = run_powderday_toolkit(&req).expect("default powderday run");
+        // Find FIR dust peak wavelength (lambda >= 20 um)
+        let peak_pt = res
+            .sed
+            .iter()
+            .filter(|pt| pt.wavelength_um >= 20.0)
+            .max_by(|a, b| a.lambda_l_dust_lsun.total_cmp(&b.lambda_l_dust_lsun))
+            .expect("FIR peak point");
+        // For radial T_dust_lum ~ 20-35 K, MBB peak must lie in FIR (> 55 um), not swamped at ~30 um
+        assert!(
+            peak_pt.wavelength_um > 55.0,
+            "emergent dust SED peak ({:.1} um) should track radial T_dust_lum ({:.1} K) in the FIR",
+            peak_pt.wavelength_um,
+            res.summary.t_dust_lum_weighted_k
+        );
+        assert!(
+            (res.summary.energy_balance_ratio - 1.0).abs() < 1e-3,
+            "energy balance violated: ratio={}",
+            res.summary.energy_balance_ratio
+        );
+    }
+
+    #[test]
+    fn wave79e_highz_mock_images_drop_out_below_lyman_limit() {
+        for preset_id in ["tng50_starburst_z2", "fire2_dwarf_z6"] {
+            let preset = powderday_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+                .unwrap();
+            let res = run_powderday_toolkit(&preset.request).expect("preset run");
+            let fuv = res
+                .mock_images
+                .iter()
+                .find(|img| img.band_id == "uv_fuv")
+                .expect("uv_fuv image");
+            assert!(
+                fuv.flux_mjy <= 1e-11 && fuv.ab_mag > 40.0,
+                "preset {preset_id} (z={}) GALEX FUV (lam_rest < 0.0912 um) must drop out, got flux={} mJy, mag={}",
+                preset.request.redshift,
+                fuv.flux_mjy,
+                fuv.ab_mag
+            );
+        }
+    }
+
+    #[test]
+    fn wave79e_nebular_line_deposition_conserves_exact_luminosity_across_grid_resolutions() {
+        let neb = PreparedNebular::new(15.0, 0.5);
+        let expected_line_lum: f64 = neb.line_lums.iter().map(|&(_, l)| l).sum();
+        let log_lmin = 0.09_f64.ln();
+        let log_lmax = 2000.0_f64.ln();
+
+        for n_bins in [64usize, 128, 256] {
+            let lambdas: Vec<f64> = (0..n_bins)
+                .map(|i| (log_lmin + (i as f64 / (n_bins - 1) as f64) * (log_lmax - log_lmin)).exp())
+                .collect();
+            let mut l_lines = vec![0.0; n_bins];
+            neb.deposit_lines_onto_grid(&lambdas, &mut l_lines);
+            let integrated = integrate_dln_lambda(&lambdas, &l_lines);
+            let rel_err = (integrated - expected_line_lum).abs() / expected_line_lum;
+            assert!(
+                rel_err < 1e-12,
+                "nebular line luminosity not conserved for n_bins={n_bins}: got {integrated}, expected {expected_line_lum}"
+            );
         }
     }
 }
