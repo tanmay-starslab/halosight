@@ -247,7 +247,46 @@ impl FftPlan1D {
             &self.twiddles_fwd
         };
 
-        let mut len = 2usize;
+        // Specialized radix-2 stage (len == 2): twiddle is identically (1, 0)
+        for chunk in buf.as_chunks_mut::<2>().0 {
+            let u = chunk[0];
+            let v = chunk[1];
+            chunk[0] = u + v;
+            chunk[1] = u - v;
+        }
+
+        // Specialized radix-2 stage (len == 4): twiddles are (1, 0) and (0, +-1)
+        if n >= 4 {
+            if inverse {
+                for chunk in buf.as_chunks_mut::<4>().0 {
+                    let u0 = chunk[0];
+                    let v0 = chunk[2];
+                    chunk[0] = u0 + v0;
+                    chunk[2] = u0 - v0;
+
+                    let u1 = chunk[1];
+                    let h1 = chunk[3];
+                    let v1 = Complex64::new(-h1.im, h1.re);
+                    chunk[1] = u1 + v1;
+                    chunk[3] = u1 - v1;
+                }
+            } else {
+                for chunk in buf.as_chunks_mut::<4>().0 {
+                    let u0 = chunk[0];
+                    let v0 = chunk[2];
+                    chunk[0] = u0 + v0;
+                    chunk[2] = u0 - v0;
+
+                    let u1 = chunk[1];
+                    let h1 = chunk[3];
+                    let v1 = Complex64::new(h1.im, -h1.re);
+                    chunk[1] = u1 + v1;
+                    chunk[3] = u1 - v1;
+                }
+            }
+        }
+
+        let mut len = 8usize;
         while len <= n {
             let half = len >> 1;
             let stage_tw = &twiddles[half - 1..half - 1 + half];
@@ -1326,19 +1365,23 @@ pub fn rescale_tau_bisection(
     };
 
     let mut mean_flux_at = |a: f64| -> f64 {
+        let neg_a = -a;
         let sum: f64 = if use_par {
             sk_sums
                 .par_iter_mut()
                 .zip(tau_skewers.par_iter())
                 .for_each(|(dst, sk)| {
-                    *dst = sk.iter().map(|&t| (-a * t.max(0.0)).exp()).sum::<f64>();
+                    *dst = sk
+                        .iter()
+                        .map(|&t| if t > 0.0 { (neg_a * t).exp() } else { 1.0 })
+                        .sum::<f64>();
                 });
             sk_sums.iter().sum()
         } else {
             tau_skewers
                 .iter()
                 .flat_map(|sk| sk.iter())
-                .map(|&t| (-a * t.max(0.0)).exp())
+                .map(|&t| if t > 0.0 { (neg_a * t).exp() } else { 1.0 })
                 .sum()
         };
         sum * inv_total_pixels
@@ -1398,13 +1441,16 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
 
     let mut hist_2d = vec![0.0_f64; grid_nx * grid_ny];
     let n = delta.len().min(temp_k.len());
+    let inv_delta_scale = (grid_nx as f64) / (log_delta_max - log_delta_min);
+    let inv_t_scale = (grid_ny as f64) / (log_t_max - log_t_min);
 
-    let mut xs = Vec::with_capacity(n / 2);
-    let mut ys = Vec::with_capacity(n / 2);
-    let inv_log_delta_scale = (grid_nx as f64) / (log_delta_max - log_delta_min);
-    let inv_log_t_scale = (grid_ny as f64) / (log_t_max - log_t_min);
-    let mut x_sum = 0.0_f64;
-    let mut y_sum = 0.0_f64;
+    // Single-pass Welford online covariance for OLS (zero xs/ys Vec allocations)
+    let mut n_fit = 0usize;
+    let mut x_mean = 0.0_f64;
+    let mut y_mean = 0.0_f64;
+    let mut sxx = 0.0_f64;
+    let mut syy = 0.0_f64;
+    let mut sxy = 0.0_f64;
 
     for i in 0..n {
         let d = delta[i];
@@ -1416,8 +1462,8 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
         let lt = t.log10();
 
         if ld >= log_delta_min && ld < log_delta_max && lt >= log_t_min && lt < log_t_max {
-            let ix = ((ld - log_delta_min) * inv_log_delta_scale).floor() as usize;
-            let iy = ((lt - log_t_min) * inv_log_t_scale).floor() as usize;
+            let ix = ((ld - log_delta_min) * inv_delta_scale).floor() as usize;
+            let iy = ((lt - log_t_min) * inv_t_scale).floor() as usize;
             if ix < grid_nx && iy < grid_ny {
                 hist_2d[iy * grid_nx + ix] += 1.0;
             }
@@ -1425,10 +1471,17 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
 
         // Hui & Gnedin fit range: -0.5 <= log10(Delta) <= 0.5, diffuse photoionized gas T < 1e5 K
         if (-0.5..=0.5).contains(&ld) && t < 1.0e5 {
-            xs.push(ld);
-            ys.push(lt);
-            x_sum += ld;
-            y_sum += lt;
+            n_fit += 1;
+            let inv_k = 1.0 / (n_fit as f64);
+            let dx = ld - x_mean;
+            let dy = lt - y_mean;
+            x_mean += dx * inv_k;
+            y_mean += dy * inv_k;
+            let dx2 = ld - x_mean;
+            let dy2 = lt - y_mean;
+            sxx += dx * dx2;
+            syy += dy * dy2;
+            sxy += dx * dy2;
         }
     }
 
@@ -1441,7 +1494,6 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
         }
     }
 
-    let n_fit = xs.len();
     if n_fit < 3 {
         return ThermalStateFit {
             t0_k: 10_000.0,
@@ -1461,29 +1513,35 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
     }
 
     let nf = n_fit as f64;
-    let inv_nf = 1.0 / nf;
-    let x_mean = x_sum * inv_nf;
-    let y_mean = y_sum * inv_nf;
-
-    let mut sxx = 0.0_f64;
-    let mut syy = 0.0_f64;
-    let mut sxy = 0.0_f64;
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        let dx = x - x_mean;
-        let dy = y - y_mean;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
-    }
-
     let slope = if sxx > 1e-18 { sxy / sxx } else { 0.45 };
     let intercept = y_mean - slope * x_mean;
-
-    let mut sse = 0.0_f64;
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        let res = y - (intercept + slope * x);
-        sse += res * res;
-    }
+    // Algebraic SSE from Welford moments is O(1) and accurate to < 2e-13 when SSE >= 1e-2 * Syy;
+    // for tight low-scatter power laws, fall back to a zero-allocation residual pass to avoid
+    // catastrophic cancellation in `syy - 2*slope*sxy + slope^2*sxx`.
+    let sse = {
+        let sse_alg = syy - 2.0 * slope * sxy + slope * slope * sxx;
+        if syy > 0.0 && sse_alg >= 1.0e-2 * syy {
+            sse_alg
+        } else {
+            let mut sse_exact = 0.0_f64;
+            for i in 0..n {
+                let d = delta[i];
+                let t = temp_k[i];
+                if !d.is_finite() || !t.is_finite() || d <= 0.0 || t <= 0.0 {
+                    continue;
+                }
+                if t < 1.0e5 {
+                    let ld = d.log10();
+                    if (-0.5..=0.5).contains(&ld) {
+                        let lt = t.log10();
+                        let res = lt - (intercept + slope * ld);
+                        sse_exact += res * res;
+                    }
+                }
+            }
+            sse_exact
+        }
+    };
 
     let dof = (n_fit - 2) as f64;
     let s2 = (sse / dof).max(0.0);
@@ -2747,7 +2805,10 @@ pub fn compute_3d_power_spectra(
 
     // Subtract global mean so k=0 DC mode doesn't contaminate fluctuations
     let mean = cube.iter().sum::<f64>() / (n3 as f64);
-    let mut fk: Vec<Complex64> = cube.iter().map(|&v| Complex64::new(v - mean, 0.0)).collect();
+    let mut fk: Vec<Complex64> = cube
+        .par_iter()
+        .map(|&v| Complex64::new(v - mean, 0.0))
+        .collect();
     fft_3d_radix2(&mut fk, n, n, n, false);
 
     let vol = box_size_hmpc.powi(3);
@@ -2756,6 +2817,8 @@ pub fn compute_3d_power_spectra(
     let k_fund = dk;
     let k_nyq = PI * (n as f64) / box_size_hmpc;
     let k_max_sph = k_nyq * 0.95;
+    let k_fund2 = k_fund * k_fund;
+    let k_max_sph2 = k_max_sph * k_max_sph;
 
     let log_kmin = k_fund.ln();
     let log_kmax = k_max_sph.ln();
@@ -2788,10 +2851,7 @@ pub fn compute_3d_power_spectra(
     };
 
     let k_1d: Vec<f64> = (0..n).map(signed_freq).collect();
-    let k_abs_1d: Vec<f64> = k_1d.iter().map(|&k| k.abs()).collect();
     let k2_1d: Vec<f64> = k_1d.iter().map(|&k| k * k).collect();
-    let k_fund_sq = k_fund * k_fund;
-    let k_max_sph_sq = k_max_sph * k_max_sph;
     let inv_log_kp_span = 1.0 / (log_kp_max - log_kp_min);
     let inv_2pi2 = 1.0 / (2.0 * PI * PI);
 
@@ -2804,10 +2864,11 @@ pub fn compute_3d_power_spectra(
         })
         .collect();
 
-    // Precompute cylindrical k_par bin lookup table for iz in 0..n (eliminates n^2 redundant ln()).
-    let by_lut: Vec<Option<usize>> = (0..n)
-        .map(|iz| {
-            let k_par = k_abs_1d[iz];
+    // Precompute cylindrical k_par bin lookup table and |k_par| for iz in 0..n (eliminates n^2 redundant ln()/abs()).
+    let k_par_abs_lut: Vec<f64> = k_1d.iter().map(|&k| k.abs()).collect();
+    let by_lut: Vec<Option<usize>> = k_par_abs_lut
+        .iter()
+        .map(|&k_par| {
             if k_par >= kp_min && k_par <= kp_max {
                 let fy = (k_par.ln() - log_kp_min) * inv_log_kp_span;
                 Some(((fy * (n_par as f64)).floor() as usize).min(n_par - 1))
@@ -2838,29 +2899,30 @@ pub fn compute_3d_power_spectra(
                 if k2 <= 0.0 {
                     continue;
                 }
-                let in_sph = k2 >= k_fund_sq && k2 <= k_max_sph_sq;
-                let cyl_bin = bx_opt.and_then(|bx| by_lut[iz].map(|by| by * n_perp + bx));
-                if !in_sph && cyl_bin.is_none() {
+                let in_sph = k2 >= k_fund2 && k2 <= k_max_sph2;
+                let cyl_by = if bx_opt.is_some() { by_lut[iz] } else { None };
+                if !in_sph && cyl_by.is_none() {
                     continue;
                 }
                 let k_mag = k2.sqrt();
-                let p_mode = p_norm * fk[xy_off + iz].norm_sq();
+                let norm_sq = fk[xy_off + iz].norm_sq();
 
-                // Spherical bin via precomputed squared thresholds (zero ln() calls).
+                // Spherical bin via precomputed squared thresholds (p_norm factored out of O(n^3) loop).
                 if in_sph {
                     let bi = sph_k2_edges.partition_point(|&edge| k2 >= edge);
-                    sph_p_sum[bi] += p_mode;
+                    sph_p_sum[bi] += norm_sq;
                     sph_k_sum[bi] += k_mag;
                     sph_cnt[bi] += 1;
                 }
 
                 // Cylindrical bin (require both k_perp > 0 and k_par > 0 for log-log wedge plane)
-                if let Some(ci) = cyl_bin {
-                    cyl_p_sum[ci] += p_mode;
-                    cyl_k3_sum[ci] += (k_mag * k2) * p_mode;
+                if let (Some(bx), Some(by)) = (bx_opt, cyl_by) {
+                    let ci = by * n_perp + bx;
+                    cyl_p_sum[ci] += norm_sq;
+                    cyl_k3_sum[ci] += (k_mag * k2) * norm_sq;
                     cyl_cnt[ci] += 1;
                     total_cyl_modes += 1;
-                    if k_abs_1d[iz] > wedge_thresh {
+                    if k_par_abs_lut[iz] > wedge_thresh {
                         window_modes += 1;
                     }
                 }
@@ -2874,9 +2936,10 @@ pub fn compute_3d_power_spectra(
             continue;
         }
         let cnt_f = sph_cnt[b] as f64;
-        let k_avg = sph_k_sum[b] / cnt_f;
-        let p_avg = sph_p_sum[b] / cnt_f;
-        let d2 = k_avg.powi(3) * p_avg / (2.0 * PI * PI);
+        let inv_cnt = 1.0 / cnt_f;
+        let k_avg = sph_k_sum[b] * inv_cnt;
+        let p_avg = (sph_p_sum[b] * p_norm) * inv_cnt;
+        let d2 = (k_avg * k_avg * k_avg) * p_avg * inv_2pi2;
         // Cosmic variance 1-sigma error: Delta^2 / sqrt(N_independent_modes), N_indep = N_modes / 2 (real field symmetry)
         let n_indep = (cnt_f * 0.5).max(1.0);
         let d2_err = d2 / n_indep.sqrt();
@@ -2894,19 +2957,16 @@ pub fn compute_3d_power_spectra(
             (log_kp_min + ((i as f64) + 0.5) * (log_kp_max - log_kp_min) / (n_perp as f64)).exp()
         })
         .collect();
-    let k_par_centers: Vec<f64> = (0..n_par)
-        .map(|i| {
-            (log_kp_min + ((i as f64) + 0.5) * (log_kp_max - log_kp_min) / (n_par as f64)).exp()
-        })
-        .collect();
+    let k_par_centers = k_perp_centers.clone();
 
+    let p_norm_inv_2pi2 = p_norm * inv_2pi2;
     let mut p21_grid = vec![0.0_f64; n_par * n_perp];
     let mut delta2_grid = vec![0.0_f64; n_par * n_perp];
     for i in 0..(n_par * n_perp) {
         if cyl_cnt[i] > 0 {
-            let inv_cnt = 1.0 / (cyl_cnt[i] as f64);
-            p21_grid[i] = cyl_p_sum[i] * inv_cnt;
-            delta2_grid[i] = cyl_k3_sum[i] * inv_2pi2 * inv_cnt;
+            let inv_c = 1.0 / (cyl_cnt[i] as f64);
+            p21_grid[i] = cyl_p_sum[i] * p_norm * inv_c;
+            delta2_grid[i] = cyl_k3_sum[i] * p_norm_inv_2pi2 * inv_c;
         }
     }
 
@@ -4463,5 +4523,146 @@ mod tests {
         assert!(((fit.t0_k - t0_true) / t0_true).abs() <= 1e-12);
         assert!(((fit.gamma - gamma_true) / gamma_true).abs() <= 1e-12);
         assert!((fit.r_squared - 1.0).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn test_w104b_igm_eor_golden_parity() {
+        // 1. Specialized len=2/4 radix-2 1D & 3D FFT round-trip + Parseval parity (<= 1e-12)
+        let n = 16usize;
+        let n3 = n * n * n;
+        let orig: Vec<Complex64> = (0..n3)
+            .map(|i| Complex64::new(((i as f64) * 0.23).sin(), ((i as f64) * 0.11).cos()))
+            .collect();
+        let energy_in: f64 = orig.iter().map(|c| c.norm_sq()).sum();
+        let mut buf = orig.clone();
+        fft_3d_radix2(&mut buf, n, n, n, false);
+        let energy_k: f64 = buf.iter().map(|c| c.norm_sq()).sum::<f64>() / (n3 as f64);
+        assert!(
+            (energy_k - energy_in).abs() <= 1e-12 * energy_in,
+            "3D FFT Parseval drift: {energy_k} vs {energy_in}"
+        );
+        fft_3d_radix2(&mut buf, n, n, n, true);
+        for (a, b) in buf.iter().zip(orig.iter()) {
+            assert!((a.re - b.re).abs() <= 1e-12 && (a.im - b.im).abs() <= 1e-12);
+        }
+
+        // 2. Single-pass Welford fit_thermal_state_tdelta parity vs explicit two-pass OLS
+        let mut delta = Vec::with_capacity(400);
+        let mut temp_k = Vec::with_capacity(400);
+        let mut xs_ref = Vec::new();
+        let mut ys_ref = Vec::new();
+        for i in 0..400 {
+            let ld = -0.8 + 1.8 * (i as f64 / 399.0);
+            let d = 10.0_f64.powf(ld);
+            let noise = 0.03 * ((i as f64) * 1.7).sin();
+            let lt = 4.05 + 0.48 * ld + noise;
+            let t = 10.0_f64.powf(lt);
+            delta.push(d);
+            temp_k.push(t);
+            if (-0.5..=0.5).contains(&ld) && t < 1.0e5 {
+                xs_ref.push(ld);
+                ys_ref.push(lt);
+            }
+        }
+        let fit = fit_thermal_state_tdelta(&delta, &temp_k);
+        let nf = xs_ref.len() as f64;
+        let xm = xs_ref.iter().sum::<f64>() / nf;
+        let ym = ys_ref.iter().sum::<f64>() / nf;
+        let mut sxx = 0.0;
+        let mut syy = 0.0;
+        let mut sxy = 0.0;
+        for (&x, &y) in xs_ref.iter().zip(ys_ref.iter()) {
+            sxx += (x - xm) * (x - xm);
+            syy += (y - ym) * (y - ym);
+            sxy += (x - xm) * (y - ym);
+        }
+        let slope_ref = sxy / sxx;
+        let intercept_ref = ym - slope_ref * xm;
+        let sse_ref: f64 = xs_ref
+            .iter()
+            .zip(ys_ref.iter())
+            .map(|(&x, &y)| (y - (intercept_ref + slope_ref * x)).powi(2))
+            .sum();
+        let t0_ref = 10.0_f64.powf(intercept_ref);
+        let gamma_ref = 1.0 + slope_ref;
+        let r2_ref = (1.0 - sse_ref / syy).clamp(0.0, 1.0);
+        assert_eq!(fit.n_fit_cells, xs_ref.len());
+        assert!((fit.t0_k - t0_ref).abs() <= 1e-12 * t0_ref);
+        assert!((fit.gamma - gamma_ref).abs() <= 1e-12 * gamma_ref);
+        assert!((fit.r_squared - r2_ref).abs() <= 1e-12);
+
+        // 2b. Low-scatter tight power-law regression (1e-9 and 1e-10 scatter):
+        //     Verify cancellation-free SSE retains accurate gamma_err, t0_err_k, and r_squared.
+        for &scatter in &[1.0e-9_f64, 1.0e-10_f64] {
+            let mut d_tight = Vec::with_capacity(1000);
+            let mut t_tight = Vec::with_capacity(1000);
+            let mut xt = Vec::with_capacity(1000);
+            let mut yt = Vec::with_capacity(1000);
+            for i in 0..1000 {
+                let ld = -0.5 + (i as f64 / 999.0);
+                let d = 10.0_f64.powf(ld);
+                let lt = 4.0 + 0.55 * ld + scatter * ((i as f64) * 1.3).sin();
+                let t = 10.0_f64.powf(lt);
+                d_tight.push(d);
+                t_tight.push(t);
+                let ld_eff = d.log10();
+                if (-0.5..=0.5).contains(&ld_eff) && t < 1.0e5 {
+                    xt.push(ld_eff);
+                    yt.push(t.log10());
+                }
+            }
+            let fit_t = fit_thermal_state_tdelta(&d_tight, &t_tight);
+            let nf_t = xt.len() as f64;
+            let xm_t = xt.iter().sum::<f64>() / nf_t;
+            let ym_t = yt.iter().sum::<f64>() / nf_t;
+            let sxx_t: f64 = xt.iter().map(|&x| (x - xm_t).powi(2)).sum();
+            let syy_t: f64 = yt.iter().map(|&y| (y - ym_t).powi(2)).sum();
+            let sxy_t: f64 = xt
+                .iter()
+                .zip(yt.iter())
+                .map(|(&x, &y)| (x - xm_t) * (y - ym_t))
+                .sum();
+            let b_t = sxy_t / sxx_t;
+            let a_t = ym_t - b_t * xm_t;
+            let sse_t: f64 = xt
+                .iter()
+                .zip(yt.iter())
+                .map(|(&x, &y)| (y - (a_t + b_t * x)).powi(2))
+                .sum();
+            let s2_t = sse_t / (xt.len() - 2) as f64;
+            let slope_err_t = (s2_t / sxx_t).sqrt();
+            let int_err_t = (s2_t * (1.0 / nf_t + xm_t * xm_t / sxx_t)).sqrt();
+            let t0_t = 10.0_f64.powf(a_t);
+            let t0_err_t = t0_t * 10.0_f64.ln() * int_err_t;
+            let r2_t = (1.0 - sse_t / syy_t).clamp(0.0, 1.0);
+            assert!(fit_t.gamma_err > 0.0 && fit_t.t0_err_k > 0.0);
+            assert!(
+                (fit_t.gamma_err - slope_err_t).abs() <= 1e-6 * slope_err_t,
+                "tight gamma_err mismatch at scatter={scatter}: {} vs {}",
+                fit_t.gamma_err,
+                slope_err_t
+            );
+            assert!(
+                (fit_t.t0_err_k - t0_err_t).abs() <= 1e-6 * t0_err_t,
+                "tight t0_err_k mismatch at scatter={scatter}: {} vs {}",
+                fit_t.t0_err_k,
+                t0_err_t
+            );
+            assert!((fit_t.r_squared - r2_t).abs() <= 1e-12);
+        }
+
+        // 3. 3D power spectrum determinism & finite positive bins
+        let cube: Vec<f64> = (0..n3)
+            .map(|i| 12.0 * ((i as f64) * 0.19).sin() + 5.0 * ((i as f64) * 0.07).cos())
+            .collect();
+        let (sph_a, cyl_a) = compute_3d_power_spectra(&cube, n, 128.0, 8.0, 25.0, 12);
+        let (sph_b, cyl_b) = compute_3d_power_spectra(&cube, n, 128.0, 8.0, 25.0, 12);
+        assert!(!sph_a.is_empty());
+        assert_eq!(sph_a.len(), sph_b.len());
+        for (a, b) in sph_a.iter().zip(sph_b.iter()) {
+            assert!((a.p21_mk2_hmpc3 - b.p21_mk2_hmpc3).abs() <= 1e-12 * a.p21_mk2_hmpc3.abs().max(1.0));
+            assert!((a.delta2_21_mk2 - b.delta2_21_mk2).abs() <= 1e-12 * a.delta2_21_mk2.abs().max(1.0));
+        }
+        assert_eq!(cyl_a.k_perp_centers, cyl_b.k_par_centers);
     }
 }

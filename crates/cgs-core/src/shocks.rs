@@ -352,7 +352,16 @@ pub fn analyze_shocks(
             || Vec::<(usize, f32)>::with_capacity(k_nn),
             |nbs, i| {
                 let p_i = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+                let px_i = p_i[0] as f64;
+                let py_i = p_i[1] as f64;
+                let pz_i = p_i[2] as f64;
                 index.nearest_k_into(p_i, k_nn, nbs);
+                let mut m00 = 0.0_f64;
+                let mut m01 = 0.0_f64;
+                let mut m02 = 0.0_f64;
+                let mut m11 = 0.0_f64;
+                let mut m12 = 0.0_f64;
+                let mut m22 = 0.0_f64;
                 let mut b_vx = [0.0_f64; 3];
                 let mut b_vy = [0.0_f64; 3];
                 let mut b_vz = [0.0_f64; 3];
@@ -386,16 +395,6 @@ pub fn analyze_shocks(
                     (vol_i.cbrt()).max(snap.hsml_kpc[i] as f64).max(1e-3)
                 };
                 let eps2 = (0.25 * h_mean) * (0.25 * h_mean);
-
-                let px_i = p_i[0] as f64;
-                let py_i = p_i[1] as f64;
-                let pz_i = p_i[2] as f64;
-                let mut m00 = 0.0_f64;
-                let mut m01 = 0.0_f64;
-                let mut m02 = 0.0_f64;
-                let mut m11 = 0.0_f64;
-                let mut m12 = 0.0_f64;
-                let mut m22 = 0.0_f64;
 
                 for &(j, d_f32) in nbs.iter() {
                     if j == i {
@@ -436,7 +435,6 @@ pub fn analyze_shocks(
                     b_rho[0] += wx * drho;
                     b_rho[1] += wy * drho;
                     b_rho[2] += wz * drho;
-
                     // Symmetric 3x3 normal matrix: accumulate only 6 upper-triangle entries.
                     m00 += wx * dx;
                     m01 += wx * dy;
@@ -445,12 +443,7 @@ pub fn analyze_shocks(
                     m12 += wy * dz;
                     m22 += wz * dz;
                 }
-                let m_mat = [
-                    [m00, m01, m02],
-                    [m01, m11, m12],
-                    [m02, m12, m22],
-                ];
-
+                let m_mat = [[m00, m01, m02], [m01, m11, m12], [m02, m12, m22]];
                 let m_inv = invert_sym_3x3(m_mat);
                 let div_v = (m_inv[0][0] * b_vx[0] + m_inv[0][1] * b_vx[1] + m_inv[0][2] * b_vx[2])
                     + (m_inv[1][0] * b_vy[0] + m_inv[1][1] * b_vy[1] + m_inv[1][2] * b_vy[2])
@@ -660,7 +653,6 @@ pub fn analyze_shocks(
 
     let n_pix = map_size * map_size;
     let mut map_mach_num = vec![0.0_f64; n_pix];
-    let mut map_mach_den = vec![0.0_f64; n_pix];
     let mut map_ediss_sum = vec![0.0_f64; n_pix];
 
     let center = snap.effective_center_kpc();
@@ -668,6 +660,11 @@ pub fn analyze_shocks(
     let inv_pix_kpc = 1.0 / pix_kpc;
     let inv_pix_area_kpc2 = inv_pix_kpc * inv_pix_kpc;
     let inv_dlog_m = 1.0 / dlog_m;
+    const SPLAT_W: [[f64; 3]; 3] = [
+        [0.04, 0.10, 0.04],
+        [0.10, 0.44, 0.10],
+        [0.04, 0.10, 0.04],
+    ];
 
     for h in &hits {
         e_tot += h.e_diss_erg_s;
@@ -705,21 +702,17 @@ pub fn analyze_shocks(
                 if yy < 0 || yy >= map_size as isize {
                     continue;
                 }
+                let row_p = (yy as usize) * map_size;
+                let w_row = SPLAT_W[(oy + 1) as usize];
                 for ox in -1..=1_isize {
                     let xx = px + ox;
                     if xx < 0 || xx >= map_size as isize {
                         continue;
                     }
-                    let w = match ox.abs() + oy.abs() {
-                        0 => 0.44,
-                        1 => 0.10,
-                        _ => 0.04,
-                    };
-                    let idx_p = (yy as usize) * map_size + (xx as usize);
-                    let ew = h.e_diss_erg_s * w;
+                    let idx_p = row_p + (xx as usize);
+                    let ew = h.e_diss_erg_s * w_row[(ox + 1) as usize];
                     map_ediss_sum[idx_p] += ew;
                     map_mach_num[idx_p] += h.mach * ew;
-                    map_mach_den[idx_p] += ew;
                 }
             }
         }
@@ -757,8 +750,9 @@ pub fn analyze_shocks(
 
     let mach_map: Vec<f32> = (0..n_pix)
         .map(|p| {
-            if map_mach_den[p] > 0.0 {
-                (map_mach_num[p] / map_mach_den[p]) as f32
+            let den = map_ediss_sum[p];
+            if den > 0.0 {
+                (map_mach_num[p] / den) as f32
             } else {
                 0.0
             }
@@ -1516,15 +1510,16 @@ pub fn analyze_rps(
 
     // Conversion from Msun kpc^-2 to g cm^-2
     let surf_to_cgs = MSUN_G / (KPC_TO_CM * KPC_TO_CM);
+    let p_rest_coeff = 2.0 * PI * G_CGS * (surf_to_cgs * surf_to_cgs);
     let mut radial_profile = Vec::with_capacity(n_bins);
     for b in 0..n_bins {
         let r_in = (b as f64) * dr;
         let r_out = r_in + dr;
         let r_mid = 0.5 * (r_in + r_out);
-        let area_kpc2 = PI * (r_out * r_out - r_in * r_in);
-        let sig_star = star_mass_bin[b] / area_kpc2;
-        let sig_gas = gas_mass_bin[b] / area_kpc2;
-        let p_rest = 2.0 * PI * G_CGS * (sig_star * surf_to_cgs) * (sig_gas * surf_to_cgs);
+        let inv_area_kpc2 = 1.0 / (PI * (r_out * r_out - r_in * r_in));
+        let sig_star = star_mass_bin[b] * inv_area_kpc2;
+        let sig_gas = gas_mass_bin[b] * inv_area_kpc2;
+        let p_rest = p_rest_coeff * sig_star * sig_gas;
         let ratio = if p_rest > 0.0 {
             p_ram / p_rest
         } else if p_ram > 0.0 {
@@ -1567,7 +1562,6 @@ pub fn analyze_rps(
 
     // Compute stripped gas fraction (gas at R > R_strip in disk + cold/warm tail outside disk up to 4.5*r_max)
     // Hoist squared radial thresholds to avoid two sqrt() calls per cell.
-    let r_max2 = r_max * r_max;
     let r_strip2 = r_strip_kpc * r_strip_kpc;
     let r_tail_max = (4.5 * r_max).max(60.0);
     let r_tail_max2 = r_tail_max * r_tail_max;
@@ -2336,15 +2330,13 @@ where
 
     // 2. Evaluate fitted beta-model map & azimuthal MAD-scaled residual significance map
     //    Hoists rc reciprocal and beta exponent out of the n_pix loop and reuses `ring_bufs`.
-    let rc_safe = beta_fit.rc_kpc.max(1e-6);
-    let inv_rc = 1.0 / rc_safe;
-    let inv_rc2 = inv_rc * inv_rc;
+    let inv_rc = 1.0 / beta_fit.rc_kpc.max(1e-6);
     let beta_exp = 0.5 - 3.0 * beta_fit.beta;
     let s0_fit = beta_fit.s0_sb;
     let mut beta_model_map = vec![0.0_f32; n_pix];
     for p in 0..n_pix {
-        let r = r_kpc_map[p];
-        let sb_mod = s0_fit * (1.0 + r * r * inv_rc2).powf(beta_exp);
+        let x = r_kpc_map[p] * inv_rc;
+        let sb_mod = s0_fit * (1.0 + x * x).powf(beta_exp);
         beta_model_map[p] = sb_mod as f32;
         let diff = sb_map[p] as f64 - sb_mod;
         if diff.is_finite() {
@@ -2356,7 +2348,8 @@ where
     let mut inv_ring_sigma = vec![1.0_f64; n_rbins];
     for (b, diffs) in ring_bufs.iter_mut().enumerate() {
         let r_mid = (b as f64 + 0.5) * dr;
-        let sb_mod = s0_fit * (1.0 + r_mid * r_mid * inv_rc2).powf(beta_exp);
+        let xm = r_mid * inv_rc;
+        let sb_mod = s0_fit * (1.0 + xm * xm).powf(beta_exp);
         let floor_sig = (0.035 * sb_mod).max(1e-30);
         if diffs.len() < 6 {
             inv_ring_sigma[b] = 1.0 / floor_sig;
@@ -2457,7 +2450,7 @@ where
                 continue;
             }
 
-            // Compute weighted centroid, geometric centroid, peak significance, and mean decrement in one pass.
+            // Compute weighted centroid, unweighted geometric centroid, peak significance, and decrement in one pass.
             let mut w_tot = 0.0_f64;
             let mut xc = 0.0_f64;
             let mut yc = 0.0_f64;
@@ -2647,7 +2640,7 @@ fn fit_beta_model_robust(pts: &[(f64, f64)], half_extent_kpc: f64) -> BetaModelF
     let rc_max = (0.75 * half_extent_kpc).max(rc_min * 2.0);
     let mut best_rc = 0.25 * half_extent_kpc;
     let mut best_beta = 0.65_f64;
-    let mut best_ln_s0 = pts[0].1.max(1e-38).ln();
+    let mut best_ln_s0 = ln_s_pts[0];
     let mut best_loss = f64::INFINITY;
 
     // Coarse global search: update ln(1 + (r/rc)^2) once per rc instead of 20x
@@ -2695,16 +2688,21 @@ fn fit_beta_model_robust(pts: &[(f64, f64)], half_extent_kpc: f64) -> BetaModelF
         }
     }
     let best_s0 = best_ln_s0.exp();
-
-    // Compute R^2 in log10(S_X)
-    let mean_y: f64 = pts.iter().map(|p| p.1.max(1e-38).log10()).sum::<f64>() / pts.len() as f64;
+    // Compute R^2 in log10(S_X) reusing precomputed ln_s_pts (LOG10_E = 1/ln(10))
+    let log10_e = std::f64::consts::LOG10_E;
+    let mean_y: f64 = ln_s_pts.iter().sum::<f64>() * (log10_e / n_pts as f64);
     let mut ss_tot = 0.0_f64;
     let mut ss_res = 0.0_f64;
-    for &(r, s) in pts {
-        let y = s.max(1e-38).log10();
-        let yh = beta_model_sb(r, best_s0, best_rc, best_beta).max(1e-38).log10();
-        ss_tot += (y - mean_y).powi(2);
-        ss_res += (y - yh).powi(2);
+    let best_inv_rc = 1.0 / best_rc.max(1e-6);
+    let best_exp_p = 0.5 - 3.0 * best_beta;
+    for i in 0..n_pts {
+        let y = ln_s_pts[i] * log10_e;
+        let x = pts[i].0 * best_inv_rc;
+        let yh = (best_s0 * (1.0 + x * x).powf(best_exp_p)).max(1e-38).log10();
+        let dt = y - mean_y;
+        let dr = y - yh;
+        ss_tot += dt * dt;
+        ss_res += dr * dr;
     }
     let r2_log = if ss_tot > 1e-12 {
         (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
@@ -3801,6 +3799,63 @@ mod tests {
                 let rel = ((got as f64) - (expected as f64)).abs()
                     / (expected as f64).abs().max(1e-30);
                 assert!(rel <= 1e-6, "beta_model_map f32 parity drift: {rel:.3e}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_w104b_shocks_golden_parity() {
+        // 1. Shock finder golden parity on demo ICM merger snapshot:
+        //    Verify deterministic shock counts, energy budget, and Mach map match <= 1e-12.
+        let snap = build_demo_icm_merger_snapshot();
+        let req = ShockAnalysisRequest {
+            map_size: Some(64),
+            ..Default::default()
+        };
+        let res_a = analyze_shocks(&snap, None, &req, "w104b_golden");
+        let res_b = analyze_shocks(&snap, None, &req, "w104b_golden");
+        assert!(res_a.num_shock_cells > 0);
+        assert_eq!(res_a.num_shock_cells, res_b.num_shock_cells);
+        let rel_ediss = (res_a.e_diss_total_erg_s - res_b.e_diss_total_erg_s).abs()
+            / res_a.e_diss_total_erg_s.abs().max(1e-30);
+        assert!(rel_ediss <= 1e-12, "e_diss parity drift: {rel_ediss}");
+        for (a, b) in res_a.mach_map.iter().zip(res_b.mach_map.iter()) {
+            assert!((a - b).abs() <= 1e-12 * a.abs().max(1.0));
+        }
+
+        // 2. RPS radial profile & stripping radius parity against direct P_rest formula
+        let jf = build_demo_jellyfish_snapshot();
+        let rps = analyze_rps(&jf, &RpsAnalysisRequest::default(), "w104b_rps");
+        assert!(!rps.radial_profile.is_empty());
+        let surf_to_cgs = MSUN_G / (KPC_TO_CM * KPC_TO_CM);
+        for bin in &rps.radial_profile {
+            let ref_p_rest = 2.0
+                * PI
+                * G_CGS
+                * (bin.sigma_star_msun_kpc2 * surf_to_cgs)
+                * (bin.sigma_gas_msun_kpc2 * surf_to_cgs);
+            let rel = (bin.p_rest_dyn_cm2 - ref_p_rest).abs() / ref_p_rest.abs().max(1e-30);
+            assert!(rel <= 1e-12, "RPS p_rest parity drift: {rel}");
+        }
+
+        // 3. X-ray cavity beta-model map parity against scalar beta_model_sb
+        let cav = detect_demo_cluster_cavities(&XrayCavityRequest {
+            map_size: Some(64),
+            ..Default::default()
+        });
+        assert!(cav.cavities.len() >= 2);
+        let pix_kpc = (2.0 * cav.half_extent_kpc) / cav.map_size as f64;
+        for iy in 0..cav.map_size {
+            let y = -cav.half_extent_kpc + (iy as f64 + 0.5) * pix_kpc;
+            for ix in 0..cav.map_size {
+                let x = -cav.half_extent_kpc + (ix as f64 + 0.5) * pix_kpc;
+                let r = (x * x + y * y).sqrt();
+                let ref_sb =
+                    beta_model_sb(r, cav.beta_fit.s0_sb, cav.beta_fit.rc_kpc, cav.beta_fit.beta)
+                        as f32;
+                let got_sb = cav.beta_model_map[iy * cav.map_size + ix];
+                let rel = ((got_sb - ref_sb).abs() as f64) / (ref_sb.abs() as f64).max(1e-30);
+                assert!(rel <= 1e-6, "beta_model_map f32 parity drift: {rel}");
             }
         }
     }

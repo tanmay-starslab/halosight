@@ -24,6 +24,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Component, Path};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -160,19 +161,28 @@ pub fn fakhouri10_mdot_msun_yr(m_vir_msun: f64, z: f64) -> f64 {
 /// at high redshift (`z > 1.8`) where narrow cold filaments penetrate hot halos up to
 /// `M_stream(z)` (Dekel & Birnboim 2006 Fig. 7).
 #[inline]
-fn dekel_birnboim_f_cold_from_logm(log_m: f64, z: f64, log10_m_shock: f64) -> f64 {
+fn dekel_birnboim_high_z_boost(z: f64) -> f64 {
     let z_pos = z.max(0.0);
     // High-z cold-stream penetration shift above z ~ 1.8
-    let high_z_boost = if z_pos > 1.5 {
+    if z_pos > 1.5 {
         let dz = (z_pos - 1.5).min(6.0);
         let zr = z_pos * (1.0 / 2.2);
         0.34 * dz * (1.0 - (-(zr * zr)).exp())
     } else {
         0.0
-    };
+    }
+}
+
+#[inline]
+fn dekel_birnboim_f_cold_from_boost(log_m: f64, high_z_boost: f64, log10_m_shock: f64) -> f64 {
     let eff_log_m_shock = log10_m_shock + high_z_boost;
     let x = ((log_m - eff_log_m_shock) * (1.0 / 0.30)).clamp(-30.0, 30.0);
     1.0 / (1.0 + x.exp())
+}
+
+#[inline]
+fn dekel_birnboim_f_cold_from_logm(log_m: f64, z: f64, log10_m_shock: f64) -> f64 {
+    dekel_birnboim_f_cold_from_boost(log_m, dekel_birnboim_high_z_boost(z), log10_m_shock)
 }
 
 #[inline]
@@ -611,39 +621,122 @@ fn build_cosmic_time_grid(n_steps: usize) -> Vec<(f64, f64)> {
     grid
 }
 
+const RK4_SUBSTEPS: usize = 12;
+const ODE_SUBSTEPS: usize = 20;
+
+#[derive(Clone, Copy)]
+struct OdeSubstepBg {
+    r_vir_pref: f64,
+    high_z_boost: f64,
+    zp1_neg082: f64,
+    settle_burst: f64,
+}
+
+struct CosmoBackgroundTables {
+    t_z0: f64,
+    grid: Vec<(f64, f64)>,
+    rk4_steps: Vec<(f64, [(f64, f64); RK4_SUBSTEPS])>,
+    ode_substeps: Vec<[OdeSubstepBg; ODE_SUBSTEPS]>,
+}
+
+fn cosmo_background_tables() -> &'static CosmoBackgroundTables {
+    static BG: OnceLock<CosmoBackgroundTables> = OnceLock::new();
+    BG.get_or_init(|| {
+        let grid = build_cosmic_time_grid(COSMO_N_STEPS);
+        let t_z0 = cosmic_time_gyr(0.0);
+        let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
+        let fakhouri_z_coeff = |z: f64| -> f64 {
+            46.1e9 * (1.0 + 1.11 * z.max(0.0)) * cosmo_e_z(z)
+        };
+
+        let n_intervals = grid.len().saturating_sub(1);
+        let mut rk4_steps = Vec::with_capacity(n_intervals);
+        let mut ode_substeps = Vec::with_capacity(n_intervals);
+        let inv_ode = 1.0 / (ODE_SUBSTEPS as f64);
+
+        for i in 0..n_intervals {
+            let t_lo = grid[i].0;
+            let t_hi = grid[i + 1].0;
+            let dt = (t_hi - t_lo) / (RK4_SUBSTEPS as f64);
+            let half_dt = 0.5 * dt;
+
+            let z_start = redshift_from_cosmic_time_cached(t_hi, t_z0, sinh_scale);
+            let zf_start = fakhouri_z_coeff(z_start);
+            let mut sub_rk4 = [(0.0_f64, 0.0_f64); RK4_SUBSTEPS];
+            for (s, slot) in sub_rk4.iter_mut().enumerate() {
+                let t1 = t_hi - (s as f64) * dt;
+                let zm = redshift_from_cosmic_time_cached(t1 - half_dt, t_z0, sinh_scale);
+                let z2 = redshift_from_cosmic_time_cached(t1 - dt, t_z0, sinh_scale);
+                *slot = (fakhouri_z_coeff(zm), fakhouri_z_coeff(z2));
+            }
+            rk4_steps.push((zf_start, sub_rk4));
+
+            let dt_span = t_hi - t_lo;
+            let mut sub_ode = [OdeSubstepBg {
+                r_vir_pref: 0.0,
+                high_z_boost: 0.0,
+                zp1_neg082: 0.0,
+                settle_burst: 0.0,
+            }; ODE_SUBSTEPS];
+            for (s, slot) in sub_ode.iter_mut().enumerate() {
+                let frac = (s as f64 + 0.5) * inv_ode;
+                let t_mid = t_lo + dt_span * frac;
+                let z_mid = redshift_from_cosmic_time_cached(t_mid, t_z0, sinh_scale);
+
+                let zp1 = (1.0 + z_mid.max(0.0)).max(1.0);
+                let om_zp1_3 = COSMO_OMEGA_M * zp1 * zp1 * zp1;
+                let ez2 = om_zp1_3 + COSMO_OMEGA_L;
+                let x = om_zp1_3 / ez2 - 1.0;
+                let delta = EIGHTEEN_PI_SQ + 82.0 * x - 39.0 * x * x;
+                let rho_c = RHO_CRIT0_MSUN_KPC3 * ez2;
+                let r_vir_pref =
+                    (3.0 / (4.0 * std::f64::consts::PI * delta * rho_c)).cbrt();
+
+                let high_z_boost = dekel_birnboim_high_z_boost(z_mid);
+                let zp1_neg082 = (1.0 + z_mid).powf(-0.82);
+                let settle = 1.0 / (1.0 + (-(z_mid - 1.1) * (1.0 / 0.35)).exp());
+                let burst_wave =
+                    0.65 * (5.2 * t_mid).sin() + 0.35 * (11.7 * t_mid + 0.9).cos();
+
+                *slot = OdeSubstepBg {
+                    r_vir_pref,
+                    high_z_boost,
+                    zp1_neg082,
+                    settle_burst: settle * burst_wave,
+                };
+            }
+            ode_substeps.push(sub_ode);
+        }
+
+        CosmoBackgroundTables {
+            t_z0,
+            grid,
+            rk4_steps,
+            ode_substeps,
+        }
+    })
+}
+
 /// Integrate Fakhouri, Ma & Boylan-Kolchin (2010) dark matter halo mass accretion
-/// backward from `M_vir,0` at `z = 0` to `z = 10` using RK4 sub-stepping so
-/// `M_vir(z)` is strictly monotonic and hits `M_vir,0` to `< 1e-6`.
-fn integrate_halo_assembly_history(m_vir_z0: f64, grid: &[(f64, f64)]) -> Vec<f64> {
-    let n = grid.len();
+/// backward from `M_vir,0` at `z = 0` to `z = 10` using RK4 sub-stepping and cached
+/// cosmological background coefficients so `M_vir(z)` is strictly monotonic and hits
+/// `M_vir,0` to `< 1e-6`.
+fn integrate_halo_assembly_history_cached(m_vir_z0: f64, bg: &CosmoBackgroundTables) -> Vec<f64> {
+    let n = bg.grid.len();
     let mut masses = vec![m_vir_z0; n];
-    let substeps = 12usize;
-    let t_max = cosmic_time_gyr(0.0);
-    let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
-    let fakhouri_z_coeff = |z: f64| -> f64 {
-        46.1e9 * (1.0 + 1.11 * z.max(0.0)) * cosmo_e_z(z)
-    };
 
     for i in (0..(n - 1)).rev() {
-        let t_hi = grid[i + 1].0;
-        let t_lo = grid[i].0;
-        let dt = (t_hi - t_lo) / (substeps as f64); // positive Gyr
+        let t_hi = bg.grid[i + 1].0;
+        let t_lo = bg.grid[i].0;
+        let dt = (t_hi - t_lo) / (RK4_SUBSTEPS as f64); // positive Gyr
         let half_dt = 0.5 * dt;
         let sixth_dt = dt * (1.0 / 6.0);
         let mut m = masses[i + 1];
 
-        let mut z1 = redshift_from_cosmic_time_cached(t_hi, t_max, sinh_scale);
-        let mut zf1 = fakhouri_z_coeff(z1);
+        let (zf_start, ref sub_rk4) = bg.rk4_steps[i];
+        let mut zf1 = zf_start;
 
-        for s in 0..substeps {
-            let t1 = t_hi - (s as f64) * dt;
-            let tm = t1 - half_dt;
-            let t2 = t1 - dt;
-            let zm = redshift_from_cosmic_time_cached(tm, t_max, sinh_scale);
-            let z2 = redshift_from_cosmic_time_cached(t2, t_max, sinh_scale);
-            let zfm = fakhouri_z_coeff(zm);
-            let zf2 = fakhouri_z_coeff(z2);
-
+        for &(zfm, zf2) in sub_rk4 {
             // Convert M_sun/yr -> M_sun/Gyr (factor 1e9 already folded into zf*)
             let k1 = zf1 * (m * 1.0e-12).max(1.0e-8).powf(1.1);
             let m2 = (m - half_dt * k1).max(1.0e5);
@@ -656,10 +749,8 @@ fn integrate_halo_assembly_history(m_vir_z0: f64, grid: &[(f64, f64)]) -> Vec<f6
             let dm = sixth_dt * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
             // Enforce strict monotonic increase forward in time (decrease backward)
             m = (m - dm).max(1.0e5).min(m * 0.9999);
-            z1 = z2;
             zf1 = zf2;
         }
-        let _ = z1;
         masses[i] = m;
     }
     masses
@@ -715,10 +806,11 @@ fn resolve_params(req: &CosmoEvoRequest) -> ResolvedCosmoParams {
 }
 
 fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Option<f64>, Option<f64>, f64) {
-    let grid = build_cosmic_time_grid(COSMO_N_STEPS);
-    let t_z0 = cosmic_time_gyr(0.0);
+    let bg = cosmo_background_tables();
+    let grid = &bg.grid;
+    let t_z0 = bg.t_z0;
     let m_vir_target = 10.0_f64.powf(p.log10_m_vir_z0);
-    let m_vir_track = integrate_halo_assembly_history(m_vir_target, &grid);
+    let m_vir_track = integrate_halo_assembly_history_cached(m_vir_target, bg);
 
     // Initialize baryon reservoirs at z = 10 with exact closure sum = f_b * M_vir(0)
     let b0 = COSMO_F_BARYON * m_vir_track[0];
@@ -774,28 +866,30 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
         let mdot_hot_yr = (1.0 - f_cold) * mdot_b_yr;
 
         let fb_mvir = (COSMO_F_BARYON * m_vir).max(1.0);
+        let inv_fb_mvir = 1.0 / fb_mvir;
         let total_b = m_ism + m_cgm_cool + m_cgm_hot + m_star + m_eject;
-        let closure = total_b / fb_mvir;
+        let closure = total_b * inv_fb_mvir;
         let halo_b = m_ism + m_cgm_cool + m_cgm_hot + m_star;
 
         let log_m_star = m_star.max(1.0).log10();
-        let ssfr_gyr = (sfr_msun_yr * 1.0e9) / m_star.max(1.0);
+        let inv_m_star = 1.0 / m_star.max(1.0);
+        let ssfr_gyr = (sfr_msun_yr * 1.0e9) * inv_m_star;
         let sfms_s14 = 10.0_f64.powf(speagle14_log10_sfr(log_m_star, t_gyr));
         let sfms_p23 = 10.0_f64.powf(popesso23_log10_sfr(log_m_star, t_gyr));
-        let ssfr_s14_gyr = (sfms_s14 * 1.0e9) / m_star.max(1.0);
+        let ssfr_s14_gyr = (sfms_s14 * 1.0e9) * inv_m_star;
         let delta_log_ssfr =
             (ssfr_gyr.max(1.0e-6)).log10() - (ssfr_s14_gyr.max(1.0e-6)).log10();
         let is_quenched = ssfr_gyr < (0.2 / t_h);
 
-        let shmr_fstar = (m_star / fb_mvir).clamp(1.0e-5, 1.0);
+        let shmr_fstar = (m_star * inv_fb_mvir).clamp(1.0e-5, 1.0);
         let shmr_b19 = behroozi19_shmr_efficiency(m_vir, z);
         let shmr_m18 = moster18_shmr_efficiency(m_vir, z);
 
-        let mz_prod_safe = mz_produced.max(1.0e-6);
+        let inv_mz_prod = 1.0 / mz_produced.max(1.0e-6);
         let mz_cgm = mz_cgm_cool + mz_cgm_hot;
-        let f_z_stars = (mz_star / mz_prod_safe).clamp(0.0, 1.0);
-        let f_z_ism = (mz_ism / mz_prod_safe).clamp(0.0, 1.0);
-        let f_z_cgm = (mz_cgm / mz_prod_safe).clamp(0.0, 1.0);
+        let f_z_stars = (mz_star * inv_mz_prod).clamp(0.0, 1.0);
+        let f_z_ism = (mz_ism * inv_mz_prod).clamp(0.0, 1.0);
+        let f_z_cgm = (mz_cgm * inv_mz_prod).clamp(0.0, 1.0);
         let f_z_retained = (f_z_stars + f_z_ism + f_z_cgm).clamp(0.0, 1.0);
         let f_z_lost = (1.0 - f_z_retained).clamp(0.0, 1.0);
         let z_cgm_solar = ((mz_cgm / (m_cgm_cool + m_cgm_hot).max(1.0)) / 0.0134).clamp(1.0e-4, 5.0);
@@ -829,12 +923,12 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
             log10_m_star: log_m_star,
             log10_m_bh: m_bh.max(1.0).log10(),
             log10_m_eject: m_eject.max(1.0).log10(),
-            f_ism: (m_ism / fb_mvir).clamp(0.0, 1.0),
-            f_cgm_cool: (m_cgm_cool / fb_mvir).clamp(0.0, 1.0),
-            f_cgm_hot: (m_cgm_hot / fb_mvir).clamp(0.0, 1.0),
-            f_star: (m_star / fb_mvir).clamp(0.0, 1.0),
-            f_eject: (m_eject / fb_mvir).clamp(0.0, 1.0),
-            f_baryon_halo_over_fb: (halo_b / fb_mvir).clamp(0.0, 1.05),
+            f_ism: (m_ism * inv_fb_mvir).clamp(0.0, 1.0),
+            f_cgm_cool: (m_cgm_cool * inv_fb_mvir).clamp(0.0, 1.0),
+            f_cgm_hot: (m_cgm_hot * inv_fb_mvir).clamp(0.0, 1.0),
+            f_star: (m_star * inv_fb_mvir).clamp(0.0, 1.0),
+            f_eject: (m_eject * inv_fb_mvir).clamp(0.0, 1.0),
+            f_baryon_halo_over_fb: (halo_b * inv_fb_mvir).clamp(0.0, 1.05),
             baryon_closure_ratio: closure,
             sfr_msun_yr,
             ssfr_gyr_inv: ssfr_gyr,
@@ -856,16 +950,12 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
         }
     };
 
-    // Initial step instantaneous rates (accepts precomputed v_vir, log10_m_vir, log10_m_bh to avoid redundant work)
-    let compute_rates_from_vir =
-        |t_gyr: f64, z: f64, v_vir: f64, log_m_vir: f64, m_ism: f64, log_mbh: f64|
+    // Instantaneous rates using precomputed (1+z)^(-0.82) and settle*burst_wave factors
+    let compute_rates_from_bg =
+        |zp1_neg082: f64, settle_burst: f64, v_vir: f64, log_m_vir: f64, m_ism: f64, log_mbh: f64|
          -> (f64, f64, f64, f64) {
-            let t_dep = p.spec.t_dep_z0_gyr * (1.0 + z).powf(-0.82);
-
-            // Deterministic FIRE-2 style high-z burstiness settling into a steady disk below z ~ 1.0
-            let settle = 1.0 / (1.0 + (-(z - 1.1) * (1.0 / 0.35)).exp());
-            let burst_wave = 0.65 * (5.2 * t_gyr).sin() + 0.35 * (11.7 * t_gyr + 0.9).cos();
-            let burst_factor = (1.0 + p.burstiness * settle * burst_wave).clamp(0.32, 2.15);
+            let t_dep = p.spec.t_dep_z0_gyr * zp1_neg082;
+            let burst_factor = (1.0 + p.burstiness * settle_burst).clamp(0.32, 2.15);
 
             // AGN kinetic / radio-mode activation once M_BH crosses ~10^7.15 M_sun & halo nears M_shock
             let bh_gate = 1.0 / (1.0 + (-(log_mbh - 7.15) * (1.0 / 0.28)).exp());
@@ -888,9 +978,12 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
     let compute_rates = |t_gyr: f64, z: f64, m_vir: f64, m_ism: f64, m_bh: f64| -> (f64, f64, f64, f64) {
         let r_vir = virial_radius_kpc(m_vir, z);
         let v_vir = virial_velocity_kms(m_vir, r_vir);
-        compute_rates_from_vir(
-            t_gyr,
-            z,
+        let zp1_neg082 = (1.0 + z).powf(-0.82);
+        let settle = 1.0 / (1.0 + (-(z - 1.1) * (1.0 / 0.35)).exp());
+        let burst_wave = 0.65 * (5.2 * t_gyr).sin() + 0.35 * (11.7 * t_gyr + 0.9).cos();
+        compute_rates_from_bg(
+            zp1_neg082,
+            settle * burst_wave,
             v_vir,
             m_vir.max(1.0).log10(),
             m_ism,
@@ -922,9 +1015,7 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
     max_baryon_err = max_baryon_err.max((step0.baryon_closure_ratio - 1.0).abs());
     steps.push(step0);
 
-    let ode_substeps = 20usize;
-    let inv_ode_substeps = 1.0 / (ode_substeps as f64);
-    let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
+    let inv_ode_substeps = 1.0 / (ODE_SUBSTEPS as f64);
     let inv_m_115 = 1.0 / 10.0_f64.powf(11.5);
     let inv_v_esc_wind = 1.0 / p.spec.v_esc_wind_kms.max(30.0);
     let agn_ism_eject_fac = 1.4 * (0.35 + 0.65 * p.agn_eject_strength);
@@ -942,23 +1033,29 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
         let dm_vir_sub = dm_span * inv_ode_substeps; // guarantees exact delta(f_b M_vir)
         let db_in = COSMO_F_BARYON * dm_vir_sub.max(0.0);
         let dt_over_salpeter = dt_sub * inv_salpeter_gyr;
+        let sub_bgs = &bg.ode_substeps[i];
 
-        for s in 0..ode_substeps {
+        for (s, sub_bg) in sub_bgs.iter().enumerate() {
             let frac = (s as f64 + 0.5) * inv_ode_substeps;
-            let t_mid = t_a + dt_span * frac;
-            let z_mid = redshift_from_cosmic_time_cached(t_mid, t_z0, sinh_scale);
             let m_vir_mid = m_a + dm_span * frac;
 
-            let r_vir = virial_radius_kpc(m_vir_mid, z_mid);
+            let r_vir = m_vir_mid.max(1.0).cbrt() * sub_bg.r_vir_pref;
             let v_vir = virial_velocity_kms(m_vir_mid, r_vir);
             let t_dyn = (r_vir / v_vir.max(5.0)) * KPC_PER_KMS_TO_GYR;
             let log_m_vir = m_vir_mid.max(1.0).log10();
             let log_mbh = m_bh.max(1.0e4).log10();
 
-            let f_cold = dekel_birnboim_f_cold_from_logm(log_m_vir, z_mid, p.log10_m_shock);
+            let f_cold =
+                dekel_birnboim_f_cold_from_boost(log_m_vir, sub_bg.high_z_boost, p.log10_m_shock);
 
-            let (sfr_yr, eta_m, agn_active, agn_supp) =
-                compute_rates_from_vir(t_mid, z_mid, v_vir, log_m_vir, m_ism, log_mbh);
+            let (sfr_yr, eta_m, agn_active, agn_supp) = compute_rates_from_bg(
+                sub_bg.zp1_neg082,
+                sub_bg.settle_burst,
+                v_vir,
+                log_m_vir,
+                m_ism,
+                log_mbh,
+            );
             let sfr_gyr = sfr_yr * 1.0e9;
 
             // Current metallicities (clamped safely)
@@ -2084,5 +2181,74 @@ mod tests {
         assert_eq!(csv.lines().count(), 1 + COSMO_N_STEPS);
         let tex = format_cosmo_evo_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn wave104c_cosmo_evolution_cached_background_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+        let bg = cosmo_background_tables();
+        assert_eq!(bg.grid.len(), COSMO_N_STEPS);
+        assert_eq!(bg.rk4_steps.len(), COSMO_N_STEPS - 1);
+        assert_eq!(bg.ode_substeps.len(), COSMO_N_STEPS - 1);
+
+        // 1. Verify cached RK4 halo assembly history matches direct uncached RK4 <= 1e-12
+        let m_z0 = 1.2e12_f64;
+        let fast_track = integrate_halo_assembly_history_cached(m_z0, bg);
+        let t_max = cosmic_time_gyr(0.0);
+        let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
+        let mut ref_track = vec![m_z0; COSMO_N_STEPS];
+        for i in (0..(COSMO_N_STEPS - 1)).rev() {
+            let t_hi = bg.grid[i + 1].0;
+            let t_lo = bg.grid[i].0;
+            let dt = (t_hi - t_lo) / (RK4_SUBSTEPS as f64);
+            let mut m = ref_track[i + 1];
+            for s in 0..RK4_SUBSTEPS {
+                let t1 = t_hi - (s as f64) * dt;
+                let z1 = redshift_from_cosmic_time_cached(t1, t_max, sinh_scale);
+                let zm = redshift_from_cosmic_time_cached(t1 - 0.5 * dt, t_max, sinh_scale);
+                let z2 = redshift_from_cosmic_time_cached(t1 - dt, t_max, sinh_scale);
+                let k1 = fakhouri10_mdot_msun_yr(m, z1) * 1.0e9;
+                let k2 = fakhouri10_mdot_msun_yr((m - 0.5 * dt * k1).max(1.0e5), zm) * 1.0e9;
+                let k3 = fakhouri10_mdot_msun_yr((m - 0.5 * dt * k2).max(1.0e5), zm) * 1.0e9;
+                let k4 = fakhouri10_mdot_msun_yr((m - dt * k3).max(1.0e5), z2) * 1.0e9;
+                m = (m - (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
+                    .max(1.0e5)
+                    .min(m * 0.9999);
+            }
+            ref_track[i] = m;
+        }
+        for i in 0..COSMO_N_STEPS {
+            assert!(
+                rel(fast_track[i], ref_track[i]) <= 1e-12,
+                "RK4 halo mass step {i}: fast={} ref={}",
+                fast_track[i],
+                ref_track[i]
+            );
+        }
+
+        // 2. Verify cached ODE substep virial-radius prefactor and Dekel-Birnboim boost <= 1e-12
+        for &i in &[0usize, 15, 45, COSMO_N_STEPS - 2] {
+            let t_a = bg.grid[i].0;
+            let dt_span = bg.grid[i + 1].0 - t_a;
+            for s in [0usize, 9, 19] {
+                let frac = (s as f64 + 0.5) / (ODE_SUBSTEPS as f64);
+                let t_mid = t_a + dt_span * frac;
+                let z_mid = redshift_from_cosmic_time_gyr(t_mid);
+                let sub = &bg.ode_substeps[i][s];
+                let m_test = 3.5e11_f64;
+                let r_fast = m_test.cbrt() * sub.r_vir_pref;
+                let r_ref = virial_radius_kpc(m_test, z_mid);
+                assert!(rel(r_fast, r_ref) <= 1e-12, "r_vir parity ({i},{s})");
+
+                let f_fast = dekel_birnboim_f_cold_from_boost(m_test.log10(), sub.high_z_boost, 11.8);
+                let f_ref = dekel_birnboim_f_cold(m_test, z_mid, 11.8);
+                assert!(rel(f_fast, f_ref) <= 1e-12, "f_cold parity ({i},{s})");
+            }
+        }
+
+        // 3. Verify all 5 presets run cleanly with cached background tables
+        let rows = compute_preset_comparison();
+        assert_eq!(rows.len(), CosmoEvoPreset::ALL.len());
+        assert!(rows.iter().all(|r| r.log10_m_star_z0.is_finite() && r.sfr_z0 > 0.0));
     }
 }
