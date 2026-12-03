@@ -476,8 +476,10 @@ pub struct AppState {
     /// Optional local directory containing `.cgs-splat` (`CGSSPLT1`) Astro-3DGS packs
     /// (configured via `CGS_SPLAT_DIR` or [`AppState::with_splat_dir`]).
     pub splat_dir: Option<PathBuf>,
-    /// Per-server semaphore bounding concurrent blocking `.cgs-splat` prefix streams.
+    /// Per-server semaphore bounding concurrent blocking `.cgs-splat` status & prefix streams.
     pub splats_stream_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-server metadata-validated cache of verified `.cgs-splat` status entries.
+    pub splats_status_cache: Arc<splats_api::SplatStatusCache>,
     /// Cached in-memory summary of currently indexed `.cgs-splat` packfiles
     /// (updated by `GET /api/splats/status` so `GET /api/splats/benchmark-summary`
     /// never performs blocking disk/CPU work on the request path).
@@ -599,6 +601,7 @@ impl AppState {
             splats_stream_sem: Arc::new(tokio::sync::Semaphore::new(
                 splats_api::MAX_CONCURRENT_SPLAT_STREAMS,
             )),
+            splats_status_cache: Arc::new(splats_api::SplatStatusCache::new()),
             splats_index_summary: Arc::new(RwLock::new(
                 splats_api::LoadedSplatPackfilesSummary::default(),
             )),

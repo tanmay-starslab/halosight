@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Build, verify, and analytically sightline-sample Astro-3DGS CGSSPLT1 packs.
+"""Build and verify Astro-3DGS CGSSPLT1 packs for real-time 3D & 2D rendering.
+
+Strict Astro-3DGS Scientific Boundary:
+    Astro-3DGS is 100% training-free and strictly for real-time 3D & 2D
+    rendering ONLY. 1D QSO absorption spectroscopy stays 100% on native
+    simulation particles/Voronoi cells and is intentionally NOT exposed on
+    `.cgs-splat` packs.
 
 Pure-stdlib + NumPy CLI and library implementing:
 
@@ -11,7 +17,8 @@ Pure-stdlib + NumPy CLI and library implementing:
    - Converts 3D density/temperature/(optional metallicity) volume cubes into
      mass-conserving anisotropic 3D Gaussians.
    - Writes and verifies the canonical ``CGSSPLT1`` progressive binary pack
-     format (100% wire-compatible with Rust ``cgs_core::gaussian_splat``):
+     format (100% wire-compatible with Rust ``cgs_core::gaussian_splat`` and
+     JS ``gaussianSplatRenderer.js``):
        * 40-byte little-endian header: ``magic[8]=b"CGSSPLT1"``,
          ``version(u16=1)``, ``flags(u16=0)``, ``splat_count(u32)``,
          ``record_bytes(u32=64)``, ``payload_crc32(u32)``,
@@ -23,15 +30,6 @@ Pure-stdlib + NumPy CLI and library implementing:
        * IEEE 802.3 CRC32 verification on both header and payload, plus
          strict rejection of truncation, trailing bytes, non-zero reserved
          bytes, and invalid physical parameters.
-
-2. **Exact Analytical 1D Ray-Gaussian Sightline Extraction:**
-   - Given a QSO sightline ``(origin_kpc, dir_unit)``, computes the exact
-     closed-form 1D Gaussian density profile ``rho(s)`` along the ray and
-     exact analytical integrated column density
-     ``N = integral_{-inf}^{+inf} rho(s) ds`` through every intersected
-     anisotropic 3D Gaussian without numerical quadrature error.
-   - Conserves total mass identically under 2D transverse integration:
-     ``iint N(x, y) dx dy == sum_i w_i == M_total``.
 """
 
 from __future__ import annotations
@@ -222,69 +220,6 @@ class AstroGaussianSplat:
         r = quat_to_rotation_matrix(self.quat)
         s = np.maximum(np.asarray(self.scale_kpc, dtype=np.float64), MIN_SCALE_KPC)
         return (r * (s * s)[np.newaxis, :]) @ r.T
-
-
-@dataclasses.dataclass(frozen=True)
-class SightlineGaussianComponent:
-    """Exact 1D Gaussian contribution of one intersected 3D splat along a ray."""
-
-    splat_index: int
-    s0_kpc: float
-    sigma_los_kpc: float
-    column_msun_per_kpc2: float
-    peak_rho_msun_per_kpc3: float
-    q_min: float
-    temperature_k: float
-    metallicity_zsun: float
-    phase: SplatPhase
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "splat_index": self.splat_index,
-            "s0_kpc": self.s0_kpc,
-            "sigma_los_kpc": self.sigma_los_kpc,
-            "column_msun_per_kpc2": self.column_msun_per_kpc2,
-            "peak_rho_msun_per_kpc3": self.peak_rho_msun_per_kpc3,
-            "q_min": self.q_min,
-            "temperature_k": self.temperature_k,
-            "metallicity_zsun": self.metallicity_zsun,
-            "phase": int(self.phase),
-        }
-
-
-@dataclasses.dataclass(frozen=True)
-class AnalyticalSightlineResult:
-    """Exact analytical 1D QSO sightline profile and integrated column density."""
-
-    origin_kpc: np.ndarray
-    dir_unit: np.ndarray
-    s_kpc: np.ndarray
-    rho_msun_per_kpc3: np.ndarray
-    temperature_k: np.ndarray
-    metallicity_zsun: np.ndarray
-    total_column_msun_per_kpc2: float
-    segment_column_msun_per_kpc2: float
-    total_nh_cm2: float
-    n_intersected_splats: int
-    components: tuple[SightlineGaussianComponent, ...]
-
-    def to_dict(self, include_profiles: bool = True) -> dict[str, object]:
-        out: dict[str, object] = {
-            "origin_kpc": [float(v) for v in self.origin_kpc],
-            "dir_unit": [float(v) for v in self.dir_unit],
-            "total_column_msun_per_kpc2": float(self.total_column_msun_per_kpc2),
-            "segment_column_msun_per_kpc2": float(self.segment_column_msun_per_kpc2),
-            "total_nh_cm2": float(self.total_nh_cm2),
-            "n_intersected_splats": int(self.n_intersected_splats),
-            "n_samples": int(self.s_kpc.size),
-        }
-        if include_profiles:
-            out["s_kpc"] = [float(v) for v in self.s_kpc]
-            out["rho_msun_per_kpc3"] = [float(v) for v in self.rho_msun_per_kpc3]
-            out["temperature_k"] = [float(v) for v in self.temperature_k]
-            out["metallicity_zsun"] = [float(v) for v in self.metallicity_zsun]
-            out["components"] = [c.to_dict() for c in self.components]
-        return out
 
 
 # ---------------------------------------------------------------------------
@@ -997,260 +932,6 @@ def read_splat_pack_prefix(
 
 
 # ---------------------------------------------------------------------------
-# Exact Analytical 1D Ray-Gaussian Sightline Extractor
-# ---------------------------------------------------------------------------
-
-
-def extract_analytical_1d_sightline(
-    splats: Sequence[AstroGaussianSplat],
-    origin_kpc: Sequence[float],
-    dir_unit: Sequence[float],
-    *,
-    s_kpc: np.ndarray | Sequence[float] | None = None,
-    s_min_kpc: float | None = None,
-    s_max_kpc: float | None = None,
-    n_samples: int = 512,
-    cutoff_sigma: float = 10.0,
-    hydrogen_mass_fraction: float = DEFAULT_HYDROGEN_MASS_FRACTION,
-    phase_filter: set[SplatPhase] | None = None,
-) -> AnalyticalSightlineResult:
-    """Compute exact analytical 1D QSO sightline density profile and column density.
-
-    For a ray ``r(s) = o + s * d_hat`` (``||d_hat|| == 1``) passing through an
-    anisotropic 3D Gaussian splat with center ``mu``, principal semi-axes
-    ``(sx, sy, sz)``, rotation ``R``, and weight ``w``:
-
-    Transforming into the splat's whitened principal frame:
-        ``delta_tilde = diag(1/s) R^T (o - mu)``
-        ``d_tilde     = diag(1/s) R^T d_hat``
-        ``a = ||d_tilde||^2 = d_hat^T Sigma^{-1} d_hat``
-        ``s0 = -(delta_tilde . d_tilde) / a``
-        ``q_min = ||delta_tilde + s0 * d_tilde||^2 >= 0``
-        ``sigma_los = 1 / sqrt(a)``
-
-    The exact 1D density profile along the ray is:
-        ``rho_i(s) = w / ((2*pi)^(3/2) sx sy sz) * exp(-0.5 * q_min) * exp(-0.5 * ((s - s0) / sigma_los)^2)``
-
-    And the exact closed-form integrated column density over ``(-inf, +inf)`` is:
-        ``N_i = integral_{-inf}^{+inf} rho_i(s) ds = w / (2*pi * sx * sy * sz * sqrt(a)) * exp(-0.5 * q_min)``
-
-    which identically satisfies ``iint_{R^2} N(x_perp, y_perp) dx_perp dy_perp == sum_i w_i``.
-    """
-    o = np.asarray(origin_kpc, dtype=np.float64)
-    d = np.asarray(dir_unit, dtype=np.float64)
-    if o.shape != (3,) or not np.all(np.isfinite(o)):
-        raise SplatFormatError("origin_kpc must be a finite 3-vector")
-    if d.shape != (3,) or not np.all(np.isfinite(d)):
-        raise SplatFormatError("dir_unit must be a finite 3-vector")
-    d_norm = float(np.linalg.norm(d))
-    if d_norm <= 1.0e-15:
-        raise SplatFormatError("dir_unit must be non-zero")
-    d_hat = d / d_norm
-
-    if s_kpc is not None:
-        s_grid = np.asarray(s_kpc, dtype=np.float64)
-        if s_grid.ndim != 1 or s_grid.size == 0:
-            raise SplatFormatError("s_kpc must be a non-empty 1D array")
-        if not np.all(np.isfinite(s_grid)):
-            raise SplatFormatError("s_kpc must contain only finite values")
-        if s_grid.size >= 2 and not np.all(np.diff(s_grid) > 0.0):
-            raise SplatFormatError("s_kpc must be strictly increasing")
-    else:
-        if s_min_kpc is None or s_max_kpc is None:
-            if len(splats) > 0:
-                max_extent = max(
-                    math.sqrt(
-                        sp.position_kpc[0] ** 2
-                        + sp.position_kpc[1] ** 2
-                        + sp.position_kpc[2] ** 2
-                    )
-                    + 4.0 * max(sp.scale_kpc)
-                    for sp in splats
-                )
-                proj_o = float(np.dot(-o, d_hat))
-                lo = proj_o - max_extent if s_min_kpc is None else float(s_min_kpc)
-                hi = proj_o + max_extent if s_max_kpc is None else float(s_max_kpc)
-            else:
-                lo = -100.0 if s_min_kpc is None else float(s_min_kpc)
-                hi = 100.0 if s_max_kpc is None else float(s_max_kpc)
-        else:
-            lo = float(s_min_kpc)
-            hi = float(s_max_kpc)
-        if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
-            raise SplatFormatError("s_min_kpc and s_max_kpc must be finite with s_max_kpc > s_min_kpc")
-        if n_samples < 2:
-            raise SplatFormatError("n_samples must be >= 2")
-        s_grid = np.linspace(lo, hi, int(n_samples), dtype=np.float64)
-
-    if not math.isfinite(cutoff_sigma) or cutoff_sigma <= 0.0:
-        raise SplatFormatError("cutoff_sigma must be finite and strictly positive")
-
-    n_pts = s_grid.size
-    rho = np.zeros(n_pts, dtype=np.float64)
-    rho_t = np.zeros(n_pts, dtype=np.float64)
-    rho_z = np.zeros(n_pts, dtype=np.float64)
-
-    if len(splats) == 0:
-        return AnalyticalSightlineResult(
-            origin_kpc=o,
-            dir_unit=d_hat,
-            s_kpc=s_grid,
-            rho_msun_per_kpc3=rho,
-            temperature_k=np.zeros(n_pts, dtype=np.float64),
-            metallicity_zsun=np.zeros(n_pts, dtype=np.float64),
-            total_column_msun_per_kpc2=0.0,
-            segment_column_msun_per_kpc2=0.0,
-            total_nh_cm2=0.0,
-            n_intersected_splats=0,
-            components=(),
-        )
-
-    # Filter by phase if requested, preserving original indices
-    indices: list[int] = []
-    filtered: list[AstroGaussianSplat] = []
-    for idx, sp in enumerate(splats):
-        if phase_filter is None or sp.phase in phase_filter:
-            indices.append(idx)
-            filtered.append(sp)
-
-    if not filtered:
-        return AnalyticalSightlineResult(
-            origin_kpc=o,
-            dir_unit=d_hat,
-            s_kpc=s_grid,
-            rho_msun_per_kpc3=rho,
-            temperature_k=np.zeros(n_pts, dtype=np.float64),
-            metallicity_zsun=np.zeros(n_pts, dtype=np.float64),
-            total_column_msun_per_kpc2=0.0,
-            segment_column_msun_per_kpc2=0.0,
-            total_nh_cm2=0.0,
-            n_intersected_splats=0,
-            components=(),
-        )
-
-    m = len(filtered)
-    pos = np.array([sp.position_kpc for sp in filtered], dtype=np.float64)
-    scales = np.maximum(
-        np.array([sp.scale_kpc for sp in filtered], dtype=np.float64), MIN_SCALE_KPC
-    )
-    quats = np.array([sp.quat for sp in filtered], dtype=np.float64)
-    weights = np.array([sp.weight for sp in filtered], dtype=np.float64)
-    temps = np.array([sp.temperature_k for sp in filtered], dtype=np.float64)
-    metals = np.array([sp.metallicity_zsun for sp in filtered], dtype=np.float64)
-
-    # Vectorized whitened-frame ray geometry:
-    # R_i has shape (m, 3, 3); R_i^T v = einsum('nji,nj->ni', R, v)
-    rot = quats_to_rotation_matrices_batch(quats)
-    delta = o[np.newaxis, :] - pos  # (m, 3)
-    inv_scales = 1.0 / scales  # (m, 3)
-
-    delta_tilde = np.einsum("nji,nj->ni", rot, delta) * inv_scales  # (m, 3)
-    d_tilde = np.einsum("nji,j->ni", rot, d_hat) * inv_scales  # (m, 3)
-
-    a = np.einsum("ni,ni->n", d_tilde, d_tilde)  # > 0
-    b = np.einsum("ni,ni->n", delta_tilde, d_tilde)
-    s0 = -b / a
-    # Stable computation of q_min >= 0 without catastrophic cancellation
-    perp = delta_tilde + s0[:, np.newaxis] * d_tilde
-    q_min = np.einsum("ni,ni->n", perp, perp)
-
-    q_cut = float(cutoff_sigma) ** 2
-    hit_mask = q_min <= q_cut
-    hit_local = np.nonzero(hit_mask)[0]
-
-    if hit_local.size == 0:
-        return AnalyticalSightlineResult(
-            origin_kpc=o,
-            dir_unit=d_hat,
-            s_kpc=s_grid,
-            rho_msun_per_kpc3=rho,
-            temperature_k=np.zeros(n_pts, dtype=np.float64),
-            metallicity_zsun=np.zeros(n_pts, dtype=np.float64),
-            total_column_msun_per_kpc2=0.0,
-            segment_column_msun_per_kpc2=0.0,
-            total_nh_cm2=0.0,
-            n_intersected_splats=0,
-            components=(),
-        )
-
-    sqrt_2pi = math.sqrt(2.0 * math.pi)
-    two_pi_32 = (2.0 * math.pi) ** 1.5
-    s_lo = float(s_grid[0])
-    s_hi = float(s_grid[-1])
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
-
-    total_column = 0.0
-    segment_column = 0.0
-    components: list[SightlineGaussianComponent] = []
-
-    for j in hit_local:
-        vol_scale = float(scales[j, 0] * scales[j, 1] * scales[j, 2])
-        a_j = float(a[j])
-        sigma_los = 1.0 / math.sqrt(a_j)
-        s0_j = float(s0[j])
-        q_min_j = float(q_min[j])
-        w_j = float(weights[j])
-
-        exp_perp = math.exp(-0.5 * q_min_j)
-        peak_rho = (w_j / (two_pi_32 * vol_scale)) * exp_perp
-        col_inf = peak_rho * sqrt_2pi * sigma_los
-
-        total_column += col_inf
-        erf_hi = math.erf((s_hi - s0_j) * inv_sqrt2 / sigma_los)
-        erf_lo = math.erf((s_lo - s0_j) * inv_sqrt2 / sigma_los)
-        segment_column += 0.5 * col_inf * (erf_hi - erf_lo)
-
-        # Exact 1D Gaussian evaluation on s_grid
-        ds = (s_grid - s0_j) / sigma_los
-        q_los = ds * ds
-        active = q_los <= (q_cut + 25.0)
-        if np.any(active):
-            contrib = peak_rho * np.exp(-0.5 * q_los[active])
-            rho[active] += contrib
-            rho_t[active] += contrib * float(temps[j])
-            rho_z[active] += contrib * float(metals[j])
-
-        components.append(
-            SightlineGaussianComponent(
-                splat_index=indices[int(j)],
-                s0_kpc=s0_j,
-                sigma_los_kpc=sigma_los,
-                column_msun_per_kpc2=col_inf,
-                peak_rho_msun_per_kpc3=peak_rho,
-                q_min=q_min_j,
-                temperature_k=float(temps[j]),
-                metallicity_zsun=float(metals[j]),
-                phase=filtered[int(j)].phase,
-            )
-        )
-
-    pos_rho = rho > 0.0
-    temp_profile = np.zeros(n_pts, dtype=np.float64)
-    metal_profile = np.zeros(n_pts, dtype=np.float64)
-    temp_profile[pos_rho] = rho_t[pos_rho] / rho[pos_rho]
-    metal_profile[pos_rho] = rho_z[pos_rho] / rho[pos_rho]
-
-    nh_factor = (
-        float(hydrogen_mass_fraction) * MSUN_G / (PROTON_MASS_G * KPC_CM * KPC_CM)
-    )
-    total_nh = total_column * nh_factor
-
-    return AnalyticalSightlineResult(
-        origin_kpc=o,
-        dir_unit=d_hat,
-        s_kpc=s_grid,
-        rho_msun_per_kpc3=rho,
-        temperature_k=temp_profile,
-        metallicity_zsun=metal_profile,
-        total_column_msun_per_kpc2=float(total_column),
-        segment_column_msun_per_kpc2=float(segment_column),
-        total_nh_cm2=float(total_nh),
-        n_intersected_splats=len(components),
-        components=tuple(components),
-    )
-
-
-# ---------------------------------------------------------------------------
 # Synthetic Multi-Phase Halo Demo Generator
 # ---------------------------------------------------------------------------
 
@@ -1329,16 +1010,6 @@ def build_demo_halo_splats(
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
-
-
-def _parse_vec3(spec: str) -> tuple[float, float, float]:
-    parts = [p.strip() for p in spec.split(",")]
-    if len(parts) != 3:
-        raise argparse.ArgumentTypeError(f"Expected 3 comma-separated floats, got {spec!r}")
-    try:
-        return (float(parts[0]), float(parts[1]), float(parts[2]))
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"Invalid float in vector {spec!r}") from exc
 
 
 def _cmd_particles(args: argparse.Namespace) -> int:
@@ -1435,28 +1106,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_sightline(args: argparse.Namespace) -> int:
-    if args.prefix_splats is not None:
-        _, splats = read_splat_pack_prefix(args.input, args.prefix_splats)
-    else:
-        _, splats = read_splat_pack(args.input)
-    result = extract_analytical_1d_sightline(
-        splats,
-        origin_kpc=args.origin,
-        dir_unit=args.dir,
-        s_min_kpc=args.s_min,
-        s_max_kpc=args.s_max,
-        n_samples=args.n_samples,
-        cutoff_sigma=args.cutoff_sigma,
-    )
-    print(json.dumps(result.to_dict(include_profiles=not args.summary_only), indent=2))
-    return 0
-
-
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="build_astro_splat_pack.py",
-        description="Build, verify, and analytically sightline-sample CGSSPLT1 Astro-3DGS packs.",
+        description="Build and verify CGSSPLT1 Astro-3DGS packs for 3D/2D rendering.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1489,20 +1142,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ver = sub.add_parser("verify", help="Verify CGSSPLT1 CRC32 integrity and importance order")
     p_ver.add_argument("input", type=Path, help="Input .cgs-splat file")
     p_ver.set_defaults(func=_cmd_verify)
-
-    p_sl = sub.add_parser(
-        "sightline", help="Extract exact analytical 1D QSO sightline profile from a .cgs-splat pack"
-    )
-    p_sl.add_argument("input", type=Path, help="Input .cgs-splat file")
-    p_sl.add_argument("--origin", type=_parse_vec3, default=(0.0, 0.0, -150.0))
-    p_sl.add_argument("--dir", type=_parse_vec3, default=(0.0, 0.0, 1.0))
-    p_sl.add_argument("--s-min", type=float, default=None)
-    p_sl.add_argument("--s-max", type=float, default=None)
-    p_sl.add_argument("--n-samples", type=int, default=256)
-    p_sl.add_argument("--cutoff-sigma", type=float, default=10.0)
-    p_sl.add_argument("--prefix-splats", type=int, default=None)
-    p_sl.add_argument("--summary-only", action="store_true")
-    p_sl.set_defaults(func=_cmd_sightline)
 
     return parser
 
