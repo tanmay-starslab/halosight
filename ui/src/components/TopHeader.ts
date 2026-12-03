@@ -425,7 +425,7 @@ export class TopHeader {
                 <span>Re-center 3D Camera</span>
                 <span class="menu-kbd">0 / R</span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="toggle-handsfree">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-handsfree" data-tooltip="Toggle hands-free head and hand 3D camera control (H)">
                 <span>Hands-Free (Head &amp; Hand)</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-check="handsFree"></span>

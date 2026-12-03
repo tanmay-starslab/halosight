@@ -1,4 +1,9 @@
 import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
+import {
+  HandsFreeBridgeController,
+  type HandsFreeConfig,
+  type IncomingHandsFreeMessage,
+} from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
@@ -18,6 +23,82 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 const RENDER_STUDIO_TOGGLE_STYLE_ID = 'cgs-render-studio-toggle-styles';
+const LOD_HUD_STYLE_ID = 'cgs-viewport-lod-hud-styles';
+
+function ensureLodHudStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(LOD_HUD_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = LOD_HUD_STYLE_ID;
+  style.textContent = `
+.cgs-lod-hud {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-glass-strong, rgba(16, 20, 28, 0.78));
+  backdrop-filter: var(--glass-blur, blur(10px));
+  -webkit-backdrop-filter: var(--glass-blur, blur(10px));
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  color: var(--text-secondary, rgba(226, 232, 240, 0.88));
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  pointer-events: auto;
+  transition: opacity 280ms ease, border-color 180ms ease;
+}
+.cgs-lod-hud[hidden] {
+  display: none !important;
+}
+.cgs-lod-hud[data-settled="true"] {
+  opacity: 0.52;
+}
+.cgs-lod-hud[data-settled="true"]:hover {
+  opacity: 0.96;
+}
+.cgs-lod-hud-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d9a441;
+  flex-shrink: 0;
+}
+.cgs-lod-hud[data-stage="full_256"] .cgs-lod-hud-dot {
+  background: #4ade80;
+}
+.cgs-lod-hud[data-stage="offline_fallback"] .cgs-lod-hud-dot {
+  background: #94a3b8;
+}
+.cgs-lod-hud-bar {
+  width: 34px;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.cgs-lod-hud-bar > i {
+  display: block;
+  height: 100%;
+  width: 12%;
+  background: #d9a441;
+  border-radius: 99px;
+  transition: width 180ms ease;
+}
+.cgs-lod-hud[data-settled="true"] .cgs-lod-hud-bar {
+  display: none;
+}
+`;
+  document.head.appendChild(style);
+}
 
 function ensureRenderStudioToggleStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(RENDER_STUDIO_TOGGLE_STYLE_ID)) {
@@ -506,6 +587,7 @@ export class Viewport3D {
   private renderStudioPanel: RenderStudioPanel | null = null;
   private renderStudioPlaceholderEl: HTMLElement | null = null;
   private renderStudioLoading: Promise<RenderStudioPanel | null> | null = null;
+  private handsFreeBridge: HandsFreeBridgeController;
   private destroyed = false;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
@@ -516,6 +598,10 @@ export class Viewport3D {
   private presetPillEl: HTMLElement | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
+  private lodHudEl: HTMLElement | null = null;
+  private lodHudLabelEl: HTMLElement | null = null;
+  private lodHudBarFillEl: HTMLElement | null = null;
+  private lodHudSettleTimer: number | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
@@ -573,6 +659,16 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
+
+    this.handsFreeBridge = new HandsFreeBridgeController({
+      postMessage: (msg) => this.post(msg),
+      onActiveChange: (active) => {
+        if (store.get().handsFree !== active) {
+          store.patch({ handsFree: active });
+        }
+      },
+    });
+    this.handsFreeBridge.mount(this.el);
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
@@ -1053,7 +1149,10 @@ export class Viewport3D {
     this.voronoiCapable = false;
     this.activeRenderMode = 'clipmap';
     this.pendingRenderMode = null;
-    this.pendingStudioCamera = null;
+    if (this.pendingStudioCamera) {
+      const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
+      this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
+    }
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -1155,6 +1254,16 @@ export class Viewport3D {
       this.pendingDepthBounds = null;
       this.post({ type: 'cgs:set-depth-bounds', startFrac: db.startFrac, endFrac: db.endFrac });
     }
+    if (this.pendingStudioCamera) {
+      const syncedCam = {
+        ...this.pendingStudioCamera,
+        autoOrbit: state.autoOrbit,
+        explicitOrbit: false,
+      };
+      const { reset: _dropReset, ...persistentCamera } = syncedCam;
+      this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
+      this.post({ type: 'cgs:camera', ...syncedCam });
+    }
     if (this.pendingProjection) {
       const proj = this.pendingProjection;
       this.pendingProjection = null;
@@ -1220,15 +1329,6 @@ export class Viewport3D {
       };
       this.pendingRenderStudio = syncedStudio;
       this.post({ type: 'cgs:renderStudio', state: syncedStudio });
-    }
-    if (this.pendingStudioCamera) {
-      const syncedCam = {
-        ...this.pendingStudioCamera,
-        autoOrbit: state.autoOrbit,
-        explicitOrbit: false,
-      };
-      this.pendingStudioCamera = syncedCam;
-      this.post({ type: 'cgs:camera', ...syncedCam });
     }
     if (this.pendingStudioPostFx) {
       this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
@@ -1568,6 +1668,7 @@ export class Viewport3D {
         window.dispatchEvent(new CustomEvent('cgs:local-res-changed', { detail: { n: nextN } }));
       }
     } else if (msg.type === 'cgs-handsfree-state') {
+      this.handsFreeBridge.handleIncomingState(msg as IncomingHandsFreeMessage);
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
@@ -1749,6 +1850,17 @@ export class Viewport3D {
         this.lastColorbarRange = [lo, hi];
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:lod-stage') {
+      const stage = typeof msg.stage === 'string' ? msg.stage : 'instant_prior';
+      const label = typeof msg.label === 'string' ? msg.label : 'Preview';
+      const tooltip =
+        typeof msg.tooltip === 'string'
+          ? msg.tooltip
+          : 'Progressive 3D volume resolution status';
+      const progress = Math.max(0, Math.min(1, Number(msg.progress ?? 0)));
+      const settled = Boolean(msg.settled);
+      this.updateLodHud({ stage, label, tooltip, progress, settled });
+      window.dispatchEvent(new CustomEvent('cgs:lod-stage', { detail: msg }));
     } else if (
       msg.type === 'cgs:roi-mode-state' ||
       msg.type === 'cgs:depth-bounds-changed' ||
@@ -1756,6 +1868,67 @@ export class Viewport3D {
       msg.type === 'cgs:parttype-layer-changed'
     ) {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    }
+  }
+
+  private updateLodHud(info: {
+    stage: string;
+    label: string;
+    tooltip: string;
+    progress: number;
+    settled: boolean;
+  }): void {
+    if (this.destroyed) return;
+    ensureLodHudStyles();
+    if (!this.lodHudEl) {
+      const hud = document.createElement('div');
+      hud.className = 'cgs-lod-hud';
+      hud.setAttribute('role', 'status');
+      hud.setAttribute('aria-live', 'polite');
+      hud.setAttribute('data-tooltip', info.tooltip);
+
+      const dot = document.createElement('span');
+      dot.className = 'cgs-lod-hud-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const lbl = document.createElement('span');
+      lbl.className = 'cgs-lod-hud-label';
+
+      const bar = document.createElement('span');
+      bar.className = 'cgs-lod-hud-bar';
+      bar.setAttribute('aria-hidden', 'true');
+      const fill = document.createElement('i');
+      bar.appendChild(fill);
+
+      hud.append(dot, lbl, bar);
+      this.el.appendChild(hud);
+      this.lodHudEl = hud;
+      this.lodHudLabelEl = lbl;
+      this.lodHudBarFillEl = fill;
+    }
+
+    if (this.lodHudSettleTimer !== null) {
+      window.clearTimeout(this.lodHudSettleTimer);
+      this.lodHudSettleTimer = null;
+    }
+
+    this.lodHudEl.hidden = false;
+    this.lodHudEl.dataset.stage = info.stage;
+    this.lodHudEl.dataset.settled = String(info.settled);
+    this.lodHudEl.setAttribute('data-tooltip', info.tooltip);
+    if (this.lodHudLabelEl) {
+      this.lodHudLabelEl.textContent = info.label;
+    }
+    if (this.lodHudBarFillEl) {
+      this.lodHudBarFillEl.style.width = `${Math.max(8, Math.round(info.progress * 100))}%`;
+    }
+    if (info.stage === 'full_256' && info.settled) {
+      this.lodHudSettleTimer = window.setTimeout(() => {
+        this.lodHudSettleTimer = null;
+        if (this.lodHudEl && this.lodHudEl.dataset.stage === 'full_256') {
+          this.lodHudEl.hidden = true;
+        }
+      }, 2800);
     }
   }
 
@@ -2054,7 +2227,19 @@ export class Viewport3D {
   }
 
   toggleHandsFree(): void {
-    this.post({ type: 'cgs-toggle-handsfree' });
+    this.handsFreeBridge.toggle();
+  }
+
+  stopHandsFree(): void {
+    this.handsFreeBridge.stop();
+  }
+
+  recenterHandsFree(): void {
+    this.handsFreeBridge.recenter();
+  }
+
+  setHandsFreeConfig(config: Partial<HandsFreeConfig>): void {
+    this.handsFreeBridge.updateConfig(config);
   }
 
   exportSnapshotPng(): void {
@@ -2125,6 +2310,7 @@ export class Viewport3D {
     this.presetPillEl?.remove();
     this.presetPillEl = null;
     this.destroyed = true;
+    this.handsFreeBridge.dispose();
     this.renderStudioPlaceholderEl?.remove();
     this.renderStudioPlaceholderEl = null;
     this.renderStudioPanel?.dispose();
@@ -2137,6 +2323,14 @@ export class Viewport3D {
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
+    if (this.lodHudSettleTimer !== null) {
+      window.clearTimeout(this.lodHudSettleTimer);
+      this.lodHudSettleTimer = null;
+    }
+    this.lodHudEl?.remove();
+    this.lodHudEl = null;
+    this.lodHudLabelEl = null;
+    this.lodHudBarFillEl = null;
     for (const resolve of this.readyWaiters) {
       resolve(false);
     }
