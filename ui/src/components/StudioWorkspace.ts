@@ -1,3 +1,4 @@
+import '../styles/home-calm-graphite.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { renderControlGlassIcon } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
@@ -58,70 +59,80 @@ function ensureStudioWorkspaceStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 16px;
-      background: var(--bg-surface);
-      border-bottom: 1px solid var(--border-hairline);
+      gap: 16px;
+      padding: 20px 28px 18px;
+      background: var(--bg-canvas);
+      border-bottom: 1px solid var(--calm-hairline, rgba(255, 255, 255, 0.08));
       flex-wrap: wrap;
     }
     .cgs-studio-title {
-      font-size: 14px;
+      margin: 0;
+      font-size: 18px;
       font-weight: 600;
+      letter-spacing: -0.02em;
       color: var(--text-primary);
+    }
+    .cgs-studio-subtitle {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-secondary);
     }
     .cgs-studio-quick-actions {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       flex-wrap: wrap;
     }
     .cgs-studio-quick-btn {
-      height: 28px;
-      padding: 0 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-canvas);
-      color: var(--text-primary);
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
       font-family: inherit;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 500;
       cursor: pointer;
     }
     .cgs-studio-quick-btn:hover {
       background: var(--bg-hover);
+      color: var(--text-primary);
     }
     .cgs-studio-quick-btn.is-primary {
-      background: #0f4c81;
-      border-color: #0f4c81;
+      background: var(--calm-primary-bg, #1d5fa3);
+      border-color: transparent;
       color: #ffffff;
+      font-weight: 600;
+      padding: 0 14px;
     }
     .cgs-studio-quick-btn.is-primary:hover {
-      background: #135d9e;
+      background: var(--calm-primary-hover, #256eb8);
     }
     .cgs-studio-controls {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      padding: 10px 16px;
-      border-bottom: 1px solid var(--border-hairline);
+      gap: 14px;
+      padding: 12px 28px;
+      border-bottom: 1px solid var(--calm-hairline, rgba(255, 255, 255, 0.08));
       flex-wrap: wrap;
     }
     .cgs-studio-cats {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 2px;
       flex-wrap: wrap;
     }
     .cgs-studio-cat-btn {
-      height: 26px;
+      height: 30px;
       padding: 0 10px;
-      border-radius: 5px;
-      border: 1px solid var(--border-hairline);
+      border-radius: 6px;
+      border: 1px solid transparent;
       background: transparent;
       color: var(--text-secondary);
       font-family: inherit;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 500;
       cursor: pointer;
     }
@@ -297,8 +308,11 @@ export class StudioWorkspace {
 
     this.el.innerHTML = `
       <div class="cgs-studio-header">
-        <span class="cgs-studio-title">Studio Workspace</span>
-        <div class="cgs-studio-quick-actions">
+        <div class="cgs-studio-heading">
+          <h1 class="cgs-studio-title">Studio Workspace</h1>
+          <p class="cgs-studio-subtitle">Launch analysis labs, autonomous workflows, and dual-engine toolkits</p>
+        </div>
+        <div class="cgs-studio-quick-actions" role="group" aria-label="Workspace quick actions">
           <button
             type="button"
             class="cgs-studio-quick-btn is-primary"

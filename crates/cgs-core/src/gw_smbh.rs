@@ -512,7 +512,8 @@ pub fn peters_eccentricity_enhancement(e: f64) -> f64 {
     let e = e.clamp(0.0, 0.995);
     let e2 = e * e;
     let one_m_e2 = 1.0 - e2;
-    (1.0 + (73.0 / 24.0) * e2 + (37.0 / 96.0) * e2 * e2) / one_m_e2.powf(3.5)
+    let om3 = one_m_e2 * one_m_e2 * one_m_e2;
+    (1.0 + (73.0 / 24.0) * e2 + (37.0 / 96.0) * e2 * e2) / (om3 * one_m_e2.sqrt())
 }
 
 /// Instantaneous Peters (1964, Eq. 5.6) local GW hardening timescale in seconds:
@@ -561,7 +562,8 @@ pub fn peters_coalescence_time_s(m1_msun: f64, m2_msun: f64, a0_m: f64, e0: f64)
             return 0.0;
         }
         let x2 = x * x;
-        x.powf(29.0 / 19.0) * (1.0 + k * x2).powf(1181.0 / 2299.0) / (1.0 - x2).powf(1.5)
+        let omx2 = 1.0 - x2;
+        x.powf(29.0 / 19.0) * (1.0 + k * x2).powf(1181.0 / 2299.0) / (omx2 * omx2.sqrt())
     };
     let mut sum = integrand(0.0) + integrand(e);
     for i in 1..n {
@@ -584,10 +586,12 @@ pub fn circular_gw_freq_hz(chirp_mass_z_msun: f64, tau_s: f64) -> f64 {
 /// `(f_isco, f_merg, f_ring, sigma, f_cut)` in observer-frame Hz.
 pub fn phenoma_frequencies_hz(m_tot_z_msun: f64, eta: f64, a_eff: f64) -> (f64, f64, f64, f64, f64) {
     let m_s = m_tot_z_msun.max(1e-6) * T_SUN_S;
+    let inv_pi_m_s = 1.0 / (PI * m_s);
     let eta = eta.clamp(1e-5, 0.25);
     let eta2 = eta * eta;
+    let a_clamped = a_eff.clamp(-0.99, 0.99);
 
-    let f_isco = 1.0 / (6.0_f64.powf(1.5) * PI * m_s);
+    let f_isco = inv_pi_m_s / (6.0 * 6.0_f64.sqrt());
 
     // Ajith et al. (2008) Table I PhenomA polynomials for pi * M * f_k
     let pm_f0 = 2.9740e-1 * eta2 + 4.4810e-2 * eta + 9.5560e-2;
@@ -596,14 +600,87 @@ pub fn phenoma_frequencies_hz(m_tot_z_msun: f64, eta: f64, a_eff: f64) -> (f64, 
     let pm_f3 = 8.4845e-1 * eta2 + 1.2848e-1 * eta + 2.7299e-1;
 
     // Physical Kerr spin frequency shift for aligned/anti-aligned effective spin
-    let spin_shift = (1.0 + 0.28 * a_eff.clamp(-0.99, 0.99)).clamp(0.75, 1.35);
+    let spin_shift = (1.0 + 0.28 * a_clamped).clamp(0.75, 1.35);
 
-    let f_merg = (pm_f0 / (PI * m_s)) * (1.0 + 0.10 * a_eff.clamp(-0.99, 0.99));
-    let f_ring = (pm_f1 / (PI * m_s)) * spin_shift;
-    let sigma = (pm_sig / (PI * m_s)) * spin_shift.sqrt();
-    let f_cut = (pm_f3 / (PI * m_s)) * spin_shift;
+    let f_merg = (pm_f0 * inv_pi_m_s) * (1.0 + 0.10 * a_clamped);
+    let f_ring = (pm_f1 * inv_pi_m_s) * spin_shift;
+    let sigma = (pm_sig * inv_pi_m_s) * spin_shift.sqrt();
+    let f_cut = (pm_f3 * inv_pi_m_s) * spin_shift;
 
     (f_isco, f_merg, f_ring, sigma, f_cut)
+}
+
+/// Precomputed binary-invariant PhenomA waveform parameters for fast multi-frequency evaluation.
+struct PhenomACache {
+    f0: f64,
+    f1: f64,
+    f3: f64,
+    inv_f0: f64,
+    inv_f1: f64,
+    quarter_sigma2: f64,
+    hc_at_f0: f64,
+    hc_at_f1: f64,
+    e0: f64,
+}
+
+impl PhenomACache {
+    fn new(
+        chirp_mass_z_msun: f64,
+        m_tot_z_msun: f64,
+        eta: f64,
+        d_l_mpc: f64,
+        eccentricity: f64,
+        a_eff: f64,
+    ) -> Self {
+        let (_, f0, f1, sigma, f3) = phenoma_frequencies_hz(m_tot_z_msun, eta, a_eff);
+        let mc_s = chirp_mass_z_msun.max(1e-6) * T_SUN_S;
+        let dl_s = (d_l_mpc.max(1e-4) * MPC_M) / C_SI;
+
+        let hc_at_f0 = (2.0_f64 / 3.0).sqrt()
+            * PI.powf(-2.0 / 3.0)
+            * mc_s.powf(5.0 / 6.0)
+            / dl_s
+            / f0.cbrt().sqrt();
+        let inv_f0 = 1.0 / f0;
+        let hc_at_f1 = hc_at_f0 * (f1 * inv_f0).cbrt();
+
+        Self {
+            f0,
+            f1,
+            f3,
+            inv_f0,
+            inv_f1: 1.0 / f1,
+            quarter_sigma2: 0.25 * sigma * sigma,
+            hc_at_f0,
+            hc_at_f1,
+            e0: eccentricity.clamp(0.0, 0.95),
+        }
+    }
+
+    #[inline]
+    fn eval(&self, freq_hz: f64) -> f64 {
+        if freq_hz <= 0.0 || !freq_hz.is_finite() || freq_hz >= self.f3 {
+            return 0.0;
+        }
+        if freq_hz < self.f0 {
+            let ratio = freq_hz * self.inv_f0;
+            let hc_circ = self.hc_at_f0 / ratio.cbrt().sqrt();
+            if self.e0 > 1e-4 {
+                let decay = ratio.sqrt();
+                let e_eff = self.e0 * (1.0 - decay).max(0.0);
+                let ecc_mod = (1.0 - e_eff * e_eff).max(0.08).powf(0.22);
+                hc_circ * ecc_mod
+            } else {
+                hc_circ
+            }
+        } else if freq_hz < self.f1 {
+            self.hc_at_f0 * (freq_hz * self.inv_f0).cbrt()
+        } else {
+            let df = freq_hz - self.f1;
+            let lor_ratio = self.quarter_sigma2 / (df * df + self.quarter_sigma2);
+            self.hc_at_f1 * (freq_hz * self.inv_f1) * lor_ratio
+        }
+    }
 }
 
 /// Sky- and inclination-averaged PhenomA inspiral-merger-ringdown characteristic strain $h_c(f) = 2 f |\tilde{h}(f)|$.
@@ -623,46 +700,8 @@ pub fn phenoma_characteristic_strain(
     if freq_hz <= 0.0 || !freq_hz.is_finite() {
         return 0.0;
     }
-    let (_, f0, f1, sigma, f3) = phenoma_frequencies_hz(m_tot_z_msun, eta, a_eff);
-    if freq_hz >= f3 {
-        return 0.0;
-    }
-
-    let mc_s = chirp_mass_z_msun.max(1e-6) * T_SUN_S;
-    let dl_s = (d_l_mpc.max(1e-4) * MPC_M) / C_SI;
-
-    // Sky + inclination averaged characteristic strain amplitude at f = f0:
-    // h_c(f0) = sqrt(2/3) * pi^(-2/3) * (mc_s)^(5/6) / dl_s * f0^(-1/6)
-    let hc_at_f0 = (2.0_f64 / 3.0).sqrt()
-        * PI.powf(-2.0 / 3.0)
-        * mc_s.powf(5.0 / 6.0)
-        / dl_s
-        * f0.powf(-1.0 / 6.0);
-
-    let hc_circ = if freq_hz < f0 {
-        hc_at_f0 * (freq_hz / f0).powf(-1.0 / 6.0)
-    } else if freq_hz < f1 {
-        // |h~(f)| ~ f^(-2/3) => h_c(f) = 2 f |h~(f)| ~ f^(+1/3)
-        hc_at_f0 * (freq_hz / f0).powf(1.0 / 3.0)
-    } else {
-        // Lorentzian ringdown continuous at f1
-        let hc_at_f1 = hc_at_f0 * (f1 / f0).powf(1.0 / 3.0);
-        let lor_ratio = (0.25 * sigma * sigma) / ((freq_hz - f1).powi(2) + 0.25 * sigma * sigma);
-        hc_at_f1 * (freq_hz / f1) * lor_ratio
-    };
-
-    // Eccentricity circularizes as f -> f0 (Peters 1964: e ~ f^(-19/18) in small-e limit).
-    // At low frequencies (f << f0), high initial eccentricity shifts power to higher harmonics,
-    // slightly attenuating the fundamental quadrupole strain envelope.
-    let e0 = eccentricity.clamp(0.0, 0.95);
-    if e0 > 1e-4 && freq_hz < f0 {
-        let decay = (freq_hz / f0).powf(0.5);
-        let e_eff = e0 * (1.0 - decay).max(0.0);
-        let ecc_mod = (1.0 - e_eff * e_eff).max(0.08).powf(0.22);
-        hc_circ * ecc_mod
-    } else {
-        hc_circ
-    }
+    PhenomACache::new(chirp_mass_z_msun, m_tot_z_msun, eta, d_l_mpc, eccentricity, a_eff)
+        .eval(freq_hz)
 }
 
 // ============================================================================
@@ -763,8 +802,8 @@ pub fn lvk_sn_hz_inv(freq_hz: f64) -> f64 {
     let x2 = x * x;
     let x4 = x2 * x2;
     let s0 = 1.0e-49;
-    let base = x.powf(-4.14) - 5.0 * x.powf(-2.0) + 111.0 * (1.0 - x2 + 0.5 * x4) / (1.0 + 0.5 * x2);
-    let seismic = (11.5 / f).powf(14.0);
+    let base = x.powf(-4.14) - 5.0 / x2 + 111.0 * (1.0 - x2 + 0.5 * x4) / (1.0 + 0.5 * x2);
+    let seismic = (11.5 / f).powi(14);
     s0 * (base.max(1.0) + seismic)
 }
 
@@ -780,6 +819,43 @@ pub fn lvk_hn(freq_hz: f64) -> f64 {
     } else {
         f64::INFINITY
     }
+}
+
+fn matched_filter_snr_cached<F>(
+    f_min: f64,
+    f_max: f64,
+    n_pts: usize,
+    phenom: &PhenomACache,
+    sn_fn: F,
+) -> f64
+where
+    F: Fn(f64) -> f64,
+{
+    let hi = f_max.min(phenom.f3 * 1.02);
+    if hi <= f_min || n_pts < 8 {
+        return 0.0;
+    }
+    let ln_lo = f_min.ln();
+    let ln_hi = hi.ln();
+    let dln = (ln_hi - ln_lo) / ((n_pts - 1) as f64);
+
+    let mut rho2 = 0.0;
+    let mut prev_val = 0.0;
+    for i in 0..n_pts {
+        let f = (ln_lo + (i as f64) * dln).exp();
+        let sn = sn_fn(f);
+        let val = if sn.is_finite() && sn > 0.0 {
+            let hc = phenom.eval(f);
+            (hc * hc) / (f * sn)
+        } else {
+            0.0
+        };
+        if i > 0 {
+            rho2 += 0.5 * (prev_val + val) * dln;
+        }
+        prev_val = val;
+    }
+    rho2.max(0.0).sqrt()
 }
 
 /// Exact matched-filter SNR integral:
@@ -801,40 +877,15 @@ pub fn matched_filter_snr<F>(
 where
     F: Fn(f64) -> f64,
 {
-    let (_, _, _, _, f_cut) = phenoma_frequencies_hz(m_tot_z_msun, eta, a_eff);
-    let hi = f_max.min(f_cut * 1.02);
-    if hi <= f_min || n_pts < 8 {
-        return 0.0;
-    }
-    let ln_lo = f_min.ln();
-    let ln_hi = hi.ln();
-    let dln = (ln_hi - ln_lo) / ((n_pts - 1) as f64);
-
-    let mut rho2 = 0.0;
-    let mut prev_val = 0.0;
-    for i in 0..n_pts {
-        let f = (ln_lo + (i as f64) * dln).exp();
-        let sn = sn_fn(f);
-        let val = if sn.is_finite() && sn > 0.0 {
-            let hc = phenoma_characteristic_strain(
-                f,
-                chirp_mass_z_msun,
-                m_tot_z_msun,
-                eta,
-                d_l_mpc,
-                eccentricity,
-                a_eff,
-            );
-            (hc * hc) / (f * sn)
-        } else {
-            0.0
-        };
-        if i > 0 {
-            rho2 += 0.5 * (prev_val + val) * dln;
-        }
-        prev_val = val;
-    }
-    rho2.max(0.0).sqrt()
+    let phenom = PhenomACache::new(
+        chirp_mass_z_msun,
+        m_tot_z_msun,
+        eta,
+        d_l_mpc,
+        eccentricity,
+        a_eff,
+    );
+    matched_filter_snr_cached(f_min, f_max, n_pts, &phenom, sn_fn)
 }
 
 // ============================================================================
@@ -878,12 +929,13 @@ pub fn compute_hardening_evolution(
     //    t_DF,tot(a) = 1.17 * a^2 * sigma / (G * M2 * lnLambda) \propto a^2, so the local
     //    hardening timescale is a / |da/dt|_DF = 2 * t_DF,tot(a).
     let ln_lambda = 5.0;
+    let t_df_coeff = 2.0 * 1.17 * sigma_ms / (G_SI * (m2 * MSUN_KG) * ln_lambda);
     let t_df_fn = |a_m: f64| -> f64 {
-        let t_df_tot = 1.17 * a_m * a_m * sigma_ms / (G_SI * (m2 * MSUN_KG) * ln_lambda);
-        let base = 2.0 * t_df_tot;
+        let base = t_df_coeff * a_m * a_m;
         // DF ceases to be coherent inside r_infl; smoothly ramp up inside a_hard
         if a_m < a_hard_m {
-            base * (a_hard_m / a_m).powi(3)
+            let r = a_hard_m / a_m;
+            base * r * r * r
         } else {
             base
         }
@@ -902,10 +954,13 @@ pub fn compute_hardening_evolution(
     } else {
         0.35
     };
+    let t_lc_coeff = sigma_ms / (G_SI * rho_infl * refill_eff * h_quinlan);
+    let inv_r_infl = 1.0 / r_infl_m;
     let t_lc_fn = |a_m: f64| -> f64 {
-        let core_t = sigma_ms / (G_SI * rho_infl * refill_eff * h_quinlan * a_m.max(r_isco_m));
+        let core_t = t_lc_coeff / a_m.max(r_isco_m);
         if a_m > r_infl_m {
-            core_t * (a_m / r_infl_m).powi(2)
+            let r = a_m * inv_r_infl;
+            core_t * r * r
         } else {
             core_t
         }
@@ -916,12 +971,16 @@ pub fn compute_hardening_evolution(
     let t_salp_s = 4.5e7 * YR_S;
     let t_gas_base_s = (t_salp_s * (0.25 / eta.max(1e-3)).sqrt() / (f_gas.powf(1.25) * 4.5))
         .clamp(3.0e6 * YR_S, 4.0e11 * YR_S);
+    let three_r_infl = 3.0 * r_infl_m;
+    let inv_three_r_infl = 1.0 / three_r_infl;
+    let inv_a_hard_clamped = 1.0 / a_hard_m.max(r_isco_m);
     let t_gas_fn = |a_m: f64| -> f64 {
-        if a_m > 3.0 * r_infl_m {
-            t_gas_base_s * (a_m / (3.0 * r_infl_m)).powf(1.5)
+        if a_m > three_r_infl {
+            let r = a_m * inv_three_r_infl;
+            t_gas_base_s * r * r.sqrt()
         } else {
             // Weak radial scaling inside circumbinary cavity (~ a^0.2)
-            t_gas_base_s * (a_m / a_hard_m.max(r_isco_m)).clamp(0.05, 4.0).powf(0.2)
+            t_gas_base_s * (a_m * inv_a_hard_clamped).clamp(0.05, 4.0).powf(0.2)
         }
     };
 
@@ -930,7 +989,15 @@ pub fn compute_hardening_evolution(
     //    t_GW,local(a, e) = a / |da/dt|_GW = 4 * t_GW,circ(a) / F(e).
     //    Eccentricity circularizes along the track via Peters (1964, Eq. 5.10) as GW emission acts.
     let e0 = eccentricity.clamp(0.0, 0.995);
-    let t_gw_fn = |a_m: f64, e: f64| -> f64 { peters_local_hardening_time_s(m1, m2, a_m, e) };
+    let m1_kg = m1.max(1e-6) * MSUN_KG;
+    let m2_kg = m2.max(1e-6) * MSUN_KG;
+    let t_gw_circ_4coeff =
+        4.0 * 5.0 * C_SI.powi(5) / (256.0 * G_SI.powi(3) * m1_kg * m2_kg * (m1_kg + m2_kg));
+    let t_gw_fn = |a_m: f64, e: f64| -> f64 {
+        let a = a_m.max(1.0);
+        let a2 = a * a;
+        t_gw_circ_4coeff * (a2 * a2) / peters_eccentricity_enhancement(e)
+    };
 
     // Determine GW-domination separation a_GW where instantaneous local GW hardening rate equals
     // the combined environmental hardening rate: t_GW,local(a_GW, e0) == (1/t_LC + 1/t_gas)^{-1}.
@@ -1349,16 +1416,19 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
     let f_lisa_4yr_start = circular_gw_freq_hz(mc_z, 4.0 * YR_S).min(f_isco * 0.98);
 
     // Multi-decade strain spectrum (10^-9 Hz to 2.5e3 Hz)
+    let phenom = PhenomACache::new(mc_z, m_tot_z, eta, d_l_mpc, eccentricity, a_eff);
+    let sqrt_5 = 5.0_f64.sqrt();
     let n_freq = req.n_freq.clamp(80, 480);
     let log_f_min = -9.0_f64;
     let log_f_max = 3.4_f64;
+    let dlf = (log_f_max - log_f_min) / ((n_freq - 1) as f64);
     let mut strain_curve = Vec::with_capacity(n_freq);
     let mut peak_h_c = 0.0_f64;
 
     for i in 0..n_freq {
-        let lf = log_f_min + (log_f_max - log_f_min) * (i as f64) / ((n_freq - 1) as f64);
+        let lf = log_f_min + dlf * (i as f64);
         let f = 10.0_f64.powf(lf);
-        let hc_bin = phenoma_characteristic_strain(f, mc_z, m_tot_z, eta, d_l_mpc, eccentricity, a_eff);
+        let hc_bin = phenom.eval(f);
         if hc_bin > peak_h_c {
             peak_h_c = hc_bin;
         }
@@ -1375,7 +1445,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
             // sqrt(5 * f * S_h^LVK(f)), consistent with sky-averaged `lisa_hn(f)` and `snr_lvk`.
             let v = lvk_hn(f);
             if v.is_finite() {
-                Some(5.0_f64.sqrt() * v)
+                Some(sqrt_5 * v)
             } else {
                 None
             }
@@ -1398,32 +1468,10 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
 
     // Matched-filter SNR for LISA (4-yr observation window up to 1 Hz) and LVK (8 - 2500 Hz)
     let f_lisa_lo = f_lisa_4yr_start.clamp(1.0e-5, 0.5);
-    let snr_lisa = matched_filter_snr(
-        f_lisa_lo,
-        1.0,
-        360,
-        mc_z,
-        m_tot_z,
-        eta,
-        d_l_mpc,
-        eccentricity,
-        a_eff,
-        lisa_sn_hz_inv,
-    );
+    let snr_lisa = matched_filter_snr_cached(f_lisa_lo, 1.0, 360, &phenom, lisa_sn_hz_inv);
     // Sky- and inclination-averaged single-detector LVK SNR:
     // L-shaped interferometer antenna-pattern average <F_+^2> = <F_x^2> = 1/5 => S_n^eff = 5 * S_h.
-    let snr_lvk = matched_filter_snr(
-        8.0,
-        2500.0,
-        360,
-        mc_z,
-        m_tot_z,
-        eta,
-        d_l_mpc,
-        eccentricity,
-        a_eff,
-        |f| 5.0 * lvk_sn_hz_inv(f),
-    );
+    let snr_lvk = matched_filter_snr_cached(8.0, 2500.0, 360, &phenom, |f| 5.0 * lvk_sn_hz_inv(f));
 
     // PTA continuous-wave strain ratio (best strain ratio in [2 nHz, 200 nHz])
     let mut best_pta_ratio = 0.0_f64;
@@ -1433,7 +1481,7 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
         if f >= f_isco {
             break;
         }
-        let hc = phenoma_characteristic_strain(f, mc_z, m_tot_z, eta, d_l_mpc, eccentricity, a_eff);
+        let hc = phenom.eval(f);
         let hn = pta_hn(f);
         if hn.is_finite() && hn > 0.0 {
             let ratio = hc / hn;
@@ -1458,18 +1506,21 @@ pub fn analyze_gw_smbh_binary(req: &GwSmbhAnalysisRequest) -> GwSmbhAnalysisResu
 
     // Inspiral frequency evolution f_GW(tau) over final 10^4 yr to 10^-4 yr
     let mut inspiral_evolution = Vec::with_capacity(64);
-    let r_g_m = G_SI * (m_tot * MSUN_KG) / (C_SI * C_SI);
+    let gm_tot = G_SI * (m_tot * MSUN_KG);
+    let r_g_m = gm_tot / (C_SI * C_SI);
+    let inv_r_g_m = 1.0 / r_g_m;
+    let one_plus_z = 1.0 + redshift;
     for i in 0..64 {
         let frac = (i as f64) / 63.0;
         let tau_yr = 10.0_f64.powf(4.0 - 8.0 * frac);
         let f = circular_gw_freq_hz(mc_z, tau_yr * YR_S).min(f_ring);
-        let f_src = f * (1.0 + redshift);
-        let a_m = (G_SI * (m_tot * MSUN_KG) / (PI * f_src).powi(2)).cbrt();
-        let hc = phenoma_characteristic_strain(f, mc_z, m_tot_z, eta, d_l_mpc, eccentricity, a_eff);
+        let pi_f_src = PI * f * one_plus_z;
+        let a_m = (gm_tot / (pi_f_src * pi_f_src)).cbrt();
+        let hc = phenom.eval(f);
         inspiral_evolution.push(InspiralFreqPoint {
             time_to_merger_yr: tau_yr,
             freq_gw_hz: f,
-            separation_rg: (a_m / r_g_m).max(2.0),
+            separation_rg: (a_m * inv_r_g_m).max(2.0),
             h_c: hc,
         });
     }
@@ -2333,5 +2384,61 @@ mod tests {
             checked_lvk_pts > 10,
             "Expected >10 finite LVK strain_curve points, got {checked_lvk_pts}"
         );
+    }
+
+    #[test]
+    fn test_batch28_gw_smbh_golden_parity() {
+        // 1. Verify Peters enhancement & LVK PSD parity against powf reference <= 1e-12
+        for &e in &[0.0_f64, 0.1, 0.5, 0.85, 0.99] {
+            let e2 = e * e;
+            let ref_f = (1.0 + (73.0 / 24.0) * e2 + (37.0 / 96.0) * e2 * e2) / (1.0 - e2).powf(3.5);
+            let opt_f = peters_eccentricity_enhancement(e);
+            assert!((opt_f - ref_f).abs() / ref_f < 1e-12, "peters_eccentricity_enhancement drift at e={e}");
+        }
+        for &f in &[10.0_f64, 45.0, 150.0, 500.0, 1800.0] {
+            let x = f / 215.0;
+            let x2 = x * x;
+            let x4 = x2 * x2;
+            let base = x.powf(-4.14) - 5.0 * x.powf(-2.0) + 111.0 * (1.0 - x2 + 0.5 * x4) / (1.0 + 0.5 * x2);
+            let ref_sn = 1.0e-49 * (base.max(1.0) + (11.5 / f).powf(14.0));
+            let opt_sn = lvk_sn_hz_inv(f);
+            assert!((opt_sn - ref_sn).abs() / ref_sn < 1e-12, "lvk_sn_hz_inv drift at f={f}");
+        }
+
+        // 2. Verify PhenomACache matches direct powf PhenomA across inspiral, merger, ringdown, cutoff & eccentric
+        let (mc_z, m_tot_z, eta, d_l_mpc, ecc, a_eff) = (1.2e6, 3.0e6, 0.22, 6500.0, 0.45, 0.65);
+        let cache = PhenomACache::new(mc_z, m_tot_z, eta, d_l_mpc, ecc, a_eff);
+        let (_, f0, f1, sigma, f3) = phenoma_frequencies_hz(m_tot_z, eta, a_eff);
+        let mc_s = mc_z * T_SUN_S;
+        let dl_s = (d_l_mpc * MPC_M) / C_SI;
+        let hc_at_f0_ref = (2.0_f64 / 3.0).sqrt()
+            * PI.powf(-2.0 / 3.0)
+            * mc_s.powf(5.0 / 6.0)
+            / dl_s
+            * f0.powf(-1.0 / 6.0);
+
+        for &frac in &[0.05, 0.4, 0.99, 1.2, 1.8, 2.5] {
+            let f = f0 * frac;
+            let opt = cache.eval(f);
+            let ref_val = if f >= f3 {
+                0.0
+            } else if f < f0 {
+                let hc_circ = hc_at_f0_ref * (f / f0).powf(-1.0 / 6.0);
+                let decay = (f / f0).powf(0.5);
+                let e_eff = ecc * (1.0 - decay).max(0.0);
+                hc_circ * (1.0 - e_eff * e_eff).max(0.08).powf(0.22)
+            } else if f < f1 {
+                hc_at_f0_ref * (f / f0).powf(1.0 / 3.0)
+            } else {
+                let hc_f1 = hc_at_f0_ref * (f1 / f0).powf(1.0 / 3.0);
+                let lor = (0.25 * sigma * sigma) / ((f - f1).powi(2) + 0.25 * sigma * sigma);
+                hc_f1 * (f / f1) * lor
+            };
+            let rel = (opt - ref_val).abs() / ref_val.abs().max(1e-30);
+            assert!(rel < 1e-12, "PhenomACache drift at frac={frac}: rel={rel}");
+        }
+        assert_eq!(cache.eval(0.0), 0.0);
+        assert_eq!(cache.eval(f64::NAN), 0.0);
+        assert_eq!(cache.eval(f3 * 1.1), 0.0);
     }
 }

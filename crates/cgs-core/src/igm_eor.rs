@@ -1317,13 +1317,31 @@ pub fn rescale_tau_bisection(
         return (1.0, target, 0);
     }
 
-    let mean_flux_at = |a: f64| -> f64 {
-        let sum: f64 = tau_skewers
-            .iter()
-            .flat_map(|sk| sk.iter())
-            .map(|&t| (-a * t.max(0.0)).exp())
-            .sum();
-        sum / (total_pixels as f64)
+    let inv_total_pixels = 1.0 / (total_pixels as f64);
+    let use_par = tau_skewers.len() >= 16 && total_pixels >= 4096;
+    let mut sk_sums = if use_par {
+        vec![0.0_f64; tau_skewers.len()]
+    } else {
+        Vec::new()
+    };
+
+    let mut mean_flux_at = |a: f64| -> f64 {
+        let sum: f64 = if use_par {
+            sk_sums
+                .par_iter_mut()
+                .zip(tau_skewers.par_iter())
+                .for_each(|(dst, sk)| {
+                    *dst = sk.iter().map(|&t| (-a * t.max(0.0)).exp()).sum::<f64>();
+                });
+            sk_sums.iter().sum()
+        } else {
+            tau_skewers
+                .iter()
+                .flat_map(|sk| sk.iter())
+                .map(|&t| (-a * t.max(0.0)).exp())
+                .sum()
+        };
+        sum * inv_total_pixels
     };
 
     // Check degenerate all-zero optical depth
@@ -1532,14 +1550,20 @@ pub fn compute_raw_p1d_modes(
     let dk = 2.0 * PI / velocity_length_kms;
 
     let k_modes: Vec<f64> = (1..n_pos).map(|m| (m as f64) * dk).collect();
+    let plan = get_or_build_fft_plan(n_pix);
 
     let per_skewer_p1d: Vec<Vec<f64>> = delta_f_skewers
         .par_iter()
-        .map(|sk| {
-            let mut buf: Vec<Complex64> = sk.iter().map(|&v| Complex64::new(v, 0.0)).collect();
-            fft_1d_radix2(&mut buf, false);
-            (1..n_pos).map(|m| norm * buf[m].norm_sq()).collect()
-        })
+        .map_init(
+            || vec![Complex64::default(); n_pix],
+            |buf, sk| {
+                for (dst, &v) in buf.iter_mut().zip(sk.iter()) {
+                    *dst = Complex64::new(v, 0.0);
+                }
+                plan.fft_in_place(buf, false);
+                (1..n_pos).map(|m| norm * buf[m].norm_sq()).collect()
+            },
+        )
         .collect();
 
     Ok((k_modes, per_skewer_p1d))
@@ -1566,56 +1590,60 @@ fn bin_p1d_with_jackknife(
     }
 
     let log_min = k_min.ln();
-    let log_max = k_max.ln();
+    let d_log_k = (k_max.ln() - log_min) / (n_bins as f64);
     let v2c = velocity_to_comoving_k_factor(redshift);
+    let inv_v2c = 1.0 / v2c;
+    let inv_pi = 1.0 / PI;
+    let inv_n_sk = 1.0 / (n_sk as f64);
     let mut bins = Vec::with_capacity(n_bins);
+    let mut sk_vals = vec![0.0_f64; n_sk];
 
     for b in 0..n_bins {
-        let lo = (log_min + (b as f64) * (log_max - log_min) / (n_bins as f64)).exp();
-        let hi = (log_min + ((b + 1) as f64) * (log_max - log_min) / (n_bins as f64)).exp();
+        let lo = (log_min + (b as f64) * d_log_k).exp();
+        let hi = (log_min + ((b + 1) as f64) * d_log_k).exp();
 
-        let mut mode_indices = Vec::new();
-        for (mi, &kv) in k_modes.iter().enumerate() {
-            if kv >= lo && (kv < hi || (b + 1 == n_bins && kv <= hi)) {
-                mode_indices.push(mi);
-            }
-        }
-        if mode_indices.is_empty() {
+        let start = k_modes.partition_point(|&kv| kv < lo);
+        let end = if b + 1 == n_bins {
+            k_modes.partition_point(|&kv| kv <= hi)
+        } else {
+            k_modes.partition_point(|&kv| kv < hi)
+        };
+        if start >= end {
             continue;
         }
+        let n_in_bin = end - start;
+        let inv_n_in_bin = 1.0 / (n_in_bin as f64);
 
-        let k_center = mode_indices.iter().map(|&mi| k_modes[mi]).sum::<f64>()
-            / (mode_indices.len() as f64);
+        let k_center = k_modes[start..end].iter().sum::<f64>() * inv_n_in_bin;
 
-        // Per-skewer bin mean
-        let sk_vals: Vec<f64> = per_skewer_p1d
-            .iter()
-            .map(|p| {
-                mode_indices.iter().map(|&mi| p[mi]).sum::<f64>() / (mode_indices.len() as f64)
-            })
-            .collect();
-
-        let sum_all: f64 = sk_vals.iter().sum();
-        let mean_p1d = sum_all / (n_sk as f64);
+        // Per-skewer bin mean into reusable scratch buffer
+        let mut sum_all = 0.0_f64;
+        for (dst, p) in sk_vals.iter_mut().zip(per_skewer_p1d.iter()) {
+            let val = p[start..end].iter().sum::<f64>() * inv_n_in_bin;
+            *dst = val;
+            sum_all += val;
+        }
+        let mean_p1d = sum_all * inv_n_sk;
 
         // Leave-one-skewer-out jackknife variance: Var = ((M-1)/M) * sum_i (theta_{-i} - theta_bar)^2
         let p1d_err = if n_sk > 1 {
             let mf = n_sk as f64;
+            let inv_m_minus_1 = 1.0 / (mf - 1.0);
             let mut jk_sum_sq = 0.0_f64;
             for &val in &sk_vals {
-                let loo = (sum_all - val) / (mf - 1.0);
+                let loo = (sum_all - val) * inv_m_minus_1;
                 let diff = loo - mean_p1d;
                 jk_sum_sq += diff * diff;
             }
-            (((mf - 1.0) / mf) * jk_sum_sq).sqrt()
+            (((mf - 1.0) * inv_n_sk) * jk_sum_sq).sqrt()
         } else {
-            mean_p1d / (mode_indices.len() as f64).sqrt()
+            mean_p1d / (n_in_bin as f64).sqrt()
         };
 
-        let delta2_1d = k_center * mean_p1d / PI;
-        let delta2_1d_err = k_center * p1d_err / PI;
+        let delta2_1d = k_center * mean_p1d * inv_pi;
+        let delta2_1d_err = k_center * p1d_err * inv_pi;
         // Convert P_1D(k_v) [km/s] -> P_1D(k_com) [h^-1 Mpc]: divide by dv/dr_com
-        let p1d_comoving = mean_p1d / v2c;
+        let p1d_comoving = mean_p1d * inv_v2c;
 
         bins.push(LyaP1dBin {
             k_s_km: k_center,
@@ -1625,7 +1653,7 @@ fn bin_p1d_with_jackknife(
             delta2_1d,
             delta2_1d_err,
             p1d_comoving_hmpc: p1d_comoving,
-            n_modes: mode_indices.len() * n_sk,
+            n_modes: n_in_bin * n_sk,
         });
     }
 
@@ -2248,6 +2276,7 @@ pub fn compute_lya_forest_analysis(
     };
 
     let mean_flux = (-tau_eff).exp().clamp(1e-12, 1.0);
+    let inv_mean_flux = 1.0 / mean_flux;
 
     // Transmitted flux F(v) = exp(-tau) and flux contrast delta_F = F / F_bar - 1
     let mut flux_skewers: Vec<Vec<f64>> = Vec::with_capacity(n_skewers);
@@ -2258,7 +2287,7 @@ pub fn compute_lya_forest_analysis(
         for &t in sk {
             let f = (-t.max(0.0)).exp();
             f_sk.push(f);
-            df_sk.push(f / mean_flux - 1.0);
+            df_sk.push(f * inv_mean_flux - 1.0);
         }
         flux_skewers.push(f_sk);
         delta_f_skewers.push(df_sk);
@@ -2369,10 +2398,25 @@ pub fn compute_lya_forest_analysis(
     }
     mean_flux_heii /= total_pixels;
     let tau_heii_eff = -mean_flux_heii.max(1e-30).ln();
-    etas.sort_by(|a, b| a.total_cmp(b));
     let (eta_median, eta_p16, eta_p84) = if !etas.is_empty() {
         let m = etas.len();
-        (etas[m / 2], etas[m * 16 / 100], etas[(m * 84 / 100).min(m - 1)])
+        let i50 = m / 2;
+        let i16 = m * 16 / 100;
+        let i84 = (m * 84 / 100).min(m - 1);
+        let (left, &mut p50, right) = etas.select_nth_unstable_by(i50, |a, b| a.total_cmp(b));
+        let p16 = if i16 < i50 {
+            *left.select_nth_unstable_by(i16, |a, b| a.total_cmp(b)).1
+        } else {
+            p50
+        };
+        let p84 = if i84 > i50 {
+            *right
+                .select_nth_unstable_by(i84 - i50 - 1, |a, b| a.total_cmp(b))
+                .1
+        } else {
+            p50
+        };
+        (p50, p16, p84)
     } else {
         (80.0, 50.0, 130.0)
     };
@@ -2924,11 +2968,12 @@ fn compute_mfp_bubble_distribution(
     let mut rng = SplitMix64::new(seed ^ 0xA24B_AED4_963E_E407);
     let mut radii: Vec<f64> = Vec::with_capacity(n_rays);
     let nf = n as f64;
+    let n2 = n * n;
 
     for _ in 0..n_rays {
         let pick = (rng.next_u64() as usize) % ionized_indices.len();
         let flat = ionized_indices[pick];
-        let ix0 = flat / (n * n);
+        let ix0 = flat / n2;
         let iy0 = (flat / n) % n;
         let iz0 = flat % n;
 
@@ -2936,9 +2981,10 @@ fn compute_mfp_bubble_distribution(
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let phi = 2.0 * PI * rng.next_f64();
-        let dx = sin_t * phi.cos();
-        let dy = sin_t * phi.sin();
-        let dz = cos_t;
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let dx_step = sin_t * cos_phi * step_vox;
+        let dy_step = sin_t * sin_phi * step_vox;
+        let dz_step = cos_t * step_vox;
 
         let mut x = (ix0 as f64) + 0.5;
         let mut y = (iy0 as f64) + 0.5;
@@ -2946,12 +2992,27 @@ fn compute_mfp_bubble_distribution(
         let mut dist_vox = step_vox;
 
         for _ in 0..max_steps {
-            x = (x + dx * step_vox).rem_euclid(nf);
-            y = (y + dy * step_vox).rem_euclid(nf);
-            z = (z + dz * step_vox).rem_euclid(nf);
-            let ix = (x.floor() as usize).min(n - 1);
-            let iy = (y.floor() as usize).min(n - 1);
-            let iz = (z.floor() as usize).min(n - 1);
+            x += dx_step;
+            if x >= nf {
+                x -= nf;
+            } else if x < 0.0 {
+                x += nf;
+            }
+            y += dy_step;
+            if y >= nf {
+                y -= nf;
+            } else if y < 0.0 {
+                y += nf;
+            }
+            z += dz_step;
+            if z >= nf {
+                z -= nf;
+            } else if z < 0.0 {
+                z += nf;
+            }
+            let ix = (x as usize).min(n - 1);
+            let iy = (y as usize).min(n - 1);
+            let iz = (z as usize).min(n - 1);
             if x_hii_cube[(ix * n + iy) * n + iz] <= 0.5 {
                 break;
             }
@@ -2960,9 +3021,10 @@ fn compute_mfp_bubble_distribution(
         radii.push((dist_vox * voxel_hmpc).clamp(r_min, r_max));
     }
 
+    let inv_d_ln_r = 1.0 / d_ln_r;
     let mut counts = vec![0usize; n_bins];
     for &r in &radii {
-        let bi = (((r.ln() - log_rmin) / d_ln_r).floor() as usize).min(n_bins - 1);
+        let bi = (((r.ln() - log_rmin) * inv_d_ln_r).floor() as usize).min(n_bins - 1);
         counts[bi] += 1;
     }
 
@@ -2988,8 +3050,8 @@ fn compute_mfp_bubble_distribution(
     }
 
     let r_mean = radii.iter().sum::<f64>() / (radii.len() as f64);
-    radii.sort_by(|a, b| a.total_cmp(b));
-    let r_median = radii[radii.len() / 2];
+    let mid = radii.len() / 2;
+    let (_, &mut r_median, _) = radii.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
 
     BubbleSizeDistribution {
         n_rays,
@@ -3030,41 +3092,49 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
 
     let dk = 2.0 * PI / box_size_hmpc;
     let half_n = (n / 2) as isize;
-    let signed_freq = |idx: usize| -> f64 {
-        let i = idx as isize;
-        let m = if i <= half_n { i } else { i - (n as isize) };
-        (m as f64) * dk
-    };
+    let k_1d: Vec<f64> = (0..n)
+        .map(|idx| {
+            let i = idx as isize;
+            let m = if i <= half_n { i } else { i - (n as isize) };
+            (m as f64) * dk
+        })
+        .collect();
+    let k2_1d: Vec<f64> = k_1d.iter().map(|&k| k * k).collect();
 
     // 1. Synthesize 3D Gaussian matter overdensity field delta_m(k) with LCDM-like transfer function
     let mut rng = SplitMix64::new(req.seed);
     let mut delta_k = vec![Complex64::default(); n3];
     let growth = 9.0 / (1.0 + z); // Linear growth factor D(z) ~ (1+z)^-1 during matter domination
+    let amp_prefactor =
+        45.0 * growth * growth * ((n3 as f64) * (n3 as f64)) / box_size_hmpc.powi(3);
+    const INV_K_EQ: f64 = 1.0 / 0.08;
 
     for ix in 0..n {
-        let kx = signed_freq(ix);
+        let kx2 = k2_1d[ix];
+        let jx = (n - ix) % n;
+        let x_off = ix * n;
+        let jx_off = jx * n;
         for iy in 0..n {
-            let ky = signed_freq(iy);
-            for iz in 0..n {
-                let kz = signed_freq(iz);
-                let k2 = kx * kx + ky * ky + kz * kz;
+            let kxy2 = kx2 + k2_1d[iy];
+            let jy = (n - iy) % n;
+            let xy_off = (x_off + iy) * n;
+            let jxy_off = (jx_off + jy) * n;
+            for (iz, &kz2) in k2_1d.iter().enumerate() {
+                let k2 = kxy2 + kz2;
                 if k2 <= 0.0 {
                     continue;
                 }
                 // Enforce Hermitian symmetry so IFFT is purely real
-                let jx = (n - ix) % n;
-                let jy = (n - iy) % n;
                 let jz = (n - iz) % n;
-                let idx = (ix * n + iy) * n + iz;
-                let conj_idx = (jx * n + jy) * n + jz;
+                let idx = xy_off + iz;
+                let conj_idx = jxy_off + jz;
                 if idx > conj_idx {
                     continue;
                 }
                 let k = k2.sqrt();
                 // Matter power spectrum P_m(k) peaking around k_eq ~ 0.02 h/Mpc
-                let transfer = 1.0 / (1.0 + (k / 0.08).powf(1.8));
-                let p_m = 45.0 * growth * growth * k.powf(0.96) * transfer * transfer;
-                let amp = (p_m * (n3 as f64) * (n3 as f64) / box_size_hmpc.powi(3)).sqrt();
+                let transfer = 1.0 / (1.0 + (k * INV_K_EQ).powf(1.8));
+                let amp = (amp_prefactor * k.powf(0.96) * transfer * transfer).sqrt();
                 if idx == conj_idx {
                     delta_k[idx] = Complex64::new(rng.next_normal() * amp, 0.0);
                 } else {
@@ -3085,21 +3155,25 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     // exact same `target_rms / raw_rms` normalization as `delta_m_cube` below.
     let mut rsd_raw_k: Option<Vec<Complex64>> = if req.include_rsd {
         let mut rsd_k = vec![Complex64::default(); n3];
-        for ix in 0..n {
-            let kx = signed_freq(ix);
-            for iy in 0..n {
-                let ky = signed_freq(iy);
-                for iz in 0..n {
-                    let kz = signed_freq(iz);
-                    let k2 = kx * kx + ky * ky + kz * kz;
-                    if k2 > 0.0 {
-                        let idx = (ix * n + iy) * n + iz;
-                        let mu2 = (kz * kz) / k2;
-                        rsd_k[idx] = delta_k[idx].scale(-mu2);
+        rsd_k
+            .par_chunks_mut(n * n)
+            .enumerate()
+            .for_each(|(ix, x_slab)| {
+                let kx2 = k2_1d[ix];
+                let delta_slab = &delta_k[ix * n * n..(ix + 1) * n * n];
+                for iy in 0..n {
+                    let kxy2 = kx2 + k2_1d[iy];
+                    let row_off = iy * n;
+                    for iz in 0..n {
+                        let kz2 = k2_1d[iz];
+                        let k2 = kxy2 + kz2;
+                        if k2 > 0.0 {
+                            let mu2 = kz2 / k2;
+                            x_slab[row_off + iz] = delta_slab[row_off + iz].scale(-mu2);
+                        }
                     }
                 }
-            }
-        }
+            });
         fft_3d_radix2(&mut rsd_k, n, n, n, true);
         Some(rsd_k)
     } else {
@@ -3111,12 +3185,7 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     // Factor exp(-0.5 * (kx^2 + ky^2 + kz^2) * R^2) into separable 1D weights (n exp() calls instead of n^3).
     let r_smooth_hmpc = (4.0 + 18.0 * target_x_hii.powf(1.35)).clamp(3.0, 26.0);
     let neg_half_r2 = -0.5 * r_smooth_hmpc * r_smooth_hmpc;
-    let w_1d: Vec<f64> = (0..n)
-        .map(|i| {
-            let ki = signed_freq(i);
-            (neg_half_r2 * ki * ki).exp()
-        })
-        .collect();
+    let w_1d: Vec<f64> = k2_1d.iter().map(|&k2| (neg_half_r2 * k2).exp()).collect();
     let mut smooth_k = vec![Complex64::default(); n3];
     smooth_k
         .par_chunks_mut(n * n)
@@ -3176,18 +3245,28 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     let achieved_x_hi = (1.0 - achieved_x_hii).clamp(0.0, 1.0);
 
     // 2. Compute 3D differential brightness temperature cube delta T_b(x, z) [mK]
-    let tb_cube: Vec<f64> = (0..n3)
-        .into_par_iter()
-        .map(|i| {
-            let x_hi = 1.0 - x_hii_cube[i];
-            let ts_eff = if req.spin_regime == SpinTempRegime::Saturated {
-                f64::INFINITY
-            } else {
-                t_spin_k
-            };
-            differential_brightness_temp_mk(z, x_hi, delta_m_cube[i], ts_eff, rsd_cube[i])
-        })
-        .collect();
+    // Hoist redshift- and spin-temperature-invariant prefactor out of the O(N^3) voxel loop.
+    let ts_eff = if req.spin_regime == SpinTempRegime::Saturated {
+        f64::INFINITY
+    } else {
+        t_spin_k
+    };
+    let tb_unit_prefactor = differential_brightness_temp_mk(z, 1.0, 0.0, ts_eff, 0.0);
+    let tb_cube: Vec<f64> = if tb_unit_prefactor == 0.0 {
+        vec![0.0_f64; n3]
+    } else {
+        (0..n3)
+            .into_par_iter()
+            .map(|i| {
+                let x_hi = (1.0 - x_hii_cube[i]).clamp(0.0, 1.0);
+                if x_hi == 0.0 {
+                    return 0.0;
+                }
+                let rsd_denom = (1.0 + rsd_cube[i]).max(0.25);
+                tb_unit_prefactor * x_hi * (1.0 + delta_m_cube[i]).max(0.0) / rsd_denom
+            })
+            .collect()
+    };
 
     let tb_mean_mk = tb_cube.iter().sum::<f64>() / (n3 as f64);
     let tb_var = tb_cube
@@ -4169,6 +4248,55 @@ mod tests {
         // Ragged skewers: first is valid power-of-two (16), second is shorter or non-power-of-two
         assert!(compute_raw_p1d_modes(&[vec![0.0; 16], vec![0.0; 8]], 1000.0).is_err());
         assert!(compute_raw_p1d_modes(&[vec![0.0; 16], vec![0.0; 10]], 1000.0).is_err());
+    }
+
+    #[test]
+    fn batch27_igm_eor_p1d_scratch_and_eor_hoist_parity() {
+        // 1. Verify hoisted 21 cm brightness temperature prefactor matches differential_brightness_temp_mk
+        let z = 8.4;
+        let tcmb = t_cmb_k(z);
+        for &ts in &[f64::INFINITY, 0.42 * tcmb, tcmb, 1200.0] {
+            let pref = differential_brightness_temp_mk(z, 1.0, 0.0, ts, 0.0);
+            for &(x_hi, delta_m, rsd) in &[
+                (0.0_f64, 0.5_f64, 0.1_f64),
+                (1.0, -0.3, -0.2),
+                (0.65, 1.8, 0.45),
+                (0.25, -0.95, -0.9),
+            ] {
+                let ref_tb = differential_brightness_temp_mk(z, x_hi, delta_m, ts, rsd);
+                let fast_tb = if pref == 0.0 || x_hi.clamp(0.0, 1.0) == 0.0 {
+                    0.0
+                } else {
+                    pref * x_hi.clamp(0.0, 1.0) * (1.0 + delta_m).max(0.0) / (1.0 + rsd).max(0.25)
+                };
+                assert!(
+                    (fast_tb - ref_tb).abs() <= 1e-13 * ref_tb.abs().max(1.0),
+                    "21cm Tb hoist mismatch for ts={ts}, x_hi={x_hi}: fast={fast_tb} vs ref={ref_tb}"
+                );
+            }
+        }
+
+        // 2. Verify compute_raw_p1d_modes + bin_p1d_with_jackknife determinism & exact jackknife parity
+        let mut rng = SplitMix64::new(0xB27E_1234);
+        let skewers: Vec<Vec<f64>> = (0..24)
+            .map(|_| (0..256).map(|_| rng.next_normal() * 0.4).collect())
+            .collect();
+        let (k_modes, per_sk) = compute_raw_p1d_modes(&skewers, 3200.0).expect("valid p1d");
+        let bins_a = bin_p1d_with_jackknife(&k_modes, &per_sk, 3.0, 12);
+        let bins_b = bin_p1d_with_jackknife(&k_modes, &per_sk, 3.0, 12);
+        assert_eq!(bins_a.len(), bins_b.len());
+        for (a, b) in bins_a.iter().zip(bins_b.iter()) {
+            assert_eq!(a.n_modes, b.n_modes);
+            assert!((a.p1d_km_s - b.p1d_km_s).abs() < 1e-15);
+            assert!((a.p1d_err_km_s - b.p1d_err_km_s).abs() < 1e-15);
+        }
+
+        // 3. Verify parallel rescale_tau_bisection matches sequential target to < 1e-7
+        let tau_sk: Vec<Vec<f64>> = (0..32)
+            .map(|_| (0..256).map(|_| (0.4 * rng.next_normal()).exp() * 0.5).collect())
+            .collect();
+        let (a_scale, tau_ach, _) = rescale_tau_bisection(&tau_sk, 1.25);
+        assert!(a_scale > 0.0 && (tau_ach - 1.25).abs() < 1e-7);
     }
 
     #[test]

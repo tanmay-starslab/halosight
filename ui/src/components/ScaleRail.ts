@@ -1,3 +1,4 @@
+import '../styles/home-calm-graphite.css';
 import {
   CATALOG_OBJECTS,
   SCALE_ORDER,
