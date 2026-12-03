@@ -81,8 +81,12 @@
           <li><a class="toc-link is-active" href="#overview">Overview</a></li>
           <li><a class="toc-link" href="#getting-started">Getting Started &amp; Installation</a></li>
           <li><a class="toc-link toc-sub" href="#install-macos-linux">macOS &amp; Linux</a></li>
+          <li><a class="toc-link toc-sub" href="#macos-desktop-install">macOS &amp; Desktop App (.dmg)</a></li>
           <li><a class="toc-link toc-sub" href="#install-docker">Docker Container</a></li>
           <li><a class="toc-link toc-sub" href="#install-hpc">Apptainer &amp; ASU Sol Slurm HPC</a></li>
+          <li><a class="toc-link" href="#offline-packs-lod">Offline-First Packs &amp; Progressive LOD</a></li>
+          <li><a class="toc-link toc-sub" href="#lod-tier-architecture">3-Tier Google-Earth LOD</a></li>
+          <li><a class="toc-link toc-sub" href="#cgspack1-format">CGSPACK1 Binary Cache</a></li>
         </ul>
       </div>
 
@@ -190,6 +194,45 @@ make dev
 cd src-tauri &amp;&amp; cargo tauri build</code></pre>
           </div>
 
+          <h3 id="macos-desktop-install" data-keywords="macos desktop dmg tauri github releases build-macos-dmg.sh gatekeeper xattr quarantine portable local server apple silicon arm64 intel">macOS &amp; Desktop Installation Guide (Native <code>.dmg</code> &amp; Portable Local Server)</h3>
+          <p>
+            HaloSight ships as both a native <strong>Tauri 2.0 macOS desktop app</strong> (<code>.dmg</code> for Apple Silicon
+            <code>arm64</code> and Intel <code>x86_64</code>) and a portable single-binary local server that runs in any modern browser.
+          </p>
+          <div class="card-grid">
+            <div class="info-card">
+              <h4>Option A: Native macOS <code>.dmg</code> (GitHub Releases)</h4>
+              <p>
+                Download the latest <code>HaloSight_&lt;version&gt;_aarch64.dmg</code> (Apple Silicon) or
+                <code>HaloSight_&lt;version&gt;_x64.dmg</code> (Intel) from
+                <strong>GitHub Releases</strong>, open the disk image, and drag <code>HaloSight.app</code> into
+                <code>/Applications</code>.
+              </p>
+            </div>
+            <div class="info-card">
+              <h4>Option B: Build a Signed or Local <code>.dmg</code> from Source</h4>
+              <p>
+                Run the one-command macOS packager <code>./scripts/build-macos-dmg.sh</code> from the repository root
+                to compile the release <code>cgs-server</code> sidecar, bundle <code>ui/dist</code>, and emit a ready-to-install
+                Tauri <code>.dmg</code> in <code>src-tauri/target/release/bundle/dmg/</code>.
+              </p>
+            </div>
+          </div>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Build a native macOS .dmg locally (Apple Silicon / Universal)
+./scripts/build-macos-dmg.sh
+
+# Portable local-server quickstart (no Tauri / Xcode toolchain required)
+make setup &amp;&amp; make dev
+# Then open http://127.0.0.1:8790 (Workbench) or http://127.0.0.1:8790/docs (Docs)</code></pre>
+          </div>
+          <div class="callout callout-warn">
+            <strong>macOS Gatekeeper Quarantine Note:</strong> Unsigned local builds or pre-notarization GitHub Release
+            <code>.dmg</code> downloads may trigger macOS Gatekeeper ("HaloSight is damaged" or "unidentified developer").
+            Clear the quarantine extended attribute after copying the app to <code>/Applications</code>:
+            <code>xattr -cr /Applications/HaloSight.app</code>, then launch HaloSight normally.
+          </div>
+
           <h3 id="install-docker">Docker Container</h3>
           <p>
             The 3-stage <code>Dockerfile</code> builds the UI bundle and release <code>cgs-server</code> binary into a
@@ -285,6 +328,71 @@ ssh -N -L 41234:127.0.0.1:41234 -J &lt;user&gt;@sol.asu.edu &lt;user&gt;@&lt;com
                 </tr>
               </tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- SECTION 1B: OFFLINE-FIRST PACKS (CGSPACK1) & GOOGLE-EARTH PROGRESSIVE LOD -->
+        <section id="offline-packs-lod" class="doc-section" data-keywords="offline packs cgspack1 cgs-pack progressive lod google-earth tier 1 tier 2 tier 3 instant prior 64^3 15 mb preview pack 256^3 local cache hugging face streaming crc32 zero-copy">
+          <h2>Offline-First Packs (<code>CGSPACK1</code>) &amp; Google-Earth Progressive LOD</h2>
+          <p>
+            HaloSight is engineered for <strong>instant, offline-first scientific exploration</strong> even on airplanes,
+            conference Wi-Fi, or air-gapped HPC nodes. Instead of blocking on multi-gigabyte simulation downloads, the 3D
+            volume engine uses a <strong>3-tier Google-Earth Progressive LOD</strong> pipeline backed by deterministic
+            <code>CGSPACK1</code> binary packfiles.
+          </p>
+
+          <h3 id="lod-tier-architecture" data-keywords="tier 1 tier 2 tier 3 progressive lod google-earth instant prior 64^3 256^3 hugging face streaming">3-Tier Google-Earth Progressive LOD Architecture</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>LOD Tier</th>
+                  <th>Latency &amp; Footprint</th>
+                  <th>Data Source &amp; Resolution</th>
+                  <th>Offline Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Tier 1: Instant Prior + Preview Pack</strong></td>
+                  <td><code>&lt;1 ms</code> prior + <code>~15 MB</code> pack</td>
+                  <td>Analytic halo prior on frame 0, immediately refined by the bundled <code>64&sup3;</code> quantized preview pack.</td>
+                  <td>Always available locally with zero network requests; supports immediate 3D orbit, slicing, and sightline raycasting.</td>
+                </tr>
+                <tr>
+                  <td><strong>Tier 2: Local <code>256&sup3;</code> <code>.cgs-pack</code> Cache</strong></td>
+                  <td><code>~5-20 ms</code> local SSD read</td>
+                  <td>Full <code>256&sup3;</code> volumetric bricks stored in local <code>CGSPACK1</code> cache files under <code>CGS_CACHE_DIR</code>.</td>
+                  <td>100% offline once cached; CRC32-verified table of contents enables random-access brick reads without unpacking.</td>
+                </tr>
+                <tr>
+                  <td><strong>Tier 3: On-Demand Hugging Face Streaming</strong></td>
+                  <td>Progressive HTTP range stream</td>
+                  <td>Streams uncached high-resolution <code>256&sup3;</code> bricks and full catalog snapshots on demand from Hugging Face Hub.</td>
+                  <td>Automatically disabled offline; when online, streamed bricks are persisted into the Tier 2 <code>.cgs-pack</code> cache.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="cgspack1-format" data-keywords="cgspack1 binary header toc crc32 packfile cgs-pack cache offline"><code>CGSPACK1</code> Binary Format &amp; Local Cache Management</h3>
+          <p>
+            Each <code>.cgs-pack</code> archive begins with a deterministic <strong>40-byte <code>CGSPACK1</code> header</strong>
+            followed by compressed or raw volumetric bricks and a strictly sorted Table of Contents (TOC) protected by a
+            <strong>CRC32 integrity checksum</strong>. Corrupt, truncated, or oversized entries are rejected before touching GPU memory.
+          </p>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Point HaloSight at a shared SSD or laptop offline pack cache directory
+export CGS_CACHE_DIR="$HOME/.cache/halosight/packs"
+
+# Start cgs-server using local Tier 1 + Tier 2 .cgs-pack caches (zero network required)
+CGS_CACHE_DIR="$CGS_CACHE_DIR" CGS_SNAPSHOT=demo-cgm cgs serve</code></pre>
+          </div>
+          <div class="callout">
+            <strong>Seamless Zoom Refinement:</strong> As you orbit or zoom from cosmological filaments into a galaxy disk,
+            HaloSight renders the Tier 1 <code>&lt;1 ms</code> prior and <code>64&sup3;</code> preview immediately, swaps in
+            Tier 2 local <code>256&sup3;</code> <code>.cgs-pack</code> bricks from SSD, and only reaches out to Tier 3
+            Hugging Face streaming when a requested region is not yet cached locally.
           </div>
         </section>
 
