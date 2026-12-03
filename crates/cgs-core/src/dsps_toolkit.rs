@@ -576,6 +576,7 @@ pub fn calzetti_k_over_rv(wave_a: f64) -> f64 {
 
 /// Charlot & Fall (2000) optical depth factor per unit `A_V` for a stellar population of `age_gyr`.
 /// Returns `c(lambda, age)` such that `transmission = exp(-c * A_V)`.
+#[cfg(test)]
 fn charlot_fall_tau_per_av(wave_a: f64, age_gyr: f64) -> f64 {
     let mu_cf = 0.30;
     // Smooth transition around 10 Myr (0.01 Gyr) so age grid discretization is smooth
@@ -586,57 +587,204 @@ fn charlot_fall_tau_per_av(wave_a: f64, age_gyr: f64) -> f64 {
     scale * slope / 1.085_736_204_758_129_4
 }
 
-/// Dust transmission `T(lambda, age; A_V)` and its exact derivative `dT/d(A_V)`.
-fn dust_transmission_and_dav(
-    wave_a: f64,
-    age_gyr: f64,
-    a_v: f64,
-    dust_law: DustLawKind,
-) -> (f64, f64) {
-    let coeff = match dust_law {
-        DustLawKind::Calzetti => 0.4 * LN10 * calzetti_k_over_rv(wave_a),
-        DustLawKind::CharlotFall => charlot_fall_tau_per_av(wave_a, age_gyr),
-    };
-    let tau = (coeff * a_v).clamp(0.0, 60.0);
-    let trans = (-tau).exp();
-    (trans, -coeff * trans)
-}
-
 /// Normalized Planck function shape `B_lambda(lambda, T)` peaking at ~1 (dimensionless shape).
+/// `peak = peak_x^5 / (exp(peak_x) - 1)` for `peak_x = 4.965114231744276`.
+const INV_PLANCK_PEAK: f64 = 1.0 / 21.201_435_651_860_13;
+
+#[cfg(test)]
+#[inline]
 fn planck_shape_lambda(wave_a: f64, temp_k: f64) -> f64 {
     // h c / k_B = 1.438776877e8 Angstrom * K
     let x = (1.438_776_877e8 / (wave_a.max(200.0) * temp_k.max(1500.0))).clamp(1e-4, 80.0);
-    let peak_x: f64 = 4.965_114_231_744_276;
-    let val = x.powi(5) / x.exp_m1();
-    let peak = peak_x.powi(5) / peak_x.exp_m1();
-    (val / peak).max(0.0)
+    let x2 = x * x;
+    let val = (x2 * x2 * x) / x.exp_m1();
+    (val * INV_PLANCK_PEAK).max(0.0)
+}
+
+/// Precomputed per-time-bin SSP & dust parameters invariant across wavelength bins.
+#[derive(Debug, Clone, Copy)]
+struct PreparedTimeBin {
+    inv_t_hot_hc: f64,
+    inv_t_cool_hc: f64,
+    w_hot: f64,
+    w_cool: f64,
+    break_strength: f64,
+    is_young: bool,
+    young_em_scale: f64,
+    old_abs_scale: f64,
+    l_bol_erg_s: f64,
+    dm: f64,
+    ddm_dlgm: f64,
+    ddm_dtq: f64,
+    cf_scale: f64,
+}
+
+impl PreparedTimeBin {
+    fn new(
+        age_gyr: f64,
+        lg_z_solar: f64,
+        dm: f64,
+        ddm_dlgm: f64,
+        ddm_dtq: f64,
+    ) -> Self {
+        let age = age_gyr.clamp(0.001, 13.8);
+        let lg_age = age.log10();
+        let z_shift = lg_z_solar.clamp(-2.2, 0.4);
+
+        let l_bol_lsun = if age <= 0.004 {
+            760.0
+        } else {
+            760.0 * (age / 0.004).powf(-0.88)
+        } * 10.0_f64.powf(-0.08 * z_shift);
+
+        let t_hot = (34_000.0 * (age / 0.003).powf(-0.27) * 10.0_f64.powf(-0.06 * z_shift))
+            .clamp(4_100.0, 42_000.0);
+        let t_cool =
+            (4_600.0 - 480.0 * z_shift - 280.0 * (lg_age + 1.0).max(0.0)).clamp(2_900.0, 5_200.0);
+
+        let f_cool = (1.0 / (1.0 + (-(lg_age + 0.55) / 0.45).exp())).clamp(0.04, 0.86);
+        let f_hot = 1.0 - f_cool;
+
+        let lam_peak_hot = 2.897_771_955e7 / t_hot;
+        let lam_peak_cool = 2.897_771_955e7 / t_cool;
+
+        let break_strength = (0.18
+            + 0.52 * (1.0 / (1.0 + (-(lg_age + 0.35) / 0.42).exp()))
+            + 0.14 * (z_shift + 1.0).max(0.0))
+        .clamp(0.10, 0.80);
+
+        let is_young = age < 0.030;
+        let young_em_scale = if is_young {
+            (-age / 0.008).exp() * 10.0_f64.powf(-0.18 * (z_shift + 0.3).abs())
+        } else {
+            0.0
+        };
+
+        let old_w = 1.0 / (1.0 + (-(lg_age + 0.2) / 0.35).exp());
+        let z_abs = (1.0 + 0.35 * z_shift).clamp(0.35, 1.35);
+
+        let mu_cf = 0.30;
+        let w_young = 1.0 / (1.0 + ((age_gyr - 0.010) / 0.002).clamp(-30.0, 30.0).exp());
+        let cf_scale = mu_cf + (1.0 - mu_cf) * w_young;
+
+        Self {
+            inv_t_hot_hc: 1.438_776_877e8 / t_hot.max(1500.0),
+            inv_t_cool_hc: 1.438_776_877e8 / t_cool.max(1500.0),
+            w_hot: f_hot / (1.35 * lam_peak_hot),
+            w_cool: f_cool / (1.35 * lam_peak_cool),
+            break_strength,
+            is_young,
+            young_em_scale,
+            old_abs_scale: old_w * z_abs,
+            l_bol_erg_s: l_bol_lsun * L_SUN_ERG_S,
+            dm,
+            ddm_dlgm,
+            ddm_dtq,
+            cf_scale,
+        }
+    }
+}
+
+/// Precomputed wavelength-only SSP spectral features invariant across time bins.
+#[derive(Debug, Clone, Copy)]
+struct PreparedWaveFeatures {
+    inv_w_clamped: f64,
+    lyman_factor: f64,
+    step_4000: f64,
+    em_profile: f64,
+    abs_profile: f64,
+}
+
+impl PreparedWaveFeatures {
+    #[inline]
+    fn new(wave_a: f64) -> Self {
+        let lyman_factor = if wave_a < 912.0 {
+            let drop = ((912.0 - wave_a) / 25.0).clamp(0.0, 12.0);
+            (-drop).exp()
+        } else {
+            1.0
+        };
+        let step_4000 = 1.0 / (1.0 + ((wave_a - 3920.0) / 110.0).clamp(-30.0, 30.0).exp());
+
+        let mut em_profile = 0.0;
+        for (lam0, inv_sig, rel) in [
+            (6563.0, 1.0 / 55.0, 0.42),
+            (5007.0, 1.0 / 42.0, 0.36),
+            (4861.0, 1.0 / 40.0, 0.16),
+            (3727.0, 1.0 / 36.0, 0.22),
+        ] {
+            let d = (wave_a - lam0) * inv_sig;
+            if d.abs() < 6.0 {
+                em_profile += rel * (-0.5 * d * d).exp();
+            }
+        }
+
+        let mut abs_profile = 0.0;
+        for (lam0, inv_sig, rel) in [
+            (3950.0, 1.0 / 32.0, 0.22),
+            (4304.0, 1.0 / 34.0, 0.12),
+            (5175.0, 1.0 / 38.0, 0.14),
+        ] {
+            let d = (wave_a - lam0) * inv_sig;
+            if d.abs() < 5.0 {
+                abs_profile += rel * (-0.5 * d * d).exp();
+            }
+        }
+
+        Self {
+            inv_w_clamped: 1.0 / wave_a.max(200.0),
+            lyman_factor,
+            step_4000,
+            em_profile,
+            abs_profile,
+        }
+    }
+
+    #[inline]
+    fn eval_ssp(&self, bin: &PreparedTimeBin) -> f64 {
+        let x_hot = (bin.inv_t_hot_hc * self.inv_w_clamped).clamp(1e-4, 80.0);
+        let xh2 = x_hot * x_hot;
+        let p_hot = ((xh2 * xh2 * x_hot) / x_hot.exp_m1() * INV_PLANCK_PEAK).max(0.0);
+
+        let x_cool = (bin.inv_t_cool_hc * self.inv_w_clamped).clamp(1e-4, 80.0);
+        let xc2 = x_cool * x_cool;
+        let p_cool = ((xc2 * xc2 * x_cool) / x_cool.exp_m1() * INV_PLANCK_PEAK).max(0.0);
+
+        let mut sed = (bin.w_hot * p_hot + bin.w_cool * p_cool).max(1e-30);
+        sed *= self.lyman_factor;
+        sed *= 1.0 - bin.break_strength * self.step_4000;
+        if bin.is_young && self.em_profile > 0.0 {
+            sed *= 1.0 + bin.young_em_scale * self.em_profile;
+        }
+        if self.abs_profile > 0.0 {
+            let dip = bin.old_abs_scale * self.abs_profile;
+            sed *= (1.0 - dip).clamp(0.25, 1.0);
+        }
+        (sed * bin.l_bol_erg_s).max(1e-30)
+    }
 }
 
 /// Physically calibrated SSP specific luminosity `L_lambda(lambda; age_gyr, lg_z_solar)`
 /// in `erg s^-1 A^-1 M_sun^-1`.
+#[cfg(test)]
 fn ssp_luminosity_lambda(wave_a: f64, age_gyr: f64, lg_z_solar: f64) -> f64 {
     let age = age_gyr.clamp(0.001, 13.8);
     let lg_age = age.log10(); // -3.0 (1 Myr) to +1.14 (13.8 Gyr)
     let z_shift = lg_z_solar.clamp(-2.2, 0.4);
 
-    // Bolometric luminosity per unit solar mass formed (Chabrier IMF calibration):
-    // ~750 L_sun/M_sun at 3 Myr, ~1.4 L_sun/M_sun at 1 Gyr, ~0.30 L_sun/M_sun at 10 Gyr
     let l_bol_lsun = if age <= 0.004 {
         760.0
     } else {
         760.0 * (age / 0.004).powf(-0.88)
     } * 10.0_f64.powf(-0.08 * z_shift);
 
-    // Effective temperatures of hot MS/turnoff component and cool RGB/AGB component
     let t_hot = (34_000.0 * (age / 0.003).powf(-0.27) * 10.0_f64.powf(-0.06 * z_shift))
         .clamp(4_100.0, 42_000.0);
     let t_cool = (4_600.0 - 480.0 * z_shift - 280.0 * (lg_age + 1.0).max(0.0)).clamp(2_900.0, 5_200.0);
 
-    // Fractional bolometric weight in cool giants grows with age
     let f_cool = (1.0 / (1.0 + (-(lg_age + 0.55) / 0.45).exp())).clamp(0.04, 0.86);
     let f_hot = 1.0 - f_cool;
 
-    // Characteristic peak wavelengths for normalization (~integral of planck_shape_lambda dlambda ~ 0.69 * lam_peak)
     let lam_peak_hot = 2.897_771_955e7 / t_hot;
     let lam_peak_cool = 2.897_771_955e7 / t_cool;
 
@@ -644,20 +792,17 @@ fn ssp_luminosity_lambda(wave_a: f64, age_gyr: f64, lg_z_solar: f64) -> f64 {
     let comp_cool = f_cool * planck_shape_lambda(wave_a, t_cool) / (1.35 * lam_peak_cool);
     let mut sed = (comp_hot + comp_cool).max(1e-30);
 
-    // Lyman continuum break at 912 A
     if wave_a < 912.0 {
         let drop = ((912.0 - wave_a) / 25.0).clamp(0.0, 12.0);
         sed *= (-drop).exp();
     }
 
-    // Balmer / 4000 A break (grows with age and metallicity)
     let break_strength =
         (0.18 + 0.52 * (1.0 / (1.0 + (-(lg_age + 0.35) / 0.42).exp())) + 0.14 * (z_shift + 1.0).max(0.0))
             .clamp(0.10, 0.80);
     let step_4000 = 1.0 / (1.0 + ((wave_a - 3920.0) / 110.0).clamp(-30.0, 30.0).exp());
     sed *= 1.0 - break_strength * step_4000;
 
-    // Young nebular emission lines (age < 15 Myr): H-alpha, [O III] 5007, H-beta, [O II] 3727
     if age < 0.030 {
         let young_w = (-age / 0.008).exp();
         let z_em = 10.0_f64.powf(-0.18 * (z_shift + 0.3).abs());
@@ -677,7 +822,6 @@ fn ssp_luminosity_lambda(wave_a: f64, age_gyr: f64, lg_z_solar: f64) -> f64 {
         sed *= 1.0 + boost;
     }
 
-    // Old stellar absorption features (Ca II H&K, G-band, Mg b)
     let old_w = 1.0 / (1.0 + (-(lg_age + 0.2) / 0.35).exp());
     let z_abs = (1.0 + 0.35 * z_shift).clamp(0.35, 1.35);
     let abs_lines = [
@@ -694,7 +838,6 @@ fn ssp_luminosity_lambda(wave_a: f64, age_gyr: f64, lg_z_solar: f64) -> f64 {
     }
     sed *= (1.0 - dip).clamp(0.25, 1.0);
 
-    // Scale to physical erg s^-1 A^-1 M_sun^-1
     (sed * l_bol_lsun * L_SUN_ERG_S).max(1e-30)
 }
 
@@ -720,14 +863,26 @@ fn integrate_band_fnu_and_grads(
     wave_eff_a: f64,
     fwhm_a: f64,
 ) -> Option<(f64, f64, f64, f64)> {
+    let n = wave_grid_a.len();
+    if n < 2 {
+        return None;
+    }
+    let support = 2.6 * 0.5 * fwhm_a.max(10.0);
+    let lam_lo = wave_eff_a - support;
+    let lam_hi = wave_eff_a + support;
+    let start = wave_grid_a.partition_point(|&w| w < lam_lo).saturating_sub(1);
+
     let mut num = 0.0;
     let mut num_m = 0.0;
     let mut num_t = 0.0;
     let mut num_a = 0.0;
     let mut den = 0.0;
 
-    for i in 0..wave_grid_a.len().saturating_sub(1) {
+    for i in start..(n - 1) {
         let w0 = wave_grid_a[i];
+        if w0 > lam_hi {
+            break;
+        }
         let w1 = wave_grid_a[i + 1];
         let dw = w1 - w0;
         let wm = 0.5 * (w0 + w1);
@@ -757,12 +912,63 @@ fn integrate_band_fnu_and_grads(
     ))
 }
 
-/// Evaluate rest-frame average `f_nu` in a top-hat box `[lam_min, lam_max]` for `D_n 4000` / UVJ.
-fn box_average_lnu(wave_rest_a: &[f64], lnu: &[f64], lam_min: f64, lam_max: f64) -> f64 {
+/// Integrate band-averaged `f_nu` only (no gradient arrays needed).
+fn integrate_band_fnu_only(
+    wave_grid_a: &[f64],
+    fnu: &[f64],
+    wave_eff_a: f64,
+    fwhm_a: f64,
+) -> Option<f64> {
+    let n = wave_grid_a.len();
+    if n < 2 {
+        return None;
+    }
+    let support = 2.6 * 0.5 * fwhm_a.max(10.0);
+    let lam_lo = wave_eff_a - support;
+    let lam_hi = wave_eff_a + support;
+    let start = wave_grid_a.partition_point(|&w| w < lam_lo).saturating_sub(1);
+
     let mut num = 0.0;
     let mut den = 0.0;
-    for i in 0..wave_rest_a.len().saturating_sub(1) {
+    for i in start..(n - 1) {
+        let w0 = wave_grid_a[i];
+        if w0 > lam_hi {
+            break;
+        }
+        let w1 = wave_grid_a[i + 1];
+        let dw = w1 - w0;
+        let wm = 0.5 * (w0 + w1);
+        let t0 = filter_transmission(w0, wave_eff_a, fwhm_a);
+        let t1 = filter_transmission(w1, wave_eff_a, fwhm_a);
+        let tm = 0.5 * (t0 + t1);
+        if tm <= 1e-10 {
+            continue;
+        }
+        let weight = tm * dw / wm.max(1.0);
+        num += weight * 0.5 * (fnu[i] + fnu[i + 1]);
+        den += weight;
+    }
+    if den <= 1e-30 {
+        None
+    } else {
+        Some((num / den).max(1e-40))
+    }
+}
+
+/// Evaluate rest-frame average `f_nu` in a top-hat box `[lam_min, lam_max]` for `D_n 4000` / UVJ.
+fn box_average_lnu(wave_rest_a: &[f64], lnu: &[f64], lam_min: f64, lam_max: f64) -> f64 {
+    let n = wave_rest_a.len();
+    if n < 2 {
+        return 1e-30;
+    }
+    let start = wave_rest_a.partition_point(|&w| w < lam_min).saturating_sub(1);
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in start..(n - 1) {
         let w0 = wave_rest_a[i];
+        if w0 >= lam_max {
+            break;
+        }
         let w1 = wave_rest_a[i + 1];
         let lo = w0.max(lam_min);
         let hi = w1.min(lam_max);
@@ -790,26 +996,21 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     let d_l_cm = d_l_mpc * MPC_TO_CM;
     let dist_mod = 5.0 * (d_l_mpc * 1e5).log10(); // 5 log10(d_L / 10 pc)
 
-    // 1. Build cosmic-time grid and compute differentiable Diffstar SFH(t) + analytic derivatives
+    // 1. Build cosmic-time grid and compute differentiable Diffstar SFH(t), Z(t), and prepared SSP bins in a single pass
     let n_time = req.n_time;
     let t_min = (0.04 * t_obs).clamp(0.02, 0.15);
     let dt_grid = (t_obs - t_min) / ((n_time - 1) as f64);
 
-    let mut t_arr = Vec::with_capacity(n_time);
-    let mut dt_yr_arr = Vec::with_capacity(n_time);
-    let mut sfr_arr = Vec::with_capacity(n_time);
-    let mut dsfr_dlgm_arr = Vec::with_capacity(n_time);
-    let mut dsfr_dtq_arr = Vec::with_capacity(n_time);
-    let mut lg_z_arr = Vec::with_capacity(n_time);
+    let mut time_bins = Vec::with_capacity(n_time);
     let mut sfh_profile = Vec::with_capacity(n_time);
 
-    // First pass: SFR(t) and cumulative mass formed (for chemical enrichment Z(t))
-    let mut m_formed_cum = vec![0.0_f64; n_time];
     let mut m_total_formed = 0.0;
     let mut m_total_surviving = 0.0;
     let mut age_weighted_sum = 0.0;
+    let mut z_weighted_sum = 0.0;
+    let mut sfr_now = 1e-8_f64;
 
-    for (i, m_cum) in m_formed_cum.iter_mut().enumerate() {
+    for i in 0..n_time {
         let t_gyr = t_min + (i as f64) * dt_grid;
         let dt_gyr = if i == 0 || i == n_time - 1 {
             0.5 * dt_grid
@@ -834,29 +1035,19 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         m_total_formed += dm_formed;
         m_total_surviving += dm_formed * survive;
         age_weighted_sum += dm_formed * age_gyr;
-        *m_cum = m_total_formed;
-
-        t_arr.push(t_gyr);
-        dt_yr_arr.push(dt_yr);
-        sfr_arr.push(sfr);
-        dsfr_dlgm_arr.push(dsfr_dlgm);
-        dsfr_dtq_arr.push(dsfr_dtq);
-    }
-
-    // Second pass: chemical enrichment Z(t) and SFH output structs
-    let mut z_weighted_sum = 0.0;
-    for i in 0..n_time {
-        let t_gyr = t_arr[i];
-        let (lgm_h, dm_dt_yr) = halo_mass_and_accretion(t_gyr, t_obs, req.lgm_halo);
-        let (eps_ms, _) = diffstar_sfe_and_dln_dlgm_crit(lgm_h, req.lgm_crit, req.lg_eps_ms);
-        let sfr_ms = (F_BARYON * eps_ms * dm_dt_yr).max(1e-8);
-        let (f_q, _) =
-            diffstar_quench_and_dtq(t_gyr, req.t_quench_gyr, req.dt_quench_gyr, req.lg_q_drop);
 
         // Smooth Diffmah-anchored chemical enrichment history growing to req.lg_z_solar at t_obs
         let lg_z = (req.lg_z_solar + 0.35 * (lgm_h - req.lgm_halo)).clamp(-2.2, 0.4);
-        lg_z_arr.push(lg_z);
-        z_weighted_sum += sfr_arr[i] * dt_yr_arr[i] * lg_z;
+        z_weighted_sum += dm_formed * lg_z;
+        sfr_now = sfr;
+
+        time_bins.push(PreparedTimeBin::new(
+            age_gyr,
+            lg_z,
+            dm_formed,
+            dsfr_dlgm * dt_yr,
+            dsfr_dtq * dt_yr,
+        ));
 
         sfh_profile.push(DspsSfhPoint {
             t_gyr,
@@ -864,8 +1055,8 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
             lgm_halo: lgm_h,
             sfr_ms_msun_yr: sfr_ms,
             quench_factor: f_q,
-            sfr_msun_yr: sfr_arr[i],
-            lg_mstar_cum: m_formed_cum[i].max(1.0).log10(),
+            sfr_msun_yr: sfr,
+            lg_mstar_cum: m_total_formed.max(1.0).log10(),
             lg_z_solar: lg_z,
         });
     }
@@ -892,28 +1083,59 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
 
     let mut lbol_int_erg_s = 0.0;
     let mut lbol_att_erg_s = 0.0;
+    let mut l_int_prev_val = 0.0;
+    let mut l_att_prev_val = 0.0;
 
     for (j, &w_a) in wave_rest_a.iter().enumerate() {
+        let wf = PreparedWaveFeatures::new(w_a);
         let mut l_lam_int = 0.0;
         let mut l_lam_att = 0.0;
         let mut dl_dlgm = 0.0;
         let mut dl_dtq = 0.0;
         let mut dl_dav = 0.0;
 
-        for i in 0..n_time {
-            let age_gyr = (t_obs - t_arr[i]).max(0.001);
-            let ssp = ssp_luminosity_lambda(w_a, age_gyr, lg_z_arr[i]);
-            let (trans, dtrans_dav) = dust_transmission_and_dav(w_a, age_gyr, req.a_v, req.dust_law);
+        match req.dust_law {
+            DustLawKind::Calzetti => {
+                // Calzetti screen is age-independent: hoist dust transmission outside the time-bin loop
+                let coeff = 0.4 * LN10 * calzetti_k_over_rv(w_a);
+                let tau = (coeff * req.a_v).clamp(0.0, 60.0);
+                let trans = (-tau).exp();
+                let dtrans_dav = -coeff * trans;
 
-            let dm = sfr_arr[i] * dt_yr_arr[i];
-            let ddm_dlgm = dsfr_dlgm_arr[i] * dt_yr_arr[i];
-            let ddm_dtq = dsfr_dtq_arr[i] * dt_yr_arr[i];
+                let mut sum_dm_ssp = 0.0;
+                let mut sum_ddm_dlgm_ssp = 0.0;
+                let mut sum_ddm_dtq_ssp = 0.0;
+                for bin in &time_bins {
+                    let ssp = wf.eval_ssp(bin);
+                    sum_dm_ssp += bin.dm * ssp;
+                    sum_ddm_dlgm_ssp += bin.ddm_dlgm * ssp;
+                    sum_ddm_dtq_ssp += bin.ddm_dtq * ssp;
+                }
+                l_lam_int = sum_dm_ssp;
+                l_lam_att = sum_dm_ssp * trans;
+                dl_dlgm = sum_ddm_dlgm_ssp * trans;
+                dl_dtq = sum_ddm_dtq_ssp * trans;
+                dl_dav = sum_dm_ssp * dtrans_dav;
+            }
+            DustLawKind::CharlotFall => {
+                // Hoist wavelength slope factor outside the time-bin loop
+                let slope_over_10857 =
+                    (w_a / 5500.0).max(0.01).powf(-0.70) / 1.085_736_204_758_129_4;
+                for bin in &time_bins {
+                    let ssp = wf.eval_ssp(bin);
+                    let coeff = bin.cf_scale * slope_over_10857;
+                    let tau = (coeff * req.a_v).clamp(0.0, 60.0);
+                    let trans = (-tau).exp();
+                    let dtrans_dav = -coeff * trans;
 
-            l_lam_int += dm * ssp;
-            l_lam_att += dm * ssp * trans;
-            dl_dlgm += ddm_dlgm * ssp * trans;
-            dl_dtq += ddm_dtq * ssp * trans;
-            dl_dav += dm * ssp * dtrans_dav;
+                    let dm_ssp = bin.dm * ssp;
+                    l_lam_int += dm_ssp;
+                    l_lam_att += dm_ssp * trans;
+                    dl_dlgm += bin.ddm_dlgm * ssp * trans;
+                    dl_dtq += bin.ddm_dtq * ssp * trans;
+                    dl_dav += dm_ssp * dtrans_dav;
+                }
+            }
         }
 
         // Convert L_lambda [erg s^-1 A^-1] -> L_nu [erg s^-1 Hz^-1] = L_lambda * lambda^2 / c
@@ -924,14 +1146,15 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         dlnu_dtq[j] = dl_dtq * lam2_over_c;
         dlnu_dav[j] = dl_dav * lam2_over_c;
 
+        let l_int_cur = lnu_int[j] / lam2_over_c;
+        let l_att_cur = lnu_att[j] / lam2_over_c;
         if j > 0 {
             let dw = w_a - wave_rest_a[j - 1];
-            let prev_w = wave_rest_a[j - 1];
-            let l_int_prev = lnu_int[j - 1] * C_ANGSTROM_PER_S / (prev_w * prev_w);
-            let l_att_prev = lnu_att[j - 1] * C_ANGSTROM_PER_S / (prev_w * prev_w);
-            lbol_int_erg_s += 0.5 * (l_int_prev + l_lam_int) * dw;
-            lbol_att_erg_s += 0.5 * (l_att_prev + l_lam_att) * dw;
+            lbol_int_erg_s += 0.5 * (l_int_prev_val + l_lam_int) * dw;
+            lbol_att_erg_s += 0.5 * (l_att_prev_val + l_lam_att) * dw;
         }
+        l_int_prev_val = l_int_cur;
+        l_att_prev_val = l_att_cur;
     }
 
     // Observed-frame flux density f_nu [erg s^-1 cm^-2 Hz^-1] = (1+z) L_nu / (4 pi d_L^2)
@@ -944,7 +1167,6 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     let dfnu_obs_dav: Vec<f64> = dlnu_dav.iter().map(|&v| v * obs_scale).collect();
 
     let fnu_rest: Vec<f64> = lnu_att.iter().map(|&v| v * rest_10pc_scale).collect();
-    let zero_vec = vec![0.0_f64; n_wave];
 
     // Build SED output vector and track peak gradient magnitudes
     let mut sed_profile = Vec::with_capacity(n_wave);
@@ -982,21 +1204,13 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     }
 
     // 4. Compute rest-frame & observed-frame AB magnitudes across selected filter suite
-    let mut photometry = Vec::new();
+    let mut photometry = Vec::with_capacity(FILTER_DEFS.len());
     for fdef in FILTER_DEFS {
         if req.filter_suite != FilterSuiteKind::All && fdef.suite != req.filter_suite {
             continue;
         }
-        let rest_ab = match integrate_band_fnu_and_grads(
-            &wave_rest_a,
-            &fnu_rest,
-            &zero_vec,
-            &zero_vec,
-            &zero_vec,
-            fdef.wave_eff_a,
-            fdef.fwhm_a,
-        ) {
-            Some((rest_f, _, _, _)) => (-2.5 * (rest_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0),
+        let rest_ab = match integrate_band_fnu_only(&wave_rest_a, &fnu_rest, fdef.wave_eff_a, fdef.fwhm_a) {
+            Some(rest_f) => (-2.5 * (rest_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0),
             None => 45.0,
         };
         let (obs_covered, obs_ab, obs_ujy, dm_m, dm_t, dm_a) = match integrate_band_fnu_and_grads(
@@ -1040,36 +1254,9 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     }
 
     // 5. Spectral diagnostics: rest-frame U-V, V-J, and D_n 4000
-    let (f_u, _, _, _) = integrate_band_fnu_and_grads(
-        &wave_rest_a,
-        &fnu_rest,
-        &zero_vec,
-        &zero_vec,
-        &zero_vec,
-        3650.0,
-        660.0,
-    )
-    .unwrap_or((1e-40, 0.0, 0.0, 0.0));
-    let (f_v, _, _, _) = integrate_band_fnu_and_grads(
-        &wave_rest_a,
-        &fnu_rest,
-        &zero_vec,
-        &zero_vec,
-        &zero_vec,
-        5500.0,
-        880.0,
-    )
-    .unwrap_or((1e-40, 0.0, 0.0, 0.0));
-    let (f_j, _, _, _) = integrate_band_fnu_and_grads(
-        &wave_rest_a,
-        &fnu_rest,
-        &zero_vec,
-        &zero_vec,
-        &zero_vec,
-        12500.0,
-        2100.0,
-    )
-    .unwrap_or((1e-40, 0.0, 0.0, 0.0));
+    let f_u = integrate_band_fnu_only(&wave_rest_a, &fnu_rest, 3650.0, 660.0).unwrap_or(1e-40);
+    let f_v = integrate_band_fnu_only(&wave_rest_a, &fnu_rest, 5500.0, 880.0).unwrap_or(1e-40);
+    let f_j = integrate_band_fnu_only(&wave_rest_a, &fnu_rest, 12500.0, 2100.0).unwrap_or(1e-40);
     let u_minus_v = (-2.5 * (f_u / f_v).log10()).clamp(-5.0, 6.0);
     let v_minus_j = (-2.5 * (f_v / f_j).log10()).clamp(-5.0, 6.0);
 
@@ -1077,7 +1264,6 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     let lnu_red = box_average_lnu(&wave_rest_a, &lnu_att, 4000.0, 4100.0);
     let dn4000 = (lnu_red / lnu_blue).clamp(0.5, 4.0);
 
-    let sfr_now = *sfr_arr.last().unwrap_or(&1e-8);
     let ssfr_now = (sfr_now / m_total_surviving.max(1.0)).max(1e-16);
     let q_now = sfh_profile
         .last()
@@ -1540,6 +1726,36 @@ mod tests {
         ];
         for req in bad_cases {
             assert!(run_dsps_toolkit(&req).is_err());
+        }
+    }
+
+    #[test]
+    fn prepared_ssp_and_dust_match_direct_reference_within_tolerance() {
+        let test_waves = [850.0, 912.0, 1500.0, 3727.0, 3950.0, 4304.0, 5007.0, 6563.0, 16000.0, 44000.0];
+        let test_bins = [
+            (0.003_f64, -1.2_f64),
+            (0.012, -0.3),
+            (0.5, 0.0),
+            (6.0, 0.2),
+        ];
+        for &(age, lg_z) in &test_bins {
+            let bin = PreparedTimeBin::new(age, lg_z, 1.0, 0.0, 0.0);
+            for &w in &test_waves {
+                let wf = PreparedWaveFeatures::new(w);
+                let fast = wf.eval_ssp(&bin);
+                let direct = ssp_luminosity_lambda(w, age, lg_z);
+                assert!(
+                    (fast - direct).abs() <= 1e-12 * direct.abs().max(1.0),
+                    "PreparedWaveFeatures SSP mismatch at age={age}, lg_z={lg_z}, w={w}: {fast} vs {direct}"
+                );
+                // Verify Charlot-Fall factored tau matches direct helper
+                let cf_fast = bin.cf_scale * (w / 5500.0).max(0.01).powf(-0.70) / 1.085_736_204_758_129_4;
+                let cf_direct = charlot_fall_tau_per_av(w, age);
+                assert!(
+                    (cf_fast - cf_direct).abs() < 1e-13,
+                    "Charlot-Fall tau parity mismatch at age={age}, w={w}: {cf_fast} vs {cf_direct}"
+                );
+            }
         }
     }
 }

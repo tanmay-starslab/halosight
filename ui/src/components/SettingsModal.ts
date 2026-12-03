@@ -65,6 +65,7 @@ import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS } from './ShortcutsModal';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
 export type SettingsCategoryId =
   | 'appearance'
@@ -2678,7 +2679,21 @@ export class SettingsModal {
         pkg.mode = 'auto';
         pkg.effective_mode = pkg.installed ? 'upstream' : 'preview';
       }
+      setCachedBackendsStatus(this.backendsPayload);
       this.renderBackendsList();
+    } else {
+      const cached = getCachedBackendsStatus();
+      if (cached) {
+        setCachedBackendsStatus({
+          ...cached,
+          modes: {},
+          packages: cached.packages.map((pkg) => ({
+            ...pkg,
+            mode: 'auto',
+            effective_mode: pkg.installed ? 'upstream' : 'preview',
+          })),
+        });
+      }
     }
     void fetch(`${API_BASE}/api/backends/mode`, {
       method: 'POST',
@@ -2695,12 +2710,17 @@ export class SettingsModal {
   ): Promise<void> {
     settingsStore.setBackendMode(pkgId, mode);
     if (this.backendsPayload) {
+      this.backendsPayload.modes = {
+        ...(this.backendsPayload.modes ?? {}),
+        [pkgId]: mode,
+      };
       const target = this.backendsPayload.packages.find((p) => p.id === pkgId);
       if (target) {
         target.mode = mode;
         target.effective_mode =
           mode === 'preview' ? 'preview' : target.installed ? 'upstream' : 'preview';
       }
+      setCachedBackendsStatus(this.backendsPayload);
     }
     this.renderBackendsList();
 
@@ -2744,6 +2764,7 @@ export class SettingsModal {
       if (controller.signal.aborted) return;
       this.backendsPayload = data;
       this.backendsError = data.probe_error ?? null;
+      setCachedBackendsStatus(data);
 
       // Merge any server-persisted modes into local settings store without clobbering
       if (data.modes && typeof data.modes === 'object') {

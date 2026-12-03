@@ -111,6 +111,7 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenAgentDashboard?: () => void;
   onToggleLocalTerminal?: () => void;
+  onOpenUpstreamDynamicsWorkbench?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -187,6 +188,7 @@ export interface CommandPaletteActions {
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
   onOpenSedFitter?: () => void;
+  onOpenUpstreamSedWorkbench?: () => void;
   onOpenCamelsSuite?: () => void;
   onOpenArepoSublinkToolkit?: () => void;
   onOpenAthenaToolkit?: () => void;
@@ -224,6 +226,7 @@ export interface CommandPaletteActions {
   onOpenProspectorToolkit?: () => void;
   onOpenPynbodyToolkit?: () => void;
   onOpenPynebToolkit?: () => void;
+  onOpenUpstreamRtWorkbench?: () => void;
   onOpenRadexToolkit?: () => void;
   onOpenRamsesToolkit?: () => void;
   onOpenReboundToolkit?: () => void;
@@ -502,6 +505,15 @@ export class CommandPalette {
       'local terminal shell cli bash python squeue slurm drawer ctrl backtick artifact',
       29,
       () => this.extraActions.onToggleLocalTerminal?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Upstream Dynamics & DM Halo Workbench',
+      'Wrap real Agama, galax, gala, galpy, halox, and colossus for orbits, actions, tidal streams, and HMF',
+      'upstream dynamics workbench agama galax gala galpy halox colossus orbit actions stream hmf dark matter halo',
+      29,
+      () => this.extraActions.onOpenUpstreamDynamicsWorkbench?.(),
     );
     this.pushItem(
       items,
@@ -1003,6 +1015,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Upstream JWST, Broadband SED & Cosmology Workbench',
+      'Real upstream msaexp, grizli, GalaPy, DSPS, Prospector, Bagpipes, pPXF, lenstronomy, emcee & dynesty workbench',
+      'upstream jwst sed msaexp grizli galapy dsps prospector bagpipes ppxf lenstronomy emcee dynesty photometry fits corner',
+      31,
+      () => this.extraActions.onOpenUpstreamSedWorkbench?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'CAMELS Multi-Physics Simulation Suite',
       'Cosmology & Astrophysics with Machine Learning Simulations (TNG, SIMBA, Astrid, Swift-EAGLE)',
       'camels suite multi physics simulation cosmology feedback agn sn tng simba astrid swift eagle',
@@ -1341,6 +1362,15 @@ export class CommandPalette {
       'pyneb toolkit dual engine nebular diagnostics oiii nii sii temperature density abundance icf',
       31,
       () => this.extraActions.onOpenPynebToolkit?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Upstream Photoionization & RT Workbench',
+      'CLOUDY, PyNeb, RASCAS, Powderday, THOR, and SMART native deck generator and runner',
+      'upstream rt photoionization cloudy pyneb rascas powderday thor smart deck cooling',
+      31,
+      () => this.extraActions.onOpenUpstreamRtWorkbench?.(),
     );
     this.pushItem(
       items,

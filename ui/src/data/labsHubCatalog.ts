@@ -86,6 +86,7 @@ export type LabHubActionKey =
   | 'onOpenGizmoFireToolkit'
   | 'onOpenEmceeDynestyToolkit'
   | 'onOpenSedFitter'
+  | 'onOpenUpstreamSedWorkbench'
   | 'onOpenTimeSeries'
   | 'onOpenScaleLadder'
   | 'onOpenMergerHistory'
@@ -98,6 +99,7 @@ export type LabHubActionKey =
   | 'onOpenStellarWind'
   | 'onOpenEazySextractor'
   | 'onOpenPynebToolkit'
+  | 'onOpenUpstreamRtWorkbench'
   | 'onOpenXrismSz'
   | 'onOpenGwSmbh'
   | 'onOpenAgnSmbh'
@@ -141,6 +143,7 @@ export type LabHubActionKey =
   | 'onToggleNotebookConsole'
   | 'onOpenAgentDashboard'
   | 'onToggleLocalTerminal'
+  | 'onOpenUpstreamDynamicsWorkbench'
   | 'onStartMissionBeginnerHalo'
   | 'onStartMissionFitsGalaxy';
 
@@ -150,6 +153,7 @@ export interface LabsHubToolkitCallbacks {
   onPopOutToolkit?: (toolkitId: string) => void;
   onFloatToolkit?: (toolkitId: string) => void;
   onOpenToolkit?: (toolkitId: string) => void;
+  onOpenBackendSettings?: (toolkitId?: string) => void;
 }
 
 export type LabsHubModalOptions = LabsHubActions & LabsHubToolkitCallbacks;
@@ -747,6 +751,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     keywords: ['sed', 'mcmc', 'prospector', 'bagpipes', 'photometry', 'sfh', 'dust', 'agn', 'igm', 'jwst'],
   },
   {
+    id: 'upstream-sed-workbench',
+    actionKey: 'onOpenUpstreamSedWorkbench',
+    title: 'Upstream JWST & SED Workbench',
+    description: 'Real upstream msaexp, grizli, GalaPy, DSPS, Prospector, Bagpipes, pPXF, lenstronomy, emcee, and dynesty workbench with local FITS/CSV loader and posterior corner plots.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['upstream', 'jwst', 'sed', 'msaexp', 'grizli', 'galapy', 'dsps', 'prospector', 'bagpipes', 'ppxf', 'lenstronomy', 'emcee', 'dynesty', 'photometry', 'fits', 'corner'],
+  },
+  {
     id: 'time-series',
     actionKey: 'onOpenTimeSeries',
     title: 'Time-Series Studio',
@@ -862,6 +875,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'galaxy-ism',
     icon: 'jwst-prism',
     keywords: ['pyneb', 'nebular', 'oiii', 'nii', 'sii', 'oii', 'ariv', 'abundance', 'icf'],
+  },
+  {
+    id: 'upstream-rt-workbench',
+    actionKey: 'onOpenUpstreamRtWorkbench',
+    title: 'Upstream RT & Photoionization Workbench',
+    description: 'Generate native decks and execute local CLOUDY, PyNeb, RASCAS, Powderday, THOR, and SMART pipelines.',
+    category: 'galaxy-ism',
+    icon: 'jwst-prism',
+    keywords: ['cloudy', 'pyneb', 'rascas', 'powderday', 'thor', 'smart', 'photoionization', 'radiative transfer', 'upstream', 'deck'],
   },
 
   // 3. High-Energy & Clusters (12)
@@ -1264,6 +1286,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'data-compute',
     icon: 'terminal',
     keywords: ['terminal', 'shell', 'cli', 'bash', 'python', 'squeue', 'artifact'],
+  },
+  {
+    id: 'upstream-dynamics-workbench',
+    actionKey: 'onOpenUpstreamDynamicsWorkbench',
+    title: 'Upstream Dynamics & DM Halo Workbench',
+    description: 'Wrap real Agama, galax, gala, galpy, halox, and colossus for orbits, actions, tidal streams, and HMF.',
+    category: 'galaxy-ism',
+    icon: 'scatter',
+    keywords: ['agama', 'galax', 'gala', 'galpy', 'halox', 'colossus', 'orbit', 'action', 'stream', 'hmf', 'dynamics', 'halo'],
   },
 ] as const;
 
