@@ -355,7 +355,7 @@ export function makeMaterial(T, opts = {}) {
   const u = v => ({value: v}), V2 = (a, b) => new T.Vector2(a, b), V3 = (a, b, c) => new T.Vector3(a, b, c);
   const uniforms = {
     uGas0: u(e1), uGas1: u(e1), uGas2: u(e1), uW0: u(e1), uW1: u(e1), uW2: u(e1), uStar0: u(e4), uStar1: u(e4), uStar2: u(e4),
-    uHalf: u(V3(400, 100, 25)), uN: u(opts.n || 256),
+    uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uN: u(opts.n || 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
     uMask0: u(400), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
