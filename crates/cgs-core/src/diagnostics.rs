@@ -88,18 +88,26 @@ pub struct SightlineDiagnostics {
     pub elapsed_us: f64,
 }
 
-fn median_f64(vals: &mut [f64]) -> Option<f64> {
-    if vals.is_empty() {
+fn median_log10_of_positive(vals: &mut [f64]) -> Option<f64> {
+    let n = vals.len();
+    if n == 0 {
         return None;
     }
-    let mid = vals.len() / 2;
+    let mid = n / 2;
     let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(Ordering::Equal);
     let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, cmp);
-    if vals.len() % 2 == 1 {
-        Some(hi)
+    if n % 2 == 1 {
+        Some(hi.log10())
     } else {
-        let (_, &mut lo, _) = vals[..mid].select_nth_unstable_by(mid - 1, cmp);
-        Some(0.5 * (lo + hi))
+        // After select_nth_unstable_by(mid), every element in vals[..mid] is <= hi,
+        // so the (mid - 1)-th order statistic is simply the max of vals[..mid].
+        let mut lo = f64::NEG_INFINITY;
+        for &v in &vals[..mid] {
+            if v > lo {
+                lo = v;
+            }
+        }
+        Some(0.5 * (lo.log10() + hi.log10()))
     }
 }
 
@@ -173,9 +181,22 @@ pub fn flag_sightline_anomalies(
     };
     let format_uses_eeos = snapshot.meta.format.uses_eeos();
     let eeos_applied = format_uses_eeos && snapshot.meta.eeos_reconstructed_cells > 0;
+    let has_sfr = snapshot.has_sfr();
+    let sfr_slice = snapshot.sfr_msun_yr.as_slice();
+    let sim_format = snapshot.meta.format;
+    let eeos_nh_thresh = EEOS_NH_THRESHOLD_CM3 as f64;
+    let eeos_tcold_thresh = (EEOS_TCOLD_K as f64) + 5.0;
 
-    let mut log_nh_vals = Vec::with_capacity(samples.len());
-    let mut log_t_vals = Vec::with_capacity(samples.len());
+    // Hoist linear CLOUDY LUT bounds so the per-cell loop avoids 3x log10() calls per cell.
+    let nh_lin_min = 10.0_f64.powf(NH_MIN);
+    let nh_lin_max = 10.0_f64.powf(NH_MAX);
+    let t_lin_min = 10.0_f64.powf(T_MIN);
+    let t_lin_max = 10.0_f64.powf(T_MAX);
+    let z_lin_min = 10.0_f64.powf(Z_MIN);
+    let z_lin_max = 10.0_f64.powf(Z_MAX);
+
+    let mut nh_vals = Vec::with_capacity(samples.len());
+    let mut t_vals = Vec::with_capacity(samples.len());
     let mut total_nh_cm2 = 0.0_f64;
     let mut eeos_nh_cm2 = 0.0_f64;
     let mut eeos_cells = 0usize;
@@ -189,28 +210,38 @@ pub fn flag_sightline_anomalies(
         let z_met = cell.z_zsun;
 
         let nh_clamped = if nh.is_finite() && nh > 0.0 {
-            let lnh = nh.log10();
-            log_nh_vals.push(lnh);
+            nh_vals.push(nh);
             let cell_col = nh * dl_cm;
             total_nh_cm2 += cell_col;
 
-            if is_eeos_cell(snapshot, cell, eeos_applied) {
-                eeos_cells += 1;
-                eeos_nh_cm2 += cell_col;
+            if format_uses_eeos {
+                let is_eeos = if has_sfr {
+                    let sfr = sfr_slice.get(cell.cell_index).copied().unwrap_or(0.0);
+                    sfr > 0.0 && nh >= sim_format.eeos_sf_nh_floor_cm3(z_met)
+                } else {
+                    nh >= eeos_nh_thresh
+                        || (eeos_applied
+                            && temp.is_finite()
+                            && temp <= eeos_tcold_thresh
+                            && nh >= 0.05)
+                };
+                if is_eeos {
+                    eeos_cells += 1;
+                    eeos_nh_cm2 += cell_col;
+                }
             }
 
             if cell_col >= 1e18 && cell.v_los_kms.is_finite() {
                 max_hvc_cell_v = max_hvc_cell_v.max(cell.v_los_kms.abs());
             }
-            !(NH_MIN..=NH_MAX).contains(&lnh)
+            !(nh_lin_min..=nh_lin_max).contains(&nh)
         } else {
             true
         };
 
         let t_clamped = if temp.is_finite() && temp > 0.0 {
-            let lt = temp.log10();
-            log_t_vals.push(lt);
-            !(T_MIN..=T_MAX).contains(&lt)
+            t_vals.push(temp);
+            !(t_lin_min..=t_lin_max).contains(&temp)
         } else {
             true
         };
@@ -219,8 +250,7 @@ pub fn flag_sightline_anomalies(
             || nh_clamped
             || t_clamped
             || !z_met.is_finite()
-            || z_met <= 0.0
-            || !(Z_MIN..=Z_MAX).contains(&z_met.log10())
+            || !(z_lin_min..=z_lin_max).contains(&z_met)
         {
             lut_clamped_cells += 1;
         }
@@ -242,14 +272,14 @@ pub fn flag_sightline_anomalies(
         0.0
     };
 
-    let median_log_nh = median_f64(&mut log_nh_vals);
+    let median_log_nh = median_log10_of_positive(&mut nh_vals);
     let median_log_nh_reason = if median_log_nh.is_none() {
         Some("no finite positive n_H cells intersected".to_string())
     } else {
         None
     };
 
-    let median_log_t = median_f64(&mut log_t_vals);
+    let median_log_t = median_log10_of_positive(&mut t_vals);
     let median_log_t_reason = if median_log_t.is_none() {
         Some("no finite positive T cells intersected".to_string())
     } else {
@@ -325,11 +355,11 @@ pub fn flag_sightline_anomalies(
         });
     }
 
-    // 3-6. Per-spectrum anomaly checks
+    // 3-6. Per-spectrum anomaly checks (borrow ion names to avoid per-update String clones)
     // (ion_name, score, display_metric)
-    let mut worst_sat: Option<(String, f64, f64)> = None;
-    let mut worst_fit: Option<(String, f64)> = None;
-    let mut strongest_hvc: Option<(String, f64)> = None;
+    let mut worst_sat: Option<(&str, f64, f64)> = None;
+    let mut worst_fit: Option<(&str, f64)> = None;
+    let mut strongest_hvc: Option<(&str, f64)> = None;
     let mut low_v_weighted = 0.0_f64;
     let mut low_w_sum = 0.0_f64;
     let mut high_v_weighted = 0.0_f64;
@@ -339,12 +369,12 @@ pub fn flag_sightline_anomalies(
         let kin = kinematics.and_then(|ks| ks.get(idx).copied());
 
         // 3. HiddenSaturation: deep optical depth (tau_max >= 3) or AOD underestimation >= 0.20 dex
-        let tau_max = sp
-            .tau
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .fold(0.0_f64, f64::max);
+        let mut tau_max = 0.0_f64;
+        for &v in &sp.tau {
+            if v.is_finite() && v > tau_max {
+                tau_max = v;
+            }
+        }
         let aod_deficit = kin
             .filter(|k| k.log_n_aod.is_finite() && sp.log10_n_cm2.is_finite() && sp.log10_n_cm2 > 0.0)
             .map(|k| sp.log10_n_cm2 - k.log_n_aod)
@@ -357,20 +387,18 @@ pub fn flag_sightline_anomalies(
             } else {
                 tau_max
             };
-            if worst_sat
-                .as_ref()
-                .is_none_or(|(_, best_score, _)| score > *best_score)
-            {
-                worst_sat = Some((sp.name.clone(), score, display_metric));
+            if worst_sat.is_none_or(|(_, best_score, _)| score > best_score) {
+                worst_sat = Some((sp.name.as_str(), score, display_metric));
             }
         }
 
         // 4. VoigtPoorFit: reduced chi^2 > 2.5
         if let Some(fit) = &sp.voigt_fit {
-            if fit.reduced_chi2.is_finite() && fit.reduced_chi2 > 2.5
-                && worst_fit.as_ref().is_none_or(|(_, c)| fit.reduced_chi2 > *c)
+            if fit.reduced_chi2.is_finite()
+                && fit.reduced_chi2 > 2.5
+                && worst_fit.is_none_or(|(_, c)| fit.reduced_chi2 > c)
             {
-                worst_fit = Some((sp.name.clone(), fit.reduced_chi2));
+                worst_fit = Some((sp.name.as_str(), fit.reduced_chi2));
             }
         }
 
@@ -379,10 +407,8 @@ pub fn flag_sightline_anomalies(
         let detected = ew_ma >= 10.0 || sp.log10_n_cm2 >= 12.5;
         if detected && sp.v_centroid_kms.is_finite() {
             let abs_v = sp.v_centroid_kms.abs();
-            if abs_v >= 100.0
-                && strongest_hvc.as_ref().is_none_or(|(_, v)| abs_v > v.abs())
-            {
-                strongest_hvc = Some((sp.name.clone(), sp.v_centroid_kms));
+            if abs_v >= 100.0 && strongest_hvc.is_none_or(|(_, v)| abs_v > v.abs()) {
+                strongest_hvc = Some((sp.name.as_str(), sp.v_centroid_kms));
             }
             let weight = ew_ma.max(1.0);
             if is_low_ion(sp.ion) {
@@ -399,7 +425,7 @@ pub fn flag_sightline_anomalies(
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::HiddenSaturation,
             severity: AnomalySeverity::Warning,
-            ion: Some(ion_name.clone()),
+            ion: Some(ion_name.to_string()),
             metric_value: Some(metric),
             summary: format!(
                 "Hidden line saturation in {ion_name} (AOD column density is a lower limit)"
@@ -428,7 +454,7 @@ pub fn flag_sightline_anomalies(
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::HighVelocityCloud,
             severity: AnomalySeverity::Info,
-            ion: Some(ion_name.clone()),
+            ion: Some(ion_name.to_string()),
             metric_value: Some(v_cen),
             summary: format!(
                 "High-velocity cloud component in {ion_name} at v = {v_cen:+.0} km/s"
@@ -450,7 +476,7 @@ pub fn flag_sightline_anomalies(
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::VoigtPoorFit,
             severity: AnomalySeverity::Warning,
-            ion: Some(ion_name.clone()),
+            ion: Some(ion_name.to_string()),
             metric_value: Some(rchi2),
             summary: format!(
                 "Voigt fit poor in {ion_name} (reduced chi2 = {rchi2:.2})"
@@ -789,5 +815,120 @@ mod tests {
         let kinds: Vec<AnomalyKind> = diag.anomalies.iter().map(|a| a.kind).collect();
         assert!(kinds.contains(&AnomalyKind::HiddenSaturation));
         assert!(kinds.contains(&AnomalyKind::MultiphaseKinematicOffset));
+    }
+
+    #[test]
+    fn diagnostics_wave103c_golden_parity() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(64, 47);
+        snap.meta.format = crate::snapshot::SimFormat::ArepoTng;
+        for (i, sfr) in snap.sfr_msun_yr.iter_mut().enumerate().take(64) {
+            *sfr = if i % 4 == 0 { 1e-2 } else { 0.0 };
+        }
+        snap.apply_eeos_cold_phase();
+
+        // Test both even (64) and odd (63) sample counts spanning LUT boundaries, eEOS cells, and NaNs.
+        for count in [63usize, 64usize] {
+            let mut samples = Vec::with_capacity(count);
+            for i in 0..count {
+                let nh = match i % 11 {
+                    0 => 1e-8,  // below NH_MIN
+                    1 => 0.35,  // eEOS dense
+                    2 => f64::NAN,
+                    _ => 10.0_f64.powf(-5.5 + (i as f64) * 0.11),
+                };
+                let temp = match i % 13 {
+                    0 => 1e2,   // below T_MIN
+                    1 => 1000.0,
+                    _ => 10.0_f64.powf(3.5 + (i % 9) as f64 * 0.55),
+                };
+                let z = if i % 17 == 0 {
+                    1e-5 // below Z_MIN
+                } else {
+                    0.02 + 0.08 * (i % 8) as f64
+                };
+                samples.push(RayCellSample {
+                    s_kpc: -100.0 + i as f64 * 3.0,
+                    dl_kpc: 1.5,
+                    v_los_kms: -200.0 + (i % 19) as f64 * 22.0,
+                    nh_cm3: nh,
+                    temp_k: temp,
+                    z_zsun: z,
+                    cell_index: i,
+                    ion_densities: [0.0; NUM_IONS],
+                });
+            }
+
+            let spectra = [
+                make_dummy_spectrum(IonId::HI, 16.2, 0.42, -35.0, 9.5, Some(1.4)),
+                make_dummy_spectrum(IonId::MgII, 13.8, 0.25, -20.0, 1.8, Some(3.1)),
+                make_dummy_spectrum(IonId::OVI, 14.5, 0.28, 125.0, 1.2, Some(5.4)),
+            ];
+            let spec_refs: Vec<&IonSpectrum> = spectra.iter().collect();
+            let got = flag_sightline_anomalies(&snap, &samples, &spec_refs, None, Some(0.15));
+
+            // Reference unoptimized per-cell log10 + sort median calculation.
+            let mut ref_log_nh = Vec::new();
+            let mut ref_log_t = Vec::new();
+            let mut ref_total_nh = 0.0_f64;
+            let mut ref_eeos_cells = 0usize;
+            let mut ref_clamped = 0usize;
+            let eeos_applied = snap.meta.format.uses_eeos() && snap.meta.eeos_reconstructed_cells > 0;
+            for c in &samples {
+                let nh_clamped = if c.nh_cm3.is_finite() && c.nh_cm3 > 0.0 {
+                    let lnh = c.nh_cm3.log10();
+                    ref_log_nh.push(lnh);
+                    ref_total_nh += c.nh_cm3 * c.dl_kpc.max(0.0) * KPC_TO_CM;
+                    if is_eeos_cell(&snap, c, eeos_applied) {
+                        ref_eeos_cells += 1;
+                    }
+                    !(NH_MIN..=NH_MAX).contains(&lnh)
+                } else {
+                    true
+                };
+                let t_clamped = if c.temp_k.is_finite() && c.temp_k > 0.0 {
+                    let lt = c.temp_k.log10();
+                    ref_log_t.push(lt);
+                    !(T_MIN..=T_MAX).contains(&lt)
+                } else {
+                    true
+                };
+                if nh_clamped
+                    || t_clamped
+                    || !c.z_zsun.is_finite()
+                    || c.z_zsun <= 0.0
+                    || !(Z_MIN..=Z_MAX).contains(&c.z_zsun.log10())
+                {
+                    ref_clamped += 1;
+                }
+            }
+            ref_log_nh.sort_by(f64::total_cmp);
+            ref_log_t.sort_by(f64::total_cmp);
+            let ref_med = |v: &[f64]| -> f64 {
+                let m = v.len() / 2;
+                if v.len() % 2 == 1 {
+                    v[m]
+                } else {
+                    0.5 * (v[m - 1] + v[m])
+                }
+            };
+            let exp_med_nh = ref_med(&ref_log_nh);
+            let exp_med_t = ref_med(&ref_log_t);
+            let exp_tot = ref_total_nh.log10();
+
+            let got_med_nh = got.provenance.median_log_nh.unwrap();
+            let got_med_t = got.provenance.median_log_t.unwrap();
+            let got_tot = got.provenance.log10_total_nh_cm2.unwrap();
+            assert!((got_med_nh - exp_med_nh).abs() <= 1e-12 * exp_med_nh.abs().max(1.0));
+            assert!((got_med_t - exp_med_t).abs() <= 1e-12 * exp_med_t.abs().max(1.0));
+            assert!((got_tot - exp_tot).abs() <= 1e-12 * exp_tot.abs().max(1.0));
+            assert_eq!(
+                got.provenance.eeos_sightline_fraction,
+                (ref_eeos_cells as f32) / (count as f32)
+            );
+            assert_eq!(
+                got.provenance.lut_clamped_fraction,
+                (ref_clamped as f32) / (count as f32)
+            );
+        }
     }
 }
