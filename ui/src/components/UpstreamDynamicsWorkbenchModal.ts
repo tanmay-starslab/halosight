@@ -459,6 +459,17 @@ export class UpstreamDynamicsWorkbenchModal {
     }
   }
 
+  public openWithPath(path: string): void {
+    const trimmed = path.trim();
+    if (trimmed) {
+      this.icPathInputValue = trimmed;
+    }
+    this.open();
+    if (trimmed) {
+      void this.loadInitialConditions();
+    }
+  }
+
   public close(): void {
     if (this.overlay) {
       this.overlay.style.display = 'none';

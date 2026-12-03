@@ -393,6 +393,15 @@ export class UpstreamSedWorkbenchModal {
     }
   }
 
+  public openWithPath(path: string): void {
+    this.open();
+    const trimmed = path.trim();
+    if (!trimmed) return;
+    const input = this.el.querySelector<HTMLInputElement>('#used-file-path-input');
+    if (input) input.value = trimmed;
+    void this.loadLocalPhotometry(trimmed);
+  }
+
   public close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
