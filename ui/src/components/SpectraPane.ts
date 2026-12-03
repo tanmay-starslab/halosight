@@ -132,7 +132,7 @@ import {
 } from '../lib/spiceAbsorbers';
 import type { AnalysisView, CloudyModelId } from './AnalysisView';
 import { iconSvg } from './IconSprite';
-import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/renderGlassIcons';
+import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/coreControlIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
 import type { ParsedSpectrumTable } from '../lib/fileDropRouter';
@@ -4680,10 +4680,15 @@ export class SpectraPane {
   private ensureCaliperExportTools(): Promise<typeof import('./spectra/caliperExportTools')> {
     if (this.caliperExportMod) return Promise.resolve(this.caliperExportMod);
     if (!this.caliperExportPromise) {
-      this.caliperExportPromise = import('./spectra/caliperExportTools').then((mod) => {
-        this.caliperExportMod = mod;
-        return mod;
-      });
+      this.caliperExportPromise = import('./spectra/caliperExportTools')
+        .then((mod) => {
+          this.caliperExportMod = mod;
+          return mod;
+        })
+        .catch((err) => {
+          this.caliperExportPromise = null;
+          throw err;
+        });
     }
     return this.caliperExportPromise;
   }
@@ -4691,14 +4696,19 @@ export class SpectraPane {
   private ensureVelocityStackRenderer(): Promise<typeof import('./spectra/velocityStackRenderer')> {
     if (this.velocityStackMod) return Promise.resolve(this.velocityStackMod);
     if (!this.velocityStackPromise) {
-      this.velocityStackPromise = import('./spectra/velocityStackRenderer').then((mod) => {
-        this.velocityStackMod = mod;
-        if (this.staticLayer) this.staticLayer.key = '';
-        if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack') {
-          this.draw();
-        }
-        return mod;
-      });
+      this.velocityStackPromise = import('./spectra/velocityStackRenderer')
+        .then((mod) => {
+          this.velocityStackMod = mod;
+          if (this.staticLayer) this.staticLayer.key = '';
+          if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack') {
+            this.draw();
+          }
+          return mod;
+        })
+        .catch((err) => {
+          this.velocityStackPromise = null;
+          throw err;
+        });
     }
     return this.velocityStackPromise;
   }
@@ -4706,16 +4716,21 @@ export class SpectraPane {
   private ensureDetectabilityRenderer(): Promise<typeof import('./spectra/detectabilityRenderer')> {
     if (this.detectabilityMod) return Promise.resolve(this.detectabilityMod);
     if (!this.detectabilityPromise) {
-      this.detectabilityPromise = import('./spectra/detectabilityRenderer').then((mod) => {
-        this.detectabilityMod = mod;
-        if (this.staticLayer) this.staticLayer.key = '';
-        if (this.viewMode === 'detectability') {
-          this.syncDetectabilityIonRail();
-          this.syncEmissionSbStrip();
-          this.draw();
-        }
-        return mod;
-      });
+      this.detectabilityPromise = import('./spectra/detectabilityRenderer')
+        .then((mod) => {
+          this.detectabilityMod = mod;
+          if (this.staticLayer) this.staticLayer.key = '';
+          if (this.viewMode === 'detectability') {
+            this.syncDetectabilityIonRail();
+            this.syncEmissionSbStrip();
+            this.draw();
+          }
+          return mod;
+        })
+        .catch((err) => {
+          this.detectabilityPromise = null;
+          throw err;
+        });
     }
     return this.detectabilityPromise;
   }
@@ -5332,6 +5347,11 @@ export class SpectraPane {
       this.clearCaliper();
     });
 
+    const preloadCaliperExportTools = () => {
+      void this.ensureCaliperExportTools().catch(() => {});
+    };
+    this.caliperLatexBtn.addEventListener('pointerenter', preloadCaliperExportTools, { passive: true });
+    this.caliperLatexBtn.addEventListener('focus', preloadCaliperExportTools, { passive: true });
     this.caliperLatexBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       void this.copyCaliperLatexTable();
@@ -5443,6 +5463,8 @@ export class SpectraPane {
       uisfx.play('ray');
       void this.castRay();
     });
+    this.copyLatexBtn.addEventListener('pointerenter', preloadCaliperExportTools, { passive: true });
+    this.copyLatexBtn.addEventListener('focus', preloadCaliperExportTools, { passive: true });
     this.copyLatexBtn.addEventListener('click', () => {
       void this.copyLatexTable();
     });
@@ -6798,21 +6820,63 @@ export class SpectraPane {
     }
   }
 
+  private async copyLatexWithUserActivation(
+    buildSync: (mod: typeof import('./spectra/caliperExportTools')) => string,
+  ): Promise<{ latex: string; copied: boolean }> {
+    const cachedMod = this.caliperExportMod;
+    if (cachedMod) {
+      const latex = buildSync(cachedMod);
+      const copied = await cachedMod.copyTextToClipboard(latex);
+      return { latex, copied };
+    }
+
+    const modPromise = this.ensureCaliperExportTools();
+    const latexPromise = modPromise.then((mod) => buildSync(mod));
+
+    // Initiate clipboard write synchronously within the initiating user gesture via
+    // Promise-backed ClipboardItem so cold dynamic-import latency cannot expire activation.
+    let clipboardItemWritePromise: Promise<boolean> | null = null;
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.write === 'function' &&
+      typeof ClipboardItem !== 'undefined'
+    ) {
+      try {
+        const item = new ClipboardItem({
+          'text/plain': latexPromise.then((text) => new Blob([text], { type: 'text/plain' })),
+        });
+        clipboardItemWritePromise = navigator.clipboard
+          .write([item])
+          .then(() => true)
+          .catch(() => false);
+      } catch {
+        clipboardItemWritePromise = null;
+      }
+    }
+
+    const [mod, latex] = await Promise.all([modPromise, latexPromise]);
+    let copied = false;
+    if (clipboardItemWritePromise) {
+      copied = await clipboardItemWritePromise;
+    }
+    if (!copied) {
+      copied = await mod.copyTextToClipboard(latex);
+    }
+    return { latex, copied };
+  }
+
   async copyLatexTable(): Promise<string> {
     const st = store.get();
     const list = this.spectra;
-    const mod = await this.ensureCaliperExportTools();
     uisfx.play('click');
-    const latex = await mod.buildAndCopySpectraLatexTable(
-      st,
-      list,
-      this.activeHosted,
-      pixelSnrFor,
+    const { latex, copied } = await this.copyLatexWithUserActivation((mod) =>
+      mod.buildSpectraLatexTable(st, list, this.activeHosted, pixelSnrFor),
     );
 
     if (this.copyLatexBtn) {
-      this.copyLatexBtn.textContent = 'Copied ✓';
-      this.copyLatexBtn.classList.add('active');
+      this.copyLatexBtn.textContent = copied ? 'Copied ✓' : 'Copy failed';
+      this.copyLatexBtn.classList.toggle('active', copied);
       if (this.copyLatexTimer !== null) window.clearTimeout(this.copyLatexTimer);
       this.copyLatexTimer = window.setTimeout(() => {
         this.copyLatexTimer = null;
@@ -6829,23 +6893,27 @@ export class SpectraPane {
     const st = store.get();
     const ordered = this.getOrderedStackSpectra();
     if (ordered.length === 0) return '';
+    const range = this.caliperRange;
 
-    const mod = await this.ensureCaliperExportTools();
     uisfx.play('click');
-    const latex = await mod.buildAndCopyCaliperLatexTable(
-      st,
-      ordered,
-      this.caliperRange,
-      this.activeHosted,
-      computeWindowedKinematicsForIon,
-      computeCaliperIonRatios,
+    const { latex, copied } = await this.copyLatexWithUserActivation((mod) =>
+      mod.buildCaliperLatexTable(
+        st,
+        ordered,
+        range,
+        this.activeHosted,
+        computeWindowedKinematicsForIon,
+        computeCaliperIonRatios,
+      ),
     );
 
     if (this.caliperLatexBtn) {
-      const nextCount = Number(this.caliperLatexBtn.dataset.copiedCount || '0') + 1;
-      this.caliperLatexBtn.dataset.copiedCount = String(nextCount);
-      this.caliperLatexBtn.textContent = 'Copied ✓';
-      this.caliperLatexBtn.classList.add('active');
+      if (copied) {
+        const nextCount = Number(this.caliperLatexBtn.dataset.copiedCount || '0') + 1;
+        this.caliperLatexBtn.dataset.copiedCount = String(nextCount);
+      }
+      this.caliperLatexBtn.textContent = copied ? 'Copied ✓' : 'Copy failed';
+      this.caliperLatexBtn.classList.toggle('active', copied);
       if (this.caliperLatexTimer !== null) window.clearTimeout(this.caliperLatexTimer);
       this.caliperLatexTimer = window.setTimeout(() => {
         this.caliperLatexTimer = null;

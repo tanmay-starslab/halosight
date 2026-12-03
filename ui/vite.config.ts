@@ -28,6 +28,9 @@ export default defineConfig({
           if (id.includes('src/data/labsHubCatalog.ts')) {
             return 'labs-catalog';
           }
+          if (id.includes('src/icons/coreControlIcons.ts')) {
+            return 'core-control-icons';
+          }
           if (
             id.includes('src/icons/toolkitGlassIcons.ts') ||
             id.includes('src/icons/labGlassIcons.ts') ||

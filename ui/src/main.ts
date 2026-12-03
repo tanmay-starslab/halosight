@@ -1234,6 +1234,9 @@ function bootstrap(): void {
         explorerHudInstance = inst;
         viewport.el.appendChild(inst.el);
         return inst;
+      }).catch((err) => {
+        explorerHudPromise = null;
+        throw err;
       });
     }
     return explorerHudPromise;
@@ -4516,6 +4519,9 @@ function bootstrap(): void {
           }
         });
         return inst;
+      }).catch((err) => {
+        perfHudPromise = null;
+        throw err;
       });
     }
     return perfHudPromise;

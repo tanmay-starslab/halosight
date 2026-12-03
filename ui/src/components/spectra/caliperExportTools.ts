@@ -114,12 +114,14 @@ export function formatWindowedLatexTable(
   return lines.join('\n');
 }
 
-export async function buildAndCopySpectraLatexTable(
+export { copyTextToClipboard };
+
+export function buildSpectraLatexTable(
   st: StudioState,
   list: ReadonlyArray<IonSpectrum>,
   activeHosted: ActiveHostedSummary | null,
   pixelSnrFor: (spec: IonSpectrum, snrRes: number) => number,
-): Promise<string> {
+): string {
   const bounds = getPhysicalRayBounds(st.activeObject);
   const physB = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
   const bKpc =
@@ -156,7 +158,7 @@ export async function buildAndCopySpectraLatexTable(
     };
   });
 
-  const latex = formatLatexTable(
+  return formatLatexTable(
     {
       haloLabel: st.activeObject.name,
       suite: st.activeObject.suite,
@@ -164,12 +166,20 @@ export async function buildAndCopySpectraLatexTable(
     },
     rows,
   );
+}
 
+export async function buildAndCopySpectraLatexTable(
+  st: StudioState,
+  list: ReadonlyArray<IonSpectrum>,
+  activeHosted: ActiveHostedSummary | null,
+  pixelSnrFor: (spec: IonSpectrum, snrRes: number) => number,
+): Promise<string> {
+  const latex = buildSpectraLatexTable(st, list, activeHosted, pixelSnrFor);
   await copyTextToClipboard(latex);
   return latex;
 }
 
-export async function buildAndCopyCaliperLatexTable(
+export function buildCaliperLatexTable(
   st: StudioState,
   ordered: ReadonlyArray<IonSpectrum>,
   caliperRange: [number, number],
@@ -184,7 +194,7 @@ export async function buildAndCopyCaliperLatexTable(
     specs: ReadonlyArray<IonSpectrum>,
     kinList: ReadonlyArray<CaliperKinematicsEntry | null>,
   ) => CaliperRatioEntry[],
-): Promise<string> {
+): string {
   const vLo = Math.min(caliperRange[0], caliperRange[1]);
   const vHi = Math.max(caliperRange[0], caliperRange[1]);
   const snr = st.spectraControls.snr;
@@ -210,7 +220,7 @@ export async function buildAndCopyCaliperLatexTable(
     };
   });
 
-  const latex = formatWindowedLatexTable(
+  return formatWindowedLatexTable(
     {
       haloLabel: st.activeObject.name,
       suite: st.activeObject.suite,
@@ -221,7 +231,32 @@ export async function buildAndCopyCaliperLatexTable(
     rows,
     ratios,
   );
+}
 
+export async function buildAndCopyCaliperLatexTable(
+  st: StudioState,
+  ordered: ReadonlyArray<IonSpectrum>,
+  caliperRange: [number, number],
+  activeHosted: ActiveHostedSummary | null,
+  computeWindowedKinematicsForIon: (
+    spec: IonSpectrum,
+    vMinRaw: number,
+    vMaxRaw: number,
+    snr: number,
+  ) => CaliperKinematicsEntry,
+  computeCaliperIonRatios: (
+    specs: ReadonlyArray<IonSpectrum>,
+    kinList: ReadonlyArray<CaliperKinematicsEntry | null>,
+  ) => CaliperRatioEntry[],
+): Promise<string> {
+  const latex = buildCaliperLatexTable(
+    st,
+    ordered,
+    caliperRange,
+    activeHosted,
+    computeWindowedKinematicsForIon,
+    computeCaliperIonRatios,
+  );
   await copyTextToClipboard(latex);
   return latex;
 }

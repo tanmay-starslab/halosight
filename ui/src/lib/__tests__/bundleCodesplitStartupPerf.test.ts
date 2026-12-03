@@ -312,6 +312,14 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
     }
 
     const spectraSrc = readUi('src/components/SpectraPane.ts');
+    assert.ok(
+      !/from\s+['"]\.\.\/icons\/renderGlassIcons['"]/.test(spectraSrc),
+      'SpectraPane.ts must not import ../icons/renderGlassIcons directly (keeps glass-icons-lazy out of entry graph)',
+    );
+    assert.ok(
+      /from\s+['"]\.\.\/icons\/coreControlIcons['"]/.test(spectraSrc),
+      'SpectraPane.ts must import renderCoreControlGlassIcon directly from ../icons/coreControlIcons',
+    );
     for (const mod of [
       './spectra/velocityStackRenderer',
       './spectra/detectabilityRenderer',
