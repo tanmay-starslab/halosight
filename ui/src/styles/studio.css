@@ -1599,9 +1599,9 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 }
 
 /* ===== Modals (Command Palette, HDF5, Help/Docs, Update) ===== */
-/* Closed modal backdrops stay hidden until modalManager.ts lazy-loads modal-backdrop-shell.css */
-.modal-backdrop:not(.open),
-.modal-overlay:not(.open),
+/* Keep modal backdrops/overlays hidden (even if .open is toggled synchronously) until modal-backdrop-shell.css loads and applies .open { display: flex } + fixed positioning */
+.modal-backdrop,
+.modal-overlay,
 .modal-overlay[hidden] {
   display: none;
 }

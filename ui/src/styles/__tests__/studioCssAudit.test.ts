@@ -1732,14 +1732,10 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Minimal closed-state guard must remain in studio.css so unstyled modal backdrops never flash
+    // Eager display:none guard must remain in studio.css so unstyled modal backdrops never flash even if .open is added before modal-backdrop-shell.css finishes loading
     assert.ok(
-      studioCss.includes('.modal-backdrop:not(.open)'),
-      'Expected .modal-backdrop:not(.open) closed-state guard to remain in studio.css',
-    );
-    assert.ok(
-      studioCss.includes('.modal-overlay:not(.open)'),
-      'Expected .modal-overlay:not(.open) closed-state guard to remain in studio.css',
+      studioCss.includes('.modal-backdrop,\n.modal-overlay,\n.modal-overlay[hidden] {\n  display: none;\n}'),
+      'Expected eager .modal-backdrop / .modal-overlay display:none guard to remain in studio.css',
     );
   });
 });
