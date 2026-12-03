@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cgs-client"
-version = "0.6.0"
+version = "0.8.0"
 description = "Zero-dependency Python SDK for HaloSight (REST + /ws/live JSON-RPC 2.0 + NumPy + Trident + IFU cubes)"
 readme = "README.md"
 requires-python = ">=3.9"

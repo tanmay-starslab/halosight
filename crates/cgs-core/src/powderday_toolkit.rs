@@ -1111,18 +1111,48 @@ pub fn run_powderday_toolkit(
     // so the emergent IR SED peak tracks the radially solved equilibrium T_dust(r) profile.
     let t_warm = (2.15 * t_dust_lum_k).clamp(45.0, 195.0);
     let warm_weight = 0.10 * t_lum_den.max(1e-12) / t_warm.powf(exp_p).max(1e-30);
+    let mut shell_w = [0.0_f64; RADIAL_GRID_N];
+    let mut shell_inv_t = [0.0_f64; RADIAL_GRID_N];
+    for (s, pt) in dust_radial.iter().enumerate() {
+        shell_w[s] = 2.0 * PI * pt.r_kpc * pt.sigma_dust_msun_pc2;
+        shell_inv_t[s] = 1.0 / pt.t_dust_k.max(2.73);
+    }
+    let inv_t_warm = 1.0 / t_warm.max(2.73);
+
     let mut raw_mbb = vec![0.0; req.n_sed_bins];
     let mut raw_pah = vec![0.0; req.n_sed_bins];
     for (idx, &lam) in lambdas.iter().enumerate() {
-        let mut mbb_sum = 0.0;
+        let inv_lam = 1.0 / lam;
+        let inv_lam2 = inv_lam * inv_lam;
+        let inv_lam4 = inv_lam2 * inv_lam2;
+        let hc_over_kb_lam = HC_OVER_KB_UM_K * inv_lam;
         let kappa = (100.0 / lam.max(1.0)).powf(beta_em);
-        for pt in &dust_radial {
-            let w_shell = 2.0 * PI * pt.r_kpc * pt.sigma_dust_msun_pc2;
-            mbb_sum += w_shell * lambda_planck(lam, pt.t_dust_k);
+
+        let mut planck_sum = 0.0;
+        for s in 0..RADIAL_GRID_N {
+            let x = (hc_over_kb_lam * shell_inv_t[s]).clamp(1e-6, 500.0);
+            let denom = x.exp_m1();
+            if denom > 0.0 && denom.is_finite() {
+                let term = inv_lam4 / denom;
+                if term.is_finite() {
+                    planck_sum += shell_w[s] * term;
+                }
+            }
         }
         // Add warm PDR/birth-cloud component (~2.15x T_lum)
-        let mbb_warm = warm_weight * lambda_planck(lam, t_warm);
-        raw_mbb[idx] = (kappa * (mbb_sum + mbb_warm)).max(0.0);
+        let x_warm = (hc_over_kb_lam * inv_t_warm).clamp(1e-6, 500.0);
+        let denom_warm = x_warm.exp_m1();
+        let mbb_warm = if denom_warm > 0.0 && denom_warm.is_finite() {
+            let term = inv_lam4 / denom_warm;
+            if term.is_finite() {
+                warm_weight * term
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        raw_mbb[idx] = (kappa * (planck_sum + mbb_warm)).max(0.0);
         raw_pah[idx] = if req.include_pah {
             pah_drude_profile(lam)
         } else {
@@ -1139,15 +1169,17 @@ pub fn run_powderday_toolkit(
         0.0
     };
 
+    let mbb_scale = (1.0 - f_pah) * l_absorbed / mbb_int;
+    let pah_scale = if f_pah > 0.0 && pah_int > 0.0 {
+        f_pah * l_absorbed / pah_int
+    } else {
+        0.0
+    };
     let mut l_dust = vec![0.0; req.n_sed_bins];
     let mut l_total = vec![0.0; req.n_sed_bins];
     for idx in 0..req.n_sed_bins {
-        let mbb_norm = (1.0 - f_pah) * l_absorbed * (raw_mbb[idx] / mbb_int);
-        let pah_norm = if f_pah > 0.0 && pah_int > 0.0 {
-            f_pah * l_absorbed * (raw_pah[idx] / pah_int)
-        } else {
-            0.0
-        };
+        let mbb_norm = mbb_scale * raw_mbb[idx];
+        let pah_norm = pah_scale * raw_pah[idx];
         l_dust[idx] = (mbb_norm + pah_norm).max(0.0);
         l_total[idx] = l_atten[idx] + l_dust[idx];
     }
@@ -1282,6 +1314,7 @@ fn synthesize_mock_images(
     let mut geom_alma = Vec::with_capacity(n_pix);
     let mut radial_order: Vec<(f64, usize)> = Vec::with_capacity(n_pix);
 
+    let mut clump_row_amp = vec![0.0_f64; n_clumps];
     for iy in 0..n {
         let y_sky = ((iy as f64) + 0.5 - half_n) * pixel_kpc;
         let y_disk = y_sky * inv_cos_i;
@@ -1291,18 +1324,26 @@ fn synthesize_mock_images(
         let dust_lane_exp = (-0.5 * y_lane * y_lane).exp();
         let dust_lane_factor = tau_v_eff * (0.45 + 0.95 * sin_i * dust_lane_exp);
         let row_off = iy * n;
+        // Factor separable y-Gaussian out of the inner ix loop
+        for (c, &(_, cy, inv_2sig2, amp)) in clumps.iter().enumerate() {
+            let dy = y_disk - cy;
+            clump_row_amp[c] = amp * (-(dy * dy) * inv_2sig2).exp();
+        }
         for ix in 0..n {
             let x_sky = ((ix as f64) + 0.5 - half_n) * pixel_kpc;
-            let r_disk = (x_sky * x_sky + y_disk2).sqrt();
-            let r_sky = (x_sky * x_sky + y_sky2).sqrt();
+            let x_sky2 = x_sky * x_sky;
+            let r_disk = (x_sky2 + y_disk2).sqrt();
+            let r_sky = (x_sky2 + y_sky2).sqrt();
 
             let disk = (-r_disk * inv_r_d).exp();
             let bulge = 0.55 * (-(r_sky * inv_bulge_r).powf(0.85)).exp();
             let mut clump_term = 0.0;
-            for &(cx, cy, inv_2sig2, amp) in &clumps {
-                let dx = x_sky - cx;
-                let dy = y_disk - cy;
-                clump_term += amp * (-(dx * dx + dy * dy) * inv_2sig2).exp();
+            for (c, &(cx, _, inv_2sig2, _)) in clumps.iter().enumerate() {
+                let row_a = clump_row_amp[c];
+                if row_a > 0.0 {
+                    let dx = x_sky - cx;
+                    clump_term += row_a * (-(dx * dx) * inv_2sig2).exp();
+                }
             }
             let tau_base = (-r_disk * inv_tau_rd).exp() * dust_lane_factor;
             let warm_core = (-r_disk * inv_warm_rd).exp();
@@ -1355,32 +1396,65 @@ fn synthesize_mock_images(
 
             let mut raw_sum = 0.0;
             let mut max_raw = 0.0_f64;
-            for p in 0..n_pix {
-                let val = match band_id {
-                    "uv_fuv" => {
+            match band_id {
+                "uv_fuv" => {
+                    for p in 0..n_pix {
                         let atten = (-(geom_tau_base[p] * k_band).min(12.0)).exp();
-                        (0.55 * geom_disk[p] + 1.15 * geom_clump[p]) * atten
+                        let val = ((0.55 * geom_disk[p] + 1.15 * geom_clump[p]) * atten).max(0.0);
+                        raw[p] = val;
+                        raw_sum += val;
+                        if val > max_raw {
+                            max_raw = val;
+                        }
                     }
-                    "opt_r" => {
+                }
+                "opt_r" => {
+                    for p in 0..n_pix {
                         let tau_c = (geom_tau_base[p] * k_band).min(12.0);
                         let atten_07 = (-0.7 * tau_c).exp();
-                        (0.75 * geom_disk[p] + 0.65 * geom_bulge[p] + 0.30 * geom_clump[p])
-                            * atten_07
+                        let val = ((0.75 * geom_disk[p] + 0.65 * geom_bulge[p] + 0.30 * geom_clump[p])
+                            * atten_07)
+                            .max(0.0);
+                        raw[p] = val;
+                        raw_sum += val;
+                        if val > max_raw {
+                            max_raw = val;
+                        }
                     }
-                    "jwst_f444w" => {
+                }
+                "jwst_f444w" => {
+                    for p in 0..n_pix {
                         let tau_c = (geom_tau_base[p] * k_band).min(12.0);
                         let atten_02 = (-0.2 * tau_c).exp();
-                        (0.85 * geom_disk[p] + 0.95 * geom_bulge[p] + 0.25 * geom_clump[p])
-                            * atten_02
+                        let val = ((0.85 * geom_disk[p] + 0.95 * geom_bulge[p] + 0.25 * geom_clump[p])
+                            * atten_02)
+                            .max(0.0);
+                        raw[p] = val;
+                        raw_sum += val;
+                        if val > max_raw {
+                            max_raw = val;
+                        }
                     }
-                    "alma_b7" => geom_alma[p],
-                    _ => geom_disk[p],
                 }
-                .max(0.0);
-                raw[p] = val;
-                raw_sum += val;
-                if val > max_raw {
-                    max_raw = val;
+                "alma_b7" => {
+                    for p in 0..n_pix {
+                        let val = geom_alma[p].max(0.0);
+                        raw[p] = val;
+                        raw_sum += val;
+                        if val > max_raw {
+                            max_raw = val;
+                        }
+                    }
+                }
+                _ => {
+                    for p in 0..n_pix {
+                        let val = geom_disk[p].max(0.0);
+                        raw[p] = val;
+                        raw_sum += val;
+                        if val > max_raw {
+                            max_raw = val;
+                        }
+                    }
                 }
             }
 
@@ -1458,11 +1532,12 @@ fn run_firefly_inversion(
         true_flux[i] = (fl * 10.0_f64.powf(-0.4 * a_lam)).max(1e-30);
     }
 
-    // Normalize spectrum to median = 1.0 (Firefly convention)
-    let mut sorted_f = true_flux.clone();
-    sorted_f.sort_by(f64::total_cmp);
-    let med_f = sorted_f[sorted_f.len() / 2].max(1e-30);
-    let true_norm: Vec<f64> = true_flux.iter().map(|&v| v / med_f).collect();
+    // Normalize spectrum to median = 1.0 (Firefly convention) using O(N) selection
+    let mut med_buf = true_flux.clone();
+    let mid_idx = med_buf.len() / 2;
+    let med_f = (*med_buf.select_nth_unstable_by(mid_idx, f64::total_cmp).1).max(1e-30);
+    let inv_med_f = 1.0 / med_f;
+    let true_norm: Vec<f64> = true_flux.iter().map(|&v| v * inv_med_f).collect();
 
     // Add deterministic Gaussian noise at firefly_snr
     let mut rng = Rng64::new(req.seed ^ 0x4669_7265_666c_7921);
@@ -1509,15 +1584,20 @@ fn run_firefly_inversion(
     let mut best_w = [1.0 / 6.0; 6];
     let mut best_model = vec![1.0; FIREFLY_SPEC_N];
 
-    let mut atten_vec = vec![0.0_f64; FIREFLY_SPEC_N];
+    let mut atten_vec = vec![1.0_f64; FIREFLY_SPEC_N];
+    let step_atten: Vec<f64> = k_rv_grid
+        .iter()
+        .map(|&k_rv| (-0.4 * 0.05 * std::f64::consts::LN_10 * k_rv).exp())
+        .collect();
     let mut cols: [Vec<f64>; 6] = std::array::from_fn(|_| vec![0.0_f64; FIREFLY_SPEC_N]);
     let mut model = vec![0.0_f64; FIREFLY_SPEC_N];
 
     for step_idx in 0..=36 {
         let ebv = (step_idx as f64) * 0.05;
-        let neg_04_ebv_ln10 = -0.4 * ebv * std::f64::consts::LN_10;
-        for i in 0..FIREFLY_SPEC_N {
-            atten_vec[i] = (neg_04_ebv_ln10 * k_rv_grid[i]).exp();
+        if step_idx > 0 {
+            for i in 0..FIREFLY_SPEC_N {
+                atten_vec[i] *= step_atten[i];
+            }
         }
 
         for j in 0..6 {
@@ -1538,8 +1618,8 @@ fn run_firefly_inversion(
         }
         let mut chi2 = 0.0;
         for i in 0..FIREFLY_SPEC_N {
-            let r = (flux_obs[i] - model[i]) / flux_err[i];
-            chi2 += r * r;
+            let d = flux_obs[i] - model[i];
+            chi2 += d * d * inv_var[i];
         }
         if chi2.is_finite() && chi2 < best_chi2 {
             best_chi2 = chi2;
@@ -1552,16 +1632,23 @@ fn run_firefly_inversion(
     let dof = (FIREFLY_SPEC_N.saturating_sub(BASIS.len() + 1)).max(1) as f64;
     let reduced_chi2 = (best_chi2 / dof).clamp(0.05, 50.0);
 
-    // Compute light-weighted and mass-weighted age, [Z/H], and M_star / L_V
-    let w_light_sum = best_w.iter().sum::<f64>().max(1e-30);
-    let light_weights: Vec<f64> = best_w.iter().map(|&w| w / w_light_sum).collect();
-    let raw_mass: Vec<f64> = light_weights
-        .iter()
-        .zip(base_ml_v.iter())
-        .map(|(&wl, &ml)| wl * ml)
-        .collect();
-    let m_sum = raw_mass.iter().sum::<f64>().max(1e-30);
-    let mass_weights: Vec<f64> = raw_mass.iter().map(|&m| m / m_sum).collect();
+    // Compute light-weighted and mass-weighted age, [Z/H], and M_star / L_V on the stack
+    let inv_w_light_sum = 1.0 / best_w.iter().sum::<f64>().max(1e-30);
+    let mut light_weights = [0.0_f64; 6];
+    let mut raw_mass = [0.0_f64; 6];
+    let mut m_sum = 0.0_f64;
+    for j in 0..6 {
+        let wl = best_w[j] * inv_w_light_sum;
+        light_weights[j] = wl;
+        let rm = wl * base_ml_v[j];
+        raw_mass[j] = rm;
+        m_sum += rm;
+    }
+    let inv_m_sum = 1.0 / m_sum.max(1e-30);
+    let mut mass_weights = [0.0_f64; 6];
+    for j in 0..6 {
+        mass_weights[j] = raw_mass[j] * inv_m_sum;
+    }
 
     let mut lw_age = 0.0;
     let mut mw_age = 0.0;
@@ -2075,5 +2162,51 @@ mod tests {
                 "nebular line luminosity not conserved for n_bins={n_bins}: got {integrated}, expected {expected_line_lum}"
             );
         }
+    }
+
+    #[test]
+    fn wave104c_powderday_mbb_clump_and_firefly_golden_parity() {
+        // 1. Verify hoisted multi-temperature MBB Planck evaluation matches lambda_planck <= 1e-12
+        let temps = [18.5_f64, 24.0, 32.5, 48.0, 75.0];
+        let weights = [1.2_f64, 0.85, 0.42, 0.19, 0.06];
+        for &lam in &[8.0_f64, 24.0, 70.0, 160.0, 500.0, 1200.0] {
+            let inv_lam = 1.0 / lam;
+            let inv_lam2 = inv_lam * inv_lam;
+            let inv_lam4 = inv_lam2 * inv_lam2;
+            let hc_lam = HC_OVER_KB_UM_K * inv_lam;
+            let mut fast = 0.0;
+            let mut ref_sum = 0.0;
+            for (&t, &w) in temps.iter().zip(weights.iter()) {
+                let x = (hc_lam / t.max(2.73)).clamp(1e-6, 500.0);
+                let d = x.exp_m1();
+                if d > 0.0 && d.is_finite() {
+                    fast += w * (inv_lam4 / d);
+                }
+                ref_sum += w * lambda_planck(lam, t);
+            }
+            let rel = (fast - ref_sum).abs() / ref_sum.abs().max(1e-12);
+            assert!(rel <= 1e-12, "MBB Planck parity at lam={lam}: rel={rel:.3e}");
+        }
+
+        // 2. Verify multiplicative E(B-V) attenuation recurrence matches direct exp <= 1e-12 across 37 steps
+        let k_rv = 4.05 * dust_curve_k_over_kv(0.45, DustExtinctionLaw::Calzetti);
+        let step_a = (-0.4 * 0.05 * std::f64::consts::LN_10 * k_rv).exp();
+        let mut rec = 1.0_f64;
+        for step_idx in 0..=36 {
+            if step_idx > 0 {
+                rec *= step_a;
+            }
+            let ebv = (step_idx as f64) * 0.05;
+            let exact = (-0.4 * ebv * std::f64::consts::LN_10 * k_rv).exp();
+            let rel = (rec - exact).abs() / exact.abs().max(1e-12);
+            assert!(rel <= 1e-12, "Firefly atten step {step_idx} rel={rel:.3e}");
+        }
+
+        // 3. Full toolkit end-to-end energy balance & mock-image sanity check
+        let req = PowderdayToolkitRequest::default();
+        let res = run_powderday_toolkit(&req).expect("default powderday run");
+        assert!((res.summary.energy_balance_ratio - 1.0).abs() <= 1e-9);
+        assert_eq!(res.mock_images.len(), 4);
+        assert!(res.firefly.reduced_chi2.is_finite() && res.firefly.reduced_chi2 > 0.0);
     }
 }

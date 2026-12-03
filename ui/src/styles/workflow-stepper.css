@@ -1,0 +1,268 @@
+/* Extracted from ui/src/styles/studio.css (Wave-105B lazy-loaded by WorkflowStepper.ts) */
+
+/* ===== Floating Bottom-Center Workflow Stepper Dock ===== */
+.wf-stepper {
+  position: fixed;
+  left: 50%;
+  bottom: 38px;
+  transform: translateX(-50%);
+  z-index: var(--z-drawer);
+  max-width: calc(100vw - 24px);
+  pointer-events: auto;
+}
+
+[data-ui-mode='explorer'] .wf-stepper {
+  display: none !important;
+}
+
+.wf-stepper-inner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 12px;
+  border-radius: 13px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.wf-stepper-inner::-webkit-scrollbar {
+  display: none;
+}
+
+.wf-stepper-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  padding: 3px 4px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.wf-stepper-brand:hover {
+  background: var(--bg-hover);
+}
+
+.wf-stepper-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+}
+
+.wf-stepper-title {
+  font-size: 12px;
+  font-weight: 650;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-stepper-counter {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+}
+
+.wf-stepper-divider {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.wf-stepper-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.wf-stepper-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.wf-stepper-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.wf-stepper-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  padding: 0 9px 0 6px;
+}
+
+.wf-stepper-pill.is-done:not(.is-active) {
+  border-color: rgba(74, 222, 128, 0.42);
+  color: var(--emerald);
+}
+
+.wf-stepper-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.wf-stepper-pill.is-active .wf-stepper-num {
+  background: var(--gold);
+  color: #090a0d;
+}
+
+.wf-stepper-step-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.wf-stepper-conn {
+  display: inline-block;
+  width: 10px;
+  height: 1.5px;
+  background: var(--border-strong);
+  border-radius: 1px;
+  flex-shrink: 0;
+}
+
+.wf-stepper-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wf-stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  border: 1px solid var(--border-strong);
+  transition: background 140ms ease, filter 140ms ease;
+}
+
+.wf-stepper-btn-ghost {
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+}
+
+.wf-stepper-btn-ghost:hover {
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+}
+
+.wf-stepper-btn-primary {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: #090a0d;
+}
+
+.wf-stepper-btn-primary:hover {
+  filter: brightness(1.08);
+}
+
+.wf-stepper-btn-primary.is-complete {
+  background: var(--emerald);
+  border-color: var(--emerald);
+  color: #06210f;
+}
+
+.wf-stepper-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.wf-stepper-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+}
+
+/* Light Alabaster High-Contrast Parity (WCAG AAA) */
+[data-theme='light'] .wf-stepper-btn-primary,
+[data-theme='light'] .wf-stepper-pill.is-active .wf-stepper-num {
+  color: #ffffff;
+}
+
+[data-theme='light'] .wf-stepper-btn-primary.is-complete {
+  background: #15803d;
+  border-color: #15803d;
+  color: #ffffff;
+}
+
+[data-theme='light'] .wf-stepper-pill.is-done:not(.is-active) {
+  color: #15803d;
+  border-color: rgba(21, 128, 61, 0.42);
+}
+
+[data-theme='light'] .wf-stepper-inner {
+  background: rgba(255, 255, 253, 0.94);
+  border-color: rgba(17, 19, 24, 0.22);
+}
+
+@media (max-width: 1060px) {
+  .wf-stepper-title {
+    max-width: 150px;
+  }
+  .wf-stepper-step-name {
+    max-width: 110px;
+  }
+}

@@ -1,3 +1,4 @@
+import '../styles/analysis-view.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   API_BASE,

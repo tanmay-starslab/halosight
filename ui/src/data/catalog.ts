@@ -13,7 +13,7 @@ import type {
   TransferPresetId,
 } from '../types';
 
-export const APP_VERSION = '0.6.0';
+export const APP_VERSION = '0.8.0';
 
 export const EMISSION_LINES_12: EmissionLineSpec[] = [
   { id: 'Ha_6563', label: 'Hα 6563 Å', short: 'Hα', wave_a: 6562.81, band: 'Optical', sb_min: -21.5, sb_max: -14.5, colormap: 'inferno' },
