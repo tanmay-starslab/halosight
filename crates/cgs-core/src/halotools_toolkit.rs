@@ -582,13 +582,46 @@ fn hmf_and_bias(sigma: f64, z: f64, model: HaloModelFamily) -> (f64, f64) {
     }
 }
 
-/// Dutton & Maccio (2014) $c_{200}(M, z)$ concentration-mass relation (M in $h^{-1} M_\odot$, calibrated for $z \in [0, 5]$).
+/// Dutton & Maccio (2014) $c_{200c}(M, z)$ concentration-mass relation (M in $h^{-1} M_\odot$, calibrated for $z \in [0, 5]$).
 fn dutton_maccio_c200(m_msun_h: f64, z: f64) -> f64 {
     let z_eff = if z.is_finite() { z.clamp(0.0, 5.0) } else { 0.0 };
     let a = 0.520 + (0.905 - 0.520) * (-0.617 * z_eff.powf(1.21)).exp();
     let b = (-0.101 + 0.026 * z_eff).min(0.0);
     let log10_c = a + b * (m_msun_h.max(1.0) / 1e12).log10();
     10.0_f64.powf(log10_c).clamp(2.0, 25.0)
+}
+
+/// Convert NFW concentration from $c_{200c}$ (relative to $200\rho_{\rm crit}$) to
+/// $c_{200m}$ (relative to $200\rho_m = 200\Omega_m(z)\rho_{\rm crit}$) via Hu & Kravtsov (2003,
+/// ApJ 584, 702, Appendix C):
+/// $$f_{\rm NFW}(c_{200m}) / c_{200m}^3 = \Omega_m(z) \, f_{\rm NFW}(c_{200c}) / c_{200c}^3$$
+/// where $f_{\rm NFW}(c) = \ln(1 + c) - c / (1 + c)$.
+fn convert_c200c_to_c200m_hu_kravtsov(c200c: f64, omega_m_z: f64) -> f64 {
+    let c_in = c200c.max(1.0e-3);
+    let om = omega_m_z.clamp(1.0e-3, 1.0);
+    if (1.0 - om).abs() < 1.0e-12 {
+        return c_in;
+    }
+    let f_nfw = |c: f64| -> f64 { (1.0 + c).ln() - c / (1.0 + c) };
+    let target = om * f_nfw(c_in) / (c_in * c_in * c_in);
+    let target_ln = target.ln();
+
+    // Since g(c) = f_NFW(c) / c^3 is strictly decreasing in c and om <= 1, c200m >= c200c.
+    // Solve ln g(c) = ln(target) via Newton-Raphson in c, starting from c_in * om^(-1/3).
+    let mut c = c_in * om.powf(-1.0 / 3.0);
+    for _ in 0..16 {
+        let f = f_nfw(c);
+        let g = f / (c * c * c);
+        let err = g.ln() - target_ln;
+        if err.abs() < 1.0e-13 {
+            break;
+        }
+        // d(ln g)/dc = (c / (1 + c)^2) / f - 3 / c
+        let dln_g_dc = (c / ((1.0 + c) * (1.0 + c))) / f - 3.0 / c;
+        let step = err / dln_g_dc;
+        c = (c - step).max(c_in * 0.5);
+    }
+    c
 }
 
 /// Sine and Cosine integrals $(\mathrm{Si}(x), \mathrm{Ci}(x))$ for $x > 0$.
@@ -848,6 +881,8 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     let growth_d_z = linear_growth_factor(req.redshift, req.omega_m);
     let plin_grid = LinearPowerGrid::build(req, growth_d_z);
     let rho_m0 = req.omega_m * RHO_CRIT_0; // h^2 M_sun / Mpc^3 -> mass in h^-1 M_sun gives R in h^-1 Mpc
+    let zp1_3 = (1.0 + req.redshift).powi(3);
+    let omega_m_z = (req.omega_m * zp1_3) / (req.omega_m * zp1_3 + (1.0 - req.omega_m));
 
     // 1. Dense halo mass grid: log10(M / (h^-1 M_sun)) in [10.0, 15.6]
     let n_m = 141usize;
@@ -907,7 +942,8 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         } else {
             sat_cond
         };
-        let c200 = dutton_maccio_c200(m_arr[i], req.redshift) * req.sat_conc_ratio;
+        let c200c = dutton_maccio_c200(m_arr[i], req.redshift);
+        let c200 = convert_c200c_to_c200m_hu_kravtsov(c200c, omega_m_z) * req.sat_conc_ratio;
 
         n_cen_arr.push(nc);
         sat_cond_arr.push(sat_cond);
@@ -1628,5 +1664,32 @@ mod tests {
             assert!(err_1h <= 1e-12, "wp_1h mismatch at rp={rp}: rel={err_1h}");
             assert!(err_2h <= 1e-12, "wp_2h mismatch at rp={rp}: rel={err_2h}");
         }
+    }
+
+    #[test]
+    fn hu_kravtsov_c200c_to_c200m_satisfies_exact_nfw_overdensity_identity() {
+        // Hu & Kravtsov (2003, ApJ 584, 702, Appendix C):
+        // f_NFW(c_200m) / c_200m^3 = Omega_m(z) * f_NFW(c_200c) / c_200c^3
+        let f_nfw = |c: f64| -> f64 { (1.0 + c).ln() - c / (1.0 + c) };
+        let c200c = 8.0;
+        let omega_m0 = 0.315;
+        let c200m = convert_c200c_to_c200m_hu_kravtsov(c200c, omega_m0);
+
+        let lhs = f_nfw(c200m) / c200m.powi(3);
+        let rhs = omega_m0 * f_nfw(c200c) / c200c.powi(3);
+        let rel_err = (lhs - rhs).abs() / rhs;
+        assert!(
+            rel_err < 1.0e-11,
+            "Hu & Kravtsov (2003) identity violated: c200m={c200m:.6}, rel_err={rel_err:.3e}"
+        );
+        // At z = 0 (Omega_m = 0.315), c_200c = 8.0 converts to c_200m ~ 12.83 (~1.6x higher)
+        assert!(
+            (c200m - 12.83).abs() < 0.15,
+            "Expected c_200m ~ 12.83 for c_200c=8.0 at Omega_m=0.315, got {c200m:.4}"
+        );
+
+        // At high redshift (Omega_m(z) -> 1), c_200m must converge to c_200c
+        let c_high_z = convert_c200c_to_c200m_hu_kravtsov(c200c, 1.0);
+        assert!((c_high_z - c200c).abs() < 1.0e-12);
     }
 }

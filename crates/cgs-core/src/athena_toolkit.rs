@@ -1641,7 +1641,9 @@ fn simulate_2d(
         }
 
         // Dedner GLM hyperbolic/parabolic div(B) cleaning with CFL-safe wave speed ch
-        let ch = cfg.cfl / (dt * (1.0 / dx + 1.0 / dy));
+        // computed from the unclipped maximum characteristic rate so ch stays bounded
+        // when the final timestep is clipped to t_end - t.
+        let ch = max_rate / (1.0 / dx + 1.0 / dy);
         glm_clean_div_b_2d(
             &mut grid,
             &mut psi,
@@ -2694,5 +2696,40 @@ mod tests {
             assert!((grid_fast[idx].e - grid_ref[idx].e).abs() < 1e-13);
             assert!((psi_fast[idx] - psi_ref[idx]).abs() < 1e-13);
         }
+    }
+
+    #[test]
+    fn glm_wave_speed_does_not_diverge_on_tiny_clipped_final_timestep() {
+        // Run 1 full step to find the natural timestep, then run to t_end = time_reached + 1e-12
+        // so the final timestep is clipped to 1e-12. With ch computed from unclipped max_rate,
+        // the solution must remain finite and continuous with the 1-step state (no 1/dt blow-up).
+        let base_cfg = AthenaRunRequest {
+            preset: AthenaProblemPreset::KelvinHelmholtz,
+            nx: 24,
+            ny: 24,
+            gamma: 5.0 / 3.0,
+            cfl: 0.4,
+            t_end: 0.5,
+            max_steps: 1,
+            b0: 0.25,
+            ..AthenaRunRequest::default()
+        };
+        let (_, _, one_step) = simulate_2d(&base_cfg);
+        assert_eq!(one_step.steps_taken, 1);
+        let tiny_tail_cfg = AthenaRunRequest {
+            t_end: one_step.time_reached + 1.0e-12,
+            max_steps: 5,
+            ..base_cfg
+        };
+        let (_, _, clipped) = simulate_2d(&tiny_tail_cfg);
+        assert!(clipped.energy_rel_error.is_finite());
+        assert!(clipped.max_div_b.is_finite());
+        assert!(clipped.magnetic_energy.is_finite());
+        let rel_me_jump = (clipped.magnetic_energy - one_step.magnetic_energy).abs()
+            / one_step.magnetic_energy.abs().max(1e-12);
+        assert!(
+            rel_me_jump < 1.0e-6,
+            "Tiny clipped final dt=1e-12 must not cause O(CFL) jump in magnetic energy: rel_jump={rel_me_jump:.3e}"
+        );
     }
 }
