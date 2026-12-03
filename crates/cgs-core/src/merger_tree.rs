@@ -650,24 +650,26 @@ pub fn build_assembly_history_from_raw(
     let root_subfind_id = payload.root_subfind_id.unwrap_or(root_node.subfind_id);
     let root_snap = payload.root_snap.unwrap_or(root_node.snap_num);
 
-    // 1. Walk Main Progenitor Branch (MPB) via FirstProgenitorID
-    let mut mpb_indices: Vec<usize> = Vec::new();
-    let mut mpb_id_set: HashSet<i64> = HashSet::new();
+    // 1. Walk Main Progenitor Branch (MPB) via FirstProgenitorID (single hash lookup per step)
+    let init_mpb_cap = nodes.len().min(100);
+    let mut mpb_indices: Vec<usize> = Vec::with_capacity(init_mpb_cap);
+    let mut mpb_id_set: HashSet<i64> = HashSet::with_capacity(init_mpb_cap);
     let mut cur_id = root_subhalo_id;
-    while cur_id >= 0 {
-        let Some(&idx) = id_to_idx.get(&cur_id) else {
-            break;
-        };
+    let mut cur_idx = root_idx;
+    loop {
         if !mpb_id_set.insert(cur_id) {
             break;
         }
-        mpb_indices.push(idx);
-        let next_fp = nodes[idx].first_progenitor_id;
-        if next_fp >= 0 && id_to_idx.contains_key(&next_fp) {
-            cur_id = next_fp;
-        } else {
-            break;
+        mpb_indices.push(cur_idx);
+        let next_fp = nodes[cur_idx].first_progenitor_id;
+        if next_fp >= 0 {
+            if let Some(&next_idx) = id_to_idx.get(&next_fp) {
+                cur_id = next_fp;
+                cur_idx = next_idx;
+                continue;
+            }
         }
+        break;
     }
 
     // Fallback for MPB-only HDF5 files that omit FirstProgenitorID links: treat all rows ordered by snap_num desc as MPB
@@ -681,7 +683,7 @@ pub fn build_assembly_history_from_raw(
     }
 
     // Also index children by descendant_id as a fallback if NextProgenitorID is missing
-    let mut children_by_desc: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut children_by_desc: HashMap<i64, Vec<i64>> = HashMap::with_capacity(nodes.len());
     for n in &nodes {
         if n.descendant_id >= 0 {
             children_by_desc
@@ -795,9 +797,22 @@ pub fn build_assembly_history_from_raw(
         m.merger_id = i + 1;
     }
 
-    // 3. Build chronological MPB timeline (high-z -> z=0) + cumulative SMBH feedback energies
+    // 3. Build chronological MPB timeline (high-z -> z=0) + cumulative SMBH feedback energies.
+    // Fast-path O(N) reverse when `mpb_indices` is already descending in `snap_num` (standard SubLink order).
     let mut mpb_chrono_indices = mpb_indices.clone();
-    mpb_chrono_indices.sort_by_key(|&idx| nodes[idx].snap_num);
+    let is_strictly_desc = mpb_chrono_indices
+        .windows(2)
+        .all(|w| nodes[w[0]].snap_num > nodes[w[1]].snap_num);
+    if is_strictly_desc {
+        mpb_chrono_indices.reverse();
+    } else {
+        mpb_chrono_indices.sort_by_key(|&idx| nodes[idx].snap_num);
+    }
+
+    const MSUN_C2_ERG: f64 = MSUN_CGS * C_CGS * C_CGS;
+    const KIN_ENERGY_COEFF: f64 = TNG_BH_KIN_COUPLING * MSUN_C2_ERG;
+    const THERM_ENERGY_COEFF: f64 = TNG_BH_THERM_COUPLING * TNG_BH_RADIATIVE_EFF * MSUN_C2_ERG;
+    const EDDINGTON_OVER_EPS_R: f64 = EDDINGTON_PREFACTOR / TNG_BH_RADIATIVE_EFF;
 
     let mut mpb: Vec<MpbPoint> = Vec::with_capacity(mpb_chrono_indices.len());
     let mut running_exsitu = 0.0_f64;
@@ -828,7 +843,7 @@ pub fn build_assembly_history_from_raw(
 
         let mbh = clean_nonneg(n.mbh_msun);
         let mdot_bh = clean_nonneg(n.mdot_bh_msun_yr);
-        let mdot_edd = eddington_mdot_msun_yr(mbh, TNG_BH_RADIATIVE_EFF);
+        let mdot_edd = mbh * EDDINGTON_OVER_EPS_R;
         let lambda_edd = if mdot_edd > 0.0 {
             mdot_bh / mdot_edd
         } else {
@@ -842,12 +857,11 @@ pub fn build_assembly_history_from_raw(
         prev_t_lb = Some(t_lb);
 
         let is_kinetic = mbh > 1.0e7 && chi > 0.0 && lambda_edd < chi;
-        let dm_cgs = mdot_bh * dt_yr * MSUN_CGS;
-        let energy_base = dm_cgs * C_CGS * C_CGS;
+        let dm_msun = mdot_bh * dt_yr;
         if is_kinetic {
-            running_egy_kin += TNG_BH_KIN_COUPLING * energy_base;
+            running_egy_kin += KIN_ENERGY_COEFF * dm_msun;
         } else {
-            running_egy_therm += TNG_BH_THERM_COUPLING * TNG_BH_RADIATIVE_EFF * energy_base;
+            running_egy_therm += THERM_ENERGY_COEFF * dm_msun;
         }
 
         let cum_therm = n
@@ -1022,19 +1036,24 @@ pub fn build_assembly_history_from_raw(
         }
     }
 
-    // 5. Compute cosmic milestones & summary metadata
-    let n_major_mergers = mergers
-        .iter()
-        .filter(|m| m.classification == MergerClass::Major)
-        .count();
-    let n_minor_mergers = mergers
-        .iter()
-        .filter(|m| m.classification == MergerClass::Minor)
-        .count();
-    let last_major = mergers
-        .iter()
-        .filter(|m| m.classification == MergerClass::Major)
-        .min_by(|a, b| a.t_lb_gyr.total_cmp(&b.t_lb_gyr));
+    // 5. Compute cosmic milestones & summary metadata (single pass over mergers)
+    let mut n_major_mergers = 0usize;
+    let mut n_minor_mergers = 0usize;
+    let mut last_major: Option<&MergerEvent> = None;
+    for m in &mergers {
+        match m.classification {
+            MergerClass::Major => {
+                n_major_mergers += 1;
+                if last_major.is_none_or(|prev| m.t_lb_gyr.total_cmp(&prev.t_lb_gyr).is_lt()) {
+                    last_major = Some(m);
+                }
+            }
+            MergerClass::Minor => {
+                n_minor_mergers += 1;
+            }
+            MergerClass::Mini => {}
+        }
+    }
 
     let kinetic_switch = detect_kinetic_switch_epoch(&mpb);
     let quenching = detect_quenching_epoch(&mpb);
@@ -1121,6 +1140,12 @@ fn assemble_demo_tree(
 ) -> AssemblyHistory {
     let mut nodes: Vec<RawSublinkNode> = mpb_raw;
     let n_mpb = nodes.len();
+    let extra_nodes: usize = merger_specs
+        .iter()
+        .filter(|s| s.merge_snap_idx > 0 && s.merge_snap_idx < n_mpb)
+        .map(|s| s.branch_len.min(s.merge_snap_idx) + usize::from(s.with_sub_branch))
+        .sum();
+    nodes.reserve(extra_nodes);
 
     // Link MPB FirstProgenitorID / DescendantID (nodes are chronological: index 0 = earliest snap, n_mpb-1 = root)
     for i in 0..n_mpb {
@@ -1134,7 +1159,7 @@ fn assemble_demo_tree(
 
     let mut next_node_id: i64 = 10_000_000;
     // Map from fp_index -> tail of NextProgenitorID linked list
-    let mut sibling_tail_idx: HashMap<usize, usize> = HashMap::new();
+    let mut sibling_tail_idx: HashMap<usize, usize> = HashMap::with_capacity(merger_specs.len());
 
     for spec in merger_specs {
         if spec.merge_snap_idx == 0 || spec.merge_snap_idx >= n_mpb {
@@ -1965,6 +1990,73 @@ mod tests {
                 let naive_r = 2.0 * (ms / 1e10).powf(0.25);
                 assert!((fast_r - naive_r).abs() / naive_r <= 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn test_merger_tree_batch66_golden_parity() {
+        for preset in ["mw_starforming", "quenched_elliptical", "cluster_bcg"] {
+            let hist = build_demo_assembly_history(preset).unwrap();
+            // Verify chronological MPB ordering and exact cumulative SMBH energy parity vs direct formula
+            assert!(hist.mpb.windows(2).all(|w| w[0].snap_num <= w[1].snap_num));
+            let mut ref_therm = 0.0_f64;
+            let mut ref_kin = 0.0_f64;
+            let mut prev_t_lb: Option<f64> = None;
+            for p in &hist.mpb {
+                let mdot_edd_ref = eddington_mdot_msun_yr(p.mbh_msun, TNG_BH_RADIATIVE_EFF);
+                let lam_ref = if mdot_edd_ref > 0.0 {
+                    p.mdot_bh_msun_yr / mdot_edd_ref
+                } else {
+                    0.0
+                };
+                assert!((p.eddington_ratio - lam_ref).abs() / lam_ref.max(1e-30) <= 1.0e-12);
+                let dt_yr = prev_t_lb
+                    .map(|pt| (pt - p.lookback_gyr).max(0.02) * 1.0e9)
+                    .unwrap_or(1.5e8);
+                prev_t_lb = Some(p.lookback_gyr);
+                let dm_cgs = p.mdot_bh_msun_yr * dt_yr * MSUN_CGS;
+                let e_base = dm_cgs * C_CGS * C_CGS;
+                if p.mbh_msun > 1.0e7 && p.chi_kin_threshold > 0.0 && lam_ref < p.chi_kin_threshold {
+                    ref_kin += TNG_BH_KIN_COUPLING * e_base;
+                } else {
+                    ref_therm += TNG_BH_THERM_COUPLING * TNG_BH_RADIATIVE_EFF * e_base;
+                }
+                assert!(
+                    (p.cum_egy_therm_erg - ref_therm).abs() / ref_therm.max(1.0) <= 1.0e-12,
+                    "thermal energy parity mismatch for {preset}"
+                );
+                assert!(
+                    (p.cum_egy_kin_erg - ref_kin).abs() / ref_kin.max(1.0) <= 1.0e-12,
+                    "kinetic energy parity mismatch for {preset}"
+                );
+            }
+
+            // Verify fused single-pass merger counts & last_major match independent filters
+            let ref_major = hist
+                .mergers
+                .iter()
+                .filter(|m| m.classification == MergerClass::Major)
+                .count();
+            let ref_minor = hist
+                .mergers
+                .iter()
+                .filter(|m| m.classification == MergerClass::Minor)
+                .count();
+            let ref_last_major = hist
+                .mergers
+                .iter()
+                .filter(|m| m.classification == MergerClass::Major)
+                .min_by(|a, b| a.t_lb_gyr.total_cmp(&b.t_lb_gyr));
+            assert_eq!(hist.meta.n_major_mergers, ref_major);
+            assert_eq!(hist.meta.n_minor_mergers, ref_minor);
+            assert_eq!(
+                hist.meta.last_major_merger_t_lb_gyr,
+                ref_last_major.map(|m| m.t_lb_gyr)
+            );
+            assert_eq!(
+                hist.meta.last_major_merger_z,
+                ref_last_major.map(|m| m.redshift)
+            );
         }
     }
 }

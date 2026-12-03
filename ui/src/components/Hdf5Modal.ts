@@ -1,3 +1,4 @@
+import '../styles/palette-card-shell.css';
 import '../styles/hdf5-modal.css';
 import '../styles/local-survey-control.css';
 import { bindRovingTablist } from '../lib/rovingTablist';

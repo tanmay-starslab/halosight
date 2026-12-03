@@ -718,11 +718,15 @@ impl DiskbbPrepared {
         let d_ln = (ln_max - ln_min) / (DISKBB_N_QUAD as f64);
 
         let mut nodes = [(0.0, 0.0); DISKBB_N_QUAD];
-        for (i, slot) in nodes.iter_mut().enumerate() {
-            let ln_t = ln_min + (i as f64 + 0.5) * d_ln;
-            // Weight: (T / T_in)^(-11/3) * (dT / T_in) = (T / T_in)^(-8/3) d(ln T)
-            let weight = ((ln_t - ln_max) * (-8.0 / 3.0)).exp() * d_ln;
-            *slot = ((-ln_t).exp(), weight);
+        let ln_t0 = ln_min + 0.5 * d_ln;
+        let inv_t_step = (-d_ln).exp();
+        let weight_step = ((-8.0 / 3.0) * d_ln).exp();
+        let mut inv_t = (-ln_t0).exp();
+        let mut weight = ((ln_t0 - ln_max) * (-8.0 / 3.0)).exp() * d_ln;
+        for slot in &mut nodes {
+            *slot = (inv_t, weight);
+            inv_t *= inv_t_step;
+            weight *= weight_step;
         }
 
         Self {
@@ -809,14 +813,17 @@ pub fn build_energy_grid(num_bins: usize) -> (Vec<f64>, Vec<f64>) {
     let ln_min = ENERGY_MIN_KEV.ln();
     let ln_max = ENERGY_MAX_KEV.ln();
     let step = (ln_max - ln_min) / (n as f64);
+    let r_step = step.exp();
+    let sqrt_r_step = (0.5 * step).exp();
 
     let mut centers = Vec::with_capacity(n);
     let mut widths = Vec::with_capacity(n);
-    for i in 0..n {
-        let e_lo = (ln_min + (i as f64) * step).exp();
-        let e_hi = (ln_min + ((i + 1) as f64) * step).exp();
-        centers.push((e_lo * e_hi).sqrt());
+    let mut e_lo = ENERGY_MIN_KEV;
+    for _ in 0..n {
+        let e_hi = e_lo * r_step;
+        centers.push(e_lo * sqrt_r_step);
         widths.push(e_hi - e_lo);
+        e_lo = e_hi;
     }
     (centers, widths)
 }
@@ -912,8 +919,9 @@ impl RmfMatrix {
             let lo = self.col_lo[j];
             let start = self.col_offsets[j];
             let end = self.col_offsets[j + 1];
-            for (k, &w) in self.weights[start..end].iter().enumerate() {
-                out[lo + k] += r * w;
+            let len = end - start;
+            for (dst, &w) in out[lo..lo + len].iter_mut().zip(&self.weights[start..end]) {
+                *dst += r * w;
             }
         }
     }
@@ -944,12 +952,32 @@ pub fn fold_model_spectrum(
     let mut raw_disk = Vec::with_capacity(n);
     let mut raw_tot = Vec::with_capacity(n);
 
+    let has_pl = params.pl_norm > 0.0;
     for i in 0..n {
         let e = energies[i];
         let trans = phabs_transmission(e, params.nh_1e22);
-        let f_apec = trans * apec_prep.eval(e);
-        let f_pl = trans * powerlaw_photon_flux(e, params.pl_gamma, params.pl_norm);
-        let f_disk = trans * disk_prep.eval(e);
+        let (f_apec, f_pl) = if e > 0.0 {
+            let ln_e = e.ln();
+            let inv_e = 1.0 / e;
+            let apec_v = if apec_prep.active {
+                trans * apec_prep.eval_with_ln_inv(e, ln_e, inv_e)
+            } else {
+                0.0
+            };
+            let pl_v = if has_pl {
+                trans * params.pl_norm * (-params.pl_gamma * ln_e).exp()
+            } else {
+                0.0
+            };
+            (apec_v, pl_v)
+        } else {
+            (0.0, 0.0)
+        };
+        let f_disk = if disk_prep.active {
+            trans * disk_prep.eval(e)
+        } else {
+            0.0
+        };
         let a = arf[i];
         raw_apec.push(f_apec * a);
         raw_pl.push(f_pl * a);
@@ -1037,23 +1065,38 @@ pub fn compute_band_fluxes(params: XspecModelParams) -> XspecBandFluxes {
         let ln_hi = e_hi.ln();
         let step = (ln_hi - ln_lo) / (N_STEPS as f64);
         let r_step = step.exp();
+        let inv_r_step = 1.0 / r_step;
         let sqrt_r_step = (0.5 * step).exp();
+        let pl_step = if has_pl {
+            (-params.pl_gamma * step).exp()
+        } else {
+            1.0
+        };
         let mut e0 = e_lo;
         let mut ln_em = ln_lo + 0.5 * step;
+        let mut inv_em = 1.0 / (e_lo * sqrt_r_step);
+        let mut f_pl = if has_pl {
+            params.pl_norm * (-params.pl_gamma * ln_em).exp()
+        } else {
+            0.0
+        };
         let mut flux_unabs = 0.0;
         let mut flux_abs = 0.0;
         for _ in 0..N_STEPS {
             let e1 = e0 * r_step;
             let em = e0 * sqrt_r_step;
             let de = e1 - e0;
-            let inv_em = 1.0 / em;
-            let f_pl = if has_pl {
-                params.pl_norm * (-params.pl_gamma * ln_em).exp()
+            let f_apec = if apec_prep.active {
+                apec_prep.eval_with_ln_inv(em, ln_em, inv_em)
             } else {
                 0.0
             };
-            let f_unabs =
-                apec_prep.eval_with_ln_inv(em, ln_em, inv_em) + f_pl + disk_prep.eval(em);
+            let f_disk = if disk_prep.active {
+                disk_prep.eval(em)
+            } else {
+                0.0
+            };
+            let f_unabs = f_apec + f_pl + f_disk;
             let em_de = em * de;
             flux_unabs += em_de * f_unabs;
             if compute_abs {
@@ -1066,6 +1109,8 @@ pub fn compute_band_fluxes(params: XspecModelParams) -> XspecBandFluxes {
             }
             e0 = e1;
             ln_em += step;
+            inv_em *= inv_r_step;
+            f_pl *= pl_step;
         }
         (flux_unabs * KEV_TO_ERG, flux_abs * KEV_TO_ERG)
     };
@@ -1227,6 +1272,7 @@ pub fn fit_xspec_model(
     let ln_energies: Vec<f64> = energies.iter().map(|&e| e.max(1e-30).ln()).collect();
     let inv_energies: Vec<f64> = energies.iter().map(|&e| 1.0 / e.max(1e-30)).collect();
     let width_exp: Vec<f64> = widths.iter().map(|&w| w * exposure_s).collect();
+    let obs_pos: Vec<f64> = obs_counts.iter().map(|&d| d.max(0.0)).collect();
     let mut raw_tot = vec![0.0_f64; n];
     let mut rate_buf = vec![0.0_f64; n];
 
@@ -1236,6 +1282,8 @@ pub fn fit_xspec_model(
         let disk_prep = DiskbbPrepared::new(p.diskbb_tin_kev, p.diskbb_norm);
         let has_pl = p.pl_norm > 0.0;
         let has_nh = p.nh_1e22 > 0.0;
+        let has_apec = apec_prep.active;
+        let has_disk = disk_prep.active;
 
         for i in 0..n {
             let e = energies[i];
@@ -1249,31 +1297,34 @@ pub fn fit_xspec_model(
             } else {
                 0.0
             };
-            let f_tot = apec_prep.eval_with_ln_inv(e, ln_energies[i], inv_energies[i])
-                + f_pl
-                + disk_prep.eval(e);
-            raw_tot[i] = trans * f_tot * arf[i];
+            let f_apec = if has_apec {
+                apec_prep.eval_with_ln_inv(e, ln_energies[i], inv_energies[i])
+            } else {
+                0.0
+            };
+            let f_disk = if has_disk { disk_prep.eval(e) } else { 0.0 };
+            raw_tot[i] = trans * (f_apec + f_pl + f_disk) * arf[i];
         }
         rmf.convolve_into(&raw_tot, &mut rate_buf);
 
         match statistic {
             FitStatistic::Cstat => {
-                let mut c_stat = 0.0;
+                let mut half_c_stat = 0.0;
                 for i in 0..n {
-                    let d_pos = obs_counts[i].max(0.0);
+                    let d_pos = obs_pos[i];
                     let m = (rate_buf[i] * width_exp[i]).max(1.0e-30);
                     if d_pos > 0.0 {
-                        c_stat += 2.0 * (m - d_pos + d_pos * (d_pos / m).ln());
+                        half_c_stat += m - d_pos + d_pos * (d_pos / m).ln();
                     } else {
-                        c_stat += 2.0 * m;
+                        half_c_stat += m;
                     }
                 }
-                c_stat.max(0.0)
+                (2.0 * half_c_stat).max(0.0)
             }
             FitStatistic::Chi2 => {
                 let mut chi2 = 0.0;
                 for i in 0..n {
-                    let d_pos = obs_counts[i].max(0.0);
+                    let d_pos = obs_pos[i];
                     let m = (rate_buf[i] * width_exp[i]).max(1.0e-30);
                     let var = m.max(1.0e-12);
                     let diff = d_pos - m;
@@ -2190,5 +2241,75 @@ mod tests {
         let py = format_sherpa_py(params, XrayInstrument::XmmEpic, FitStatistic::Chi2);
         assert!(py.contains("ui.set_source(1, abs1 * (apec1 + pl1 + dbb1))"));
         assert!(py.ends_with("ui.plot_fit_ratio(1)"));
+    }
+
+    #[test]
+    fn test_wave108g_xspec_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Multiplicative build_energy_grid parity against direct exp/sqrt
+        let n = 120usize;
+        let (centers, widths) = build_energy_grid(n);
+        let ln_min = ENERGY_MIN_KEV.ln();
+        let step = (ENERGY_MAX_KEV.ln() - ln_min) / (n as f64);
+        for i in 0..n {
+            let e_lo = (ln_min + (i as f64) * step).exp();
+            let e_hi = (ln_min + ((i + 1) as f64) * step).exp();
+            let c_ref = (e_lo * e_hi).sqrt();
+            let w_ref = e_hi - e_lo;
+            assert!(rel(centers[i], c_ref) <= 1e-12, "center parity at i={i}");
+            assert!(rel(widths[i], w_ref) <= 1e-12, "width parity at i={i}");
+        }
+
+        // 2. DiskbbPrepared multiplicative node parity against direct exp quadrature
+        for &tin in &[0.08, 0.65, 1.45, 3.2] {
+            let norm = 85.0;
+            let prep = DiskbbPrepared::new(tin, norm);
+            let t_min = (0.05 * tin).max(1.0e-6).min(0.5 * tin);
+            let ln_t_min = t_min.ln();
+            let ln_t_max = tin.ln();
+            let d_ln = (ln_t_max - ln_t_min) / (DISKBB_N_QUAD as f64);
+            for &e in &[0.35, 1.2, 4.5, 8.8] {
+                let mut sum_ref = 0.0;
+                for k in 0..DISKBB_N_QUAD {
+                    let ln_t = ln_t_min + (k as f64 + 0.5) * d_ln;
+                    let w = ((ln_t - ln_t_max) * (-8.0 / 3.0)).exp() * d_ln;
+                    let x = e * (-ln_t).exp();
+                    if x <= 80.0 {
+                        sum_ref += w / x.exp_m1().max(1.0e-12);
+                    }
+                }
+                let ref_val = norm * DISKBB_XSPEC_PREFACTOR * e * e * sum_ref;
+                assert!(
+                    rel(prep.eval(e), ref_val) <= 1e-12,
+                    "diskbb parity at tin={tin}, e={e}"
+                );
+            }
+        }
+
+        // 3. fold_model_spectrum & RMF slice-zip convolution parity
+        let params = XspecModelParams {
+            nh_1e22: 0.35,
+            apec_kt_kev: 2.8,
+            apec_z_solar: 0.6,
+            apec_norm: 0.05,
+            pl_gamma: 1.9,
+            pl_norm: 0.012,
+            diskbb_tin_kev: 0.8,
+            diskbb_norm: 95.0,
+        };
+        let arf: Vec<f64> = centers
+            .iter()
+            .map(|&e| instrument_arf_cm2(XrayInstrument::ChandraAcis, e))
+            .collect();
+        let (tot, apec, pl, disk) =
+            fold_model_spectrum(params, XrayInstrument::ChandraAcis, &centers, &widths, &arf);
+        for i in 0..n {
+            let sum_comp = apec[i] + pl[i] + disk[i];
+            assert!(
+                rel(tot[i], sum_comp) <= 1e-12,
+                "folded component linearity mismatch at i={i}"
+            );
+        }
     }
 }
