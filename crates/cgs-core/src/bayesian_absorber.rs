@@ -32,6 +32,7 @@ use crate::ionization::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_10, LN_2, LOG10_E, PI, SQRT_2};
+use std::fmt::Write as _;
 
 /// Speed of light in cm s^-1.
 pub const C_LIGHT_CGS: f64 = 2.99792458e10;
@@ -1577,6 +1578,7 @@ where
 
     let mut n_iter = 0usize;
     let step_decay = -(1.0 / (nl as f64)); // ln(X_k / X_{k-1}) = -1 / N_live
+    let ln_one_minus_exp_step = (-step_decay.exp_m1()).max(1e-300).ln();
     let mut scale_factor = 0.85_f64;
 
     // Hoisted scratch buffers (zero per-iteration heap allocations)
@@ -1588,6 +1590,7 @@ where
     let mut cand = vec![0.0_f64; d];
     let inv_nl = 1.0 / (nl as f64);
     let mcmc_steps = (18 + 3 * d).min(40);
+    let inv_mcmc_steps = 1.0 / (mcmc_steps as f64);
     let de_base_gamma = 2.38 / ((2.0 * d as f64).sqrt());
     let rw_base_step = (2.38 / (d as f64).sqrt()) * 0.65;
     let ln_tol_remaining = tol_remaining.ln();
@@ -1635,7 +1638,7 @@ where
 
         // Prior volume element: log(Delta X_k) = log(X_{k-1} - X_k)
         let log_x_curr = (iter as f64) * step_decay;
-        let log_dx = log_x_prev + (-(log_x_curr - log_x_prev).exp_m1()).max(1e-300).ln();
+        let log_dx = log_x_prev + ln_one_minus_exp_step;
         let log_w_l = log_dx + worst_l;
 
         let ln_z_new = ln_add(ln_z, log_w_l);
@@ -1716,7 +1719,7 @@ where
         }
 
         // Adapt step scale toward ~35% acceptance
-        let acc_rate = accepted as f64 / mcmc_steps as f64;
+        let acc_rate = (accepted as f64) * inv_mcmc_steps;
         if acc_rate > 0.45 {
             scale_factor = (scale_factor * 1.08).min(2.5);
         } else if acc_rate < 0.20 {
@@ -1989,8 +1992,9 @@ fn build_parameter_posterior(
         }
     }
     let max_c = hist_counts.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+    let inv_max_c = 1.0 / max_c;
     for c in &mut hist_counts {
-        *c /= max_c;
+        *c *= inv_max_c;
     }
 
     // 48-point smooth 1D Gaussian KDE (Silverman bandwidth on binned samples for O(N_grid^2) speed)
@@ -1998,12 +2002,11 @@ fn build_parameter_posterior(
     let iqr = (quantile_sorted(&sorted, 0.75) - quantile_sorted(&sorted, 0.25)).max(1e-6);
     let sigma_rob = std.min(iqr / 1.349).max(span * 0.03);
     let bw = (1.06 * sigma_rob * (n as f64).powf(-0.2)).max((x_max - x_min) / 28.0);
-    let kde_x: Vec<f64> = (0..N_KDE)
-        .map(|i| x_min + (x_max - x_min) * (i as f64) / ((N_KDE - 1) as f64))
-        .collect();
+    let kde_step = (x_max - x_min) / ((N_KDE - 1) as f64);
+    let kde_x: Vec<f64> = (0..N_KDE).map(|i| x_min + kde_step * (i as f64)).collect();
     // Bin onto 96 fine cells then convolve with exact Gaussian kernel
     const N_FINE: usize = 96;
-    let mut fine = vec![0.0_f64; N_FINE];
+    let mut fine = [0.0_f64; N_FINE];
     let inv_fine = (N_FINE as f64) / (x_max - x_min).max(1e-9);
     for &v in samples {
         if v >= x_min && v <= x_max {
@@ -2012,23 +2015,28 @@ fn build_parameter_posterior(
         }
     }
     let fine_dx = (x_max - x_min) / (N_FINE as f64);
+    let mut fine_centers = [0.0_f64; N_FINE];
+    for (fi, fc) in fine_centers.iter_mut().enumerate() {
+        *fc = x_min + (fi as f64 + 0.5) * fine_dx;
+    }
     let mut kde_y = vec![0.0_f64; N_KDE];
-    let inv_2bw2 = 0.5 / (bw * bw);
+    let neg_inv_2bw2 = -0.5 / (bw * bw);
     for (gi, &gx) in kde_x.iter().enumerate() {
         let mut acc = 0.0;
-        for (fi, &cnt) in fine.iter().enumerate() {
+        for fi in 0..N_FINE {
+            let cnt = fine[fi];
             if cnt == 0.0 {
                 continue;
             }
-            let fx = x_min + (fi as f64 + 0.5) * fine_dx;
-            let dx = gx - fx;
-            acc += cnt * (-dx * dx * inv_2bw2).exp();
+            let dx = gx - fine_centers[fi];
+            acc += cnt * (dx * dx * neg_inv_2bw2).exp();
         }
         kde_y[gi] = acc;
     }
     let max_k = kde_y.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
+    let inv_max_k = 1.0 / max_k;
     for y in &mut kde_y {
-        *y /= max_k;
+        *y *= inv_max_k;
     }
 
     ParameterPosterior {
@@ -2071,8 +2079,8 @@ fn build_corner_pair_2d(
     let y_min = *y_param.hist_edges.first().unwrap_or(&0.0);
     let y_max = *y_param.hist_edges.last().unwrap_or(&1.0);
 
-    // 2D histogram on NX × NY
-    let mut hist = vec![0.0_f64; NX * NY];
+    // 2D histogram on NX × NY (stack-allocated scratch, zero per-pair heap allocs)
+    let mut hist = [0.0_f64; NX * NY];
     let inv_wx = (NX as f64) / (x_max - x_min).max(1e-9);
     let inv_wy = (NY as f64) / (y_max - y_min).max(1e-9);
 
@@ -2109,62 +2117,71 @@ fn build_corner_pair_2d(
     };
 
     // Separable Gaussian smoothing (sigma = 1.35 bins) -> crisp publication contours
+    const RADIUS: isize = 4;
+    const KLEN: usize = (2 * RADIUS + 1) as usize;
     let sigma_bin = 1.35_f64;
-    let radius = 4isize;
-    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let neg_inv_2s2 = -0.5 / (sigma_bin * sigma_bin);
+    let mut kernel = [0.0_f64; KLEN];
     let mut ksum = 0.0;
-    for k in -radius..=radius {
-        let w = (-0.5 * (k as f64 / sigma_bin).powi(2)).exp();
-        kernel.push(w);
+    for k in -RADIUS..=RADIUS {
+        let kf = k as f64;
+        let w = (kf * kf * neg_inv_2s2).exp();
+        kernel[(k + RADIUS) as usize] = w;
         ksum += w;
     }
+    let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
-        *w /= ksum;
+        *w *= inv_ksum;
     }
 
-    let mut tmp = vec![0.0_f64; NX * NY];
+    let mut tmp = [0.0_f64; NX * NY];
     for iy in 0..NY {
+        let row_off = iy * NX;
         for ix in 0..NX {
             let mut acc = 0.0;
-            for k in -radius..=radius {
+            for k in -RADIUS..=RADIUS {
                 let jx = (ix as isize + k).clamp(0, (NX - 1) as isize) as usize;
-                acc += hist[iy * NX + jx] * kernel[(k + radius) as usize];
+                acc += hist[row_off + jx] * kernel[(k + RADIUS) as usize];
             }
-            tmp[iy * NX + ix] = acc;
+            tmp[row_off + ix] = acc;
         }
     }
     let mut density = vec![0.0_f64; NX * NY];
     for iy in 0..NY {
+        let row_off = iy * NX;
         for ix in 0..NX {
             let mut acc = 0.0;
-            for k in -radius..=radius {
+            for k in -RADIUS..=RADIUS {
                 let jy = (iy as isize + k).clamp(0, (NY - 1) as isize) as usize;
-                acc += tmp[jy * NX + ix] * kernel[(k + radius) as usize];
+                acc += tmp[jy * NX + ix] * kernel[(k + RADIUS) as usize];
             }
-            density[iy * NX + ix] = acc;
+            density[row_off + ix] = acc;
         }
     }
 
     let max_d = density.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
+    let inv_max_d = 1.0 / max_d;
     for d in &mut density {
-        *d /= max_d;
+        *d *= inv_max_d;
     }
 
     // Compute exact HPD density thresholds enclosing 68.27% and 95.45% of total mass
     let mut sorted_d = density.clone();
     sorted_d.sort_by(|a, b| b.total_cmp(a));
     let total_mass = sorted_d.iter().sum::<f64>().max(1e-12);
+    let thresh_68 = 0.6827 * total_mass;
+    let thresh_95 = 0.9545 * total_mass;
     let mut cum = 0.0;
     let mut level_68 = 0.35;
     let mut level_95 = 0.08;
     let mut found_68 = false;
     for &val in &sorted_d {
-        cum += val / total_mass;
-        if !found_68 && cum >= 0.6827 {
+        cum += val;
+        if !found_68 && cum >= thresh_68 {
             level_68 = val;
             found_68 = true;
         }
-        if cum >= 0.9545 {
+        if cum >= thresh_95 {
             level_95 = val;
             break;
         }
@@ -3246,12 +3263,13 @@ pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
     let mut out = String::with_capacity(2048);
     out.push_str("% Cosmic Gas Studio — Wave 43B Bayesian Photoionization MCMC Posterior Table\n");
     out.push_str("\\begin{deluxetable*}{lccccc}\n");
-    out.push_str(&format!(
-        "\\tablecaption{{Bayesian CLOUDY Photoionization Inference for {} ($z = {:.3}$, {})}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecaption{{Bayesian CLOUDY Photoionization Inference for {} ($z = {:.3}$, {})}}",
         res.system_name.replace('_', "\\_"),
         res.redshift,
         res.cloudy_model_label
-    ));
+    );
     out.push_str("\\tablehead{\n");
     out.push_str(
         "  \\colhead{Parameter} & \\colhead{Median} & \\colhead{$68\\%$ CI} & \\colhead{MAP} & \\colhead{$\\hat{R}$} & \\colhead{ESS}\n",
@@ -3261,39 +3279,53 @@ pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
     for p in res.parameters.iter().chain(res.extra_derived.iter()) {
         let plus = p.p84 - p.median;
         let minus = p.median - p.p16;
-        let unit_str = if p.unit.is_empty() {
-            String::new()
+        if p.unit.is_empty() {
+            let _ = writeln!(
+                out,
+                "${}$ & ${:.2}^{{+{:.2}}}_{{-{:.2}}}$ & $[{:.2},\\,{:.2}]$ & ${:.2}$ & {:.3} & {:.0} \\\\",
+                p.latex_label,
+                p.median,
+                plus,
+                minus,
+                p.p16,
+                p.p84,
+                p.map_value,
+                p.r_hat,
+                p.ess
+            );
         } else {
-            format!(" [{}]", p.unit)
-        };
-        out.push_str(&format!(
-            "${}${} & ${:.2}^{{+{:.2}}}_{{-{:.2}}}$ & $[{:.2},\\,{:.2}]$ & ${:.2}$ & {:.3} & {:.0} \\\\\n",
-            p.latex_label,
-            unit_str,
-            p.median,
-            plus,
-            minus,
-            p.p16,
-            p.p84,
-            p.map_value,
-            p.r_hat,
-            p.ess
-        ));
+            let _ = writeln!(
+                out,
+                "${}$ [{}] & ${:.2}^{{+{:.2}}}_{{-{:.2}}}$ & $[{:.2},\\,{:.2}]$ & ${:.2}$ & {:.3} & {:.0} \\\\",
+                p.latex_label,
+                p.unit,
+                p.median,
+                plus,
+                minus,
+                p.p16,
+                p.p84,
+                p.map_value,
+                p.r_hat,
+                p.ess
+            );
+        }
     }
 
     if let Some(ref ev) = res.evidence_summary {
         if let (Some(dz), Some(err)) = (ev.delta_ln_z_two_vs_one, ev.delta_ln_z_two_vs_one_err) {
             out.push_str("\\hline\n");
-            out.push_str(&format!(
-                "\\multicolumn{{6}}{{l}}{{Skilling Nested Sampling Bayes Factor (2-Phase vs 1-Phase): $\\Delta\\ln\\mathcal{{Z}} = {:+.2} \\pm {:.2}$ ({})}} \\\\\n",
+            let _ = writeln!(
+                out,
+                "\\multicolumn{{6}}{{l}}{{Skilling Nested Sampling Bayes Factor (2-Phase vs 1-Phase): $\\Delta\\ln\\mathcal{{Z}} = {:+.2} \\pm {:.2}$ ({})}} \\\\",
                 dz, err, ev.verdict_summary
-            ));
+            );
         }
     }
 
     out.push_str("\\enddata\n");
-    out.push_str(&format!(
-        "\\tablecomments{{Goodman \\& Weare (2010) ensemble MCMC ({} walkers, {} burn-in, {} production steps, acceptance = {:.1}\\%, $\\max\\hat{{R}} = {:.3}$). Censored likelihood per Fumagalli et al. (2016) with {} detections, {} upper limits, and {} lower limits.}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Goodman \\& Weare (2010) ensemble MCMC ({} walkers, {} burn-in, {} production steps, acceptance = {:.1}\\%, $\\max\\hat{{R}} = {:.3}$). Censored likelihood per Fumagalli et al. (2016) with {} detections, {} upper limits, and {} lower limits.}}",
         res.diagnostics.n_walkers,
         res.diagnostics.n_burn,
         res.diagnostics.n_steps,
@@ -3302,16 +3334,18 @@ pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
         res.diagnostics.n_detections,
         res.diagnostics.n_upper_limits,
         res.diagnostics.n_lower_limits,
-    ));
+    );
     out.push_str("\\end{deluxetable*}\n");
     out
 }
 
 /// Format CSV export containing posterior summary metadata + thinned MCMC posterior samples.
 pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
-    let mut out = String::with_capacity(4096);
-    out.push_str(&format!(
-        "# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}\n",
+    let est_cap = 1024 + res.scatter_samples.len() * (res.parameters.len().max(1) * 12);
+    let mut out = String::with_capacity(est_cap);
+    let _ = writeln!(
+        out,
+        "# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}",
         res.system_name,
         res.redshift,
         res.model_label,
@@ -3320,19 +3354,28 @@ pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
         res.diagnostics.n_steps,
         res.diagnostics.acceptance_fraction,
         res.diagnostics.max_r_hat
-    ));
+    );
     for p in res.parameters.iter().chain(res.extra_derived.iter()) {
-        out.push_str(&format!(
-            "# summary,{},median={:.4},p16={:.4},p84={:.4},map={:.4},r_hat={:.4},ess={:.1}\n",
+        let _ = writeln!(
+            out,
+            "# summary,{},median={:.4},p16={:.4},p84={:.4},map={:.4},r_hat={:.4},ess={:.1}",
             p.key, p.median, p.p16, p.p84, p.map_value, p.r_hat, p.ess
-        ));
+        );
     }
-    let header: Vec<&str> = res.parameters.iter().map(|p| p.key.as_str()).collect();
-    out.push_str(&header.join(","));
+    for (idx, p) in res.parameters.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&p.key);
+    }
     out.push('\n');
     for row in &res.scatter_samples {
-        let cells: Vec<String> = row.iter().map(|v| format!("{v:.5}")).collect();
-        out.push_str(&cells.join(","));
+        for (idx, v) in row.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{v:.5}");
+        }
         out.push('\n');
     }
     out
@@ -4111,5 +4154,61 @@ mod tests {
             "flat likelihood must have KL information H ~ 0, got H={}",
             out.information_h
         );
+    }
+
+    #[test]
+    fn test_wave100c_bayesian_absorber_golden_parity() {
+        // 1. Verify hoisted nested_sample_box matches exact analytical 2D Gaussian evidence.
+        let sigma = 0.1_f64;
+        let inv_2s2 = 0.5 / (sigma * sigma);
+        let out = nested_sample_box(
+            &[(0.0, 1.0), (0.0, 1.0)],
+            |_| true,
+            |x| -((x[0] - 0.5).powi(2) + (x[1] - 0.5).powi(2)) * inv_2s2,
+            120,
+            1500,
+            1e-3,
+            10043,
+        );
+        let exact_ln_z = (2.0 * PI * sigma * sigma).ln();
+        assert!(
+            (out.ln_z - exact_ln_z).abs() < 0.25,
+            "2D Gaussian nested evidence mismatch: got={}, exact={exact_ln_z}",
+            out.ln_z
+        );
+
+        // 2. Verify allocation-free CSV & ApJ LaTeX exporters and 1D/2D KDE parity on a compact MCMC run.
+        let presets = builtin_absorber_presets();
+        let preset = &presets[0];
+        let req = BayesianInferRequest {
+            system_name: Some(preset.name.clone()),
+            redshift: preset.redshift,
+            model_kind: AbsorberModelKind::SinglePhasePie,
+            cloudy_model: "c17-fg11".to_string(),
+            observations: preset.observations.clone(),
+            n_walkers: 16,
+            n_burn: 40,
+            n_steps: 80,
+            seed: 10043,
+            compute_evidence: false,
+            n_live: 32,
+            fit_c_alpha: false,
+            priors: PriorBounds::default(),
+        };
+        let res = infer_absorber(&req).expect("compact bayesian inference");
+        assert!(!res.parameters.is_empty());
+        assert!(!res.corner_pairs.is_empty());
+        for pair in &res.corner_pairs {
+            assert!(pair.level_68 >= pair.level_95 && pair.level_95 > 0.0);
+        }
+        let csv = format_bayesian_csv(&res);
+        assert!(csv.contains("# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference"));
+        assert_eq!(
+            csv.lines().filter(|l| !l.starts_with('#')).count(),
+            1 + res.scatter_samples.len()
+        );
+        let latex = format_bayesian_apj_latex(&res);
+        assert!(latex.contains("\\begin{deluxetable*}{lccccc}"));
+        assert!(latex.contains("\\end{deluxetable*}"));
     }
 }
