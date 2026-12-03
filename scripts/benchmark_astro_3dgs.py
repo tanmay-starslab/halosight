@@ -448,9 +448,18 @@ def load_hdf5_gas_particles(
         if hubble_param <= 0.0:
             raise ValueError(f"HubbleParam must be strictly positive, got {hubble_param}")
 
+        comoving_flag = _read_scalar_attr(attr_sources, ("ComovingIntegrationOn",), default=1.0)
+        is_comoving = comoving_flag is None or comoving_flag != 0.0
+
         redshift_attr = _read_scalar_attr(attr_sources, ("Redshift",), default=None)
         time_attr = _read_scalar_attr(attr_sources, ("Time", "ExpansionFactor"), default=None)
-        if redshift_attr is not None:
+        if not is_comoving:
+            # Isolated / non-comoving snapshots are already in physical code units:
+            # skip both expansion-factor (a) and little-h (1/h) scaling, and do not
+            # misinterpret simulation time `Time` as a cosmological scale factor.
+            redshift = redshift_attr if redshift_attr is not None else 0.0
+            scale_factor = 1.0
+        elif redshift_attr is not None:
             redshift = redshift_attr
             scale_factor = 1.0 / (1.0 + redshift) if (1.0 + redshift) > 0.0 else 1.0
         elif time_attr is not None and time_attr > 0.0:
@@ -460,25 +469,25 @@ def load_hdf5_gas_particles(
             redshift = 0.0
             scale_factor = 1.0
 
-        comoving_flag = _read_scalar_attr(attr_sources, ("ComovingIntegrationOn",), default=1.0)
-        effective_a = scale_factor if (comoving_flag is None or comoving_flag != 0.0) else 1.0
+        effective_a = scale_factor if is_comoving else 1.0
+        effective_h = hubble_param if is_comoving else 1.0
 
         unit_length_in_cm = _read_scalar_attr(
             attr_sources,
-            ("UnitLength_in_cm", "Unit length in cgs (U_L)"),
+            ("UnitLength_in_cm", "UnitLength_In_CGS", "Unit length in cgs (U_L)"),
             default=DEFAULT_UNIT_LENGTH_IN_CM,
         )
         unit_mass_in_g = _read_scalar_attr(
             attr_sources,
-            ("UnitMass_in_g", "Unit mass in cgs (U_M)"),
+            ("UnitMass_in_g", "UnitMass_In_CGS", "Unit mass in cgs (U_M)"),
             default=DEFAULT_UNIT_MASS_IN_G,
         )
         assert unit_length_in_cm is not None and unit_mass_in_g is not None
         if unit_length_in_cm <= 0.0 or unit_mass_in_g <= 0.0:
             raise ValueError("UnitLength_in_cm and UnitMass_in_g must be strictly positive")
 
-        length_scale_kpc = (unit_length_in_cm / KPC_IN_CM) * (effective_a / hubble_param)
-        mass_scale_msun = (unit_mass_in_g / MSUN_IN_G) / hubble_param
+        length_scale_kpc = (unit_length_in_cm / KPC_IN_CM) * (effective_a / effective_h)
+        mass_scale_msun = (unit_mass_in_g / MSUN_IN_G) / effective_h
 
         box_size_code = _read_scalar_attr(attr_sources, ("BoxSize",), default=None)
         box_size_kpc = (

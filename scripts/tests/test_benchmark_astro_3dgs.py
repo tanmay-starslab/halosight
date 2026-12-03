@@ -468,6 +468,44 @@ def test_cli_hdf5_mode_emits_valid_json_and_markdown(tmp_path: Path):
     assert "| 512 | 16x |" in md_text
 
 
+def test_load_hdf5_isolated_non_comoving_skips_a_and_h_scaling(tmp_path: Path):
+    h5py = pytest.importorskip("h5py")
+    snap = tmp_path / "snap_isolated_gizmo.hdf5"
+    rng = np.random.default_rng(88)
+    n_particles = 128
+    coords = rng.normal(0.0, 5.0, size=(n_particles, 3))
+    masses = rng.uniform(1.0e-6, 5.0e-6, size=n_particles)
+    hsml = rng.uniform(0.05, 0.3, size=n_particles)
+
+    with h5py.File(snap, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["BoxSize"] = 100.0
+        hdr.attrs["HubbleParam"] = 0.7
+        hdr.attrs["Time"] = 0.5  # physical simulation time, not expansion factor
+        hdr.attrs["UnitLength_in_cm"] = bench.KPC_IN_CM
+        hdr.attrs["UnitMass_in_g"] = 1.0e10 * bench.MSUN_IN_G
+
+        params = f.create_group("Parameters")
+        params.attrs["ComovingIntegrationOn"] = 0
+
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Coordinates", data=coords)
+        p0.create_dataset("Masses", data=masses)
+        p0.create_dataset("SmoothingLength", data=hsml)
+
+    ensemble, meta = bench.load_hdf5_gas_particles(snap, center=False)
+    assert meta.hubble_param == pytest.approx(0.7, rel=1.0e-12)
+    assert meta.scale_factor == pytest.approx(1.0, rel=1.0e-12)
+    assert meta.redshift == pytest.approx(0.0, abs=1.0e-12)
+    assert meta.length_scale_kpc == pytest.approx(1.0, rel=1.0e-12)
+    assert meta.mass_scale_msun == pytest.approx(1.0e10, rel=1.0e-12)
+    assert meta.box_size_kpc == pytest.approx(100.0, rel=1.0e-12)
+    np.testing.assert_allclose(ensemble.positions_kpc, coords, rtol=1.0e-12)
+    np.testing.assert_allclose(ensemble.weights_msun, masses * 1.0e10, rtol=1.0e-12)
+    expected_var = (hsml * bench.DEFAULT_HSML_TO_SIGMA) ** 2
+    np.testing.assert_allclose(ensemble.covariances_kpc2[:, 0, 0], expected_var, rtol=1.0e-12)
+
+
 def test_hdf5_mode_degrades_gracefully_without_h5py(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
     fake_snap = tmp_path / "missing_h5py.hdf5"
     fake_snap.write_bytes(b"")
