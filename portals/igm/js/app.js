@@ -532,7 +532,7 @@ function status() {
     rs !== srcOf(SRC) ? (rs === "trident" ? "Trident HM2012, ±R200c" : "THOR spectra") : "",
     e.window_truncated ? "gas beyond ±1500 km/s" : ""].filter(Boolean);
   st.innerHTML = [...extra, `<span class="sid">${esc(e.id)}</span>`].join("  ");
-  st.title = st.textContent;
+  st.dataset.tip = st.textContent;
 }
 
 /* ---------------- sightline servers ---------------- */
@@ -572,11 +572,11 @@ function discover(ms = 8000, fresh = false) { if (probing && !fresh) return prob
   probing = run; return run; }
 function backendFailed() { HEALTH = null; setTimeout(discover, 0); }
 function pill() { const p = $("#pill");
-  if (!API && !probedOnce) { p.dataset.state = "offline"; p.textContent = "probing"; p.title = "looking for a sightline server"; }
-  else if (!API) { p.dataset.state = "offline"; p.textContent = "offline"; p.title = PUBLIC ? "no sightline server answered: library sightlines only" : "this build has no public sightline server: library sightlines only"; }
+  if (!API && !probedOnce) { p.dataset.state = "offline"; p.textContent = "probing"; p.dataset.tip = "looking for a sightline server"; }
+  else if (!API) { p.dataset.state = "offline"; p.textContent = "offline"; p.dataset.tip = PUBLIC ? "no sightline server answered: library sightlines only" : "this build has no public sightline server: library sightlines only"; }
   else { const warm = !!HEALTH.warm; p.dataset.state = warm ? "live" : "warming";
     p.textContent = warm ? `live ${apiMs != null ? (apiMs / 1000).toFixed(1) + " s" : ""}`.trim() : "warming";
-    p.title = `${HEALTH.node || new URL(API).host}: queue ${HEALTH.queue?.queued ?? 0} queued, ${HEALTH.queue?.running ?? 0} running`; }
+    p.dataset.tip = `${HEALTH.node || new URL(API).host}: queue ${HEALTH.queue?.queued ?? 0} queued, ${HEALTH.queue?.running ?? 0} running`; }
   $("#dlpdf").disabled = false; }
 function renderBackends() { $("#backends").innerHTML = PROBES.length ? PROBES.map(p => `<span>${p.url === API ? "● " : "○ "}${esc(p.url)}  ${p.h ? (p.h.warm ? "warm" : "warming") + (p.h.node ? ", " + esc(p.h.node) : "") : esc(p.err)}</span>`).join("") : "<span>no candidate URLs</span>"; }
 async function mergeBackendCatalog() { if (!SRV()) return; const g0 = GAL;

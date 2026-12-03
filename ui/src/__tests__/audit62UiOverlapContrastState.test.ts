@@ -78,27 +78,17 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
       `Expected #v3d-subset-badge left >= 64px to clear .cgs-cam-preset-pill (56px), got ${subsetLeft}px`,
     );
 
-    assert.match(
-      viewport3dSrc,
-      /@media\s*\(max-height:\s*680px\)\s*\{\s*\.cgs-cam-preset-pill\s*\{[^}]*top:\s*clamp\(296px,\s*calc\(100%\s*-\s*172px\),\s*374px\);/,
-      'Viewport3D.ts must clamp .cgs-cam-preset-pill vertical placement on short viewports (<= 680px)',
-    );
-    const shortHeightRe =
-      /@media\s*\(max-height:\s*680px\)\s*\{\s*\.viewport-root\s+\.cgs-cam-preset-pill\s*\{[^}]*top:\s*clamp\(296px,\s*calc\(100%\s*-\s*172px\),\s*374px\);/;
-    const shortHeightMatch = shortHeightRe.exec(studioCss);
+    // A64-09 supersedes the clamp(296px, ...) rule (which collided with #v3d-left-rail at y=52..366px):
+    // .cgs-cam-preset-pill stays at top: 374px and hides cleanly via JS when viewport height < 564px.
     assert.ok(
-      shortHeightMatch,
-      'studio.css must clamp .viewport-root .cgs-cam-preset-pill vertical placement on short viewports (<= 680px)',
+      !viewport3dSrc.includes('clamp(296px, calc(100% - 172px), 374px)') &&
+        !studioCss.includes('clamp(296px, calc(100% - 172px), 374px)'),
+      'Viewport3D.ts and studio.css must not clamp .cgs-cam-preset-pill into #v3d-left-rail (296px < 366px)',
     );
-    const narrowWidthRe =
-      /@media\s*\(max-width:\s*1180px\)\s*\{\s*\.viewport-root\s+\.cgs-cam-preset-pill\s*\{/;
-    const narrowWidthMatch = narrowWidthRe.exec(studioCss);
-    if (narrowWidthMatch) {
-      assert.ok(
-        shortHeightMatch.index > narrowWidthMatch.index,
-        'studio.css @media (max-height: 680px) rule for .cgs-cam-preset-pill must appear after @media (max-width: 1180px) so narrow+short viewports (e.g. 1024x640) are not overridden',
-      );
-    }
+    assert.ok(
+      viewport3dSrc.includes('height < 564'),
+      'Viewport3D.ts must hide .cgs-cam-preset-pill when height < 564px to clear .v3d-scale',
+    );
   });
 
   it('A62-02: hides .cgs-lod-hud and .perf-hud in Explorer Mode', () => {

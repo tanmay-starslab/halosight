@@ -22,7 +22,7 @@
     --cgs-glass-shadow: 0 16px 42px rgba(0, 0, 0, 0.54);
     --cgs-ink: #f2f2f3;
     --cgs-muted: #a1a1aa;
-    --cgs-faint: #71717a;
+    --cgs-faint: #8b8b96;
     --cgs-gold: #d9a441;
     --cgs-gold-ink: #e8c373;
     --cgs-gold-bg: rgba(217, 164, 65, 0.16);
@@ -42,7 +42,7 @@
     --cgs-glass-shadow: 0 14px 36px rgba(24, 24, 27, 0.16);
     --cgs-ink: #18181b;
     --cgs-muted: #52525b;
-    --cgs-faint: #71717a;
+    --cgs-faint: #595962;
     --cgs-gold: #b88420;
     --cgs-gold-ink: #8c6212;
     --cgs-gold-bg: rgba(184, 132, 32, 0.14);
@@ -161,7 +161,7 @@
     overflow: hidden !important;
     text-overflow: ellipsis !important;
   }
-  /* Narrow stages (< 720px): keep scale bar on top row clear of bottom-right legend, and give status messages positive width */
+  /* Narrow stages (< 720px): keep scale bar on top row clear of bottom-right legend, and clear left rail */
   @media (max-width: 719px) {
     #v3d-stage .v3d-scale {
       top: 12px !important;
@@ -169,7 +169,14 @@
     }
     #v3d-stage .v3d-msg {
       top: 48px !important;
-      max-width: calc(100% - 28px) !important;
+      left: 64px !important;
+      max-width: calc(100% - 76px) !important;
+    }
+  }
+  /* Stages >= 720px: shift bottom-left scale bar right of open left-docked controls drawer */
+  @media (min-width: 720px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-scale {
+      left: 362px !important;
     }
   }
   /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
@@ -232,7 +239,7 @@
   }
   #v3d-stage .v3d-doppler-leg {
     right: 14px !important;
-    bottom: 118px !important;
+    bottom: 146px !important;
     left: auto !important;
     top: auto !important;
     z-index: 9;
@@ -321,6 +328,9 @@
     top: 88px !important;
     right: 12px !important;
   }
+  #v3d-stage:has(#v3d-compare-badge:not([hidden])) .v3d-pv {
+    top: 122px !important;
+  }
   #v3d-stage .v3d-save-pop {
     z-index: 55;
     top: 88px !important;
@@ -361,6 +371,12 @@
     top: 66px !important;
     left: 50% !important;
     transform: translateX(-50%) !important;
+  }
+  html.cgs-embedded-studio #v3d-stage .v3d-hc {
+    top: 44px !important;
+  }
+  html.cgs-embedded-studio #v3d-stage .v3d-hp {
+    top: 100px !important;
   }
   #v3d-stage .v3d-ho input[type="range"] {
     -webkit-appearance: none !important;
@@ -417,15 +433,19 @@
     accent-color: var(--cgs-gold) !important;
   }
   @media (max-width: 640px) {
-    #v3d-stage .v3d-hc {
+    #v3d-stage .v3d-hc,
+    html.cgs-embedded-studio #v3d-stage .v3d-hc {
       top: 50px !important;
-      left: 12px !important;
+      left: 64px !important;
       transform: none !important;
+      max-width: calc(100% - 76px) !important;
     }
-    #v3d-stage .v3d-hp {
+    #v3d-stage .v3d-hp,
+    html.cgs-embedded-studio #v3d-stage .v3d-hp {
       top: 106px !important;
-      left: 12px !important;
+      left: 64px !important;
       transform: none !important;
+      max-width: calc(100% - 76px) !important;
     }
   }
   [data-theme="light"] #v3d-stage .v3d-hc button {
@@ -1511,6 +1531,9 @@
     pointer-events: none;
     transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
   }
+  html.cgs-embedded-studio #v3d-toast {
+    top: 44px;
+  }
   #v3d-toast.show {
     opacity: 1;
     transform: translate(-50%, 0);
@@ -1608,7 +1631,7 @@
   }
   .local-picker-note {
     font: 500 12.5px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
-    color: var(--faint, #71717a);
+    color: var(--cgs-faint, #8b8b96);
     margin-top: 2px;
   }
 
@@ -1631,13 +1654,14 @@
     position: absolute;
     bottom: 14px;
     top: auto;
-    left: 50%;
-    transform: translateX(-50%);
+    right: 322px;
+    left: auto;
+    transform: none;
     z-index: 11;
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    max-width: min(280px, calc(100% - 252px));
+    max-width: min(280px, calc(100% - 456px));
     height: 26px;
     padding: 0 11px;
     border-radius: 999px;
@@ -1662,11 +1686,14 @@
   #v3d-superres-badge[hidden] {
     display: none !important;
   }
-  /* Narrow stages (< 900px): lift Voronoi badge above bottom-right legend so they never share the bottom row */
-  @media (max-width: 899px) {
+  /* Narrow stages (< 720px): lift Voronoi badge above bottom-right legend (up to 139px) and clear left rail */
+  @media (max-width: 719px) {
     #v3d-superres-badge {
-      bottom: 118px;
-      max-width: calc(100% - 28px);
+      left: 64px;
+      right: auto;
+      bottom: 146px;
+      transform: none;
+      max-width: calc(100% - 78px);
     }
   }
   #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-status,
@@ -9311,6 +9338,10 @@ app.loadHostedCatalog().finally(() => {
   });
 });
 
+document.addEventListener("v3d:save-pop-state", (ev) => {
+  postToParent({ type: "cgs-save-pop-state", open: Boolean(ev.detail?.open) });
+});
+
 window.addEventListener("message", (ev) => {
   if (ev.source && ev.source !== window.parent && ev.source !== window) return;
   const expectedOrigin = window.location.origin;
@@ -9337,6 +9368,17 @@ window.addEventListener("message", (ev) => {
   }
   if (cancelled) return;
 
+  if (msg.type === "cgs-close-save-pop") {
+    if (typeof viewer?.setSavePop === "function") {
+      viewer.setSavePop(false);
+    } else {
+      const sp = document.getElementById("v3-save-pop");
+      if (sp) sp.hidden = true;
+      document.getElementById("v3-save-stage")?.setAttribute("aria-expanded", "false");
+      document.getElementById("v3-save-open")?.setAttribute("aria-expanded", "false");
+    }
+    return;
+  }
   if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
     document.documentElement.classList.add("theme-switching");
     document.documentElement.dataset.theme = msg.theme;

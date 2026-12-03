@@ -357,7 +357,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 @media (prefers-color-scheme:light){:root:not([data-theme="dark"]) .v3c-ion{--c:var(--ic)}}
 :root[data-theme="light"] .v3c-ion{--c:var(--ic)}
 .v3d .v3c-ion{--c:var(--icd)}
-.v3c-ions span{display:flex;align-items:center;gap:6px;height:28px;padding:0 7px;border:1px solid var(--cg-edge);border-radius:8px;font-size:11.5px;white-space:nowrap;overflow:hidden;background:var(--cg-tint);box-shadow:var(--cg-hi)}
+.v3c-ions span{display:flex;align-items:center;gap:6px;height:28px;padding:0 7px;border:1px solid var(--cg-edge);border-radius:8px;font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;background:var(--cg-tint);box-shadow:var(--cg-hi)}
 .v3c-ions i{width:8px;height:8px;border-radius:50%;background:var(--c);flex:none}
 .v3c-ions input:checked+span{border-color:var(--c);background:linear-gradient(var(--hl,rgba(143,168,255,.16)),var(--hl,rgba(143,168,255,.16))),var(--cg-raised)}
 .v3c-ions input:disabled+span,.v3c-seg input:disabled+span{opacity:.42;cursor:not-allowed}
@@ -459,7 +459,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d:fullscreen{position:fixed;inset:0;z-index:1000;background:${BG};width:calc(100 * var(--vw, 1vw));height:calc(100 * var(--vh, 1vh))}
 /* fix-ui FE-08: the CSS fallback (iPhone Safari has no element Fullscreen API) uses the dynamic viewport */
 .v3d.v3d-fs{position:fixed;inset:0;z-index:1000;background:${BG};width:auto;height:calc(100 * var(--vh, 1vh));height:calc(100dvh / var(--uiz, 1))}
-.v3d .v3c{position:absolute;top:52px;right:10px;bottom:10px;width:min(340px,calc(90 * var(--vw, 1vw)));overflow:auto;z-index:2;padding:10px;border:1px solid var(--s-edge);border-radius:var(--r-l,22px);
+.v3d .v3c{position:absolute;top:52px;right:10px;bottom:10px;width:min(340px,calc(90 * var(--vw, 1vw)));overflow:auto;z-index:5;padding:10px;border:1px solid var(--s-edge);border-radius:var(--r-l,22px);
   background:color-mix(in srgb,#0c1016 80%,transparent);backdrop-filter:blur(40px) saturate(1.6);-webkit-backdrop-filter:blur(40px) saturate(1.6);box-shadow:var(--s-hi),0 24px 60px rgba(0,0,0,.5);
   color-scheme:dark;--ink:#eef0f7;--muted:#98a0b8;--faint:#7a83a0;--gline:rgba(160,175,220,.16);
   --glass:rgba(22,27,42,.7);--glass2:rgba(40,46,70,.9);--hl:rgba(143,168,255,.16);--accent:#8fa8ff;--accent-ink:#0a0d18;color:var(--ink);
@@ -468,6 +468,9 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
   --cg-press:linear-gradient(180deg,rgba(0,0,0,.26),rgba(0,0,0,.16));--cg-tint:rgba(255,255,255,.045);--cg-well:rgba(0,0,0,.26);--cg-raised:rgba(255,255,255,.13)}
 /* nested glass inside the fullscreen panel: tint and edge only, no second backdrop blur */
 .v3d .v3c-card{background:var(--cg-tint);box-shadow:var(--cg-hi);backdrop-filter:none;-webkit-backdrop-filter:none}
+.v3d.v3d-panel .v3d-fsb,.v3d.v3d-panel .v3d-pv{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 20px)}
+.v3d.v3d-panel .v3d-svb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 54px)}
+.v3d.v3d-panel .v3d-orb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 88px)}
 body.v3d-noscroll{overflow:hidden}
 .v3d-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the

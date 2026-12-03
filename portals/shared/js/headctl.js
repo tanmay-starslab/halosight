@@ -59,7 +59,7 @@ const CSS = `.v3d-stage{--hc-h:48px;--hc-b:32px;--hc-top:48px}
 .v3d-hc video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:block}
 .v3d-hc video[hidden]{display:none}
 .v3d-hc .hc-txt{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:1px;padding-left:3px}
-.v3d-hc .hc-m{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden}
+.v3d-hc .hc-m{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v3d-hc .hc-m i{width:8px;height:8px;border-radius:50%;background:#5ad19a;box-shadow:0 0 6px rgba(90,209,154,.55);flex:none}
 .v3d-hc.off .hc-m i{background:#d9a441;box-shadow:none}
 .v3d-hc .hc-st{margin:0;font:500 11px/13px system-ui,sans-serif;color:var(--cgs-muted,#a1a1aa);max-height:26px;overflow:hidden;overflow-wrap:anywhere}
