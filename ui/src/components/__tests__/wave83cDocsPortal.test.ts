@@ -115,6 +115,11 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
     assert.ok(js.includes("h3.getAttribute('data-keywords')"), 'docs.js must index subsection data-keywords');
     assert.ok(js.includes('function searchEntries('), 'docs.js must define searchEntries helper');
     assert.ok(js.includes('window.HaloSightDocsSearch'), 'docs.js must expose HaloSightDocsSearch');
+    assert.ok(js.includes("replace(/'/g, '&#39;')"), 'docs.js escapeHtml must escape single quotes');
+    assert.ok(
+      js.includes('`${prefix}${highlightTerms(raw, terms)}${suffix}`'),
+      'docs.js makeSnippet must highlight raw text before wrapping synthetic ellipsis',
+    );
   });
 
   it('Wave 86A: aligns secondary view stylesheets (2D Maps, Spectra, Analysis, Data Explorer) to Calm Graphite tokens without #000000 surfaces', () => {

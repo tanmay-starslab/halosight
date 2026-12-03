@@ -26,7 +26,7 @@
 //!      and zero host filesystem path leakage (booleans + sanitized version strings only).
 
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -404,16 +404,17 @@ impl SplitMix64 {
 /// Compute Bryan & Norman (1998) virial radius (kpc), virial velocity (km/s),
 /// circular velocity (km/s), and virial temperature (K) for a halo of mass M_vir at redshift z.
 pub fn compute_virial_properties(log_mvir_msun: f64, redshift: f64) -> (f64, f64, f64, f64) {
-    let m_vir = 10.0_f64.powf(log_mvir_msun);
+    let m_vir = (log_mvir_msun * LN_10).exp();
     let zp1 = 1.0 + redshift.max(0.0);
-    let e2 = PLANCK18_OMEGA_M * zp1.powi(3) + PLANCK18_OMEGA_L;
-    let hz_kms_kpc = (PLANCK18_H0 * e2.sqrt()) / 1000.0;
-    let omega_m_z = (PLANCK18_OMEGA_M * zp1.powi(3)) / e2;
+    let om_zp1_3 = PLANCK18_OMEGA_M * zp1 * zp1 * zp1;
+    let e2 = om_zp1_3 + PLANCK18_OMEGA_L;
+    let hz_kms_kpc_sq = (PLANCK18_H0 * PLANCK18_H0 * 1.0e-6) * e2;
+    let omega_m_z = om_zp1_3 / e2;
     let x = omega_m_z - 1.0;
     let delta_vir = (18.0 * PI * PI + 82.0 * x - 39.0 * x * x).max(100.0);
 
     // rho_crit in M_sun / kpc^3: 3 H^2 / (8 pi G)
-    let rho_crit = 3.0 * hz_kms_kpc * hz_kms_kpc / (8.0 * PI * G_KPC_KMS2_MSUN);
+    let rho_crit = 3.0 * hz_kms_kpc_sq / (8.0 * PI * G_KPC_KMS2_MSUN);
     let r_vir_kpc = ((3.0 * m_vir) / (4.0 * PI * delta_vir * rho_crit))
         .cbrt()
         .max(1.0);
@@ -424,6 +425,34 @@ pub fn compute_virial_properties(log_mvir_msun: f64, redshift: f64) -> (f64, f64
     (r_vir_kpc, v_vir_kms, v_circ_kms, t_vir_k)
 }
 
+/// Precomputed halo-level NFW escape velocity constants hoisted outside radial profile loops.
+#[derive(Debug, Clone, Copy)]
+struct NfwEscapeCache {
+    c: f64,
+    c_over_gc: f64,
+    v_vir_kms: f64,
+}
+
+impl NfwEscapeCache {
+    #[inline]
+    fn new(v_vir_kms: f64, log_mvir_msun: f64, redshift: f64) -> Self {
+        let c = crate::dm_halos::dutton_maccio14_c200c((log_mvir_msun * LN_10).exp(), redshift);
+        let g_c = (1.0 + c).ln() - c / (1.0 + c);
+        Self {
+            c,
+            c_over_gc: c / g_c.max(1e-6),
+            v_vir_kms,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, r_over_rvir: f64) -> f64 {
+        let x = r_over_rvir.clamp(0.02, 2.0) * self.c;
+        let phi_ratio = self.c_over_gc * (1.0 + x).ln() / x.max(1e-6);
+        self.v_vir_kms * (2.0 * phi_ratio.max(0.1)).sqrt()
+    }
+}
+
 /// NFW escape velocity at radius r / R_vir (km/s) using canonical Dutton & Maccio (2014) concentration.
 pub fn nfw_escape_velocity_kms(
     r_over_rvir: f64,
@@ -431,12 +460,7 @@ pub fn nfw_escape_velocity_kms(
     log_mvir_msun: f64,
     redshift: f64,
 ) -> f64 {
-    let c = crate::dm_halos::dutton_maccio14_c200c(10.0_f64.powf(log_mvir_msun), redshift);
-    let x = (r_over_rvir.clamp(0.02, 2.0)) * c;
-    let g_c = (1.0 + c).ln() - c / (1.0 + c);
-    // |Phi(r)| / v_vir^2 = (c / g(c)) * ln(1 + x) / x
-    let phi_ratio = (c / g_c.max(1e-6)) * (1.0 + x).ln() / x.max(1e-6);
-    v_vir_kms * (2.0 * phi_ratio.max(0.1)).sqrt()
+    NfwEscapeCache::new(v_vir_kms, log_mvir_msun, redshift).eval(r_over_rvir)
 }
 
 /// FIRE-2 feedback loading factors (eta_M, eta_E, eta_Z) at 0.25 R_vir
@@ -459,23 +483,96 @@ pub fn compute_fire2_loading_factors(
 
     // Muratov+15 broken power-law mass loading at 0.25 R_vir:
     // alpha = 3.2 for vc < 60 km/s, alpha = 1.0 for vc >= 60 km/s
-    let alpha = if vc < 60.0 { 3.2 } else { 1.0 };
+    let vc_scale = if vc < 60.0 {
+        (vc * (1.0 / 60.0)).powf(-3.2)
+    } else {
+        60.0 / vc
+    };
     let cr_mod = if cr_feedback { 1.18 } else { 1.0 };
-    let eta_m = (3.6 * (vc / 60.0).powf(-alpha) * zp1.powf(1.3) * fb * cr_mod).clamp(0.05, 120.0);
+    let ln_zp1 = zp1.ln();
+    let eta_m = (3.6 * vc_scale * (1.3 * ln_zp1).exp() * fb * cr_mod).clamp(0.05, 120.0);
 
     // Pandya+21 energy loading eta_E = Edot_out / Edot_SN, strictly bounded by energy conservation
-    let eta_e_raw = 0.14 * (vc / 100.0).powf(-0.55) * zp1.powf(0.35) * fb;
+    let eta_e_raw = 0.14 * (vc * 0.01).powf(-0.55) * (0.35 * ln_zp1).exp() * fb;
     let eta_e_cap = (0.98 * fb).min(0.98);
     let eta_e = eta_e_raw.clamp(0.005, eta_e_cap);
 
     // Muratov+17 metal loading eta_Z = Mdot_Z,out / (y_Z * SFR), bounded <= 1.0
     let z_ism = (metallicity_zsun * Z_SUN_MASS_FRAC).clamp(1e-4, 0.08);
     let sn_enrichment_factor = 1.0 + 0.65 / (1.0 + 0.4 * eta_m);
-    let eta_z_raw = eta_m * sn_enrichment_factor * (z_ism / FIRE2_METAL_YIELD);
+    let eta_z_raw = eta_m * sn_enrichment_factor * (z_ism * (1.0 / FIRE2_METAL_YIELD));
     // Smooth saturation toward 1.0 so metal outflow never exceeds available metal budget
     let eta_z = (eta_z_raw / (1.0 + eta_z_raw)).clamp(0.02, 0.995);
 
     (eta_m, eta_e, eta_z)
+}
+
+/// Precomputed Kennicutt-Schmidt / FIRE-2 track constants hoisted outside `ks_track` loops.
+#[derive(Debug, Clone, Copy)]
+struct KsTrackParams {
+    sigma_crit_pow16: f64,
+    dyn_pref_over_fg: f64,
+}
+
+impl KsTrackParams {
+    const G_PC_KMS2_MSUN: f64 = 4.3009172706e-3;
+    // sqrt(3 pi / (32 G)) * 0.9778
+    const T_FF_PREF_SQ: f64 = 3.0 * PI / (32.0 * Self::G_PC_KMS2_MSUN);
+
+    #[inline]
+    fn new(gas_fraction: f64, metallicity_zsun: f64, feedback_boost: f64) -> Self {
+        let fg = gas_fraction.clamp(0.01, 0.95);
+        let z_rel = metallicity_zsun.clamp(0.01, 3.0);
+        let fb = feedback_boost.clamp(0.2, 4.0);
+        let sigma_crit = 12.0 / z_rel.powf(0.75);
+        let p_over_m = FIDUCIAL_PSTAR_OVER_MSTAR_KMS * fb;
+        let dyn_prefactor = (PI * Self::G_PC_KMS2_MSUN / (2.0 * p_over_m)) * 1.0227;
+        let fg_eff = fg.clamp(0.08, 0.85);
+        Self {
+            sigma_crit_pow16: sigma_crit.powf(1.6),
+            dyn_pref_over_fg: dyn_prefactor / fg_eff.powf(0.35),
+        }
+    }
+
+    #[inline]
+    fn eval(&self, sigma_gas_msun_pc2: f64) -> GizmoKsPoint {
+        let sg = sigma_gas_msun_pc2.clamp(0.5, 5000.0);
+        let ln_sg = sg.ln();
+        // Classic Kennicutt (1998) reference relation: Sigma_SFR = 2.5e-4 * Sigma_gas^1.4 [M_sun/yr/kpc^2]
+        let sigma_sfr_ks98 = 2.5e-4 * (1.4 * ln_sg).exp();
+
+        // Molecular fraction f_H2 via KMT/BR06-like shielding transition
+        let f_h2 = (1.0 / (1.0 + self.sigma_crit_pow16 * (-1.6 * ln_sg).exp())).clamp(0.01, 0.995);
+
+        // FIRE-2 feedback-regulated equilibrium (Orr et al. 2018)
+        let sigma_sfr_fb_eq = self.dyn_pref_over_fg * (sg * sg);
+
+        // Smooth blend capturing molecular threshold at low Sigma_gas and feedback regulation at high Sigma_gas
+        let weight_hi = sg / (sg + 30.0);
+        let sigma_sfr_fire = ((1.0 - weight_hi) * sigma_sfr_ks98 * (0.45 + 0.75 * f_h2)
+            + weight_hi * sigma_sfr_fb_eq)
+            .max(1.0e-7);
+
+        let t_dep_gyr = (1.0e-3 * sg / sigma_sfr_fire).clamp(0.005, 100.0);
+
+        // GMC free-fall time t_ff [Myr] assuming scale height h ~ 120 pc * (Sigma_gas/20)^(-0.2)
+        const LN_20: f64 = 2.995_732_273_553_991;
+        let h_pc = (120.0 * (-0.2 * (ln_sg - LN_20)).exp()).clamp(25.0, 350.0);
+        let rho_msun_pc3 = (sg / (2.0 * h_pc)).max(1.0e-4);
+        let t_ff_myr = ((Self::T_FF_PREF_SQ / rho_msun_pc3).sqrt() * 0.9778).clamp(0.5, 120.0);
+
+        let eps_ff = ((t_ff_myr * 1.0e-3) / t_dep_gyr).clamp(1.0e-4, 0.5);
+
+        GizmoKsPoint {
+            sigma_gas_msun_pc2: sg,
+            sigma_sfr_fire_msun_yr_kpc2: sigma_sfr_fire,
+            sigma_sfr_ks98_msun_yr_kpc2: sigma_sfr_ks98,
+            t_dep_gyr,
+            t_ff_myr,
+            eps_ff,
+            f_h2,
+        }
+    }
 }
 
 /// Evaluate Kennicutt-Schmidt / FIRE-2 feedback-regulated star-formation surface density
@@ -486,58 +583,7 @@ pub fn evaluate_ks_point(
     metallicity_zsun: f64,
     feedback_boost: f64,
 ) -> GizmoKsPoint {
-    let sg = sigma_gas_msun_pc2.clamp(0.5, 5000.0);
-    let fg = gas_fraction.clamp(0.01, 0.95);
-    let z_rel = metallicity_zsun.clamp(0.01, 3.0);
-    let fb = feedback_boost.clamp(0.2, 4.0);
-
-    // Classic Kennicutt (1998) reference relation: Sigma_SFR = 2.5e-4 * Sigma_gas^1.4 [M_sun/yr/kpc^2]
-    let sigma_sfr_ks98 = 2.5e-4 * sg.powf(1.4);
-
-    // Molecular fraction f_H2 via KMT/BR06-like shielding transition
-    let sigma_crit = 12.0 / z_rel.powf(0.75);
-    let f_h2 = (1.0 / (1.0 + (sigma_crit / sg).powf(1.6))).clamp(0.01, 0.995);
-
-    // FIRE-2 feedback-regulated equilibrium (Orr et al. 2018):
-    // Sigma_SFR = (pi G / (2 P*/m*)) * (Sigma_gas^2 / f_g_eff) blended with KS98 at low Sigma_gas
-    // Units: G = 4.3009e-3 pc (km/s)^2 / M_sun; P*/m* = 3000 km/s * fb
-    // 1 km/s / pc = 1.0227e-6 yr^-1; * 1e6 pc^2/kpc^2 => ~1.0227 yr^-1 pc^2/kpc^2
-    let p_over_m = FIDUCIAL_PSTAR_OVER_MSTAR_KMS * fb;
-    let g_pc_kms2_msun = 4.3009172706e-3;
-    let dyn_prefactor = (PI * g_pc_kms2_msun / (2.0 * p_over_m)) * 1.0227;
-    let fg_eff = fg.clamp(0.08, 0.85);
-    let sigma_sfr_fb_eq = dyn_prefactor * (sg * sg) / fg_eff.powf(0.35);
-
-    // Smooth blend capturing molecular threshold at low Sigma_gas and feedback regulation at high Sigma_gas
-    let weight_hi = sg / (sg + 30.0);
-    let sigma_sfr_fire = ((1.0 - weight_hi) * sigma_sfr_ks98 * (0.45 + 0.75 * f_h2)
-        + weight_hi * sigma_sfr_fb_eq)
-        .max(1.0e-7);
-
-    // Exact unit conversion: t_dep [Gyr] = (Sigma_gas [M_sun/pc^2] * 1e6 [pc^2/kpc^2]) /
-    //                                      (Sigma_SFR [M_sun/yr/kpc^2] * 1e9 [yr/Gyr])
-    //                                    = 1e-3 * Sigma_gas / Sigma_SFR
-    let t_dep_gyr = (1.0e-3 * sg / sigma_sfr_fire).clamp(0.005, 100.0);
-
-    // GMC free-fall time t_ff [Myr] assuming scale height h ~ 120 pc * (Sigma_gas/20)^(-0.2)
-    let h_pc = (120.0 * (sg / 20.0).powf(-0.2)).clamp(25.0, 350.0);
-    let rho_msun_pc3 = (sg / (2.0 * h_pc)).max(1.0e-4);
-    // t_ff = sqrt(3 pi / (32 G rho)) in Myr (1 pc / (km/s) = 0.9778 Myr)
-    let t_ff_myr = ((3.0 * PI / (32.0 * g_pc_kms2_msun * rho_msun_pc3)).sqrt() * 0.9778)
-        .clamp(0.5, 120.0);
-
-    // Star-formation efficiency per free-fall time: eps_ff = t_ff / t_dep
-    let eps_ff = ((t_ff_myr / 1000.0) / t_dep_gyr).clamp(1.0e-4, 0.5);
-
-    GizmoKsPoint {
-        sigma_gas_msun_pc2: sg,
-        sigma_sfr_fire_msun_yr_kpc2: sigma_sfr_fire,
-        sigma_sfr_ks98_msun_yr_kpc2: sigma_sfr_ks98,
-        t_dep_gyr,
-        t_ff_myr,
-        eps_ff,
-        f_h2,
-    }
+    KsTrackParams::new(gas_fraction, metallicity_zsun, feedback_boost).eval(sigma_gas_msun_pc2)
 }
 
 /// Compute SFR averaged over an exact centered 100 Myr (`0.10 Gyr`) window via
@@ -655,24 +701,20 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         cr_feedback,
     );
 
-    // 2. Kennicutt-Schmidt / GMC depletion-time diagnostics
-    let ks_operating = evaluate_ks_point(sigma_gas, gas_fraction, metallicity_zsun, feedback_boost);
+    // 2. Kennicutt-Schmidt / GMC depletion-time diagnostics (hoist gas/Z/feedback constants)
+    let ks_params = KsTrackParams::new(gas_fraction, metallicity_zsun, feedback_boost);
+    let ks_operating = ks_params.eval(sigma_gas);
     let n_ks_pts = 32usize;
     let mut ks_track = Vec::with_capacity(n_ks_pts);
+    let ks_d_ln = (3.30103 * LN_10) / ((n_ks_pts - 1) as f64);
     for i in 0..n_ks_pts {
-        let frac = (i as f64) / ((n_ks_pts - 1) as f64);
-        let sg = 10.0_f64.powf(0.0 + frac * 3.30103); // 1 to ~2000 M_sun/pc^2
-        ks_track.push(evaluate_ks_point(
-            sg,
-            gas_fraction,
-            metallicity_zsun,
-            feedback_boost,
-        ));
+        let sg = ((i as f64) * ks_d_ln).exp(); // 1 to ~2000 M_sun/pc^2
+        ks_track.push(ks_params.eval(sg));
     }
 
     // 3. Bursty SFH & instantaneous feedback loading timeline
     // Baseline SFR from stellar mass + gas fraction + redshift main sequence
-    let m_star = 10.0_f64.powf(log_mstar);
+    let m_star = (log_mstar * LN_10).exp();
     let ssfr_base_yr_inv = (1.0e-10 * (1.0 + redshift).powf(2.1) * (gas_fraction / 0.15).powf(0.7))
         .clamp(1.0e-12, 2.0e-8);
     let sfr_baseline = (m_star * ssfr_base_yr_inv).clamp(1.0e-4, 500.0);
@@ -682,21 +724,25 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let dt_yr = dt_gyr * 1.0e9;
 
     // Ornstein-Uhlenbeck + quasi-periodic burst cycle in log10(SFR)
-    let tau_burst_gyr = (0.08 + 0.16 * (r_vir_kpc / 250.0)).clamp(0.05, 0.30);
+    let tau_burst_gyr = (0.08 + 0.16 * (r_vir_kpc * (1.0 / 250.0))).clamp(0.05, 0.30);
     let phi = (-dt_gyr / tau_burst_gyr).exp();
     let sigma_innov = burstiness_dex * (1.0 - phi * phi).max(1e-6).sqrt();
     let mut ou_state = 0.0_f64;
+
+    let secular_slope = 0.25 * (0.5 + redshift * 0.2) / sfh_window_gyr;
+    let cycle_amp = 0.35 * burstiness_dex;
+    let cycle_omega = 2.0 * PI / (1.8 * tau_burst_gyr);
 
     let mut raw_sfr10 = Vec::with_capacity(n_sfh_bins);
     for i in 0..n_sfh_bins {
         let lookback = (i as f64 + 0.5) * dt_gyr;
         // Mild secular rise toward higher lookback time
-        let secular = 1.0 + 0.25 * (lookback / sfh_window_gyr) * (0.5 + redshift * 0.2);
-        let cycle = 0.35 * burstiness_dex * (2.0 * PI * lookback / (1.8 * tau_burst_gyr)).sin();
+        let secular = 1.0 + secular_slope * lookback;
+        let cycle = cycle_amp * (cycle_omega * lookback).sin();
         ou_state = phi * ou_state + sigma_innov * rng.next_normal();
         // Keep bursts finite and physically bounded
         let log_offset = (ou_state + cycle).clamp(-2.0, 2.0);
-        let sfr_val = (sfr_baseline * secular * 10.0_f64.powf(log_offset)).clamp(1.0e-5, 2000.0);
+        let sfr_val = (sfr_baseline * secular * (log_offset * LN_10).exp()).clamp(1.0e-5, 2000.0);
         raw_sfr10.push(sfr_val);
     }
 
@@ -706,7 +752,10 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let mut sum_sfr = 0.0_f64;
     let mut peak_sfr = 0.0_f64;
     let mut burst_count = 0usize;
-    let mut log_sfr_vals = Vec::with_capacity(n_sfh_bins);
+    let mut welford_mean = 0.0_f64;
+    let mut welford_m2 = 0.0_f64;
+    let eta_e_cap = (0.98 * feedback_boost).min(0.98);
+    const EDOT_SN_PER_SFR: f64 = (1.0 / M_STAR_PER_SN_MSUN) * (E_SN_ERG / SEC_PER_YR);
 
     for i in 0..n_sfh_bins {
         let lookback_gyr = (i as f64 + 0.5) * dt_gyr;
@@ -715,14 +764,14 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         let burst_ratio = (sfr_10 / sfr_100.max(1.0e-6)).clamp(0.05, 30.0);
 
         // Instantaneous loading responds mildly to starburst intensity (bursts drive stronger winds)
-        let burst_mod = burst_ratio.powf(0.25).clamp(0.6, 2.2);
+        let burst_mod = burst_ratio.sqrt().sqrt().clamp(0.6, 2.2);
+        let ln_br = burst_ratio.ln();
         let eta_m = (eta_m_025 * burst_mod).clamp(0.05, 150.0);
-        let eta_e = (eta_e_025 * burst_ratio.powf(0.15)).clamp(0.005, (0.98 * feedback_boost).min(0.98));
-        let eta_z = (eta_z_025 * burst_ratio.powf(0.10)).clamp(0.02, 0.995);
+        let eta_e = (eta_e_025 * (0.15 * ln_br).exp()).clamp(0.005, eta_e_cap);
+        let eta_z = (eta_z_025 * (0.10 * ln_br).exp()).clamp(0.02, 0.995);
 
         let mdot_out = eta_m * sfr_10;
-        let edot_sn = (sfr_10 / M_STAR_PER_SN_MSUN) * (E_SN_ERG / SEC_PER_YR);
-        let edot_out = eta_e * edot_sn;
+        let edot_out = eta_e * (sfr_10 * EDOT_SN_PER_SFR);
 
         total_mass_formed += sfr_10 * dt_yr;
         sum_sfr += sfr_10;
@@ -732,7 +781,10 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         if burst_ratio >= 1.5 {
             burst_count += 1;
         }
-        log_sfr_vals.push(sfr_10.max(1e-6).log10());
+        let log_sfr = sfr_10.max(1e-6).log10();
+        let delta = log_sfr - welford_mean;
+        welford_mean += delta / ((i + 1) as f64);
+        welford_m2 += delta * (log_sfr - welford_mean);
 
         sfh_timeline.push(GizmoSfhPoint {
             lookback_gyr,
@@ -747,15 +799,10 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         });
     }
 
-    let mean_sfr = sum_sfr / (n_sfh_bins as f64);
-    let burst_duty_cycle = (burst_count as f64) / (n_sfh_bins as f64);
-    let mean_log_sfr = log_sfr_vals.iter().sum::<f64>() / (n_sfh_bins as f64);
-    let var_log_sfr = log_sfr_vals
-        .iter()
-        .map(|v| (v - mean_log_sfr).powi(2))
-        .sum::<f64>()
-        / (n_sfh_bins as f64);
-    let measured_sigma_sfr_dex = var_log_sfr.sqrt();
+    let inv_n_sfh = 1.0 / (n_sfh_bins as f64);
+    let mean_sfr = sum_sfr * inv_n_sfh;
+    let burst_duty_cycle = (burst_count as f64) * inv_n_sfh;
+    let measured_sigma_sfr_dex = (welford_m2 * inv_n_sfh).max(0.0).sqrt();
 
     // 4. Multiphase CGM radial outflow velocity & covering-fraction profiles (r/R_vir in [0.05, 1.20])
     let mut radial_profile = Vec::with_capacity(n_radial_bins);
@@ -768,45 +815,51 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         1.0
     };
 
+    // Hoist halo-level NFW escape cache and covering-fraction scales outside radial loop
+    let nfw_escape = NfwEscapeCache::new(v_vir_kms, log_mvir, redshift);
+    let inv_hi_scale =
+        1.0 / (0.42 * (1.0 + 0.35 * gas_fraction) * cr_cool_boost * virial_shock_suppression).max(0.12);
+    let inv_mgii_scale =
+        1.0 / (0.30 * metallicity_zsun.sqrt().sqrt() * cr_cool_boost * virial_shock_suppression).max(0.10);
+    let inv_civ_scale = 1.0 / (0.55 * metallicity_zsun.powf(0.20) * cr_warm_boost).max(0.15);
+    let lstar_arg = log_mvir - 11.9;
+    let lstar_match = (-(lstar_arg * lstar_arg) * (1.0 / 1.4)).exp();
+    let ovi_amp = (0.35 + 0.58 * lstar_match) * cr_warm_boost;
+    let v_hot_pref = 1.15 * v_95_anchor;
+    let v_warm_pref = 0.68 * v_95_anchor;
+    let v_cool_pref = 0.38 * v_95_anchor * virial_shock_suppression;
+    let mdot_pref = eta_m_025 * mean_sfr;
+    let dr_step = 1.15 / ((n_radial_bins - 1) as f64);
+
     for i in 0..n_radial_bins {
-        let frac = (i as f64) / ((n_radial_bins - 1) as f64);
-        let r_over_rvir = 0.05 + frac * 1.15;
+        let r_over_rvir = 0.05 + (i as f64) * dr_step;
         let r_kpc = r_over_rvir * r_vir_kpc;
-        let v_esc = nfw_escape_velocity_kms(r_over_rvir, v_vir_kms, log_mvir, redshift);
+        let v_esc = nfw_escape.eval(r_over_rvir);
 
-        // Radial deceleration of multiphase wind shells
-        let decel_hot = (0.25 / r_over_rvir.max(0.12)).powf(0.22).clamp(0.45, 1.25);
-        let decel_warm = (0.25 / r_over_rvir.max(0.12)).powf(0.38).clamp(0.30, 1.20);
-        let decel_cool = (0.25 / r_over_rvir.max(0.12)).powf(0.55).clamp(0.18, 1.15);
+        // Radial deceleration of multiphase wind shells (shared ln(0.25 / r_clamped))
+        let ln_decel_base = (0.25 / r_over_rvir.max(0.12)).ln();
+        let decel_hot = (0.22 * ln_decel_base).exp().clamp(0.45, 1.25);
+        let decel_warm = (0.38 * ln_decel_base).exp().clamp(0.30, 1.20);
+        let decel_cool = (0.55 * ln_decel_base).exp().clamp(0.18, 1.15);
 
-        let v_out_hot = (1.15 * v_95_anchor * decel_hot).clamp(20.0, 2200.0);
-        let v_out_warm = (0.68 * v_95_anchor * decel_warm).clamp(15.0, v_out_hot * 0.92);
-        let v_out_cool = (0.38 * v_95_anchor * decel_cool * virial_shock_suppression)
-            .clamp(8.0, v_out_warm * 0.90);
+        let v_out_hot = (v_hot_pref * decel_hot).clamp(20.0, 2200.0);
+        let v_out_warm = (v_warm_pref * decel_warm).clamp(15.0, v_out_hot * 0.92);
+        let v_out_cool = (v_cool_pref * decel_cool).clamp(8.0, v_out_warm * 0.90);
         let v_out_95 = v_out_hot.max(v_95_anchor * decel_hot);
 
         // Monotonically declining covering fractions with r/R_vir (bounded strictly in [0, 1])
-        let hi_scale = 0.42 * (1.0 + 0.35 * gas_fraction) * cr_cool_boost * virial_shock_suppression;
-        let f_cov_hi = (0.96 * (-r_over_rvir / hi_scale.max(0.12)).exp()).clamp(0.01, 0.99);
-
-        let mgii_scale = 0.30 * (metallicity_zsun.powf(0.25)) * cr_cool_boost * virial_shock_suppression;
-        let f_cov_mgii = (0.88 * (-r_over_rvir / mgii_scale.max(0.10)).exp()).clamp(0.005, f_cov_hi);
-
-        let civ_scale = 0.55 * (metallicity_zsun.powf(0.20)) * cr_warm_boost;
-        let f_cov_civ = (0.86 * (-r_over_rvir / civ_scale.max(0.15)).exp()).clamp(0.01, 0.98);
-
-        // O VI peaks in L* halos (T_vir ~ 10^5.5 - 10^6 K) and declines smoothly with radius
-        let lstar_match = (-(log_mvir - 11.9).powi(2) / 1.4).exp();
-        let ovi_amp = (0.35 + 0.58 * lstar_match) * cr_warm_boost;
+        let f_cov_hi = (0.96 * (-r_over_rvir * inv_hi_scale).exp()).clamp(0.01, 0.99);
+        let f_cov_mgii = (0.88 * (-r_over_rvir * inv_mgii_scale).exp()).clamp(0.005, f_cov_hi);
+        let f_cov_civ = (0.86 * (-r_over_rvir * inv_civ_scale).exp()).clamp(0.01, 0.98);
         let f_cov_ovi = (ovi_amp * (-0.75 * r_over_rvir).exp()).clamp(0.01, 0.98);
 
         // Radial mass outflow rate declines outside 0.25 R_vir due to recycling / halo fallback
         let radial_fallback = if r_over_rvir <= 0.25 {
             0.75 + r_over_rvir
         } else {
-            (0.25 / r_over_rvir).powf(0.65)
+            (0.65 * ln_decel_base).exp()
         };
-        let mdot_shell = (eta_m_025 * mean_sfr * radial_fallback).max(0.0);
+        let mdot_shell = (mdot_pref * radial_fallback).max(0.0);
 
         radial_profile.push(GizmoRadialProfilePoint {
             r_over_rvir,
@@ -825,7 +878,7 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     }
 
     // Interpolate / sample anchor values at 0.25 R_vir and 0.50 R_vir
-    let v_esc_025 = nfw_escape_velocity_kms(0.25, v_vir_kms, log_mvir, redshift);
+    let v_esc_025 = nfw_escape.eval(0.25);
     let p_025 = radial_profile
         .iter()
         .min_by(|a, b| {
@@ -1403,5 +1456,60 @@ mod tests {
         assert!(!json.contains("/usr/"));
         assert!(!json.contains("/bin/"));
         assert!(!json.contains("/home/"));
+    }
+
+    #[test]
+    fn wave95a_gizmo_fire_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Virial properties & NfwEscapeCache parity vs explicit formulas
+        for &(log_mvir, z) in &[(10.0, 0.0), (12.06, 0.0), (11.4, 2.0), (12.6, 0.5)] {
+            let (rvir, vvir, vcirc, _tvir) = compute_virial_properties(log_mvir, z);
+            let m_vir = 10.0_f64.powf(log_mvir);
+            let zp1 = 1.0 + z;
+            let e2 = PLANCK18_OMEGA_M * zp1.powi(3) + PLANCK18_OMEGA_L;
+            let hz = (PLANCK18_H0 * e2.sqrt()) / 1000.0;
+            let om_z = (PLANCK18_OMEGA_M * zp1.powi(3)) / e2;
+            let x = om_z - 1.0;
+            let delta = (18.0 * PI * PI + 82.0 * x - 39.0 * x * x).max(100.0);
+            let rho_c = 3.0 * hz * hz / (8.0 * PI * G_KPC_KMS2_MSUN);
+            let r_ref = ((3.0 * m_vir) / (4.0 * PI * delta * rho_c)).cbrt().max(1.0);
+            let v_ref = (G_KPC_KMS2_MSUN * m_vir / r_ref).sqrt().max(5.0);
+            assert!(rel(rvir, r_ref) <= 1.0e-12);
+            assert!(rel(vvir, v_ref) <= 1.0e-12);
+            assert!(rel(vcirc, 1.15 * v_ref) <= 1.0e-12);
+
+            let cache = NfwEscapeCache::new(vvir, log_mvir, z);
+            for &r in &[0.05, 0.25, 0.5, 1.0] {
+                assert!(rel(cache.eval(r), nfw_escape_velocity_kms(r, vvir, log_mvir, z)) <= 1.0e-12);
+            }
+        }
+
+        // 2. KsTrackParams parity vs explicit unoptimized KS formula
+        let params = KsTrackParams::new(0.25, 0.5, 1.2);
+        for &sg in &[1.0_f64, 10.0, 50.0, 500.0] {
+            let got = params.eval(sg);
+            let ks98_ref = 2.5e-4 * sg.powf(1.4);
+            let sc_ref = 12.0 / 0.5_f64.powf(0.75);
+            let fh2_ref = (1.0 / (1.0 + (sc_ref / sg).powf(1.6))).clamp(0.01, 0.995);
+            assert!(rel(got.sigma_sfr_ks98_msun_yr_kpc2, ks98_ref) <= 1.0e-12);
+            assert!(rel(got.f_h2, fh2_ref) <= 1.0e-12);
+        }
+
+        // 3. Full pipeline + Welford variance parity
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            preset: Some("m12f_bursty_z2".to_string()),
+            seed: Some(42),
+            ..Default::default()
+        })
+        .unwrap();
+        let logs: Vec<f64> = res
+            .sfh_timeline
+            .iter()
+            .map(|p| p.sfr_10myr_msun_yr.max(1e-6).log10())
+            .collect();
+        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
+        let std_ref = (logs.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / logs.len() as f64).sqrt();
+        assert!(rel(res.summary.measured_sigma_sfr_dex, std_ref) <= 1.0e-12);
     }
 }

@@ -31,6 +31,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // ============================================================================
@@ -471,6 +472,8 @@ pub fn keplerian_velocity_kms(r_au: f64, m_star_msun: f64) -> f64 {
     (G_CGS * m_g / r_cm).sqrt() * 1.0e-5
 }
 
+const T_MID_FLOOR_K4: f64 = T_MID_FLOOR_K * T_MID_FLOOR_K * T_MID_FLOOR_K * T_MID_FLOOR_K;
+
 /// Passive flared irradiation midplane temperature at $1\,\mathrm{AU}$ (Chiang & Goldreich 1997;
 /// Dullemond et al. 2018 DSHARP VI):
 /// $T_{\rm 1AU} = \left(\frac{\varphi L_\star}{8 \pi \sigma_{\rm SB} (1\,\mathrm{AU})^2}\right)^{1/4}$.
@@ -478,7 +481,17 @@ pub fn keplerian_velocity_kms(r_au: f64, m_star_msun: f64) -> f64 {
 pub fn midplane_temp_1au_k(l_star_lsun: f64, flaring_phi: f64) -> f64 {
     let l_cgs = l_star_lsun.max(1e-3) * LSUN_ERG_S;
     let phi = flaring_phi.clamp(0.005, 0.25);
-    (phi * l_cgs / (8.0 * PI * SIGMA_SB_CGS * AU_CM * AU_CM)).powf(0.25)
+    (phi * l_cgs / (8.0 * PI * SIGMA_SB_CGS * AU_CM * AU_CM))
+        .sqrt()
+        .sqrt()
+}
+
+/// Fast midplane temperature evaluation with precomputed `t_1au` and clamped `q`.
+#[inline]
+fn midplane_temp_k_with_t1au(r_au: f64, t_1au: f64, q: f64) -> f64 {
+    let t_irr = t_1au * r_au.max(1e-3).powf(-q);
+    let t2 = t_irr * t_irr;
+    (t2 * t2 + T_MID_FLOOR_K4).sqrt().sqrt()
 }
 
 /// Chiang & Goldreich (1997) passive flared midplane temperature $T_{\rm mid}(r)$ [K]
@@ -487,8 +500,7 @@ pub fn midplane_temp_1au_k(l_star_lsun: f64, flaring_phi: f64) -> f64 {
 pub fn midplane_temp_k(r_au: f64, l_star_lsun: f64, temp_q: f64) -> f64 {
     let t_1au = midplane_temp_1au_k(l_star_lsun, FLARING_PHI_DEFAULT);
     let q = temp_q.clamp(0.25, 0.85);
-    let t_irr = t_1au * r_au.max(1e-3).powf(-q);
-    (t_irr.powi(4) + T_MID_FLOOR_K.powi(4)).powf(0.25)
+    midplane_temp_k_with_t1au(r_au, t_1au, q)
 }
 
 /// Exact analytical snowline radius $r_{\rm snow}(T_{\rm cond}) = (T_{\rm 1AU} / T_{\rm cond})^{1/q}$ [AU].
@@ -537,8 +549,9 @@ pub fn lbp_sigma_c_cgs(m_disk_msun: f64, r_c_au: f64, gamma_surf: f64) -> f64 {
 pub fn lbp_sigma_g0_cgs(r_au: f64, sigma_c: f64, r_c_au: f64, gamma_surf: f64) -> f64 {
     let g = gamma_surf.clamp(0.0, 1.85);
     let x = (r_au.max(1e-3)) / r_c_au.max(1.0);
-    let exp_arg = x.powf(2.0 - g).min(60.0);
-    (sigma_c * x.powf(-g) * (-exp_arg).exp()).max(1e-10)
+    let x_neg_g = x.powf(-g);
+    let exp_arg = (x * x * x_neg_g).min(60.0);
+    (sigma_c * x_neg_g * (-exp_arg).exp()).max(1e-10)
 }
 
 /// Kanagawa et al. (2015) dimensionless gap-opening parameter
@@ -585,7 +598,7 @@ pub fn kanagawa16_gap_width_au(
     };
     let k_prime = q * q * h.powi(-3) / a;
     let lo = (1.6 * h).min(0.42);
-    let frac = (0.41 * k_prime.powf(0.25)).clamp(lo, 0.42);
+    let frac = (0.41 * k_prime.sqrt().sqrt()).clamp(lo, 0.42);
     if r_p_au.is_finite() {
         r_p_au.max(0.0) * frac
     } else {
@@ -621,30 +634,65 @@ pub fn dust_radial_drift_ms(
     drift_ms + v_gas_ms / (1.0 + st_clamped * st_clamped)
 }
 
+/// Frequency-invariant Planck band constants hoisted outside radial & 2D pixel loops.
+#[derive(Clone, Copy)]
+struct PlanckBandCache {
+    h_nu_over_kb: f64,
+    pre: f64,
+}
+
+impl PlanckBandCache {
+    #[inline]
+    fn new(freq_ghz: f64) -> Self {
+        let nu = freq_ghz * 1.0e9;
+        Self {
+            h_nu_over_kb: (H_PLANCK_CGS * nu) / K_B_CGS,
+            pre: 2.0 * H_PLANCK_CGS * nu * nu * nu / (C_LIGHT_CGS * C_LIGHT_CGS),
+        }
+    }
+
+    #[inline]
+    fn b_nu(&self, temp_k: f64) -> f64 {
+        let t = temp_k.max(2.73);
+        let x = (self.h_nu_over_kb / t).min(500.0);
+        self.pre / x.exp_m1().max(1e-30)
+    }
+
+    #[inline]
+    fn brightness_temp_k(&self, i_nu_cgs: f64) -> f64 {
+        if i_nu_cgs > 1.0e-30 {
+            self.h_nu_over_kb / (self.pre / i_nu_cgs).ln_1p()
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Planck function $B_\nu(T)$ in cgs ($\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$).
 #[inline]
 pub fn planck_b_nu_cgs(freq_ghz: f64, temp_k: f64) -> f64 {
-    let nu = freq_ghz * 1.0e9;
-    let t = temp_k.max(2.73);
-    let x = (H_PLANCK_CGS * nu / (K_B_CGS * t)).min(500.0);
-    let pre = 2.0 * H_PLANCK_CGS * nu * nu * nu / (C_LIGHT_CGS * C_LIGHT_CGS);
-    pre / x.exp_m1().max(1e-30)
+    PlanckBandCache::new(freq_ghz).b_nu(temp_k)
 }
 
 /// Öberg et al. (2011, ApJ 743, L16) radial gas-phase and solid-ice C/O ratios as a function
 /// of midplane temperature $T_{\rm mid}(r)$.
 /// Returns `(co_gas, co_solid, f_c_gas, f_o_gas)`.
 pub fn oberg11_co_ratios(temp_k: f64) -> (f64, f64, f64, f64) {
+    const INV_W_H2O: f64 = 1.0 / (0.055 * T_SNOW_H2O_K);
+    const INV_W_CO2: f64 = 1.0 / (0.055 * T_SNOW_CO2_K);
+    const INV_W_CO: f64 = 1.0 / (0.055 * T_SNOW_CO_K);
+    const INV_W_N2: f64 = 1.0 / (0.055 * T_SNOW_N2_K);
     // Smooth freeze-out logistic gas fraction per volatile species (narrow 5% transition in T)
-    let gas_frac = |t_snow: f64| -> f64 {
-        let z = ((t_snow - temp_k) / (0.055 * t_snow)).clamp(-40.0, 40.0);
+    #[inline]
+    fn gas_frac(t_snow: f64, inv_w: f64, temp_k: f64) -> f64 {
+        let z = ((t_snow - temp_k) * inv_w).clamp(-40.0, 40.0);
         1.0 / (1.0 + z.exp())
-    };
+    }
 
-    let f_h2o = gas_frac(T_SNOW_H2O_K);
-    let f_co2 = gas_frac(T_SNOW_CO2_K);
-    let f_co = gas_frac(T_SNOW_CO_K);
-    let f_n2 = gas_frac(T_SNOW_N2_K);
+    let f_h2o = gas_frac(T_SNOW_H2O_K, INV_W_H2O, temp_k);
+    let f_co2 = gas_frac(T_SNOW_CO2_K, INV_W_CO2, temp_k);
+    let f_co = gas_frac(T_SNOW_CO_K, INV_W_CO, temp_k);
+    let f_n2 = gas_frac(T_SNOW_N2_K, INV_W_N2, temp_k);
 
     // Öberg+11 volatile + refractory abundances (in units of 10^-4 relative to H)
     let c_grain = 0.60;
@@ -1384,12 +1432,22 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
     let mut sigma_g0_arr = Vec::with_capacity(n_radial);
     let mut sigma_g_arr = Vec::with_capacity(n_radial);
     let mut t_mid_arr = Vec::with_capacity(n_radial);
+    let mut cs_arr = Vec::with_capacity(n_radial);
     let mut h_au_arr = Vec::with_capacity(n_radial);
-    let mut p_mid_arr = Vec::with_capacity(n_radial);
+    let mut ln_p_mid_arr = Vec::with_capacity(n_radial);
+
+    let inv_n_rad_m1 = 1.0 / (n_radial - 1) as f64;
+    let dln_r_step = (ln_r_max - ln_r_min) * inv_n_rad_m1;
+    let inv_dln_r_step = 1.0 / dln_r_step;
+    let inv_2dln_r_step = 0.5 * inv_dln_r_step;
+    let q_clamped = temp_q.clamp(0.25, 0.85);
+    let inv_sqrt_2pi_au = 1.0 / ((2.0 * PI).sqrt() * AU_CM);
+    let gm_cgs = G_CGS * m_star.max(1e-3) * MSUN_G;
+    let v_kep_1au_kms = (gm_cgs / AU_CM).sqrt() * 1.0e-5;
+    let omega_1au = (gm_cgs / (AU_CM * AU_CM * AU_CM)).sqrt();
 
     for i in 0..n_radial {
-        let f = i as f64 / (n_radial - 1) as f64;
-        let r = (ln_r_min + f * (ln_r_max - ln_r_min)).exp();
+        let r = (ln_r_min + (i as f64) * dln_r_step).exp();
         let sg0 = lbp_sigma_g0_cgs(r, sigma_c, r_c, gamma_surf);
         let mut gap_factor = 1.0_f64;
         for gk in &gap_kernels {
@@ -1401,18 +1459,21 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
             gap_factor *= trough * bump;
         }
         let sg = (sg0 * gap_factor).max(1e-10);
-        let t_k = midplane_temp_k(r, l_star, temp_q);
+        let t_k = midplane_temp_k_with_t1au(r, t_1au, q_clamped);
         let cs = sound_speed_cgs(t_k);
-        let h_au = scale_height_au(r, t_k, m_star);
-        let rho_mid = sg / ((2.0 * PI).sqrt() * h_au * AU_CM);
+        let r_safe = r.max(1e-3);
+        let omega = omega_1au / (r_safe * r_safe.sqrt());
+        let h_au = (cs / omega) / AU_CM;
+        let rho_mid = sg * inv_sqrt_2pi_au / h_au;
         let p_mid = rho_mid * cs * cs;
 
         r_grid.push(r);
         sigma_g0_arr.push(sg0);
         sigma_g_arr.push(sg);
         t_mid_arr.push(t_k);
+        cs_arr.push(cs);
         h_au_arr.push(h_au);
-        p_mid_arr.push(p_mid.max(1e-30));
+        ln_p_mid_arr.push(p_mid.max(1e-30).ln());
     }
 
     // Beam solid angle for mJy/beam conversion
@@ -1420,7 +1481,10 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
     let omega_beam_sr = (PI / (4.0 * 2.0_f64.ln())) * beam_rad * beam_rad;
     let kappa_nu = req.band.dust_kappa_cm2_g();
     let freq_ghz = req.band.freq_ghz();
+    let planck_band = PlanckBandCache::new(freq_ghz);
     let cos_i = inc_deg.to_radians().cos().max(0.20);
+    let inv_cos_i = 1.0 / cos_i;
+    let mjy_scale = (omega_beam_sr / JY_CGS) * 1.0e3;
 
     // Compute pressure gradient eta_press, Stokes numbers, drift velocities, dust trapping, and continuum
     let mut radial_profile = Vec::with_capacity(n_radial);
@@ -1434,30 +1498,38 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
     const A_1MM_CM: f64 = 0.10;
     const A_1CM_CM: f64 = 1.00;
     const BASE_DTG: f64 = 0.01;
+    let inv_r_c_145 = 1.0 / (r_c * 1.45);
+    let inv_alpha_p1e4 = 1.0 / (alpha_visc + 1e-4);
+    let inv_pi_g = 1.0 / (PI * G_CGS);
+    let gap_ln_depth: Vec<f64> = gap_kernels.iter().map(|gk| gk.depth_ratio.ln()).collect();
+    let mut gap_gauss_buf: Vec<f64> = vec![0.0; gap_kernels.len()];
 
     for i in 0..n_radial {
         let r = r_grid[i];
         let sg0 = sigma_g0_arr[i];
         let sg = sigma_g_arr[i];
         let t_k = t_mid_arr[i];
+        let cs = cs_arr[i];
         let h_au = h_au_arr[i];
         let h_r = h_au / r;
-        let cs_kms = sound_speed_cgs(t_k) * 1.0e-5;
-        let v_kep = keplerian_velocity_kms(r, m_star);
-        let q_val = toomre_q(r, t_k, m_star, sg);
+        let cs_kms = cs * 1.0e-5;
+        let r_safe = r.max(1e-3);
+        let r_sqrt = r_safe.sqrt();
+        let v_kep = v_kep_1au_kms / r_sqrt;
+        let omega = omega_1au / (r_safe * r_sqrt);
+        let q_val = (cs * omega * inv_pi_g) / sg.max(1e-12);
         if (5.0..=260.0).contains(&r) && q_val < q_toomre_min {
             q_toomre_min = q_val;
             q_toomre_min_r_au = r;
         }
 
-        // Centered finite-difference d ln P / d ln r
+        // Centered finite-difference d ln P / d ln r using uniform log-radius spacing
         let dlnp_dlnr = if i == 0 {
-            (p_mid_arr[1].ln() - p_mid_arr[0].ln()) / (r_grid[1].ln() - r_grid[0].ln())
+            (ln_p_mid_arr[1] - ln_p_mid_arr[0]) * inv_dln_r_step
         } else if i == n_radial - 1 {
-            (p_mid_arr[i].ln() - p_mid_arr[i - 1].ln()) / (r_grid[i].ln() - r_grid[i - 1].ln())
+            (ln_p_mid_arr[i] - ln_p_mid_arr[i - 1]) * inv_dln_r_step
         } else {
-            (p_mid_arr[i + 1].ln() - p_mid_arr[i - 1].ln())
-                / (r_grid[i + 1].ln() - r_grid[i - 1].ln())
+            (ln_p_mid_arr[i + 1] - ln_p_mid_arr[i - 1]) * inv_2dln_r_step
         };
         let eta_press = -0.5 * h_r * h_r * dlnp_dlnr;
         eta_press_arr.push(eta_press);
@@ -1472,23 +1544,31 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
         let vr_1 = dust_radial_drift_ms(st_1, eta_press, v_kep, h_r, alpha_visc);
         let vr_10 = dust_radial_drift_ms(st_10, eta_press, v_kep, h_r, alpha_visc);
 
+        // Hoist grain-independent outer cutoff and gap Gaussian profiles once per radial bin
+        let outer_cut = (-(r * inv_r_c_145).powf(2.2)).exp();
+        for (k_idx, gk) in gap_kernels.iter().enumerate() {
+            let dr_g = (r - gk.r_p) / (gk.sigma_w * 0.92);
+            gap_gauss_buf[k_idx] = (-0.5 * dr_g * dr_g).exp();
+        }
+
         // Multi-grain dust surface density with Dullemond+18 pressure-bump trapping (narrower & taller for larger St)
         let dust_for_grain = |st_local: f64, base_frac: f64| -> f64 {
-            // Radial drift outer-edge cutoff slightly sharper for larger pebbles
-            let outer_cut = (-(r / (r_c * 1.45)).powf(2.2)).exp();
-            let mut sd = sg0 * BASE_DTG * base_frac * outer_cut;
-            for gk in &gap_kernels {
-                let trap_eff = (st_local / (alpha_visc + 1e-4)).clamp(0.05, 45.0);
+            let sg0_dtg_frac = sg0 * BASE_DTG * base_frac;
+            let mut sd = sg0_dtg_frac * outer_cut;
+            let trap_eff = (st_local * inv_alpha_p1e4).clamp(0.05, 45.0);
+            let depth_exp = 1.0 + 0.55 * trap_eff.ln().max(0.0);
+            let inv_sqrt_trap = 1.0 / (1.0 + 0.45 * trap_eff).sqrt();
+            let amp_scale = 1.2 + 2.6 * trap_eff.ln_1p();
+            for (k_idx, gk) in gap_kernels.iter().enumerate() {
                 // Stronger depletion inside gap for larger grains
-                let dust_depth = gk.depth_ratio.powf(1.0 + 0.55 * trap_eff.ln().max(0.0));
-                let dr_g = (r - gk.r_p) / (gk.sigma_w * 0.92);
-                sd *= 1.0 - (1.0 - dust_depth) * (-0.5 * dr_g * dr_g).exp();
+                let dust_depth = (gap_ln_depth[k_idx] * depth_exp).exp();
+                sd *= 1.0 - (1.0 - dust_depth) * gap_gauss_buf[k_idx];
 
                 // Outer pressure-bump dust trapping ring (width narrows as 1 / sqrt(1 + St/alpha))
-                let w_dust = (gk.ring_w / (1.0 + 0.45 * trap_eff).sqrt()).max(0.28 * gk.ring_w);
-                let amp_dust = (1.0 - gk.depth_ratio) * (1.2 + 2.6 * (1.0 + trap_eff).ln());
+                let w_dust = (gk.ring_w * inv_sqrt_trap).max(0.28 * gk.ring_w);
+                let amp_dust = (1.0 - gk.depth_ratio) * amp_scale;
                 let dr_r = (r - gk.ring_r) / w_dust;
-                sd += sg0 * BASE_DTG * base_frac * amp_dust * (-0.5 * dr_r * dr_r).exp();
+                sd += sg0_dtg_frac * amp_dust * (-0.5 * dr_r * dr_r).exp();
             }
             sd.max(1e-12)
         };
@@ -1499,17 +1579,11 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
         let sd_tot = sd_0p1 + sd_1 + sd_10;
         sigma_dust_arr.push(sd_tot);
 
-        let tau_nu = (kappa_nu * sd_tot / cos_i).min(50.0);
-        let b_nu = planck_b_nu_cgs(freq_ghz, t_k);
+        let tau_nu = (kappa_nu * sd_tot * inv_cos_i).min(50.0);
+        let b_nu = planck_band.b_nu(t_k);
         let i_nu_cgs = b_nu * (1.0 - (-tau_nu).exp());
-        let i_mjy_beam = (i_nu_cgs * omega_beam_sr / JY_CGS) * 1.0e3;
-        let nu_hz = freq_ghz * 1.0e9;
-        let tb_k = if i_nu_cgs > 1.0e-30 {
-            let pre = 2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_LIGHT_CGS * C_LIGHT_CGS);
-            (H_PLANCK_CGS * nu_hz) / (K_B_CGS * (pre / i_nu_cgs).ln_1p())
-        } else {
-            0.0
-        };
+        let i_mjy_beam = i_nu_cgs * mjy_scale;
+        let tb_k = planck_band.brightness_temp_k(i_nu_cgs);
 
         radial_profile.push(DiskRadialPoint {
             r_au: r,
@@ -1648,8 +1722,6 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
         })
         .collect();
     let has_kinks = !prepared_kinks.is_empty();
-    let inv_cos_i = 1.0 / cos_i;
-    let mjy_scale = (omega_beam_sr / JY_CGS) * 1.0e3;
 
     for iy in 0..n {
         let y_sky = ((iy as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov_radius_au;
@@ -1670,13 +1742,13 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
                 continue;
             }
 
-            // 1. Millimeter Continuum Emission (single O(1) radial bracket lookup)
+            // 1. Millimeter Continuum Emission (single O(1) radial bracket lookup + hoisted Planck band)
             let (lo, hi, t_rad) = bracket_radial(r_au);
             let one_m_t = 1.0 - t_rad;
             let sd = sigma_dust_arr[lo] * one_m_t + sigma_dust_arr[hi] * t_rad;
             let t_k = t_mid_arr[lo] * one_m_t + t_mid_arr[hi] * t_rad;
             let tau_nu = (kappa_nu * sd * inv_cos_i).min(50.0);
-            let b_nu = planck_b_nu_cgs(freq_ghz, t_k);
+            let b_nu = planck_band.b_nu(t_k);
             let i_nu_cgs = b_nu * (1.0 - (-tau_nu).exp());
             raw_cont[idx] = i_nu_cgs * mjy_scale;
 
@@ -1694,7 +1766,7 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
                     1.0
                 };
 
-                let v_k = keplerian_velocity_kms(r_co, m_star);
+                let v_k = v_kep_1au_kms / r_co.sqrt();
                 let (lo_co, hi_co, t_co) = bracket_radial(r_co);
                 let eta = (eta_press_arr[lo_co] * (1.0 - t_co) + eta_press_arr[hi_co] * t_co)
                     .clamp(-0.15, 0.25);
@@ -1903,18 +1975,21 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
 /// Format radial protoplanetary disk structure, snowline C/O, Stokes numbers, drift, and ALMA intensity as RFC-4180 CSV.
 pub fn format_proto_disk_csv(res: &ProtoDiskResult) -> String {
     let mut out = String::with_capacity(8192);
-    out.push_str(&format!(
-        "# Cosmic Gas Studio Wave 57A Protoplanetary Disk Export | Preset: {} | Band: {}\n",
+    let _ = writeln!(
+        out,
+        "# Cosmic Gas Studio Wave 57A Protoplanetary Disk Export | Preset: {} | Band: {}",
         res.preset_name, res.band_label
-    ));
-    out.push_str(&format!(
-        "# M_star={:.2} Msun | L_star={:.2} Lsun | M_disk={:.4} Msun | r_c={:.1} AU | alpha={:.2e} | i={:.1} deg | Beam={:.3} arcsec\n",
+    );
+    let _ = writeln!(
+        out,
+        "# M_star={:.2} Msun | L_star={:.2} Lsun | M_disk={:.4} Msun | r_c={:.1} AU | alpha={:.2e} | i={:.1} deg | Beam={:.3} arcsec",
         res.m_star_msun, res.l_star_lsun, res.m_disk_msun, res.r_c_au, res.alpha_visc, res.inclination_deg, res.beam_fwhm_arcsec
-    ));
+    );
     out.push_str("r_au,sigma_g0_cgs,sigma_g_cgs,sigma_dust_cgs,t_mid_k,cs_kms,v_kep_kms,h_over_r,toomre_q,co_gas,co_solid,st_0p1mm,st_1mm,st_1cm,vr_1mm_ms,tau_nu,tb_k,intensity_mjy_beam\n");
     for p in &res.radial_profile {
-        out.push_str(&format!(
-            "{:.4},{:.6e},{:.6e},{:.6e},{:.3},{:.4},{:.4},{:.5},{:.3},{:.4},{:.4},{:.5e},{:.5e},{:.5e},{:.4},{:.5e},{:.3},{:.4}\n",
+        let _ = writeln!(
+            out,
+            "{:.4},{:.6e},{:.6e},{:.6e},{:.3},{:.4},{:.4},{:.5},{:.3},{:.4},{:.4},{:.5e},{:.5e},{:.5e},{:.4},{:.5e},{:.3},{:.4}",
             p.r_au,
             p.sigma_g0_cgs,
             p.sigma_g_cgs,
@@ -1933,7 +2008,7 @@ pub fn format_proto_disk_csv(res: &ProtoDiskResult) -> String {
             p.tau_nu,
             p.tb_k,
             p.intensity_mjy_beam
-        ));
+        );
     }
     out
 }
@@ -1951,8 +2026,9 @@ pub fn format_proto_disk_apj_latex(res: &ProtoDiskResult) -> String {
     out.push_str("}\n");
     out.push_str("\\startdata\n");
     for g in &res.planet_gaps {
-        out.push_str(&format!(
-            "{} & {:.1} & {:.2} & {:.4} & {:.1} & {:.3} & {:.1} & {:.3} \\\\\n",
+        let _ = writeln!(
+            out,
+            "{} & {:.1} & {:.2} & {:.4} & {:.1} & {:.3} & {:.1} & {:.3} \\\\",
             g.label.replace('&', "\\&"),
             g.radius_au,
             g.mass_mjup,
@@ -1961,24 +2037,26 @@ pub fn format_proto_disk_apj_latex(res: &ProtoDiskResult) -> String {
             g.gap_depth_ratio,
             g.outer_ring_au,
             g.pinte_kink_dv_kms
-        ));
+        );
     }
     out.push_str("\\hline\n");
     for s in &res.snowlines {
-        out.push_str(&format!(
-            "{} Snowline ({:.0}\\,K) & {:.2} & \\nodata & \\nodata & \\nodata & C/O$_{{\\rm gas}}$={:.2} & C/O$_{{\\rm ice}}$={:.2} & \\nodata \\\\\n",
+        let _ = writeln!(
+            out,
+            "{} Snowline ({:.0}\\,K) & {:.2} & \\nodata & \\nodata & \\nodata & C/O$_{{\\rm gas}}$={:.2} & C/O$_{{\\rm ice}}$={:.2} & \\nodata \\\\",
             s.formula,
             s.t_cond_k,
             s.radius_au,
             s.co_gas_outside,
             s.co_solid_outside
-        ));
+        );
     }
     out.push_str("\\enddata\n");
-    out.push_str(&format!(
-        "\\tablecomments{{Synthesized in Cosmic Gas Studio ({}; $M_\\star={:.2}\\,M_\\odot$, $L_\\star={:.2}\\,L_\\odot$, $M_{{\\rm disk}}={:.3}\\,M_\\odot$, $\\alpha={:.1e}$, $i={:.1}^\\circ$, $F_\\nu={:.1}$\\,mJy, $Q_{{\\rm min}}={:.2}$).}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Synthesized in Cosmic Gas Studio ({}; $M_\\star={:.2}\\,M_\\odot$, $L_\\star={:.2}\\,L_\\odot$, $M_{{\\rm disk}}={:.3}\\,M_\\odot$, $\\alpha={:.1e}$, $i={:.1}^\\circ$, $F_\\nu={:.1}$\\,mJy, $Q_{{\\rm min}}={:.2}$).}}",
         res.band_label, res.m_star_msun, res.l_star_lsun, res.m_disk_msun, res.alpha_visc, res.inclination_deg, res.total_flux_mjy, res.q_toomre_min
-    ));
+    );
     out.push_str("\\end{deluxetable*}\n");
     out
 }
@@ -2332,5 +2410,50 @@ mod tests {
             }
         }
         assert!(saw_cold_outer, "Expected at least one cold outer optically-thin Band 7 bin");
+    }
+
+    #[test]
+    fn wave94f_proto_disk_golden_parity() {
+        // 1. Midplane temperature sqrt().sqrt() parity vs powf(0.25)
+        for &(l_star, phi, r_au, q) in &[
+            (6.6, 0.02, 1.0, 0.5),
+            (17.0, 0.025, 45.0, 0.45),
+            (0.34, 0.015, 180.0, 0.6),
+        ] {
+            let fast_1au = midplane_temp_1au_k(l_star, phi);
+            let naive_1au = (phi * l_star * LSUN_ERG_S / (8.0 * PI * SIGMA_SB_CGS * AU_CM * AU_CM))
+                .powf(0.25);
+            assert!((fast_1au - naive_1au).abs() / naive_1au <= 1e-12);
+
+            let fast_t = midplane_temp_k(r_au, l_star, q);
+            let t_irr = midplane_temp_1au_k(l_star, FLARING_PHI_DEFAULT) * r_au.powf(-q);
+            let naive_t = (t_irr.powi(4) + T_MID_FLOOR_K.powi(4)).powf(0.25);
+            assert!((fast_t - naive_t).abs() / naive_t <= 1e-12);
+        }
+
+        // 2. LBP surface density fused x^(-g) / x^(2-g) parity
+        for &(r_au, sigma_c, r_c, g) in &[(0.5, 42.0, 80.0, 1.0), (120.0, 18.5, 65.0, 0.85)] {
+            let fast = lbp_sigma_g0_cgs(r_au, sigma_c, r_c, g);
+            let x = r_au / r_c;
+            let naive = (sigma_c * x.powf(-g) * (-(x.powf(2.0 - g).min(60.0))).exp()).max(1e-10);
+            assert!((fast - naive).abs() / naive <= 1e-12);
+        }
+
+        // 3. Kanagawa+16 gap width sqrt().sqrt() parity
+        let fast_w = kanagawa16_gap_width_au(48.0, 1.5e-3, 0.065, 1.0e-3);
+        let k_p = (1.5e-3_f64).powi(2) * (0.065_f64).powi(-3) / 1.0e-3;
+        let naive_w = 48.0 * (0.41 * k_p.powf(0.25)).clamp(1.6 * 0.065, 0.42);
+        assert!((fast_w - naive_w).abs() / naive_w <= 1e-12);
+
+        // 4. Hoisted PlanckBandCache parity vs direct Planck formula
+        let cache = PlanckBandCache::new(230.538);
+        for &t in &[12.0, 35.0, 150.0, 420.0] {
+            let b_fast = cache.b_nu(t);
+            let nu = 230.538e9_f64;
+            let x = (H_PLANCK_CGS * nu / (K_B_CGS * t)).min(500.0);
+            let pre = 2.0 * H_PLANCK_CGS * nu * nu * nu / (C_LIGHT_CGS * C_LIGHT_CGS);
+            let b_naive = pre / x.exp_m1().max(1e-30);
+            assert!((b_fast - b_naive).abs() / b_naive <= 1e-12);
+        }
     }
 }

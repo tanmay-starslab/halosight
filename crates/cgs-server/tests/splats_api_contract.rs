@@ -1,0 +1,438 @@
+//! Wave 96A HTTP Contract Tests for Progressive `.cgs-splat` Prefix-Streaming API
+//! (`GET /api/splats/status` and `GET /api/splats/prefix`).
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use cgs_core::gaussian_splat::{
+    encode_splat_pack_header, quat_from_axis_angle, read_splat_pack, write_splat_pack_to_bytes,
+    AstroGaussianSplat, SplatPhase, SPLAT_PACK_HEADER_SIZE, SPLAT_PACK_MAGIC, SPLAT_RECORD_BYTES,
+};
+use cgs_server::splats_api::{
+    SplatsStatusResponse, HEADER_SPLAT_FRACTION, HEADER_SPLAT_RETURNED, HEADER_SPLAT_TOTAL,
+};
+use cgs_server::{build_router, AppState};
+use http_body_util::BodyExt;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tower::ServiceExt;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "halosight-{prefix}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn router_with_splat_dir(base: &Path, splat_dir: Option<PathBuf>) -> axum::Router {
+    let state = AppState::new(base.join("no-ui"), base.join("cache")).with_splat_dir_opt(splat_dir);
+    build_router(state)
+}
+
+fn sample_splats(count: usize) -> Vec<AstroGaussianSplat> {
+    (0..count)
+        .map(|i| {
+            let f = i as f32;
+            AstroGaussianSplat {
+                position_kpc: [f * 0.5 - 10.0, (f * 0.3).sin() * 5.0, (f * 0.2).cos() * 2.0],
+                scale_kpc: [1.5 + (i % 4) as f32 * 0.3, 0.7, 0.4],
+                quat: quat_from_axis_angle([0.2, 0.8, -0.5], 0.1 * i as f64),
+                weight: 1.0e5 * (count - i) as f64,
+                temperature_k: 1.0e4 + f * 500.0,
+                metallicity_zsun: 0.3 + (i % 5) as f32 * 0.1,
+                opacity_kappa: if i % 7 == 0 { 0.2 } else { 0.0 },
+                phase: match i % 4 {
+                    0 => SplatPhase::Filament,
+                    1 => SplatPhase::Gas,
+                    2 => SplatPhase::Star,
+                    _ => SplatPhase::Dust,
+                },
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_splats_status_unconfigured_missing_and_populated() {
+    let tmp = TempDirGuard::new("splats-status");
+
+    // 1. Unconfigured (None)
+    let app_none = router_with_splat_dir(tmp.path(), None);
+    let resp = app_none
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.splat_dir, None);
+    assert!(!parsed.splat_dir_exists);
+    assert!(!parsed.ready);
+    assert_eq!(parsed.file_count, 0);
+
+    // 2. Non-existent directory
+    let missing = tmp.path().join("does-not-exist");
+    let app_missing = router_with_splat_dir(tmp.path(), Some(missing.clone()));
+    let resp = app_missing
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        parsed.splat_dir.as_deref(),
+        Some(missing.to_string_lossy().as_ref())
+    );
+    assert!(!parsed.splat_dir_exists);
+    assert!(!parsed.ready);
+
+    // 3. Populated directory with valid pack, corrupt pack, unrelated file, and symlink
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+    let splats = sample_splats(25);
+    let bytes = write_splat_pack_to_bytes(&splats).unwrap();
+    let pack_path = splat_dir.join("tng50_halo.cgs-splat");
+    std::fs::write(&pack_path, &bytes).unwrap();
+    std::fs::write(splat_dir.join("corrupt.cgs-splat"), b"not-a-valid-pack").unwrap();
+    std::fs::write(splat_dir.join("README.txt"), b"ignore me").unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside.cgs-splat");
+        std::fs::write(&outside, &bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, splat_dir.join("symlink_escape.cgs-splat")).unwrap();
+    }
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let st: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(st.splat_dir_exists);
+    assert!(st.ready);
+    // Symlink must be skipped by O_NOFOLLOW; README.txt ignored -> 2 files (corrupt + valid)
+    assert_eq!(st.file_count, 2);
+    assert_eq!(st.total_splats, 25);
+    let valid_entry = st
+        .files
+        .iter()
+        .find(|f| f.filename == "tng50_halo.cgs-splat")
+        .expect("valid splat pack listed");
+    assert!(valid_entry.valid);
+    assert_eq!(valid_entry.splat_count, 25);
+    assert_eq!(valid_entry.size_bytes, bytes.len() as u64);
+
+    let corrupt_entry = st
+        .files
+        .iter()
+        .find(|f| f.filename == "corrupt.cgs-splat")
+        .expect("corrupt splat pack listed");
+    assert!(!corrupt_entry.valid);
+    assert!(corrupt_entry.error.is_some());
+}
+
+#[tokio::test]
+async fn test_splats_prefix_streaming_10_50_100_percent() {
+    let tmp = TempDirGuard::new("splats-prefix");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let total_n = 50usize;
+    let raw_splats = sample_splats(total_n);
+    let full_bytes = write_splat_pack_to_bytes(&raw_splats).unwrap();
+    let (_full_hdr, canonical_sorted) = read_splat_pack(&mut Cursor::new(&full_bytes)).unwrap();
+
+    let pack_path = splat_dir.join("fire2_m12i.cgs-splat");
+    std::fs::write(&pack_path, &full_bytes).unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+
+    for (frac_str, expected_count) in [("0.10", 5usize), ("0.50", 25usize), ("1.0", 50usize)] {
+        let uri = format!("/api/splats/prefix?pack=fire2_m12i.cgs-splat&fraction={frac_str}");
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "failed for fraction={frac_str}");
+
+        let hdr_total = resp
+            .headers()
+            .get(HEADER_SPLAT_TOTAL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let hdr_returned = resp
+            .headers()
+            .get(HEADER_SPLAT_RETURNED)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        let hdr_frac = resp
+            .headers()
+            .get(HEADER_SPLAT_FRACTION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(hdr_total, "50");
+        assert_eq!(hdr_returned, expected_count.to_string());
+        let parsed_frac: f64 = hdr_frac.parse().unwrap();
+        let req_frac: f64 = frac_str.parse().unwrap();
+        assert!((parsed_frac - req_frac).abs() < 1.0e-5);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            body.len(),
+            SPLAT_PACK_HEADER_SIZE + expected_count * SPLAT_RECORD_BYTES as usize
+        );
+        assert_eq!(&body[0..8], &SPLAT_PACK_MAGIC);
+
+        // Must decode cleanly as a CRC32-valid CGSSPLT1 pack matching exact top-k splats
+        // AND recomputed summary metadata (total_weight & bounding_radius_kpc).
+        let (decoded_hdr, decoded_splats) =
+            read_splat_pack(&mut Cursor::new(&body)).expect("valid CGSSPLT1 prefix stream");
+        assert_eq!(decoded_hdr.splat_count as usize, expected_count);
+        assert_eq!(decoded_splats.len(), expected_count);
+        assert_eq!(&decoded_splats[..], &canonical_sorted[..expected_count]);
+
+        let expected_prefix_weight: f64 = canonical_sorted[..expected_count]
+            .iter()
+            .map(|s| s.weight)
+            .sum();
+        let expected_prefix_radius: f64 = canonical_sorted[..expected_count]
+            .iter()
+            .fold(0.0_f64, |acc, s| {
+                let r = ((s.position_kpc[0] as f64).powi(2)
+                    + (s.position_kpc[1] as f64).powi(2)
+                    + (s.position_kpc[2] as f64).powi(2))
+                .sqrt();
+                let max_s = (s.scale_kpc[0] as f64)
+                    .max(s.scale_kpc[1] as f64)
+                    .max(s.scale_kpc[2] as f64);
+                acc.max(r + 3.0 * max_s)
+            });
+        assert!(
+            (decoded_hdr.total_weight - expected_prefix_weight).abs()
+                <= 1.0e-9 * expected_prefix_weight.max(1.0),
+            "fraction={frac_str}: header total_weight {} != prefix sum {}",
+            decoded_hdr.total_weight,
+            expected_prefix_weight
+        );
+        assert!(
+            (decoded_hdr.bounding_radius_kpc as f64 - expected_prefix_radius).abs() <= 1.0e-4,
+            "fraction={frac_str}: header bounding_radius_kpc {} != prefix radius {}",
+            decoded_hdr.bounding_radius_kpc,
+            expected_prefix_radius
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_splats_status_and_prefix_reject_truncated_crc_corrupt_and_header_bomb_packs() {
+    let tmp = TempDirGuard::new("splats-integrity");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let valid_bytes = write_splat_pack_to_bytes(&sample_splats(10)).unwrap();
+
+    // 1. Valid 40-byte header with truncated payload
+    let truncated = &valid_bytes[..SPLAT_PACK_HEADER_SIZE + SPLAT_RECORD_BYTES as usize * 3];
+    std::fs::write(splat_dir.join("truncated.cgs-splat"), truncated).unwrap();
+
+    // 2. Valid 40-byte header + exact length but flipped payload byte (CRC mismatch)
+    let mut crc_bad = valid_bytes.clone();
+    let last_idx = crc_bad.len() - 1;
+    crc_bad[last_idx] ^= 0xFF;
+    std::fs::write(splat_dir.join("crc_bad.cgs-splat"), &crc_bad).unwrap();
+
+    // 3. Header-only bomb declaring 50,000,000 splats (would allocate ~3.2 GB without length check)
+    let bomb_hdr = encode_splat_pack_header(50_000_000, 0x1234_5678, 1.0e12, 100.0).unwrap();
+    std::fs::write(splat_dir.join("header_bomb.cgs-splat"), bomb_hdr).unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+
+    // /api/splats/status must mark all three invalid and report ready == false
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let st: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!st.ready, "corrupt/truncated packs must not mark status ready");
+    assert_eq!(st.file_count, 3);
+    assert_eq!(st.total_splats, 0);
+    for entry in &st.files {
+        assert!(!entry.valid, "{} must be marked invalid", entry.filename);
+        assert!(entry.error.is_some());
+    }
+
+    // /api/splats/prefix must reject all three cleanly without OOM
+    for pack in ["truncated.cgs-splat", "crc_bad.cgs-splat", "header_bomb.cgs-splat"] {
+        let uri = format!("/api/splats/prefix?pack={pack}&fraction=1.0");
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "expected 500 for corrupt/truncated pack {pack}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_splats_prefix_rejects_path_traversal_symlinks_and_bad_fraction() {
+    let tmp = TempDirGuard::new("splats-security");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let outside_pack = tmp.path().join("secret.cgs-splat");
+    let bytes = write_splat_pack_to_bytes(&sample_splats(10)).unwrap();
+    std::fs::write(&outside_pack, &bytes).unwrap();
+    std::fs::write(splat_dir.join("valid.cgs-splat"), &bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_pack, splat_dir.join("escape.cgs-splat")).unwrap();
+    }
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+
+    // Path traversal & invalid extension attempts -> HTTP 400
+    for bad_uri in [
+        "/api/splats/prefix?pack=../secret.cgs-splat&fraction=0.5",
+        "/api/splats/prefix?pack=..%2Fsecret.cgs-splat&fraction=0.5",
+        "/api/splats/prefix?pack=sub/valid.cgs-splat&fraction=0.5",
+        "/api/splats/prefix?pack=valid.txt&fraction=0.5",
+        "/api/splats/prefix?pack=.cgs-splat&fraction=0.5",
+        "/api/splats/prefix?pack=valid.cgs-splat&fraction=0.01",
+        "/api/splats/prefix?pack=valid.cgs-splat&fraction=1.25",
+        "/api/splats/prefix?pack=valid.cgs-splat&fraction=-0.1",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_uri}"
+        );
+    }
+
+    // Symlink inside CGS_SPLAT_DIR -> HTTP 400 (O_NOFOLLOW)
+    #[cfg(unix)]
+    {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/splats/prefix?pack=escape.cgs-splat&fraction=0.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Non-existent valid filename -> HTTP 404
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/prefix?pack=missing.cgs-splat&fraction=0.5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_splats_prefix_bounded_concurrency_semaphore() {
+    let tmp = TempDirGuard::new("splats-sem");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+    let bytes = write_splat_pack_to_bytes(&sample_splats(12)).unwrap();
+    std::fs::write(splat_dir.join("sem.cgs-splat"), &bytes).unwrap();
+
+    let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+        .with_splat_dir(splat_dir)
+        .with_splats_stream_concurrency(1);
+    let sem = state.splats_stream_sem.clone();
+    let app = build_router(state);
+
+    // Hold the only permit: request must wait until permit is released.
+    let permit = sem.clone().acquire_owned().await.unwrap();
+    let handle = tokio::spawn(async move {
+        app.oneshot(
+            Request::builder()
+                .uri("/api/splats/prefix?pack=sem.cgs-splat&fraction=0.25")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!handle.is_finished(), "request should wait on bounded semaphore");
+    drop(permit);
+
+    let resp = handle.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(HEADER_SPLAT_RETURNED)
+            .and_then(|v| v.to_str().ok()),
+        Some("3")
+    );
+}

@@ -276,4 +276,38 @@ describe('Wave 85A Progressive Multi-Resolution 3D LOD Streaming', () => {
     assert.ok(viewportSrc.includes("msg.type === 'cgs:lod-stage'"), 'Viewport3D.ts must handle cgs:lod-stage');
     assert.ok(viewportSrc.includes('cgs-lod-hud'), 'Viewport3D.ts must render Calm Graphite LOD HUD');
   });
+
+  test('per-stage timeout AbortError falls through to Stage 2 and offline fallback without freezing LOD', async () => {
+    const stages: string[] = [];
+    const applied: string[] = [];
+    let fullCalls = 0;
+
+    const controller = createProgressiveLodController({
+      fetchPreview64: async () => {
+        const err = new Error('Stage 1 timeout');
+        err.name = 'AbortError';
+        throw err;
+      },
+      fetchFull256: async () => {
+        fullCalls += 1;
+        const err = new Error('Stage 2 timeout');
+        err.name = 'AbortError';
+        throw err;
+      },
+      onApplyVolume: (_vol: unknown, meta: { stage: string }) => {
+        applied.push(meta.stage);
+      },
+      onStatus: (ev: { stage: string }) => {
+        stages.push(ev.stage);
+      },
+    });
+
+    const res = await controller.load({ datasetId: '488530', field: 'nH', fieldLabel: 'nH', scale: 'CGM' });
+    assert.equal(fullCalls, 1, 'Stage 1 timeout AbortError must still attempt fetchFull256');
+    assert.equal(res.cancelled, false, 'Internal stage timeout must not be treated as controller cancellation');
+    assert.equal(res.offline, true, 'Stage 2 timeout AbortError must settle into offline fallback');
+    assert.equal(res.stage, LOD_STAGE_OFFLINE_FALLBACK);
+    assert.ok(applied.includes(LOD_STAGE_INSTANT_PRIOR));
+    assert.equal(stages[stages.length - 1], LOD_STAGE_OFFLINE_FALLBACK);
+  });
 });

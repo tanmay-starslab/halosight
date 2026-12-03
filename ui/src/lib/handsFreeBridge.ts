@@ -56,7 +56,7 @@ export function createOneEuroFilter(opts: OneEuroOptions = {}): OneEuroFilter {
 
   return {
     filter(value: number, timeSec: number): number {
-      if (!Number.isFinite(value)) return xPrev ?? 0;
+      if (!Number.isFinite(value) || !Number.isFinite(timeSec)) return xPrev ?? 0;
       if (xPrev === null || !(timeSec > tPrev)) {
         if (xPrev === null) {
           xPrev = value;
@@ -100,7 +100,8 @@ export interface EmaDamper {
 }
 
 export function createEmaDamper(opts: EmaDamperOptions = {}): EmaDamper {
-  const tauSec = opts.tauSec ?? 0.05;
+  const rawTau = opts.tauSec ?? 0.05;
+  const tauSec = Number.isFinite(rawTau) ? Math.max(1e-4, rawTau) : 0.05;
   const snapThreshold = opts.snapThreshold ?? 0.02;
   const maxDtSec = opts.maxDtSec ?? 0.05;
 
@@ -108,6 +109,16 @@ export function createEmaDamper(opts: EmaDamperOptions = {}): EmaDamper {
 
   return {
     step(target: EmaPose, dtSec: number): { value: EmaPose; moved: boolean } {
+      if (
+        !Number.isFinite(target.yaw) ||
+        !Number.isFinite(target.pitch) ||
+        !Number.isFinite(target.zoom)
+      ) {
+        return {
+          value: current ? { ...current } : { yaw: 0, pitch: 0, zoom: 1 },
+          moved: false,
+        };
+      }
       if (current === null) {
         current = { yaw: target.yaw, pitch: target.pitch, zoom: target.zoom };
         return { value: { ...current }, moved: true };
@@ -315,7 +326,7 @@ export class HandsFreeBridgeController {
     }
     if (typeof msg.starting === 'boolean') {
       this.state.starting = msg.starting;
-    } else if (!this.state.active) {
+    } else if (typeof msg.active === 'boolean') {
       this.state.starting = false;
     }
     if (typeof msg.ctrl === 'string' && msg.ctrl.trim().length > 0) {
@@ -544,8 +555,19 @@ export class HandsFreeBridgeController {
   }
 
   dispose(): void {
+    if (this.state.active || this.state.starting) {
+      this.stop();
+    }
     this.cardEl?.remove();
     this.cardEl = null;
+    this.statusDotEl = null;
+    this.ctrlLabelEl = null;
+    this.statusLineEl = null;
+    this.sliderEl = null;
+    this.readoutEl = null;
+    this.controlsBodyEl = null;
+    this.fallbackBoxEl = null;
+    this.fallbackMsgEl = null;
     this.chipButtons.clear();
     this.listeners.clear();
   }
