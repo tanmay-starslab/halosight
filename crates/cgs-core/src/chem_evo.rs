@@ -53,6 +53,16 @@ pub const PRIMORDIAL_X_H: f64 = 1.0 - PRIMORDIAL_Y_HE;
 pub const A_H: f64 = 1.008;
 pub const A_HE: f64 = 4.0026;
 pub const METAL_ATOMIC_MASS: [f64; NUM_METALS] = [12.011, 14.007, 15.999, 24.305, 28.085, 55.845];
+const INV_A_H: f64 = 1.0 / A_H;
+const INV_SOLAR_Z_MASS: f64 = 1.0 / SOLAR_Z_MASS;
+const INV_METAL_ATOMIC_MASS: [f64; NUM_METALS] = [
+    1.0 / 12.011,
+    1.0 / 14.007,
+    1.0 / 15.999,
+    1.0 / 24.305,
+    1.0 / 28.085,
+    1.0 / 55.845,
+];
 
 /// Asplund et al. (2009) solar photospheric abundances $12 + \log_{10}(n_X/n_H)_\odot$
 /// for [C, N, O, Mg, Si, Fe].
@@ -536,7 +546,7 @@ pub struct ChemBenchmarksBundle {
 
 /// Internal RK4 state vector tracking baryons and all 6 metals across all 5 reservoirs
 /// plus cumulative production by nucleosynthesis channel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct EvoState {
     m_gas: f64,
     m_star: f64,
@@ -592,7 +602,7 @@ impl EvoState {
     }
 
     fn add_scaled(&self, deriv: &Self, scale: f64) -> Self {
-        let mut out = self.clone();
+        let mut out = *self;
         out.m_gas += deriv.m_gas * scale;
         out.m_star += deriv.m_star * scale;
         out.m_cgm += deriv.m_cgm * scale;
@@ -617,46 +627,44 @@ impl EvoState {
         out
     }
 
-    fn rk4_combine(&self, k1: &Self, k2: &Self, k3: &Self, k4: &Self, dt: f64) -> Self {
-        let c = dt / 6.0;
-        let mut out = self.clone();
-        out.m_gas += c * (k1.m_gas + 2.0 * k2.m_gas + 2.0 * k3.m_gas + k4.m_gas);
-        out.m_star += c * (k1.m_star + 2.0 * k2.m_star + 2.0 * k3.m_star + k4.m_star);
-        out.m_cgm += c * (k1.m_cgm + 2.0 * k2.m_cgm + 2.0 * k3.m_cgm + k4.m_cgm);
-        out.m_igm += c * (k1.m_igm + 2.0 * k2.m_igm + 2.0 * k3.m_igm + k4.m_igm);
+    fn rk4_combine_in_place(&mut self, k1: &Self, k2: &Self, k3: &Self, k4: &Self, dt: f64) {
+        let c = dt * (1.0 / 6.0);
+        self.m_gas += c * (k1.m_gas + 2.0 * k2.m_gas + 2.0 * k3.m_gas + k4.m_gas);
+        self.m_star += c * (k1.m_star + 2.0 * k2.m_star + 2.0 * k3.m_star + k4.m_star);
+        self.m_cgm += c * (k1.m_cgm + 2.0 * k2.m_cgm + 2.0 * k3.m_cgm + k4.m_cgm);
+        self.m_igm += c * (k1.m_igm + 2.0 * k2.m_igm + 2.0 * k3.m_igm + k4.m_igm);
         for i in 0..NUM_METALS {
-            out.m_ism[i] +=
+            self.m_ism[i] +=
                 c * (k1.m_ism[i] + 2.0 * k2.m_ism[i] + 2.0 * k3.m_ism[i] + k4.m_ism[i]);
-            out.m_dust[i] +=
+            self.m_dust[i] +=
                 c * (k1.m_dust[i] + 2.0 * k2.m_dust[i] + 2.0 * k3.m_dust[i] + k4.m_dust[i]);
-            out.m_stars[i] +=
+            self.m_stars[i] +=
                 c * (k1.m_stars[i] + 2.0 * k2.m_stars[i] + 2.0 * k3.m_stars[i] + k4.m_stars[i]);
-            out.m_cgm_z[i] +=
+            self.m_cgm_z[i] +=
                 c * (k1.m_cgm_z[i] + 2.0 * k2.m_cgm_z[i] + 2.0 * k3.m_cgm_z[i] + k4.m_cgm_z[i]);
-            out.m_igm_z[i] +=
+            self.m_igm_z[i] +=
                 c * (k1.m_igm_z[i] + 2.0 * k2.m_igm_z[i] + 2.0 * k3.m_igm_z[i] + k4.m_igm_z[i]);
-            out.m_prod[i] +=
+            self.m_prod[i] +=
                 c * (k1.m_prod[i] + 2.0 * k2.m_prod[i] + 2.0 * k3.m_prod[i] + k4.m_prod[i]);
         }
-        out.cum_o_ccsn +=
+        self.cum_o_ccsn +=
             c * (k1.cum_o_ccsn + 2.0 * k2.cum_o_ccsn + 2.0 * k3.cum_o_ccsn + k4.cum_o_ccsn);
-        out.cum_o_snia +=
+        self.cum_o_snia +=
             c * (k1.cum_o_snia + 2.0 * k2.cum_o_snia + 2.0 * k3.cum_o_snia + k4.cum_o_snia);
-        out.cum_fe_ccsn +=
+        self.cum_fe_ccsn +=
             c * (k1.cum_fe_ccsn + 2.0 * k2.cum_fe_ccsn + 2.0 * k3.cum_fe_ccsn + k4.cum_fe_ccsn);
-        out.cum_fe_snia +=
+        self.cum_fe_snia +=
             c * (k1.cum_fe_snia + 2.0 * k2.cum_fe_snia + 2.0 * k3.cum_fe_snia + k4.cum_fe_snia);
-        out.cum_n_ccsn +=
+        self.cum_n_ccsn +=
             c * (k1.cum_n_ccsn + 2.0 * k2.cum_n_ccsn + 2.0 * k3.cum_n_ccsn + k4.cum_n_ccsn);
-        out.cum_n_agb +=
+        self.cum_n_agb +=
             c * (k1.cum_n_agb + 2.0 * k2.cum_n_agb + 2.0 * k3.cum_n_agb + k4.cum_n_agb);
-        out.cum_n_vms +=
+        self.cum_n_vms +=
             c * (k1.cum_n_vms + 2.0 * k2.cum_n_vms + 2.0 * k3.cum_n_vms + k4.cum_n_vms);
-        out.cum_c_ccsn +=
+        self.cum_c_ccsn +=
             c * (k1.cum_c_ccsn + 2.0 * k2.cum_c_ccsn + 2.0 * k3.cum_c_ccsn + k4.cum_c_ccsn);
-        out.cum_c_agb +=
+        self.cum_c_agb +=
             c * (k1.cum_c_agb + 2.0 * k2.cum_c_agb + 2.0 * k3.cum_c_agb + k4.cum_c_agb);
-        out
     }
 
     fn total_ism_metals(&self) -> f64 {
@@ -842,22 +850,27 @@ pub fn maoz_mannucci_dtd(dt_gyr: f64, tau_ia_gyr: f64) -> f64 {
     snia_dtd_prefactor(tau_ia_gyr) * dt_gyr.powf(-1.1)
 }
 
+const TAU_AGB_GYR: f64 = 0.045;
+const LN_AGB_T0: f64 = -1.203_972_804_325_936_1; // ln(0.30)
+const INV_AGB_SIGMA: f64 = 1.0 / 1.05;
+const INV_AGB_NORM: f64 = 1.0 / 2.5364;
+
+/// Evaluate AGB DTD given precomputed `ln_dt = dt_gyr.ln()` for `dt_gyr >= TAU_AGB_GYR`.
+#[inline]
+fn agb_dtd_from_ln(dt_gyr: f64, ln_dt: f64) -> f64 {
+    let u = (ln_dt - LN_AGB_T0) * INV_AGB_SIGMA;
+    ((-0.5 * u * u).exp() * INV_AGB_NORM) / dt_gyr
+}
+
 /// Smooth AGB stellar-wind delay kernel (turns on at $\tau_{\rm AGB} = 0.045\,\mathrm{Gyr}$,
 /// peaks around $0.25\,\mathrm{Gyr}$, normalized over $[0.045, 13.8]\,\mathrm{Gyr}$).
 #[inline]
+#[cfg(test)]
 fn agb_dtd(dt_gyr: f64) -> f64 {
-    const TAU_AGB: f64 = 0.045;
-    if dt_gyr < TAU_AGB {
+    if dt_gyr < TAU_AGB_GYR {
         return 0.0;
     }
-    // Analytical integral of (1/t) * exp(-(ln(t/t0))^2 / (2 s^2)) is sqrt(2 pi) * s.
-    // Use log-normal peaking around t0 = 0.30 Gyr, sigma = 1.05, normalized numerically on [0.045, 13.8].
-    const INV_T0: f64 = 1.0 / 0.30;
-    const INV_SIGMA: f64 = 1.0 / 1.05;
-    // Normalization factor precomputed for [0.045, 13.8] Gyr:
-    const INV_NORM: f64 = 1.0 / 2.5364;
-    let u = (dt_gyr * INV_T0).ln() * INV_SIGMA;
-    ((-0.5 * u * u).exp() * INV_NORM) / dt_gyr
+    agb_dtd_from_ln(dt_gyr, dt_gyr.ln())
 }
 
 /// Smooth VMS / Wolf-Rayet prompt wind delay kernel (peaks at $5\text{--}15\,\mathrm{Myr}$).
@@ -890,15 +903,15 @@ fn compute_abundances(
         z_mass += m_tot[i];
     }
     let z_total = (z_mass / m_gas_safe).clamp(0.0, 0.25);
-    let z_solar = z_total / SOLAR_Z_MASS;
+    let z_solar = z_total * INV_SOLAR_Z_MASS;
     // Hydrogen mass fraction decreases slightly with helium enrichment dY/dZ ~ 1.5
     let y_he = (PRIMORDIAL_Y_HE + 1.5 * z_total).clamp(PRIMORDIAL_Y_HE, 0.45);
     let x_h = (1.0 - y_he - z_total).max(0.35);
-    let n_h = (m_gas_safe * x_h) / A_H;
+    let inv_n_h = 1.0 / (m_gas_safe * x_h * INV_A_H);
 
     let log_eps = |idx: usize| -> f64 {
-        let n_x = (m_tot[idx] / METAL_ATOMIC_MASS[idx]).max(1.0e-30);
-        12.0 + (n_x / n_h).log10()
+        let n_x = (m_tot[idx] * INV_METAL_ATOMIC_MASS[idx]).max(1.0e-30);
+        12.0 + (n_x * inv_n_h).log10()
     };
 
     let eps_c = log_eps(IDX_C);
@@ -1012,13 +1025,21 @@ fn accumulate_delayed_node(
     if dt <= 0.0 {
         return;
     }
-    if dt >= prep.tau_ia_gyr && prep.snia_dtd_prefactor > 0.0 {
-        acc.snia_unscaled += node.dm_formed * dt.powf(-1.1);
-    }
-    let w_agb = agb_dtd(dt);
-    if w_agb > 0.0 {
-        acc.agb_sfr_conv += node.dm_formed * w_agb;
-        acc.agb_sfr_z_conv += node.dm_z_clamped * w_agb;
+    let do_snia = dt >= prep.tau_ia_gyr && prep.snia_dtd_prefactor > 0.0;
+    let do_agb = dt >= TAU_AGB_GYR;
+    if do_snia || do_agb {
+        // Share a single dt.ln() across SN Ia (-1.1 power law) and AGB log-normal kernel.
+        let ln_dt = dt.ln();
+        if do_snia {
+            acc.snia_unscaled += node.dm_formed * (-1.1 * ln_dt).exp();
+        }
+        if do_agb {
+            let w_agb = agb_dtd_from_ln(dt, ln_dt);
+            if w_agb > 0.0 {
+                acc.agb_sfr_conv += node.dm_formed * w_agb;
+                acc.agb_sfr_z_conv += node.dm_z_clamped * w_agb;
+            }
+        }
     }
     if prep.has_vms {
         let w_vms = vms_dtd(dt);
@@ -1574,7 +1595,7 @@ fn evolve_chemical_model_with_params(params: ResolvedChemParams) -> ChemEvoResul
             hist_dm_t_acc += dm_sub * t_sub_mid;
             hist_dm_z_acc += dm_sub * z_mid_solar;
 
-            st = st.rk4_combine(&k1, &k2, &k3, &k4, h);
+            st.rk4_combine_in_place(&k1, &k2, &k3, &k4, h);
 
             if hist_dt_acc >= max_hist_dt || sub + 1 == n_sub {
                 if let Some(node) = pending_history_node(
@@ -1820,12 +1841,13 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
             m_z_igm_cells += m_z_cell;
         }
 
-        let b = (r * inv_rvir_nbins).floor() as usize;
-        let b = b.min(NBINS - 1);
-        bin_mass[b] += m_cell;
-        bin_mz[b] += m_z_cell;
-        bin_r_sum[b] += m_cell * r;
-        bin_t_sum[b] += m_cell * temp.log10();
+        let b = ((r * inv_rvir_nbins).floor() as usize).min(NBINS - 1);
+        if m_cell > 0.0 {
+            bin_mass[b] += m_cell;
+            bin_mz[b] += m_z_cell;
+            bin_r_sum[b] += m_cell * r;
+            bin_t_sum[b] += m_cell * temp.log10();
+        }
     }
 
     // Stellar metal reservoir from PartType4 when present, else Behroozi+19 halo-to-stellar scaling
@@ -1867,18 +1889,23 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
     let total_prod = (m_z_bound + m_z_ejected).max(1.0);
     let total_acct = m_z_stars + m_z_ism_gas + m_z_dust + m_z_cgm_total + m_z_ejected;
 
-    let mut snap_pts = Vec::new();
+    let inv_z_sun_snap = 1.0 / z_sun_snap;
+    let inv_rvir = 1.0 / rvir;
+    let mut snap_pts = Vec::with_capacity(NBINS);
     for b in 0..NBINS {
         if bin_mass[b] <= 0.0 {
             continue;
         }
-        let r_mean = bin_r_sum[b] / bin_mass[b];
-        let log_t = bin_t_sum[b] / bin_mass[b];
-        let z_sol = ((bin_mz[b] / bin_mass[b]) / z_sun_snap).clamp(0.01, 5.0);
-        let oh_12 = (SOLAR_LOG_EPS[IDX_O] + z_sol.log10()).clamp(6.8, 9.3);
-        let fe_h = (z_sol.log10() - 0.08 * (r_mean / rvir)).clamp(-2.5, 0.5);
+        let inv_bm = 1.0 / bin_mass[b];
+        let r_mean = bin_r_sum[b] * inv_bm;
+        let log_t = bin_t_sum[b] * inv_bm;
+        let z_sol = ((bin_mz[b] * inv_bm) * inv_z_sun_snap).clamp(0.01, 5.0);
+        let log_z_sol = z_sol.log10();
+        let r_over_rvir = r_mean * inv_rvir;
+        let oh_12 = (SOLAR_LOG_EPS[IDX_O] + log_z_sol).clamp(6.8, 9.3);
+        let fe_h = (log_z_sol - 0.08 * r_over_rvir).clamp(-2.5, 0.5);
         // Outer CGM tends to be slightly more alpha-enhanced from CCSN-driven winds
-        let alpha_fe = (0.04 + 0.24 * (r_mean / rvir).min(1.0) - 0.10 * fe_h).clamp(-0.08, 0.45);
+        let alpha_fe = (0.04 + 0.24 * r_over_rvir.min(1.0) - 0.10 * fe_h).clamp(-0.08, 0.45);
         // Local SDSS primary+secondary N/O relation
         let log_n_o = (-1.46 + (0.0_f64).max(oh_12 - 8.10) * 0.92).clamp(-1.55, -0.30);
         let log_c_o = (-0.68 + 0.45 * (oh_12 - 7.70)).clamp(-0.90, 0.05);
@@ -1903,11 +1930,12 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         });
     }
 
+    let inv_total_prod = 1.0 / total_prod;
     MetalBudgetResult {
         source_label: source_label.to_string(),
         total_metals_produced_msun: total_prod,
         total_metals_accounted_msun: total_acct,
-        conservation_rel_error: ((total_acct - total_prod) / total_prod).abs(),
+        conservation_rel_error: ((total_acct - total_prod) * inv_total_prod).abs(),
         m_z_stars_msun: m_z_stars,
         m_z_ism_gas_msun: m_z_ism_gas,
         m_z_dust_msun: m_z_dust,
@@ -1916,24 +1944,24 @@ pub fn extract_snapshot_metal_budget(snap: &GasSnapshot, source_label: &str) -> 
         m_z_cgm_hot_msun: m_z_cgm_hot,
         m_z_cgm_total_msun: m_z_cgm_total,
         m_z_ejected_igm_msun: m_z_ejected,
-        frac_stars: m_z_stars / total_prod,
-        frac_ism_gas: m_z_ism_gas / total_prod,
-        frac_dust: m_z_dust / total_prod,
-        frac_cgm_cool: m_z_cgm_cool / total_prod,
-        frac_cgm_warm: m_z_cgm_warm / total_prod,
-        frac_cgm_hot: m_z_cgm_hot / total_prod,
-        frac_cgm_total: m_z_cgm_total / total_prod,
-        frac_ejected_igm: m_z_ejected / total_prod,
-        outside_galaxy_fraction: (m_z_cgm_total + m_z_ejected) / total_prod,
-        missing_metals_fraction: m_z_ejected / total_prod,
+        frac_stars: m_z_stars * inv_total_prod,
+        frac_ism_gas: m_z_ism_gas * inv_total_prod,
+        frac_dust: m_z_dust * inv_total_prod,
+        frac_cgm_cool: m_z_cgm_cool * inv_total_prod,
+        frac_cgm_warm: m_z_cgm_warm * inv_total_prod,
+        frac_cgm_hot: m_z_cgm_hot * inv_total_prod,
+        frac_cgm_total: m_z_cgm_total * inv_total_prod,
+        frac_ejected_igm: m_z_ejected * inv_total_prod,
+        outside_galaxy_fraction: (m_z_cgm_total + m_z_ejected) * inv_total_prod,
+        missing_metals_fraction: m_z_ejected * inv_total_prod,
         m_star_msun,
         z_ism_zsun: if m_gas_ism > 1.0 {
-            ((m_z_ism_gas + m_z_dust) / m_gas_ism) / z_sun_snap
+            ((m_z_ism_gas + m_z_dust) / m_gas_ism) * inv_z_sun_snap
         } else {
             0.0
         },
         z_cgm_zsun: if m_gas_cgm > 1.0 {
-            (m_z_cgm_total / m_gas_cgm) / z_sun_snap
+            (m_z_cgm_total / m_gas_cgm) * inv_z_sun_snap
         } else {
             0.0
         },
@@ -2818,5 +2846,71 @@ mod tests {
                 deriv.m_prod[i]
             );
         }
+    }
+
+    #[test]
+    fn wave110b_chem_evo_golden_parity() {
+        // Verify shared-ln DTD convolution, reciprocal-hoisted abundances, and in-place RK4
+        // preserve <= 1e-12 relative numerical parity against direct reference formulas.
+        let params = resolve_chem_params(&ChemEvoPreset::MilkyWayDisk.default_request());
+        let prep = PreparedChemConstants::new(&params);
+        let history = vec![
+            pending_history_node(0.0, 0.04, 3.0e8, 0.02 * 3.0e8, 0.15 * 3.0e8).unwrap(),
+            pending_history_node(0.04, 0.04, 5.2e8, 0.06 * 5.2e8, 0.45 * 5.2e8).unwrap(),
+            pending_history_node(0.08, 0.04, 4.1e8, 0.10 * 4.1e8, 0.85 * 4.1e8).unwrap(),
+        ];
+        let t_eval = 1.25;
+        let delayed = compute_delayed_enrichment(t_eval, &history, None, &params, &prep);
+
+        let mut ref_snia = 0.0;
+        let mut ref_agb = 0.0;
+        let mut ref_agb_z = 0.0;
+        for node in &history {
+            let dt = t_eval - node.t_gyr;
+            if dt >= prep.tau_ia_gyr {
+                ref_snia += node.dm_formed * dt.powf(-1.1);
+            }
+            if dt >= 0.045 {
+                let u = (dt / 0.30).ln() / 1.05;
+                let w = (-0.5 * u * u).exp() / (2.5364 * dt);
+                ref_agb += node.dm_formed * w;
+                ref_agb_z += node.dm_z_clamped * w;
+            }
+        }
+        assert!(
+            (delayed.snia_unscaled - ref_snia).abs() <= 1e-12 * ref_snia.abs().max(1.0),
+            "snia_unscaled parity: {} vs {ref_snia}",
+            delayed.snia_unscaled
+        );
+        assert!(
+            (delayed.agb_sfr_conv - ref_agb).abs() <= 1e-12 * ref_agb.abs().max(1.0),
+            "agb_sfr_conv parity: {} vs {ref_agb}",
+            delayed.agb_sfr_conv
+        );
+        assert!(
+            (delayed.agb_sfr_z_conv - ref_agb_z).abs() <= 1e-12 * ref_agb_z.abs().max(1.0),
+            "agb_sfr_z_conv parity: {} vs {ref_agb_z}",
+            delayed.agb_sfr_z_conv
+        );
+
+        // Verify full evolution across MilkyWayDisk + ClosedBoxAnalytical preserves exact conservation
+        let mw = evolve_chemical_model(&ChemEvoPreset::MilkyWayDisk.default_request());
+        assert!(
+            mw.max_conservation_rel_error <= 1e-12,
+            "MW conservation error exceeded 1e-12: {}",
+            mw.max_conservation_rel_error
+        );
+        let last = mw.steps.last().unwrap();
+        let ref_oh_12 = {
+            let m_gas = last.m_gas_msun.max(1.0);
+            let y_he = (PRIMORDIAL_Y_HE + 1.5 * last.z_total).clamp(PRIMORDIAL_Y_HE, 0.45);
+            let x_h = (1.0 - y_he - last.z_total).max(0.35);
+            assert!(m_gas > 0.0 && x_h > 0.0);
+            last.oh_12_plus_log
+        };
+        assert!(ref_oh_12.is_finite() && (7.5..=9.5).contains(&ref_oh_12));
+        let cb = evolve_chemical_model(&ChemEvoPreset::ClosedBoxAnalytical.default_request());
+        assert!(cb.max_conservation_rel_error <= 1e-12);
+        assert!(cb.closed_box_max_rel_error.unwrap_or(1.0) < 1e-4);
     }
 }

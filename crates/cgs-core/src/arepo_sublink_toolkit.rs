@@ -59,6 +59,7 @@ const N_H_SF_THRESH_CM3: f64 = 0.106;
 /// Mean face count of a Lloyd-regularized 3D Voronoi cell.
 const VORONOI_MEAN_FACES: f64 = 15.535;
 const LN_10: f64 = std::f64::consts::LN_10;
+const INV_LN_10: f64 = std::f64::consts::LOG10_E;
 const H0_CGS: f64 = (H0_TNG * 1.0e5) / (1.0e6 * PC_CM);
 const H0_INV_GYR: f64 = (1.0e6 * PC_CM) / (H0_TNG * 1.0e5 * SEC_PER_GYR);
 const RHO_CRIT_0_CGS: f64 = 3.0 * H0_CGS * H0_CGS / (8.0 * PI * G_CGS);
@@ -502,6 +503,7 @@ pub fn sanitize_version_string(raw: &str) -> Option<String> {
 }
 
 /// Flat-LCDM Hubble parameter E(z) = H(z) / H0.
+#[cfg(test)]
 fn ez_tng(z: f64) -> f64 {
     let zp1 = 1.0 + z.max(0.0);
     (OMEGA_M_TNG * zp1 * zp1 * zp1 + OMEGA_L_TNG).sqrt()
@@ -515,21 +517,26 @@ pub fn lookback_time_gyr(z: f64) -> f64 {
     }
     const N: usize = 64;
     let dz = z / (N as f64);
-    let mut sum = 1.0 + 1.0 / ((1.0 + z) * ez_tng(z));
+    let two_dz = 2.0 * dz;
+    #[inline]
+    fn inv_integrand(zp1: f64) -> f64 {
+        1.0 / (zp1 * (OMEGA_M_TNG * zp1 * zp1 * zp1 + OMEGA_L_TNG).sqrt())
+    }
+    let mut sum = 1.0 + inv_integrand(1.0 + z);
     let mut odd_sum = 0.0;
     let mut even_sum = 0.0;
+    let mut zp1_odd = 1.0 + dz;
     let mut i = 1usize;
     while i < N {
-        let z_odd = (i as f64) * dz;
-        odd_sum += 1.0 / ((1.0 + z_odd) * ez_tng(z_odd));
+        odd_sum += inv_integrand(zp1_odd);
         if i + 1 < N {
-            let z_even = ((i + 1) as f64) * dz;
-            even_sum += 1.0 / ((1.0 + z_even) * ez_tng(z_even));
+            even_sum += inv_integrand(zp1_odd + dz);
         }
+        zp1_odd += two_dz;
         i += 2;
     }
     sum += 4.0 * odd_sum + 2.0 * even_sum;
-    H0_INV_GYR * (dz / 3.0) * sum
+    H0_INV_GYR * (dz * (1.0 / 3.0)) * sum
 }
 
 /// Critical density rho_crit(z) in g/cm^3.
@@ -540,11 +547,17 @@ fn rho_crit_cgs(z: f64) -> f64 {
     RHO_CRIT_0_CGS * ez_sq
 }
 
+/// Virial radius R200c directly in cm from halo mass in grams (avoids unused v200 sqrt & unit round-trip).
+#[inline]
+fn halo_r200_cm(m200_g: f64, z: f64) -> f64 {
+    let rho_200 = 200.0 * rho_crit_cgs(z);
+    (THREE_OVER_4PI * m200_g / rho_200).cbrt()
+}
+
 /// Virial radius R200c (kpc) and circular velocity V200c (km/s).
 pub fn halo_r200_v200(m200_msun: f64, z: f64) -> (f64, f64) {
     let m200_g = m200_msun.max(1e6) * M_SUN_G;
-    let rho_200 = 200.0 * rho_crit_cgs(z);
-    let r200_cm = (THREE_OVER_4PI * m200_g / rho_200).cbrt();
+    let r200_cm = halo_r200_cm(m200_g, z);
     let r200_kpc = r200_cm * INV_KPC_CM;
     let v200_km_s = (G_CGS * m200_g / r200_cm).sqrt() * 1.0e-5;
     (r200_kpc, v200_km_s)
@@ -648,9 +661,9 @@ pub fn run_arepo_sublink_toolkit(
         .map(|p| p.label().to_string())
         .unwrap_or_else(|| format!("Custom AREPO / SubLink Model (z = {z_final:.2})"));
 
-    let m200_final = 10.0_f64.powf(log10_m200);
-    let mstar_final = 10.0_f64.powf(log10_mstar);
-    let mbh_final = 10.0_f64.powf(log10_mbh);
+    let m200_final = (LN_10 * log10_m200).exp();
+    let mstar_final = (LN_10 * log10_mstar).exp();
+    let mbh_final = (LN_10 * log10_mbh).exp();
     let (r200_kpc, v200_km_s) = halo_r200_v200(m200_final, z_final);
 
     // -------------------------------------------------------------------------
@@ -741,17 +754,25 @@ pub fn run_arepo_sublink_toolkit(
         let m200_z = m200_final * (-alpha_mah * (z - z_final)).exp().clamp(0.015, 1.0);
         let log10_m200_z = m200_z.log10();
 
+        // Share a single ln(u) across u^1.35, u^1.6, and u^1.75
+        let (u_pow_1p35, u_pow_1p6, u_pow_1p75) = if u > 0.0 {
+            let ln_u = u.ln();
+            ((1.35 * ln_u).exp(), (1.6 * ln_u).exp(), (1.75 * ln_u).exp())
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
         // Stellar mass growth along MPB (faster at high z, flattens after kinetic quenching)
-        let mstar_growth = (0.04 + 0.96 * u.powf(1.35)).clamp(0.03, 1.0);
+        let mstar_growth = (0.04 + 0.96 * u_pow_1p35).clamp(0.03, 1.0);
         let mstar_z = mstar_final * mstar_growth;
-        let log10_mstar_z = mstar_z.log10();
+        let ln_mstar_rel = (mstar_z * 1.0e-10).ln();
+        let log10_mstar_z = 10.0 + ln_mstar_rel * INV_LN_10;
 
         // Ex-situ assembly accumulates monotonically as z decreases (mergers sorted descending by z)
         while merger_cursor < mergers.len() && mergers[merger_cursor].redshift >= z {
             merger_weight_so_far += mergers[merger_cursor].mass_ratio;
             merger_cursor += 1;
         }
-        let u_pow_1p6 = u.powf(1.6);
         let exsitu_progress = if total_merger_weight > 0.0 {
             0.25 * u_pow_1p6 + 0.75 * (merger_weight_so_far * inv_total_merger_weight)
         } else {
@@ -762,7 +783,7 @@ pub fn run_arepo_sublink_toolkit(
         let m_insitu_z = (mstar_z - m_exsitu_z).max(0.0);
 
         // SMBH mass growth track (rapid thermal growth at high z, saturating at low z)
-        let mbh_z = mbh_final * (0.015 + 0.985 * u.powf(1.75)).clamp(0.01, 1.0);
+        let mbh_z = mbh_final * (0.015 + 0.985 * u_pow_1p75).clamp(0.01, 1.0);
         let log10_mbh_z = mbh_z.log10();
 
         // Eddington ratio evolves from higher accretion at early times down to f_edd_now
@@ -775,7 +796,8 @@ pub fn run_arepo_sublink_toolkit(
         let mdot_bh_g_s = (f_edd_z * mdot_edd_z) * MSUN_G_PER_SEC_YR;
         let dt_s = dt_gyr * SEC_PER_GYR;
 
-        let (feedback_mode, de_therm, de_kin) = if f_edd_z >= chi_z {
+        let is_kinetic = f_edd_z < chi_z;
+        let (feedback_mode, de_therm, de_kin) = if !is_kinetic {
             let e_dot = THERM_EDOT_PREFACTOR * mdot_bh_g_s;
             ("thermal".to_string(), e_dot * dt_s, 0.0)
         } else {
@@ -789,25 +811,32 @@ pub fn run_arepo_sublink_toolkit(
         e_kin_cum_erg += de_kin;
 
         // Halo gas gravitational binding energy E_bind ~ G M200 M_gas / (2 R200)
-        let (r200_z_kpc, _) = halo_r200_v200(m200_z, z);
-        let m200_z_g = m200_z * M_SUN_G;
-        let e_bind_z = (G_CGS * m200_z_g * (f_baryon * m200_z_g))
-            / (2.0 * (r200_z_kpc * KPC_CM).max(1.0e18));
+        let m200_z_g = m200_z.max(1e6) * M_SUN_G;
+        let r200_z_cm = halo_r200_cm(m200_z_g, z);
+        let e_bind_z =
+            (G_CGS * m200_z_g * (f_baryon * m200_z_g)) / (2.0 * r200_z_cm.max(1.0e18));
 
         // Gas-depletion quenching track driven by E_kin / E_bind
         let kin_ratio = (e_kin_cum_erg / e_bind_z.max(1.0e50)).clamp(0.0, 50.0);
         let ln_zp1 = (1.0 + z).ln();
-        let ln_mstar_rel = (mstar_z * 1.0e-10).ln();
         let f_gas_raw = (0.16 * (0.85 * ln_zp1 - 0.22 * ln_mstar_rel).exp()).clamp(0.04, 0.72);
-        let depletion_factor = (-0.85 * kin_ratio).exp().clamp(0.02, 1.0);
+        let neg_085_kin = -0.85 * kin_ratio;
+        // ln(0.02) = -3.912023005428146; avoid powf() ln() call for depletion_factor^1.85
+        const LN_0P02: f64 = -3.912_023_005_428_146;
+        const DEPL_FLOOR_POW185: f64 = 0.000_719_292_433_758_263_3; // 0.02^1.85
+        let (depletion_factor, depletion_pow185) = if neg_085_kin <= LN_0P02 {
+            (0.02, DEPL_FLOOR_POW185)
+        } else {
+            (neg_085_kin.exp(), (1.85 * neg_085_kin).exp())
+        };
         let f_gas_z = (f_gas_raw * depletion_factor).clamp(0.005, 0.75);
 
         // Star-forming main sequence sSFR(z) suppressed by gas depletion
         let ssfr_ms_yr = 1.0e-10 * (2.2 * ln_zp1 - 0.12 * ln_mstar_rel).exp();
-        let ssfr_z = (ssfr_ms_yr * depletion_factor.powf(1.85)).clamp(1.0e-13, 1.0e-7);
+        let ssfr_z = (ssfr_ms_yr * depletion_pow185).clamp(1.0e-13, 1.0e-7);
         let log10_ssfr_z = ssfr_z.log10();
 
-        if quenching_redshift.is_none() && log10_ssfr_z < -11.0 && feedback_mode == "kinetic" {
+        if quenching_redshift.is_none() && log10_ssfr_z < -11.0 && is_kinetic {
             quenching_redshift = Some(z);
         }
 
@@ -884,14 +913,19 @@ pub fn run_arepo_sublink_toolkit(
     let mut sum_m = 0.0_f64;
     let mut sum_v = 0.0_f64;
 
+    // Geometric progression recurrences for nh, vol_cm3, and r_cell_cm (eliminates exp, div, cbrt per bin)
+    let nh_step = (LN_10 * d_log_nh).exp();
+    let inv_nh_step = 1.0 / nh_step;
+    let inv_nh_step_cbrt = (-LN_10 * d_log_nh * (1.0 / 3.0)).exp();
+    let mut nh = (LN_10 * log_nh_min).exp();
+    let mut vol_cm3 = vol_prefactor_cm3 / nh;
+    let mut r_cell_cm = (THREE_OVER_4PI * vol_cm3).cbrt();
+
     for j in 0..n_bins {
         let log_nh = log_nh_min + (j as f64) * d_log_nh;
-        let nh = (LN_10 * log_nh).exp();
 
         // Effective Voronoi cell volume V = m_target / rho
-        let vol_cm3 = vol_prefactor_cm3 / nh;
         let vol_kpc3 = vol_cm3 * INV_KPC3_CM3;
-        let r_cell_cm = (THREE_OVER_4PI * vol_cm3).cbrt();
         let r_cell_kpc = r_cell_cm * INV_KPC_CM;
         let face_area_kpc2 = face_area_prefactor * r_cell_kpc * r_cell_kpc;
 
@@ -936,6 +970,10 @@ pub fn run_arepo_sublink_toolkit(
             dt_eulerian_myr,
             is_star_forming: nh >= N_H_SF_THRESH_CM3,
         });
+
+        nh *= nh_step;
+        vol_cm3 *= inv_nh_step;
+        r_cell_cm *= inv_nh_step_cbrt;
     }
 
     // Fused normalization + KPI scan pass (eliminates 2 scratch Vecs and 5 redundant scans)
@@ -1658,6 +1696,60 @@ mod tests {
                 "Voronoi dt_cfl parity mismatch for {:?}",
                 preset
             );
+        }
+    }
+
+    #[test]
+    fn wave110b_arepo_sublink_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        let req = ArepoSublinkPreset::Tng100QuenchedElliptical.default_request();
+        let res = run_arepo_sublink_toolkit(&req).expect("TNG100 elliptical run");
+
+        // 1. Voronoi geometric-progression cell volume & radius parity vs direct exp/div/cbrt
+        let m_cell_g = req.target_gas_mass_msun * M_SUN_G;
+        for bin in &res.voronoi_bins {
+            let nh_ref = 10.0_f64.powf(bin.log10_nh_cm3);
+            let vol_cm3_ref = m_cell_g / (nh_ref * RHO_FROM_NH_CGS);
+            let vol_kpc3_ref = vol_cm3_ref / (KPC_CM * KPC_CM * KPC_CM);
+            let r_kpc_ref = (THREE_OVER_4PI * vol_cm3_ref).cbrt() / KPC_CM;
+            assert!(
+                rel(bin.cell_volume_kpc3, vol_kpc3_ref) <= 1.0e-12,
+                "Voronoi vol parity mismatch at log_nh={}: {} vs {vol_kpc3_ref}",
+                bin.log10_nh_cm3,
+                bin.cell_volume_kpc3
+            );
+            assert!(
+                rel(bin.cell_radius_kpc, r_kpc_ref) <= 1.0e-12,
+                "Voronoi radius parity mismatch at log_nh={}: {} vs {r_kpc_ref}",
+                bin.log10_nh_cm3,
+                bin.cell_radius_kpc
+            );
+        }
+
+        // 2. MPB shared-ln(u), depletion_pow185, and halo_r200_cm binding energy parity
+        let n_snap = res.mpb_track.len();
+        let mstar_final = 10.0_f64.powf(req.log10_mstar_msun);
+        let mbh_final = 10.0_f64.powf(req.log10_mbh_msun);
+        for (i, pt) in res.mpb_track.iter().enumerate() {
+            let u = (i as f64) / ((n_snap - 1) as f64);
+            let mstar_ref = mstar_final * (0.04 + 0.96 * u.powf(1.35)).clamp(0.03, 1.0);
+            let mbh_ref = mbh_final * (0.015 + 0.985 * u.powf(1.75)).clamp(0.01, 1.0);
+            assert!(rel(pt.log10_mstar_msun, mstar_ref.log10()) <= 1.0e-12);
+            assert!(rel(pt.log10_mbh_msun, mbh_ref.log10()) <= 1.0e-12);
+
+            let m200_ref = 10.0_f64.powf(pt.log10_m200_msun);
+            let (r200_kpc_ref, _) = halo_r200_v200(m200_ref, pt.redshift);
+            let m200_g = m200_ref * M_SUN_G;
+            let e_bind_ref =
+                (G_CGS * m200_g * (0.157 * m200_g)) / (2.0 * (r200_kpc_ref * KPC_CM).max(1.0e18));
+            assert!(rel(pt.e_bind_erg, e_bind_ref) <= 1.0e-12);
+
+            let kin_ratio = (pt.e_kin_cum_erg / pt.e_bind_erg.max(1.0e50)).clamp(0.0, 50.0);
+            let depl_ref = (-0.85 * kin_ratio).exp().clamp(0.02, 1.0);
+            let ssfr_ms =
+                1.0e-10 * (1.0 + pt.redshift).powf(2.2) * (mstar_ref / 1.0e10).powf(-0.12);
+            let ssfr_ref = (ssfr_ms * depl_ref.powf(1.85)).clamp(1.0e-13, 1.0e-7).log10();
+            assert!(rel(pt.log10_ssfr_yr, ssfr_ref) <= 1.0e-12);
         }
     }
 }
