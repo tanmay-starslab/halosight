@@ -1,0 +1,637 @@
+// Wave 99E: Live Astro-3DGS Viewport Stage Controller
+// Lightweight overlay lifecycle controller bridging `cgs:set-splat-render-mode`
+// in `portals/unified3d/index.html` to `createAstroSplatBackend` (WebGPU-first
+// with automatic WebGL2 fallback) and `/api/splats/{status,prefix}`.
+//
+// Invariants:
+//   - Default `'volume-raymarch'` mode keeps the overlay canvas hidden & inactive
+//     with zero GPU allocation, zero dynamic imports, and zero network requests.
+//   - Preserves all Wave 85B invariants: never stops active orbit, never enables
+//     or modifies user overlays, and keeps 1D spectroscopy strictly on native
+//     simulation cells/particles (`scope: '3d-2d-rendering-only'`).
+//   - Deterministically disposes GPU resources, cancels pending animation frames,
+//     and aborts in-flight progressive prefix requests on mode switch or `dispose()`.
+
+export const ASTRO_SPLAT_ENGINE_MODES = Object.freeze([
+  "volume-raymarch",
+  "astro-3dgs",
+  "hybrid-volume-3dgs",
+]);
+
+export const ASTRO_SPLAT_RT_MODES = Object.freeze([
+  "optically-thin",
+  "beer-lambert",
+]);
+
+export const ASTRO_SPLAT_SCOPE = "3d-2d-rendering-only";
+
+export const DEFAULT_PROGRESSIVE_FRACTIONS = Object.freeze([0.1, 0.35, 1.0]);
+
+const MIN_VIEWPORT_DIM = 1;
+const MAX_DPR = 2.0;
+
+/**
+ * Normalize an incoming engineMode value.
+ * @param {unknown} value
+ * @param {string} [fallback="volume-raymarch"]
+ * @returns {'volume-raymarch'|'astro-3dgs'|'hybrid-volume-3dgs'}
+ */
+export function normalizeEngineMode(value, fallback = "volume-raymarch") {
+  if (
+    value === "volume-raymarch" ||
+    value === "astro-3dgs" ||
+    value === "hybrid-volume-3dgs"
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+/**
+ * Normalize an incoming radiativeTransfer value.
+ * @param {unknown} value
+ * @param {string} [fallback="optically-thin"]
+ * @returns {'optically-thin'|'beer-lambert'}
+ */
+export function normalizeRadiativeTransfer(value, fallback = "optically-thin") {
+  if (value === "optically-thin" || value === "beer-lambert") {
+    return value;
+  }
+  return fallback;
+}
+
+/**
+ * Extract column-major view/projection matrices and pixel focal lengths
+ * from a Three.js PerspectiveCamera or OrthographicCamera (or compatible mock).
+ *
+ * @param {any} camera
+ * @param {number} width
+ * @param {number} height
+ * @returns {{
+ *   viewMatrix: Float32Array,
+ *   projMatrix: Float32Array,
+ *   viewport: [number, number],
+ *   focal: [number, number],
+ * } | null}
+ */
+export function extractCameraFrame(camera, width, height) {
+  if (!camera) return null;
+  if (typeof camera.updateMatrixWorld === "function") {
+    camera.updateMatrixWorld();
+  }
+  const viewRaw =
+    camera.matrixWorldInverse?.elements ||
+    camera.viewMatrix?.elements ||
+    camera.viewMatrix;
+  const projRaw =
+    camera.projectionMatrix?.elements ||
+    camera.projMatrix?.elements ||
+    camera.projMatrix;
+
+  if (!viewRaw || viewRaw.length < 16 || !projRaw || projRaw.length < 16) {
+    return null;
+  }
+
+  const w = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(width) || 0));
+  const h = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(height) || 0));
+
+  const viewMatrix = viewRaw instanceof Float32Array ? viewRaw : new Float32Array(viewRaw);
+  const projMatrix = projRaw instanceof Float32Array ? projRaw : new Float32Array(projRaw);
+
+  // Derive pixel focal lengths directly from the projection matrix diagonal so
+  // both PerspectiveCamera (zoom/fov/aspect) and OrthographicCamera stay exact.
+  const m00 = Math.abs(Number(projMatrix[0]) || 0);
+  const m11 = Math.abs(Number(projMatrix[5]) || 0);
+  const fx = Math.max(1.0, m00 * 0.5 * w);
+  const fy = Math.max(1.0, m11 * 0.5 * h);
+
+  return {
+    viewMatrix,
+    projMatrix,
+    viewport: [w, h],
+    focal: [fx, fy],
+  };
+}
+
+/**
+ * Create a lightweight Astro-3DGS overlay controller for the unified 3D stage.
+ *
+ * @param {object} [options]
+ * @param {HTMLCanvasElement|null} [options.canvas] Overlay canvas element
+ * @param {HTMLElement|null} [options.stageEl] Stage container used for sizing
+ * @param {() => any} [options.getViewer] Returns active Three.js viewer (`{ camera, canvas, ... }`)
+ * @param {() => string} [options.getApiBase] Returns API base URL (default `""`)
+ * @param {typeof fetch} [options.fetchFn] Optional injected fetch implementation
+ * @param {() => Promise<{ createAstroSplatBackend: Function }>} [options.loadBackendModule]
+ *   Optional lazy module loader (defaults to `() => import("./gaussianSplatWebGPU.js")`)
+ * @param {GPU|null} [options.gpu] Optional injected `navigator.gpu` for testing
+ * @param {WebGL2RenderingContext|null} [options.gl] Optional injected WebGL2 context for testing
+ * @param {boolean} [options.preferWebGPU=true]
+ * @param {number[]} [options.progressiveFractions] Prefix fractions to stream (default `[0.1, 0.35, 1.0]`)
+ * @param {string|null} [options.pack] Optional explicit `.cgs-splat` pack filename
+ * @param {(state: object) => void} [options.onStateChange] Called whenever controller state updates
+ * @param {(ms: number, result: object) => void} [options.onRender] Optional render timing callback
+ * @param {() => number} [options.getDpr] Optional DPR getter (default `window.devicePixelRatio || 1`)
+ * @param {(cb: FrameRequestCallback) => number} [options.raf]
+ * @param {(id: number) => void} [options.cancelRaf]
+ */
+export function createAstroSplatStageController(options = {}) {
+  let canvasEl = options.canvas || null;
+  const stageEl = options.stageEl || null;
+  let getViewer = typeof options.getViewer === "function" ? options.getViewer : () => null;
+  const getApiBase = typeof options.getApiBase === "function" ? options.getApiBase : () => "";
+  const fetchFn =
+    typeof options.fetchFn === "function"
+      ? options.fetchFn
+      : typeof fetch === "function"
+        ? (...args) => fetch(...args)
+        : null;
+  const loadBackendModule =
+    typeof options.loadBackendModule === "function"
+      ? options.loadBackendModule
+      : () => import("./gaussianSplatWebGPU.js");
+  const getDpr =
+    typeof options.getDpr === "function"
+      ? options.getDpr
+      : () =>
+          typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio)
+            ? window.devicePixelRatio
+            : 1;
+  const rafFn =
+    typeof options.raf === "function"
+      ? options.raf
+      : typeof requestAnimationFrame === "function"
+        ? (cb) => requestAnimationFrame(cb)
+        : null;
+  const cancelRafFn =
+    typeof options.cancelRaf === "function"
+      ? options.cancelRaf
+      : typeof cancelAnimationFrame === "function"
+        ? (id) => cancelAnimationFrame(id)
+        : null;
+
+  const progressiveFractions =
+    Array.isArray(options.progressiveFractions) && options.progressiveFractions.length > 0
+      ? options.progressiveFractions
+          .map((v) => Number(v))
+          .filter((v) => Number.isFinite(v) && v >= 0.05 && v <= 1.0)
+      : [...DEFAULT_PROGRESSIVE_FRACTIONS];
+
+  let engineMode = "volume-raymarch";
+  let radiativeTransfer = "optically-thin";
+  let backend = null;
+  let backendKind = "none";
+  let fallbackReason = null;
+  let activePack = typeof options.pack === "string" && options.pack ? options.pack : null;
+  let splatCount = 0;
+  let progressiveFraction = 0;
+  let status = "idle";
+  let lastError = null;
+  let disposed = false;
+
+  let activationGen = 0;
+  let fetchAbort = null;
+  let pendingRafId = 0;
+  let renderCount = 0;
+
+  function isSplatMode(mode = engineMode) {
+    return mode === "astro-3dgs" || mode === "hybrid-volume-3dgs";
+  }
+
+  function getActiveCanvas() {
+    if (backend && backend.canvas) {
+      canvasEl = backend.canvas;
+    }
+    return canvasEl;
+  }
+
+  function applyCanvasPresentation() {
+    const c = getActiveCanvas();
+    if (!c) return;
+    const active = !disposed && isSplatMode();
+    if ("hidden" in c) {
+      c.hidden = !active;
+    }
+    if (c.style) {
+      c.style.display = active ? "block" : "none";
+      c.style.pointerEvents = "none";
+      if (!active) {
+        c.style.background = "";
+      } else if (engineMode === "astro-3dgs" && splatCount > 0) {
+        c.style.background = "var(--stage-bg, #070a10)";
+      } else {
+        c.style.background = "transparent";
+      }
+    }
+    if (c.dataset) {
+      c.dataset.splatEngineMode = engineMode;
+      c.dataset.splatRadiativeTransfer = radiativeTransfer;
+      c.dataset.splatBackend = backendKind;
+      c.dataset.splatActive = active ? "true" : "false";
+    }
+  }
+
+  function getState() {
+    return {
+      engineMode,
+      radiativeTransfer,
+      scope: ASTRO_SPLAT_SCOPE,
+      active: !disposed && isSplatMode(),
+      backend: backendKind,
+      fallbackReason,
+      splatCount,
+      progressiveFraction,
+      pack: activePack,
+      status,
+      error: lastError,
+      disposed,
+      renderCount,
+    };
+  }
+
+  function emitState() {
+    if (typeof options.onStateChange === "function") {
+      try {
+        options.onStateChange(getState());
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  function cancelPendingRender() {
+    if (pendingRafId && cancelRafFn) {
+      cancelRafFn(pendingRafId);
+    }
+    pendingRafId = 0;
+  }
+
+  function abortInFlightFetch() {
+    if (fetchAbort) {
+      try {
+        fetchAbort.abort();
+      } catch {
+        // ignore abort errors
+      }
+      fetchAbort = null;
+    }
+  }
+
+  function releaseBackend() {
+    cancelPendingRender();
+    abortInFlightFetch();
+    if (backend) {
+      try {
+        backend.dispose();
+      } catch {
+        // ignore secondary teardown errors
+      }
+      backend = null;
+    }
+    backendKind = "none";
+    fallbackReason = null;
+    splatCount = 0;
+    progressiveFraction = 0;
+    status = "idle";
+    lastError = null;
+  }
+
+  function syncCanvasDimensions() {
+    const c = getActiveCanvas();
+    if (!c) return { width: 0, height: 0 };
+    const viewer = getViewer?.();
+    const refEl = stageEl || viewer?.canvas || c;
+    const rect =
+      refEl && typeof refEl.getBoundingClientRect === "function"
+        ? refEl.getBoundingClientRect()
+        : null;
+    const dpr = Math.max(1, Math.min(MAX_DPR, Number(getDpr()) || 1));
+
+    let cssW = rect && rect.width > 0 ? rect.width : 0;
+    let cssH = rect && rect.height > 0 ? rect.height : 0;
+    if (cssW <= 0 && viewer?.canvas?.width > 0) {
+      cssW = viewer.canvas.width / dpr;
+    }
+    if (cssH <= 0 && viewer?.canvas?.height > 0) {
+      cssH = viewer.canvas.height / dpr;
+    }
+
+    const targetW = cssW > 0 ? Math.max(MIN_VIEWPORT_DIM, Math.round(cssW * dpr)) : Math.max(MIN_VIEWPORT_DIM, Number(c.width) || 1);
+    const targetH = cssH > 0 ? Math.max(MIN_VIEWPORT_DIM, Math.round(cssH * dpr)) : Math.max(MIN_VIEWPORT_DIM, Number(c.height) || 1);
+
+    if (c.width !== targetW) c.width = targetW;
+    if (c.height !== targetH) c.height = targetH;
+    return { width: targetW, height: targetH };
+  }
+
+  function renderNow() {
+    if (disposed || !isSplatMode() || !backend || backend.isDisposed?.()) {
+      return null;
+    }
+    if (splatCount <= 0) {
+      return null;
+    }
+    const viewer = getViewer?.();
+    const camera = viewer?.camera || null;
+    const { width, height } = syncCanvasDimensions();
+    const frame = extractCameraFrame(camera, width, height);
+    if (!frame) return null;
+
+    const t0 = typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+    const clearValue =
+      engineMode === "astro-3dgs"
+        ? { r: 0.02, g: 0.03, b: 0.05, a: 1.0 }
+        : { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+
+    const result = backend.render({
+      viewMatrix: frame.viewMatrix,
+      projMatrix: frame.projMatrix,
+      viewport: frame.viewport,
+      focal: frame.focal,
+      mode: radiativeTransfer,
+      clearValue,
+    });
+    renderCount += 1;
+
+    const t1 = typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+    if (typeof options.onRender === "function") {
+      try {
+        options.onRender(Math.max(0, t1 - t0), result);
+      } catch {
+        // isolate telemetry errors
+      }
+    }
+    return result;
+  }
+
+  function scheduleRender() {
+    if (disposed || !isSplatMode() || !backend || splatCount <= 0) return;
+    if (pendingRafId) return;
+    if (rafFn) {
+      pendingRafId = rafFn(() => {
+        pendingRafId = 0;
+        renderNow();
+      });
+    } else {
+      renderNow();
+    }
+  }
+
+  async function resolvePackName(signal) {
+    if (activePack) return activePack;
+    if (!fetchFn) return null;
+    const base = String(getApiBase() || "").replace(/\/+$/, "");
+    const resp = await fetchFn(`${base}/api/splats/status`, { signal });
+    if (!resp || !resp.ok) {
+      return null;
+    }
+    const data = await resp.json();
+    const files = Array.isArray(data?.files) ? data.files : [];
+    const chosen = files.find((f) => f && f.valid && Number(f.splat_count) > 0 && typeof f.filename === "string");
+    if (!chosen) return null;
+    activePack = chosen.filename;
+    return activePack;
+  }
+
+  async function streamProgressiveSplats(gen) {
+    if (!fetchFn || disposed || gen !== activationGen || !backend) return;
+
+    abortInFlightFetch();
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    fetchAbort = controller;
+    const signal = controller ? controller.signal : undefined;
+
+    try {
+      const packName = await resolvePackName(signal);
+      if (disposed || gen !== activationGen || !backend) return;
+      if (!packName) {
+        status = "empty";
+        applyCanvasPresentation();
+        emitState();
+        return;
+      }
+
+      const base = String(getApiBase() || "").replace(/\/+$/, "");
+      for (const frac of progressiveFractions) {
+        if (disposed || gen !== activationGen || !backend) return;
+        const url = `${base}/api/splats/prefix?pack=${encodeURIComponent(packName)}&fraction=${frac}`;
+        const resp = await fetchFn(url, { signal });
+        if (disposed || gen !== activationGen || !backend) return;
+        if (!resp || !resp.ok) {
+          throw new Error(`Splat prefix request failed (${resp?.status ?? "network"})`);
+        }
+        const buf = await resp.arrayBuffer();
+        if (disposed || gen !== activationGen || !backend) return;
+
+        // Server returns a valid CGSSPLT1 prefix already trimmed to `frac`,
+        // so decode 100% of the received buffer.
+        const decoded = backend.uploadProgressivePrefix(buf, 1.0);
+        splatCount = Number(decoded?.count) || backend.getSplatCount?.() || 0;
+        progressiveFraction = frac;
+        status = frac >= 1.0 ? "ready" : "loading";
+        applyCanvasPresentation();
+        renderNow();
+        emitState();
+      }
+    } catch (err) {
+      if (disposed || gen !== activationGen) return;
+      if (err && (err.name === "AbortError" || signal?.aborted)) return;
+      lastError = err instanceof Error ? err.message : String(err);
+      status = "error";
+      emitState();
+    } finally {
+      if (fetchAbort === controller) {
+        fetchAbort = null;
+      }
+    }
+  }
+
+  async function ensureBackendActive(gen) {
+    if (backend && !backend.isDisposed?.()) {
+      backend.setMode(radiativeTransfer);
+      applyCanvasPresentation();
+      if (splatCount > 0) {
+        renderNow();
+      }
+      emitState();
+      return backend;
+    }
+
+    status = "loading";
+    lastError = null;
+    applyCanvasPresentation();
+    syncCanvasDimensions();
+    emitState();
+
+    try {
+      const mod = await loadBackendModule();
+      if (disposed || gen !== activationGen || !isSplatMode()) {
+        return null;
+      }
+      const factory = mod?.createAstroSplatBackend;
+      if (typeof factory !== "function") {
+        throw new Error("gaussianSplatWebGPU.js missing createAstroSplatBackend export");
+      }
+
+      const created = await factory({
+        canvas: canvasEl,
+        gl: options.gl || null,
+        gpu: options.gpu,
+        preferWebGPU: options.preferWebGPU !== false,
+        mode: radiativeTransfer,
+        sigmaRadius: options.sigmaRadius,
+        lowPassVar: options.lowPassVar,
+        powerPreference: options.powerPreference,
+        onFallback: (reason) => {
+          fallbackReason = reason;
+          backendKind = "webgl2";
+          applyCanvasPresentation();
+          emitState();
+        },
+      });
+
+      if (disposed || gen !== activationGen || !isSplatMode()) {
+        try {
+          created?.dispose?.();
+        } catch {
+          // ignore teardown on cancelled activation
+        }
+        return null;
+      }
+
+      backend = created;
+      backendKind = created.backend || "webgl2";
+      fallbackReason = created.fallbackReason || fallbackReason;
+      if (created.canvas) {
+        canvasEl = created.canvas;
+      }
+      applyCanvasPresentation();
+      emitState();
+
+      await streamProgressiveSplats(gen);
+      return backend;
+    } catch (err) {
+      if (disposed || gen !== activationGen) return null;
+      lastError = err instanceof Error ? err.message : String(err);
+      status = "error";
+      backendKind = "none";
+      applyCanvasPresentation();
+      emitState();
+      return null;
+    }
+  }
+
+  /**
+   * Apply a `cgs:set-splat-render-mode` message.
+   * Preserves all Wave 85B invariants (never stops orbit, never touches overlays).
+   *
+   * @param {object} msg
+   * @returns {Promise<object>} Current controller state after transition completes
+   */
+  async function setRenderMode(msg) {
+    if (disposed) return getState();
+    const prevEngine = engineMode;
+    const prevRt = radiativeTransfer;
+
+    if (msg && typeof msg === "object") {
+      engineMode = normalizeEngineMode(msg.engineMode, engineMode);
+      radiativeTransfer = normalizeRadiativeTransfer(msg.radiativeTransfer, radiativeTransfer);
+      if (typeof msg.pack === "string" && msg.pack) {
+        activePack = msg.pack;
+      }
+    }
+
+    if (!isSplatMode(engineMode)) {
+      activationGen += 1;
+      releaseBackend();
+      applyCanvasPresentation();
+      emitState();
+      return getState();
+    }
+
+    // Already active in a splat mode with a live backend: switch engine/RT in place
+    if (isSplatMode(prevEngine) && backend && !backend.isDisposed?.()) {
+      if (radiativeTransfer !== prevRt) {
+        backend.setMode(radiativeTransfer);
+      }
+      applyCanvasPresentation();
+      if (splatCount > 0) {
+        renderNow();
+      }
+      emitState();
+      return getState();
+    }
+
+    // Transitioning from volume-raymarch -> astro-3dgs or hybrid-volume-3dgs
+    const gen = ++activationGen;
+    await ensureBackendActive(gen);
+    return getState();
+  }
+
+  /**
+   * Upload pre-decoded or raw CGSSPLT1 splat data directly into the active backend
+   * (useful for testing or in-memory splat injection without network round-trip).
+   */
+  function uploadSplats(splatData, fraction = 1.0) {
+    if (disposed || !backend || backend.isDisposed?.()) return null;
+    const isRaw = splatData instanceof ArrayBuffer || ArrayBuffer.isView(splatData);
+    const res = isRaw
+      ? backend.uploadProgressivePrefix(splatData, fraction)
+      : backend.uploadSplats(splatData);
+    splatCount = Number(res?.count) || backend.getSplatCount?.() || 0;
+    progressiveFraction = fraction;
+    status = splatCount > 0 ? "ready" : "empty";
+    applyCanvasPresentation();
+    if (splatCount > 0) {
+      renderNow();
+    }
+    emitState();
+    return res;
+  }
+
+  function attachViewer(viewerRef) {
+    getViewer = typeof viewerRef === "function" ? viewerRef : () => viewerRef;
+    if (!disposed && isSplatMode() && backend && splatCount > 0) {
+      syncCanvasDimensions();
+      scheduleRender();
+    }
+  }
+
+  function handleResize() {
+    if (disposed || !isSplatMode()) return;
+    syncCanvasDimensions();
+    scheduleRender();
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    activationGen += 1;
+    releaseBackend();
+    applyCanvasPresentation();
+    emitState();
+  }
+
+  // Ensure overlay canvas starts hidden and inactive in default volume-raymarch mode
+  applyCanvasPresentation();
+
+  return {
+    setRenderMode,
+    uploadSplats,
+    attachViewer,
+    scheduleRender,
+    renderNow,
+    handleResize,
+    getState,
+    getBackend: () => backend,
+    isActive: () => !disposed && isSplatMode(),
+    isDisposed: () => disposed,
+    dispose,
+  };
+}

@@ -1,0 +1,542 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import {
+  packCgsSplats,
+  // @ts-expect-error -- plain JS shared portal module
+} from '../../../portals/shared/js/gaussianSplatRenderer.js';
+// @ts-expect-error -- plain JS shared portal module
+import * as splatWebGpuModule from '../../../portals/shared/js/gaussianSplatWebGPU.js';
+import {
+  ASTRO_SPLAT_SCOPE,
+  extractCameraFrame,
+  createAstroSplatStageController,
+  // @ts-expect-error -- plain JS shared portal module
+} from '../../../portals/shared/js/astroSplatStageController.js';
+
+function createMockWebGL2Context() {
+  let nextId = 1;
+  const allocated = {
+    shaders: new Set<number>(),
+    programs: new Set<number>(),
+    vaos: new Set<number>(),
+    buffers: new Set<number>(),
+  };
+  const deleted = {
+    shaders: new Set<number>(),
+    programs: new Set<number>(),
+    vaos: new Set<number>(),
+    buffers: new Set<number>(),
+  };
+  const calls: Array<{ fn: string; args: unknown[] }> = [];
+
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406,
+    BLEND: 0x0be2,
+    ONE: 1,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    TRIANGLE_STRIP: 0x0005,
+
+    createShader: () => {
+      const id = nextId++;
+      allocated.shaders.add(id);
+      return id;
+    },
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    deleteShader: (id: number) => {
+      deleted.shaders.add(id);
+    },
+
+    createProgram: () => {
+      const id = nextId++;
+      allocated.programs.add(id);
+      return id;
+    },
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
+    useProgram: () => {},
+    deleteProgram: (id: number) => {
+      deleted.programs.add(id);
+    },
+    getUniformLocation: (_prog: unknown, name: string) => ({ name }),
+
+    createVertexArray: () => {
+      const id = nextId++;
+      allocated.vaos.add(id);
+      return id;
+    },
+    bindVertexArray: () => {},
+    deleteVertexArray: (id: number) => {
+      deleted.vaos.add(id);
+    },
+
+    createBuffer: () => {
+      const id = nextId++;
+      allocated.buffers.add(id);
+      return id;
+    },
+    bindBuffer: () => {},
+    bufferData: () => {},
+    deleteBuffer: (id: number) => {
+      deleted.buffers.add(id);
+    },
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+
+    enable: () => {},
+    depthMask: () => {},
+    blendFunc: (src: number, dst: number) => {
+      calls.push({ fn: 'blendFunc', args: [src, dst] });
+    },
+    uniformMatrix4fv: (loc: { name?: string } | null, _t: boolean, value: Float32Array) => {
+      calls.push({ fn: 'uniformMatrix4fv', args: [loc?.name, Array.from(value)] });
+    },
+    uniform2f: (loc: { name?: string } | null, x: number, y: number) => {
+      calls.push({ fn: 'uniform2f', args: [loc?.name, x, y] });
+    },
+    uniform1f: (loc: { name?: string } | null, v: number) => {
+      calls.push({ fn: 'uniform1f', args: [loc?.name, v] });
+    },
+    uniform1i: (loc: { name?: string } | null, v: number) => {
+      calls.push({ fn: 'uniform1i', args: [loc?.name, v] });
+    },
+    drawArraysInstanced: (mode: number, first: number, count: number, instanceCount: number) => {
+      calls.push({ fn: 'drawArraysInstanced', args: [mode, first, count, instanceCount] });
+    },
+
+    __stats: {
+      allocated,
+      deleted,
+      calls,
+      liveCount: () =>
+        (allocated.shaders.size - deleted.shaders.size) +
+        (allocated.programs.size - deleted.programs.size) +
+        (allocated.vaos.size - deleted.vaos.size) +
+        (allocated.buffers.size - deleted.buffers.size),
+    },
+  };
+  return gl;
+}
+
+function createMockWebGPUEnv() {
+  let resolveLost: ((info: { reason: string; message: string }) => void) | null = null;
+  const lostPromise = new Promise<{ reason: string; message: string }>((res) => {
+    resolveLost = res;
+  });
+  let nextBufId = 1;
+  const activeBuffers = new Set<number>();
+  const submittedCommands: number[] = [];
+
+  const device = {
+    lost: lostPromise,
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBindGroup: () => ({}),
+    createBuffer: (desc: { size: number }) => {
+      const id = nextBufId++;
+      activeBuffers.add(id);
+      return {
+        id,
+        size: desc.size,
+        destroy: () => {
+          activeBuffers.delete(id);
+        },
+      };
+    },
+    queue: {
+      writeBuffer: () => {},
+      submit: (cmds: unknown[]) => {
+        submittedCommands.push(cmds.length);
+      },
+    },
+    createCommandEncoder: () => ({
+      beginComputePass: () => ({
+        setPipeline: () => {},
+        setBindGroup: () => {},
+        dispatchWorkgroups: () => {},
+        end: () => {},
+      }),
+      beginRenderPass: () => ({
+        setPipeline: () => {},
+        setBindGroup: () => {},
+        draw: () => {},
+        end: () => {},
+      }),
+      finish: () => ({ ok: true }),
+    }),
+  };
+
+  const gpu = {
+    getPreferredCanvasFormat: () => 'bgra8unorm',
+    requestAdapter: async () => ({
+      requestDevice: async () => device,
+    }),
+  };
+
+  return {
+    gpu,
+    activeBuffers,
+    submittedCommands,
+    triggerDeviceLoss: (message = 'simulated GPU reset') => {
+      resolveLost?.({ reason: 'destroyed', message });
+    },
+  };
+}
+
+function createMockCanvas(gl: unknown, webgpuContext?: unknown) {
+  let lockedMode: string | null = null;
+  const style: Record<string, string> = {};
+  const dataset: Record<string, string> = {};
+  const canvas = {
+    width: 800,
+    height: 600,
+    hidden: false,
+    style,
+    dataset,
+    getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    getContext: (kind: string) => {
+      if (kind === 'webgpu' && webgpuContext && (!lockedMode || lockedMode === 'webgpu')) {
+        lockedMode = 'webgpu';
+        return webgpuContext;
+      }
+      if (kind === 'webgl2' && (!lockedMode || lockedMode === 'webgl2')) {
+        lockedMode = 'webgl2';
+        return gl;
+      }
+      return null;
+    },
+  };
+  return canvas;
+}
+
+function createMockViewer(opts: { autoRotate?: boolean; camZ?: number } = {}) {
+  const camZ = opts.camZ ?? 120;
+  const viewElements = new Float32Array([
+    1, 0, 0, 0,
+    0, 1, 0, 0,
+    0, 0, 1, 0,
+    0, 0, -camZ, 1,
+  ]);
+  const projElements = new Float32Array([
+    1.8, 0, 0, 0,
+    0, 2.4, 0, 0,
+    0, 0, -1.002, -1,
+    0, 0, -0.2002, 0,
+  ]);
+  return {
+    camera: {
+      matrixWorldInverse: { elements: viewElements },
+      projectionMatrix: { elements: projElements },
+      updateMatrixWorld: () => {},
+    },
+    controls: {
+      autoRotate: opts.autoRotate ?? true,
+    },
+    canvas: {
+      width: 800,
+      height: 600,
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+    },
+  };
+}
+
+function makeSampleSplatBuffer(count: number): ArrayBuffer {
+  const splats = Array.from({ length: count }, (_, i) => ({
+    position: [(i - count / 2) * 2.0, (i % 5) * 1.5, -10 - i * 0.5],
+    scale: [1.2, 0.8, 0.6],
+    quaternion: [0, 0, 0, 1],
+    color: [0.3, 0.7, 1.0, 0.85],
+    weight: 10.0 + i,
+    importance: 100.0 - i,
+  }));
+  const bytes: Uint8Array = packCgsSplats(splats, { boxHalfKpc: 200 });
+  return (bytes.buffer as ArrayBuffer).slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
+function createMockFetch(packName = 'cgm_halo_001.cgs-splat', totalSplats = 40) {
+  const requestedUrls: string[] = [];
+  const fetchFn = async (url: string) => {
+    requestedUrls.push(url);
+    if (url.includes('/api/splats/status')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ready: true,
+          file_count: 1,
+          total_splats: totalSplats,
+          files: [
+            {
+              filename: packName,
+              splat_count: totalSplats,
+              size_bytes: 40 + totalSplats * 64,
+              version: 1,
+              total_weight: 500,
+              bounding_radius_kpc: 200,
+              valid: true,
+            },
+          ],
+        }),
+      };
+    }
+    if (url.includes('/api/splats/prefix')) {
+      const parsed = new URL(url, 'http://localhost');
+      const frac = Number(parsed.searchParams.get('fraction') || '1');
+      const n = Math.max(1, Math.round(totalSplats * frac));
+      const buf = makeSampleSplatBuffer(n);
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => buf,
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}), arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  return { fetchFn, requestedUrls };
+}
+
+describe('Wave 99E: Astro-3DGS Stage Controller', () => {
+  test('volume-raymarch default keeps overlay hidden and inactive with zero GPU or network cost', () => {
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    const viewer = createMockViewer({ autoRotate: true });
+    let moduleLoads = 0;
+    const { fetchFn, requestedUrls } = createMockFetch();
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => {
+        moduleLoads += 1;
+        return splatWebGpuModule;
+      },
+      gpu: null,
+    });
+
+    const st = ctrl.getState();
+    assert.equal(st.engineMode, 'volume-raymarch');
+    assert.equal(st.radiativeTransfer, 'optically-thin');
+    assert.equal(st.scope, ASTRO_SPLAT_SCOPE);
+    assert.equal(st.active, false);
+    assert.equal(st.backend, 'none');
+    assert.equal(canvas.hidden, true);
+    assert.equal(canvas.style.display, 'none');
+    assert.equal(canvas.dataset.splatActive, 'false');
+
+    // Calling render/resize while inactive must be zero-cost no-ops
+    ctrl.scheduleRender();
+    ctrl.handleResize();
+    assert.equal(ctrl.renderNow(), null);
+    assert.equal(moduleLoads, 0);
+    assert.equal(requestedUrls.length, 0);
+    assert.equal(gl.__stats.liveCount(), 0);
+    assert.equal(viewer.controls.autoRotate, true, 'Wave 85B: must never touch active orbit');
+
+    ctrl.dispose();
+  });
+
+  test('transitions volume-raymarch -> astro-3dgs -> hybrid-volume-3dgs -> volume-raymarch cleanly', async () => {
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    const viewer = createMockViewer({ autoRotate: true });
+    const { fetchFn, requestedUrls } = createMockFetch('halo_splats.cgs-splat', 40);
+    const emittedStates: Array<Record<string, unknown>> = [];
+    let moduleLoads = 0;
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => {
+        moduleLoads += 1;
+        return splatWebGpuModule;
+      },
+      gpu: null, // exercise automatic WebGL2 fallback
+      progressiveFractions: [0.1, 0.5, 1.0],
+      onStateChange: (s: Record<string, unknown>) => emittedStates.push(s),
+    });
+
+    // 1. Activate astro-3dgs
+    const s1 = await ctrl.setRenderMode({
+      engineMode: 'astro-3dgs',
+      radiativeTransfer: 'optically-thin',
+    });
+    assert.equal(moduleLoads, 1, 'Must lazily import gaussianSplatWebGPU.js once');
+    assert.equal(s1.active, true);
+    assert.equal(s1.engineMode, 'astro-3dgs');
+    assert.equal(s1.backend, 'webgl2');
+    assert.equal(s1.status, 'ready');
+    assert.equal(s1.splatCount, 40);
+    assert.equal(s1.progressiveFraction, 1.0);
+    assert.equal(s1.scope, '3d-2d-rendering-only');
+    assert.equal(canvas.hidden, false);
+    assert.equal(canvas.style.display, 'block');
+    assert.equal(canvas.style.pointerEvents, 'none');
+    assert.notEqual(canvas.style.background, 'transparent');
+    assert.equal(requestedUrls.length, 4, '1 status + 3 progressive prefix fetches');
+    assert.ok(requestedUrls[0].endsWith('/api/splats/status'));
+    assert.ok(requestedUrls[1].includes('fraction=0.1'));
+    assert.ok(requestedUrls[2].includes('fraction=0.5'));
+    assert.ok(requestedUrls[3].includes('fraction=1'));
+    assert.equal(viewer.controls.autoRotate, true, 'Wave 85B: active orbit preserved');
+
+    // 2. Switch to hybrid-volume-3dgs (must reuse live backend without re-fetching)
+    const s2 = await ctrl.setRenderMode({ engineMode: 'hybrid-volume-3dgs' });
+    assert.equal(moduleLoads, 1);
+    assert.equal(requestedUrls.length, 4);
+    assert.equal(s2.engineMode, 'hybrid-volume-3dgs');
+    assert.equal(s2.active, true);
+    assert.equal(canvas.style.background, 'transparent', 'Hybrid mode composites transparently over volume');
+    assert.equal(viewer.controls.autoRotate, true);
+
+    // 3. Switch back to volume-raymarch (must hide canvas and dispose all GPU resources)
+    const s3 = await ctrl.setRenderMode({ engineMode: 'volume-raymarch' });
+    assert.equal(s3.active, false);
+    assert.equal(s3.backend, 'none');
+    assert.equal(s3.splatCount, 0);
+    assert.equal(canvas.hidden, true);
+    assert.equal(canvas.style.display, 'none');
+    assert.equal(gl.__stats.liveCount(), 0, 'Zero GPU leaks after returning to volume-raymarch');
+    assert.ok(emittedStates.length >= 4, 'State updates emitted for parent Viewport3D sync');
+
+    ctrl.dispose();
+  });
+
+  test('switches radiativeTransfer optically-thin <-> beer-lambert in place and syncs camera matrices', async () => {
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    const viewer = createMockViewer({ autoRotate: true, camZ: 150 });
+    const { fetchFn } = createMockFetch('dust_splats.cgs-splat', 16);
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      gpu: null,
+      progressiveFractions: [1.0],
+    });
+
+    await ctrl.setRenderMode({
+      engineMode: 'astro-3dgs',
+      radiativeTransfer: 'optically-thin',
+    });
+
+    const thinResult = ctrl.renderNow();
+    assert.ok(thinResult);
+    assert.equal(thinResult.mode, 'optically-thin');
+    assert.equal(thinResult.sorted, false, 'Optically-thin additive mode bypasses depth sort');
+
+    // Switch to beer-lambert in place
+    const stBeer = await ctrl.setRenderMode({ radiativeTransfer: 'beer-lambert' });
+    assert.equal(stBeer.radiativeTransfer, 'beer-lambert');
+    const beerResult = ctrl.renderNow();
+    assert.ok(beerResult);
+    assert.equal(beerResult.mode, 'beer-lambert');
+    assert.equal(beerResult.sorted, true, 'Beer-Lambert dust mode engages depth sort');
+
+    // Update camera pose and confirm matrices propagate on next render
+    viewer.camera.matrixWorldInverse.elements[14] = -245;
+    const frame = extractCameraFrame(viewer.camera, 800, 600);
+    assert.ok(frame);
+    assert.equal(frame.viewMatrix[14], -245);
+    assert.deepEqual(frame.viewport, [800, 600]);
+    assert.ok(Math.abs(frame.focal[0] - 1.8 * 400) < 1e-4);
+    assert.ok(Math.abs(frame.focal[1] - 2.4 * 300) < 1e-4);
+
+    gl.__stats.calls.length = 0;
+    ctrl.renderNow();
+    const viewUniformCall = gl.__stats.calls.find(
+      (c) => c.fn === 'uniformMatrix4fv' && c.args[0] === 'uViewMatrix',
+    );
+    assert.ok(viewUniformCall, 'Camera uViewMatrix must be uploaded on render');
+    assert.equal((viewUniformCall.args[1] as number[])[14], -245);
+
+    ctrl.dispose();
+    assert.equal(gl.__stats.liveCount(), 0);
+  });
+
+  test('initializes WebGPU when available and falls back to WebGL2 on runtime device loss with zero leaks', async () => {
+    const gl = createMockWebGL2Context();
+    const webgpuEnv = createMockWebGPUEnv();
+    const webgpuCtx = {
+      configure: () => {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    };
+    const canvas = createMockCanvas(gl, webgpuCtx);
+    const viewer = createMockViewer();
+    const { fetchFn } = createMockFetch('webgpu_splats.cgs-splat', 24);
+    const states: Array<Record<string, unknown>> = [];
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      gl, // fallback WebGL2 context available for device-loss recovery
+      gpu: webgpuEnv.gpu,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      progressiveFractions: [1.0],
+      onStateChange: (s: Record<string, unknown>) => states.push(s),
+    });
+
+    const st = await ctrl.setRenderMode({
+      engineMode: 'astro-3dgs',
+      radiativeTransfer: 'optically-thin',
+    });
+    assert.equal(st.backend, 'webgpu');
+    assert.ok(webgpuEnv.activeBuffers.size > 0, 'WebGPU buffers allocated while active');
+    assert.ok(webgpuEnv.submittedCommands.length >= 1, 'WebGPU command buffer submitted');
+
+    // Trigger runtime WebGPU device loss -> automatic WebGL2 fallback
+    webgpuEnv.triggerDeviceLoss('driver timeout');
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(webgpuEnv.activeBuffers.size, 0, 'All WebGPU buffers destroyed on device-loss fallback');
+    assert.equal(ctrl.getState().backend, 'webgl2');
+    assert.match(String(ctrl.getState().fallbackReason || ''), /driver timeout/i);
+
+    // Subsequent renders succeed on WebGL2 fallback
+    const postFallback = ctrl.renderNow();
+    assert.ok(postFallback);
+    assert.equal(postFallback.splatCount, 24);
+
+    // Dispose releases WebGL2 resources cleanly and is idempotent
+    ctrl.dispose();
+    ctrl.dispose();
+    assert.equal(ctrl.isDisposed(), true);
+    assert.equal(gl.__stats.liveCount(), 0, 'Zero WebGL2 leaks after dispose');
+    assert.equal(webgpuEnv.activeBuffers.size, 0, 'Zero WebGPU leaks after dispose');
+  });
+
+  test('portals/unified3d/index.html wires astroSplatStageController into cgs:set-splat-render-mode and disposeStage', () => {
+    const html = readFileSync(
+      resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html'),
+      'utf8',
+    );
+    assert.match(html, /id="v3d-astro-splat-canvas"/);
+    assert.match(html, /import \{ createAstroSplatStageController \} from "\/portals\/shared\/js\/astroSplatStageController\.js"/);
+    assert.match(html, /astroSplatStageController\.setRenderMode\(/);
+    assert.match(html, /astroSplatStageController\.dispose\(\)/);
+    assert.match(html, /astroSplatStageController\.scheduleRender\(\)/);
+    assert.match(html, /astroSplatStageController\.handleResize\(\)/);
+    assert.match(html, /scope: "3d-2d-rendering-only"/);
+  });
+});
