@@ -7197,6 +7197,7 @@ async function triggerHandsFree() {
 const aimReticleEl = document.getElementById("v3d-aim-reticle");
 let homeCameraPose = null;
 let camAnimToken = 0;
+let explorerLayerSeq = 0;
 let camAnimRaf = 0;
 let pendingCameraPreset = null;
 let currentCameraPreset = null;
@@ -7410,6 +7411,10 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   const curUp = new T.Vector3();
 
   const applyFrame = (ease, done) => {
+    if (!viewer || viewer.camera !== camera) {
+      cancelCameraPresetAnimation({ clearActive: false });
+      return;
+    }
     const dir = slerpUnitDir(T, d0, d1, ease, Yv);
     const r = r0 + (r1 - r0) * ease;
     curTarget.lerpVectors(t0, targetCtr, ease);
@@ -9033,11 +9038,14 @@ window.addEventListener("message", (ev) => {
     }
   } else if (msg.type === "cgs:set-explorer-layer" && typeof msg.layer === "string") {
     const layerId = msg.layer.trim().toLowerCase();
+    const seq = ++explorerLayerSeq;
     const applyFirstAvailable = async (candidates) => {
-      if (!viewer?.setSpecies) return;
+      if (!viewer?.setSpecies || seq !== explorerLayerSeq || cancelled) return;
       for (const cand of candidates) {
+        if (seq !== explorerLayerSeq || cancelled) return;
         try {
           const ok = await viewer.setSpecies(cand);
+          if (seq !== explorerLayerSeq || cancelled) return;
           if (ok) return;
         } catch {}
       }
@@ -9116,6 +9124,9 @@ window.addEventListener("message", (ev) => {
       viewer?.applyRenderStudio?.(msg.state);
     }
   } else if (msg.type === "cgs:camera") {
+    if (typeof msg.projection === "string") {
+      cancelCameraPresetAnimation({ clearActive: false });
+    }
     viewer?.setCameraControls?.(msg);
     if (msg.reset) {
       applyCameraPreset("reset", { silent: true });
@@ -9137,7 +9148,10 @@ window.addEventListener("message", (ev) => {
       : Array.isArray(msg.bounds) ? Number(msg.bounds[1]) : 1;
     viewer?.setDepthBounds?.(s, e);
   } else if (msg.type === "cgs:set-projection") {
-    if (typeof msg.mode === "string") viewer?.setProjectionMode?.(msg.mode);
+    if (typeof msg.mode === "string") {
+      cancelCameraPresetAnimation({ clearActive: false });
+      viewer?.setProjectionMode?.(msg.mode);
+    }
     if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
   } else if (msg.type === "cgs:set-fov") {
     if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
