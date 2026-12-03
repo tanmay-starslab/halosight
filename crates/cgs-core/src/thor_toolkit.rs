@@ -602,7 +602,7 @@ pub fn voigt_h(a: f64, x: f64) -> f64 {
     } else {
         z * (1.0 + 21.0 / x2) * (a / (PI * (x2 + 1.0))) * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
     };
-    let h = q + core;
+    let h = PI.sqrt() * q + core;
     if h.is_finite() {
         h.max(0.0)
     } else {
@@ -976,26 +976,50 @@ fn sample_u_parallel(
         return (sign * mag, skipped);
     }
 
-    // Rejection sampling from Voigt thermal-atom distribution (Zheng & Miralda-Escude 2002)
+    // Full two-region rejection sampler for Voigt thermal-atom distribution
+    // P(u | x, a) proportional to exp(-u^2) / ((x - u)^2 + a^2) (Zheng & Miralda-Escude 2002).
+    // Sample on |x| >= 0 and restore sign_x by exact odd symmetry P(-u | -x, a) = P(u | x, a).
+    let sign_x = if x < 0.0 { -1.0 } else { 1.0 };
     let abs_x = x.abs();
-    let u0 = if abs_x > 3.0 {
-        abs_x - 1.0 / (abs_x + 0.5 / abs_x)
-    } else {
-        0.0
-    };
-    let theta0 = ((u0 - x) / a.max(1.0e-8)).atan();
+    let a_safe = a.max(1.0e-8);
     let half_pi = 0.5 * PI;
 
-    for _ in 0..32 {
-        let r = rng.next_f64_open();
-        let theta = theta0 + r * (half_pi - theta0);
-        let u = a * theta.tan() + x;
-        if rng.next_f64_open() <= (-u * u).exp() {
-            return (u, 0);
+    let u0 = if abs_x <= 0.6 {
+        0.0
+    } else {
+        let u0_wing = abs_x - 1.0 / (abs_x + 0.5 / abs_x);
+        let u0_bal = (PI * abs_x / a_safe).max(1.0).ln().sqrt();
+        u0_bal.min(u0_wing).max(0.0)
+    };
+    let theta0 = ((u0 - abs_x) / a_safe).atan();
+    let p1 = (theta0 + half_pi).max(0.0);
+    let p2 = (half_pi - theta0).max(0.0) * (-u0 * u0).exp();
+    let p_tot = p1 + p2;
+    let frac1 = if p_tot > 0.0 { p1 / p_tot } else { 1.0 };
+
+    for _ in 0..512 {
+        if rng.next_f64_open() < frac1 {
+            // Region 1: theta in (-pi/2, theta0], majorizer 1 / ((|x| - u)^2 + a^2)
+            let theta = -half_pi + rng.next_f64_open() * (theta0 + half_pi);
+            let u = a_safe * theta.tan() + abs_x;
+            if u.is_finite() && rng.next_f64_open() <= (-u * u).exp() {
+                return (sign_x * u, 0);
+            }
+        } else {
+            // Region 2: theta in [theta0, pi/2), majorizer exp(-u0^2) / ((|x| - u)^2 + a^2)
+            let theta = theta0 + rng.next_f64_open() * (half_pi - theta0);
+            let u = a_safe * theta.tan() + abs_x;
+            if u.is_finite() && rng.next_f64_open() <= (-(u * u - u0 * u0)).exp() {
+                return (sign_x * u, 0);
+            }
         }
     }
-    // Fallback to Gaussian centered near x / (1 + x^2) for wing stability
-    let mean = x / (1.0 + x * x * 0.25);
+    // Asymptotic wing drift fallback: <u_parallel> -> 1/x for |x| >> 1
+    let mean = if abs_x > 2.0 {
+        1.0 / x
+    } else {
+        x / (1.0 + x * x)
+    };
     (mean + FRAC_1_SQRT_2 * rng.next_normal(), 0)
 }
 
@@ -2057,5 +2081,79 @@ mod tests {
             );
             prev_cell = Some(exact);
         }
+    }
+
+    #[test]
+    fn wave79e_voigt_h_matches_lorentzian_damping_wing_asymptote() {
+        // Tasitsiomi (2006, ApJ 645, 792, Appendix A): H(a, x) -> a / (sqrt(pi) * x^2) for |x| >> 1
+        let a = 4.7e-4;
+        assert!(
+            (voigt_h(a, 0.0) - 1.0).abs() < 1.0e-3,
+            "H(a, 0) should be ~1.0"
+        );
+        for &x in &[15.0_f64, 30.0, -25.0] {
+            let h = voigt_h(a, x);
+            let asymp = a / (PI.sqrt() * x * x);
+            let rel_err = (h - asymp).abs() / asymp;
+            assert!(
+                rel_err < 0.03,
+                "Voigt wing H({a}, {x})={h:.6e} should match a/(sqrt(pi)*x^2)={asymp:.6e} within 3%, rel_err={rel_err:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave79e_zheng_miralda_escude_sampler_core_symmetry_and_wing_drift() {
+        // Zheng & Miralda-Escude (2002):
+        // - At x = 0 (core): <u_par> = 0 with 50% negative samples
+        // - In the wings (|x| >> 1): <u_par> -> 1 / x with exact odd symmetry
+        let a = 4.7e-4;
+        let n = 20_000usize;
+        let mut rng = SplitMix64::new(0xDEAD_BEEF_CAFE_790E);
+
+        // 1. Core x = 0.0
+        let mut sum_core = 0.0;
+        let mut neg_count = 0usize;
+        for _ in 0..n {
+            let (u, _) = sample_u_parallel(&mut rng, 0.0, a, 0.0);
+            sum_core += u;
+            if u < 0.0 {
+                neg_count += 1;
+            }
+        }
+        let mean_core = sum_core / (n as f64);
+        let neg_frac = (neg_count as f64) / (n as f64);
+        assert!(
+            mean_core.abs() < 0.03,
+            "core mean <u_par>(x=0) must be ~0, got {mean_core:.4}"
+        );
+        assert!(
+            (neg_frac - 0.5).abs() < 0.03,
+            "core negative fraction at x=0 must be ~0.5, got {neg_frac:.4}"
+        );
+
+        // 2. Blue wing x = +5.0 -> analytical <u_par> ~ 1/5 = +0.20
+        let mut sum_blue = 0.0;
+        for _ in 0..n {
+            let (u, _) = sample_u_parallel(&mut rng, 5.0, a, 0.0);
+            sum_blue += u;
+        }
+        let mean_blue = sum_blue / (n as f64);
+        assert!(
+            (mean_blue - 0.20).abs() < 0.05,
+            "blue wing <u_par>(x=+5) should match 1/x = 0.20, got {mean_blue:.4}"
+        );
+
+        // 3. Red wing x = -5.0 -> analytical <u_par> ~ -1/5 = -0.20
+        let mut sum_red = 0.0;
+        for _ in 0..n {
+            let (u, _) = sample_u_parallel(&mut rng, -5.0, a, 0.0);
+            sum_red += u;
+        }
+        let mean_red = sum_red / (n as f64);
+        assert!(
+            (mean_red + 0.20).abs() < 0.05,
+            "red wing <u_par>(x=-5) should match -1/|x| = -0.20, got {mean_red:.4}"
+        );
     }
 }

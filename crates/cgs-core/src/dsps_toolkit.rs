@@ -464,7 +464,7 @@ pub fn cosmic_age_gyr(z: f64) -> f64 {
 
 /// Flat LambdaCDM luminosity distance `d_L(z)` in Mpc (with 10 pc floor at `z = 0`).
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
-    if z <= 1e-6 {
+    if !z.is_finite() || z <= 1e-6 {
         return 1e-5; // 10 pc so z=0 still yields finite observed AB magnitudes equal to rest-frame
     }
     let n = 128usize;
@@ -525,12 +525,18 @@ fn diffstar_sfe_and_dln_dlgm_crit(lgm_halo: f64, lgm_crit: f64, lg_eps_ms: f64) 
     let a = 10.0_f64.powf((-beta_low * d_lgm).clamp(-30.0, 30.0));
     let b = 10.0_f64.powf((beta_high * d_lgm).clamp(-30.0, 30.0));
     let denom = a + b;
-    let eps = (2.0 * eps_0 / denom).max(1e-12);
+    let eps_raw = 2.0 * eps_0 / denom;
+    let eps = eps_raw.max(1e-12);
 
     // da/d(lgm_crit) = +beta_low * ln(10) * a
     // db/d(lgm_crit) = -beta_high * ln(10) * b
     // d(ln eps)/d(lgm_crit) = -(da + db) / (a + b) = ln(10) * (beta_high * b - beta_low * a) / (a + b)
-    let dln_eps_dlgm_crit = LN10 * (beta_high * b - beta_low * a) / denom;
+    // Zero gradient when floor clamp is active.
+    let dln_eps_dlgm_crit = if eps_raw <= 1e-12 {
+        0.0
+    } else {
+        LN10 * (beta_high * b - beta_low * a) / denom
+    };
     (eps, dln_eps_dlgm_crit)
 }
 
@@ -670,8 +676,8 @@ impl PreparedTimeBin {
         Self {
             inv_t_hot_hc: 1.438_776_877e8 / t_hot.max(1500.0),
             inv_t_cool_hc: 1.438_776_877e8 / t_cool.max(1500.0),
-            w_hot: f_hot / (1.35 * lam_peak_hot),
-            w_cool: f_cool / (1.35 * lam_peak_cool),
+            w_hot: f_hot / (PLANCK_INT_OVER_PEAK * lam_peak_hot),
+            w_cool: f_cool / (PLANCK_INT_OVER_PEAK * lam_peak_cool),
             break_strength,
             is_young,
             young_em_scale,
@@ -683,6 +689,40 @@ impl PreparedTimeBin {
             cf_scale,
         }
     }
+}
+
+/// Exact integral of peak-normalized Planck shape over `(0, inf)` divided by `lam_peak`:
+/// `int_0^inf [x^5 / (exp(x) - 1)] / [x_peak^5 / (exp(x_peak) - 1)] d(lambda / lam_peak)`
+/// where `x_peak = 4.965114231744276`.
+const PLANCK_INT_OVER_PEAK: f64 = 1.520_800_363_655_617_6;
+
+/// Madau (1995) IGM transmission at rest-frame wavelength `wave_rest_a` (in Angstroms)
+/// for a source at redshift `z`, evaluating Ly-alpha / Ly-beta optical depth at absorber redshift `z_abs`.
+#[inline]
+fn igm_transmission_rest_a(wave_rest_a: f64, z: f64) -> f64 {
+    if !z.is_finite() || !wave_rest_a.is_finite() || z <= 0.05 || wave_rest_a >= 1215.67 {
+        return 1.0;
+    }
+    if wave_rest_a <= 911.75 {
+        return (-12.0 * (1.0 + z).powf(1.5)).exp().max(1.0e-6);
+    }
+    let z_abs_lya = (wave_rest_a / 1215.67) * (1.0 + z) - 1.0;
+    let tau_lya = if z_abs_lya > 0.0 {
+        0.0036 * (1.0 + z_abs_lya).powf(3.46)
+    } else {
+        0.0
+    };
+    let tau_lyb = if wave_rest_a < 1025.72 {
+        let z_abs_lyb = (wave_rest_a / 1025.72) * (1.0 + z) - 1.0;
+        if z_abs_lyb > 0.0 {
+            0.0017 * (1.0 + z_abs_lyb).powf(3.46)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    (-(tau_lya + tau_lyb)).exp().clamp(1.0e-5, 1.0)
 }
 
 /// Precomputed wavelength-only SSP spectral features invariant across time bins.
@@ -788,8 +828,10 @@ fn ssp_luminosity_lambda(wave_a: f64, age_gyr: f64, lg_z_solar: f64) -> f64 {
     let lam_peak_hot = 2.897_771_955e7 / t_hot;
     let lam_peak_cool = 2.897_771_955e7 / t_cool;
 
-    let comp_hot = f_hot * planck_shape_lambda(wave_a, t_hot) / (1.35 * lam_peak_hot);
-    let comp_cool = f_cool * planck_shape_lambda(wave_a, t_cool) / (1.35 * lam_peak_cool);
+    let comp_hot =
+        f_hot * planck_shape_lambda(wave_a, t_hot) / (PLANCK_INT_OVER_PEAK * lam_peak_hot);
+    let comp_cool =
+        f_cool * planck_shape_lambda(wave_a, t_cool) / (PLANCK_INT_OVER_PEAK * lam_peak_cool);
     let mut sed = (comp_hot + comp_cool).max(1e-30);
 
     if wave_a < 912.0 {
@@ -1021,13 +1063,23 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         let (lgm_h, dm_dt_yr) = halo_mass_and_accretion(t_gyr, t_obs, req.lgm_halo);
         let (eps_ms, dln_eps_dlgm) =
             diffstar_sfe_and_dln_dlgm_crit(lgm_h, req.lgm_crit, req.lg_eps_ms);
-        let sfr_ms = (F_BARYON * eps_ms * dm_dt_yr).max(1e-8);
+        let sfr_ms_raw = F_BARYON * eps_ms * dm_dt_yr;
+        let sfr_ms = sfr_ms_raw.max(1e-8);
+        let dsfr_ms_dlgm = if sfr_ms_raw <= 1e-8 {
+            0.0
+        } else {
+            sfr_ms * dln_eps_dlgm
+        };
         let (f_q, dfq_dtq) =
             diffstar_quench_and_dtq(t_gyr, req.t_quench_gyr, req.dt_quench_gyr, req.lg_q_drop);
 
-        let sfr = (sfr_ms * f_q).max(1e-10);
-        let dsfr_dlgm = sfr * dln_eps_dlgm;
-        let dsfr_dtq = sfr_ms * dfq_dtq;
+        let sfr_raw = sfr_ms * f_q;
+        let sfr = sfr_raw.max(1e-10);
+        let (dsfr_dlgm, dsfr_dtq) = if sfr_raw <= 1e-10 {
+            (0.0, 0.0)
+        } else {
+            (dsfr_ms_dlgm * f_q, sfr_ms * dfq_dtq)
+        };
 
         let dm_formed = sfr * dt_yr;
         let age_gyr = (t_obs - t_gyr).max(0.001);
@@ -1157,14 +1209,35 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         l_att_prev_val = l_att_cur;
     }
 
-    // Observed-frame flux density f_nu [erg s^-1 cm^-2 Hz^-1] = (1+z) L_nu / (4 pi d_L^2)
+    // Observed-frame flux density f_nu [erg s^-1 cm^-2 Hz^-1] = (1+z) L_nu T_IGM(lambda_rest, z) / (4 pi d_L^2)
+    // Rest-frame lnu_att and fnu_rest remain IGM-free.
     let obs_scale = zp1 / (4.0 * PI * d_l_cm * d_l_cm);
     let rest_10pc_scale = 1.0 / (4.0 * PI * PC10_CM * PC10_CM);
 
-    let fnu_obs: Vec<f64> = lnu_att.iter().map(|&v| v * obs_scale).collect();
-    let dfnu_obs_dlgm: Vec<f64> = dlnu_dlgm.iter().map(|&v| v * obs_scale).collect();
-    let dfnu_obs_dtq: Vec<f64> = dlnu_dtq.iter().map(|&v| v * obs_scale).collect();
-    let dfnu_obs_dav: Vec<f64> = dlnu_dav.iter().map(|&v| v * obs_scale).collect();
+    let igm_trans: Vec<f64> = wave_rest_a
+        .iter()
+        .map(|&w| igm_transmission_rest_a(w, req.redshift))
+        .collect();
+    let fnu_obs: Vec<f64> = lnu_att
+        .iter()
+        .zip(&igm_trans)
+        .map(|(&v, &t)| v * obs_scale * t)
+        .collect();
+    let dfnu_obs_dlgm: Vec<f64> = dlnu_dlgm
+        .iter()
+        .zip(&igm_trans)
+        .map(|(&v, &t)| v * obs_scale * t)
+        .collect();
+    let dfnu_obs_dtq: Vec<f64> = dlnu_dtq
+        .iter()
+        .zip(&igm_trans)
+        .map(|(&v, &t)| v * obs_scale * t)
+        .collect();
+    let dfnu_obs_dav: Vec<f64> = dlnu_dav
+        .iter()
+        .zip(&igm_trans)
+        .map(|(&v, &t)| v * obs_scale * t)
+        .collect();
 
     let fnu_rest: Vec<f64> = lnu_att.iter().map(|&v| v * rest_10pc_scale).collect();
 
@@ -1757,5 +1830,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave79e_clamped_sfr_zeros_analytic_gradients_matching_finite_diff() {
+        // Valid inputs where sfr_ms hits the 1e-8 floor: analytic gradients must be 0.0
+        let req = DspsToolkitRequest {
+            lgm_halo: 9.0,
+            lgm_crit: 13.5,
+            lg_eps_ms: -2.0,
+            ..Default::default()
+        };
+        let res = run_dsps_toolkit(&req).expect("dsps clamped run");
+        for pt in &res.sed_profile {
+            assert!(
+                pt.dlog10_lnu_dlgm_crit.abs() < 1e-12,
+                "clamped SFR must yield zero dlog10_lnu_dlgm_crit, got {}",
+                pt.dlog10_lnu_dlgm_crit
+            );
+        }
+        for band in &res.photometry {
+            assert!(
+                band.dm_obs_dlgm_crit.abs() < 1e-12,
+                "clamped SFR must yield zero dm_obs_dlgm_crit for {}, got {}",
+                band.filter_id,
+                band.dm_obs_dlgm_crit
+            );
+        }
+    }
+
+    #[test]
+    fn wave79e_planck_ssp_normalization_matches_exact_bolometric_integral() {
+        // Verify int_0^inf planck_shape_lambda(lam, T) / (PLANCK_INT_OVER_PEAK * lam_peak) dlam == 1.0
+        let n = 4000usize;
+        let lmin = 50.0_f64.ln();
+        let lmax = 5.0e6_f64.ln();
+        let dl = (lmax - lmin) / (n as f64);
+        for &t_k in &[5_000.0_f64, 20_000.0] {
+            let lam_peak = 2.897_771_955e7 / t_k;
+            let mut integral = 0.0;
+            for i in 0..=n {
+                let lam = (lmin + (i as f64) * dl).exp();
+                let w = if i == 0 || i == n { 0.5 } else { 1.0 };
+                integral += w * (planck_shape_lambda(lam, t_k) / (PLANCK_INT_OVER_PEAK * lam_peak)) * lam * dl;
+            }
+            assert!(
+                (integral - 1.0).abs() < 2.0e-3,
+                "Planck SSP normalization integral at T={t_k} K should be 1.0, got {integral:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave79e_highz_observed_photometry_applies_madau95_igm_dropout() {
+        let preset = curated_dsps_presets()
+            .into_iter()
+            .find(|p| p.id == "highz_jwst_z6")
+            .expect("highz_jwst_z6 preset");
+        let res = run_dsps_toolkit(&preset.request).expect("dsps z=6 run");
+        let sdss_i = res
+            .photometry
+            .iter()
+            .find(|b| b.filter_id == "sdss_i")
+            .expect("sdss_i");
+        let jwst_f150w = res
+            .photometry
+            .iter()
+            .find(|b| b.filter_id == "jwst_f150w")
+            .expect("jwst_f150w");
+        // At z=6, sdss_i (7480 A, lam_rest = 1069 A < 1215.67 A) lies in the Ly-alpha forest
+        // and must drop out strongly relative to F150W (15010 A, lam_rest = 2144 A).
+        assert!(
+            sdss_i.obs_ab_mag > jwst_f150w.obs_ab_mag + 1.5,
+            "z=6 sdss_i ({:.2}) should drop out relative to jwst_f150w ({:.2})",
+            sdss_i.obs_ab_mag,
+            jwst_f150w.obs_ab_mag
+        );
+    }
+
+    #[test]
+    fn wave79e_luminosity_distance_guards_nan_and_inf() {
+        assert_eq!(luminosity_distance_mpc(f64::NAN), 1e-5);
+        assert_eq!(luminosity_distance_mpc(f64::INFINITY), 1e-5);
+        assert_eq!(luminosity_distance_mpc(f64::NEG_INFINITY), 1e-5);
     }
 }

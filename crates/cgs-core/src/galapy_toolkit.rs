@@ -576,10 +576,10 @@ pub fn cosmic_age_gyr(z: f64) -> f64 {
 /// Flat LCDM luminosity distance in Mpc via 64-point Simpson integration.
 /// Uses a continuous `10.0 Mpc` local floor so observed fluxes stay finite and continuous at low `z`.
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
-    let z_pos = z.max(0.0);
-    if z_pos == 0.0 {
+    if !z.is_finite() || z <= 0.0 {
         return 10.0;
     }
+    let z_pos = z;
     let c_kms = 299_792.458;
     let dh_mpc = c_kms / H0_KMS_MPC;
     let n = 64usize;
@@ -1986,6 +1986,14 @@ mod tests {
                 let ref_v = ssp_lnu_per_msun(lam, age, 0.015);
                 assert!((fast - ref_v).abs() <= 1.0e-14 * ref_v.abs().max(1.0e-30));
             }
+        }
+    }
+
+    #[test]
+    fn wave79e_luminosity_distance_guards_non_finite_redshift() {
+        for &z in &[f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0, 0.0] {
+            let dl = luminosity_distance_mpc(z);
+            assert!(dl.is_finite() && (dl - 10.0).abs() < 1e-12, "z={z} -> dl={dl}");
         }
     }
 }
