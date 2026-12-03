@@ -8142,7 +8142,6 @@ use std::io::Read;
         let app = build_router(state);
 
         for (uri, expected_cc) in [
-            ("/portals/cgm/app.js", "private, max-age=3600"),
             ("/api/ions", "private, max-age=3600"),
             ("/api/toolkits/ppxf/status", "private, max-age=60"),
         ] {
@@ -8169,9 +8168,9 @@ use std::io::Read;
     }
 
     #[tokio::test]
-    async fn test_auth_token_query_sets_cookie_for_portal_iframe_subresources() {
-        let cache_dir = test_temp::unique_test_dir("w61-auth-cookie-cache");
-        let portals_dir = test_temp::unique_test_dir("w61-auth-cookie-portals");
+    async fn test_auth_token_portals_public_while_api_remains_strictly_gated() {
+        let cache_dir = test_temp::unique_test_dir("w111a-auth-portals-cache");
+        let portals_dir = test_temp::unique_test_dir("w111a-auth-portals");
         std::fs::create_dir_all(portals_dir.join("unified3d")).unwrap();
         std::fs::write(
             portals_dir.join("unified3d").join("index.html"),
@@ -8189,52 +8188,98 @@ use std::io::Read;
             .with_auth_token("deadbeefcafebabe");
         let app = build_router(state);
 
-        // 1. Unauthenticated subresource is rejected with 401
-        let unauthed = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/portals/unified3d/app.js")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unauthed.status(), StatusCode::UNAUTHORIZED);
+        // 1. Static /portals/* assets return 200 without cookie or token so cross-site
+        //    macOS WKWebView iframes (tauri://localhost -> http://127.0.0.1:<port>)
+        //    can load HTML/CSS/JS/fonts even when ITP drops SameSite=Lax cookies.
+        for portal_uri in [
+            "/portals/unified3d/index.html",
+            "/portals/unified3d/index.html?load_id=1&token=deadbeefcafebabe",
+            "/portals/unified3d/app.js",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(portal_uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{portal_uri} must load without cookies"
+            );
+        }
 
-        // 2. Portal iframe document loaded with `?token=` succeeds and sets cgs_token cookie
-        let doc = app
+        // 2. All /api/* endpoints STILL strictly return 401 without Bearer/cookie/?token=.
+        for api_uri in [
+            "/api/health",
+            "/api/hf-cache?url=https%3A%2F%2Fhuggingface.co%2Fdatasets%2Ftanmay-starslab%2Ftest.bin",
+            "/api/local-viz/manifest_v2.json",
+        ] {
+            let unauthed = app
+                .clone()
+                .oneshot(Request::builder().uri(api_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                unauthed.status(),
+                StatusCode::UNAUTHORIZED,
+                "{api_uri} must reject unauthenticated requests with 401"
+            );
+        }
+
+        // 3. Cookie-free Authorization: Bearer <token> succeeds on /api/health (matching
+        //    the portal iframe fetch/XHR Bearer forwarding hook).
+        let bearer_ok = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/portals/unified3d/index.html?load_id=1&token=deadbeefcafebabe")
+                    .uri("/api/health")
+                    .header(header::AUTHORIZATION, "Bearer deadbeefcafebabe")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(doc.status(), StatusCode::OK);
-        let set_cookie = doc
+        assert_eq!(bearer_ok.status(), StatusCode::OK);
+
+        // 4. `?token=` on /api/health still authenticates and mints HttpOnly SameSite=Lax cookie
+        //    for browser clients that accept cookies.
+        let query_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health?token=deadbeefcafebabe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(query_ok.status(), StatusCode::OK);
+        let set_cookie = query_ok
             .headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie header should be minted for ?token= auth");
+            .expect("Set-Cookie header should be minted for ?token= API auth");
         assert!(set_cookie.contains("cgs_token=deadbeefcafebabe"));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
 
-        // 3. Subsequent subresource request with that cookie succeeds without ?token=
-        let sub = app
+        // 5. Subsequent API call using that cookie succeeds without ?token=.
+        let cookie_ok = app
             .oneshot(
                 Request::builder()
-                    .uri("/portals/unified3d/app.js")
+                    .uri("/api/health")
                     .header(header::COOKIE, "cgs_token=deadbeefcafebabe")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(sub.status(), StatusCode::OK);
+        assert_eq!(cookie_ok.status(), StatusCode::OK);
     }
 
     #[tokio::test]
