@@ -13,6 +13,11 @@ const projectBundleModalCss = readFileSync(resolve(process.cwd(), 'src/styles/pr
 const commandPaletteCss = readFileSync(resolve(process.cwd(), 'src/styles/command-palette.css'), 'utf8');
 const perfProfilerModalCss = readFileSync(resolve(process.cwd(), 'src/styles/perf-profiler-modal.css'), 'utf8');
 const helpModalCss = readFileSync(resolve(process.cwd(), 'src/styles/help-modal.css'), 'utf8');
+const dmHaloLabModalCss = readFileSync(resolve(process.cwd(), 'src/styles/dm-halo-lab-modal.css'), 'utf8');
+const starforgeGmcModalCss = readFileSync(resolve(process.cwd(), 'src/styles/starforge-gmc-modal.css'), 'utf8');
+const mlPhaseSpaceModalCss = readFileSync(resolve(process.cwd(), 'src/styles/ml-phase-space-modal.css'), 'utf8');
+const exoplanetSpecModalCss = readFileSync(resolve(process.cwd(), 'src/styles/exoplanet-spec-modal.css'), 'utf8');
+const cosmoEvolutionModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cosmo-evolution-modal.css'), 'utf8');
 const xrayBinaryModalCss = readFileSync(resolve(process.cwd(), 'src/styles/xray-binary-modal.css'), 'utf8');
 const grbAfterglowModalCss = readFileSync(resolve(process.cwd(), 'src/styles/grb-afterglow-modal.css'), 'utf8');
 const blazarNeutrinoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/blazar-neutrino-modal.css'), 'utf8');
@@ -40,6 +45,11 @@ const allModalCss = [
   commandPaletteCss,
   perfProfilerModalCss,
   helpModalCss,
+  dmHaloLabModalCss,
+  starforgeGmcModalCss,
+  mlPhaseSpaceModalCss,
+  exoplanetSpecModalCss,
+  cosmoEvolutionModalCss,
   xrayBinaryModalCss,
   grbAfterglowModalCss,
   blazarNeutrinoModalCss,
@@ -908,6 +918,31 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         stylesheet: 'scaling-explorer-modal.css',
         markerSelector: '.scaling-explorer-backdrop',
       },
+      {
+        component: 'src/components/DmHaloLabModal.ts',
+        stylesheet: 'dm-halo-lab-modal.css',
+        markerSelector: '.dmh-card',
+      },
+      {
+        component: 'src/components/StarforgeGmcModal.ts',
+        stylesheet: 'starforge-gmc-modal.css',
+        markerSelector: '.sfg-backdrop',
+      },
+      {
+        component: 'src/components/MlPhaseSpaceModal.ts',
+        stylesheet: 'ml-phase-space-modal.css',
+        markerSelector: '.mlps-backdrop',
+      },
+      {
+        component: 'src/components/ExoplanetSpecModal.ts',
+        stylesheet: 'exoplanet-spec-modal.css',
+        markerSelector: '.exospec-backdrop',
+      },
+      {
+        component: 'src/components/CosmoEvolutionModal.ts',
+        stylesheet: 'cosmo-evolution-modal.css',
+        markerSelector: '.cosmo-evo-backdrop',
+      },
     ];
 
     for (const entry of lazyCssModules) {
@@ -928,6 +963,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       assert.ok(
         !studioCss.includes(`${entry.markerSelector} {`),
         `studio.css must not duplicate extracted rule ${entry.markerSelector}`,
+      );
+    }
+  });
+
+  it('keeps Wave-95B lazy-modal stylesheets balanced, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/DmHaloLabModal.ts', '../styles/dm-halo-lab-modal.css', dmHaloLabModalCss, '.dmh-card'],
+      ['src/components/StarforgeGmcModal.ts', '../styles/starforge-gmc-modal.css', starforgeGmcModalCss, '.sfg-backdrop'],
+      ['src/components/MlPhaseSpaceModal.ts', '../styles/ml-phase-space-modal.css', mlPhaseSpaceModalCss, '.mlps-backdrop'],
+      ['src/components/ExoplanetSpecModal.ts', '../styles/exoplanet-spec-modal.css', exoplanetSpecModalCss, '.exospec-backdrop'],
+      ['src/components/CosmoEvolutionModal.ts', '../styles/cosmo-evolution-modal.css', cosmoEvolutionModalCss, '.cosmo-evo-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
       );
     }
   });
