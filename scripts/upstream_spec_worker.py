@@ -1288,12 +1288,16 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
     log_n_err = col_n_err / (col_n * math.log(10.0)) if col_n > 0 else 0.0
     log_n_3sigma_upper = math.log10(max(3.0 * col_n_err, 1e8))
 
-    # Velocity centroid and v_90 (Prochaska & Wolfe 1997) using signed tau_a cumulative profile
+    # Velocity centroid and v_90 (Prochaska & Wolfe 1997):
+    # Preserve signed tau_a for column-density integration above, but build the
+    # centroid/v_90 distribution from non-negative optical depth weights so
+    # upward continuum noise pixels (F > 1 => tau_a < 0) cannot distort the CDF.
     tau_sum = float(np.sum(tau_w * dv_arr))
-    if tau_sum > 1e-9 and (is_detection_3sigma or col_n_raw > col_n_err):
-        v_centroid = float(np.sum(v_w * tau_w * dv_arr) / tau_sum)
-        cdf = np.clip(np.cumsum(tau_w * dv_arr) / tau_sum, 0.0, 1.0)
-        cdf = np.maximum.accumulate(cdf)
+    tau_pos_weight = np.maximum(tau_w, 0.0) * np.maximum(dv_arr, 0.0)
+    tau_pos_sum = float(np.sum(tau_pos_weight))
+    if tau_sum > 1e-9 and tau_pos_sum > 1e-9 and (is_detection_3sigma or col_n_raw > col_n_err):
+        v_centroid = float(np.sum(v_w * tau_pos_weight) / tau_pos_sum)
+        cdf = np.cumsum(tau_pos_weight) / tau_pos_sum
         v_05 = float(np.interp(0.05, cdf, v_w))
         v_95 = float(np.interp(0.95, cdf, v_w))
         v_90 = max(0.0, v_95 - v_05)

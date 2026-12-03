@@ -502,3 +502,57 @@ def test_b2_phys_04_voigtfit_and_trident_exported_script_syntax():
         }
     )
     assert 'sg.apply_lsf(function="gaussian", width=' in tr["python_script"]
+
+
+def test_aodm_v90_cdf_excludes_signed_continuum_noise():
+    """Codex P1 regression: upward continuum noise (F > 1 => tau_a < 0) in the window
+    must still cancel in column density integration without shifting v_90_kms or v_centroid_kms."""
+    z_abs = 0.226
+    obs_c = 1031.9261 * (1.0 + z_abs)
+    wave = np.linspace(obs_c - 1.5, obs_c + 1.5, 400)
+    vel = 299792.458 * (wave - obs_c) / obs_c
+    # Clean Gaussian absorption centered at v=0 with sigma=25 km/s
+    tau = 0.8 * np.exp(-0.5 * (vel / 25.0) ** 2)
+    clean_flux = np.exp(-tau)
+    err = np.full_like(wave, 0.02)
+
+    base = usw.handle_run_step(
+        {
+            "step": "aodm",
+            "wave_a": wave.tolist(),
+            "flux": clean_flux.tolist(),
+            "err": err.tolist(),
+            "continuum": np.ones_like(wave).tolist(),
+            "z_abs": z_abs,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "v_min_kms": -180.0,
+            "v_max_kms": 180.0,
+        }
+    )
+
+    # Inject substantial upward continuum noise (F = 1.25 => tau_a < 0) in the blue wing
+    noisy_flux = clean_flux.copy()
+    noisy_flux[(vel > -160.0) & (vel < -90.0)] = 1.25
+    noisy = usw.handle_run_step(
+        {
+            "step": "aodm",
+            "wave_a": wave.tolist(),
+            "flux": noisy_flux.tolist(),
+            "err": err.tolist(),
+            "continuum": np.ones_like(wave).tolist(),
+            "z_abs": z_abs,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "v_min_kms": -180.0,
+            "v_max_kms": 180.0,
+        }
+    )
+
+    # Signed column density must decrease due to negative tau_a in the blue wing
+    assert noisy["summary"]["log_n_aodm"] < base["summary"]["log_n_aodm"]
+    # Non-negative CDF for v_90 and v_centroid must remain unaffected by F > 1 wing pixels
+    assert abs(noisy["summary"]["v_90_kms"] - base["summary"]["v_90_kms"]) < 1.0
+    assert abs(noisy["summary"]["v_centroid_kms"] - base["summary"]["v_centroid_kms"]) < 1.0

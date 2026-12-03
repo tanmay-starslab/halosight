@@ -232,6 +232,8 @@ async fn invoke_worker(
                 if buf.len() > MAX_WORKER_STDOUT_BYTES {
                     truncated = true;
                     buf.truncate(MAX_WORKER_STDOUT_BYTES);
+                    let mut remaining = limited.into_inner();
+                    let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
                 }
             }
             Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated))
@@ -241,6 +243,10 @@ async fn invoke_worker(
             if let Some(err) = stderr_pipe {
                 let mut limited = err.take(MAX_WORKER_STDERR_BYTES as u64);
                 limited.read_to_end(&mut buf).await?;
+                if buf.len() >= MAX_WORKER_STDERR_BYTES {
+                    let mut remaining = limited.into_inner();
+                    let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
+                }
             }
             Ok::<Vec<u8>, std::io::Error>(buf)
         };
