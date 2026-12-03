@@ -7,6 +7,8 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { fmtSciHtml } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export { fmtSciHtml };
 export type RamsesPresetId =
   | 'cosmo_zoom_cgm'
@@ -551,6 +553,7 @@ function ensureStyles(): void {
 
 export class RamsesToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: RamsesToolkitModalOptions;
   private root: HTMLDivElement | null = null;
   private isOpenFlag = false;
@@ -598,6 +601,7 @@ export class RamsesToolkitModal {
     }
     this.isOpenFlag = true;
     this.root.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.root.setAttribute('aria-hidden', 'false');
     this.syncControlsFromParams();
     this.bindGlobalListeners();
@@ -611,6 +615,7 @@ export class RamsesToolkitModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.clearTimersAndRequests();
@@ -628,6 +633,7 @@ export class RamsesToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.clearTimersAndRequests();
     this.unbindGlobalListeners();
     this.unbindPlotTabs?.();
@@ -656,6 +662,7 @@ export class RamsesToolkitModal {
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.isOpenFlag || !this.root) return;
       if (!e.defaultPrevented && e.key === 'Escape') {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();

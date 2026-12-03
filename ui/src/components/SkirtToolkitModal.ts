@@ -10,6 +10,9 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type SkirtTabId = 'maps' | 'sed' | 'export';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
@@ -371,7 +374,22 @@ function ensureSkirtStyles(): void {
 }
 
 export class SkirtToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: SkirtTabId = 'maps';
   private exportSubTab: SkirtExportSubTab = 'ski';
@@ -417,6 +435,7 @@ export class SkirtToolkitModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.onKeyDownBound = (ev: KeyboardEvent) => {
       if (!ev.defaultPrevented && this.openFlag && ev.key === 'Escape') {
+        consumeEscapeEvent(ev);
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation();
@@ -444,6 +463,7 @@ export class SkirtToolkitModal {
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     const dialog = this.el.querySelector<HTMLElement>('[role="dialog"], .skirt-card') ?? this.el;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -458,9 +478,12 @@ export class SkirtToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawAll());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -481,6 +504,8 @@ export class SkirtToolkitModal {
   }
 
   dispose(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.reqSeq += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = null;

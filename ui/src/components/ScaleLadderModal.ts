@@ -16,6 +16,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ScaleLadderLabAction =
   | 'exoplanetSpec'
   | 'protoDisk'
@@ -1157,6 +1158,20 @@ function ensureScaleLadderStyles(): void {
 }
 
 export class ScaleLadderModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
@@ -1225,9 +1240,11 @@ export class ScaleLadderModal {
     this.syncScrubberAndReadout();
     this.renderActiveRungDetail();
     this.startAnimationLoop();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -2051,6 +2068,7 @@ export class ScaleLadderModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

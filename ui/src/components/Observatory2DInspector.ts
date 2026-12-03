@@ -2,6 +2,7 @@ import { API_BASE } from '../api/client';
 import { lut } from '../engine/colormaps';
 import { formatMapUnitAscii } from '../lib/fitsWorkspaceSync';
 import { copyTextToClipboard } from '../lib/kinematics';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
 import {
   buildTangentWcs,
@@ -2138,8 +2139,7 @@ export class Observatory2DInspector {
     });
     ov.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && ov.classList.contains('open')) {
-        e.preventDefault();
-        e.stopPropagation();
+        consumeEscapeEvent(e);
         this.closeDs9Dialog();
       }
     });
@@ -3022,17 +3022,21 @@ export class Observatory2DInspector {
     this.ds9StatusEl.textContent = `${this.regions.length} region(s) (${this.ds9CoordFrame})`;
   }
 
+  private ds9FocusTrap: ModalFocusTrap | null = null;
+
   private async openDs9Dialog(): Promise<void> {
     const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     const triggerBtn = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-ds9]');
     this.ds9ReturnFocusEl = activeEl && activeEl !== document.body ? activeEl : triggerBtn;
     this.ds9OverlayEl.classList.add('open');
+    (this.ds9FocusTrap ??= new ModalFocusTrap(this.ds9OverlayEl)).activate({ focusFirst: false });
     this.ds9FrameSelectEl.value = this.ds9CoordFrame;
     this.refreshDs9ExportText();
     this.ds9Textarea.focus();
   }
 
   private closeDs9Dialog(): void {
+    this.ds9FocusTrap?.deactivate({ restoreFocus: false });
     const wasOpen = this.ds9OverlayEl.classList.contains('open');
     this.ds9Textarea.blur();
     this.ds9OverlayEl.classList.remove('open');

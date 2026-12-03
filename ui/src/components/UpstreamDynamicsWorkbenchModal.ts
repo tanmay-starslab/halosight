@@ -15,6 +15,8 @@
 import { API_BASE } from '../api/client';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
@@ -449,6 +451,8 @@ export class UpstreamDynamicsWorkbenchModal {
     this.el.id = 'upstream-dynamics-workbench-modal';
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   public isOpen(): boolean {
     return this.overlay !== null && this.overlay.style.display !== 'none';
   }
@@ -460,6 +464,7 @@ export class UpstreamDynamicsWorkbenchModal {
     if (this.overlay) {
       this.overlay.style.display = 'flex';
       this.overlay.setAttribute('aria-hidden', 'false');
+      (this.focusTrap ??= new ModalFocusTrap(this.overlay)).activate();
       uisfx.play('popover-open');
     }
     if (!this.statusData) {
@@ -490,6 +495,7 @@ export class UpstreamDynamicsWorkbenchModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (this.overlay) {
       this.overlay.style.display = 'none';
       this.overlay.setAttribute('aria-hidden', 'true');
@@ -505,6 +511,7 @@ export class UpstreamDynamicsWorkbenchModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.runAbort?.abort();
     this.runAbort = null;
     this.icAbort?.abort();
@@ -570,7 +577,7 @@ export class UpstreamDynamicsWorkbenchModal {
     this.boundKeyHandler = (e: KeyboardEvent) => {
       if (!this.isOpen()) return;
       if (e.key === 'Escape') {
-        e.preventDefault();
+        consumeEscapeEvent(e);
         this.close();
         return;
       }
@@ -927,8 +934,8 @@ export class UpstreamDynamicsWorkbenchModal {
           <section style="display:flex;flex-direction:column;gap:8px;">
             <div style="font-size:11px;font-weight:700;color:#7dd3fc;text-transform:uppercase;letter-spacing:0.06em;">Step 3: Initial Conditions &amp; Run</div>
             <div style="display:flex;gap:6px;">
-              <input type="text" id="udw-ic-path" placeholder="/path/to/stars.csv or .fits" value="${escapeHtml(this.icPathInputValue)}" style="flex:1;min-width:0;padding:6px 8px;border-radius:7px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};font-size:11px;" />
-              <select id="udw-ic-frame" data-tooltip="Coordinate convention for IC table" style="padding:6px 6px;border-radius:7px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-size:11px;">
+              <input type="text" id="udw-ic-path" aria-label="Initial conditions CSV or FITS file path" placeholder="/path/to/stars.csv or .fits" value="${escapeHtml(this.icPathInputValue)}" style="flex:1;min-width:0;padding:6px 8px;border-radius:7px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};font-size:11px;" />
+              <select id="udw-ic-frame" aria-label="Initial conditions coordinate frame" data-tooltip="Coordinate convention for IC table" style="padding:6px 6px;border-radius:7px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-size:11px;">
                 <option value="auto" ${this.icFrameValue === 'auto' ? 'selected' : ''}>Auto</option>
                 <option value="cartesian" ${this.icFrameValue === 'cartesian' ? 'selected' : ''}>Cartesian</option>
                 <option value="icrs" ${this.icFrameValue === 'icrs' ? 'selected' : ''}>ICRS</option>

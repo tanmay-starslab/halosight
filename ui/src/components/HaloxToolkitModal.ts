@@ -6,6 +6,7 @@ import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
 export type HaloxHmfModel = 'tinker08' | 'tinker10';
 export type HaloxConcModel = 'diemer19' | 'dutton14';
@@ -476,6 +477,7 @@ function ensureHaloxStyles(): void {
 
 export class HaloxToolkitModal {
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly root: HTMLDivElement;
   private readonly onPopOut?: () => void;
   private req: HaloxToolkitRequest = { ...HALOX_DEFAULT_REQUEST };
@@ -645,7 +647,7 @@ export class HaloxToolkitModal {
               </div>
             </div>
 
-            <div class="halox-status-bar" id="halox-status">Ready. Native Rust forward-mode autodiff engine mirrors JAX halox sensitivities.</div>
+            <div class="halox-status-bar" id="halox-status" role="status" aria-live="polite">Ready. Native Rust forward-mode autodiff engine mirrors JAX halox sensitivities.</div>
           </div>
         </div>
       </div>
@@ -804,6 +806,7 @@ export class HaloxToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.root.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.root.setAttribute('aria-hidden', 'false');
     this.syncInputsFromRequest();
     this.q<HTMLButtonElement>('#halox-close-btn')?.focus();
@@ -812,6 +815,7 @@ export class HaloxToolkitModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     this.isOpen = false;
     this.root.classList.remove('open');
     this.root.setAttribute('aria-hidden', 'true');
@@ -826,6 +830,7 @@ export class HaloxToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     document.removeEventListener('keydown', this.handleKeyDown);
     for (const obs of this.resizeObservers) obs.disconnect();
     this.resizeObservers = [];

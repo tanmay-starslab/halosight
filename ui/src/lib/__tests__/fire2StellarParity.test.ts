@@ -185,8 +185,13 @@ test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2
   );
   assert.match(
     viewerSrc,
-    /if \(U\.uStarSat\) U\.uStarSat\.value = layer\.sat \* saturation;/,
-    'setPostFx must preserve STAR_DEFAULT.sat (1.3) multiplier when updating uStarSat',
+    /U\.uStarQ\.value = layer\.Q; U\.uStarSat\.value = layer\.sat;/,
+    'draw() must preserve STAR_DEFAULT.sat (1.3) in uStarSat without double-multiplying Post-FX saturation',
+  );
+  assert.match(
+    viewerSrc,
+    /blitMat\.uniforms\.uSaturation\.value = saturation;/,
+    'setPostFx must apply Post-FX saturation once in blitMat shader',
   );
 
   // applyRenderStudio must not clobber integral column-density window, close-up spv, crispness, or dust/pointSize

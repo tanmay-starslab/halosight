@@ -1,5 +1,7 @@
 import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { formatInlineLatexHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
@@ -2729,8 +2731,7 @@ export class AskChatDrawer {
 
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
+        consumeEscapeEvent(e);
         this.close();
         return;
       }
@@ -3472,6 +3473,8 @@ export class AskChatDrawer {
     }
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   open(): void {
     if (this.opened) {
       this.refreshContextBanner();
@@ -3485,6 +3488,7 @@ export class AskChatDrawer {
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     uisfx.play('popover-open');
     if (this.apiBase !== null) {
       void this.probeRemoteEndpoint(true);
@@ -3498,6 +3502,7 @@ export class AskChatDrawer {
 
   close(): void {
     if (!this.opened) return;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.opened = false;
     this.activeTurnController?.abort();
     this.activeTurnController = null;

@@ -34,8 +34,14 @@ class TestPackagingArtifacts(unittest.TestCase):
         self.assertIn("cargo build --release --bin cgs-server", text)
         self.assertIn("/app/ui/dist", text)
         self.assertIn("/app/portals", text)
+        self.assertIn("/app/scripts", text)
+        self.assertIn("python3", text)
+        self.assertIn("python3-numpy", text)
+        self.assertIn("python3-h5py", text)
         self.assertIn("CGS_UI_DIR", text)
         self.assertIn("CGS_PORTALS_DIR", text)
+        self.assertIn("CGS_SCRIPTS_DIR", text)
+        self.assertIn("CGS_HDF5_BRIDGE", text)
 
         # Non-root user check
         user_matches = re.findall(r"(?im)^USER\s+(\S+)", text)
@@ -43,8 +49,10 @@ class TestPackagingArtifacts(unittest.TestCase):
         self.assertNotEqual(user_matches[-1].lower(), "root")
         self.assertNotEqual(user_matches[-1], "0")
 
-        # Healthcheck hitting /api/health (supporting optional CGS_AUTH_TOKEN)
+        # Healthcheck hitting /api/health with dynamic CGS_BIND port + optional CGS_AUTH_TOKEN
         self.assertRegex(text, r"(?im)^HEALTHCHECK\b")
+        self.assertIn("${CGS_BIND##*:}", text)
+        self.assertNotIn("http://127.0.0.1:8790/api/health", text)
         self.assertIn("/api/health", text)
         self.assertIn("CGS_AUTH_TOKEN", text)
         self.assertIn("Authorization: Bearer", text)
@@ -64,6 +72,11 @@ class TestPackagingArtifacts(unittest.TestCase):
 
         self.assertIn("Bootstrap: docker", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
+        self.assertIn("/opt/halosight/scripts", text)
+        self.assertIn("python3-numpy", text)
+        self.assertIn("python3-h5py", text)
+        self.assertIn("CGS_SCRIPTS_DIR", text)
+        self.assertIn("CGS_HDF5_BRIDGE", text)
         for section in ("%labels", "%help", "%files", "%post", "%environment", "%runscript", "%test"):
             self.assertRegex(text, rf"(?m)^{re.escape(section)}\b", f"Missing Apptainer section {section}")
 
@@ -224,10 +237,26 @@ class TestPackagingArtifacts(unittest.TestCase):
             self.assertEqual(data["project"]["version"], ws_version)
             self.assertIn("requires-python", data["project"])
             self.assertIn("numpy", data["project"]["optional-dependencies"])
+            # PyPI metadata (A54A-08)
+            urls = data["project"].get("urls", {})
+            for key in ("Homepage", "Repository", "Issues", "Documentation"):
+                self.assertIn(key, urls, f"Missing [project.urls].{key} in pyproject.toml")
+                self.assertTrue(urls[key].startswith("https://"))
+            classifiers = data["project"].get("classifiers", [])
+            self.assertIn("License :: OSI Approved :: MIT License", classifiers)
+            self.assertIn("Topic :: Scientific/Engineering :: Astronomy", classifiers)
+            for py_ver in ("3.9", "3.10", "3.11", "3.12", "3.13"):
+                self.assertIn(f"Programming Language :: Python :: {py_ver}", classifiers)
+            keywords = data["project"].get("keywords", [])
+            self.assertGreaterEqual(len(keywords), 5)
+            self.assertIn("astronomy", keywords)
         else:
             self.assertIn('build-backend = "setuptools.build_meta"', raw)
             self.assertIn('name = "cgs-client"', raw)
             self.assertIn(f'version = "{ws_version}"', raw)
+            self.assertIn("[project.urls]", raw)
+            self.assertIn("classifiers =", raw)
+            self.assertIn("keywords =", raw)
 
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "__init__.py").is_file())
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").is_file())

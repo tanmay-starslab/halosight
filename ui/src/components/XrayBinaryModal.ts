@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
   | 'cygnus_x1'
@@ -184,6 +185,20 @@ export interface XrayBinaryModalOptions {
 }
 
 export class XrayBinaryModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -262,9 +277,11 @@ export class XrayBinaryModal {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -277,6 +294,7 @@ export class XrayBinaryModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -309,7 +327,7 @@ export class XrayBinaryModal {
           <div class="xrb-header-left">
             <span class="xrb-header-icon">${iconSvg('shockwave', 14)}</span>
             <h2 class="xrb-title">Black Hole X-Ray Binaries &amp; Relativistic Fe K&#945; Spin Lab</h2>
-            <span class="xrb-status mono" data-slot="status">Ready</span>
+            <span class="xrb-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="xrb-header-controls">
             <div class="xrb-select-wrap">

@@ -1760,7 +1760,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 out = handle_load_spectrum(payload)
             else:
                 out = handle_run_step(payload)
-        sys.stdout.write(json.dumps(out))
+        sys.stdout.write(json.dumps(out, allow_nan=False))
         sys.stdout.flush()
         return 0
     except Exception as exc:

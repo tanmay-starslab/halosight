@@ -6,6 +6,9 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type SwiftPresetId =
   | 'eagle_xl'
   | 'colibre'
@@ -637,7 +640,22 @@ function injectStyles(): void {
 }
 
 export class SwiftToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: SwiftToolkitModalOptions;
   private backdrop: HTMLDivElement | null = null;
   private isOpen = false;
@@ -689,6 +707,7 @@ export class SwiftToolkitModal {
         : null;
     this.isOpen = true;
     this.backdrop.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .swt-card, .swt-modal') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -699,9 +718,12 @@ export class SwiftToolkitModal {
 
     void this.fetchBridgeStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     if (this.runDebounceTimer !== null) {
       clearTimeout(this.runDebounceTimer);
@@ -719,6 +741,8 @@ export class SwiftToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     if (this.keydownHandler && typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.keydownHandler);
@@ -839,7 +863,7 @@ export class SwiftToolkitModal {
               <div class="swt-field">
                 <div class="swt-field-row">
                   <label for="swt-agn-scale">AGN Feedback Multiplier</label>
-                  <span class="swt-val" data-swt-val="agn_feedback_scale">${fmtFinite(this.req.agn_feedback_scale, 2)}</span>
+                  <span class="swt-val" data-swt-val="agn_feedback_scale" role="status" aria-live="polite">${fmtFinite(this.req.agn_feedback_scale, 2)}</span>
                 </div>
                 <input id="swt-agn-scale" class="swt-input" type="range" min="0.3" max="2.2" step="0.05" value="${this.req.agn_feedback_scale}" data-swt-slider="agn_feedback_scale" />
               </div>
@@ -847,7 +871,7 @@ export class SwiftToolkitModal {
               <div class="swt-field">
                 <div class="swt-field-row">
                   <label for="swt-sn-scale">SN Feedback Multiplier</label>
-                  <span class="swt-val" data-swt-val="sn_feedback_scale">${fmtFinite(this.req.sn_feedback_scale, 2)}</span>
+                  <span class="swt-val" data-swt-val="sn_feedback_scale" role="status" aria-live="polite">${fmtFinite(this.req.sn_feedback_scale, 2)}</span>
                 </div>
                 <input id="swt-sn-scale" class="swt-input" type="range" min="0.3" max="2.2" step="0.05" value="${this.req.sn_feedback_scale}" data-swt-slider="sn_feedback_scale" />
               </div>
@@ -982,6 +1006,7 @@ export class SwiftToolkitModal {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen && !this.popoutMode) {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -1203,7 +1228,7 @@ export class SwiftToolkitModal {
             : 'swift_citations.bib';
 
       stage.innerHTML = `
-        <div class="swt-bridge-banner">
+        <div class="swt-bridge-banner" role="status" aria-live="polite">
           <span class="swt-pill ok">Native Rust Engine: Ready</span>
           <span class="swt-pill ${s?.swiftsimio_available ? 'ok' : ''}">swiftsimio: ${escapeHtml(s?.swiftsimio_version ?? 'not detected')}</span>
           <span class="swt-pill ${s?.velociraptor_available ? 'ok' : ''}">velociraptor: ${escapeHtml(s?.velociraptor_version ?? 'not detected')}</span>

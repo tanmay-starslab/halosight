@@ -2774,7 +2774,7 @@ export class IonZoomModal {
               <span class="mono ion-zoom-band-pill" data-slot="band-pill">UV</span>
               <span class="mono ion-zoom-wave-pill" data-slot="wave-pill">λ 1215.67 Å</span>
               <span class="mono ion-zoom-obs-pill" data-zoom-obs-wavelength hidden></span>
-              <span class="mono ion-zoom-obs-status" data-zoom-obs-status></span>
+              <span class="mono ion-zoom-obs-status" data-zoom-obs-status role="status" aria-live="polite"></span>
             </span>
             <span class="mono ion-zoom-sub" data-slot="subtitle"></span>
           </div>
@@ -2844,7 +2844,7 @@ export class IonZoomModal {
         <div class="ion-zoom-subbar">
           <div class="mono ion-zoom-metrics" data-slot="metrics"></div>
           <div class="ion-zoom-toggles">
-            <span class="mono ion-zoom-status-pill" data-slot="status-pill">Catalog Fit</span>
+            <span class="mono ion-zoom-status-pill" data-slot="status-pill" role="status" aria-live="polite">Catalog Fit</span>
             <button
               type="button"
               class="toggle-chip"

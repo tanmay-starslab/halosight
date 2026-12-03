@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
 
@@ -258,6 +259,20 @@ interface PulsarHitTarget {
 }
 
 export class NeutronStarModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -335,9 +350,11 @@ export class NeutronStarModal {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -350,6 +367,7 @@ export class NeutronStarModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -382,7 +400,7 @@ export class NeutronStarModal {
           <div class="ns-header-left">
             <span class="ns-header-icon">${iconSvg('star', 14)}</span>
             <h2 class="ns-title">Neutron Star EoS, NICER M-R &amp; Pulsar Observatory</h2>
-            <span class="ns-status mono" data-slot="status">Ready</span>
+            <span class="ns-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="ns-header-controls">
             <div class="ns-select-wrap">

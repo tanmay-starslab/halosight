@@ -7,6 +7,9 @@ import { safeFixed, safeSciThreshold } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
   | 'star_forming_disk'
@@ -236,7 +239,22 @@ export function formatParamLabelHtml(name: string): string {
 }
 
 export class ProspectorToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: ProspectorToolkitModalOptions;
   private domInitialized = false;
   private openState = false;
@@ -289,6 +307,7 @@ export class ProspectorToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openState && e.key === 'Escape' && !this.popoutMode) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -321,6 +340,7 @@ export class ProspectorToolkitModal {
     }
     this.ensureDom();
     this.el.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
@@ -337,6 +357,7 @@ export class ProspectorToolkitModal {
       void this.probeBridgeStatus();
     }
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   private async probeBridgeStatus(): Promise<void> {
@@ -373,6 +394,8 @@ export class ProspectorToolkitModal {
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -398,6 +421,8 @@ export class ProspectorToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     document.removeEventListener('keydown', this.handleKeyDown);
     this.dispose();

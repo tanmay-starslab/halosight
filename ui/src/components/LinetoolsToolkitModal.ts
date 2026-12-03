@@ -9,6 +9,8 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export { fmtSci };
 export interface AtomicTransition {
   id: string;
@@ -600,7 +602,22 @@ const PALETTE_DARK = ['#38bdf8', '#f59e0b', '#34d399', '#f472b6', '#a78bfa', '#f
 const PALETTE_LIGHT = ['#0369a1', '#b45309', '#047857', '#be185d', '#6d28d9', '#be123c', '#0f766e'];
 
 export class LinetoolsToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: LinetoolsToolkitModalOptions;
   private popoutMode = false;
   private isOpen = false;
@@ -647,15 +664,19 @@ export class LinetoolsToolkitModal {
     this.popoutMode = Boolean(options?.popout);
     this.isOpen = true;
     this.el.style.display = 'flex';
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('popout-mode', this.popoutMode);
     uisfx.play('popover-open');
     this.render();
     void this.fetchStatus();
     void this.runAnalysis();
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     this.isOpen = false;
     this.el.style.display = 'none';
@@ -668,6 +689,8 @@ export class LinetoolsToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.abortPendingRequests();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();

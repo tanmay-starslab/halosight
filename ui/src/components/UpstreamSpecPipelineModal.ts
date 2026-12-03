@@ -22,7 +22,8 @@
  */
 
 import { API_BASE } from '../api/client';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 
 export type UpstreamEngineMode = 'upstream' | 'builtin_preview';
 
@@ -783,39 +784,14 @@ export class UpstreamSpecPipelineModal {
   private tridentLogN = 14.3;
   private tridentBKms = 25.0;
 
-  private statusAbort: AbortController | null = null;
-  private loadAbort: AbortController | null = null;
-  private stepAbort: AbortController | null = null;
-  private statusGen = 0;
-  private loadGen = 0;
-  private stepGen = 0;
-
-  private readonly onKeyDown = (ev: KeyboardEvent): void => {
-    if (!this.openState) return;
-    if (ev.key === 'Escape') {
-      consumeEscapeEvent(ev);
-      this.close();
-      return;
-    }
-    if (ev.key === 'Tab') {
-      const focusable = Array.from(
-        this.el.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const active = document.activeElement as HTMLElement | null;
-      if (ev.shiftKey && (active === first || !this.el.contains(active))) {
-        ev.preventDefault();
-        last.focus();
-      } else if (!ev.shiftKey && (active === last || !this.el.contains(active))) {
-        ev.preventDefault();
-        first.focus();
-      }
-    }
-  };
+  private readonly focusTrap: ModalFocusTrap;
+  private unbindTablist: (() => void) | null = null;
+  private statusAbortController: AbortController | null = null;
+  private statusReqSeq = 0;
+  private loadAbortController: AbortController | null = null;
+  private loadReqSeq = 0;
+  private stepAbortController: AbortController | null = null;
+  private stepReqSeq = 0;
 
   constructor(opts: UpstreamSpecPipelineModalOptions = {}) {
     this.opts = opts;
@@ -825,6 +801,7 @@ export class UpstreamSpecPipelineModal {
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-labelledby', 'usp-modal-title');
+    this.focusTrap = new ModalFocusTrap(this.el, { onEscape: () => this.close() });
   }
 
   public isOpen(): boolean {
@@ -839,7 +816,7 @@ export class UpstreamSpecPipelineModal {
     this.el.classList.remove('hidden');
     this.el.setAttribute('aria-hidden', 'false');
     this.openState = true;
-    window.addEventListener('keydown', this.onKeyDown, true);
+    this.focusTrap.activate();
     if (!this.statusData) {
       void this.probeUpstreamStatus();
     }
@@ -859,29 +836,33 @@ export class UpstreamSpecPipelineModal {
   }
 
   public abortPendingRequests(): void {
-    this.statusAbort?.abort();
-    this.statusAbort = null;
-    this.loadAbort?.abort();
-    this.loadAbort = null;
-    this.stepAbort?.abort();
-    this.stepAbort = null;
-    this.statusGen += 1;
-    this.loadGen += 1;
-    this.stepGen += 1;
+    this.statusReqSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.loadReqSeq += 1;
+    this.loadAbortController?.abort();
+    this.loadAbortController = null;
+    this.stepReqSeq += 1;
+    this.stepAbortController?.abort();
+    this.stepAbortController = null;
+    this.busy = false;
   }
 
   public close(): void {
     this.abortPendingRequests();
-    this.busy = false;
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.add('hidden');
     this.el.setAttribute('aria-hidden', 'true');
-    window.removeEventListener('keydown', this.onKeyDown, true);
+    this.focusTrap.deactivate();
   }
 
   public destroy(): void {
     this.close();
+    this.abortPendingRequests();
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    this.focusTrap.destroy();
     this.el.remove();
     this.domBuilt = false;
   }
@@ -931,6 +912,8 @@ export class UpstreamSpecPipelineModal {
       void this.probeUpstreamStatus(true);
     });
 
+    this.unbindTablist?.();
+    this.unbindTablist = bindRovingTablist(backdrop.querySelector<HTMLElement>('#usp-stepper'));
     if (!backdrop.parentNode) {
       document.body.appendChild(backdrop);
     }
@@ -938,31 +921,39 @@ export class UpstreamSpecPipelineModal {
   }
 
   private async probeUpstreamStatus(refresh = false): Promise<void> {
-    this.statusAbort?.abort();
-    const ac = new AbortController();
-    this.statusAbort = ac;
-    const gen = ++this.statusGen;
+    const seq = ++this.statusReqSeq;
+    this.statusAbortController?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.statusAbortController = controller;
     this.setStatus('Probing installed upstream Python spectroscopy packages...', false);
     try {
       const url = `${API_BASE}/api/upstream-spec/status${refresh ? '?refresh=true' : ''}`;
-      const resp = await fetch(url, { signal: ac.signal });
-      if (gen !== this.statusGen || !this.openState) return;
+      const resp = await fetch(url, { signal: controller?.signal });
+      if (!this.openState || seq !== this.statusReqSeq) return;
       if (!resp.ok) {
         const errBody = await resp.json().catch(() => ({}));
+        if (!this.openState || seq !== this.statusReqSeq) return;
         throw new Error(String(errBody.error || `HTTP ${resp.status}`));
       }
-      const data = (await resp.json()) as UpstreamSpecStatusResponse;
-      if (gen !== this.statusGen || !this.openState) return;
-      this.statusData = data;
+      const nextStatus = (await resp.json()) as UpstreamSpecStatusResponse;
+      if (!this.openState || seq !== this.statusReqSeq) return;
+      this.statusData = nextStatus;
       this.setStatus(
         `Detected ${this.statusData.native_packages_count} of ${this.statusData.total_packages_count} upstream packages locally.`,
         false,
       );
     } catch (err) {
-      if ((err as Error).name === 'AbortError' || gen !== this.statusGen || !this.openState) return;
+      if (!this.openState || seq !== this.statusReqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.setStatus(`Status probe failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
+      if (this.openState && seq === this.statusReqSeq) {
+        this.render();
+      }
     }
-    this.render();
   }
 
   private async loadSpectrumFromPath(): Promise<void> {
@@ -972,10 +963,10 @@ export class UpstreamSpecPipelineModal {
       this.render();
       return;
     }
-    this.loadAbort?.abort();
-    const ac = new AbortController();
-    this.loadAbort = ac;
-    const gen = ++this.loadGen;
+    const seq = ++this.loadReqSeq;
+    this.loadAbortController?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.loadAbortController = controller;
     this.busy = true;
     this.setStatus('Loading spectrum through confined local reader...', false);
     this.render();
@@ -984,11 +975,11 @@ export class UpstreamSpecPipelineModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: trimmed, max_points: 4096 }),
-        signal: ac.signal,
+        signal: controller?.signal,
       });
-      if (gen !== this.loadGen || !this.openState) return;
+      if (!this.openState || seq !== this.loadReqSeq) return;
       const data = await resp.json();
-      if (gen !== this.loadGen || !this.openState) return;
+      if (!this.openState || seq !== this.loadReqSeq) return;
       if (!resp.ok) {
         throw new Error(String(data.error || `HTTP ${resp.status}`));
       }
@@ -1001,12 +992,16 @@ export class UpstreamSpecPipelineModal {
       );
       this.opts.onNotify?.('Spectrum loaded', this.spectrum.metadata.filename);
     } catch (err) {
-      if ((err as Error).name === 'AbortError' || gen !== this.loadGen || !this.openState) return;
+      if (!this.openState || seq !== this.loadReqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.setStatus(`Load failed: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
-      if (gen === this.loadGen) {
+      if (this.loadAbortController === controller) {
+        this.loadAbortController = null;
+      }
+      if (this.openState && seq === this.loadReqSeq) {
         this.busy = false;
-        if (this.openState) this.render();
+        this.render();
       }
     }
   }
@@ -1033,10 +1028,6 @@ export class UpstreamSpecPipelineModal {
       this.render();
       return;
     }
-    this.stepAbort?.abort();
-    const ac = new AbortController();
-    this.stepAbort = ac;
-    const gen = ++this.stepGen;
     this.busy = true;
     this.setStatus(`Executing ${step}...`, false);
     this.render();
@@ -1070,23 +1061,27 @@ export class UpstreamSpecPipelineModal {
       b_kms: this.tridentBKms,
     };
 
+    const seq = ++this.stepReqSeq;
+    this.stepAbortController?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.stepAbortController = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-spec/run-step`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-        signal: ac.signal,
+        signal: controller?.signal,
       });
-      if (gen !== this.stepGen || !this.openState) return;
+      if (!this.openState || seq !== this.stepReqSeq) return;
       const data = await resp.json();
-      if (gen !== this.stepGen || !this.openState) return;
+      if (!this.openState || seq !== this.stepReqSeq) return;
       if (!resp.ok) {
         throw new Error(String(data.error || `HTTP ${resp.status}`));
       }
       const res = data as RunStepResponse;
       this.stepResults[step] = res;
       this.lastStep = res;
-      if (step === 'continuum_fit' && Array.isArray(res.continuum) && res.continuum.length === this.spectrum.wave_a.length) {
+      if (step === 'continuum_fit' && Array.isArray(res.continuum) && this.spectrum && res.continuum.length === this.spectrum.wave_a.length) {
         this.spectrum = { ...this.spectrum, continuum: res.continuum };
       }
       const prov = provenanceLabelForMode(res.engine_mode);
@@ -1095,12 +1090,16 @@ export class UpstreamSpecPipelineModal {
         false,
       );
     } catch (err) {
-      if ((err as Error).name === 'AbortError' || gen !== this.stepGen || !this.openState) return;
+      if (!this.openState || seq !== this.stepReqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.setStatus(`Step ${step} failed: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
-      if (gen === this.stepGen) {
+      if (this.stepAbortController === controller) {
+        this.stepAbortController = null;
+      }
+      if (this.openState && seq === this.stepReqSeq) {
         this.busy = false;
-        if (this.openState) this.render();
+        this.render();
       }
     }
   }

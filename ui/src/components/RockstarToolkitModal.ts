@@ -8,6 +8,9 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
 import { formatFinite } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -562,7 +565,22 @@ function injectRockstarToolkitStyles(): void {
 }
 
 export class RockstarToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: RockstarToolkitModalOptions;
   private backdrop: HTMLDivElement | null = null;
   private params: RockstarToolkitParams = { ...DEFAULT_ROCKSTAR_PARAMS };
@@ -605,6 +623,7 @@ export class RockstarToolkitModal {
     this.isOpenFlag = true;
     this.backdrop.classList.add('is-open');
     this.backdrop.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.keydownHandler) {
       document.addEventListener('keydown', this.keydownHandler);
     }
@@ -629,9 +648,12 @@ export class RockstarToolkitModal {
 
     void this.fetchStatus();
     await this.runSolve(applyPresetId);
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.statusAbortCtrl?.abort();
@@ -652,6 +674,8 @@ export class RockstarToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -680,7 +704,7 @@ export class RockstarToolkitModal {
             <div class="rockstar-tk-sub">6D Phase-Space FOF Subhalo Finding, Spherical Overdensities, SHMF, and Merger-Tree MAH (Behroozi+13a,b)</div>
           </div>
           <div class="rockstar-tk-actions">
-            <span class="rockstar-tk-engine-badge" data-slot="engine">Native Rust 6D FOF</span>
+            <span class="rockstar-tk-engine-badge" data-slot="engine" role="status" aria-live="polite">Native Rust 6D FOF</span>
             <button type="button" class="rockstar-tk-btn" data-action="popout" aria-label="Pop out ROCKSTAR Studio in a new window">
               ${iconSvg('hex', 13)} Pop Out
             </button>
@@ -914,6 +938,7 @@ export class RockstarToolkitModal {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && this.isOpenFlag && e.key === 'Escape') {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();

@@ -16,7 +16,7 @@ use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
 use crate::snapshot::GasSnapshot;
-use crate::volume::{evaluate_cell_linear_snapshot, VolumeField};
+use crate::volume::VolumeField;
 use crate::xray::{
     cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM,
     XRAY_T_MIN_K,
@@ -437,6 +437,8 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     } else {
         [0.0; 3]
     };
+    let is_column = column.is_some();
+    let weighted = acc == Acc::Sum && !is_column;
     let init_a = match acc {
         Acc::Sum => 0.0,
         Acc::Max => f64::NEG_INFINITY,
@@ -444,7 +446,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     };
     let make = || Grids {
         a: vec![init_a; n_pix],
-        b: vec![0.0; n_pix],
+        b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
         c: if sigma { vec![0.0; n_pix] } else { Vec::new() },
         cells: 0,
         stencil: Vec::with_capacity(128),
@@ -457,9 +459,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 ions.push(ion);
             }
         }
-        if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
-            if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
-                ions.push(ion);
+        if weighted {
+            if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
+                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                    ions.push(ion);
+                }
             }
         }
         if ions.is_empty() {
@@ -548,7 +552,6 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 }
             };
             // column and max/min maps never use the weight
-            let weighted = acc == Acc::Sum && column.is_none();
             let w = if weighted {
                 match req.weight {
                     MapWeight::Mass => snap.mass_msun[i] as f64,
@@ -660,10 +663,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 let row_off = if y_in_bounds { iy as usize * n } else { 0 };
                 for ix in ix0..=ix1 {
                     let ddx = ix as f64 - px;
-                    let k = m4_kernel_weight((ddy2 + (ddx * ddx) * inv_r2).sqrt());
-                    w_sum += k;
-                    if y_in_bounds && ix >= 0 && ix <= last && k > 0.0 {
-                        g.stencil.push((row_off + ix as usize, k));
+                    let q2 = ddy2 + (ddx * ddx) * inv_r2;
+                    if q2 < 1.0 {
+                        let k = m4_kernel_weight(q2.sqrt());
+                        if k > 0.0 {
+                            w_sum += k;
+                            if y_in_bounds && ix >= 0 && ix <= last {
+                                g.stencil.push((row_off + ix as usize, k));
+                            }
+                        }
                     }
                 }
             }
@@ -707,6 +715,10 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                         y.c[p],
                     );
                 }
+            } else if is_column {
+                for p in 0..n_pix {
+                    x.a[p] += y.a[p];
+                }
             } else {
                 for p in 0..n_pix {
                     x.a[p] = match acc {
@@ -722,46 +734,46 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         })
         .unwrap_or_else(make);
 
-    let is_log = column.is_some() || (field.is_log() && !sigma);
+    let is_log = is_column || (field.is_log() && !sigma);
     let is_sb = matches!(field, MapField::Cell(VolumeField::SbLine(_)));
     let is_xray_sb = matches!(field, MapField::XraySoftSb | MapField::XrayHardSb);
     let xray_sb_prefactor = 1.0 / (4.0 * std::f64::consts::PI * (1.0 + z).powi(4) * ARCMIN2_PER_SR);
-    let values: Vec<f32> = (0..n_pix)
-        .map(|p| {
-            let lin = if let Some((factor, _)) = column {
-                if is_sb {
-                    surface_brightness_cgs(g.a[p] * factor, z)
-                } else if is_xray_sb {
-                    g.a[p] * factor * xray_sb_prefactor
-                } else {
-                    g.a[p] * factor
-                }
-            } else if g.b[p] <= 0.0 {
-                f64::NAN
-            } else if acc != Acc::Sum {
-                g.a[p]
-            } else if sigma {
-                (g.c[p] / g.b[p]).max(0.0).sqrt()
-            } else {
-                g.a[p] / g.b[p]
-            };
-            let out = if is_log {
-                if lin > 0.0 {
-                    lin.log10()
-                } else {
-                    f64::NAN
-                }
-            } else {
-                lin
-            };
-            out as f32
-        })
-        .collect();
-
+    let mut values = Vec::with_capacity(n_pix);
     let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in values.iter().filter(|v| v.is_finite()) {
-        min = min.min(v as f64);
-        max = max.max(v as f64);
+    for p in 0..n_pix {
+        let lin = if let Some((factor, _)) = column {
+            if is_sb {
+                surface_brightness_cgs(g.a[p] * factor, z)
+            } else if is_xray_sb {
+                g.a[p] * factor * xray_sb_prefactor
+            } else {
+                g.a[p] * factor
+            }
+        } else if g.b[p] <= 0.0 {
+            f64::NAN
+        } else if acc != Acc::Sum {
+            g.a[p]
+        } else if sigma {
+            (g.c[p] / g.b[p]).max(0.0).sqrt()
+        } else {
+            g.a[p] / g.b[p]
+        };
+        let out = if is_log {
+            if lin > 0.0 {
+                lin.log10()
+            } else {
+                f64::NAN
+            }
+        } else {
+            lin
+        };
+        let v = out as f32;
+        if v.is_finite() {
+            let vf = v as f64;
+            min = min.min(vf);
+            max = max.max(vf);
+        }
+        values.push(v);
     }
     if !min.is_finite() {
         (min, max) = (0.0, 0.0);
@@ -822,6 +834,12 @@ const NH_PER_AV_SOLAR_CM2: f64 = 1.87e21;
 const EXTINCTION_RATIO_G: f64 = 1.196;
 const EXTINCTION_RATIO_R: f64 = 0.874;
 const EXTINCTION_RATIO_I: f64 = 0.672;
+/// Precomputed `-0.4 * ln(10) * 0.5 / NH_PER_AV_SOLAR_CM2` so per-pixel dust attenuation
+/// uses `exp(DUST_EXP_* * nz_col)` instead of `10_f64.powf(...)` + division.
+const DUST_EXP_BASE: f64 = -0.4 * std::f64::consts::LN_10 * 0.5 / NH_PER_AV_SOLAR_CM2;
+const DUST_EXP_I: f64 = DUST_EXP_BASE * EXTINCTION_RATIO_I;
+const DUST_EXP_R: f64 = DUST_EXP_BASE * EXTINCTION_RATIO_R;
+const DUST_EXP_G: f64 = DUST_EXP_BASE * EXTINCTION_RATIO_G;
 
 /// Request for a 2D `PartType4` stellar light `g/r/i` Lupton+04 asinh RGB composite.
 #[derive(Debug, Clone)]
@@ -1046,16 +1064,18 @@ pub fn render_stellar_composite(
     // A_V = (0.5 * N_H,tot * Z / Z_sun) / 1.87e21 (Bohlin+78 / Güver & Özel 2009).
     if req.dust_screen && !snap.is_empty() {
         let gas_min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
-        let nz_col = (0..snap.len())
+        let last = n as i32 - 1;
+        let dust_scale = KPC_TO_CM * inv_area;
+        let (nz_col, _) = (0..snap.len())
             .into_par_iter()
             .with_min_len(gas_min_len)
             .fold(
-                || vec![0.0_f64; n_pix],
-                |mut col, i| {
+                || (vec![0.0_f64; n_pix], Vec::<(usize, f64)>::with_capacity(128)),
+                |(mut col, mut stencil), i| {
                     let nh = snap.nh_cm3[i] as f64;
                     let z_met = snap.metallicity_zsun[i] as f64;
                     if !(nh.is_finite() && nh > 0.0 && z_met.is_finite() && z_met > 0.0) {
-                        return col;
+                        return (col, stencil);
                     }
                     let dx = snap.x_kpc[i] as f64 - center[0];
                     let dy = snap.y_kpc[i] as f64 - center[1];
@@ -1063,7 +1083,7 @@ pub fn render_stellar_composite(
                     let h = (snap.hsml_kpc[i] as f64).max(0.0);
                     let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                     if d_los.abs() - h > half_depth {
-                        return col;
+                        return (col, stencil);
                     }
                     let u = dx * right[0] + dy * right[1] + dz * right[2];
                     let v = dx * up[0] + dy * up[1] + dz * up[2];
@@ -1075,64 +1095,79 @@ pub fn render_stellar_composite(
                         || v + r_max < -half
                         || v - r_max > half
                     {
-                        return col;
+                        return (col, stencil);
                     }
                     let vol = cell_volume_kpc3(snap, i);
                     let px = (u + half) * inv_pix - 0.5;
                     let py = (v + half) * inv_pix - 0.5;
-                    let r_pix = (r_max * inv_pix).ceil() as i32;
+                    let r_max_pix = r_max * inv_pix;
+                    let r_pix = r_max_pix.ceil() as i32;
                     let (cx, cy) = (px.round() as i32, py.round() as i32);
                     let inv_r = pix / r_max;
+                    let inv_r2 = inv_r * inv_r;
+                    stencil.clear();
                     let mut w_sum = 0.0;
                     for oy in -r_pix..=r_pix {
-                        let ddy = (cy + oy) as f64 - py;
-                        for ox in -r_pix..=r_pix {
-                            let ddx = (cx + ox) as f64 - px;
-                            w_sum += m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
-                        }
-                    }
-                    if w_sum <= 1e-18 {
-                        return col;
-                    }
-                    let contrib = nh * z_met * vol * KPC_TO_CM * inv_area / w_sum;
-                    let last = n as i32 - 1;
-                    for iy in (cy - r_pix).max(0)..=(cy + r_pix).min(last) {
+                        let iy = cy + oy;
                         let ddy = iy as f64 - py;
-                        for ix in (cx - r_pix).max(0)..=(cx + r_pix).min(last) {
+                        let ddy2 = (ddy * ddy) * inv_r2;
+                        if ddy2 >= 1.0 {
+                            continue;
+                        }
+                        let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                        let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
+                        let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
+                        let in_y = iy >= 0 && iy <= last;
+                        let row_off = if in_y { iy as usize * n } else { 0 };
+                        for ix in ix0..=ix1 {
                             let ddx = ix as f64 - px;
-                            let k = m4_kernel_weight((ddx * ddx + ddy * ddy).sqrt() * inv_r);
-                            if k > 0.0 {
-                                col[iy as usize * n + ix as usize] += contrib * k;
+                            let q2 = ddy2 + (ddx * ddx) * inv_r2;
+                            if q2 < 1.0 {
+                                let k = m4_kernel_weight(q2.sqrt());
+                                if k > 0.0 {
+                                    w_sum += k;
+                                    if in_y && ix >= 0 && ix <= last {
+                                        stencil.push((row_off + ix as usize, k));
+                                    }
+                                }
                             }
                         }
                     }
-                    col
+                    if w_sum <= 1e-18 {
+                        return (col, stencil);
+                    }
+                    let contrib = nh * z_met * vol * dust_scale / w_sum;
+                    for &(p, k) in &stencil {
+                        col[p] += contrib * k;
+                    }
+                    (col, stencil)
                 },
             )
-            .reduce_with(|mut x, y| {
+            .reduce_with(|(mut x, s), (y, _)| {
                 for p in 0..n_pix {
                     x[p] += y[p];
                 }
-                x
+                (x, s)
             })
-            .unwrap_or_else(|| vec![0.0; n_pix]);
+            .unwrap_or_else(|| (vec![0.0; n_pix], Vec::new()));
 
         for p in 0..n_pix {
-            if nz_col[p] > 0.0 {
-                let a_v = (0.5 * nz_col[p]) / NH_PER_AV_SOLAR_CM2;
-                acc.i[p] *= 10.0_f64.powf(-0.4 * EXTINCTION_RATIO_I * a_v);
-                acc.r[p] *= 10.0_f64.powf(-0.4 * EXTINCTION_RATIO_R * a_v);
-                acc.g[p] *= 10.0_f64.powf(-0.4 * EXTINCTION_RATIO_G * a_v);
+            let c = nz_col[p];
+            if c > 0.0 {
+                acc.i[p] *= (DUST_EXP_I * c).exp();
+                acc.r[p] *= (DUST_EXP_R * c).exp();
+                acc.g[p] *= (DUST_EXP_G * c).exp();
             }
         }
     }
 
     // Surface-brightness statistics in log10(L_AB0 kpc^-2)
+    const INV_3: f64 = 1.0 / 3.0;
     let mut log_sb = Vec::with_capacity(n_pix);
     let (mut sb_min, mut sb_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut total_flux = 0.0_f64;
     for p in 0..n_pix {
-        let mean_i = (acc.i[p] + acc.r[p] + acc.g[p]) / 3.0;
+        let mean_i = (acc.i[p] + acc.r[p] + acc.g[p]) * INV_3;
         if mean_i > 0.0 && mean_i.is_finite() {
             total_flux += mean_i;
             let lv = mean_i.log10();
@@ -1165,26 +1200,29 @@ pub fn render_stellar_composite(
     } else {
         1.0
     };
+    let q_over_stretch = q / stretch;
+    let inv_q = 1.0 / q;
 
     let mut rgba8 = vec![0u8; n_pix * 4];
     for p in 0..n_pix {
         let r_lin = (acc.i[p] - min_floor).max(0.0);
         let g_lin = (acc.r[p] - min_floor).max(0.0);
         let b_lin = (acc.g[p] - min_floor).max(0.0);
-        let intensity = (r_lin + g_lin + b_lin) / 3.0;
+        let intensity = (r_lin + g_lin + b_lin) * INV_3;
         if intensity <= 0.0 || !intensity.is_finite() {
             continue;
         }
-        let f_i = (q * intensity / stretch).asinh() / q;
+        let f_i = (q_over_stretch * intensity).asinh() * inv_q;
         let scale = f_i / intensity;
         let mut r = r_lin * scale;
         let mut g = g_lin * scale;
         let mut b = b_lin * scale;
         let max_c = r.max(g).max(b);
         if max_c > 1.0 {
-            r /= max_c;
-            g /= max_c;
-            b /= max_c;
+            let inv_max = 1.0 / max_c;
+            r *= inv_max;
+            g *= inv_max;
+            b *= inv_max;
         }
         let o = p * 4;
         rgba8[o] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1292,11 +1330,14 @@ fn eval_map_field_cell(
     vel_bulk: [f64; 3],
     v_los_bulk: f64,
     v_los_raw: f64,
+    cloudy_lut: Option<&crate::ionization::FixedRedshiftCloudyLut>,
 ) -> f64 {
     match field {
         // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
         MapField::Cell(VolumeField::Ksz) => snap.electron_density(i) * v_los_bulk,
-        MapField::Cell(f) => evaluate_cell_linear_snapshot(f, snap, i, z),
+        MapField::Cell(f) => {
+            crate::volume::evaluate_cell_linear_snapshot_with_lut(f, snap, i, z, cloudy_lut)
+        }
         MapField::Vrad => {
             let r = (dx * dx + dy * dy + dz * dz).sqrt();
             if r > 0.0 {
@@ -1361,27 +1402,37 @@ fn finalize_stellar_composite(
         8.0
     };
 
-    let mut eff_i = band_i.to_vec();
-    let mut eff_r = band_r.to_vec();
-    let mut eff_g = band_g.to_vec();
-    if dust_screen {
-        if let Some(col) = nz_col {
-            for p in 0..n_pix {
-                if col[p] > 0.0 {
-                    let a_v = (0.5 * col[p]) / NH_PER_AV_SOLAR_CM2;
-                    eff_i[p] *= 10.0_f64.powf(-0.4 * EXTINCTION_RATIO_I * a_v);
-                    eff_r[p] *= 10.0_f64.powf(-0.4 * EXTINCTION_RATIO_R * a_v);
-                    eff_g[p] *= 10.0_f64.powf(-0.4 * EXTINCTION_RATIO_G * a_v);
-                }
+    let att: Option<[Vec<f64>; 3]> = if let Some(col) = nz_col.filter(|_| dust_screen) {
+        let mut ei = Vec::with_capacity(n_pix);
+        let mut er = Vec::with_capacity(n_pix);
+        let mut eg = Vec::with_capacity(n_pix);
+        for p in 0..n_pix {
+            let c = col[p];
+            if c > 0.0 {
+                ei.push(band_i[p] * (DUST_EXP_I * c).exp());
+                er.push(band_r[p] * (DUST_EXP_R * c).exp());
+                eg.push(band_g[p] * (DUST_EXP_G * c).exp());
+            } else {
+                ei.push(band_i[p]);
+                er.push(band_r[p]);
+                eg.push(band_g[p]);
             }
         }
-    }
+        Some([ei, er, eg])
+    } else {
+        None
+    };
+    let (eff_i, eff_r, eff_g): (&[f64], &[f64], &[f64]) = match &att {
+        Some([ei, er, eg]) => (ei, er, eg),
+        None => (band_i, band_r, band_g),
+    };
 
+    const INV_3: f64 = 1.0 / 3.0;
     let mut log_sb = Vec::with_capacity(n_pix);
     let (mut sb_min, mut sb_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut total_flux = 0.0_f64;
     for p in 0..n_pix {
-        let mean_i = (eff_i[p] + eff_r[p] + eff_g[p]) / 3.0;
+        let mean_i = (eff_i[p] + eff_r[p] + eff_g[p]) * INV_3;
         if mean_i > 0.0 && mean_i.is_finite() {
             total_flux += mean_i;
             let lv = mean_i.log10();
@@ -1413,26 +1464,29 @@ fn finalize_stellar_composite(
     } else {
         1.0
     };
+    let q_over_stretch = q / stretch;
+    let inv_q = 1.0 / q;
 
     let mut rgba8 = vec![0u8; n_pix * 4];
     for p in 0..n_pix {
         let r_lin = (eff_i[p] - min_floor).max(0.0);
         let g_lin = (eff_r[p] - min_floor).max(0.0);
         let b_lin = (eff_g[p] - min_floor).max(0.0);
-        let intensity = (r_lin + g_lin + b_lin) / 3.0;
+        let intensity = (r_lin + g_lin + b_lin) * INV_3;
         if intensity <= 0.0 || !intensity.is_finite() {
             continue;
         }
-        let f_i = (q * intensity / stretch).asinh() / q;
+        let f_i = (q_over_stretch * intensity).asinh() * inv_q;
         let scale = f_i / intensity;
         let mut r = r_lin * scale;
         let mut g = g_lin * scale;
         let mut b = b_lin * scale;
         let max_c = r.max(g).max(b);
         if max_c > 1.0 {
-            r /= max_c;
-            g /= max_c;
-            b /= max_c;
+            let inv_max = 1.0 / max_c;
+            r *= inv_max;
+            g *= inv_max;
+            b *= inv_max;
         }
         let o = p * 4;
         rgba8[o] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -1614,6 +1668,34 @@ pub fn render_panel_grid(
         [0.0; 3]
     };
 
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all non-HI ions across all panels.
+    let cloudy_lut = {
+        let mut ions = Vec::with_capacity(field_plans.len() * 2);
+        for fp in &field_plans {
+            if let MapField::Cell(VolumeField::Ion(ion)) = fp.field {
+                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                    ions.push(ion);
+                }
+            }
+            if fp.acc == Acc::Sum && fp.column.is_none() {
+                if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
+                    if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                        ions.push(ion);
+                    }
+                }
+            }
+        }
+        if ions.is_empty() {
+            None
+        } else {
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(
+                z,
+                crate::ionization::IonizationModel::Cloudy17Fg11,
+                &ions,
+            ))
+        }
+    };
+
     // Pass A: single fused Rayon pass over gas cells for all Field panels + optional dust screen.
     struct FusedGasAcc {
         sum_grids: Vec<f64>,
@@ -1709,7 +1791,17 @@ pub fn render_panel_grid(
                         continue;
                     }
                     let val = eval_map_field_cell(
-                        snap, i, fp.field, z, dx, dy, dz, vel_bulk, v_los_bulk, v_los_raw,
+                        snap,
+                        i,
+                        fp.field,
+                        z,
+                        dx,
+                        dy,
+                        dz,
+                        vel_bulk,
+                        v_los_bulk,
+                        v_los_raw,
+                        cloudy_lut.as_ref(),
                     );
                     let weighted = fp.acc == Acc::Sum && fp.column.is_none();
                     let w = if weighted {
@@ -1717,7 +1809,15 @@ pub fn render_panel_grid(
                             MapWeight::Mass => snap.mass_msun[i] as f64,
                             MapWeight::Volume => vol,
                             MapWeight::None => 1.0,
-                            MapWeight::Field(f) => evaluate_cell_linear_snapshot(f, snap, i, z) * vol,
+                            MapWeight::Field(f) => {
+                                crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                                    f,
+                                    snap,
+                                    i,
+                                    z,
+                                    cloudy_lut.as_ref(),
+                                ) * vol
+                            }
                         }
                     } else {
                         0.0
@@ -2082,58 +2182,58 @@ pub fn render_panel_grid(
                 let is_sb = matches!(fp.field, MapField::Cell(VolumeField::SbLine(_)));
                 let is_xray_sb = matches!(fp.field, MapField::XraySoftSb | MapField::XrayHardSb);
 
-                let values: Vec<f32> = (0..n_pix)
-                    .map(|p| {
-                        let lin = if let Some((factor, _)) = fp.column {
-                            let ga = gas_acc.sum_grids[p * n_sum_slots + fp.slot_a];
-                            if is_sb {
-                                surface_brightness_cgs(ga * factor, z)
-                            } else if is_xray_sb {
-                                ga * factor * xray_sb_prefactor
-                            } else {
-                                ga * factor
-                            }
-                        } else if let Some(eidx) = fp.ext_idx {
-                            let base = eidx * n_pix + p;
-                            if gas_acc.ext_b[base] <= 0.0 {
-                                f64::NAN
-                            } else {
-                                gas_acc.ext_a[base]
-                            }
-                        } else if let Some(sidx) = fp.sigma_idx {
-                            let base = sidx * n_pix + p;
-                            let sw = gas_acc.sigma_w[base];
-                            if sw <= 0.0 {
-                                f64::NAN
-                            } else {
-                                (gas_acc.sigma_m2[base] / sw).max(0.0).sqrt()
-                            }
-                        } else {
-                            let ga = gas_acc.sum_grids[p * n_sum_slots + fp.slot_a];
-                            let gb = gas_acc.sum_grids[p * n_sum_slots + fp.slot_b.unwrap()];
-                            if gb <= 0.0 {
-                                f64::NAN
-                            } else {
-                                ga / gb
-                            }
-                        };
-                        let out = if is_log {
-                            if lin > 0.0 {
-                                lin.log10()
-                            } else {
-                                f64::NAN
-                            }
-                        } else {
-                            lin
-                        };
-                        out as f32
-                    })
-                    .collect();
-
+                let mut values = Vec::with_capacity(n_pix);
                 let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-                for &v in values.iter().filter(|v| v.is_finite()) {
-                    min = min.min(v as f64);
-                    max = max.max(v as f64);
+                for p in 0..n_pix {
+                    let lin = if let Some((factor, _)) = fp.column {
+                        let ga = gas_acc.sum_grids[p * n_sum_slots + fp.slot_a];
+                        if is_sb {
+                            surface_brightness_cgs(ga * factor, z)
+                        } else if is_xray_sb {
+                            ga * factor * xray_sb_prefactor
+                        } else {
+                            ga * factor
+                        }
+                    } else if let Some(eidx) = fp.ext_idx {
+                        let base = eidx * n_pix + p;
+                        if gas_acc.ext_b[base] <= 0.0 {
+                            f64::NAN
+                        } else {
+                            gas_acc.ext_a[base]
+                        }
+                    } else if let Some(sidx) = fp.sigma_idx {
+                        let base = sidx * n_pix + p;
+                        let sw = gas_acc.sigma_w[base];
+                        if sw <= 0.0 {
+                            f64::NAN
+                        } else {
+                            (gas_acc.sigma_m2[base] / sw).max(0.0).sqrt()
+                        }
+                    } else {
+                        let ga = gas_acc.sum_grids[p * n_sum_slots + fp.slot_a];
+                        let gb = gas_acc.sum_grids[p * n_sum_slots + fp.slot_b.unwrap()];
+                        if gb <= 0.0 {
+                            f64::NAN
+                        } else {
+                            ga / gb
+                        }
+                    };
+                    let out = if is_log {
+                        if lin > 0.0 {
+                            lin.log10()
+                        } else {
+                            f64::NAN
+                        }
+                    } else {
+                        lin
+                    };
+                    let v = out as f32;
+                    if v.is_finite() {
+                        let vf = v as f64;
+                        min = min.min(vf);
+                        max = max.max(vf);
+                    }
+                    values.push(v);
                 }
                 if !min.is_finite() {
                     (min, max) = (0.0, 0.0);
@@ -3395,5 +3495,151 @@ mod tests {
             (sigma - expected_sigma).abs() < 1e-10,
             "sigma={sigma} vs {expected_sigma}"
         );
+    }
+
+    #[test]
+    fn test_batch23_panel_grid_cloudy_lut_and_column_map_parity() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(3_000)).unwrap();
+        let cam = ProjectionCamera::from_view_name(&snap, "xy");
+        let n_pix = 32usize;
+        let half = 150.0;
+
+        let req_ovi = MapRequest {
+            field: MapField::Cell(VolumeField::Ion(IonId::OVI)),
+            weight: MapWeight::Mass,
+            method: MapMethod::Column,
+            camera: cam,
+            half_extent_kpc: half,
+            box_rvir: None,
+            depth_kpc: None,
+            n_pix,
+        };
+        let req_t_ovi = MapRequest {
+            field: MapField::Cell(VolumeField::T),
+            weight: MapWeight::Field(VolumeField::Ion(IonId::OVI)),
+            method: MapMethod::Weighted,
+            camera: cam,
+            half_extent_kpc: half,
+            box_rvir: None,
+            depth_kpc: None,
+            n_pix,
+        };
+        let req_civ = MapRequest {
+            field: MapField::Cell(VolumeField::Ion(IonId::CIV)),
+            weight: MapWeight::Mass,
+            method: MapMethod::Column,
+            camera: cam,
+            half_extent_kpc: half,
+            box_rvir: None,
+            depth_kpc: None,
+            n_pix,
+        };
+
+        let single_ovi = render_field_map(&snap, &req_ovi).unwrap();
+        let single_t_ovi = render_field_map(&snap, &req_t_ovi).unwrap();
+        let single_civ = render_field_map(&snap, &req_civ).unwrap();
+
+        let grid = render_panel_grid(
+            &snap,
+            &PanelGridRequest {
+                panels: vec![
+                    PanelKind::Field {
+                        field: req_ovi.field,
+                        weight: req_ovi.weight,
+                        method: req_ovi.method,
+                    },
+                    PanelKind::Field {
+                        field: req_t_ovi.field,
+                        weight: req_t_ovi.weight,
+                        method: req_t_ovi.method,
+                    },
+                    PanelKind::Field {
+                        field: req_civ.field,
+                        weight: req_civ.weight,
+                        method: req_civ.method,
+                    },
+                ],
+                camera: cam,
+                half_extent_kpc: half,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: n_pix,
+            },
+        )
+        .unwrap();
+
+        for (item, expected) in grid.panels.iter().zip([&single_ovi, &single_t_ovi, &single_civ]) {
+            let PanelGridItem::Field(got) = item else {
+                panic!("expected Field panel");
+            };
+            assert_eq!(got.cells_used, expected.cells_used);
+            assert!((got.min - expected.min).abs() <= 1e-4);
+            assert!((got.max - expected.max).abs() <= 1e-4);
+            for (p, (&a, &b)) in got.values.iter().zip(&expected.values).enumerate() {
+                if a.is_nan() && b.is_nan() {
+                    continue;
+                }
+                assert!(
+                    (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                    "panel {} px {p}: got={a} vs expected={b}",
+                    expected.field
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_batch23_stellar_composite_dust_stencil_and_zero_copy_parity() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(3_000)).unwrap();
+        let cam = ProjectionCamera::from_view_name(&snap, "xy");
+        let n_pix = 32usize;
+        let half = 60.0;
+
+        for &dust_screen in &[false, true] {
+            let single = render_stellar_composite(
+                &snap,
+                &StellarCompositeRequest {
+                    camera: cam,
+                    half_extent_kpc: half,
+                    box_rvir: None,
+                    depth_kpc: None,
+                    n_pix,
+                    dust_screen,
+                    asinh_q: 8.0,
+                    stretch: 0.0,
+                    minimum: 0.0,
+                },
+            )
+            .unwrap();
+            let grid = render_panel_grid(
+                &snap,
+                &PanelGridRequest {
+                    panels: vec![PanelKind::StarsGri {
+                        dust_screen,
+                        asinh_q: 8.0,
+                        stretch: 0.0,
+                        minimum: 0.0,
+                    }],
+                    camera: cam,
+                    half_extent_kpc: half,
+                    box_rvir: None,
+                    depth_kpc: None,
+                    resolution: n_pix,
+                },
+            )
+            .unwrap();
+            let PanelGridItem::StellarComposite(panel) = &grid.panels[0] else {
+                panic!("expected StellarComposite panel");
+            };
+            assert_eq!(single.stars_used, panel.stars_used);
+            assert!(
+                (single.total_flux - panel.total_flux).abs()
+                    <= 1e-10 * panel.total_flux.abs().max(1.0),
+                "dust_screen={dust_screen}: total_flux {} vs {}",
+                single.total_flux,
+                panel.total_flux
+            );
+            assert_eq!(single.rgba8, panel.rgba8, "dust_screen={dust_screen}: RGBA8 mismatch");
+        }
     }
 }

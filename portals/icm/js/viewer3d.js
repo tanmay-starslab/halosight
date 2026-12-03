@@ -47,6 +47,7 @@ import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
 import {initTips} from "./tips.js?v=20261124c";
 import {sfx} from "./uisound.js?v=20261124c";
+import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, derivedList, velocityList,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
@@ -1450,7 +1451,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (q("#v3-dust-law")) q("#v3-dust-law").value = layer.dustLaw;
     q("#v3-starmix").value = layer.starMix; q("#v3-starmix-o").textContent = layer.starMix.toFixed(2);
     q("#v3-mu0").value = layer.mu0; q("#v3-mu0-o").textContent = layer.mu0.toFixed(1); q("#v3-gasmix").value = layer.gasMix; q("#v3-gasmix-o").textContent = layer.gasMix.toFixed(2); fillRanges();
-    if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
+    if (U.uDust) U.uDust.value = layer.dust ? (layer.dustStrength ?? 1.0) : 0.0;
     const dl = DUST_LAWS[layer.dustLaw] || DUST_LAWS.skirt;
     if (U.uDustVec) U.uDustVec.value.set(...dl.vec);
     if (U.uDustScat) U.uDustScat.value = dl.scat;
@@ -1700,6 +1701,7 @@ vec3 starAt(vec3 p, int l) {`)
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
+  let studioParity = null;
   function draw(exact = true, acc = false) {
     const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
     if (manifest && species && calcWinIdx() !== curWinIdx) bindAll();
@@ -1708,8 +1710,11 @@ vec3 starAt(vec3 p, int l) {`)
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
-    if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
+    const qSpv = studioParity?.getQualitySpv?.() ?? null;
+    const exactSpv = qSpv !== null ? qSpv : (hVis() / boxScale < 30 ? 2.0 : 1.0);
+    const moveSpv = qSpv !== null ? Math.min(movingSpv, qSpv) : movingSpv;
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    if (U.uDust) U.uDust.value = layer.dust ? (layer.dustStrength ?? 1.0) : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
     const c = camera.position; U.uCamDisk.value.set(c.dot(Xv), c.dot(Yv), c.dot(Lv)); if (exact) U.uFrame.value = (++frameNo) % 1024;
@@ -1722,7 +1727,7 @@ vec3 starAt(vec3 p, int l) {`)
     selUniforms();
     renderer.getDrawingBufferSize(accSize);
     U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(accSize.y, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(accSize.y, 1);
-    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
+    U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, studioParity ? studioParity.effectiveStarLodC(LOD_C.stars) : LOD_C.stars);
     const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0 * boxScale);
     U.uNear.value.set(0.35 * nearD, nearD);
     if (exact && !isSoftGL) {
@@ -1730,7 +1735,12 @@ vec3 starAt(vec3 p, int l) {`)
       const k = accK, [sx, sy] = SUB[k % ACC_N]; U.uSub.value.set(2 * sx / accSize.x, 2 * sy / accSize.y); U.uAccW.value = 1 / (k + 1);
       renderer.setRenderTarget(accRT); if (k === 0) renderer.clear(true, false, false);
       renderer.autoClear = false; renderer.render(volScene, camera); renderer.setRenderTarget(null);
+      blitMat.uniforms.uTex.value = accRT.texture;
+      if (blitMat.uniforms.uTexel) blitMat.uniforms.uTexel.value.set(1 / Math.max(1, accSize.x), 1 / Math.max(1, accSize.y));
       renderer.autoClear = true; renderer.render(blitScene, blitCam); accK = k + 1;
+    } else if (studioParity?.hasShaderPostFx() && accSize.x > 1 && accSize.y > 1) {
+      U.uSub.value.set(0, 0); U.uAccW.value = 1;
+      studioParity.renderWithPostFx(volScene, camera, accSize);
     } else { U.uSub.value.set(0, 0); U.uAccW.value = 1; renderer.autoClear = true; renderer.render(volScene, camera); }
     if (trimGrad) { U.uTF2D.value = keepTF2D; U.uShade.value = keepShade; }
     renderer.autoClear = false; renderer.render(scene, camera); renderer.autoClear = true; if (exact || !scaleW) scale();
@@ -2491,11 +2501,19 @@ vec3 starAt(vec3 p, int l) {`)
   };
   document.addEventListener("pointerdown", onDocClickSave);
 
+  studioParity = attachRenderStudioParity({
+    T, RM, U, accRT, accType, blitScene, blitCam, blitMat, renderer, canvas, el, layer, STAR_DEFAULT, CMAPS, lut,
+    getLastCmap: () => lastCmap, setLastCmap: v => { lastCmap = v; },
+    setTransfer, baseSetStars: setStars, setGuides, setLines, setProjectionMode, setFov,
+    setOrbit: on => setOrbit(on), getFullOrbit: () => fullOrbit, getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
+    getMode: () => mode, render,
+  });
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
+    ...studioParity,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
-    setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
+    setMode, setStars: studioParity.setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
     dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
@@ -2526,7 +2544,7 @@ vec3 starAt(vec3 p, int l) {`)
       for (const o of TEX.values()) disposeObj(o.tex);
       TEX.clear();
       disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex);
-      disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(blitMat); controls.dispose();
+      disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(blitMat); studioParity?.disposeParity(); controls.dispose();
       renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
   setStars({}); setGuides({ring: false, scale: true}); markMode(mode);
@@ -2605,6 +2623,7 @@ vec3 starAt(vec3 p, int l) {`)
       const rate = th ? THUMB.degPerSec : orbitDeg, ang = rate * Math.min(dt, 250) / 1000 * Math.PI / 180;
       const ax = th ? Lv : orbitAxisVec();
       _spinOff.subVectors(camera.position, controls.target).applyAxisAngle(ax, ang);
+      studioParity?.applyTurntableSweep(_spinOff, ax, dt, th);
       if (ax !== Lv) camera.up.applyAxisAngle(ax, ang).normalize();   // a tumble turns the whole view rigidly
       camera.position.copy(controls.target).add(_spinOff); camera.lookAt(controls.target);
       const t0 = performance.now(); accK = 0; draw(th); stats.thumbFrameMs = performance.now() - t0; }

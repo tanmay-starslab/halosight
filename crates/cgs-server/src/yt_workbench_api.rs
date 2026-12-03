@@ -817,8 +817,17 @@ pub fn validate_execute_request(req: &YtExecuteRequest) -> Result<(), String> {
 
 struct WorkerProcess {
     child: Child,
+    pgid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pgid {
+            crate::security::kill_process_group(pid);
+        }
+    }
 }
 
 pub struct YtWorkerManager {
@@ -846,9 +855,11 @@ impl YtWorkerManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn yt workbench worker ({python}): {e}"))?;
+        let pgid = child.id();
         let stdin = child
             .stdin
             .take()
@@ -859,6 +870,7 @@ impl YtWorkerManager {
             .ok_or_else(|| "Worker stdout unavailable".to_string())?;
         Ok(WorkerProcess {
             child,
+            pgid,
             stdin,
             stdout: BufReader::new(stdout),
         })
@@ -937,6 +949,9 @@ impl YtWorkerManager {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(e)) => {
                 if let Some(mut p) = guard.take() {
+                    if let Some(pid) = p.pgid {
+                        crate::security::kill_process_group(pid);
+                    }
                     let _ = p.child.kill().await;
                     let _ = p.child.wait().await;
                 }
@@ -944,6 +959,9 @@ impl YtWorkerManager {
             }
             Err(_) => {
                 if let Some(mut p) = guard.take() {
+                    if let Some(pid) = p.pgid {
+                        crate::security::kill_process_group(pid);
+                    }
                     let _ = p.child.kill().await;
                     let _ = p.child.wait().await;
                 }

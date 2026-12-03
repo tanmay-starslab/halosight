@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
 export type ShocksPresetId = 'active' | 'demo_icm_merger' | 'demo_cgm_outflow';
 export type RpsPresetId = 'active' | 'demo_jellyfish';
@@ -686,6 +687,20 @@ function ensureStyles(): void {
 }
 
 export class ShocksCavitiesModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: ShocksCavitiesModalOptions;
@@ -761,9 +776,11 @@ export class ShocksCavitiesModal {
     this.syncTabButtons();
     this.renderSubbar();
     void this.ensureActiveTabData();
+      this._bindRovingTablists();
   }
 
   close(options: { silent?: boolean } = {}): void {
+    this._unbindRovingTablists();
     if (this.cavDebounceTimer !== null) {
       window.clearTimeout(this.cavDebounceTimer);
       this.cavDebounceTimer = null;
@@ -786,6 +803,7 @@ export class ShocksCavitiesModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     if (this.cavDebounceTimer !== null) {
       window.clearTimeout(this.cavDebounceTimer);
       this.cavDebounceTimer = null;

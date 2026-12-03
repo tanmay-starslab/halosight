@@ -82,6 +82,12 @@ import {
   type TauriListenerBag,
 } from './lib/mainLifecycleGuards';
 import {
+  applyWorkspaceSession,
+  captureWorkspaceSession,
+  type WorkspaceSessionBundleV1,
+  type WorkspaceSessionRestoreSummary,
+} from './lib/workspaceSession';
+import {
   buildMainWindowUrl,
   isPopoutSearch,
   type WorkspaceId,
@@ -3560,6 +3566,115 @@ function bootstrap(): void {
     }
   };
 
+  const captureCurrentWorkspaceSession = (): WorkspaceSessionBundleV1 => {
+    const st = store.get();
+    const s = settingsStore.get();
+    return captureWorkspaceSession({
+      appVersion: APP_VERSION,
+      activeObject: st.activeObject,
+      workspaceTab: workspaceRouter.getActive(),
+      layoutMode: st.layoutMode,
+      swapPanes: st.swapPanes,
+      theme: st.theme,
+      themePreference: s.themePreference,
+      accentTheme: s.accentTheme,
+      iconStyle: s.iconStyle,
+      brandLogo: s.brandLogo,
+      sightlineEnabled: st.layers.sightline,
+      ray: st.ray,
+      colormap: st.transfer.colormap,
+      activeField: st.activeField,
+      backendModeByToolkit: s.backendModeByToolkit,
+    });
+  };
+
+  const resolveSessionObject = (objectId: string): CosmicObject | null => {
+    const clean = objectId.trim();
+    if (!clean) return null;
+    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+    return (
+      allObjs.find((o) => o.id === clean) ??
+      allObjs.find((o) => o.id.toLowerCase() === clean.toLowerCase()) ??
+      allObjs.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
+      null
+    );
+  };
+
+  const applyCurrentWorkspaceSession = async (
+    session: WorkspaceSessionBundleV1,
+  ): Promise<WorkspaceSessionRestoreSummary> => {
+    if (!resolveSessionObject(session.object.id)) {
+      try {
+        await ensureFullCatalogLoaded();
+      } catch {
+        // Proceed with scale fallback if deferred catalog hydration fails.
+      }
+    }
+    return applyWorkspaceSession(session, {
+      resolveObject: resolveSessionObject,
+      selectObject: (obj) => {
+        if (obj.id !== store.get().activeObject.id) {
+          store.selectObject(obj);
+        }
+      },
+      setScale: (scale) => {
+        const st = store.get();
+        const fallbackObj = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
+        if (fallbackObj) {
+          if (fallbackObj.id !== st.activeObject.id) {
+            store.selectObject(fallbackObj);
+          } else if (st.activeScale !== scale) {
+            store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+          }
+        } else {
+          store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+        }
+      },
+      setWorkspaceTab: (tab) => {
+        activateWorkspace(tab);
+      },
+      setLayoutMode: (layoutMode, swapPanes) => {
+        const activeWs = workspaceRouter.getActive();
+        const effectiveLayoutMode = activeWs === 'spectra' ? 'spectra' : layoutMode;
+        if (effectiveLayoutMode !== 'spectra') {
+          prevCgmLayoutMode = effectiveLayoutMode;
+        }
+        store.patch({
+          layoutMode: effectiveLayoutMode,
+          ...(typeof swapPanes === 'boolean' ? { swapPanes } : {}),
+        });
+      },
+      setTheme: (theme, themePreference, accentTheme) => {
+        store.patch({ theme });
+        settingsStore.update({
+          theme,
+          themePreference: themePreference ?? theme,
+          ...(accentTheme !== undefined ? { accentTheme } : {}),
+        });
+      },
+      setIconAndLogoStyle: (iconStyle, brandLogo) => {
+        settingsStore.update({ iconStyle, brandLogo });
+      },
+      setSightline: (sightline) => {
+        store.updateLayers({ sightline: sightline.enabled });
+        store.updateRay({
+          impactB: sightline.impactB,
+          azimuthDeg: sightline.azimuthDeg,
+          inclinationDeg: sightline.inclinationDeg,
+        });
+      },
+      setColormap: (colormap, activeField) => {
+        if (activeField) {
+          applyLayerFromParam(activeField);
+        }
+        applyPaletteFromParam(colormap);
+      },
+      setBackendModeOverrides: (overrides) => {
+        settingsStore.update({ backendModeByToolkit: overrides });
+      },
+    });
+  };
+
   const projectBundleModal = createLazyModal(
     'projectBundle',
     () => import('./components/ProjectBundleModal'),
@@ -3567,6 +3682,8 @@ function bootstrap(): void {
       new m.ProjectBundleModal({
         captureCurrentBundle: captureCurrentProjectBundle,
         applyProjectBundle,
+        captureWorkspaceSession: captureCurrentWorkspaceSession,
+        applyWorkspaceSession: applyCurrentWorkspaceSession,
         onCopyText: copyTextReliable,
         onNotify: (msg, sub) => showToast(msg, sub),
       }),

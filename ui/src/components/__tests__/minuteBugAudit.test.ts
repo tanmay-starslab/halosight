@@ -64,7 +64,12 @@ describe('UI minute-bug audit regressions', () => {
   });
 
   it('enforces Light-mode WCAG AA contrast and >= 24px target sizes in studio.css', () => {
-    const css = `${readUi('styles/studio.css')}\n${readUi('styles/hdf5-modal.css')}`;
+    const css = [
+      readUi('styles/studio.css'),
+      readUi('styles/hdf5-modal.css'),
+      readUi('styles/settings-modal.css'),
+      readUi('styles/remote-compute-modal.css'),
+    ].join('\n');
 
     assert.match(
       css,

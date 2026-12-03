@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type PdrTabId = 'depth' | 'sled' | 'diagnostics' | 'benchmarks';
 export type PdrPresetId =
   | 'orion_bar_pdr'
@@ -374,6 +375,20 @@ const PRESET_DEFAULTS: Record<
 };
 
 export class PdrAstrochemModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -449,9 +464,11 @@ export class PdrAstrochemModal {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -464,6 +481,7 @@ export class PdrAstrochemModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -496,7 +514,7 @@ export class PdrAstrochemModal {
           <div class="pdr-header-left">
             <span class="pdr-header-icon">${iconSvg('jwst-prism', 14)}</span>
             <h2 class="pdr-title">PDR / XDR Astrochemistry &amp; Non-LTE CO SLED Lab</h2>
-            <span class="pdr-status mono" data-slot="status">Ready</span>
+            <span class="pdr-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="pdr-header-controls">
             <div class="pdr-select-wrap">

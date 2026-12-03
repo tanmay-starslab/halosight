@@ -76,10 +76,11 @@ Stage: final
 
 %files
     portals /opt/halosight/portals
+    scripts /opt/halosight/scripts
 
 %post
     apt-get update \
-        && apt-get install -y --no-install-recommends ca-certificates curl \
+        && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-numpy python3-h5py \
         && rm -rf /var/lib/apt/lists/*
     chmod 755 /usr/local/bin/cgs-server /usr/local/bin/cgs
     chmod -R a+rX /opt/halosight
@@ -87,6 +88,11 @@ Stage: final
 %environment
     export CGS_UI_DIR="/opt/halosight/ui/dist"
     export CGS_PORTALS_DIR="/opt/halosight/portals"
+    export CGS_SCRIPTS_DIR="/opt/halosight/scripts"
+    export CGS_HDF5_BRIDGE="/opt/halosight/scripts/hdf5_mmap_bridge.py"
+    export CGS_CATALOG_BRIDGE="/opt/halosight/scripts/tng_catalog_bridge.py"
+    export CGS_TNG_SPECTRA_BRIDGE="/opt/halosight/scripts/tng_spectra_bridge.py"
+    export CGS_PYTHON="${CGS_PYTHON:-/usr/bin/python3}"
     export RUST_LOG="${RUST_LOG:-info}"
 
 %runscript
@@ -154,6 +160,11 @@ EOF
     export CGS_BIND
     export CGS_UI_DIR="${CGS_UI_DIR:-/opt/halosight/ui/dist}"
     export CGS_PORTALS_DIR="${CGS_PORTALS_DIR:-/opt/halosight/portals}"
+    export CGS_SCRIPTS_DIR="${CGS_SCRIPTS_DIR:-/opt/halosight/scripts}"
+    export CGS_HDF5_BRIDGE="${CGS_HDF5_BRIDGE:-/opt/halosight/scripts/hdf5_mmap_bridge.py}"
+    export CGS_CATALOG_BRIDGE="${CGS_CATALOG_BRIDGE:-/opt/halosight/scripts/tng_catalog_bridge.py}"
+    export CGS_TNG_SPECTRA_BRIDGE="${CGS_TNG_SPECTRA_BRIDGE:-/opt/halosight/scripts/tng_spectra_bridge.py}"
+    export CGS_PYTHON="${CGS_PYTHON:-/usr/bin/python3}"
     export CGS_CACHE_DIR="$CACHE_DIR"
     if [ -n "$SNAPSHOT" ]; then
         export CGS_SNAPSHOT="$SNAPSHOT"
@@ -166,3 +177,8 @@ EOF
     test -x /usr/local/bin/cgs
     test -f /opt/halosight/ui/dist/index.html
     test -d /opt/halosight/portals
+    test -d /opt/halosight/scripts
+    test -f /opt/halosight/scripts/hdf5_mmap_bridge.py
+    test -f /opt/halosight/scripts/tng_catalog_bridge.py
+    test -f /opt/halosight/scripts/tng_spectra_bridge.py
+    python3 -c "import numpy, h5py"

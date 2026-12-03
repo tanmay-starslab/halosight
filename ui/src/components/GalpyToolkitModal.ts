@@ -7,6 +7,9 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export { fmtSci };
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
 
@@ -536,7 +539,22 @@ function ensureStyles(): void {
 }
 
 export class GalpyToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: GalpyToolkitModalOptions;
   private backdrop: HTMLDivElement;
   private isOpen = false;
@@ -554,6 +572,7 @@ export class GalpyToolkitModal {
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen && !this.isPopout) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -589,6 +608,7 @@ export class GalpyToolkitModal {
     this.isPopout = Boolean(opts?.popout);
     this.backdrop.classList.toggle('popout', this.isPopout);
     this.backdrop.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     this.isOpen = true;
     document.addEventListener('keydown', this.onKeyDown);
@@ -601,9 +621,12 @@ export class GalpyToolkitModal {
     uisfx.play('popover-open');
     void this.fetchBridgeStatus();
     void this.runSimulation();
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.abortPendingRequests();
     this.isOpen = false;
@@ -619,6 +642,8 @@ export class GalpyToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();

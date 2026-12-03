@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type IgmEorTabId = 'lya_p1d' | 'thermal_tau' | 'eor_power' | 'eor_tomo';
 export type IgmSourceId = 'synthetic_igm' | 'active';
 export type P1dAxisUnit = 'velocity' | 'comoving';
@@ -775,6 +776,20 @@ function ensureIgmEorStyles(): void {
 }
 
 export class IgmEorModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: IgmEorModalOptions;
@@ -868,7 +883,7 @@ export class IgmEorModal {
             <h2 id="cgs-igm-eor-title" class="igm-title">
               ${formatMathHtml('High-$z$ IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}
             </h2>
-            <span class="igm-status mono" data-slot="igm-status">Ready</span>
+            <span class="igm-status mono" data-slot="igm-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="igm-header-controls">
@@ -1504,9 +1519,11 @@ export class IgmEorModal {
     requestAnimationFrame(() => dialog?.focus());
 
     void this.ensureInitialLoad();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -3087,6 +3104,7 @@ export class IgmEorModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
