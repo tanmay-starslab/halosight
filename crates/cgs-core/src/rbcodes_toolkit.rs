@@ -930,63 +930,71 @@ fn voigt_hjerting(a: f64, u: f64) -> f64 {
 }
 
 /// Convolve 1D flux profile with a Gaussian instrumental LSF of given `fwhm_kms`.
+/// Uses a stack-allocated symmetric kernel and branchless interior slice dot-product.
 fn convolve_lsf_gaussian(flux: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
     let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms.max(1e-6);
-    if sigma_pix < 0.25 || flux.len() < 5 {
+    let n = flux.len();
+    if sigma_pix < 0.25 || n < 5 {
         return flux.to_vec();
     }
     let hw = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as usize;
-    let half_w = hw as isize;
     let klen = 2 * hw + 1;
-    let mut kernel = vec![0.0_f64; klen];
-    let inv_sigma_pix = 1.0 / sigma_pix;
+    let mut kernel = [0.0_f64; 81];
+    let inv_sigma = 1.0 / sigma_pix;
     kernel[hw] = 1.0;
     let mut ksum = 1.0;
-    for k in 1..=hw {
-        let x = (k as f64) * inv_sigma_pix;
+    for d in 1..=hw {
+        let x = (d as f64) * inv_sigma;
         let w = (-0.5 * x * x).exp();
-        kernel[hw - k] = w;
-        kernel[hw + k] = w;
+        kernel[hw - d] = w;
+        kernel[hw + d] = w;
         ksum += 2.0 * w;
     }
     let inv_ksum = 1.0 / ksum;
-    for w in &mut kernel {
+    let kslice = &mut kernel[..klen];
+    for w in kslice.iter_mut() {
         *w *= inv_ksum;
     }
 
-    let n = flux.len();
-    let max_idx = (n - 1) as isize;
     let mut out = vec![0.0; n];
+    let hw_isize = hw as isize;
+    let n_m1_isize = (n - 1) as isize;
     let left_end = hw.min(n);
-    let right_start = n.saturating_sub(hw).max(left_end);
-
-    // Left boundary (clamped edge)
-    for (i, slot) in out[..left_end].iter_mut().enumerate() {
-        let i_isize = i as isize;
+    for (i, slot) in out.iter_mut().enumerate().take(left_end) {
         let mut acc = 0.0;
-        for (j, &kw) in kernel.iter().enumerate() {
-            let idx = (i_isize + j as isize - half_w).clamp(0, max_idx) as usize;
+        for (j, &kw) in kslice.iter().enumerate() {
+            let idx = (i as isize + j as isize - hw_isize).clamp(0, n_m1_isize) as usize;
             acc += flux[idx] * kw;
         }
         *slot = acc;
     }
-    // Interior: branchless contiguous slice dot product
-    for (offset, slot) in out[left_end..right_start].iter_mut().enumerate() {
-        let mut acc = 0.0;
-        for (&f, &kw) in flux[offset..offset + klen].iter().zip(kernel.iter()) {
-            acc += f * kw;
+    if n > 2 * hw {
+        let interior_end = n - hw;
+        for (i, slot) in out.iter_mut().enumerate().take(interior_end).skip(hw) {
+            let window = &flux[(i - hw)..(i - hw + klen)];
+            let mut acc = 0.0;
+            for (&f_val, &kw) in window.iter().zip(kslice.iter()) {
+                acc += f_val * kw;
+            }
+            *slot = acc;
         }
-        *slot = acc;
-    }
-    // Right boundary (clamped edge)
-    for (offset, slot) in out[right_start..].iter_mut().enumerate() {
-        let i_isize = (right_start + offset) as isize;
-        let mut acc = 0.0;
-        for (j, &kw) in kernel.iter().enumerate() {
-            let idx = (i_isize + j as isize - half_w).clamp(0, max_idx) as usize;
-            acc += flux[idx] * kw;
+        for (i, slot) in out.iter_mut().enumerate().skip(interior_end) {
+            let mut acc = 0.0;
+            for (j, &kw) in kslice.iter().enumerate() {
+                let idx = (i as isize + j as isize - hw_isize).clamp(0, n_m1_isize) as usize;
+                acc += flux[idx] * kw;
+            }
+            *slot = acc;
         }
-        *slot = acc;
+    } else {
+        for (i, slot) in out.iter_mut().enumerate().skip(left_end) {
+            let mut acc = 0.0;
+            for (j, &kw) in kslice.iter().enumerate() {
+                let idx = (i as isize + j as isize - hw_isize).clamp(0, n_m1_isize) as usize;
+                acc += flux[idx] * kw;
+            }
+            *slot = acc;
+        }
     }
     out
 }
@@ -999,15 +1007,15 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     let n_pix = (((2.0 * half_w) / dv).round() as usize).clamp(80, 1200);
     let inv_n_m1 = 1.0 / ((n_pix - 1) as f64);
     let step_v = (2.0 * half_w) * inv_n_m1;
+    const INV_C_KMS: f64 = 1.0 / C_KMS;
 
     let lam_center = req.rest_wavelength_a * (1.0 + req.z_abs);
-    let inv_c_kms = 1.0 / C_KMS;
     let mut wave = Vec::with_capacity(n_pix);
     let mut vel = Vec::with_capacity(n_pix);
     for i in 0..n_pix {
         let v = -half_w + i as f64 * step_v;
         vel.push(v);
-        wave.push(lam_center * (1.0 + v * inv_c_kms));
+        wave.push(lam_center * (1.0 + v * INV_C_KMS));
     }
 
     // Compute optical depth tau(v) across all Voigt components.
@@ -1030,8 +1038,11 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
         }
     }
 
-    let raw_trans: Vec<f64> = tau.iter().map(|&t| (-t.min(80.0)).exp()).collect();
-    let convolved_trans = convolve_lsf_gaussian(&raw_trans, step_v, req.instrument.fwhm_kms());
+    // Transform tau in-place into transmission to avoid an extra n_pix heap allocation
+    for t in &mut tau {
+        *t = (-t.min(80.0)).exp();
+    }
+    let convolved_trans = convolve_lsf_gaussian(&tau, step_v, req.instrument.fwhm_kms());
 
     // Realistic gently tilted + quadratic quasar continuum (F_cont ~ 1.0 - 1.35)
     let mut rng = Rng::new(req.seed);
@@ -1098,7 +1109,7 @@ fn fit_continuum_sigma_clipped(
     let v_hi = vel.last().copied().unwrap_or(1.0);
     let v_span = (v_hi - v_lo).abs().max(1e-6);
 
-    // Rescale flux and error by a positive characteristic scale (median positive flux)
+    // Rescale flux and error by a positive characteristic scale (O(N) median selection)
     // so internal regularization and positivity floors are dimensionless and preserve
     // physical CGS f_lambda spectra (~1e-16 .. 1e-13 erg/s/cm^2/A).
     let flux_scale = {
@@ -1132,11 +1143,11 @@ fn fit_continuum_sigma_clipped(
     let scaled_error: Vec<f64> = error.iter().map(|&e| e * inv_flux_scale).collect();
 
     // Precompute polynomial basis rows and inverse variances once across all clipping iterations
-    let inv_v_span_2 = 2.0 / v_span;
+    let two_over_v_span = 2.0 / v_span;
     let basis_rows: Vec<[f64; MAX_CONTINUUM_DIM]> = vel
         .iter()
         .map(|&v| {
-            let xn = ((v - v_lo) * inv_v_span_2 - 1.0).clamp(-1.0, 1.0);
+            let xn = ((v - v_lo) * two_over_v_span - 1.0).clamp(-1.0, 1.0);
             eval_ortho_basis_array(basis, poly_order, xn)
         })
         .collect();
@@ -1163,7 +1174,7 @@ fn fit_continuum_sigma_clipped(
     let m_dim = poly_order + 1;
     let mut coeffs = [0.0; MAX_CONTINUUM_DIM];
     let mut continuum = vec![1.0; n];
-    let mut clip_candidates: Vec<usize> = Vec::with_capacity(32);
+    let mut scratch_clip: Vec<usize> = Vec::with_capacity(32);
     let mut iters_used = 0usize;
 
     for iter in 0..max_clip_iters {
@@ -1241,8 +1252,8 @@ fn fit_continuum_sigma_clipped(
         let var_r = sum_sq / ((n_unmasked - 1).max(1) as f64);
         let std_r = var_r.sqrt().max(1e-9);
 
-        // Collect newly clipped pixel indices in a single pass (reusing scratch buffer)
-        clip_candidates.clear();
+        // Collect newly clipped indices once per iteration (avoids duplicate residual scan)
+        scratch_clip.clear();
         for i in 0..n {
             if !mask[i] {
                 continue;
@@ -1250,15 +1261,15 @@ fn fit_continuum_sigma_clipped(
             let r = scaled_flux[i] - continuum[i];
             let scale = std_r.max(scaled_error[i]);
             if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
-                clip_candidates.push(i);
+                scratch_clip.push(i);
             }
         }
 
-        let newly_clipped = clip_candidates.len();
+        let newly_clipped = scratch_clip.len();
         if newly_clipped == 0 || n_unmasked.saturating_sub(newly_clipped) < min_needed {
             break;
         }
-        for &idx in &clip_candidates {
+        for &idx in &scratch_clip {
             mask[idx] = false;
         }
         n_unmasked -= newly_clipped;
@@ -1310,6 +1321,22 @@ fn fit_continuum_sigma_clipped(
     (continuum, mask, summary)
 }
 
+/// Local velocity step `dv[i]` on velocity grid `vel` (avoids allocating a temporary `dv` Vec).
+#[inline]
+fn velocity_step_at(vel: &[f64], i: usize) -> f64 {
+    let n = vel.len();
+    let step = if i == 0 && n > 1 {
+        (vel[1] - vel[0]).abs()
+    } else if i + 1 == n && n > 1 {
+        (vel[n - 1] - vel[n - 2]).abs()
+    } else if n > 2 {
+        0.5 * (vel[i + 1] - vel[i - 1]).abs()
+    } else {
+        1.0
+    };
+    step.max(1e-6)
+}
+
 /// Measure rest-frame equivalent width `W_r`, AODM column density `log10 N`,
 /// centroid velocity, `v_90`, velocity dispersion, and asymmetry within `[v_min, v_max]`.
 #[allow(clippy::too_many_arguments)]
@@ -1324,20 +1351,6 @@ fn measure_ew_aodm_kinematics(
     v_max_kms: f64,
 ) -> (AbsorptionMeasurements, Vec<f64>, Vec<f64>) {
     let n = vel.len();
-    let mut dv = vec![0.0; n];
-    for i in 0..n {
-        let step = if i == 0 && n > 1 {
-            (vel[1] - vel[0]).abs()
-        } else if i + 1 == n && n > 1 {
-            (vel[n - 1] - vel[n - 2]).abs()
-        } else if n > 2 {
-            0.5 * (vel[i + 1] - vel[i - 1]).abs()
-        } else {
-            1.0
-        };
-        dv[i] = step.max(1e-6);
-    }
-
     let mut tau_a_profile = Vec::with_capacity(n);
     let mut n_a_profile = Vec::with_capacity(n);
     let aodm_prefactor = AODM_CONSTANT / (f_osc * rest_wavelength_a);
@@ -1351,48 +1364,61 @@ fn measure_ew_aodm_kinematics(
     let mut max_tau_a = 0.0_f64;
     let mut sat_count = 0usize;
 
-    // Centroid velocity accumulators
+    // Centroid velocity, S/N, and cumulative optical-depth accumulators fused into one pass
     let mut cent_num = 0.0;
     let mut cent_den = 0.0;
+    let mut snr_sum = 0.0;
+    let mut snr_count = 0usize;
     let mut win_indices: Vec<usize> = Vec::with_capacity(n);
+    let mut cum_tau: Vec<f64> = Vec::with_capacity(n);
+    let mut running_tau = 0.0;
 
-    // Single pass computing tau_a/N_a profiles and window EW/AODM integrals (avoids duplicate ln())
+    // Single fused pass computes -ln(f_clamped) once per pixel for both profile arrays and window integration.
     for i in 0..n {
-        let floor = norm_err[i].clamp(0.01, 0.5);
-        let f_clamped = norm_flux[i].clamp(floor, 1.5);
-        // Allow signed apparent optical depth tau_a = -ln(f_eff) during integration so
+        let err_i = norm_err[i];
+        let flux_i = norm_flux[i];
+        let floor = err_i.clamp(0.01, 0.5);
+        let f_clamped = flux_i.clamp(floor, 1.5);
+        // Allow signed apparent optical depth tau_a = -ln(f_clamped) during integration so
         // continuum noise fluctuations cancel unbiasedly rather than rectifying into a positive bias.
-        let signed_tau = -f_clamped.ln();
-        let tau_pos = signed_tau.max(0.0);
-        tau_a_profile.push(sanitize_finite(tau_pos, 0.0));
+        let tau_signed = -f_clamped.ln();
+        let tau_pos = sanitize_finite(tau_signed.max(0.0), 0.0);
+        tau_a_profile.push(tau_pos);
         n_a_profile.push(sanitize_finite(aodm_prefactor * tau_pos, 0.0));
+
+        if continuum_mask[i] && err_i > 1e-9 {
+            snr_sum += flux_i.abs() / err_i;
+            snr_count += 1;
+        }
 
         let v = vel[i];
         if v < v_min_kms || v > v_max_kms {
             continue;
         }
+        let dv_i = velocity_step_at(vel, i);
         n_win += 1;
         win_indices.push(i);
+        running_tau += tau_pos * dv_i;
+        cum_tau.push(running_tau);
 
-        let dvi = dv[i];
-        let dlam_rest = dvi * rest_over_c;
-        let depth = 1.0 - norm_flux[i];
+        let dlam_rest = dv_i * rest_over_c;
+        let depth = 1.0 - flux_i;
         ew_a += depth * dlam_rest;
-        let ew_sig = norm_err[i] * dlam_rest;
-        ew_var_a += ew_sig * ew_sig;
+        let ew_term = err_i * dlam_rest;
+        ew_var_a += ew_term * ew_term;
 
-        if norm_flux[i] <= floor {
+        if flux_i <= floor {
             sat_count += 1;
         }
-        if signed_tau > max_tau_a {
-            max_tau_a = signed_tau;
+        if tau_signed > max_tau_a {
+            max_tau_a = tau_signed;
         }
-        let sigma_tau = (norm_err[i] / f_clamped).min(5.0);
-        col_n_raw += signed_tau * dvi;
-        let cn_sig = sigma_tau * dvi;
+        let sigma_tau = (err_i / f_clamped).min(5.0);
+        col_n_raw += tau_signed * dv_i;
+        let cn_sig = sigma_tau * dv_i;
         col_n_var_raw += cn_sig * cn_sig;
 
-        let w_pos = depth.max(0.0) * dvi;
+        let w_pos = depth.max(0.0) * dv_i;
         cent_num += v * w_pos;
         cent_den += w_pos;
     }
@@ -1433,27 +1459,22 @@ fn measure_ew_aodm_kinematics(
     if cent_den > 1e-9 {
         let inv_cent_den = 1.0 / cent_den;
         for &i in &win_indices {
-            let d = (vel[i] - v_centroid_kms) * norm_err[i] * dv[i] * inv_cent_den;
+            let dv_i = velocity_step_at(vel, i);
+            let d = (vel[i] - v_centroid_kms) * norm_err[i] * dv_i * inv_cent_den;
             cent_err_var += d * d;
         }
     }
     let v_centroid_err_kms = cent_err_var.sqrt().min((v_max_kms - v_min_kms).abs());
 
-    // Cumulative optical depth percentiles for v_05, v_50, v_95, v_90, sigma_v, asymmetry
-    let mut cum_tau = Vec::with_capacity(win_indices.len());
-    let mut running = 0.0;
-    for &i in &win_indices {
-        running += tau_a_profile[i] * dv[i];
-        cum_tau.push(running);
-    }
-    let total_tau = running;
+    // Cumulative optical depth percentiles via O(log N) binary search
+    let total_tau = running_tau;
 
     let interp_percentile = |frac: f64| -> f64 {
         if win_indices.is_empty() || total_tau <= 1e-12 {
             return 0.5 * (v_min_kms + v_max_kms);
         }
         let target = frac * total_tau;
-        let k = cum_tau.partition_point(|&v| v < target);
+        let k = cum_tau.partition_point(|&c| c < target);
         if k >= cum_tau.len() {
             return vel[*win_indices.last().unwrap()];
         }
@@ -1479,16 +1500,20 @@ fn measure_ew_aodm_kinematics(
 
     // Optical-depth-weighted velocity dispersion sigma_v
     let v_dispersion_kms = if total_tau > 1e-12 {
+        let inv_total_tau = 1.0 / total_tau;
         let mean_v: f64 = win_indices
             .iter()
-            .map(|&i| vel[i] * tau_a_profile[i] * dv[i])
+            .map(|&i| vel[i] * tau_a_profile[i] * velocity_step_at(vel, i))
             .sum::<f64>()
-            / total_tau;
+            * inv_total_tau;
         let var_v: f64 = win_indices
             .iter()
-            .map(|&i| (vel[i] - mean_v).powi(2) * tau_a_profile[i] * dv[i])
+            .map(|&i| {
+                let dv_v = vel[i] - mean_v;
+                dv_v * dv_v * tau_a_profile[i] * velocity_step_at(vel, i)
+            })
             .sum::<f64>()
-            / total_tau;
+            * inv_total_tau;
         var_v.max(0.0).sqrt()
     } else {
         0.0
@@ -1500,15 +1525,6 @@ fn measure_ew_aodm_kinematics(
         0.0
     };
 
-    // Measured S/N from continuum-fit pixels (scalar accumulators, zero heap allocation)
-    let mut snr_sum = 0.0_f64;
-    let mut snr_count = 0usize;
-    for i in 0..n {
-        if continuum_mask[i] && norm_err[i] > 1e-9 {
-            snr_sum += norm_flux[i].abs() / norm_err[i];
-            snr_count += 1;
-        }
-    }
     let measured_snr = if snr_count == 0 {
         0.0
     } else {
@@ -2516,5 +2532,69 @@ mod tests {
         assert!(res.measurements.ew_rest_ma.is_finite() && res.measurements.ew_rest_ma > 0.0);
         assert!(res.measurements.log_n_aodm.is_finite());
         assert!(res.measurements.measured_snr.is_finite() && res.measurements.measured_snr > 0.0);
+    }
+
+    #[test]
+    fn wave106a_rbcodes_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Symmetric stack-kernel + branchless-interior LSF convolution vs direct clamped reference
+        let flux: Vec<f64> = (0..256)
+            .map(|i| 1.0 - 0.7 * (-((i as f64 - 128.0) / 7.5).powi(2)).exp())
+            .collect();
+        let dv_kms = 2.5;
+        let fwhm_kms = 16.65;
+        let fast = convolve_lsf_gaussian(&flux, dv_kms, fwhm_kms);
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms;
+        let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
+        let mut kernel = Vec::new();
+        let mut ksum = 0.0;
+        for k in -half_w..=half_w {
+            let x = k as f64 / sigma_pix;
+            let w = (-0.5 * x * x).exp();
+            kernel.push(w);
+            ksum += w;
+        }
+        for w in &mut kernel {
+            *w /= ksum;
+        }
+        for (i, &got) in fast.iter().enumerate() {
+            let mut acc = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = (i as isize + j as isize - half_w).clamp(0, (flux.len() - 1) as isize) as usize;
+                acc += flux[idx] * kw;
+            }
+            assert!(rel(got, acc) <= 1.0e-12, "LSF convolution mismatch at i={i}: {got} vs {acc}");
+        }
+
+        // 2. Full preset runs: verify fused EW/AODM/S/N and binary-search v_90 parity
+        for preset_id in [
+            "cos_ovi_cgm",
+            "hires_mgii_outflow",
+            "uves_civ_highz",
+            "muse_mgii_downbarrel",
+            "jwst_hi_lya_highz",
+        ] {
+            let req = RbcodesToolkitRequest::from_preset(preset_id);
+            let res = run_rbcodes_toolkit(&req).expect("preset must succeed");
+            let mut ew_ref = 0.0;
+            let mut snr_sum = 0.0;
+            let mut snr_n = 0usize;
+            for i in 0..res.velocity_kms.len() {
+                if res.continuum_mask[i] && res.normalized_error[i] > 1e-9 {
+                    snr_sum += res.normalized_flux[i].abs() / res.normalized_error[i];
+                    snr_n += 1;
+                }
+                let v = res.velocity_kms[i];
+                if v >= req.v_min_kms && v <= req.v_max_kms {
+                    let dv_i = velocity_step_at(&res.velocity_kms, i);
+                    ew_ref += (1.0 - res.normalized_flux[i]) * req.rest_wavelength_a * (dv_i / C_KMS);
+                }
+            }
+            assert!(rel(res.measurements.ew_rest_a, ew_ref) <= 1.0e-12, "EW mismatch in {preset_id}");
+            let snr_ref = if snr_n > 0 { snr_sum / snr_n as f64 } else { 0.0 };
+            assert!(rel(res.measurements.measured_snr, snr_ref) <= 1.0e-12, "SNR mismatch in {preset_id}");
+            assert!(res.measurements.v_90_kms >= 0.0 && res.measurements.v_90_kms.is_finite());
+        }
     }
 }
