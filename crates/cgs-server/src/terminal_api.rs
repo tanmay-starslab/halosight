@@ -437,7 +437,7 @@ impl TerminalSession {
             return None;
         }
         let chunk = {
-            let mut guard = self.inner.lock().ok()?;
+            let mut guard = self.lock_inner();
             let c = guard.ring.push_and_clone(command_id, stream, text);
             guard.updated_at_ms = now_epoch_ms();
             c
@@ -455,9 +455,7 @@ impl TerminalSession {
         timed_out: bool,
     ) {
         let event = {
-            let Ok(guard) = self.inner.lock() else {
-                return;
-            };
+            let guard = self.lock_inner();
             TerminalStreamEvent::Status {
                 session_id: self.id.clone(),
                 cwd: guard.cwd.to_string_lossy().to_string(),
@@ -479,11 +477,7 @@ impl TerminalSession {
         let pgid = self.active_pgid.load(Ordering::Acquire);
         if pgid > 1 && interrupt_process_group(pgid) {
             self.active_interrupted.store(true, Ordering::Release);
-            let cmd_id = self
-                .inner
-                .lock()
-                .map(|g| g.command_seq)
-                .unwrap_or(0);
+            let cmd_id = self.lock_inner().command_seq;
             let _ = self.push_chunk(cmd_id, "system", "^C (SIGINT)".to_string());
             return true;
         }
@@ -493,7 +487,8 @@ impl TerminalSession {
     /// Cancel any running command in this session and SIGKILL its process group immediately.
     pub fn cancel_active(&self) -> bool {
         let mut had_active = false;
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.lock_inner();
             if let Some(token) = guard.active_cancel.take() {
                 token.cancel();
                 had_active = true;
@@ -742,10 +737,9 @@ impl TerminalState {
 
     /// Cancel and drop all active sessions (used for deterministic cleanup).
     pub fn shutdown_all_sessions(&self) {
-        if let Ok(mut map) = self.sessions.write() {
-            for (_, session) in map.drain() {
-                let _ = session.cancel_active();
-            }
+        let mut map = self.write_sessions();
+        for (_, session) in map.drain() {
+            let _ = session.cancel_active();
         }
     }
 }
@@ -1187,7 +1181,8 @@ impl Drop for SessionExecDropGuard {
             self.session
                 .active_interrupted
                 .store(false, Ordering::Release);
-            if let Ok(mut inner) = self.session.inner.lock() {
+            {
+                let mut inner = self.session.lock_inner();
                 inner.running = false;
                 inner.active_command = None;
                 inner.active_cancel = None;
@@ -1941,9 +1936,7 @@ pub async fn session_stream_handler(
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let missed = {
-                                let Ok(guard) = stream_session.inner.lock() else {
-                                    break;
-                                };
+                                let guard = stream_session.lock_inner();
                                 guard.ring.since(Some(last_sent_seq))
                             };
                             for chunk in missed {
@@ -2369,21 +2362,18 @@ pub async fn session_exec_handler(
         Ok(c) => c,
         Err(err) => {
             session_drop_guard.disarm();
-            let err_chunk = if let Ok(mut guard) = session.inner.lock() {
+            let err_chunk = {
+                let mut guard = session.lock_inner();
                 guard.running = false;
                 guard.active_command = None;
                 guard.active_cancel = None;
-                Some(guard.ring.push_and_clone(
+                guard.ring.push_and_clone(
                     command_id,
                     "stderr",
                     format!("Failed to spawn shell: {err}"),
-                ))
-            } else {
-                None
+                )
             };
-            if let Some(chunk) = err_chunk {
-                let _ = session.events_tx.send(TerminalStreamEvent::Chunk(chunk));
-            }
+            let _ = session.events_tx.send(TerminalStreamEvent::Chunk(err_chunk));
             session.emit_status(None, false, false, false);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4114,6 +4104,29 @@ mod tests {
         let list_body = read_json(list_resp).await;
         assert_eq!(list_body["sessions"].as_array().unwrap().len(), 1);
 
+        // Verify push_chunk, emit_status, cancel_active, and SessionExecDropGuard recover cleanly
+        let pushed = session_arc.push_chunk(1, "stdout", "recovered-output\n".to_string());
+        assert!(pushed.is_some());
+        {
+            let mut guard = session_arc.lock_inner();
+            guard.running = true;
+            guard.active_cancel = Some(CancellationToken::new());
+        }
+        assert!(session_arc.cancel_active());
+        {
+            let mut guard = session_arc.lock_inner();
+            guard.running = true;
+            guard.active_command = Some("echo hi".to_string());
+        }
+        {
+            let _drop_guard = SessionExecDropGuard::new(Arc::clone(&session_arc));
+        }
+        {
+            let guard = session_arc.lock_inner();
+            assert!(!guard.running);
+            assert!(guard.active_command.is_none());
+        }
+
         let out_resp = app
             .clone()
             .oneshot(
@@ -4126,6 +4139,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out_resp.status(), StatusCode::OK);
+        let out_body = read_json(out_resp).await;
+        assert!(
+            out_body["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["text"].as_str() == Some("recovered-output\n")),
+            "expected push_chunk output to survive poisoned mutex recovery"
+        );
 
         let clear_resp = app
             .clone()

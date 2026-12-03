@@ -151,13 +151,18 @@ pub enum ColumnarArray {
 
 impl ColumnarArray {
     /// Fallible constructor for an Arrow-native `Utf8` array from an iterator of string slices.
-    /// Returns `Err(ColumnarIpcError::CorruptFraming)` instead of panicking if any string or the
-    /// cumulative byte buffer exceeds `u32::MAX` (4 GiB) or memory allocation fails.
+    /// Returns `Err(ColumnarIpcError::CorruptFraming)` instead of panicking if any string, row
+    /// count, or the cumulative byte buffer exceeds bounds or memory allocation fails.
     pub fn try_utf8_from_iter<S: AsRef<str>>(
         iter: impl IntoIterator<Item = S>,
     ) -> Result<Self, ColumnarIpcError> {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
+        if lower > MAX_ROWS_PER_BATCH {
+            return Err(ColumnarIpcError::CorruptFraming(format!(
+                "utf8 row count {lower} exceeds limit {MAX_ROWS_PER_BATCH}"
+            )));
+        }
         let mut offsets = Vec::new();
         let initial_offsets = lower.saturating_add(1).min(MAX_ROWS_PER_BATCH.saturating_add(1));
         offsets
@@ -169,7 +174,14 @@ impl ColumnarArray {
             .map_err(|_| ColumnarIpcError::CorruptFraming("utf8 data allocation failed".into()))?;
         offsets.push(0u32);
         let mut acc = 0u32;
+        let mut rows = 0usize;
         for s in iter {
+            rows += 1;
+            if rows > MAX_ROWS_PER_BATCH {
+                return Err(ColumnarIpcError::CorruptFraming(format!(
+                    "utf8 row count exceeds limit {MAX_ROWS_PER_BATCH}"
+                )));
+            }
             let bytes = s.as_ref().as_bytes();
             let len = u32::try_from(bytes.len()).map_err(|_| {
                 ColumnarIpcError::CorruptFraming("utf8 string exceeds u32 length limit".into())
@@ -177,6 +189,16 @@ impl ColumnarArray {
             acc = acc.checked_add(len).ok_or_else(|| {
                 ColumnarIpcError::CorruptFraming("utf8 column exceeds 4 GiB".into())
             })?;
+            if data.capacity() - data.len() < bytes.len() {
+                data.try_reserve(bytes.len()).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming("utf8 data allocation failed".into())
+                })?;
+            }
+            if offsets.capacity() == offsets.len() {
+                offsets.try_reserve(1).map_err(|_| {
+                    ColumnarIpcError::CorruptFraming("utf8 offsets allocation failed".into())
+                })?;
+            }
             data.extend_from_slice(bytes);
             offsets.push(acc);
         }
@@ -2419,6 +2441,15 @@ mod tests {
         assert!(
             matches!(row_err, ColumnarIpcError::CorruptFraming(_)),
             "expected CorruptFraming on excessive row count, got {row_err:?}"
+        );
+
+        // Iterator with lower size_hint exceeding MAX_ROWS_PER_BATCH fails cleanly without allocating
+        let iter_row_err =
+            ColumnarArray::try_utf8_from_iter(std::iter::repeat_n("", MAX_ROWS_PER_BATCH + 1))
+                .unwrap_err();
+        assert!(
+            matches!(iter_row_err, ColumnarIpcError::CorruptFraming(_)),
+            "expected CorruptFraming on excessive iter row count, got {iter_row_err:?}"
         );
     }
 }
