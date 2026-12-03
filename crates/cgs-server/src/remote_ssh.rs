@@ -198,7 +198,12 @@ pub struct ProfilesListResponse {
     pub profiles: Vec<RemoteClusterProfile>,
     pub discovered_hosts: Vec<SshConfigHost>,
     pub local_hardware: LocalHardwareSummary,
+    /// Redacted virtual label (`"~/.ssh/config"`) when an SSH config file was read;
+    /// never exposes the raw local filesystem path.
     pub ssh_config_path: Option<String>,
+    /// Whether an SSH config file was discovered and read on the host.
+    #[serde(default)]
+    pub ssh_config_found: bool,
 }
 
 /// Request body for `POST /api/remote/probe`.
@@ -878,7 +883,8 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshConfigHost> {
                 "identityfile"
                     if entry.identity_file.is_none() && !value.chars().any(|c| c.is_control()) =>
                 {
-                    entry.identity_file = Some(value.clone());
+                    entry.identity_file =
+                        Some(crate::security::sanitized_path_label(Path::new(&value)));
                 }
                 "proxyjump"
                     if entry.proxy_jump.is_none() && !contains_forbidden_metachar(&value) =>
@@ -899,10 +905,9 @@ pub fn discover_ssh_config_hosts(path: Option<&Path>) -> (Vec<SshConfigHost>, Op
     let Some(cfg_path) = resolved else {
         return (Vec::new(), None);
     };
-    let display = cfg_path.to_string_lossy().into_owned();
     match std::fs::read_to_string(&cfg_path) {
-        Ok(content) => (parse_ssh_config(&content), Some(display)),
-        Err(_) => (Vec::new(), Some(display)),
+        Ok(content) => (parse_ssh_config(&content), Some("~/.ssh/config".to_string())),
+        Err(_) => (Vec::new(), None),
     }
 }
 
@@ -2103,12 +2108,14 @@ impl RemoteSshManager {
         let profiles = self.load_profiles();
         let (discovered_hosts, ssh_config_path) =
             discover_ssh_config_hosts(self.ssh_config_override.as_deref());
+        let ssh_config_found = ssh_config_path.is_some();
         let local_hardware = collect_local_hardware();
         ProfilesListResponse {
             profiles,
             discovered_hosts,
             local_hardware,
             ssh_config_path,
+            ssh_config_found,
         }
     }
 
@@ -3472,7 +3479,7 @@ Host raven
         assert_eq!(hosts[0].hostname.as_deref(), Some("hpc.example.edu"));
         assert_eq!(hosts[0].user.as_deref(), Some("researcher"));
         assert_eq!(hosts[0].port, Some(2222));
-        assert_eq!(hosts[0].identity_file.as_deref(), Some("~/.ssh/id_sol"));
+        assert_eq!(hosts[0].identity_file.as_deref(), Some("id_sol"));
 
         assert_eq!(hosts[1].alias, "bridges2");
         assert_eq!(hosts[1].proxy_jump.as_deref(), Some("bastion.nersc.gov"));

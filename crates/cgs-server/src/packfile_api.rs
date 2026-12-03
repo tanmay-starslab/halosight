@@ -289,16 +289,26 @@ pub struct PackfileFileInfo {
     pub error: Option<String>,
 }
 
+/// Maximum number of directory entries inspected per `GET /api/packfile/status` call.
+pub const MAX_PACK_STATUS_SCAN_ENTRIES: usize = 256;
+
 /// Response payload for `GET /api/packfile/status`.
+///
+/// Intentionally omits the raw local `CGS_PACK_DIR` filesystem path so server
+/// directory layout is never leaked to HTTP clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PackfileStatusResponse {
-    pub pack_dir: Option<String>,
+    pub pack_dir_configured: bool,
     pub pack_dir_exists: bool,
     pub files: Vec<PackfileFileInfo>,
     pub file_count: usize,
     pub total_entries: u64,
     pub total_size_bytes: u64,
     pub offline_ready: bool,
+    /// True when `CGS_PACK_DIR` contained more than `MAX_PACK_STATUS_SCAN_ENTRIES`
+    /// directory entries and the scan was capped before inspecting the entire directory.
+    #[serde(default)]
+    pub scan_truncated: bool,
 }
 
 /// Query parameters for `GET /api/packfile/entry`.
@@ -397,56 +407,68 @@ enum ResolvePackError {
 fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> PackfileStatusResponse {
     let Some(dir) = pack_dir else {
         return PackfileStatusResponse {
-            pack_dir: None,
+            pack_dir_configured: false,
             pack_dir_exists: false,
             files: Vec::new(),
             file_count: 0,
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     };
 
-    let pack_dir_str = dir.to_string_lossy().into_owned();
     let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
         return PackfileStatusResponse {
-            pack_dir: Some(pack_dir_str),
+            pack_dir_configured: true,
             pack_dir_exists: false,
             files: Vec::new(),
             file_count: 0,
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     };
     if !canonical_dir.is_dir() {
         return PackfileStatusResponse {
-            pack_dir: Some(pack_dir_str),
+            pack_dir_configured: true,
             pack_dir_exists: false,
             files: Vec::new(),
             file_count: 0,
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     }
 
     let Ok(read_dir) = std::fs::read_dir(&canonical_dir) else {
         return PackfileStatusResponse {
-            pack_dir: Some(pack_dir_str),
+            pack_dir_configured: true,
             pack_dir_exists: true,
             files: Vec::new(),
             file_count: 0,
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     };
 
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut active_files = HashSet::new();
+    let mut scan_truncated = false;
 
-    for dir_entry in read_dir.flatten() {
+    for (idx, dir_entry) in read_dir
+        .flatten()
+        .take(MAX_PACK_STATUS_SCAN_ENTRIES + 1)
+        .enumerate()
+    {
+        if idx >= MAX_PACK_STATUS_SCAN_ENTRIES {
+            scan_truncated = true;
+            break;
+        }
         let os_name = dir_entry.file_name();
         let Some(filename) = os_name.to_str() else {
             continue;
@@ -536,13 +558,14 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
     let offline_ready = files.iter().any(|f| f.valid && f.entry_count > 0);
 
     PackfileStatusResponse {
-        pack_dir: Some(pack_dir_str),
+        pack_dir_configured: true,
         pack_dir_exists: true,
         files,
         file_count,
         total_entries,
         total_size_bytes,
         offline_ready,
+        scan_truncated,
     }
 }
 

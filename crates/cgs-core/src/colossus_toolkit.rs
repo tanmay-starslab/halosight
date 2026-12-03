@@ -309,14 +309,20 @@ struct Eh98Params {
     f_c: f64,
     theta_27_sq: f64,
     // No-wiggle constants
-    s_nw: f64,
+    om_h: f64,
+    c0_43_s_nw: f64,
     alpha_gamma: f64,
+    one_minus_alpha_gamma: f64,
     // Full BAO constants
     inv_13_41_k_eq: f64,
     s_bao: f64,
     inv_k_silk: f64,
+    #[cfg(test)]
     alpha_c: f64,
+    c14_2_over_alpha_c: f64,
+    #[cfg(test)]
     beta_c: f64,
+    c1_8_beta_c: f64,
     alpha_b: f64,
     beta_node: f64,
     beta_b: f64,
@@ -372,13 +378,19 @@ impl Eh98Params {
             f_b,
             f_c,
             theta_27_sq,
-            s_nw,
+            om_h: omega_m * h,
+            c0_43_s_nw: 0.43 * s_nw,
             alpha_gamma,
+            one_minus_alpha_gamma: 1.0 - alpha_gamma,
             inv_13_41_k_eq: 1.0 / (13.41 * k_eq),
             s_bao,
             inv_k_silk: 1.0 / k_silk,
+            #[cfg(test)]
             alpha_c,
+            c14_2_over_alpha_c: 14.2 / alpha_c,
+            #[cfg(test)]
             beta_c,
+            c1_8_beta_c: 1.8 * beta_c,
             alpha_b,
             beta_node,
             beta_b,
@@ -524,15 +536,16 @@ impl Cosmo {
             }
         }
 
-        // Precompute 129-point ln(sigma(R, z=0)) LUT in parallel
-        let lut_vals: Vec<f64> = (0..=SIGMA_LUT_STEPS)
-            .into_par_iter()
-            .map(|i| {
+        // Precompute 129-point ln(sigma(R, z=0)) LUT in-place in parallel (zero extra heap alloc)
+        let k_grid_ref = &c.k_grid;
+        let k3_pk_w_ref = &c.k3_pk_w;
+        c.ln_sigma_lut
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| {
                 let r = (ln_r_min + (i as f64) * dlnr_lut).exp();
-                c.sigma_r_z0_exact(r).ln()
-            })
-            .collect();
-        c.ln_sigma_lut.copy_from_slice(&lut_vals);
+                *slot = Self::sigma_r_z0_from_grid(k_grid_ref, k3_pk_w_ref, r).ln();
+            });
 
         // Compute Hermite slopes (derivatives w.r.t. grid index u = (ln R - ln_r_min) / dlnr_lut)
         c.dln_sigma_lut[0] =
@@ -616,12 +629,12 @@ impl Cosmo {
     }
 
     /// Eisenstein & Hu (1998) no-wiggle transfer function T_nw(k), k in h Mpc^-1.
+    #[inline]
     fn transfer_eh98_no_wiggle(&self, k_h_mpc: f64) -> f64 {
         let p = &self.eh98;
-        let k_mpc = k_h_mpc * self.h;
-        let gamma_eff = self.omega_m
-            * self.h
-            * (p.alpha_gamma + (1.0 - p.alpha_gamma) / (1.0 + (0.43 * k_mpc * p.s_nw).powi(4)));
+        let x = p.c0_43_s_nw * (k_h_mpc * self.h);
+        let x2 = x * x;
+        let gamma_eff = p.om_h * (p.alpha_gamma + p.one_minus_alpha_gamma / (1.0 + x2 * x2));
         let q = k_h_mpc * p.theta_27_sq / gamma_eff.max(1e-6);
         let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
         let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
@@ -629,6 +642,7 @@ impl Cosmo {
     }
 
     /// Eisenstein & Hu (1998) full BAO-wiggle transfer function T(k), k in h Mpc^-1.
+    #[inline]
     fn transfer_eh98_bao(&self, k_h_mpc: f64) -> f64 {
         let p = &self.eh98;
         let k_mpc = k_h_mpc * self.h;
@@ -637,9 +651,9 @@ impl Cosmo {
         // Share q^2, q^1.08 term, and ln(e + 1.8 * beta_c * q) across all three T0_tilde evaluations.
         let q2 = q * q;
         let c_common = 386.0 / (1.0 + 69.9 * q.powf(1.08));
-        let l_bc = (std::f64::consts::E + 1.8 * p.beta_c * q).ln();
+        let l_bc = (std::f64::consts::E + p.c1_8_beta_c * q).ln();
         let t0_1_bc = l_bc / (l_bc + (14.2 + c_common) * q2);
-        let t0_ac_bc = l_bc / (l_bc + (14.2 / p.alpha_c + c_common) * q2);
+        let t0_ac_bc = l_bc / (l_bc + (p.c14_2_over_alpha_c + c_common) * q2);
         let l_1 = (std::f64::consts::E + 1.8 * q).ln();
         let t0_1_1 = l_1 / (l_1 + (14.2 + c_common) * q2);
 
@@ -691,15 +705,26 @@ impl Cosmo {
         }
     }
 
+    /// Direct 321-point quadrature for sigma(R, z=0) given precomputed `(k_grid, k3_pk_w)`.
+    #[inline]
+    fn sigma_r_z0_from_grid(
+        k_grid: &[f64; K_INT_STEPS + 1],
+        k3_pk_w: &[f64; K_INT_STEPS + 1],
+        r_mpc_h: f64,
+    ) -> f64 {
+        const INV_2PI2: f64 = 1.0 / (2.0 * PI * PI);
+        let mut integral = 0.0;
+        for i in 0..=K_INT_STEPS {
+            let w = Self::tophat_window(k_grid[i] * r_mpc_h);
+            integral += k3_pk_w[i] * w * w;
+        }
+        (integral * INV_2PI2).max(1e-30).sqrt()
+    }
+
     /// Direct 321-point quadrature for sigma(R, z=0) used to populate the log-R LUT
     /// and for out-of-range fallback queries.
     fn sigma_r_z0_exact(&self, r_mpc_h: f64) -> f64 {
-        let mut integral = 0.0;
-        for i in 0..=K_INT_STEPS {
-            let w = Self::tophat_window(self.k_grid[i] * r_mpc_h);
-            integral += self.k3_pk_w[i] * w * w;
-        }
-        (integral / (2.0 * PI * PI)).max(1e-30).sqrt()
+        Self::sigma_r_z0_from_grid(&self.k_grid, &self.k3_pk_w, r_mpc_h)
     }
 
     /// Evaluate `(ln sigma(R, 0), d ln sigma / d ln R)` via O(1) cubic Hermite interpolation
@@ -1077,15 +1102,37 @@ fn convert_nfw_overdensity(c_from: f64, delta_c_from: f64, delta_c_to: f64) -> (
     while f_nfw(hi) > target && hi < 2000.0 {
         hi *= 1.5;
     }
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        if f_nfw(mid) > target {
-            lo = mid;
+    // Safeguarded Newton-Raphson on strictly decreasing f(c) = g(c) / c^3 = target
+    // with exact derivative f'(c) = (c^2 / (1 + c)^2 - 3 g(c)) / c^4.
+    let mut c = (c_in * ratio.powf(-0.33)).clamp(lo + 1e-9, hi - 1e-9);
+    for _ in 0..24 {
+        let gc = g_nfw(c);
+        let c2 = c * c;
+        let c3 = c2 * c;
+        let fc = gc / c3;
+        let err = fc - target;
+        if err > 0.0 {
+            lo = c;
         } else {
-            hi = mid;
+            hi = c;
         }
+        if err.abs() <= 1e-14 * target.max(1e-30) || (hi - lo) <= 1e-13 * (1.0 + c) {
+            break;
+        }
+        let cp1 = 1.0 + c;
+        let dfc = (c2 / (cp1 * cp1) - 3.0 * gc) / (c3 * c);
+        let cand = if dfc < -1e-30 && dfc.is_finite() {
+            c - err / dfc
+        } else {
+            0.5 * (lo + hi)
+        };
+        c = if cand > lo && cand < hi && cand.is_finite() {
+            cand
+        } else {
+            0.5 * (lo + hi)
+        };
     }
-    let c_to = 0.5 * (lo + hi);
+    let c_to = c;
     let r_ratio = c_to / c_in;
     let m_ratio = g_nfw(c_to) / g_nfw(c_in).max(1e-12);
     (c_to, r_ratio, m_ratio)
@@ -2254,6 +2301,88 @@ mod tests {
         let res_nw = run_colossus_toolkit(&req_nw).expect("colossus no-bao run");
         for pt in &res_nw.power_spectrum {
             assert_eq!(pt.pk_z, pt.pk_no_wiggle_z);
+        }
+    }
+
+    #[test]
+    fn test_wave108e_colossus_batch64_golden_parity() {
+        let req = ColossusToolkitRequest {
+            redshift: 0.5,
+            log10_halo_mass: 14.2,
+            gamma_accretion: 2.3,
+            grid_points: 48,
+            ..ColossusToolkitRequest::default()
+        };
+        let cosmo = Cosmo::new(&req);
+        let res = run_colossus_toolkit(&req).expect("colossus batch64 run");
+
+        // 1. Verify Newton-Raphson convert_nfw_overdensity vs 60-step bisection reference
+        let g_nfw = crate::profiles::nfw_mass_fn;
+        let f_nfw = |c: f64| g_nfw(c) / (c * c * c);
+        for &(c_in, d_from, d_to) in &[
+            (4.5, 200.0, 200.0 * 0.315),
+            (8.2, 200.0, 102.0),
+            (3.1, 200.0 * 0.315, 200.0),
+        ] {
+            let (c_opt, r_opt, m_opt) = convert_nfw_overdensity(c_in, d_from, d_to);
+            let target = (d_to / d_from) * f_nfw(c_in);
+            let mut lo = 0.05_f64;
+            let mut hi = (c_in * 5.0).max(20.0);
+            while f_nfw(lo) < target && lo > 1e-4 {
+                lo *= 0.5;
+            }
+            while f_nfw(hi) > target && hi < 2000.0 {
+                hi *= 1.5;
+            }
+            for _ in 0..64 {
+                let mid = 0.5 * (lo + hi);
+                if f_nfw(mid) > target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let c_ref = 0.5 * (lo + hi);
+            let r_ref = c_ref / c_in;
+            let m_ref = g_nfw(c_ref) / g_nfw(c_in).max(1e-12);
+            assert!((c_opt - c_ref).abs() / c_ref <= 1e-12, "c_to parity drift");
+            assert!((r_opt - r_ref).abs() / r_ref <= 1e-12, "r_ratio parity drift");
+            assert!((m_opt - m_ref).abs() / m_ref <= 1e-12, "m_ratio parity drift");
+        }
+
+        // 2. Verify power spectrum shared-k^n_s path against pk_z0(k, bao/no-wiggle)
+        let d_z_sq = res.growth_factor_d * res.growth_factor_d;
+        for pt in &res.power_spectrum {
+            let ref_nw = (cosmo.pk_z0(pt.k_h_mpc, false) * d_z_sq).max(1e-30);
+            let ref_bao = (cosmo.pk_z0(pt.k_h_mpc, true) * d_z_sq).max(1e-30);
+            assert!(
+                (pt.pk_no_wiggle_z - ref_nw).abs() / ref_nw <= 1e-12,
+                "pk_no_wiggle_z parity drift at k={}",
+                pt.k_h_mpc
+            );
+            assert!(
+                (pt.pk_z - ref_bao).abs() / ref_bao <= 1e-12,
+                "pk_z parity drift at k={}",
+                pt.k_h_mpc
+            );
+        }
+
+        // 3. Verify Einasto finite-difference slope with hoisted plus/minus_eps_alpha
+        let inv_rs = 1.0 / res.target_rs_kpc_h;
+        let alpha = res.einasto_alpha;
+        let neg_2_over_alpha = -2.0 / alpha;
+        let ein_raw = |r_kpc: f64| -> f64 {
+            let x = (r_kpc * inv_rs).max(1e-6);
+            (neg_2_over_alpha * (x.powf(alpha) - 1.0)).exp()
+        };
+        let eps = 0.015_f64;
+        let inv_dl = 1.0 / ((1.0 + eps) / (1.0 - eps)).ln();
+        for pt in &res.profile_curve {
+            let ref_slope = (ein_raw(pt.r_kpc_h * (1.0 + eps)) / ein_raw(pt.r_kpc_h * (1.0 - eps)))
+                .ln()
+                * inv_dl;
+            let rel = (pt.slope_einasto - ref_slope).abs() / ref_slope.abs().max(1.0);
+            assert!(rel <= 1e-12, "slope_einasto parity drift: rel={rel}");
         }
     }
 

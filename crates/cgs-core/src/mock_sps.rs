@@ -508,16 +508,21 @@ fn gaussian_inv_sigma(lam: f64, center: f64, inv_sigma: f64) -> f64 {
     (-0.5 * d * d).exp()
 }
 
+/// Mass-to-light ratio $M/L_V$ from precomputed `log_t = age_gyr.clamp(0.001, 13.5).log10()`.
+#[inline]
+fn ssp_mass_to_light_v_from_log_t(log_t: f64, fe_h: f64) -> f64 {
+    let z = fe_h.clamp(-2.0, 0.4);
+    // At 10 Myr: M/L_V ~ 0.03; at 100 Myr: ~0.16; at 1 Gyr: ~0.75; at 10 Gyr: ~4.2
+    let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * z;
+    (log_ml * std::f64::consts::LN_10).exp().clamp(0.015, 12.0)
+}
+
 /// Mass-to-light ratio $M/L_V$ [$(M_\odot / L_\odot)$] as a function of age [Gyr] & $[\mathrm{Fe}/\mathrm{H}]$
 /// calibrated to Chabrier IMF BC03/FSPS tables.
 #[inline]
 pub fn ssp_mass_to_light_v(age_gyr: f64, fe_h: f64) -> f64 {
     let t = age_gyr.clamp(0.001, 13.5);
-    let z = fe_h.clamp(-2.0, 0.4);
-    let log_t = t.log10(); // -3.0 .. +1.13
-    // At 10 Myr: M/L_V ~ 0.03; at 100 Myr: ~0.16; at 1 Gyr: ~0.75; at 10 Gyr: ~4.2
-    let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * z;
-    10.0_f64.powf(log_ml).clamp(0.015, 12.0)
+    ssp_mass_to_light_v_from_log_t(t.log10(), fe_h)
 }
 
 /// Evaluate rest-frame SSP specific luminosity $L_\lambda(\lambda)$ in
@@ -609,6 +614,8 @@ fn ssp_spectrum_flambda_into(
     let planck_cool = PlanckTempCache::new(t_cool);
     let cont_5500 = w_hot * planck_hot.eval(5500.0) + w_cool * planck_cool.eval(5500.0);
     let inv_cont_5500 = 1.0 / cont_5500.max(1e-30);
+    let w_hot_norm = w_hot * inv_cont_5500;
+    let w_cool_norm = w_cool * inv_cont_5500;
     let balmer_jump = (0.12 + 0.30 * a_star_bump + 0.14 * uv_blanketing).clamp(0.05, 0.62);
 
     const INV_42: f64 = 1.0 / 42.0;
@@ -617,16 +624,28 @@ fn ssp_spectrum_flambda_into(
 
     for (dst, &lam) in out.iter_mut().zip(wavelengths_a.iter()) {
         let lam_c = lam.clamp(1200.0, 60000.0);
-        let mut fl =
-            (w_hot * planck_hot.eval(lam_c) + w_cool * planck_cool.eval(lam_c)) * inv_cont_5500;
+        let mut fl = w_hot_norm * planck_hot.eval(lam_c) + w_cool_norm * planck_cool.eval(lam_c);
 
-        // Smooth 4000 A break transition centered at 3985 A (width 42 A)
-        let s4000 = 1.0 / (1.0 + ((lam_c - 3985.0) * INV_42).exp()); // 1 blueward of 3985, 0 redward
-        fl *= 1.0 - break_step * s4000;
+        // Smooth 4000 A break transition centered at 3985 A (width 42 A);
+        // gated beyond +/-40 sigma where exp(-40) < 4.3e-18 << f64::EPSILON.
+        if lam_c <= 5665.0 {
+            let s4000 = if lam_c < 2305.0 {
+                1.0
+            } else {
+                1.0 / (1.0 + ((lam_c - 3985.0) * INV_42).exp())
+            };
+            fl *= 1.0 - break_step * s4000;
+        }
 
-        // Balmer jump at 3646 A (strongest in A/B stars)
-        let s3646 = 1.0 / (1.0 + ((lam_c - 3646.0) * INV_35).exp());
-        fl *= 1.0 - balmer_jump * s3646;
+        // Balmer jump at 3646 A (strongest in A/B stars); gated beyond +/-40 sigma.
+        if lam_c <= 5046.0 {
+            let s3646 = if lam_c < 2246.0 {
+                1.0
+            } else {
+                1.0 / (1.0 + ((lam_c - 3646.0) * INV_35).exp())
+            };
+            fl *= 1.0 - balmer_jump * s3646;
+        }
 
         // Metal UV line blanketing shortward of 3500 A
         if lam_c < 3800.0 {
@@ -937,17 +956,20 @@ fn gaussian_kernel_1d(sigma_px: f64) -> Vec<f64> {
     }
     let radius = (sigma_px * 3.5).ceil().clamp(1.0, 24.0) as usize;
     let len = 2 * radius + 1;
-    let inv_2s2 = 0.5 / (sigma_px * sigma_px);
-    let mut k = Vec::with_capacity(len);
-    let mut sum = 0.0;
-    for i in 0..len {
-        let d = i as f64 - radius as f64;
-        let v = (-d * d * inv_2s2).exp();
-        k.push(v);
-        sum += v;
+    let neg_inv_2s2 = -0.5 / (sigma_px * sigma_px);
+    let mut k = vec![0.0_f64; len];
+    k[radius] = 1.0;
+    let mut sum = 1.0;
+    for d_idx in 1..=radius {
+        let d = d_idx as f64;
+        let v = (d * d * neg_inv_2s2).exp();
+        k[radius - d_idx] = v;
+        k[radius + d_idx] = v;
+        sum += 2.0 * v;
     }
+    let inv_sum = 1.0 / sum;
     for v in &mut k {
-        *v /= sum;
+        *v *= inv_sum;
     }
     k
 }
@@ -994,8 +1016,8 @@ pub fn convolve_gaussian_2d_separable(
                     continue;
                 }
                 let base = x - r;
-                for (ki, &w) in kernel.iter().enumerate() {
-                    dst_row[base + ki] += val * w;
+                for (dst_val, &w) in dst_row[base..base + kernel.len()].iter_mut().zip(kernel.iter()) {
+                    *dst_val += val * w;
                 }
             }
             for x in (width - r)..width {
@@ -1682,15 +1704,24 @@ pub fn compute_ssp_indices(req: &SpsIndicesRequest) -> SpsIndicesResult {
         .map(|(i, _)| i)
         .unwrap_or(0);
     let norm = fl_intr[idx_5500].max(1e-30);
+    let inv_norm = 1.0 / norm;
+    let tau_tot = tau_ism + if age <= CF00_BIRTH_CLOUD_GYR { tau_bc } else { 0.0 };
+    const INV_5500: f64 = 1.0 / 5500.0;
 
     for (i, &lam) in wave.iter().enumerate() {
-        let trans = charlot_fall_transmission(lam, age, tau_ism, tau_bc, power_n);
-        let att = fl_intr[i] * trans;
+        let trans = if tau_tot > 0.0 {
+            let tau = tau_tot * (lam.max(912.0) * INV_5500).powf(-power_n);
+            (-tau.clamp(0.0, 40.0)).exp()
+        } else {
+            1.0
+        };
+        let fi = fl_intr[i];
+        let att = fi * trans;
         fl_att.push(att);
         spectrum.push(SpsSpectrumPoint {
             wavelength_a: lam,
-            f_lambda_intrinsic: fl_intr[i] / norm,
-            f_lambda_attenuated: att / norm,
+            f_lambda_intrinsic: fi * inv_norm,
+            f_lambda_attenuated: att * inv_norm,
             transmission: trans,
         });
     }
@@ -1711,6 +1742,7 @@ pub fn compute_ssp_indices(req: &SpsIndicesRequest) -> SpsIndicesResult {
     }
 }
 
+#[cfg(test)]
 fn linear_slope(xs: &[f64], ys: &[f64]) -> f64 {
     let n = xs.len().min(ys.len());
     if n < 2 {
@@ -1857,40 +1889,41 @@ fn synthesize_mock_sps_with_stars_timed(
             (intr, att)
         })
         .collect();
-    let lut_intr: Vec<[f64; 3]> = lut_entries.iter().map(|(li, _)| *li).collect();
-    let lut_att: Vec<[f64; 3]> = lut_entries.iter().map(|(_, lo)| *lo).collect();
+    let fa_scale = (n_age_lut - 1) as f64 / 4.13;
+    let fa_max = (n_age_lut - 1) as f64;
+    let fz_scale = (n_feh_lut - 1) as f64 / 2.4;
+    let fz_max = (n_feh_lut - 1) as f64;
 
-    let sample_lut = |age: f64, feh: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
-        let log_t = age.clamp(0.001, 13.5).log10();
-        let fa = ((log_t + 3.0) / 4.13 * (n_age_lut - 1) as f64).clamp(0.0, (n_age_lut - 1) as f64);
-        let fz = ((feh.clamp(-2.0, 0.4) + 2.0) / 2.4 * (n_feh_lut - 1) as f64)
-            .clamp(0.0, (n_feh_lut - 1) as f64);
+    let sample_lut = |log_t: f64, feh: f64, tau_scale: f64| -> ([f64; 3], [f64; 3]) {
+        let fa = ((log_t + 3.0) * fa_scale).clamp(0.0, fa_max);
+        let fz = ((feh.clamp(-2.0, 0.4) + 2.0) * fz_scale).clamp(0.0, fz_max);
         let ia0 = (fa.floor() as usize).min(n_age_lut - 2);
         let iz0 = (fz.floor() as usize).min(n_feh_lut - 2);
         let ta = fa - ia0 as f64;
         let tz = fz - iz0 as f64;
 
         let i00 = ia0 * n_feh_lut + iz0;
-        let i01 = ia0 * n_feh_lut + iz0 + 1;
-        let i10 = (ia0 + 1) * n_feh_lut + iz0;
-        let i11 = (ia0 + 1) * n_feh_lut + iz0 + 1;
+        let i01 = i00 + 1;
+        let i10 = i00 + n_feh_lut;
+        let i11 = i10 + 1;
 
-        let w00 = (1.0 - ta) * (1.0 - tz);
-        let w01 = (1.0 - ta) * tz;
-        let w10 = ta * (1.0 - tz);
+        let omt_a = 1.0 - ta;
+        let omt_z = 1.0 - tz;
+        let w00 = omt_a * omt_z;
+        let w01 = omt_a * tz;
+        let w10 = ta * omt_z;
         let w11 = ta * tz;
+
+        let (li00, la00) = &lut_entries[i00];
+        let (li01, la01) = &lut_entries[i01];
+        let (li10, la10) = &lut_entries[i10];
+        let (li11, la11) = &lut_entries[i11];
 
         let mut out_i = [0.0; 3];
         let mut out_a = [0.0; 3];
         for b in 0..3 {
-            let vi = w00 * lut_intr[i00][b]
-                + w01 * lut_intr[i01][b]
-                + w10 * lut_intr[i10][b]
-                + w11 * lut_intr[i11][b];
-            let va_ref = w00 * lut_att[i00][b]
-                + w01 * lut_att[i01][b]
-                + w10 * lut_att[i10][b]
-                + w11 * lut_att[i11][b];
+            let vi = w00 * li00[b] + w01 * li01[b] + w10 * li10[b] + w11 * li11[b];
+            let va_ref = w00 * la00[b] + w01 * la01[b] + w10 * la10[b] + w11 * la11[b];
             // Modulate local dust optical depth smoothly by tau_scale in flux space
             let eff_trans = if vi > 0.0 {
                 let ratio = (va_ref / vi).clamp(1e-6, 1.0);
@@ -1920,6 +1953,7 @@ fn synthesize_mock_sps_with_stars_timed(
         sum_m_feh: f64,
         sum_lv: f64,
         sum_lv_age: f64,
+        tot_mid_flux: f64,
         radii_flux: Vec<(f64, f64)>,
         mid_obs_fnu: Vec<f64>,
         star_lv: Vec<f64>,
@@ -1945,12 +1979,14 @@ fn synthesize_mock_sps_with_stars_timed(
             let mut local_m_feh = 0.0;
             let mut local_lv = 0.0;
             let mut local_lv_age = 0.0;
+            let mut local_mid_flux = 0.0;
             let mut radii_flux = Vec::with_capacity(len);
             let mut mid_obs_fnu = Vec::with_capacity(len);
             let mut star_lv = Vec::with_capacity(len);
 
             for st in &stars[start..end] {
-                let (li, la) = sample_lut(st.age_gyr, st.fe_h, st.tau_scale);
+                let log_t = st.age_gyr.clamp(0.001, 13.5).log10();
+                let (li, la) = sample_lut(log_t, st.fe_h, st.tau_scale);
                 let m = st.mass_msun;
                 local_mstar += m;
                 if st.age_gyr <= 0.10 {
@@ -1958,14 +1994,16 @@ fn synthesize_mock_sps_with_stars_timed(
                 }
                 local_m_age += m * st.age_gyr;
                 local_m_feh += m * st.fe_h;
-                let lv = m / ssp_mass_to_light_v(st.age_gyr, st.fe_h);
+                let lv = m / ssp_mass_to_light_v_from_log_t(log_t, st.fe_h);
                 local_lv += lv;
                 local_lv_age += lv * st.age_gyr;
                 star_lv.push(lv);
 
                 let r_kpc = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
-                radii_flux.push((r_kpc, la[1] * m));
-                mid_obs_fnu.push(la[1] * m * inv_4pi_dl2);
+                let mid_f = la[1] * m;
+                local_mid_flux += mid_f;
+                radii_flux.push((r_kpc, mid_f));
+                mid_obs_fnu.push(mid_f * inv_4pi_dl2);
 
                 let fx = (st.x_kpc + half_extent_kpc) * inv_fov_scale;
                 let fy = (half_extent_kpc - st.y_kpc) * inv_fov_scale;
@@ -1976,11 +2014,15 @@ fn synthesize_mock_sps_with_stars_timed(
                 let iy = fy.floor() as usize;
                 let wx = fx - ix as f64;
                 let wy = fy - iy as f64;
+                let omx = 1.0 - wx;
+                let omy = 1.0 - wy;
+                let row0 = iy * size + ix;
+                let row1 = row0 + size;
                 let weights = [
-                    (iy * size + ix, (1.0 - wx) * (1.0 - wy)),
-                    (iy * size + ix + 1, wx * (1.0 - wy)),
-                    ((iy + 1) * size + ix, (1.0 - wx) * wy),
-                    ((iy + 1) * size + ix + 1, wx * wy),
+                    (row0, omx * omy),
+                    (row0 + 1, wx * omy),
+                    (row1, omx * wy),
+                    (row1 + 1, wx * wy),
                 ];
 
                 let m_scale = m * inv_4pi_dl2;
@@ -2003,6 +2045,7 @@ fn synthesize_mock_sps_with_stars_timed(
                 sum_m_feh: local_m_feh,
                 sum_lv: local_lv,
                 sum_lv_age: local_lv_age,
+                tot_mid_flux: local_mid_flux,
                 radii_flux,
                 mid_obs_fnu,
                 star_lv,
@@ -2016,6 +2059,7 @@ fn synthesize_mock_sps_with_stars_timed(
     let mut sum_m_feh = 0.0;
     let mut sum_lv = 0.0;
     let mut sum_lv_age = 0.0;
+    let mut tot_mid_flux = 0.0;
     let mut star_radii_flux: Vec<(f64, f64)> = Vec::with_capacity(n_stars);
     let mut star_mid_obs_fnu: Vec<f64> = Vec::with_capacity(n_stars);
     let mut star_lv_cache: Vec<f64> = Vec::with_capacity(n_stars);
@@ -2033,6 +2077,7 @@ fn synthesize_mock_sps_with_stars_timed(
         sum_m_feh += chunk.sum_m_feh;
         sum_lv += chunk.sum_lv;
         sum_lv_age += chunk.sum_lv_age;
+        tot_mid_flux += chunk.tot_mid_flux;
         star_radii_flux.extend_from_slice(&chunk.radii_flux);
         star_mid_obs_fnu.extend_from_slice(&chunk.mid_obs_fnu);
         star_lv_cache.extend_from_slice(&chunk.star_lv);
@@ -2040,7 +2085,6 @@ fn synthesize_mock_sps_with_stars_timed(
 
     // Half-light radius R_e from cumulative middle-band flux
     star_radii_flux.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let tot_mid_flux: f64 = star_radii_flux.iter().map(|(_, f)| *f).sum();
     let mut cum_flux = 0.0;
     let mut re_kpc = half_extent_kpc * 0.25;
     for &(r, f) in &star_radii_flux {
@@ -2130,8 +2174,10 @@ fn synthesize_mock_sps_with_stars_timed(
     // and UV knots glow crisp blue-white, even across 0.9 - 4.4 um bandpasses!)
     let band_ref_scale = |maps: &[Vec<f64>; 3]| -> ([Vec<f64>; 3], f64) {
         let mut p99_band = [1e-30_f64; 3];
+        let mut pos = Vec::with_capacity(n_pix);
         for b in 0..3 {
-            let mut pos: Vec<f64> = maps[b].iter().copied().filter(|v| *v > 0.0).collect();
+            pos.clear();
+            pos.extend(maps[b].iter().copied().filter(|&v| v > 0.0));
             if !pos.is_empty() {
                 let k = ((pos.len() as f64 * 0.992) as usize).min(pos.len() - 1);
                 let (_, nth, _) = pos.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
@@ -2141,9 +2187,10 @@ fn synthesize_mock_sps_with_stars_timed(
         // Blend 75% per-band white-balance + 25% common mid-band anchor so genuine
         // intrinsic dust reddening and population color differences remain unmistakable
         let wb = [0.95, 1.00, 1.12];
+        let p99_mid_020 = p99_band[1].powf(0.20);
         let mut scaled = [vec![0.0; n_pix], vec![0.0; n_pix], vec![0.0; n_pix]];
         for b in 0..3 {
-            let denom = p99_band[b].powf(0.80) * p99_band[1].powf(0.20);
+            let denom = p99_band[b].powf(0.80) * p99_mid_020;
             let s = wb[b] / denom.max(1e-35);
             for i in 0..n_pix {
                 scaled[b][i] = maps[b][i] * s;
@@ -2184,7 +2231,9 @@ fn synthesize_mock_sps_with_stars_timed(
     let mut total_spec_att = vec![0.0_f64; wave.len()];
 
     let r_max_profile = (3.2 * re_kpc).min(half_extent_kpc);
+    let r_max_profile2 = r_max_profile * r_max_profile;
     let dr = r_max_profile / n_rad as f64;
+    let inv_dr = 1.0 / dr;
     let mut bin_stars: Vec<Vec<(&SpsStarParticle, f64)>> = vec![Vec::new(); n_rad];
     let mut bin_mid_fnu = vec![0.0_f64; n_rad];
     let mut outer_halo_stars: Vec<&SpsStarParticle> = Vec::new();
@@ -2193,9 +2242,9 @@ fn synthesize_mock_sps_with_stars_timed(
         .zip(star_mid_obs_fnu.iter())
         .zip(star_lv_cache.iter())
     {
-        let r = (st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc).sqrt();
-        if r < r_max_profile {
-            let bi = ((r / dr).floor() as usize).min(n_rad - 1);
+        let r2 = st.x_kpc * st.x_kpc + st.y_kpc * st.y_kpc;
+        if r2 < r_max_profile2 {
+            let bi = ((r2.sqrt() * inv_dr).floor() as usize).min(n_rad - 1);
             bin_stars[bi].push((st, lv));
             bin_mid_fnu[bi] += mid_fnu;
         } else {
@@ -2217,11 +2266,13 @@ fn synthesize_mock_sps_with_stars_timed(
     let mut spaxels = Vec::with_capacity(n_rad * 4);
     let mut spaxel_rng = SplitMix64::new(req.seed ^ 0x55AA_33CC);
 
+    let inv_re_kpc = 1.0 / re_kpc.max(0.2);
+    let inv_kpc_per_arcsec2 = 1.0 / (kpc_per_arcsec * kpc_per_arcsec).max(1e-8);
     for (bi, group) in bin_stars.iter().enumerate() {
         let r_in = bi as f64 * dr;
         let r_out = (bi + 1) as f64 * dr;
         let r_mid = 0.5 * (r_in + r_out);
-        let r_over_re = r_mid / re_kpc.max(0.2);
+        let r_over_re = r_mid * inv_re_kpc;
 
         if group.is_empty() {
             continue;
@@ -2267,9 +2318,11 @@ fn synthesize_mock_sps_with_stars_timed(
             if sub_mass[k] <= 0.0 {
                 continue;
             }
-            let mean_a = sub_age[k] / sub_mass[k];
-            let mean_z = sub_feh[k] / sub_mass[k];
-            let mean_ts = sub_tau[k] / sub_mass[k];
+            let mass_k = sub_mass[k];
+            let inv_mass_k = 1.0 / mass_k;
+            let mean_a = sub_age[k] * inv_mass_k;
+            let mean_z = sub_feh[k] * inv_mass_k;
+            let mean_ts = sub_tau[k] * inv_mass_k;
             ssp_spectrum_flambda_into(&wave, mean_a, mean_z, req.include_nebular, &mut ssp_scratch);
             let tau_tot = (tau_v_ism * mean_ts).max(0.0)
                 + if mean_a <= CF00_BIRTH_CLOUD_GYR {
@@ -2277,28 +2330,39 @@ fn synthesize_mock_sps_with_stars_timed(
                 } else {
                     0.0
                 };
-            let mass_k = sub_mass[k];
-            for iw in 0..wave.len() {
-                let li = ssp_scratch[iw] * mass_k;
-                let tr = (-tau_tot * cf00_wave_factors[iw]).exp();
-                bin_spec_intr[iw] += li;
-                bin_spec_att[iw] += li * tr;
-                total_spec_intr[iw] += li;
-                total_spec_att[iw] += li * tr;
+            if tau_tot == 0.0 {
+                for iw in 0..wave.len() {
+                    let li = ssp_scratch[iw] * mass_k;
+                    bin_spec_intr[iw] += li;
+                    bin_spec_att[iw] += li;
+                    total_spec_intr[iw] += li;
+                    total_spec_att[iw] += li;
+                }
+            } else {
+                let neg_tau = -tau_tot;
+                for iw in 0..wave.len() {
+                    let li = ssp_scratch[iw] * mass_k;
+                    let tr = (neg_tau * cf00_wave_factors[iw]).exp();
+                    bin_spec_intr[iw] += li;
+                    bin_spec_att[iw] += li * tr;
+                    total_spec_intr[iw] += li;
+                    total_spec_att[iw] += li * tr;
+                }
             }
         }
 
         let bin_idx = compute_lick_indices(&wave, &bin_spec_att);
-        let mw_age = bin_m_age / bin_m.max(1.0);
+        let inv_bin_m = 1.0 / bin_m.max(1.0);
+        let mw_age = bin_m_age * inv_bin_m;
         let lw_age = bin_lv_age / bin_lv.max(1e-6);
-        let mean_z = bin_m_feh / bin_m.max(1.0);
-        let eff_av = 1.086 * tau_v_ism * (bin_tau / bin_m.max(1.0));
+        let mean_z = bin_m_feh * inv_bin_m;
+        let eff_av = 1.086 * tau_v_ism * (bin_tau * inv_bin_m);
 
         // Annulus surface brightness in selected telescope's middle band
         // (includes tel_spec.filters[1] response, (1 + z) K-correction bandwidth factor,
         // and two-component Charlot & Fall (2000) ISM + birth-cloud dust attenuation)
         let area_kpc2 = PI * (r_out * r_out - r_in * r_in).max(0.01);
-        let area_arcsec2 = area_kpc2 / (kpc_per_arcsec * kpc_per_arcsec).max(1e-8);
+        let area_arcsec2 = area_kpc2 * inv_kpc_per_arcsec2;
         let mu_mid = fnu_cgs_to_ab_mag(bin_mid_fnu[bi] / area_arcsec2);
 
         radial_bins.push(SpsRadialBin {
@@ -2374,22 +2438,49 @@ fn synthesize_mock_sps_with_stars_timed(
         }
     }
 
-    // Radial gradients over 0.1 - 2.0 R_e (linear fit)
-    let grad_bins: Vec<&SpsRadialBin> = radial_bins
-        .iter()
-        .filter(|b| b.r_over_re >= 0.05 && b.r_over_re <= 2.2)
-        .collect();
-    let gx: Vec<f64> = grad_bins.iter().map(|b| b.r_over_re).collect();
-    let g_log_age: Vec<f64> = grad_bins
-        .iter()
-        .map(|b| b.light_weighted_age_gyr.max(0.005).log10())
-        .collect();
-    let g_feh: Vec<f64> = grad_bins.iter().map(|b| b.fe_h).collect();
-    let g_dn: Vec<f64> = grad_bins.iter().map(|b| b.dn4000).collect();
-
-    let grad_log_age_per_re = linear_slope(&gx, &g_log_age);
-    let grad_feh_per_re = linear_slope(&gx, &g_feh);
-    let grad_dn4000_per_re = linear_slope(&gx, &g_dn);
+    // Radial gradients over 0.05 - 2.2 R_e (zero-allocation linear regression)
+    let mut grad_n = 0usize;
+    let mut sum_x = 0.0;
+    let mut sum_age = 0.0;
+    let mut sum_feh = 0.0;
+    let mut sum_dn = 0.0;
+    for b in &radial_bins {
+        if b.r_over_re >= 0.05 && b.r_over_re <= 2.2 {
+            grad_n += 1;
+            sum_x += b.r_over_re;
+            sum_age += b.light_weighted_age_gyr.max(0.005).log10();
+            sum_feh += b.fe_h;
+            sum_dn += b.dn4000;
+        }
+    }
+    let (grad_log_age_per_re, grad_feh_per_re, grad_dn4000_per_re) = if grad_n >= 2 {
+        let inv_n = 1.0 / grad_n as f64;
+        let xm = sum_x * inv_n;
+        let ym_age = sum_age * inv_n;
+        let ym_feh = sum_feh * inv_n;
+        let ym_dn = sum_dn * inv_n;
+        let mut num_age = 0.0;
+        let mut num_feh = 0.0;
+        let mut num_dn = 0.0;
+        let mut den = 0.0;
+        for b in &radial_bins {
+            if b.r_over_re >= 0.05 && b.r_over_re <= 2.2 {
+                let dx = b.r_over_re - xm;
+                num_age += dx * (b.light_weighted_age_gyr.max(0.005).log10() - ym_age);
+                num_feh += dx * (b.fe_h - ym_feh);
+                num_dn += dx * (b.dn4000 - ym_dn);
+                den += dx * dx;
+            }
+        }
+        if den > 1e-12 {
+            let inv_den = 1.0 / den;
+            (num_age * inv_den, num_feh * inv_den, num_dn * inv_den)
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0, 0.0)
+    };
 
     let indices_intrinsic = compute_lick_indices(&wave, &total_spec_intr);
     let indices_attenuated = compute_lick_indices(&wave, &total_spec_att);
@@ -2401,13 +2492,13 @@ fn synthesize_mock_sps_with_stars_timed(
         .min_by(|a, b| (a.1 - 5500.0).abs().total_cmp(&(b.1 - 5500.0).abs()))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let spec_norm = total_spec_intr[idx_5500].max(1e-30);
+    let inv_spec_norm = 1.0 / total_spec_intr[idx_5500].max(1e-30);
     let spectrum: Vec<SpsSpectrumPoint> = wave
         .iter()
         .enumerate()
         .map(|(i, &lam)| {
-            let fi = total_spec_intr[i] / spec_norm;
-            let fa = total_spec_att[i] / spec_norm;
+            let fi = total_spec_intr[i] * inv_spec_norm;
+            let fa = total_spec_att[i] * inv_spec_norm;
             let tr = if fi > 1e-30 { (fa / fi).clamp(0.0, 1.0) } else { 1.0 };
             SpsSpectrumPoint {
                 wavelength_a: lam,
@@ -3470,5 +3561,126 @@ mod tests {
                 assert!((lo_opt - lo_ref).abs() <= 1e-12 * lo_ref.abs().max(1e-30));
             }
         }
+    }
+
+    #[test]
+    fn wave109d_mock_sps_spectrum_and_lut_golden_parity() {
+        // Verify ssp_mass_to_light_v_from_log_t matches naive 10^powf to <= 1e-12
+        for &(age, feh) in &[(0.005_f64, -1.5_f64), (0.15, -0.3), (2.5, 0.0), (11.0, 0.3)] {
+            let log_t = age.clamp(0.001, 13.5).log10();
+            let opt = ssp_mass_to_light_v_from_log_t(log_t, feh);
+            let log_ml = -0.12 + 0.74 * log_t + 0.035 * log_t * log_t + 0.24 * feh.clamp(-2.0, 0.4);
+            let naive = 10.0_f64.powf(log_ml).clamp(0.015, 12.0);
+            assert!(
+                (opt - naive).abs() <= 1e-12 * naive.abs().max(1.0),
+                "M/L_V mismatch at age={age}, feh={feh}: opt={opt}, naive={naive}"
+            );
+        }
+
+        // Verify gated 4000 A & 3646 A break sigmoids and hoisted CF00 transmission match naive
+        let req = SpsIndicesRequest {
+            age_gyr: 0.008,
+            fe_h: -0.2,
+            tau_v_ism: 0.4,
+            tau_v_bc: 0.9,
+            cf00_power_n: 0.7,
+            include_nebular: true,
+            n_wave: 300,
+        };
+        let res = compute_ssp_indices(&req);
+        assert_eq!(res.spectrum.len(), 300);
+        for pt in &res.spectrum {
+            let trans_ref = charlot_fall_transmission(
+                pt.wavelength_a,
+                req.age_gyr,
+                req.tau_v_ism,
+                req.tau_v_bc,
+                req.cf00_power_n,
+            );
+            assert!(
+                (pt.transmission - trans_ref).abs() <= 1e-12 * trans_ref.abs().max(1.0),
+                "CF00 transmission mismatch at lam={}: opt={}, ref={}",
+                pt.wavelength_a,
+                pt.transmission,
+                trans_ref
+            );
+            assert!(
+                (pt.f_lambda_attenuated - pt.f_lambda_intrinsic * trans_ref).abs()
+                    <= 1e-12 * pt.f_lambda_intrinsic.abs().max(1e-30)
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave109g_mock_sps_golden_parity() {
+        // 1. Symmetric gaussian_kernel_1d + vectorized convolve_gaussian_2d_separable parity
+        let w = 24usize;
+        let h = 20usize;
+        let mut img = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 - 11.5;
+                let dy = y as f64 - 9.5;
+                img[y * w + x] = (-0.08 * (dx * dx + dy * dy)).exp();
+            }
+        }
+        let sigma_px = 1.85_f64;
+        let conv = convolve_gaussian_2d_separable(&img, w, h, sigma_px);
+        let flux_in: f64 = img.iter().sum();
+        let flux_out: f64 = conv.iter().sum();
+        assert!(
+            (flux_out - flux_in).abs() <= 1e-12 * flux_in,
+            "PSF flux conservation violated: in={flux_in} out={flux_out}"
+        );
+        // Verify symmetric kernel matches direct unhoisted formula
+        let k_opt = gaussian_kernel_1d(sigma_px);
+        let radius = (sigma_px * 3.5).ceil().clamp(1.0, 24.0) as usize;
+        let inv_2s2 = 0.5 / (sigma_px * sigma_px);
+        let mut k_ref = Vec::with_capacity(2 * radius + 1);
+        let mut s = 0.0;
+        for i in 0..(2 * radius + 1) {
+            let d = i as f64 - radius as f64;
+            let v = (-d * d * inv_2s2).exp();
+            k_ref.push(v);
+            s += v;
+        }
+        for (a, b) in k_opt.iter().zip(k_ref.iter().map(|v| v / s)) {
+            assert!(
+                (*a - b).abs() <= 1e-12 * b.abs().max(1.0),
+                "gaussian_kernel_1d parity mismatch: {a} vs {b}"
+            );
+        }
+
+        // 2. Verify zero-allocation radial gradients match linear_slope reference
+        let req = MockSpsRequest {
+            image_size: 48,
+            n_radial_bins: 10,
+            ..Default::default()
+        };
+        let res = synthesize_mock_sps(&req, None);
+        let gb: Vec<&SpsRadialBin> = res
+            .radial_bins
+            .iter()
+            .filter(|b| b.r_over_re >= 0.05 && b.r_over_re <= 2.2)
+            .collect();
+        let gx: Vec<f64> = gb.iter().map(|b| b.r_over_re).collect();
+        let g_age: Vec<f64> = gb
+            .iter()
+            .map(|b| b.light_weighted_age_gyr.max(0.005).log10())
+            .collect();
+        let g_feh: Vec<f64> = gb.iter().map(|b| b.fe_h).collect();
+        let g_dn: Vec<f64> = gb.iter().map(|b| b.dn4000).collect();
+
+        let ref_age = linear_slope(&gx, &g_age);
+        let ref_feh = linear_slope(&gx, &g_feh);
+        let ref_dn = linear_slope(&gx, &g_dn);
+        assert!((res.grad_log_age_per_re - ref_age).abs() <= 1e-12 * ref_age.abs().max(1.0));
+        assert!((res.grad_feh_per_re - ref_feh).abs() <= 1e-12 * ref_feh.abs().max(1.0));
+        assert!((res.grad_dn4000_per_re - ref_dn).abs() <= 1e-12 * ref_dn.abs().max(1.0));
+
+        // 3. Verify gated 4000 A / 3646 A break sigmoids across full 1200..60000 A range
+        let wide_wave = vec![1500.0, 2300.0, 3646.0, 3985.0, 5050.0, 5670.0, 12000.0, 45000.0];
+        let fl = ssp_spectrum_flambda(&wide_wave, 1.5, 0.0, false);
+        assert!(fl.iter().all(|v| v.is_finite() && *v > 0.0));
     }
 }

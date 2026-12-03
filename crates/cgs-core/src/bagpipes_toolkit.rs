@@ -18,6 +18,7 @@ use crate::cosmology::{
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{LN_10, PI};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 /// Speed of light in km/s.
 const C_KMS: f64 = 299_792.458;
@@ -638,6 +639,7 @@ struct SspWaveSample {
     g_gband: f64,
     g_mgb: f64,
     g_nad: f64,
+    has_abs_lines: bool,
 }
 
 impl SspWaveSample {
@@ -654,21 +656,99 @@ impl SspWaveSample {
         }
         let lam_um = lambda_a * 1e-4;
         let lam_um2 = lam_um * lam_um;
+        let g_hdelta = gauss(lambda_a, 4101.7, 1.0 / 14.0);
+        let g_hgamma = gauss(lambda_a, 4340.5, 1.0 / 14.0);
+        let g_hbeta = gauss(lambda_a, 4861.3, 1.0 / 15.0);
+        let g_cak = gauss(lambda_a, 3933.7, 1.0 / 11.0);
+        let g_cah = gauss(lambda_a, 3968.5, 1.0 / 11.0);
+        let g_gband = gauss(lambda_a, 4304.0, 1.0 / 15.0);
+        let g_mgb = gauss(lambda_a, 5175.0, 1.0 / 16.0);
+        let g_nad = gauss(lambda_a, 5893.0, 1.0 / 14.0);
+        let has_abs_lines = g_hdelta != 0.0
+            || g_hgamma != 0.0
+            || g_hbeta != 0.0
+            || g_cak != 0.0
+            || g_cah != 0.0
+            || g_gband != 0.0
+            || g_mgb != 0.0
+            || g_nad != 0.0;
         Self {
             below_lyman: lambda_a < 912.0,
             hc_over_k_lam: 1.438_776_9e8 / lambda_a,
             inv_lam_um5: 1.0 / (lam_um2 * lam_um2 * lam_um),
             sigmoid_4000: 1.0 / (1.0 + (-(lambda_a - 3960.0) * (1.0 / 95.0)).exp()),
-            g_hdelta: gauss(lambda_a, 4101.7, 1.0 / 14.0),
-            g_hgamma: gauss(lambda_a, 4340.5, 1.0 / 14.0),
-            g_hbeta: gauss(lambda_a, 4861.3, 1.0 / 15.0),
-            g_cak: gauss(lambda_a, 3933.7, 1.0 / 11.0),
-            g_cah: gauss(lambda_a, 3968.5, 1.0 / 11.0),
-            g_gband: gauss(lambda_a, 4304.0, 1.0 / 15.0),
-            g_mgb: gauss(lambda_a, 5175.0, 1.0 / 16.0),
-            g_nad: gauss(lambda_a, 5893.0, 1.0 / 14.0),
+            g_hdelta,
+            g_hgamma,
+            g_hbeta,
+            g_cak,
+            g_cah,
+            g_gband,
+            g_mgb,
+            g_nad,
+            has_abs_lines,
         }
     }
+}
+
+/// Process-lifetime cache of the invariant Bagpipes rest-frame SED wavelength grid,
+/// precomputed `SspWaveSample` basis, and Case-B nebular continuum wavelength factors.
+struct BagpipesSedGrid {
+    sed_lambda: Vec<f64>,
+    spec_start_idx: usize,
+    spec_end_idx: usize,
+    wave_grid: Vec<SspWaveSample>,
+    neb_cont_factors: Vec<f64>,
+}
+
+fn bagpipes_sed_grid() -> &'static BagpipesSedGrid {
+    static GRID: OnceLock<BagpipesSedGrid> = OnceLock::new();
+    GRID.get_or_init(|| {
+        let mut sed_lambda: Vec<f64> = Vec::with_capacity(585);
+        let n_uv = 100usize;
+        for i in 0..n_uv {
+            let f = i as f64 / n_uv as f64;
+            sed_lambda.push(200.0 * (3400.0 / 200.0_f64).powf(f));
+        }
+        for m in -10..=10 {
+            sed_lambda.push(1215.67 + 2.5 * m as f64);
+        }
+        sed_lambda.sort_by(|a, b| a.total_cmp(b));
+        sed_lambda.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        sed_lambda.retain(|&lam| lam < 3400.0);
+        let spec_start_idx = sed_lambda.len();
+        let n_spec = 381usize;
+        for i in 0..n_spec {
+            let lam = 3400.0 + (7200.0 - 3400.0) * (i as f64 / (n_spec - 1) as f64);
+            sed_lambda.push(lam);
+        }
+        let spec_end_idx = sed_lambda.len();
+        for i in 1..=60 {
+            let f = i as f64 / 60.0;
+            sed_lambda.push(7200.0 * (50_000.0 / 7200.0_f64).powf(f));
+        }
+
+        const INV_4861: f64 = 1.0 / 4861.3;
+        let wave_grid: Vec<SspWaveSample> =
+            sed_lambda.iter().map(|&lam| SspWaveSample::new(lam)).collect();
+        let neb_cont_factors: Vec<f64> = sed_lambda
+            .iter()
+            .map(|&lam| {
+                if lam >= 912.0 {
+                    (lam * INV_4861).powf(-1.4)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        BagpipesSedGrid {
+            sed_lambda,
+            spec_start_idx,
+            spec_end_idx,
+            wave_grid,
+            neb_cont_factors,
+        }
+    })
 }
 
 /// Precomputed age- and metallicity-dependent SSP parameters hoisted outside the wavelength loop.
@@ -754,14 +834,16 @@ impl SspAgeParams {
             f *= self.lyman_scale;
         }
         f *= self.one_minus_break + self.break_amp * w.sigmoid_4000;
-        f *= (1.0 - self.d_hdelta * w.g_hdelta)
-            * (1.0 - self.d_hgamma * w.g_hgamma)
-            * (1.0 - self.d_hbeta * w.g_hbeta)
-            * (1.0 - self.d_cak * w.g_cak)
-            * (1.0 - self.d_cah * w.g_cah)
-            * (1.0 - self.d_gband * w.g_gband)
-            * (1.0 - self.d_mgb * w.g_mgb)
-            * (1.0 - self.d_nad * w.g_nad);
+        if w.has_abs_lines {
+            f *= (1.0 - self.d_hdelta * w.g_hdelta)
+                * (1.0 - self.d_hgamma * w.g_hgamma)
+                * (1.0 - self.d_hbeta * w.g_hbeta)
+                * (1.0 - self.d_cak * w.g_cak)
+                * (1.0 - self.d_cah * w.g_cah)
+                * (1.0 - self.d_gband * w.g_gband)
+                * (1.0 - self.d_mgb * w.g_mgb)
+                * (1.0 - self.d_nad * w.g_nad);
+        }
         f.max(0.0)
     }
 }
@@ -796,7 +878,7 @@ fn convolve_velocity_dispersion_pair(
     for i in 0..n {
         let lam0 = lambda_a[i];
         let sigma_lam = lam0 * frac;
-        let inv_sigma_lam = 1.0 / sigma_lam;
+        let neg_half_inv_sigma2 = -0.5 / (sigma_lam * sigma_lam);
         let cutoff = 3.5 * sigma_lam;
         let min_lam = lam0 - cutoff;
         let max_lam = lam0 + cutoff;
@@ -815,8 +897,8 @@ fn convolve_velocity_dispersion_pair(
         let mut num_b = 0.0;
         let mut den = 0.0;
         for j in lo..hi {
-            let z = (lambda_a[j] - lam0) * inv_sigma_lam;
-            let w = (-0.5 * z * z).exp();
+            let dl = lambda_a[j] - lam0;
+            let w = (dl * dl * neg_half_inv_sigma2).exp();
             num_a += w * flux_a[j];
             num_b += w * flux_b[j];
             den += w;
@@ -1193,43 +1275,18 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         "Star-Forming".to_string()
     };
 
-    // 2. Build broadband rest-frame SED grid (200 A .. 50,000 A) + spectroscopic optical grid (3400 .. 7200 A)
-    // Extending down to 200 A ensures high-z UV filters (e.g. u/g at z = 6..12) remain inside the
-    // modeled rest-frame grid where the 912 A Lyman limit + Madau IGM attenuate them cleanly to ~0.
-    let mut sed_lambda: Vec<f64> = Vec::with_capacity(585);
-    // Log-spaced FUV to optical (200 .. 3400 A, excluding 3400 A endpoint which starts the optical grid)
-    // plus dense local sampling around Ly-alpha (1215.67 A +/- 25 A at 2.5 A spacing) so the
-    // narrow Ly-alpha Gaussian (sigma ~ 5 A) is cleanly resolved.
-    let n_uv = 100usize;
-    for i in 0..n_uv {
-        let f = i as f64 / n_uv as f64;
-        sed_lambda.push(200.0 * (3400.0 / 200.0_f64).powf(f));
-    }
-    for m in -10..=10 {
-        sed_lambda.push(1215.67 + 2.5 * m as f64);
-    }
-    sed_lambda.sort_by(|a, b| a.total_cmp(b));
-    sed_lambda.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
-    sed_lambda.retain(|&lam| lam < 3400.0);
-    // Fine linear grid across optical spectroscopy window (3400 .. 7200 A, 10 A step)
-    let spec_start_idx = sed_lambda.len();
-    let n_spec = 381usize;
-    for i in 0..n_spec {
-        let lam = 3400.0 + (7200.0 - 3400.0) * (i as f64 / (n_spec - 1) as f64);
-        sed_lambda.push(lam);
-    }
-    let spec_end_idx = sed_lambda.len();
-    // Log-spaced NIR to MIR (7300 .. 50,000 A)
-    for i in 1..=60 {
-        let f = i as f64 / 60.0;
-        sed_lambda.push(7200.0 * (50_000.0 / 7200.0_f64).powf(f));
-    }
+    // 2. Reuse cached rest-frame SED grid (200 A .. 50,000 A) + optical spectroscopy window (3400 .. 7200 A)
+    let grid = bagpipes_sed_grid();
+    let sed_lambda = &grid.sed_lambda;
+    let spec_start_idx = grid.spec_start_idx;
+    let spec_end_idx = grid.spec_end_idx;
+    let n_spec = spec_end_idx - spec_start_idx;
+    let wave_grid = &grid.wave_grid;
 
     let n_lam = sed_lambda.len();
     let mut l_young = vec![0.0; n_lam];
     let mut l_old = vec![0.0; n_lam];
     let log_z = req.metallicity_zsun.clamp(0.02, 2.5).log10();
-    let wave_grid: Vec<SspWaveSample> = sed_lambda.iter().map(|&lam| SspWaveSample::new(lam)).collect();
 
     // Integrate sub-10 Myr young stellar population separately so birth-cloud dust_eta always
     // attenuates recent (< 10 Myr) stellar continuum regardless of SFH bin width.
@@ -1301,14 +1358,9 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
 
         let sigma_inst_a = 5.0_f64;
         let neb_cont_pref = l_hb_lsun * 1.2e-4;
-        const INV_4861: f64 = 1.0 / 4861.3;
-        for (k, &lam) in sed_lambda.iter().enumerate() {
+        for (dst, &fac) in l_neb.iter_mut().zip(grid.neb_cont_factors.iter()) {
             // Smooth Case-B nebular continuum (bound-free + free-free; zero below the 912 A Lyman limit)
-            l_neb[k] = if lam >= 912.0 {
-                neb_cont_pref * (lam * INV_4861).powf(-1.4)
-            } else {
-                0.0
-            };
+            *dst = neb_cont_pref * fac;
         }
         let mut line_scratch: Vec<(usize, f64)> = Vec::with_capacity(32);
         let vel_frac = req.velocity_dispersion_kms / C_KMS;
@@ -1316,7 +1368,7 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
             let sigma_vel = lam0 * vel_frac;
             let sigma_lam = (sigma_vel * sigma_vel + sigma_inst_a * sigma_inst_a).sqrt();
             add_normalized_gaussian_line_with_scratch(
-                &sed_lambda,
+                sed_lambda,
                 &mut l_neb,
                 lam0,
                 sigma_lam,
@@ -1326,8 +1378,8 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         }
 
         // Compute rest-frame equivalent widths for H-alpha and [O III] 5007
-        let cont_ha = interp_at(&sed_lambda, &l_old, 6500.0) + interp_at(&sed_lambda, &l_young, 6500.0);
-        let cont_oiii = interp_at(&sed_lambda, &l_old, 5050.0) + interp_at(&sed_lambda, &l_young, 5050.0);
+        let cont_ha = interp_at(sed_lambda, &l_old, 6500.0) + interp_at(sed_lambda, &l_young, 6500.0);
+        let cont_oiii = interp_at(sed_lambda, &l_old, 5050.0) + interp_at(sed_lambda, &l_young, 5050.0);
         if cont_ha > 0.0 {
             ew_halpha = l_ha_lsun / cont_ha;
         }
@@ -1347,15 +1399,22 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let igm_cache = IgmTransmissionCache::new(req.redshift);
     let neg_04_ln10_av = -0.4 * LN_10 * req.av_mag;
     let neg_04_ln10_av_eta = neg_04_ln10_av * req.dust_eta;
+    let eta_is_one = (req.dust_eta - 1.0).abs() == 0.0;
+    let eta_is_two = (req.dust_eta - 2.0).abs() == 0.0;
 
     for k in 0..n_lam {
         let lam = sed_lambda[k];
         let (att_ism, att_bc) = if req.av_mag > 0.0 {
             let a_ratio = dust_cache.eval(lam);
-            (
-                (neg_04_ln10_av * a_ratio).exp(),
-                (neg_04_ln10_av_eta * a_ratio).exp(),
-            )
+            let ism = (neg_04_ln10_av * a_ratio).exp();
+            let bc = if eta_is_one {
+                ism
+            } else if eta_is_two {
+                ism * ism
+            } else {
+                (neg_04_ln10_av_eta * a_ratio).exp()
+            };
+            (ism, bc)
         } else {
             (1.0, 1.0)
         };
@@ -1387,17 +1446,16 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     // f_nu_obs = f_lambda_obs * lambda_obs^2 / c_A                   [erg / s / cm^2 / Hz]
     // 1 uJy = 1e-29 erg / s / cm^2 / Hz
     let dl_cm = dl_mpc * MPC_CM;
-    let flux_prefactor = L_SUN_ERG_S / (4.0 * PI * dl_cm * dl_cm * (1.0 + req.redshift));
+    let one_plus_z = 1.0 + req.redshift;
+    let flux_prefactor = L_SUN_ERG_S / (4.0 * PI * dl_cm * dl_cm * one_plus_z);
+    let ujy_scale = flux_prefactor * (one_plus_z * one_plus_z) * (1e29 / C_ANGSTROM_S);
     let to_ujy = |l_lam: f64, lam_rest_a: f64| -> f64 {
-        let lam_obs_a = lam_rest_a * (1.0 + req.redshift);
-        let f_lam_obs = l_lam * flux_prefactor;
-        let f_nu_cgs = f_lam_obs * (lam_obs_a * lam_obs_a) / C_ANGSTROM_S;
-        (f_nu_cgs * 1e29).max(0.0)
+        (l_lam * (lam_rest_a * lam_rest_a) * ujy_scale).max(0.0)
     };
 
     // Compute spectroscopic diagnostics (Dn4000, H-delta_A, UV beta slope)
-    let f_blue_4000 = mean_in_range(&sed_lambda, &l_attenuated, 3850.0, 3950.0);
-    let f_red_4000 = mean_in_range(&sed_lambda, &l_attenuated, 4000.0, 4100.0);
+    let f_blue_4000 = mean_in_range(sed_lambda, &l_attenuated, 3850.0, 3950.0);
+    let f_red_4000 = mean_in_range(sed_lambda, &l_attenuated, 4000.0, 4100.0);
     let dn4000 = if f_blue_4000 > 0.0 {
         // Convert f_lambda ratio to f_nu ratio: (lam_red / lam_blue)^2
         ((f_red_4000 / f_blue_4000) * (4050.0 / 3900.0_f64).powi(2)).clamp(0.8, 3.2)
@@ -1405,16 +1463,16 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         1.5
     };
     let hdelta_cont = 0.5
-        * (mean_in_range(&sed_lambda, &l_attenuated, 4041.6, 4079.75)
-            + mean_in_range(&sed_lambda, &l_attenuated, 4128.5, 4161.0));
-    let hdelta_line = mean_in_range(&sed_lambda, &l_attenuated, 4083.5, 4122.25);
+        * (mean_in_range(sed_lambda, &l_attenuated, 4041.6, 4079.75)
+            + mean_in_range(sed_lambda, &l_attenuated, 4128.5, 4161.0));
+    let hdelta_line = mean_in_range(sed_lambda, &l_attenuated, 4083.5, 4122.25);
     let hdelta_a = if hdelta_cont > 0.0 {
         ((1.0 - hdelta_line / hdelta_cont) * (4122.25 - 4083.5)).clamp(-8.0, 14.0)
     } else {
         0.0
     };
-    let f_1500 = interp_at(&sed_lambda, &l_attenuated, 1500.0).max(1e-30);
-    let f_2500 = interp_at(&sed_lambda, &l_attenuated, 2500.0).max(1e-30);
+    let f_1500 = interp_at(sed_lambda, &l_attenuated, 1500.0).max(1e-30);
+    let f_2500 = interp_at(sed_lambda, &l_attenuated, 2500.0).max(1e-30);
     let uv_beta_slope = ((f_2500 / f_1500).ln() / (2500.0 / 1500.0_f64).ln()).clamp(-3.0, 3.5);
 
     // 7. Build spectroscopic output array with deterministic mock noise
@@ -2199,5 +2257,49 @@ mod tests {
         assert!(res.python_script.contains("fit_instructions[\"dblplaw\"] = dblplaw"));
         assert!(res.python_script.contains("fit_instructions[\"dust\"] = dust"));
         assert!(res.python_script.contains("fit_instructions[\"nebular\"] = nebular"));
+    }
+
+    #[test]
+    fn test_wave109g_bagpipes_golden_parity() {
+        let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1.0e-30) };
+
+        // 1. Verify cached BagpipesSedGrid neb_cont_factors and SspWaveSample::has_abs_lines parity
+        let grid = bagpipes_sed_grid();
+        assert_eq!(grid.sed_lambda.len(), grid.wave_grid.len());
+        assert_eq!(grid.sed_lambda.len(), grid.neb_cont_factors.len());
+        for (i, &lam) in grid.sed_lambda.iter().enumerate() {
+            let ref_fac = if lam >= 912.0 {
+                (lam / 4861.3).powf(-1.4)
+            } else {
+                0.0
+            };
+            assert!(
+                rel(grid.neb_cont_factors[i], ref_fac) <= 1.0e-12,
+                "neb_cont_factors parity mismatch at lam={lam}"
+            );
+            let w = &grid.wave_grid[i];
+            let p = SspAgeParams::new(0.85, -0.2);
+            let got = p.eval(w);
+            let ref_val = ssp_l_lambda_per_msun(lam, 0.85, 10.0_f64.powf(-0.2));
+            assert!(
+                rel(got, ref_val) <= 1.0e-12,
+                "SspAgeParams::eval parity mismatch at lam={lam}: got={got} vs ref={ref_val}"
+            );
+        }
+
+        // 2. Verify dust_eta == 2.0 fast path (ism * ism) matches exp(-0.4*ln10*Av*2*A) to <= 1e-12
+        let mut req_eta2 = BagpipesRunRequest::preset("star_forming_z2");
+        req_eta2.dust_eta = 2.0;
+        let res_eta2 = run_bagpipes_studio(&req_eta2);
+        let mut req_eta2_eps = req_eta2.clone();
+        req_eta2_eps.dust_eta = 2.0 + 1e-14;
+        let res_eta2_eps = run_bagpipes_studio(&req_eta2_eps);
+        for (a, b) in res_eta2.spectrum.iter().zip(res_eta2_eps.spectrum.iter()) {
+            assert!(
+                rel(a.flux_model_ujy, b.flux_model_ujy) <= 1.0e-12,
+                "dust_eta=2 fast path mismatch at lam={}",
+                a.lambda_rest_a
+            );
+        }
     }
 }

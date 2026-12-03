@@ -524,6 +524,15 @@ fn apply_modes_overlay(
     response
 }
 
+fn sanitize_executable_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "python3".to_string()
+    } else {
+        crate::security::sanitized_path_label(Path::new(trimmed))
+    }
+}
+
 fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     let default_exts: Vec<String> = vec![
         ".fits".to_string(),
@@ -588,7 +597,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     BackendsStatusResponse {
         ok: true,
         python_version: "unknown".to_string(),
-        python_executable: py_bin.to_string(),
+        python_executable: sanitize_executable_label(py_bin),
         env_type: "system".to_string(),
         env_name: None,
         probe_duration_ms: 0,
@@ -658,24 +667,31 @@ async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse
     {
         Ok(out) if out.status.success() && !out.stdout_truncated => {
             match serde_json::from_slice::<ProbeScriptPayload>(&out.stdout) {
-                Ok(parsed) => (
-                    BackendsStatusResponse {
-                        ok: true,
-                        python_version: parsed.python_version,
-                        python_executable: parsed.python_executable,
-                        env_type: parsed.env_type,
-                        env_name: parsed.env_name,
-                        probe_duration_ms: parsed.probe_duration_ms,
-                        probe_cached: false,
-                        probe_error: None,
-                        total_packages: parsed.total_packages,
-                        installed_packages: parsed.installed_packages,
-                        toolkit_count: parsed.toolkit_count,
-                        modes: BTreeMap::new(),
-                        packages: parsed.packages,
-                    },
-                    true,
-                ),
+                Ok(mut parsed) => {
+                    for pkg in &mut parsed.packages {
+                        if let Some(raw_bin) = pkg.binary_path.as_deref() {
+                            pkg.binary_path = Some(sanitize_executable_label(raw_bin));
+                        }
+                    }
+                    (
+                        BackendsStatusResponse {
+                            ok: true,
+                            python_version: parsed.python_version,
+                            python_executable: sanitize_executable_label(&parsed.python_executable),
+                            env_type: parsed.env_type,
+                            env_name: parsed.env_name,
+                            probe_duration_ms: parsed.probe_duration_ms,
+                            probe_cached: false,
+                            probe_error: None,
+                            total_packages: parsed.total_packages,
+                            installed_packages: parsed.installed_packages,
+                            toolkit_count: parsed.toolkit_count,
+                            modes: BTreeMap::new(),
+                            packages: parsed.packages,
+                        },
+                        true,
+                    )
+                }
                 Err(err) => (
                     fallback_status(&py_bin, format!("Failed to parse backend probe JSON: {err}")),
                     false,
@@ -709,13 +725,16 @@ async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse
             ),
             false,
         ),
-        Err(BoundedCommandError::Spawn(err)) => (
-            fallback_status(
-                &py_bin,
-                format!("Failed to launch Python interpreter ({py_bin}): {err}"),
-            ),
-            false,
-        ),
+        Err(BoundedCommandError::Spawn(err)) => {
+            let py_label = sanitize_executable_label(&py_bin);
+            (
+                fallback_status(
+                    &py_label,
+                    format!("Failed to launch Python interpreter ({py_label}): {err}"),
+                ),
+                false,
+            )
+        }
         Err(BoundedCommandError::Io(err)) => (
             fallback_status(&py_bin, format!("Backend probe I/O error: {err}")),
             false,
@@ -1324,6 +1343,26 @@ mod tests {
         assert_eq!(yt_after.mode, BackendExecutionMode::Preview);
         assert_eq!(yt_after.effective_mode, "preview");
         assert_eq!(yt_after.engine, "builtin_rust");
+    }
+
+    #[test]
+    fn audit66a_05_redacts_raw_executable_and_binary_paths() {
+        assert_eq!(
+            sanitize_executable_label("/home/secret_user/miniconda3/envs/astro/bin/python3.11"),
+            "python3.11"
+        );
+        assert_eq!(
+            sanitize_executable_label("/opt/private/cloudy/source/cloudy.exe"),
+            "cloudy.exe"
+        );
+        assert_eq!(sanitize_executable_label("   "), "python3");
+
+        let fb = fallback_status(
+            "/home/secret_user/.venv/bin/python3",
+            "probe failed".to_string(),
+        );
+        assert_eq!(fb.python_executable, "python3");
+        assert!(!fb.python_executable.contains("secret_user"));
     }
 
     #[tokio::test]
