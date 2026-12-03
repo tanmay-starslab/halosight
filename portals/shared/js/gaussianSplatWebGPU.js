@@ -56,8 +56,9 @@ const MIN_EIGENVALUE: f32 = 1e-8;
 const INVALID_SORT_KEY: u32 = 0xffffffffu;
 const INVALID_SPLAT_INDEX: u32 = 0xffffffffu;
 
-// 64-byte aligned 3D Gaussian record matching CGSSPLT1 binary payload byte-for-byte
-// (16 x f32 scalars avoid WGSL vec3 16-byte alignment padding drift).
+// 64-byte aligned 3D Gaussian GPU record (16 x f32 scalars avoid WGSL vec3
+// 16-byte alignment padding drift). Carries physical weight and opacityKappa
+// for exact Beer-Lambert optical depth tau = kappa * w * G.
 struct AstroGaussianSplat {
   px: f32,
   py: f32,
@@ -74,7 +75,7 @@ struct AstroGaussianSplat {
   b: f32,
   a: f32,
   weight: f32,
-  importance: f32,
+  opacityKappa: f32,
 };
 
 // 64-byte aligned projected 2D EWA splat consumed by ASTRO_SPLAT_RENDER_WGSL.
@@ -181,7 +182,8 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
     !isFiniteF32(s.qy) ||
     !isFiniteF32(s.qz) ||
     !isFiniteF32(s.qw) ||
-    !isFiniteF32(s.weight)
+    !isFiniteF32(s.weight) ||
+    !isFiniteF32(s.opacityKappa)
   ) {
     writeCulledSplat(idx);
     return;
@@ -293,12 +295,19 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
     return;
   }
 
-  // Exact retained-mass renormalization inside sigmaRadius truncation disk
+  // Exact retained-mass renormalization inside sigmaRadius truncation disk.
+  // In optically-thin mode (u.mode == 0u): flux = w * truncNorm * G.
+  // In Beer-Lambert mode (u.mode != 0u): optical depth tau = kappa * w * truncNorm * G.
   let r2 = sigmaRadius * sigmaRadius;
   let retainedMass = max(1e-6, 1.0 - exp(-0.5 * r2));
   let norm2D = 1.0 / (TWO_PI * sqrt(det));
   let truncNorm = norm2D / retainedMass;
-  let renormalizedFluxWeight = max(0.0, s.weight) * truncNorm;
+  let effectiveWeight = select(
+    max(0.0, s.weight),
+    max(0.0, s.weight) * max(0.0, s.opacityKappa),
+    u.mode != 0u
+  );
+  let renormalizedFluxWeight = effectiveWeight * truncNorm;
 
   // Remap OpenGL/WebGL [-1, 1] NDC depth to WebGPU [0, 1] clip-space depth so
   // shared projection matrices never clip near-half splats where z_ndc < 0.
@@ -584,7 +593,7 @@ export function packSplatsToWebGPUStorageBuffer(splatData) {
   const quaternions = splatData.quaternions;
   const colors = splatData.colors;
   const weights = splatData.weights;
-  const importances = splatData.importances;
+  const opacityKappas = splatData.opacityKappas;
 
   for (let i = 0; i < count; i++) {
     const fOff = i * 16;
@@ -610,7 +619,7 @@ export function packSplatsToWebGPUStorageBuffer(splatData) {
     out[fOff + 13] = colors ? Number(colors[p4 + 3]) : 1;
 
     out[fOff + 14] = weights ? Number(weights[i]) : 1;
-    out[fOff + 15] = importances ? Number(importances[i]) : out[fOff + 14];
+    out[fOff + 15] = opacityKappas != null ? Number(opacityKappas[i]) : 1;
   }
 
   return { count, buffer: out, byteLength: out.byteLength };

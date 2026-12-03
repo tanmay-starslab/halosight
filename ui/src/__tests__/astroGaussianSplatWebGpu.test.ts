@@ -841,4 +841,36 @@ describe('Wave 96B Astro-3DGS WebGPU WGSL Compute Pipeline & WebGL2 Fallback', (
     assert.equal(fallbackDestroy, 1, 'validation fallback must destroy leaked GPUDevice');
     backend2.dispose();
   });
+
+  test('Beer-Lambert WebGPU storage buffer and WGSL compute shader carry opacity_kappa into tau = kappa * w * G', () => {
+    const packed = packCgsSplats([
+      {
+        position: [0, 0, -10],
+        scale: [1, 1, 1],
+        weight: 100.0,
+        opacityKappa: 0.0,
+        phase: 2,
+      },
+      {
+        position: [1, 0, -12],
+        scale: [1, 1, 1],
+        weight: 50.0,
+        opacityKappa: 1.0e-7,
+        phase: 2,
+      },
+    ]);
+    const gpuBuf = packSplatsToWebGPUStorageBuffer(packed);
+    assert.equal(gpuBuf.count, 2);
+    // Record 0 (weight 100) has kappa = 0.0; Record 1 (weight 50) has kappa = 1e-7
+    assert.equal(gpuBuf.buffer[14], 100.0);
+    assert.equal(gpuBuf.buffer[15], 0.0);
+    assert.equal(gpuBuf.buffer[16 + 14], 50.0);
+    assert.ok(Math.abs(gpuBuf.buffer[16 + 15] - 1.0e-7) < 1e-12);
+
+    // WGSL compute shader validates opacityKappa and scales effectiveWeight in Beer-Lambert mode
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('opacityKappa: f32'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('!isFiniteF32(s.opacityKappa)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('max(0.0, s.weight) * max(0.0, s.opacityKappa)'));
+    assert.ok(ASTRO_SPLAT_PROJECT_WGSL.includes('u.mode != 0u'));
+  });
 });

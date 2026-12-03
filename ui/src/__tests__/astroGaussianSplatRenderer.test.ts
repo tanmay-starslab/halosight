@@ -526,4 +526,16 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
       focal: [640, 640],
     }), /disposed/i);
   });
+
+  test('Beer-Lambert WebGL2 shaders carry opacity_kappa into optical depth tau = kappa * w * G', () => {
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('layout(location = 6) in float aSplatOpacity;'));
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('isnan(aSplatOpacity) || isinf(aSplatOpacity)'));
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('vOpacity = aSplatOpacity;'));
+    assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('in float vOpacity;'));
+    assert.ok(
+      ASTRO_SPLAT_FRAGMENT_SHADER.includes(
+        'float tau = max(0.0, vWeight) * max(0.0, vOpacity) * truncNorm * g;',
+      ),
+    );
+  });
 });
