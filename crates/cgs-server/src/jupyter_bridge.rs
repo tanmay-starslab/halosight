@@ -1787,63 +1787,137 @@ mod tests {
             return;
         }
 
-        let pid_file = std::env::temp_dir().join(format!(
-            "cgs-py-grandchild-pid-{}.txt",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let pid_file_str = pid_file.display().to_string();
-        let code = format!(
-            "import subprocess, sys, time\n\
-             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
-             f = open({pid_file_str:?}, 'w')\n\
-             f.write(str(p.pid))\n\
-             f.close()\n\
-             time.sleep(60)\n"
-        );
-        let payload = serde_json::json!({
-            "code": code,
-            "timeout_secs": 3
-        });
         let app = build_router(state);
-        let started = Instant::now();
-        let resp = tokio::time::timeout(
-            Duration::from_secs(10),
-            app.oneshot(
+
+        // Warm up Python + harness imports (including matplotlib on NFS) and measure
+        // actual startup latency so the timeout budget adapts cleanly without slowing
+        // down fast local SSD runs.
+        let warmup_started = Instant::now();
+        let warmup_payload = serde_json::json!({
+            "code": "pass\n",
+            "timeout_secs": MAX_CELL_TIMEOUT_SECS
+        });
+        let warmup_resp = tokio::time::timeout(
+            Duration::from_secs(MAX_CELL_TIMEOUT_SECS + 8),
+            app.clone().oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/notebook/execute")
                     .header("content-type", "application/json")
-                    .body(Body::from(payload.to_string()))
+                    .body(Body::from(warmup_payload.to_string()))
                     .unwrap(),
             ),
         )
         .await
-        .expect("handler must not hang waiting on grandchild pipe write ends")
+        .expect("warmup python cell should complete within timeout")
         .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(warmup_resp.status(), StatusCode::OK);
+        let warmup_bytes = warmup_resp.into_body().collect().await.unwrap().to_bytes();
+        let warmup_exec: NotebookExecuteResponse = serde_json::from_slice(&warmup_bytes).unwrap();
         assert!(
-            started.elapsed() < Duration::from_secs(9),
-            "timeout handler took too long: {:?}",
-            started.elapsed()
+            warmup_exec.ok,
+            "warmup python cell failed: stderr={}",
+            warmup_exec.stderr
         );
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
-        assert!(exec.timed_out, "expected timed_out=true, stderr={}", exec.stderr);
-        assert!(!exec.ok);
+        let warmup_secs = warmup_started.elapsed().as_secs_f64();
 
-        let raw_pid = std::fs::read_to_string(&pid_file)
-            .expect("grandchild pid file should have been written before timeout");
-        let bg_pid: i32 = raw_pid.trim().parse().expect("valid grandchild pid");
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Give Python + harness startup at least 2x measured warm-up plus a 2s margin
+        // so the grandchild reliably spawns and atomically publishes its PID file before
+        // timeout, while keeping fast SSD runs at ~3s.
+        let initial_timeout_secs =
+            ((warmup_secs * 2.0).ceil() as u64 + 2).clamp(3, MAX_CELL_TIMEOUT_SECS);
+        let mut timeout_attempts = vec![initial_timeout_secs];
+        if initial_timeout_secs < MAX_CELL_TIMEOUT_SECS {
+            timeout_attempts.push(MAX_CELL_TIMEOUT_SECS);
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid_file = std::env::temp_dir().join(format!("cgs-py-grandchild-pid-{nonce}.txt"));
+        let pid_file_tmp =
+            std::env::temp_dir().join(format!("cgs-py-grandchild-pid-{nonce}.txt.tmp"));
+        let pid_file_str = pid_file.display().to_string();
+        let pid_file_tmp_str = pid_file_tmp.display().to_string();
+        let code = format!(
+            "import os, subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+             tmp = {pid_file_tmp_str:?}\n\
+             f = open(tmp, 'w')\n\
+             f.write(str(p.pid))\n\
+             f.flush()\n\
+             f.close()\n\
+             os.replace(tmp, {pid_file_str:?})\n\
+             time.sleep(60)\n"
+        );
+
+        let mut observed_pid: Option<i32> = None;
+        let mut last_stderr = String::new();
+        for timeout_secs in timeout_attempts {
+            let _ = std::fs::remove_file(&pid_file);
+            let _ = std::fs::remove_file(&pid_file_tmp);
+
+            let payload = serde_json::json!({
+                "code": code,
+                "timeout_secs": timeout_secs
+            });
+            let started = Instant::now();
+            let resp = tokio::time::timeout(
+                Duration::from_secs(timeout_secs + 8),
+                app.clone().oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/notebook/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("handler must not hang waiting on grandchild pipe write ends")
+            .unwrap();
+
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(
+                started.elapsed() < Duration::from_secs(timeout_secs + 6),
+                "timeout handler took too long ({:?} for timeout_secs={timeout_secs})",
+                started.elapsed()
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let exec: NotebookExecuteResponse = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                exec.timed_out,
+                "expected timed_out=true, stderr={}",
+                exec.stderr
+            );
+            assert!(!exec.ok);
+            last_stderr = exec.stderr;
+
+            if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+                let bg_pid: i32 = raw_pid.trim().parse().expect("valid grandchild pid");
+                observed_pid = Some(bg_pid);
+                break;
+            }
+        }
+
+        let _ = std::fs::remove_file(&pid_file);
+        let _ = std::fs::remove_file(&pid_file_tmp);
+
+        let bg_pid = observed_pid.unwrap_or_else(|| {
+            panic!(
+                "grandchild pid file should have been written before timeout (warmup={warmup_secs:.2}s, stderr={last_stderr})"
+            )
+        });
+
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while pid_is_alive(bg_pid) && Instant::now() < reap_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         assert!(
             !pid_is_alive(bg_pid),
             "grandchild pid {bg_pid} survived process-group SIGKILL on timeout"
         );
-        let _ = std::fs::remove_file(&pid_file);
     }
 
     #[tokio::test]
