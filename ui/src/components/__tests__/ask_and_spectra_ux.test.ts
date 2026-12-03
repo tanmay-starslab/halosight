@@ -253,9 +253,10 @@ describe('Wave 14 Core UI XSS, accessibility, and lifecycle invariants', () => {
       spectraSrc.includes('this.subsetContribBadgeEl.replaceChildren(swatchEl, labelEl, clearBtn);'),
       'syncSubsetContribBadge must build DOM nodes safely without innerHTML',
     );
+    const finderSrc = src('components/spectra/sightlineFinderTools.ts');
     assert.ok(
-      spectraSrc.includes('${escapeHtml(formatCompactRayId(row.id))}'),
-      'renderSightlineFinderList must escape formatCompactRayId(row.id)',
+      finderSrc.includes('${escapeHtml(formatCompactRayId(row.id))}'),
+      'renderSightlineFinderRowsDom must escape formatCompactRayId(row.id)',
     );
     assert.ok(
       !spectraSrc.includes("document.addEventListener('click'"),

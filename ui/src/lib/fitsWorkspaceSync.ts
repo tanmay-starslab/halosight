@@ -1,5 +1,21 @@
 import type { MapRenderBody } from './mapRequest';
+import type { Volume2DDisplayMode } from './volume2dProjection';
 import type { FieldId, RayGeometry, ScaleId } from '../types';
+import {
+  MAP_2D_FIELDS,
+  MAP_2D_FIELD_BY_ID,
+  mapStoreFieldTo2DField,
+  type Map2DFieldId,
+  type Map2DFieldMeta,
+} from './fitsFieldMeta';
+
+export {
+  MAP_2D_FIELDS,
+  MAP_2D_FIELD_BY_ID,
+  mapStoreFieldTo2DField,
+  type Map2DFieldId,
+  type Map2DFieldMeta,
+};
 
 export type Map2DAxisId = 'xy' | 'xz' | 'yz';
 
@@ -14,54 +30,6 @@ export const MAP_2D_AXES: readonly Map2DAxisMeta[] = [
   { id: 'xz', label: 'XZ (Edge-On)', shortLabel: 'XZ' },
   { id: 'yz', label: 'YZ (Side)', shortLabel: 'YZ' },
 ] as const;
-
-export type Map2DFieldId =
-  | 'nH'
-  | 'HI'
-  | 'OVI'
-  | 'MgII'
-  | 'CIV'
-  | 'OVII'
-  | 'OVIII'
-  | 'T'
-  | 'Z'
-  | 'Pth'
-  | 'K'
-  | 'vel_los'
-  | 'velsigma_los';
-
-export interface Map2DFieldMeta {
-  id: Map2DFieldId;
-  label: string;
-  unit: string;
-  extensive: boolean;
-  signed?: boolean;
-}
-
-export const MAP_2D_FIELDS: readonly Map2DFieldMeta[] = [
-  { id: 'nH', label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'HI', label: 'H I Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'OVI', label: 'O VI Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'MgII', label: 'Mg II Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'CIV', label: 'C IV Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'OVII', label: 'O VII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'OVIII', label: 'O VIII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'T', label: 'Temperature', unit: 'log₁₀(K)', extensive: false },
-  { id: 'Z', label: 'Metallicity', unit: 'log₁₀(Z/Z☉)', extensive: false },
-  { id: 'Pth', label: 'Thermal Pressure', unit: 'log₁₀(K cm⁻³)', extensive: false },
-  { id: 'K', label: 'Gas Entropy', unit: 'log₁₀(K cm²)', extensive: false },
-  { id: 'vel_los', label: 'Velocity LOS', unit: 'km/s', extensive: false, signed: true },
-  { id: 'velsigma_los', label: 'LOS Dispersion', unit: 'km/s', extensive: false },
-] as const;
-
-export const MAP_2D_FIELD_BY_ID: Readonly<Record<Map2DFieldId, Map2DFieldMeta>> =
-  MAP_2D_FIELDS.reduce(
-    (acc, item) => {
-      acc[item.id] = item;
-      return acc;
-    },
-    {} as Record<Map2DFieldId, Map2DFieldMeta>,
-  );
 
 const SUPERSCRIPT_MAP: Record<string, string> = {
   '-': '⁻',
@@ -172,8 +140,8 @@ export function mapIonToStoreField(ionCandidate: string): FieldId | null {
   return null;
 }
 
-/** Map a 3D View `FieldId` to the closest supported backend 2D projection field. */
-export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
+/** Map a 2D Maps `Map2DFieldId` to the corresponding 3D volume cube `FieldId`, or `null` if unavailable as a 3D cube. */
+export function map2DFieldToVolumeField(field: Map2DFieldId): FieldId | null {
   switch (field) {
     case 'nH':
     case 'HI':
@@ -187,19 +155,19 @@ export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
     case 'Pth':
     case 'K':
       return field;
-    case 'EM':
-      return 'OVII';
-    case 'tcool':
-      return 'T';
-    case 'Mach':
-      return 'velsigma_los';
-    case 'NeVIII':
-      return 'OVI';
     default:
-      return 'nH';
+      return null;
   }
 }
 
+/** Resolve the physical display unit for a volume-derived 2D map given field and `yt` mode. */
+export function getVolume2DUnit(field: Map2DFieldId, mode: Volume2DDisplayMode): string {
+  const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
+  if (meta.extensive) {
+    return mode === 'column' ? 'log₁₀(cm⁻²)' : 'log₁₀(cm⁻³)';
+  }
+  return meta.unit;
+}
 export function isMap2DAxisId(raw: string): raw is Map2DAxisId {
   return raw === 'xy' || raw === 'xz' || raw === 'yz';
 }
@@ -216,12 +184,23 @@ export function buildLive2DMapRequest(
   nPix = 256,
   widthRvir = 2.0,
   isLocalSnapshot = false,
+  ytMode?: Volume2DDisplayMode,
 ): MapRenderBody {
   const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
   const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
+  let method: MapRenderBody['method'] = meta.extensive ? 'column' : 'weighted';
+  if (ytMode === 'slice') {
+    method = 'slice';
+  } else if (ytMode === 'density_weighted') {
+    method = 'weighted';
+  } else if (ytMode === 'max') {
+    method = 'maxip';
+  } else if (ytMode === 'column') {
+    method = meta.extensive ? 'column' : 'weighted';
+  }
   return {
     field: meta.id,
-    method: meta.extensive ? 'column' : 'weighted',
+    method,
     weight: 'mass',
     view: axis,
     width_rvir: Math.min(20, Math.max(0.05, widthRvir)),
@@ -372,7 +351,12 @@ export function projectRayTo2DMap(
   };
 }
 
-export type Map2DDataSource = 'live-backend' | 'backend-demo' | 'procedural-fallback' | 'local-fits';
+export type Map2DDataSource =
+  | 'volume-cube'
+  | 'live-backend'
+  | 'backend-demo'
+  | 'procedural-fallback'
+  | 'local-fits';
 
 export interface Live2DSyncSnapshot {
   syncWith3D: boolean;

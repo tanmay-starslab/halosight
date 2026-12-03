@@ -32,6 +32,7 @@
 use crate::snapshot::GasSnapshot;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -785,6 +786,7 @@ fn cooling_function_cgs(temp_k: f64, z_zsun: f64) -> f64 {
 }
 
 /// NFW enclosed mass $M_{\rm enc}(r)$ [Msun] for concentration $c_{200}$ estimated from $M_{200c}$.
+#[cfg_attr(not(test), allow(dead_code))]
 fn nfw_enclosed_mass_msun(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
     let log_m12 = (m200c_msun.max(1.0e8) / 1.0e12).log10();
     let c200 = (10.0_f64.powf(0.905 - 0.101 * log_m12)).clamp(4.0, 18.0);
@@ -794,16 +796,47 @@ fn nfw_enclosed_mass_msun(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
     m200c_msun * (f(x) / f(c200).max(1.0e-6))
 }
 
+/// Precomputed NFW + Hernquist potential parameters invariant across radial shells.
+#[derive(Clone, Copy)]
+struct NfwPotentialCache {
+    m200c_over_fc: f64,
+    inv_r_s: f64,
+    m_star_msun: f64,
+    a_kpc: f64,
+}
+
+impl NfwPotentialCache {
+    #[inline]
+    fn new(m200c_msun: f64, r200c_kpc: f64, m_star_msun: f64) -> Self {
+        let log_m12 = (m200c_msun.max(1.0e8) * 1.0e-12).log10();
+        let c200 = (10.0_f64.powf(0.905 - 0.101 * log_m12)).clamp(4.0, 18.0);
+        let r_s = (r200c_kpc / c200).max(0.5);
+        let f_c = (1.0 + c200).ln() - c200 / (1.0 + c200);
+        Self {
+            m200c_over_fc: m200c_msun / f_c.max(1.0e-6),
+            inv_r_s: 1.0 / r_s,
+            m_star_msun,
+            a_kpc: (0.015 * r200c_kpc).clamp(1.0, 5.0),
+        }
+    }
+
+    #[inline]
+    fn free_fall_time_myr(self, r_kpc: f64) -> f64 {
+        let x = (r_kpc * self.inv_r_s).max(1.0e-4);
+        let m_dm = self.m200c_over_fc * (x.ln_1p() - x / (1.0 + x));
+        let frac = r_kpc / (r_kpc + self.a_kpc);
+        let m_bary = self.m_star_msun * frac * frac;
+        let m_tot_g = (m_dm + m_bary).max(1.0e7) * MSUN_G;
+        let r_cm = (r_kpc * KPC_CM).max(1.0e19);
+        let g_cgs = G_CGS * m_tot_g / (r_cm * r_cm);
+        ((2.0 * r_cm / g_cgs).sqrt()) * (1.0 / MYR_S)
+    }
+}
+
 /// Free-fall time $t_{\rm ff}(r) = \sqrt{2 r / g(r)}$ [Myr] including central galaxy baryonic potential.
+#[cfg_attr(not(test), allow(dead_code))]
 fn free_fall_time_myr(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64, m_star_msun: f64) -> f64 {
-    let m_dm = nfw_enclosed_mass_msun(r_kpc, m200c_msun, r200c_kpc);
-    // Hernquist bulge/disk stellar potential (a = 3 kpc)
-    let a_kpc = (0.015 * r200c_kpc).clamp(1.0, 5.0);
-    let m_bary = m_star_msun * (r_kpc / (r_kpc + a_kpc)).powi(2);
-    let m_tot_g = (m_dm + m_bary).max(1.0e7) * MSUN_G;
-    let r_cm = (r_kpc * KPC_CM).max(1.0e19);
-    let g_cgs = G_CGS * m_tot_g / (r_cm * r_cm);
-    ((2.0 * r_cm / g_cgs).sqrt()) / MYR_S
+    NfwPotentialCache::new(m200c_msun, r200c_kpc, m_star_msun).free_fall_time_myr(r_kpc)
 }
 
 // ---------------------------------------------------------------------------
@@ -880,25 +913,34 @@ fn build_preset_background(
     let mut b_ug = Vec::with_capacity(r_kpc.len());
     let mut v_adv_kms = Vec::with_capacity(r_kpc.len());
 
+    let inv_r_core = 1.0 / preset.r_core_kpc.max(0.5);
+    let beta_exp = -1.5 * preset.beta_slope;
+    let inv_r200c_half = 0.5 / preset.r200c_kpc.max(20.0);
+    let inv_nh0 = 1.0 / preset.nh0_cm3.max(1.0e-6);
+    let inv_r_decel = 1.0 / (0.65 * preset.r200c_kpc.max(30.0));
+    let p_th_scale = XTOT_FULLY_IONIZED * K_B_CGS;
+    let b_cap_scale = 8.0 * PI / 30.0;
+
     for &r in &r_kpc {
         // Beta-model halo density profile + smooth inner disk transition
-        let x = r / preset.r_core_kpc.max(0.5);
-        let nh = (preset.nh0_cm3 * (1.0 + x * x).powf(-1.5 * preset.beta_slope)).max(1.0e-6);
+        let x = r * inv_r_core;
+        let nh = (preset.nh0_cm3 * (1.0 + x * x).powf(beta_exp)).max(1.0e-6);
         let ne = nh * XE_FULLY_IONIZED;
         // Gently declining halo temperature profile T(r) ~ T_vir * (1 + r/r_vir)^-0.35
         let t_k = (preset.t_vir_k
-            * (1.0 + 0.5 * r / preset.r200c_kpc.max(20.0)).powf(-0.42)
-            * (0.65 + 0.35 * (r / 4.0).min(1.0)))
+            * (1.0 + r * inv_r200c_half).powf(-0.42)
+            * (0.65 + 0.35 * (r * 0.25).min(1.0)))
         .clamp(1.5e4, 8.0e7);
         // Flux-freezing magnetic field profile capped by MHD dynamo saturation (plasma beta >= 30 in CGM)
-        let p_th_local = nh * XTOT_FULLY_IONIZED * K_B_CGS * t_k;
-        let b_dynamo_cap_ug = ((8.0 * PI * p_th_local / 30.0).sqrt() * 1.0e6).max(0.03);
-        let b_ff_ug = b0 * (nh / preset.nh0_cm3.max(1.0e-6)).powf(2.0 / 3.0);
+        let p_th_local = nh * p_th_scale * t_k;
+        let b_dynamo_cap_ug = ((b_cap_scale * p_th_local).sqrt() * 1.0e6).max(0.03);
+        let nh_ratio_cbrt = (nh * inv_nh0).cbrt();
+        let b_ff_ug = b0 * (nh_ratio_cbrt * nh_ratio_cbrt);
         let b = b_ff_ug.min(b_dynamo_cap_ug).max(0.03);
         // Wind velocity ramps gently in the inner halo and coasts/decelerates in outer CGM
         let v_adv = if v_adv0 > 0.0 {
-            let ramp = 1.0 - (-r / 3.0).exp();
-            let decel = (1.0 + r / (0.65 * preset.r200c_kpc.max(30.0))).powf(-0.45);
+            let ramp = 1.0 - (-r * (1.0 / 3.0)).exp();
+            let decel = (1.0 + r * inv_r_decel).powf(-0.45);
             v_adv0 * (0.35 + 0.65 * ramp) * decel
         } else {
             0.0
@@ -1100,93 +1142,59 @@ pub fn solve_spherical_cr_profile(
         return vec![0.0; n];
     }
 
-    let r_cm: Vec<f64> = r_kpc.iter().map(|&r| (r * KPC_CM).max(1.0)).collect();
-
-    // Cell face radii r_{i+1/2} (geometric mean for logarithmic shells)
-    let mut r_face = vec![0.0_f64; n + 1];
-    if n == 1 {
-        r_face[0] = r_cm[0] * 0.8;
-        r_face[1] = r_cm[0] * 1.25;
-    } else {
-        let ratio0 = (r_cm[1] / r_cm[0]).sqrt();
-        r_face[0] = r_cm[0] / ratio0;
-        for i in 0..(n - 1) {
-            r_face[i + 1] = (r_cm[i] * r_cm[i + 1]).sqrt();
-        }
-        let ratio_last = (r_cm[n - 1] / r_cm[n - 2]).sqrt();
-        r_face[n] = r_cm[n - 1] * ratio_last;
-    }
-
     let k_use = kappa_eff_cm2_s.max(0.0);
+    let four_pi_k = 4.0 * PI * k_use;
+    let four_pi_thirds = 4.0 * PI / 3.0;
+    let four_pi_1e5 = 4.0 * PI * 1.0e5;
 
-    let mut sub = vec![0.0_f64; n]; // a_i (coeff of e_{i-1})
-    let mut diag = vec![0.0_f64; n]; // b_i (coeff of e_i)
-    let mut sup = vec![0.0_f64; n]; // c_i (coeff of e_{i+1})
-    let mut rhs = vec![0.0_f64; n];
+    // Fused finite-volume assembly + Thomas forward sweep (only 2 Vec allocations instead of 9,
+    // and each interior face conductance/advection flux is computed once instead of twice).
+    let mut c_prime = vec![0.0_f64; n];
+    let mut e_cr = vec![0.0_f64; n]; // holds d_prime during forward sweep, then e_cr in-place
 
-    // Inner boundary: total injected CR luminosity enters shell 0
-    rhs[0] = e_dot_cr_erg_s;
+    let mut r_i = (r_kpc[0] * KPC_CM).max(1.0);
+    let mut inv_r_i = 1.0 / r_i;
+    let mut r_face_left = if n == 1 {
+        r_i * 0.8
+    } else {
+        let r1 = (r_kpc[1] * KPC_CM).max(1.0);
+        r_i / (r1 / r_i).sqrt()
+    };
+    let mut r_face_left_3 = r_face_left * r_face_left * r_face_left;
+    let mut g_left = 0.0_f64;
+    let mut f_adv_left = 0.0_f64;
 
     for i in 0..n {
-        let vol_i = (4.0 * PI / 3.0) * (r_face[i + 1].powi(3) - r_face[i].powi(3));
-
-        // Left face i-1/2
-        let (g_left, f_adv_left) = if i == 0 {
-            (0.0, 0.0)
+        let (r_next, inv_r_next, r_face_right, g_right, f_adv_right) = if i + 1 == n {
+            let r_f_out = if n == 1 {
+                r_i * 1.25
+            } else {
+                let r_prev = (r_kpc[n - 2] * KPC_CM).max(1.0);
+                r_i * (r_i / r_prev).sqrt()
+            };
+            let g_out = four_pi_k * r_i;
+            let f_adv_out = four_pi_1e5 * r_f_out * r_f_out * v_tot_kms[i].max(0.0);
+            (0.0, 0.0, r_f_out, g_out, f_adv_out)
         } else {
+            let rn = (r_kpc[i + 1] * KPC_CM).max(1.0);
+            let inv_rn = 1.0 / rn;
+            let r_f = (r_i * rn).sqrt();
             let g = if k_use > 0.0 {
-                (4.0 * PI * k_use) / (1.0 / r_cm[i - 1] - 1.0 / r_cm[i]).max(1.0e-35)
+                four_pi_k / (inv_r_i - inv_rn).max(1.0e-35)
             } else {
                 0.0
             };
-            let v_face_cm_s = 0.5 * (v_tot_kms[i - 1].max(0.0) + v_tot_kms[i].max(0.0)) * 1.0e5;
-            let f_adv = 4.0 * PI * r_face[i] * r_face[i] * v_face_cm_s;
-            (g, f_adv)
+            let v_avg = 0.5 * (v_tot_kms[i].max(0.0) + v_tot_kms[i + 1].max(0.0));
+            let f_adv = four_pi_1e5 * r_f * r_f * v_avg;
+            (rn, inv_rn, r_f, g, f_adv)
         };
 
-        // Right face i+1/2
-        let (g_right, f_adv_right) = if i + 1 == n {
-            // Exact Robin boundary condition for 1/r diffusive escape + outgoing advection/streaming
-            let g_out = 4.0 * PI * k_use * r_cm[i];
-            let v_out_cm_s = v_tot_kms[i].max(0.0) * 1.0e5;
-            let f_adv_out = 4.0 * PI * r_face[n] * r_face[n] * v_out_cm_s;
-            (g_out, f_adv_out)
-        } else {
-            let g = if k_use > 0.0 {
-                (4.0 * PI * k_use) / (1.0 / r_cm[i] - 1.0 / r_cm[i + 1]).max(1.0e-35)
-            } else {
-                0.0
-            };
-            let v_face_cm_s = 0.5 * (v_tot_kms[i].max(0.0) + v_tot_kms[i + 1].max(0.0)) * 1.0e5;
-            let f_adv = 4.0 * PI * r_face[i + 1] * r_face[i + 1] * v_face_cm_s;
-            (g, f_adv)
-        };
+        let r_face_right_3 = r_face_right * r_face_right * r_face_right;
+        let vol_i = four_pi_thirds * (r_face_right_3 - r_face_left_3);
 
-        // Conservative cell-centered finite-volume balance for CR energy density e_CR:
-        //   (f_adv_right * e_i - f_adv_left * e_{i-1})
-        //   + (gamma_CR - 1) * max(f_adv_right - f_adv_left, 0) * e_i
-        //   + g_left * (e_i - e_{i-1}) + g_right * (e_i - e_{i+1}) + cool_coeff * e_i = rhs_i
-        // where f_{i+1/2} = 4*pi*r_{i+1/2}^2 * v_{i+1/2} >= 0 (f_{-1/2} = 0 at shell 0).
-        // Equivalently, in enthalpy-flux form F_CR = gamma_CR * v * e_CR - kappa * de_CR/dr:
-        //   (F_{i+1/2} - F_{i-1/2}) + W_i + cool_coeff * e_i = rhs_i
-        // with signed discrete work:
-        //   W_i = (gamma_CR - 1) * (f_adv_left * e_{i-1} - f_adv_left.min(f_adv_right) * e_i)
-        //       = (gamma_CR - 1) * f_adv_left * (e_{i-1} - e_i)               if f_adv_right >= f_adv_left (expansive)
-        //       = (gamma_CR - 1) * (f_adv_left * e_{i-1} - f_adv_right * e_i) if f_adv_right <  f_adv_left (compressive)
-        // Because df_expansive = (f_adv_right - f_adv_left).max(0.0) >= 0:
-        //   sub[i]  = -(g_left + f_adv_left) <= 0
-        //   sup[i]  = -g_right <= 0
-        //   diag[i] = g_left + g_right + f_adv_right + (GAMMA_CR - 1.0) * df_expansive + cool_coeff
-        //           >= f_adv_right + cool_coeff >= 0
-        // Column sums satisfy A_{j,j} + A_{j-1,j} + A_{j+1,j} = (gamma_CR - 1) * df_expansive_j + cool_j >= 0
-        // (strictly > 0 at the outer Robin boundary j = n - 1), so the tridiagonal system is ALWAYS a
-        // strictly (irreducibly) diagonally dominant M-matrix for arbitrary non-monotonic v_tot(r) >= 0,
-        // guaranteeing e_CR >= 0 and exact telescoping global energy conservation:
-        //   E_dot_CR = F_out(r_max) + sum_i W_i + E_dot_had + E_dot_Coul.
         let df_expansive = (f_adv_right - f_adv_left).max(0.0);
         let enthalpy_work_diag = f_adv_right + (GAMMA_CR - 1.0) * df_expansive;
 
-        // Hadronic + Coulomb radiative/collisional cooling sink
         let cool_coeff = if include_cooling {
             let nu_had = LAMBDA_HAD_COEFF * nh_cm3[i].max(0.0);
             let nu_coul = LAMBDA_COUL_COEFF * ne_cm3[i].max(0.0);
@@ -1195,41 +1203,41 @@ pub fn solve_spherical_cr_profile(
             0.0
         };
 
-        if i > 0 {
-            sub[i] = -(g_left + f_adv_left);
-        }
         let d_i = g_left + g_right + enthalpy_work_diag + cool_coeff;
         if !d_i.is_finite() || d_i <= 0.0 {
-            // Singular or non-M-matrix shell (e.g., zero diffusion, zero cooling, and zero
-            // outgoing streaming/advection flux): reject explicitly rather than flooring to a
-            // tiny constant that would fabricate enormous CR energies and break conservation.
             return vec![0.0; n];
         }
-        diag[i] = d_i;
-        if i + 1 < n {
-            sup[i] = -g_right;
+        let sup_i = if i + 1 < n { -g_right } else { 0.0 };
+
+        if i == 0 {
+            let inv_d0 = 1.0 / d_i;
+            c_prime[0] = sup_i * inv_d0;
+            e_cr[0] = e_dot_cr_erg_s * inv_d0;
+        } else {
+            let sub_i = -(g_left + f_adv_left);
+            let denom = d_i - sub_i * c_prime[i - 1];
+            if !denom.is_finite() || denom <= 0.0 {
+                return vec![0.0; n];
+            }
+            let inv_denom = 1.0 / denom;
+            c_prime[i] = if i + 1 < n { sup_i * inv_denom } else { 0.0 };
+            // rhs[i] == 0.0 for all i > 0
+            e_cr[i] = (-sub_i * e_cr[i - 1]) * inv_denom;
         }
+
+        r_i = r_next;
+        inv_r_i = inv_r_next;
+        r_face_left = r_face_right;
+        r_face_left_3 = r_face_right_3;
+        g_left = g_right;
+        f_adv_left = f_adv_right;
     }
+    let _ = r_face_left;
 
-    // Thomas algorithm for strictly diagonally dominant M-matrix tridiagonal system
-    let mut c_prime = vec![0.0_f64; n];
-    let mut d_prime = vec![0.0_f64; n];
-
-    c_prime[0] = sup[0] / diag[0];
-    d_prime[0] = rhs[0] / diag[0];
-    for i in 1..n {
-        let denom = diag[i] - sub[i] * c_prime[i - 1];
-        if !denom.is_finite() || denom <= 0.0 {
-            return vec![0.0; n];
-        }
-        c_prime[i] = if i + 1 < n { sup[i] / denom } else { 0.0 };
-        d_prime[i] = (rhs[i] - sub[i] * d_prime[i - 1]) / denom;
-    }
-
-    let mut e_cr = vec![0.0_f64; n];
-    e_cr[n - 1] = d_prime[n - 1].max(0.0);
+    // Back-substitution in-place
+    e_cr[n - 1] = e_cr[n - 1].max(0.0);
     for i in (0..(n - 1)).rev() {
-        e_cr[i] = (d_prime[i] - c_prime[i] * e_cr[i + 1]).max(0.0);
+        e_cr[i] = (e_cr[i] - c_prime[i] * e_cr[i + 1]).max(0.0);
     }
 
     e_cr
@@ -1587,24 +1595,44 @@ fn compute_cr_energy_spectrum(
     transport_mode: CrTransportMode,
     epsilon_cr: f64,
 ) -> Vec<CrSpectrumPoint> {
-    let n_bins = 48;
+    const N_BINS: usize = 48;
     let ln_e_min = 0.1_f64.ln(); // 0.1 GeV
     let ln_e_max = 1.0e5_f64.ln(); // 100 TeV
+    let dln_e = (ln_e_max - ln_e_min) / (N_BINS - 1) as f64;
+    let e_step = dln_e.exp();
     let m_p_gev = 0.938_272;
     let r_cm = (ref_shell.r_kpc * KPC_CM).max(KPC_CM);
+    let nu_had_base = LAMBDA_HAD_COEFF * ref_shell.nh_cm3;
+    let nu_coul_base = LAMBDA_COUL_COEFF * ref_shell.ne_cm3;
+    let diff_prefactor = match transport_mode {
+        CrTransportMode::Streaming => 0.0,
+        CrTransportMode::Diffusion | CrTransportMode::Combined => {
+            2.0 * kappa_eff_cm2_s / (r_cm * r_cm)
+        }
+    };
+    let nu_stream = match transport_mode {
+        CrTransportMode::Diffusion => 0.0,
+        CrTransportMode::Streaming => (ref_shell.v_alfven_kms * 1.0e5) / r_cm,
+        CrTransportMode::Combined => {
+            ((ref_shell.v_alfven_kms + ref_shell.v_adv_kms) * 1.0e5) / r_cm
+        }
+    };
 
-    let mut raw_e2 = Vec::with_capacity(n_bins);
-    let mut raw_uncooled = Vec::with_capacity(n_bins);
-    let mut energies = Vec::with_capacity(n_bins);
-    let mut dom_labels = Vec::with_capacity(n_bins);
+    let mut raw_e2 = [0.0_f64; N_BINS];
+    let mut raw_uncooled = [0.0_f64; N_BINS];
+    let mut energies = [0.0_f64; N_BINS];
+    let mut momenta = [0.0_f64; N_BINS];
+    let mut dom_labels: [&'static str; N_BINS] = [""; N_BINS];
+    let mut sum_raw = 0.0_f64;
+    let mut sum_unc = 0.0_f64;
 
-    for i in 0..n_bins {
-        let t = i as f64 / (n_bins - 1) as f64;
-        let e_gev = (ln_e_min + t * (ln_e_max - ln_e_min)).exp();
-        energies.push(e_gev);
+    let mut e_gev = 0.1_f64;
+    for i in 0..N_BINS {
+        energies[i] = e_gev;
 
         // Relativistic momentum p [GeV/c] and velocity beta = v/c
         let p_gev = (e_gev * e_gev + 2.0 * e_gev * m_p_gev).sqrt();
+        momenta[i] = p_gev;
         let beta = p_gev / (e_gev + m_p_gev);
 
         // Diffusive shock acceleration injection Q(E) ~ p^-2.2 / beta
@@ -1613,32 +1641,23 @@ fn compute_cr_energy_spectrum(
         // Energy-dependent rates [s^-1]:
         // 1. Hadronic pion production turns on above E_th = 0.28 GeV
         let f_pi = if e_gev > 0.28 {
-            1.0 - (0.28 / e_gev).powf(1.5)
+            let u = 0.28 / e_gev;
+            1.0 - u * u.sqrt()
         } else {
             0.0
         };
-        let nu_had = LAMBDA_HAD_COEFF * ref_shell.nh_cm3 * f_pi;
+        let nu_had = nu_had_base * f_pi;
         // 2. Coulomb losses scale as ~ 1 / (beta * E_GeV) below ~1 GeV
-        let nu_coul = LAMBDA_COUL_COEFF * ref_shell.ne_cm3 / (beta * e_gev.max(0.05));
+        let nu_coul = nu_coul_base / (beta * e_gev.max(0.05));
         // 3. Diffusion scales as kappa(E) = kappa_0 * beta * (p / 1 GeV)^0.5 (Kraichnan)
-        let nu_diff = match transport_mode {
-            CrTransportMode::Streaming => 0.0,
-            CrTransportMode::Diffusion | CrTransportMode::Combined => {
-                let kappa_e = kappa_eff_cm2_s * beta * p_gev.powf(0.5);
-                2.0 * kappa_e / (r_cm * r_cm)
-            }
-        };
-        // 4. Streaming + advection (energy-independent bulk escape)
-        let nu_stream = match transport_mode {
-            CrTransportMode::Diffusion => 0.0,
-            CrTransportMode::Streaming => (ref_shell.v_alfven_kms * 1.0e5) / r_cm,
-            CrTransportMode::Combined => {
-                ((ref_shell.v_alfven_kms + ref_shell.v_adv_kms) * 1.0e5) / r_cm
-            }
+        let nu_diff = if diff_prefactor > 0.0 {
+            diff_prefactor * beta * p_gev.sqrt()
+        } else {
+            0.0
         };
 
         let nu_tot = (nu_had + nu_coul + nu_diff + nu_stream).max(1.0e-22);
-        let dom = if nu_coul >= nu_had && nu_coul >= nu_diff && nu_coul >= nu_stream {
+        dom_labels[i] = if nu_coul >= nu_had && nu_coul >= nu_diff && nu_coul >= nu_stream {
             "Coulomb"
         } else if nu_had >= nu_diff && nu_had >= nu_stream {
             "Hadronic"
@@ -1647,27 +1666,30 @@ fn compute_cr_energy_spectrum(
         } else {
             "Streaming/Adv"
         };
-        dom_labels.push(dom.to_string());
 
         // Steady-state E^2 dN/dE (arbitrary units prior to normalization)
-        raw_e2.push((e_gev * e_gev * q_e) / nu_tot);
-        raw_uncooled.push(e_gev * e_gev * q_e);
+        let e2_q = e_gev * e_gev * q_e;
+        let r_e2 = e2_q / nu_tot;
+        raw_e2[i] = r_e2;
+        raw_uncooled[i] = e2_q;
+        sum_raw += r_e2;
+        sum_unc += e2_q;
+        e_gev *= e_step;
     }
 
     // Normalize integral \int (E^2 dN/dE) d(ln E) = e_CR [eV cm^-3]
-    let dln_e = (ln_e_max - ln_e_min) / (n_bins - 1) as f64;
     let e_cr_ev_cm3 = if epsilon_cr > 0.0 {
         (ref_shell.e_cr_cgs / EV_ERG).max(1.0e-9)
     } else {
         0.0
     };
-    let integ_raw: f64 = raw_e2.iter().sum::<f64>() * dln_e;
+    let integ_raw = sum_raw * dln_e;
     let norm = if integ_raw > 0.0 && e_cr_ev_cm3 > 0.0 {
         e_cr_ev_cm3 / integ_raw
     } else {
         0.0
     };
-    let integ_unc: f64 = raw_uncooled.iter().sum::<f64>() * dln_e;
+    let integ_unc = sum_unc * dln_e;
     let norm_unc = if integ_unc > 0.0 && e_cr_ev_cm3 > 0.0 {
         e_cr_ev_cm3 / integ_unc
     } else {
@@ -1675,22 +1697,21 @@ fn compute_cr_energy_spectrum(
     };
 
     // Local ISM Voyager-1 + AMS-02 proton spectrum reference (e_CR,ISM ~ 1.0 eV cm^-3)
-    energies
-        .into_iter()
-        .enumerate()
-        .map(|(i, e_gev)| {
-            let p_gev = (e_gev * e_gev + 2.0 * e_gev * m_p_gev).sqrt();
-            let ism_shape = (e_gev / (e_gev + 0.55)).powf(2.2) * (1.0 + p_gev).powf(-0.72);
-            let local_ism_ref = 0.28 * ism_shape;
-            CrSpectrumPoint {
-                energy_gev: e_gev,
-                e2_dn_de_ev_cm3: raw_e2[i] * norm,
-                uncooled_ref_ev_cm3: raw_uncooled[i] * norm_unc,
-                local_ism_ref_ev_cm3: local_ism_ref,
-                dominant_process: dom_labels[i].clone(),
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(N_BINS);
+    for i in 0..N_BINS {
+        let e_gev = energies[i];
+        let p_gev = momenta[i];
+        let ism_shape = (e_gev / (e_gev + 0.55)).powf(2.2) * (1.0 + p_gev).powf(-0.72);
+        let local_ism_ref = 0.28 * ism_shape;
+        out.push(CrSpectrumPoint {
+            energy_gev: e_gev,
+            e2_dn_de_ev_cm3: raw_e2[i] * norm,
+            uncooled_ref_ev_cm3: raw_uncooled[i] * norm_unc,
+            local_ism_ref_ev_cm3: local_ism_ref,
+            dominant_process: dom_labels[i].to_string(),
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,6 +1848,8 @@ pub fn analyze_cosmic_rays(
     let mut min_tcool_tff_th = f64::INFINITY;
     let mut min_tcool_tff_cr = f64::INFINITY;
 
+    let nfw_pot = NfwPotentialCache::new(bg.m200c_msun, bg.r200c_kpc, bg.m_star_msun);
+
     for i in 0..n_shells {
         let r = bg.r_kpc[i];
         let nh = bg.nh_cm3[i];
@@ -1907,8 +1930,8 @@ pub fn analyze_cosmic_rays(
         // Radiative cooling time & NFW free-fall time
         let lam_rad = cooling_function_cgs(tk, bg.metallicity_zsun);
         let q_cool = (ne * nh * lam_rad).max(1.0e-35);
-        let t_cool_myr = ((1.5 * p_th) / q_cool) / MYR_S;
-        let t_ff_myr = free_fall_time_myr(r, bg.m200c_msun, bg.r200c_kpc, bg.m_star_msun);
+        let t_cool_myr = ((1.5 * p_th) / q_cool) * (1.0 / MYR_S);
+        let t_ff_myr = nfw_pot.free_fall_time_myr(r);
         let tc_tff_th = (t_cool_myr / t_ff_myr.max(1.0e-3)).clamp(0.05, 5000.0);
 
         // CR-modified thermal instability ratio (Butsky+20; Kempski & Quataert 2020; Ji+20)
@@ -2110,10 +2133,11 @@ pub fn builtin_cr_benchmarks() -> CrBenchmarksBundle {
 // ---------------------------------------------------------------------------
 
 pub fn format_cosmic_rays_csv(res: &CosmicRayTransportResult) -> String {
-    let mut out = String::with_capacity(8192);
-    out.push_str(&format!(
+    let mut out = String::with_capacity(512 + res.shells.len() * 224);
+    let _ = writeln!(
+        out,
         "# Cosmic Gas Studio Wave 49A Cosmic Ray Transport Profile\n\
-         # Source: {} | Mode: {} | SFR: {:.3} Msun/yr | log10(kappa_par): {:.2} | eps_CR: {:.3} | f_cal: {:.4} | L_gamma: {:.3e} erg/s\n",
+         # Source: {} | Mode: {} | SFR: {:.3} Msun/yr | log10(kappa_par): {:.2} | eps_CR: {:.3} | f_cal: {:.4} | L_gamma: {:.3e} erg/s",
         res.source_label,
         res.transport_mode.short_label(),
         res.sfr_msun_yr,
@@ -2121,7 +2145,7 @@ pub fn format_cosmic_rays_csv(res: &CosmicRayTransportResult) -> String {
         res.epsilon_cr,
         res.summary.f_cal,
         res.summary.l_gamma_erg_s,
-    ));
+    );
     out.push_str(
         "r_kpc,r_over_rvir,nh_cm3,ne_cm3,temp_k,b_ug,v_alfven_kms,v_adv_kms,\
          e_cr_cgs,p_cr_cgs,p_th_cgs,p_b_cgs,p_cr_over_p_th,cs_th_kms,cs_eff_kms,\
@@ -2129,10 +2153,11 @@ pub fn format_cosmic_rays_csv(res: &CosmicRayTransportResult) -> String {
          tau_stream_myr,lambda_had_cgs,lambda_coul_cgs,gamma_alfven_cgs\n",
     );
     for s in &res.shells {
-        out.push_str(&format!(
+        let _ = writeln!(
+            out,
             "{:.4},{:.4},{:.4e},{:.4e},{:.3e},{:.4},{:.3},{:.3},\
              {:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.3},{:.3},\
-             {:.4},{:.4},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e}\n",
+             {:.4},{:.4},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e},{:.4e}",
             s.r_kpc,
             s.r_over_rvir,
             s.nh_cm3,
@@ -2157,22 +2182,23 @@ pub fn format_cosmic_rays_csv(res: &CosmicRayTransportResult) -> String {
             s.lambda_had_cgs,
             s.lambda_coul_cgs,
             s.gamma_alfven_cgs,
-        ));
+        );
     }
     out
 }
 
 pub fn format_cosmic_rays_apj_latex(res: &CosmicRayTransportResult) -> String {
     let target_radii = [1.0, 5.0, 10.0, 30.0, 100.0, 200.0];
-    let mut rows = String::new();
+    let mut rows = String::with_capacity(512);
     for &tr in &target_radii {
         if let Some(s) = res.shells.iter().min_by(|a, b| {
             (a.r_kpc - tr)
                 .abs()
                 .total_cmp(&(b.r_kpc - tr).abs())
         }) {
-            rows.push_str(&format!(
-                "{:.1} & {:.2} & {:.2e} & {:.2e} & {:.2} & {:.1} & {:.1} & {:.1} & {:.1} \\\\\n",
+            let _ = writeln!(
+                rows,
+                "{:.1} & {:.2} & {:.2e} & {:.2e} & {:.2} & {:.1} & {:.1} & {:.1} & {:.1} \\\\",
                 s.r_kpc,
                 s.r_over_rvir,
                 s.p_th_cgs,
@@ -2182,7 +2208,7 @@ pub fn format_cosmic_rays_apj_latex(res: &CosmicRayTransportResult) -> String {
                 s.cs_eff_kms,
                 s.tcool_over_tff_th,
                 s.tcool_over_tff_cr,
-            ));
+            );
         }
     }
 
@@ -2820,5 +2846,46 @@ mod tests {
         };
         let gamma = compute_gamma_calorimetry(&gamma_req, Some(f64::NAN));
         assert!(gamma.f_cal.is_finite() && gamma.l_gamma_erg_s.is_finite());
+    }
+
+    #[test]
+    fn wave92b_cosmic_rays_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. Fused Thomas solver exact pure-diffusion analytical parity (< 1e-12)
+        let r_kpc = build_log_radius_grid(64, 0.5, 300.0);
+        let zeros = vec![0.0_f64; 64];
+        let kappa = 3.0e28_f64;
+        let e_dot = 1.0e41_f64;
+        let e_num = solve_spherical_cr_profile(&r_kpc, &zeros, &zeros, &zeros, kappa, e_dot, false);
+        for (&r, &e_val) in r_kpc.iter().zip(e_num.iter()) {
+            let e_exact = analytical_pure_diffusion_ecr(e_dot, kappa, r);
+            assert!(
+                rel(e_val, e_exact) <= 1e-12,
+                "Pure-diffusion parity drift at r={r}: {}",
+                rel(e_val, e_exact)
+            );
+        }
+
+        // 2. NfwPotentialCache parity vs explicit nfw_enclosed_mass_msun + Hernquist
+        let pot = NfwPotentialCache::new(1.2e12, 220.0, 6.0e10);
+        for &r in &[1.0, 10.0, 50.0, 200.0] {
+            let m_dm = nfw_enclosed_mass_msun(r, 1.2e12, 220.0);
+            let a_kpc = (0.015 * 220.0_f64).clamp(1.0, 5.0);
+            let m_tot_g = (m_dm + 6.0e10 * (r / (r + a_kpc)).powi(2)).max(1.0e7) * MSUN_G;
+            let r_cm = (r * KPC_CM).max(1.0e19);
+            let g_cgs = G_CGS * m_tot_g / (r_cm * r_cm);
+            let t_ref = ((2.0 * r_cm / g_cgs).sqrt()) / MYR_S;
+            assert!(rel(pot.free_fall_time_myr(r), t_ref) <= 1e-12);
+            assert!(rel(free_fall_time_myr(r, 1.2e12, 220.0, 6.0e10), t_ref) <= 1e-12);
+        }
+
+        // 3. Full pipeline + CSV/LaTeX exporter parity
+        let res = analyze_cosmic_rays(&CosmicRayTransportRequest::default(), None);
+        assert_eq!(res.spectrum.len(), 48);
+        let csv = format_cosmic_rays_csv(&res);
+        assert_eq!(csv.lines().count(), 3 + res.shells.len());
+        let tex = format_cosmic_rays_apj_latex(&res);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
     }
 }
