@@ -942,24 +942,30 @@ fn compute_los_profile(grid: &HaloGrid, n_out: usize) -> Vec<PianistpyLosPoint> 
         let frac = (i as f64) / ((n_out - 1).max(1) as f64);
         let r_proj = (ln_min + frac * (ln_max - ln_min)).exp();
 
-        // Substitution r = sqrt(R^2 + s^2) => r dr / sqrt(r^2 - R^2) = ds!
-        // Completely removes the integrable 1/sqrt(r^2 - R^2) singularity.
-        let s_max = (r_t * r_t - r_proj * r_proj).max(0.0).sqrt();
+        // Hyperbolic substitution s = R * sinh(t), r = R * cosh(t), ds = r * dt.
+        // Removes the 1/sqrt(r^2 - R^2) singularity AND logarithmically resolves the
+        // inner cusp scale s ~ R up to r_t, preserving projected mass conservation.
+        let ratio = (r_t / r_proj.max(1.0e-30)).max(1.0);
+        let t_max = ratio.acosh();
         let n_s = 64usize;
-        let ds = s_max / (n_s as f64);
+        let dt = t_max / (n_s as f64);
         let mut surf = 0.0;
         let mut los_num = 0.0;
 
-        for j in 0..=n_s {
-            let s = (j as f64) * ds;
-            let r = (r_proj * r_proj + s * s).sqrt();
-            let rho = interp_increasing(&grid.r, &grid.rho, r);
-            let sr = interp_increasing(&grid.r, &grid.sigma_r, r);
-            let beta = interp_increasing(&grid.r, &grid.beta, r);
-            let geom = (1.0 - beta * (r_proj * r_proj) / (r * r).max(1.0e-30)).max(0.0);
-            let w = if j == 0 || j == n_s { 0.5 } else { 1.0 };
-            surf += 2.0 * w * rho * ds;
-            los_num += 2.0 * w * geom * rho * sr * sr * ds;
+        if t_max > 0.0 {
+            for j in 0..=n_s {
+                let t = (j as f64) * dt;
+                let cosh_t = t.cosh();
+                let r = (r_proj * cosh_t).min(r_t);
+                let rho = interp_increasing(&grid.r, &grid.rho, r);
+                let sr = interp_increasing(&grid.r, &grid.sigma_r, r);
+                let beta = interp_increasing(&grid.r, &grid.beta, r);
+                let geom = (1.0 - beta / (cosh_t * cosh_t)).max(0.0);
+                let w = if j == 0 || j == n_s { 0.5 } else { 1.0 };
+                let ds_eff = r * dt;
+                surf += 2.0 * w * rho * ds_eff;
+                los_num += 2.0 * w * geom * rho * sr * sr * ds_eff;
+            }
         }
 
         let sigma_los = if surf > 1.0e-30 && los_num > 0.0 {
@@ -1866,5 +1872,53 @@ mod tests {
             let fast = interp_increasing_cursor_down(&xs, &ys, x, &mut cursor);
             assert!((fast - exact).abs() < 1.0e-15, "mismatch at x={x}: {fast} vs {exact}");
         }
+    }
+
+    #[test]
+    fn a56a_13_hyperbolic_los_quadrature_matches_analytic_nfw_and_conserves_mass() {
+        let req = PianistpyToolkitRequest::default(); // Milky Way NFW preset
+        let res = run_pianistpy_toolkit(&req).expect("default NFW pianistpy run");
+        let los = &res.los_profile;
+        assert!(los.len() >= 10);
+
+        // 1. Projected mass conservation: int 2*pi*R*Sigma(R) dR <= M_tot and within ~10%
+        //    (uniform linear s-grid previously overshot Sigma(R) by 7x-30x at small R).
+        let mut m_proj = 0.0;
+        for w in los.windows(2) {
+            let r0 = w[0].r_proj_kpc;
+            let r1 = w[1].r_proj_kpc;
+            let f0 = 2.0 * PI * r0 * w[0].sigma_surf_msun_kpc2;
+            let f1 = 2.0 * PI * r1 * w[1].sigma_surf_msun_kpc2;
+            m_proj += 0.5 * (f0 + f1) * (r1 - r0);
+        }
+        let m_tot = res.virial.total_mass_msun;
+        let frac = m_proj / m_tot;
+        assert!(
+            (0.85..=1.05).contains(&frac),
+            "projected mass integral must conserve M_tot (frac={frac:.4}, m_proj={m_proj:.3e}, m_tot={m_tot:.3e})"
+        );
+
+        // 2. Small-R analytic check against Bartelmann (1996) / Wright & Brainerd (2000) NFW Sigma(R):
+        //    Extract rho_s from the inner radial profile (where taper ~ 1) so the check is
+        //    exact regardless of smooth_truncation mass renormalization.
+        let r_s = req.r_s_kpc;
+        let inner = &res.radial_profile[0];
+        let x0 = inner.r_kpc / r_s;
+        let rho_s = inner.rho_msun_kpc3 * x0 * (1.0 + x0).powi(2);
+        let pt = &los[0];
+        let x = pt.r_proj_kpc / r_s;
+        let s_root = ((1.0 - x) / (1.0 + x)).sqrt();
+        let sigma_nfw_inf = 2.0 * rho_s * r_s
+            * (1.0 - (2.0 / (1.0 - x * x).sqrt()) * s_root.atanh())
+            / (x * x - 1.0);
+        // Truncation at r_t = 220 kpc removes < 0.2% of Sigma(R) at R = 0.048 kpc
+        let rel_err = ((pt.sigma_surf_msun_kpc2 - sigma_nfw_inf) / sigma_nfw_inf).abs();
+        assert!(
+            rel_err < 0.05,
+            "small-R NFW Sigma(R={:.4} kpc) = {:.3e} must match Bartelmann (1996) {:.3e} (rel_err={rel_err:.4})",
+            pt.r_proj_kpc,
+            pt.sigma_surf_msun_kpc2,
+            sigma_nfw_inf
+        );
     }
 }
