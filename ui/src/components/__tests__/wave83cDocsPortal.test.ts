@@ -171,7 +171,21 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
     assert.ok(html.includes('CGSSPLT1'), 'Astro-3DGS section must document CGSSPLT1');
     assert.ok(html.includes('Beer-Lambert'), 'Astro-3DGS section must document Beer-Lambert dust mode');
     assert.ok(html.includes('Optically-Thin'), 'Astro-3DGS section must document optically-thin additive mode');
-    assert.ok(html.includes('Analytical 1D Sightlines'), 'Astro-3DGS section must document analytical 1D sightlines');
+    assert.ok(html.includes('strictly training-free'), 'Astro-3DGS section must clarify training-free scope');
+    assert.ok(
+      html.includes('real-time 3D and 2D rendering only'),
+      'Astro-3DGS section must restrict scope to real-time 3D and 2D rendering only',
+    );
+    assert.ok(
+      html.includes('native simulation particles and Voronoi cells'),
+      'Astro-3DGS section must clarify 1D spectroscopy uses native simulation particles/Voronoi cells',
+    );
+    assert.ok(html.includes('modeling degeneracy'), 'Astro-3DGS section must explain avoiding modeling degeneracy');
+    assert.ok(!html.includes('Analytical 1D Sightlines'), 'Astro-3DGS must not claim 1D spectroscopy on splats');
+    assert.ok(!html.includes('custom camera axes'), 'ProjectionPlot must not advertise unsupported custom axes');
+    assert.ok(!html.includes('single-step forward/backward'), 'Frame Blink must not advertise nonexistent step controls');
+    assert.ok(!html.includes('"snr":20.0'), 'IFU example must not pass ignored snr parameter');
+    assert.ok(html.includes('"exposure_time_s":3600.0'), 'IFU example must use supported SyntheticIfuRequest fields');
 
     // Section 2: yt-Grade 2D Maps, SAOImage DS9 .reg Regions & Frame Blink
     for (const id of ['maps-ds9-blink', 'yt-2d-maps', 'ds9-regions-blink']) {

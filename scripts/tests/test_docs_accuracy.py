@@ -359,7 +359,10 @@ class TestDocsAccuracy(unittest.TestCase):
             "cgssplt1-packs",
             "CGSSPLT1",
             "Beer-Lambert",
-            "Analytical 1D Sightlines",
+            "strictly training-free",
+            "real-time 3D and 2D rendering only",
+            "native simulation particles and Voronoi cells",
+            "modeling degeneracy",
             "maps-ds9-blink",
             "yt-2d-maps",
             "ds9-regions-blink",
@@ -374,10 +377,20 @@ class TestDocsAccuracy(unittest.TestCase):
             "c23.01",
             "grid_ions.hdf5",
             "/api/science/synthetic-ifu",
+            "exposure_time_s",
             "JWST/NIRSpec",
             "XRISM/Resolve",
         ):
             self.assertIn(marker, index_html, f"Missing '{marker}' in docs-site/index.html")
+
+        # Verify rejected inaccurate docs claims remain absent
+        for forbidden in (
+            "Analytical 1D Sightlines",
+            "custom camera axes",
+            "single-step forward/backward",
+            '"snr":20.0',
+        ):
+            self.assertNotIn(forbidden, index_html, f"Inaccurate claim '{forbidden}' found in docs-site/index.html")
 
         # Verify zero emojis in docs-site assets
         emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")

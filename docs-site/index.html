@@ -97,7 +97,7 @@
           <li><a class="toc-link toc-sub" href="#render-tabs">6-Tab Pro 3D Studio</a></li>
           <li><a class="toc-link toc-sub" href="#render-simulations">Simulation Scales &amp; Codes</a></li>
           <li><a class="toc-link" href="#astro-3dgs">Astro-3DGS &amp; CGSSPLT1 Packs</a></li>
-          <li><a class="toc-link toc-sub" href="#astro-3dgs-physics">Conservation, Dust &amp; Sightlines</a></li>
+          <li><a class="toc-link toc-sub" href="#astro-3dgs-physics">Training-Free Physics &amp; 1D Boundary</a></li>
           <li><a class="toc-link toc-sub" href="#cgssplt1-packs">Progressive CGSSPLT1 Packs</a></li>
           <li><a class="toc-link" href="#maps-and-spectra">2D Maps &amp; Spectroscopy</a></li>
           <li><a class="toc-link toc-sub" href="#maps-projections">2D Projections &amp; Phase Space</a></li>
@@ -495,50 +495,55 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
         </section>
 
         <!-- SECTION 2B: ASTROPHYSICAL 3D GAUSSIAN SPLATTING (ASTRO-3DGS) & CGSSPLT1 -->
-        <section id="astro-3dgs" class="doc-section" data-keywords="astro-3dgs 3d gaussian splatting cgssplt1 splat progressive pack mass conservation flux conservation optically thin additive beer-lambert dust absorption analytical 1d sightlines column density">
+        <section id="astro-3dgs" class="doc-section" data-keywords="astro-3dgs 3d gaussian splatting cgssplt1 splat progressive pack training-free real-time 3d 2d rendering mass conservation flux conservation optically thin additive beer-lambert dust absorption native simulation particles voronoi cells modeling degeneracy">
           <h2>Astrophysical 3D Gaussian Splatting (Astro-3DGS) &amp; <code>CGSSPLT1</code> Packs</h2>
           <p>
-            <strong>Astro-3DGS</strong> represents multiphase astrophysical gas and stellar distributions as anisotropic
-            3D Gaussian primitives with physical mass, luminosity, velocity, and opacity attributes. Unlike graphics-only
-            splatting, HaloSight enforces strict radiative-transfer and conservation invariants from 3D projection down to
-            1D absorption sightlines.
+            <strong>Astro-3DGS</strong> is a <strong>strictly training-free</strong> astrophysical renderer that
+            represents multiphase gas, stars, and dust directly from physical simulation particles and cells as
+            anisotropic 3D Gaussian primitives with exact mass, luminosity, and opacity attributes. Astro-3DGS is used
+            for <strong>real-time 3D and 2D rendering only</strong>: 1D synthetic absorption spectroscopy always runs
+            directly on <strong>native simulation particles and Voronoi cells</strong> (never on splatted
+            approximations) to preserve exact kinematics and avoid modeling degeneracy.
           </p>
 
-          <h3 id="astro-3dgs-physics" data-keywords="mass conservation flux conservation optically-thin additive beer-lambert dust attenuation absorption transmittance analytical 1d sightlines line integral">Exact Conservation, Radiative Modes &amp; Analytical 1D Sightlines</h3>
+          <h3 id="astro-3dgs-physics" data-keywords="training-free mass conservation flux conservation optically-thin additive beer-lambert dust attenuation absorption transmittance native simulation particles voronoi cells 1d spectroscopy boundary modeling degeneracy">Training-Free Conservation, Radiative Modes &amp; 1D Spectroscopy Boundary</h3>
           <div class="card-grid">
             <div class="info-card">
               <h4>Exact Mass &amp; Flux Conservation</h4>
               <p>
-                Each 3D Gaussian kernel is normalized analytically in physical units
-                (<code>(2&pi;)&sup3;&frasl;&sup2; det(&Sigma;)&sup1;&frasl;&sup2;</code>) so its 2D screen-space footprint
-                preserves total integrated mass and flux under arbitrary camera zoom, aspect ratio, and anisotropic stretching.
+                Each 3D Gaussian kernel is projected analytically from physical simulation attributes via Zwicker/EWA
+                marginal covariance (<code>1 / (2&pi; det(&Sigma;_2D)&sup1;&frasl;&sup2;)</code>) with zero neural
+                training, preserving total integrated mass and flux under arbitrary camera zoom, aspect ratio, and
+                anisotropic stretching.
               </p>
             </div>
             <div class="info-card">
               <h4>Optically-Thin vs Beer-Lambert Dust Modes</h4>
               <p>
-                Switch live between <strong>optically-thin additive blending</strong> (exact order-independent line-of-sight
-                emission and column-density accumulation) and <strong>Beer-Lambert dust/absorption mode</strong>
-                (depth-sorted front-to-back radiative transfer with transmittance <code>T = exp(-&tau;)</code> for dusty disks
-                and self-absorbed filaments).
+                Switch live between <strong>optically-thin additive blending</strong> (exact order-independent
+                line-of-sight emission and column-density accumulation) and <strong>Beer-Lambert dust/absorption
+                mode</strong> (depth-sorted front-to-back radiative transfer with transmittance
+                <code>T = exp(-&tau;)</code> for dusty disks and self-absorbed filaments).
               </p>
             </div>
             <div class="info-card">
-              <h4>Analytical 1D Sightlines</h4>
+              <h4>Native-Particle 1D Spectroscopy Boundary</h4>
               <p>
-                Evaluating any 1D quasar or pencil-beam sightline through an Astro-3DGS field integrates each intersected
-                3D Gaussian analytically along the ray, yielding exact column densities <code>N</code> and velocity-resolved
-                optical depth profiles with zero voxel-grid discretization artifacts.
+                Astro-3DGS is strictly training-free and scoped to real-time 3D and 2D rendering only. All 1D synthetic
+                absorption spectroscopy (Voigt synthesis, AOD, and velocity kinematics) always executes directly on
+                native simulation particles and Voronoi cells, never on splatted approximations, preventing modeling
+                degeneracy.
               </p>
             </div>
           </div>
 
-          <h3 id="cgssplt1-packs" data-keywords="cgssplt1 binary splat pack progressive streaming lod crc32 quantized covariance importance sorted">Progressive <code>CGSSPLT1</code> Binary Splat Packs</h3>
+          <h3 id="cgssplt1-packs" data-keywords="cgssplt1 binary splat pack progressive streaming lod crc32 importance sorted prefix streaming 64-byte records">Progressive <code>CGSSPLT1</code> Binary Splat Packs</h3>
           <p>
-            Companion to the voxel <code>CGSPACK1</code> format, <code>CGSSPLT1</code> stores importance-sorted 3D Gaussian
-            splat ensembles in a deterministic binary packfile with a fixed header, quantized positions and covariance
-            eigenframes, and a <strong>CRC32-verified Table of Contents</strong>. Clients render coarse global halo structure
-            immediately on the first chunk and refine progressively to parsec-scale clumps as higher-detail splat tiers arrive.
+            Companion to the voxel <code>CGSPACK1</code> format, <code>CGSSPLT1</code> stores importance-sorted 3D
+            Gaussian splat ensembles in a deterministic binary packfile with a 40-byte little-endian header,
+            <strong>IEEE 802.3 CRC32</strong> header and payload checksums, and fixed 64-byte splat records. Clients
+            stream coarse global halo structure immediately via <code>O(k)</code> prefix reads and refine progressively
+            to parsec-scale clumps as higher-detail splat tiers arrive.
           </p>
           <div class="table-wrap">
             <table>
@@ -553,17 +558,17 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
                 <tr>
                   <td><strong>Optically-Thin Additive</strong></td>
                   <td>Order-independent integral conservation (<code>&Sigma; w_i</code>)</td>
-                  <td>CGM/ICM emission maps, column density projections, X-ray bremsstrahlung</td>
+                  <td>Real-time 3D/2D CGM/ICM emission maps, column density projections, X-ray bremsstrahlung</td>
                 </tr>
                 <tr>
                   <td><strong>Beer-Lambert Dust</strong></td>
                   <td>Front-to-back attenuation (<code>I_out = I_in e^-&tau; + S(1 - e^-&tau;)</code>)</td>
-                  <td>Dusty ISM spiral lanes, molecular clouds, optical stellar composites</td>
+                  <td>Real-time 3D/2D dusty ISM spiral lanes, molecular clouds, optical stellar composites</td>
                 </tr>
                 <tr>
                   <td><strong><code>CGSSPLT1</code> Pack</strong></td>
-                  <td>CRC32-checked progressive LOD chunks</td>
-                  <td>Instant offline preview and streaming of large 3DGS galaxy/halo catalogs</td>
+                  <td>40-byte header + IEEE CRC32 verified 64-byte importance-sorted records</td>
+                  <td>Instant offline preview and progressive 3D/2D streaming of large galaxy/halo catalogs</td>
                 </tr>
               </tbody>
             </table>
@@ -607,7 +612,7 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
 
           <h3 id="yt-2d-maps" data-keywords="yt projectionplot sliceplot 256^3 volume cube mass-weighted column density colorbar scalebar panel grid">Crisp <code>yt</code>-Grade <code>ProjectionPlot</code> &amp; <code>SlicePlot</code></h3>
           <ul>
-            <li><strong><code>ProjectionPlot</code>:</strong> Computes exact line-of-sight column integrals or mass/density-weighted projections directly from active <code>256&sup3;</code> simulation cubes across orthogonal (<code>x</code>, <code>y</code>, <code>z</code>) and custom camera axes.</li>
+            <li><strong><code>ProjectionPlot</code>:</strong> Computes exact line-of-sight column integrals, density-weighted projections, and maximum-intensity maps directly from active <code>256&sup3;</code> simulation cubes across orthogonal axes (<code>x</code>, <code>y</code>, <code>z</code>).</li>
             <li><strong><code>SlicePlot</code>:</strong> Extracts razor-sharp midplane or offset slices at arbitrary depth with synchronized physical scalebars, WCS coordinates, log/asinh/linear stretch controls, and multi-panel comparison grids.</li>
             <li><strong>Linked Diagnostics:</strong> Hovering or clicking any pixel reports physical field values and updates the linked 3D sightline and 16-ion absorption spectrum.</li>
           </ul>
@@ -628,7 +633,7 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
               <h4>Interactive Frame Blink</h4>
               <p>
                 Compare multi-wavelength observations, simulation epochs, or synthetic vs real FITS frames with
-                adjustable blink cadence, single-step forward/backward controls, and synchronized pan/zoom and WCS registration.
+                a Blink toggle, adjustable automatic cadence (<code>150 ms</code> to <code>10 s</code>), and synchronized pan/zoom and WCS registration.
               </p>
             </div>
           </div>
@@ -788,7 +793,7 @@ curl -fsS http://127.0.0.1:8790/api/science/synthetic-ifu/instruments
 # Synthesize a VLT/MUSE WFM 3D IFU cube with moment maps and aperture 1D spectrum
 curl -fsS -X POST http://127.0.0.1:8790/api/science/synthetic-ifu \
   -H "Content-Type: application/json" \
-  -d '{"instrument":"muse_wfm","redshift":0.25,"snr":20.0}'</code></pre>
+  -d '{"instrument":"muse_wfm","redshift":0.25,"exposure_time_s":3600.0,"peak_surface_brightness":15.0,"include_noise":true}'</code></pre>
           </div>
         </section>
 
