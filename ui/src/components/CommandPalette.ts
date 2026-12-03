@@ -1,3 +1,4 @@
+import '../styles/palette-card-shell.css';
 import '../styles/command-palette.css';
 import {
   CATALOG_OBJECTS,

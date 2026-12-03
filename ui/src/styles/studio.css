@@ -395,82 +395,12 @@ button {
   color: var(--text-primary);
 }
 
-.menu-dropdown {
-  position: absolute;
-  top: 34px;
-  left: 0;
-  min-width: 244px;
-  max-height: calc(100vh - 56px);
-  overflow-y: auto;
-  padding: 5px;
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  box-shadow: var(--shadow-modal);
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  z-index: 60;
-  opacity: 0;
-  transform: translateY(-4px) scale(0.99);
-  transform-origin: top left;
-  pointer-events: none;
-  transition: opacity 130ms var(--ease-crisp), transform 140ms var(--ease-crisp);
+/* Closed menu dropdown stays hidden until TopHeader.ts lazy-loads top-header-menu-dropdown.css */
+.menu-dropdown:not(.open) {
+  display: none;
 }
 
-.menu-dropdown.open {
-  opacity: 1;
-  transform: translateY(0) scale(1);
-  pointer-events: auto;
-}
-
-.menu-option {
-  width: 100%;
-  height: 30px;
-  flex-shrink: 0;
-  padding: 0 10px;
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  font-size: 13px;
-  color: var(--text-primary);
-  text-align: left;
-  white-space: nowrap;
-}
-
-.menu-option:hover {
-  background: var(--bg-active);
-}
-
-.menu-kbd {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-muted);
-}
-
-.menu-check {
-  font-size: 12px;
-  color: var(--gold);
-  width: 15px;
-  text-align: right;
-  font-weight: 600;
-}
-
-.menu-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.menu-divider {
-  height: 1px;
-  background: var(--border-hairline);
-  margin: 4px 4px;
-}
+/* Extracted to ui/src/styles/top-header-menu-dropdown.css (Wave-108F lazy-loaded by TopHeader.ts) */
 
 /* Categorized Labs & Window Mega-Dropdown (Wave 38) */
 
@@ -1615,96 +1545,12 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   background: #52525b;
 }
 
-.spectra-inspector-bar {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 12px;
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border-top: 1px solid var(--accent-border);
-  box-shadow: var(--glass-specular);
-  color: var(--text-primary);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
+/* Hidden inspector bar stays out of layout until SpectraPane.ts lazy-loads spectra-inspector-bar.css */
 .spectra-inspector-bar[hidden] {
   display: none;
 }
 
-.inspector-main {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px 10px;
-  min-width: 0;
-  flex: 1;
-}
-
-.inspector-head {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.inspector-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.inspector-band {
-  font-size: 12px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-hairline);
-  color: var(--text-secondary);
-}
-
-.inspector-sep {
-  width: 1px;
-  height: 13px;
-  background: var(--border-hairline);
-  flex-shrink: 0;
-}
-
-.inspector-metrics {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 10px;
-  color: var(--text-secondary);
-}
-
-.inspector-metrics strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.inspector-close-btn {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  display: inline-grid;
-  place-items: center;
-  flex-shrink: 0;
-  color: var(--text-secondary);
-  font-size: 15px;
-  line-height: 1;
-}
-
-.inspector-close-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
+/* Extracted to ui/src/styles/spectra-inspector-bar.css (Wave-108F lazy-loaded by SpectraPane.ts) */
 
 .spectra-canvas-wrap {
   flex: 1;
@@ -1866,23 +1712,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   border-bottom: 1px solid var(--border-hairline);
 }
 
-/* Shared floating modal card shell (used by CommandPalette, Hdf5Modal, and HelpModal update dialog) */
-.modal-backdrop.open .palette-card {
-  animation: modal-glass-in 150ms var(--ease-crisp) both;
-}
-
-.palette-card {
-  width: min(600px, calc(100vw - 32px));
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--border-strong);
-  border-radius: 14px;
-  box-shadow: var(--shadow-modal);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
+/* Extracted to ui/src/styles/palette-card-shell.css (Wave-108F lazy-loaded by CommandPalette.ts, Hdf5Modal.ts & HelpModal.ts) */
 
 @keyframes modal-scrim-in {
   from {
@@ -2140,8 +1970,6 @@ input[type='range'].studio-range::-moz-range-thumb:hover {
 .toggle-chip,
 .icon-btn-flat,
 .menu-trigger,
-.menu-option,
-.inspector-close-btn,
 .field-chip {
   transition:
     background-color 160ms var(--ease-flow),
@@ -2157,20 +1985,7 @@ input[type='range'].studio-range::-moz-range-thumb:hover {
   border-color: var(--border-strong);
 }
 
-.spectra-inspector-bar:not([hidden]) {
-  animation: inspector-bar-in 180ms var(--ease-flow) both;
-}
-
-@keyframes inspector-bar-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
+/* Extracted to ui/src/styles/spectra-inspector-bar.css (Wave-108F) */
 
 /* Crisp warm-gold keyboard focus rings across Obsidian (Dark) & Alabaster (Light) themes */
 button:focus-visible,
@@ -2211,7 +2026,6 @@ input[type='range'].studio-range:focus-visible {
 
 /* Inset focus ring for dense scrollable rows & dropdown options so rings never clip */
 .object-item:focus-visible,
-.menu-option:focus-visible,
 .segmented-btn:focus-visible,
 .spectra-compare-mode-btn:focus-visible,
 .spectra-row-context .mini-pill-btn:focus-visible,
@@ -2493,29 +2307,7 @@ input[type='range'].studio-range:focus-visible {
   display: none;
 }
 
-/* Wave 4 Enhanced Keyboard Focus Rings (Obsidian Dark & Alabaster Light Parity) */
-.ion-zoom-backdrop button:focus-visible,
-.ion-zoom-backdrop input:focus-visible,
-.ion-zoom-backdrop select:focus-visible,
-.hdf5-fs-pill:focus-visible,
-.analysis-toolbar button:focus-visible,
-.analysis-toolbar select:focus-visible,
-.analysis-chip:focus-visible,
-.analysis-select:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
-}
-
-.hdf5-fs-row:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
-}
-
-[role='dialog']:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
-}
+/* Extracted lazy modal/view focus rings to ui/src/styles/lab-modal-scrollability.css (Wave-108F) */
 
 [data-theme='light'] button:focus-visible,
 [data-theme='light'] a:focus-visible,
@@ -2860,12 +2652,6 @@ input[type='range'].studio-range:focus-visible {
   .studio-shell .sightline-scrubber .v-sep,
   .studio-shell .sightline-scrubber-b {
     display: none;
-  }
-
-  .spectra-inspector-bar {
-    padding: 6px 10px;
-    font-size: 12px;
-    gap: 6px;
   }
 
   /* Compact StatusBar */
@@ -3879,49 +3665,7 @@ html[data-font-scale='120'] {
   }
 }
 
-/* Full-Bleed Explorer Mode Shell */
-[data-ui-mode='explorer']:not([data-popout='true']) .studio-shell {
-  grid-template-rows: 40px minmax(0, 1fr);
-}
-
-[data-ui-mode='explorer'] .top-header {
-  grid-template-columns: auto 1fr auto;
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-}
-
-[data-ui-mode='explorer'] .top-header [data-action='toggle-rail'],
-[data-ui-mode='explorer'] .top-header .menu-bar,
-[data-ui-mode='explorer'] .top-header .header-center,
-[data-ui-mode='explorer'] .top-header .header-breadcrumb,
-[data-ui-mode='explorer'] .top-header .segmented:not(.ui-mode-segmented),
-[data-ui-mode='explorer'] .top-header .header-pill-btn,
-[data-ui-mode='explorer'] .top-header [data-open-export],
-[data-ui-mode='explorer'] .top-header [data-action='open-settings'] {
-  display: none !important;
-}
-
-[data-ui-mode='explorer'] .top-header .header-right {
-  grid-column: 3;
-}
-
-[data-ui-mode='explorer'] .scale-rail,
-[data-ui-mode='explorer'] .status-bar,
-[data-ui-mode='explorer'] .split-divider,
-[data-ui-mode='explorer'] .split-workspace > .split-pane[data-pane='spectra'],
-[data-ui-mode='explorer'] .cgs-cam-preset-pill,
-[data-ui-mode='explorer'] .cgs-lod-hud,
-[data-ui-mode='explorer'] .perf-hud {
-  display: none !important;
-}
-
-[data-ui-mode='explorer'] .split-workspace > .split-pane[data-pane='3d'] {
-  display: flex !important;
-  flex: 1 1 100% !important;
-  width: 100% !important;
-  max-width: 100% !important;
-}
+/* Extracted to ui/src/styles/explorer-mode-shell.css (Wave-108F lazy-loaded by ExplorerHud.ts) */
 
 /* Extracted to ui/src/styles/explorer-hud.css (Wave-105B lazy-loaded by ExplorerHud.ts) */
 
@@ -4090,71 +3834,7 @@ html[data-font-scale='120'] {
   border-color: var(--accent-border);
 }
 
-/* ===== Global Lab Modal Scrollability & Zero Bottom Clipping ===== */
-.modal-backdrop.open,
-.arch-backdrop.open,
-.ion-zoom-backdrop.open,
-.vo-backdrop.open {
-  overflow-y: auto !important;
-  overscroll-behavior: contain;
-}
-
-.modal-backdrop:not(.palette-backdrop),
-.arch-backdrop,
-.ion-zoom-backdrop,
-.vo-backdrop {
-  align-items: center;
-  padding: 16px;
-}
-
-.modal-backdrop > [role='dialog']:not(.is-fullscreen):not(:fullscreen):not(.agent-ws-dialog):not(.sim-modal-card),
-.modal-backdrop > [class$='-card']:not(.is-fullscreen):not(:fullscreen):not(.sim-modal-card),
-.modal-backdrop > .diskism-dialog,
-.modal-backdrop > .labs-hub-window,
-.arch-backdrop > .arch-card,
-.ion-zoom-backdrop > .ion-zoom-card,
-.vo-backdrop > .vo-card {
-  max-height: calc(100vh - 32px) !important;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.modal-backdrop > .sim-modal-card {
-  max-height: calc(100vh - 32px) !important;
-  display: flex;
-  flex-direction: column;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.modal-backdrop > .agent-ws-dialog {
-  max-height: calc(100vh - 32px) !important;
-  overflow: hidden;
-}
-
-.modal-backdrop > [role='dialog'] > [class$='-body'],
-.modal-backdrop > [class$='-card'] > [class$='-body'],
-.modal-backdrop > [role='dialog'] > .modal-body,
-.modal-backdrop > [class$='-card'] > .modal-body,
-.modal-backdrop > [role='dialog'] > [class$='-workspace'],
-.modal-backdrop > [class$='-card'] > [class$='-workspace'],
-.modal-backdrop > [role='dialog'] > [class$='-layout'],
-.modal-backdrop > [class$='-card'] > [class$='-layout'],
-.modal-backdrop > [role='dialog'] > [class$='-content'],
-.modal-backdrop > [class$='-card'] > [class$='-content'],
-.modal-backdrop > [role='dialog'] > .of-grid,
-.modal-backdrop > [class$='-card'] > .of-grid,
-.modal-backdrop > .labs-hub-window > .labs-hub-body,
-.arch-backdrop > .arch-card > .arch-body,
-.ion-zoom-backdrop > .ion-zoom-card > .ion-zoom-body,
-.vo-backdrop > .vo-card > .vo-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto !important;
-  overscroll-behavior: contain;
-}
+/* Extracted to ui/src/styles/lab-modal-scrollability.css (Wave-108F lazy-loaded by modalManager.ts & AnalysisView.ts) */
 
 /* ============================================================================
    Customizable Accent Themes (WCAG 2.2 AA Dark & Light), Layout, Terminal & Callouts

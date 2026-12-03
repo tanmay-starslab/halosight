@@ -421,7 +421,8 @@ pub fn evaluate_cell_field(
             emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10())
         }
         VolumeField::StarsGri => {
-            let sf_w = 1.0 / (1.0 + (t / 2.5e4).powi(2));
+            let tr = t * (1.0 / 2.5e4);
+            let sf_w = 1.0 / (1.0 + tr * tr);
             let lum = (nh.powf(1.4) * sf_w * 1e6 + nh.powf(0.55) * (0.3 + 0.7 * z.min(3.0)) * 1e4)
                 .max(1e-12);
             lum.log10()
@@ -990,18 +991,42 @@ struct ActiveGasCell {
     gy: f32,
     gz: f32,
     rad_vox: f32,
-    /// For extensive density: `val_linear * vol_kpc3`. For intensive: `mass_msun * val_linear`.
-    num: f64,
-    /// For extensive density: unused (1.0). For intensive: `mass_msun`.
-    den: f64,
-    /// `8 / (pi * rad_vox^3)` normalized 3D M4 kernel scale.
-    weight_scale: f64,
+    inv_rad_vox: f32,
+    /// Pre-multiplied `num * weight_scale`.
+    num_w: f64,
+    /// Pre-multiplied `den * weight_scale`.
+    den_w: f64,
     ix0: usize,
     ix1: usize,
     iy0: usize,
     iy1: usize,
     iz0: usize,
     iz1: usize,
+}
+
+/// Build a contiguous flat CSR z-slice index `(offsets, indices)` for `cells` over `0..n_slices`,
+/// avoiding `n_slices` separate `Vec` reallocations and improving L1/L2 locality during deposition.
+fn build_z_csr(cells: &[ActiveGasCell], n_slices: usize) -> (Vec<usize>, Vec<usize>) {
+    let mut offsets = vec![0usize; n_slices + 1];
+    for c in cells {
+        for iz in c.iz0..=c.iz1 {
+            offsets[iz + 1] += 1;
+        }
+    }
+    for iz in 0..n_slices {
+        offsets[iz + 1] += offsets[iz];
+    }
+    let total = offsets[n_slices];
+    let mut indices = vec![0usize; total];
+    let mut cursor = offsets[..n_slices].to_vec();
+    for (idx, c) in cells.iter().enumerate() {
+        for slot in &mut cursor[c.iz0..=c.iz1] {
+            let pos = *slot;
+            indices[pos] = idx;
+            *slot = pos + 1;
+        }
+    }
+    (offsets, indices)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1053,133 +1078,132 @@ fn deposit_gas_level(
         _ => None,
     };
 
-    // Split candidates into fine cells (rad_vox <= 16) and large halo cells (rad_vox > 16)
-    let classified: Vec<(bool, ActiveGasCell)> = candidate_ids
+    // Split candidates directly into fine cells (rad_vox <= 16) and large halo cells (rad_vox > 16)
+    // via parallel fold/reduce (eliminates intermediate Vec<(bool, ActiveGasCell)> double-copy).
+    let (fine_cells, coarse_cells): (Vec<ActiveGasCell>, Vec<ActiveGasCell>) = candidate_ids
         .par_iter()
-        .filter_map(|&cid| {
-            let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
-            let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
-            let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |mut acc, &cid| {
+                let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
+                let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
+                let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
 
-            let (vol_kpc3, h_kpc) = cell_volume_and_h_kpc(
-                snapshot.mass_msun[cid],
-                snapshot.nh_cm3[cid],
-                snapshot.hsml_kpc[cid],
-            );
-            let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
+                let (vol_kpc3, h_kpc) = cell_volume_and_h_kpc(
+                    snapshot.mass_msun[cid],
+                    snapshot.nh_cm3[cid],
+                    snapshot.hsml_kpc[cid],
+                );
+                let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
 
-            if gx + raw_rad_vox < 0.0
-                || gx - raw_rad_vox >= n as f32
-                || gy + raw_rad_vox < 0.0
-                || gy - raw_rad_vox >= n as f32
-                || gz + raw_rad_vox < 0.0
-                || gz - raw_rad_vox >= n as f32
-            {
-                return None;
-            }
+                if gx + raw_rad_vox < 0.0
+                    || gx - raw_rad_vox >= n as f32
+                    || gy + raw_rad_vox < 0.0
+                    || gy - raw_rad_vox >= n as f32
+                    || gz + raw_rad_vox < 0.0
+                    || gz - raw_rad_vox >= n as f32
+                {
+                    return acc;
+                }
 
-            let val_lin = evaluate_cell_linear_snapshot_with_lut(
-                field,
-                snapshot,
-                cid,
-                redshift,
-                cloudy_lut.as_ref(),
-            );
-            if !val_lin.is_finite() {
-                return None;
-            }
-            if is_extensive && val_lin <= 0.0 {
-                return None;
-            }
+                let val_lin = evaluate_cell_linear_snapshot_with_lut(
+                    field,
+                    snapshot,
+                    cid,
+                    redshift,
+                    cloudy_lut.as_ref(),
+                );
+                if !val_lin.is_finite() {
+                    return acc;
+                }
+                if is_extensive && val_lin <= 0.0 {
+                    return acc;
+                }
 
-            let (num, den) = if is_extensive {
-                (val_lin * vol_kpc3, 1.0)
-            } else {
-                let m = (snapshot.mass_msun[cid] as f64).max(1.0);
-                (m * val_lin, m)
-            };
+                let (num, den) = if is_extensive {
+                    (val_lin * vol_kpc3, 1.0)
+                } else {
+                    let m = (snapshot.mass_msun[cid] as f64).max(1.0);
+                    (m * val_lin, m)
+                };
 
-            if raw_rad_vox <= K_MAX_VOX {
-                let r_f64 = raw_rad_vox as f64;
-                let ix0 = (gx - raw_rad_vox).floor().max(0.0) as usize;
-                let ix1 = ((gx + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                let iy0 = (gy - raw_rad_vox).floor().max(0.0) as usize;
-                let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                let iz0 = (gz - raw_rad_vox).floor().max(0.0) as usize;
-                let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                Some((
-                    false,
-                    ActiveGasCell {
+                if raw_rad_vox <= K_MAX_VOX {
+                    let r_f64 = raw_rad_vox as f64;
+                    let weight_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
+                    let ix0 = (gx - raw_rad_vox).floor().max(0.0) as usize;
+                    let ix1 = ((gx + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                    let iy0 = (gy - raw_rad_vox).floor().max(0.0) as usize;
+                    let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                    let iz0 = (gz - raw_rad_vox).floor().max(0.0) as usize;
+                    let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                    acc.0.push(ActiveGasCell {
                         gx,
                         gy,
                         gz,
                         rad_vox: raw_rad_vox,
-                        num,
-                        den,
-                        weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                        inv_rad_vox: 1.0 / raw_rad_vox,
+                        num_w: num * weight_scale,
+                        den_w: den * weight_scale,
                         ix0,
                         ix1,
                         iy0,
                         iy1,
                         iz0,
                         iz1,
-                    },
-                ))
-            } else {
-                // Large diffuse halo cell -> deposit on coarse nc^3 lattice and prolongate
-                let cgx = (gx as f64 * coarse_scale) as f32;
-                let cgy = (gy as f64 * coarse_scale) as f32;
-                let cgz = (gz as f64 * coarse_scale) as f32;
-                let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).clamp(1.5, nc as f32);
-                let r_f64 = crad as f64;
-                let ix0 = (cgx - crad).floor().max(0.0) as usize;
-                let ix1 = ((cgx + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                let iy0 = (cgy - crad).floor().max(0.0) as usize;
-                let iy1 = ((cgy + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                let iz0 = (cgz - crad).floor().max(0.0) as usize;
-                let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                Some((
-                    true,
-                    ActiveGasCell {
+                    });
+                } else {
+                    // Large diffuse halo cell -> deposit on coarse nc^3 lattice and prolongate
+                    let cgx = (gx as f64 * coarse_scale) as f32;
+                    let cgy = (gy as f64 * coarse_scale) as f32;
+                    let cgz = (gz as f64 * coarse_scale) as f32;
+                    let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).clamp(1.5, nc as f32);
+                    let r_f64 = crad as f64;
+                    let weight_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
+                    let ix0 = (cgx - crad).floor().max(0.0) as usize;
+                    let ix1 = ((cgx + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                    let iy0 = (cgy - crad).floor().max(0.0) as usize;
+                    let iy1 = ((cgy + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                    let iz0 = (cgz - crad).floor().max(0.0) as usize;
+                    let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                    acc.1.push(ActiveGasCell {
                         gx: cgx,
                         gy: cgy,
                         gz: cgz,
                         rad_vox: crad,
-                        num,
-                        den,
-                        weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                        inv_rad_vox: 1.0 / crad,
+                        num_w: num * weight_scale,
+                        den_w: den * weight_scale,
                         ix0,
                         ix1,
                         iy0,
                         iy1,
                         iz0,
                         iz1,
-                    },
-                ))
-            }
-        })
-        .collect();
-
-    let mut fine_cells = Vec::with_capacity(classified.len());
-    let mut coarse_cells = Vec::new();
-    for (is_coarse, c) in classified {
-        if is_coarse {
-            coarse_cells.push(c);
-        } else {
-            fine_cells.push(c);
-        }
-    }
+                    });
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (Vec::new(), Vec::new()),
+            |mut a, mut b| {
+                if a.0.len() < b.0.len() {
+                    std::mem::swap(&mut a.0, &mut b.0);
+                }
+                a.0.extend(b.0);
+                if a.1.len() < b.1.len() {
+                    std::mem::swap(&mut a.1, &mut b.1);
+                }
+                a.1.extend(b.1);
+                a
+            },
+        );
     let active_cells_used = fine_cells.len() + coarse_cells.len();
 
-    // 1. Deposit coarse cells on nc^3 x-fastest grid (if any)
+    // 1. Deposit coarse cells on nc^3 x-fastest grid (if any) using flat CSR z-buckets
     let (coarse_num, coarse_den) = if !coarse_cells.is_empty() {
         let nc2 = nc * nc;
-        let mut c_buckets: Vec<Vec<usize>> = vec![Vec::new(); nc];
-        for (idx, c) in coarse_cells.iter().enumerate() {
-            for bucket in &mut c_buckets[c.iz0..=c.iz1] {
-                bucket.push(idx);
-            }
-        }
+        let (c_offsets, c_indices) = build_z_csr(&coarse_cells, nc);
         let mut c_num = vec![0.0_f64; nc * nc2];
         let mut c_den = if is_extensive {
             Vec::new()
@@ -1194,15 +1218,15 @@ fn deposit_gas_level(
                 .for_each(|(iz, num_slab)| {
                     let fz = iz as f32 + 0.5;
                     let mut qx2_buf = [0.0_f32; 68];
-                    for &a_idx in &c_buckets[iz] {
+                    for &a_idx in &c_indices[c_offsets[iz]..c_offsets[iz + 1]] {
                         let c = &coarse_cells[a_idx];
-                        let inv_r = 1.0 / c.rad_vox;
+                        let inv_r = c.inv_rad_vox;
                         let qz = (fz - c.gz) * inv_r;
                         let qz2 = qz * qz;
                         if qz2 >= 1.0 {
                             continue;
                         }
-                        let num_w = c.num * c.weight_scale;
+                        let num_w = c.num_w;
                         let x_len = (c.ix1 - c.ix0 + 1).min(qx2_buf.len());
                         for (k, slot) in qx2_buf.iter_mut().enumerate().take(x_len) {
                             let qx = (((c.ix0 + k) as f32 + 0.5) - c.gx) * inv_r;
@@ -1246,16 +1270,16 @@ fn deposit_gas_level(
                 .for_each(|(iz, (num_slab, den_slab))| {
                     let fz = iz as f32 + 0.5;
                     let mut qx2_buf = [0.0_f32; 68];
-                    for &a_idx in &c_buckets[iz] {
+                    for &a_idx in &c_indices[c_offsets[iz]..c_offsets[iz + 1]] {
                         let c = &coarse_cells[a_idx];
-                        let inv_r = 1.0 / c.rad_vox;
+                        let inv_r = c.inv_rad_vox;
                         let qz = (fz - c.gz) * inv_r;
                         let qz2 = qz * qz;
                         if qz2 >= 1.0 {
                             continue;
                         }
-                        let num_w = c.num * c.weight_scale;
-                        let den_w = c.den * c.weight_scale;
+                        let num_w = c.num_w;
+                        let den_w = c.den_w;
                         let x_len = (c.ix1 - c.ix0 + 1).min(qx2_buf.len());
                         for (k, slot) in qx2_buf.iter_mut().enumerate().take(x_len) {
                             let qx = (((c.ix0 + k) as f32 + 0.5) - c.gx) * inv_r;
@@ -1296,15 +1320,10 @@ fn deposit_gas_level(
         (None, None)
     };
 
-    // 2. Bucket fine cells by iz slice for lock-free x-fastest parallel deposition
-    //    with thread-local reusable slabs (zero per-slice heap allocations),
+    // 2. Bucket fine cells by iz slice in contiguous flat CSR for lock-free x-fastest parallel
+    //    deposition with thread-local reusable slabs (zero per-slice heap allocations),
     //    precomputed 1D squared offsets & branchless SIMD M4 inner loops
-    let mut z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in fine_cells.iter().enumerate() {
-        for bucket in &mut z_buckets[c.iz0..=c.iz1] {
-            bucket.push(idx);
-        }
-    }
+    let (z_offsets, z_indices) = build_z_csr(&fine_cells, n);
 
     let inv_v_vox = 1.0 / v_vox_kpc3;
     let half_n = 0.5 * n as f64;
@@ -1342,17 +1361,18 @@ fn deposit_gas_level(
                 }
                 let fz = iz as f32 + 0.5;
                 let mut qx2_buf = [0.0_f32; 36];
+                let z_bucket = &z_indices[z_offsets[iz]..z_offsets[iz + 1]];
 
                 if is_extensive {
-                    for &a_idx in &z_buckets[iz] {
+                    for &a_idx in z_bucket {
                         let c = &fine_cells[a_idx];
-                        let inv_r = 1.0 / c.rad_vox;
+                        let inv_r = c.inv_rad_vox;
                         let qz = (fz - c.gz) * inv_r;
                         let qz2 = qz * qz;
                         if qz2 >= 1.0 {
                             continue;
                         }
-                        let num_w = c.num * c.weight_scale;
+                        let num_w = c.num_w;
                         let x_len = (c.ix1 - c.ix0 + 1).min(qx2_buf.len());
                         for (k, slot) in qx2_buf.iter_mut().enumerate().take(x_len) {
                             let qx = (((c.ix0 + k) as f32 + 0.5) - c.gx) * inv_r;
@@ -1380,16 +1400,16 @@ fn deposit_gas_level(
                         }
                     }
                 } else {
-                    for &a_idx in &z_buckets[iz] {
+                    for &a_idx in z_bucket {
                         let c = &fine_cells[a_idx];
-                        let inv_r = 1.0 / c.rad_vox;
+                        let inv_r = c.inv_rad_vox;
                         let qz = (fz - c.gz) * inv_r;
                         let qz2 = qz * qz;
                         if qz2 >= 1.0 {
                             continue;
                         }
-                        let num_w = c.num * c.weight_scale;
-                        let den_w = c.den * c.weight_scale;
+                        let num_w = c.num_w;
+                        let den_w = c.den_w;
                         let x_len = (c.ix1 - c.ix0 + 1).min(qx2_buf.len());
                         for (k, slot) in qx2_buf.iter_mut().enumerate().take(x_len) {
                             let qx = (((c.ix0 + k) as f32 + 0.5) - c.gx) * inv_r;
@@ -3646,6 +3666,90 @@ mod tests {
                 (2.0 * ((3.0 * v_ref) / (4.0 * std::f64::consts::PI)).cbrt()).max(hsml as f64);
             assert!((v_opt - v_ref).abs() / v_ref <= 1e-12);
             assert!((h_opt - h_ref).abs() / h_ref <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_wave108a_volume_golden_parity() {
+        // 1. Verify optimized cooling_lambda_cgs, K (cbrt^2), Tcool, Mach, ComptonY, PlasmaBeta,
+        //    and Sfr cell evaluators match textbook formulas to <= 1e-12.
+        for &(nh, t, z, vx, vy, vz) in &[
+            (1.0e-4_f64, 2.5e6_f64, 0.3_f64, 120.0_f64, -85.0_f64, 40.0_f64),
+            (0.05, 8.0e3, 1.0, 45.0, 20.0, -15.0),
+            (2.5, 500.0, 1.8, -30.0, 60.0, 10.0),
+        ] {
+            let log_t = t.max(100.0).log10();
+            let zc = z.clamp(1e-4, 10.0);
+            let lam_ref = (1e-23
+                * (2.5 * (-((log_t - 4.25) / 0.28).powi(2)).exp()
+                    + 0.35 * (-((log_t - 4.95) / 0.35).powi(2)).exp())
+                + 1.4e-27 * t.max(100.0).sqrt()
+                + zc * 1e-22
+                    * (4.2 * (-((log_t - 5.30) / 0.55).powi(2)).exp()
+                        + 0.65 * (-((log_t - 6.35) / 0.45).powi(2)).exp()))
+            .max(1e-28);
+            let lam_opt = cooling_lambda_cgs(t, z);
+            assert!((lam_opt - lam_ref).abs() <= 1.0e-12 * lam_ref);
+
+            // Entropy K: ne^(2/3) vs cbrt^2
+            let x_e = if t > 1.2e4 { 1.16 } else { 0.05 + 1.11 * (t / 1.2e4).powi(2) };
+            let ne = (nh * x_e).max(1e-12);
+            let k_ref = ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12);
+            let k_opt = evaluate_cell_linear(VolumeField::K, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((k_opt - k_ref).abs() <= 1.0e-12 * k_ref);
+
+            // Tcool
+            let tcool_ref = ((1.5 * 2.25 * nh * K_B_ERG * t) / (nh * nh * lam_ref) / GYR_TO_S).max(1e-6);
+            let tcool_opt = evaluate_cell_linear(VolumeField::Tcool, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((tcool_opt - tcool_ref).abs() <= 1.0e-12 * tcool_ref);
+
+            // Mach
+            let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
+            let cs_ref = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+            let mach_ref = (vx * vx + vy * vy + vz * vz).sqrt() / cs_ref.max(0.1);
+            let mach_opt = evaluate_cell_linear(VolumeField::Mach, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((mach_opt - mach_ref).abs() <= 1.0e-12 * mach_ref.max(1.0));
+
+            // Sfr
+            let sfr_ref = if nh >= 0.10 && t <= 2.5e4 {
+                let rho = ((nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC)
+                    * (KPC_CM * KPC_CM * KPC_CM)
+                    / MSUN_G;
+                (rho / (2.1e9 * (nh / 0.10).powf(-0.5))).max(0.0)
+            } else {
+                0.0
+            };
+            let sfr_opt = evaluate_cell_linear(VolumeField::Sfr, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((sfr_opt - sfr_ref).abs() <= 1.0e-12 * sfr_ref.max(1.0));
+        }
+
+        // 2. Verify flat CSR z-bucket builder matches Vec<Vec<usize>> bucketing exactly
+        let cells: Vec<ActiveGasCell> = (0..32)
+            .map(|i| ActiveGasCell {
+                gx: 4.0,
+                gy: 4.0,
+                gz: (i % 12) as f32,
+                rad_vox: 2.0,
+                inv_rad_vox: 0.5,
+                num_w: 1.0,
+                den_w: 1.0,
+                ix0: 0,
+                ix1: 2,
+                iy0: 0,
+                iy1: 2,
+                iz0: i % 12,
+                iz1: (i % 12 + 3).min(15),
+            })
+            .collect();
+        let (offsets, indices) = build_z_csr(&cells, 16);
+        let mut ref_buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
+        for (idx, c) in cells.iter().enumerate() {
+            for b in &mut ref_buckets[c.iz0..=c.iz1] {
+                b.push(idx);
+            }
+        }
+        for iz in 0..16 {
+            assert_eq!(&indices[offsets[iz]..offsets[iz + 1]], &ref_buckets[iz][..]);
         }
     }
 }

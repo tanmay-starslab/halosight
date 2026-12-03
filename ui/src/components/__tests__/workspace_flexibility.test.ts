@@ -262,7 +262,7 @@ describe('Workspace flexibility, transitions, and PR #363 polish', () => {
   });
 
   it('CSS uses crisp cubic-bezier(0.2, 0, 0, 1) transitions, reduced-motion overrides, and PR #363 polish fixes', () => {
-    const css = src('styles/studio.css');
+    const css = `${src('styles/studio.css')}\n${src('styles/explorer-mode-shell.css')}`;
     assert.ok(css.includes('--ease-crisp: cubic-bezier(0.2, 0, 0, 1);'), 'missing --ease-crisp token');
     assert.ok(css.includes(".split-workspace[data-swapped='true']"), 'missing swapped split-workspace rule');
     assert.ok(
