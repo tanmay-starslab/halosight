@@ -444,12 +444,14 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
   const headctlSrc = readFileSync(resolve(REPO_ROOT, 'portals/shared/js/headctl.js'), 'utf8');
   const portals = ['cgm', 'icm', 'igm', 'ism'] as const;
 
-  test('A64-01 (P0): Render Studio drawer and iframe #v3-save-pop are mutually exclusive across postMessage', () => {
-    const cgmViewerSrc = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
-    assert.ok(
-      cgmViewerSrc.includes('new CustomEvent("v3d:save-pop-state"') && cgmViewerSrc.includes('viewer.setSavePop = setSavePop;'),
-      'viewer3d.js must emit v3d:save-pop-state and expose viewer.setSavePop'
-    );
+  test('A64-01 (P0): Render Studio drawer and iframe #v3-save-pop are mutually exclusive across postMessage in all 4 scales', () => {
+    for (const p of portals) {
+      const portalViewerSrc = readFileSync(resolve(REPO_ROOT, `portals/${p}/js/viewer3d.js`), 'utf8');
+      assert.ok(
+        portalViewerSrc.includes('new CustomEvent("v3d:save-pop-state"') && portalViewerSrc.includes('viewer.setSavePop = setSavePop;'),
+        `portals/${p}/js/viewer3d.js must emit v3d:save-pop-state and expose viewer.setSavePop`
+      );
+    }
     assert.ok(
       unified3dSrc.includes('postToParent({ type: "cgs-save-pop-state"') &&
         unified3dSrc.includes('msg.type === "cgs-close-save-pop"'),
@@ -583,10 +585,8 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
         `portals/${p}/js/viewer3d.js: .v3d .v3c z-index (${v3cRule.zIndex}) must exceed .v3d-fsb (${fsbRule.zIndex})`
       );
       assert.ok(
-        v3dSrc.includes('.v3d.v3d-panel .v3d-fsb,.v3d.v3d-panel .v3d-pv{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 20px)}') &&
-          v3dSrc.includes('.v3d.v3d-panel .v3d-svb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 54px)}') &&
-          v3dSrc.includes('.v3d.v3d-panel .v3d-orb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 88px)}'),
-        `portals/${p}/js/viewer3d.js: .v3d.v3d-panel must shift top-right stage pills left of the open fullscreen controls drawer`
+        v3dSrc.includes('@media (min-width:520px){.v3d.v3d-panel .v3d-fsb,.v3d.v3d-panel .v3d-pv{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 20px)}.v3d.v3d-panel .v3d-svb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 54px)}.v3d.v3d-panel .v3d-orb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 88px)}}'),
+        `portals/${p}/js/viewer3d.js: .v3d.v3d-panel must shift top-right stage pills left of the open fullscreen controls drawer only at >= 520px so narrow viewports never clip controls off-screen`
       );
     }
   });
@@ -615,9 +615,14 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
     assertZeroPairwiseOverlap([pillRect, scaleRect], 'A64-09 height=564px');
   });
 
-  test('A64-10 (P2): .perf-hud offsets above #v3d-stage .v3d-leg in 3D-only / cgm workspace', () => {
-    const perfCgmRule = extractCssRule(studioCssSrc, 'html[data-workspace="cgm"] .perf-hud');
-    const perfBottom = parsePx(perfCgmRule.bottom);
+  test('A64-10 (P2): .perf-hud offsets above #v3d-stage .v3d-leg in 3D-only / cgm workspace (including with workflow stepper visible)', () => {
+    const perfCgmMatch = studioCssSrc.match(/html\[data-workspace="cgm"\]\s+\.perf-hud,\s*html\[data-workspace="cgm"\]\s+body:has\(\.wf-stepper:not\(\[hidden\]\)\)\s+\.perf-hud\s*\{([^}]*)\}/);
+    assert.ok(
+      perfCgmMatch,
+      'studio.css must combine html[data-workspace="cgm"] .perf-hud with html[data-workspace="cgm"] body:has(.wf-stepper:not([hidden])) .perf-hud so workflow stepper never overrides the CGM offset'
+    );
+    const perfBottomMatch = perfCgmMatch[1].match(/bottom:\s*(\d+)px/);
+    const perfBottom = perfBottomMatch ? Number(perfBottomMatch[1]) : null;
     assert.ok(
       perfBottom !== null && perfBottom >= 166,
       `html[data-workspace="cgm"] .perf-hud bottom (${perfBottom}px) must clear #v3d-stage .v3d-leg (viewport bottom 44..159px)`
@@ -626,12 +631,19 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
 
   test('A64-11 (P2): #v3d-controls-drawer shifts .v3d-scale clear and .v3d-doppler-leg clears tall .v3d-leg', () => {
     assert.ok(
-      /@media\s*\(min-width:\s*720px\)\s*\{[\s\S]*?#unified3d-shell\.drawer-open\s+#v3d-stage\s+\.v3d-scale[\s\S]*?left:\s*362px\s*!important;/.test(unified3dSrc),
-      'unified3d/index.html must shift .v3d-scale to left: 362px when #v3d-controls-drawer is open on >= 720px stages'
+      /@media\s*\(min-width:\s*720px\)\s*\{[\s\S]*?#unified3d-shell\.drawer-open\s+#v3d-stage\s+\.v3d-scale[\s\S]*?left:\s*362px\s*!important;[\s\S]*?transform:\s*none\s*!important;/.test(unified3dSrc),
+      'unified3d/index.html must shift .v3d-scale to left: 362px with transform: none when #v3d-controls-drawer is open on >= 720px stages'
+    );
+    assert.ok(
+      /@media\s*\(min-width:\s*720px\)\s+and\s+\(max-width:\s*819px\)\s*\{[\s\S]*?#unified3d-shell\.drawer-open\s+#v3d-stage\s+\.v3d-scale[\s\S]*?bottom:\s*146px\s*!important;/.test(unified3dSrc),
+      'unified3d/index.html must lift .v3d-scale to bottom: 146px in 720-819px drawer-open stages so it clears bottom-right .v3d-leg'
     );
     const drawerRect: Rect = { name: '#v3d-controls-drawer', left: 64, top: 52, right: 64 + 286, bottom: 706 };
-    const shiftedScaleRect: Rect = { name: '.v3d-scale (drawer-open)', left: 362, top: 676, right: 362 + 96, bottom: 706 };
+    const shiftedScaleRect: Rect = { name: '.v3d-scale (drawer-open >=820px)', left: 362, top: 676, right: 362 + 96, bottom: 706 };
+    const narrowDesktopScaleRect: Rect = { name: '.v3d-scale (drawer-open 720-819px)', left: 362, top: 720 - 146 - 30, right: 362 + 96, bottom: 720 - 146 };
+    const legAt720Rect: Rect = { name: '.v3d-leg (720x720)', left: 720 - 14 - 296, top: 720 - 14 - 125, right: 720 - 14, bottom: 720 - 14 };
     assertZeroPairwiseOverlap([drawerRect, shiftedScaleRect], 'A64-11 drawer vs shifted .v3d-scale');
+    assertZeroPairwiseOverlap([drawerRect, narrowDesktopScaleRect, legAt720Rect], 'A64-11 drawer vs lifted .v3d-scale vs .v3d-leg at 720px');
 
     const dopplerRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-doppler-leg');
     const dopplerBottom = parsePx(dopplerRule.bottom);

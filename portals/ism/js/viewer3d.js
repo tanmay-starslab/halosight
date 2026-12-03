@@ -451,9 +451,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
   --cg-press:linear-gradient(180deg,rgba(0,0,0,.26),rgba(0,0,0,.16));--cg-tint:rgba(255,255,255,.045);--cg-well:rgba(0,0,0,.26);--cg-raised:rgba(255,255,255,.13)}
 /* nested glass inside the fullscreen panel: tint and edge only, no second backdrop blur */
 .v3d .v3c-card{background:var(--cg-tint);box-shadow:var(--cg-hi);backdrop-filter:none;-webkit-backdrop-filter:none}
-.v3d.v3d-panel .v3d-fsb,.v3d.v3d-panel .v3d-pv{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 20px)}
-.v3d.v3d-panel .v3d-svb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 54px)}
-.v3d.v3d-panel .v3d-orb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 88px)}
+@media (min-width:520px){.v3d.v3d-panel .v3d-fsb,.v3d.v3d-panel .v3d-pv{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 20px)}.v3d.v3d-panel .v3d-svb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 54px)}.v3d.v3d-panel .v3d-orb{right:calc(min(340px,calc(90 * var(--vw, 1vw))) + 88px)}}
 body.v3d-noscroll{overflow:hidden}
 .v3d-sr{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
@@ -2544,7 +2542,9 @@ vec3 starAt(vec3 p, int l) {`)
     savePop.hidden = !on;
     saveStageBtn?.setAttribute("aria-expanded", String(on));
     saveOpenBtn?.setAttribute("aria-expanded", String(on));
+    el.dispatchEvent(new CustomEvent("v3d:save-pop-state", { bubbles: true, detail: { open: on } }));
   }
+  viewer.setSavePop = setSavePop;
   saveStageBtn?.addEventListener("click", ev => { ev.stopPropagation(); setSavePop(); });
   saveOpenBtn?.addEventListener("click", ev => { ev.stopPropagation(); setSavePop(); });
   q("#v3-copy-link")?.addEventListener("click", () => copyCamLink());

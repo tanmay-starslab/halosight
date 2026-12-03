@@ -177,6 +177,14 @@
   @media (min-width: 720px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-scale {
       left: 362px !important;
+      transform: none !important;
+    }
+  }
+  /* Narrow desktop stages (720-819px) with drawer open: lift scale bar above bottom-right legend (bottom 14..139px) */
+  @media (min-width: 720px) and (max-width: 819px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-scale {
+      bottom: 146px !important;
+      top: auto !important;
     }
   }
   /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
