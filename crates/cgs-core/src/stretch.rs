@@ -4,7 +4,6 @@
 //! (never replacing NaN/empty sky background with `0.0` before computing contrast limits).
 
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 
 pub const DEFAULT_ZSCALE_CONTRAST: f64 = 0.25;
 pub const DEFAULT_ZSCALE_SAMPLES: usize = 1000;
@@ -163,41 +162,37 @@ pub fn zscale_limits(
     let min_pix = 5usize.max(((npix as f64) * (1.0 - max_reject.clamp(0.0, 0.95))).round() as usize);
     let x_mid = midpoint as f64;
     let k_thresh = k_rej.max(0.5);
-    let mut active = vec![true; npix];
+    let mut active_pts: Vec<(f64, f64)> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| ((i as f64) - x_mid, val as f64))
+        .collect();
     let mut slope = 0.0_f64;
     let mut fit_ok = false;
 
     for _iter in 0..5 {
-        let mut count = 0usize;
-        let mut sum_x = 0.0_f64;
-        let mut sum_y = 0.0_f64;
-        for (i, &val) in samples.iter().enumerate() {
-            if !active[i] {
-                continue;
-            }
-            let x = (i as f64) - x_mid;
-            let y = val as f64;
-            sum_x += x;
-            sum_y += y;
-            count += 1;
-        }
+        let count = active_pts.len();
         if count < min_pix {
             fit_ok = false;
             break;
         }
 
-        let n_f = count as f64;
-        let mean_x = sum_x / n_f;
-        let mean_y = sum_y / n_f;
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        for &(x, y) in &active_pts {
+            sum_x += x;
+            sum_y += y;
+        }
+
+        let inv_n = 1.0 / (count as f64);
+        let mean_x = sum_x * inv_n;
+        let mean_y = sum_y * inv_n;
 
         let mut sxx = 0.0_f64;
         let mut sxy = 0.0_f64;
-        for (i, &val) in samples.iter().enumerate() {
-            if !active[i] {
-                continue;
-            }
-            let dx = ((i as f64) - x_mid) - mean_x;
-            let dy = (val as f64) - mean_y;
+        for &(x, y) in &active_pts {
+            let dx = x - mean_x;
+            let dy = y - mean_y;
             sxx += dx * dx;
             sxy += dx * dy;
         }
@@ -212,33 +207,19 @@ pub fn zscale_limits(
         fit_ok = true;
 
         let mut rss = 0.0_f64;
-        for (i, &val) in samples.iter().enumerate() {
-            if !active[i] {
-                continue;
-            }
-            let x = (i as f64) - x_mid;
-            let resid = (val as f64) - (a + b * x);
+        for &(x, y) in &active_pts {
+            let resid = y - (a + b * x);
             rss += resid * resid;
         }
-        let sigma = (rss / n_f).sqrt();
+        let sigma = (rss * inv_n).sqrt();
         if !sigma.is_finite() || sigma <= 1e-12 {
             break;
         }
 
         let cut = k_thresh * sigma;
-        let mut rejected_now = 0usize;
-        for (i, &val) in samples.iter().enumerate() {
-            if !active[i] {
-                continue;
-            }
-            let x = (i as f64) - x_mid;
-            let resid = ((val as f64) - (a + b * x)).abs();
-            if resid > cut {
-                active[i] = false;
-                rejected_now += 1;
-            }
-        }
-        if rejected_now == 0 {
+        let prev_len = active_pts.len();
+        active_pts.retain(|&(x, y)| (y - (a + b * x)).abs() <= cut);
+        if active_pts.len() == prev_len {
             break;
         }
     }
@@ -286,13 +267,12 @@ pub fn percentile_limits(data: &[f32], lo_pct: f64, hi_pct: f64) -> (f32, f32) {
     let idx_lo = idx_lo.min(last);
     let idx_hi = idx_hi.min(last);
 
-    let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(Ordering::Equal);
-    let (_, &mut z1, right) = finite.select_nth_unstable_by(idx_lo, cmp);
+    let (_, &mut z1, right) = finite.select_nth_unstable_by(idx_lo, f32::total_cmp);
     let z2 = if idx_hi <= idx_lo {
         z1
     } else {
         let rel_hi = idx_hi - idx_lo - 1;
-        let (_, &mut hi_val, _) = right.select_nth_unstable_by(rel_hi, cmp);
+        let (_, &mut hi_val, _) = right.select_nth_unstable_by(rel_hi, f32::total_cmp);
         hi_val
     };
 
@@ -376,10 +356,17 @@ pub fn histogram_equalize(data: &[f32], z1: f32, z2: f32) -> Vec<f64> {
     let lo = z1.min(z2);
     let hi = z1.max(z2);
     let clamp_bounds = lo.is_finite() && hi.is_finite() && hi > lo;
-    for (i, &v) in data.iter().enumerate() {
-        if v.is_finite() {
-            let vc = if clamp_bounds { v.clamp(lo, hi) } else { v };
-            indexed.push((vc, i));
+    if clamp_bounds {
+        for (i, &v) in data.iter().enumerate() {
+            if v.is_finite() {
+                indexed.push((v.clamp(lo, hi), i));
+            }
+        }
+    } else {
+        for (i, &v) in data.iter().enumerate() {
+            if v.is_finite() {
+                indexed.push((v, i));
+            }
         }
     }
 
@@ -447,11 +434,8 @@ pub fn quantize_with_stretch_and_transfer(
 ) -> Vec<u8> {
     let z1_f64 = z1 as f64;
     let z2_f64 = z2 as f64;
-    let span = (z2_f64 - z1_f64).max(1e-12);
-    let inv_span = 1.0 / span;
-    let z_valid = z1_f64.is_finite() && z2_f64.is_finite();
-
-    // Hoist contrast/bias clamping and quantization scaling out of the per-voxel loop.
+    let bounds_finite = z1_f64.is_finite() && z2_f64.is_finite();
+    let inv_span = 1.0 / (z2_f64 - z1_f64).max(1e-12);
     let c = if contrast.is_finite() {
         contrast.clamp(0.05, 10.0)
     } else {
@@ -462,77 +446,89 @@ pub fn quantize_with_stretch_and_transfer(
     } else {
         DEFAULT_BIAS
     };
-    let (q_offset, q_scale, q_lo) = if reserve_zero_empty {
+    let (offset, scale, lo_u8) = if reserve_zero_empty {
         (1.0_f64, 254.0_f64, 1.0_f64)
     } else {
         (0.0_f64, 255.0_f64, 0.0_f64)
     };
-    let finish = |base: f64| -> u8 {
+    let to_u8 = |base: f64| -> u8 {
         let t = if base.is_finite() {
             ((base - b) * c + 0.5).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        (q_offset + t * q_scale).round().clamp(q_lo, 255.0) as u8
+        (offset + t * scale).round().clamp(lo_u8, 255.0) as u8
     };
 
     let mut out = Vec::with_capacity(data.len());
     match mode {
         StretchMode::Asinh => {
-            // Hoist loop-invariant asinh normalization denominator (1/s).asinh().
-            let inv_s = 1.0 / DEFAULT_ASINH_SOFTEN.clamp(1e-6, 1e3);
-            let denom = inv_s.asinh();
-            let inv_denom = if denom > 1e-12 { 1.0 / denom } else { 0.0 };
-            let use_asinh = denom > 1e-12;
-            for &v in data {
-                if !v.is_finite() {
-                    out.push(0u8);
-                    continue;
+            if !bounds_finite {
+                let q0 = to_u8(0.0);
+                for &v in data {
+                    out.push(if v.is_finite() { q0 } else { 0u8 });
                 }
-                let base = if !z_valid {
-                    0.0
-                } else {
-                    let u = ((v as f64 - z1_f64) * inv_span).clamp(0.0, 1.0);
-                    if use_asinh {
-                        ((u * inv_s).asinh() * inv_denom).clamp(0.0, 1.0)
-                    } else {
-                        u
+            } else {
+                let inv_s = 1.0 / DEFAULT_ASINH_SOFTEN.clamp(1e-6, 1e3);
+                let denom = inv_s.asinh();
+                if denom <= 1e-12 {
+                    for &v in data {
+                        if !v.is_finite() {
+                            out.push(0u8);
+                        } else {
+                            let u = (((v as f64) - z1_f64) * inv_span).clamp(0.0, 1.0);
+                            out.push(to_u8(u));
+                        }
                     }
-                };
-                out.push(finish(base));
+                } else {
+                    let inv_denom = 1.0 / denom;
+                    for &v in data {
+                        if !v.is_finite() {
+                            out.push(0u8);
+                        } else {
+                            let u = (((v as f64) - z1_f64) * inv_span).clamp(0.0, 1.0);
+                            let base = ((u * inv_s).asinh() * inv_denom).clamp(0.0, 1.0);
+                            out.push(to_u8(base));
+                        }
+                    }
+                }
             }
         }
         StretchMode::Log => {
-            // Hoist loop-invariant ln(1 + alpha) denominator out of the per-voxel loop.
-            let a = DEFAULT_LOG_ALPHA.clamp(1.0, 1e6);
-            let inv_ln_1_plus_a = 1.0 / (1.0 + a).ln();
-            for &v in data {
-                if !v.is_finite() {
-                    out.push(0u8);
-                    continue;
+            if !bounds_finite {
+                let q0 = to_u8(0.0);
+                for &v in data {
+                    out.push(if v.is_finite() { q0 } else { 0u8 });
                 }
-                let base = if !z_valid {
-                    0.0
-                } else {
-                    let u = ((v as f64 - z1_f64) * inv_span).clamp(0.0, 1.0);
-                    ((1.0 + a * u).ln() * inv_ln_1_plus_a).clamp(0.0, 1.0)
-                };
-                out.push(finish(base));
+            } else {
+                let a = DEFAULT_LOG_ALPHA.clamp(1.0, 1e6);
+                let inv_ln_1p_a = 1.0 / (1.0 + a).ln();
+                for &v in data {
+                    if !v.is_finite() {
+                        out.push(0u8);
+                    } else {
+                        let u = (((v as f64) - z1_f64) * inv_span).clamp(0.0, 1.0);
+                        let base = ((1.0 + a * u).ln() * inv_ln_1p_a).clamp(0.0, 1.0);
+                        out.push(to_u8(base));
+                    }
+                }
             }
         }
         StretchMode::Sqrt => {
-            for &v in data {
-                if !v.is_finite() {
-                    out.push(0u8);
-                    continue;
+            if !bounds_finite {
+                let q0 = to_u8(0.0);
+                for &v in data {
+                    out.push(if v.is_finite() { q0 } else { 0u8 });
                 }
-                let base = if !z_valid {
-                    0.0
-                } else {
-                    let u = ((v as f64 - z1_f64) * inv_span).clamp(0.0, 1.0);
-                    u.sqrt().clamp(0.0, 1.0)
-                };
-                out.push(finish(base));
+            } else {
+                for &v in data {
+                    if !v.is_finite() {
+                        out.push(0u8);
+                    } else {
+                        let u = (((v as f64) - z1_f64) * inv_span).clamp(0.0, 1.0);
+                        out.push(to_u8(u.sqrt().clamp(0.0, 1.0)));
+                    }
+                }
             }
         }
         StretchMode::HistogramEqualization => {
@@ -541,7 +537,7 @@ pub fn quantize_with_stretch_and_transfer(
                 if !v.is_finite() {
                     out.push(0u8);
                 } else {
-                    out.push(finish(h));
+                    out.push(to_u8(h));
                 }
             }
         }
@@ -549,13 +545,15 @@ pub fn quantize_with_stretch_and_transfer(
         | StretchMode::MinMax
         | StretchMode::ZScale
         | StretchMode::Percentile => {
+            let span = ((z2 - z1) as f64).max(1e-12);
+            let inv_lin_span = 1.0 / span;
             for &v in data {
                 if !v.is_finite() {
                     out.push(0u8);
-                    continue;
+                } else {
+                    let base = (((v as f64) - z1_f64) * inv_lin_span).clamp(0.0, 1.0);
+                    out.push(to_u8(base));
                 }
-                let base = ((v as f64 - z1_f64) * inv_span).clamp(0.0, 1.0);
-                out.push(finish(base));
             }
         }
     }
@@ -742,6 +740,205 @@ mod tests {
         ] {
             let (z1, z2) = percentile_limits(&data, lo, hi);
             assert!(z1.is_finite() && z2.is_finite() && z1 <= z2);
+        }
+    }
+
+    #[test]
+    fn test_stretch_perf_batch46_golden_parity() {
+        // Build deterministic multi-decade synthetic image with NaNs, ties, and bright outliers
+        let mut data = Vec::with_capacity(2048);
+        for i in 0..2048usize {
+            if i % 17 == 0 {
+                data.push(f32::NAN);
+            } else if i % 53 == 0 {
+                data.push(f32::NEG_INFINITY);
+            } else if i % 97 == 0 {
+                data.push(42.0 + (i % 7) as f32 * 3.5);
+            } else if i % 11 == 0 {
+                data.push(-2.5); // repeated tie value
+            } else {
+                let u = (i as f32) / 2047.0;
+                data.push(-4.0 + 6.0 * u * u);
+            }
+        }
+
+        // Reference unoptimized ZScale (bool active mask + explicit multi-pass)
+        let ref_zscale = |vals: &[f32]| -> (f32, f32) {
+            let finite = collect_finite_voxels(vals);
+            let max_n = DEFAULT_ZSCALE_SAMPLES.max(16);
+            let mut samples: Vec<f32> = if finite.len() <= max_n {
+                finite
+            } else {
+                let step = (finite.len() as f64) / (max_n as f64);
+                (0..max_n)
+                    .map(|k| finite[((k as f64) * step).floor() as usize])
+                    .collect()
+            };
+            samples.sort_unstable_by(f32::total_cmp);
+            let npix = samples.len();
+            let zmin_data = samples[0] as f64;
+            let zmax_data = samples[npix - 1] as f64;
+            let midpoint = npix / 2;
+            let median = if npix % 2 == 1 {
+                samples[midpoint] as f64
+            } else {
+                0.5 * (samples[midpoint - 1] as f64 + samples[midpoint] as f64)
+            };
+            let min_pix =
+                5usize.max(((npix as f64) * (1.0 - DEFAULT_ZSCALE_MAX_REJECT)).round() as usize);
+            let x_mid = midpoint as f64;
+            let mut active = vec![true; npix];
+            let mut slope = 0.0_f64;
+            let mut fit_ok = false;
+            for _ in 0..5 {
+                let mut count = 0usize;
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                for (i, &v) in samples.iter().enumerate() {
+                    if active[i] {
+                        sx += (i as f64) - x_mid;
+                        sy += v as f64;
+                        count += 1;
+                    }
+                }
+                if count < min_pix {
+                    fit_ok = false;
+                    break;
+                }
+                let nf = count as f64;
+                let mx = sx / nf;
+                let my = sy / nf;
+                let (mut sxx, mut sxy) = (0.0, 0.0);
+                for (i, &v) in samples.iter().enumerate() {
+                    if active[i] {
+                        let dx = ((i as f64) - x_mid) - mx;
+                        let dy = (v as f64) - my;
+                        sxx += dx * dx;
+                        sxy += dx * dy;
+                    }
+                }
+                if sxx <= 1e-12 {
+                    fit_ok = false;
+                    break;
+                }
+                let b = sxy / sxx;
+                let a = my - b * mx;
+                slope = b;
+                fit_ok = true;
+                let mut rss = 0.0;
+                for (i, &v) in samples.iter().enumerate() {
+                    if active[i] {
+                        let r = (v as f64) - (a + b * ((i as f64) - x_mid));
+                        rss += r * r;
+                    }
+                }
+                let sigma = (rss / nf).sqrt();
+                if !sigma.is_finite() || sigma <= 1e-12 {
+                    break;
+                }
+                let cut = DEFAULT_ZSCALE_K_REJ * sigma;
+                let mut rej = 0usize;
+                for (i, &v) in samples.iter().enumerate() {
+                    if active[i] && ((v as f64) - (a + b * ((i as f64) - x_mid))).abs() > cut {
+                        active[i] = false;
+                        rej += 1;
+                    }
+                }
+                if rej == 0 {
+                    break;
+                }
+            }
+            assert!(fit_ok && slope > 0.0);
+            let adj = slope / DEFAULT_ZSCALE_CONTRAST;
+            let z1 = (median - adj * (midpoint as f64)).max(zmin_data);
+            let z2 = (median + adj * ((npix - 1 - midpoint) as f64)).min(zmax_data);
+            (z1 as f32, z2 as f32)
+        };
+
+        let (z1_opt, z2_opt) = zscale_limits(
+            &data,
+            DEFAULT_ZSCALE_CONTRAST,
+            DEFAULT_ZSCALE_SAMPLES,
+            DEFAULT_ZSCALE_MAX_REJECT,
+            DEFAULT_ZSCALE_K_REJ,
+        );
+        let (z1_ref, z2_ref) = ref_zscale(&data);
+        assert!(
+            ((z1_opt as f64) - (z1_ref as f64)).abs() <= 1e-12 * (z1_ref as f64).abs().max(1.0),
+            "zscale z1 mismatch: opt={z1_opt}, ref={z1_ref}"
+        );
+        assert!(
+            ((z2_opt as f64) - (z2_ref as f64)).abs() <= 1e-12 * (z2_ref as f64).abs().max(1.0),
+            "zscale z2 mismatch: opt={z2_opt}, ref={z2_ref}"
+        );
+
+        // Reference per-pixel scalar quantizer across all modes
+        let modes = [
+            StretchMode::Manifest,
+            StretchMode::MinMax,
+            StretchMode::Log,
+            StretchMode::Sqrt,
+            StretchMode::ZScale,
+            StretchMode::Asinh,
+            StretchMode::Percentile,
+            StretchMode::HistogramEqualization,
+        ];
+        let contrast = 1.45;
+        let bias = 0.42;
+        for &mode in &modes {
+            for &reserve_zero in &[false, true] {
+                let got = quantize_with_stretch_and_transfer(
+                    &data,
+                    mode,
+                    z1_opt,
+                    z2_opt,
+                    contrast,
+                    bias,
+                    reserve_zero,
+                );
+                let hist = if mode == StretchMode::HistogramEqualization {
+                    Some(histogram_equalize(&data, z1_opt, z2_opt))
+                } else {
+                    None
+                };
+                let span = ((z2_opt - z1_opt) as f64).max(1e-12);
+                let expected: Vec<u8> = data
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &v)| {
+                        if !v.is_finite() {
+                            return 0u8;
+                        }
+                        let base = match mode {
+                            StretchMode::Asinh => asinh_stretch(
+                                v as f64,
+                                z1_opt as f64,
+                                z2_opt as f64,
+                                DEFAULT_ASINH_SOFTEN,
+                            ),
+                            StretchMode::Log => log_stretch(
+                                v as f64,
+                                z1_opt as f64,
+                                z2_opt as f64,
+                                DEFAULT_LOG_ALPHA,
+                            ),
+                            StretchMode::Sqrt => sqrt_stretch(v as f64, z1_opt as f64, z2_opt as f64),
+                            StretchMode::HistogramEqualization => hist.as_ref().unwrap()[idx],
+                            _ => (((v as f64) - (z1_opt as f64)) / span).clamp(0.0, 1.0),
+                        };
+                        let t = apply_contrast_bias(base, contrast, bias);
+                        if reserve_zero {
+                            (1.0 + t * 254.0).round().clamp(1.0, 255.0) as u8
+                        } else {
+                            (t * 255.0).round().clamp(0.0, 255.0) as u8
+                        }
+                    })
+                    .collect();
+                assert_eq!(
+                    got, expected,
+                    "quantize mismatch for mode={mode:?}, reserve_zero={reserve_zero}"
+                );
+            }
         }
     }
 
