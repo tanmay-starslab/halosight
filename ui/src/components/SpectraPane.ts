@@ -1101,6 +1101,8 @@ export class SpectraPane {
   private salsaBannerCssLoaded = false;
   private localSurveyCssLoaded = false;
   private physicalIntuitionCssLoaded = false;
+  private controlsPopoverCssLoaded = false;
+  private obsDetectabilityCssLoaded = false;
   private salsaBannerTextEl!: HTMLElement;
   private salsaBannerMetricsEl!: HTMLElement;
   private salsaInfoBtn!: HTMLButtonElement;
@@ -3997,6 +3999,10 @@ export class SpectraPane {
 
   private setControlsOpen(open: boolean): void {
     if (this.controlsOpen === open) return;
+    if (open) {
+      this.ensureControlsPopoverCss();
+      this.ensureObsDetectabilityCss();
+    }
     if (open && this.sightlineFinderOpen) {
       this.closeSightlineFinder({ silent: true });
     }
@@ -4006,6 +4012,22 @@ export class SpectraPane {
     this.controlsBtn.classList.toggle('active', open);
     this.controlsBtn.setAttribute('aria-expanded', String(open));
     uisfx.play(open ? 'popover-open' : 'popover-close');
+  }
+
+  private ensureControlsPopoverCss(): void {
+    if (this.controlsPopoverCssLoaded) return;
+    this.controlsPopoverCssLoaded = true;
+    void import('../styles/spectra-controls-popover.css').catch(() => {
+      this.controlsPopoverCssLoaded = false;
+    });
+  }
+
+  private ensureObsDetectabilityCss(): void {
+    if (this.obsDetectabilityCssLoaded) return;
+    this.obsDetectabilityCssLoaded = true;
+    void import('../styles/obs-detectability-controls.css').catch(() => {
+      this.obsDetectabilityCssLoaded = false;
+    });
   }
 
   isSightlineFinderOpen(): boolean {
@@ -5340,6 +5362,7 @@ export class SpectraPane {
         this.syncComparisonUi();
         this.syncInspector();
         if (isDetectability) {
+          this.ensureObsDetectabilityCss();
           this.syncObservatoryUi(getObservatoryState());
           this.syncDetectabilityIonRail();
         }

@@ -446,7 +446,14 @@ function createToastController(root: HTMLElement): (message: string, sub?: strin
   root.appendChild(toastEl);
 
   let hideTimer: number | null = null;
+  let toastCssLoaded = false;
   return (message: string, sub?: string) => {
+    if (!toastCssLoaded) {
+      toastCssLoaded = true;
+      void import('./styles/cgs-toast.css').catch(() => {
+        toastCssLoaded = false;
+      });
+    }
     toastEl.innerHTML = '';
     const dot = document.createElement('span');
     dot.className = 'cgs-toast-dot';

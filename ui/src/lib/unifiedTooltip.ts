@@ -294,6 +294,15 @@ export class UnifiedTooltipController {
   private visible = false;
   private showTimer: ReturnType<typeof setTimeout> | null = null;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
+  private tooltipCssLoaded = false;
+
+  private ensureTooltipCss(): void {
+    if (this.tooltipCssLoaded) return;
+    this.tooltipCssLoaded = true;
+    void import('../styles/unified-tooltip.css').catch(() => {
+      this.tooltipCssLoaded = false;
+    });
+  }
   private installed = false;
   private lastPointerDownAt = 0;
   private observer: MutationObserver | null = null;
@@ -683,6 +692,7 @@ export class UnifiedTooltipController {
   }
 
   private scheduleShow(anchor: Element, delayMs: number): void {
+    this.ensureTooltipCss();
     this.clearTimer();
     this.unlinkDescribedBy();
     this.activeAnchor = anchor;
@@ -704,6 +714,7 @@ export class UnifiedTooltipController {
   }
 
   private renderForAnchor(anchor: Element): void {
+    this.ensureTooltipCss();
     if (!this.el || !this.headEl || !this.titleEl || !this.shortcutEl || !this.bodyEl || !this.physicsEl) {
       return;
     }
