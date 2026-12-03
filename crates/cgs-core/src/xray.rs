@@ -555,6 +555,78 @@ pub fn extract_beam_cells(
     cells
 }
 
+/// Accumulate `amp * exp(-inv_2s2 * ((e_min + j * de) - mu)^2)` for `j in j0..=j1` on a uniform grid
+/// using a peak-centered outward multiplicative recurrence with 32-bin re-anchoring.
+/// Eliminates >93% of `f64::exp` calls while guaranteeing `<= 1e-12` relative parity.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn add_gaussian_recurrence(
+    out: &mut [f64],
+    e_min: f64,
+    de: f64,
+    inv_de: f64,
+    j0: usize,
+    j1: usize,
+    mu: f64,
+    amp: f64,
+    inv_2s2: f64,
+) {
+    if j0 > j1 {
+        return;
+    }
+    let e_min_minus_mu = e_min - mu;
+    if j1 - j0 <= 4 {
+        for (k, slot) in out[j0..=j1].iter_mut().enumerate() {
+            let d = e_min_minus_mu + ((j0 + k) as f64) * de;
+            *slot += amp * (-d * d * inv_2s2).exp();
+        }
+        return;
+    }
+
+    let j_mid = (((mu - e_min) * inv_de).round() as isize).clamp(j0 as isize, j1 as isize) as usize;
+    let d_mid = e_min_minus_mu + (j_mid as f64) * de;
+    let g_mid = amp * (-d_mid * d_mid * inv_2s2).exp();
+    out[j_mid] += g_mid;
+
+    let step = (-2.0 * inv_2s2 * de * de).exp();
+
+    if j_mid < j1 {
+        let mut g = g_mid;
+        let mut ratio = (-inv_2s2 * de * (2.0 * d_mid + de)).exp();
+        for (step_idx, slot) in out[(j_mid + 1)..=j1].iter_mut().enumerate() {
+            let steps = step_idx + 1;
+            if steps & 31 == 0 {
+                let d = e_min_minus_mu + ((j_mid + steps) as f64) * de;
+                g = amp * (-d * d * inv_2s2).exp();
+                ratio = (-inv_2s2 * de * (2.0 * d + de)).exp();
+                *slot += g;
+            } else {
+                g *= ratio;
+                *slot += g;
+                ratio *= step;
+            }
+        }
+    }
+
+    if j_mid > j0 {
+        let mut g = g_mid;
+        let mut ratio = (-inv_2s2 * de * (-2.0 * d_mid + de)).exp();
+        for (step_idx, slot) in out[j0..j_mid].iter_mut().rev().enumerate() {
+            let steps = step_idx + 1;
+            if steps & 31 == 0 {
+                let d = e_min_minus_mu + ((j_mid - steps) as f64) * de;
+                g = amp * (-d * d * inv_2s2).exp();
+                ratio = (-inv_2s2 * de * (-2.0 * d + de)).exp();
+                *slot += g;
+            } else {
+                g *= ratio;
+                *slot += g;
+                ratio *= step;
+            }
+        }
+    }
+}
+
 /// Synthesize a mock X-ray microcalorimeter spectrum from a slice of [`XrayBeamCell`]s and
 /// perform automatic moment + multiplet Gaussian-deconvolved recovery of `v_bulk` and `sigma_turb`.
 pub fn synthesize_xray_microcalorimeter(
@@ -691,7 +763,7 @@ pub fn synthesize_xray_microcalorimeter(
         comp_weight[ci] = c.rel_strength * inv_rel_sum;
     }
 
-    let acc = cells
+    let mut acc = cells
         .par_iter()
         .fold(init_acc, |mut a, cell| {
             let t_k = cell.temp_k;
@@ -797,10 +869,17 @@ pub fn synthesize_xray_microcalorimeter(
                     .max(0) as usize;
                 let norm_tot = l_comp * inv_sqrt_2pi / sigma_tot;
                 let inv_2s2_tot = 0.5 / (sigma_tot * sigma_tot);
-                for j in j0..=j1 {
-                    let diff = energy_kev[j] - e_i;
-                    a.conv_line[j] += norm_tot * (-diff * diff * inv_2s2_tot).exp();
-                }
+                add_gaussian_recurrence(
+                    &mut a.conv_line,
+                    e_min,
+                    de,
+                    inv_de,
+                    j0,
+                    j1,
+                    e_i,
+                    norm_tot,
+                    inv_2s2_tot,
+                );
 
                 // Intrinsic (un-convolved) thermal + Doppler profile
                 let half_span_intr = 5.5 * sigma_intr;
@@ -811,10 +890,17 @@ pub fn synthesize_xray_microcalorimeter(
                     .max(0) as usize;
                 let norm_intr = l_comp * inv_sqrt_2pi / sigma_intr;
                 let inv_2s2_intr = 0.5 / (sigma_intr * sigma_intr);
-                for j in k0..=k1 {
-                    let diff = energy_kev[j] - e_i;
-                    a.intr_line[j] += norm_intr * (-diff * diff * inv_2s2_intr).exp();
-                }
+                add_gaussian_recurrence(
+                    &mut a.intr_line,
+                    e_min,
+                    de,
+                    inv_de,
+                    k0,
+                    k1,
+                    e_i,
+                    norm_intr,
+                    inv_2s2_intr,
+                );
             }
 
             a
@@ -837,8 +923,6 @@ pub fn synthesize_xray_microcalorimeter(
             a.lx_hard += b.lx_hard;
             a
         });
-
-    let mut acc = acc;
 
     let true_v_bulk_kms = if acc.w_line_sum > 0.0 {
         acc.w_v_sum / acc.w_line_sum
@@ -984,10 +1068,17 @@ fn recover_microcalorimeter_kinematics(
             let j1 = (j1_f.ceil() as isize).min((n - 1) as isize) as usize;
             let pref = amp * comp_weight_norm[ci] / sig;
             let inv_2s2 = 0.5 / (sig * sig);
-            for j in j0..=j1 {
-                let d = energy_kev[j] - mu;
-                out[j] += pref * (-d * d * inv_2s2).exp();
-            }
+            add_gaussian_recurrence(
+                out,
+                e_grid_min,
+                de,
+                inv_de,
+                j0,
+                j1,
+                mu,
+                pref,
+                inv_2s2,
+            );
         }
     };
 
@@ -1065,7 +1156,12 @@ fn recover_microcalorimeter_kinematics(
             // Normal equations J^T J (symmetric 3x3) and J^T r (3)
             let inv_amp = 1.0 / amp.max(1e-12);
             let inv_ds = 1.0 / ds;
-            h_base = [[0.0_f64; 3]; 3];
+            let mut h00 = 0.0_f64;
+            let mut h01 = 0.0_f64;
+            let mut h02 = 0.0_f64;
+            let mut h11 = 0.0_f64;
+            let mut h12 = 0.0_f64;
+            let mut h22 = 0.0_f64;
             g = [0.0_f64; 3];
             for j in 0..n {
                 let m0j = m0[j];
@@ -1076,16 +1172,14 @@ fn recover_microcalorimeter_kinematics(
                 g[0] += j0 * r;
                 g[1] += j1 * r;
                 g[2] += j2 * r;
-                h_base[0][0] += j0 * j0;
-                h_base[0][1] += j0 * j1;
-                h_base[0][2] += j0 * j2;
-                h_base[1][1] += j1 * j1;
-                h_base[1][2] += j1 * j2;
-                h_base[2][2] += j2 * j2;
+                h00 += j0 * j0;
+                h01 += j0 * j1;
+                h02 += j0 * j2;
+                h11 += j1 * j1;
+                h12 += j1 * j2;
+                h22 += j2 * j2;
             }
-            h_base[1][0] = h_base[0][1];
-            h_base[2][0] = h_base[0][2];
-            h_base[2][1] = h_base[1][2];
+            h_base = [[h00, h01, h02], [h01, h11, h12], [h02, h12, h22]];
             need_jacobian = false;
         }
 
@@ -1558,6 +1652,68 @@ mod tests {
             spec.true_v_bulk_kms,
             ref_v_bulk
         );
+    }
+
+    #[test]
+    fn test_wave108a_xray_golden_parity() {
+        // Verify peak-centered outward Gaussian recurrence with 32-bin re-anchoring matches direct
+        // exp() evaluation to <= 1e-12 across narrow, moderate, and 1024-bin wide profiles.
+        let n = 1024usize;
+        let e_min = 6.4_f64;
+        let e_max = 6.9_f64;
+        let de = (e_max - e_min) / ((n - 1) as f64);
+        let inv_de = 1.0 / de;
+
+        for &(mu, sigma, amp) in &[
+            (6.7004_f64, 0.0012_f64, 1.75e-3_f64),
+            (6.6521, 0.015, 4.2e-4),
+            (6.4100, 0.045, 9.1e-5),
+            (6.8950, 0.032, 3.3e-4),
+        ] {
+            let inv_2s2 = 0.5 / (sigma * sigma);
+            let span = 8.5 * sigma;
+            let j0 = (((mu - span - e_min) * inv_de).floor() as isize).max(0) as usize;
+            let j1 = (((mu + span - e_min) * inv_de).ceil() as isize)
+                .min((n - 1) as isize)
+                .max(0) as usize;
+            let mut opt = vec![0.0_f64; n];
+            add_gaussian_recurrence(
+                &mut opt,
+                e_min,
+                de,
+                inv_de,
+                j0,
+                j1,
+                mu,
+                amp,
+                inv_2s2,
+            );
+            let mut max_rel = 0.0_f64;
+            for (k, &opt_v) in opt[j0..=j1].iter().enumerate() {
+                let d = (e_min - mu) + ((j0 + k) as f64) * de;
+                let ref_v = amp * (-d * d * inv_2s2).exp();
+                let rel = (opt_v - ref_v).abs() / ref_v.max(amp * 1e-12);
+                max_rel = max_rel.max(rel);
+            }
+            assert!(
+                max_rel <= 1.0e-12,
+                "Gaussian recurrence parity drift for mu={mu}, sigma={sigma}: max_rel={max_rel:e}"
+            );
+        }
+
+        // End-to-end kinematic recovery & flux conservation check
+        let cells = synthetic_turbulent_beam(600, 210.0, 185.0, 4.2);
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.045,
+            num_bins: 512,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+        assert_eq!(spec.flux.len(), 512);
+        assert_eq!(spec.intrinsic_flux.len(), 512);
+        assert!((spec.recovered_v_bulk_kms - spec.true_v_bulk_kms).abs() < 25.0);
+        assert!((spec.recovered_sigma_turb_kms - spec.true_sigma_turb_kms).abs() < 40.0);
     }
 
     #[test]

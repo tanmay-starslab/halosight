@@ -8,6 +8,15 @@
  * 4. WCAG 2.1 focus restoration to the invoking outside trigger element when the last modal closes.
  */
 
+let labModalScrollabilityCssLoaded = false;
+function ensureLabModalScrollabilityStyles(): void {
+  if (labModalScrollabilityCssLoaded) return;
+  labModalScrollabilityCssLoaded = true;
+  void import('../styles/lab-modal-scrollability.css').catch(() => {
+    labModalScrollabilityCssLoaded = false;
+  });
+}
+
 export interface ManagedModal {
   /** Stable unique modal identifier (e.g. `'multiMessenger'`, `'radioObservatory'`, `'settings'`). */
   id: string;
@@ -107,6 +116,7 @@ export class ModalManager {
     // 2. Append any registered modals that became open outside `manager.open()`
     for (const modal of this.registry.values()) {
       if (modal.isOpen() && !this.openStack.includes(modal.id)) {
+        ensureLabModalScrollabilityStyles();
         this.openStack.push(modal.id);
       }
     }
@@ -124,6 +134,7 @@ export class ModalManager {
   noteOpened(id: string, opts?: { closeOthers?: boolean }): void {
     const modal = this.registry.get(id);
     if (!modal) return;
+    ensureLabModalScrollabilityStyles();
     if (!this.returnFocusTargets.has(id)) {
       this.returnFocusTargets.set(id, captureOutsideFocus(this.registry.values()));
     }
@@ -138,6 +149,7 @@ export class ModalManager {
    * and trigger focus capture for WCAG 2.1 focus restoration on close.
    */
   open(id: string, openAction: () => void, opts?: { closeOthers?: boolean }): void {
+    ensureLabModalScrollabilityStyles();
     const modal = this.registry.get(id);
     const triggerFocus = captureOutsideFocus(this.registry.values());
     const shouldCloseOthers = opts?.closeOthers !== false && !(modal?.nonExclusive ?? false);
