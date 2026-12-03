@@ -924,7 +924,8 @@ pub fn top_hat_window(x: f64) -> f64 {
         let x2 = x * x;
         1.0 - x2 / 10.0 + (x2 * x2) / 280.0
     } else {
-        3.0 * (x.sin() - x * x.cos()) / (x * x * x)
+        let (s, c) = x.sin_cos();
+        3.0 * (s - x * c) / (x * x * x)
     }
 }
 
@@ -961,16 +962,16 @@ fn integrate_sigma2_tophat(k_grid: &[f64], pk_grid: &[f64], r_hmpc: f64) -> f64 
 struct HalofitParams {
     valid: bool,
     k_sigma: f64,
+    inv_k_sigma: f64,
     a_n: f64,
     b_n: f64,
-    c_n: f64,
-    gamma_n: f64,
+    three_minus_gamma: f64,
+    c_f3_pow: f64,
     alpha_n: f64,
     beta_n: f64,
     nu_n: f64,
-    f1: f64,
+    three_f1: f64,
     f2: f64,
-    f3: f64,
 }
 
 impl HalofitParams {
@@ -1030,16 +1031,16 @@ impl HalofitParams {
             return Self {
                 valid: false,
                 k_sigma: 100.0,
+                inv_k_sigma: 0.01,
                 a_n: 0.0,
                 b_n: 0.0,
-                c_n: 0.0,
-                gamma_n: 0.0,
+                three_minus_gamma: 3.0,
+                c_f3_pow: 0.0,
                 alpha_n: 0.0,
                 beta_n: 0.0,
                 nu_n: 0.0,
-                f1: 1.0,
+                three_f1: 3.0,
                 f2: 1.0,
-                f3: 1.0,
             };
         }
 
@@ -1090,29 +1091,35 @@ impl HalofitParams {
         let f1 = om_z.powf(-0.0307);
         let f2 = om_z.powf(-0.0585);
         let f3 = om_z.powf(0.0743);
+        let three_minus_gamma = 3.0 - gamma_n;
+        let c_f3_pow = (c_n * f3).powf(three_minus_gamma);
 
         Self {
             valid: true,
             k_sigma,
+            inv_k_sigma: r_sigma,
             a_n,
             b_n,
-            c_n,
-            gamma_n,
+            three_minus_gamma,
+            c_f3_pow,
             alpha_n,
             beta_n,
             nu_n,
-            f1,
+            three_f1: 3.0 * f1,
             f2,
-            f3,
         }
     }
 
+    #[inline]
     fn eval_p_nl(&self, k_hmpc: f64, p_lin: f64) -> f64 {
         if !self.valid || p_lin <= 0.0 || k_hmpc <= 0.0 {
             return p_lin.max(0.0);
         }
-        let delta_l2 = k_hmpc * k_hmpc * k_hmpc * p_lin / (2.0 * PI * PI);
-        let y = k_hmpc / self.k_sigma;
+        const TWO_PI2: f64 = 2.0 * PI * PI;
+        const INV_2PI2: f64 = 1.0 / TWO_PI2;
+        let k3 = k_hmpc * k_hmpc * k_hmpc;
+        let delta_l2 = k3 * p_lin * INV_2PI2;
+        let y = k_hmpc * self.inv_k_sigma;
         let f_y = 0.25 * y + 0.125 * y * y;
 
         // Two-halo quasi-linear term
@@ -1120,13 +1127,84 @@ impl HalofitParams {
             * ((1.0 + delta_l2).powf(self.beta_n) / (1.0 + self.alpha_n * delta_l2).max(1e-12))
             * (-f_y).exp();
 
-        // One-halo nonlinear term
-        let delta_h_prime = (self.a_n * y.powf(3.0 * self.f1))
-            / (1.0 + self.b_n * y.powf(self.f2) + (self.c_n * self.f3 * y).powf(3.0 - self.gamma_n));
+        // One-halo nonlinear term: compute ln(y) once instead of 3 separate powf() calls
+        let ln_y = y.ln();
+        let y_3f1 = (ln_y * self.three_f1).exp();
+        let y_f2 = (ln_y * self.f2).exp();
+        let y_3mg = (ln_y * self.three_minus_gamma).exp();
+        let delta_h_prime = (self.a_n * y_3f1)
+            / (1.0 + self.b_n * y_f2 + self.c_f3_pow * y_3mg);
         let delta_h2 = delta_h_prime / (1.0 + self.nu_n / (y * y).max(1e-12));
 
         let delta_nl2 = (delta_q2 + delta_h2).max(delta_l2 * 0.5);
-        (delta_nl2 * 2.0 * PI * PI / (k_hmpc * k_hmpc * k_hmpc)).max(0.0)
+        (delta_nl2 * TWO_PI2 / k3).max(0.0)
+    }
+}
+
+/// Precomputed redshift-invariant parameters for `baryonic_suppression_factor`.
+#[derive(Debug, Clone, Copy)]
+struct BaryonSuppressionPrecomp {
+    is_dmo: bool,
+    amp_z: f64,
+    z_factor: f64,
+    ln_k_onset: f64,
+    ln_k_peak: f64,
+    inv_width_ln10: f64,
+    ln_k_star: f64,
+}
+
+impl BaryonSuppressionPrecomp {
+    #[inline]
+    fn new(model: BaryonModel, z: f64) -> Self {
+        let (amp, k_onset, k_peak, width, z_exp, k_star) = match model {
+            BaryonModel::Dmo => {
+                return Self {
+                    is_dmo: true,
+                    amp_z: 0.0,
+                    z_factor: 1.0,
+                    ln_k_onset: 0.0,
+                    ln_k_peak: 0.0,
+                    inv_width_ln10: 0.0,
+                    ln_k_star: 0.0,
+                };
+            }
+            BaryonModel::Tng300 => (0.165, 0.35_f64, 4.8_f64, 0.58, 0.42, 14.5_f64),
+            BaryonModel::SimbaAgnJets => (0.355, 0.10_f64, 3.8_f64, 0.68, 0.36, 16.5_f64),
+            BaryonModel::FlamingoFiducial => (0.220, 0.22_f64, 4.5_f64, 0.60, 0.40, 15.0_f64),
+            BaryonModel::FlamingoStrongAgn => (0.320, 0.14_f64, 4.2_f64, 0.64, 0.35, 16.0_f64),
+        };
+        let z_factor = (1.0 + z.max(0.0)).powf(-z_exp);
+        Self {
+            is_dmo: false,
+            amp_z: amp * z_factor,
+            z_factor,
+            ln_k_onset: k_onset.ln(),
+            ln_k_peak: k_peak.ln(),
+            inv_width_ln10: 1.0 / (width * std::f64::consts::LN_10),
+            ln_k_star: k_star.ln(),
+        }
+    }
+
+    #[inline]
+    fn eval_with_ln_k(&self, k_hmpc: f64, ln_k: f64) -> f64 {
+        if self.is_dmo || k_hmpc <= 0.02 {
+            return 1.0;
+        }
+        let turn_on = 1.0 / (1.0 + (2.2 * (self.ln_k_onset - ln_k)).exp());
+        let lk_over_w = (ln_k - self.ln_k_peak) * self.inv_width_ln10;
+        let spoon = (-0.5 * lk_over_w * lk_over_w).exp();
+        let d_star = ln_k - self.ln_k_star;
+        let upturn = 0.26 * (2.1 * d_star).exp() / (1.0 + 0.18 * (1.6 * d_star).exp());
+        let s = 1.0 - self.amp_z * turn_on * (0.38 + 0.62 * spoon) + upturn * self.z_factor;
+        s.clamp(0.45, 1.45)
+    }
+
+    #[inline]
+    fn eval(&self, k_hmpc: f64) -> f64 {
+        if self.is_dmo || k_hmpc <= 0.02 {
+            return 1.0;
+        }
+        self.eval_with_ln_k(k_hmpc, k_hmpc.ln())
     }
 }
 
@@ -1779,8 +1857,13 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
     let dv_over_rd = d_v_mpc / r_d_mpc;
 
     // Alcock–Paczynski dilation factors relative to fiducial Planck18 LambdaCDM
-    let fid = CosmologyParams::planck18();
-    let fid_eh = Eh98Params::compute(&fid);
+    static FID_PLANCK18: std::sync::OnceLock<(CosmologyParams, Eh98Params)> =
+        std::sync::OnceLock::new();
+    let (fid, fid_eh) = FID_PLANCK18.get_or_init(|| {
+        let f = CosmologyParams::planck18();
+        let e = Eh98Params::compute(&f);
+        (f, e)
+    });
     let (alpha_perp, alpha_parallel) = if z > 1e-4 {
         let fid_dm_rd = fid.d_m_mpc(z) / fid_eh.r_d_mpc;
         let fid_dh_rd = fid.d_h_mpc(z) / fid_eh.r_d_mpc;
@@ -1806,17 +1889,27 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
     }
     let sigma8_raw2 = integrate_sigma2_tophat(&k_int, &p_raw_int, 8.0);
     let norm_as = (cosmo.sigma8 * cosmo.sigma8) / sigma8_raw2.max(1e-30);
+    let dz2 = d_z * d_z;
+    let norm_as_dz2 = norm_as * dz2;
 
-    let p_lin0_int: Vec<f64> = p_raw_int.iter().map(|p| norm_as * p).collect();
-    let p_linz_int: Vec<f64> = p_lin0_int.iter().map(|p| p * d_z * d_z).collect();
-    let sigma8_check = integrate_sigma2_tophat(&k_int, &p_lin0_int, 8.0).sqrt();
+    // Precompute wt * k^3 * P_lin0(k) and P_lin(k, z) in one pass (avoids intermediate p_lin0_int Vec)
+    let dlnk_int = (k_int[n_int - 1] / k_int[0]).ln() / ((n_int - 1) as f64);
+    let mut wt_k3_plin0 = Vec::with_capacity(n_int);
+    let mut p_linz_int = Vec::with_capacity(n_int);
+    for i in 0..n_int {
+        let k = k_int[i];
+        let wt = if i == 0 || i == n_int - 1 { 0.5 } else { 1.0 };
+        let p_raw = p_raw_int[i];
+        wt_k3_plin0.push(wt * k * k * k * (norm_as * p_raw));
+        p_linz_int.push(norm_as_dz2 * p_raw);
+    }
+    let sigma8_check = integrate_sigma2_tophat_precomp(&k_int, &wt_k3_plin0, dlnk_int, 8.0).sqrt();
 
     // 3. Nonlinear Halofit (Takahashi+12)
     let halofit = HalofitParams::fit(&k_int, &p_linz_int, &cosmo, z);
 
     // Pairwise velocity dispersion in comoving h^-1 Mpc: sigma_p = (1 + z) * sigma_v / (100 * E(z))
     let sigma_p_hmpc = (1.0 + z) * sigma_v_kms / (100.0 * e_z);
-    let norm_as_dz2 = norm_as * d_z * d_z;
 
     // Precompute k-invariant 16-pt Gauss–Legendre RSD multipole nodes on mu in [0, 1]
     let mut rsd_gl_w0 = [0.0_f64; 16];
@@ -1862,20 +1955,27 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
     let mut s_bary_min = 1.0_f64;
     let mut k_s_bary_min_hmpc = 1.0_f64;
 
+    // Precompute redshift-invariant baryonic suppression models once for all k & 2D RSD points
+    let bary_tng = BaryonSuppressionPrecomp::new(BaryonModel::Tng300, z);
+    let bary_simba = BaryonSuppressionPrecomp::new(BaryonModel::SimbaAgnJets, z);
+    let bary_flam_fid = BaryonSuppressionPrecomp::new(BaryonModel::FlamingoFiducial, z);
+    let bary_flam_strong = BaryonSuppressionPrecomp::new(BaryonModel::FlamingoStrongAgn, z);
+    let bary_active = BaryonSuppressionPrecomp::new(baryon_model, z);
+
     for i in 0..n_k {
         let lk = out_lk_min + out_dlk * (i as f64);
         let k = lk.exp();
         let t_bao = eh.transfer_bao(k);
         let t_nw = eh.transfer_no_wiggle(k);
-        let p_pref = norm_as_dz2 * k.powf(cosmo.n_s);
+        let p_pref = norm_as_dz2 * (lk * cosmo.n_s).exp();
         let p_lin = p_pref * t_bao * t_bao;
         let p_nw = p_pref * t_nw * t_nw;
         let p_nl_dmo = halofit.eval_p_nl(k, p_lin);
 
-        let s_tng = baryonic_suppression_factor(BaryonModel::Tng300, k, z);
-        let s_simba = baryonic_suppression_factor(BaryonModel::SimbaAgnJets, k, z);
-        let s_flam_fid = baryonic_suppression_factor(BaryonModel::FlamingoFiducial, k, z);
-        let s_flam_strong = baryonic_suppression_factor(BaryonModel::FlamingoStrongAgn, k, z);
+        let s_tng = bary_tng.eval_with_ln_k(k, lk);
+        let s_simba = bary_simba.eval_with_ln_k(k, lk);
+        let s_flam_fid = bary_flam_fid.eval_with_ln_k(k, lk);
+        let s_flam_strong = bary_flam_strong.eval_with_ln_k(k, lk);
         let s_active = match baryon_model {
             BaryonModel::Dmo => 1.0,
             BaryonModel::Tng300 => s_tng,
@@ -1909,7 +2009,7 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
             t_nw,
         });
     }
-    let s_bary_k1 = baryonic_suppression_factor(baryon_model, 1.0, z);
+    let s_bary_k1 = bary_active.eval_with_ln_k(1.0, 0.0);
 
     // 5. 2D RSD P(k_perp, k_par) grid showing Kaiser linear squashing + FoG small-scale elongation
     // Exploit symmetry of k_mag = sqrt(k_perp^2 + k_par^2) across the diagonal to halve P_hydro evaluations.
@@ -1930,7 +2030,7 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
             let t_bao = eh.transfer_bao(k_mag);
             let p_lin = norm_as_dz2 * k_mag.powf(cosmo.n_s) * t_bao * t_bao;
             let p_nl = halofit.eval_p_nl(k_mag, p_lin);
-            let p_h = p_nl * baryonic_suppression_factor(baryon_model, k_mag, z);
+            let p_h = p_nl * bary_active.eval(k_mag);
 
             // (i, j) entry: (k_par = axes[i], k_perp = axes[j])
             let mu_ij = (k_par / k_mag).clamp(0.0, 1.0);
@@ -1966,18 +2066,20 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
     let neg_half_sig2 = -0.5 * sigma_nl_z * sigma_nl_z;
     let xi_pref_const = norm_as_dz2 * dk_xi / (2.0 * PI * PI);
     let mut k_xi = Vec::with_capacity(n_k_xi);
-    let mut w_bao_xi = Vec::with_capacity(n_k_xi);
-    let mut w_nw_xi = Vec::with_capacity(n_k_xi);
+    let mut w_bao_over_k = Vec::with_capacity(n_k_xi);
+    let mut w_nw_over_k = Vec::with_capacity(n_k_xi);
+    let ns_plus_1 = cosmo.n_s + 1.0;
     for i in 0..n_k_xi {
         let k = k_xi_min + (i as f64) * dk_xi;
         let t_b = eh.transfer_bao(k);
         let t_n = eh.transfer_no_wiggle(k);
         let damp = (neg_half_sig2 * k * k).exp();
         let trap = if i == 0 || i == n_k_xi - 1 { 0.5 } else { 1.0 };
-        let pref = trap * xi_pref_const * k.powf(cosmo.n_s + 2.0) * damp;
+        // Pre-divide by k so j_0(k*r) = sin(k*r)/(k*r) requires zero per-k divisions inside the r-loop
+        let pref_over_k = trap * xi_pref_const * k.powf(ns_plus_1) * damp;
         k_xi.push(k);
-        w_bao_xi.push(pref * t_b * t_b);
-        w_nw_xi.push(pref * t_n * t_n);
+        w_bao_over_k.push(pref_over_k * t_b * t_b);
+        w_nw_over_k.push(pref_over_k * t_n * t_n);
     }
 
     let n_r = 132usize;
@@ -1994,16 +2096,16 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
         let r = r_min + dr_xi * (ir as f64);
         let dx = dk_xi * r;
         let (sin_dx, cos_dx) = dx.sin_cos();
-        let mut xi_b = 0.0;
-        let mut xi_n = 0.0;
+        let mut sum_b = 0.0;
+        let mut sum_n = 0.0;
         // Block-reanchored trigonometric recurrence (every 32 steps) preserves < 1e-14 accuracy
-        // while cutting sin() calls by ~32x across 132 * 1200 = 158,400 evaluations.
+        // while cutting sin() calls by ~32x and eliminating all 158,400 inner divisions
+        // (since k_xi_min * r >= 1.5e-3 >> 1e-4 for all r >= 15 h^-1 Mpc).
         let mut sin_x = 0.0_f64;
         let mut cos_x = 1.0_f64;
         for ik in 0..n_k_xi {
-            let x = k_xi[ik] * r;
             if (ik & 31) == 0 {
-                let (s, c) = x.sin_cos();
+                let (s, c) = (k_xi[ik] * r).sin_cos();
                 sin_x = s;
                 cos_x = c;
             } else {
@@ -2012,18 +2114,14 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
                 sin_x = next_s;
                 cos_x = next_c;
             }
-            let j0 = if x.abs() < 1e-4 {
-                let x2 = x * x;
-                1.0 - x2 / 6.0 + (x2 * x2) / 120.0
-            } else {
-                sin_x / x
-            };
-            xi_b += w_bao_xi[ik] * j0;
-            xi_n += w_nw_xi[ik] * j0;
+            sum_b += w_bao_over_k[ik] * sin_x;
+            sum_n += w_nw_over_k[ik] * sin_x;
         }
-        let r2 = r * r;
-        let r2_b = r2 * xi_b;
-        let r2_n = r2 * xi_n;
+        let inv_r = 1.0 / r;
+        let xi_b = sum_b * inv_r;
+        let xi_n = sum_n * inv_r;
+        let r2_b = r * sum_b;
+        let r2_n = r * sum_n;
         let r2_g = bias_b1_sq * r2_b;
         if (85.0..=125.0).contains(&r) && r2_b > xi_bao_peak_r2 {
             xi_bao_peak_r2 = r2_b;
@@ -2109,15 +2207,7 @@ pub fn analyze_lss_bao(req: &LssBaoRequest) -> LssBaoResult {
     let rho_m0_h = cosmo.omega_m * RHO_CRIT_0_H2_MSUN_MPC3;
     let inv_4pi_rho = 3.0 / (4.0 * PI * rho_m0_h);
 
-    // Precompute wt * k^3 * P_lin0(k) once for all 72 top-hat variance integrations
-    let dlnk_int = (k_int[n_int - 1] / k_int[0]).ln() / ((n_int - 1) as f64);
-    let mut wt_k3_plin0 = Vec::with_capacity(n_int);
-    for i in 0..n_int {
-        let k = k_int[i];
-        let wt = if i == 0 || i == n_int - 1 { 0.5 } else { 1.0 };
-        wt_k3_plin0.push(wt * k * k * k * p_lin0_int[i]);
-    }
-
+    // Reuse precomputed wt_k3_plin0 and dlnk_int for all 72 top-hat variance integrations
     let mut log10_m_arr = Vec::with_capacity(n_hmf);
     let mut m_arr = Vec::with_capacity(n_hmf);
     let mut r_lag_arr = Vec::with_capacity(n_hmf);
@@ -2657,6 +2747,51 @@ mod tests {
         let n = res.rsd_grid_size;
         for i in 0..n {
             assert!(res.rsd_2d_pk[i * n + i] > 0.0);
+        }
+    }
+
+    #[test]
+    fn test_wave106d_lss_bao_perf_parity() {
+        // 1. Verify BaryonSuppressionPrecomp matches baryonic_suppression_factor <= 1e-12
+        for model in BaryonModel::all() {
+            for &z in &[0.0_f64, 0.5, 1.5, 2.8] {
+                let pre = BaryonSuppressionPrecomp::new(model, z);
+                for &k in &[0.01_f64, 0.05, 0.25, 1.0, 4.5, 12.0] {
+                    let ref_s = baryonic_suppression_factor(model, k, z);
+                    let opt_s = pre.eval_with_ln_k(k, k.ln());
+                    let rel = (opt_s - ref_s).abs() / ref_s.abs().max(1e-30);
+                    assert!(rel <= 1e-12, "baryon parity failed ({model:?}, z={z}, k={k}): rel={rel:.3e}");
+                }
+            }
+        }
+
+        // 2. Verify top_hat_window sin_cos matches direct sin/cos <= 1e-12
+        for &x in &[0.0_f64, 1e-5, 5e-4, 0.1, 1.5, 8.0, 40.0] {
+            let opt = top_hat_window(x);
+            let ref_w = if x.abs() < 1e-3 {
+                let x2 = x * x;
+                1.0 - x2 / 10.0 + (x2 * x2) / 280.0
+            } else {
+                3.0 * (x.sin() - x * x.cos()) / (x * x * x)
+            };
+            let rel = (opt - ref_w).abs() / ref_w.abs().max(1e-30);
+            assert!(rel <= 1e-12, "top_hat_window parity failed at x={x}: rel={rel:.3e}");
+        }
+
+        // 3. Verify Halofit single-ln eval_p_nl and pre-divided xi(r) BAO peak consistency
+        let req = LssBaoRequest {
+            preset: LssPreset::Planck18Tng300,
+            n_k: 96,
+            rsd_grid_size: 32,
+            ..Default::default()
+        };
+        let res = analyze_lss_bao(&req);
+        assert!((res.sigma8_check - res.sigma8).abs() <= 1e-12 * res.sigma8);
+        assert!(res.r_bao_peak_hmpc > 95.0 && res.r_bao_peak_hmpc < 115.0);
+        for pt in &res.xi_profile {
+            let expected_r2 = pt.r_hmpc * pt.r_hmpc * pt.xi_bao;
+            let rel = (pt.r2_xi_bao - expected_r2).abs() / expected_r2.abs().max(1e-15);
+            assert!(rel <= 1e-12, "xi_profile r^2*xi parity failed at r={}: rel={rel:.3e}", pt.r_hmpc);
         }
     }
 }
