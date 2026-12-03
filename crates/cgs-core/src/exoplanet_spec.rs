@@ -22,6 +22,7 @@
 //!   S/N curves, 5 curated JWST benchmark planets, and RFC-4180 CSV / ApJ `deluxetable*` / ADS BibTeX exporters.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // ─── Physical Constants (CGS) ────────────────────────────────────────────────
@@ -743,50 +744,108 @@ pub fn compute_mean_molecular_weight(
     (mu.max(1.5), vmrs, bg_vmr)
 }
 
+/// Hoisted Guillot (2010) 2-stream temperature profile constants (invariant across pressure layers).
+#[derive(Clone, Copy)]
+struct GuillotProfileCache {
+    g_sqrt3: f64,
+    inv_g_sqrt3: f64,
+    g_diff: f64,
+    c_int: f64,
+    c_irr: f64,
+}
+
+const GUILLOT_FLOOR_T4: f64 = 60.0 * 60.0 * 60.0 * 60.0;
+
+impl GuillotProfileCache {
+    #[inline]
+    fn new(t_eq_k: f64, t_int_k: f64, gamma_g: f64) -> Self {
+        let g = gamma_g.clamp(0.05, 8.0);
+        let sqrt3 = 3.0_f64.sqrt();
+        let g_sqrt3 = g * sqrt3;
+        let inv_g_sqrt3 = 1.0 / g_sqrt3;
+        let t_int = t_int_k.max(10.0);
+        let t_eq = t_eq_k.max(40.0);
+        Self {
+            g_sqrt3,
+            inv_g_sqrt3,
+            g_diff: (g / sqrt3) - inv_g_sqrt3,
+            c_int: 0.75 * t_int.powi(4),
+            c_irr: 0.75 * t_eq.powi(4),
+        }
+    }
+
+    #[inline]
+    fn eval(&self, tau_ir: f64) -> f64 {
+        let tau = tau_ir.max(0.0);
+        let term_int = self.c_int * (2.0 / 3.0 + tau);
+        let exp_term = (-self.g_sqrt3 * tau).exp();
+        let bracket = (2.0 / 3.0) + self.inv_g_sqrt3 + self.g_diff * exp_term;
+        let term_irr = self.c_irr * bracket.max(0.05);
+        (term_int + term_irr).max(GUILLOT_FLOOR_T4).sqrt().sqrt()
+    }
+}
+
 /// Guillot (2010) analytical two-stream radiative equilibrium $T(\tau_{\rm IR})$ profile
 /// (Guillot 2010, A&A, 520, A27, Eq. 29 with global redistribution $f = 1/4$, $T_{\rm irr} = \sqrt{2}\,T_{\rm eq}$).
 ///
 /// Supports both non-inverted atmospheres ($\gamma_G < \sqrt{3}$) and thermal inversions
 /// ($\gamma_G > \sqrt{3}$) observed in ultra-hot Jupiters.
 pub fn guillot_temperature_k(t_eq_k: f64, t_int_k: f64, gamma_g: f64, tau_ir: f64) -> f64 {
-    let g = gamma_g.clamp(0.05, 8.0);
-    let tau = tau_ir.max(0.0);
-    let sqrt3 = 3.0_f64.sqrt();
-    // With f = 1/4 and T_irr^4 = 4 T_eq^4, (3/4) * f * T_irr^4 = (3/4) * T_eq^4.
-    let term_int = 0.75 * t_int_k.max(10.0).powi(4) * (2.0 / 3.0 + tau);
-    let exp_term = (-g * tau * sqrt3).exp();
-    let bracket = (2.0 / 3.0) + (1.0 / (g * sqrt3)) + ((g / sqrt3) - (1.0 / (g * sqrt3))) * exp_term;
-    let term_irr = 0.75 * t_eq_k.max(40.0).powi(4) * bracket.max(0.05);
-    (term_int + term_irr).max(60.0_f64.powi(4)).powf(0.25)
+    GuillotProfileCache::new(t_eq_k, t_int_k, gamma_g).eval(tau_ir)
+}
+
+/// Wavelength-invariant Planck spectral radiance & brightness-temperature constants.
+#[derive(Clone, Copy)]
+struct PlanckWaveCache {
+    hc_over_lam_kb: f64,
+    c1_over_lam5: f64,
+}
+
+impl PlanckWaveCache {
+    #[inline]
+    fn new(lambda_um: f64) -> Self {
+        let lam_cm = (lambda_um.max(0.05)) * 1.0e-4;
+        Self {
+            hc_over_lam_kb: (H_PLANCK_CGS * C_CGS) / (lam_cm * K_B_CGS),
+            c1_over_lam5: (2.0 * H_PLANCK_CGS * C_CGS * C_CGS) / lam_cm.powi(5),
+        }
+    }
+
+    #[inline]
+    fn b_lambda(&self, temp_k: f64) -> f64 {
+        let t = temp_k.max(20.0);
+        let x = self.hc_over_lam_kb / t;
+        if x > 700.0 {
+            return 0.0;
+        }
+        let denom = x.exp_m1();
+        if denom <= 0.0 || !denom.is_finite() {
+            return 0.0;
+        }
+        self.c1_over_lam5 / denom
+    }
+
+    #[inline]
+    fn brightness_temp_k(&self, intensity_cgs: f64) -> f64 {
+        if intensity_cgs <= 1.0e-30 || !intensity_cgs.is_finite() {
+            return 40.0;
+        }
+        let arg = (self.c1_over_lam5 / intensity_cgs).ln_1p();
+        if arg <= 1.0e-12 || !arg.is_finite() {
+            return 40.0;
+        }
+        (self.hc_over_lam_kb / arg).clamp(40.0, 12000.0)
+    }
 }
 
 /// Planck spectral radiance $B_\lambda(T)$ in CGS ($\mathrm{erg\,s^{-1}\,cm^{-2}\,sr^{-1}\,cm^{-1}}$).
 pub fn planck_b_lambda_cgs(lambda_um: f64, temp_k: f64) -> f64 {
-    let lam_cm = (lambda_um.max(0.05)) * 1.0e-4;
-    let t = temp_k.max(20.0);
-    let x = (H_PLANCK_CGS * C_CGS) / (lam_cm * K_B_CGS * t);
-    if x > 700.0 {
-        return 0.0;
-    }
-    let denom = x.exp_m1();
-    if denom <= 0.0 || !denom.is_finite() {
-        return 0.0;
-    }
-    (2.0 * H_PLANCK_CGS * C_CGS * C_CGS) / (lam_cm.powi(5) * denom)
+    PlanckWaveCache::new(lambda_um).b_lambda(temp_k)
 }
 
 /// Exact Planck brightness temperature $T_B(\lambda)$ (K) from emergent flux $F_\lambda / \pi$.
 pub fn brightness_temperature_k(lambda_um: f64, intensity_cgs: f64) -> f64 {
-    if intensity_cgs <= 1.0e-30 || !intensity_cgs.is_finite() {
-        return 40.0;
-    }
-    let lam_cm = (lambda_um.max(0.05)) * 1.0e-4;
-    let num = 2.0 * H_PLANCK_CGS * C_CGS * C_CGS / (lam_cm.powi(5) * intensity_cgs);
-    let arg = (1.0 + num).ln();
-    if arg <= 1.0e-12 || !arg.is_finite() {
-        return 40.0;
-    }
-    ((H_PLANCK_CGS * C_CGS) / (lam_cm * K_B_CGS * arg)).clamp(40.0, 12000.0)
+    PlanckWaveCache::new(lambda_um).brightness_temp_k(intensity_cgs)
 }
 
 // ─── Calibrated HITRAN/ExoMol Ro-Vibrational Band Cross-Sections ─────────────
@@ -964,29 +1023,31 @@ fn species_bands(species: GasSpecies) -> &'static [MolBand] {
 
 #[inline]
 fn alkali_cross_section_cm2(species: GasSpecies, nu: f64, p_broad: f64) -> f64 {
+    const NA_NU0: f64 = 1.0e4 / 0.5893;
+    const K_NU0: f64 = 1.0e4 / 0.7682;
+    const INV_2600: f64 = 1.0 / 2600.0;
+    const INV_2200: f64 = 1.0 / 2200.0;
     match species {
         GasSpecies::Na => {
             // Na I D doublet at 0.5893 um with Burrows/Allard pressure-broadened optical wings
-            let nu0 = 1.0e4 / 0.5893;
-            let dnu = (nu - nu0).abs();
+            let dnu = (nu - NA_NU0).abs();
             let core_w = 24.0 * (1.0 + 0.5 * p_broad);
             let wing_w = 180.0 * (0.4 + 0.8 * p_broad);
             let core_x = dnu / core_w;
             let core = 3.5e-18 * (-0.5 * core_x * core_x).exp();
-            let wing = 4.5e-21 * p_broad * (wing_w * wing_w) / (dnu * dnu + wing_w * wing_w)
-                * (-dnu / 2600.0).exp();
+            let wing_w2 = wing_w * wing_w;
+            let wing = 4.5e-21 * p_broad * wing_w2 / (dnu * dnu + wing_w2) * (-dnu * INV_2600).exp();
             core + wing
         }
         GasSpecies::K => {
             // K I resonance doublet at 0.7682 um with pressure-broadened wings
-            let nu0 = 1.0e4 / 0.7682;
-            let dnu = (nu - nu0).abs();
+            let dnu = (nu - K_NU0).abs();
             let core_w = 22.0 * (1.0 + 0.5 * p_broad);
             let wing_w = 150.0 * (0.4 + 0.8 * p_broad);
             let core_x = dnu / core_w;
             let core = 1.8e-18 * (-0.5 * core_x * core_x).exp();
-            let wing = 2.8e-21 * p_broad * (wing_w * wing_w) / (dnu * dnu + wing_w * wing_w)
-                * (-dnu / 2200.0).exp();
+            let wing_w2 = wing_w * wing_w;
+            let wing = 2.8e-21 * p_broad * wing_w2 / (dnu * dnu + wing_w2) * (-dnu * INV_2200).exp();
             core + wing
         }
         _ => 0.0,
@@ -1198,18 +1259,23 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     let ln_p_top = P_TOP_BAR.ln();
     let ln_p_bot = P_BOT_BAR.ln();
     let kappa_ir = 0.01_f64; // cm^2 / g (Guillot 2010 canonical IR opacity)
+    let guillot_cache = GuillotProfileCache::new(t_eq_k, t_int_k, gamma_guillot);
+    let tau_ir_scale = kappa_ir * BAR_TO_CGS / g_ref_cgs;
+    let d_ln_p_grid = (ln_p_bot - ln_p_top) / (N_PRESSURE_LAYERS - 1) as f64;
 
     let mut p_bar = vec![0.0_f64; N_PRESSURE_LAYERS];
+    let mut ln_p_bar = [0.0_f64; N_PRESSURE_LAYERS];
     let mut t_k = vec![0.0_f64; N_PRESSURE_LAYERS];
     let mut tau_ir = vec![0.0_f64; N_PRESSURE_LAYERS];
 
     for k in 0..N_PRESSURE_LAYERS {
-        let frac = k as f64 / (N_PRESSURE_LAYERS - 1) as f64;
-        let pb = (ln_p_top + frac * (ln_p_bot - ln_p_top)).exp();
-        let tau = kappa_ir * (pb * BAR_TO_CGS) / g_ref_cgs;
+        let lnp = ln_p_top + (k as f64) * d_ln_p_grid;
+        let pb = lnp.exp();
+        let tau = pb * tau_ir_scale;
+        ln_p_bar[k] = lnp;
         p_bar[k] = pb;
         tau_ir[k] = tau;
-        t_k[k] = guillot_temperature_k(t_eq_k, t_int_k, gamma_guillot, tau);
+        t_k[k] = guillot_cache.eval(tau);
     }
 
     // Find layer index closest to P_REF_BAR = 0.1 bar for hydrostatic anchor r(P_ref) = R_p
@@ -1307,6 +1373,23 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     let r_bot_2 = r_cm[N_PRESSURE_LAYERS - 1] * r_cm[N_PRESSURE_LAYERS - 1];
     let inv_r_star_2_ppm = 1.0e6 / (r_star_cm * r_star_cm);
 
+    // Precompute exact trapezoidal limb weights w_m so sum_{m=0..N-2} (a_m r_m + a_{m+1} r_{m+1})(r_m - r_{m+1})
+    // collapses to a single pass sum_{m=1..N-1} limb_weights[m] * atten(tau[m]) with a_0 = 0.
+    let mut limb_weights = [0.0_f64; N_PRESSURE_LAYERS];
+    for m in 1..(N_PRESSURE_LAYERS - 1) {
+        limb_weights[m] = r_cm[m] * (r_cm[m - 1] - r_cm[m + 1]);
+    }
+    limb_weights[N_PRESSURE_LAYERS - 1] =
+        r_cm[N_PRESSURE_LAYERS - 1] * (r_cm[N_PRESSURE_LAYERS - 2] - r_cm[N_PRESSURE_LAYERS - 1]);
+
+    // Precompute vertical half-layer thicknesses and midpoint temperatures for secondary eclipse
+    let mut dz_half = [0.0_f64; N_PRESSURE_LAYERS];
+    let mut t_mid_layer = [0.0_f64; N_PRESSURE_LAYERS];
+    for k in 1..N_PRESSURE_LAYERS {
+        dz_half[k] = 0.5 * (r_cm[k - 1] - r_cm[k]).max(0.0);
+        t_mid_layer[k - 1] = 0.5 * (t_k[k - 1] + t_k[k]);
+    }
+
     let compute_chord_tau = |kappa: &[f64; N_PRESSURE_LAYERS]| -> [f64; N_PRESSURE_LAYERS] {
         let mut tau = [0.0_f64; N_PRESSURE_LAYERS];
         for (m, tau_slot) in tau.iter_mut().enumerate().skip(1) {
@@ -1322,16 +1405,11 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
     };
 
     let transit_depth_from_tau = |tau: &[f64; N_PRESSURE_LAYERS]| -> (f64, f64) {
-        let mut atten = [0.0_f64; N_PRESSURE_LAYERS];
-        atten[0] = 0.0;
+        let mut r_eff_2 = r_bot_2;
         for m in 1..N_PRESSURE_LAYERS {
             let t = tau[m];
-            atten[m] = if t > 40.0 { 1.0 } else { 1.0 - (-t).exp() };
-        }
-        let mut r_eff_2 = r_bot_2;
-        for m in 0..(N_PRESSURE_LAYERS - 1) {
-            let db = r_cm[m] - r_cm[m + 1];
-            r_eff_2 += (atten[m] * r_cm[m] + atten[m + 1] * r_cm[m + 1]) * db;
+            let atten = if t > 40.0 { 1.0 } else { 1.0 - (-t).exp() };
+            r_eff_2 += limb_weights[m] * atten;
         }
         let depth_ppm = r_eff_2 * inv_r_star_2_ppm;
         let r_eff_rjup = r_eff_2.max(0.0).sqrt() / R_JUP_CM;
@@ -1356,7 +1434,7 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         .collect();
 
     let sigma_ray_ref = bg_gas.rayleigh_sigma_0p35_cm2();
-    let mu_hem = 1.0 / 3.0_f64.sqrt(); // two-stream hemispheric cosine
+    let inv_mu_hem = 3.0_f64.sqrt(); // 1 / mu_hem for two-stream hemispheric cosine
 
     // When CO2 is the bulk filler gas, include bg_vmr in the total CO2 VMR for
     // molecular opacity, matching compute_mean_molecular_weight.
@@ -1456,61 +1534,64 @@ pub fn analyze_exoplanet_spectrum(req: &ExoplanetSpecRequest) -> ExoplanetSpecRe
         let (depth_full, r_eff_rjup) = transit_depth_from_tau(&tau_full);
         let (depth_cont, _) = transit_depth_from_tau(&tau_cont);
 
-        // Per-species isolated & leave-one-out transit depths via linear tau composition
+        // Per-species isolated & leave-one-out transit depths via fused single-pass limb sums
         for s_idx in 0..N_SPECIES {
             if opacity_vmrs[s_idx] <= 1.0e-12 {
                 isolated_depths[s_idx].push(depth_cont);
                 leave_out_depths[s_idx].push(depth_full);
                 continue;
             }
-            let mut tau_iso = [0.0_f64; N_PRESSURE_LAYERS];
-            let mut tau_loo = [0.0_f64; N_PRESSURE_LAYERS];
+            let ts = &tau_sp[s_idx];
+            let mut r2_iso = r_bot_2;
+            let mut r2_loo = r_bot_2;
             for m in 1..N_PRESSURE_LAYERS {
-                tau_iso[m] = tau_cont[m] + tau_sp[s_idx][m];
-                tau_loo[m] = (tau_full[m] - tau_sp[s_idx][m]).max(0.0);
+                let w_m = limb_weights[m];
+                let t_iso = tau_cont[m] + ts[m];
+                let a_iso = if t_iso > 40.0 { 1.0 } else { 1.0 - (-t_iso).exp() };
+                r2_iso += w_m * a_iso;
+
+                let t_loo = (tau_full[m] - ts[m]).max(0.0);
+                let a_loo = if t_loo > 40.0 { 1.0 } else { 1.0 - (-t_loo).exp() };
+                r2_loo += w_m * a_loo;
             }
-            let (d_iso, _) = transit_depth_from_tau(&tau_iso);
-            let (d_loo, _) = transit_depth_from_tau(&tau_loo);
-            isolated_depths[s_idx].push(d_iso);
-            leave_out_depths[s_idx].push(d_loo);
+            isolated_depths[s_idx].push(r2_iso * inv_r_star_2_ppm);
+            leave_out_depths[s_idx].push(r2_loo * inv_r_star_2_ppm);
         }
 
-        // Secondary eclipse thermal emission (two-stream quadrature)
+        // Secondary eclipse thermal emission (two-stream quadrature with hoisted Planck & carried transmittance)
         let mut tau_v = [0.0_f64; N_PRESSURE_LAYERS];
         for k in 1..N_PRESSURE_LAYERS {
-            let dz = (r_cm[k - 1] - r_cm[k]).max(0.0);
-            tau_v[k] = tau_v[k - 1] + 0.5 * (kappa_full[k - 1] + kappa_full[k]) * dz;
+            tau_v[k] = tau_v[k - 1] + (kappa_full[k - 1] + kappa_full[k]) * dz_half[k];
         }
 
+        let planck_w = PlanckWaveCache::new(lam);
         let mut emergent_i = 0.0_f64;
         let mut photosphere_p = p_bar[N_PRESSURE_LAYERS - 1];
         let mut found_phot = false;
+        let mut w0 = 1.0_f64; // exp(-tau_v[0] / mu_hem) = exp(0) = 1
         for k in 0..(N_PRESSURE_LAYERS - 1) {
-            let t0_v = tau_v[k] / mu_hem;
-            let t1_v = tau_v[k + 1] / mu_hem;
             if !found_phot && tau_v[k + 1] >= (2.0 / 3.0) {
                 let frac = ((2.0 / 3.0) - tau_v[k]) / (tau_v[k + 1] - tau_v[k]).max(1.0e-12);
-                photosphere_p = (p_bar[k].ln()
-                    + frac.clamp(0.0, 1.0) * (p_bar[k + 1].ln() - p_bar[k].ln()))
+                photosphere_p = (ln_p_bar[k]
+                    + frac.clamp(0.0, 1.0) * (ln_p_bar[k + 1] - ln_p_bar[k]))
                 .exp();
                 found_phot = true;
             }
-            let w0 = if t0_v > 60.0 { 0.0 } else { (-t0_v).exp() };
+            let t1_v = tau_v[k + 1] * inv_mu_hem;
             let w1 = if t1_v > 60.0 { 0.0 } else { (-t1_v).exp() };
             let weight = (w0 - w1).max(0.0);
             if weight > 0.0 {
-                let b_mid = planck_b_lambda_cgs(lam, 0.5 * (t_k[k] + t_k[k + 1]));
-                emergent_i += b_mid * weight;
+                emergent_i += planck_w.b_lambda(t_mid_layer[k]) * weight;
             }
+            w0 = w1;
         }
-        let tau_bot_mu = tau_v[N_PRESSURE_LAYERS - 1] / mu_hem;
-        if tau_bot_mu < 60.0 {
-            emergent_i += planck_b_lambda_cgs(lam, t_k[N_PRESSURE_LAYERS - 1]) * (-tau_bot_mu).exp();
+        if w0 > 0.0 {
+            emergent_i += planck_w.b_lambda(t_k[N_PRESSURE_LAYERS - 1]) * w0;
         }
 
-        let b_star = planck_b_lambda_cgs(lam, t_star_k).max(1.0e-30);
+        let b_star = planck_w.b_lambda(t_star_k).max(1.0e-30);
         let eclipse_ppm = (baseline_transit_ppm * (emergent_i / b_star)).max(0.0);
-        let tb_k = brightness_temperature_k(lam, emergent_i);
+        let tb_k = planck_w.brightness_temp_k(emergent_i);
 
         spectrum.push(SpectralPoint {
             wavelength_um: lam,
@@ -1828,8 +1909,9 @@ pub fn get_exoplanet_benchmarks() -> ExoplanetBenchmarksBundle {
 pub fn format_exoplanet_csv(res: &ExoplanetSpecResult) -> String {
     let mut out = String::with_capacity(20_000);
     out.push_str("# Cosmic Gas Studio Wave 58B Exoplanet Atmospheric Spectroscopy\n");
-    out.push_str(&format!(
-        "# Planet: {} | Instrument: {} | Teq={:.1} K | mu={:.2} amu | H={:.1} km | P_cloud={:.4} bar | N_tr={}\n",
+    let _ = writeln!(
+        out,
+        "# Planet: {} | Instrument: {} | Teq={:.1} K | mu={:.2} amu | H={:.1} km | P_cloud={:.4} bar | N_tr={}",
         res.preset_name,
         res.instrument_label,
         res.t_eq_k,
@@ -1837,11 +1919,12 @@ pub fn format_exoplanet_csv(res: &ExoplanetSpecResult) -> String {
         res.scale_height_km,
         res.p_cloud_bar,
         res.n_transits
-    ));
+    );
     out.push_str("wavelength_um,transit_depth_ppm,continuum_depth_ppm,eclipse_depth_ppm,brightness_temp_k,photosphere_p_bar,r_eff_rjup\n");
     for p in &res.spectrum {
-        out.push_str(&format!(
-            "{:.6},{:.3},{:.3},{:.3},{:.2},{:.6e},{:.6}\n",
+        let _ = writeln!(
+            out,
+            "{:.6},{:.3},{:.3},{:.3},{:.2},{:.6e},{:.6}",
             p.wavelength_um,
             p.transit_depth_ppm,
             p.continuum_depth_ppm,
@@ -1849,7 +1932,7 @@ pub fn format_exoplanet_csv(res: &ExoplanetSpecResult) -> String {
             p.brightness_temp_k,
             p.photosphere_p_bar,
             p.r_eff_rjup
-        ));
+        );
     }
     out
 }
@@ -1861,31 +1944,33 @@ pub fn format_exoplanet_apj_latex(res: &ExoplanetSpecResult) -> String {
     out.push_str(&res.preset_name.replace('_', "\\_"));
     out.push_str("\\label{tab:exoplanet_spec}}\n");
     out.push_str("\\tablehead{\n");
-    out.push_str("  \\colhead{Species} & \\colhead{$\\log_{10} X_i$} & \\colhead{$\\lambda_{\\rm band}$ ($\\mu$m)} & ");
-    out.push_str("\\colhead{Peak $\\Delta D$ (ppm)} & \\colhead{$N_\\sigma$ ($N_{\\rm tr}=");
-    out.push_str(&res.n_transits.to_string());
-    out.push_str("$)} & \\colhead{$N_\\sigma$ (1 tr)} & \\colhead{$N_{\\rm tr}(5\\sigma)$}\n");
+    let _ = writeln!(
+        out,
+        "  \\colhead{{Species}} & \\colhead{{$\\log_{{10}} X_i$}} & \\colhead{{$\\lambda_{{\\rm band}}$ ($\\mu$m)}} & \\colhead{{Peak $\\Delta D$ (ppm)}} & \\colhead{{$N_\\sigma$ ($N_{{\\rm tr}}={}$)}} & \\colhead{{$N_\\sigma$ (1 tr)}} & \\colhead{{$N_{{\\rm tr}}(5\\sigma)$}}",
+        res.n_transits
+    );
     out.push_str("}\n\\startdata\n");
     for sp in &res.species_breakdown {
-        let tr5 = if sp.transits_for_5sigma >= 999.0 {
-            "$>999$".to_string()
-        } else {
-            format!("{:.1}", sp.transits_for_5sigma)
-        };
-        out.push_str(&format!(
-            "{} & ${:.2}$ & {:.2} & {:.1} & {:.2} & {:.2} & {} \\\\\n",
+        let _ = write!(
+            out,
+            "{} & ${:.2}$ & {:.2} & {:.1} & {:.2} & {:.2} & ",
             sp.label,
             sp.log10_vmr,
             sp.flagship_band_um,
             sp.peak_feature_ppm,
             sp.detection_sigma,
             sp.detection_sigma_1tr,
-            tr5
-        ));
+        );
+        if sp.transits_for_5sigma >= 999.0 {
+            out.push_str("$>999$ \\\\\n");
+        } else {
+            let _ = writeln!(out, "{:.1} \\\\", sp.transits_for_5sigma);
+        }
     }
     out.push_str("\\enddata\n");
-    out.push_str(&format!(
-        "\\tablecomments{{Forward model computed with Guillot (2010) 2-stream $T(P)$ profile ($T_{{\\rm eq}} = {:.0}$~K, $T_{{\\rm int}} = {:.0}$~K, $\\gamma_G = {:.2}$), $g = {:.2}$~m~s$^{{-2}}$, $\\mu = {:.2}$~amu, scale height $H = {:.1}$~km, grey cloud deck $P_{{\\rm cloud}} = {:.3}$~bar, and {}.}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Forward model computed with Guillot (2010) 2-stream $T(P)$ profile ($T_{{\\rm eq}} = {:.0}$~K, $T_{{\\rm int}} = {:.0}$~K, $\\gamma_G = {:.2}$), $g = {:.2}$~m~s$^{{-2}}$, $\\mu = {:.2}$~amu, scale height $H = {:.1}$~km, grey cloud deck $P_{{\\rm cloud}} = {:.3}$~bar, and {}.}}",
         res.t_eq_k,
         res.t_int_k,
         res.gamma_guillot,
@@ -1894,7 +1979,7 @@ pub fn format_exoplanet_apj_latex(res: &ExoplanetSpecResult) -> String {
         res.scale_height_km,
         res.p_cloud_bar,
         res.instrument_label
-    ));
+    );
     out.push_str("\\end{deluxetable*}\n");
     out
 }
@@ -2353,5 +2438,75 @@ mod tests {
             let rel_cia = (cia_fast - cia_direct).abs() / cia_direct.abs().max(1.0e-30);
             assert!(rel_cia < 1.0e-12, "CIA parity mismatch at {lam} um: {rel_cia:.3e}");
         }
+    }
+
+    #[test]
+    fn wave94f_exoplanet_spec_golden_parity() {
+        // 1. GuillotProfileCache sqrt().sqrt() parity vs naive powf(0.25)
+        for &(t_eq, t_int, gamma_g, tau) in &[
+            (1166.0, 120.0, 0.35, 0.01),
+            (2500.0, 200.0, 2.40, 1.5),
+            (255.0, 40.0, 0.20, 10.0),
+        ] {
+            let fast = GuillotProfileCache::new(t_eq, t_int, gamma_g).eval(tau);
+            let sqrt3 = 3.0_f64.sqrt();
+            let term_int = 0.75 * t_int.powi(4) * (2.0 / 3.0 + tau);
+            let bracket = (2.0 / 3.0)
+                + (1.0 / (gamma_g * sqrt3))
+                + ((gamma_g / sqrt3) - (1.0 / (gamma_g * sqrt3))) * (-gamma_g * tau * sqrt3).exp();
+            let term_irr = 0.75 * t_eq.powi(4) * bracket.max(0.05);
+            let naive = (term_int + term_irr).max(60.0_f64.powi(4)).powf(0.25);
+            assert!((fast - naive).abs() / naive <= 1e-12);
+        }
+
+        // 2. PlanckWaveCache parity vs direct CGS formulas
+        for &lam in &[0.65, 2.75, 4.30, 9.60] {
+            let pw = PlanckWaveCache::new(lam);
+            for &t in &[300.0, 1150.0, 2600.0, 5400.0] {
+                let b_fast = pw.b_lambda(t);
+                let lam_cm = lam * 1.0e-4;
+                let x = (H_PLANCK_CGS * C_CGS) / (lam_cm * K_B_CGS * t);
+                let b_naive = if x > 700.0 {
+                    0.0
+                } else {
+                    (2.0 * H_PLANCK_CGS * C_CGS * C_CGS) / (lam_cm.powi(5) * x.exp_m1())
+                };
+                let denom = b_naive.abs().max(1.0e-30);
+                assert!((b_fast - b_naive).abs() / denom <= 1e-12);
+                if b_fast > 1.0e-20 {
+                    let tb = pw.brightness_temp_k(b_fast);
+                    assert!((tb - t).abs() / t <= 1e-12);
+                }
+            }
+        }
+
+        // 3. Collapsed trapezoidal limb_weights parity vs explicit 2-pass atten integration
+        let mut r_cm = [0.0_f64; N_PRESSURE_LAYERS];
+        let mut tau = [0.0_f64; N_PRESSURE_LAYERS];
+        for m in 0..N_PRESSURE_LAYERS {
+            r_cm[m] = 1.0e10 - (m as f64) * 5.0e7;
+            tau[m] = if m == 0 { 0.0 } else { 0.01 * (m as f64) * (m as f64) };
+        }
+        let r_bot_2 = r_cm[N_PRESSURE_LAYERS - 1].powi(2);
+        let mut atten = [0.0_f64; N_PRESSURE_LAYERS];
+        for m in 1..N_PRESSURE_LAYERS {
+            atten[m] = if tau[m] > 40.0 { 1.0 } else { 1.0 - (-tau[m]).exp() };
+        }
+        let mut r2_naive = r_bot_2;
+        for m in 0..(N_PRESSURE_LAYERS - 1) {
+            r2_naive += (atten[m] * r_cm[m] + atten[m + 1] * r_cm[m + 1]) * (r_cm[m] - r_cm[m + 1]);
+        }
+        let mut limb_weights = [0.0_f64; N_PRESSURE_LAYERS];
+        for m in 1..(N_PRESSURE_LAYERS - 1) {
+            limb_weights[m] = r_cm[m] * (r_cm[m - 1] - r_cm[m + 1]);
+        }
+        limb_weights[N_PRESSURE_LAYERS - 1] =
+            r_cm[N_PRESSURE_LAYERS - 1] * (r_cm[N_PRESSURE_LAYERS - 2] - r_cm[N_PRESSURE_LAYERS - 1]);
+        let mut r2_fast = r_bot_2;
+        for m in 1..N_PRESSURE_LAYERS {
+            let a = if tau[m] > 40.0 { 1.0 } else { 1.0 - (-tau[m]).exp() };
+            r2_fast += limb_weights[m] * a;
+        }
+        assert!((r2_fast - r2_naive).abs() / r2_naive <= 1e-12);
     }
 }
