@@ -8,6 +8,12 @@ import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import {
+  AdaptiveFpsGovernor,
+  probeBrowserDeviceCapabilities,
+  probeWebGpuAdapter,
+  type AdaptiveQualityDirective,
+} from '../lib/adaptiveFpsGovernor';
 import type {
   RenderStudioPanel,
   RenderStudioCameraState,
@@ -611,6 +617,9 @@ export class Viewport3D {
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
+  private fpsGovernor: AdaptiveFpsGovernor;
+  private lastTelemetryRenderer = '';
+  private disposed = false;
   private captureSeq = 0;
   private lastColorbarRange: [number, number] | null = null;
   private pendingCaptures = new Map<
@@ -637,6 +646,34 @@ export class Viewport3D {
   private unsubSettings: () => void;
 
   constructor() {
+    const initialSettings = settingsStore.get();
+    this.fpsGovernor = new AdaptiveFpsGovernor(
+      probeBrowserDeviceCapabilities({
+        rendererPreference: initialSettings.rendererPreference,
+        fpsCap: initialSettings.fpsCap,
+        powerSaveMode: initialSettings.powerSaveMode,
+      }),
+    );
+    void probeWebGpuAdapter({
+      powerSaveMode: initialSettings.powerSaveMode,
+    }).then((probed) => {
+      if (this.disposed) return;
+      const patch: {
+        hasWebGpu: boolean;
+        webGpuAdapterAvailable: boolean;
+        rendererString?: string;
+      } = {
+        hasWebGpu: probed.hasWebGpu,
+        webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
+      };
+      if (probed.rendererString && !this.lastTelemetryRenderer) {
+        patch.rendererString = probed.rendererString;
+      }
+      const res = this.fpsGovernor.updateProbe(patch);
+      if (res.changed && this.iframeReady) {
+        this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
+      }
+    });
     ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
@@ -870,6 +907,20 @@ export class Viewport3D {
     });
 
     this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      if (
+        changed.has('rendererPreference') ||
+        changed.has('fpsCap') ||
+        changed.has('powerSaveMode')
+      ) {
+        const res = this.fpsGovernor.updatePreferences({
+          rendererPreference: _settings.rendererPreference,
+          fpsCap: _settings.fpsCap,
+          powerSaveMode: _settings.powerSaveMode,
+        });
+        if (res.changed) {
+          this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
+        }
+      }
       if (
         changed.has('tooltipsEnabled') ||
         changed.has('tooltipDelayMs') ||
@@ -1314,6 +1365,10 @@ export class Viewport3D {
         ...this.pendingAdaptiveLod,
       });
     }
+    this.post({
+      type: 'cgs:set-adaptive-quality',
+      ...this.fpsGovernor.getDirective(),
+    });
     if (this.pendingRenderStudio) {
       const syncedStudio: RenderStudioState = {
         ...this.pendingRenderStudio,
@@ -1411,6 +1466,10 @@ export class Viewport3D {
 
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
     return this.pendingAdaptiveLod;
+  }
+
+  getAdaptiveQualityDirective(): AdaptiveQualityDirective {
+    return this.fpsGovernor.getDirective();
   }
 
   private setRenderStudioHidden(hidden: boolean): void {
@@ -1749,12 +1808,37 @@ export class Viewport3D {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);
       const renderer = typeof msg.renderer === 'string' ? msg.renderer : 'WebGL2';
+      let qualityChanged = false;
+      const trimmedRenderer = renderer.trim();
+      if (
+        trimmedRenderer.length > 0 &&
+        trimmedRenderer.toLowerCase() !== 'webgl2' &&
+        trimmedRenderer.toLowerCase() !== 'unknown' &&
+        trimmedRenderer !== this.lastTelemetryRenderer
+      ) {
+        this.lastTelemetryRenderer = trimmedRenderer;
+        const probeStep = this.fpsGovernor.updateProbe({ rendererString: trimmedRenderer });
+        if (probeStep.changed) qualityChanged = true;
+      }
+      if (Number.isFinite(frameMs) && frameMs > 0) {
+        const step = this.fpsGovernor.recordFrame(frameMs);
+        if (step.changed) qualityChanged = true;
+      }
+      if (qualityChanged) {
+        this.post({ type: 'cgs:set-adaptive-quality', ...this.fpsGovernor.getDirective() });
+      }
       for (const cb of this.telemetryListeners) {
         try {
           cb({ fps, frameMs, renderer });
         } catch {
           // isolate telemetry listeners
         }
+      }
+    } else if (msg.type === 'cgs:webgpu-device-lost') {
+      const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+      const lost = this.fpsGovernor.notifyWebGpuDeviceLost(reason);
+      if (lost.changed) {
+        this.post({ type: 'cgs:set-adaptive-quality', ...lost.directive });
       }
     } else if (msg.type === 'cgs:ray-pick' || msg.type === 'cgs:aim-ray-pick') {
       const nx = Number(msg.nx);
@@ -2252,6 +2336,7 @@ export class Viewport3D {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.reloadTimer !== null) {
       window.clearTimeout(this.reloadTimer);
       this.reloadTimer = null;
