@@ -400,12 +400,24 @@ impl AstroGaussianSplat {
         let cov_r0 = mat3_mul_vec3(&cov3, r0);
         let cov_r1 = mat3_mul_vec3(&cov3, r1);
 
-        let cxx = dot3(r0, cov_r0).max(MIN_SCALE_KPC * MIN_SCALE_KPC);
+        let min_var = MIN_SCALE_KPC * MIN_SCALE_KPC;
+        let min_det = min_var * min_var;
+        let mut cxx = dot3(r0, cov_r0).max(min_var);
         let cxy = dot3(r0, cov_r1);
-        let cyy = dot3(r1, cov_r1).max(MIN_SCALE_KPC * MIN_SCALE_KPC);
+        let mut cyy = dot3(r1, cov_r1).max(min_var);
 
-        let det_raw = cxx * cyy - cxy * cxy;
-        let det = det_raw.max(1.0e-30);
+        let mut det = cxx * cyy - cxy * cxy;
+        if !(det.is_finite() && det >= min_det) {
+            // Regularize the 2D covariance isotropically so (cxx, cxy, cyy), det,
+            // precision matrix, and norm_2d remain mutually exact and SPD.
+            let trace = cxx + cyy;
+            let deficit = (min_det - det).max(min_det);
+            let quad_eps = 0.5 * (-trace + (trace * trace + 4.0 * deficit).sqrt());
+            let eps = quad_eps.max(min_var).max(trace * 1.0e-12);
+            cxx += eps;
+            cyy += eps;
+            det = cxx * cyy - cxy * cxy;
+        }
         let inv_det = det.recip();
         let inv_xx = cyy * inv_det;
         let inv_xy = -cxy * inv_det;
@@ -776,8 +788,12 @@ pub struct SplatPackHeader {
     pub header_crc32: u32,
 }
 
-/// Deterministic comparator ordering splats by descending physical importance.
+/// Deterministic comparator ordering splats by descending physical importance,
+/// with total-order tie-breakers across all serialized fields so equivalent input
+/// permutations always produce byte-for-byte identical `CGSSPLT1` packs.
 fn compare_splat_importance_desc(a: &AstroGaussianSplat, b: &AstroGaussianSplat) -> Ordering {
+    let qa = normalize_quat_f64(a.quat);
+    let qb = normalize_quat_f64(b.quat);
     b.importance_score()
         .total_cmp(&a.importance_score())
         .then_with(|| b.weight.total_cmp(&a.weight))
@@ -785,6 +801,16 @@ fn compare_splat_importance_desc(a: &AstroGaussianSplat, b: &AstroGaussianSplat)
         .then_with(|| a.position_kpc[1].total_cmp(&b.position_kpc[1]))
         .then_with(|| a.position_kpc[2].total_cmp(&b.position_kpc[2]))
         .then_with(|| a.phase.as_u8().cmp(&b.phase.as_u8()))
+        .then_with(|| a.scale_kpc[0].total_cmp(&b.scale_kpc[0]))
+        .then_with(|| a.scale_kpc[1].total_cmp(&b.scale_kpc[1]))
+        .then_with(|| a.scale_kpc[2].total_cmp(&b.scale_kpc[2]))
+        .then_with(|| (qa[0] as f32).total_cmp(&(qb[0] as f32)))
+        .then_with(|| (qa[1] as f32).total_cmp(&(qb[1] as f32)))
+        .then_with(|| (qa[2] as f32).total_cmp(&(qb[2] as f32)))
+        .then_with(|| (qa[3] as f32).total_cmp(&(qb[3] as f32)))
+        .then_with(|| a.temperature_k.total_cmp(&b.temperature_k))
+        .then_with(|| a.metallicity_zsun.total_cmp(&b.metallicity_zsun))
+        .then_with(|| a.opacity_kappa.total_cmp(&b.opacity_kappa))
 }
 
 /// Deterministically sort splats in-place by descending physical importance.
@@ -972,6 +998,11 @@ pub fn write_splat_pack<W: Write>(
     let splat_count = sorted.len() as u32;
     let payload_crc32 = crc32_ieee(&payload);
     let bounding_radius_f32 = bounding_radius_kpc as f32;
+    if !total_weight.is_finite() || !bounding_radius_f32.is_finite() {
+        return Err(SplatError::InvalidSplat(
+            "summary metadata overflowed to non-finite value".into(),
+        ));
+    }
 
     let mut hdr_bytes = [0u8; SPLAT_PACK_HEADER_SIZE];
     {
@@ -1207,11 +1238,31 @@ pub fn splats_from_snapshot(
         if !pos.iter().all(|v| v.is_finite()) {
             continue;
         }
-        let s0 = (snapshot.hsml_kpc.get(i).copied().unwrap_or(1.0) * hsml_factor)
-            .max(min_scale) as f64;
-        let vx = snapshot.vx_kms.get(i).copied().unwrap_or(0.0) as f64;
-        let vy = snapshot.vy_kms.get(i).copied().unwrap_or(0.0) as f64;
-        let vz = snapshot.vz_kms.get(i).copied().unwrap_or(0.0) as f64;
+        let hsml = snapshot
+            .hsml_kpc
+            .get(i)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let s0 = (hsml * hsml_factor).max(min_scale) as f64;
+        let vx = snapshot
+            .vx_kms
+            .get(i)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0) as f64;
+        let vy = snapshot
+            .vy_kms
+            .get(i)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0) as f64;
+        let vz = snapshot
+            .vz_kms
+            .get(i)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0) as f64;
         let v_mag = (vx * vx + vy * vy + vz * vz).sqrt();
 
         let (scale_kpc, quat, phase) = if max_aniso > 1.0 && v_mag > 1.0e-3 {
@@ -1230,11 +1281,18 @@ pub fn splats_from_snapshot(
             ([s0 as f32; 3], [0.0, 0.0, 0.0, 1.0], SplatPhase::Gas)
         };
 
-        let temp_k = snapshot.temp_k.get(i).copied().unwrap_or(1.0e4).max(0.0);
+        let temp_k = snapshot
+            .temp_k
+            .get(i)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0e4)
+            .max(0.0);
         let z_zsun = snapshot
             .metallicity_zsun
             .get(i)
             .copied()
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .max(0.0);
 
@@ -1701,5 +1759,77 @@ mod tests {
         assert_eq!(splats.len(), snap.x_kpc.len());
         let splat_mass: f64 = splats.iter().map(|s| s.weight).sum();
         assert!((splat_mass - total_gas_mass).abs() / total_gas_mass < 1.0e-12);
+    }
+
+    #[test]
+    fn test_small_au_scale_projected_splat_conserves_mass_and_inverse_consistency() {
+        // 1e-9 kpc (~0.2 AU): determinant is ~1e-36, well below 1e-30 but valid SPD.
+        let au_splat = AstroGaussianSplat {
+            position_kpc: [0.0, 0.0, 0.0],
+            scale_kpc: [2.0e-9, 1.0e-9, 0.5e-9],
+            quat: quat_from_axis_angle([0.4, -0.7, 0.6], 1.1),
+            weight: 1.0,
+            temperature_k: 300.0,
+            metallicity_zsun: 1.0,
+            opacity_kappa: 0.0,
+            phase: SplatPhase::Dust,
+        };
+        let rot = rotation_matrix_from_euler_zyx(0.5, -0.4, 0.8);
+        let proj = au_splat.project_orthographic(&rot);
+
+        // Exact determinant and inverse consistency: Sigma * Sigma^{-1} == I.
+        let det_check = proj.cxx * proj.cyy - proj.cxy * proj.cxy;
+        assert!(det_check < 1.0e-30 && det_check > 0.0);
+        assert!((proj.det - det_check).abs() <= 1.0e-12 * det_check);
+        assert!((proj.cxx * proj.inv_xx + proj.cxy * proj.inv_xy - 1.0).abs() < 1.0e-12);
+        assert!((proj.cxy * proj.inv_xy + proj.cyy * proj.inv_yy - 1.0).abs() < 1.0e-12);
+        assert!((proj.cxx * proj.inv_xy + proj.cxy * proj.inv_yy).abs() < 1.0e-12);
+
+        // 2D integral over a well-resolved AU-scale grid must equal 1.0.
+        let grid = ProjectionGridSpec::centered(200, 200, 1.2e-8);
+        let res = render_optically_thin_map(&[au_splat], &rot, &grid);
+        let rel_err = (res.integrated_weight - au_splat.weight).abs() / au_splat.weight;
+        assert!(
+            rel_err < 1.0e-4,
+            "AU-scale splat mass conservation violated: integrated = {}, rel_err = {rel_err:.3e}",
+            res.integrated_weight
+        );
+    }
+
+    #[test]
+    fn test_cgssplt1_total_order_tie_breakers_permutation_invariance() {
+        // Construct splats with identical importance_score, weight, position, and phase,
+        // differing only in scale_kpc, quat, temperature_k, metallicity_zsun, or opacity_kappa.
+        let base = AstroGaussianSplat {
+            position_kpc: [1.0, -2.0, 3.0],
+            scale_kpc: [2.0, 1.0, 0.5], // product = 1.0
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 1.0e6,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.1,
+            phase: SplatPhase::Gas,
+        };
+        let mut diff_scale = base;
+        diff_scale.scale_kpc = [1.0, 2.0, 0.5]; // same product = 1.0 -> same importance_score
+        let mut diff_quat = base;
+        diff_quat.quat = quat_from_axis_angle([0.0, 0.0, 1.0], 0.5);
+        let mut diff_temp = base;
+        diff_temp.temperature_k = 2.5e4;
+        let mut diff_metal = base;
+        diff_metal.metallicity_zsun = 1.2;
+        let mut diff_opacity = base;
+        diff_opacity.opacity_kappa = 0.35;
+
+        let forward = [base, diff_scale, diff_quat, diff_temp, diff_metal, diff_opacity];
+        let reverse = [diff_opacity, diff_metal, diff_temp, diff_quat, diff_scale, base];
+        let shuffled = [diff_temp, diff_scale, diff_opacity, base, diff_metal, diff_quat];
+
+        let bytes_fwd = write_splat_pack_to_bytes(&forward).unwrap();
+        let bytes_rev = write_splat_pack_to_bytes(&reverse).unwrap();
+        let bytes_shf = write_splat_pack_to_bytes(&shuffled).unwrap();
+
+        assert_eq!(bytes_fwd, bytes_rev);
+        assert_eq!(bytes_fwd, bytes_shf);
     }
 }
