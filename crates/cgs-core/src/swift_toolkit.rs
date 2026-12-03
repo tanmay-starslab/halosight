@@ -572,10 +572,10 @@ fn double_schechter_log_phi(
 /// Madau & Dickinson (2014) cosmic SFRD baseline in M_sun / yr / cMpc^3.
 #[inline]
 fn madau_dickinson_sfrd(z: f64) -> f64 {
+    const LN_2_9: f64 = 1.064_710_736_992_428_2; // ln(2.9)
     let zp1 = 1.0 + z.max(0.0);
     let ln_zp1 = zp1.ln();
-    let ln_2_9 = 2.9_f64.ln();
-    0.015 * (2.7 * ln_zp1).exp() / (1.0 + (5.6 * (ln_zp1 - ln_2_9)).exp())
+    0.015 * (2.7 * ln_zp1).exp() / (1.0 + (5.6 * (ln_zp1 - LN_2_9)).exp())
 }
 
 /// Precomputed SWIFT subgrid SFRD modulation constants for a fixed `SwiftToolkitRequest`.
@@ -622,10 +622,11 @@ fn swift_model_sfrd(z: f64, req: &SwiftToolkitRequest) -> f64 {
 }
 
 /// Compute lookback time derivative |dt/dz| in Gyr for flat LCDM.
+#[inline]
 fn dt_dz_gyr(z: f64) -> f64 {
     // 1 / H_0 in Gyr = 9.778 / h
-    let t_h_gyr = 9.778 / HUBBLE_H;
-    t_h_gyr / ((1.0 + z) * hubble_ez(z))
+    const T_H_GYR: f64 = 9.778 / HUBBLE_H;
+    T_H_GYR / ((1.0 + z) * hubble_ez(z))
 }
 
 /// Precomputed request-independent 2D phase-diagram kernels (`PHASE_NX * PHASE_NY = 1152` cells),

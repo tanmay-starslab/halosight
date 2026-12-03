@@ -1286,42 +1286,41 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
     }
     let modulate_with_cen = req.modulate_with_cen;
     let mut w_2h_cen_sum = 0.0_f64;
-    let active_bins: Vec<MassBinKWork> = (0..n_m)
-        .filter_map(|im| {
-            let dn = dndlnm_arr[im];
-            let nc = n_cen_arr[im];
-            let ns = n_sat_arr[im];
-            if dn <= 0.0 || (nc <= 0.0 && ns <= 0.0) {
-                return None;
-            }
-            let w_dn = if im == 0 || im == n_m - 1 { 0.5 } else { 1.0 } * d_ln_m * dn;
-            let c = c200_arr[im].max(1.0);
-            let one_plus_c = 1.0 + c;
-            let norm = one_plus_c.ln() - c / one_plus_c;
-            let inv_norm = if norm > 1e-12 { 1.0 / norm } else { 0.0 };
-            let (n_cs_pair, n_ss_pair) = if modulate_with_cen {
-                let lambda = sat_cond_arr[im];
-                // Enforced central condition: <N_cen N_sat> = n_c * lambda = n_s,
-                // <N_sat (N_sat - 1)> = n_c * lambda^2.
-                (ns, nc * lambda * lambda)
-            } else {
-                // Independent occupations: <N_cen N_sat> = n_c * n_s,
-                // <N_sat (N_sat - 1)> = n_s^2.
-                (nc * ns, ns * ns)
-            };
-            let w_dn_b = w_dn * bias_arr[im];
-            w_2h_cen_sum += w_dn_b * nc;
-            Some(MassBinKWork {
-                r_s: r200_arr[im] / c,
-                c,
-                one_plus_c,
-                inv_norm,
-                w_cs: w_dn * n_cs_pair,
-                w_ss: w_dn * n_ss_pair,
-                w_2h_sat: w_dn_b * ns,
-            })
-        })
-        .collect();
+    let mut active_bins: Vec<MassBinKWork> = Vec::with_capacity(n_m);
+    for im in 0..n_m {
+        let dn = dndlnm_arr[im];
+        let nc = n_cen_arr[im];
+        let ns = n_sat_arr[im];
+        if dn <= 0.0 || (nc <= 0.0 && ns <= 0.0) {
+            continue;
+        }
+        let w_dn = if im == 0 || im == n_m - 1 { 0.5 } else { 1.0 } * d_ln_m * dn;
+        let c = c200_arr[im].max(1.0);
+        let one_plus_c = 1.0 + c;
+        let norm = one_plus_c.ln() - c / one_plus_c;
+        let inv_norm = if norm > 1e-12 { 1.0 / norm } else { 0.0 };
+        let (n_cs_pair, n_ss_pair) = if modulate_with_cen {
+            let lambda = sat_cond_arr[im];
+            // Enforced central condition: <N_cen N_sat> = n_c * lambda = n_s,
+            // <N_sat (N_sat - 1)> = n_c * lambda^2.
+            (ns, nc * lambda * lambda)
+        } else {
+            // Independent occupations: <N_cen N_sat> = n_c * n_s,
+            // <N_sat (N_sat - 1)> = n_s^2.
+            (nc * ns, ns * ns)
+        };
+        let w_dn_b = w_dn * bias_arr[im];
+        w_2h_cen_sum += w_dn_b * nc;
+        active_bins.push(MassBinKWork {
+            r_s: r200_arr[im] / c,
+            c,
+            one_plus_c,
+            inv_norm,
+            w_cs: w_dn * n_cs_pair,
+            w_ss: w_dn * n_ss_pair,
+            w_2h_sat: w_dn_b * ns,
+        });
+    }
 
     let power_spectrum: Vec<PowerSpectrumPoint> = (0..n_k_out)
         .into_par_iter()
@@ -1440,8 +1439,9 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         if filon_intervals.is_empty() {
             return (0.0, 0.0);
         }
-        let inv_r2 = 1.0 / (r * r);
-        let inv_r3 = inv_r2 / r;
+        let inv_r = 1.0 / r;
+        let inv_r2 = inv_r * inv_r;
+        let inv_r3 = inv_r2 * inv_r;
 
         let mut theta0 = k_start * r;
         let (mut sin0, mut cos0) = theta0.sin_cos();
@@ -1454,12 +1454,12 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
             if dtheta < 1e-3 {
                 // Small-angle fallback: trapezoidal rule on k^2 P(k) j0(kr) exp(-k^2/625) / (2 pi^2)
                 let j0_0 = if theta0 < 1e-4 {
-                    1.0 - theta0 * theta0 / 6.0
+                    1.0 - theta0 * theta0 * (1.0 / 6.0)
                 } else {
                     sin0 / theta0
                 };
                 let j0_1 = if theta1 < 1e-4 {
-                    1.0 - theta1 * theta1 / 6.0
+                    1.0 - theta1 * theta1 * (1.0 / 6.0)
                 } else {
                     sin1 / theta1
                 };
@@ -2147,6 +2147,43 @@ mod tests {
         assert!((r1.summary.n_gal_h3_mpc3 - r2.summary.n_gal_h3_mpc3).abs() <= 1e-12 * r1.summary.n_gal_h3_mpc3.max(1e-30));
         assert!((r1.summary.r0_mpc_h - r2.summary.r0_mpc_h).abs() <= 1e-12);
         assert!((r1.summary.k_cross_h_mpc - r2.summary.k_cross_h_mpc).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn wave109d_halotools_nfw_and_filon_golden_parity() {
+        // Verify nfw_fourier_u_precomp matches nfw_fourier_u across k, r200, and concentration
+        for &c in &[1.5_f64, 4.2, 8.7, 15.0] {
+            let one_plus_c = 1.0_f64 + c;
+            let norm = one_plus_c.ln() - c / one_plus_c;
+            let inv_norm = 1.0 / norm;
+            for &r200 in &[0.12_f64, 0.45, 1.8] {
+                let r_s = r200 / c;
+                for &k in &[1e-3_f64, 0.05, 0.4, 2.5, 18.0] {
+                    let u_fast = nfw_fourier_u_precomp(k, r_s, c, one_plus_c, inv_norm);
+                    let u_ref = nfw_fourier_u(k, r200, c);
+                    assert!(
+                        (u_fast - u_ref).abs() <= 1e-12 * u_ref.abs().max(1.0),
+                        "NFW u(k={k}, r200={r200}, c={c}) mismatch: fast={u_fast}, ref={u_ref}"
+                    );
+                }
+            }
+        }
+
+        // Verify ln(sigma) finite difference matches naive ln(1/sigma) difference to <= 1e-12
+        let sigmas = [3.8_f64, 2.9, 2.1, 1.4, 0.85];
+        let d_ln_m = 0.092_f64;
+        let ln_s: Vec<f64> = sigmas.iter().map(|s| s.ln()).collect();
+        for i in 1..(sigmas.len() - 1) {
+            let opt = (ln_s[i - 1] - ln_s[i + 1]) / (2.0 * d_ln_m);
+            let naive = ((1.0 / sigmas[i + 1]).ln() - (1.0 / sigmas[i - 1]).ln()) / (2.0 * d_ln_m);
+            assert!((opt - naive).abs() <= 1e-12 * naive.abs().max(1.0));
+        }
+
+        // Verify full pipeline produces finite, positive clustering metrics
+        let res = run_halotools_toolkit(&HalotoolsRequest::default()).unwrap();
+        assert!(res.summary.n_gal_h3_mpc3.is_finite() && res.summary.n_gal_h3_mpc3 > 0.0);
+        assert!(res.summary.r0_mpc_h.is_finite() && res.summary.r0_mpc_h > 0.5);
+        assert!(res.projected_corr.iter().all(|p| p.wp_tot.is_finite()));
     }
 
     #[test]

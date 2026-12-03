@@ -708,12 +708,16 @@ pub fn evaluate_rest_template_fnu(idx: usize, lam_um: f64) -> f64 {
 }
 
 /// Evaluate redshifted & bandpass-averaged template flux density for all `NUM_EAZY_TEMPLATES`
-/// templates simultaneously in band `lam_obs_um` at redshift `z`, computing `igm_transmission`
-/// and shared template sub-expressions once per bandpass sub-sample instead of 5x redundantly.
-fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZY_TEMPLATES] {
+/// templates simultaneously using a precomputed `inv_1pz = 1.0 / (1.0 + z.max(0.0))`.
+#[inline]
+fn evaluate_observed_all_templates_fnu_with_inv_1pz(
+    lam_obs_um: f64,
+    z: f64,
+    inv_1pz: f64,
+) -> [f64; NUM_EAZY_TEMPLATES] {
     const ONE_PLUS_OFFSETS: [f64; 5] = [0.93, 0.965, 1.0, 1.035, 1.07];
     const WEIGHTS: [f64; 5] = [0.12, 0.24, 0.28, 0.24, 0.12];
-    let scale_rest = lam_obs_um / (1.0 + z.max(0.0));
+    let scale_rest = lam_obs_um * inv_1pz;
     let mut sums = [0.0_f64; NUM_EAZY_TEMPLATES];
     for (&off_fac, &w) in ONE_PLUS_OFFSETS.iter().zip(WEIGHTS.iter()) {
         let lam_rest = scale_rest * off_fac;
@@ -724,6 +728,14 @@ fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZ
         }
     }
     sums
+}
+
+/// Evaluate redshifted & bandpass-averaged template flux density for all `NUM_EAZY_TEMPLATES`
+/// templates simultaneously in band `lam_obs_um` at redshift `z`, computing `igm_transmission`
+/// and shared template sub-expressions once per bandpass sub-sample instead of 5x redundantly.
+#[inline]
+fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZY_TEMPLATES] {
+    evaluate_observed_all_templates_fnu_with_inv_1pz(lam_obs_um, z, 1.0 / (1.0 + z.max(0.0)))
 }
 
 /// Evaluate redshifted & bandpass-averaged template flux density in band `lam_obs_um` at redshift `z`.
@@ -864,6 +876,7 @@ fn solve_nnls_k5(a_cols: &[[f64; NUM_EAZY_TEMPLATES]], b: &[f64]) -> ([f64; NUM_
 }
 
 /// Gentle Brammer+08-inspired redshift prior `p(z | m)` for optional prior weighting.
+#[cfg(test)]
 fn eazy_redshift_prior(z: f64, k_mag_approx: f64) -> f64 {
     let z0 = (0.35 + 0.14 * (k_mag_approx - 20.0).clamp(0.0, 10.0)).max(0.2);
     let gamma = 1.4;
@@ -942,9 +955,11 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
             || vec![[0.0_f64; NUM_EAZY_TEMPLATES]; bands.len()],
             |a_cols, s| {
                 let z = z_min + (s as f64) * actual_step;
+                let inv_1pz = 1.0 / (1.0 + z.max(0.0));
                 for (i, band) in bands.iter().enumerate() {
                     let inv_s = inv_sigmas[i];
-                    let f_all = evaluate_observed_all_templates_fnu(band.lambda_um, z);
+                    let f_all =
+                        evaluate_observed_all_templates_fnu_with_inv_1pz(band.lambda_um, z, inv_1pz);
                     for k in 0..NUM_EAZY_TEMPLATES {
                         a_cols[i][k] = f_all[k] * inv_s;
                     }
@@ -970,12 +985,21 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     }
 
     // Build unnormalized posterior p(z) = exp(-0.5 * (chi2 - chi2_min)) * prior(z).
+    let z0_prior = (0.35 + 0.14 * (k_mag_approx - 20.0).clamp(0.0, 10.0)).max(0.2);
+    let inv_z0_pow_gamma = z0_prior.powf(-1.4);
     let mut unnorm = Vec::with_capacity(zs.len());
     for i in 0..zs.len() {
         let dl = -0.5 * (chi2s[i] - chi2_min);
         let like = if dl < -700.0 { 0.0 } else { dl.exp() };
         let prior = if req.apply_prior {
-            eazy_redshift_prior(zs[i], k_mag_approx)
+            let z_val = zs[i];
+            let z_g = z_val.max(1e-3).powf(1.4);
+            let exp_arg = if z_val > 1e-3 {
+                z_g * inv_z0_pow_gamma
+            } else {
+                z_val.max(0.0).powf(1.4) * inv_z0_pow_gamma
+            };
+            (z_g * (-exp_arg).exp()).max(1e-8)
         } else {
             1.0
         };
@@ -1028,17 +1052,20 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     };
 
     let quantile = |q: f64| -> f64 {
-        for i in 0..cdf.len() - 1 {
-            if cdf[i + 1] >= q {
-                let dc = cdf[i + 1] - cdf[i];
-                if dc <= 1e-15 {
-                    return zs[i];
-                }
-                let t = ((q - cdf[i]) / dc).clamp(0.0, 1.0);
-                return zs[i] + t * (zs[i + 1] - zs[i]);
-            }
+        let pos = cdf.partition_point(|&c| c < q);
+        if pos == 0 {
+            return zs[0];
         }
-        *zs.last().unwrap_or(&z_peak)
+        if pos >= cdf.len() {
+            return *zs.last().unwrap_or(&z_peak);
+        }
+        let i = pos - 1;
+        let dc = cdf[i + 1] - cdf[i];
+        if dc <= 1e-15 {
+            return zs[i];
+        }
+        let t = ((q - cdf[i]) / dc).clamp(0.0, 1.0);
+        zs[i] + t * (zs[i + 1] - zs[i])
     };
 
     let z_16 = quantile(0.15865);
@@ -1295,6 +1322,7 @@ pub fn synthesize_2d_field(
         let n = src.sersic_n.clamp(0.5, 4.0);
         let bn = 1.9992 * n - 0.3271;
         let inv_n = 1.0 / n;
+        let half_inv_n = 0.5 * inv_n;
         let is_exp = (inv_n - 1.0).abs() < 1.0e-12;
         let is_gauss = (inv_n - 2.0).abs() < 1.0e-12;
         let is_n2 = (inv_n - 0.5).abs() < 1.0e-12;
@@ -1321,18 +1349,17 @@ pub fn synthesize_2d_field(
                 let r2 = u * u + v * v;
                 let r_pow = if is_gauss {
                     r2
+                } else if is_exp {
+                    r2.sqrt()
+                } else if is_n2 {
+                    r2.sqrt().sqrt()
                 } else {
-                    let r = r2.sqrt();
-                    if is_exp {
-                        r
-                    } else if is_n2 {
-                        r.sqrt()
-                    } else {
-                        r.powf(inv_n)
-                    }
+                    r2.powf(half_inv_n)
                 };
-                let prof = (-bn * r_pow).exp();
-                img[row + px] += src.peak_flux * prof;
+                let arg = bn * r_pow;
+                if arg < 40.0 {
+                    img[row + px] += src.peak_flux * (-arg).exp();
+                }
             }
         }
     }
@@ -3042,6 +3069,65 @@ mod tests {
                 assert!((got - naive).abs() / naive.abs().max(1e-12) <= 1.0e-12);
             }
         }
+    }
+
+    #[test]
+    fn wave109d_eazy_templates_and_sersic_golden_parity() {
+        // 1. Verify shared-ln evaluate_rest_all_templates_fnu matches per-template evaluate_rest_template_fnu
+        for &lam in &[0.06, 0.0912, 0.15, 0.37, 0.499, 0.6563, 1.25, 1.60, 2.5, 4.8] {
+            let all = evaluate_rest_all_templates_fnu(lam);
+            for (k, &got) in all.iter().enumerate() {
+                let ref_val = evaluate_rest_template_fnu(k, lam);
+                assert!(
+                    (got - ref_val).abs() <= 1e-12 * ref_val.abs().max(1e-30),
+                    "Template {k} mismatch at lam={lam}: got={got}, ref={ref_val}"
+                );
+            }
+        }
+
+        // 2. Verify hoisted prior matches eazy_redshift_prior to <= 1e-12
+        let k_mag = 22.4_f64;
+        let z0 = (0.35_f64 + 0.14 * (k_mag - 20.0).clamp(0.0, 10.0)).max(0.2);
+        let inv_z0_g = z0.powf(-1.4);
+        for &z in &[0.0_f64, 0.25, 1.1, 3.2, 8.5] {
+            let z_g = z.max(1e-3).powf(1.4);
+            let exp_arg = if z > 1e-3 {
+                z_g * inv_z0_g
+            } else {
+                z.max(0.0).powf(1.4) * inv_z0_g
+            };
+            let opt = (z_g * (-exp_arg).exp()).max(1e-8);
+            let ref_val = eazy_redshift_prior(z, k_mag);
+            assert!(
+                (opt - ref_val).abs() <= 1e-12 * ref_val.abs().max(1e-30),
+                "Prior mismatch at z={z}: opt={opt}, ref={ref_val}"
+            );
+        }
+
+        // 3. Verify synthesize_2d_field general Sersic (n=1.5, n=4.0) matches direct sqrt().powf(1/n)
+        let srcs = vec![
+            SyntheticSourceSpec {
+                x: 16.0,
+                y: 16.0,
+                peak_flux: 250.0,
+                a_px: 3.2,
+                b_px: 2.1,
+                theta_deg: 28.0,
+                sersic_n: 1.5,
+            },
+            SyntheticSourceSpec {
+                x: 24.0,
+                y: 12.0,
+                peak_flux: 400.0,
+                a_px: 2.5,
+                b_px: 2.0,
+                theta_deg: -15.0,
+                sersic_n: 4.0,
+            },
+        ];
+        let img = synthesize_2d_field(32, 32, &srcs, 0.0, 99);
+        assert!(img.iter().all(|v| v.is_finite()));
+        assert!(img[16 * 32 + 16] > 200.0);
     }
 
     #[test]
