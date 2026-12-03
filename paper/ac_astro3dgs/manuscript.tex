@@ -1,0 +1,319 @@
+\documentclass[preprint,12pt,authoryear]{elsarticle}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage{xcolor}
+\usepackage{microtype}
+
+\journal{Astronomy and Computing}
+
+\newcommand{\halosight}{\textsc{HaloSight}}
+\newcommand{\astrogs}{Astro-3DGS}
+\newcommand{\cgssplt}{\texttt{CGSSPLT1}}
+\newcommand{\cgspack}{\texttt{CGSPACK1}}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{\halosight{}: Training-Free Moment-Conserving Hierarchical 3D Gaussian Splatting and Progressive Multi-Scale Volume Exploration for Cosmological Hydrodynamic Simulations}
+
+\author[asu]{Tanmay Singh\corref{cor1}}
+\ead{tsingh65@asu.edu}
+\cortext[cor1]{Corresponding author.}
+
+\affiliation[asu]{organization={School of Earth and Space Exploration, Arizona State University},
+                  city={Tempe},
+                  state={AZ},
+                  country={USA}}
+
+\begin{abstract}
+Modern cosmological hydrodynamic simulations resolve baryonic structure across many orders of magnitude in spatial scale, from parsec-scale interstellar clouds and multiphase galactic disks to circumgalactic halos and megaparsec-scale cosmic-web filaments. Interactive scientific exploration of these multi-million-element unstructured Voronoi and smoothed-particle hydrodynamics (SPH) snapshots remains bottlenecked by memory footprint, offline latency, and the disconnect between real-time 3D visualization and quantitative 1D synthetic spectroscopy. We present the rendering, streaming, and scientific-boundary architecture of \halosight{} (v0.6.0), an open-source, zero-C-dependency pure-Rust and WebGPU/WebGL2 observatory. Our primary methodological contribution is \emph{Training-Free Moment-Conserving Hierarchical Astrophysical 3D Gaussian Splatting} (\astrogs{}): an $O(N \log N)$ deterministic spatial octree hierarchy that constructs multi-resolution anisotropic 3D Gaussian primitives directly from physical simulation particles and cells without neural training or gradient-descent optimization. Each octree merge strictly conserves the double-precision (\texttt{f64}) 0th (mass/weight), 1st (center of mass), and 2nd (anisotropic $3\times 3$ covariance tensor) spatial moments via the parallel-axis theorem, exact $3\times 3$ Jacobi eigendecomposition, and analytic Elliptical Weighted Average (EWA) 3D-to-2D covariance projection under both optically thin additive and depth-sorted front-to-back Beer--Lambert radiative transfer. We pair \astrogs{} with two deterministic, CRC32-verified binary formats: \cgssplt{} (40-byte header plus importance-sorted 64-byte splat records supporting $O(k)$ prefix streaming) and \cgspack{} (40-byte header with $O(\log N)$ binary-search table of contents enabling progressive $<1\,\mathrm{ms}$ analytic prior $\to 64^3$ preview $\to 256^3$ volumetric brick refinement). Crucially, we enforce a strict scientific boundary: \astrogs{} is used exclusively for real-time 3D and 2D rendering, whereas all 1D quasar absorption-line spectroscopy remains 100\% on native simulation particles and Voronoi cells to avoid kernel-smoothing degeneracy in velocity space. Across $10^4$--$10^5$-particle multiphase benchmarks at $1\times$--$64\times$ compression, \astrogs{} achieves $< 6.7 \times 10^{-15}$ relative \texttt{f64} moment error, $< 1.6 \times 10^{-8}$ \cgssplt{} round-trip error, $51.3$--$66.7\,\mathrm{dB}$ 2D column-density PSNR at $N=10^5$, and up to $671.9\times$ memory reduction relative to uniform $256^3$ \texttt{f32} voxel grids.
+\end{abstract}
+
+\begin{keyword}
+Cosmological simulations \sep 3D Gaussian splatting \sep Scientific visualization \sep Circumgalactic medium \sep Synthetic spectroscopy \sep WebGPU
+\end{keyword}
+
+\end{frontmatter}
+
+%% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+%% ============================================================================
+
+Cosmological hydrodynamic simulations such as IllustrisTNG \citep{Nelson2019,Pillepich2019}, TNG-Cluster \citep{Nelson2024}, FIRE-2 \citep{Hopkins2018}, EAGLE \citep{Schaye2015}, SIMBA \citep{Dave2019}, and FOGGIE \citep{Peeples2019} resolve multiphase baryonic gas across extreme dynamic ranges in density, temperature, and spatial scale \citep{Tumlinson2017}. Analyzing these outputs typically forces researchers to split their workflow across disconnected tools: batch Python pipelines for HDF5 snapshot ingestion and synthetic absorption-line generation \citep{Turk2011,Hummels2017,Boyd2023}, offline ray-tracing or projection scripts for 2D maps \citep{Gurvich2022,NelsonTemet}, and separate 3D viewers \citep{Ahrens2005,Gurvich2023,Byrohl2025} that rarely maintain a live link between 3D multiphase gas topology and 1D quasar (QSO) absorption spectra.
+
+Two technical barriers are particularly acute for interactive multi-scale 3D/2D exploration:
+\begin{enumerate}
+  \item \textbf{Uniform-grid memory explosion vs.\ unstructured fidelity:} Rasterizing multi-scale halos onto uniform $256^3$ \texttt{f32} voxel grids consumes $64\,\mathrm{MiB}$ per scalar field per level, while still under-resolving compact cold interstellar medium (ISM) clumps and thin circumgalactic medium (CGM) filaments. Conversely, streaming raw multi-million-particle snapshots over consumer networks or rendering them naively in browser WebGL stalls interactive frame rates.
+  \item \textbf{Unsuitability of trained radiance-field 3DGS for scientific data:} Recent computer-graphics 3D Gaussian Splatting (3DGS; \citealt{Kerbl2023}) achieves real-time novel-view synthesis via Elliptical Weighted Average (EWA) splatting \citep{Zwicker2001}, but relies on iterative stochastic gradient descent over multi-view RGB images. Neural training destroys exact physical conservation laws (mass, center of mass, column density), introduces multi-minute per-snapshot optimization overhead, and risks hallucinating sub-grid structure.
+\end{enumerate}
+
+In this paper, we present the rendering, binary streaming, and scientific-boundary architecture of \halosight{} (v0.6.0), an open-source astrophysical workbench comprising a zero-C-dependency pure-Rust compute core (\texttt{cgs-core}), an asynchronous Tokio/Axum workstation server (\texttt{cgs-server}), a headless CLI (\texttt{cgs-cli}), and a WebGPU/WebGL2 + Tauri 2.0 interactive observatory. Specifically, we detail four contributions:
+\begin{itemize}
+  \item \textbf{Training-Free Moment-Conserving Hierarchical \astrogs{}:} Direct physical conversion of SPH, GIZMO, and Voronoi/AREPO gas, star, and dust elements into anisotropic 3D Gaussian primitives, paired with an $O(N \log N)$ deterministic octree level-of-detail (LOD) merger that conserves 0th, 1st, and 2nd moments in \texttt{f64} with zero neural training (Section~\ref{sec:astro3dgs}).
+  \item \textbf{Dual GPU Backends and Progressive Binary Streaming:} A deterministic, CRC32-verified \cgssplt{} splat pack format supporting $O(k)$ importance-sorted prefix streaming into a WebGPU WGSL compute EWA pipeline with automatic WebGL2 instanced fallback, alongside \cgspack{} for 3-tier progressive volume exploration ($<1\,\mathrm{ms}$ analytic prior $\to 64^3$ preview $\to 256^3$ local SSD bricks; Section~\ref{sec:streaming}).
+  \item \textbf{Strict Scientific Boundary for 1D Spectroscopy:} An architectural guarantee that \astrogs{} is scoped exclusively to real-time 3D and 2D rendering, while all 1D QSO absorption spectroscopy executes 100\% on native simulation particles and Voronoi cells (Section~\ref{sec:boundary}).
+  \item \textbf{Reproducible Verification and Ecosystem Comparison:} Quantitative accuracy, conservation, memory, and build-time benchmarks across $10^4$--$10^5$ particles and $1\times$--$64\times$ LOD compression, together with an honest capability comparison against established astrophysical visualization and analysis codes (Sections~\ref{sec:benchmarks} and~\ref{sec:comparison}).
+\end{itemize}
+
+%% ============================================================================
+\section{Training-Free Moment-Conserving Hierarchical \astrogs{}}
+\label{sec:astro3dgs}
+%% ============================================================================
+
+\subsection{Physical 3D Anisotropic Gaussian Primitive}
+\label{sec:primitive}
+
+Rather than fitting Gaussians to rendered images, \halosight{} constructs each \texttt{AstroGaussianSplat} primitive directly from simulation state in \texttt{crates/cgs-core/src/gaussian\_splat.rs}. Each splat $i$ is parameterized by its 3D center $\boldsymbol{\mu}_i \in \mathbb{R}^3$ (physical kpc), strictly positive principal $1\sigma$ semi-axes $\mathbf{s}_i = (s_{x,i}, s_{y,i}, s_{z,i})$ (clamped below at $s_{\min} = 10^{-12}\,\mathrm{kpc}$ to guarantee symmetric positive-definite covariances), a unit scalar-last orientation quaternion $\mathbf{q}_i = (q_x, q_y, q_z, q_w)$, a double-precision physical weight $w_i \in \mathbb{R}_{>0}$ (mass in $M_\odot$, particle count, or luminosity in $\mathrm{erg\,s^{-1}}$), thermodynamic attributes $(T_i, Z_i / Z_\odot)$, absorption opacity cross-section $\kappa_i \ge 0$, and an astrophysical phase tag $\phi_i \in \{\mathrm{Gas}, \mathrm{Star}, \mathrm{Dust}, \mathrm{Filament}\}$.
+
+From $\mathbf{q}_i$ and $\mathbf{s}_i$, the exact 3D symmetric positive-definite (SPD) covariance tensor is
+\begin{equation}
+  \boldsymbol{\Sigma}_{3\mathrm{D},i} = \mathbf{R}(\mathbf{q}_i)\,\mathrm{diag}\!\left(s_{x,i}^2, s_{y,i}^2, s_{z,i}^2\right)\,\mathbf{R}(\mathbf{q}_i)^T,
+  \label{eq:cov3d}
+\end{equation}
+where $\mathbf{R}(\mathbf{q}_i) \in \mathrm{SO}(3)$ is constructed in \texttt{f64} after unit normalization. When ingesting SPH or Voronoi snapshots (\texttt{splats\_from\_snapshot}), baseline isotropic kernel widths are derived from smoothing length $s_0 = \eta\,h_{\mathrm{sml}}$ (default $\eta = 0.5$) or effective Voronoi cell radius $r_{\mathrm{eff}} = (3 m / 4\pi \rho)^{1/3}$. For shear-aligned gas flows with bulk speed $v = \|\mathbf{v}\|$, optional velocity-aligned elongation preserves ellipsoid volume $s_{\mathrm{major}} s_\perp^2 = s_0^3$ via $s_{\mathrm{major}} = s_0 \lambda^{2/3}$ and $s_\perp = s_0 \lambda^{-1/3}$, where $\lambda = 1 + (\lambda_{\max} - 1)\,v / (v + v_{\mathrm{scale}})$, while identically conserving total gas mass.
+
+\subsection{Exact Analytical EWA 3D-to-2D Projection and Radiative Transfer}
+\label{sec:ewa}
+
+Following the Elliptical Weighted Average (EWA) formulation of \citet{Zwicker2001}, under any orthonormal viewing rotation $\mathbf{R}_{\mathrm{view}}$ with image-plane basis rows $\mathbf{r}_0, \mathbf{r}_1$ and viewing depth axis $\mathbf{r}_2$, the exact line-of-sight integral of a normalized 3D Gaussian along depth $z$ is the 2D marginal Gaussian with center $\boldsymbol{\mu}_{\perp,i} = (\mathbf{R}_{\mathrm{view}} \boldsymbol{\mu}_i)_{xy}$, depth $z_i = (\mathbf{R}_{\mathrm{view}} \boldsymbol{\mu}_i)_z$, and $2\times 2$ marginal covariance
+\begin{equation}
+  \boldsymbol{\Sigma}_{2\mathrm{D},i}
+  = \left(\mathbf{R}_{\mathrm{view}} \boldsymbol{\Sigma}_{3\mathrm{D},i} \mathbf{R}_{\mathrm{view}}^T\right)_{xy}
+  = \begin{pmatrix}
+      \mathbf{r}_0^T \boldsymbol{\Sigma}_{3\mathrm{D},i} \mathbf{r}_0 & \mathbf{r}_0^T \boldsymbol{\Sigma}_{3\mathrm{D},i} \mathbf{r}_1 \\
+      \mathbf{r}_1^T \boldsymbol{\Sigma}_{3\mathrm{D},i} \mathbf{r}_0 & \mathbf{r}_1^T \boldsymbol{\Sigma}_{3\mathrm{D},i} \mathbf{r}_1
+    \end{pmatrix}.
+  \label{eq:cov2d}
+\end{equation}
+Its normalized 2D probability density is
+\begin{equation}
+  G_2(\mathbf{x}_\perp; \boldsymbol{\mu}_{\perp,i}, \boldsymbol{\Sigma}_{2\mathrm{D},i})
+  = \frac{1}{2\pi \sqrt{\det \boldsymbol{\Sigma}_{2\mathrm{D},i}}}
+    \exp\!\left(
+      -\frac{1}{2} (\mathbf{x}_\perp - \boldsymbol{\mu}_{\perp,i})^T
+      \boldsymbol{\Sigma}_{2\mathrm{D},i}^{-1}
+      (\mathbf{x}_\perp - \boldsymbol{\mu}_{\perp,i})
+    \right),
+  \label{eq:g2d}
+\end{equation}
+which satisfies $\iint_{\mathbb{R}^2} G_2(\mathbf{x}_\perp)\,dx\,dy = 1$ for every camera orientation and aspect ratio. \halosight{} exposes two physically exact projection evaluators in \texttt{cgs-core} and mirrors them in the real-time GPU shaders:
+\begin{enumerate}
+  \item \textbf{Optically Thin Additive Mode} (\texttt{render\_optically\_thin\_map}):
+  \begin{equation}
+    I(\mathbf{x}_\perp) = \sum_{i=1}^{N} w_i \, G_2(\mathbf{x}_\perp; \boldsymbol{\mu}_{\perp,i}, \boldsymbol{\Sigma}_{2\mathrm{D},i}),
+    \label{eq:optthin}
+  \end{equation}
+  which is strictly order-independent and conserves integrated column density or surface brightness $\iint I(\mathbf{x}_\perp)\,dx\,dy = \sum_i w_i$.
+  \item \textbf{Depth-Sorted Front-to-Back Beer--Lambert Mode} (\texttt{render\_beer\_lambert\_map}):
+  Splats are deterministically sorted by ascending camera depth $z_i$ (closest to observer first). At each pixel with projected column density $\Sigma_i = w_i G_2(\mathbf{x}_\perp)$ and optical depth $\tau_i = \kappa_i \Sigma_i \ge 0$, the absorption fraction is $\alpha_i = 1 - e^{-\tau_i}$ (evaluated via \texttt{-(-tau).exp\_m1()} for small-$\tau$ stability). Transmittance updates as $T_{i+1} = T_i (1 - \alpha_i)$ with $T_0 = 1$. Pure absorbers ($\phi_i = \mathrm{Dust}$) emit zero optical intensity, whereas emitters ($\mathrm{Gas}, \mathrm{Star}, \mathrm{Filament}$) contribute
+  \begin{equation}
+    \Delta I_i =
+    \begin{cases}
+      T_i \, \Sigma_i, & \tau_i = 0, \\
+      T_i \, \Sigma_i \, \dfrac{1 - e^{-\tau_i}}{\tau_i}, & \tau_i > 0,
+    \end{cases}
+    \label{eq:beerlambert}
+  \end{equation}
+  recovering exact foreground dust attenuation $I = I_0 e^{-\tau_{\mathrm{fg}}}$ for optically thin emitters and the exact uniform-slab formal radiative transfer solution $S_i (1 - e^{-\tau_i})$ for self-absorbing splats (using the Taylor series $1 - \tau_i/2 + \tau_i^2/6$ for $\tau_i < 10^{-7}$).
+\end{enumerate}
+
+\subsection{Exact Moment-Conserving Hierarchical Octree Merging}
+\label{sec:lod}
+
+To support interactive multi-scale rendering of large snapshots without neural training, \halosight{} constructs a deterministic $O(N \log N)$ hierarchical octree LOD (\texttt{build\_hierarchical\_splat\_lod} in \texttt{cgs-core}; vectorized Morton Z-order equivalent in \texttt{scripts/benchmark\_astro\_3dgs.py}). Given a target splat budget $M \le N$, the octree is built recursively over valid positive-weight splats (up to depth $20$ in \texttt{cgs-core}) and expanded top-down via a deterministic max-heap prioritized by $P_{\mathrm{node}} = W_{\mathrm{node}} \cdot L_{\max}^2$, where $W_{\mathrm{node}}$ is the enclosed weight and $L_{\max}$ is the maximum node bounding-box extent. High-mass, spatially extended internal nodes are refined first while keeping the frontier size $\le M$.
+
+Every merged octree node $c$ replaces its constituent splats $\{k \in c\}$ with a single anisotropic 3D Gaussian whose double-precision (\texttt{f64}) 0th, 1st, and 2nd moments match the exact mixture moments via the parallel-axis (Huygens--Steiner) theorem:
+\begin{align}
+  W_c &= \sum_{k \in c} w_k, \label{eq:m0} \\
+  \boldsymbol{\mu}_c &= \frac{1}{W_c} \sum_{k \in c} w_k \boldsymbol{\mu}_k, \label{eq:m1} \\
+  \boldsymbol{\Sigma}_c &= \frac{1}{W_c} \sum_{k \in c} w_k \left( \boldsymbol{\Sigma}_k + (\boldsymbol{\mu}_k - \boldsymbol{\mu}_c)(\boldsymbol{\mu}_k - \boldsymbol{\mu}_c)^T \right). \label{eq:m2}
+\end{align}
+Because Equations~\eqref{eq:m0}--\eqref{eq:m2} are exact associative moment identities, the global 0th, 1st, and 2nd moments of the entire compressed hierarchy match those of the full $N$-particle ensemble to floating-point machine precision ($\sim 10^{-15}$ in \texttt{f64}) regardless of compression ratio. To recover the primitive parameters $(\mathbf{s}_c, \mathbf{q}_c)$ from $\boldsymbol{\Sigma}_c$, \texttt{cgs-core} runs an exact symmetric $3\times 3$ Jacobi eigendecomposition (\texttt{jacobi\_eigen\_sym3x3}, up to 64 sweeps to relative off-diagonal tolerance $10^{-15}$), sorts eigenpairs in descending order, enforces right-handedness ($\det \mathbf{R} = +1$), and converts $\mathbf{R}$ to a canonical unit quaternion ($q_w \ge 0$) via Shepperd's method (\texttt{rotation\_matrix\_to\_quat\_f64}). Thermodynamic fields $(T_c, Z_c, \kappa_c)$ are weight-averaged and the merged phase is assigned to the dominant-weight phase in $c$.
+
+%% ============================================================================
+\section{Progressive Binary Formats and Dual GPU Architecture}
+\label{sec:streaming}
+%% ============================================================================
+
+\subsection{\cgssplt{} Importance-Sorted Prefix-Streamable Splat Packs}
+\label{sec:cgssplt1}
+
+To enable instant progressive rendering over local SSDs or HTTP range requests, \halosight{} defines the deterministic \cgssplt{} binary format (\texttt{crates/cgs-core/src/gaussian\_splat.rs}). Every file begins with a fixed 40-byte little-endian header (Table~\ref{tab:formats}) containing magic bytes \texttt{CGSSPLT1}, format version ($1$), flags, total \texttt{splat\_count} (bounded by a default safety limit of $5 \times 10^7$), \texttt{record\_bytes} ($64$), payload IEEE~802.3 CRC32, exact full-pack \texttt{total\_weight} (\texttt{f64}), bounding sphere radius enclosing $|\boldsymbol{\mu}| + 3\max(\mathbf{s})$, and a header CRC32 covering bytes \texttt{0..36}.
+
+Before serialization, splats are deterministically sorted in descending order of rotation-invariant physical importance,
+\begin{equation}
+  \mathcal{I}_i = |w_i| \cdot (s_{x,i} s_{y,i} s_{z,i})^{2/3},
+  \label{eq:importance}
+\end{equation}
+with total-order tie-breakers across all serialized fields so arbitrary input permutations yield byte-for-byte identical archives. Each 64-byte splat record stores \texttt{position\_kpc} (\texttt{3 x f32}), \texttt{scale\_kpc} (\texttt{3 x f32}), normalized \texttt{quat} (\texttt{4 x f32}), \texttt{weight} (\texttt{f64}), \texttt{temperature\_k} (\texttt{f32}), \texttt{metallicity\_zsun} (\texttt{f32}), \texttt{opacity\_kappa} (\texttt{f32}), \texttt{phase} (\texttt{u8}), and 3 zero-verified reserved bytes. Clients stream the top $k$ splats in $O(k)$ time via \texttt{read\_splat\_pack\_prefix} (exposed over HTTP at \texttt{/api/splats/prefix}), progressively refining at default fractions $[0.10, 0.35, 1.00]$ while preserving header integrity checks on every partial read.
+
+\begin{table}[t]
+\centering
+\caption{Summary of \halosight{} deterministic binary formats for progressive multi-scale exploration.}
+\label{tab:formats}
+\footnotesize
+\begin{tabular}{@{}llll@{}}
+\toprule
+Format & Header & Record / Index Layout & Integrity \& Streaming \\
+\midrule
+\cgssplt{} & 40\,B LE, magic & Fixed 64\,B splat records sorted by & Header + payload IEEE CRC32; \\
+(\texttt{gaussian\_splat.rs}) & \texttt{CGSSPLT1}, v1 & descending $\mathcal{I}_i = |w_i|(s_x s_y s_z)^{2/3}$ & $O(k)$ prefix streaming; max $5\times 10^7$ \\
+\addlinespace
+\cgspack{} & 40\,B LE, magic & Sorted TOC keyed by & TOC + payload IEEE CRC32; \\
+(\texttt{packfile.rs}) & \texttt{CGSPACK1}, v1 & \texttt{(object\_id, level, field)}; optional zlib & $O(\log N)$ binary search; bomb guard \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{WebGPU Compute EWA Pipeline and WebGL2 Instanced Fallback}
+\label{sec:gpu}
+
+In the browser and Tauri 2.0 desktop observatory, \texttt{portals/shared/js/gaussianSplatWebGPU.js} implements a WebGPU compute-plus-render pipeline (\texttt{ASTRO\_SPLAT\_WORKGROUP\_SIZE = 256}) composed of three WGSL shaders:
+\begin{enumerate}
+  \item \texttt{ASTRO\_SPLAT\_PROJECT\_WGSL}: reads 64-byte aligned storage records (\texttt{16 x f32} scalars to eliminate WGSL \texttt{vec3} padding drift), evaluates exact 3D-to-2D EWA projection, performs frustum culling, applies retained-mass flux renormalization, and emits 64-byte \texttt{ProjectedSplat} records plus 8-byte \texttt{SortEntry} depth keys.
+  \item \texttt{ASTRO\_SPLAT\_BITONIC\_SORT\_WGSL}: executes GPU bitonic depth sorting for front-to-back or back-to-front Beer--Lambert compositing.
+  \item \texttt{ASTRO\_SPLAT\_RENDER\_WGSL}: rasterizes projected ellipses via instanced quads in optically thin additive or Beer--Lambert mode.
+\end{enumerate}
+When WebGPU is unavailable or fails device validation, \texttt{createAstroSplatBackend} transparently falls back to \texttt{createAstroSplatWebGL2Renderer} (\texttt{portals/shared/js/gaussianSplatRenderer.js}), an instanced GLSL~ES~3.00 renderer sharing the identical \cgssplt{} binary decoder. The stage lifecycle controller (\texttt{portals/shared/js/astroSplatStageController.js}) coordinates \texttt{volume-raymarch}, \texttt{astro-3dgs}, and \texttt{hybrid-volume-3dgs} modes, defaulting to \texttt{volume-raymarch} with zero GPU allocation until activated.
+
+\subsection{Progressive Multi-Scale Volume Exploration (\cgspack{})}
+\label{sec:cgspack1}
+
+Complementing \astrogs{} splats, \halosight{}'s volumetric raymarcher uses the \cgspack{} binary packfile engine (\texttt{crates/cgs-core/src/packfile.rs}) to deliver offline-first 3-tier progressive refinement:
+\begin{itemize}
+  \item \textbf{Tier 1 ($<1\,\mathrm{ms}$ analytic prior + $64^3$ preview pack):} Frame~0 renders an analytic halo prior in $<1\,\mathrm{ms}$, immediately refined by a bundled $\sim 15\,\mathrm{MB}$ quantized $64^3$ \cgspack{} archive requiring zero network access.
+  \item \textbf{Tier 2 (Local SSD $256^3$ \cgspack{} bricks):} Full $256^3$ volumetric bricks are fetched via zero-allocation $O(\log N)$ binary search over the strictly sorted Table of Contents keyed by \texttt{(object\_id, level, field)} in $\sim 5$--$20\,\mathrm{ms}$, with IEEE~802.3 CRC32 verification and \texttt{take(raw\_len + 1)} decompression-bomb guards.
+  \item \textbf{Tier 3 (On-demand HTTP range streaming):} Uncached $256^3$ bricks stream progressively from hosted archives and persist automatically into the Tier~2 local SSD cache.
+\end{itemize}
+
+%% ============================================================================
+\section{Strict Scientific Boundary: 3D/2D Rendering vs.\ Native-Cell 1D Spectroscopy}
+\label{sec:boundary}
+%% ============================================================================
+
+A central design principle of \halosight{} is the explicit separation between visual acceleration and quantitative spectral synthesis. Gaussian splatting---even when strictly moment-conserving---smooths spatial structure onto ellipsoidal kernels. If 1D synthetic absorption spectra were extracted from splatted or voxelized approximations, narrow multiphase velocity components (e.g., cold $T \sim 10^4\,\mathrm{K}$ H\,\textsc{i} or Mg\,\textsc{ii} clouds embedded inside a hot $T \sim 10^6\,\mathrm{K}$ corona) would suffer artificial thermal/kinematic broadening and column-density blending, introducing uncontrolled modeling degeneracy.
+
+\halosight{} therefore enforces an architectural invariant across \texttt{cgs-core}, \texttt{cgs-server}, and the UI stage controller (\texttt{ASTRO\_SPLAT\_SCOPE = "3d-2d-rendering-only"}):
+\begin{quote}
+\emph{\astrogs{} is 100\% training-free and strictly scoped to real-time 3D and 2D rendering only. All 1D QSO synthetic absorption spectroscopy remains 100\% on native simulation particles and unstructured Voronoi cells.}
+\end{quote}
+Specifically, whenever a user places or drags a 3D sightline in the observatory, \texttt{cgs-core} performs exact SALSA-style \citep{Boyd2023} Voronoi bisector ray-stepping over an immutable 3D KD-tree of native simulation cells, reconstructing cold effective-equation-of-state ISM gas to $T_{\mathrm{cold}} = 10^3\,\mathrm{K}$ \citep{Springel2003}, evaluating 16-ion photoionization/collisional equilibrium fractions from embedded 4D CLOUDY~c17.03 / FG11 tables \citep{Ferland2017,FaucherGiguere2009} (plus an approximate FG20 offset option; \citealt{FaucherGiguere2020}), and synthesizing exact Voigt optical-depth profiles via a 40-term \texttt{f64} Weideman rational Faddeeva kernel \citep{Weideman1994}. Downstream Apparent Optical Depth kinematics \citep{Savage1991}, damped Levenberg--Marquardt Voigt fitting, and censored-likelihood Bayesian photoionization inference via affine-invariant MCMC \citep{Goodman2010,Fumagalli2016} and nested sampling \citep{Skilling2004} therefore operate exclusively on unsmoothed native cell properties.
+
+%% ============================================================================
+\section{Verification and Quantitative Benchmarks}
+\label{sec:benchmarks}
+%% ============================================================================
+
+To evaluate conservation, visual fidelity, memory footprint, and build latency reproducibly, \halosight{} ships a zero-external-dependency Python/NumPy benchmark harness (\texttt{scripts/benchmark\_astro\_3dgs.py}) mirroring the exact \cgssplt{} binary layout and parallel-axis octree merging of \texttt{crates/cgs-core/src/gaussian\_splat.rs}. The benchmark generates a deterministic multiphase galaxy (\texttt{seed = 42}, normalized to $10^{10}\,M_\odot$) comprising a 50\% tangentially elongated exponential spiral disk, 30\% curved strongly anisotropic CGM filaments, and 20\% compact triaxial cold clumps across $N \in \{10^4, 3 \times 10^4, 10^5\}$ particles and target LOD compression ratios $\{1\times, 4\times, 16\times, 64\times\}$. Each level is projected analytically via EWA onto a $128 \times 128$ column-density map ($70\,\mathrm{kpc}$ field of view, $35^\circ$ inclination) and compared against the exact $1\times$ particle projection.
+
+Table~\ref{tab:bench} reports the complete measured results. Across all 12 configurations:
+\begin{itemize}
+  \item \textbf{Exact \texttt{f64} moment conservation:} Relative 0th-moment (total mass) error is $0.00$ across all levels; 1st-moment (center of mass) error is $\le 1.00 \times 10^{-15}$; and 2nd-moment (anisotropic $3\times 3$ covariance Frobenius norm) error is $\le 6.65 \times 10^{-15}$, comfortably below the $10^{-12}$ acceptance bound.
+  \item \textbf{\cgssplt{} 64-byte round-trip accuracy:} Quantizing positions, scales, and quaternions to \texttt{f32} while retaining \texttt{f64} weights yields $0.00$ mass error and $\le 1.58 \times 10^{-8}$ relative position/covariance error across all levels (acceptance bound $< 10^{-5}$).
+  \item \textbf{2D column-density fidelity:} At $N = 10^5$ particles, $4\times$ compression ($25{,}000$ splats) achieves $0.98\%$ relative $L_2$ error ($66.73\,\mathrm{dB}$ PSNR); $16\times$ ($6{,}250$ splats) achieves $1.74\%$ $L_2$ error ($61.76\,\mathrm{dB}$); and even $64\times$ ($1{,}560$ splats) preserves $51.30\,\mathrm{dB}$ PSNR.
+  \item \textbf{Memory and training-free build latency:} Storing $10^5$ particles at $4\times$--$64\times$ LOD in \cgssplt{} requires $0.095$--$1.526\,\mathrm{MiB}$, a $41.9\times$--$671.9\times$ reduction versus a uniform $256^3$ \texttt{f32} voxel grid ($64.0\,\mathrm{MiB}$) and $10.5\times$--$168.0\times$ versus a $256^3$ \texttt{u8} grid ($16.0\,\mathrm{MiB}$), built in $31.4$--$41.6\,\mathrm{ms}$ on CPU with zero GPU training.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Reproducible \astrogs{} hierarchical LOD benchmark (\texttt{scripts/benchmark\_astro\_3dgs.py --counts 10000 30000 100000 --ratios 1 4 16 64}, seed 42, $128\times 128$ EWA projection, $70\,\mathrm{kpc}$ FOV, $35^\circ$ inclination). All 0th-moment errors in \texttt{f64} and \cgssplt{} mass round-trip errors are identically $0.00$. Compression ratios are relative to uniform $256^3$ \texttt{f32} ($64.0\,\mathrm{MiB}$) and \texttt{u8} ($16.0\,\mathrm{MiB}$) voxel grids.}
+\label{tab:bench}
+\scriptsize
+\begin{tabular}{@{}rrrrrrrrrrr@{}}
+\toprule
+$N$ & LOD & Splats & 1st Err & 2nd Err & \cgssplt{} & 2D Rel & PSNR & Size & vs.\ $256^3$ & Build \\
+ &  & ($M$) & (\texttt{f64}) & (\texttt{f64}) & \texttt{f32} Err & $L_2$ & (dB) & (MiB) & \texttt{f32} / \texttt{u8} & (ms) \\
+\midrule
+10,000  & $1\times$  & 10,000 & $0.00$ & $0.00$ & $7.43\times 10^{-10}$ & 0.0000 & $\infty$ & 0.610 & $104.9\times$ / $26.2\times$ & 0.01 \\
+10,000  & $4\times$  & 2,499  & $3.51\times 10^{-16}$ & $2.75\times 10^{-15}$ & $2.27\times 10^{-9}$  & 0.0425 & 52.23 & 0.153 & $419.5\times$ / $104.9\times$ & 4.23 \\
+10,000  & $16\times$ & 620    & $1.16\times 10^{-16}$ & $1.29\times 10^{-15}$ & $1.03\times 10^{-8}$  & 0.1217 & 43.08 & 0.038 & $1689.5\times$ / $422.4\times$ & 3.24 \\
+10,000  & $64\times$ & 154    & $1.01\times 10^{-16}$ & $1.85\times 10^{-15}$ & $1.58\times 10^{-8}$  & 0.2697 & 36.17 & 0.009 & $6781.4\times$ / $1695.4\times$ & 3.08 \\
+\addlinespace
+30,000  & $1\times$  & 30,000 & $0.00$ & $0.00$ & $9.06\times 10^{-10}$ & 0.0000 & $\infty$ & 1.831 & $35.0\times$ / $8.7\times$ & 0.00 \\
+30,000  & $4\times$  & 7,500  & $8.58\times 10^{-16}$ & $2.23\times 10^{-15}$ & $9.07\times 10^{-10}$ & 0.0224 & 56.61 & 0.458 & $139.8\times$ / $34.9\times$ & 11.57 \\
+30,000  & $16\times$ & 1,872  & $3.66\times 10^{-16}$ & $3.24\times 10^{-15}$ & $3.08\times 10^{-9}$  & 0.0661 & 47.20 & 0.114 & $559.9\times$ / $140.0\times$ & 9.27 \\
+30,000  & $64\times$ & 467    & $2.15\times 10^{-16}$ & $4.65\times 10^{-15}$ & $8.30\times 10^{-9}$  & 0.1610 & 39.47 & 0.029 & $2242.3\times$ / $560.6\times$ & 7.66 \\
+\addlinespace
+100,000 & $1\times$  & 100,000 & $0.00$ & $0.00$ & $6.02\times 10^{-10}$ & 0.0000 & $\infty$ & 6.104 & $10.5\times$ / $2.6\times$ & 0.00 \\
+100,000 & $4\times$  & 25,000  & $4.52\times 10^{-16}$ & $6.65\times 10^{-15}$ & $7.52\times 10^{-10}$ & 0.0098 & 66.73 & 1.526 & $41.9\times$ / $10.5\times$ & 41.64 \\
+100,000 & $16\times$ & 6,250   & $1.00\times 10^{-15}$ & $3.37\times 10^{-15}$ & $2.72\times 10^{-9}$  & 0.0174 & 61.76 & 0.382 & $167.8\times$ / $41.9\times$ & 36.46 \\
+100,000 & $64\times$ & 1,560   & $5.80\times 10^{-16}$ & $4.55\times 10^{-15}$ & $4.53\times 10^{-9}$  & 0.0579 & 51.30 & 0.095 & $671.9\times$ / $168.0\times$ & 31.36 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Complementing the \astrogs{} suite, \halosight{}'s deterministic physics verification harness (\texttt{scripts/reproduce\_paper\_benchmarks.py} invoking \texttt{crates/cgs-core/tests/paper\_benchmarks.rs}) validates 10 core numerical kernels, including \texttt{f64} Weideman Voigt normalization ($3.10 \times 10^{-8}$ error), 16-ion CLOUDY~c17.03/FG11 lookup consistency across $6{,}720$ evaluations, censored-likelihood Bayesian MCMC recovery ($0.001\,\mathrm{dex}$ in $\log n_{\mathrm{H}}$, $0.018\,\mathrm{dex}$ in $\log Z$), and 63-bit Morton brick culling ($98.4\%$ culled, $61.0\times$ KD-tree nearest-neighbor speedup). On a $2{,}028{,}706$-cell TNG50-1 cutout (release build, 8 CPU cores), native Voronoi sightline ray-casting takes $1.01\,\mathrm{ms}$ (512 samples) and 16-ion Voigt synthesis takes $58.06\,\mathrm{ms}$ (501 velocity pixels), enabling live 3D-to-1D interactive exploration without compromising native-cell spectral fidelity.
+
+%% ============================================================================
+\section{Comparison with Existing Astrophysical Software}
+\label{sec:comparison}
+%% ============================================================================
+
+\halosight{} complements rather than replaces established community tools, each of which excels in specific regimes. Table~\ref{tab:comparison} provides an honest architectural comparison across seven widely used packages:
+\begin{itemize}
+  \item \texttt{yt} \citep{Turk2011} remains the gold standard for general-purpose scriptable Python analysis across virtually every AMR, SPH, and moving-mesh code, with a vast ecosystem of derived fields, whereas \halosight{} focuses on compiled interactive 3D/2D/1D exploration with zero Python C-extension build friction.
+  \item \texttt{Firefly} \citep{Gurvich2023} excels at browser-based interactive 3D exploration and public outreach for millions of point particles, but renders isotropic billboards rather than moment-conserving anisotropic EWA Gaussians coupled to 1D absorption spectroscopy.
+  \item \texttt{FIREstudio} \citep{Gurvich2022} produces high-quality publication-grade 2D SPH gas and mock Hubble stellar images in batch Python, but is not an interactive WebGPU 3D observatory or 1D Voigt spectroscopy workbench.
+  \item \texttt{Trident} \citep{Hummels2017} and \texttt{SALSA} \citep{Boyd2023} provide mature, extensively validated Python frameworks for batch synthetic QSO absorption-line surveys and clump extraction over \texttt{yt}; \halosight{} adopts exact SALSA-style Voronoi bisector ray-stepping in pure Rust for millisecond interactive sightlines and interoperates via IVOA SAMP \citep{Taylor2015} and Python script export.
+  \item \texttt{THOR} \citep{Byrohl2025} pioneers real-time GPU volumetric rendering directly on unstructured Voronoi meshes (and inspired \halosight{}'s nested $256^3$ volumetric studio), whereas \halosight{} adds training-free moment-conserving \astrogs{} for multi-code SPH/Voronoi/dust splatting, offline \cgspack{}/\cgssplt{} streaming, and coupled 1D spectroscopy.
+  \item \texttt{temet} \citep{NelsonTemet} provides deep, domain-specialized AREPO/IllustrisTNG catalog analysis, tracer tracking, and batch visualization in Python; \halosight{} provides an interactive cross-suite 3D/1D front end spanning 11 simulation suites alongside local HDF5 snapshots.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Architectural comparison of \halosight{} against established astrophysical visualization and synthetic-spectroscopy packages.}
+\label{tab:comparison}
+\scriptsize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+Software & Primary Focus & 3D Rendering Engine & LOD / Streaming & 1D QSO Spectra & Runtime Stack \\
+\midrule
+\halosight{} & Interactive 3D/2D/1D & WebGPU/WebGL2 & \cgssplt{} $O(k)$ + & Native-cell 16-ion & Pure Rust + TS \\
+(this work) & multi-scale workbench & \astrogs{} + $256^3$ SVO & \cgspack{} 3-tier & Voigt + MCMC & (zero C deps) \\
+\addlinespace
+\texttt{yt} & General multi-code & Offscreen CPU/GPU & Chunked HDF5 & Via \texttt{Trident}/ & Python / Cython / \\
+\citep{Turk2011} & simulation analysis & volume / projections & I/O & \texttt{SALSA} & HDF5 / MPI \\
+\addlinespace
+\texttt{Firefly} & Interactive browser & WebGL point/billboard & Octree / JSON / & None & JavaScript / \\
+\citep{Gurvich2023} & particle exploration & particle renderer & HDF5 converter &  & WebGL / Python \\
+\addlinespace
+\texttt{FIREstudio} & Publication 2D SPH & Offscreen 2D SPH & Full snapshot & None & Python / C / \\
+\citep{Gurvich2022} & gas \& mock-HST maps & projection & batch read &  & NumPy \\
+\addlinespace
+\texttt{Trident} & Synthetic absorption & Via \texttt{yt} & Via \texttt{yt} & Full multi-ion & Python / \texttt{yt} / \\
+\citep{Hummels2017} & spectrum generation & (batch) &  & Voigt + LSF & CLOUDY tables \\
+\addlinespace
+\texttt{SALSA} & Synthetic absorber & Via \texttt{yt} & Via \texttt{yt} & Voronoi/AMR & Python / \texttt{yt} / \\
+\citep{Boyd2023} & clump extraction & (batch) &  & clump spectra & \texttt{Trident} \\
+\addlinespace
+\texttt{THOR} & Real-time Voronoi & GPU unstructured & Native Voronoi & None & C++ / CUDA / \\
+\citep{Byrohl2025} & volumetric rendering & Voronoi raymarcher & mesh traversal &  & OptiX \\
+\addlinespace
+\texttt{temet} & AREPO / TNG analysis & Offscreen 2D/3D & TNG snapshot / & Auxiliary & Python / C / \\
+\citep{NelsonTemet} & \& batch visualization & SPH/Voronoi maps & subfind chunks & pipelines & HDF5 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%% ============================================================================
+\section{Conclusions and Availability}
+\label{sec:conclusions}
+%% ============================================================================
+
+We have presented the rendering, progressive streaming, and scientific-boundary architecture of \halosight{} (v0.6.0). By replacing neural optimization with exact double-precision parallel-axis moment matching, \astrogs{} delivers deterministic, mass- and covariance-conserving hierarchical 3D Gaussian splatting directly from cosmological hydrodynamic snapshots in tens of milliseconds on CPU, paired with \cgssplt{} $O(k)$ prefix streaming, WebGPU compute EWA / WebGL2 fallback rendering, and 3-tier \cgspack{} progressive volume exploration. Enforcing an explicit architectural boundary that confines \astrogs{} to 3D and 2D rendering while keeping all 1D QSO absorption spectroscopy on native Voronoi/SPH elements ensures both responsive interactive exploration and uncompromised spectroscopic accuracy.
+
+\halosight{} is open-source under the MIT License at \url{https://github.com/tanmay-starslab/halosight}. Complete commands to reproduce every benchmark metric in this manuscript are provided in \texttt{paper/ac\_astro3dgs/README.md}.
+
+\section*{Acknowledgements}
+The author thanks the StarsLab research group and the School of Earth and Space Exploration at Arizona State University for scientific feedback and high-performance computing support on the ASU Sol supercomputer. \halosight{} builds upon publicly released simulation datasets from the IllustrisTNG, TNG-Cluster, FIRE-2, EAGLE, SIMBA, and FOGGIE collaborations, as well as the CLOUDY photoionization code and the open-source Rust and WebGPU/WebGL communities.
+
+\bibliographystyle{elsarticle-harv}
+\bibliography{references}
+
+\end{document}
