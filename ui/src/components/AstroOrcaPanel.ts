@@ -46,6 +46,56 @@ export type NodeStatus =
 
 export type ApprovalDecision = 'pending' | 'approved' | 'rejected';
 
+export type ExecutionTarget = 'local' | 'slurm';
+
+export interface SlurmJobSpec {
+  partition: string;
+  cpus: number;
+  mem_gb: number;
+  gpus: number;
+  walltime: string;
+  toolkit: string;
+  nodes?: number | null;
+  account?: string | null;
+  gpu_type?: string | null;
+  job_name?: string | null;
+  output_dir?: string | null;
+  input_path?: string | null;
+  extra_args?: string[] | null;
+  python_command?: string | null;
+}
+
+export interface NodeSlurmStatusResponse {
+  dag_id: string;
+  node_id: string;
+  node_status: NodeStatus;
+  execution_target: ExecutionTarget;
+  slurm_available: boolean;
+  slurm_status: string;
+  slurm_job_id?: string | null;
+  slurm_spec?: SlurmJobSpec | null;
+  script_path?: string | null;
+  script?: string | null;
+  queue_job?: {
+    job_id: string;
+    name: string;
+    partition: string;
+    state: string;
+    elapsed: string;
+    timelimit: string;
+    nodes: number;
+    cpus: number;
+    nodelist_or_reason: string;
+    log_available: boolean;
+  } | null;
+  log_available: boolean;
+  stdout_path?: string | null;
+  stderr_path?: string | null;
+  stdout_tail: string;
+  stderr_tail: string;
+  warnings: string[];
+}
+
 export interface ApprovalGate {
   required: boolean;
   prompt: string;
@@ -73,6 +123,11 @@ export interface DagNode {
   role: string;
   description: string;
   params: Record<string, unknown>;
+  execution_target?: ExecutionTarget;
+  slurm_spec?: SlurmJobSpec | null;
+  slurm_job_id?: string | null;
+  slurm_status?: string | null;
+  slurm_script_path?: string | null;
   status: NodeStatus;
   worker_state: WorkerState;
   approval_gate?: ApprovalGate | null;
@@ -119,6 +174,8 @@ export interface DagTemplateNodeSpec {
   role: string;
   description: string;
   params: Record<string, unknown>;
+  execution_target?: ExecutionTarget;
+  slurm_spec?: SlurmJobSpec | null;
   approval_gate?: { required: boolean; prompt: string } | null;
 }
 
@@ -247,6 +304,35 @@ export function formatNodeStatusLabel(status: NodeStatus): string {
 export function countPendingApprovals(dag: WorkflowDag | null): number {
   if (!dag) return 0;
   return dag.nodes.filter((n) => n.status === 'pending_approval').length;
+}
+
+export function isSlurmTargetedNode(
+  node: Pick<DagNode, 'execution_target' | 'slurm_spec'>,
+): boolean {
+  return node.execution_target === 'slurm' || Boolean(node.slurm_spec);
+}
+
+export function formatSlurmResourceSummary(spec: SlurmJobSpec | null | undefined): string {
+  if (!spec) return 'Slurm HPC target';
+  const parts: string[] = [];
+  if (spec.partition) parts.push(`partition ${spec.partition}`);
+  const nodes = spec.nodes && spec.nodes > 0 ? spec.nodes : 1;
+  parts.push(`${nodes}N`);
+  parts.push(`${spec.cpus} CPUs`);
+  parts.push(`${spec.mem_gb} GB RAM`);
+  if (spec.gpus > 0) {
+    parts.push(spec.gpu_type ? `${spec.gpus} ${spec.gpu_type} GPUs` : `${spec.gpus} GPUs`);
+  }
+  if (spec.walltime) parts.push(spec.walltime);
+  return parts.join(', ');
+}
+
+export function extractNodeSbatchPreview(node: DagNode): string | null {
+  const script = node.output_artifact?.payload?.script;
+  if (typeof script === 'string' && script.trim().length > 0) {
+    return script;
+  }
+  return null;
 }
 
 /**
@@ -721,6 +807,8 @@ export class AstroOrcaPanel {
   private busy = false;
   private errorMessage = '';
   private loadedOnce = false;
+  private nodeSlurmStatus = new Map<string, NodeSlurmStatusResponse>();
+  private loadingSlurmStatus = false;
 
   constructor(options: AstroOrcaPanelOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
@@ -745,6 +833,38 @@ export class AstroOrcaPanel {
 
   getTemplates(): DagTemplate[] {
     return this.templates;
+  }
+
+  getNodeSlurmStatus(dagId: string, nodeId: string): NodeSlurmStatusResponse | null {
+    return this.nodeSlurmStatus.get(`${dagId}:${nodeId}`) ?? null;
+  }
+
+  async refreshNodeSlurmStatus(
+    dagId: string,
+    nodeId: string,
+  ): Promise<NodeSlurmStatusResponse | null> {
+    this.loadingSlurmStatus = true;
+    this.render();
+    try {
+      const res = await this.fetchImpl(
+        this.apiUrl(
+          `/api/orchestrator/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/slurm-status`,
+        ),
+      );
+      if (!res.ok) {
+        this.errorMessage = `Failed to load Slurm status (HTTP ${res.status}).`;
+        return null;
+      }
+      const data = (await res.json()) as NodeSlurmStatusResponse;
+      this.nodeSlurmStatus.set(`${dagId}:${nodeId}`, data);
+      return data;
+    } catch {
+      this.errorMessage = 'Network error querying node Slurm status.';
+      return null;
+    } finally {
+      this.loadingSlurmStatus = false;
+      this.render();
+    }
   }
 
   isFloated(): boolean {
@@ -1679,13 +1799,30 @@ export class AstroOrcaPanel {
 
       const topRow = document.createElement('div');
       topRow.className = 'astro-orca-node-top';
+      const tagGroup = document.createElement('div');
+      tagGroup.className = 'astro-orca-tag-group';
       const toolTag = document.createElement('span');
       toolTag.className = 'astro-orca-tool-tag';
       toolTag.textContent = node.tool;
+      tagGroup.append(toolTag);
+
+      const isSlurm = isSlurmTargetedNode(node);
+      if (isSlurm) {
+        const slurmBadge = document.createElement('span');
+        slurmBadge.className = 'astro-orca-target-badge is-slurm';
+        slurmBadge.setAttribute('data-orca-target-badge', 'slurm');
+        slurmBadge.setAttribute(
+          'data-tooltip',
+          `Slurm HPC target: ${formatSlurmResourceSummary(node.slurm_spec)}`,
+        );
+        slurmBadge.textContent = 'Slurm';
+        tagGroup.append(slurmBadge);
+      }
+
       const pill = document.createElement('span');
       pill.className = `astro-orca-pill is-${node.status}`;
       pill.textContent = formatNodeStatusLabel(node.status);
-      topRow.append(toolTag, pill);
+      topRow.append(tagGroup, pill);
 
       const labelEl = document.createElement('div');
       labelEl.className = 'astro-orca-node-label';
@@ -1703,6 +1840,26 @@ export class AstroOrcaPanel {
       metaRow.append(roleEl, timeEl);
 
       nodeEl.append(topRow, labelEl, metaRow);
+
+      if (isSlurm) {
+        const slurmMeta = document.createElement('div');
+        slurmMeta.className = 'astro-orca-slurm-meta';
+        slurmMeta.setAttribute('data-orca-slurm-summary', node.id);
+        const resParts: string[] = [];
+        if (node.slurm_spec) {
+          resParts.push(`${node.slurm_spec.cpus}C`);
+          resParts.push(`${node.slurm_spec.mem_gb}GB`);
+          if (node.slurm_spec.gpus > 0) resParts.push(`${node.slurm_spec.gpus}GPU`);
+          resParts.push(node.slurm_spec.walltime);
+        }
+        if (node.slurm_job_id) {
+          resParts.push(`Job ${node.slurm_job_id}`);
+        } else if (node.slurm_status) {
+          resParts.push(node.slurm_status);
+        }
+        slurmMeta.textContent = resParts.join(' / ');
+        nodeEl.append(slurmMeta);
+      }
 
       // One-click Approve / Reject controls directly on gated nodes awaiting review
       if (node.status === 'pending_approval') {
@@ -1777,10 +1934,24 @@ export class AstroOrcaPanel {
     titleWrap.append(h4);
 
     if (selected) {
+      const headBadges = document.createElement('div');
+      headBadges.className = 'astro-orca-tag-group';
+      if (isSlurmTargetedNode(selected)) {
+        const slurmBadge = document.createElement('span');
+        slurmBadge.className = 'astro-orca-target-badge is-slurm';
+        slurmBadge.setAttribute('data-orca-inspector-slurm-badge', selected.id);
+        slurmBadge.setAttribute(
+          'data-tooltip',
+          'This DAG node executes via the HaloSight Slurm HPC Cluster Orchestrator',
+        );
+        slurmBadge.textContent = 'Slurm';
+        headBadges.append(slurmBadge);
+      }
       const workerPill = document.createElement('span');
       workerPill.className = `astro-orca-pill is-${selected.worker_state}`;
       workerPill.textContent = `Worker: ${formatWorkerStateLabel(selected.worker_state)}`;
-      titleWrap.append(workerPill);
+      headBadges.append(workerPill);
+      titleWrap.append(headBadges);
     }
 
     const headRight = document.createElement('div');
@@ -1855,12 +2026,79 @@ export class AstroOrcaPanel {
       addStat('Inputs / Output', `${selected.input_artifacts.length} in / ${selected.output_artifact ? 1 : 0} out`);
       drawer.append(telemetry);
 
+      const selectedIsSlurm = isSlurmTargetedNode(selected);
+      if (selectedIsSlurm) {
+        const slurmBar = document.createElement('div');
+        slurmBar.className = 'astro-orca-slurm-bar';
+        slurmBar.setAttribute('data-orca-inspector-slurm-summary', selected.id);
+
+        const summaryText = document.createElement('div');
+        summaryText.className = 'astro-orca-slurm-bar-text';
+        const jobPart = selected.slurm_job_id
+          ? ` | Job ID: ${selected.slurm_job_id}`
+          : '';
+        const statusPart = selected.slurm_status
+          ? ` | Status: ${selected.slurm_status}`
+          : '';
+        summaryText.textContent = `Slurm Resources: ${formatSlurmResourceSummary(selected.slurm_spec)}${statusPart}${jobPart}`;
+
+        const refreshSlurmBtn = document.createElement('button');
+        refreshSlurmBtn.type = 'button';
+        refreshSlurmBtn.className = 'agent-ws-btn astro-orca-mini-btn';
+        refreshSlurmBtn.textContent = this.loadingSlurmStatus
+          ? 'Checking Slurm...'
+          : 'Check Slurm Status';
+        refreshSlurmBtn.disabled = this.loadingSlurmStatus;
+        refreshSlurmBtn.setAttribute('data-orca-refresh-slurm-status', selected.id);
+        refreshSlurmBtn.setAttribute(
+          'data-tooltip',
+          'Query live Slurm queue state and job log tail for this DAG node',
+        );
+        refreshSlurmBtn.addEventListener('click', () => {
+          void this.refreshNodeSlurmStatus(dag.id, selected.id);
+        });
+
+        slurmBar.append(summaryText, refreshSlurmBtn);
+        drawer.append(slurmBar);
+
+        const live = this.getNodeSlurmStatus(dag.id, selected.id);
+        if (live) {
+          const liveBox = document.createElement('div');
+          liveBox.className = 'astro-orca-slurm-live';
+          liveBox.setAttribute('data-orca-slurm-live-status', selected.id);
+          const liveHead = document.createElement('strong');
+          liveHead.textContent = `Live Slurm Status: ${live.slurm_status}${live.slurm_job_id ? ` (Job ${live.slurm_job_id})` : ''}`;
+          liveBox.append(liveHead);
+          if (live.queue_job) {
+            const qInfo = document.createElement('p');
+            qInfo.className = 'astro-orca-muted';
+            qInfo.textContent = `Queue: ${live.queue_job.state} on ${live.queue_job.partition} (${live.queue_job.elapsed} / ${live.queue_job.timelimit}, node ${live.queue_job.nodelist_or_reason})`;
+            liveBox.append(qInfo);
+          } else if (!live.slurm_available) {
+            const offlineInfo = document.createElement('p');
+            offlineInfo.className = 'astro-orca-muted';
+            offlineInfo.textContent =
+              'Slurm binaries are unavailable on this host. Use the ready-to-run sbatch script artifact on an HPC login node.';
+            liveBox.append(offlineInfo);
+          }
+          if (live.stdout_tail) {
+            const logPre = document.createElement('pre');
+            logPre.className = 'astro-orca-artifact-pre';
+            logPre.textContent = live.stdout_tail;
+            liveBox.append(logPre);
+          }
+          drawer.append(liveBox);
+        }
+      }
+
       if (selected.approval_gate) {
         const estimate = estimateGateResourceImpact(dag, selected);
         const gateBox = document.createElement('div');
         gateBox.className = 'astro-orca-gate-box';
         const gateTitle = document.createElement('strong');
-        gateTitle.textContent = `Human Approval Gate (${selected.approval_gate.status})`;
+        gateTitle.textContent = selectedIsSlurm
+          ? `Slurm HPC Approval Gate (${selected.approval_gate.status})`
+          : `Human Approval Gate (${selected.approval_gate.status})`;
         const gatePrompt = document.createElement('p');
         gatePrompt.textContent = selected.approval_gate.prompt;
 
@@ -1870,6 +2108,26 @@ export class AstroOrcaPanel {
 
         gateBox.append(gateTitle, gatePrompt, gateFootprint);
 
+        if (selectedIsSlurm) {
+          const gateRes = document.createElement('div');
+          gateRes.className = 'astro-orca-gate-slurm-res';
+          gateRes.setAttribute('data-orca-gate-resource-summary', selected.id);
+          gateRes.textContent = `Requested Cluster Allocation: ${formatSlurmResourceSummary(selected.slurm_spec)}`;
+          gateBox.append(gateRes);
+
+          const sbatchPreview = extractNodeSbatchPreview(selected);
+          if (sbatchPreview) {
+            const preLabel = document.createElement('div');
+            preLabel.className = 'astro-orca-subhead';
+            preLabel.textContent = 'Validated sbatch Script Preview';
+            const pre = document.createElement('pre');
+            pre.className = 'astro-orca-artifact-pre astro-orca-sbatch-pre';
+            pre.setAttribute('data-orca-gate-sbatch-preview', selected.id);
+            pre.textContent = sbatchPreview;
+            gateBox.append(preLabel, pre);
+          }
+        }
+
         if (selected.status === 'pending_approval') {
           const btnRow = document.createElement('div');
           btnRow.className = 'agent-ws-card-actions';
@@ -1877,12 +2135,16 @@ export class AstroOrcaPanel {
           const approveBtn = document.createElement('button');
           approveBtn.type = 'button';
           approveBtn.className = 'agent-ws-btn is-primary';
-          approveBtn.textContent = 'Approve and Resume';
+          approveBtn.textContent = selectedIsSlurm
+            ? 'Approve and Dispatch Slurm'
+            : 'Approve and Resume';
           approveBtn.disabled = this.busy;
           approveBtn.setAttribute('data-orca-inspector-approve', selected.id);
           approveBtn.setAttribute(
             'data-tooltip',
-            'Approve this human-in-the-loop gate and resume pipeline execution',
+            selectedIsSlurm
+              ? 'Approve validated sbatch script and dispatch job via Slurm orchestrator'
+              : 'Approve this human-in-the-loop gate and resume pipeline execution',
           );
           approveBtn.addEventListener('click', () => {
             void this.decideApproval(dag.id, selected.id, true);

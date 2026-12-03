@@ -1,0 +1,67 @@
+# HaloSight — Production Multi-Stage Container Image
+# Stages:
+#   1. ui-builder   — Node 20 Vite + TypeScript production bundle (ui/dist)
+#   2. rust-builder — Rust release build of cgs-server and cgs CLI
+#   3. runtime      — Minimal Debian Bookworm slim runtime (non-root user)
+
+# ---------------------------------------------------------------------------
+# Stage 1: Build the WebGL2 / TypeScript UI bundle
+# ---------------------------------------------------------------------------
+FROM node:20-bookworm-slim AS ui-builder
+
+WORKDIR /build/ui
+
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY ui/ ./
+RUN npm run build
+
+# ---------------------------------------------------------------------------
+# Stage 2: Build the Rust cgs-server and cgs CLI release binaries
+# ---------------------------------------------------------------------------
+FROM rust:1-bookworm AS rust-builder
+
+WORKDIR /build
+
+COPY Cargo.toml ./
+COPY crates/ ./crates/
+COPY scripts/cgs_backends_probe.py ./scripts/cgs_backends_probe.py
+
+RUN cargo build --release --bin cgs-server --bin cgs
+
+# ---------------------------------------------------------------------------
+# Stage 3: Minimal non-root Debian slim runtime
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 halosight \
+    && useradd --system --uid 10001 --gid halosight --home-dir /app --shell /usr/sbin/nologin halosight
+
+WORKDIR /app
+
+COPY --from=rust-builder /build/target/release/cgs-server /usr/local/bin/cgs-server
+COPY --from=rust-builder /build/target/release/cgs /usr/local/bin/cgs
+COPY --from=ui-builder /build/ui/dist /app/ui/dist
+COPY portals/ /app/portals/
+
+RUN mkdir -p /app/.cgs-cache \
+    && chown -R halosight:halosight /app
+
+ENV CGS_BIND="0.0.0.0:8790" \
+    CGS_UI_DIR="/app/ui/dist" \
+    CGS_PORTALS_DIR="/app/portals" \
+    CGS_CACHE_DIR="/app/.cgs-cache" \
+    RUST_LOG="info"
+
+EXPOSE 8790
+
+USER halosight
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD if [ -n "${CGS_AUTH_TOKEN:-}" ]; then curl -fsS -H "Authorization: Bearer ${CGS_AUTH_TOKEN}" http://127.0.0.1:8790/api/health; else curl -fsS http://127.0.0.1:8790/api/health; fi || exit 1
+
+ENTRYPOINT ["/usr/local/bin/cgs-server"]

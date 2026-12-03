@@ -111,6 +111,7 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenAgentDashboard?: () => void;
   onToggleLocalTerminal?: () => void;
+  onOpenUpstreamDynamicsWorkbench?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -504,6 +505,15 @@ export class CommandPalette {
       'local terminal shell cli bash python squeue slurm drawer ctrl backtick artifact',
       29,
       () => this.extraActions.onToggleLocalTerminal?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Upstream Dynamics & DM Halo Workbench',
+      'Wrap real Agama, galax, gala, galpy, halox, and colossus for orbits, actions, tidal streams, and HMF',
+      'upstream dynamics workbench agama galax gala galpy halox colossus orbit actions stream hmf dark matter halo',
+      29,
+      () => this.extraActions.onOpenUpstreamDynamicsWorkbench?.(),
     );
     this.pushItem(
       items,

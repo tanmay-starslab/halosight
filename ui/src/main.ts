@@ -1639,6 +1639,15 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const upstreamDynamicsWorkbenchModal = createLazyModal(
+    'upstreamDynamicsWorkbench',
+    () => import('./components/UpstreamDynamicsWorkbenchModal'),
+    (m) =>
+      new m.UpstreamDynamicsWorkbenchModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
   const linetoolsToolkitModal = createLazyModal(
     'linetoolsToolkit',
     () => import('./components/LinetoolsToolkitModal'),
@@ -5550,6 +5559,9 @@ function bootstrap(): void {
         void agentDashboardModal.open();
       },
       onToggleLocalTerminal: () => toggleTerminalDrawer(),
+      onOpenUpstreamDynamicsWorkbench: () => {
+        void upstreamDynamicsWorkbenchModal.open();
+      },
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
@@ -5864,6 +5876,9 @@ function bootstrap(): void {
       void agentDashboardModal.open();
     },
     onToggleLocalTerminal: () => toggleTerminalDrawer(),
+    onOpenUpstreamDynamicsWorkbench: () => {
+      void upstreamDynamicsWorkbenchModal.open();
+    },
     onStartMissionBeginnerHalo: () => {
       activateWorkspace('cgm');
       store.setUiMode('explorer');
