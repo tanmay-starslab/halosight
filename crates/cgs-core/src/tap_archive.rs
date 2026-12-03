@@ -758,26 +758,50 @@ pub fn parse_tap_csv(csv: &str, max_rows: usize) -> Result<ParsedTapTable, Strin
         return Err("CSV response has no columns".to_string());
     }
 
-    let mut rows = Vec::new();
-    for line in lines.take(max_rows.clamp(1, MAX_TAP_ROWS)) {
-        let cells = split_csv_line(line);
-        let mut obj = Map::new();
-        for (i, col) in headers.iter().enumerate() {
-            let val = cells.get(i).map(|s| parse_cell_value(s)).unwrap_or(Value::Null);
-            obj.insert(col.clone(), val);
+    let row_cap = max_rows.clamp(1, MAX_TAP_ROWS);
+    let n_cols = headers.len();
+    let mut rows = Vec::with_capacity(row_cap.min(256));
+    let mut col_has_num = vec![false; n_cols];
+    let mut col_has_non_num = vec![false; n_cols];
+
+    for line in lines.take(row_cap) {
+        let mut obj = Map::with_capacity(n_cols);
+        if !line.as_bytes().contains(&b'"') {
+            // Fast zero-allocation split for standard unquoted TAP CSV rows
+            let mut split = line.split(',');
+            for (i, col) in headers.iter().enumerate() {
+                let val = split.next().map(parse_cell_value).unwrap_or(Value::Null);
+                if !val.is_null() {
+                    if val.is_number() {
+                        col_has_num[i] = true;
+                    } else {
+                        col_has_non_num[i] = true;
+                    }
+                }
+                obj.insert(col.clone(), val);
+            }
+        } else {
+            let cells = split_csv_line(line);
+            for (i, col) in headers.iter().enumerate() {
+                let val = cells.get(i).map(|s| parse_cell_value(s)).unwrap_or(Value::Null);
+                if !val.is_null() {
+                    if val.is_number() {
+                        col_has_num[i] = true;
+                    } else {
+                        col_has_non_num[i] = true;
+                    }
+                }
+                obj.insert(col.clone(), val);
+            }
         }
         rows.push(obj);
     }
 
     let columns: Vec<TapColumnMeta> = headers
         .iter()
-        .map(|name| {
-            let is_num = rows
-                .iter()
-                .filter_map(|r| r.get(name))
-                .filter(|v| !v.is_null())
-                .all(|v| v.is_number())
-                && rows.iter().any(|r| r.get(name).is_some_and(Value::is_number));
+        .enumerate()
+        .map(|(i, name)| {
+            let is_num = col_has_num[i] && !col_has_non_num[i];
             TapColumnMeta {
                 name: name.clone(),
                 dtype: if is_num { "double".to_string() } else { "char".to_string() },
@@ -1574,16 +1598,22 @@ pub fn estimate_r200_kpc(log_mstar: Option<f64>, redshift: f64) -> f64 {
 }
 
 fn median_f64(vals: &[f64]) -> Option<f64> {
-    if vals.is_empty() {
+    let n = vals.len();
+    if n == 0 {
         return None;
     }
     let mut s = vals.to_vec();
-    s.sort_by(|a, b| a.total_cmp(b));
-    let mid = s.len() / 2;
-    if s.len() % 2 == 1 {
-        Some(s[mid])
+    let mid = n / 2;
+    let (lower, &mut hi, _) = s.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    if n % 2 == 1 {
+        Some(hi)
     } else {
-        Some(0.5 * (s[mid - 1] + s[mid]))
+        let lo = lower
+            .iter()
+            .copied()
+            .max_by(|a, b| a.total_cmp(b))
+            .unwrap_or(hi);
+        Some(0.5 * (lo + hi))
     }
 }
 
@@ -1646,6 +1676,29 @@ pub fn crossmatch_galaxy_qso_pairs(
     let inputs_truncated =
         galaxies.len() > MAX_CROSSMATCH_GALAXIES || qsos.len() > MAX_CROSSMATCH_QSOS;
 
+    // Precompute QSO trig quantities once (eliminates N_gal * N_qso redundant to_radians/cos calls)
+    struct PreparedQso<'a> {
+        qso: &'a QsoSightlineInput,
+        ra_rad: f64,
+        dec_rad: f64,
+        cos_dec: f64,
+        z_abs_valid: Option<f64>,
+    }
+    let prepared_qsos: Vec<PreparedQso<'_>> = bounded_qsos
+        .iter()
+        .filter(|q| q.ra_deg.is_finite() && q.dec_deg.is_finite() && q.z_qso.is_finite())
+        .map(|q| {
+            let dec_rad = q.dec_deg.to_radians();
+            PreparedQso {
+                qso: q,
+                ra_rad: q.ra_deg.to_radians(),
+                dec_rad,
+                cos_dec: dec_rad.cos(),
+                z_abs_valid: q.z_abs.filter(|z| z.is_finite() && *z > 0.0),
+            }
+        })
+        .collect();
+
     let mut top_pairs: std::collections::BinaryHeap<MaxRhoPair> =
         std::collections::BinaryHeap::new();
     let mut total_matched_pairs: usize = 0;
@@ -1662,30 +1715,45 @@ pub fn crossmatch_galaxy_qso_pairs(
             .r200_kpc
             .filter(|r| r.is_finite() && *r > 1.0)
             .unwrap_or_else(|| estimate_r200_kpc(gal.log_mstar, gal.redshift));
+        let inv_r200 = 1.0 / r200;
+        // Hoist Planck18 angular diameter distance D_A(z) out of the inner QSO loop
+        let da_mpc = planck18_angular_diameter_distance_mpc(gal.redshift);
+        let da_kpc = da_mpc * 1000.0;
+        let max_ddec_rad = if da_kpc > 0.0 && da_kpc.is_finite() {
+            (rho_cap / da_kpc) + 1e-12
+        } else {
+            f64::INFINITY
+        };
+        let gal_ra_rad = gal.ra_deg.to_radians();
+        let gal_dec_rad = gal.dec_deg.to_radians();
+        let cos_gal_dec = gal_dec_rad.cos();
+        let vel_scale = C_LIGHT_KMS / (1.0 + gal.redshift);
+        let min_qso_z = gal.redshift + 0.003;
 
-        for qso in bounded_qsos {
-            if !qso.ra_deg.is_finite()
-                || !qso.dec_deg.is_finite()
-                || !qso.z_qso.is_finite()
-            {
-                continue;
-            }
+        for pq in &prepared_qsos {
+            let qso = pq.qso;
             // Background QSO check
-            if !allow_associated && qso.z_qso <= gal.redshift + 0.003 {
+            if !allow_associated && qso.z_qso <= min_qso_z {
+                continue;
+            }
+            // Exact declination pre-filter: theta_rad >= |d_dec|, so pairs outside cannot pass rho_cap
+            let d_dec = pq.dec_rad - gal_dec_rad;
+            if d_dec.abs() > max_ddec_rad {
                 continue;
             }
 
-            let theta_arcsec =
-                angular_separation_arcsec(gal.ra_deg, gal.dec_deg, qso.ra_deg, qso.dec_deg);
-            let (da_mpc, rho_kpc) = proper_impact_parameter_kpc(theta_arcsec, gal.redshift);
+            let d_ra = pq.ra_rad - gal_ra_rad;
+            let sin_ddec = (0.5 * d_dec).sin();
+            let sin_dra = (0.5 * d_ra).sin();
+            let a = (cos_gal_dec * pq.cos_dec * sin_dra).mul_add(sin_dra, sin_ddec * sin_ddec);
+            let theta_rad = 2.0 * a.clamp(0.0, 1.0).sqrt().asin();
+            let theta_arcsec = theta_rad * ARCSEC_PER_RAD;
+            let rho_kpc = da_kpc * (theta_arcsec / ARCSEC_PER_RAD);
             if !rho_kpc.is_finite() || rho_kpc > rho_cap {
                 continue;
             }
 
-            let dv_kms = qso
-                .z_abs
-                .filter(|z| z.is_finite() && *z > 0.0)
-                .map(|z_abs| velocity_offset_kms(z_abs, gal.redshift));
+            let dv_kms = pq.z_abs_valid.map(|z_abs| (z_abs - gal.redshift) * vel_scale);
 
             if let Some(dv) = dv_kms {
                 if dv.abs() > dv_cap {
@@ -1702,7 +1770,7 @@ pub fn crossmatch_galaxy_qso_pairs(
                 }
             }
 
-            let rho_over_r200 = rho_kpc / r200;
+            let rho_over_r200 = rho_kpc * inv_r200;
             let regime_label = if rho_over_r200 <= 0.25 {
                 "Inner CGM / Disk-Halo".to_string()
             } else if rho_over_r200 <= 0.65 {
@@ -1757,10 +1825,29 @@ pub fn crossmatch_galaxy_qso_pairs(
             .then_with(|| a.pair_id.cmp(&b.pair_id))
     });
 
-    let rhos: Vec<f64> = pairs.iter().map(|p| p.rho_kpc).collect();
-    let r_norms: Vec<f64> = pairs.iter().map(|p| p.rho_over_r200).collect();
-    let abs_dvs: Vec<f64> = pairs.iter().filter_map(|p| p.dv_kms.map(f64::abs)).collect();
-    let inner_cgm_count = pairs.iter().filter(|p| p.rho_over_r200 <= 1.0).count();
+    // `pairs` is already sorted ascending by `rho_kpc` — compute median directly in O(1)
+    let median_rho_kpc = if pairs.is_empty() {
+        None
+    } else {
+        let mid = pairs.len() / 2;
+        if pairs.len() % 2 == 1 {
+            Some(pairs[mid].rho_kpc)
+        } else {
+            Some(0.5 * (pairs[mid - 1].rho_kpc + pairs[mid].rho_kpc))
+        }
+    };
+    let mut r_norms = Vec::with_capacity(pairs.len());
+    let mut abs_dvs = Vec::with_capacity(pairs.len());
+    let mut inner_cgm_count = 0usize;
+    for p in &pairs {
+        r_norms.push(p.rho_over_r200);
+        if let Some(dv) = p.dv_kms {
+            abs_dvs.push(dv.abs());
+        }
+        if p.rho_over_r200 <= 1.0 {
+            inner_cgm_count += 1;
+        }
+    }
     let truncated = inputs_truncated || total_matched_pairs > MAX_CROSSMATCH_PAIRS;
 
     GalaxyQsoCrossmatchResult {
@@ -1770,7 +1857,7 @@ pub fn crossmatch_galaxy_qso_pairs(
         total_matched_pairs,
         truncated,
         inner_cgm_count,
-        median_rho_kpc: median_f64(&rhos),
+        median_rho_kpc,
         median_rho_over_r200: median_f64(&r_norms),
         median_abs_dv_kms: median_f64(&abs_dvs),
         max_rho_kpc: rho_cap,
@@ -2124,5 +2211,108 @@ mod tests {
         // Also catch reversed attribute order and self-closing INFO
         let vot_err_rev = r#"<VOTABLE version="1.3"><RESOURCE><INFO value='ERROR' name='QUERY_STATUS'/></RESOURCE></VOTABLE>"#;
         assert!(parse_tap_response_body(vot_err_rev, 100).is_err());
+    }
+
+    #[test]
+    fn wave111d_tap_archive_golden_parity() {
+        // 1. parse_tap_csv parity on both unquoted fast-path and quoted RFC-4180 lines
+        let csv = "id,ra,dec,z,label\n\
+                   G1,150.10,2.20,0.25,spiral\n\
+                   \"G2\",150.12,2.21,0.26,\"edge-on, \"\"bright\"\"\"\n\
+                   G3,150.15,2.25,null,elliptical\n";
+        let (cols, rows) = parse_tap_csv(csv, 100).expect("parse_tap_csv");
+        assert_eq!(cols.len(), 5);
+        assert_eq!(cols[0].dtype, "char");
+        assert_eq!(cols[1].dtype, "double");
+        assert_eq!(cols[2].dtype, "double");
+        assert_eq!(cols[3].dtype, "double");
+        assert_eq!(cols[4].dtype, "char");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].get("label").and_then(Value::as_str), Some("edge-on, \"bright\""));
+        assert!(rows[2].get("z").is_some_and(Value::is_null));
+
+        // 2. crossmatch_galaxy_qso_pairs parity against direct angular_separation + proper_impact_parameter
+        let galaxies = vec![
+            GalaxyTargetInput {
+                id: "GAL-A".into(),
+                ra_deg: 150.000,
+                dec_deg: 2.000,
+                redshift: 0.20,
+                log_mstar: Some(10.5),
+                r200_kpc: Some(210.0),
+                sfr_msun_yr: None,
+                galaxy_type: None,
+            },
+            GalaxyTargetInput {
+                id: "GAL-B".into(),
+                ra_deg: 150.050,
+                dec_deg: 2.040,
+                redshift: 0.35,
+                log_mstar: Some(10.8),
+                r200_kpc: None,
+                sfr_msun_yr: None,
+                galaxy_type: None,
+            },
+        ];
+        let qsos = vec![
+            QsoSightlineInput {
+                id: "QSO-1".into(),
+                ra_deg: 150.010,
+                dec_deg: 2.008,
+                z_qso: 0.90,
+                z_abs: Some(0.2004),
+                log_n_hi: Some(16.2),
+                log_n_ovi: Some(14.5),
+                log_n_mgii: None,
+                log_n_civ: None,
+                instrument: Some("HST-COS".into()),
+            },
+            QsoSightlineInput {
+                id: "QSO-2".into(),
+                ra_deg: 150.055,
+                dec_deg: 2.046,
+                z_qso: 1.25,
+                z_abs: Some(0.3502),
+                log_n_hi: Some(15.8),
+                log_n_ovi: None,
+                log_n_mgii: Some(13.1),
+                log_n_civ: None,
+                instrument: Some("Keck-HIRES".into()),
+            },
+            QsoSightlineInput {
+                id: "QSO-FAR".into(),
+                ra_deg: 180.000,
+                dec_deg: 45.000,
+                z_qso: 1.50,
+                z_abs: None,
+                log_n_hi: None,
+                log_n_ovi: None,
+                log_n_mgii: None,
+                log_n_civ: None,
+                instrument: None,
+            },
+        ];
+
+        let res = crossmatch_galaxy_qso_pairs(&galaxies, &qsos, 300.0, 500.0, false);
+        assert_eq!(res.pair_count, 2);
+        for p in &res.pairs {
+            let ref_theta = angular_separation_arcsec(
+                p.gal_ra_deg,
+                p.gal_dec_deg,
+                p.qso_ra_deg,
+                p.qso_dec_deg,
+            );
+            let (ref_da, ref_rho) = proper_impact_parameter_kpc(ref_theta, p.z_gal);
+            assert!((p.theta_arcsec - ref_theta).abs() < 1e-11);
+            assert!((p.da_mpc - ref_da).abs() < 1e-12);
+            assert!((p.rho_kpc - ref_rho).abs() < 1e-11);
+            if let (Some(dv), Some(z_abs)) = (p.dv_kms, p.z_abs) {
+                let ref_dv = velocity_offset_kms(z_abs, p.z_gal);
+                assert!((dv - ref_dv).abs() < 1e-10);
+            }
+        }
+        // Median parity on even & odd lengths
+        assert_eq!(median_f64(&[9.0, 1.0, 5.0, 3.0]), Some(4.0));
+        assert_eq!(median_f64(&[9.0, 1.0, 5.0, 3.0, 7.0]), Some(5.0));
     }
 }

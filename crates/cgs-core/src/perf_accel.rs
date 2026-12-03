@@ -110,6 +110,15 @@ pub fn morton3d_from_pos(pos: [f32; 3], bbox_min: [f32; 3], bbox_max: [f32; 3]) 
     )
 }
 
+#[inline]
+fn morton3d_from_pos_inv(pos: [f32; 3], bbox_min: [f32; 3], inv_span: [f32; 3]) -> u32 {
+    let scale = MORTON3D_MAX_COORD as f32;
+    let ix = (((pos[0] - bbox_min[0]) * inv_span[0]).clamp(0.0, 1.0) * scale).round() as u32;
+    let iy = (((pos[1] - bbox_min[1]) * inv_span[1]).clamp(0.0, 1.0) * scale).round() as u32;
+    let iz = (((pos[2] - bbox_min[2]) * inv_span[2]).clamp(0.0, 1.0) * scale).round() as u32;
+    morton3d_encode(ix, iy, iz)
+}
+
 /// Compact 36-byte flat Bounding-Volume Hierarchy node stored in contiguous `Vec<BvhNode>`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BvhNode {
@@ -358,13 +367,18 @@ impl MortonBvhIndex {
             );
 
         // 2. Encode 30-bit Morton keys & sort in parallel with deterministic tie-breaking
+        let inv_span = [
+            1.0 / (cmax[0] - cmin[0]).max(1e-12),
+            1.0 / (cmax[1] - cmin[1]).max(1e-12),
+            1.0 / (cmax[2] - cmin[2]).max(1e-12),
+        ];
         let mut keyed: Vec<(u32, u32)> = (0..n)
             .into_par_iter()
             .map(|i| {
-                let code = morton3d_from_pos(
+                let code = morton3d_from_pos_inv(
                     [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]],
                     cmin,
-                    cmax,
+                    inv_span,
                 );
                 (code, i as u32)
             })
@@ -610,19 +624,24 @@ impl MortonBvhIndex {
                     }
 
                     let h64 = h as f64;
-                    let inv_h2 = 1.0_f64 / (h64 * h64);
-                    let norm = mass * (2.0 / (PI * h64 * h64));
+                    let h2 = h64 * h64;
+                    let inv_h2 = 1.0_f64 / h2;
+                    let norm_inv_h2 = mass * (2.0 * std::f64::consts::FRAC_1_PI) * inv_h2 * inv_h2;
+                    let ix_end_u = ix_end as usize;
                     for iy in iy_start..=(iy_end as usize) {
                         let py = v_min + (iy as f32 + 0.5) * dv;
                         let dy = (py - cv) as f64;
                         let dy2 = dy * dy;
-                        let row_off = iy * nx;
-                        for ix in ix_start..=(ix_end as usize) {
+                        if dy2 >= h2 {
+                            continue;
+                        }
+                        let row = &mut buf[iy * nx..(iy + 1) * nx];
+                        for (ix, cell_px) in row.iter_mut().enumerate().take(ix_end_u + 1).skip(ix_start) {
                             let px = u_min + (ix as f32 + 0.5) * du;
                             let dx = (px - cu) as f64;
-                            let q2 = (dx * dx + dy2) * inv_h2;
-                            if q2 < 1.0 {
-                                buf[row_off + ix] += norm * (1.0 - q2);
+                            let d2 = dx.mul_add(dx, dy2);
+                            if d2 < h2 {
+                                *cell_px += (h2 - d2) * norm_inv_h2;
                             }
                         }
                     }
@@ -631,8 +650,9 @@ impl MortonBvhIndex {
             })
             .collect();
 
-        let mut out = vec![0.0_f64; total_px];
-        for part in partials {
+        let mut iter = partials.into_iter();
+        let mut out = iter.next().unwrap_or_else(|| vec![0.0_f64; total_px]);
+        for part in iter {
             for (dst, src) in out.iter_mut().zip(part.iter()) {
                 *dst += *src;
             }
@@ -1630,29 +1650,81 @@ pub fn fft1d_radix2_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 
     let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
+
+    // Stage len = 2: twiddle is always (1, 0) — zero trig, zero complex multiplies
+    for start in (0..n).step_by(2) {
+        let ur = re[start];
+        let ui = im[start];
+        let vr = re[start + 1];
+        let vi = im[start + 1];
+        re[start] = ur + vr;
+        im[start] = ui + vi;
+        re[start + 1] = ur - vr;
+        im[start + 1] = ui - vi;
+    }
+
+    // Stage len = 4: twiddles are (1, 0) and (0, sign) — zero trig, zero complex multiplies
+    if n >= 4 {
+        for start in (0..n).step_by(4) {
+            let ur0 = re[start];
+            let ui0 = im[start];
+            let vr0 = re[start + 2];
+            let vi0 = im[start + 2];
+            re[start] = ur0 + vr0;
+            im[start] = ui0 + vi0;
+            re[start + 2] = ur0 - vr0;
+            im[start + 2] = ui0 - vi0;
+
+            // (re[i1] + i*im[i1]) * (0 + i*sign) = (-sign*im[i1]) + i*(sign*re[i1])
+            let ur1 = re[start + 1];
+            let ui1 = im[start + 1];
+            let tr1 = -sign * im[start + 3];
+            let ti1 = sign * re[start + 3];
+            re[start + 1] = ur1 + tr1;
+            im[start + 1] = ui1 + ti1;
+            re[start + 3] = ur1 - tr1;
+            im[start + 3] = ui1 - ti1;
+        }
+    }
+
+    // Stages len >= 8: precompute half twiddle factors once per stage (stack for half <= 256)
+    const STACK_TWIDDLES: usize = 256;
+    let mut stack_tw = [(0.0_f64, 0.0_f64); STACK_TWIDDLES];
+    let mut heap_tw: Vec<(f64, f64)> = Vec::new();
+    let mut len = 8usize;
     while len <= n {
         let half = len >> 1;
-        let ang = sign * 2.0 * PI / (len as f64);
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
-        for start in (0..n).step_by(len) {
-            let mut wr = 1.0_f64;
-            let mut wi = 0.0_f64;
+        let ang_step = sign * 2.0 * PI / (len as f64);
+        let twiddles: &[(f64, f64)] = if half <= STACK_TWIDDLES {
+            for (k, slot) in stack_tw[..half].iter_mut().enumerate() {
+                let (s, c) = (ang_step * (k as f64)).sin_cos();
+                *slot = (c, s);
+            }
+            &stack_tw[..half]
+        } else {
+            heap_tw.clear();
+            heap_tw.reserve(half.saturating_sub(heap_tw.capacity()));
             for k in 0..half {
+                let (s, c) = (ang_step * (k as f64)).sin_cos();
+                heap_tw.push((c, s));
+            }
+            &heap_tw[..half]
+        };
+
+        for start in (0..n).step_by(len) {
+            for (k, &(wr, wi)) in twiddles.iter().enumerate() {
                 let i0 = start + k;
                 let i1 = i0 + half;
-                let tr = re[i1] * wr - im[i1] * wi;
-                let ti = re[i1] * wi + im[i1] * wr;
+                let r1 = re[i1];
+                let m1 = im[i1];
+                let tr = r1.mul_add(wr, -m1 * wi);
+                let ti = r1.mul_add(wi, m1 * wr);
                 let ur = re[i0];
                 let ui = im[i0];
                 re[i0] = ur + tr;
                 im[i0] = ui + ti;
                 re[i1] = ur - tr;
                 im[i1] = ui - ti;
-                let next_wr = wr * wlen_re - wi * wlen_im;
-                wi = wr * wlen_im + wi * wlen_re;
-                wr = next_wr;
             }
         }
         len <<= 1;
@@ -1660,9 +1732,9 @@ pub fn fft1d_radix2_inplace(re: &mut [f64], im: &mut [f64], inverse: bool) {
 
     if inverse {
         let inv_n = 1.0 / (n as f64);
-        for k in 0..n {
-            re[k] *= inv_n;
-            im[k] *= inv_n;
+        for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+            *r *= inv_n;
+            *i *= inv_n;
         }
     }
 }
@@ -2170,5 +2242,69 @@ mod tests {
         assert!(spec.p50_ms >= 3.0 && spec.p50_ms <= 4.0);
         assert!(spec.p95_ms >= 15.0);
         assert_eq!(tracker.total_requests(), 7);
+    }
+
+    #[test]
+    fn wave111d_perf_accel_golden_parity() {
+        // 1. Morton BVH build + accelerated_column_projection vs brute_force_column_projection
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(1024)).expect("demo-cgm");
+        let bvh = MortonBvhIndex::build_with_leaf_size(&snap, 16);
+        assert_eq!(bvh.len(), snap.len());
+        for axis in 0..3 {
+            let accel = bvh.accelerated_column_projection(&snap, 32, 32, axis);
+            let brute =
+                brute_force_column_projection(&snap, bvh.domain_min, bvh.domain_max, 32, 32, axis);
+            assert_eq!(accel.len(), brute.len());
+            let max_ref = brute.iter().copied().fold(0.0_f64, f64::max).max(1e-30);
+            for (a, b) in accel.iter().zip(brute.iter()) {
+                assert!(
+                    (a - b).abs() <= 1e-11 * max_ref + 1e-15,
+                    "axis={axis} accel={a} brute={b}"
+                );
+            }
+        }
+
+        // 2. fft1d_radix2_inplace forward + inverse vs direct O(N^2) DFT across stack & heap sizes
+        for n in [2usize, 4, 8, 64, 512, 1024] {
+            let orig_re: Vec<f64> = (0..n)
+                .map(|k| ((k as f64) * 0.37).sin() + 0.5 * ((k as f64) * 1.13).cos())
+                .collect();
+            let orig_im: Vec<f64> = (0..n)
+                .map(|k| ((k as f64) * 0.71).cos() - 0.25 * ((k as f64) * 0.19).sin())
+                .collect();
+
+            let mut re = orig_re.clone();
+            let mut im = orig_im.clone();
+            fft1d_radix2_inplace(&mut re, &mut im, false);
+
+            // Check against direct DFT for small sizes
+            if n <= 64 {
+                for k in 0..n {
+                    let mut sum_r = 0.0_f64;
+                    let mut sum_i = 0.0_f64;
+                    for j in 0..n {
+                        let ang = -2.0 * PI * ((j * k) as f64) / (n as f64);
+                        let (s, c) = ang.sin_cos();
+                        sum_r += orig_re[j] * c - orig_im[j] * s;
+                        sum_i += orig_re[j] * s + orig_im[j] * c;
+                    }
+                    assert!(
+                        (re[k] - sum_r).abs() < 1e-10 && (im[k] - sum_i).abs() < 1e-10,
+                        "DFT mismatch at n={n} k={k}: got=({}, {}) ref=({sum_r}, {sum_i})",
+                        re[k],
+                        im[k]
+                    );
+                }
+            }
+
+            // Round-trip inverse FFT must recover original signal to < 1e-11
+            fft1d_radix2_inplace(&mut re, &mut im, true);
+            for k in 0..n {
+                assert!(
+                    (re[k] - orig_re[k]).abs() < 1e-11 && (im[k] - orig_im[k]).abs() < 1e-11,
+                    "IFFT round-trip mismatch at n={n} k={k}"
+                );
+            }
+        }
     }
 }

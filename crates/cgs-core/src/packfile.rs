@@ -298,8 +298,8 @@ pub enum PackfileError {
 
 // ── Pure-Rust IEEE 802.3 CRC32 (const lookup table, zero extra dependencies) ──
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_slice8_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -312,20 +312,44 @@ const fn build_crc32_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static CRC32_TABLE: [u32; 256] = build_crc32_table();
+static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_slice8_tables();
 
-/// Incrementally update an IEEE 802.3 CRC32 checksum (pass `0` as initial `crc`).
+/// Incrementally update an IEEE 802.3 CRC32 checksum (pass `0` as initial `crc`)
+/// using a compile-time Slice-by-8 lookup table.
 pub fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
     let mut state = !crc;
-    for &byte in data {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ state;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        state = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &byte in remainder {
         let idx = ((state ^ (byte as u32)) & 0xFF) as usize;
-        state = (state >> 8) ^ CRC32_TABLE[idx];
+        state = (state >> 8) ^ CRC32_TABLES[0][idx];
     }
     !state
 }
@@ -404,7 +428,11 @@ fn decode_header(buf: &[u8; PACKFILE_HEADER_SIZE as usize]) -> Result<PackfileHe
 }
 
 fn serialize_toc(entries: &[PackTocEntry]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len().saturating_mul(64));
+    let exact_len: usize = entries
+        .iter()
+        .map(|e| 48usize + e.key.object_id.len() + e.key.field.len())
+        .sum();
+    let mut out = Vec::with_capacity(exact_len);
     for entry in entries {
         let obj_bytes = entry.key.object_id.as_bytes();
         let fld_bytes = entry.key.field.as_bytes();
@@ -828,17 +856,41 @@ impl<W: Write + Seek> PackfileWriter<W> {
                 )));
             }
         }
-        let mut raw = Vec::with_capacity(voxels.len().saturating_mul(4));
-        for &v in voxels {
-            raw.extend_from_slice(&v.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` has no padding and any initialized slice can be viewed as its raw LE bytes.
+            let raw: &[u8] = if voxels.is_empty() {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        voxels.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(voxels),
+                    )
+                }
+            };
+            self.write_typed_entry(
+                PackKey::new(object_id, level, field),
+                PackDtype::F32Le,
+                dims,
+                raw,
+                codec,
+            )
         }
-        self.write_typed_entry(
-            PackKey::new(object_id, level, field),
-            PackDtype::F32Le,
-            dims,
-            &raw,
-            codec,
-        )
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = Vec::with_capacity(voxels.len().saturating_mul(4));
+            for &v in voxels {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            self.write_typed_entry(
+                PackKey::new(object_id, level, field),
+                PackDtype::F32Le,
+                dims,
+                &raw,
+                codec,
+            )
+        }
     }
 
     /// Write a `64^3` coarse offline preview pack (`u8` quantized voxels).
@@ -1314,10 +1366,32 @@ impl<R: Read + Seek> PackfileReader<R> {
                 raw.len()
             )));
         }
-        let mut voxels = Vec::with_capacity(raw.len() / 4);
-        for chunk in raw.as_chunks::<4>().0 {
-            voxels.push(f32::from_le_bytes(*chunk));
-        }
+        let count = raw.len() / 4;
+        #[cfg(target_endian = "little")]
+        let voxels = {
+            let mut out = Vec::<f32>::with_capacity(count);
+            if count > 0 {
+                // SAFETY: `out` has capacity for `count` `f32` values, `raw.len() == count * 4`,
+                // and any 4-byte pattern is a valid `f32` representation on LE targets.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        raw.as_ptr(),
+                        out.as_mut_ptr().cast::<u8>(),
+                        raw.len(),
+                    );
+                    out.set_len(count);
+                }
+            }
+            out
+        };
+        #[cfg(not(target_endian = "little"))]
+        let voxels = {
+            let mut out = Vec::with_capacity(count);
+            for chunk in raw.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(*chunk));
+            }
+            out
+        };
         Ok((entry.dims, voxels))
     }
 
@@ -1796,5 +1870,64 @@ mod tests {
         let mut reader = PackfileReader::from_reader(Cursor::new(bytes)).unwrap();
         let decoded = reader.read_bytes("halo_stream", 0, "density").unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn wave111d_packfile_golden_parity() {
+        // 1. Slice-by-8 CRC32 bit-exact parity against bitwise IEEE 802.3 reference
+        let ref_crc32 = |data: &[u8]| -> u32 {
+            let mut crc = !0u32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        };
+
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        for len in 0..=64usize {
+            let buf: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            assert_eq!(crc32_ieee(&buf), ref_crc32(&buf), "CRC32 mismatch at len={len}");
+        }
+        let big: Vec<u8> = (0..4099usize).map(|i| ((i * 131 + 7) & 0xFF) as u8).collect();
+        let expected_big = ref_crc32(&big);
+        assert_eq!(crc32_ieee(&big), expected_big);
+        // Incremental split update parity
+        let split = crc32_ieee_update(crc32_ieee_update(0, &big[..137]), &big[137..]);
+        assert_eq!(split, expected_big);
+
+        // 2. Zero-copy write_f32_volume + bulk read_f32_volume + exact TOC round-trip parity
+        let dims = [8u32, 8, 8];
+        let voxels: Vec<f32> = (0..512)
+            .map(|i| ((i as f32) * 0.125).sin() * 1e3 - 250.0)
+            .collect();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = PackfileWriter::new(&mut cursor).unwrap();
+        writer
+            .write_f32_volume("mw_halo", 2, "temperature_k", dims, &voxels, CompressionCodec::None)
+            .unwrap();
+        writer
+            .write_f32_volume("mw_halo", 3, "density_nh", dims, &voxels, CompressionCodec::Zlib)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let bytes = cursor.into_inner();
+        let mut reader = PackfileReader::from_reader(Cursor::new(bytes)).unwrap();
+        let report = reader.verify_all().unwrap();
+        assert_eq!(report.entry_count, 2);
+        let (d1, out1) = reader.read_f32_volume("mw_halo", 2, "temperature_k").unwrap();
+        let (d2, out2) = reader.read_f32_volume("mw_halo", 3, "density_nh").unwrap();
+        assert_eq!(d1, dims);
+        assert_eq!(d2, dims);
+        for ((orig, a), b) in voxels.iter().zip(out1.iter()).zip(out2.iter()) {
+            assert_eq!(orig.to_bits(), a.to_bits());
+            assert_eq!(orig.to_bits(), b.to_bits());
+        }
     }
 }
