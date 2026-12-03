@@ -268,7 +268,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function highlightTerms(text, terms) {
@@ -296,7 +297,7 @@
     const raw = text.slice(start, start + 150).trim();
     const prefix = start > 0 ? '...' : '';
     const suffix = start + 150 < text.length ? '...' : '';
-    return highlightTerms(`${prefix}${raw}${suffix}`, terms);
+    return `${prefix}${highlightTerms(raw, terms)}${suffix}`;
   }
 
   function searchEntries(rawQuery, entries) {
