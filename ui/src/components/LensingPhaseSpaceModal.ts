@@ -840,6 +840,7 @@ export class LensingPhaseSpaceModal {
     this.raytraceAbortController?.abort();
     this.raytraceAbortController = null;
     this.raytraceInFlight = false;
+    this.pendingBeta = null;
   }
 
   close(options: { silent?: boolean } = {}): void {
@@ -1463,11 +1464,16 @@ export class LensingPhaseSpaceModal {
       } catch {
         // Ignore transient aborted/network errors during rapid drag
       } finally {
+        if (this.raytraceAbortController === controller) {
+          this.raytraceAbortController = null;
+        }
         this.raytraceInFlight = false;
-        if (this.pendingBeta) {
+        if (!this.destroyed && !controller.signal.aborted && this.openState && this.pendingBeta) {
           const next = this.pendingBeta;
           this.pendingBeta = null;
           this.triggerRaytrace(next[0], next[1]);
+        } else if (this.destroyed || !this.openState) {
+          this.pendingBeta = null;
         }
       }
     })();

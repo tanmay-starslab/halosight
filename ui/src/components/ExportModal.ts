@@ -2578,10 +2578,14 @@ export class ExportModal {
   }
 
   private async downloadPaperPackage(): Promise<void> {
+    if (this.destroyed) return;
     const ctx = this.opts.getContext();
     this.paperPackageBtn.disabled = true;
     this.setFigureStatus('Building Paper Package (.zip)...');
 
+    this.packageAbortController?.abort();
+    const controller = new AbortController();
+    this.packageAbortController = controller;
     try {
       let figurePngB64: string | null = null;
       try {
@@ -2610,9 +2614,7 @@ export class ExportModal {
         figureTheme: this.figureTheme,
       });
 
-      this.packageAbortController?.abort();
-      const controller = new AbortController();
-      this.packageAbortController = controller;
+      if (this.destroyed || controller.signal.aborted) return;
       const res = await fetch(`${API_BASE}/api/export/paper-package`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2640,11 +2642,13 @@ export class ExportModal {
       const countTag = fileCount ? ` (${fileCount} files)` : '';
       this.setFigureStatus(`Saved ${filename}${countTag}`, 'ok');
     } catch (err) {
-      if (this.destroyed || this.packageAbortController?.signal.aborted) return;
+      if (this.destroyed || controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setFigureStatus(`Paper Package export failed: ${msg}`, 'error');
     } finally {
-      this.packageAbortController = null;
+      if (this.packageAbortController === controller) {
+        this.packageAbortController = null;
+      }
       if (!this.destroyed) {
         this.paperPackageBtn.disabled = false;
       }

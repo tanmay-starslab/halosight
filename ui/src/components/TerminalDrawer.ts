@@ -753,13 +753,15 @@ export class TerminalDrawer {
       uisfx.play('click');
       this.onNotify?.('Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
     } catch (err) {
-      if (!this.destroyed && !controller.signal.aborted) {
+      if (!this.destroyed) {
         btn.disabled = false;
         btn.textContent = 'Save as Artifact';
-        this.onNotify?.(
-          'Artifact Save Failed',
-          err instanceof Error ? err.message : 'Could not save terminal output',
-        );
+        if (!controller.signal.aborted) {
+          this.onNotify?.(
+            'Artifact Save Failed',
+            err instanceof Error ? err.message : 'Could not save terminal output',
+          );
+        }
       }
     } finally {
       this.artifactAbortControllers.delete(controller);

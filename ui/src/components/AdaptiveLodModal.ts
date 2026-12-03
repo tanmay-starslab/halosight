@@ -1251,9 +1251,13 @@ export class AdaptiveLodModal {
       this.bricksPlan = parsed;
       this.renderStreamStrip();
     } catch (err) {
-      if (seq !== this.requestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.streamMetricsEl.textContent = `Streaming preview error: ${msg}`;
+    } finally {
+      if (this.bricksAbortController === controller) {
+        this.bricksAbortController = null;
+      }
     }
   }
 
