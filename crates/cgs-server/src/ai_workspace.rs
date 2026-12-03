@@ -3797,10 +3797,7 @@ pub async fn execute_scientific_tool(
     let (status, result_val): (StatusCode, Value) = match tool {
         "raycast" => match build_raycast_request(args) {
             Ok(ray_req) => {
-                let query: crate::routes_spectra::RayCastQuery =
-                    serde_json::from_value(json!({})).unwrap_or_else(|_| {
-                        serde_json::from_str("{}").expect("empty RayCastQuery")
-                    });
+                let query = crate::routes_spectra::RayCastQuery::default();
                 let resp = crate::routes_spectra::ray_cast_handler(
                     State(state.clone()),
                     Query(query),
@@ -3851,10 +3848,7 @@ pub async fn execute_scientific_tool(
                 survey_args,
             ) {
                 Ok(survey_req) => {
-                    let query: crate::routes_simulation::SurveyAbsorberCatalogQuery =
-                        serde_json::from_value(json!({})).unwrap_or_else(|_| {
-                            serde_json::from_str("{}").expect("empty SurveyAbsorberCatalogQuery")
-                        });
+                    let query = crate::routes_simulation::SurveyAbsorberCatalogQuery::default();
                     let resp = crate::routes_simulation::survey_absorber_catalog_handler(
                         State(state.clone()),
                         Query(query),

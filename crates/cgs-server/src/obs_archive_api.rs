@@ -850,6 +850,12 @@ fn parse_fits_1d_spectrum(data: &[u8]) -> Result<ParsedSpectrumColumns, String> 
         }
         let bitpix = get_i64("BITPIX").unwrap_or(8);
         let naxis = get_i64("NAXIS").unwrap_or(0).max(0) as usize;
+        const MAX_FITS_NAXIS: usize = 999;
+        if naxis > MAX_FITS_NAXIS {
+            return Err(format!(
+                "FITS HDU {hdu_index} declares NAXIS={naxis}, exceeding FITS 4.0 standard limit ({MAX_FITS_NAXIS})"
+            ));
+        }
         let naxis1 = get_i64("NAXIS1").unwrap_or(0).max(0) as usize;
         let naxis2 = get_i64("NAXIS2").unwrap_or(0).max(0) as usize;
         let pcount = get_i64("PCOUNT").unwrap_or(0).max(0) as usize;
@@ -1906,7 +1912,7 @@ pub async fn obs_archive_fetch_handler(
                         t.bibcode.clone(),
                     ),
                     None => (
-                        format!("custom_{}", &cache_key[..10]),
+                        format!("custom_{}", cache_key.get(..10).unwrap_or(&cache_key)),
                         validated_url
                             .path_segments()
                             .and_then(|mut s| s.next_back())
@@ -2819,5 +2825,27 @@ wavelength,flux,ivar
             "expected mixed target_id+url rejection, got: {body}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_fits_spectrum_bytes_rejects_excessive_naxis_without_hanging() {
+        // Craft a valid 2880-byte FITS primary header declaring NAXIS = 9999999999.
+        let mut header = vec![b' '; FITS_BLOCK_BYTES];
+        let cards = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =           9999999999",
+            "END",
+        ];
+        for (idx, card) in cards.iter().enumerate() {
+            let start = idx * 80;
+            header[start..start + card.len()].copy_from_slice(card.as_bytes());
+        }
+        let err = parse_spectrum_bytes(&header)
+            .expect_err("NAXIS > 999 must be rejected immediately");
+        assert!(
+            err.contains("NAXIS") && err.contains("999"),
+            "unexpected error message: {err}"
+        );
     }
 }

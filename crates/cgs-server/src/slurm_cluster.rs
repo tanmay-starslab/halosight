@@ -329,6 +329,13 @@ async fn run_argv_command(
         }
     })?;
 
+    if output.stdout_truncated {
+        return Err(format!(
+            "{} output exceeded bounded memory cap ({MAX_SLURM_STDOUT_BYTES} bytes stdout / {MAX_SLURM_STDERR_BYTES} bytes stderr)",
+            program.display()
+        ));
+    }
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() {
@@ -1555,32 +1562,28 @@ pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
         let mem_raw = cols[6].trim();
         let gres_raw = cols[7].trim();
 
-        let entry = match map.get_mut(&name) {
-            Some(existing) => existing,
-            None => {
+        let entry = match map.entry(name.clone()) {
+            std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
                 if order.len() >= MAX_PARTITIONS_RETURNED {
                     continue;
                 }
                 order.push(name.clone());
-                map.insert(
-                    name.clone(),
-                    Agg {
-                        name: name.clone(),
-                        is_default,
-                        availability: avail.to_string(),
-                        timelimit: timelimit.to_string(),
-                        nodes: 0,
-                        idle_nodes: 0,
-                        best_state: state.to_string(),
-                        best_state_rank: sinfo_state_rank(state),
-                        max_cpus_num: parse_numeric_prefix(cpus_raw),
-                        cpus_str: cpus_raw.to_string(),
-                        max_mem_num: parse_numeric_prefix(mem_raw),
-                        mem_str: mem_raw.to_string(),
-                        gres_list: Vec::new(),
-                    },
-                );
-                map.get_mut(&name).expect("just inserted")
+                vac.insert(Agg {
+                    name: name.clone(),
+                    is_default,
+                    availability: avail.to_string(),
+                    timelimit: timelimit.to_string(),
+                    nodes: 0,
+                    idle_nodes: 0,
+                    best_state: state.to_string(),
+                    best_state_rank: sinfo_state_rank(state),
+                    max_cpus_num: parse_numeric_prefix(cpus_raw),
+                    cpus_str: cpus_raw.to_string(),
+                    max_mem_num: parse_numeric_prefix(mem_raw),
+                    mem_str: mem_raw.to_string(),
+                    gres_list: Vec::new(),
+                })
             }
         };
 
@@ -3108,5 +3111,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_argv_command_rejects_oversized_stdout_without_oom() {
+        let err = run_argv_command(
+            PathBuf::from("/bin/sh"),
+            &["-c", "head -c 5000000 /dev/zero"],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("stdout exceeding 2 MiB cap must be rejected");
+        assert!(
+            err.contains("bounded memory cap"),
+            "expected bounded memory cap error, got: {err}"
+        );
     }
 }
