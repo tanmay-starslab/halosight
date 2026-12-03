@@ -48,6 +48,11 @@ const camelsSuiteModalCss = readFileSync(resolve(process.cwd(), 'src/styles/came
 const prospectorToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/prospector-toolkit-modal.css'), 'utf8');
 const lenstronomyToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lenstronomy-toolkit-modal.css'), 'utf8');
 const emceeDynestyToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/emcee-dynesty-toolkit-modal.css'), 'utf8');
+const analysisViewCss = readFileSync(resolve(process.cwd(), 'src/styles/analysis-view.css'), 'utf8');
+const perfHudCss = readFileSync(resolve(process.cwd(), 'src/styles/perf-hud.css'), 'utf8');
+const shortcutsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/shortcuts-modal.css'), 'utf8');
+const roiBundlePanelCss = readFileSync(resolve(process.cwd(), 'src/styles/roi-bundle-panel.css'), 'utf8');
+const spectrumExplainerModalCss = readFileSync(resolve(process.cwd(), 'src/styles/spectrum-explainer-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -105,6 +110,11 @@ const allModalCss = [
   prospectorToolkitModalCss,
   lenstronomyToolkitModalCss,
   emceeDynestyToolkitModalCss,
+  analysisViewCss,
+  perfHudCss,
+  shortcutsModalCss,
+  roiBundlePanelCss,
+  spectrumExplainerModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1261,6 +1271,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/ProspectorToolkitModal.ts', '../styles/prospector-toolkit-modal.css', prospectorToolkitModalCss, '.prospector-modal-card'],
       ['src/components/LenstronomyToolkitModal.ts', '../styles/lenstronomy-toolkit-modal.css', lenstronomyToolkitModalCss, '.lenstronomy-modal'],
       ['src/components/EmceeDynestyToolkitModal.ts', '../styles/emcee-dynesty-toolkit-modal.css', emceeDynestyToolkitModalCss, '.emcee-dynesty-overlay'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-104F lazy-component stylesheets modular, imported by their components, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/AnalysisView.ts', '../styles/analysis-view.css', analysisViewCss, '.analysis-toolbar'],
+      ['src/components/PerfHud.ts', '../styles/perf-hud.css', perfHudCss, '.perf-hud-fps'],
+      ['src/components/ShortcutsModal.ts', '../styles/shortcuts-modal.css', shortcutsModalCss, '#shortcuts-modal .shortcuts-card'],
+      ['src/components/RoiBundlePanel.ts', '../styles/roi-bundle-panel.css', roiBundlePanelCss, '#roi-bundle-panel'],
+      ['src/components/SpectrumExplainerModal.ts', '../styles/spectrum-explainer-modal.css', spectrumExplainerModalCss, '#spectrum-explainer-modal .explainer-card'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
