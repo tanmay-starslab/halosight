@@ -172,13 +172,15 @@ function resolveBackendPackageCommand(
   pkg: BackendPackageStatusItem,
   flavor: BackendCmdFlavor,
 ): string {
+  const installCmd = (pkg.install_cmd ?? '').trim();
+  const pipPkg = (pkg.pip_package ?? '').trim();
   if (flavor === 'upgrade') {
-    return (pkg.upgrade_cmd || `pip install --upgrade ${pkg.pip_package}`).trim();
+    return ((pkg.upgrade_cmd ?? '').trim() || (pipPkg ? `pip install --upgrade ${pipPkg}` : '')).trim();
   }
   if (flavor === 'mamba') {
-    return (pkg.mamba_cmd || pkg.install_cmd).trim();
+    return ((pkg.mamba_cmd ?? '').trim() || installCmd).trim();
   }
-  return pkg.install_cmd.trim();
+  return installCmd;
 }
 
 /**
@@ -386,9 +388,12 @@ export class SettingsModal {
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
   private lastDetected: DetectedAiProviders | null = null;
+  private readonly backendModeAborts = new Map<string, AbortController>();
+  private readonly pendingBackendModeKeys = new Set<string>();
+  private readonly copyBtnTimers = new Map<HTMLButtonElement, number>();
+  private readonly resetConfirmTimers = new Map<HTMLButtonElement, number>();
   private unsubSettings: (() => void) | null = null;
   private unsubStore: (() => void) | null = null;
-  private previousFocus: HTMLElement | null = null;
 
   constructor(opts: SettingsModalOptions = {}) {
     this.opts = opts;
@@ -416,24 +421,27 @@ export class SettingsModal {
   }
 
   open(tab?: SettingsTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    const wasOpen = this.openState;
     if (tab) this.setTab(tab);
     if (!this.openState) {
-      this.previousFocus =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       this.openState = true;
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
+      (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
       uisfx.play('popover-open');
       const card = this.el.querySelector<HTMLElement>('.settings-card');
       card?.focus();
+    } else {
+      (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     }
     this.syncUI(settingsStore.get());
-    if (this.activeTab === 'data_hpc' || this.activeTab === 'ai_providers') {
-      void this.refreshDiagnostics();
-    }
-    if (this.activeTab === 'scientific_backends') {
-      void this.refreshBackendsStatus(false);
+    if (!wasOpen || !tab) {
+      if (this.activeTab === 'data_hpc' || this.activeTab === 'ai_providers') {
+        void this.refreshDiagnostics();
+      }
+      if (this.activeTab === 'scientific_backends') {
+        void this.refreshBackendsStatus(false);
+      }
     }
   }
 
@@ -445,17 +453,11 @@ export class SettingsModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.diagAbort?.abort();
     this.diagAbort = null;
-    this.backendsAbort?.abort();
-    this.backendsAbort = null;
+    this.abortBackendsProbe();
     this.abortAiTestProbe();
     this.resetAiKeyInputState();
-    this.detectAbort?.abort();
-    this.detectAbort = null;
-    const prev = this.previousFocus;
-    this.previousFocus = null;
-    if (prev && prev.isConnected) {
-      prev.focus();
-    }
+    this.abortDetectProbe();
+    this.disarmResetButtons();
     if (!opts.silent) {
       uisfx.play('popover-close');
     }
@@ -1439,18 +1441,18 @@ export class SettingsModal {
                     spellcheck="false"
                   />
                   <div class="segmented settings-seg" role="group" aria-label="Filter packages by status">
-                    <button type="button" class="segmented-btn active" data-backends-filter="all">All</button>
-                    <button type="button" class="segmented-btn" data-backends-filter="installed">Installed</button>
-                    <button type="button" class="segmented-btn" data-backends-filter="preview">Preview Only</button>
+                    <button type="button" class="segmented-btn active" data-backends-filter="all" aria-pressed="true">All</button>
+                    <button type="button" class="segmented-btn" data-backends-filter="installed" aria-pressed="false">Installed</button>
+                    <button type="button" class="segmented-btn" data-backends-filter="preview" aria-pressed="false">Preview Only</button>
                   </div>
                 </div>
                 <div class="settings-backends-controls-row settings-backends-controls-secondary">
                   <div class="settings-backends-flavor-wrap">
                     <span class="settings-diag-stat-lbl">Command Style</span>
                     <div class="segmented settings-seg" role="group" aria-label="Install command format">
-                      <button type="button" class="segmented-btn active" data-backends-cmd-flavor="pip" data-tooltip="Use pip install commands">pip</button>
-                      <button type="button" class="segmented-btn" data-backends-cmd-flavor="mamba" data-tooltip="Use mamba conda-forge install commands">mamba</button>
-                      <button type="button" class="segmented-btn" data-backends-cmd-flavor="upgrade" data-tooltip="Use upgrade commands for installed packages">upgrade</button>
+                      <button type="button" class="segmented-btn active" data-backends-cmd-flavor="pip" aria-pressed="true" data-tooltip="Use pip install commands">pip</button>
+                      <button type="button" class="segmented-btn" data-backends-cmd-flavor="mamba" aria-pressed="false" data-tooltip="Use mamba conda-forge install commands">mamba</button>
+                      <button type="button" class="segmented-btn" data-backends-cmd-flavor="upgrade" aria-pressed="false" data-tooltip="Use upgrade commands for installed packages">upgrade</button>
                     </div>
                   </div>
                   <button
@@ -2071,20 +2073,14 @@ export class SettingsModal {
     this.el.querySelector('[data-action="copy-mcp-config"]')?.addEventListener('click', async () => {
       const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-mcp-config"]');
       const snippet = buildMcpBridgeSnippet(resolveAiToolsEndpointUrl(), settingsStore.get());
-      try {
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          await navigator.clipboard.writeText(snippet);
-        }
+      const copied = await this.writeClipboardText(snippet);
+      if (copied) {
         uisfx.play('select');
         if (btn) {
-          const prev = btn.textContent;
-          btn.textContent = 'Copied!';
-          window.setTimeout(() => {
-            btn.textContent = prev || 'Copy Config';
-          }, 1500);
+          this.flashCopyButtonFeedback(btn, 'Copied!', 'Copy Config', 1500);
         }
         this.opts.onNotify?.('MCP config copied', 'Ready to paste into Orca, Claude Code, Codex, or Antigravity');
-      } catch {
+      } else {
         this.opts.onNotify?.('Copy failed', 'Select and copy the JSON snippet directly');
       }
     });
@@ -2306,14 +2302,139 @@ export class SettingsModal {
       });
     });
 
-    this.el.querySelectorAll('[data-action="reset-settings"]').forEach((btn) => {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-action="reset-settings"]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.dataset.resetArmed !== 'true') {
+          if (!btn.dataset.origLabel) {
+            btn.dataset.origLabel = btn.textContent?.trim() || 'Reset Defaults';
+          }
+          btn.dataset.resetArmed = 'true';
+          btn.textContent = 'Click again to confirm reset';
+          btn.classList.add('is-armed');
+          const prevTimer = this.resetConfirmTimers.get(btn);
+          if (prevTimer !== undefined) {
+            window.clearTimeout(prevTimer);
+          }
+          const timer = window.setTimeout(() => {
+            this.disarmResetButton(btn);
+          }, 4000);
+          this.resetConfirmTimers.set(btn, timer);
+          uisfx.play('click');
+          this.opts.onNotify?.('Confirm reset', 'Click Reset again within 4s to restore all defaults');
+          return;
+        }
+        this.disarmResetButtons();
         uisfx.play('select');
         settingsStore.reset();
         this.resetBackendModes();
         this.opts.onNotify?.('Settings restored to defaults', 'All categories reset');
       });
     });
+  }
+
+  private disarmResetButton(btn: HTMLButtonElement): void {
+    const timer = this.resetConfirmTimers?.get(btn);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.resetConfirmTimers.delete(btn);
+    }
+    delete btn.dataset.resetArmed;
+    btn.classList.remove('is-armed');
+    if (btn.dataset.origLabel) {
+      btn.textContent = btn.dataset.origLabel;
+    }
+  }
+
+  private disarmResetButtons(): void {
+    this.el?.querySelectorAll?.<HTMLButtonElement>('[data-action="reset-settings"]')?.forEach((btn) => {
+      this.disarmResetButton(btn);
+    });
+  }
+
+  private clearAllCopyButtonTimers(): void {
+    if (!this.copyBtnTimers) return;
+    for (const [btn, timer] of this.copyBtnTimers.entries()) {
+      window.clearTimeout(timer);
+      if (btn.dataset.origLabel) {
+        btn.textContent = btn.dataset.origLabel;
+      }
+      btn.classList.remove('is-copied');
+    }
+    this.copyBtnTimers.clear();
+  }
+
+  private async writeClipboardText(text: string): Promise<boolean> {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to execCommand fallback
+      }
+    }
+    if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body?.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return Boolean(ok);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  private flashCopyButtonFeedback(
+    btn: HTMLButtonElement,
+    copiedLabel: string,
+    fallbackOrig: string,
+    durationMs: number,
+  ): void {
+    if (!btn.dataset.origLabel) {
+      btn.dataset.origLabel = btn.textContent?.trim() || fallbackOrig;
+    }
+    const prevTimer = this.copyBtnTimers.get(btn);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+    }
+    btn.textContent = copiedLabel;
+    btn.classList.add('is-copied');
+    const timer = window.setTimeout(() => {
+      this.copyBtnTimers.delete(btn);
+      btn.textContent = btn.dataset.origLabel || fallbackOrig;
+      btn.classList.remove('is-copied');
+    }, durationMs);
+    this.copyBtnTimers.set(btn, timer);
+  }
+
+  private abortBackendsProbe(): void {
+    this.backendsAbort?.abort();
+    this.backendsAbort = null;
+    this.backendsLoading = false;
+    const refreshBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="refresh-backends"]');
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+
+  private abortDetectProbe(): void {
+    const wasProbing = this.detectAbort !== null;
+    this.detectAbort?.abort();
+    this.detectAbort = null;
+    const detectBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="detect-local-ai"]');
+    if (detectBtn) detectBtn.disabled = false;
+    if (wasProbing) {
+      const statusEl = this.el?.querySelector?.<HTMLElement>('[data-slot="ai-detect-status"]');
+      if (statusEl && statusEl.textContent?.startsWith('Probing ')) {
+        statusEl.textContent = '';
+      }
+    }
   }
 
   private resetAiKeyInputState(): void {
@@ -2584,7 +2705,9 @@ export class SettingsModal {
         if (!next) return;
         this.backendsFilterStatus = next;
         this.el.querySelectorAll<HTMLButtonElement>('[data-backends-filter]').forEach((b) => {
-          b.classList.toggle('active', b === btn);
+          const isActive = b === btn;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-pressed', String(isActive));
         });
         uisfx.play('select');
         this.renderBackendsList();
@@ -2597,7 +2720,9 @@ export class SettingsModal {
         if (!next) return;
         this.backendsCmdFlavor = next;
         this.el.querySelectorAll<HTMLButtonElement>('[data-backends-cmd-flavor]').forEach((b) => {
-          b.classList.toggle('active', b === btn);
+          const isActive = b === btn;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-pressed', String(isActive));
         });
         uisfx.play('select');
         this.renderBackendsList();
@@ -2649,21 +2774,13 @@ export class SettingsModal {
     toastTitle: string,
     btn?: HTMLButtonElement,
   ): Promise<void> {
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cmd);
-      }
+    const copied = await this.writeClipboardText(cmd);
+    if (copied) {
       if (btn) {
-        const orig = btn.textContent ?? 'Copy Cmd';
-        btn.textContent = 'Copied';
-        btn.classList.add('is-copied');
-        window.setTimeout(() => {
-          btn.textContent = orig;
-          btn.classList.remove('is-copied');
-        }, 1400);
+        this.flashCopyButtonFeedback(btn, 'Copied', 'Copy Cmd', 1400);
       }
       this.opts.onNotify?.(toastTitle, cmd);
-    } catch {
+    } else {
       this.opts.onNotify?.('Copy failed', cmd);
     }
   }
@@ -2673,6 +2790,11 @@ export class SettingsModal {
   }
 
   private resetBackendModes(): void {
+    for (const ctrl of this.backendModeAborts.values()) {
+      ctrl.abort();
+    }
+    this.backendModeAborts.clear();
+    this.pendingBackendModeKeys.clear();
     if (this.backendsPayload) {
       this.backendsPayload.modes = {};
       for (const pkg of this.backendsPayload.packages) {
@@ -2699,22 +2821,31 @@ export class SettingsModal {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reset: true }),
-    }).catch(() => {
-      // Offline mode: local settingsStore is already cleared
-    });
+    })
+      .then((resp) => {
+        if (!resp.ok) {
+          this.opts.onNotify?.('Reset locally', 'Server backend mode reset returned an error');
+        }
+      })
+      .catch(() => {
+        this.opts.onNotify?.('Reset locally', 'Server unreachable while resetting backend modes');
+      });
   }
 
   private async handleBackendModeSelect(
     pkgId: string,
     mode: BackendExecutionMode,
   ): Promise<void> {
-    settingsStore.setBackendMode(pkgId, mode);
+    const normId = pkgId.trim().toLowerCase();
+    const prevMode = settingsStore.getBackendMode(normId);
     if (this.backendsPayload) {
       this.backendsPayload.modes = {
         ...(this.backendsPayload.modes ?? {}),
-        [pkgId]: mode,
+        [normId]: mode,
       };
-      const target = this.backendsPayload.packages.find((p) => p.id === pkgId);
+      const target = this.backendsPayload.packages.find(
+        (p) => p.id.trim().toLowerCase() === normId,
+      );
       if (target) {
         target.mode = mode;
         target.effective_mode =
@@ -2722,19 +2853,36 @@ export class SettingsModal {
       }
       setCachedBackendsStatus(this.backendsPayload);
     }
-    this.renderBackendsList();
+    this.pendingBackendModeKeys.add(normId);
+    settingsStore.setBackendMode(normId, mode);
+    // If settingsStore mode did not change, syncUI was not triggered; re-render once here.
+    if (prevMode === mode && this.backendsPayload) {
+      this.renderBackendsList();
+    }
+
+    this.backendModeAborts.get(normId)?.abort();
+    const ctrl = new AbortController();
+    this.backendModeAborts.set(normId, ctrl);
 
     try {
       const resp = await fetch(`${API_BASE}/api/backends/mode`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ toolkit: pkgId, mode }),
+        body: JSON.stringify({ toolkit: normId, mode }),
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted) return;
       if (!resp.ok) {
         this.opts.onNotify?.('Saved locally', 'Server backend mode sync returned an error');
       }
     } catch {
-      // Local settingsStore still preserves preference offline
+      if (ctrl.signal.aborted) return;
+      this.opts.onNotify?.('Saved locally', 'Server unreachable while saving backend mode');
+    } finally {
+      if (this.backendModeAborts.get(normId) === ctrl) {
+        this.backendModeAborts.delete(normId);
+        this.pendingBackendModeKeys.delete(normId);
+      }
     }
   }
 
@@ -2762,18 +2910,23 @@ export class SettingsModal {
       }
       const data = (await resp.json()) as BackendsStatusPayload;
       if (controller.signal.aborted) return;
-      this.backendsPayload = data;
+      this.backendsPayload = {
+        ...data,
+        packages: Array.isArray(data.packages) ? data.packages : [],
+      };
       this.backendsError = data.probe_error ?? null;
       setCachedBackendsStatus(data);
 
-      // Merge any server-persisted modes into local settings store without clobbering
+      // Merge server-persisted modes into local settings store without clobbering local overrides
       if (data.modes && typeof data.modes === 'object') {
         const localModes = settingsStore.get().backendModeByToolkit;
         const merged: Record<string, BackendExecutionMode> = { ...localModes };
         let changed = false;
         for (const [k, v] of Object.entries(data.modes)) {
-          if (merged[k] !== v) {
-            merged[k] = v;
+          const nk = k.trim().toLowerCase();
+          if (!nk || this.pendingBackendModeKeys.has(nk)) continue;
+          if (!(nk in localModes) && merged[nk] !== v) {
+            merged[nk] = v;
             changed = true;
           }
         }
@@ -2841,6 +2994,30 @@ export class SettingsModal {
     const listEl = this.el.querySelector<HTMLElement>('[data-slot="backends-list"]');
     if (!listEl) return;
 
+    let focusSelector: string | null = null;
+    if (typeof document !== 'undefined') {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && listEl.contains(active)) {
+        const esc = (v: string) =>
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(v)
+            : v.replace(/["\\]/g, '\\$&');
+        if (active.hasAttribute('data-backend-mode-btn')) {
+          const bid = active.getAttribute('data-backend-id');
+          const bmode = active.getAttribute('data-backend-mode');
+          if (bid && bmode) {
+            focusSelector = `[data-backend-mode-btn][data-backend-id="${esc(bid)}"][data-backend-mode="${esc(bmode)}"]`;
+          }
+        } else if (active.getAttribute('data-action') === 'copy-backend-cmd') {
+          const row = active.closest<HTMLElement>('[data-backend-row]');
+          const rid = row?.getAttribute('data-backend-row');
+          if (rid) {
+            focusSelector = `[data-backend-row="${esc(rid)}"] [data-action="copy-backend-cmd"]`;
+          }
+        }
+      }
+    }
+
     if (!this.backendsPayload) {
       listEl.innerHTML = `<div class="settings-backends-empty">${
         this.backendsLoading
@@ -2852,7 +3029,10 @@ export class SettingsModal {
 
     const q = this.backendsSearch.trim().toLowerCase();
     const localModes = settingsStore.get().backendModeByToolkit;
-    const filtered = this.backendsPayload.packages.filter((pkg) => {
+    const packages = Array.isArray(this.backendsPayload.packages)
+      ? this.backendsPayload.packages
+      : [];
+    const filtered = packages.filter((pkg) => {
       if (this.backendsFilterStatus === 'installed' && !pkg.installed) return false;
       if (this.backendsFilterStatus === 'preview' && pkg.installed) return false;
       if (!q) return true;
@@ -2868,8 +3048,9 @@ export class SettingsModal {
 
     listEl.innerHTML = filtered
       .map((pkg) => {
+        const normKey = pkg.id.trim().toLowerCase();
         const activeMode: BackendExecutionMode =
-          localModes[pkg.id] ?? pkg.mode ?? 'auto';
+          localModes[normKey] ?? pkg.mode ?? 'auto';
         const statusText = pkg.installed
           ? `Native Upstream ${pkg.version && pkg.version !== 'installed' ? `v${pkg.version}` : 'Installed'}`
           : 'Built-in Preview';
@@ -2938,6 +3119,17 @@ export class SettingsModal {
         `;
       })
       .join('');
+
+    if (focusSelector) {
+      const target = listEl.querySelector<HTMLElement>(focusSelector);
+      if (target && typeof target.focus === 'function') {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors in non-interactive environments
+        }
+      }
+    }
   }
 
   private syncUI(settings: StudioSettings): void {
@@ -3297,12 +3489,21 @@ export class SettingsModal {
 
   destroy(): void {
     this.close({ silent: true });
+    if (this.backendModeAborts) {
+      for (const ctrl of this.backendModeAborts.values()) {
+        ctrl.abort();
+      }
+      this.backendModeAborts.clear();
+    }
+    this.pendingBackendModeKeys?.clear();
+    this.clearAllCopyButtonTimers();
+    this.disarmResetButtons();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubSettings?.();
     this.unsubSettings = null;
     this.unsubStore?.();
     this.unsubStore = null;
-    this.el.remove();
+    this.el?.remove?.();
   }
 }
