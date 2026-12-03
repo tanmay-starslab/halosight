@@ -30,7 +30,8 @@ export default defineConfig({
           }
           if (
             id.includes('src/icons/toolkitGlassIcons.ts') ||
-            id.includes('src/icons/labGlassIcons.ts')
+            id.includes('src/icons/labGlassIcons.ts') ||
+            id.includes('src/icons/renderGlassIcons.ts')
           ) {
             return 'glass-icons-lazy';
           }
