@@ -22,13 +22,14 @@
 //!    / `impact_kpc` values into both `.py` and `.ipynb` artifacts with CSV aggregation output.
 
 use crate::{
-    derived_cache::sha256_hex,
+    derived_cache::Sha256Hasher,
     vo_interop::{generate_citations, CitationContext, CitationsBundle},
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 /// Current `.cgs-macro.json` bundle schema version.
 pub const MACRO_SCHEMA_VERSION: &str = "1.0";
@@ -41,24 +42,26 @@ pub const NBFORMAT_MAJOR: u32 = 4;
 /// Jupyter Notebook format minor version.
 pub const NBFORMAT_MINOR: u32 = 5;
 
+/// Strictly sorted in ASCII lexicographical order for `O(log N)` `binary_search`.
 const PYTHON_KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
-    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
-    "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
-    "while", "with", "yield", "exec", "eval",
+    "continue", "def", "del", "elif", "else", "eval", "except", "exec", "finally", "for", "from",
+    "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+    "return", "try", "while", "with", "yield",
 ];
+
+#[inline]
+fn is_py_keyword(s: &str) -> bool {
+    PYTHON_KEYWORDS.binary_search(&s).is_ok()
+}
 
 // ============================================================================
 // 1. C5-Hardened Python Literal & Identifier Escaping
 // ============================================================================
 
-/// Encode any Rust string as a safe single-line Python double-quoted string literal (`"..."`).
-///
-/// Escapes `\`, `"`, `'`, `\n`, `\r`, `\t`, NUL, all Unicode control characters, and Unicode
-/// line/paragraph separators (`U+2028`, `U+2029`) so untrusted object names, file paths, or
-/// descriptions can NEVER break out of a Python string literal or inject arbitrary statements.
-pub fn py_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
+#[inline]
+fn write_py_string_literal(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -72,17 +75,27 @@ pub fn py_string_literal(s: &str) -> String {
             c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
                 let code = c as u32;
                 if code <= 0xFF {
-                    out.push_str(&format!("\\x{code:02x}"));
+                    let _ = write!(out, "\\x{code:02x}");
                 } else if code <= 0xFFFF {
-                    out.push_str(&format!("\\u{code:04x}"));
+                    let _ = write!(out, "\\u{code:04x}");
                 } else {
-                    out.push_str(&format!("\\U{code:08x}"));
+                    let _ = write!(out, "\\U{code:08x}");
                 }
             }
             c => out.push(c),
         }
     }
     out.push('"');
+}
+
+/// Encode any Rust string as a safe single-line Python double-quoted string literal (`"..."`).
+///
+/// Escapes `\`, `"`, `'`, `\n`, `\r`, `\t`, NUL, all Unicode control characters, and Unicode
+/// line/paragraph separators (`U+2028`, `U+2029`) so untrusted object names, file paths, or
+/// descriptions can NEVER break out of a Python string literal or inject arbitrary statements.
+pub fn py_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    write_py_string_literal(&mut out, s);
     out
 }
 
@@ -91,123 +104,161 @@ pub fn py_string_literal(s: &str) -> String {
 /// Prevents code injection via parameter names, function names, or step keys. Collisions with
 /// Python reserved keywords are suffixed with `_`.
 pub fn safe_py_ident(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(64) + 2);
+    let mut stack = [0u8; 60];
+    let mut len = 0usize;
     for ch in s.trim().chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else if !out.ends_with('_') {
-            out.push('_');
+            stack[len] = ch as u8;
+            len += 1;
+        } else if len == 0 || stack[len - 1] != b'_' {
+            stack[len] = b'_';
+            len += 1;
         }
-        if out.len() >= 60 {
+        if len >= 60 {
             break;
         }
     }
-    let trimmed = out.trim_matches('_').to_string();
-    let mut ident = if trimmed.is_empty() {
-        "param".to_string()
-    } else if trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
-    {
-        format!("p_{trimmed}")
-    } else {
-        trimmed
-    };
-    if PYTHON_KEYWORDS.contains(&ident.as_str()) {
-        ident.push('_');
+    let mut start = 0usize;
+    while start < len && stack[start] == b'_' {
+        start += 1;
     }
-    ident
+    let mut end = len;
+    while end > start && stack[end - 1] == b'_' {
+        end -= 1;
+    }
+    if start == end {
+        return "param".to_string();
+    }
+    let trimmed = std::str::from_utf8(&stack[start..end]).expect("ASCII identifier bytes");
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        let mut out = String::with_capacity(2 + trimmed.len());
+        out.push_str("p_");
+        out.push_str(trimmed);
+        out
+    } else if is_py_keyword(trimmed) {
+        let mut out = String::with_capacity(trimmed.len() + 1);
+        out.push_str(trimmed);
+        out.push('_');
+        out
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Returns `true` if `s` is strictly a valid, non-keyword ASCII Python identifier.
 pub fn is_valid_py_ident(s: &str) -> bool {
-    if s.is_empty() || s.len() > 64 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
         return false;
     }
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if !bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
         return false;
     }
-    !PYTHON_KEYWORDS.contains(&s)
+    !is_py_keyword(s)
+}
+
+#[inline]
+fn write_py_float_literal(out: &mut String, v: f64) {
+    if !v.is_finite() {
+        if v.is_nan() {
+            out.push_str("float(\"nan\")");
+        } else if v.is_sign_positive() {
+            out.push_str("float(\"inf\")");
+        } else {
+            out.push_str("float(\"-inf\")");
+        }
+        return;
+    }
+    let clean = if v == 0.0 { 0.0 } else { v };
+    let start = out.len();
+    let _ = write!(out, "{clean}");
+    let has_dot_or_exp = out.as_bytes()[start..]
+        .iter()
+        .any(|&b| b == b'.' || b == b'e' || b == b'E');
+    if !has_dot_or_exp {
+        out.push_str(".0");
+    }
 }
 
 /// Render an `f64` safely as a Python numeric expression (never emits bare `NaN` or `inf`).
 pub fn py_float_literal(v: f64) -> String {
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "float(\"nan\")".to_string()
-        } else if v.is_sign_positive() {
-            "float(\"inf\")".to_string()
-        } else {
-            "float(\"-inf\")".to_string()
-        };
-    }
-    let clean = if v == 0.0 { 0.0 } else { v };
-    let raw = format!("{clean}");
-    if raw.contains('.') || raw.contains('e') || raw.contains('E') {
-        raw
-    } else {
-        format!("{raw}.0")
+    let mut out = String::with_capacity(24);
+    write_py_float_literal(&mut out, v);
+    out
+}
+
+fn write_py_value_literal(out: &mut String, v: &Value) {
+    match v {
+        Value::Null => out.push_str("None"),
+        Value::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = n.as_u64() {
+                let _ = write!(out, "{u}");
+            } else if let Some(f) = n.as_f64() {
+                write_py_float_literal(out, f);
+            } else {
+                out.push_str("0.0");
+            }
+        }
+        Value::String(s) => write_py_string_literal(out, s),
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_py_value_literal(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (idx, (k, val)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_py_string_literal(out, k);
+                out.push_str(": ");
+                write_py_value_literal(out, val);
+            }
+            out.push('}');
+        }
     }
 }
 
 /// Render a JSON primitive/array/object cleanly as a valid Python literal expression.
 pub fn py_value_literal(v: &Value) -> String {
-    match v {
-        Value::Null => "None".to_string(),
-        Value::Bool(b) => {
-            if *b {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else if let Some(f) = n.as_f64() {
-                py_float_literal(f)
-            } else {
-                "0.0".to_string()
-            }
-        }
-        Value::String(s) => py_string_literal(s),
-        Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(py_value_literal).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Object(map) => {
-            let mut entries: Vec<String> = Vec::with_capacity(map.len());
-            for (k, val) in map {
-                entries.push(format!("{}: {}", py_string_literal(k), py_value_literal(val)));
-            }
-            format!("{{{}}}", entries.join(", "))
-        }
-    }
+    let mut out = String::with_capacity(32);
+    write_py_value_literal(&mut out, v);
+    out
 }
 
 /// Escape text safely for single-line Python comments (`# ...`) by stripping line breaks.
 fn py_comment_text(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c.is_control() {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    let trimmed = s.trim();
+    if !trimmed.chars().any(char::is_control) {
+        return trimmed.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    let end = out.trim_end().len();
+    out.truncate(end);
+    if out.starts_with(' ') {
+        out.trim_start().to_string()
+    } else {
+        out
+    }
 }
 
 /// Escape text safely for Markdown headings / inline text (neutralizing raw newlines).
@@ -724,13 +775,37 @@ pub struct BatchPlanResult {
 // 3. Deterministic Fingerprinting, Parameter Lifting & Strict Validation
 // ============================================================================
 
+#[derive(Serialize)]
+struct MacroPipelineFingerprintRef<'a> {
+    schema_version: &'a str,
+    title: &'a str,
+    description: &'a str,
+    cgs_version: &'a str,
+    created_at_iso: &'a str,
+    server_url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_object_summary: &'a Option<String>,
+    params: &'a [MacroParam],
+    steps: &'a [MacroStep],
+}
+
 /// Compute a deterministic SHA-256 hex digest over the canonical `.cgs-macro.json` payload
 /// (excluding the `sha256_fingerprint` field itself so exported bundles verify losslessly).
 pub fn compute_pipeline_fingerprint(pipeline: &MacroPipeline) -> String {
-    let mut clone = pipeline.clone();
-    clone.sha256_fingerprint = None;
-    let canonical = serde_json::to_vec(&clone).unwrap_or_default();
-    sha256_hex(&canonical)
+    let view = MacroPipelineFingerprintRef {
+        schema_version: &pipeline.schema_version,
+        title: &pipeline.title,
+        description: &pipeline.description,
+        cgs_version: &pipeline.cgs_version,
+        created_at_iso: &pipeline.created_at_iso,
+        server_url: &pipeline.server_url,
+        active_object_summary: &pipeline.active_object_summary,
+        params: &pipeline.params,
+        steps: &pipeline.steps,
+    };
+    let mut hasher = Sha256Hasher::new();
+    let _ = serde_json::to_writer(&mut hasher, &view);
+    hasher.finalize_hex()
 }
 
 /// Normalize a [`MacroPipeline`] by refreshing its lifted parameters (unless already present)
@@ -1178,6 +1253,13 @@ fn validate_step_numbers(step: &MacroStep, errors: &mut Vec<String>) {
 /// Strictly validate a [`MacroPipeline`] bundle, verify its SHA-256 fingerprint, lift parameters,
 /// and collect referenced observatory labs.
 pub fn validate_pipeline(pipeline: &MacroPipeline) -> MacroValidationReport {
+    validate_pipeline_inner(pipeline, true)
+}
+
+fn validate_pipeline_inner(
+    pipeline: &MacroPipeline,
+    build_normalized: bool,
+) -> MacroValidationReport {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
@@ -1197,7 +1279,7 @@ pub fn validate_pipeline(pipeline: &MacroPipeline) -> MacroValidationReport {
         ));
     }
 
-    let mut seen_param_names = BTreeSet::new();
+    let mut seen_param_names: BTreeSet<&str> = BTreeSet::new();
     for p in &pipeline.params {
         if !is_valid_py_ident(&p.name) {
             errors.push(format!(
@@ -1205,23 +1287,23 @@ pub fn validate_pipeline(pipeline: &MacroPipeline) -> MacroValidationReport {
                 p.name
             ));
         }
-        if !seen_param_names.insert(p.name.clone()) {
+        if !seen_param_names.insert(p.name.as_str()) {
             warnings.push(format!("Duplicate parameter '{}' collapsed", p.name));
         }
     }
 
-    let mut seen_step_ids = BTreeSet::new();
-    let mut labs = BTreeSet::new();
+    let mut seen_step_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut labs: BTreeSet<&'static str> = BTreeSet::new();
     let mut enabled_count = 0usize;
     for step in &pipeline.steps {
         if step.id.trim().is_empty() {
             errors.push("Macro step has an empty id".into());
-        } else if !seen_step_ids.insert(step.id.clone()) {
+        } else if !seen_step_ids.insert(step.id.as_str()) {
             warnings.push(format!("Duplicate step id '{}'", step.id));
         }
         if step.enabled {
             enabled_count += 1;
-            labs.insert(step.kind.lab_name().to_string());
+            labs.insert(step.kind.lab_name());
         }
         validate_step_numbers(step, &mut errors);
     }
@@ -1252,7 +1334,7 @@ pub fn validate_pipeline(pipeline: &MacroPipeline) -> MacroValidationReport {
 
     let lifted_params = lift_parameters(pipeline);
     let valid = errors.is_empty();
-    let normalized_pipeline = if valid {
+    let normalized_pipeline = if valid && build_normalized {
         let mut norm = pipeline.clone();
         if norm.title.trim().is_empty() {
             norm.title = "Cosmic Gas Studio Pipeline".to_string();
@@ -1275,7 +1357,7 @@ pub fn validate_pipeline(pipeline: &MacroPipeline) -> MacroValidationReport {
         total_step_count: pipeline.steps.len(),
         enabled_step_count: enabled_count,
         lifted_params,
-        referenced_labs: labs.into_iter().collect(),
+        referenced_labs: labs.into_iter().map(str::to_string).collect(),
         warnings,
         errors,
         normalized_pipeline,
@@ -1859,15 +1941,20 @@ fn format_params_dict(params: &[MacroParam]) -> String {
     if params.is_empty() {
         return "PARAMS: dict[str, object] = {}".to_string();
     }
-    let mut out = String::from("PARAMS: dict[str, object] = {\n");
+    let mut out = String::with_capacity(64 + params.len() * 64);
+    out.push_str("PARAMS: dict[str, object] = {\n");
     for p in params {
-        let key = py_string_literal(&safe_py_ident(&p.name));
-        let val = py_value_literal(&p.value);
+        out.push_str("    ");
+        write_py_string_literal(&mut out, &safe_py_ident(&p.name));
+        out.push_str(": ");
+        write_py_value_literal(&mut out, &p.value);
         let desc = py_comment_text(&p.description);
         if desc.is_empty() {
-            out.push_str(&format!("    {key}: {val},\n"));
+            out.push_str(",\n");
         } else {
-            out.push_str(&format!("    {key}: {val},  # {desc}\n"));
+            out.push_str(",  # ");
+            out.push_str(&desc);
+            out.push('\n');
         }
     }
     out.push('}');
@@ -1935,18 +2022,22 @@ fn publication_plot_snippet() -> &'static str {
     print(f"Saved publication figure -> {save_path}")"##
 }
 
-fn indent_block(code: &str, spaces: usize) -> String {
-    let pad = " ".repeat(spaces);
-    code.lines()
-        .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                format!("{pad}{line}")
+fn write_indented_block(out: &mut String, code: &str, spaces: usize) {
+    const SPACES_32: &str = "                                ";
+    for (idx, line) in code.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !line.is_empty() {
+            let mut rem = spaces;
+            while rem > 0 {
+                let chunk = rem.min(SPACES_32.len());
+                out.push_str(&SPACES_32[..chunk]);
+                rem -= chunk;
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            out.push_str(line);
+        }
+    }
 }
 
 // ============================================================================
@@ -1958,13 +2049,20 @@ pub fn compile_python(
     pipeline: &MacroPipeline,
     options: &CompileOptions,
 ) -> Result<CompiledPython, String> {
-    let report = validate_pipeline(pipeline);
+    let report = validate_pipeline_inner(pipeline, false);
     if !report.valid {
         return Err(report.errors.join("; "));
     }
+    Ok(compile_python_validated(pipeline, options, report))
+}
 
+fn compile_python_validated(
+    pipeline: &MacroPipeline,
+    options: &CompileOptions,
+    report: MacroValidationReport,
+) -> CompiledPython {
     let lifted = if options.lift_params {
-        report.lifted_params.clone()
+        report.lifted_params
     } else {
         Vec::new()
     };
@@ -2003,12 +2101,20 @@ pub fn compile_python(
     let mut script = String::with_capacity(4096);
     script.push_str("#!/usr/bin/env python3\n");
     script.push_str("# ============================================================================\n");
-    script.push_str(&format!("# Cosmic Gas Studio Reproducible Pipeline: {}\n", py_comment_text(title_clean)));
-    script.push_str(&format!("# CGS Version:    {}\n", py_comment_text(&pipeline.cgs_version)));
-    script.push_str(&format!("# Schema Version: {}\n", py_comment_text(&pipeline.schema_version)));
-    script.push_str(&format!("# Timestamp UTC:  {}\n", py_comment_text(created)));
-    script.push_str(&format!("# Active Object:  {}\n", py_comment_text(obj_summary)));
-    script.push_str(&format!("# SHA-256:        {}\n", report.computed_sha256));
+    let _ = writeln!(
+        script,
+        "# Cosmic Gas Studio Reproducible Pipeline: {}",
+        py_comment_text(title_clean)
+    );
+    let _ = writeln!(script, "# CGS Version:    {}", py_comment_text(&pipeline.cgs_version));
+    let _ = writeln!(
+        script,
+        "# Schema Version: {}",
+        py_comment_text(&pipeline.schema_version)
+    );
+    let _ = writeln!(script, "# Timestamp UTC:  {}", py_comment_text(created));
+    let _ = writeln!(script, "# Active Object:  {}", py_comment_text(obj_summary));
+    let _ = writeln!(script, "# SHA-256:        {}", report.computed_sha256);
     script.push_str("# ============================================================================\n");
     script.push_str("from __future__ import annotations\n\n");
     script.push_str("import json\n");
@@ -2016,14 +2122,12 @@ pub fn compile_python(
     script.push_str("import matplotlib.pyplot as plt\n");
     script.push_str("import numpy as np\n");
     script.push_str("from cgs_client import CgsClient\n\n");
-    script.push_str(&format!(
-        "CGS_SERVER_URL = {}\n",
-        py_string_literal(server_url)
-    ));
-    script.push_str(&format!(
-        "PIPELINE_SHA256 = {}\n\n",
-        py_string_literal(&report.computed_sha256)
-    ));
+    script.push_str("CGS_SERVER_URL = ");
+    write_py_string_literal(&mut script, server_url);
+    script.push('\n');
+    script.push_str("PIPELINE_SHA256 = ");
+    write_py_string_literal(&mut script, &report.computed_sha256);
+    script.push_str("\n\n");
     script.push_str(&format_params_dict(&lifted));
     script.push_str("\n\n");
 
@@ -2035,16 +2139,21 @@ pub fn compile_python(
     script.push_str("        health = client.health()\n");
     script.push_str("        print(\"Connected to Cosmic Gas Studio:\", health.get(\"version\", \"unknown\"))\n");
 
-    let enabled_steps: Vec<&MacroStep> = pipeline.steps.iter().filter(|s| s.enabled).collect();
-    if enabled_steps.is_empty() {
-        script.push_str("        # No enabled steps in this pipeline.\n");
-    } else {
-        for (idx, step) in enabled_steps.iter().enumerate() {
-            script.push('\n');
-            let block = emit_step_code(idx, step, options.lift_params, &param_keys);
-            script.push_str(&indent_block(&block, 8));
-            script.push('\n');
+    let mut any_enabled = false;
+    let mut step_idx = 0usize;
+    for step in &pipeline.steps {
+        if !step.enabled {
+            continue;
         }
+        any_enabled = true;
+        script.push('\n');
+        let block = emit_step_code(step_idx, step, options.lift_params, &param_keys);
+        write_indented_block(&mut script, &block, 8);
+        script.push('\n');
+        step_idx += 1;
+    }
+    if !any_enabled {
+        script.push_str("        # No enabled steps in this pipeline.\n");
     }
     script.push_str("\n    return results\n");
 
@@ -2057,7 +2166,11 @@ pub fn compile_python(
     if options.include_citations {
         script.push_str("\n\nBIBTEX_CITATIONS = (\n");
         for line in citations.bibtex.lines() {
-            script.push_str(&format!("    {}\n", py_string_literal(&format!("{line}\n"))));
+            script.push_str("    ");
+            write_py_string_literal(&mut script, line);
+            // Replace closing quote with `\n"` so literal equals `py_string_literal(&format!("{line}\n"))`
+            script.pop();
+            script.push_str("\\n\"\n");
         }
         script.push_str(")\n");
     }
@@ -2071,7 +2184,7 @@ pub fn compile_python(
 
     let line_count = script.lines().count();
     let slug = sanitize_slug(title_clean);
-    Ok(CompiledPython {
+    CompiledPython {
         filename: format!("{slug}.py"),
         python_script: script,
         sha256_fingerprint: report.computed_sha256,
@@ -2079,7 +2192,7 @@ pub fn compile_python(
         referenced_labs: report.referenced_labs,
         line_count,
         citations,
-    })
+    }
 }
 
 // ============================================================================
@@ -2091,19 +2204,20 @@ fn to_nb_source_lines(text: &str) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let total = raw_lines.len();
-    raw_lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| {
-            if i + 1 < total {
-                format!("{line}\n")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect()
+    let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mut out = Vec::with_capacity(line_count);
+    let mut iter = text.split('\n').peekable();
+    while let Some(line) = iter.next() {
+        if iter.peek().is_some() {
+            let mut s = String::with_capacity(line.len() + 1);
+            s.push_str(line);
+            s.push('\n');
+            out.push(s);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    out
 }
 
 fn make_markdown_cell(id: &str, text: &str) -> Value {
@@ -2176,13 +2290,13 @@ pub fn compile_ipynb(
     pipeline: &MacroPipeline,
     options: &CompileOptions,
 ) -> Result<CompiledNotebook, String> {
-    let report = validate_pipeline(pipeline);
+    let report = validate_pipeline_inner(pipeline, false);
     if !report.valid {
         return Err(report.errors.join("; "));
     }
 
     let lifted = if options.lift_params {
-        report.lifted_params.clone()
+        report.lifted_params
     } else {
         Vec::new()
     };
@@ -2218,8 +2332,12 @@ pub fn compile_ipynb(
         .as_deref()
         .unwrap_or("Active Observatory Session");
 
-    let mut cells_json: Vec<Value> = Vec::new();
-    let mut previews: Vec<NotebookCellPreview> = Vec::new();
+    let cell_cap = 3
+        + 2 * report.enabled_step_count
+        + 2 * usize::from(options.include_plots)
+        + usize::from(options.include_citations);
+    let mut cells_json: Vec<Value> = Vec::with_capacity(cell_cap);
+    let mut previews: Vec<NotebookCellPreview> = Vec::with_capacity(cell_cap);
 
     // Cell 1 (Markdown): Title, timestamp, CGS version, SHA-256 provenance, active object summary
     let header_md = format!(
@@ -2392,7 +2510,7 @@ pub fn compile_ipynb(
 /// Compile a multi-object batch sweep Python script and nbformat 4.5 Jupyter Notebook
 /// iterating cleanly over `req.targets` with CSV aggregation output.
 pub fn compile_batch_plan(req: &BatchSweepRequest) -> Result<BatchPlanResult, String> {
-    let report = validate_pipeline(&req.pipeline);
+    let report = validate_pipeline_inner(&req.pipeline, false);
     if !report.valid {
         return Err(report.errors.join("; "));
     }
@@ -2416,9 +2534,16 @@ pub fn compile_batch_plan(req: &BatchSweepRequest) -> Result<BatchPlanResult, St
         req.output_csv.trim().to_string()
     };
 
-    let compiled_py = compile_python(&req.pipeline, &req.options)?;
-    let targets_py: Vec<String> = req.targets.iter().map(py_value_literal).collect();
-    let targets_list_literal = format!("[{}]", targets_py.join(", "));
+    let compiled_py = compile_python_validated(&req.pipeline, &req.options, report);
+    let mut targets_list_literal = String::with_capacity(2 + req.targets.len() * 12);
+    targets_list_literal.push('[');
+    for (idx, t) in req.targets.iter().enumerate() {
+        if idx > 0 {
+            targets_list_literal.push_str(", ");
+        }
+        write_py_value_literal(&mut targets_list_literal, t);
+    }
+    targets_list_literal.push(']');
     let title_clean = if req.pipeline.title.trim().is_empty() {
         "Cosmic Gas Studio Batch Sweep"
     } else {
@@ -2960,5 +3085,104 @@ mod tests {
         let report2 = validate_pipeline(&p2);
         assert!(!report2.valid);
         assert!(report2.errors.iter().any(|e| e.contains("maximum allowed step count")));
+    }
+
+    #[test]
+    fn wave112b_macro_recorder_golden_parity() {
+        // 1. Verify PYTHON_KEYWORDS is strictly sorted so binary_search is exact for every keyword
+        assert!(PYTHON_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+        for &kw in PYTHON_KEYWORDS {
+            assert!(!is_valid_py_ident(kw), "keyword {kw} must be rejected");
+            let safe = safe_py_ident(kw);
+            assert_eq!(safe, format!("{kw}_"));
+            assert!(is_valid_py_ident(&safe));
+        }
+
+        // 2. Stack-buffered safe_py_ident parity against reference String implementation
+        let ref_safe_py_ident = |s: &str| -> String {
+            let mut out = String::new();
+            for ch in s.trim().chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    out.push(ch);
+                } else if !out.ends_with('_') {
+                    out.push('_');
+                }
+                if out.len() >= 60 {
+                    break;
+                }
+            }
+            let trimmed = out.trim_matches('_').to_string();
+            let mut ident = if trimmed.is_empty() {
+                "param".to_string()
+            } else if trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                format!("p_{trimmed}")
+            } else {
+                trimmed
+            };
+            if PYTHON_KEYWORDS.contains(&ident.as_str()) {
+                ident.push('_');
+            }
+            ident
+        };
+        for sample in [
+            "",
+            "___",
+            "9alpha",
+            "exec",
+            "eval",
+            "yield",
+            "subhalo-id/488530 (z=0.2)",
+            &"a_b-c.".repeat(20),
+            &format!("9{}", "x".repeat(80)),
+        ] {
+            assert_eq!(safe_py_ident(sample), ref_safe_py_ident(sample));
+        }
+
+        // 3. Zero-clone streaming compute_pipeline_fingerprint bit-exact parity vs clone + to_vec
+        let demo = build_demo_cgm_pipeline();
+        let mut no_summary = demo.clone();
+        no_summary.active_object_summary = None;
+        no_summary.sha256_fingerprint = Some("stale".into());
+        for cand in [&demo, &no_summary] {
+            let mut clone = cand.clone();
+            clone.sha256_fingerprint = None;
+            let ref_fp = crate::derived_cache::sha256_hex(&serde_json::to_vec(&clone).unwrap());
+            assert_eq!(compute_pipeline_fingerprint(cand), ref_fp);
+        }
+
+        // 4. Single-buffer py_value_literal, py_float_literal, to_nb_source_lines & compiler parity
+        assert_eq!(py_float_literal(-0.0), "0.0");
+        assert_eq!(py_float_literal(42.0), "42.0");
+        assert_eq!(py_float_literal(1.25e-6), format!("{}", 1.25e-6_f64));
+        assert_eq!(py_float_literal(f64::NAN), "float(\"nan\")");
+        assert_eq!(py_float_literal(f64::INFINITY), "float(\"inf\")");
+        assert_eq!(py_float_literal(f64::NEG_INFINITY), "float(\"-inf\")");
+
+        let complex = json!({
+            "arr": [null, true, false, 7, 3.5, "line1\n\u{0007}\u{2028}\""],
+            "nested": {"k": -12}
+        });
+        assert!(py_value_literal(&complex).contains("None, True, False, 7, 3.5"));
+        assert_eq!(
+            to_nb_source_lines("a\nb\nc"),
+            vec!["a\n".to_string(), "b\n".to_string(), "c".to_string()]
+        );
+        assert_eq!(to_nb_source_lines("trailing\n"), vec!["trailing\n", ""]);
+
+        let batch = compile_batch_plan(&BatchSweepRequest {
+            pipeline: demo.clone(),
+            sweep_param: "impact_kpc".into(),
+            targets: vec![json!(15.0), json!(50.0), json!(120.0)],
+            output_csv: "sweep.csv".into(),
+            options: CompileOptions::default(),
+        })
+        .unwrap();
+        let single_py = compile_python(&demo, &CompileOptions::default()).unwrap();
+        assert_eq!(batch.sha256_fingerprint, single_py.sha256_fingerprint);
+        assert!(batch.python_script.contains("BATCH_TARGETS = [15.0, 50.0, 120.0]"));
     }
 }

@@ -74,16 +74,15 @@ impl DerivedCacheKey {
 
     /// Deterministic 64-hex-character SHA-256 digest of all key components.
     pub fn digest_hex(&self) -> String {
-        let mut payload =
-            Vec::with_capacity(self.canonical_path.len() + self.query_params.len() + 40);
-        payload.extend_from_slice(b"cgs-derived-v1\0");
-        payload.extend_from_slice(self.canonical_path.as_bytes());
-        payload.push(0);
-        payload.extend_from_slice(&self.file_size.to_le_bytes());
-        payload.extend_from_slice(&self.mtime_nanos.to_le_bytes());
-        payload.push(0);
-        payload.extend_from_slice(self.query_params.as_bytes());
-        sha256_hex(&payload)
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(b"cgs-derived-v1\0");
+        hasher.update(self.canonical_path.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&self.file_size.to_le_bytes());
+        hasher.update(&self.mtime_nanos.to_le_bytes());
+        hasher.update(&[0]);
+        hasher.update(self.query_params.as_bytes());
+        hasher.finalize_hex()
     }
 }
 
@@ -158,14 +157,30 @@ impl DerivedDiskCache {
     }
 
     fn entry_path(&self, digest: &str) -> PathBuf {
-        let shard = &digest[..2];
-        self.dir.join(shard).join(format!("{digest}.cgsbin"))
+        let mut path = PathBuf::with_capacity(self.dir.as_os_str().len() + digest.len() + 12);
+        path.push(&self.dir);
+        path.push(&digest[..2]);
+        if digest.len() == 64 && digest.is_ascii() {
+            let mut fname = [0u8; 71];
+            fname[..64].copy_from_slice(digest.as_bytes());
+            fname[64..].copy_from_slice(b".cgsbin");
+            if let Ok(fname_str) = std::str::from_utf8(&fname) {
+                path.push(fname_str);
+                return path;
+            }
+        }
+        path.push(format!("{digest}.cgsbin"));
+        path
     }
 
     fn record_access(&self, digest: &str) {
         let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut map) = self.lru_lock.lock() {
-            map.insert(digest.to_string(), seq);
+            if let Some(slot) = map.get_mut(digest) {
+                *slot = seq;
+            } else {
+                map.insert(digest.to_string(), seq);
+            }
         }
     }
 
@@ -271,11 +286,11 @@ impl DerivedDiskCache {
                 let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if !fname.ends_with(".cgsbin") {
+                let Some(stem) = fname.strip_suffix(".cgsbin") else {
                     continue;
-                }
-                let digest = fname.trim_end_matches(".cgsbin").to_string();
+                };
                 if let Ok(meta) = file.metadata() {
+                    let digest = stem.to_string();
                     let mtime_ns = meta
                         .modified()
                         .ok()
@@ -287,6 +302,7 @@ impl DerivedDiskCache {
                         digest,
                         size: meta.len(),
                         mtime_ns,
+                        seq: 0,
                     });
                 }
             }
@@ -300,33 +316,25 @@ impl DerivedDiskCache {
         let Ok(_evict_guard) = self.evict_lock.lock() else {
             return Ok(());
         };
-        let entries = self.scan_entries();
+        let mut entries = self.scan_entries();
         let mut total_bytes: u64 = entries.iter().map(|e| e.size).sum();
         if total_bytes <= self.max_bytes {
             return Ok(());
         }
 
-        // Briefly lock `lru_lock` only to snapshot in-memory access sequence numbers.
-        let mut ranked: Vec<(u64, DiskEntryMeta)> = {
-            let access_map = self.lru_lock.lock().ok();
-            entries
-                .into_iter()
-                .map(|e| {
-                    let seq = access_map
-                        .as_ref()
-                        .and_then(|m| m.get(&e.digest).copied())
-                        .unwrap_or(0);
-                    (seq, e)
-                })
-                .collect()
-        };
+        // Briefly lock `lru_lock` only to snapshot in-memory access sequence numbers in place.
+        if let Ok(access_map) = self.lru_lock.lock() {
+            for e in &mut entries {
+                e.seq = access_map.get(&e.digest).copied().unwrap_or(0);
+            }
+        }
 
         // Sort oldest-used first: primary key is in-memory access sequence (0 if unseen since boot),
         // secondary key is filesystem mtime_ns.
-        ranked.sort_by_key(|(seq, e)| (*seq, e.mtime_ns));
+        entries.sort_unstable_by_key(|e| (e.seq, e.mtime_ns));
 
         let mut evicted_digests = Vec::new();
-        for (_seq, entry) in ranked {
+        for entry in entries {
             if total_bytes <= self.max_bytes {
                 break;
             }
@@ -356,90 +364,178 @@ struct DiskEntryMeta {
     digest: String,
     size: u64,
     mtime_ns: u128,
+    seq: u64,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+];
+
+const SHA256_H0: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+    0x5be0cd19,
+];
+
+#[inline]
+fn sha256_compress_block(h: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
+/// Stack-buffered incremental FIPS 180-4 SHA-256 hasher (zero heap allocations during updates).
+pub(crate) struct Sha256Hasher {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: SHA256_H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            if data.len() < need {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
+            sha256_compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+            data = &data[need..];
+        }
+
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            sha256_compress_block(&mut self.state, block);
+        }
+
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finalize_hex(mut self) -> String {
+        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+        let bit_len = self.total_bytes.wrapping_mul(8);
+
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            sha256_compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        sha256_compress_block(&mut self.state, &self.buf);
+
+        let mut hex = [0u8; 64];
+        for (wi, word) in self.state.into_iter().enumerate() {
+            let bytes = word.to_be_bytes();
+            let base = wi * 8;
+            hex[base] = HEX_LOWER[(bytes[0] >> 4) as usize];
+            hex[base + 1] = HEX_LOWER[(bytes[0] & 0x0F) as usize];
+            hex[base + 2] = HEX_LOWER[(bytes[1] >> 4) as usize];
+            hex[base + 3] = HEX_LOWER[(bytes[1] & 0x0F) as usize];
+            hex[base + 4] = HEX_LOWER[(bytes[2] >> 4) as usize];
+            hex[base + 5] = HEX_LOWER[(bytes[2] & 0x0F) as usize];
+            hex[base + 6] = HEX_LOWER[(bytes[3] >> 4) as usize];
+            hex[base + 7] = HEX_LOWER[(bytes[3] & 0x0F) as usize];
+        }
+        String::from_utf8(hex.to_vec()).expect("64 lowercase ASCII hex bytes")
+    }
+}
+
+impl Write for Sha256Hasher {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 returning a lowercase 64-character hex string.
 pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in padded.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut hex = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{word:08x}");
-    }
-    hex
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(data);
+    hasher.finalize_hex()
 }
 
 #[cfg(test)]
@@ -607,6 +703,103 @@ mod tests {
         assert_eq!(cache.max_bytes(), 4 * 1024 * 1024);
         let cache_min = DerivedDiskCache::new(&root).with_max_mb(0);
         assert_eq!(cache_min.max_bytes(), 1024 * 1024);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave112b_derived_cache_golden_parity() {
+        // 1. NIST FIPS 180-4 vectors + boundary block lengths (0, 55, 56, 63, 64, 65, 119, 128, 513)
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let naive_sha256 = |data: &[u8]| -> String {
+            let bit_len = (data.len() as u64).wrapping_mul(8);
+            let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+            padded.extend_from_slice(data);
+            padded.push(0x80);
+            while (padded.len() % 64) != 56 {
+                padded.push(0);
+            }
+            padded.extend_from_slice(&bit_len.to_be_bytes());
+            let mut h = SHA256_H0;
+            for block in padded.as_chunks::<64>().0 {
+                sha256_compress_block(&mut h, block);
+            }
+            let mut out = String::with_capacity(64);
+            for w in h {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{w:08x}");
+            }
+            out
+        };
+
+        for len in [0usize, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 513] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(131).wrapping_add(17) & 0xFF) as u8)
+                .collect();
+            let expected = naive_sha256(&payload);
+            assert_eq!(sha256_hex(&payload), expected, "mismatch at len={len}");
+
+            // Verify incremental chunked streaming via io::Write across arbitrary split sizes
+            for step in [1usize, 7, 19, 64, 100] {
+                let mut stream = Sha256Hasher::new();
+                for ch in payload.chunks(step) {
+                    stream.write_all(ch).unwrap();
+                }
+                assert_eq!(
+                    stream.finalize_hex(),
+                    expected,
+                    "streaming mismatch at len={len}, step={step}"
+                );
+            }
+        }
+
+        // 2. DerivedCacheKey::digest_hex bit-exact parity against concatenated payload reference
+        let key = DerivedCacheKey::from_parts(
+            "/scratch/sim/TNG50-1/snap_099.hdf5",
+            987_654_321,
+            1_712_345_678_901_234_567,
+            "field=OVI|res=256|stretch=log",
+        );
+        let mut ref_payload = Vec::new();
+        ref_payload.extend_from_slice(b"cgs-derived-v1\0");
+        ref_payload.extend_from_slice(key.canonical_path.as_bytes());
+        ref_payload.push(0);
+        ref_payload.extend_from_slice(&key.file_size.to_le_bytes());
+        ref_payload.extend_from_slice(&key.mtime_nanos.to_le_bytes());
+        ref_payload.push(0);
+        ref_payload.extend_from_slice(key.query_params.as_bytes());
+        let expected_digest = naive_sha256(&ref_payload);
+        assert_eq!(key.digest_hex(), expected_digest);
+
+        // 3. Stack-formatted entry_path + zero-alloc repeat record_access + in-place LRU eviction parity
+        let root = unique_temp_dir("wave112b-parity");
+        let cache = DerivedDiskCache::new(&root).with_max_bytes(3200);
+        let expected_path = cache
+            .dir()
+            .join(&expected_digest[..2])
+            .join(format!("{expected_digest}.cgsbin"));
+        assert_eq!(cache.entry_path(&expected_digest), expected_path);
+
+        let k_a = DerivedCacheKey::from_parts("snap.h5", 10, 1, "a");
+        let k_b = DerivedCacheKey::from_parts("snap.h5", 10, 1, "b");
+        let k_c = DerivedCacheKey::from_parts("snap.h5", 10, 1, "c");
+        cache.put(&k_a, &[1u8; 1200]).unwrap();
+        cache.put(&k_b, &[2u8; 1200]).unwrap();
+        // Repeat hits update existing LRU map slot in-place without allocating new String keys
+        for _ in 0..5 {
+            assert_eq!(cache.get(&k_a).unwrap().len(), 1200);
+        }
+        cache.put(&k_c, &[3u8; 1200]).unwrap();
+        assert!(cache.get(&k_a).is_some());
+        assert!(cache.get(&k_c).is_some());
+        assert!(cache.get(&k_b).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }
