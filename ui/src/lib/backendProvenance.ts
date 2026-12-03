@@ -7,7 +7,7 @@
  * overrides from `settingsStore.get().backendModeByToolkit`.
  */
 
-import { API_BASE } from '../api/client';
+import { API_BASE } from '../api/coreClient';
 import type {
   BackendPackageStatusItem,
   BackendsStatusPayload,

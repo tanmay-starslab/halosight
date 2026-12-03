@@ -1,9 +1,14 @@
-import { API_BASE } from '../api/client';
+import { API_BASE, getDesktopAuthToken } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
+import {
+  type FloatingWindowHandle,
+  type FloatingWindowManager,
+  floatingWindowManager as defaultFloatingWindowManager,
+} from './FloatingWindowManager';
 
 export interface TerminalQuickSnippet {
   readonly id: string;
@@ -11,6 +16,75 @@ export interface TerminalQuickSnippet {
   readonly category: string;
   readonly command: string;
   readonly description: string;
+}
+
+export interface TerminalAttachContext {
+  cwd: string;
+  label?: string;
+  workerId?: string;
+  workerName?: string;
+  workerKind?: 'python_science' | 'slurm_job' | 'cli_agent' | string;
+  pid?: number | null;
+}
+
+export function normalizeWorkbenchPath(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/');
+  if (!trimmed) return '';
+  if (trimmed === '/') return '/';
+  return trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Build worker-scoped quick inspection snippets surfaced when attaching a
+ * terminal session to a worker's confined `workdir`.
+ */
+export function buildWorkerInspectionSnippets(
+  ctx: TerminalAttachContext,
+): TerminalQuickSnippet[] {
+  const workerTag = ctx.workerName?.trim() || ctx.workerId?.trim() || 'worker';
+  const snippets: TerminalQuickSnippet[] = [
+    {
+      id: 'worker-inspect-workdir',
+      label: 'Inspect Workdir',
+      category: 'Worker',
+      command: 'pwd && ls -lah',
+      description: `List files and permissions in ${workerTag} confined workdir`,
+    },
+    {
+      id: 'worker-recent-artifacts',
+      label: 'Recent Artifacts',
+      category: 'Worker',
+      command: 'ls -lt | head -n 20',
+      description: `Show newest output artifacts produced by ${workerTag}`,
+    },
+    {
+      id: 'worker-tail-logs',
+      label: 'Tail Worker Logs',
+      category: 'Worker',
+      command: 'tail -n 40 *.log *.out *.err 2>/dev/null || ls -la',
+      description: `Tail recent stdout/stderr log files in ${workerTag} workdir`,
+    },
+  ];
+  if (typeof ctx.pid === 'number' && Number.isFinite(ctx.pid) && ctx.pid > 0) {
+    const pidInt = Math.floor(ctx.pid);
+    snippets.push({
+      id: 'worker-inspect-pid',
+      label: `Inspect PID ${pidInt}`,
+      category: 'Worker',
+      command: `ps -p ${pidInt} -o pid,ppid,stat,etime,pcpu,pmem,comm`,
+      description: `Check live process state and resource usage for PID ${pidInt}`,
+    });
+  }
+  if (ctx.workerKind === 'slurm_job') {
+    snippets.push({
+      id: 'worker-slurm-queue',
+      label: 'Worker Slurm Queue',
+      category: 'Slurm',
+      command: 'squeue --me -o "%.12i %.9P %.20j %.8T %.10M %.6D %R"',
+      description: `Inspect Slurm queue status for ${workerTag}`,
+    });
+  }
+  return snippets;
 }
 
 export interface TerminalSessionSummary {
@@ -42,6 +116,7 @@ export interface ListTerminalSessionsPayload {
   enabled: boolean;
   requires_auth: boolean;
   loopback_bind: boolean;
+  interrupt_supported?: boolean;
   active_env?: string | null;
   allowed_roots?: string[];
   snippets?: TerminalQuickSnippet[];
@@ -61,8 +136,185 @@ export interface SessionExecPayload {
   truncated: boolean;
   timed_out: boolean;
   cancelled: boolean;
+  interrupted?: boolean;
   duration_ms: number;
   next_seq: number;
+}
+
+export interface TerminalStreamSnapshotEvent {
+  type?: 'snapshot';
+  session_id: string;
+  label: string;
+  cwd: string;
+  active_env?: string | null;
+  running: boolean;
+  next_seq: number;
+}
+
+export interface TerminalStreamStatusEvent {
+  type?: 'status';
+  session_id: string;
+  cwd: string;
+  active_env?: string | null;
+  running: boolean;
+  exit_code?: number | null;
+  interrupted?: boolean;
+  cancelled?: boolean;
+  timed_out?: boolean;
+  next_seq: number;
+}
+
+export interface TerminalEventSourceLike {
+  addEventListener(type: string, listener: (ev: MessageEvent | Event) => void): void;
+  close(): void;
+  readyState?: number;
+}
+
+export type TerminalEventSourceFactory = (url: string) => TerminalEventSourceLike | null;
+
+/**
+ * Authenticated fetch-based Server-Sent Events (SSE) stream adapter implementing
+ * `TerminalEventSourceLike`. Unlike native `EventSource`, this routes through
+ * `fetchImpl` (which carries Tauri's `Authorization: Bearer` header and browser
+ * same-origin cookies) without ever leaking auth tokens in URL query strings.
+ */
+export function createAuthenticatedFetchEventSource(
+  url: string,
+  fetchImpl: typeof fetch,
+  apiBase = API_BASE,
+): TerminalEventSourceLike {
+  const listeners = new Map<string, Array<(ev: MessageEvent | Event) => void>>();
+  const abortCtrl = new AbortController();
+  let closed = false;
+  let readyState = 0; // CONNECTING
+
+  const emit = (type: string, data?: string, lastEventId = ''): void => {
+    const list = listeners.get(type);
+    if (!list || list.length === 0) return;
+    const ev =
+      type === 'error'
+        ? ({ type: 'error' } as Event)
+        : ({ type, data: data ?? '', lastEventId } as MessageEvent);
+    for (const fn of [...list]) {
+      try {
+        fn(ev);
+      } catch {
+        // Isolate listener exceptions
+      }
+    }
+  };
+
+  const start = async (): Promise<void> => {
+    try {
+      const headers = new Headers({ Accept: 'text/event-stream' });
+      const desktopToken = getDesktopAuthToken();
+      if (
+        desktopToken &&
+        apiBase &&
+        (url === apiBase || url.startsWith(`${apiBase}/`) || url.startsWith(`${apiBase}?`)) &&
+        !headers.has('Authorization')
+      ) {
+        headers.set('Authorization', `Bearer ${desktopToken}`);
+      }
+      const resp = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: abortCtrl.signal,
+      });
+      if (closed) return;
+      if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+        readyState = 2;
+        emit('error');
+        return;
+      }
+      readyState = 1; // OPEN
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let eventType = 'message';
+      let eventId = '';
+      let dataLines: string[] = [];
+
+      const flushFrame = (): void => {
+        if (dataLines.length === 0) {
+          eventType = 'message';
+          return;
+        }
+        const payload = dataLines.join('\n');
+        const type = eventType || 'message';
+        const id = eventId;
+        eventType = 'message';
+        dataLines = [];
+        emit(type, payload, id);
+      };
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (buffer.length > 0) {
+            const trailing = buffer.replace(/\r$/, '');
+            if (trailing.startsWith('data:')) {
+              dataLines.push(trailing.slice(5).replace(/^ /, ''));
+            }
+            buffer = '';
+          }
+          flushFrame();
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx >= 0) {
+          const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
+          buffer = buffer.slice(nlIdx + 1);
+          if (rawLine === '') {
+            flushFrame();
+          } else if (rawLine.startsWith(':')) {
+            // SSE comment / keepalive
+          } else {
+            const colon = rawLine.indexOf(':');
+            const field = colon >= 0 ? rawLine.slice(0, colon) : rawLine;
+            const val = colon >= 0 ? rawLine.slice(colon + 1).replace(/^ /, '') : '';
+            if (field === 'event') eventType = val;
+            else if (field === 'data') dataLines.push(val);
+            else if (field === 'id') eventId = val;
+          }
+          nlIdx = buffer.indexOf('\n');
+        }
+      }
+      if (!closed) {
+        readyState = 2;
+        emit('error');
+      }
+    } catch {
+      if (!closed) {
+        readyState = 2;
+        emit('error');
+      }
+    }
+  };
+
+  // Defer stream open by a microtask so callers can register listeners first.
+  void Promise.resolve().then(() => {
+    if (!closed) {
+      void start();
+    }
+  });
+
+  return {
+    get readyState() {
+      return readyState;
+    },
+    addEventListener(type: string, listener: (ev: MessageEvent | Event) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+    close() {
+      closed = true;
+      readyState = 2;
+      abortCtrl.abort();
+    },
+  };
 }
 
 export interface SessionOutputPayload {
@@ -166,28 +418,80 @@ export interface AnsiSegment {
   classes: string[];
 }
 
-// Matches ANSI CSI sequences (SGR + cursor/erase codes) and OSC sequences.
+// Matches ANSI OSC, DCS/APC/PM/SOS, CSI (SGR + cursor/erase), and 2-byte ESC sequences.
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_DCS_RE = /\x1b[PX^_][\s\S]*?\x1b\\/g;
+const ANSI_CHARSET_ESC_RE = /\x1b[()#][A-Za-z0-9]/g;
 const ANSI_CSI_RE = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+
+function mapRgbToSemanticClass(r: number, g: number, b: number, isBg: boolean): string {
+  const prefix = isBg ? 'tw-ansi-bg-' : 'tw-ansi-';
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  if (max - min < 32) {
+    if (max < 110) return `${prefix}dim`;
+    return isBg ? 'tw-ansi-bg-dim' : 'tw-ansi-bright';
+  }
+  if (r >= g && r >= b) {
+    if (g > 150 && b < 110) return `${prefix}warn`;
+    if (b > 140 && g < 120) return `${prefix}magenta`;
+    return `${prefix}err`;
+  }
+  if (g >= r && g >= b) {
+    if (b > 150 && r < 110) return `${prefix}accent`;
+    return `${prefix}ok`;
+  }
+  if (r > 140 && g < 120) return `${prefix}magenta`;
+  return `${prefix}accent`;
+}
+
+function map256ColorToSemanticClass(idx: number, isBg: boolean): string {
+  const n = Math.max(0, Math.min(255, Math.trunc(idx)));
+  const prefix = isBg ? 'tw-ansi-bg-' : 'tw-ansi-';
+  if (n === 0 || n === 8) return `${prefix}dim`;
+  if (n === 1 || n === 9) return `${prefix}err`;
+  if (n === 2 || n === 10) return `${prefix}ok`;
+  if (n === 3 || n === 11) return `${prefix}warn`;
+  if (n === 4 || n === 6 || n === 12 || n === 14) return `${prefix}accent`;
+  if (n === 5 || n === 13) return `${prefix}magenta`;
+  if (n === 7 || n === 15) return isBg ? 'tw-ansi-bg-dim' : 'tw-ansi-bright';
+  if (n >= 232) {
+    return n < 244 ? `${prefix}dim` : isBg ? 'tw-ansi-bg-dim' : 'tw-ansi-bright';
+  }
+  const c = n - 16;
+  const r = Math.floor(c / 36) * 51;
+  const g = Math.floor((c % 36) / 6) * 51;
+  const b = (c % 6) * 51;
+  return mapRgbToSemanticClass(r, g, b, isBg);
+}
 
 /**
  * Strip unsafe terminal escape sequences and parse SGR color/style codes into
- * monochrome + semantic accent spans with WCAG 2.2 AA contrast.
+ * allowlisted semantic CSS classes with WCAG 2.2 AA contrast and zero XSS risk.
  */
 export function parseAnsiSegments(raw: string): AnsiSegment[] {
-  const cleaned = raw.replace(ANSI_OSC_RE, '');
+  const cleaned = raw
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_DCS_RE, '')
+    .replace(ANSI_CHARSET_ESC_RE, '');
   const segments: AnsiSegment[] = [];
   let bold = false;
   let dim = false;
+  let italic = false;
   let underline = false;
+  let strike = false;
   let tone = '';
+  let bgTone = '';
 
   const currentClasses = (): string[] => {
     const cls: string[] = [];
     if (bold) cls.push('tw-ansi-bold');
     if (dim) cls.push('tw-ansi-dim');
+    if (italic) cls.push('tw-ansi-italic');
     if (underline) cls.push('tw-ansi-underline');
+    if (strike) cls.push('tw-ansi-strike');
     if (tone) cls.push(tone);
+    if (bgTone) cls.push(bgTone);
     return cls;
   };
 
@@ -209,26 +513,40 @@ export function parseAnsiSegments(raw: string): AnsiSegment[] {
       continue;
     }
 
-    const codes = params === '' ? [0] : params.split(';').map((n) => Number.parseInt(n, 10));
-    for (const code of codes) {
+    const codes = params === '' ? [0] : params.split(';').map((n) => (n === '' ? 0 : Number.parseInt(n, 10)));
+    for (let i = 0; i < codes.length; i += 1) {
+      const code = codes[i];
       if (!Number.isFinite(code) || code === 0) {
         bold = false;
         dim = false;
+        italic = false;
         underline = false;
+        strike = false;
         tone = '';
+        bgTone = '';
       } else if (code === 1) {
         bold = true;
       } else if (code === 2) {
         dim = true;
+      } else if (code === 3) {
+        italic = true;
       } else if (code === 4) {
         underline = true;
+      } else if (code === 9) {
+        strike = true;
       } else if (code === 22) {
         bold = false;
         dim = false;
+      } else if (code === 23) {
+        italic = false;
       } else if (code === 24) {
         underline = false;
+      } else if (code === 29) {
+        strike = false;
       } else if (code === 39) {
         tone = '';
+      } else if (code === 49) {
+        bgTone = '';
       } else if (code === 31 || code === 91) {
         tone = 'tw-ansi-err';
       } else if (code === 32 || code === 92) {
@@ -237,8 +555,41 @@ export function parseAnsiSegments(raw: string): AnsiSegment[] {
         tone = 'tw-ansi-warn';
       } else if (code === 34 || code === 36 || code === 94 || code === 96) {
         tone = 'tw-ansi-accent';
+      } else if (code === 35 || code === 95) {
+        tone = 'tw-ansi-magenta';
+      } else if (code === 37 || code === 97) {
+        tone = 'tw-ansi-bright';
       } else if (code === 30 || code === 90) {
         tone = 'tw-ansi-dim';
+      } else if (code === 41 || code === 101) {
+        bgTone = 'tw-ansi-bg-err';
+      } else if (code === 42 || code === 102) {
+        bgTone = 'tw-ansi-bg-ok';
+      } else if (code === 43 || code === 103) {
+        bgTone = 'tw-ansi-bg-warn';
+      } else if (code === 44 || code === 46 || code === 104 || code === 106) {
+        bgTone = 'tw-ansi-bg-accent';
+      } else if (code === 45 || code === 105) {
+        bgTone = 'tw-ansi-bg-magenta';
+      } else if (code === 40 || code === 47 || code === 100 || code === 107) {
+        bgTone = 'tw-ansi-bg-dim';
+      } else if (code === 38 || code === 48) {
+        const isBg = code === 48;
+        const mode = codes[i + 1];
+        if (mode === 5 && i + 2 < codes.length) {
+          const mapped = map256ColorToSemanticClass(codes[i + 2], isBg);
+          if (isBg) bgTone = mapped;
+          else tone = mapped;
+          i += 2;
+        } else if (mode === 2 && i + 4 < codes.length) {
+          const r = Math.max(0, Math.min(255, Math.trunc(codes[i + 2] || 0)));
+          const g = Math.max(0, Math.min(255, Math.trunc(codes[i + 3] || 0)));
+          const b = Math.max(0, Math.min(255, Math.trunc(codes[i + 4] || 0)));
+          const mapped = mapRgbToSemanticClass(r, g, b, isBg);
+          if (isBg) bgTone = mapped;
+          else tone = mapped;
+          i += 4;
+        }
       }
     }
   }
@@ -309,11 +660,15 @@ interface WorkbenchTabState {
 export interface TerminalWorkbenchPanelOptions {
   apiBase?: string;
   fetchImpl?: typeof fetch;
+  eventSourceFactory?: TerminalEventSourceFactory;
+  floatingWindowManager?: FloatingWindowManager;
   mode?: 'embedded' | 'drawer';
   onNotify?: (title: string, subtitle?: string) => void;
   onToggleFloatingDrawer?: () => void;
   onCloseDrawer?: () => void;
 }
+
+const MAX_UI_CHUNKS = 512;
 
 async function copyTextSafe(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -345,6 +700,8 @@ export class TerminalWorkbenchPanel {
   readonly el: HTMLElement;
   private readonly apiBase: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly eventSourceFactory: TerminalEventSourceFactory | null;
+  private readonly windowManager: FloatingWindowManager;
   private readonly mode: 'embedded' | 'drawer';
   private readonly onNotify?: (title: string, subtitle?: string) => void;
   private readonly onToggleFloatingDrawer?: () => void;
@@ -355,8 +712,10 @@ export class TerminalWorkbenchPanel {
   private readonly tabListEl: HTMLDivElement;
   private readonly newTabBtn: HTMLButtonElement;
   private readonly clearBtn: HTMLButtonElement;
+  private readonly interruptBtn: HTMLButtonElement;
   private readonly killBtn: HTMLButtonElement;
   private readonly copyBtn: HTMLButtonElement;
+  private readonly floatWindowBtn: HTMLButtonElement | null;
   private readonly floatBtn: HTMLButtonElement | null;
   private readonly closeBtn: HTMLButtonElement | null;
   private readonly breadcrumbEl: HTMLElement;
@@ -369,6 +728,7 @@ export class TerminalWorkbenchPanel {
   private readonly runBtn: HTMLButtonElement;
 
   private enabled = false;
+  private interruptSupported = true;
   private disabledReason: string | null =
     'Local terminal execution is disabled by default. Restart cgs-server on loopback (127.0.0.1) with CGS_ENABLE_LOCAL_TERMINAL=1 to enable it.';
   private snippets: TerminalQuickSnippet[] = [...WORKBENCH_QUICK_SNIPPETS];
@@ -376,13 +736,23 @@ export class TerminalWorkbenchPanel {
   private tabOrder: string[] = [];
   private activeTabId: string | null = null;
   private activeAbortCtrls = new Map<string, AbortController>();
+  private streams = new Map<string, TerminalEventSourceLike>();
+  private streamConnected = new Set<string>();
+  private floatingHandle: FloatingWindowHandle | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight = false;
   private destroyed = false;
+  private attachedContext: TerminalAttachContext | null = null;
+  private attachedSessionId: string | null = null;
+  private attachInFlight = false;
 
   constructor(opts: TerminalWorkbenchPanelOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.eventSourceFactory =
+      opts.eventSourceFactory ??
+      ((url: string) => createAuthenticatedFetchEventSource(url, this.fetchImpl, this.apiBase));
+    this.windowManager = opts.floatingWindowManager ?? defaultFloatingWindowManager;
     this.mode = opts.mode ?? 'embedded';
     this.onNotify = opts.onNotify;
     this.onToggleFloatingDrawer = opts.onToggleFloatingDrawer;
@@ -391,6 +761,16 @@ export class TerminalWorkbenchPanel {
     this.el = document.createElement('section');
     this.el.className = `tw-panel tw-mode-${this.mode}`;
     this.el.setAttribute('aria-label', 'Science Terminal Workbench');
+    this.el.addEventListener('keydown', (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
+        const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+        const selection = typeof window !== 'undefined' ? window.getSelection?.()?.toString() ?? '' : '';
+        if (this.interruptSupported && tab?.running && !selection) {
+          ev.preventDefault();
+          void this.interruptActiveCommand();
+        }
+      }
+    });
 
     // Top bar: tabs + status + controls
     const topBar = document.createElement('div');
@@ -429,12 +809,24 @@ export class TerminalWorkbenchPanel {
     this.envBadgeEl.className = 'tw-env-badge';
     this.envBadgeEl.hidden = true;
 
+    this.interruptBtn = document.createElement('button');
+    this.interruptBtn.type = 'button';
+    this.interruptBtn.className = 'tw-btn tw-btn-warn';
+    this.interruptBtn.textContent = 'Interrupt';
+    this.interruptBtn.disabled = true;
+    this.interruptBtn.setAttribute('data-action', 'interrupt');
+    this.interruptBtn.setAttribute('data-tooltip', 'Send SIGINT (Ctrl+C) to interrupt running command');
+    this.interruptBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.interruptActiveCommand();
+    });
+
     this.killBtn = document.createElement('button');
     this.killBtn.type = 'button';
     this.killBtn.className = 'tw-btn tw-btn-danger';
     this.killBtn.textContent = 'Kill';
     this.killBtn.disabled = true;
-    this.killBtn.setAttribute('data-tooltip', 'Cancel active process group in current tab');
+    this.killBtn.setAttribute('data-tooltip', 'Force-kill (SIGKILL) active process group in current tab');
     this.killBtn.addEventListener('click', () => {
       uisfx.play('click');
       void this.killActiveCommand();
@@ -463,10 +855,31 @@ export class TerminalWorkbenchPanel {
     controls.append(
       this.statusPillEl,
       this.envBadgeEl,
+      this.interruptBtn,
       this.killBtn,
       this.clearBtn,
       this.copyBtn,
     );
+
+    if (this.mode === 'embedded') {
+      this.floatWindowBtn = document.createElement('button');
+      this.floatWindowBtn.type = 'button';
+      this.floatWindowBtn.className = 'tw-btn';
+      this.floatWindowBtn.textContent = 'Float Terminal';
+      this.floatWindowBtn.setAttribute('data-action', 'float-terminal');
+      this.floatWindowBtn.setAttribute('aria-pressed', 'false');
+      this.floatWindowBtn.setAttribute(
+        'data-tooltip',
+        'Detach terminal into a draggable, resizable floating window',
+      );
+      this.floatWindowBtn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.toggleFloatWindow();
+      });
+      controls.append(this.floatWindowBtn);
+    } else {
+      this.floatWindowBtn = null;
+    }
 
     if (this.mode === 'embedded' && this.onToggleFloatingDrawer) {
       this.floatBtn = document.createElement('button');
@@ -571,14 +984,226 @@ export class TerminalWorkbenchPanel {
     return this.tabOrder.length;
   }
 
+  isFloated(): boolean {
+    return this.floatingHandle !== null;
+  }
+
+  isStreamConnected(sessionId?: string): boolean {
+    const id = sessionId ?? this.activeTabId;
+    return id !== null && this.streamConnected.has(id);
+  }
+
+  toggleFloatWindow(): boolean {
+    if (this.destroyed) return false;
+    if (this.floatingHandle) {
+      const id = this.floatingHandle.id;
+      this.windowManager.dockWindow(id);
+      this.syncFloatButtonState(false);
+      return false;
+    }
+    const handle = this.windowManager.floatElement(this.el, {
+      id: 'terminal-workbench',
+      title: 'Science Terminal Workbench',
+      badge: 'LIVE SSE',
+      width: 760,
+      height: 520,
+      minWidth: 420,
+      minHeight: 280,
+      flushBody: true,
+      restoreOnClose: true,
+      onDock: () => {
+        this.floatingHandle = null;
+        this.syncFloatButtonState(false);
+      },
+      onClose: () => {
+        this.floatingHandle = null;
+        this.syncFloatButtonState(false);
+      },
+    });
+    this.floatingHandle = handle;
+    this.syncFloatButtonState(true);
+    this.focusInput();
+    return true;
+  }
+
+  private syncFloatButtonState(floated: boolean): void {
+    this.el.classList.toggle('is-floated', floated);
+    if (this.floatWindowBtn) {
+      this.floatWindowBtn.textContent = floated ? 'Dock Terminal' : 'Float Terminal';
+      this.floatWindowBtn.setAttribute('aria-pressed', floated ? 'true' : 'false');
+      this.floatWindowBtn.setAttribute(
+        'data-tooltip',
+        floated
+          ? 'Dock floating terminal back into the workbench pane'
+          : 'Detach terminal into a draggable, resizable floating window',
+      );
+    }
+  }
+
+  private connectSessionStream(sessionId: string): void {
+    if (this.destroyed || !this.enabled || !this.eventSourceFactory) return;
+    if (this.streams.has(sessionId)) return;
+    const tab = this.tabs.get(sessionId);
+    if (!tab) return;
+
+    const lastSeq = tab.chunks.reduce((max, c) => (c.seq > max ? c.seq : max), 0);
+    const url = `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/stream?since_seq=${lastSeq}`;
+    let es: TerminalEventSourceLike | null = null;
+    try {
+      es = this.eventSourceFactory(url);
+    } catch {
+      es = null;
+    }
+    if (!es) return;
+
+    this.streams.set(sessionId, es);
+
+    es.addEventListener('snapshot', (ev) => {
+      if (this.destroyed) return;
+      this.streamConnected.add(sessionId);
+      const raw = (ev as MessageEvent).data;
+      if (typeof raw !== 'string') return;
+      try {
+        const snap = JSON.parse(raw) as TerminalStreamSnapshotEvent;
+        const current = this.tabs.get(sessionId);
+        if (!current) return;
+        current.session.cwd = snap.cwd;
+        current.session.active_env = snap.active_env;
+        current.session.running = snap.running;
+        current.session.next_seq = Math.max(current.session.next_seq, snap.next_seq);
+        current.running = snap.running;
+        if (this.activeTabId === sessionId) {
+          this.renderAll();
+        } else {
+          this.renderTabs();
+        }
+      } catch {
+        // Ignore malformed snapshot frame
+      }
+    });
+
+    es.addEventListener('chunk', (ev) => {
+      if (this.destroyed) return;
+      this.streamConnected.add(sessionId);
+      const raw = (ev as MessageEvent).data;
+      if (typeof raw !== 'string') return;
+      try {
+        const chunk = JSON.parse(raw) as TerminalOutputChunk;
+        this.ingestStreamChunk(sessionId, chunk);
+      } catch {
+        // Ignore malformed chunk frame
+      }
+    });
+
+    es.addEventListener('status', (ev) => {
+      if (this.destroyed) return;
+      this.streamConnected.add(sessionId);
+      const raw = (ev as MessageEvent).data;
+      if (typeof raw !== 'string') return;
+      try {
+        const status = JSON.parse(raw) as TerminalStreamStatusEvent;
+        const current = this.tabs.get(sessionId);
+        if (!current) return;
+        current.session.cwd = status.cwd;
+        current.session.active_env = status.active_env;
+        current.session.running = status.running;
+        current.running = status.running;
+        if (typeof status.exit_code !== 'undefined') {
+          current.session.last_exit_code = status.exit_code;
+        }
+        current.session.next_seq = Math.max(current.session.next_seq, status.next_seq);
+        if (this.activeTabId === sessionId) {
+          this.renderAll();
+        } else {
+          this.renderTabs();
+        }
+        this.syncPolling();
+      } catch {
+        // Ignore malformed status frame
+      }
+    });
+
+    es.addEventListener('cleared', () => {
+      if (this.destroyed) return;
+      const current = this.tabs.get(sessionId);
+      if (!current) return;
+      current.chunks = [];
+      if (this.activeTabId === sessionId) {
+        this.renderOutput();
+      }
+    });
+
+    es.addEventListener('closed', () => {
+      this.disconnectSessionStream(sessionId);
+    });
+
+    es.addEventListener('error', () => {
+      this.streamConnected.delete(sessionId);
+      this.syncPolling();
+    });
+  }
+
+  private ingestStreamChunk(sessionId: string, chunk: TerminalOutputChunk): void {
+    const tab = this.tabs.get(sessionId);
+    if (!tab) return;
+    if (tab.chunks.some((c) => c.seq === chunk.seq && c.stream === chunk.stream && c.text === chunk.text)) {
+      return;
+    }
+    const optIdx = tab.chunks.findIndex(
+      (c) => c.seq === chunk.seq && c.stream === 'command' && chunk.stream === 'command',
+    );
+    if (optIdx >= 0) {
+      tab.chunks[optIdx] = chunk;
+    } else {
+      tab.chunks.push(chunk);
+      if (tab.chunks.length > MAX_UI_CHUNKS) {
+        tab.chunks.splice(0, tab.chunks.length - MAX_UI_CHUNKS);
+      }
+    }
+    tab.session.next_seq = Math.max(tab.session.next_seq, chunk.seq + 1);
+    if (this.activeTabId === sessionId) {
+      this.renderOutput();
+      this.copyBtn.disabled = !this.enabled || tab.chunks.length === 0;
+    }
+  }
+
+  private disconnectSessionStream(sessionId: string): void {
+    const es = this.streams.get(sessionId);
+    if (es) {
+      try {
+        es.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.streams.delete(sessionId);
+    }
+    this.streamConnected.delete(sessionId);
+  }
+
+  private disconnectAllStreams(): void {
+    for (const id of [...this.streams.keys()]) {
+      this.disconnectSessionStream(id);
+    }
+  }
+
+  getActiveSession(): TerminalSessionSummary | null {
+    if (!this.activeTabId) return null;
+    return this.tabs.get(this.activeTabId)?.session ?? null;
+  }
+
+  getAttachedContext(): TerminalAttachContext | null {
+    return this.attachedContext;
+  }
+
   focusInput(): void {
     if (!this.inputEl.disabled) {
       this.inputEl.focus();
     }
   }
 
-  async refresh(): Promise<void> {
+  async refresh(opts?: { autoCreateIfEmpty?: boolean }): Promise<void> {
     if (this.destroyed) return;
+    const autoCreateIfEmpty = (opts?.autoCreateIfEmpty ?? true) && !this.attachInFlight;
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
         method: 'GET',
@@ -591,6 +1216,7 @@ export class TerminalWorkbenchPanel {
       if (this.destroyed) return;
 
       this.enabled = Boolean(data.enabled);
+      this.interruptSupported = data.interrupt_supported ?? true;
       this.disabledReason = data.disabled_reason ?? null;
       if (Array.isArray(data.snippets) && data.snippets.length > 0) {
         this.snippets = data.snippets;
@@ -619,6 +1245,7 @@ export class TerminalWorkbenchPanel {
         }
         for (const id of [...this.tabOrder]) {
           if (!seen.has(id)) {
+            this.disconnectSessionStream(id);
             this.tabs.delete(id);
             this.tabOrder = this.tabOrder.filter((x) => x !== id);
           }
@@ -626,12 +1253,13 @@ export class TerminalWorkbenchPanel {
         if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
           this.activeTabId = this.tabOrder[0] ?? null;
         }
-        if (this.tabOrder.length === 0) {
+        if (this.tabOrder.length === 0 && autoCreateIfEmpty) {
           await this.createSession();
           return;
         }
         if (this.activeTabId) {
           await this.fetchSessionOutput(this.activeTabId);
+          this.connectSessionStream(this.activeTabId);
         }
       }
     } catch (err) {
@@ -644,23 +1272,109 @@ export class TerminalWorkbenchPanel {
     this.syncPolling();
   }
 
+  /**
+   * Open or focus a terminal session rooted in a worker's confined `workdir`
+   * and surface worker-specific quick inspection commands.
+   */
+  async attachToWorkdir(ctx: TerminalAttachContext): Promise<TerminalSessionSummary | null> {
+    if (this.destroyed) return null;
+    this.attachInFlight = true;
+    try {
+      const cleanCwd = ctx.cwd.trim();
+      const normalizedTarget = normalizeWorkbenchPath(cleanCwd);
+      const label =
+        ctx.label?.trim() ||
+        (ctx.workerName?.trim() ? `worker: ${ctx.workerName.trim()}` : 'Worker Shell');
+
+      this.attachedContext = {
+        ...ctx,
+        cwd: cleanCwd,
+        label,
+      };
+
+      await this.refresh({ autoCreateIfEmpty: false });
+      if (this.destroyed) return null;
+
+      if (!this.enabled) {
+        this.renderSnippets();
+        this.renderAll();
+        this.onNotify?.(
+          'Local Terminal Disabled',
+          `Restart cgs-server with ${WORKBENCH_OPT_IN_SNIPPET} to attach to ${cleanCwd || 'worker workdir'}.`,
+        );
+        return null;
+      }
+
+      // Reuse an existing session already rooted in the worker's confined workdir if present.
+      let matchedId: string | null = null;
+      if (normalizedTarget) {
+        for (const id of this.tabOrder) {
+          const tab = this.tabs.get(id);
+          if (!tab) continue;
+          if (normalizeWorkbenchPath(tab.session.cwd) === normalizedTarget) {
+            matchedId = id;
+            if (tab.session.label === label) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (matchedId) {
+        this.attachedSessionId = matchedId;
+        this.activeTabId = matchedId;
+        const tab = this.tabs.get(matchedId);
+        if (tab) {
+          this.inputEl.value = tab.historyDraft;
+        }
+        await this.fetchSessionOutput(matchedId);
+        if (this.destroyed) return null;
+        this.renderSnippets();
+        this.renderAll();
+        this.syncPolling();
+        this.focusInput();
+        const summary = this.tabs.get(matchedId)?.session ?? null;
+        if (summary) {
+          this.onNotify?.('Terminal Attached', `${summary.label} (${summary.cwd})`);
+        }
+        return summary;
+      }
+
+      const created = await this.createSession({ label, cwd: cleanCwd || undefined });
+      if (created && !this.destroyed) {
+        this.attachedSessionId = created.id;
+        this.renderSnippets();
+        this.renderAll();
+        this.focusInput();
+        this.onNotify?.('Terminal Attached', `${created.label} (${created.cwd})`);
+      }
+      return created;
+    } finally {
+      this.attachInFlight = false;
+    }
+  }
+
   pausePolling(): void {
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    this.disconnectAllStreams();
   }
 
-  private hasAnyRunningTab(): boolean {
-    for (const tab of this.tabs.values()) {
-      if (tab.running) return true;
+  private hasUnstreamedRunningTab(): boolean {
+    for (const [id, tab] of this.tabs.entries()) {
+      if (tab.running && !this.streamConnected.has(id)) return true;
     }
     return false;
   }
 
   private syncPolling(): void {
-    if (this.destroyed || !this.enabled || !this.hasAnyRunningTab()) {
-      this.pausePolling();
+    if (this.destroyed || !this.enabled || !this.hasUnstreamedRunningTab()) {
+      if (this.pollTimer !== null) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+      }
       return;
     }
     if (this.pollTimer === null) {
@@ -702,13 +1416,23 @@ export class TerminalWorkbenchPanel {
     }
   }
 
-  async createSession(label?: string): Promise<TerminalSessionSummary | null> {
+  async createSession(
+    labelOrOpts?: string | { label?: string; cwd?: string },
+  ): Promise<TerminalSessionSummary | null> {
     if (this.destroyed || !this.enabled) return null;
+    const opts = typeof labelOrOpts === 'string' ? { label: labelOrOpts } : (labelOrOpts ?? {});
+    const bodyPayload: Record<string, unknown> = { activate_env: true };
+    if (opts.label?.trim()) {
+      bodyPayload.label = opts.label.trim();
+    }
+    if (opts.cwd?.trim()) {
+      bodyPayload.cwd = opts.cwd.trim();
+    }
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(label ? { label, activate_env: true } : { activate_env: true }),
+        body: JSON.stringify(bodyPayload),
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -731,6 +1455,7 @@ export class TerminalWorkbenchPanel {
         this.tabOrder.push(summary.id);
       }
       this.activeTabId = summary.id;
+      this.connectSessionStream(summary.id);
       this.renderAll();
       this.focusInput();
       return summary;
@@ -742,6 +1467,7 @@ export class TerminalWorkbenchPanel {
 
   async closeSession(sessionId: string): Promise<void> {
     if (this.destroyed) return;
+    this.disconnectSessionStream(sessionId);
     const ctrl = this.activeAbortCtrls.get(sessionId);
     if (ctrl) {
       ctrl.abort();
@@ -763,6 +1489,7 @@ export class TerminalWorkbenchPanel {
     }
     if (this.activeTabId) {
       await this.fetchSessionOutput(this.activeTabId);
+      this.connectSessionStream(this.activeTabId);
     }
     this.renderAll();
     this.syncPolling();
@@ -776,6 +1503,8 @@ export class TerminalWorkbenchPanel {
       this.inputEl.value = tab.historyDraft;
     }
     await this.fetchSessionOutput(sessionId);
+    this.connectSessionStream(sessionId);
+    this.renderSnippets();
     this.renderAll();
     this.syncPolling();
     this.focusInput();
@@ -842,6 +1571,7 @@ export class TerminalWorkbenchPanel {
       text: command,
       timestamp_ms: Date.now(),
     });
+    this.connectSessionStream(sessionId);
     this.renderAll();
     this.syncPolling();
 
@@ -901,6 +1631,29 @@ export class TerminalWorkbenchPanel {
         this.syncPolling();
         this.focusInput();
       }
+    }
+  }
+
+  async interruptActiveCommand(): Promise<boolean> {
+    if (this.destroyed || !this.activeTabId || !this.interruptSupported) return false;
+    const sessionId = this.activeTabId;
+    try {
+      const resp = await this.fetchImpl(
+        `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/interrupt`,
+        {
+          method: 'POST',
+          headers: { Accept: 'application/json' },
+        },
+      );
+      if (!resp.ok) return false;
+      const data = (await resp.json()) as { interrupted?: boolean };
+      const interrupted = Boolean(data?.interrupted);
+      if (interrupted) {
+        this.onNotify?.('Sent SIGINT (Ctrl+C)', `Interrupted running process group in ${sessionId}`);
+      }
+      return interrupted;
+    } catch {
+      return false;
     }
   }
 
@@ -995,14 +1748,41 @@ export class TerminalWorkbenchPanel {
     }
   }
 
+  private isAttachedContextActive(): boolean {
+    if (!this.attachedContext) return false;
+    if (this.attachedSessionId && this.activeTabId === this.attachedSessionId) {
+      return true;
+    }
+    const activeTab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (!activeTab) return !this.enabled;
+    const targetCwd = normalizeWorkbenchPath(this.attachedContext.cwd);
+    return Boolean(targetCwd && normalizeWorkbenchPath(activeTab.session.cwd) === targetCwd);
+  }
+
   private renderSnippets(): void {
     this.snippetsEl.innerHTML = '';
+    const combined: Array<{ snip: TerminalQuickSnippet; isWorker: boolean }> = [];
+    const seenCmds = new Set<string>();
+    if (this.attachedContext && this.isAttachedContextActive()) {
+      for (const snip of buildWorkerInspectionSnippets(this.attachedContext)) {
+        seenCmds.add(snip.command);
+        combined.push({ snip, isWorker: true });
+      }
+    }
     for (const snip of this.snippets) {
+      if (seenCmds.has(snip.command)) continue;
+      seenCmds.add(snip.command);
+      combined.push({ snip, isWorker: false });
+    }
+    for (const { snip, isWorker } of combined) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'tw-snippet-btn';
+      btn.className = isWorker ? 'tw-snippet-btn is-worker-snippet' : 'tw-snippet-btn';
       btn.disabled = !this.enabled;
       btn.setAttribute('data-snippet-id', snip.id);
+      if (isWorker) {
+        btn.setAttribute('data-worker-snippet', 'true');
+      }
       btn.setAttribute('data-tooltip', `${snip.description} (${snip.command})`);
 
       const cat = document.createElement('span');
@@ -1082,6 +1862,21 @@ export class TerminalWorkbenchPanel {
     prefix.textContent = 'CWD';
     this.breadcrumbEl.append(prefix);
 
+    if (this.attachedContext && this.isAttachedContextActive()) {
+      const badge = document.createElement('span');
+      badge.className = 'tw-attached-worker-badge';
+      badge.setAttribute(
+        'data-tw-attached-worker',
+        this.attachedContext.workerId || this.attachedContext.workerName || 'worker',
+      );
+      badge.setAttribute(
+        'data-tooltip',
+        `Attached to worker workdir: ${this.attachedContext.cwd}`,
+      );
+      badge.textContent = `Worker: ${this.attachedContext.workerName || this.attachedContext.workerId || 'attached'}`;
+      this.breadcrumbEl.append(badge);
+    }
+
     const crumbs = buildCwdBreadcrumbs(tab.session.cwd);
     crumbs.forEach((crumb, idx) => {
       if (idx > 0 && crumb.label !== '/') {
@@ -1146,11 +1941,22 @@ export class TerminalWorkbenchPanel {
     this.statusPillEl.className = this.enabled
       ? 'tw-status-pill is-enabled'
       : 'tw-status-pill is-disabled';
+    const isLiveSse = this.activeTabId !== null && this.streamConnected.has(this.activeTabId);
     this.statusPillEl.textContent = this.enabled
       ? tab?.running
         ? 'Running'
-        : 'Ready'
+        : isLiveSse
+          ? 'Live SSE'
+          : 'Ready'
       : 'Disabled';
+    this.statusPillEl.setAttribute(
+      'data-tooltip',
+      isLiveSse
+        ? 'Real-time Server-Sent Events (SSE) output stream connected'
+        : this.enabled
+          ? 'Local terminal workbench ready'
+          : 'Local terminal workbench disabled',
+    );
 
     const envName = tab?.session.active_env;
     if (this.enabled && envName) {
@@ -1171,6 +1977,13 @@ export class TerminalWorkbenchPanel {
     }
 
     this.newTabBtn.disabled = !this.enabled;
+    this.interruptBtn.disabled = !this.enabled || !this.interruptSupported || !tab?.running;
+    this.interruptBtn.setAttribute(
+      'data-tooltip',
+      this.interruptSupported
+        ? 'Send SIGINT (Ctrl+C) to interrupt running command'
+        : 'SIGINT interrupt is not supported on this platform; use Kill instead',
+    );
     this.killBtn.disabled = !this.enabled || !tab?.running;
     this.clearBtn.disabled = !this.enabled || !tab;
     this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0;
@@ -1193,6 +2006,11 @@ export class TerminalWorkbenchPanel {
     this.unbindTablist?.();
     this.unbindTablist = null;
     this.pausePolling();
+    if (this.floatingHandle) {
+      const id = this.floatingHandle.id;
+      this.floatingHandle = null;
+      this.windowManager.closeWindow(id);
+    }
     for (const ctrl of this.activeAbortCtrls.values()) {
       ctrl.abort();
     }

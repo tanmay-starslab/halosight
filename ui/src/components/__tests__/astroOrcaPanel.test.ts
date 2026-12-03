@@ -724,16 +724,16 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     assert.ok(mountEl.querySelector('[data-orca-fork-node="voigtfit-components"]'), 'should render Replay / Fork button');
 
     // 4. Keyboard navigation: ArrowLeft moves selection to trident-cos, Escape closes drawer, Enter re-opens
-    const selectedNodeEl = mountEl.querySelector('[data-orca-node-id="voigtfit-components"]')!;
+    const selectedNodeEl = mountEl.querySelector('[data-orca-node-select="voigtfit-components"]')!;
     selectedNodeEl.dispatch('keydown', { key: 'ArrowLeft' });
     assert.equal(panel.getSelectedNodeId(), 'trident-cos');
 
-    const tridentEl = mountEl.querySelector('[data-orca-node-id="trident-cos"]')!;
+    const tridentEl = mountEl.querySelector('[data-orca-node-select="trident-cos"]')!;
     tridentEl.dispatch('keydown', { key: 'Escape' });
     assert.equal(panel.isDrawerOpen(), false);
     assert.equal(mountEl.querySelector('[data-orca-inspector-drawer]'), null);
 
-    const tridentAfterEsc = mountEl.querySelector('[data-orca-node-id="trident-cos"]')!;
+    const tridentAfterEsc = mountEl.querySelector('[data-orca-node-select="trident-cos"]')!;
     tridentAfterEsc.dispatch('keydown', { key: 'Enter' });
     assert.equal(panel.isDrawerOpen(), true);
     assert.ok(mountEl.querySelector('[data-orca-inspector-drawer]'));
@@ -1036,18 +1036,137 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     panel.mount(mountEl as unknown as HTMLElement);
     await panel.refresh();
 
-    const nodeA = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyA)[0];
+    const nodeA = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === trickyA)[0];
     assert.ok(nodeA, 'should render custom node A');
     nodeA.dispatch('keydown', { key: 'ArrowRight' });
     assert.equal(panel.getSelectedNodeId(), trickyB);
 
-    const nodeB = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyB)[0];
+    const nodeB = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === trickyB)[0];
     assert.ok(nodeB, 'should render custom node B');
     assert.equal(nodeB.focused, true, 'keyboard navigation must focus node B without CSS selector errors');
 
     nodeB.dispatch('keydown', { key: 'Escape' });
     assert.equal(panel.isDrawerOpen(), false);
-    const nodeBAfterEsc = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyB)[0];
+    const nodeBAfterEsc = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === trickyB)[0];
     assert.equal(nodeBAfterEsc.focused, true, 'Escape must restore focus to node B');
+  });
+
+  it('Wave-74E: renders rejection note/error, retries rejected node, disables cancel on failed DAG, handles non-JSON 502, and supports destroy()', async () => {
+    const dom = installFakeDom();
+    cleanupDom = dom.restore;
+
+    const failedDag: WorkflowDag = {
+      id: 'dag-w74e',
+      name: 'W74E Recovery DAG',
+      description: 'Test rejection note & retry',
+      status: 'failed',
+      worker_state: 'failed',
+      topological_order: ['n1', 'n2'],
+      ready_nodes: [],
+      execution_log: [],
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      edges: [{ from: 'n1', to: 'n2' }],
+      nodes: [
+        {
+          id: 'n1',
+          label: 'Ray',
+          tool: 'yt',
+          role: 'Worker',
+          description: 'Step 1',
+          params: {},
+          status: 'completed',
+          worker_state: 'completed',
+          input_artifacts: [],
+        },
+        {
+          id: 'n2',
+          label: 'Voigt Gate',
+          tool: 'voigtfit',
+          role: 'Fitter',
+          description: 'Step 2',
+          params: { max_components: 2 },
+          status: 'rejected',
+          worker_state: 'failed',
+          error: 'Adjust b-parameter range',
+          approval_gate: {
+            required: true,
+            prompt: 'Check components',
+            status: 'rejected',
+            decided_by: 'reviewer',
+            note: 'Adjust b-parameter range',
+          },
+          input_artifacts: [],
+        },
+      ],
+    };
+
+    const retriedDag: WorkflowDag = {
+      ...failedDag,
+      status: 'waiting_approval',
+      worker_state: 'waiting_approval',
+      nodes: [
+        failedDag.nodes[0],
+        {
+          ...failedDag.nodes[1],
+          status: 'pending_approval',
+          worker_state: 'waiting_approval',
+          error: null,
+          approval_gate: {
+            required: true,
+            prompt: 'Check components',
+            status: 'pending',
+          },
+        },
+      ],
+    };
+
+    let retryCalled = false;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/orchestrator/templates')) {
+        return new Response(JSON.stringify({ templates: [] }), { status: 200 });
+      }
+      if (url.endsWith('/api/orchestrator/dags')) {
+        return new Response(JSON.stringify({ dags: [failedDag] }), { status: 200 });
+      }
+      if (url.endsWith('/api/orchestrator/dags/dag-w74e/nodes/n2/retry') && init?.method === 'POST') {
+        retryCalled = true;
+        return new Response(JSON.stringify({ dag: retriedDag }), { status: 200 });
+      }
+      if (url.endsWith('/api/orchestrator/dags/dag-w74e/run')) {
+        return new Response('<html>502 Bad Gateway</html>', { status: 502 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const mountEl = new FakeDomElement('div');
+    const panel = new AstroOrcaPanel({ apiBase: 'http://127.0.0.1:8790', fetchImpl });
+    panel.mount(mountEl as unknown as HTMLElement);
+    await panel.refresh();
+
+    // Cancel DAG must be disabled on failed DAG (A52B-10)
+    const cancelBtn = mountEl.findAll((el) => el.getAttribute('data-orca-cancel') !== null)[0];
+    assert.equal(cancelBtn.disabled, true, 'Cancel DAG must be disabled for failed DAGs');
+
+    // Select rejected node n2 -> inspector shows error, decided_by, note, and Retry Node button (A52B-04)
+    const n2SelectBtn = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === 'n2')[0];
+    n2SelectBtn.dispatch('click');
+    const errEl = mountEl.findAll((el) => el.getAttribute('data-orca-node-error') === 'n2')[0];
+    assert.ok(errEl && errEl.textContent.includes('Adjust b-parameter range'));
+    const metaEl = mountEl.findAll((el) => el.getAttribute('data-orca-gate-decision-meta') === 'n2')[0];
+    assert.ok(metaEl && metaEl.textContent.includes('reviewer') && metaEl.textContent.includes('Adjust b-parameter range'));
+
+    // Click Retry Node -> calls POST .../retry and transitions back to pending_approval
+    await panel.retryNode('dag-w74e', 'n2');
+    assert.equal(retryCalled, true);
+    assert.equal(panel.getDags()[0].status, 'waiting_approval');
+
+    // Non-JSON 502 error is surfaced cleanly (not misreported as generic Network error)
+    await panel.runActiveDag();
+    const alertEls = mountEl.findAll((el) => el.getAttribute('role') === 'alert');
+    assert.ok(alertEls.some((el) => el.textContent.includes('502 Bad Gateway')));
+
+    panel.destroy();
   });
 });

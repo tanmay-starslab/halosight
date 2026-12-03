@@ -430,6 +430,11 @@ impl WorkerRuntimeState {
         }
     }
 
+    /// Return the isolated root directory allocated for worker slots.
+    pub fn slots_root(&self) -> &Path {
+        &self.inner.slots_root
+    }
+
     /// Resolve canonical allowed user roots for workdir and script confinement.
     pub fn allowed_roots(&self) -> Vec<PathBuf> {
         if let Some(ref forced) = self.inner.allowed_roots_override {

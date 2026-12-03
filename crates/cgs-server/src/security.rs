@@ -199,7 +199,8 @@ fn push_canonical_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candi
 ///   ONLY those configured directories (plus `cache_root` if supplied) are permitted.
 /// - Otherwise, permits `CGS_DATA_DIR`, `HALOSIGHT_DATA_DIR`, `cache_root`, the server's
 ///   current working directory, `std::env::temp_dir()`, and (when `include_user_fs_roots` is
-///   `true`, used by the interactive `/api/fs/list` file browser) `$HOME` and `/scratch/$USER`.
+///   `true`, used by the interactive file browsers and local workbench loaders) `$SCRATCH`,
+///   `$HOME`, `/scratch/$USER`, and `/tmp`.
 pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
@@ -238,6 +239,13 @@ pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool
     push_canonical_dir(&mut roots, &mut seen, std::env::temp_dir());
 
     if include_user_fs_roots {
+        if let Some(scratch_env) = std::env::var_os("SCRATCH") {
+            for p in std::env::split_paths(&scratch_env) {
+                if !p.as_os_str().is_empty() {
+                    push_canonical_dir(&mut roots, &mut seen, p);
+                }
+            }
+        }
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
@@ -253,6 +261,7 @@ pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool
                 }
             }
         }
+        push_canonical_dir(&mut roots, &mut seen, PathBuf::from("/tmp"));
     }
 
     roots
@@ -342,8 +351,9 @@ pub fn validate_confined_local_path(
 /// Remove sensitive server environment variables (API keys, auth tokens, secrets, passwords,
 /// credentials) from a child `tokio::process::Command` before spawning.
 pub fn scrub_command_secrets(cmd: &mut tokio::process::Command) {
-    for (k, _) in std::env::vars() {
-        if crate::terminal_api::should_redact_env_key(&k) {
+    for (k, _) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if crate::terminal_api::should_redact_env_key(&key_str) {
             cmd.env_remove(&k);
         }
     }

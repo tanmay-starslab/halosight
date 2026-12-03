@@ -298,7 +298,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('prevents .spectra-row-primary clipping at 1280px with overflow-x and widened 1360px compact breakpoint', () => {
-    const spectraSrc = readFileSync(resolve(process.cwd(), 'src/components/SpectraPane.ts'), 'utf8');
+    const spectraSrc = readFileSync(resolve(process.cwd(), 'src/styles/spectra-observatory.css'), 'utf8');
     const rowPrimary = extractRuleBody(spectraSrc, '.spectra-row-primary');
     assert.match(rowPrimary, /overflow-x:\s*auto;/);
     assert.match(rowPrimary, /scrollbar-width:\s*none;/);
@@ -372,7 +372,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
 
   it('allows Spectra primary toolbar to wrap cleanly and never clips scrubber or Controls toggle', () => {
     const spectraPaneTs = readFileSync(
-      resolve(process.cwd(), 'src/components/SpectraPane.ts'),
+      resolve(process.cwd(), 'src/styles/spectra-observatory.css'),
       'utf8',
     );
     const rowPrimary = extractRuleBody(spectraPaneTs, '.spectra-row-primary');

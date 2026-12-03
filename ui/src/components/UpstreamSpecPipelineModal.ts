@@ -252,13 +252,37 @@ export function buildPipelineCsv(
   return [header, ...rows].join('\n') + '\n';
 }
 
+const LATEX_ESCAPE_MAP: Record<string, string> = {
+  '\\': '\\textbackslash{}',
+  '{': '\\{',
+  '}': '\\}',
+  '&': '\\&',
+  $: '\\$',
+  '#': '\\#',
+  _: '\\_',
+  '%': '\\%',
+  '~': '\\textasciitilde{}',
+  '^': '\\textasciicircum{}',
+};
+
+export function escapeLatex(raw: string): string {
+  return raw.replace(/[\\{}&$#_%~^]/g, (ch) => LATEX_ESCAPE_MAP[ch] ?? ch);
+}
+
+function parseFiniteOr(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
 export function buildPipelineLatex(
   spectrum: LoadedSpectrumPayload,
   stepResults: Partial<Record<UpstreamStepName, RunStepResponse>>,
 ): string {
   const voigt = stepResults.voigt_fit;
   const aodm = stepResults.aodm;
-  const fname = spectrum.metadata.filename.replace(/_/g, '\\_');
+  const fname = escapeLatex(spectrum.metadata.filename);
   const lines: string[] = [
     '\\begin{deluxetable}{lcccc}',
     `\\tablecaption{Upstream Absorption Spectroscopy Measurements for ${fname}}`,
@@ -267,9 +291,10 @@ export function buildPipelineLatex(
   ];
 
   if (voigt && Array.isArray(voigt.components) && voigt.components.length > 0) {
+    const prov = escapeLatex(voigt.provenance_label);
     for (const c of voigt.components) {
       lines.push(
-        `Voigt Comp ${c.component_id} & $${c.v_center_kms.toFixed(1)} \\pm ${c.v_center_err_kms.toFixed(1)}$ & $${c.log_n.toFixed(2)} \\pm ${c.log_n_err.toFixed(2)}$ & $${c.b_kms.toFixed(1)} \\pm ${c.b_err_kms.toFixed(1)}$ & ${voigt.provenance_label} \\\\`,
+        `Voigt Comp ${c.component_id} & $${c.v_center_kms.toFixed(1)} \\pm ${c.v_center_err_kms.toFixed(1)}$ & $${c.log_n.toFixed(2)} \\pm ${c.log_n_err.toFixed(2)}$ & $${c.b_kms.toFixed(1)} \\pm ${c.b_err_kms.toFixed(1)}$ & ${prov} \\\\`,
       );
     }
   }
@@ -278,12 +303,16 @@ export function buildPipelineLatex(
     const logN = Number(aodm.summary.log_n_aodm ?? 0);
     const logNErr = Number(aodm.summary.log_n_aodm_err ?? 0);
     const v90 = Number(aodm.summary.v_90_kms ?? 0);
+    const ionEsc = escapeLatex(String(aodm.summary.ion_name ?? 'Ion'));
+    const prov = escapeLatex(aodm.provenance_label);
     lines.push(
-      `AODM (${String(aodm.summary.ion_name ?? 'Ion')}) & $${vc.toFixed(1)}$ & $${logN.toFixed(2)} \\pm ${logNErr.toFixed(2)}$ & $v_{90}=${v90.toFixed(1)}$ & ${aodm.provenance_label} \\\\`,
+      `AODM (${ionEsc}) & $${vc.toFixed(1)}$ & $${logN.toFixed(2)} \\pm ${logNErr.toFixed(2)}$ & $v_{90}=${v90.toFixed(1)}$ & ${prov} \\\\`,
     );
   }
   if (lines.length === 4) {
-    lines.push(`Spectrum Loaded & -- & -- & S/N=${spectrum.snr_median.toFixed(1)} & ${spectrum.metadata.format} \\\\`);
+    lines.push(
+      `Spectrum Loaded & -- & -- & S/N=${spectrum.snr_median.toFixed(1)} & ${escapeLatex(spectrum.metadata.format)} \\\\`,
+    );
   }
 
   lines.push('\\enddata');
@@ -794,10 +823,35 @@ export class UpstreamSpecPipelineModal {
     this.render();
   }
 
+  public openWithPath(path: string): void {
+    const trimmed = path.trim();
+    if (trimmed) {
+      this.filePath = trimmed;
+      this.activeStage = 1;
+    }
+    this.open();
+    if (trimmed) {
+      void this.loadSpectrumFromPath();
+    }
+  }
+
+  public abortPendingRequests(): void {
+    this.statusReqSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.loadReqSeq += 1;
+    this.loadAbortController?.abort();
+    this.loadAbortController = null;
+    this.stepReqSeq += 1;
+    this.stepAbortController?.abort();
+    this.stepAbortController = null;
+    this.busy = false;
+  }
+
   public close(): void {
+    this.abortPendingRequests();
     if (!this.openState) return;
     this.openState = false;
-    this.abortPendingRequests();
     this.el.classList.add('hidden');
     this.el.setAttribute('aria-hidden', 'true');
     this.focusTrap.deactivate();
@@ -811,19 +865,6 @@ export class UpstreamSpecPipelineModal {
     this.focusTrap.destroy();
     this.el.remove();
     this.domBuilt = false;
-  }
-
-  private abortPendingRequests(): void {
-    this.statusReqSeq += 1;
-    this.statusAbortController?.abort();
-    this.statusAbortController = null;
-    this.loadReqSeq += 1;
-    this.loadAbortController?.abort();
-    this.loadAbortController = null;
-    this.stepReqSeq += 1;
-    this.stepAbortController?.abort();
-    this.stepAbortController = null;
-    this.busy = false;
   }
 
   private buildDom(): void {
@@ -1140,8 +1181,9 @@ export class UpstreamSpecPipelineModal {
       const info = this.statusData?.packages?.[name];
       const installed = Boolean(info?.installed);
       const ver = installed ? info?.version || 'ok' : 'preview';
-      return `<div class="usp-pkg-chip ${installed ? 'installed' : 'missing'}" data-tooltip="${info?.role ?? name} (${info?.pip_install ?? `pip install ${name}`})">
-        <span>${name}</span><span>${ver}</span>
+      const tip = `${info?.role ?? name} (${info?.pip_install ?? `pip install ${name}`})`;
+      return `<div class="usp-pkg-chip ${installed ? 'installed' : 'missing'}" data-tooltip="${this.escapeAttr(tip)}">
+        <span>${this.escapeHtml(name)}</span><span>${this.escapeHtml(ver)}</span>
       </div>`;
     }).join('');
 
@@ -1273,6 +1315,20 @@ export class UpstreamSpecPipelineModal {
               <input id="usp-fwhm" class="usp-input" type="number" step="1" min="0" max="250" value="${this.fwhmKms}" />
             </div>
           </div>
+          ${
+            this.selectedFitStep === 'trident_ray'
+              ? `<div class="usp-row-2">
+            <div class="usp-field">
+              <label for="usp-trident-logn">Trident log<sub>10</sub>(N / cm<sup>-2</sup>)</label>
+              <input id="usp-trident-logn" class="usp-input" type="number" step="0.1" min="5" max="25" value="${this.tridentLogN}" />
+            </div>
+            <div class="usp-field">
+              <label for="usp-trident-b">Trident Doppler b (km/s)</label>
+              <input id="usp-trident-b" class="usp-input" type="number" step="1" min="0.5" max="1000" value="${this.tridentBKms}" />
+            </div>
+          </div>`
+              : ''
+          }
           <div class="usp-btn-row">
             <button type="button" class="usp-btn usp-btn-primary" id="usp-run-fit" ${this.busy ? 'disabled' : ''}
               data-tooltip="Execute selected upstream spectroscopy fitting step">Run Fitting Step</button>
@@ -1319,29 +1375,29 @@ export class UpstreamSpecPipelineModal {
     });
     const orderEl = sb.querySelector<HTMLInputElement>('#usp-order');
     orderEl?.addEventListener('change', () => {
-      this.polyOrder = Math.max(0, Math.min(9, Number(orderEl.value) || 3));
+      this.polyOrder = Math.max(0, Math.min(9, Math.round(parseFiniteOr(orderEl.value, 3))));
     });
     const sigLowEl = sb.querySelector<HTMLInputElement>('#usp-sig-low');
     sigLowEl?.addEventListener('change', () => {
-      this.sigmaLow = Math.max(0.5, Number(sigLowEl.value) || 2.0);
+      this.sigmaLow = Math.max(0.5, parseFiniteOr(sigLowEl.value, 2.0));
     });
     const sigHighEl = sb.querySelector<HTMLInputElement>('#usp-sig-high');
     sigHighEl?.addEventListener('change', () => {
-      this.sigmaHigh = Math.max(0.5, Number(sigHighEl.value) || 3.0);
+      this.sigmaHigh = Math.max(0.5, parseFiniteOr(sigHighEl.value, 3.0));
     });
     sb.querySelector('#usp-run-cont')?.addEventListener('click', () => void this.runPipelineStep('continuum_fit'));
 
     const zEl = sb.querySelector<HTMLInputElement>('#usp-zabs');
     zEl?.addEventListener('change', () => {
-      this.zAbs = Number(zEl.value) || 0;
+      this.zAbs = parseFiniteOr(zEl.value, 0);
     });
     const snrEl = sb.querySelector<HTMLInputElement>('#usp-snr-thresh');
     snrEl?.addEventListener('change', () => {
-      this.snrThreshold = Math.max(1, Number(snrEl.value) || 3.0);
+      this.snrThreshold = Math.max(1, parseFiniteOr(snrEl.value, 3.0));
     });
     const tolEl = sb.querySelector<HTMLInputElement>('#usp-vel-tol');
     tolEl?.addEventListener('change', () => {
-      this.velTolKms = Math.max(10, Number(tolEl.value) || 150.0);
+      this.velTolKms = Math.max(10, parseFiniteOr(tolEl.value, 150.0));
     });
     sb.querySelector('#usp-run-lineid')?.addEventListener('click', () => void this.runPipelineStep('line_id'));
 
@@ -1350,6 +1406,7 @@ export class UpstreamSpecPipelineModal {
       const v = fitMethodEl.value;
       if (v === 'voigt_fit' || v === 'aodm' || v === 'trident_ray' || v === 'pianist_ew') {
         this.selectedFitStep = v;
+        this.renderSidebar();
       }
     });
     const ionEl = sb.querySelector<HTMLInputElement>('#usp-ion');
@@ -1358,31 +1415,39 @@ export class UpstreamSpecPipelineModal {
     });
     const rwEl = sb.querySelector<HTMLInputElement>('#usp-rest-wave');
     rwEl?.addEventListener('change', () => {
-      this.restWaveA = Math.max(1, Number(rwEl.value) || 1031.9261);
+      this.restWaveA = Math.max(1, parseFiniteOr(rwEl.value, 1031.9261));
     });
     const fEl = sb.querySelector<HTMLInputElement>('#usp-fosc');
     fEl?.addEventListener('change', () => {
-      this.fOsc = Math.max(1e-6, Number(fEl.value) || 0.13254);
+      this.fOsc = Math.max(1e-6, parseFiniteOr(fEl.value, 0.13254));
     });
     const zFitEl = sb.querySelector<HTMLInputElement>('#usp-zabs-fit');
     zFitEl?.addEventListener('change', () => {
-      this.zAbs = Number(zFitEl.value) || 0;
+      this.zAbs = parseFiniteOr(zFitEl.value, 0);
     });
     const vminEl = sb.querySelector<HTMLInputElement>('#usp-vmin');
     vminEl?.addEventListener('change', () => {
-      this.vMinKms = Number(vminEl.value) || -150;
+      this.vMinKms = parseFiniteOr(vminEl.value, -150);
     });
     const vmaxEl = sb.querySelector<HTMLInputElement>('#usp-vmax');
     vmaxEl?.addEventListener('change', () => {
-      this.vMaxKms = Number(vmaxEl.value) || 150;
+      this.vMaxKms = parseFiniteOr(vmaxEl.value, 150);
     });
     const nCompEl = sb.querySelector<HTMLInputElement>('#usp-ncomp');
     nCompEl?.addEventListener('change', () => {
-      this.nComponents = Math.max(1, Math.min(3, Number(nCompEl.value) || 1));
+      this.nComponents = Math.max(1, Math.min(3, Math.round(parseFiniteOr(nCompEl.value, 1))));
     });
     const fwhmEl = sb.querySelector<HTMLInputElement>('#usp-fwhm');
     fwhmEl?.addEventListener('change', () => {
-      this.fwhmKms = Math.max(0, Math.min(250, Number(fwhmEl.value) || 17));
+      this.fwhmKms = Math.max(0, Math.min(250, parseFiniteOr(fwhmEl.value, 17)));
+    });
+    const triLogNEl = sb.querySelector<HTMLInputElement>('#usp-trident-logn');
+    triLogNEl?.addEventListener('change', () => {
+      this.tridentLogN = Math.max(5, Math.min(25, parseFiniteOr(triLogNEl.value, 14.3)));
+    });
+    const triBEl = sb.querySelector<HTMLInputElement>('#usp-trident-b');
+    triBEl?.addEventListener('change', () => {
+      this.tridentBKms = Math.max(0.5, Math.min(1000, parseFiniteOr(triBEl.value, 25.0)));
     });
     sb.querySelector('#usp-run-fit')?.addEventListener('click', () => void this.runPipelineStep(this.selectedFitStep));
 
@@ -1575,15 +1640,55 @@ export class UpstreamSpecPipelineModal {
     const botTop = padT + topH + gap;
     const botH = h - padB - botTop;
 
-    const xMin = Math.min(...xVals);
-    const xMax = Math.max(...xVals);
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    for (let i = 0; i < xVals.length; i++) {
+      const v = xVals[i];
+      if (Number.isFinite(v)) {
+        if (v < xMin) xMin = v;
+        if (v > xMax) xMax = v;
+      }
+    }
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax)) {
+      xMin = 0;
+      xMax = 1;
+    }
     const xSpan = Math.max(xMax - xMin, 1e-6);
 
-    const yMin = Math.min(...dataFlux, ...modelFlux) * 0.92;
-    const yMax = Math.max(...dataFlux, ...modelFlux) * 1.08;
+    let rawYMin = Infinity;
+    let rawYMax = -Infinity;
+    for (let i = 0; i < dataFlux.length; i++) {
+      const v = dataFlux[i];
+      if (Number.isFinite(v)) {
+        if (v < rawYMin) rawYMin = v;
+        if (v > rawYMax) rawYMax = v;
+      }
+    }
+    for (let i = 0; i < modelFlux.length; i++) {
+      const v = modelFlux[i];
+      if (Number.isFinite(v)) {
+        if (v < rawYMin) rawYMin = v;
+        if (v > rawYMax) rawYMax = v;
+      }
+    }
+    if (!Number.isFinite(rawYMin) || !Number.isFinite(rawYMax)) {
+      rawYMin = 0;
+      rawYMax = 1;
+    }
+    const yPad = 0.08 * Math.max(rawYMax - rawYMin, 1e-6);
+    const yMin = rawYMin - yPad;
+    const yMax = rawYMax + yPad;
     const ySpan = Math.max(yMax - yMin, 1e-6);
 
-    const rMax = Math.max(0.08, ...residual.map((r) => Math.abs(r)), ...dataErr.map((e) => e * 2));
+    let rMax = 0.08;
+    for (let i = 0; i < residual.length; i++) {
+      const a = Math.abs(residual[i]);
+      if (Number.isFinite(a) && a > rMax) rMax = a;
+    }
+    for (let i = 0; i < dataErr.length; i++) {
+      const e2 = Math.abs(dataErr[i]) * 2;
+      if (Number.isFinite(e2) && e2 > rMax) rMax = e2;
+    }
 
     const mapX = (x: number) => padL + ((x - xMin) / xSpan) * plotW;
     const mapYTop = (y: number) => padT + topH - ((y - yMin) / ySpan) * topH;

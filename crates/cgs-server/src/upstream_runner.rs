@@ -32,6 +32,12 @@ use crate::{resolve_python_executable, security, AppState};
 
 /// Maximum concurrently executing upstream Python jobs.
 pub const MAX_CONCURRENT_UPSTREAM_JOBS: usize = 4;
+/// Maximum active (queued + running) upstream jobs allowed before rejecting with 429.
+pub const MAX_QUEUED_UPSTREAM_JOBS: usize = 32;
+/// Maximum concurrently executing `GET /api/upstream/inspect` introspections.
+pub const MAX_CONCURRENT_UPSTREAM_INSPECTS: usize = 4;
+/// Maximum wait seconds to acquire an inspect semaphore permit before returning 429.
+const INSPECT_SEM_WAIT_SECS: u64 = 2;
 /// Maximum stored job records in memory (oldest terminal jobs evicted first).
 pub const MAX_STORED_UPSTREAM_JOBS: usize = 128;
 /// Maximum retained tail bytes per stream (stdout / stderr) per job.
@@ -223,6 +229,7 @@ pub struct UpstreamRunnerState {
     jobs: Arc<RwLock<HashMap<String, UpstreamJobRecord>>>,
     job_order: Arc<Mutex<VecDeque<String>>>,
     concurrency_sem: Arc<Semaphore>,
+    inspect_sem: Arc<Semaphore>,
     next_job_seq: Arc<AtomicU64>,
     artifacts_root: PathBuf,
     /// Optional script override (used by unit tests for deterministic execution/cancellation).
@@ -235,6 +242,7 @@ impl UpstreamRunnerState {
             jobs: Arc::new(RwLock::new(HashMap::new())),
             job_order: Arc::new(Mutex::new(VecDeque::new())),
             concurrency_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_JOBS)),
+            inspect_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM_INSPECTS)),
             next_job_seq: Arc::new(AtomicU64::new(1)),
             artifacts_root: cache_dir.join("upstream_jobs"),
             script_override: Arc::new(RwLock::new(None)),
@@ -254,30 +262,35 @@ impl UpstreamRunnerState {
         format!("upjob-{ts}-{seq}")
     }
 
-    fn insert_job(&self, record: UpstreamJobRecord) {
+    fn try_insert_job(&self, record: UpstreamJobRecord) -> Result<(), (StatusCode, String)> {
         let job_id = record.job_id.clone();
-        if let Ok(mut jobs) = self.jobs.write() {
-            jobs.insert(job_id.clone(), record);
+        let mut jobs = self.jobs.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Upstream job store lock poisoned".to_string(),
+            )
+        })?;
+        let active_count = jobs.values().filter(|r| !r.status.is_terminal()).count();
+        if active_count >= MAX_QUEUED_UPSTREAM_JOBS {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "Upstream job queue is full ({active_count}/{MAX_QUEUED_UPSTREAM_JOBS} active jobs); wait for running jobs to finish or cancel queued jobs"
+                ),
+            ));
         }
+        jobs.insert(job_id.clone(), record);
         let mut evicted_ids: Vec<String> = Vec::new();
         if let Ok(mut order) = self.job_order.lock() {
             order.push_back(job_id);
             while order.len() > MAX_STORED_UPSTREAM_JOBS {
                 // Evict the oldest terminal job if available; otherwise leave active jobs intact.
-                let evict_idx = {
-                    let jobs_guard = self.jobs.read().ok();
-                    order.iter().position(|id| {
-                        jobs_guard
-                            .as_ref()
-                            .and_then(|g| g.get(id))
-                            .is_none_or(|r| r.status.is_terminal())
-                    })
-                };
+                let evict_idx = order
+                    .iter()
+                    .position(|id| jobs.get(id).is_none_or(|r| r.status.is_terminal()));
                 if let Some(idx) = evict_idx {
                     if let Some(evicted_id) = order.remove(idx) {
-                        if let Ok(mut jobs) = self.jobs.write() {
-                            jobs.remove(&evicted_id);
-                        }
+                        jobs.remove(&evicted_id);
                         evicted_ids.push(evicted_id);
                     }
                 } else {
@@ -285,6 +298,7 @@ impl UpstreamRunnerState {
                 }
             }
         }
+        drop(jobs);
         // Best-effort disk cleanup for auto-created artifact directories of evicted terminal jobs.
         if !evicted_ids.is_empty() {
             if let Ok(root_canon) = std::fs::canonicalize(&self.artifacts_root) {
@@ -298,6 +312,7 @@ impl UpstreamRunnerState {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn list_jobs(&self) -> Vec<UpstreamJobSnapshot> {
@@ -560,13 +575,73 @@ pub fn allowed_upstream_data_roots(cache_root: Option<&Path>) -> Vec<PathBuf> {
     roots
 }
 
+/// Returns `true` if `canon` points into a sensitive hidden directory or credential file
+/// under `$HOME` (e.g. `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gcloud`).
+fn is_sensitive_home_path(canon: &Path) -> bool {
+    const SENSITIVE_HOME_ENTRIES: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".netrc",
+        ".docker",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".my.cnf",
+        ".env",
+        ".azure",
+        ".boto",
+        ".s3cfg",
+        ".vault-token",
+    ];
+    let Ok(home_str) = std::env::var("HOME") else {
+        return false;
+    };
+    let trimmed = home_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(canon_home) = std::fs::canonicalize(trimmed) else {
+        return false;
+    };
+    let Ok(rel) = canon.strip_prefix(&canon_home) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    let first_str = first.as_os_str().to_string_lossy();
+    if SENSITIVE_HOME_ENTRIES.contains(&first_str.as_ref()) {
+        return true;
+    }
+    if first_str == ".config" {
+        if let Some(second) = comps.next() {
+            let second_str = second.as_os_str().to_string_lossy();
+            if matches!(second_str.as_ref(), "gcloud" | "gh" | "aws" | "stripe") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Validate and confine a user-supplied local path to `allowed_roots`.
 pub fn validate_upstream_local_path(
     raw: &str,
     allowed_roots: &[PathBuf],
     must_be_dir: bool,
 ) -> Result<PathBuf, (StatusCode, String)> {
-    let expanded = security::sanitize_and_expand_local_path(raw, true)
+    let trimmed = raw.trim();
+    if trimmed.starts_with('~') && trimmed != "~" && !trimmed.starts_with("~/") {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Access denied: tilde paths for other users are not permitted".to_string(),
+        ));
+    }
+    let expanded = security::sanitize_and_expand_local_path(trimmed, true)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let label = security::sanitized_path_label(&expanded);
     let canon = std::fs::canonicalize(&expanded)
@@ -575,6 +650,12 @@ pub fn validate_upstream_local_path(
         return Err((
             StatusCode::FORBIDDEN,
             format!("Access denied: '{label}' is outside allowed user data roots"),
+        ));
+    }
+    if is_sensitive_home_path(&canon) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Access denied: '{label}' is in a restricted sensitive location"),
         ));
     }
     if must_be_dir && !canon.is_dir() {
@@ -713,9 +794,7 @@ fn validate_confined_output_kwarg(key: &str, raw: &str) -> Result<String, (Statu
     }
     if trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || trimmed == "~"
-        || trimmed.starts_with("~/")
-        || trimmed.starts_with("~\\")
+        || trimmed.starts_with('~')
         || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
     {
         return Err((
@@ -740,16 +819,6 @@ fn validate_confined_output_kwarg(key: &str, raw: &str) -> Result<String, (Statu
         }
     }
     Ok(trimmed.to_string())
-}
-
-fn looks_like_system_abs_path(s: &str) -> bool {
-    const SYSTEM_PREFIXES: &[&str] = &[
-        "/etc", "/proc", "/sys", "/root", "/var", "/usr", "/bin", "/sbin", "/dev", "/home",
-        "/Users", "/scratch", "/tmp", "/opt", "/mnt", "/media", "/boot", "/lib", "/run",
-    ];
-    SYSTEM_PREFIXES
-        .iter()
-        .any(|pfx| s == *pfx || s.starts_with(&format!("{pfx}/")))
 }
 
 fn confine_kwargs_value(
@@ -812,12 +881,22 @@ fn confine_kwargs_value(
                     "Path traversal ('..') is not permitted in kwargs".to_string(),
                 ));
             }
-            if trimmed == "~" || trimmed.starts_with("~/") {
-                let canon = validate_upstream_local_path(trimmed, allowed_roots, false)?;
-                *s = canon.to_string_lossy().to_string();
+            if trimmed.starts_with('~') {
+                if trimmed == "~" || trimmed.starts_with("~/") {
+                    let canon = validate_upstream_local_path(trimmed, allowed_roots, false)?;
+                    *s = canon.to_string_lossy().to_string();
+                } else {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Access denied: tilde paths for other users are not permitted in kwargs"
+                            .to_string(),
+                    ));
+                }
             } else if trimmed.starts_with('/') {
                 if let Ok(canon) = std::fs::canonicalize(trimmed) {
-                    if !security::is_within_allowed_roots(&canon, allowed_roots) {
+                    if !security::is_within_allowed_roots(&canon, allowed_roots)
+                        || is_sensitive_home_path(&canon)
+                    {
                         let label = security::sanitized_path_label(&canon);
                         return Err((
                             StatusCode::FORBIDDEN,
@@ -825,11 +904,13 @@ fn confine_kwargs_value(
                         ));
                     }
                     *s = canon.to_string_lossy().to_string();
-                } else if looks_like_system_abs_path(trimmed) {
+                } else {
                     let label = security::sanitized_path_label(Path::new(trimmed));
                     return Err((
                         StatusCode::FORBIDDEN,
-                        format!("Access denied: '{label}' is outside allowed user data roots"),
+                        format!(
+                            "Access denied: absolute path '{label}' does not exist or is outside allowed user data roots"
+                        ),
                     ));
                 }
             }
@@ -1115,7 +1196,9 @@ pub(crate) async fn upstream_run_handler(
         cancel_requested: cancel_requested.clone(),
         cancel_notify: cancel_notify.clone(),
     };
-    runner.insert_job(record);
+    if let Err((code, msg)) = runner.try_insert_job(record) {
+        return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+    }
 
     let spawn_job_id = job_id.clone();
     tokio::spawn(async move {
@@ -1143,6 +1226,65 @@ pub(crate) async fn upstream_run_handler(
         }),
     )
         .into_response()
+}
+
+/// Strip sensitive server credentials and API keys from spawned Python subprocesses
+/// while preserving scientific/HPC runtime environment variables (`PATH`, `HOME`,
+/// `VIRTUAL_ENV`, `CONDA_PREFIX`, `LD_LIBRARY_PATH`, `TMPDIR`, etc.).
+fn configure_sanitized_python_env(cmd: &mut Command) {
+    const EXPLICIT_SENSITIVE_VARS: &[&str] = &[
+        "CGS_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "HF_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "TNG_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AZURE_CLIENT_SECRET",
+        "GCP_SERVICE_ACCOUNT",
+    ];
+    for var in EXPLICIT_SENSITIVE_VARS {
+        cmd.env_remove(var);
+    }
+    for (k, _) in std::env::vars() {
+        let upper = k.to_ascii_uppercase();
+        if upper.contains("SECRET")
+            || upper.contains("TOKEN")
+            || upper.contains("PASSWORD")
+            || upper.contains("API_KEY")
+            || upper.contains("PRIVATE_KEY")
+            || upper.contains("CREDENTIAL")
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("PYTHONUNBUFFERED", "1");
+}
+
+/// Terminate the child's entire Unix process group (when spawned with `process_group(0)`)
+/// and reap the child process so no orphaned grandchildren or zombie processes remain.
+async fn kill_child_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: Sends SIGKILL (9) to the isolated process group (-pid) created
+            // via `Command::process_group(0)` for this child process.
+            unsafe {
+                let _ = kill(-(pid as i32), 9);
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1221,6 +1363,9 @@ async fn execute_upstream_job(
     if let Ok(joined_roots) = std::env::join_paths(&allowed_roots) {
         cmd.env("CGS_ALLOWED_ROOTS", joined_roots);
     }
+    configure_sanitized_python_env(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.current_dir(&output_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1280,13 +1425,22 @@ async fn execute_upstream_job(
     };
 
     if let Some(h) = stdout_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        let abort_h = h.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), h).await.is_err() {
+            abort_h.abort();
+        }
     }
     if let Some(h) = stderr_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+        let abort_h = h.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), h).await.is_err() {
+            abort_h.abort();
+        }
     }
 
-    let artifacts = collect_job_artifacts(&output_dir);
+    let output_dir_for_scan = output_dir.clone();
+    let artifacts = tokio::task::spawn_blocking(move || collect_job_artifacts(&output_dir_for_scan))
+        .await
+        .unwrap_or_default();
 
     match wait_outcome {
         Ok(exit_status) => {
@@ -1344,19 +1498,27 @@ async fn stream_pipe_to_job<R: AsyncRead + Unpin>(
 
 fn collect_job_artifacts(output_dir: &Path) -> Vec<String> {
     let mut files = Vec::new();
-    let Ok(rd) = std::fs::read_dir(output_dir) else {
+    let Ok(canon_output_dir) = std::fs::canonicalize(output_dir) else {
+        return files;
+    };
+    let Ok(rd) = std::fs::read_dir(&canon_output_dir) else {
         return files;
     };
     for entry in rd.flatten() {
         if files.len() >= MAX_JOB_ARTIFACTS {
             break;
         }
+        // Skip symlinks explicitly and verify canonical path stays within canon_output_dir.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_file() {
-            if let Ok(canon) = std::fs::canonicalize(&path) {
+        if let Ok(canon) = std::fs::canonicalize(&path) {
+            if canon.starts_with(&canon_output_dir) && canon.is_file() {
                 files.push(canon.to_string_lossy().to_string());
-            } else {
-                files.push(path.to_string_lossy().to_string());
             }
         }
     }
@@ -1431,6 +1593,19 @@ pub(crate) async fn upstream_inspect_handler(
     State(state): State<AppState>,
     Query(query): Query<UpstreamInspectQuery>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+                "security_mode": "blocked-non-loopback"
+            })),
+        )
+            .into_response();
+    }
+
     let module = match validate_upstream_module(&query.module) {
         Ok(m) => m,
         Err(msg) => {
@@ -1462,18 +1637,48 @@ pub(crate) async fn upstream_inspect_handler(
         None
     };
 
+    let _inspect_permit = match tokio::time::timeout(
+        Duration::from_secs(INSPECT_SEM_WAIT_SECS),
+        state.upstream_runner.inspect_sem.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "Upstream introspector concurrency limit reached; retry shortly"
+                })),
+            )
+                .into_response();
+        }
+    };
+
     let script_override = state
         .upstream_runner
         .script_override
         .read()
         .ok()
         .and_then(|g| g.clone());
-    let script_path = match locate_inspect_script(script_override.as_deref()) {
-        Ok(p) => p,
-        Err(msg) => {
+    let script_path = match tokio::task::spawn_blocking(move || {
+        locate_inspect_script(script_override.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(msg)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "ok": false, "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": format!("Introspector setup error: {e}") })),
             )
                 .into_response();
         }
@@ -1492,6 +1697,9 @@ pub(crate) async fn upstream_inspect_handler(
     if let Some(max_s) = query.max_symbols {
         cmd.arg("--max-symbols").arg(max_s.clamp(1, 500).to_string());
     }
+    configure_sanitized_python_env(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1514,8 +1722,8 @@ pub(crate) async fn upstream_inspect_handler(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
-    let run_fut = async move {
-        let stdout_task = tokio::spawn(async move {
+    let result = tokio::time::timeout(Duration::from_secs(INSPECT_TIMEOUT_SECS), async {
+        let read_stdout = async {
             let mut out = Vec::new();
             if let Some(ref mut r) = stdout_pipe {
                 let _ = r
@@ -1524,21 +1732,23 @@ pub(crate) async fn upstream_inspect_handler(
                     .await;
             }
             out
-        });
-        let stderr_task = tokio::spawn(async move {
+        };
+        let read_stderr = async {
             let mut err = Vec::new();
             if let Some(ref mut r) = stderr_pipe {
                 let _ = r.take(65536).read_to_end(&mut err).await;
             }
             err
-        });
-        let status = child.wait().await?;
-        let stdout_bytes = stdout_task.await.unwrap_or_default();
-        let stderr_bytes = stderr_task.await.unwrap_or_default();
-        Ok::<_, std::io::Error>((status, stdout_bytes, stderr_bytes))
-    };
+        };
+        let (status_res, stdout_bytes, stderr_bytes) =
+            tokio::join!(child.wait(), read_stdout, read_stderr);
+        status_res.map(|status| (status, stdout_bytes, stderr_bytes))
+    })
+    .await;
 
-    let result = tokio::time::timeout(Duration::from_secs(INSPECT_TIMEOUT_SECS), run_fut).await;
+    if result.is_err() {
+        kill_child_process_group(&mut child).await;
+    }
     match result {
         Err(_) => (
             StatusCode::GATEWAY_TIMEOUT,
@@ -2374,7 +2584,7 @@ else:
             cancel_notify: Arc::new(Notify::new()),
         };
 
-        runner.insert_job(make_rec(first_id.clone()));
+        runner.try_insert_job(make_rec(first_id.clone())).unwrap();
         assert!(first_dir.is_dir());
 
         // Fill past MAX_STORED_UPSTREAM_JOBS to trigger eviction of `first_id`
@@ -2382,7 +2592,7 @@ else:
             let id = format!("upjob-evict-{i}");
             let dir = artifacts_root.join(&id);
             std::fs::create_dir_all(&dir).unwrap();
-            runner.insert_job(make_rec(id));
+            runner.try_insert_job(make_rec(id)).unwrap();
         }
 
         assert!(
@@ -2399,6 +2609,111 @@ else:
                 .is_dir(),
             "newest job artifact directory must remain on disk"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_inspect_enforces_execution_policy() {
+        let tmp = make_test_dir("http-inspect-policy");
+        let mut protected_state = AppState::new(tmp.join("ui"), tmp.clone());
+        protected_state.notebook = crate::jupyter_bridge::NotebookBridgeState::new()
+            .with_token_protected(true);
+        let protected_app = crate::build_router(protected_state);
+
+        if std::env::var("CGS_ALLOW_LOCAL_PYTHON").ok().as_deref() != Some("1") {
+            let resp = protected_app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/upstream/inspect?module=rebound")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let body = read_json_body(resp).await;
+            assert_eq!(body["security_mode"], "blocked-non-loopback");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn kwargs_confinement_blocks_nonexistent_abs_paths_tilde_users_and_symlink_artifacts() {
+        let tmp = make_test_dir("kwargs-hardening");
+        let roots = vec![std::fs::canonicalize(&tmp).unwrap()];
+
+        // Non-existent absolute paths outside the old 19-prefix denylist must be rejected
+        for bad_abs in ["/srv/evil.h5", "/data/out.fits", "/app/secret.py", "/workspace/x"] {
+            let mut kw = serde_json::json!({ "out": bad_abs });
+            let err = validate_upstream_kwargs_paths(&mut kw, &roots).unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "expected {bad_abs} to be rejected");
+        }
+
+        // ~otheruser/... tilde forms must be rejected in both output and arbitrary kwargs
+        for (key, val) in [("output_file", "~root/.ssh/authorized_keys"), ("custom", "~otheruser/secret")] {
+            let mut kw = serde_json::json!({ key: val });
+            let err = validate_upstream_kwargs_paths(&mut kw, &roots).unwrap_err();
+            assert_eq!(err.0, StatusCode::FORBIDDEN, "expected {key}={val} to be rejected");
+        }
+
+        // Queue cap enforcement
+        let runner = UpstreamRunnerState::new(tmp.clone());
+        for i in 0..MAX_QUEUED_UPSTREAM_JOBS {
+            let rec = UpstreamJobRecord {
+                job_id: format!("q-{i}"),
+                module: "yt".to_string(),
+                method: "load".to_string(),
+                status: UpstreamJobStatus::Queued,
+                progress: 0.0,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                started_instant: Instant::now(),
+                final_elapsed_ms: None,
+                exit_code: None,
+                error: None,
+                dataset_path: None,
+                artifacts: Vec::new(),
+                created_at_ms: now_epoch_ms(),
+                finished_at_ms: None,
+                cancel_requested: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(Notify::new()),
+            };
+            runner.try_insert_job(rec).expect("within queue cap");
+        }
+        let overflow_rec = UpstreamJobRecord {
+            job_id: "q-overflow".to_string(),
+            module: "yt".to_string(),
+            method: "load".to_string(),
+            status: UpstreamJobStatus::Queued,
+            progress: 0.0,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            started_instant: Instant::now(),
+            final_elapsed_ms: None,
+            exit_code: None,
+            error: None,
+            dataset_path: None,
+            artifacts: Vec::new(),
+            created_at_ms: now_epoch_ms(),
+            finished_at_ms: None,
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+        };
+        let err = runner.try_insert_job(overflow_rec).unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+
+        // Symlink escape in collect_job_artifacts must be skipped
+        let job_out = tmp.join("job_out");
+        std::fs::create_dir_all(&job_out).unwrap();
+        let legit = job_out.join("legit.json");
+        std::fs::write(&legit, b"{}").unwrap();
+        #[cfg(unix)]
+        if Path::new("/etc/hosts").is_file() {
+            std::os::unix::fs::symlink("/etc/hosts", job_out.join("escape.txt")).unwrap();
+        }
+        let arts = collect_job_artifacts(&job_out);
+        assert_eq!(arts.len(), 1);
+        assert!(arts[0].ends_with("legit.json"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

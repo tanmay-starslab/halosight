@@ -860,7 +860,10 @@ describe('FloatingWindowManager accessibility, wiring, and UI invariant complian
     assert.ok(fwSrc.includes("halosight-window-sync"), 'FloatingWindowManager must use halosight-window-sync channel');
     assert.ok(labsSrc.includes('data-action="float-toolkit"'), 'LabsHubModal must wire Float Window button');
     assert.ok(labsSrc.includes('Float Window'), 'LabsHubModal must label Float Window action');
-    assert.ok(mainSrc.includes("import './styles/floating-windows.css';"), 'main.ts must import floating-windows.css');
+    assert.ok(
+      fwSrc.includes("import '../styles/floating-windows.css';"),
+      'FloatingWindowManager.ts must lazy-import floating-windows.css',
+    );
     assert.ok(mainSrc.includes('onFloatToolkit'), 'main.ts must wire onFloatToolkit into LabsHubModal');
   });
 });

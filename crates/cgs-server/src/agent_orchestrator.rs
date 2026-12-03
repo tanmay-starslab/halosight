@@ -10,16 +10,17 @@
 //! - Three built-in astrophysics starter pipeline templates.
 
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Deref;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,10 @@ use crate::AppState;
 const MAX_DAGS_STORED: usize = 64;
 const MAX_NODES_PER_DAG: usize = 64;
 const MAX_EDGES_PER_DAG: usize = 256;
+const MAX_NODE_ID_LEN: usize = 64;
+const MAX_SHORT_FIELD_LEN: usize = 256;
+const MAX_TEXT_FIELD_LEN: usize = 2048;
+const MAX_NODE_PARAMS_BYTES: usize = 16 * 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -101,12 +106,57 @@ pub struct NodeArtifact {
     pub produced_at_ms: u64,
 }
 
+/// Reference-counted wrapper around [`NodeArtifact`] to avoid O(E) deep cloning
+/// of artifact payloads across downstream DAG edges and `GET /api/orchestrator/dags`.
+#[derive(Debug, Clone)]
+pub struct SharedArtifact(pub Arc<NodeArtifact>);
+
+impl SharedArtifact {
+    pub fn new(artifact: NodeArtifact) -> Self {
+        Self(Arc::new(artifact))
+    }
+}
+
+impl Deref for SharedArtifact {
+    type Target = NodeArtifact;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedArtifact {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedArtifact {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        NodeArtifact::deserialize(deserializer).map(Self::new)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionTarget {
     #[default]
     Local,
     Slurm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Simulated,
+    Live,
 }
 
 fn default_slurm_partition() -> String {
@@ -125,7 +175,7 @@ fn default_slurm_walltime() -> String {
     "02:00:00".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SlurmJobSpec {
     #[serde(default = "default_slurm_partition")]
     pub partition: String,
@@ -142,7 +192,11 @@ pub struct SlurmJobSpec {
     #[serde(default)]
     pub nodes: Option<u32>,
     #[serde(default)]
+    pub ntasks_per_node: Option<u32>,
+    #[serde(default)]
     pub account: Option<String>,
+    #[serde(default)]
+    pub qos: Option<String>,
     #[serde(default)]
     pub gpu_type: Option<String>,
     #[serde(default)]
@@ -150,7 +204,13 @@ pub struct SlurmJobSpec {
     #[serde(default)]
     pub output_dir: Option<String>,
     #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
     pub input_path: Option<String>,
+    #[serde(default)]
+    pub modules: Option<Vec<String>>,
+    #[serde(default)]
+    pub conda_env: Option<String>,
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
     #[serde(default)]
@@ -183,9 +243,9 @@ pub struct DagNode {
     #[serde(default)]
     pub approval_gate: Option<ApprovalGate>,
     #[serde(default)]
-    pub input_artifacts: Vec<NodeArtifact>,
+    pub input_artifacts: Vec<SharedArtifact>,
     #[serde(default)]
-    pub output_artifact: Option<NodeArtifact>,
+    pub output_artifact: Option<SharedArtifact>,
     #[serde(default)]
     pub started_at_ms: Option<u64>,
     #[serde(default)]
@@ -220,6 +280,8 @@ pub struct WorkflowDag {
     pub description: String,
     #[serde(default)]
     pub template_id: Option<String>,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
     pub status: WorkerState,
     pub worker_state: WorkerState,
     pub nodes: Vec<DagNode>,
@@ -283,7 +345,7 @@ pub struct DagTemplate {
     pub edges: Vec<DagEdge>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateDagRequest {
     #[serde(default)]
     pub template_id: Option<String>,
@@ -292,6 +354,8 @@ pub struct CreateDagRequest {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub execution_mode: Option<ExecutionMode>,
+    #[serde(default)]
     pub nodes: Option<Vec<DagTemplateNodeSpec>>,
     #[serde(default)]
     pub edges: Option<Vec<DagEdge>>,
@@ -299,12 +363,19 @@ pub struct CreateDagRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApproveNodeRequest {
-    #[serde(default = "default_true")]
     pub approved: bool,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
     pub decided_by: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_resume: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetryNodeRequest {
+    #[serde(default)]
+    pub params: Option<Value>,
     #[serde(default = "default_true")]
     pub auto_resume: bool,
 }
@@ -315,6 +386,9 @@ pub enum DagValidationError {
     TooManyNodes(usize),
     TooManyEdges(usize),
     EmptyNodeId,
+    InvalidNodeId(String),
+    EmptyTool(String),
+    FieldTooLong { field: String, max_len: usize },
     DuplicateNodeId(String),
     UnknownEdgeEndpoint { from: String, to: String },
     SelfLoop(String),
@@ -328,6 +402,9 @@ impl DagValidationError {
             Self::TooManyNodes(_) => "TOO_MANY_NODES",
             Self::TooManyEdges(_) => "TOO_MANY_EDGES",
             Self::EmptyNodeId => "EMPTY_NODE_ID",
+            Self::InvalidNodeId(_) => "INVALID_NODE_ID",
+            Self::EmptyTool(_) => "EMPTY_TOOL",
+            Self::FieldTooLong { .. } => "FIELD_TOO_LONG",
             Self::DuplicateNodeId(_) => "DUPLICATE_NODE_ID",
             Self::UnknownEdgeEndpoint { .. } => "UNKNOWN_EDGE_ENDPOINT",
             Self::SelfLoop(_) => "SELF_LOOP",
@@ -345,6 +422,15 @@ impl DagValidationError {
                 format!("Workflow DAG exceeds maximum edge limit ({n} > {MAX_EDGES_PER_DAG}).")
             }
             Self::EmptyNodeId => "Every DAG node must have a non-empty id.".to_string(),
+            Self::InvalidNodeId(id) => format!(
+                "Invalid DAG node id '{id}': must be 1..={MAX_NODE_ID_LEN} URL-safe ASCII characters [A-Za-z0-9._-] without '..'."
+            ),
+            Self::EmptyTool(id) => {
+                format!("DAG node '{id}' must specify a non-empty tool name.")
+            }
+            Self::FieldTooLong { field, max_len } => {
+                format!("DAG field '{field}' exceeds maximum length ({max_len} characters).")
+            }
             Self::DuplicateNodeId(id) => format!("Duplicate DAG node id '{id}'."),
             Self::UnknownEdgeEndpoint { from, to } => {
                 format!("Edge '{from}' -> '{to}' references an unknown node id.")
@@ -356,6 +442,15 @@ impl DagValidationError {
             ),
         }
     }
+}
+
+fn is_valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_NODE_ID_LEN
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Validate a workflow DAG and compute a deterministic topological ordering using
@@ -379,6 +474,26 @@ pub fn kahn_topological_sort(
         let id = node.id.trim();
         if id.is_empty() {
             return Err(DagValidationError::EmptyNodeId);
+        }
+        if !is_valid_node_id(id) {
+            return Err(DagValidationError::InvalidNodeId(id.to_string()));
+        }
+        if node.tool.trim().is_empty() {
+            return Err(DagValidationError::EmptyTool(id.to_string()));
+        }
+        if node.description.len() > MAX_TEXT_FIELD_LEN {
+            return Err(DagValidationError::FieldTooLong {
+                field: format!("nodes.{id}.description"),
+                max_len: MAX_TEXT_FIELD_LEN,
+            });
+        }
+        if let Some(gate) = &node.approval_gate {
+            if gate.prompt.len() > MAX_TEXT_FIELD_LEN {
+                return Err(DagValidationError::FieldTooLong {
+                    field: format!("nodes.{id}.approval_gate.prompt"),
+                    max_len: MAX_TEXT_FIELD_LEN,
+                });
+            }
         }
         if node_index.insert(id, idx).is_some() {
             return Err(DagValidationError::DuplicateNodeId(id.to_string()));
@@ -623,13 +738,9 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         walltime: "08:00:00".to_string(),
                         toolkit: "prospector".to_string(),
                         nodes: Some(1),
-                        account: None,
-                        gpu_type: None,
                         job_name: Some("hs_prospector_posterior".to_string()),
-                        output_dir: None,
                         input_path: Some("run_prospector.py".to_string()),
-                        extra_args: None,
-                        python_command: None,
+                        ..Default::default()
                     }),
                     approval_gate: Some(ApprovalGateSpec {
                         required: true,
@@ -769,13 +880,8 @@ fn default_slurm_spec_for_tool(tool: &str) -> SlurmJobSpec {
         walltime: default_slurm_walltime(),
         toolkit,
         nodes: Some(1),
-        account: None,
-        gpu_type: None,
-        job_name: None,
-        output_dir: None,
-        input_path: None,
-        extra_args: None,
         python_command,
+        ..Default::default()
     }
 }
 
@@ -806,14 +912,19 @@ pub fn build_sbatch_request_for_node(dag_id: &str, node: &DagNode) -> SbatchPrev
         job_name: Some(job_name),
         partition: Some(spec.partition.clone()),
         account: spec.account.clone(),
+        qos: spec.qos.clone(),
         nodes: spec.nodes.or(Some(1)),
+        ntasks_per_node: spec.ntasks_per_node,
         cpus_per_task: Some(spec.cpus),
         mem_gb: Some(spec.mem_gb),
         gpus: Some(spec.gpus),
         gpu_type: spec.gpu_type.clone(),
         walltime: Some(spec.walltime.clone()),
         output_dir: spec.output_dir.clone(),
+        working_dir: spec.working_dir.clone(),
         input_path: spec.input_path.clone(),
+        modules: spec.modules.clone(),
+        conda_env: spec.conda_env.clone(),
         extra_args: spec.extra_args.clone(),
         python_command,
     }
@@ -900,7 +1011,7 @@ fn build_nodes_from_specs(specs: Vec<DagTemplateNodeSpec>) -> Vec<DagNode> {
 
 /// Compute IDs of nodes that are ready to run (Pending/Ready and all upstream edges Completed).
 pub fn compute_ready_nodes(dag: &WorkflowDag) -> Vec<String> {
-    if matches!(dag.status, WorkerState::Cancelled | WorkerState::Failed) {
+    if dag.status == WorkerState::Cancelled {
         return Vec::new();
     }
 
@@ -930,167 +1041,288 @@ pub fn compute_ready_nodes(dag: &WorkflowDag) -> Vec<String> {
     ready
 }
 
+fn param_f64(params: &Value, key: &str, default: f64) -> f64 {
+    params.get(key).and_then(Value::as_f64).unwrap_or(default)
+}
+
+fn param_u64(params: &Value, key: &str, default: u64) -> u64 {
+    params.get(key).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn param_str<'a>(params: &'a Value, key: &str, default: &'a str) -> &'a str {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+}
+
 fn synthesize_node_artifact(
     dag_id: &str,
     node: &DagNode,
-    upstream_artifacts: &[NodeArtifact],
+    upstream_artifacts: &[SharedArtifact],
     ts: u64,
-) -> NodeArtifact {
+) -> SharedArtifact {
     let upstream_ids: Vec<&str> = upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
     let (kind, name, summary, payload) = match node.tool.as_str() {
-        "yt" => (
-            "ray_profile",
-            format!("{}-ray-profile.json", node.id),
-            "Extracted 240-cell CGM LightRay profile (b = 75 kpc, z = 0.25).".to_string(),
-            json!({
-                "cells": 240,
-                "path_length_kpc": 300.0,
-                "impact_parameter_kpc": 75.0,
-                "log_T_median_K": 5.38,
-                "log_nH_median_cm3": -3.92,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "trident" => (
-            "synthetic_spectrum",
-            format!("{}-cos-spectrum.json", node.id),
-            "Synthesized HST/COS G130M spectrum (H I, O VI, C IV, Si III; SNR = 25).".to_string(),
-            json!({
-                "instrument": "COS-G130M",
-                "wavelength_range_angstrom": [1150.0, 1450.0],
-                "snr": 25.0,
-                "detected_ions": ["H I", "O VI", "C IV", "Si III"],
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "voigtfit" => (
-            "voigt_components",
-            format!("{}-voigt-fit.json", node.id),
-            "Fitted 3 kinematically tied Voigt components (reduced chi2 = 1.08).".to_string(),
-            json!({
-                "components": [
-                    {"v_km_s": -38.4, "log_N_HI": 15.12, "b_km_s": 21.5},
-                    {"v_km_s": 4.2, "log_N_HI": 16.05, "b_km_s": 18.0},
-                    {"v_km_s": 47.9, "log_N_HI": 14.68, "b_km_s": 26.2}
-                ],
-                "reduced_chi2": 1.08,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "cloudy" => (
-            "cloudy_posterior",
-            format!("{}-cloudy-model.json", node.id),
-            "CLOUDY photoionization inversion converged: log U = -2.14, [Z/H] = -0.62.".to_string(),
-            json!({
-                "log_U": -2.14,
-                "log_nH_cm3": -3.85,
-                "metallicity_dex": -0.62,
-                "cloud_size_kpc": 3.4,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "figure" => (
-            "publication_figure",
-            format!("{}-apj-figure.json", node.id),
-            "Assembled 2-column ApJ velocity-stack and CLOUDY posterior figure bundle.".to_string(),
-            json!({
-                "layout": "ApJ-2col",
-                "panels": ["velocity_stack", "voigt_residuals", "cloudy_corner"],
-                "dpi": 300,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "msaexp" => (
-            "nirspec_1d",
-            format!("{}-nirspec-1d.json", node.id),
-            "Extracted JWST NIRSpec PRISM 1D spectrum at z_spec = 7.428 +/- 0.003.".to_string(),
-            json!({
-                "z_spec": 7.428,
-                "z_err": 0.003,
-                "snr_oiii": 18.4,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "grizli" => (
-            "grism_line_map",
-            format!("{}-grizli-lines.json", node.id),
-            "Extracted contamination-subtracted NIRCam F444W [O III] and H-beta maps.".to_string(),
-            json!({
-                "flux_oiii_5007_cgs": 4.2e-18,
-                "flux_hbeta_cgs": 6.8e-19,
-                "o3_hb_ratio": 6.18,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "galapy_dsps" => (
-            "sed_grid",
-            format!("{}-sed-model.json", node.id),
-            "Evaluated GalaPy/DSPS panchromatic SED grid (UV slope beta = -2.18).".to_string(),
-            json!({
-                "uv_beta": -2.18,
-                "av_mag": 0.24,
-                "log_Mstar_init": 8.72,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "prospector" => (
-            "sfh_posterior",
-            format!("{}-prospector-posterior.json", node.id),
-            "Prospector dynesty posterior converged: log(M*/Msun) = 8.76, SFR_10 = 14.2 Msun/yr.".to_string(),
-            json!({
-                "log_Mstar": 8.76,
-                "sfr_10myr": 14.2,
-                "log_Z_sol": -0.95,
-                "effective_samples": 2450,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "agama" => (
-            "galactic_potential",
-            format!("{}-agama-potential.json", node.id),
-            "Constructed Agama multipole Milky Way potential (v_circ(8.2 kpc) = 231.4 km/s).".to_string(),
-            json!({
-                "v_circ_solar_km_s": 231.4,
-                "r_vir_kpc": 268.0,
-                "action_grid_ready": true,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "galax" => (
-            "tidal_stream",
-            format!("{}-galax-stream.json", node.id),
-            "Integrated 4,000-particle GD-1-like tidal stream over 3.5 Gyr (length = 64 deg).".to_string(),
-            json!({
-                "stream_length_deg": 64.2,
-                "pericenter_kpc": 13.8,
-                "apocenter_kpc": 27.4,
-                "n_particles": 4000,
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
-        "halox" => (
-            "hmf_comparison",
-            format!("{}-halox-hmf.json", node.id),
-            "Computed CDM vs 3.5 keV WDM subhalo encounter rates (expected gaps: 4.1 vs 1.3).".to_string(),
-            json!({
-                "cdm_expected_gaps": 4.1,
-                "wdm_expected_gaps": 1.3,
-                "hmf_model": "Tinker08",
-                "upstream_artifacts": upstream_ids,
-                "params": node.params
-            }),
-        ),
+        "yt" => {
+            let b_kpc = param_f64(&node.params, "impact_parameter_kpc", 75.0);
+            let z = param_f64(&node.params, "redshift", 0.25);
+            let path_len = (4.0 * b_kpc).max(50.0);
+            let cells = ((path_len / 1.25).round() as u64).clamp(64, 4096);
+            (
+                "ray_profile",
+                format!("{}-ray-profile.json", node.id),
+                format!(
+                    "Extracted {cells}-cell CGM LightRay profile (b = {b_kpc:.1} kpc, z = {z:.2})."
+                ),
+                json!({
+                    "cells": cells,
+                    "path_length_kpc": path_len,
+                    "impact_parameter_kpc": b_kpc,
+                    "redshift": z,
+                    "log_T_median_K": 5.38,
+                    "log_nH_median_cm3": -3.92,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "trident" => {
+            let instrument = param_str(&node.params, "instrument", "COS-G130M");
+            let snr = param_f64(&node.params, "snr", 25.0);
+            let ions: Vec<String> = node
+                .params
+                .get("ions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec![
+                        "H I".to_string(),
+                        "O VI".to_string(),
+                        "C IV".to_string(),
+                        "Si III".to_string(),
+                    ]
+                });
+            (
+                "synthetic_spectrum",
+                format!("{}-cos-spectrum.json", node.id),
+                format!(
+                    "Synthesized HST/{instrument} spectrum ({}; SNR = {snr:.0}).",
+                    ions.join(", ")
+                ),
+                json!({
+                    "instrument": instrument,
+                    "wavelength_range_angstrom": [1150.0, 1450.0],
+                    "snr": snr,
+                    "detected_ions": ions,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "voigtfit" => {
+            let max_comp = param_u64(&node.params, "max_components", 4).clamp(1, 8);
+            let n_fit = max_comp.min(3);
+            let all_comps = [
+                json!({"v_km_s": -38.4, "log_N_HI": 15.12, "b_km_s": 21.5}),
+                json!({"v_km_s": 4.2, "log_N_HI": 16.05, "b_km_s": 18.0}),
+                json!({"v_km_s": 47.9, "log_N_HI": 14.68, "b_km_s": 26.2}),
+            ];
+            let comps = &all_comps[..n_fit as usize];
+            (
+                "voigt_components",
+                format!("{}-voigt-fit.json", node.id),
+                format!("Fitted {n_fit} kinematically tied Voigt components (reduced chi2 = 1.08)."),
+                json!({
+                    "components": comps,
+                    "max_components": max_comp,
+                    "reduced_chi2": 1.08,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "cloudy" => {
+            let uvb = param_str(&node.params, "uvb", "FG20");
+            (
+                "cloudy_posterior",
+                format!("{}-cloudy-model.json", node.id),
+                format!(
+                    "CLOUDY ({uvb}) photoionization inversion converged: log U = -2.14, [Z/H] = -0.62."
+                ),
+                json!({
+                    "uvb": uvb,
+                    "log_U": -2.14,
+                    "log_nH_cm3": -3.85,
+                    "metallicity_dex": -0.62,
+                    "cloud_size_kpc": 3.4,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "figure" => {
+            let preset = param_str(&node.params, "journal_preset", "ApJ-2col");
+            (
+                "publication_figure",
+                format!("{}-apj-figure.json", node.id),
+                format!("Assembled {preset} velocity-stack and CLOUDY posterior figure bundle."),
+                json!({
+                    "layout": preset,
+                    "panels": ["velocity_stack", "voigt_residuals", "cloudy_corner"],
+                    "dpi": 300,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "msaexp" => {
+            let z_init = param_f64(&node.params, "z_init", 7.42);
+            let z_spec = (z_init * 1000.0 + 8.0) / 1000.0;
+            let grating = param_str(&node.params, "grating", "PRISM/CLEAR");
+            (
+                "nirspec_1d",
+                format!("{}-nirspec-1d.json", node.id),
+                format!(
+                    "Extracted JWST NIRSpec {grating} 1D spectrum at z_spec = {z_spec:.3} +/- 0.003."
+                ),
+                json!({
+                    "grating": grating,
+                    "z_spec": z_spec,
+                    "z_err": 0.003,
+                    "snr_oiii": 18.4,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "grizli" => {
+            let filter = param_str(&node.params, "filter", "F444W");
+            (
+                "grism_line_map",
+                format!("{}-grizli-lines.json", node.id),
+                format!(
+                    "Extracted contamination-subtracted NIRCam {filter} [O III] and H-beta maps."
+                ),
+                json!({
+                    "filter": filter,
+                    "flux_oiii_5007_cgs": 4.2e-18,
+                    "flux_hbeta_cgs": 6.8e-19,
+                    "o3_hb_ratio": 6.18,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "galapy_dsps" => {
+            let imf = param_str(&node.params, "imf", "Chabrier");
+            let dust_law = param_str(&node.params, "dust_law", "Calzetti");
+            (
+                "sed_grid",
+                format!("{}-sed-model.json", node.id),
+                format!(
+                    "Evaluated GalaPy/DSPS panchromatic SED grid ({imf}, {dust_law}; UV slope beta = -2.18)."
+                ),
+                json!({
+                    "imf": imf,
+                    "dust_law": dust_law,
+                    "uv_beta": -2.18,
+                    "av_mag": 0.24,
+                    "log_Mstar_init": 8.72,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "prospector" => {
+            let sampler = param_str(&node.params, "sampler", "dynesty");
+            let sfh_bins = param_u64(&node.params, "sfh_bins", 6);
+            (
+                "sfh_posterior",
+                format!("{}-prospector-posterior.json", node.id),
+                format!(
+                    "Prospector {sampler} ({sfh_bins}-bin SFH) posterior converged: log(M*/Msun) = 8.76, SFR_10 = 14.2 Msun/yr."
+                ),
+                json!({
+                    "sampler": sampler,
+                    "sfh_bins": sfh_bins,
+                    "log_Mstar": 8.76,
+                    "sfr_10myr": 14.2,
+                    "log_Z_sol": -0.95,
+                    "effective_samples": 2450,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "agama" => {
+            let m_vir = param_f64(&node.params, "m_vir_msun", 1.15e12);
+            let v_circ = 231.4 * (m_vir / 1.15e12).cbrt();
+            (
+                "galactic_potential",
+                format!("{}-agama-potential.json", node.id),
+                format!(
+                    "Constructed Agama multipole halo potential (v_circ(8.2 kpc) = {v_circ:.1} km/s)."
+                ),
+                json!({
+                    "m_vir_msun": m_vir,
+                    "v_circ_solar_km_s": (v_circ * 10.0).round() / 10.0,
+                    "r_vir_kpc": 268.0,
+                    "action_grid_ready": true,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "galax" => {
+            let progenitor = param_str(&node.params, "progenitor", "GD-1");
+            let gyr = param_f64(&node.params, "integration_gyr", 3.5);
+            let n_part = param_u64(&node.params, "n_particles", 4000);
+            (
+                "tidal_stream",
+                format!("{}-galax-stream.json", node.id),
+                format!(
+                    "Integrated {n_part}-particle {progenitor}-like tidal stream over {gyr:.1} Gyr (length = 64 deg)."
+                ),
+                json!({
+                    "progenitor": progenitor,
+                    "integration_gyr": gyr,
+                    "stream_length_deg": 64.2,
+                    "pericenter_kpc": 13.8,
+                    "apocenter_kpc": 27.4,
+                    "n_particles": n_part,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
+        "halox" => {
+            let hmf_model = param_str(&node.params, "hmf_model", "Tinker08");
+            let wdm_kev = param_f64(&node.params, "wdm_mass_kev", 3.5);
+            (
+                "hmf_comparison",
+                format!("{}-halox-hmf.json", node.id),
+                format!(
+                    "Computed CDM vs {wdm_kev:.1} keV WDM ({hmf_model}) subhalo encounter rates (expected gaps: 4.1 vs 1.3)."
+                ),
+                json!({
+                    "cdm_expected_gaps": 4.1,
+                    "wdm_expected_gaps": 1.3,
+                    "hmf_model": hmf_model,
+                    "wdm_mass_kev": wdm_kev,
+                    "upstream_artifacts": upstream_ids,
+                    "params": node.params
+                }),
+            )
+        }
         other => (
             "science_artifact",
             format!("{}-{other}.json", node.id),
@@ -1103,7 +1335,7 @@ fn synthesize_node_artifact(
         ),
     };
 
-    NodeArtifact {
+    SharedArtifact::new(NodeArtifact {
         id: format!("art-{dag_id}-{}", node.id),
         node_id: node.id.clone(),
         name,
@@ -1112,7 +1344,7 @@ fn synthesize_node_artifact(
         summary,
         payload,
         produced_at_ms: ts,
-    }
+    })
 }
 
 /// Advance a DAG as far as possible across ready nodes, pausing at any unapproved
@@ -1150,7 +1382,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                 .filter(|e| e.to == node_id)
                 .map(|e| e.from.clone())
                 .collect();
-            let upstream_artifacts: Vec<NodeArtifact> = dag
+            let upstream_artifacts: Vec<SharedArtifact> = dag
                 .nodes
                 .iter()
                 .filter(|n| upstream_ids.contains(&n.id))
@@ -1190,7 +1422,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                                 preview.walltime,
                                 preview.partition
                             );
-                            let artifact = NodeArtifact {
+                            let artifact = SharedArtifact::new(NodeArtifact {
                                 id: format!("art-{dag_id_clone}-{}-sbatch", node.id),
                                 node_id: node.id.clone(),
                                 name: preview.script_filename.clone(),
@@ -1217,7 +1449,7 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                                     "upstream_artifacts": upstream_art_ids,
                                 }),
                                 produced_at_ms: ts,
-                            };
+                            });
                             node.output_artifact = Some(artifact);
                             node.slurm_status = Some("preview_ready".to_string());
                             node.status = NodeStatus::PendingApproval;
@@ -1256,6 +1488,26 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                     continue;
                 }
 
+                if dag.execution_mode == ExecutionMode::Live {
+                    node.status = NodeStatus::Failed;
+                    node.worker_state = WorkerState::Failed;
+                    node.error = Some(
+                        "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated."
+                            .to_string(),
+                    );
+                    dag.execution_log.push(ExecutionLogEntry {
+                        timestamp_ms: ts,
+                        node_id: Some(node_id.clone()),
+                        event: "live_local_unsupported".to_string(),
+                        message: format!(
+                            "Refused to synthesize simulated candidate artifact for '{}' in live execution_mode.",
+                            node.label
+                        ),
+                    });
+                    made_progress = true;
+                    continue;
+                }
+
                 let artifact =
                     synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
                 let summary = artifact.summary.clone();
@@ -1281,7 +1533,27 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
 
             // Execute local node and produce handoff artifact.
             let dag_id_clone = dag.id.clone();
+            let is_live_mode = dag.execution_mode == ExecutionMode::Live;
             let node = &mut dag.nodes[node_idx];
+            if is_live_mode {
+                node.status = NodeStatus::Failed;
+                node.worker_state = WorkerState::Failed;
+                node.error = Some(
+                    "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated."
+                        .to_string(),
+                );
+                dag.execution_log.push(ExecutionLogEntry {
+                    timestamp_ms: ts,
+                    node_id: Some(node_id.clone()),
+                    event: "live_local_unsupported".to_string(),
+                    message: format!(
+                        "Refused to run simulated local execution for '{}' in live execution_mode.",
+                        node.label
+                    ),
+                });
+                made_progress = true;
+                continue;
+            }
             node.status = NodeStatus::Running;
             node.worker_state = WorkerState::Running;
             node.started_at_ms = Some(ts);
@@ -1313,6 +1585,10 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
         }
     }
 
+    let any_running = dag
+        .nodes
+        .iter()
+        .any(|n| n.status == NodeStatus::Running);
     let any_pending_approval = dag
         .nodes
         .iter()
@@ -1326,18 +1602,21 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
         .iter()
         .all(|n| n.status == NodeStatus::Completed);
 
-    if any_failed {
-        dag.status = WorkerState::Failed;
-        dag.worker_state = WorkerState::Failed;
+    if any_running {
+        dag.status = WorkerState::Running;
+        dag.worker_state = WorkerState::Running;
     } else if any_pending_approval {
         dag.status = WorkerState::WaitingApproval;
         dag.worker_state = WorkerState::WaitingApproval;
+    } else if any_failed {
+        dag.status = WorkerState::Failed;
+        dag.worker_state = WorkerState::Failed;
     } else if all_completed {
         dag.status = WorkerState::Completed;
         dag.worker_state = WorkerState::Completed;
     } else {
-        dag.status = WorkerState::Running;
-        dag.worker_state = WorkerState::Running;
+        dag.status = WorkerState::Idle;
+        dag.worker_state = WorkerState::Idle;
     }
 
     dag.ready_nodes = compute_ready_nodes(dag);
@@ -1348,6 +1627,9 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
 pub struct AgentOrchestratorState {
     dags: Arc<RwLock<Vec<WorkflowDag>>>,
     seq: Arc<AtomicU64>,
+    storage_path: Option<std::path::PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
+    persist_seq: Arc<AtomicU64>,
 }
 
 impl Default for AgentOrchestratorState {
@@ -1361,6 +1643,60 @@ impl AgentOrchestratorState {
         Self {
             dags: Arc::new(RwLock::new(Vec::new())),
             seq: Arc::new(AtomicU64::new(1)),
+            storage_path: None,
+            persist_lock: Arc::new(Mutex::new(())),
+            persist_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn with_storage(storage_path: std::path::PathBuf) -> Self {
+        let loaded: Vec<WorkflowDag> = std::fs::read(&storage_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<WorkflowDag>>(&bytes).ok())
+            .unwrap_or_default();
+        let max_seq = loaded
+            .iter()
+            .filter_map(|d| d.id.strip_prefix("dag-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        Self {
+            dags: Arc::new(RwLock::new(loaded)),
+            seq: Arc::new(AtomicU64::new(max_seq.saturating_add(1))),
+            storage_path: Some(storage_path),
+            persist_lock: Arc::new(Mutex::new(())),
+            persist_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Serialize snapshot persistence so concurrent mutations cannot rename an older snapshot
+    /// over a newer one, and use a monotonic sequence number so temp filenames never collide.
+    fn persist_current_state(&self) {
+        let Some(ref path) = self.storage_path else {
+            return;
+        };
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = match self.dags.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return,
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
+            let pid = std::process::id();
+            let seq = self.persist_seq.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("json.{pid}.{}.{seq}.tmp", now_ms()));
+            if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "Failed to persist orchestrator DAG state"
+                );
+            }
         }
     }
 
@@ -1374,10 +1710,19 @@ impl AgentOrchestratorState {
     }
 
     pub fn list_dags(&self) -> Vec<WorkflowDag> {
+        self.try_list_dags().unwrap_or_default()
+    }
+
+    pub fn try_list_dags(&self) -> Result<Vec<WorkflowDag>, (StatusCode, Value)> {
         self.dags
             .read()
             .map(|guard| guard.iter().rev().cloned().collect())
-            .unwrap_or_default()
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })
     }
 
     pub fn create_dag(&self, req: CreateDagRequest) -> Result<WorkflowDag, (StatusCode, Value)> {
@@ -1428,7 +1773,9 @@ impl AgentOrchestratorState {
                 (name, description, None, nodes, edges)
             };
 
+        let execution_mode = req.execution_mode.unwrap_or_default();
         let mut nodes = build_nodes_from_specs(node_specs);
+        let mut seen_edge_keys: HashSet<(String, String, Option<String>)> = HashSet::new();
         let edges: Vec<DagEdge> = edges
             .into_iter()
             .map(|e| DagEdge {
@@ -1439,7 +1786,89 @@ impl AgentOrchestratorState {
                     .map(|k| k.trim().to_string())
                     .filter(|k| !k.is_empty()),
             })
+            .filter(|e| seen_edge_keys.insert((e.from.clone(), e.to.clone(), e.artifact_key.clone())))
             .collect();
+
+        if name.len() > MAX_SHORT_FIELD_LEN {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("DAG name exceeds maximum length ({MAX_SHORT_FIELD_LEN} bytes)."),
+                    "code": "FIELD_TOO_LARGE"
+                }),
+            ));
+        }
+        if description.len() > MAX_TEXT_FIELD_LEN {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("DAG description exceeds maximum length ({MAX_TEXT_FIELD_LEN} bytes)."),
+                    "code": "FIELD_TOO_LARGE"
+                }),
+            ));
+        }
+        for node in &nodes {
+            if node.tool.is_empty() || node.tool.len() > MAX_SHORT_FIELD_LEN {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("Node '{}' tool must be 1..={MAX_SHORT_FIELD_LEN} bytes.", node.id),
+                        "code": "INVALID_NODE_TOOL"
+                    }),
+                ));
+            }
+            if node.label.len() > MAX_SHORT_FIELD_LEN || node.role.len() > MAX_SHORT_FIELD_LEN {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("Node '{}' label/role exceeds maximum length ({MAX_SHORT_FIELD_LEN} bytes).", node.id),
+                        "code": "FIELD_TOO_LARGE"
+                    }),
+                ));
+            }
+            if node.description.len() > MAX_TEXT_FIELD_LEN {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("Node '{}' description exceeds maximum length ({MAX_TEXT_FIELD_LEN} bytes).", node.id),
+                        "code": "FIELD_TOO_LARGE"
+                    }),
+                ));
+            }
+            if let Some(gate) = &node.approval_gate {
+                if gate.prompt.len() > MAX_TEXT_FIELD_LEN {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "error": format!("Node '{}' approval prompt exceeds maximum length ({MAX_TEXT_FIELD_LEN} bytes).", node.id),
+                            "code": "FIELD_TOO_LARGE"
+                        }),
+                    ));
+                }
+            }
+            let params_bytes = serde_json::to_vec(&node.params).map(|b| b.len()).unwrap_or(usize::MAX);
+            if params_bytes > MAX_NODE_PARAMS_BYTES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("Node '{}' params exceed maximum serialized size ({MAX_NODE_PARAMS_BYTES} bytes).", node.id),
+                        "code": "PARAMS_TOO_LARGE"
+                    }),
+                ));
+            }
+        }
+        for edge in &edges {
+            if edge.artifact_key.as_deref().is_some_and(|k| k.len() > MAX_SHORT_FIELD_LEN) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!("Edge artifact_key exceeds maximum length ({MAX_SHORT_FIELD_LEN} bytes)."),
+                        "code": "FIELD_TOO_LARGE"
+                    }),
+                ));
+            }
+        }
+
         let topological_order = kahn_topological_sort(&nodes, &edges).map_err(|err| {
             let mut body = json!({
                 "error": err.message(),
@@ -1450,6 +1879,22 @@ impl AgentOrchestratorState {
             }
             (StatusCode::BAD_REQUEST, body)
         })?;
+
+        // Live mode currently only executes real Slurm-targeted nodes; reject local nodes
+        // up front so simulated artifacts are never presented as live scientific runs.
+        if execution_mode == ExecutionMode::Live
+            && nodes
+                .iter()
+                .any(|n| n.execution_target == ExecutionTarget::Local)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "Live execution_mode currently supports Slurm-targeted nodes only; local nodes run in simulated mode.",
+                    "code": "LIVE_LOCAL_EXECUTION_UNSUPPORTED",
+                }),
+            ));
+        }
 
         // Validate Slurm job specifications up front so shell injection or invalid
         // resource requests are rejected before the DAG is created.
@@ -1481,6 +1926,7 @@ impl AgentOrchestratorState {
             name: name.clone(),
             description,
             template_id,
+            execution_mode,
             status: WorkerState::Idle,
             worker_state: WorkerState::Idle,
             nodes: std::mem::take(&mut nodes),
@@ -1505,13 +1951,20 @@ impl AgentOrchestratorState {
         }
         dag.ready_nodes = initial_ready;
 
-        if let Ok(mut guard) = self.dags.write() {
+        {
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
             guard.push(dag.clone());
             if guard.len() > MAX_DAGS_STORED {
                 let overflow = guard.len() - MAX_DAGS_STORED;
                 guard.drain(0..overflow);
             }
         }
+        self.persist_current_state();
 
         Ok(dag)
     }
@@ -1561,7 +2014,10 @@ impl AgentOrchestratorState {
         if dag.status != WorkerState::Completed {
             advance_dag_with_slurm_dir(dag, slurm_jobs_dir);
         }
-        Ok(dag.clone())
+        let result = dag.clone();
+        drop(guard);
+        self.persist_current_state();
+        Ok(result)
     }
 
     pub fn approve_node(
@@ -1589,6 +2045,34 @@ impl AgentOrchestratorState {
                 json!({
                     "error": format!("Workflow DAG '{dag_id}' has been cancelled."),
                     "code": "DAG_CANCELLED"
+                }),
+            ));
+        }
+        if dag.status == WorkerState::Failed {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("Workflow DAG '{dag_id}' is in failed state."),
+                    "code": "DAG_FAILED"
+                }),
+            ));
+        }
+
+        if req.note.as_deref().is_some_and(|s| s.len() > MAX_TEXT_FIELD_LEN) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("Approval note exceeds maximum length ({MAX_TEXT_FIELD_LEN} bytes)."),
+                    "code": "FIELD_TOO_LARGE"
+                }),
+            ));
+        }
+        if req.decided_by.as_deref().is_some_and(|s| s.len() > MAX_SHORT_FIELD_LEN) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("Approval decided_by exceeds maximum length ({MAX_SHORT_FIELD_LEN} bytes)."),
+                    "code": "FIELD_TOO_LARGE"
                 }),
             ));
         }
@@ -1629,6 +2113,15 @@ impl AgentOrchestratorState {
                 gate.note = req.note.clone();
             }
             if node.output_artifact.is_none() {
+                if dag.execution_mode == ExecutionMode::Live {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "error": "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated.",
+                            "code": "LIVE_LOCAL_EXECUTION_UNSUPPORTED",
+                        }),
+                    ));
+                }
                 let upstream_artifacts = node.input_artifacts.clone();
                 let artifact =
                     synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
@@ -1652,6 +2145,10 @@ impl AgentOrchestratorState {
             if req.auto_resume {
                 advance_dag(dag);
             } else {
+                let any_failed = dag
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.status, NodeStatus::Failed | NodeStatus::Rejected));
                 let any_pending_approval = dag
                     .nodes
                     .iter()
@@ -1660,7 +2157,10 @@ impl AgentOrchestratorState {
                     .nodes
                     .iter()
                     .all(|n| n.status == NodeStatus::Completed);
-                if all_completed {
+                if any_failed {
+                    dag.status = WorkerState::Failed;
+                    dag.worker_state = WorkerState::Failed;
+                } else if all_completed {
                     dag.status = WorkerState::Completed;
                     dag.worker_state = WorkerState::Completed;
                 } else if any_pending_approval {
@@ -1670,7 +2170,13 @@ impl AgentOrchestratorState {
                     dag.status = WorkerState::Idle;
                     dag.worker_state = WorkerState::Idle;
                 }
-                dag.ready_nodes = compute_ready_nodes(dag);
+                let next_ready = compute_ready_nodes(dag);
+                for node in &mut dag.nodes {
+                    if node.status == NodeStatus::Pending && next_ready.contains(&node.id) {
+                        node.status = NodeStatus::Ready;
+                    }
+                }
+                dag.ready_nodes = next_ready;
                 dag.updated_at_ms = ts;
             }
         } else {
@@ -1689,9 +2195,33 @@ impl AgentOrchestratorState {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Rejected at human-in-the-loop approval gate.".to_string()),
             );
-            dag.status = WorkerState::Failed;
-            dag.worker_state = WorkerState::Failed;
-            dag.ready_nodes.clear();
+
+            // Preserve unrelated parallel branches that are still running, waiting approval, or ready.
+            let remaining_ready = compute_ready_nodes(dag);
+            let other_running = dag.nodes.iter().any(|n| n.status == NodeStatus::Running);
+            let other_pending_approval = dag
+                .nodes
+                .iter()
+                .any(|n| n.status == NodeStatus::PendingApproval);
+
+            if other_running {
+                dag.status = WorkerState::Running;
+                dag.worker_state = WorkerState::Running;
+                dag.ready_nodes = remaining_ready;
+            } else if other_pending_approval {
+                dag.status = WorkerState::WaitingApproval;
+                dag.worker_state = WorkerState::WaitingApproval;
+                dag.ready_nodes = remaining_ready;
+            } else if !remaining_ready.is_empty() {
+                dag.status = WorkerState::Idle;
+                dag.worker_state = WorkerState::Idle;
+                dag.ready_nodes = remaining_ready;
+            } else {
+                dag.status = WorkerState::Failed;
+                dag.worker_state = WorkerState::Failed;
+                dag.ready_nodes.clear();
+            }
+
             dag.updated_at_ms = ts;
             dag.push_log(ExecutionLogEntry {
                 timestamp_ms: ts,
@@ -1701,7 +2231,167 @@ impl AgentOrchestratorState {
             });
         }
 
-        Ok(dag.clone())
+        let result = dag.clone();
+        drop(guard);
+        self.persist_current_state();
+        Ok(result)
+    }
+
+    /// Retry a failed or rejected DAG node (and reset its downstream descendants),
+    /// optionally overriding `node.params` and auto-resuming execution.
+    pub fn retry_node(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        req: RetryNodeRequest,
+        slurm_jobs_dir: &std::path::Path,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let mut guard = self.dags.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "Orchestrator state lock poisoned." }),
+            )
+        })?;
+        let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+            ));
+        };
+
+        if dag.status == WorkerState::Cancelled {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("Workflow DAG '{dag_id}' has been cancelled and cannot retry nodes."),
+                    "code": "DAG_CANCELLED"
+                }),
+            ));
+        }
+
+        let Some(target_idx) = dag.nodes.iter().position(|n| n.id == node_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("Node '{node_id}' not found in DAG '{dag_id}'.") }),
+            ));
+        };
+
+        if !matches!(
+            dag.nodes[target_idx].status,
+            NodeStatus::Failed | NodeStatus::Rejected
+        ) {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("Node '{node_id}' is not in a failed or rejected state."),
+                    "code": "NODE_NOT_RETRYABLE"
+                }),
+            ));
+        }
+
+        // Apply optional parameter override on the retried node.
+        if let Some(new_params) = req.params {
+            if let (Some(existing_obj), Some(patch_obj)) = (
+                dag.nodes[target_idx].params.as_object_mut(),
+                new_params.as_object(),
+            ) {
+                for (k, v) in patch_obj {
+                    existing_obj.insert(k.clone(), v.clone());
+                }
+            } else {
+                dag.nodes[target_idx].params = new_params;
+            }
+        }
+
+        // Collect target node and all downstream descendants via BFS.
+        let mut to_reset: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        to_reset.insert(node_id.to_string());
+        queue.push_back(node_id.to_string());
+        while let Some(curr) = queue.pop_front() {
+            for edge in &dag.edges {
+                if edge.from == curr && to_reset.insert(edge.to.clone()) {
+                    queue.push_back(edge.to.clone());
+                }
+            }
+        }
+
+        let ts = now_ms();
+        for node in &mut dag.nodes {
+            if to_reset.contains(&node.id) {
+                node.status = NodeStatus::Pending;
+                node.worker_state = WorkerState::Idle;
+                node.error = None;
+                node.output_artifact = None;
+                node.started_at_ms = None;
+                node.completed_at_ms = None;
+                node.slurm_job_id = None;
+                node.slurm_status = None;
+                node.slurm_script_path = None;
+                if let Some(gate) = node.approval_gate.as_mut() {
+                    gate.status = ApprovalDecision::Pending;
+                    gate.decided_by = None;
+                    gate.decided_at_ms = None;
+                    gate.note = None;
+                }
+            }
+        }
+
+        let ready = compute_ready_nodes(dag);
+        for node in &mut dag.nodes {
+            if ready.contains(&node.id) {
+                node.status = NodeStatus::Ready;
+            }
+        }
+        dag.ready_nodes = ready;
+
+        // Recompute aggregate DAG status from all branches so unrelated running or
+        // approval-gated parallel branches are preserved when `auto_resume` is false.
+        let any_running = dag.nodes.iter().any(|n| n.status == NodeStatus::Running);
+        let any_pending_approval = dag
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::PendingApproval);
+        let any_failed = dag
+            .nodes
+            .iter()
+            .any(|n| matches!(n.status, NodeStatus::Failed | NodeStatus::Rejected));
+        let all_completed = !dag.nodes.is_empty()
+            && dag.nodes.iter().all(|n| n.status == NodeStatus::Completed);
+        let aggregate_state = if any_running {
+            WorkerState::Running
+        } else if any_pending_approval {
+            WorkerState::WaitingApproval
+        } else if !dag.ready_nodes.is_empty() {
+            WorkerState::Idle
+        } else if any_failed {
+            WorkerState::Failed
+        } else if all_completed {
+            WorkerState::Completed
+        } else {
+            WorkerState::Idle
+        };
+        dag.status = aggregate_state;
+        dag.worker_state = aggregate_state;
+        dag.updated_at_ms = ts;
+        dag.execution_log.push(ExecutionLogEntry {
+            timestamp_ms: ts,
+            node_id: Some(node_id.to_string()),
+            event: "node_retried".to_string(),
+            message: format!(
+                "Reset node '{node_id}' and {} downstream node(s) for retry.",
+                to_reset.len().saturating_sub(1)
+            ),
+        });
+
+        if req.auto_resume {
+            advance_dag_with_slurm_dir(dag, slurm_jobs_dir);
+        }
+
+        let result = dag.clone();
+        drop(guard);
+        self.persist_current_state();
+        Ok(result)
     }
 
     /// Approve or reject a DAG node, atomically reserving Slurm-targeted nodes before
@@ -1734,6 +2424,15 @@ impl AgentOrchestratorState {
                     json!({
                         "error": format!("Workflow DAG '{dag_id}' has been cancelled."),
                         "code": "DAG_CANCELLED"
+                    }),
+                ));
+            }
+            if dag.status == WorkerState::Failed {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' has failed and cannot be approved."),
+                        "code": "DAG_FAILED"
                     }),
                 ));
             }
@@ -1848,7 +2547,7 @@ impl AgentOrchestratorState {
                 node.slurm_job_id = Some(resp.job_id.clone());
                 node.slurm_status = Some("submitted".to_string());
                 node.slurm_script_path = Some(resp.script_path.clone());
-                node.output_artifact = Some(NodeArtifact {
+                node.output_artifact = Some(SharedArtifact::new(NodeArtifact {
                     id: format!("art-{dag_id_clone}-{}-slurm-{}", node.id, resp.job_id),
                     node_id: node.id.clone(),
                     name: format!("{}-slurm-{}.json", node.id, resp.job_id),
@@ -1872,7 +2571,7 @@ impl AgentOrchestratorState {
                         "upstream_artifacts": upstream_ids,
                     }),
                     produced_at_ms: ts,
-                });
+                }));
                 // Keep the node running until Slurm accounting confirms terminal completion;
                 // downstream dependents must not execute while the HPC job is queued/running.
                 node.status = NodeStatus::Running;
@@ -1900,7 +2599,7 @@ impl AgentOrchestratorState {
                 node.slurm_job_id = None;
                 node.slurm_status = Some("slurm_unavailable".to_string());
                 node.slurm_script_path = script_path.clone();
-                node.output_artifact = Some(NodeArtifact {
+                node.output_artifact = Some(SharedArtifact::new(NodeArtifact {
                     id: format!("art-{dag_id_clone}-{}-sbatch-ready", node.id),
                     node_id: node.id.clone(),
                     name: preview.script_filename.clone(),
@@ -1932,7 +2631,7 @@ impl AgentOrchestratorState {
                         "upstream_artifacts": upstream_ids,
                     }),
                     produced_at_ms: ts,
-                });
+                }));
                 // Do not mark completed on an unavailable host: the script is prepared for
                 // external HPC submission, and downstream dependents must not advance yet.
                 node.status = NodeStatus::Running;
@@ -1970,10 +2669,11 @@ impl AgentOrchestratorState {
             }
         }
 
-        Ok(dag.clone())
+        let result = dag.clone();
+        drop(guard);
+        self.persist_current_state();
+        Ok(result)
     }
-
-    /// Inspect live Slurm queue status and artifact metadata for a DAG node.
     ///
     /// When Slurm accounting confirms terminal success (`completed` with exit code `0:0`),
     /// transitions the running node to `Completed`, records collected result metadata, and
@@ -2044,7 +2744,7 @@ impl AgentOrchestratorState {
                                 payload_obj.insert("stderr_path".to_string(), json!(live.stderr_path));
                                 payload_obj.insert("stdout_tail".to_string(), json!(live.stdout_tail));
                                 payload_obj.insert("stderr_tail".to_string(), json!(live.stderr_tail));
-                                dag.nodes[node_idx].output_artifact = Some(NodeArtifact {
+                                dag.nodes[node_idx].output_artifact = Some(SharedArtifact::new(NodeArtifact {
                                     id: format!("art-{dag_id}-{node_id}-slurm-{job_id}-result"),
                                     node_id: node_id.to_string(),
                                     name: format!("{node_id}-slurm-{job_id}-result.json"),
@@ -2056,7 +2756,7 @@ impl AgentOrchestratorState {
                                     ),
                                     payload: Value::Object(payload_obj),
                                     produced_at_ms: ts,
-                                });
+                                }));
                                 dag.nodes[node_idx].status = NodeStatus::Completed;
                                 dag.nodes[node_idx].worker_state = WorkerState::Completed;
                                 dag.nodes[node_idx].completed_at_ms = Some(ts);
@@ -2109,6 +2809,8 @@ impl AgentOrchestratorState {
                             dag_status = dag.status;
                         }
                     }
+                    drop(guard);
+                    self.persist_current_state();
                 }
                 (Some(live), state_str, sp)
             } else {
@@ -2172,9 +2874,16 @@ impl AgentOrchestratorState {
             ));
         };
 
+        if dag.status == WorkerState::Cancelled {
+            return Ok(dag.clone());
+        }
+
         let ts = now_ms();
         for node in &mut dag.nodes {
-            if node.status != NodeStatus::Completed {
+            if !matches!(
+                node.status,
+                NodeStatus::Completed | NodeStatus::Failed | NodeStatus::Rejected
+            ) {
                 node.status = NodeStatus::Cancelled;
                 node.worker_state = WorkerState::Cancelled;
             }
@@ -2190,7 +2899,33 @@ impl AgentOrchestratorState {
             message: format!("Workflow DAG '{dag_id}' cancelled."),
         });
 
-        Ok(dag.clone())
+        let result = dag.clone();
+        drop(guard);
+        self.persist_current_state();
+        Ok(result)
+    }
+}
+
+fn mirror_dag_artifacts_to_workspace(state: &AppState, dag: &WorkflowDag) {
+    for node in &dag.nodes {
+        if node.status != NodeStatus::Completed {
+            continue;
+        }
+        let Some(ref art) = node.output_artifact else {
+            continue;
+        };
+        let content = serde_json::to_string_pretty(&art.payload)
+            .unwrap_or_else(|_| art.payload.to_string());
+        state.ai_workspace.upsert_external_artifact(
+            art.id.clone(),
+            art.name.clone(),
+            "json".to_string(),
+            art.mime_type.clone(),
+            Some(dag.id.clone()),
+            art.summary.clone(),
+            content,
+            art.produced_at_ms,
+        );
     }
 }
 
@@ -2204,10 +2939,13 @@ pub async fn templates_get_handler(State(state): State<AppState>) -> Json<Value>
     }))
 }
 
-pub async fn dags_get_handler(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
-        "dags": state.agent_orchestrator.list_dags()
-    }))
+pub async fn dags_get_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state.agent_orchestrator.try_list_dags() {
+        Ok(dags) => Ok(Json(json!({ "dags": dags }))),
+        Err((status, body)) => Err((status, Json(body))),
+    }
 }
 
 pub async fn dags_post_handler(
@@ -2228,7 +2966,10 @@ pub async fn dag_run_handler(
         .agent_orchestrator
         .run_dag_with_slurm_dir(&id, &state.slurm_cluster.jobs_dir)
     {
-        Ok(dag) => Ok(Json(json!({ "dag": dag }))),
+        Ok(dag) => {
+            mirror_dag_artifacts_to_workspace(&state, &dag);
+            Ok(Json(json!({ "dag": dag })))
+        }
         Err((status, body)) => Err((status, Json(body))),
     }
 }
@@ -2236,20 +2977,59 @@ pub async fn dag_run_handler(
 pub async fn dag_node_approve_handler(
     State(state): State<AppState>,
     Path((id, node_id)): Path<(String, String)>,
-    body: Option<Json<ApproveNodeRequest>>,
+    body: Result<Json<ApproveNodeRequest>, JsonRejection>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let req = body.map(|Json(b)| b).unwrap_or(ApproveNodeRequest {
-        approved: true,
-        note: None,
-        decided_by: None,
-        auto_resume: true,
-    });
+    let Json(req) = match body {
+        Ok(extracted) => extracted,
+        Err(JsonRejection::MissingJsonContentType(err)) => {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(json!({
+                    "error": format!("Approval request requires Content-Type: application/json ({err})."),
+                    "code": "INVALID_CONTENT_TYPE"
+                })),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("Invalid approval JSON payload; explicit boolean 'approved' field is required ({err})."),
+                    "code": "INVALID_APPROVAL_PAYLOAD"
+                })),
+            ));
+        }
+    };
     match state
         .agent_orchestrator
         .approve_node_with_slurm(&id, &node_id, req, &state.slurm_cluster)
         .await
     {
-        Ok(dag) => Ok(Json(json!({ "dag": dag }))),
+        Ok(dag) => {
+            mirror_dag_artifacts_to_workspace(&state, &dag);
+            Ok(Json(json!({ "dag": dag })))
+        }
+        Err((status, body)) => Err((status, Json(body))),
+    }
+}
+
+pub async fn dag_node_retry_handler(
+    State(state): State<AppState>,
+    Path((id, node_id)): Path<(String, String)>,
+    body: Option<Json<RetryNodeRequest>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let req = body.map(|Json(b)| b).unwrap_or(RetryNodeRequest {
+        params: None,
+        auto_resume: true,
+    });
+    match state
+        .agent_orchestrator
+        .retry_node(&id, &node_id, req, &state.slurm_cluster.jobs_dir)
+    {
+        Ok(dag) => {
+            mirror_dag_artifacts_to_workspace(&state, &dag);
+            Ok(Json(json!({ "dag": dag })))
+        }
         Err((status, body)) => Err((status, Json(body))),
     }
 }
@@ -2263,7 +3043,14 @@ pub async fn dag_node_slurm_status_handler(
         .get_node_slurm_status(&id, &node_id, &state.slurm_cluster)
         .await
     {
-        Ok(payload) => Ok(Json(payload)),
+        Ok(payload) => {
+            if let Ok(dags) = state.agent_orchestrator.try_list_dags() {
+                if let Some(dag) = dags.iter().find(|d| d.id == id) {
+                    mirror_dag_artifacts_to_workspace(&state, dag);
+                }
+            }
+            Ok(Json(payload))
+        }
         Err((status, body)) => Err((status, Json(body))),
     }
 }
@@ -2360,10 +3147,7 @@ mod tests {
         let dag = state
             .create_dag(CreateDagRequest {
                 template_id: Some("cgm-sightline-voigt-cloudy".to_string()),
-                name: None,
-                description: None,
-                nodes: None,
-                edges: None,
+                ..Default::default()
             })
             .expect("create template dag");
         assert_eq!(dag.status, WorkerState::Idle);
@@ -2426,9 +3210,7 @@ mod tests {
         let state = AgentOrchestratorState::new();
         let dag = state
             .create_dag(CreateDagRequest {
-                template_id: None,
                 name: Some("Whitespace Edge Normalization".to_string()),
-                description: None,
                 nodes: Some(vec![
                     make_node(" parent ", "yt", false),
                     make_node(" child ", "trident", false),
@@ -2438,6 +3220,7 @@ mod tests {
                     to: " child ".to_string(),
                     artifact_key: Some(" ray_profile ".to_string()),
                 }]),
+                ..Default::default()
             })
             .expect("create dag with padded edge endpoints");
 
@@ -2461,10 +3244,7 @@ mod tests {
         let dag = state
             .create_dag(CreateDagRequest {
                 template_id: Some("galactic-halo-dynamics-stream".to_string()),
-                name: None,
-                description: None,
-                nodes: None,
-                edges: None,
+                ..Default::default()
             })
             .expect("create halo dag");
         let paused = state.run_dag(&dag.id).expect("run halo dag");
@@ -2491,10 +3271,7 @@ mod tests {
         let dag2 = state
             .create_dag(CreateDagRequest {
                 template_id: Some("jwst-highz-sed-spec".to_string()),
-                name: None,
-                description: None,
-                nodes: None,
-                edges: None,
+                ..Default::default()
             })
             .expect("create jwst dag");
         state.run_dag(&dag2.id).expect("run jwst dag");
@@ -2657,6 +3434,217 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn approval_gate_is_fail_closed_on_malformed_or_missing_payload() {
+        let tmp = std::env::temp_dir().join(format!("cgs-pa5-failclosed-{}", now_ms()));
+        let state = AppState::new(&tmp, &tmp);
+        let dag = state
+            .agent_orchestrator
+            .create_dag(CreateDagRequest {
+                template_id: Some("cgm-sightline-voigt-cloudy".to_string()),
+                ..Default::default()
+            })
+            .expect("create dag");
+        let paused = state.agent_orchestrator.run_dag(&dag.id).expect("run dag");
+        assert_eq!(paused.status, WorkerState::WaitingApproval);
+
+        let app = crate::build_router(state.clone());
+        let uri = format!(
+            "/api/orchestrator/dags/{}/nodes/voigtfit-components/approve",
+            dag.id
+        );
+
+        // 1. Malformed JSON -> 400 Bad Request (must NOT approve)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not valid json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Wrong field type {"approved": "false"} -> 400 Bad Request
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"approved":"false"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Missing required 'approved' field {} -> 400 Bad Request
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Missing Content-Type header -> 415 Unsupported Media Type
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&uri)
+                    .body(Body::from(r#"{"approved":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Verify DAG is STILL waiting_approval (never silently approved!)
+        let dags = state.agent_orchestrator.list_dags();
+        let current = dags.iter().find(|d| d.id == dag.id).unwrap();
+        assert_eq!(current.status, WorkerState::WaitingApproval);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn failed_dag_cannot_be_revived_by_parallel_approval_gate() {
+        let state = AgentOrchestratorState::new();
+        let dag = state
+            .create_dag(CreateDagRequest {
+                name: Some("Parallel Gates".to_string()),
+                nodes: Some(vec![
+                    make_node("gate-a", "yt", true),
+                    make_node("gate-b", "trident", true),
+                    make_node("final", "figure", false),
+                ]),
+                edges: Some(vec![
+                    DagEdge { from: "gate-a".into(), to: "final".into(), artifact_key: None },
+                    DagEdge { from: "gate-b".into(), to: "final".into(), artifact_key: None },
+                ]),
+                ..Default::default()
+            })
+            .expect("create parallel gates dag");
+
+        let paused = state.run_dag(&dag.id).expect("run parallel gates");
+        assert_eq!(paused.status, WorkerState::WaitingApproval);
+
+        // Reject gate-a -> gate-b is still pending_approval so DAG preserves unrelated branch (Wave-74E A52B-04)
+        let still_waiting = state
+            .approve_node(
+                &dag.id,
+                "gate-a",
+                ApproveNodeRequest {
+                    approved: false,
+                    note: Some("Bad fit".to_string()),
+                    decided_by: Some("reviewer".to_string()),
+                    auto_resume: false,
+                },
+            )
+            .expect("reject gate-a");
+        assert_eq!(still_waiting.status, WorkerState::WaitingApproval);
+
+        // Reject gate-b as well -> no active branches remain so DAG becomes Failed
+        let failed = state
+            .approve_node(
+                &dag.id,
+                "gate-b",
+                ApproveNodeRequest {
+                    approved: false,
+                    note: Some("Also bad".to_string()),
+                    decided_by: Some("reviewer".to_string()),
+                    auto_resume: false,
+                },
+            )
+            .expect("reject gate-b");
+        assert_eq!(failed.status, WorkerState::Failed);
+
+        // Approving any gate on a Failed DAG must be rejected with 409 CONFLICT (DAG_FAILED)
+        let (status, body) = state
+            .approve_node(
+                &dag.id,
+                "gate-b",
+                ApproveNodeRequest {
+                    approved: true,
+                    note: None,
+                    decided_by: Some("reviewer".to_string()),
+                    auto_resume: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["code"], "DAG_FAILED");
+    }
+
+    #[test]
+    fn enforces_field_size_limits_url_safe_node_ids_and_arc_artifact_sharing() {
+        let state = AgentOrchestratorState::new();
+
+        // Oversized params (>16 KiB) must be rejected
+        let mut big_node = make_node("n1", "yt", false);
+        big_node.params = json!({ "blob": "x".repeat(MAX_NODE_PARAMS_BYTES + 128) });
+        let (status, body) = state
+            .create_dag(CreateDagRequest {
+                name: Some("Too Big".to_string()),
+                nodes: Some(vec![big_node]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "PARAMS_TOO_LARGE");
+
+        // Slash in node id must be rejected
+        let (status, body) = state
+            .create_dag(CreateDagRequest {
+                name: Some("Bad ID".to_string()),
+                nodes: Some(vec![make_node("bad/id", "yt", false)]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "INVALID_NODE_ID");
+
+        // Upstream artifact is shared via Arc (no deep payload clone)
+        let dag = state
+            .create_dag(CreateDagRequest {
+                name: Some("Arc Sharing".to_string()),
+                nodes: Some(vec![
+                    make_node("up", "yt", false),
+                    make_node("down", "trident", false),
+                ]),
+                edges: Some(vec![DagEdge {
+                    from: "up".into(),
+                    to: "down".into(),
+                    artifact_key: None,
+                }]),
+                ..Default::default()
+            })
+            .expect("create arc sharing dag");
+        let done = state.run_dag(&dag.id).expect("run arc sharing dag");
+        let up = done.nodes.iter().find(|n| n.id == "up").unwrap();
+        let down = done.nodes.iter().find(|n| n.id == "down").unwrap();
+        assert!(Arc::ptr_eq(
+            &up.output_artifact.as_ref().unwrap().0,
+            &down.input_artifacts[0].0
+        ));
+    }
+
     struct MockSlurmBackend {
         online: bool,
         job_id: String,
@@ -2686,6 +3674,7 @@ mod tests {
                 sinfo: self.online,
                 sacct: self.online,
                 sbatch: self.online,
+                scancel: self.online,
             }
         }
 
@@ -2745,9 +3734,7 @@ mod tests {
         let state = AgentOrchestratorState::new();
         let err = state
             .create_dag(CreateDagRequest {
-                template_id: None,
                 name: Some("Bad Slurm Spec".to_string()),
-                description: None,
                 nodes: Some(vec![DagTemplateNodeSpec {
                     id: "bad-slurm".to_string(),
                     label: "Injected Slurm".to_string(),
@@ -2764,17 +3751,12 @@ mod tests {
                         walltime: "01:00:00".to_string(),
                         toolkit: "cloudy".to_string(),
                         nodes: Some(1),
-                        account: None,
-                        gpu_type: None,
-                        job_name: None,
-                        output_dir: None,
-                        input_path: None,
-                        extra_args: None,
-                        python_command: None,
+                        ..Default::default()
                     }),
                     approval_gate: None,
                 }]),
                 edges: Some(vec![]),
+                ..Default::default()
             })
             .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -3137,9 +4119,7 @@ mod tests {
 
         let dag = orch
             .create_dag(CreateDagRequest {
-                template_id: None,
                 name: Some("Concurrent Approval Race".to_string()),
-                description: None,
                 nodes: Some(vec![
                     DagTemplateNodeSpec {
                         id: "hpc-step".to_string(),
@@ -3157,13 +4137,7 @@ mod tests {
                             walltime: "01:00:00".to_string(),
                             toolkit: "cloudy".to_string(),
                             nodes: Some(1),
-                            account: None,
-                            gpu_type: None,
-                            job_name: None,
-                            output_dir: None,
-                            input_path: None,
-                            extra_args: None,
-                            python_command: None,
+                            ..Default::default()
                         }),
                         approval_gate: None,
                     },
@@ -3184,6 +4158,7 @@ mod tests {
                     to: "downstream".to_string(),
                     artifact_key: None,
                 }]),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3286,6 +4261,7 @@ mod tests {
             name: "Bounded Log".into(),
             description: "Verifies execution_log ring cap".into(),
             template_id: None,
+            execution_mode: ExecutionMode::default(),
             status: WorkerState::Idle,
             worker_state: WorkerState::Idle,
             nodes: Vec::new(),
@@ -3311,5 +4287,252 @@ mod tests {
             dag.execution_log.last().unwrap().message,
             format!("entry-{}", total - 1)
         );
+    }
+
+    #[tokio::test]
+    async fn w74e_retry_node_preserves_parallel_branches_and_mirrors_workspace_artifacts() {
+        let tmp = std::env::temp_dir().join(format!("cgs-w74e-orch-{}", now_ms()));
+        let app = crate::build_router(AppState::new(&tmp, &tmp));
+
+        // 1. Create a DAG with two parallel gated branches + custom params
+        let payload = json!({
+            "name": "Parallel Recovery DAG",
+            "nodes": [
+                {
+                    "id": "ray-a",
+                    "label": "Ray A",
+                    "tool": "yt",
+                    "params": { "impact_parameter_kpc": 120.0, "redshift": 0.4 }
+                },
+                {
+                    "id": "gate-a",
+                    "label": "Gate A",
+                    "tool": "voigtfit",
+                    "params": { "max_components": 2 },
+                    "approval_gate": { "required": true, "prompt": "Check branch A" }
+                },
+                {
+                    "id": "gate-b",
+                    "label": "Gate B",
+                    "tool": "cloudy",
+                    "params": { "uvb": "HM12" },
+                    "approval_gate": { "required": true, "prompt": "Check branch B" }
+                }
+            ],
+            "edges": [
+                { "from": "ray-a", "to": "gate-a" },
+                { "from": "ray-a", "to": "gate-a" }
+            ]
+        });
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let created: Value = serde_json::from_slice(&bytes).unwrap();
+        // Duplicate edge deduplicated (A52B-12)
+        assert_eq!(created["dag"]["edges"].as_array().unwrap().len(), 1);
+        let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+
+        // 2. Run DAG -> ray-a completes with dynamic params (b = 120.0 kpc), both gates pause
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let ran: Value = serde_json::from_slice(&bytes).unwrap();
+        let ray_a = ran["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ray-a")
+            .unwrap();
+        assert_eq!(
+            ray_a["output_artifact"]["payload"]["impact_parameter_kpc"],
+            120.0
+        );
+
+        // Completed artifact mirrored to /api/ai/artifacts (A52B-03)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/ai/artifacts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let arts: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(arts["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == format!("art-{dag_id}-ray-a")));
+
+        // 3. Reject gate-a -> gate-b remains PendingApproval so DAG stays WaitingApproval
+        let reject_body = json!({ "approved": false, "note": "Need 3 components", "decided_by": "pi" });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/gate-a/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(reject_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let rejected: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rejected["dag"]["status"], "waiting_approval");
+
+        // 4. Retry gate-a with updated params -> transitions back to pending_approval with new params
+        let retry_body = json!({ "params": { "max_components": 3 }, "auto_resume": true });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/gate-a/retry"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(retry_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let retried: Value = serde_json::from_slice(&bytes).unwrap();
+        let gate_a = retried["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "gate-a")
+            .unwrap();
+        assert_eq!(gate_a["status"], "pending_approval");
+        assert_eq!(gate_a["params"]["max_components"], 3);
+        assert!(gate_a["error"].is_null());
+
+        // 5. Disk persistence survives restart (A52B-09)
+        let reloaded = AgentOrchestratorState::with_storage(tmp.join("orchestrator_dags.json"));
+        assert_eq!(reloaded.list_dags().len(), 1);
+        assert_eq!(reloaded.list_dags()[0].id, dag_id);
+
+        // 6. Custom DAG validation rejects empty tool and unsafe node ID (A52B-12)
+        let bad_tool = json!({
+            "nodes": [{ "id": "ok-node", "label": "Bad", "tool": "  " }],
+            "edges": []
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_tool.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let bad_id = json!({
+            "nodes": [{ "id": "../bad/id", "label": "Bad", "tool": "yt" }],
+            "edges": []
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_id.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Live execution_mode rejects local-only nodes so simulated outputs are never passed off as live
+        let live_local = json!({
+            "name": "Live Local Reject",
+            "execution_mode": "live",
+            "nodes": [{ "id": "local-yt", "label": "Local YT", "tool": "yt" }],
+            "edges": []
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(live_local.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Retry with auto_resume=false preserves unrelated waiting_approval branch state
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/gate-a/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "approved": false, "note": "reject again" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/gate-a/retry"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "auto_resume": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let paused_retry: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(paused_retry["dag"]["status"], "waiting_approval");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

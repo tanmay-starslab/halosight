@@ -8,8 +8,8 @@ import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { settingsStore } from '../state/settingsStore';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import { MAP_2D_FIELD_BY_ID, mapStoreFieldTo2DField } from '../lib/fitsWorkspaceSync';
-import { getToolkitRegistry } from '../lib/toolkitRegistry';
-import { LABS_HUB_CATALOG } from '../data/labsHubCatalog';
+import { TOOLKIT_REGISTRY_COUNT } from '../lib/toolkitIds';
+import { LABS_HUB_COUNT } from '../data/defaultShortcuts';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
@@ -766,8 +766,8 @@ export class StatusBar {
     }
 
     // Studio workspace
-    const labsCount = LABS_HUB_CATALOG.length;
-    const toolkitsCount = getToolkitRegistry().length;
+    const labsCount = LABS_HUB_COUNT;
+    const toolkitsCount = TOOLKIT_REGISTRY_COUNT;
     const isRec = this.macroState.isRecording;
     this.leftCtxEl.innerHTML = `
       <span class="sb-pill" data-slot="studio-labs" data-tooltip="Registered Science Labs">${labsCount} Labs</span>

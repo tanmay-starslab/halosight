@@ -374,7 +374,16 @@ def test_ortho_ray_applies_units_and_preserves_export_path_and_executable_derive
                     "coords": [0.5, 0.5],
                     "units": "code_length",
                 },
-                "derived_fields": [],
+                "derived_fields": [
+                    {
+                        "ftype": "gas",
+                        "name": "sound_speed_test",
+                        "formula": "sqrt((5 / 3) * k_B * T / (0.6 * m_p))",
+                        "units": "km/s",
+                        "aliases": {"T": ["gas", "temperature"]},
+                        "sampling_type": "local",
+                    },
+                ],
                 "plot": {
                     "mode": "volume_stats",
                     "field": ["gas", "sound_speed_test"],
@@ -413,3 +422,182 @@ def test_ortho_ray_applies_units_and_preserves_export_path_and_executable_derive
 
     unity_out = ns["_unity_scalar_test"](("gas", "unity_scalar_test"), ad)
     assert float(unity_out.v) == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Wave-74D Phase B1 Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_b1_sec_01_bounded_exponentiation_prevents_dos() -> None:
+    tree_nested = yw.validate_derived_field_ast("9**9**9", [])
+    with pytest.raises(yw.WorkerError) as exc1:
+        yw.evaluate_ast_safe(tree_nested, {}, {})
+    assert exc1.value.code == "INVALID_FIELD"
+
+    tree_large = yw.validate_derived_field_ast("2**1000", [])
+    with pytest.raises(yw.WorkerError) as exc2:
+        yw.evaluate_ast_safe(tree_large, {}, {})
+    assert exc2.value.code == "INVALID_FIELD"
+
+    # Safe small exponents still work
+    tree_ok = yw.validate_derived_field_ast("2**10", [])
+    assert yw.evaluate_ast_safe(tree_ok, {}, {}) == pytest.approx(1024.0)
+
+
+def test_b1_confinement_02_empty_or_unresolvable_allowed_roots_fails_closed(tmp_path: Path) -> None:
+    f = tmp_path / "snap.hdf5"
+    f.write_bytes(b"data")
+
+    with pytest.raises(yw.WorkerError) as exc1:
+        yw.validate_confined_path(str(f), [])
+    assert exc1.value.code == "PATH_CONFINEMENT"
+
+    with pytest.raises(yw.WorkerError) as exc2:
+        yw.validate_confined_path(str(f), [str(tmp_path / "does_not_exist")])
+    assert exc2.value.code == "PATH_CONFINEMENT"
+
+
+def test_b1_phys_03_sanitizes_derived_field_function_identifier() -> None:
+    script, _ = yw.generate_reproducible_script(
+        "snap.hdf5",
+        {"kind": "all_data"},
+        [
+            {
+                "ftype": "gas",
+                "name": "my-field.v2 test",
+                "formula": "rho / rho_0",
+                "units": "dimensionless",
+                "aliases": {"rho": ["gas", "density"]},
+                "sampling_type": "local",
+            }
+        ],
+        {"mode": "slice", "field": ["gas", "my-field.v2 test"], "axis": "z"},
+    )
+    ast.parse(script)
+    assert "def _my_field_v2_test(field, data):" in script
+    assert "name=('gas', 'my-field.v2 test')" in script
+
+
+@pytest.mark.skipif(not HAS_YT, reason="yt/unyt not installed")
+def test_b1_phys_01_02_04_05_06_hardening(synthetic_yt_worker: yw.YtWorkbenchWorker) -> None:
+    # B1-PHYS-01: slice & projection with center='max' and center='min'
+    for mode in ("slice", "projection"):
+        for center in ("max", "min"):
+            resp = synthetic_yt_worker.handle_request(
+                {
+                    "id": f"center-{mode}-{center}",
+                    "op": "execute",
+                    "params": {
+                        "dataset_id": "syn-ds-1",
+                        "container": {"kind": "all_data"},
+                        "derived_fields": [],
+                        "plot": {
+                            "mode": mode,
+                            "field": ["gas", "density"],
+                            "axis": "x",
+                            "center": center,
+                            "resolution": 64,
+                        },
+                    },
+                }
+            )
+            assert resp["ok"] is True, f"{mode} center={center} failed: {resp}"
+
+    # B1-PHYS-02: Log Density Contrast preset with rho_0 passes unyt dimensional validation
+    dc_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "density-contrast",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [
+                    {
+                        "ftype": "gas",
+                        "name": "density_contrast",
+                        "formula": "log10(maximum(rho / rho_0, 1e-12))",
+                        "units": "dimensionless",
+                        "aliases": {"rho": ["gas", "density"]},
+                        "sampling_type": "local",
+                    }
+                ],
+                "plot": {
+                    "mode": "volume_stats",
+                    "field": ["gas", "density_contrast"],
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert dc_resp["ok"] is True, f"density_contrast failed: {dc_resp}"
+
+    # B1-PHYS-05: removing derived field cleans it up from cached dataset
+    removed_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "density-contrast-removed",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {
+                    "mode": "volume_stats",
+                    "field": ["gas", "density_contrast"],
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert removed_resp["ok"] is False
+    assert removed_resp["error"]["code"] == "INVALID_FIELD"
+
+    # B1-PHYS-04: particle mode respects axis='x' (y, z)
+    part_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "particle-x",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {
+                    "mode": "particle",
+                    "field": ["gas", "density"],
+                    "axis": "x",
+                    "ptype": "io",
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert part_resp["ok"] is True
+    assert part_resp["result"]["frb"]["x_label"] == "particle_position_y"
+    assert part_resp["result"]["frb"]["y_label"] == "particle_position_z"
+    assert "particle_position_y" in part_resp["result"]["python_script"]
+    assert "particle_position_z" in part_resp["result"]["python_script"]
+
+    # B1-PHYS-06: 2D phase FRB labels reflect log10 when x_log/y_log enabled
+    phase_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "phase-log",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {
+                    "mode": "phase_2d",
+                    "x_field": ["gas", "density"],
+                    "y_field": ["gas", "temperature"],
+                    "z_field": ["gas", "mass"],
+                    "x_log": True,
+                    "y_log": True,
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert phase_resp["ok"] is True
+    assert phase_resp["result"]["frb"]["x_label"] == "log10(density)"
+    assert phase_resp["result"]["frb"]["y_label"] == "log10(temperature)"

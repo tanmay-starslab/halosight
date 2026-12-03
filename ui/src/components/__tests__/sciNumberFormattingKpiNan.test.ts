@@ -96,11 +96,13 @@ describe('Scientific number formatting & KPI NaN/nullish hardening', () => {
   });
 
   it('AnalysisView guards LOS sample tooltip, highlight, and parcel formatting against non-finite values', () => {
-    const code = readSrc('components/AnalysisView.ts');
-    assert.ok(code.includes("import { safeFixed } from '../utils/safeFormat';"));
-    assert.ok(code.includes('safeFixed(sample.log_nh, 2)'));
-    assert.ok(code.includes('safeFixed(sample.log_t, 2)'));
-    assert.ok(code.includes('safeFixed(sample.log_z, 2)'));
-    assert.ok(!code.includes('sample.log_nh.toFixed(2)'));
+    const viewCode = readSrc('components/AnalysisView.ts');
+    const losCode = readSrc('components/analysis/analysisLosFormat.ts');
+    assert.ok(losCode.includes("import { safeFixed } from '../../utils/safeFormat';"));
+    assert.ok(losCode.includes('safeFixed(sample.log_nh, 2)'));
+    assert.ok(losCode.includes('safeFixed(sample.log_t, 2)'));
+    assert.ok(losCode.includes('safeFixed(sample.log_z, 2)'));
+    assert.ok(!viewCode.includes('sample.log_nh.toFixed(2)'));
+    assert.ok(!losCode.includes('sample.log_nh.toFixed(2)'));
   });
 });

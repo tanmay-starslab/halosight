@@ -12,7 +12,10 @@ import {
   isFullCatalogLoaded,
   subscribeCatalogLoaded,
 } from '../../data/catalog';
-import { BUILTIN_TOOLKIT_IDS, normalizeToolkitId } from '../toolkitIds';
+import { BUILTIN_TOOLKIT_IDS, TOOLKIT_REGISTRY_COUNT, normalizeToolkitId } from '../toolkitIds';
+import { getToolkitRegistry } from '../toolkitRegistry';
+import { DEFAULT_SHORTCUT_ENTRIES, LABS_HUB_COUNT, LABS_HUB_IDS } from '../../data/defaultShortcuts';
+import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
 import { hashSeed } from '../../utils/sharedHelpers';
 
 const UI_ROOT = process.cwd();
@@ -205,6 +208,94 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
       spectraSrc,
       /const workspaceVisible = !opts\?\.deferInitialCast;[\s\S]*?this\.paneVisible = workspaceVisible;/,
       'SpectraPane must initialize paneVisible from workspace visibility alone so leaving 3D/Explorer triggers deferred cast',
+    );
+  });
+
+  it('w74f keeps toolkitRegistry, labsHubCatalog, FloatingWindowManager, RenderStudioPanel, fileDropRouter, and lazy glass icons out of entry', () => {
+    // Parity between lightweight metadata modules and full lazy registries
+    assert.equal(
+      TOOLKIT_REGISTRY_COUNT,
+      getToolkitRegistry().length,
+      'TOOLKIT_REGISTRY_COUNT must stay in sync with getToolkitRegistry().length',
+    );
+    assert.equal(
+      LABS_HUB_COUNT,
+      LABS_HUB_CATALOG.length,
+      'LABS_HUB_COUNT must stay in sync with LABS_HUB_CATALOG.length',
+    );
+    assert.deepEqual(
+      [...LABS_HUB_IDS],
+      LABS_HUB_CATALOG.map((e) => e.id),
+      'LABS_HUB_IDS must match LABS_HUB_CATALOG IDs in order',
+    );
+    for (const defEntry of DEFAULT_SHORTCUT_ENTRIES) {
+      const full = LABS_HUB_CATALOG.find((e) => e.id === defEntry.id);
+      assert.deepEqual(defEntry, full, `DEFAULT_SHORTCUT_ENTRIES[${defEntry.id}] must match LABS_HUB_CATALOG`);
+    }
+
+    // StatusBar must not statically import toolkitRegistry or labsHubCatalog
+    const statusBarSrc = readUi('src/components/StatusBar.ts');
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\.\/lib\/toolkitRegistry['"]/m.test(statusBarSrc),
+      'StatusBar.ts must not statically import toolkitRegistry',
+    );
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\.\/data\/labsHubCatalog['"]/m.test(statusBarSrc),
+      'StatusBar.ts must not statically import labsHubCatalog',
+    );
+
+    // ScaleRail must not statically value-import labsHubCatalog or full lab/toolkit glass icon packs
+    const railSrc = readUi('src/components/ScaleRail.ts');
+    for (const mod of [
+      '../data/labsHubCatalog',
+      '../icons/labGlassIcons',
+      '../icons/toolkitGlassIcons',
+    ]) {
+      const esc = mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.ok(
+        !new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*['"]${esc}['"]`, 'm').test(railSrc),
+        `ScaleRail.ts must not statically value-import ${mod}`,
+      );
+    }
+
+    // Viewport3D must lazy-load RenderStudioPanel instead of static value-importing it
+    const vpSrc = readUi('src/components/Viewport3D.ts');
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\/RenderStudioPanel['"]/m.test(vpSrc),
+      'Viewport3D.ts must not statically value-import RenderStudioPanel',
+    );
+    assert.match(
+      vpSrc,
+      /import\(\s*['"]\.\/RenderStudioPanel['"]\s*\)/,
+      'Viewport3D.ts must dynamically import RenderStudioPanel on demand',
+    );
+
+    // main.ts must lazy-load FloatingWindowManager and fileDropRouter
+    const mainSrc = readUi('src/main.ts');
+    for (const mod of ['./components/FloatingWindowManager', './lib/fileDropRouter']) {
+      const esc = mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.ok(
+        !new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*['"]${esc}['"]`, 'm').test(mainSrc),
+        `main.ts must not statically value-import ${mod}`,
+      );
+      assert.ok(
+        new RegExp(`import\\(\\s*['"]${esc}['"]\\s*\\)`).test(mainSrc),
+        `main.ts must dynamically import ${mod}`,
+      );
+    }
+
+    // ScaleRail must hydrate lazy labsHubCatalog when cross-tab updates introduce unresolved shortcut IDs
+    assert.match(
+      railSrc,
+      /shortcutsStore\.subscribe\(\(\)\s*=>\s*\{[\s\S]*?hasUnresolvedShortcutIds\(shortcutsStore\.getIds\(\)\)[\s\S]*?this\.ensureLabsCatalogLoaded\(\)/,
+      'ScaleRail.ts must trigger ensureLabsCatalogLoaded() on shortcutsStore updates with unresolved IDs',
+    );
+
+    // main.ts onDrop must pick the primary supported file before extracting its native File.path
+    assert.match(
+      mainSrc,
+      /pickPrimaryDroppedFile\(files\.map\(\(f\)\s*=>\s*f\.name\)\)[\s\S]*?extractNativePathFromDrop\(targetFile,\s*null\)/,
+      'main.ts onDrop must choose primary targetFile before extracting its native path',
     );
   });
 });
