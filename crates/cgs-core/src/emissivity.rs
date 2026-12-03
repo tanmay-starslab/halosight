@@ -174,36 +174,205 @@ pub fn line_index_by_id(id: &str) -> Option<usize> {
             return Some(idx);
         }
     }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "ha" | "halpha" | "h_alpha" => Some(0),
-        "lya" | "lyalpha" | "hi" | "h1" => Some(1),
-        "oii" | "o2" => Some(2),
-        "oiii" | "o3" => Some(3),
-        "nii" | "n2" => Some(4),
-        "mgii" | "mg2" => Some(5),
-        "ciii" | "c3" => Some(6),
-        "civ" | "c4" => Some(7),
-        "ovi" | "o6" => Some(8),
-        "ovii" | "o7" | "xray" => Some(9),
-        "oviii" | "o8" => Some(10),
-        "fexxv" | "fe25" => Some(11),
-        _ => None,
+    const ALIASES: &[(&str, usize)] = &[
+        ("ha", 0),
+        ("halpha", 0),
+        ("h_alpha", 0),
+        ("lya", 1),
+        ("lyalpha", 1),
+        ("hi", 1),
+        ("h1", 1),
+        ("oii", 2),
+        ("o2", 2),
+        ("oiii", 3),
+        ("o3", 3),
+        ("nii", 4),
+        ("n2", 4),
+        ("mgii", 5),
+        ("mg2", 5),
+        ("ciii", 6),
+        ("c3", 6),
+        ("civ", 7),
+        ("c4", 7),
+        ("ovi", 8),
+        ("o6", 8),
+        ("ovii", 9),
+        ("o7", 9),
+        ("xray", 9),
+        ("oviii", 10),
+        ("o8", 10),
+        ("fexxv", 11),
+        ("fe25", 11),
+    ];
+    for &(alias, idx) in ALIASES {
+        if trimmed.eq_ignore_ascii_case(alias) {
+            return Some(idx);
+        }
     }
+    None
 }
+
+const NH_INV_SPAN: f64 = (NH_LEN - 1) as f64 / (NH_MAX - NH_MIN);
+const Z_INV_SPAN: f64 = (Z_LEN - 1) as f64 / (Z_MAX - Z_MIN);
+const T_INV_SPAN: f64 = (T_LEN - 1) as f64 / (T_MAX - T_MIN);
+
+const Z_STRIDE: usize = T_LEN;
+const NH_STRIDE: usize = Z_LEN * T_LEN;
+const LINE_STRIDE: usize = NH_LEN * NH_STRIDE;
+
+const fn build_decode_u8_lut() -> [f64; 256] {
+    let mut lut = [EPS_NEGLIGIBLE; 256];
+    let mut q = 1usize;
+    while q < 256 {
+        lut[q] = EPS_MIN + (q as f64 / 255.0) * (EPS_MAX - EPS_MIN);
+        q += 1;
+    }
+    lut
+}
+
+static DECODE_U8_LUT: [f64; 256] = build_decode_u8_lut();
 
 #[inline]
 fn decode_u8(q: u8) -> f64 {
-    if q == 0 {
-        EPS_NEGLIGIBLE
-    } else {
-        EPS_MIN + (q as f64 / 255.0) * (EPS_MAX - EPS_MIN)
-    }
+    DECODE_U8_LUT[q as usize]
 }
 
-#[inline]
-fn lut_val(line_idx: usize, i_nh: usize, i_z: usize, i_t: usize) -> f64 {
-    let flat = (((line_idx * NH_LEN + i_nh) * Z_LEN + i_z) * T_LEN) + i_t;
-    decode_u8(CLOUDY_LUT[flat])
+/// Precomputed trilinear grid coordinates & extrapolation deltas in `(log10 nH, log10 Z/Zsun, log10 T)`,
+/// hoisted across multi-line evaluations at identical gas state.
+#[derive(Debug, Clone, Copy)]
+struct EmissivityGridCoord {
+    /// Flattened `(i0, j0, k0)` base offset within a single line's 3D slice.
+    cell_offset: usize,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    d_nh: f64,
+    nh_in_offset: usize,
+    nh_in_fx: f64,
+    inv_nh_span: f64,
+    d_z: f64,
+}
+
+impl EmissivityGridCoord {
+    #[inline]
+    fn new(log_nh: f64, log_z_sun: f64, log_t: f64) -> Self {
+        let nh_edge = log_nh.clamp(NH_MIN, NH_MAX);
+        let z_edge = log_z_sun.clamp(Z_MIN, Z_MAX);
+        let t_edge = log_t.clamp(T_MIN, T_MAX);
+
+        let x_nh = (nh_edge - NH_MIN) * NH_INV_SPAN;
+        let x_z = (z_edge - Z_MIN) * Z_INV_SPAN;
+        let x_t = (t_edge - T_MIN) * T_INV_SPAN;
+
+        let i0 = (x_nh.floor() as usize).min(NH_LEN - 2);
+        let j0 = (x_z.floor() as usize).min(Z_LEN - 2);
+        let k0 = (x_t.floor() as usize).min(T_LEN - 2);
+
+        let fx = (x_nh - i0 as f64).clamp(0.0, 1.0);
+        let fy = (x_z - j0 as f64).clamp(0.0, 1.0);
+        let fz = (x_t - k0 as f64).clamp(0.0, 1.0);
+
+        let cell_offset = i0 * NH_STRIDE + j0 * Z_STRIDE + k0;
+        let d_nh = log_nh - nh_edge;
+        let (nh_in_offset, nh_in_fx, inv_nh_span) = if d_nh.is_finite() && d_nh != 0.0 {
+            let nh_in = nh_edge - NH_SLOPE_SPAN_DEX.copysign(d_nh);
+            let x_in = (nh_in.clamp(NH_MIN, NH_MAX) - NH_MIN) * NH_INV_SPAN;
+            let i_in = (x_in.floor() as usize).min(NH_LEN - 2);
+            let fx_in = (x_in - i_in as f64).clamp(0.0, 1.0);
+            (i_in * NH_STRIDE + j0 * Z_STRIDE + k0, fx_in, 1.0 / (nh_edge - nh_in))
+        } else {
+            (cell_offset, fx, 0.0)
+        };
+        let d_z = log_z_sun - z_edge;
+
+        Self {
+            cell_offset,
+            fx,
+            fy,
+            fz,
+            d_nh,
+            nh_in_offset,
+            nh_in_fx,
+            inv_nh_span,
+            d_z,
+        }
+    }
+
+    #[inline]
+    fn eval_trilinear_cell(line_base: usize, cell_offset: usize, fx: f64, fy: f64, fz: f64) -> (f64, f64, bool) {
+        let base0 = line_base + cell_offset;
+        let base1 = base0 + NH_STRIDE;
+
+        let q000 = CLOUDY_LUT[base0];
+        let q001 = CLOUDY_LUT[base0 + 1];
+        let q010 = CLOUDY_LUT[base0 + Z_STRIDE];
+        let q011 = CLOUDY_LUT[base0 + Z_STRIDE + 1];
+        let q100 = CLOUDY_LUT[base1];
+        let q101 = CLOUDY_LUT[base1 + 1];
+        let q110 = CLOUDY_LUT[base1 + Z_STRIDE];
+        let q111 = CLOUDY_LUT[base1 + Z_STRIDE + 1];
+
+        let all_nonzero = (q000 != 0)
+            & (q001 != 0)
+            & (q010 != 0)
+            & (q011 != 0)
+            & (q100 != 0)
+            & (q101 != 0)
+            & (q110 != 0)
+            & (q111 != 0);
+
+        let c000 = decode_u8(q000);
+        let c001 = decode_u8(q001);
+        let c010 = decode_u8(q010);
+        let c011 = decode_u8(q011);
+        let c100 = decode_u8(q100);
+        let c101 = decode_u8(q101);
+        let c110 = decode_u8(q110);
+        let c111 = decode_u8(q111);
+
+        let c00 = c000 + (c001 - c000) * fz;
+        let c01 = c010 + (c011 - c010) * fz;
+        let c10 = c100 + (c101 - c100) * fz;
+        let c11 = c110 + (c111 - c110) * fz;
+
+        let c0 = c00 + (c01 - c00) * fy;
+        let c1 = c10 + (c11 - c10) * fy;
+
+        let val = c0 + (c1 - c0) * fx;
+        let dy = (c01 - c00) + ((c11 - c10) - (c01 - c00)) * fx;
+        (val, dy, all_nonzero)
+    }
+
+    #[inline]
+    fn eval_line(&self, line_idx: usize) -> f64 {
+        if line_idx >= NUM_LINES {
+            return EPS_NEGLIGIBLE;
+        }
+        let line_base = line_idx * LINE_STRIDE;
+        let (mut log_eps, dy, all_nonzero) =
+            Self::eval_trilinear_cell(line_base, self.cell_offset, self.fx, self.fy, self.fz);
+        if all_nonzero {
+            if self.inv_nh_span != 0.0 {
+                let (inner_raw, _, _) = Self::eval_trilinear_cell(
+                    line_base,
+                    self.nh_in_offset,
+                    self.nh_in_fx,
+                    self.fy,
+                    self.fz,
+                );
+                let inner = inner_raw.max(EPS_NEGLIGIBLE);
+                if inner > EPS_NEGLIGIBLE {
+                    let slope = (log_eps - inner) * self.inv_nh_span;
+                    log_eps += slope.clamp(0.0, 2.0) * self.d_nh;
+                }
+            }
+            if self.d_z.is_finite() && self.d_z != 0.0 {
+                let slope = dy * Z_INV_SPAN;
+                log_eps += slope.clamp(0.0, 1.0) * self.d_z;
+            }
+        }
+        log_eps.max(EPS_NEGLIGIBLE)
+    }
 }
 
 /// Exact trilinear interpolation in `(log10 nH, log10 Z/Zsun, log10 T)` returning
@@ -225,58 +394,7 @@ pub fn log10_emissivity(line_idx: usize, log_nh: f64, log_z_sun: f64, log_t: f64
     if line_idx >= NUM_LINES {
         return EPS_NEGLIGIBLE;
     }
-
-    let x_nh = ((log_nh.clamp(NH_MIN, NH_MAX) - NH_MIN) / (NH_MAX - NH_MIN)) * (NH_LEN - 1) as f64;
-    let x_z = ((log_z_sun.clamp(Z_MIN, Z_MAX) - Z_MIN) / (Z_MAX - Z_MIN)) * (Z_LEN - 1) as f64;
-    let x_t = ((log_t.clamp(T_MIN, T_MAX) - T_MIN) / (T_MAX - T_MIN)) * (T_LEN - 1) as f64;
-
-    let i0 = (x_nh.floor() as usize).min(NH_LEN - 2);
-    let j0 = (x_z.floor() as usize).min(Z_LEN - 2);
-    let k0 = (x_t.floor() as usize).min(T_LEN - 2);
-
-    let fx = (x_nh - i0 as f64).clamp(0.0, 1.0);
-    let fy = (x_z - j0 as f64).clamp(0.0, 1.0);
-    let fz = (x_t - k0 as f64).clamp(0.0, 1.0);
-
-    let c000 = lut_val(line_idx, i0, j0, k0);
-    let c001 = lut_val(line_idx, i0, j0, k0 + 1);
-    let c010 = lut_val(line_idx, i0, j0 + 1, k0);
-    let c011 = lut_val(line_idx, i0, j0 + 1, k0 + 1);
-    let c100 = lut_val(line_idx, i0 + 1, j0, k0);
-    let c101 = lut_val(line_idx, i0 + 1, j0, k0 + 1);
-    let c110 = lut_val(line_idx, i0 + 1, j0 + 1, k0);
-    let c111 = lut_val(line_idx, i0 + 1, j0 + 1, k0 + 1);
-
-    let c00 = c000 + (c001 - c000) * fz;
-    let c01 = c010 + (c011 - c010) * fz;
-    let c10 = c100 + (c101 - c100) * fz;
-    let c11 = c110 + (c111 - c110) * fz;
-
-    let c0 = c00 + (c01 - c00) * fy;
-    let c1 = c10 + (c11 - c10) * fy;
-
-    let mut log_eps = c0 + (c1 - c0) * fx;
-    let corners = [c000, c001, c010, c011, c100, c101, c110, c111];
-    if corners.iter().all(|&c| c > EPS_NEGLIGIBLE) {
-        let nh_edge = log_nh.clamp(NH_MIN, NH_MAX);
-        let d_nh = log_nh - nh_edge;
-        if d_nh.is_finite() && d_nh != 0.0 {
-            // Slope fitted over 1 dex inside the edge: one 0.2-dex u8 cell quantizes it in 0.7 steps.
-            let nh_in = nh_edge - NH_SLOPE_SPAN_DEX.copysign(d_nh);
-            let inner = log10_emissivity(line_idx, nh_in, log_z_sun.clamp(Z_MIN, Z_MAX), log_t);
-            if inner > EPS_NEGLIGIBLE {
-                let slope = (log_eps - inner) / (nh_edge - nh_in);
-                log_eps += slope.clamp(0.0, 2.0) * d_nh;
-            }
-        }
-        let d_z = log_z_sun - log_z_sun.clamp(Z_MIN, Z_MAX);
-        if d_z.is_finite() && d_z != 0.0 {
-            let dy = (c01 - c00) + ((c11 - c10) - (c01 - c00)) * fx;
-            let slope = dy * (Z_LEN - 1) as f64 / (Z_MAX - Z_MIN);
-            log_eps += slope.clamp(0.0, 1.0) * d_z;
-        }
-    }
-    log_eps.max(EPS_NEGLIGIBLE)
+    EmissivityGridCoord::new(log_nh, log_z_sun, log_t).eval_line(line_idx)
 }
 
 /// Linear volume emissivity $\epsilon$ in `erg s^-1 cm^-3`.
@@ -286,7 +404,7 @@ pub fn emissivity_cgs(line_idx: usize, log_nh: f64, log_z_sun: f64, log_t: f64) 
     if log_eps <= EPS_NEGLIGIBLE + 0.5 {
         0.0
     } else {
-        10.0_f64.powf(log_eps)
+        (log_eps * std::f64::consts::LN_10).exp()
     }
 }
 
@@ -421,11 +539,14 @@ pub fn evaluate_all_emissivities_at_z(
     let log_path_cm = (path_kpc_eff * CM_PER_KPC).log10();
     // Exact cosmological (1 + z)^-4 Tolman surface-brightness dimming (Tolman 1930, PNAS 16, 511).
     let tolman_dim_dex = 4.0 * (1.0 + redshift_eff).log10();
+    let sb_offset = log_path_cm - LOG10_4PI_ARCSEC2_PER_SR - tolman_dim_dex;
+    // Hoist trilinear grid coordinate & extrapolation calculation once across all 12 lines.
+    let coord = EmissivityGridCoord::new(log_nh_eff, log_z_eff, log_t_eff);
     let mut lines = Vec::with_capacity(NUM_LINES);
 
     for (idx, spec) in EMISSION_LINES.iter().enumerate() {
-        let log_emissivity = log10_emissivity(idx, log_nh_eff, log_z_eff, log_t_eff);
-        let log_sb = log_emissivity + log_path_cm - LOG10_4PI_ARCSEC2_PER_SR - tolman_dim_dex;
+        let log_emissivity = coord.eval_line(idx);
+        let log_sb = log_emissivity + sb_offset;
         let (facility, limit_log_sb) = reference_facility_for_line(spec.id);
         lines.push(EmissionLinePrediction {
             id: spec.id.to_string(),
@@ -833,5 +954,77 @@ mod tests {
             ha_m3.log_emissivity,
             ha_m5.log_emissivity
         );
+    }
+
+    #[test]
+    fn batch24_hoisted_coord_and_lut_decode_exact_parity() {
+        // Verify compile-time DECODE_U8_LUT matches exact formula for all 256 byte values.
+        assert_eq!(decode_u8(0), EPS_NEGLIGIBLE);
+        for q in 1u8..=255 {
+            let expected = EPS_MIN + (q as f64 / 255.0) * (EPS_MAX - EPS_MIN);
+            assert_eq!(decode_u8(q).to_bits(), expected.to_bits());
+        }
+
+        // Verify evaluate_all_emissivities_at_z (hoisted EmissivityGridCoord) matches per-line
+        // log10_emissivity and linear emissivity_cgs across interior, edge, and extrapolated regimes.
+        let probes = [
+            (-3.0, 5.45, -0.5, 10.0, 0.0),
+            (-8.5, 4.2, -4.5, 25.0, 1.5),
+            (5.2, 6.8, 1.5, 5.0, 0.25),
+            (0.0, 4.1, 0.0, 1.0, 3.0),
+        ];
+        for (log_nh, log_t, log_z, path_kpc, z) in probes {
+            let resp = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, path_kpc, z);
+            let sb_off = (path_kpc * CM_PER_KPC).log10()
+                - LOG10_4PI_ARCSEC2_PER_SR
+                - 4.0 * (1.0 + z).log10();
+            for (idx, line) in resp.lines.iter().enumerate() {
+                let single = log10_emissivity(idx, log_nh, log_z, log_t);
+                assert!(
+                    (line.log_emissivity - single).abs() < 1e-13,
+                    "line {idx} hoisted mismatch: {} vs {}",
+                    line.log_emissivity,
+                    single
+                );
+                assert!(
+                    (line.log_sb - (single + sb_off)).abs() < 1e-12,
+                    "line {idx} log_sb mismatch"
+                );
+                let lin = emissivity_cgs(idx, log_nh, log_z, log_t);
+                let lin_ref = if single <= EPS_NEGLIGIBLE + 0.5 {
+                    0.0
+                } else {
+                    10.0_f64.powf(single)
+                };
+                if lin_ref > 0.0 {
+                    assert!(
+                        (lin - lin_ref).abs() / lin_ref < 1e-13,
+                        "line {idx} linear emissivity mismatch: {lin:e} vs {lin_ref:e}"
+                    );
+                } else {
+                    assert_eq!(lin, 0.0);
+                }
+            }
+        }
+
+        // Verify zero-alloc alias lookup covers all shorthands case-insensitively.
+        for (alias, expected) in [
+            ("Ha", 0),
+            ("HALPHA", 0),
+            ("LyA", 1),
+            ("oii", 2),
+            ("OIII", 3),
+            ("NII", 4),
+            ("MgII", 5),
+            ("CIII", 6),
+            ("CIV", 7),
+            ("OVI", 8),
+            ("OVII", 9),
+            ("XRAY", 9),
+            ("OVIII", 10),
+            ("FeXXV", 11),
+        ] {
+            assert_eq!(line_index_by_id(alias), Some(expected));
+        }
     }
 }
