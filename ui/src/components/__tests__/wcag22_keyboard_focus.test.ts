@@ -145,8 +145,8 @@ describe('WCAG 2.2 ARIA tablist roving tabindex', () => {
 });
 
 describe('WCAG 2.2 SC 2.4.11 Focus Not Obscured sticky-table scroll margins', () => {
-  it('defines scroll-padding-top and scroll-margin-top for all 8 sticky-header tables in studio.css', () => {
-    const css = uiSrc('styles/studio.css');
+  it('defines scroll-padding-top and scroll-margin-top for all 8 sticky-header tables in modal-table-scroll-margins.css + studio.css', () => {
+    const css = `${uiSrc('styles/studio.css')}\n${uiSrc('styles/modal-table-scroll-margins.css')}`;
     const wrappers = [
       '.tng-table-wrap',
       '.ja-table-scroll',

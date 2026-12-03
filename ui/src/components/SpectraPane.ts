@@ -4035,7 +4035,10 @@ export class SpectraPane {
   private ensureControlsPopoverCss(): void {
     if (this.controlsPopoverCssLoaded) return;
     this.controlsPopoverCssLoaded = true;
-    void import('../styles/spectra-controls-popover.css').catch(() => {
+    void Promise.all([
+      import('../styles/spectra-controls-popover.css'),
+      import('../styles/spectra-dock-popover-controls.css'),
+    ]).catch(() => {
       this.controlsPopoverCssLoaded = false;
     });
   }

@@ -14,6 +14,15 @@ import {
 export type { ExperienceMode };
 export { EXPERIENCE_MODE_STORAGE_KEY, isValidExperienceMode };
 
+let optionalAccentThemesCssLoaded = false;
+function ensureOptionalAccentThemesStyles(): void {
+  if (optionalAccentThemesCssLoaded) return;
+  optionalAccentThemesCssLoaded = true;
+  void import('../styles/accent-themes-optional.css').catch(() => {
+    optionalAccentThemesCssLoaded = false;
+  });
+}
+
 export type TooltipDelayMs = 120 | 350 | 650;
 export type MathTypographyMode = 'latex' | 'plain';
 export type UiDensityMode = 'compact' | 'standard';
@@ -2133,6 +2142,9 @@ export class SettingsStore {
   private applyDomAttributes(): void {
     if (typeof document === 'undefined') return;
     const s = this.state;
+    if (s.accentTheme !== 'sapphire') {
+      ensureOptionalAccentThemesStyles();
+    }
     const logoOpt = getBrandLogoOption(s.brandLogo);
     const accentOpt = getAccentThemeOption(s.accentTheme);
     const accentTokens = s.theme === 'light' ? accentOpt.light : accentOpt.dark;

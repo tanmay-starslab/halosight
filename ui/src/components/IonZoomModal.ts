@@ -1,3 +1,4 @@
+import '../styles/ion-zoom-export-glass.css';
 import '../styles/ion-zoom-modal.css';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import {
