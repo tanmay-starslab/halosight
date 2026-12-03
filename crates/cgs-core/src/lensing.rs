@@ -727,6 +727,9 @@ struct SurfaceDensityField {
     m200c_msun: f64,
     c200c: f64,
     r200c_kpc: f64,
+    /// Redshift at which `(m200c_msun, c200c, r200c_kpc)` are defined (snapshot redshift for active
+    /// snapshots, lens redshift `z_l` for analytical presets).
+    halo_z: f64,
     source_label: String,
     preset_id: String,
     default_beta_arcsec: [f64; 2],
@@ -851,6 +854,7 @@ fn build_cluster_macs_nfw_field(
         m200c_msun: m200c,
         c200c,
         r200c_kpc: r200c,
+        halo_z: z_l,
         source_label: "TNG-Cluster Strong Lens (MACS-like NFW + BCG + 2 Subhalos)".to_string(),
         preset_id: "cluster_macs_nfw".to_string(),
         default_beta_arcsec: [3.2, -1.8],
@@ -906,6 +910,7 @@ fn build_galaxy_sie_field(
         m200c_msun: m200c,
         c200c,
         r200c_kpc: r200c,
+        halo_z: z_l,
         source_label: "SIE Galaxy Lens (SLACS-like sigma_v = 290 km/s, q = 0.78)".to_string(),
         preset_id: "galaxy_sie_lens".to_string(),
         default_beta_arcsec: [0.16, 0.08],
@@ -963,10 +968,17 @@ fn build_active_snapshot_field(
     z_l: f64,
     half_extent_override: Option<f64>,
 ) -> SurfaceDensityField {
+    // Infer the physical DM halo mass and concentration at the snapshot's own redshift rather than
+    // the lensing redshift z_l so M_200c and the DM-to-baryon ratio are conserved.
+    let z_halo = if snap.meta.redshift.is_finite() {
+        snap.meta.redshift.max(0.0)
+    } else {
+        z_l.max(0.0)
+    };
     let rvir = snap.meta.rvir_kpc.max(80.0);
-    let inferred_m200c = infer_m200c_from_r200c(rvir, z_l).max(5.0e11);
-    let c200c = nfw_concentration_c200(inferred_m200c, z_l);
-    let (r_s, rho_s, r200c) = nfw_scale_params(inferred_m200c, c200c, z_l);
+    let inferred_m200c = infer_m200c_from_r200c(rvir, z_halo).max(5.0e11);
+    let c200c = nfw_concentration_c200(inferred_m200c, z_halo);
+    let (r_s, rho_s, r200c) = nfw_scale_params(inferred_m200c, c200c, z_halo);
 
     let default_half = if rvir >= 700.0 {
         (0.18 * rvir).clamp(160.0, 360.0)
@@ -1058,6 +1070,7 @@ fn build_active_snapshot_field(
         m200c_msun: inferred_m200c,
         c200c,
         r200c_kpc: r200c,
+        halo_z: z_halo,
         source_label: format!(
             "Active Snapshot ({source_name} + NFW DM Halo)"
         ),
@@ -1284,6 +1297,7 @@ fn get_or_build_radial_order(grid_n: usize) -> Arc<RadialPixelOrder> {
 
 /// Compute effective Einstein radius $R_E$ [kpc] where cumulative $\bar{\kappa}(<R_E) = 1.0$,
 /// plus weak-lensing excess surface density profile $\Delta\Sigma(R)$ [$M_\odot\,\mathrm{pc}^{-2}$].
+#[allow(clippy::too_many_arguments)]
 fn compute_einstein_and_delta_sigma(
     sigma_msun_kpc2: &[f64],
     kappa: &[f64],
@@ -1292,6 +1306,7 @@ fn compute_einstein_and_delta_sigma(
     cosmo: &LensingCosmology,
     m200c_msun: f64,
     c200c: f64,
+    halo_z: f64,
 ) -> (f64, Vec<DeltaSigmaBin>) {
     let dx_kpc = (2.0 * half_extent_kpc) / (grid_n as f64);
     let order = get_or_build_radial_order(grid_n);
@@ -1314,21 +1329,28 @@ fn compute_einstein_and_delta_sigma(
 
     // 1. Exact Einstein radius R_E where cumulative mean kappa(<R_E) crosses 1.0 from above
     let mut r_e_kpc = 0.0_f64;
-    let mut prev_r = 0.0_f64;
-    let mut prev_kbar = 0.0_f64;
-    for i in 4..total {
-        let r = order.r_norm[i] * dx_kpc;
-        if r > half_extent_kpc {
-            break;
+    if total > 4 {
+        let mut prev_r = order.r_norm[3] * dx_kpc;
+        let mut prev_kbar = pref_kappa[4] / 4.0;
+        let mut crossed = false;
+        for i in 4..total {
+            let r = order.r_norm[i] * dx_kpc;
+            if r > half_extent_kpc {
+                break;
+            }
+            let kbar = pref_kappa[i + 1] / ((i + 1) as f64);
+            if prev_kbar >= 1.0 && kbar < 1.0 {
+                let frac = (prev_kbar - 1.0) / (prev_kbar - kbar).max(1e-12);
+                r_e_kpc = prev_r + frac * (r - prev_r);
+                crossed = true;
+                break;
+            }
+            prev_r = r;
+            prev_kbar = kbar;
         }
-        let kbar = pref_kappa[i + 1] / ((i + 1) as f64);
-        if i > 4 && prev_kbar >= 1.0 && kbar < 1.0 {
-            let frac = (prev_kbar - 1.0) / (prev_kbar - kbar).max(1e-12);
-            r_e_kpc = prev_r + frac * (r - prev_r);
-            break;
+        if !crossed && prev_kbar >= 1.0 {
+            r_e_kpc = half_extent_kpc;
         }
-        prev_r = r;
-        prev_kbar = kbar;
     }
 
     // 2. Weak-lensing DeltaSigma(R) in 18 log-spaced radial bins
@@ -1362,7 +1384,7 @@ fn compute_einstein_and_delta_sigma(
         let sigma_enc_pc2 = sigma_enc_kpc2 * 1.0e-6;
         let delta_sigma_pc2 = (sigma_enc_pc2 - sigma_pc2).max(0.0);
 
-        let nfw_ds = nfw_delta_sigma_msun_pc2(r_mid, m200c_msun, c200c, cosmo.z_l);
+        let nfw_ds = nfw_delta_sigma_msun_pc2(r_mid, m200c_msun, c200c, halo_z);
         // IllustrisTNG supplementary catalog (o) baryonic contraction + adiabatic boost at small R
         let baryon_boost = 1.0 + 0.18 * (-r_mid / (0.08 * half_extent_kpc).max(8.0)).exp();
         let tng_cat_o_ds = nfw_ds * baryon_boost;
@@ -1673,6 +1695,7 @@ pub fn compute_lensing_from_sigma(
         m200c_msun,
         c200c,
         r200c_kpc: r200c,
+        halo_z: z_l,
         source_label: label.to_string(),
         preset_id: "custom".to_string(),
         default_beta_arcsec: [0.0, 0.0],
@@ -1767,11 +1790,13 @@ fn solve_lensing_from_sigma_field(
         &cosmo,
         field.m200c_msun,
         field.c200c,
+        field.halo_z,
     );
     let theta_e_arcsec = r_e_kpc / cosmo.kpc_per_arcsec;
     let theta_e_area_arcsec =
         ((neg_lt_pixels as f64) * pixel_scale_arcsec * pixel_scale_arcsec / PI).sqrt();
-    let is_supercritical = theta_e_arcsec > 0.0 || !tangential_critical_arcsec.is_empty();
+    let is_supercritical =
+        theta_e_arcsec > 0.0 || !tangential_critical_arcsec.is_empty() || neg_lt_pixels > 0;
 
     let sigma_msun_pc2: Vec<f32> = field
         .sigma_msun_kpc2
@@ -2749,6 +2774,80 @@ mod tests {
         assert!(
             (val_1e5 - 0.5).abs() < 1.0e-8,
             "catastrophic cancellation at x=1e-5: got {val_1e5:.10}"
+        );
+    }
+
+    #[test]
+    fn test_a56c05_active_snapshot_dm_halo_mass_conserved_across_lens_redshifts() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(64, 42);
+        snap.meta.redshift = 0.0;
+        snap.meta.rvir_kpc = 240.0;
+        let f_low = build_active_snapshot_field(&snap, "test", 64, 0.25, None);
+        let f_high = build_active_snapshot_field(&snap, "test", 64, 1.0, None);
+        assert_eq!(f_low.halo_z, 0.0);
+        assert_eq!(f_high.halo_z, 0.0);
+        assert!(
+            (f_low.m200c_msun - f_high.m200c_msun).abs() / f_low.m200c_msun < 1e-12,
+            "DM halo mass must not depend on lens redshift z_l: {} vs {}",
+            f_low.m200c_msun,
+            f_high.m200c_msun
+        );
+        assert!((f_low.c200c - f_high.c200c).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_a56c15_einstein_radius_inner_and_outer_supercritical_detection() {
+        let grid_n = 32usize;
+        let half_extent_kpc = 40.0_f64;
+        let cosmo = compute_lensing_cosmology(0.3, 1.5).expect("valid cosmo");
+
+        // 1. Strongly supercritical everywhere (R_E > half_extent_kpc): must clamp r_e_kpc to
+        // half_extent_kpc and report is_supercritical = true.
+        let sigma_super = vec![2.5 * cosmo.sigma_crit_msun_kpc2; grid_n * grid_n];
+        let res_super = compute_lensing_from_sigma(
+            sigma_super,
+            grid_n,
+            half_extent_kpc,
+            0.3,
+            1.5,
+            1.0e14,
+            4.0,
+            "supercritical_uniform",
+        )
+        .expect("supercritical uniform solve");
+        assert!(
+            res_super.is_supercritical,
+            "uniform kappa=2.5 lens must be supercritical"
+        );
+        assert!(
+            (res_super.r_e_kpc - half_extent_kpc).abs() < 1e-6,
+            "R_E exceeding half_extent must clamp to half_extent_kpc, got {}",
+            res_super.r_e_kpc
+        );
+
+        // 2. Compact supercritical core crossing kbar = 1 between pixel i=3 and i=4
+        let order = get_or_build_radial_order(grid_n);
+        let mut sigma_compact = vec![0.0_f64; grid_n * grid_n];
+        for &idx in &order.indices[0..4] {
+            sigma_compact[idx as usize] = 1.2 * cosmo.sigma_crit_msun_kpc2;
+        }
+        let kappa_compact: Vec<f64> = sigma_compact
+            .iter()
+            .map(|&s| s / cosmo.sigma_crit_msun_kpc2)
+            .collect();
+        let (r_e, _) = compute_einstein_and_delta_sigma(
+            &sigma_compact,
+            &kappa_compact,
+            grid_n,
+            half_extent_kpc,
+            &cosmo,
+            1.0e13,
+            6.0,
+            0.3,
+        );
+        assert!(
+            r_e > 0.0,
+            "crossing between pixel i=3 and i=4 must yield positive R_E, got {r_e}"
         );
     }
 }

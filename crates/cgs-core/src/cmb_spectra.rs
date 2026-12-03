@@ -239,17 +239,21 @@ impl CmbCosmoParams {
     }
 
     pub fn clamped(self) -> Self {
+        let def = Self::from_preset(CmbPreset::Planck18Lcdm);
+        let fclamp = |v: f64, fallback: f64, lo: f64, hi: f64| -> f64 {
+            (if v.is_finite() { v } else { fallback }).clamp(lo, hi)
+        };
         Self {
-            h0: self.h0.clamp(55.0, 82.0),
-            omega_b_h2: self.omega_b_h2.clamp(0.015, 0.032),
-            omega_c_h2: self.omega_c_h2.clamp(0.080, 0.170),
-            n_s: self.n_s.clamp(0.88, 1.05),
-            ln10_as: self.ln10_as.clamp(2.70, 3.40),
-            tau_reio: self.tau_reio.clamp(0.010, 0.160),
-            r_tensor: self.r_tensor.clamp(0.000, 0.120),
-            n_eff: self.n_eff.clamp(2.00, 4.50),
-            sum_mnu_ev: self.sum_mnu_ev.clamp(0.00, 0.60),
-            a_lens: self.a_lens.clamp(0.00, 2.00),
+            h0: fclamp(self.h0, def.h0, 55.0, 82.0),
+            omega_b_h2: fclamp(self.omega_b_h2, def.omega_b_h2, 0.015, 0.032),
+            omega_c_h2: fclamp(self.omega_c_h2, def.omega_c_h2, 0.080, 0.170),
+            n_s: fclamp(self.n_s, def.n_s, 0.88, 1.05),
+            ln10_as: fclamp(self.ln10_as, def.ln10_as, 2.70, 3.40),
+            tau_reio: fclamp(self.tau_reio, def.tau_reio, 0.010, 0.160),
+            r_tensor: fclamp(self.r_tensor, def.r_tensor, 0.000, 0.120),
+            n_eff: fclamp(self.n_eff, def.n_eff, 2.00, 4.50),
+            sum_mnu_ev: fclamp(self.sum_mnu_ev, def.sum_mnu_ev, 0.00, 0.60),
+            a_lens: fclamp(self.a_lens, def.a_lens, 0.00, 2.00),
         }
     }
 }
@@ -292,16 +296,16 @@ impl CmbSpectraRequest {
     pub fn resolve_params(&self) -> CmbCosmoParams {
         let base = CmbCosmoParams::from_preset(self.preset);
         CmbCosmoParams {
-            h0: self.h0.unwrap_or(base.h0),
-            omega_b_h2: self.omega_b_h2.unwrap_or(base.omega_b_h2),
-            omega_c_h2: self.omega_c_h2.unwrap_or(base.omega_c_h2),
-            n_s: self.n_s.unwrap_or(base.n_s),
-            ln10_as: self.ln10_as.unwrap_or(base.ln10_as),
-            tau_reio: self.tau_reio.unwrap_or(base.tau_reio),
-            r_tensor: self.r_tensor.unwrap_or(base.r_tensor),
-            n_eff: self.n_eff.unwrap_or(base.n_eff),
-            sum_mnu_ev: self.sum_mnu_ev.unwrap_or(base.sum_mnu_ev),
-            a_lens: self.a_lens.unwrap_or(base.a_lens),
+            h0: self.h0.filter(|v| v.is_finite()).unwrap_or(base.h0),
+            omega_b_h2: self.omega_b_h2.filter(|v| v.is_finite()).unwrap_or(base.omega_b_h2),
+            omega_c_h2: self.omega_c_h2.filter(|v| v.is_finite()).unwrap_or(base.omega_c_h2),
+            n_s: self.n_s.filter(|v| v.is_finite()).unwrap_or(base.n_s),
+            ln10_as: self.ln10_as.filter(|v| v.is_finite()).unwrap_or(base.ln10_as),
+            tau_reio: self.tau_reio.filter(|v| v.is_finite()).unwrap_or(base.tau_reio),
+            r_tensor: self.r_tensor.filter(|v| v.is_finite()).unwrap_or(base.r_tensor),
+            n_eff: self.n_eff.filter(|v| v.is_finite()).unwrap_or(base.n_eff),
+            sum_mnu_ev: self.sum_mnu_ev.filter(|v| v.is_finite()).unwrap_or(base.sum_mnu_ev),
+            a_lens: self.a_lens.filter(|v| v.is_finite()).unwrap_or(base.a_lens),
         }
         .clamped()
     }
@@ -2293,5 +2297,47 @@ mod tests {
             g_low.ell_d_silk,
             g_fixed_theta.ell_d_silk
         );
+    }
+
+    #[test]
+    fn test_a56c16_nan_request_params_do_not_poison_cmb_spectra() {
+        let req = CmbSpectraRequest {
+            preset: CmbPreset::Planck18Lcdm,
+            h0: Some(f64::NAN),
+            omega_b_h2: Some(f64::NAN),
+            omega_c_h2: Some(f64::NAN),
+            n_s: Some(f64::NAN),
+            ln10_as: Some(f64::NAN),
+            tau_reio: Some(f64::NAN),
+            r_tensor: Some(f64::NAN),
+            n_eff: Some(f64::NAN),
+            sum_mnu_ev: Some(f64::NAN),
+            a_lens: Some(f64::NAN),
+        };
+        let resolved = req.resolve_params();
+        let base = CmbCosmoParams::from_preset(CmbPreset::Planck18Lcdm);
+        assert_eq!(resolved.h0, base.h0);
+        assert_eq!(resolved.omega_b_h2, base.omega_b_h2);
+        assert_eq!(resolved.omega_c_h2, base.omega_c_h2);
+        assert_eq!(resolved.n_eff, base.n_eff);
+
+        let direct_nan = CmbCosmoParams {
+            h0: f64::NAN,
+            omega_b_h2: f64::INFINITY,
+            omega_c_h2: f64::NEG_INFINITY,
+            n_s: f64::NAN,
+            ln10_as: f64::NAN,
+            tau_reio: f64::NAN,
+            r_tensor: f64::NAN,
+            n_eff: f64::NAN,
+            sum_mnu_ev: f64::NAN,
+            a_lens: f64::NAN,
+        }
+        .clamped();
+        assert!(direct_nan.h0.is_finite() && direct_nan.a_lens.is_finite());
+
+        let res = analyze_cmb_spectra(&req);
+        assert!(res.geometry.r_s_star_mpc.is_finite() && res.geometry.ell_d_silk.is_finite());
+        assert!(res.dl_tt_peak1_uk2.is_finite() && res.chi2_tt.is_finite() && res.ee_reio_bump_uk2.is_finite());
     }
 }
