@@ -86,8 +86,18 @@
     backdrop.addEventListener('click', () => setSidebarOpen(false));
   }
 
-  document.querySelectorAll('.toc-link').forEach((link) => {
-    link.addEventListener('click', () => setSidebarOpen(false));
+  document.querySelectorAll('a[href^="#"]').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      const href = link.getAttribute('href') || '';
+      const id = href.slice(1);
+      if (id && document.getElementById(id)) {
+        e.preventDefault();
+        setSidebarOpen(false);
+        jumpToTarget(id);
+      } else if (link.classList.contains('toc-link')) {
+        setSidebarOpen(false);
+      }
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -261,14 +271,14 @@
   }
 
   function highlightTerms(text, terms) {
-    let out = escapeHtml(text);
-    terms.forEach((term) => {
-      if (!term) return;
-      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(${escaped})`, 'ig');
-      out = out.replace(re, '<mark>$1</mark>');
-    });
-    return out;
+    const unique = Array.from(new Set(terms.filter(Boolean))).sort((a, b) => b.length - a.length);
+    if (unique.length === 0) return escapeHtml(text);
+    const pattern = unique.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    const re = new RegExp(`(${pattern})`, 'ig');
+    return text
+      .split(re)
+      .map((part, idx) => (idx % 2 === 1 ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part)))
+      .join('');
   }
 
   function makeSnippet(text, terms) {
@@ -363,7 +373,11 @@
     if (resultsEl) resultsEl.hidden = true;
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     if (window.history && window.history.replaceState) {
-      window.history.replaceState(null, '', `#${id}`);
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}#${id}`,
+      );
     }
     target.classList.remove('section-flash');
     void target.offsetWidth;

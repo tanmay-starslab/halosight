@@ -1054,7 +1054,7 @@ function bootstrap(): void {
 
   const openDocsPortal = (): void => {
     const theme = store.get().theme === 'light' ? 'light' : 'dark';
-    const docsUrl = `/docs?theme=${theme}`;
+    const docsUrl = `/docs/?theme=${theme}`;
     void ensureFloatingWindowManager()
       .then(({ floatingWindowManager }) => {
         const frame = document.createElement('iframe');
