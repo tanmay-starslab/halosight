@@ -1,0 +1,798 @@
+/* Extracted from studio.css (Wave-104F lazy-loaded by AnalysisView.ts) */
+
+/* Wave 4 Analysis Root (Phase Diagram + Clickable Radial Profile) */
+.analysis-root {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas-bg);
+  color: var(--text-primary);
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.analysis-root[hidden] {
+  display: none !important;
+}
+
+.analysis-toolbar {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 22;
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.analysis-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.analysis-toolbar-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.analysis-toolbar select,
+.analysis-select {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 150ms var(--ease-flow), background-color 150ms ease;
+}
+
+.analysis-toolbar select:hover,
+.analysis-select:hover {
+  border-color: var(--border-strong);
+}
+
+.analysis-toolbar button:not(.segmented-btn),
+.analysis-chip {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  box-shadow: var(--glass-specular);
+  transition:
+    background-color 160ms var(--ease-flow),
+    border-color 160ms var(--ease-flow),
+    color 150ms ease,
+    box-shadow 180ms var(--ease-flow);
+}
+
+.analysis-toolbar button:not(.segmented-btn):hover,
+.analysis-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.analysis-toolbar button:not(.segmented-btn).active,
+.analysis-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  box-shadow: var(--glass-specular);
+}
+
+.analysis-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.analysis-grid {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  padding: 8px;
+  overflow: hidden;
+  background: var(--canvas-bg);
+}
+
+@container (min-width: 960px) {
+  .analysis-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+}
+
+@container (min-width: 760px) {
+  .analysis-grid[data-mode='azimuthal'] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+}
+
+.analysis-panel {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.analysis-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  min-height: 0;
+}
+
+/* Frosted Liquid-Glass Analysis Hover Tooltip */
+.analysis-tooltip {
+  position: absolute;
+  z-index: 45;
+  pointer-events: none;
+  padding: 8px 11px;
+  border-radius: 9px;
+  max-width: 280px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  transform: translate3d(0, 4px, 0) scale(0.985);
+  transition:
+    opacity 140ms var(--ease-flow),
+    transform 160ms var(--ease-flow);
+}
+
+.analysis-tooltip.visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.analysis-tooltip[hidden] {
+  display: none !important;
+}
+
+/* Light Alabaster Tier-1 Docked Chrome refinements for Analysis View */
+[data-theme='light'] .analysis-toolbar {
+  background: var(--bg-surface);
+  border-bottom-color: var(--border-subtle);
+}
+
+[data-theme='light'] .analysis-toolbar button:not(.segmented-btn),
+[data-theme='light'] .analysis-chip {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .analysis-toolbar button:not(.segmented-btn):hover,
+[data-theme='light'] .analysis-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .analysis-toolbar button:not(.segmented-btn).active,
+[data-theme='light'] .analysis-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+[data-theme='light'] .analysis-panel {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  box-shadow: 0 1px 4px rgba(15, 18, 26, 0.05);
+}
+
+[data-theme='light'] .analysis-tooltip {
+  background: rgba(255, 255, 253, 0.95);
+  border-color: rgba(17, 19, 24, 0.22);
+  box-shadow: 0 12px 28px rgba(15, 18, 26, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+/* Wave 12: Compact Analysis Toolbar Responsive Rules */
+.analysis-root .analysis-toolbar {
+  padding: 4px 10px;
+}
+
+.analysis-root .analysis-toolbar-row {
+  gap: 4px 6px;
+  overflow: hidden;
+}
+
+.analysis-root .analysis-toolbar-group {
+  gap: 5px;
+  flex: 0 1 auto;
+}
+
+.analysis-root .analysis-toolbar .segmented-btn {
+  padding: 0 6.5px;
+  font-size: 11.5px;
+}
+
+.analysis-root .analysis-select {
+  max-width: 102px;
+  padding: 0 5px;
+  font-size: 11.5px;
+}
+
+.analysis-root .analysis-chip {
+  padding: 0 7px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+@container (max-width: 660px) {
+
+  .analysis-root .analysis-toolbar-row {
+    gap: 4px 5px;
+  }
+
+  .analysis-root .analysis-toolbar-group {
+    gap: 4px;
+  }
+
+  .analysis-root .analysis-field {
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .analysis-root .analysis-chip {
+    height: 23px;
+    padding: 0 5px;
+    font-size: 11px;
+    gap: 3px;
+  }
+
+  .analysis-root [data-slot='fc-thresh-slider'] {
+    width: 48px !important;
+  }
+
+  .analysis-root [data-slot='fc-thresh-val'] {
+    min-width: 24px !important;
+    font-size: 11px;
+  }
+
+}
+
+@container (max-width: 560px) {
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+
+  .analysis-root .analysis-chip {
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+}
+
+@container (max-width: 530px) {
+  .analysis-root [data-slot='ray-count'] {
+    display: none;
+  }
+}
+
+@container (max-width: 500px) {
+  .analysis-root .analysis-toolbar {
+    padding: 4px 6px;
+  }
+
+  .analysis-root .analysis-toolbar-row {
+    gap: 3px 4px;
+  }
+
+  .analysis-root .analysis-toolbar-group {
+    gap: 3px;
+  }
+
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 3.5px;
+    font-size: 10px;
+    letter-spacing: -0.02em;
+  }
+
+  .analysis-root .analysis-chip {
+    padding: 0 4px;
+    font-size: 10px;
+    gap: 2px;
+  }
+
+  .analysis-root [data-compare-pin] span {
+    display: none;
+  }
+}
+
+@container (max-width: 440px) {
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 3px;
+    font-size: 9.5px;
+    letter-spacing: -0.02em;
+  }
+
+  .analysis-root [data-action='export-png'] span {
+    display: none;
+  }
+}
+
+@media (max-width: 1180px) {
+  /* Compact Right AnalysisView Toolbar & Grid */
+  .analysis-toolbar {
+    padding: 6px 10px;
+    gap: 5px 8px;
+  }
+
+  .analysis-toolbar-group {
+    gap: 5px;
+  }
+
+  .analysis-toolbar select,
+  .analysis-select {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+
+  .analysis-toolbar button:not(.segmented-btn),
+  .analysis-chip {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .analysis-toolbar .segmented-btn {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .analysis-toolbar-meta {
+    font-size: 11.5px;
+  }
+
+  .analysis-grid {
+    gap: 6px;
+    padding: 6px;
+  }
+}
+
+/* CLOUDY c17.03 f_ion Contour & CIE/PIE Ratio Toggle Pills */
+.analysis-toolbar [data-cloudy-contour-toggle],
+.analysis-toolbar [data-cloudy-ratio-toggle] {
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: 0.01em;
+  transition:
+    background-color 160ms var(--ease-flow),
+    border-color 160ms var(--ease-flow),
+    color 150ms ease,
+    box-shadow 180ms var(--ease-flow);
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle].active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.52);
+  color: #bae6fd;
+  box-shadow: var(--glass-specular);
+}
+
+.analysis-toolbar [data-cloudy-ratio-toggle].active {
+  background: rgba(45, 212, 191, 0.13);
+  border-color: rgba(45, 212, 191, 0.52);
+  color: #ccfbf1;
+  box-shadow: var(--glass-specular);
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle]:hover {
+  border-color: rgba(56, 189, 248, 0.64);
+  color: #e0f2fe;
+}
+
+.analysis-toolbar [data-cloudy-ratio-toggle]:hover {
+  border-color: rgba(45, 212, 191, 0.66);
+  color: #f0fdfa;
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle]:focus-visible,
+.analysis-toolbar [data-cloudy-ratio-toggle]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle] [data-slot='cloudy-contour-dot'],
+.analysis-toolbar [data-cloudy-ratio-toggle] [data-slot='cloudy-ratio-dot'] {
+  transition: background-color 150ms ease, opacity 150ms ease, box-shadow 160ms ease;
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'] {
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
+}
+
+.analysis-toolbar [data-cloudy-ratio-toggle].active [data-slot='cloudy-ratio-dot'] {
+  box-shadow: 0 0 6px rgba(45, 212, 191, 0.65);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle],
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle] {
+  background: rgba(17, 19, 24, 0.04);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #2c303a;
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle]:hover {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #075985;
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle]:hover {
+  background: rgba(15, 118, 110, 0.08);
+  border-color: rgba(15, 118, 110, 0.48);
+  color: #115e59;
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.52);
+  color: #075985;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle].active {
+  background: rgba(15, 118, 110, 0.11);
+  border-color: rgba(15, 118, 110, 0.52);
+  color: #115e59;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'] {
+  box-shadow: 0 0 5px rgba(2, 132, 199, 0.42);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle].active [data-slot='cloudy-ratio-dot'] {
+  box-shadow: 0 0 5px rgba(15, 118, 110, 0.42);
+}
+
+/* ===== Wave 12 & 13: 2-Row Analysis Toolbar, 1D LOS Profile Badge & Voigt/CoG View Switcher ===== */
+.analysis-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.analysis-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 5px 6px;
+  min-width: 0;
+}
+
+.analysis-toolbar-row.is-secondary {
+  padding-top: 5px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.analysis-los-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+}
+
+.analysis-los-badge.is-salsa {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+[data-theme='light'] .analysis-los-badge {
+  background: rgba(233, 233, 226, 0.92);
+  border-color: rgba(17, 19, 24, 0.22);
+  color: #111318;
+}
+
+[data-theme='light'] .analysis-los-badge.is-salsa {
+  background: rgba(154, 101, 8, 0.14);
+  border-color: rgba(154, 101, 8, 0.48);
+  color: #5c3b00;
+}
+
+@media (max-width: 1180px) {
+  .analysis-toolbar [data-cloudy-contour-toggle],
+  .analysis-toolbar [data-cloudy-ratio-toggle] {
+    height: 21px;
+    padding: 0 6px;
+    font-size: 10px;
+    gap: 4px;
+  }
+}
+
+/* ===== Wave 19B: Selectable CLOUDY Ionization Grid Dropdown (c17.03 FG11 / FG20 approx.) ===== */
+.analysis-root .analysis-toolbar [data-cloudy-model] {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 26px;
+  min-width: 102px;
+  max-width: 118px;
+  padding: 0 22px 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-canvas);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1.25 1.25L5 4.75L8.75 1.25' stroke='%2394a3b8' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  background-size: 9px 6px;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: var(--glass-specular);
+  transition:
+    background-color 160ms var(--ease-flow),
+    border-color 160ms var(--ease-flow),
+    color 150ms ease,
+    box-shadow 180ms var(--ease-flow);
+}
+
+.analysis-root .analysis-toolbar [data-cloudy-model]:hover {
+  border-color: rgba(56, 189, 248, 0.62);
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.analysis-root .analysis-toolbar [data-cloudy-model]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+.analysis-root[data-active-cloudy-model='c23-fg20'] .analysis-toolbar [data-cloudy-model] {
+  background-color: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.52);
+  color: #bae6fd;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1.25 1.25L5 4.75L8.75 1.25' stroke='%237dd3fc' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+.analysis-root .analysis-toolbar [data-cloudy-model] option {
+  background: var(--bg-surface-1);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .analysis-root .analysis-toolbar [data-cloudy-model] {
+  background-color: rgba(255, 255, 253, 0.94);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #1f2430;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1.25 1.25L5 4.75L8.75 1.25' stroke='%23475569' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+}
+
+[data-theme='light'] .analysis-root .analysis-toolbar [data-cloudy-model]:hover {
+  background-color: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #075985;
+}
+
+[data-theme='light'] .analysis-root[data-active-cloudy-model='c23-fg20'] .analysis-toolbar [data-cloudy-model] {
+  background-color: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.52);
+  color: #075985;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6' fill='none'%3E%3Cpath d='M1.25 1.25L5 4.75L8.75 1.25' stroke='%230369a1' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+[data-theme='light'] .analysis-root .analysis-toolbar [data-cloudy-model] option {
+  background: #ffffff;
+  color: #111318;
+}
+
+@container (max-width: 660px) {
+  .analysis-root .analysis-toolbar [data-cloudy-model] {
+    height: 24px;
+    min-width: 88px;
+    max-width: 98px;
+    padding: 0 17px 0 5px;
+    background-position: right 5px center;
+    background-size: 8px 5px;
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .analysis-root .analysis-toolbar [data-cloudy-model] {
+    height: 22px;
+    min-width: 86px;
+    max-width: 98px;
+    padding: 0 17px 0 5px;
+    background-position: right 5px center;
+    background-size: 8px 5px;
+    font-size: 10.5px;
+  }
+}
+
+/* ===== Wave 17: CLOUDY f_ion 3-Way Phase Color Switcher & Single-Line Row 2 Layout ===== */
+.analysis-root .analysis-toolbar-row.is-secondary {
+  flex-wrap: nowrap;
+  gap: 5px 6px;
+  overflow: hidden;
+}
+
+.analysis-root .analysis-toolbar-row.is-secondary > .analysis-toolbar-group {
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: 5px;
+}
+
+.analysis-root [data-slot='phase-color-group'] {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+  height: 27px;
+  padding: 2px;
+  border-radius: 7px;
+}
+
+.analysis-root [data-slot='phase-color-group'] [data-phase-color] {
+  height: 21px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.analysis-root [data-slot='phase-color-group'] [data-phase-color]:hover {
+  color: var(--text-primary);
+}
+
+.analysis-root [data-slot='phase-color-group'] [data-phase-color].active {
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24), var(--glass-specular);
+}
+
+.analysis-root [data-slot='phase-color-group'] [data-phase-color='fion'].active {
+  background: rgba(20, 184, 166, 0.20);
+  color: #ccfbf1;
+  box-shadow: inset 0 0 0 1px rgba(45, 212, 191, 0.48), var(--glass-specular);
+}
+
+.analysis-root [data-slot='phase-color-group'] [data-phase-color]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+[data-theme='light'] .analysis-root [data-slot='phase-color-group'] {
+  background: rgba(233, 233, 226, 0.90);
+  border-color: rgba(17, 19, 24, 0.16);
+}
+
+[data-theme='light'] .analysis-root [data-slot='phase-color-group'] [data-phase-color] {
+  color: #2c303a;
+}
+
+[data-theme='light'] .analysis-root [data-slot='phase-color-group'] [data-phase-color]:hover {
+  color: #111318;
+}
+
+[data-theme='light'] .analysis-root [data-slot='phase-color-group'] [data-phase-color].active {
+  background: #ffffff;
+  color: #111318;
+  box-shadow: 0 1px 3px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .analysis-root [data-slot='phase-color-group'] [data-phase-color='fion'].active {
+  background: #ffffff;
+  color: #0f5f59;
+  box-shadow:
+    inset 0 0 0 1px rgba(15, 118, 110, 0.45),
+    0 1px 3px rgba(15, 18, 26, 0.10);
+}
+
+.analysis-root [data-slot='ray-count'] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
+@container (max-width: 660px) {
+  .analysis-root .analysis-toolbar {
+    padding: 5px 8px;
+    gap: 5px;
+  }
+
+  .analysis-root .analysis-toolbar-row.is-secondary {
+    gap: 4px 5px;
+  }
+
+  .analysis-root .analysis-toolbar-row.is-secondary > .analysis-toolbar-group {
+    gap: 4px;
+  }
+
+  .analysis-root .analysis-select {
+    height: 24px;
+    max-width: 82px;
+    padding: 0 4px;
+    font-size: 11px;
+  }
+
+  .analysis-root [data-slot='phase-color-group'] {
+    height: 24px;
+    padding: 2px;
+  }
+
+  .analysis-root [data-slot='phase-color-group'] [data-phase-color] {
+    height: 18px;
+    padding: 0 5.5px;
+    font-size: 11px;
+  }
+
+  .analysis-root .analysis-toolbar [data-cloudy-contour-toggle] {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .analysis-root [data-slot='ray-count'] {
+    font-size: 11px;
+  }
+}
