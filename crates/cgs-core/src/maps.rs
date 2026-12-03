@@ -459,9 +459,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 ions.push(ion);
             }
         }
-        if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
-            if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
-                ions.push(ion);
+        if weighted {
+            if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
+                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                    ions.push(ion);
+                }
             }
         }
         if ions.is_empty() {
@@ -1675,9 +1677,11 @@ pub fn render_panel_grid(
                     ions.push(ion);
                 }
             }
-            if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
-                    ions.push(ion);
+            if fp.acc == Acc::Sum && fp.column.is_none() {
+                if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
+                    if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                        ions.push(ion);
+                    }
                 }
             }
         }
