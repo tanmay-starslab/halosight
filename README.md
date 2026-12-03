@@ -13,6 +13,10 @@
 </p>
 
 <p align="center">
+  <em>Actively developed in the open — new physics modules, simulation adapters, and desktop releases ship regularly; feedback and pull requests are always welcome.</em>
+</p>
+
+<p align="center">
   <img src="docs/media/halosight-hero.gif" alt="HaloSight real-time WebGL2 FIRE-2 m12f high-speed 3D orbit and zoom film showing volumetric gas, dark dust lanes, resolved stars, linked CGM sightline spectra, and Dual-Engine astronomy toolkits" width="760">
 </p>
 
