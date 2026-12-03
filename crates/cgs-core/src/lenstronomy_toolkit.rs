@@ -480,49 +480,113 @@ impl LensEval {
 #[derive(Debug, Clone)]
 struct CompositeLensModel {
     theta_e: f64,
-    q: f64,
+    q2: f64,
+    half_b_sie: f64,
+    is_sis: bool,
+    f_sie: f64,
+    b_over_f: f64,
     cos_pa: f64,
     sin_pa: f64,
     cos_2pa: f64,
     sin_2pa: f64,
     gamma1_ext: f64,
     gamma2_ext: f64,
-    subhalo_enabled: bool,
+    subhalo_active: bool,
     subhalo_x: f64,
     subhalo_y: f64,
-    subhalo_rs_arcsec: f64,
-    subhalo_kappa_s: f64,
+    subhalo_inv_rs: f64,
+    subhalo_two_ks: f64,
+    subhalo_two_ks_rs2: f64,
+    subhalo_four_ks_rs: f64,
 }
 
 impl CompositeLensModel {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        theta_e: f64,
+        q: f64,
+        pa_rad: f64,
+        gamma1_ext: f64,
+        gamma2_ext: f64,
+        subhalo_enabled: bool,
+        subhalo_x: f64,
+        subhalo_y: f64,
+        subhalo_rs_arcsec: f64,
+        subhalo_kappa_s: f64,
+    ) -> Self {
+        let q2 = q * q;
+        let b_sie = theta_e * q.sqrt();
+        let is_sis = (1.0 - q).abs() < 1.0e-4;
+        let f_sie = if is_sis { 0.0 } else { (1.0 - q2).sqrt() };
+        let b_over_f = if is_sis { 0.0 } else { b_sie / f_sie };
+        let (sin_pa, cos_pa) = pa_rad.sin_cos();
+        let (sin_2pa, cos_2pa) = (2.0 * pa_rad).sin_cos();
+        let subhalo_active =
+            subhalo_enabled && subhalo_kappa_s > 0.0 && subhalo_rs_arcsec > 1.0e-6;
+        let subhalo_inv_rs = if subhalo_active {
+            1.0 / subhalo_rs_arcsec
+        } else {
+            0.0
+        };
+        let subhalo_two_ks = 2.0 * subhalo_kappa_s;
+        let subhalo_two_ks_rs2 = subhalo_two_ks * subhalo_rs_arcsec * subhalo_rs_arcsec;
+        let subhalo_four_ks_rs = 4.0 * subhalo_kappa_s * subhalo_rs_arcsec;
+
+        Self {
+            theta_e,
+            q2,
+            half_b_sie: 0.5 * b_sie,
+            is_sis,
+            f_sie,
+            b_over_f,
+            cos_pa,
+            sin_pa,
+            cos_2pa,
+            sin_2pa,
+            gamma1_ext,
+            gamma2_ext,
+            subhalo_active,
+            subhalo_x,
+            subhalo_y,
+            subhalo_inv_rs,
+            subhalo_two_ks,
+            subhalo_two_ks_rs2,
+            subhalo_four_ks_rs,
+        }
+    }
+
     /// Evaluate potential, deflection, convergence, and shear at sky position `(x, y)` [arcsec].
+    #[inline]
     fn eval(&self, x: f64, y: f64) -> LensEval {
         // 1. SIE component (Kormann, Schneider & Bartelmann 1994; lenstronomy intermediate-axis convention)
         let xp = x * self.cos_pa + y * self.sin_pa;
         let yp = -x * self.sin_pa + y * self.cos_pa;
         let s2 = 1.0e-8; // 1e-4 arcsec core softening to prevent 0/0 at origin
-        let q = self.q;
-        let psi_r = (q * q * (xp * xp + s2) + yp * yp + s2).sqrt();
-        let r2 = xp * xp + yp * yp + s2;
-        let r = r2.sqrt();
-        let b_sie = self.theta_e * q.sqrt();
+        let xp2 = xp * xp;
+        let yp2 = yp * yp;
+        let psi_r = (self.q2 * (xp2 + s2) + yp2 + s2).sqrt();
+        let inv_psi_r = 1.0 / psi_r;
+        let r2 = xp2 + yp2 + s2;
+        let inv_r2 = 1.0 / r2;
 
-        let (ax_p, ay_p) = if (1.0 - q).abs() < 1.0e-4 {
+        let (ax_p, ay_p) = if self.is_sis {
             // Exact SIS limit
-            (self.theta_e * xp / r, self.theta_e * yp / r)
+            let fac = self.theta_e / r2.sqrt();
+            (fac * xp, fac * yp)
         } else {
-            let f = (1.0 - q * q).sqrt();
-            let ax = (b_sie / f) * (f * xp / psi_r).atan();
-            let arg_y = (f * yp / psi_r).clamp(-1.0 + 1.0e-12, 1.0 - 1.0e-12);
-            let ay = (b_sie / f) * arg_y.atanh();
+            let f_inv_psi = self.f_sie * inv_psi_r;
+            let ax = self.b_over_f * (f_inv_psi * xp).atan();
+            let arg_y = (f_inv_psi * yp).clamp(-1.0 + 1.0e-12, 1.0 - 1.0e-12);
+            let ay = self.b_over_f * arg_y.atanh();
             (ax, ay)
         };
 
         let psi_sie = xp * ax_p + yp * ay_p;
-        let kappa_sie = 0.5 * b_sie / psi_r;
+        let kappa_sie = self.half_b_sie * inv_psi_r;
+        let kappa_over_r2 = kappa_sie * inv_r2;
         // Exact SIE shear in principal frame: gamma1' = kappa * (y'^2 - x'^2) / r^2, gamma2' = -2 kappa x' y' / r^2
-        let g1_p = kappa_sie * (yp * yp - xp * xp) / r2;
-        let g2_p = -2.0 * kappa_sie * xp * yp / r2;
+        let g1_p = kappa_over_r2 * (yp2 - xp2);
+        let g2_p = -2.0 * kappa_over_r2 * xp * yp;
 
         // Rotate deflection & shear back to sky frame
         let ax_sie = ax_p * self.cos_pa - ay_p * self.sin_pa;
@@ -543,31 +607,33 @@ impl CompositeLensModel {
         let mut gamma2 = g2_sie + self.gamma2_ext;
 
         // 3. Optional NFW subhalo perturber (Wright & Brainerd 2000)
-        if self.subhalo_enabled && self.subhalo_kappa_s > 0.0 && self.subhalo_rs_arcsec > 1.0e-6 {
+        if self.subhalo_active {
             let dx = x - self.subhalo_x;
             let dy = y - self.subhalo_y;
-            let dr2 = dx * dx + dy * dy + 1.0e-10;
+            let dx2 = dx * dx;
+            let dy2 = dy * dy;
+            let dr2 = dx2 + dy2 + 1.0e-10;
             let dr = dr2.sqrt();
-            let u = (dr / self.subhalo_rs_arcsec).max(1.0e-5);
+            let inv_dr = 1.0 / dr;
+            let inv_dr2 = 1.0 / dr2;
+            let u = (dr * self.subhalo_inv_rs).max(1.0e-5);
+            let inv_u = 1.0 / u;
             let (f_u, h_u, g_pot) = nfw_lensing_kernels(u);
 
-            let ks = self.subhalo_kappa_s;
-            let rs = self.subhalo_rs_arcsec;
-            let psi_nfw = 2.0 * ks * rs * rs * g_pot;
-            let alpha_mag = 4.0 * ks * rs * h_u / u;
-            let kappa_nfw = 2.0 * ks * f_u;
-            let gamma_t_nfw = 2.0 * ks * (2.0 * h_u / (u * u) - f_u);
+            let psi_nfw = self.subhalo_two_ks_rs2 * g_pot;
+            let alpha_over_dr = (self.subhalo_four_ks_rs * h_u * inv_u) * inv_dr;
+            let kappa_nfw = self.subhalo_two_ks * f_u;
+            let gamma_t_nfw = self.subhalo_two_ks * (2.0 * h_u * inv_u * inv_u - f_u);
 
             psi += psi_nfw;
-            alpha_x += alpha_mag * (dx / dr);
-            alpha_y += alpha_mag * (dy / dr);
+            alpha_x += alpha_over_dr * dx;
+            alpha_y += alpha_over_dr * dy;
             kappa += kappa_nfw;
             // Tangential shear around (subhalo_x, subhalo_y):
             // gamma1 = -gamma_t cos(2 phi), gamma2 = -gamma_t sin(2 phi)
-            let cos2 = (dx * dx - dy * dy) / dr2;
-            let sin2 = (2.0 * dx * dy) / dr2;
-            gamma1 -= gamma_t_nfw * cos2;
-            gamma2 -= gamma_t_nfw * sin2;
+            let gt_over_dr2 = gamma_t_nfw * inv_dr2;
+            gamma1 -= gt_over_dr2 * (dx2 - dy2);
+            gamma2 -= gt_over_dr2 * (2.0 * dx * dy);
         }
 
         LensEval {
@@ -583,30 +649,36 @@ impl CompositeLensModel {
 
 /// Exact Wright & Brainerd (2000) NFW dimensionless kernels `(f(u), h(u), g_pot(u))`
 /// with smooth analytic limits around `u = 1` so there is never a `0/0` singularity.
+#[inline]
 fn nfw_lensing_kernels(u: f64) -> (f64, f64, f64) {
     let ln_half_u = (0.5 * u).ln();
+    let ln2 = ln_half_u * ln_half_u;
     if (u - 1.0).abs() < 1.0e-4 {
         let du = u - 1.0;
-        let f_u = (1.0 / 3.0) - 0.4 * du + (3.0 / 7.0) * du * du;
-        let h_u = ln_half_u + 1.0 - (2.0 / 3.0) * du + (7.0 / 15.0) * du * du;
-        let g_pot = ln_half_u * ln_half_u + 2.0 * du;
+        let du2 = du * du;
+        let f_u = (1.0 / 3.0) - 0.4 * du + (3.0 / 7.0) * du2;
+        let h_u = ln_half_u + 1.0 - (2.0 / 3.0) * du + (7.0 / 15.0) * du2;
+        let g_pot = ln2 + 2.0 * du;
         return (f_u, h_u, g_pot);
     }
+    let u2 = u * u;
+    let u2_m1 = u2 - 1.0;
+    let inv_u = 1.0 / u;
     if u < 1.0 {
-        let s = (1.0 - u * u).sqrt();
-        let ac = (1.0 / u).acosh();
+        let s = (-u2_m1).sqrt();
+        let ac = inv_u.acosh();
         let big_f = ac / s;
-        let f_u = (1.0 - big_f) / (u * u - 1.0);
+        let f_u = (1.0 - big_f) / u2_m1;
         let h_u = ln_half_u + big_f;
-        let g_pot = ln_half_u * ln_half_u - ac * ac;
+        let g_pot = ln2 - ac * ac;
         (f_u, h_u, g_pot)
     } else {
-        let s = (u * u - 1.0).sqrt();
-        let ac = (1.0 / u).acos();
+        let s = u2_m1.sqrt();
+        let ac = inv_u.acos();
         let big_f = ac / s;
-        let f_u = (1.0 - big_f) / (u * u - 1.0);
+        let f_u = (1.0 - big_f) / u2_m1;
         let h_u = ln_half_u + big_f;
-        let g_pot = ln_half_u * ln_half_u + ac * ac;
+        let g_pot = ln2 + ac * ac;
         (f_u, h_u, g_pot)
     }
 }
@@ -709,28 +781,58 @@ pub fn q_pa_to_e1_e2(q: f64, pa_deg: f64) -> (f64, f64) {
     (mag * two_phi.cos(), mag * two_phi.sin())
 }
 
-/// Evaluate elliptical Sersic surface brightness profile at source-plane position `(bx, by)`.
-#[allow(clippy::too_many_arguments)]
-fn eval_sersic(
-    bx: f64,
-    by: f64,
+/// Precomputed elliptical Sersic profile parameters hoisted outside the 2D pixel loop.
+#[derive(Debug, Clone, Copy)]
+struct SersicProfile {
     sx: f64,
     sy: f64,
-    r_eff: f64,
-    n: f64,
+    inv_r_eff: f64,
+    inv_n: f64,
+    b_n: f64,
     q_s: f64,
+    inv_q_s: f64,
     cos_pa: f64,
     sin_pa: f64,
-) -> f64 {
-    let dx = bx - sx;
-    let dy = by - sy;
-    let xp = dx * cos_pa + dy * sin_pa;
-    let yp = -dx * sin_pa + dy * cos_pa;
-    let r_ell = (q_s * xp * xp + yp * yp / q_s).sqrt();
-    // Ciotti & Bertin (1999) asymptotic approximation for b_n
-    let b_n = (2.0 * n - 1.0 / 3.0 + 4.0 / (405.0 * n) + 46.0 / (25515.0 * n * n)).max(0.05);
-    let ratio = (r_ell / r_eff).max(1.0e-6);
-    (-b_n * (ratio.powf(1.0 / n) - 1.0)).exp()
+}
+
+impl SersicProfile {
+    fn new(sx: f64, sy: f64, r_eff: f64, n: f64, q_s: f64, pa_rad: f64) -> Self {
+        let (sin_pa, cos_pa) = pa_rad.sin_cos();
+        // Ciotti & Bertin (1999) asymptotic approximation for b_n
+        let b_n = (2.0 * n - 1.0 / 3.0 + 4.0 / (405.0 * n) + 46.0 / (25515.0 * n * n)).max(0.05);
+        Self {
+            sx,
+            sy,
+            inv_r_eff: 1.0 / r_eff,
+            inv_n: 1.0 / n,
+            b_n,
+            q_s,
+            inv_q_s: 1.0 / q_s,
+            cos_pa,
+            sin_pa,
+        }
+    }
+
+    /// Evaluate elliptical Sersic surface brightness at source-plane position `(bx, by)`.
+    #[inline]
+    fn eval(&self, bx: f64, by: f64) -> f64 {
+        let dx = bx - self.sx;
+        let dy = by - self.sy;
+        let xp = dx * self.cos_pa + dy * self.sin_pa;
+        let yp = -dx * self.sin_pa + dy * self.cos_pa;
+        let r_ell = (self.q_s * xp * xp + self.inv_q_s * yp * yp).sqrt();
+        let ratio = (r_ell * self.inv_r_eff).max(1.0e-6);
+        let r_pow = if (self.inv_n - 1.0).abs() < 1.0e-12 {
+            ratio
+        } else if (self.inv_n - 0.5).abs() < 1.0e-12 {
+            ratio.sqrt()
+        } else if (self.inv_n - 2.0).abs() < 1.0e-12 {
+            ratio * ratio
+        } else {
+            ratio.powf(self.inv_n)
+        };
+        (-self.b_n * (r_pow - 1.0)).exp()
+    }
 }
 
 /// Extract zero-crossing contour points of a 2D scalar field `field` on an `n x n` grid.
@@ -795,20 +897,23 @@ fn solve_multiple_images(
     }
 
     // Collect local minima on the coarse grid as Newton-Raphson seeds
+    let err2_thresh = (2.5 * step) * (2.5 * step);
     let mut seeds: Vec<(f64, f64)> = Vec::new();
     for iy in 1..(search_n - 1) {
+        let row = iy * search_n;
         for ix in 1..(search_n - 1) {
-            let c = err2_grid[iy * search_n + ix];
-            if c > (2.5 * step) * (2.5 * step) {
+            let c = err2_grid[row + ix];
+            if c > err2_thresh {
                 continue;
             }
             let mut is_min = true;
             'nbr: for dy in -1_isize..=1 {
+                let nrow = ((iy as isize + dy) as usize) * search_n;
                 for dx in -1_isize..=1 {
                     if dx == 0 && dy == 0 {
                         continue;
                     }
-                    let ni = ((iy as isize + dy) as usize) * search_n + ((ix as isize + dx) as usize);
+                    let ni = nrow + ((ix as isize + dx) as usize);
                     if err2_grid[ni] < c {
                         is_min = false;
                         break 'nbr;
@@ -823,18 +928,19 @@ fn solve_multiple_images(
         }
     }
 
-    // Polish each seed via damped 2D Newton-Raphson with exact analytical Jacobian
-    let mut roots: Vec<(f64, f64, f64)> = Vec::new();
+    // Polish each seed via damped 2D Newton-Raphson with exact analytical Jacobian,
+    // carrying the accepted line-search LensEval forward to avoid redundant evals.
+    let bound_fov = search_fov * 1.5;
+    let mut roots: Vec<(f64, f64, f64, LensEval)> = Vec::new();
     for (sx, sy) in seeds {
         let mut x = sx;
         let mut y = sy;
-        let mut best_res = f64::INFINITY;
+        let mut ev = model.eval(x, y);
+        let mut fx = (x - ev.alpha_x) - beta_x;
+        let mut fy = (y - ev.alpha_y) - beta_y;
+        let mut res = fx.hypot(fy);
+        let mut best_res = res;
         for _ in 0..32 {
-            let ev = model.eval(x, y);
-            let fx = (x - ev.alpha_x) - beta_x;
-            let fy = (y - ev.alpha_y) - beta_y;
-            let res = fx.hypot(fy);
-            best_res = res;
             if res < 1.0e-7 {
                 break;
             }
@@ -846,8 +952,9 @@ fn solve_multiple_images(
             if det.abs() < 1.0e-8 || !det.is_finite() {
                 break;
             }
-            let dx = (a22 * fx - a12 * fy) / det;
-            let dy = (-a12 * fx + a11 * fy) / det;
+            let inv_det = 1.0 / det;
+            let dx = (a22 * fx - a12 * fy) * inv_det;
+            let dy = (-a12 * fx + a11 * fy) * inv_det;
             let step_len = dx.hypot(dy);
             let scale = if step_len > 0.35 { 0.35 / step_len } else { 1.0 };
 
@@ -857,15 +964,21 @@ fn solve_multiple_images(
             for _ in 0..6 {
                 let nx = x - alpha_ls * scale * dx;
                 let ny = y - alpha_ls * scale * dy;
-                if nx.abs() > search_fov * 1.5 || ny.abs() > search_fov * 1.5 {
+                if nx.abs() > bound_fov || ny.abs() > bound_fov {
                     alpha_ls *= 0.5;
                     continue;
                 }
                 let nev = model.eval(nx, ny);
-                let nres = ((nx - nev.alpha_x) - beta_x).hypot((ny - nev.alpha_y) - beta_y);
+                let nfx = (nx - nev.alpha_x) - beta_x;
+                let nfy = (ny - nev.alpha_y) - beta_y;
+                let nres = nfx.hypot(nfy);
                 if nres < res {
                     x = nx;
                     y = ny;
+                    ev = nev;
+                    fx = nfx;
+                    fy = nfy;
+                    res = nres;
                     best_res = nres;
                     accepted = true;
                     break;
@@ -878,15 +991,14 @@ fn solve_multiple_images(
         }
 
         if best_res < 1.5e-3 && x.is_finite() && y.is_finite() {
-            let ev = model.eval(x, y);
             let r = x.hypot(y);
             // Filter out infinitely demagnified central cusp artifact of singular SIE
             if r < 0.03 && ev.signed_magnification().abs() < 0.05 {
                 continue;
             }
-            let duplicate = roots.iter().any(|&(rx, ry, _)| (rx - x).hypot(ry - y) < 0.025);
+            let duplicate = roots.iter().any(|&(rx, ry, _, _)| (rx - x).hypot(ry - y) < 0.025);
             if !duplicate {
-                roots.push((x, y, best_res));
+                roots.push((x, y, best_res, ev));
             }
         }
     }
@@ -894,8 +1006,7 @@ fn solve_multiple_images(
     // Build image structs, sort by Fermat potential (earliest arrival = Image A)
     let mut raw_images: Vec<(f64, LensedImageSolution)> = roots
         .into_iter()
-        .map(|(x, y, res)| {
-            let ev = model.eval(x, y);
+        .map(|(x, y, res, ev)| {
             let tau = 0.5 * ((x - beta_x).powi(2) + (y - beta_y).powi(2)) - ev.psi;
             let mu = ev.signed_magnification().clamp(-500.0, 500.0);
             let lt = ev.lambda_t();
@@ -1208,39 +1319,41 @@ pub fn run_lenstronomy_toolkit(
     );
 
     let pa_rad = req.lens_pa_deg.to_radians();
-    let ext_rad = 2.0 * req.gamma_ext_pa_deg.to_radians();
-    let gamma1_ext = req.gamma_ext * ext_rad.cos();
-    let gamma2_ext = req.gamma_ext * ext_rad.sin();
+    let (ext_sin, ext_cos) = (2.0 * req.gamma_ext_pa_deg.to_radians()).sin_cos();
+    let gamma1_ext = req.gamma_ext * ext_cos;
+    let gamma2_ext = req.gamma_ext * ext_sin;
     let (e1, e2) = q_pa_to_e1_e2(req.axis_ratio_q, req.lens_pa_deg);
 
-    let model = CompositeLensModel {
-        theta_e: req.theta_e_arcsec,
-        q: req.axis_ratio_q,
-        cos_pa: pa_rad.cos(),
-        sin_pa: pa_rad.sin(),
-        cos_2pa: (2.0 * pa_rad).cos(),
-        sin_2pa: (2.0 * pa_rad).sin(),
+    let model = CompositeLensModel::new(
+        req.theta_e_arcsec,
+        req.axis_ratio_q,
+        pa_rad,
         gamma1_ext,
         gamma2_ext,
-        subhalo_enabled: req.subhalo_enabled,
-        subhalo_x: req.subhalo_x_arcsec,
-        subhalo_y: req.subhalo_y_arcsec,
-        subhalo_rs_arcsec: cosmo.subhalo_rs_arcsec,
-        subhalo_kappa_s: cosmo.subhalo_kappa_s,
-    };
+        req.subhalo_enabled,
+        req.subhalo_x_arcsec,
+        req.subhalo_y_arcsec,
+        cosmo.subhalo_rs_arcsec,
+        cosmo.subhalo_kappa_s,
+    );
 
     // Evaluate 2D image-plane grids
     let n = req.grid_size;
     let total_px = n * n;
     let step = (2.0 * req.fov_half_arcsec) / ((n - 1) as f64);
-    let src_pa_rad = req.source_pa_deg.to_radians();
-    let src_cos = src_pa_rad.cos();
-    let src_sin = src_pa_rad.sin();
+    let sersic = SersicProfile::new(
+        req.source_x_arcsec,
+        req.source_y_arcsec,
+        req.source_r_eff_arcsec,
+        req.source_sersic_n,
+        req.source_axis_ratio,
+        req.source_pa_deg.to_radians(),
+    );
 
     let mut lensed_image = vec![0.0_f64; total_px];
     let mut convergence_map = vec![0.0_f64; total_px];
     let mut magnification_map = vec![0.0_f64; total_px];
-    let mut fermat_raw = vec![0.0_f64; total_px];
+    let mut fermat_potential_map = vec![0.0_f64; total_px];
     let mut deflection_mag_map = vec![0.0_f64; total_px];
     let mut lambda_t_grid = vec![0.0_f64; total_px];
     let mut lambda_r_grid = vec![0.0_f64; total_px];
@@ -1252,38 +1365,21 @@ pub fn run_lenstronomy_toolkit(
 
     for iy in 0..n {
         let y = -req.fov_half_arcsec + (iy as f64) * step;
+        let dy_s = y - req.source_y_arcsec;
+        let dy_s2 = dy_s * dy_s;
+        let row = iy * n;
         for ix in 0..n {
             let x = -req.fov_half_arcsec + (ix as f64) * step;
-            let idx = iy * n + ix;
+            let idx = row + ix;
             let ev = model.eval(x, y);
             let bx = x - ev.alpha_x;
             let by = y - ev.alpha_y;
 
-            let sb_lensed = eval_sersic(
-                bx,
-                by,
-                req.source_x_arcsec,
-                req.source_y_arcsec,
-                req.source_r_eff_arcsec,
-                req.source_sersic_n,
-                req.source_axis_ratio,
-                src_cos,
-                src_sin,
-            );
-            let sb_unlensed = eval_sersic(
-                x,
-                y,
-                req.source_x_arcsec,
-                req.source_y_arcsec,
-                req.source_r_eff_arcsec,
-                req.source_sersic_n,
-                req.source_axis_ratio,
-                src_cos,
-                src_sin,
-            );
+            let sb_lensed = sersic.eval(bx, by);
+            let sb_unlensed = sersic.eval(x, y);
 
-            let tau = 0.5 * ((x - req.source_x_arcsec).powi(2) + (y - req.source_y_arcsec).powi(2))
-                - ev.psi;
+            let dx_s = x - req.source_x_arcsec;
+            let tau = 0.5 * (dx_s * dx_s + dy_s2) - ev.psi;
             if tau < fermat_min {
                 fermat_min = tau;
             }
@@ -1291,19 +1387,36 @@ pub fn run_lenstronomy_toolkit(
                 peak_convergence = ev.kappa;
             }
 
+            // Share gamma^2 and |gamma| across det_jacobian, lambda_t, and lambda_r
+            let one_minus_k = 1.0 - ev.kappa;
+            let g2 = ev.gamma1 * ev.gamma1 + ev.gamma2 * ev.gamma2;
+            let g_mag = g2.sqrt();
+            let det = one_minus_k * one_minus_k - g2;
+            let signed_mu = if det.abs() < 1.0e-6 {
+                if det >= 0.0 {
+                    1.0e6
+                } else {
+                    -1.0e6
+                }
+            } else {
+                1.0 / det
+            };
+
             lensed_image[idx] = sb_lensed;
             lensed_flux_sum += sb_lensed;
             unlensed_flux_sum += sb_unlensed;
             convergence_map[idx] = ev.kappa.min(15.0);
-            magnification_map[idx] = ev.signed_magnification().clamp(-100.0, 100.0);
-            fermat_raw[idx] = tau;
+            magnification_map[idx] = signed_mu.clamp(-100.0, 100.0);
+            fermat_potential_map[idx] = tau;
             deflection_mag_map[idx] = ev.alpha_x.hypot(ev.alpha_y);
-            lambda_t_grid[idx] = ev.lambda_t();
-            lambda_r_grid[idx] = ev.lambda_r();
+            lambda_t_grid[idx] = one_minus_k - g_mag;
+            lambda_r_grid[idx] = one_minus_k + g_mag;
         }
     }
 
-    let fermat_potential_map: Vec<f64> = fermat_raw.into_iter().map(|t| (t - fermat_min).max(0.0)).collect();
+    for t in &mut fermat_potential_map {
+        *t = (*t - fermat_min).max(0.0);
+    }
 
     // Normalize lensed image peak to 1.0 for clean display while keeping total flux magnification exact
     let max_sb = lensed_image
@@ -1311,8 +1424,9 @@ pub fn run_lenstronomy_toolkit(
         .copied()
         .fold(0.0_f64, f64::max)
         .max(1.0e-12);
+    let inv_max_sb = 1.0 / max_sb;
     for px in &mut lensed_image {
-        *px /= max_sb;
+        *px *= inv_max_sb;
     }
 
     // Extract tangential & radial critical curves and map them to source-plane caustics
@@ -1707,7 +1821,100 @@ mod tests {
         assert_eq!(status.toolkit, "lenstronomy");
         assert!(status.native_available);
         let json = serde_json::to_string(&status).unwrap();
-        assert!(!json.contains("/usr/"), "Must not expose host paths: {json}");
-        assert!(!json.contains("/home/"), "Must not expose host paths: {json}");
+        assert!(
+            !json.contains("/usr/"),
+            "Must not expose host paths: {json}"
+        );
+        assert!(
+            !json.contains("/home/"),
+            "Must not expose host paths: {json}"
+        );
+    }
+
+    #[test]
+    fn wave97b_lenstronomy_golden_parity() {
+        // 1. SersicProfile::eval parity vs naive powf(1/n) formula across n = 0.5, 1.0, 1.5, 2.0, 4.0
+        for &n in &[0.5_f64, 1.0, 1.5, 2.0, 4.0] {
+            let sx = 0.14;
+            let sy = -0.06;
+            let r_eff = 0.22;
+            let q_s = 0.75;
+            let pa_rad = 20.0_f64.to_radians();
+            let prof = SersicProfile::new(sx, sy, r_eff, n, q_s, pa_rad);
+            let b_n = (2.0 * n - 1.0 / 3.0 + 4.0 / (405.0 * n) + 46.0 / (25515.0 * n * n))
+                .max(0.05);
+            for &(bx, by) in &[(0.14, -0.06), (0.35, 0.20), (-0.5, 0.8), (1.2, -0.9)] {
+                let fast = prof.eval(bx, by);
+                let dx = bx - sx;
+                let dy = by - sy;
+                let xp = dx * pa_rad.cos() + dy * pa_rad.sin();
+                let yp = -dx * pa_rad.sin() + dy * pa_rad.cos();
+                let r_ell = (q_s * xp * xp + yp * yp / q_s).sqrt();
+                let naive = (-b_n * ((r_ell / r_eff).max(1.0e-6).powf(1.0 / n) - 1.0)).exp();
+                assert!(
+                    (fast - naive).abs() / naive.abs().max(1e-30) <= 1.0e-12,
+                    "Sersic mismatch n={n} at ({bx},{by}): {fast} vs {naive}"
+                );
+            }
+        }
+
+        // 2. CompositeLensModel (SIE + external shear + NFW subhalo) parity vs naive eval
+        let req = LenstronomyPreset::Wfi2033Subhalo.default_request();
+        let cosmo = compute_cosmology(
+            req.z_lens,
+            req.z_source,
+            req.h0_kms_mpc,
+            req.omega_m,
+            req.theta_e_arcsec,
+            req.subhalo_log10_m200,
+            req.subhalo_c200,
+        );
+        let pa_rad = req.lens_pa_deg.to_radians();
+        let ext_rad = 2.0 * req.gamma_ext_pa_deg.to_radians();
+        let g1_ext = req.gamma_ext * ext_rad.cos();
+        let g2_ext = req.gamma_ext * ext_rad.sin();
+        let model = CompositeLensModel::new(
+            req.theta_e_arcsec,
+            req.axis_ratio_q,
+            pa_rad,
+            g1_ext,
+            g2_ext,
+            req.subhalo_enabled,
+            req.subhalo_x_arcsec,
+            req.subhalo_y_arcsec,
+            cosmo.subhalo_rs_arcsec,
+            cosmo.subhalo_kappa_s,
+        );
+
+        for &(x, y) in &[(1.1, -0.4), (-0.8, 0.9), (0.96, 0.46), (-1.4, -1.2)] {
+            let ev = model.eval(x, y);
+            let xp = x * pa_rad.cos() + y * pa_rad.sin();
+            let yp = -x * pa_rad.sin() + y * pa_rad.cos();
+            let s2 = 1.0e-8;
+            let q = req.axis_ratio_q;
+            let psi_r = (q * q * (xp * xp + s2) + yp * yp + s2).sqrt();
+            let b_sie = req.theta_e_arcsec * q.sqrt();
+            let f = (1.0 - q * q).sqrt();
+            let ax_p = (b_sie / f) * (f * xp / psi_r).atan();
+            let ay_p = (b_sie / f) * (f * yp / psi_r).clamp(-1.0 + 1.0e-12, 1.0 - 1.0e-12).atanh();
+            let mut psi_ref = xp * ax_p + yp * ay_p
+                + 0.5 * g1_ext * (x * x - y * y)
+                + g2_ext * x * y;
+            let mut kappa_ref = 0.5 * b_sie / psi_r;
+            let dx = x - req.subhalo_x_arcsec;
+            let dy = y - req.subhalo_y_arcsec;
+            let dr = (dx * dx + dy * dy + 1.0e-10).sqrt();
+            let u = (dr / cosmo.subhalo_rs_arcsec).max(1.0e-5);
+            let (fu, _, gp) = nfw_lensing_kernels(u);
+            psi_ref += 2.0 * cosmo.subhalo_kappa_s * cosmo.subhalo_rs_arcsec.powi(2) * gp;
+            kappa_ref += 2.0 * cosmo.subhalo_kappa_s * fu;
+            assert!((ev.psi - psi_ref).abs() / psi_ref.abs().max(1e-12) <= 1.0e-12);
+            assert!((ev.kappa - kappa_ref).abs() / kappa_ref.abs().max(1e-12) <= 1.0e-12);
+        }
+
+        // 3. Full run_lenstronomy_toolkit quad solution succeeds with finite maps
+        let resp = run_lenstronomy_toolkit(&req).expect("WFI 2033 subhalo preset must succeed");
+        assert!(resp.images.len() >= 2);
+        assert!(resp.summary.peak_convergence > 0.0);
     }
 }
