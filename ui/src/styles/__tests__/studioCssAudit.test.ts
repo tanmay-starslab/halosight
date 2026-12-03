@@ -4,6 +4,11 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
 const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+const hdf5ModalCss = readFileSync(resolve(process.cwd(), 'src/styles/hdf5-modal.css'), 'utf8');
+const ionZoomModalCss = readFileSync(resolve(process.cwd(), 'src/styles/ion-zoom-modal.css'), 'utf8');
+const exportModalCss = readFileSync(resolve(process.cwd(), 'src/styles/export-modal.css'), 'utf8');
+const askChatDrawerCss = readFileSync(resolve(process.cwd(), 'src/styles/ask-chat-drawer.css'), 'utf8');
+const labsHubModalCss = readFileSync(resolve(process.cwd(), 'src/styles/labs-hub-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -12,6 +17,11 @@ const allModalCss = [
   readFileSync(resolve(process.cwd(), 'src/styles/universal-importer-modal.css'), 'utf8'),
   readFileSync(resolve(process.cwd(), 'src/styles/agent-dashboard.css'), 'utf8'),
   readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8'),
+  hdf5ModalCss,
+  ionZoomModalCss,
+  exportModalCss,
+  askChatDrawerCss,
+  labsHubModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -158,7 +168,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-modal\);/);
     }
 
-    assert.match(extractRuleBody(studioCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
+    assert.match(extractRuleBody(allModalCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
     assert.match(extractRuleBody(studioCss, '.palette-backdrop'), /z-index:\s*var\(--z-palette\);/);
     const commandPaletteTs = readFileSync(
       resolve(process.cwd(), 'src/components/CommandPalette.ts'),
@@ -236,18 +246,18 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /\[data-theme='light'\] button:focus-visible,[\s\S]*?\[data-theme='light'\] input:focus-visible,[\s\S]*?\[data-theme='light'\] textarea:focus-visible,[\s\S]*?\[data-theme='light'\] summary:focus-visible,[\s\S]*?\{\s*outline-color:\s*var\(--focus-ring\);/,
     );
 
-    const filterFocus = extractRuleBody(studioCss, '.tng-salsa-files-filter:focus-visible');
+    const filterFocus = extractRuleBody(hdf5ModalCss, '.tng-salsa-files-filter:focus-visible');
     assert.doesNotMatch(filterFocus, /outline:\s*none;/);
     assert.match(filterFocus, /outline:\s*2px solid var\(--focus-ring\);/);
 
     const itemHoverFocus = extractRuleBody(
-      studioCss,
+      hdf5ModalCss,
       '.tng-salsa-file-item:hover,\n.tng-salsa-file-item:focus-visible',
     );
     assert.doesNotMatch(itemHoverFocus, /outline:\s*none;/);
 
     const itemFocusMatches = [
-      ...studioCss.matchAll(/(?:^|\n)\.tng-salsa-file-item:focus-visible\s*\{([^}]*)\}/g),
+      ...hdf5ModalCss.matchAll(/(?:^|\n)\.tng-salsa-file-item:focus-visible\s*\{([^}]*)\}/g),
     ].map((m) => m[1]);
     assert.ok(itemFocusMatches.length >= 1, 'Expected standalone .tng-salsa-file-item:focus-visible rule');
     const itemFocusCombined = itemFocusMatches.join('\n');
@@ -402,11 +412,11 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('prevents horizontal clipping in .labs-hub-controls and .labs-hub-search-wrap on narrow viewports', () => {
-    const controls = extractRuleBody(studioCss, '.labs-hub-controls');
+    const controls = extractRuleBody(labsHubModalCss, '.labs-hub-controls');
     assert.match(controls, /flex-wrap:\s*wrap;/);
     assert.match(controls, /min-width:\s*0;/);
 
-    const searchWrap = extractRuleBody(studioCss, '.labs-hub-search-wrap');
+    const searchWrap = extractRuleBody(labsHubModalCss, '.labs-hub-search-wrap');
     assert.match(searchWrap, /flex:\s*1\s+1\s+180px;/);
     assert.match(searchWrap, /min-width:\s*0;/);
     assert.match(searchWrap, /max-width:\s*340px;/);
@@ -718,6 +728,45 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         );
       }
     }
+  });
+
+  it('keeps Wave-79B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/Hdf5Modal.ts', '../styles/hdf5-modal.css', hdf5ModalCss, '.hdf5-dropzone'],
+      ['src/components/IonZoomModal.ts', '../styles/ion-zoom-modal.css', ionZoomModalCss, '.ion-zoom-lsf-picker'],
+      ['src/components/ExportModal.ts', '../styles/export-modal.css', exportModalCss, '.export-card [data-export-catalog-csv]'],
+      ['src/components/AskChatDrawer.ts', '../styles/ask-chat-drawer.css', askChatDrawerCss, '#ask-chat-drawer'],
+      ['src/components/LabsHubModal.ts', '../styles/labs-hub-modal.css', labsHubModalCss, '.labs-hub-window'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Shared eager SpectraPane classes must remain in studio.css
+    assert.ok(studioCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner to remain in studio.css');
+    assert.ok(studioCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap to remain in studio.css');
   });
 
   it('extracts lazy-loaded modal stylesheets out of studio.css and imports them directly in their lazy modals', () => {

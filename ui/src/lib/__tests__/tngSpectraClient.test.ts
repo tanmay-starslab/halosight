@@ -969,9 +969,9 @@ describe('PR #502 review fixes: simulation mode gating, integral filtering, full
   });
 
   it('meets WCAG 2.2 AA 24px minimum target height on .tng-salsa-file-item', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/hdf5-modal.css'), 'utf8');
     const match = css.match(/\.tng-salsa-file-item\s*\{([^}]+)\}/);
-    assert.ok(match, '.tng-salsa-file-item rule must exist in studio.css');
+    assert.ok(match, '.tng-salsa-file-item rule must exist in hdf5-modal.css');
     const body = match[1];
     assert.ok(body.includes('min-height: 24px'), '.tng-salsa-file-item must set min-height: 24px');
     assert.ok(body.includes('display: flex'), '.tng-salsa-file-item must use flex layout');

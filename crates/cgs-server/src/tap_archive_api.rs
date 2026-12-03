@@ -324,7 +324,7 @@ fn build_live_tap_result_from_body(
         None
     };
     Ok(TapTableResult {
-        query_id: format!("tap-{}", &cache_key[..12]),
+        query_id: format!("tap-{}", cache_key.get(..12).unwrap_or(cache_key)),
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         preset_id: preset.map(|p| p.id.clone()),
@@ -492,7 +492,7 @@ async fn execute_tap_query_with_cache(
     let row_count = rows.len();
 
     let res = TapTableResult {
-        query_id: format!("tap-{}", &cache_key[..12]),
+        query_id: format!("tap-{}", cache_key.get(..12).unwrap_or(&cache_key)),
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         preset_id: preset.map(|p| p.id.clone()),
@@ -911,12 +911,13 @@ pub async fn archive_ingest_handler(
             .into_response();
     }
 
-    let computed = tokio::task::spawn_blocking(move || {
+    let computed = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let provider = req
             .provider_id
             .as_deref()
             .and_then(find_tap_provider)
-            .unwrap_or_else(|| find_tap_provider("vizier").unwrap());
+            .or_else(|| find_tap_provider("vizier"))
+            .ok_or_else(|| "Default TAP provider 'vizier' unavailable".to_string())?;
 
         let ion_tag = req
             .ion
@@ -1099,7 +1100,7 @@ pub async fn archive_ingest_handler(
 
         let csv = format_tap_table_csv(&export_table);
         let votable_xml = format_tap_table_votable(&export_table);
-        (
+        Ok((
             survey,
             survey_id,
             clean_name,
@@ -1107,13 +1108,22 @@ pub async fn archive_ingest_handler(
             csv,
             votable_xml,
             bibtex,
-        )
+        ))
     })
     .await;
 
     let (survey, survey_id, survey_name, points_ingested, csv, votable_xml, bibtex) = match computed
     {
-        Ok(res) => res,
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": err
+                })),
+            )
+                .into_response();
+        }
         Err(err) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,

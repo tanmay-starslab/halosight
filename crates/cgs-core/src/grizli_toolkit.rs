@@ -856,7 +856,7 @@ fn fill_emission_basis_at_z(
 }
 
 /// Solve a small non-negative weighted least squares problem (`n_basis <= 5`) on the stack
-/// using projected Gauss-Seidel (zero heap allocations).
+/// to machine precision using exact active-set Lawson-Hanson NNLS (zero heap allocations).
 fn solve_nnls_small_fixed(
     basis: &[&[f64]],
     y: &[f64],
@@ -884,23 +884,150 @@ fn solve_nnls_small_fixed(
             }
         }
     }
+    let mut max_diag = 0.0_f64;
+    let mut max_aty = 0.0_f64;
     for a in 0..n_basis {
         for b in 0..a {
             ata[a][b] = ata[b][a];
         }
-        ata[a][a] += 1e-12;
+        max_diag = max_diag.max(ata[a][a].abs());
+        max_aty = max_aty.max(aty[a].abs());
+    }
+    let ridge = (1.0e-14 * max_diag).max(1.0e-15);
+    for (a, row) in ata.iter_mut().enumerate().take(n_basis) {
+        row[a] += ridge;
     }
 
+    // Active-set Lawson-Hanson NNLS on normal equations G * x = c (n_basis <= 5)
     let mut coeffs = [0.0_f64; 5];
-    for _ in 0..60 {
+    let mut passive = [false; 5];
+    let grad_tol = (1.0e-12 * max_aty).max(1.0e-15);
+
+    for _ in 0..(6 * n_basis.max(1)) {
+        // Find active variable with largest positive negative-gradient w_a = aty[a] - (G*x)[a]
+        let mut best_idx = None;
+        let mut best_w = grad_tol;
         for a in 0..n_basis {
-            let mut rhs = aty[a];
+            if passive[a] {
+                continue;
+            }
+            let mut gx = 0.0;
             for b in 0..n_basis {
-                if b != a {
-                    rhs -= ata[a][b] * coeffs[b];
+                if passive[b] {
+                    gx += ata[a][b] * coeffs[b];
                 }
             }
-            coeffs[a] = (rhs / ata[a][a]).max(0.0);
+            let w_a = aty[a] - gx;
+            if w_a > best_w {
+                best_w = w_a;
+                best_idx = Some(a);
+            }
+        }
+        let Some(enter) = best_idx else {
+            break;
+        };
+        passive[enter] = true;
+
+        // Inner loop: solve unconstrained least squares on passive set P
+        for _ in 0..(6 * n_basis.max(1)) {
+            let mut p_idx = [0usize; 5];
+            let mut k = 0usize;
+            for (a, &is_passive) in passive.iter().enumerate().take(n_basis) {
+                if is_passive {
+                    p_idx[k] = a;
+                    k += 1;
+                }
+            }
+            if k == 0 {
+                break;
+            }
+
+            // Build augmented k x (k+1) system and solve via Gaussian elimination with partial pivoting
+            let mut aug = [[0.0_f64; 6]; 5];
+            for r in 0..k {
+                for c in 0..k {
+                    aug[r][c] = ata[p_idx[r]][p_idx[c]];
+                }
+                aug[r][k] = aty[p_idx[r]];
+            }
+            let mut singular = false;
+            for col in 0..k {
+                let mut piv = col;
+                let mut piv_abs = aug[col][col].abs();
+                for (r, row) in aug.iter().enumerate().take(k).skip(col + 1) {
+                    let v = row[col].abs();
+                    if v > piv_abs {
+                        piv_abs = v;
+                        piv = r;
+                    }
+                }
+                if piv_abs < 1.0e-30 {
+                    singular = true;
+                    break;
+                }
+                if piv != col {
+                    aug.swap(piv, col);
+                }
+                let diag = aug[col][col];
+                for r in (col + 1)..k {
+                    let factor = aug[r][col] / diag;
+                    for c in col..=k {
+                        aug[r][c] -= factor * aug[col][c];
+                    }
+                }
+            }
+            if singular {
+                passive[enter] = false;
+                break;
+            }
+
+            let mut s = [0.0_f64; 5];
+            for r in (0..k).rev() {
+                let mut rhs = aug[r][k];
+                for c in (r + 1)..k {
+                    rhs -= aug[r][c] * s[p_idx[c]];
+                }
+                s[p_idx[r]] = rhs / aug[r][r];
+            }
+
+            let mut all_pos = true;
+            for r in 0..k {
+                if s[p_idx[r]] <= 0.0 {
+                    all_pos = false;
+                    break;
+                }
+            }
+            if all_pos {
+                for a in 0..n_basis {
+                    coeffs[a] = if passive[a] { s[a] } else { 0.0 };
+                }
+                break;
+            }
+
+            // Move along segment from coeffs to s until the first passive coordinate hits 0
+            let mut alpha = 1.0_f64;
+            for &idx in p_idx.iter().take(k) {
+                if s[idx] <= 0.0 {
+                    let denom = coeffs[idx] - s[idx];
+                    if denom > 0.0 {
+                        alpha = alpha.min(coeffs[idx] / denom);
+                    } else {
+                        alpha = 0.0;
+                    }
+                }
+            }
+            let mut removed_any = false;
+            for &idx in p_idx.iter().take(k) {
+                coeffs[idx] = (coeffs[idx] + alpha * (s[idx] - coeffs[idx])).max(0.0);
+                if coeffs[idx] <= 1.0e-14 {
+                    coeffs[idx] = 0.0;
+                    passive[idx] = false;
+                    removed_any = true;
+                }
+            }
+            if !removed_any {
+                break;
+            }
         }
     }
 
@@ -1874,5 +2001,35 @@ mod tests {
         }
         assert_eq!(cont[0].len(), n_wave);
         assert_eq!(cont[1].len(), n_wave);
+    }
+
+    #[test]
+    fn wave79e_lawson_hanson_nnls_solves_collinear_nircam_continuum_to_machine_precision() {
+        // NIRCam F444W (3.88-4.98 um) has cosine similarity ~0.9955 between b0 and b1.
+        // Active-set Lawson-Hanson NNLS must recover the exact boundary optimum (0, 2.5).
+        let spec = GrizliGrism::NircamWfssF444w.spec();
+        let n_wave = 160usize;
+        let wave_um: Vec<f64> = (0..n_wave)
+            .map(|i| {
+                spec.wave_min_um
+                    + (i as f64 / (n_wave - 1) as f64) * (spec.wave_max_um - spec.wave_min_um)
+            })
+            .collect();
+        let cont = build_continuum_basis(&spec, &wave_um);
+        let y: Vec<f64> = cont[1].iter().map(|&v| 2.5 * v).collect();
+        let inv_var = vec![100.0; n_wave];
+        let basis: [&[f64]; 2] = [&cont[0], &cont[1]];
+        let (coeffs, chi2) = solve_nnls_small_fixed(&basis, &y, &inv_var);
+        assert!(
+            coeffs[0].abs() < 1e-10,
+            "blue basis coeff should be 0 on pure red continuum, got {}",
+            coeffs[0]
+        );
+        assert!(
+            (coeffs[1] - 2.5).abs() < 1e-10,
+            "red basis coeff should be 2.5, got {}",
+            coeffs[1]
+        );
+        assert!(chi2 < 1e-18, "exact fit chi2 should be ~0, got {chi2}");
     }
 }
