@@ -1158,6 +1158,8 @@ fn build_gaussian_kernel_1d(n: usize, sigma_px: f64) -> Option<(usize, Vec<f64>)
 }
 
 /// Apply a prebuilt 1D separable Gaussian kernel using a caller-owned `tmp` scratch buffer.
+/// Splits interior horizontal pixels (zero clamping) and uses a row-major SAXPY vertical pass
+/// so every inner loop is contiguous and SIMD-friendly.
 fn convolve_gaussian_2d_with_kernel(
     grid: &[f64],
     n: usize,
@@ -1167,33 +1169,54 @@ fn convolve_gaussian_2d_with_kernel(
 ) -> Vec<f64> {
     let max_idx = (n - 1) as isize;
     let rad_i = radius as isize;
+    let interior_start = radius.min(n);
+    let interior_end = n.saturating_sub(radius).max(interior_start);
 
     // Horizontal pass
     for y in 0..n {
         let row = y * n;
-        for x in 0..n {
+        let src_row = &grid[row..row + n];
+        let dst_row = &mut tmp[row..row + n];
+
+        for (x, dst) in dst_row.iter_mut().enumerate().take(interior_start) {
             let mut acc = 0.0;
             let base = x as isize - rad_i;
             for (ki, &w) in kernel.iter().enumerate() {
                 let sx = (base + ki as isize).clamp(0, max_idx) as usize;
-                acc += grid[row + sx] * w;
+                acc += src_row[sx] * w;
             }
-            tmp[row + x] = acc;
+            *dst = acc;
+        }
+        for x in interior_start..interior_end {
+            let mut acc = 0.0;
+            let slice = &src_row[x - radius..x - radius + kernel.len()];
+            for (&val, &w) in slice.iter().zip(kernel.iter()) {
+                acc += val * w;
+            }
+            dst_row[x] = acc;
+        }
+        for (x, dst) in dst_row.iter_mut().enumerate().skip(interior_end) {
+            let mut acc = 0.0;
+            let base = x as isize - rad_i;
+            for (ki, &w) in kernel.iter().enumerate() {
+                let sx = (base + ki as isize).clamp(0, max_idx) as usize;
+                acc += src_row[sx] * w;
+            }
+            *dst = acc;
         }
     }
 
-    // Vertical pass
+    // Vertical pass: outer y, middle kernel tap, inner contiguous x SAXPY (eliminates strided reads)
     let mut out = vec![0.0; n * n];
     for y in 0..n {
-        let row = y * n;
-        for x in 0..n {
-            let mut acc = 0.0;
-            let base = y as isize - rad_i;
-            for (ki, &w) in kernel.iter().enumerate() {
-                let sy = (base + ki as isize).clamp(0, max_idx) as usize;
-                acc += tmp[sy * n + x] * w;
+        let out_row = &mut out[y * n..(y + 1) * n];
+        let base = y as isize - rad_i;
+        for (ki, &w) in kernel.iter().enumerate() {
+            let sy = (base + ki as isize).clamp(0, max_idx) as usize;
+            let src_row = &tmp[sy * n..(sy + 1) * n];
+            for (dst, &src) in out_row.iter_mut().zip(src_row.iter()) {
+                *dst += src * w;
             }
-            out[row + x] = acc;
         }
     }
     out
@@ -1446,8 +1469,11 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
     let v_kep_1au_kms = (gm_cgs / AU_CM).sqrt() * 1.0e-5;
     let omega_1au = (gm_cgs / (AU_CM * AU_CM * AU_CM)).sqrt();
 
+    let r_step = dln_r_step.exp();
+    let mut r_cur = r_min_au;
     for i in 0..n_radial {
-        let r = (ln_r_min + (i as f64) * dln_r_step).exp();
+        let r = if i + 1 == n_radial { r_max_au } else { r_cur };
+        r_cur *= r_step;
         let sg0 = lbp_sigma_g0_cgs(r, sigma_c, r_c, gamma_surf);
         let mut gap_factor = 1.0_f64;
         for gk in &gap_kernels {
@@ -1723,17 +1749,21 @@ pub fn synthesize_proto_disk(req: &ProtoDiskRequest) -> ProtoDiskResult {
         .collect();
     let has_kinks = !prepared_kinks.is_empty();
 
+    let inv_n = 1.0 / n as f64;
+    let two_fov = 2.0 * fov_radius_au;
     for iy in 0..n {
-        let y_sky = ((iy as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov_radius_au;
+        let y_sky = ((iy as f64 + 0.5) * inv_n - 0.5) * two_fov;
         // Invert Y so +North is up (row 0 = top)
         let y_north = -y_sky;
+        let y_north_cos_pa = y_north * cos_pa;
+        let y_north_sin_pa = y_north * sin_pa;
         let row = iy * n;
         for ix in 0..n {
-            let x_east = ((ix as f64 + 0.5) / n as f64 - 0.5) * 2.0 * fov_radius_au;
+            let x_east = ((ix as f64 + 0.5) * inv_n - 0.5) * two_fov;
 
             // Rotate into disk major (u) & minor (v) axes (astronomical PA: East of North)
-            let u_disk = x_east * sin_pa + y_north * cos_pa;
-            let v_sky = -x_east * cos_pa + y_north * sin_pa;
+            let u_disk = x_east * sin_pa + y_north_cos_pa;
+            let v_sky = -x_east * cos_pa + y_north_sin_pa;
             let v_disk = v_sky * inv_cos_i;
             let r_au = (u_disk * u_disk + v_disk * v_disk).sqrt();
             let idx = row + ix;
@@ -2454,6 +2484,58 @@ mod tests {
             let pre = 2.0 * H_PLANCK_CGS * nu * nu * nu / (C_LIGHT_CGS * C_LIGHT_CGS);
             let b_naive = pre / x.exp_m1().max(1e-30);
             assert!((b_fast - b_naive).abs() / b_naive <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn wave106e_proto_disk_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Separable 2D Gaussian convolution (split interior + SAXPY vertical pass) vs naive clamped 2D
+        let n = 32usize;
+        let sigma = 2.3_f64;
+        let mut grid = vec![0.0_f64; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let dx = x as f64 - 14.5;
+                let dy = y as f64 - 16.0;
+                grid[y * n + x] = (-0.04 * (dx * dx + dy * dy)).exp() + 0.1 * ((x + y) % 5) as f64;
+            }
+        }
+        let fast = convolve_gaussian_2d(&grid, n, sigma);
+        let (rad, kernel) = build_gaussian_kernel_1d(n, sigma).expect("kernel");
+        let max_idx = (n - 1) as isize;
+        let rad_i = rad as isize;
+        let mut tmp_ref = vec![0.0_f64; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = 0.0;
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let sx = (x as isize - rad_i + ki as isize).clamp(0, max_idx) as usize;
+                    acc += grid[y * n + sx] * w;
+                }
+                tmp_ref[y * n + x] = acc;
+            }
+        }
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = 0.0;
+                for (ki, &w) in kernel.iter().enumerate() {
+                    let sy = (y as isize - rad_i + ki as isize).clamp(0, max_idx) as usize;
+                    acc += tmp_ref[sy * n + x] * w;
+                }
+                assert!(rel(fast[y * n + x], acc) <= 1.0e-12);
+            }
+        }
+
+        // 2. Full synthesis multiplicative radial grid parity
+        let res = synthesize_proto_disk(&ProtoDiskRequest::default());
+        let n_rad = res.radial_profile.len();
+        let ln_min = 0.1_f64.ln();
+        let dln = (300.0_f64.ln() - ln_min) / (n_rad - 1) as f64;
+        for (i, pt) in res.radial_profile.iter().enumerate() {
+            let r_ref = (ln_min + (i as f64) * dln).exp();
+            assert!(rel(pt.r_au, r_ref) <= 1.0e-12);
         }
     }
 }
