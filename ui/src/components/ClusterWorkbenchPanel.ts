@@ -624,6 +624,9 @@ export class ClusterWorkbenchPanel {
   }
 
   private invalidatePreview(): void {
+    this.previewAbort?.abort();
+    this.previewAbort = null;
+    this.previewLoading = false;
     this.preview = null;
     this.previewPayloadJson = null;
     this.confirmChecked = false;
@@ -638,6 +641,15 @@ export class ClusterWorkbenchPanel {
   }
 
   unmount(): void {
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+    this.loadingStatus = false;
+    this.previewAbort?.abort();
+    this.previewAbort = null;
+    this.previewLoading = false;
+    this.logAbort?.abort();
+    this.logAbort = null;
+    this.logLoading = false;
     this.containerEl = null;
   }
 
@@ -665,22 +677,32 @@ export class ClusterWorkbenchPanel {
   ): Promise<T> {
     const resp = await this.fetchImpl(this.apiUrl(path), { ...init, signal });
     const text = await resp.text();
-    let parsed: Record<string, unknown> = {};
+    let parsed: unknown = null;
+    let parseFailed = false;
     if (text.trim()) {
       try {
-        parsed = JSON.parse(text) as Record<string, unknown>;
+        parsed = JSON.parse(text);
       } catch {
-        parsed = { error: text };
+        parseFailed = true;
       }
+    } else {
+      parseFailed = true;
     }
+    const parsedObj =
+      !parseFailed && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
     if (!resp.ok) {
       const msg =
-        typeof parsed.error === 'string' && parsed.error.trim()
-          ? parsed.error
+        parsedObj && typeof parsedObj.error === 'string' && parsedObj.error.trim()
+          ? parsedObj.error
           : `Request failed with HTTP ${resp.status}`;
       throw new Error(msg);
     }
-    return parsed as T;
+    if (!parsedObj) {
+      throw new Error('Invalid JSON response from server');
+    }
+    return parsedObj as T;
   }
 
   async refreshStatus(): Promise<void> {
@@ -697,6 +719,15 @@ export class ClusterWorkbenchPanel {
         ctrl.signal,
       );
       if (ctrl.signal.aborted) return;
+      if (
+        !Array.isArray(data.partitions) ||
+        !Array.isArray(data.active_jobs) ||
+        !Array.isArray(data.warnings) ||
+        !data.binaries ||
+        typeof data.binaries !== 'object'
+      ) {
+        throw new Error('Invalid cluster status payload from server');
+      }
       this.status = data;
       if (data.partitions.length > 0 && (!this.partitionUserEdited || !this.draft.partition.trim())) {
         const defaultPart = data.partitions.find((p) => p.is_default) ?? data.partitions[0];
@@ -774,6 +805,7 @@ export class ClusterWorkbenchPanel {
   }
 
   async submitBatchJob(): Promise<void> {
+    if (this.submitting) return;
     if (!this.hasCurrentPreview()) {
       this.confirmChecked = false;
       this.submitError = 'Generate and review a current sbatch preview before submitting to Slurm.';
@@ -792,7 +824,6 @@ export class ClusterWorkbenchPanel {
       return;
     }
 
-    this.submitAbort?.abort();
     const ctrl = new AbortController();
     this.submitAbort = ctrl;
     this.submitting = true;
@@ -896,9 +927,42 @@ export class ClusterWorkbenchPanel {
     }
   }
 
+  private captureFocusSelector(root: HTMLElement): { selector: string; selectionStart: number | null; selectionEnd: number | null } | null {
+    if (typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || typeof root.contains !== 'function' || !root.contains(active)) {
+      return null;
+    }
+    const esc = (v: string) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(v)
+        : v.replace(/["\\]/g, '\\$&');
+    const field = active.getAttribute('data-cluster-field');
+    const pickPart = active.getAttribute('data-cluster-pick-part');
+    const tailJob = active.getAttribute('data-cluster-tail-job');
+    let selector: string | null = null;
+    if (field) selector = `[data-cluster-field="${esc(field)}"]`;
+    else if (pickPart) selector = `[data-cluster-pick-part="${esc(pickPart)}"]`;
+    else if (tailJob) selector = `[data-cluster-tail-job="${esc(tailJob)}"]`;
+    else if (active.hasAttribute('data-cluster-confirm-check')) selector = '[data-cluster-confirm-check]';
+    else if (active.hasAttribute('data-cluster-refresh')) selector = '[data-cluster-refresh]';
+    else if (active.hasAttribute('data-cluster-preview-btn')) selector = '[data-cluster-preview-btn]';
+    else if (active.hasAttribute('data-cluster-submit-btn')) selector = '[data-cluster-submit-btn]';
+    else if (active.hasAttribute('data-cluster-log-job-id')) selector = '[data-cluster-log-job-id]';
+    else if (active.hasAttribute('data-cluster-load-logs')) selector = '[data-cluster-load-logs]';
+    if (!selector) return null;
+    const input = active instanceof HTMLInputElement ? active : null;
+    return {
+      selector,
+      selectionStart: input && input.type === 'text' ? input.selectionStart : null,
+      selectionEnd: input && input.type === 'text' ? input.selectionEnd : null,
+    };
+  }
+
   private render(): void {
     if (!this.containerEl) return;
     const root = this.containerEl;
+    const focusState = this.captureFocusSelector(root);
     root.innerHTML = '';
 
     const wrap = document.createElement('div');
@@ -914,6 +978,25 @@ export class ClusterWorkbenchPanel {
     );
 
     root.append(wrap);
+
+    if (focusState) {
+      const target = root.querySelector<HTMLElement>(focusState.selector);
+      if (target && typeof target.focus === 'function' && !(target as HTMLButtonElement).disabled) {
+        try {
+          target.focus({ preventScroll: true });
+          if (
+            target instanceof HTMLInputElement &&
+            target.type === 'text' &&
+            focusState.selectionStart !== null &&
+            focusState.selectionEnd !== null
+          ) {
+            target.setSelectionRange(focusState.selectionStart, focusState.selectionEnd);
+          }
+        } catch {
+          // Ignore focus errors in non-interactive environments
+        }
+      }
+    }
   }
 
   private buildStatusSection(): HTMLElement {
@@ -1156,7 +1239,7 @@ export class ClusterWorkbenchPanel {
             <tbody>
               ${parts
                 .map(
-                  (p) => `<tr class="cluster-wb-part-row" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click to use partition ${escapeHtml(p.name)} in sbatch builder">
+                  (p) => `<tr class="cluster-wb-part-row" tabindex="0" role="button" aria-label="Use partition ${escapeHtml(p.name)} in sbatch builder" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click or press Enter to use partition ${escapeHtml(p.name)} in sbatch builder">
                     <td><strong>${escapeHtml(p.name)}</strong>${p.is_default ? ' <span class="cluster-wb-state-badge" data-cluster-default-part>default</span>' : ''}</td>
                     <td>${escapeHtml(p.availability)}</td>
                     <td>${escapeHtml(p.state)}</td>
@@ -1178,13 +1261,20 @@ export class ClusterWorkbenchPanel {
     `;
 
     partCard.querySelectorAll<HTMLTableRowElement>('[data-cluster-pick-part]').forEach((row) => {
-      row.addEventListener('click', () => {
+      const selectPartition = () => {
         const name = row.getAttribute('data-cluster-pick-part') ?? '';
         if (name && name !== this.draft.partition) {
           this.draft.partition = name;
           this.partitionUserEdited = true;
           this.invalidatePreview();
           this.render();
+        }
+      };
+      row.addEventListener('click', selectPartition);
+      row.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selectPartition();
         }
       });
     });
@@ -1452,6 +1542,11 @@ export class ClusterWorkbenchPanel {
 
     const syncDraftEditedState = () => {
       this.invalidatePreview();
+      const previewBtn = card.querySelector<HTMLButtonElement>('[data-cluster-preview-btn]');
+      if (previewBtn) {
+        previewBtn.disabled = false;
+        previewBtn.textContent = 'Generate sbatch Preview';
+      }
       const previewBox = card.querySelector<HTMLElement>('[data-cluster-preview-box]');
       if (previewBox) previewBox.remove();
       const confirmEl = card.querySelector<HTMLInputElement>('[data-cluster-confirm-check]');

@@ -1873,8 +1873,16 @@ async fn dispatch_sbatch_spec_with_options(
             message: format!("Failed to prepare job output directory: {e}"),
         };
     }
+    if spec.working_dir != spec.output_dir {
+        if let Err(e) = std::fs::create_dir_all(&spec.working_dir) {
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("Failed to prepare job working directory: {e}"),
+            };
+        }
+    }
 
-    // Re-verify canonicalized output_dir stays inside allowed workspace roots (prevents symlink escapes).
+    // Re-verify canonicalized output_dir and working_dir stay inside allowed workspace roots (prevents symlink escapes).
     let mut allowed = security::allowed_data_roots(Some(&cluster.jobs_dir), true);
     if let Ok(canon_jobs) = std::fs::canonicalize(&cluster.jobs_dir) {
         if !allowed.contains(&canon_jobs) {
@@ -1897,8 +1905,30 @@ async fn dispatch_sbatch_spec_with_options(
             };
         }
     };
+    let canon_work_dir = if spec.working_dir == spec.output_dir {
+        canon_out_dir.clone()
+    } else {
+        match std::fs::canonicalize(&spec.working_dir) {
+            Ok(p) if security::is_within_allowed_roots(&p, &allowed) => p,
+            Ok(_) => {
+                return SlurmDispatchOutcome::Failed {
+                    status: StatusCode::BAD_REQUEST,
+                    message:
+                        "Invalid working_dir: resolved path is outside allowed workspace roots"
+                            .to_string(),
+                };
+            }
+            Err(e) => {
+                return SlurmDispatchOutcome::Failed {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: format!("Failed to canonicalize job working directory: {e}"),
+                };
+            }
+        }
+    };
 
     spec.output_dir = canon_out_dir;
+    spec.working_dir = canon_work_dir;
 
     let (script, _cmd, _warnings) = render_sbatch_script(&spec);
     let now_ms = SystemTime::now()

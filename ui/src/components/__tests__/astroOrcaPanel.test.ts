@@ -724,16 +724,16 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     assert.ok(mountEl.querySelector('[data-orca-fork-node="voigtfit-components"]'), 'should render Replay / Fork button');
 
     // 4. Keyboard navigation: ArrowLeft moves selection to trident-cos, Escape closes drawer, Enter re-opens
-    const selectedNodeEl = mountEl.querySelector('[data-orca-node-id="voigtfit-components"]')!;
+    const selectedNodeEl = mountEl.querySelector('[data-orca-node-select="voigtfit-components"]')!;
     selectedNodeEl.dispatch('keydown', { key: 'ArrowLeft' });
     assert.equal(panel.getSelectedNodeId(), 'trident-cos');
 
-    const tridentEl = mountEl.querySelector('[data-orca-node-id="trident-cos"]')!;
+    const tridentEl = mountEl.querySelector('[data-orca-node-select="trident-cos"]')!;
     tridentEl.dispatch('keydown', { key: 'Escape' });
     assert.equal(panel.isDrawerOpen(), false);
     assert.equal(mountEl.querySelector('[data-orca-inspector-drawer]'), null);
 
-    const tridentAfterEsc = mountEl.querySelector('[data-orca-node-id="trident-cos"]')!;
+    const tridentAfterEsc = mountEl.querySelector('[data-orca-node-select="trident-cos"]')!;
     tridentAfterEsc.dispatch('keydown', { key: 'Enter' });
     assert.equal(panel.isDrawerOpen(), true);
     assert.ok(mountEl.querySelector('[data-orca-inspector-drawer]'));
@@ -1036,18 +1036,18 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     panel.mount(mountEl as unknown as HTMLElement);
     await panel.refresh();
 
-    const nodeA = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyA)[0];
+    const nodeA = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === trickyA)[0];
     assert.ok(nodeA, 'should render custom node A');
     nodeA.dispatch('keydown', { key: 'ArrowRight' });
     assert.equal(panel.getSelectedNodeId(), trickyB);
 
-    const nodeB = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyB)[0];
+    const nodeB = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === trickyB)[0];
     assert.ok(nodeB, 'should render custom node B');
     assert.equal(nodeB.focused, true, 'keyboard navigation must focus node B without CSS selector errors');
 
     nodeB.dispatch('keydown', { key: 'Escape' });
     assert.equal(panel.isDrawerOpen(), false);
-    const nodeBAfterEsc = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === trickyB)[0];
+    const nodeBAfterEsc = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === trickyB)[0];
     assert.equal(nodeBAfterEsc.focused, true, 'Escape must restore focus to node B');
   });
 
@@ -1150,8 +1150,8 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     assert.equal(cancelBtn.disabled, true, 'Cancel DAG must be disabled for failed DAGs');
 
     // Select rejected node n2 -> inspector shows error, decided_by, note, and Retry Node button (A52B-04)
-    const n2Card = mountEl.findAll((el) => el.getAttribute('data-orca-node-id') === 'n2')[0];
-    n2Card.dispatch('click');
+    const n2SelectBtn = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === 'n2')[0];
+    n2SelectBtn.dispatch('click');
     const errEl = mountEl.findAll((el) => el.getAttribute('data-orca-node-error') === 'n2')[0];
     assert.ok(errEl && errEl.textContent.includes('Adjust b-parameter range'));
     const metaEl = mountEl.findAll((el) => el.getAttribute('data-orca-gate-decision-meta') === 'n2')[0];

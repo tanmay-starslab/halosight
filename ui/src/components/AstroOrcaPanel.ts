@@ -807,10 +807,12 @@ export class AstroOrcaPanel {
   private busy = false;
   private errorMessage = '';
   private loadedOnce = false;
+  private activeAbort: AbortController | null = null;
+  private activeKind: 'refresh' | 'mutation' | null = null;
+  private requestSeq = 0;
   private nodeSlurmStatus = new Map<string, NodeSlurmStatusResponse>();
   private loadingSlurmStatus = false;
   private gateNotes = new Map<string, string>();
-  private activeAbort: AbortController | null = null;
   private slurmStatusAbort: AbortController | null = null;
   private destroyed = false;
 
@@ -849,20 +851,33 @@ export class AstroOrcaPanel {
     signal: AbortSignal,
   ): Promise<T> {
     const res = await this.fetchImpl(this.apiUrl(path), { ...init, signal });
-    const text = await res.text();
     let parsed: Record<string, unknown> = {};
-    if (text.trim()) {
-      try {
-        parsed = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        parsed = { error: text.trim().slice(0, 240) };
+    if (typeof res.text === 'function') {
+      const text = await res.text();
+      if (text.trim()) {
+        try {
+          const val = JSON.parse(text);
+          parsed = val && typeof val === 'object' ? (val as Record<string, unknown>) : {};
+        } catch {
+          parsed = { error: text.trim().slice(0, 240) };
+        }
+      }
+    } else if (typeof res.json === 'function') {
+      const val = await res.json().catch(() => null);
+      if (val && typeof val === 'object') {
+        parsed = val as Record<string, unknown>;
       }
     }
     if (!res.ok) {
-      const msg =
+      const detail =
         typeof parsed.error === 'string' && parsed.error.trim()
-          ? parsed.error
-          : `Request failed with HTTP ${res.status}.`;
+          ? parsed.error.trim()
+          : '';
+      const msg = detail
+        ? detail.includes(`HTTP ${res.status}`)
+          ? detail
+          : `HTTP ${res.status}: ${detail}`
+        : `Request failed with HTTP ${res.status}.`;
       throw new Error(msg);
     }
     return parsed as T;
@@ -920,6 +935,14 @@ export class AstroOrcaPanel {
   }
 
   unmount(): void {
+    this.requestSeq += 1;
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+    this.activeKind = null;
+    this.slurmStatusAbort?.abort();
+    this.slurmStatusAbort = null;
+    this.busy = false;
+    this.loadingSlurmStatus = false;
     this.containerEl = null;
   }
 
@@ -933,10 +956,14 @@ export class AstroOrcaPanel {
 
   destroy(): void {
     this.destroyed = true;
+    this.requestSeq += 1;
     this.activeAbort?.abort();
     this.activeAbort = null;
+    this.activeKind = null;
     this.slurmStatusAbort?.abort();
     this.slurmStatusAbort = null;
+    this.busy = false;
+    this.loadingSlurmStatus = false;
     this.dockStudio();
     this.containerEl = null;
   }
@@ -1001,10 +1028,12 @@ export class AstroOrcaPanel {
   }
 
   async refresh(): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || this.activeKind === 'mutation') return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'refresh';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1017,18 +1046,24 @@ export class AstroOrcaPanel {
           .then((data) => ({ ok: true as const, data }))
           .catch((err: unknown) => ({ ok: false as const, err })),
       ]);
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
+
+      const errors: string[] = [];
+      let tplOk = false;
+      let dagOk = false;
 
       if (tplRes.ok) {
         this.templates = Array.isArray(tplRes.data.templates) ? tplRes.data.templates : [];
         if (!this.selectedTemplateId && this.templates.length > 0) {
           this.selectedTemplateId = this.templates[0].id;
         }
+        tplOk = true;
       } else {
-        this.errorMessage =
+        errors.push(
           tplRes.err instanceof Error
             ? `Failed to load starter templates: ${tplRes.err.message}`
-            : 'Failed to load starter templates.';
+            : 'Failed to load starter templates.',
+        );
       }
 
       if (dagRes.ok) {
@@ -1044,21 +1079,28 @@ export class AstroOrcaPanel {
           const pending = active.nodes.find((n) => n.status === 'pending_approval');
           this.selectedNodeId = pending?.id ?? active.nodes[0]?.id ?? null;
         }
+        dagOk = true;
       } else {
-        this.errorMessage =
+        errors.push(
           dagRes.err instanceof Error
             ? `Failed to load workflow DAGs: ${dagRes.err.message}`
-            : 'Failed to load workflow DAGs.';
+            : 'Failed to load workflow DAGs.',
+        );
       }
 
-      this.loadedOnce = true;
+      this.errorMessage = errors.join(' ');
+      if (tplOk && dagOk) {
+        this.loadedOnce = true;
+      }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage =
         err instanceof Error ? err.message : 'Unable to reach Astro-Orca orchestrator API.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
@@ -1090,7 +1132,9 @@ export class AstroOrcaPanel {
     if (!templateId || this.busy || this.destroyed) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1104,7 +1148,7 @@ export class AstroOrcaPanel {
         },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       if (!body.dag) {
         this.errorMessage = 'Failed to create DAG (missing dag payload).';
       } else {
@@ -1113,11 +1157,13 @@ export class AstroOrcaPanel {
         this.onNotify?.('Workflow DAG Created', body.dag.name);
       }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage = err instanceof Error ? err.message : 'Unable to create workflow DAG.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
@@ -1140,7 +1186,9 @@ export class AstroOrcaPanel {
 
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1154,7 +1202,7 @@ export class AstroOrcaPanel {
         },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       if (!body.dag) {
         this.errorMessage = 'Failed to fork DAG from node (missing dag payload).';
       } else {
@@ -1163,11 +1211,13 @@ export class AstroOrcaPanel {
         this.onNotify?.('DAG Forked from Node', body.dag.name);
       }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage = err instanceof Error ? err.message : 'Unable to fork workflow DAG.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
@@ -1178,7 +1228,9 @@ export class AstroOrcaPanel {
     if (!dag || this.busy || this.destroyed) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1188,7 +1240,7 @@ export class AstroOrcaPanel {
         { method: 'POST' },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       if (!body.dag) {
         this.errorMessage = 'Failed to run DAG (missing dag payload).';
       } else {
@@ -1209,11 +1261,13 @@ export class AstroOrcaPanel {
         }
       }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage = err instanceof Error ? err.message : 'Unable to run workflow DAG.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
@@ -1228,7 +1282,9 @@ export class AstroOrcaPanel {
     if (this.busy || this.destroyed) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1248,7 +1304,7 @@ export class AstroOrcaPanel {
         },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       if (!body.dag) {
         this.errorMessage = 'Approval decision failed (missing dag payload).';
       } else {
@@ -1260,11 +1316,13 @@ export class AstroOrcaPanel {
         );
       }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage = err instanceof Error ? err.message : 'Unable to submit approval decision.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
@@ -1278,7 +1336,9 @@ export class AstroOrcaPanel {
     if (this.busy || this.destroyed) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1295,7 +1355,7 @@ export class AstroOrcaPanel {
         },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       if (!body.dag) {
         this.errorMessage = 'Node retry failed (missing dag payload).';
       } else {
@@ -1303,11 +1363,13 @@ export class AstroOrcaPanel {
         this.onNotify?.('Node Retried', `${nodeId} (${formatWorkerStateLabel(body.dag.status)})`);
       }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage = err instanceof Error ? err.message : 'Unable to retry node.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
@@ -1318,7 +1380,9 @@ export class AstroOrcaPanel {
     if (!dag || this.busy || this.destroyed) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
     this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -1328,7 +1392,7 @@ export class AstroOrcaPanel {
         { method: 'POST' },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       if (!body.dag) {
         this.errorMessage = 'Cancel failed (missing dag payload).';
       } else {
@@ -1336,14 +1400,39 @@ export class AstroOrcaPanel {
         this.onNotify?.('Workflow DAG Cancelled', body.dag.name);
       }
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return;
+      if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
       this.errorMessage = err instanceof Error ? err.message : 'Unable to cancel workflow DAG.';
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
         this.render();
       }
     }
+  }
+
+  private captureFocusSelector(container: HTMLElement): string | null {
+    if (typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || typeof container.contains !== 'function' || !container.contains(active)) {
+      return null;
+    }
+    const esc = (v: string) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(v)
+        : v.replace(/["\\]/g, '\\$&');
+    const nodeSelect = active.getAttribute('data-orca-node-select');
+    if (nodeSelect) return `[data-orca-node-select="${esc(nodeSelect)}"]`;
+    const nodeId = active.getAttribute('data-orca-node-id');
+    if (nodeId) return `[data-orca-node-select="${esc(nodeId)}"]`;
+    if (active.hasAttribute('data-orca-template-select')) return '[data-orca-template-select]';
+    if (active.hasAttribute('data-orca-dag-select')) return '[data-orca-dag-select]';
+    if (active.hasAttribute('data-orca-refresh')) return '[data-orca-refresh]';
+    if (active.hasAttribute('data-orca-instantiate')) return '[data-orca-instantiate]';
+    if (active.hasAttribute('data-orca-run')) return '[data-orca-run]';
+    if (active.hasAttribute('data-orca-cancel')) return '[data-orca-cancel]';
+    return null;
   }
 
   render(): void {
@@ -1412,6 +1501,7 @@ export class AstroOrcaPanel {
   }
 
   private renderStudioInto(target: HTMLElement, floatedMode: boolean): void {
+    const focusSelector = this.captureFocusSelector(target);
     target.innerHTML = '';
     this.renderedNodeEls.clear();
 
@@ -1474,6 +1564,19 @@ export class AstroOrcaPanel {
       this.pendingFocusNodeId = null;
       const focusEl = this.renderedNodeEls.get(focusId) ?? null;
       focusEl?.focus?.();
+    } else if (focusSelector && typeof target.querySelector === 'function') {
+      try {
+        const focusTarget = target.querySelector<HTMLElement>(focusSelector);
+        if (
+          focusTarget &&
+          typeof focusTarget.focus === 'function' &&
+          !(focusTarget as HTMLButtonElement).disabled
+        ) {
+          focusTarget.focus({ preventScroll: true });
+        }
+      } catch {
+        // Ignore focus/selector errors in non-interactive environments
+      }
     }
   }
 
@@ -1496,6 +1599,21 @@ export class AstroOrcaPanel {
 
     const headActions = document.createElement('div');
     headActions.className = 'agent-ws-card-actions';
+
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'agent-ws-btn';
+    refreshBtn.textContent = this.busy ? 'Refreshing...' : this.errorMessage ? 'Retry' : 'Refresh';
+    refreshBtn.disabled = this.busy;
+    refreshBtn.setAttribute('data-orca-refresh', '');
+    refreshBtn.setAttribute(
+      'data-tooltip',
+      'Refresh starter DAG templates and active workflow pipelines',
+    );
+    refreshBtn.addEventListener('click', () => {
+      void this.refresh();
+    });
+    headActions.append(refreshBtn);
 
     if (floatedMode) {
       const dockBtn = document.createElement('button');
@@ -1576,7 +1694,9 @@ export class AstroOrcaPanel {
     tplDesc.className = 'astro-orca-muted';
     tplDesc.textContent = selectedTpl
       ? `${selectedTpl.domain}: ${selectedTpl.description}`
-      : 'Loading astrophysics DAG templates...';
+      : this.busy
+        ? 'Loading astrophysics DAG templates...'
+        : 'No starter templates available.';
 
     card.append(head, row, tplDesc);
     return card;
@@ -1924,35 +2044,38 @@ export class AstroOrcaPanel {
       const isSelected = this.selectedNodeId === node.id;
       const elapsedText = formatElapsedTime(node.started_at_ms, node.completed_at_ms);
 
-      const nodeEl = document.createElement('div');
+      const nodeEl = document.createElement('article');
       nodeEl.className = `astro-orca-node is-${node.status}${isSelected ? ' is-selected' : ''}`;
       nodeEl.style.left = `${item.x}px`;
       nodeEl.style.top = `${item.y}px`;
       nodeEl.style.width = `${item.width}px`;
       nodeEl.style.minHeight = `${item.height}px`;
-      nodeEl.tabIndex = isSelected ? 0 : -1;
-      if (!this.selectedNodeId && item.layer === 0 && item.row === 0) {
-        nodeEl.tabIndex = 0;
-      }
-      nodeEl.setAttribute('role', 'button');
       nodeEl.setAttribute('data-orca-node-id', node.id);
       nodeEl.setAttribute('data-orca-layer', String(item.layer));
-      nodeEl.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
-      nodeEl.setAttribute(
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'astro-orca-node-select';
+      selectBtn.tabIndex = isSelected ? 0 : -1;
+      if (!this.selectedNodeId && item.layer === 0 && item.row === 0) {
+        selectBtn.tabIndex = 0;
+      }
+      selectBtn.setAttribute('data-orca-node-select', node.id);
+      selectBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      selectBtn.setAttribute(
         'aria-label',
         `${node.label}, tool ${node.tool}, status ${formatNodeStatusLabel(node.status)}, layer ${item.layer + 1}`,
       );
-      nodeEl.setAttribute(
+      selectBtn.setAttribute(
         'data-tooltip',
         `${node.label} (${node.tool}): ${formatNodeStatusLabel(node.status)}, ${elapsedText}`,
       );
-
-      nodeEl.addEventListener('click', () => {
+      selectBtn.addEventListener('click', () => {
         this.selectedNodeId = node.id;
         this.drawerOpen = true;
         this.render();
       });
-      nodeEl.addEventListener('keydown', (ev) => {
+      selectBtn.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter' || ev.key === ' ') {
           ev.preventDefault();
           this.selectedNodeId = node.id;
@@ -2019,7 +2142,7 @@ export class AstroOrcaPanel {
       timeEl.textContent = elapsedText;
       metaRow.append(roleEl, timeEl);
 
-      nodeEl.append(topRow, labelEl, metaRow);
+      selectBtn.append(topRow, labelEl, metaRow);
 
       if (isSlurm) {
         const slurmMeta = document.createElement('div');
@@ -2038,10 +2161,12 @@ export class AstroOrcaPanel {
           resParts.push(node.slurm_status);
         }
         slurmMeta.textContent = resParts.join(' / ');
-        nodeEl.append(slurmMeta);
+        selectBtn.append(slurmMeta);
       }
 
-      // One-click Approve / Reject controls directly on gated nodes awaiting review
+      nodeEl.append(selectBtn);
+
+      // One-click Approve / Reject controls as sibling buttons (never nested inside another interactive control)
       if (node.status === 'pending_approval') {
         const gateRow = document.createElement('div');
         gateRow.className = 'astro-orca-gate-actions';
@@ -2081,7 +2206,7 @@ export class AstroOrcaPanel {
       }
 
       stage.append(nodeEl);
-      this.renderedNodeEls.set(node.id, nodeEl);
+      this.renderedNodeEls.set(node.id, selectBtn);
     }
 
     viewport.append(stage);
@@ -2295,6 +2420,15 @@ export class AstroOrcaPanel {
           }
           drawer.append(liveBox);
         }
+      }
+
+      if (selected.error && selected.error.trim()) {
+        const nodeErr = document.createElement('div');
+        nodeErr.className = 'agent-ws-status is-error';
+        nodeErr.setAttribute('role', 'alert');
+        nodeErr.setAttribute('data-orca-node-error', selected.id);
+        nodeErr.textContent = selected.error;
+        drawer.append(nodeErr);
       }
 
       if (selected.approval_gate) {

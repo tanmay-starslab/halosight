@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1433,6 +1433,26 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                     continue;
                 }
 
+                if dag.execution_mode == ExecutionMode::Live {
+                    node.status = NodeStatus::Failed;
+                    node.worker_state = WorkerState::Failed;
+                    node.error = Some(
+                        "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated."
+                            .to_string(),
+                    );
+                    dag.execution_log.push(ExecutionLogEntry {
+                        timestamp_ms: ts,
+                        node_id: Some(node_id.clone()),
+                        event: "live_local_unsupported".to_string(),
+                        message: format!(
+                            "Refused to synthesize simulated candidate artifact for '{}' in live execution_mode.",
+                            node.label
+                        ),
+                    });
+                    made_progress = true;
+                    continue;
+                }
+
                 let artifact =
                     synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
                 let summary = artifact.summary.clone();
@@ -1458,7 +1478,27 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
 
             // Execute local node and produce handoff artifact.
             let dag_id_clone = dag.id.clone();
+            let is_live_mode = dag.execution_mode == ExecutionMode::Live;
             let node = &mut dag.nodes[node_idx];
+            if is_live_mode {
+                node.status = NodeStatus::Failed;
+                node.worker_state = WorkerState::Failed;
+                node.error = Some(
+                    "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated."
+                        .to_string(),
+                );
+                dag.execution_log.push(ExecutionLogEntry {
+                    timestamp_ms: ts,
+                    node_id: Some(node_id.clone()),
+                    event: "live_local_unsupported".to_string(),
+                    message: format!(
+                        "Refused to run simulated local execution for '{}' in live execution_mode.",
+                        node.label
+                    ),
+                });
+                made_progress = true;
+                continue;
+            }
             node.status = NodeStatus::Running;
             node.worker_state = WorkerState::Running;
             node.started_at_ms = Some(ts);
@@ -1532,6 +1572,8 @@ pub struct AgentOrchestratorState {
     dags: Arc<RwLock<Vec<WorkflowDag>>>,
     seq: Arc<AtomicU64>,
     storage_path: Option<std::path::PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
+    persist_seq: Arc<AtomicU64>,
 }
 
 impl Default for AgentOrchestratorState {
@@ -1546,6 +1588,8 @@ impl AgentOrchestratorState {
             dags: Arc::new(RwLock::new(Vec::new())),
             seq: Arc::new(AtomicU64::new(1)),
             storage_path: None,
+            persist_lock: Arc::new(Mutex::new(())),
+            persist_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -1563,19 +1607,32 @@ impl AgentOrchestratorState {
             dags: Arc::new(RwLock::new(loaded)),
             seq: Arc::new(AtomicU64::new(max_seq.saturating_add(1))),
             storage_path: Some(storage_path),
+            persist_lock: Arc::new(Mutex::new(())),
+            persist_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    fn persist_snapshot(&self, snapshot: &[WorkflowDag]) {
+    /// Serialize snapshot persistence so concurrent mutations cannot rename an older snapshot
+    /// over a newer one, and use a monotonic sequence number so temp filenames never collide.
+    fn persist_current_state(&self) {
         let Some(ref path) = self.storage_path else {
             return;
+        };
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = match self.dags.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return,
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(snapshot) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) {
             let pid = std::process::id();
-            let tmp = path.with_extension(format!("json.{pid}.{}.tmp", now_ms()));
+            let seq = self.persist_seq.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_extension(format!("json.{pid}.{}.{seq}.tmp", now_ms()));
             if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, path)) {
                 let _ = std::fs::remove_file(&tmp);
                 tracing::warn!(
@@ -1686,6 +1743,22 @@ impl AgentOrchestratorState {
             (StatusCode::BAD_REQUEST, body)
         })?;
 
+        // Live mode currently only executes real Slurm-targeted nodes; reject local nodes
+        // up front so simulated artifacts are never presented as live scientific runs.
+        if execution_mode == ExecutionMode::Live
+            && nodes
+                .iter()
+                .any(|n| n.execution_target == ExecutionTarget::Local)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "Live execution_mode currently supports Slurm-targeted nodes only; local nodes run in simulated mode.",
+                    "code": "LIVE_LOCAL_EXECUTION_UNSUPPORTED",
+                }),
+            ));
+        }
+
         // Validate Slurm job specifications up front so shell injection or invalid
         // resource requests are rejected before the DAG is created.
         let validation_jobs_dir = std::env::temp_dir().join("halosight_slurm_jobs");
@@ -1741,7 +1814,7 @@ impl AgentOrchestratorState {
         }
         dag.ready_nodes = initial_ready;
 
-        let snapshot = {
+        {
             let mut guard = self.dags.write().map_err(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1753,9 +1826,8 @@ impl AgentOrchestratorState {
                 let overflow = guard.len() - MAX_DAGS_STORED;
                 guard.drain(0..overflow);
             }
-            guard.clone()
-        };
-        self.persist_snapshot(&snapshot);
+        }
+        self.persist_current_state();
 
         Ok(dag)
     }
@@ -1806,9 +1878,8 @@ impl AgentOrchestratorState {
             advance_dag_with_slurm_dir(dag, slurm_jobs_dir);
         }
         let result = dag.clone();
-        let snapshot = guard.clone();
         drop(guard);
-        self.persist_snapshot(&snapshot);
+        self.persist_current_state();
         Ok(result)
     }
 
@@ -1877,6 +1948,15 @@ impl AgentOrchestratorState {
                 gate.note = req.note.clone();
             }
             if node.output_artifact.is_none() {
+                if dag.execution_mode == ExecutionMode::Live {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "error": "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated.",
+                            "code": "LIVE_LOCAL_EXECUTION_UNSUPPORTED",
+                        }),
+                    ));
+                }
                 let upstream_artifacts = node.input_artifacts.clone();
                 let artifact =
                     synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
@@ -1974,9 +2054,8 @@ impl AgentOrchestratorState {
         }
 
         let result = dag.clone();
-        let snapshot = guard.clone();
         drop(guard);
-        self.persist_snapshot(&snapshot);
+        self.persist_current_state();
         Ok(result)
     }
 
@@ -2080,8 +2159,6 @@ impl AgentOrchestratorState {
             }
         }
 
-        dag.status = WorkerState::Idle;
-        dag.worker_state = WorkerState::Idle;
         let ready = compute_ready_nodes(dag);
         for node in &mut dag.nodes {
             if ready.contains(&node.id) {
@@ -2089,6 +2166,35 @@ impl AgentOrchestratorState {
             }
         }
         dag.ready_nodes = ready;
+
+        // Recompute aggregate DAG status from all branches so unrelated running or
+        // approval-gated parallel branches are preserved when `auto_resume` is false.
+        let any_running = dag.nodes.iter().any(|n| n.status == NodeStatus::Running);
+        let any_pending_approval = dag
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::PendingApproval);
+        let any_failed = dag
+            .nodes
+            .iter()
+            .any(|n| matches!(n.status, NodeStatus::Failed | NodeStatus::Rejected));
+        let all_completed = !dag.nodes.is_empty()
+            && dag.nodes.iter().all(|n| n.status == NodeStatus::Completed);
+        let aggregate_state = if any_running {
+            WorkerState::Running
+        } else if any_pending_approval {
+            WorkerState::WaitingApproval
+        } else if !dag.ready_nodes.is_empty() {
+            WorkerState::Idle
+        } else if any_failed {
+            WorkerState::Failed
+        } else if all_completed {
+            WorkerState::Completed
+        } else {
+            WorkerState::Idle
+        };
+        dag.status = aggregate_state;
+        dag.worker_state = aggregate_state;
         dag.updated_at_ms = ts;
         dag.execution_log.push(ExecutionLogEntry {
             timestamp_ms: ts,
@@ -2105,9 +2211,8 @@ impl AgentOrchestratorState {
         }
 
         let result = dag.clone();
-        let snapshot = guard.clone();
         drop(guard);
-        self.persist_snapshot(&snapshot);
+        self.persist_current_state();
         Ok(result)
     }
 
@@ -2378,9 +2483,8 @@ impl AgentOrchestratorState {
         }
 
         let result = dag.clone();
-        let snapshot = guard.clone();
         drop(guard);
-        self.persist_snapshot(&snapshot);
+        self.persist_current_state();
         Ok(result)
     }
     ///
@@ -2518,9 +2622,8 @@ impl AgentOrchestratorState {
                             dag_status = dag.status;
                         }
                     }
-                    let snapshot = guard.clone();
                     drop(guard);
-                    self.persist_snapshot(&snapshot);
+                    self.persist_current_state();
                 }
                 (Some(live), state_str, sp)
             } else {
@@ -2603,9 +2706,8 @@ impl AgentOrchestratorState {
         });
 
         let result = dag.clone();
-        let snapshot = guard.clone();
         drop(guard);
-        self.persist_snapshot(&snapshot);
+        self.persist_current_state();
         Ok(result)
     }
 }
@@ -3909,6 +4011,7 @@ mod tests {
             "edges": []
         });
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -3920,6 +4023,60 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Live execution_mode rejects local-only nodes so simulated outputs are never passed off as live
+        let live_local = json!({
+            "name": "Live Local Reject",
+            "execution_mode": "live",
+            "nodes": [{ "id": "local-yt", "label": "Local YT", "tool": "yt" }],
+            "edges": []
+        });
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(live_local.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Retry with auto_resume=false preserves unrelated waiting_approval branch state
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/gate-a/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "approved": false, "note": "reject again" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/gate-a/retry"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "auto_resume": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let paused_retry: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(paused_retry["dag"]["status"], "waiting_approval");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -411,6 +411,30 @@ async fn cluster_cancel_sacct_history_and_outage_recovery() {
     )
     .await;
     assert_eq!(bad_cancel_code, StatusCode::BAD_REQUEST);
+
+    // Submitting with a distinct relative working_dir creates and confines it before sbatch.
+    let work_submit = serde_json::json!({
+        "toolkit": "yt",
+        "job_name": "workdir_check",
+        "output_dir": "out_sub",
+        "working_dir": "work_sub",
+        "confirm": true
+    });
+    let (work_code, work_json) = send_json(
+        &online_app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/sbatch/submit")
+            .header("content-type", "application/json")
+            .body(Body::from(work_submit.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(work_code, StatusCode::OK, "work_json={work_json}");
+    assert!(
+        online_dir.join("work_sub").is_dir(),
+        "working_dir must be created on disk before sbatch --chdir"
+    );
     let _ = std::fs::remove_dir_all(online_dir.parent().unwrap());
 
     // 2. Offline cancel returns 503
