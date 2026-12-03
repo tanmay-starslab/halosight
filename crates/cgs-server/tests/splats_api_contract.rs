@@ -93,7 +93,7 @@ async fn test_splats_status_unconfigured_missing_and_populated() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed.splat_dir, None);
+    assert!(!parsed.splat_dir_configured);
     assert!(!parsed.splat_dir_exists);
     assert!(!parsed.ready);
     assert_eq!(parsed.file_count, 0);
@@ -112,11 +112,13 @@ async fn test_splats_status_unconfigured_missing_and_populated() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        parsed.splat_dir.as_deref(),
-        Some(missing.to_string_lossy().as_ref())
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        !body_str.contains(missing.to_string_lossy().as_ref()),
+        "raw local filesystem path must NEVER be exposed in /api/splats/status JSON: {body_str}"
     );
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(parsed.splat_dir_configured);
     assert!(!parsed.splat_dir_exists);
     assert!(!parsed.ready);
 
@@ -437,6 +439,71 @@ async fn test_splats_prefix_bounded_concurrency_semaphore() {
             .and_then(|v| v.to_str().ok()),
         Some("3")
     );
+}
+
+#[tokio::test]
+async fn test_f03_splats_status_semaphore_cache_and_no_path_leak() {
+    let tmp = TempDirGuard::new("splats-status-f03");
+    let splat_dir = tmp.path().join("secret-local-splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+    let bytes = write_splat_pack_to_bytes(&sample_splats(8)).unwrap();
+    std::fs::write(splat_dir.join("cached.cgs-splat"), &bytes).unwrap();
+
+    let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+        .with_splat_dir(splat_dir.clone())
+        .with_splats_stream_concurrency(1);
+    let sem = state.splats_stream_sem.clone();
+    let cache = state.splats_status_cache.clone();
+    let app = build_router(state);
+
+    // 1. Bounded concurrency: holding the only permit must block /api/splats/status.
+    let permit = sem.clone().acquire_owned().await.unwrap();
+    let app_for_task = app.clone();
+    let handle = tokio::spawn(async move {
+        app_for_task
+            .oneshot(
+                Request::builder()
+                    .uri("/api/splats/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!handle.is_finished(), "status handler should wait on bounded semaphore");
+    drop(permit);
+
+    let resp = handle.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        !body_str.contains("secret-local-splats") && !body_str.contains(splat_dir.to_string_lossy().as_ref()),
+        "raw local CGS_SPLAT_DIR path leaked in /api/splats/status JSON: {body_str}"
+    );
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(parsed.splat_dir_configured);
+    assert!(parsed.splat_dir_exists);
+    assert!(parsed.ready);
+    assert_eq!(parsed.file_count, 1);
+    assert_eq!(cache.len(), 1, "first status scan should populate metadata cache");
+
+    // 2. Second request hits the metadata cache without growing it.
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+    let parsed2: SplatsStatusResponse = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(parsed2, parsed);
+    assert_eq!(cache.len(), 1);
 }
 
 #[tokio::test]

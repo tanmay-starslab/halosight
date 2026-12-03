@@ -102,7 +102,7 @@ class TestCgsClientV2(unittest.TestCase):
         self.client = CgsClient(self.base_url)
 
     def test_url_normalization_and_alias(self) -> None:
-        self.assertEqual(SDK_VERSION, "0.6.0")
+        self.assertEqual(SDK_VERSION, "0.8.0")
         self.assertTrue(issubclass(CgsClient, CosmicGasLiveClient))
         c_http = CgsClient("http://127.0.0.1:19061")
         self.assertEqual(c_http.base_url, "http://127.0.0.1:19061")

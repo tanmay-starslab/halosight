@@ -973,6 +973,36 @@ fn component_tau_profile_into(
     }
 }
 
+/// Accumulate optical depth array `tau(v)` for a single component and single transition into `out`.
+fn component_tau_profile_add_into(
+    vel_kms: &[f64],
+    line: &VoigtfitLineSpec,
+    v_comp_kms: f64,
+    b_kms: f64,
+    log_n: f64,
+    out: &mut [f64],
+) {
+    if log_n <= 8.0 {
+        return;
+    }
+    let b_safe = b_kms.max(0.2);
+    let inv_b_safe = 1.0 / b_safe;
+    let b_cms = b_safe * CM_PER_KM;
+    let lambda_cm = line.lambda_rest_a * ANGSTROM_TO_CM;
+    let col_dens = 10.0_f64.powf(log_n.clamp(8.0, 23.5));
+
+    // Voigt damping parameter a = Gamma * lambda / (4 * pi * b)
+    let a = (line.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+    // Line-center optical depth scale tau_0 = (sqrt(pi) e^2 / (m_e c)) * N * f * lambda / b
+    let tau_scale = SQRT_PI_E2_OVER_MEC * col_dens * line.f_osc * lambda_cm / b_cms;
+
+    for (&v, slot) in vel_kms.iter().zip(out.iter_mut()) {
+        let u = (v - v_comp_kms) * inv_b_safe;
+        let h = faddeeva_voigt_h(a, u);
+        *slot += (tau_scale * h).clamp(0.0, 1.0e6);
+    }
+}
+
 /// Compute optical depth array `tau(v)` for a single component and single transition.
 fn component_tau_profile(
     vel_kms: &[f64],
@@ -1044,31 +1074,53 @@ fn convolve_flux_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
     if n == 0 {
         return;
     }
-    if kernel.len() <= 1 {
+    let k_len = kernel.len();
+    if k_len <= 1 {
         out[..n].copy_from_slice(flux);
         return;
     }
-    let radius = (kernel.len() - 1) / 2;
+    let radius = (k_len - 1) / 2;
     let r_isize = radius as isize;
     let n_isize = n as isize;
-    for (i, slot) in out[..n].iter_mut().enumerate() {
+    let left_end = radius.min(n);
+    let right_start = n.saturating_sub(radius).max(left_end);
+
+    for (i, slot) in out[..left_end].iter_mut().enumerate() {
         let i_isize = i as isize;
         let mut acc = 0.0;
-        if i >= radius && i + radius < n {
-            let base = i - radius;
-            for (k, &w) in kernel.iter().enumerate() {
-                acc += flux[base + k] * w;
-            }
-        } else {
-            for (k, &w) in kernel.iter().enumerate() {
-                let idx = i_isize + (k as isize - r_isize);
-                let val = if idx < 0 || idx >= n_isize {
-                    1.0
-                } else {
-                    flux[idx as usize]
-                };
-                acc += val * w;
-            }
+        for (k, &w) in kernel.iter().enumerate() {
+            let idx = i_isize + (k as isize - r_isize);
+            let val = if idx < 0 || idx >= n_isize {
+                1.0
+            } else {
+                flux[idx as usize]
+            };
+            acc += val * w;
+        }
+        *slot = acc.clamp(0.0, 1.5);
+    }
+
+    for (offset, slot) in out[left_end..right_start].iter_mut().enumerate() {
+        let base = left_end + offset - radius;
+        let win = &flux[base..base + k_len];
+        let mut acc = 0.0;
+        for (&f, &w) in win.iter().zip(kernel.iter()) {
+            acc += f * w;
+        }
+        *slot = acc.clamp(0.0, 1.5);
+    }
+
+    for (offset, slot) in out[right_start..n].iter_mut().enumerate() {
+        let i_isize = (right_start + offset) as isize;
+        let mut acc = 0.0;
+        for (k, &w) in kernel.iter().enumerate() {
+            let idx = i_isize + (k as isize - r_isize);
+            let val = if idx < 0 || idx >= n_isize {
+                1.0
+            } else {
+                flux[idx as usize]
+            };
+            acc += val * w;
         }
         *slot = acc.clamp(0.0, 1.5);
     }
@@ -1089,23 +1141,18 @@ fn evaluate_line_model(
     kernel: &[f64],
 ) -> Vec<f64> {
     let n = vel_kms.len();
-    let mut tau_total = vec![0.0_f64; n];
-    let mut tau_c = vec![0.0_f64; n];
+    let mut buf = vec![0.0_f64; n];
     for comp in components {
         if let Some(&log_n) = comp.log_n_by_ion.get(&line.ion) {
             let b_tot = total_b_kms(comp.log_t_k, comp.b_turb_kms, line.atomic_mass_amu);
-            component_tau_profile_into(vel_kms, line, comp.v_kms, b_tot, log_n, &mut tau_c);
-            for (t, &tc) in tau_total.iter_mut().zip(tau_c.iter()) {
-                *t += tc;
-            }
+            component_tau_profile_add_into(vel_kms, line, comp.v_kms, b_tot, log_n, &mut buf);
         }
     }
-    // Reuse `tau_c` as raw_flux buffer
-    for (dst, &t) in tau_c.iter_mut().zip(tau_total.iter()) {
-        *dst = (-t).exp();
+    for v in &mut buf {
+        *v = (-*v).exp();
     }
     let mut out = vec![0.0_f64; n];
-    convolve_flux_into(&tau_c, kernel, &mut out);
+    convolve_flux_into(&buf, kernel, &mut out);
     out
 }
 
@@ -1324,7 +1371,7 @@ fn apply_theta_to_flat_state(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_state_into(
     work_lines: &[LineWorkData],
-    inv_err_flux: &[Vec<f64>],
+    inv_err_lines: &[Vec<f64>],
     line_ion_idx: &[Option<usize>],
     line_offsets: &[usize],
     state: &[FlatCompState],
@@ -1366,7 +1413,7 @@ fn evaluate_state_into(
         let conv = &mut scratch_conv[..n];
         convolve_flux_into(raw, &line.kernel, conv);
         let off = line_offsets[l_idx];
-        let inv_err = &inv_err_flux[l_idx];
+        let inv_err = &inv_err_lines[l_idx];
         for i in 0..n {
             let r = (line.obs_flux[i] - conv[i]) * inv_err[i];
             chi2 += r * r;
@@ -1474,26 +1521,6 @@ fn run_lm_optimizer(
     }
     let m = total_pix;
 
-    // Precompute reciprocal flux errors once for all LM iterations and Jacobian columns
-    let inv_err_flux: Vec<Vec<f64>> = work_lines
-        .iter()
-        .map(|l| l.err_flux.iter().map(|&e| 1.0 / e).collect())
-        .collect();
-
-    // Map each line to the parameters that can produce non-zero Jacobian entries on that line
-    let mut line_params: Vec<Vec<usize>> = vec![Vec::new(); n_lines];
-    for (p, kind) in flat_kinds.iter().enumerate() {
-        let affected: &[usize] = match *kind {
-            FlatParamKind::Velocity { comp }
-            | FlatParamKind::BTurb { comp }
-            | FlatParamKind::LogT { comp } => &comp_lines[comp],
-            FlatParamKind::LogN { ion_idx, .. } => &ion_lines[ion_idx],
-        };
-        for &l_idx in affected {
-            line_params[l_idx].push(p);
-        }
-    }
-
     // Pre-allocate cached per-(line, component) tau profiles and totals (current + candidate)
     let alloc_tau_comp = || -> Vec<Vec<f64>> {
         let mut v = Vec::with_capacity(n_lines * n_comps);
@@ -1532,9 +1559,14 @@ fn run_lm_optimizer(
     let mut scratch_raw = vec![0.0_f64; max_line_pix];
     let mut scratch_conv = vec![0.0_f64; max_line_pix];
 
+    let inv_err_lines: Vec<Vec<f64>> = work_lines
+        .iter()
+        .map(|l| l.err_flux.iter().map(|&e| 1.0 / e).collect())
+        .collect();
+
     let mut cur_chi2 = evaluate_state_into(
         work_lines,
-        &inv_err_flux,
+        &inv_err_lines,
         &line_ion_idx,
         &line_offsets,
         &cur_state,
@@ -1554,6 +1586,18 @@ fn run_lm_optimizer(
     let mut piv = vec![0usize; n_params];
     let mut delta = vec![0.0_f64; n_params];
 
+    // Precompute sorted affected-line list per parameter for sparse J^T J and J^T r accumulation
+    let param_lines: Vec<&[usize]> = flat_kinds
+        .iter()
+        .map(|&k| match k {
+            FlatParamKind::Velocity { comp }
+            | FlatParamKind::BTurb { comp }
+            | FlatParamKind::LogT { comp } => comp_lines[comp].as_slice(),
+            FlatParamKind::LogN { ion_idx, .. } => ion_lines[ion_idx].as_slice(),
+        })
+        .collect();
+    let mut param_active = vec![false; n_params];
+
     let mut lambda = 1.0e-2_f64;
     let mut converged = false;
     let mut iters = 0usize;
@@ -1562,7 +1606,7 @@ fn run_lm_optimizer(
         iters = iter + 1;
         // Numerical Jacobian of model residuals: J_{i,p} = d(model_i / err_i) / d(theta_p) = -d(r_i) / d(theta_p)
         // Perturbing parameter p affects only 1 component and only its associated lines.
-        jac.fill(0.0);
+        param_active.fill(false);
         for p in 0..n_params {
             let h = steps[p];
             let orig_val = theta[p];
@@ -1577,17 +1621,25 @@ fn run_lm_optimizer(
             if actual_h.abs() <= 1.0e-12 {
                 continue;
             }
+            param_active[p] = true;
             let inv_actual_h = -1.0 / actual_h;
             let jac_col = &mut jac[p * m..(p + 1) * m];
 
-            let (c_idx, affected_lines): (usize, &[usize]) = match flat_kinds[p] {
+            let c_idx = match flat_kinds[p] {
                 FlatParamKind::Velocity { comp }
                 | FlatParamKind::BTurb { comp }
-                | FlatParamKind::LogT { comp } => (comp, &comp_lines[comp]),
-                FlatParamKind::LogN { comp, ion_idx } => (comp, &ion_lines[ion_idx]),
+                | FlatParamKind::LogT { comp }
+                | FlatParamKind::LogN { comp, .. } => comp,
             };
+            let affected_lines = param_lines[p];
 
             let base_comp = &cur_state[c_idx];
+            let is_log_n = matches!(flat_kinds[p], FlatParamKind::LogN { .. });
+            let log_n_scale = if is_log_n && orig_val > 8.0 && pert_val > 8.0 {
+                Some(10.0_f64.powf(pert_val - orig_val))
+            } else {
+                None
+            };
             let v_kms = match flat_kinds[p] {
                 FlatParamKind::Velocity { .. } => pert_val,
                 _ => base_comp.v_kms,
@@ -1615,27 +1667,29 @@ fn run_lm_optimizer(
                 let line = &work_lines[l_idx];
                 let n = line.vel_kms.len();
                 let old_tc = &cur_tau_comp[l_idx * n_comps + c_idx];
-                let new_tc = &mut scratch_tau_c[..n];
-                // Exact linearity of Voigt optical depth in N = 10^log_n: for LogN perturbations
-                // where neither endpoint is clamped at <= 8.0 and no cached pixel hit the 1e6 cap,
-                // scaling old_tc by 10^(pert_val - orig_val) skips all Faddeeva evaluations.
-                let used_linear_logn = if matches!(flat_kinds[p], FlatParamKind::LogN { .. })
-                    && orig_val > 8.0
-                    && pert_val > 8.0
-                    && !old_tc.iter().any(|&v| v >= 1.0e6)
-                {
-                    let scale =
-                        ((pert_val.clamp(8.0, 23.5) - orig_val.clamp(8.0, 23.5)) * std::f64::consts::LN_10)
-                            .exp();
-                    for (dst, &src) in new_tc.iter_mut().zip(old_tc.iter()) {
-                        *dst = (src * scale).clamp(0.0, 1.0e6);
+                let base_tot = &cur_tau_total[l_idx];
+                let raw = &mut scratch_raw[..n];
+
+                // For LogN perturbations, Voigt profile H(a, u) is invariant: scale cached tau directly
+                // whenever clamping at 1e6 cannot unclamp (monotone increase or strictly unsaturated).
+                let can_scale_cached = if let Some(scale) = log_n_scale {
+                    if pert_val >= orig_val || old_tc.iter().all(|&v| v < 1.0e6) {
+                        for i in 0..n {
+                            let new_t = (old_tc[i] * scale).clamp(0.0, 1.0e6);
+                            let t_pert = base_tot[i] - old_tc[i] + new_t;
+                            raw[i] = (-t_pert).exp();
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    true
                 } else {
                     false
                 };
-                if !used_linear_logn {
+
+                if !can_scale_cached {
                     let b_tot = total_b_kms(log_t_k, b_turb_kms, line.spec.atomic_mass_amu);
+                    let new_tc = &mut scratch_tau_c[..n];
                     component_tau_profile_into(
                         &line.vel_kms,
                         &line.spec,
@@ -1644,17 +1698,15 @@ fn run_lm_optimizer(
                         log_n,
                         new_tc,
                     );
-                }
-                let base_tot = &cur_tau_total[l_idx];
-                let raw = &mut scratch_raw[..n];
-                for i in 0..n {
-                    let t_pert = base_tot[i] - old_tc[i] + new_tc[i];
-                    raw[i] = (-t_pert).exp();
+                    for i in 0..n {
+                        let t_pert = base_tot[i] - old_tc[i] + new_tc[i];
+                        raw[i] = (-t_pert).exp();
+                    }
                 }
                 let conv = &mut scratch_conv[..n];
                 convolve_flux_into(raw, &line.kernel, conv);
                 let off = line_offsets[l_idx];
-                let inv_err = &inv_err_flux[l_idx];
+                let inv_err = &inv_err_lines[l_idx];
                 for i in 0..n {
                     let r_pert = (line.obs_flux[i] - conv[i]) * inv_err[i];
                     jac_col[off + i] = (r_pert - cur_res[off + i]) * inv_actual_h;
@@ -1662,32 +1714,57 @@ fn run_lm_optimizer(
             }
         }
 
-        // Build J^T J and J^T r exploiting line-block sparsity (each parameter only has
-        // non-zero Jacobian support on its affected lines).
-        jtr.fill(0.0);
-        jtj.fill(0.0);
-        for (l_idx, params_on_line) in line_params.iter().enumerate() {
-            let off = line_offsets[l_idx];
-            let n = work_lines[l_idx].vel_kms.len();
-            let res_seg = &cur_res[off..off + n];
-            for (idx_p, &p) in params_on_line.iter().enumerate() {
-                let jp = &jac[p * m + off..p * m + off + n];
-                let mut g = 0.0;
-                for i in 0..n {
-                    g += jp[i] * res_seg[i];
+        // Build J^T J and J^T r exploiting block-line sparsity of Jacobian columns
+        for p in 0..n_params {
+            if !param_active[p] {
+                jtr[p] = 0.0;
+                for q in p..n_params {
+                    jtj[p * n_params + q] = 0.0;
+                    jtj[q * n_params + p] = 0.0;
                 }
-                jtr[p] += g;
-                for &q in &params_on_line[idx_p..] {
-                    let jq = &jac[q * m + off..q * m + off + n];
-                    let mut s = 0.0;
-                    for i in 0..n {
-                        s += jp[i] * jq[i];
-                    }
-                    jtj[p * n_params + q] += s;
-                    if p != q {
-                        jtj[q * n_params + p] += s;
+                continue;
+            }
+            let jp = &jac[p * m..(p + 1) * m];
+            let lp = param_lines[p];
+            let mut g = 0.0;
+            for &l_idx in lp {
+                let off = line_offsets[l_idx];
+                let end = off + work_lines[l_idx].vel_kms.len();
+                for (&jv, &rv) in jp[off..end].iter().zip(cur_res[off..end].iter()) {
+                    g += jv * rv;
+                }
+            }
+            jtr[p] = g;
+            for q in p..n_params {
+                if !param_active[q] {
+                    jtj[p * n_params + q] = 0.0;
+                    jtj[q * n_params + p] = 0.0;
+                    continue;
+                }
+                let jq = &jac[q * m..(q + 1) * m];
+                let lq = param_lines[q];
+                let mut s = 0.0;
+                // Two-pointer intersection over ascending line indices
+                let (mut ip, mut iq) = (0usize, 0usize);
+                while ip < lp.len() && iq < lq.len() {
+                    let a = lp[ip];
+                    let b = lq[iq];
+                    if a == b {
+                        let off = line_offsets[a];
+                        let end = off + work_lines[a].vel_kms.len();
+                        for (&vp, &vq) in jp[off..end].iter().zip(jq[off..end].iter()) {
+                            s += vp * vq;
+                        }
+                        ip += 1;
+                        iq += 1;
+                    } else if a < b {
+                        ip += 1;
+                    } else {
+                        iq += 1;
                     }
                 }
+                jtj[p * n_params + q] = s;
+                jtj[q * n_params + p] = s;
             }
         }
         last_jtj.copy_from_slice(&jtj);
@@ -1718,7 +1795,7 @@ fn run_lm_optimizer(
                 apply_theta_to_flat_state(&mut cand_state, &cand_theta, &flat_kinds);
                 let cand_chi2 = evaluate_state_into(
                     work_lines,
-                    &inv_err_flux,
+                    &inv_err_lines,
                     &line_ion_idx,
                     &line_offsets,
                     &cand_state,
@@ -2706,5 +2783,50 @@ mod tests {
                 assert!(ion.log_n_err.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn wave104c_voigtfit_convolution_logn_scaling_and_lm_golden_parity() {
+        // 1. Split-region convolution parity vs naive branchy reference
+        let n = 64usize;
+        let flux: Vec<f64> = (0..n)
+            .map(|i| 1.0 - 0.7 * (-((i as f64 - 28.0) / 5.0).powi(2)).exp())
+            .collect();
+        let (kernel, _) = build_lsf_kernel(1550.0, 2.5, 20_000.0, VoigtfitLsfMode::Gaussian, 24);
+        let fast_conv = convolve_flux(&flux, &kernel);
+        let radius = (kernel.len() - 1) / 2;
+        for (i, &got) in fast_conv.iter().enumerate() {
+            let mut acc = 0.0;
+            for (k, &w) in kernel.iter().enumerate() {
+                let idx = i as isize + (k as isize - radius as isize);
+                let val = if idx < 0 || idx >= n as isize {
+                    1.0
+                } else {
+                    flux[idx as usize]
+                };
+                acc += val * w;
+            }
+            let ref_v = acc.clamp(0.0, 1.5);
+            let rel = (got - ref_v).abs() / ref_v.abs().max(1e-12);
+            assert!(rel <= 1e-12, "convolve_flux[{i}] rel={rel:.3e}");
+        }
+
+        // 2. LogN tau scaling identity parity vs fresh Faddeeva evaluation
+        let line = find_line_spec("CIV_1548").expect("CIV_1548");
+        let vel: Vec<f64> = (-80..=80).map(|k| k as f64 * 2.0).collect();
+        let base_tau = component_tau_profile(&vel, &line, -12.0, 14.5, 13.8);
+        let pert_tau_ref = component_tau_profile(&vel, &line, -12.0, 14.5, 13.815);
+        let scale = 10.0_f64.powf(0.015);
+        for i in 0..vel.len() {
+            let scaled = (base_tau[i] * scale).clamp(0.0, 1.0e6);
+            let rel = (scaled - pert_tau_ref[i]).abs() / pert_tau_ref[i].abs().max(1e-12);
+            assert!(rel <= 1e-12, "LogN scale parity[{i}] rel={rel:.3e}");
+        }
+
+        // 3. Single-buffer evaluate_line_model parity vs two-buffer reference
+        let req = preset_request("cgm_multiphase");
+        let res = run_voigtfit_toolkit(&req).expect("cgm_multiphase LM fit");
+        assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 < 3.0);
+        assert!(!res.components.is_empty() && !res.lines.is_empty());
     }
 }

@@ -73,7 +73,10 @@ impl StretchMode {
 /// Extract finite, non-empty voxel values (ignoring `NaN`, `±Inf`, and optional sentinel floor).
 #[inline]
 pub fn collect_finite_voxels(data: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(data.len().min(4096));
+    // Size from the exact finite count so sparse NaN/Inf-padded astronomical volumes
+    // avoid over-allocating while dense volumes still perform a single allocation.
+    let finite_count = data.iter().filter(|v| v.is_finite()).count();
+    let mut out = Vec::with_capacity(finite_count);
     for &v in data {
         if v.is_finite() {
             out.push(v);
@@ -162,6 +165,7 @@ pub fn zscale_limits(
     let min_pix = 5usize.max(((npix as f64) * (1.0 - max_reject.clamp(0.0, 0.95))).round() as usize);
     let x_mid = midpoint as f64;
     let k_thresh = k_rej.max(0.5);
+    // Compact active (x, y) buffer eliminates repeated index->f64 conversion and bool mask branching.
     let mut active_pts: Vec<(f64, f64)> = samples
         .iter()
         .enumerate()
@@ -436,6 +440,7 @@ pub fn quantize_with_stretch_and_transfer(
     let z2_f64 = z2 as f64;
     let bounds_finite = z1_f64.is_finite() && z2_f64.is_finite();
     let inv_span = 1.0 / (z2_f64 - z1_f64).max(1e-12);
+    // Hoist contrast/bias clamping and quantization scaling out of the per-voxel loop.
     let c = if contrast.is_finite() {
         contrast.clamp(0.05, 10.0)
     } else {
@@ -740,6 +745,91 @@ mod tests {
         ] {
             let (z1, z2) = percentile_limits(&data, lo, hi);
             assert!(z1.is_finite() && z2.is_finite() && z1 <= z2);
+        }
+    }
+
+    #[test]
+    fn wave103d_stretch_hoisted_quantize_and_zscale_golden_parity() {
+        // Deterministic multi-decade astronomical image with non-finite sentinels & bright outliers
+        let mut data = Vec::with_capacity(2048);
+        for i in 0..2048usize {
+            if i % 97 == 0 {
+                data.push(f32::NAN);
+            } else if i % 131 == 0 {
+                data.push(f32::INFINITY);
+            } else {
+                let u = (i as f64) / 2047.0;
+                let base = 1.5 + 0.08 * ((i as f64) * 0.37).sin() + 40.0 * u.powi(4);
+                let spike = if i % 173 == 0 { 250.0 } else { 0.0 };
+                data.push((base + spike) as f32);
+            }
+        }
+        let (z1, z2) = zscale_limits(&data, 0.25, 1000, 0.5, 2.5);
+        assert!(z1.is_finite() && z2.is_finite() && z2 > z1);
+
+        // Sparse NaN-padded volume must not reserve capacity for non-finite padding
+        let mut sparse = vec![f32::NAN; 10_000];
+        sparse[42] = 1.25;
+        sparse[9_000] = -3.5;
+        let finite = collect_finite_voxels(&sparse);
+        assert_eq!(finite, vec![1.25, -3.5]);
+        assert!(
+            finite.capacity() <= 16,
+            "sparse collect_finite_voxels over-allocated: cap={}",
+            finite.capacity()
+        );
+
+        // Verify hoisted quantize_with_stretch_and_transfer matches per-pixel scalar reference identically
+        let modes = [
+            StretchMode::Asinh,
+            StretchMode::Log,
+            StretchMode::Sqrt,
+            StretchMode::HistogramEqualization,
+            StretchMode::MinMax,
+            StretchMode::ZScale,
+        ];
+        let hist_ref = histogram_equalize(&data, z1, z2);
+        for mode in modes {
+            for &reserve_zero in &[false, true] {
+                let got = quantize_with_stretch_and_transfer(
+                    &data,
+                    mode,
+                    z1,
+                    z2,
+                    1.35,
+                    0.42,
+                    reserve_zero,
+                );
+                assert_eq!(got.len(), data.len());
+                let span = ((z2 - z1) as f64).max(1e-12);
+                for (idx, (&v, &q)) in data.iter().zip(got.iter()).enumerate() {
+                    let expected = if !v.is_finite() {
+                        0u8
+                    } else {
+                        let base = match mode {
+                            StretchMode::Asinh => {
+                                asinh_stretch(v as f64, z1 as f64, z2 as f64, DEFAULT_ASINH_SOFTEN)
+                            }
+                            StretchMode::Log => {
+                                log_stretch(v as f64, z1 as f64, z2 as f64, DEFAULT_LOG_ALPHA)
+                            }
+                            StretchMode::Sqrt => sqrt_stretch(v as f64, z1 as f64, z2 as f64),
+                            StretchMode::HistogramEqualization => hist_ref[idx],
+                            _ => (((v as f64) - (z1 as f64)) / span).clamp(0.0, 1.0),
+                        };
+                        let t = apply_contrast_bias(base, 1.35, 0.42);
+                        if reserve_zero {
+                            (1.0 + t * 254.0).round().clamp(1.0, 255.0) as u8
+                        } else {
+                            (t * 255.0).round().clamp(0.0, 255.0) as u8
+                        }
+                    };
+                    assert_eq!(
+                        q, expected,
+                        "stretch parity mismatch at idx={idx}, mode={mode:?}, reserve_zero={reserve_zero}"
+                    );
+                }
+            }
         }
     }
 
