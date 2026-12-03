@@ -74,7 +74,10 @@ impl StretchMode {
 /// Extract finite, non-empty voxel values (ignoring `NaN`, `±Inf`, and optional sentinel floor).
 #[inline]
 pub fn collect_finite_voxels(data: &[f32]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(data.len());
+    // Size from the exact finite count so sparse NaN/Inf-padded astronomical volumes
+    // avoid over-allocating while dense volumes still perform a single allocation.
+    let finite_count = data.iter().filter(|v| v.is_finite()).count();
+    let mut out = Vec::with_capacity(finite_count);
     for &v in data {
         if v.is_finite() {
             out.push(v);
@@ -748,6 +751,18 @@ mod tests {
         }
         let (z1, z2) = zscale_limits(&data, 0.25, 1000, 0.5, 2.5);
         assert!(z1.is_finite() && z2.is_finite() && z2 > z1);
+
+        // Sparse NaN-padded volume must not reserve capacity for non-finite padding
+        let mut sparse = vec![f32::NAN; 10_000];
+        sparse[42] = 1.25;
+        sparse[9_000] = -3.5;
+        let finite = collect_finite_voxels(&sparse);
+        assert_eq!(finite, vec![1.25, -3.5]);
+        assert!(
+            finite.capacity() <= 16,
+            "sparse collect_finite_voxels over-allocated: cap={}",
+            finite.capacity()
+        );
 
         // Verify hoisted quantize_with_stretch_and_transfer matches per-pixel scalar reference identically
         let modes = [
