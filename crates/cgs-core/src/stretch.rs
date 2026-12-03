@@ -941,4 +941,80 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_wave102b_stretch_golden_parity() {
+        let data: Vec<f32> = (0..256)
+            .map(|i| match i {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => {
+                    let u = (i as f32) / 255.0;
+                    -2.5 + 15.0 * u * u
+                }
+            })
+            .collect();
+        let z1 = -2.0_f32;
+        let z2 = 12.0_f32;
+        let modes = [
+            StretchMode::Manifest,
+            StretchMode::MinMax,
+            StretchMode::ZScale,
+            StretchMode::Percentile,
+            StretchMode::Asinh,
+            StretchMode::Log,
+            StretchMode::Sqrt,
+            StretchMode::HistogramEqualization,
+        ];
+        let hist_ref = histogram_equalize(&data, z1, z2);
+        for &mode in &modes {
+            for &reserve_zero in &[false, true] {
+                for &(contrast, bias) in &[(1.0, 0.5), (1.75, 0.35), (0.6, 0.7)] {
+                    let got = quantize_with_stretch_and_transfer(
+                        &data,
+                        mode,
+                        z1,
+                        z2,
+                        contrast,
+                        bias,
+                        reserve_zero,
+                    );
+                    let span = ((z2 - z1) as f64).max(1e-12);
+                    for (idx, &v) in data.iter().enumerate() {
+                        let expected = if !v.is_finite() {
+                            0u8
+                        } else {
+                            let base = match mode {
+                                StretchMode::Asinh => {
+                                    asinh_stretch(v as f64, z1 as f64, z2 as f64, DEFAULT_ASINH_SOFTEN)
+                                }
+                                StretchMode::Log => {
+                                    log_stretch(v as f64, z1 as f64, z2 as f64, DEFAULT_LOG_ALPHA)
+                                }
+                                StretchMode::Sqrt => sqrt_stretch(v as f64, z1 as f64, z2 as f64),
+                                StretchMode::HistogramEqualization => hist_ref[idx],
+                                StretchMode::Manifest
+                                | StretchMode::MinMax
+                                | StretchMode::ZScale
+                                | StretchMode::Percentile => {
+                                    (((v as f64) - (z1 as f64)) / span).clamp(0.0, 1.0)
+                                }
+                            };
+                            let t = apply_contrast_bias(base, contrast, bias);
+                            if reserve_zero {
+                                (1.0 + t * 254.0).round().clamp(1.0, 255.0) as u8
+                            } else {
+                                (t * 255.0).round().clamp(0.0, 255.0) as u8
+                            }
+                        };
+                        assert_eq!(
+                            got[idx], expected,
+                            "parity mismatch mode={mode:?} reserve={reserve_zero} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

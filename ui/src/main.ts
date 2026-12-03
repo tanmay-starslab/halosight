@@ -1375,7 +1375,8 @@ function bootstrap(): void {
         onLoadSalsaSpectrum: async (event) => {
           const { salsaSightlinesToHostedEntries } = await import('./lib/tngSpectraClient');
           if (event.mode === 'spectra_only') {
-            store.patch({ hdf5ModalOpen: false, layoutMode: 'spectra' });
+            store.patch({ hdf5ModalOpen: false });
+            activateWorkspace('spectra');
             spectra.loadExternalSalsaSpectrum(event.payload, { mode: 'spectra_only' });
             showToast(
               `Loaded TNG SALSA ${event.payload.sim} ${event.payload.ion}`,
@@ -6494,9 +6495,10 @@ function bootstrap(): void {
       }
       if (e.code === 'Digit3' || e.key === '3') {
         e.preventDefault();
-        if (st.layoutMode !== 'spectra' || workspaceRouter.getActive() !== 'spectra') uisfx.play('select');
-        if (workspaceRouter.getActive() !== 'spectra') activateWorkspace('spectra');
-        store.patch({ layoutMode: 'spectra' });
+        if (workspaceRouter.getActive() !== 'spectra') {
+          uisfx.play('select');
+          activateWorkspace('spectra');
+        }
         return;
       }
       if (e.code === 'KeyS' || lowerKey === 's') {
