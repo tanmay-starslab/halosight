@@ -24,8 +24,100 @@ use cgs_core::{
     },
     volume::{voxelize_cube, VolumeField, VolumeRequest},
 };
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 use std::sync::Arc;
+
+/// Maximum pixel count for direct 2D FITS exports (`4096 × 4096`).
+pub const MAX_DIRECT_FITS_2D_VALUES: usize = 4096 * 4096;
+
+/// Maximum HTTP body size for `POST /api/export/fits-2d` (64 MiB).
+pub const MAX_FITS_2D_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Streaming serde deserializer for `FitsExport2DRequest::values` that rejects
+/// arrays exceeding [`MAX_DIRECT_FITS_2D_VALUES`] before full allocation.
+fn deserialize_bounded_optional_f32_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Option<f32>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedOptVecVisitor;
+
+    impl<'de> de::Visitor<'de> for BoundedOptVecVisitor {
+        type Value = Option<Vec<Option<f32>>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "null or a JSON array of at most {MAX_DIRECT_FITS_2D_VALUES} optional floats"
+            )
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(BoundedSeqVisitor).map(Some)
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            BoundedSeqVisitor.visit_seq(seq).map(Some)
+        }
+    }
+
+    struct BoundedSeqVisitor;
+
+    impl<'de> de::Visitor<'de> for BoundedSeqVisitor {
+        type Value = Vec<Option<f32>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "a JSON array of at most {MAX_DIRECT_FITS_2D_VALUES} optional floats"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            let cap = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_DIRECT_FITS_2D_VALUES)
+                .min(65_536);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<Option<f32>>()? {
+                if out.len() >= MAX_DIRECT_FITS_2D_VALUES {
+                    return Err(de::Error::custom(format!(
+                        "values array exceeds maximum allowed length ({MAX_DIRECT_FITS_2D_VALUES})"
+                    )));
+                }
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_option(BoundedOptVecVisitor)
+}
 
 fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
@@ -126,7 +218,7 @@ pub struct FitsExport2DRequest {
     #[serde(default)]
     pub box_size: Option<f64>,
     /// Optional direct 2D pixel array supplied by `Observatory2DInspector` (length `nx * ny`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_optional_f32_vec")]
     pub values: Option<Vec<Option<f32>>>,
     /// Optional explicit physical unit (`BUNIT`) when exporting client-supplied 2D arrays.
     #[serde(default)]
@@ -191,9 +283,33 @@ fn build_fits_response(fits_bytes: Vec<u8>, filename: &str, shape_header: &str) 
 }
 
 /// Bounded concurrency semaphore for direct 2D pixel-array FITS exports (up to 4096x4096).
-fn direct_fits_export_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+pub(crate) fn direct_fits_export_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+}
+
+/// Pre-body concurrency gate for `POST /api/export/fits-2d`.
+/// Mounted outside `DefaultBodyLimit` so excess concurrent requests are rejected with
+/// `429 Too Many Requests` before buffering or deserializing large JSON payloads.
+pub async fn limit_fits_2d_concurrency(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let permit = match Arc::clone(direct_fits_export_semaphore()).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "Too many concurrent direct 2D FITS exports in progress; retry shortly"
+                })),
+            )
+                .into_response();
+        }
+    };
+    let resp = next.run(req).await;
+    drop(permit);
+    resp
 }
 
 /// `POST /api/export/fits-2d` — Render 2D projected map (or wrap inspected 2D map) as FITS 4.0 WCS.
@@ -295,18 +411,6 @@ pub async fn export_fits_2d_handler(
             }
             (None, None) => None,
         };
-        let permit = match Arc::clone(direct_fits_export_semaphore()).try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(serde_json::json!({
-                        "error": "Too many concurrent direct 2D FITS exports in progress; retry shortly"
-                    })),
-                )
-                    .into_response();
-            }
-        };
         let half_kpc = req.half_extent_kpc.unwrap_or(100.0);
         let redshift = req.redshift.unwrap_or(0.0);
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
@@ -318,7 +422,6 @@ pub async fn export_fits_2d_handler(
         let slug = sanitize_slug(&layer_raw);
 
         let res = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             let mut pixels = Vec::with_capacity(raw_vals.len());
             for opt in raw_vals.drain(..) {
                 pixels.push(opt.filter(|v| v.is_finite()).unwrap_or(f32::NAN));
@@ -1159,7 +1262,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Pre-body concurrency gate must also reject malformed JSON with 429 before
+        // Json<FitsExport2DRequest> runs.
+        let throttled_malformed = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{not valid json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(throttled_malformed.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(p1);
         drop(p2);
+    }
+
+    #[test]
+    fn fits_2d_values_deserializer_accepts_valid_and_null_and_bounds_body_limit() {
+        let parsed_null: super::FitsExport2DRequest =
+            serde_json::from_str(r#"{"nx":4,"ny":4,"values":null}"#).unwrap();
+        assert!(parsed_null.values.is_none());
+
+        let parsed_vals: super::FitsExport2DRequest =
+            serde_json::from_str(r#"{"nx":2,"ny":2,"values":[1.0,null,2.5,3.0]}"#).unwrap();
+        assert_eq!(
+            parsed_vals.values.as_deref(),
+            Some(&[Some(1.0), None, Some(2.5), Some(3.0)][..])
+        );
+        assert_eq!(super::MAX_FITS_2D_BODY_BYTES, 64 * 1024 * 1024);
+        assert_eq!(super::MAX_DIRECT_FITS_2D_VALUES, 4096 * 4096);
     }
 }

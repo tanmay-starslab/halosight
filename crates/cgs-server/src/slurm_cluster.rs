@@ -298,6 +298,32 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+const MAX_SLURM_CMD_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SLURM_CMD_STDERR_BYTES: usize = 1024 * 1024;
+
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    use tokio::io::AsyncReadExt;
+
+    let Some(reader) = pipe else {
+        return Ok((Vec::new(), false));
+    };
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| format!("Failed reading subprocess pipe: {e}"))?;
+    let exceeded = buf.len() > max_bytes;
+    if exceeded {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, exceeded))
+}
+
 async fn run_argv_command(
     program: PathBuf,
     args: &[&str],
@@ -310,21 +336,57 @@ async fn run_argv_command(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| format!("{} timed out after {}s", program.display(), timeout.as_secs()))?
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to execute {}: {e}", program.display()))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let run_fut = async {
+        let (stdout_res, stderr_res) = tokio::join!(
+            read_pipe_bounded(stdout_pipe, MAX_SLURM_CMD_STDOUT_BYTES),
+            read_pipe_bounded(stderr_pipe, MAX_SLURM_CMD_STDERR_BYTES),
+        );
+        let (stdout_buf, stdout_exceeded) = stdout_res?;
+        let (stderr_buf, stderr_exceeded) = stderr_res?;
+        if stdout_exceeded || stderr_exceeded {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "{} output exceeded bounded memory cap ({MAX_SLURM_CMD_STDOUT_BYTES} bytes stdout / {MAX_SLURM_CMD_STDERR_BYTES} bytes stderr)",
+                program.display()
+            ));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed waiting on {}: {e}", program.display()))?;
+        Ok((status, stdout_buf, stderr_buf))
+    };
+
+    let (status, stdout_buf, stderr_buf) = match tokio::time::timeout(timeout, run_fut).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!(
+                "{} timed out after {}s",
+                program.display(),
+                timeout.as_secs()
+            ));
+        }
+    };
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
         let detail = if stderr.is_empty() {
-            format!("exit status {}", output.status)
+            format!("exit status {status}")
         } else {
             stderr
         };
         return Err(detail);
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(String::from_utf8_lossy(&stdout_buf).to_string())
 }
 
 impl SlurmBackend for SystemSlurmBackend {
@@ -1487,32 +1549,28 @@ pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
         let mem_raw = cols[6].trim();
         let gres_raw = cols[7].trim();
 
-        let entry = match map.get_mut(&name) {
-            Some(existing) => existing,
-            None => {
+        let entry = match map.entry(name.clone()) {
+            std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
                 if order.len() >= MAX_PARTITIONS_RETURNED {
                     continue;
                 }
                 order.push(name.clone());
-                map.insert(
-                    name.clone(),
-                    Agg {
-                        name: name.clone(),
-                        is_default,
-                        availability: avail.to_string(),
-                        timelimit: timelimit.to_string(),
-                        nodes: 0,
-                        idle_nodes: 0,
-                        best_state: state.to_string(),
-                        best_state_rank: sinfo_state_rank(state),
-                        max_cpus_num: parse_numeric_prefix(cpus_raw),
-                        cpus_str: cpus_raw.to_string(),
-                        max_mem_num: parse_numeric_prefix(mem_raw),
-                        mem_str: mem_raw.to_string(),
-                        gres_list: Vec::new(),
-                    },
-                );
-                map.get_mut(&name).expect("just inserted")
+                vac.insert(Agg {
+                    name: name.clone(),
+                    is_default,
+                    availability: avail.to_string(),
+                    timelimit: timelimit.to_string(),
+                    nodes: 0,
+                    idle_nodes: 0,
+                    best_state: state.to_string(),
+                    best_state_rank: sinfo_state_rank(state),
+                    max_cpus_num: parse_numeric_prefix(cpus_raw),
+                    cpus_str: cpus_raw.to_string(),
+                    max_mem_num: parse_numeric_prefix(mem_raw),
+                    mem_str: mem_raw.to_string(),
+                    gres_list: Vec::new(),
+                })
             }
         };
 
@@ -3024,5 +3082,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_argv_command_rejects_oversized_stdout_without_oom() {
+        let err = run_argv_command(
+            PathBuf::from("/bin/sh"),
+            &["-c", "head -c 5000000 /dev/zero"],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("stdout exceeding 4 MiB cap must be rejected");
+        assert!(
+            err.contains("bounded memory cap"),
+            "expected bounded memory cap error, got: {err}"
+        );
     }
 }

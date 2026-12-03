@@ -242,7 +242,8 @@ fn resolve_dm_request(
             });
         }
         // Fall back gracefully to TNG50 MW preset if no snapshot is loaded
-        let tmpl = find_dm_template("tng50_mw_nfw").expect("builtin template");
+        let tmpl = find_dm_template("tng50_mw_nfw")
+            .ok_or_else(|| "Built-in DM halo fallback template 'tng50_mw_nfw' unavailable".to_string())?;
         return Ok(DmHaloAnalysisRequest {
             source_id: "tng50_mw_nfw".into(),
             name: format!("{} (fallback)", tmpl.name),

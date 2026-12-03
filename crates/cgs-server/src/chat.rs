@@ -712,35 +712,50 @@ impl RateLimiter {
     }
 
     fn detach(&mut self, idx: usize) {
-        let (prev, next) = {
-            let n = self.nodes[idx].as_ref().expect("valid node");
-            (n.prev, n.next)
+        let Some((prev, next)) = self
+            .nodes
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|n| (n.prev, n.next))
+        else {
+            return;
         };
         if let Some(p) = prev {
-            self.nodes[p].as_mut().expect("valid prev").next = next;
+            if let Some(prev_node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                prev_node.next = next;
+            }
         } else {
             self.head = next;
         }
         if let Some(nx) = next {
-            self.nodes[nx].as_mut().expect("valid next").prev = prev;
+            if let Some(next_node) = self.nodes.get_mut(nx).and_then(Option::as_mut) {
+                next_node.prev = prev;
+            }
         } else {
             self.tail = prev;
         }
-        let n = self.nodes[idx].as_mut().expect("valid node");
-        n.prev = None;
-        n.next = None;
+        if let Some(n) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            n.prev = None;
+            n.next = None;
+        }
     }
 
     fn push_tail(&mut self, idx: usize) {
+        if self.nodes.get(idx).and_then(Option::as_ref).is_none() {
+            return;
+        }
         let old_tail = self.tail;
         if let Some(t) = old_tail {
-            self.nodes[t].as_mut().expect("valid tail").next = Some(idx);
+            if let Some(tail_node) = self.nodes.get_mut(t).and_then(Option::as_mut) {
+                tail_node.next = Some(idx);
+            }
         } else {
             self.head = Some(idx);
         }
-        let n = self.nodes[idx].as_mut().expect("valid node");
-        n.prev = old_tail;
-        n.next = None;
+        if let Some(n) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            n.prev = old_tail;
+            n.next = None;
+        }
         self.tail = Some(idx);
     }
 
@@ -755,7 +770,7 @@ impl RateLimiter {
     fn evict_head(&mut self) {
         if let Some(idx) = self.head {
             self.detach(idx);
-            if let Some(node) = self.nodes[idx].take() {
+            if let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) {
                 self.index.remove(&node.key);
                 self.free.push(idx);
             }
@@ -764,12 +779,14 @@ impl RateLimiter {
 
     pub fn check(&mut self, client: &str, now: f64) -> f64 {
         if let Some(&idx) = self.index.get(client) {
-            self.move_to_tail(idx);
-            return self.nodes[idx]
-                .as_mut()
-                .expect("valid node")
-                .bucket
-                .take(now);
+            if self.nodes.get(idx).and_then(Option::as_ref).is_some() {
+                self.move_to_tail(idx);
+                if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+                    return node.bucket.take(now);
+                }
+            }
+            // Stale index entry (defensive recovery without panicking or poisoning the mutex)
+            self.index.remove(client);
         }
         let mut bucket = TokenBucket::new(self.per_hour, self.burst, now);
         let wait = bucket.take(now);
@@ -3218,5 +3235,18 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_GATEWAY);
         assert_eq!(body["detail"], "upstream response too large");
+    }
+
+    #[test]
+    fn rate_limiter_recovers_from_stale_index_without_panicking() {
+        let mut rl = RateLimiter::new(100, 10, 4);
+        assert_eq!(rl.check("client-a", 1.0), 0.0);
+        // Simulate a corrupted stale slot in the internal table.
+        if let Some(&idx) = rl.index.get("client-a") {
+            rl.nodes[idx] = None;
+        }
+        // Must recover cleanly instead of panicking and poisoning the mutex.
+        assert_eq!(rl.check("client-a", 2.0), 0.0);
+        assert_eq!(rl.len(), 1);
     }
 }
