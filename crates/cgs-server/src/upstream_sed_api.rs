@@ -514,8 +514,13 @@ pub async fn upstream_sed_load_photometry_handler(
             .into_response();
     }
 
+    let allowed_root_strings: Vec<String> = allowed_roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let payload = match serde_json::to_vec(&serde_json::json!({
-        "path": canonical.to_string_lossy()
+        "path": canonical.to_string_lossy(),
+        "allowed_roots": allowed_root_strings,
     })) {
         Ok(b) => b,
         Err(e) => {
