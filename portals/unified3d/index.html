@@ -2295,7 +2295,7 @@
       </svg>
       <span>Compare Split</span>
     </button>
-    <button type="button" class="v3d-pill-btn active" id="pill-overlays-toggle" aria-pressed="true" aria-label="Toggle 3D Sightlines Overlay" data-tip-title="Sightlines &amp; Overlays" data-tip="Show or hide 3D sightlines on the galaxy volume." data-tip-placement="right">
+    <button type="button" class="v3d-pill-btn" id="pill-overlays-toggle" aria-pressed="false" aria-label="Toggle 3D Sightlines Overlay" data-tip-title="Sightlines &amp; Overlays" data-tip="Show or hide 3D sightlines on the galaxy volume." data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z"/>
         <circle cx="8" cy="8" r="1.8"/>
@@ -3833,12 +3833,7 @@ function set3dCompareMode(nextMode) {
     hideCompareOverlayVisuals();
     return;
   }
-  if (orbitActiveNow) {
-    const orbBtn = document.getElementById("v3-orbit");
-    if (orbBtn && orbBtn.getAttribute("aria-pressed") === "true") {
-      orbBtn.click();
-    }
-  }
+  // Never stop an active auto-orbit when toggling compare mode; compare overlay renders once orbit pauses or on demand.
   // If current cache already matches live camera + fields, switch mode at 60 FPS instantly!
   const fieldB = cmpFieldBSelect?.value || "HI";
   const curKey = viewer ? buildCompareCameraKey(viewer, fieldB) : "";
@@ -4600,14 +4595,8 @@ function setRenderMode(rawMode, { silent = false } = {}) {
     return true;
   }
 
-  // Trigger progressive Exact Voronoi / Voronoi Slice render cleanly once settled
+  // Trigger progressive Exact Voronoi / Voronoi Slice render cleanly once settled without stopping active auto-orbit.
   superresLastFrame = null;
-  if (orbitActiveNow) {
-    const orbBtn = document.getElementById("v3-orbit");
-    if (orbBtn && orbBtn.getAttribute("aria-pressed") === "true") {
-      orbBtn.click();
-    }
-  }
   scheduleSuperresRender(0);
   return true;
 }
@@ -9114,6 +9103,7 @@ window.addEventListener("message", (ev) => {
   } else if (msg.type === "cgs:renderStudio") {
     if (msg.state && typeof msg.state === "object") {
       viewer?.applyRenderStudio?.(msg.state);
+      syncOverlaysRailBtn();
     }
   } else if (msg.type === "cgs:camera") {
     viewer?.setCameraControls?.(msg);
@@ -9192,6 +9182,7 @@ window.addEventListener("message", (ev) => {
       }
     } else if (msg.layer === "sightline" && typeof msg.value === "boolean") {
       viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
+      syncOverlaysRailBtn();
     } else if ((msg.layer === "dm" || msg.layer === "smbh") && typeof msg.value === "boolean") {
       setPartTypeLayer(msg.layer, msg.value, { silent: true });
     } else if (msg.layer === "doppler" && typeof msg.value === "boolean") {

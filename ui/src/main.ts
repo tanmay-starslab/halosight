@@ -5250,7 +5250,8 @@ function bootstrap(): void {
           railCollapsed: preset.railCollapsed,
         };
         if (preset.activeField) patch.activeField = preset.activeField;
-        if (typeof preset.autoOrbit === 'boolean') patch.autoOrbit = preset.autoOrbit;
+        // Never stop an active orbit when switching workspace presets; only explicit user orbit toggles stop orbit.
+        if (preset.autoOrbit === true && !st.autoOrbit) patch.autoOrbit = true;
         store.patch(patch);
         if (preset.layoutMode === 'split') {
           split.setRatio(preset.splitRatio, true);
