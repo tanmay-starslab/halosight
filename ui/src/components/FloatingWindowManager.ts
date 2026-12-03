@@ -13,6 +13,7 @@
  *   popOutWindow, closeWindow, listWindows
  */
 
+import '../styles/floating-windows.css';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import {
   fetchBackendsStatus,

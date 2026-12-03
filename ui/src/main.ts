@@ -1,7 +1,6 @@
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
 import './styles/glass-icons.css';
-import './styles/floating-windows.css';
 import {
   API_BASE,
   checkBackendHealth,
@@ -10,17 +9,13 @@ import {
   initDesktopBackend,
   isTauriRuntime,
   openNativeSnapshot,
-} from './api/client';
+} from './api/coreClient';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
 import { normalizeToolkitId } from './lib/toolkitIds';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { AskNavigateAction, AskStudioContext } from './components/AskChatDrawer';
 import { ExplorerHud } from './components/ExplorerHud';
-import {
-  floatingWindowManager,
-  openFloatingToolkitWindow,
-} from './components/FloatingWindowManager';
 import type { ExportContext } from './components/ExportModal';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
@@ -68,12 +63,6 @@ import {
   writeFavoriteIds,
 } from './lib/appOrchestration';
 import { normalizeDeepLinkLabId } from './lib/deepLinks';
-import {
-  classifyDroppedFile,
-  MAX_DROPPED_TEXT_BYTES,
-  parseSpectrumTableText,
-  pickPrimaryDroppedFile,
-} from './lib/fileDropRouter';
 import { createLazyModal } from './lib/lazyModal';
 import {
   bindTauriEventSafe,
@@ -643,32 +632,34 @@ function installWindowHdf5DropOverlay(
   const handleNativePaths = (paths: string[]) => {
     const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
     if (cleaned.length === 0) return;
-    const primary = pickPrimaryDroppedFile(cleaned);
-    if (!primary) return;
-    const targetPath = cleaned.find((p) => basenameOf(p) === primary.filename) ?? cleaned[0];
+    void import('./lib/fileDropRouter').then(({ pickPrimaryDroppedFile }) => {
+      const primary = pickPrimaryDroppedFile(cleaned);
+      if (!primary) return;
+      const targetPath = cleaned.find((p) => basenameOf(p) === primary.filename) ?? cleaned[0];
 
-    if (primary.category === 'fits') {
-      handlers.onActivateWorkspace('fits');
-      handlers.onRouteNativeFitsPath(targetPath);
-      return;
-    }
-    if (primary.category === 'hdf5' || primary.category === 'numpy-volume') {
-      handlers.onActivateWorkspace('cgm');
-      void loadNativePath(targetPath);
-      return;
-    }
-    if (primary.category === 'spectrum-table') {
-      handlers.onActivateWorkspace('spectra');
-      showToast('Routed to Spectra workspace', primary.filename);
-      return;
-    }
-    if (primary.category === 'ds9-region') {
-      handlers.onActivateWorkspace('fits');
-      showToast('Routed to 2D Maps workspace', primary.filename);
-      return;
-    }
-    uisfx.play('click');
-    showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', basenameOf(targetPath));
+      if (primary.category === 'fits') {
+        handlers.onActivateWorkspace('fits');
+        handlers.onRouteNativeFitsPath(targetPath);
+        return;
+      }
+      if (primary.category === 'hdf5' || primary.category === 'numpy-volume') {
+        handlers.onActivateWorkspace('cgm');
+        void loadNativePath(targetPath);
+        return;
+      }
+      if (primary.category === 'spectrum-table') {
+        handlers.onActivateWorkspace('spectra');
+        showToast('Routed to Spectra workspace', primary.filename);
+        return;
+      }
+      if (primary.category === 'ds9-region') {
+        handlers.onActivateWorkspace('fits');
+        showToast('Routed to 2D Maps workspace', primary.filename);
+        return;
+      }
+      uisfx.play('click');
+      showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', basenameOf(targetPath));
+    });
   };
 
   const onDragEnter = (e: DragEvent) => {
@@ -698,24 +689,33 @@ function installWindowHdf5DropOverlay(
   const onDrop = (e: DragEvent) => {
     const dt = e.dataTransfer;
     const files = Array.from(dt?.files ?? []);
-    const primaryRoute = pickPrimaryDroppedFile(files.map((f) => f.name));
-    const targetFile = primaryRoute
-      ? files.find((f) => f.name === primaryRoute.filename) ?? files[0] ?? null
-      : files[0] ?? null;
-    const nativePath = extractNativePathFromDrop(targetFile, dt);
-    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || nativePath !== null;
+    const dtNativePath = extractNativePathFromDrop(null, dt);
+    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || dtNativePath !== null;
     resetOverlay();
     if (!isFileDrop) return;
 
     e.preventDefault();
     e.stopPropagation();
 
-    if (nativePath) {
-      handleNativePaths([nativePath]);
+    if (files.length === 0) {
+      if (dtNativePath) {
+        handleNativePaths([dtNativePath]);
+      }
       return;
     }
 
-    if (targetFile) {
+    void import('./lib/fileDropRouter').then(({ classifyDroppedFile, pickPrimaryDroppedFile }) => {
+      const primaryRoute = pickPrimaryDroppedFile(files.map((f) => f.name));
+      const targetFile = primaryRoute
+        ? files.find((f) => f.name === primaryRoute.filename) ?? files[0] ?? null
+        : files[0] ?? null;
+      const nativePath = extractNativePathFromDrop(targetFile, null) ?? dtNativePath;
+      if (nativePath) {
+        handleNativePaths([nativePath]);
+        return;
+      }
+      if (!targetFile) return;
+
       const route = classifyDroppedFile(targetFile.name);
       if (!route.supported) {
         uisfx.play('click');
@@ -741,7 +741,7 @@ function installWindowHdf5DropOverlay(
         openHdf5ModalPrefilled(targetFile.name);
         showToast('Simulation file ready to load', targetFile.name);
       }
-    }
+    });
   };
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -5919,9 +5919,13 @@ function bootstrap(): void {
       popOutToolkit(toolkitId);
     },
     onFloatToolkit: (toolkitId: string) => {
-      openFloatingToolkitWindow(toolkitId, floatingWindowManager, {
-        onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
-      });
+      void ensureFloatingWindowManager().then(
+        ({ floatingWindowManager, openFloatingToolkitWindow }) => {
+          openFloatingToolkitWindow(toolkitId, floatingWindowManager, {
+            onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
+          });
+        },
+      );
     },
     onOpenBackendSettings: () => {
       openSettingsModal('scientific_backends');
@@ -6424,10 +6428,22 @@ function bootstrap(): void {
     );
   };
 
+  let floatingWindowManagerPromise: Promise<typeof import('./components/FloatingWindowManager')> | null = null;
+  const ensureFloatingWindowManager = () => {
+    if (!floatingWindowManagerPromise) {
+      floatingWindowManagerPromise = import('./components/FloatingWindowManager').then((mod) => {
+        mod.floatingWindowManager.startSync();
+        return mod;
+      });
+    }
+    return floatingWindowManagerPromise;
+  };
+
   popOutToolkit = (toolkitId: string) => {
     const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
     const res = workspaceRouter.popOutToolkit(canonicalId);
     if (res.opened) {
+      void ensureFloatingWindowManager();
       showToast(`Opened ${canonicalId} toolkit`, `?toolkit=${canonicalId}`);
     } else {
       void copyTextReliable(res.url);
@@ -6598,7 +6614,13 @@ function bootstrap(): void {
   installModalFocusTrap();
   installDelegatedRovingTablist();
   initLiveRpcSync();
-  floatingWindowManager.startSync();
+  if (
+    initialPopoutMode ||
+    Boolean(window.opener) ||
+    Boolean(workspaceRouter.getActiveToolkit())
+  ) {
+    void ensureFloatingWindowManager();
+  }
 
   // Lightweight remote compute status probe without eagerly loading RemoteComputeModal chunk
   void fetch(`${API_BASE}/api/remote/status`)
@@ -7383,26 +7405,29 @@ function bootstrap(): void {
       void ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file));
     },
     onRouteSpectrumTableFile: (file) => {
-      if (file.size > MAX_DROPPED_TEXT_BYTES) {
-        const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
-        showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
-        return;
-      }
-      void file
-        .text()
-        .then((text) => {
-          const parsed = parseSpectrumTableText(text, file.name);
-          if (parsed) {
-            spectra.loadImportedSpectrumTable(parsed);
-            showToast(
-              'Loaded 1D Spectrum Table',
-              `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
-            );
-          } else {
-            openUniversalImporter();
-            showToast('Opened Universal Importer', file.name);
-          }
-        })
+      void import('./lib/fileDropRouter')
+        .then(
+          async ({ MAX_DROPPED_TEXT_BYTES, parseSpectrumTableText, spectrumTableToIonSpectrum }) => {
+            if (file.size > MAX_DROPPED_TEXT_BYTES) {
+              const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
+              showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
+              return;
+            }
+            const text = await file.text();
+            const parsed = parseSpectrumTableText(text, file.name);
+            if (parsed) {
+              const spec = spectrumTableToIonSpectrum(parsed);
+              spectra.loadImportedSpectrumTable(parsed, spec);
+              showToast(
+                'Loaded 1D Spectrum Table',
+                `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
+              );
+            } else {
+              openUniversalImporter();
+              showToast('Opened Universal Importer', file.name);
+            }
+          },
+        )
         .catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
           showToast('Failed to read spectrum file', msg);

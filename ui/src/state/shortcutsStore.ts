@@ -1,4 +1,5 @@
-import { LABS_HUB_CATALOG, type LabHubEntry } from '../data/labsHubCatalog';
+import { DEFAULT_SHORTCUT_ENTRIES, LABS_HUB_ID_SET } from '../data/defaultShortcuts';
+import type { LabHubEntry } from '../data/labsHubCatalog';
 
 export const SHORTCUTS_STORAGE_KEY = 'cgs_sidebar_shortcuts_v1';
 
@@ -15,16 +16,36 @@ export interface ShortcutsStorageLike {
   setItem(key: string, value: string): void;
 }
 
-const CATALOG_BY_ID: ReadonlyMap<string, LabHubEntry> = new Map(
-  LABS_HUB_CATALOG.map((entry) => [entry.id, entry]),
+const CATALOG_BY_ID = new Map<string, LabHubEntry>(
+  DEFAULT_SHORTCUT_ENTRIES.map((entry) => [entry.id, entry]),
 );
+
+function isKnownLabId(id: string): boolean {
+  return LABS_HUB_ID_SET.has(id) || CATALOG_BY_ID.has(id);
+}
+
+/**
+ * Hydrate full `LabHubEntry` metadata once the lazy `labsHubCatalog` chunk loads.
+ */
+export function registerLabsHubCatalog(entries: readonly LabHubEntry[]): void {
+  for (const entry of entries) {
+    CATALOG_BY_ID.set(entry.id, entry);
+  }
+}
+
+export function hasUnresolvedShortcutIds(ids: readonly string[]): boolean {
+  for (const id of ids) {
+    if (!CATALOG_BY_ID.has(id)) return true;
+  }
+  return false;
+}
 
 export function getLabCatalogEntry(id: string): LabHubEntry | undefined {
   return CATALOG_BY_ID.get(id);
 }
 
 /**
- * Validate, deduplicate, and preserve order of shortcut IDs against LABS_HUB_CATALOG.
+ * Validate, deduplicate, and preserve order of shortcut IDs against known labs.
  */
 export function sanitizeShortcutIds(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [...DEFAULT_SHORTCUT_IDS];
@@ -34,7 +55,7 @@ export function sanitizeShortcutIds(raw: unknown): string[] {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
     if (!trimmed || seen.has(trimmed)) continue;
-    if (!CATALOG_BY_ID.has(trimmed)) continue;
+    if (!isKnownLabId(trimmed)) continue;
     seen.add(trimmed);
     valid.push(trimmed);
   }
@@ -124,7 +145,7 @@ export function createShortcutsStore(storage?: ShortcutsStorageLike | null): Sho
     },
 
     pin(id: string): boolean {
-      if (!CATALOG_BY_ID.has(id)) return false;
+      if (!isKnownLabId(id)) return false;
       if (pinnedIds.includes(id)) return false;
       commit([...pinnedIds, id]);
       return true;
@@ -137,7 +158,7 @@ export function createShortcutsStore(storage?: ShortcutsStorageLike | null): Sho
     },
 
     toggle(id: string): boolean {
-      if (!CATALOG_BY_ID.has(id)) return false;
+      if (!isKnownLabId(id)) return false;
       if (pinnedIds.includes(id)) {
         commit(pinnedIds.filter((x) => x !== id));
         return false;
