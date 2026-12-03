@@ -71,6 +71,7 @@ pub mod neutron_star_api;
 pub mod obs_api;
 pub mod obs_archive_api;
 pub mod outflows_api;
+pub mod paper_package_api;
 pub mod pdr_astrochem_api;
 pub mod pianistpy_toolkit_api;
 pub mod perf_api;

@@ -278,6 +278,137 @@ export function buildReproducibleScriptsForContext(
   return { python, cli };
 }
 
+export interface PaperPackagePayload {
+  object_id: string;
+  galaxy_label: string;
+  scale: string;
+  suite: string;
+  redshift: number;
+  b_kpc?: number;
+  r_vir_kpc?: number;
+  active_field?: string;
+  active_tab: string;
+  theme: ExportTheme;
+  figure_png_b64?: string;
+  figure_svg?: string;
+  figure_filename: string;
+  table_title: string;
+  table_columns?: string[];
+  table_rows?: Array<Record<string, string | number>>;
+  latex_table?: string;
+  citations_bibtex: string;
+  active_toolkits: string[];
+  reproduce_script: string;
+  session_metadata: Record<string, unknown>;
+}
+
+function escapeSvgText(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function buildPaperPackageSummarySvg(
+  ctx: Pick<ExportContext, 'galaxyLabel' | 'suite' | 'scale' | 'redshift' | 'bKpc' | 'rVirKpc' | 'activeTab'>,
+  theme: ExportTheme = 'light',
+): string {
+  const isLight = theme === 'light';
+  const bg = isLight ? '#ffffff' : '#0b0e14';
+  const panel = isLight ? '#f8fafc' : '#131823';
+  const border = isLight ? '#cbd5e1' : '#2b3447';
+  const ink = isLight ? '#0f172a' : '#f1f5f9';
+  const muted = isLight ? '#475569' : '#94a3b8';
+  const title = escapeSvgText(ctx.galaxyLabel);
+  const sub = escapeSvgText(
+    `${ctx.suite} | ${ctx.scale} | z = ${formatRedshift(ctx.redshift)} | b = ${formatKpc(ctx.bKpc)} kpc | R200c = ${formatKpc(ctx.rVirKpc)} kpc`,
+  );
+  const view = escapeSvgText(formatActiveTabTitle(ctx.activeTab));
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">',
+    `  <rect width="960" height="540" fill="${bg}"/>`,
+    `  <rect x="24" y="24" width="912" height="492" rx="10" fill="${panel}" stroke="${border}" stroke-width="1.5"/>`,
+    `  <text x="48" y="76" font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="${ink}">${title}</text>`,
+    `  <text x="48" y="106" font-family="monospace" font-size="13.5" fill="${muted}">${sub}</text>`,
+    `  <line x1="48" y1="126" x2="912" y2="126" stroke="${border}" stroke-width="1"/>`,
+    `  <text x="480" y="276" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="16" fill="${muted}">${view}</text>`,
+    `  <text x="48" y="492" font-family="monospace" font-size="12" fill="${muted}">HaloSight Reproducible Paper Package Vector Figure</text>`,
+    '</svg>',
+  ].join('\n');
+}
+
+export function buildPaperPackageRequestPayload(
+  ctx: ExportContext,
+  opts: {
+    figurePngB64?: string | null;
+    figureSvg?: string | null;
+    figureTheme?: ExportTheme;
+    activeToolkits?: string[];
+    ensembleLatex?: string | null;
+    baseUrlOverride?: string;
+  } = {},
+): PaperPackagePayload {
+  const theme: ExportTheme = opts.figureTheme ?? (ctx.theme === 'light' ? 'light' : 'dark');
+  const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
+  const rows = typeof ctx.getCatalogRows === 'function' ? ctx.getCatalogRows() ?? [] : [];
+  const { columns } = buildCatalogCsv(rows);
+  const citationsBibtex = buildContextCitationsBibtex({
+    suite: ctx.suite,
+    scale: ctx.scale,
+  });
+  const { python } = buildReproducibleScriptsForContext(ctx, opts.baseUrlOverride);
+  let sessionMetadata: Record<string, unknown> = {};
+  try {
+    sessionMetadata = ctx.serializeSession() ?? {};
+  } catch {
+    sessionMetadata = {};
+  }
+
+  const toolkitSet = new Set<string>(
+    (opts.activeToolkits ?? ['CLOUDY c17.03', ctx.suite]).filter(
+      (t): t is string => typeof t === 'string' && t.trim().length > 0,
+    ),
+  );
+
+  const payload: PaperPackagePayload = {
+    object_id: objectId,
+    galaxy_label: ctx.galaxyLabel,
+    scale: ctx.scale,
+    suite: ctx.suite,
+    redshift: Number.isFinite(ctx.redshift) ? ctx.redshift : 0,
+    active_tab: ctx.activeTab,
+    theme,
+    figure_filename: 'figure1',
+    figure_svg:
+      opts.figureSvg && opts.figureSvg.includes('<svg')
+        ? opts.figureSvg
+        : buildPaperPackageSummarySvg(ctx, theme),
+    table_title: `HaloSight Measurements for ${ctx.galaxyLabel}`,
+    citations_bibtex: citationsBibtex,
+    active_toolkits: Array.from(toolkitSet).sort(),
+    reproduce_script: `${python}\n`,
+    session_metadata: sessionMetadata,
+  };
+
+  if (Number.isFinite(ctx.bKpc)) payload.b_kpc = ctx.bKpc;
+  if (Number.isFinite(ctx.rVirKpc)) payload.r_vir_kpc = ctx.rVirKpc;
+  if (ctx.activeField && ctx.activeField.trim()) payload.active_field = ctx.activeField.trim();
+  if (opts.figurePngB64 && opts.figurePngB64.trim().length > 0) {
+    payload.figure_png_b64 = opts.figurePngB64.trim();
+  }
+  if (rows.length > 0) {
+    payload.table_columns = columns;
+    payload.table_rows = rows;
+  }
+  if (opts.ensembleLatex && opts.ensembleLatex.includes('\\begin{deluxetable')) {
+    payload.latex_table = opts.ensembleLatex;
+  }
+
+  return payload;
+}
+
 function parseSchemaMajorVersion(raw: Record<string, unknown>): number | null {
   const candidate = raw.schemaVersion ?? raw.version;
   if (typeof candidate === 'number' && Number.isFinite(candidate)) {
@@ -851,10 +982,68 @@ function ensureExportModalStyles(): void {
       line-height: 1.35;
       color: var(--text-muted);
     }
+    .export-paper-package-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--accent-border);
+      background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--bg-surface-2) 92%, #ffffff 8%),
+        var(--bg-surface)
+      );
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      transition: transform 120ms ease, box-shadow 140ms ease, background 140ms ease, border-color 140ms ease;
+    }
+    .export-paper-package-btn:hover:not(:disabled) {
+      background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--accent-soft) 72%, var(--bg-surface-2)),
+        color-mix(in srgb, var(--accent-soft) 45%, var(--bg-surface))
+      );
+      border-color: var(--gold);
+      color: var(--text-primary);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+    .export-paper-package-btn:active:not(:disabled) {
+      transform: translateY(0);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22), inset 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+    .export-paper-package-btn:focus-visible {
+      outline: none;
+      border-color: var(--gold);
+      box-shadow: 0 0 0 2px var(--focus-ring-soft), 0 2px 6px rgba(0, 0, 0, 0.24);
+    }
+    .export-paper-package-btn:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+    [data-theme='light'] .export-paper-package-btn {
+      background: linear-gradient(180deg, #ffffff, #f3f1ea);
+      color: #111318;
+      border-color: rgba(140, 90, 8, 0.36);
+      box-shadow: 0 2px 5px rgba(15, 18, 26, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    }
+    [data-theme='light'] .export-paper-package-btn:hover:not(:disabled) {
+      background: linear-gradient(180deg, #fffdf7, #efe6d2);
+      border-color: #8c5a08;
+      color: #111318;
+    }
   
     @media (prefers-reduced-motion: reduce) {
       .modal-backdrop.open .export-card,
-      .export-preview-overlay {
+      .export-preview-overlay,
+      .export-paper-package-btn {
         animation: none !important;
         transition: none !important;
       }
@@ -882,6 +1071,7 @@ export class ExportModal {
   private figureMetaEl!: HTMLElement;
   private figureStatusEl!: HTMLElement;
   private downloadPngBtn!: HTMLButtonElement;
+  private paperPackageBtn!: HTMLButtonElement;
   private exportCatalogBtn!: HTMLButtonElement;
   private catalogStatusEl!: HTMLElement;
   private catalogMetaEl!: HTMLElement;
@@ -1372,6 +1562,12 @@ export class ExportModal {
           <div class="export-actions">
             <button
               type="button"
+              class="export-paper-package-btn"
+              data-export-paper-package
+              data-tooltip="Download reproducible publication bundle (.zip): figure, ApJ deluxetable*, CSV data, reproduce.py, BibTeX, and provenance.json"
+            >Paper Package (.zip)</button>
+            <button
+              type="button"
               class="primary-btn"
               data-export-download-png
             >Download PNG</button>
@@ -1395,6 +1591,7 @@ export class ExportModal {
     this.figureMetaEl = this.el.querySelector('[data-slot="figure-meta"]')!;
     this.figureStatusEl = this.el.querySelector('[data-export-status]')!;
     this.downloadPngBtn = this.el.querySelector('[data-export-download-png]')!;
+    this.paperPackageBtn = this.el.querySelector('[data-export-paper-package]')!;
     this.exportCatalogBtn = this.el.querySelector('[data-export-catalog-csv]')!;
     this.catalogStatusEl = this.el.querySelector('[data-export-catalog-status]')!;
     this.catalogMetaEl = this.el.querySelector('[data-catalog-export-meta]')!;
@@ -1568,6 +1765,11 @@ export class ExportModal {
     this.downloadPngBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.downloadPublicationPng();
+    });
+
+    this.paperPackageBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.downloadPaperPackage();
     });
 
     this.fits2dBtn.addEventListener('click', () => {
@@ -2338,6 +2540,81 @@ export class ExportModal {
       this.setFigureStatus(`PNG export failed: ${msg}`, 'error');
     } finally {
       this.downloadPngBtn.disabled = false;
+    }
+  }
+
+  private async downloadPaperPackage(): Promise<void> {
+    const ctx = this.opts.getContext();
+    this.paperPackageBtn.disabled = true;
+    this.setFigureStatus('Building Paper Package (.zip)...');
+
+    try {
+      let figurePngB64: string | null = null;
+      try {
+        if (!this.cached3dDataUrl && !this.cached3dImg) {
+          await this.refreshPreview();
+        }
+        const outCanvas = document.createElement('canvas');
+        this.compositeFigure(
+          outCanvas,
+          this.resolution,
+          this.figureTheme,
+          ctx,
+          this.cached3dImg,
+          this.cachedRightCanvases,
+        );
+        const dataUrl = outCanvas.toDataURL('image/png');
+        if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/png;base64,')) {
+          figurePngB64 = dataUrl;
+        }
+      } catch {
+        figurePngB64 = null;
+      }
+
+      let ensembleLatex: string | null = null;
+      try {
+        const rows = typeof ctx.getCatalogRows === 'function' ? ctx.getCatalogRows() ?? [] : [];
+        if (rows.length > 0) {
+          ensembleLatex = this.computeEnsembleExport(ctx).latex;
+        }
+      } catch {
+        ensembleLatex = null;
+      }
+
+      const payload = buildPaperPackageRequestPayload(ctx, {
+        figurePngB64,
+        figureTheme: this.figureTheme,
+        ensembleLatex,
+      });
+
+      const res = await fetch(`${API_BASE}/api/export/paper-package`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        let errDetail = `HTTP ${res.status}`;
+        try {
+          const j = (await res.json()) as { error?: string };
+          if (j.error) errDetail = j.error;
+        } catch {
+          // ignore JSON parse failure
+        }
+        throw new Error(errDetail);
+      }
+
+      const blob = await res.blob();
+      const fileCount = res.headers.get('x-cgs-package-files');
+      const slug = sanitizeFilenameSlug(ctx.objectId || ctx.galaxyLabel);
+      const filename = `halosight-paper-package-${slug}.zip`;
+      triggerBlobDownload(new Blob([blob], { type: 'application/zip' }), filename);
+      const countTag = fileCount ? ` (${fileCount} files)` : '';
+      this.setFigureStatus(`Saved ${filename}${countTag}`, 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setFigureStatus(`Paper Package export failed: ${msg}`, 'error');
+    } finally {
+      this.paperPackageBtn.disabled = false;
     }
   }
 
