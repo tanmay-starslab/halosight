@@ -1,8 +1,18 @@
-import type { ScaleId, ThemeMode } from '../types';
+import type { ExperienceMode, ScaleId, ThemeMode } from '../types';
 import { applyClientCacheQuota } from '../api/coreClient';
 import { setObservatoryPreset } from '../lib/observatories';
 import { uisfx } from '../utils/uisfx';
-import { isValidScale, isValidTheme, store } from './store';
+import {
+  EXPERIENCE_MODE_STORAGE_KEY,
+  isValidExperienceMode,
+  isValidScale,
+  isValidTheme,
+  readPersistedExperienceMode,
+  store,
+} from './store';
+
+export type { ExperienceMode };
+export { EXPERIENCE_MODE_STORAGE_KEY, isValidExperienceMode };
 
 export type TooltipDelayMs = 120 | 350 | 650;
 export type MathTypographyMode = 'latex' | 'plain';
@@ -538,7 +548,9 @@ export interface StudioSettings {
   tooltipShowPhysics: boolean;
   /** Show the explanatory body text on hover, not just the title. */
   tooltipShowDetails: boolean;
-  /** Show progressive-disclosure scientific intuition callouts. */
+  /** Global workspace experience level: Guided (beginner hints visible) vs. Advanced (clean research workbench). */
+  experienceMode: ExperienceMode;
+  /** Show progressive-disclosure scientific intuition callouts (synchronized with experienceMode). */
   showBeginnerExplanations: boolean;
 
   // Appearance & Workspace
@@ -1345,7 +1357,8 @@ export function getDefaultSettings(): StudioSettings {
     tooltipShowShortcuts: true,
     tooltipShowPhysics: false,
     tooltipShowDetails: false,
-    showBeginnerExplanations: true,
+    experienceMode: 'advanced',
+    showBeginnerExplanations: false,
 
     theme: 'dark',
     themePreference: 'dark',
@@ -1439,8 +1452,12 @@ export function sanitizeSettingsPatch(
   }
   if (typeof raw.tooltipShowPhysics === 'boolean') out.tooltipShowPhysics = raw.tooltipShowPhysics;
   if (typeof raw.tooltipShowDetails === 'boolean') out.tooltipShowDetails = raw.tooltipShowDetails;
-  if (typeof raw.showBeginnerExplanations === 'boolean') {
+  if (isValidExperienceMode(raw.experienceMode)) {
+    out.experienceMode = raw.experienceMode;
+    out.showBeginnerExplanations = raw.experienceMode === 'guided';
+  } else if (typeof raw.showBeginnerExplanations === 'boolean') {
     out.showBeginnerExplanations = raw.showBeginnerExplanations;
+    out.experienceMode = raw.showBeginnerExplanations ? 'guided' : 'advanced';
   }
 
   if (isValidThemePref(raw.themePreference)) {
@@ -1651,12 +1668,19 @@ export class SettingsStore {
     const initialThemePref = persisted.themePreference ?? persisted.theme ?? liveStudio.theme;
     const initialTheme: ThemeMode =
       initialThemePref === 'system' ? resolveSystemTheme() : initialThemePref;
+    const initialExperienceMode: ExperienceMode =
+      readPersistedExperienceMode() ??
+      persisted.experienceMode ??
+      liveStudio.experienceMode ??
+      defaults.experienceMode;
 
     this.state = {
       ...defaults,
       ...persisted,
       themePreference: initialThemePref,
       theme: initialTheme,
+      experienceMode: initialExperienceMode,
+      showBeginnerExplanations: initialExperienceMode === 'guided',
       colorblindSafe: persisted.colorblindSafe ?? liveStudio.colorblindSafe,
       soundEnabled: persisted.soundEnabled ?? uisfx.isEnabled(),
     };
@@ -1664,6 +1688,7 @@ export class SettingsStore {
     this.syncExternalStores(
       new Set<keyof StudioSettings>([
         'theme',
+        'experienceMode',
         'colorblindSafe',
         'soundEnabled',
         'defaultInstrument',
@@ -1684,6 +1709,10 @@ export class SettingsStore {
       }
       if (changed.has('colorblindSafe') && st.colorblindSafe !== this.state.colorblindSafe) {
         patch.colorblindSafe = st.colorblindSafe;
+      }
+      if (changed.has('experienceMode') && st.experienceMode !== this.state.experienceMode) {
+        patch.experienceMode = st.experienceMode;
+        patch.showBeginnerExplanations = st.experienceMode === 'guided';
       }
       if (Object.keys(patch).length > 0) {
         this.applyInternalPatch(patch, { skipStoreSync: true });
@@ -1723,6 +1752,16 @@ export class SettingsStore {
     // Cross-tab localStorage sync (does not re-persist back to localStorage)
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       this.storageHandler = (ev: StorageEvent) => {
+        if (ev.key === EXPERIENCE_MODE_STORAGE_KEY && isValidExperienceMode(ev.newValue)) {
+          this.applyInternalPatch(
+            {
+              experienceMode: ev.newValue,
+              showBeginnerExplanations: ev.newValue === 'guided',
+            },
+            { skipPersist: true },
+          );
+          return;
+        }
         if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
         const fresh = readPersistedSettings();
         if (Object.keys(fresh).length > 0) {
@@ -2025,6 +2064,12 @@ export class SettingsStore {
       ) {
         storePatch.colorblindSafe = this.state.colorblindSafe;
       }
+      if (
+        changed.has('experienceMode') &&
+        store.get().experienceMode !== this.state.experienceMode
+      ) {
+        storePatch.experienceMode = this.state.experienceMode;
+      }
       if (Object.keys(storePatch).length > 0) {
         this.syncingStore = true;
         try {
@@ -2086,6 +2131,7 @@ export class SettingsStore {
       el.dataset.fontScale = String(s.fontScale);
       el.dataset.reducedMotion = String(s.reducedMotion);
       el.dataset.tooltipsEnabled = String(s.tooltipsEnabled);
+      el.dataset.experienceMode = s.experienceMode;
       el.dataset.beginnerExplanations = String(s.showBeginnerExplanations);
       el.dataset.perfFooter = String(s.showPerfFooter);
       el.dataset.rendererPref = s.rendererPreference;
@@ -2165,6 +2211,7 @@ export class SettingsStore {
           ...this.state,
         }),
       );
+      localStorage.setItem(EXPERIENCE_MODE_STORAGE_KEY, this.state.experienceMode);
       this.lastPersistError = null;
       return true;
     } catch (err) {

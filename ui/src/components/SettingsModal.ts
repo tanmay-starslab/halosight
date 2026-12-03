@@ -38,6 +38,7 @@ import {
   type CameraProjectionMode,
   type ContinuumOrder,
   type CosmologyPreset,
+  type ExperienceMode,
   type FontScalePct,
   type FpsCapOption,
   type InstrumentPreset,
@@ -656,7 +657,7 @@ export class SettingsModal {
             <nav class="settings-nav-list" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
               <button type="button" id="cgs-settings-tab-appearance" class="settings-nav-btn active" role="tab" aria-selected="true" aria-controls="cgs-settings-panel-appearance" tabindex="0" data-settings-nav="appearance">
                 <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('theme-light', 16)}</span>
-                <span class="settings-nav-label">Appearance &amp; Workspace</span>
+                <span class="settings-nav-label">Appearance &amp; Experience</span>
               </button>
               <button type="button" id="cgs-settings-tab-rendering" class="settings-nav-btn" role="tab" aria-selected="false" aria-controls="cgs-settings-panel-rendering" tabindex="-1" data-settings-nav="rendering">
                 <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('rail-render3d', 16)}</span>
@@ -698,11 +699,25 @@ export class SettingsModal {
               No settings match your filter.
             </div>
 
-            <!-- 1. Appearance & Workspace -->
+            <!-- 1. Appearance & Experience -->
             <section id="cgs-settings-panel-appearance" class="settings-pane" data-settings-pane="appearance" role="tabpanel" aria-labelledby="cgs-settings-tab-appearance">
               <div class="settings-pane-head">
-                <h3 class="settings-pane-title">Appearance &amp; Workspace</h3>
-                <p class="settings-pane-desc">Theme, layout balance, typography, motion, audio, and tooltips.</p>
+                <h3 class="settings-pane-title">Appearance &amp; Experience</h3>
+                <p class="settings-pane-desc">Experience mode, theme, layout balance, typography, motion, audio, and tooltips.</p>
+              </div>
+
+              <div class="settings-group" data-slot="experience-mode-group">
+                <div class="settings-group-heading">Experience Mode</div>
+                <div class="settings-row" data-search-row data-search-keywords="experience mode beginner guided advanced research hints callouts onboarding">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Workspace Experience</div>
+                    <div class="settings-row-sub">Guided mode shows plain-language scientific hints; Advanced mode keeps the full workbench quiet. All tools remain available in both modes.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Workspace experience mode">
+                    <button type="button" class="segmented-btn" data-setting-seg="experienceMode" data-value="guided" aria-pressed="false">Guided / Beginner</button>
+                    <button type="button" class="segmented-btn active" data-setting-seg="experienceMode" data-value="advanced" aria-pressed="true">Advanced Research</button>
+                  </div>
+                </div>
               </div>
 
               <div class="settings-group">
@@ -997,7 +1012,7 @@ export class SettingsModal {
                   <button
                     type="button"
                     role="switch"
-                    aria-checked="true"
+                    aria-checked="false"
                     class="settings-switch"
                     data-setting="showBeginnerExplanations"
                     aria-label="Show Beginner Scientific Explanations"
@@ -1329,12 +1344,12 @@ export class SettingsModal {
                       spellcheck="false"
                     />
                     <button type="button" class="mini-pill-btn" data-action="save-tng-key">Save Key</button>
-                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Forget Key</button>
+                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Clear saved key</button>
                   </div>
                   <div class="settings-inline-check">
                     <label class="settings-checkbox-label">
                       <input type="checkbox" data-slot="tng-remember-session" checked />
-                      <span>Remember across sessions (uncheck for tab session only)</span>
+                      <span>Remember key locally (uncheck for tab session only)</span>
                     </label>
                   </div>
                 </div>
@@ -1993,6 +2008,9 @@ export class SettingsModal {
         uisfx.play('select');
 
         switch (key) {
+          case 'experienceMode':
+            settingsStore.update({ experienceMode: val as ExperienceMode });
+            break;
           case 'tooltipDelayMs':
             settingsStore.update({ tooltipDelayMs: Number(val) as TooltipDelayMs });
             break;
@@ -3318,6 +3336,7 @@ export class SettingsModal {
         });
     };
 
+    syncSeg('experienceMode', settings.experienceMode);
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
     syncSeg('themePreference', settings.themePreference);
     syncSeg('accentTheme', settings.accentTheme);

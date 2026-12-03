@@ -247,7 +247,14 @@ export function createTfEditor({onChange = () => {}} = {}) {
     else if (k === "Insert" || k === "n" || k === "N") add();
     else if (!B) { if (k === "Enter" || k === " ") add(); else return; }
     else if (k === "ArrowLeft" || k === "ArrowRight") { custom(); const d = k === "ArrowLeft" ? -dv : dv, fmin = fullMin(), fmax = fullMax();
-      if (R) { B.lo = r3(B.lo + d); B.hi = r3(B.hi + d); } else { B.c = r3(clamp(B.c + d, fmin, fmax));
+      if (R) {
+        const w = Math.max(0.05, B.hi - B.lo);
+        let lo = clamp(B.lo + d, fmin, Math.max(fmin, fmax - w));
+        let hi = clamp(lo + w, lo + 0.05, fmax);
+        B.lo = r3(lo); B.hi = r3(hi);
+        if (B.lo < st.win[0]) st.win[0] = r3(Math.max(fmin, B.lo));
+        if (B.hi > st.win[1]) st.win[1] = r3(Math.min(fmax, B.hi));
+      } else { B.c = r3(clamp(B.c + d, fmin, fmax));
         if (B.c - B.w < st.win[0]) st.win[0] = r3(Math.max(fmin, B.c - B.w));
         if (B.c + B.w > st.win[1]) st.win[1] = r3(Math.min(fmax, B.c + B.w)); } emit(true, "key"); say(); }
     else if (k === "ArrowUp" || k === "ArrowDown") { custom(); const d = (k === "ArrowUp" ? 1 : -1) * (ev.shiftKey ? 0.1 : 0.05);
