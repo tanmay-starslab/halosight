@@ -111,12 +111,37 @@ jobs:
         run: |
           python3 - <<'PY'
           import pathlib, re
-          p = pathlib.Path("docs-site/index.html")
-          assert p.is_file(), "docs-site/index.html missing"
-          html = p.read_text(encoding="utf-8")
-          matches = re.findall(r"""<(?:script|link)\b[^>]*\b(?:src|href)=["']https?://""", html, re.IGNORECASE)
-          assert not matches, f"External CDN references found in docs-site/index.html: {matches}"
-          print("OK: docs-site/index.html exists and has zero external CDN references")
+          docs_dir = pathlib.Path("docs-site")
+          required = ("index.html", "styles.css", "docs.js")
+          for name in required:
+              assert (docs_dir / name).is_file(), f"docs-site/{name} missing"
+
+          html = (docs_dir / "index.html").read_text(encoding="utf-8")
+          html_matches = re.findall(
+              r"""<(?:script|link|img|source|iframe|object|embed)\b[^>]*\b(?:src|href)=["'](?:https?:)?//""",
+              html,
+              re.IGNORECASE,
+          )
+          assert not html_matches, f"External CDN asset references in docs-site/index.html: {html_matches}"
+
+          css = (docs_dir / "styles.css").read_text(encoding="utf-8")
+          css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+          css_matches = re.findall(
+              r"""(?:@import\s+(?:url\()?["']?|url\(\s*["']?)(?:https?:)?//""",
+              css_no_comments,
+              re.IGNORECASE,
+          )
+          assert not css_matches, f"External URL references in docs-site/styles.css: {css_matches}"
+
+          js = (docs_dir / "docs.js").read_text(encoding="utf-8")
+          js_matches = re.findall(
+              r"""["'`](?:https?:)?//""",
+              js,
+              re.IGNORECASE,
+          )
+          assert not js_matches, f"External URL references in docs-site/docs.js: {js_matches}"
+
+          print("OK: docs-site/{index.html,styles.css,docs.js} exist and have zero external CDN/asset references")
           PY
 
   tauri:
