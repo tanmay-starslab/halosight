@@ -21,6 +21,7 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Gravitational constant (CGS: cm^3 g^-1 s^-2).
@@ -636,50 +637,58 @@ fn planet_radius_subneptune_cached(
     r_core_rearth + r_env_sub
 }
 
-/// Cached planet radius evaluator hoisting loop-invariant bolometric insolation terms
-/// (`f_bol_pow044 = f_bol.max(0.05).powf(0.044)`, `giant_inflation = 1 + 0.37 * log10(max(f_bol/100, 1))`)
-/// and age contraction factor (`age_pow_m011 = (t_gyr.max(0.05) / 5.0).powf(-0.11)`).
-#[inline]
-fn planet_radius_rearth_cached(
-    m_planet_mearth: f64,
-    r_core_rearth: f64,
-    f_env: f64,
+#[derive(Clone, Copy)]
+struct PlanetRadiusBolCache {
     f_bol_pow044: f64,
     giant_inflation: f64,
-    age_pow_m011: f64,
-) -> f64 {
-    let f = f_env.clamp(0.0, 0.96);
-    if f <= 1e-7 {
-        return r_core_rearth;
+}
+
+impl PlanetRadiusBolCache {
+    #[inline]
+    fn new(f_bol_earth: f64) -> Self {
+        let f_bol_clamped = f_bol_earth.max(0.05);
+        Self {
+            f_bol_pow044: f_bol_clamped.powf(0.044),
+            giant_inflation: 1.0 + 0.37 * (f_bol_clamped * 0.01).max(1.0).log10(),
+        }
     }
 
-    // Sub-Neptune H/He envelope thickness (Lopez & Fortney 2014 / Owen & Wu 2017 calibration)
-    let r_env_sub = 1.25
-        * m_planet_mearth.max(0.2).powf(-0.21)
-        * (f * 20.0).powf(0.59)
-        * f_bol_pow044
-        * age_pow_m011;
-    let r_subneptune = r_core_rearth + r_env_sub;
-
-    if f <= 0.25 {
-        return r_subneptune;
+    #[inline]
+    fn eval_with_age_fac(
+        self,
+        m_planet_mearth: f64,
+        r_core_rearth: f64,
+        f_env: f64,
+        age_pow_m011: f64,
+    ) -> f64 {
+        let f = f_env.clamp(0.0, 0.96);
+        if f <= 1e-7 {
+            return r_core_rearth;
+        }
+        // Sub-Neptune H/He envelope thickness (Lopez & Fortney 2014 / Owen & Wu 2017 calibration)
+        let r_env_sub = 1.25
+            * m_planet_mearth.max(0.2).powf(-0.21)
+            * (f * 20.0).powf(0.59)
+            * self.f_bol_pow044
+            * age_pow_m011;
+        let r_subneptune = r_core_rearth + r_env_sub;
+        if f <= 0.25 {
+            return r_subneptune;
+        }
+        // Irradiated gas-giant radius relation (Thorngren+16 / Fortney+07)
+        let r_giant = (11.2
+            * (m_planet_mearth.max(10.0) * (1.0 / 318.0)).powf(-0.04)
+            * self.giant_inflation
+            * (f * (1.0 / 0.90)).powf(0.32))
+        .max(r_core_rearth + 1.5);
+        if f >= 0.55 {
+            return r_giant;
+        }
+        // Smooth cubic Hermite blend on [0.25, 0.55]
+        let u = (f - 0.25) * (1.0 / 0.30);
+        let w = u * u * (3.0 - 2.0 * u);
+        r_subneptune * (1.0 - w) + r_giant * w
     }
-
-    // Irradiated gas-giant radius relation (Thorngren+16 / Fortney+07)
-    let r_giant = (11.2
-        * (m_planet_mearth.max(10.0) * (1.0 / 318.0)).powf(-0.04)
-        * giant_inflation
-        * (f * (1.0 / 0.90)).powf(0.32))
-    .max(r_core_rearth + 1.5);
-
-    if f >= 0.55 {
-        return r_giant;
-    }
-
-    // Smooth cubic Hermite blend on [0.25, 0.55]
-    let u = (f - 0.25) * (1.0 / 0.30);
-    let w = u * u * (3.0 - 2.0 * u);
-    r_subneptune * (1.0 - w) + r_giant * w
 }
 
 /// Smooth planet radius `R_p / R_earth` from core radius, H/He envelope mass fraction `f_env`,
@@ -708,15 +717,11 @@ pub fn planet_radius_rearth(
             age_pow_m011,
         );
     }
-    let giant_inflation = 1.0 + 0.37 * (f_bol_clamped * 0.01).max(1.0).log10();
-    planet_radius_rearth_cached(
-        m_planet_mearth,
-        r_core_rearth,
-        f,
+    let cache = PlanetRadiusBolCache {
         f_bol_pow044,
-        giant_inflation,
-        age_pow_m011,
-    )
+        giant_inflation: 1.0 + 0.37 * (f_bol_clamped * 0.01).max(1.0).log10(),
+    };
+    cache.eval_with_age_fac(m_planet_mearth, r_core_rearth, f, age_pow_m011)
 }
 
 /// Analytical Van Eylen et al. (2018) / Fulton & Petigura (2018) radius valley center in `R_earth`.
@@ -1044,9 +1049,7 @@ fn integrate_photoevaporation(
     let m_core_g = (p.m_planet_mearth * (1.0 - p.f_env_init).max(0.05)) * M_EARTH_CGS;
     let mut m_env_g = (p.m_planet_mearth * p.f_env_init) * M_EARTH_CGS;
     let f_bol_earth = p.l_bol_lsun / (p.a_orb_au * p.a_orb_au);
-    let f_bol_clamped = f_bol_earth.max(0.05);
-    let f_bol_pow044 = f_bol_clamped.powf(0.044);
-    let giant_inflation = 1.0 + 0.37 * (f_bol_clamped * 0.01).max(1.0).log10();
+    let rad_cache = PlanetRadiusBolCache::new(f_bol_earth);
 
     let log_t0 = t_start_gyr.ln();
     let log_t1 = t_end_gyr.ln();
@@ -1062,15 +1065,9 @@ fn integrate_photoevaporation(
         let m_tot_mearth = m_tot_g * inv_m_earth;
         let f_env = (m_env_g / m_tot_g.max(1.0)).clamp(0.0, 0.96);
 
-        let age_pow_m011 = (t_gyr.max(0.05) * 0.2).powf(-0.11);
-        let r_p_rearth = planet_radius_rearth_cached(
-            m_tot_mearth,
-            p.r_core_rearth,
-            f_env,
-            f_bol_pow044,
-            giant_inflation,
-            age_pow_m011,
-        );
+        let age_fac = (t_gyr.max(0.05) * 0.2).powf(-0.11);
+        let r_p_rearth =
+            rad_cache.eval_with_age_fac(m_tot_mearth, p.r_core_rearth, f_env, age_fac);
         let r_p_cm = r_p_rearth * R_EARTH_CGS;
         let r_hill_cm = a_cm * (m_tot_g * inv_3m_star).cbrt();
         let k_tide = erkaev07_k_tide(r_hill_cm, r_p_cm);
@@ -1117,19 +1114,17 @@ fn integrate_photoevaporation(
                     break;
                 }
                 let t_sub_gyr = t_gyr + (s as f64 + 0.5) * sub_dt_gyr;
+                let sub_age_fac = (t_sub_gyr.max(0.05) * 0.2).powf(-0.11);
                 let f_mid = xuv.lum_cgs(t_sub_gyr) * inv_4pi_a2;
                 let esc_f_h = esc_pref * f_mid * h;
-                let age_sub_pow = (t_sub_gyr.max(0.05) * 0.2).powf(-0.11);
 
                 let m_tot_1 = m_core_g + m_env_g;
                 let f_env_1 = (m_env_g / m_tot_1).clamp(0.0, 0.96);
-                let r_1 = planet_radius_rearth_cached(
+                let r_1 = rad_cache.eval_with_age_fac(
                     m_tot_1 * inv_m_earth,
                     p.r_core_rearth,
                     f_env_1,
-                    f_bol_pow044,
-                    giant_inflation,
-                    age_sub_pow,
+                    sub_age_fac,
                 ) * R_EARTH_CGS;
                 let r_hill_1 = a_cm * (m_tot_1 * inv_3m_star).cbrt();
                 let kt_1 = erkaev07_k_tide(r_hill_1, r_1);
@@ -1138,13 +1133,11 @@ fn integrate_photoevaporation(
                 let m_env_mid = (m_env_g - 0.5 * dm1).max(0.0);
                 let m_tot_2 = m_core_g + m_env_mid;
                 let f_env_2 = (m_env_mid / m_tot_2).clamp(0.0, 0.96);
-                let r_2 = planet_radius_rearth_cached(
+                let r_2 = rad_cache.eval_with_age_fac(
                     m_tot_2 * inv_m_earth,
                     p.r_core_rearth,
                     f_env_2,
-                    f_bol_pow044,
-                    giant_inflation,
-                    age_sub_pow,
+                    sub_age_fac,
                 ) * R_EARTH_CGS;
                 let r_hill_2 = a_cm * (m_tot_2 * inv_3m_star).cbrt();
                 let kt_2 = erkaev07_k_tide(r_hill_2, r_2);
@@ -1227,7 +1220,7 @@ fn synthesize_fulton_population(p: &ResolvedStellarWindParams) -> Vec<FultonPopu
         let u_m = halton(idx + 13, 3);
         let u_f = halton(idx + 19, 5);
 
-        // Log-uniform orbital period P_orb in [1.2, 85] days (always within [0.5, 300] clamp)
+        // Log-uniform orbital period P_orb in [1.2, 85] days (strictly within [0.5, 300.0])
         let log10_p = 0.08 + u_p * 1.85;
         let p_orb_days = (log10_p * std::f64::consts::LN_10).exp();
         let p_yr = p_orb_days * (1.0 / 365.25);
@@ -1285,7 +1278,7 @@ fn synthesize_fulton_population(p: &ResolvedStellarWindParams) -> Vec<FultonPopu
             1.0, // (5.0 / 5.0)^(-0.11) == 1.0
         );
 
-        let r_val = ((0.37 - 0.09 * log10_p) * std::f64::consts::LN_10).exp() * m_scale_valley;
+        let r_val = ((-0.09 * log10_p + 0.37) * std::f64::consts::LN_10).exp() * m_scale_valley;
         let regime = if r_final < r_val * 0.92 {
             "super_earth"
         } else if r_final > r_val * 1.08 {
@@ -1619,24 +1612,30 @@ pub fn analyze_stellar_wind(req: &StellarWindRequest) -> StellarWindResult {
 
     let fulton_population = synthesize_fulton_population(&params);
 
-    // Analytical Fulton (2017) / Van Eylen+18 valley locus curve
+    // Analytical Fulton (2017) / Van Eylen+18 valley locus curve (1..100 days)
     let n_val = 48;
     let mut valley_curve = Vec::with_capacity(n_val);
-    let log_p0 = 1.0_f64.ln();
-    let log_p1 = 100.0_f64.ln();
-    for i in 0..n_val {
-        let frac = i as f64 / (n_val - 1) as f64;
-        let p_orb_days = (log_p0 + frac * (log_p1 - log_p0)).exp();
-        let r_val = fulton_valley_radius_rearth(p_orb_days, params.m_star_msun);
+    let m_scale = params.m_star_msun.clamp(0.08, 2.0).powf(0.24);
+    let dlog10_p = 2.0 / (n_val - 1) as f64;
+    let p_step = (dlog10_p * std::f64::consts::LN_10).exp();
+    let r_step = (-0.09 * dlog10_p * std::f64::consts::LN_10).exp();
+    let mut p_orb_days = 1.0_f64;
+    let mut r_val = (0.37 * std::f64::consts::LN_10).exp() * m_scale;
+    for _ in 0..n_val {
         valley_curve.push(ValleyCurvePoint {
             p_orb_days,
             r_valley_rearth: r_val,
             r_lower_rearth: r_val * 0.87,
             r_upper_rearth: r_val * 1.13,
         });
+        p_orb_days *= p_step;
+        r_val *= r_step;
     }
 
-    let benchmarks = compute_benchmark_rows();
+    static BENCHMARK_ROWS_CACHE: OnceLock<Vec<StellarWindBenchmarkRow>> = OnceLock::new();
+    let benchmarks = BENCHMARK_ROWS_CACHE
+        .get_or_init(compute_benchmark_rows)
+        .clone();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     StellarWindResult {
@@ -2115,26 +2114,68 @@ mod tests {
     }
 
     #[test]
+    fn test_batch60_stellar_wind_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. PlanetRadiusBolCache parity across sub-Neptune, Hermite blend, and irradiated giant regimes
+        for &(m_p, r_c, f_env, f_bol, t_gyr) in &[
+            (5.0_f64, 1.5_f64, 0.03_f64, 20.0_f64, 1.5_f64),
+            (25.0, 2.2, 0.40, 450.0, 3.0),
+            (220.0, 2.5, 0.85, 1200.0, 4.5),
+        ] {
+            let cache = PlanetRadiusBolCache::new(f_bol);
+            let age_fac = (t_gyr.max(0.05) * 0.2).powf(-0.11);
+            let opt = cache.eval_with_age_fac(m_p, r_c, f_env, age_fac);
+            let ref_val = planet_radius_rearth(m_p, r_c, f_env, f_bol, t_gyr);
+            assert!(rel(opt, ref_val) <= 1e-12, "PlanetRadiusBolCache drift: {}", rel(opt, ref_val));
+        }
+
+        // 2. Shared-backbone Parker spiral arms rotational symmetry & valley curve parity
+        let res = analyze_stellar_wind(&StellarWindRequest::default());
+        assert_eq!(res.spiral_arms.len(), 8);
+        assert_eq!(res.valley_curve.len(), 48);
+        for arm in &res.spiral_arms {
+            assert_eq!(arm.points_au.len(), 72);
+            for (pt0, pt_k) in res.spiral_arms[0].points_au.iter().zip(arm.points_au.iter()) {
+                let r0 = pt0[0].hypot(pt0[1]);
+                let rk = pt_k[0].hypot(pt_k[1]);
+                assert!(rel(r0, rk) <= 1e-12, "Spiral arm radius symmetry drift");
+            }
+        }
+        for pt in &res.valley_curve {
+            let r_ref = fulton_valley_radius_rearth(pt.p_orb_days, res.params.m_star_msun);
+            assert!(rel(pt.r_valley_rearth, r_ref) <= 1e-12, "valley_curve drift");
+        }
+
+        // 3. Cached benchmark rows parity vs fresh compute_benchmark_rows()
+        let fresh = compute_benchmark_rows();
+        assert_eq!(res.benchmarks.len(), fresh.len());
+        for (c, f) in res.benchmarks.iter().zip(fresh.iter()) {
+            assert_eq!(c.id, f.id);
+            assert!(rel(c.v_wind_kms, f.v_wind_kms) <= 1e-12);
+            assert!(rel(c.habitability_score, f.habitability_score) <= 1e-12);
+        }
+    }
+
+    #[test]
     fn wave107f_stellar_wind_golden_parity() {
-        // 1. planet_radius_rearth_cached parity across sub-Neptune, Hermite blend, and irradiated giant regimes
+        // 1. PlanetRadiusBolCache parity across sub-Neptune, Hermite blend, and irradiated giant regimes
         for &(m_p, r_core, f_env, f_bol, t_gyr) in &[
             (5.0_f64, 1.5_f64, 0.03_f64, 12.0_f64, 1.5_f64),
             (18.0_f64, 2.2_f64, 0.38_f64, 350.0_f64, 0.8_f64),
             (180.0_f64, 2.5_f64, 0.85_f64, 800.0_f64, 4.5_f64),
         ] {
-            let f_clamped = f_bol.max(0.05);
-            let cached = planet_radius_rearth_cached(
+            let cache = PlanetRadiusBolCache::new(f_bol);
+            let cached = cache.eval_with_age_fac(
                 m_p,
                 r_core,
                 f_env,
-                f_clamped.powf(0.044),
-                1.0 + 0.37 * (f_clamped / 100.0).max(1.0).log10(),
                 (t_gyr.max(0.05) / 5.0).powf(-0.11),
             );
             let direct = planet_radius_rearth(m_p, r_core, f_env, f_bol, t_gyr);
             assert!(
                 (cached - direct).abs() / direct <= 1e-12,
-                "planet_radius_rearth_cached mismatch for f_env={f_env}: {cached} vs {direct}"
+                "PlanetRadiusBolCache mismatch for f_env={f_env}: {cached} vs {direct}"
             );
         }
 
@@ -2178,18 +2219,16 @@ mod tests {
     fn wave106e_stellar_wind_golden_parity() {
         let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
 
-        // 1. planet_radius_rearth_cached parity across sub-Neptune, Hermite blend, and gas-giant regimes
+        // 1. PlanetRadiusBolCache parity across sub-Neptune, Hermite blend, and gas-giant regimes
         let f_bol = 420.0_f64;
-        let f_bol_pow044 = f_bol.powf(0.044);
-        let giant_inflation = 1.0 + 0.37 * (f_bol / 100.0).max(1.0).log10();
+        let cache = PlanetRadiusBolCache::new(f_bol);
         for &(m, r_c, f_env, t_gyr) in &[
             (5.0_f64, 1.5_f64, 0.04_f64, 0.25_f64),
             (18.0, 2.2, 0.38, 1.5),
             (180.0, 3.0, 0.85, 4.5),
         ] {
             let age_fac = (t_gyr.max(0.05) / 5.0).powf(-0.11);
-            let cached =
-                planet_radius_rearth_cached(m, r_c, f_env, f_bol_pow044, giant_inflation, age_fac);
+            let cached = cache.eval_with_age_fac(m, r_c, f_env, age_fac);
             let direct = planet_radius_rearth(m, r_c, f_env, f_bol, t_gyr);
             assert!(rel(cached, direct) <= 1.0e-12);
         }
