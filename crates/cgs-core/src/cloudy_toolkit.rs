@@ -22,9 +22,17 @@ use crate::volume::cooling_lambda_cgs;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const LN_10: f64 = std::f64::consts::LN_10;
+const INV_0P7: f64 = 1.0 / 0.7;
+const INV_0P55: f64 = 1.0 / 0.55;
+const INV_0P45: f64 = 1.0 / 0.45;
+
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+static CLOUDY_BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, CloudyExternalBridgeStatus)>>> =
+    OnceLock::new();
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is `NaN` or infinite.
 use crate::math_util::finite_clamp;
@@ -229,8 +237,25 @@ pub struct CloudyExternalBridgeStatus {
     pub install_hint: String,
 }
 
-/// Safely detect a local CLOUDY executable from `CLOUDY_EXE` or `PATH` without spawning processes.
+/// Safely detect a local CLOUDY executable from `CLOUDY_EXE` or `PATH` without spawning processes
+/// (cached for 60 s to avoid repeated `$PATH` filesystem scans on every toolkit run).
 pub fn detect_local_cloudy_bridge() -> CloudyExternalBridgeStatus {
+    let lock = CLOUDY_BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, cached)) = guard.as_ref() {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let status = detect_local_cloudy_bridge_uncached();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), status.clone()));
+    }
+    status
+}
+
+fn detect_local_cloudy_bridge_uncached() -> CloudyExternalBridgeStatus {
     let mut found: Option<PathBuf> = None;
 
     if let Some(env_exe) = std::env::var_os("CLOUDY_EXE") {
@@ -627,7 +652,6 @@ struct CloudyEvalContext {
     n_h: f64,
     stop_nh: f64,
     cosmic_rays: bool,
-    grains: bool,
     include_cmb: bool,
     log_nh_eff: f64,
     nh_cie: f64,
@@ -643,6 +667,7 @@ struct CloudyEvalContext {
     gamma_pi_prefactor: f64,
     gamma_cr: f64,
     gamma_grain_prefactor: f64,
+    grain_cool_prefactor: f64,
 }
 
 impl CloudyEvalContext {
@@ -717,6 +742,7 @@ impl CloudyEvalContext {
         } else {
             0.0
         };
+        let grain_cool_prefactor = if req.grains { z_zsun * 4.0e-23 } else { 0.0 };
 
         Self {
             sed: req.sed,
@@ -726,7 +752,6 @@ impl CloudyEvalContext {
             n_h,
             stop_nh,
             cosmic_rays: req.cosmic_rays,
-            grains: req.grains,
             include_cmb: req.include_cmb,
             log_nh_eff,
             nh_cie,
@@ -742,6 +767,7 @@ impl CloudyEvalContext {
             gamma_pi_prefactor,
             gamma_cr,
             gamma_grain_prefactor,
+            grain_cool_prefactor,
         }
     }
 }
@@ -753,48 +779,63 @@ fn evaluate_studio_ions_ctx(
     log_t_clamped: f64,
     t_k: f64,
 ) -> [f64; 10] {
-    // SED hardness adjustment in the photoionized regime (fades smoothly to 0 in CIE at T > 10^5.3 K).
-    let pie_weight = 1.0 / (1.0 + ((log_t_clamped - 5.25) * 4.0).exp());
     let mut fracs = [0.0_f64; 10];
     let is_cie = ctx.sed == CloudySedKind::Cie;
+    let needs_cr_hi = ctx.cosmic_rays && !is_cie && log_t_clamped < 4.3;
+    let needs_pie =
+        matches!(ctx.sed, CloudySedKind::AgnPowerLaw | CloudySedKind::Blackbody) || needs_cr_hi;
+    // SED hardness adjustment in the photoionized regime (fades smoothly to 0 in CIE at T > 10^5.3 K).
+    let pie_weight = if needs_pie {
+        1.0 / (1.0 + ((log_t_clamped - 5.25) * 4.0).exp())
+    } else {
+        0.0
+    };
+
+    // Hoist shifted n_H queries once per temperature point instead of repeating exp() per ion.
+    let (nh_hi_ion, nh_mid_ion) = match ctx.sed {
+        CloudySedKind::AgnPowerLaw => (
+            (LN_10 * (ctx.log_nh_eff + ctx.agn_hi_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+            (LN_10 * (ctx.log_nh_eff + ctx.agn_mid_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+        ),
+        CloudySedKind::Blackbody => (
+            (LN_10 * (ctx.log_nh_eff + ctx.bb_hi_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+            (LN_10 * (ctx.log_nh_eff + ctx.bb_civ_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+        ),
+        CloudySedKind::Hm12 | CloudySedKind::Fg20 | CloudySedKind::Cie => (ctx.nh_base, ctx.nh_base),
+    };
+    let nh_cr_hi = if needs_cr_hi {
+        (LN_10 * (ctx.log_nh_eff - 0.08 * pie_weight).clamp(NH_MIN, NH_MAX)).exp()
+    } else {
+        ctx.nh_base
+    };
 
     for (idx, &ion) in STUDIO_IONS.iter().enumerate() {
-        let ion_shift = match ctx.sed {
-            CloudySedKind::AgnPowerLaw => match ion {
-                IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
-                    ctx.agn_hi_coeff * pie_weight
-                }
-                IonId::CIV | IonId::SiIV => ctx.agn_mid_coeff * pie_weight,
-                _ => 0.0,
-            },
-            CloudySedKind::Blackbody => match ion {
-                IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
-                    ctx.bb_hi_coeff * pie_weight
-                }
-                IonId::CIV => ctx.bb_civ_coeff * pie_weight,
-                _ => 0.0,
-            },
-            CloudySedKind::Hm12 | CloudySedKind::Fg20 | CloudySedKind::Cie => 0.0,
-        };
-
-        // Optional cosmic rays mildly boost low-temperature ionization of H I.
-        let cr_shift = if ctx.cosmic_rays
-            && !is_cie
-            && matches!(ion, IonId::HI)
-            && log_t_clamped < 4.3
-        {
-            -0.08 * pie_weight
-        } else {
-            0.0
-        };
-
         // In pure CIE, evaluate in the high-density collisional limit (U -> 0) so UVB photoionization vanishes.
         let nh_query = if is_cie {
             ctx.nh_cie
-        } else if ion_shift == 0.0 && cr_shift == 0.0 {
-            ctx.nh_base
         } else {
-            (LN_10 * (ctx.log_nh_eff + ion_shift + cr_shift).clamp(NH_MIN, NH_MAX)).exp()
+            match ctx.sed {
+                CloudySedKind::AgnPowerLaw => match ion {
+                    IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => nh_hi_ion,
+                    IonId::CIV | IonId::SiIV => nh_mid_ion,
+                    IonId::HI if needs_cr_hi => nh_cr_hi,
+                    _ => ctx.nh_base,
+                },
+                CloudySedKind::Blackbody => match ion {
+                    IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => nh_hi_ion,
+                    IonId::CIV => nh_mid_ion,
+                    IonId::HI if needs_cr_hi => nh_cr_hi,
+                    _ => ctx.nh_base,
+                },
+                CloudySedKind::Hm12 | CloudySedKind::Fg20 => {
+                    if needs_cr_hi && matches!(ion, IonId::HI) {
+                        nh_cr_hi
+                    } else {
+                        ctx.nh_base
+                    }
+                }
+                CloudySedKind::Cie => ctx.nh_cie,
+            }
         };
         let mut f = ion_fraction_cloudy_with_model(
             ion,
@@ -807,7 +848,7 @@ fn evaluate_studio_ions_ctx(
 
         // Self-shielding boost for H I at high stopping column density (log N_H > 19.5) and cool T.
         if ctx.shield_nh_factor > 0.0 && matches!(ion, IonId::HI) && log_t_clamped < 4.2 {
-            let shield = ctx.shield_nh_factor * ((4.2 - log_t_clamped) / 0.7).clamp(0.0, 1.0);
+            let shield = ctx.shield_nh_factor * ((4.2 - log_t_clamped) * INV_0P7).clamp(0.0, 1.0);
             f = (f + shield * (1.0 - f) * 0.65).clamp(0.0, 1.0);
         }
 
@@ -860,13 +901,13 @@ fn evaluate_cooling_point_ctx(
         1.0
     } else {
         let dt = log_t_c - 4.45;
-        let t_window = (-dt * dt / 0.55).exp();
+        let t_window = (-dt * dt * INV_0P55).exp();
         1.0 / (1.0 + ctx.pie_u_coeff * t_window)
     };
 
     // Dust-grain collisional cooling at high T > 10^5.5 K when grains are enabled
-    let lambda_grain_cool = if ctx.grains && log_t_c > 5.2 {
-        ctx.z_zsun * 4.0e-23 * ((t_k * 1.0e-6).powf(1.2)).min(2.5)
+    let lambda_grain_cool = if ctx.grain_cool_prefactor > 0.0 && log_t_c > 5.2 {
+        ctx.grain_cool_prefactor * ((t_k * 1.0e-6).powf(1.2)).min(2.5)
     } else {
         0.0
     };
@@ -895,7 +936,7 @@ fn evaluate_cooling_point_ctx(
         let t4_sqrt = (t_k * 1.0e-4).sqrt();
         let alpha_b_scale = 1.0 / (t4_sqrt * t4_sqrt.sqrt());
         let hi_ceiling =
-            (0.05 + 0.95 / (1.0 + ((log_t_c - 5.0) / 0.45).exp())).clamp(0.02, 1.0);
+            (0.05 + 0.95 / (1.0 + ((log_t_c - 5.0) * INV_0P45).exp())).clamp(0.02, 1.0);
         ctx.gamma_pi_prefactor * alpha_b_scale * hi_ceiling * x_e
     };
 
@@ -1484,6 +1525,89 @@ mod tests {
             );
             assert!(resp.cloudy_in_deck.ends_with('\n'));
             assert!(resp.cloudy_in_deck.contains("iterate to convergence\n"));
+        }
+    }
+
+    #[test]
+    fn wave109e_batch68_cloudy_golden_parity() {
+        // Verify hoisted per-temperature shifted n_H queries & reciprocal constants match
+        // direct unhoisted ion-by-ion evaluation across AGN, Blackbody, HM12, FG20, and CIE.
+        for preset in cloudy_presets() {
+            let req = &preset.params;
+            let resp = run_cloudy_toolkit(req);
+            let ctx = CloudyEvalContext::new(req, resp.log_u_effective);
+            for &t_idx in &[0usize, resp.log_t_grid.len() / 3, resp.log_t_grid.len() - 1] {
+                let lt = finite_clamp(resp.log_t_grid[t_idx], T_MIN, T_MAX, 4.3);
+                let t_k = 10.0_f64.powf(lt);
+                let pie_w = 1.0 / (1.0 + ((lt - 5.25) * 4.0).exp());
+                let is_cie = req.sed == CloudySedKind::Cie;
+
+                let mut ref_fracs = [0.0_f64; 10];
+                for (i, &ion) in STUDIO_IONS.iter().enumerate() {
+                    let ion_shift = match req.sed {
+                        CloudySedKind::AgnPowerLaw => match ion {
+                            IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
+                                ctx.agn_hi_coeff * pie_w
+                            }
+                            IonId::CIV | IonId::SiIV => ctx.agn_mid_coeff * pie_w,
+                            _ => 0.0,
+                        },
+                        CloudySedKind::Blackbody => match ion {
+                            IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
+                                ctx.bb_hi_coeff * pie_w
+                            }
+                            IonId::CIV => ctx.bb_civ_coeff * pie_w,
+                            _ => 0.0,
+                        },
+                        _ => 0.0,
+                    };
+                    let cr_shift = if req.cosmic_rays && !is_cie && matches!(ion, IonId::HI) && lt < 4.3 {
+                        -0.08 * pie_w
+                    } else {
+                        0.0
+                    };
+                    let nh_q = if is_cie {
+                        10.0_f64.powf(NH_MAX)
+                    } else {
+                        10.0_f64.powf((ctx.log_nh_eff + ion_shift + cr_shift).clamp(NH_MIN, NH_MAX))
+                    };
+                    let mut f = ion_fraction_cloudy_with_model(
+                        ion,
+                        nh_q,
+                        t_k,
+                        ctx.z_zsun,
+                        ctx.z_cloudy,
+                        ctx.model,
+                    );
+                    if ctx.shield_nh_factor > 0.0 && matches!(ion, IonId::HI) && lt < 4.2 {
+                        let shield = ctx.shield_nh_factor * ((4.2 - lt) / 0.7).clamp(0.0, 1.0);
+                        f = (f + shield * (1.0 - f) * 0.65).clamp(0.0, 1.0);
+                    }
+                    ref_fracs[i] = finite_clamp(f, 0.0, 1.0, 0.0);
+                }
+                for group in [&[1usize, 2][..], &[3, 4][..], &[7, 8, 9][..]] {
+                    let s: f64 = group.iter().map(|&idx| ref_fracs[idx]).sum();
+                    if s > 1.0 {
+                        for &idx in group {
+                            ref_fracs[idx] /= s;
+                        }
+                    }
+                }
+                for (i, &exp_f) in ref_fracs.iter().enumerate() {
+                    let got_f = resp.ion_curves[i].fractions[t_idx];
+                    let rel = (got_f - exp_f).abs() / exp_f.abs().max(1.0e-30);
+                    assert!(
+                        rel <= 1.0e-12,
+                        "CLOUDY preset {} ion {} at t_idx={} parity mismatch: got={:.15e} exp={:.15e} rel={:.3e}",
+                        preset.id,
+                        STUDIO_ION_LABELS[i],
+                        t_idx,
+                        got_f,
+                        exp_f,
+                        rel
+                    );
+                }
+            }
         }
     }
 }
