@@ -22,10 +22,12 @@ use cgs_core::gaussian_splat::{
 };
 use cgs_core::packfile::{crc32_ieee, crc32_ieee_update};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// Required file extension for Astro-3DGS splat packs served from `CGS_SPLAT_DIR`.
 pub const SPLAT_PACK_EXTENSION: &str = ".cgs-splat";
@@ -47,6 +49,50 @@ pub const MAX_PREFIX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Chunk size (64 KiB) used for streaming CRC32 verification during status scans.
 const STATUS_CRC_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum number of directory entries inspected in a single `GET /api/splats/status` scan.
+pub const MAX_SPLAT_STATUS_SCAN_ENTRIES: usize = 256;
+
+/// Maximum number of cached `.cgs-splat` metadata entries retained per server.
+const MAX_SPLAT_STATUS_CACHE_ENTRIES: usize = 512;
+
+type SplatCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+/// Metadata-validated cache of verified `.cgs-splat` file status entries keyed by
+/// `(canonical_path, file_len, mtime)` so repeated `GET /api/splats/status` calls do
+/// not re-read or re-hash unchanged pack files.
+#[derive(Debug, Default)]
+pub struct SplatStatusCache {
+    entries: Mutex<HashMap<SplatCacheKey, SplatFileInfo>>,
+}
+
+impl SplatStatusCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &SplatCacheKey) -> Option<SplatFileInfo> {
+        let guard = self.entries.lock().ok()?;
+        guard.get(key).cloned()
+    }
+
+    pub fn insert(&self, key: SplatCacheKey, info: SplatFileInfo) {
+        if let Ok(mut guard) = self.entries.lock() {
+            if guard.len() >= MAX_SPLAT_STATUS_CACHE_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, info);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Canonical response headers returned on successful `GET /api/splats/prefix` responses.
 pub const HEADER_SPLAT_TOTAL: &str = "x-cgs-splat-total";
@@ -98,9 +144,12 @@ pub struct SplatFileInfo {
 }
 
 /// Response payload for `GET /api/splats/status`.
+///
+/// Intentionally omits the raw local `CGS_SPLAT_DIR` filesystem path so server
+/// directory layout is never leaked to HTTP clients.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SplatsStatusResponse {
-    pub splat_dir: Option<String>,
+    pub splat_dir_configured: bool,
     pub splat_dir_exists: bool,
     pub files: Vec<SplatFileInfo>,
     pub file_count: usize,
@@ -298,10 +347,13 @@ fn verify_pack_payload_crc32(
     Ok(())
 }
 
-fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
+fn scan_splat_dir(
+    splat_dir: Option<PathBuf>,
+    cache: &SplatStatusCache,
+) -> SplatsStatusResponse {
     let Some(dir) = splat_dir else {
         return SplatsStatusResponse {
-            splat_dir: None,
+            splat_dir_configured: false,
             splat_dir_exists: false,
             files: Vec::new(),
             file_count: 0,
@@ -311,10 +363,9 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
         };
     };
 
-    let splat_dir_str = dir.to_string_lossy().into_owned();
     let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
         return SplatsStatusResponse {
-            splat_dir: Some(splat_dir_str),
+            splat_dir_configured: true,
             splat_dir_exists: false,
             files: Vec::new(),
             file_count: 0,
@@ -325,7 +376,7 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
     };
     if !canonical_dir.is_dir() {
         return SplatsStatusResponse {
-            splat_dir: Some(splat_dir_str),
+            splat_dir_configured: true,
             splat_dir_exists: false,
             files: Vec::new(),
             file_count: 0,
@@ -337,7 +388,7 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
 
     let Ok(read_dir) = std::fs::read_dir(&canonical_dir) else {
         return SplatsStatusResponse {
-            splat_dir: Some(splat_dir_str),
+            splat_dir_configured: true,
             splat_dir_exists: true,
             files: Vec::new(),
             file_count: 0,
@@ -351,7 +402,7 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
     let mut total_splats: u64 = 0;
     let mut total_size_bytes: u64 = 0;
 
-    for dir_entry in read_dir.flatten() {
+    for dir_entry in read_dir.flatten().take(MAX_SPLAT_STATUS_SCAN_ENTRIES) {
         let os_name = dir_entry.file_name();
         let Some(filename) = os_name.to_str() else {
             continue;
@@ -363,10 +414,21 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
         let Ok(mut file) = open_file_nofollow(&candidate) else {
             continue;
         };
-        let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let meta = file.metadata().ok();
+        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
         total_size_bytes = total_size_bytes.saturating_add(size_bytes);
 
-        match read_splat_pack_header(&mut file, SplatPackLimits::default()) {
+        let cache_key = (candidate, size_bytes, mtime);
+        if let Some(cached) = cache.get(&cache_key) {
+            if cached.valid {
+                total_splats = total_splats.saturating_add(cached.splat_count as u64);
+            }
+            files.push(cached);
+            continue;
+        }
+
+        let info = match read_splat_pack_header(&mut file, SplatPackLimits::default()) {
             Ok(hdr) => {
                 let expected_file_bytes = expected_pack_file_bytes(hdr.splat_count);
                 let payload_check = match expected_file_bytes {
@@ -382,46 +444,45 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
                 };
 
                 match payload_check {
-                    Ok(()) => {
-                        total_splats = total_splats.saturating_add(hdr.splat_count as u64);
-                        files.push(SplatFileInfo {
-                            filename: filename.to_owned(),
-                            splat_count: hdr.splat_count,
-                            size_bytes,
-                            version: hdr.version,
-                            total_weight: hdr.total_weight,
-                            bounding_radius_kpc: hdr.bounding_radius_kpc,
-                            valid: true,
-                            error: None,
-                        });
-                    }
-                    Err(err_msg) => {
-                        files.push(SplatFileInfo {
-                            filename: filename.to_owned(),
-                            splat_count: 0,
-                            size_bytes,
-                            version: hdr.version,
-                            total_weight: 0.0,
-                            bounding_radius_kpc: 0.0,
-                            valid: false,
-                            error: Some(err_msg),
-                        });
-                    }
+                    Ok(()) => SplatFileInfo {
+                        filename: filename.to_owned(),
+                        splat_count: hdr.splat_count,
+                        size_bytes,
+                        version: hdr.version,
+                        total_weight: hdr.total_weight,
+                        bounding_radius_kpc: hdr.bounding_radius_kpc,
+                        valid: true,
+                        error: None,
+                    },
+                    Err(err_msg) => SplatFileInfo {
+                        filename: filename.to_owned(),
+                        splat_count: 0,
+                        size_bytes,
+                        version: hdr.version,
+                        total_weight: 0.0,
+                        bounding_radius_kpc: 0.0,
+                        valid: false,
+                        error: Some(err_msg),
+                    },
                 }
             }
-            Err(err) => {
-                files.push(SplatFileInfo {
-                    filename: filename.to_owned(),
-                    splat_count: 0,
-                    size_bytes,
-                    version: 0,
-                    total_weight: 0.0,
-                    bounding_radius_kpc: 0.0,
-                    valid: false,
-                    error: Some(err.to_string()),
-                });
-            }
+            Err(err) => SplatFileInfo {
+                filename: filename.to_owned(),
+                splat_count: 0,
+                size_bytes,
+                version: 0,
+                total_weight: 0.0,
+                bounding_radius_kpc: 0.0,
+                valid: false,
+                error: Some(err.to_string()),
+            },
+        };
+
+        if info.valid {
+            total_splats = total_splats.saturating_add(info.splat_count as u64);
         }
+        cache.insert(cache_key, info.clone());
+        files.push(info);
     }
 
     files.sort_by(|a, b| a.filename.cmp(&b.filename));
@@ -429,7 +490,7 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
     let ready = files.iter().any(|f| f.valid && f.splat_count > 0);
 
     SplatsStatusResponse {
-        splat_dir: Some(splat_dir_str),
+        splat_dir_configured: true,
         splat_dir_exists: true,
         files,
         file_count,
@@ -441,12 +502,24 @@ fn scan_splat_dir(splat_dir: Option<PathBuf>) -> SplatsStatusResponse {
 
 /// `GET /api/splats/status`
 ///
-/// Inspects the configured `CGS_SPLAT_DIR` (if any) on a blocking worker thread using
-/// `O_NOFOLLOW` and strict `.cgs-splat` filename validation, reporting discovered
-/// Astro-3DGS packs, splat counts, total size, and readiness.
+/// Acquires a bounded concurrency permit, inspects the configured `CGS_SPLAT_DIR`
+/// (if any) on a blocking worker thread using `O_NOFOLLOW`, strict `.cgs-splat`
+/// filename validation, and `(path, len, mtime)` metadata caching, reporting
+/// discovered Astro-3DGS packs, splat counts, total size, and readiness without
+/// exposing the raw local filesystem path.
 pub async fn splats_status_handler(State(state): State<AppState>) -> Response {
+    let permit = match Arc::clone(&state.splats_stream_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return internal_error("splats status semaphore closed"),
+    };
     let splat_dir = state.splat_dir.clone();
-    match tokio::task::spawn_blocking(move || scan_splat_dir(splat_dir)).await {
+    let cache = Arc::clone(&state.splats_status_cache);
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scan_splat_dir(splat_dir, &cache)
+    })
+    .await
+    {
         Ok(status) => {
             let summary = LoadedSplatPackfilesSummary::from_status(&status);
             if let Ok(mut guard) = state.splats_index_summary.write() {
@@ -701,7 +774,7 @@ mod tests {
     #[test]
     fn loaded_packfiles_summary_counts_only_valid_packs() {
         let status = SplatsStatusResponse {
-            splat_dir: Some("/tmp/splats".to_string()),
+            splat_dir_configured: true,
             splat_dir_exists: true,
             files: vec![
                 SplatFileInfo {

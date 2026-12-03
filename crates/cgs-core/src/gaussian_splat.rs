@@ -27,7 +27,7 @@
 //!    64-byte splat records deterministically sorted by descending physical importance,
 //!    bounded safety limits, and `O(k)` prefix streaming via [`read_splat_pack_prefix`].
 
-use crate::packfile::crc32_ieee;
+use crate::packfile::{crc32_ieee, crc32_ieee_update};
 use crate::snapshot::GasSnapshot;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
@@ -183,10 +183,13 @@ impl ProjectedGaussian2D {
     /// Evaluate the normalized 2D Gaussian probability density $G_2(x, y)$ ($\mathrm{kpc}^{-2}$).
     #[inline]
     pub fn evaluate_density(&self, x: f64, y: f64) -> f64 {
+        if !x.is_finite() || !y.is_finite() || !self.norm_2d.is_finite() {
+            return 0.0;
+        }
         let dx = x - self.center[0];
         let dy = y - self.center[1];
         let q = self.inv_xx * dx * dx + 2.0 * self.inv_xy * dx * dy + self.inv_yy * dy * dy;
-        if q > 100.0 {
+        if !q.is_finite() || q > 100.0 {
             return 0.0;
         }
         self.norm_2d * (-0.5 * q).exp()
@@ -561,12 +564,42 @@ fn projected_pixel_bounds_inv(
     inv_dy: f64,
     cutoff: f64,
 ) -> Option<(usize, usize, usize, usize)> {
+    if grid.nx == 0
+        || grid.ny == 0
+        || !inv_dx.is_finite()
+        || !inv_dy.is_finite()
+        || inv_dx <= 0.0
+        || inv_dy <= 0.0
+        || !grid.x_min_kpc.is_finite()
+        || !grid.x_max_kpc.is_finite()
+        || !grid.y_min_kpc.is_finite()
+        || !grid.y_max_kpc.is_finite()
+    {
+        return None;
+    }
+    if !proj.center[0].is_finite()
+        || !proj.center[1].is_finite()
+        || !proj.det.is_finite()
+        || proj.det <= 0.0
+        || !proj.norm_2d.is_finite()
+        || !proj.inv_xx.is_finite()
+        || !proj.inv_xy.is_finite()
+        || !proj.inv_yy.is_finite()
+    {
+        return None;
+    }
     let (half_x, half_y) = proj.bounding_half_extents(cutoff);
+    if !half_x.is_finite() || !half_y.is_finite() {
+        return None;
+    }
 
     let x_lo = proj.center[0] - half_x;
     let x_hi = proj.center[0] + half_x;
     let y_lo = proj.center[1] - half_y;
     let y_hi = proj.center[1] + half_y;
+    if !x_lo.is_finite() || !x_hi.is_finite() || !y_lo.is_finite() || !y_hi.is_finite() {
+        return None;
+    }
 
     if !x_lo.is_finite()
         || !x_hi.is_finite()
@@ -610,9 +643,20 @@ pub fn render_optically_thin_map(
     let mut map = vec![0.0_f64; n_pix];
     let mut input_total_weight = 0.0_f64;
 
-    if n_pix == 0 || dx <= 0.0 || dy <= 0.0 {
+    if n_pix == 0
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || dx <= 0.0
+        || dy <= 0.0
+        || !grid.x_min_kpc.is_finite()
+        || !grid.x_max_kpc.is_finite()
+        || !grid.y_min_kpc.is_finite()
+        || !grid.y_max_kpc.is_finite()
+    {
         for s in splats {
-            input_total_weight += s.weight;
+            if s.weight.is_finite() {
+                input_total_weight += s.weight;
+            }
         }
         return OpticallyThinMapResult {
             nx: grid.nx,
@@ -636,11 +680,19 @@ pub fn render_optically_thin_map(
     };
 
     for splat in splats {
-        input_total_weight += splat.weight;
-        if splat.weight == 0.0 || !splat.weight.is_finite() {
+        if !splat.weight.is_finite() || splat.weight == 0.0 {
             continue;
         }
         let proj = splat.project_orthographic(view_rot);
+        if !proj.center[0].is_finite()
+            || !proj.center[1].is_finite()
+            || !proj.det.is_finite()
+            || proj.det <= 0.0
+            || !proj.norm_2d.is_finite()
+        {
+            continue;
+        }
+        input_total_weight += splat.weight;
         let Some((ix_min, ix_max, iy_min, iy_max)) =
             projected_pixel_bounds_inv(&proj, grid, inv_dx, inv_dy, cutoff)
         else {
@@ -712,7 +764,17 @@ pub fn render_beer_lambert_map(
     let mut transmittance = vec![1.0_f64; n_pix];
     let mut optical_depth = vec![0.0_f64; n_pix];
 
-    if n_pix == 0 || dx <= 0.0 || dy <= 0.0 || splats.is_empty() {
+    if n_pix == 0
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || dx <= 0.0
+        || dy <= 0.0
+        || !grid.x_min_kpc.is_finite()
+        || !grid.x_max_kpc.is_finite()
+        || !grid.y_min_kpc.is_finite()
+        || !grid.y_max_kpc.is_finite()
+        || splats.is_empty()
+    {
         return BeerLambertMapResult {
             nx: grid.nx,
             ny: grid.ny,
@@ -756,6 +818,9 @@ pub fn render_beer_lambert_map(
 
     for (idx, proj, (ix_min, ix_max, iy_min, iy_max)) in projected {
         let splat = &splats[idx];
+        if !splat.opacity_kappa.is_finite() {
+            continue;
+        }
         let w_norm = splat.weight * proj.norm_2d;
         let kappa = (splat.opacity_kappa as f64).max(0.0);
         let is_dust = splat.phase == SplatPhase::Dust;
@@ -1196,24 +1261,53 @@ pub fn read_splat_pack<R: Read>(
     read_splat_pack_with_limits(reader, SplatPackLimits::default())
 }
 
+/// Fixed number of 64-byte splat records streamed per I/O chunk (1024 * 64 = 64 KiB).
+const STREAM_CHUNK_RECORDS: usize = 1024;
+const STREAM_CHUNK_BYTES: usize = STREAM_CHUNK_RECORDS * (SPLAT_RECORD_BYTES as usize);
+
 /// Read and fully verify a `CGSSPLT1` binary pack with custom [`SplatPackLimits`].
 pub fn read_splat_pack_with_limits<R: Read>(
     reader: &mut R,
     limits: SplatPackLimits,
 ) -> Result<(SplatPackHeader, Vec<AstroGaussianSplat>), SplatError> {
     let header = read_header(reader, limits)?;
-    let expected_payload_bytes = (header.splat_count as usize)
+    let total_records = header.splat_count as usize;
+    let _expected_payload_bytes = total_records
         .checked_mul(SPLAT_RECORD_BYTES as usize)
         .ok_or_else(|| SplatError::InvalidSplat("payload size overflow".into()))?;
 
-    let mut payload = vec![0u8; expected_payload_bytes];
-    reader.read_exact(&mut payload).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            SplatError::Truncated("incomplete CGSSPLT1 payload".into())
-        } else {
-            SplatError::Io(e)
+    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut splats = Vec::with_capacity(total_records.min(STREAM_CHUNK_RECORDS));
+    let mut computed_crc = 0u32;
+    let mut remaining = total_records;
+    let mut first_decode_err: Option<SplatError> = None;
+
+    while remaining > 0 {
+        let batch_records = remaining.min(STREAM_CHUNK_RECORDS);
+        let batch_bytes = batch_records * (SPLAT_RECORD_BYTES as usize);
+        reader.read_exact(&mut chunk[..batch_bytes]).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                SplatError::Truncated("incomplete CGSSPLT1 payload".into())
+            } else {
+                SplatError::Io(e)
+            }
+        })?;
+
+        computed_crc = crc32_ieee_update(computed_crc, &chunk[..batch_bytes]);
+        if first_decode_err.is_none() {
+            let (records, _) = chunk[..batch_bytes].as_chunks::<64>();
+            for rec in records {
+                match decode_splat_record(rec) {
+                    Ok(s) => splats.push(s),
+                    Err(e) => {
+                        first_decode_err = Some(e);
+                        break;
+                    }
+                }
+            }
         }
-    })?;
+        remaining -= batch_records;
+    }
 
     // Reject trailing bytes beyond the declared payload.
     let mut extra = [0u8; 1];
@@ -1221,7 +1315,6 @@ pub fn read_splat_pack_with_limits<R: Read>(
         return Err(SplatError::TrailingBytes);
     }
 
-    let computed_crc = crc32_ieee(&payload);
     if computed_crc != header.payload_crc32 {
         return Err(SplatError::PayloadCrcMismatch {
             expected: header.payload_crc32,
@@ -1229,10 +1322,8 @@ pub fn read_splat_pack_with_limits<R: Read>(
         });
     }
 
-    let mut splats = Vec::with_capacity(header.splat_count as usize);
-    let (records, _) = payload.as_chunks::<64>();
-    for rec in records {
-        splats.push(decode_splat_record(rec)?);
+    if let Some(err) = first_decode_err {
+        return Err(err);
     }
 
     Ok((header, splats))
@@ -1258,36 +1349,62 @@ pub fn read_splat_pack_prefix_with_limits<R: Read>(
 ) -> Result<(SplatPackHeader, Vec<AstroGaussianSplat>), SplatError> {
     let header = read_header(reader, limits)?;
     let to_read = max_splats.min(header.splat_count as usize);
-    let prefix_bytes = to_read
+    let _prefix_bytes = to_read
         .checked_mul(SPLAT_RECORD_BYTES as usize)
         .ok_or_else(|| SplatError::InvalidSplat("prefix byte size overflow".into()))?;
 
-    let mut buf = vec![0u8; prefix_bytes];
-    reader.read_exact(&mut buf).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            SplatError::Truncated(format!(
-                "incomplete CGSSPLT1 prefix (requested {to_read} splats)"
-            ))
-        } else {
-            SplatError::Io(e)
-        }
-    })?;
+    let verify_full_crc = to_read == header.splat_count as usize;
+    let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut splats = Vec::with_capacity(to_read.min(STREAM_CHUNK_RECORDS));
+    let mut computed_crc = 0u32;
+    let mut remaining = to_read;
+    let mut first_decode_err: Option<SplatError> = None;
 
-    // If the prefix covers the entire pack, verify payload CRC32 as well.
-    if to_read == header.splat_count as usize {
-        let computed_crc = crc32_ieee(&buf);
-        if computed_crc != header.payload_crc32 {
-            return Err(SplatError::PayloadCrcMismatch {
-                expected: header.payload_crc32,
-                actual: computed_crc,
-            });
+    while remaining > 0 {
+        let batch_records = remaining.min(STREAM_CHUNK_RECORDS);
+        let batch_bytes = batch_records * (SPLAT_RECORD_BYTES as usize);
+        reader.read_exact(&mut chunk[..batch_bytes]).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                SplatError::Truncated(format!(
+                    "incomplete CGSSPLT1 prefix (requested {to_read} splats)"
+                ))
+            } else {
+                SplatError::Io(e)
+            }
+        })?;
+
+        if verify_full_crc {
+            computed_crc = crc32_ieee_update(computed_crc, &chunk[..batch_bytes]);
         }
+        if first_decode_err.is_none() {
+            let (records, _) = chunk[..batch_bytes].as_chunks::<64>();
+            for rec in records {
+                match decode_splat_record(rec) {
+                    Ok(s) => splats.push(s),
+                    Err(e) => {
+                        if verify_full_crc {
+                            first_decode_err = Some(e);
+                            break;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        remaining -= batch_records;
     }
 
-    let mut splats = Vec::with_capacity(to_read);
-    let (records, _) = buf.as_chunks::<64>();
-    for rec in records {
-        splats.push(decode_splat_record(rec)?);
+    // If the prefix covers the entire pack, verify payload CRC32 as well.
+    if verify_full_crc && computed_crc != header.payload_crc32 {
+        return Err(SplatError::PayloadCrcMismatch {
+            expected: header.payload_crc32,
+            actual: computed_crc,
+        });
+    }
+
+    if let Some(err) = first_decode_err {
+        return Err(err);
     }
 
     Ok((header, splats))
@@ -1369,7 +1486,16 @@ pub fn splats_from_snapshot(
     };
 
     let mut out = Vec::with_capacity(n_gas + n_stars);
-    let min_scale = config.min_scale_kpc.max(1.0e-6);
+    let min_scale = if config.min_scale_kpc.is_finite() {
+        config.min_scale_kpc.max(MIN_SCALE_KPC as f32)
+    } else {
+        MIN_SCALE_KPC as f32
+    };
+    let dust_kappa = if config.dust_opacity_kappa.is_finite() {
+        config.dust_opacity_kappa.max(0.0)
+    } else {
+        0.0
+    };
     let max_aniso = config.max_anisotropy.max(1.0) as f64;
     let v_scale = config.shear_v_scale_kms.max(1.0) as f64;
     let hsml_factor = config.hsml_to_sigma.max(1.0e-4);
@@ -1463,7 +1589,7 @@ pub fn splats_from_snapshot(
                     weight: dust_m,
                     temperature_k: temp_k.min(100.0),
                     metallicity_zsun: z_zsun,
-                    opacity_kappa: config.dust_opacity_kappa.max(0.0),
+                    opacity_kappa: dust_kappa,
                     phase: SplatPhase::Dust,
                 });
             }
@@ -1477,8 +1603,13 @@ pub fn splats_from_snapshot(
                 if !pos.iter().all(|v| v.is_finite()) {
                     continue;
                 }
-                let s0 = (stars.hsml_kpc.get(i).copied().unwrap_or(0.2) * hsml_factor)
-                    .max(min_scale);
+                let star_hsml = stars
+                    .hsml_kpc
+                    .get(i)
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.2);
+                let s0 = (star_hsml * hsml_factor).max(min_scale);
                 let weight = stars
                     .mass_msun
                     .get(i)
@@ -1497,6 +1628,7 @@ pub fn splats_from_snapshot(
                     .metallicity_zsun
                     .get(i)
                     .copied()
+                    .filter(|v| v.is_finite())
                     .unwrap_or(1.0)
                     .max(0.0);
                 out.push(AstroGaussianSplat::isotropic(
@@ -2258,9 +2390,19 @@ pub fn build_hierarchical_splat_lod_with_moments(
         } else {
             scratch.clear();
             scratch.extend(slice.iter().map(|&i| splats[i]));
-            if let Ok((merged, m)) = merge_splats_moment_conserving_with_moments(&scratch) {
-                out_splats.push(merged);
-                out_moments.push(m);
+            match merge_splats_moment_conserving_with_moments(&scratch) {
+                Ok((merged, m)) => {
+                    out_splats.push(merged);
+                    out_moments.push(m);
+                }
+                Err(_) => {
+                    for &s in &scratch {
+                        if let Ok(m) = GaussianMoments64::from_splat(&s) {
+                            out_splats.push(s);
+                            out_moments.push(m);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3112,6 +3254,103 @@ mod tests {
                 bl.transmittance[i]
             );
         }
+    }
+
+    #[test]
+    fn test_f02_truncated_50m_splat_bomb_rejects_without_preallocation() {
+        // Construct a valid 40-byte header claiming 50,000,000 splats (3.2 GiB) with 0 payload bytes.
+        let hdr = encode_splat_pack_header(DEFAULT_MAX_SPLAT_COUNT, 0, 1.0, 100.0)
+            .expect("valid header");
+        let err_full = read_splat_pack(&mut Cursor::new(&hdr));
+        assert!(
+            matches!(err_full, Err(SplatError::Truncated(_))),
+            "expected Truncated on 40-byte 50M-splat bomb, got {err_full:?}"
+        );
+        let err_prefix = read_splat_pack_prefix(&mut Cursor::new(&hdr), DEFAULT_MAX_SPLAT_COUNT as usize);
+        assert!(
+            matches!(err_prefix, Err(SplatError::Truncated(_))),
+            "expected Truncated on prefix 50M-splat bomb, got {err_prefix:?}"
+        );
+    }
+
+    #[test]
+    fn test_f04_nan_inf_splats_do_not_poison_2d_maps() {
+        let valid = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.5, 42.0, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let nan_pos = AstroGaussianSplat::isotropic([f32::NAN, 0.0, 0.0], 1.0, 10.0, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let inf_scale = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], f32::INFINITY, 10.0, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let nan_weight = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, f64::NAN, 1e4, 0.5, 0.1, SplatPhase::Gas);
+        let nan_kappa = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, 10.0, 1e4, 0.5, f32::NAN, SplatPhase::Dust);
+
+        let grid = ProjectionGridSpec::centered(16, 16, 10.0);
+        let rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+        let thin_clean = render_optically_thin_map(&[valid], &rot, &grid);
+        let thin_dirty = render_optically_thin_map(&[valid, nan_pos, inf_scale, nan_weight], &rot, &grid);
+        assert!(thin_dirty.input_total_weight.is_finite());
+        assert!((thin_dirty.input_total_weight - 42.0).abs() < 1e-12);
+        assert!(thin_dirty.integrated_weight.is_finite());
+        assert!(thin_dirty.map.iter().all(|v| v.is_finite()));
+        assert!((thin_dirty.map[0] - thin_clean.map[0]).abs() < 1e-12);
+
+        let bl_dirty = render_beer_lambert_map(&[valid, nan_pos, inf_scale, nan_weight, nan_kappa], &rot, &grid);
+        assert!(bl_dirty.intensity.iter().all(|v| v.is_finite()));
+        assert!(bl_dirty.transmittance.iter().all(|v| v.is_finite()));
+        assert!(bl_dirty.optical_depth.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_f07_au_scale_floor_star_inf_filter_and_octree_merge_fallback() {
+        use crate::snapshot::StarParticles;
+
+        let mut snap = GasSnapshot::generate_synthetic_cgm(1, 42);
+        snap.x_kpc = vec![0.0];
+        snap.y_kpc = vec![0.0];
+        snap.z_kpc = vec![0.0];
+        snap.vx_kms = vec![0.0];
+        snap.vy_kms = vec![0.0];
+        snap.vz_kms = vec![0.0];
+        snap.mass_msun = vec![1.0];
+        snap.hsml_kpc = vec![1.0e-8];
+        snap.temp_k = vec![1.0e4];
+        snap.metallicity_zsun = vec![0.5];
+        snap.stars = Some(StarParticles {
+            x_kpc: vec![1.0],
+            y_kpc: vec![2.0],
+            z_kpc: vec![3.0],
+            hsml_kpc: vec![f32::INFINITY],
+            lum_g: vec![1.0],
+            lum_r: vec![1.0],
+            lum_i: vec![1.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![10.0],
+            age_gyr: vec![1.0],
+            metallicity_zsun: vec![f32::INFINITY],
+        });
+
+        let cfg = SnapshotSplatConfig {
+            hsml_to_sigma: 0.5,
+            min_scale_kpc: 5.0e-9, // ~1 AU
+            max_anisotropy: 1.0,
+            include_stars: true,
+            include_dust: false,
+            ..SnapshotSplatConfig::default()
+        };
+        let splats = splats_from_snapshot(&snap, &cfg);
+        assert_eq!(splats.len(), 2);
+        // AU-scale gas splat is not inflated to 1e-6 kpc (206 AU)
+        assert!(splats[0].scale_kpc[0] < 1.0e-7, "AU scale inflated: {}", splats[0].scale_kpc[0]);
+        assert!(splats[0].scale_kpc[0] >= 5.0e-9 * 0.99);
+        // Star with Inf hsml/metallicity produces a valid finite splat
+        splats[1].validate().expect("star splat with Inf inputs must be sanitized");
+
+        // Octree merge error fallback: two splats whose combined f64 weight overflows f64::MAX
+        let huge_a = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, f64::MAX * 0.75, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let huge_b = AstroGaussianSplat::isotropic([0.1, 0.0, 0.0], 1.0, f64::MAX * 0.75, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let (lod_splats, lod_moments) = build_hierarchical_splat_lod_with_moments(&[huge_a, huge_b], 1);
+        assert_eq!(lod_splats.len(), 2, "unmergeable node must preserve children rather than silently dropping mass");
+        assert_eq!(lod_moments.len(), 2);
     }
 
     #[test]

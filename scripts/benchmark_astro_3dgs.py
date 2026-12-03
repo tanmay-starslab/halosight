@@ -1076,7 +1076,7 @@ def compute_image_metrics(reference: np.ndarray, candidate: np.ndarray) -> dict[
 
     mse = float(np.mean(diff * diff))
     peak = float(np.max(reference))
-    if mse <= 0.0:
+    if mse <= 0.0 or peak <= 0.0 or not math.isfinite(mse) or not math.isfinite(peak):
         psnr_db: float | None = None
     else:
         psnr_db = 10.0 * math.log10((peak * peak) / mse)
