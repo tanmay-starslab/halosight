@@ -355,8 +355,8 @@ impl AstroGaussianSplat {
         let sx = (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
         let sy = (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
         let sz = (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
-        let c = (sx * sy * sz).cbrt();
-        self.weight.abs() * (c * c)
+        let cbrt_vol = (sx * sy * sz).cbrt();
+        self.weight.abs() * (cbrt_vol * cbrt_vol)
     }
 
     /// Exact 3D symmetric positive-definite covariance matrix
@@ -396,18 +396,32 @@ impl AstroGaussianSplat {
             self.position_kpc[2] as f64,
         ];
         let p_cam = mat3_mul_vec3(view_rot, pos);
-        let cov3 = self.covariance_3d();
+
+        // Compute marginal 2D covariance directly via u = R^T r0, v = R^T r1:
+        // (r_a^T Sigma_3D r_b) = (R^T r_a)^T diag(s_x^2, s_y^2, s_z^2) (R^T r_b),
+        // skipping full 3x3 covariance materialization and preserving exact SPD symmetry.
+        let r = quat_to_rotation_matrix(self.quat);
+        let sx = (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
+        let sy = (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
+        let sz = (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
+        let d0 = sx * sx;
+        let d1 = sy * sy;
+        let d2 = sz * sz;
 
         let r0 = view_rot[0];
         let r1 = view_rot[1];
-        let cov_r0 = mat3_mul_vec3(&cov3, r0);
-        let cov_r1 = mat3_mul_vec3(&cov3, r1);
+        let u0 = r[0][0] * r0[0] + r[1][0] * r0[1] + r[2][0] * r0[2];
+        let u1 = r[0][1] * r0[0] + r[1][1] * r0[1] + r[2][1] * r0[2];
+        let u2 = r[0][2] * r0[0] + r[1][2] * r0[1] + r[2][2] * r0[2];
+        let v0 = r[0][0] * r1[0] + r[1][0] * r1[1] + r[2][0] * r1[2];
+        let v1 = r[0][1] * r1[0] + r[1][1] * r1[1] + r[2][1] * r1[2];
+        let v2 = r[0][2] * r1[0] + r[1][2] * r1[1] + r[2][2] * r1[2];
 
         let min_var = MIN_SCALE_KPC * MIN_SCALE_KPC;
         let min_det = min_var * min_var;
-        let mut cxx = dot3(r0, cov_r0).max(min_var);
-        let cxy = dot3(r0, cov_r1);
-        let mut cyy = dot3(r1, cov_r1).max(min_var);
+        let mut cxx = (u0 * u0 * d0 + u1 * u1 * d1 + u2 * u2 * d2).max(min_var);
+        let cxy = u0 * v0 * d0 + u1 * v1 * d1 + u2 * v2 * d2;
+        let mut cyy = (v0 * v0 * d0 + v1 * v1 * d1 + v2 * v2 * d2).max(min_var);
 
         let mut det = cxx * cyy - cxy * cxy;
         if !(det.is_finite() && det >= min_det) {
@@ -541,20 +555,21 @@ pub struct BeerLambertMapResult {
 }
 
 /// Compute the inclusive pixel index bounds `(ix_min, ix_max, iy_min, iy_max)` overlapped
-/// by a projected Gaussian within `cutoff_sigma`, returning `None` if completely outside.
+/// by a projected Gaussian within `cutoff`, using precomputed `inv_dx` and `inv_dy`.
 #[inline]
-fn projected_pixel_bounds(
+fn projected_pixel_bounds_inv(
     proj: &ProjectedGaussian2D,
     grid: &ProjectionGridSpec,
-    dx: f64,
-    dy: f64,
+    inv_dx: f64,
+    inv_dy: f64,
+    cutoff: f64,
 ) -> Option<(usize, usize, usize, usize)> {
     if grid.nx == 0
         || grid.ny == 0
-        || !dx.is_finite()
-        || !dy.is_finite()
-        || dx <= 0.0
-        || dy <= 0.0
+        || !inv_dx.is_finite()
+        || !inv_dy.is_finite()
+        || inv_dx <= 0.0
+        || inv_dy <= 0.0
         || !grid.x_min_kpc.is_finite()
         || !grid.x_max_kpc.is_finite()
         || !grid.y_min_kpc.is_finite()
@@ -573,11 +588,6 @@ fn projected_pixel_bounds(
     {
         return None;
     }
-    let cutoff = if grid.cutoff_sigma.is_finite() && grid.cutoff_sigma > 0.0 {
-        grid.cutoff_sigma
-    } else {
-        DEFAULT_CUTOFF_SIGMA
-    };
     let (half_x, half_y) = proj.bounding_half_extents(cutoff);
     if !half_x.is_finite() || !half_y.is_finite() {
         return None;
@@ -603,10 +613,12 @@ fn projected_pixel_bounds(
         return None;
     }
 
-    let ix_min = (((x_lo - grid.x_min_kpc) / dx).floor().max(0.0) as usize).min(grid.nx - 1);
-    let ix_max = (((x_hi - grid.x_min_kpc) / dx).ceil().max(0.0) as usize).min(grid.nx - 1);
-    let iy_min = (((y_lo - grid.y_min_kpc) / dy).floor().max(0.0) as usize).min(grid.ny - 1);
-    let iy_max = (((y_hi - grid.y_min_kpc) / dy).ceil().max(0.0) as usize).min(grid.ny - 1);
+    let max_x = grid.nx - 1;
+    let max_y = grid.ny - 1;
+    let ix_min = (((x_lo - grid.x_min_kpc) * inv_dx).floor().max(0.0) as usize).min(max_x);
+    let ix_max = (((x_hi - grid.x_min_kpc) * inv_dx).ceil().max(0.0) as usize).min(max_x);
+    let iy_min = (((y_lo - grid.y_min_kpc) * inv_dy).floor().max(0.0) as usize).min(max_y);
+    let iy_max = (((y_hi - grid.y_min_kpc) * inv_dy).ceil().max(0.0) as usize).min(max_y);
     if ix_min > ix_max || iy_min > iy_max {
         return None;
     }
@@ -657,9 +669,15 @@ pub fn render_optically_thin_map(
         };
     }
 
-    let x0 = grid.x_min_kpc + 0.5 * dx;
-    let y0 = grid.y_min_kpc + 0.5 * dy;
-    let nx = grid.nx;
+    let inv_dx = 1.0 / dx;
+    let inv_dy = 1.0 / dy;
+    let x_origin = grid.x_min_kpc + 0.5 * dx;
+    let y_origin = grid.y_min_kpc + 0.5 * dy;
+    let cutoff = if grid.cutoff_sigma.is_finite() && grid.cutoff_sigma > 0.0 {
+        grid.cutoff_sigma
+    } else {
+        DEFAULT_CUTOFF_SIGMA
+    };
 
     for splat in splats {
         if !splat.weight.is_finite() || splat.weight == 0.0 {
@@ -675,7 +693,8 @@ pub fn render_optically_thin_map(
             continue;
         }
         input_total_weight += splat.weight;
-        let Some((ix_min, ix_max, iy_min, iy_max)) = projected_pixel_bounds(&proj, grid, dx, dy)
+        let Some((ix_min, ix_max, iy_min, iy_max)) =
+            projected_pixel_bounds_inv(&proj, grid, inv_dx, inv_dy, cutoff)
         else {
             continue;
         };
@@ -686,17 +705,20 @@ pub fn render_optically_thin_map(
         let inv_xx = proj.inv_xx;
         let two_inv_xy = 2.0 * proj.inv_xy;
         let inv_yy = proj.inv_yy;
+        let dx_start = (x_origin + (ix_min as f64) * dx) - cx;
+
         for iy in iy_min..=iy_max {
-            let dy_c = (y0 + (iy as f64) * dy) - cy;
+            let dy_c = (y_origin + (iy as f64) * dy) - cy;
             let q_yy = inv_yy * dy_c * dy_c;
-            let b_row = two_inv_xy * dy_c;
-            let row = &mut map[iy * nx..(iy + 1) * nx];
-            for (ix, cell) in row[ix_min..=ix_max].iter_mut().enumerate() {
-                let dx_c = (x0 + ((ix_min + ix) as f64) * dx) - cx;
-                let q = (inv_xx * dx_c + b_row) * dx_c + q_yy;
+            let b_x = two_inv_xy * dy_c;
+            let row = &mut map[iy * grid.nx + ix_min..=iy * grid.nx + ix_max];
+            let mut dx_c = dx_start;
+            for slot in row.iter_mut() {
+                let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
                 if q.is_finite() && q <= 100.0 {
-                    *cell += w_norm * (-0.5 * q).exp();
+                    *slot += w_norm * (-0.5 * q).exp();
                 }
+                dx_c += dx;
             }
         }
     }
@@ -764,33 +786,42 @@ pub fn render_beer_lambert_map(
         };
     }
 
-    // Project all splats and sort front-to-back by ascending depth_z (deterministic tie-break by index).
-    let mut projected: Vec<(usize, ProjectedGaussian2D)> = splats
-        .iter()
-        .enumerate()
-        .map(|(idx, s)| (idx, s.project_orthographic(view_rot)))
-        .collect();
-    projected.sort_by(|(ia, pa), (ib, pb)| pa.depth_z.total_cmp(&pb.depth_z).then_with(|| ia.cmp(ib)));
+    let inv_dx = 1.0 / dx;
+    let inv_dy = 1.0 / dy;
+    let x_origin = grid.x_min_kpc + 0.5 * dx;
+    let y_origin = grid.y_min_kpc + 0.5 * dy;
+    let cutoff = if grid.cutoff_sigma.is_finite() && grid.cutoff_sigma > 0.0 {
+        grid.cutoff_sigma
+    } else {
+        DEFAULT_CUTOFF_SIGMA
+    };
 
-    let x0 = grid.x_min_kpc + 0.5 * dx;
-    let y0 = grid.y_min_kpc + 0.5 * dy;
-    let nx = grid.nx;
-
-    for (idx, proj) in projected {
-        let splat = &splats[idx];
-        if splat.weight == 0.0 || !splat.weight.is_finite() {
+    // Project, frustum-cull, and skip no-op splats before front-to-back depth sorting.
+    type ProjectedBounded = (usize, ProjectedGaussian2D, (usize, usize, usize, usize));
+    let mut projected: Vec<ProjectedBounded> = Vec::with_capacity(splats.len());
+    for (idx, s) in splats.iter().enumerate() {
+        if s.weight == 0.0 || !s.weight.is_finite() {
             continue;
         }
-        let Some((ix_min, ix_max, iy_min, iy_max)) = projected_pixel_bounds(&proj, grid, dx, dy)
-        else {
+        let kappa = (s.opacity_kappa as f64).max(0.0);
+        if s.phase == SplatPhase::Dust && kappa == 0.0 {
             continue;
-        };
+        }
+        let proj = s.project_orthographic(view_rot);
+        if let Some(bounds) = projected_pixel_bounds_inv(&proj, grid, inv_dx, inv_dy, cutoff) {
+            projected.push((idx, proj, bounds));
+        }
+    }
+    projected.sort_unstable_by(|(ia, pa, _), (ib, pb, _)| {
+        pa.depth_z.total_cmp(&pb.depth_z).then_with(|| ia.cmp(ib))
+    });
 
-        let weight = splat.weight;
+    for (idx, proj, (ix_min, ix_max, iy_min, iy_max)) in projected {
+        let splat = &splats[idx];
         if !splat.opacity_kappa.is_finite() {
             continue;
         }
-        let w_norm = weight * proj.norm_2d;
+        let w_norm = splat.weight * proj.norm_2d;
         let kappa = (splat.opacity_kappa as f64).max(0.0);
         let is_dust = splat.phase == SplatPhase::Dust;
         let cx = proj.center[0];
@@ -798,42 +829,83 @@ pub fn render_beer_lambert_map(
         let inv_xx = proj.inv_xx;
         let two_inv_xy = 2.0 * proj.inv_xy;
         let inv_yy = proj.inv_yy;
+        let dx_start = (x_origin + (ix_min as f64) * dx) - cx;
 
-        for iy in iy_min..=iy_max {
-            let dy_c = (y0 + (iy as f64) * dy) - cy;
-            let q_yy = inv_yy * dy_c * dy_c;
-            let b_row = two_inv_xy * dy_c;
-            let row_offset = iy * nx;
-            for ix in ix_min..=ix_max {
-                let dx_c = (x0 + (ix as f64) * dx) - cx;
-                let q = (inv_xx * dx_c + b_row) * dx_c + q_yy;
-                if !q.is_finite() || q > 100.0 {
-                    continue;
-                }
-                let exp_term = (-0.5 * q).exp();
-                let sigma = w_norm * exp_term;
-                if !sigma.is_finite() || sigma == 0.0 {
-                    continue;
-                }
-                let p_idx = row_offset + ix;
-                let t_curr = transmittance[p_idx];
-                let tau = (kappa * sigma).max(0.0);
-
-                if tau > 0.0 {
-                    let alpha = -(-tau).exp_m1();
-                    if !is_dust {
-                        // Exact uniform-slab self-absorption factor (1 - exp(-tau)) / tau.
-                        let self_abs = if tau < 1.0e-7 {
-                            1.0 - 0.5 * tau + (tau * tau) / 6.0
-                        } else {
-                            alpha / tau
-                        };
-                        intensity[p_idx] += t_curr * sigma * self_abs;
+        if is_dust {
+            // Pure absorber (kappa > 0.0 guaranteed)
+            let kappa_w_norm = kappa * w_norm;
+            for iy in iy_min..=iy_max {
+                let dy_c = (y_origin + (iy as f64) * dy) - cy;
+                let q_yy = inv_yy * dy_c * dy_c;
+                let b_x = two_inv_xy * dy_c;
+                let row_start = iy * grid.nx + ix_min;
+                let row_end = iy * grid.nx + ix_max;
+                let mut dx_c = dx_start;
+                for p_idx in row_start..=row_end {
+                    let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
+                    if q.is_finite() && q <= 100.0 {
+                        let tau = (kappa_w_norm * (-0.5 * q).exp()).max(0.0);
+                        if tau.is_finite() && tau > 0.0 {
+                            let alpha = -(-tau).exp_m1();
+                            transmittance[p_idx] *= 1.0 - alpha;
+                            optical_depth[p_idx] += tau;
+                        }
                     }
-                    transmittance[p_idx] = t_curr * (1.0 - alpha);
-                    optical_depth[p_idx] += tau;
-                } else if !is_dust {
-                    intensity[p_idx] += t_curr * sigma;
+                    dx_c += dx;
+                }
+            }
+        } else if kappa == 0.0 {
+            // Optically thin emitter (tau == 0 everywhere; skip exp_m1 and transmittance updates)
+            for iy in iy_min..=iy_max {
+                let dy_c = (y_origin + (iy as f64) * dy) - cy;
+                let q_yy = inv_yy * dy_c * dy_c;
+                let b_x = two_inv_xy * dy_c;
+                let row_start = iy * grid.nx + ix_min;
+                let row_end = iy * grid.nx + ix_max;
+                let mut dx_c = dx_start;
+                for p_idx in row_start..=row_end {
+                    let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
+                    if q.is_finite() && q <= 100.0 {
+                        let sigma = w_norm * (-0.5 * q).exp();
+                        if sigma.is_finite() && sigma != 0.0 {
+                            intensity[p_idx] += transmittance[p_idx] * sigma;
+                        }
+                    }
+                    dx_c += dx;
+                }
+            }
+        } else {
+            // Self-absorbing emitter (kappa > 0.0)
+            for iy in iy_min..=iy_max {
+                let dy_c = (y_origin + (iy as f64) * dy) - cy;
+                let q_yy = inv_yy * dy_c * dy_c;
+                let b_x = two_inv_xy * dy_c;
+                let row_start = iy * grid.nx + ix_min;
+                let row_end = iy * grid.nx + ix_max;
+                let mut dx_c = dx_start;
+                for p_idx in row_start..=row_end {
+                    let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
+                    if q.is_finite() && q <= 100.0 {
+                        let sigma = w_norm * (-0.5 * q).exp();
+                        if sigma.is_finite() && sigma != 0.0 {
+                            let t_curr = transmittance[p_idx];
+                            let tau = (kappa * sigma).max(0.0);
+                            if tau > 0.0 {
+                                let alpha = -(-tau).exp_m1();
+                                let self_abs = if tau < 1.0e-7 {
+                                    1.0 - 0.5 * tau + (tau * tau) / 6.0
+                                } else {
+                                    alpha / tau
+                                };
+                                intensity[p_idx] += t_curr * sigma * self_abs;
+                                transmittance[p_idx] = t_curr * (1.0 - alpha);
+                                optical_depth[p_idx] += tau;
+                            } else {
+                                intensity[p_idx] += t_curr * sigma;
+                            }
+                        }
+                    }
+                    dx_c += dx;
                 }
             }
         }
@@ -3081,6 +3153,110 @@ mod tests {
     }
 
     #[test]
+    fn wave103d_gaussian_splat_projection_and_render_golden_parity() {
+        let view = rotation_matrix_from_euler_zyx(0.41, -0.27, 0.63);
+        let q1 = quat_from_axis_angle([0.3, -0.7, 0.6], 1.15);
+        let q2 = quat_from_axis_angle([-0.5, 0.4, 0.8], -0.82);
+
+        let splats = vec![
+            AstroGaussianSplat {
+                position_kpc: [-1.2, 0.8, -0.5],
+                scale_kpc: [1.4, 0.7, 0.45],
+                quat: q1,
+                weight: 12.5,
+                opacity_kappa: 0.4,
+                temperature_k: 1.5e4,
+                metallicity_zsun: 0.8,
+                phase: SplatPhase::Dust,
+            },
+            AstroGaussianSplat {
+                position_kpc: [0.4, -0.6, 0.9],
+                scale_kpc: [1.1, 0.9, 0.6],
+                quat: q2,
+                weight: 18.0,
+                opacity_kappa: 0.0,
+                temperature_k: 1.2e5,
+                metallicity_zsun: 0.4,
+                phase: SplatPhase::Gas,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.8, 1.3, 0.2],
+                scale_kpc: [0.85, 1.6, 0.5],
+                quat: q1,
+                weight: 9.0,
+                opacity_kappa: 0.25,
+                temperature_k: 1.0e6,
+                metallicity_zsun: 0.2,
+                phase: SplatPhase::Filament,
+            },
+        ];
+
+        // 1. Verify direct R^T r_a projection matches full 3x3 covariance_3d() reference to <= 1e-12
+        for s in &splats {
+            let proj = s.project_orthographic(&view);
+            let cov3 = s.covariance_3d();
+            let r0 = view[0];
+            let r1 = view[1];
+            let cov_r0 = mat3_mul_vec3(&cov3, r0);
+            let cov_r1 = mat3_mul_vec3(&cov3, r1);
+            let ref_cxx = dot3(r0, cov_r0);
+            let ref_cxy = dot3(r0, cov_r1);
+            let ref_cyy = dot3(r1, cov_r1);
+            assert!((proj.cxx - ref_cxx).abs() / ref_cxx.abs().max(1.0) <= 1e-12);
+            assert!((proj.cxy - ref_cxy).abs() / ref_cxy.abs().max(1.0) <= 1e-12);
+            assert!((proj.cyy - ref_cyy).abs() / ref_cyy.abs().max(1.0) <= 1e-12);
+
+            let sx = s.scale_kpc[0] as f64;
+            let sy = s.scale_kpc[1] as f64;
+            let sz = s.scale_kpc[2] as f64;
+            let ref_imp = s.weight.abs() * (sx * sy * sz).powf(2.0 / 3.0);
+            assert!((s.importance_score() - ref_imp).abs() / ref_imp <= 1e-12);
+        }
+
+        // 2. Verify row-hoisted optically thin renderer matches direct evaluate_density() pixel-by-pixel
+        let grid = ProjectionGridSpec::centered(32, 28, 6.0);
+        let thin = render_optically_thin_map(&splats, &view, &grid);
+        let dx = grid.dx();
+        let dy = grid.dy();
+        let inv_dx = 1.0 / dx;
+        let inv_dy = 1.0 / dy;
+        let mut ref_map = vec![0.0_f64; grid.nx * grid.ny];
+        for s in &splats {
+            let proj = s.project_orthographic(&view);
+            if let Some((ix_min, ix_max, iy_min, iy_max)) =
+                projected_pixel_bounds_inv(&proj, &grid, inv_dx, inv_dy, grid.cutoff_sigma)
+            {
+                for iy in iy_min..=iy_max {
+                    let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
+                    for ix in ix_min..=ix_max {
+                        let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
+                        ref_map[iy * grid.nx + ix] += s.weight * proj.evaluate_density(x, y);
+                    }
+                }
+            }
+        }
+        let max_val = ref_map.iter().copied().fold(1.0_f64, f64::max);
+        for (i, (&got, &expected)) in thin.map.iter().zip(ref_map.iter()).enumerate() {
+            let rel = (got - expected).abs() / max_val;
+            assert!(
+                rel <= 1e-12,
+                "optically thin pixel parity mismatch at i={i}: got={got} expected={expected} rel={rel}"
+            );
+        }
+
+        // 3. Verify Beer-Lambert specialized paths satisfy T = exp(-tau) identically
+        let bl = render_beer_lambert_map(&splats, &view, &grid);
+        for i in 0..(grid.nx * grid.ny) {
+            let expected_t = (-bl.optical_depth[i]).exp();
+            assert!(
+                (bl.transmittance[i] - expected_t).abs() <= 1e-12,
+                "Beer-Lambert T != exp(-tau) at i={i}: T={} exp(-tau)={expected_t}",
+                bl.transmittance[i]
+            );
+        }
+    }
+
+    #[test]
     fn test_f02_truncated_50m_splat_bomb_rejects_without_preallocation() {
         // Construct a valid 40-byte header claiming 50,000,000 splats (3.2 GiB) with 0 payload bytes.
         let hdr = encode_splat_pack_header(DEFAULT_MAX_SPLAT_COUNT, 0, 1.0, 100.0)
@@ -3233,11 +3409,13 @@ mod tests {
         let thin_opt = render_optically_thin_map(&splats, &view_rot, &grid);
         let dx = grid.dx();
         let dy = grid.dy();
+        let inv_dx = 1.0 / dx;
+        let inv_dy = 1.0 / dy;
         let mut thin_ref = vec![0.0_f64; grid.nx * grid.ny];
         for s in &splats {
             let proj = s.project_orthographic(&view_rot);
             if let Some((ix_min, ix_max, iy_min, iy_max)) =
-                projected_pixel_bounds(&proj, &grid, dx, dy)
+                projected_pixel_bounds_inv(&proj, &grid, inv_dx, inv_dy, grid.cutoff_sigma)
             {
                 for iy in iy_min..=iy_max {
                     let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
@@ -3271,7 +3449,7 @@ mod tests {
             let kappa = (s.opacity_kappa as f64).max(0.0);
             let is_dust = s.phase == SplatPhase::Dust;
             if let Some((ix_min, ix_max, iy_min, iy_max)) =
-                projected_pixel_bounds(&proj, &grid, dx, dy)
+                projected_pixel_bounds_inv(&proj, &grid, inv_dx, inv_dy, grid.cutoff_sigma)
             {
                 for iy in iy_min..=iy_max {
                     let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
