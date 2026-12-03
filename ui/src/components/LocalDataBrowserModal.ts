@@ -995,7 +995,7 @@ export class LocalDataBrowserModal {
     if (this.browseData?.truncated) {
       banners.push(`
         <div class="ldb-banner ldb-banner-warn" role="status">
-          <span>Directory listing capped at ${this.browseData.total_entries} entries. Use the filename filter or open a subdirectory to narrow results.</span>
+          <span>Directory listing capped at the first ${this.browseData.total_entries} entries; additional entries are omitted. Open a subdirectory or enter a direct path above to access omitted files.</span>
         </div>
       `);
     }

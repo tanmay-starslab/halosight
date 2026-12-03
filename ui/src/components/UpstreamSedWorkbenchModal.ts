@@ -357,6 +357,7 @@ export class UpstreamSedWorkbenchModal {
   private status: UpstreamSedStatusResponse | null = null;
   private result: UpstreamSedRunResponse | null = null;
   private loadedFileNote = 'Using built-in JWST JADES z=7.3 photometry preset (10 bands)';
+  private filePathInputValue = '';
   private loadingStatus = false;
   private loadingFile = false;
   private runningFit = false;
@@ -376,7 +377,7 @@ export class UpstreamSedWorkbenchModal {
     return this.isOpen;
   }
 
-  public open(): void {
+  public open(options?: { skipAutoRun?: boolean }): void {
     if (this.isOpen) return;
     this.isOpen = true;
     if (!this.el.isConnected) {
@@ -386,7 +387,7 @@ export class UpstreamSedWorkbenchModal {
     this.el.setAttribute('aria-hidden', 'false');
     this.bindEscape();
     void this.fetchStatus();
-    if (!this.result) {
+    if (!options?.skipAutoRun && !this.result) {
       void this.runFit();
     } else {
       this.renderBody();
@@ -394,12 +395,21 @@ export class UpstreamSedWorkbenchModal {
   }
 
   public openWithPath(path: string): void {
-    this.open();
     const trimmed = path.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      this.open();
+      return;
+    }
+    this.filePathInputValue = trimmed;
+    this.result = null;
+    this.open({ skipAutoRun: true });
     const input = this.el.querySelector<HTMLInputElement>('#used-file-path-input');
     if (input) input.value = trimmed;
-    void this.loadLocalPhotometry(trimmed);
+    void this.loadLocalPhotometry(trimmed).then((loaded) => {
+      if (loaded && !this.runningFit) {
+        void this.runFit();
+      }
+    });
   }
 
   public close(): void {
@@ -506,16 +516,18 @@ export class UpstreamSedWorkbenchModal {
     }
   }
 
-  private async loadLocalPhotometry(path: string): Promise<void> {
+  private async loadLocalPhotometry(path: string): Promise<boolean> {
     const trimmed = path.trim();
+    this.filePathInputValue = trimmed;
     if (!trimmed) {
       this.errorMessage = 'Enter a local FITS, CSV, or TSV file path first.';
       this.renderBody();
-      return;
+      return false;
     }
     this.loadingFile = true;
     this.errorMessage = null;
     this.renderBody();
+    let ok = false;
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-sed/load-photometry`, {
         method: 'POST',
@@ -531,12 +543,14 @@ export class UpstreamSedWorkbenchModal {
       this.loadedFileNote = data.summary;
       uisfx.play('click');
       this.opts.onNotify?.('Photometry Loaded', data.summary);
+      ok = true;
     } catch (err) {
       this.errorMessage = err instanceof Error ? err.message : String(err);
     } finally {
       this.loadingFile = false;
       this.renderBody();
     }
+    return ok;
   }
 
   private async runFit(): Promise<void> {
@@ -700,7 +714,7 @@ export class UpstreamSedWorkbenchModal {
           <section style="border-top:1px solid var(--border-subtle,rgba(148,163,184,0.16));padding-top:12px;">
             <h3 style="margin:0 0 8px 0;font-size:12px;text-transform:uppercase;letter-spacing:0.06em;color:var(--text-secondary,#94a3b8);">Step 2: Local Photometry / JWST 1D Loader</h3>
             <div style="display:flex;gap:6px;margin-bottom:8px;">
-              <input id="used-file-path-input" type="text" placeholder="/path/to/jades_phot.csv or x1d.fits" aria-label="Local photometry or JWST 1D FITS path" style="flex:1;padding:6px 8px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#0f1522);color:var(--text-primary,#eef2fa);font-family:${UI_MONO};font-size:11.5px;" />
+              <input id="used-file-path-input" type="text" value="${escapeHtml(this.filePathInputValue)}" placeholder="/path/to/jades_phot.csv or x1d.fits" aria-label="Local photometry or JWST 1D FITS path" style="flex:1;padding:6px 8px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#0f1522);color:var(--text-primary,#eef2fa);font-family:${UI_MONO};font-size:11.5px;" />
               <button type="button" id="used-load-file-btn" data-tooltip="Load path-confined local FITS, CSV, or TSV photometry or 1D spectrum" style="padding:6px 10px;border-radius:8px;border:1px solid var(--accent,#38bdf8);background:rgba(56,189,248,0.16);color:var(--text-primary,#eef2fa);font-size:12px;font-weight:600;cursor:pointer;">${this.loadingFile ? 'Loading...' : 'Load'}</button>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
@@ -823,6 +837,9 @@ export class UpstreamSedWorkbenchModal {
     });
 
     const pathInput = card.querySelector('#used-file-path-input') as HTMLInputElement | null;
+    pathInput?.addEventListener('input', () => {
+      this.filePathInputValue = pathInput.value;
+    });
     card.querySelector('#used-load-file-btn')?.addEventListener('click', () => {
       void this.loadLocalPhotometry(pathInput?.value ?? '');
     });
