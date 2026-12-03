@@ -9,10 +9,10 @@ import {
   fetchTngSimulations,
   fetchTngTree,
   getTngSessionApiKey,
-  isTngSessionOnlyMode,
+  isTngRememberKeyLocally,
   searchTngSubhalos,
+  setTngRememberKeyLocally,
   setTngSessionApiKey,
-  setTngSessionOnlyMode,
   subscribeTngSessionApiKey,
   verifyTngApiKey,
   type CachedTngCutout,
@@ -44,6 +44,7 @@ import {
   formatSalsaLineSummary,
   loadLocalTngSpectra,
   matchesSalsaSightlineContext,
+  normalizeTngLoadMode,
   pollTngArchiveDownload,
   preferredSimulationForConfig,
   resolveActiveCutoutPosForSelection,
@@ -64,6 +65,7 @@ import {
   type TngArchiveDownloadJob,
   type TngLoadedSalsaEvent,
   type TngLoadMode,
+  type TngLoadModeInput,
   type TngSightlineEntry,
   type TngSightlineExportFormat,
   type TngSightlinePickMode,
@@ -144,6 +146,7 @@ const FALLBACK_SEARCH_CATEGORIES: TngSearchCategory[] = [
 
 const FALLBACK_SEARCH_FIELDS: TngSearchFieldSpec[] = [
   { key: 'mass', category: 'masses', label: 'Total Subhalo Mass (log M_tot)', short_label: 'log M_tot', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total bound subhalo mass' },
+  { key: 'mass_log_msun', category: 'masses', label: 'Total Mass in log10(M/Msun) (mass_log_msun)', short_label: 'mass_log_msun', unit: 'log10(M/Msun)', value_kind: 'float', valid_min: 4, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Direct log10(M_tot/Msun) total mass query field' },
   { key: 'mass_stars', category: 'masses', label: 'Stellar Mass (log M*)', short_label: 'log M*', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 10.2, default_max: 11.2, description: 'Total bound stellar mass' },
   { key: 'mass_gas', category: 'masses', label: 'Gas Mass (log M_gas)', short_label: 'log M_gas', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 9.5, default_max: 11.5, description: 'Total bound gas mass' },
   { key: 'mass_dm', category: 'masses', label: 'Dark Matter Mass (log M_DM)', short_label: 'log M_DM', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 5, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total bound DM mass' },
@@ -190,6 +193,7 @@ const FALLBACK_SEARCH_FIELDS: TngSearchFieldSpec[] = [
   { key: 'len_dm', category: 'halo_resolution', label: 'DM Particle Count (N_DM)', short_label: 'N_DM', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e11, default_min: 10000, default_max: null, description: 'DM particle count' },
   { key: 'len_bhs', category: 'halo_resolution', label: 'BH Particle Count (N_BH)', short_label: 'N_BH', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e6, default_min: 1, default_max: null, description: 'BH particle count' },
   { key: 'parent', category: 'halo_resolution', label: 'Subfind Parent Index', short_label: 'Parent', unit: 'index', value_kind: 'int', valid_min: 0, valid_max: 1e9, default_min: 0, default_max: 0, description: 'Subfind parent index' },
+  { key: 'id', category: 'halo_resolution', label: 'Subhalo ID', short_label: 'Subhalo ID', unit: 'index', value_kind: 'int', valid_min: 0, valid_max: 1e8, default_min: 0, default_max: 10000, description: 'Subfind subhalo catalog index' },
 ];
 
 interface ScienceSearchPreset {
@@ -496,7 +500,7 @@ export class TngApiTab {
   private toggleKeyVisBtn!: HTMLButtonElement;
   private verifyKeyBtn!: HTMLButtonElement;
   private clearKeyBtn!: HTMLButtonElement;
-  private sessionOnlyCheckbox!: HTMLInputElement;
+  private rememberKeyCheckbox!: HTMLInputElement;
   private serverKeyBadgeEl!: HTMLElement;
   private keyStatusEl!: HTMLElement;
   private keyVisible = false;
@@ -701,7 +705,7 @@ export class TngApiTab {
                 step="1"
                 value="99"
                 aria-label="Snapshot number 0 to 99"
-                title="Snapshot number (0-99)"
+                data-tooltip="Snapshot number (0-99)"
               />
             </div>
           </label>
@@ -709,7 +713,7 @@ export class TngApiTab {
 
         <div class="tng-key-row">
           <div class="tng-field tng-key-field">
-            <span class="tng-label">TNG API Key <span class="tng-label-sub">(saved in browser localStorage, never logged or exported)</span></span>
+            <span class="tng-label">TNG API Key <span class="tng-label-sub">(saved locally when enabled, never logged or exposed in URLs)</span></span>
             <div class="tng-key-input-wrap">
               <input
                 type="password"
@@ -726,13 +730,13 @@ export class TngApiTab {
                 data-action="tng-toggle-key-vis"
                 aria-label="Show API key"
                 aria-pressed="false"
-                title="Show / Hide API key"
+                data-tooltip="Show / Hide API key"
               >${iconSvg('eye', 14)}</button>
               <button
                 type="button"
                 class="mini-pill-btn tng-test-key-btn"
                 data-action="tng-verify-key"
-                title="Verify API key live against IllustrisTNG Web API"
+                data-tooltip="Verify API key live against IllustrisTNG Web API"
               >
                 ${iconSvg('shield-check', 13)}
                 <span>Test Key</span>
@@ -741,13 +745,13 @@ export class TngApiTab {
                 type="button"
                 class="mini-pill-btn tng-clear-key-btn"
                 data-action="tng-clear-key"
-                title="Forget saved TNG API key from browser storage"
-              >Forget Key</button>
+                data-tooltip="Clear saved TNG API key from browser storage"
+              >Clear saved key</button>
             </div>
           </div>
-          <label class="tng-check-label" title="Keep key in tab sessionStorage only instead of persisting across sessions in localStorage">
-            <input type="checkbox" data-slot="tng-session-only" />
-            <span>Session only</span>
+          <label class="tng-check-label" data-tooltip="Persist your TNG API key across browser sessions in localStorage; uncheck to keep for this tab session only">
+            <input type="checkbox" data-slot="tng-remember-key" checked />
+            <span>Remember key locally</span>
           </label>
         </div>
 
@@ -761,6 +765,7 @@ export class TngApiTab {
           role="tab"
           aria-selected="true"
           data-tng-mode="cutout_only"
+          data-mode-alias="cutout-only"
         >Cutout Only</button>
         <button
           type="button"
@@ -768,6 +773,7 @@ export class TngApiTab {
           role="tab"
           aria-selected="false"
           data-tng-mode="spectra_only"
+          data-mode-alias="spectra-only"
         >Spectra Only</button>
         <button
           type="button"
@@ -775,6 +781,7 @@ export class TngApiTab {
           role="tab"
           aria-selected="false"
           data-tng-mode="cutout_and_spectra"
+          data-mode-alias="both"
         >Cutout + Spectra</button>
       </div>
 
@@ -863,7 +870,7 @@ export class TngApiTab {
               type="button"
               class="mini-pill-btn tng-salsa-archive-btn"
               data-action="tng-salsa-download-archive"
-              title="Download full SALSA HDF5 archive into local SSD cache"
+              data-tooltip="Download full SALSA HDF5 archive into local SSD cache"
             >
               ${iconSvg('download', 12)}
               <span>Download HDF5 Archive</span>
@@ -877,7 +884,7 @@ export class TngApiTab {
               type="button"
               class="mini-pill-btn tng-salsa-archive-btn"
               data-action="tng-salsa-download-integral"
-              title="Download line-of-sight Dispersion Measure (DM) or Faraday Rotation Measure (FRM) HDF5 file"
+              data-tooltip="Download line-of-sight Dispersion Measure (DM) or Faraday Rotation Measure (FRM) HDF5 file"
             >
               ${iconSvg('download', 12)}
               <span>Download DM/FRM</span>
@@ -886,7 +893,7 @@ export class TngApiTab {
               type="button"
               class="mini-pill-btn tng-salsa-archive-btn"
               data-action="tng-salsa-browse-files"
-              title="List live hosted SALSA spectra and DM/FRM integral files from IllustrisTNG API"
+              data-tooltip="List live hosted SALSA spectra and DM/FRM integral files from IllustrisTNG API"
             >
               ${iconSvg('search', 12)}
               <span>Browse Hosted Files</span>
@@ -898,13 +905,13 @@ export class TngApiTab {
               type="button"
               class="mini-pill-btn"
               data-action="tng-salsa-export-csv"
-              title="Export matched sightlines as CSV"
+              data-tooltip="Export matched sightlines as CSV"
             >CSV</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="tng-salsa-export-json"
-              title="Export matched sightlines and summary statistics as JSON"
+              data-tooltip="Export matched sightlines and summary statistics as JSON"
             >JSON</button>
           </div>
         </div>
@@ -970,7 +977,7 @@ export class TngApiTab {
               ${iconSvg('download', 13)}
               <span>Fetch &amp; Open Cutout</span>
             </button>
-            <button type="button" class="mini-pill-btn tng-tree-btn" data-action="tng-fetch-tree" title="Fetch &amp; cache SubLink Main Progenitor Branch (mpb.hdf5)">
+            <button type="button" class="mini-pill-btn tng-tree-btn" data-action="tng-fetch-tree" data-tooltip="Fetch &amp; cache SubLink Main Progenitor Branch (mpb.hdf5)">
               Fetch MPB Tree
             </button>
           </div>
@@ -1046,7 +1053,7 @@ export class TngApiTab {
               <option value="0">No (0)</option>
             </select>
           </label>
-          <button type="button" class="mini-pill-btn tng-add-filter-btn" data-action="tng-add-filter" title="Add or update filter chip">
+          <button type="button" class="mini-pill-btn tng-add-filter-btn" data-action="tng-add-filter" data-tooltip="Add or update filter chip">
             + Add Filter
           </button>
         </div>
@@ -1056,10 +1063,10 @@ export class TngApiTab {
         <div class="tng-search-toolbar">
           <div class="tng-toolbar-left">
             <select class="studio-select tng-select tng-sort-select" data-slot="tng-sort-field" aria-label="Sort results by field"></select>
-            <button type="button" class="mini-pill-btn tng-sort-dir-btn" data-action="tng-sort-dir" title="Toggle sort direction">
+            <button type="button" class="mini-pill-btn tng-sort-dir-btn" data-action="tng-sort-dir" data-tooltip="Toggle sort direction">
               Desc
             </button>
-            <button type="button" class="mini-pill-btn tng-cols-toggle-btn" data-action="tng-cols-toggle" aria-expanded="false" title="Choose visible result columns">
+            <button type="button" class="mini-pill-btn tng-cols-toggle-btn" data-action="tng-cols-toggle" aria-expanded="false" data-tooltip="Choose visible result columns">
               ${iconSvg('sliders', 12)}
               <span>Columns</span>
             </button>
@@ -1097,7 +1104,7 @@ export class TngApiTab {
           <span class="tng-card-title">Cached Local Cutouts (Offline Ready)</span>
           <div class="tng-card-head-right">
             <span class="tng-card-sub mono" data-slot="tng-cached-count">0 cutouts</span>
-            <button type="button" class="hdf5-fs-pill" data-action="tng-refresh-cache" title="Refresh cached cutouts list" aria-label="Refresh cached cutouts">
+            <button type="button" class="hdf5-fs-pill" data-action="tng-refresh-cache" data-tooltip="Refresh cached cutouts list" aria-label="Refresh cached cutouts">
               ${iconSvg('refresh', 12)}
             </button>
           </div>
@@ -1150,7 +1157,7 @@ export class TngApiTab {
     this.toggleKeyVisBtn = this.el.querySelector('[data-action="tng-toggle-key-vis"]')!;
     this.verifyKeyBtn = this.el.querySelector('[data-action="tng-verify-key"]')!;
     this.clearKeyBtn = this.el.querySelector('[data-action="tng-clear-key"]')!;
-    this.sessionOnlyCheckbox = this.el.querySelector('[data-slot="tng-session-only"]')!;
+    this.rememberKeyCheckbox = this.el.querySelector('[data-slot="tng-remember-key"]')!;
     this.serverKeyBadgeEl = this.el.querySelector('[data-slot="tng-server-key-badge"]')!;
     this.keyStatusEl = this.el.querySelector('[data-slot="tng-key-status"]')!;
 
@@ -1380,7 +1387,7 @@ export class TngApiTab {
       if (normalizeInput && raw !== cleaned && (cleaned.length > 0 || raw.trim().length === 0)) {
         this.apiKeyInput.value = cleaned;
       }
-      setTngSessionApiKey(cleaned || raw, !this.sessionOnlyCheckbox.checked);
+      setTngSessionApiKey(cleaned || raw, this.rememberKeyCheckbox.checked);
     };
 
     this.apiKeyInput.addEventListener('input', () => syncApiKey(false));
@@ -1396,8 +1403,8 @@ export class TngApiTab {
       }
     });
 
-    this.sessionOnlyCheckbox.addEventListener('change', () => {
-      setTngSessionOnlyMode(this.sessionOnlyCheckbox.checked);
+    this.rememberKeyCheckbox.addEventListener('change', () => {
+      setTngRememberKeyLocally(this.rememberKeyCheckbox.checked);
       syncApiKey(false);
     });
 
@@ -1405,7 +1412,7 @@ export class TngApiTab {
       uisfx.play('click');
       this.apiKeyInput.value = '';
       clearTngApiKey();
-      this.setKeyStatus('TNG API key forgotten from browser storage.', 'info');
+      this.setKeyStatus('Saved TNG API key cleared from browser storage.', 'info');
     });
 
     this.toggleKeyVisBtn.addEventListener('click', () => {
@@ -1776,7 +1783,7 @@ export class TngApiTab {
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'tng-filter-chip-text';
-      editBtn.title = 'Click to edit this filter in the builder above';
+      editBtn.dataset.tooltip = 'Click to edit this filter in the builder above';
       editBtn.setAttribute('aria-label', `Edit ${spec?.label ?? filter.field} filter`);
       editBtn.innerHTML = this.formatFilterChipHtml(filter);
       editBtn.addEventListener('click', () => {
@@ -1920,7 +1927,7 @@ export class TngApiTab {
   }
 
   private restoreSessionKey(): void {
-    this.sessionOnlyCheckbox.checked = isTngSessionOnlyMode();
+    this.rememberKeyCheckbox.checked = isTngRememberKeyLocally();
     const saved = getTngSessionApiKey();
     if (saved) {
       this.apiKeyInput.value = saved;
@@ -2069,7 +2076,7 @@ export class TngApiTab {
     }
     if (cleaned && raw !== cleaned) {
       this.apiKeyInput.value = cleaned;
-      setTngSessionApiKey(cleaned, !this.sessionOnlyCheckbox.checked);
+      setTngSessionApiKey(cleaned, this.rememberKeyCheckbox.checked);
     }
 
     this.setBusy(true);
@@ -2618,7 +2625,7 @@ export class TngApiTab {
       const mpbBadge = item.has_mpb ? `<span class="tng-mpb-badge">MPB</span>` : '';
       const shaText = item.sha256_short ?? item.meta?.sha256_short ?? null;
       const shaBadge = shaText
-        ? `<span class="tng-sha-badge mono" title="SHA-256 integrity fingerprint">sha:${escapeHtml(shaText)}</span>`
+        ? `<span class="tng-sha-badge mono" data-tooltip="SHA-256 integrity fingerprint">sha:${escapeHtml(shaText)}</span>`
         : '';
       const presetInfo = presetBadgeMeta(
         item.fields_preset ?? item.meta?.fields_preset,
@@ -2631,7 +2638,7 @@ export class TngApiTab {
         !item.sim.endsWith('-Dark') &&
         item.meta?.len_stars !== 0;
       const refetchBtnHtml = showRefetchStars
-        ? `<button type="button" class="tng-refetch-stars-btn" data-action="tng-refetch-stars" title="Re-fetch this cutout with Gas + Stars + BH (Standard preset)">Re-fetch w/ Stars</button>`
+        ? `<button type="button" class="tng-refetch-stars-btn" data-action="tng-refetch-stars" data-tooltip="Re-fetch this cutout with Gas + Stars + BH (Standard preset)">Re-fetch w/ Stars</button>`
         : '';
 
       chip.innerHTML = `
@@ -2646,7 +2653,7 @@ export class TngApiTab {
           <span class="mono tng-cached-size">${escapeHtml(formatBytes(item.size_bytes))}${escapeHtml(mstarBit)}</span>
           ${refetchBtnHtml}
           <button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-open-cached">Load</button>
-          <button type="button" class="tng-delete-cache-btn" data-action="tng-delete-cached" title="Delete cached cutout from local SSD">Delete</button>
+          <button type="button" class="tng-delete-cache-btn" data-action="tng-delete-cached" data-tooltip="Delete cached cutout from local SSD">Delete</button>
         </div>
       `;
 
@@ -2726,13 +2733,14 @@ export class TngApiTab {
   // TNG SALSA Spectra Phase 3 Controls & Handlers
   // ============================================================================
 
-  setLoadMode(mode: TngLoadMode): void {
-    this.loadMode = mode;
-    if (mode === 'cutout_and_spectra') {
+  setLoadMode(mode: TngLoadModeInput): void {
+    const normalized = normalizeTngLoadMode(mode);
+    this.loadMode = normalized;
+    if (normalized === 'cutout_and_spectra') {
       this.salsaPickMode = 'nearest';
       this.salsaPickModeSelect.value = 'nearest';
       this.salsaRayIndexWrapEl.hidden = true;
-    } else if (mode === 'spectra_only' && this.salsaPickMode === 'nearest') {
+    } else if (normalized === 'spectra_only' && this.salsaPickMode === 'nearest') {
       this.salsaPickMode = 'index';
       this.salsaPickModeSelect.value = 'index';
       this.salsaRayIndexWrapEl.hidden = false;
@@ -3422,7 +3430,7 @@ export class TngApiTab {
           : `z=${file.z_tag} | ${file.config} | ${file.instrument} | ${file.ion}`;
         const badge = file.cached_locally ? ' [SSD]' : '';
         row.textContent = `${label}${badge}`;
-        row.title = file.filename;
+        row.dataset.tooltip = file.filename;
         row.addEventListener('click', () => {
           uisfx.play('select');
           if (Array.from(this.simSelect.options).some((o) => o.value === file.sim)) {

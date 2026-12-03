@@ -158,6 +158,19 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         description: "Total bound subhalo mass across all particle types",
     },
     TngSearchFieldSpec {
+        key: "mass_log_msun",
+        category: "masses",
+        label: "Total Mass in log10(M/Msun) (mass_log_msun)",
+        short_label: "mass_log_msun",
+        unit: "log10(M/Msun)",
+        value_kind: "float",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(11.5),
+        default_max: Some(13.0),
+        description: "Direct log10(M_tot/Msun) total subhalo mass query field on tng-project.org",
+    },
+    TngSearchFieldSpec {
         key: "mass_stars",
         category: "masses",
         label: "Stellar Mass (log M*)",
@@ -759,6 +772,19 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         default_min: Some(0.0),
         default_max: Some(0.0),
         description: "Subfind hierarchy parent index (0 for primary subhalo)",
+    },
+    TngSearchFieldSpec {
+        key: "id",
+        category: "halo_resolution",
+        label: "Subhalo ID",
+        short_label: "Subhalo ID",
+        unit: "index",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: MAX_SUBHALO_ID as f64,
+        default_min: Some(0.0),
+        default_max: Some(10000.0),
+        description: "Subfind subhalo catalog index (exact match or range)",
     },
 ];
 
@@ -2355,6 +2381,99 @@ async fn tng_get_following_redirects(
         StatusCode::BAD_GATEWAY,
         "Too many upstream redirects from IllustrisTNG API".to_string(),
     ))
+}
+
+/// Structured classification of upstream IllustrisTNG HTTP status codes
+/// for actionable user diagnostics and retry/backoff decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TngHttpErrorClassification {
+    pub status: u16,
+    pub category: &'static str,
+    pub retryable: bool,
+    pub user_message: &'static str,
+    pub diagnostic_hint: &'static str,
+}
+
+/// Classify an upstream IllustrisTNG HTTP error status (including 403, 404, 503, 504)
+/// into a deterministic category, retryability flag, and actionable user guidance.
+pub fn classify_tng_http_status(
+    status: StatusCode,
+    hop: usize,
+    is_cutout: bool,
+) -> TngHttpErrorClassification {
+    match status.as_u16() {
+        401 => TngHttpErrorClassification {
+            status: 401,
+            category: "auth_unauthorized",
+            retryable: false,
+            user_message: "IllustrisTNG API rejected authentication (HTTP 401 Unauthorized).",
+            diagnostic_hint: "Verify your TNG API key at tng-project.org/users/profile/ using Test Key or paste a fresh key.",
+        },
+        403 if hop > 0 => TngHttpErrorClassification {
+            status: 403,
+            category: "cutout_worker_forbidden",
+            retryable: true,
+            user_message: "IllustrisTNG redirect/data worker returned HTTP 403 Forbidden (possible signed-token expiry or worker rate limit).",
+            diagnostic_hint: "Retry shortly or switch to 'CGM Minimal' to reduce cutout worker load.",
+        },
+        403 => TngHttpErrorClassification {
+            status: 403,
+            category: "auth_forbidden",
+            retryable: false,
+            user_message: "IllustrisTNG API denied access (HTTP 403 Forbidden).",
+            diagnostic_hint: "Confirm your TNG API key is valid and authorized for this simulation at tng-project.org/users/profile/.",
+        },
+        404 => TngHttpErrorClassification {
+            status: 404,
+            category: "not_found",
+            retryable: false,
+            user_message: "Requested IllustrisTNG resource was not found (HTTP 404).",
+            diagnostic_hint: "Check that the Simulation, Snapshot (0-99), Subhalo ID, and requested fields exist in this snapshot.",
+        },
+        429 => TngHttpErrorClassification {
+            status: 429,
+            category: "rate_limited",
+            retryable: true,
+            user_message: "IllustrisTNG API rate limit reached (HTTP 429 Too Many Requests).",
+            diagnostic_hint: "Automatic backoff retry will re-attempt; reduce concurrent batch fetches if this persists.",
+        },
+        503 => TngHttpErrorClassification {
+            status: 503,
+            category: "service_unavailable",
+            retryable: true,
+            user_message: "IllustrisTNG upstream service is temporarily unavailable (HTTP 503).",
+            diagnostic_hint: if is_cutout {
+                "Retry shortly, switch to 'CGM Minimal' (~4x smaller cutout), or reopen a cached cutout from local SSD."
+            } else {
+                "IllustrisTNG Web API is temporarily overloaded or under maintenance; retry shortly."
+            },
+        },
+        504 => TngHttpErrorClassification {
+            status: 504,
+            category: "gateway_timeout",
+            retryable: true,
+            user_message: "IllustrisTNG upstream gateway timed out (HTTP 504).",
+            diagnostic_hint: if is_cutout {
+                "Upstream EU mirror (data-eu.tng-project.org) timed out; switch to 'CGM Minimal' (~4x smaller cutout) and retry."
+            } else {
+                "Upstream TNG API gateway timed out; narrow your search filters or retry shortly."
+            },
+        },
+        502 => TngHttpErrorClassification {
+            status: 502,
+            category: "bad_gateway",
+            retryable: true,
+            user_message: "IllustrisTNG upstream returned HTTP 502 Bad Gateway.",
+            diagnostic_hint: "Transient upstream gateway error; retry shortly.",
+        },
+        other => TngHttpErrorClassification {
+            status: other,
+            category: "upstream_error",
+            retryable: false,
+            user_message: "IllustrisTNG upstream service returned an unexpected HTTP error.",
+            diagnostic_hint: "Check TNG API status and request parameters, then retry.",
+        },
+    }
 }
 
 fn backoff_duration_with_jitter(base_delay_ms: u64) -> Duration {
@@ -7172,5 +7291,191 @@ mod tests {
             err.to_string().contains("blocked") || err.is_connect(),
             "expected DNS/connect block, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_build_search_query_pairs_all_14_multifield_filters() {
+        let req = TngSearchRequest {
+            sim: "TNG50-1".to_string(),
+            snap: 99,
+            filters: vec![
+                TngSearchFilter {
+                    field: "mass_log_msun".to_string(),
+                    min: Some(11.5),
+                    max: Some(12.8),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "mass_stars".to_string(),
+                    min: Some(10.2),
+                    max: Some(11.0),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "mass_gas".to_string(),
+                    min: Some(9.5),
+                    max: None,
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "mass_dm".to_string(),
+                    min: Some(11.0),
+                    max: None,
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "sfr".to_string(),
+                    min: Some(0.5),
+                    max: Some(10.0),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "halfmassrad".to_string(),
+                    min: Some(15.0),
+                    max: Some(180.0),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "halfmassrad_stars".to_string(),
+                    min: Some(2.0),
+                    max: Some(12.0),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "vmax".to_string(),
+                    min: Some(150.0),
+                    max: Some(260.0),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "veldisp".to_string(),
+                    min: Some(90.0),
+                    max: Some(220.0),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "gasmetallicity".to_string(),
+                    min: Some(0.005),
+                    max: Some(0.03),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "starmetallicity".to_string(),
+                    min: Some(0.008),
+                    max: Some(0.035),
+                    eq: None,
+                },
+                TngSearchFilter {
+                    field: "primary_flag".to_string(),
+                    min: None,
+                    max: None,
+                    eq: Some("1".to_string()),
+                },
+                TngSearchFilter {
+                    field: "subhaloflag".to_string(),
+                    min: None,
+                    max: None,
+                    eq: Some("true".to_string()),
+                },
+                TngSearchFilter {
+                    field: "id".to_string(),
+                    min: Some(100.0),
+                    max: Some(500000.0),
+                    eq: None,
+                },
+            ],
+            order_by: Some("-mass_log_msun".to_string()),
+            limit: Some(25),
+            offset: Some(10),
+            log_mstar_min: None,
+            log_mstar_max: None,
+            sfr_min: None,
+            sfr_max: None,
+            log_mbh_min: None,
+            primary_only: None,
+        };
+
+        let pairs = build_search_query_pairs(&req).expect("all 14 multi-field filters must validate");
+        let map: BTreeMap<String, String> = pairs.into_iter().collect();
+
+        assert_eq!(map.get("limit").map(String::as_str), Some("25"));
+        assert_eq!(map.get("offset").map(String::as_str), Some("10"));
+        assert_eq!(map.get("order_by").map(String::as_str), Some("-mass_log_msun"));
+        assert_eq!(map.get("mass_log_msun__gt").map(String::as_str), Some("11.500000"));
+        assert_eq!(map.get("mass_log_msun__lt").map(String::as_str), Some("12.800000"));
+        assert!(map.contains_key("mass_stars__gt"));
+        assert!(map.contains_key("mass_stars__lt"));
+        assert!(map.contains_key("mass_gas__gt"));
+        assert!(map.contains_key("mass_dm__gt"));
+        assert_eq!(map.get("sfr__gt").map(String::as_str), Some("0.500000"));
+        assert_eq!(map.get("sfr__lt").map(String::as_str), Some("10.000000"));
+        assert_eq!(map.get("halfmassrad__gt").map(String::as_str), Some("15.000000"));
+        assert_eq!(map.get("halfmassrad_stars__lt").map(String::as_str), Some("12.000000"));
+        assert_eq!(map.get("vmax__gt").map(String::as_str), Some("150.000000"));
+        assert_eq!(map.get("veldisp__lt").map(String::as_str), Some("220.000000"));
+        assert_eq!(map.get("gasmetallicity__gt").map(String::as_str), Some("0.005000"));
+        assert_eq!(map.get("starmetallicity__lt").map(String::as_str), Some("0.035000"));
+        assert_eq!(map.get("primary_flag").map(String::as_str), Some("1"));
+        assert_eq!(map.get("subhaloflag").map(String::as_str), Some("1"));
+        assert_eq!(map.get("id__gte").map(String::as_str), Some("100"));
+        assert_eq!(map.get("id__lte").map(String::as_str), Some("500000"));
+
+        // Exact ID equality also serializes cleanly
+        let exact_id_req = TngSearchRequest {
+            sim: "TNG50-1".to_string(),
+            snap: 99,
+            filters: vec![TngSearchFilter {
+                field: "id".to_string(),
+                min: None,
+                max: None,
+                eq: Some("488530".to_string()),
+            }],
+            order_by: Some("id".to_string()),
+            limit: None,
+            offset: None,
+            log_mstar_min: None,
+            log_mstar_max: None,
+            sfr_min: None,
+            sfr_max: None,
+            log_mbh_min: None,
+            primary_only: None,
+        };
+        let exact_pairs: BTreeMap<String, String> = build_search_query_pairs(&exact_id_req)
+            .expect("exact id filter must validate")
+            .into_iter()
+            .collect();
+        assert_eq!(exact_pairs.get("id").map(String::as_str), Some("488530"));
+        assert_eq!(exact_pairs.get("order_by").map(String::as_str), Some("id"));
+    }
+
+    #[test]
+    fn test_classify_tng_http_status_403_404_503_504() {
+        let c403_hop0 = classify_tng_http_status(StatusCode::FORBIDDEN, 0, true);
+        assert_eq!(c403_hop0.status, 403);
+        assert_eq!(c403_hop0.category, "auth_forbidden");
+        assert!(!c403_hop0.retryable);
+        assert!(c403_hop0.diagnostic_hint.contains("tng-project.org"));
+
+        let c403_hop1 = classify_tng_http_status(StatusCode::FORBIDDEN, 1, true);
+        assert_eq!(c403_hop1.category, "cutout_worker_forbidden");
+        assert!(c403_hop1.retryable);
+
+        let c404 = classify_tng_http_status(StatusCode::NOT_FOUND, 0, false);
+        assert_eq!(c404.status, 404);
+        assert_eq!(c404.category, "not_found");
+        assert!(!c404.retryable);
+        assert!(c404.diagnostic_hint.contains("Simulation"));
+
+        let c503 = classify_tng_http_status(StatusCode::SERVICE_UNAVAILABLE, 0, true);
+        assert_eq!(c503.status, 503);
+        assert_eq!(c503.category, "service_unavailable");
+        assert!(c503.retryable);
+        assert!(c503.diagnostic_hint.contains("CGM Minimal"));
+
+        let c504 = classify_tng_http_status(StatusCode::GATEWAY_TIMEOUT, 0, true);
+        assert_eq!(c504.status, 504);
+        assert_eq!(c504.category, "gateway_timeout");
+        assert!(c504.retryable);
+        assert!(c504.diagnostic_hint.contains("data-eu.tng-project.org"));
     }
 }
