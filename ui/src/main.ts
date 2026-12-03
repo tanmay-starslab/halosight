@@ -447,13 +447,11 @@ function createToastController(root: HTMLElement): (message: string, sub?: strin
 
   let hideTimer: number | null = null;
   let toastCssLoaded = false;
-  return (message: string, sub?: string) => {
-    if (!toastCssLoaded) {
-      toastCssLoaded = true;
-      void import('./styles/cgs-toast.css').catch(() => {
-        toastCssLoaded = false;
-      });
-    }
+  let toastCssPromise: Promise<void> | null = null;
+  let toastSeq = 0;
+
+  const showNow = (seq: number, message: string, sub?: string) => {
+    if (seq !== toastSeq) return;
     toastEl.innerHTML = '';
     const dot = document.createElement('span');
     dot.className = 'cgs-toast-dot';
@@ -475,6 +473,28 @@ function createToastController(root: HTMLElement): (message: string, sub?: strin
       toastEl.classList.remove('visible');
       hideTimer = null;
     }, 2400);
+  };
+
+  return (message: string, sub?: string) => {
+    const seq = ++toastSeq;
+    if (toastCssLoaded) {
+      showNow(seq, message, sub);
+      return;
+    }
+    if (!toastCssPromise) {
+      toastCssPromise = import('./styles/cgs-toast.css')
+        .then(() => {
+          toastCssLoaded = true;
+          toastCssPromise = null;
+        })
+        .catch(() => {
+          toastCssLoaded = false;
+          toastCssPromise = null;
+        });
+    }
+    void toastCssPromise.then(() => {
+      showNow(seq, message, sub);
+    });
   };
 }
 

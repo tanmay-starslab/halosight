@@ -11,10 +11,6 @@
   background: var(--bg-canvas);
 }
 
-.rail-shortcuts-customizer[hidden] {
-  display: none;
-}
-
 .rail-shortcuts-search {
   height: 28px;
   font-size: 11.5px;

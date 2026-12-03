@@ -295,13 +295,23 @@ export class UnifiedTooltipController {
   private showTimer: ReturnType<typeof setTimeout> | null = null;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private tooltipCssLoaded = false;
+  private tooltipCssPromise: Promise<void> | null = null;
 
   private ensureTooltipCss(): void {
-    if (this.tooltipCssLoaded) return;
-    this.tooltipCssLoaded = true;
-    void import('../styles/unified-tooltip.css').catch(() => {
-      this.tooltipCssLoaded = false;
-    });
+    if (this.tooltipCssLoaded || this.tooltipCssPromise) return;
+    const loadPromise = import('../styles/unified-tooltip.css')
+      .then(() => {
+        this.tooltipCssLoaded = true;
+        this.tooltipCssPromise = null;
+        if (this.visible && this.activeAnchor && this.activeAnchor.isConnected) {
+          this.renderForAnchor(this.activeAnchor);
+        }
+      })
+      .catch(() => {
+        this.tooltipCssLoaded = false;
+        this.tooltipCssPromise = null;
+      });
+    this.tooltipCssPromise = loadPromise;
   }
   private installed = false;
   private lastPointerDownAt = 0;
