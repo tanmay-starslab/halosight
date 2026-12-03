@@ -570,14 +570,15 @@ impl Cosmo {
         let mut sum = 0.0;
         for i in 1..=n {
             let ap = (i as f64 - 0.5) * da;
-            let ez = (self.omega_m / ap.powi(3) + self.omega_lambda).sqrt();
-            let denom = (ap * ez).powi(3);
+            // a' * E(a') = sqrt(Omega_m / a' + Omega_Lambda * a'^2)
+            let ap_ez = (self.omega_m / ap + self.omega_lambda * ap * ap).sqrt();
+            let denom = ap_ez * ap_ez * ap_ez;
             if denom > 0.0 && denom.is_finite() {
-                sum += da / denom;
+                sum += 1.0 / denom;
             }
         }
-        let ez_a = (self.omega_m / a.powi(3) + self.omega_lambda).sqrt();
-        2.5 * self.omega_m * ez_a * sum
+        let ez_a = (self.omega_m / (a * a * a) + self.omega_lambda).sqrt();
+        2.5 * self.omega_m * ez_a * (sum * da)
     }
 
     fn growth_factor(&self, z: f64) -> f64 {
@@ -623,27 +624,34 @@ impl Cosmo {
         let k_mpc = k_h_mpc * self.h;
         let q = k_mpc * p.inv_13_41_k_eq;
 
-        let t0_tilde = |q_val: f64, a_c: f64, b_c: f64| -> f64 {
-            let c_val = 14.2 / a_c + 386.0 / (1.0 + 69.9 * q_val.powf(1.08));
-            let l_val = (std::f64::consts::E + 1.8 * b_c * q_val).ln();
-            l_val / (l_val + c_val * q_val * q_val)
-        };
+        // Share q^2, q^1.08 term, and ln(e + 1.8 * beta_c * q) across all three T0_tilde evaluations.
+        let q2 = q * q;
+        let c_common = 386.0 / (1.0 + 69.9 * q.powf(1.08));
+        let l_bc = (std::f64::consts::E + 1.8 * p.beta_c * q).ln();
+        let t0_1_bc = l_bc / (l_bc + (14.2 + c_common) * q2);
+        let t0_ac_bc = l_bc / (l_bc + (14.2 / p.alpha_c + c_common) * q2);
+        let l_1 = (std::f64::consts::E + 1.8 * q).ln();
+        let t0_1_1 = l_1 / (l_1 + (14.2 + c_common) * q2);
 
         let ks = k_mpc * p.s_bao;
-        let f_weight = 1.0 / (1.0 + (ks / 5.4).powi(4));
-        let t_c =
-            f_weight * t0_tilde(q, 1.0, p.beta_c) + (1.0 - f_weight) * t0_tilde(q, p.alpha_c, p.beta_c);
+        let ks_54 = ks * (1.0 / 5.4);
+        let ks_54_2 = ks_54 * ks_54;
+        let f_weight = 1.0 / (1.0 + ks_54_2 * ks_54_2);
+        let t_c = f_weight * t0_1_bc + (1.0 - f_weight) * t0_ac_bc;
 
-        let ks_safe = ks.max(1e-8);
-        let s_tilde = p.s_bao / (1.0 + (p.beta_node / ks_safe).powi(3)).cbrt();
+        let inv_ks_safe = 1.0 / ks.max(1e-8);
+        let bn_over_ks = p.beta_node * inv_ks_safe;
+        let s_tilde = p.s_bao / (1.0 + bn_over_ks * bn_over_ks * bn_over_ks).cbrt();
         let ks_tilde = k_mpc * s_tilde;
         let j0 = if ks_tilde < 1e-4 {
-            1.0 - ks_tilde * ks_tilde / 6.0
+            1.0 - ks_tilde * ks_tilde * (1.0 / 6.0)
         } else {
             ks_tilde.sin() / ks_tilde
         };
-        let t_b = (t0_tilde(q, 1.0, 1.0) / (1.0 + (ks / 5.2).powi(2))
-            + p.alpha_b / (1.0 + (p.beta_b / ks_safe).powi(3))
+        let ks_52 = ks * (1.0 / 5.2);
+        let bb_over_ks = p.beta_b * inv_ks_safe;
+        let t_b = (t0_1_1 / (1.0 + ks_52 * ks_52)
+            + p.alpha_b / (1.0 + bb_over_ks * bb_over_ks * bb_over_ks)
                 * (-(k_mpc * p.inv_k_silk).powf(1.4)).exp())
             * j0;
 
@@ -1350,14 +1358,21 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let n_pts = cfg.grid_points;
 
     // 1. Linear Matter Power Spectrum P(k, z) over log10(k) in [-3.0, 1.5]
+    let inv_n_minus_1 = 1.0 / (n_pts.saturating_sub(1).max(1) as f64);
+    let d_z_sq = d_z * d_z;
+    let inv_2pi2 = 1.0 / (2.0 * PI * PI);
     let mut power_spectrum = Vec::with_capacity(n_pts);
     for i in 0..n_pts {
-        let frac = i as f64 / (n_pts.saturating_sub(1).max(1) as f64);
+        let frac = i as f64 * inv_n_minus_1;
         let log10_k = -3.0 + 4.5 * frac;
-        let k = 10.0_f64.powf(log10_k);
-        let pk_z = (cosmo.pk_z0(k, cfg.include_bao) * d_z * d_z).max(1e-30);
-        let pk_nw_z = (cosmo.pk_z0(k, false) * d_z * d_z).max(1e-30);
-        let delta2_k = k * k * k * pk_z / (2.0 * PI * PI);
+        let k = (log10_k * std::f64::consts::LN_10).exp();
+        let pk_nw_z = (cosmo.pk_z0(k, false) * d_z_sq).max(1e-30);
+        let pk_z = if cfg.include_bao {
+            (cosmo.pk_z0(k, true) * d_z_sq).max(1e-30)
+        } else {
+            pk_nw_z
+        };
+        let delta2_k = k * k * k * pk_z * inv_2pi2;
         power_spectrum.push(PowerSpectrumPoint {
             k_h_mpc: k,
             log10_k,
@@ -1371,8 +1386,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     // 2. Halo Mass Function dn/dlnM & Concentration-Mass c(M, z) over log10(M) in [10.0, 15.5]
     let logm_min = 10.0;
     let logm_max = 15.5;
-    let inv_n_minus_1 = 1.0 / (n_pts.saturating_sub(1).max(1) as f64);
-    let dlnm = ((logm_max - logm_min) * inv_n_minus_1) * 10.0_f64.ln();
+    let dlnm = ((logm_max - logm_min) * inv_n_minus_1) * std::f64::consts::LN_10;
 
     // Hoist redshift- and overdensity-only HMF/concentration constants outside the mass-bin loop
     let tinker_precomp = Tinker08Precomp::new(z, delta_m);
@@ -1523,9 +1537,11 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
 
     // Einasto shape parameter alpha_E(nu) (Gao et al. 2008) & mass normalization
     let einasto_alpha = (0.155 + 0.0095 * target_nu * target_nu).clamp(0.10, 0.40);
+    let inv_rs = 1.0 / rs_kpc_h;
+    let neg_2_over_alpha = -2.0 / einasto_alpha;
     let ein_raw = |r_kpc: f64| -> f64 {
-        let x = (r_kpc / rs_kpc_h).max(1e-6);
-        ((-2.0 / einasto_alpha) * (x.powf(einasto_alpha) - 1.0)).exp()
+        let x = (r_kpc * inv_rs).max(1e-6);
+        (neg_2_over_alpha * (x.powf(einasto_alpha) - 1.0)).exp()
     };
     // Normalize Einasto so M_Ein(<R200c) == target_m200c (matching NFW)
     let ein_int_steps = 160usize;
@@ -1533,31 +1549,43 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let lnr_min = (1.0e-3 * r200c_kpc_h).ln();
     let lnr_max = r200c_kpc_h.ln();
     let dlnr_ein = (lnr_max - lnr_min) / (ein_int_steps as f64);
+    let step_r = dlnr_ein.exp();
+    let step_r_alpha = (dlnr_ein * einasto_alpha).exp();
+    let x_min_alpha = 1e-6_f64.powf(einasto_alpha);
+    let mut r_cur = lnr_min.exp();
+    let mut x_alpha_cur = (r_cur * inv_rs).powf(einasto_alpha);
     for i in 0..=ein_int_steps {
-        let r = (lnr_min + i as f64 * dlnr_ein).exp();
         let w = if i == 0 || i == ein_int_steps { 0.5 } else { 1.0 };
-        ein_m_int += w * 4.0 * PI * r * r * r * ein_raw(r) * dlnr_ein;
+        let ein_v = (neg_2_over_alpha * (x_alpha_cur.max(x_min_alpha) - 1.0)).exp();
+        ein_m_int += w * r_cur * r_cur * r_cur * ein_v;
+        r_cur *= step_r;
+        x_alpha_cur *= step_r_alpha;
     }
+    ein_m_int *= 4.0 * PI * dlnr_ein;
     let rho_s_einasto = target_m200c / ein_m_int.max(1e-30);
 
     // DK14 profile parameters (Diemer & Kravtsov 2014) coupled to R_sp
     let rho_m_z_kpc = rho_m_z * 1.0e-9; // (h^-1 Msun) / (h^-1 kpc)^3
     let rt_kpc_h = (r_sp_over_r200m * 1.08 * r200m_kpc_h).max(0.35 * r200m_kpc_h);
+    let inv_rt = 1.0 / rt_kpc_h;
+    let inv_5r200m = 1.0 / (5.0 * r200m_kpc_h);
     let dk14_beta = 6.0;
     let dk14_gamma = (4.0 + 1.2 * cfg.gamma_accretion).clamp(4.0, 9.5);
+    let neg_gamma_over_beta = -dk14_gamma / dk14_beta;
     let dk14_be = (1.5 * (1.0 + 0.15 * target_nu)).clamp(0.8, 3.5);
-    let dk14_se = 1.5;
 
     let rho_nfw_fn = |r_kpc: f64| -> f64 {
-        let x = (r_kpc / rs_kpc_h).max(1e-6);
-        (rho_s_nfw / (x * (1.0 + x).powi(2))).max(1e-30)
+        let x = (r_kpc * inv_rs).max(1e-6);
+        let xp1 = 1.0 + x;
+        (rho_s_nfw / (x * xp1 * xp1)).max(1e-30)
     };
-    let rho_ein_fn = |r_kpc: f64| -> f64 { (rho_s_einasto * ein_raw(r_kpc)).max(1e-30) };
-    let rho_dk14_fn = |r_kpc: f64| -> f64 {
-        let rho_in = rho_s_einasto * ein_raw(r_kpc);
-        let f_trans = (1.0 + (r_kpc / rt_kpc_h).powf(dk14_beta)).powf(-dk14_gamma / dk14_beta);
-        let rho_out = rho_m_z_kpc * (dk14_be * (r_kpc / (5.0 * r200m_kpc_h)).powf(-dk14_se) + 1.0);
-        (rho_in * f_trans + rho_out).max(1e-30)
+    let rho_dk14_from_ein = |r_kpc: f64, rho_ein_unclamped: f64| -> f64 {
+        let u_rt = r_kpc * inv_rt;
+        let u_rt2 = u_rt * u_rt;
+        let f_trans = (1.0 + u_rt2 * u_rt2 * u_rt2).powf(neg_gamma_over_beta);
+        let u_out = r_kpc * inv_5r200m;
+        let rho_out = rho_m_z_kpc * (dk14_be / (u_out * u_out.sqrt()) + 1.0);
+        (rho_ein_unclamped * f_trans + rho_out).max(1e-30)
     };
 
     // Sample profile over r / R200m in [0.02, 4.0]
@@ -1565,24 +1593,30 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let log_r_min = 0.02_f64.log10();
     let log_r_max = 4.0_f64.log10();
     let eps: f64 = 0.015;
+    let plus_eps = 1.0 + eps;
+    let minus_eps = 1.0 - eps;
+    let inv_dl = 1.0 / (plus_eps / minus_eps).ln();
     let mut min_dk14_slope = 0.0_f64;
     let mut r_steep_over_r200m = r_sp_over_r200m;
 
     for i in 0..n_pts {
-        let frac = i as f64 / (n_pts.saturating_sub(1).max(1) as f64);
-        let r_ratio = 10.0_f64.powf(log_r_min + (log_r_max - log_r_min) * frac);
+        let frac = i as f64 * inv_n_minus_1;
+        let r_ratio = ((log_r_min + (log_r_max - log_r_min) * frac) * std::f64::consts::LN_10).exp();
         let r_kpc = r_ratio * r200m_kpc_h;
+        let r_hi = r_kpc * plus_eps;
+        let r_lo = r_kpc * minus_eps;
 
         let rn = rho_nfw_fn(r_kpc);
-        let re = rho_ein_fn(r_kpc);
-        let rd = rho_dk14_fn(r_kpc);
+        let re_raw = rho_s_einasto * ein_raw(r_kpc);
+        let re = re_raw.max(1e-30);
+        let rd = rho_dk14_from_ein(r_kpc, re_raw);
 
-        let dl = ((1.0 + eps) / (1.0 - eps)).ln();
-        let slope_nfw = (rho_nfw_fn(r_kpc * (1.0 + eps)) / rho_nfw_fn(r_kpc * (1.0 - eps))).ln() / dl;
-        let slope_einasto =
-            (rho_ein_fn(r_kpc * (1.0 + eps)) / rho_ein_fn(r_kpc * (1.0 - eps))).ln() / dl;
+        let re_hi_raw = rho_s_einasto * ein_raw(r_hi);
+        let re_lo_raw = rho_s_einasto * ein_raw(r_lo);
+        let slope_nfw = (rho_nfw_fn(r_hi) / rho_nfw_fn(r_lo)).ln() * inv_dl;
+        let slope_einasto = (re_hi_raw.max(1e-30) / re_lo_raw.max(1e-30)).ln() * inv_dl;
         let slope_dk14 =
-            (rho_dk14_fn(r_kpc * (1.0 + eps)) / rho_dk14_fn(r_kpc * (1.0 - eps))).ln() / dl;
+            (rho_dk14_from_ein(r_hi, re_hi_raw) / rho_dk14_from_ein(r_lo, re_lo_raw)).ln() * inv_dl;
 
         if (0.35..=2.8).contains(&r_ratio) && slope_dk14 < min_dk14_slope {
             min_dk14_slope = slope_dk14;
@@ -2112,6 +2146,84 @@ mod tests {
                 (despali_p.eval(sig, 1.686) - f_sigma_despali16(sig, 1.686, 250.0, 340.0)).abs()
                     < 1e-14
             );
+        }
+    }
+
+    #[test]
+    fn test_wave98a_colossus_golden_parity() {
+        let req = ColossusToolkitRequest {
+            redshift: 0.5,
+            log10_halo_mass: 14.3,
+            gamma_accretion: 2.4,
+            include_bao: true,
+            grid_points: 48,
+            ..ColossusToolkitRequest::default()
+        };
+        let cosmo = Cosmo::new(&req);
+
+        // 1. Growth integral parity against reference unhoisted formula
+        for &a in &[0.2, 0.5, 0.75, 1.0] {
+            let opt = cosmo.growth_integral(a);
+            let n = 128usize;
+            let da = a / (n as f64);
+            let mut sum = 0.0;
+            for i in 1..=n {
+                let ap = (i as f64 - 0.5) * da;
+                let ez = (cosmo.omega_m / ap.powi(3) + cosmo.omega_lambda).sqrt();
+                let denom = (ap * ez).powi(3);
+                if denom > 0.0 && denom.is_finite() {
+                    sum += da / denom;
+                }
+            }
+            let ez_a = (cosmo.omega_m / a.powi(3) + cosmo.omega_lambda).sqrt();
+            let ref_val = 2.5 * cosmo.omega_m * ez_a * sum;
+            let rel = (opt - ref_val).abs() / ref_val.abs().max(1e-30);
+            assert!(rel <= 1e-12, "growth_integral parity at a={a}: rel={rel}");
+        }
+
+        // 2. Full BAO transfer function parity against unhoisted reference
+        for &k in &[1e-3, 1e-2, 0.05, 0.15, 0.5, 2.0, 10.0] {
+            let opt = cosmo.transfer_eh98_bao(k);
+            let p = &cosmo.eh98;
+            let k_mpc = k * cosmo.h;
+            let q = k_mpc * p.inv_13_41_k_eq;
+            let t0 = |a_c: f64, b_c: f64| {
+                let c_val = 14.2 / a_c + 386.0 / (1.0 + 69.9 * q.powf(1.08));
+                let l_val = (std::f64::consts::E + 1.8 * b_c * q).ln();
+                l_val / (l_val + c_val * q * q)
+            };
+            let ks = k_mpc * p.s_bao;
+            let fw = 1.0 / (1.0 + (ks / 5.4).powi(4));
+            let t_c = fw * t0(1.0, p.beta_c) + (1.0 - fw) * t0(p.alpha_c, p.beta_c);
+            let ks_safe = ks.max(1e-8);
+            let s_tilde = p.s_bao / (1.0 + (p.beta_node / ks_safe).powi(3)).cbrt();
+            let ks_tilde = k_mpc * s_tilde;
+            let j0 = if ks_tilde < 1e-4 {
+                1.0 - ks_tilde * ks_tilde / 6.0
+            } else {
+                ks_tilde.sin() / ks_tilde
+            };
+            let t_b = (t0(1.0, 1.0) / (1.0 + (ks / 5.2).powi(2))
+                + p.alpha_b / (1.0 + (p.beta_b / ks_safe).powi(3))
+                    * (-(k_mpc * p.inv_k_silk).powf(1.4)).exp())
+                * j0;
+            let ref_val = (p.f_b * t_b + p.f_c * t_c).abs().clamp(1e-12, 1.0);
+            let rel = (opt - ref_val).abs() / ref_val.abs().max(1e-30);
+            assert!(rel <= 1e-12, "transfer_eh98_bao parity at k={k}: rel={rel}");
+        }
+
+        // 3. Full toolkit run & no-BAO shortcut parity
+        let res = run_colossus_toolkit(&req).expect("colossus run");
+        assert_eq!(res.profile_curve.len(), 48);
+        assert!(res.profile_curve.iter().all(|pt| pt.rho_dk14.is_finite() && pt.slope_dk14.is_finite()));
+
+        let req_nw = ColossusToolkitRequest {
+            include_bao: false,
+            ..req
+        };
+        let res_nw = run_colossus_toolkit(&req_nw).expect("colossus no-bao run");
+        for pt in &res_nw.power_spectrum {
+            assert_eq!(pt.pk_z, pt.pk_no_wiggle_z);
         }
     }
 }
