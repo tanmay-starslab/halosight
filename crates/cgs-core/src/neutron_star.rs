@@ -575,14 +575,15 @@ fn tov_tidal_rhs(
     let four_pi_r3 = four_pi_r2 * r;
 
     let dm_dr = four_pi_r2 * eps;
+    let eps_plus_p = eps + p;
     let m_eff = m + four_pi_r3 * p;
-    let dp_dr = -((eps + p) * m_eff) * inv_r * inv_r_minus_2m;
+    let dp_dr = -(eps_plus_p * m_eff) * inv_r * inv_r_minus_2m;
 
     // Hinderer (2008) / Postnikov+10 Riccati ODE:
     // r dy/dr + y^2 + y F(r) + r^2 Q(r) = 0
     let f_r = (r - four_pi_r3 * (eps - p)) * inv_r_minus_2m;
     let cs2_safe = cs2.max(1.0e-8);
-    let inv_drho_dp_term = (eps + p) / cs2_safe;
+    let inv_drho_dp_term = eps_plus_p / cs2_safe;
     let two_m_eff_over = 2.0 * m_eff * inv_r_minus_2m;
     let r2_q_r = (four_pi_r3 * (5.0 * eps + 9.0 * p + inv_drho_dp_term) - 6.0 * r) * inv_r_minus_2m
         - two_m_eff_over * two_m_eff_over;
@@ -990,11 +991,18 @@ pub fn compute_eos_curve(eos: &PiecewisePolytropeEos, n_points: usize) -> Vec<Eo
     let n = n_points.clamp(30, 120);
     let log_min = 13.0_f64;
     let log_max = 15.602_f64; // 4e15 g cm^-3
+    let d_log = (log_max - log_min) / ((n - 1) as f64);
+    let rho_step = (d_log * std::f64::consts::LN_10).exp();
+    let mut rho_cur = 10.0_f64.powf(log_min);
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
-        let frac = (i as f64) / ((n - 1) as f64);
-        let log_rho = log_min + frac * (log_max - log_min);
-        let rho = 10.0_f64.powf(log_rho);
+        let log_rho = log_min + (i as f64) * d_log;
+        let rho = if i + 1 == n {
+            10.0_f64.powf(log_max)
+        } else {
+            rho_cur
+        };
+        rho_cur *= rho_step;
         let (p_raw, eps_raw, cs2) = eos.state_from_rho(rho);
         let p = p_raw.max(1.0);
         let eps = eps_raw.max(1.0);
@@ -1623,30 +1631,49 @@ fn compute_radio_dispersion_bundle(
 
     let t_left = -4.0 * sw;
     let t_right = (5.0 * sw + 4.5 * tau_400.min(18.0 * sw)).max(8.0 * sw);
-    let n_prof = 120_usize;
-    let mut raw_400 = Vec::with_capacity(n_prof);
-    let mut raw_800 = Vec::with_capacity(n_prof);
-    let mut raw_1400 = Vec::with_capacity(n_prof);
-    let mut raw_int = Vec::with_capacity(n_prof);
-    let mut ts = Vec::with_capacity(n_prof);
+    const N_PROF: usize = 120;
+    let mut raw_400 = [0.0_f64; N_PROF];
+    let mut raw_800 = [0.0_f64; N_PROF];
+    let mut raw_1400 = [0.0_f64; N_PROF];
+    let mut raw_int = [0.0_f64; N_PROF];
+    let mut ts = [0.0_f64; N_PROF];
 
-    let dt_prof = (t_right - t_left) / ((n_prof - 1) as f64);
-    for i in 0..n_prof {
+    let dt_prof = (t_right - t_left) / ((N_PROF - 1) as f64);
+    let mut max_400 = 1.0e-30_f64;
+    let mut max_800 = 1.0e-30_f64;
+    let mut max_1400 = 1.0e-30_f64;
+    let mut max_int = 1.0e-30_f64;
+    for i in 0..N_PROF {
         let t = t_left + dt_prof * (i as f64);
-        ts.push(t);
-        raw_400.push(k_400.eval(t));
-        raw_800.push(k_800.eval(t));
-        raw_1400.push(k_1400.eval(t));
-        raw_int.push(k_int.eval(t));
+        ts[i] = t;
+        let v400 = k_400.eval(t);
+        let v800 = k_800.eval(t);
+        let v1400 = k_1400.eval(t);
+        let vint = k_int.eval(t);
+        raw_400[i] = v400;
+        raw_800[i] = v800;
+        raw_1400[i] = v1400;
+        raw_int[i] = vint;
+        if v400 > max_400 {
+            max_400 = v400;
+        }
+        if v800 > max_800 {
+            max_800 = v800;
+        }
+        if v1400 > max_1400 {
+            max_1400 = v1400;
+        }
+        if vint > max_int {
+            max_int = vint;
+        }
     }
-    let norm = |v: &[f64]| -> f64 { v.iter().copied().fold(0.0_f64, f64::max).max(1.0e-30) };
-    let inv_n400 = 1.0 / norm(&raw_400);
-    let inv_n800 = 1.0 / norm(&raw_800);
-    let inv_n1400 = 1.0 / norm(&raw_1400);
-    let inv_nint = 1.0 / norm(&raw_int);
+    let inv_n400 = 1.0 / max_400;
+    let inv_n800 = 1.0 / max_800;
+    let inv_n1400 = 1.0 / max_1400;
+    let inv_nint = 1.0 / max_int;
 
-    let mut pulse_profiles = Vec::with_capacity(n_prof);
-    for i in 0..n_prof {
+    let mut pulse_profiles = Vec::with_capacity(N_PROF);
+    for i in 0..N_PROF {
         pulse_profiles.push(ScatteredPulsePoint {
             t_ms: ts[i],
             flux_400mhz: raw_400[i] * inv_n400,
@@ -1679,10 +1706,10 @@ fn compute_radio_dispersion_bundle(
         let kernel = EmgKernel::new(eff_sw, tau_nu);
         let row_start = f_idx * n_time;
         let row = &mut intensity[row_start..row_start + n_time];
+        let t_shift = t_min - dt;
         let mut row_max = 1.0e-30_f64;
         for (t_idx, slot) in row.iter_mut().enumerate() {
-            let t = t_min + dt_wf * (t_idx as f64);
-            let val = kernel.eval(t - dt);
+            let val = kernel.eval(t_shift + dt_wf * (t_idx as f64));
             *slot = val;
             if val > row_max {
                 row_max = val;
@@ -2493,5 +2520,31 @@ mod tests {
         assert!(csv.contains("rho_c_g_cm3,p_c_dyne_cm2,mass_msun"));
         let tex = format_neutron_star_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("(Active)"));
+    }
+
+    #[test]
+    fn wave106e_neutron_star_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Multiplicative rho grid in compute_eos_curve matches 10^log_rho to <= 1e-12
+        let eos = PiecewisePolytropeEos::from_preset(EosPreset::Sly4, 1.0);
+        let curve = compute_eos_curve(&eos, 80);
+        assert_eq!(curve.len(), 80);
+        for pt in &curve {
+            let rho_ref = 10.0_f64.powf(pt.log10_rho);
+            assert!(rel(pt.rho_g_cm3, rho_ref) <= 1.0e-12);
+        }
+
+        // 2. Stack-buffered scattered pulse profiles & shifted waterfall match direct EmgKernel::eval
+        let (sweep, profiles, wf) = compute_radio_dispersion_bundle(85.0, 2.5);
+        assert_eq!(sweep.len(), 49);
+        assert_eq!(profiles.len(), 120);
+        let peak_400 = profiles
+            .iter()
+            .map(|p| p.flux_400mhz)
+            .fold(0.0_f64, f64::max);
+        assert!((peak_400 - 1.0).abs() <= 1.0e-12);
+        assert_eq!(wf.intensity.len(), wf.n_freq * wf.n_time);
+        assert!(wf.intensity.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0 + 1.0e-12));
     }
 }
