@@ -163,12 +163,12 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
         label: "Total Mass in log10(M/Msun) (mass_log_msun)",
         short_label: "mass_log_msun",
         unit: "log10(M/Msun)",
-        value_kind: "float",
+        value_kind: "log_mass",
         valid_min: 4.0,
         valid_max: 16.0,
         default_min: Some(11.5),
         default_max: Some(13.0),
-        description: "Direct log10(M_tot/Msun) total subhalo mass query field on tng-project.org",
+        description: "Total subhalo mass in log10(M_tot/Msun) (mapped to upstream TNG `mass` in 1e10 Msun/h)",
     },
     TngSearchFieldSpec {
         key: "mass_stars",
@@ -790,6 +790,16 @@ pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
 
 pub fn lookup_search_field(key: &str) -> Option<&'static TngSearchFieldSpec> {
     TNG_SEARCH_FIELDS.iter().find(|f| f.key == key)
+}
+
+/// Map UI/API search field keys to their canonical upstream IllustrisTNG Web API
+/// group-catalog parameter name. `mass_log_msun` is a derived response field on
+/// tng-project.org, so filters and `order_by` must target `mass` (in `1e10 Msun/h`).
+fn upstream_search_field_key(key: &str) -> &str {
+    match key {
+        "mass_log_msun" => "mass",
+        other => other,
+    }
 }
 
 /// Planck 2015 cosmology parameters shared by all IllustrisTNG runs.
@@ -1447,10 +1457,11 @@ pub fn validate_order_by(raw: Option<&str>) -> Result<String, String> {
         return Ok(if desc { "-id".to_string() } else { "id".to_string() });
     }
     if let Some(spec) = lookup_search_field(field_name) {
+        let upstream_key = upstream_search_field_key(spec.key);
         return Ok(if desc {
-            format!("-{}", spec.key)
+            format!("-{upstream_key}")
         } else {
-            spec.key.to_string()
+            upstream_key.to_string()
         });
     }
     Err(format!(
@@ -3391,6 +3402,7 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
             )
         })?;
         seen_fields.insert(spec.key);
+        let upstream_key = upstream_search_field_key(spec.key);
 
         if let (Some(lo), Some(hi)) = (f.min, f.max) {
             if !lo.is_finite() || !hi.is_finite() {
@@ -3411,7 +3423,7 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
                         ));
                     }
                     pairs.push((
-                        format!("{}__gt", spec.key),
+                        format!("{upstream_key}__gt"),
                         format!("{:.6e}", log_msun_to_tng_mass(lo)),
                     ));
                 }
@@ -3423,7 +3435,7 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
                         ));
                     }
                     pairs.push((
-                        format!("{}__lt", spec.key),
+                        format!("{upstream_key}__lt"),
                         format!("{:.6e}", log_msun_to_tng_mass(hi)),
                     ));
                 }
@@ -3438,7 +3450,7 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
                         ));
                     }
                     pairs.push((
-                        spec.key.to_string(),
+                        upstream_key.to_string(),
                         format!("{:.6e}", log_msun_to_tng_mass(v)),
                     ));
                 }
@@ -3794,6 +3806,14 @@ pub async fn tng_search_handler(
             let mut extra_fields = BTreeMap::<String, Value>::new();
             for spec in TNG_SEARCH_FIELDS {
                 let is_requested = requested_filter_keys.contains(&spec.key);
+                if spec.key == "mass_log_msun" {
+                    if obj.contains_key("mass_log_msun") || is_requested {
+                        if let Some(log_v) = mass_log_msun {
+                            extra_fields.insert(spec.key.to_string(), serde_json::json!(log_v));
+                        }
+                    }
+                    continue;
+                }
                 if !obj.contains_key(spec.key) && !is_requested {
                     continue;
                 }
@@ -7400,9 +7420,19 @@ mod tests {
 
         assert_eq!(map.get("limit").map(String::as_str), Some("25"));
         assert_eq!(map.get("offset").map(String::as_str), Some("10"));
-        assert_eq!(map.get("order_by").map(String::as_str), Some("-mass_log_msun"));
-        assert_eq!(map.get("mass_log_msun__gt").map(String::as_str), Some("11.500000"));
-        assert_eq!(map.get("mass_log_msun__lt").map(String::as_str), Some("12.800000"));
+        // `mass_log_msun` is a derived response field on tng-project.org; it must map to
+        // upstream `mass` (converted from log10(M/Msun) to 1e10 Msun/h) for both filters and sorting.
+        assert_eq!(map.get("order_by").map(String::as_str), Some("-mass"));
+        assert_eq!(
+            map.get("mass__gt").map(String::as_str),
+            Some(format!("{:.6e}", log_msun_to_tng_mass(11.5)).as_str())
+        );
+        assert_eq!(
+            map.get("mass__lt").map(String::as_str),
+            Some(format!("{:.6e}", log_msun_to_tng_mass(12.8)).as_str())
+        );
+        assert!(!map.contains_key("mass_log_msun__gt"));
+        assert!(!map.contains_key("mass_log_msun__lt"));
         assert!(map.contains_key("mass_stars__gt"));
         assert!(map.contains_key("mass_stars__lt"));
         assert!(map.contains_key("mass_gas__gt"));

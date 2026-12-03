@@ -146,7 +146,7 @@ const FALLBACK_SEARCH_CATEGORIES: TngSearchCategory[] = [
 
 const FALLBACK_SEARCH_FIELDS: TngSearchFieldSpec[] = [
   { key: 'mass', category: 'masses', label: 'Total Subhalo Mass (log M_tot)', short_label: 'log M_tot', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total bound subhalo mass' },
-  { key: 'mass_log_msun', category: 'masses', label: 'Total Mass in log10(M/Msun) (mass_log_msun)', short_label: 'mass_log_msun', unit: 'log10(M/Msun)', value_kind: 'float', valid_min: 4, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Direct log10(M_tot/Msun) total mass query field' },
+  { key: 'mass_log_msun', category: 'masses', label: 'Total Mass in log10(M/Msun) (mass_log_msun)', short_label: 'mass_log_msun', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total mass in log10(M_tot/Msun) (mapped to upstream TNG mass)' },
   { key: 'mass_stars', category: 'masses', label: 'Stellar Mass (log M*)', short_label: 'log M*', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 10.2, default_max: 11.2, description: 'Total bound stellar mass' },
   { key: 'mass_gas', category: 'masses', label: 'Gas Mass (log M_gas)', short_label: 'log M_gas', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 9.5, default_max: 11.5, description: 'Total bound gas mass' },
   { key: 'mass_dm', category: 'masses', label: 'Dark Matter Mass (log M_DM)', short_label: 'log M_DM', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 5, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total bound DM mass' },
