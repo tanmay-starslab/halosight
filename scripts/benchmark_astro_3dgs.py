@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+"""Reproducible Astro-3DGS vs. Grid/SPH Benchmark Harness (Wave 94E).
+
+Zero-external-dependency (Python stdlib + NumPy) scientific benchmark evaluating
+HaloSight's **Training-Free Moment-Conserving Hierarchical 3D Gaussian Splatting**
+(Astro-3DGS) for 3D and 2D astrophysical rendering.
+
+Scientific Boundary:
+  Astro-3DGS is strictly **training-free** and strictly scoped to **3D & 2D
+  rendering** (column density, surface brightness, dust-attenuated multi-phase
+  visualization). All 1D synthetic absorption spectroscopy and QSO sightline
+  raycasting remain 100% on native simulation particles / Voronoi cells.
+
+Benchmarks evaluated across multi-phase disk + filament + clump galaxy particle
+distributions (e.g. 10k -> 100k particles) and octree LOD compression ratios
+(1x, 4x, 16x, 64x):
+  1. Exact 0th (mass), 1st (center of mass), and 2nd (anisotropic covariance)
+     moment conservation error (< 1e-12 relative in float64).
+  2. 2D projected column-density accuracy (relative L2 error and PSNR in dB)
+     against full-particle (1x) exact analytical EWA Gaussian projection.
+  3. Memory footprint (MB) in the CGSSPLT1 binary format (40 B header + 64 B /
+     splat) and compression ratio vs. uniform 256^3 float32 (64 MB) and uint8
+     (16 MB) voxel grids.
+  4. CPU build time (ms) and throughput verifying zero-training O(N) scaling.
+
+Usage:
+  python3 scripts/benchmark_astro_3dgs.py
+  python3 scripts/benchmark_astro_3dgs.py --counts 10000 30000 100000 --ratios 1 4 16 64
+  python3 scripts/benchmark_astro_3dgs.py --json-out bench.json --md-out bench.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+
+# Exact CGSSPLT1 binary format sizes from crates/cgs-core/src/gaussian_splat.rs
+SPLAT_PACK_HEADER_BYTES = 40
+SPLAT_RECORD_BYTES = 64
+
+# Reference uniform 256^3 voxel grid baselines
+VOXEL_GRID_SIDE = 256
+VOXEL_GRID_CELLS = VOXEL_GRID_SIDE ** 3
+GRID_256_F32_BYTES = VOXEL_GRID_CELLS * 4  # 67,108,864 B = 64.00 MiB
+GRID_256_U8_BYTES = VOXEL_GRID_CELLS * 1   # 16,777,216 B = 16.00 MiB
+BYTES_PER_MB = 1024 * 1024
+
+DEFAULT_COUNTS = (10_000, 30_000, 100_000)
+DEFAULT_RATIOS = (1, 4, 16, 64)
+DEFAULT_GRID_SIZE = 128
+DEFAULT_FOV_KPC = 70.0
+DEFAULT_SEED = 42
+DEFAULT_OCTREE_MAX_DEPTH = 10
+MIN_VARIANCE_KPC2 = 1.0e-12
+
+
+@dataclass(frozen=True)
+class ParticleEnsemble:
+    """Multi-phase 3D astrophysical particle distribution with SPD covariances."""
+
+    positions_kpc: np.ndarray    # (N, 3) float64
+    weights_msun: np.ndarray     # (N,) float64, strictly positive
+    covariances_kpc2: np.ndarray # (N, 3, 3) float64, symmetric positive definite
+    phases: np.ndarray           # (N,) uint8: 0=disk, 1=filament, 2=clump
+
+    @property
+    def count(self) -> int:
+        return int(self.positions_kpc.shape[0])
+
+
+@dataclass(frozen=True)
+class GlobalMoments:
+    """Exact global 0th, 1st, and 2nd moments of a 3D Gaussian mixture."""
+
+    total_mass: float
+    center_of_mass: np.ndarray  # (3,) float64
+    covariance: np.ndarray      # (3, 3) float64
+    rms_radius_kpc: float
+
+
+@dataclass(frozen=True)
+class SplatHierarchyLevel:
+    """Moment-conserving octree LOD level of anisotropic 3D Gaussians."""
+
+    positions_kpc: np.ndarray    # (M, 3) float64
+    weights_msun: np.ndarray     # (M,) float64
+    covariances_kpc2: np.ndarray # (M, 3, 3) float64
+    target_ratio: float
+    achieved_ratio: float
+    octree_base_depth: int
+    build_time_ms: float
+
+    @property
+    def count(self) -> int:
+        return int(self.positions_kpc.shape[0])
+
+
+def _orthonormal_frames_from_tangents(tangents: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Construct right-handed orthonormal bases (e1, e2, e3) with e1 along tangent."""
+    norms = np.linalg.norm(tangents, axis=1, keepdims=True)
+    e1 = tangents / np.maximum(norms, 1.0e-12)
+    ref = np.zeros_like(e1)
+    use_x = np.abs(e1[:, 2]) > 0.9
+    ref[~use_x, 2] = 1.0
+    ref[use_x, 0] = 1.0
+    e2 = np.cross(ref, e1)
+    e2 /= np.maximum(np.linalg.norm(e2, axis=1, keepdims=True), 1.0e-12)
+    e3 = np.cross(e1, e2)
+    return e1, e2, e3
+
+
+def _build_anisotropic_covariances(
+    e1: np.ndarray,
+    e2: np.ndarray,
+    e3: np.ndarray,
+    sig1: np.ndarray,
+    sig2: np.ndarray,
+    sig3: np.ndarray,
+) -> np.ndarray:
+    """Build (N, 3, 3) SPD covariance matrices sum_a sig_a^2 * (e_a e_a^T)."""
+    v1 = np.maximum(sig1, 1.0e-6) ** 2
+    v2 = np.maximum(sig2, 1.0e-6) ** 2
+    v3 = np.maximum(sig3, 1.0e-6) ** 2
+    cov = (
+        v1[:, None, None] * (e1[:, :, None] * e1[:, None, :])
+        + v2[:, None, None] * (e2[:, :, None] * e2[:, None, :])
+        + v3[:, None, None] * (e3[:, :, None] * e3[:, None, :])
+    )
+    return 0.5 * (cov + np.swapaxes(cov, 1, 2))
+
+
+def generate_multiphase_galaxy(n_particles: int, seed: int = DEFAULT_SEED) -> ParticleEnsemble:
+    """Generate a realistic deterministic multi-phase disk + filament + clump galaxy.
+
+    Components:
+      - 50% exponential spiral disk (tangentially elongated SPH kernels)
+      - 30% cosmic-web CGM filaments (strongly anisotropic along filament tangent)
+      - 20% compact cold ISM/CGM clumps (mildly triaxial compact clouds)
+    """
+    if n_particles < 16:
+        raise ValueError(f"n_particles must be >= 16, got {n_particles}")
+
+    rng = np.random.default_rng(seed)
+    n_disk = int(round(0.50 * n_particles))
+    n_fil = int(round(0.30 * n_particles))
+    n_clump = n_particles - n_disk - n_fil
+
+    # --- 1. Exponential Spiral Disk ---
+    r_scale = 5.5
+    r_disk = np.clip(rng.gamma(shape=2.0, scale=r_scale, size=n_disk), 0.15, 28.0)
+    arm_idx = rng.integers(0, 2, size=n_disk)
+    pitch = 0.35
+    arm_theta = arm_idx * math.pi + np.log(r_disk / 1.5 + 1.0) / pitch
+    theta_disk = arm_theta + rng.normal(0.0, 0.42, size=n_disk)
+    x_d = r_disk * np.cos(theta_disk)
+    y_d = r_disk * np.sin(theta_disk)
+    h_z = 0.35 + 0.025 * r_disk
+    z_d = rng.normal(0.0, h_z)
+    pos_disk = np.column_stack((x_d, y_d, z_d))
+
+    # Tangential elongation along spiral arms, thin vertically
+    tang_disk = np.column_stack((-np.sin(theta_disk), np.cos(theta_disk), np.zeros(n_disk)))
+    e1_d, e2_d, e3_d = _orthonormal_frames_from_tangents(tang_disk)
+    h_base_d = 0.22 + 0.03 * r_disk
+    cov_disk = _build_anisotropic_covariances(
+        e1_d, e2_d, e3_d,
+        sig1=1.8 * h_base_d,
+        sig2=0.9 * h_base_d,
+        sig3=0.45 * h_base_d,
+    )
+    w_disk = rng.lognormal(mean=0.0, sigma=0.35, size=n_disk) * (1.0e5 / (1.0 + 0.08 * r_disk))
+    phase_disk = np.zeros(n_disk, dtype=np.uint8)
+
+    # --- 2. Anisotropic Cosmic-Web CGM Filaments ---
+    fil_dirs = np.array(
+        [
+            [0.82, 0.42, 0.39],
+            [-0.74, 0.58, -0.34],
+            [-0.18, -0.86, 0.48],
+        ],
+        dtype=np.float64,
+    )
+    fil_dirs /= np.linalg.norm(fil_dirs, axis=1, keepdims=True)
+    fil_choice = rng.integers(0, len(fil_dirs), size=n_fil)
+    t_param = rng.uniform(0.08, 1.0, size=n_fil)
+    length_kpc = 32.0
+    s_along = t_param * length_kpc
+    base_dir = fil_dirs[fil_choice]
+
+    # Gentle helical bend along each filament
+    e1_f0, e2_f0, e3_f0 = _orthonormal_frames_from_tangents(base_dir)
+    bend_amp = 2.4
+    bend_phase = 2.2 * t_param + fil_choice * 1.7
+    spine = (
+        s_along[:, None] * base_dir
+        + (bend_amp * np.sin(bend_phase))[:, None] * e2_f0
+        + (bend_amp * 0.5 * np.cos(bend_phase))[:, None] * e3_f0
+    )
+    # Analytical tangent along curved spine
+    ds_dt = length_kpc
+    tang_fil = (
+        ds_dt * base_dir
+        + (bend_amp * 2.2 * np.cos(bend_phase))[:, None] * e2_f0
+        - (bend_amp * 0.5 * 2.2 * np.sin(bend_phase))[:, None] * e3_f0
+    )
+    e1_f, e2_f, e3_f = _orthonormal_frames_from_tangents(tang_fil)
+    sigma_perp = 0.75 + 0.65 * t_param
+    offset_2 = rng.normal(0.0, sigma_perp)
+    offset_3 = rng.normal(0.0, sigma_perp)
+    pos_fil = spine + offset_2[:, None] * e2_f + offset_3[:, None] * e3_f
+
+    h_fil = 0.35 + 0.35 * t_param
+    cov_fil = _build_anisotropic_covariances(
+        e1_f, e2_f, e3_f,
+        sig1=3.2 * h_fil,
+        sig2=0.75 * h_fil,
+        sig3=0.75 * h_fil,
+    )
+    w_fil = rng.lognormal(mean=0.0, sigma=0.4, size=n_fil) * (6.0e4 / (0.4 + t_param))
+    phase_fil = np.ones(n_fil, dtype=np.uint8)
+
+    # --- 3. Compact Cold ISM/CGM Clumps ---
+    n_clump_centers = 16
+    c_r = rng.uniform(3.0, 26.0, size=n_clump_centers)
+    c_theta = rng.uniform(0.0, 2.0 * math.pi, size=n_clump_centers)
+    c_phi = np.arccos(rng.uniform(-0.85, 0.85, size=n_clump_centers))
+    centers = np.column_stack(
+        (
+            c_r * np.sin(c_phi) * np.cos(c_theta),
+            c_r * np.sin(c_phi) * np.sin(c_theta),
+            c_r * np.cos(c_phi),
+        )
+    )
+    clump_radii = rng.uniform(0.45, 1.35, size=n_clump_centers)
+    c_idx = rng.integers(0, n_clump_centers, size=n_clump)
+    pos_clump = centers[c_idx] + rng.normal(0.0, 1.0, size=(n_clump, 3)) * clump_radii[c_idx, None]
+
+    rand_axes = rng.normal(0.0, 1.0, size=(n_clump, 3))
+    e1_c, e2_c, e3_c = _orthonormal_frames_from_tangents(rand_axes)
+    h_clump = 0.25 * clump_radii[c_idx]
+    cov_clump = _build_anisotropic_covariances(
+        e1_c, e2_c, e3_c,
+        sig1=1.25 * h_clump,
+        sig2=1.00 * h_clump,
+        sig3=0.80 * h_clump,
+    )
+    w_clump = rng.lognormal(mean=0.2, sigma=0.35, size=n_clump) * 1.4e5
+    phase_clump = np.full(n_clump, 2, dtype=np.uint8)
+
+    positions = np.vstack((pos_disk, pos_fil, pos_clump)).astype(np.float64, copy=False)
+    weights = np.concatenate((w_disk, w_fil, w_clump)).astype(np.float64, copy=False)
+    covariances = np.concatenate((cov_disk, cov_fil, cov_clump), axis=0).astype(np.float64, copy=False)
+    phases = np.concatenate((phase_disk, phase_fil, phase_clump))
+
+    # Normalize total mass to a canonical 1.0e10 Msun galaxy gas budget
+    weights *= 1.0e10 / float(np.sum(weights))
+
+    return ParticleEnsemble(
+        positions_kpc=positions,
+        weights_msun=weights,
+        covariances_kpc2=covariances,
+        phases=phases,
+    )
+
+
+def compute_global_moments(
+    positions: np.ndarray,
+    weights: np.ndarray,
+    covariances: np.ndarray,
+) -> GlobalMoments:
+    """Compute exact 0th, 1st, and 2nd global moments using centered two-pass accumulation."""
+    w = np.asarray(weights, dtype=np.float64)
+    pos = np.asarray(positions, dtype=np.float64)
+    cov = np.asarray(covariances, dtype=np.float64)
+
+    total_mass = float(np.sum(w))
+    if total_mass <= 0.0:
+        raise ValueError("Total mass must be strictly positive")
+
+    com = np.einsum("i,ij->j", w, pos) / total_mass
+    dmu = pos - com[None, :]
+    # Exact parallel-axis global covariance: (1/W) sum w_k (Sigma_k + dmu_k dmu_k^T)
+    cov_sum = np.einsum("i,ijk->jk", w, cov) + np.einsum("i,ij,ik->jk", w, dmu, dmu)
+    global_cov = 0.5 * (cov_sum + cov_sum.T) / total_mass
+    rms_radius = math.sqrt(max(float(np.trace(global_cov)), 0.0))
+    return GlobalMoments(
+        total_mass=total_mass,
+        center_of_mass=com,
+        covariance=global_cov,
+        rms_radius_kpc=rms_radius,
+    )
+
+
+def _part1by2(n: np.ndarray) -> np.ndarray:
+    """Spread 10-bit integers into every 3rd bit for 30-bit 3D Morton (Z-order) encoding."""
+    x = n.astype(np.uint32, copy=False) & np.uint32(0x000003FF)
+    x = (x | (x << np.uint32(16))) & np.uint32(0x030000FF)
+    x = (x | (x << np.uint32(8))) & np.uint32(0x0300F00F)
+    x = (x | (x << np.uint32(4))) & np.uint32(0x030C30C3)
+    x = (x | (x << np.uint32(2))) & np.uint32(0x09249249)
+    return x
+
+
+def _compute_morton_codes(positions: np.ndarray, max_depth: int = DEFAULT_OCTREE_MAX_DEPTH) -> np.ndarray:
+    """Compute vectorized 3D Morton codes at `max_depth` (up to 10 -> 30-bit codes)."""
+    if not (1 <= max_depth <= 10):
+        raise ValueError(f"max_depth must be in [1, 10], got {max_depth}")
+    pmin = np.min(positions, axis=0)
+    pmax = np.max(positions, axis=0)
+    span = np.maximum(pmax - pmin, 1.0e-9)
+    # Cubic bounding box preserves isotropic octree cells
+    max_span = float(np.max(span))
+    scale = float((1 << max_depth) - 1) / max_span
+    coords = np.clip(np.floor((positions - pmin[None, :]) * scale), 0, (1 << max_depth) - 1).astype(np.uint32)
+    return _part1by2(coords[:, 0]) | (_part1by2(coords[:, 1]) << np.uint32(1)) | (_part1by2(coords[:, 2]) << np.uint32(2))
+
+
+def _unique_run_starts(sorted_ids: np.ndarray) -> np.ndarray:
+    """Return start indices of contiguous identical runs in a sorted 1D array."""
+    n = sorted_ids.shape[0]
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    diff = np.empty(n, dtype=bool)
+    diff[0] = True
+    diff[1:] = sorted_ids[1:] != sorted_ids[:-1]
+    return np.flatnonzero(diff)
+
+
+def _select_adaptive_octree_clusters(
+    morton_sorted: np.ndarray,
+    weights_sorted: np.ndarray,
+    target_splats: int,
+    max_depth: int = DEFAULT_OCTREE_MAX_DEPTH,
+) -> tuple[np.ndarray, int]:
+    """Select contiguous adaptive octree node slices in Morton order.
+
+    Finds the coarsest octree depth `d` with <= `target_splats` non-empty cells,
+    then splits the highest-mass depth-`d` cells into their depth-`d+1` octree
+    children until the active leaf count closely matches `target_splats`.
+    All operations are vectorized O(N) over the Morton-sorted particle array.
+    """
+    n = morton_sorted.shape[0]
+    if target_splats >= n:
+        return np.arange(n, dtype=np.int64), max_depth
+
+    # Find coarsest depth d with count(d) <= target_splats < count(d+1)
+    best_depth = 0
+    best_starts = np.array([0], dtype=np.int64)
+    for depth in range(1, max_depth + 1):
+        shift = np.uint32(3 * (max_depth - depth))
+        starts = _unique_run_starts(morton_sorted >> shift)
+        if starts.shape[0] <= target_splats:
+            best_depth = depth
+            best_starts = starts
+        else:
+            break
+
+    n_coarse = best_starts.shape[0]
+    deficit = target_splats - n_coarse
+    if deficit <= 0 or best_depth >= max_depth:
+        return best_starts, best_depth
+
+    # Compute child starts at best_depth + 1
+    child_shift = np.uint32(3 * (max_depth - (best_depth + 1)))
+    child_starts = _unique_run_starts(morton_sorted >> child_shift)
+
+    # Map each child start to its parent coarse cell index via searchsorted
+    parent_of_child = np.searchsorted(best_starts, child_starts, side="right") - 1
+    children_per_parent = np.bincount(parent_of_child, minlength=n_coarse)
+    gain_per_parent = np.maximum(children_per_parent - 1, 0)
+
+    # Prioritize splitting highest-mass coarse cells that actually have >= 2 children
+    parent_mass = np.add.reduceat(weights_sorted, best_starts)
+    splittable = np.flatnonzero(gain_per_parent > 0)
+    if splittable.size == 0:
+        return best_starts, best_depth
+
+    priority_order = splittable[np.argsort(-parent_mass[splittable], kind="mergesort")]
+    cum_gain = np.cumsum(gain_per_parent[priority_order])
+    n_split = int(np.searchsorted(cum_gain, deficit, side="right"))
+    if n_split == 0 and deficit > 0:
+        n_split = 1
+    split_mask = np.zeros(n_coarse, dtype=bool)
+    split_mask[priority_order[:n_split]] = True
+
+    # Keep unsplit coarse starts + child starts belonging to split parents
+    kept_coarse = best_starts[~split_mask]
+    kept_children = child_starts[split_mask[parent_of_child]]
+    merged_starts = np.sort(np.concatenate((kept_coarse, kept_children)))
+    return merged_starts, best_depth
+
+
+def merge_octree_lod(
+    ensemble: ParticleEnsemble,
+    target_ratio: float,
+    max_depth: int = DEFAULT_OCTREE_MAX_DEPTH,
+) -> SplatHierarchyLevel:
+    """Build a training-free moment-conserving octree LOD level in O(N) CPU time.
+
+    For each octree cluster c:
+      - 0th moment: W_c = sum_{k in c} w_k
+      - 1st moment: mu_c = (1 / W_c) sum_{k in c} w_k mu_k
+      - 2nd moment: Sigma_c = (1 / W_c) sum_{k in c} w_k (Sigma_k + (mu_k - mu_c)(mu_k - mu_c)^T)
+    """
+    if target_ratio < 1.0:
+        raise ValueError(f"target_ratio must be >= 1.0, got {target_ratio}")
+
+    t0 = time.perf_counter()
+    n = ensemble.count
+
+    if target_ratio <= 1.0 + 1.0e-12:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return SplatHierarchyLevel(
+            positions_kpc=ensemble.positions_kpc.copy(),
+            weights_msun=ensemble.weights_msun.copy(),
+            covariances_kpc2=ensemble.covariances_kpc2.copy(),
+            target_ratio=1.0,
+            achieved_ratio=1.0,
+            octree_base_depth=max_depth,
+            build_time_ms=elapsed_ms,
+        )
+
+    target_splats = max(1, int(round(n / target_ratio)))
+
+    # Step 1: O(N) Morton encoding + spatial ordering
+    morton = _compute_morton_codes(ensemble.positions_kpc, max_depth=max_depth)
+    order = np.argsort(morton, kind="mergesort")
+    morton_s = morton[order]
+    pos_s = ensemble.positions_kpc[order]
+    w_s = ensemble.weights_msun[order]
+    cov_s = ensemble.covariances_kpc2[order]
+
+    # Step 2: Adaptive octree cut
+    starts, base_depth = _select_adaptive_octree_clusters(
+        morton_s, w_s, target_splats=target_splats, max_depth=max_depth
+    )
+    m = starts.shape[0]
+    counts = np.diff(np.append(starts, n))
+
+    # Step 3: Exact vectorized 0th, 1st, 2nd moment accumulation via reduceat
+    w_merged = np.add.reduceat(w_s, starts)
+    w_pos_sum = np.add.reduceat(pos_s * w_s[:, None], starts, axis=0)
+    mu_merged = w_pos_sum / w_merged[:, None]
+
+    # Repeat cluster COM to each member particle for centered two-pass covariance
+    mu_expanded = np.repeat(mu_merged, counts, axis=0)
+    dmu = pos_s - mu_expanded
+
+    # Compute weighted (Sigma_k + dmu_k dmu_k^T) for the 6 unique symmetric entries
+    w_s_col = w_s
+    cxx = w_s_col * (cov_s[:, 0, 0] + dmu[:, 0] * dmu[:, 0])
+    cyy = w_s_col * (cov_s[:, 1, 1] + dmu[:, 1] * dmu[:, 1])
+    czz = w_s_col * (cov_s[:, 2, 2] + dmu[:, 2] * dmu[:, 2])
+    cxy = w_s_col * (cov_s[:, 0, 1] + dmu[:, 0] * dmu[:, 1])
+    cxz = w_s_col * (cov_s[:, 0, 2] + dmu[:, 0] * dmu[:, 2])
+    cyz = w_s_col * (cov_s[:, 1, 2] + dmu[:, 1] * dmu[:, 2])
+
+    inv_w = 1.0 / w_merged
+    cov_merged = np.empty((m, 3, 3), dtype=np.float64)
+    cov_merged[:, 0, 0] = np.add.reduceat(cxx, starts) * inv_w
+    cov_merged[:, 1, 1] = np.add.reduceat(cyy, starts) * inv_w
+    cov_merged[:, 2, 2] = np.add.reduceat(czz, starts) * inv_w
+    cov_merged[:, 0, 1] = cov_merged[:, 1, 0] = np.add.reduceat(cxy, starts) * inv_w
+    cov_merged[:, 0, 2] = cov_merged[:, 2, 0] = np.add.reduceat(cxz, starts) * inv_w
+    cov_merged[:, 1, 2] = cov_merged[:, 2, 1] = np.add.reduceat(cyz, starts) * inv_w
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return SplatHierarchyLevel(
+        positions_kpc=mu_merged,
+        weights_msun=w_merged,
+        covariances_kpc2=cov_merged,
+        target_ratio=float(target_ratio),
+        achieved_ratio=float(n) / float(m),
+        octree_base_depth=base_depth,
+        build_time_ms=elapsed_ms,
+    )
+
+
+def evaluate_moment_conservation(
+    orig: GlobalMoments,
+    merged: GlobalMoments,
+) -> dict[str, float]:
+    """Return exact relative conservation errors for 0th, 1st, and 2nd global moments."""
+    mass_rel_err = abs(merged.total_mass - orig.total_mass) / max(abs(orig.total_mass), 1.0e-30)
+    scale_len = max(orig.rms_radius_kpc, float(np.linalg.norm(orig.center_of_mass)), 1.0e-30)
+    com_rel_err = float(np.linalg.norm(merged.center_of_mass - orig.center_of_mass)) / scale_len
+    cov_norm = max(float(np.linalg.norm(orig.covariance, ord="fro")), 1.0e-30)
+    cov_rel_err = float(np.linalg.norm(merged.covariance - orig.covariance, ord="fro")) / cov_norm
+    return {
+        "mass_rel_err": mass_rel_err,
+        "com_rel_err": com_rel_err,
+        "cov_rel_err": cov_rel_err,
+        "max_moment_rel_err": max(mass_rel_err, com_rel_err, cov_rel_err),
+    }
+
+
+def make_camera_rotation(inclination_deg: float = 35.0, azimuth_deg: float = 25.0) -> np.ndarray:
+    """Construct an orthonormal 3x3 viewing rotation matrix R in SO(3)."""
+    inc = math.radians(inclination_deg)
+    az = math.radians(azimuth_deg)
+    cz, sz = math.cos(az), math.sin(az)
+    cx, sx = math.cos(inc), math.sin(inc)
+    rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+    return rx @ rz
+
+
+def project_gaussians_2d(
+    positions: np.ndarray,
+    weights: np.ndarray,
+    covariances: np.ndarray,
+    rotation: np.ndarray,
+    grid_size: int = DEFAULT_GRID_SIZE,
+    fov_kpc: float = DEFAULT_FOV_KPC,
+    cutoff_sigma: float = 4.0,
+    tile_size: int = 16,
+) -> np.ndarray:
+    """Exact analytical EWA 3D->2D Gaussian column-density projection on a 2D pixel grid.
+
+    Under orthonormal camera rotation R, each 3D Gaussian integrates analytically
+    along line-of-sight z to a 2D Gaussian with marginal covariance:
+        Sigma_2D = (R Sigma_3D R^T)_{xy} + sigma_pix^2 I_2
+    where sigma_pix = 0.5 * dx is the standard EWA pixel reconstruction filter
+    that prevents sub-pixel aliasing while strictly conserving total integrated mass.
+    """
+    half_fov = 0.5 * fov_kpc
+    dx = fov_kpc / float(grid_size)
+    pix_var = (0.5 * dx) ** 2
+
+    # Rotate 3D centers and project to 2D (x, y)
+    pos_cam = positions @ rotation.T
+    mux = pos_cam[:, 0]
+    muy = pos_cam[:, 1]
+
+    # Exact marginal 2D covariance: (R Sigma R^T)_{xy}
+    r_xy = rotation[:2, :]  # (2, 3)
+    # cov_2d[i] = r_xy @ covariances[i] @ r_xy.T
+    tmp = np.einsum("ab,ibc->iac", r_xy, covariances)
+    cov_2d = np.einsum("iac,dc->iad", tmp, r_xy)
+
+    cxx = cov_2d[:, 0, 0] + pix_var
+    cyy = cov_2d[:, 1, 1] + pix_var
+    cxy = cov_2d[:, 0, 1]
+
+    det = np.maximum(cxx * cyy - cxy * cxy, MIN_VARIANCE_KPC2 ** 2)
+    inv_det = 1.0 / det
+    inv_xx = cyy * inv_det
+    inv_yy = cxx * inv_det
+    inv_xy = -cxy * inv_det
+    amp = weights / (2.0 * math.pi * np.sqrt(det))
+
+    # Conservative per-splat axis-aligned cutoff radius in kpc
+    rx_cut = cutoff_sigma * np.sqrt(np.maximum(cxx, MIN_VARIANCE_KPC2))
+    ry_cut = cutoff_sigma * np.sqrt(np.maximum(cyy, MIN_VARIANCE_KPC2))
+
+    x_min_s = mux - rx_cut
+    x_max_s = mux + rx_cut
+    y_min_s = muy - ry_cut
+    y_max_s = muy + ry_cut
+
+    # Pixel center coordinates
+    centers_1d = -half_fov + (np.arange(grid_size, dtype=np.float64) + 0.5) * dx
+    image = np.zeros((grid_size, grid_size), dtype=np.float64)
+
+    # Tiled vectorized evaluation: only splats overlapping each tile are evaluated
+    chunk_limit = 2048
+    for ty0 in range(0, grid_size, tile_size):
+        ty1 = min(ty0 + tile_size, grid_size)
+        tile_y_min = centers_1d[ty0]
+        tile_y_max = centers_1d[ty1 - 1]
+        y_overlap = (y_max_s >= tile_y_min) & (y_min_s <= tile_y_max)
+        if not np.any(y_overlap):
+            continue
+        ys = centers_1d[ty0:ty1]
+
+        for tx0 in range(0, grid_size, tile_size):
+            tx1 = min(tx0 + tile_size, grid_size)
+            tile_x_min = centers_1d[tx0]
+            tile_x_max = centers_1d[tx1 - 1]
+            idx = np.flatnonzero(y_overlap & (x_max_s >= tile_x_min) & (x_min_s <= tile_x_max))
+            if idx.size == 0:
+                continue
+
+            xs = centers_1d[tx0:tx1]
+            gx, gy = np.meshgrid(xs, ys)
+            gx_flat = gx.ravel()[None, :]  # (1, P)
+            gy_flat = gy.ravel()[None, :]  # (1, P)
+
+            tile_acc = np.zeros(gx_flat.shape[1], dtype=np.float64)
+            for c0 in range(0, idx.size, chunk_limit):
+                sub = idx[c0 : c0 + chunk_limit]
+                dx_g = gx_flat - mux[sub, None]
+                dy_g = gy_flat - muy[sub, None]
+                quad = (
+                    inv_xx[sub, None] * (dx_g * dx_g)
+                    + 2.0 * inv_xy[sub, None] * (dx_g * dy_g)
+                    + inv_yy[sub, None] * (dy_g * dy_g)
+                )
+                tile_acc += np.sum(amp[sub, None] * np.exp(-0.5 * quad), axis=0)
+
+            image[ty0:ty1, tx0:tx1] = tile_acc.reshape(ty1 - ty0, tx1 - tx0)
+
+    return image
+
+
+def compute_image_metrics(reference: np.ndarray, candidate: np.ndarray) -> dict[str, float | None]:
+    """Compute 2D projected column-density relative L2 error, PSNR (dB), and flux parity."""
+    diff = candidate - reference
+    ref_norm = float(np.linalg.norm(reference))
+    rel_l2 = float(np.linalg.norm(diff)) / max(ref_norm, 1.0e-30)
+
+    mse = float(np.mean(diff * diff))
+    peak = float(np.max(reference))
+    if mse <= 0.0:
+        psnr_db: float | None = None
+    else:
+        psnr_db = 10.0 * math.log10((peak * peak) / mse)
+
+    ref_sum = float(np.sum(reference))
+    cand_sum = float(np.sum(candidate))
+    projected_flux_rel_err = abs(cand_sum - ref_sum) / max(abs(ref_sum), 1.0e-30)
+
+    return {
+        "rel_l2": rel_l2,
+        "psnr_db": psnr_db,
+        "projected_flux_rel_err": projected_flux_rel_err,
+    }
+
+
+def compute_memory_metrics(n_particles: int, n_splats: int) -> dict[str, float | int]:
+    """Compute CGSSPLT1 binary footprint and compression ratios vs. 256^3 voxel grids."""
+    splat_bytes = SPLAT_PACK_HEADER_BYTES + SPLAT_RECORD_BYTES * int(n_splats)
+    splat_mb = splat_bytes / float(BYTES_PER_MB)
+    grid_f32_mb = GRID_256_F32_BYTES / float(BYTES_PER_MB)
+    grid_u8_mb = GRID_256_U8_BYTES / float(BYTES_PER_MB)
+    return {
+        "n_particles": int(n_particles),
+        "n_splats": int(n_splats),
+        "splat_bytes": int(splat_bytes),
+        "splat_mb": splat_mb,
+        "grid_256_f32_mb": grid_f32_mb,
+        "grid_256_u8_mb": grid_u8_mb,
+        "vs_grid_256_f32_ratio": GRID_256_F32_BYTES / float(splat_bytes),
+        "vs_grid_256_u8_ratio": GRID_256_U8_BYTES / float(splat_bytes),
+    }
+
+
+def run_benchmark(
+    counts: Sequence[int] = DEFAULT_COUNTS,
+    ratios: Sequence[float] = DEFAULT_RATIOS,
+    grid_size: int = DEFAULT_GRID_SIZE,
+    fov_kpc: float = DEFAULT_FOV_KPC,
+    seed: int = DEFAULT_SEED,
+    inclination_deg: float = 35.0,
+    azimuth_deg: float = 25.0,
+) -> dict[str, Any]:
+    """Run the full reproducible Astro-3DGS moment-conserving LOD benchmark suite."""
+    rotation = make_camera_rotation(inclination_deg=inclination_deg, azimuth_deg=azimuth_deg)
+    results: list[dict[str, Any]] = []
+
+    for n_particles in counts:
+        ensemble = generate_multiphase_galaxy(int(n_particles), seed=seed)
+        orig_moments = compute_global_moments(
+            ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
+        )
+        ref_image = project_gaussians_2d(
+            ensemble.positions_kpc,
+            ensemble.weights_msun,
+            ensemble.covariances_kpc2,
+            rotation=rotation,
+            grid_size=grid_size,
+            fov_kpc=fov_kpc,
+        )
+
+        for ratio in ratios:
+            lod = merge_octree_lod(ensemble, target_ratio=float(ratio))
+            merged_moments = compute_global_moments(
+                lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
+            )
+            moment_metrics = evaluate_moment_conservation(orig_moments, merged_moments)
+
+            if float(ratio) <= 1.0 + 1.0e-12:
+                lod_image = ref_image
+            else:
+                lod_image = project_gaussians_2d(
+                    lod.positions_kpc,
+                    lod.weights_msun,
+                    lod.covariances_kpc2,
+                    rotation=rotation,
+                    grid_size=grid_size,
+                    fov_kpc=fov_kpc,
+                )
+
+            image_metrics = compute_image_metrics(ref_image, lod_image)
+            memory_metrics = compute_memory_metrics(ensemble.count, lod.count)
+            throughput_k_per_s = (
+                (ensemble.count / 1000.0) / max(lod.build_time_ms / 1000.0, 1.0e-9)
+            )
+
+            results.append(
+                {
+                    "n_particles": int(n_particles),
+                    "target_ratio": float(ratio),
+                    "achieved_ratio": lod.achieved_ratio,
+                    "n_splats": lod.count,
+                    "octree_base_depth": lod.octree_base_depth,
+                    "build_time_ms": lod.build_time_ms,
+                    "build_throughput_kparticles_per_s": throughput_k_per_s,
+                    "moments": moment_metrics,
+                    "projection_2d": image_metrics,
+                    "memory": memory_metrics,
+                }
+            )
+
+    max_global_moment_err = max(r["moments"]["max_moment_rel_err"] for r in results)
+    return {
+        "schema_version": "astro-3dgs-bench-v1",
+        "scientific_boundary": (
+            "Training-free Astro-3DGS strictly for 3D & 2D rendering; "
+            "1D synthetic absorption spectroscopy remains 100% on native particles/Voronoi cells."
+        ),
+        "config": {
+            "counts": [int(c) for c in counts],
+            "ratios": [float(r) for r in ratios],
+            "grid_size": int(grid_size),
+            "fov_kpc": float(fov_kpc),
+            "seed": int(seed),
+            "inclination_deg": float(inclination_deg),
+            "azimuth_deg": float(azimuth_deg),
+            "splat_header_bytes": SPLAT_PACK_HEADER_BYTES,
+            "splat_record_bytes": SPLAT_RECORD_BYTES,
+            "grid_256_f32_mb": GRID_256_F32_BYTES / float(BYTES_PER_MB),
+            "grid_256_u8_mb": GRID_256_U8_BYTES / float(BYTES_PER_MB),
+        },
+        "summary": {
+            "max_moment_rel_err": max_global_moment_err,
+            "moment_conservation_passed": bool(max_global_moment_err < 1.0e-12),
+            "total_cases": len(results),
+        },
+        "results": results,
+    }
+
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Render a deterministic publication-ready Markdown benchmark table."""
+    cfg = report["config"]
+    summary = report["summary"]
+    lines = [
+        "# Astro-3DGS Training-Free Moment-Conserving Hierarchical LOD Benchmark",
+        "",
+        f"> **Scientific Boundary:** {report['scientific_boundary']}",
+        "",
+        (
+            f"- **Seed:** `{cfg['seed']}` | **2D Projection Grid:** `{cfg['grid_size']}x{cfg['grid_size']}` "
+            f"(`{cfg['fov_kpc']:.1f} kpc` FOV, inclination `{cfg['inclination_deg']:.1f} deg`)"
+        ),
+        (
+            f"- **Format:** `CGSSPLT1` (`{cfg['splat_header_bytes']} B` header + `{cfg['splat_record_bytes']} B/splat`) "
+            f"vs. uniform `256^3` voxel grids (`{cfg['grid_256_f32_mb']:.1f} MB` float32 / "
+            f"`{cfg['grid_256_u8_mb']:.1f} MB` uint8)"
+        ),
+        (
+            f"- **Global Moment Conservation (< 1e-12):** "
+            f"`{'PASS' if summary['moment_conservation_passed'] else 'FAIL'}` "
+            f"(worst relative error `{summary['max_moment_rel_err']:.2e}`)"
+        ),
+        "",
+        (
+            "| Particles | Target LOD | Splats | Achieved Ratio | "
+            "0th Err | 1st Err | 2nd Err | "
+            "2D Rel L2 | 2D PSNR (dB) | "
+            "Size (MB) | vs 256^3 f32 | vs 256^3 u8 | Build (ms) |"
+        ),
+        (
+            "|---:|---:|---:|---:|"
+            "---:|---:|---:|"
+            "---:|---:|"
+            "---:|---:|---:|---:|"
+        ),
+    ]
+
+    for row in report["results"]:
+        mom = row["moments"]
+        proj = row["projection_2d"]
+        mem = row["memory"]
+        psnr_str = "inf" if proj["psnr_db"] is None else f"{proj['psnr_db']:.2f}"
+        lines.append(
+            f"| {row['n_particles']:,} "
+            f"| {row['target_ratio']:.0f}x "
+            f"| {row['n_splats']:,} "
+            f"| {row['achieved_ratio']:.2f}x "
+            f"| {mom['mass_rel_err']:.2e} "
+            f"| {mom['com_rel_err']:.2e} "
+            f"| {mom['cov_rel_err']:.2e} "
+            f"| {proj['rel_l2']:.4f} "
+            f"| {psnr_str} "
+            f"| {mem['splat_mb']:.3f} "
+            f"| {mem['vs_grid_256_f32_ratio']:.1f}x "
+            f"| {mem['vs_grid_256_u8_ratio']:.1f}x "
+            f"| {row['build_time_ms']:.2f} |"
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Reproducible Training-Free Astro-3DGS vs. Grid/SPH Benchmark Harness"
+    )
+    parser.add_argument(
+        "--counts",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_COUNTS),
+        help="Particle counts to benchmark (default: 10000 30000 100000)",
+    )
+    parser.add_argument(
+        "--ratios",
+        type=float,
+        nargs="+",
+        default=list(DEFAULT_RATIOS),
+        help="Octree LOD compression ratios (default: 1 4 16 64)",
+    )
+    parser.add_argument(
+        "--grid-size",
+        type=int,
+        default=DEFAULT_GRID_SIZE,
+        help="2D analytical column-density projection grid resolution (default: 128)",
+    )
+    parser.add_argument(
+        "--fov-kpc",
+        type=float,
+        default=DEFAULT_FOV_KPC,
+        help="2D projection field-of-view in kpc (default: 70.0)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Deterministic RNG seed (default: 42)",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional output path for deterministic JSON report",
+    )
+    parser.add_argument(
+        "--md-out",
+        type=Path,
+        default=None,
+        help="Optional output path for Markdown benchmark table",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress printing Markdown table to stdout",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    report = run_benchmark(
+        counts=args.counts,
+        ratios=args.ratios,
+        grid_size=args.grid_size,
+        fov_kpc=args.fov_kpc,
+        seed=args.seed,
+    )
+    md = render_markdown_report(report)
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(
+            json.dumps(report, indent=2, sort_keys=False, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md, encoding="utf-8")
+
+    if not args.quiet:
+        print(md)
+
+    return 0 if report["summary"]["moment_conservation_passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
