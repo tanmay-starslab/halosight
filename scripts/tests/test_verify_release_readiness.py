@@ -102,26 +102,54 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
             self.assertIn("FIXME", joined)
             self.assertNotIn("demo.test.ts", joined)
 
-    def test_ignores_cfg_test_block_in_rust(self) -> None:
+    def test_ignores_cfg_test_block_in_rust_and_resumes_scanning_after(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _scaffold_valid_repo(Path(td))
             (repo / "crates/cgs-core/src/lib.rs").write_text(
-                "pub fn ok() -> i32 { 1 }\n\n#[cfg(test)]\nmod tests {\n    // TODO: test helper\n}\n",
+                "pub fn ok() -> i32 { 1 }\n\n"
+                "#[cfg(test)]\n"
+                "fn test_only_helper() -> &'static str {\n"
+                '    // TODO: allowed inside #[cfg(test)] item\n'
+                '    "}"\n'
+                "}\n\n"
+                "pub fn prod_after_test_helper() -> i32 {\n"
+                "    // TODO: must be caught after #[cfg(test)] item ends\n"
+                "    2\n"
+                "}\n",
                 encoding="utf-8",
             )
             _, violations = vrr.check_no_placeholders_in_prod(repo)
-            self.assertEqual(violations, [])
+            self.assertEqual(len(violations), 1, f"Expected 1 violation after #[cfg(test)] item, got: {violations}")
+            self.assertIn("crates/cgs-core/src/lib.rs:10", violations[0])
 
     def test_detects_missing_packaging_artifact_and_version_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = _scaffold_valid_repo(Path(td), version="0.6.0")
             (repo / "packaging/halosight.def").unlink()
             (repo / "ui/package.json").write_text(json.dumps({"name": "halosight-ui", "version": "0.5.9"}), encoding="utf-8")
+            (repo / "python/cgs_client/cgs_client/__init__.py").write_text('__version__ = "0.5.8"\n', encoding="utf-8")
 
             _, violations = vrr.check_packaging_artifacts(repo)
             joined = "\n".join(violations)
             self.assertIn("packaging/halosight.def", joined)
             self.assertIn("ui/package.json version (0.5.9) != Cargo.toml (0.6.0)", joined)
+            self.assertIn(
+                "python/cgs_client/cgs_client/__init__.py __version__ (0.5.8) != Cargo.toml (0.6.0)",
+                joined,
+            )
+
+    def test_fails_closed_when_git_base_ref_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _scaffold_valid_repo(Path(td))
+            subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+            _, violations = vrr.check_no_raw_title_in_new_ui_components(
+                repo,
+                base_ref="origin/nonexistent-branch",
+            )
+            self.assertTrue(
+                any("could not be resolved" in v for v in violations),
+                f"Expected fail-closed base_ref violation, got: {violations}",
+            )
 
     def test_detects_missing_or_empty_changelog_version_section(self) -> None:
         with tempfile.TemporaryDirectory() as td:

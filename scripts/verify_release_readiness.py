@@ -80,6 +80,54 @@ def _is_test_ts_path(path: Path) -> bool:
     return name.endswith(".test.ts") or name.endswith(".test.tsx") or name.endswith(".spec.ts") or name.endswith(".spec.tsx")
 
 
+def _strip_rust_code_line(line: str, block_comment_depth: int) -> Tuple[str, int]:
+    """Return Rust code characters with comments and string/char literals removed."""
+    out: List[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if block_comment_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_comment_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_comment_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            block_comment_depth += 1
+            i += 2
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "'":
+            # Skip char literal like '{' or '\''; lifetimes like 'a only consume the apostrophe.
+            if i + 2 < n and line[i + 1] != "\\" and line[i + 2] == "'":
+                i += 3
+                continue
+            if i + 3 < n and line[i + 1] == "\\" and line[i + 3] == "'":
+                i += 4
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out), block_comment_depth
+
+
 def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
     """Verify zero TODO / FIXME / unimplemented!() in production Rust and TS files."""
     checked = 0
@@ -96,18 +144,53 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
                 checked += 1
                 rel = path.relative_to(root).as_posix()
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                in_cfg_test = False
+                cfg_test_state = "none"  # "none" | "pending" | "in_block"
+                brace_depth = 0
+                block_comment_depth = 0
                 for lineno, line in enumerate(lines, 1):
-                    if CFG_TEST_RE.match(line):
-                        in_cfg_test = True
+                    if cfg_test_state == "none":
+                        cfg_match = CFG_TEST_RE.match(line)
+                        if cfg_match:
+                            cfg_test_state = "pending"
+                            brace_depth = 0
+                            remainder = line[cfg_match.end() :]
+                            code, block_comment_depth = _strip_rust_code_line(remainder, block_comment_depth)
+                            for ch in code:
+                                if ch == "{":
+                                    brace_depth += 1
+                                    cfg_test_state = "in_block"
+                                elif ch == "}":
+                                    brace_depth = max(0, brace_depth - 1)
+                                    if cfg_test_state == "in_block" and brace_depth == 0:
+                                        cfg_test_state = "none"
+                                        break
+                                elif ch == ";" and cfg_test_state == "pending" and brace_depth == 0:
+                                    cfg_test_state = "none"
+                                    break
+                            continue
+
+                        _, block_comment_depth = _strip_rust_code_line(line, block_comment_depth)
+                        match = PLACEHOLDER_RUST_RE.search(line)
+                        if match:
+                            violations.append(
+                                f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {line.strip()[:100]}"
+                            )
                         continue
-                    if in_cfg_test:
-                        continue
-                    match = PLACEHOLDER_RUST_RE.search(line)
-                    if match:
-                        violations.append(
-                            f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {line.strip()[:100]}"
-                        )
+
+                    # Inside a #[cfg(test)] attributed item: track its scope and resume afterward.
+                    code, block_comment_depth = _strip_rust_code_line(line, block_comment_depth)
+                    for ch in code:
+                        if ch == "{":
+                            brace_depth += 1
+                            cfg_test_state = "in_block"
+                        elif ch == "}":
+                            brace_depth = max(0, brace_depth - 1)
+                            if cfg_test_state == "in_block" and brace_depth == 0:
+                                cfg_test_state = "none"
+                                break
+                        elif ch == ";" and cfg_test_state == "pending" and brace_depth == 0:
+                            cfg_test_state = "none"
+                            break
 
     ui_src = root / "ui" / "src"
     if ui_src.is_dir():
@@ -176,6 +259,18 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
             found = m_py.group(1) if m_py else "<missing>"
             violations.append(f"python/cgs_client/pyproject.toml version ({found}) != Cargo.toml ({ws_version})")
 
+    py_init_path = root / "python" / "cgs_client" / "cgs_client" / "__init__.py"
+    if py_init_path.is_file():
+        m_py_init = re.search(
+            r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']',
+            py_init_path.read_text(encoding="utf-8", errors="replace"),
+        )
+        if not m_py_init or m_py_init.group(1) != ws_version:
+            found = m_py_init.group(1) if m_py_init else "<missing>"
+            violations.append(
+                f"python/cgs_client/cgs_client/__init__.py __version__ ({found}) != Cargo.toml ({ws_version})"
+            )
+
     citation_path = root / "CITATION.cff"
     if citation_path.is_file():
         m_cit = re.search(r'(?m)^version:\s*"([^"]+)"', citation_path.read_text(encoding="utf-8", errors="replace"))
@@ -222,14 +317,43 @@ def check_changelog_has_current_version(root: Path) -> Tuple[int, List[str]]:
     return 1, violations
 
 
-def _git_new_ui_component_paths(root: Path, base_ref: str) -> List[Path]:
-    """Return newly added or untracked UI component files under ui/src/components/."""
+def _resolve_git_base_ref(root: Path, base_ref: str) -> str | None:
+    """Resolve the requested git base ref, falling back to local 'main' for default 'origin/main'."""
+    candidates = [base_ref]
+    if base_ref == "origin/main":
+        candidates.append("main")
+    for ref in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return None
+        if proc.returncode == 0:
+            return ref
+    return None
+
+
+def _git_new_ui_component_paths(root: Path, base_ref: str) -> Tuple[List[Path], List[str]]:
+    """Return newly added or untracked UI component files under ui/src/components/ and any discovery errors."""
     discovered: List[Path] = []
+    errors: List[str] = []
     if not (root / ".git").exists():
-        return discovered
+        return discovered, errors
+
+    resolved_ref = _resolve_git_base_ref(root, base_ref)
+    if resolved_ref is None:
+        errors.append(
+            f"Unable to discover newly added UI components: git base ref '{base_ref}' could not be resolved"
+        )
+        return discovered, errors
 
     commands = [
-        ["git", "diff", "--name-only", "--diff-filter=A", base_ref, "--", "ui/src/components"],
+        ["git", "diff", "--name-only", "--diff-filter=A", resolved_ref, "--", "ui/src/components"],
         ["git", "ls-files", "--others", "--exclude-standard", "--", "ui/src/components"],
     ]
     for cmd in commands:
@@ -241,9 +365,12 @@ def _git_new_ui_component_paths(root: Path, base_ref: str) -> List[Path]:
                 text=True,
                 check=False,
             )
-        except OSError:
+        except OSError as exc:
+            errors.append(f"Unable to run {' '.join(cmd)}: {exc}")
             continue
         if proc.returncode != 0:
+            stderr = proc.stderr.strip() or f"exit code {proc.returncode}"
+            errors.append(f"Git UI discovery command failed ({' '.join(cmd)}): {stderr}")
             continue
         for rel in proc.stdout.splitlines():
             rel = rel.strip()
@@ -252,7 +379,7 @@ def _git_new_ui_component_paths(root: Path, base_ref: str) -> List[Path]:
             p = root / rel
             if p.is_file() and p.suffix in (".ts", ".tsx") and not _is_test_ts_path(p):
                 discovered.append(p)
-    return discovered
+    return discovered, errors
 
 
 def check_no_raw_title_in_new_ui_components(
@@ -262,6 +389,7 @@ def check_no_raw_title_in_new_ui_components(
 ) -> Tuple[int, List[str]]:
     """Verify zero raw HTML `title=` attributes in new and modern UI components."""
     targets: List[Path] = []
+    violations: List[str] = []
 
     for rel in MODERN_UI_COMPONENTS:
         p = root / rel
@@ -275,7 +403,9 @@ def check_no_raw_title_in_new_ui_components(
                 if p.is_file() and p.suffix in (".ts", ".tsx") and not _is_test_ts_path(p):
                     targets.append(p)
 
-    targets.extend(_git_new_ui_component_paths(root, base_ref))
+    git_targets, discovery_errors = _git_new_ui_component_paths(root, base_ref)
+    targets.extend(git_targets)
+    violations.extend(discovery_errors)
 
     if extra_ui_paths:
         for raw_p in extra_ui_paths:
@@ -284,7 +414,6 @@ def check_no_raw_title_in_new_ui_components(
                 targets.append(p)
 
     unique_targets = sorted({p.resolve() for p in targets})
-    violations: List[str] = []
 
     for path in unique_targets:
         try:
