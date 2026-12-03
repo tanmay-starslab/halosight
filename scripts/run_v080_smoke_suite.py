@@ -42,6 +42,7 @@ import importlib.util
 import io
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -90,7 +91,8 @@ SPLAT_MODULE_FILES: Tuple[str, ...] = (
 
 FORBIDDEN_SPLAT_IN_1D_RE = re.compile(
     r"(?:\b(?:gaussian_splat|splats_api|CGSSPLT1|AstroGaussianSplat|"
-    r"read_splat_pack|write_splat_pack|SplatHierarchy)\b|/api/splats\b)"
+    r"read_splat_pack|write_splat_pack|SplatHierarchy|"
+    r"build_astro_splat_pack|extract_analytical_1d_sightline)\b|/api/splats\b)"
 )
 
 FORBIDDEN_1D_IN_SPLAT_RE = re.compile(
@@ -322,15 +324,14 @@ def check_ui_invariants(root: Path, timeout_s: float = 60.0) -> SmokeCheckResult
     )
 
 
-def _load_benchmark_module(root: Path) -> Any:
-    """Dynamically load `scripts/benchmark_astro_3dgs.py` from `root`."""
-    bench_path = root / "scripts" / "benchmark_astro_3dgs.py"
-    if not bench_path.is_file():
-        raise FileNotFoundError(f"Missing benchmark script: {bench_path}")
-    module_name = f"_v080_smoke_bench_{abs(hash(str(bench_path.resolve())))}"
-    spec = importlib.util.spec_from_file_location(module_name, str(bench_path))
+def _load_python_script_module(script_path: Path, prefix: str) -> Any:
+    """Dynamically load a Python script module from `script_path`."""
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Missing script: {script_path}")
+    module_name = f"_{prefix}_{abs(hash(str(script_path.resolve())))}"
+    spec = importlib.util.spec_from_file_location(module_name, str(script_path))
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not create module spec for {bench_path}")
+        raise RuntimeError(f"Could not create module spec for {script_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
@@ -338,6 +339,79 @@ def _load_benchmark_module(root: Path) -> Any:
     finally:
         sys.modules.pop(module_name, None)
     return module
+
+
+def _load_benchmark_module(root: Path) -> Any:
+    """Dynamically load `scripts/benchmark_astro_3dgs.py` from `root`."""
+    return _load_python_script_module(
+        root / "scripts" / "benchmark_astro_3dgs.py",
+        "v080_smoke_bench",
+    )
+
+
+def _verify_cgssplt1_wire_roundtrip(
+    root: Path,
+    *,
+    n_splats: int = 32,
+    f64_tol: float = MOMENT_CONSERVATION_F64_TOL,
+    f32_tol: float = 1.0e-5,
+) -> Dict[str, Any]:
+    """Exercise the real 40-byte header + 64-byte LE CGSSPLT1 wire encoder/decoder."""
+    pack_script = root / "scripts" / "build_astro_splat_pack.py"
+    if not pack_script.is_file():
+        raise FileNotFoundError(f"Missing CGSSPLT1 pack builder: {pack_script}")
+    pack_mod = _load_python_script_module(pack_script, "v080_smoke_pack")
+
+    positions = [
+        (float(i - n_splats / 2) * 1.25, float((i % 7) - 3) * 2.5, float((i % 5) - 2) * 1.75)
+        for i in range(n_splats)
+    ]
+    hsml = [0.5 + 0.1 * (i % 5) for i in range(n_splats)]
+    masses = [1.0e5 * (1.0 + 0.125 * i) for i in range(n_splats)]
+    temps = [1.0e4 * (1.0 + 0.5 * (i % 4)) for i in range(n_splats)]
+    metals = [0.1 + 0.05 * (i % 6) for i in range(n_splats)]
+
+    splats = pack_mod.splats_from_particles(
+        positions,
+        hsml,
+        masses,
+        temps,
+        metals,
+    )
+    input_total_mass = sum(masses)
+    header, raw = pack_mod.write_splat_pack_bytes(splats)
+    expected_bytes = pack_mod.SPLAT_PACK_HEADER_SIZE + n_splats * pack_mod.SPLAT_RECORD_BYTES
+    if len(raw) != expected_bytes or raw[:8] != pack_mod.SPLAT_PACK_MAGIC:
+        raise ValueError(
+            f"Unexpected CGSSPLT1 wire payload: len={len(raw)} (expected {expected_bytes}), magic={raw[:8]!r}"
+        )
+
+    decoded_header, decoded_splats = pack_mod.read_splat_pack(raw)
+    if (
+        decoded_header.splat_count != n_splats
+        or decoded_header.record_bytes != pack_mod.SPLAT_RECORD_BYTES
+        or len(decoded_splats) != n_splats
+        or decoded_header.payload_crc32 != header.payload_crc32
+        or decoded_header.header_crc32 != header.header_crc32
+    ):
+        raise ValueError("Decoded CGSSPLT1 header/record metadata mismatch")
+
+    header_mass_rel_err = abs(decoded_header.total_weight - input_total_mass) / input_total_mass
+    decoded_f32_mass = sum(float(s.weight) for s in decoded_splats)
+    record_f32_mass_rel_err = abs(decoded_f32_mass - input_total_mass) / input_total_mass
+    wire_ok = (
+        math.isfinite(header_mass_rel_err)
+        and math.isfinite(record_f32_mass_rel_err)
+        and header_mass_rel_err <= f64_tol
+        and record_f32_mass_rel_err <= f32_tol
+    )
+    return {
+        "wire_roundtrip_passed": wire_ok,
+        "wire_splat_count": n_splats,
+        "wire_bytes": len(raw),
+        "wire_header_f64_mass_rel_err": header_mass_rel_err,
+        "wire_records_f32_mass_rel_err": record_f32_mass_rel_err,
+    }
 
 
 def check_cgssplt1_moment_conservation(
@@ -348,7 +422,7 @@ def check_cgssplt1_moment_conservation(
     seed: int = QUICK_BENCH_SEED,
     f64_tol: float = MOMENT_CONSERVATION_F64_TOL,
 ) -> SmokeCheckResult:
-    """Validate synthetic quick CGSSPLT1 benchmark moment conservation (<= 1e-12 f64)."""
+    """Validate synthetic quick CGSSPLT1 moment conservation (<= 1e-12 f64) & binary wire round-trip."""
     t0 = time.perf_counter()
     try:
         bench = _load_benchmark_module(root)
@@ -358,13 +432,14 @@ def check_cgssplt1_moment_conservation(
             grid_size=grid_size,
             seed=seed,
         )
+        wire = _verify_cgssplt1_wire_roundtrip(root, f64_tol=f64_tol)
     except Exception as exc:  # noqa: BLE001
         return SmokeCheckResult(
             name="cgssplt1_moment_conservation",
             category="offline",
             ok=False,
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            detail=f"Benchmark execution failed: {exc}",
+            detail=f"Benchmark/wire verification failed: {exc}",
             data={"tolerance_f64": f64_tol},
         )
 
@@ -378,6 +453,7 @@ def check_cgssplt1_moment_conservation(
     )
     moment_passed = bool(summary.get("moment_conservation_passed", False))
     roundtrip_passed = bool(summary.get("cgssplt1_roundtrip_passed", False))
+    wire_passed = bool(wire.get("wire_roundtrip_passed", False))
 
     ok = (
         math.isfinite(max_moment_rel_err)
@@ -386,12 +462,14 @@ def check_cgssplt1_moment_conservation(
         and cgssplt1_max_mass_rel_err <= f64_tol
         and moment_passed
         and roundtrip_passed
+        and wire_passed
     )
     detail = (
         f"f64 max_moment_rel_err={max_moment_rel_err:.2e}, "
         f"cgssplt1_f64_mass_err={cgssplt1_max_mass_rel_err:.2e} "
         f"(tol <= {f64_tol:.0e}), "
-        f"cgssplt1_f32_err={cgssplt1_max_f32_err:.2e}"
+        f"cgssplt1_f32_err={cgssplt1_max_f32_err:.2e}, "
+        f"wire_64B_roundtrip={'ok' if wire_passed else 'fail'} ({wire['wire_bytes']} B)"
     )
     return SmokeCheckResult(
         name="cgssplt1_moment_conservation",
@@ -411,6 +489,7 @@ def check_cgssplt1_moment_conservation(
             "cgssplt1_max_f32_moment_rel_err": cgssplt1_max_f32_err,
             "moment_conservation_passed": moment_passed,
             "cgssplt1_roundtrip_passed": roundtrip_passed,
+            **wire,
         },
     )
 
@@ -585,6 +664,7 @@ def probe_live_endpoint(
     path: str,
     expect_json_object: bool,
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
+    auth_token: Optional[str] = None,
 ) -> SmokeCheckResult:
     """Probe a single live HTTP endpoint with a short timeout and clean status reporting."""
     url = f"{base_url}{path}"
@@ -593,6 +673,9 @@ def probe_live_endpoint(
         "Accept": "application/json" if expect_json_object else "text/html, */*",
         "User-Agent": "HaloSight-v080-SmokeSuite/1.0",
     }
+    cleaned_token = auth_token.strip() if isinstance(auth_token, str) else ""
+    if cleaned_token and path.startswith("/api/"):
+        headers["Authorization"] = f"Bearer {cleaned_token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     opener = (
         urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -740,6 +823,7 @@ def run_smoke_suite(
     root: Path,
     base_url: Optional[str] = None,
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
+    auth_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute offline checks and optional live server probes, returning a JSON-ready report."""
     resolved_root = root.resolve()
@@ -761,6 +845,7 @@ def run_smoke_suite(
                     path=path,
                     expect_json_object=expect_json,
                     timeout_s=timeout_s,
+                    auth_token=auth_token,
                 )
             )
 
@@ -801,6 +886,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional live HaloSight server base URL (e.g. http://127.0.0.1:8790) to probe /api/health, /docs/, /api/splats/status",
+    )
+    parser.add_argument(
+        "--auth-token",
+        type=str,
+        default=os.environ.get("CGS_AUTH_TOKEN"),
+        help="Optional Bearer auth token for /api/* live probes (defaults to CGS_AUTH_TOKEN env var)",
     )
     parser.add_argument(
         "--timeout",
@@ -851,6 +942,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         root=args.root,
         base_url=None if args.offline else args.base_url,
         timeout_s=args.timeout,
+        auth_token=args.auth_token,
     )
     rendered = json.dumps(report, indent=2, allow_nan=False) + "\n"
 

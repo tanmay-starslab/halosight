@@ -121,6 +121,8 @@ def test_real_repo_offline_smoke_suite_passes() -> None:
     assert by_name["cgssplt1_moment_conservation"]["ok"] is True
     assert by_name["cgssplt1_moment_conservation"]["data"]["max_moment_rel_err"] <= 1.0e-12
     assert by_name["cgssplt1_moment_conservation"]["data"]["cgssplt1_max_mass_rel_err"] <= 1.0e-12
+    assert by_name["cgssplt1_moment_conservation"]["data"]["wire_roundtrip_passed"] is True
+    assert by_name["cgssplt1_moment_conservation"]["data"]["wire_bytes"] == 40 + 32 * 64
     assert by_name["release_docs_and_paper"]["ok"] is True
     assert by_name["astro_3dgs_scientific_boundary"]["ok"] is True
 
@@ -226,6 +228,16 @@ def test_scientific_boundary_clean_and_violations(tmp_path: Path) -> None:
     assert bad_splat.ok is False
     assert any("splats_api.rs" in v for v in bad_splat.data["violations"])
 
+    # Restore and inject build_astro_splat_pack reference into Python 1D spectroscopy bridge
+    _write_minimal_clean_boundary_repo(tmp_path)
+    (tmp_path / "scripts/tng_spectra_bridge.py").write_text(
+        "from build_astro_splat_pack import extract_analytical_1d_sightline\n",
+        encoding="utf-8",
+    )
+    bad_py = smoke.check_astro_3dgs_scientific_boundary(tmp_path)
+    assert bad_py.ok is False
+    assert any("tng_spectra_bridge.py" in v for v in bad_py.data["violations"])
+
     # Restore and inject bad router dispatch in lib.rs
     _write_minimal_clean_boundary_repo(tmp_path)
     (tmp_path / "crates/cgs-server/src/lib.rs").write_text(
@@ -327,3 +339,75 @@ def test_live_server_connection_refused_reports_cleanly() -> None:
     assert res.ok is False
     assert res.data["status_code"] is None
     assert res.detail
+
+
+def test_live_server_auth_token_bearer_for_api_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected_token = "smoke-secret-token-v080"
+    routes = _default_live_routes()
+    seen_auth_headers: Dict[str, str | None] = {}
+
+    class AuthHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            auth_hdr = self.headers.get("Authorization")
+            seen_auth_headers[self.path] = auth_hdr
+            if self.path.startswith("/api/") and auth_hdr != f"Bearer {expected_token}":
+                body = b'{"error":"unauthorized"}'
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            status, ctype, body = routes.get(
+                self.path, (404, "text/plain; charset=utf-8", b"not found")
+            )
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
+    port = server.server_address[1]
+    assert port != 8790
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        # Without token -> 401 on /api/health
+        unauth = smoke.probe_live_endpoint(base_url, "live_api_health", "/api/health", True, 2.0)
+        assert unauth.ok is False
+        assert unauth.data["status_code"] == 401
+
+        # With CGS_AUTH_TOKEN env var -> all 7 checks pass, /docs/ does not receive token,
+        # and the secret token is never written to the JSON report.
+        monkeypatch.setenv("CGS_AUTH_TOKEN", expected_token)
+        out_file = tmp_path / "auth_report.json"
+        rc = smoke.main(
+            [
+                "--root",
+                str(REPO_ROOT),
+                "--base-url",
+                base_url,
+                "--timeout",
+                "3.0",
+                "--json-out",
+                str(out_file),
+                "--quiet",
+            ]
+        )
+        assert rc == 0
+        raw_report = out_file.read_text(encoding="utf-8")
+        assert expected_token not in raw_report
+        assert seen_auth_headers["/api/health"] == f"Bearer {expected_token}"
+        assert seen_auth_headers["/api/splats/status"] == f"Bearer {expected_token}"
+        assert seen_auth_headers["/docs/"] is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
