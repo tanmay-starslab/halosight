@@ -78,6 +78,26 @@ const renderSbSearchIcon = () => renderShellGlassIcon('search-palette', 18, 'sb-
 const renderSbSoundIcon = (enabled: boolean) =>
   renderShellGlassIcon(enabled ? 'sound-on' : 'sound-off', 18, 'sb-icon');
 
+const ANGLE_VENDOR_PART_RE =
+  /^(?:(?:apple|nvidia|amd|intel|google|ati|microsoft|qualcomm|arm|mesa(?:\/x\.org)?|vmware|parallels|broadcom|imagination|vivante|x\.org|advanced\s+micro\s+devices)(?:\s+(?:technologies|corporation|corp\.?|inc\.?|llc|ltd\.?|co\.?|semiconductor|graphics|electronics))*\.?(?:\s*\([^()]*\))?|inc\.?|corp\.?|llc|ltd\.?)$/i;
+
+function splitTopLevelCommas(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
 export function formatCompactGpuRenderer(raw: string, maxChars = 22): string {
   const cleaned = (raw ?? '').trim();
   if (!cleaned) return 'WebGL2';
@@ -88,8 +108,7 @@ export function formatCompactGpuRenderer(raw: string, maxChars = 22): string {
   const angleMatch = label.match(/^ANGLE\s*\((.+)\)$/i);
   if (angleMatch) {
     const inner = angleMatch[1];
-    const parts = inner
-      .split(',')
+    const parts = splitTopLevelCommas(inner)
       .map((p) => p.trim())
       .filter(
         (p) =>
@@ -99,12 +118,7 @@ export function formatCompactGpuRenderer(raw: string, maxChars = 22): string {
             p,
           ),
       );
-    const nonVendor = parts.find(
-      (p) =>
-        !/^(?:apple|nvidia|amd|intel|google|ati|microsoft|qualcomm|arm|mesa|vmware|parallels)$/i.test(
-          p,
-        ),
-    );
+    const nonVendor = parts.find((p) => !ANGLE_VENDOR_PART_RE.test(p));
     label = nonVendor ?? parts[1] ?? parts[0] ?? inner;
   }
 
@@ -117,8 +131,9 @@ export function formatCompactGpuRenderer(raw: string, maxChars = 22): string {
     .replace(/\bDirect3D\d*(?:\s+vs_\d+_\d+)?(?:\s+ps_\d+_\d+)?/gi, '')
     .replace(/\b(?:vs|ps)_\d+_\d+\b/gi, '')
     .replace(/\bUnspecified Version\b/gi, '')
-    .replace(/\bOpenGL\s+(?:ES\s+)?[\d.]+\b/gi, '')
+    .replace(/\bOpenGL\s+(?:ES\s+)?(?:[\d.]+|Engine)\b/gi, '')
     .replace(/\bMetal\s+[\d.]+\b/gi, '')
+    .replace(/\/PCIe(?:\/SSE\d+)?/gi, '')
     .replace(/\(\s*0x[0-9a-f]+\s*\)/gi, '')
     .replace(/(?:\s*\([^()]*\))+\s*$/g, '')
     .replace(/^NVIDIA\s+(?=(?:GeForce|Quadro|Tesla|TITAN|RTX|GTX)\b)/i, '')

@@ -223,6 +223,58 @@ describe('Wave 102G: Compact StatusBar GPU Renderer Formatting & Tooltip', () =>
     assert.equal(formatCompactGpuRenderer('   \t\n  '), 'WebGL2');
   });
 
+  it('skips extended vendor names in ANGLE strings (ATI Technologies Inc., Intel Inc., NVIDIA Corporation, Google Inc., Mesa/X.org)', () => {
+    const cases: Array<[string, string]> = [
+      [
+        'ANGLE (ATI Technologies Inc., AMD Radeon Pro 455 OpenGL Engine, OpenGL 4.1)',
+        'Radeon Pro 455',
+      ],
+      [
+        'ANGLE (Intel Inc., Intel(R) Iris(TM) Plus Graphics 640, OpenGL 4.1)',
+        'Intel Iris Plus Graph…',
+      ],
+      [
+        'ANGLE (NVIDIA Corporation, NVIDIA GeForce GTX 1080/PCIe/SSE2, OpenGL 4.5)',
+        'GeForce GTX 1080',
+      ],
+      [
+        'ANGLE (Google Inc. (Apple), ANGLE Metal Renderer: Apple M1 Pro, Unspecified Version)',
+        'Apple M1 Pro',
+      ],
+      ['ANGLE (Mesa/X.org, llvmpipe (LLVM 15.0.7, 256 bits), OpenGL 4.5)', 'llvmpipe'],
+    ];
+
+    for (const [raw, expected] of cases) {
+      const compact = formatCompactGpuRenderer(raw);
+      assert.equal(compact, expected, `Unexpected compact label for: ${raw}`);
+      assert.ok(compact.length <= 22, `Expected <= 22 chars, got ${compact.length}: ${compact}`);
+    }
+  });
+
+  it('escapes HTML/XSS characters in both compact GPU label and hover tooltip attribute', () => {
+    const env = installFakeDom();
+    let statusBar: StatusBar | null = null;
+    try {
+      const xssRenderer = '<img src=x onerror="alert(1)"> & GPU';
+      statusBar = new StatusBar();
+      statusBar.setActiveWorkspace('cgm');
+      statusBar.setTelemetry({ fps: 45, renderer: xssRenderer });
+
+      const leftCtx = statusBar.el.querySelector('[data-slot="left-ctx"]') as unknown as FakeNode;
+      const html = leftCtx.innerHTML;
+
+      assert.ok(!html.includes('<img'), 'Raw HTML tag must not be injected into StatusBar DOM');
+      assert.ok(html.includes('&lt;img'), 'Compact label must HTML-escape angle brackets');
+
+      const gpuSpanMatch = html.match(/<span\b[^>]*data-slot="gpu-fps"[^>]*>/);
+      assert.ok(gpuSpanMatch, 'Expected [data-slot="gpu-fps"] readout element');
+      assert.equal(extractAttr(gpuSpanMatch[0], 'data-tip'), `${xssRenderer} — 45 fps`);
+    } finally {
+      statusBar?.destroy();
+      env.restore();
+    }
+  });
+
   it('renders short GPU label in [data-slot="gpu-renderer-short"] while preserving full raw specs in hover tooltip', () => {
     const env = installFakeDom();
     let statusBar: StatusBar | null = null;
