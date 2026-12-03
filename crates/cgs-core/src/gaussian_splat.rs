@@ -952,6 +952,43 @@ fn read_header<R: Read>(
     })
 }
 
+/// Read and validate the 40-byte little-endian `CGSSPLT1` header from `reader`.
+pub fn read_splat_pack_header<R: Read>(
+    reader: &mut R,
+    limits: SplatPackLimits,
+) -> Result<SplatPackHeader, SplatError> {
+    read_header(reader, limits)
+}
+
+/// Encode a valid 40-byte little-endian `CGSSPLT1` header with computed IEEE 802.3 header CRC32.
+pub fn encode_splat_pack_header(
+    splat_count: u32,
+    payload_crc32: u32,
+    total_weight: f64,
+    bounding_radius_kpc: f32,
+) -> Result<[u8; SPLAT_PACK_HEADER_SIZE], SplatError> {
+    if !total_weight.is_finite() || !bounding_radius_kpc.is_finite() || bounding_radius_kpc < 0.0 {
+        return Err(SplatError::InvalidSplat(
+            "summary metadata overflowed to non-finite or negative value".into(),
+        ));
+    }
+    let mut hdr_bytes = [0u8; SPLAT_PACK_HEADER_SIZE];
+    {
+        let mut cursor = &mut hdr_bytes[..36];
+        cursor.write_all(&SPLAT_PACK_MAGIC)?;
+        cursor.write_u16::<LittleEndian>(SPLAT_PACK_VERSION)?;
+        cursor.write_u16::<LittleEndian>(0)?; // flags
+        cursor.write_u32::<LittleEndian>(splat_count)?;
+        cursor.write_u32::<LittleEndian>(SPLAT_RECORD_BYTES)?;
+        cursor.write_u32::<LittleEndian>(payload_crc32)?;
+        cursor.write_f64::<LittleEndian>(total_weight)?;
+        cursor.write_f32::<LittleEndian>(bounding_radius_kpc)?;
+    }
+    let header_crc32 = crc32_ieee(&hdr_bytes[..36]);
+    (&mut hdr_bytes[36..40]).write_u32::<LittleEndian>(header_crc32)?;
+    Ok(hdr_bytes)
+}
+
 /// Write splats into a deterministic, importance-sorted `CGSSPLT1` binary pack.
 ///
 /// Validates every splat, sorts a copy by descending physical importance, computes
@@ -1367,6 +1404,778 @@ pub fn splats_from_snapshot(
     }
 
     out
+}
+
+// ============================================================================
+// Training-Free Moment-Conserving Hierarchical Octree Merger (Wave 96A)
+// ============================================================================
+
+/// Exact double-precision 0th, 1st, and 2nd spatial moments of an ensemble of
+/// 3D Gaussian splats:
+/// - 0th moment: total physical weight $W = \sum_k w_k$
+/// - 1st moment: center of mass $\boldsymbol{\mu} = \frac{1}{W} \sum_k w_k \boldsymbol{\mu}_k$
+/// - 2nd moment: global anisotropic covariance
+///   $\boldsymbol{\Sigma} = \frac{1}{W} \sum_k w_k \left(\boldsymbol{\Sigma}_k + (\boldsymbol{\mu}_k - \boldsymbol{\mu})(\boldsymbol{\mu}_k - \boldsymbol{\mu})^T\right)$
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GaussianMoments64 {
+    pub weight: f64,
+    pub mean_kpc: [f64; 3],
+    pub cov_kpc2: [[f64; 3]; 3],
+}
+
+impl GaussianMoments64 {
+    /// Compute exact moments for a single validated splat.
+    pub fn from_splat(splat: &AstroGaussianSplat) -> Result<Self, SplatError> {
+        splat.validate()?;
+        if !splat.weight.is_finite() || splat.weight <= 0.0 {
+            return Err(SplatError::InvalidSplat(
+                "moment-conserving merge requires strictly positive finite weights".into(),
+            ));
+        }
+        Ok(Self {
+            weight: splat.weight,
+            mean_kpc: [
+                splat.position_kpc[0] as f64,
+                splat.position_kpc[1] as f64,
+                splat.position_kpc[2] as f64,
+            ],
+            cov_kpc2: splat.covariance_3d(),
+        })
+    }
+
+    /// Combine a non-empty slice of [`GaussianMoments64`] via the exact parallel-axis
+    /// (Huygens–Steiner) theorem, conserving 0th, 1st, and 2nd moments identically.
+    pub fn combine(children: &[Self]) -> Result<Self, SplatError> {
+        if children.is_empty() {
+            return Err(SplatError::InvalidSplat(
+                "cannot combine empty moment slice".into(),
+            ));
+        }
+        let mut total_w = 0.0_f64;
+        let mut weighted_mu = [0.0_f64; 3];
+        for c in children {
+            if !c.weight.is_finite() || c.weight <= 0.0 {
+                return Err(SplatError::InvalidSplat(
+                    "moment-conserving merge requires strictly positive finite weights".into(),
+                ));
+            }
+            total_w += c.weight;
+            weighted_mu[0] += c.weight * c.mean_kpc[0];
+            weighted_mu[1] += c.weight * c.mean_kpc[1];
+            weighted_mu[2] += c.weight * c.mean_kpc[2];
+        }
+        if !total_w.is_finite() || total_w <= 0.0 {
+            return Err(SplatError::InvalidSplat(
+                "total merged weight must be finite and strictly positive".into(),
+            ));
+        }
+        let inv_w = total_w.recip();
+        let mean_kpc = [
+            weighted_mu[0] * inv_w,
+            weighted_mu[1] * inv_w,
+            weighted_mu[2] * inv_w,
+        ];
+
+        let mut cov = [[0.0_f64; 3]; 3];
+        for c in children {
+            let d = [
+                c.mean_kpc[0] - mean_kpc[0],
+                c.mean_kpc[1] - mean_kpc[1],
+                c.mean_kpc[2] - mean_kpc[2],
+            ];
+            let w = c.weight;
+            for i in 0..3 {
+                for j in i..3 {
+                    cov[i][j] += w * (c.cov_kpc2[i][j] + d[i] * d[j]);
+                }
+            }
+        }
+        for i in 0..3 {
+            for j in i..3 {
+                let v = cov[i][j] * inv_w;
+                cov[i][j] = v;
+                cov[j][i] = v;
+            }
+        }
+
+        Ok(Self {
+            weight: total_w,
+            mean_kpc,
+            cov_kpc2: cov,
+        })
+    }
+}
+
+/// Compute exact double-precision global 0th, 1st, and 2nd moments of a splat ensemble.
+pub fn compute_splat_moments_f64(
+    splats: &[AstroGaussianSplat],
+) -> Result<GaussianMoments64, SplatError> {
+    if splats.is_empty() {
+        return Err(SplatError::InvalidSplat(
+            "cannot compute moments of empty splat slice".into(),
+        ));
+    }
+    let mut total_w = 0.0_f64;
+    let mut weighted_mu = [0.0_f64; 3];
+    for s in splats {
+        s.validate()?;
+        if !s.weight.is_finite() || s.weight <= 0.0 {
+            return Err(SplatError::InvalidSplat(
+                "moment computation requires strictly positive finite weights".into(),
+            ));
+        }
+        total_w += s.weight;
+        weighted_mu[0] += s.weight * (s.position_kpc[0] as f64);
+        weighted_mu[1] += s.weight * (s.position_kpc[1] as f64);
+        weighted_mu[2] += s.weight * (s.position_kpc[2] as f64);
+    }
+    if !total_w.is_finite() || total_w <= 0.0 {
+        return Err(SplatError::InvalidSplat(
+            "total weight must be finite and strictly positive".into(),
+        ));
+    }
+    let inv_w = total_w.recip();
+    let mean_kpc = [
+        weighted_mu[0] * inv_w,
+        weighted_mu[1] * inv_w,
+        weighted_mu[2] * inv_w,
+    ];
+
+    let mut cov = [[0.0_f64; 3]; 3];
+    for s in splats {
+        let scov = s.covariance_3d();
+        let d = [
+            (s.position_kpc[0] as f64) - mean_kpc[0],
+            (s.position_kpc[1] as f64) - mean_kpc[1],
+            (s.position_kpc[2] as f64) - mean_kpc[2],
+        ];
+        let w = s.weight;
+        for i in 0..3 {
+            for j in i..3 {
+                cov[i][j] += w * (scov[i][j] + d[i] * d[j]);
+            }
+        }
+    }
+    for i in 0..3 {
+        for j in i..3 {
+            let v = cov[i][j] * inv_w;
+            cov[i][j] = v;
+            cov[j][i] = v;
+        }
+    }
+
+    Ok(GaussianMoments64 {
+        weight: total_w,
+        mean_kpc,
+        cov_kpc2: cov,
+    })
+}
+
+/// Exact symmetric $3 \times 3$ Jacobi eigendecomposition.
+///
+/// Returns `(eigenvalues_desc, rot)` where `eigenvalues_desc[0] >= eigenvalues_desc[1] >= eigenvalues_desc[2]`,
+/// columns of `rot` are orthonormal eigenvectors (`rot^T * rot = I`), `det(rot) = +1` (proper right-handed
+/// rotation), and `rot * diag(eigenvalues_desc) * rot^T = sym` to double-precision accuracy.
+pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    // Symmetrize input defensively.
+    let mut a = [
+        [sym[0][0], 0.5 * (sym[0][1] + sym[1][0]), 0.5 * (sym[0][2] + sym[2][0])],
+        [0.5 * (sym[0][1] + sym[1][0]), sym[1][1], 0.5 * (sym[1][2] + sym[2][1])],
+        [0.5 * (sym[0][2] + sym[2][0]), 0.5 * (sym[1][2] + sym[2][1]), sym[2][2]],
+    ];
+    let mut v = [
+        [1.0_f64, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+
+    const MAX_SWEEPS: usize = 64;
+    for _ in 0..MAX_SWEEPS {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            p = 0;
+            q = 2;
+            max_off = a[0][2].abs();
+        }
+        if a[1][2].abs() > max_off {
+            p = 1;
+            q = 2;
+            max_off = a[1][2].abs();
+        }
+
+        let diag_scale = (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()).max(1.0e-30);
+        if max_off <= 1.0e-15 * diag_scale {
+            break;
+        }
+
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = (1.0 + t * t).sqrt().recip();
+        let s = t * c;
+
+        // Update A = J^T A J
+        let r = 3 - p - q;
+        let arp = a[r][p];
+        let arq = a[r][q];
+
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+
+        let new_arp = c * arp - s * arq;
+        let new_arq = s * arp + c * arq;
+        a[r][p] = new_arp;
+        a[p][r] = new_arp;
+        a[r][q] = new_arq;
+        a[q][r] = new_arq;
+
+        // Accumulate eigenvectors V = V J
+        for row in &mut v {
+            let vp = row[p];
+            let vq = row[q];
+            row[p] = c * vp - s * vq;
+            row[q] = s * vp + c * vq;
+        }
+    }
+
+    // Sort eigenpairs by descending eigenvalue.
+    let mut order = [0usize, 1, 2];
+    let diag = [a[0][0], a[1][1], a[2][2]];
+    order.sort_by(|&i, &j| diag[j].total_cmp(&diag[i]).then_with(|| i.cmp(&j)));
+
+    let eigenvalues = [diag[order[0]], diag[order[1]], diag[order[2]]];
+    let mut rot = [[0.0_f64; 3]; 3];
+    for row in 0..3 {
+        for col in 0..3 {
+            rot[row][col] = v[row][order[col]];
+        }
+    }
+
+    // Enforce right-handedness: det(rot) == +1.
+    let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
+        - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
+        + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
+    if det < 0.0 {
+        for row in &mut rot {
+            row[2] = -row[2];
+        }
+    }
+
+    (eigenvalues, rot)
+}
+
+/// Convert a proper right-handed $3 \times 3$ rotation matrix ($\det R = +1$) into a
+/// canonical unit scalar-last quaternion `[x, y, z, w]` (`w >= 0`) via Shepperd's method.
+pub fn rotation_matrix_to_quat_f64(r: &[[f64; 3]; 3]) -> [f64; 4] {
+    let trace = r[0][0] + r[1][1] + r[2][2];
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        (
+            (r[2][1] - r[1][2]) / s,
+            (r[0][2] - r[2][0]) / s,
+            (r[1][0] - r[0][1]) / s,
+            0.25 * s,
+        )
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
+        (
+            0.25 * s,
+            (r[0][1] + r[1][0]) / s,
+            (r[0][2] + r[2][0]) / s,
+            (r[2][1] - r[1][2]) / s,
+        )
+    } else if r[1][1] > r[2][2] {
+        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
+        (
+            (r[0][1] + r[1][0]) / s,
+            0.25 * s,
+            (r[1][2] + r[2][1]) / s,
+            (r[0][2] - r[2][0]) / s,
+        )
+    } else {
+        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
+        (
+            (r[0][2] + r[2][0]) / s,
+            (r[1][2] + r[2][1]) / s,
+            0.25 * s,
+            (r[1][0] - r[0][1]) / s,
+        )
+    };
+
+    let norm = (x * x + y * y + z * z + w * w).sqrt();
+    if !norm.is_finite() || norm <= 1.0e-30 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv = norm.recip();
+    let sign = if w < 0.0 { -1.0 } else { 1.0 };
+    [x * inv * sign, y * inv * sign, z * inv * sign, w * inv * sign]
+}
+
+/// Merge a non-empty slice of [`AstroGaussianSplat`] primitives into a single anisotropic
+/// 3D Gaussian via **exact training-free analytical moment matching**:
+///
+/// - 0th moment: $W = \sum_k w_k$
+/// - 1st moment: $\boldsymbol{\mu} = \frac{1}{W} \sum_k w_k \boldsymbol{\mu}_k$
+/// - 2nd moment: $\boldsymbol{\Sigma} = \frac{1}{W} \sum_k w_k \left(\boldsymbol{\Sigma}_k + (\boldsymbol{\mu}_k - \boldsymbol{\mu})(\boldsymbol{\mu}_k - \boldsymbol{\mu})^T\right)$
+///
+/// Performs exact symmetric $3 \times 3$ Jacobi eigendecomposition of $\boldsymbol{\Sigma}$
+/// to recover strictly positive principal semi-axes `scale_kpc` and a proper right-handed
+/// unit rotation quaternion `quat` ($\det R = +1$), along with weight-averaged
+/// `temperature_k`, `metallicity_zsun`, `opacity_kappa`, and dominant-weight `phase`.
+pub fn merge_splats_moment_conserving(
+    children: &[AstroGaussianSplat],
+) -> Result<AstroGaussianSplat, SplatError> {
+    let (splat, _moments) = merge_splats_moment_conserving_with_moments(children)?;
+    Ok(splat)
+}
+
+fn merge_splats_moment_conserving_with_moments(
+    children: &[AstroGaussianSplat],
+) -> Result<(AstroGaussianSplat, GaussianMoments64), SplatError> {
+    if children.is_empty() {
+        return Err(SplatError::InvalidSplat(
+            "cannot merge empty splat slice".into(),
+        ));
+    }
+
+    if children.len() == 1 {
+        let c = children[0];
+        let m = GaussianMoments64::from_splat(&c)?;
+        let q = normalize_quat_f64(c.quat);
+        let out = AstroGaussianSplat {
+            quat: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+            ..c
+        };
+        return Ok((out, m));
+    }
+
+    let moments = compute_splat_moments_f64(children)?;
+    let inv_w = moments.weight.recip();
+
+    let mut sum_temp = 0.0_f64;
+    let mut sum_metal = 0.0_f64;
+    let mut sum_kappa = 0.0_f64;
+    let mut phase_weights = [0.0_f64; 4];
+
+    for c in children {
+        let w = c.weight;
+        sum_temp += w * (c.temperature_k as f64);
+        sum_metal += w * (c.metallicity_zsun as f64);
+        sum_kappa += w * (c.opacity_kappa as f64);
+        phase_weights[c.phase.as_u8() as usize] += w;
+    }
+
+    let dominant_phase_idx = phase_weights
+        .iter()
+        .enumerate()
+        .max_by(|(ia, wa), (ib, wb)| wa.total_cmp(wb).then_with(|| ib.cmp(ia)))
+        .map_or(0, |(idx, _)| idx);
+    let phase = SplatPhase::from_u8(dominant_phase_idx as u8)?;
+
+    let (eigs, rot) = jacobi_eigen_sym3x3(&moments.cov_kpc2);
+    let min_var = MIN_SCALE_KPC * MIN_SCALE_KPC;
+    let scale_kpc = [
+        eigs[0].max(min_var).sqrt() as f32,
+        eigs[1].max(min_var).sqrt() as f32,
+        eigs[2].max(min_var).sqrt() as f32,
+    ];
+    let q = rotation_matrix_to_quat_f64(&rot);
+
+    let merged = AstroGaussianSplat {
+        position_kpc: [
+            moments.mean_kpc[0] as f32,
+            moments.mean_kpc[1] as f32,
+            moments.mean_kpc[2] as f32,
+        ],
+        scale_kpc: [
+            scale_kpc[0].max(MIN_SCALE_KPC as f32),
+            scale_kpc[1].max(MIN_SCALE_KPC as f32),
+            scale_kpc[2].max(MIN_SCALE_KPC as f32),
+        ],
+        quat: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
+        weight: moments.weight,
+        temperature_k: (sum_temp * inv_w).max(0.0) as f32,
+        metallicity_zsun: (sum_metal * inv_w).max(0.0) as f32,
+        opacity_kappa: (sum_kappa * inv_w).max(0.0) as f32,
+        phase,
+    };
+    merged.validate()?;
+    Ok((merged, moments))
+}
+
+#[derive(Debug, Clone)]
+struct OctreeNode {
+    start: usize,
+    end: usize,
+    children: Vec<usize>,
+    split_priority: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeapItem {
+    priority: f64,
+    node_idx: usize,
+}
+
+impl PartialEq for HeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority.to_bits() == other.priority.to_bits() && self.node_idx == other.node_idx
+    }
+}
+
+impl Eq for HeapItem {}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap by split_priority; deterministic tie-break by smaller node_idx first.
+        self.priority
+            .total_cmp(&other.priority)
+            .then_with(|| other.node_idx.cmp(&self.node_idx))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Aabb3 {
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+fn build_octree_recursive(
+    splats: &[AstroGaussianSplat],
+    indices: &mut [usize],
+    start: usize,
+    end: usize,
+    bounds: Aabb3,
+    depth: usize,
+    nodes: &mut Vec<OctreeNode>,
+) -> usize {
+    const MAX_OCTREE_DEPTH: usize = 20;
+    let bmin = bounds.min;
+    let bmax = bounds.max;
+
+    let count = end - start;
+    let node_idx = nodes.len();
+    nodes.push(OctreeNode {
+        start,
+        end,
+        children: Vec::new(),
+        split_priority: 0.0,
+    });
+
+    if count <= 1 {
+        return node_idx;
+    }
+
+    let extent = [
+        bmax[0] - bmin[0],
+        bmax[1] - bmin[1],
+        bmax[2] - bmin[2],
+    ];
+    let max_extent = extent[0].max(extent[1]).max(extent[2]);
+    let box_area_proxy = (max_extent * max_extent).max(MIN_SCALE_KPC * MIN_SCALE_KPC);
+
+    let mut total_w = 0.0_f64;
+    for &idx in &indices[start..end] {
+        total_w += splats[idx].weight;
+    }
+    // High-mass, spatially extended internal nodes get expanded first;
+    // low-importance / coarsest octants remain merged.
+    nodes[node_idx].split_priority = total_w * box_area_proxy;
+
+    if depth >= MAX_OCTREE_DEPTH || max_extent <= 1.0e-12 {
+        return node_idx;
+    }
+
+    let mid = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+
+    // Stable deterministic bucket partition into 8 octants.
+    let mut buckets: [Vec<usize>; 8] = std::array::from_fn(|_| Vec::new());
+    for &idx in &indices[start..end] {
+        let p = splats[idx].position_kpc;
+        let ox = usize::from((p[0] as f64) >= mid[0]);
+        let oy = usize::from((p[1] as f64) >= mid[1]);
+        let oz = usize::from((p[2] as f64) >= mid[2]);
+        let oct = ox | (oy << 1) | (oz << 2);
+        buckets[oct].push(idx);
+    }
+
+    let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+    if non_empty <= 1 {
+        // All splats landed in a single octant; tighten to exact bounding box and recurse once.
+        let mut tight_min = [f64::INFINITY; 3];
+        let mut tight_max = [f64::NEG_INFINITY; 3];
+        for &idx in &indices[start..end] {
+            let p = splats[idx].position_kpc;
+            for axis in 0..3 {
+                let v = p[axis] as f64;
+                if v < tight_min[axis] {
+                    tight_min[axis] = v;
+                }
+                if v > tight_max[axis] {
+                    tight_max[axis] = v;
+                }
+            }
+        }
+        let tight_ext = (tight_max[0] - tight_min[0])
+            .max(tight_max[1] - tight_min[1])
+            .max(tight_max[2] - tight_min[2]);
+        if tight_ext <= 1.0e-12 {
+            return node_idx;
+        }
+        let tight_mid = [
+            0.5 * (tight_min[0] + tight_max[0]),
+            0.5 * (tight_min[1] + tight_max[1]),
+            0.5 * (tight_min[2] + tight_max[2]),
+        ];
+        for b in &mut buckets {
+            b.clear();
+        }
+        for &idx in &indices[start..end] {
+            let p = splats[idx].position_kpc;
+            let ox = usize::from((p[0] as f64) >= tight_mid[0]);
+            let oy = usize::from((p[1] as f64) >= tight_mid[1]);
+            let oz = usize::from((p[2] as f64) >= tight_mid[2]);
+            let oct = ox | (oy << 1) | (oz << 2);
+            buckets[oct].push(idx);
+        }
+        if buckets.iter().filter(|b| !b.is_empty()).count() <= 1 {
+            return node_idx;
+        }
+        let mut cursor = start;
+        let mut child_ids = Vec::new();
+        for (oct, bucket) in buckets.iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let c_start = cursor;
+            for &idx in bucket {
+                indices[cursor] = idx;
+                cursor += 1;
+            }
+            let c_end = cursor;
+            let c_min = [
+                if (oct & 1) == 0 { tight_min[0] } else { tight_mid[0] },
+                if (oct & 2) == 0 { tight_min[1] } else { tight_mid[1] },
+                if (oct & 4) == 0 { tight_min[2] } else { tight_mid[2] },
+            ];
+            let c_max = [
+                if (oct & 1) == 0 { tight_mid[0] } else { tight_max[0] },
+                if (oct & 2) == 0 { tight_mid[1] } else { tight_max[1] },
+                if (oct & 4) == 0 { tight_mid[2] } else { tight_max[2] },
+            ];
+            let child = build_octree_recursive(
+                splats,
+                indices,
+                c_start,
+                c_end,
+                Aabb3 { min: c_min, max: c_max },
+                depth + 1,
+                nodes,
+            );
+            child_ids.push(child);
+        }
+        nodes[node_idx].children = child_ids;
+        return node_idx;
+    }
+
+    let mut cursor = start;
+    let mut child_ids = Vec::with_capacity(non_empty);
+    for (oct, bucket) in buckets.iter().enumerate() {
+        if bucket.is_empty() {
+            continue;
+        }
+        let c_start = cursor;
+        for &idx in bucket {
+            indices[cursor] = idx;
+            cursor += 1;
+        }
+        let c_end = cursor;
+        let c_min = [
+            if (oct & 1) == 0 { bmin[0] } else { mid[0] },
+            if (oct & 2) == 0 { bmin[1] } else { mid[1] },
+            if (oct & 4) == 0 { bmin[2] } else { mid[2] },
+        ];
+        let c_max = [
+            if (oct & 1) == 0 { mid[0] } else { bmax[0] },
+            if (oct & 2) == 0 { mid[1] } else { bmax[1] },
+            if (oct & 4) == 0 { mid[2] } else { bmax[2] },
+        ];
+        let child = build_octree_recursive(
+            splats,
+            indices,
+            c_start,
+            c_end,
+            Aabb3 { min: c_min, max: c_max },
+            depth + 1,
+            nodes,
+        );
+        child_ids.push(child);
+    }
+    nodes[node_idx].children = child_ids;
+    node_idx
+}
+
+/// Internal helper returning both the quantized [`AstroGaussianSplat`] LOD hierarchy and
+/// the exact pre-quantization `f64` [`GaussianMoments64`] for every surviving LOD node.
+pub fn build_hierarchical_splat_lod_with_moments(
+    splats: &[AstroGaussianSplat],
+    target_count: usize,
+) -> (Vec<AstroGaussianSplat>, Vec<GaussianMoments64>) {
+    if splats.is_empty() || target_count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    // Filter to valid, strictly positive-weight splats so moment conservation is exact.
+    let valid_indices: Vec<usize> = splats
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.validate().is_ok() && s.weight.is_finite() && s.weight > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+
+    if valid_indices.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    if valid_indices.len() <= target_count {
+        let mut out: Vec<AstroGaussianSplat> = valid_indices.iter().map(|&i| splats[i]).collect();
+        sort_splats_by_importance(&mut out);
+        let moments: Vec<GaussianMoments64> = out
+            .iter()
+            .filter_map(|s| GaussianMoments64::from_splat(s).ok())
+            .collect();
+        return (out, moments);
+    }
+
+    // Compute global bounding box of valid splats.
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for &idx in &valid_indices {
+        let p = splats[idx].position_kpc;
+        for axis in 0..3 {
+            let v = p[axis] as f64;
+            if v < bmin[axis] {
+                bmin[axis] = v;
+            }
+            if v > bmax[axis] {
+                bmax[axis] = v;
+            }
+        }
+    }
+
+    let mut indices = valid_indices;
+    let n_valid = indices.len();
+    let mut nodes = Vec::with_capacity(n_valid.saturating_mul(2));
+    let root = build_octree_recursive(
+        splats,
+        &mut indices,
+        0,
+        n_valid,
+        Aabb3 { min: bmin, max: bmax },
+        0,
+        &mut nodes,
+    );
+
+    // Top-down deterministic priority expansion:
+    // Start with the root (1 node <= target_count) and expand highest-importance
+    // internal nodes while keeping total frontier size <= target_count.
+    // Lowest-importance / coarsest octants remain merged via exact moment conservation.
+    let mut frontier: Vec<usize> = Vec::with_capacity(target_count);
+    let mut heap = std::collections::BinaryHeap::new();
+    let mut active_count: usize = 1;
+
+    if nodes[root].children.len() > 1 {
+        heap.push(HeapItem {
+            priority: nodes[root].split_priority,
+            node_idx: root,
+        });
+    } else {
+        frontier.push(root);
+    }
+
+    while let Some(item) = heap.pop() {
+        let node = &nodes[item.node_idx];
+        let k = node.children.len();
+        if k > 1 && active_count - 1 + k <= target_count {
+            active_count = active_count - 1 + k;
+            for &child_idx in &node.children {
+                if nodes[child_idx].children.len() > 1 {
+                    heap.push(HeapItem {
+                        priority: nodes[child_idx].split_priority,
+                        node_idx: child_idx,
+                    });
+                } else {
+                    frontier.push(child_idx);
+                }
+            }
+        } else {
+            frontier.push(item.node_idx);
+        }
+    }
+
+    let mut out_splats = Vec::with_capacity(frontier.len());
+    let mut out_moments = Vec::with_capacity(frontier.len());
+    let mut scratch = Vec::new();
+
+    for node_idx in frontier {
+        let node = &nodes[node_idx];
+        let slice = &indices[node.start..node.end];
+        if slice.len() == 1 {
+            let s = splats[slice[0]];
+            if let Ok(m) = GaussianMoments64::from_splat(&s) {
+                out_splats.push(s);
+                out_moments.push(m);
+            }
+        } else {
+            scratch.clear();
+            scratch.extend(slice.iter().map(|&i| splats[i]));
+            if let Ok((merged, m)) = merge_splats_moment_conserving_with_moments(&scratch) {
+                out_splats.push(merged);
+                out_moments.push(m);
+            }
+        }
+    }
+
+    // Sort output splats and matching moments in descending physical importance order.
+    let mut perm: Vec<usize> = (0..out_splats.len()).collect();
+    perm.sort_by(|&a, &b| compare_splat_importance_desc(&out_splats[a], &out_splats[b]));
+    let sorted_splats = perm.iter().map(|&i| out_splats[i]).collect();
+    let sorted_moments = perm.iter().map(|&i| out_moments[i]).collect();
+    (sorted_splats, sorted_moments)
+}
+
+/// Deterministic $O(N \log N)$ **training-free** spatial octree LOD builder.
+///
+/// Partitions input splats into an axis-aligned octree and merges the lowest-importance /
+/// coarsest octants via [`merge_splats_moment_conserving`] until `len <= target_count`.
+/// Strictly conserves total weight $W$, center of mass $\boldsymbol{\mu}$, and global
+/// $3 \times 3$ anisotropic covariance tensor $\boldsymbol{\Sigma}$ with zero neural
+/// training and deterministic importance-sorted output ready for `CGSSPLT1` streaming.
+pub fn build_hierarchical_splat_lod(
+    splats: &[AstroGaussianSplat],
+    target_count: usize,
+) -> Vec<AstroGaussianSplat> {
+    build_hierarchical_splat_lod_with_moments(splats, target_count).0
 }
 
 #[cfg(test)]
@@ -1831,5 +2640,264 @@ mod tests {
 
         assert_eq!(bytes_fwd, bytes_rev);
         assert_eq!(bytes_fwd, bytes_shf);
+    }
+
+    #[test]
+    fn test_jacobi_eigen_sym3x3_and_rotation_matrix_to_quat_parity() {
+        let test_cases = [
+            ([5.0_f64, 1.5, 0.3], [0.3, -0.7, 0.6], 1.13),
+            ([2.0, 2.0, 0.4], [0.0, 1.0, 0.0], 0.85), // oblate degenerate
+            ([1.2, 1.2, 1.2], [1.0, 0.0, 0.0], 0.0),  // isotropic
+            ([8.0, 0.5, 0.2], [1.0, 0.0, 0.0], PI),   // 180-deg rotation (trace = -1)
+            ([3.5, 2.1, 0.7], [0.0, 1.0, 0.0], PI),   // 180-deg around y
+            ([4.2, 1.1, 0.6], [0.0, 0.0, 1.0], PI),   // 180-deg around z
+        ];
+
+        for (scales, axis, angle) in test_cases {
+            let splat = AstroGaussianSplat {
+                position_kpc: [0.0, 0.0, 0.0],
+                scale_kpc: [scales[0] as f32, scales[1] as f32, scales[2] as f32],
+                quat: quat_from_axis_angle(axis, angle),
+                weight: 1.0,
+                temperature_k: 1.0e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: 0.0,
+                phase: SplatPhase::Filament,
+            };
+            let cov = splat.covariance_3d();
+            let (eigs, rot) = jacobi_eigen_sym3x3(&cov);
+
+            // Eigenvalues strictly descending
+            assert!(eigs[0] >= eigs[1] && eigs[1] >= eigs[2]);
+            // Right-handed proper rotation: det(R) == +1
+            let d = det3(&rot);
+            assert!(
+                (d - 1.0).abs() < 1.0e-12,
+                "expected det(R) = +1, got {d}"
+            );
+            // Exact reconstruction R * diag(eigs) * R^T == cov
+            let mut max_err = 0.0_f64;
+            for i in 0..3 {
+                for j in 0..3 {
+                    let recon = rot[i][0] * rot[j][0] * eigs[0]
+                        + rot[i][1] * rot[j][1] * eigs[1]
+                        + rot[i][2] * rot[j][2] * eigs[2];
+                    max_err = max_err.max((recon - cov[i][j]).abs());
+                }
+            }
+            assert!(
+                max_err < 1.0e-12 * eigs[0].max(1.0),
+                "Jacobi reconstruction error {max_err:.3e}"
+            );
+
+            // Quaternion round-trip parity
+            let q = rotation_matrix_to_quat_f64(&rot);
+            let q_norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            assert!((q_norm - 1.0).abs() < 1.0e-14);
+            let r_from_q = quat_to_rotation_matrix([q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32]);
+            let mut max_rot_err = 0.0_f64;
+            for i in 0..3 {
+                for j in 0..3 {
+                    max_rot_err = max_rot_err.max((r_from_q[i][j] - rot[i][j]).abs());
+                }
+            }
+            assert!(
+                max_rot_err < 1.0e-6,
+                "quaternion roundtrip error {max_rot_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_merge_splats_moment_conserving_exact_moments_and_validation() {
+        // Empty input rejected
+        assert!(merge_splats_moment_conserving(&[]).is_err());
+
+        let s1 = AstroGaussianSplat {
+            position_kpc: [-3.0, 1.5, -0.5],
+            scale_kpc: [2.0, 0.8, 0.4],
+            quat: quat_from_axis_angle([0.2, 0.9, -0.4], 0.7),
+            weight: 3.0e7,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.4,
+            opacity_kappa: 0.1,
+            phase: SplatPhase::Filament,
+        };
+        let s2 = AstroGaussianSplat {
+            position_kpc: [4.5, -2.0, 1.25],
+            scale_kpc: [1.5, 1.0, 0.5],
+            quat: quat_from_axis_angle([-0.5, 0.3, 0.8], 1.4),
+            weight: 1.0e7,
+            temperature_k: 5.0e5,
+            metallicity_zsun: 1.2,
+            opacity_kappa: 0.5,
+            phase: SplatPhase::Gas,
+        };
+
+        let expected = compute_splat_moments_f64(&[s1, s2]).unwrap();
+        let (merged, merged_f64) = merge_splats_moment_conserving_with_moments(&[s1, s2]).unwrap();
+
+        assert!((merged.weight - expected.weight).abs() / expected.weight < 1.0e-14);
+        assert!((merged_f64.weight - expected.weight).abs() / expected.weight < 1.0e-14);
+        for axis in 0..3 {
+            assert!((merged_f64.mean_kpc[axis] - expected.mean_kpc[axis]).abs() < 1.0e-13);
+            assert!(merged.scale_kpc[axis] > 0.0);
+        }
+        assert_eq!(merged.phase, SplatPhase::Filament);
+        // Weight-averaged thermodynamics: (3*1e4 + 1*5e5)/4 = 1.325e5
+        assert!((merged.temperature_k as f64 - 1.325e5).abs() < 1.0);
+        // (3*0.4 + 1*1.2)/4 = 0.6
+        assert!((merged.metallicity_zsun as f64 - 0.6).abs() < 1.0e-5);
+        // (3*0.1 + 1*0.5)/4 = 0.2
+        assert!((merged.opacity_kappa as f64 - 0.2).abs() < 1.0e-5);
+        // Proper right-handed rotation
+        let r = quat_to_rotation_matrix(merged.quat);
+        assert!((det3(&r) - 1.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn test_hierarchical_splat_lod_4x_and_16x_moment_conservation_disk_plus_filament() {
+        // Build a deterministic anisotropic disk + cosmic-web filament ensemble (1024 splats).
+        let mut splats = Vec::with_capacity(1024);
+        let mut state: u64 = 0x5EED_96A0_1234_5678;
+        let mut next_u01 = || -> f64 {
+            // SplitMix64 deterministic PRNG
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+
+        let disk_tilt = rotation_matrix_from_euler_zyx(0.42, -0.35, 0.28);
+        // 768 tilted exponential-disk gas/star/dust splats
+        for i in 0..768usize {
+            let r = 1.0 + 18.0 * (-next_u01().max(1.0e-6).ln()).min(4.0);
+            let theta = 2.0 * PI * next_u01();
+            let z_local = (next_u01() - 0.5) * 1.4;
+            let p_local = [r * theta.cos(), r * theta.sin(), z_local];
+            let p = mat3_mul_vec3(&disk_tilt, p_local);
+            let phase = match i % 10 {
+                0 => SplatPhase::Dust,
+                1 | 2 => SplatPhase::Star,
+                _ => SplatPhase::Gas,
+            };
+            splats.push(AstroGaussianSplat {
+                position_kpc: [p[0] as f32, p[1] as f32, p[2] as f32],
+                scale_kpc: [
+                    (0.8 + 1.5 * next_u01()) as f32,
+                    (0.4 + 0.6 * next_u01()) as f32,
+                    (0.15 + 0.25 * next_u01()) as f32,
+                ],
+                quat: quat_from_axis_angle(
+                    [next_u01() - 0.5, next_u01() - 0.5, next_u01() - 0.5],
+                    2.0 * PI * next_u01(),
+                ),
+                weight: 1.0e6 * (0.2 + 5.0 * next_u01()),
+                temperature_k: (1.0e4 * (0.5 + 10.0 * next_u01())) as f32,
+                metallicity_zsun: (0.1 + 1.5 * next_u01()) as f32,
+                opacity_kappa: if phase == SplatPhase::Dust { 0.3 } else { 0.0 },
+                phase,
+            });
+        }
+        // 256 elongated cosmic-web filament splats extending to 120 kpc
+        for _ in 0..256usize {
+            let t = (next_u01() - 0.5) * 200.0;
+            let perp1 = (next_u01() - 0.5) * 6.0;
+            let perp2 = (next_u01() - 0.5) * 6.0;
+            let p = [0.6 * t + perp1, -0.5 * t + perp2, 0.62 * t - 0.5 * perp1];
+            splats.push(AstroGaussianSplat {
+                position_kpc: [p[0] as f32, p[1] as f32, p[2] as f32],
+                scale_kpc: [
+                    (3.5 + 3.0 * next_u01()) as f32,
+                    (0.6 + 0.4 * next_u01()) as f32,
+                    (0.5 + 0.3 * next_u01()) as f32,
+                ],
+                quat: quat_from_axis_angle([0.6, -0.5, 0.62], 0.9 * next_u01()),
+                weight: 5.0e6 * (0.5 + 3.0 * next_u01()),
+                temperature_k: 1.5e5,
+                metallicity_zsun: 0.15,
+                opacity_kappa: 0.0,
+                phase: SplatPhase::Filament,
+            });
+        }
+
+        let orig = compute_splat_moments_f64(&splats).unwrap();
+        let orig_cov_norm = (0..3)
+            .flat_map(|i| (0..3).map(move |j| orig.cov_kpc2[i][j].powi(2)))
+            .sum::<f64>()
+            .sqrt();
+        let orig_mu_norm = (orig.mean_kpc[0].powi(2)
+            + orig.mean_kpc[1].powi(2)
+            + orig.mean_kpc[2].powi(2))
+        .sqrt()
+        .max(1.0);
+
+        for (label, target_count) in [("4x", 256usize), ("16x", 64usize)] {
+            let (lod_splats, lod_moments) =
+                build_hierarchical_splat_lod_with_moments(&splats, target_count);
+
+            assert!(
+                !lod_splats.is_empty() && lod_splats.len() <= target_count,
+                "{label}: expected 1..={target_count} splats, got {}",
+                lod_splats.len()
+            );
+            assert_eq!(lod_splats.len(), lod_moments.len());
+
+            // Determinism check: second call produces identical output
+            let lod_repeat = build_hierarchical_splat_lod(&splats, target_count);
+            assert_eq!(lod_splats, lod_repeat, "{label}: LOD builder must be deterministic");
+
+            // 1. Exact f64 hierarchical moment conservation: < 1e-10 across W, mu, and 3x3 Sigma!
+            let combined = GaussianMoments64::combine(&lod_moments).unwrap();
+            let rel_w = (combined.weight - orig.weight).abs() / orig.weight;
+            let rel_mu = ((combined.mean_kpc[0] - orig.mean_kpc[0]).powi(2)
+                + (combined.mean_kpc[1] - orig.mean_kpc[1]).powi(2)
+                + (combined.mean_kpc[2] - orig.mean_kpc[2]).powi(2))
+            .sqrt()
+                / orig_mu_norm;
+            let cov_diff = (0..3)
+                .flat_map(|i| {
+                    (0..3).map(move |j| (combined.cov_kpc2[i][j] - orig.cov_kpc2[i][j]).powi(2))
+                })
+                .sum::<f64>()
+                .sqrt();
+            let rel_cov = cov_diff / orig_cov_norm;
+
+            assert!(
+                rel_w < 1.0e-10,
+                "{label}: total mass W error {rel_w:.3e} >= 1e-10"
+            );
+            assert!(
+                rel_mu < 1.0e-10,
+                "{label}: center of mass mu error {rel_mu:.3e} >= 1e-10"
+            );
+            assert!(
+                rel_cov < 1.0e-10,
+                "{label}: global 3x3 covariance error {rel_cov:.3e} >= 1e-10"
+            );
+
+            // 2. Quantized f32 AstroGaussianSplat output conservation:
+            //    total mass W (f64) < 1e-10, and f32-stored mu/Sigma within tight f32 bounds (< 1e-5).
+            let quant = compute_splat_moments_f64(&lod_splats).unwrap();
+            let q_rel_w = (quant.weight - orig.weight).abs() / orig.weight;
+            let q_rel_mu = ((quant.mean_kpc[0] - orig.mean_kpc[0]).powi(2)
+                + (quant.mean_kpc[1] - orig.mean_kpc[1]).powi(2)
+                + (quant.mean_kpc[2] - orig.mean_kpc[2]).powi(2))
+            .sqrt()
+                / orig_mu_norm;
+            let q_cov_diff = (0..3)
+                .flat_map(|i| {
+                    (0..3).map(move |j| (quant.cov_kpc2[i][j] - orig.cov_kpc2[i][j]).powi(2))
+                })
+                .sum::<f64>()
+                .sqrt();
+            let q_rel_cov = q_cov_diff / orig_cov_norm;
+
+            assert!(q_rel_w < 1.0e-10, "{label} quantized W err {q_rel_w:.3e}");
+            assert!(q_rel_mu < 1.0e-5, "{label} quantized mu err {q_rel_mu:.3e}");
+            assert!(q_rel_cov < 1.0e-5, "{label} quantized cov err {q_rel_cov:.3e}");
+        }
     }
 }

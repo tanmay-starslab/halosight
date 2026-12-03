@@ -96,6 +96,7 @@ pub mod selection_api;
 pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
+pub mod splats_api;
 pub mod starforge_api;
 pub mod stellar_evo_api;
 pub mod stellar_wind_api;
@@ -472,6 +473,11 @@ pub struct AppState {
     pub packfile_decode_sem: Arc<tokio::sync::Semaphore>,
     /// Per-server metadata-validated cache of parsed `.cgs-pack` TOC indexes and readers.
     pub packfile_cache: Arc<packfile_api::PackfileCache>,
+    /// Optional local directory containing `.cgs-splat` (`CGSSPLT1`) Astro-3DGS packs
+    /// (configured via `CGS_SPLAT_DIR` or [`AppState::with_splat_dir`]).
+    pub splat_dir: Option<PathBuf>,
+    /// Per-server semaphore bounding concurrent blocking `.cgs-splat` prefix streams.
+    pub splats_stream_sem: Arc<tokio::sync::Semaphore>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
@@ -506,6 +512,11 @@ impl AppState {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         let pack_dir = std::env::var("CGS_PACK_DIR")
+            .ok()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+        let splat_dir = std::env::var("CGS_SPLAT_DIR")
             .ok()
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
@@ -578,6 +589,10 @@ impl AppState {
                 packfile_api::MAX_CONCURRENT_PACKFILE_DECODES,
             )),
             packfile_cache: Arc::new(packfile_api::PackfileCache::new()),
+            splat_dir,
+            splats_stream_sem: Arc::new(tokio::sync::Semaphore::new(
+                splats_api::MAX_CONCURRENT_SPLAT_STREAMS,
+            )),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -705,6 +720,24 @@ impl AppState {
     /// Override the maximum number of concurrent blocking `.cgs-pack` entry decodes.
     pub fn with_packfile_decode_concurrency(mut self, max_concurrent: usize) -> Self {
         self.packfile_decode_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Configure the local `.cgs-splat` Astro-3DGS pack directory (overrides `CGS_SPLAT_DIR`).
+    pub fn with_splat_dir(mut self, splat_dir: impl Into<PathBuf>) -> Self {
+        self.splat_dir = Some(splat_dir.into());
+        self
+    }
+
+    /// Explicitly clear or set the `.cgs-splat` directory (useful in tests to isolate from `CGS_SPLAT_DIR`).
+    pub fn with_splat_dir_opt(mut self, splat_dir: Option<PathBuf>) -> Self {
+        self.splat_dir = splat_dir;
+        self
+    }
+
+    /// Override the maximum number of concurrent blocking `.cgs-splat` prefix streams.
+    pub fn with_splats_stream_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.splats_stream_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         self
     }
 
@@ -1476,6 +1509,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/perf/hdf5-plan", post(perf_api::perf_hdf5_plan_handler))
         .route("/api/packfile/status", get(packfile_api::packfile_status_handler))
         .route("/api/packfile/entry", get(packfile_api::packfile_entry_handler))
+        .route("/api/splats/status", get(splats_api::splats_status_handler))
+        .route("/api/splats/prefix", get(splats_api::splats_prefix_handler))
         .route("/api/stats", get(routes_system::stats_handler))
         .route("/api/cache/clear", post(routes_system::cache_clear_handler))
         .route("/api/cache/quota", post(routes_system::cache_quota_handler))
