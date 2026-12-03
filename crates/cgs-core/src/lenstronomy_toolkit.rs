@@ -645,6 +645,64 @@ impl CompositeLensModel {
             gamma2,
         }
     }
+
+    /// Fast deflection-only evaluation `(alpha_x, alpha_y)` for ray-shooting, coarse image search,
+    /// and caustic mapping where potential, convergence, and shear are not needed.
+    #[inline]
+    fn eval_deflection(&self, x: f64, y: f64) -> (f64, f64) {
+        let xp = x * self.cos_pa + y * self.sin_pa;
+        let yp = -x * self.sin_pa + y * self.cos_pa;
+        let s2 = 1.0e-8;
+        let xp2 = xp * xp;
+        let yp2 = yp * yp;
+
+        let (ax_p, ay_p) = if self.is_sis {
+            let fac = self.theta_e / (xp2 + yp2 + s2).sqrt();
+            (fac * xp, fac * yp)
+        } else {
+            let inv_psi_r = 1.0 / (self.q2 * (xp2 + s2) + yp2 + s2).sqrt();
+            let f_inv_psi = self.f_sie * inv_psi_r;
+            let ax = self.b_over_f * (f_inv_psi * xp).atan();
+            let arg_y = (f_inv_psi * yp).clamp(-1.0 + 1.0e-12, 1.0 - 1.0e-12);
+            let ay = self.b_over_f * arg_y.atanh();
+            (ax, ay)
+        };
+
+        let mut alpha_x =
+            (ax_p * self.cos_pa - ay_p * self.sin_pa) + (self.gamma1_ext * x + self.gamma2_ext * y);
+        let mut alpha_y =
+            (ax_p * self.sin_pa + ay_p * self.cos_pa) + (self.gamma2_ext * x - self.gamma1_ext * y);
+
+        if self.subhalo_active {
+            let dx = x - self.subhalo_x;
+            let dy = y - self.subhalo_y;
+            let dr = (dx * dx + dy * dy + 1.0e-10).sqrt();
+            let u = (dr * self.subhalo_inv_rs).max(1.0e-5);
+            let h_u = nfw_h_kernel(u);
+            let alpha_over_dr = (self.subhalo_four_ks_rs * h_u) / (u * dr);
+            alpha_x += alpha_over_dr * dx;
+            alpha_y += alpha_over_dr * dy;
+        }
+
+        (alpha_x, alpha_y)
+    }
+}
+
+/// Deflection-only Wright & Brainerd (2000) NFW kernel `h(u)`.
+#[inline]
+fn nfw_h_kernel(u: f64) -> f64 {
+    let ln_half_u = (0.5 * u).ln();
+    if (u - 1.0).abs() < 1.0e-4 {
+        let du = u - 1.0;
+        return ln_half_u + 1.0 - (2.0 / 3.0) * du + (7.0 / 15.0) * (du * du);
+    }
+    let u2_m1 = u * u - 1.0;
+    let inv_u = 1.0 / u;
+    if u < 1.0 {
+        ln_half_u + inv_u.acosh() / (-u2_m1).sqrt()
+    } else {
+        ln_half_u + inv_u.acos() / u2_m1.sqrt()
+    }
 }
 
 /// Exact Wright & Brainerd (2000) NFW dimensionless kernels `(f(u), h(u), g_pot(u))`
@@ -787,7 +845,9 @@ struct SersicProfile {
     sx: f64,
     sy: f64,
     inv_r_eff: f64,
+    inv_r_eff2: f64,
     inv_n: f64,
+    half_inv_n: f64,
     b_n: f64,
     q_s: f64,
     inv_q_s: f64,
@@ -800,11 +860,15 @@ impl SersicProfile {
         let (sin_pa, cos_pa) = pa_rad.sin_cos();
         // Ciotti & Bertin (1999) asymptotic approximation for b_n
         let b_n = (2.0 * n - 1.0 / 3.0 + 4.0 / (405.0 * n) + 46.0 / (25515.0 * n * n)).max(0.05);
+        let inv_r_eff = 1.0 / r_eff;
+        let inv_n = 1.0 / n;
         Self {
             sx,
             sy,
-            inv_r_eff: 1.0 / r_eff,
-            inv_n: 1.0 / n,
+            inv_r_eff,
+            inv_r_eff2: inv_r_eff * inv_r_eff,
+            inv_n,
+            half_inv_n: 0.5 * inv_n,
             b_n,
             q_s,
             inv_q_s: 1.0 / q_s,
@@ -820,16 +884,15 @@ impl SersicProfile {
         let dy = by - self.sy;
         let xp = dx * self.cos_pa + dy * self.sin_pa;
         let yp = -dx * self.sin_pa + dy * self.cos_pa;
-        let r_ell = (self.q_s * xp * xp + self.inv_q_s * yp * yp).sqrt();
-        let ratio = (r_ell * self.inv_r_eff).max(1.0e-6);
+        let r_ell_sq = self.q_s * xp * xp + self.inv_q_s * yp * yp;
         let r_pow = if (self.inv_n - 1.0).abs() < 1.0e-12 {
-            ratio
+            (r_ell_sq.sqrt() * self.inv_r_eff).max(1.0e-6)
         } else if (self.inv_n - 0.5).abs() < 1.0e-12 {
-            ratio.sqrt()
+            (r_ell_sq.sqrt() * self.inv_r_eff).max(1.0e-6).sqrt()
         } else if (self.inv_n - 2.0).abs() < 1.0e-12 {
-            ratio * ratio
+            (r_ell_sq * self.inv_r_eff2).max(1.0e-12)
         } else {
-            ratio.powf(self.inv_n)
+            (r_ell_sq * self.inv_r_eff2).max(1.0e-12).powf(self.half_inv_n)
         };
         (-self.b_n * (r_pow - 1.0)).exp()
     }
@@ -837,33 +900,33 @@ impl SersicProfile {
 
 /// Extract zero-crossing contour points of a 2D scalar field `field` on an `n x n` grid.
 fn extract_zero_contour(field: &[f64], n: usize, fov: f64) -> Vec<CurvePoint2D> {
-    let mut pts = Vec::new();
+    let mut pts = Vec::with_capacity(n * 4);
     let step = (2.0 * fov) / ((n - 1) as f64);
     for iy in 0..(n - 1) {
         let y0 = -fov + (iy as f64) * step;
-        let y1 = y0 + step;
+        let row0 = iy * n;
+        let row1 = row0 + n;
         for ix in 0..(n - 1) {
             let x0 = -fov + (ix as f64) * step;
-            let x1 = x0 + step;
-            let v00 = field[iy * n + ix];
-            let v10 = field[iy * n + (ix + 1)];
-            let v01 = field[(iy + 1) * n + ix];
+            let v00 = field[row0 + ix];
+            let v10 = field[row0 + ix + 1];
+            let v01 = field[row1 + ix];
 
             if (v00 <= 0.0 && v10 > 0.0) || (v00 > 0.0 && v10 <= 0.0) {
-                let t = (0.0 - v00) / (v10 - v00);
+                let t = -v00 / (v10 - v00);
                 if t.is_finite() {
                     pts.push(CurvePoint2D {
-                        x: x0 + t.clamp(0.0, 1.0) * (x1 - x0),
+                        x: x0 + t.clamp(0.0, 1.0) * step,
                         y: y0,
                     });
                 }
             }
             if (v00 <= 0.0 && v01 > 0.0) || (v00 > 0.0 && v01 <= 0.0) {
-                let t = (0.0 - v00) / (v01 - v00);
+                let t = -v00 / (v01 - v00);
                 if t.is_finite() {
                     pts.push(CurvePoint2D {
                         x: x0,
-                        y: y0 + t.clamp(0.0, 1.0) * (y1 - y0),
+                        y: y0 + t.clamp(0.0, 1.0) * step,
                     });
                 }
             }
@@ -887,40 +950,37 @@ fn solve_multiple_images(
     let mut err2_grid = vec![0.0_f64; search_n * search_n];
     for iy in 0..search_n {
         let y = -search_fov + (iy as f64) * step;
+        let row = iy * search_n;
         for ix in 0..search_n {
             let x = -search_fov + (ix as f64) * step;
-            let ev = model.eval(x, y);
-            let rx = (x - ev.alpha_x) - beta_x;
-            let ry = (y - ev.alpha_y) - beta_y;
-            err2_grid[iy * search_n + ix] = rx * rx + ry * ry;
+            let (ax, ay) = model.eval_deflection(x, y);
+            let rx = (x - ax) - beta_x;
+            let ry = (y - ay) - beta_y;
+            err2_grid[row + ix] = rx * rx + ry * ry;
         }
     }
 
     // Collect local minima on the coarse grid as Newton-Raphson seeds
     let err2_thresh = (2.5 * step) * (2.5 * step);
-    let mut seeds: Vec<(f64, f64)> = Vec::new();
+    let mut seeds: Vec<(f64, f64)> = Vec::with_capacity(16);
     for iy in 1..(search_n - 1) {
+        let row_prev = (iy - 1) * search_n;
         let row = iy * search_n;
+        let row_next = (iy + 1) * search_n;
         for ix in 1..(search_n - 1) {
             let c = err2_grid[row + ix];
             if c > err2_thresh {
                 continue;
             }
-            let mut is_min = true;
-            'nbr: for dy in -1_isize..=1 {
-                let nrow = ((iy as isize + dy) as usize) * search_n;
-                for dx in -1_isize..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let ni = nrow + ((ix as isize + dx) as usize);
-                    if err2_grid[ni] < c {
-                        is_min = false;
-                        break 'nbr;
-                    }
-                }
-            }
-            if is_min {
+            if err2_grid[row_prev + ix - 1] >= c
+                && err2_grid[row_prev + ix] >= c
+                && err2_grid[row_prev + ix + 1] >= c
+                && err2_grid[row + ix - 1] >= c
+                && err2_grid[row + ix + 1] >= c
+                && err2_grid[row_next + ix - 1] >= c
+                && err2_grid[row_next + ix] >= c
+                && err2_grid[row_next + ix + 1] >= c
+            {
                 let x = -search_fov + (ix as f64) * step;
                 let y = -search_fov + (iy as f64) * step;
                 seeds.push((x, y));
@@ -931,7 +991,7 @@ fn solve_multiple_images(
     // Polish each seed via damped 2D Newton-Raphson with exact analytical Jacobian,
     // carrying the accepted line-search LensEval forward to avoid redundant evals.
     let bound_fov = search_fov * 1.5;
-    let mut roots: Vec<(f64, f64, f64, LensEval)> = Vec::new();
+    let mut roots: Vec<(f64, f64, f64, LensEval)> = Vec::with_capacity(8);
     for (sx, sy) in seeds {
         let mut x = sx;
         let mut y = sy;
@@ -991,12 +1051,15 @@ fn solve_multiple_images(
         }
 
         if best_res < 1.5e-3 && x.is_finite() && y.is_finite() {
-            let r = x.hypot(y);
             // Filter out infinitely demagnified central cusp artifact of singular SIE
-            if r < 0.03 && ev.signed_magnification().abs() < 0.05 {
+            if (x * x + y * y) < (0.03 * 0.03) && ev.signed_magnification().abs() < 0.05 {
                 continue;
             }
-            let duplicate = roots.iter().any(|&(rx, ry, _, _)| (rx - x).hypot(ry - y) < 0.025);
+            let duplicate = roots.iter().any(|&(rx, ry, _, _)| {
+                let dx = rx - x;
+                let dy = ry - y;
+                dx * dx + dy * dy < (0.025 * 0.025)
+            });
             if !duplicate {
                 roots.push((x, y, best_res, ev));
             }
@@ -1360,6 +1423,7 @@ pub fn run_lenstronomy_toolkit(
 
     let mut fermat_min = f64::INFINITY;
     let mut peak_convergence = 0.0_f64;
+    let mut max_sb = 0.0_f64;
     let mut lensed_flux_sum = 0.0_f64;
     let mut unlensed_flux_sum = 0.0_f64;
 
@@ -1377,6 +1441,9 @@ pub fn run_lenstronomy_toolkit(
 
             let sb_lensed = sersic.eval(bx, by);
             let sb_unlensed = sersic.eval(x, y);
+            if sb_lensed > max_sb {
+                max_sb = sb_lensed;
+            }
 
             let dx_s = x - req.source_x_arcsec;
             let tau = 0.5 * (dx_s * dx_s + dy_s2) - ev.psi;
@@ -1408,7 +1475,7 @@ pub fn run_lenstronomy_toolkit(
             convergence_map[idx] = ev.kappa.min(15.0);
             magnification_map[idx] = signed_mu.clamp(-100.0, 100.0);
             fermat_potential_map[idx] = tau;
-            deflection_mag_map[idx] = ev.alpha_x.hypot(ev.alpha_y);
+            deflection_mag_map[idx] = (ev.alpha_x * ev.alpha_x + ev.alpha_y * ev.alpha_y).sqrt();
             lambda_t_grid[idx] = one_minus_k - g_mag;
             lambda_r_grid[idx] = one_minus_k + g_mag;
         }
@@ -1419,12 +1486,7 @@ pub fn run_lenstronomy_toolkit(
     }
 
     // Normalize lensed image peak to 1.0 for clean display while keeping total flux magnification exact
-    let max_sb = lensed_image
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1.0e-12);
-    let inv_max_sb = 1.0 / max_sb;
+    let inv_max_sb = 1.0 / max_sb.max(1.0e-12);
     for px in &mut lensed_image {
         *px *= inv_max_sb;
     }
@@ -1436,10 +1498,10 @@ pub fn run_lenstronomy_toolkit(
     let tangential_caustic: Vec<CurvePoint2D> = tangential_critical
         .iter()
         .map(|p| {
-            let ev = model.eval(p.x, p.y);
+            let (ax, ay) = model.eval_deflection(p.x, p.y);
             CurvePoint2D {
-                x: p.x - ev.alpha_x,
-                y: p.y - ev.alpha_y,
+                x: p.x - ax,
+                y: p.y - ay,
             }
         })
         .collect();
@@ -1447,10 +1509,10 @@ pub fn run_lenstronomy_toolkit(
     let radial_caustic: Vec<CurvePoint2D> = radial_critical
         .iter()
         .map(|p| {
-            let ev = model.eval(p.x, p.y);
+            let (ax, ay) = model.eval_deflection(p.x, p.y);
             CurvePoint2D {
-                x: p.x - ev.alpha_x,
-                y: p.y - ev.alpha_y,
+                x: p.x - ax,
+                y: p.y - ay,
             }
         })
         .collect();
@@ -1916,5 +1978,79 @@ mod tests {
         let resp = run_lenstronomy_toolkit(&req).expect("WFI 2033 subhalo preset must succeed");
         assert!(resp.images.len() >= 2);
         assert!(resp.summary.peak_convergence > 0.0);
+    }
+
+    #[test]
+    fn wave109e_batch68_lenstronomy_golden_parity() {
+        // 1. Deflection-only eval_deflection matches full eval() for SIE+SHEAR and SIE+SHEAR+NFW
+        for preset in [
+            LenstronomyPreset::Rxj1131Quad,
+            LenstronomyPreset::Wfi2033Subhalo,
+            LenstronomyPreset::SlacsEinsteinRing,
+        ] {
+            let req = preset.default_request();
+            let cosmo = compute_cosmology(
+                req.z_lens,
+                req.z_source,
+                req.h0_kms_mpc,
+                req.omega_m,
+                req.theta_e_arcsec,
+                req.subhalo_log10_m200,
+                req.subhalo_c200,
+            );
+            let pa_rad = req.lens_pa_deg.to_radians();
+            let (es, ec) = (2.0 * req.gamma_ext_pa_deg.to_radians()).sin_cos();
+            let model = CompositeLensModel::new(
+                req.theta_e_arcsec,
+                req.axis_ratio_q,
+                pa_rad,
+                req.gamma_ext * ec,
+                req.gamma_ext * es,
+                req.subhalo_enabled,
+                req.subhalo_x_arcsec,
+                req.subhalo_y_arcsec,
+                cosmo.subhalo_rs_arcsec,
+                cosmo.subhalo_kappa_s,
+            );
+            for &(x, y) in &[
+                (1.15, -0.45),
+                (-0.85, 0.92),
+                (0.95, 0.45),
+                (0.01, -0.02),
+                (-2.1, -1.7),
+            ] {
+                let ev = model.eval(x, y);
+                let (ax, ay) = model.eval_deflection(x, y);
+                let rx = (ax - ev.alpha_x).abs() / ev.alpha_x.abs().max(1.0e-12);
+                let ry = (ay - ev.alpha_y).abs() / ev.alpha_y.abs().max(1.0e-12);
+                assert!(
+                    rx <= 1.0e-12 && ry <= 1.0e-12,
+                    "eval_deflection parity mismatch for {:?} at ({x},{y}): ({ax},{ay}) vs ({},{})",
+                    preset,
+                    ev.alpha_x,
+                    ev.alpha_y
+                );
+            }
+        }
+
+        // 2. Sqrt-free SersicProfile::eval matches textbook powf(1/n) within <= 1e-12
+        for &n in &[0.5, 1.0, 1.5, 2.0, 4.0] {
+            let prof = SersicProfile::new(0.12, -0.05, 0.22, n, 0.75, 0.35);
+            let b_n = (2.0 * n - 1.0 / 3.0 + 4.0 / (405.0 * n) + 46.0 / (25515.0 * n * n)).max(0.05);
+            for &(bx, by) in &[(0.12, -0.05), (0.35, 0.10), (-0.40, 0.55)] {
+                let got = prof.eval(bx, by);
+                let dx = bx - 0.12;
+                let dy = by + 0.05;
+                let xp = dx * 0.35_f64.cos() + dy * 0.35_f64.sin();
+                let yp = -dx * 0.35_f64.sin() + dy * 0.35_f64.cos();
+                let ratio = ((0.75 * xp * xp + yp * yp / 0.75).sqrt() / 0.22).max(1.0e-6);
+                let exp_val = (-b_n * (ratio.powf(1.0 / n) - 1.0)).exp();
+                let rel = (got - exp_val).abs() / exp_val.abs().max(1.0e-30);
+                assert!(
+                    rel <= 1.0e-12,
+                    "Sersic n={n} parity mismatch at ({bx},{by}): got={got} exp={exp_val} rel={rel:.3e}"
+                );
+            }
+        }
     }
 }
