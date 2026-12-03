@@ -242,7 +242,12 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
     let mut l_dense = [0.0_f64; 3];
     let mut l_all = [0.0_f64; 3];
     let mut n_dense = 0usize;
-    let mut cov = [[0.0_f64; 3]; 3];
+    let mut cov00 = 0.0_f64;
+    let mut cov01 = 0.0_f64;
+    let mut cov02 = 0.0_f64;
+    let mut cov11 = 0.0_f64;
+    let mut cov12 = 0.0_f64;
+    let mut cov22 = 0.0_f64;
     let mut cov_w = 0.0_f64;
 
     i = 0;
@@ -270,12 +275,14 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
                     n_dense += 1;
                 }
             }
-            let r_vec = [dx, dy, dz];
-            for a in 0..3 {
-                for b in 0..3 {
-                    cov[a][b] += m * r_vec[a] * r_vec[b];
-                }
-            }
+            let mdx = m * dx;
+            let mdy = m * dy;
+            cov00 += mdx * dx;
+            cov01 += mdx * dy;
+            cov02 += mdx * dz;
+            cov11 += mdy * dy;
+            cov12 += mdy * dz;
+            cov22 += m * dz * dz;
             cov_w += m;
         }
         i += stride;
@@ -319,11 +326,15 @@ fn resolve_center_extent_and_frame(snapshot: &GasSnapshot) -> ([f64; 3], f64, [[
             [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         }
     } else if cov_w > 0.0 {
-        for row in &mut cov {
-            for val in row {
-                *val /= cov_w;
-            }
-        }
+        let inv_cov_w = 1.0 / cov_w;
+        let c01 = cov01 * inv_cov_w;
+        let c02 = cov02 * inv_cov_w;
+        let c12 = cov12 * inv_cov_w;
+        let cov = [
+            [cov00 * inv_cov_w, c01, c02],
+            [c01, cov11 * inv_cov_w, c12],
+            [c02, c12, cov22 * inv_cov_w],
+        ];
         let (evals, evecs) = symmetric_eig3(cov);
         // Use principal axes when the inner distribution has a clear flattened minor axis
         if evals[1] > 1e-9 && evals[0] < 0.65 * evals[1] {
@@ -533,9 +544,24 @@ pub struct SurveyAbsorberCatalogResult {
     pub kinematic_alignments: Vec<IonPairAlignment>,
 }
 
+/// Precomputed `ln(k!)` for `k = 0..=301`, used to evaluate exact Poisson upper tails
+/// from the distribution mode with a single `exp()` and `O(a)` multiply/divide recurrence.
+fn ln_factorial_table() -> &'static [f64; 302] {
+    static TABLE: std::sync::OnceLock<[f64; 302]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0.0_f64; 302];
+        let mut acc = 0.0_f64;
+        for (k, slot) in t.iter_mut().enumerate().skip(1) {
+            acc += (k as f64).ln();
+            *slot = acc;
+        }
+        t
+    })
+}
+
 /// Exact regularized upper incomplete gamma $Q(a, x) = e^{-x} \sum_{k=0}^{a-1} x^k / k!$
 /// and its derivative $-dQ/dx = e^{-x} x^{a-1} / (a-1)!$ for integer $a \ge 1$, evaluated
-/// stably in log-space without overflow.
+/// stably from the Poisson mode with a single `exp()` (eliminating `O(a)` `ln` + `exp` calls).
 fn poisson_upper_tail_and_pdf(a: usize, x: f64) -> (f64, f64) {
     if a == 0 {
         return (0.0, 0.0);
@@ -543,6 +569,36 @@ fn poisson_upper_tail_and_pdf(a: usize, x: f64) -> (f64, f64) {
     if x <= 0.0 {
         return (1.0, if a == 1 { 1.0 } else { 0.0 });
     }
+    if a <= 302 {
+        let ln_fact = ln_factorial_table();
+        let k_mode = (x.floor() as usize).min(a - 1);
+        let log_mode = (k_mode as f64) * x.ln() - x - ln_fact[k_mode];
+        if log_mode <= -745.0 {
+            return (0.0, 0.0);
+        }
+        let mode_term = log_mode.exp();
+        let mut sum = mode_term;
+
+        // Step downward from k_mode to 0: term_{k-1} = term_k * k / x.
+        let inv_x = 1.0 / x;
+        let mut term = mode_term;
+        for k in (1..=k_mode).rev() {
+            term *= (k as f64) * inv_x;
+            if term == 0.0 {
+                break;
+            }
+            sum += term;
+        }
+
+        // Step upward from k_mode to a - 1: term_{k+1} = term_k * x / (k + 1).
+        let mut up_term = mode_term;
+        for k in k_mode..(a - 1) {
+            up_term *= x / ((k + 1) as f64);
+            sum += up_term;
+        }
+        return (sum.clamp(0.0, 1.0), up_term);
+    }
+
     let ln_x = x.ln();
     let mut ln_fact = 0.0_f64;
     let mut sum = 0.0_f64;
@@ -674,29 +730,30 @@ pub fn compute_cddf(
     let actual_w = (hi_edge - lo_edge) / (n_bins as f64);
     let max_bin = (n_bins - 1) as isize;
 
+    let inv_actual_w = 1.0 / actual_w;
     let mut counts = vec![0usize; n_bins];
     for &v in log10_n_values {
         if v.is_finite() {
-            let bi = (((v - lo_edge) / actual_w).floor() as isize).clamp(0, max_bin) as usize;
+            let bi = (((v - lo_edge) * inv_actual_w).floor() as isize).clamp(0, max_bin) as usize;
             counts[bi] += 1;
         }
     }
 
     let mut bins = Vec::with_capacity(n_bins);
+    let step_mul = 10.0_f64.powf(actual_w);
     let mut pow_lo = 10.0_f64.powf(lo_edge);
     for (bi, &count) in counts.iter().enumerate() {
         let log_lo = lo_edge + (bi as f64) * actual_w;
-        let log_hi = log_lo + actual_w;
-        let log_mid = 0.5 * (log_lo + log_hi);
-        let pow_hi = 10.0_f64.powf(log_hi);
+        let log_mid = log_lo + 0.5 * actual_w;
+        let pow_hi = pow_lo * step_mul;
         let delta_n_cm2 = pow_hi - pow_lo;
         pow_lo = pow_hi;
-        let denom = delta_n_cm2 * delta_x_total;
+        let inv_denom = 1.0 / (delta_n_cm2 * delta_x_total);
         let (lam_lo, lam_hi) = gehrels_poisson_ci68(count);
 
-        let f_nx = (count as f64) / denom;
-        let f_nx_lo = lam_lo / denom;
-        let f_nx_hi = lam_hi / denom;
+        let f_nx = (count as f64) * inv_denom;
+        let f_nx_lo = lam_lo * inv_denom;
+        let f_nx_hi = lam_hi * inv_denom;
 
         if count > 0 {
             let log_f = f_nx.log10();
@@ -747,14 +804,9 @@ pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary]) -> String {
     );
     for s in ion_summaries {
         for b in &s.cddf {
-            let log_f_str = match (b.log10_f_nx, b.log10_f_nx_upper_limit) {
-                (Some(v), _) => format!("{v:.5}"),
-                (None, Some(u)) => format!("{u:.5}"),
-                (None, None) => String::new(),
-            };
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{},{:.4},{:.4},{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{:.5},{:.5},{}",
+                "{},{:.4},{:.4},{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},",
                 s.ion,
                 b.log10_n_mid,
                 b.delta_log10_n,
@@ -764,11 +816,17 @@ pub fn format_cddf_csv(ion_summaries: &[IonCatalogSummary]) -> String {
                 b.f_nx,
                 b.f_nx_lo,
                 b.f_nx_hi,
-                log_f_str,
-                b.err_lo,
-                b.err_hi,
-                b.is_upper_limit,
             );
+            match (b.log10_f_nx, b.log10_f_nx_upper_limit) {
+                (Some(v), _) => {
+                    let _ = write!(out, "{v:.5}");
+                }
+                (None, Some(u)) => {
+                    let _ = write!(out, "{u:.5}");
+                }
+                (None, None) => {}
+            }
+            let _ = writeln!(out, ",{:.5},{:.5},{}", b.err_lo, b.err_hi, b.is_upper_limit);
         }
     }
     out
@@ -1136,6 +1194,7 @@ pub fn cast_sightline_survey(
             let mut total_nh_cm2 = 0.0_f64;
             let mut peak_nh_cm3 = 0.0_f64;
             let mut peak_temp_k = 0.0_f64;
+            let mut covered_path_kpc = 0.0_f64;
 
             for &(cell_idx, _s_mid, dl_kpc) in &segments {
                 let nh = snapshot.nh_cm3[cell_idx] as f64;
@@ -1147,6 +1206,7 @@ pub fn cast_sightline_survey(
                 if temp.is_finite() && temp > peak_temp_k {
                     peak_temp_k = temp;
                 }
+                covered_path_kpc += dl_kpc;
                 let dl_cm = dl_kpc * KPC_TO_CM;
                 total_nh_cm2 += nh * dl_cm;
                 let dens = cloudy_lut.all_16_ion_densities(nh, temp, z_met);
@@ -1171,7 +1231,7 @@ pub fn cast_sightline_survey(
                 peak_nh_cm3,
                 peak_temp_k,
                 num_cells: segments.len(),
-                covered_path_kpc: segments.iter().map(|s| s.2).sum(),
+                covered_path_kpc,
             }
         })
         .collect();
@@ -1439,6 +1499,7 @@ pub fn cast_survey_absorber_catalog(
                     per_ion_all_log_n[ii].push(a.log_n);
                     per_ion_bin_log_n[ii][bi].push(a.log_n);
                     ray_seen[ii] = true;
+                    break;
                 }
             }
         }
@@ -2496,5 +2557,64 @@ mod tests {
         };
         let capped = cast_survey_absorber_catalog(&snap, &index, &capped_cfg);
         assert_eq!(capped.ion_summaries.len(), NUM_IONS);
+    }
+
+    #[test]
+    fn golden_parity_survey_gehrels_poisson_and_cddf_within_1e12() {
+        // Verify mode-recurrence Poisson upper tail & PDF against direct log-space reference.
+        let ref_poisson = |a: usize, x: f64| -> (f64, f64) {
+            let ln_x = x.ln();
+            let mut ln_fact = 0.0_f64;
+            let mut sum = 0.0_f64;
+            let mut last = 0.0_f64;
+            for k in 0..a {
+                if k > 0 {
+                    ln_fact += (k as f64).ln();
+                }
+                let lt = (k as f64) * ln_x - x - ln_fact;
+                let term = if lt > -745.0 { lt.exp() } else { 0.0 };
+                sum += term;
+                last = term;
+            }
+            (sum.clamp(0.0, 1.0), last)
+        };
+
+        for &a in &[1usize, 2, 5, 17, 64, 150, 299] {
+            for &x in &[0.25_f64, 1.5, a as f64 * 0.5, a as f64, a as f64 * 1.4] {
+                let (q_got, p_got) = poisson_upper_tail_and_pdf(a, x);
+                let (q_ref, p_ref) = ref_poisson(a, x);
+                let q_err = (q_got - q_ref).abs() / q_ref.abs().max(1.0);
+                let p_err = (p_got - p_ref).abs() / p_ref.abs().max(1.0);
+                assert!(
+                    q_err <= 1e-12,
+                    "a={a}, x={x}: Q rel err {q_err} (got={q_got}, ref={q_ref})"
+                );
+                assert!(
+                    p_err <= 1e-12,
+                    "a={a}, x={x}: pdf rel err {p_err} (got={p_got}, ref={p_ref})"
+                );
+            }
+        }
+
+        // Verify multiplicative-step CDDF bin widths and normalization match powf reference.
+        let vals = [12.15, 12.4, 12.85, 13.2, 13.7, 14.3, 15.1, 15.65, 16.2];
+        let dx = 3.75_f64;
+        let bins = compute_cddf(&vals, dx, 0.5);
+        assert!(!bins.is_empty());
+        let lo_edge = (12.15_f64 / 0.5).floor() * 0.5;
+        let hi_edge = ((16.2_f64 / 0.5).floor() + 1.0) * 0.5;
+        let n_bins = (((hi_edge - lo_edge) / 0.5).round() as usize).clamp(1, 64);
+        let actual_w = (hi_edge - lo_edge) / (n_bins as f64);
+        assert_eq!(bins.len(), n_bins);
+        for (bi, b) in bins.iter().enumerate() {
+            let log_lo = lo_edge + (bi as f64) * actual_w;
+            let log_hi = log_lo + actual_w;
+            let ref_dn = 10.0_f64.powf(log_hi) - 10.0_f64.powf(log_lo);
+            let dn_err = (b.delta_n_cm2 - ref_dn).abs() / ref_dn.abs().max(1.0);
+            assert!(dn_err <= 1e-12, "bin[{bi}] delta_n rel err {dn_err}");
+            let ref_f = (b.count as f64) / (ref_dn * dx);
+            let f_err = (b.f_nx - ref_f).abs() / ref_f.abs().max(1.0);
+            assert!(f_err <= 1e-12, "bin[{bi}] f_nx rel err {f_err}");
+        }
     }
 }

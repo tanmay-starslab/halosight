@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -53,6 +57,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -62,10 +68,13 @@ jobs:
           cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install dependencies
-        run: python -m pip install numpy h5py pytest "yt>=4.3,<5"
+        run: python -m pip install numpy h5py matplotlib pytest "yt>=4.3,<5"
 
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
+
+      - name: Astro-3DGS Moment-Conservation Sanity Gate
+        run: python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 
   ui:
     name: Vite TypeScript Build
@@ -96,6 +105,44 @@ jobs:
       - name: Audit UI and README invariants
         working-directory: .
         run: python3 scripts/audit_ui_invariants.py
+
+      - name: Verify offline docs-site zero-CDN invariant
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          docs_dir = pathlib.Path("docs-site")
+          required = ("index.html", "styles.css", "docs.js")
+          for name in required:
+              assert (docs_dir / name).is_file(), f"docs-site/{name} missing"
+
+          html = (docs_dir / "index.html").read_text(encoding="utf-8")
+          html_matches = re.findall(
+              r"""<(?:script|link|img|source|iframe|object|embed)\b[^>]*\b(?:src|href)=["'](?:https?:)?//""",
+              html,
+              re.IGNORECASE,
+          )
+          assert not html_matches, f"External CDN asset references in docs-site/index.html: {html_matches}"
+
+          css = (docs_dir / "styles.css").read_text(encoding="utf-8")
+          css_no_comments = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+          css_matches = re.findall(
+              r"""(?:@import\s+(?:url\()?["']?|url\(\s*["']?)(?:https?:)?//""",
+              css_no_comments,
+              re.IGNORECASE,
+          )
+          assert not css_matches, f"External URL references in docs-site/styles.css: {css_matches}"
+
+          js = (docs_dir / "docs.js").read_text(encoding="utf-8")
+          js_matches = re.findall(
+              r"""["'`](?:https?:)?//""",
+              js,
+              re.IGNORECASE,
+          )
+          assert not js_matches, f"External URL references in docs-site/docs.js: {js_matches}"
+
+          print("OK: docs-site/{index.html,styles.css,docs.js} exist and have zero external CDN/asset references")
+          PY
 
   tauri:
     name: Tauri Desktop Check & Tests

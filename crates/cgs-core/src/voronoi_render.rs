@@ -30,6 +30,9 @@ const K_B_ERG_K: f64 = 1.380649e-16;
 const ME_C2_ERG: f64 = 8.1871057769e-7;
 const C_CMS: f64 = 2.99792458e10;
 const T_CMB_K: f64 = 2.72548;
+const COMPTON_Y_PREFACTOR: f64 = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K * KPC_TO_CM;
+const KSZ_PREFACTOR: f64 = -(SIGMA_T_CM2 / C_CMS) * 1.0e5 * KPC_TO_CM * T_CMB_K * 1.0e6;
+const INV_8PI_UG2: f64 = 1.0e-12 / (8.0 * std::f64::consts::PI);
 const CANCEL_CHECK_PIXELS: usize = 16;
 
 /// Physical scalar field rendered by the native Voronoi super-resolution engine.
@@ -1169,91 +1172,118 @@ where
             on_row_start(py);
 
             let v = 1.0 - ((py as f64 + 0.5) * inv_out_h) * 2.0;
-            // Hoist scanline-invariant origin / direction base vectors out of the px loop
-            let slice_row_base = [
-                target_local[0] + slice_up[0] * v,
-                target_local[1] + slice_up[1] * v,
-                target_local[2] + slice_up[2] * v,
-            ];
-            let ortho_row_base = [
-                ortho_eye_local[0] + ortho_up[0] * v,
-                ortho_eye_local[1] + ortho_up[1] * v,
-                ortho_eye_local[2] + ortho_up[2] * v,
-            ];
-            let persp_row_base = [
-                forward[0] + persp_up[0] * v,
-                forward[1] + persp_up[1] * v,
-                forward[2] + persp_up[2] * v,
-            ];
             let mut row_visited = 0u64;
 
-            for (px, pixel_out) in row.iter_mut().enumerate() {
-                if (px & (CANCEL_CHECK_PIXELS - 1)) == 0
-                    && (aborted.load(Ordering::Relaxed) || is_cancelled(cancel_token, seq))
-                {
-                    aborted.store(true, Ordering::Relaxed);
-                    return;
-                }
-
-                let u = ((px as f64 + 0.5) * inv_out_w) * 2.0 - 1.0;
-
-                if is_slice {
-                    let p = [
-                        slice_row_base[0] + slice_right[0] * u,
-                        slice_row_base[1] + slice_right[1] * u,
-                        slice_row_base[2] + slice_right[2] * u,
-                    ];
-                    if p[0] >= bmin[0]
-                        && p[0] <= bmax[0]
-                        && p[1] >= bmin[1]
-                        && p[1] <= bmax[1]
-                        && p[2] >= bmin[2]
-                        && p[2] <= bmax[2]
+            if is_slice {
+                let slice_row_base = [
+                    target_local[0] + slice_up[0] * v,
+                    target_local[1] + slice_up[1] * v,
+                    target_local[2] + slice_up[2] * v,
+                ];
+                let is_slice_density = field == VoronoiField::SliceDensity;
+                let is_slice_temp = field == VoronoiField::SliceTemp;
+                for (px, pixel_out) in row.iter_mut().enumerate() {
+                    if (px & (CANCEL_CHECK_PIXELS - 1)) == 0
+                        && (aborted.load(Ordering::Relaxed) || is_cancelled(cancel_token, seq))
                     {
-                        let local_idx = index.nearest_local([p[0] as f32, p[1] as f32, p[2] as f32]);
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let u = ((px as f64 + 0.5) * inv_out_w) * 2.0 - 1.0;
+                    let p0 = slice_row_base[0] + slice_right[0] * u;
+                    let p1 = slice_row_base[1] + slice_right[1] * u;
+                    let p2 = slice_row_base[2] + slice_right[2] * u;
+                    if p0 >= bmin[0]
+                        && p0 <= bmax[0]
+                        && p1 >= bmin[1]
+                        && p1 <= bmax[1]
+                        && p2 >= bmin[2]
+                        && p2 <= bmax[2]
+                    {
+                        let local_idx = index.nearest_local([p0 as f32, p1 as f32, p2 as f32]);
                         let cid = index.cell_id(local_idx);
-                        *pixel_out = match field {
-                            VoronoiField::SliceDensity => {
-                                (snapshot.nh_cm3[cid] as f64).max(1e-30).log10() as f32
-                            }
-                            VoronoiField::SliceTemp => {
-                                (snapshot.temp_k[cid] as f64).max(1.0).log10() as f32
-                            }
-                            _ => f32::NAN,
+                        *pixel_out = if is_slice_density {
+                            (snapshot.nh_cm3[cid] as f64).max(1e-30).log10() as f32
+                        } else if is_slice_temp {
+                            (snapshot.temp_k[cid] as f64).max(1.0).log10() as f32
+                        } else {
+                            f32::NAN
                         };
                         row_visited += 1;
                     }
-                    continue;
                 }
-
-                // Build ray in local frame
-                let (ray_origin, ray_dir) = if cam.ortho {
-                    let ox = ortho_row_base[0] + ortho_right[0] * u;
-                    let oy = ortho_row_base[1] + ortho_right[1] * u;
-                    let oz = ortho_row_base[2] + ortho_right[2] * u;
-                    ([ox, oy, oz], forward)
-                } else {
+            } else if cam.ortho {
+                let ortho_row_base = [
+                    ortho_eye_local[0] + ortho_up[0] * v,
+                    ortho_eye_local[1] + ortho_up[1] * v,
+                    ortho_eye_local[2] + ortho_up[2] * v,
+                ];
+                for (px, pixel_out) in row.iter_mut().enumerate() {
+                    if (px & (CANCEL_CHECK_PIXELS - 1)) == 0
+                        && (aborted.load(Ordering::Relaxed) || is_cancelled(cancel_token, seq))
+                    {
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let u = ((px as f64 + 0.5) * inv_out_w) * 2.0 - 1.0;
+                    let ray_origin = [
+                        ortho_row_base[0] + ortho_right[0] * u,
+                        ortho_row_base[1] + ortho_right[1] * u,
+                        ortho_row_base[2] + ortho_right[2] * u,
+                    ];
+                    let Some((t_box_near, t_box_far)) =
+                        intersect_aabb(ray_origin, forward, bmin, bmax)
+                    else {
+                        continue;
+                    };
+                    let box_chord = t_box_far - t_box_near;
+                    let t_entry = t_box_near + depth_start * box_chord;
+                    let t_exit = t_box_near + depth_end * box_chord;
+                    if t_exit <= t_entry {
+                        continue;
+                    }
+                    let (val, visited) = trace_voronoi_bisector_accum(
+                        index, snapshot, ray_origin, forward, t_entry, t_exit, field,
+                    );
+                    *pixel_out = val;
+                    row_visited += visited;
+                }
+            } else {
+                let persp_row_base = [
+                    forward[0] + persp_up[0] * v,
+                    forward[1] + persp_up[1] * v,
+                    forward[2] + persp_up[2] * v,
+                ];
+                for (px, pixel_out) in row.iter_mut().enumerate() {
+                    if (px & (CANCEL_CHECK_PIXELS - 1)) == 0
+                        && (aborted.load(Ordering::Relaxed) || is_cancelled(cancel_token, seq))
+                    {
+                        aborted.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let u = ((px as f64 + 0.5) * inv_out_w) * 2.0 - 1.0;
                     let dx = persp_row_base[0] + persp_right[0] * u;
                     let dy = persp_row_base[1] + persp_right[1] * u;
                     let dz = persp_row_base[2] + persp_right[2] * u;
                     let inv_len = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt().max(1e-15);
-                    (eye_local, [dx * inv_len, dy * inv_len, dz * inv_len])
-                };
-
-                let Some((t_box_near, t_box_far)) = intersect_aabb(ray_origin, ray_dir, bmin, bmax) else {
-                    continue;
-                };
-                let box_chord = t_box_far - t_box_near;
-                let t_entry = t_box_near + depth_start * box_chord;
-                let t_exit = t_box_near + depth_end * box_chord;
-                if t_exit <= t_entry {
-                    continue;
+                    let ray_dir = [dx * inv_len, dy * inv_len, dz * inv_len];
+                    let Some((t_box_near, t_box_far)) =
+                        intersect_aabb(eye_local, ray_dir, bmin, bmax)
+                    else {
+                        continue;
+                    };
+                    let box_chord = t_box_far - t_box_near;
+                    let t_entry = t_box_near + depth_start * box_chord;
+                    let t_exit = t_box_near + depth_end * box_chord;
+                    if t_exit <= t_entry {
+                        continue;
+                    }
+                    let (val, visited) = trace_voronoi_bisector_accum(
+                        index, snapshot, eye_local, ray_dir, t_entry, t_exit, field,
+                    );
+                    *pixel_out = val;
+                    row_visited += visited;
                 }
-
-                let (val, visited) =
-                    trace_voronoi_bisector_accum(index, snapshot, ray_origin, ray_dir, t_entry, t_exit, field);
-                *pixel_out = val;
-                row_visited += visited;
             }
 
             total_cells_visited.fetch_add(row_visited, Ordering::Relaxed);
@@ -1552,38 +1582,38 @@ fn accumulate_segment(
     acc_num: &mut f64,
     acc_den: &mut f64,
 ) {
-    let dl_cm = dl_kpc * KPC_TO_CM;
     let nh = (snapshot.nh_cm3[cid] as f64).max(0.0);
     match field {
         VoronoiField::ColumnDensityNh => {
-            *acc_num += nh * dl_cm;
+            *acc_num += nh * (dl_kpc * KPC_TO_CM);
         }
         VoronoiField::MassWeightedTemp => {
-            let w = nh * dl_cm;
+            // Constant KPC_TO_CM cancels in acc_num / acc_den.
+            let w = nh * dl_kpc;
             let t = (snapshot.temp_k[cid] as f64).max(0.0);
             *acc_num += t * w;
             *acc_den += w;
         }
         VoronoiField::MassWeightedMetallicity => {
-            let w = nh * dl_cm;
+            let w = nh * dl_kpc;
             let z = (snapshot.metallicity_zsun[cid] as f64).max(0.0);
             *acc_num += z * w;
             *acc_den += w;
         }
         VoronoiField::Bmag => {
-            let w = nh * dl_cm;
+            let w = nh * dl_kpc;
             let b_mag = snapshot.b_mag_ug(cid).max(1e-6);
             *acc_num += b_mag * w;
             *acc_den += w;
         }
         VoronoiField::PlasmaBeta => {
-            let w = nh * dl_cm;
+            let w = nh * dl_kpc;
             let ne = snapshot.electron_density(cid);
             let n_tot = 1.0789 * nh + ne;
             let t = (snapshot.temp_k[cid] as f64).max(10.0);
             let p_th = n_tot * K_B_ERG_K * t;
-            let b_gauss = snapshot.b_mag_ug(cid).max(1e-6) * 1.0e-6;
-            let p_b = (b_gauss * b_gauss) / (8.0 * std::f64::consts::PI);
+            let b_ug = snapshot.b_mag_ug(cid).max(1e-6);
+            let p_b = (b_ug * b_ug) * INV_8PI_UG2;
             let beta = (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10);
             *acc_num += beta * w;
             *acc_den += w;
@@ -1591,22 +1621,21 @@ fn accumulate_segment(
         VoronoiField::ComptonY => {
             let ne = snapshot.electron_density(cid);
             let t = (snapshot.temp_k[cid] as f64).max(0.0);
-            *acc_num += (SIGMA_T_CM2 / ME_C2_ERG) * ne * K_B_ERG_K * t * dl_cm;
+            *acc_num += COMPTON_Y_PREFACTOR * ne * t * dl_kpc;
         }
         VoronoiField::Ksz => {
             let ne = snapshot.electron_density(cid);
             let v_los = (snapshot.vx_kms[cid] as f64) * dir[0]
                 + (snapshot.vy_kms[cid] as f64) * dir[1]
                 + (snapshot.vz_kms[cid] as f64) * dir[2];
-            let db = -(SIGMA_T_CM2 / C_CMS) * ne * (v_los * 1.0e5) * dl_cm;
-            *acc_num += db * T_CMB_K * 1.0e6;
+            *acc_num += KSZ_PREFACTOR * ne * v_los * dl_kpc;
         }
         VoronoiField::H2 => {
             let t = (snapshot.temp_k[cid] as f64).max(10.0);
             let z = (snapshot.metallicity_zsun[cid] as f64).max(1e-4);
             let x_hi = snapshot.neutral_fraction(cid);
             let n_h2 = crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, snapshot.meta.redshift);
-            *acc_num += n_h2 * dl_cm;
+            *acc_num += n_h2 * (dl_kpc * KPC_TO_CM);
         }
         VoronoiField::Sfr => {
             let sfr_dens = crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid);
@@ -1637,21 +1666,21 @@ fn bisector_intersection(
     ri: [f64; 3],
     rj: [f64; 3],
 ) -> Option<f64> {
-    let dr = [rj[0] - ri[0], rj[1] - ri[1], rj[2] - ri[2]];
-    let dr_len = (dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]).sqrt();
-    if dr_len <= 1e-15 {
+    let dr0 = rj[0] - ri[0];
+    let dr1 = rj[1] - ri[1];
+    let dr2 = rj[2] - ri[2];
+    let dr_sq = dr0 * dr0 + dr1 * dr1 + dr2 * dr2;
+    if dr_sq <= 1e-30 {
         return None;
     }
-    let denom = dir[0] * dr[0] + dir[1] * dr[1] + dir[2] * dr[2];
-    if denom <= 1e-12 * dr_len {
+    let denom = dir[0] * dr0 + dir[1] * dr1 + dir[2] * dr2;
+    if denom <= 0.0 || denom * denom <= 1e-24 * dr_sq {
         return None;
     }
-    let mid = [
-        0.5 * (ri[0] + rj[0]) - origin[0],
-        0.5 * (ri[1] + rj[1]) - origin[1],
-        0.5 * (ri[2] + rj[2]) - origin[2],
-    ];
-    let numer = mid[0] * dr[0] + mid[1] * dr[1] + mid[2] * dr[2];
+    let mid0 = 0.5 * (ri[0] + rj[0]) - origin[0];
+    let mid1 = 0.5 * (ri[1] + rj[1]) - origin[1];
+    let mid2 = 0.5 * (ri[2] + rj[2]) - origin[2];
+    let numer = mid0 * dr0 + mid1 * dr1 + mid2 * dr2;
     Some(numer / denom)
 }
 
@@ -2231,5 +2260,120 @@ mod tests {
             .with_world_bounds([0.0, -20.0, -10.0], [30.0, 15.0, 22.0]);
         assert_eq!(idx.aabb_min_local, [-10.0, -15.0, -12.0]);
         assert_eq!(idx.aabb_max_local, [20.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn voronoi_render_wave103c_golden_parity() {
+        // 1. Verify zero-sqrt bisector_intersection matches sqrt reference to <= 1e-12.
+        let origin = [-12.5, 4.2, -30.0];
+        let dir_raw = [0.25, -0.15, 0.9565563234854495];
+        let dir_len = norm3(dir_raw);
+        let dir = [dir_raw[0] / dir_len, dir_raw[1] / dir_len, dir_raw[2] / dir_len];
+        for i in 0..32usize {
+            let f = i as f64;
+            let ri = [(f * 1.3).sin() * 10.0, (f * 2.1).cos() * 10.0, -5.0 + f * 0.4];
+            let rj = [ri[0] + 0.5 + (f * 0.7).cos(), ri[1] - 0.3, ri[2] + 1.8];
+            let got = bisector_intersection(origin, dir, ri, rj);
+            let dr = [rj[0] - ri[0], rj[1] - ri[1], rj[2] - ri[2]];
+            let dr_len = (dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]).sqrt();
+            let denom = dir[0] * dr[0] + dir[1] * dr[1] + dir[2] * dr[2];
+            let exp = if dr_len <= 1e-15 || denom <= 1e-12 * dr_len {
+                None
+            } else {
+                let mid = [
+                    0.5 * (ri[0] + rj[0]) - origin[0],
+                    0.5 * (ri[1] + rj[1]) - origin[1],
+                    0.5 * (ri[2] + rj[2]) - origin[2],
+                ];
+                Some((mid[0] * dr[0] + mid[1] * dr[1] + mid[2] * dr[2]) / denom)
+            };
+            match (got, exp) {
+                (Some(a), Some(b)) => assert!((a - b).abs() <= 1e-12 * b.abs().max(1.0)),
+                (None, None) => {}
+                _ => panic!("bisector mismatch at i={i}: {got:?} vs {exp:?}"),
+            }
+        }
+
+        // 2. Verify hoisted prefactors in accumulate_segment match exact formulas to <= 1e-12.
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 103);
+        let dl_kpc = 2.75_f64;
+        let dl_cm = dl_kpc * KPC_TO_CM;
+        for field in [
+            VoronoiField::ColumnDensityNh,
+            VoronoiField::MassWeightedTemp,
+            VoronoiField::MassWeightedMetallicity,
+            VoronoiField::Bmag,
+            VoronoiField::PlasmaBeta,
+            VoronoiField::ComptonY,
+            VoronoiField::Ksz,
+        ] {
+            let (mut num, mut den) = (0.0_f64, 0.0_f64);
+            let (mut r_num, mut r_den) = (0.0_f64, 0.0_f64);
+            for cid in 0..snap.len() {
+                accumulate_segment(&snap, cid, dl_kpc, dir, field, &mut num, &mut den);
+                let nh = (snap.nh_cm3[cid] as f64).max(0.0);
+                match field {
+                    VoronoiField::ColumnDensityNh => r_num += nh * dl_cm,
+                    VoronoiField::MassWeightedTemp => {
+                        let w = nh * dl_cm;
+                        r_num += (snap.temp_k[cid] as f64).max(0.0) * w;
+                        r_den += w;
+                    }
+                    VoronoiField::MassWeightedMetallicity => {
+                        let w = nh * dl_cm;
+                        r_num += (snap.metallicity_zsun[cid] as f64).max(0.0) * w;
+                        r_den += w;
+                    }
+                    VoronoiField::Bmag => {
+                        let w = nh * dl_cm;
+                        r_num += snap.b_mag_ug(cid).max(1e-6) * w;
+                        r_den += w;
+                    }
+                    VoronoiField::PlasmaBeta => {
+                        let w = nh * dl_cm;
+                        let ne = snap.electron_density(cid);
+                        let p_th = (1.0789 * nh + ne) * K_B_ERG_K * (snap.temp_k[cid] as f64).max(10.0);
+                        let b_g = snap.b_mag_ug(cid).max(1e-6) * 1e-6;
+                        let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+                        r_num += (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10) * w;
+                        r_den += w;
+                    }
+                    VoronoiField::ComptonY => {
+                        let ne = snap.electron_density(cid);
+                        r_num += (SIGMA_T_CM2 / ME_C2_ERG)
+                            * ne
+                            * K_B_ERG_K
+                            * (snap.temp_k[cid] as f64).max(0.0)
+                            * dl_cm;
+                    }
+                    VoronoiField::Ksz => {
+                        let ne = snap.electron_density(cid);
+                        let v_los = (snap.vx_kms[cid] as f64) * dir[0]
+                            + (snap.vy_kms[cid] as f64) * dir[1]
+                            + (snap.vz_kms[cid] as f64) * dir[2];
+                        r_num += -(SIGMA_T_CM2 / C_CMS)
+                            * ne
+                            * (v_los * 1.0e5)
+                            * dl_cm
+                            * T_CMB_K
+                            * 1.0e6;
+                    }
+                    _ => {}
+                }
+            }
+            if r_den > 0.0 {
+                let got_ratio = num / den;
+                let exp_ratio = r_num / r_den;
+                assert!(
+                    (got_ratio - exp_ratio).abs() <= 1e-12 * exp_ratio.abs().max(1.0),
+                    "{field:?}: {got_ratio} vs {exp_ratio}"
+                );
+            } else {
+                assert!(
+                    (num - r_num).abs() <= 1e-12 * r_num.abs().max(1e-30),
+                    "{field:?}: {num} vs {r_num}"
+                );
+            }
+        }
     }
 }
