@@ -253,8 +253,10 @@ impl ProjectionCamera {
             0.0
         };
 
+        let (sin_az, cos_az) = az.sin_cos();
+        let (sin_el, cos_el) = el.sin_cos();
         let los = vec_normalize(
-            [-el.cos() * az.cos(), -el.sin(), -el.cos() * az.sin()],
+            [-cos_el * cos_az, -sin_el, -cos_el * sin_az],
             [0.0, 0.0, 1.0],
         );
         let world_up = if los[1].abs() > 0.98 {
@@ -344,9 +346,16 @@ pub struct ProjectionBundleResult {
 }
 
 /// Scale-invariant $O(N)$ percentile limits working accurately across arbitrary physical
-/// magnitudes (including X-ray surface brightness $\sim 10^{-16}\text{--}10^{-10}$).
-pub(crate) fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f64) -> (f64, f64) {
-    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+/// magnitudes (including X-ray surface brightness $\sim 10^{-16}\text{--}10^{-10}$),
+/// reusing caller-supplied scratch buffer `finite`.
+fn scale_invariant_percentiles_into(
+    values: &[f32],
+    lo_pct: f64,
+    hi_pct: f64,
+    finite: &mut Vec<f32>,
+) -> (f64, f64) {
+    finite.clear();
+    finite.extend(values.iter().copied().filter(|v| v.is_finite()));
     if finite.is_empty() {
         return (0.0, 0.0);
     }
@@ -379,6 +388,13 @@ pub(crate) fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f
         hi_val
     };
     (z1 as f64, z2 as f64)
+}
+
+/// Scale-invariant $O(N)$ percentile limits working accurately across arbitrary physical
+/// magnitudes (including X-ray surface brightness $\sim 10^{-16}\text{--}10^{-10}$).
+pub(crate) fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f64) -> (f64, f64) {
+    let mut finite = Vec::with_capacity(values.len());
+    scale_invariant_percentiles_into(values, lo_pct, hi_pct, &mut finite)
 }
 
 /// 2D M4 cubic B-spline kernel on normalized radius `q = r / r_max in [0, 1]`.
@@ -443,6 +459,17 @@ pub fn project_multi_messenger_maps(
     let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
     let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5 * T_CMB_K * 1.0e6;
     let has_bfield = snapshot.has_bfield();
+    let need_v_los = maps_req
+        .iter()
+        .any(|m| matches!(m, ProjectionMapKind::Ksz | ProjectionMapKind::HiMoment1));
+    let need_b_par = has_bfield
+        && maps_req
+            .iter()
+            .any(|m| matches!(m, ProjectionMapKind::FaradayRm));
+    let min_h_kpc = 0.5 * pix_kpc;
+    let min_rmax_kpc = 1.35 * pix_kpc;
+    let max_rmax_kpc = (MAX_KERNEL_RADIUS_PIX as f64) * pix_kpc;
+    const INV_FOUR_THIRDS_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
     let r500_kpc = (0.65 * snapshot.meta.rvir_kpc).max(1e-3);
     let r500_sq = r500_kpc * r500_kpc;
 
@@ -608,12 +635,12 @@ pub fn project_multi_messenger_maps(
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
             // `hsml_kpc` is the full kernel support radius (W = 0 at r = h), as in the voxelizer.
-            let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_kpc);
-            let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt();
+            let h_kpc = (snapshot.hsml_kpc[i] as f64).max(min_h_kpc);
+            let r_cell_kpc = (vol_kpc3 * INV_FOUR_THIRDS_PI).cbrt();
             let r_max_kpc = h_kpc
                 .max(MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
-                .max(1.35 * pix_kpc)
-                .min((MAX_KERNEL_RADIUS_PIX as f64) * pix_kpc);
+                .max(min_rmax_kpc)
+                .min(max_rmax_kpc);
 
             // Cull cells completely outside projection viewport + kernel support
             if u + r_max_kpc < -half_ext
@@ -647,17 +674,29 @@ pub fn project_multi_messenger_maps(
                 let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
                 let ix0 = ((px_f - x_half).floor() as i32).max(cx - r_pix);
                 let ix1 = ((px_f + x_half).ceil() as i32).min(cx + r_pix);
-                let in_y = iy >= 0 && iy <= last;
-                let row_off = if in_y { (iy as usize) * size } else { 0 };
-                for ix in ix0..=ix1 {
-                    let dx_p = (ix as f64) - px_f;
-                    let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
-                    if q2 < 1.0 {
-                        let w = m4_kernel_weight(q2.sqrt());
-                        if w > 0.0 {
-                            w_sum += w;
-                            if in_y && ix >= 0 && ix <= last {
-                                a.stencil.push((row_off + (ix as usize), w));
+                if iy >= 0 && iy <= last {
+                    let row_off = (iy as usize) * size;
+                    for ix in ix0..=ix1 {
+                        let dx_p = (ix as f64) - px_f;
+                        let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
+                        if q2 < 1.0 {
+                            let w = m4_kernel_weight(q2.sqrt());
+                            if w > 0.0 {
+                                w_sum += w;
+                                if ix >= 0 && ix <= last {
+                                    a.stencil.push((row_off + (ix as usize), w));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for ix in ix0..=ix1 {
+                        let dx_p = (ix as f64) - px_f;
+                        let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
+                        if q2 < 1.0 {
+                            let w = m4_kernel_weight(q2.sqrt());
+                            if w > 0.0 {
+                                w_sum += w;
                             }
                         }
                     }
@@ -667,32 +706,42 @@ pub fn project_multi_messenger_maps(
                 return a;
             }
             let inv_w_sum_area = inv_pix_area / w_sum;
+            let vol_cm_scaled = (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+            let vol_pc_scaled = (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
 
             // Precompute per-map integrated quantity `f_i * V_i` (pre-scaled by inv_w_sum_area)
-            let v_los_raw = (snapshot.vx_kms[i] as f64) * los[0]
-                + (snapshot.vy_kms[i] as f64) * los[1]
-                + (snapshot.vz_kms[i] as f64) * los[2];
-            let v_los_valid = v_los_raw.is_finite();
-            let v_los = if v_los_valid { v_los_raw } else { 0.0 };
-            let b_par_raw = if has_bfield {
-                let b = snapshot.b_field_ug(i);
-                b[0] * los[0] + b[1] * los[1] + b[2] * los[2]
+            let (v_los_valid, v_los) = if need_v_los {
+                let raw = (snapshot.vx_kms[i] as f64) * los[0]
+                    + (snapshot.vy_kms[i] as f64) * los[1]
+                    + (snapshot.vz_kms[i] as f64) * los[2];
+                if raw.is_finite() {
+                    (true, raw)
+                } else {
+                    (false, 0.0)
+                }
             } else {
-                0.0
+                (false, 0.0)
             };
-            let b_par_valid = b_par_raw.is_finite();
-            let b_par = if b_par_valid { b_par_raw } else { 0.0 };
+            let (b_par_valid, b_par) = if need_b_par {
+                let b = snapshot.b_field_ug(i);
+                let raw = b[0] * los[0] + b[1] * los[1] + b[2] * los[2];
+                if raw.is_finite() {
+                    (true, raw)
+                } else {
+                    (false, 0.0)
+                }
+            } else {
+                (false, 0.0)
+            };
 
             let mut vals = [0.0_f64; MAX_PROJECTION_MAPS * 2];
             for (m_idx, &kind) in maps_req.iter().enumerate() {
                 match kind {
                     ProjectionMapKind::XraySoftSb => {
-                        vals[m_idx] =
-                            eps_soft * (vol_kpc3 * KPC_TO_CM) * sb_prefactor * inv_w_sum_area;
+                        vals[m_idx] = eps_soft * vol_cm_scaled * sb_prefactor;
                     }
                     ProjectionMapKind::XrayHardSb => {
-                        vals[m_idx] =
-                            eps_hard * (vol_kpc3 * KPC_TO_CM) * sb_prefactor * inv_w_sum_area;
+                        vals[m_idx] = eps_hard * vol_cm_scaled * sb_prefactor;
                     }
                     ProjectionMapKind::Tsl => {
                         if w_sl_cell > 0.0 {
@@ -707,31 +756,22 @@ pub fn project_multi_messenger_maps(
                     }
                     ProjectionMapKind::Ksz => {
                         if ne_valid && v_los_valid {
-                            vals[m_idx] = ksz_prefactor
-                                * ne
-                                * v_los
-                                * (vol_kpc3 * KPC_TO_CM)
-                                * inv_w_sum_area;
+                            vals[m_idx] = ksz_prefactor * ne * v_los * vol_cm_scaled;
                         }
                     }
                     ProjectionMapKind::FrbDm => {
                         if ne_valid {
-                            vals[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC) * inv_w_sum_area;
+                            vals[m_idx] = ne * inv_1pz * vol_pc_scaled;
                         }
                     }
                     ProjectionMapKind::FaradayRm => {
                         if ne_valid && b_par_valid {
-                            vals[m_idx] = RM_PREFACTOR
-                                * ne
-                                * b_par
-                                * inv_1pz2
-                                * (vol_kpc3 * KPC_TO_PC)
-                                * inv_w_sum_area;
+                            vals[m_idx] = RM_PREFACTOR * ne * b_par * inv_1pz2 * vol_pc_scaled;
                         }
                     }
                     ProjectionMapKind::HiColumn => {
                         if nh_valid && x_hi_valid {
-                            vals[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                            vals[m_idx] = nh * x_hi * vol_cm_scaled;
                         }
                     }
                     ProjectionMapKind::IonColumn(ion) => {
@@ -743,12 +783,12 @@ pub fn project_multi_messenger_maps(
                             cloudy_lut.as_ref(),
                         );
                         if n_ion.is_finite() {
-                            vals[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                            vals[m_idx] = n_ion * vol_cm_scaled;
                         }
                     }
                     ProjectionMapKind::HiMoment1 => {
                         if nh_valid && x_hi_valid && v_los_valid {
-                            let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                            let w_hi = nh * x_hi * vol_cm_scaled;
                             vals[m_idx] = w_hi * v_los;
                             if let Some(r_idx) = ratio_slots[m_idx] {
                                 vals[n_maps + r_idx] = w_hi;
@@ -782,44 +822,53 @@ pub fn project_multi_messenger_maps(
         .unwrap_or_else(make_acc);
 
     let mut out_maps = Vec::with_capacity(n_maps);
+    let mut finite_buf = Vec::with_capacity(n_pix);
     for (m_idx, &kind) in maps_req.iter().enumerate() {
         let mut values = Vec::with_capacity(n_pix);
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
         if let Some(r_idx) = ratio_slots[m_idx] {
             let den_slot = n_maps + r_idx;
             for p in 0..n_pix {
                 let base = p * n_slots;
                 let d = acc.grids[base + den_slot];
                 let v = if d > 1e-35 {
-                    acc.grids[base + m_idx] / d
+                    (acc.grids[base + m_idx] / d) as f32
                 } else {
-                    0.0
+                    0.0_f32
                 };
-                values.push(v as f32);
+                values.push(v);
+                let vf = v as f64;
+                if vf.is_finite() {
+                    if vf < vmin {
+                        vmin = vf;
+                    }
+                    if vf > vmax {
+                        vmax = vf;
+                    }
+                }
             }
         } else {
             for p in 0..n_pix {
-                values.push(acc.grids[p * n_slots + m_idx] as f32);
+                let v = acc.grids[p * n_slots + m_idx] as f32;
+                values.push(v);
+                let vf = v as f64;
+                if vf.is_finite() {
+                    if vf < vmin {
+                        vmin = vf;
+                    }
+                    if vf > vmax {
+                        vmax = vf;
+                    }
+                }
             }
         }
 
-        let mut vmin = f64::INFINITY;
-        let mut vmax = f64::NEG_INFINITY;
-        for &v in &values {
-            let vf = v as f64;
-            if vf.is_finite() {
-                if vf < vmin {
-                    vmin = vf;
-                }
-                if vf > vmax {
-                    vmax = vf;
-                }
-            }
-        }
         if !vmin.is_finite() || !vmax.is_finite() {
             vmin = 0.0;
             vmax = 0.0;
         }
-        let (p5, p99) = scale_invariant_percentiles(&values, 5.0, 99.0);
+        let (p5, p99) = scale_invariant_percentiles_into(&values, 5.0, 99.0, &mut finite_buf);
 
         out_maps.push(ProjectedMap {
             kind: kind.id(),
@@ -1745,6 +1794,76 @@ mod tests {
         ] {
             let (z1, z2) = scale_invariant_percentiles(&vals, lo, hi);
             assert!(z1.is_finite() && z2.is_finite() && z1 <= z2);
+        }
+    }
+
+    #[test]
+    fn golden_parity_projections_camera_percentiles_and_maps_within_1e12() {
+        // 1. Orbit camera sin_cos parity vs separate sin/cos reference.
+        for (az_deg, el_deg, roll_deg) in [(37.5, -24.0, 15.0), (142.0, 61.5, -48.25)] {
+            let cam = ProjectionCamera::from_angles(az_deg, el_deg, roll_deg);
+            let az = az_deg.to_radians();
+            let el = el_deg.clamp(-89.999, 89.999).to_radians();
+            let ref_los = vec_normalize([-el.cos() * az.cos(), -el.sin(), -el.cos() * az.sin()], [0.0, 0.0, 1.0]);
+            for k in 0..3 {
+                assert!((cam.los[k] - ref_los[k]).abs() <= 1e-12);
+            }
+        }
+
+        // 2. Multi-map projection parity: requesting a subset without v_los/b_par must produce
+        // identical map values and global integrals as requesting the full multi-messenger suite.
+        let snap = GasSnapshot::generate_synthetic_cgm(512, 77);
+        let cam = ProjectionCamera::from_angles(28.0, 17.5, 12.0);
+        let full_cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::XraySoftSb,
+                ProjectionMapKind::XrayHardSb,
+                ProjectionMapKind::Tsl,
+                ProjectionMapKind::ComptonY,
+                ProjectionMapKind::Ksz,
+                ProjectionMapKind::FrbDm,
+                ProjectionMapKind::FaradayRm,
+                ProjectionMapKind::HiColumn,
+                ProjectionMapKind::HiMoment1,
+            ],
+            size: 32,
+            half_extent_kpc: 200.0,
+            camera: cam,
+        };
+        let sub_cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::XraySoftSb,
+                ProjectionMapKind::ComptonY,
+                ProjectionMapKind::FrbDm,
+                ProjectionMapKind::HiColumn,
+            ],
+            size: 32,
+            half_extent_kpc: 200.0,
+            camera: cam,
+        };
+        let full = project_multi_messenger_maps(&snap, &full_cfg);
+        let sub = project_multi_messenger_maps(&snap, &sub_cfg);
+
+        for (name, a, b) in [
+            ("lx_soft", full.lx_soft_erg_s, sub.lx_soft_erg_s),
+            ("lx_hard", full.lx_hard_erg_s, sub.lx_hard_erg_s),
+            ("y500", full.y500_kpc2, sub.y500_kpc2),
+            ("t_sl", full.t_sl_global_kev, sub.t_sl_global_kev),
+        ] {
+            let rel = (a - b).abs() / a.abs().max(1.0);
+            assert!(rel <= 1e-12, "{name} rel err {rel}");
+        }
+
+        for m_sub in &sub.maps {
+            let m_full = full.maps.iter().find(|m| m.kind == m_sub.kind).unwrap();
+            assert_eq!(m_sub.values.len(), m_full.values.len());
+            for (p, (&a, &b)) in m_sub.values.iter().zip(m_full.values.iter()).enumerate() {
+                let rel = ((a as f64) - (b as f64)).abs() / (b as f64).abs().max(1.0);
+                assert!(rel <= 1e-12, "{} pix[{p}] rel err {rel}", m_sub.kind);
+            }
+            let (ref_p5, ref_p99) = scale_invariant_percentiles(&m_sub.values, 5.0, 99.0);
+            assert!((m_sub.p5 - ref_p5).abs() <= 1e-12 * ref_p5.abs().max(1.0));
+            assert!((m_sub.p99 - ref_p99).abs() <= 1e-12 * ref_p99.abs().max(1.0));
         }
     }
 }
