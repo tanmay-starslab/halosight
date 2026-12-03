@@ -128,18 +128,26 @@ impl Dual {
     }
 
     #[inline]
-    fn sin(self) -> Self {
-        Self {
-            val: self.val.sin(),
-            d: self.val.cos() * self.d,
-        }
+    fn sin_cos(self) -> (Self, Self) {
+        let (s, c) = self.val.sin_cos();
+        (
+            Self {
+                val: s,
+                d: c * self.d,
+            },
+            Self {
+                val: c,
+                d: -s * self.d,
+            },
+        )
     }
 
     #[inline]
-    fn cos(self) -> Self {
+    fn sin(self) -> Self {
+        let (s, c) = self.val.sin_cos();
         Self {
-            val: self.val.cos(),
-            d: -self.val.sin() * self.d,
+            val: s,
+            d: c * self.d,
         }
     }
 
@@ -825,34 +833,36 @@ impl Eh98Params {
 fn tophat_window_and_deriv_scalar(x: f64) -> (f64, f64) {
     if x.abs() < 1.0e-3 {
         let x2 = x * x;
-        let w = 1.0 - x2 / 10.0 + (x2 * x2) / 280.0;
-        let dw = -x / 5.0 + (x2 * x) / 70.0;
+        let w = 1.0 - x2 * 0.1 + (x2 * x2) * (1.0 / 280.0);
+        let dw = -x * 0.2 + (x2 * x) * (1.0 / 70.0);
         (w, dw)
     } else {
         let (sx, cx) = x.sin_cos();
         let x2 = x * x;
-        let x3 = x2 * x;
-        let w = 3.0 * (sx - x * cx) / x3;
-        let dw = 3.0 * ((x2 - 3.0) * sx + 3.0 * x * cx) / (x2 * x2);
+        let inv_x = 1.0 / x;
+        let inv_x2 = inv_x * inv_x;
+        let w = 3.0 * (sx - x * cx) * (inv_x2 * inv_x);
+        let dw = 3.0 * ((x2 - 3.0) * sx + 3.0 * x * cx) * (inv_x2 * inv_x2);
         (w, dw)
     }
 }
 
 /// Top-hat window `W(x)` and its derivative `dW/dx`.
+#[inline]
 fn tophat_window_and_deriv(x: Dual) -> (Dual, Dual) {
     if x.val.abs() < 1.0e-3 {
         let x2 = x * x;
-        let w = Dual::constant(1.0) - x2 / Dual::constant(10.0) + (x2 * x2) / Dual::constant(280.0);
-        let dw = -x / Dual::constant(5.0) + (x2 * x) / Dual::constant(70.0);
+        let w = Dual::constant(1.0) - x2 * Dual::constant(0.1) + (x2 * x2) * Dual::constant(1.0 / 280.0);
+        let dw = -x * Dual::constant(0.2) + (x2 * x) * Dual::constant(1.0 / 70.0);
         (w, dw)
     } else {
-        let sx = x.sin();
-        let cx = x.cos();
+        let (sx, cx) = x.sin_cos();
         let x2 = x * x;
-        let x3 = x2 * x;
-        let w = Dual::constant(3.0) * (sx - x * cx) / x3;
+        let inv_x = Dual::constant(1.0) / x;
+        let inv_x2 = inv_x * inv_x;
+        let w = Dual::constant(3.0) * (sx - x * cx) * (inv_x2 * inv_x);
         let dw = Dual::constant(3.0) * ((x2 - Dual::constant(3.0)) * sx + Dual::constant(3.0) * x * cx)
-            / (x2 * x2);
+            * (inv_x2 * inv_x2);
         (w, dw)
     }
 }
@@ -860,8 +870,10 @@ fn tophat_window_and_deriv(x: Dual) -> (Dual, Dual) {
 /// Precomputed `k`-grid and normalized unscaled `P(k, z=0)` in Dual arithmetic.
 struct DualPowerGrid {
     k_grid: Vec<f64>,
-    dlnk: f64,
+    prefactor: f64,
     pk0_grid: Vec<Dual>,
+    /// Precomputed Dual `k^3 * weight * pk0_grid[i]` hoisted out of mass-bin quadrature.
+    k3_w_pk0: Vec<Dual>,
     /// Precomputed scalar `k^3 * weight * pk0_grid[i].val` for fast f64 quadrature.
     k3_w_pk_val: Vec<f64>,
     sound_horizon_mpc_h: Dual,
@@ -873,6 +885,7 @@ impl DualPowerGrid {
         let ln_kmin = K_INT_MIN.ln();
         let ln_kmax = K_INT_MAX.ln();
         let dlnk = (ln_kmax - ln_kmin) / ((K_INT_STEPS - 1) as f64);
+        let prefactor = dlnk / (2.0 * PI * PI);
 
         let mut k_grid = Vec::with_capacity(K_INT_STEPS);
         let mut raw_pk = Vec::with_capacity(K_INT_STEPS);
@@ -889,32 +902,38 @@ impl DualPowerGrid {
         }
 
         // Normalize exactly so sigma(R = 8 h^-1 Mpc, z = 0) = sigma8
-        let r8 = Dual::constant(8.0);
+        let r8 = 8.0;
         let mut sum_s8 = Dual::constant(0.0);
         for i in 0..K_INT_STEPS {
             let k = k_grid[i];
             let weight = if i == 0 || i == K_INT_STEPS - 1 { 0.5 } else { 1.0 };
-            let (w, _) = tophat_window_and_deriv(Dual::constant(k) * r8);
-            let integrand = Dual::constant(k * k * k * weight) * raw_pk[i] * w * w;
+            let (w, _) = tophat_window_and_deriv_scalar(k * r8);
+            let integrand = Dual::constant(k * k * k * weight * w * w) * raw_pk[i];
             sum_s8 = sum_s8 + integrand;
         }
-        let sigma8_sq_unnorm = sum_s8 * Dual::constant(dlnk / (2.0 * PI * PI));
+        let sigma8_sq_unnorm = sum_s8 * Dual::constant(prefactor);
         let norm = (c.sigma8 * c.sigma8) / sigma8_sq_unnorm;
 
-        let pk0_grid: Vec<Dual> = raw_pk.into_iter().map(|p| p * norm).collect();
-        let k3_w_pk_val: Vec<f64> = (0..K_INT_STEPS)
-            .map(|i| {
-                let k = k_grid[i];
-                let weight = if i == 0 || i == K_INT_STEPS - 1 { 0.5 } else { 1.0 };
-                k * k * k * weight * pk0_grid[i].val
-            })
-            .collect();
+        let mut pk0_grid = Vec::with_capacity(K_INT_STEPS);
+        let mut k3_w_pk0 = Vec::with_capacity(K_INT_STEPS);
+        let mut k3_w_pk_val = Vec::with_capacity(K_INT_STEPS);
+        for (i, p) in raw_pk.into_iter().enumerate() {
+            let pk = p * norm;
+            let k = k_grid[i];
+            let weight = if i == 0 || i == K_INT_STEPS - 1 { 0.5 } else { 1.0 };
+            let k3w = k * k * k * weight;
+            let k3_p = Dual::constant(k3w) * pk;
+            pk0_grid.push(pk);
+            k3_w_pk0.push(k3_p);
+            k3_w_pk_val.push(k3_p.val);
+        }
         let sound_horizon_mpc_h = eh.s_mpc * c.h;
 
         Self {
             k_grid,
-            dlnk,
+            prefactor,
             pk0_grid,
+            k3_w_pk0,
             k3_w_pk_val,
             sound_horizon_mpc_h,
         }
@@ -926,15 +945,14 @@ impl DualPowerGrid {
         let mut sum_dvar_dr = Dual::constant(0.0);
         for i in 0..K_INT_STEPS {
             let k = self.k_grid[i];
-            let weight = if i == 0 || i == K_INT_STEPS - 1 { 0.5 } else { 1.0 };
-            let k_dual = Dual::constant(k);
-            let (w, dw_dx) = tophat_window_and_deriv(k_dual * r_mpc_h);
-            let k3_p = Dual::constant(k * k * k * weight) * self.pk0_grid[i];
-            sum_var = sum_var + k3_p * w * w;
+            let (w, dw_dx) = tophat_window_and_deriv(Dual::constant(k) * r_mpc_h);
+            let k3_p = self.k3_w_pk0[i];
+            let k3_p_w = k3_p * w;
+            sum_var = sum_var + k3_p_w * w;
             // d(W(kR)^2)/dR = 2 k W(kR) W'(kR)
-            sum_dvar_dr = sum_dvar_dr + k3_p * Dual::constant(2.0 * k) * w * dw_dx;
+            sum_dvar_dr = sum_dvar_dr + k3_p_w * Dual::constant(2.0 * k) * dw_dx;
         }
-        let prefactor = Dual::constant(self.dlnk / (2.0 * PI * PI));
+        let prefactor = Dual::constant(self.prefactor);
         let var = sum_var * prefactor;
         let dvar_dr = sum_dvar_dr * prefactor;
         let sigma0 = var.sqrt();
@@ -950,13 +968,12 @@ impl DualPowerGrid {
         for i in 0..K_INT_STEPS {
             let k = self.k_grid[i];
             let (w, dw_dx) = tophat_window_and_deriv_scalar(k * r_mpc_h);
-            let k3_p = self.k3_w_pk_val[i];
-            sum_var += k3_p * w * w;
-            sum_dvar_dr += k3_p * (2.0 * k) * w * dw_dx;
+            let k3_p_w = self.k3_w_pk_val[i] * w;
+            sum_var += k3_p_w * w;
+            sum_dvar_dr += k3_p_w * (2.0 * k) * dw_dx;
         }
-        let prefactor = self.dlnk / (2.0 * PI * PI);
-        let var = sum_var * prefactor;
-        let dvar_dr = sum_dvar_dr * prefactor;
+        let var = sum_var * self.prefactor;
+        let dvar_dr = sum_dvar_dr * self.prefactor;
         let sigma0 = var.sqrt();
         let dlnsiginv_dlnm = (-(r_mpc_h * dvar_dr) / (6.0 * var)).abs();
         (sigma0, dlnsiginv_dlnm)
@@ -982,179 +999,251 @@ fn interp_table_dual(table: &[(f64, f64)], log10_delta: Dual) -> Dual {
     Dual::constant(y0) + t * Dual::constant(y1 - y0)
 }
 
-/// Log-space Tinker et al. (2008, ApJ 688, 709) multiplicity function `ln f(sigma, z)`.
-/// Evaluates in log-space so dual derivatives remain smooth and finite even when
-/// `exp(-c0 / sigma^2)` underflows `f64` at high redshift and high halo mass.
-fn tinker08_ln_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
-    // Table 2 of Tinker et al. (2008)
-    const A_TAB: [(f64, f64); 9] = [
-        (2.30103, 0.186),
-        (2.47712, 0.200),
-        (2.60206, 0.212),
-        (2.77815, 0.218),
-        (2.90309, 0.248),
-        (3.07918, 0.255),
-        (3.20412, 0.260),
-        (3.38021, 0.260),
-        (3.50515, 0.260),
-    ];
-    const AA_TAB: [(f64, f64); 9] = [
-        (2.30103, 1.47),
-        (2.47712, 1.52),
-        (2.60206, 1.56),
-        (2.77815, 1.61),
-        (2.90309, 1.87),
-        (3.07918, 2.13),
-        (3.20412, 2.30),
-        (3.38021, 2.53),
-        (3.50515, 2.66),
-    ];
-    const B_TAB: [(f64, f64); 9] = [
-        (2.30103, 2.57),
-        (2.47712, 2.25),
-        (2.60206, 2.05),
-        (2.77815, 1.87),
-        (2.90309, 1.59),
-        (3.07918, 1.51),
-        (3.20412, 1.46),
-        (3.38021, 1.44),
-        (3.50515, 1.41),
-    ];
-    const C_TAB: [(f64, f64); 9] = [
-        (2.30103, 1.19),
-        (2.47712, 1.27),
-        (2.60206, 1.34),
-        (2.77815, 1.45),
-        (2.90309, 1.58),
-        (3.07918, 1.80),
-        (3.20412, 1.97),
-        (3.38021, 2.24),
-        (3.50515, 2.44),
-    ];
-
-    let log10_d = delta_m.log10();
-    let a0 = interp_table_dual(&A_TAB, log10_d);
-    let aa0 = interp_table_dual(&AA_TAB, log10_d);
-    let b0 = interp_table_dual(&B_TAB, log10_d);
-    let c0 = interp_table_dual(&C_TAB, log10_d);
-
-    let zp1 = 1.0 + z;
-    let a_z = a0 * Dual::constant(zp1.powf(-0.14));
-    let aa_z = aa0 * Dual::constant(zp1.powf(-0.06));
-    let log_d75 = (delta_m / Dual::constant(75.0)).log10().clamp_val(0.15, 4.0);
-    let log10_alpha = -((Dual::constant(0.75) / log_d75).powf(1.2));
-    let alpha = Dual::constant(10.0).pow_dual(log10_alpha);
-    let b_z = b0 * Dual::constant(zp1).pow_dual(-alpha);
-
-    let term = (sigma / b_z).pow_dual(-aa_z) + Dual::constant(1.0);
-    a_z.ln() + term.ln() - c0 / (sigma * sigma)
+/// Precomputed `(delta_m, z)`-dependent Tinker (2008, 2010) HMF and bias parameters
+/// hoisted once per `DualEvalPass` instead of repeating 9 table interpolations + `powf` per mass bin.
+#[derive(Debug, Clone, Copy)]
+struct TinkerPreparedParams {
+    // Tinker+08
+    ln_a_z: Dual,
+    neg_aa_z: Dual,
+    b_z: Dual,
+    c0: Dual,
+    // Tinker+10 HMF
+    ln_alpha: Dual,
+    beta: Dual,
+    neg_2phi: Dual,
+    two_eta_p1: Dual,
+    half_gamma: Dual,
+    // Tinker+10 Bias
+    bias_big_a: Dual,
+    bias_small_a: Dual,
+    bias_dc_a: Dual,
+    bias_big_c: Dual,
 }
 
-/// Tinker et al. (2008, ApJ 688, 709) multiplicity function `f(sigma, z)`.
-fn tinker08_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
-    tinker08_ln_f_sigma(sigma, delta_m, z).exp()
+impl TinkerPreparedParams {
+    fn new(delta_m: Dual, z: f64) -> Self {
+        const A_TAB: [(f64, f64); 9] = [
+            (2.30103, 0.186),
+            (2.47712, 0.200),
+            (2.60206, 0.212),
+            (2.77815, 0.218),
+            (2.90309, 0.248),
+            (3.07918, 0.255),
+            (3.20412, 0.260),
+            (3.38021, 0.260),
+            (3.50515, 0.260),
+        ];
+        const AA_TAB: [(f64, f64); 9] = [
+            (2.30103, 1.47),
+            (2.47712, 1.52),
+            (2.60206, 1.56),
+            (2.77815, 1.61),
+            (2.90309, 1.87),
+            (3.07918, 2.13),
+            (3.20412, 2.30),
+            (3.38021, 2.53),
+            (3.50515, 2.66),
+        ];
+        const B_TAB: [(f64, f64); 9] = [
+            (2.30103, 2.57),
+            (2.47712, 2.25),
+            (2.60206, 2.05),
+            (2.77815, 1.87),
+            (2.90309, 1.59),
+            (3.07918, 1.51),
+            (3.20412, 1.46),
+            (3.38021, 1.44),
+            (3.50515, 1.41),
+        ];
+        const C_TAB: [(f64, f64); 9] = [
+            (2.30103, 1.19),
+            (2.47712, 1.27),
+            (2.60206, 1.34),
+            (2.77815, 1.45),
+            (2.90309, 1.58),
+            (3.07918, 1.80),
+            (3.20412, 1.97),
+            (3.38021, 2.24),
+            (3.50515, 2.44),
+        ];
+        const ALPHA_TAB: [(f64, f64); 9] = [
+            (2.30103, 0.368),
+            (2.47712, 0.363),
+            (2.60206, 0.385),
+            (2.77815, 0.389),
+            (2.90309, 0.393),
+            (3.07918, 0.365),
+            (3.20412, 0.379),
+            (3.38021, 0.355),
+            (3.50515, 0.327),
+        ];
+        const BETA_TAB: [(f64, f64); 9] = [
+            (2.30103, 0.589),
+            (2.47712, 0.585),
+            (2.60206, 0.544),
+            (2.77815, 0.543),
+            (2.90309, 0.564),
+            (3.07918, 0.623),
+            (3.20412, 0.637),
+            (3.38021, 0.673),
+            (3.50515, 0.702),
+        ];
+        const GAMMA_TAB: [(f64, f64); 9] = [
+            (2.30103, 0.864),
+            (2.47712, 0.922),
+            (2.60206, 0.987),
+            (2.77815, 1.090),
+            (2.90309, 1.200),
+            (3.07918, 1.340),
+            (3.20412, 1.500),
+            (3.38021, 1.680),
+            (3.50515, 1.810),
+        ];
+        const PHI_TAB: [(f64, f64); 9] = [
+            (2.30103, -0.729),
+            (2.47712, -0.789),
+            (2.60206, -0.910),
+            (2.77815, -1.050),
+            (2.90309, -1.200),
+            (3.07918, -1.260),
+            (3.20412, -1.450),
+            (3.38021, -1.500),
+            (3.50515, -1.490),
+        ];
+        const ETA_TAB: [(f64, f64); 9] = [
+            (2.30103, -0.243),
+            (2.47712, -0.261),
+            (2.60206, -0.261),
+            (2.77815, -0.273),
+            (2.90309, -0.278),
+            (3.07918, -0.301),
+            (3.20412, -0.301),
+            (3.38021, -0.319),
+            (3.50515, -0.336),
+        ];
+
+        let log10_d = delta_m.log10();
+        let a0 = interp_table_dual(&A_TAB, log10_d);
+        let aa0 = interp_table_dual(&AA_TAB, log10_d);
+        let b0 = interp_table_dual(&B_TAB, log10_d);
+        let c0 = interp_table_dual(&C_TAB, log10_d);
+
+        let zp1 = 1.0 + z;
+        let a_z = a0 * Dual::constant(zp1.powf(-0.14));
+        let aa_z = aa0 * Dual::constant(zp1.powf(-0.06));
+        let log_d75 = (delta_m / Dual::constant(75.0)).log10().clamp_val(0.15, 4.0);
+        let log10_alpha = -((Dual::constant(0.75) / log_d75).powf(1.2));
+        let alpha_08 = Dual::constant(10.0).pow_dual(log10_alpha);
+        let b_z = b0 * Dual::constant(zp1).pow_dual(-alpha_08);
+
+        let alpha10 = interp_table_dual(&ALPHA_TAB, log10_d);
+        let beta0 = interp_table_dual(&BETA_TAB, log10_d);
+        let gamma0 = interp_table_dual(&GAMMA_TAB, log10_d);
+        let phi0 = interp_table_dual(&PHI_TAB, log10_d);
+        let eta0 = interp_table_dual(&ETA_TAB, log10_d);
+
+        let zp1_10 = 1.0 + z.min(3.0);
+        let beta = beta0 * Dual::constant(zp1_10.powf(0.20));
+        let phi = phi0 * Dual::constant(zp1_10.powf(-0.08));
+        let eta = eta0 * Dual::constant(zp1_10.powf(0.27));
+        let gamma = gamma0 * Dual::constant(zp1_10.powf(-0.01));
+
+        let y = log10_d.clamp_val(2.0, 3.6);
+        let exp_term = (-((Dual::constant(4.0) / y).powf(4.0))).exp();
+        let bias_big_a = Dual::constant(1.0) + Dual::constant(0.24) * y * exp_term;
+        let bias_small_a = Dual::constant(0.44) * y - Dual::constant(0.88);
+        let bias_dc_a = Dual::constant(DELTA_C).pow_dual(bias_small_a);
+        let bias_big_c =
+            Dual::constant(0.019) + Dual::constant(0.107) * y + Dual::constant(0.19) * exp_term;
+
+        Self {
+            ln_a_z: a_z.ln(),
+            neg_aa_z: -aa_z,
+            b_z,
+            c0,
+            ln_alpha: alpha10.ln(),
+            beta,
+            neg_2phi: Dual::constant(-2.0) * phi,
+            two_eta_p1: Dual::constant(2.0) * eta + Dual::constant(1.0),
+            half_gamma: gamma * Dual::constant(0.5),
+            bias_big_a,
+            bias_small_a,
+            bias_dc_a,
+            bias_big_c,
+        }
+    }
+
+    #[inline]
+    fn strip_derivs(self) -> Self {
+        Self {
+            ln_a_z: Dual::constant(self.ln_a_z.val),
+            neg_aa_z: Dual::constant(self.neg_aa_z.val),
+            b_z: Dual::constant(self.b_z.val),
+            c0: Dual::constant(self.c0.val),
+            ln_alpha: Dual::constant(self.ln_alpha.val),
+            beta: Dual::constant(self.beta.val),
+            neg_2phi: Dual::constant(self.neg_2phi.val),
+            two_eta_p1: Dual::constant(self.two_eta_p1.val),
+            half_gamma: Dual::constant(self.half_gamma.val),
+            bias_big_a: Dual::constant(self.bias_big_a.val),
+            bias_small_a: Dual::constant(self.bias_small_a.val),
+            bias_dc_a: Dual::constant(self.bias_dc_a.val),
+            bias_big_c: Dual::constant(self.bias_big_c.val),
+        }
+    }
+
+    #[inline]
+    fn tinker08_ln_f_sigma(&self, sigma: Dual) -> Dual {
+        let term = (sigma / self.b_z).pow_dual(self.neg_aa_z) + Dual::constant(1.0);
+        self.ln_a_z + term.ln() - self.c0 / (sigma * sigma)
+    }
+
+    #[inline]
+    fn tinker08_f_sigma_scalar(&self, sigma: f64) -> f64 {
+        let term = (sigma / self.b_z.val).powf(self.neg_aa_z.val) + 1.0;
+        (self.ln_a_z.val + term.ln() - self.c0.val / (sigma * sigma)).exp()
+    }
+
+    #[inline]
+    fn tinker10_ln_nu_f_nu(&self, nu: Dual) -> Dual {
+        let bracket = Dual::constant(1.0) + (self.beta * nu).pow_dual(self.neg_2phi);
+        self.ln_alpha + bracket.ln() + self.two_eta_p1 * nu.ln() - self.half_gamma * nu * nu
+    }
+
+    #[inline]
+    fn tinker10_nu_f_nu_scalar(&self, nu: f64) -> f64 {
+        let bracket = 1.0 + (self.beta.val * nu).powf(self.neg_2phi.val);
+        (self.ln_alpha.val + bracket.ln() + self.two_eta_p1.val * nu.ln()
+            - self.half_gamma.val * nu * nu)
+            .exp()
+    }
+
+    #[inline]
+    fn tinker10_bias(&self, nu: Dual) -> Dual {
+        let nu_a = nu.pow_dual(self.bias_small_a);
+        Dual::constant(1.0) - self.bias_big_a * (nu_a / (nu_a + self.bias_dc_a))
+            + Dual::constant(0.183) * nu.powf(1.5)
+            + self.bias_big_c * nu.powf(2.4)
+    }
+}
+
+/// Log-space Tinker et al. (2008, ApJ 688, 709) multiplicity function `ln f(sigma, z)`.
+#[cfg(test)]
+fn tinker08_ln_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
+    TinkerPreparedParams::new(delta_m, z).tinker08_ln_f_sigma(sigma)
 }
 
 /// Log-space Tinker et al. (2010, ApJ 724, 878) multiplicity function `ln(nu * f(nu, z))`.
+#[cfg(test)]
 fn tinker10_ln_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
-    // Table 4 of Tinker et al. (2010)
-    const ALPHA_TAB: [(f64, f64); 9] = [
-        (2.30103, 0.368),
-        (2.47712, 0.363),
-        (2.60206, 0.385),
-        (2.77815, 0.389),
-        (2.90309, 0.393),
-        (3.07918, 0.365),
-        (3.20412, 0.379),
-        (3.38021, 0.355),
-        (3.50515, 0.327),
-    ];
-    const BETA_TAB: [(f64, f64); 9] = [
-        (2.30103, 0.589),
-        (2.47712, 0.585),
-        (2.60206, 0.544),
-        (2.77815, 0.543),
-        (2.90309, 0.564),
-        (3.07918, 0.623),
-        (3.20412, 0.637),
-        (3.38021, 0.673),
-        (3.50515, 0.702),
-    ];
-    const GAMMA_TAB: [(f64, f64); 9] = [
-        (2.30103, 0.864),
-        (2.47712, 0.922),
-        (2.60206, 0.987),
-        (2.77815, 1.090),
-        (2.90309, 1.200),
-        (3.07918, 1.340),
-        (3.20412, 1.500),
-        (3.38021, 1.680),
-        (3.50515, 1.810),
-    ];
-    const PHI_TAB: [(f64, f64); 9] = [
-        (2.30103, -0.729),
-        (2.47712, -0.789),
-        (2.60206, -0.910),
-        (2.77815, -1.050),
-        (2.90309, -1.200),
-        (3.07918, -1.260),
-        (3.20412, -1.450),
-        (3.38021, -1.500),
-        (3.50515, -1.490),
-    ];
-    const ETA_TAB: [(f64, f64); 9] = [
-        (2.30103, -0.243),
-        (2.47712, -0.261),
-        (2.60206, -0.261),
-        (2.77815, -0.273),
-        (2.90309, -0.278),
-        (3.07918, -0.301),
-        (3.20412, -0.301),
-        (3.38021, -0.319),
-        (3.50515, -0.336),
-    ];
-
-    let log10_d = delta_m.log10();
-    let alpha = interp_table_dual(&ALPHA_TAB, log10_d);
-    let beta0 = interp_table_dual(&BETA_TAB, log10_d);
-    let gamma0 = interp_table_dual(&GAMMA_TAB, log10_d);
-    let phi0 = interp_table_dual(&PHI_TAB, log10_d);
-    let eta0 = interp_table_dual(&ETA_TAB, log10_d);
-
-    let zp1 = 1.0 + z.min(3.0);
-    let beta = beta0 * Dual::constant(zp1.powf(0.20));
-    let phi = phi0 * Dual::constant(zp1.powf(-0.08));
-    let eta = eta0 * Dual::constant(zp1.powf(0.27));
-    let gamma = gamma0 * Dual::constant(zp1.powf(-0.01));
-
-    let bracket = Dual::constant(1.0) + (beta * nu).pow_dual(Dual::constant(-2.0) * phi);
-    alpha.ln()
-        + bracket.ln()
-        + (Dual::constant(2.0) * eta + Dual::constant(1.0)) * nu.ln()
-        - (gamma * nu * nu) / Dual::constant(2.0)
-}
-
-/// Tinker et al. (2010, ApJ 724, 878) multiplicity function `nu * f(nu, z)`.
-fn tinker10_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
-    tinker10_ln_nu_f_nu(nu, delta_m, z).exp()
+    TinkerPreparedParams::new(delta_m, z).tinker10_ln_nu_f_nu(nu)
 }
 
 /// Tinker et al. (2010, ApJ 724, 878, Eq. 6 & Table 2) linear halo bias `b(nu, Delta_m)`.
+#[cfg(test)]
 fn tinker10_bias(nu: Dual, delta_m: Dual) -> Dual {
-    let y = delta_m.log10().clamp_val(2.0, 3.6);
-    let exp_term = (-((Dual::constant(4.0) / y).powf(4.0))).exp();
-    let big_a = Dual::constant(1.0) + Dual::constant(0.24) * y * exp_term;
-    let small_a = Dual::constant(0.44) * y - Dual::constant(0.88);
-    let big_b = Dual::constant(0.183);
-    let small_b = 1.5;
-    let big_c = Dual::constant(0.019) + Dual::constant(0.107) * y + Dual::constant(0.19) * exp_term;
-    let small_c = 2.4;
-
-    let nu_a = nu.pow_dual(small_a);
-    let dc_a = Dual::constant(DELTA_C).pow_dual(small_a);
-    Dual::constant(1.0) - big_a * (nu_a / (nu_a + dc_a))
-        + big_b * nu.powf(small_b)
-        + big_c * nu.powf(small_c)
+    TinkerPreparedParams::new(delta_m, 0.0).tinker10_bias(nu)
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,15 +1278,24 @@ fn concentration_diemer19(nu: f64, n_eff: f64, alpha_eff: f64) -> f64 {
     let c_alpha_factor = 1.0 - c_alpha * (1.0 - alpha_clamped);
     let target_g = (a_n / nu_safe) * (1.0 + (nu_safe * nu_safe) / b_n);
 
-    // Locate the minimum of G(x) on a log-spaced grid (for n_eff > -2, G(x) has a single
-    // minimum and is strictly increasing for x > x_min; for n_eff <= -2, G(x) is strictly
-    // increasing on all x > 0).
+    // Locate the minimum of G(x) on a precomputed log-spaced scan table
+    // `(x_cand, ln(nfw_f(x_cand).max(1e-30)))` to avoid 96x powf(10, .) + ln_1p() per call.
+    const N_SCAN: usize = 96;
+    static DIEMER19_SCAN_LUT: std::sync::OnceLock<[(f64, f64); N_SCAN]> =
+        std::sync::OnceLock::new();
+    let scan_lut = DIEMER19_SCAN_LUT.get_or_init(|| {
+        let mut arr = [(0.0_f64, 0.0_f64); N_SCAN];
+        for (idx, slot) in arr.iter_mut().enumerate() {
+            let x_cand = 10.0_f64.powf(-1.3 + 3.0 * ((idx + 1) as f64) / (N_SCAN as f64));
+            *slot = (x_cand, nfw_f(x_cand).max(1.0e-30).ln());
+        }
+        arr
+    });
+
     let mut x_min = 0.05_f64;
     let mut g_min = big_g(x_min);
-    const N_SCAN: usize = 96;
-    for i in 1..=N_SCAN {
-        let x_cand = 10.0_f64.powf(-1.3 + 3.0 * (i as f64) / (N_SCAN as f64));
-        let g_cand = big_g(x_cand);
+    for &(x_cand, ln_gx) in scan_lut {
+        let g_cand = x_cand * (-exp_p * ln_gx).exp();
         if g_cand < g_min {
             g_min = g_cand;
             x_min = x_cand;
@@ -1260,6 +1358,9 @@ fn convert_nfw_c_delta(c_in: f64, delta_c_in: f64, delta_c_out: f64) -> f64 {
     let mut u = (c_safe * (delta_c_in / delta_c_out).powf(1.0 / 2.3))
         .clamp(0.05, 100.0)
         .ln();
+    // Precomputed ln(0.05) and ln(120.0) hoisted out of the Newton iteration loop.
+    const LN_C_MIN: f64 = -2.995_732_273_553_991;
+    const LN_C_MAX: f64 = 4.787_491_742_782_046;
     for _ in 0..24 {
         let c = u.exp();
         let fc = nfw_f(c);
@@ -1267,11 +1368,12 @@ fn convert_nfw_c_delta(c_in: f64, delta_c_in: f64, delta_c_out: f64) -> f64 {
         if err.abs() < 1.0e-11 {
             break;
         }
-        let dln_h_du = (c * c / ((1.0 + c) * (1.0 + c) * fc)) - 3.0;
+        let one_p_c = 1.0 + c;
+        let dln_h_du = (c * c / (one_p_c * one_p_c * fc)) - 3.0;
         if dln_h_du.abs() < 1.0e-12 {
             break;
         }
-        u = (u - err / dln_h_du).clamp(0.05_f64.ln(), 120.0_f64.ln());
+        u = (u - err / dln_h_du).clamp(LN_C_MIN, LN_C_MAX);
     }
     u.exp()
 }
@@ -1298,6 +1400,8 @@ struct DualEvalPass {
     growth_d: Dual,
     delta_m: Dual,
     rho_m0: Dual,
+    tinker_dual: TinkerPreparedParams,
+    tinker_const: TinkerPreparedParams,
     pk_grid: DualPowerGrid,
     sigma_m: Vec<Dual>,
     nu: Vec<Dual>,
@@ -1320,17 +1424,17 @@ impl DualEvalPass {
         let nu_z = Dual::constant(DELTA_C) / sig_z;
 
         let ln_prefac = (self.rho_m0 / mass).ln() + dlnsig.ln();
-        let ln_hmf08 = tinker08_ln_f_sigma(sig_z, self.delta_m, req.redshift) + ln_prefac;
+        let ln_hmf08 = self.tinker_dual.tinker08_ln_f_sigma(sig_z) + ln_prefac;
         let hmf08 = ln_hmf08.exp();
 
-        let ln_hmf10 = tinker10_ln_nu_f_nu(nu_z, self.delta_m, req.redshift) + ln_prefac;
+        let ln_hmf10 = self.tinker_dual.tinker10_ln_nu_f_nu(nu_z) + ln_prefac;
         let hmf10 = ln_hmf10.exp();
 
         let (hmf_pri, ln_hmf_pri) = match req.hmf_model {
             HaloxHmfModel::Tinker08 => (hmf08, ln_hmf08),
             HaloxHmfModel::Tinker10 => (hmf10, ln_hmf10),
         };
-        let b10 = tinker10_bias(nu_z, self.delta_m);
+        let b10 = self.tinker_dual.tinker10_bias(nu_z);
 
         DualMassEval {
             r_lag: r_l,
@@ -1360,12 +1464,11 @@ impl DualEvalPass {
         let r_l = ((3.0 * mass) / (4.0 * PI * self.rho_m0.val)).cbrt();
         let (sig0, dlnsig) = self.pk_grid.sigma0_and_dlnsiginv_dlnm_scalar(r_l);
         let sig_z = sig0 * self.growth_d.val;
-        let delta_m_c = Dual::constant(self.delta_m.val);
         let mult = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => tinker08_f_sigma(Dual::constant(sig_z), delta_m_c, req.redshift).val,
+            HaloxHmfModel::Tinker08 => self.tinker_const.tinker08_f_sigma_scalar(sig_z),
             HaloxHmfModel::Tinker10 => {
                 let nu_z = DELTA_C / sig_z;
-                tinker10_nu_f_nu(Dual::constant(nu_z), delta_m_c, req.redshift).val
+                self.tinker_const.tinker10_nu_f_nu_scalar(nu_z)
             }
         };
         mult * (self.rho_m0.val / mass) * dlnsig
@@ -1386,13 +1489,12 @@ impl DualEvalPass {
             d: sig_z_val / req.sigma8,
         };
         let nu_z = Dual::constant(DELTA_C) / sig_z;
-        let delta_m_c = Dual::constant(self.delta_m.val);
         let ln_prefac = Dual::constant(((self.rho_m0.val / mass_val) * dlnsig_val).max(1.0e-300).ln());
         let ln_hmf_pri = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => tinker08_ln_f_sigma(sig_z, delta_m_c, req.redshift),
-            HaloxHmfModel::Tinker10 => tinker10_ln_nu_f_nu(nu_z, delta_m_c, req.redshift),
+            HaloxHmfModel::Tinker08 => self.tinker_const.tinker08_ln_f_sigma(sig_z),
+            HaloxHmfModel::Tinker10 => self.tinker_const.tinker10_ln_nu_f_nu(nu_z),
         } + ln_prefac;
-        let b10 = tinker10_bias(nu_z, delta_m_c);
+        let b10 = self.tinker_const.tinker10_bias(nu_z);
         (ln_hmf_pri, b10)
     }
 
@@ -1491,6 +1593,8 @@ fn evaluate_dual_pass(
     let growth_d = cosmo.growth_factor_d(req.redshift);
     let delta_m = cosmo.delta_m_effective(req.mdef, req.redshift);
     let rho_m0 = cosmo.omega_m * Dual::constant(RHO_CRIT_0);
+    let tinker_dual = TinkerPreparedParams::new(delta_m, req.redshift);
+    let tinker_const = tinker_dual.strip_derivs();
     let pk_grid = DualPowerGrid::build(&cosmo, req.include_bao);
 
     let n = log10_masses.len();
@@ -1500,6 +1604,8 @@ fn evaluate_dual_pass(
         growth_d,
         delta_m,
         rho_m0,
+        tinker_dual,
+        tinker_const,
         pk_grid,
         sigma_m: Vec::with_capacity(n),
         nu: Vec::with_capacity(n),
@@ -2325,6 +2431,104 @@ mod tests {
                 "{model:?}: log-space dln_hmf_dsigma8 ({}) must match FD ({fd_s8}), rel={rel_err:.3e}",
                 pt.dln_hmf_dsigma8
             );
+        }
+    }
+
+    #[test]
+    fn wave105e_batch54_halox_hoisted_tinker_sin_cos_and_diemer_lut_golden_parity() {
+        // 1. Verify Dual::sin_cos + reciprocal tophat_window_and_deriv matches unoptimized reference <= 1e-12
+        for &x_val in &[1e-4, 0.25, 1.7, 9.4, 42.0] {
+            let x = Dual::variable(x_val);
+            let (w_d, dw_d) = tophat_window_and_deriv(x);
+            let (w_s, dw_s) = tophat_window_and_deriv_scalar(x_val);
+            assert!((w_d.val - w_s).abs() <= 1e-12 * w_s.abs().max(1e-12));
+            assert!((dw_d.val - dw_s).abs() <= 1e-12 * dw_s.abs().max(1e-12));
+            let (w_ref, dw_ref) = if x.val.abs() < 1.0e-3 {
+                let x2 = x * x;
+                (
+                    Dual::constant(1.0) - x2 / Dual::constant(10.0) + (x2 * x2) / Dual::constant(280.0),
+                    -x / Dual::constant(5.0) + (x2 * x) / Dual::constant(70.0),
+                )
+            } else {
+                let sx = x.sin();
+                let cx = Dual { val: x.val.cos(), d: -x.val.sin() * x.d };
+                let x2 = x * x;
+                let x3 = x2 * x;
+                (
+                    Dual::constant(3.0) * (sx - x * cx) / x3,
+                    Dual::constant(3.0) * ((x2 - Dual::constant(3.0)) * sx + Dual::constant(3.0) * x * cx)
+                        / (x2 * x2),
+                )
+            };
+            assert!((w_d.val - w_ref.val).abs() <= 1e-12 * w_ref.val.abs().max(1e-12));
+            assert!((w_d.d - w_ref.d).abs() <= 1e-12 * w_ref.d.abs().max(1e-12));
+            assert!((dw_d.val - dw_ref.val).abs() <= 1e-12 * dw_ref.val.abs().max(1e-12));
+            assert!((dw_d.d - dw_ref.d).abs() <= 1e-12 * dw_ref.d.abs().max(1e-12));
+        }
+
+        // 2. Verify hoisted TinkerPreparedParams matches standalone tinker08/tinker10/bias <= 1e-12
+        let delta_m = Dual { val: 312.5, d: -42.0 };
+        let z = 0.85;
+        let prep = TinkerPreparedParams::new(delta_m, z);
+        for &sig_val in &[0.35, 0.85, 2.1] {
+            let sig = Dual { val: sig_val, d: 0.12 };
+            let nu = Dual::constant(DELTA_C) / sig;
+
+            let fast08 = prep.tinker08_ln_f_sigma(sig);
+            let ref08 = tinker08_ln_f_sigma(sig, delta_m, z);
+            assert!((fast08.val - ref08.val).abs() <= 1e-12 * ref08.val.abs().max(1e-12));
+            assert!((fast08.d - ref08.d).abs() <= 1e-12 * ref08.d.abs().max(1e-12));
+            let s08 = prep.tinker08_f_sigma_scalar(sig_val);
+            assert!((s08 - ref08.val.exp()).abs() <= 1e-12 * s08.abs().max(1e-30));
+
+            let fast10 = prep.tinker10_ln_nu_f_nu(nu);
+            let ref10 = tinker10_ln_nu_f_nu(nu, delta_m, z);
+            assert!((fast10.val - ref10.val).abs() <= 1e-12 * ref10.val.abs().max(1e-12));
+            assert!((fast10.d - ref10.d).abs() <= 1e-12 * ref10.d.abs().max(1e-12));
+            let s10 = prep.tinker10_nu_f_nu_scalar(DELTA_C / sig_val);
+            assert!((s10 - ref10.val.exp()).abs() <= 1e-12 * s10.abs().max(1e-30));
+
+            let fast_b = prep.tinker10_bias(nu);
+            let ref_b = tinker10_bias(nu, delta_m);
+            assert!((fast_b.val - ref_b.val).abs() <= 1e-12 * ref_b.val.abs().max(1e-12));
+            assert!((fast_b.d - ref_b.d).abs() <= 1e-12 * ref_b.d.abs().max(1e-12));
+        }
+
+        // 3. Verify Diemer19 LUT scan matches direct 96-point powf scan <= 1e-12
+        for &(nu, n_eff, alpha) in &[(0.8, -2.3, 0.9), (1.8, -1.6, 0.7), (3.4, -1.1, 0.5)] {
+            let c_fast = concentration_diemer19(nu, n_eff, alpha);
+            let exp_p = (5.0 + n_eff.clamp(-2.8, -0.5)) / 6.0;
+            let big_g = |x: f64| x / nfw_f(x).max(1e-30).powf(exp_p);
+            let mut x_min = 0.05;
+            let mut g_min = big_g(x_min);
+            for i in 1..=96 {
+                let xc = 10.0_f64.powf(-1.3 + 3.0 * (i as f64) / 96.0);
+                let gc = big_g(xc);
+                if gc < g_min {
+                    g_min = gc;
+                    x_min = xc;
+                }
+            }
+            let a_n = 2.45 * (1.0 + 1.82 * (n_eff + 3.0));
+            let b_n = 3.20 * (1.0 + 2.30 * (n_eff + 3.0));
+            let target_g = (a_n / nu) * (1.0 + (nu * nu) / b_n);
+            let x_sol = if target_g <= g_min {
+                x_min
+            } else {
+                let mut x_lo = x_min;
+                let mut x_hi = (x_min * 2.0).max(30.0);
+                while big_g(x_hi) < target_g && x_hi < 1.0e4 {
+                    x_hi *= 2.0;
+                }
+                for _ in 0..56 {
+                    let mid = 0.5 * (x_lo + x_hi);
+                    if big_g(mid) < target_g { x_lo = mid; } else { x_hi = mid; }
+                    if (x_hi - x_lo) <= 1.0e-10 * mid.max(1.0) { break; }
+                }
+                0.5 * (x_lo + x_hi)
+            };
+            let c_ref = ((1.0 - 0.21 * (1.0 - alpha)) * x_sol).clamp(1.5, 40.0);
+            assert!((c_fast - c_ref).abs() <= 1e-12 * c_ref, "Diemer19 mismatch: {c_fast} vs {c_ref}");
         }
     }
 }
