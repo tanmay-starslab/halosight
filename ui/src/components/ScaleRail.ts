@@ -1,4 +1,5 @@
 import '../styles/home-calm-graphite.css';
+import { toServerAssetUrl } from '../api/coreClient';
 import {
   CATALOG_OBJECTS,
   SCALE_ORDER,
@@ -665,7 +666,7 @@ export class ScaleRail {
       if (this.opts.onOpenDocs) {
         this.opts.onOpenDocs();
       } else {
-        window.open('/docs', '_blank', 'noopener,noreferrer');
+        window.open(toServerAssetUrl('/docs/'), '_blank', 'noopener,noreferrer');
       }
     });
 

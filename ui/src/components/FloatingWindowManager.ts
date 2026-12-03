@@ -14,6 +14,7 @@
  */
 
 import '../styles/floating-windows.css';
+import { API_BASE } from '../api/coreClient';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import {
   fetchBackendsStatus,
@@ -504,15 +505,21 @@ export function computeCascadeRect(
 export function buildPopOutUrl(
   opts: { windowId: string; toolkitId?: string; customUrl?: string; syncState?: WindowSyncState },
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
+  apiBase: string = API_BASE,
 ): string {
   if (opts.customUrl) {
     try {
       const base = new URL(baseHref);
       const parsed = new URL(opts.customUrl, base);
-      if (
-        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-        parsed.origin === base.origin
-      ) {
+      let allowedOrigin = parsed.origin === base.origin;
+      if (!allowedOrigin && apiBase) {
+        try {
+          allowedOrigin = parsed.origin === new URL(apiBase, base).origin;
+        } catch {
+          allowedOrigin = false;
+        }
+      }
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && allowedOrigin) {
         return parsed.toString();
       }
     } catch {
