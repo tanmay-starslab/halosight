@@ -1515,7 +1515,33 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
     let nf = n_fit as f64;
     let slope = if sxx > 1e-18 { sxy / sxx } else { 0.45 };
     let intercept = y_mean - slope * x_mean;
-    let sse = (syy - 2.0 * slope * sxy + slope * slope * sxx).max(0.0);
+    // Algebraic SSE from Welford moments is O(1) and accurate to < 2e-13 when SSE >= 1e-2 * Syy;
+    // for tight low-scatter power laws, fall back to a zero-allocation residual pass to avoid
+    // catastrophic cancellation in `syy - 2*slope*sxy + slope^2*sxx`.
+    let sse = {
+        let sse_alg = syy - 2.0 * slope * sxy + slope * slope * sxx;
+        if syy > 0.0 && sse_alg >= 1.0e-2 * syy {
+            sse_alg
+        } else {
+            let mut sse_exact = 0.0_f64;
+            for i in 0..n {
+                let d = delta[i];
+                let t = temp_k[i];
+                if !d.is_finite() || !t.is_finite() || d <= 0.0 || t <= 0.0 {
+                    continue;
+                }
+                if t < 1.0e5 {
+                    let ld = d.log10();
+                    if (-0.5..=0.5).contains(&ld) {
+                        let lt = t.log10();
+                        let res = lt - (intercept + slope * ld);
+                        sse_exact += res * res;
+                    }
+                }
+            }
+            sse_exact
+        }
+    };
 
     let dof = (n_fit - 2) as f64;
     let s2 = (sse / dof).max(0.0);
@@ -4501,6 +4527,66 @@ mod tests {
         assert!((fit.t0_k - t0_ref).abs() <= 1e-12 * t0_ref);
         assert!((fit.gamma - gamma_ref).abs() <= 1e-12 * gamma_ref);
         assert!((fit.r_squared - r2_ref).abs() <= 1e-12);
+
+        // 2b. Low-scatter tight power-law regression (1e-9 and 1e-10 scatter):
+        //     Verify cancellation-free SSE retains accurate gamma_err, t0_err_k, and r_squared.
+        for &scatter in &[1.0e-9_f64, 1.0e-10_f64] {
+            let mut d_tight = Vec::with_capacity(1000);
+            let mut t_tight = Vec::with_capacity(1000);
+            let mut xt = Vec::with_capacity(1000);
+            let mut yt = Vec::with_capacity(1000);
+            for i in 0..1000 {
+                let ld = -0.5 + (i as f64 / 999.0);
+                let d = 10.0_f64.powf(ld);
+                let lt = 4.0 + 0.55 * ld + scatter * ((i as f64) * 1.3).sin();
+                let t = 10.0_f64.powf(lt);
+                d_tight.push(d);
+                t_tight.push(t);
+                let ld_eff = d.log10();
+                if (-0.5..=0.5).contains(&ld_eff) && t < 1.0e5 {
+                    xt.push(ld_eff);
+                    yt.push(t.log10());
+                }
+            }
+            let fit_t = fit_thermal_state_tdelta(&d_tight, &t_tight);
+            let nf_t = xt.len() as f64;
+            let xm_t = xt.iter().sum::<f64>() / nf_t;
+            let ym_t = yt.iter().sum::<f64>() / nf_t;
+            let sxx_t: f64 = xt.iter().map(|&x| (x - xm_t).powi(2)).sum();
+            let syy_t: f64 = yt.iter().map(|&y| (y - ym_t).powi(2)).sum();
+            let sxy_t: f64 = xt
+                .iter()
+                .zip(yt.iter())
+                .map(|(&x, &y)| (x - xm_t) * (y - ym_t))
+                .sum();
+            let b_t = sxy_t / sxx_t;
+            let a_t = ym_t - b_t * xm_t;
+            let sse_t: f64 = xt
+                .iter()
+                .zip(yt.iter())
+                .map(|(&x, &y)| (y - (a_t + b_t * x)).powi(2))
+                .sum();
+            let s2_t = sse_t / (xt.len() - 2) as f64;
+            let slope_err_t = (s2_t / sxx_t).sqrt();
+            let int_err_t = (s2_t * (1.0 / nf_t + xm_t * xm_t / sxx_t)).sqrt();
+            let t0_t = 10.0_f64.powf(a_t);
+            let t0_err_t = t0_t * 10.0_f64.ln() * int_err_t;
+            let r2_t = (1.0 - sse_t / syy_t).clamp(0.0, 1.0);
+            assert!(fit_t.gamma_err > 0.0 && fit_t.t0_err_k > 0.0);
+            assert!(
+                (fit_t.gamma_err - slope_err_t).abs() <= 1e-6 * slope_err_t,
+                "tight gamma_err mismatch at scatter={scatter}: {} vs {}",
+                fit_t.gamma_err,
+                slope_err_t
+            );
+            assert!(
+                (fit_t.t0_err_k - t0_err_t).abs() <= 1e-6 * t0_err_t,
+                "tight t0_err_k mismatch at scatter={scatter}: {} vs {}",
+                fit_t.t0_err_k,
+                t0_err_t
+            );
+            assert!((fit_t.r_squared - r2_t).abs() <= 1e-12);
+        }
 
         // 3. 3D power spectrum determinism & finite positive bins
         let cube: Vec<f64> = (0..n3)
