@@ -371,17 +371,21 @@ impl MilkyWayPotential {
 }
 
 /// Precomputed potential constants hoisting `nfw_scale_mass_msun()` (and `ln(1+c)`),
-/// `G * M`, `b_disk^2`, `1 / q_z^2`, and `1 / r_s` out of hot Yoshida4 force loops.
+/// `G * M`, `b_disk^2`, `(a_disk + b_disk)^2`, `1 / q_z`, `1 / q_z^2`, and `1 / r_s`
+/// out of hot Yoshida4 force, energy, rotation-curve, and Lindblad-boundary loops.
 #[derive(Debug, Clone, Copy)]
 struct PreparedPotential {
     a_disk_kpc: f64,
     b_disk_sq: f64,
+    a_plus_b_disk_sq: f64,
     gm_disk: f64,
     a_bulge_kpc: f64,
     gm_bulge: f64,
     gm_halo: f64,
+    gm_halo_over_rs: f64,
     gm_halo_over_rs3: f64,
     inv_rs_halo: f64,
+    inv_qz: f64,
     inv_qz2: f64,
 }
 
@@ -391,17 +395,90 @@ impl PreparedPotential {
         let m_h = pot.nfw_scale_mass_msun();
         let gm_halo = G_GALDYN * m_h;
         let rs = pot.r_s_halo_kpc;
+        let inv_rs_halo = 1.0 / rs;
+        let inv_qz = 1.0 / pot.q_z_halo;
+        let a_plus_b = pot.a_disk_kpc + pot.b_disk_kpc;
         Self {
             a_disk_kpc: pot.a_disk_kpc,
             b_disk_sq: pot.b_disk_kpc * pot.b_disk_kpc,
+            a_plus_b_disk_sq: a_plus_b * a_plus_b,
             gm_disk: G_GALDYN * pot.m_disk_msun,
             a_bulge_kpc: pot.a_bulge_kpc,
             gm_bulge: G_GALDYN * pot.m_bulge_msun,
             gm_halo,
+            gm_halo_over_rs: gm_halo * inv_rs_halo,
             gm_halo_over_rs3: gm_halo / (rs * rs * rs),
-            inv_rs_halo: 1.0 / rs,
-            inv_qz2: 1.0 / (pot.q_z_halo * pot.q_z_halo),
+            inv_rs_halo,
+            inv_qz,
+            inv_qz2: inv_qz * inv_qz,
         }
+    }
+
+    #[inline]
+    fn potential_from_radii(&self, r_cyl: f64, r_sph: f64, z: f64) -> f64 {
+        let r2_cyl = r_cyl * r_cyl;
+        let b_z = (z * z + self.b_disk_sq).sqrt();
+        let a_plus_bz = self.a_disk_kpc + b_z;
+        let phi_disk = -self.gm_disk / (r2_cyl + a_plus_bz * a_plus_bz).sqrt();
+        let phi_bulge = -self.gm_bulge / (r_sph + self.a_bulge_kpc);
+        let z_scaled = z * self.inv_qz;
+        let m = (r2_cyl + z_scaled * z_scaled).sqrt();
+        let u = m * self.inv_rs_halo;
+        let factor = if u < 1e-6 {
+            1.0 - 0.5 * u + (u * u) / 3.0
+        } else {
+            (1.0 + u).ln() / u
+        };
+        let phi_halo = -self.gm_halo_over_rs * factor;
+        phi_disk + phi_bulge + phi_halo
+    }
+
+    #[inline]
+    fn potential(&self, pos: [f64; 3]) -> f64 {
+        let r2_cyl = pos[0] * pos[0] + pos[1] * pos[1];
+        let r_cyl = r2_cyl.sqrt();
+        let r_sph = (r2_cyl + pos[2] * pos[2]).sqrt();
+        self.potential_from_radii(r_cyl, r_sph, pos[2])
+    }
+
+    #[inline]
+    fn specific_energy(&self, pos: [f64; 3], vel: [f64; 3]) -> f64 {
+        let ke = 0.5 * (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+        ke + self.potential(pos)
+    }
+
+    #[inline]
+    fn specific_energy_from_radii(&self, r_cyl: f64, r_sph: f64, z: f64, vel: [f64; 3]) -> f64 {
+        let ke = 0.5 * (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+        ke + self.potential_from_radii(r_cyl, r_sph, z)
+    }
+
+    #[inline]
+    fn circular_velocity_components(&self, r_kpc: f64) -> (f64, f64, f64, f64) {
+        let r = r_kpc.max(1e-3);
+        let r2 = r * r;
+        let d2 = r2 + self.a_plus_b_disk_sq;
+        let vc2_disk = self.gm_disk * r2 / (d2 * d2.sqrt());
+
+        let r_plus_a = r + self.a_bulge_kpc;
+        let vc2_bulge = self.gm_bulge * r / (r_plus_a * r_plus_a);
+
+        let u = r * self.inv_rs_halo;
+        let g_u = crate::profiles::nfw_mass_fn(u);
+        let vc2_halo = self.gm_halo * g_u / r;
+
+        let vc2_tot = (vc2_disk + vc2_bulge + vc2_halo).max(0.0);
+        (
+            vc2_tot.sqrt(),
+            vc2_disk.max(0.0).sqrt(),
+            vc2_bulge.max(0.0).sqrt(),
+            vc2_halo.max(0.0).sqrt(),
+        )
+    }
+
+    #[inline]
+    fn v_circ_kms(&self, r_kpc: f64) -> f64 {
+        self.circular_velocity_components(r_kpc).0
     }
 
     #[inline]
@@ -797,15 +874,20 @@ pub fn eilers19_rotation_curve() -> Vec<EilersObsPoint> {
 
 /// Build the decomposed Milky Way rotation curve over R in [0.5, 35] kpc.
 pub fn build_rotation_curve(pot: &MilkyWayPotential) -> Vec<RotationCurveSample> {
+    let prep = PreparedPotential::new(pot);
+    build_rotation_curve_prepared(&prep)
+}
+
+fn build_rotation_curve_prepared(prep: &PreparedPotential) -> Vec<RotationCurveSample> {
     let n = 70usize;
     let r_min = 0.5_f64;
     let r_max = 35.0_f64;
+    let dr = (r_max - r_min) / (n - 1) as f64;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let frac = i as f64 / (n - 1) as f64;
-        let r_kpc = r_min + (r_max - r_min) * frac;
+        let r_kpc = r_min + dr * (i as f64);
         let (v_total_kms, v_disk_kms, v_bulge_kms, v_halo_kms) =
-            pot.circular_velocity_components(r_kpc);
+            prep.circular_velocity_components(r_kpc);
         out.push(RotationCurveSample {
             r_kpc,
             v_total_kms,
@@ -819,22 +901,30 @@ pub fn build_rotation_curve(pot: &MilkyWayPotential) -> Vec<RotationCurveSample>
 
 /// Build the circular-orbit energy lower boundary `E_circ(L_z)` for both retrograde and prograde orbits.
 pub fn build_lindblad_boundary(pot: &MilkyWayPotential) -> Vec<LindbladBoundaryPoint> {
+    let prep = PreparedPotential::new(pot);
+    build_lindblad_boundary_prepared(&prep)
+}
+
+fn build_lindblad_boundary_prepared(prep: &PreparedPotential) -> Vec<LindbladBoundaryPoint> {
     let half_n = 40usize;
     let r_min = 0.35_f64;
     let r_max = 48.0_f64;
+    let r_step = (r_max / r_min).powf(1.0 / (half_n - 1) as f64);
     let mut pos_branch = Vec::with_capacity(half_n);
+    let mut r = r_min;
     for i in 0..half_n {
-        let frac = i as f64 / (half_n - 1) as f64;
-        // Log-spaced radii resolve inner bulge/disk knee and outer halo smoothly
-        let r = r_min * (r_max / r_min).powf(frac);
-        let vc = pot.v_circ_kms(r);
+        if i == half_n - 1 {
+            r = r_max;
+        }
+        let vc = prep.v_circ_kms(r);
         let lz = r * vc;
-        let e = 0.5 * vc * vc + pot.potential([r, 0.0, 0.0]);
+        let e = 0.5 * vc * vc + prep.potential_from_radii(r, r, 0.0);
         pos_branch.push(LindbladBoundaryPoint {
             lz_kpc_kms: lz,
             energy_kms2: e,
             r_circ_kpc: r,
         });
+        r *= r_step;
     }
     let mut out = Vec::with_capacity(half_n * 2);
     for pt in pos_branch.iter().rev() {
@@ -992,23 +1082,26 @@ fn quick_orbit_summary(
     let mut vel = vel0;
     let dt = 0.002;
     let steps = 1000usize; // 2.0 Gyr
-    let r0 = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
-    let mut r_peri = r0;
-    let mut r_apo = r0;
+    let r0_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+    let mut r_peri_sq = r0_sq;
+    let mut r_apo_sq = r0_sq;
     let mut z_max = pos[2].abs();
     for _ in 0..steps {
         yoshida4_step_prepared(prep, &mut pos, &mut vel, dt);
-        let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
-        if r < r_peri {
-            r_peri = r;
+        let r_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if r_sq < r_peri_sq {
+            r_peri_sq = r_sq;
         }
-        if r > r_apo {
-            r_apo = r;
+        if r_sq > r_apo_sq {
+            r_apo_sq = r_sq;
         }
-        if pos[2].abs() > z_max {
-            z_max = pos[2].abs();
+        let az = pos[2].abs();
+        if az > z_max {
+            z_max = az;
         }
     }
+    let r_peri = r_peri_sq.sqrt();
+    let r_apo = r_apo_sq.sqrt();
     let ecc = if r_apo + r_peri > 1e-9 {
         (r_apo - r_peri) / (r_apo + r_peri)
     } else {
@@ -1022,7 +1115,7 @@ fn compute_gaia_benchmarks_uncached(pot: &MilkyWayPotential) -> Vec<GaiaHaloBenc
     RAW_GAIA_BENCHMARKS
         .iter()
         .map(|b| {
-            let energy_kms2 = pot.specific_energy(b.pos, b.vel);
+            let energy_kms2 = prep.specific_energy(b.pos, b.vel);
             let lz_kpc_kms = specific_lz(b.pos, b.vel);
             let (_r_cyl, v_r, v_phi, v_z) = cylindrical_kinematics(b.pos, b.vel);
             let v_perp_kms = (v_r * v_r + v_z * v_z).sqrt();
@@ -1284,8 +1377,10 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
     let diag_t_gyr = t_gyr.max(3.0);
     let n_diag_steps = ((diag_t_gyr / dt_gyr).round() as usize).max(n_steps);
 
-    let e0 = pot.specific_energy(pos0, vel0);
+    let prep = PreparedPotential::new(&pot);
+    let e0 = prep.specific_energy(pos0, vel0);
     let e0_scale = e0.abs().max(1.0);
+    let inv_e0_scale = 1.0 / e0_scale;
     let lz0 = specific_lz(pos0, vel0);
     let (_r_cyl0, v_r0_kms, v_phi0_kms, v_z0_kms) = cylindrical_kinematics(pos0, vel0);
     let v_perp0_kms = (v_r0_kms * v_r0_kms + v_z0_kms * v_z0_kms).sqrt();
@@ -1331,7 +1426,6 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         rel_energy_err: 0.0,
     });
 
-    let prep = PreparedPotential::new(&pot);
     for step in 1..=n_diag_steps {
         yoshida4_step_prepared(&prep, &mut pos, &mut vel, dt_gyr);
         let t_now = (step as f64) * dt_gyr;
@@ -1377,9 +1471,9 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         }
 
         if step <= n_steps {
-            let e_now = pot.specific_energy(pos, vel);
+            let e_now = prep.specific_energy_from_radii(r_cyl, r_sph, pos[2], vel);
             let lz_now = specific_lz(pos, vel);
-            let rel_err = (e_now - e0).abs() / e0_scale;
+            let rel_err = (e_now - e0).abs() * inv_e0_scale;
             let lz_err = (lz_now - lz0).abs();
             if rel_err > max_rel_energy_err {
                 max_rel_energy_err = rel_err;
@@ -1459,13 +1553,13 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         seed,
     );
 
-    let rotation_curve = build_rotation_curve(&pot);
+    let rotation_curve = build_rotation_curve_prepared(&prep);
     let eilers19_obs = eilers19_rotation_curve();
-    let lindblad_boundary = build_lindblad_boundary(&pot);
+    let lindblad_boundary = build_lindblad_boundary_prepared(&prep);
     let gaia_benchmarks = compute_gaia_benchmarks(&pot);
 
-    let vc_solar_kms = pot.v_circ_kms(R_SUN_KPC);
-    let v_esc_solar_kms = pot.escape_velocity_kms([R_SUN_KPC, 0.0, Z_SUN_KPC]);
+    let vc_solar_kms = prep.v_circ_kms(R_SUN_KPC);
+    let v_esc_solar_kms = (-2.0 * prep.potential([R_SUN_KPC, 0.0, Z_SUN_KPC])).max(0.0).sqrt();
 
     let diagnostics = OrbitDiagnostics {
         r_peri_kpc: r_peri,
@@ -1594,12 +1688,14 @@ pub fn get_galactic_dynamics_benchmarks() -> GalacticBenchmarksBundle {
 
 /// Format an RFC-4180 CSV containing the integrated 3D Galactocentric orbit trajectory.
 pub fn format_galactic_dynamics_csv(result: &GalacticDynamicsResult) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(result.orbit_points.len() * 110 + 256);
     out.push_str(
         "t_gyr,x_kpc,y_kpc,z_kpc,r_cyl_kpc,r_sph_kpc,vx_kms,vy_kms,vz_kms,energy_kms2,lz_kpc_kms,rel_energy_err\r\n",
     );
     for pt in &result.orbit_points {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4e}\r\n",
             pt.t_gyr,
             pt.x_kpc,
@@ -1613,7 +1709,7 @@ pub fn format_galactic_dynamics_csv(result: &GalacticDynamicsResult) -> String {
             pt.energy_kms2,
             pt.lz_kpc_kms,
             pt.rel_energy_err
-        ));
+        );
     }
     out
 }
@@ -1622,6 +1718,7 @@ use crate::text_util::escape_latex as escape_latex_cell;
 
 /// Format a publication-ready AASTeX `deluxetable*` summarizing orbital elements and Gaia DR3 benchmarks.
 pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> String {
+    use std::fmt::Write as _;
     let d = &result.diagnostics;
     let mut out = String::with_capacity(3072);
     out.push_str("\\begin{deluxetable*}{lrrrrrrrr}\n");
@@ -1631,7 +1728,8 @@ pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> St
     out.push_str("  \\colhead{} & \\colhead{(kpc)} & \\colhead{(kpc)} & \\colhead{} & \\colhead{(kpc)} & \\colhead{($10^5\\,\\mathrm{km^2\\,s^{-2}}$)} & \\colhead{($\\mathrm{kpc\\,km\\,s^{-1}}$)} & \\colhead{($\\mathrm{km\\,s^{-1}}$)} & \\colhead{($\\mathrm{km\\,s^{-1}}$)}\n");
     out.push_str("}\n");
     out.push_str("\\startdata\n");
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "\\textbf{{Active: {}}} & {:.2} & {:.2} & {:.3} & {:.2} & {:.3} & {:.1} & {:.1} & {:.1} \\\\\n\\hline\n",
         escape_latex_cell(&result.preset_name),
         d.r_peri_kpc,
@@ -1642,10 +1740,11 @@ pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> St
         d.lz_kpc_kms,
         d.v_phi0_kms,
         d.v_perp0_kms
-    ));
+    );
     for b in &result.gaia_benchmarks {
-        out.push_str(&format!(
-            "{} & {:.2} & {:.2} & {:.3} & {:.2} & {:.3} & {:.1} & {:.1} & {:.1} \\\\\n",
+        let _ = writeln!(
+            out,
+            "{} & {:.2} & {:.2} & {:.3} & {:.2} & {:.3} & {:.1} & {:.1} & {:.1} \\\\",
             escape_latex_cell(&b.name),
             b.r_peri_kpc,
             b.r_apo_kpc,
@@ -1655,11 +1754,12 @@ pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> St
             b.lz_kpc_kms,
             b.v_phi_kms,
             b.v_perp_kms
-        ));
+        );
     }
     out.push_str("\\enddata\n");
-    out.push_str(&format!(
-        "\\tablecomments{{Integrated with 4th-order symplectic Yoshida (1990) in a 3-component Milky Way potential ($M_{{\\rm disk}}={:.2}\\times 10^{{10}}\\,M_\\odot$, $M_{{\\rm vir}}={:.2}\\times 10^{{12}}\\,M_\\odot$, $q_z={:.2}$, $v_c(8.2\\,\\mathrm{{kpc}})={:.1}\\,\\mathrm{{km\\,s^{{-1}}}}$). Active target actions: $J_R={:.1}\\,\\mathrm{{kpc\\,km\\,s^{{-1}}}}$, $J_z={:.1}\\,\\mathrm{{kpc\\,km\\,s^{{-1}}}}$, $T_R={:.3}\\,\\mathrm{{Gyr}}$, $T_\\phi={:.3}\\,\\mathrm{{Gyr}}$, $\\max|\\Delta E/E|={:.2e}$.}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Integrated with 4th-order symplectic Yoshida (1990) in a 3-component Milky Way potential ($M_{{\\rm disk}}={:.2}\\times 10^{{10}}\\,M_\\odot$, $M_{{\\rm vir}}={:.2}\\times 10^{{12}}\\,M_\\odot$, $q_z={:.2}$, $v_c(8.2\\,\\mathrm{{kpc}})={:.1}\\,\\mathrm{{km\\,s^{{-1}}}}$). Active target actions: $J_R={:.1}\\,\\mathrm{{kpc\\,km\\,s^{{-1}}}}$, $J_z={:.1}\\,\\mathrm{{kpc\\,km\\,s^{{-1}}}}$, $T_R={:.3}\\,\\mathrm{{Gyr}}$, $T_\\phi={:.3}\\,\\mathrm{{Gyr}}$, $\\max|\\Delta E/E|={:.2e}$.}}",
         result.potential.m_disk_msun * 1e-10,
         result.potential.m_vir_halo_msun * 1e-12,
         result.potential.q_z_halo,
@@ -1669,7 +1769,7 @@ pub fn format_galactic_dynamics_apj_latex(result: &GalacticDynamicsResult) -> St
         d.t_radial_gyr,
         d.t_azimuthal_gyr,
         d.max_rel_energy_err
-    ));
+    );
     out.push_str("\\end{deluxetable*}\n");
     out
 }
@@ -1892,6 +1992,51 @@ mod tests {
             assert_eq!(a.id, b.id);
             assert!((a.r_peri_kpc - b.r_peri_kpc).abs() < 1e-12);
             assert!((a.r_apo_kpc - b.r_apo_kpc).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_wave99d_galactic_dynamics_golden_parity() {
+        let pot = MilkyWayPotential::default();
+        let prep = PreparedPotential::new(&pot);
+
+        // Potential, specific energy, and circular velocity components match direct formulas <= 1e-12
+        for (pos, vel) in [
+            ([8.2, 0.0, 0.02], [11.1, 244.0, 7.25]),
+            ([-14.0, 3.5, 9.2], [18.0, -210.0, -85.0]),
+            ([0.5, -0.3, 0.1], [45.0, 120.0, -30.0]),
+        ] {
+            let phi_ref = pot.potential(pos);
+            let phi_opt = prep.potential(pos);
+            assert!((phi_ref - phi_opt).abs() <= 1e-12 * phi_ref.abs().max(1.0));
+
+            let e_ref = pot.specific_energy(pos, vel);
+            let e_opt = prep.specific_energy(pos, vel);
+            assert!((e_ref - e_opt).abs() <= 1e-12 * e_ref.abs().max(1.0));
+        }
+
+        for r in [0.5, 2.0, 8.2, 18.5, 35.0] {
+            let (vt0, vd0, vb0, vh0) = pot.circular_velocity_components(r);
+            let (vt1, vd1, vb1, vh1) = prep.circular_velocity_components(r);
+            assert!((vt0 - vt1).abs() <= 1e-12 * vt0.abs().max(1.0));
+            assert!((vd0 - vd1).abs() <= 1e-12 * vd0.abs().max(1.0));
+            assert!((vb0 - vb1).abs() <= 1e-12 * vb0.abs().max(1.0));
+            assert!((vh0 - vh1).abs() <= 1e-12 * vh0.abs().max(1.0));
+        }
+
+        // Lindblad boundary geometric stepping matches powf(frac) reference <= 1e-12
+        let lb = build_lindblad_boundary(&pot);
+        assert_eq!(lb.len(), 80);
+        let r_min = 0.35_f64;
+        let r_max = 48.0_f64;
+        for i in 0..40 {
+            let frac = i as f64 / 39.0;
+            let r_ref = r_min * (r_max / r_min).powf(frac);
+            let vc_ref = pot.v_circ_kms(r_ref);
+            let e_ref = 0.5 * vc_ref * vc_ref + pot.potential([r_ref, 0.0, 0.0]);
+            let pt = &lb[40 + i];
+            assert!((pt.r_circ_kpc - r_ref).abs() <= 1e-12 * r_ref.max(1.0));
+            assert!((pt.energy_kms2 - e_ref).abs() <= 1e-12 * e_ref.abs().max(1.0));
         }
     }
 }
