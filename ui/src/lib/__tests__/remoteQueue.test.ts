@@ -89,16 +89,16 @@ describe('resolveRemoteDisplayTarget', () => {
       resolveRemoteDisplayTarget({
         mode: 'remote',
         state: 'connected',
-        remote_node: 'c042.sol.asu.edu',
+        remote_node: 'c042.hpc.example.edu',
         profile: { ssh_host: 'sol' },
       }),
-      { mode: 'remote', host: 'c042.sol.asu.edu' },
+      { mode: 'remote', host: 'c042.hpc.example.edu' },
     );
     assert.deepEqual(
       resolveRemoteDisplayTarget({
         mode: 'remote',
         state: 'error',
-        remote_node: 'c042.sol.asu.edu',
+        remote_node: 'c042.hpc.example.edu',
       }),
       { mode: 'local', host: null },
     );

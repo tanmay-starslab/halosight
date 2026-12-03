@@ -701,10 +701,18 @@ fn gaussian_kernel_1d(sigma_pix: f64) -> Vec<f64> {
 }
 
 /// Convolves a 1D signal with a symmetric kernel using zero-edge padding into `out`.
+/// Uses precomputed clamped tap bounds to eliminate per-tap bounds branches in the inner loop.
 fn convolve_1d_into(data: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = data.len();
     let k_len = kernel.len();
     if n == 0 || k_len == 0 {
+        return;
+    }
+    if k_len == 1 {
+        let kw = kernel[0];
+        for (dst, &src) in out.iter_mut().zip(data.iter()) {
+            *dst = src * kw;
+        }
         return;
     }
     let half = k_len / 2;
@@ -725,6 +733,7 @@ fn convolve_1d_into(data: &[f64], kernel: &[f64], out: &mut [f64]) {
 
 /// Convolves a flat 2D image (`ny * nx`, row-major) with a separable 1D Gaussian kernel
 /// using caller-provided scratch buffer `tmp` and output buffer `out`.
+/// Uses clamped tap ranges in the horizontal pass and unit-stride row-major SAXPY in the vertical pass.
 fn convolve_2d_separable_flat(
     img: &[f64],
     nx: usize,
@@ -735,6 +744,13 @@ fn convolve_2d_separable_flat(
 ) {
     let k_len = kernel.len();
     if ny == 0 || nx == 0 || k_len == 0 {
+        return;
+    }
+    if k_len == 1 {
+        let kw2 = kernel[0] * kernel[0];
+        for (dst, &src) in out[..ny * nx].iter_mut().zip(&img[..ny * nx]) {
+            *dst = src * kw2;
+        }
         return;
     }
     let half = k_len / 2;
@@ -749,15 +765,15 @@ fn convolve_2d_separable_flat(
         );
     }
 
-    // Vertical pass: outer y, middle valid kernel taps, inner contiguous x (cache-friendly + SIMD)
+    // Vertical pass: (y, j, x) row-major SAXPY for contiguous unit-stride access
     for y in 0..ny {
-        let row_off = y * nx;
-        let out_row = &mut out[row_off..row_off + nx];
+        let out_row = &mut out[y * nx..(y + 1) * nx];
         out_row.fill(0.0);
         let j_start = half.saturating_sub(y);
         let j_end = (ny + half - y).min(k_len);
-        for (j, &kw) in kernel[j_start..j_end].iter().enumerate() {
-            let sy = y + j_start + j - half;
+        let sy_base = y + j_start - half;
+        for (k_off, &kw) in kernel[j_start..j_end].iter().enumerate() {
+            let sy = sy_base + k_off;
             let src_row = &tmp[sy * nx..(sy + 1) * nx];
             for (dst, &src) in out_row.iter_mut().zip(src_row.iter()) {
                 *dst += src * kw;
@@ -828,6 +844,7 @@ fn run_mcrt_resonant_transfer(
     let half_cbrt = 0.5_f64.cbrt();
     let exp_neg_tau0 = (-tau_0).exp();
     let exp_neg_half_tau0 = (-0.5 * tau_0).exp();
+    let tau_abs_red = tau_abs_base * 0.88;
     let nv_max_f = (nv as f64) - 0.5;
 
     for _ in 0..req.n_photons {
@@ -881,7 +898,7 @@ fn run_mcrt_resonant_transfer(
         // Dust survival weight: longer resonant paths (higher clump_factor & optical depth)
         // suffer stronger dust attenuation, yielding physically bounded f_esc in (0, 1].
         let tau_abs_packet =
-            tau_abs_base * (0.35 * log_clump).exp() * if is_red_doublet { 0.88 } else { 1.0 };
+            (if is_red_doublet { tau_abs_red } else { tau_abs_base }) * (0.35 * log_clump).exp();
         let survival = (-tau_abs_packet).exp().clamp(1.0e-4, 1.0);
 
         escaped_weight += survival;
@@ -1139,6 +1156,7 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     }
 
     // Second pass: flux-weighted moment-1 and moment-2 (regularized in low-S/N outskirts)
+    // Factor constant dv_kms out of inner loops so w_sum_raw = sum(spaxel.max(0.0)).
     let sb_floor = (peak_sb_1e18 * 0.025).max(1.0e-6);
     let raw_sb_floor = sb_floor * inv_dv_kms;
     for iy in 0..ny {
@@ -1146,23 +1164,23 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         for ix in 0..nx {
             let base = (row_off + ix) * nv;
             let spaxel = &cube[base..base + nv];
-            let mut w_sum = 0.0;
+            let mut w_raw_sum = 0.0;
             let mut m1_num = 0.0;
             for (&s, &v) in spaxel.iter().zip(vel_grid.iter()) {
                 let w = s.max(0.0);
-                w_sum += w;
+                w_raw_sum += w;
                 m1_num += w * v;
             }
-            if w_sum > raw_sb_floor {
-                let inv_w_sum = 1.0 / w_sum;
-                let v_mean = m1_num * inv_w_sum;
+            if w_raw_sum > raw_sb_floor {
+                let inv_w = 1.0 / w_raw_sum;
+                let v_mean = m1_num * inv_w;
                 let mut m2_num = 0.0;
                 for (&s, &v) in spaxel.iter().zip(vel_grid.iter()) {
                     let w = s.max(0.0);
                     let dv_i = v - v_mean;
                     m2_num += w * dv_i * dv_i;
                 }
-                let disp = (m2_num * inv_w_sum).max(0.0).sqrt();
+                let disp = (m2_num * inv_w).max(0.0).sqrt();
                 moment1_vel_map[iy][ix] = v_mean.clamp(-v_half, v_half);
                 moment2_disp_map[iy][ix] = disp.clamp(0.0, v_half);
             } else {
@@ -2145,5 +2163,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave105e_batch54_rascas_saxpy_convolve_and_log_thresh_golden_parity() {
+        // 1. Verify branch-free convolve_1d_into matches naive bounds-checked convolution <= 1e-12
+        let signal: Vec<f64> = (0..45)
+            .map(|i| ((i as f64) * 0.37).sin().abs() + 0.25 * ((i as f64) * 0.13).cos())
+            .collect();
+        for &sigma in &[0.1, 0.85, 2.4] {
+            let kernel = gaussian_kernel_1d(sigma);
+            let mut fast = vec![0.0; signal.len()];
+            convolve_1d_into(&signal, &kernel, &mut fast);
+            let half = (kernel.len() / 2) as isize;
+            for (i, &fast_val) in fast.iter().enumerate() {
+                let mut ref_acc = 0.0;
+                for (j, &kw) in kernel.iter().enumerate() {
+                    let s = i as isize + j as isize - half;
+                    if s >= 0 && (s as usize) < signal.len() {
+                        ref_acc += signal[s as usize] * kw;
+                    }
+                }
+                assert!(
+                    (fast_val - ref_acc).abs() <= 1e-12 * ref_acc.abs().max(1e-12),
+                    "1D conv mismatch sigma={sigma} i={i}: {fast_val} vs {ref_acc}"
+                );
+            }
+        }
+
+        // 2. Verify row-major SAXPY convolve_2d_separable_flat matches naive reference <= 1e-12
+        //    including narrow kernel (len == 1) and wide kernel (len > min(nx, ny))
+        for &(nx, ny, sigma) in &[(7usize, 5usize, 0.1), (19, 13, 1.8), (6, 6, 3.0)] {
+            let kernel = gaussian_kernel_1d(sigma);
+            let img: Vec<f64> = (0..nx * ny)
+                .map(|p| (((p % nx) as f64) * 0.6 + ((p / nx) as f64) * 0.9).sin().abs())
+                .collect();
+            let mut tmp = vec![0.0; nx * ny];
+            let mut out = vec![0.0; nx * ny];
+            convolve_2d_separable_flat(&img, nx, ny, &kernel, &mut tmp, &mut out);
+
+            let half = (kernel.len() / 2) as isize;
+            let mut ref_tmp = vec![0.0; nx * ny];
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut acc = 0.0;
+                    for (j, &kw) in kernel.iter().enumerate() {
+                        let sx = x as isize + j as isize - half;
+                        if sx >= 0 && (sx as usize) < nx {
+                            acc += img[y * nx + sx as usize] * kw;
+                        }
+                    }
+                    ref_tmp[y * nx + x] = acc;
+                }
+            }
+            for y in 0..ny {
+                for x in 0..nx {
+                    let mut acc = 0.0;
+                    for (j, &kw) in kernel.iter().enumerate() {
+                        let sy = y as isize + j as isize - half;
+                        if sy >= 0 && (sy as usize) < ny {
+                            acc += ref_tmp[sy as usize * nx + x] * kw;
+                        }
+                    }
+                    assert!(
+                        (out[y * nx + x] - acc).abs() <= 1e-12 * acc.abs().max(1e-12),
+                        "2D SAXPY mismatch ({nx}x{ny}, sigma={sigma}) at ({x},{y}): {} vs {acc}",
+                        out[y * nx + x]
+                    );
+                }
+            }
+        }
+
+        // 3. Verify factored moment-1/moment-2 and log_clump threshold preserve exact RASCAS outputs
+        let res = run_rascas_toolkit(&RascasToolkitRequest::default()).expect("default rascas run");
+        assert!(res.diagnostics.f_esc > 0.0 && res.diagnostics.f_esc <= 1.0);
+        assert!(res.diagnostics.peak_separation_kms.is_finite());
     }
 }

@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn extract_subhalo_id_from_paths() {
         assert_eq!(
-            extract_subhalo_id("cutout_590218", "/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5"),
+            extract_subhalo_id("cutout_590218", "/data/simulations/cutout_590218.hdf5"),
             Some(590218)
         );
         assert_eq!(extract_subhalo_id("TNG50-1 #472", "preset:demo-cgm"), Some(472));

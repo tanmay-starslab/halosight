@@ -1096,7 +1096,7 @@ async fn wave60c_project_bundler_full_contract() {
     // 3. POST /api/project/export-citation -> markdown, bibtex, methods
     for (fmt, ext, needle) in [
         ("markdown", ".md", "# Cosmic Gas Studio Reproducibility Card"),
-        ("bibtex", ".bib", "@software{CosmicGasStudio_v"),
+        ("bibtex", ".bib", "@software{HaloSight_v"),
         ("methods", ".txt", "Cosmic Gas Studio"),
     ] {
         let (status_ex, ex_val, elapsed_ex) = send_json_request(
