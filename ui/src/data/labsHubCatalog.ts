@@ -143,6 +143,7 @@ export type LabHubActionKey =
   | 'onToggleNotebookConsole'
   | 'onOpenAgentDashboard'
   | 'onToggleLocalTerminal'
+  | 'onOpenLocalDataBrowser'
   | 'onOpenUpstreamDynamicsWorkbench'
   | 'onStartMissionBeginnerHalo'
   | 'onStartMissionFitsGalaxy';
@@ -1151,6 +1152,15 @@ export const LABS_HUB_CATALOG: readonly LabHubEntry[] = [
     category: 'data-compute',
     icon: 'folder',
     keywords: ['open', 'hdf5', 'fits', 'npz', 'tng', 'cutout', 'snapshot'],
+  },
+  {
+    id: 'local-data-browser',
+    actionKey: 'onOpenLocalDataBrowser',
+    title: 'Universal Local Data Browser',
+    description: 'Browse confined /home, /scratch, and CGS_DATA_DIR directories and open HDF5, FITS, CSV/DAT, or yt snapshots in one click.',
+    category: 'data-compute',
+    icon: 'folder-layers',
+    keywords: ['browse', 'local', 'data', 'picker', 'hpc', 'scratch', 'home', 'hdf5', 'fits', 'csv', 'dat', 'yt', 'snapshot'],
   },
   {
     id: 'universal-importer',
