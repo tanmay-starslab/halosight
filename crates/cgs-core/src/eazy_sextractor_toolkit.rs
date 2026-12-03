@@ -531,12 +531,13 @@ pub fn igm_transmission(lam_rest_um: f64, z: f64) -> f64 {
         return (-tau_lc.min(40.0)).exp();
     }
     if lam_rest_um < 0.1216 {
-        // Lyman-alpha forest blanketing (Madau 1995 scaling).
-        let lam_obs_over_lya = (lam_rest_um * (1.0 + z)) / 0.1216;
-        let z_eff = (lam_obs_over_lya - 1.0).max(0.0);
-        let tau_lya = 0.0036 * (1.0 + z_eff).powf(3.46);
+        // Lyman-alpha & Lyman-beta forest blanketing (Madau 1995, ApJ 441, 18, Eq. 15).
+        let lam_obs = lam_rest_um * (1.0 + z);
+        let z_eff_lya = (lam_obs / 0.1216 - 1.0).max(0.0);
+        let tau_lya = 0.0036 * (1.0 + z_eff_lya).powf(3.46);
         let tau_lyb = if lam_rest_um < 0.1026 {
-            0.0017 * (1.0 + z_eff).powf(3.46)
+            let z_eff_lyb = (lam_obs / 0.1026 - 1.0).max(0.0);
+            0.0017 * (1.0 + z_eff_lyb).powf(3.46)
         } else {
             0.0
         };
@@ -1182,6 +1183,8 @@ pub fn synthesize_2d_field(
         let a = src.a_px.max(0.6);
         let b = src.b_px.max(0.6);
         let n = src.sersic_n.clamp(0.5, 4.0);
+        let bn = 1.9992 * n - 0.3271;
+        let inv_n = 1.0 / n;
         let r_cut = (5.0 * a.max(b)).ceil() as isize;
         let x0 = src.x.round() as isize;
         let y0 = src.y.round() as isize;
@@ -1200,14 +1203,8 @@ pub fn synthesize_2d_field(
                 let ry = (py as f64) - src.y;
                 let u = (rx * cos_t + ry * sin_t) / a;
                 let v = (-rx * sin_t + ry * cos_t) / b;
-                let r2 = u * u + v * v;
-                let prof = if (n - 1.0).abs() < 0.05 {
-                    (-0.5 * r2).exp()
-                } else {
-                    let r = r2.sqrt();
-                    let bn = 1.9992 * n - 0.3271;
-                    (-bn * r.powf(1.0 / n)).exp()
-                };
+                let r = (u * u + v * v).sqrt();
+                let prof = (-bn * r.powf(inv_n)).exp();
                 img[(py as usize) * width + (px as usize)] += src.peak_flux * prof;
             }
         }
@@ -2338,7 +2335,8 @@ mod tests {
         );
 
         // Verify centroid, ellipticity, half-light radius, and Kron flux for brightest elongated spiral
-        // Injected at (24.0, 26.0), a=3.8, b=2.0, peak=42.0 => analytic 2D Gaussian flux = 2*pi*a*b*peak = 2005.6
+        // Injected at (24.0, 26.0), a=3.8, b=2.0, peak=42.0, sersic_n=1.0 (exponential disk) =>
+        // analytic 2D exponential flux = 2*pi*a*b*peak / b_1^2 ~ 717.3 (b_1 = 1.9992 - 0.3271).
         let spiral = res
             .sources
             .iter()
@@ -2361,7 +2359,8 @@ mod tests {
             "ellipticity mismatch: expected ~{expected_e:.3}, got {:.3}",
             spiral.ellipticity
         );
-        let analytic_flux = 2.0 * std::f64::consts::PI * 3.8 * 2.0 * 42.0;
+        let b1 = 1.9992_f64 - 0.3271;
+        let analytic_flux = 2.0 * std::f64::consts::PI * 3.8 * 2.0 * 42.0 / (b1 * b1);
         assert!(
             (spiral.flux_auto - analytic_flux).abs() / analytic_flux < 0.20,
             "FLUX_AUTO mismatch: expected ~{analytic_flux:.1}, got {:.1}",
@@ -2663,5 +2662,69 @@ mod tests {
         let (mode_fast, rms_fast) = sigma_clipped_back_rms_with_scratch(&cell, &mut buf);
         assert!((mode_fast - mode_ref).abs() / mode_ref.abs().max(1e-30) <= 1e-12);
         assert!((rms_fast - rms_ref).abs() / rms_ref.abs().max(1e-30) <= 1e-12);
+    }
+
+    #[test]
+    fn test_madau95_igm_lybeta_uses_lybeta_redshift() {
+        // Madau (1995, ApJ 441, 18, Eq. 15): for 912 A <= lam_rest < 1026 A,
+        // tau_Lya = 0.0036 * (lam_obs / 1216 A)^3.46 and tau_Lyb = 0.0017 * (lam_obs / 1026 A)^3.46.
+        let z = 6.0_f64;
+        let lam_rest = 0.098_f64; // 980 A rest frame
+        let lam_obs = lam_rest * (1.0 + z);
+        let tau_lya = 0.0036 * (lam_obs / 0.1216).powf(3.46);
+        let tau_lyb = 0.0017 * (lam_obs / 0.1026).powf(3.46);
+        let expected = (-(tau_lya + tau_lyb)).exp();
+        let got = igm_transmission(lam_rest, z);
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "Madau+95 Ly-beta IGM transmission mismatch at z={z}: got={got:.12}, expected={expected:.12}"
+        );
+        // Confirm strictly stronger absorption than the buggy Ly-alpha-redshift formula
+        let tau_lyb_buggy = 0.0017 * (lam_obs / 0.1216).powf(3.46);
+        let buggy = (-(tau_lya + tau_lyb_buggy)).exp();
+        assert!(got < 0.7 * buggy, "Ly-beta optical depth should be ~1.80x larger than Ly-alpha redshift");
+    }
+
+    #[test]
+    fn test_synthesize_2d_field_sersic_n1_is_exponential_and_continuous() {
+        let w = 32usize;
+        let h = 32usize;
+        let sky_at = |x: usize, y: usize| -> f64 {
+            let xn = x as f64 / w as f64;
+            let yn = y as f64 / h as f64;
+            100.0 + 6.0 * xn - 4.0 * yn + 2.5 * xn * yn
+        };
+        let make_src = |n: f64| SyntheticSourceSpec {
+            x: 16.0,
+            y: 16.0,
+            a_px: 3.0,
+            b_px: 3.0,
+            theta_deg: 0.0,
+            peak_flux: 1000.0,
+            sersic_n: n,
+        };
+
+        let img_n1 = synthesize_2d_field(w, h, &[make_src(1.0)], 0.0, 1);
+        let b1 = 1.9992 * 1.0 - 0.3271;
+        // At dx = 3 px (r = 1.0) and dx = 6 px (r = 2.0), exponential disk is peak * exp(-b_1 * r)
+        for &(dx, r) in &[(3usize, 1.0_f64), (6usize, 2.0_f64)] {
+            let got = img_n1[16 * w + (16 + dx)] - sky_at(16 + dx, 16);
+            let expected = 1000.0 * (-b1 * r).exp();
+            assert!(
+                (got - expected).abs() < 1e-10,
+                "Sersic n=1 at r={r} must be exponential disk ({expected}), not Gaussian; got {got}"
+            );
+        }
+
+        // Verify smooth continuity across n = 0.99, 1.00, 1.01 (no jump at |n - 1| = 0.05)
+        let img_lo = synthesize_2d_field(w, h, &[make_src(0.99)], 0.0, 1);
+        let img_hi = synthesize_2d_field(w, h, &[make_src(1.01)], 0.0, 1);
+        let v_lo = img_lo[16 * w + 19] - sky_at(19, 16);
+        let v_1 = img_n1[16 * w + 19] - sky_at(19, 16);
+        let v_hi = img_hi[16 * w + 19] - sky_at(19, 16);
+        assert!(
+            (v_1 - v_lo).abs() / v_1 < 0.03 && (v_hi - v_1).abs() / v_1 < 0.03,
+            "Sersic profile must be continuous across n=1.0: n=0.99->{v_lo}, n=1.0->{v_1}, n=1.01->{v_hi}"
+        );
     }
 }

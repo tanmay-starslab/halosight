@@ -110,14 +110,15 @@ describe('WCAG 2.1 contrast fixes across PhoebeToolkitModal, JwstNebularModal, a
 
   it('uses #0b0f19 in Dark theme and #ffffff in Light theme for VoigtLabModal .vl-comp-badge with >= 4.5:1 contrast', () => {
     const src = readSrc('components/VoigtLabModal.ts');
+    const css = readSrc('styles/voigt-lab-modal.css');
 
     assert.match(
-      src,
+      css,
       /\.vl-comp-badge\s*\{[^}]*color:\s*#0b0f19;/s,
       '.vl-comp-badge must use #0b0f19 text in Dark theme',
     );
     assert.match(
-      src,
+      css,
       /\[data-theme='light'\]\s+\.vl-comp-badge\s*\{\s*color:\s*#ffffff;\s*\}/s,
       '.vl-comp-badge must use #ffffff text in Light theme',
     );

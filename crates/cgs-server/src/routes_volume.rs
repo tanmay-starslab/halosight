@@ -168,8 +168,13 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     if req.remote_hf.unwrap_or(false) {
         if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
             let rel = format!("volumes/{oid}_{}.bin", req.field);
-            if let Some(bytes) =
-                try_fetch_remote_hf_bytes(&state, req.scale.as_deref(), &rel).await
+            if let Some(bytes) = try_fetch_remote_hf_bytes(
+                &state,
+                req.scale.as_deref(),
+                &rel,
+                crate::routes_hosted::MAX_HOSTED_VOLUME_ASSET_BYTES,
+            )
+            .await
             {
                 let mut headers = HeaderMap::new();
                 headers.insert(
@@ -436,16 +441,26 @@ pub struct VolumeCompareResponse {
 }
 
 fn project_z_mean_2d(cube: &[f32], n: usize) -> Vec<f32> {
-    let mut out = vec![f32::NAN; n * n];
+    let Some(n2) = n.checked_mul(n) else {
+        return Vec::new();
+    };
+    let mut out = vec![f32::NAN; n2];
+    let Some(n3) = n2.checked_mul(n) else {
+        return out;
+    };
+    if cube.len() < n3 {
+        return out;
+    }
     for iy in 0..n {
         for ix in 0..n {
             let mut sum = 0.0_f64;
             let mut cnt = 0usize;
             for iz in 0..n {
-                let v = cube[ix + n * (iy + n * iz)];
-                if v.is_finite() {
-                    sum += v as f64;
-                    cnt += 1;
+                if let Some(&v) = cube.get(ix + n * (iy + n * iz)) {
+                    if v.is_finite() {
+                        sum += v as f64;
+                        cnt += 1;
+                    }
                 }
             }
             if cnt > 0 {
@@ -1365,10 +1380,7 @@ pub(crate) async fn local_viz_superres_handler(
         } else {
             None
         };
-        let local_index: &LocalVoronoiIndex = cached_idx
-            .as_deref()
-            .or(built_idx.as_deref())
-            .expect("LocalVoronoiIndex initialized");
+        let local_index: &LocalVoronoiIndex = cached_idx.as_deref().or(built_idx.as_deref())?;
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
         }
@@ -1708,5 +1720,21 @@ pub(crate) async fn local_viz_clipmap_handler(
             })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_z_mean_2d_handles_truncated_cube_without_panicking() {
+        let out = project_z_mean_2d(&[1.0_f32, 2.0_f32], 4);
+        assert_eq!(out.len(), 16);
+        assert!(out.iter().all(|v| v.is_nan()));
+
+        let full = vec![2.0_f32; 8];
+        let ok = project_z_mean_2d(&full, 2);
+        assert_eq!(ok, vec![2.0_f32; 4]);
     }
 }

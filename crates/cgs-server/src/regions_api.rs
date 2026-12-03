@@ -555,6 +555,9 @@ pub async fn regions_pv_slice_handler(
         let nx = cube.cube.nx;
         let ny = cube.cube.ny;
         let nz_total = cube.cube.nz;
+        if nx == 0 || ny == 0 || nz_total == 0 {
+            return Err("IFU datacube has empty dimensions".to_string());
+        }
         let c0 = req
             .ch_min
             .unwrap_or(cube.default_ch_min)
@@ -565,9 +568,26 @@ pub async fn regions_pv_slice_handler(
             .min(nz_total.saturating_sub(1))
             .max(c0);
         let nz_slice = c1 - c0 + 1;
-        let stride_z = nx * ny;
-        let data_slice = &cube.cube.data[c0 * stride_z..(c1 + 1) * stride_z];
-        let v_slice = &cube.spectral_axis.velocity_kms[c0..=c1];
+        let stride_z = nx
+            .checked_mul(ny)
+            .ok_or_else(|| "IFU datacube spatial dimensions overflow".to_string())?;
+        let data_start = c0
+            .checked_mul(stride_z)
+            .ok_or_else(|| "IFU datacube start offset overflow".to_string())?;
+        let data_end = c1
+            .checked_add(1)
+            .and_then(|end_ch| end_ch.checked_mul(stride_z))
+            .ok_or_else(|| "IFU datacube end offset overflow".to_string())?;
+        let data_slice = cube
+            .cube
+            .data
+            .get(data_start..data_end)
+            .ok_or_else(|| "IFU datacube voxel buffer shorter than declared dimensions".to_string())?;
+        let v_slice = cube
+            .spectral_axis
+            .velocity_kms
+            .get(c0..=c1)
+            .ok_or_else(|| "IFU datacube velocity axis shorter than declared channels".to_string())?;
 
         let z = req.redshift.unwrap_or(0.05);
         // Rescale slit coordinates if the 2D map dimensions differ from the IFU cube spatial grid
@@ -1390,5 +1410,67 @@ mod tests {
                 "PV pixel {idx} diverged from scalar reference: got={g} expected={e} rel={rel}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pv_slice_handler_rejects_empty_and_truncated_ifu_cube_without_panicking() {
+        use axum::{
+            body::Body,
+            http::{header, Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-pv-slice-bounds-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = crate::AppState::new(&tmp, &tmp);
+
+        // 1. Empty nz == 0 cube must return 400 instead of panicking on 0..=0 slice
+        let mut empty_cube = super::IfuCube::demo_muse_halpha();
+        empty_cube.cube.nz = 0;
+        empty_cube.cube.data.clear();
+        empty_cube.spectral_axis.velocity_kms.clear();
+        *state.active_ifu.write().unwrap() = Some(std::sync::Arc::new(empty_cube));
+        let app = crate::build_router(state.clone());
+        let body = serde_json::json!({
+            "slit": { "x0": 0.0, "y0": 1.0, "x1": 3.0, "y1": 1.0, "width_px": 1.0 }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Truncated voxel buffer must return 400 instead of panicking on out-of-bounds slice
+        let mut truncated_cube = super::IfuCube::demo_muse_halpha();
+        truncated_cube.cube.data.truncate(5);
+        *state.active_ifu.write().unwrap() = Some(std::sync::Arc::new(truncated_cube));
+        let app2 = crate::build_router(state);
+        let resp2 = app2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -228,10 +228,13 @@ fn cell_pressure_cgs(nh_cm3: f64, temp_k: f64) -> f64 {
     (rho / (MU_IONIZED * M_P_G)) * K_B_ERG_K * temp_k.max(1.0)
 }
 
+/// Precomputed $\gamma k_B / (\mu m_p)$ [cm^2 s^-2 K^-1] so `sound_speed_cms` avoids division.
+const SOUND_SPEED_COEFF_SQ: f64 = (GAMMA_IDEAL * K_B_ERG_K) / (MU_IONIZED * M_P_G);
+
 /// Adiabatic sound speed $c_s = \sqrt{\gamma k_B T / (\mu m_p)}$ [cm s^-1].
 #[inline]
 fn sound_speed_cms(temp_k: f64) -> f64 {
-    ((GAMMA_IDEAL * K_B_ERG_K * temp_k.max(1.0)) / (MU_IONIZED * M_P_G)).sqrt()
+    (SOUND_SPEED_COEFF_SQ * temp_k.max(1.0)).sqrt()
 }
 
 /// Invert a $3\times 3$ symmetric normal matrix $A$ with mild Tikhonov damping for degenerate
@@ -481,27 +484,33 @@ pub fn analyze_shocks(
             let dot_t_rho = g.grad_t[0] * g.grad_rho[0]
                 + g.grad_t[1] * g.grad_rho[1]
                 + g.grad_t[2] * g.grad_rho[2];
+            if dot_t_rho <= 0.0 {
+                return None;
+            }
             let dot_t_p = g.grad_t[0] * g.grad_p[0]
                 + g.grad_t[1] * g.grad_p[1]
                 + g.grad_t[2] * g.grad_p[2];
-            let norm_t =
-                (g.grad_t[0].powi(2) + g.grad_t[1].powi(2) + g.grad_t[2].powi(2)).sqrt();
-            let norm_rho =
-                (g.grad_rho[0].powi(2) + g.grad_rho[1].powi(2) + g.grad_rho[2].powi(2)).sqrt();
-            if norm_t <= 1e-9 || norm_rho <= 1e-9 || dot_t_rho <= 0.0 || dot_t_p <= 0.0 {
+            if dot_t_p <= 0.0 {
                 return None;
             }
-            // Require meaningful alignment cosine between grad T and grad rho (reject oblique noise)
-            let cos_t_rho = dot_t_rho / (norm_t * norm_rho);
-            if cos_t_rho < 0.2 {
+            let norm_t2 = g.grad_t[0] * g.grad_t[0]
+                + g.grad_t[1] * g.grad_t[1]
+                + g.grad_t[2] * g.grad_t[2];
+            let norm_rho2 = g.grad_rho[0] * g.grad_rho[0]
+                + g.grad_rho[1] * g.grad_rho[1]
+                + g.grad_rho[2] * g.grad_rho[2];
+            // Require norm_t > 1e-9, norm_rho > 1e-9, and cos(grad T, grad rho) >= 0.2 (squared check avoids norm_rho sqrt)
+            if norm_t2 <= 1e-18 || norm_rho2 <= 1e-18 || dot_t_rho * dot_t_rho < 0.04 * norm_t2 * norm_rho2 {
                 return None;
             }
+            let norm_t = norm_t2.sqrt();
 
             // Shock normal n_s = -grad(T) / |grad(T)| points from post-shock (2) into pre-shock (1)
+            let inv_norm_t = 1.0 / norm_t;
             let n_s = [
-                -g.grad_t[0] / norm_t,
-                -g.grad_t[1] / norm_t,
-                -g.grad_t[2] / norm_t,
+                -g.grad_t[0] * inv_norm_t,
+                -g.grad_t[1] * inv_norm_t,
+                -g.grad_t[2] * inv_norm_t,
             ];
 
             let pos_i = [
@@ -583,9 +592,9 @@ pub fn analyze_shocks(
             let f_kin = 0.5 * rho1_at_min * vs_cms * vs_cms * vs_cms;
             let f_diss = kang07_thermal_efficiency(mach);
             let cr_eff = kang07_cr_efficiency(mach);
-            let vol_cm3 = vol_i * KPC3_TO_CM3;
-            let area_cm2 = vol_cm3.powf(2.0 / 3.0);
-            let area_kpc2 = vol_i.powf(2.0 / 3.0);
+            let cbrt_vol = vol_i.cbrt();
+            let area_kpc2 = cbrt_vol * cbrt_vol;
+            let area_cm2 = area_kpc2 * (KPC_TO_CM * KPC_TO_CM);
             let e_diss = f_diss * f_kin * area_cm2;
 
             Some(ShockCellHit {
@@ -632,7 +641,9 @@ pub fn analyze_shocks(
 
     let center = snap.effective_center_kpc();
     let pix_kpc = (2.0 * half_ext) / map_size as f64;
-    let pix_area_kpc2 = pix_kpc * pix_kpc;
+    let inv_pix_kpc = 1.0 / pix_kpc;
+    let inv_pix_area_kpc2 = inv_pix_kpc * inv_pix_kpc;
+    let inv_dlog_m = 1.0 / dlog_m;
 
     for h in &hits {
         e_tot += h.e_diss_erg_s;
@@ -653,7 +664,7 @@ pub fn analyze_shocks(
         }
 
         let lm = h.mach.max(1.01).log10();
-        let bi = (((lm - log_m_min) / dlog_m).floor() as isize).clamp(0, (n_bins - 1) as isize)
+        let bi = (((lm - log_m_min) * inv_dlog_m).floor() as isize).clamp(0, (n_bins - 1) as isize)
             as usize;
         bin_e[bi] += h.e_diss_erg_s;
         bin_cnt[bi] += 1;
@@ -662,8 +673,8 @@ pub fn analyze_shocks(
         // Splat onto 2D XY shock-surface projection map (small 3x3 Gaussian footprint for clean continuity)
         let dx = snap.x_kpc[h.idx] as f64 - center[0];
         let dy = snap.y_kpc[h.idx] as f64 - center[1];
-        let px = ((dx + half_ext) / pix_kpc).floor() as isize;
-        let py = ((dy + half_ext) / pix_kpc).floor() as isize;
+        let px = ((dx + half_ext) * inv_pix_kpc).floor() as isize;
+        let py = ((dy + half_ext) * inv_pix_kpc).floor() as isize;
         if px >= -1 && px <= map_size as isize && py >= -1 && py <= map_size as isize {
             for oy in -1..=1_isize {
                 let yy = py + oy;
@@ -731,7 +742,7 @@ pub fn analyze_shocks(
         .collect();
     let ediss_map: Vec<f32> = (0..n_pix)
         .map(|p| {
-            let val = map_ediss_sum[p] / pix_area_kpc2;
+            let val = map_ediss_sum[p] * inv_pix_area_kpc2;
             if val > 0.0 {
                 val.log10() as f32
             } else {
@@ -1315,49 +1326,55 @@ pub fn analyze_rps(
     let z_disk_cut = (0.35 * r_max).clamp(3.0, 12.0);
 
     // Auto-estimate ambient ICM/CGM (n_env, v_rel) from outer halo cells
+    // Uses squared-radius rejection and accumulates mass-weighted wind velocity directly in fold/reduce.
     let r_env_min = (r_max * 1.4).max(0.45 * snap.meta.rvir_kpc).min(snap.meta.box_size_kpc * 0.42);
-    let env_samples: Vec<(f64, [f64; 3], f64)> = (0..snap.len())
+    let r_env_min2 = r_env_min * r_env_min;
+    let (mut env_nhs, v_env_sum, env_w_tot) = (0..snap.len())
         .into_par_iter()
-        .filter_map(|i| {
-            let rel = [
-                snap.x_kpc[i] as f64 - center[0],
-                snap.y_kpc[i] as f64 - center[1],
-                snap.z_kpc[i] as f64 - center[2],
-            ];
-            let r3 = norm3(rel);
-            let tk = snap.temp_k[i] as f64;
-            if r3 >= r_env_min && tk >= 3.0e5 {
-                let nh = (snap.nh_cm3[i] as f64).max(1e-10);
-                let v = [
-                    snap.vx_kms[i] as f64,
-                    snap.vy_kms[i] as f64,
-                    snap.vz_kms[i] as f64,
-                ];
-                let m = (snap.mass_msun[i] as f64).max(1.0);
-                Some((nh, v, m))
-            } else {
-                None
-            }
-        })
-        .collect();
+        .fold(
+            || (Vec::<f64>::new(), [0.0_f64; 3], 0.0_f64),
+            |mut acc, i| {
+                let tk = snap.temp_k[i] as f64;
+                if tk < 3.0e5 {
+                    return acc;
+                }
+                let dx = snap.x_kpc[i] as f64 - center[0];
+                let dy = snap.y_kpc[i] as f64 - center[1];
+                let dz = snap.z_kpc[i] as f64 - center[2];
+                if dx * dx + dy * dy + dz * dz >= r_env_min2 {
+                    let nh = (snap.nh_cm3[i] as f64).max(1e-10);
+                    let m = (snap.mass_msun[i] as f64).max(1.0);
+                    acc.0.push(nh);
+                    acc.1[0] += m * snap.vx_kms[i] as f64;
+                    acc.1[1] += m * snap.vy_kms[i] as f64;
+                    acc.1[2] += m * snap.vz_kms[i] as f64;
+                    acc.2 += m;
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (Vec::<f64>::new(), [0.0_f64; 3], 0.0_f64),
+            |mut a, b| {
+                a.0.extend(b.0);
+                a.1[0] += b.1[0];
+                a.1[1] += b.1[1];
+                a.1[2] += b.1[2];
+                a.2 += b.2;
+                a
+            },
+        );
 
-    let (n_env_auto, v_wind_vec_world) = if env_samples.len() >= 12 {
-        let mut nhs: Vec<f64> = env_samples.iter().map(|s| s.0).collect();
-        nhs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        let med_nh = nhs[nhs.len() / 2];
-        let mut w_tot = 0.0_f64;
-        let mut v_env = [0.0_f64; 3];
-        for &(_, v, m) in &env_samples {
-            w_tot += m;
-            v_env[0] += m * v[0];
-            v_env[1] += m * v[1];
-            v_env[2] += m * v[2];
-        }
-        if w_tot > 0.0 {
-            v_env[0] /= w_tot;
-            v_env[1] /= w_tot;
-            v_env[2] /= w_tot;
-        }
+    let (n_env_auto, v_wind_vec_world) = if env_nhs.len() >= 12 {
+        let mid = env_nhs.len() / 2;
+        let (_, med_ref, _) = env_nhs.select_nth_unstable_by(mid, f64::total_cmp);
+        let med_nh = *med_ref;
+        let v_env = if env_w_tot > 0.0 {
+            let inv_w = 1.0 / env_w_tot;
+            [v_env_sum[0] * inv_w, v_env_sum[1] * inv_w, v_env_sum[2] * inv_w]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
         // Wind velocity hitting the galaxy: v_wind = v_env - v_gal (= -v_rel where v_rel = v_gal - v_env)
         let v_wind = [
             v_env[0] - v_gal[0],
@@ -1520,7 +1537,15 @@ pub fn analyze_rps(
         find_rps_crossing(&valid_bins, p_ram, r_max)
     };
 
-    // Compute stripped gas fraction (gas at R > R_strip in disk + cold/warm tail outside disk up to 4*r_max)
+    // Compute stripped gas fraction (gas at R > R_strip in disk + cold/warm tail outside disk up to 4.5*r_max)
+    // Hoist squared radial thresholds to avoid two sqrt() calls per cell.
+    let r_max2 = r_max * r_max;
+    let r_strip2 = r_strip_kpc * r_strip_kpc;
+    let r_tail_max = (4.5 * r_max).max(60.0);
+    let r_tail_max2 = r_tail_max * r_tail_max;
+    let r_dip_cut = r_strip_kpc.min(0.75 * r90_gas_kpc);
+    let r_dip_cut2 = r_dip_cut * r_dip_cut;
+
     let (m_stripped_disk, m_tail_extra, tail_com_sum, tail_mass_sum) = (0..snap.len())
         .into_par_iter()
         .fold(
@@ -1539,23 +1564,22 @@ pub fn analyze_rps(
                     snap.y_kpc[i] as f64 - center[1],
                     snap.z_kpc[i] as f64 - center[2],
                 ];
+                let r3_sq = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
                 let rx = dot3(rel, x_hat);
                 let ry = dot3(rel, y_hat);
                 let rz = dot3(rel, l_hat);
-                let rc = (rx * rx + ry * ry).sqrt();
-                let r3 = norm3(rel);
+                let rc2 = rx * rx + ry * ry;
 
-                if rz.abs() <= z_disk_cut && rc < r_max {
-                    if rc >= r_strip_kpc {
+                if rz.abs() <= z_disk_cut && rc2 < r_max2 {
+                    if rc2 >= r_strip2 {
                         acc.0 += m;
                     }
-                } else if r3 <= (4.5 * r_max).max(60.0) {
+                } else if r3_sq <= r_tail_max2 {
                     acc.1 += m;
                 }
 
-                // Dipole of asymmetric cold/warm gas outside R_strip (or beyond 0.65 * r90_gas)
-                let r_dip_cut = r_strip_kpc.min(0.75 * r90_gas_kpc);
-                if r3 >= r_dip_cut && r3 <= (4.5 * r_max).max(60.0) {
+                // Dipole of asymmetric cold/warm gas outside R_strip (or beyond 0.75 * r90_gas)
+                if r3_sq >= r_dip_cut2 && r3_sq <= r_tail_max2 {
                     acc.2[0] += m * rx;
                     acc.2[1] += m * ry;
                     acc.2[2] += m * rz;
@@ -2034,25 +2058,43 @@ pub fn synthesize_beta_cluster_cavity_map(
 ) -> Vec<f32> {
     let mut rng = SplitMix64::new(seed);
     let pix_kpc = (2.0 * half_extent_kpc) / size as f64;
+    let inv_rc2 = 1.0 / (rc_kpc.max(1e-6) * rc_kpc.max(1e-6));
+    let beta_exp = 0.5 - 3.0 * beta;
+    let precomp_cavs: Vec<(f64, f64, f64, f64, f64, f64, f64)> = cavities
+        .iter()
+        .map(|c| {
+            let (sin_th, cos_th) = c.angle_deg.to_radians().sin_cos();
+            (
+                c.x_c_kpc,
+                c.y_c_kpc,
+                cos_th,
+                sin_th,
+                1.0 / c.a_kpc.max(1e-3),
+                1.0 / c.b_kpc.max(1e-3),
+                c.depth_frac,
+            )
+        })
+        .collect();
+
     let mut sb = vec![0.0_f32; size * size];
     for iy in 0..size {
         let y = -half_extent_kpc + (iy as f64 + 0.5) * pix_kpc;
+        let y2 = y * y;
+        let row_off = iy * size;
         for ix in 0..size {
             let x = -half_extent_kpc + (ix as f64 + 0.5) * pix_kpc;
-            let r = (x * x + y * y).sqrt();
-            let mut val = beta_model_sb(r, s0_sb, rc_kpc, beta);
+            let mut val = s0_sb * (1.0 + (x * x + y2) * inv_rc2).powf(beta_exp);
 
-            for c in cavities {
-                let dx = x - c.x_c_kpc;
-                let dy = y - c.y_c_kpc;
-                let th = c.angle_deg.to_radians();
-                let u = dx * th.cos() + dy * th.sin();
-                let v = -dx * th.sin() + dy * th.cos();
-                let q2 = (u / c.a_kpc.max(1e-3)).powi(2) + (v / c.b_kpc.max(1e-3)).powi(2);
+            for &(xc, yc, cos_th, sin_th, inv_a, inv_b, depth_frac) in &precomp_cavs {
+                let dx = x - xc;
+                let dy = y - yc;
+                let u = (dx * cos_th + dy * sin_th) * inv_a;
+                let v = (-dx * sin_th + dy * cos_th) * inv_b;
+                let q2 = u * u + v * v;
                 if q2 < 1.0 {
                     // Prolate/oblate chord profile sqrt(1 - q^2) with soft edge
                     let chord = (1.0 - q2).sqrt();
-                    val *= (1.0 - c.depth_frac * chord).max(0.05);
+                    val *= (1.0 - depth_frac * chord).max(0.05);
                 }
             }
 
@@ -2060,7 +2102,7 @@ pub fn synthesize_beta_cluster_cavity_map(
                 let g = rng.next_gaussian() * noise_frac;
                 val *= (1.0 + g).max(0.1);
             }
-            sb[iy * size + ix] = val as f32;
+            sb[row_off + ix] = val as f32;
         }
     }
     sb
@@ -2305,8 +2347,11 @@ where
     }
 
     // 3. Unsharp-mask residual map (narrow sigma=1.5 pix minus broad sigma=6.5 pix normalized by broad)
-    let narrow = gaussian_blur_2d(sb_map, size, 1.5);
-    let broad = gaussian_blur_2d(sb_map, size, 6.5);
+    //    Reuses a single f64 intermediate buffer & 1D kernel scratch across both blurs.
+    let mut blur_tmp = vec![0.0_f64; n_pix];
+    let mut blur_kernel = Vec::with_capacity(48);
+    let narrow = gaussian_blur_2d_with_scratch(sb_map, size, 1.5, &mut blur_tmp, &mut blur_kernel);
+    let broad = gaussian_blur_2d_with_scratch(sb_map, size, 6.5, &mut blur_tmp, &mut blur_kernel);
     let unsharp_map: Vec<f32> = (0..n_pix)
         .map(|p| {
             let b = broad[p] as f64;
@@ -2523,22 +2568,37 @@ fn fit_beta_model_robust(pts: &[(f64, f64)], half_extent_kpc: f64) -> BetaModelF
         };
     }
 
-    let eval_rc_beta = |rc: f64, beta: f64| -> (f64, f64) {
+    // Precompute invariant log surface brightness and squared radii once before the search,
+    // and reuse scratch buffers across all (rc, beta) evaluations (zero inner-loop allocations).
+    let n_pts = pts.len();
+    let ln_s_pts: Vec<f64> = pts.iter().map(|&(_, s)| s.max(1e-38).ln()).collect();
+    let r2_pts: Vec<f64> = pts.iter().map(|&(r, _)| r * r).collect();
+    let mut ln_1pr2 = vec![0.0_f64; n_pts];
+    let mut ln_s0s = vec![0.0_f64; n_pts];
+
+    let fill_ln_1pr2 = |rc: f64, out: &mut [f64]| {
+        let inv_rc2 = 1.0 / (rc * rc);
+        for i in 0..n_pts {
+            out[i] = (r2_pts[i] * inv_rc2).ln_1p();
+        }
+    };
+
+    let eval_beta_for_rc = |ln_1pr2_slice: &[f64], beta: f64, scratch: &mut [f64]| -> (f64, f64) {
         // Optimal ln(S0) for fixed (rc, beta) via median of ln(S_i) - (0.5 - 3 beta) ln(1 + (r/rc)^2)
         let exp_p = 0.5 - 3.0 * beta;
-        let mut ln_s0s: Vec<f64> = pts
-            .iter()
-            .map(|&(r, s)| s.max(1e-38).ln() - exp_p * (1.0 + (r / rc).powi(2)).ln())
-            .collect();
-        ln_s0s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-        let ln_s0 = ln_s0s[ln_s0s.len() / 2];
+        for i in 0..n_pts {
+            scratch[i] = ln_s_pts[i] - exp_p * ln_1pr2_slice[i];
+        }
+        let mid = n_pts / 2;
+        let (_, med_ref, _) = scratch.select_nth_unstable_by(mid, f64::total_cmp);
+        let ln_s0 = *med_ref;
 
         // Huber loss in log-SB space (immune to negative cavity dips!)
         let delta = 0.12_f64;
         let mut loss = 0.0_f64;
-        for &(r, s) in pts {
-            let pred = ln_s0 + exp_p * (1.0 + (r / rc).powi(2)).ln();
-            let err = (s.max(1e-38).ln() - pred).abs();
+        for i in 0..n_pts {
+            let pred = ln_s0 + exp_p * ln_1pr2_slice[i];
+            let err = (ln_s_pts[i] - pred).abs();
             if err <= delta {
                 loss += 0.5 * err * err;
             } else {
@@ -2555,13 +2615,14 @@ fn fit_beta_model_robust(pts: &[(f64, f64)], half_extent_kpc: f64) -> BetaModelF
     let mut best_s0 = pts[0].1;
     let mut best_loss = f64::INFINITY;
 
-    // Coarse global search
+    // Coarse global search: update ln(1 + (r/rc)^2) once per rc instead of 20x
     for ir in 0..24 {
         let frac = ir as f64 / 23.0;
         let rc = rc_min * (rc_max / rc_min).powf(frac);
+        fill_ln_1pr2(rc, &mut ln_1pr2);
         for ib in 0..20 {
             let beta = 0.35 + (ib as f64 / 19.0) * 0.75;
-            let (s0, loss) = eval_rc_beta(rc, beta);
+            let (s0, loss) = eval_beta_for_rc(&ln_1pr2, beta, &mut ln_s0s);
             if loss < best_loss {
                 best_loss = loss;
                 best_rc = rc;
@@ -2576,11 +2637,14 @@ fn fit_beta_model_robust(pts: &[(f64, f64)], half_extent_kpc: f64) -> BetaModelF
     let mut step_b = 0.04;
     for _ in 0..16 {
         let mut improved = false;
+        let cur_rc = best_rc;
+        let cur_beta = best_beta;
         for drc in [-step_rc, 0.0, step_rc] {
-            let rc = (best_rc + drc).clamp(rc_min, rc_max);
+            let rc = (cur_rc + drc).clamp(rc_min, rc_max);
+            fill_ln_1pr2(rc, &mut ln_1pr2);
             for db in [-step_b, 0.0, step_b] {
-                let beta = (best_beta + db).clamp(0.30, 1.20);
-                let (s0, loss) = eval_rc_beta(rc, beta);
+                let beta = (cur_beta + db).clamp(0.30, 1.20);
+                let (s0, loss) = eval_beta_for_rc(&ln_1pr2, beta, &mut ln_s0s);
                 if loss + 1e-12 < best_loss {
                     best_loss = loss;
                     best_rc = rc;
@@ -2620,43 +2684,62 @@ fn fit_beta_model_robust(pts: &[(f64, f64)], half_extent_kpc: f64) -> BetaModelF
     }
 }
 
-/// Fast separable 2D Gaussian blur for unsharp masking.
-fn gaussian_blur_2d(img: &[f32], size: usize, sigma_pix: f64) -> Vec<f32> {
+/// Fast separable 2D Gaussian blur for unsharp masking, reusing caller-owned scratch buffers.
+fn gaussian_blur_2d_with_scratch(
+    img: &[f32],
+    size: usize,
+    sigma_pix: f64,
+    tmp: &mut [f64],
+    kernel: &mut Vec<f64>,
+) -> Vec<f32> {
     let rad = (sigma_pix * 3.0).ceil() as isize;
-    let mut kernel = Vec::with_capacity((2 * rad + 1) as usize);
+    let inv_sig = 1.0 / sigma_pix;
+    kernel.clear();
+    kernel.reserve((2 * rad + 1) as usize);
     let mut ksum = 0.0_f64;
     for d in -rad..=rad {
-        let w = (-0.5 * (d as f64 / sigma_pix).powi(2)).exp();
+        let t = d as f64 * inv_sig;
+        let w = (-0.5 * t * t).exp();
         kernel.push(w);
         ksum += w;
     }
-    for w in &mut kernel {
-        *w /= ksum;
+    let inv_ksum = 1.0 / ksum;
+    for w in kernel.iter_mut() {
+        *w *= inv_ksum;
     }
 
-    let mut tmp = vec![0.0_f64; size * size];
+    let max_idx = (size - 1) as isize;
     for y in 0..size {
+        let row_off = y * size;
         for x in 0..size {
             let mut acc = 0.0_f64;
             for d in -rad..=rad {
-                let sx = (x as isize + d).clamp(0, (size - 1) as isize) as usize;
-                acc += (img[y * size + sx] as f64) * kernel[(d + rad) as usize];
+                let sx = (x as isize + d).clamp(0, max_idx) as usize;
+                acc += (img[row_off + sx] as f64) * kernel[(d + rad) as usize];
             }
-            tmp[y * size + x] = acc;
+            tmp[row_off + x] = acc;
         }
     }
     let mut out = vec![0.0_f32; size * size];
     for y in 0..size {
+        let row_off = y * size;
         for x in 0..size {
             let mut acc = 0.0_f64;
             for d in -rad..=rad {
-                let sy = (y as isize + d).clamp(0, (size - 1) as isize) as usize;
+                let sy = (y as isize + d).clamp(0, max_idx) as usize;
                 acc += tmp[sy * size + x] * kernel[(d + rad) as usize];
             }
-            out[y * size + x] = acc as f32;
+            out[row_off + x] = acc as f32;
         }
     }
     out
+}
+
+#[cfg(test)]
+fn gaussian_blur_2d(img: &[f32], size: usize, sigma_pix: f64) -> Vec<f32> {
+    let mut tmp = vec![0.0_f64; size * size];
+    let mut kernel = Vec::new();
+    gaussian_blur_2d_with_scratch(img, size, sigma_pix, &mut tmp, &mut kernel)
 }
 
 fn format_cavities_csv(r: &XrayCavityResult) -> String {
@@ -3564,5 +3647,62 @@ mod tests {
         assert!(res.cavities.len() >= 2, "Expected >=2 cavities, got {}", res.cavities.len());
         assert!(res.beta_model_map.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert!(res.residual_sigma_map.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_shocks_beta_fit_blur_scratch_and_area_parity() {
+        // 1. Verify cbrt-squared shock area matches powf(2/3) to < 1e-13 relative error
+        for &vol in &[1.0e-3_f64, 0.42, 8.0, 1250.5, 1.0e6] {
+            let cbrt_v = vol.cbrt();
+            let area_kpc2 = cbrt_v * cbrt_v;
+            let area_cm2 = area_kpc2 * (KPC_TO_CM * KPC_TO_CM);
+            let ref_kpc2 = vol.powf(2.0 / 3.0);
+            let ref_cm2 = (vol * KPC3_TO_CM3).powf(2.0 / 3.0);
+            assert!(((area_kpc2 - ref_kpc2) / ref_kpc2).abs() <= 1e-13);
+            assert!(((area_cm2 - ref_cm2) / ref_cm2).abs() <= 1e-13);
+        }
+
+        // 2. Verify fit_beta_model_robust recovers exact noiseless beta-model parameters
+        let s0_true = 2.4e-12_f64;
+        let rc_true = 28.0_f64;
+        let beta_true = 0.68_f64;
+        let pts: Vec<(f64, f64)> = (1..=28)
+            .map(|i| {
+                let r = i as f64 * 3.5;
+                (r, beta_model_sb(r, s0_true, rc_true, beta_true))
+            })
+            .collect();
+        let fit = fit_beta_model_robust(&pts, 100.0);
+        assert!(
+            ((fit.rc_kpc - rc_true) / rc_true).abs() < 1e-3,
+            "rc_kpc mismatch: got {} vs {}",
+            fit.rc_kpc,
+            rc_true
+        );
+        assert!(
+            ((fit.beta - beta_true) / beta_true).abs() < 1e-3,
+            "beta mismatch: got {} vs {}",
+            fit.beta,
+            beta_true
+        );
+        assert!(
+            ((fit.s0_sb - s0_true) / s0_true).abs() < 5e-3,
+            "s0_sb mismatch: got {} vs {}",
+            fit.s0_sb,
+            s0_true
+        );
+        assert!(fit.r2_log > 0.9999);
+
+        // 3. Verify gaussian_blur_2d_with_scratch produces bit-identical output across repeated calls
+        let size = 32usize;
+        let img = synthesize_beta_cluster_cavity_map(size, 80.0, 1.0, 20.0, 0.6, &[], 0.0, 7);
+        let ref_narrow = gaussian_blur_2d(&img, size, 1.5);
+        let ref_broad = gaussian_blur_2d(&img, size, 6.5);
+        let mut tmp = vec![0.0_f64; size * size];
+        let mut kernel = Vec::new();
+        let got_narrow = gaussian_blur_2d_with_scratch(&img, size, 1.5, &mut tmp, &mut kernel);
+        let got_broad = gaussian_blur_2d_with_scratch(&img, size, 6.5, &mut tmp, &mut kernel);
+        assert_eq!(got_narrow, ref_narrow);
+        assert_eq!(got_broad, ref_broad);
     }
 }

@@ -21,12 +21,61 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Write};
+use std::sync::Arc;
 use zip::{write::SimpleFileOptions, CompressionMethod, DateTime, ZipWriter};
 
+/// Maximum HTTP body size for `POST /api/export/paper-package` (64 MiB).
+pub const MAX_PAPER_PACKAGE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PAPER_PACKAGE_CONCURRENCY: usize = 2;
 const MAX_TABLE_ROWS: usize = 100_000;
 const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PNG_B64_BYTES: usize = 48 * 1024 * 1024;
+const MAX_CSV_DATA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LATEX_TABLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPRODUCE_SCRIPT_BYTES: usize = 1024 * 1024;
+const MAX_CITATIONS_BIBTEX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SESSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+pub(crate) fn paper_package_export_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PAPER_PACKAGE_CONCURRENCY)))
+}
+
+/// Pre-body concurrency gate for `POST /api/export/paper-package`.
+pub async fn limit_paper_package_concurrency(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    limit_paper_package_concurrency_with_sem(
+        Arc::clone(paper_package_export_semaphore()),
+        req,
+        next,
+    )
+    .await
+}
+
+async fn limit_paper_package_concurrency_with_sem(
+    sem: Arc<tokio::sync::Semaphore>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let permit = match sem.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({
+                    "error": "Too many concurrent paper package exports in progress; retry shortly"
+                })),
+            )
+                .into_response();
+        }
+    };
+    let resp = next.run(req).await;
+    drop(permit);
+    resp
+}
 
 /// Request payload for `POST /api/export/paper-package`.
 #[derive(Debug, Default, Deserialize)]
@@ -700,6 +749,44 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("HaloSight Measurements for {}", obj.galaxy_label));
 
+    if let Some(ref csv) = req.csv_data {
+        if csv.len() > MAX_CSV_DATA_BYTES {
+            return Err(format!(
+                "csv_data exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            ));
+        }
+    }
+    if let Some(ref latex) = req.latex_table {
+        if latex.len() > MAX_LATEX_TABLE_BYTES {
+            return Err(format!(
+                "latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+            ));
+        }
+    }
+    if let Some(ref script) = req.reproduce_script {
+        if script.len() > MAX_REPRODUCE_SCRIPT_BYTES {
+            return Err(format!(
+                "reproduce_script exceeds maximum allowed length ({MAX_REPRODUCE_SCRIPT_BYTES} bytes)"
+            ));
+        }
+    }
+    if let Some(ref bib) = req.citations_bibtex {
+        if bib.len() > MAX_CITATIONS_BIBTEX_BYTES {
+            return Err(format!(
+                "citations_bibtex exceeds maximum allowed length ({MAX_CITATIONS_BIBTEX_BYTES} bytes)"
+            ));
+        }
+    }
+    if let Some(ref meta) = req.session_metadata {
+        let meta_bytes = serde_json::to_vec(meta)
+            .map_err(|e| format!("Failed to inspect session_metadata: {e}"))?;
+        if meta_bytes.len() > MAX_SESSION_METADATA_BYTES {
+            return Err(format!(
+                "session_metadata exceeds maximum allowed length ({MAX_SESSION_METADATA_BYTES} bytes)"
+            ));
+        }
+    }
+
     let csv_text = req
         .csv_data
         .filter(|s| !s.trim().is_empty())
@@ -780,17 +867,18 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
     let fixed_dt = DateTime::from_date_and_time(2026, 1, 1, 0, 0, 0)
         .map_err(|e| format!("Invalid fixed ZIP timestamp: {e}"))?;
 
+    let entry_count = ordered_entries.len();
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
-        for (path, data, mode) in &ordered_entries {
+        for (path, data, mode) in ordered_entries.into_iter() {
             let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .last_modified_time(fixed_dt)
-                .unix_permissions(*mode);
-            zip.start_file(path, options)
+                .unix_permissions(mode);
+            zip.start_file(&path, options)
                 .map_err(|e| format!("Failed to start ZIP entry '{path}': {e}"))?;
-            zip.write_all(data)
+            zip.write_all(&data)
                 .map_err(|e| format!("Failed to write ZIP entry '{path}': {e}"))?;
         }
         zip.finish()
@@ -799,7 +887,7 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
 
     let pkg_slug = sanitize_slug(&object_id, "halosight");
     let filename = format!("halosight-paper-package-{pkg_slug}.zip");
-    Ok((cursor.into_inner(), filename, ordered_entries.len(), rows.len()))
+    Ok((cursor.into_inner(), filename, entry_count, rows.len()))
 }
 
 /// `POST /api/export/paper-package` — Build and stream a deterministic reproducible paper `.zip`.
@@ -1124,5 +1212,54 @@ mod tests {
             assert!(!name.starts_with('/'), "ZIP entry must never be absolute: {name}");
         }
         assert!(names.contains(&"figures/etc-passwd.svg".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_api_export_paper_package_caps_text_fields_and_concurrency() {
+        let req = super::PaperPackageRequest {
+            reproduce_script: Some("x".repeat(super::MAX_REPRODUCE_SCRIPT_BYTES + 1)),
+            ..Default::default()
+        };
+        let err =
+            super::build_paper_package_zip(req).expect_err("oversized reproduce_script must fail");
+        assert!(err.contains("reproduce_script"));
+
+        let req2 = super::PaperPackageRequest {
+            citations_bibtex: Some("b".repeat(super::MAX_CITATIONS_BIBTEX_BYTES + 1)),
+            ..Default::default()
+        };
+        let err2 =
+            super::build_paper_package_zip(req2).expect_err("oversized citations_bibtex must fail");
+        assert!(err2.contains("citations_bibtex"));
+
+        // Exhaust an isolated semaphore -> 429 TOO_MANY_REQUESTS before reading JSON body
+        // (using a local semaphore avoids racing with parallel paper-package tests).
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let p1 = sem.clone().try_acquire_owned().unwrap();
+        let p2 = sem.clone().try_acquire_owned().unwrap();
+        let sem_for_layer = std::sync::Arc::clone(&sem);
+        let app = axum::Router::new().route(
+            "/api/export/paper-package",
+            axum::routing::post(super::export_paper_package_handler).layer(
+                axum::middleware::from_fn(move |req, next| {
+                    let s = std::sync::Arc::clone(&sem_for_layer);
+                    async move { super::limit_paper_package_concurrency_with_sem(s, req, next).await }
+                }),
+            ),
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/paper-package")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{malformed"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(p1);
+        drop(p2);
     }
 }
