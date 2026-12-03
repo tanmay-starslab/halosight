@@ -960,6 +960,55 @@ impl PackfileReader<File> {
 }
 
 impl<R: Read + Seek> PackfileReader<R> {
+    /// Validate only the 40-byte `CGSPACK1` header and TOC bounds without reading or
+    /// allocating the full Table of Contents (useful for high-count directory scans).
+    pub fn inspect_header_with_limits(
+        mut reader: R,
+        limits: PackfileLimits,
+    ) -> Result<PackfileHeader, PackfileError> {
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        if file_len < PACKFILE_HEADER_SIZE {
+            return Err(PackfileError::Truncated(format!(
+                "file length {} is smaller than {}-byte header",
+                file_len, PACKFILE_HEADER_SIZE
+            )));
+        }
+
+        reader.seek(SeekFrom::Start(0))?;
+        let mut header_buf = [0u8; PACKFILE_HEADER_SIZE as usize];
+        reader.read_exact(&mut header_buf)?;
+        let header = decode_header(&header_buf)?;
+
+        if header.entry_count > limits.max_entries {
+            return Err(PackfileError::OversizedToc(format!(
+                "entry_count {} exceeds limit {}",
+                header.entry_count, limits.max_entries
+            )));
+        }
+        if header.toc_len > limits.max_toc_bytes {
+            return Err(PackfileError::OversizedToc(format!(
+                "toc_len {} exceeds limit {}",
+                header.toc_len, limits.max_toc_bytes
+            )));
+        }
+        if header.toc_offset < PACKFILE_HEADER_SIZE {
+            return Err(PackfileError::CorruptToc(format!(
+                "toc_offset {} overlaps header (< {})",
+                header.toc_offset, PACKFILE_HEADER_SIZE
+            )));
+        }
+        let toc_end = header.toc_offset.checked_add(header.toc_len).ok_or_else(|| {
+            PackfileError::CorruptToc("toc_offset + toc_len overflow".to_string())
+        })?;
+        if toc_end > file_len {
+            return Err(PackfileError::Truncated(format!(
+                "TOC range {}..{} exceeds file length {}",
+                header.toc_offset, toc_end, file_len
+            )));
+        }
+        Ok(header)
+    }
+
     /// Open and validate a `CGSPACK1` packfile from any `Read + Seek` source.
     pub fn from_reader(reader: R) -> Result<Self, PackfileError> {
         Self::from_reader_with_limits(reader, PackfileLimits::default())
@@ -1149,27 +1198,40 @@ impl<R: Read + Seek> PackfileReader<R> {
         })?;
 
         self.reader.seek(SeekFrom::Start(entry.offset))?;
-        let mut encoded = vec![0u8; compressed_len_usize];
-        self.reader.read_exact(&mut encoded).map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                PackfileError::Truncated(format!(
-                    "unexpected EOF reading payload for ({}, {}, {})",
-                    entry.key.object_id, entry.key.level, entry.key.field
-                ))
-            } else {
-                PackfileError::Io(e)
-            }
-        })?;
 
         let raw = match entry.codec {
-            CompressionCodec::None => encoded,
+            CompressionCodec::None => {
+                let mut buf = vec![0u8; compressed_len_usize];
+                self.reader.read_exact(&mut buf).map_err(|e| {
+                    if e.kind() == io::ErrorKind::UnexpectedEof {
+                        PackfileError::Truncated(format!(
+                            "unexpected EOF reading payload for ({}, {}, {})",
+                            entry.key.object_id, entry.key.level, entry.key.field
+                        ))
+                    } else {
+                        PackfileError::Io(e)
+                    }
+                })?;
+                buf
+            }
             CompressionCodec::Zlib => {
-                // Bounded decompression prevents decompression bombs and avoids
-                // allocating huge buffers upfront for malformed/tiny streams.
-                let decoder = ZlibDecoder::new(encoded.as_slice());
+                // Stream-decompress directly from the bounded compressed slice on the underlying
+                // reader to avoid holding both encoded and decoded buffers simultaneously, while
+                // capping output at `raw_len + 1` bytes to prevent decompression bombs.
+                let limited_compressed = self.reader.by_ref().take(entry.compressed_len);
+                let decoder = ZlibDecoder::new(limited_compressed);
                 let mut bounded = decoder.take(entry.raw_len.saturating_add(1));
                 let mut decoded = Vec::with_capacity(raw_len_usize.min(1024 * 1024));
-                bounded.read_to_end(&mut decoded)?;
+                bounded.read_to_end(&mut decoded).map_err(|e| {
+                    if e.kind() == io::ErrorKind::UnexpectedEof {
+                        PackfileError::Truncated(format!(
+                            "unexpected EOF reading zlib payload for ({}, {}, {})",
+                            entry.key.object_id, entry.key.level, entry.key.field
+                        ))
+                    } else {
+                        PackfileError::Io(e)
+                    }
+                })?;
                 if decoded.len() as u64 != entry.raw_len {
                     return Err(PackfileError::DecompressedLengthMismatch {
                         expected: entry.raw_len,
@@ -1698,5 +1760,36 @@ mod tests {
         };
         let err = reader.read_entry_bytes(&forged).unwrap_err();
         assert!(matches!(err, PackfileError::OversizedEntry(_)));
+    }
+
+    #[test]
+    fn inspect_header_with_limits_validates_bounds_and_streaming_zlib_roundtrips() {
+        let mut buf = Cursor::new(Vec::new());
+        let mut writer = PackfileWriter::new(&mut buf).unwrap();
+        let payload: Vec<u8> = (0..16_384u32).map(|i| ((i * 31) & 0xff) as u8).collect();
+        writer
+            .write_u8_volume("halo_stream", 0, "density", [32, 32, 16], &payload, CompressionCodec::Zlib)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let bytes = buf.into_inner();
+        let header =
+            PackfileReader::inspect_header_with_limits(Cursor::new(&bytes), PackfileLimits::default())
+                .expect("header-only inspection should succeed");
+        assert_eq!(header.entry_count, 1);
+        assert_eq!(header.version, PACKFILE_VERSION);
+
+        let tight = PackfileLimits {
+            max_entries: 0,
+            ..PackfileLimits::default()
+        };
+        assert!(matches!(
+            PackfileReader::inspect_header_with_limits(Cursor::new(&bytes), tight),
+            Err(PackfileError::OversizedToc(_))
+        ));
+
+        let mut reader = PackfileReader::from_reader(Cursor::new(bytes)).unwrap();
+        let decoded = reader.read_bytes("halo_stream", 0, "density").unwrap();
+        assert_eq!(decoded, payload);
     }
 }

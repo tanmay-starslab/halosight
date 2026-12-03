@@ -394,11 +394,11 @@ export function createProgressiveLodController(config) {
             });
           }
         } catch (err) {
-          if (!isCurrent() || isAbortError(err)) {
+          if (!isCurrent()) {
             return { cancelled: true, generation: gen, stage: state.stage };
           }
           lastError = err;
-          // Preview failed, continue attempting full resolution
+          // Preview failed (including per-stage timeout AbortError), continue attempting full resolution
         }
       }
 
@@ -443,7 +443,7 @@ export function createProgressiveLodController(config) {
           return { cancelled: false, generation: gen, stage: LOD_STAGE_FULL_256, resolution: fullN };
         }
       } catch (err) {
-        if (!isCurrent() || isAbortError(err)) {
+        if (!isCurrent()) {
           return { cancelled: true, generation: gen, stage: state.stage };
         }
         lastError = err;
