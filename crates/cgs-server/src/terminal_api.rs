@@ -487,6 +487,11 @@ impl TerminalState {
         std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
     }
 
+    /// Return whether tests explicitly overrode allowed roots.
+    pub fn has_allowed_roots_override(&self) -> bool {
+        self.allowed_roots_override.is_some()
+    }
+
     /// Resolve canonicalized allowed workspace roots (home, workspace/default cwd, scratch).
     pub fn allowed_roots(&self) -> Vec<PathBuf> {
         let candidates: Vec<PathBuf> = if let Some(ref forced) = self.allowed_roots_override {
@@ -1430,6 +1435,25 @@ fn extract_cwd_sentinel(stdout: &str, marker_prefix: &str, marker_suffix: &str) 
     (stdout.to_string(), None)
 }
 
+/// Resolve effective allowed roots for terminal sessions, automatically including
+/// all Astro-Orca worker runtime allowed roots (both isolated `worker_slots` and
+/// configured data roots such as `CGS_DATA_ROOTS` / `CGS_DATA_DIR` / `HALOSIGHT_DATA_DIR`,
+/// unless an explicit terminal override is active) so users can attach terminals
+/// directly to any valid worker's confined `workdir`.
+fn effective_allowed_roots(state: &AppState) -> Vec<PathBuf> {
+    let mut roots = state.terminal.allowed_roots();
+    if !state.terminal.has_allowed_roots_override() {
+        for worker_root in state.worker_runtime.allowed_roots() {
+            if let Ok(canon) = std::fs::canonicalize(&worker_root) {
+                if canon.is_dir() && !roots.iter().any(|r| canon.starts_with(r)) {
+                    roots.push(canon);
+                }
+            }
+        }
+    }
+    roots
+}
+
 /// `GET /api/terminal/sessions`
 pub async fn list_sessions_handler(State(state): State<AppState>) -> Response {
     let bind_addr = state.notebook.bind_addr();
@@ -1448,9 +1472,7 @@ pub async fn list_sessions_handler(State(state): State<AppState>) -> Response {
             .map(|s| s.summary())
             .collect();
         list.sort_by_key(|s| s.created_at_ms);
-        let roots = state
-            .terminal
-            .allowed_roots()
+        let roots = effective_allowed_roots(&state)
             .into_iter()
             .map(|p| p.to_string_lossy().to_string())
             .collect();
@@ -1484,7 +1506,7 @@ pub async fn create_session_handler(
     }
 
     let req = payload.map(|Json(v)| v).unwrap_or_default();
-    let allowed_roots = state.terminal.allowed_roots();
+    let allowed_roots = effective_allowed_roots(&state);
 
     let target_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => PathBuf::from(raw),
@@ -1751,7 +1773,7 @@ pub async fn session_exec_handler(
     }
 
     let _exec_guard = session.exec_lock.lock().await;
-    let allowed_roots = state.terminal.allowed_roots();
+    let allowed_roots = effective_allowed_roots(&state);
 
     // Determine effective starting cwd (validating any explicit override against allowed roots).
     let (start_cwd, active_env_cfg, command_id, cancel_token) = {
@@ -3092,5 +3114,100 @@ mod tests {
             !all_stdout.contains("__CGS_CWD_"),
             "CWD sentinel leaked into streamed ring output: {all_stdout}"
         );
+    }
+
+    #[tokio::test]
+    async fn attach_terminal_session_to_worker_confined_workdir_succeeds() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-worker-attach");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        let slots_root = cache_dir.join("worker_slots");
+        let worker_dir = slots_root.join("worker-75c");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        let canon_worker_dir = std::fs::canonicalize(&worker_dir).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new().with_enabled_override(true);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "label": "worker: cgm-voigt-01",
+                            "cwd": canon_worker_dir.to_string_lossy(),
+                            "activate_env": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let body = read_json(create_resp).await;
+        assert_eq!(body["label"], "worker: cgm-voigt-01");
+        assert_eq!(
+            body["cwd"].as_str().unwrap(),
+            canon_worker_dir.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn attach_terminal_session_to_explicitly_allowed_worker_data_root_succeeds() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-worker-data-root");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        let slots_root = cache_dir.join("worker_slots");
+        let custom_data_root = root.join("external_data_root");
+        let custom_worker_dir = custom_data_root.join("run-42");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&slots_root).unwrap();
+        std::fs::create_dir_all(&custom_worker_dir).unwrap();
+        let canon_worker_dir = std::fs::canonicalize(&custom_worker_dir).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.worker_runtime = crate::worker_runtime::WorkerRuntimeState::with_allowed_roots_for_test(
+            slots_root,
+            vec![custom_data_root],
+            60_000,
+        );
+        state.terminal = TerminalState::new().with_enabled_override(true);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "label": "worker: custom-data-run",
+                            "cwd": canon_worker_dir.to_string_lossy(),
+                            "activate_env": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let body = read_json(create_resp).await;
+        assert_eq!(body["label"], "worker: custom-data-run");
+        assert_eq!(
+            body["cwd"].as_str().unwrap(),
+            canon_worker_dir.to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

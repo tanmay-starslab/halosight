@@ -1648,6 +1648,27 @@ function bootstrap(): void {
       }),
     lazyModalBase,
   );
+  const localDataBrowserModal = createLazyModal(
+    'localDataBrowser',
+    () => import('./components/LocalDataBrowserModal'),
+    (m) =>
+      new m.LocalDataBrowserModal({
+        onOpenYtWorkbench: (path) => {
+          void ytWorkbenchModal.openWith((inst) => inst.openWithPath(path));
+        },
+        onOpenSpectroscopy: (path) => {
+          void upstreamSpecPipelineModal.openWith((inst) => inst.openWithPath(path));
+        },
+        onOpenDynamics: (path) => {
+          void upstreamDynamicsWorkbenchModal.openWith((inst) => inst.openWithPath(path));
+        },
+        onOpenSed: (path) => {
+          void upstreamSedWorkbenchModal.openWith((inst) => inst.openWithPath(path));
+        },
+        onNotify: (msg, sub) => showToast(msg, sub),
+      }),
+    lazyModalBase,
+  );
   const linetoolsToolkitModal = createLazyModal(
     'linetoolsToolkit',
     () => import('./components/LinetoolsToolkitModal'),
@@ -5559,6 +5580,9 @@ function bootstrap(): void {
         void agentDashboardModal.open();
       },
       onToggleLocalTerminal: () => toggleTerminalDrawer(),
+      onOpenLocalDataBrowser: () => {
+        void localDataBrowserModal.open();
+      },
       onOpenUpstreamDynamicsWorkbench: () => {
         void upstreamDynamicsWorkbenchModal.open();
       },
@@ -5876,6 +5900,9 @@ function bootstrap(): void {
       void agentDashboardModal.open();
     },
     onToggleLocalTerminal: () => toggleTerminalDrawer(),
+    onOpenLocalDataBrowser: () => {
+      void localDataBrowserModal.open();
+    },
     onOpenUpstreamDynamicsWorkbench: () => {
       void upstreamDynamicsWorkbenchModal.open();
     },
