@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Unit tests for JOSS publication readiness and Zenodo archival metadata."""
+
+from __future__ import annotations
+
+import json
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+ZENODO_PATH = ROOT / ".zenodo.json"
+CITATION_PATH = ROOT / "CITATION.cff"
+CARGO_TOML_PATH = ROOT / "Cargo.toml"
+PAPER_MD_PATH = ROOT / "paper" / "paper.md"
+PAPER_BIB_PATH = ROOT / "paper" / "paper.bib"
+
+VALID_ZENODO_RELATIONS = {
+    "isCitedBy",
+    "cites",
+    "isSupplementTo",
+    "isSupplementedBy",
+    "isContinuedBy",
+    "continues",
+    "isDescribedBy",
+    "describes",
+    "hasMetadata",
+    "isMetadataFor",
+    "isNewVersionOf",
+    "isPreviousVersionOf",
+    "isPartOf",
+    "hasPart",
+    "isReferencedBy",
+    "references",
+    "isDocumentedBy",
+    "documents",
+    "isCompiledBy",
+    "compiles",
+    "isVariantFormOf",
+    "isOriginalFormOf",
+    "isIdenticalTo",
+    "isAlternateIdentifier",
+    "isReviewedBy",
+    "reviews",
+    "isDerivedFrom",
+    "isSourceOf",
+    "requires",
+    "isRequiredBy",
+    "isObsoletedBy",
+    "obsoletes",
+}
+
+
+def _parse_cff_scalars(text: str) -> dict[str, str]:
+    scalars: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line or line.startswith((" ", "#", "-")):
+            continue
+        if ":" in line:
+            key, val = line.split(":", 1)
+            scalars[key.strip()] = val.strip().strip('"').strip("'")
+    return scalars
+
+
+def _parse_cff_authors(text: str) -> list[dict[str, str]]:
+    m = re.search(r"^authors:\n((?:[ \t]+.*\n)+)", text, re.MULTILINE)
+    if not m:
+        return []
+    authors: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw in m.group(1).splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- "):
+            if current:
+                authors.append(current)
+            current = {}
+            stripped = stripped[2:].strip()
+        if current is not None and ":" in stripped:
+            k, v = stripped.split(":", 1)
+            current[k.strip()] = v.strip().strip('"').strip("'")
+    if current:
+        authors.append(current)
+    return authors
+
+
+def _parse_cff_keywords(text: str) -> list[str]:
+    m = re.search(r"^keywords:\n((?:[ \t]+- .*\n)+)", text, re.MULTILINE)
+    if not m:
+        return []
+    return [line.strip()[2:].strip().strip('"').strip("'") for line in m.group(1).splitlines() if line.strip().startswith("- ")]
+
+
+def _split_bibtex_entries(bib_text: str) -> list[tuple[str, str, str]]:
+    """Return list of (entry_type, key, raw_entry_text) for every BibTeX entry."""
+    entries: list[tuple[str, str, str]] = []
+    header_re = re.compile(r"@([a-zA-Z]+)\s*\{\s*([^,\s]+)\s*,")
+    matches = list(header_re.finditer(bib_text))
+    for idx, match in enumerate(matches):
+        entry_type = match.group(1).lower()
+        key = match.group(2).strip()
+        start = match.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(bib_text)
+        raw = bib_text[start:end].strip()
+        if entry_type in {"comment", "preamble", "string"}:
+            continue
+        entries.append((entry_type, key, raw))
+    return entries
+
+
+class TestJossAndZenodoMetadata(unittest.TestCase):
+    def test_zenodo_json_schema_and_hygiene(self) -> None:
+        self.assertTrue(ZENODO_PATH.is_file(), "Missing .zenodo.json at repository root")
+        raw = ZENODO_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\u00b7", raw, ".zenodo.json must not contain middle dots")
+        self.assertNotIn("\u2022", raw, ".zenodo.json must not contain bullet characters")
+
+        data = json.loads(raw)
+        self.assertIsInstance(data, dict)
+
+        required_fields = (
+            "title",
+            "version",
+            "upload_type",
+            "access_right",
+            "license",
+            "creators",
+            "description",
+            "keywords",
+            "related_identifiers",
+        )
+        for field in required_fields:
+            self.assertIn(field, data, f".zenodo.json missing required field '{field}'")
+            self.assertTrue(data[field], f".zenodo.json field '{field}' must be non-empty")
+
+        self.assertEqual(data["upload_type"], "software")
+        self.assertEqual(data["access_right"], "open")
+        self.assertEqual(data["license"], "MIT")
+        self.assertIsInstance(data["description"], str)
+        self.assertGreaterEqual(len(data["description"]), 100)
+
+        self.assertIsInstance(data["creators"], list)
+        for creator in data["creators"]:
+            self.assertIn("name", creator)
+            self.assertIn(",", creator["name"], f"Zenodo creator name should be 'Family, Given': {creator['name']!r}")
+            self.assertTrue(creator.get("affiliation"), "Each Zenodo creator must include an affiliation")
+
+        self.assertIsInstance(data["keywords"], list)
+        self.assertEqual(len(data["keywords"]), len(set(data["keywords"])), "Duplicate keywords in .zenodo.json")
+
+        self.assertIsInstance(data["related_identifiers"], list)
+        identifiers = []
+        for rel in data["related_identifiers"]:
+            self.assertIn("identifier", rel)
+            self.assertIn("relation", rel)
+            self.assertIn("resource_type", rel)
+            self.assertIn(rel["relation"], VALID_ZENODO_RELATIONS)
+            self.assertTrue(rel["identifier"].startswith("https://"))
+            identifiers.append(rel["identifier"])
+        self.assertIn("https://github.com/tanmay-starslab/halosight", identifiers)
+
+    def test_zenodo_citation_cff_and_cargo_consistency(self) -> None:
+        zenodo = json.loads(ZENODO_PATH.read_text(encoding="utf-8"))
+        cff_text = CITATION_PATH.read_text(encoding="utf-8")
+        cff = _parse_cff_scalars(cff_text)
+        cff_authors = _parse_cff_authors(cff_text)
+        cff_keywords = _parse_cff_keywords(cff_text)
+
+        cargo_text = CARGO_TOML_PATH.read_text(encoding="utf-8")
+        cargo_ver_m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
+        cargo_lic_m = re.search(r'^license\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
+        self.assertIsNotNone(cargo_ver_m)
+        self.assertIsNotNone(cargo_lic_m)
+        cargo_version = cargo_ver_m.group(1)
+        cargo_license = cargo_lic_m.group(1)
+
+        # Version & license parity across Cargo.toml, CITATION.cff, and .zenodo.json
+        self.assertEqual(cff["cff-version"], "1.2.0")
+        self.assertEqual(cff["type"], "software")
+        self.assertEqual(cff["version"], cargo_version)
+        self.assertEqual(zenodo["version"], cargo_version)
+        self.assertEqual(cff["license"], cargo_license)
+        self.assertEqual(zenodo["license"], cargo_license)
+        self.assertEqual(zenodo["title"], cff["title"])
+
+        # Authors parity between CITATION.cff and .zenodo.json
+        self.assertTrue(cff_authors, "CITATION.cff must list at least one author")
+        self.assertEqual(len(zenodo["creators"]), len(cff_authors))
+        for z_creator, c_author in zip(zenodo["creators"], cff_authors):
+            expected_name = f"{c_author['family-names']}, {c_author['given-names']}"
+            self.assertEqual(z_creator["name"], expected_name)
+            self.assertEqual(z_creator["affiliation"], c_author["affiliation"])
+
+        # Keywords parity between CITATION.cff and .zenodo.json
+        self.assertEqual(set(zenodo["keywords"]), set(cff_keywords))
+
+        # cgs-core public module count parity in .zenodo.json description
+        core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
+        pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+        self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
+
+        # Title & author parity with paper/paper.md frontmatter
+        paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
+        fm_m = re.match(r"^---\n(.*?)\n---\n", paper_text, re.DOTALL)
+        self.assertIsNotNone(fm_m, "paper/paper.md missing YAML frontmatter")
+        fm_scalars = _parse_cff_scalars(fm_m.group(1))
+        self.assertEqual(fm_scalars.get("title"), cff["title"])
+        for c_author in cff_authors:
+            full_name = f"{c_author['given-names']} {c_author['family-names']}"
+            self.assertIn(full_name, fm_m.group(1))
+
+    def test_joss_required_sections_present(self) -> None:
+        paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\u00b7", paper_text)
+        self.assertNotIn("\u2022", paper_text)
+
+        headings = [
+            m.group(1).strip().lower()
+            for m in re.finditer(r"^#\s+(.+)$", paper_text, re.MULTILINE)
+        ]
+        required_sections = (
+            "summary",
+            "statement of need",
+            "state of the field",
+            "software architecture and features",
+            "research impact",
+            "acknowledgements",
+            "references",
+        )
+        for section in required_sections:
+            self.assertIn(section, headings, f"paper/paper.md missing JOSS section '# {section.title()}'")
+
+    def test_paper_md_and_paper_bib_100_percent_integrity(self) -> None:
+        paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
+        bib_text = PAPER_BIB_PATH.read_text(encoding="utf-8")
+
+        # Global brace balance check on paper.bib
+        depth = 0
+        for idx, ch in enumerate(bib_text):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                self.assertGreaterEqual(depth, 0, f"Unmatched closing brace in paper.bib near byte {idx}")
+        self.assertEqual(depth, 0, f"Unbalanced braces in paper.bib (net depth {depth})")
+
+        entries = _split_bibtex_entries(bib_text)
+        self.assertGreater(len(entries), 0)
+
+        seen_keys: set[str] = set()
+        doi_re = re.compile(r"\bdoi\s*=\s*\{10\.\d{4,9}/[^}\s]+\}", re.IGNORECASE)
+        eprint_re = re.compile(r"\beprint\s*=\s*\{(?:ascl:\d{4}\.\d{3,4}|\d{4}\.\d{4,5}(?:v\d+)?)\}", re.IGNORECASE)
+        ads_re = re.compile(r"\burl\s*=\s*\{https?://(?:ui\.)?adsabs\.harvard\.edu/abs/[^}\s]+\}", re.IGNORECASE)
+
+        for entry_type, key, raw in entries:
+            self.assertNotIn(key, seen_keys, f"Duplicate BibTeX key: {key}")
+            seen_keys.add(key)
+
+            # Per-entry brace balance and mandatory fields
+            self.assertEqual(raw.count("{"), raw.count("}"), f"Unbalanced braces in BibTeX entry '{key}'")
+            self.assertTrue(raw.endswith("}"), f"BibTeX entry '{key}' does not terminate cleanly with '}}'")
+            for req_field in ("author", "title", "year"):
+                self.assertRegex(
+                    raw,
+                    rf"\b{req_field}\s*=\s*\{{",
+                    f"BibTeX entry '{key}' ({entry_type}) missing required field '{req_field}'",
+                )
+
+            # Every BibTeX entry must carry a valid DOI, arXiv/ASCL eprint, or ADS URL
+            has_valid_ref = bool(doi_re.search(raw) or eprint_re.search(raw) or ads_re.search(raw))
+            self.assertTrue(
+                has_valid_ref,
+                f"BibTeX entry '{key}' must include a valid DOI, arXiv/ASCL eprint, or ADS URL",
+            )
+
+        # Strip frontmatter, fenced code, and inline code from paper.md before extracting Pandoc citations
+        fm_m = re.match(r"^---\n.*?\n---\n(.*)$", paper_text, re.DOTALL)
+        self.assertIsNotNone(fm_m)
+        body = re.sub(r"```.*?```", "", fm_m.group(1), flags=re.DOTALL)
+        body = re.sub(r"`[^`]+`", "", body)
+        cited_keys = set(re.findall(r"(?<![A-Za-z0-9_.-])@([A-Za-z][A-Za-z0-9_:-]*)", body))
+
+        unresolved = sorted(cited_keys - seen_keys)
+        unused = sorted(seen_keys - cited_keys)
+        self.assertEqual(unresolved, [], f"Unresolved citations in paper.md: {unresolved}")
+        self.assertEqual(unused, [], f"Unused BibTeX entries in paper.bib: {unused}")
+
+
+if __name__ == "__main__":
+    unittest.main()
