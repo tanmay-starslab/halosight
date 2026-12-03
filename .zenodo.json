@@ -1,0 +1,60 @@
+{
+  "title": "HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations",
+  "version": "0.6.0",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "language": "eng",
+  "creators": [
+    {
+      "name": "Singh, Tanmay",
+      "affiliation": "School of Earth and Space Exploration, Arizona State University"
+    }
+  ],
+  "description": "HaloSight is a pure-Rust astrophysical compute engine (cgs-core, 137 public modules), modular Tokio/Axum HTTP and WebSocket workstation server (cgs-server), 28-subcommand headless CLI (cgs-cli), 38-tool MCP server, and zero-framework TypeScript/WebGL2/WebGPU plus Tauri 2.0 desktop observatory for interactive multi-scale 3D volumetric exploration and synthetic multi-messenger spectroscopy across 16 orders of magnitude. Without compile-time Python or C-extension dependencies, cgs-core unifies simulation-driven adaptive SVO LOD streaming, exact SALSA Voronoi sightline ray-stepping, embedded CLOUDY c17.03/FG11 4D ionization tables (with an approximate FG20 option), FP64 Weideman Voigt synthesis and Levenberg-Marquardt fitting, Bayesian MCMC and Skilling nested-sampling absorber inference, IGM Lyman-alpha forest and 21 cm EoR power spectra, FRB Macquart tomography, Lyman-alpha resonant MCRT, 3D MHD Fast-LIC, multi-band dust polarization and Zeeman diagnostics, spatially resolved SPS and mock JWST/HST/Rubin/Roman imaging, ALMA DSHARP/MAPS protoplanetary disk kinematics, supernova/kilonova/TDE/GRB multi-messenger modeling, pure-Rust Arrow IPC columnar catalog streams, tamper-evident .cgsproj.json reproducible project bundles, 46 Dual-Engine Astronomy Toolkits, and IVOA VOTable/SAMP interoperability across 11 hosted simulation suites (901 objects) and local cosmological snapshots.",
+  "keywords": [
+    "astrophysics",
+    "circumgalactic-medium",
+    "interstellar-medium",
+    "intracluster-medium",
+    "intergalactic-medium",
+    "cosmological-simulations",
+    "absorption-line-spectroscopy",
+    "voigt-profiles",
+    "cloudy",
+    "photoionization",
+    "bayesian-inference",
+    "voronoi-raytracing",
+    "fast-radio-bursts",
+    "lyman-alpha-radiative-transfer",
+    "mhd-turbulence",
+    "cosmic-rays",
+    "chemical-evolution",
+    "dust-polarization",
+    "protoplanetary-disks",
+    "kilonovae",
+    "gamma-ray-bursts",
+    "stellar-winds",
+    "exoplanets",
+    "neutron-stars",
+    "cosmic-microwave-background",
+    "galactic-dynamics",
+    "virtual-observatory",
+    "arrow-ipc",
+    "webgl2",
+    "rust"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/tanmay-starslab/halosight",
+      "relation": "isSupplementTo",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://github.com/tanmay-starslab/halosight/blob/main/paper/paper.md",
+      "relation": "isDocumentedBy",
+      "resource_type": "publication-article"
+    }
+  ],
+  "notes": "If you use HaloSight in your research, please cite this software and the accompanying JOSS/ApJS publication alongside the underlying simulation suites and CLOUDY photoionization tables documented in USEOFDATA.md."
+}
