@@ -54,10 +54,10 @@ function ensureWorkspaceBarStyles(): void {
       align-items: center;
       gap: 2px;
       padding: 2px;
-      border-radius: var(--radius-control, 9px);
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-hairline);
-      box-shadow: var(--specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.09));
+      border-radius: var(--radius-control, 8px);
+      background: transparent;
+      border: 1px solid transparent;
+      box-shadow: none;
     }
     .cgs-ws-tab-indicator {
       position: absolute;
@@ -66,13 +66,13 @@ function ensureWorkspaceBarStyles(): void {
       left: 0;
       border-radius: 7px;
       background: var(--bg-surface-2);
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), var(--specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.09));
+      box-shadow: none;
       pointer-events: none;
       z-index: 0;
       opacity: 0;
       transition:
-        transform 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
-        width 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+        transform 200ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+        width 200ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
         opacity 140ms ease;
     }
     [data-theme='light'] .cgs-ws-tab-indicator {

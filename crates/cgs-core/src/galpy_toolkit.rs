@@ -1106,10 +1106,11 @@ pub fn compute_staeckel_actions(
     let p_u0 = delta * (v_r * cosh_u * sin_v + v_z * sinh_u * cos_v);
     let p_v0 = delta * (v_r * sinh_u * cos_v - v_z * cosh_u * sin_v);
 
-    // Binney (2012) Staeckel fudge:
-    // U_eff(u) = sinh^2(u) * Phi(Delta sinh(u), 0)
+    // Binney (2012, MNRAS 426, 1324, Eqs. 7-8) Staeckel fudge:
+    // At the midplane v = pi/2, sinh^2(u) + sin^2(pi/2) = sinh^2(u) + 1 = cosh^2(u).
+    // U_eff(u) = (sinh^2(u) + 1) * Phi(Delta sinh(u), 0)
     // dPhi_v(v) = (sinh^2(u0) + sin^2(v)) * Phi(Delta sinh(u0) sin(v), Delta cosh(u0) cos(v))
-    //             - sinh^2(u0) * Phi(Delta sinh(u0), 0)
+    //             - (sinh^2(u0) + 1) * Phi(Delta sinh(u0), 0)
     let phi_u0_mid = axisymmetric_potential_rz(cfg, delta * sinh_u, 0.0);
     let chi_v = |v: f64| -> f64 {
         let sv = v.sin();
@@ -1117,7 +1118,7 @@ pub fn compute_staeckel_actions(
         let rv = delta * sinh_u * sv;
         let zv = delta * cosh_u * cv;
         (sinh2_u + sv * sv) * axisymmetric_potential_rz(cfg, rv.max(1.0e-5), zv)
-            - sinh2_u * phi_u0_mid
+            - (sinh2_u + 1.0) * phi_u0_mid
     };
 
     // Third integral I_3 from vertical momentum equation at (u0, v0):
@@ -1133,7 +1134,7 @@ pub fn compute_staeckel_actions(
         if su2 < 1.0e-12 {
             return -1.0e12;
         }
-        let u_eff = su2 * axisymmetric_potential_rz(cfg, delta * su, 0.0);
+        let u_eff = (su2 + 1.0) * axisymmetric_potential_rz(cfg, delta * su, 0.0);
         2.0 * d2 * (e_tot * su2 + i3 - u_eff - lz * lz / (2.0 * d2 * su2))
     };
     let pu_offset = p_u0 * p_u0 - raw_pu2(u0);
@@ -1483,13 +1484,14 @@ fn generate_fardal_stream(req: &GalpyToolkitRequest) -> Vec<StreamParticle> {
             .clamp(0.005, 0.35 * r_mag);
         let v_scale = omega * r_t;
 
-        // Release both leading (-1: inner L1, faster) and trailing (+1: outer L2, slower)
+        // Release both leading (-1: inner L1, lower angular momentum) and trailing (+1: outer L2, higher angular momentum)
         for &(sign, arm_label) in &[(-1.0_f64, "leading"), (1.0_f64, "trailing")] {
-            // Fardal+15 dimensionless offsets: k_r ~ 2.0, sigma_r ~ 0.5, k_vt ~ 0.3
+            // Fardal, Huang & Weinberg (2015, MNRAS 452, 301, Table 1):
+            // Partial corotation gives Delta v_perp the same sign as Delta r (- at L1, + at L2).
             let dr_off = sign * r_t * (2.0 + 0.5 * rng.normal()).clamp(0.5, 4.0);
             let dz_off = r_t * 0.5 * rng.normal();
             let dv_r = v_scale * 0.4 * rng.normal();
-            let dv_t = -sign * v_scale * (0.3 + 0.4 * rng.normal());
+            let dv_t = sign * v_scale * (0.3 + 0.4 * rng.normal());
             let dv_z = v_scale * 0.4 * rng.normal();
 
             let sp = [
@@ -2609,6 +2611,99 @@ mod tests {
         assert!(
             max_rel_e.is_finite() && max_rel_ej.is_finite() && max_rel_ej < 1e-4,
             "expected tight Jacobi conservation in barred axisymmetric potential, got max_rel_ej={max_rel_ej}"
+        );
+    }
+
+    #[test]
+    fn staeckel_radial_action_conserved_along_eccentric_orbit_binney12() {
+        // Binney (2012, MNRAS 426, 1324, Eqs. 7-8): using cosh^2(u) = sinh^2(u) + 1 at v = pi/2
+        // eliminates the u-dependent midplane metric bias and keeps J_R tightly conserved along an
+        // eccentric orbit in an axisymmetric Milky Way potential.
+        let cfg = PotentialConfig {
+            include_bar: false,
+            halo_qy: 1.0,
+            halo_qz: 1.0,
+            ..PotentialConfig::default()
+        };
+        let req = GalpyToolkitRequest {
+            potential: cfg.clone(),
+            initial: InitialPhaseSpace {
+                x_kpc: 8.0,
+                y_kpc: 0.0,
+                z_kpc: 0.3,
+                vx_kms: 45.0,
+                vy_kms: 205.0,
+                vz_kms: 20.0,
+            },
+            integrator: IntegratorKind::Leapfrog,
+            t_total_gyr: 1.5,
+            n_steps: 1500,
+            ..GalpyToolkitRequest::default()
+        };
+        let (pts, _, _, _, _, _, _) = integrate_orbit(&req);
+        let jrs: Vec<f64> = pts
+            .iter()
+            .step_by(30)
+            .map(|p| {
+                let (jr, _, _, _) = compute_staeckel_actions(
+                    &cfg,
+                    &InitialPhaseSpace {
+                        x_kpc: p.x_kpc,
+                        y_kpc: p.y_kpc,
+                        z_kpc: p.z_kpc,
+                        vx_kms: p.vx_kms,
+                        vy_kms: p.vy_kms,
+                        vz_kms: p.vz_kms,
+                    },
+                );
+                jr
+            })
+            .collect();
+        let mean_jr = jrs.iter().sum::<f64>() / jrs.len() as f64;
+        assert!(mean_jr > 10.0, "eccentric orbit must have nonzero J_R, got {mean_jr}");
+        let max_rel_spread = jrs
+            .iter()
+            .map(|&jr| (jr - mean_jr).abs() / mean_jr)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_rel_spread < 0.05,
+            "Staeckel J_R should be conserved to <5% along orbit, got max_rel_spread={max_rel_spread:.4} (mean={mean_jr:.2})"
+        );
+    }
+
+    #[test]
+    fn fardal15_tidal_stream_leading_and_trailing_energy_ordering() {
+        // Fardal, Huang & Weinberg (2015, MNRAS 452, 301, Table 1): partial corotation gives
+        // Delta v_perp the same sign as Delta r (- at inner L1 leading arm, + at outer L2 trailing
+        // arm), so leading-arm particles have lower L_z than the progenitor and trailing-arm
+        // particles have higher L_z.
+        let mut req = GalpyToolkitRequest::default();
+        req.potential.include_bar = false;
+        req.potential.halo_qy = 1.0;
+        req.stream.enabled = true;
+        req.stream.n_particles = 200;
+        req.stream.progenitor_mass_msun = 5.0e6;
+        req.t_total_gyr = 0.8;
+        req.n_steps = 800;
+
+        let particles = generate_fardal_stream(&req);
+        let prog_lz = req.initial.x_kpc * req.initial.vy_kms - req.initial.y_kpc * req.initial.vx_kms;
+        let mut lead_lz = Vec::new();
+        let mut trail_lz = Vec::new();
+        for p in &particles {
+            let lz = p.x_kpc * p.vy_kms - p.y_kpc * p.vx_kms;
+            if p.arm == "leading" {
+                lead_lz.push(lz);
+            } else if p.arm == "trailing" {
+                trail_lz.push(lz);
+            }
+        }
+        assert!(!lead_lz.is_empty() && !trail_lz.is_empty());
+        let mean_lead = lead_lz.iter().sum::<f64>() / lead_lz.len() as f64;
+        let mean_trail = trail_lz.iter().sum::<f64>() / trail_lz.len() as f64;
+        assert!(
+            mean_lead < prog_lz && mean_trail > prog_lz,
+            "Fardal+15 stream must have mean L_z(leading)={mean_lead:.1} < L_z(prog)={prog_lz:.1} < L_z(trailing)={mean_trail:.1}"
         );
     }
 }
