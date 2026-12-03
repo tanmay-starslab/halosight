@@ -520,3 +520,13 @@ def test_hdf5_mode_degrades_gracefully_without_h5py(tmp_path: Path, monkeypatch:
     assert "h5py" in captured.err
 
 
+def test_f09_compute_image_metrics_zero_peak_reference_does_not_raise() -> None:
+    ref = np.zeros((8, 8), dtype=np.float64)
+    cand = np.full((8, 8), 1.0e-3, dtype=np.float64)
+    metrics = bench.compute_image_metrics(ref, cand)
+    assert metrics["psnr_db"] is None
+    assert np.isfinite(metrics["rel_l2"])
+    assert np.isfinite(metrics["projected_flux_rel_err"])
+
+
+

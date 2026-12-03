@@ -80,13 +80,34 @@ pub fn attribute_tau(
     };
     let mut eval = CellTauEvaluator::new(ion, samples, cfg, v_lo, v_hi);
     let n = eval.pix.len();
-    let mut tau = vec![0.0; n];
-    let mut w_t = vec![0.0; n];
-    let mut w_nh = vec![0.0; n];
-    let mut w_z = vec![0.0; n];
-    let mut w_s = vec![0.0; n];
-    let mut t_cell = vec![0.0; n];
-    let mut cells = Vec::new();
+    if n == 0 {
+        return TauAttribution {
+            ion,
+            v_lo_kms: v_lo,
+            v_hi_kms: v_hi,
+            velocity_kms: Vec::new(),
+            tau: Vec::new(),
+            log_t: Vec::new(),
+            log_nh: Vec::new(),
+            log_z: Vec::new(),
+            s_kpc: Vec::new(),
+            tau_total: 0.0,
+            mean_log_t: None,
+            mean_log_nh: None,
+            mean_log_z: None,
+            mean_s_kpc: None,
+            num_contributing: 0,
+            cells: Vec::new(),
+        };
+    }
+
+    let mut tau = vec![0.0_f64; n];
+    let mut w_t = vec![0.0_f64; n];
+    let mut w_nh = vec![0.0_f64; n];
+    let mut w_z = vec![0.0_f64; n];
+    let mut w_s = vec![0.0_f64; n];
+    let mut t_cell = vec![0.0_f64; n];
+    let mut cells = Vec::with_capacity(samples.len().min(MAX_ATTRIBUTED_CELLS * 2));
 
     for cell in samples {
         if !eval.eval_cell_into(cell, &mut t_cell) {
@@ -96,22 +117,22 @@ pub fn attribute_tau(
         let log_t = cell.temp_k.max(1.0).log10();
         let log_nh = cell.nh_cm3.max(1e-30).log10();
         let log_z = cell.z_zsun.max(1e-10).log10();
-        let mut sum = 0.0;
-        for idx in 0..n {
-            let w = t_cell[idx];
+        let s_kpc = cell.s_kpc;
+        let mut sum = 0.0_f64;
+        for (idx, &w) in t_cell[..n].iter().enumerate() {
             if w != 0.0 {
                 tau[idx] += w;
                 w_t[idx] += w * log_t;
                 w_nh[idx] += w * log_nh;
                 w_z[idx] += w * log_z;
-                w_s[idx] += w * cell.s_kpc;
+                w_s[idx] += w * s_kpc;
                 sum += w;
             }
         }
         if sum > 0.0 {
             cells.push(CellTau {
                 cell_index: cell.cell_index,
-                s_kpc: cell.s_kpc,
+                s_kpc,
                 v_los_kms: cell.v_los_kms,
                 log_t,
                 log_nh,
@@ -122,19 +143,70 @@ pub fn attribute_tau(
         }
     }
 
-    let tau_total: f64 = tau.iter().sum();
-    let per_pixel = |w: &[f64]| -> Vec<Option<f64>> {
-        w.iter()
-            .zip(&tau)
-            .map(|(&x, &t)| (t > 0.0).then(|| x / t))
-            .collect()
+    // Fuse tau_total, all 4 per-pixel weighted means (with a single 1/tau reciprocal),
+    // and all 4 window-integrated weighted sums into one pass over 0..n.
+    let mut tau_total = 0.0_f64;
+    let mut sum_wt = 0.0_f64;
+    let mut sum_wnh = 0.0_f64;
+    let mut sum_wz = 0.0_f64;
+    let mut sum_ws = 0.0_f64;
+    let mut log_t = Vec::with_capacity(n);
+    let mut log_nh = Vec::with_capacity(n);
+    let mut log_z = Vec::with_capacity(n);
+    let mut s_kpc = Vec::with_capacity(n);
+    for idx in 0..n {
+        let t = tau[idx];
+        let wt = w_t[idx];
+        let wnh = w_nh[idx];
+        let wz = w_z[idx];
+        let ws = w_s[idx];
+        tau_total += t;
+        sum_wt += wt;
+        sum_wnh += wnh;
+        sum_wz += wz;
+        sum_ws += ws;
+        if t > 0.0 {
+            let inv_t = 1.0 / t;
+            log_t.push(Some(wt * inv_t));
+            log_nh.push(Some(wnh * inv_t));
+            log_z.push(Some(wz * inv_t));
+            s_kpc.push(Some(ws * inv_t));
+        } else {
+            log_t.push(None);
+            log_nh.push(None);
+            log_z.push(None);
+            s_kpc.push(None);
+        }
+    }
+
+    let (mean_log_t, mean_log_nh, mean_log_z, mean_s_kpc) = if tau_total > 0.0 {
+        let inv_tot = 1.0 / tau_total;
+        (
+            Some(sum_wt * inv_tot),
+            Some(sum_wnh * inv_tot),
+            Some(sum_wz * inv_tot),
+            Some(sum_ws * inv_tot),
+        )
+    } else {
+        (None, None, None, None)
     };
-    let mean = |w: &[f64]| (tau_total > 0.0).then(|| w.iter().sum::<f64>() / tau_total);
+
     let num_contributing = cells.len();
-    cells.sort_by(|a, b| b.tau_sum.total_cmp(&a.tau_sum));
-    cells.truncate(MAX_ATTRIBUTED_CELLS);
-    for c in &mut cells {
-        c.fraction = c.tau_sum / tau_total;
+    let cmp_desc = |a: &CellTau, b: &CellTau| {
+        b.tau_sum
+            .total_cmp(&a.tau_sum)
+            .then_with(|| a.cell_index.cmp(&b.cell_index))
+    };
+    if cells.len() > MAX_ATTRIBUTED_CELLS {
+        cells.select_nth_unstable_by(MAX_ATTRIBUTED_CELLS, cmp_desc);
+        cells.truncate(MAX_ATTRIBUTED_CELLS);
+    }
+    cells.sort_unstable_by(cmp_desc);
+    if tau_total > 0.0 {
+        let inv_tot = 1.0 / tau_total;
+        for c in &mut cells {
+            c.fraction = c.tau_sum * inv_tot;
+        }
     }
 
     TauAttribution {
@@ -142,14 +214,14 @@ pub fn attribute_tau(
         v_lo_kms: v_lo,
         v_hi_kms: v_hi,
         velocity_kms: eval.pix.iter().map(|&p| eval.grid[p]).collect(),
-        log_t: per_pixel(&w_t),
-        log_nh: per_pixel(&w_nh),
-        log_z: per_pixel(&w_z),
-        s_kpc: per_pixel(&w_s),
-        mean_log_t: mean(&w_t),
-        mean_log_nh: mean(&w_nh),
-        mean_log_z: mean(&w_z),
-        mean_s_kpc: mean(&w_s),
+        log_t,
+        log_nh,
+        log_z,
+        s_kpc,
+        mean_log_t,
+        mean_log_nh,
+        mean_log_z,
+        mean_s_kpc,
         tau,
         tau_total,
         num_contributing,
@@ -338,5 +410,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tau_attribution_wave103c_golden_parity() {
+        // 96 contributing cells (> MAX_ATTRIBUTED_CELLS = 64) to exercise partial-selection top-K
+        // and fused single-pass weighted mean normalization.
+        let ion = IonId::CIV;
+        let samples: Vec<RayCellSample> = (0..96usize)
+            .map(|i| {
+                let f = i as f64;
+                let s = -120.0 + f * 2.5;
+                let v = -180.0 + (i % 24) as f64 * 15.0;
+                let temp = 1.5e4 * (1.0 + (i % 7) as f64 * 2.2);
+                let nh = 1e-4 * (1.0 + (i % 5) as f64);
+                let n_ion = 1.5e-10 * (1.0 + ((i * 17) % 31) as f64);
+                let mut cell = slab(ion, 100 + i, s, v, temp, nh, n_ion);
+                cell.z_zsun = 0.05 + 0.02 * (i % 9) as f64;
+                cell
+            })
+            .collect();
+        let cfg = SynthesisConfig {
+            num_pixels: 161,
+            b_turb_kms: 8.0,
+            ..SynthesisConfig::default()
+        };
+
+        let got = attribute_tau(ion, &samples, &cfg, -220.0, 220.0);
+        assert_eq!(got.num_contributing, 96);
+        assert_eq!(got.cells.len(), MAX_ATTRIBUTED_CELLS);
+
+        // Reference unoptimized multi-pass computation using CellTauEvaluator directly.
+        let mut eval = CellTauEvaluator::new(ion, &samples, &cfg, -220.0, 220.0);
+        let n = eval.pix.len();
+        let mut ref_tau = vec![0.0_f64; n];
+        let mut ref_wt = vec![0.0_f64; n];
+        let mut ref_wnh = vec![0.0_f64; n];
+        let mut ref_wz = vec![0.0_f64; n];
+        let mut ref_ws = vec![0.0_f64; n];
+        let mut buf = vec![0.0_f64; n];
+        let mut ref_cells: Vec<(usize, f64)> = Vec::new();
+        for cell in &samples {
+            if !eval.eval_cell_into(cell, &mut buf) {
+                continue;
+            }
+            let lt = cell.temp_k.max(1.0).log10();
+            let lnh = cell.nh_cm3.max(1e-30).log10();
+            let lz = cell.z_zsun.max(1e-10).log10();
+            let mut sum = 0.0;
+            for i in 0..n {
+                let w = buf[i];
+                if w != 0.0 {
+                    ref_tau[i] += w;
+                    ref_wt[i] += w * lt;
+                    ref_wnh[i] += w * lnh;
+                    ref_wz[i] += w * lz;
+                    ref_ws[i] += w * cell.s_kpc;
+                    sum += w;
+                }
+            }
+            if sum > 0.0 {
+                ref_cells.push((cell.cell_index, sum));
+            }
+        }
+        let ref_tot: f64 = ref_tau.iter().sum();
+        assert!((got.tau_total - ref_tot).abs() <= 1e-12 * ref_tot.abs().max(1.0));
+        for i in 0..n {
+            assert!((got.tau[i] - ref_tau[i]).abs() <= 1e-12 * ref_tau[i].abs().max(1e-30));
+            if ref_tau[i] > 0.0 {
+                let check = |act: Option<f64>, num: f64, label: &str| {
+                    let exp = num / ref_tau[i];
+                    let v = act.unwrap();
+                    assert!(
+                        (v - exp).abs() <= 1e-12 * exp.abs().max(1.0),
+                        "{label}[{i}]: {v} vs {exp}"
+                    );
+                };
+                check(got.log_t[i], ref_wt[i], "log_t");
+                check(got.log_nh[i], ref_wnh[i], "log_nh");
+                check(got.log_z[i], ref_wz[i], "log_z");
+                check(got.s_kpc[i], ref_ws[i], "s_kpc");
+            }
+        }
+        let check_mean = |act: Option<f64>, arr: &[f64], label: &str| {
+            let exp = arr.iter().sum::<f64>() / ref_tot;
+            let v = act.unwrap();
+            assert!(
+                (v - exp).abs() <= 1e-12 * exp.abs().max(1.0),
+                "{label}: {v} vs {exp}"
+            );
+        };
+        check_mean(got.mean_log_t, &ref_wt, "mean_log_t");
+        check_mean(got.mean_log_nh, &ref_wnh, "mean_log_nh");
+        check_mean(got.mean_log_z, &ref_wz, "mean_log_z");
+        check_mean(got.mean_s_kpc, &ref_ws, "mean_s_kpc");
+
+        ref_cells.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ref_cells.truncate(MAX_ATTRIBUTED_CELLS);
+        for (act, &(exp_idx, exp_sum)) in got.cells.iter().zip(&ref_cells) {
+            assert_eq!(act.cell_index, exp_idx);
+            assert!((act.tau_sum - exp_sum).abs() <= 1e-12 * exp_sum.abs().max(1.0));
+            let exp_frac = exp_sum / ref_tot;
+            assert!((act.fraction - exp_frac).abs() <= 1e-12 * exp_frac.abs().max(1.0));
+        }
+
+        // Empty window short-circuit parity
+        let empty = attribute_tau(ion, &samples, &cfg, 5000.0, 5100.0);
+        assert!(empty.tau.is_empty() && empty.cells.is_empty() && empty.tau_total == 0.0);
     }
 }
