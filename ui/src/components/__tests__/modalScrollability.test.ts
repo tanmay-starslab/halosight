@@ -7,7 +7,7 @@ const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 
 
 describe('Global modal scrollability rules', () => {
   it('excludes .sim-modal-card from the global overflow: hidden modal card rule', () => {
-    const css = uiSrc('styles/studio.css');
+    const css = uiSrc('styles/lab-modal-scrollability.css');
     const hdf5 = uiSrc('components/Hdf5Modal.ts');
 
     // Hdf5Modal renders .sim-modal-card with both class="... -card" and role="dialog"
@@ -31,7 +31,7 @@ describe('Global modal scrollability rules', () => {
   });
 
   it('preserves vertical scrolling and viewport max-height on .sim-modal-card', () => {
-    const css = uiSrc('styles/studio.css');
+    const css = uiSrc('styles/lab-modal-scrollability.css');
     const globalSectionIdx = css.indexOf('/* ===== Global Lab Modal Scrollability & Zero Bottom Clipping ===== */');
     assert.ok(globalSectionIdx !== -1, 'Global modal scrollability CSS section missing');
     const globalSection = css.slice(globalSectionIdx);

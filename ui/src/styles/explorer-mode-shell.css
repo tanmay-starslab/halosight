@@ -1,0 +1,44 @@
+/* Full-Bleed Explorer Mode Shell — lazy-loaded by ExplorerHud.ts (Wave-108F) */
+
+[data-ui-mode='explorer']:not([data-popout='true']) .studio-shell {
+  grid-template-rows: 40px minmax(0, 1fr);
+}
+
+[data-ui-mode='explorer'] .top-header {
+  grid-template-columns: auto 1fr auto;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+[data-ui-mode='explorer'] .top-header [data-action='toggle-rail'],
+[data-ui-mode='explorer'] .top-header .menu-bar,
+[data-ui-mode='explorer'] .top-header .header-center,
+[data-ui-mode='explorer'] .top-header .header-breadcrumb,
+[data-ui-mode='explorer'] .top-header .segmented:not(.ui-mode-segmented),
+[data-ui-mode='explorer'] .top-header .header-pill-btn,
+[data-ui-mode='explorer'] .top-header [data-open-export],
+[data-ui-mode='explorer'] .top-header [data-action='open-settings'] {
+  display: none !important;
+}
+
+[data-ui-mode='explorer'] .top-header .header-right {
+  grid-column: 3;
+}
+
+[data-ui-mode='explorer'] .scale-rail,
+[data-ui-mode='explorer'] .status-bar,
+[data-ui-mode='explorer'] .split-divider,
+[data-ui-mode='explorer'] .split-workspace > .split-pane[data-pane='spectra'],
+[data-ui-mode='explorer'] .cgs-cam-preset-pill,
+[data-ui-mode='explorer'] .cgs-lod-hud,
+[data-ui-mode='explorer'] .perf-hud {
+  display: none !important;
+}
+
+[data-ui-mode='explorer'] .split-workspace > .split-pane[data-pane='3d'] {
+  display: flex !important;
+  flex: 1 1 100% !important;
+  width: 100% !important;
+  max-width: 100% !important;
+}

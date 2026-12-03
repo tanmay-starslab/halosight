@@ -1,4 +1,6 @@
 import '../styles/spectra-observatory.css';
+
+let spectraInspectorCssLoaded = false;
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   API_BASE,
@@ -4886,6 +4888,13 @@ export class SpectraPane {
       this.inspectorEl.hidden = true;
       if (!wasHidden) requestAnimationFrame(() => this.resize());
       return;
+    }
+
+    if (!spectraInspectorCssLoaded) {
+      spectraInspectorCssLoaded = true;
+      void import('../styles/spectra-inspector-bar.css').catch(() => {
+        spectraInspectorCssLoaded = false;
+      });
     }
 
     const st = store.get();

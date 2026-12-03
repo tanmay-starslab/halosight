@@ -72,6 +72,11 @@ const spectraCaliperOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles
 const detectabilityStripCss = readFileSync(resolve(process.cwd(), 'src/styles/detectability-strip.css'), 'utf8');
 const velocityStackXcorrCss = readFileSync(resolve(process.cwd(), 'src/styles/velocity-stack-xcorr.css'), 'utf8');
 const sightlineFinderPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/sightline-finder-popover.css'), 'utf8');
+const topHeaderMenuDropdownCss = readFileSync(resolve(process.cwd(), 'src/styles/top-header-menu-dropdown.css'), 'utf8');
+const spectraInspectorBarCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-inspector-bar.css'), 'utf8');
+const paletteCardShellCss = readFileSync(resolve(process.cwd(), 'src/styles/palette-card-shell.css'), 'utf8');
+const explorerModeShellCss = readFileSync(resolve(process.cwd(), 'src/styles/explorer-mode-shell.css'), 'utf8');
+const labModalScrollabilityCss = readFileSync(resolve(process.cwd(), 'src/styles/lab-modal-scrollability.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -153,6 +158,11 @@ const allModalCss = [
   detectabilityStripCss,
   velocityStackXcorrCss,
   sightlineFinderPopoverCss,
+  topHeaderMenuDropdownCss,
+  spectraInspectorBarCss,
+  paletteCardShellCss,
+  explorerModeShellCss,
+  labModalScrollabilityCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -933,20 +943,20 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Global modal scrollability rule must retain :not(.palette-backdrop) in studio.css
+    // Global modal scrollability rule must retain :not(.palette-backdrop) in lab-modal-scrollability.css
     assert.ok(
-      studioCss.includes('.modal-backdrop:not(.palette-backdrop)'),
-      'Expected global .modal-backdrop:not(.palette-backdrop) rule to remain in studio.css',
+      labModalScrollabilityCss.includes('.modal-backdrop:not(.palette-backdrop)'),
+      'Expected global .modal-backdrop:not(.palette-backdrop) rule in lab-modal-scrollability.css',
     );
     // Shared .palette-card shell (used by Hdf5Modal, HelpModal update dialog, and CommandPalette)
-    // must remain in studio.css so modals opened before CommandPalette stay styled
+    // is extracted to palette-card-shell.css and imported directly by all three lazy modals
     assert.ok(
-      studioCss.includes('.palette-card {'),
-      'Expected shared .palette-card shell rule to remain in studio.css',
+      paletteCardShellCss.includes('.palette-card {'),
+      'Expected shared .palette-card shell rule in palette-card-shell.css',
     );
     assert.ok(
-      studioCss.includes('.modal-backdrop.open .palette-card'),
-      'Expected shared .modal-backdrop.open .palette-card animation rule to remain in studio.css',
+      paletteCardShellCss.includes('.modal-backdrop.open .palette-card'),
+      'Expected shared .modal-backdrop.open .palette-card animation rule in palette-card-shell.css',
     );
     assert.ok(
       !commandPaletteCss.includes('.palette-card {'),
@@ -1522,6 +1532,81 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(
       studioCss.includes('.sightline-finder-popover:not(.open)'),
       'Expected .sightline-finder-popover:not(.open) closed-state guard to remain in studio.css',
+    );
+  });
+
+  it('keeps Wave-108F lazy overlay, modal-shell, and inspector stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const staticPairs: Array<[string, string, string, string]> = [
+      ['src/components/CommandPalette.ts', '../styles/palette-card-shell.css', paletteCardShellCss, '.palette-card'],
+      ['src/components/Hdf5Modal.ts', '../styles/palette-card-shell.css', paletteCardShellCss, '.palette-card'],
+      ['src/components/HelpModal.ts', '../styles/palette-card-shell.css', paletteCardShellCss, '.palette-card'],
+      ['src/components/ExplorerHud.ts', '../styles/explorer-mode-shell.css', explorerModeShellCss, "[data-ui-mode='explorer'] .top-header"],
+      ['src/components/AnalysisView.ts', '../styles/lab-modal-scrollability.css', labModalScrollabilityCss, '.modal-backdrop > .sim-modal-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of staticPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    const dynamicPairs: Array<[string, string, string, string]> = [
+      ['src/components/TopHeader.ts', '../styles/top-header-menu-dropdown.css', topHeaderMenuDropdownCss, '.menu-dropdown'],
+      ['src/components/SpectraPane.ts', '../styles/spectra-inspector-bar.css', spectraInspectorBarCss, '.spectra-inspector-bar'],
+      ['src/state/modalManager.ts', '../styles/lab-modal-scrollability.css', labModalScrollabilityCss, '.modal-backdrop > .sim-modal-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of dynamicPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import('${cssImport}')`),
+        `Expected ${componentRel} to dynamically import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Minimal closed/hidden FOUC guards must remain in studio.css so initial render has zero flash
+    assert.ok(
+      studioCss.includes('.menu-dropdown:not(.open)'),
+      'Expected .menu-dropdown:not(.open) closed-state guard to remain in studio.css',
+    );
+    assert.ok(
+      studioCss.includes('.spectra-inspector-bar[hidden]'),
+      'Expected .spectra-inspector-bar[hidden] hidden-state guard to remain in studio.css',
     );
   });
 });

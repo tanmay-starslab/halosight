@@ -1,3 +1,4 @@
+import '../styles/palette-card-shell.css';
 import '../styles/help-modal.css';
 import { API_BASE, checkForUpdates } from '../api/client';
 import { APP_VERSION } from '../data/catalog';

@@ -16,6 +16,15 @@ import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { WorkspaceBar } from './WorkspaceBar';
 
+let menuDropdownCssLoaded = false;
+function ensureMenuDropdownStyles(): void {
+  if (menuDropdownCssLoaded) return;
+  menuDropdownCssLoaded = true;
+  void import('../styles/top-header-menu-dropdown.css').catch(() => {
+    menuDropdownCssLoaded = false;
+  });
+}
+
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
 const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 18);
@@ -841,6 +850,9 @@ export class TopHeader {
   private setMenu(name: MenuName, playCloseSound = true): void {
     const wasOpen = this.openMenu !== null;
     this.openMenu = name;
+    if (name !== null) {
+      ensureMenuDropdownStyles();
+    }
     if (!wasOpen && name !== null) {
       uisfx.play('popover-open');
     } else if (wasOpen && name === null && playCloseSound) {
