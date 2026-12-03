@@ -913,20 +913,30 @@ impl SynchrotronRingPrecomp {
         }
 
         // Solve Compton Y parameter self-consistently (Sari & Esin 2001):
-        let half_pm2 = self.half_pm2;
-        let mut y = 0.0_f64;
-        for _ in 0..5 {
-            let one_p_y = 1.0 + y;
-            let nu_c_iter = nu_c_no_ic / (one_p_y * one_p_y);
-            let eta_c = if nu_c_iter <= nu_m {
-                1.0
-            } else {
-                (nu_m / nu_c_iter).powf(half_pm2).clamp(1.0e-6, 1.0)
-            };
-            let x = eta_c * self.ratio_eb;
-            let y_next = 2.0 * x / (1.0 + (1.0 + 4.0 * x).sqrt());
-            y = 0.5 * y + 0.5 * y_next.clamp(0.0, 40.0);
-        }
+        let y = if nu_c_no_ic <= nu_m {
+            // When nu_c_no_ic <= nu_m, nu_c_iter = nu_c_no_ic / (1 + y)^2 <= nu_m for all y >= 0,
+            // so eta_c == 1.0 and y_next is invariant across all 5 relaxation iterations.
+            let x = self.ratio_eb;
+            let y_next = (2.0 * x / (1.0 + (1.0 + 4.0 * x).sqrt())).clamp(0.0, 40.0);
+            y_next * (31.0 / 32.0)
+        } else {
+            let half_pm2 = self.half_pm2;
+            let base_ratio = nu_m / nu_c_no_ic;
+            let mut y_acc = 0.0_f64;
+            for _ in 0..5 {
+                let one_p_y = 1.0 + y_acc;
+                let ratio = base_ratio * (one_p_y * one_p_y);
+                let eta_c = if ratio >= 1.0 {
+                    1.0
+                } else {
+                    ratio.powf(half_pm2).clamp(1.0e-6, 1.0)
+                };
+                let x = eta_c * self.ratio_eb;
+                let y_next = 2.0 * x / (1.0 + (1.0 + 4.0 * x).sqrt());
+                y_acc = 0.5 * y_acc + 0.5 * y_next.clamp(0.0, 40.0);
+            }
+            y_acc
+        };
         let one_p_y = 1.0 + y;
         let nu_c = (nu_c_no_ic / (one_p_y * one_p_y)).max(1.0e6);
         let fast_cooling = nu_c < nu_m;
@@ -1076,23 +1086,27 @@ impl SynchrotronPatchPrecomp {
     fn eval_fnu_mjy(&self, nu_hz: f64) -> f64 {
         let nu = nu_hz.max(1.0e6);
         let x_a = nu * self.inv_nu_a;
+        let ln_xa = x_a.ln();
         let x_c = nu * self.inv_nu_c;
         let shape = match self.regime {
             SynchrotronRegime::SlowThickLowA { exp_mid } => {
                 let x_m = nu * self.inv_nu_m;
-                let low = (x_a.powf(Self::NEG_2S) + x_a.powf(Self::NEG_S_OVER_3)).powf(Self::INV_NEG_S);
+                let low = ((ln_xa * Self::NEG_2S).exp() + (ln_xa * Self::NEG_S_OVER_3).exp())
+                    .powf(Self::INV_NEG_S);
                 let mid_high = (1.0 + x_m.powf(exp_mid)).powf(Self::INV_NEG_S);
                 let cool = (1.0 + x_c.powf(Self::HALF_S)).powf(Self::INV_NEG_S);
                 low * mid_high * cool
             }
             SynchrotronRegime::SlowThickHighA { exp_hi_a } => {
-                let ssa = (x_a.powf(Self::NEG_25S) + x_a.powf(exp_hi_a)).powf(Self::INV_NEG_S);
+                let ssa = ((ln_xa * Self::NEG_25S).exp() + (ln_xa * exp_hi_a).exp())
+                    .powf(Self::INV_NEG_S);
                 let cool = (1.0 + x_c.powf(Self::HALF_S)).powf(Self::INV_NEG_S);
                 ssa * cool
             }
             SynchrotronRegime::FastLowA { exp_hi } => {
                 let x_m = nu * self.inv_nu_m;
-                let low = (x_a.powf(Self::NEG_2S) + x_a.powf(Self::NEG_S_OVER_3)).powf(Self::INV_NEG_S);
+                let low = ((ln_xa * Self::NEG_2S).exp() + (ln_xa * Self::NEG_S_OVER_3).exp())
+                    .powf(Self::INV_NEG_S);
                 let mid = (1.0 + x_c.powf(Self::FAST_MID_EXP)).powf(Self::INV_NEG_S);
                 let high = (1.0 + x_m.powf(exp_hi)).powf(Self::INV_NEG_S);
                 low * mid * high
@@ -1100,13 +1114,15 @@ impl SynchrotronPatchPrecomp {
             SynchrotronRegime::FastMidA { exp_hi } => {
                 let x_m = nu * self.inv_nu_m;
                 let low_c = (1.0 + x_c.powf(Self::NEG_HALF_S)).powf(Self::INV_S);
-                let ssa = (x_a.powf(Self::NEG_25S) + x_a.powf(Self::HALF_S)).powf(Self::INV_NEG_S);
+                let ssa = ((ln_xa * Self::NEG_25S).exp() + (ln_xa * Self::HALF_S).exp())
+                    .powf(Self::INV_NEG_S);
                 let high = (1.0 + x_m.powf(exp_hi)).powf(Self::INV_NEG_S);
                 low_c * ssa * high
             }
             SynchrotronRegime::FastHighA { exp_hi_a } => {
                 let low_c = (1.0 + x_c.powf(Self::NEG_HALF_S)).powf(Self::INV_S);
-                let ssa = (x_a.powf(Self::NEG_25S) + x_a.powf(exp_hi_a)).powf(Self::INV_NEG_S);
+                let ssa = ((ln_xa * Self::NEG_25S).exp() + (ln_xa * exp_hi_a).exp())
+                    .powf(Self::INV_NEG_S);
                 low_c * ssa
             }
         };
@@ -1120,37 +1136,69 @@ pub fn synchrotron_fnu_mjy(nu_hz: f64, st: &SynchrotronState, p: f64) -> f64 {
     SynchrotronPatchPrecomp::new(st, p).eval_fnu_mjy(nu_hz)
 }
 
+#[inline]
+fn ebl_z_coeff(z: f64) -> f64 {
+    if z <= 1.0e-4 {
+        0.0
+    } else {
+        0.75 * z.powf(1.25)
+    }
+}
+
+#[inline]
+fn ebl_optical_depth_with_z_coeff(nu_hz: f64, z_coeff: f64) -> f64 {
+    if z_coeff <= 0.0 {
+        return 0.0;
+    }
+    const INV_TEV_TO_HZ: f64 = 1.0 / TEV_TO_HZ;
+    const INV_018: f64 = 1.0 / 0.18;
+    let e_tev = nu_hz * INV_TEV_TO_HZ;
+    if e_tev <= 0.03 {
+        return 0.0;
+    }
+    let e_term = (e_tev * INV_018).powf(1.55);
+    (z_coeff * e_term).clamp(0.0, 60.0)
+}
+
 /// Parametric Extragalactic Background Light (EBL) optical depth $\tau_{\rm EBL}(\nu, z)$
 /// matching Gilmore+12 / Franceschini+08 across 30 GeV - 20 TeV.
 pub fn ebl_optical_depth(nu_hz: f64, z: f64) -> f64 {
-    let e_tev = nu_hz / TEV_TO_HZ;
-    if e_tev <= 0.03 || z <= 1.0e-4 {
-        return 0.0;
-    }
-    // Calibrated so:
-    // z = 0.151 (BOAT): tau(1 TeV) ~ 1.3, tau(10 TeV) ~ 10
-    // z = 0.4245 (190114C): tau(0.3 TeV) ~ 0.9, tau(1 TeV) ~ 4.8
-    let z_eff = z.powf(1.25);
-    let e_term = (e_tev / 0.18).powf(1.55);
-    (0.75 * z_eff * e_term).clamp(0.0, 60.0)
+    ebl_optical_depth_with_z_coeff(nu_hz, ebl_z_coeff(z))
 }
 
 /// Precomputed frequency-independent SSC parameters for a single synchrotron state.
 #[derive(Debug, Clone, Copy)]
 struct SscPatchPrecomp {
-    nu_low_ic: f64,
-    nu_peak_ic: f64,
-    nu_kn: f64,
-    alpha_low: f64,
+    inv_nu_low_ic: f64,
+    inv_nu_peak_ic: f64,
+    inv_nu_kn: f64,
     exp_mid: f64,
     exp_hi: f64,
-    inv_neg_s: f64,
     norm_scale: f64,
 }
 
 impl SscPatchPrecomp {
+    const S: f64 = 1.6;
+    const INV_NEG_S: f64 = -1.0 / Self::S;
+    // 2.0^(-1.0 / 1.6) = 2^(-0.625)
+    const TWO_POW_INV_NEG_S: f64 = 0.648_419_777_325_504_8;
+
     #[inline]
     fn new(st: &SynchrotronState, p: f64, z: f64) -> Option<Self> {
+        if st.compton_y < 1.0e-4 {
+            return None;
+        }
+        let syn_pre = SynchrotronPatchPrecomp::new(st, p);
+        Self::new_with_syn(st, &syn_pre, p, z)
+    }
+
+    #[inline]
+    fn new_with_syn(
+        st: &SynchrotronState,
+        syn_pre: &SynchrotronPatchPrecomp,
+        p: f64,
+        z: f64,
+    ) -> Option<Self> {
         if st.compton_y < 1.0e-4 {
             return None;
         }
@@ -1159,8 +1207,8 @@ impl SscPatchPrecomp {
         let nu_c_ic = (2.0 * st.gamma_c * st.gamma_c * st.nu_c_hz).clamp(1.0e18, 1.0e29);
         // Klein-Nishina cutoff energy: E_KN ~ Gamma * m_e c^2 * min(gamma_c, gamma_m) / (1+z)
         let gamma_kn = st.gamma_c.max(st.gamma_m).min(1.0e7);
-        let nu_kn = (st.gamma * gamma_kn * M_ELECTRON_G * C_CGS * C_CGS / (H_PLANCK_CGS * (1.0 + z)))
-            .clamp(1.0e24, 1.0e28);
+        const ME_C2_OVER_H: f64 = M_ELECTRON_G * C_CGS * C_CGS / H_PLANCK_CGS;
+        let nu_kn = (st.gamma * gamma_kn * ME_C2_OVER_H / (1.0 + z)).clamp(1.0e24, 1.0e28);
 
         // Peak synchrotron nu*F_nu occurs near nu_peak_syn = max(nu_m, nu_c) (slow) or nu_m (fast)
         let nu_peak_syn = if st.fast_cooling {
@@ -1168,38 +1216,38 @@ impl SscPatchPrecomp {
         } else {
             st.nu_c_hz.max(st.nu_m_hz)
         };
-        let f_peak_syn = synchrotron_fnu_mjy(nu_peak_syn, st, p);
+        let f_peak_syn = syn_pre.eval_fnu_mjy(nu_peak_syn);
         let nu_fnu_peak_syn = nu_peak_syn * f_peak_syn;
 
         // Peak SSC nu*F_nu ~ Y * (nu*F_nu)_peak_syn, peaking near nu_peak_ic = max(nu_m_ic, nu_c_ic)
         let nu_peak_ic = nu_m_ic.max(nu_c_ic).min(nu_kn * 1.5);
         let nu_low_ic = nu_m_ic.min(nu_c_ic).min(nu_peak_ic * 0.5);
 
-        let s = 1.6_f64;
-        let inv_neg_s = -1.0 / s;
+        let inv_nu_low_ic = 1.0 / nu_low_ic;
+        let inv_nu_peak_ic = 1.0 / nu_peak_ic;
+        let inv_nu_kn = 1.0 / nu_kn;
+
         let alpha_low = 1.0 / 3.0;
         let alpha_mid = if st.fast_cooling { -0.5 } else { -0.5 * (p - 1.0) };
         let alpha_hi = -0.5 * p;
-        let exp_mid = s * (alpha_low - alpha_mid);
-        let exp_hi = s * (alpha_mid - alpha_hi);
+        let exp_mid = Self::S * (alpha_low - alpha_mid);
+        let exp_hi = Self::S * (alpha_mid - alpha_hi);
 
         // Evaluate shape at peak to normalize nu * F_nu_peak_ic = Y * nu_fnu_peak_syn
-        let x_low_pk = nu_peak_ic / nu_low_ic;
-        let shape_pk = x_low_pk.powf(alpha_low)
-            * (1.0 + x_low_pk.powf(exp_mid)).powf(inv_neg_s)
-            * (2.0_f64).powf(inv_neg_s)
-            * (1.0 + (nu_peak_ic / nu_kn).powf(1.4)).recip();
+        let x_low_pk = nu_peak_ic * inv_nu_low_ic;
+        let shape_pk = x_low_pk.cbrt()
+            * (1.0 + x_low_pk.powf(exp_mid)).powf(Self::INV_NEG_S)
+            * Self::TWO_POW_INV_NEG_S
+            * (1.0 + (nu_peak_ic * inv_nu_kn).powf(1.4)).recip();
 
         let f_nu_peak_ic = (st.compton_y * nu_fnu_peak_syn / nu_peak_ic.max(1.0)).max(1.0e-35);
         let norm_scale = f_nu_peak_ic / shape_pk.max(1.0e-30);
         Some(Self {
-            nu_low_ic,
-            nu_peak_ic,
-            nu_kn,
-            alpha_low,
+            inv_nu_low_ic,
+            inv_nu_peak_ic,
+            inv_nu_kn,
             exp_mid,
             exp_hi,
-            inv_neg_s,
             norm_scale,
         })
     }
@@ -1207,12 +1255,12 @@ impl SscPatchPrecomp {
     #[inline]
     fn intrinsic_fnu_mjy(&self, nu_hz: f64) -> f64 {
         let nu = nu_hz.max(1.0e12);
-        let x_low = nu / self.nu_low_ic;
-        let x_hi = nu / self.nu_peak_ic;
-        let shape_raw = x_low.powf(self.alpha_low)
-            * (1.0 + x_low.powf(self.exp_mid)).powf(self.inv_neg_s)
-            * (1.0 + x_hi.powf(self.exp_hi)).powf(self.inv_neg_s);
-        let kn_cut = (1.0 + (nu / self.nu_kn).powf(1.4)).recip();
+        let x_low = nu * self.inv_nu_low_ic;
+        let x_hi = nu * self.inv_nu_peak_ic;
+        let shape_raw = x_low.cbrt()
+            * (1.0 + x_low.powf(self.exp_mid)).powf(Self::INV_NEG_S)
+            * (1.0 + x_hi.powf(self.exp_hi)).powf(Self::INV_NEG_S);
+        let kn_cut = (1.0 + (nu * self.inv_nu_kn).powf(1.4)).recip();
         (self.norm_scale * (shape_raw * kn_cut)).max(1.0e-35)
     }
 }
@@ -1298,13 +1346,15 @@ fn solve_eats_ratio(u: f64, medium: MediumKind) -> f64 {
 struct StructuredJetRing {
     d_omega: f64,
     syn_precomp: SynchrotronRingPrecomp,
-    one_minus_cos: Vec<f64>,
+    n_phi: usize,
+    one_minus_cos: [f64; 16],
 }
 
 struct StructuredJetGrid {
     medium_kind: MediumKind,
     electron_p: f64,
     redshift: f64,
+    ebl_z_coeff: f64,
     t_spread_opt: Option<f64>,
     spread_exp_pow: f64,
     rings: Vec<StructuredJetRing>,
@@ -1391,14 +1441,17 @@ impl StructuredJetGrid {
             let sin_t = th_mid.sin();
             let sin_half_dth = (0.5 * (th_mid - th_v)).sin();
             let sin_half_dth_sq = sin_half_dth * sin_half_dth;
-            let mut one_minus_cos = Vec::with_capacity(n_phi);
+            let mut one_minus_cos = [0.0_f64; 16];
             if axisymmetric {
-                one_minus_cos.push((2.0 * sin_half_dth_sq).clamp(0.0, 2.0));
+                one_minus_cos[0] = (2.0 * sin_half_dth_sq).clamp(0.0, 2.0);
             } else {
                 let sin_t_sin_v = sin_t * sin_v;
-                for &sh_phi_sq in sin_half_phi_sq.iter().take(n_phi) {
-                    one_minus_cos
-                        .push((2.0 * (sin_half_dth_sq + sin_t_sin_v * sh_phi_sq)).clamp(0.0, 2.0));
+                for (dst, &sh_phi_sq) in one_minus_cos
+                    .iter_mut()
+                    .zip(sin_half_phi_sq.iter())
+                    .take(n_phi)
+                {
+                    *dst = (2.0 * (sin_half_dth_sq + sin_t_sin_v * sh_phi_sq)).clamp(0.0, 2.0);
                 }
             }
 
@@ -1419,6 +1472,7 @@ impl StructuredJetGrid {
             rings.push(StructuredJetRing {
                 d_omega,
                 syn_precomp,
+                n_phi,
                 one_minus_cos,
             });
         }
@@ -1427,6 +1481,7 @@ impl StructuredJetGrid {
             medium_kind: req.medium_kind,
             electron_p: req.electron_p,
             redshift: req.redshift,
+            ebl_z_coeff: ebl_z_coeff(req.redshift),
             t_spread_opt,
             spread_exp_pow,
             rings,
@@ -1459,7 +1514,7 @@ impl StructuredJetGrid {
             let g_on_ref = ring.syn_precomp.gamma_at_time(t_obs_days);
             let two_g_on_sq = 2.0 * g_on_ref * g_on_ref;
 
-            for &one_minus_cos in &ring.one_minus_cos {
+            for &one_minus_cos in &ring.one_minus_cos[..ring.n_phi] {
                 // EATS: find on-axis equivalent time t_on for this patch
                 let u_eats = two_g_on_sq * one_minus_cos;
                 let x_eats = solve_eats_ratio(u_eats, self.medium_kind);
@@ -1488,7 +1543,7 @@ impl StructuredJetGrid {
 
                 let syn_pre = SynchrotronPatchPrecomp::new(&st, self.electron_p);
                 let ssc_pre = if has_high_freq {
-                    SscPatchPrecomp::new(&st, self.electron_p, self.redshift)
+                    SscPatchPrecomp::new_with_syn(&st, &syn_pre, self.electron_p, self.redshift)
                 } else {
                     None
                 };
@@ -1513,10 +1568,12 @@ impl StructuredJetGrid {
         // Apply cosmological EBL pair-production attenuation exp(-tau_EBL(nu_obs, z))
         // (Franceschini et al. 2008, A&A, 487, 837; Dominguez et al. 2011, MNRAS, 410, 2556)
         // strictly at observer-frame frequency nu_obs, independent of jet-patch Doppler factor.
-        for (k, &nu_obs) in freqs_hz.iter().enumerate() {
-            if nu_obs >= 1.0e21 {
-                let tau = ebl_optical_depth(nu_obs, self.redshift);
-                ssc_total[k] *= (-tau).exp();
+        if has_high_freq && self.ebl_z_coeff > 0.0 {
+            for (k, &nu_obs) in freqs_hz.iter().enumerate() {
+                if nu_obs >= 1.0e21 {
+                    let tau = ebl_optical_depth_with_z_coeff(nu_obs, self.ebl_z_coeff);
+                    ssc_total[k] *= (-tau).exp();
+                }
             }
         }
 
@@ -2065,11 +2122,15 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
         NU_GEV_1GEV,
         NU_VHE_1TEV,
     ];
-    let mut on_axis_req = req.clone();
-    on_axis_req.theta_v_deg = 0.0;
-
+    let is_on_axis = req.theta_v_deg.abs() < 1.0e-12;
     let jet_grid = StructuredJetGrid::new(&req, d_l_mpc);
-    let on_axis_grid = StructuredJetGrid::new(&on_axis_req, d_l_mpc);
+    let on_axis_grid = if is_on_axis {
+        None
+    } else {
+        let mut on_axis_req = req.clone();
+        on_axis_req.theta_v_deg = 0.0;
+        Some(StructuredJetGrid::new(&on_axis_req, d_l_mpc))
+    };
     let core_precomp = SynchrotronRingPrecomp::new(
         ek_iso,
         n_val,
@@ -2092,12 +2153,18 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
     let mut peak_radio_3ghz_mjy = 0.0_f64;
     let mut peak_xray_1kev_mjy = 0.0_f64;
 
+    let d_ln_t_lc = (5.0 * std::f64::consts::LN_10) / ((n_time - 1) as f64);
+    let ln_t_lc_0 = -2.0 * std::f64::consts::LN_10;
     for i in 0..n_time {
-        let log_t = -2.0 + (5.0 * (i as f64)) / ((n_time - 1) as f64);
-        let t_days = 10.0_f64.powf(log_t);
+        let t_days = (ln_t_lc_0 + (i as f64) * d_ln_t_lc).exp();
 
         jet_grid.integrate_into(t_days, &lc_freqs, &mut syn_buf, &mut ssc_buf);
-        on_axis_grid.integrate_into(t_days, &[NU_RADIO_3GHZ], &mut syn_on_buf, &mut ssc_on_buf);
+        let f_radio_on_axis_mjy = if let Some(ref oa_grid) = on_axis_grid {
+            oa_grid.integrate_into(t_days, &[NU_RADIO_3GHZ], &mut syn_on_buf, &mut ssc_on_buf);
+            syn_on_buf[0]
+        } else {
+            syn_buf[0]
+        };
         let st_core = core_precomp.eval(t_days);
 
         let f_gev = syn_buf[4] + ssc_buf[4];
@@ -2119,7 +2186,7 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
             f_xray_1kev_mjy: syn_buf[3],
             f_gev_1gev_mjy: f_gev,
             f_tev_1tev_mjy: f_tev,
-            f_radio_on_axis_mjy: syn_on_buf[0],
+            f_radio_on_axis_mjy,
             gamma_core: st_core.gamma,
             nu_a_hz: st_core.nu_a_hz,
             nu_m_hz: st_core.nu_m_hz,
@@ -2189,9 +2256,6 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
     // 3. Broadband Synchrotron + SSC SED at sed_epoch_days across 10^9 to 10^27 Hz (160 log points)
     let st_sed = core_precomp.eval(req.sed_epoch_days);
     let n_sed = 160usize;
-    let sed_freqs: Vec<f64> = (0..n_sed)
-        .map(|i| 10.0_f64.powf(9.0 + (18.0 * (i as f64)) / ((n_sed - 1) as f64)))
-        .collect();
 
     // Use structured-jet normalization ratio at optical r-band to scale the full SED consistently
     // for off-axis observers while preserving the exact spectral breaks & SSC/Synchrotron ratio!
@@ -2205,16 +2269,24 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
     let syn_opt_sph = syn_sed_pre.eval_fnu_mjy(NU_OPTICAL_R);
     let off_axis_sed_scale = (syn_buf[0] / syn_opt_sph.max(1.0e-35)).clamp(1.0e-9, 10.0);
 
-    let ssc_sed_pre = SscPatchPrecomp::new(&st_sed, req.electron_p, req.redshift);
+    let ssc_sed_pre = SscPatchPrecomp::new_with_syn(&st_sed, &syn_sed_pre, req.electron_p, req.redshift);
+    let z_coeff = ebl_z_coeff(req.redshift);
+    let ln_nu_0 = 9.0 * std::f64::consts::LN_10;
+    let d_ln_nu_sed = (18.0 * std::f64::consts::LN_10) / ((n_sed - 1) as f64);
     let mut sed = Vec::with_capacity(n_sed);
-    for &nu in &sed_freqs {
+    for i in 0..n_sed {
+        let nu = (ln_nu_0 + (i as f64) * d_ln_nu_sed).exp();
         let f_syn = (syn_sed_pre.eval_fnu_mjy(nu) * off_axis_sed_scale).max(1.0e-35);
         let (f_ssc_intr_raw, f_ssc_obs_raw, tau) = match ssc_sed_pre {
             Some(ref pre) => {
                 let nu_clamped = nu.max(1.0e12);
                 let intr = pre.intrinsic_fnu_mjy(nu_clamped);
-                let tau = ebl_optical_depth(nu_clamped, req.redshift);
-                let obs = (intr * (-tau).exp()).max(1.0e-35);
+                let tau = ebl_optical_depth_with_z_coeff(nu_clamped, z_coeff);
+                let obs = if tau > 0.0 {
+                    (intr * (-tau).exp()).max(1.0e-35)
+                } else {
+                    intr.max(1.0e-35)
+                };
                 (intr, obs, tau)
             }
             None => (1.0e-35, 1.0e-35, 0.0),
@@ -2222,16 +2294,17 @@ pub fn analyze_grb_afterglow(raw_req: &GrbAfterglowRequest) -> GrbAfterglowResul
         let f_ssc_intr = (f_ssc_intr_raw * off_axis_sed_scale).max(1.0e-35);
         let f_ssc_obs = (f_ssc_obs_raw * off_axis_sed_scale).max(1.0e-35);
         let f_tot = f_syn + f_ssc_obs;
+        let nu_mjy = nu * MJY_TO_CGS;
 
         sed.push(GrbSedPoint {
             freq_hz: nu,
             f_nu_syn_mjy: f_syn,
             f_nu_ssc_mjy: f_ssc_obs,
             f_nu_total_mjy: f_tot,
-            nu_fnu_syn_cgs: (nu * f_syn * MJY_TO_CGS).max(1.0e-40),
-            nu_fnu_ssc_intrinsic_cgs: (nu * f_ssc_intr * MJY_TO_CGS).max(1.0e-40),
-            nu_fnu_ssc_obs_cgs: (nu * f_ssc_obs * MJY_TO_CGS).max(1.0e-40),
-            nu_fnu_total_obs_cgs: (nu * f_tot * MJY_TO_CGS).max(1.0e-40),
+            nu_fnu_syn_cgs: (nu_mjy * f_syn).max(1.0e-40),
+            nu_fnu_ssc_intrinsic_cgs: (nu_mjy * f_ssc_intr).max(1.0e-40),
+            nu_fnu_ssc_obs_cgs: (nu_mjy * f_ssc_obs).max(1.0e-40),
+            nu_fnu_total_obs_cgs: (nu_mjy * f_tot).max(1.0e-40),
             ebl_tau: tau,
         });
     }
@@ -3172,5 +3245,52 @@ mod tests {
         assert!(csv.contains("t_days,f_radio_3ghz_mjy"));
         let tex = format_grb_apj_latex(&res);
         assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_batch60_grb_afterglow_golden_parity() {
+        // 1. Verify Compton-Y fast path (fast cooling) & slow cooling parity
+        for &(medium, t_days) in &[
+            (MediumKind::Ism, 0.005),
+            (MediumKind::Ism, 10.0),
+            (MediumKind::Wind, 0.02),
+            (MediumKind::Wind, 50.0),
+        ] {
+            let st = compute_synchrotron_state(1e53, 1.0, medium, 2.3, 0.1, 1e-3, 300.0, 0.42, 2380.0, t_days);
+            let syn_pre = SynchrotronPatchPrecomp::new(&st, 2.3);
+            let ssc_new = SscPatchPrecomp::new(&st, 2.3, 0.42);
+            let ssc_shared = SscPatchPrecomp::new_with_syn(&st, &syn_pre, 2.3, 0.42);
+            assert_eq!(ssc_new.is_some(), ssc_shared.is_some());
+            if let (Some(a), Some(b)) = (ssc_new, ssc_shared) {
+                for &nu in &[1e18, 1e22, 1e25, 1e27] {
+                    let fa = a.intrinsic_fnu_mjy(nu);
+                    let fb = b.intrinsic_fnu_mjy(nu);
+                    let rel = (fa - fb).abs() / fa.max(1e-35);
+                    assert!(rel <= 1e-12, "SSC shared syn_pre mismatch: rel={rel:.3e}");
+                }
+            }
+        }
+
+        // 2. Verify EBL hoisted z_coeff matches standalone ebl_optical_depth
+        for &z in &[0.0, 0.151, 0.4245, 1.8] {
+            let zc = ebl_z_coeff(z);
+            for &nu in &[1e23, 1e25, 2.4e26, 2.4e27] {
+                let a = ebl_optical_depth(nu, z);
+                let b = ebl_optical_depth_with_z_coeff(nu, zc);
+                assert!((a - b).abs() <= 1e-14 * a.max(1.0));
+            }
+        }
+
+        // 3. Verify on-axis fast path in analyze_grb_afterglow matches on-axis radio exactly
+        let mut req_on = GrbAfterglowRequest::from_preset(GrbPreset::Grb221009aBoat);
+        req_on.theta_v_deg = 0.0;
+        let res_on = analyze_grb_afterglow(&req_on);
+        assert_eq!(res_on.light_curves.len(), 80);
+        assert_eq!(res_on.sed.len(), 160);
+        for pt in &res_on.light_curves {
+            let rel = (pt.f_radio_3ghz_mjy - pt.f_radio_on_axis_mjy).abs()
+                / pt.f_radio_3ghz_mjy.max(1e-35);
+            assert!(rel <= 1e-12, "on-axis radio mismatch: rel={rel:.3e}");
+        }
     }
 }
