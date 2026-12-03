@@ -253,7 +253,7 @@ export function buildReproducibleScriptsForContext(
     '            print(f"{spec[\'label\']:12s}  logN={spec[\'log10_n_cm2\']:.2f}  EW={spec[\'ew_angstrom\']:.3f} A")',
     '',
     `    # 2. Active analysis view (${tabTitle}) radial profiles`,
-    `    profiles = cgs.radial_profiles(object_id=${pyObjectId}, scale=${pyScale}, suite=${pySuite}, n_bins=24)`,
+    `    profiles = cgs.radial_profiles(scale=${pyScale}, n_bins=24)`,
     '    print(f"Radial profile bins: {len(profiles.get(\'shells\', []))}")',
   ].join('\n');
 
@@ -346,7 +346,6 @@ export function buildPaperPackageRequestPayload(
     figureSvg?: string | null;
     figureTheme?: ExportTheme;
     activeToolkits?: string[];
-    ensembleLatex?: string | null;
     baseUrlOverride?: string;
   } = {},
 ): PaperPackagePayload {
@@ -401,9 +400,6 @@ export function buildPaperPackageRequestPayload(
   if (rows.length > 0) {
     payload.table_columns = columns;
     payload.table_rows = rows;
-  }
-  if (opts.ensembleLatex && opts.ensembleLatex.includes('\\begin{deluxetable')) {
-    payload.latex_table = opts.ensembleLatex;
   }
 
   return payload;
@@ -2571,20 +2567,9 @@ export class ExportModal {
         figurePngB64 = null;
       }
 
-      let ensembleLatex: string | null = null;
-      try {
-        const rows = typeof ctx.getCatalogRows === 'function' ? ctx.getCatalogRows() ?? [] : [];
-        if (rows.length > 0) {
-          ensembleLatex = this.computeEnsembleExport(ctx).latex;
-        }
-      } catch {
-        ensembleLatex = null;
-      }
-
       const payload = buildPaperPackageRequestPayload(ctx, {
         figurePngB64,
         figureTheme: this.figureTheme,
-        ensembleLatex,
       });
 
       const res = await fetch(`${API_BASE}/api/export/paper-package`, {

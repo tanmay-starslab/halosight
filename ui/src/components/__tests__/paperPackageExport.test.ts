@@ -63,14 +63,12 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
     assert.ok(darkSvg.includes('fill="#0b0e14"'), 'dark theme must use dark background');
   });
 
-  it('buildPaperPackageRequestPayload assembles metadata, tables, citations, script, and provenance', () => {
+  it('buildPaperPackageRequestPayload assembles metadata, aligned tables, citations, runnable script, and provenance', () => {
     const ctx = makeMockContext();
-    const sampleLatex = '\\begin{deluxetable*}{lr}\n\\startdata\nA & 1 \\\\\n\\enddata\n\\end{deluxetable*}';
     const payload = buildPaperPackageRequestPayload(ctx, {
       figurePngB64: 'data:image/png;base64,iVBORw0KGgo=',
       figureTheme: 'light',
       activeToolkits: ['voigtfit', 'cloudy', 'voigtfit'],
-      ensembleLatex: sampleLatex,
       baseUrlOverride: 'http://127.0.0.1:8790',
     });
 
@@ -88,10 +86,22 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
     assert.ok(payload.figure_svg?.includes('<svg'));
     assert.deepEqual(payload.table_columns, ['ray_id', 'b_kpc', 'logN_OVI']);
     assert.equal(payload.table_rows?.length, 2);
-    assert.equal(payload.latex_table, sampleLatex);
+    assert.equal(
+      payload.latex_table,
+      undefined,
+      'must let server generate tables/table1.tex from table_rows so LaTeX and data.csv stay aligned',
+    );
     assert.ok(payload.citations_bibtex.includes('@'), 'must include BibTeX entries');
     assert.deepEqual(payload.active_toolkits, ['cloudy', 'voigtfit']);
     assert.ok(payload.reproduce_script.includes('from cgs_client import CgsClient'));
+    assert.ok(
+      payload.reproduce_script.includes('cgs.radial_profiles(scale="CGM", n_bins=24)'),
+      'radial_profiles call must only pass supported CgsClient.radial_profiles kwargs',
+    );
+    assert.ok(
+      !/radial_profiles\([^)]*(?:object_id|suite)=/.test(payload.reproduce_script),
+      'radial_profiles must not pass unsupported object_id or suite kwargs',
+    );
     assert.deepEqual(payload.session_metadata, { schemaVersion: 1, splitRatio: 0.42 });
   });
 
