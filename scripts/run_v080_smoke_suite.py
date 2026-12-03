@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+"""Wave 104A Deterministic v0.8.0 Release Verification Smoke Suite for HaloSight.
+
+Runs deterministic offline release verification checks and optional live HTTP
+server probes against a running HaloSight instance, emitting a structured JSON
+report and exiting 0 if and only if every executed check passes.
+
+Offline checks (always run):
+  1. ui_invariants: executes `scripts/audit_ui_invariants.py --root <root>` and
+     verifies exit code 0.
+  2. cgssplt1_moment_conservation: runs a fast deterministic synthetic
+     Astro-3DGS `CGSSPLT1` benchmark via `scripts/benchmark_astro_3dgs.py` and
+     verifies exact float64 0th/1st/2nd moment conservation (<= 1e-12) and
+     `CGSSPLT1` 64-byte round-trip mass conservation (<= 1e-12 f64).
+  3. release_docs_and_paper: verifies `CHANGELOG.md` presence and Keep-a-Changelog
+     structure, and validates `paper/ac_astro3dgs/` manuscript assets when present.
+  4. astro_3dgs_scientific_boundary: statically verifies HaloSight's strict
+     Astro-3DGS scientific boundary (training-free 3D & 2D rendering ONLY;
+     1D QSO absorption spectroscopy never routed through splat modules/endpoints).
+
+Optional live checks (ONLY when `--base-url <url>` is explicitly passed):
+  5. live_api_health: `GET /api/health` (HTTP 200 + JSON object)
+  6. live_docs: `GET /docs/` (HTTP 200 + non-empty body)
+  7. live_splats_status: `GET /api/splats/status` (HTTP 200 + JSON object)
+
+Usage:
+  python3 scripts/run_v080_smoke_suite.py --offline
+  python3 scripts/run_v080_smoke_suite.py --offline --json-out /tmp/v080-smoke.json
+  python3 scripts/run_v080_smoke_suite.py --base-url http://127.0.0.1:8790
+
+Exit codes:
+  0  All executed checks passed.
+  1  One or more checks failed.
+  2  Invalid CLI arguments or configuration.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import importlib.util
+import io
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+import tokenize
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCHEMA_VERSION = "v0.8.0-smoke-v1"
+RELEASE_TAG = "v0.8.0"
+
+DEFAULT_TIMEOUT_SECONDS = 5.0
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
+MOMENT_CONSERVATION_F64_TOL = 1.0e-12
+
+QUICK_BENCH_COUNTS: Tuple[int, ...] = (512,)
+QUICK_BENCH_RATIOS: Tuple[float, ...] = (1.0, 4.0, 16.0)
+QUICK_BENCH_GRID_SIZE = 32
+QUICK_BENCH_SEED = 42
+
+# 1D absorption spectroscopy & QSO sightline modules that MUST remain 100% on
+# native simulation particles / Voronoi cells (never routed through Astro-3DGS).
+SPECTROSCOPY_1D_FILES: Tuple[str, ...] = (
+    "crates/cgs-core/src/raycast.rs",
+    "crates/cgs-core/src/absorbers.rs",
+    "crates/cgs-core/src/voigt.rs",
+    "crates/cgs-core/src/voigt_fit.rs",
+    "crates/cgs-core/src/bayesian_absorber.rs",
+    "crates/cgs-server/src/routes_spectra.rs",
+    "crates/cgs-server/src/tng_spectra.rs",
+    "crates/cgs-server/src/upstream_spec_api.rs",
+    "crates/cgs-server/src/voigt_api.rs",
+    "crates/cgs-server/src/voigtfit_toolkit_api.rs",
+    "scripts/tng_spectra_bridge.py",
+    "scripts/upstream_spec_worker.py",
+)
+
+# Astro-3DGS modules that MUST stay strictly scoped to 3D/2D rendering & streaming.
+SPLAT_MODULE_FILES: Tuple[str, ...] = (
+    "crates/cgs-core/src/gaussian_splat.rs",
+    "crates/cgs-server/src/splats_api.rs",
+)
+
+FORBIDDEN_SPLAT_IN_1D_RE = re.compile(
+    r"(?:\b(?:gaussian_splat|splats_api|CGSSPLT1|AstroGaussianSplat|"
+    r"read_splat_pack|write_splat_pack|SplatHierarchy)\b|/api/splats\b)"
+)
+
+FORBIDDEN_1D_IN_SPLAT_RE = re.compile(
+    r"(?:\b(?:routes_spectra|voigt_api|tng_spectra|upstream_spec_api|"
+    r"synthesize_spectrum|raycast)\b|/api/(?:spectrum|spectra|sightline)\b)"
+)
+
+ROUTE_DECL_RE = re.compile(
+    r"""\.route\(\s*"([^"]+)"\s*,\s*([^)]+)\)"""
+)
+
+PAPER_AC_EXPECTED_FILES: Tuple[str, ...] = (
+    "manuscript.tex",
+    "references.bib",
+    "README.md",
+)
+
+LIVE_ENDPOINTS: Tuple[Tuple[str, str, bool], ...] = (
+    # (check_name, path, expect_json_object)
+    ("live_api_health", "/api/health", True),
+    ("live_docs", "/docs/", False),
+    ("live_splats_status", "/api/splats/status", True),
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class SmokeCheckResult:
+    """Structured result for one verification check."""
+
+    name: str
+    category: str
+    ok: bool
+    duration_ms: float
+    detail: str
+    data: Dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "name": self.name,
+            "category": self.category,
+            "ok": self.ok,
+            "duration_ms": round(self.duration_ms, 3),
+            "detail": self.detail,
+            "data": self.data,
+        }
+
+
+def validate_base_url(raw_url: str) -> str:
+    """Validate an explicit `--base-url` (http:// or https:// with a host)."""
+    if not isinstance(raw_url, str):
+        raise ValueError(f"Invalid --base-url {raw_url!r}: expected string")
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("Invalid --base-url: URL must not be empty")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.netloc
+        or not parsed.hostname
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ValueError(
+            f"Invalid --base-url {raw_url!r}: expected http(s)://host[:port]"
+        )
+    return cleaned.rstrip("/")
+
+
+def _strip_rust_comments_keep_strings(text: str) -> str:
+    """Strip Rust // and nested /* ... */ comments while preserving string literals."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            elif ch == "\n":
+                out.append("\n")
+                i += 1
+            else:
+                i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth += 1
+            i += 2
+            continue
+        if ch == "'":
+            # Handle Rust char literals such as '"' or '\'' without entering string mode.
+            if i + 2 < n and text[i + 1] != "\\" and text[i + 2] == "'":
+                out.append(text[i : i + 3])
+                i += 3
+                continue
+            if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                out.append(text[i : i + 4])
+                i += 4
+                continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_python_comments_keep_strings(text: str) -> str:
+    """Strip Python # comments while preserving strings and line numbers."""
+    try:
+        lines = text.splitlines(keepends=True)
+        comment_spans: List[Tuple[int, int, int]] = []
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                comment_spans.append((tok.start[0], tok.start[1], tok.end[1]))
+        for lineno, start_col, end_col in comment_spans:
+            idx = lineno - 1
+            if 0 <= idx < len(lines):
+                line = lines[idx]
+                lines[idx] = line[:start_col] + (" " * (end_col - start_col)) + line[end_col:]
+        return "".join(lines)
+    except (tokenize.TokenError, IndentationError):
+        lines_out: List[str] = []
+        for line in text.splitlines():
+            out: List[str] = []
+            i = 0
+            n = len(line)
+            in_quote: Optional[str] = None
+            while i < n:
+                ch = line[i]
+                if in_quote is not None:
+                    out.append(ch)
+                    if ch == "\\" and i + 1 < n:
+                        out.append(line[i + 1])
+                        i += 2
+                        continue
+                    if ch == in_quote:
+                        in_quote = None
+                    i += 1
+                    continue
+                if ch in ("'", '"'):
+                    in_quote = ch
+                    out.append(ch)
+                    i += 1
+                    continue
+                if ch == "#":
+                    break
+                out.append(ch)
+                i += 1
+            lines_out.append("".join(out))
+        return "\n".join(lines_out)
+
+
+def check_ui_invariants(root: Path, timeout_s: float = 60.0) -> SmokeCheckResult:
+    """Run `scripts/audit_ui_invariants.py --root <root>` and verify exit 0."""
+    t0 = time.perf_counter()
+    script_path = root / "scripts" / "audit_ui_invariants.py"
+    if not script_path.is_file():
+        return SmokeCheckResult(
+            name="ui_invariants",
+            category="offline",
+            ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"Missing audit script: {script_path}",
+            data={"script": str(script_path), "returncode": None},
+        )
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--root", str(root)],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return SmokeCheckResult(
+            name="ui_invariants",
+            category="offline",
+            ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"Failed executing audit_ui_invariants.py: {exc}",
+            data={"script": str(script_path), "returncode": None},
+        )
+
+    ok = proc.returncode == 0
+    summary_line = ""
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            summary_line = stripped
+            break
+    if not summary_line and proc.stderr.strip():
+        summary_line = proc.stderr.strip().splitlines()[-1]
+    detail = (
+        summary_line
+        if summary_line
+        else f"audit_ui_invariants.py exited with code {proc.returncode}"
+    )
+    return SmokeCheckResult(
+        name="ui_invariants",
+        category="offline",
+        ok=ok,
+        duration_ms=(time.perf_counter() - t0) * 1000.0,
+        detail=detail,
+        data={
+            "script": "scripts/audit_ui_invariants.py",
+            "returncode": proc.returncode,
+        },
+    )
+
+
+def _load_benchmark_module(root: Path) -> Any:
+    """Dynamically load `scripts/benchmark_astro_3dgs.py` from `root`."""
+    bench_path = root / "scripts" / "benchmark_astro_3dgs.py"
+    if not bench_path.is_file():
+        raise FileNotFoundError(f"Missing benchmark script: {bench_path}")
+    module_name = f"_v080_smoke_bench_{abs(hash(str(bench_path.resolve())))}"
+    spec = importlib.util.spec_from_file_location(module_name, str(bench_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not create module spec for {bench_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(module_name, None)
+    return module
+
+
+def check_cgssplt1_moment_conservation(
+    root: Path,
+    counts: Sequence[int] = QUICK_BENCH_COUNTS,
+    ratios: Sequence[float] = QUICK_BENCH_RATIOS,
+    grid_size: int = QUICK_BENCH_GRID_SIZE,
+    seed: int = QUICK_BENCH_SEED,
+    f64_tol: float = MOMENT_CONSERVATION_F64_TOL,
+) -> SmokeCheckResult:
+    """Validate synthetic quick CGSSPLT1 benchmark moment conservation (<= 1e-12 f64)."""
+    t0 = time.perf_counter()
+    try:
+        bench = _load_benchmark_module(root)
+        report = bench.run_benchmark(
+            counts=counts,
+            ratios=ratios,
+            grid_size=grid_size,
+            seed=seed,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return SmokeCheckResult(
+            name="cgssplt1_moment_conservation",
+            category="offline",
+            ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"Benchmark execution failed: {exc}",
+            data={"tolerance_f64": f64_tol},
+        )
+
+    summary = report.get("summary", {})
+    max_moment_rel_err = float(summary.get("max_moment_rel_err", math.inf))
+    cgssplt1_max_mass_rel_err = float(
+        summary.get("cgssplt1_max_mass_rel_err", math.inf)
+    )
+    cgssplt1_max_f32_err = float(
+        summary.get("cgssplt1_max_f32_moment_rel_err", math.inf)
+    )
+    moment_passed = bool(summary.get("moment_conservation_passed", False))
+    roundtrip_passed = bool(summary.get("cgssplt1_roundtrip_passed", False))
+
+    ok = (
+        math.isfinite(max_moment_rel_err)
+        and math.isfinite(cgssplt1_max_mass_rel_err)
+        and max_moment_rel_err <= f64_tol
+        and cgssplt1_max_mass_rel_err <= f64_tol
+        and moment_passed
+        and roundtrip_passed
+    )
+    detail = (
+        f"f64 max_moment_rel_err={max_moment_rel_err:.2e}, "
+        f"cgssplt1_f64_mass_err={cgssplt1_max_mass_rel_err:.2e} "
+        f"(tol <= {f64_tol:.0e}), "
+        f"cgssplt1_f32_err={cgssplt1_max_f32_err:.2e}"
+    )
+    return SmokeCheckResult(
+        name="cgssplt1_moment_conservation",
+        category="offline",
+        ok=ok,
+        duration_ms=(time.perf_counter() - t0) * 1000.0,
+        detail=detail,
+        data={
+            "schema_version": report.get("schema_version"),
+            "counts": list(counts),
+            "ratios": list(ratios),
+            "grid_size": grid_size,
+            "seed": seed,
+            "tolerance_f64": f64_tol,
+            "max_moment_rel_err": max_moment_rel_err,
+            "cgssplt1_max_mass_rel_err": cgssplt1_max_mass_rel_err,
+            "cgssplt1_max_f32_moment_rel_err": cgssplt1_max_f32_err,
+            "moment_conservation_passed": moment_passed,
+            "cgssplt1_roundtrip_passed": roundtrip_passed,
+        },
+    )
+
+
+def check_release_docs_and_paper(root: Path) -> SmokeCheckResult:
+    """Validate CHANGELOG.md and optional paper/ac_astro3dgs/ presence & integrity."""
+    t0 = time.perf_counter()
+    issues: List[str] = []
+
+    changelog_path = root / "CHANGELOG.md"
+    changelog_ok = False
+    changelog_bytes = 0
+    if not changelog_path.is_file():
+        issues.append("CHANGELOG.md is missing")
+    else:
+        text = changelog_path.read_text(encoding="utf-8", errors="replace")
+        changelog_bytes = len(text.encode("utf-8"))
+        if not text.strip():
+            issues.append("CHANGELOG.md is empty")
+        elif "# Changelog" not in text or "## [" not in text:
+            issues.append(
+                "CHANGELOG.md missing expected Keep-a-Changelog headings ('# Changelog' and '## [')"
+            )
+        else:
+            changelog_ok = True
+
+    paper_dir = root / "paper" / "ac_astro3dgs"
+    paper_present = paper_dir.is_dir()
+    paper_files: Dict[str, int] = {}
+    if paper_present:
+        for fname in PAPER_AC_EXPECTED_FILES:
+            fpath = paper_dir / fname
+            if not fpath.is_file():
+                issues.append(f"paper/ac_astro3dgs/{fname} is missing")
+            else:
+                size = fpath.stat().st_size
+                paper_files[fname] = size
+                if size == 0:
+                    issues.append(f"paper/ac_astro3dgs/{fname} is empty")
+
+    ok = len(issues) == 0
+    if ok:
+        if paper_present:
+            detail = (
+                f"CHANGELOG.md valid ({changelog_bytes} B); "
+                f"paper/ac_astro3dgs/ present ({len(paper_files)} files validated)"
+            )
+        else:
+            detail = (
+                f"CHANGELOG.md valid ({changelog_bytes} B); "
+                "paper/ac_astro3dgs/ not present (optional)"
+            )
+    else:
+        detail = "; ".join(issues)
+
+    return SmokeCheckResult(
+        name="release_docs_and_paper",
+        category="offline",
+        ok=ok,
+        duration_ms=(time.perf_counter() - t0) * 1000.0,
+        detail=detail,
+        data={
+            "changelog_ok": changelog_ok,
+            "changelog_bytes": changelog_bytes,
+            "paper_ac_astro3dgs_present": paper_present,
+            "paper_ac_astro3dgs_files": paper_files,
+            "issues": issues,
+        },
+    )
+
+
+def check_astro_3dgs_scientific_boundary(root: Path) -> SmokeCheckResult:
+    """Verify strict Astro-3DGS scientific boundary (no 1D spectroscopy via splats)."""
+    t0 = time.perf_counter()
+    violations: List[str] = []
+    checked_1d_files = 0
+    checked_splat_files = 0
+
+    for rel in SPECTROSCOPY_1D_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        checked_1d_files += 1
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        code = (
+            _strip_rust_comments_keep_strings(raw)
+            if path.suffix == ".rs"
+            else _strip_python_comments_keep_strings(raw)
+        )
+        for lineno, line in enumerate(code.splitlines(), 1):
+            match = FORBIDDEN_SPLAT_IN_1D_RE.search(line)
+            if match:
+                violations.append(
+                    f"{rel}:{lineno}: 1D spectroscopy file references splat symbol/route '{match.group(0)}'"
+                )
+
+    for rel in SPLAT_MODULE_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        checked_splat_files += 1
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        code = _strip_rust_comments_keep_strings(raw)
+        for lineno, line in enumerate(code.splitlines(), 1):
+            match = FORBIDDEN_1D_IN_SPLAT_RE.search(line)
+            if match:
+                violations.append(
+                    f"{rel}:{lineno}: Astro-3DGS splat module references 1D spectroscopy '{match.group(0)}'"
+                )
+
+    server_lib = root / "crates" / "cgs-server" / "src" / "lib.rs"
+    splat_routes_found: List[str] = []
+    if server_lib.is_file():
+        code = _strip_rust_comments_keep_strings(
+            server_lib.read_text(encoding="utf-8", errors="replace")
+        )
+        for match in ROUTE_DECL_RE.finditer(code):
+            route_path = match.group(1)
+            handler_expr = match.group(2)
+            if route_path.startswith("/api/splats"):
+                splat_routes_found.append(route_path)
+                if "splats_api::" not in handler_expr:
+                    violations.append(
+                        f"crates/cgs-server/src/lib.rs: route '{route_path}' does not dispatch to splats_api"
+                    )
+            if (
+                route_path.startswith("/api/spectrum")
+                or route_path.startswith("/api/spectra")
+                or route_path.startswith("/api/sightline")
+            ) and "splats_api" in handler_expr:
+                violations.append(
+                    f"crates/cgs-server/src/lib.rs: 1D spectroscopy route '{route_path}' routed through splats_api"
+                )
+
+    if checked_1d_files == 0 and checked_splat_files == 0:
+        violations.append(
+            "No Rust/Python spectroscopy or Astro-3DGS source files found under repository root"
+        )
+
+    ok = len(violations) == 0
+    detail = (
+        f"Boundary intact (checked {checked_1d_files} 1D spectroscopy files, "
+        f"{checked_splat_files} Astro-3DGS files, {len(splat_routes_found)} splat routes)"
+        if ok
+        else f"{len(violations)} boundary violation(s): {violations[0]}"
+    )
+    return SmokeCheckResult(
+        name="astro_3dgs_scientific_boundary",
+        category="offline",
+        ok=ok,
+        duration_ms=(time.perf_counter() - t0) * 1000.0,
+        detail=detail,
+        data={
+            "checked_1d_files": checked_1d_files,
+            "checked_splat_files": checked_splat_files,
+            "splat_routes": splat_routes_found,
+            "violations": violations,
+        },
+    )
+
+
+def _is_loopback_host(hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    lowered = hostname.lower()
+    return lowered in ("localhost", "127.0.0.1", "::1") or lowered.startswith("127.")
+
+
+def probe_live_endpoint(
+    base_url: str,
+    check_name: str,
+    path: str,
+    expect_json_object: bool,
+    timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
+) -> SmokeCheckResult:
+    """Probe a single live HTTP endpoint with a short timeout and clean status reporting."""
+    url = f"{base_url}{path}"
+    parsed = urllib.parse.urlsplit(url)
+    headers = {
+        "Accept": "application/json" if expect_json_object else "text/html, */*",
+        "User-Agent": "HaloSight-v080-SmokeSuite/1.0",
+    }
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if _is_loopback_host(parsed.hostname)
+        else urllib.request.build_opener()
+    )
+
+    t0 = time.perf_counter()
+    status_code: Optional[int] = None
+    content_type = ""
+    body = b""
+    error_msg: Optional[str] = None
+
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            status_code = int(resp.getcode())
+            content_type = str(resp.headers.get("Content-Type", ""))
+            body = resp.read(MAX_RESPONSE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        status_code = int(exc.code)
+        content_type = str(exc.headers.get("Content-Type", "")) if exc.headers else ""
+        try:
+            body = exc.read(4096)
+        except OSError:
+            body = b""
+        error_msg = f"HTTP {status_code}: {exc.reason}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        error_msg = str(exc)
+
+    duration_ms = (time.perf_counter() - t0) * 1000.0
+    if len(body) > MAX_RESPONSE_BYTES:
+        return SmokeCheckResult(
+            name=check_name,
+            category="live",
+            ok=False,
+            duration_ms=duration_ms,
+            detail=f"Response exceeded {MAX_RESPONSE_BYTES} byte limit",
+            data={
+                "url": url,
+                "path": path,
+                "status_code": status_code,
+                "content_type": content_type,
+                "bytes": len(body),
+            },
+        )
+
+    if error_msg is not None:
+        return SmokeCheckResult(
+            name=check_name,
+            category="live",
+            ok=False,
+            duration_ms=duration_ms,
+            detail=error_msg,
+            data={
+                "url": url,
+                "path": path,
+                "status_code": status_code,
+                "content_type": content_type,
+                "bytes": len(body),
+            },
+        )
+
+    if status_code != 200:
+        return SmokeCheckResult(
+            name=check_name,
+            category="live",
+            ok=False,
+            duration_ms=duration_ms,
+            detail=f"Expected HTTP 200, got HTTP {status_code}",
+            data={
+                "url": url,
+                "path": path,
+                "status_code": status_code,
+                "content_type": content_type,
+                "bytes": len(body),
+            },
+        )
+
+    if expect_json_object:
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return SmokeCheckResult(
+                name=check_name,
+                category="live",
+                ok=False,
+                duration_ms=duration_ms,
+                detail=f"HTTP 200 but invalid JSON body: {exc}",
+                data={
+                    "url": url,
+                    "path": path,
+                    "status_code": status_code,
+                    "content_type": content_type,
+                    "bytes": len(body),
+                },
+            )
+        if not isinstance(payload, dict):
+            return SmokeCheckResult(
+                name=check_name,
+                category="live",
+                ok=False,
+                duration_ms=duration_ms,
+                detail=f"HTTP 200 but expected JSON object, got {type(payload).__name__}",
+                data={
+                    "url": url,
+                    "path": path,
+                    "status_code": status_code,
+                    "content_type": content_type,
+                    "bytes": len(body),
+                },
+            )
+    elif not body.strip():
+        return SmokeCheckResult(
+            name=check_name,
+            category="live",
+            ok=False,
+            duration_ms=duration_ms,
+            detail="HTTP 200 but empty response body",
+            data={
+                "url": url,
+                "path": path,
+                "status_code": status_code,
+                "content_type": content_type,
+                "bytes": len(body),
+            },
+        )
+
+    return SmokeCheckResult(
+        name=check_name,
+        category="live",
+        ok=True,
+        duration_ms=duration_ms,
+        detail=f"HTTP {status_code} ({len(body)} B)",
+        data={
+            "url": url,
+            "path": path,
+            "status_code": status_code,
+            "content_type": content_type,
+            "bytes": len(body),
+        },
+    )
+
+
+def run_smoke_suite(
+    root: Path,
+    base_url: Optional[str] = None,
+    timeout_s: float = DEFAULT_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Execute offline checks and optional live server probes, returning a JSON-ready report."""
+    resolved_root = root.resolve()
+    normalized_url = validate_base_url(base_url) if base_url is not None else None
+
+    checks: List[SmokeCheckResult] = [
+        check_ui_invariants(resolved_root),
+        check_cgssplt1_moment_conservation(resolved_root),
+        check_release_docs_and_paper(resolved_root),
+        check_astro_3dgs_scientific_boundary(resolved_root),
+    ]
+
+    if normalized_url is not None:
+        for name, path, expect_json in LIVE_ENDPOINTS:
+            checks.append(
+                probe_live_endpoint(
+                    base_url=normalized_url,
+                    check_name=name,
+                    path=path,
+                    expect_json_object=expect_json,
+                    timeout_s=timeout_s,
+                )
+            )
+
+    passed_count = sum(1 for item in checks if item.ok)
+    failed_count = len(checks) - passed_count
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "release": RELEASE_TAG,
+        "mode": "live" if normalized_url is not None else "offline",
+        "root": str(resolved_root),
+        "base_url": normalized_url,
+        "passed": failed_count == 0,
+        "total_checks": len(checks),
+        "passed_checks": passed_count,
+        "failed_checks": failed_count,
+        "checks": [item.to_dict() for item in checks],
+    }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Deterministic v0.8.0 release verification smoke suite for HaloSight."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root directory (defaults to parent of scripts/)",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Run offline release verification checks only (default when --base-url is omitted)",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default=None,
+        help="Optional live HaloSight server base URL (e.g. http://127.0.0.1:8790) to probe /api/health, /docs/, /api/splats/status",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=f"Per-endpoint HTTP timeout in seconds for --base-url probes (default: {DEFAULT_TIMEOUT_SECONDS})",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional output path to write the structured JSON report",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress printing the JSON report to stdout (useful with --json-out)",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.offline and args.base_url is not None:
+        print(
+            "Error: --offline cannot be combined with --base-url",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+        print(
+            f"Error: --timeout must be a positive finite number, got {args.timeout!r}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.base_url is not None:
+        try:
+            validate_base_url(args.base_url)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    report = run_smoke_suite(
+        root=args.root,
+        base_url=None if args.offline else args.base_url,
+        timeout_s=args.timeout,
+    )
+    rendered = json.dumps(report, indent=2, allow_nan=False) + "\n"
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(rendered, encoding="utf-8")
+
+    if not args.quiet:
+        sys.stdout.write(rendered)
+
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
