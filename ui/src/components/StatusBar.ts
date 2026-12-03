@@ -55,6 +55,13 @@ export interface StatusBarSpectraState {
 
 const PROJECTION_AXES: readonly ProjectionAxisId[] = ['XY', 'XZ', 'YZ'];
 
+const WORKSPACE_STATUS_LABELS: Readonly<Record<WorkspaceId, string>> = {
+  cgm: '3D View',
+  fits: '2D Maps',
+  spectra: 'Spectra',
+  studio: 'Studio',
+};
+
 const SB_ACTIVITY_ICON = renderShellGlassIcon('rail-activity', 18, 'sb-icon');
 const SB_CREDITS_ICON = renderShellGlassIcon('status-credits', 18, 'sb-icon');
 const SB_GITHUB_ICON = renderShellGlassIcon('status-github', 18, 'sb-icon');
@@ -89,6 +96,9 @@ function ensureStatusBarStyles(): void {
     .status-bar {
       font-size: 12px;
       font-variant-numeric: tabular-nums;
+      border-top: 1px solid var(--border-hairline);
+      background: var(--bg-chrome);
+      box-shadow: none;
     }
     .status-bar .status-link-btn {
       font-size: 12px;
@@ -157,29 +167,42 @@ function ensureStatusBarStyles(): void {
       outline: 2px solid var(--focus-ring);
       outline-offset: 1px;
     }
-    .status-bar .sb-pill {
+    .status-bar .sb-workspace-ctx {
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .status-bar .sb-readout {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       height: 22px;
-      padding: 0 8px;
-      border-radius: 999px;
-      border: 1px solid var(--border-hairline);
-      background: var(--bg-surface-2);
-      color: var(--text-primary);
+      padding: 0 4px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
       font-family: var(--font-mono);
       font-size: 11px;
       font-weight: 500;
       white-space: nowrap;
       flex-shrink: 0;
     }
-    .status-bar .sb-pill-btn {
+    .status-bar .sb-readout-btn {
       cursor: pointer;
-      transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+      color: var(--text-primary);
+      transition: background-color 140ms ease, color 140ms ease;
     }
-    .status-bar .sb-pill-btn:hover {
-      border-color: var(--accent-border);
-      color: var(--accent-text);
+    .status-bar .sb-readout-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .status-bar .sb-readout-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
     }
     .status-bar .sb-activity-led {
       width: 7px;
@@ -198,10 +221,9 @@ function ensureStatusBarStyles(): void {
       font-family: var(--font-mono);
       font-size: 11px;
       padding: 0 4px;
-      border-radius: 999px;
+      border-radius: 4px;
       background: var(--accent-soft);
       color: var(--accent-text);
-      border: 1px solid var(--accent-border);
     }
     .status-bar .sb-icon-btn.is-recording {
       border-color: rgba(239, 68, 68, 0.65);
@@ -211,7 +233,7 @@ function ensureStatusBarStyles(): void {
     @media (prefers-reduced-motion: reduce) {
       .status-bar .sb-activity-btn,
       .status-bar .sb-icon-btn,
-      .status-bar .sb-pill-btn {
+      .status-bar .sb-readout-btn {
         transition: none !important;
         animation: none !important;
       }
@@ -296,7 +318,10 @@ export class StatusBar {
         this.sync(store.get());
       }
     });
-    this.unsubSettings = settingsStore.subscribe((settings) => {
+    this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (changed.has('experienceMode')) {
+        this.el.dataset.experienceMode = settings.experienceMode;
+      }
       const nextFrame: SpectraFrameMode =
         settings.velocityFrame === 'observed' ? 'obs' : 'rest';
       if (this.spectraState.frameMode !== nextFrame) {
@@ -583,8 +608,11 @@ export class StatusBar {
     const t = state.telemetry;
     const obj = state.activeObject;
     const ws = this.activeWorkspace;
+    const wsLabel = WORKSPACE_STATUS_LABELS[ws] ?? 'Studio';
 
     this.el.dataset.activeTab = ws;
+    this.el.dataset.workspaceLabel = wsLabel;
+    this.el.dataset.experienceMode = settingsStore.get().experienceMode;
     this.dotEl.classList.toggle('connected', t.connected);
     this.syncActivity(activityStore.get());
 
@@ -599,7 +627,9 @@ export class StatusBar {
         this.telemetrySample.fps !== null ? `${this.telemetrySample.fps} fps` : 'Ready';
       const rendererLabel = escapeHtml(this.telemetrySample.renderer || 'WebGL2');
       this.leftCtxEl.innerHTML = `
-        <span class="sb-pill" data-slot="gpu-fps" data-tooltip="3D Renderer and Frame Rate">
+        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-readout" data-slot="gpu-fps" data-tooltip="3D Renderer and Frame Rate">
           ${renderSbGpuIcon()}
           <span>${rendererLabel}</span>
           <span class="sb-sep" aria-hidden="true"></span>
@@ -649,16 +679,19 @@ export class StatusBar {
     if (ws === 'fits') {
       const fieldLabel = escapeHtml(this.map2DState.fieldLabel || state.activeField);
       this.leftCtxEl.innerHTML = `
+        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
+        <span class="sb-sep" aria-hidden="true"></span>
         <button
           type="button"
-          class="sb-pill sb-pill-btn"
+          class="sb-readout sb-readout-btn"
           data-sb-cmd="cycle-axis"
           aria-label="Cycle 2D Projection Axis"
           data-tip-title="Cycle Projection Axis (XY / XZ / YZ)"
         >
           <span>Axis ${escapeHtml(this.map2DState.axis)}</span>
         </button>
-        <span class="sb-pill" data-slot="map-field" data-tooltip="Active 2D Map Field">${fieldLabel}</span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-readout" data-slot="map-field" data-tooltip="Active 2D Map Field">${fieldLabel}</span>
         <span class="sb-sep" aria-hidden="true"></span>
         <span class="status-val sb-seg sb-seg-truncate" data-slot="active-object">${escapeHtml(obj.name)}</span>
       `;
@@ -715,13 +748,16 @@ export class StatusBar {
       const snrLabel = `SNR ${Math.round(sc.snr)}`;
       const isObs = this.spectraState.frameMode === 'obs';
       this.leftCtxEl.innerHTML = `
-        <span class="sb-pill" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
+        <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-readout" data-slot="spectra-ion" data-tooltip="Active Ion and Redshift">
           ${renderShellGlassIcon('status-ion-wave', 18, 'sb-icon')}
           <span>${escapeHtml(this.spectraState.activeIon)}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>z = ${obj.redshift.toFixed(2)}</span>
         </span>
-        <span class="sb-pill" data-slot="spectra-lsf" data-tooltip="Line Spread Function and Signal-to-Noise">
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-readout" data-slot="spectra-lsf" data-tooltip="Line Spread Function and Signal-to-Noise">
           <span>${escapeHtml(lsfLabel)}</span>
           <span class="sb-sep" aria-hidden="true"></span>
           <span>${escapeHtml(snrLabel)}</span>
@@ -768,8 +804,11 @@ export class StatusBar {
     const toolkitsCount = TOOLKIT_REGISTRY_COUNT;
     const isRec = this.macroState.isRecording;
     this.leftCtxEl.innerHTML = `
-      <span class="sb-pill" data-slot="studio-labs" data-tooltip="Registered Science Labs">${labsCount} Labs</span>
-      <span class="sb-pill" data-slot="studio-toolkits" data-tooltip="Dual-Engine Astrophysics Toolkits">${toolkitsCount} Toolkits</span>
+      <span class="sb-workspace-ctx" data-slot="workspace-ctx">${wsLabel}</span>
+      <span class="sb-sep" aria-hidden="true"></span>
+      <span class="sb-readout" data-slot="studio-labs" data-tooltip="Registered Science Labs">${labsCount} Labs</span>
+      <span class="sb-sep" aria-hidden="true"></span>
+      <span class="sb-readout" data-slot="studio-toolkits" data-tooltip="Dual-Engine Astrophysics Toolkits">${toolkitsCount} Toolkits</span>
       <span class="sb-sep" aria-hidden="true"></span>
       <span class="status-val sb-inline-group" data-slot="engine-label" data-tooltip="Compute Engine Status">
         ${t.connected && this.remoteHost ? renderSbSyncIcon() : renderSbGpuIcon()}

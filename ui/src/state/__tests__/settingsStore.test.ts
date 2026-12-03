@@ -799,7 +799,8 @@ describe('settingsStore', () => {
     assert.equal(d.terminalFontSize, 12);
     assert.equal(d.terminalHeightPx, 360);
     assert.equal(d.terminalAutoSaveArtifacts, false);
-    assert.equal(d.showBeginnerExplanations, true);
+    assert.equal(d.experienceMode, 'advanced');
+    assert.equal(d.showBeginnerExplanations, false);
 
     assert.deepEqual(
       ACCENT_THEME_OPTIONS.map((o) => o.id),

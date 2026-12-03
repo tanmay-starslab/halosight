@@ -195,6 +195,7 @@ export interface CommandPaletteActions {
   onRecenterGalaxy?: () => void;
   onOpenSettings?: () => void;
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
+  onSetExperienceMode?: (mode: 'guided' | 'advanced') => void;
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
   onOpenSedFitter?: () => void;
@@ -441,6 +442,38 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Guided / Beginner Mode',
+      'Show plain-language scientific intuition hints across the workbench (all tools remain available)',
+      'experience mode guided beginner hints explanations callouts learning onboarding toggle',
+      34,
+      () => {
+        uisfx.play('toggle-on');
+        if (this.extraActions.onSetExperienceMode) {
+          this.extraActions.onSetExperienceMode('guided');
+        } else {
+          settingsStore.update({ experienceMode: 'guided' });
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Advanced Research Mode',
+      'Quiet scientific workbench with beginner hints hidden and full researcher controls',
+      'experience mode advanced expert research clean workbench hide hints toggle',
+      34,
+      () => {
+        uisfx.play('toggle-off');
+        if (this.extraActions.onSetExperienceMode) {
+          this.extraActions.onSetExperienceMode('advanced');
+        } else {
+          settingsStore.update({ experienceMode: 'advanced' });
+        }
+      },
+    );
     this.pushItem(
       items,
       'Actions',
