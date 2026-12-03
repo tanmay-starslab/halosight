@@ -72,6 +72,14 @@ impl RefinementMode {
     }
 }
 
+fn default_density_excess_threshold() -> f64 {
+    1.25
+}
+
+fn default_filament_threshold() -> f64 {
+    0.65
+}
+
 /// Configuration for building an [`AdaptiveSvo`] from a [`GasSnapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdaptiveSvoConfig {
@@ -87,6 +95,14 @@ pub struct AdaptiveSvoConfig {
     pub h_alpha: f64,
     /// Physical gradient contrast threshold (`|delta log rho| + 0.65 |delta log T| + shock`, default `0.35`).
     pub grad_threshold: f64,
+    /// Local density-excess threshold above global mean `log10(n_H)` in dex to trigger non-center-fixed
+    /// refinement of dense off-center clumps and satellite halos (default `1.25`).
+    #[serde(default = "default_density_excess_threshold")]
+    pub density_excess_threshold_dex: f64,
+    /// Local 1D filament-anisotropy significance threshold in `[0, 1]` to trigger refinement along
+    /// off-center cosmic-web filaments (default `0.65`).
+    #[serde(default = "default_filament_threshold")]
+    pub filament_threshold: f64,
     /// Minimum overlapping/contained gas cells required to trigger subdivision (default `2`).
     pub min_cells_to_refine: usize,
     /// Optional scalar floor below which a log-density node is treated as empty space.
@@ -110,6 +126,8 @@ impl Default for AdaptiveSvoConfig {
             brick_size: 16,
             h_alpha: 1.0,
             grad_threshold: 0.35,
+            density_excess_threshold_dex: default_density_excess_threshold(),
+            filament_threshold: default_filament_threshold(),
             min_cells_to_refine: 2,
             empty_log_threshold: None,
             vram_budget_mb: 256.0,
@@ -187,6 +205,13 @@ pub struct SvoNode {
     pub cell_count: u32,
     pub h_min_kpc: f32,
     pub gradient_score: f32,
+    /// Local density excess (`max_rho - global_mean_log_rho`) in dex, clamped to `>= 0`.
+    #[serde(default)]
+    pub density_excess_dex: f32,
+    /// Local 1D filamentarity score in `[0, 1]` derived from the spatial covariance anisotropy
+    /// of cells inside this node (`0` = isotropic, `1` = thin 1D cosmic-web filament).
+    #[serde(default)]
+    pub filament_score: f32,
     pub refinement_reason: String,
     /// Indices of simulation gas cells whose smoothing sphere overlaps this node's AABB
     /// (plus a 1-voxel ghost margin for seamless brick packing).
@@ -560,6 +585,10 @@ pub struct BrickPool {
 impl BrickPool {
     pub fn new(vram_budget_mb: f64) -> Self {
         let budget_bytes = ((vram_budget_mb.max(0.001)) * 1024.0 * 1024.0).floor() as usize;
+        Self::with_budget_bytes(budget_bytes)
+    }
+
+    pub fn with_budget_bytes(budget_bytes: usize) -> Self {
         Self {
             budget_bytes,
             resident_bytes: 0,
@@ -634,6 +663,160 @@ impl BrickPool {
         self.resident_bytes += vram_bytes;
         true
     }
+}
+
+/// Spatial zoom regime along the IGM-to-Individual-Galaxy progression (`Mpc -> kpc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoomScaleRegime {
+    /// Cosmological IGM box / cosmic web scale (`>= 1000 kpc`, i.e., `>= 1 Mpc`).
+    IgmBox,
+    /// Galaxy group / cluster & filament inflow scale (`300..1000 kpc`).
+    GroupCluster,
+    /// Individual galaxy CGM halo scale (`50..300 kpc`).
+    GalaxyHaloCgm,
+    /// Inner galaxy disk / ISM core scale (`< 50 kpc`).
+    GalaxyDiskCore,
+}
+
+impl ZoomScaleRegime {
+    /// Classify a viewport physical half-extent `zoom_scale_kpc` into its astrophysical zoom regime.
+    pub fn from_scale_kpc(zoom_scale_kpc: f64) -> Self {
+        let s = if zoom_scale_kpc.is_finite() {
+            zoom_scale_kpc.max(0.0)
+        } else {
+            1000.0
+        };
+        if s >= 1000.0 {
+            Self::IgmBox
+        } else if s >= 300.0 {
+            Self::GroupCluster
+        } else if s >= 50.0 {
+            Self::GalaxyHaloCgm
+        } else {
+            Self::GalaxyDiskCore
+        }
+    }
+}
+
+fn default_viewport_height_px() -> u32 {
+    1080
+}
+
+fn default_zoom_sightline_boost() -> f64 {
+    4.0
+}
+
+/// Request for the deterministic IGM-to-Individual-Galaxy Progressive Zoom-In LOD Planner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgmZoomRequest {
+    /// World-space 3D camera target `(x, y, z)` in kpc (can be any off-center galaxy or halo).
+    pub target_kpc: [f64; 3],
+    /// Characteristic physical half-extent / zoom scale of the viewport at `target_kpc` in kpc
+    /// (e.g., `2000.0` kpc = 2 Mpc for an IGM box down to `25.0` kpc for an individual galaxy).
+    pub zoom_scale_kpc: f64,
+    /// Optional explicit camera frustum; when `None`, a deterministic perspective frustum
+    /// aimed at `target_kpc` at distance derived from `zoom_scale_kpc` and `fov_y_deg` is built.
+    #[serde(default)]
+    pub camera: Option<CameraFrustum>,
+    /// Vertical field of view in degrees when constructing an implicit frustum (default `45.0`).
+    #[serde(default = "default_cam_fov")]
+    pub fov_y_deg: f64,
+    /// Viewport aspect ratio when constructing an implicit frustum (default `16/9`).
+    #[serde(default = "default_cam_aspect")]
+    pub aspect: f64,
+    /// Viewport vertical pixel resolution (default `1080`).
+    #[serde(default = "default_viewport_height_px")]
+    pub viewport_height_px: u32,
+    /// Optional GPU VRAM budget in megabytes; defaults to `svo.config.vram_budget_mb`.
+    #[serde(default)]
+    pub vram_budget_mb: Option<f64>,
+    /// Optional explicit cap on resident brick count (applied in addition to `vram_budget_mb`).
+    #[serde(default)]
+    pub max_bricks: Option<usize>,
+    /// Optional active QSO sightline for priority boosting.
+    #[serde(default)]
+    pub sightline: Option<SightlineRay>,
+    /// Priority multiplier for bricks intersected by `sightline` (default `4.0`).
+    #[serde(default = "default_zoom_sightline_boost")]
+    pub sightline_boost: f64,
+}
+
+impl IgmZoomRequest {
+    /// Construct a zoom-in request at `target_kpc` with a physical viewport half-extent in kpc.
+    pub fn new(target_kpc: [f64; 3], zoom_scale_kpc: f64) -> Self {
+        Self {
+            target_kpc,
+            zoom_scale_kpc,
+            camera: None,
+            fov_y_deg: default_cam_fov(),
+            aspect: default_cam_aspect(),
+            viewport_height_px: default_viewport_height_px(),
+            vram_budget_mb: None,
+            max_bricks: None,
+            sightline: None,
+            sightline_boost: default_zoom_sightline_boost(),
+        }
+    }
+
+    /// Convenience constructor specifying `zoom_scale_mpc` in Mpc (`1 Mpc = 1000 kpc`).
+    pub fn from_mpc(target_kpc: [f64; 3], zoom_scale_mpc: f64) -> Self {
+        Self::new(target_kpc, zoom_scale_mpc * 1000.0)
+    }
+
+    /// Build the effective perspective camera frustum for this zoom request.
+    pub fn effective_camera(&self) -> CameraFrustum {
+        if let Some(cam) = &self.camera {
+            return cam.clone();
+        }
+        let scale = if self.zoom_scale_kpc.is_finite() {
+            self.zoom_scale_kpc.max(0.25)
+        } else {
+            500.0
+        };
+        let fov = self.fov_y_deg.clamp(5.0, 170.0);
+        let tan_half = (0.5 * fov).to_radians().tan().max(1e-3);
+        let dist = scale / tan_half;
+        let near = (dist * 1e-3).max(0.05);
+        let far = (dist + scale * 8.0).max(dist * 4.0);
+        CameraFrustum {
+            position_kpc: [
+                self.target_kpc[0],
+                self.target_kpc[1],
+                self.target_kpc[2] + dist,
+            ],
+            forward: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
+            fov_y_deg: fov,
+            aspect: self.aspect.clamp(0.25, 4.0),
+            near_kpc: near,
+            far_kpc: far,
+        }
+    }
+}
+
+/// Deterministic output of the IGM-to-Individual-Galaxy Progressive Zoom-In LOD Planner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IgmZoomLodPlan {
+    pub target_kpc: [f64; 3],
+    pub zoom_scale_kpc: f64,
+    pub regime: ZoomScaleRegime,
+    /// Target octree LOD depth computed for the requested zoom scale (`1..=max_depth`).
+    pub target_lod_depth: u8,
+    /// Finest octree depth among all selected resident bricks.
+    pub finest_selected_depth: u8,
+    /// Finest octree depth selected for a brick covering `target_kpc`.
+    pub target_brick_depth: u8,
+    /// Effective voxel size [kpc] of the finest selected brick covering `target_kpc`.
+    pub target_voxel_size_kpc: f64,
+    pub frustum_visible_nodes: usize,
+    pub frustum_culled_nodes: usize,
+    pub progressive_coarse_count: usize,
+    pub fine_target_count: usize,
+    pub vram_budget_bytes: usize,
+    pub resident_vram_bytes: usize,
+    pub evicted_count: usize,
+    pub selected: Vec<SelectedBrickEntry>,
 }
 
 /// Output of the analytical SVO ray-marcher with empty-space skipping and Beer-Lambert correction.
@@ -782,6 +965,25 @@ impl AdaptiveSvo {
 
         let all_ids: Vec<u32> = (0..cells.len() as u32).collect();
 
+        // Compute global mean log10(n_H) once for non-center-fixed local density-excess & filament scoring.
+        let global_mean_log_rho: f32 = if cells.is_empty() {
+            -5.0
+        } else {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for c in &cells {
+                if c.log_rho.is_finite() {
+                    sum += c.log_rho as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                (sum / cnt as f64) as f32
+            } else {
+                -5.0
+            }
+        };
+
         let mut cfg = config;
         cfg.max_depth = max_depth;
         cfg.brick_size = brick_size;
@@ -799,6 +1001,7 @@ impl AdaptiveSvo {
             &cfg,
             domain_center_kpc,
             domain_half_size_kpc,
+            global_mean_log_rho,
             &mut nodes,
         );
 
@@ -1332,6 +1535,250 @@ impl AdaptiveSvo {
             beer_lambert_step_ref_kpc: finest_dx,
             selected,
         }
+    }
+
+    /// Deterministically plan the optimal SVO brick set & LOD level for progressive zoom-in
+    /// from an IGM box (`Mpc`) into an individual galaxy halo (`kpc`) at `req.target_kpc`,
+    /// strictly respecting the GPU VRAM brick budget.
+    pub fn plan_igm_to_galaxy_zoom(&self, req: &IgmZoomRequest) -> IgmZoomLodPlan {
+        let bytes_per_brick = self.config.bytes_per_brick().max(1);
+        let zoom_scale_kpc = if req.zoom_scale_kpc.is_finite() {
+            req.zoom_scale_kpc.max(0.25)
+        } else {
+            self.domain_half_size_kpc.max(1.0)
+        };
+        let regime = ZoomScaleRegime::from_scale_kpc(zoom_scale_kpc);
+        let camera = req.effective_camera();
+        let boost = req.sightline_boost.max(1.0);
+        let finest_dx = self
+            .level_histogram
+            .last()
+            .map(|l| l.voxel_size_kpc)
+            .unwrap_or(1.0)
+            .max(1e-6);
+
+        // Compute monotonic target LOD depth from zoom ratio (domain_half_size / zoom_scale_kpc):
+        // At full IGM scale (ratio ~ 1), target_lod_depth = 1 (coarse overview);
+        // Each 2x zoom-in increments target_lod_depth by 1 up to max_depth.
+        let max_depth = self.config.max_depth.max(1);
+        let zoom_ratio = (self.domain_half_size_kpc / zoom_scale_kpc).max(1.0);
+        let desired_from_zoom = if zoom_ratio <= 1.05 {
+            1u8
+        } else {
+            (1.0 + zoom_ratio.log2().floor()).clamp(1.0, max_depth as f64) as u8
+        };
+        // Also ensure deep zoom near finest brick scale always reaches max_depth.
+        let finest_half = self.domain_half_size_kpc / (1u64 << max_depth) as f64;
+        let target_lod_depth = if zoom_scale_kpc <= finest_half * 2.5 {
+            max_depth
+        } else {
+            desired_from_zoom.clamp(1, max_depth)
+        };
+
+        // Compute effective strict VRAM byte budget (combining vram_budget_mb and optional max_bricks)
+        let vram_mb = req.vram_budget_mb.unwrap_or(self.config.vram_budget_mb).max(0.001);
+        let mb_bytes = (vram_mb * 1024.0 * 1024.0).floor() as usize;
+        let effective_budget_bytes = match req.max_bricks {
+            Some(cap) => mb_bytes.min(cap.saturating_mul(bytes_per_brick)),
+            None => mb_bytes,
+        };
+        let total_brick_slots = effective_budget_bytes / bytes_per_brick;
+
+        let mut total_non_empty = 0usize;
+        let mut frustum_visible_nodes = 0usize;
+        let mut coarse: Vec<(&SvoNode, f64, bool)> = Vec::new();
+        let mut fine: Vec<(&SvoNode, f64, bool)> = Vec::new();
+
+        for node in &self.nodes {
+            if node.empty {
+                continue;
+            }
+            total_non_empty += 1;
+            if !camera.intersects_aabb(node.center_kpc, node.half_size_kpc) {
+                continue;
+            }
+            frustum_visible_nodes += 1;
+
+            let dist_to_target =
+                aabb_point_distance(node.center_kpc, node.half_size_kpc, req.target_kpc);
+            let local_desired_depth = if dist_to_target <= zoom_scale_kpc * 1.25 {
+                target_lod_depth
+            } else {
+                let falloff = (dist_to_target / zoom_scale_kpc).log2().floor().max(0.0) as u8;
+                target_lod_depth.saturating_sub(falloff).max(1)
+            };
+
+            let is_coarse_fallback = node.depth <= 1;
+            let is_lod_cut_candidate = node.depth >= 2
+                && node.depth <= local_desired_depth
+                && (node.is_leaf || node.depth == local_desired_depth);
+
+            if !is_coarse_fallback && !is_lod_cut_candidate {
+                continue;
+            }
+
+            let target_focus_w = 1.0 / (1.0 + (dist_to_target / zoom_scale_kpc).powi(2));
+            let physics_w = 1.0
+                + (node.gradient_score.max(0.0) as f64) * 2.0
+                + (node.density_excess_dex.max(0.0) as f64) * 0.75
+                + (node.filament_score.max(0.0) as f64) * 1.5;
+            let screen_area = camera.projected_screen_area(node.center_kpc, node.half_size_kpc);
+            let cam_dist = camera
+                .distance_to(node.center_kpc)
+                .max(node.half_size_kpc * 0.25);
+            let hits_ray = req
+                .sightline
+                .map(|r| r.intersects_aabb(node.center_kpc, node.half_size_kpc))
+                .unwrap_or(false);
+            let ray_mult = if hits_ray { boost } else { 1.0 };
+            let depth_match_bonus = if node.depth == local_desired_depth {
+                1.5
+            } else {
+                1.0
+            };
+            let priority = (screen_area / cam_dist)
+                * physics_w
+                * (0.25 + 4.0 * target_focus_w)
+                * depth_match_bonus
+                * ray_mult;
+
+            if is_coarse_fallback {
+                coarse.push((node, priority, hits_ray));
+            } else {
+                fine.push((node, priority, hits_ray));
+            }
+        }
+
+        let frustum_culled_nodes = total_non_empty.saturating_sub(frustum_visible_nodes);
+
+        // Deterministic sort: coarse by (depth asc, priority desc, id asc); fine by (priority desc, depth desc, id asc)
+        coarse.sort_by(|a, b| {
+            a.0.depth
+                .cmp(&b.0.depth)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        fine.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.depth.cmp(&a.0.depth))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+
+        // Reserve coarse fallback bricks while leaving room for target fine bricks when zoomed in.
+        let coarse_cap = if fine.is_empty() || target_lod_depth <= 1 {
+            coarse.len()
+        } else {
+            (total_brick_slots / 2).max(1)
+        };
+
+        let mut pool = BrickPool::with_budget_bytes(effective_budget_bytes);
+        let mut selected: Vec<SelectedBrickEntry> = Vec::new();
+
+        for (node, priority, hits_ray) in coarse.into_iter().take(coarse_cap) {
+            let coarse_prio = priority + if node.depth == 0 { 1e9 } else { 1e6 };
+            if pool.touch_or_insert(node.id, coarse_prio, bytes_per_brick) {
+                selected.push(SelectedBrickEntry {
+                    node_id: node.id,
+                    depth: node.depth,
+                    tier: "coarse_fallback".to_string(),
+                    morton_key: node.morton_key,
+                    center_kpc: node.center_kpc,
+                    half_size_kpc: node.half_size_kpc,
+                    voxel_size_kpc: node.voxel_size_kpc,
+                    priority_score: priority,
+                    intersects_sightline: hits_ray,
+                    beer_lambert_step_scale: (node.voxel_size_kpc / finest_dx).max(1.0),
+                    vram_bytes: bytes_per_brick,
+                });
+            }
+        }
+
+        let mut min_resident_fine_prio = f64::INFINITY;
+        for (node, priority, hits_ray) in fine {
+            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes()
+                && priority <= min_resident_fine_prio
+            {
+                break;
+            }
+            if pool.touch_or_insert(node.id, priority, bytes_per_brick) {
+                min_resident_fine_prio = min_resident_fine_prio.min(priority);
+                selected.push(SelectedBrickEntry {
+                    node_id: node.id,
+                    depth: node.depth,
+                    tier: "fine_target".to_string(),
+                    morton_key: node.morton_key,
+                    center_kpc: node.center_kpc,
+                    half_size_kpc: node.half_size_kpc,
+                    voxel_size_kpc: node.voxel_size_kpc,
+                    priority_score: priority,
+                    intersects_sightline: hits_ray,
+                    beer_lambert_step_scale: (node.voxel_size_kpc / finest_dx).max(1.0),
+                    vram_bytes: bytes_per_brick,
+                });
+            }
+        }
+
+        selected.retain(|s| pool.contains(s.node_id));
+
+        let progressive_coarse_count = selected
+            .iter()
+            .filter(|s| s.tier == "coarse_fallback")
+            .count();
+        let fine_target_count = selected.iter().filter(|s| s.tier == "fine_target").count();
+        let finest_selected_depth = selected.iter().map(|s| s.depth).max().unwrap_or(0);
+
+        let mut target_brick_depth = 0u8;
+        let mut target_voxel_size_kpc = self
+            .nodes
+            .first()
+            .map(|n| n.voxel_size_kpc)
+            .unwrap_or(finest_dx);
+        let mut found_target_brick = false;
+        for entry in &selected {
+            if point_in_aabb(req.target_kpc, entry.center_kpc, entry.half_size_kpc)
+                && (!found_target_brick || entry.depth > target_brick_depth)
+            {
+                found_target_brick = true;
+                target_brick_depth = entry.depth;
+                target_voxel_size_kpc = entry.voxel_size_kpc;
+            }
+        }
+
+        IgmZoomLodPlan {
+            target_kpc: req.target_kpc,
+            zoom_scale_kpc,
+            regime,
+            target_lod_depth,
+            finest_selected_depth,
+            target_brick_depth,
+            target_voxel_size_kpc,
+            frustum_visible_nodes,
+            frustum_culled_nodes,
+            progressive_coarse_count,
+            fine_target_count,
+            vram_budget_bytes: pool.budget_bytes(),
+            resident_vram_bytes: pool.resident_bytes(),
+            evicted_count: pool.evictions(),
+            selected,
+        }
+    }
+
+    /// Plan a progressive zoom-in trajectory from IGM scales (`Mpc`) down to an individual
+    /// galaxy (`kpc`) at `target_kpc` across a sequence of `zoom_scales_kpc`.
+    pub fn plan_igm_zoom_sequence(
+        &self,
+        target_kpc: [f64; 3],
+        zoom_scales_kpc: &[f64],
+        vram_budget_mb: Option<f64>,
+    ) -> Vec<IgmZoomLodPlan> {
+        zoom_scales_kpc
+            .iter()
+            .map(|&scale_kpc| {
+                let mut req = IgmZoomRequest::new(target_kpc, scale_kpc);
+                req.vram_budget_mb = vram_budget_mb;
+                self.plan_igm_to_galaxy_zoom(&req)
+            })
+            .collect()
     }
 
     /// Analytical SVO Ray-Marcher with **empty-space skipping** and **Beer-Lambert step-size
@@ -2106,6 +2553,7 @@ fn build_node_recursive(
     cfg: &AdaptiveSvoConfig,
     domain_center: [f64; 3],
     domain_half_size: f64,
+    global_mean_log_rho: f32,
     nodes: &mut Vec<SvoNode>,
 ) -> u32 {
     let id = nodes.len() as u32;
@@ -2120,6 +2568,8 @@ fn build_node_recursive(
         cell_count,
         h_min_f32,
         gradient_score,
+        density_excess_dex,
+        filament_score,
         should_refine,
         refinement_reason,
         child_contained,
@@ -2250,6 +2700,22 @@ fn build_node_recursive(
             0.0
         };
 
+        // Non-center-fixed local density excess above global mean log10(n_H) [dex]
+        let density_excess_dex = if !empty && max_rho.is_finite() && !contained.is_empty() {
+            (max_rho - global_mean_log_rho).max(0.0)
+        } else {
+            0.0
+        };
+
+        // Non-center-fixed 1D cosmic-web filamentarity score in [0, 1] from spatial covariance
+        // of overdense cells inside this node (filtering out diffuse background cells so a
+        // filament embedded in a coarse halo still triggers refinement at every octree level).
+        let filament_score = if !empty && contained.len() >= 3 && density_excess_dex > 0.1 {
+            compute_filament_anisotropy(cells, contained, global_mean_log_rho)
+        } else {
+            0.0
+        };
+
         let h_min_f32 = if h_min.is_finite() {
             h_min as f32
         } else {
@@ -2270,14 +2736,20 @@ fn build_node_recursive(
                     if !enough_cells {
                         (false, "coarse".to_string())
                     } else {
-                        // `h_min` was already accumulated over `contained` when non-empty.
+                        // Purely local, non-center-fixed physical significance triggers
                         let h_trigger = h_min < cfg.h_alpha * voxel_size_kpc;
                         let grad_trigger = (gradient_score as f64) >= cfg.grad_threshold;
-                        match (h_trigger, grad_trigger) {
-                            (true, true) => (true, "h+gradient".to_string()),
-                            (true, false) => (true, "h_resolution".to_string()),
-                            (false, true) => (true, "gradient".to_string()),
-                            (false, false) => (false, "coarse".to_string()),
+                        let density_trigger =
+                            (density_excess_dex as f64) >= cfg.density_excess_threshold_dex;
+                        let filament_trigger =
+                            (filament_score as f64) >= cfg.filament_threshold;
+                        match (h_trigger, grad_trigger, density_trigger, filament_trigger) {
+                            (true, true, _, _) => (true, "h+gradient".to_string()),
+                            (true, false, _, _) => (true, "h_resolution".to_string()),
+                            (false, true, _, _) => (true, "gradient".to_string()),
+                            (false, false, _, true) => (true, "filament".to_string()),
+                            (false, false, true, false) => (true, "density_excess".to_string()),
+                            (false, false, false, false) => (false, "coarse".to_string()),
                         }
                     }
                 }
@@ -2315,6 +2787,8 @@ fn build_node_recursive(
             contained.len() as u32,
             h_min_f32,
             gradient_score,
+            density_excess_dex,
+            filament_score,
             should_refine,
             refinement_reason,
             child_contained,
@@ -2344,6 +2818,8 @@ fn build_node_recursive(
             cell_count,
             h_min_kpc: h_min_f32,
             gradient_score,
+            density_excess_dex,
+            filament_score,
             refinement_reason,
             overlap_cells: overlap,
         });
@@ -2449,6 +2925,7 @@ fn build_node_recursive(
                     cfg,
                     domain_center,
                     domain_half_size,
+                    global_mean_log_rho,
                     &mut sub_nodes,
                 );
                 sub_nodes
@@ -2473,6 +2950,8 @@ fn build_node_recursive(
             cell_count,
             h_min_kpc: h_min_f32,
             gradient_score,
+            density_excess_dex,
+            filament_score,
             refinement_reason,
             overlap_cells: retained_overlap,
         });
@@ -2517,6 +2996,8 @@ fn build_node_recursive(
         cell_count,
         h_min_kpc: h_min_f32,
         gradient_score,
+        density_excess_dex,
+        filament_score,
         refinement_reason,
         overlap_cells: retained_overlap,
     });
@@ -2551,6 +3032,7 @@ fn build_node_recursive(
             cfg,
             domain_center,
             domain_half_size,
+            global_mean_log_rho,
             nodes,
         );
         child_ids[oct] = Some(cid);
@@ -2608,6 +3090,8 @@ fn detect_refinement_hotspots(
         let is_off_center = r_frac > 0.14;
         let classification = if !is_off_center {
             "Galactic Core".to_string()
+        } else if n.filament_score >= 0.65 {
+            "Cosmic-Web Filament".to_string()
         } else if n.gradient_score > 1.8 && r_frac > 0.45 {
             "Outer Shock / Front".to_string()
         } else if n.max_val > -2.5 && !is_vel {
@@ -2671,6 +3155,84 @@ fn point_in_aabb(p: [f64; 3], center: [f64; 3], half: f64) -> bool {
     (p[0] - center[0]).abs() <= half + 1e-9
         && (p[1] - center[1]).abs() <= half + 1e-9
         && (p[2] - center[2]).abs() <= half + 1e-9
+}
+
+/// Shortest Euclidean distance from `point` to the cubic AABB `(center, half_size)` (`0.0` if inside).
+#[inline]
+fn aabb_point_distance(center: [f64; 3], half: f64, point: [f64; 3]) -> f64 {
+    let dx = ((point[0] - center[0]).abs() - half).max(0.0);
+    let dy = ((point[1] - center[1]).abs() - half).max(0.0);
+    let dz = ((point[2] - center[2]).abs() - half).max(0.0);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Translation- and rotation-invariant 1D filamentarity index in `[0, 1]` derived from
+/// the 3x3 spatial covariance matrix `C` of overdense (`log_rho > global_mean_log_rho + 0.1`)
+/// cells inside a node:
+/// `F = clamp((3 * tr(C^2) / tr(C)^2 - 1) / 2, 0, 1)`.
+/// Equals `0.0` for an isotropic 3D distribution, `0.25` for a thin sheet, and `1.0` for a thin 1D filament.
+fn compute_filament_anisotropy(
+    cells: &[PreparedCell],
+    contained: &[u32],
+    global_mean_log_rho: f32,
+) -> f32 {
+    let rho_cut = global_mean_log_rho + 0.1;
+    let mut n = 0usize;
+    let mut mx = 0.0_f64;
+    let mut my = 0.0_f64;
+    let mut mz = 0.0_f64;
+    for &cid in contained {
+        let c = &cells[cid as usize];
+        if c.log_rho > rho_cut {
+            mx += c.x;
+            my += c.y;
+            mz += c.z;
+            n += 1;
+        }
+    }
+    if n < 3 {
+        return 0.0;
+    }
+    let inv_n = 1.0 / (n as f64);
+    mx *= inv_n;
+    my *= inv_n;
+    mz *= inv_n;
+
+    let mut sxx = 0.0_f64;
+    let mut syy = 0.0_f64;
+    let mut szz = 0.0_f64;
+    let mut sxy = 0.0_f64;
+    let mut sxz = 0.0_f64;
+    let mut syz = 0.0_f64;
+    for &cid in contained {
+        let c = &cells[cid as usize];
+        if c.log_rho <= rho_cut {
+            continue;
+        }
+        let dx = c.x - mx;
+        let dy = c.y - my;
+        let dz = c.z - mz;
+        sxx += dx * dx;
+        syy += dy * dy;
+        szz += dz * dz;
+        sxy += dx * dy;
+        sxz += dx * dz;
+        syz += dy * dz;
+    }
+    let trace = sxx + syy + szz;
+    if !trace.is_finite() || trace <= 1e-12 {
+        return 0.0;
+    }
+    // tr(C^2) = sxx^2 + syy^2 + szz^2 + 2*(sxy^2 + sxz^2 + syz^2)
+    let tr_c2 =
+        sxx * sxx + syy * syy + szz * szz + 2.0 * (sxy * sxy + sxz * sxz + syz * syz);
+    let ratio = tr_c2 / (trace * trace);
+    let filamentarity = ((3.0 * ratio - 1.0) * 0.5).clamp(0.0, 1.0);
+    if filamentarity.is_finite() {
+        filamentarity as f32
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -3507,5 +4069,386 @@ mod tests {
             }
             assert!(finite_checked > 0);
         }
+    }
+
+    /// Helper: build a synthetic multi-scale IGM box (`box_size = 4000 kpc = 4 Mpc`,
+    /// `domain_half_size = 2000 kpc`) with:
+    /// - an off-center galaxy/CGM clump at normalized `(0.7, -0.5, 0.3)` -> `(1400, -1000, 600) kpc`
+    /// - a second off-center galaxy at `(-1200, 900, -500) kpc`
+    /// - a sparse background leaving the `(-0.6, -0.6, 0.6)` octant an empty void.
+    fn build_igm_multiscale_offcenter_snapshot() -> GasSnapshot {
+        let mut x_kpc = Vec::new();
+        let mut y_kpc = Vec::new();
+        let mut z_kpc = Vec::new();
+        let mut nh_cm3 = Vec::new();
+        let mut temp_k = Vec::new();
+        let mut hsml_kpc = Vec::new();
+        let mut mass_msun = Vec::new();
+
+        // 1. Coarse uniform diffuse IGM background (skipping the empty void octant x < 0, y < 0, z > 0)
+        for iz in 0..4 {
+            for iy in 0..4 {
+                for ix in 0..4 {
+                    let x = -1500.0 + ix as f32 * 1000.0;
+                    let y = -1500.0 + iy as f32 * 1000.0;
+                    let z = -1500.0 + iz as f32 * 1000.0;
+                    if x < 0.0 && y < 0.0 && z > 0.0 {
+                        continue;
+                    }
+                    x_kpc.push(x);
+                    y_kpc.push(y);
+                    z_kpc.push(z);
+                    nh_cm3.push(1.0e-6);
+                    temp_k.push(2.0e6);
+                    hsml_kpc.push(400.0);
+                    mass_msun.push(5.0e8);
+                }
+            }
+        }
+
+        // 2. Dense off-center Galaxy A / CGM clump at normalized (0.7, -0.5, 0.3) -> (1400, -1000, 600) kpc
+        for iz in -2..=2 {
+            for iy in -2..=2 {
+                for ix in -2..=2 {
+                    let ox = ix as f32 * 5.0;
+                    let oy = iy as f32 * 5.0;
+                    let oz = iz as f32 * 5.0;
+                    let r2 = ox * ox + oy * oy + oz * oz;
+                    let core = (-r2 / 80.0).exp();
+                    x_kpc.push(1400.0 + ox);
+                    y_kpc.push(-1000.0 + oy);
+                    z_kpc.push(600.0 + oz);
+                    nh_cm3.push(2.0e-3 + 0.08 * core);
+                    temp_k.push(1.0e4 + 4.0e4 * (1.0 - core));
+                    hsml_kpc.push(4.0);
+                    mass_msun.push(1.0e6);
+                }
+            }
+        }
+
+        // 3. Second off-center Galaxy B at (-1200, 900, -500) kpc
+        for iz in -1..=1 {
+            for iy in -1..=1 {
+                for ix in -1..=1 {
+                    let ox = ix as f32 * 6.0;
+                    let oy = iy as f32 * 6.0;
+                    let oz = iz as f32 * 6.0;
+                    x_kpc.push(-1200.0 + ox);
+                    y_kpc.push(900.0 + oy);
+                    z_kpc.push(-500.0 + oz);
+                    nh_cm3.push(3.0e-2);
+                    temp_k.push(1.5e4);
+                    hsml_kpc.push(5.0);
+                    mass_msun.push(1.0e6);
+                }
+            }
+        }
+
+        let n = x_kpc.len();
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: "test-wave88c-igm-multiscale".into(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.25,
+                box_size_kpc: 4000.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 200.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![0.0; n],
+            nh_cm3,
+            temp_k,
+            metallicity_zsun: vec![0.3; n],
+            hsml_kpc,
+            mass_msun,
+            x_hi: vec![0.2; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        }
+    }
+
+    #[test]
+    fn test_off_center_clump_at_normalized_07_neg05_03_refines_to_max_depth_while_voids_stay_coarse()
+    {
+        let snap = build_igm_multiscale_offcenter_snapshot();
+        let cfg = AdaptiveSvoConfig {
+            field: VolumeField::NH,
+            refinement_mode: RefinementMode::SimulationDriven,
+            max_depth: 4,
+            brick_size: 16,
+            ..Default::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg.clone());
+        let svo_repeat = AdaptiveSvo::build(&snap, cfg);
+
+        // Exact determinism across repeated builds
+        assert_eq!(svo.nodes.len(), svo_repeat.nodes.len());
+        for (a, b) in svo.nodes.iter().zip(svo_repeat.nodes.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.depth, b.depth);
+            assert_eq!(a.morton_key, b.morton_key);
+        }
+
+        // Convert normalized (0.7, -0.5, 0.3) to world coordinates
+        let hw = svo.domain_half_size_kpc;
+        let c = svo.domain_center_kpc;
+        let clump_world = [c[0] + 0.7 * hw, c[1] - 0.5 * hw, c[2] + 0.3 * hw];
+        let clump_leaf = svo
+            .find_leaf_at(clump_world)
+            .expect("off-center clump leaf at (0.7, -0.5, 0.3) must exist");
+        assert_eq!(
+            clump_leaf.depth, 4,
+            "Off-center clump at normalized (0.7, -0.5, 0.3) must refine to max_depth 4, got {}",
+            clump_leaf.depth
+        );
+        assert!(!clump_leaf.empty);
+        assert!(
+            clump_leaf.density_excess_dex > 0.0,
+            "Off-center dense clump must register positive density excess"
+        );
+
+        // Empty void at normalized (-0.6, -0.6, 0.6) must stay coarse and marked empty
+        let void_world = [c[0] - 0.6 * hw, c[1] - 0.6 * hw, c[2] + 0.6 * hw];
+        let void_leaf = svo
+            .find_leaf_at(void_world)
+            .expect("empty void leaf must exist");
+        assert!(void_leaf.empty, "Void octant must be marked empty");
+        assert!(
+            void_leaf.depth <= 1,
+            "Empty void must stay coarse (depth <= 1), got {}",
+            void_leaf.depth
+        );
+    }
+
+    #[test]
+    fn test_noncenter_filament_significance_refines_off_center_filament() {
+        let mut x_kpc = Vec::new();
+        let mut y_kpc = Vec::new();
+        let mut z_kpc = Vec::new();
+        let mut nh_cm3 = Vec::new();
+        let mut temp_k = Vec::new();
+        let mut hsml_kpc = Vec::new();
+        let mut mass_msun = Vec::new();
+
+        // Coarse uniform isotropic background (excluding void corner)
+        for iz in 0..4 {
+            for iy in 0..4 {
+                for ix in 0..4 {
+                    let x = -750.0 + ix as f32 * 500.0;
+                    let y = -750.0 + iy as f32 * 500.0;
+                    let z = -750.0 + iz as f32 * 500.0;
+                    if x < -400.0 && y < -400.0 && z < -400.0 {
+                        continue;
+                    }
+                    x_kpc.push(x);
+                    y_kpc.push(y);
+                    z_kpc.push(z);
+                    nh_cm3.push(1.0e-6);
+                    temp_k.push(1.0e6);
+                    hsml_kpc.push(250.0);
+                    mass_msun.push(1.0e8);
+                }
+            }
+        }
+
+        // Thin 1D off-center cosmic-web filament with uniform internal density & large hsml
+        // (so ONLY filament significance drives refinement, not h_min or internal gradient!)
+        for i in 0..24 {
+            let t = i as f32 / 23.0;
+            x_kpc.push(350.0 + 350.0 * t);
+            y_kpc.push(550.0 + 0.5 * (i % 2) as f32);
+            z_kpc.push(-450.0);
+            nh_cm3.push(8.0e-6); // ~0.9 dex above 1e-6 background (< 1.25 dex density_excess threshold)
+            temp_k.push(1.0e6);
+            hsml_kpc.push(220.0);
+            mass_msun.push(5.0e7);
+        }
+
+        let n = x_kpc.len();
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "test-wave88c-offcenter-filament".into(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.5,
+                box_size_kpc: 2000.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 200.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![0.0; n],
+            nh_cm3,
+            temp_k,
+            metallicity_zsun: vec![0.1; n],
+            hsml_kpc,
+            mass_msun,
+            x_hi: vec![1.0e-3; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+
+        let svo = AdaptiveSvo::build(
+            &snap,
+            AdaptiveSvoConfig {
+                field: VolumeField::NH,
+                refinement_mode: RefinementMode::SimulationDriven,
+                max_depth: 3,
+                brick_size: 8,
+                h_alpha: 0.1,                      // disable h_min trigger
+                grad_threshold: 5.0,               // disable gradient trigger
+                density_excess_threshold_dex: 5.0, // disable density-excess trigger
+                filament_threshold: 0.65,          // ONLY filament anisotropy trigger active
+                ..Default::default()
+            },
+        );
+
+        let fil_leaf = svo
+            .find_leaf_at([525.0, 550.0, -450.0])
+            .expect("filament leaf must exist");
+        assert!(
+            fil_leaf.depth >= 2,
+            "Off-center 1D filament must refine via filament significance (depth >= 2), got {}",
+            fil_leaf.depth
+        );
+        assert!(
+            svo.nodes
+                .iter()
+                .any(|n| n.filament_score >= 0.65 && n.refinement_reason == "filament"),
+            "Expected at least one node refined specifically by filament significance"
+        );
+
+        // Void corner stays coarse
+        let void_leaf = svo.find_leaf_at([-700.0, -700.0, -700.0]).unwrap();
+        assert!(void_leaf.depth <= 1);
+    }
+
+    #[test]
+    fn test_igm_to_galaxy_progressive_zoom_in_and_vram_budget_enforcement() {
+        let snap = build_igm_multiscale_offcenter_snapshot();
+        let svo = AdaptiveSvo::build(
+            &snap,
+            AdaptiveSvoConfig {
+                field: VolumeField::NH,
+                refinement_mode: RefinementMode::SimulationDriven,
+                max_depth: 4,
+                brick_size: 16,
+                ..Default::default()
+            },
+        );
+
+        let galaxy_a = [1400.0, -1000.0, 600.0];
+        let scales_kpc = [2000.0, 500.0, 150.0, 25.0];
+        let plans = svo.plan_igm_zoom_sequence(galaxy_a, &scales_kpc, Some(64.0));
+        assert_eq!(plans.len(), 4);
+
+        // Regimes progress from IGM box -> Group/Cluster -> Galaxy CGM Halo -> Galaxy Disk Core
+        assert_eq!(plans[0].regime, ZoomScaleRegime::IgmBox);
+        assert_eq!(plans[1].regime, ZoomScaleRegime::GroupCluster);
+        assert_eq!(plans[2].regime, ZoomScaleRegime::GalaxyHaloCgm);
+        assert_eq!(plans[3].regime, ZoomScaleRegime::GalaxyDiskCore);
+
+        // Target LOD depth and target brick depth increase monotonically as we zoom in (Mpc -> kpc)
+        for w in plans.windows(2) {
+            assert!(
+                w[1].target_lod_depth >= w[0].target_lod_depth,
+                "target_lod_depth must be monotonic across zoom-in: {} -> {}",
+                w[0].target_lod_depth,
+                w[1].target_lod_depth
+            );
+            assert!(
+                w[1].target_brick_depth >= w[0].target_brick_depth,
+                "target_brick_depth must be monotonic across zoom-in: {} -> {}",
+                w[0].target_brick_depth,
+                w[1].target_brick_depth
+            );
+            assert!(
+                w[1].target_voxel_size_kpc <= w[0].target_voxel_size_kpc,
+                "target_voxel_size_kpc must not coarsen during zoom-in: {} -> {}",
+                w[0].target_voxel_size_kpc,
+                w[1].target_voxel_size_kpc
+            );
+        }
+
+        // At galaxy-core scale (25 kpc), the planner must select a max_depth brick covering Galaxy A
+        let zoomed = &plans[3];
+        assert_eq!(
+            zoomed.target_brick_depth, 4,
+            "Zooming into Galaxy A at 25 kpc must select max_depth=4 brick covering Galaxy A, got {}",
+            zoomed.target_brick_depth
+        );
+        assert!(
+            zoomed.target_voxel_size_kpc < plans[0].target_voxel_size_kpc,
+            "Galaxy zoom-in must strictly sharpen voxel resolution vs IGM overview ({:.3} vs {:.3} kpc)",
+            zoomed.target_voxel_size_kpc,
+            plans[0].target_voxel_size_kpc
+        );
+
+        // Verify strict VRAM & brick-count budget enforcement + determinism
+        let mut tight_req = IgmZoomRequest::new(galaxy_a, 25.0);
+        tight_req.vram_budget_mb = Some(0.12); // ~5 bricks at 23,328 B/brick
+        tight_req.max_bricks = Some(4);
+        let tight_a = svo.plan_igm_to_galaxy_zoom(&tight_req);
+        let tight_b = svo.plan_igm_to_galaxy_zoom(&tight_req);
+
+        assert!(
+            tight_a.resident_vram_bytes <= tight_a.vram_budget_bytes,
+            "Resident VRAM ({}) must not exceed budget ({})",
+            tight_a.resident_vram_bytes,
+            tight_a.vram_budget_bytes
+        );
+        assert!(
+            tight_a.selected.len() <= 4,
+            "Selected brick count ({}) must respect max_bricks=4",
+            tight_a.selected.len()
+        );
+        assert!(
+            tight_a.target_brick_depth >= 3,
+            "Even under tight 4-brick budget, target Galaxy A must be prioritized at fine depth (got {})",
+            tight_a.target_brick_depth
+        );
+
+        // Exact determinism check
+        let ids_a: Vec<u32> = tight_a.selected.iter().map(|s| s.node_id).collect();
+        let ids_b: Vec<u32> = tight_b.selected.iter().map(|s| s.node_id).collect();
+        assert_eq!(ids_a, ids_b);
+        assert_eq!(tight_a.resident_vram_bytes, tight_b.resident_vram_bytes);
+
+        // Convenience Mpc constructor matches kpc constructor
+        let mpc_plan = svo.plan_igm_to_galaxy_zoom(&IgmZoomRequest::from_mpc(galaxy_a, 2.0));
+        assert_eq!(mpc_plan.regime, ZoomScaleRegime::IgmBox);
+        assert_eq!(mpc_plan.target_lod_depth, plans[0].target_lod_depth);
     }
 }
