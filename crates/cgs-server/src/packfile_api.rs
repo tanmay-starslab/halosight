@@ -76,10 +76,12 @@ impl FileStamp {
     }
 }
 
+type SharedPackfileReader = Arc<Mutex<PackfileReader<File>>>;
+
 struct CachedPackfile {
     stamp: FileStamp,
     header: PackfileHeader,
-    reader: Arc<Mutex<PackfileReader<File>>>,
+    reader: SharedPackfileReader,
     last_used_seq: u64,
 }
 
@@ -119,7 +121,7 @@ impl PackfileCache {
     fn get_or_open(
         &self,
         canonical_path: &Path,
-    ) -> Result<(PackfileHeader, Arc<Mutex<PackfileReader<File>>>), PackfileError> {
+    ) -> Result<(PackfileHeader, SharedPackfileReader), PackfileError> {
         let meta = std::fs::metadata(canonical_path)?;
         let stamp = FileStamp::from_metadata(&meta);
 
