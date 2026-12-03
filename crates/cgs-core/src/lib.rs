@@ -515,13 +515,21 @@ pub use nebular_sed::{
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,
-    compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions, ion_fraction,
-    ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
+    compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions,
+    evaluate_all_lines_surface_brightness, evaluate_line_emissivity,
+    evaluate_line_emissivity_with_table, halpha_case_b_eff_alpha_cgs, hydrogen_case_b_alpha_cgs,
+    ion_fraction, ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
     ion_fraction_slice_with_model, ion_fraction_with_model, ion_number_density,
-    ion_number_density_with_model, ionization_model_catalog, log10_ion_fraction,
-    log10_ion_fraction_with_model, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
-    IonFractionPoint, IonId, IonSpec, IonizationModel, IonizationModelInfo, ALL_IONIZATION_MODELS,
-    ALL_IONS, CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE,
+    ion_number_density_with_model, ionization_model_catalog, load_cloudy_grid_table_or_fallback,
+    load_external_cloudy_grid_table, log10_ion_fraction, log10_ion_fraction_with_model,
+    surface_brightness_from_emissivity, tolman_sb_dimming_factor, AtomicEmissionLine,
+    AtomicEmissionLineSpec, CloudyGridProvenance, CloudyIonFractionsResponse, CloudyIonRatio,
+    CloudyIonSlice, ExternalCloudyGridTable, IonFractionPoint, IonId, IonSpec, IonizationModel,
+    IonizationModelInfo, LineEmissivityEvaluation, ALL_ATOMIC_EMISSION_LINES,
+    ALL_IONIZATION_MODELS, ALL_IONS, ATOMIC_ARCSEC2_PER_SR, ATOMIC_CM_PER_KPC,
+    CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE, EXTERNAL_CLOUDY_BIN_MAGIC,
+    TABLE_SOURCE_EMBEDDED_C17_FG11, TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT,
+    TABLE_SOURCE_EXTERNAL_C23_FG20,
 };
 pub use kinematics::{
     compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
