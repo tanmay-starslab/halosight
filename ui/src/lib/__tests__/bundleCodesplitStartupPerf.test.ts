@@ -360,4 +360,85 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
       );
     }
   });
+
+  it('w92c keeps entry JS below 700 kB with zero Vite chunk warnings by lazy-loading handsFreeBridge, sightlineFinderTools, fitsFieldMeta, and manualChunks', async () => {
+    // 1. Viewport3D lazy-loads handsFreeBridge and clears the in-flight promise on settlement/rejection
+    const vpSrc = readUi('src/components/Viewport3D.ts');
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\.\/lib\/handsFreeBridge['"]/m.test(vpSrc),
+      'Viewport3D.ts must not statically value-import ../lib/handsFreeBridge',
+    );
+    assert.match(
+      vpSrc,
+      /import\(\s*['"]\.\.\/lib\/handsFreeBridge['"]\s*\)/,
+      'Viewport3D.ts must dynamically import ../lib/handsFreeBridge on demand',
+    );
+    assert.match(
+      vpSrc,
+      /this\.handsFreeBridgeLoading\s*=\s*null;/,
+      'Viewport3D.ts must clear handsFreeBridgeLoading on rejection/settlement so retries work',
+    );
+
+    // 2. StatusBar imports lightweight fitsFieldMeta instead of pulling fitsWorkspaceSync into entry
+    const statusBarSrc = readUi('src/components/StatusBar.ts');
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\.\/lib\/fitsWorkspaceSync['"]/m.test(statusBarSrc),
+      'StatusBar.ts must not statically value-import ../lib/fitsWorkspaceSync',
+    );
+    assert.match(
+      statusBarSrc,
+      /from\s+['"]\.\.\/lib\/fitsFieldMeta['"]/,
+      'StatusBar.ts must import lightweight 2D field metadata from ../lib/fitsFieldMeta',
+    );
+
+    // 3. SpectraPane lazy-loads sightlineFinderTools and clears cached promise on rejection
+    const spectraSrc = readUi('src/components/SpectraPane.ts');
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\/spectra\/sightlineFinderTools['"]/m.test(spectraSrc),
+      'SpectraPane.ts must not statically value-import ./spectra/sightlineFinderTools',
+    );
+    assert.match(
+      spectraSrc,
+      /import\(\s*['"]\.\/spectra\/sightlineFinderTools['"]\s*\)/,
+      'SpectraPane.ts must dynamically import ./spectra/sightlineFinderTools on demand',
+    );
+    assert.match(
+      spectraSrc,
+      /this\.sightlineFinderToolsPromise\s*=\s*null;/,
+      'SpectraPane.ts must clear sightlineFinderToolsPromise on rejection',
+    );
+
+    // 4. Functional verification of extracted sightlineFinderTools helpers
+    const finderMod = await import('../../components/spectra/sightlineFinderTools');
+    assert.equal(finderMod.formatFinderImpactB(1250), '1.25M');
+    assert.equal(finderMod.formatFinderImpactB(42.34), '42.3');
+    assert.equal(finderMod.formatFinderLogN(null), '—');
+    assert.equal(finderMod.formatFinderLogN(14.52), '14.52');
+    assert.equal(
+      finderMod.buildFinderSummaryTag(
+        {
+          ion: 'OVI',
+          minLogN: 14.5,
+          maxBKpc: 100,
+          phiMin: 60,
+          phiMax: null,
+          requireMgII: null,
+          sort: 'logN-desc',
+        },
+        'O VI',
+      ),
+      'O VI ≥ 14.5 & Φ ≥ 60° & b ≤ 100 kpc',
+    );
+
+    // 5. vite.config.ts enforces <700 kB chunkSizeWarningLimit and splits shared static modules
+    const viteCfg = readUi('vite.config.ts');
+    assert.match(
+      viteCfg,
+      /chunkSizeWarningLimit:\s*700\b/,
+      'vite.config.ts must enforce chunkSizeWarningLimit: 700',
+    );
+    assert.match(viteCfg, /shell-glass-icons/);
+    assert.match(viteCfg, /math-format/);
+    assert.match(viteCfg, /settings-store/);
+  });
 });

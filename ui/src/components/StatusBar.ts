@@ -7,7 +7,7 @@ import {
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { settingsStore } from '../state/settingsStore';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
-import { MAP_2D_FIELD_BY_ID, mapStoreFieldTo2DField } from '../lib/fitsWorkspaceSync';
+import { MAP_2D_FIELD_BY_ID, mapStoreFieldTo2DField } from '../lib/fitsFieldMeta';
 import { TOOLKIT_REGISTRY_COUNT } from '../lib/toolkitIds';
 import { LABS_HUB_COUNT } from '../data/defaultShortcuts';
 import type { StudioState } from '../types';
