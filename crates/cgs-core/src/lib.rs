@@ -69,6 +69,7 @@ pub mod galax_toolkit;
 pub mod galfit_toolkit;
 pub mod galapy_toolkit;
 pub mod galpy_toolkit;
+pub mod gaussian_splat;
 pub mod gizmo_fire_toolkit;
 pub mod grb_afterglow;
 pub mod grizli_toolkit;
@@ -412,6 +413,16 @@ pub use galfit_toolkit::{
     GalfitToolkitRequest, GalfitToolkitResponse, RadialProfilePoint as GalfitRadialProfilePoint,
     SersicComponent, SersicUncertainties, StatmorphDiagnostics, DEFAULT_MAG_ZEROPOINT,
     EXP_DISK_RE_OVER_RS, MAX_CUTOUT_DIM, MIN_CUTOUT_DIM,
+};
+pub use gaussian_splat::{
+    normalize_quat_f64, quat_from_axis_angle, quat_to_rotation_matrix, read_splat_pack,
+    read_splat_pack_prefix, read_splat_pack_prefix_with_limits, read_splat_pack_with_limits,
+    render_beer_lambert_map, render_optically_thin_map, rotation_matrix_from_euler_zyx,
+    sort_splats_by_importance, splats_from_snapshot, write_splat_pack, write_splat_pack_to_bytes,
+    AstroGaussianSplat, BeerLambertMapResult, OpticallyThinMapResult, ProjectedGaussian2D,
+    ProjectionGridSpec, SnapshotSplatConfig, SplatError, SplatPackHeader, SplatPackLimits,
+    SplatPhase, DEFAULT_CUTOFF_SIGMA, DEFAULT_MAX_SPLAT_COUNT, MIN_SCALE_KPC,
+    SPLAT_PACK_HEADER_SIZE, SPLAT_PACK_MAGIC, SPLAT_PACK_VERSION, SPLAT_RECORD_BYTES,
 };
 pub use grb_afterglow::{
     analyze_grb_afterglow, beaming_factor_fb, blandford_mckee_gamma, blastwave_gamma_at_time,
