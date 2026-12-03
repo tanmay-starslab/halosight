@@ -85,6 +85,7 @@ import {
   applyWorkspaceSession,
   captureWorkspaceSession,
   type WorkspaceSessionBundleV1,
+  type WorkspaceSessionRestoreSummary,
 } from './lib/workspaceSession';
 import {
   buildMainWindowUrl,
@@ -3587,33 +3588,59 @@ function bootstrap(): void {
     });
   };
 
-  const applyCurrentWorkspaceSession = (session: WorkspaceSessionBundleV1) =>
-    applyWorkspaceSession(session, {
-      resolveObject: (objectId) => {
-        const clean = objectId.trim();
-        if (!clean) return null;
-        const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-        return (
-          allObjs.find((o) => o.id === clean) ??
-          allObjs.find((o) => o.id.toLowerCase() === clean.toLowerCase()) ??
-          allObjs.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
-          null
-        );
-      },
+  const resolveSessionObject = (objectId: string): CosmicObject | null => {
+    const clean = objectId.trim();
+    if (!clean) return null;
+    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+    return (
+      allObjs.find((o) => o.id === clean) ??
+      allObjs.find((o) => o.id.toLowerCase() === clean.toLowerCase()) ??
+      allObjs.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
+      null
+    );
+  };
+
+  const applyCurrentWorkspaceSession = async (
+    session: WorkspaceSessionBundleV1,
+  ): Promise<WorkspaceSessionRestoreSummary> => {
+    if (!resolveSessionObject(session.object.id)) {
+      try {
+        await ensureFullCatalogLoaded();
+      } catch {
+        // Proceed with scale fallback if deferred catalog hydration fails.
+      }
+    }
+    return applyWorkspaceSession(session, {
+      resolveObject: resolveSessionObject,
       selectObject: (obj) => {
         if (obj.id !== store.get().activeObject.id) {
           store.selectObject(obj);
         }
       },
       setScale: (scale) => {
-        store.patch({ activeScale: scale });
+        const st = store.get();
+        const fallbackObj = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
+        if (fallbackObj) {
+          if (fallbackObj.id !== st.activeObject.id) {
+            store.selectObject(fallbackObj);
+          } else if (st.activeScale !== scale) {
+            store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+          }
+        } else {
+          store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+        }
       },
       setWorkspaceTab: (tab) => {
         activateWorkspace(tab);
       },
       setLayoutMode: (layoutMode, swapPanes) => {
+        const activeWs = workspaceRouter.getActive();
+        const effectiveLayoutMode = activeWs === 'spectra' ? 'spectra' : layoutMode;
+        if (effectiveLayoutMode !== 'spectra') {
+          prevCgmLayoutMode = effectiveLayoutMode;
+        }
         store.patch({
-          layoutMode,
+          layoutMode: effectiveLayoutMode,
           ...(typeof swapPanes === 'boolean' ? { swapPanes } : {}),
         });
       },
@@ -3646,6 +3673,7 @@ function bootstrap(): void {
         settingsStore.update({ backendModeByToolkit: overrides });
       },
     });
+  };
 
   const projectBundleModal = createLazyModal(
     'projectBundle',

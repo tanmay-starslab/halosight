@@ -63,7 +63,9 @@ export interface ProjectBundleModalOptions {
   captureCurrentBundle: () => CgsProjectBundle;
   applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
   captureWorkspaceSession?: () => WorkspaceSessionBundleV1;
-  applyWorkspaceSession?: (session: WorkspaceSessionBundleV1) => WorkspaceSessionRestoreSummary;
+  applyWorkspaceSession?: (
+    session: WorkspaceSessionBundleV1,
+  ) => WorkspaceSessionRestoreSummary | Promise<WorkspaceSessionRestoreSummary>;
   onCopyText: (text: string) => Promise<boolean>;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -1645,17 +1647,24 @@ export class ProjectBundleModal {
       this.opts.onNotify?.('Workspace session rejected', msg);
       return;
     }
+    const gen = this.invalidateDraftRequests();
     try {
       const text = await file.text();
-      this.importWorkspaceSessionText(file.name, text);
+      if (gen !== this.draftGeneration) return;
+      await this.importWorkspaceSessionText(file.name, text, gen);
     } catch (err) {
+      if (gen !== this.draftGeneration) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus('error', `Could not read "${file.name}": ${msg}`);
       uisfx.play('click');
     }
   }
 
-  private importWorkspaceSessionText(filename: string, rawText: string): void {
+  private async importWorkspaceSessionText(
+    filename: string,
+    rawText: string,
+    gen: number,
+  ): Promise<void> {
     const parsed = parseWorkspaceSessionJson(rawText);
     if (!parsed.ok) {
       this.setStatus('error', `Rejected "${filename}": ${parsed.error}`);
@@ -1667,10 +1676,13 @@ export class ProjectBundleModal {
       this.setStatus('error', 'Workspace session restore is not configured in this view.');
       return;
     }
-    const summary = this.opts.applyWorkspaceSession(parsed.session);
+    const summary = await this.opts.applyWorkspaceSession(parsed.session);
+    if (gen !== this.draftGeneration) return;
+    this.latestReport = null;
     this.draftBundle = this.opts.captureCurrentBundle();
     this.syncDraftInputs();
     this.renderLiveSummary();
+    this.renderValidationState();
     this.renderWorkspaceSessionSummary();
     uisfx.play('select');
 
@@ -1700,7 +1712,7 @@ export class ProjectBundleModal {
       const text = await file.text();
       if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
       if (isWorkspaceSessionCandidate(file.name, text)) {
-        this.importWorkspaceSessionText(file.name, text);
+        await this.importWorkspaceSessionText(file.name, text, gen);
         return;
       }
       const parsed = JSON.parse(text) as CgsProjectBundle;

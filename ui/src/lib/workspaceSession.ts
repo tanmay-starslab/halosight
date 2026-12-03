@@ -740,11 +740,11 @@ export function applyWorkspaceSession(
   // 3. Icon & logo style
   adapters.setIconAndLogoStyle(session.iconStyle, session.brandLogo);
 
-  // 4. Layout mode
-  adapters.setLayoutMode(session.layoutMode, session.swapPanes);
-
-  // 5. Workspace tab
+  // 4. Workspace tab (activate before layoutMode so workspace activation does not clobber restored layout)
   adapters.setWorkspaceTab(session.workspaceTab);
+
+  // 5. Layout mode
+  adapters.setLayoutMode(session.layoutMode, session.swapPanes);
 
   // 6. Active colormap & field
   adapters.setColormap(session.colormap, session.activeField);
