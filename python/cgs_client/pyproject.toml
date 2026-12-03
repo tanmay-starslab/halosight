@@ -12,7 +12,39 @@ license = { text = "MIT" }
 authors = [
   { name = "Tanmay Singh", email = "tsingh65@asu.edu" }
 ]
+keywords = [
+  "astronomy",
+  "astrophysics",
+  "cgm",
+  "cosmology",
+  "halosight",
+  "hdf5",
+  "spectroscopy",
+  "visualization",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Astronomy",
+  "Topic :: Scientific/Engineering :: Physics",
+  "Topic :: Scientific/Engineering :: Visualization",
+  "Typing :: Typed",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/tanmay-starslab/halosight"
+Repository = "https://github.com/tanmay-starslab/halosight"
+Issues = "https://github.com/tanmay-starslab/halosight/issues"
+Documentation = "https://github.com/tanmay-starslab/halosight/blob/main/python/cgs_client/README.md"
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.22"]
