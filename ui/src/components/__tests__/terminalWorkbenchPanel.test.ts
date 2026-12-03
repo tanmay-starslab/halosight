@@ -8,11 +8,13 @@ import {
   WORKBENCH_OPT_IN_SNIPPET,
   WORKBENCH_QUICK_SNIPPETS,
   buildCwdBreadcrumbs,
+  createAuthenticatedFetchEventSource,
   navigateWorkbenchHistory,
   parseAnsiSegments,
   renderAnsiToHtml,
   stripAnsiPlainText,
 } from '../TerminalWorkbenchPanel';
+import { configureEmbeddedServer } from '../../api/client';
 import type { FloatingWindowHandle, FloatingWindowManager } from '../FloatingWindowManager';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -377,6 +379,190 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
       panel.destroy();
       assert.equal(closedStreams, 1);
       assert.equal(closeCalled, 1);
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  });
+
+  it('authenticates fetch-based SSE stream with desktop bearer token and parses SSE frames', async () => {
+    configureEmbeddedServer('http://127.0.0.1:49152', 'desktop-sse-secret');
+    try {
+      let seenAuth: string | null = null;
+      let seenAccept: string | null = null;
+      const encoder = new TextEncoder();
+      const ssePayload =
+        ': keepalive\n\n' +
+        'event: snapshot\n' +
+        'data: {"session_id":"term-9","label":"Tab","cwd":"/tmp","running":true,"next_seq":1}\n\n' +
+        'id: 1\n' +
+        'event: chunk\n' +
+        'data: {"seq":1,"command_id":1,"stream":"stdout","text":"hi-auth","timestamp_ms":1}\n\n';
+
+      const fakeFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const hdrs = new Headers(init?.headers);
+        seenAuth = hdrs.get('Authorization');
+        seenAccept = hdrs.get('Accept');
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(ssePayload));
+            controller.close();
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }) as typeof fetch;
+
+      const received: Array<{ type: string; data: string }> = [];
+      await new Promise<void>((resolveDone) => {
+        const es = createAuthenticatedFetchEventSource(
+          'http://127.0.0.1:49152/api/terminal/sessions/term-9/stream?since_seq=0',
+          fakeFetch,
+          'http://127.0.0.1:49152',
+        );
+        es.addEventListener('snapshot', (ev) => {
+          received.push({ type: 'snapshot', data: String((ev as MessageEvent).data) });
+        });
+        es.addEventListener('chunk', (ev) => {
+          received.push({ type: 'chunk', data: String((ev as MessageEvent).data) });
+          es.close();
+          resolveDone();
+        });
+      });
+
+      assert.equal(seenAuth, 'Bearer desktop-sse-secret');
+      assert.equal(seenAccept, 'text/event-stream');
+      assert.equal(received.length, 2);
+      assert.equal(received[0].type, 'snapshot');
+      assert.equal(received[1].type, 'chunk');
+      assert.ok(received[1].data.includes('hi-auth'));
+    } finally {
+      configureEmbeddedServer('', '');
+    }
+  });
+
+  it('disables Interrupt control and skips POST /interrupt when interrupt_supported is false', async () => {
+    class MiniEl {
+      tagName: string;
+      className = '';
+      textContent = '';
+      innerHTML = '';
+      type = '';
+      value = '';
+      disabled = false;
+      hidden = false;
+      autocomplete = '';
+      spellcheck = false;
+      placeholder = '';
+      tabIndex = 0;
+      scrollTop = 0;
+      scrollHeight = 100;
+      attrs = new Map<string, string>();
+      children: MiniEl[] = [];
+      classList = {
+        set: new Set<string>(),
+        add: (...cls: string[]) => cls.forEach((c) => this.classList.set.add(c)),
+        remove: (...cls: string[]) => cls.forEach((c) => this.classList.set.delete(c)),
+        toggle: (c: string, force?: boolean) => {
+          const next = force ?? !this.classList.set.has(c);
+          if (next) this.classList.set.add(c);
+          else this.classList.set.delete(c);
+          return next;
+        },
+        contains: (c: string) => this.classList.set.has(c),
+      };
+      constructor(tag: string) {
+        this.tagName = tag.toUpperCase();
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      }
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      }
+      append(...nodes: MiniEl[]) {
+        this.children.push(...nodes);
+      }
+      addEventListener() {}
+      querySelectorAll() {
+        return [];
+      }
+      focus() {}
+      setSelectionRange() {}
+      remove() {}
+    }
+
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: (tag: string) => new MiniEl(tag),
+    };
+
+    try {
+      let interruptPosted = false;
+      const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/terminal/sessions') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              requires_auth: false,
+              loopback_bind: true,
+              interrupt_supported: false,
+              snippets: WORKBENCH_QUICK_SNIPPETS,
+              sessions: [
+                {
+                  id: 'term-win',
+                  label: 'Win Shell',
+                  cwd: 'C:\\astro',
+                  activate_env: false,
+                  running: true,
+                  command_count: 1,
+                  last_exit_code: null,
+                  buffered_bytes: 0,
+                  next_seq: 1,
+                  created_at_ms: 1,
+                  updated_at_ms: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-win/output')) {
+          return new Response(
+            JSON.stringify({
+              session_id: 'term-win',
+              label: 'Win Shell',
+              cwd: 'C:\\astro',
+              running: true,
+              chunks: [],
+              next_seq: 1,
+              dropped_chunks: 0,
+              total_bytes: 0,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/interrupt')) {
+          interruptPosted = true;
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      const panel = new TerminalWorkbenchPanel({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+        eventSourceFactory: () => null,
+      });
+
+      await panel.refresh();
+      const interrupted = await panel.interruptActiveCommand();
+      assert.equal(interrupted, false);
+      assert.equal(interruptPosted, false);
+      panel.destroy();
     } finally {
       (globalThis as Record<string, unknown>).document = prevDocument;
     }

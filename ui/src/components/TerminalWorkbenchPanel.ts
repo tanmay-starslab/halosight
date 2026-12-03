@@ -1,4 +1,4 @@
-import { API_BASE } from '../api/client';
+import { API_BASE, getDesktopAuthToken } from '../api/client';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -44,6 +44,7 @@ export interface ListTerminalSessionsPayload {
   enabled: boolean;
   requires_auth: boolean;
   loopback_bind: boolean;
+  interrupt_supported?: boolean;
   active_env?: string | null;
   allowed_roots?: string[];
   snippets?: TerminalQuickSnippet[];
@@ -98,6 +99,151 @@ export interface TerminalEventSourceLike {
 }
 
 export type TerminalEventSourceFactory = (url: string) => TerminalEventSourceLike | null;
+
+/**
+ * Authenticated fetch-based Server-Sent Events (SSE) stream adapter implementing
+ * `TerminalEventSourceLike`. Unlike native `EventSource`, this routes through
+ * `fetchImpl` (which carries Tauri's `Authorization: Bearer` header and browser
+ * same-origin cookies) without ever leaking auth tokens in URL query strings.
+ */
+export function createAuthenticatedFetchEventSource(
+  url: string,
+  fetchImpl: typeof fetch,
+  apiBase = API_BASE,
+): TerminalEventSourceLike {
+  const listeners = new Map<string, Array<(ev: MessageEvent | Event) => void>>();
+  const abortCtrl = new AbortController();
+  let closed = false;
+  let readyState = 0; // CONNECTING
+
+  const emit = (type: string, data?: string, lastEventId = ''): void => {
+    const list = listeners.get(type);
+    if (!list || list.length === 0) return;
+    const ev =
+      type === 'error'
+        ? ({ type: 'error' } as Event)
+        : ({ type, data: data ?? '', lastEventId } as MessageEvent);
+    for (const fn of [...list]) {
+      try {
+        fn(ev);
+      } catch {
+        // Isolate listener exceptions
+      }
+    }
+  };
+
+  const start = async (): Promise<void> => {
+    try {
+      const headers = new Headers({ Accept: 'text/event-stream' });
+      const desktopToken = getDesktopAuthToken();
+      if (
+        desktopToken &&
+        apiBase &&
+        (url === apiBase || url.startsWith(`${apiBase}/`) || url.startsWith(`${apiBase}?`)) &&
+        !headers.has('Authorization')
+      ) {
+        headers.set('Authorization', `Bearer ${desktopToken}`);
+      }
+      const resp = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        signal: abortCtrl.signal,
+      });
+      if (closed) return;
+      if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+        readyState = 2;
+        emit('error');
+        return;
+      }
+      readyState = 1; // OPEN
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let eventType = 'message';
+      let eventId = '';
+      let dataLines: string[] = [];
+
+      const flushFrame = (): void => {
+        if (dataLines.length === 0) {
+          eventType = 'message';
+          return;
+        }
+        const payload = dataLines.join('\n');
+        const type = eventType || 'message';
+        const id = eventId;
+        eventType = 'message';
+        dataLines = [];
+        emit(type, payload, id);
+      };
+
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) {
+          if (buffer.length > 0) {
+            const trailing = buffer.replace(/\r$/, '');
+            if (trailing.startsWith('data:')) {
+              dataLines.push(trailing.slice(5).replace(/^ /, ''));
+            }
+            buffer = '';
+          }
+          flushFrame();
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        let nlIdx = buffer.indexOf('\n');
+        while (nlIdx >= 0) {
+          const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
+          buffer = buffer.slice(nlIdx + 1);
+          if (rawLine === '') {
+            flushFrame();
+          } else if (rawLine.startsWith(':')) {
+            // SSE comment / keepalive
+          } else {
+            const colon = rawLine.indexOf(':');
+            const field = colon >= 0 ? rawLine.slice(0, colon) : rawLine;
+            const val = colon >= 0 ? rawLine.slice(colon + 1).replace(/^ /, '') : '';
+            if (field === 'event') eventType = val;
+            else if (field === 'data') dataLines.push(val);
+            else if (field === 'id') eventId = val;
+          }
+          nlIdx = buffer.indexOf('\n');
+        }
+      }
+      if (!closed) {
+        readyState = 2;
+        emit('error');
+      }
+    } catch {
+      if (!closed) {
+        readyState = 2;
+        emit('error');
+      }
+    }
+  };
+
+  // Defer stream open by a microtask so callers can register listeners first.
+  void Promise.resolve().then(() => {
+    if (!closed) {
+      void start();
+    }
+  });
+
+  return {
+    get readyState() {
+      return readyState;
+    },
+    addEventListener(type: string, listener: (ev: MessageEvent | Event) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(listener);
+      listeners.set(type, list);
+    },
+    close() {
+      closed = true;
+      readyState = 2;
+      abortCtrl.abort();
+    },
+  };
+}
 
 export interface SessionOutputPayload {
   session_id: string;
@@ -510,6 +656,7 @@ export class TerminalWorkbenchPanel {
   private readonly runBtn: HTMLButtonElement;
 
   private enabled = false;
+  private interruptSupported = true;
   private disabledReason: string | null =
     'Local terminal execution is disabled by default. Restart cgs-server on loopback (127.0.0.1) with CGS_ENABLE_LOCAL_TERMINAL=1 to enable it.';
   private snippets: TerminalQuickSnippet[] = [...WORKBENCH_QUICK_SNIPPETS];
@@ -529,7 +676,7 @@ export class TerminalWorkbenchPanel {
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => fetch(input, init));
     this.eventSourceFactory =
       opts.eventSourceFactory ??
-      (typeof EventSource !== 'undefined' ? (url: string) => new EventSource(url) : null);
+      ((url: string) => createAuthenticatedFetchEventSource(url, this.fetchImpl, this.apiBase));
     this.windowManager = opts.floatingWindowManager ?? defaultFloatingWindowManager;
     this.mode = opts.mode ?? 'embedded';
     this.onNotify = opts.onNotify;
@@ -543,7 +690,7 @@ export class TerminalWorkbenchPanel {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
         const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
         const selection = typeof window !== 'undefined' ? window.getSelection?.()?.toString() ?? '' : '';
-        if (tab?.running && !selection) {
+        if (this.interruptSupported && tab?.running && !selection) {
           ev.preventDefault();
           void this.interruptActiveCommand();
         }
@@ -983,6 +1130,7 @@ export class TerminalWorkbenchPanel {
       if (this.destroyed) return;
 
       this.enabled = Boolean(data.enabled);
+      this.interruptSupported = data.interrupt_supported ?? true;
       this.disabledReason = data.disabled_reason ?? null;
       if (Array.isArray(data.snippets) && data.snippets.length > 0) {
         this.snippets = data.snippets;
@@ -1011,6 +1159,7 @@ export class TerminalWorkbenchPanel {
         }
         for (const id of [...this.tabOrder]) {
           if (!seen.has(id)) {
+            this.disconnectSessionStream(id);
             this.tabs.delete(id);
             this.tabOrder = this.tabOrder.filter((x) => x !== id);
           }
@@ -1307,7 +1456,7 @@ export class TerminalWorkbenchPanel {
   }
 
   async interruptActiveCommand(): Promise<boolean> {
-    if (this.destroyed || !this.activeTabId) return false;
+    if (this.destroyed || !this.activeTabId || !this.interruptSupported) return false;
     const sessionId = this.activeTabId;
     try {
       const resp = await this.fetchImpl(
@@ -1607,7 +1756,13 @@ export class TerminalWorkbenchPanel {
     }
 
     this.newTabBtn.disabled = !this.enabled;
-    this.interruptBtn.disabled = !this.enabled || !tab?.running;
+    this.interruptBtn.disabled = !this.enabled || !this.interruptSupported || !tab?.running;
+    this.interruptBtn.setAttribute(
+      'data-tooltip',
+      this.interruptSupported
+        ? 'Send SIGINT (Ctrl+C) to interrupt running command'
+        : 'SIGINT interrupt is not supported on this platform; use Kill instead',
+    );
     this.killBtn.disabled = !this.enabled || !tab?.running;
     this.clearBtn.disabled = !this.enabled || !tab;
     this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0;

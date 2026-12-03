@@ -828,6 +828,7 @@ pub struct ListTerminalSessionsResponse {
     pub enabled: bool,
     pub requires_auth: bool,
     pub loopback_bind: bool,
+    pub interrupt_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_env: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1615,6 +1616,7 @@ pub async fn list_sessions_handler(State(state): State<AppState>) -> Response {
         enabled,
         requires_auth: state.auth_token.is_some(),
         loopback_bind,
+        interrupt_supported: cfg!(unix),
         active_env,
         allowed_roots,
         snippets: quick_command_snippets(),
@@ -1984,10 +1986,25 @@ pub async fn session_interrupt_handler(
             .into_response();
     };
 
+    if !cfg!(unix) {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "session_id": id,
+                "interrupted": false,
+                "supported": false,
+                "signal": "SIGINT",
+                "error": "SIGINT process-group interrupt is not supported on this platform; use Kill instead.",
+            })),
+        )
+            .into_response();
+    }
+
     let interrupted = session.interrupt_active();
     Json(json!({
         "session_id": id,
         "interrupted": interrupted,
+        "supported": true,
         "signal": "SIGINT",
     }))
     .into_response()
