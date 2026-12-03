@@ -328,3 +328,121 @@ def test_cli_main_pass_fail_output_and_invalid_args(
     rc_bad_timeout = verifier.main(["--url", "http://127.0.0.1:8790", "--timeout", "0"])
     assert rc_bad_timeout == 2
     assert "timeout" in capsys.readouterr().err
+
+
+def test_base_url_rejects_query_and_fragment_components(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for bad_url in (
+        "http://127.0.0.1:8790?tenant=x",
+        "http://127.0.0.1:8790/#section",
+        "http://127.0.0.1:8790?",
+        "http://127.0.0.1:8790#",
+    ):
+        with pytest.raises(ValueError, match="query and fragment"):
+            verifier.validate_base_url(bad_url)
+        rc = verifier.main(["--url", bad_url])
+        assert rc == 2
+        assert "query and fragment" in capsys.readouterr().err
+
+
+def test_invalid_ca_bundle_returns_config_error_and_skipped_for_http(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing_ca = tmp_path / "does-not-exist.pem"
+    bad_pem = tmp_path / "invalid.pem"
+    bad_pem.write_text("not a valid pem certificate\n", encoding="utf-8")
+
+    # Missing or invalid CA bundle on HTTPS target -> ValueError / CLI exit code 2
+    for ca_path in (missing_ca, bad_pem):
+        with pytest.raises(ValueError, match="Invalid CA bundle"):
+            verifier.verify_live_server(
+                "https://127.0.0.1:8790",
+                ca_bundle=str(ca_path),
+            )
+        rc = verifier.main(["--url", "https://127.0.0.1:8790", "--ca-bundle", str(ca_path)])
+        assert rc == 2
+        assert "Invalid CA bundle" in capsys.readouterr().err
+
+    # HTTP target ignores CGS_CA_BUNDLE / --ca-bundle and succeeds
+    monkeypatch.setenv("CGS_CA_BUNDLE", str(missing_ca))
+    routes = _default_routes()
+    with _mock_server(routes) as base_url:
+        report = verifier.verify_live_server(base_url, timeout=5.0)
+    assert report["ok"] is True
+
+
+def test_cross_origin_redirect_strips_authorization_header() -> None:
+    origin_a_headers: List[Dict[str, str]] = []
+    origin_b_headers: List[Dict[str, str]] = []
+
+    routes_b = {
+        "/api/health": (
+            200,
+            "application/json",
+            json.dumps({"status": "ok"}).encode("utf-8"),
+        ),
+    }
+
+    with _mock_server(routes_b, received_headers=origin_b_headers) as url_b:
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                origin_a_headers.append(
+                    {k.lower(): v for k, v in self.headers.items()}
+                )
+                if self.path == "/api/health":
+                    self.send_response(302)
+                    self.send_header("Location", f"{url_b}/api/health")
+                    self.end_headers()
+                    return
+                if self.path == "/same-origin":
+                    self.send_response(302)
+                    self.send_header("Location", "/same-origin-target")
+                    self.end_headers()
+                    return
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        server_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        port_a = server_a.server_address[1]
+        thread_a = threading.Thread(target=server_a.serve_forever, daemon=True)
+        thread_a.start()
+        try:
+            url_a = f"http://127.0.0.1:{port_a}"
+            # Cross-origin redirect strips Authorization
+            res_cross = verifier.fetch_url(
+                f"{url_a}/api/health",
+                timeout=5.0,
+                auth_token="secret-token-123",
+            )
+            assert res_cross.error is None
+            assert res_cross.status_code == 200
+            assert origin_a_headers[0].get("authorization") == "Bearer secret-token-123"
+            assert len(origin_b_headers) == 1
+            assert "authorization" not in origin_b_headers[0]
+
+            # Same-origin redirect preserves Authorization
+            origin_a_headers.clear()
+            res_same = verifier.fetch_url(
+                f"{url_a}/same-origin",
+                timeout=5.0,
+                auth_token="secret-token-123",
+            )
+            assert res_same.error is None
+            assert res_same.status_code == 200
+            assert len(origin_a_headers) == 2
+            assert origin_a_headers[0].get("authorization") == "Bearer secret-token-123"
+            assert origin_a_headers[1].get("authorization") == "Bearer secret-token-123"
+        finally:
+            server_a.shutdown()
+            server_a.server_close()
+            thread_a.join(timeout=2.0)

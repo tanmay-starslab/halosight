@@ -123,6 +123,14 @@ def validate_base_url(raw_url: str) -> str:
         raise ValueError(
             f"Invalid server URL {raw_url!r}: only http:// and https:// URLs with a host are allowed"
         )
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError(
+            f"Invalid server URL {raw_url!r}: query and fragment components are not allowed"
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid server URL {raw_url!r}: {exc}") from exc
     return cleaned.rstrip("/")
 
 
@@ -145,11 +153,18 @@ def _validate_auth_token(token: Optional[str]) -> Optional[str]:
     return stripped or None
 
 
-def _build_ssl_context(ca_bundle: Optional[str]) -> Optional[ssl.SSLContext]:
+def _build_ssl_context(
+    ca_bundle: Optional[str], *, scheme: str = "https"
+) -> Optional[ssl.SSLContext]:
+    if scheme.lower() != "https":
+        return None
     bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
-    if bundle:
+    if not bundle:
+        return None
+    try:
         return ssl.create_default_context(cafile=bundle)
-    return None
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        raise ValueError(f"Invalid CA bundle {bundle!r}: {exc}") from exc
 
 
 def _decode_utf8(body: bytes) -> str:
@@ -322,6 +337,55 @@ DEFAULT_CHECKS: Tuple[CheckSpec, ...] = (
 )
 
 
+def _origin_tuple(url: str) -> Tuple[str, str, int]:
+    """Return normalized (scheme, host, port) origin for redirect checks."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that strips credentials on cross-origin redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        parsed_new = urllib.parse.urlsplit(new_req.full_url)
+        if parsed_new.scheme.lower() not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                new_req.full_url,
+                code,
+                f"disallowed redirect scheme {parsed_new.scheme!r}",
+                headers,
+                fp,
+            )
+        if _origin_tuple(req.full_url) != _origin_tuple(new_req.full_url):
+            sensitive = {"authorization", "proxy-authorization", "cookie"}
+            for key in list(new_req.headers.keys()):
+                if key.lower() in sensitive:
+                    del new_req.headers[key]
+            for key in list(new_req.unredirected_hdrs.keys()):
+                if key.lower() in sensitive:
+                    del new_req.unredirected_hdrs[key]
+        return new_req
+
+
 def fetch_url(
     url: str,
     *,
@@ -340,9 +404,13 @@ def fetch_url(
         headers["Authorization"] = f"Bearer {auth_token}"
 
     request = urllib.request.Request(url, headers=headers, method="GET")
+    handlers: List[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    if ssl_context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
+    opener = urllib.request.build_opener(*handlers)
     started = time.perf_counter()
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=ssl_context) as resp:
+        with opener.open(request, timeout=timeout) as resp:
             status_code = getattr(resp, "status", None)
             if status_code is None:
                 status_code = resp.getcode()
@@ -454,7 +522,8 @@ def verify_live_server(
     normalized_url = validate_base_url(base_url)
     valid_timeout = validate_timeout(timeout)
     clean_token = _validate_auth_token(auth_token)
-    ssl_context = _build_ssl_context(ca_bundle)
+    scheme = urllib.parse.urlsplit(normalized_url).scheme
+    ssl_context = _build_ssl_context(ca_bundle, scheme=scheme)
 
     suite_start = time.perf_counter()
     results: List[CheckResult] = [
