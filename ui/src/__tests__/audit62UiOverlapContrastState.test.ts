@@ -93,13 +93,14 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
   });
 
   it('A62-02: hides .cgs-lod-hud and .perf-hud in Explorer Mode', () => {
+    const explorerModeShellCss = readUi('src/styles/explorer-mode-shell.css');
     assert.match(
-      studioCss,
+      explorerModeShellCss,
       /\[data-ui-mode='explorer'\]\s+\.cgs-lod-hud[\s\S]*?display:\s*none\s*!important;/,
       'Explorer Mode must hide .cgs-lod-hud to prevent overlap with .exp-picker-wrap',
     );
     assert.match(
-      studioCss,
+      explorerModeShellCss,
       /\[data-ui-mode='explorer'\]\s+\.perf-hud[\s\S]*?display:\s*none\s*!important;/,
       'Explorer Mode must hide .perf-hud to prevent overlap with .exp-bottom-bar',
     );
@@ -243,7 +244,8 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
     );
     assert.match(rowMatch[1], /\bborder-style:\s*dashed;/, '.obs-ion-row.is-out should use dashed border indicator');
 
-    const lightRowMatch = studioCss.match(
+    const obsDetectabilityCss = readUi('src/styles/obs-detectability-controls.css');
+    const lightRowMatch = obsDetectabilityCss.match(
       /\[data-theme='light'\]\s+\.spectra-root\s+\.obs-ion-row\.is-out\s*\{([^}]*)\}/,
     );
     assert.ok(lightRowMatch, 'Expected light-theme .spectra-root .obs-ion-row.is-out rule');
