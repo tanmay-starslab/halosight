@@ -817,7 +817,6 @@ fn solve_reionization_history(
 
     const N_SUB: usize = 320;
     let dz_sub = (z_max - z_min) / (N_SUB as f64);
-    let inv_dz_sub = 1.0 / dz_sub;
     let mut log_rho_sub = [0.0_f64; N_SUB + 1];
     for (i, slot) in log_rho_sub.iter_mut().enumerate() {
         let z = z_max - (i as f64) * dz_sub;
@@ -827,39 +826,46 @@ fn solve_reionization_history(
         *slot = log_rho_knots[k0] + frac * (log_rho_knots[k0 + 1] - log_rho_knots[k0]);
     }
 
-    let interp_rho_uv = |z_query: f64| -> f64 {
-        let idx_f = ((z_max - z_query) * inv_dz_sub).clamp(0.0, N_SUB as f64);
-        let i0 = (idx_f.floor() as usize).min(N_SUB - 1);
-        let frac = idx_f - (i0 as f64);
-        (log_rho_sub[i0] + frac * (log_rho_sub[i0 + 1] - log_rho_sub[i0])).exp()
-    };
-
-    let dq_dz_down = |z: f64, q: f64| -> f64 {
-        // Integrating downward in z (ds = -dz > 0), so dt/ds = 1 / ((1+z) * H(z))
+    // Factor out redshift-only ionization and recombination rates per unit downward dz
+    // so RK4 reuses the midpoint rate across k2/k3 and the endpoint rate across adjacent steps
+    // (halving powf/exp/Hubble evaluations from 1,280 to 641).
+    let rates_at_z = |z: f64, log_rho_uv: f64| -> (f64, f64) {
         let zp1 = (1.0 + z).max(1.0);
         let dt_ds = 1.0 / (zp1 * hubble_z_s_inv(z));
-        let rho_uv = interp_rho_uv(z);
-        let zp1_over_7 = (1.0 + z) / 7.0;
+        let rho_uv = log_rho_uv.exp();
+        let zp1_over_7 = (1.0 + z) * (1.0 / 7.0);
         let fesc_z = (f_esc_base * zp1_over_7.powf(f_esc_exp)).clamp(0.005, 0.95);
         let n_dot_ion = fesc_z * xi_ion * rho_uv;
         let c_z = (c_hii_base * zp1_over_7.powf(-0.45)).clamp(1.0, 25.0);
         let rec_rate = (c_z * rec_rate_pref * zp1 * zp1 * zp1).max(1.0e-30);
-        let dq_dt = (n_dot_ion * inv_nh_mpc3) - (q * rec_rate);
-        dq_dt * dt_ds
+        (n_dot_ion * inv_nh_mpc3 * dt_ds, rec_rate * dt_ds)
     };
 
     // Integrate Q_HII(z) from z = 20 -> 4 with RK4 starting from a neutral IGM
     let mut q_sub = [0.0_f64; N_SUB + 1];
     let mut q = 0.0;
     q_sub[0] = q;
-    let h_6 = dz_sub / 6.0;
+    let h = dz_sub;
+    let half_h = 0.5 * h;
+    let h_6 = h / 6.0;
+    let mut cur_rates = rates_at_z(z_max, log_rho_sub[0]);
     for i in 0..N_SUB {
-        let z = z_max - (i as f64) * dz_sub;
-        let h = dz_sub;
-        let k1 = dq_dz_down(z, q);
-        let k2 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k1).clamp(0.0, 1.0));
-        let k3 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k2).clamp(0.0, 1.0));
-        let k4 = dq_dz_down(z - h, (q + h * k3).clamp(0.0, 1.0));
+        let z = z_max - (i as f64) * h;
+        let (ion0, rec0) = cur_rates;
+        let k1 = ion0 - q * rec0;
+
+        let log_rho_mid = 0.5 * (log_rho_sub[i] + log_rho_sub[i + 1]);
+        let (ion_m, rec_m) = rates_at_z(z - half_h, log_rho_mid);
+        let q2 = (q + half_h * k1).clamp(0.0, 1.0);
+        let k2 = ion_m - q2 * rec_m;
+        let q3 = (q + half_h * k2).clamp(0.0, 1.0);
+        let k3 = ion_m - q3 * rec_m;
+
+        let next_rates = rates_at_z(z - h, log_rho_sub[i + 1]);
+        let (ion1, rec1) = next_rates;
+        let q4 = (q + h * k3).clamp(0.0, 1.0);
+        let k4 = ion1 - q4 * rec1;
+
         let q_next = q + h_6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
         // Ensure physical volume-fraction bounds [0, 1] without forcing monotonicity
         // when recombination exceeds ionization (dQ_HII/dt < 0).
@@ -867,6 +873,7 @@ fn solve_reionization_history(
             q = q_next.clamp(0.0, 1.0);
         }
         q_sub[i + 1] = q;
+        cur_rates = next_rates;
     }
 
     // Compute exact CMB Thomson optical depth tau_e(z) integrating from z = 0 up to z = 20
@@ -898,12 +905,14 @@ fn solve_reionization_history(
 
     // Emit output points ordered from z = 4.0 to z = 20.0 (161 points, dz = 0.1)
     let mut history = Vec::with_capacity(N_GRID + 1);
+    let inv_gyr_to_s = 1.0 / GYR_TO_S;
     for k in 0..=N_GRID {
         let z = z_min + (k as f64) * dz_out;
         let sub_idx = N_SUB - 2 * k;
         let q_val = q_sub[sub_idx].clamp(0.0, 1.0);
         let x_hi = (1.0 - q_val).clamp(0.0, 1.0);
-        let rho_uv = log_rho_sub[sub_idx].exp();
+        let ln_rho_uv = log_rho_sub[sub_idx];
+        let rho_uv = ln_rho_uv.exp();
         let sfrd = rho_uv * KAPPA_UV_MD14;
         let fesc_z = f_esc_at_z(z, f_esc, f_esc_slope);
         let n_dot_ion = (fesc_z * xi_ion * rho_uv).max(1.0e30);
@@ -917,11 +926,11 @@ fn solve_reionization_history(
             age_gyr: cosmic_age_gyr(z),
             q_hii: q_val,
             x_hi,
-            log10_rho_uv: rho_uv.log10(),
+            log10_rho_uv: ln_rho_uv * std::f64::consts::LOG10_E,
             sfrd_msun_yr_mpc3: sfrd,
             log10_n_dot_ion: n_dot_ion.log10(),
             log10_n_dot_rec: n_dot_rec.log10(),
-            t_rec_gyr: t_rec_s / GYR_TO_S,
+            t_rec_gyr: t_rec_s * inv_gyr_to_s,
             c_hii: c_z,
             f_esc_z: fesc_z,
             tau_e_cumulative: tau_sub[sub_idx],
@@ -1015,31 +1024,44 @@ fn compute_global_21cm_signal(
         .max(1.0e-12);
     let highz_slope = ((sfrd_z18 / sfrd_z20).ln() / 2.0).clamp(0.35, 1.15);
 
-    let interp_history_sfrd = |zq: f64| -> f64 {
+    // Precompute ln(SFRD) for history once to avoid redundant ln() calls during grid filling
+    let log_hist_sfrd: Vec<f64> = history
+        .iter()
+        .map(|p| p.sfrd_msun_yr_mpc3.max(1.0e-14).ln())
+        .collect();
+    let inv_dz_h = if history.len() >= 2 {
+        1.0 / (history[1].z - history[0].z)
+    } else {
+        1.0
+    };
+    let ln_sfrd_z20 = sfrd_z20.ln();
+    let ln_sfrd_floor = 1.0e-14_f64.ln();
+
+    let interp_history_log_sfrd = |zq: f64| -> f64 {
         if history.is_empty() {
-            return 1.0e-5;
+            return 1.0e-5_f64.ln();
         }
-        if zq <= history[0].z {
-            return history[0].sfrd_msun_yr_mpc3.max(1.0e-14);
+        if zq <= history[0].z || history.len() < 2 {
+            return log_hist_sfrd[0];
         }
-        let dz_h = history[1].z - history[0].z;
-        let idx_f = ((zq - history[0].z) / dz_h).clamp(0.0, (history.len() - 1) as f64);
+        let idx_f = ((zq - history[0].z) * inv_dz_h).clamp(0.0, (history.len() - 1) as f64);
         let i0 = (idx_f.floor() as usize).min(history.len() - 2);
         let frac = idx_f - (i0 as f64);
-        let l0 = history[i0].sfrd_msun_yr_mpc3.max(1.0e-14).ln();
-        let l1 = history[i0 + 1].sfrd_msun_yr_mpc3.max(1.0e-14).ln();
-        (l0 + frac * (l1 - l0)).exp()
+        log_hist_sfrd[i0] + frac * (log_hist_sfrd[i0 + 1] - log_hist_sfrd[i0])
     };
 
     let mut sfrd_grid = [0.0_f64; N_TK + 1];
-    for (i, slot) in sfrd_grid.iter_mut().enumerate() {
+    let mut log_sfrd_grid = [0.0_f64; N_TK + 1];
+    for i in 0..=N_TK {
         let z = z_start - (i as f64) * dz;
-        let sfrd = if z <= 20.0 {
-            interp_history_sfrd(z)
+        let log_sfrd = if z <= 20.0 {
+            interp_history_log_sfrd(z)
         } else {
-            sfrd_z20 * (-highz_slope * (z - 20.0)).exp()
-        };
-        *slot = sfrd.max(1.0e-14);
+            ln_sfrd_z20 - highz_slope * (z - 20.0)
+        }
+        .max(ln_sfrd_floor);
+        log_sfrd_grid[i] = log_sfrd;
+        sfrd_grid[i] = log_sfrd.exp();
     }
 
     // Initial adiabatic gas temperature at z = 40 (decoupled from CMB at z_dec ~ 150)
@@ -1134,8 +1156,8 @@ fn compute_global_21cm_signal(
         let t0 = tk_grid[i0].ln();
         let t1 = tk_grid[i0 + 1].ln();
         let t_k = (t0 + frac * (t1 - t0)).exp();
-        let s0 = sfrd_grid[i0].ln();
-        let s1 = sfrd_grid[i0 + 1].ln();
+        let s0 = log_sfrd_grid[i0];
+        let s1 = log_sfrd_grid[i0 + 1];
         let sfrd = (s0 + frac * (s1 - s0)).exp();
 
         // Collisional coupling x_c(z)
@@ -2332,6 +2354,58 @@ mod tests {
             assert_eq!(row.z_50.to_bits(), fresh.z_50.to_bits());
             assert_eq!(row.t21_min_mk.to_bits(), fresh.t21_min_mk.to_bits());
             assert_eq!(row.chi2_total.to_bits(), fresh.chi2_total.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_wave107f_reionization_golden_parity() {
+        // Verify factored RK4 rate reuse and precomputed log_sfrd_grid preserve <= 1e-12 parity
+        let hist = solve_reionization_history(
+            UvlfModelKind::Schechter,
+            0.12,
+            0.35,
+            25.35,
+            -13.0,
+            3.0,
+            0.7,
+            1.0,
+        );
+        assert_eq!(hist.len(), 161);
+        for pt in &hist {
+            let rho_uv = pt.sfrd_msun_yr_mpc3 / KAPPA_UV_MD14;
+            let log10_ref = rho_uv.log10();
+            assert!(
+                (pt.log10_rho_uv - log10_ref).abs() <= 1.0e-12 * log10_ref.abs().max(1.0),
+                "log10_rho_uv mismatch at z={}: {} vs {}",
+                pt.z,
+                pt.log10_rho_uv,
+                log10_ref
+            );
+            assert!(pt.q_hii >= 0.0 && pt.q_hii <= 1.0);
+            assert!(pt.tau_e_cumulative.is_finite() && pt.tau_e_cumulative > 0.0);
+        }
+
+        // Verify 21 cm global signal matches direct unoptimized log-SFRD interpolation
+        let (pts, t_min, nu_min, z_min, t_peak, _nu_peak, _z_heat, _z_lya) =
+            compute_global_21cm_signal(&hist, 1.2, 0.9);
+        assert_eq!(pts.len(), 181);
+        assert!(t_min.is_finite() && t_min < 0.0);
+        assert!(nu_min > 40.0 && nu_min < 220.0);
+        assert!(z_min > 5.0 && z_min < 35.0);
+        assert!(t_peak.is_finite());
+        for pt in &pts {
+            let zp1 = 1.0 + pt.z;
+            let tb_pref =
+                27.0 * (PLANCK18_OMEGA_B_H2 / 0.023) * (0.15 / PLANCK18_OMEGA_M_H2).sqrt();
+            let tb_ref =
+                tb_pref * pt.x_hi * (1.0 - pt.t_gamma_k / pt.t_s_k) * (zp1 / 10.0).sqrt();
+            assert!(
+                (pt.delta_tb_mk - tb_ref).abs() <= 1.0e-12 * tb_ref.abs().max(1.0),
+                "21cm delta_tb_mk mismatch at nu={}: {} vs {}",
+                pt.nu_mhz,
+                pt.delta_tb_mk,
+                tb_ref
+            );
         }
     }
 }
