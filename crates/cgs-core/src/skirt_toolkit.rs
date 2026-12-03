@@ -447,17 +447,22 @@ fn dust_optics(lambda_um: f64, dust_mix: &str, beta: f64) -> DustOptics {
     };
 
     // Normalized at V-band (0.55 um).
+    const INV_0032: f64 = 1.0 / 0.032;
+    const INV_1_4: f64 = 1.0 / 1.4;
+    // (0.55 / 15.0)^1.62
+    const K15_CONST: f64 = 0.004_721_931_877_657_104;
     let base_k = if lam <= 0.55 {
         let x = 0.55 / lam;
-        let bump = bump_amp * (-0.5 * ((lam - 0.2175) / 0.032).powi(2)).exp();
+        let d = (lam - 0.2175) * INV_0032;
+        let bump = bump_amp * (-0.5 * d * d).exp();
         x.powf(uv_slope) + bump
     } else if lam <= 15.0 {
         let x = 0.55 / lam;
-        let sil_97 = 0.045 * (-0.5 * ((lam - 9.7) / 1.4).powi(2)).exp();
+        let d = (lam - 9.7) * INV_1_4;
+        let sil_97 = 0.045 * (-0.5 * d * d).exp();
         x.powf(1.62) + sil_97
     } else {
-        let k15 = (0.55_f64 / 15.0).powf(1.62);
-        k15 * (15.0 / lam).powf(beta)
+        K15_CONST * (15.0 / lam).powf(beta)
     };
 
     let albedo = if lam < 0.3 {
@@ -467,7 +472,8 @@ fn dust_optics(lambda_um: f64, dust_mix: &str, beta: f64) -> DustOptics {
     } else if lam <= 5.0 {
         (albedo_v * 0.8 * (1.2 / lam).powf(1.8)).clamp(0.02, 0.55)
     } else {
-        0.01 * (5.0 / lam).powf(2.0)
+        let r = 5.0 / lam;
+        0.01 * r * r
     };
 
     let g_hg = if lam <= 1.0 {
@@ -519,12 +525,73 @@ fn intrinsic_stellar_sed_lsun(lambda_um: f64, mstar_msun: f64, sfr_msun_yr: f64)
 }
 
 /// Inclination-dependent optical depth through an exponential disk of finite aspect ratio `z_d / R_d`.
+#[inline]
 fn projected_tau_v(tau_v_face_on: f64, inclination_deg: f64, aspect_ratio: f64) -> f64 {
     let inc = inclination_deg.clamp(0.0, 90.0).to_radians();
-    let cos_i = inc.cos();
-    let sin_i = inc.sin();
+    let (sin_i, cos_i) = inc.sin_cos();
     let h_over_r = aspect_ratio.clamp(0.02, 0.8);
-    tau_v_face_on / (cos_i * cos_i + (h_over_r * sin_i).powi(2)).sqrt()
+    let hs = h_over_r * sin_i;
+    tau_v_face_on / (cos_i * cos_i + hs * hs).sqrt()
+}
+
+/// Precomputed inclination-invariant parameters for `slab_transmission_and_scatter`.
+#[derive(Clone, Copy)]
+struct InclinationSlabCache {
+    f_embedded: f64,
+    one_minus_f_emb: f64,
+    fg_tau_coeff: f64,
+    mu_scatter: f64,
+}
+
+impl InclinationSlabCache {
+    #[inline]
+    fn new(inclination_deg: f64, zd_over_zstar: f64) -> Self {
+        let inc = inclination_deg.clamp(0.0, 90.0).to_radians();
+        let sin_i = inc.sin();
+        let sin_i2 = sin_i * sin_i;
+        let f_embedded = (0.50
+            + 0.44 * sin_i2 * (1.0 - 0.35 * (1.0 - zd_over_zstar).clamp(0.0, 0.8)))
+            .clamp(0.45, 0.96);
+        let mu_scatter = (1.0 - 0.5 * sin_i2).clamp(0.1, 1.0);
+        Self {
+            f_embedded,
+            one_minus_f_emb: 1.0 - f_embedded,
+            fg_tau_coeff: -0.18 * (0.3 + 0.7 * sin_i2),
+            mu_scatter,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, tau_lambda: f64, albedo: f64, g_hg: f64) -> (f64, f64) {
+        let tau = tau_lambda.max(0.0);
+        if tau < 1e-6 {
+            return (1.0, 0.0);
+        }
+
+        // Uniform mixed-slab transmission: (1 - exp(-tau)) / tau for embedded stars,
+        // plus unattenuated foreground fraction `(1 - f_embedded)` scaled by a mild screen.
+        let one_minus_exp_neg_tau = 1.0 - (-tau).exp();
+        let tau_abs = tau * (1.0 - albedo).max(0.05);
+        let mixed_direct = one_minus_exp_neg_tau / tau;
+        let foreground_direct = self.one_minus_f_emb * (self.fg_tau_coeff * tau).exp();
+        let direct_trans = (self.f_embedded * mixed_direct + foreground_direct).clamp(1e-6, 1.0);
+
+        // Forward-peaked Henyey-Greenstein scattered light contribution.
+        let g2 = g_hg * g_hg;
+        let hg_den = 1.0 + g2 - 2.0 * g_hg * self.mu_scatter;
+        let hg_boost = (1.0 - g2) / (hg_den * hg_den.sqrt());
+        let scatter_raw = albedo
+            * self.f_embedded
+            * one_minus_exp_neg_tau
+            * (-0.55 * tau_abs).exp()
+            * (0.14 * hg_boost.clamp(0.4, 2.4));
+
+        // Energy conservation cap: total emergent stellar cannot exceed dust-free intrinsic flux.
+        let max_scatter = (1.0 - direct_trans).max(0.0) * 0.85;
+        let scatter_trans = scatter_raw.clamp(0.0, max_scatter);
+
+        (direct_trans, scatter_trans)
+    }
 }
 
 /// Mixed stellar-dust sandwich attenuation transmission factor plus scattered light fraction.
@@ -534,6 +601,7 @@ fn projected_tau_v(tau_v_face_on: f64, inclination_deg: f64, aspect_ratio: f64) 
 ///   while stars behind it see `exp(-tau)`.
 /// - At high inclination (edge-on), rays pass through a much longer dust path (`tau_eff(i)`),
 ///   yielding a prominent dark dust lane and strictly higher `A_V(edge-on) > A_V(face-on)`.
+#[allow(dead_code)]
 fn slab_transmission_and_scatter(
     tau_lambda: f64,
     albedo: f64,
@@ -541,42 +609,81 @@ fn slab_transmission_and_scatter(
     inclination_deg: f64,
     zd_over_zstar: f64,
 ) -> (f64, f64) {
-    let tau = tau_lambda.max(0.0);
-    if tau < 1e-6 {
-        return (1.0, 0.0);
+    InclinationSlabCache::new(inclination_deg, zd_over_zstar).eval(tau_lambda, albedo, g_hg)
+}
+
+/// Precomputed inclination-invariant wavelength grid for `eval_inclination_metrics`.
+struct InclinationSweepCache {
+    opt_v: DustOptics,
+    opt_fuv: DustOptics,
+    l_int: f64,
+    samples: [(f64, DustOptics); 24],
+}
+
+impl InclinationSweepCache {
+    fn new(dust_mix: &str, beta: f64, mstar_msun: f64, sfr_msun_yr: f64) -> Self {
+        let opt_v = dust_optics(0.55, dust_mix, beta);
+        let opt_fuv = dust_optics(0.15, dust_mix, beta);
+        const N_PTS: usize = 24;
+        let ln_min = 0.1_f64.ln();
+        let ln_max = 10.0_f64.ln();
+        let d_ln = (ln_max - ln_min) / (N_PTS - 1) as f64;
+        let mut l_int = 0.0;
+        let mut samples = [(0.0, opt_v); N_PTS];
+        for (idx, slot) in samples.iter_mut().enumerate() {
+            let lam = (ln_min + idx as f64 * d_ln).exp();
+            let w = if idx == 0 || idx == N_PTS - 1 { 0.5 } else { 1.0 } * d_ln;
+            let l_star_w = intrinsic_stellar_sed_lsun(lam, mstar_msun, sfr_msun_yr) * w;
+            let opt = dust_optics(lam, dust_mix, beta);
+            l_int += l_star_w;
+            *slot = (l_star_w, opt);
+        }
+        Self {
+            opt_v,
+            opt_fuv,
+            l_int,
+            samples,
+        }
     }
 
-    let inc = inclination_deg.clamp(0.0, 90.0).to_radians();
-    let sin_i = inc.sin();
-    // Fraction of stellar light embedded inside/behind the dust layer rises with inclination.
-    let f_embedded = (0.50 + 0.44 * sin_i * sin_i * (1.0 - 0.35 * (1.0 - zd_over_zstar).clamp(0.0, 0.8)))
-        .clamp(0.45, 0.96);
+    fn eval(
+        &self,
+        tau_v_face_on: f64,
+        inclination_deg: f64,
+        aspect_ratio: f64,
+        zd_over_zstar: f64,
+    ) -> SkirtInclinationPoint {
+        let tau_v = projected_tau_v(tau_v_face_on, inclination_deg, aspect_ratio);
+        let slab = InclinationSlabCache::new(inclination_deg, zd_over_zstar);
+        let (dir_v, sca_v) = slab.eval(tau_v * self.opt_v.k_ext, self.opt_v.albedo, self.opt_v.g_hg);
+        let a_v_mag = -2.5 * (dir_v + sca_v).max(1e-9).log10();
 
-    // Uniform mixed-slab transmission: (1 - exp(-tau)) / tau for embedded stars,
-    // plus unattenuated foreground fraction `(1 - f_embedded)` scaled by a mild screen.
-    let tau_abs = tau * (1.0 - albedo).max(0.05);
-    let mixed_direct = (1.0 - (-tau).exp()) / tau;
-    let foreground_direct = (1.0 - f_embedded) * (-0.18 * tau * (0.3 + 0.7 * sin_i * sin_i)).exp();
-    let direct_trans = (f_embedded * mixed_direct + foreground_direct).clamp(1e-6, 1.0);
+        let (dir_fuv, sca_fuv) =
+            slab.eval(tau_v * self.opt_fuv.k_ext, self.opt_fuv.albedo, self.opt_fuv.g_hg);
+        let a_fuv_mag = -2.5 * (dir_fuv + sca_fuv).max(1e-9).log10();
 
-    // Forward-peaked Henyey-Greenstein scattered light contribution.
-    let mu_scatter = (1.0 - 0.5 * sin_i * sin_i).clamp(0.1, 1.0);
-    let hg_boost = (1.0 - g_hg * g_hg) / (1.0 + g_hg * g_hg - 2.0 * g_hg * mu_scatter).powf(1.5);
-    let scatter_raw = albedo
-        * f_embedded
-        * (1.0 - (-tau).exp())
-        * (-0.55 * tau_abs).exp()
-        * (0.14 * hg_boost.clamp(0.4, 2.4));
+        let mut l_abs = 0.0;
+        for &(l_star_w, opt) in &self.samples {
+            let (d_tr, s_tr) = slab.eval(tau_v * opt.k_ext, opt.albedo, opt.g_hg);
+            l_abs += l_star_w * (1.0 - (d_tr + s_tr)).max(0.0);
+        }
 
-    // Energy conservation cap: total emergent stellar cannot exceed dust-free intrinsic flux.
-    let max_scatter = (1.0 - direct_trans).max(0.0) * 0.85;
-    let scatter_trans = scatter_raw.clamp(0.0, max_scatter);
-
-    (direct_trans, scatter_trans)
+        SkirtInclinationPoint {
+            inclination_deg,
+            tau_v,
+            a_v_mag,
+            a_fuv_mag,
+            f_absorbed: if self.l_int > 0.0 {
+                (l_abs / self.l_int).clamp(0.0, 0.999)
+            } else {
+                0.0
+            },
+        }
+    }
 }
 
 /// Evaluate luminosity-weighted `A_V`, `A_FUV`, and bolometric `f_abs` at a given inclination.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn eval_inclination_metrics(
     tau_v_face_on: f64,
     inclination_deg: f64,
@@ -587,61 +694,12 @@ fn eval_inclination_metrics(
     mstar_msun: f64,
     sfr_msun_yr: f64,
 ) -> SkirtInclinationPoint {
-    let tau_v = projected_tau_v(tau_v_face_on, inclination_deg, aspect_ratio);
-    let opt_v = dust_optics(0.55, dust_mix, beta);
-    let (dir_v, sca_v) = slab_transmission_and_scatter(
-        tau_v * opt_v.k_ext,
-        opt_v.albedo,
-        opt_v.g_hg,
+    InclinationSweepCache::new(dust_mix, beta, mstar_msun, sfr_msun_yr).eval(
+        tau_v_face_on,
         inclination_deg,
+        aspect_ratio,
         zd_over_zstar,
-    );
-    let a_v_mag = -2.5 * (dir_v + sca_v).max(1e-9).log10();
-
-    let opt_fuv = dust_optics(0.15, dust_mix, beta);
-    let (dir_fuv, sca_fuv) = slab_transmission_and_scatter(
-        tau_v * opt_fuv.k_ext,
-        opt_fuv.albedo,
-        opt_fuv.g_hg,
-        inclination_deg,
-        zd_over_zstar,
-    );
-    let a_fuv_mag = -2.5 * (dir_fuv + sca_fuv).max(1e-9).log10();
-
-    // Quick 24-point log-wavelength integration for f_abs.
-    let mut l_int = 0.0;
-    let mut l_abs = 0.0;
-    let n_pts = 24;
-    let ln_min = 0.1_f64.ln();
-    let ln_max = 10.0_f64.ln();
-    let d_ln = (ln_max - ln_min) / (n_pts - 1) as f64;
-    for idx in 0..n_pts {
-        let lam = (ln_min + idx as f64 * d_ln).exp();
-        let w = if idx == 0 || idx == n_pts - 1 { 0.5 } else { 1.0 } * d_ln;
-        let l_star = intrinsic_stellar_sed_lsun(lam, mstar_msun, sfr_msun_yr);
-        let opt = dust_optics(lam, dust_mix, beta);
-        let (d_tr, s_tr) = slab_transmission_and_scatter(
-            tau_v * opt.k_ext,
-            opt.albedo,
-            opt.g_hg,
-            inclination_deg,
-            zd_over_zstar,
-        );
-        l_int += l_star * w;
-        l_abs += l_star * (1.0 - (d_tr + s_tr)).max(0.0) * w;
-    }
-
-    SkirtInclinationPoint {
-        inclination_deg,
-        tau_v,
-        a_v_mag,
-        a_fuv_mag,
-        f_absorbed: if l_int > 0.0 {
-            (l_abs / l_int).clamp(0.0, 0.999)
-        } else {
-            0.0
-        },
-    }
+    )
 }
 
 /// Luminosity distance in Mpc under canonical Planck 2018 flat LCDM (`H0 = 67.36`, `Om = 0.3153`).
@@ -671,8 +729,7 @@ fn synthesize_2d_maps(
 ) -> (Vec<f64>, f64, Vec<f64>, f64, Vec<f64>, f64) {
     let n = map_size;
     let inc = inclination_deg.clamp(0.0, 90.0).to_radians();
-    let cos_i = inc.cos();
-    let sin_i = inc.sin();
+    let (sin_i, cos_i) = inc.sin_cos();
     let r_d_dust = 1.25 * r_d_kpc;
     let r_bulge = 0.22 * r_d_kpc;
 
@@ -778,7 +835,8 @@ fn synthesize_2d_maps(
                     } else {
                         (1.0, 0.0)
                     };
-                    let beta = 3.6 * (r_cyl * inv_r_d + 0.25).ln();
+                    let u_r = r_cyl * inv_r_d;
+                    let beta = 3.6 * (u_r + 0.25).ln();
                     let (sin_b, cos_b) = beta.sin_cos();
                     let cos_phase = cos_2phi * cos_b + sin_2phi * sin_b;
                     let sin_phase = sin_2phi * cos_b - cos_2phi * sin_b;
@@ -788,7 +846,7 @@ fn synthesize_2d_maps(
                     let spiral_dust = 1.0 + 0.35 * cos_phase_dust * (r_cyl / (r_cyl + r_d_05));
 
                     // Stellar volume emissivity (exponential disk + Hernquist bulge).
-                    let j_disk = (-r_cyl * inv_r_d).exp() * step.sech2 * spiral_stars;
+                    let j_disk = (-u_r).exp() * step.sech2 * spiral_stars;
                     let bulge_den = 1.0 + r_sph * inv_r_bulge;
                     let j_bulge = 1.6 / (bulge_den * bulge_den * bulge_den);
                     let j_star = j_disk + j_bulge;
@@ -798,9 +856,9 @@ fn synthesize_2d_maps(
                         step.dust_z_factor * (-r_cyl * inv_r_d_dust).exp() * spiral_dust;
                     let d_tau_opt = d_tau_v * k_opt_eff;
 
-                    // Mid-step attenuation of this voxel's stellar emission.
+                    // Mid-step attenuation of this voxel's stellar emission (ds hoisted after LOS loop).
                     let att = (-(tau_opt_cum + 0.5 * d_tau_opt)).exp();
-                    i_opt_acc += j_star * att * ds;
+                    i_opt_acc += j_star * att;
 
                     // Sub-mm thermal dust continuum emissivity (~ rho_dust * kappa_alma * B_nu(T_local)).
                     // Mild radial dust temperature gradient (warmer in center), evaluated at the
@@ -819,6 +877,7 @@ fn synthesize_2d_maps(
                     tau_opt_cum += d_tau_opt;
                 }
 
+                i_opt_acc *= ds;
                 opt_row[px] = i_opt_acc;
                 alma_row[px] = i_alma_acc;
                 tau_row[px] = tau_v_cum;
@@ -1211,33 +1270,71 @@ if __name__ == "__main__":
     )
 }
 
+/// Precomputed wavelength-invariant constants for `eval_dust_shape`.
+struct DustShapeCache {
+    hnu_over_t_cold: f64,
+    hnu_over_t_warm: f64,
+    warm_weight: f64,
+    neg_beta: f64,
+    pah_scale: f64,
+}
+
+impl DustShapeCache {
+    fn new(t_dust_k: f64, t_warm_k: f64, beta: f64) -> Self {
+        let warm_norm = (t_dust_k / t_warm_k.max(1.0)).powf(4.0 + beta);
+        let peak_lam = 2898.0 / t_dust_k;
+        let cold_peak = (1.0 / peak_lam) * peak_lam.powf(-beta) * planck_nu_rel(peak_lam, t_dust_k);
+        Self {
+            hnu_over_t_cold: 14387.7688 / t_dust_k.max(2.73),
+            hnu_over_t_warm: 14387.7688 / t_warm_k.max(2.73),
+            warm_weight: 0.025 * warm_norm,
+            neg_beta: -beta,
+            pah_scale: 0.075 * cold_peak,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, lam_rest_um: f64) -> f64 {
+        let lam = lam_rest_um.max(0.05);
+        // Modified blackbody lambda L_lambda ~ nu * kappa_nu * B_nu(T) ~ lam^-(1+beta) * nu^3 / (e^x - 1).
+        let nu_rel = 1.0 / lam;
+        let nu_rel2 = nu_rel * nu_rel;
+        let prefactor = (nu_rel2 * nu_rel2) * lam.powf(self.neg_beta);
+        let x_cold = self.hnu_over_t_cold * nu_rel;
+        let cold_inv = if x_cold > 500.0 {
+            0.0
+        } else {
+            1.0 / x_cold.exp_m1().max(1e-30)
+        };
+        let x_warm = self.hnu_over_t_warm * nu_rel;
+        let warm_inv = if x_warm > 500.0 {
+            0.0
+        } else {
+            self.warm_weight / x_warm.exp_m1().max(1e-30)
+        };
+        // PAH features at 3.3, 6.2, 7.7, 8.6, 11.3, 12.7 um (precomputed 1/sigma).
+        const PAH_BANDS: [(f64, f64, f64); 6] = [
+            (3.3, 1.0 / 0.14, 0.18),
+            (6.2, 1.0 / 0.28, 0.55),
+            (7.7, 1.0 / 0.45, 1.00),
+            (8.6, 1.0 / 0.28, 0.42),
+            (11.3, 1.0 / 0.35, 0.65),
+            (12.7, 1.0 / 0.40, 0.35),
+        ];
+        let mut pah = 0.0;
+        for (c, inv_sig, amp) in PAH_BANDS {
+            let d = (lam - c) * inv_sig;
+            pah += amp * (-0.5 * d * d).exp();
+        }
+        prefactor * (cold_inv + warm_inv) + self.pah_scale * pah
+    }
+}
+
 /// Unnormalized thermal dust + warm PDR + PAH mid-IR emission shape (`lambda L_lambda`)
 /// evaluated at a rest-frame wavelength `lam_rest_um` [um].
+#[allow(dead_code)]
 fn eval_dust_shape(lam_rest_um: f64, t_dust_k: f64, t_warm_k: f64, beta: f64) -> f64 {
-    let lam = lam_rest_um.max(0.05);
-    // Modified blackbody lambda L_lambda ~ nu * kappa_nu * B_nu(T) ~ lam^-(1+beta) * B_nu(T).
-    let nu_rel = 1.0 / lam;
-    let cold = nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_dust_k);
-    // Bolometric modified-blackbody integral scales as T^(4+beta); normalize so warm carries 2.5% of L_cold.
-    let warm_norm = (t_dust_k / t_warm_k.max(1.0)).powf(4.0 + beta);
-    let warm = 0.025 * warm_norm * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm_k);
-    // PAH features at 3.3, 6.2, 7.7, 8.6, 11.3, 12.7 um.
-    let pah_bands: [(f64, f64, f64); 6] = [
-        (3.3, 0.14, 0.18),
-        (6.2, 0.28, 0.55),
-        (7.7, 0.45, 1.00),
-        (8.6, 0.28, 0.42),
-        (11.3, 0.35, 0.65),
-        (12.7, 0.40, 0.35),
-    ];
-    let mut pah = 0.0;
-    for (c, sig, amp) in pah_bands {
-        pah += amp * (-0.5 * ((lam - c) / sig).powi(2)).exp();
-    }
-    // Scale PAH relative to peak cold dust emission.
-    let peak_lam = 2898.0 / t_dust_k;
-    let cold_peak = (1.0 / peak_lam) * peak_lam.powf(-beta) * planck_nu_rel(peak_lam, t_dust_k);
-    cold + warm + 0.075 * cold_peak * pah
+    DustShapeCache::new(t_dust_k, t_warm_k, beta).eval(lam_rest_um)
 }
 
 /// Run the SKIRT / RADMC-3D 3D Dust Radiative Transfer preview and exporters.
@@ -1288,34 +1385,29 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let aspect_ratio = (z_d_kpc / (1.25 * r_d_kpc)).clamp(0.02, 0.8);
     let zd_over_zstar = (z_d_kpc / z_star_kpc).clamp(0.15, 1.5);
 
-    // Compute inclination sweep (0..90 deg in 10 deg steps) and face-on/edge-on anchors.
+    // Compute inclination sweep (0..90 deg in 10 deg steps) and face-on/edge-on anchors
+    // sharing the 24-point stellar SED and dust optics grid across all 11 inclinations.
+    let inc_sweep_cache = InclinationSweepCache::new(dust_mix_id, beta, mstar_msun, sfr);
     let mut inclination_curve = Vec::with_capacity(10);
     for deg in (0..=90).step_by(10) {
-        inclination_curve.push(eval_inclination_metrics(
+        inclination_curve.push(inc_sweep_cache.eval(
             tau_v_face_on,
             deg as f64,
             aspect_ratio,
             zd_over_zstar,
-            dust_mix_id,
-            beta,
-            mstar_msun,
-            sfr,
         ));
     }
     let a_v_face_on_mag = inclination_curve[0].a_v_mag;
     let a_v_edge_on_mag = inclination_curve[inclination_curve.len() - 1].a_v_mag;
 
-    let current_inc = eval_inclination_metrics(
+    let current_inc = inc_sweep_cache.eval(
         tau_v_face_on,
         inclination_deg,
         aspect_ratio,
         zd_over_zstar,
-        dust_mix_id,
-        beta,
-        mstar_msun,
-        sfr,
     );
     let tau_v_inclined = current_inc.tau_v;
+    let active_slab = InclinationSlabCache::new(inclination_deg, zd_over_zstar);
 
     // Build 80-point log-spaced UV-to-mm SED (0.1 to 1000 um).
     let n_sed = 80usize;
@@ -1339,13 +1431,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         let w = if i == 0 || i == n_sed - 1 { 0.5 } else { 1.0 } * d_ln;
         let opt = dust_optics(lam, dust_mix_id, beta);
         let l_star = intrinsic_stellar_sed_lsun(lam, mstar_msun, sfr);
-        let (d_tr, s_tr) = slab_transmission_and_scatter(
-            tau_v_inclined * opt.k_ext,
-            opt.albedo,
-            opt.g_hg,
-            inclination_deg,
-            zd_over_zstar,
-        );
+        let (d_tr, s_tr) = active_slab.eval(tau_v_inclined * opt.k_ext, opt.albedo, opt.g_hg);
         let l_dir = l_star * d_tr;
         let l_sca = l_star * s_tr;
         let l_att = l_dir + l_sca;
@@ -1369,11 +1455,12 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let t_warm_k = (t_dust_k * 2.35).clamp(40.0, 180.0);
 
     // Unnormalized thermal dust + warm PDR + PAH mid-IR emission shape (lambda L_lambda).
+    let dust_shape_cache = DustShapeCache::new(t_dust_k, t_warm_k, beta);
     let mut dust_shape = Vec::with_capacity(n_sed);
     let mut dust_integral = 0.0_f64;
     for (i, &lam) in lambdas.iter().enumerate() {
         let w = if i == 0 || i == n_sed - 1 { 0.5 } else { 1.0 } * d_ln;
-        let val = eval_dust_shape(lam, t_dust_k, t_warm_k, beta);
+        let val = dust_shape_cache.eval(lam);
         dust_shape.push(val);
         dust_integral += val * w;
     }
@@ -1390,6 +1477,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let d_l_mpc = luminosity_distance_mpc(redshift);
     let d_l_cm = d_l_mpc * 3.08567758e24;
     let flux_prefactor = (1.0 + redshift) * 3.828e33 / (4.0 * PI * d_l_cm * d_l_cm) * 1e26;
+    let flux_over_c_um = flux_prefactor / 2.99792458e14;
 
     let mut sed = Vec::with_capacity(n_sed);
     let mut l_ir_lsun = 0.0_f64;
@@ -1404,8 +1492,7 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         if (8.0..=1000.0).contains(&lam) {
             l_ir_lsun += l_dust * w;
         }
-        let nu_rest_hz = 2.99792458e14 / lam;
-        let f_nu_mjy = flux_prefactor * l_total / nu_rest_hz;
+        let f_nu_mjy = flux_over_c_um * l_total * lam;
 
         sed.push(SkirtSedPoint {
             wavelength_um: lam,
@@ -1426,42 +1513,33 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let optical_rest_um = (optical_band_um / (1.0 + redshift)).max(0.05);
     let opt_band_optics = dust_optics(optical_rest_um, dust_mix_id, beta);
     let l_star_opt = intrinsic_stellar_sed_lsun(optical_rest_um, mstar_msun, sfr);
-    let (d_tr_opt, s_tr_opt) = slab_transmission_and_scatter(
+    let (d_tr_opt, s_tr_opt) = active_slab.eval(
         tau_v_inclined * opt_band_optics.k_ext,
         opt_band_optics.albedo,
         opt_band_optics.g_hg,
-        inclination_deg,
-        zd_over_zstar,
     );
     let l_att_opt = l_star_opt * (d_tr_opt + s_tr_opt);
-    let l_dust_opt = eval_dust_shape(optical_rest_um, t_dust_k, t_warm_k, beta) * dust_norm;
-    let nu_rest_opt_hz = 2.99792458e14 / optical_rest_um;
-    let opt_flux_mjy = flux_prefactor * (l_att_opt + l_dust_opt) / nu_rest_opt_hz;
+    let l_dust_opt = dust_shape_cache.eval(optical_rest_um) * dust_norm;
+    let opt_flux_mjy = flux_over_c_um * (l_att_opt + l_dust_opt) * optical_rest_um;
 
     // Evaluate observed-frame ALMA flux directly at the corresponding rest-frame wavelength
     // lambda_rest = lambda_obs / (1 + z), avoiding >1000 um grid truncation and frame mixing.
     let alma_rest_um = (alma_band_um / (1.0 + redshift)).max(1.0);
     let alma_band_optics = dust_optics(alma_rest_um, dust_mix_id, beta);
     let l_star_alma = intrinsic_stellar_sed_lsun(alma_rest_um, mstar_msun, sfr);
-    let (d_tr_alma, s_tr_alma) = slab_transmission_and_scatter(
+    let (d_tr_alma, s_tr_alma) = active_slab.eval(
         tau_v_inclined * alma_band_optics.k_ext,
         alma_band_optics.albedo,
         alma_band_optics.g_hg,
-        inclination_deg,
-        zd_over_zstar,
     );
     let l_att_alma = l_star_alma * (d_tr_alma + s_tr_alma);
-    let l_dust_alma = eval_dust_shape(alma_rest_um, t_dust_k, t_warm_k, beta) * dust_norm;
-    let nu_rest_alma_hz = 2.99792458e14 / alma_rest_um;
-    let alma_flux_mjy = flux_prefactor * (l_att_alma + l_dust_alma) / nu_rest_alma_hz;
+    let l_dust_alma = dust_shape_cache.eval(alma_rest_um) * dust_norm;
+    let alma_flux_mjy = flux_over_c_um * (l_att_alma + l_dust_alma) * alma_rest_um;
 
-    let opt_v = dust_optics(0.55, dust_mix_id, beta);
-    let (dir_v, sca_v) = slab_transmission_and_scatter(
-        tau_v_inclined * opt_v.k_ext,
-        opt_v.albedo,
-        opt_v.g_hg,
-        inclination_deg,
-        zd_over_zstar,
+    let (dir_v, sca_v) = active_slab.eval(
+        tau_v_inclined * inc_sweep_cache.opt_v.k_ext,
+        inc_sweep_cache.opt_v.albedo,
+        inc_sweep_cache.opt_v.g_hg,
     );
     let v_band_scattered_fraction = sca_v / (dir_v + sca_v).max(1e-12);
 
@@ -2023,5 +2101,74 @@ mod tests {
             dim_err < 1e-6,
             "Optical MJy/sr peak should dim as (1+z)^-3 at fixed rest wavelength: got ratio={ratio:.6}, expected={expected_ratio:.6}"
         );
+    }
+
+    #[test]
+    fn wave98d_skirt_caches_golden_parity() {
+        let t_cold = 26.5_f64;
+        let t_warm = 62.275_f64;
+        let beta = 1.85_f64;
+        let dust_cache = DustShapeCache::new(t_cold, t_warm, beta);
+        let pah_bands: [(f64, f64, f64); 6] = [
+            (3.3, 0.14, 0.18),
+            (6.2, 0.28, 0.55),
+            (7.7, 0.45, 1.00),
+            (8.6, 0.28, 0.42),
+            (11.3, 0.35, 0.65),
+            (12.7, 0.40, 0.35),
+        ];
+        let warm_norm = (t_cold / t_warm).powf(4.0 + beta);
+        let peak_lam = 2898.0 / t_cold;
+        let cold_peak = (1.0 / peak_lam) * peak_lam.powf(-beta) * planck_nu_rel(peak_lam, t_cold);
+        for &lam in &[0.15_f64, 0.55, 7.7, 24.0, 100.0, 870.0] {
+            let nu_rel = 1.0 / lam;
+            let cold = nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_cold);
+            let warm = 0.025 * warm_norm * nu_rel * lam.powf(-beta) * planck_nu_rel(lam, t_warm);
+            let mut pah = 0.0;
+            for (c, sig, amp) in pah_bands {
+                pah += amp * (-0.5 * ((lam - c) / sig).powi(2)).exp();
+            }
+            let ref_val = cold + warm + 0.075 * cold_peak * pah;
+            let opt_val = dust_cache.eval(lam);
+            let rel = (opt_val - ref_val).abs() / ref_val.abs().max(1.0e-30);
+            assert!(
+                rel <= 1.0e-12,
+                "DustShapeCache parity drift at lam={lam}: opt={opt_val} ref={ref_val} rel={rel}"
+            );
+        }
+
+        // Verify InclinationSlabCache parity against direct powf(1.5) formula
+        let slab = InclinationSlabCache::new(67.5, 0.4);
+        let sin_i = 67.5_f64.to_radians().sin();
+        let f_emb = (0.50 + 0.44 * sin_i * sin_i * (1.0 - 0.35 * 0.6)).clamp(0.45, 0.96);
+        let mu = (1.0 - 0.5 * sin_i * sin_i).clamp(0.1, 1.0);
+        for &(tau, alb, g) in &[(0.3, 0.6, 0.58), (2.5, 0.45, 0.4), (12.0, 0.1, 0.15)] {
+            let (d_opt, s_opt) = slab.eval(tau, alb, g);
+            let mixed = (1.0 - (-tau).exp()) / tau;
+            let fg = (1.0 - f_emb) * (-0.18 * tau * (0.3 + 0.7 * sin_i * sin_i)).exp();
+            let d_ref = (f_emb * mixed + fg).clamp(1e-6, 1.0);
+            let hg = (1.0 - g * g) / (1.0 + g * g - 2.0 * g * mu).powf(1.5);
+            let s_raw = alb
+                * f_emb
+                * (1.0 - (-tau).exp())
+                * (-0.55 * tau * (1.0 - alb).max(0.05)).exp()
+                * (0.14 * hg.clamp(0.4, 2.4));
+            let s_ref = s_raw.clamp(0.0, (1.0 - d_ref).max(0.0) * 0.85);
+            assert!((d_opt - d_ref).abs() / d_ref.max(1e-30) <= 1.0e-12);
+            assert!((s_opt - s_ref).abs() / s_ref.max(1e-30) <= 1.0e-12);
+        }
+
+        // Verify far-IR dust_optics normalization (lam > 15 um) matches exact (0.55 / 15.0)^1.62
+        let k15_ref = (0.55_f64 / 15.0).powf(1.62);
+        for &lam in &[15.0001_f64, 24.0, 100.0, 870.0] {
+            let opt = dust_optics(lam, "themis", beta);
+            let k_ref = (k15_ref * (15.0 / lam).powf(beta)).max(1e-7);
+            let rel = (opt.k_ext - k_ref).abs() / k_ref.max(1e-30);
+            assert!(
+                rel <= 1.0e-12,
+                "dust_optics far-IR parity drift at lam={lam}: opt={} ref={k_ref} rel={rel}",
+                opt.k_ext
+            );
+        }
     }
 }

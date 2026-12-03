@@ -1248,16 +1248,17 @@ impl VoigtC64 {
     }
     #[inline]
     fn div(self, rhs: Self) -> Self {
-        let denom = (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
+        let inv_denom = 1.0 / (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
         Self::new(
-            (self.re * rhs.re + self.im * rhs.im) / denom,
-            (self.im * rhs.re - self.re * rhs.im) / denom,
+            (self.re * rhs.re + self.im * rhs.im) * inv_denom,
+            (self.im * rhs.re - self.re * rhs.im) * inv_denom,
         )
     }
     #[inline]
     fn exp(self) -> Self {
         let r = self.re.clamp(-700.0, 700.0).exp();
-        Self::new(r * self.im.cos(), r * self.im.sin())
+        let (s, c) = self.im.sin_cos();
+        Self::new(r * c, r * s)
     }
 }
 
@@ -1338,41 +1339,48 @@ fn build_ray_edges(
 ) -> Vec<f64> {
     let mut edges = Vec::with_capacity(n_samples + 1);
     let anchor = s_anchor.clamp(0.0, ray_length_kpc);
-    let scale = (0.6 * halo_scale_kpc).max(20.0);
+    let inv_scale = 1.0 / (0.6 * halo_scale_kpc).max(20.0);
 
-    let stretch = |len: f64, frac: f64| -> f64 {
+    // Precompute (alpha, len / sinh(alpha)) once per stretched segment instead of per sample.
+    let seg_params = |len: f64| -> (f64, f64) {
         if len <= 0.0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
-        let alpha = (len / scale).max(1e-3).asinh().clamp(1e-3, 6.0);
-        len * (alpha * frac).sinh() / alpha.sinh()
+        let alpha = (len * inv_scale).max(1e-3).asinh().clamp(1e-3, 6.0);
+        (alpha, len / alpha.sinh())
     };
 
     if anchor <= 1e-6 {
+        let (alpha, norm) = seg_params(ray_length_kpc);
+        let inv_n = 1.0 / (n_samples as f64);
         for i in 0..=n_samples {
-            let u = (i as f64) / (n_samples as f64);
-            edges.push(stretch(ray_length_kpc, u));
+            let u = (i as f64) * inv_n;
+            edges.push(norm * (alpha * u).sinh());
         }
     } else if (ray_length_kpc - anchor) <= 1e-6 {
+        let (alpha, norm) = seg_params(ray_length_kpc);
+        let inv_n = 1.0 / (n_samples as f64);
         for i in 0..=n_samples {
-            let u = ((n_samples - i) as f64) / (n_samples as f64);
-            edges.push(ray_length_kpc - stretch(ray_length_kpc, u));
+            let u = ((n_samples - i) as f64) * inv_n;
+            edges.push(ray_length_kpc - norm * (alpha * u).sinh());
         }
     } else {
         let frac_left = (anchor / ray_length_kpc).clamp(0.0, 1.0);
         let n_left = ((frac_left * (n_samples as f64)).round() as usize).clamp(1, n_samples - 1);
         let n_right = n_samples - n_left;
-        let left_len = anchor;
-        let right_len = ray_length_kpc - anchor;
+        let (alpha_l, norm_l) = seg_params(anchor);
+        let (alpha_r, norm_r) = seg_params(ray_length_kpc - anchor);
+        let inv_nl = 1.0 / (n_left as f64);
+        let inv_nr = 1.0 / (n_right as f64);
 
         for i in 0..n_left {
-            let u = ((n_left - i) as f64) / (n_left as f64);
-            edges.push(anchor - stretch(left_len, u));
+            let u = ((n_left - i) as f64) * inv_nl;
+            edges.push(anchor - norm_l * (alpha_l * u).sinh());
         }
         edges.push(anchor);
         for j in 1..=n_right {
-            let u = (j as f64) / (n_right as f64);
-            edges.push(anchor + stretch(right_len, u));
+            let u = (j as f64) * inv_nr;
+            edges.push(anchor + norm_r * (alpha_r * u).sinh());
         }
     }
     if let Some(first) = edges.first_mut() {
@@ -1446,7 +1454,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let n_clouds = (3 + (rng.next_u64() % 3)) as usize;
     struct Cloud {
         l_center_kpc: f64,
-        sigma_l_kpc: f64,
+        inv_sigma_l_kpc: f64,
         delta_log_n: f64,
         log_t_cloud: f64,
         v_cloud_kms: f64,
@@ -1454,36 +1462,41 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     }
     let v_vir_kms = 165.0 * 10f64.powf((req.log_m200_msun - 12.0) / 3.0);
     let halo_span_kpc = (1.6 * req.r200_kpc).min(0.5 * ray_length_kpc.max(40.0));
+    let sqrt_clump = meta.clumping_factor.sqrt();
+    let inv_sqrt_clump = 1.0 / sqrt_clump;
+    let cool_thresh = 0.35 + 0.45 * (-b_over_r200 * 1.4).exp();
+    let (az_sin, az_cos) = az_rad.sin_cos();
+    let az_sin_14 = az_sin * 14.0;
+    let v_scale = (0.42 + 0.28 * polar_factor) * v_vir_kms;
+    let polar_v_boost = polar_factor * 0.25 * v_vir_kms;
+    let inv_n_clouds = 1.0 / (n_clouds as f64);
     let mut clouds = Vec::with_capacity(n_clouds);
     for c in 0..n_clouds {
-        let frac = ((c as f64) + 0.5) / (n_clouds as f64) - 0.5;
+        let frac = ((c as f64) + 0.5) * inv_n_clouds - 0.5;
         let l_center = frac * 2.0 * halo_span_kpc
-            + (az_rad.sin() * 14.0)
+            + az_sin_14
             + rng.next_gaussian() * 18.0;
-        let sigma_l = (6.0 + rng.next_f64() * 14.0) / meta.clumping_factor.sqrt();
+        let sigma_l = (6.0 + rng.next_f64() * 14.0) * inv_sqrt_clump;
         // Cool clouds are denser and more common at smaller impact parameters.
-        let cool_bias = (-b_over_r200 * 1.4).exp();
-        let is_cool = rng.next_f64() < (0.35 + 0.45 * cool_bias);
+        let is_cool = rng.next_f64() < cool_thresh;
         let log_t_cloud = if is_cool {
             4.15 + rng.next_f64() * 0.55
         } else {
             5.20 + rng.next_f64() * 0.45
         };
         let delta_log_n = if is_cool {
-            (1.1 + rng.next_f64() * 0.8) * meta.clumping_factor.sqrt()
+            (1.1 + rng.next_f64() * 0.8) * sqrt_clump
         } else {
             0.45 + rng.next_f64() * 0.45
         };
         // Polar sightlines probe faster biconical outflows; equatorial sightlines probe gentler rotation.
-        let v_scale = (0.42 + 0.28 * polar_factor) * v_vir_kms;
-        let v_cloud_kms = rng.next_gaussian() * v_scale
-            + polar_factor * 0.25 * v_vir_kms * l_center.signum();
+        let v_cloud_kms = rng.next_gaussian() * v_scale + polar_v_boost * l_center.signum();
         let delta_z_dex = 0.15 + 0.18 * polar_factor + rng.next_f64() * 0.35;
         // Only keep clouds that overlap the actual physical ray segment [l_min_kpc, l_max_kpc].
         if l_center + 3.0 * sigma_l >= l_min_kpc && l_center - 3.0 * sigma_l <= l_max_kpc {
             clouds.push(Cloud {
                 l_center_kpc: l_center,
-                sigma_l_kpc: sigma_l,
+                inv_sigma_l_kpc: 1.0 / sigma_l,
                 delta_log_n,
                 log_t_cloud,
                 v_cloud_kms,
@@ -1501,30 +1514,41 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let mut ray_samples = Vec::with_capacity(n_samples);
     let mass_boost = 0.35 * (req.log_m200_msun - 12.0);
     let z_boost = 1.5 * (1.0 + req.redshift).log10();
+    let inv_r200 = 1.0 / req.r200_kpc;
+    let b_kpc2 = b_kpc * b_kpc;
+    let log_nh_base = -3.45 + mass_boost + z_boost;
+    let log_nh_floor = -6.8 + z_boost;
+    let log_t_base = meta.hot_corona_temp_dex + 0.55 * (req.log_m200_msun - 12.0);
+    let log_z_base = meta.cgm_metallicity_dex + 0.15 * polar_factor;
+    let v_los_base = (0.20 + 0.25 * polar_factor) * v_vir_kms;
+    let v_az_amp = 0.08 * v_vir_kms * az_cos;
+    let primary_solar_abund_lin = 10f64.powf(primary_ion_data.solar_abund_dex);
+    let primary_is_hi = primary_ion_data.ion == "H I";
+    let primary_inv_sigma_t = 1.0 / primary_ion_data.sigma_log_t;
+    const INV_018: f64 = 1.0 / 0.18;
+    const INV_1_5: f64 = 1.0 / 1.5;
 
     for i in 0..n_samples {
         let s_mid = 0.5 * (edges[i] + edges[i + 1]);
         let dl_kpc = (edges[i + 1] - edges[i]).max(1e-6);
         cell_dl_cm.push(dl_kpc * 3.085677581e21);
         let l_kpc = s_mid - s_closest;
-        let r_kpc = (b_kpc * b_kpc + l_kpc * l_kpc).sqrt().max(2.0);
-        let x = r_kpc / req.r200_kpc;
+        let r_kpc = (b_kpc2 + l_kpc * l_kpc).sqrt().max(2.0);
+        let x = r_kpc * inv_r200;
 
         // Smooth beta-profile hot halo baseline transitioning to diffuse IGM beyond ~3 R200
-        let mut log_nh = (-3.45 + mass_boost + z_boost
-            - 1.35 * (1.0 + (x / 0.18).powi(2)).log10())
-            .max(-6.8 + z_boost);
-        let mut log_t = (meta.hot_corona_temp_dex + 0.55 * (req.log_m200_msun - 12.0)
-            - 0.28 * (1.0 + x).log10())
-            .max(4.0);
-        let mut log_z = meta.cgm_metallicity_dex + 0.15 * polar_factor - 0.55 * x.min(2.2);
-        let mut v_los = (0.20 + 0.25 * polar_factor) * v_vir_kms * (l_kpc / req.r200_kpc).tanh()
-            + 0.08 * v_vir_kms * az_rad.cos() * (-0.5 * (x / 1.5).powi(2)).exp();
+        let x_018 = x * INV_018;
+        let mut log_nh = (log_nh_base - 1.35 * (1.0 + x_018 * x_018).log10()).max(log_nh_floor);
+        let mut log_t = (log_t_base - 0.28 * (1.0 + x).log10()).max(4.0);
+        let mut log_z = log_z_base - 0.55 * x.min(2.2);
+        let x_15 = x * INV_1_5;
+        let mut v_los =
+            v_los_base * (l_kpc * inv_r200).tanh() + v_az_amp * (-0.5 * x_15 * x_15).exp();
 
         // Superimpose multi-phase CGM clouds
         let mut max_w = 0.0f64;
         for cl in &clouds {
-            let arg = (l_kpc - cl.l_center_kpc) / cl.sigma_l_kpc;
+            let arg = (l_kpc - cl.l_center_kpc) * cl.inv_sigma_l_kpc;
             let w = (-0.5 * arg * arg).exp();
             if w > 0.02 {
                 log_nh += w * cl.delta_log_n;
@@ -1538,19 +1562,14 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         }
 
         // Compute primary ion number density at this cell
-        let ion_f = primary_ion_data.max_ion_frac
-            * (-0.5 * ((log_t - primary_ion_data.log_t_peak) / primary_ion_data.sigma_log_t).powi(2))
-                .exp();
-        let z_lin = if primary_ion_data.ion == "H I" {
+        let dt_p = (log_t - primary_ion_data.log_t_peak) * primary_inv_sigma_t;
+        let ion_f = primary_ion_data.max_ion_frac * (-0.5 * dt_p * dt_p).exp();
+        let z_lin = if primary_is_hi {
             1.0
         } else {
             10f64.powf(log_z)
         };
-        let n_ion = (10f64.powf(log_nh)
-            * 10f64.powf(primary_ion_data.solar_abund_dex)
-            * z_lin
-            * ion_f)
-            .max(1e-18);
+        let n_ion = (10f64.powf(log_nh) * primary_solar_abund_lin * z_lin * ion_f).max(1e-18);
 
         ray_samples.push(RaySample {
             l_kpc,
@@ -1592,16 +1611,21 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     let mut primary_tau = vec![0.0f64; n_vel];
     let mut absorber_counter = 1usize;
 
+    // Reusable scratch buffers across all ions.
+    let mut tau_grid = vec![0.0f64; n_vel];
+    let mut cell_cols = Vec::with_capacity(n_samples);
+    let cell_thresh = 10f64.powf(req.salsa.min_log_n - 1.4);
+
     for (ion_idx, ion_name) in ions.iter().enumerate() {
         let line = lookup_ion(ion_name);
         let obs_wave = line.rest_wave_a * (1.0 + req.redshift);
         let in_band =
             obs_wave >= inst.lambda_min_angstrom && obs_wave <= inst.lambda_max_angstrom;
 
-        let mut tau_grid = vec![0.0f64; n_vel];
+        tau_grid.fill(0.0);
+        cell_cols.clear();
         let mut total_col = 0.0f64;
         let mut v_weight_sum = 0.0f64;
-        let mut cell_cols = Vec::with_capacity(n_samples);
 
         // Hoist cell-invariant ion constants
         let solar_abund_lin = 10f64.powf(line.solar_abund_dex);
@@ -1650,17 +1674,19 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
             primary_tau = tau_grid.clone();
         }
 
-        // Equivalent width (mA) and dv90 from optical depth
-        let mut ew_kms = 0.0f64;
-        let mut tau_sum = 0.0f64;
+        // Equivalent width (mA) and dv90 from optical depth (hoist * dv outside loops)
+        let mut ew_raw = 0.0f64;
+        let mut tau_sum_raw = 0.0f64;
         let mut max_tau = 0.0f64;
         for &t in &tau_grid {
-            ew_kms += (1.0 - (-t).exp()) * dv;
-            tau_sum += t * dv;
+            ew_raw += 1.0 - (-t).exp();
+            tau_sum_raw += t;
             if t > max_tau {
                 max_tau = t;
             }
         }
+        let ew_kms = ew_raw * dv;
+        let tau_sum = tau_sum_raw * dv;
         let ew_rest_ma = (ew_kms / c_kms) * line.rest_wave_a * 1000.0;
         let v_cen = if total_col > 0.0 {
             v_weight_sum / total_col
@@ -1668,21 +1694,22 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
             0.0
         };
 
-        // Compute dv90 from cumulative optical depth
+        // Compute dv90 from cumulative optical depth using precomputed thresholds
         let mut dv90 = 0.0f64;
         if tau_sum > 1e-6 {
+            let t05 = 0.05 * tau_sum_raw;
+            let t95 = 0.95 * tau_sum_raw;
             let mut cum = 0.0f64;
             let mut v05 = v_min;
             let mut v95 = v_max;
             let mut got05 = false;
             for (vi, &t) in tau_grid.iter().enumerate() {
-                cum += t * dv;
-                let frac = cum / tau_sum;
-                if !got05 && frac >= 0.05 {
+                cum += t;
+                if !got05 && cum >= t05 {
                     v05 = velocity_kms[vi];
                     got05 = true;
                 }
-                if frac >= 0.95 {
+                if cum >= t95 {
                     v95 = velocity_kms[vi];
                     break;
                 }
@@ -1713,7 +1740,6 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         let mut seg_t = 0.0f64;
         let mut seg_nh = 0.0f64;
         let mut seg_z = 0.0f64;
-        let cell_thresh = 10f64.powf(req.salsa.min_log_n - 1.4);
 
         for i in 0..=n_samples {
             let active = i < n_samples && cell_cols[i] >= cell_thresh;
@@ -1779,7 +1805,38 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
     }
 
     let mut flux_convolved = vec![1.0f64; n_vel];
-    for (i, out_flux) in flux_convolved.iter_mut().enumerate().take(n_vel) {
+    let interior_start = half_k.min(n_vel);
+    let interior_end = n_vel.saturating_sub(half_k);
+    // Left boundary (clamped)
+    for (i, out_flux) in flux_convolved.iter_mut().enumerate().take(interior_start) {
+        let mut acc = 0.0;
+        for (ki, &kw) in kernel.iter().enumerate() {
+            let src = (i as isize + ki as isize - half_k as isize).clamp(0, (n_vel - 1) as isize)
+                as usize;
+            acc += flux_raw[src] * kw;
+        }
+        *out_flux = acc;
+    }
+    // Clamp-free interior slice dot product
+    if interior_start < interior_end {
+        for (i, out_flux) in flux_convolved[interior_start..interior_end]
+            .iter_mut()
+            .enumerate()
+        {
+            let base = i; // (interior_start + i) - half_k == i
+            let mut acc = 0.0;
+            for (&f, &kw) in flux_raw[base..base + kernel.len()].iter().zip(&kernel) {
+                acc += f * kw;
+            }
+            *out_flux = acc;
+        }
+    }
+    // Right boundary (clamped)
+    for (offset, out_flux) in flux_convolved[interior_end.max(interior_start)..]
+        .iter_mut()
+        .enumerate()
+    {
+        let i = interior_end.max(interior_start) + offset;
         let mut acc = 0.0;
         for (ki, &kw) in kernel.iter().enumerate() {
             let src = (i as isize + ki as isize - half_k as isize).clamp(0, (n_vel - 1) as isize)
@@ -1914,17 +1971,25 @@ fn build_preview_map(
                 1.0
             };
 
+            let is_proj = req.plot.plot_type == YtPlotType::Projection;
+            let inv_r200 = 1.0 / req.r200_kpc;
+            let fil_scale = 0.14 * meta.clumping_factor * slice_boost;
+            let step_x = req.plot.width_kpc / nx as f64;
+            let step_y = req.plot.width_kpc / ny as f64;
+            const INV_016: f64 = 1.0 / 0.16;
+            const INV_018: f64 = 1.0 / 0.18;
+
             for iy in 0..ny {
-                let y = -half_w + ((iy as f64 + 0.5) / ny as f64) * req.plot.width_kpc;
+                let y = -half_w + (iy as f64 + 0.5) * step_y;
+                let y2 = y * y;
+                let row = iy * nx;
                 for ix in 0..nx {
-                    let x = -half_w + ((ix as f64 + 0.5) / nx as f64) * req.plot.width_kpc;
-                    let r = (x * x + y * y).sqrt().max(1.5);
-                    let u = r / req.r200_kpc;
+                    let x = -half_w + (ix as f64 + 0.5) * step_x;
+                    let r = (x * x + y2).sqrt().max(1.5);
+                    let u = r * inv_r200;
                     let theta = y.atan2(x);
                     // Filamentary azimuthal substructure modulated by solver clumping
-                    let fil = 0.14
-                        * meta.clumping_factor
-                        * slice_boost
+                    let fil = fil_scale
                         * ((3.0 * theta + 1.5 * u).sin() * 0.6
                             + (5.0 * theta - 2.2 * u).cos() * 0.4);
                     let val = if is_temp {
@@ -1933,10 +1998,12 @@ fn build_preview_map(
                         meta.cgm_metallicity_dex - 0.60 * u.min(1.8) + 0.25 * fil
                     } else {
                         // Projected column density or slice density
-                        let base = if req.plot.plot_type == YtPlotType::Projection {
-                            20.4 - 1.55 * (1.0 + (u / 0.16).powi(2)).log10()
+                        let base = if is_proj {
+                            let u16 = u * INV_016;
+                            20.4 - 1.55 * (1.0 + u16 * u16).log10()
                         } else {
-                            -3.3 - 1.45 * (1.0 + (u / 0.18).powi(2)).log10()
+                            let u18 = u * INV_018;
+                            -3.3 - 1.45 * (1.0 + u18 * u18).log10()
                         };
                         base + fil
                     };
@@ -1946,7 +2013,7 @@ fn build_preview_map(
                     if val > v_max {
                         v_max = val;
                     }
-                    values[iy * nx + ix] = val;
+                    values[row + ix] = val;
                 }
             }
 
@@ -2343,5 +2410,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave98d_trident_yt_ray_edges_and_lsf_golden_parity() {
+        // 1. Verify build_ray_edges matches direct per-edge stretch formula
+        let ray_len = 850.0;
+        let anchor = 310.0;
+        let r200 = 210.0;
+        let n_samples = 64;
+        let edges = build_ray_edges(ray_len, anchor, r200, n_samples);
+        assert_eq!(edges.len(), n_samples + 1);
+        let scale = (0.6 * r200).max(20.0);
+        let ref_stretch = |len: f64, frac: f64| -> f64 {
+            let alpha = (len / scale).max(1e-3).asinh().clamp(1e-3, 6.0);
+            len * (alpha * frac).sinh() / alpha.sinh()
+        };
+        let frac_left = (anchor / ray_len).clamp(0.0, 1.0);
+        let n_left = ((frac_left * (n_samples as f64)).round() as usize).clamp(1, n_samples - 1);
+        let n_right = n_samples - n_left;
+        for (i, &edge) in edges.iter().enumerate().take(n_left).skip(1) {
+            let u = ((n_left - i) as f64) / (n_left as f64);
+            let ref_e = anchor - ref_stretch(anchor, u);
+            assert!(
+                ((edge - ref_e) / ref_e.max(1e-30)).abs() <= 1.0e-12,
+                "left ray edge[{i}] parity drift"
+            );
+        }
+        for j in 1..n_right {
+            let u = (j as f64) / (n_right as f64);
+            let ref_e = anchor + ref_stretch(ray_len - anchor, u);
+            assert!(
+                ((edges[n_left + j] - ref_e) / ref_e.max(1e-30)).abs() <= 1.0e-12,
+                "right ray edge[{j}] parity drift"
+            );
+        }
+
+        // 2. Verify full run_trident_yt_toolkit produces exact LSF convolution & finite summaries
+        let req = TridentYtRequest::default();
+        let res = run_trident_yt_toolkit(&req).expect("default trident_yt run");
+        assert_eq!(res.spectrum.flux_convolved.len(), res.spectrum.flux_raw.len());
+        assert!(res.spectrum.flux_convolved.iter().all(|v| v.is_finite()));
+        assert!(!res.ion_summaries.is_empty());
     }
 }

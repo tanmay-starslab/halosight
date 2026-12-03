@@ -1,3 +1,4 @@
+import '../styles/athena-toolkit-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';

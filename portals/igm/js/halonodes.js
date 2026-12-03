@@ -22,49 +22,49 @@ export async function loadCosmicWebHalos(url = new URL("../data/cosmic_web_halos
 }
 
 const HALO_CSS = `
-.v3d-halo-hud{position:absolute;left:12px;top:46px;z-index:6;width:min(316px,calc(100% - 24px));padding:11px 13px 12px;
-  border:1px solid var(--s-edge,rgba(200,215,240,.22));border-radius:var(--r-m,16px);
-  background:linear-gradient(165deg,rgba(24,32,52,.82),rgba(10,14,24,.88));
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 18px 44px rgba(0,0,0,.55);
-  backdrop-filter:blur(28px) saturate(1.7);-webkit-backdrop-filter:blur(28px) saturate(1.7);
-  color:var(--s-ink,#e9eef4);font:12px/1.4 var(--sans,system-ui,sans-serif);pointer-events:auto;color-scheme:dark;
+.v3d-halo-hud{position:absolute;right:14px;left:auto;top:124px;z-index:60;width:min(316px,calc(100% - 88px));padding:11px 13px 12px;
+  border:1px solid var(--cgs-glass-border,rgba(255,255,255,.12));border-radius:var(--r-m,16px);
+  background:var(--cgs-glass-bg-strong,rgba(23,23,23,.92));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 18px 44px rgba(0,0,0,.55);
+  backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);
+  color:var(--cgs-ink,#f4f4f5);font:12px/1.4 var(--sans,system-ui,sans-serif);pointer-events:auto;color-scheme:dark;
   transition:opacity .18s ease,transform .18s ease}
-.v3d-halo-hud[hidden],.v3d-thumb .v3d-halo-hud{display:none!important}
+.v3d-halo-hud[hidden],.v3d-thumb .v3d-halo-hud,.v3d:has(#v3-save-pop:not([hidden])) .v3d-halo-hud{display:none!important}
 .v3d-halo-hud .hh-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
 .v3d-halo-hud .hh-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
   font:600 10px/1.3 var(--mono,ui-monospace,monospace);letter-spacing:.08em;text-transform:uppercase}
 .v3d-halo-hud .hh-badge.galaxy{background:rgba(92,225,255,.16);color:#7ce8ff;border:1px solid rgba(92,225,255,.38)}
 .v3d-halo-hud .hh-badge.cluster{background:rgba(255,184,92,.18);color:#ffcb7d;border:1px solid rgba(255,184,92,.42)}
-.v3d-halo-hud .hh- badge-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
-.v3d-halo-hud .hh-close{width:24px;height:24px;border:0;border-radius:7px;background:rgba(255,255,255,.06);
-  color:var(--s-ink2,#b3bdc9);cursor:pointer;display:grid;place-items:center;font-size:14px;line-height:1}
-.v3d-halo-hud .hh-close:hover,.v3d-halo-hud .hh-close:focus-visible{background:rgba(255,255,255,.15);color:#fff}
-.v3d-halo-hud .hh-title{font:600 14px/1.25 var(--sans,system-ui,sans-serif);color:#fff;margin:0 0 2px}
-.v3d-halo-hud .hh-sub{font:400 11px/1.3 var(--mono,ui-monospace,monospace);color:var(--s-ink2,#b3bdc9);margin:0 0 8px}
+.v3d-halo-hud .hh-badge-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.v3d-halo-hud .hh-close{width:24px;height:24px;border:1px solid var(--cgs-glass-border,rgba(255,255,255,.12));border-radius:7px;background:rgba(255,255,255,.06);
+  color:var(--cgs-muted,#a1a1aa);cursor:pointer;display:grid;place-items:center;font-size:14px;line-height:1}
+.v3d-halo-hud .hh-close:hover,.v3d-halo-hud .hh-close:focus-visible{background:rgba(255,255,255,.14);color:var(--cgs-ink,#f4f4f5)}
+.v3d-halo-hud .hh-title{font:600 14px/1.25 var(--sans,system-ui,sans-serif);color:var(--cgs-ink,#f4f4f5);margin:0 0 2px}
+.v3d-halo-hud .hh-sub{font:400 11px/1.3 var(--mono,ui-monospace,monospace);color:var(--cgs-muted,#a1a1aa);margin:0 0 8px}
 .v3d-halo-hud .hh-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin-bottom:10px}
-.v3d-halo-hud .hh-st{padding:5px 7px;border-radius:9px;background:rgba(255,255,255,.05);border:1px solid rgba(200,215,240,.11)}
-.v3d-halo-hud .hh-st small{display:block;font:500 9.5px/1.2 var(--mono,ui-monospace,monospace);color:var(--s-ink2,#b3bdc9);margin-bottom:2px}
-.v3d-halo-hud .hh-st b{font:600 11.5px/1.2 var(--mono,ui-monospace,monospace);color:#fff}
+.v3d-halo-hud .hh-st{padding:5px 7px;border-radius:9px;background:rgba(255,255,255,.04);border:1px solid var(--cgs-glass-border,rgba(255,255,255,.12))}
+.v3d-halo-hud .hh-st small{display:block;font:500 9.5px/1.2 var(--mono,ui-monospace,monospace);color:var(--cgs-muted,#a1a1aa);margin-bottom:2px}
+.v3d-halo-hud .hh-st b{font:600 11.5px/1.2 var(--mono,ui-monospace,monospace);color:var(--cgs-ink,#f4f4f5)}
 .v3d-halo-hud .hh-actions{display:flex;flex-direction:column;gap:6px}
 .v3d-halo-hud .hh-btn{display:flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 10px;
   border-radius:9px;font:600 11.5px/1 var(--sans,system-ui,sans-serif);text-decoration:none;cursor:pointer;
   transition:filter .15s,transform .12s,background .15s}
-.v3d-halo-hud .hh-btn.pri{border:1px solid rgba(130,210,255,.55);
-  background:linear-gradient(180deg,rgba(125,215,255,.28),rgba(70,145,235,.22)),rgba(30,55,95,.75);
-  color:#f0f8ff;box-shadow:inset 0 1px 0 rgba(255,255,255,.25),0 4px 14px rgba(30,130,240,.28)}
-.v3d-halo-hud .hh-btn.pri:hover,.v3d-halo-hud .hh-btn.pri:focus-visible{filter:brightness(1.14)}
-.v3d-halo-hud .hh-btn.sec{border:1px solid var(--s-edge,rgba(200,215,240,.24));
-  background:linear-gradient(180deg,rgba(255,255,255,.11),rgba(255,255,255,.03));color:var(--s-ink,#e9eef4)}
-.v3d-halo-hud .hh-btn.sec:hover,.v3d-halo-hud .hh-btn.sec:focus-visible{background:linear-gradient(180deg,rgba(255,255,255,.18),rgba(255,255,255,.07));color:#fff}
+.v3d-halo-hud .hh-btn.pri{border:1px solid var(--cgs-gold-border,rgba(217,164,65,.48));
+  background:var(--cgs-gold-bg,rgba(217,164,65,.18));
+  color:var(--cgs-gold-ink,#fde68a);box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
+.v3d-halo-hud .hh-btn.pri:hover,.v3d-halo-hud .hh-btn.pri:focus-visible{filter:brightness(1.12)}
+.v3d-halo-hud .hh-btn.sec{border:1px solid var(--cgs-glass-border,rgba(255,255,255,.12));
+  background:rgba(255,255,255,.06);color:var(--cgs-ink,#f4f4f5)}
+.v3d-halo-hud .hh-btn.sec:hover,.v3d-halo-hud .hh-btn.sec:focus-visible{background:rgba(255,255,255,.12);color:var(--cgs-ink,#ffffff)}
 .v3d-halo-hud .hh-btn:active{transform:scale(.98)}
-.v3d-back-cosmic{position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:7;
+.v3d-back-cosmic{position:absolute;left:50%;top:48px;transform:translateX(-50%);z-index:58;
   display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 14px;border-radius:999px;
-  border:1px solid rgba(255,210,130,.55);
-  background:linear-gradient(180deg,rgba(255,190,95,.26),rgba(180,105,30,.22)),rgba(18,22,34,.85);
-  color:#fff6e5;font:600 12px/1 var(--sans,system-ui,sans-serif);cursor:pointer;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 8px 24px rgba(0,0,0,.48);
-  backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6)}
-.v3d-back-cosmic:hover,.v3d-back-cosmic:focus-visible{filter:brightness(1.12);border-color:#ffe0a3}
+  border:1px solid var(--cgs-gold-border,rgba(217,164,65,.48));
+  background:var(--cgs-glass-bg-strong,rgba(23,23,23,.92));
+  color:var(--cgs-gold-ink,#fde68a);font:600 12px/1 var(--sans,system-ui,sans-serif);cursor:pointer;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 8px 24px rgba(0,0,0,.48);
+  backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4)}
+.v3d-back-cosmic:hover,.v3d-back-cosmic:focus-visible{filter:brightness(1.12);border-color:var(--cgs-gold,#d9a441)}
 .v3d-back-cosmic[hidden],.v3d-thumb .v3d-back-cosmic{display:none!important}
 .v3d-leg .hl-key{margin-top:4px;font:11px var(--sans,system-ui,sans-serif);color:var(--s-ink2,#b3bdc9);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .v3d-leg .hl-key[hidden]{display:none}
@@ -373,6 +373,13 @@ export function createHaloOverlay({
 
     const portalA = hud.querySelector("#v3-halo-portal");
     portalA.href = h.portal_url || (isCl ? `https://icm.tanmaysingh.uk/?g=${h.id}#tab=3d` : `https://galaxies.tanmaysingh.uk/?g=${h.id}#tab=3d`);
+    const v3dRoot = stage.closest?.(".v3d") || stage.parentElement || document;
+    const savePop = v3dRoot?.querySelector?.("#v3-save-pop");
+    if (savePop && !savePop.hidden) {
+      savePop.hidden = true;
+      v3dRoot.querySelector?.("#v3-save-stage")?.setAttribute("aria-expanded", "false");
+      v3dRoot.querySelector?.("#v3-save-open")?.setAttribute("aria-expanded", "false");
+    }
     hud.hidden = false;
   }
 
