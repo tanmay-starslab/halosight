@@ -666,10 +666,30 @@ pub fn synthesize_xray_microcalorimeter(
     let one_plus_z = 1.0 + z;
     let e_rest_0 = e_min * one_plus_z;
     let de_rest = de * one_plus_z;
+    let inv_de = 1.0 / de;
     let e_rest_pow_neg03: Vec<f64> = energy_kev
         .iter()
         .map(|&e_obs| (e_obs * one_plus_z).max(1e-4).powf(-0.30))
         .collect();
+
+    // Hoist line-complex constants and per-component weights/observed energies out of cell loop
+    let peak_log_t = complex.peak_log_t();
+    let inv_sigma_log_t = 1.0 / complex.sigma_log_t();
+    let peak_lambda_cgs = complex.peak_lambda_cgs();
+    let inv_c_kms = 1.0 / C_KMS;
+    let inv_ion_mass_kev = 1.0 / ion_mass_kev;
+    let hard_gaunt_e_pow = 4.5_f64.powf(-0.30);
+    let min_sigma_intr = 0.45 * de;
+    let inv_rel_sum = 1.0 / rel_sum;
+    // All XrayLineComplex variants have <= 4 components
+    let mut comp_obs_e = [0.0_f64; 4];
+    let mut comp_weight = [0.0_f64; 4];
+    let n_comps = comps.len();
+    debug_assert!(n_comps <= 4);
+    for (ci, c) in comps.iter().enumerate() {
+        comp_obs_e[ci] = c.energy_kev * inv_1pz;
+        comp_weight[ci] = c.rel_strength * inv_rel_sum;
+    }
 
     let acc = cells
         .par_iter()
@@ -680,14 +700,34 @@ pub fn synthesize_xray_microcalorimeter(
                 return a;
             }
             let t_kev = t_k * K_B_KEV_K;
+            let inv_t_kev = 1.0 / t_kev;
+            let inv_sqrt_t = t_k.sqrt().recip();
+            let t_pow = t_kev.powf(0.30);
+            let log_t = t_k.log10();
             let ne_nh_v = cell.ne_cm3 * cell.nh_cm3 * cell.vol_cm3;
+            let z_met = cell.metallicity_zsun.max(0.0);
 
-            a.lx_soft += ne_nh_v * xray_cooling_soft_cgs(t_k, cell.metallicity_zsun);
-            a.lx_hard += ne_nh_v * xray_cooling_hard_cgs(t_k, cell.metallicity_zsun);
+            // Fused soft (0.5-2 keV) and hard (2-10 keV) cooling sharing inv_sqrt_t, t_pow, log_t, exp(-2/t_kev)
+            let e_05 = (-0.5 * inv_t_kev).exp();
+            let e_20 = (-2.0 * inv_t_kev).exp();
+            let e_10 = (-10.0 * inv_t_kev).exp();
+            let ff_base = BREMS_PREFACTOR_CGS * inv_sqrt_t * t_kev;
+            let g_ff_soft = t_pow.clamp(0.75, 2.5);
+            let g_ff_hard = (t_pow * hard_gaunt_e_pow).clamp(0.75, 2.5);
+            let lam_ff_soft = ff_base * g_ff_soft * (e_05 - e_20).max(0.0);
+            let lam_ff_hard = ff_base * g_ff_hard * (e_20 - e_10).max(0.0);
+            let d_s1 = (log_t - 6.45) * (1.0 / 0.42);
+            let d_s2 = (log_t - 7.05) * (1.0 / 0.35);
+            let d_h1 = (log_t - 7.65) * (1.0 / 0.35);
+            let lam_lines_soft =
+                z_met * (2.8e-23 * (-0.5 * d_s1 * d_s1).exp() + 1.6e-23 * (-0.5 * d_s2 * d_s2).exp());
+            let lam_lines_hard = z_met * 4.5e-24 * (-0.5 * d_h1 * d_h1).exp();
+            a.lx_soft += ne_nh_v * (lam_ff_soft + lam_lines_soft);
+            a.lx_hard += ne_nh_v * (lam_ff_hard + lam_lines_hard);
 
-            // Mazzotta+04 T_sl (hot X-ray plasma T > 5e5 K)
+            // Mazzotta+04 T_sl (hot X-ray plasma T > 5e5 K): T^(-0.75) = inv_sqrt_t * sqrt(inv_sqrt_t)
             if t_k >= TSL_T_MIN_K {
-                let w_sl = ne_nh_v * t_k.powf(-0.75);
+                let w_sl = ne_nh_v * (inv_sqrt_t * inv_sqrt_t.sqrt());
                 a.tsl_num += w_sl * t_kev;
                 a.tsl_den += w_sl;
             }
@@ -698,11 +738,10 @@ pub fn synthesize_xray_microcalorimeter(
 
             // Thermal bremsstrahlung continuum evaluated at rest energy E_rest = E_obs * (1 + z)
             // Using uniform energy grid recurrence for exp(-E_rest / T_keV) and separable Gaunt factor.
-            let x_0 = e_rest_0 / t_kev;
+            let x_0 = e_rest_0 * inv_t_kev;
             if x_0 < 70.0 {
-                let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * t_k.sqrt().recip() * one_plus_z;
-                let t_pow = t_kev.powf(0.30);
-                let dx = de_rest / t_kev;
+                let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * inv_sqrt_t * one_plus_z;
+                let dx = de_rest * inv_t_kev;
                 let exp_step = (-dx).exp();
                 let mut exp_val = (-x_0).exp();
                 let mut x = x_0;
@@ -717,10 +756,15 @@ pub fn synthesize_xray_microcalorimeter(
                 }
             }
 
-            // Line complex emission
-            let l_line =
-                line_complex_emissivity_cgs(complex, cell.ne_cm3, cell.nh_cm3, t_k, cell.metallicity_zsun)
-                    * cell.vol_cm3;
+            // Line complex emission (reusing log_t and ne_nh_v)
+            if cell.metallicity_zsun <= 0.0 {
+                return a;
+            }
+            let dt = (log_t - peak_log_t) * inv_sigma_log_t;
+            if dt.abs() > 6.5 {
+                return a;
+            }
+            let l_line = ne_nh_v * cell.metallicity_zsun * peak_lambda_cgs * (-0.5 * dt * dt).exp();
             if l_line <= 0.0 {
                 return a;
             }
@@ -730,21 +774,22 @@ pub fn synthesize_xray_microcalorimeter(
             a.w_v2_sum += l_line * cell.v_los_kms * cell.v_los_kms;
             a.w_t_line_sum += l_line * t_kev;
 
-            let doppler = 1.0 - cell.v_los_kms / C_KMS;
-            let th_frac = (t_kev / ion_mass_kev).max(0.0).sqrt();
+            let doppler = 1.0 - cell.v_los_kms * inv_c_kms;
+            let th_frac = (t_kev * inv_ion_mass_kev).max(0.0).sqrt();
 
-            for c in comps {
-                let l_comp = l_line * (c.rel_strength / rel_sum);
-                let e_i = c.energy_kev * doppler * inv_1pz;
-                let sigma_th = (c.energy_kev * inv_1pz) * th_frac;
+            for ci in 0..n_comps {
+                let e_obs_c = comp_obs_e[ci];
+                let l_comp = l_line * comp_weight[ci];
+                let e_i = e_obs_c * doppler;
+                let sigma_th = e_obs_c * th_frac;
                 let sigma_th2 = sigma_th * sigma_th;
                 let sigma_tot = (sigma_th2 + sigma_lsf2).sqrt().max(1e-7);
-                let sigma_intr = sigma_th.max(0.45 * de);
+                let sigma_intr = sigma_th.max(min_sigma_intr);
 
                 // Convolved instrument profile
                 let half_span_tot = 5.5 * sigma_tot;
-                let j0 = (((e_i - half_span_tot - e_min) / de).floor() as isize).max(0) as usize;
-                let j1 = (((e_i + half_span_tot - e_min) / de).ceil() as isize)
+                let j0 = (((e_i - half_span_tot - e_min) * inv_de).floor() as isize).max(0) as usize;
+                let j1 = (((e_i + half_span_tot - e_min) * inv_de).ceil() as isize)
                     .min((n_bins - 1) as isize)
                     .max(0) as usize;
                 let norm_tot = l_comp * inv_sqrt_2pi / sigma_tot;
@@ -756,8 +801,9 @@ pub fn synthesize_xray_microcalorimeter(
 
                 // Intrinsic (un-convolved) thermal + Doppler profile
                 let half_span_intr = 5.5 * sigma_intr;
-                let k0 = (((e_i - half_span_intr - e_min) / de).floor() as isize).max(0) as usize;
-                let k1 = (((e_i + half_span_intr - e_min) / de).ceil() as isize)
+                let k0 =
+                    (((e_i - half_span_intr - e_min) * inv_de).floor() as isize).max(0) as usize;
+                let k1 = (((e_i + half_span_intr - e_min) * inv_de).ceil() as isize)
                     .min((n_bins - 1) as isize)
                     .max(0) as usize;
                 let norm_intr = l_comp * inv_sqrt_2pi / sigma_intr;
@@ -893,23 +939,47 @@ fn recover_microcalorimeter_kinematics(
     }
 
     // Normalize y to O(1) for clean numerical conditioning
-    let y_norm: Vec<f64> = line_flux.iter().map(|&v| v / peak_val).collect();
+    let inv_peak_val = 1.0 / peak_val;
+    let y_norm: Vec<f64> = line_flux.iter().map(|&v| v * inv_peak_val).collect();
     let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
     let sigma_lsf2 = sigma_lsf * sigma_lsf;
+    let e_grid_min = energy_kev[0];
+    let inv_de = 1.0 / de;
+    let inv_c_kms = 1.0 / C_KMS;
+    let inv_rel_sum = 1.0 / rel_sum;
+    let inv_e0_rest = 1.0 / e0_rest;
+    let n_comps = comps.len();
+    debug_assert!(n_comps <= 4);
+    let mut comp_weight_norm = [0.0_f64; 4];
+    let mut comp_ratio2 = [0.0_f64; 4];
+    let mut comp_e_obs = [0.0_f64; 4];
+    for (ci, c) in comps.iter().enumerate() {
+        let ratio = c.energy_kev * inv_e0_rest;
+        comp_weight_norm[ci] = c.rel_strength * inv_rel_sum * inv_sqrt_2pi;
+        comp_ratio2[ci] = ratio * ratio;
+        comp_e_obs[ci] = c.energy_kev * inv_1pz;
+    }
 
-    // Evaluate multiplet Gaussian model M(E; amp, v_bulk, sigma_obs)
+    // Evaluate multiplet Gaussian model M(E; amp, v_bulk, sigma_obs) with 8.5-sigma windowing
+    // (exp(-0.5 * 8.5^2) ~ 2e-16 < f64 machine epsilon).
     let eval_model = |amp: f64, v_bulk: f64, sigma_obs: f64, out: &mut [f64]| {
         out.fill(0.0);
-        let doppler = 1.0 - v_bulk / C_KMS;
+        let doppler = 1.0 - v_bulk * inv_c_kms;
         let non_lsf2 = (sigma_obs * sigma_obs - sigma_lsf2).max(0.0);
-        for c in comps {
-            let weight = c.rel_strength / rel_sum;
-            let ratio = c.energy_kev / e0_rest;
-            let mu = c.energy_kev * inv_1pz * doppler;
-            let sig = (sigma_lsf2 + ratio * ratio * non_lsf2).sqrt().max(1e-7);
-            let pref = amp * weight * inv_sqrt_2pi / sig;
+        for ci in 0..n_comps {
+            let mu = comp_e_obs[ci] * doppler;
+            let sig = (sigma_lsf2 + comp_ratio2[ci] * non_lsf2).sqrt().max(1e-7);
+            let span = 8.5 * sig;
+            let j0_f = (mu - span - e_grid_min) * inv_de;
+            let j1_f = (mu + span - e_grid_min) * inv_de;
+            if j1_f < 0.0 || j0_f > (n - 1) as f64 {
+                continue;
+            }
+            let j0 = (j0_f.floor() as isize).max(0) as usize;
+            let j1 = (j1_f.ceil() as isize).min((n - 1) as isize) as usize;
+            let pref = amp * comp_weight_norm[ci] / sig;
             let inv_2s2 = 0.5 / (sig * sig);
-            for j in 0..n {
+            for j in j0..=j1 {
                 let d = energy_kev[j] - mu;
                 out[j] += pref * (-d * d * inv_2s2).exp();
             }
@@ -919,9 +989,9 @@ fn recover_microcalorimeter_kinematics(
     // Step 1: Coarse moment / matched-filter scan for (v_bulk, sigma_obs) initialization
     let mut best_v = 0.0_f64;
     let mut best_s = (sigma_lsf * 1.4).max(e0_obs * 50.0 / C_KMS);
-    let mut best_amp = total_line_area / peak_val;
+    let mut best_amp = total_line_area * inv_peak_val;
     let mut best_err = f64::INFINITY;
-    let mut buf = vec![0.0_f64; n];
+    let mut m0 = vec![0.0_f64; n];
 
     let s_candidates = [
         (sigma_lsf2 + (e0_obs * 50.0 / C_KMS).powi(2)).sqrt(),
@@ -933,12 +1003,13 @@ fn recover_microcalorimeter_kinematics(
     for &s_try in &s_candidates {
         for iv in -40..=40 {
             let v_try = (iv as f64) * 35.0;
-            eval_model(1.0, v_try, s_try, &mut buf);
+            eval_model(1.0, v_try, s_try, &mut m0);
             let mut ym = 0.0_f64;
             let mut mm = 0.0_f64;
             for j in 0..n {
-                ym += y_norm[j] * buf[j];
-                mm += buf[j] * buf[j];
+                let mj = m0[j];
+                ym += y_norm[j] * mj;
+                mm += mj * mj;
             }
             if mm <= 1e-18 {
                 continue;
@@ -946,7 +1017,7 @@ fn recover_microcalorimeter_kinematics(
             let a_opt = (ym / mm).max(1e-12);
             let mut err = 0.0_f64;
             for j in 0..n {
-                let r = y_norm[j] - a_opt * buf[j];
+                let r = y_norm[j] - a_opt * m0[j];
                 err += r * r;
             }
             if err < best_err {
@@ -959,13 +1030,13 @@ fn recover_microcalorimeter_kinematics(
     }
 
     // Step 2: Damped Gauss-Newton (Levenberg-Marquardt) refinement in (amp, v_bulk, sigma_obs)
+    // Reuses `m0` from Step 1 to avoid an extra allocation.
     let mut amp = best_amp;
     let mut v_bulk = best_v;
     let mut sigma_obs = best_s;
     let mut lambda_lm = 1.0e-3_f64;
     let mut cur_err = best_err;
 
-    let mut m0 = vec![0.0_f64; n];
     let mut mv = vec![0.0_f64; n];
     let mut ms = vec![0.0_f64; n];
     let mut m_try = vec![0.0_f64; n];
@@ -1362,5 +1433,105 @@ mod tests {
         assert!(e_low.is_finite() && e_low > 0.0);
         assert!(e_high.is_finite() && e_high > 0.0);
         assert!(e_low > e_high, "bremsstrahlung emissivity must decay with photon energy");
+    }
+
+    #[test]
+    fn test_xray_fused_cooling_tsl_and_line_emissivity_parity() {
+        let cells = vec![
+            XrayBeamCell {
+                temp_k: 2.5e5,
+                ne_cm3: 4.0e-4,
+                nh_cm3: 3.3e-4,
+                metallicity_zsun: 0.25,
+                v_los_kms: -60.0,
+                vol_cm3: 1.5e65,
+            },
+            XrayBeamCell {
+                temp_k: 2.1e6,
+                ne_cm3: 1.8e-3,
+                nh_cm3: 1.5e-3,
+                metallicity_zsun: 0.6,
+                v_los_kms: 35.0,
+                vol_cm3: 2.0e66,
+            },
+            XrayBeamCell {
+                temp_k: 4.8e7,
+                ne_cm3: 3.2e-3,
+                nh_cm3: 2.7e-3,
+                metallicity_zsun: 0.85,
+                v_los_kms: 145.0,
+                vol_cm3: 3.0e66,
+            },
+            XrayBeamCell {
+                temp_k: 1.8e8,
+                ne_cm3: 9.0e-4,
+                nh_cm3: 7.5e-4,
+                metallicity_zsun: 0.4,
+                v_los_kms: -120.0,
+                vol_cm3: 8.0e65,
+            },
+        ];
+
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.12,
+            num_bins: 640,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+
+        // Direct reference calculation using standalone public functions and powf(-0.75)
+        let mut ref_lx_soft = 0.0_f64;
+        let mut ref_lx_hard = 0.0_f64;
+        let mut ref_tsl_num = 0.0_f64;
+        let mut ref_tsl_den = 0.0_f64;
+        let mut ref_w_line = 0.0_f64;
+        let mut ref_w_v = 0.0_f64;
+        for c in &cells {
+            let ne_nh_v = c.ne_cm3 * c.nh_cm3 * c.vol_cm3;
+            ref_lx_soft += ne_nh_v * xray_cooling_soft_cgs(c.temp_k, c.metallicity_zsun);
+            ref_lx_hard += ne_nh_v * xray_cooling_hard_cgs(c.temp_k, c.metallicity_zsun);
+            if c.temp_k >= TSL_T_MIN_K {
+                let w_sl = ne_nh_v * c.temp_k.powf(-0.75);
+                ref_tsl_num += w_sl * (c.temp_k * K_B_KEV_K);
+                ref_tsl_den += w_sl;
+            }
+            let l_line = line_complex_emissivity_cgs(
+                cfg.line_complex,
+                c.ne_cm3,
+                c.nh_cm3,
+                c.temp_k,
+                c.metallicity_zsun,
+            ) * c.vol_cm3;
+            ref_w_line += l_line;
+            ref_w_v += l_line * c.v_los_kms;
+        }
+        let ref_tsl = ref_tsl_num / ref_tsl_den;
+        let ref_v_bulk = ref_w_v / ref_w_line;
+
+        assert!(
+            ((spec.lx_soft_erg_s - ref_lx_soft) / ref_lx_soft).abs() <= 1e-13,
+            "soft X-ray luminosity parity drift: got {} vs ref {}",
+            spec.lx_soft_erg_s,
+            ref_lx_soft
+        );
+        assert!(
+            ((spec.lx_hard_erg_s - ref_lx_hard) / ref_lx_hard).abs() <= 1e-13,
+            "hard X-ray luminosity parity drift: got {} vs ref {}",
+            spec.lx_hard_erg_s,
+            ref_lx_hard
+        );
+        assert!(
+            ((spec.t_sl_kev - ref_tsl) / ref_tsl).abs() <= 1e-13,
+            "T_sl parity drift: got {} vs ref {}",
+            spec.t_sl_kev,
+            ref_tsl
+        );
+        assert!(
+            (spec.true_v_bulk_kms - ref_v_bulk).abs() <= 1e-11,
+            "true_v_bulk_kms parity drift: got {} vs ref {}",
+            spec.true_v_bulk_kms,
+            ref_v_bulk
+        );
     }
 }

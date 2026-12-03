@@ -983,9 +983,9 @@ fn sorted_percentile(vals: &mut [f64], q: f64) -> f64 {
     if vals.is_empty() {
         return 0.0;
     }
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((vals.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
-    vals[idx.min(vals.len() - 1)]
+    let idx = (((vals.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize).min(vals.len() - 1);
+    let (_, nth, _) = vals.select_nth_unstable_by(idx, f64::total_cmp);
+    *nth
 }
 
 /// Compute multiphase radial & biconical wind loading profiles ($\eta_M, \eta_E, \eta_Z, \eta_p$)
@@ -994,8 +994,16 @@ pub fn compute_loading_profiles(
     snap: &GasSnapshot,
     req: &OutflowAnalysisRequest,
 ) -> LoadingProfileResult {
-    let t0 = Instant::now();
     let meta = resolve_galaxy_meta(snap, req);
+    compute_loading_profiles_with_meta(snap, req, &meta)
+}
+
+fn compute_loading_profiles_with_meta(
+    snap: &GasSnapshot,
+    req: &OutflowAnalysisRequest,
+    meta: &ResolvedGalaxyMeta,
+) -> LoadingProfileResult {
+    let t0 = Instant::now();
     let n_bins = req
         .n_radial_bins
         .unwrap_or(DEFAULT_RADIAL_BINS)
@@ -1015,6 +1023,10 @@ pub fn compute_loading_profiles(
         .max(r_min + min_span)
         .min(300.0);
     let dr = (r_max - r_min) / (n_bins as f64);
+    let inv_dr = 1.0 / dr;
+    let flux_scale = KMS_OVER_KPC_TO_YR_INV * inv_dr;
+    let r_min2 = r_min * r_min;
+    let r_max2 = r_max * r_max;
 
     let cone_deg = req
         .cone_half_angle_deg
@@ -1031,6 +1043,7 @@ pub fn compute_loading_profiles(
         .filter(|v| v.is_finite())
         .unwrap_or(25.0)
         .clamp(0.0, 600.0);
+    let v_cut_in = -v_cut.min(10.0);
 
     let n = snap.len();
     let chunk_size = (n / rayon::current_num_threads().max(1)).clamp(512, 8192);
@@ -1049,16 +1062,17 @@ pub fn compute_loading_profiles(
                     let dx = snap.x_kpc[i] as f64 - meta.center[0];
                     let dy = snap.y_kpc[i] as f64 - meta.center[1];
                     let dz = snap.z_kpc[i] as f64 - meta.center[2];
-                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if r < r_min || r >= r_max {
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if r2 < r_min2 || r2 >= r_max2 {
                         continue;
                     }
+                    let r = r2.sqrt();
                     let inv_r = 1.0 / r;
                     let rhat = [dx * inv_r, dy * inv_r, dz * inv_r];
                     if cos_cone_min > 0.0 && dot3(rhat, meta.l_hat).abs() < cos_cone_min {
                         continue;
                     }
-                    let bin = (((r - r_min) / dr).floor() as usize).min(n_bins - 1);
+                    let bin = (((r - r_min) * inv_dr).floor() as usize).min(n_bins - 1);
                     let vx = snap.vx_kms[i] as f64;
                     let vy = snap.vy_kms[i] as f64;
                     let vz = snap.vz_kms[i] as f64;
@@ -1078,14 +1092,14 @@ pub fn compute_loading_profiles(
                     if vr > v_cut {
                         let x_hi = snap.neutral_fraction(i);
                         // Outflow flux contribution: dM/dt = (m * vr / dr) * KMS_OVER_KPC_TO_YR_INV
-                        let dmdot = (m * vr / dr) * KMS_OVER_KPC_TO_YR_INV;
-                        let enth = specific_enthalpy_kms2(temp, x_hi);
+                        let dmdot = m * vr * flux_scale;
+                        let cs2_iso = isothermal_cs2_kms2(temp, x_hi);
+                        let enth = 2.5 * cs2_iso;
                         let e_spec = 0.5 * v2 + enth; // (km/s)^2
                         let dedot = dmdot * e_spec * MSUN_YR_KMS2_TO_ERG_S;
                         let dmdot_z = dmdot * z_frac;
                         // Momentum flux in (Msun/yr * km/s): (m * vr * vr + m * P/rho) / dr * conv
-                        let cs2_iso = isothermal_cs2_kms2(temp, x_hi);
-                        let dpdot = (m * (vr * vr + cs2_iso) / dr) * KMS_OVER_KPC_TO_YR_INV;
+                        let dpdot = m * (vr * vr + cs2_iso) * flux_scale;
 
                         acc.count_out += 1;
                         acc.out_mass_sum += m;
@@ -1117,19 +1131,19 @@ pub fn compute_loading_profiles(
                         }
 
                         let phi_abs = halo_pot.potential_abs_kms2(r);
-                        let (_be, _vb_signed, vb_pos, escaping) =
-                            evaluate_bernoulli(v2.sqrt(), temp, x_hi, phi_abs);
+                        let vb_pos2 = v2 + 5.0 * cs2_iso;
+                        let escaping = 0.5 * vb_pos2 > phi_abs;
                         if escaping {
                             acc.esc_mdot += dmdot;
                             acc.esc_edot += dedot;
                         }
                         if acc.vr_samples.len() < 4096 {
                             acc.vr_samples.push(vr);
-                            acc.vb_samples.push(vb_pos);
+                            acc.vb_samples.push(vb_pos2.sqrt());
                         }
-                    } else if vr < -v_cut.min(10.0) {
+                    } else if vr < v_cut_in {
                         // Inflow contribution (positive magnitude)
-                        let dmdot_in = (m * (-vr) / dr) * KMS_OVER_KPC_TO_YR_INV;
+                        let dmdot_in = m * (-vr) * flux_scale;
                         acc.count_in += 1;
                         match phase3 {
                             ThermalPhase3::Cold => acc.mdot_in_cold += dmdot_in,
@@ -1192,13 +1206,7 @@ pub fn compute_loading_profiles(
         };
         let v_out_p90 = sorted_percentile(&mut acc.vr_samples, 0.90);
         let v_bernoulli_med = sorted_percentile(&mut acc.vb_samples, 0.50);
-        let v_esc = halo_escape_velocity_kms(
-            r_mid,
-            meta.m200c_msun,
-            meta.rvir_kpc,
-            meta.c200,
-            meta.m_star_msun,
-        );
+        let v_esc = (2.0 * halo_pot.potential_abs_kms2(r_mid)).sqrt();
         let f_escape_mass = if mdot_out_total > 0.0 {
             (acc.esc_mdot / mdot_out_total).clamp(0.0, 1.0)
         } else {
@@ -1343,8 +1351,16 @@ pub fn compute_bernoulli_diagnostics(
     snap: &GasSnapshot,
     req: &OutflowAnalysisRequest,
 ) -> BernoulliDiagnosticsResult {
-    let t0 = Instant::now();
     let meta = resolve_galaxy_meta(snap, req);
+    compute_bernoulli_diagnostics_with_meta(snap, req, &meta)
+}
+
+fn compute_bernoulli_diagnostics_with_meta(
+    snap: &GasSnapshot,
+    req: &OutflowAnalysisRequest,
+    meta: &ResolvedGalaxyMeta,
+) -> BernoulliDiagnosticsResult {
+    let t0 = Instant::now();
     let map_size = req.map_size.unwrap_or(DEFAULT_MAP_SIZE).clamp(32, 128);
     let default_rmin = (0.02 * meta.rvir_kpc).clamp(0.05, DEFAULT_R_MIN_KPC);
     let r_min = req
@@ -1429,6 +1445,7 @@ pub fn compute_bernoulli_diagnostics(
         meta.m_star_msun,
     );
     let max_r = half_extent * 1.45;
+    let max_r2 = max_r * max_r;
     let max_w_los = 0.75 * half_extent;
     let inv_r_span = (pbins as f64) / (r_max - r_min);
     let inv_vr_span = (pbins as f64) / (vr_max - vr_min);
@@ -1492,28 +1509,32 @@ pub fn compute_bernoulli_diagnostics(
                 let dy = snap.y_kpc[i] as f64 - meta.center[1];
                 let dz = snap.z_kpc[i] as f64 - meta.center[2];
                 let r2 = dx * dx + dy * dy + dz * dz;
-                let r = r2.sqrt();
-                if r < 0.25 || r > max_r {
+                if r2 < 0.0625 || r2 > max_r2 {
                     continue;
                 }
                 let m = (snap.mass_msun[i] as f64).max(0.0);
                 if m <= 0.0 {
                     continue;
                 }
+                let r = r2.sqrt();
                 let vx = snap.vx_kms[i] as f64;
                 let vy = snap.vy_kms[i] as f64;
                 let vz = snap.vz_kms[i] as f64;
                 let inv_r = 1.0 / r;
                 let vr = (vx * dx + vy * dy + vz * dz) * inv_r;
-                let v_tot = (vx * vx + vy * vy + vz * vz).sqrt();
+                let v2 = vx * vx + vy * vy + vz * vz;
                 let temp = (snap.temp_k[i] as f64).max(10.0);
                 let x_hi = snap.neutral_fraction(i);
                 let log_t = temp.log10();
 
                 let phi_abs = halo_pot.potential_abs_kms2(r);
                 let v_esc = (2.0 * phi_abs).sqrt().max(1.0);
-                let (_be, vb_signed, vb_pos, escaping) =
-                    evaluate_bernoulli(v_tot, temp, x_hi, phi_abs);
+                let cs2_iso = isothermal_cs2_kms2(temp, x_hi);
+                let vb_pos2 = v2 + 5.0 * cs2_iso;
+                let vb_pos = vb_pos2.sqrt();
+                let be = 0.5 * vb_pos2 - phi_abs;
+                let vb_signed = be.signum() * (2.0 * be.abs()).sqrt();
+                let escaping = be > 0.0;
                 let vb_ratio = vb_pos / v_esc;
 
                 // Edge-on projection coordinates: u along disk x_hat, v along polar axis l_hat, slab |y_hat| < 0.75 half_extent
@@ -1597,8 +1618,8 @@ pub fn compute_bernoulli_diagnostics(
 
                     if vr > v_cut {
                         let dmdot = m * vr;
-                        let enth = specific_enthalpy_kms2(temp, x_hi);
-                        let dedot = dmdot * (0.5 * v_tot * v_tot + enth);
+                        let enth = 2.5 * cs2_iso;
+                        let dedot = dmdot * (0.5 * v2 + enth);
 
                         acc.total_out_m += dmdot;
                         acc.total_out_e += dedot;
@@ -1827,35 +1848,66 @@ fn dtb_ion_number_density(
     }
 }
 
-/// Convolve a 1D spectrum on a uniform velocity grid with a Gaussian LSF of given FWHM [km/s].
-fn convolve_gaussian_1d(vals: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
-    if fwhm_kms <= dv_kms * 0.5 || vals.is_empty() {
-        return vals.to_vec();
-    }
-    let sigma = fwhm_kms / 2.354_820_045;
-    let half = ((3.5 * sigma / dv_kms).ceil() as usize).clamp(1, 64);
-    let mut kern = Vec::with_capacity(2 * half + 1);
-    let mut ksum = 0.0;
-    for k in -(half as isize)..=(half as isize) {
-        let x = (k as f64) * dv_kms / sigma;
-        let w = (-0.5 * x * x).exp();
-        kern.push(w);
-        ksum += w;
-    }
-    for w in &mut kern {
-        *w /= ksum;
-    }
-    let n = vals.len();
-    let mut out = vec![0.0; n];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut acc = 0.0;
-        for (j, &w) in kern.iter().enumerate() {
-            let idx = (i as isize + j as isize - half as isize).clamp(0, n as isize - 1) as usize;
-            acc += vals[idx] * w;
+/// Precomputed 1D normalized Gaussian LSF convolution kernel reusable across multiple spectra.
+struct GaussianKernel1D {
+    half: usize,
+    weights: Vec<f64>,
+}
+
+impl GaussianKernel1D {
+    fn new(dv_kms: f64, fwhm_kms: f64) -> Option<Self> {
+        if fwhm_kms <= dv_kms * 0.5 {
+            return None;
         }
-        *slot = acc;
+        let sigma = fwhm_kms / 2.354_820_045;
+        let inv_sigma = 1.0 / sigma;
+        let half = ((3.5 * sigma / dv_kms).ceil() as usize).clamp(1, 64);
+        let mut weights = Vec::with_capacity(2 * half + 1);
+        let mut ksum = 0.0;
+        for k in -(half as isize)..=(half as isize) {
+            let x = (k as f64) * dv_kms * inv_sigma;
+            let w = (-0.5 * x * x).exp();
+            weights.push(w);
+            ksum += w;
+        }
+        let inv_ksum = 1.0 / ksum;
+        for w in &mut weights {
+            *w *= inv_ksum;
+        }
+        Some(Self { half, weights })
     }
-    out
+
+    fn convolve(&self, vals: &[f64]) -> Vec<f64> {
+        let n = vals.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0.0; n];
+        let max_i = n as isize - 1;
+        let half_i = self.half as isize;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            let base = i as isize - half_i;
+            for (j, &w) in self.weights.iter().enumerate() {
+                let idx = (base + j as isize).clamp(0, max_i) as usize;
+                acc += vals[idx] * w;
+            }
+            *slot = acc;
+        }
+        out
+    }
+}
+
+/// Convolve a 1D spectrum on a uniform velocity grid with a Gaussian LSF of given FWHM [km/s].
+#[cfg(test)]
+fn convolve_gaussian_1d(vals: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
+    if vals.is_empty() {
+        return Vec::new();
+    }
+    match GaussianKernel1D::new(dv_kms, fwhm_kms) {
+        Some(k) => k.convolve(vals),
+        None => vals.to_vec(),
+    }
 }
 
 /// Synthesize an inclination-dependent Down-the-Barrel (DTB) mock spectrum for `Mg II`,
@@ -1865,8 +1917,16 @@ pub fn synthesize_down_the_barrel(
     snap: &GasSnapshot,
     req: &OutflowAnalysisRequest,
 ) -> DownTheBarrelResult {
-    let t0 = Instant::now();
     let meta = resolve_galaxy_meta(snap, req);
+    synthesize_down_the_barrel_with_meta(snap, req, &meta)
+}
+
+fn synthesize_down_the_barrel_with_meta(
+    snap: &GasSnapshot,
+    req: &OutflowAnalysisRequest,
+    meta: &ResolvedGalaxyMeta,
+) -> DownTheBarrelResult {
+    let t0 = Instant::now();
     let ion = req
         .dtb_ion
         .as_deref()
@@ -1981,16 +2041,24 @@ pub fn synthesize_down_the_barrel(
         DtbIonId::NaID => None,
     };
 
+    let r_max2 = r_max * r_max;
+    let r_ap_45 = r_ap_kpc * 4.5;
+    let b_turb2 = b_turb * b_turb;
+    let b_th_coeff = (2.0 * K_BOLTZ_CGS / (spec.atomic_mass_amu * AMU_G)) * 1.0e-10;
+    let col_norm_const = CM_PER_KPC * (9.0 / (4.0 * PI));
+    let inv_dv = 1.0 / dv;
+
     let parcels: Vec<IonParcel> = (0..n_cells)
         .into_par_iter()
         .filter_map(|i| {
             let dx = snap.x_kpc[i] as f64 - meta.center[0];
             let dy = snap.y_kpc[i] as f64 - meta.center[1];
             let dz = snap.z_kpc[i] as f64 - meta.center[2];
-            let r = (dx * dx + dy * dy + dz * dz).sqrt();
-            if r < 0.3 || r > r_max {
+            let r2 = dx * dx + dy * dy + dz * dz;
+            if r2 < 0.09 || r2 > r_max2 {
                 return None;
             }
+            let r = r2.sqrt();
             let rel = [dx, dy, dz];
             let u = dot3(rel, e1);
             let v = dot3(rel, e2);
@@ -2008,7 +2076,7 @@ pub fn synthesize_down_the_barrel(
             // Cull cells outside the continuum aperture and P-Cygni scattering halo BEFORE
             // paying the CLOUDY LUT / neutral_fraction evaluation cost.
             let r_perp = (u * u + v * v).sqrt();
-            if r_perp > r_ap_kpc * 4.5 + h_eff {
+            if r_perp > r_ap_45 + h_eff {
                 return None;
             }
 
@@ -2038,7 +2106,7 @@ pub fn synthesize_down_the_barrel(
             let ion_number_kpc3 = n_ion * vol_kpc3;
             // Normalized 2D kernel prefactor so $\int_0^{h_{\rm eff}} 2\pi b\,W_{\rm 2D}(b; h_{\rm eff})\,db = 1$
             // for $W_{\rm 2D}(b; h_{\rm eff}) = \frac{9}{4\pi h_{\rm eff}^2}(1 - b^2/h_{\rm eff}^2)^{5/4}$.
-            let col_peak_cm2 = ion_number_kpc3 * CM_PER_KPC * (9.0 / (4.0 * PI)) * inv_h_eff2;
+            let col_peak_cm2 = ion_number_kpc3 * col_norm_const * inv_h_eff2;
 
             let vel = [
                 snap.vx_kms[i] as f64,
@@ -2047,8 +2115,8 @@ pub fn synthesize_down_the_barrel(
             ];
             // Sign convention: gas moving TOWARD observer (+n_obs) has v_los < 0 (BLUESHIFTED!)
             let v_los = -dot3(vel, n_obs);
-            let b_th2 = (2.0 * K_BOLTZ_CGS * temp / (spec.atomic_mass_amu * AMU_G)) * 1.0e-10;
-            let b_kms = (b_th2 + b_turb * b_turb).sqrt().clamp(8.0, 260.0);
+            let b_th2 = b_th_coeff * temp;
+            let b_kms = (b_th2 + b_turb2).sqrt().clamp(8.0, 260.0);
             let is_back_or_side = s <= 0.0 || r_perp > r_ap_kpc;
 
             Some(IonParcel {
@@ -2207,9 +2275,16 @@ pub fn synthesize_down_the_barrel(
         }
     }
 
-    // Convolve absorption profiles with instrumental LSF
-    let flux_abs_blue = convolve_gaussian_1d(&flux_abs_blue_raw, dv, lsf_fwhm);
-    let flux_abs_red_aligned = convolve_gaussian_1d(&flux_abs_red_raw, dv, lsf_fwhm);
+    // Convolve absorption profiles with instrumental LSF (reusing one precomputed 1D kernel)
+    let lsf_kernel = GaussianKernel1D::new(dv, lsf_fwhm);
+    let apply_lsf = |raw: &[f64]| -> Vec<f64> {
+        match lsf_kernel.as_ref() {
+            Some(k) => k.convolve(raw),
+            None => raw.to_vec(),
+        }
+    };
+    let flux_abs_blue = apply_lsf(&flux_abs_blue_raw);
+    let flux_abs_red_aligned = apply_lsf(&flux_abs_red_raw);
 
     // Compute doublet-inverted covering fraction C_f(v) on the convolved doublet profiles
     let covering_fraction_doublet: Vec<f64> = (0..N_VEL)
@@ -2234,11 +2309,20 @@ pub fn synthesize_down_the_barrel(
             .map(|&f| (1.0 - f).max(0.0) * dv)
             .sum();
 
+        // Precompute invariant resonant escape sigmoid LUT once across all velocity bins
+        let mut res_esc_lut = [0.0_f64; N_VEL];
+        for k in 0..N_VEL {
+            res_esc_lut[k] = 1.0 / (1.0 + (-(velocity_kms[k] - 25.0) / 55.0).exp());
+        }
+        let inv_sqrt_tau = 1.0 / TAU.sqrt();
+        let inv_sqrt_2 = 1.0 / SQRT_2;
+
         // Accumulate velocity distribution of back-side & side-lobe wind gas (producing redshifted P-Cygni emission)
-        let mut em_profile = vec![0.0_f64; N_VEL];
-        let mut fluor_profile = vec![0.0_f64; N_VEL];
+        let mut em_profile = [0.0_f64; N_VEL];
+        let mut fluor_profile = [0.0_f64; N_VEL];
         let mut em_sum = 0.0_f64;
         let mut fluor_sum = 0.0_f64;
+        let is_si2 = ion == DtbIonId::SiII;
 
         for p in &parcels {
             if !p.is_back_or_side {
@@ -2249,26 +2333,24 @@ pub fn synthesize_down_the_barrel(
             if illum <= 0.0 {
                 continue;
             }
-            let sig = (p.b_kms / SQRT_2).max(20.0);
-            let v_lo_idx = (((p.v_los - 3.5 * sig - V_MIN) / dv).floor() as isize)
+            let sig = (p.b_kms * inv_sqrt_2).max(20.0);
+            let inv_sig = 1.0 / sig;
+            let norm_g = illum * inv_sig * inv_sqrt_tau;
+            let v_lo_idx = (((p.v_los - 3.5 * sig - V_MIN) * inv_dv).floor() as isize)
                 .clamp(0, (N_VEL - 1) as isize) as usize;
-            let v_hi_idx = (((p.v_los + 3.5 * sig - V_MIN) / dv).ceil() as isize)
+            let v_hi_idx = (((p.v_los + 3.5 * sig - V_MIN) * inv_dv).ceil() as isize)
                 .clamp(0, (N_VEL - 1) as isize) as usize;
 
             for k in v_lo_idx..=v_hi_idx {
-                let x = (velocity_kms[k] - p.v_los) / sig;
-                let g = (-0.5 * x * x).exp() / (sig * TAU.sqrt());
-                // Resonant P-Cygni photons escape preferentially on the redshifted side (v > -20 km/s)
-                // because blueshifted photons are re-absorbed by foreground gas
-                let res_esc = 1.0 / (1.0 + (-(velocity_kms[k] - 25.0) / 55.0).exp());
-                let de = illum * g * res_esc;
+                let x = (velocity_kms[k] - p.v_los) * inv_sig;
+                let df = norm_g * (-0.5 * x * x).exp();
+                let de = df * res_esc_lut[k];
                 em_profile[k] += de;
                 em_sum += de * dv;
 
                 // Fine-structure Si II* 1265 is optically thin (non-resonant!) so it escapes symmetrically
                 // from BOTH approaching and receding lobes (Prochaska+11; Xu+22 CLASSY!)
-                if ion == DtbIonId::SiII {
-                    let df = illum * g;
+                if is_si2 {
                     fluor_profile[k] += df;
                     fluor_sum += df * dv;
                 }
@@ -2294,7 +2376,7 @@ pub fn synthesize_down_the_barrel(
                 flux_em_raw[k] = (em_profile[k] * scale).min(1.25);
             }
         }
-        if ion == DtbIonId::SiII && fluor_sum > 1.0e-30 && abs_area > 0.0 {
+        if is_si2 && fluor_sum > 1.0e-30 && abs_area > 0.0 {
             // Si II* 1265 fluorescent channel absorbs ~45% of scattered Si II 1260 photons
             let target_f_area = abs_area * 0.42 * (0.55 + 0.45 * cos_i);
             let scale = target_f_area / fluor_sum;
@@ -2304,8 +2386,8 @@ pub fn synthesize_down_the_barrel(
         }
     }
 
-    let flux_emission = convolve_gaussian_1d(&flux_em_raw, dv, lsf_fwhm);
-    let flux_fluorescent_aligned = convolve_gaussian_1d(&flux_fluor_raw, dv, lsf_fwhm);
+    let flux_emission = apply_lsf(&flux_em_raw);
+    let flux_fluorescent_aligned = apply_lsf(&flux_fluor_raw);
 
     // Combine total observed flux in the primary transition's velocity window:
     // F_tot(v) = F_abs_blue(v) + F_em(v)
@@ -2832,9 +2914,10 @@ pub fn analyze_outflows(
     source_label: &str,
 ) -> OutflowsAnalysisResult {
     let t0 = Instant::now();
-    let loading = compute_loading_profiles(snap, req);
-    let bernoulli = compute_bernoulli_diagnostics(snap, req);
-    let dtb = synthesize_down_the_barrel(snap, req);
+    let meta = resolve_galaxy_meta(snap, req);
+    let loading = compute_loading_profiles_with_meta(snap, req, &meta);
+    let bernoulli = compute_bernoulli_diagnostics_with_meta(snap, req, &meta);
+    let dtb = synthesize_down_the_barrel_with_meta(snap, req, &meta);
     let benchmarks =
         builtin_outflow_benchmarks(loading.m_star_msun, loading.sigma_sfr_msun_yr_kpc2);
 
@@ -4151,5 +4234,46 @@ mod tests {
             "minihalo v_circ_kms should be physical (< 15 km/s), got {:.2}",
             meta_mini.v_circ_kms
         );
+    }
+
+    #[test]
+    fn test_outflows_shared_meta_percentile_and_lsf_kernel_parity() {
+        // 1. Verify O(N) select_nth_unstable sorted_percentile matches full-sort reference
+        let base = vec![
+            142.3, -12.0, 88.5, 410.2, 5.1, 230.0, 230.0, -90.4, 512.7, 33.8, 199.9,
+        ];
+        for q in [0.0, 0.1, 0.5, 0.9, 1.0] {
+            let mut v_opt = base.clone();
+            let got = sorted_percentile(&mut v_opt, q);
+            let mut v_ref = base.clone();
+            v_ref.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((v_ref.len() - 1) as f64 * q).round() as usize;
+            assert_eq!(got, v_ref[idx], "percentile mismatch at q={q}");
+        }
+
+        // 2. Verify reusable GaussianKernel1D matches convolve_gaussian_1d bit-identically
+        let signal: Vec<f64> = (0..128)
+            .map(|i| 1.0 - 0.6 * (-((i as f64 - 54.0) / 7.5).powi(2)).exp())
+            .collect();
+        let ref_conv = convolve_gaussian_1d(&signal, 8.0, 35.0);
+        let kernel = GaussianKernel1D::new(8.0, 35.0).unwrap();
+        let got_conv = kernel.convolve(&signal);
+        assert_eq!(got_conv, ref_conv);
+
+        // 3. Verify analyze_outflows (single resolve_galaxy_meta pass) matches standalone entrypoints
+        let snap = build_demo_outflow_snapshot(OutflowDemoPreset::StarburstWind, 4_000);
+        let req = OutflowAnalysisRequest::default();
+        let full = analyze_outflows(&snap, &req, "parity-check");
+        let loading_direct = compute_loading_profiles(&snap, &req);
+        let bern_direct = compute_bernoulli_diagnostics(&snap, &req);
+        let dtb_direct = synthesize_down_the_barrel(&snap, &req);
+
+        assert!((full.loading.peak_eta_m - loading_direct.peak_eta_m).abs() <= 1e-12);
+        assert!((full.loading.peak_eta_e - loading_direct.peak_eta_e).abs() <= 1e-12);
+        assert!(
+            (full.bernoulli.global_f_escape_mass - bern_direct.global_f_escape_mass).abs() <= 1e-12
+        );
+        assert!((full.dtb.ew_abs_ang - dtb_direct.ew_abs_ang).abs() <= 1e-12);
+        assert!((full.dtb.ew_em_ang - dtb_direct.ew_em_ang).abs() <= 1e-12);
     }
 }
