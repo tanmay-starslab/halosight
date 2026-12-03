@@ -61,6 +61,7 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
   const settingsModalCss = readUi('src/styles/settings-modal.css');
   const spectraObsCss = readUi('src/styles/spectra-observatory.css');
   const obs2dCss = readUi('src/styles/observatory-2d-inspector.css');
+  const workflowModalCss = readUi('src/styles/workflow-workbench-modal.css');
   const mainTs = readUi('src/main.ts');
   const fitsWorkspaceSrc = readUi('src/components/FitsWorkspace.ts');
   const obs2dInspectorSrc = readUi('src/components/Observatory2DInspector.ts');
@@ -219,7 +220,7 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
     const xcorrColor = xcorrMatch[1].match(/\bcolor:\s*(#[0-9a-fA-F]{6});/);
     assert.ok(xcorrColor, 'Expected hex color on .spectra-xcorr-status.is-aligned');
 
-    const igmMatch = studioCss.match(/\[data-theme='light'\]\s+\.wf-scale-igm\s*\{([^}]*)\}/);
+    const igmMatch = workflowModalCss.match(/\[data-theme='light'\]\s+\.wf-scale-igm\s*\{([^}]*)\}/);
     assert.ok(igmMatch, 'Expected [data-theme="light"] .wf-scale-igm rule');
     const igmColor = igmMatch[1].match(/\bcolor:\s*(#[0-9a-fA-F]{6});/);
     assert.ok(igmColor, 'Expected hex color on .wf-scale-igm');

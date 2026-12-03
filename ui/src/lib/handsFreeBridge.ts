@@ -7,6 +7,8 @@
 //   - Graceful webcam/permission fallback messaging with Retry and Dismiss actions.
 //   - Strict UI invariants: data-tooltip only (zero raw title=), zero dot separators, zero emojis.
 
+import '../styles/hands-free-card.css';
+
 export const HANDS_FREE_SENS_MIN = 0.25;
 export const HANDS_FREE_SENS_MAX = 3.0;
 export const HANDS_FREE_SENS_STEP = 0.05;
