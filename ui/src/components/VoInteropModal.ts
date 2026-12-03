@@ -902,7 +902,7 @@ export class VoInteropModal {
                   <button type="button" class="primary-btn" style="height:29px;padding:0 11px;font-size:12px;" data-session-restore-paste>Validate &amp; Restore</button>
                 </div>
               </div>
-              <textarea class="vo-textarea" data-session-paste placeholder='Paste .cgs.json bundle contents here...'></textarea>
+              <textarea class="vo-textarea" data-session-paste aria-label="Paste .cgs.json session bundle contents" placeholder='Paste .cgs.json bundle contents here...'></textarea>
               <div class="vo-status-msg" data-session-val-status></div>
             </div>
           </section>

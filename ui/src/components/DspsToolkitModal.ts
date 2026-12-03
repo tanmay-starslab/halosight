@@ -704,49 +704,49 @@ export class DspsToolkitModal {
 
             <div class="dsps-section-label">Diffstar SFH(t) Parameters</div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Redshift z</span><span class="dsps-val" data-val="redshift">0.05</span></div>
-              <input class="dsps-range" type="range" data-param="redshift" min="0" max="10" step="0.05" value="0.05" />
+              <div class="dsps-field-row"><label for="dsps-redshift">Redshift z</label><span class="dsps-val" data-val="redshift">0.05</span></div>
+              <input id="dsps-redshift" class="dsps-range" type="range" data-param="redshift" min="0" max="10" step="0.05" value="0.05" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Halo Mass log₁₀(M_halo / M☉)</span><span class="dsps-val" data-val="lgm_halo">12.00</span></div>
-              <input class="dsps-range" type="range" data-param="lgm_halo" min="9.5" max="14.5" step="0.05" value="12.0" />
+              <div class="dsps-field-row"><label for="dsps-lgm-halo">Halo Mass log₁₀(M_halo / M☉)</label><span class="dsps-val" data-val="lgm_halo">12.00</span></div>
+              <input id="dsps-lgm-halo" class="dsps-range" type="range" data-param="lgm_halo" min="9.5" max="14.5" step="0.05" value="12.0" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Critical Mass log₁₀(M_crit / M☉)</span><span class="dsps-val" data-val="lgm_crit">11.80</span></div>
-              <input class="dsps-range" type="range" data-param="lgm_crit" min="10.5" max="13.2" step="0.05" value="11.8" />
+              <div class="dsps-field-row"><label for="dsps-lgm-crit">Critical Mass log₁₀(M_crit / M☉)</label><span class="dsps-val" data-val="lgm_crit">11.80</span></div>
+              <input id="dsps-lgm-crit" class="dsps-range" type="range" data-param="lgm_crit" min="10.5" max="13.2" step="0.05" value="11.8" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Quenching Time t_quench (Gyr)</span><span class="dsps-val" data-val="t_quench_gyr">15.00</span></div>
-              <input class="dsps-range" type="range" data-param="t_quench_gyr" min="0.5" max="16.0" step="0.1" value="15.0" />
+              <div class="dsps-field-row"><label for="dsps-t-quench">Quenching Time t_quench (Gyr)</label><span class="dsps-val" data-val="t_quench_gyr">15.00</span></div>
+              <input id="dsps-t-quench" class="dsps-range" type="range" data-param="t_quench_gyr" min="0.5" max="16.0" step="0.1" value="15.0" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Quench Width Δt_q (Gyr)</span><span class="dsps-val" data-val="dt_quench_gyr">0.65</span></div>
-              <input class="dsps-range" type="range" data-param="dt_quench_gyr" min="0.1" max="3.0" step="0.05" value="0.65" />
+              <div class="dsps-field-row"><label for="dsps-dt-quench">Quench Width Δt_q (Gyr)</label><span class="dsps-val" data-val="dt_quench_gyr">0.65</span></div>
+              <input id="dsps-dt-quench" class="dsps-range" type="range" data-param="dt_quench_gyr" min="0.1" max="3.0" step="0.05" value="0.65" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Quench Floor log₁₀(q_drop)</span><span class="dsps-val" data-val="lg_q_drop">-2.00</span></div>
-              <input class="dsps-range" type="range" data-param="lg_q_drop" min="-3.5" max="0.0" step="0.1" value="-2.0" />
+              <div class="dsps-field-row"><label for="dsps-lg-q-drop">Quench Floor log₁₀(q_drop)</label><span class="dsps-val" data-val="lg_q_drop">-2.00</span></div>
+              <input id="dsps-lg-q-drop" class="dsps-range" type="range" data-param="lg_q_drop" min="-3.5" max="0.0" step="0.1" value="-2.0" />
             </div>
 
             <div class="dsps-section-label">Metallicity, Dust & Filters</div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Metallicity log₁₀(Z / Z☉)</span><span class="dsps-val" data-val="lg_z_solar">0.00</span></div>
-              <input class="dsps-range" type="range" data-param="lg_z_solar" min="-2.0" max="0.35" step="0.05" value="0.0" />
+              <div class="dsps-field-row"><label for="dsps-lg-z-solar">Metallicity log₁₀(Z / Z☉)</label><span class="dsps-val" data-val="lg_z_solar">0.00</span></div>
+              <input id="dsps-lg-z-solar" class="dsps-range" type="range" data-param="lg_z_solar" min="-2.0" max="0.35" step="0.05" value="0.0" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Dust Attenuation A_V (mag)</span><span class="dsps-val" data-val="a_v">0.55</span></div>
-              <input class="dsps-range" type="range" data-param="a_v" min="0.0" max="3.5" step="0.05" value="0.55" />
+              <div class="dsps-field-row"><label for="dsps-a-v">Dust Attenuation A_V (mag)</label><span class="dsps-val" data-val="a_v">0.55</span></div>
+              <input id="dsps-a-v" class="dsps-range" type="range" data-param="a_v" min="0.0" max="3.5" step="0.05" value="0.55" />
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Dust Attenuation Law</span></div>
-              <select class="dsps-select" data-select="dust_law">
+              <div class="dsps-field-row"><label for="dsps-dust-law">Dust Attenuation Law</label></div>
+              <select id="dsps-dust-law" class="dsps-select" data-select="dust_law">
                 <option value="calzetti">Calzetti (2000) Uniform Screen</option>
                 <option value="charlot_fall">Charlot-Fall (2000) Two-Component</option>
               </select>
             </div>
             <div class="dsps-field">
-              <div class="dsps-field-row"><span>Photometry Filter Suite</span></div>
-              <select class="dsps-select" data-select="filter_suite">
+              <div class="dsps-field-row"><label for="dsps-filter-suite">Photometry Filter Suite</label></div>
+              <select id="dsps-filter-suite" class="dsps-select" data-select="filter_suite">
                 <option value="all">All (JWST + HST + SDSS + LSST)</option>
                 <option value="jwst">JWST NIRCam</option>
                 <option value="hst">HST ACS / WFC3</option>

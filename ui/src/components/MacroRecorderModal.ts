@@ -1447,8 +1447,9 @@ export class MacroRecorderModal {
       if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
 
       if (!valRes.ok || !pyRes.ok || !nbRes.ok) {
-        const errBody = await pyRes.text();
-        throw new Error(errBody || `HTTP ${pyRes.status}`);
+        const failedRes = [valRes, pyRes, nbRes].find((r) => !r.ok) ?? pyRes;
+        const errBody = await failedRes.text();
+        throw new Error(errBody || `HTTP ${failedRes.status}`);
       }
 
       this.validationReport = (await valRes.json()) as ValidationResponse;

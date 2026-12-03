@@ -632,16 +632,16 @@ export class PowderdayToolkitModal {
         <div class="pd-body">
           <aside class="pd-sidebar">
             <div class="pd-field">
-              <div class="pd-field-row"><span>Hydro-Snapshot Preset</span></div>
-              <select class="pd-select" data-pd-preset>
+              <div class="pd-field-row"><label for="pd-preset-select">Hydro-Snapshot Preset</label></div>
+              <select id="pd-preset-select" class="pd-select" data-pd-preset>
                 ${Object.entries(POWDERDAY_PRESET_MAP)
                   .map(([id, p]) => `<option value="${id}">${p.label}</option>`)
                   .join('')}
               </select>
             </div>
             <div class="pd-field">
-              <div class="pd-field-row"><span>Simulation Suite</span></div>
-              <select class="pd-select" data-pd-suite>
+              <div class="pd-field-row"><label for="pd-suite-select">Simulation Suite</label></div>
+              <select id="pd-suite-select" class="pd-select" data-pd-suite>
                 <option value="fire2">FIRE-2 (GIZMO)</option>
                 <option value="illustris_tng">IllustrisTNG (AREPO)</option>
                 <option value="gizmo_simba">GIZMO-SIMBA</option>
@@ -649,8 +649,8 @@ export class PowderdayToolkitModal {
               </select>
             </div>
             <div class="pd-field">
-              <div class="pd-field-row"><span>Dust Attenuation Law</span></div>
-              <select class="pd-select" data-pd-dust-law>
+              <div class="pd-field-row"><label for="pd-dust-law-select">Dust Attenuation Law</label></div>
+              <select id="pd-dust-law-select" class="pd-select" data-pd-dust-law>
                 <option value="draine_mw">Draine MW (Rv = 3.1)</option>
                 <option value="calzetti">Calzetti+2000 (Rv = 4.05)</option>
                 <option value="smc">SMC Bar (Rv = 2.74)</option>
@@ -718,13 +718,14 @@ export class PowderdayToolkitModal {
     value: number,
     display: string,
   ): string {
+    const inputId = `pd-range-${key}`;
     return `
       <div class="pd-field">
         <div class="pd-field-row">
-          <span>${label}</span>
+          <label for="${inputId}">${label}</label>
           <span class="pd-field-val" data-pd-val="${key}">${display}</span>
         </div>
-        <input class="pd-range" type="range" data-pd-range="${key}" min="${min}" max="${max}" step="${step}" value="${value}" />
+        <input id="${inputId}" class="pd-range" type="range" data-pd-range="${key}" min="${min}" max="${max}" step="${step}" value="${value}" />
       </div>
     `;
   }
