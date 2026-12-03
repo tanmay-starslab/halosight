@@ -15,17 +15,22 @@ import {
   type AdaptiveQualityDirective,
 } from '../lib/adaptiveFpsGovernor';
 import type {
+  AstroRenderEngineMode,
   RenderStudioPanel,
   RenderStudioCameraState,
   RenderStudioClipState,
   RenderStudioPostFxState,
   RenderStudioState,
+  SplatRadiativeTransferMode,
+  SplatRenderModeConfig,
   RenderStudioTransferFunction2DPayload,
 } from './RenderStudioPanel';
 import {
   applyTransferFunction2DPresetToState,
   type TransferFunction2DPresetId,
 } from '../lib/transferFunction2d';
+
+export type { AstroRenderEngineMode, SplatRadiativeTransferMode, SplatRenderModeConfig };
 
 function isLocalHdf5Object(obj: CosmicObject): boolean {
   return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -620,6 +625,11 @@ export class Viewport3D {
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
+  private activeSplatRenderMode: SplatRenderModeConfig = {
+    engineMode: 'volume-raymarch',
+    radiativeTransfer: 'optically-thin',
+  };
+  private pendingSplatRenderMode: SplatRenderModeConfig | null = null;
   private voronoiCapable = false;
   private localVizN: 128 | 256 | null = null;
   private drawerOpen = false;
@@ -664,6 +674,7 @@ export class Viewport3D {
   private onSubsetMaskEventBound: (ev: Event) => void;
   private onAdaptiveLodEventBound: (ev: Event) => void;
   private onLocalResEventBound: (ev: Event) => void;
+  private onSplatRenderModeEventBound: (ev: Event) => void;
   private onViewportKeyDownBound: (ev: KeyboardEvent) => void;
   private unsubscribe: () => void;
   private unsubSettings: () => void;
@@ -811,6 +822,14 @@ export class Viewport3D {
       }
     };
     window.addEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
+
+    this.onSplatRenderModeEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<Partial<SplatRenderModeConfig> | null>).detail;
+      if (d && typeof d === 'object') {
+        this.setSplatRenderMode(d);
+      }
+    };
+    window.addEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -1325,6 +1344,21 @@ export class Viewport3D {
       this.pendingRenderMode = null;
       this.post({ type: 'cgs:set-render-mode', mode: renderMode, silent: true });
     }
+    if (
+      this.pendingSplatRenderMode ||
+      this.activeSplatRenderMode.engineMode !== 'volume-raymarch' ||
+      this.activeSplatRenderMode.radiativeTransfer !== 'optically-thin'
+    ) {
+      const splatCfg = this.pendingSplatRenderMode ?? this.activeSplatRenderMode;
+      this.pendingSplatRenderMode = null;
+      this.post({
+        type: 'cgs:set-splat-render-mode',
+        engineMode: splatCfg.engineMode,
+        radiativeTransfer: splatCfg.radiativeTransfer,
+        scope: '3d-2d-rendering-only',
+        silent: true,
+      });
+    }
     if (this.pendingDepthBounds) {
       const db = this.pendingDepthBounds;
       this.pendingDepthBounds = null;
@@ -1553,6 +1587,8 @@ export class Viewport3D {
           autoOrbit: st.autoOrbit,
           showVirialSphere: st.layers.virialShell,
           showSightlines: st.layers.sightline,
+          engineMode: this.activeSplatRenderMode.engineMode,
+          radiativeTransfer: this.activeSplatRenderMode.radiativeTransfer,
         });
         panel.setHidden(st.uiMode === 'explorer');
         this.renderStudioPanel = panel;
@@ -1666,6 +1702,49 @@ export class Viewport3D {
   applyStudioClip(clip: RenderStudioClipState): void {
     this.pendingStudioClip = clip;
     this.post({ type: 'cgs:clip', ...clip });
+  }
+
+  applySplatRenderMode(config: SplatRenderModeConfig): void {
+    this.setSplatRenderMode(config);
+  }
+
+  setSplatRenderMode(config: Partial<SplatRenderModeConfig>): void {
+    const nextEngineMode: AstroRenderEngineMode =
+      config.engineMode === 'volume-raymarch' ||
+      config.engineMode === 'astro-3dgs' ||
+      config.engineMode === 'hybrid-volume-3dgs'
+        ? config.engineMode
+        : this.activeSplatRenderMode.engineMode;
+    const nextRt: SplatRadiativeTransferMode =
+      config.radiativeTransfer === 'optically-thin' || config.radiativeTransfer === 'beer-lambert'
+        ? config.radiativeTransfer
+        : this.activeSplatRenderMode.radiativeTransfer;
+
+    const next: SplatRenderModeConfig = {
+      engineMode: nextEngineMode,
+      radiativeTransfer: nextRt,
+    };
+    this.activeSplatRenderMode = next;
+    // Strictly preserve Wave 85B invariants: never touch overlays, user settings, or active auto-orbit.
+    this.renderStudioPanel?.syncExternalState({
+      engineMode: next.engineMode,
+      radiativeTransfer: next.radiativeTransfer,
+    });
+    if (!this.iframeReady) {
+      this.pendingSplatRenderMode = { ...next };
+      return;
+    }
+    this.pendingSplatRenderMode = null;
+    this.post({
+      type: 'cgs:set-splat-render-mode',
+      engineMode: next.engineMode,
+      radiativeTransfer: next.radiativeTransfer,
+      scope: '3d-2d-rendering-only',
+    });
+  }
+
+  getSplatRenderMode(): SplatRenderModeConfig {
+    return { ...this.activeSplatRenderMode };
   }
 
   private postTransferFunction2D(payload: RenderStudioTransferFunction2DPayload): void {
@@ -2012,6 +2091,22 @@ export class Viewport3D {
       if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
         this.activeRenderMode = rm;
       }
+    } else if (msg.type === 'cgs:splat-render-mode-state') {
+      const nextEngine =
+        msg.engineMode === 'volume-raymarch' ||
+        msg.engineMode === 'astro-3dgs' ||
+        msg.engineMode === 'hybrid-volume-3dgs'
+          ? msg.engineMode
+          : this.activeSplatRenderMode.engineMode;
+      const nextRt =
+        msg.radiativeTransfer === 'optically-thin' || msg.radiativeTransfer === 'beer-lambert'
+          ? msg.radiativeTransfer
+          : this.activeSplatRenderMode.radiativeTransfer;
+      this.activeSplatRenderMode = { engineMode: nextEngine, radiativeTransfer: nextRt };
+      this.renderStudioPanel?.syncExternalState({
+        engineMode: nextEngine,
+        radiativeTransfer: nextRt,
+      });
     } else if (msg.type === 'cgs:roi-selected') {
       const nx0 = Number(msg.nx0);
       const ny0 = Number(msg.ny0);
@@ -2527,6 +2622,7 @@ export class Viewport3D {
     window.removeEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
     window.removeEventListener('cgs:set-adaptive-lod', this.onAdaptiveLodEventBound);
     window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
+    window.removeEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
     this.el.removeEventListener('keydown', this.onViewportKeyDownBound);
     this.pendingSubsetMask = null;
     this.pendingAdaptiveLod = null;
@@ -2546,6 +2642,11 @@ export class Viewport3D {
     this.activeCameraPreset = null;
     this.pendingRenderMode = null;
     this.activeRenderMode = 'clipmap';
+    this.pendingSplatRenderMode = null;
+    this.activeSplatRenderMode = {
+      engineMode: 'volume-raymarch',
+      radiativeTransfer: 'optically-thin',
+    };
     this.drawerOpen = false;
     for (const [, entry] of this.pendingCaptures) {
       window.clearTimeout(entry.timer);
