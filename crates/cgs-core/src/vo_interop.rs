@@ -26,6 +26,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as FmtWrite;
 
 // ============================================================================
 // 1. IVOA VOTable 1.4 Writer & Parser
@@ -136,12 +137,14 @@ pub struct VotableDocument {
     pub rows: Vec<Vec<String>>,
 }
 
-/// Escape text/attribute values safely for XML 1.0.
-/// Append XML-escaped text directly into `out`, bulk-copying clean runs with zero intermediate allocation.
+/// Append XML-1.0-escaped text/attribute content directly into `out` without intermediate
+/// `String` allocation, copying clean contiguous spans in bulk.
+#[inline]
 fn push_escaped_xml(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
     let mut last = 0usize;
-    for (idx, ch) in input.char_indices() {
-        let replacement = match ch {
+    for (i, ch) in input.char_indices() {
+        let repl: Option<&str> = match ch {
             '&' => Some("&amp;"),
             '<' => Some("&lt;"),
             '>' => Some("&gt;"),
@@ -150,19 +153,20 @@ fn push_escaped_xml(out: &mut String, input: &str) {
             c if c.is_control() && c != '\n' && c != '\r' && c != '\t' => Some(""),
             _ => None,
         };
-        if let Some(rep) = replacement {
-            if last < idx {
-                out.push_str(&input[last..idx]);
+        if let Some(esc) = repl {
+            if i > last {
+                out.push_str(&input[last..i]);
             }
-            out.push_str(rep);
-            last = idx + ch.len_utf8();
+            out.push_str(esc);
+            last = i + ch.len_utf8();
         }
     }
-    if last < input.len() {
+    if last < bytes.len() {
         out.push_str(&input[last..]);
     }
 }
 
+/// Escape text/attribute values safely for XML 1.0.
 pub fn escape_xml(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     push_escaped_xml(&mut out, input);
@@ -177,7 +181,7 @@ pub fn escape_latex(input: &str) -> String {
 /// Unescape standard XML entities and numeric character references in O(N) time.
 pub fn unescape_xml(input: &str) -> String {
     if !input.as_bytes().contains(&b'&') {
-        return input.to_string();
+        return input.to_owned();
     }
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -221,6 +225,9 @@ pub fn unescape_xml(input: &str) -> String {
     out
 }
 
+/// Append a sanitized XML ID directly into `out` (contains only `[A-Za-z0-9_.-]`, so no XML
+/// escaping is needed afterward).
+#[inline]
 fn push_sanitized_xml_id(out: &mut String, raw: &str) {
     let start_len = out.len();
     for (idx, ch) in raw.chars().enumerate() {
@@ -246,7 +253,7 @@ fn push_sanitized_xml_id(out: &mut String, raw: &str) {
 }
 
 fn sanitize_xml_id(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().max(3));
     push_sanitized_xml_id(&mut out, raw);
     out
 }
@@ -262,20 +269,17 @@ fn format_float_cell(v: f64, decimals: usize) -> String {
 /// Serialize a [`VotableDocument`] to schema-valid IVOA VOTable 1.4 XML (`TABLEDATA`).
 pub fn write_votable_xml(doc: &VotableDocument) -> String {
     let ncols = doc.fields.len();
-    let mut xml = String::with_capacity(4096 + doc.rows.len() * (24 + ncols * 18));
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<VOTABLE version=\"");
+    let est_row_bytes = 24 + ncols.saturating_mul(20);
+    let mut xml = String::with_capacity(4096 + doc.rows.len().saturating_mul(est_row_bytes));
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VOTABLE version=\"");
     xml.push_str(VOTABLE_VERSION);
     xml.push_str("\" xmlns=\"");
     xml.push_str(VOTABLE_XMLNS);
-    xml.push_str("\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n");
-    xml.push_str("  <RESOURCE name=\"");
+    xml.push_str("\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n  <RESOURCE name=\"");
     push_escaped_xml(&mut xml, &doc.resource_name);
-    xml.push_str("\" type=\"results\">\n");
-    xml.push_str("    <DESCRIPTION>");
+    xml.push_str("\" type=\"results\">\n    <DESCRIPTION>");
     push_escaped_xml(&mut xml, &doc.description);
-    xml.push_str("</DESCRIPTION>\n");
-    xml.push_str("    <COOSYS ID=\"");
+    xml.push_str("</DESCRIPTION>\n    <COOSYS ID=\"");
     push_sanitized_xml_id(&mut xml, &doc.coosys.id);
     xml.push_str("\" system=\"");
     push_escaped_xml(&mut xml, &doc.coosys.system);
@@ -330,8 +334,7 @@ pub fn write_votable_xml(doc: &VotableDocument) -> String {
     push_sanitized_xml_id(&mut xml, &doc.table_id);
     xml.push_str("\" name=\"");
     push_escaped_xml(&mut xml, &doc.table_name);
-    xml.push_str("\">\n");
-    xml.push_str("      <DESCRIPTION>");
+    xml.push_str("\">\n      <DESCRIPTION>");
     push_escaped_xml(&mut xml, &doc.description);
     xml.push_str("</DESCRIPTION>\n");
 
@@ -369,8 +372,7 @@ pub fn write_votable_xml(doc: &VotableDocument) -> String {
         }
     }
 
-    xml.push_str("      <DATA>\n");
-    xml.push_str("        <TABLEDATA>\n");
+    xml.push_str("      <DATA>\n        <TABLEDATA>\n");
     for row in &doc.rows {
         xml.push_str("          <TR>");
         for idx in 0..ncols {
@@ -381,11 +383,7 @@ pub fn write_votable_xml(doc: &VotableDocument) -> String {
         }
         xml.push_str("</TR>\n");
     }
-    xml.push_str("        </TABLEDATA>\n");
-    xml.push_str("      </DATA>\n");
-    xml.push_str("    </TABLE>\n");
-    xml.push_str("  </RESOURCE>\n");
-    xml.push_str("</VOTABLE>\n");
+    xml.push_str("        </TABLEDATA>\n      </DATA>\n    </TABLE>\n  </RESOURCE>\n</VOTABLE>\n");
     xml
 }
 
@@ -1771,24 +1769,24 @@ impl XmlRpcValue {
         match self {
             Self::String(s) => {
                 out.push_str("<string>");
-                out.push_str(&escape_xml(s));
+                push_escaped_xml(out, s);
                 out.push_str("</string>");
             }
             Self::Int(n) => {
-                out.push_str("<int>");
-                out.push_str(&n.to_string());
-                out.push_str("</int>");
+                let _ = write!(out, "<int>{n}</int>");
             }
             Self::Bool(b) => {
-                out.push_str("<boolean>");
-                out.push_str(if *b { "1" } else { "0" });
-                out.push_str("</boolean>");
+                out.push_str(if *b {
+                    "<boolean>1</boolean>"
+                } else {
+                    "<boolean>0</boolean>"
+                });
             }
             Self::Struct(map) => {
                 out.push_str("<struct>");
                 for (k, v) in map {
                     out.push_str("<member><name>");
-                    out.push_str(&escape_xml(k));
+                    push_escaped_xml(out, k);
                     out.push_str("</name>");
                     v.write_xml(out);
                     out.push_str("</member>");
@@ -1810,9 +1808,8 @@ impl XmlRpcValue {
 /// Build an XML-RPC `<methodCall>` payload for SAMP 1.3 hub RPCs.
 pub fn build_xmlrpc_call(method_name: &str, params: &[XmlRpcValue]) -> String {
     let mut xml = String::with_capacity(512);
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<methodCall><methodName>");
-    xml.push_str(&escape_xml(method_name));
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<methodCall><methodName>");
+    push_escaped_xml(&mut xml, method_name);
     xml.push_str("</methodName><params>");
     for p in params {
         xml.push_str("<param>");
@@ -3526,6 +3523,47 @@ mod tests {
         let samp_xml = build_xmlrpc_call("samp.hub.notifyAll", &[samp]);
         assert!(!samp_xml.contains("NaN"));
         assert!(!samp_xml.contains("inf"));
+    }
+
+    #[test]
+    fn test_wave101a_vo_interop_golden_parity() {
+        // XML escape / unescape parity across clean spans, metachars, and control chars
+        let tricky = "A & B < C > \"D\" 'E'\x01\t\nZ";
+        let escaped = escape_xml(tricky);
+        assert_eq!(escaped, "A &amp; B &lt; C &gt; &quot;D&quot; &apos;E&apos;\t\nZ");
+        assert_eq!(unescape_xml(&escaped), "A & B < C > \"D\" 'E'\t\nZ");
+        assert_eq!(unescape_xml("plain_clean_value_123.45"), "plain_clean_value_123.45");
+
+        // VOTable write -> parse round-trip parity
+        let rows = vec![VoigtComponentRow {
+            sightline_id: "SL-001".into(),
+            ion: "OVI".into(),
+            rest_wavelength_a: 1031.9261,
+            component_index: 1,
+            v_center_kms: -42.5,
+            log_n_cm2: 14.35,
+            b_doppler_kms: 18.2,
+            ew_ma: 112.4,
+            log_n_total_cm2: 14.35,
+            reduced_chi2: 1.04,
+            impact_b_kpc: 55.0,
+        }];
+        let doc = build_voigt_components_votable("NGC 1234 & <CGM>", "TNG50-1", 0.25, &rows);
+        let xml = write_votable_xml(&doc);
+        let parsed = parse_votable_xml(&xml).expect("parse_votable_xml round-trip");
+        assert_eq!(parsed.fields.len(), doc.fields.len());
+        assert_eq!(parsed.rows, doc.rows);
+        assert_eq!(parsed.table_name, doc.table_name);
+
+        // XML-RPC serialization parity
+        let mut map = BTreeMap::new();
+        map.insert("id".into(), XmlRpcValue::Int(42));
+        map.insert("flag".into(), XmlRpcValue::Bool(true));
+        map.insert("label".into(), XmlRpcValue::String("O VI <1032> & H I".into()));
+        let call = build_xmlrpc_call("samp.hub.register", &[XmlRpcValue::Struct(map)]);
+        assert!(call.contains("<int>42</int>"));
+        assert!(call.contains("<boolean>1</boolean>"));
+        assert!(call.contains("<string>O VI &lt;1032&gt; &amp; H I</string>"));
     }
 
     #[test]

@@ -531,6 +531,43 @@ fn build_hdu_bytes(
         ));
     }
 
+    const NAXIS_KW: [&str; 3] = ["NAXIS1", "NAXIS2", "NAXIS3"];
+    const NAXIS_COMMENT: [&str; 3] = [
+        "Length of data axis 1",
+        "Length of data axis 2",
+        "Length of data axis 3",
+    ];
+    const CTYPE_KW: [&str; 3] = ["CTYPE1", "CTYPE2", "CTYPE3"];
+    const CTYPE_COMMENT: [&str; 3] = [
+        "Axis 1 coordinate type",
+        "Axis 2 coordinate type",
+        "Axis 3 coordinate type",
+    ];
+    const CRPIX_KW: [&str; 3] = ["CRPIX1", "CRPIX2", "CRPIX3"];
+    const CRPIX_COMMENT: [&str; 3] = [
+        "Axis 1 reference pixel (1-indexed)",
+        "Axis 2 reference pixel (1-indexed)",
+        "Axis 3 reference pixel (1-indexed)",
+    ];
+    const CRVAL_KW: [&str; 3] = ["CRVAL1", "CRVAL2", "CRVAL3"];
+    const CRVAL_COMMENT: [&str; 3] = [
+        "Axis 1 coordinate at reference pixel",
+        "Axis 2 coordinate at reference pixel",
+        "Axis 3 coordinate at reference pixel",
+    ];
+    const CDELT_KW: [&str; 3] = ["CDELT1", "CDELT2", "CDELT3"];
+    const CDELT_COMMENT: [&str; 3] = [
+        "Axis 1 coordinate increment per pixel",
+        "Axis 2 coordinate increment per pixel",
+        "Axis 3 coordinate increment per pixel",
+    ];
+    const CUNIT_KW: [&str; 3] = ["CUNIT1", "CUNIT2", "CUNIT3"];
+    const CUNIT_COMMENT: [&str; 3] = [
+        "Axis 1 physical coordinate unit",
+        "Axis 2 physical coordinate unit",
+        "Axis 3 physical coordinate unit",
+    ];
+
     let mut cards: Vec<[u8; FITS_CARD_BYTES]> = Vec::with_capacity(32 + meta.comments.len() + meta.history.len());
 
     if let Some(ext) = extname {
@@ -538,11 +575,7 @@ fn build_hdu_bytes(
         cards.push(card_int("BITPIX", -32, "IEEE-754 32-bit floating point"));
         cards.push(card_int("NAXIS", naxis as i64, "Number of data array dimensions"));
         for (i, &dim) in axes.iter().enumerate() {
-            cards.push(card_int(
-                &format!("NAXIS{}", i + 1),
-                dim as i64,
-                &format!("Length of data axis {}", i + 1),
-            ));
+            cards.push(card_int(NAXIS_KW[i], dim as i64, NAXIS_COMMENT[i]));
         }
         cards.push(card_int("PCOUNT", 0, "Number of random group parameters"));
         cards.push(card_int("GCOUNT", 1, "Number of random groups"));
@@ -553,11 +586,7 @@ fn build_hdu_bytes(
         cards.push(card_int("BITPIX", -32, "IEEE-754 32-bit floating point"));
         cards.push(card_int("NAXIS", naxis as i64, "Number of data array dimensions"));
         for (i, &dim) in axes.iter().enumerate() {
-            cards.push(card_int(
-                &format!("NAXIS{}", i + 1),
-                dim as i64,
-                &format!("Length of data axis {}", i + 1),
-            ));
+            cards.push(card_int(NAXIS_KW[i], dim as i64, NAXIS_COMMENT[i]));
         }
         cards.push(card_logical("EXTEND", true, "FITS dataset may contain extensions"));
     }
@@ -585,7 +614,6 @@ fn build_hdu_bytes(
     // Standard WCS coordinate cards for axes 1..=NAXIS
     let default_ctypes = ["X-KPC", "Y-KPC", "Z-KPC"];
     for i in 0..naxis {
-        let ax = i + 1;
         let ct = if meta.ctype[i].trim().is_empty() {
             default_ctypes[i]
         } else {
@@ -612,31 +640,11 @@ fn build_hdu_bytes(
             1.0
         };
 
-        cards.push(card_string(
-            &format!("CTYPE{ax}"),
-            ct,
-            &format!("Axis {ax} coordinate type"),
-        ));
-        cards.push(card_float(
-            &format!("CRPIX{ax}"),
-            crpix,
-            &format!("Axis {ax} reference pixel (1-indexed)"),
-        ));
-        cards.push(card_float(
-            &format!("CRVAL{ax}"),
-            crval,
-            &format!("Axis {ax} coordinate at reference pixel"),
-        ));
-        cards.push(card_float(
-            &format!("CDELT{ax}"),
-            cdelt,
-            &format!("Axis {ax} coordinate increment per pixel"),
-        ));
-        cards.push(card_string(
-            &format!("CUNIT{ax}"),
-            cu,
-            &format!("Axis {ax} physical coordinate unit"),
-        ));
+        cards.push(card_string(CTYPE_KW[i], ct, CTYPE_COMMENT[i]));
+        cards.push(card_float(CRPIX_KW[i], crpix, CRPIX_COMMENT[i]));
+        cards.push(card_float(CRVAL_KW[i], crval, CRVAL_COMMENT[i]));
+        cards.push(card_float(CDELT_KW[i], cdelt, CDELT_COMMENT[i]));
+        cards.push(card_string(CUNIT_KW[i], cu, CUNIT_COMMENT[i]));
     }
 
     if let Some(z) = meta.redshift.filter(|v| v.is_finite()) {
@@ -649,16 +657,16 @@ fn build_hdu_bytes(
         cards.push(card_string("LAYER", layer, "Physical field or ion layer"));
     }
 
-    // NaN-safe DATAMIN / DATAMAX
-    let auto_mm = finite_min_max(data);
-    let datamin = meta
-        .datamin
-        .filter(|v| v.is_finite())
-        .or_else(|| auto_mm.map(|(lo, _)| lo));
-    let datamax = meta
-        .datamax
-        .filter(|v| v.is_finite())
-        .or_else(|| auto_mm.map(|(_, hi)| hi));
+    // NaN-safe DATAMIN / DATAMAX (skip full data scan if caller provided both finite bounds)
+    let explicit_min = meta.datamin.filter(|v| v.is_finite());
+    let explicit_max = meta.datamax.filter(|v| v.is_finite());
+    let auto_mm = if explicit_min.is_some() && explicit_max.is_some() {
+        None
+    } else {
+        finite_min_max(data)
+    };
+    let datamin = explicit_min.or_else(|| auto_mm.map(|(lo, _)| lo));
+    let datamax = explicit_max.or_else(|| auto_mm.map(|(_, hi)| hi));
     if let Some(lo) = datamin {
         cards.push(card_float("DATAMIN", lo, "Minimum finite pixel value"));
     }
@@ -1119,13 +1127,16 @@ pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>
     }
     let start = summary.data_offset_bytes;
     let count = summary.expected_pixel_count;
+    let payload_bytes = count
+        .checked_mul(4)
+        .and_then(|n| start.checked_add(n))
+        .ok_or_else(|| "Unexpected EOF decoding FITS f32 payload".to_string())?;
+    let payload = bytes
+        .get(start..payload_bytes)
+        .ok_or_else(|| "Unexpected EOF decoding FITS f32 payload".to_string())?;
     let mut pixels = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = start + i * 4;
-        let arr: [u8; 4] = bytes[off..off + 4]
-            .try_into()
-            .map_err(|_| "Unexpected EOF decoding FITS f32 payload".to_string())?;
-        pixels.push(f32::from_be_bytes(arr));
+    for &chunk in payload.as_chunks::<4>().0 {
+        pixels.push(f32::from_be_bytes(chunk));
     }
     Ok((summary, pixels))
 }
@@ -1295,14 +1306,21 @@ pub fn project_snapshot_2d_fits_field(
     let pix_x = (2.0 * half_extent_kpc) / (nx as f64);
     let pix_y = (2.0 * half_extent_kpc) / (ny as f64);
     let pix_avg = 0.5 * (pix_x + pix_y);
+    let half_pix_avg = 0.5 * pix_avg;
+    let min_r_max = 1.35 * pix_avg;
+    let max_r_max = (MAX_FITS_2D_KERNEL_PIX as f64) * pix_avg;
     let inv_pix_x = 1.0 / pix_x;
     let inv_pix_y = 1.0 / pix_y;
     let inv_pix_area = 1.0 / (pix_x * pix_y);
     let weighted = field.is_weighted_average();
     let sb_prefactor =
         1.0 / (4.0 * std::f64::consts::PI * (1.0 + safe_z).powi(4) * ARCMIN2_PER_SR);
+    const INV_4PI_3: f64 = 3.0 / (4.0 * std::f64::consts::PI);
+    let nx_i32 = nx as i32;
+    let ny_i32 = ny as i32;
+    let scratch_cap = ((2 * MAX_FITS_2D_KERNEL_PIX + 1) as usize).pow(2);
 
-    let (num_grid, den_grid) = (0..snapshot.len())
+    let (num_grid, den_grid, _) = (0..snapshot.len())
         .into_par_iter()
         .fold(
             || {
@@ -1313,14 +1331,15 @@ pub fn project_snapshot_2d_fits_field(
                     } else {
                         Vec::new()
                     },
+                    Vec::<(usize, f64)>::with_capacity(scratch_cap),
                 )
             },
-            |(mut num, mut den), i| {
+            |(mut num, mut den, mut scratch), i| {
                 let dx = snapshot.x_kpc[i] as f64 - center_kpc[0];
                 let dy = snapshot.y_kpc[i] as f64 - center_kpc[1];
                 let dz = snapshot.z_kpc[i] as f64 - center_kpc[2];
                 if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
-                    return (num, den);
+                    return (num, den, scratch);
                 }
 
                 let (u, v) = match axis {
@@ -1332,21 +1351,21 @@ pub fn project_snapshot_2d_fits_field(
                 // `hsml_kpc` is the full kernel support radius, as in `projections` and the voxelizer.
                 let hsml_raw = snapshot.hsml_kpc[i] as f64;
                 let h_kpc = if hsml_raw.is_finite() {
-                    hsml_raw.max(0.5 * pix_avg)
+                    hsml_raw.max(half_pix_avg)
                 } else {
-                    0.5 * pix_avg
+                    half_pix_avg
                 };
                 let vol_kpc3 = cell_volume_kpc3(snapshot, i);
                 if !vol_kpc3.is_finite() || vol_kpc3 < 0.0 {
-                    return (num, den);
+                    return (num, den, scratch);
                 }
-                let r_cell_kpc = (3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt();
+                let r_cell_kpc = (vol_kpc3 * INV_4PI_3).cbrt();
                 let r_max_kpc = h_kpc
                     .max(crate::projections::MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
-                    .max(1.35 * pix_avg)
-                    .min((MAX_FITS_2D_KERNEL_PIX as f64) * pix_avg);
+                    .max(min_r_max)
+                    .min(max_r_max);
                 if !r_max_kpc.is_finite() || r_max_kpc <= 0.0 {
-                    return (num, den);
+                    return (num, den, scratch);
                 }
 
                 if u + r_max_kpc < -half_extent_kpc
@@ -1354,7 +1373,7 @@ pub fn project_snapshot_2d_fits_field(
                     || v + r_max_kpc < -half_extent_kpc
                     || v - r_max_kpc > half_extent_kpc
                 {
-                    return (num, den);
+                    return (num, den, scratch);
                 }
 
                 let nh_raw = snapshot.nh_cm3[i] as f64;
@@ -1397,7 +1416,7 @@ pub fn project_snapshot_2d_fits_field(
                         if k.is_finite() && k > 0.0 {
                             (k.log10() * safe_w, safe_w)
                         } else {
-                            return (num, den);
+                            return (num, den, scratch);
                         }
                     }
                     Fits2DField::Derived(vf) => {
@@ -1419,7 +1438,7 @@ pub fn project_snapshot_2d_fits_field(
                 };
 
                 if !val_num.is_finite() || !val_den.is_finite() || (!weighted && val_num == 0.0) {
-                    return (num, den);
+                    return (num, den, scratch);
                 }
 
                 let px_f = (u + half_extent_kpc) * inv_pix_x - 0.5;
@@ -1428,45 +1447,24 @@ pub fn project_snapshot_2d_fits_field(
                 let ry_pix = (r_max_kpc * inv_pix_y).ceil() as i32;
                 let cx = px_f.round() as i32;
                 let cy = py_f.round() as i32;
-                let inv_rx = pix_x / r_max_kpc;
-                let inv_ry = pix_y / r_max_kpc;
+                let inv_r_max = 1.0 / r_max_kpc;
+                let inv_rx = pix_x * inv_r_max;
+                let inv_ry = pix_y * inv_r_max;
 
+                // Single-pass kernel evaluation with q^2 >= 1 early rejection and reusable scratch
+                scratch.clear();
                 let mut w_sum = 0.0_f64;
                 for oy in -ry_pix..=ry_pix {
-                    let dy_q = ((cy + oy) as f64 - py_f) * inv_ry;
-                    let dy2 = dy_q * dy_q;
-                    if dy2 >= 1.0 {
-                        continue;
-                    }
-                    for ox in -rx_pix..=rx_pix {
-                        let dx_q = ((cx + ox) as f64 - px_f) * inv_rx;
-                        let q2 = dx_q * dx_q + dy2;
-                        if q2 >= 1.0 {
-                            continue;
-                        }
-                        w_sum += m4_kernel_2d(q2.sqrt());
-                    }
-                }
-                if w_sum <= 1e-18 {
-                    return (num, den);
-                }
-                let norm = inv_pix_area / w_sum;
-                let scaled_num = val_num * norm;
-                let scaled_den = val_den * norm;
-
-                let ix_min = (cx - rx_pix).max(0);
-                let ix_max = (cx + rx_pix).min((nx as i32) - 1);
-                let iy_min = (cy - ry_pix).max(0);
-                let iy_max = (cy + ry_pix).min((ny as i32) - 1);
-
-                for iy in iy_min..=iy_max {
+                    let iy = cy + oy;
                     let dy_q = (iy as f64 - py_f) * inv_ry;
                     let dy2 = dy_q * dy_q;
                     if dy2 >= 1.0 {
                         continue;
                     }
-                    let row_off = (iy as usize) * nx;
-                    for ix in ix_min..=ix_max {
+                    let y_in_bounds = iy >= 0 && iy < ny_i32;
+                    let row_off = if y_in_bounds { (iy as usize) * nx } else { 0 };
+                    for ox in -rx_pix..=rx_pix {
+                        let ix = cx + ox;
                         let dx_q = (ix as f64 - px_f) * inv_rx;
                         let q2 = dx_q * dx_q + dy2;
                         if q2 >= 1.0 {
@@ -1476,15 +1474,30 @@ pub fn project_snapshot_2d_fits_field(
                         if kw <= 0.0 {
                             continue;
                         }
-                        let p = row_off + (ix as usize);
-                        num[p] += scaled_num * kw;
-                        if weighted {
-                            den[p] += scaled_den * kw;
+                        w_sum += kw;
+                        if y_in_bounds && ix >= 0 && ix < nx_i32 {
+                            scratch.push((row_off + (ix as usize), kw));
                         }
                     }
                 }
+                if w_sum <= 1e-18 {
+                    return (num, den, scratch);
+                }
+                let norm = inv_pix_area / w_sum;
+                let scaled_num = val_num * norm;
+                if weighted {
+                    let scaled_den = val_den * norm;
+                    for &(p, kw) in &scratch {
+                        num[p] += scaled_num * kw;
+                        den[p] += scaled_den * kw;
+                    }
+                } else {
+                    for &(p, kw) in &scratch {
+                        num[p] += scaled_num * kw;
+                    }
+                }
 
-                (num, den)
+                (num, den, scratch)
             },
         )
         .reduce(
@@ -1496,9 +1509,10 @@ pub fn project_snapshot_2d_fits_field(
                     } else {
                         Vec::new()
                     },
+                    Vec::new(),
                 )
             },
-            |(mut a_num, mut a_den), (b_num, b_den)| {
+            |(mut a_num, mut a_den, _), (b_num, b_den, _)| {
                 for p in 0..n_pix {
                     a_num[p] += b_num[p];
                 }
@@ -1507,7 +1521,7 @@ pub fn project_snapshot_2d_fits_field(
                         a_den[p] += b_den[p];
                     }
                 }
-                (a_num, a_den)
+                (a_num, a_den, Vec::new())
             },
         );
 
@@ -1919,6 +1933,66 @@ mod tests {
         );
         assert_eq!(zeros.len(), 16);
         assert!(zeros.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_wave101a_fits_export_golden_parity() {
+        let snap = GasSnapshot::generate_for_object("wave101a-fits", None, None, None, 128);
+        let nx = 24;
+        let ny = 24;
+        let half = 120.0;
+        let map_nh = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::NH,
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0, 0.0, 0.0],
+            0.2,
+        );
+        let map_t = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Temp,
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0, 0.0, 0.0],
+            0.2,
+        );
+        assert_eq!(map_nh.len(), nx * ny);
+        assert_eq!(map_t.len(), nx * ny);
+        assert!(map_nh.iter().any(|&v| v > 0.0));
+        assert!(map_t.iter().any(|&v| v > 0.0));
+
+        // Exact FITS 2D encode + decode bit-for-bit parity (with explicit and auto DATAMIN/MAX)
+        let mut meta = FitsWcsMetadata::physical_kpc_2d(
+            "wave101a-fits",
+            "nH",
+            "cm^-2",
+            "CGS-Synthetic",
+            nx,
+            ny,
+            half,
+            half,
+            [0.0, 0.0],
+            ["X-KPC", "Y-KPC"],
+            0.2,
+        );
+        let fits_auto = write_fits_2d(&map_nh, nx, ny, &meta).expect("write_fits_2d auto");
+        let (hdr_auto, decoded) = read_fits_f32_pixels(&fits_auto).expect("read_fits_f32_pixels");
+        assert_eq!(decoded.len(), map_nh.len());
+        for (a, b) in map_nh.iter().zip(decoded.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        assert_eq!(hdr_auto.axes, vec![nx, ny]);
+        assert!(hdr_auto.datamin.is_some() && hdr_auto.datamax.is_some());
+
+        meta.datamin = hdr_auto.datamin;
+        meta.datamax = hdr_auto.datamax;
+        let fits_explicit = write_fits_2d(&map_nh, nx, ny, &meta).expect("write_fits_2d explicit");
+        assert_eq!(fits_auto, fits_explicit);
     }
 
     #[test]
