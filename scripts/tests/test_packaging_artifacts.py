@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Automated validation tests for Wave-73E HPC, Docker, Apptainer & PyPI packaging."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class TestPackagingArtifacts(unittest.TestCase):
+    def test_dockerfile_multistage_nonroot_and_healthcheck(self) -> None:
+        dockerfile = ROOT / "Dockerfile"
+        self.assertTrue(dockerfile.is_file(), "Missing root Dockerfile")
+        text = dockerfile.read_text(encoding="utf-8")
+
+        from_lines = re.findall(r"(?im)^FROM\s+.+$", text)
+        self.assertGreaterEqual(len(from_lines), 3, "Dockerfile must have >= 3 stages (UI, Rust, runtime)")
+        self.assertRegex(text, r"(?im)^FROM\s+node:20\S*\s+AS\s+ui-builder\b")
+        self.assertRegex(text, r"(?im)^FROM\s+rust:\S+\s+AS\s+rust-builder\b")
+        self.assertRegex(text, r"(?im)^FROM\s+debian:\S*-slim\s+AS\s+runtime\b")
+
+        self.assertIn("npm run build", text)
+        self.assertIn("scripts/cgs_backends_probe.py", text)
+        self.assertIn("cargo build --release --bin cgs-server", text)
+        self.assertIn("/app/ui/dist", text)
+        self.assertIn("/app/portals", text)
+        self.assertIn("CGS_UI_DIR", text)
+        self.assertIn("CGS_PORTALS_DIR", text)
+
+        # Non-root user check
+        user_matches = re.findall(r"(?im)^USER\s+(\S+)", text)
+        self.assertTrue(user_matches, "Dockerfile must declare a non-root USER")
+        self.assertNotEqual(user_matches[-1].lower(), "root")
+        self.assertNotEqual(user_matches[-1], "0")
+
+        # Healthcheck hitting /api/health (supporting optional CGS_AUTH_TOKEN)
+        self.assertRegex(text, r"(?im)^HEALTHCHECK\b")
+        self.assertIn("/api/health", text)
+        self.assertIn("CGS_AUTH_TOKEN", text)
+        self.assertIn("Authorization: Bearer", text)
+        self.assertRegex(text, r"(?im)^EXPOSE\s+8790\b")
+
+        # .dockerignore hygiene
+        dockerignore = ROOT / ".dockerignore"
+        self.assertTrue(dockerignore.is_file(), "Missing .dockerignore")
+        ignore_text = dockerignore.read_text(encoding="utf-8")
+        for entry in (".git", "target", "ui/node_modules"):
+            self.assertIn(entry, ignore_text)
+
+    def test_apptainer_definition_sections_and_hpc_targets(self) -> None:
+        def_path = ROOT / "packaging" / "halosight.def"
+        self.assertTrue(def_path.is_file(), "Missing packaging/halosight.def")
+        text = def_path.read_text(encoding="utf-8")
+
+        self.assertIn("Bootstrap: docker", text)
+        self.assertIn("scripts/cgs_backends_probe.py", text)
+        for section in ("%labels", "%help", "%files", "%post", "%environment", "%runscript", "%test"):
+            self.assertRegex(text, rf"(?m)^{re.escape(section)}\b", f"Missing Apptainer section {section}")
+
+        for cluster in ("ASU Sol", "NERSC Perlmutter", "TACC Frontera"):
+            self.assertIn(cluster, text, f"Missing HPC cluster target '{cluster}' in halosight.def")
+
+        runscript_match = re.search(r"(?ms)^%runscript\b(.*?)(?:^%[a-z]+|\Z)", text)
+        self.assertIsNotNone(runscript_match)
+        runscript = runscript_match.group(1)
+        self.assertIn("cgs-server", runscript)
+        self.assertIn("--bind", runscript)
+        self.assertIn("--port", runscript)
+        self.assertIn("CGS_BIND", runscript)
+
+    def test_halosight_hpc_launcher_executable_help_and_dry_run(self) -> None:
+        script = ROOT / "scripts" / "halosight-hpc"
+        self.assertTrue(script.is_file(), "Missing scripts/halosight-hpc")
+        self.assertTrue(os.access(script, os.X_OK), "scripts/halosight-hpc must be executable")
+
+        # Syntax check
+        syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, f"bash -n failed: {syntax.stderr}")
+
+        # --help exits 0 cleanly
+        help_res = subprocess.run([str(script), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(help_res.returncode, 0, f"--help failed: {help_res.stderr}")
+        for flag in ("--apptainer", "--binary", "--port", "--bind", "--dry-run"):
+            self.assertIn(flag, help_res.stdout)
+
+        # --dry-run with auto-picked free port in Apptainer mode
+        env = os.environ.copy()
+        env["SLURMD_NODENAME"] = "c042"
+        dry_app = subprocess.run(
+            [
+                str(script),
+                "--dry-run",
+                "--apptainer",
+                "/opt/images/halosight.sif",
+                "--data-dir",
+                "/scratch/astro",
+                "--login-host",
+                "sol.asu.edu",
+                "--user",
+                "astrouser",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(dry_app.returncode, 0, f"Apptainer dry-run failed: {dry_app.stderr}")
+        tunnel_match = re.search(
+            r"ssh -N -L (\d+):127\.0\.0\.1:(\d+) -J astrouser@sol\.asu\.edu astrouser@c042",
+            dry_app.stdout,
+        )
+        self.assertIsNotNone(tunnel_match, f"Missing expected jump-host ssh -N -L line in:\n{dry_app.stdout}")
+        port_num = int(tunnel_match.group(1))
+        self.assertEqual(port_num, int(tunnel_match.group(2)))
+        self.assertGreaterEqual(port_num, 1024)
+        self.assertLessEqual(port_num, 65535)
+        self.assertIn("/opt/images/halosight.sif", dry_app.stdout)
+
+        # --dry-run in local binary mode with explicit port (loopback bind -> ProxyJump tunnel)
+        dry_bin = subprocess.run(
+            [
+                str(script),
+                "--dry-run",
+                "--binary",
+                "/usr/local/bin/cgs-server",
+                "--port",
+                "19876",
+                "--login-host",
+                "perlmutter.nersc.gov",
+                "--user",
+                "astrouser",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(dry_bin.returncode, 0, f"Local binary dry-run failed: {dry_bin.stderr}")
+        self.assertIn(
+            "ssh -N -L 19876:127.0.0.1:19876 -J astrouser@perlmutter.nersc.gov astrouser@c042",
+            dry_bin.stdout,
+        )
+        self.assertIn("CGS_BIND=127.0.0.1:19876", dry_bin.stdout)
+
+        # --dry-run with non-loopback bind (direct login-host -> compute-node tunnel)
+        dry_net = subprocess.run(
+            [
+                str(script),
+                "--dry-run",
+                "--binary",
+                "/usr/local/bin/cgs-server",
+                "--bind",
+                "0.0.0.0",
+                "--port",
+                "19877",
+                "--login-host",
+                "perlmutter.nersc.gov",
+                "--user",
+                "astrouser",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(dry_net.returncode, 0, f"Non-loopback dry-run failed: {dry_net.stderr}")
+        self.assertIn("ssh -N -L 19877:c042:19877 astrouser@perlmutter.nersc.gov", dry_net.stdout)
+        self.assertIn("CGS_BIND=0.0.0.0:19877", dry_net.stdout)
+
+    def test_deployment_doc_coverage_and_links(self) -> None:
+        doc = ROOT / "docs" / "DEPLOYMENT.md"
+        self.assertTrue(doc.is_file(), "Missing docs/DEPLOYMENT.md")
+        text = doc.read_text(encoding="utf-8")
+
+        for token in (
+            "docker build",
+            "docker run",
+            "/api/health",
+            "apptainer build",
+            "packaging/halosight.def",
+            "scripts/halosight-hpc",
+            "ASU Sol",
+            "NERSC Perlmutter",
+            "TACC Frontera",
+            "ssh -N -L",
+            "pip install",
+            "python/cgs_client",
+        ):
+            self.assertIn(token, text, f"Missing '{token}' in docs/DEPLOYMENT.md")
+
+        # Verify all relative markdown links in docs/DEPLOYMENT.md resolve
+        for link in re.findall(r"!?\[[^\]]*\]\(([^)\s]+)", text):
+            if link.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            clean = link.split("#", 1)[0].split("?", 1)[0].strip()
+            if clean:
+                target = (doc.parent / clean).resolve()
+                self.assertTrue(target.exists(), f"Broken link '{link}' in docs/DEPLOYMENT.md")
+
+    def test_cgs_client_pyproject_validity_and_version_parity(self) -> None:
+        pyproject_path = ROOT / "python" / "cgs_client" / "pyproject.toml"
+        self.assertTrue(pyproject_path.is_file(), "Missing python/cgs_client/pyproject.toml")
+        raw = pyproject_path.read_text(encoding="utf-8")
+
+        cargo_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        ws_ver_match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml)
+        self.assertIsNotNone(ws_ver_match)
+        ws_version = ws_ver_match.group(1)
+
+        if tomllib is not None:
+            data = tomllib.loads(raw)
+            self.assertEqual(data["build-system"]["build-backend"], "setuptools.build_meta")
+            self.assertEqual(data["project"]["name"], "cgs-client")
+            self.assertEqual(data["project"]["version"], ws_version)
+            self.assertIn("requires-python", data["project"])
+            self.assertIn("numpy", data["project"]["optional-dependencies"])
+        else:
+            self.assertIn('build-backend = "setuptools.build_meta"', raw)
+            self.assertIn('name = "cgs-client"', raw)
+            self.assertIn(f'version = "{ws_version}"', raw)
+
+        self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "__init__.py").is_file())
+        self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

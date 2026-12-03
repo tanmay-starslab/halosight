@@ -502,7 +502,7 @@ async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse
         (py_bin, script_path)
     })
     .await;
-    let (py_bin, Some(script_path)) = (match prep {
+    let (py_bin, script_path_opt) = match prep {
         Ok(v) => v,
         Err(_) => {
             return (
@@ -513,10 +513,11 @@ async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse
                 false,
             );
         }
-    }) else {
+    };
+    let Some(script_path) = script_path_opt else {
         return (
             fallback_status(
-                "python3",
+                &py_bin,
                 "Could not locate or materialize scripts/cgs_backends_probe.py".to_string(),
             ),
             false,

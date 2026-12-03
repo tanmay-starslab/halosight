@@ -230,6 +230,83 @@ export interface JobLogsResponse {
   tail_lines: number;
 }
 
+export interface DagSlurmSpecSummary {
+  partition: string;
+  cpus: number;
+  mem_gb: number;
+  gpus: number;
+  walltime: string;
+  toolkit: string;
+  nodes?: number | null;
+}
+
+export interface SlurmDagNodeEntry {
+  dagId: string;
+  dagName: string;
+  nodeId: string;
+  nodeLabel: string;
+  tool: string;
+  status: string;
+  slurmStatus: string;
+  slurmJobId: string | null;
+  slurmSpec: DagSlurmSpecSummary | null;
+  sbatchPreview: string | null;
+}
+
+export interface WorkflowDagSlurmProjection {
+  id: string;
+  name: string;
+  nodes: Array<{
+    id: string;
+    label: string;
+    tool: string;
+    status: string;
+    execution_target?: string;
+    slurm_spec?: DagSlurmSpecSummary | null;
+    slurm_job_id?: string | null;
+    slurm_status?: string | null;
+    output_artifact?: { payload?: Record<string, unknown> } | null;
+  }>;
+}
+
+export function extractSlurmDagNodes(
+  dags: ReadonlyArray<WorkflowDagSlurmProjection>,
+): SlurmDagNodeEntry[] {
+  const entries: SlurmDagNodeEntry[] = [];
+  for (const dag of dags) {
+    for (const node of dag.nodes ?? []) {
+      if (node.execution_target !== 'slurm' && !node.slurm_spec) continue;
+      const rawScript = node.output_artifact?.payload?.script;
+      entries.push({
+        dagId: dag.id,
+        dagName: dag.name,
+        nodeId: node.id,
+        nodeLabel: node.label,
+        tool: node.tool,
+        status: node.status,
+        slurmStatus: node.slurm_status ?? 'pending',
+        slurmJobId: node.slurm_job_id ?? null,
+        slurmSpec: node.slurm_spec ?? null,
+        sbatchPreview: typeof rawScript === 'string' && rawScript.trim() ? rawScript : null,
+      });
+    }
+  }
+  return entries;
+}
+
+export function formatDagSlurmResources(spec: DagSlurmSpecSummary | null): string {
+  if (!spec) return 'Slurm default allocation';
+  const parts = [
+    `partition ${spec.partition}`,
+    `${spec.nodes && spec.nodes > 0 ? spec.nodes : 1}N`,
+    `${spec.cpus} CPUs`,
+    `${spec.mem_gb} GB`,
+  ];
+  if (spec.gpus > 0) parts.push(`${spec.gpus} GPUs`);
+  if (spec.walltime) parts.push(spec.walltime);
+  return parts.join(', ');
+}
+
 export interface ClusterWorkbenchPanelOptions {
   apiBase?: string;
   fetchImpl?: typeof fetch;
@@ -359,6 +436,7 @@ export class ClusterWorkbenchPanel {
   private status: ClusterStatusResponse | null = null;
   private loadingStatus = false;
   private statusError = '';
+  private dagSlurmNodes: SlurmDagNodeEntry[] = [];
 
   private draft: SbatchFormDraft = createDefaultSbatchDraft('yt');
   private preview: SbatchPreviewResponse | null = null;
@@ -390,6 +468,10 @@ export class ClusterWorkbenchPanel {
 
   getActiveJobCount(): number {
     return this.status?.active_jobs.length ?? 0;
+  }
+
+  getSlurmDagNodes(): SlurmDagNodeEntry[] {
+    return this.dagSlurmNodes;
   }
 
   hasCurrentPreview(): boolean {
@@ -472,6 +554,20 @@ export class ClusterWorkbenchPanel {
         this.invalidatePreview();
       }
       this.onJobCountChange?.(data.active_jobs.length);
+      try {
+        const dagData = await this.fetchJson<{ dags?: WorkflowDagSlurmProjection[] }>(
+          '/api/orchestrator/dags',
+          undefined,
+          ctrl.signal,
+        );
+        if (!ctrl.signal.aborted) {
+          this.dagSlurmNodes = Array.isArray(dagData.dags)
+            ? extractSlurmDagNodes(dagData.dags)
+            : [];
+        }
+      } catch {
+        // Non-fatal: Cluster Workbench remains fully functional even if orchestrator DAGs are empty/unavailable.
+      }
     } catch (err) {
       if (ctrl.signal.aborted) return;
       this.statusError = err instanceof Error ? err.message : String(err);
@@ -627,6 +723,7 @@ export class ClusterWorkbenchPanel {
     wrap.append(
       this.buildStatusSection(),
       this.buildQueueAndPartitionsSection(),
+      this.buildDagSlurmJobsSection(),
       this.buildSbatchBuilderSection(),
       this.buildLogViewerSection(),
     );
@@ -838,6 +935,68 @@ export class ClusterWorkbenchPanel {
 
     grid.append(queueCard, partCard);
     return grid;
+  }
+
+  private buildDagSlurmJobsSection(): HTMLElement {
+    const card = document.createElement('section');
+    card.className = 'agent-ws-card cluster-wb-card';
+    card.setAttribute('aria-label', 'Cluster-Targeted Orchestrator DAG Nodes');
+    card.setAttribute('data-cluster-dag-nodes', '');
+
+    const items = this.dagSlurmNodes;
+    const bodyHtml =
+      items.length === 0
+        ? '<div class="cluster-wb-empty">No Slurm-targeted Astro-Orca DAG nodes instantiated yet. Instantiate a pipeline with Slurm nodes in the Orchestrator DAG tab to inspect its sbatch preview and cluster status here.</div>'
+        : `<div class="cluster-wb-dag-list">
+            ${items
+              .map(
+                (item) => `
+                  <div class="cluster-wb-dag-item" data-cluster-dag-node="${escapeHtml(item.dagId)}:${escapeHtml(item.nodeId)}">
+                    <div class="agent-ws-section-head">
+                      <div class="cluster-wb-head-group">
+                        <span class="cluster-wb-pill is-slurm" data-cluster-target-badge="slurm">Slurm</span>
+                        <strong>${escapeHtml(item.nodeLabel)}</strong>
+                        <span class="cluster-wb-muted">(${escapeHtml(item.dagName)})</span>
+                      </div>
+                      <div class="cluster-wb-head-group">
+                        <span class="cluster-wb-state-badge">${escapeHtml(item.slurmStatus)}</span>
+                        ${
+                          item.slurmJobId
+                            ? `<button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-dag-job="${escapeHtml(item.slurmJobId)}" data-tooltip="Tail stdout and stderr logs for DAG Slurm job ${escapeHtml(item.slurmJobId)}">Tail Job ${escapeHtml(item.slurmJobId)}</button>`
+                            : ''
+                        }
+                      </div>
+                    </div>
+                    <div class="cluster-wb-muted" data-cluster-dag-resources>${escapeHtml(formatDagSlurmResources(item.slurmSpec))}</div>
+                    ${
+                      item.sbatchPreview && item.status === 'pending_approval'
+                        ? `<details class="cluster-wb-dag-preview" open>
+                            <summary>Pending Approval Gate: sbatch Script Preview</summary>
+                            <pre class="cluster-wb-code" data-cluster-dag-sbatch-preview><code>${escapeHtml(item.sbatchPreview)}</code></pre>
+                          </details>`
+                        : ''
+                    }
+                  </div>
+                `,
+              )
+              .join('')}
+          </div>`;
+
+    card.innerHTML = `
+      <div class="agent-ws-section-head">
+        <h4>Orchestrator DAG Slurm Pipelines (${items.length})</h4>
+      </div>
+      ${bodyHtml}
+    `;
+
+    card.querySelectorAll<HTMLButtonElement>('[data-cluster-tail-dag-job]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const jid = btn.getAttribute('data-cluster-tail-dag-job') ?? '';
+        void this.loadJobLogs(jid);
+      });
+    });
+
+    return card;
   }
 
   private buildSbatchBuilderSection(): HTMLElement {

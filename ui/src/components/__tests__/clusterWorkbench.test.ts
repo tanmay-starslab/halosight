@@ -8,6 +8,8 @@ import {
   buildSbatchPreviewPayload,
   buildSbatchSubmitPayload,
   createDefaultSbatchDraft,
+  extractSlurmDagNodes,
+  formatDagSlurmResources,
   formatRamGb,
   validateSbatchFormDraft,
   type ClusterStatusResponse,
@@ -218,6 +220,91 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
 
     await panel.loadJobLogs('501234');
     assert.ok(calls.some((c) => c.url.includes('/api/cluster/jobs/501234/logs')));
+    panel.destroy();
+  });
+
+  it('extracts and formats Phase C4 Slurm-targeted Astro-Orca DAG nodes with sbatch preview', async () => {
+    const dags = [
+      {
+        id: 'dag-0009',
+        name: 'JWST High-z SED Pipeline',
+        nodes: [
+          {
+            id: 'msaexp',
+            label: 'msaexp Extraction',
+            tool: 'msaexp',
+            status: 'completed',
+            execution_target: 'local',
+          },
+          {
+            id: 'prospector-posterior',
+            label: 'Prospector Posterior',
+            tool: 'prospector',
+            status: 'pending_approval',
+            execution_target: 'slurm',
+            slurm_status: 'preview_ready',
+            slurm_job_id: null,
+            slurm_spec: {
+              partition: 'public',
+              cpus: 16,
+              mem_gb: 48,
+              gpus: 0,
+              walltime: '08:00:00',
+              toolkit: 'prospector',
+              nodes: 1,
+            },
+            output_artifact: {
+              payload: {
+                script: '#!/usr/bin/env bash\n#SBATCH --partition=public\n',
+              },
+            },
+          },
+        ],
+      },
+    ];
+
+    const extracted = extractSlurmDagNodes(dags);
+    assert.equal(extracted.length, 1);
+    assert.equal(extracted[0].nodeId, 'prospector-posterior');
+    assert.equal(extracted[0].slurmStatus, 'preview_ready');
+    assert.ok(extracted[0].sbatchPreview?.includes('#SBATCH --partition=public'));
+    assert.equal(
+      formatDagSlurmResources(extracted[0].slurmSpec),
+      'partition public, 1N, 16 CPUs, 48 GB, 08:00:00',
+    );
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/cluster/status')) {
+        return new Response(
+          JSON.stringify({
+            slurm_available: false,
+            binaries: { squeue: false, sinfo: false, sacct: false, sbatch: false },
+            hostname: 'workstation',
+            cpu_cores: 8,
+            ram_total_mb: 32768,
+            ram_available_mb: 16384,
+            workspace_jobs_dir: '/tmp/slurm_jobs',
+            partitions: [],
+            active_jobs: [],
+            warnings: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/api/orchestrator/dags')) {
+        return new Response(JSON.stringify({ dags }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const panel = new ClusterWorkbenchPanel({
+      apiBase: 'http://127.0.0.1:8790',
+      fetchImpl,
+    });
+    await panel.refreshStatus();
+    assert.equal(panel.getSlurmDagNodes().length, 1);
+    assert.equal(panel.getSlurmDagNodes()[0].dagId, 'dag-0009');
     panel.destroy();
   });
 });

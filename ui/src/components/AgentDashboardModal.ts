@@ -18,6 +18,7 @@ import {
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
+import { WorkerSupervisorPanel } from './WorkerSupervisorPanel';
 import {
   TerminalWorkbenchDrawer,
   TerminalWorkbenchPanel,
@@ -26,6 +27,7 @@ import {
 export type AgentDashboardTab =
   | 'tasks'
   | 'orchestrator'
+  | 'workers'
   | 'artifacts'
   | 'skills'
   | 'automations'
@@ -473,6 +475,7 @@ export function filterAgentManifest(
 export const AGENT_DASHBOARD_TABS: ReadonlyArray<{ id: AgentDashboardTab; label: string }> = [
   { id: 'tasks', label: 'Tasks' },
   { id: 'orchestrator', label: 'Orchestrator DAG' },
+  { id: 'workers', label: 'Workers' },
   { id: 'artifacts', label: 'Artifacts' },
   { id: 'skills', label: 'Skills' },
   { id: 'automations', label: 'Automations' },
@@ -790,6 +793,8 @@ export class AgentDashboardModal {
   private clusterPanel: ClusterWorkbenchPanel;
   private clusterJobCount = 0;
   private readonly orcaPanel: AstroOrcaPanel;
+  private readonly workerPanel: WorkerSupervisorPanel;
+  private activeWorkerCount = 0;
 
   constructor(options: AgentDashboardModalOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
@@ -803,6 +808,17 @@ export class AgentDashboardModal {
       onNotify: this.onNotify,
       onDagCountChange: () => {
         if (this.openState) this.renderNav();
+      },
+    });
+    this.workerPanel = new WorkerSupervisorPanel({
+      apiBase: this.apiBase,
+      fetchFn: this.fetchImpl,
+      onStatusToast: this.onNotify,
+      onWorkerCountChange: (count) => {
+        this.activeWorkerCount = count;
+        if (this.openState && !this.destroyed) {
+          this.renderNav();
+        }
       },
     });
     this.getToolAllowlist =
@@ -1060,6 +1076,7 @@ export class AgentDashboardModal {
     if (!this.openState) return;
     this.openState = false;
     this.orcaPanel?.unmount();
+    this.workerPanel?.unmount();
     this.abortActiveRequests();
     this.refreshSeq += 1;
     this.el.hidden = true;
@@ -1077,6 +1094,7 @@ export class AgentDashboardModal {
     this.destroyed = true;
     this.openState = false;
     this.orcaPanel?.unmount();
+    this.workerPanel?.destroy();
     this.abortActiveRequests();
     this.clusterPanel?.destroy();
     this.refreshSeq += 1;
@@ -1198,6 +1216,8 @@ export class AgentDashboardModal {
         return this.tasks.length;
       case 'orchestrator':
         return this.orcaPanel.getDagCount();
+      case 'workers':
+        return this.activeWorkerCount;
       case 'artifacts':
         return this.artifacts.length;
       case 'skills':
@@ -1286,6 +1306,9 @@ export class AgentDashboardModal {
     if (this.activeTab !== 'orchestrator') {
       this.orcaPanel?.unmount();
     }
+    if (this.activeTab !== 'workers') {
+      this.workerPanel?.unmount();
+    }
     if (this.activeTab !== 'terminal') {
       this.terminalPanel?.pausePolling();
     }
@@ -1299,6 +1322,9 @@ export class AgentDashboardModal {
         break;
       case 'orchestrator':
         this.orcaPanel.mount(this.bodyEl);
+        break;
+      case 'workers':
+        this.workerPanel.mount(this.bodyEl);
         break;
       case 'artifacts':
         this.renderArtifactsPane();

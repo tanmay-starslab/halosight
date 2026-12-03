@@ -24,6 +24,9 @@ use std::sync::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::slurm_cluster::{
+    self, SbatchPreviewRequest, SlurmClusterState, SlurmDispatchOutcome, SUPPORTED_TOOLKITS,
+};
 use crate::AppState;
 
 const MAX_DAGS_STORED: usize = 64;
@@ -141,6 +144,62 @@ impl<'de> Deserialize<'de> for SharedArtifact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionTarget {
+    #[default]
+    Local,
+    Slurm,
+}
+
+fn default_slurm_partition() -> String {
+    "public".to_string()
+}
+
+fn default_slurm_cpus() -> u32 {
+    8
+}
+
+fn default_slurm_mem_gb() -> u32 {
+    32
+}
+
+fn default_slurm_walltime() -> String {
+    "02:00:00".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlurmJobSpec {
+    #[serde(default = "default_slurm_partition")]
+    pub partition: String,
+    #[serde(default = "default_slurm_cpus", alias = "cpus_per_task")]
+    pub cpus: u32,
+    #[serde(default = "default_slurm_mem_gb")]
+    pub mem_gb: u32,
+    #[serde(default)]
+    pub gpus: u32,
+    #[serde(default = "default_slurm_walltime")]
+    pub walltime: String,
+    #[serde(default)]
+    pub toolkit: String,
+    #[serde(default)]
+    pub nodes: Option<u32>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub gpu_type: Option<String>,
+    #[serde(default)]
+    pub job_name: Option<String>,
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub input_path: Option<String>,
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub python_command: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DagNode {
     pub id: String,
@@ -152,6 +211,16 @@ pub struct DagNode {
     pub description: String,
     #[serde(default)]
     pub params: Value,
+    #[serde(default)]
+    pub execution_target: ExecutionTarget,
+    #[serde(default)]
+    pub slurm_spec: Option<SlurmJobSpec>,
+    #[serde(default)]
+    pub slurm_job_id: Option<String>,
+    #[serde(default)]
+    pub slurm_status: Option<String>,
+    #[serde(default)]
+    pub slurm_script_path: Option<String>,
     pub status: NodeStatus,
     pub worker_state: WorkerState,
     #[serde(default)]
@@ -213,6 +282,10 @@ pub struct DagTemplateNodeSpec {
     pub description: String,
     #[serde(default)]
     pub params: Value,
+    #[serde(default)]
+    pub execution_target: ExecutionTarget,
+    #[serde(default)]
+    pub slurm_spec: Option<SlurmJobSpec>,
     #[serde(default)]
     pub approval_gate: Option<ApprovalGateSpec>,
 }
@@ -436,6 +509,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "redshift": 0.25,
                         "fields": ["temperature", "H_nuclei_density", "metallicity", "los_velocity"]
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
                 DagTemplateNodeSpec {
@@ -449,6 +524,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "snr": 25.0,
                         "ions": ["H I", "O VI", "C IV", "Si III"]
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
                 DagTemplateNodeSpec {
@@ -461,6 +538,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "max_components": 4,
                         "tie_kinematics": true
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: Some(ApprovalGateSpec {
                         required: true,
                         prompt: "Review VoigtFit component count, column densities, and Doppler b-parameters before running CLOUDY photoionization inversion.".to_string(),
@@ -477,6 +556,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "log_nH_grid": [-5.0, -1.0],
                         "metallicity_prior": [-2.5, 0.5]
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
                 DagTemplateNodeSpec {
@@ -489,6 +570,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "journal_preset": "ApJ-2col",
                         "format": "pdf+png"
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
             ],
@@ -536,6 +619,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "grating": "PRISM/CLEAR",
                         "z_init": 7.42
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
                 DagTemplateNodeSpec {
@@ -548,6 +633,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "filter": "F444W",
                         "lines": ["OIII-5007", "Hbeta"]
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
                 DagTemplateNodeSpec {
@@ -561,6 +648,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "dust_law": "Calzetti",
                         "nebular": true
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: Some(ApprovalGateSpec {
                         required: true,
                         prompt: "Verify spectroscopic redshift, dust attenuation law, and nebular line flux calibration before launching Prospector posterior sampling.".to_string(),
@@ -571,12 +660,32 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                     label: "Prospector Posterior".to_string(),
                     tool: "prospector".to_string(),
                     role: "Bayesian SFH Sampler".to_string(),
-                    description: "Run nested sampling over non-parametric star formation history, stellar mass, dust optical depth, and ionization parameter.".to_string(),
+                    description: "Run nested sampling over non-parametric star formation history, stellar mass, dust optical depth, and ionization parameter on Slurm HPC.".to_string(),
                     params: json!({
                         "sampler": "dynesty",
                         "sfh_bins": 6
                     }),
-                    approval_gate: None,
+                    execution_target: ExecutionTarget::Slurm,
+                    slurm_spec: Some(SlurmJobSpec {
+                        partition: "public".to_string(),
+                        cpus: 16,
+                        mem_gb: 48,
+                        gpus: 0,
+                        walltime: "08:00:00".to_string(),
+                        toolkit: "prospector".to_string(),
+                        nodes: Some(1),
+                        account: None,
+                        gpu_type: None,
+                        job_name: Some("hs_prospector_posterior".to_string()),
+                        output_dir: None,
+                        input_path: Some("run_prospector.py".to_string()),
+                        extra_args: None,
+                        python_command: None,
+                    }),
+                    approval_gate: Some(ApprovalGateSpec {
+                        required: true,
+                        prompt: "Review validated Prospector sbatch script and HPC resource allocation (16 CPUs, 48 GB RAM, 08:00:00) before dispatching to Slurm.".to_string(),
+                    }),
                 },
             ],
             edges: vec![
@@ -619,6 +728,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "concentration": 12.0,
                         "disk_mass_msun": 5.5e10
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
                 DagTemplateNodeSpec {
@@ -632,6 +743,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "integration_gyr": 3.5,
                         "n_particles": 4000
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: Some(ApprovalGateSpec {
                         required: true,
                         prompt: "Confirm stream track geometry and progenitor mass before comparing subhalo encounter rates with halox HMF.".to_string(),
@@ -647,6 +760,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                         "hmf_model": "Tinker08",
                         "wdm_mass_kev": 3.5
                     }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
                     approval_gate: None,
                 },
             ],
@@ -666,18 +781,137 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
     ]
 }
 
+fn sanitize_slurm_job_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+    let trimmed = out.trim_start_matches('-');
+    if trimmed.is_empty() {
+        "halosight_dag_job".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn default_slurm_spec_for_tool(tool: &str) -> SlurmJobSpec {
+    let normalized = tool.trim().to_ascii_lowercase();
+    let (toolkit, python_command) = if SUPPORTED_TOOLKITS.contains(&normalized.as_str()) {
+        (normalized, None)
+    } else {
+        let safe_tool = sanitize_slurm_job_name(tool);
+        (
+            "custom_python".to_string(),
+            Some(format!("-m halosight_worker --tool {safe_tool}")),
+        )
+    };
+    SlurmJobSpec {
+        partition: default_slurm_partition(),
+        cpus: default_slurm_cpus(),
+        mem_gb: default_slurm_mem_gb(),
+        gpus: 0,
+        walltime: default_slurm_walltime(),
+        toolkit,
+        nodes: Some(1),
+        account: None,
+        gpu_type: None,
+        job_name: None,
+        output_dir: None,
+        input_path: None,
+        extra_args: None,
+        python_command,
+    }
+}
+
+pub fn build_sbatch_request_for_node(dag_id: &str, node: &DagNode) -> SbatchPreviewRequest {
+    let fallback = default_slurm_spec_for_tool(&node.tool);
+    let spec = node.slurm_spec.as_ref().unwrap_or(&fallback);
+    let toolkit_raw = spec.toolkit.trim();
+    let (toolkit, python_command) = if toolkit_raw.is_empty() {
+        (
+            fallback.toolkit.clone(),
+            spec.python_command
+                .clone()
+                .or_else(|| fallback.python_command.clone()),
+        )
+    } else {
+        (toolkit_raw.to_string(), spec.python_command.clone())
+    };
+    let job_name = spec
+        .job_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| sanitize_slurm_job_name(&format!("hs_{dag_id}_{}", node.id)));
+
+    SbatchPreviewRequest {
+        toolkit,
+        job_name: Some(job_name),
+        partition: Some(spec.partition.clone()),
+        account: spec.account.clone(),
+        nodes: spec.nodes.or(Some(1)),
+        cpus_per_task: Some(spec.cpus),
+        mem_gb: Some(spec.mem_gb),
+        gpus: Some(spec.gpus),
+        gpu_type: spec.gpu_type.clone(),
+        walltime: Some(spec.walltime.clone()),
+        output_dir: spec.output_dir.clone(),
+        input_path: spec.input_path.clone(),
+        extra_args: spec.extra_args.clone(),
+        python_command,
+    }
+}
+
 fn build_nodes_from_specs(specs: Vec<DagTemplateNodeSpec>) -> Vec<DagNode> {
     specs
         .into_iter()
         .map(|spec| {
-            let approval_gate = spec.approval_gate.map(|g| ApprovalGate {
-                required: g.required,
-                prompt: g.prompt,
-                status: ApprovalDecision::Pending,
-                decided_by: None,
-                decided_at_ms: None,
-                note: None,
-            });
+            let execution_target = spec.execution_target;
+            let slurm_spec = match execution_target {
+                ExecutionTarget::Slurm => {
+                    let mut s = spec
+                        .slurm_spec
+                        .unwrap_or_else(|| default_slurm_spec_for_tool(&spec.tool));
+                    if s.toolkit.trim().is_empty() {
+                        let def = default_slurm_spec_for_tool(&spec.tool);
+                        s.toolkit = def.toolkit;
+                        if s.python_command.is_none() {
+                            s.python_command = def.python_command;
+                        }
+                    }
+                    Some(s)
+                }
+                ExecutionTarget::Local => spec.slurm_spec,
+            };
+
+            let approval_gate = match spec.approval_gate {
+                Some(g) => Some(ApprovalGate {
+                    required: g.required,
+                    prompt: g.prompt,
+                    status: ApprovalDecision::Pending,
+                    decided_by: None,
+                    decided_at_ms: None,
+                    note: None,
+                }),
+                None if execution_target == ExecutionTarget::Slurm => Some(ApprovalGate {
+                    required: true,
+                    prompt: "Review validated Slurm sbatch script and cluster resource allocation before submitting to HPC.".to_string(),
+                    status: ApprovalDecision::Pending,
+                    decided_by: None,
+                    decided_at_ms: None,
+                    note: None,
+                }),
+                None => None,
+            };
+
             DagNode {
                 id: spec.id.trim().to_string(),
                 label: if spec.label.trim().is_empty() {
@@ -697,6 +931,11 @@ fn build_nodes_from_specs(specs: Vec<DagTemplateNodeSpec>) -> Vec<DagNode> {
                 } else {
                     spec.params
                 },
+                execution_target,
+                slurm_spec,
+                slurm_job_id: None,
+                slurm_status: None,
+                slurm_script_path: None,
                 status: NodeStatus::Pending,
                 worker_state: WorkerState::Idle,
                 approval_gate,
@@ -930,6 +1169,13 @@ fn synthesize_node_artifact(
 /// Advance a DAG as far as possible across ready nodes, pausing at any unapproved
 /// human-in-the-loop approval gate.
 pub fn advance_dag(dag: &mut WorkflowDag) {
+    let default_dir = std::env::temp_dir().join("halosight_slurm_jobs");
+    advance_dag_with_slurm_dir(dag, &default_dir);
+}
+
+/// Advance a DAG using `slurm_jobs_dir` for validating and rendering `sbatch` previews
+/// on Slurm-targeted nodes.
+pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::path::Path) {
     if matches!(dag.status, WorkerState::Cancelled | WorkerState::Failed) {
         dag.ready_nodes.clear();
         return;
@@ -967,16 +1213,106 @@ pub fn advance_dag(dag: &mut WorkflowDag) {
             };
 
             let ts = now_ms();
-            let needs_approval = dag.nodes[node_idx]
-                .approval_gate
-                .as_ref()
-                .is_some_and(|g| g.required && g.status == ApprovalDecision::Pending);
+            let is_slurm = dag.nodes[node_idx].execution_target == ExecutionTarget::Slurm;
+            let needs_approval = is_slurm
+                || dag.nodes[node_idx]
+                    .approval_gate
+                    .as_ref()
+                    .is_some_and(|g| g.required && g.status == ApprovalDecision::Pending);
 
             if needs_approval {
                 let dag_id_clone = dag.id.clone();
                 let node = &mut dag.nodes[node_idx];
                 node.started_at_ms = Some(ts);
                 node.input_artifacts = upstream_artifacts.clone();
+
+                if is_slurm {
+                    let sbatch_req = build_sbatch_request_for_node(&dag_id_clone, node);
+                    match slurm_cluster::preview_sbatch_for_spec(&sbatch_req, slurm_jobs_dir) {
+                        Ok(preview) => {
+                            let upstream_art_ids: Vec<&str> =
+                                upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
+                            let summary = format!(
+                                "Validated Slurm sbatch preview for {} ({}N, {} CPUs, {} GB, {}, partition={}).",
+                                preview.toolkit,
+                                preview.nodes,
+                                preview.cpus_per_task,
+                                preview.mem_gb,
+                                preview.walltime,
+                                preview.partition
+                            );
+                            let artifact = SharedArtifact::new(NodeArtifact {
+                                id: format!("art-{dag_id_clone}-{}-sbatch", node.id),
+                                node_id: node.id.clone(),
+                                name: preview.script_filename.clone(),
+                                kind: "slurm_sbatch_preview".to_string(),
+                                mime_type: "text/x-shellscript".to_string(),
+                                summary: summary.clone(),
+                                payload: json!({
+                                    "execution_target": "slurm",
+                                    "slurm_status": "preview_ready",
+                                    "toolkit": preview.toolkit,
+                                    "job_name": preview.job_name,
+                                    "partition": preview.partition,
+                                    "nodes": preview.nodes,
+                                    "cpus": preview.cpus_per_task,
+                                    "cpus_per_task": preview.cpus_per_task,
+                                    "mem_gb": preview.mem_gb,
+                                    "gpus": preview.gpus,
+                                    "walltime": preview.walltime,
+                                    "output_dir": preview.output_dir,
+                                    "script_filename": preview.script_filename,
+                                    "estimated_command": preview.estimated_command,
+                                    "warnings": preview.warnings,
+                                    "script": preview.script,
+                                    "upstream_artifacts": upstream_art_ids,
+                                }),
+                                produced_at_ms: ts,
+                            });
+                            node.output_artifact = Some(artifact);
+                            node.slurm_status = Some("preview_ready".to_string());
+                            node.status = NodeStatus::PendingApproval;
+                            node.worker_state = WorkerState::WaitingApproval;
+                            let prompt = node
+                                .approval_gate
+                                .as_ref()
+                                .map(|g| g.prompt.clone())
+                                .unwrap_or_else(|| {
+                                    "Review validated Slurm sbatch script before dispatch."
+                                        .to_string()
+                                });
+                            push_execution_log(
+                                dag,
+                                ExecutionLogEntry {
+                                    timestamp_ms: ts,
+                                    node_id: Some(node_id.clone()),
+                                    event: "pending_approval".to_string(),
+                                    message: format!(
+                                        "Generated validated Slurm sbatch preview ({summary}). Paused at approval gate: {prompt}"
+                                    ),
+                                },
+                            );
+                        }
+                        Err(err_msg) => {
+                            node.slurm_status = Some("invalid_spec".to_string());
+                            node.status = NodeStatus::Failed;
+                            node.worker_state = WorkerState::Failed;
+                            node.error = Some(err_msg.clone());
+                            push_execution_log(
+                                dag,
+                                ExecutionLogEntry {
+                                    timestamp_ms: ts,
+                                    node_id: Some(node_id.clone()),
+                                    event: "slurm_spec_invalid".to_string(),
+                                    message: format!("Slurm sbatch validation failed: {err_msg}"),
+                                },
+                            );
+                        }
+                    }
+                    made_progress = true;
+                    continue;
+                }
+
                 let artifact =
                     synthesize_node_artifact(&dag_id_clone, node, &upstream_artifacts, ts);
                 let summary = artifact.summary.clone();
@@ -1003,7 +1339,7 @@ pub fn advance_dag(dag: &mut WorkflowDag) {
                 continue;
             }
 
-            // Execute node and produce handoff artifact.
+            // Execute local node and produce handoff artifact.
             let dag_id_clone = dag.id.clone();
             let node = &mut dag.nodes[node_idx];
             node.status = NodeStatus::Running;
@@ -1259,6 +1595,27 @@ impl AgentOrchestratorState {
             (StatusCode::BAD_REQUEST, body)
         })?;
 
+        // Validate Slurm job specifications up front so shell injection or invalid
+        // resource requests are rejected before the DAG is created.
+        let validation_jobs_dir = std::env::temp_dir().join("halosight_slurm_jobs");
+        for node in &nodes {
+            if node.execution_target == ExecutionTarget::Slurm {
+                let sbatch_req = build_sbatch_request_for_node("validate", node);
+                if let Err(err_msg) =
+                    slurm_cluster::preview_sbatch_for_spec(&sbatch_req, &validation_jobs_dir)
+                {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "error": format!("Invalid Slurm spec on node '{}': {err_msg}", node.id),
+                            "code": "INVALID_SLURM_SPEC",
+                            "node_id": node.id,
+                        }),
+                    ));
+                }
+            }
+        }
+
         let ts = now_ms();
         let id = self.next_id();
 
@@ -1308,6 +1665,15 @@ impl AgentOrchestratorState {
     }
 
     pub fn run_dag(&self, dag_id: &str) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let default_dir = std::env::temp_dir().join("halosight_slurm_jobs");
+        self.run_dag_with_slurm_dir(dag_id, &default_dir)
+    }
+
+    pub fn run_dag_with_slurm_dir(
+        &self,
+        dag_id: &str,
+        slurm_jobs_dir: &std::path::Path,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
         let mut guard = self.dags.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1341,7 +1707,7 @@ impl AgentOrchestratorState {
         }
 
         if dag.status != WorkerState::Completed {
-            advance_dag(dag);
+            advance_dag_with_slurm_dir(dag, slurm_jobs_dir);
         }
         Ok(dag.clone())
     }
@@ -1533,6 +1899,484 @@ impl AgentOrchestratorState {
         Ok(dag.clone())
     }
 
+    /// Approve or reject a DAG node, atomically reserving Slurm-targeted nodes before
+    /// dispatching through `slurm_cluster::dispatch_sbatch_spec` without holding state
+    /// locks across `.await`.
+    pub async fn approve_node_with_slurm(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        req: ApproveNodeRequest,
+        slurm_cluster: &SlurmClusterState,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let reserve_ts = now_ms();
+        let pending_slurm_req: Option<SbatchPreviewRequest> = {
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            if dag.status == WorkerState::Cancelled {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' has been cancelled."),
+                        "code": "DAG_CANCELLED"
+                    }),
+                ));
+            }
+            if dag.status == WorkerState::Failed {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' has failed and cannot be approved."),
+                        "code": "DAG_FAILED"
+                    }),
+                ));
+            }
+            let Some(node_idx) = dag.nodes.iter().position(|n| n.id == node_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Node '{node_id}' not found in DAG '{dag_id}'.") }),
+                ));
+            };
+            if dag.nodes[node_idx].status != NodeStatus::PendingApproval {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Node '{node_id}' is not waiting for approval."),
+                        "code": "NODE_NOT_PENDING_APPROVAL"
+                    }),
+                ));
+            }
+            if req.approved && dag.nodes[node_idx].execution_target == ExecutionTarget::Slurm {
+                let sbatch_req = build_sbatch_request_for_node(dag_id, &dag.nodes[node_idx]);
+                // Atomically reserve the node before releasing the lock so concurrent
+                // approval requests cannot submit duplicate sbatch jobs.
+                let node = &mut dag.nodes[node_idx];
+                node.status = NodeStatus::Running;
+                node.worker_state = WorkerState::Running;
+                node.slurm_status = Some("submitting".to_string());
+                if node.started_at_ms.is_none() {
+                    node.started_at_ms = Some(reserve_ts);
+                }
+                dag.status = WorkerState::Running;
+                dag.worker_state = WorkerState::Running;
+                dag.updated_at_ms = reserve_ts;
+                Some(sbatch_req)
+            } else {
+                None
+            }
+        };
+
+        let Some(sbatch_req) = pending_slurm_req else {
+            return self.approve_node(dag_id, node_id, req);
+        };
+
+        // Dispatch outside the RwLock guard so async sbatch submission does not block readers.
+        let outcome = slurm_cluster::dispatch_sbatch_spec(slurm_cluster, &sbatch_req).await;
+
+        let mut guard = self.dags.write().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "Orchestrator state lock poisoned." }),
+            )
+        })?;
+        let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+            ));
+        };
+        if dag.status == WorkerState::Cancelled {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("Workflow DAG '{dag_id}' has been cancelled."),
+                    "code": "DAG_CANCELLED"
+                }),
+            ));
+        }
+        let Some(node_idx) = dag.nodes.iter().position(|n| n.id == node_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("Node '{node_id}' not found in DAG '{dag_id}'.") }),
+            ));
+        };
+        if dag.nodes[node_idx].status != NodeStatus::Running {
+            return Err((
+                StatusCode::CONFLICT,
+                json!({
+                    "error": format!("Node '{node_id}' is no longer reserved for Slurm submission."),
+                    "code": "NODE_NOT_PENDING_APPROVAL"
+                }),
+            ));
+        }
+
+        let ts = now_ms();
+        let decided_by = req
+            .decided_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("astronomer")
+            .to_string();
+
+        let dag_id_clone = dag.id.clone();
+        let node = &mut dag.nodes[node_idx];
+        if let Some(gate) = node.approval_gate.as_mut() {
+            gate.status = ApprovalDecision::Approved;
+            gate.decided_by = Some(decided_by.clone());
+            gate.decided_at_ms = Some(ts);
+            gate.note = req.note.clone();
+        }
+        if node.started_at_ms.is_none() {
+            node.started_at_ms = Some(ts);
+        }
+        let upstream_ids: Vec<String> = node
+            .input_artifacts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        let node_label = node.label.clone();
+
+        match outcome {
+            SlurmDispatchOutcome::Submitted(resp) => {
+                node.slurm_job_id = Some(resp.job_id.clone());
+                node.slurm_status = Some("submitted".to_string());
+                node.slurm_script_path = Some(resp.script_path.clone());
+                node.output_artifact = Some(SharedArtifact::new(NodeArtifact {
+                    id: format!("art-{dag_id_clone}-{}-slurm-{}", node.id, resp.job_id),
+                    node_id: node.id.clone(),
+                    name: format!("{}-slurm-{}.json", node.id, resp.job_id),
+                    kind: "slurm_job_submission".to_string(),
+                    mime_type: "application/json".to_string(),
+                    summary: format!(
+                        "Submitted Slurm job {} ({}) via sbatch; awaiting terminal completion.",
+                        resp.job_id, resp.job_name
+                    ),
+                    payload: json!({
+                        "execution_target": "slurm",
+                        "slurm_available": true,
+                        "slurm_status": "submitted",
+                        "slurm_job_id": resp.job_id,
+                        "job_name": resp.job_name,
+                        "toolkit": resp.toolkit,
+                        "script_path": resp.script_path,
+                        "log_path": resp.log_path,
+                        "err_path": resp.err_path,
+                        "script": resp.script,
+                        "upstream_artifacts": upstream_ids,
+                    }),
+                    produced_at_ms: ts,
+                }));
+                // Keep the node running until Slurm accounting confirms terminal completion;
+                // downstream dependents must not execute while the HPC job is queued/running.
+                node.status = NodeStatus::Running;
+                node.worker_state = WorkerState::Running;
+                node.completed_at_ms = None;
+                let job_id_log = resp.job_id.clone();
+                dag.status = WorkerState::Running;
+                dag.worker_state = WorkerState::Running;
+                dag.ready_nodes = compute_ready_nodes(dag);
+                dag.updated_at_ms = ts;
+                push_execution_log(
+                    dag,
+                    ExecutionLogEntry {
+                        timestamp_ms: ts,
+                        node_id: Some(node_id.to_string()),
+                        event: "slurm_submitted".to_string(),
+                        message: format!(
+                            "Approval gate for '{node_label}' approved by {decided_by}; dispatched Slurm job {job_id_log} (awaiting completion)."
+                        ),
+                    },
+                );
+            }
+            SlurmDispatchOutcome::SlurmUnavailable {
+                preview,
+                script_path,
+                reason,
+            } => {
+                node.slurm_job_id = None;
+                node.slurm_status = Some("slurm_unavailable".to_string());
+                node.slurm_script_path = script_path.clone();
+                node.output_artifact = Some(SharedArtifact::new(NodeArtifact {
+                    id: format!("art-{dag_id_clone}-{}-sbatch-ready", node.id),
+                    node_id: node.id.clone(),
+                    name: preview.script_filename.clone(),
+                    kind: "slurm_script_ready".to_string(),
+                    mime_type: "text/x-shellscript".to_string(),
+                    summary: format!(
+                        "Slurm unavailable on this host; ready-to-run script {} prepared ({} CPUs, {} GB, {}).",
+                        preview.script_filename, preview.cpus_per_task, preview.mem_gb, preview.walltime
+                    ),
+                    payload: json!({
+                        "execution_target": "slurm",
+                        "slurm_available": false,
+                        "slurm_status": "slurm_unavailable",
+                        "reason": reason,
+                        "toolkit": preview.toolkit,
+                        "job_name": preview.job_name,
+                        "partition": preview.partition,
+                        "nodes": preview.nodes,
+                        "cpus": preview.cpus_per_task,
+                        "cpus_per_task": preview.cpus_per_task,
+                        "mem_gb": preview.mem_gb,
+                        "gpus": preview.gpus,
+                        "walltime": preview.walltime,
+                        "script_filename": preview.script_filename,
+                        "script_path": script_path,
+                        "estimated_command": preview.estimated_command,
+                        "warnings": preview.warnings,
+                        "script": preview.script,
+                        "upstream_artifacts": upstream_ids,
+                    }),
+                    produced_at_ms: ts,
+                }));
+                // Do not mark completed on an unavailable host: the script is prepared for
+                // external HPC submission, and downstream dependents must not advance yet.
+                node.status = NodeStatus::Running;
+                node.worker_state = WorkerState::Idle;
+                node.completed_at_ms = None;
+                dag.status = WorkerState::Idle;
+                dag.worker_state = WorkerState::Idle;
+                dag.ready_nodes = compute_ready_nodes(dag);
+                dag.updated_at_ms = ts;
+                push_execution_log(
+                    dag,
+                    ExecutionLogEntry {
+                        timestamp_ms: ts,
+                        node_id: Some(node_id.to_string()),
+                        event: "slurm_unavailable".to_string(),
+                        message: format!(
+                            "Approved '{node_label}' by {decided_by}; Slurm is unavailable on this host (status=slurm_unavailable). Ready-to-run sbatch script '{}' attached as artifact.",
+                            preview.script_filename
+                        ),
+                    },
+                );
+            }
+            SlurmDispatchOutcome::Failed { message, .. } => {
+                node.slurm_status = Some("submission_failed".to_string());
+                node.status = NodeStatus::Failed;
+                node.worker_state = WorkerState::Failed;
+                node.error = Some(message.clone());
+                dag.status = WorkerState::Failed;
+                dag.worker_state = WorkerState::Failed;
+                dag.ready_nodes.clear();
+                dag.updated_at_ms = ts;
+                push_execution_log(
+                    dag,
+                    ExecutionLogEntry {
+                        timestamp_ms: ts,
+                        node_id: Some(node_id.to_string()),
+                        event: "slurm_failed".to_string(),
+                        message: format!("Slurm dispatch failed for '{node_label}': {message}"),
+                    },
+                );
+            }
+        }
+
+        Ok(dag.clone())
+    }
+
+    /// Inspect live Slurm queue status and artifact metadata for a DAG node.
+    ///
+    /// When Slurm accounting confirms terminal success (`completed` with exit code `0:0`),
+    /// transitions the running node to `Completed`, records collected result metadata, and
+    /// advances downstream dependents. Verified terminal failures transition the node and
+    /// DAG to `Failed`.
+    pub async fn get_node_slurm_status(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        slurm_cluster: &SlurmClusterState,
+    ) -> Result<Value, (StatusCode, Value)> {
+        let (mut node_snapshot, mut dag_status): (DagNode, WorkerState) = {
+            let guard = self.dags.read().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            let Some(node) = dag.nodes.iter().find(|n| n.id == node_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Node '{node_id}' not found in DAG '{dag_id}'.") }),
+                ));
+            };
+            (node.clone(), dag.status)
+        };
+
+        let binaries = slurm_cluster.backend.probe_binaries();
+        let slurm_available = binaries.any_available();
+
+        let (live_status, resolved_slurm_status, script_path) =
+            if let Some(ref job_id) = node_snapshot.slurm_job_id {
+                let live = slurm_cluster::query_slurm_job_live_status(slurm_cluster, job_id).await;
+                let state_str = live.queue_state.clone();
+                let sp = live
+                    .script_path
+                    .clone()
+                    .or_else(|| node_snapshot.slurm_script_path.clone());
+                let ts = now_ms();
+                // Sync latest observed Slurm state and advance DAG only on verified terminal state.
+                if let Ok(mut guard) = self.dags.write() {
+                    if let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) {
+                        if let Some(node_idx) = dag.nodes.iter().position(|n| n.id == node_id) {
+                            dag.nodes[node_idx].slurm_status = Some(state_str.clone());
+                            let is_running = dag.nodes[node_idx].status == NodeStatus::Running;
+                            if is_running && state_str == "completed" {
+                                let node_label = dag.nodes[node_idx].label.clone();
+                                let prev_payload = dag.nodes[node_idx]
+                                    .output_artifact
+                                    .as_ref()
+                                    .map(|a| a.payload.clone())
+                                    .unwrap_or_else(|| json!({}));
+                                let mut payload_obj = prev_payload
+                                    .as_object()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                payload_obj.insert("slurm_status".to_string(), json!("completed"));
+                                payload_obj.insert("slurm_job_id".to_string(), json!(job_id));
+                                payload_obj.insert("exit_code".to_string(), json!(live.exit_code));
+                                payload_obj.insert("log_available".to_string(), json!(live.log_available));
+                                payload_obj.insert("stdout_path".to_string(), json!(live.stdout_path));
+                                payload_obj.insert("stderr_path".to_string(), json!(live.stderr_path));
+                                payload_obj.insert("stdout_tail".to_string(), json!(live.stdout_tail));
+                                payload_obj.insert("stderr_tail".to_string(), json!(live.stderr_tail));
+                                dag.nodes[node_idx].output_artifact = Some(SharedArtifact::new(NodeArtifact {
+                                    id: format!("art-{dag_id}-{node_id}-slurm-{job_id}-result"),
+                                    node_id: node_id.to_string(),
+                                    name: format!("{node_id}-slurm-{job_id}-result.json"),
+                                    kind: "slurm_job_result".to_string(),
+                                    mime_type: "application/json".to_string(),
+                                    summary: format!(
+                                        "Slurm job {job_id} completed successfully (exit_code={}).",
+                                        live.exit_code.as_deref().unwrap_or("0:0")
+                                    ),
+                                    payload: Value::Object(payload_obj),
+                                    produced_at_ms: ts,
+                                }));
+                                dag.nodes[node_idx].status = NodeStatus::Completed;
+                                dag.nodes[node_idx].worker_state = WorkerState::Completed;
+                                dag.nodes[node_idx].completed_at_ms = Some(ts);
+                                push_execution_log(
+                                    dag,
+                                    ExecutionLogEntry {
+                                        timestamp_ms: ts,
+                                        node_id: Some(node_id.to_string()),
+                                        event: "slurm_completed".to_string(),
+                                        message: format!(
+                                            "Slurm job {job_id} for '{node_label}' verified completed via accounting; advancing downstream nodes."
+                                        ),
+                                    },
+                                );
+                                advance_dag_with_slurm_dir(dag, &slurm_cluster.jobs_dir);
+                            } else if is_running
+                                && matches!(
+                                    state_str.as_str(),
+                                    "failed"
+                                        | "cancelled"
+                                        | "timeout"
+                                        | "out_of_memory"
+                                        | "node_fail"
+                                        | "preempted"
+                                        | "boot_fail"
+                                        | "deadline"
+                                )
+                            {
+                                let node_label = dag.nodes[node_idx].label.clone();
+                                let exit_suffix = live
+                                    .exit_code
+                                    .as_deref()
+                                    .map(|c| format!(" (exit_code={c})"))
+                                    .unwrap_or_default();
+                                let err_msg = format!(
+                                    "Slurm job {job_id} terminated with state '{state_str}'{exit_suffix}."
+                                );
+                                dag.nodes[node_idx].status = NodeStatus::Failed;
+                                dag.nodes[node_idx].worker_state = WorkerState::Failed;
+                                dag.nodes[node_idx].error = Some(err_msg.clone());
+                                dag.status = WorkerState::Failed;
+                                dag.worker_state = WorkerState::Failed;
+                                dag.ready_nodes.clear();
+                                dag.updated_at_ms = ts;
+                                push_execution_log(
+                                    dag,
+                                    ExecutionLogEntry {
+                                        timestamp_ms: ts,
+                                        node_id: Some(node_id.to_string()),
+                                        event: "slurm_failed".to_string(),
+                                        message: format!("Slurm job for '{node_label}' failed: {err_msg}"),
+                                    },
+                                );
+                            }
+                            node_snapshot = dag.nodes[node_idx].clone();
+                            dag_status = dag.status;
+                        }
+                    }
+                }
+                (Some(live), state_str, sp)
+            } else {
+                let st = node_snapshot.slurm_status.clone().unwrap_or_else(|| {
+                    if node_snapshot.execution_target == ExecutionTarget::Slurm {
+                        if slurm_available {
+                            "pending".to_string()
+                        } else {
+                            "slurm_unavailable".to_string()
+                        }
+                    } else {
+                        "local".to_string()
+                    }
+                });
+                (None, st, node_snapshot.slurm_script_path.clone())
+            };
+
+        let script_preview = node_snapshot
+            .output_artifact
+            .as_ref()
+            .and_then(|a| a.payload.get("script"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        Ok(json!({
+            "dag_id": dag_id,
+            "node_id": node_id,
+            "dag_status": dag_status,
+            "node_status": node_snapshot.status,
+            "execution_target": node_snapshot.execution_target,
+            "slurm_available": slurm_available,
+            "binaries": binaries,
+            "slurm_status": resolved_slurm_status,
+            "exit_code": live_status.as_ref().and_then(|l| l.exit_code.clone()),
+            "slurm_job_id": node_snapshot.slurm_job_id,
+            "slurm_spec": node_snapshot.slurm_spec,
+            "script_path": script_path,
+            "script": script_preview,
+            "queue_job": live_status.as_ref().and_then(|l| l.queue_job.clone()),
+            "log_available": live_status.as_ref().is_some_and(|l| l.log_available),
+            "stdout_path": live_status.as_ref().and_then(|l| l.stdout_path.clone()),
+            "stderr_path": live_status.as_ref().and_then(|l| l.stderr_path.clone()),
+            "stdout_tail": live_status.as_ref().map(|l| l.stdout_tail.clone()).unwrap_or_default(),
+            "stderr_tail": live_status.as_ref().map(|l| l.stderr_tail.clone()).unwrap_or_default(),
+            "warnings": live_status.as_ref().map(|l| l.warnings.clone()).unwrap_or_default(),
+            "output_artifact": node_snapshot.output_artifact,
+        }))
+    }
+
     pub fn cancel_dag(&self, dag_id: &str) -> Result<WorkflowDag, (StatusCode, Value)> {
         let mut guard = self.dags.write().map_err(|_| {
             (
@@ -1609,7 +2453,10 @@ pub async fn dag_run_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.agent_orchestrator.run_dag(&id) {
+    match state
+        .agent_orchestrator
+        .run_dag_with_slurm_dir(&id, &state.slurm_cluster.jobs_dir)
+    {
         Ok(dag) => Ok(Json(json!({ "dag": dag }))),
         Err((status, body)) => Err((status, Json(body))),
     }
@@ -1641,8 +2488,26 @@ pub async fn dag_node_approve_handler(
             ));
         }
     };
-    match state.agent_orchestrator.approve_node(&id, &node_id, req) {
+    match state
+        .agent_orchestrator
+        .approve_node_with_slurm(&id, &node_id, req, &state.slurm_cluster)
+        .await
+    {
         Ok(dag) => Ok(Json(json!({ "dag": dag }))),
+        Err((status, body)) => Err((status, Json(body))),
+    }
+}
+
+pub async fn dag_node_slurm_status_handler(
+    State(state): State<AppState>,
+    Path((id, node_id)): Path<(String, String)>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    match state
+        .agent_orchestrator
+        .get_node_slurm_status(&id, &node_id, &state.slurm_cluster)
+        .await
+    {
+        Ok(payload) => Ok(Json(payload)),
         Err((status, body)) => Err((status, Json(body))),
     }
 }
@@ -1674,6 +2539,8 @@ mod tests {
             role: "Worker".to_string(),
             description: format!("Step {id}"),
             params: json!({}),
+            execution_target: ExecutionTarget::Local,
+            slurm_spec: None,
             approval_gate: if gated {
                 Some(ApprovalGateSpec {
                     required: true,
@@ -2235,5 +3102,627 @@ mod tests {
             &up.output_artifact.as_ref().unwrap().0,
             &down.input_artifacts[0].0
         ));
+    }
+
+    struct MockSlurmBackend {
+        online: bool,
+        job_id: String,
+        squeue_output: Arc<RwLock<String>>,
+        sacct_output: Arc<RwLock<Option<String>>>,
+        submit_calls: Arc<AtomicU64>,
+        submit_delay_ms: u64,
+    }
+
+    impl MockSlurmBackend {
+        fn new(online: bool, job_id: &str, squeue_output: &str) -> Self {
+            Self {
+                online,
+                job_id: job_id.to_string(),
+                squeue_output: Arc::new(RwLock::new(squeue_output.to_string())),
+                sacct_output: Arc::new(RwLock::new(None)),
+                submit_calls: Arc::new(AtomicU64::new(0)),
+                submit_delay_ms: 0,
+            }
+        }
+    }
+
+    impl crate::slurm_cluster::SlurmBackend for MockSlurmBackend {
+        fn probe_binaries(&self) -> crate::slurm_cluster::SlurmBinariesStatus {
+            crate::slurm_cluster::SlurmBinariesStatus {
+                squeue: self.online,
+                sinfo: self.online,
+                sacct: self.online,
+                sbatch: self.online,
+            }
+        }
+
+        fn query_squeue(&self) -> crate::slurm_cluster::BoxFuture<'_, Result<String, String>> {
+            let out = self.squeue_output.read().unwrap().clone();
+            let online = self.online;
+            Box::pin(async move {
+                if online {
+                    Ok(out)
+                } else {
+                    Err("squeue binary not found".to_string())
+                }
+            })
+        }
+
+        fn query_sinfo(&self) -> crate::slurm_cluster::BoxFuture<'_, Result<String, String>> {
+            Box::pin(async move { Ok("public*|up|7-00:00:00|12|mix|64|256000|(null)\n".to_string()) })
+        }
+
+        fn query_sacct(&self, _job_id: &str) -> crate::slurm_cluster::BoxFuture<'_, Result<String, String>> {
+            let out = self.sacct_output.read().unwrap().clone();
+            let online = self.online;
+            Box::pin(async move {
+                if !online {
+                    return Err("sacct binary not found".to_string());
+                }
+                match out {
+                    Some(text) => Ok(text),
+                    None => Err("sacct accounting unavailable".to_string()),
+                }
+            })
+        }
+
+        fn submit_sbatch(
+            &self,
+            _script_path: &std::path::Path,
+        ) -> crate::slurm_cluster::BoxFuture<'_, Result<String, String>> {
+            let id = self.job_id.clone();
+            let online = self.online;
+            let delay_ms = self.submit_delay_ms;
+            self.submit_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+                if online {
+                    Ok(format!("{id};sol\n"))
+                } else {
+                    Err("sbatch binary not found".to_string())
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn slurm_node_rejects_injection_in_spec() {
+        let state = AgentOrchestratorState::new();
+        let err = state
+            .create_dag(CreateDagRequest {
+                template_id: None,
+                name: Some("Bad Slurm Spec".to_string()),
+                description: None,
+                nodes: Some(vec![DagTemplateNodeSpec {
+                    id: "bad-slurm".to_string(),
+                    label: "Injected Slurm".to_string(),
+                    tool: "cloudy".to_string(),
+                    role: "HPC Worker".to_string(),
+                    description: "Should be rejected".to_string(),
+                    params: json!({}),
+                    execution_target: ExecutionTarget::Slurm,
+                    slurm_spec: Some(SlurmJobSpec {
+                        partition: "public; rm -rf /".to_string(),
+                        cpus: 8,
+                        mem_gb: 32,
+                        gpus: 0,
+                        walltime: "01:00:00".to_string(),
+                        toolkit: "cloudy".to_string(),
+                        nodes: Some(1),
+                        account: None,
+                        gpu_type: None,
+                        job_name: None,
+                        output_dir: None,
+                        input_path: None,
+                        extra_args: None,
+                        python_command: None,
+                    }),
+                    approval_gate: None,
+                }]),
+                edges: Some(vec![]),
+            })
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1["code"], "INVALID_SLURM_SPEC");
+    }
+
+    #[tokio::test]
+    async fn http_contract_slurm_dag_offline_graceful_fallback() {
+        let tmp = std::env::temp_dir().join(format!("cgs-pc4-offline-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut app_state = AppState::new(&tmp, &tmp);
+        app_state.slurm_cluster = SlurmClusterState::with_backend(
+            tmp.join("slurm_jobs"),
+            Arc::new(MockSlurmBackend::new(false, "", "")),
+        );
+        let app = crate::build_router(app_state);
+
+        // Create a 2-node DAG where the second node targets Slurm.
+        let payload = json!({
+            "name": "Slurm Offline Fallback DAG",
+            "nodes": [
+                { "id": "prep", "label": "Prep Inputs", "tool": "yt" },
+                {
+                    "id": "cloudy-hpc",
+                    "label": "CLOUDY HPC Grid",
+                    "tool": "cloudy",
+                    "execution_target": "slurm",
+                    "slurm_spec": {
+                        "partition": "public",
+                        "cpus": 16,
+                        "mem_gb": 64,
+                        "gpus": 0,
+                        "walltime": "04:00:00",
+                        "toolkit": "cloudy",
+                        "input_path": "cgm_grid"
+                    }
+                }
+            ],
+            "edges": [{ "from": "prep", "to": "cloudy-hpc" }]
+        });
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+
+        // Run -> prep completes, cloudy-hpc pauses at PendingApproval with sbatch preview.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let paused: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(paused["dag"]["status"], "waiting_approval");
+        let slurm_node = paused["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "cloudy-hpc")
+            .unwrap();
+        assert_eq!(slurm_node["status"], "pending_approval");
+        assert_eq!(slurm_node["execution_target"], "slurm");
+        assert_eq!(slurm_node["slurm_status"], "preview_ready");
+        assert_eq!(slurm_node["output_artifact"]["kind"], "slurm_sbatch_preview");
+        let preview_script = slurm_node["output_artifact"]["payload"]["script"]
+            .as_str()
+            .unwrap();
+        assert!(preview_script.contains("#SBATCH --cpus-per-task=16"));
+        assert!(preview_script.contains("#SBATCH --mem=64G"));
+        assert!(preview_script.contains("cloudy.exe -r 'cgm_grid'"));
+
+        // Approve on offline host -> slurm_unavailable + ready-to-run script artifact,
+        // without falsely marking the node or DAG completed.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/cloudy-hpc/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "approved": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let approved: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(approved["dag"]["status"], "idle");
+        let done_node = approved["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "cloudy-hpc")
+            .unwrap();
+        assert_eq!(done_node["status"], "running");
+        assert_eq!(done_node["slurm_status"], "slurm_unavailable");
+        assert!(done_node["slurm_job_id"].is_null());
+        assert_eq!(done_node["output_artifact"]["kind"], "slurm_script_ready");
+
+        // GET /api/orchestrator/dags/{id}/nodes/{node_id}/slurm-status
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/cloudy-hpc/slurm-status"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let st: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(st["slurm_available"], false);
+        assert_eq!(st["slurm_status"], "slurm_unavailable");
+        assert!(st["script"].as_str().unwrap().contains("#SBATCH --partition=public"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_contract_slurm_dag_online_dispatch_and_live_status() {
+        let tmp = std::env::temp_dir().join(format!("cgs-pc4-online-{}", now_ms()));
+        let jobs_dir = tmp.join("slurm_jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let mut app_state = AppState::new(&tmp, &tmp);
+        let backend = Arc::new(MockSlurmBackend::new(
+            true,
+            "774201",
+            "774201|hs_prospector|public|RUNNING|0:14:22|08:00:00|1|16|sc029\n",
+        ));
+        app_state.slurm_cluster = SlurmClusterState::with_backend(
+            jobs_dir.clone(),
+            backend.clone(),
+        );
+        let app = crate::build_router(app_state);
+
+        // Instantiate built-in JWST template which has Slurm-targeted prospector-posterior node.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "template_id": "jwst-highz-sed-spec" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+
+        // Run -> pauses at galapy-dsps-sed local gate.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Approve galapy-dsps-sed -> auto-resumes into prospector-posterior Slurm gate.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/galapy-dsps-sed/approve"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "approved": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let paused_slurm: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(paused_slurm["dag"]["status"], "waiting_approval");
+        let prospector = paused_slurm["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "prospector-posterior")
+            .unwrap();
+        assert_eq!(prospector["status"], "pending_approval");
+        assert_eq!(prospector["slurm_status"], "preview_ready");
+
+        // Approve prospector-posterior -> dispatches via sbatch and tracks slurm_job_id 774201.
+        // Node & DAG must stay running until Slurm accounting confirms terminal completion.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/approve"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "approved": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let dispatched: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(dispatched["dag"]["status"], "running");
+        let done_prospector = dispatched["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "prospector-posterior")
+            .unwrap();
+        assert_eq!(done_prospector["status"], "running");
+        assert_eq!(done_prospector["slurm_job_id"], "774201");
+        assert_eq!(done_prospector["slurm_status"], "submitted");
+        assert_eq!(
+            done_prospector["output_artifact"]["kind"],
+            "slurm_job_submission"
+        );
+
+        // Write a simulated stdout log file so live slurm-status picks up log_available + tail.
+        let log_path = done_prospector["output_artifact"]["payload"]["log_path"]
+            .as_str()
+            .unwrap();
+        std::fs::write(log_path, "[HaloSight] dynesty nested sampling iter 500\n").unwrap();
+
+        // Query live status while RUNNING -> node stays running.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/slurm-status"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let live: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(live["slurm_available"], true);
+        assert_eq!(live["slurm_job_id"], "774201");
+        assert_eq!(live["slurm_status"], "running");
+        assert_eq!(live["node_status"], "running");
+        assert_eq!(live["dag_status"], "running");
+        assert_eq!(live["queue_job"]["nodelist_or_reason"], "sc029");
+        assert_eq!(live["log_available"], true);
+        assert!(live["stdout_tail"]
+            .as_str()
+            .unwrap()
+            .contains("dynesty nested sampling"));
+
+        // Job leaves squeue without sacct confirmation -> must NOT infer completion from logs!
+        *backend.squeue_output.write().unwrap() = String::new();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/slurm-status"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let indeterminate: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(indeterminate["slurm_status"], "exited_unknown");
+        assert_eq!(indeterminate["node_status"], "running");
+        assert_eq!(indeterminate["dag_status"], "running");
+
+        // Now sacct reports COMPLETED with 0:0 -> node and DAG transition to completed.
+        *backend.sacct_output.write().unwrap() = Some("774201|COMPLETED|0:0\n".to_string());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/slurm-status"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let completed: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(completed["slurm_status"], "completed");
+        assert_eq!(completed["exit_code"], "0:0");
+        assert_eq!(completed["node_status"], "completed");
+        assert_eq!(completed["dag_status"], "completed");
+        assert_eq!(completed["output_artifact"]["kind"], "slurm_job_result");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn slurm_approval_reserves_node_against_concurrent_duplicate_submit() {
+        let tmp = std::env::temp_dir().join(format!("cgs-pc4-race-{}", now_ms()));
+        let jobs_dir = tmp.join("slurm_jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let mut backend = MockSlurmBackend::new(true, "881001", "");
+        backend.submit_delay_ms = 60;
+        let submit_calls = backend.submit_calls.clone();
+        let slurm_cluster = SlurmClusterState::with_backend(jobs_dir.clone(), Arc::new(backend));
+        let orch = AgentOrchestratorState::new();
+
+        let dag = orch
+            .create_dag(CreateDagRequest {
+                template_id: None,
+                name: Some("Concurrent Approval Race".to_string()),
+                description: None,
+                nodes: Some(vec![
+                    DagTemplateNodeSpec {
+                        id: "hpc-step".to_string(),
+                        label: "HPC Step".to_string(),
+                        tool: "cloudy".to_string(),
+                        role: "HPC".to_string(),
+                        description: "Slurm node".to_string(),
+                        params: json!({}),
+                        execution_target: ExecutionTarget::Slurm,
+                        slurm_spec: Some(SlurmJobSpec {
+                            partition: "public".to_string(),
+                            cpus: 8,
+                            mem_gb: 32,
+                            gpus: 0,
+                            walltime: "01:00:00".to_string(),
+                            toolkit: "cloudy".to_string(),
+                            nodes: Some(1),
+                            account: None,
+                            gpu_type: None,
+                            job_name: None,
+                            output_dir: None,
+                            input_path: None,
+                            extra_args: None,
+                            python_command: None,
+                        }),
+                        approval_gate: None,
+                    },
+                    DagTemplateNodeSpec {
+                        id: "downstream".to_string(),
+                        label: "Downstream Summary".to_string(),
+                        tool: "yt".to_string(),
+                        role: "Post".to_string(),
+                        description: "Must wait for Slurm completion".to_string(),
+                        params: json!({}),
+                        execution_target: ExecutionTarget::Local,
+                        slurm_spec: None,
+                        approval_gate: None,
+                    },
+                ]),
+                edges: Some(vec![DagEdge {
+                    from: "hpc-step".to_string(),
+                    to: "downstream".to_string(),
+                    artifact_key: None,
+                }]),
+            })
+            .unwrap();
+
+        let paused = orch.run_dag_with_slurm_dir(&dag.id, &jobs_dir).unwrap();
+        assert_eq!(paused.status, WorkerState::WaitingApproval);
+
+        let (r1, r2) = tokio::join!(
+            orch.approve_node_with_slurm(
+                &dag.id,
+                "hpc-step",
+                ApproveNodeRequest {
+                    approved: true,
+                    decided_by: Some("user-a".to_string()),
+                    note: None,
+                    auto_resume: true,
+                },
+                &slurm_cluster,
+            ),
+            orch.approve_node_with_slurm(
+                &dag.id,
+                "hpc-step",
+                ApproveNodeRequest {
+                    approved: true,
+                    decided_by: Some("user-b".to_string()),
+                    note: None,
+                    auto_resume: true,
+                },
+                &slurm_cluster,
+            ),
+        );
+
+        // Exactly one approval succeeds and exactly one sbatch submission is invoked.
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
+        let (ok_dag, err) = match (r1, r2) {
+            (Ok(d), Err(e)) | (Err(e), Ok(d)) => (d, e),
+            other => panic!("Expected one Ok and one Err conflict, got: {other:?}"),
+        };
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(err.1["code"], "NODE_NOT_PENDING_APPROVAL");
+
+        // Downstream node must NOT have executed yet while Slurm job is still running.
+        let downstream = ok_dag.nodes.iter().find(|n| n.id == "downstream").unwrap();
+        assert_eq!(downstream.status, NodeStatus::Pending);
+        assert_eq!(ok_dag.status, WorkerState::Running);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn slurm_submit_handler_offline_does_not_write_discarded_scripts() {
+        let tmp = std::env::temp_dir().join(format!("cgs-pc4-no-leak-{}", now_ms()));
+        let jobs_dir = tmp.join("slurm_jobs");
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        let mut app_state = AppState::new(&tmp, &tmp);
+        app_state.slurm_cluster = SlurmClusterState::with_backend(
+            jobs_dir.clone(),
+            Arc::new(MockSlurmBackend::new(false, "", "")),
+        );
+        let app = crate::build_router(app_state);
+
+        let submit_body = json!({
+            "confirm": true,
+            "toolkit": "cloudy",
+            "partition": "public",
+            "cpus_per_task": 8,
+            "mem_gb": 32,
+            "gpus": 0,
+            "walltime": "01:00:00"
+        });
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/cluster/sbatch/submit")
+                    .header("content-type", "application/json")
+                    .body(Body::from(submit_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // No orphaned .sbatch scripts should have been created on disk.
+        let entries: Vec<_> = std::fs::read_dir(&jobs_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "Expected zero discarded scripts in jobs_dir on offline 503, found {entries:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
