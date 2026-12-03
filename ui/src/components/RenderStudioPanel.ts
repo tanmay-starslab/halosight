@@ -34,6 +34,7 @@ export type ScaleMode = 'log' | 'linear';
 export type StudioProjection = 'persp' | 'ortho';
 export type ToneMappingMode = 'aces' | 'reinhard' | 'linear';
 export type BackdropMode = 'deep-space' | 'pure-black' | 'paper-light';
+export type StudioDustLaw = 'skirt' | 'temet' | 'calzetti' | 'cardelli' | 'pei';
 export type StudioCameraBookmark =
   | 'face-on'
   | 'edge-on'
@@ -62,6 +63,7 @@ export interface RenderStudioStarsState {
   gasStarsBlend: number;
   dustStrength: number;
   dustVisible: boolean;
+  dustLaw: StudioDustLaw;
 }
 
 export interface RenderStudioCameraState {
@@ -138,6 +140,7 @@ export interface RenderStudioHost {
   applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void;
   applyStudioPostFx(postfx: RenderStudioPostFxState): void;
   applyStudioClip(clip: RenderStudioClipState): void;
+  onRenderStudioOpenChange?(open: boolean): void;
 }
 
 export const STARRED_PRESETS_STORAGE_KEY = 'halosight.renderStudio.starredPresets.v1';
@@ -411,6 +414,7 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       gasStarsBlend: 0.5,
       dustStrength: 1.0,
       dustVisible: true,
+      dustLaw: 'skirt',
     },
     camera: {
       autoOrbit: false,
@@ -496,6 +500,15 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     base.stars.gasStarsBlend = clamp(Number(s.gasStarsBlend ?? base.stars.gasStarsBlend), 0.0, 1.0);
     base.stars.dustStrength = clamp(Number(s.dustStrength ?? base.stars.dustStrength), 0.0, 2.0);
     if (typeof s.dustVisible === 'boolean') base.stars.dustVisible = s.dustVisible;
+    if (
+      s.dustLaw === 'skirt' ||
+      s.dustLaw === 'temet' ||
+      s.dustLaw === 'calzetti' ||
+      s.dustLaw === 'cardelli' ||
+      s.dustLaw === 'pei'
+    ) {
+      base.stars.dustLaw = s.dustLaw;
+    }
   }
   if (obj.camera && typeof obj.camera === 'object') {
     const c = obj.camera as Record<string, unknown>;
@@ -651,6 +664,11 @@ function ensureRenderStudioStyles(): void {
 }
 .cgs-rs-root[hidden] {
   display: none !important;
+}
+@media (max-height: 560px) {
+  .cgs-rs-root {
+    bottom: clamp(12px, 14vh, 168px);
+  }
 }
 .cgs-rs-toggle {
   pointer-events: auto;
@@ -822,6 +840,7 @@ function ensureRenderStudioStyles(): void {
 }
 .cgs-rs-track {
   display: flex;
+  align-items: flex-start;
   width: 600%;
   transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
@@ -834,6 +853,12 @@ function ensureRenderStudioStyles(): void {
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+.cgs-rs-pane[aria-hidden="true"] {
+  max-height: 0;
+  overflow: hidden;
+  padding-top: 0;
+  padding-bottom: 0;
 }
 .cgs-rs-pane[hidden] {
   display: none;
@@ -1373,6 +1398,13 @@ export class RenderStudioPanel {
     this.panelEl.hidden = !this.open;
     this.toggleBtn.setAttribute('aria-expanded', String(this.open));
     this.el.dataset.open = String(this.open);
+    this.host.onRenderStudioOpenChange?.(this.open);
+  }
+
+  clearActiveCameraBookmark(): void {
+    if (this.state.camera.bookmark === null) return;
+    this.state.camera.bookmark = null;
+    this.syncCameraBookmarksDom();
   }
 
   toggleOpen(): void {
@@ -1405,13 +1437,14 @@ export class RenderStudioPanel {
   applyState(next: RenderStudioState): void {
     this.state = sanitizeLoadedState(next);
     this.syncControlsFromState();
-    this.emitAll();
+    this.emitAll(Boolean(this.state.camera.bookmark));
   }
 
   applyProPreset(presetId: string): boolean {
     const preset = PRO_LOOK_PRESETS.find((p) => p.id === presetId);
     if (!preset) return false;
-    const next = cloneRenderStudioState(this.state);
+    const next = createDefaultRenderStudioState();
+    next.camera.autoOrbit = this.state.camera.autoOrbit;
     if (preset.patch.volume) Object.assign(next.volume, preset.patch.volume);
     if (preset.patch.stars) Object.assign(next.stars, preset.patch.stars);
     if (preset.patch.camera) Object.assign(next.camera, preset.patch.camera);
@@ -1421,7 +1454,7 @@ export class RenderStudioPanel {
     this.state = sanitizeLoadedState(next);
     this.activePresetId = preset.id;
     this.syncControlsFromState();
-    this.emitAll();
+    this.emitAll(Boolean(this.state.camera.bookmark));
     return true;
   }
 
@@ -1478,8 +1511,12 @@ export class RenderStudioPanel {
     this.host.applyRenderStudio(cloneRenderStudioState(this.state));
   }
 
-  private emitCamera(reset = false): void {
-    this.host.applyStudioCamera({ ...this.state.camera, ...(reset ? { reset: true } : {}) });
+  private emitCamera(reset = false, applyBookmark = false): void {
+    this.host.applyStudioCamera({
+      ...this.state.camera,
+      bookmark: applyBookmark ? this.state.camera.bookmark : null,
+      ...(reset ? { reset: true } : {}),
+    });
   }
 
   private emitPostFx(): void {
@@ -1490,11 +1527,9 @@ export class RenderStudioPanel {
     this.host.applyStudioClip({ ...this.state.clip });
   }
 
-  private emitAll(): void {
+  private emitAll(applyBookmark = false): void {
     this.emitRenderStudio();
-    this.emitCamera(false);
-    this.emitPostFx();
-    this.emitClip();
+    this.emitCamera(false, applyBookmark);
   }
 
   private buildDom(): void {
@@ -1987,6 +2022,20 @@ export class RenderStudioPanel {
           this.emitRenderStudio();
         },
       }),
+      this.createSegmented<StudioDustLaw>({
+        id: 'dust-law',
+        options: [
+          { value: 'skirt', label: 'SKIRT', tip: 'SKIRT THEMIS + Henyey-Greenstein scattering' },
+          { value: 'temet', label: 'Temet', tip: 'Temet Milky Way Cardelli+89 with scattering' },
+          { value: 'calzetti', label: 'Calzetti', tip: 'Calzetti+00 starburst attenuation curve' },
+          { value: 'cardelli', label: 'MW', tip: 'Cardelli+89 Milky Way extinction law' },
+          { value: 'pei', label: 'Pei', tip: 'FIRE Studio Pei+92 extinction curve' },
+        ],
+        onChange: (val) => {
+          this.state.stars.dustLaw = val;
+          this.emitRenderStudio();
+        },
+      }),
     );
 
     pane.append(starSec, blendSec);
@@ -2099,7 +2148,7 @@ export class RenderStudioPanel {
       btn.addEventListener('click', () => {
         this.state.camera.bookmark = bm.id;
         this.syncCameraBookmarksDom();
-        this.emitCamera(false);
+        this.emitCamera(false, true);
       });
       bookGrid.appendChild(btn);
     }
@@ -2599,6 +2648,7 @@ export class RenderStudioPanel {
     this.setSliderDom('stars-blend', stars.gasStarsBlend, (v) => `${Math.round(v * 100)}%`);
     this.setToggleDom('dust-visible', stars.dustVisible);
     this.setSliderDom('dust-strength', stars.dustStrength, (v) => `${v.toFixed(2)}x`);
+    this.markSegmented('dust-law', stars.dustLaw);
 
     // Camera
     this.setToggleDom('cam-orbit', camera.autoOrbit);

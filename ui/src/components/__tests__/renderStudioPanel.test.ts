@@ -677,4 +677,77 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       }
     }
   });
+
+  it('Wave-78C: prevents stale camera bookmark re-trigger, isolates presets without double postfx/clip, and wires dustLaw selector', () => {
+    const dom = installFakeDom();
+    try {
+      const mock = createMockHost();
+      const panel = new RenderStudioPanel(mock.host, { storage: createMemoryStorage(), initialOpen: true });
+
+      // A55B-04: Clicking a bookmark emits it once; subsequent FOV/orbit/projection edits send bookmark: null
+      const bmBtn = panel.el.querySelector<HTMLButtonElement>('[data-rs-cam-bookmark="virial-r200c"]')!;
+      bmBtn.click();
+      assert.equal(mock.cameraCalls.at(-1)?.bookmark, 'virial-r200c');
+      assert.equal(bmBtn.getAttribute('aria-pressed'), 'true');
+
+      const fovSlider = panel.el.querySelector('[data-rs-control="cam-fov"]') as unknown as {
+        value: string;
+        dispatchEvent(ev: { type: string }): void;
+      };
+      fovSlider.value = '60';
+      fovSlider.dispatchEvent({ type: 'input' });
+      assert.equal(mock.cameraCalls.at(-1)?.fov, 60);
+      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
+
+      const speedSlider = panel.el.querySelector('[data-rs-control="cam-speed"]') as unknown as {
+        value: string;
+        dispatchEvent(ev: { type: string }): void;
+      };
+      speedSlider.value = '30';
+      speedSlider.dispatchEvent({ type: 'input' });
+      assert.equal(mock.cameraCalls.at(-1)?.orbitSpeed, 30);
+      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
+
+      const orbitBtn = panel.el.querySelector<HTMLButtonElement>('[data-rs-toggle-ctrl="cam-orbit"]')!;
+      orbitBtn.click();
+      assert.equal(mock.cameraCalls.at(-1)?.autoOrbit, true);
+      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
+
+      const camProjSeg = panel.el.querySelector('[data-rs-seg="cam-proj"]')!;
+      const orthoBtn = camProjSeg.querySelector<HTMLButtonElement>('[data-rs-seg-val="ortho"]')!;
+      orthoBtn.click();
+      assert.equal(mock.cameraCalls.at(-1)?.projection, 'ortho');
+      assert.equal(mock.cameraCalls.at(-1)?.bookmark, null);
+
+      panel.clearActiveCameraBookmark();
+      assert.equal(panel.getState().camera.bookmark, null);
+      assert.equal(bmBtn.getAttribute('aria-pressed'), 'false');
+
+      // A55B-08: dustLaw selector updates state and emits via applyRenderStudio
+      const dustLawSeg = panel.el.querySelector('[data-rs-seg="dust-law"]')!;
+      const calzettiBtn = dustLawSeg.querySelector<HTMLButtonElement>('[data-rs-seg-val="calzetti"]')!;
+      calzettiBtn.click();
+      assert.equal(panel.getState().stars.dustLaw, 'calzetti');
+      assert.equal(mock.renderStudioCalls.at(-1)?.stars.dustLaw, 'calzetti');
+
+      // A55B-10: applyProPreset resets unpatched fields to defaults and does not double-dispatch postfx/clip
+      assert.equal(panel.applyProPreset('publication-clean'), true);
+      assert.equal(panel.getState().overlays.showVirialSphere, true);
+      assert.equal(panel.getState().overlays.showTriad, true);
+      assert.equal(panel.getState().overlays.showImpactRings, true);
+
+      const postFxBefore = mock.postFxCalls.length;
+      const clipBefore = mock.clipCalls.length;
+      assert.equal(panel.applyProPreset('crisp-fire2-stars'), true);
+      assert.equal(panel.getState().overlays.showVirialSphere, false);
+      assert.equal(panel.getState().overlays.showTriad, false);
+      assert.equal(panel.getState().overlays.showImpactRings, false);
+      assert.equal(mock.postFxCalls.length, postFxBefore);
+      assert.equal(mock.clipCalls.length, clipBefore);
+
+      panel.dispose();
+    } finally {
+      dom.cleanup();
+    }
+  });
 });
