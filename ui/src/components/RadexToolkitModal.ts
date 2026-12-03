@@ -1,3 +1,4 @@
+import '../styles/radex-toolkit-modal.css';
 import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';

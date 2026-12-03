@@ -104,7 +104,7 @@ describe('Wave 68C Playwright v5 WCAG 2.2 AA contrast fixes', () => {
         label: 'Galfit .gf-btn-primary',
       },
       {
-        file: 'styles/studio.css',
+        file: 'styles/enzo-grackle-toolkit-modal.css',
         selector: /\.enzo-btn-primary\s*\{([^}]*)\}/g,
         label: 'EnzoGrackle .enzo-btn-primary',
       },
