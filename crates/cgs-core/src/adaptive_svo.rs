@@ -635,11 +635,16 @@ impl BrickPool {
         }
 
         while self.resident_bytes + vram_bytes > self.budget_bytes {
-            // Evict the resident brick with lowest priority (ties broken by oldest LRU tick) in O(log B).
+            // Evict the resident brick with lowest priority (ties broken by oldest LRU tick) in O(log B),
+            // never evicting a resident brick whose priority >= incoming priority.
             let mut evicted = false;
             while let Some(Reverse(top)) = self.evict_heap.pop() {
-                if let Some(&(live_tick, _, _)) = self.entries.get(&top.node_id) {
+                if let Some(&(live_tick, live_prio, _)) = self.entries.get(&top.node_id) {
                     if live_tick == top.tick {
+                        if live_prio >= priority {
+                            self.evict_heap.push(Reverse(top));
+                            return false;
+                        }
                         if let Some((_, _, vbytes)) = self.entries.remove(&top.node_id) {
                             self.resident_bytes = self.resident_bytes.saturating_sub(vbytes);
                             self.evictions += 1;
@@ -858,6 +863,7 @@ struct PreparedCell {
     inv_h: f64,
     norm_num_weight: f64,
     norm_den_weight: f64,
+    vol_kpc3: f64,
     log_val: f32,
     log_rho: f32,
     log_temp: f32,
@@ -964,6 +970,7 @@ impl AdaptiveSvo {
                     inv_h,
                     norm_num_weight,
                     norm_den_weight,
+                    vol_kpc3,
                     log_val,
                     log_rho: nh.log10() as f32,
                     log_temp: temp.log10() as f32,
@@ -974,20 +981,30 @@ impl AdaptiveSvo {
 
         let all_ids: Vec<u32> = (0..cells.len() as u32).collect();
 
-        // Compute global mean log10(n_H) once for non-center-fixed local density-excess & filament scoring.
+        // Compute volume-weighted global mean log10(n_H) once for non-center-fixed local
+        // density-excess & filament scoring (avoids Lagrangian equal-mass cell-count bias).
         let global_mean_log_rho: f32 = if cells.is_empty() {
             -5.0
         } else {
-            let mut sum = 0.0_f64;
+            let mut vol_weighted_sum = 0.0_f64;
+            let mut vol_total = 0.0_f64;
+            let mut unweighted_sum = 0.0_f64;
             let mut cnt = 0usize;
             for c in &cells {
                 if c.log_rho.is_finite() {
-                    sum += c.log_rho as f64;
+                    let lr = c.log_rho as f64;
+                    unweighted_sum += lr;
                     cnt += 1;
+                    if c.vol_kpc3.is_finite() && c.vol_kpc3 > 0.0 {
+                        vol_weighted_sum += c.vol_kpc3 * lr;
+                        vol_total += c.vol_kpc3;
+                    }
                 }
             }
-            if cnt > 0 {
-                (sum / cnt as f64) as f32
+            if vol_total.is_finite() && vol_total > 0.0 {
+                (vol_weighted_sum / vol_total) as f32
+            } else if cnt > 0 {
+                (unweighted_sum / cnt as f64) as f32
             } else {
                 -5.0
             }
@@ -1477,6 +1494,9 @@ impl AdaptiveSvo {
 
         // First reserve progressive coarse ancestors (guaranteed zero-stutter fallback)
         for (node, priority, hits_ray) in coarse {
+            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes() {
+                break;
+            }
             // Boost coarse fallback priority slightly above evictable fine leaves unless budget is tiny
             let coarse_prio = priority + if node.depth == 0 { 1e9 } else { 1e6 };
             if pool.touch_or_insert(node.id, coarse_prio, bytes_per_brick) {
@@ -1681,7 +1701,7 @@ impl AdaptiveSvo {
         // Reserve coarse fallback bricks while always leaving at least one slot for fine target
         // bricks when zoomed in (including the single-slot `total_brick_slots == 1` budget case).
         let coarse_cap = if fine.is_empty() || target_lod_depth <= 1 {
-            coarse.len()
+            coarse.len().min(total_brick_slots)
         } else {
             total_brick_slots / 2
         };
@@ -1690,6 +1710,9 @@ impl AdaptiveSvo {
         let mut selected: Vec<SelectedBrickEntry> = Vec::new();
 
         for (node, priority, hits_ray) in coarse.into_iter().take(coarse_cap) {
+            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes() {
+                break;
+            }
             let coarse_prio = priority + if node.depth == 0 { 1e9 } else { 1e6 };
             if pool.touch_or_insert(node.id, coarse_prio, bytes_per_brick) {
                 selected.push(SelectedBrickEntry {
@@ -4485,5 +4508,209 @@ mod tests {
         let mpc_plan = svo.plan_igm_to_galaxy_zoom(&IgmZoomRequest::from_mpc(galaxy_a, 2.0));
         assert_eq!(mpc_plan.regime, ZoomScaleRegime::IgmBox);
         assert_eq!(mpc_plan.target_lod_depth, plans[0].target_lod_depth);
+    }
+
+    #[test]
+    fn test_wave95c_lagrangian_volume_weighted_global_mean_log_rho() {
+        // A61A-02: In Lagrangian equal-mass snapshots, dense ISM core cells outnumber diffuse
+        // CGM/IGM cells by count while occupying <0.1% of the volume. Volume-weighted
+        // global_mean_log_rho must reflect the diffuse background so off-center CGM filaments
+        // retain strong density_excess_dex and filament_score.
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut z = Vec::new();
+        let mut nh = Vec::new();
+        let mut temp = Vec::new();
+        let mut z_sun = Vec::new();
+        let mut mass = Vec::new();
+        let mut hsml = Vec::new();
+        let mut vx = Vec::new();
+        let mut vy = Vec::new();
+        let mut vz = Vec::new();
+
+        // 500 dense equal-mass ISM core cells near origin (n_H = 10 cm^-3, tiny volume)
+        for i in 0..500 {
+            let t = i as f32;
+            x.push(((t * 1.7).sin()) * 2.0);
+            y.push(((t * 2.3).cos()) * 2.0);
+            z.push(((t * 3.1).sin()) * 2.0);
+            nh.push(10.0);
+            temp.push(1.0e4);
+            z_sun.push(1.0);
+            mass.push(1.0e5);
+            hsml.push(0.15);
+            vx.push(0.0);
+            vy.push(0.0);
+            vz.push(0.0);
+        }
+
+        // 48 diffuse volume-filling CGM/IGM background cells (n_H = 1e-5 cm^-3, huge volume)
+        for ix in 0..4 {
+            for iy in 0..4 {
+                for iz in 0..3 {
+                    x.push(-90.0 + ix as f32 * 60.0);
+                    y.push(-90.0 + iy as f32 * 60.0);
+                    z.push(-60.0 + iz as f32 * 60.0);
+                    nh.push(1.0e-5);
+                    temp.push(1.0e6);
+                    z_sun.push(0.1);
+                    mass.push(1.0e5);
+                    hsml.push(35.0);
+                    vx.push(0.0);
+                    vy.push(0.0);
+                    vz.push(0.0);
+                }
+            }
+        }
+
+        // 24 off-center CGM filament cells along x in [60, 95] kpc at log n_H = -2.5
+        for i in 0..24 {
+            let f = i as f32 / 23.0;
+            x.push(60.0 + 35.0 * f);
+            y.push(45.0 + ((i % 3) as f32 - 1.0) * 0.25);
+            z.push(45.0 + (((i + 1) % 3) as f32 - 1.0) * 0.25);
+            nh.push(10.0_f32.powf(-2.5));
+            temp.push(5.0e4);
+            z_sun.push(0.3);
+            mass.push(1.0e5);
+            hsml.push(1.5);
+            vx.push(0.0);
+            vy.push(0.0);
+            vz.push(0.0);
+        }
+
+        let num_cells = x.len();
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "lagrangian-bias-test".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells,
+                redshift: 0.0,
+                box_size_kpc: 220.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 110.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            vx_kms: vx,
+            vy_kms: vy,
+            vz_kms: vz,
+            nh_cm3: nh,
+            temp_k: temp,
+            metallicity_zsun: z_sun,
+            hsml_kpc: hsml,
+            mass_msun: mass,
+            x_hi: vec![0.0; num_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+
+        let cfg = AdaptiveSvoConfig {
+            max_depth: 3,
+            brick_size: 4,
+            min_cells_to_refine: 4,
+            refinement_mode: RefinementMode::SimulationDriven,
+            ..AdaptiveSvoConfig::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+
+        // Find the node(s) covering the off-center filament at (77.5, 45.0, 45.0) kpc
+        let filament_nodes: Vec<&SvoNode> = svo
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.depth >= 1
+                    && (n.center_kpc[0] - 77.5).abs() <= n.half_size_kpc
+                    && (n.center_kpc[1] - 45.0).abs() <= n.half_size_kpc
+                    && (n.center_kpc[2] - 45.0).abs() <= n.half_size_kpc
+            })
+            .collect();
+        assert!(
+            !filament_nodes.is_empty(),
+            "Off-center CGM filament must be covered by refined SVO nodes"
+        );
+        let max_excess = filament_nodes
+            .iter()
+            .map(|n| n.density_excess_dex)
+            .fold(0.0_f32, f32::max);
+        let max_fil = filament_nodes
+            .iter()
+            .map(|n| n.filament_score)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_excess > 2.0,
+            "Off-center log n_H=-2.5 filament above -5.0 background must have density_excess_dex > 2.0, got {max_excess}"
+        );
+        assert!(
+            max_fil > 0.5,
+            "Off-center 1D CGM filament must have filament_score > 0.5, got {max_fil}"
+        );
+    }
+
+    #[test]
+    fn test_wave95c_brick_pool_never_evicts_higher_priority_and_coarse_respects_budget() {
+        // A61A-05: BrickPool::touch_or_insert must not evict a higher-or-equal priority resident brick,
+        // and coarse loops in plan_streaming_bricks / plan_igm_to_galaxy_zoom must stop once full.
+        let b = 100_000usize;
+        let mut pool = BrickPool::with_budget_bytes(3 * b);
+        assert!(pool.touch_or_insert(1, 100.0, b));
+        assert!(pool.touch_or_insert(2, 50.0, b));
+        assert!(pool.touch_or_insert(3, 20.0, b));
+        assert_eq!(pool.evictions(), 0);
+
+        // Lower-priority and equal-priority insertions must be rejected without eviction churn
+        assert!(!pool.touch_or_insert(4, 10.0, b));
+        assert!(!pool.touch_or_insert(5, 20.0, b));
+        assert_eq!(pool.evictions(), 0);
+        assert!(pool.contains(1));
+        assert!(pool.contains(2));
+        assert!(pool.contains(3));
+        assert!(!pool.contains(4));
+        assert!(!pool.contains(5));
+
+        // Higher-priority insertion still evicts the lowest-priority resident brick (node 3, prio 20)
+        assert!(pool.touch_or_insert(6, 75.0, b));
+        assert_eq!(pool.evictions(), 1);
+        assert!(pool.contains(1));
+        assert!(pool.contains(2));
+        assert!(pool.contains(6));
+        assert!(!pool.contains(3));
+
+        // Verify coarse-only streaming plan under tight budget (3 slots when >3 coarse nodes exist)
+        // keeps root + highest-priority coarse bricks with zero eviction churn.
+        let snap = GasSnapshot::load_preset("demo-igm", Some(1200)).expect("demo-igm");
+        let cfg = AdaptiveSvoConfig {
+            max_depth: 3,
+            brick_size: 8,
+            ..AdaptiveSvoConfig::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+        let bytes_per_brick = svo.config.bytes_per_brick();
+        let tight_mb = (3 * bytes_per_brick) as f64 / (1024.0 * 1024.0);
+        let mut req = IgmZoomRequest::new([0.0, 0.0, 0.0], 1500.0); // IgmBox -> target_lod_depth <= 1
+        req.vram_budget_mb = Some(tight_mb);
+        let plan = svo.plan_igm_to_galaxy_zoom(&req);
+        assert!(plan.selected.len() <= 3);
+        assert_eq!(
+            plan.evicted_count, 0,
+            "Coarse-only planning under tight budget must not churn-evict higher-priority coarse bricks"
+        );
+        assert!(
+            plan.selected.iter().any(|s| s.depth == 0),
+            "Root depth=0 brick must remain resident and never be evicted by lower-priority coarse bricks"
+        );
     }
 }
