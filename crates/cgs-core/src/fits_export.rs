@@ -305,30 +305,66 @@ fn finalize_card(card_str: &str) -> [u8; FITS_CARD_BYTES] {
     buf
 }
 
-/// Format an uppercase 8-character FITS keyword field (bytes 0..8).
-fn format_keyword(keyword: &str) -> String {
-    let clean: String = keyword
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(8)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    format!("{clean:<8}")
+/// Format an uppercase 8-byte FITS keyword field (bytes 0..8) on the stack with zero heap allocation.
+#[inline]
+fn format_keyword_bytes(keyword: &str) -> [u8; 8] {
+    let mut buf = [b' '; 8];
+    let mut len = 0usize;
+    for b in keyword.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            buf[len] = b.to_ascii_uppercase();
+            len += 1;
+            if len == 8 {
+                break;
+            }
+        }
+    }
+    buf
 }
 
-/// Build a FITS 4.0 logical card (`T` / `F` right-aligned at column 30).
+/// Write sanitized printable ASCII bytes into `dst` starting at `offset`, returning the new offset.
+#[inline]
+fn write_card_ascii(buf: &mut [u8; FITS_CARD_BYTES], mut pos: usize, s: &str) -> usize {
+    for &b in s.as_bytes() {
+        if pos >= FITS_CARD_BYTES {
+            break;
+        }
+        buf[pos] = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
+        pos += 1;
+    }
+    pos
+}
+
+/// Build a FITS 4.0 logical card (`T` / `F` right-aligned at column 30) with zero heap allocation.
 fn card_logical(keyword: &str, val: bool, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format_keyword(keyword);
-    let sym = if val { 'T' } else { 'F' };
-    let line = format!("{kw}= {sym:>20} / {comment}");
-    finalize_card(&line)
+    let mut buf = [b' '; FITS_CARD_BYTES];
+    buf[..8].copy_from_slice(&format_keyword_bytes(keyword));
+    buf[8] = b'=';
+    buf[29] = if val { b'T' } else { b'F' };
+    buf[31] = b'/';
+    write_card_ascii(&mut buf, 33, comment);
+    buf
 }
 
-/// Build a FITS 4.0 integer card (right-aligned in columns 11..=30).
+/// Build a FITS 4.0 integer card (right-aligned in columns 11..=30) with zero heap allocation.
 fn card_int(keyword: &str, val: i64, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format_keyword(keyword);
-    let line = format!("{kw}= {val:>20} / {comment}");
-    finalize_card(&line)
+    use std::io::Write;
+    let mut buf = [b' '; FITS_CARD_BYTES];
+    buf[..8].copy_from_slice(&format_keyword_bytes(keyword));
+    buf[8] = b'=';
+    let mut num_buf = [0u8; 24];
+    let mut cursor = std::io::Cursor::new(&mut num_buf[..]);
+    let _ = write!(cursor, "{val}");
+    let nlen = cursor.position() as usize;
+    let start = if nlen < 20 { 10 + (20 - nlen) } else { 10 };
+    let copy_len = nlen.min(FITS_CARD_BYTES - start);
+    buf[start..start + copy_len].copy_from_slice(&num_buf[..copy_len]);
+    let slash_pos = (start + copy_len).max(30) + 1;
+    if slash_pos + 2 <= FITS_CARD_BYTES {
+        buf[slash_pos] = b'/';
+        write_card_ascii(&mut buf, slash_pos + 2, comment);
+    }
+    buf
 }
 
 /// Format an IEEE-754 floating-point number cleanly within 20 characters for FITS fixed format.
@@ -355,15 +391,30 @@ fn format_fits_f64(val: f64) -> String {
 
 /// Build a FITS 4.0 floating-point card (right-aligned in columns 11..=30).
 fn card_float(keyword: &str, val: f64, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format_keyword(keyword);
+    let mut buf = [b' '; FITS_CARD_BYTES];
+    buf[..8].copy_from_slice(&format_keyword_bytes(keyword));
+    buf[8] = b'=';
     let num = format_fits_f64(val);
-    let line = format!("{kw}= {num:>20} / {comment}");
-    finalize_card(&line)
+    let nbytes = num.as_bytes();
+    let start = if nbytes.len() < 20 {
+        10 + (20 - nbytes.len())
+    } else {
+        10
+    };
+    let copy_len = nbytes.len().min(FITS_CARD_BYTES - start);
+    buf[start..start + copy_len].copy_from_slice(&nbytes[..copy_len]);
+    let slash_pos = (start + copy_len).max(30) + 1;
+    if slash_pos + 2 <= FITS_CARD_BYTES {
+        buf[slash_pos] = b'/';
+        write_card_ascii(&mut buf, slash_pos + 2, comment);
+    }
+    buf
 }
 
 /// Build a FITS 4.0 string card (single-quoted, internal `'` escaped as `''`, min 8 chars).
 fn card_string(keyword: &str, val: &str, comment: &str) -> [u8; FITS_CARD_BYTES] {
-    let kw = format_keyword(keyword);
+    let kw_bytes = format_keyword_bytes(keyword);
+    let kw = std::str::from_utf8(&kw_bytes).unwrap_or("        ");
     // Max content length inside quotes so `KEYWORD = '...'` never exceeds 80 bytes
     let clean = sanitize_fits_ascii(val, 64);
     let mut escaped = String::with_capacity(clean.len());
@@ -380,34 +431,44 @@ fn card_string(keyword: &str, val: &str, comment: &str) -> [u8; FITS_CARD_BYTES]
             escaped.push(ch);
         }
     }
-    let padded = if escaped.len() < 8 {
-        format!("{escaped:<8}")
-    } else {
-        escaped
-    };
-    let quoted = format!("'{padded}'");
-    let line = if quoted.len() < 20 {
-        format!("{kw}= {quoted:<20} / {comment}")
-    } else if comment.is_empty() || kw.len() + 2 + quoted.len() + 3 >= FITS_CARD_BYTES {
-        format!("{kw}= {quoted}")
-    } else {
-        format!("{kw}= {quoted} / {comment}")
-    };
-    finalize_card(&line)
+    let mut buf = [b' '; FITS_CARD_BYTES];
+    buf[..8].copy_from_slice(&kw_bytes);
+    buf[8] = b'=';
+    buf[10] = b'\'';
+    let mut pos = write_card_ascii(&mut buf, 11, &escaped);
+    let padded_end = 11 + escaped.len().max(8);
+    if pos < padded_end && padded_end < FITS_CARD_BYTES {
+        pos = padded_end;
+    }
+    if pos < FITS_CARD_BYTES {
+        buf[pos] = b'\'';
+        pos += 1;
+    }
+    let quoted_len = pos - 10;
+    if quoted_len < 20 {
+        buf[31] = b'/';
+        write_card_ascii(&mut buf, 33, comment);
+    } else if !comment.is_empty() && kw.len() + 2 + quoted_len + 3 < FITS_CARD_BYTES {
+        buf[pos + 1] = b'/';
+        write_card_ascii(&mut buf, pos + 3, comment);
+    }
+    buf
 }
 
 /// Append one or more 80-byte `COMMENT ` or `HISTORY ` cards, wrapping at 72 chars per card.
 fn push_commentary_cards(cards: &mut Vec<[u8; FITS_CARD_BYTES]>, kind: &str, text: &str) {
-    let prefix = format_keyword(kind);
+    let prefix = format_keyword_bytes(kind);
     let clean = sanitize_fits_ascii(text, 512);
     if clean.is_empty() {
         return;
     }
-    let bytes = clean.as_bytes();
-    for chunk in bytes.chunks(72) {
-        let s = std::str::from_utf8(chunk).unwrap_or("");
-        let line = format!("{prefix}{s}");
-        cards.push(finalize_card(&line));
+    for chunk in clean.as_bytes().chunks(72) {
+        let mut buf = [b' '; FITS_CARD_BYTES];
+        buf[..8].copy_from_slice(&prefix);
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[8 + i] = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
+        }
+        cards.push(buf);
     }
 }
 
@@ -1932,5 +1993,78 @@ mod tests {
         meta.datamax = hdr_auto.datamax;
         let fits_explicit = write_fits_2d(&map_nh, nx, ny, &meta).expect("write_fits_2d explicit");
         assert_eq!(fits_auto, fits_explicit);
+    }
+
+    #[test]
+    fn test_wave102b_fits_export_golden_parity() {
+        // 1. Verify zero-alloc card builders match exact 80-byte FITS 4.0 formatting
+        let c_log = card_logical("simple", true, "Conforms to FITS 4.0 standard");
+        assert_eq!(
+            std::str::from_utf8(&c_log).unwrap().trim_end(),
+            "SIMPLE  =                    T / Conforms to FITS 4.0 standard"
+        );
+        let c_int = card_int("bitpix", -32, "IEEE-754 32-bit");
+        assert_eq!(
+            std::str::from_utf8(&c_int).unwrap().trim_end(),
+            "BITPIX  =                  -32 / IEEE-754 32-bit"
+        );
+        let c_flt = card_float("crpix1", 64.5, "Ref pixel");
+        assert_eq!(
+            std::str::from_utf8(&c_flt).unwrap().trim_end(),
+            "CRPIX1  =                 64.5 / Ref pixel"
+        );
+        let c_str = card_string("object", "TNG50's Halo", "Target");
+        assert_eq!(
+            std::str::from_utf8(&c_str).unwrap().trim_end(),
+            "OBJECT  = 'TNG50''s Halo'      / Target"
+        );
+
+        // 2. Verify M4 2D projection golden parity (unweighted NH and weighted Temp)
+        let snap = GasSnapshot::generate_for_object("w102b-fits", None, None, None, 64);
+        let map_nh = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::NH,
+            FitsProjectionAxis::Z,
+            16,
+            16,
+            120.0,
+            [0.0, 0.0, 0.0],
+            0.2,
+        );
+        let map_t = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Temp,
+            FitsProjectionAxis::Y,
+            16,
+            16,
+            120.0,
+            [0.0, 0.0, 0.0],
+            0.2,
+        );
+        assert_eq!(map_nh.len(), 256);
+        assert_eq!(map_t.len(), 256);
+        assert!(map_nh.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(map_nh.iter().any(|&v| v > 0.0));
+        assert!(map_t.iter().any(|&v| v > 0.0));
+
+        // 3. Round-trip FITS Primary HDU header inspection
+        let meta = FitsWcsMetadata::physical_kpc_2d(
+            "w102b-fits",
+            "NH",
+            "cm^-2",
+            "TNG50-1",
+            16,
+            16,
+            120.0,
+            120.0,
+            [0.0, 0.0],
+            ["X-KPC", "Y-KPC"],
+            0.2,
+        );
+        let bytes = write_fits_2d(&map_nh, 16, 16, &meta).expect("write_fits_2d must succeed");
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        let summary = inspect_fits_header(&bytes).expect("inspect_fits_header must succeed");
+        assert_eq!(summary.axes, vec![16, 16]);
+        assert_eq!(summary.object, "w102b-fits");
     }
 }

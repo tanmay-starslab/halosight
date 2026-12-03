@@ -706,7 +706,7 @@ impl UnitConversionSpec {
         match self.metallicity_unit {
             MetallicityUnit::ZSolar => val,
             MetallicityUnit::MassFraction => val / zsun,
-            MetallicityUnit::LogZSolar => 10.0_f64.powf(val.clamp(-6.0, 3.0)),
+            MetallicityUnit::LogZSolar => (val.clamp(-6.0, 3.0) * std::f64::consts::LN_10).exp(),
         }
     }
 
@@ -2464,7 +2464,11 @@ pub fn parse_astropy_ecsv(
             "ECSV column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
         )));
     }
-    let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let row_cap = data_lines
+        .len()
+        .saturating_sub(1)
+        .min(MAX_TEXT_TABLE_CELLS / ncols);
+    let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
     for row_line in &data_lines[1..] {
         let cells = split_row(row_line, delimiter);
@@ -2915,7 +2919,11 @@ fn parse_raw_delimited_columns(
                 "IPAC table column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
             )));
         }
-        let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+        let row_cap = lines
+            .len()
+            .saturating_sub(start_row)
+            .min(MAX_TEXT_TABLE_CELLS / ncols);
+        let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
         let mut total_cells: usize = 0;
         for row in &lines[start_row..] {
             let cells: Vec<&str> = row.split_whitespace().collect();
@@ -2966,7 +2974,11 @@ fn parse_raw_delimited_columns(
             "Delimited table column count {ncols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
         )));
     }
-    let mut vecs: Vec<Vec<f64>> = vec![Vec::new(); ncols];
+    let row_cap = lines
+        .len()
+        .saturating_sub(1)
+        .min(MAX_TEXT_TABLE_CELLS / ncols);
+    let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
     for row in &lines[1..] {
         let cells = split_row(row, delim);
@@ -4683,13 +4695,18 @@ unit_t      =  {unit_t:.12E}\n\
 x,y,z,vx,vy,vz,rho,P,Z,dx\n"
     );
 
+    out.reserve(n * 112);
+    let p_prefac = K_BOLTZMANN_CGS / (DEFAULT_MU_IONIZED * M_PROTON_G * unit_v * unit_v);
+    let ln10 = std::f64::consts::LN_10;
+
     for i in 0..n {
         let arm = (i % 2) as f64 * std::f64::consts::PI;
         let r_kpc = 0.6 + 13.5 * rng.next_f64().powf(0.8);
         let theta = arm + 0.42 * r_kpc + 0.45 * rng.next_normal();
         let z_kpc = (0.35 + 0.06 * r_kpc) * rng.next_normal();
-        let x_kpc = r_kpc * theta.cos();
-        let y_kpc = r_kpc * theta.sin();
+        let (sin_t, cos_t) = theta.sin_cos();
+        let x_kpc = r_kpc * cos_t;
+        let y_kpc = r_kpc * sin_t;
 
         // RAMSES box coordinates in [0, 1] centered at 0.5
         let x_code = (0.5 + x_kpc / 32.0).clamp(0.01, 0.99);
@@ -4697,25 +4714,24 @@ x,y,z,vx,vy,vz,rho,P,Z,dx\n"
         let z_code = (0.5 + z_kpc / 32.0).clamp(0.01, 0.99);
 
         let v_rot = 210.0 * (r_kpc / (r_kpc + 2.2));
-        let vx_code = (-v_rot * theta.sin() + 14.0 * rng.next_normal()) / 100.0;
-        let vy_code = (v_rot * theta.cos() + 14.0 * rng.next_normal()) / 100.0;
-        let vz_code = (12.0 * rng.next_normal()) / 100.0;
+        let vx_code = (-v_rot * sin_t + 14.0 * rng.next_normal()) * 0.01;
+        let vy_code = (v_rot * cos_t + 14.0 * rng.next_normal()) * 0.01;
+        let vz_code = (12.0 * rng.next_normal()) * 0.01;
 
         let is_hot_bubble = i % 7 == 0;
         let nh = if is_hot_bubble {
-            10.0_f64.powf(-2.2 + 0.35 * rng.next_normal()).clamp(1e-3, 0.05)
+            ((-2.2 + 0.35 * rng.next_normal()) * ln10).exp().clamp(1e-3, 0.05)
         } else {
-            (4.5 * (-r_kpc / 4.2).exp() * (-z_kpc.abs() / 0.5).exp() + 0.02).clamp(0.01, 25.0)
+            (4.5 * (-r_kpc / 4.2 - z_kpc.abs() * 2.0).exp() + 0.02).clamp(0.01, 25.0)
         };
         let rho_code = nh; // because unit_d = m_p / X_H
         let temp_k = if is_hot_bubble {
-            10.0_f64.powf(5.8 + 0.3 * rng.next_normal()).clamp(8e4, 4e6)
+            ((5.8 + 0.3 * rng.next_normal()) * ln10).exp().clamp(8e4, 4e6)
         } else {
-            10.0_f64.powf(3.35 + 0.35 * rng.next_normal()).clamp(150.0, 2.5e4)
+            ((3.35 + 0.35 * rng.next_normal()) * ln10).exp().clamp(150.0, 2.5e4)
         };
         // P_code = rho_code * (T_K * k_B / (mu * m_p)) / unit_v^2
-        let p_code =
-            rho_code * (temp_k * K_BOLTZMANN_CGS / (DEFAULT_MU_IONIZED * M_PROTON_G)) / (unit_v * unit_v);
+        let p_code = rho_code * temp_k * p_prefac;
         let z_mass_frac = (1.6 * (-r_kpc / 11.0).exp() + 0.35).clamp(0.1, 2.5) * DEFAULT_SOLAR_Z;
         let dx_code = if r_kpc < 5.0 { 1.0 / 256.0 } else { 1.0 / 128.0 };
 
@@ -4750,6 +4766,9 @@ TopGridDimensions           = 64 64 64\n\
 # ENZO_GRIDS\n\
 level,x,y,z,dx,x-velocity,y-velocity,z-velocity,Density,Temperature,Metallicity\n"
     );
+    out.reserve(n * 112);
+    let nh_to_rho_code = (M_PROTON_G / DEFAULT_XH) / density_units;
+    let ln10 = std::f64::consts::LN_10;
 
     for i in 0..n {
         let s = rng.next_f64() - 0.5; // along main filament spine
@@ -4757,35 +4776,37 @@ level,x,y,z,dx,x-velocity,y-velocity,z-velocity,Density,Temperature,Metallicity\
         let (x_c, y_c, z_c, level) = if is_node {
             let r = 0.045 * rng.next_f64().powf(0.6);
             let th = rng.next_f64() * std::f64::consts::TAU;
+            let (sin_th, cos_th) = th.sin_cos();
             let cz = 2.0 * rng.next_f64() - 1.0;
             let sz = (1.0 - cz * cz).max(0.0).sqrt();
-            (0.5 + r * sz * th.cos(), 0.5 + r * sz * th.sin(), 0.5 + r * cz, 3)
+            (0.5 + r * sz * cos_th, 0.5 + r * sz * sin_th, 0.5 + r * cz, 3)
         } else {
             let perp_r = 0.085 * rng.next_f64().powf(0.7);
             let phi = rng.next_f64() * std::f64::consts::TAU;
+            let (sin_p, cos_p) = phi.sin_cos();
             let wave = 0.08 * (s * std::f64::consts::TAU).sin();
             (
                 (0.5 + 0.85 * s).clamp(0.02, 0.98),
-                (0.5 + wave + perp_r * phi.cos()).clamp(0.02, 0.98),
-                (0.5 - 0.5 * wave + perp_r * phi.sin()).clamp(0.02, 0.98),
+                (0.5 + wave + perp_r * cos_p).clamp(0.02, 0.98),
+                (0.5 - 0.5 * wave + perp_r * sin_p).clamp(0.02, 0.98),
                 if perp_r < 0.035 { 2 } else { 1 },
             )
         };
-        let dx = 1.0 / (32.0 * 2.0_f64.powi(level));
+        let dx = 1.0 / (32.0 * (1u32 << level as u32) as f64);
         let vx = -1.2 * (x_c - 0.5) + 0.45 * rng.next_normal();
         let vy = -1.6 * (y_c - 0.5) + 0.45 * rng.next_normal();
         let vz = -1.6 * (z_c - 0.5) + 0.45 * rng.next_normal();
 
         let nh = if is_node {
-            10.0_f64.powf(-3.3 + 0.4 * rng.next_normal()).clamp(5e-5, 5e-2)
+            ((-3.3 + 0.4 * rng.next_normal()) * ln10).exp().clamp(5e-5, 5e-2)
         } else {
-            10.0_f64.powf(-4.7 + 0.55 * rng.next_normal()).clamp(2e-6, 3e-3)
+            ((-4.7 + 0.55 * rng.next_normal()) * ln10).exp().clamp(2e-6, 3e-3)
         };
-        let rho_code = (nh * M_PROTON_G / DEFAULT_XH) / density_units;
+        let rho_code = nh * nh_to_rho_code;
         let temp_k = if is_node {
-            10.0_f64.powf(5.7 + 0.35 * rng.next_normal()).clamp(5e4, 8e6)
+            ((5.7 + 0.35 * rng.next_normal()) * ln10).exp().clamp(5e4, 8e6)
         } else {
-            10.0_f64.powf(4.35 + 0.35 * rng.next_normal()).clamp(6e3, 4e5)
+            ((4.35 + 0.35 * rng.next_normal()) * ln10).exp().clamp(6e3, 4e5)
         };
         let z_frac = (if is_node { 0.12 } else { 0.015 } * (0.5 + rng.next_f64())) * DEFAULT_SOLAR_Z;
 
@@ -4930,6 +4951,8 @@ fn build_astropy_ecsv_fixture_text(n: usize, seed: u64) -> String {
 x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
     );
 
+    out.reserve(n * 128);
+    let ln10 = std::f64::consts::LN_10;
     for i in 0..n {
         let is_clump = i % 3 == 0;
         let r = if is_clump {
@@ -4940,30 +4963,31 @@ x,y,z,vx,vy,vz,n_H,T_K,mass,Z_sun,hsml,bx_ug,by_ug,bz_ug\n",
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let phi = rng.next_f64() * std::f64::consts::TAU;
-        let x = r * sin_t * phi.cos();
-        let y = r * sin_t * phi.sin();
+        let (sin_p, cos_p) = phi.sin_cos();
+        let x = r * sin_t * cos_p;
+        let y = r * sin_t * sin_p;
         let z = r * cos_t;
 
-        let vx = -140.0 * phi.sin() + 45.0 * rng.next_normal();
-        let vy = 140.0 * phi.cos() + 45.0 * rng.next_normal();
+        let vx = -140.0 * sin_p + 45.0 * rng.next_normal();
+        let vy = 140.0 * cos_p + 45.0 * rng.next_normal();
         let vz = 55.0 * rng.next_normal();
 
         let nh = if is_clump {
-            10.0_f64.powf(-1.9 + 0.45 * rng.next_normal()).clamp(5e-4, 0.4)
+            ((-1.9 + 0.45 * rng.next_normal()) * ln10).exp().clamp(5e-4, 0.4)
         } else {
-            10.0_f64.powf(-3.6 + 0.4 * rng.next_normal()).clamp(5e-6, 0.01)
+            ((-3.6 + 0.4 * rng.next_normal()) * ln10).exp().clamp(5e-6, 0.01)
         };
         let temp = if is_clump {
-            10.0_f64.powf(4.15 + 0.22 * rng.next_normal()).clamp(5e3, 6e4)
+            ((4.15 + 0.22 * rng.next_normal()) * ln10).exp().clamp(5e3, 6e4)
         } else {
-            10.0_f64.powf(5.95 + 0.25 * rng.next_normal()).clamp(1e5, 5e6)
+            ((5.95 + 0.25 * rng.next_normal()) * ln10).exp().clamp(1e5, 5e6)
         };
         let mass = if is_clump { 2.5e5 } else { 1.4e6 };
         let zsun = (0.75 * (-r / 90.0).exp() + 0.1).clamp(0.05, 2.0);
         let hsml = 1.8 + 0.025 * r;
-        let bmag = (3.5 * (nh / 1e-2).powf(0.45)).clamp(0.05, 10.0);
-        let bx = -bmag * phi.sin();
-        let by = bmag * phi.cos();
+        let bmag = (3.5 * (nh * 100.0).powf(0.45)).clamp(0.05, 10.0);
+        let bx = -bmag * sin_p;
+        let by = bmag * cos_p;
         let bz = 0.2 * bmag * rng.next_normal();
 
         let _ = writeln!(
@@ -6030,5 +6054,32 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         let edge_vals = vec![0.0, 250_000_000.25, 500_000_000.5, 750_000_000.75, 1_000_000_001.0];
         let edge_hist = build_histogram_1d_owned("edge", "u", edge_vals, 4);
         assert_eq!(edge_hist.counts, vec![1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn test_wave102b_universal_import_golden_parity() {
+        // 1. Verify LogZSolar exp(val * LN_10) parity against 10.0_f64.powf to <= 1e-12
+        let units = UnitConversionSpec {
+            metallicity_unit: MetallicityUnit::LogZSolar,
+            ..Default::default()
+        };
+        for &log_z in &[-5.5, -2.0, -0.5, 0.0, 0.35, 1.8] {
+            let got = units.metallicity_to_zsun(log_z);
+            let expected = 10.0_f64.powf(log_z);
+            assert_rel_close(got, expected, 1e-12, "LogZSolar parity");
+        }
+
+        // 2. Verify ECSV, RAMSES, and Enzo fixture generation + parsing parity
+        let ecsv_txt = build_astropy_ecsv_fixture_text(48, 2026);
+        let parsed_ecsv = parse_astropy_ecsv(&ecsv_txt, "w102b.ecsv").expect("ECSV fixture must parse");
+        assert_eq!(parsed_ecsv.columns["n_H"].len(), 48);
+
+        let ramses_txt = build_ramses_disk_fixture_text(32, 2026);
+        let parsed_ramses = parse_ramses_dataset(&ramses_txt, "w102b_ramses").expect("RAMSES fixture must parse");
+        assert_eq!(parsed_ramses.columns.values().next().unwrap().len(), 32);
+
+        let enzo_txt = build_enzo_filament_fixture_text(32, 2026);
+        let parsed_enzo = parse_enzo_dataset(&enzo_txt, "w102b_enzo").expect("Enzo fixture must parse");
+        assert_eq!(parsed_enzo.columns.values().next().unwrap().len(), 32);
     }
 }
