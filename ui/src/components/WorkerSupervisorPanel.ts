@@ -219,12 +219,61 @@ export function canMessageWorker(status: WorkerSlotStatus): boolean {
   return status === 'idle' || status === 'running' || status === 'stalled';
 }
 
+export interface WorkerFocusHint {
+  dagId?: string;
+  dagName?: string;
+  nodeId?: string;
+  nodeLabel?: string;
+  tool?: string;
+  slurmJobId?: string | null;
+  kind?: WorkerKind;
+}
+
+/**
+ * Find the best matching worker in the roster for a DAG node handoff hint.
+ */
+export function matchWorkerForDagHint(
+  workers: readonly WorkerRecord[],
+  hint: WorkerFocusHint,
+): WorkerRecord | null {
+  if (workers.length === 0) return null;
+  const slurmId = hint.slurmJobId?.trim().toLowerCase() ?? '';
+  if (slurmId) {
+    const byJob = workers.find(
+      (w) =>
+        w.name.toLowerCase().includes(slurmId) ||
+        w.command_preview.toLowerCase().includes(slurmId) ||
+        w.workdir.toLowerCase().includes(slurmId),
+    );
+    if (byJob) return byJob;
+  }
+  const nodeId = hint.nodeId?.trim().toLowerCase() ?? '';
+  const nodeLabel = hint.nodeLabel?.trim().toLowerCase() ?? '';
+  const tool = hint.tool?.trim().toLowerCase() ?? '';
+  for (const needle of [nodeId, nodeLabel, tool]) {
+    if (!needle) continue;
+    const match = workers.find(
+      (w) =>
+        w.name.toLowerCase().includes(needle) ||
+        w.role.toLowerCase().includes(needle) ||
+        w.command_preview.toLowerCase().includes(needle),
+    );
+    if (match) return match;
+  }
+  if (hint.kind) {
+    const byKind = workers.find((w) => w.kind === hint.kind);
+    if (byKind) return byKind;
+  }
+  return null;
+}
+
 export interface WorkerSupervisorPanelOptions {
   apiBase?: string;
   fetchFn?: typeof fetch;
   pollIntervalMs?: number;
   onStatusToast?: (msg: string) => void;
   onWorkerCountChange?: (activeCount: number) => void;
+  onAttachTerminal?: (worker: WorkerRecord) => void;
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 4000;
@@ -235,6 +284,7 @@ export class WorkerSupervisorPanel {
   private readonly pollIntervalMs: number;
   private readonly onStatusToast?: (msg: string) => void;
   private readonly onWorkerCountChange?: (activeCount: number) => void;
+  private readonly onAttachTerminal?: (worker: WorkerRecord) => void;
 
   private container: HTMLElement | null = null;
   private mounted = false;
@@ -244,6 +294,7 @@ export class WorkerSupervisorPanel {
   private health: WorkerHealthResponse | null = null;
   private selectedWorkerId: string | null = null;
   private selectedDetail: WorkerRecord | null = null;
+  private focusHint: WorkerFocusHint | null = null;
 
   private loading = false;
   private spawning = false;
@@ -273,6 +324,7 @@ export class WorkerSupervisorPanel {
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.onStatusToast = options.onStatusToast;
     this.onWorkerCountChange = options.onWorkerCountChange;
+    this.onAttachTerminal = options.onAttachTerminal;
   }
 
   public mount(container: HTMLElement): void {
@@ -304,6 +356,45 @@ export class WorkerSupervisorPanel {
 
   public getHealth(): WorkerHealthResponse | null {
     return this.health;
+  }
+
+  public getSelectedWorkerId(): string | null {
+    return this.selectedWorkerId;
+  }
+
+  public getFocusHint(): WorkerFocusHint | null {
+    return this.focusHint;
+  }
+
+  /**
+   * Focus or pre-populate worker supervision state when jumping from an
+   * Astro-Orca DAG node.
+   */
+  public focusForDagNode(hint: WorkerFocusHint): void {
+    this.focusHint = { ...hint };
+    const matched = matchWorkerForDagHint(this.workers, this.focusHint);
+    if (matched) {
+      this.selectedWorkerId = matched.id;
+      this.selectedDetail = matched;
+    }
+    const slug = (hint.nodeId || hint.tool || 'dag-worker')
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    this.formState = {
+      ...this.formState,
+      name: slug ? `${slug}-worker` : this.formState.name,
+      role: hint.tool?.trim() || this.formState.role,
+      kind: hint.kind ?? (hint.slurmJobId ? 'slurm_job' : this.formState.kind),
+      launcher:
+        (hint.kind ?? (hint.slurmJobId ? 'slurm_job' : this.formState.kind)) === 'slurm_job'
+          ? 'squeue'
+          : this.formState.launcher,
+    };
+    if (this.mounted && !this.destroyed) {
+      this.render();
+    }
   }
 
   private startPolling(): void {
@@ -373,6 +464,14 @@ export class WorkerSupervisorPanel {
         (w) => w.status === 'running' || w.status === 'stalled',
       ).length;
       this.onWorkerCountChange?.(activeCount);
+
+      if (this.focusHint) {
+        const matched = matchWorkerForDagHint(this.workers, this.focusHint);
+        if (matched) {
+          this.selectedWorkerId = matched.id;
+          this.selectedDetail = matched;
+        }
+      }
 
       if (this.selectedWorkerId) {
         const match = this.workers.find((w) => w.id === this.selectedWorkerId);
@@ -561,6 +660,10 @@ export class WorkerSupervisorPanel {
 
     root.append(this.buildHealthStrip());
 
+    if (this.focusHint) {
+      root.append(this.buildHandoffBanner(this.focusHint));
+    }
+
     if (this.spawnDialogOpen) {
       root.append(this.buildSpawnDialog());
     }
@@ -663,6 +766,64 @@ export class WorkerSupervisorPanel {
 
     strip.append(statusPill, metrics);
     return strip;
+  }
+
+  private buildHandoffBanner(hint: WorkerFocusHint): HTMLElement {
+    const banner = document.createElement('section');
+    banner.className = 'worker-sup-handoff-banner';
+    banner.setAttribute('role', 'status');
+    banner.setAttribute('data-worker-handoff-banner', hint.nodeId ?? hint.tool ?? 'dag');
+
+    const textWrap = document.createElement('div');
+    textWrap.className = 'worker-sup-handoff-text';
+    const title = document.createElement('strong');
+    const nodeDesc = hint.nodeLabel || hint.nodeId || 'DAG Node';
+    title.textContent = `Orchestrator Context: ${nodeDesc}`;
+    const sub = document.createElement('span');
+    sub.className = 'worker-sup-muted';
+    const parts: string[] = [];
+    if (hint.dagName) parts.push(`DAG ${hint.dagName}`);
+    if (hint.tool) parts.push(`tool ${hint.tool}`);
+    if (hint.slurmJobId) parts.push(`Slurm Job ${hint.slurmJobId}`);
+    const matched = matchWorkerForDagHint(this.workers, hint);
+    parts.push(matched ? `Focused worker ${matched.name}` : 'No matching active worker yet');
+    sub.textContent = parts.join(' | ');
+    textWrap.append(title, sub);
+
+    const actions = document.createElement('div');
+    actions.className = 'worker-sup-actions';
+
+    if (!matched) {
+      const spawnForNodeBtn = document.createElement('button');
+      spawnForNodeBtn.type = 'button';
+      spawnForNodeBtn.className = 'agent-ws-btn agent-ws-btn-primary';
+      spawnForNodeBtn.setAttribute('data-worker-handoff-spawn', '');
+      spawnForNodeBtn.setAttribute(
+        'data-tooltip',
+        `Open Spawn Worker form pre-filled for ${nodeDesc}`,
+      );
+      spawnForNodeBtn.textContent = 'Spawn Worker for Node';
+      spawnForNodeBtn.addEventListener('click', () => {
+        this.spawnDialogOpen = true;
+        this.render();
+      });
+      actions.append(spawnForNodeBtn);
+    }
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'agent-ws-btn';
+    dismissBtn.setAttribute('data-worker-handoff-dismiss', '');
+    dismissBtn.setAttribute('data-tooltip', 'Dismiss DAG node handoff banner');
+    dismissBtn.textContent = 'Dismiss';
+    dismissBtn.addEventListener('click', () => {
+      this.focusHint = null;
+      this.render();
+    });
+    actions.append(dismissBtn);
+
+    banner.append(textWrap, actions);
+    return banner;
   }
 
   private buildSpawnDialog(): HTMLElement {
@@ -898,10 +1059,27 @@ export class WorkerSupervisorPanel {
 
       card.append(topRow, metaRow, cmdLine);
 
-      if (canKillWorker(worker.status)) {
-        const cardActions = document.createElement('div');
-        cardActions.className = 'worker-sup-card-actions';
+      const cardActions = document.createElement('div');
+      cardActions.className = 'worker-sup-card-actions';
 
+      const attachBtn = document.createElement('button');
+      attachBtn.type = 'button';
+      attachBtn.className = 'agent-ws-btn worker-sup-attach-btn';
+      attachBtn.setAttribute('data-worker-attach-terminal', worker.id);
+      attachBtn.setAttribute(
+        'data-tooltip',
+        `Attach Terminal in ${worker.name} confined workdir (${worker.workdir})`,
+      );
+      attachBtn.textContent = 'Attach Terminal';
+      attachBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.selectedWorkerId = worker.id;
+        this.selectedDetail = worker;
+        this.onAttachTerminal?.(worker);
+      });
+      cardActions.append(attachBtn);
+
+      if (canKillWorker(worker.status)) {
         const killBtn = document.createElement('button');
         killBtn.type = 'button';
         killBtn.className = 'agent-ws-btn worker-sup-kill-btn';
@@ -917,8 +1095,9 @@ export class WorkerSupervisorPanel {
           void this.killWorker(worker.id);
         });
         cardActions.append(killBtn);
-        card.append(cardActions);
       }
+
+      card.append(cardActions);
 
       list.append(card);
     }
@@ -962,6 +1141,20 @@ export class WorkerSupervisorPanel {
     statusPill.className = `worker-sup-pill is-${w.status}`;
     statusPill.textContent = WORKER_STATUS_LABELS[w.status];
     rightBox.append(statusPill);
+
+    const detailAttachBtn = document.createElement('button');
+    detailAttachBtn.type = 'button';
+    detailAttachBtn.className = 'agent-ws-btn worker-sup-attach-btn';
+    detailAttachBtn.setAttribute('data-worker-detail-attach-terminal', w.id);
+    detailAttachBtn.setAttribute(
+      'data-tooltip',
+      `Open or focus a terminal session in ${w.workdir}`,
+    );
+    detailAttachBtn.textContent = 'Attach Terminal';
+    detailAttachBtn.addEventListener('click', () => {
+      this.onAttachTerminal?.(w);
+    });
+    rightBox.append(detailAttachBtn);
 
     if (canKillWorker(w.status)) {
       const killBtn = document.createElement('button');
