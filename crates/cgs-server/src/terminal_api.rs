@@ -19,8 +19,9 @@
 use crate::jupyter_bridge;
 use crate::AppState;
 use axum::{
+    body::Body,
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -30,12 +31,14 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::broadcast;
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 /// Environment variable that must be set (`=1`) to opt in to local terminal execution.
@@ -56,6 +59,10 @@ pub const MAX_TERMINAL_SESSIONS: usize = 16;
 pub const MAX_SESSION_RING_CHUNKS: usize = 512;
 /// Maximum buffered bytes retained per session ring buffer (512 KiB).
 pub const MAX_SESSION_RING_BYTES: usize = 512 * 1024;
+/// Capacity of the per-session real-time SSE broadcast channel.
+pub const SESSION_STREAM_CHANNEL_CAP: usize = 256;
+/// Keep-alive comment interval for SSE terminal streams.
+const SSE_KEEPALIVE_SECS: u64 = 15;
 
 /// Pre-built quick-command snippet for astrophysics & cluster workflows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +204,15 @@ impl TerminalRingBuffer {
     }
 
     pub fn push(&mut self, command_id: u64, stream: &str, text: String) -> u64 {
+        self.push_and_clone(command_id, stream, text).seq
+    }
+
+    pub fn push_and_clone(
+        &mut self,
+        command_id: u64,
+        stream: &str,
+        text: String,
+    ) -> TerminalOutputChunk {
         let mut bounded_text = text;
         if bounded_text.len() > self.max_bytes {
             let mut cut = self.max_bytes;
@@ -218,14 +234,15 @@ impl TerminalRingBuffer {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(chunk_bytes);
-        self.chunks.push_back(TerminalOutputChunk {
+        let chunk = TerminalOutputChunk {
             seq,
             command_id,
             stream: stream.to_string(),
             text: bounded_text,
             timestamp_ms: now_epoch_ms(),
-        });
-        seq
+        };
+        self.chunks.push_back(chunk.clone());
+        chunk
     }
 
     pub fn since(&self, since_seq: Option<u64>) -> Vec<TerminalOutputChunk> {
@@ -324,14 +341,61 @@ struct TerminalSessionInner {
     ring: TerminalRingBuffer,
 }
 
+/// Real-time Server-Sent Events (SSE) payload emitted by an interactive terminal session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TerminalStreamEvent {
+    /// Initial state snapshot sent immediately upon SSE subscription.
+    Snapshot {
+        session_id: String,
+        label: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_env: Option<String>,
+        running: bool,
+        next_seq: u64,
+    },
+    /// Incremental command / stdout / stderr / system output chunk.
+    Chunk(TerminalOutputChunk),
+    /// Session execution lifecycle update (command started, exited, interrupted, cancelled, timed out).
+    Status {
+        session_id: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_env: Option<String>,
+        running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        interrupted: bool,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default)]
+        timed_out: bool,
+        next_seq: u64,
+    },
+    /// Output ring buffer cleared.
+    Cleared {
+        session_id: String,
+        next_seq: u64,
+    },
+    /// Session deleted or shut down.
+    Closed {
+        session_id: String,
+    },
+}
+
 /// Interactive terminal session with cwd tracking, bounded output ring buffer,
-/// active cancellation token, and guaranteed process-group cleanup on drop.
+/// real-time SSE broadcast channel, active cancellation/interrupt support, and
+/// guaranteed process-group cleanup on drop.
 pub struct TerminalSession {
     pub id: String,
     pub created_at_ms: u64,
     inner: Mutex<TerminalSessionInner>,
     active_pgid: Arc<AtomicU32>,
+    active_interrupted: Arc<AtomicBool>,
     exec_lock: Arc<tokio::sync::Mutex<()>>,
+    events_tx: broadcast::Sender<TerminalStreamEvent>,
 }
 
 impl TerminalSession {
@@ -343,6 +407,7 @@ impl TerminalSession {
         python_env: Option<ActivatedPythonEnv>,
     ) -> Self {
         let now = now_epoch_ms();
+        let (events_tx, _) = broadcast::channel(SESSION_STREAM_CHANNEL_CAP);
         Self {
             id,
             created_at_ms: now,
@@ -360,8 +425,69 @@ impl TerminalSession {
                 ring: TerminalRingBuffer::new(MAX_SESSION_RING_BYTES, MAX_SESSION_RING_CHUNKS),
             }),
             active_pgid: Arc::new(AtomicU32::new(0)),
+            active_interrupted: Arc::new(AtomicBool::new(false)),
             exec_lock: Arc::new(tokio::sync::Mutex::new(())),
+            events_tx,
         }
+    }
+
+    /// Append a chunk to the bounded ring buffer and broadcast it to live SSE subscribers.
+    fn push_chunk(&self, command_id: u64, stream: &str, text: String) -> Option<TerminalOutputChunk> {
+        if text.is_empty() {
+            return None;
+        }
+        let chunk = {
+            let mut guard = self.inner.lock().ok()?;
+            let c = guard.ring.push_and_clone(command_id, stream, text);
+            guard.updated_at_ms = now_epoch_ms();
+            c
+        };
+        let _ = self.events_tx.send(TerminalStreamEvent::Chunk(chunk.clone()));
+        Some(chunk)
+    }
+
+    /// Broadcast a status transition event to all live SSE subscribers.
+    fn emit_status(
+        &self,
+        exit_code: Option<i32>,
+        interrupted: bool,
+        cancelled: bool,
+        timed_out: bool,
+    ) {
+        let event = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
+            };
+            TerminalStreamEvent::Status {
+                session_id: self.id.clone(),
+                cwd: guard.cwd.to_string_lossy().to_string(),
+                active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+                running: guard.running,
+                exit_code,
+                interrupted,
+                cancelled,
+                timed_out,
+                next_seq: guard.ring.next_seq(),
+            }
+        };
+        let _ = self.events_tx.send(event);
+    }
+
+    /// Send `SIGINT` (Ctrl+C) to the currently running process group in this session.
+    /// Returns `true` if a running process group was signaled.
+    pub fn interrupt_active(&self) -> bool {
+        let pgid = self.active_pgid.load(Ordering::Acquire);
+        if pgid > 1 && interrupt_process_group(pgid) {
+            self.active_interrupted.store(true, Ordering::Release);
+            let cmd_id = self
+                .inner
+                .lock()
+                .map(|g| g.command_seq)
+                .unwrap_or(0);
+            let _ = self.push_chunk(cmd_id, "system", "^C (SIGINT)".to_string());
+            return true;
+        }
+        false
     }
 
     /// Cancel any running command in this session and SIGKILL its process group immediately.
@@ -408,6 +534,9 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         let _ = self.cancel_active();
+        let _ = self.events_tx.send(TerminalStreamEvent::Closed {
+            session_id: self.id.clone(),
+        });
     }
 }
 
@@ -704,6 +833,7 @@ pub struct ListTerminalSessionsResponse {
     pub enabled: bool,
     pub requires_auth: bool,
     pub loopback_bind: bool,
+    pub interrupt_supported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_env: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -739,6 +869,8 @@ pub struct SessionExecResponse {
     pub truncated: bool,
     pub timed_out: bool,
     pub cancelled: bool,
+    #[serde(default)]
+    pub interrupted: bool,
     pub duration_ms: u64,
     pub next_seq: u64,
 }
@@ -919,12 +1051,7 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
         .map(|(prefix, _)| format!("\n{prefix}"));
 
     let push_to_ring = |text: String| {
-        if !text.is_empty() {
-            if let Ok(mut inner) = session.inner.lock() {
-                inner.ring.push(command_id, stream, text);
-                inner.updated_at_ms = now_epoch_ms();
-            }
-        }
+        let _ = session.push_chunk(command_id, stream, text);
     };
 
     loop {
@@ -1029,37 +1156,62 @@ impl Drop for SessionExecDropGuard {
     fn drop(&mut self) {
         if self.active {
             self.session.active_pgid.store(0, Ordering::Release);
+            self.session
+                .active_interrupted
+                .store(false, Ordering::Release);
             if let Ok(mut inner) = self.session.inner.lock() {
                 inner.running = false;
                 inner.active_command = None;
                 inner.active_cancel = None;
                 inner.updated_at_ms = now_epoch_ms();
             }
+            self.session.emit_status(None, false, true, false);
         }
     }
 }
 
-/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`).
+/// Send a POSIX signal to the dedicated Unix process group (`-pgid`).
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // SAFETY: POSIX `kill(-pgid, SIGKILL)` with `pgid > 1` targets only the
+fn signal_process_group(pid: u32, sig: std::ffi::c_int) -> bool {
+    // SAFETY: POSIX `kill(-pgid, sig)` with `pgid > 1` targets only the
     // dedicated process group created via `Command::process_group(0)`.
     // Guarding `pgid > 1` guarantees `-pgid <= -2` (never 0 or -1).
     extern "C" {
         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
     }
-    const SIGKILL: std::ffi::c_int = 9;
     if let Ok(pgid) = i32::try_from(pid) {
         if pgid > 1 {
-            unsafe {
-                let _ = kill(-pgid, SIGKILL);
-            }
+            let rc = unsafe { kill(-pgid, sig) };
+            return rc == 0;
         }
     }
+    false
+}
+
+#[cfg(unix)]
+const POSIX_SIGINT: std::ffi::c_int = 2;
+#[cfg(unix)]
+const POSIX_SIGKILL: std::ffi::c_int = 9;
+
+/// Send `SIGKILL` to the dedicated Unix process group (`-pgid`).
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    let _ = signal_process_group(pid, POSIX_SIGKILL);
 }
 
 #[cfg(not(unix))]
 fn kill_process_group(_pid: u32) {}
+
+/// Send `SIGINT` (Ctrl+C) to the dedicated Unix process group (`-pgid`).
+#[cfg(unix)]
+fn interrupt_process_group(pid: u32) -> bool {
+    signal_process_group(pid, POSIX_SIGINT)
+}
+
+#[cfg(not(unix))]
+fn interrupt_process_group(_pid: u32) -> bool {
+    false
+}
 
 /// RAII guard that ensures the child's entire Unix process group is killed and
 /// background pipe-reader tasks are aborted if the handler times out or is
@@ -1486,6 +1638,7 @@ pub async fn list_sessions_handler(State(state): State<AppState>) -> Response {
         enabled,
         requires_auth: state.auth_token.is_some(),
         loopback_bind,
+        interrupt_supported: cfg!(unix),
         active_env,
         allowed_roots,
         snippets: quick_command_snippets(),
@@ -1612,6 +1765,273 @@ pub async fn session_output_handler(
     Json(resp).into_response()
 }
 
+/// Format a single Server-Sent Event frame with optional event ID.
+fn format_sse_frame(event_name: &str, id: Option<u64>, data: &str) -> String {
+    let mut frame = String::with_capacity(event_name.len() + data.len() + 32);
+    if let Some(ev_id) = id {
+        frame.push_str("id: ");
+        frame.push_str(&ev_id.to_string());
+        frame.push('\n');
+    }
+    frame.push_str("event: ");
+    frame.push_str(event_name);
+    frame.push('\n');
+    for line in data.split('\n') {
+        frame.push_str("data: ");
+        frame.push_str(line);
+        frame.push('\n');
+    }
+    frame.push('\n');
+    frame
+}
+
+/// `GET /api/terminal/sessions/{id}/stream`
+///
+/// Real-time Server-Sent Events (SSE) output stream for an interactive terminal session.
+/// Emits `snapshot`, incremental `chunk` (with monotonic `id: <seq>`), `status`, `cleared`,
+/// and `closed` events, plus periodic `: keepalive` comments.
+pub async fn session_stream_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<SessionOutputQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let session = {
+        let sessions = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned");
+        sessions.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let since_seq = query.since_seq.or(last_event_id);
+
+    // Subscribe BEFORE reading backlog so no chunks are missed between snapshot and live stream.
+    let mut rx = session.events_tx.subscribe();
+    let (snapshot_event, backlog) = {
+        let guard = session.inner.lock().expect("terminal session lock poisoned");
+        let snap = TerminalStreamEvent::Snapshot {
+            session_id: session.id.clone(),
+            label: guard.label.clone(),
+            cwd: guard.cwd.to_string_lossy().to_string(),
+            active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+            running: guard.running,
+            next_seq: guard.ring.next_seq(),
+        };
+        let chunks = guard.ring.since(since_seq);
+        (snap, chunks)
+    };
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    let stream_session = Arc::clone(&session);
+
+    tokio::spawn(async move {
+        let mut last_sent_seq = since_seq.unwrap_or(0);
+
+        if let Ok(json_str) = serde_json::to_string(&snapshot_event) {
+            let frame = format_sse_frame("snapshot", None, &json_str);
+            if writer.write_all(frame.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+
+        for chunk in backlog {
+            if chunk.seq > last_sent_seq {
+                last_sent_seq = chunk.seq;
+                if let Ok(json_str) = serde_json::to_string(&chunk) {
+                    let frame = format_sse_frame("chunk", Some(chunk.seq), &json_str);
+                    if writer.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if writer.flush().await.is_err() {
+            return;
+        }
+
+        let keepalive = tokio::time::sleep(Duration::from_secs(SSE_KEEPALIVE_SECS));
+        tokio::pin!(keepalive);
+
+        loop {
+            tokio::select! {
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(TerminalStreamEvent::Chunk(chunk)) => {
+                            if chunk.seq > last_sent_seq {
+                                last_sent_seq = chunk.seq;
+                                if let Ok(json_str) = serde_json::to_string(&chunk) {
+                                    let frame = format_sse_frame("chunk", Some(chunk.seq), &json_str);
+                                    if writer.write_all(frame.as_bytes()).await.is_err()
+                                        || writer.flush().await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(ev @ TerminalStreamEvent::Status { .. }) => {
+                            if let Ok(json_str) = serde_json::to_string(&ev) {
+                                let frame = format_sse_frame("status", None, &json_str);
+                                if writer.write_all(frame.as_bytes()).await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(ev @ TerminalStreamEvent::Cleared { .. }) => {
+                            if let Ok(json_str) = serde_json::to_string(&ev) {
+                                let frame = format_sse_frame("cleared", None, &json_str);
+                                if writer.write_all(frame.as_bytes()).await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(ev @ TerminalStreamEvent::Snapshot { .. }) => {
+                            if let Ok(json_str) = serde_json::to_string(&ev) {
+                                let frame = format_sse_frame("snapshot", None, &json_str);
+                                if writer.write_all(frame.as_bytes()).await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(ev @ TerminalStreamEvent::Closed { .. }) => {
+                            if let Ok(json_str) = serde_json::to_string(&ev) {
+                                let frame = format_sse_frame("closed", None, &json_str);
+                                let _ = writer.write_all(frame.as_bytes()).await;
+                                let _ = writer.flush().await;
+                            }
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let missed = {
+                                let Ok(guard) = stream_session.inner.lock() else {
+                                    break;
+                                };
+                                guard.ring.since(Some(last_sent_seq))
+                            };
+                            for chunk in missed {
+                                if chunk.seq > last_sent_seq {
+                                    last_sent_seq = chunk.seq;
+                                    if let Ok(json_str) = serde_json::to_string(&chunk) {
+                                        let frame = format_sse_frame("chunk", Some(chunk.seq), &json_str);
+                                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            if writer.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                () = &mut keepalive => {
+                    if writer.write_all(b": keepalive\n\n").await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                    keepalive.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(SSE_KEEPALIVE_SECS));
+                }
+            }
+        }
+    });
+
+    let mut resp = Response::new(Body::from_stream(ReaderStream::new(reader)));
+    *resp.status_mut() = StatusCode::OK;
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
+}
+
+/// `POST /api/terminal/sessions/{id}/interrupt`
+///
+/// Sends `SIGINT` (Ctrl+C) to the currently running child process group in this session.
+pub async fn session_interrupt_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let bind_addr = state.notebook.bind_addr();
+    if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+        return forbidden_policy_response(reason);
+    }
+
+    let session = {
+        let sessions = state
+            .terminal
+            .sessions
+            .read()
+            .expect("terminal sessions lock poisoned");
+        sessions.get(&id).cloned()
+    };
+    let Some(session) = session else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    if !cfg!(unix) {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "session_id": id,
+                "interrupted": false,
+                "supported": false,
+                "signal": "SIGINT",
+                "error": "SIGINT process-group interrupt is not supported on this platform; use Kill instead.",
+            })),
+        )
+            .into_response();
+    }
+
+    let interrupted = session.interrupt_active();
+    Json(json!({
+        "session_id": id,
+        "interrupted": interrupted,
+        "supported": true,
+        "signal": "SIGINT",
+    }))
+    .into_response()
+}
+
 /// `POST /api/terminal/sessions/{id}/cancel`
 pub async fn session_cancel_handler(
     State(state): State<AppState>,
@@ -1678,6 +2098,10 @@ pub async fn session_clear_handler(
         guard.updated_at_ms = now_epoch_ms();
         guard.ring.next_seq()
     };
+    let _ = session.events_tx.send(TerminalStreamEvent::Cleared {
+        session_id: id.clone(),
+        next_seq,
+    });
     Json(json!({
         "session_id": id,
         "cleared": true,
@@ -1713,6 +2137,9 @@ pub async fn delete_session_handler(
     };
 
     let cancelled_active = session.cancel_active();
+    let _ = session.events_tx.send(TerminalStreamEvent::Closed {
+        session_id: id.clone(),
+    });
     drop(session);
 
     Json(json!({
@@ -1791,8 +2218,11 @@ pub async fn session_exec_handler(
 
         guard.command_seq = guard.command_seq.saturating_add(1);
         let cmd_id = guard.command_seq;
-        guard.ring.push(cmd_id, "command", command.to_string());
+        let cmd_chunk = guard.ring.push_and_clone(cmd_id, "command", command.to_string());
         guard.updated_at_ms = now_epoch_ms();
+        let _ = session
+            .events_tx
+            .send(TerminalStreamEvent::Chunk(cmd_chunk));
 
         // Fast-path standalone `cd` commands with strict confinement enforcement.
         if let Some(cd_target) = parse_standalone_cd(command) {
@@ -1806,18 +2236,32 @@ pub async fn session_exec_handler(
                     guard.cwd = new_cwd.clone();
                     guard.last_exit_code = Some(0);
                     let next_seq = guard.ring.next_seq();
+                    let active_env = guard.python_env.as_ref().map(|e| e.name.clone());
+                    let new_cwd_str = new_cwd.to_string_lossy().to_string();
+                    let _ = session.events_tx.send(TerminalStreamEvent::Status {
+                        session_id: session.id.clone(),
+                        cwd: new_cwd_str.clone(),
+                        active_env: active_env.clone(),
+                        running: false,
+                        exit_code: Some(0),
+                        interrupted: false,
+                        cancelled: false,
+                        timed_out: false,
+                        next_seq,
+                    });
                     return Json(SessionExecResponse {
                         session_id: session.id.clone(),
                         command_id: cmd_id,
                         command: command.to_string(),
-                        cwd: new_cwd.to_string_lossy().to_string(),
-                        active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+                        cwd: new_cwd_str,
+                        active_env,
                         exit_code: Some(0),
                         stdout: String::new(),
                         stderr: String::new(),
                         truncated: false,
                         timed_out: false,
                         cancelled: false,
+                        interrupted: false,
                         duration_ms: 0,
                         next_seq,
                     })
@@ -1829,20 +2273,37 @@ pub async fn session_exec_handler(
                         | CwdConfinementError::OutsideAllowedRoots(m) => m,
                     };
                     guard.last_exit_code = Some(1);
-                    guard.ring.push(cmd_id, "stderr", msg.clone());
+                    let err_chunk = guard.ring.push_and_clone(cmd_id, "stderr", msg.clone());
                     let next_seq = guard.ring.next_seq();
+                    let active_env = guard.python_env.as_ref().map(|e| e.name.clone());
+                    let base_cwd_str = base_cwd.to_string_lossy().to_string();
+                    let _ = session
+                        .events_tx
+                        .send(TerminalStreamEvent::Chunk(err_chunk));
+                    let _ = session.events_tx.send(TerminalStreamEvent::Status {
+                        session_id: session.id.clone(),
+                        cwd: base_cwd_str.clone(),
+                        active_env: active_env.clone(),
+                        running: false,
+                        exit_code: Some(1),
+                        interrupted: false,
+                        cancelled: false,
+                        timed_out: false,
+                        next_seq,
+                    });
                     return Json(SessionExecResponse {
                         session_id: session.id.clone(),
                         command_id: cmd_id,
                         command: command.to_string(),
-                        cwd: base_cwd.to_string_lossy().to_string(),
-                        active_env: guard.python_env.as_ref().map(|e| e.name.clone()),
+                        cwd: base_cwd_str,
+                        active_env,
                         exit_code: Some(1),
                         stdout: String::new(),
                         stderr: msg,
                         truncated: false,
                         timed_out: false,
                         cancelled: false,
+                        interrupted: false,
                         duration_ms: 0,
                         next_seq,
                     })
@@ -1862,6 +2323,9 @@ pub async fn session_exec_handler(
         };
         (base_cwd, env_cfg, cmd_id, token)
     };
+
+    session.active_interrupted.store(false, Ordering::Release);
+    session.emit_status(None, false, false, false);
 
     let mut session_drop_guard = SessionExecDropGuard::new(Arc::clone(&session));
 
@@ -1911,14 +2375,22 @@ pub async fn session_exec_handler(
         Ok(c) => c,
         Err(err) => {
             session_drop_guard.disarm();
-            if let Ok(mut guard) = session.inner.lock() {
+            let err_chunk = if let Ok(mut guard) = session.inner.lock() {
                 guard.running = false;
                 guard.active_command = None;
                 guard.active_cancel = None;
-                guard
-                    .ring
-                    .push(command_id, "stderr", format!("Failed to spawn shell: {err}"));
+                Some(guard.ring.push_and_clone(
+                    command_id,
+                    "stderr",
+                    format!("Failed to spawn shell: {err}"),
+                ))
+            } else {
+                None
+            };
+            if let Some(chunk) = err_chunk {
+                let _ = session.events_tx.send(TerminalStreamEvent::Chunk(chunk));
             }
+            session.emit_status(None, false, false, false);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": format!("Failed to spawn local shell: {err}") })),
@@ -1979,29 +2451,32 @@ pub async fn session_exec_handler(
     );
 
     let (exit_code, timed_out, cancelled) = tokio::select! {
-        res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
-            match res {
-                Ok(Ok(status)) => (status.code(), false, false),
-                Ok(Err(_)) => (None, false, false),
-                Err(_) => {
-                    guard.kill_group();
-                    let _ = child.kill().await;
-                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
-                    (None, true, false)
-                }
-            }
-        }
+        biased;
         _ = cancel_token.cancelled() => {
             guard.kill_group();
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             (None, false, true)
         }
+        res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()) => {
+            let was_cancelled = cancel_token.is_cancelled();
+            match res {
+                Ok(Ok(status)) => (status.code(), false, was_cancelled),
+                Ok(Err(_)) => (None, false, was_cancelled),
+                Err(_) => {
+                    guard.kill_group();
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                    (None, true, was_cancelled)
+                }
+            }
+        }
     };
 
     session.active_pgid.store(0, Ordering::Release);
+    let interrupted = !cancelled && !timed_out && session.active_interrupted.swap(false, Ordering::AcqRel);
 
-    let drain_budget = if timed_out || cancelled {
+    let drain_budget = if timed_out || cancelled || interrupted {
         Duration::from_millis(250)
     } else {
         Duration::from_secs(2)
@@ -2046,13 +2521,14 @@ pub async fn session_exec_handler(
 
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    let (final_cwd, active_env_name, next_seq) = {
+    let (final_cwd, active_env_name, next_seq, extra_chunks) = {
         let mut inner = session.inner.lock().expect("terminal session lock poisoned");
         inner.running = false;
         inner.active_command = None;
         inner.active_cancel = None;
         inner.last_exit_code = exit_code;
         inner.updated_at_ms = now_epoch_ms();
+        let mut emitted: Vec<TerminalOutputChunk> = Vec::new();
 
         if let Some(parsed_cwd) = maybe_new_cwd {
             match validate_confined_cwd(&parsed_cwd, &allowed_roots) {
@@ -2068,21 +2544,29 @@ pub async fn session_exec_handler(
                         stderr_str.push('\n');
                     }
                     stderr_str.push_str(&note);
-                    inner.ring.push(command_id, "stderr", note);
+                    emitted.push(inner.ring.push_and_clone(command_id, "stderr", note));
                 }
             }
         }
 
         if cancelled {
-            inner
-                .ring
-                .push(command_id, "system", "Command cancelled.".to_string());
+            emitted.push(
+                inner
+                    .ring
+                    .push_and_clone(command_id, "system", "Command cancelled.".to_string()),
+            );
+        } else if interrupted {
+            emitted.push(inner.ring.push_and_clone(
+                command_id,
+                "system",
+                "Command interrupted (SIGINT).".to_string(),
+            ));
         } else if timed_out {
-            inner.ring.push(
+            emitted.push(inner.ring.push_and_clone(
                 command_id,
                 "system",
                 format!("Command timed out after {timeout_secs}s."),
-            );
+            ));
         }
 
         session_drop_guard.disarm();
@@ -2091,8 +2575,14 @@ pub async fn session_exec_handler(
             inner.cwd.to_string_lossy().to_string(),
             inner.python_env.as_ref().map(|e| e.name.clone()),
             inner.ring.next_seq(),
+            emitted,
         )
     };
+
+    for chunk in extra_chunks {
+        let _ = session.events_tx.send(TerminalStreamEvent::Chunk(chunk));
+    }
+    session.emit_status(exit_code, interrupted, cancelled, timed_out);
 
     Json(SessionExecResponse {
         session_id: session.id.clone(),
@@ -2106,6 +2596,7 @@ pub async fn session_exec_handler(
         truncated,
         timed_out,
         cancelled,
+        interrupted,
         duration_ms,
         next_seq,
     })
@@ -3113,6 +3604,352 @@ mod tests {
         assert!(
             !all_stdout.contains("__CGS_CWD_"),
             "CWD sentinel leaked into streamed ring output: {all_stdout}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_stream_enforces_policy_auth_and_404() {
+        // Disabled -> 403
+        let disabled_app = build_router(test_state().with_terminal_enabled(false));
+        let resp = disabled_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/sessions/term-1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Non-loopback -> 403
+        let non_loopback = test_state().with_terminal_enabled(true);
+        non_loopback.notebook.set_bind_addr("0.0.0.0:8790");
+        let resp = build_router(non_loopback)
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/sessions/term-1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Auth token required -> 401 when missing
+        let authed_state = test_state()
+            .with_terminal_enabled(true)
+            .with_auth_token("cgs-stream-token");
+        let authed_app = build_router(authed_state);
+        let resp = authed_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/sessions/term-1/stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Unknown session with valid token -> 404
+        let resp = authed_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/sessions/does-not-exist/stream")
+                    .header(header::AUTHORIZATION, "Bearer cgs-stream-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_stream_emits_live_sse_snapshot_chunks_status_and_closed() {
+        let root = crate::test_temp::unique_test_dir("cgs-terminal-sse");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(root.clone())
+            .with_allowed_roots_override(vec![root.clone()]);
+        let app = build_router(state);
+
+        // Create session
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"SSE Tab"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created = read_json(create_resp).await;
+        let session_id = created["id"].as_str().unwrap().to_string();
+
+        // Open SSE stream
+        let stream_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let ct = stream_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.starts_with("text/event-stream"),
+            "expected text/event-stream content type, got: {ct}"
+        );
+
+        let mut body = stream_resp.into_body();
+
+        // Execute a command that emits stdout and stderr while stream is open
+        let exec_app = app.clone();
+        let exec_sid = session_id.clone();
+        let exec_task = tokio::spawn(async move {
+            exec_app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"command":"printf 'sse-out-hello\\n'; printf 'sse-err-hello\\n' >&2"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        let exec_resp = exec_task.await.unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+
+        // Delete session to emit `closed` event and close the SSE stream cleanly
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/terminal/sessions/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        // Collect all SSE frames until stream EOF
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_secs(2), body.frame()).await {
+                Ok(Some(Ok(frame))) => {
+                    if let Some(data) = frame.data_ref() {
+                        collected.push_str(&String::from_utf8_lossy(data));
+                    }
+                }
+                Ok(None) => break,
+                _ => break,
+            }
+        }
+
+        assert!(
+            collected.contains("event: snapshot\n"),
+            "expected snapshot SSE event: {collected}"
+        );
+        assert!(
+            collected.contains("event: chunk\n"),
+            "expected chunk SSE event: {collected}"
+        );
+        assert!(
+            collected.contains("sse-out-hello"),
+            "expected streamed stdout payload: {collected}"
+        );
+        assert!(
+            collected.contains("sse-err-hello"),
+            "expected streamed stderr payload: {collected}"
+        );
+        assert!(
+            collected.contains("event: status\n"),
+            "expected status SSE event: {collected}"
+        );
+        assert!(
+            collected.contains("event: closed\n"),
+            "expected closed SSE event: {collected}"
+        );
+        assert!(
+            !collected.contains("__CGS_CWD_"),
+            "CWD sentinel must never leak into SSE stream: {collected}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_interrupt_sends_sigint_to_running_process_group_and_enforces_security() {
+        // Disabled -> 403
+        let disabled_app = build_router(test_state().with_terminal_enabled(false));
+        let resp = disabled_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions/term-1/interrupt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let root = crate::test_temp::unique_test_dir("cgs-terminal-sigint");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(root.clone())
+            .with_allowed_roots_override(vec![root.clone()]);
+        let app = build_router(state);
+
+        // Unknown session -> 404
+        let not_found = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions/missing/interrupt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        // Create session
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"Interrupt Tab"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Idle session -> interrupted: false
+        let idle_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idle_resp.status(), StatusCode::OK);
+        let idle_body = read_json(idle_resp).await;
+        assert_eq!(idle_body["interrupted"], false);
+        assert_eq!(idle_body["signal"], "SIGINT");
+
+        // Launch a long-running sleep command
+        let exec_app = app.clone();
+        let exec_sid = session_id.clone();
+        let exec_handle = tokio::spawn(async move {
+            exec_app
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/terminal/sessions/{exec_sid}/exec"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"command":"sleep 30","timeout_secs":30}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until session reports running == true
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut is_running = false;
+        while Instant::now() < deadline {
+            let out = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = read_json(out).await;
+            if body["running"] == true {
+                is_running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(is_running, "expected session to enter running state");
+
+        // Interrupt via POST /api/terminal/sessions/{id}/interrupt (SIGINT)
+        let interrupt_started = Instant::now();
+        let int_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/interrupt"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(int_resp.status(), StatusCode::OK);
+        let int_body = read_json(int_resp).await;
+        assert_eq!(int_body["interrupted"], true);
+        assert_eq!(int_body["signal"], "SIGINT");
+
+        let exec_resp = tokio::time::timeout(Duration::from_secs(5), exec_handle)
+            .await
+            .expect("sleep 30 should terminate promptly after SIGINT")
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_body = read_json(exec_resp).await;
+        assert_eq!(exec_body["interrupted"], true);
+        assert_eq!(exec_body["timed_out"], false);
+        assert!(
+            interrupt_started.elapsed() < Duration::from_secs(5),
+            "SIGINT cancellation took too long"
         );
     }
 

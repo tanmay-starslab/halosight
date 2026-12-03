@@ -119,6 +119,7 @@ export const LABS_HUB_IDS: readonly string[] = [
   'habitability-ebm',
   'stellar-evo',
   'open-hdf5',
+  'local-data-browser',
   'universal-importer',
   'remote-compute',
   'project-bundler',
