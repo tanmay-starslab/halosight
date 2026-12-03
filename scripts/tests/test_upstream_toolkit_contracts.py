@@ -1,0 +1,268 @@
+"""Deterministic contract tests for HaloSight's 46 Dual-Engine Upstream Scientific Toolkits.
+
+Verifies Wave 89C invariants across:
+  1. Canonical 46-toolkit parity across Python probe, upstream introspector,
+     Rust server routes (`lib.rs`), `backends_api.rs`, `upstream_runner.rs`,
+     and the UI registry (`ui/src/lib/toolkitRegistry.ts` & `toolkitIds.ts`).
+  2. Explicit upstream package name, import probe, minimum version, and
+     supported input file extensions (`.fits`, `.hdf5`, `.h5`, `.dat`, `.csv`)
+     for every registered dual-engine toolkit.
+  3. Provenance metadata (`engine: "upstream" | "builtin_rust"`) and zero
+     broken or orphaned upstream runner / route mappings.
+  4. Input-file extension validation invariants in `upstream_runner.rs`.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import cgs_backends_probe as probe  # noqa: E402
+import cgs_live_client as live_client  # noqa: E402
+import cgs_upstream_inspect as upstream_inspect  # noqa: E402
+
+SERVER_LIB_RS = REPO_ROOT / "crates" / "cgs-server" / "src" / "lib.rs"
+BACKENDS_API_RS = REPO_ROOT / "crates" / "cgs-server" / "src" / "backends_api.rs"
+UPSTREAM_RUNNER_RS = REPO_ROOT / "crates" / "cgs-server" / "src" / "upstream_runner.rs"
+UI_TOOLKIT_REGISTRY_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitRegistry.ts"
+UI_TOOLKIT_IDS_TS = REPO_ROOT / "ui" / "src" / "lib" / "toolkitIds.ts"
+
+CANONICAL_SCIENTIFIC_EXTENSIONS = {".fits", ".hdf5", ".h5", ".dat", ".csv", ".txt"}
+VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+
+
+def _parse_ui_toolkit_specs() -> dict[str, dict[str, object]]:
+    """Parse all static ExternalToolkitSpec entries from ui/src/lib/toolkitRegistry.ts."""
+    src = UI_TOOLKIT_REGISTRY_TS.read_text(encoding="utf-8")
+    specs_region = src.split("const registryMap", 1)[0]
+
+    # Split on object boundaries that begin with `id: '<slug>',`
+    block_re = re.compile(
+        r"id:\s*'([a-z0-9_-]+)',\s*(.*?)\n\s*supportsPopout:\s*(true|false),",
+        re.DOTALL,
+    )
+    specs: dict[str, dict[str, object]] = {}
+    for match in block_re.finditer(specs_region):
+        tid = match.group(1)
+        body = match.group(2)
+
+        def _extract_str(field: str) -> str | None:
+            m = re.search(rf"{field}:\s*'([^']+)'", body)
+            return m.group(1) if m else None
+
+        ext_match = re.search(r"supportedInputExtensions:\s*\[([^\]]*)\]", body, re.DOTALL)
+        exts = re.findall(r"'([^']+)'", ext_match.group(1)) if ext_match else []
+
+        specs[tid] = {
+            "upstreamPackage": _extract_str("upstreamPackage"),
+            "upstreamImportProbe": _extract_str("upstreamImportProbe"),
+            "minUpstreamVersion": _extract_str("minUpstreamVersion"),
+            "supportedInputExtensions": exts,
+            "installCmd": _extract_str("installCmd"),
+            "canonicalDeckFilename": _extract_str("canonicalDeckFilename"),
+        }
+    return specs
+
+
+def _parse_rust_str_slice(path: Path, const_name: str) -> list[str]:
+    src = path.read_text(encoding="utf-8")
+    m = re.search(
+        rf"pub const {const_name}:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+        src,
+        re.DOTALL,
+    )
+    assert m is not None, f"Could not find `pub const {const_name}` in {path}"
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def test_all_46_canonical_toolkits_have_consistent_backend_routing_and_zero_orphans() -> None:
+    canonical = set(live_client.CANONICAL_TOOLKIT_SLUGS)
+    assert len(canonical) == 46
+
+    # 1. Server routes in crates/cgs-server/src/lib.rs
+    lib_src = SERVER_LIB_RS.read_text(encoding="utf-8")
+    all_routes = set(re.findall(r'"(/api/[^"]+)"', lib_src))
+    toolkit_routes = [r for r in all_routes if r.startswith("/api/toolkits/")]
+    route_slugs = {r.split("/")[3] for r in toolkit_routes if len(r.split("/")) >= 4}
+
+    assert route_slugs == canonical, (
+        f"Server /api/toolkits/* routes drift from canonical 46 toolkits: "
+        f"missing={canonical - route_slugs}, orphaned={route_slugs - canonical}"
+    )
+
+    for slug in sorted(canonical):
+        status_sub = live_client.TOOLKIT_STATUS_SUBPATH.get(slug, "status")
+        expected_status = f"/api/toolkits/{slug}/{status_sub}"
+        assert expected_status in all_routes, f"Missing status route {expected_status} for {slug}"
+        slug_routes = [r for r in toolkit_routes if r.startswith(f"/api/toolkits/{slug}/")]
+        assert len(slug_routes) >= 2, f"Toolkit {slug} must expose both status and execution routes"
+
+    # 2. Backend probe catalog
+    probe_toolkits = {s.toolkit_id for s in probe.BACKEND_CATALOG if s.toolkit_id != "core"}
+    assert probe_toolkits == canonical
+
+    # 3. Upstream introspector module-to-toolkit mapping
+    inspect_toolkits = set(upstream_inspect.UPSTREAM_MODULE_TO_TOOLKIT.values())
+    assert inspect_toolkits == canonical
+
+    # 4. Rust backends_api.rs KNOWN_BACKEND_IDS covers all 46 toolkits + all 51 probe IDs
+    known_ids = set(_parse_rust_str_slice(BACKENDS_API_RS, "KNOWN_BACKEND_IDS"))
+    probe_pkg_ids = {s.id for s in probe.BACKEND_CATALOG}
+    assert canonical.issubset(known_ids), f"Missing canonical slugs in KNOWN_BACKEND_IDS: {canonical - known_ids}"
+    assert probe_pkg_ids.issubset(known_ids), f"Missing probe IDs in KNOWN_BACKEND_IDS: {probe_pkg_ids - known_ids}"
+    assert "yt-workbench" in known_ids
+
+    # 5. Rust upstream_runner.rs ALLOWED_UPSTREAM_MODULES exact parity with Python introspector
+    rust_allowed = set(_parse_rust_str_slice(UPSTREAM_RUNNER_RS, "ALLOWED_UPSTREAM_MODULES"))
+    py_allowed = set(upstream_inspect.ALLOWED_UPSTREAM_MODULES)
+    assert rust_allowed == py_allowed, (
+        f"ALLOWED_UPSTREAM_MODULES mismatch: rust_only={rust_allowed - py_allowed}, "
+        f"py_only={py_allowed - rust_allowed}"
+    )
+    # Zero orphaned module mappings
+    for mod_name, tk_id in upstream_inspect.UPSTREAM_MODULE_TO_TOOLKIT.items():
+        assert mod_name in rust_allowed
+        assert tk_id in canonical, f"Orphaned module mapping {mod_name!r} -> {tk_id!r}"
+
+
+def test_ui_toolkit_registry_declares_upstream_package_probe_version_and_extensions() -> None:
+    ui_specs = _parse_ui_toolkit_specs()
+    assert len(ui_specs) == 47, f"Expected 47 built-in UI toolkits (46 dual-engine + yt-workbench), got {len(ui_specs)}"
+
+    # Map canonical 46 toolkit slugs to UI registry IDs (trident-yt -> trident)
+    canonical = set(live_client.CANONICAL_TOOLKIT_SLUGS)
+    expected_ui_ids = (canonical - {"trident-yt"}) | {"trident", "yt-workbench"}
+    assert set(ui_specs.keys()) == expected_ui_ids
+
+    # Build lookup from probe catalog
+    probe_by_tk: dict[str, list[probe.BackendSpec]] = {}
+    for spec in probe.BACKEND_CATALOG:
+        if spec.toolkit_id != "core":
+            probe_by_tk.setdefault(spec.toolkit_id, []).append(spec)
+
+    rust_allowed = set(_parse_rust_str_slice(UPSTREAM_RUNNER_RS, "ALLOWED_UPSTREAM_MODULES"))
+
+    for ui_id, meta in sorted(ui_specs.items()):
+        pkg = meta["upstreamPackage"]
+        import_probe = meta["upstreamImportProbe"]
+        min_ver = meta["minUpstreamVersion"]
+        exts = meta["supportedInputExtensions"]
+
+        assert isinstance(pkg, str) and len(pkg.strip()) > 0, f"{ui_id} missing upstreamPackage"
+        assert isinstance(import_probe, str) and len(import_probe.strip()) > 0, f"{ui_id} missing upstreamImportProbe"
+        assert isinstance(min_ver, str) and VERSION_RE.match(min_ver), (
+            f"{ui_id} has invalid minUpstreamVersion {min_ver!r}"
+        )
+        assert isinstance(exts, list) and len(exts) >= 2, (
+            f"{ui_id} must declare supportedInputExtensions"
+        )
+        for ext in exts:
+            assert ext in CANONICAL_SCIENTIFIC_EXTENSIONS, (
+                f"{ui_id} declares unexpected extension {ext!r}"
+            )
+
+        # Verify parity with cgs_backends_probe.py
+        probe_tk = "trident-yt" if ui_id in {"trident", "yt-workbench"} else ui_id
+        matching_probe_specs = probe_by_tk[probe_tk]
+        if ui_id == "yt-workbench":
+            matching_probe_specs = [s for s in matching_probe_specs if s.id == "yt"]
+        elif ui_id == "trident":
+            matching_probe_specs = [s for s in matching_probe_specs if s.id == "trident"]
+
+        probe_pips = {s.pip_package for s in matching_probe_specs}
+        probe_imports = {s.import_name for s in matching_probe_specs}
+        assert pkg in probe_pips, f"UI {ui_id} upstreamPackage={pkg!r} not in probe pip_packages {probe_pips}"
+        assert import_probe in probe_imports, (
+            f"UI {ui_id} upstreamImportProbe={import_probe!r} not in probe import_names {probe_imports}"
+        )
+
+        # Verify per-backend min_version & supported_extensions parity with cgs_backends_probe.py
+        primary_specs = [
+            s for s in matching_probe_specs if s.pip_package == pkg and s.import_name == import_probe
+        ]
+        assert len(primary_specs) == 1, f"Expected unique primary probe spec for {ui_id}, got {primary_specs}"
+        primary = primary_specs[0]
+        assert primary.min_version == min_ver, (
+            f"UI {ui_id} minUpstreamVersion={min_ver!r} != probe {primary.id} min_version={primary.min_version!r}"
+        )
+        assert list(primary.supported_extensions) == exts, (
+            f"UI {ui_id} supportedInputExtensions={exts!r} != probe {primary.id} supported_extensions={list(primary.supported_extensions)!r}"
+        )
+
+        # Every Python-kind backend's import_name must be allowlisted in upstream_runner.rs
+        if any(s.kind == "python" for s in matching_probe_specs):
+            assert import_probe in rust_allowed, (
+                f"Python toolkit {ui_id} import_probe={import_probe!r} missing from ALLOWED_UPSTREAM_MODULES"
+            )
+
+
+def test_provenance_metadata_contract_in_probe_and_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1. Backend probe emits canonical `engine: "upstream" | "builtin_rust"` + metadata
+    result = probe.probe_all()
+    assert result["ok"] is True
+    assert result["toolkit_count"] == 46
+    for pkg in result["packages"]:
+        assert pkg["engine"] in {"upstream", "builtin_rust"}
+        expected_engine = "upstream" if pkg["installed"] else "builtin_rust"
+        assert pkg["engine"] == expected_engine
+        assert pkg["effective_mode"] == ("upstream" if pkg["installed"] else "preview")
+        assert isinstance(pkg["min_version"], str) and VERSION_RE.match(pkg["min_version"])
+        assert isinstance(pkg["supported_extensions"], list) and len(pkg["supported_extensions"]) >= 3
+
+    # 2. Upstream runner emits `engine: "upstream"` on real package execution
+    fake_mod = types.ModuleType("colossus")
+    fake_mod.__version__ = "1.3.6"
+    fake_mod.ping = lambda scale=1.0: {"scale": scale}  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        upstream_inspect.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "colossus" else None,
+    )
+    monkeypatch.setattr(upstream_inspect.importlib, "import_module", lambda name: fake_mod)
+
+    out = upstream_inspect.run_upstream("colossus", "ping", '{"scale": 2.5}')
+    assert out["ok"] is True
+    assert out["engine"] == "upstream"
+    assert out["toolkit_id"] == "colossus"
+    assert out["root_package"] == "colossus"
+    assert out["result"] == {"scale": 2.5}
+
+
+def test_upstream_runner_input_file_extension_validation_invariants() -> None:
+    exts = set(_parse_rust_str_slice(UPSTREAM_RUNNER_RS, "SUPPORTED_UPSTREAM_FILE_EXTENSIONS"))
+    for required in ("fits", "hdf5", "h5", "athdf", "dat", "csv"):
+        assert required in exts, f"Missing required scientific extension {required!r} in upstream_runner.rs"
+
+    browse_exts = set(_parse_rust_str_slice(UPSTREAM_RUNNER_RS, "BROWSE_FILE_EXTENSIONS"))
+    for required in ("fits", "hdf5", "h5", "athdf", "dat", "csv"):
+        assert required in browse_exts, f"Missing required browse extension {required!r} in upstream_runner.rs"
+
+    runner_src = UPSTREAM_RUNNER_RS.read_text(encoding="utf-8")
+    assert "is_supported_upstream_dataset_file(&canon)" in runner_src
+    assert '".fits.gz"' in runner_src
+    assert "is_flash_dataset_name" in runner_src
+    assert "is_enzo_entrypoint_name" in runner_src
+
+    # Verify all 4 specialized upstream APIs are wired in lib.rs
+    lib_src = SERVER_LIB_RS.read_text(encoding="utf-8")
+    for route in (
+        "/api/upstream/run",
+        "/api/upstream/inspect",
+        "/api/upstream/browse",
+        "/api/upstream-spec/status",
+        "/api/upstream-sed/status",
+        "/api/upstream-dynamics/status",
+        "/api/upstream-rt/status",
+        "/api/backends/status",
+        "/api/backends/mode",
+    ):
+        assert f'"{route}"' in lib_src, f"Expected route {route} wired in lib.rs"

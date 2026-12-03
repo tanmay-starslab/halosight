@@ -20,6 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 /// Gravitational constant (CGS: cm^3 g^-1 s^-2).
@@ -569,7 +570,39 @@ pub fn erkaev07_k_tide(r_hill_cm: f64, r_planet_cm: f64) -> f64 {
 /// extending up to ~700 Myr for fully convective M dwarfs (Jackson+12; Ribas+05).
 #[inline]
 pub fn xuv_saturation_time_gyr(m_star_msun: f64) -> f64 {
-    (0.10 * m_star_msun.clamp(0.08, 2.5).powf(-0.75)).clamp(0.05, 0.85)
+    let m = m_star_msun.clamp(0.08, 2.5);
+    let s = m.sqrt();
+    (0.10 / (s * s.sqrt())).clamp(0.05, 0.85)
+}
+
+#[derive(Clone, Copy)]
+struct StellarXuvCache {
+    l_sat: f64,
+    t_sat: f64,
+    inv_t_sat: f64,
+}
+
+impl StellarXuvCache {
+    #[inline]
+    fn new(m_star_msun: f64, l_bol_lsun: f64, log10_lxuv_lbol_sat: f64) -> Self {
+        let l_sat = 10.0_f64.powf(log10_lxuv_lbol_sat) * (l_bol_lsun * L_SUN_CGS);
+        let t_sat = xuv_saturation_time_gyr(m_star_msun);
+        Self {
+            l_sat,
+            t_sat,
+            inv_t_sat: 1.0 / t_sat,
+        }
+    }
+
+    #[inline]
+    fn lum_cgs(self, t_gyr: f64) -> f64 {
+        let t = t_gyr.max(1e-4);
+        if t <= self.t_sat {
+            self.l_sat
+        } else {
+            self.l_sat * (t * self.inv_t_sat).powf(-XUV_DECAY_ALPHA)
+        }
+    }
 }
 
 /// Stellar XUV luminosity `L_XUV(t)` in erg/s following saturated plateau -> power-law spin-down.
@@ -580,14 +613,27 @@ pub fn stellar_xuv_luminosity_cgs(
     log10_lxuv_lbol_sat: f64,
     t_gyr: f64,
 ) -> f64 {
-    let l_sat = 10.0_f64.powf(log10_lxuv_lbol_sat) * (l_bol_lsun * L_SUN_CGS);
-    let t_sat = xuv_saturation_time_gyr(m_star_msun);
-    let t = t_gyr.max(1e-4);
-    if t <= t_sat {
-        l_sat
-    } else {
-        l_sat * (t / t_sat).powf(-XUV_DECAY_ALPHA)
+    StellarXuvCache::new(m_star_msun, l_bol_lsun, log10_lxuv_lbol_sat).lum_cgs(t_gyr)
+}
+
+#[inline]
+fn planet_radius_subneptune_cached(
+    m_planet_mearth: f64,
+    r_core_rearth: f64,
+    f_env: f64,
+    f_bol_pow044: f64,
+    age_pow_m011: f64,
+) -> f64 {
+    let f = f_env.clamp(0.0, 0.96);
+    if f <= 1e-7 {
+        return r_core_rearth;
     }
+    let r_env_sub = 1.25
+        * m_planet_mearth.max(0.2).powf(-0.21)
+        * (f * 20.0).powf(0.59)
+        * f_bol_pow044
+        * age_pow_m011;
+    r_core_rearth + r_env_sub
 }
 
 /// Smooth planet radius `R_p / R_earth` from core radius, H/He envelope mass fraction `f_env`,
@@ -892,7 +938,19 @@ fn evaluate_wind_at_r(ctx: &ParkerWindContext, r_cm: f64) -> WindStateAtR {
 /// Find the exact Weber & Davis (1967) Alfvén critical surface `r_A` (in cm) where the
 /// radial Alfvén Mach number `M_{A,r}(r_A) = v_r(r_A) sqrt(4 pi rho(r_A)) / |B_r(r_A)| = 1.0`.
 fn find_alfven_radius_cm(ctx: &ParkerWindContext) -> f64 {
-    let eval_ma_r = |r_cm: f64| -> f64 { evaluate_wind_at_r(ctx, r_cm).mach_alfven };
+    let inv_r_sonic = 1.0 / ctx.r_sonic_cm;
+    let r_star_floor = ctx.r_star_cm * 1.0001;
+    let b_r_r2 = ctx.b_star_gauss.abs() * ctx.r_star_cm * ctx.r_star_cm;
+    let eval_ma_r = |r_cm: f64| -> f64 {
+        let r = r_cm.max(r_star_floor);
+        let mach_sonic = solve_parker_mach(r * inv_r_sonic);
+        let v_wind_cgs = (mach_sonic * ctx.c_s_cgs).max(1e-2);
+        let area = 4.0 * PI * r * r;
+        let rho = (ctx.m_dot_star_g_s / (area * v_wind_cgs)).max(1e-35);
+        let b_r_abs = b_r_r2 / (r * r);
+        let v_alfven_cgs = b_r_abs / (4.0 * PI * rho).sqrt();
+        v_wind_cgs / v_alfven_cgs.max(1e-10)
+    };
 
     let r_min = ctx.r_star_cm * 1.005;
     if eval_ma_r(r_min) >= 1.0 {
@@ -941,33 +999,40 @@ fn integrate_photoevaporation(
     let steps = n_steps.max(24);
 
     let a_cm = p.a_orb_au * AU_CGS;
+    let inv_4pi_a2 = 1.0 / (4.0 * PI * a_cm * a_cm);
+    let inv_3m_star = 1.0 / (3.0 * p.m_star_msun * M_SUN_CGS);
+    let inv_m_earth = 1.0 / M_EARTH_CGS;
+    let esc_pref = (p.eps_xuv * PI) / G_CGS;
+    let xuv = StellarXuvCache::new(p.m_star_msun, p.l_bol_lsun, p.log10_lxuv_lbol_sat);
+
     let m_core_g = (p.m_planet_mearth * (1.0 - p.f_env_init).max(0.05)) * M_EARTH_CGS;
     let mut m_env_g = (p.m_planet_mearth * p.f_env_init) * M_EARTH_CGS;
     let f_bol_earth = p.l_bol_lsun / (p.a_orb_au * p.a_orb_au);
 
     let log_t0 = t_start_gyr.ln();
     let log_t1 = t_end_gyr.ln();
+    let dlog_t = (log_t1 - log_t0) / steps as f64;
+    let t_step = dlog_t.exp();
     let mut track = Vec::with_capacity(steps + 1);
     let mut cum_lost_g = 0.0_f64;
     let mut peak_mdot_g_s = 0.0_f64;
 
+    let mut t_gyr = t_start_gyr;
     for i in 0..=steps {
-        let frac = i as f64 / steps as f64;
-        let t_gyr = (log_t0 + frac * (log_t1 - log_t0)).exp();
         let m_tot_g = m_core_g + m_env_g;
-        let m_tot_mearth = m_tot_g / M_EARTH_CGS;
+        let m_tot_mearth = m_tot_g * inv_m_earth;
         let f_env = (m_env_g / m_tot_g.max(1.0)).clamp(0.0, 0.96);
 
         let r_p_rearth = planet_radius_rearth(m_tot_mearth, p.r_core_rearth, f_env, f_bol_earth, t_gyr);
         let r_p_cm = r_p_rearth * R_EARTH_CGS;
-        let r_hill_cm = a_cm * (m_tot_g / (3.0 * p.m_star_msun * M_SUN_CGS)).cbrt();
+        let r_hill_cm = a_cm * (m_tot_g * inv_3m_star).cbrt();
         let k_tide = erkaev07_k_tide(r_hill_cm, r_p_cm);
 
-        let l_xuv = stellar_xuv_luminosity_cgs(p.m_star_msun, p.l_bol_lsun, p.log10_lxuv_lbol_sat, t_gyr);
-        let f_xuv = l_xuv / (4.0 * PI * a_cm * a_cm);
+        let l_xuv = xuv.lum_cgs(t_gyr);
+        let f_xuv = l_xuv * inv_4pi_a2;
 
         let m_dot_esc = if m_env_g > 1e10 {
-            (p.eps_xuv * PI * f_xuv * r_p_cm * r_p_cm * r_p_cm) / (G_CGS * m_tot_g * k_tide)
+            (esc_pref * f_xuv * r_p_cm * r_p_cm * r_p_cm) / (m_tot_g * k_tide)
         } else {
             0.0
         };
@@ -983,58 +1048,58 @@ fn integrate_photoevaporation(
             f_env,
             r_planet_rearth: r_p_rearth,
             k_tide,
-            cumulative_mass_lost_mearth: cum_lost_g / M_EARTH_CGS,
+            cumulative_mass_lost_mearth: cum_lost_g * inv_m_earth,
         });
 
+        let t_next_gyr = if i + 1 == steps {
+            t_end_gyr
+        } else {
+            t_gyr * t_step
+        };
+
         if i < steps && m_env_g > 0.0 {
-            let next_frac = (i + 1) as f64 / steps as f64;
-            let t_next_gyr = (log_t0 + next_frac * (log_t1 - log_t0)).exp();
-            let dt_s = (t_next_gyr - t_gyr) * 1e9 * SEC_PER_YR;
+            let dt_gyr = t_next_gyr - t_gyr;
+            let dt_s = dt_gyr * (1e9 * SEC_PER_YR);
 
             // Midpoint RK2 substep for crisp accuracy across rapid stripping epochs
-            let substeps = 4;
-            let h = dt_s / substeps as f64;
-            for s in 0..substeps {
+            const SUBSTEPS: usize = 4;
+            let h = dt_s * (1.0 / SUBSTEPS as f64);
+            let sub_dt_gyr = dt_gyr * (1.0 / SUBSTEPS as f64);
+            for s in 0..SUBSTEPS {
                 if m_env_g <= 0.0 {
                     break;
                 }
-                let t_sub_gyr = t_gyr + (s as f64 + 0.5) * (t_next_gyr - t_gyr) / substeps as f64;
-                let l_mid = stellar_xuv_luminosity_cgs(
-                    p.m_star_msun,
-                    p.l_bol_lsun,
-                    p.log10_lxuv_lbol_sat,
-                    t_sub_gyr,
-                );
-                let f_mid = l_mid / (4.0 * PI * a_cm * a_cm);
+                let t_sub_gyr = t_gyr + (s as f64 + 0.5) * sub_dt_gyr;
+                let f_mid = xuv.lum_cgs(t_sub_gyr) * inv_4pi_a2;
+                let esc_f_h = esc_pref * f_mid * h;
 
                 let m_tot_1 = m_core_g + m_env_g;
                 let f_env_1 = (m_env_g / m_tot_1).clamp(0.0, 0.96);
                 let r_1 = planet_radius_rearth(
-                    m_tot_1 / M_EARTH_CGS,
+                    m_tot_1 * inv_m_earth,
                     p.r_core_rearth,
                     f_env_1,
                     f_bol_earth,
                     t_sub_gyr,
                 ) * R_EARTH_CGS;
-                let r_hill_1 = a_cm * (m_tot_1 / (3.0 * p.m_star_msun * M_SUN_CGS)).cbrt();
+                let r_hill_1 = a_cm * (m_tot_1 * inv_3m_star).cbrt();
                 let kt_1 = erkaev07_k_tide(r_hill_1, r_1);
-                let dm1 =
-                    (p.eps_xuv * PI * f_mid * r_1 * r_1 * r_1) / (G_CGS * m_tot_1 * kt_1) * h;
+                let dm1 = (esc_f_h * r_1 * r_1 * r_1) / (m_tot_1 * kt_1);
 
                 let m_env_mid = (m_env_g - 0.5 * dm1).max(0.0);
                 let m_tot_2 = m_core_g + m_env_mid;
                 let f_env_2 = (m_env_mid / m_tot_2).clamp(0.0, 0.96);
                 let r_2 = planet_radius_rearth(
-                    m_tot_2 / M_EARTH_CGS,
+                    m_tot_2 * inv_m_earth,
                     p.r_core_rearth,
                     f_env_2,
                     f_bol_earth,
                     t_sub_gyr,
                 ) * R_EARTH_CGS;
-                let r_hill_2 = a_cm * (m_tot_2 / (3.0 * p.m_star_msun * M_SUN_CGS)).cbrt();
+                let r_hill_2 = a_cm * (m_tot_2 * inv_3m_star).cbrt();
                 let kt_2 = erkaev07_k_tide(r_hill_2, r_2);
                 let dm2 = if m_env_mid > 0.0 {
-                    (p.eps_xuv * PI * f_mid * r_2 * r_2 * r_2) / (G_CGS * m_tot_2 * kt_2) * h
+                    (esc_f_h * r_2 * r_2 * r_2) / (m_tot_2 * kt_2)
                 } else {
                     m_env_g
                 };
@@ -1044,6 +1109,7 @@ fn integrate_photoevaporation(
                 cum_lost_g += lost;
             }
         }
+        t_gyr = t_next_gyr;
     }
 
     // Evaluate instantaneous escape rate at stellar age `p.age_gyr` by interpolating track
@@ -1065,9 +1131,9 @@ fn integrate_photoevaporation(
 fn halton(mut index: usize, base: usize) -> f64 {
     let mut f = 1.0;
     let mut r = 0.0;
-    let b = base as f64;
+    let inv_b = 1.0 / (base as f64);
     while index > 0 {
-        f /= b;
+        f *= inv_b;
         r += f * (index % base) as f64;
         index /= base;
     }
@@ -1077,80 +1143,99 @@ fn halton(mut index: usize, base: usize) -> f64 {
 /// Synthesize a deterministic 160-planet Kepler population evolved under the active star's XUV field
 /// to reveal the exact Fulton (2017) photoevaporation radius valley separating Super-Earths from Sub-Neptunes.
 fn synthesize_fulton_population(p: &ResolvedStellarWindParams) -> Vec<FultonPopulationPoint> {
-    let n_planets = 160;
-    let mut pop = Vec::with_capacity(n_planets);
+    const N_PLANETS: usize = 160;
+    const STEPS: usize = 36;
+    let mut pop = Vec::with_capacity(N_PLANETS);
 
-    for idx in 1..=n_planets {
+    // Precompute the 36 planet-independent time steps, XUV luminosities, and age contraction factors
+    // once instead of 160x inside the population loop.
+    let xuv = StellarXuvCache::new(p.m_star_msun, p.l_bol_lsun, p.log10_lxuv_lbol_sat);
+    let log_t0 = 0.01_f64.ln();
+    let log_t1 = 5.0_f64.ln();
+    let dlog_t = (log_t1 - log_t0) / STEPS as f64;
+    let step_ratio = dlog_t.exp();
+    let mut time_table = [(0.0_f64, 0.0_f64); STEPS]; // (l_xuv * dt_s, (t_mid.max(0.05) / 5.0)^-0.11)
+    let mut t0 = 0.01_f64;
+    for slot in &mut time_table {
+        let t1 = t0 * step_ratio;
+        let t_mid = (t0 * t1).sqrt();
+        let dt_s = (t1 - t0) * (1e9 * SEC_PER_YR);
+        let l_xuv_dt = xuv.lum_cgs(t_mid) * dt_s;
+        let age_fac = (t_mid.max(0.05) * 0.2).powf(-0.11);
+        *slot = (l_xuv_dt, age_fac);
+        t0 = t1;
+    }
+
+    let age_fac_init = (0.05_f64 * 0.2).powf(-0.11);
+    let inv_3m_star = 1.0 / (3.0 * p.m_star_msun * M_SUN_CGS);
+    let inv_m_earth = 1.0 / M_EARTH_CGS;
+    let m_scale_valley = p.m_star_msun.clamp(0.08, 2.0).powf(0.24);
+    let eps_over_4g = p.eps_xuv / (4.0 * G_CGS);
+
+    for idx in 1..=N_PLANETS {
         let u_p = halton(idx + 7, 2);
         let u_m = halton(idx + 13, 3);
         let u_f = halton(idx + 19, 5);
 
         // Log-uniform orbital period P_orb in [1.2, 85] days
         let p_orb_days = 10.0_f64.powf(0.08 + u_p * 1.85);
-        let p_yr = p_orb_days / 365.25;
+        let p_yr = p_orb_days * (1.0 / 365.25);
         let a_au = (p.m_star_msun * p_yr * p_yr).cbrt().max(0.012);
 
         // Core mass drawn from Owen & Wu (2017) Rayleigh-like distribution peaking around 3-5 M_earth
         let m_core_mearth = (1.1 + 9.5 * u_m * u_m.sqrt()).clamp(1.1, 11.5);
         let r_core_rearth = m_core_mearth.powf(0.265);
-        // Initial H/He envelope mass fraction 0.5% to 7%
+        // Initial H/He envelope mass fraction 0.5% to 7% (always <= 0.25 sub-Neptune regime)
         let f_env_init = 10.0_f64.powf(-2.30 + 1.15 * u_f);
 
         let f_bol_earth = p.l_bol_lsun / (a_au * a_au);
-        let r_init = planet_radius_rearth(
+        let f_bol_pow044 = f_bol_earth.max(0.05).powf(0.044);
+        let r_init = planet_radius_subneptune_cached(
             m_core_mearth / (1.0 - f_env_init),
             r_core_rearth,
             f_env_init,
-            f_bol_earth,
-            0.01,
+            f_bol_pow044,
+            age_fac_init,
         );
 
         // Fast 36-step log-time integration from 10 Myr -> 5 Gyr
         let a_cm = a_au * AU_CGS;
+        let planet_esc_coeff = eps_over_4g / (a_cm * a_cm);
         let m_core_g = m_core_mearth * M_EARTH_CGS;
         let mut m_env_g = m_core_g * (f_env_init / (1.0 - f_env_init));
-        let log_t0 = 0.01_f64.ln();
-        let log_t1 = 5.0_f64.ln();
-        let steps = 36;
-        for s in 0..steps {
+
+        for &(l_xuv_dt, age_fac) in &time_table {
             if m_env_g <= 1e12 {
                 m_env_g = 0.0;
                 break;
             }
-            let t0 = (log_t0 + (s as f64 / steps as f64) * (log_t1 - log_t0)).exp();
-            let t1 = (log_t0 + ((s + 1) as f64 / steps as f64) * (log_t1 - log_t0)).exp();
-            let t_mid = (t0 * t1).sqrt();
-            let dt_s = (t1 - t0) * 1e9 * SEC_PER_YR;
-
             let m_tot = m_core_g + m_env_g;
             let f_now = (m_env_g / m_tot).clamp(0.0, 0.9);
-            let r_cm = planet_radius_rearth(
-                m_tot / M_EARTH_CGS,
+            let r_cm = planet_radius_subneptune_cached(
+                m_tot * inv_m_earth,
                 r_core_rearth,
                 f_now,
-                f_bol_earth,
-                t_mid,
+                f_bol_pow044,
+                age_fac,
             ) * R_EARTH_CGS;
-            let r_hill = a_cm * (m_tot / (3.0 * p.m_star_msun * M_SUN_CGS)).cbrt();
+            let r_hill = a_cm * (m_tot * inv_3m_star).cbrt();
             let kt = erkaev07_k_tide(r_hill, r_cm);
-            let l_xuv =
-                stellar_xuv_luminosity_cgs(p.m_star_msun, p.l_bol_lsun, p.log10_lxuv_lbol_sat, t_mid);
-            let f_xuv = l_xuv / (4.0 * PI * a_cm * a_cm);
-            let dm = (p.eps_xuv * PI * f_xuv * r_cm * r_cm * r_cm) / (G_CGS * m_tot * kt) * dt_s;
+            let dm = (planet_esc_coeff * l_xuv_dt * r_cm * r_cm * r_cm) / (m_tot * kt);
             m_env_g = (m_env_g - dm).max(0.0);
         }
 
         let m_tot_f = m_core_g + m_env_g;
         let f_env_final = (m_env_g / m_tot_f).clamp(0.0, 0.9);
-        let r_final = planet_radius_rearth(
-            m_tot_f / M_EARTH_CGS,
+        let r_final = planet_radius_subneptune_cached(
+            m_tot_f * inv_m_earth,
             r_core_rearth,
             f_env_final,
-            f_bol_earth,
-            5.0,
+            f_bol_pow044,
+            1.0, // (5.0 / 5.0)^(-0.11) == 1.0
         );
 
-        let r_val = fulton_valley_radius_rearth(p_orb_days, p.m_star_msun);
+        let p_clamped = p_orb_days.clamp(0.5, 300.0);
+        let r_val = 10.0_f64.powf(-0.09 * p_clamped.log10() + 0.37) * m_scale_valley;
         let regime = if r_final < r_val * 0.92 {
             "super_earth"
         } else if r_final > r_val * 1.08 {
@@ -1565,12 +1650,13 @@ pub fn get_stellar_wind_benchmarks() -> StellarWindBenchmarksBundle {
 
 /// Format an RFC-4180 CSV containing the Parker radial wind profile and orbital diagnostics.
 pub fn format_stellar_wind_csv(res: &StellarWindResult) -> String {
-    let mut out = String::with_capacity(16_384);
+    let mut out = String::with_capacity(256 + res.radial_profile.len() * 144);
     out.push_str(
         "r_rstar,r_au,v_wind_kms,v_alfven_kms,mach_sonic,mach_alfven,n_cm3,b_tot_gauss,parker_angle_deg,p_ram_dyn_cm2,p_mag_dyn_cm2,p_th_dyn_cm2,parker_residual\r\n",
     );
     for pt in &res.radial_profile {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{:.6},{:.8e},{:.6},{:.6},{:.6},{:.6},{:.6e},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.3e}\r\n",
             pt.r_rstar,
             pt.r_au,
@@ -1585,7 +1671,7 @@ pub fn format_stellar_wind_csv(res: &StellarWindResult) -> String {
             pt.p_mag_dyn_cm2,
             pt.p_th_dyn_cm2,
             pt.parker_residual,
-        ));
+        );
     }
     out
 }
@@ -1603,8 +1689,9 @@ pub fn format_stellar_wind_apj_latex(res: &StellarWindResult) -> String {
     for row in &res.benchmarks {
         let name_esc = row.short_name.replace('_', "\\_");
         let outcome_esc = row.valley_status.replace('_', "\\_");
-        out.push_str(&format!(
-            "{} & {} & {:.4} & {:.1} & {:.2} & {:.1} & {:.2} & {:.2e} & {:.2} & {} \\\\\n",
+        let _ = writeln!(
+            out,
+            "{} & {} & {:.4} & {:.1} & {:.2} & {:.1} & {:.2} & {:.2e} & {:.2} & {} \\\\",
             name_esc,
             row.spectral_type,
             row.a_orb_au,
@@ -1615,11 +1702,12 @@ pub fn format_stellar_wind_apj_latex(res: &StellarWindResult) -> String {
             row.m_dot_esc_now_g_s,
             row.r_final_rearth,
             outcome_esc,
-        ));
+        );
     }
     out.push_str("\\hline\n");
-    out.push_str(&format!(
-        "Active ({}) & {} & {:.4} & {:.1} & {:.2} & {:.1} & {:.2} & {:.2e} & {:.2} & {} \\\\\n",
+    let _ = writeln!(
+        out,
+        "Active ({}) & {} & {:.4} & {:.1} & {:.2} & {:.1} & {:.2} & {:.2e} & {:.2} & {} \\\\",
         res.preset_name.replace('_', "\\_"),
         res.spectral_type,
         res.params.a_orb_au,
@@ -1630,7 +1718,7 @@ pub fn format_stellar_wind_apj_latex(res: &StellarWindResult) -> String {
         res.summary.m_dot_esc_now_g_s,
         res.summary.r_planet_final_rearth,
         res.summary.valley_status.replace('_', "\\_"),
-    ));
+    );
     out.push_str("\\enddata\n");
     out.push_str("\\tablecomments{Exact Newton--Raphson Parker (1958) transonic wind solution with Weber \\& Davis (1967) spiral field, Mead \\& Beard (1964) dipole magnetopause pressure balance, Erkaev et al. (2007) Roche-lobe tidal enhancement, and Owen \\& Wu (2017) energy-limited XUV photoevaporation integrated from 10 Myr to 5 Gyr.}\n");
     out.push_str("\\end{deluxetable*}\n");
@@ -1921,5 +2009,40 @@ mod tests {
                 preset.id()
             );
         }
+    }
+
+    #[test]
+    fn wave92b_stellar_wind_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. xuv_saturation_time_gyr parity vs powf(-0.75) reference
+        for &m in &[0.08_f64, 0.25, 0.5, 1.0, 1.8, 2.5] {
+            let ref_val = (0.10 * m.clamp(0.08, 2.5).powf(-0.75)).clamp(0.05, 0.85);
+            assert!(rel(xuv_saturation_time_gyr(m), ref_val) <= 1e-12);
+        }
+
+        // 2. StellarXuvCache & planet_radius_subneptune_cached parity
+        let cache = StellarXuvCache::new(0.95, 0.85, -3.2);
+        for &t in &[0.01, 0.08, 0.5, 2.0, 5.0] {
+            let l_ref = stellar_xuv_luminosity_cgs(0.95, 0.85, -3.2, t);
+            assert!(rel(cache.lum_cgs(t), l_ref) <= 1e-12);
+            let r_ref = planet_radius_rearth(6.5, 1.65, 0.04, 15.0, t);
+            let r_opt = planet_radius_subneptune_cached(
+                6.5,
+                1.65,
+                0.04,
+                15.0_f64.powf(0.044),
+                (t.max(0.05) / 5.0).powf(-0.11),
+            );
+            assert!(rel(r_opt, r_ref) <= 1e-12);
+        }
+
+        // 3. Full analysis + Fulton population + CSV/LaTeX exporter parity
+        let res = analyze_stellar_wind(&StellarWindRequest::default());
+        assert_eq!(res.fulton_population.len(), 160);
+        let csv = format_stellar_wind_csv(&res);
+        assert_eq!(csv.lines().count(), 1 + res.radial_profile.len());
+        let tex = format_stellar_wind_apj_latex(&res);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
     }
 }

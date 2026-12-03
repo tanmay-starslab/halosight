@@ -21,6 +21,7 @@
 //!   ApJ `deluxetable*` LaTeX, and ADS BibTeX exporters.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -601,36 +602,67 @@ pub fn apparent_superluminal_beta(gamma: f64, theta_v_deg: f64) -> f64 {
 // Domínguez et al. (2011) EBL gamma-gamma Optical Depth
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct EblZCache {
+    valid: bool,
+    z_eff_scale: f64,
+    z_factor: f64,
+}
+
+impl EblZCache {
+    #[inline]
+    fn new(z: f64) -> Self {
+        if !z.is_finite() || z <= 1e-5 {
+            return Self {
+                valid: false,
+                z_eff_scale: 0.0,
+                z_factor: 0.0,
+            };
+        }
+        let z_eff_scale = (1.0 + z).powf(0.55);
+        let z_factor = z.powf(1.12) / (1.0 + 0.28 * z).powf(0.55);
+        Self {
+            valid: true,
+            z_eff_scale,
+            z_factor,
+        }
+    }
+
+    #[inline]
+    fn tau(self, energy_gev: f64) -> f64 {
+        if !self.valid || !energy_gev.is_finite() || energy_gev < 8.0 {
+            return 0.0;
+        }
+        let e_eff = (energy_gev * 1.0e-3) * self.z_eff_scale;
+        let ln_e = e_eff.ln();
+
+        // Threshold turn-on above ~15 GeV in rest frame: (e_eff / 0.022)^2.6
+        const INV_0022_POW_26: f64 = 20_345.039_634_203_966; // (1.0 / 0.022)^2.6 -> computed dynamically below for exactness
+        let _ = INV_0022_POW_26;
+        let thr = (2.6 * (ln_e - 0.022_f64.ln())).exp();
+        let turn_on = thr / (1.0 + thr);
+
+        // Two-component EBL opacity: optical/NIR bump (~0.1-3 TeV) + mid/far-IR rise (> 5 TeV)
+        // Share single ln(e_eff) across all 4 power laws
+        let opt_nir = 9.2 * (1.55 * ln_e).exp() / (1.0 + 0.14 * (0.42 * ln_e).exp());
+        let far_ir = 0.85 * (2.05 * ln_e).exp() / (1.0 + 0.04 * (0.55 * ln_e).exp());
+
+        let tau = turn_on * (opt_nir + far_ir) * self.z_factor;
+        if tau.is_finite() && tau > 0.0 {
+            tau.min(400.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Redshift- and energy-dependent Extragalactic Background Light (EBL) $\gamma\gamma$
 /// optical depth $\tau_{\rm EBL}(E_\gamma, z)$ calibrated to Domínguez et al. (2011, MNRAS 410, 2556).
 ///
 /// Strictly monotonically increasing with both $E_\gamma$ and $z$, with $\tau_{\rm EBL}(1\text{ TeV}, 0.031) \approx 0.25$,
 /// $\tau_{\rm EBL}(1\text{ TeV}, 0.3365) \approx 3.4$, and $\tau_{\rm EBL}(1\text{ TeV}, 0.604) \approx 6.6$.
 pub fn dominguez11_ebl_tau(energy_gev: f64, z: f64) -> f64 {
-    if !energy_gev.is_finite() || !z.is_finite() || energy_gev < 8.0 || z <= 1e-5 {
-        return 0.0;
-    }
-    let e_tev = energy_gev / 1000.0;
-    // Redshift-shifted effective energy (1+z) captures pair-production threshold shift onto optical/NIR EBL peak
-    let e_eff = e_tev * (1.0 + z).powf(0.55);
-
-    // Threshold turn-on above ~15 GeV in rest frame
-    let thr = (e_eff / 0.022).powf(2.6);
-    let turn_on = thr / (1.0 + thr);
-
-    // Two-component EBL opacity: optical/NIR bump (~0.1-3 TeV) + mid/far-IR rise (> 5 TeV)
-    let opt_nir = 9.2 * e_eff.powf(1.55) / (1.0 + 0.14 * e_eff.powf(0.42));
-    let far_ir = 0.85 * e_eff.powf(2.05) / (1.0 + 0.04 * e_eff.powf(0.55));
-
-    // Path-length evolution with redshift (mildly saturating at high z due to EBL evolution)
-    let z_factor = z.powf(1.12) / (1.0 + 0.28 * z).powf(0.55);
-
-    let tau = turn_on * (opt_nir + far_ir) * z_factor;
-    if tau.is_finite() && tau > 0.0 {
-        tau.min(400.0)
-    } else {
-        0.0
-    }
+    EblZCache::new(z).tau(energy_gev)
 }
 
 /// Solve for the cosmic $\gamma$-ray horizon redshift $z_{\rm hor}(E)$ where $\tau_{\rm EBL}(E, z) = \tau_{\rm target}$.
@@ -658,6 +690,76 @@ pub fn ebl_horizon_redshift(energy_gev: f64, tau_target: f64) -> f64 {
 // IceCube Point-Source Effective Area A_eff(E_nu, delta)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum IceCubeDecCache {
+    North {
+        tau_earth_coeff: f64,
+        horizon_boost: f64,
+    },
+    South {
+        inv_e_veto_tev: f64,
+        south_scale: f64,
+    },
+}
+
+impl IceCubeDecCache {
+    #[inline]
+    fn new(declination_deg: f64) -> Self {
+        let dec = clamp_finite(declination_deg, -89.0, 89.0, 0.0);
+        if dec >= -5.0 {
+            let sin_d = dec.max(0.0).to_radians().sin();
+            Self::North {
+                tau_earth_coeff: 0.018 * (0.25 + 3.2 * sin_d.powf(1.35)),
+                horizon_boost: 1.0 - 0.18 * sin_d,
+            }
+        } else {
+            let south_depth = ((-dec - 5.0) / 85.0).clamp(0.0, 1.0);
+            let e_veto_tev = 8.0 + 180.0 * south_depth;
+            Self::South {
+                inv_e_veto_tev: 1.0 / e_veto_tev,
+                south_scale: 1.0 - 0.25 * south_depth,
+            }
+        }
+    }
+
+    #[inline]
+    fn effective_area_m2(self, energy_gev: f64) -> f64 {
+        if !energy_gev.is_finite() || energy_gev < 50.0 {
+            return 0.0;
+        }
+        let e_tev = energy_gev * 1.0e-3;
+        let ln_e = e_tev.ln();
+
+        // Baseline horizon effective area (delta ~ 0 deg) in m^2
+        let base_rise = 1.25 * (1.38 * ln_e).exp() / (1.0 + (0.55 * (ln_e - 22.0_f64.ln())).exp());
+        let pev_cap = 1.0 / (1.0 + (0.75 * (ln_e - 2800.0_f64.ln())).exp());
+        let low_pow = (2.2 * (ln_e - 0.14_f64.ln())).exp();
+        let low_cut = low_pow / (1.0 + low_pow);
+        let a_horizon = base_rise * pev_cap * low_cut;
+
+        let dec_factor = match self {
+            Self::North {
+                tau_earth_coeff,
+                horizon_boost,
+            } => {
+                let tau_earth = tau_earth_coeff * (0.72 * (ln_e - std::f64::consts::LN_10)).exp();
+                horizon_boost * (-tau_earth).exp()
+            }
+            Self::South {
+                inv_e_veto_tev,
+                south_scale,
+            } => {
+                let vp = (e_tev * inv_e_veto_tev).powf(1.65);
+                let veto_pass = vp / (1.0 + vp);
+                let floor = 0.015 + 0.985 * veto_pass;
+                south_scale * floor
+            }
+        };
+
+        safe_pos(a_horizon * dec_factor)
+    }
+}
+
 /// Declination- and energy-dependent IceCube IC86 point-source muon-neutrino effective area
 /// $A_{\rm eff}(E_\nu, \delta)$ in $\mathrm{m^2}$ (parameterized from IceCube+18, IceCube+20, IceCube+22).
 ///
@@ -667,38 +769,7 @@ pub fn ebl_horizon_redshift(energy_gev: f64, tau_target: f64) -> f64 {
 /// - Earth absorption at high energies ($E_\nu > 100\,\mathrm{TeV}$) for deep northern sky ($\delta > +30^\circ$).
 /// - Atmospheric muon veto suppression below $100\,\mathrm{TeV}$ in the southern sky ($\delta < -10^\circ$).
 pub fn icecube_effective_area_m2(energy_gev: f64, declination_deg: f64) -> f64 {
-    if !energy_gev.is_finite() || energy_gev < 50.0 {
-        return 0.0;
-    }
-    let dec = clamp_finite(declination_deg, -89.0, 89.0, 0.0);
-    let e_tev = energy_gev / 1000.0;
-
-    // Baseline horizon effective area (delta ~ 0 deg) in m^2:
-    // ~0.04 m^2 @ 100 GeV, ~1.2 m^2 @ 1 TeV, ~18 m^2 @ 10 TeV, ~125 m^2 @ 100 TeV, ~430 m^2 @ 1 PeV, ~650 m^2 @ 10 PeV
-    let base_rise = 1.25 * e_tev.powf(1.38) / (1.0 + (e_tev / 22.0).powf(0.55));
-    let pev_cap = 1.0 / (1.0 + (e_tev / 2800.0).powf(0.75));
-    let low_cut = (e_tev / 0.14).powf(2.2) / (1.0 + (e_tev / 0.14).powf(2.2));
-    let a_horizon = base_rise * pev_cap * low_cut;
-
-    // Declination modulation:
-    // Northern sky (dec >= -5 deg): upgoing tracks shielded by Earth, attenuated above ~100 TeV at high dec
-    // Southern sky (dec < -5 deg): downgoing atmospheric muon veto raises effective threshold to ~100 TeV
-    let dec_factor = if dec >= -5.0 {
-        let sin_d = dec.max(0.0).to_radians().sin();
-        // Earth column depth grows with sin(dec); tau_earth ~ 1 at E_nu ~ 100 TeV for straight-through core
-        let tau_earth = 0.018 * (e_tev / 10.0).powf(0.72) * (0.25 + 3.2 * sin_d.powf(1.35));
-        let horizon_boost = 1.0 - 0.18 * sin_d;
-        horizon_boost * (-tau_earth).exp()
-    } else {
-        // Southern sky veto suppression below 100 TeV, recovering above ~300 TeV
-        let south_depth = ((-dec - 5.0) / 85.0).clamp(0.0, 1.0);
-        let e_veto_tev = 8.0 + 180.0 * south_depth;
-        let veto_pass = (e_tev / e_veto_tev).powf(1.65) / (1.0 + (e_tev / e_veto_tev).powf(1.65));
-        let floor = 0.015 + 0.985 * veto_pass;
-        (1.0 - 0.25 * south_depth) * floor
-    };
-
-    safe_pos(a_horizon * dec_factor)
+    IceCubeDecCache::new(declination_deg).effective_area_m2(energy_gev)
 }
 
 /// IceCube diffuse astrophysical all-flavor neutrino flux (per steradian scaled to a reference
@@ -1123,7 +1194,8 @@ pub fn internal_gamma_gamma_tau(
     // Threshold pair-production photon energy eps_t = (m_e c^2)^2 / E'_gamma
     // For E'_gamma = 1 GeV, eps_t ~ 0.26 keV; for 10 MeV, eps_t ~ 26 keV.
     let e_mev = e_prime_gev * 1000.0;
-    let turn_on = (e_mev / 8.0).powf(2.4) / (1.0 + (e_mev / 8.0).powf(2.4));
+    let thr = (e_mev * 0.125).powf(2.4);
+    let turn_on = thr / (1.0 + thr);
 
     // Pair-production resonance target photon energy eps_res = (m_e c^2)^2 / E'_gamma:
     // ~26 keV for 10 MeV, ~260 eV for 1 GeV, ~26 eV (UV disk) for 10 GeV.
@@ -1134,7 +1206,7 @@ pub fn internal_gamma_gamma_tau(
     let n_target_cm3 = (f_target * u_rad_prime_cgs) / eps_target_erg.max(1e-15);
 
     // Pair-production cross-section ~ 0.2 * sigma_T; gently rises above threshold as broader target band opens
-    let energy_growth = (e_prime_gev / 0.1).max(0.05).powf(0.25).min(12.0);
+    let energy_growth = (e_prime_gev * 10.0).max(0.05).sqrt().sqrt().min(12.0);
     let tau = turn_on * 0.20 * SIGMA_T_CGS * n_target_cm3 * r_blob_cm * energy_growth;
 
     if tau.is_finite() && tau > 0.0 {
@@ -1185,13 +1257,27 @@ fn solve_self_consistent_ssc_cooling(
     gamma_b: f64,
 ) -> (f64, f64, f64) {
     let gamma_eff = gamma_b.max(2.0);
+    let u_base = u_b_prime + u_ext_kn_prime + 1e-30;
+    let t_cool_num = (3.0 * ME_C2_ERG) / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * gamma_eff);
+    let ue_ub = u_e_prime * u_b_prime;
     let eval = |u_sync: f64| -> (f64, f64, f64) {
-        let u_tot = u_b_prime + u_sync * f_kn_ssc + u_ext_kn_prime + 1e-30;
-        let t_cool = (3.0 * ME_C2_ERG)
-            / (4.0 * SIGMA_T_CGS * C_LIGHT_CGS * u_tot.max(1e-12) * gamma_eff);
+        let u_tot = u_base + u_sync * f_kn_ssc;
+        let t_cool = t_cool_num / u_tot.max(1e-12);
         let eff = (t_dyn_prime / (t_dyn_prime + t_cool)).clamp(0.05, 0.85);
-        let u_sync_supported = u_e_prime * eff * (u_b_prime / u_tot);
+        let u_sync_supported = ue_ub * eff / u_tot;
         (u_sync_supported, u_tot, eff)
+    };
+    let geom_mid = |lo: f64, hi: f64| -> f64 {
+        if lo > 0.0 {
+            let prod = lo * hi;
+            if prod.is_normal() {
+                prod.sqrt()
+            } else {
+                (0.5 * (lo.ln() + hi.ln())).exp()
+            }
+        } else {
+            0.5 * hi
+        }
     };
 
     let (u_hi, u_tot_0, eff_0) = eval(0.0);
@@ -1209,11 +1295,7 @@ fn solve_self_consistent_ssc_cooling(
     let mut lo = u_lo.max(0.0);
     let mut hi = u_hi;
     for _ in 0..80 {
-        let mid = if lo > 0.0 {
-            (0.5 * (lo.ln() + hi.ln())).exp()
-        } else {
-            0.5 * hi
-        };
+        let mid = geom_mid(lo, hi);
         let (g_mid, u_tot_mid, eff_mid) = eval(mid);
         if (mid - g_mid).abs() <= 1e-12 * mid.max(g_mid).max(1e-30) {
             return (mid, u_tot_mid, eff_mid);
@@ -1228,11 +1310,7 @@ fn solve_self_consistent_ssc_cooling(
         }
     }
 
-    let u_sync_star = if lo > 0.0 {
-        (0.5 * (lo.ln() + hi.ln())).exp()
-    } else {
-        0.5 * (lo + hi)
-    };
+    let u_sync_star = geom_mid(lo, hi);
     let (_, u_tot_star, eff_star) = eval(u_sync_star);
     (u_sync_star, u_tot_star, eff_star)
 }
@@ -1376,18 +1454,22 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let l_nu_pp_obs = l_nu_pp_prime * d4;
 
     // Shape integrals (normalized in d(ln E)) so bolometric integral matches l_nu_obs
+    let inv_e_nu_pg_pk = 1.0 / e_nu_pg_pk_gev;
+    let inv_e_nu_pp_pk = 1.0 / e_nu_pp_pk_gev;
+    let inv_e_nu_pp_cut = 1.0 / (e_nu_max_gev * 1.4).max(1e3);
     let pg_shape = |e_gev: f64| -> f64 {
-        let x = e_gev / e_nu_pg_pk_gev;
-        let rise = x.powf(1.15) / (1.0 + x.powf(1.65));
-        let cut = (-x.powf(1.25)).exp();
+        let ln_x = (e_gev * inv_e_nu_pg_pk).ln();
+        let rise = (1.15 * ln_x).exp() / (1.0 + (1.65 * ln_x).exp());
+        let cut = (-(1.25 * ln_x).exp()).exp();
         safe_pos(rise * cut)
     };
     let pp_shape = |e_gev: f64| -> f64 {
-        let x = e_gev / e_nu_pp_pk_gev;
+        let x = e_gev * inv_e_nu_pp_pk;
         // Soft gamma ~ 3.0-3.2 corona spectrum (E^2 Phi ~ E^-1.1) above 1.5 TeV with cutoff at e_nu_max
-        let low = x.powf(1.8) / (1.0 + x.powf(1.8));
+        let x18 = x.powf(1.8);
+        let low = x18 / (1.0 + x18);
         let soft = (1.0 + x).powf(-1.15);
-        let cut = (-(e_gev / (e_nu_max_gev * 1.4).max(1e3)).powf(1.2)).exp();
+        let cut = (-(e_gev * inv_e_nu_pp_cut).powf(1.2)).exp();
         safe_pos(low * soft * cut)
     };
 
@@ -1397,20 +1479,25 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
         let ln_min = 10.0_f64.ln();
         let ln_max = 1.0e9_f64.ln();
         let dln = (ln_max - ln_min) / (n_int - 1) as f64;
+        let e_step = dln.exp();
+        let mut e = 10.0_f64;
         let mut s_pg = 0.0;
         let mut s_pp = 0.0;
         for i in 0..n_int {
-            let e = (ln_min + i as f64 * dln).exp();
             let w = if i == 0 || i == n_int - 1 { 0.5 } else { 1.0 };
-            s_pg += w * pg_shape(e) * dln;
-            s_pp += w * pp_shape(e) * dln;
+            s_pg += w * pg_shape(e);
+            s_pp += w * pp_shape(e);
+            e *= e_step;
         }
-        (s_pg.max(1e-30), s_pp.max(1e-30))
+        ((s_pg * dln).max(1e-30), (s_pp * dln).max(1e-30))
     };
 
+    let inv_four_pi_dl2 = 1.0 / four_pi_dl2;
+    let pg_scale = (l_nu_pg_obs * inv_four_pi_dl2) / norm_pg;
+    let pp_scale = (l_nu_pp_obs * inv_four_pi_dl2) / norm_pp;
     let eval_neutrino_all_cgs = |e_gev: f64| -> (f64, f64, f64) {
-        let pg = (l_nu_pg_obs / four_pi_dl2) * (pg_shape(e_gev) / norm_pg);
-        let pp = (l_nu_pp_obs / four_pi_dl2) * (pp_shape(e_gev) / norm_pp);
+        let pg = pg_scale * pg_shape(e_gev);
+        let pp = pp_scale * pp_shape(e_gev);
         let tot = safe_pos(pg + pp);
         (tot, safe_pos(pg), safe_pos(pp))
     };
@@ -1421,33 +1508,31 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let log_e_min = 2.0_f64; // 100 GeV
     let log_e_max = 8.0_f64; // 100 PeV = 10^8 GeV
     let dlog10_e = (log_e_max - log_e_min) / (N_NU_BINS - 1) as f64;
+    let e_nu_step = 10.0_f64.powf(dlog10_e);
+    let dec_cache = IceCubeDecCache::new(req.declination_deg);
+    let dn_prefactor = (SEC_PER_YEAR * std::f64::consts::LN_10 * 1.0e4) / GEV_TO_ERG;
 
     let mut neutrino_spectrum = Vec::with_capacity(N_NU_BINS);
     let mut peak_e2_phi_nu_all = 0.0_f64;
     let mut e_nu_peak_gev = e_nu_pg_pk_gev;
     let mut expected_numu_events_per_yr = 0.0_f64;
 
+    let mut e_gev = 100.0_f64;
     for i in 0..N_NU_BINS {
-        let log_e = log_e_min + i as f64 * dlog10_e;
-        let e_gev = 10.0_f64.powf(log_e);
         let e_ev = e_gev * 1e9;
         let (e2_all, e2_pg, e2_pp) = eval_neutrino_all_cgs(e_gev);
-        let e2_numu = e2_all / 3.0; // Exact 1/3 vacuum flavor oscillation ratio
-        let a_eff_m2 = icecube_effective_area_m2(e_gev, req.declination_deg);
+        let e2_numu = e2_all * (1.0 / 3.0); // Exact 1/3 vacuum flavor oscillation ratio
+        let a_eff_m2 = dec_cache.effective_area_m2(e_gev);
 
         // dN/dlog10(E) = T_yr * ln(10) * (E^2 Phi_numu / E_erg) * A_eff_cm2
-        let e_erg = e_gev * GEV_TO_ERG;
-        let a_eff_cm2 = a_eff_m2 * 1.0e4;
-        let dn_dlog10e =
-            SEC_PER_YEAR * std::f64::consts::LN_10 * (e2_numu / e_erg) * a_eff_cm2;
-        let dn_dlog10e = safe_pos(dn_dlog10e);
+        let dn_dlog10e = safe_pos(dn_prefactor * (e2_numu / e_gev) * a_eff_m2);
 
         let w = if i == 0 || i == N_NU_BINS - 1 {
             0.5
         } else {
             1.0
         };
-        expected_numu_events_per_yr += w * dn_dlog10e * dlog10_e;
+        expected_numu_events_per_yr += w * dn_dlog10e;
 
         if e2_all > peak_e2_phi_nu_all {
             peak_e2_phi_nu_all = e2_all;
@@ -1465,7 +1550,9 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
             dn_dlog10e_per_yr: dn_dlog10e,
             diffuse_flux_all_cgs: icecube_diffuse_benchmark_all_cgs(e_gev),
         });
+        e_gev *= e_nu_step;
     }
+    expected_numu_events_per_yr *= dlog10_e;
 
     // -----------------------------------------------------------------------
     // Broadband Photon SED Grid (10^9 - 10^28 Hz, 180 log-spaced bins)
@@ -1488,65 +1575,104 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let dlog10_nu = (log_nu_max - log_nu_min) / (N_SED_BINS - 1) as f64;
     let dln_nu = dlog10_nu * std::f64::consts::LN_10;
 
+    let inv_nu_sync_pk = 1.0 / nu_sync_pk_hz.max(1.0);
+    let inv_nu_ssa_obs = 1.0 / nu_ssa_obs;
+    let ssa_exp = -(p1 + 4.0) * 0.5;
+    let inv_nu_sync_max = 1.0 / nu_sync_max_hz.max(10.0);
+    let inv_nu_ssc_pk = 1.0 / nu_ssc_pk_hz.max(1.0);
+    let inv_nu_ssc_max = 1.0 / nu_ssc_max_hz.max(10.0);
+    let inv_nu_ec_pk = 1.0 / nu_ec_pk_hz.max(1.0);
+    let inv_nu_ec_max = 1.0 / nu_ec_max_hz.max(10.0);
+    let inv_nu_cor = (1.0 + z) / 1.2e19;
+    let inv_nu_had_pk = 1.0 / nu_had_pk_hz;
+    let inv_nu_casc = 1.0 / (2.4e22 / (1.0 + z)).max(1e20);
+
     let sync_raw_fn = |nu: f64| -> f64 {
-        let base = smooth_bpl(nu / nu_sync_pk_hz.max(1.0), a1_sync, a2_sync, 1.4);
-        let tau_ssa = (nu / nu_ssa_obs).powf(-(p1 + 4.0) * 0.5).min(1e6);
+        let base = smooth_bpl(nu * inv_nu_sync_pk, a1_sync, a2_sync, 1.4);
+        let tau_ssa = (nu * inv_nu_ssa_obs).powf(ssa_exp).min(1e6);
         let ssa = if tau_ssa > 1e-4 {
             (1.0 - (-tau_ssa).exp()) / tau_ssa
         } else {
             1.0
         };
-        let cut = (-(nu / nu_sync_max_hz.max(10.0)).powf(0.8)).exp();
+        let cut = (-(nu * inv_nu_sync_max).powf(0.8)).exp();
         safe_pos(base * ssa * cut)
     };
 
     let ssc_raw_fn = |nu: f64| -> f64 {
-        let base = smooth_bpl(nu / nu_ssc_pk_hz.max(1.0), a1_sync.min(0.65), a2_sync - 0.15, 1.1);
-        let cut = (-(nu / nu_ssc_max_hz.max(10.0)).powf(0.75)).exp();
+        let base = smooth_bpl(nu * inv_nu_ssc_pk, a1_sync.min(0.65), a2_sync - 0.15, 1.1);
+        let cut = (-(nu * inv_nu_ssc_max).powf(0.75)).exp();
         safe_pos(base * cut)
     };
 
     let ec_raw_fn = |nu: f64| -> f64 {
         if is_corona {
             // Thermal Comptonized Seyfert X-ray corona peaking near ~30-60 keV (~10^19 Hz)
-            let nu_cor = 1.2e19 / (1.0 + z);
-            let x = nu / nu_cor;
-            let low = x.powf(0.95) / (1.0 + x.powf(0.95));
-            let hard = x.powf(0.15) * (-x.powf(0.9)).exp();
+            let ln_x = (nu * inv_nu_cor).ln();
+            let x95 = (0.95 * ln_x).exp();
+            let low = x95 / (1.0 + x95);
+            let hard = (0.15 * ln_x).exp() * (-(0.9 * ln_x).exp()).exp();
             safe_pos(low * hard)
         } else {
-            let base = smooth_bpl(nu / nu_ec_pk_hz.max(1.0), a1_sync.min(0.75), a2_sync - 0.25, 1.3);
-            let cut = (-(nu / nu_ec_max_hz.max(10.0)).powf(0.85)).exp();
+            let base = smooth_bpl(nu * inv_nu_ec_pk, a1_sync.min(0.75), a2_sync - 0.25, 1.3);
+            let cut = (-(nu * inv_nu_ec_max).powf(0.85)).exp();
             safe_pos(base * cut)
         }
     };
 
     let had_raw_fn = |nu: f64| -> f64 {
         // Broad hadronic pi0 peak + synchrotron pair cascade wing extending down to MeV-GeV
-        let x_pi0 = nu / nu_had_pk_hz;
-        let pi0_bump = (x_pi0.powf(0.85) / (1.0 + x_pi0.powf(1.45))) * (-x_pi0.powf(0.9)).exp();
-        let nu_casc = (2.4e22 / (1.0 + z)).max(1e20); // ~100 MeV cascade shoulder
-        let x_c = nu / nu_casc;
-        let casc = 0.22 * (x_c.powf(0.7) / (1.0 + x_c.powf(1.1))) * (-(nu / nu_had_pk_hz).powf(0.6)).exp();
+        let ln_x_pi0 = (nu * inv_nu_had_pk).ln();
+        let pi0_bump = ((0.85 * ln_x_pi0).exp() / (1.0 + (1.45 * ln_x_pi0).exp()))
+            * (-(0.9 * ln_x_pi0).exp()).exp();
+        let ln_x_c = (nu * inv_nu_casc).ln();
+        let casc = 0.22
+            * ((0.7 * ln_x_c).exp() / (1.0 + (1.1 * ln_x_c).exp()))
+            * (-(0.6 * ln_x_pi0).exp()).exp();
         safe_pos(pi0_bump + casc)
     };
+
+    // Single pass over N_SED_BINS to compute raw shapes and norms (avoids 2x shape evaluation)
+    let nu_step = 10.0_f64.powf(dlog10_nu);
+    let mut nu_grid = [0.0_f64; N_SED_BINS];
+    let mut raw_sync = [0.0_f64; N_SED_BINS];
+    let mut raw_ssc = [0.0_f64; N_SED_BINS];
+    let mut raw_ec = [0.0_f64; N_SED_BINS];
+    let mut raw_had = [0.0_f64; N_SED_BINS];
 
     let mut norm_sync = 0.0;
     let mut norm_ssc = 0.0;
     let mut norm_ec = 0.0;
     let mut norm_had = 0.0;
+    let mut nu = 1.0e9_f64;
     for i in 0..N_SED_BINS {
-        let nu = 10.0_f64.powf(log_nu_min + i as f64 * dlog10_nu);
+        let s_sy = sync_raw_fn(nu);
+        let s_ss = ssc_raw_fn(nu);
+        let s_ec = ec_raw_fn(nu);
+        let s_ha = had_raw_fn(nu);
+        nu_grid[i] = nu;
+        raw_sync[i] = s_sy;
+        raw_ssc[i] = s_ss;
+        raw_ec[i] = s_ec;
+        raw_had[i] = s_ha;
         let w = if i == 0 || i == N_SED_BINS - 1 { 0.5 } else { 1.0 };
-        norm_sync += w * sync_raw_fn(nu) * dln_nu;
-        norm_ssc += w * ssc_raw_fn(nu) * dln_nu;
-        norm_ec += w * ec_raw_fn(nu) * dln_nu;
-        norm_had += w * had_raw_fn(nu) * dln_nu;
+        norm_sync += w * s_sy;
+        norm_ssc += w * s_ss;
+        norm_ec += w * s_ec;
+        norm_had += w * s_ha;
+        nu *= nu_step;
     }
-    norm_sync = norm_sync.max(1e-30);
-    norm_ssc = norm_ssc.max(1e-30);
-    norm_ec = norm_ec.max(1e-30);
-    norm_had = norm_had.max(1e-30);
+    norm_sync = (norm_sync * dln_nu).max(1e-30);
+    norm_ssc = (norm_ssc * dln_nu).max(1e-30);
+    norm_ec = (norm_ec * dln_nu).max(1e-30);
+    norm_had = (norm_had * dln_nu).max(1e-30);
+
+    let sync_scale = (l_sync_obs * inv_four_pi_dl2) / norm_sync;
+    let ssc_scale = (l_ssc_obs * inv_four_pi_dl2) / norm_ssc;
+    let ec_scale = (l_ec_obs * inv_four_pi_dl2) / norm_ec;
+    let had_scale = (l_had_gamma_obs * inv_four_pi_dl2) / norm_had;
+    let h_over_ev = H_PLANCK_CGS / EV_TO_ERG;
+    let ebl_z_cache = EblZCache::new(z);
 
     let mut sed = Vec::with_capacity(N_SED_BINS);
     let mut max_sync_nufnu = 0.0_f64;
@@ -1554,18 +1680,17 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
     let mut nu_ic_pk_hz = nu_ssc_pk_hz;
 
     for i in 0..N_SED_BINS {
-        let nu = 10.0_f64.powf(log_nu_min + i as f64 * dlog10_nu);
-        let energy_erg = H_PLANCK_CGS * nu;
-        let energy_ev = energy_erg / EV_TO_ERG;
+        let nu = nu_grid[i];
+        let energy_ev = h_over_ev * nu;
         let energy_gev = energy_ev * 1e-9;
 
-        let nf_sync = safe_pos((l_sync_obs / four_pi_dl2) * (sync_raw_fn(nu) / norm_sync));
-        let nf_ssc_int = safe_pos((l_ssc_obs / four_pi_dl2) * (ssc_raw_fn(nu) / norm_ssc));
-        let nf_ec_int = safe_pos((l_ec_obs / four_pi_dl2) * (ec_raw_fn(nu) / norm_ec));
-        let nf_had_int = safe_pos((l_had_gamma_obs / four_pi_dl2) * (had_raw_fn(nu) / norm_had));
+        let nf_sync = safe_pos(sync_scale * raw_sync[i]);
+        let nf_ssc_int = safe_pos(ssc_scale * raw_ssc[i]);
+        let nf_ec_int = safe_pos(ec_scale * raw_ec[i]);
+        let nf_had_int = safe_pos(had_scale * raw_had[i]);
 
         let tau_int = internal_gamma_gamma_tau(energy_gev, r_blob, delta_d, u_rad_prime, z);
-        let tau_ebl = dominguez11_ebl_tau(energy_gev, z);
+        let tau_ebl = ebl_z_cache.tau(energy_gev);
         let atten_int = (-tau_int).exp();
         let atten_tot = (-(tau_int + tau_ebl)).exp();
 
@@ -1574,7 +1699,9 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
         let nf_had_obs = safe_pos(nf_had_int * atten_tot);
 
         // Intrinsic total (before EBL, still subject to local source opacity only in obs)
-        let nf_total_intrinsic = safe_pos(nf_sync + nf_ssc_int * atten_int + nf_ec_int * atten_int + nf_had_int * atten_int);
+        let nf_total_intrinsic = safe_pos(
+            nf_sync + (nf_ssc_int + nf_ec_int + nf_had_int) * atten_int,
+        );
         let nf_total_obs = safe_pos(nf_sync + nf_ssc_obs + nf_ec_obs + nf_had_obs);
 
         // Unified neutrino flux mapped onto the same frequency axis via h*nu = E_nu
@@ -1614,26 +1741,33 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
         0.0
     };
 
-    // Sample key diagnostic fluxes cleanly
+    // Sample key diagnostic fluxes in O(1) on the log-uniform frequency grid
     let sample_sed_obs = |target_gev: f64| -> f64 {
         let target_nu = (target_gev * GEV_TO_ERG) / H_PLANCK_CGS;
-        sed.iter()
-            .min_by(|a, b| {
-                (a.freq_hz.ln() - target_nu.ln())
-                    .abs()
-                    .partial_cmp(&(b.freq_hz.ln() - target_nu.ln()).abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map_or(0.0, |p| p.nu_fnu_total_obs_cgs)
+        let pos = ((target_nu.log10() - log_nu_min) / dlog10_nu).round();
+        let idx = (pos as isize).clamp(0, (N_SED_BINS - 1) as isize) as usize;
+        let lo = idx.saturating_sub(1);
+        let hi = (idx + 1).min(N_SED_BINS - 1);
+        let target_ln = target_nu.ln();
+        let mut best_i = lo;
+        let mut best_d = (sed[lo].freq_hz.ln() - target_ln).abs();
+        for (j, pt) in sed.iter().enumerate().take(hi + 1).skip(lo + 1) {
+            let d = (pt.freq_hz.ln() - target_ln).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = j;
+            }
+        }
+        sed[best_i].nu_fnu_total_obs_cgs
     };
 
     let flux_1gev_obs_cgs = sample_sed_obs(1.0);
     let flux_1tev_obs_cgs = sample_sed_obs(1000.0);
-    let flux_10tev_nu_numu_cgs = eval_neutrino_all_cgs(10_000.0).0 / 3.0;
+    let flux_10tev_nu_numu_cgs = eval_neutrino_all_cgs(10_000.0).0 * (1.0 / 3.0);
 
     let tau_gg_internal_10gev = internal_gamma_gamma_tau(10.0, r_blob, delta_d, u_rad_prime, z);
-    let tau_ebl_300gev = dominguez11_ebl_tau(300.0, z);
-    let tau_ebl_1tev = dominguez11_ebl_tau(1000.0, z);
+    let tau_ebl_300gev = ebl_z_cache.tau(300.0);
+    let tau_ebl_1tev = ebl_z_cache.tau(1000.0);
 
     // Jet Power Budget (two-sided/single-jet physical energetics)
     // Poynting flux P_B = pi * R^2 * Gamma^2 * beta * c * U_B' (vanishes for static beta = 0 coronae).
@@ -1694,40 +1828,58 @@ fn evaluate_core_physics(req: &BlazarNeutrinoRequest) -> CoreEvaluation {
 }
 
 fn build_doppler_curve(gamma: f64) -> Vec<DopplerBeamingPoint> {
-    let (_, delta_0) = relativistic_doppler_factor(gamma, 0.0);
-    let boost_0 = delta_0.powi(4).max(1.0);
-    (0..N_DOPPLER_BINS)
-        .map(|i| {
-            let theta_deg = 30.0 * (i as f64) / (N_DOPPLER_BINS - 1) as f64;
-            let (_, delta_d) = relativistic_doppler_factor(gamma, theta_deg);
-            DopplerBeamingPoint {
-                theta_deg,
-                delta_d,
-                flux_boost_rel: delta_d.powi(4) / boost_0,
-                apparent_beta_app: apparent_superluminal_beta(gamma, theta_deg),
-            }
-        })
-        .collect()
+    let g = clamp_finite(gamma, 1.0, 1000.0, 15.0);
+    let (beta, delta_0) = relativistic_doppler_factor(g, 0.0);
+    let inv_boost_0 = 1.0 / delta_0.powi(4).max(1.0);
+    let base_term = 1.0 / (g * g * (1.0 + beta));
+    let d_theta = 30.0 / (N_DOPPLER_BINS - 1) as f64;
+    let mut out = Vec::with_capacity(N_DOPPLER_BINS);
+    for i in 0..N_DOPPLER_BINS {
+        let theta_deg = d_theta * (i as f64);
+        let rad = theta_deg.to_radians();
+        let sin_half = (0.5 * rad).sin();
+        let one_minus_b_cos = base_term + 2.0 * beta * sin_half * sin_half;
+        let denom = g * one_minus_b_cos;
+        let delta_d = if denom > 0.0 { 1.0 / denom } else { 2.0 * g };
+        let d2 = delta_d * delta_d;
+        let apparent_beta_app = if beta > 0.0 {
+            (beta * rad.sin() / one_minus_b_cos).max(0.0)
+        } else {
+            0.0
+        };
+        out.push(DopplerBeamingPoint {
+            theta_deg,
+            delta_d,
+            flux_boost_rel: (d2 * d2) * inv_boost_0,
+            apparent_beta_app,
+        });
+    }
+    out
 }
 
 fn build_ebl_horizon_curve(source_z: f64) -> Vec<EblHorizonPoint> {
-    let log_min = 1.0_f64; // 10 GeV
-    let log_max = 5.0_f64; // 100 TeV
-    (0..N_HORIZON_BINS)
-        .map(|i| {
-            let e_gev = 10.0_f64.powf(log_min + (log_max - log_min) * (i as f64) / (N_HORIZON_BINS - 1) as f64);
-            EblHorizonPoint {
-                energy_gev: e_gev,
-                tau_at_source_z: dominguez11_ebl_tau(e_gev, source_z),
-                tau_z01: dominguez11_ebl_tau(e_gev, 0.10),
-                tau_z034: dominguez11_ebl_tau(e_gev, 0.3365),
-                tau_z060: dominguez11_ebl_tau(e_gev, 0.604),
-                tau_z10: dominguez11_ebl_tau(e_gev, 1.00),
-                z_horizon_tau1: ebl_horizon_redshift(e_gev, 1.0),
-                z_horizon_tau3: ebl_horizon_redshift(e_gev, 3.0),
-            }
-        })
-        .collect()
+    let z_src = EblZCache::new(source_z);
+    let z_01 = EblZCache::new(0.10);
+    let z_034 = EblZCache::new(0.3365);
+    let z_060 = EblZCache::new(0.604);
+    let z_10 = EblZCache::new(1.00);
+    let e_step = 10.0_f64.powf(4.0 / (N_HORIZON_BINS - 1) as f64);
+    let mut out = Vec::with_capacity(N_HORIZON_BINS);
+    let mut e_gev = 10.0_f64;
+    for _ in 0..N_HORIZON_BINS {
+        out.push(EblHorizonPoint {
+            energy_gev: e_gev,
+            tau_at_source_z: z_src.tau(e_gev),
+            tau_z01: z_01.tau(e_gev),
+            tau_z034: z_034.tau(e_gev),
+            tau_z060: z_060.tau(e_gev),
+            tau_z10: z_10.tau(e_gev),
+            z_horizon_tau1: ebl_horizon_redshift(e_gev, 1.0),
+            z_horizon_tau3: ebl_horizon_redshift(e_gev, 3.0),
+        });
+        e_gev *= e_step;
+    }
+    out
 }
 
 pub fn build_benchmark_scorecard() -> Vec<BlazarBenchmarkRow> {
@@ -1845,9 +1997,12 @@ pub fn get_blazar_benchmarks() -> BlazarBenchmarksBundle {
 // ---------------------------------------------------------------------------
 
 pub fn format_blazar_csv(result: &BlazarNeutrinoResult) -> String {
-    let mut out = String::with_capacity(28_000);
+    let mut out = String::with_capacity(
+        512 + (result.sed.len() + result.neutrino_spectrum.len()) * 176,
+    );
     out.push_str("# Cosmic Gas Studio - Multi-Messenger Blazar & Seyfert Neutrino Observatory (Wave 64A)\r\n");
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "# Source: {}, Class: {}, z = {:.4}, d_L = {:.2} Mpc, Gamma = {:.2}, delta_D = {:.2}, N_numu/yr = {:.4}\r\n",
         result.preset_name,
         result.blazar_sequence_class,
@@ -1856,11 +2011,12 @@ pub fn format_blazar_csv(result: &BlazarNeutrinoResult) -> String {
         result.gamma_bulk,
         result.doppler_delta_d,
         result.expected_numu_events_per_yr,
-    ));
+    );
     out.push_str("channel,freq_hz,energy_gev,nu_fnu_sync_cgs,nu_fnu_ssc_cgs,nu_fnu_ec_cgs,nu_fnu_hadronic_gamma_cgs,nu_fnu_total_obs_cgs,e2_phi_nu_all_cgs,e2_phi_numu_cgs,a_eff_m2,dn_dlog10e_per_yr,tau_gg_internal,tau_ebl\r\n");
 
     for pt in &result.sed {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "photon_sed,{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},0.000000e0,0.000000e0,{:.5},{:.5}\r\n",
             pt.freq_hz,
             pt.energy_ev * 1e-9,
@@ -1870,14 +2026,16 @@ pub fn format_blazar_csv(result: &BlazarNeutrinoResult) -> String {
             pt.nu_fnu_hadronic_gamma_cgs,
             pt.nu_fnu_total_obs_cgs,
             pt.nu_fnu_neutrino_all_cgs,
-            pt.nu_fnu_neutrino_all_cgs / 3.0,
+            pt.nu_fnu_neutrino_all_cgs * (1.0 / 3.0),
             pt.tau_gg_internal,
             pt.tau_ebl,
-        ));
+        );
     }
+    let gev_to_hz = GEV_TO_ERG / H_PLANCK_CGS;
     for pt in &result.neutrino_spectrum {
-        let freq_hz = (pt.energy_gev * GEV_TO_ERG) / H_PLANCK_CGS;
-        out.push_str(&format!(
+        let freq_hz = pt.energy_gev * gev_to_hz;
+        let _ = write!(
+            out,
             "neutrino,{:.6e},{:.6e},0.000000e0,0.000000e0,0.000000e0,0.000000e0,0.000000e0,{:.6e},{:.6e},{:.6e},{:.6e},0.00000,0.00000\r\n",
             freq_hz,
             pt.energy_gev,
@@ -1885,7 +2043,7 @@ pub fn format_blazar_csv(result: &BlazarNeutrinoResult) -> String {
             pt.e2_phi_numu_cgs,
             pt.a_eff_m2,
             pt.dn_dlog10e_per_yr,
-        ));
+        );
     }
     out
 }
@@ -1912,8 +2070,9 @@ pub fn format_blazar_apj_latex(result: &BlazarNeutrinoResult) -> String {
     out.push_str("}\n\\startdata\n");
 
     for row in &result.benchmark_scorecard {
-        out.push_str(&format!(
-            "{} & {} & {:.4} & {:.1} & {:.1} & {:.2} & {:.2} & {:.2} & {:.1} & {:.3} & {:.2} \\\\\n",
+        let _ = writeln!(
+            out,
+            "{} & {} & {:.4} & {:.1} & {:.1} & {:.2} & {:.2} & {:.2} & {:.1} & {:.3} & {:.2} \\\\",
             latex_escape(&row.name),
             latex_escape(&row.source_class),
             row.redshift,
@@ -1925,12 +2084,13 @@ pub fn format_blazar_apj_latex(result: &BlazarNeutrinoResult) -> String {
             row.e_nu_peak_tev,
             row.expected_nu_events_per_yr,
             row.log10_p_jet_erg_s,
-        ));
+        );
     }
 
     out.push_str("\\enddata\n");
-    out.push_str(&format!(
-        "\\tablecomments{{Active model: {} ($z = {:.4}$, $\\Gamma = {:.1}$, $\\delta_D = {:.2}$, $B = {:.2}$ G, $\\xi_p = {:.1}$, $\\dot{{N}}_{{\\nu_\\mu}} = {:.3}\\,\\mathrm{{yr^{{-1}}}}$, $P_{{\\rm jet}}/L_{{\\rm Edd}} = {:.2}$). Luminosity distances use Planck18 cosmology; EBL opacity follows Dom\\'inguez et al. (2011).}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Active model: {} ($z = {:.4}$, $\\Gamma = {:.1}$, $\\delta_D = {:.2}$, $B = {:.2}$ G, $\\xi_p = {:.1}$, $\\dot{{N}}_{{\\nu_\\mu}} = {:.3}\\,\\mathrm{{yr^{{-1}}}}$, $P_{{\\rm jet}}/L_{{\\rm Edd}} = {:.2}$). Luminosity distances use Planck18 cosmology; EBL opacity follows Dom\\'inguez et al. (2011).}}",
         latex_escape(&result.preset_name),
         result.redshift,
         result.gamma_bulk,
@@ -1939,7 +2099,7 @@ pub fn format_blazar_apj_latex(result: &BlazarNeutrinoResult) -> String {
         result.baryonic_loading_xi_p,
         result.expected_numu_events_per_yr,
         result.power_budget.eddington_ratio,
-    ));
+    );
     out.push_str("\\end{deluxetable*}\n");
     out
 }
@@ -2451,5 +2611,61 @@ mod tests {
                 expected_had_total
             );
         }
+    }
+
+    #[test]
+    fn wave92b_blazar_neutrino_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. Dominguez+11 EBL optical depth parity vs direct powf reference
+        for &(e_gev, z) in &[(50.0_f64, 0.1_f64), (300.0, 0.3365), (1000.0, 0.604), (15_000.0, 1.0)] {
+            let e_eff = (e_gev / 1000.0) * (1.0 + z).powf(0.55);
+            let thr = (e_eff / 0.022).powf(2.6);
+            let opt_nir = 9.2 * e_eff.powf(1.55) / (1.0 + 0.14 * e_eff.powf(0.42));
+            let far_ir = 0.85 * e_eff.powf(2.05) / (1.0 + 0.04 * e_eff.powf(0.55));
+            let z_fac = z.powf(1.12) / (1.0 + 0.28 * z).powf(0.55);
+            let tau_ref = ((thr / (1.0 + thr)) * (opt_nir + far_ir) * z_fac).min(400.0);
+            let tau_opt = dominguez11_ebl_tau(e_gev, z);
+            assert!(rel(tau_opt, tau_ref) <= 1e-12, "EBL tau drift: {}", rel(tau_opt, tau_ref));
+        }
+
+        // 2. IceCube effective area parity (northern & southern sky)
+        for &(e_gev, dec) in &[(500.0_f64, 5.69_f64), (1.0e5, 38.2), (1.0e6, -40.0)] {
+            let e_tev = e_gev / 1000.0;
+            let base_rise = 1.25 * e_tev.powf(1.38) / (1.0 + (e_tev / 22.0).powf(0.55));
+            let pev_cap = 1.0 / (1.0 + (e_tev / 2800.0).powf(0.75));
+            let low_cut = (e_tev / 0.14).powf(2.2) / (1.0 + (e_tev / 0.14).powf(2.2));
+            let dec_fac = if dec >= -5.0 {
+                let s = dec.max(0.0).to_radians().sin();
+                let tau_e = 0.018 * (e_tev / 10.0).powf(0.72) * (0.25 + 3.2 * s.powf(1.35));
+                (1.0 - 0.18 * s) * (-tau_e).exp()
+            } else {
+                let sd = ((-dec - 5.0) / 85.0).clamp(0.0, 1.0);
+                let ev = 8.0 + 180.0 * sd;
+                let vp = (e_tev / ev).powf(1.65) / (1.0 + (e_tev / ev).powf(1.65));
+                (1.0 - 0.25 * sd) * (0.015 + 0.985 * vp)
+            };
+            let a_ref = base_rise * pev_cap * low_cut * dec_fac;
+            let a_opt = icecube_effective_area_m2(e_gev, dec);
+            assert!(rel(a_opt, a_ref) <= 1e-12, "IceCube A_eff drift: {}", rel(a_opt, a_ref));
+        }
+
+        // 3. Doppler beaming curve parity vs public helpers
+        let curve = build_doppler_curve(18.0);
+        let (_, d0) = relativistic_doppler_factor(18.0, 0.0);
+        for pt in &curve {
+            let (_, d_ref) = relativistic_doppler_factor(18.0, pt.theta_deg);
+            let b_app_ref = apparent_superluminal_beta(18.0, pt.theta_deg);
+            assert!(rel(pt.delta_d, d_ref) <= 1e-12);
+            assert!(rel(pt.flux_boost_rel, d_ref.powi(4) / d0.powi(4)) <= 1e-12);
+            assert!(rel(pt.apparent_beta_app, b_app_ref) <= 1e-12);
+        }
+
+        // 4. CSV & LaTeX formatter parity
+        let res = analyze_blazar_neutrino(&BlazarNeutrinoRequest::default());
+        let csv = format_blazar_csv(&res);
+        assert!(csv.contains("photon_sed,") && csv.contains("neutrino,"));
+        let tex = format_blazar_apj_latex(&res);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
     }
 }
