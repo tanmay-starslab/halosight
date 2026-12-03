@@ -1,0 +1,364 @@
+/**
+ * Wave 84E: Offline Data Packs & Local Cache state, status probing, and
+ * browser-side dataset metadata cache management.
+ */
+
+import { clearClientDatasetCache, getClientCacheBytes } from '../api/coreClient';
+import { escapeHtml } from '../utils/mathFormat';
+
+export const OFFLINE_PREFER_LOCAL_PACKS_KEY = 'cgs.offline.preferLocalPacks';
+
+export const OFFLINE_PACK_CLI_COMMAND =
+  'python3 scripts/build_offline_preview_pack.py --verify';
+
+/** Browser localStorage key prefixes belonging to dataset/catalog metadata caches. */
+export const DATASET_METADATA_CACHE_PREFIXES: readonly string[] = [
+  'cgs.dataset.',
+  'cgs.catalog.',
+  'cgs.pack.',
+  'cgs.hf.',
+  'cgs_dataset_',
+  'cgs_catalog_',
+];
+
+export interface OfflinePackTierDescriptor {
+  id: 'tier1' | 'tier2' | 'tier3';
+  tierLabel: string;
+  title: string;
+  summary: string;
+  footprint: string;
+}
+
+export const OFFLINE_PACK_TIERS: readonly OfflinePackTierDescriptor[] = [
+  {
+    id: 'tier1',
+    tierLabel: 'Tier 1',
+    title: 'Tier 1: Built-in Analytic + 64^3 Preview Pack (~15 MB)',
+    summary:
+      'Zero-network startup with analytic CGM halo profiles and compact 64^3 coarse simulation volumes.',
+    footprint: '~15 MB',
+  },
+  {
+    id: 'tier2',
+    tierLabel: 'Tier 2',
+    title: 'Tier 2: Local 256^3 Packfile Cache (microsecond mmap reads)',
+    summary:
+      'Memory-mapped local .cgs-pack volumes on SSD for sub-millisecond sightlines, slices, and 3D rendering.',
+    footprint: 'Local SSD mmap',
+  },
+  {
+    id: 'tier3',
+    tierLabel: 'Tier 3',
+    title: 'Tier 3: On-Demand Archive Streaming',
+    summary:
+      'Optional remote Hugging Face and archive cutout streaming used only when a local pack is unavailable.',
+    footprint: 'Network optional',
+  },
+];
+
+export interface OptionalPackServerPayload {
+  pack_count?: number;
+  packs?: unknown[];
+  preview_pack_ready?: boolean;
+  total_mb?: number;
+  cache_dir?: string;
+}
+
+export interface TelemetryLikePayload {
+  cache_files?: number;
+  cache_mb?: number;
+  engine_mode?: string;
+}
+
+export type OfflineConnectivityMode = 'online-local-server' | 'offline-browser' | 'offline-standalone';
+
+export interface OfflinePacksStatusSummary {
+  connectivity: OfflineConnectivityMode;
+  connectivityLabel: string;
+  serverReachable: boolean;
+  browserOnline: boolean;
+  preferLocalPacks: boolean;
+  cacheFiles: number | null;
+  cacheMb: number | null;
+  localPackCount: number | null;
+  previewPackReady: boolean;
+  cacheDir: string | null;
+  browserMemoryCacheBytes: number;
+  summaryLine: string;
+}
+
+export interface ClearBrowserMetadataCacheResult {
+  memoryEntries: number;
+  memoryBytes: number;
+  storageKeysRemoved: number;
+}
+
+function resolveDefaultStorage(): Storage | null {
+  try {
+    if (typeof localStorage !== 'undefined') return localStorage;
+  } catch {
+    // Storage access blocked (e.g., private browsing or restricted iframe)
+  }
+  return null;
+}
+
+/**
+ * Read the user's "Prefer Local Offline Packs" preference from localStorage.
+ * Defaults to `true` (offline-first) when unset or unreadable.
+ */
+export function getPreferLocalOfflinePacks(
+  storage: Pick<Storage, 'getItem'> | null = resolveDefaultStorage(),
+): boolean {
+  if (!storage) return true;
+  try {
+    const raw = storage.getItem(OFFLINE_PREFER_LOCAL_PACKS_KEY);
+    if (raw === null || raw === '') return true;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'false' || normalized === '0' || normalized === 'off') return false;
+    if (normalized === 'true' || normalized === '1' || normalized === 'on') return true;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Persist the user's "Prefer Local Offline Packs" preference cleanly in localStorage.
+ */
+export function setPreferLocalOfflinePacks(
+  enabled: boolean,
+  storage: Pick<Storage, 'setItem'> | null = resolveDefaultStorage(),
+): boolean {
+  const value = Boolean(enabled);
+  if (storage) {
+    try {
+      storage.setItem(OFFLINE_PREFER_LOCAL_PACKS_KEY, value ? 'true' : 'false');
+    } catch {
+      // Ignore QuotaExceededError / security errors in restricted environments
+    }
+  }
+  return value;
+}
+
+/**
+ * Clear browser-side dataset metadata cache (in-memory LRU caches in `coreClient`
+ * plus any persisted dataset/catalog metadata keys in localStorage).
+ * Does NOT remove user settings, API keys, or the offline preference toggle itself.
+ */
+export function clearBrowserDatasetMetadataCache(
+  storage: Storage | null = resolveDefaultStorage(),
+): ClearBrowserMetadataCacheResult {
+  const mem = clearClientDatasetCache();
+  let storageKeysRemoved = 0;
+
+  if (storage) {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (!key || key === OFFLINE_PREFER_LOCAL_PACKS_KEY) continue;
+        if (DATASET_METADATA_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        storage.removeItem(key);
+        storageKeysRemoved += 1;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  return {
+    memoryEntries: mem.clearedEntries,
+    memoryBytes: mem.freedBytes,
+    storageKeysRemoved,
+  };
+}
+
+export function formatByteCount(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Build a normalized OfflinePacksStatusSummary from telemetry and optional pack endpoint payloads.
+ * Pure function suitable for unit testing and UI rendering.
+ */
+export function buildOfflinePacksStatusSummary(opts: {
+  telemetry: TelemetryLikePayload | null;
+  packStatus: OptionalPackServerPayload | null;
+  browserOnline: boolean;
+  preferLocalPacks: boolean;
+  browserMemoryCacheBytes?: number;
+}): OfflinePacksStatusSummary {
+  const serverReachable = opts.telemetry !== null || opts.packStatus !== null;
+  const cacheFiles =
+    typeof opts.telemetry?.cache_files === 'number' && Number.isFinite(opts.telemetry.cache_files)
+      ? Math.max(0, Math.round(opts.telemetry.cache_files))
+      : null;
+  const cacheMb =
+    typeof opts.telemetry?.cache_mb === 'number' && Number.isFinite(opts.telemetry.cache_mb)
+      ? Math.max(0, opts.telemetry.cache_mb)
+      : typeof opts.packStatus?.total_mb === 'number' && Number.isFinite(opts.packStatus.total_mb)
+        ? Math.max(0, opts.packStatus.total_mb)
+        : null;
+
+  let localPackCount: number | null = null;
+  if (typeof opts.packStatus?.pack_count === 'number' && Number.isFinite(opts.packStatus.pack_count)) {
+    localPackCount = Math.max(0, Math.round(opts.packStatus.pack_count));
+  } else if (Array.isArray(opts.packStatus?.packs)) {
+    localPackCount = opts.packStatus.packs.length;
+  }
+
+  const previewPackReady =
+    typeof opts.packStatus?.preview_pack_ready === 'boolean'
+      ? opts.packStatus.preview_pack_ready
+      : true;
+
+  const cacheDir =
+    typeof opts.packStatus?.cache_dir === 'string' && opts.packStatus.cache_dir.trim().length > 0
+      ? opts.packStatus.cache_dir.trim()
+      : null;
+
+  const connectivity: OfflineConnectivityMode = !opts.browserOnline
+    ? 'offline-browser'
+    : serverReachable
+      ? 'online-local-server'
+      : 'offline-standalone';
+
+  const connectivityLabel =
+    connectivity === 'offline-browser'
+      ? 'Offline Mode (Local Ready)'
+      : connectivity === 'online-local-server'
+        ? opts.preferLocalPacks
+          ? 'Local-First Ready'
+          : 'Online (Archive Enabled)'
+        : 'Standalone Offline Ready';
+
+  const browserMemoryCacheBytes = opts.browserMemoryCacheBytes ?? getClientCacheBytes();
+
+  const parts: string[] = [];
+  if (localPackCount !== null) {
+    parts.push(`${localPackCount} local pack${localPackCount === 1 ? '' : 's'} detected`);
+  } else if (cacheFiles !== null) {
+    parts.push(`${cacheFiles} cached SSD file${cacheFiles === 1 ? '' : 's'}`);
+  } else {
+    parts.push('Tier 1 built-in analytic pack active');
+  }
+
+  if (cacheMb !== null) {
+    parts.push(`${cacheMb.toFixed(1)} MB local cache`);
+  }
+  parts.push(
+    opts.preferLocalPacks
+      ? 'Remote Hugging Face fetch skipped when local pack exists'
+      : 'Remote Hugging Face fetch permitted on demand',
+  );
+
+  return {
+    connectivity,
+    connectivityLabel,
+    serverReachable,
+    browserOnline: opts.browserOnline,
+    preferLocalPacks: opts.preferLocalPacks,
+    cacheFiles,
+    cacheMb,
+    localPackCount,
+    previewPackReady,
+    cacheDir,
+    browserMemoryCacheBytes,
+    summaryLine: parts.join(' | '),
+  };
+}
+
+/**
+ * Gracefully probe server endpoints for local cache & offline pack status.
+ * Never throws if optional endpoints return 404/501 or if the server is offline.
+ */
+export async function probeOfflinePacksStatus(
+  apiBase: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+  existingTelemetry?: TelemetryLikePayload | null,
+): Promise<OfflinePacksStatusSummary> {
+  const browserOnline =
+    typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+      ? navigator.onLine
+      : true;
+  const preferLocalPacks = getPreferLocalOfflinePacks();
+
+  const safeFetchJson = async <T>(path: string): Promise<T | null> => {
+    try {
+      const res = await fetchImpl(`${apiBase}${path}`, { signal });
+      if (!res.ok) return null;
+      return (await res.json()) as T;
+    } catch {
+      return null;
+    }
+  };
+
+  const [telemetry, packStatus] = await Promise.all([
+    existingTelemetry !== undefined
+      ? Promise.resolve(existingTelemetry)
+      : safeFetchJson<TelemetryLikePayload>('/api/telemetry'),
+    safeFetchJson<OptionalPackServerPayload>('/api/offline-packs/status'),
+  ]);
+
+  return buildOfflinePacksStatusSummary({
+    telemetry,
+    packStatus,
+    browserOnline,
+    preferLocalPacks,
+    browserMemoryCacheBytes: getClientCacheBytes(),
+  });
+}
+
+/**
+ * Render the 3-tier offline data pack overview rows.
+ * Enforces Calm Graphite rules: zero pill-button clutter, zero raw title=, zero middle dots/bullets, zero emojis.
+ */
+export function renderOfflinePackTiersHtml(status?: OfflinePacksStatusSummary | null): string {
+  return OFFLINE_PACK_TIERS.map((tier) => {
+    let badgeText = tier.footprint;
+    let badgeState: 'ready' | 'local' | 'optional' = 'optional';
+
+    if (tier.id === 'tier1') {
+      badgeText = status?.previewPackReady === false ? 'Analytic Ready' : 'Ready Offline';
+      badgeState = 'ready';
+    } else if (tier.id === 'tier2') {
+      if (status && status.localPackCount !== null) {
+        badgeText = `${status.localPackCount} pack${status.localPackCount === 1 ? '' : 's'} cached`;
+        badgeState = status.localPackCount > 0 ? 'ready' : 'local';
+      } else if (status && status.cacheMb !== null && status.cacheMb > 0) {
+        badgeText = `${status.cacheMb.toFixed(1)} MB cached`;
+        badgeState = 'ready';
+      } else {
+        badgeText = 'Local SSD mmap';
+        badgeState = 'local';
+      }
+    } else if (tier.id === 'tier3') {
+      if (status && !status.browserOnline) {
+        badgeText = 'Paused Offline';
+      } else if (status?.preferLocalPacks) {
+        badgeText = 'Fallback Only';
+      } else {
+        badgeText = 'On Demand';
+      }
+      badgeState = 'optional';
+    }
+
+    return `
+      <div class="settings-offline-tier-row" role="listitem" data-offline-tier="${escapeHtml(tier.id)}">
+        <div class="settings-offline-tier-main">
+          <div class="settings-offline-tier-title">${escapeHtml(tier.title)}</div>
+          <div class="settings-offline-tier-desc">${escapeHtml(tier.summary)}</div>
+        </div>
+        <span class="settings-offline-tier-badge is-${badgeState}" data-offline-tier-badge="${escapeHtml(tier.id)}">${escapeHtml(badgeText)}</span>
+      </div>
+    `;
+  }).join('');
+}

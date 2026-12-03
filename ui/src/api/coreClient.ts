@@ -1408,6 +1408,22 @@ export function applyClientCacheQuota(quotaMb: number): ClientCacheLimits {
   return { ...activeClientCacheLimits };
 }
 
+/**
+ * Clear all browser-side in-memory dataset metadata and binary sightline caches.
+ * Returns the number of evicted entries and estimated bytes reclaimed.
+ */
+export function clearClientDatasetCache(): { clearedEntries: number; freedBytes: number } {
+  const freedBytes = getClientCacheBytes();
+  let clearedEntries = 0;
+  for (const m of getAllHostedCaches()) {
+    clearedEntries += m.size;
+    m.clear();
+    const tbl = cacheEntryBytes.get(m);
+    if (tbl) tbl.clear();
+  }
+  return { clearedEntries, freedBytes };
+}
+
 export interface ServerCacheQuotaResult {
   quota_mb: number;
   evicted_files: number;
