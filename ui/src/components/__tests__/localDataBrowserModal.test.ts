@@ -22,7 +22,7 @@ const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'u
 const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   {
     name: 'DD0010',
-    path: '/scratch/tsingh65/sim/DD0010',
+    path: '/scratch/researcher/sim/DD0010',
     is_dir: true,
     is_yt_loadable: true,
     kind: 'yt_directory',
@@ -30,7 +30,7 @@ const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   },
   {
     name: 'sub_runs',
-    path: '/scratch/tsingh65/sim/sub_runs',
+    path: '/scratch/researcher/sim/sub_runs',
     is_dir: true,
     is_yt_loadable: false,
     kind: 'directory',
@@ -38,7 +38,7 @@ const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   },
   {
     name: 'snap_099.hdf5',
-    path: '/scratch/tsingh65/sim/snap_099.hdf5',
+    path: '/scratch/researcher/sim/snap_099.hdf5',
     is_dir: false,
     is_yt_loadable: false,
     kind: 'hdf5',
@@ -46,7 +46,7 @@ const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   },
   {
     name: 'halo_cutout.h5',
-    path: '/scratch/tsingh65/sim/halo_cutout.h5',
+    path: '/scratch/researcher/sim/halo_cutout.h5',
     is_dir: false,
     is_yt_loadable: false,
     kind: 'hdf5',
@@ -54,7 +54,7 @@ const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   },
   {
     name: 'cos_qso_x1d.fits',
-    path: '/scratch/tsingh65/sim/cos_qso_x1d.fits',
+    path: '/scratch/researcher/sim/cos_qso_x1d.fits',
     is_dir: false,
     is_yt_loadable: false,
     kind: 'fits',
@@ -62,7 +62,7 @@ const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   },
   {
     name: 'jades_photometry.csv',
-    path: '/scratch/tsingh65/sim/jades_photometry.csv',
+    path: '/scratch/researcher/sim/jades_photometry.csv',
     is_dir: false,
     is_yt_loadable: false,
     kind: 'table',
@@ -70,7 +70,7 @@ const SAMPLE_ENTRIES: UpstreamBrowseEntry[] = [
   },
   {
     name: 'orbits_ic.dat',
-    path: '/scratch/tsingh65/sim/orbits_ic.dat',
+    path: '/scratch/researcher/sim/orbits_ic.dat',
     is_dir: false,
     is_yt_loadable: false,
     kind: 'table',
@@ -156,25 +156,25 @@ describe('Wave-75B LocalDataBrowserModal', () => {
   });
 
   it('builds root-confined breadcrumbs and human-readable root labels, badges, and byte sizes', () => {
-    const roots = ['/scratch/tsingh65', '/home/tsingh65'];
-    assert.equal(isWithinAllowedRoots('/scratch/tsingh65/sim/DD0010', roots), true);
-    assert.equal(isWithinAllowedRoots('/scratch/tsingh65', roots), true);
+    const roots = ['/scratch/researcher', '/home/researcher'];
+    assert.equal(isWithinAllowedRoots('/scratch/researcher/sim/DD0010', roots), true);
+    assert.equal(isWithinAllowedRoots('/scratch/researcher', roots), true);
     assert.equal(isWithinAllowedRoots('/scratch', roots), false);
     assert.equal(isWithinAllowedRoots('/etc/passwd', roots), false);
 
-    const crumbs = buildBreadcrumbs('/scratch/tsingh65/sim/DD0010', roots);
+    const crumbs = buildBreadcrumbs('/scratch/researcher/sim/DD0010', roots);
     assert.deepEqual(
       crumbs.map((c) => [c.label, c.navigable]),
       [
         ['scratch', false],
-        ['tsingh65', true],
+        ['researcher', true],
         ['sim', true],
         ['DD0010', true],
       ],
     );
 
-    assert.equal(labelForAllowedRoot('/scratch/tsingh65'), 'Scratch (tsingh65)');
-    assert.equal(labelForAllowedRoot('/home/tsingh65'), 'Home (tsingh65)');
+    assert.equal(labelForAllowedRoot('/scratch/researcher'), 'Scratch (researcher)');
+    assert.equal(labelForAllowedRoot('/home/researcher'), 'Home (researcher)');
     assert.equal(labelForAllowedRoot('/tmp'), 'Temp (/tmp)');
 
     assert.deepEqual(formatEntryBadge(SAMPLE_ENTRIES[0]), { label: 'yt Snapshot', variant: 'yt' });

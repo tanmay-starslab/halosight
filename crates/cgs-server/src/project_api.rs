@@ -250,7 +250,7 @@ mod tests {
         // 4. POST /api/project/export-citation (markdown + bibtex)
         for (fmt, expected_ext, marker) in [
             ("markdown", ".md", "# Cosmic Gas Studio Reproducibility Card"),
-            ("bibtex", ".bib", "@software{CosmicGasStudio_v"),
+            ("bibtex", ".bib", "@software{HaloSight_v"),
         ] {
             let body = serde_json::json!({
                 "format": fmt,
