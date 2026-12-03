@@ -727,7 +727,7 @@ impl GasSnapshot {
         }
 
         if snap.has_bfield() {
-            let b_scale = nh_scale.powf(0.5);
+            let b_scale = nh_scale.sqrt();
             for i in 0..snap.len() {
                 let bx0 = snap.bx_ug[i];
                 let by0 = snap.by_ug[i];
@@ -1602,99 +1602,136 @@ impl GasSnapshot {
         let mut sfr_msun_yr = Vec::with_capacity(num_cells);
         let mut dust_msun = Vec::with_capacity(num_cells);
 
+        const LN_10: f64 = std::f64::consts::LN_10;
+        let ln_0p1 = 0.1_f64.ln();
+        let ln_0p11 = 0.11_f64.ln();
+        let ln_40 = 40.0_f64.ln();
+        let ln_50 = 50.0_f64.ln();
+        let ln_25 = 25.0_f64.ln();
+        let ln_30 = 30.0_f64.ln();
+        let inv_rvir = 1.0 / rvir;
+        let inv_6 = 1.0 / 6.0;
+        let inv_15 = 1.0 / 15.0;
+        let inv_18 = 1.0 / 18.0;
+        let inv_30 = 1.0 / 30.0;
+        let inv_35 = 1.0 / 35.0;
+        let inv_45 = 1.0 / 45.0;
+        let inv_100 = 0.01;
+        let inv_200 = 0.005;
+        let cgm_r_span = rvir - 15.0;
+        let halo_r_span = rvir * 1.15 - 10.0;
+
         for i in 0..num_cells {
             let u_phase = rng.next_f64();
             let (x, y, z, vx, vy, vz, nh, t, z_met, hsml, xhi, bx, by, bz, sfr, dust) = if u_phase < 0.14 {
                 // Dense rotating ISM disk (triggers Springel & Hernquist eEOS reconstruction)
                 let r_cyl = 12.0 * (-rng.next_f64().max(1e-6).ln()).min(3.0);
                 let phi = rng.next_f64() * std::f64::consts::TAU;
+                let (sin_phi, cos_phi) = phi.sin_cos();
                 let z_h = (rng.next_f64() - 0.5) * 1.4;
-                let x = r_cyl * phi.cos();
-                let y = r_cyl * phi.sin();
+                let x = r_cyl * cos_phi;
+                let y = r_cyl * sin_phi;
                 let v_rot = 210.0 * (r_cyl / (r_cyl + 2.5));
-                let vx = -v_rot * phi.sin() + rng.next_gaussian() * 12.0;
-                let vy = v_rot * phi.cos() + rng.next_gaussian() * 12.0;
+                let vx = -v_rot * sin_phi + rng.next_gaussian() * 12.0;
+                let vy = v_rot * cos_phi + rng.next_gaussian() * 12.0;
                 let vz = rng.next_gaussian() * 10.0;
-                let nh = (0.8 * (-r_cyl / 6.0).exp()).max(0.11);
+                let exp_r6 = (-r_cyl * inv_6).exp();
+                let nh = (0.8 * exp_r6).max(0.11);
+                let ln_nh = nh.ln();
                 // Intentionally set effective eEOS temperature > 1e4 K so apply_eeos_cold_phase() reconstructs it
-                let t = 1.5e4 * (nh / 0.1).powf(0.4);
-                let z_met = 1.2 * (-r_cyl / 18.0).exp().max(0.2);
+                let t = 1.5e4 * (0.4 * (ln_nh - ln_0p1)).exp();
+                let z_met = 1.2 * (-r_cyl * inv_18).exp().max(0.2);
                 // Azimuthal/toroidal ordered disk magnetic field (~3-10 uG) + turbulent component
-                let b_tor = 8.5 * (-r_cyl / 12.0).exp() + 1.5;
-                let bx = -b_tor * phi.sin() + rng.next_gaussian() * 1.4;
-                let by = b_tor * phi.cos() + rng.next_gaussian() * 1.4;
-                let bz = 0.8 * (-r_cyl / 15.0).exp() + rng.next_gaussian() * 0.9;
-                let sfr = 3.5e-4 * (nh / 0.11).powf(1.4);
-                let dust = 8.5e4 * 0.0127 * z_met * 0.4;
+                let b_tor = 8.5 * exp_r6.sqrt() + 1.5;
+                let bx = -b_tor * sin_phi + rng.next_gaussian() * 1.4;
+                let by = b_tor * cos_phi + rng.next_gaussian() * 1.4;
+                let bz = 0.8 * (-r_cyl * inv_15).exp() + rng.next_gaussian() * 0.9;
+                let sfr = 3.5e-4 * (1.4 * (ln_nh - ln_0p11)).exp();
+                let dust = (8.5e4 * 0.0127 * 0.4) * z_met;
                 (x, y, z_h, vx, vy, vz, nh, t, z_met, 0.35, 0.65, bx, by, bz, sfr, dust)
             } else if u_phase < 0.38 {
                 // Cool multiphase CGM clouds & accreting filaments (T ~ 10^4 - 3e4 K)
-                let r = 15.0 + rng.next_f64().powf(0.8) * (rvir - 15.0);
+                let r = 15.0 + rng.next_f64().powf(0.8) * cgm_r_span;
                 let cos_t = 2.0 * rng.next_f64() - 1.0;
                 let sin_t = (1.0 - cos_t * cos_t).sqrt();
                 let phi = rng.next_f64() * std::f64::consts::TAU;
+                let (sin_phi, cos_phi) = phi.sin_cos();
                 // Modulate into 3 coherent filamentary streams
                 let fil_phi = (phi * 1.5).sin().abs() * 0.4;
-                let x = r * sin_t * (phi + fil_phi).cos();
-                let y = r * sin_t * (phi + fil_phi).sin();
+                let (sin_pf, cos_pf) = (phi + fil_phi).sin_cos();
+                let ux = sin_t * cos_pf;
+                let uy = sin_t * sin_pf;
+                let x = r * ux;
+                let y = r * uy;
                 let z = r * cos_t;
-                let v_infall = -65.0 * (r / rvir).sqrt();
-                let vx = v_infall * (x / r) + rng.next_gaussian() * 45.0;
-                let vy = v_infall * (y / r) + rng.next_gaussian() * 45.0;
-                let vz = v_infall * (z / r) + rng.next_gaussian() * 45.0;
-                let nh = (3.0e-3 * (r / 40.0).powf(-1.6)).clamp(1e-5, 0.08);
-                let t = 1.2e4 * 10.0_f64.powf(rng.next_gaussian() * 0.22);
-                let z_met = (0.45 * (r / 50.0).powf(-0.4)).clamp(0.05, 1.5);
+                let v_infall = -65.0 * (r * inv_rvir).sqrt();
+                let vx = v_infall * ux + rng.next_gaussian() * 45.0;
+                let vy = v_infall * uy + rng.next_gaussian() * 45.0;
+                let vz = v_infall * cos_t + rng.next_gaussian() * 45.0;
+                let ln_r = r.ln();
+                let nh = (3.0e-3 * (-1.6 * (ln_r - ln_40)).exp()).clamp(1e-5, 0.08);
+                let t = 1.2e4 * (rng.next_gaussian() * (0.22 * LN_10)).exp();
+                let z_met = (0.45 * (-0.4 * (ln_r - ln_50)).exp()).clamp(0.05, 1.5);
                 let hsml = (1.2 + 0.025 * r).min(8.0);
                 let xhi = if nh > 0.02 { 0.08 } else { 5e-4 };
-                let b_amp = 1.8 * (1.0 + r / 45.0).powf(-1.1);
-                let bx = -b_amp * phi.sin() + rng.next_gaussian() * 0.35 * b_amp;
-                let by = b_amp * phi.cos() + rng.next_gaussian() * 0.35 * b_amp;
+                let b_amp = 1.8 * (1.0 + r * inv_45).powf(-1.1);
+                let bx = -b_amp * sin_phi + rng.next_gaussian() * 0.35 * b_amp;
+                let by = b_amp * cos_phi + rng.next_gaussian() * 0.35 * b_amp;
                 let bz = 0.25 * b_amp * cos_t + rng.next_gaussian() * 0.25 * b_amp;
-                let dust = 8.5e4 * 0.0127 * z_met * 0.12;
+                let dust = (8.5e4 * 0.0127 * 0.12) * z_met;
                 (x, y, z, vx, vy, vz, nh, t, z_met, hsml, xhi, bx, by, bz, 0.0, dust)
             } else if u_phase < 0.52 {
                 // Biconical warm-hot outflow (T ~ 3e5 - 1e6 K, strong OVI / NeVIII)
                 let r = 8.0 + rng.next_f64() * 140.0;
                 let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
                 let theta = rng.next_f64() * 0.55; // ~31 deg half-opening angle
+                let (sin_th, cos_th) = theta.sin_cos();
                 let phi = rng.next_f64() * std::f64::consts::TAU;
-                let x = r * theta.sin() * phi.cos();
-                let y = r * theta.sin() * phi.sin();
-                let z = sign * r * theta.cos();
+                let (sin_phi, cos_phi) = phi.sin_cos();
+                let ux = sin_th * cos_phi;
+                let uy = sin_th * sin_phi;
+                let uz = sign * cos_th;
+                let x = r * ux;
+                let y = r * uy;
+                let z = r * uz;
                 let v_out = 260.0 + rng.next_gaussian() * 55.0;
-                let vx = v_out * (x / r);
-                let vy = v_out * (y / r);
-                let vz = v_out * (z / r);
-                let nh = (1.5e-3 * (r / 25.0).powf(-1.8)).clamp(5e-6, 0.05);
-                let t = 3.5e5 * 10.0_f64.powf(rng.next_gaussian() * 0.25);
-                let z_met = (1.1 * (r / 30.0).powf(-0.3)).clamp(0.2, 2.5);
+                let vx = v_out * ux;
+                let vy = v_out * uy;
+                let vz = v_out * uz;
+                let ln_r = r.ln();
+                let nh = (1.5e-3 * (-1.8 * (ln_r - ln_25)).exp()).clamp(5e-6, 0.05);
+                let t = 3.5e5 * (rng.next_gaussian() * (0.25 * LN_10)).exp();
+                let z_met = (1.1 * (-0.3 * (ln_r - ln_30)).exp()).clamp(0.2, 2.5);
                 let hsml = (1.5 + 0.03 * r).min(10.0);
                 // Helical + radial outflow magnetic field
-                let b_amp = 2.6 * (1.0 + r / 30.0).powf(-1.2);
-                let bx = b_amp * (0.5 * (x / r) - 0.5 * phi.sin()) + rng.next_gaussian() * 0.25 * b_amp;
-                let by = b_amp * (0.5 * (y / r) + 0.5 * phi.cos()) + rng.next_gaussian() * 0.25 * b_amp;
-                let bz = b_amp * 0.7 * (z / r) + rng.next_gaussian() * 0.25 * b_amp;
+                let b_amp = 2.6 * (1.0 + r * inv_30).powf(-1.2);
+                let bx = b_amp * (0.5 * ux - 0.5 * sin_phi) + rng.next_gaussian() * 0.25 * b_amp;
+                let by = b_amp * (0.5 * uy + 0.5 * cos_phi) + rng.next_gaussian() * 0.25 * b_amp;
+                let bz = b_amp * 0.7 * uz + rng.next_gaussian() * 0.25 * b_amp;
                 (x, y, z, vx, vy, vz, nh, t, z_met, hsml, 1e-6, bx, by, bz, 0.0, 0.0)
             } else {
                 // Volume-filling hot virial halo (T ~ 1.5e6 - 3e6 K, OVII / OVIII)
-                let r = 10.0 + rng.next_f64().powf(0.55) * (rvir * 1.15 - 10.0);
+                let r = 10.0 + rng.next_f64().powf(0.55) * halo_r_span;
                 let cos_t = 2.0 * rng.next_f64() - 1.0;
                 let sin_t = (1.0 - cos_t * cos_t).sqrt();
                 let phi = rng.next_f64() * std::f64::consts::TAU;
-                let x = r * sin_t * phi.cos();
-                let y = r * sin_t * phi.sin();
+                let (sin_phi, cos_phi) = phi.sin_cos();
+                let x = r * sin_t * cos_phi;
+                let y = r * sin_t * sin_phi;
                 let z = r * cos_t;
                 let vx = rng.next_gaussian() * 95.0;
                 let vy = rng.next_gaussian() * 95.0;
                 let vz = rng.next_gaussian() * 95.0;
-                let nh = (8.0e-4 * (1.0 + (r / 35.0).powi(2)).powf(-0.9)).clamp(2e-6, 0.02);
-                let t = 1.8e6 * (1.0 + r / 200.0).powf(-0.25) * 10.0_f64.powf(rng.next_gaussian() * 0.15);
-                let z_met = (0.30 * (1.0 + r / 100.0).powf(-0.5)).clamp(0.04, 1.0);
+                let r35 = r * inv_35;
+                let nh = (8.0e-4 * (1.0 + r35 * r35).powf(-0.9)).clamp(2e-6, 0.02);
+                let t = 1.8e6 / (1.0 + r * inv_200).sqrt().sqrt()
+                    * (rng.next_gaussian() * (0.15 * LN_10)).exp();
+                let z_met = (0.30 / (1.0 + r * inv_100).sqrt()).clamp(0.04, 1.0);
                 let hsml = (2.5 + 0.045 * r).min(16.0);
-                let b_amp = 1.2 * (1.0 + (r / 45.0).powi(2)).powf(-0.65);
-                let bx = -0.6 * b_amp * phi.sin() + rng.next_gaussian() * 0.5 * b_amp;
-                let by = 0.6 * b_amp * phi.cos() + rng.next_gaussian() * 0.5 * b_amp;
+                let r45 = r * inv_45;
+                let b_amp = 1.2 * (1.0 + r45 * r45).powf(-0.65);
+                let bx = -0.6 * b_amp * sin_phi + rng.next_gaussian() * 0.5 * b_amp;
+                let by = 0.6 * b_amp * cos_phi + rng.next_gaussian() * 0.5 * b_amp;
                 let bz = 0.35 * b_amp * cos_t + rng.next_gaussian() * 0.45 * b_amp;
                 (x, y, z, vx, vy, vz, nh, t, z_met, hsml, 1e-7, bx, by, bz, 0.0, 0.0)
             };
@@ -1806,25 +1843,37 @@ impl GasSnapshot {
         let mut ne_cm3 = Vec::with_capacity(num_cells);
         let mut sfr_msun_yr = Vec::with_capacity(num_cells);
 
+        const LN_10: f64 = std::f64::consts::LN_10;
+        let icm_r_span = r200 * 1.1 - 8.0;
+        let inv_45 = 1.0 / 45.0;
+        let inv_350 = 1.0 / 350.0;
+        let inv_1800 = 1.0 / 1800.0;
+        let inv_200 = 0.005;
+
         for _ in 0..num_cells {
-            let r = 8.0 + rng.next_f64().powf(0.65) * (r200 * 1.1 - 8.0);
+            let r = 8.0 + rng.next_f64().powf(0.65) * icm_r_span;
             let cos_t = 2.0 * rng.next_f64() - 1.0;
             let sin_t = (1.0 - cos_t * cos_t).sqrt();
             let phi = rng.next_f64() * std::f64::consts::TAU;
-            let x = r * sin_t * phi.cos();
-            let y = r * sin_t * phi.sin();
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let ux = sin_t * cos_phi;
+            let x = r * ux;
+            let y = r * sin_t * sin_phi;
             let z = r * cos_t;
 
             // Beta-model + cool-core cusp
-            let nh = 0.04 * (1.0 + (r / 45.0).powi(2)).powf(-1.05) + 1.5e-4 * (1.0 + (r / 350.0).powi(2)).powf(-0.9);
+            let r45 = r * inv_45;
+            let r350 = r * inv_350;
+            let nh = 0.04 * (1.0 + r45 * r45).powf(-1.05) + 1.5e-4 * (1.0 + r350 * r350).powf(-0.9);
             let t_core = 1.5e7 + 6.5e7 * (r / (r + 120.0));
-            let t = t_core * (1.0 + r / 1800.0).powf(-0.3) * 10.0_f64.powf(rng.next_gaussian() * 0.08);
-            let z_met = (0.8 * (1.0 + (r / 200.0).powi(2)).powf(-0.35)).max(0.2);
+            let t = t_core * (1.0 + r * inv_1800).powf(-0.3) * (rng.next_gaussian() * (0.08 * LN_10)).exp();
+            let r200_s = r * inv_200;
+            let z_met = (0.8 * (1.0 + r200_s * r200_s).powf(-0.35)).max(0.2);
             let hsml = (6.0 + 0.03 * r).min(60.0);
             // Cluster magnetic field: ~10 uG in cool core scaling as (n_e / n_0)^0.5 + coherent swirl
-            let b_amp = 10.0 * (nh / 0.04).max(1e-5).powf(0.5);
-            let bx = -0.45 * b_amp * phi.sin() + rng.next_gaussian() * 0.65 * b_amp;
-            let by = 0.45 * b_amp * phi.cos() + rng.next_gaussian() * 0.65 * b_amp;
+            let b_amp = 10.0 * (nh * 25.0).max(1e-5).sqrt();
+            let bx = -0.45 * b_amp * sin_phi + rng.next_gaussian() * 0.65 * b_amp;
+            let by = 0.45 * b_amp * cos_phi + rng.next_gaussian() * 0.65 * b_amp;
             let bz = 0.35 * b_amp * cos_t + rng.next_gaussian() * 0.65 * b_amp;
             let ne = nh * 1.16;
             let sfr = if r < 30.0 && nh > 0.02 { 0.015 } else { 0.0 };
@@ -1834,7 +1883,7 @@ impl GasSnapshot {
             z_kpc.push(z as f32);
             vx_kms.push((rng.next_gaussian() * 320.0) as f32);
             vy_kms.push((rng.next_gaussian() * 320.0) as f32);
-            vz_kms.push((rng.next_gaussian() * 320.0 + 180.0 * (x / r)) as f32);
+            vz_kms.push((rng.next_gaussian() * 320.0 + 180.0 * ux) as f32);
             nh_cm3.push(nh as f32);
             temp_k.push(t as f32);
             metallicity_zsun.push(z_met as f32);
@@ -1924,6 +1973,8 @@ impl GasSnapshot {
         let mut sfr_msun_yr = Vec::with_capacity(num_cells);
         let mut dust_msun = Vec::with_capacity(num_cells);
 
+        const LN_10: f64 = std::f64::consts::LN_10;
+        let inv_30 = 1.0 / 30.0;
         for _ in 0..num_cells {
             let x = (rng.next_f64() * 2.0 - 1.0) * half;
             let y = (rng.next_f64() * 2.0 - 1.0) * half;
@@ -1931,14 +1982,14 @@ impl GasSnapshot {
             let p = rng.next_f64();
             let (nh, t, xhi, sigma_v, b0, sfr) = if p < 0.35 {
                 // CNM / molecular clouds
-                let n_c = 30.0 * 10.0_f64.powf(rng.next_gaussian() * 0.5);
-                (n_c, 120.0, 0.95, 6.0, 9.5, 2.0e-5 * (n_c / 30.0))
+                let n_c = 30.0 * (rng.next_gaussian() * (0.5 * LN_10)).exp();
+                (n_c, 120.0, 0.95, 6.0, 9.5, 2.0e-5 * (n_c * inv_30))
             } else if p < 0.75 {
                 // WNM
-                (0.4 * 10.0_f64.powf(rng.next_gaussian() * 0.3), 8000.0, 0.35, 11.0, 4.5, 0.0)
+                (0.4 * (rng.next_gaussian() * (0.3 * LN_10)).exp(), 8000.0, 0.35, 11.0, 4.5, 0.0)
             } else {
                 // Supernova-heated HIM
-                (3e-3 * 10.0_f64.powf(rng.next_gaussian() * 0.3), 1.5e6, 1e-6, 60.0, 1.8, 0.0)
+                (3e-3 * (rng.next_gaussian() * (0.3 * LN_10)).exp(), 1.5e6, 1e-6, 60.0, 1.8, 0.0)
             };
 
             let bx = b0 * 0.75 + rng.next_gaussian() * (0.35 * b0);
@@ -2037,24 +2088,29 @@ impl GasSnapshot {
         let mut bz_ug = Vec::with_capacity(num_cells);
         let mut ne_cm3 = Vec::with_capacity(num_cells);
 
+        const LN_10: f64 = std::f64::consts::LN_10;
+        let inv_3500 = 1.0 / 3500.0;
+        let inv_4000 = 1.0 / 4000.0;
+        let inv_5000 = 1.0 / 5000.0;
         for _ in 0..num_cells {
             let x = (rng.next_f64() * 2.0 - 1.0) * half;
             let y = (rng.next_f64() * 2.0 - 1.0) * half;
             let z = (rng.next_f64() * 2.0 - 1.0) * half;
             // Periodic cosmic web density modulation
-            let web = ((x / 3500.0).sin() * (y / 3500.0).cos() + (z / 4000.0).sin()).abs();
-            let overdensity = 0.2 + 25.0 * web.powi(3);
+            let web = ((x * inv_3500).sin() * (y * inv_3500).cos() + (z * inv_4000).sin()).abs();
+            let overdensity = 0.2 + 25.0 * web * web * web;
             let nh = 2.0e-7 * overdensity;
+            let ln_od = overdensity.ln();
             let t = if overdensity > 8.0 {
-                3.5e5 * (overdensity / 10.0).powf(0.6) // WHIM
+                3.5e5 * (0.6 * (ln_od - LN_10)).exp() // WHIM
             } else {
-                1.2e4 * overdensity.powf(0.55) // Diffuse Ly-alpha forest
+                1.2e4 * (0.55 * ln_od).exp() // Diffuse Ly-alpha forest
             };
-            let z_met = (0.01 * overdensity.powf(0.4)).min(0.3);
+            let z_met = (0.01 * (0.4 * ln_od).exp()).min(0.3);
             // Cosmic web filament B-field: ~1-50 nG (0.001 - 0.05 uG) scaling as delta^(2/3)
-            let b_amp = 0.002 * overdensity.powf(0.67);
-            let bx = b_amp * (x / 5000.0).cos() + rng.next_gaussian() * 0.4 * b_amp;
-            let by = b_amp * (y / 5000.0).sin() + rng.next_gaussian() * 0.4 * b_amp;
+            let b_amp = 0.002 * (0.67 * ln_od).exp();
+            let bx = b_amp * (x * inv_5000).cos() + rng.next_gaussian() * 0.4 * b_amp;
+            let by = b_amp * (y * inv_5000).sin() + rng.next_gaussian() * 0.4 * b_amp;
             let bz = b_amp * 0.5 + rng.next_gaussian() * 0.4 * b_amp;
             let ne = nh * 1.16;
 
@@ -3301,6 +3357,67 @@ mod tests {
         for i in 0..sub.len() {
             let r = (sub.x_kpc[i].powi(2) + sub.y_kpc[i].powi(2) + sub.z_kpc[i].powi(2)).sqrt();
             assert!(r <= 80.0 + 1e-6, "cell {i} radius {r} exceeded 80 kpc");
+        }
+    }
+
+    #[test]
+    fn test_wave99d_snapshot_synthetic_generators_golden_parity() {
+        // Verify algebraic identities used in CGM/ICM/ISM/IGM generators hold to <= 1e-12
+        const LN_10: f64 = std::f64::consts::LN_10;
+        for &r in &[10.0_f64, 42.5, 135.0, 260.0] {
+            let t_ref = (1.0 + r / 200.0).powf(-0.25);
+            let t_opt = 1.0 / (1.0 + r * 0.005).sqrt().sqrt();
+            assert!((t_ref - t_opt).abs() <= 1e-12 * t_ref);
+
+            let z_ref = (1.0 + r / 100.0).powf(-0.5);
+            let z_opt = 1.0 / (1.0 + r * 0.01).sqrt();
+            assert!((z_ref - z_opt).abs() <= 1e-12 * z_ref);
+
+            let e12_ref = (-r / 12.0).exp();
+            let e12_opt = (-r / 6.0).exp().sqrt();
+            assert!((e12_ref - e12_opt).abs() <= 1e-12 * e12_ref.max(1e-30));
+        }
+
+        for &od in &[0.25_f64, 3.7, 12.4, 24.9] {
+            let ln_od = od.ln();
+            let t_whim_ref = 3.5e5 * (od / 10.0).powf(0.6);
+            let t_whim_opt = 3.5e5 * (0.6 * (ln_od - LN_10)).exp();
+            assert!((t_whim_ref - t_whim_opt).abs() <= 1e-12 * t_whim_ref);
+
+            let z_ref = 0.01 * od.powf(0.4);
+            let z_opt = 0.01 * (0.4 * ln_od).exp();
+            assert!((z_ref - z_opt).abs() <= 1e-12 * z_ref);
+
+            let b_ref = 0.002 * od.powf(0.67);
+            let b_opt = 0.002 * (0.67 * ln_od).exp();
+            assert!((b_ref - b_opt).abs() <= 1e-12 * b_ref);
+        }
+
+        // Smoke-check all 4 synthetic generators for determinism & finite outputs
+        for (a, b) in [
+            (
+                GasSnapshot::generate_synthetic_cgm(128, 42),
+                GasSnapshot::generate_synthetic_cgm(128, 42),
+            ),
+            (
+                GasSnapshot::generate_synthetic_icm(128, 42),
+                GasSnapshot::generate_synthetic_icm(128, 42),
+            ),
+            (
+                GasSnapshot::generate_synthetic_ism(128, 42),
+                GasSnapshot::generate_synthetic_ism(128, 42),
+            ),
+            (
+                GasSnapshot::generate_synthetic_igm(128, 42),
+                GasSnapshot::generate_synthetic_igm(128, 42),
+            ),
+        ] {
+            assert_eq!(a.len(), 128);
+            assert_eq!(a.nh_cm3, b.nh_cm3);
+            assert_eq!(a.temp_k, b.temp_k);
+            assert_eq!(a.bx_ug, b.bx_ug);
+            assert!(a.nh_cm3.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(a.temp_k.iter().all(|v| v.is_finite() && *v > 0.0));
         }
     }
 }

@@ -1825,4 +1825,77 @@ mod tests {
         assert!(res.vpfit_f26.contains("%%\n"));
         assert!(res.voigtfit_py.contains("dataset.add_component_velocity("));
     }
+
+    #[test]
+    fn golden_parity_synthesize_ion_flux_and_convolve_lsf() {
+        let spec = lookup_vpfit_ion("CIV").expect("CIV spec");
+        let presets = builtin_vpfit_presets();
+        let resolved = resolve_components(
+            presets[0].z_sys,
+            &presets[0].tie_groups,
+            &presets[0].components,
+        )
+        .expect("preset components should resolve");
+        let comps: Vec<&VpfitResolvedComponent> =
+            resolved.iter().filter(|c| c.ion == "CIV").collect();
+        let vel: Vec<f64> = (-120..=120).map(|i| i as f64 * 2.0).collect();
+        let r_pow = 45_000.0;
+
+        let got = synthesize_ion_flux(&vel, &spec, &comps, r_pow);
+
+        // Naive unhoisted reference computation
+        let lambda_cm = spec.primary_transition.lambda_rest_a * ANGSTROM_TO_CM;
+        let f_osc = spec.primary_transition.f_osc;
+        let gamma = spec.primary_transition.gamma_s;
+        let raw_ref: Vec<f64> = vel
+            .iter()
+            .map(|&v| {
+                let mut tau = 0.0;
+                for comp in &comps {
+                    let b_kms = comp.b_total_kms.max(0.5);
+                    let b_cms = b_kms * CM_PER_KM;
+                    let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.5));
+                    let a = (gamma * lambda_cm) / (4.0 * PI * b_cms);
+                    let u = (v - comp.v_kms) / b_kms;
+                    let tau_0 = SQRT_PI_E2_OVER_MEC * (n_col * f_osc * lambda_cm) / b_cms;
+                    tau += tau_0 * faddeeva_voigt_h(a, u);
+                }
+                (-tau).exp()
+            })
+            .collect();
+        let sigma_pix = ((C_KMS / r_pow) / FWHM_TO_SIGMA) / 2.0;
+        let half = ((4.0 * sigma_pix).ceil() as usize).clamp(1, 64);
+        let mut kern: Vec<f64> = (-(half as isize)..=(half as isize))
+            .map(|i| {
+                let x = (i as f64) / sigma_pix;
+                (-0.5 * x * x).exp()
+            })
+            .collect();
+        let ksum: f64 = kern.iter().sum();
+        for w in &mut kern {
+            *w /= ksum;
+        }
+        let n = raw_ref.len();
+        let expected: Vec<f64> = (0..n)
+            .map(|i| {
+                kern.iter()
+                    .enumerate()
+                    .map(|(k, &w)| {
+                        let j = (i as isize + k as isize - half as isize).clamp(0, (n - 1) as isize)
+                            as usize;
+                        raw_ref[j] * w
+                    })
+                    .sum()
+            })
+            .collect();
+
+        assert_eq!(got.len(), expected.len());
+        for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            let rel = (g - e).abs() / e.abs().max(1e-12);
+            assert!(
+                rel <= 1e-12,
+                "vpfit flux parity mismatch at idx {idx}: got={g}, expected={e}, rel={rel}"
+            );
+        }
+    }
 }

@@ -1,3 +1,4 @@
+import '../styles/cigale-toolkit-modal.css';
 import { API_BASE } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
