@@ -70,12 +70,15 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-for cmd in npm cargo; do
-  if ! command -v "${cmd}" >/dev/null 2>&1; then
-    echo "Error: required command '${cmd}' not found in PATH." >&2
-    exit 1
-  fi
-done
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "Error: required command 'cargo' not found in PATH." >&2
+  exit 1
+fi
+
+if [[ "${SKIP_UI}" -eq 0 ]] && ! command -v npm >/dev/null 2>&1; then
+  echo "Error: required command 'npm' not found in PATH." >&2
+  exit 1
+fi
 
 if ! cargo tauri --version >/dev/null 2>&1; then
   echo "Error: 'cargo tauri' CLI not found. Install it with: cargo install tauri-cli --version '^2'" >&2
@@ -103,7 +106,7 @@ else
 fi
 
 echo "==> [2/2] Building native macOS .dmg via cargo tauri..."
-TAURI_ARGS=(build --bundles dmg)
+TAURI_ARGS=(build --bundles dmg --config '{"build":{"beforeBuildCommand":null}}')
 if [[ -n "${TARGET_TRIPLE}" ]]; then
   TAURI_ARGS+=(--target "${TARGET_TRIPLE}")
 fi
@@ -113,7 +116,14 @@ fi
   cargo tauri "${TAURI_ARGS[@]}"
 )
 
-TARGET_ROOT="${CARGO_TARGET_DIR:-${REPO_ROOT}/src-tauri/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "${CARGO_TARGET_DIR}" in
+    /*) TARGET_ROOT="${CARGO_TARGET_DIR}" ;;
+    *)  TARGET_ROOT="${REPO_ROOT}/src-tauri/${CARGO_TARGET_DIR}" ;;
+  esac
+else
+  TARGET_ROOT="${REPO_ROOT}/src-tauri/target"
+fi
 if [[ -n "${TARGET_TRIPLE}" ]]; then
   DMG_DIR="${TARGET_ROOT}/${TARGET_TRIPLE}/release/bundle/dmg"
 else
@@ -139,6 +149,9 @@ done
 
 if [[ -n "${UPLOAD_TAG}" ]]; then
   echo "==> Uploading .dmg asset(s) to GitHub release '${UPLOAD_TAG}'..."
-  gh release upload "${UPLOAD_TAG}" "${DMG_FILES[@]}" --clobber
+  (
+    cd "${REPO_ROOT}"
+    gh release upload "${UPLOAD_TAG}" "${DMG_FILES[@]}" --clobber
+  )
   echo "==> Upload complete for release '${UPLOAD_TAG}'."
 fi
