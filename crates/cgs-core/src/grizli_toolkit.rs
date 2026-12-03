@@ -671,8 +671,7 @@ fn build_sersic_stamp(
 ) -> Vec<f64> {
     let half = (STAMP_SIZE as f64 - 1.0) * 0.5;
     let theta = pa_deg.to_radians();
-    let cos_t = theta.cos();
-    let sin_t = theta.sin();
+    let (sin_t, cos_t) = theta.sin_cos();
     // Ciotti & Bertin (1999) approximation for Sérsic b_n
     let b_n = (2.0 * sersic_n - 1.0 / 3.0 + 4.0 / (405.0 * sersic_n)).max(0.2);
     let psf_sigma = (psf_fwhm_arcsec / 2.35482).max(0.02);
@@ -685,7 +684,8 @@ fn build_sersic_stamp(
     let inv_q = 1.0 / q;
     let inv_r_eff2 = 1.0 / (r_eff_conv * r_eff_conv);
     let half_inv_n = 0.5 / sersic_n;
-    let is_exp_disk = (sersic_n - 1.0).abs() < 1.0e-12;
+    let is_n1 = (sersic_n - 1.0).abs() < 1.0e-12;
+    let is_n2 = (sersic_n - 2.0).abs() < 1.0e-12;
     let core_soft = 0.15 * psf_sigma * psf_sigma;
     for iy in 0..STAMP_SIZE {
         let dy = (iy as f64 - half) * pixel_scale_arcsec;
@@ -697,8 +697,10 @@ fn build_sersic_stamp(
             let xr = dx * cos_t + dy_sin;
             let yr = (-dx * sin_t + dy_cos) * inv_q;
             let r2_norm = (xr * xr + yr * yr + core_soft) * inv_r_eff2;
-            let r_pow = if is_exp_disk {
+            let r_pow = if is_n1 {
                 r2_norm.sqrt()
+            } else if is_n2 {
+                r2_norm.sqrt().sqrt()
             } else {
                 r2_norm.powf(half_inv_n)
             };
@@ -751,9 +753,10 @@ fn evaluate_1d_model_components(
     flux_oii_1e17: f64,
     morph_broadening_um: f64,
 ) -> (Vec<f64>, Vec<f64>) {
-    let wave_pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
-    let mut cont = vec![0.0; wave_um.len()];
-    let mut lines = vec![0.0; wave_um.len()];
+    let n_wave = wave_um.len();
+    let inv_wave_pivot = 1.0 / (0.5 * (spec.wave_min_um + spec.wave_max_um));
+    let mut cont = Vec::with_capacity(n_wave);
+    let mut lines = vec![0.0; n_wave];
 
     // Line list: (rest_um, flux_1e17)
     // Include [OIII] 4959 at 1/2.98 of 5007, Hbeta at 0.35 of [OIII] 5007 (or 0.35 * Halpha), and [SII] at 0.14 * Halpha.
@@ -767,32 +770,53 @@ fn evaluate_1d_model_components(
         (REST_SII_UM, 0.14 * flux_ha_1e17),
     ];
 
-    let dw_um = if wave_um.len() >= 2 {
+    let dw_um = if n_wave >= 2 {
         (wave_um[1] - wave_um[0]).abs().max(1e-6)
     } else {
         (spec.wave_max_um - spec.wave_min_um).max(1e-4)
     };
 
-    for (iw, &w) in wave_um.iter().enumerate() {
-        let c_val = cont_pivot_flam_1e19 * (w / wave_pivot).powf(uv_slope_beta);
-        cont[iw] = sanitize_finite(c_val.max(0.0));
+    for &w in wave_um {
+        let c_val = cont_pivot_flam_1e19 * (w * inv_wave_pivot).powf(uv_slope_beta);
+        cont.push(sanitize_finite(c_val.max(0.0)));
+    }
 
-        let mut l_val = 0.0;
+    if n_wave > 0 {
+        let w_start = wave_um[0];
+        let inv_dw = 1.0 / dw_um;
+        let half_dw = 0.5 * dw_um;
+        let morph2 = morph_broadening_um * morph_broadening_um;
+        let one_plus_z = 1.0 + z;
         for &(rest_um, flux_1e17) in &line_defs {
             if flux_1e17 <= 0.0 {
                 continue;
             }
-            let obs_um = rest_um * (1.0 + z);
+            let obs_um = rest_um * one_plus_z;
             if obs_um < spec.wave_min_um - 0.15 || obs_um > spec.wave_max_um + 0.15 {
                 continue;
             }
             let inst_sigma_um = (obs_um / spec.spectral_r) / 2.35482;
-            let sigma_um = (inst_sigma_um * inst_sigma_um + morph_broadening_um * morph_broadening_um)
-                .sqrt()
-                .max(0.0008);
-            l_val += bin_integrated_gaussian_flam_1e19(w, dw_um, obs_um, sigma_um, flux_1e17);
+            let sigma_um = (inst_sigma_um * inst_sigma_um + morph2).sqrt().max(0.0008);
+            let span = 8.0 * sigma_um + half_dw;
+            let iw_lo = (((obs_um - span - w_start) * inv_dw).floor() as isize).max(0) as usize;
+            let iw_hi = (((obs_um + span - w_start) * inv_dw).ceil() as isize)
+                .clamp(0, (n_wave - 1) as isize) as usize;
+            if iw_lo > iw_hi || iw_lo >= n_wave {
+                continue;
+            }
+            for iw in iw_lo..=iw_hi {
+                lines[iw] += bin_integrated_gaussian_flam_1e19(
+                    wave_um[iw],
+                    dw_um,
+                    obs_um,
+                    sigma_um,
+                    flux_1e17,
+                );
+            }
         }
-        lines[iw] = sanitize_finite(l_val);
+        for v in &mut lines {
+            *v = sanitize_finite(*v);
+        }
     }
 
     (cont, lines)
@@ -840,9 +864,10 @@ fn fill_emission_basis_at_z_ranges(
     let dw_ang = (dw_um * 1e4).max(1e-6);
     let scale_unit = 50.0 / dw_ang;
     let morph2 = morph_broadening_um * morph_broadening_um;
+    let one_plus_z = 1.0 + z;
 
     let mut add_gauss = |slot: usize, rest_um: f64, rel_amp: f64| {
-        let obs_um = rest_um * (1.0 + z);
+        let obs_um = rest_um * one_plus_z;
         if obs_um < spec.wave_min_um - 0.08 || obs_um > spec.wave_max_um + 0.08 {
             return;
         }
@@ -894,7 +919,7 @@ fn fill_emission_basis_at_z_ranges(
 }
 
 /// Fill the 3 emission-line template basis vectors (`[oii, hbeta+oiii, halpha+sii]`) in-place
-/// at trial redshift `z`, restricting each Gaussian evaluation to its active wavelength window.
+/// at trial redshift `z`, returning half-open active wavelength spans `(lo, hi)` for each slot.
 #[cfg(test)]
 fn fill_emission_basis_at_z(
     spec: &GrismSpec,
@@ -903,14 +928,14 @@ fn fill_emission_basis_at_z(
     z: f64,
     morph_broadening_um: f64,
     line_basis: &mut [Vec<f64>; 3],
-) {
+) -> [(usize, usize); 3] {
     let n_wave = wave_um.len();
     let full = if n_wave > 0 {
         [Some((0, n_wave - 1)); 3]
     } else {
         [None; 3]
     };
-    let _ = fill_emission_basis_at_z_ranges(
+    let ranges = fill_emission_basis_at_z_ranges(
         spec,
         wave_um,
         dw_um,
@@ -919,6 +944,43 @@ fn fill_emission_basis_at_z(
         line_basis,
         full,
     );
+    let mut spans = [(0usize, 0usize); 3];
+    for s in 0..3 {
+        if let Some((lo, hi)) = ranges[s] {
+            spans[s] = (lo, hi + 1);
+        }
+    }
+    spans
+}
+
+/// Precompute the redshift-invariant 2x2 continuum Gram block `A_c^T W A_c` and `A_c^T W y`.
+#[cfg(test)]
+fn precompute_continuum_gram(
+    cont_basis: &[Vec<f64>; 2],
+    y: &[f64],
+    inv_var: &[f64],
+) -> ([[f64; 2]; 2], [f64; 2]) {
+    let mut c_ata = [[0.0_f64; 2]; 2];
+    let mut c_aty = [0.0_f64; 2];
+    let b0 = &cont_basis[0];
+    let b1 = &cont_basis[1];
+    for iw in 0..y.len() {
+        let w = inv_var[iw];
+        if w <= 0.0 {
+            continue;
+        }
+        let v0 = b0[iw];
+        let v1 = b1[iw];
+        let wy = w * y[iw];
+        c_aty[0] += v0 * wy;
+        c_aty[1] += v1 * wy;
+        let w0 = w * v0;
+        c_ata[0][0] += w0 * v0;
+        c_ata[0][1] += w0 * v1;
+        c_ata[1][1] += w * v1 * v1;
+    }
+    c_ata[1][0] = c_ata[0][1];
+    (c_ata, c_aty)
 }
 
 /// Active-set Lawson-Hanson NNLS solver on pre-assembled symmetric normal equations `ata * x = aty`
@@ -1073,6 +1135,95 @@ fn solve_nnls_gram(mut ata: [[f64; 5]; 5], aty: [f64; 5], n_basis: usize) -> [f6
     coeffs
 }
 
+/// Solve the 5-basis (2 continuum + 3 sparse emission-line) NNLS problem reusing the precomputed
+/// continuum Gram block and scanning only the active wavelength windows of each emission-line slot.
+#[cfg(test)]
+fn solve_nnls_5_precomputed(
+    cont_basis: &[Vec<f64>; 2],
+    cont_ata: &[[f64; 2]; 2],
+    cont_aty: &[f64; 2],
+    line_basis: &[Vec<f64>; 3],
+    line_spans: &[(usize, usize); 3],
+    y: &[f64],
+    inv_var: &[f64],
+) -> ([f64; 5], f64) {
+    let mut ata = [[0.0_f64; 5]; 5];
+    let mut aty = [0.0_f64; 5];
+    ata[0][0] = cont_ata[0][0];
+    ata[0][1] = cont_ata[0][1];
+    ata[1][1] = cont_ata[1][1];
+    aty[0] = cont_aty[0];
+    aty[1] = cont_aty[1];
+
+    let c0 = &cont_basis[0];
+    let c1 = &cont_basis[1];
+    for s in 0..3 {
+        let (lo, hi) = line_spans[s];
+        if lo >= hi {
+            continue;
+        }
+        let col = 2 + s;
+        let ls = &line_basis[s];
+        let mut g0 = 0.0;
+        let mut g1 = 0.0;
+        let mut gss = 0.0;
+        let mut rhs = 0.0;
+        for iw in lo..hi {
+            let w = inv_var[iw];
+            if w <= 0.0 {
+                continue;
+            }
+            let bs = ls[iw];
+            if bs == 0.0 {
+                continue;
+            }
+            let w_bs = w * bs;
+            rhs += w_bs * y[iw];
+            g0 += w_bs * c0[iw];
+            g1 += w_bs * c1[iw];
+            gss += w_bs * bs;
+        }
+        ata[0][col] = g0;
+        ata[1][col] = g1;
+        ata[col][col] = gss;
+        aty[col] = rhs;
+
+        for s2 in (s + 1)..3 {
+            let (lo2, hi2) = line_spans[s2];
+            let ilo = lo.max(lo2);
+            let ihi = hi.min(hi2);
+            if ilo >= ihi {
+                continue;
+            }
+            let ls2 = &line_basis[s2];
+            let mut g_cross = 0.0;
+            for iw in ilo..ihi {
+                let w = inv_var[iw];
+                if w > 0.0 {
+                    g_cross += w * ls[iw] * ls2[iw];
+                }
+            }
+            ata[col][2 + s2] = g_cross;
+        }
+    }
+
+    let coeffs = solve_nnls_gram(ata, aty, 5);
+    let [k0, k1, k2, k3, k4] = coeffs;
+    let l0 = &line_basis[0];
+    let l1 = &line_basis[1];
+    let l2 = &line_basis[2];
+    let mut chi2 = 0.0;
+    for iw in 0..y.len() {
+        let w = inv_var[iw];
+        if w <= 0.0 {
+            continue;
+        }
+        let pred = k0 * c0[iw] + k1 * c1[iw] + k2 * l0[iw] + k3 * l1[iw] + k4 * l2[iw];
+        let diff = y[iw] - pred;
+        chi2 += w * diff * diff;
+    }
+    (coeffs, sanitize_finite(chi2))
+}
 /// Solve a small non-negative weighted least squares problem (`n_basis <= 5`) on the stack
 /// to machine precision using exact active-set Lawson-Hanson NNLS (zero heap allocations).
 fn solve_nnls_small_fixed(
@@ -1142,7 +1293,7 @@ fn measure_stamp_morphology(stamp: &[f64], pixel_scale_arcsec: f64) -> (f64, f64
     if total_pos <= 0.0 {
         return (pixel_scale_arcsec, 2.5);
     }
-    radial_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    radial_pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
     let min_r = 0.25 * pixel_scale_arcsec;
     let fallback_r = half * pixel_scale_arcsec;
@@ -1276,6 +1427,8 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
 
         for iw in 0..n_wave {
             let sens = sensitivity[iw];
+            let cont_w = cont_1d_true[iw] * sens;
+            let line_w = lines_1d_true[iw] * sens;
             let u_w = iw as f64 * inv_n_wave_m1 - 0.5;
             let contam_yc = contam_y0 + contam_slope * (u_w * 96.0);
             let contam_sed_norm = contam_sed_base * (1.0 - 0.25 * u_w) * sens * contam_norm;
@@ -1286,8 +1439,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
 
             for iy in 0..BEAM_N_SPATIAL {
                 let idx = iy * n_wave + iw;
-                let target_sig =
-                    (cont_1d_true[iw] * cont_prof[iy] + lines_1d_true[iw] * line_prof[iy]) * sens;
+                let target_sig = cont_w * cont_prof[iy] + line_w * line_prof[iy];
 
                 let contam_sig = if has_contam {
                     let dy_c = (iy as f64 - contam_yc) * inv_contam_w;
@@ -1348,11 +1500,11 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
 
         // Compute reduced chi2 for this beam
         let mut chi2_sum = 0.0;
-        let pix_var = (noise_scale * noise_scale * 0.22).max(1e-6);
+        let inv_pix_var = 1.0 / (noise_scale * noise_scale * 0.22).max(1e-6);
         for &r in &residual_2d {
-            chi2_sum += (r * r) / pix_var;
+            chi2_sum += r * r;
         }
-        let chi2_red = sanitize_finite((chi2_sum / n_pix as f64).clamp(0.2, 25.0));
+        let chi2_red = sanitize_finite(((chi2_sum * inv_pix_var) / n_pix as f64).clamp(0.2, 25.0));
 
         beams.push(GrizliBeam2D {
             pa_deg,
@@ -1435,10 +1587,10 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let mut scratch_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
     let mut best_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
     let mut prev_ranges: [Option<(usize, usize)>; 3] = [None; 3];
+    let z_step = (req.z_max - req.z_min) / (req.n_z_grid - 1) as f64;
 
     for iz in 0..req.n_z_grid {
-        let u = iz as f64 / (req.n_z_grid - 1) as f64;
-        let z_trial = req.z_min + u * (req.z_max - req.z_min);
+        let z_trial = req.z_min + (iz as f64) * z_step;
         let active_ranges = fill_emission_basis_at_z_ranges(
             &spec,
             &wave_um,
@@ -1521,7 +1673,6 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             chi2_acc += w * diff * diff;
         }
         let chi2 = sanitize_finite(chi2_acc);
-
         if chi2 < best_chi2 {
             best_chi2 = chi2;
             best_idx = iz;
@@ -1572,12 +1723,12 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let total_cdf = cdf.last().copied().unwrap_or(1.0).max(1e-12);
     let quantile_z = |q: f64| -> f64 {
         let target = q * total_cdf;
-        for iz in 0..req.n_z_grid {
-            if cdf[iz] >= target {
-                return z_vals[iz];
-            }
+        let idx = cdf.partition_point(|&v| v < target);
+        if idx < z_vals.len() {
+            z_vals[idx]
+        } else {
+            z_vals[best_idx]
         }
-        z_vals[best_idx]
     };
 
     let z_map = z_vals[best_idx];
@@ -1589,13 +1740,14 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let dz_over_1pz = (z_map - req.z_true).abs() / (1.0 + req.z_true);
 
     // Grizli redshift risk metric: expected loss L(z, z_map) = 1 - exp(-(dz/(0.02*(1+z)))^2)
-    let mut z_risk = 0.0;
+    let inv_risk_scale = 1.0 / (0.02 * (1.0 + z_map));
+    let mut z_risk_sum = 0.0;
     for pt in &pz_grid {
-        let frac = (pt.z - z_map) / (0.02 * (1.0 + z_map));
+        let frac = (pt.z - z_map) * inv_risk_scale;
         let loss = 1.0 - (-frac * frac).exp();
-        z_risk += pt.pdf * loss * dz_step;
+        z_risk_sum += pt.pdf * loss;
     }
-    let z_risk = sanitize_finite(z_risk.clamp(0.0, 1.0));
+    let z_risk = sanitize_finite((z_risk_sum * dz_step).clamp(0.0, 1.0));
 
     // Construct best-fit 1D spectrum array
     let mut spectrum_1d = Vec::with_capacity(n_wave);
@@ -2200,6 +2352,79 @@ mod tests {
     }
 
     #[test]
+    fn perf_b55_precomputed_gram_nnls_and_1d_model_golden_parity() {
+        let spec = GrizliToolkitRequest::default().grism.spec();
+        let n_wave = beam_n_wave_for_grism(&spec);
+        let wave_um: Vec<f64> = (0..n_wave)
+            .map(|i| {
+                let u = i as f64 / (n_wave - 1) as f64;
+                spec.wave_min_um + u * (spec.wave_max_um - spec.wave_min_um)
+            })
+            .collect();
+        let dw_um = (wave_um[1] - wave_um[0]).abs();
+        let cont_basis = build_continuum_basis(&spec, &wave_um);
+        let (cont_1d, lines_1d) = evaluate_1d_model_components(
+            &spec,
+            &wave_um,
+            1.45,
+            2.4,
+            -1.2,
+            12.0,
+            18.0,
+            6.5,
+            0.0025,
+        );
+        let y: Vec<f64> = cont_1d
+            .iter()
+            .zip(lines_1d.iter())
+            .map(|(c, l)| c + l)
+            .collect();
+        let inv_var = vec![25.0; n_wave];
+        let (cont_ata, cont_aty) = precompute_continuum_gram(&cont_basis, &y, &inv_var);
+
+        let mut scratch = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
+        for &z_trial in &[1.2, 1.45, 1.85, 2.1] {
+            let spans = fill_emission_basis_at_z(
+                &spec,
+                &wave_um,
+                dw_um,
+                z_trial,
+                0.0025,
+                &mut scratch,
+            );
+            let (c_fast, chi2_fast) = solve_nnls_5_precomputed(
+                &cont_basis,
+                &cont_ata,
+                &cont_aty,
+                &scratch,
+                &spans,
+                &y,
+                &inv_var,
+            );
+            let slices: [&[f64]; 5] = [
+                &cont_basis[0],
+                &cont_basis[1],
+                &scratch[0],
+                &scratch[1],
+                &scratch[2],
+            ];
+            let (c_ref, chi2_ref) = solve_nnls_small_fixed(&slices, &y, &inv_var);
+            let rel_chi2 = (chi2_fast - chi2_ref).abs() / chi2_ref.abs().max(1.0);
+            assert!(
+                rel_chi2 <= 1.0e-12,
+                "precomputed Gram NNLS chi2 mismatch at z={z_trial}: fast={chi2_fast} ref={chi2_ref} rel={rel_chi2:.3e}"
+            );
+            for a in 0..5 {
+                let rel_c = (c_fast[a] - c_ref[a]).abs() / c_ref[a].abs().max(1.0);
+                assert!(
+                    rel_c <= 1.0e-12,
+                    "precomputed Gram NNLS coeff[{a}] mismatch at z={z_trial}: rel={rel_c:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn wave106a_grizli_toolkit_golden_parity() {
         let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
         // 1. Sersic stamp & stack-sorted r^2 morphology parity vs direct sqrt reference
@@ -2256,7 +2481,7 @@ mod tests {
         let morph_broad = 0.45 * morph_pix * (spec.dispersion_ang_per_pix * 1e-4);
         let mut lines_ref = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
         for pt in res.pz_grid.iter().step_by(19) {
-            fill_emission_basis_at_z(&spec, &wave_um, dw_um, pt.z, morph_broad, &mut lines_ref);
+            let _ = fill_emission_basis_at_z(&spec, &wave_um, dw_um, pt.z, morph_broad, &mut lines_ref);
             let slices: [&[f64]; 5] = [
                 &cont_basis[0],
                 &cont_basis[1],
