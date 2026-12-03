@@ -97,9 +97,9 @@ describe('w70b post-revamp glass icons, typography, and surface cohesion', () =>
   });
 
   it('UI-46C-06: ProjectBundleModal uses shared frosted-glass shell tokens instead of cool-slate Light overrides', () => {
-    const pbSrc = readComponent('ProjectBundleModal.ts');
-    const cardRule = pbSrc.match(/\.pb-card\s*\{[^}]*\}/)?.[0] ?? '';
-    const headerRule = pbSrc.match(/\.pb-header\s*\{[^}]*\}/)?.[0] ?? '';
+    const pbCss = readFileSync(resolve(process.cwd(), 'src', 'styles', 'project-bundle-modal.css'), 'utf8');
+    const cardRule = pbCss.match(/\.pb-card\s*\{[^}]*\}/)?.[0] ?? '';
+    const headerRule = pbCss.match(/\.pb-header\s*\{[^}]*\}/)?.[0] ?? '';
 
     assert.ok(cardRule.includes('background: var(--bg-glass-strong);'));
     assert.ok(cardRule.includes('backdrop-filter: var(--glass-blur);'));
@@ -110,8 +110,8 @@ describe('w70b post-revamp glass icons, typography, and surface cohesion', () =>
     assert.ok(headerRule.includes('background: var(--bg-chrome);'));
     assert.ok(headerRule.includes('border-bottom: 1px solid var(--border-hairline);'));
 
-    assert.doesNotMatch(pbSrc, /\[data-theme='light'\]\s*\.pb-card\s*\{/);
-    assert.doesNotMatch(pbSrc, /\[data-theme='light'\]\s*\.pb-header\s*\{/);
+    assert.doesNotMatch(pbCss, /\[data-theme='light'\]\s*\.pb-card\s*\{/);
+    assert.doesNotMatch(pbCss, /\[data-theme='light'\]\s*\.pb-header\s*\{/);
     assert.ok(!cardRule.includes('#f8fafc'));
     assert.ok(!headerRule.includes('#f1f5f9'));
   });
