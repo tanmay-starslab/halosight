@@ -309,6 +309,7 @@ async fn run_argv_command(
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
+    let prog_label = security::sanitized_path_label(&program);
     let output = crate::pyneb_toolkit_api::run_bounded_command(
         &program,
         args,
@@ -319,20 +320,19 @@ async fn run_argv_command(
     .await
     .map_err(|err| match err {
         crate::pyneb_toolkit_api::BoundedCommandError::Timeout => {
-            format!("{} timed out after {}s", program.display(), timeout.as_secs())
+            format!("{prog_label} timed out after {}s", timeout.as_secs())
         }
         crate::pyneb_toolkit_api::BoundedCommandError::Spawn(e) => {
-            format!("Failed to execute {}: {e}", program.display())
+            format!("Failed to execute {prog_label}: {e}")
         }
         crate::pyneb_toolkit_api::BoundedCommandError::Io(e) => {
-            format!("I/O error executing {}: {e}", program.display())
+            format!("I/O error executing {prog_label}: {e}")
         }
     })?;
 
     if output.stdout_truncated {
         return Err(format!(
-            "{} output exceeded bounded memory cap ({MAX_SLURM_STDOUT_BYTES} bytes stdout / {MAX_SLURM_STDERR_BYTES} bytes stderr)",
-            program.display()
+            "{prog_label} output exceeded bounded memory cap ({MAX_SLURM_STDOUT_BYTES} bytes stdout / {MAX_SLURM_STDERR_BYTES} bytes stderr)"
         ));
     }
 
@@ -455,12 +455,16 @@ impl SlurmBackend for SystemSlurmBackend {
     }
 }
 
+const MAX_CONCURRENT_SLURM_MUTATIONS: usize = 4;
+const SLURM_MUTATION_SEMAPHORE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 pub struct SlurmClusterState {
     pub jobs_dir: PathBuf,
     pub submitted_jobs: Arc<RwLock<HashMap<String, SubmittedJobRecord>>>,
     pub submitted_order: Arc<RwLock<std::collections::VecDeque<String>>>,
     pub backend: Arc<dyn SlurmBackend>,
+    pub mutation_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl SlurmClusterState {
@@ -474,6 +478,9 @@ impl SlurmClusterState {
             submitted_jobs: Arc::new(RwLock::new(HashMap::new())),
             submitted_order: Arc::new(RwLock::new(std::collections::VecDeque::new())),
             backend,
+            mutation_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_SLURM_MUTATIONS,
+            )),
         }
     }
 
@@ -483,6 +490,23 @@ impl SlurmClusterState {
             .read()
             .ok()
             .and_then(|g| g.get(job_id).cloned())
+    }
+
+    /// Verify synchronously whether `job_id` was submitted by this HaloSight workspace
+    /// (present in memory or backed by a canonical `<jobs_dir>/<job_id>.meta.json` regular file).
+    /// Must be called from a blocking thread when falling back to filesystem inspection.
+    pub fn is_tracked_job_sync(&self, job_id: &str) -> bool {
+        if self.get_submitted_job(job_id).is_some() {
+            return true;
+        }
+        let Ok(jobs_dir_canon) = std::fs::canonicalize(&self.jobs_dir) else {
+            return false;
+        };
+        let meta_candidate = jobs_dir_canon.join(format!("{job_id}.meta.json"));
+        let Ok(meta_canon) = std::fs::canonicalize(&meta_candidate) else {
+            return false;
+        };
+        meta_canon.starts_with(&jobs_dir_canon) && meta_canon.is_file()
     }
 
     /// Insert a submitted job record with bounded FIFO eviction (`MAX_SUBMITTED_SLURM_JOBS`)
@@ -1941,7 +1965,10 @@ pub async fn cluster_status_handler(State(state): State<AppState>) -> Response {
         cpu_cores,
         ram_total_mb,
         ram_available_mb,
-        workspace_jobs_dir: state.slurm_cluster.jobs_dir.to_string_lossy().to_string(),
+        workspace_jobs_dir: format!(
+            "workspace://{}",
+            security::sanitized_path_label(&state.slurm_cluster.jobs_dir)
+        ),
         partitions,
         active_jobs,
         recent_jobs,
@@ -2258,6 +2285,29 @@ async fn dispatch_sbatch_spec_with_options(
         }
     };
 
+    let _permit = match tokio::time::timeout(
+        SLURM_MUTATION_SEMAPHORE_TIMEOUT,
+        cluster.mutation_semaphore.acquire(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            let _ = tokio::fs::remove_file(&script_path).await;
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "Slurm submission concurrency limiter closed".to_string(),
+            };
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&script_path).await;
+            return SlurmDispatchOutcome::Failed {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: "Slurm submission queue busy; retry shortly".to_string(),
+            };
+        }
+    };
+
     let raw_out = match cluster.backend.submit_sbatch(&script_path).await {
         Ok(s) => s,
         Err(e) => {
@@ -2390,7 +2440,10 @@ pub async fn query_slurm_job_live_status(
     cluster: &SlurmClusterState,
     job_id: &str,
 ) -> SlurmJobLiveStatus {
-    let binaries = cluster.backend.probe_binaries();
+    let backend_for_probe = cluster.backend.clone();
+    let binaries = tokio::task::spawn_blocking(move || backend_for_probe.probe_binaries())
+        .await
+        .unwrap_or_default();
     let slurm_available = binaries.any_available();
     let mut warnings = Vec::new();
     let mut queue_job: Option<SlurmJobInfo> = None;
@@ -2399,16 +2452,25 @@ pub async fn query_slurm_job_live_status(
     let known_record = cluster.get_submitted_job(job_id);
     let script_path = known_record
         .as_ref()
-        .map(|r| r.script_path.to_string_lossy().to_string());
+        .map(|r| security::sanitized_path_label(&r.script_path));
 
     if binaries.squeue {
         match cluster.backend.query_squeue().await {
             Ok(out) => {
                 squeue_succeeded = true;
-                if let Ok(known) = cluster.submitted_jobs.read() {
-                    let jobs = parse_squeue_pipe_output(&out, &known, &cluster.jobs_dir);
-                    queue_job = jobs.into_iter().find(|j| j.job_id == job_id);
-                }
+                let known = cluster
+                    .submitted_jobs
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let jobs_dir = cluster.jobs_dir.clone();
+                let job_id_match = job_id.to_string();
+                queue_job = tokio::task::spawn_blocking(move || {
+                    let jobs = parse_squeue_pipe_output(&out, &known, &jobs_dir);
+                    jobs.into_iter().find(|j| j.job_id == job_id_match)
+                })
+                .await
+                .unwrap_or(None);
             }
             Err(e) => warnings.push(format!("squeue query failed: {e}")),
         }
@@ -2479,8 +2541,8 @@ pub async fn query_slurm_job_live_status(
         queue_job,
         script_path,
         log_available,
-        stdout_path: stdout_path.map(|p| p.to_string_lossy().to_string()),
-        stderr_path: stderr_path.map(|p| p.to_string_lossy().to_string()),
+        stdout_path: stdout_path.map(|p| security::sanitized_path_label(&p)),
+        stderr_path: stderr_path.map(|p| security::sanitized_path_label(&p)),
         stdout_tail,
         stderr_tail,
         warnings,
@@ -2539,6 +2601,11 @@ pub async fn sbatch_submit_handler(
     State(state): State<AppState>,
     Json(req): Json<SbatchSubmitRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return json_error(StatusCode::FORBIDDEN, reason);
+    }
+
     if !req.confirm {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -2561,18 +2628,70 @@ pub async fn job_cancel_handler(
     State(state): State<AppState>,
     AxumPath(raw_id): AxumPath<String>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return json_error(StatusCode::FORBIDDEN, reason);
+    }
+
     let job_id = match validate_job_id(&raw_id) {
         Ok(id) => id,
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
 
-    let binaries = state.slurm_cluster.backend.probe_binaries();
+    let cluster_for_check = state.slurm_cluster.clone();
+    let job_id_for_check = job_id.clone();
+    let (is_tracked, binaries) = match tokio::task::spawn_blocking(move || {
+        let tracked = cluster_for_check.is_tracked_job_sync(&job_id_for_check);
+        let bins = cluster_for_check.backend.probe_binaries();
+        (tracked, bins)
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to verify Slurm job state: {e}"),
+            );
+        }
+    };
+
+    if !is_tracked {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!(
+                "Refusing to cancel untracked Slurm job {job_id}: only jobs submitted by this HaloSight workspace may be cancelled"
+            ),
+        );
+    }
+
     if !binaries.scancel {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Slurm scancel is not available on this host",
         );
     }
+
+    let _permit = match tokio::time::timeout(
+        SLURM_MUTATION_SEMAPHORE_TIMEOUT,
+        state.slurm_cluster.mutation_semaphore.acquire(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Slurm cancellation concurrency limiter closed",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Slurm cancellation queue busy; retry shortly",
+            );
+        }
+    };
 
     match state.slurm_cluster.backend.cancel_job(&job_id).await {
         Ok(out) => (
@@ -2668,8 +2787,8 @@ pub async fn job_logs_handler(
 
     let resp = JobLogsResponse {
         job_id,
-        stdout_path: stdout_path.map(|p| p.to_string_lossy().to_string()),
-        stderr_path: stderr_path.map(|p| p.to_string_lossy().to_string()),
+        stdout_path: stdout_path.map(|p| security::sanitized_path_label(&p)),
+        stderr_path: stderr_path.map(|p| security::sanitized_path_label(&p)),
         stdout,
         stderr,
         stdout_truncated,

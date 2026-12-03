@@ -892,8 +892,8 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
 
 /// `POST /api/export/paper-package` — Build and stream a deterministic reproducible paper `.zip`.
 pub async fn export_paper_package_handler(Json(req): Json<PaperPackageRequest>) -> Response {
-    match build_paper_package_zip(req) {
-        Ok((bytes, filename, file_count, row_count)) => {
+    match tokio::task::spawn_blocking(move || build_paper_package_zip(req)).await {
+        Ok(Ok((bytes, filename, file_count, row_count))) => {
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
@@ -914,9 +914,16 @@ pub async fn export_paper_package_handler(Json(req): Json<PaperPackageRequest>) 
             }
             (StatusCode::OK, headers, bytes).into_response()
         }
-        Err(msg) => (
+        Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Paper package export worker failed: {e}")
+            })),
         )
             .into_response(),
     }

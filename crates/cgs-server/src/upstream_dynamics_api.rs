@@ -13,7 +13,7 @@
 //!   `engine_mode: "upstream" | "builtin_preview"` provenance + reproducible Python script.
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::{resolve_python_executable, security, AppState};
 
@@ -55,6 +55,20 @@ const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
 fn dynamics_run_semaphore() -> &'static Semaphore {
     static SEM: OnceLock<Semaphore> = OnceLock::new();
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_DYNAMICS_RUNS))
+}
+
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
+const SEMAPHORE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn status_cache() -> &'static Mutex<Option<(Instant, serde_json::Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct DynamicsStatusQuery {
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 /// Supported initial-condition table extensions for `/api/upstream-dynamics/load-ic`.
@@ -378,21 +392,23 @@ async fn run_worker_command(
     stdin_json: Option<String>,
     timeout_secs: u64,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let _permit = if subcommand == "run" {
-        Some(
-            dynamics_run_semaphore()
-                .acquire()
-                .await
-                .map_err(|_| {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Dynamics worker concurrency limiter unavailable".to_string(),
-                    )
-                })?,
+    let _permit = tokio::time::timeout(
+        SEMAPHORE_ACQUIRE_TIMEOUT,
+        dynamics_run_semaphore().acquire(),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Upstream dynamics worker busy; retry shortly".to_string(),
         )
-    } else {
-        None
-    };
+    })?
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Dynamics worker concurrency limiter unavailable".to_string(),
+        )
+    })?;
 
     let script = locate_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let python = resolve_python_executable();
@@ -512,9 +528,34 @@ async fn run_worker_command(
 }
 
 /// `GET /api/upstream-dynamics/status`
-pub async fn status_handler() -> Response {
+pub async fn status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<DynamicsStatusQuery>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    if !query.refresh {
+        let guard = status_cache().lock().await;
+        if let Some((ts, cached)) = guard.as_ref() {
+            if ts.elapsed() < STATUS_CACHE_TTL {
+                return (StatusCode::OK, Json(cached.clone())).into_response();
+            }
+        }
+    }
+
     match run_worker_command("status", None, SHORT_TIMEOUT_SECS).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(val) => {
+            let mut guard = status_cache().lock().await;
+            *guard = Some((Instant::now(), val.clone()));
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -524,6 +565,15 @@ pub async fn load_ic_handler(
     State(state): State<AppState>,
     Json(req): Json<LoadIcRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     let frame = req.frame.trim().to_ascii_lowercase();
     if !matches!(frame.as_str(), "auto" | "cartesian" | "icrs") {
         return (
@@ -618,7 +668,19 @@ pub async fn load_ic_handler(
 }
 
 /// `POST /api/upstream-dynamics/run`
-pub async fn run_handler(Json(req): Json<UpstreamDynamicsRunRequest>) -> Response {
+pub async fn run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UpstreamDynamicsRunRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     if let Err(msg) = validate_run_request(&req) {
         return (
             StatusCode::BAD_REQUEST,
@@ -946,5 +1008,18 @@ mod tests {
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn audit66a_08_semaphore_gates_status_and_load_ic() {
+        let _permits = dynamics_run_semaphore()
+            .acquire_many(MAX_CONCURRENT_DYNAMICS_RUNS as u32)
+            .await
+            .unwrap();
+        let status_res = run_worker_command("status", None, SHORT_TIMEOUT_SECS).await;
+        assert_eq!(status_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+
+        let load_res = run_worker_command("load-ic", None, SHORT_TIMEOUT_SECS).await;
+        assert_eq!(load_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
     }
 }

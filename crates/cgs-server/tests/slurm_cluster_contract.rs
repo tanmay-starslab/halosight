@@ -388,6 +388,13 @@ async fn cluster_cancel_sacct_history_and_outage_recovery() {
     assert_eq!(st_json["recent_jobs"].as_array().unwrap().len(), 2);
     assert_eq!(st_json["recent_jobs"][0]["job_id"], "419901");
 
+    // Mark 420001 as a workspace-tracked job via its persisted metadata file in jobs_dir.
+    std::fs::write(
+        online_dir.join("420001.meta.json"),
+        serde_json::json!({ "job_id": "420001" }).to_string(),
+    )
+    .unwrap();
+
     let (cancel_code, cancel_json) = send_json(
         &online_app,
         Request::builder()
@@ -437,8 +444,13 @@ async fn cluster_cancel_sacct_history_and_outage_recovery() {
     );
     let _ = std::fs::remove_dir_all(online_dir.parent().unwrap());
 
-    // 2. Offline cancel returns 503
+    // 2. Offline cancel returns 503 (for a workspace-tracked job)
     let (off_app, off_dir) = make_test_app(Arc::new(OfflineSlurmBackend), "w74e-offline");
+    std::fs::write(
+        off_dir.join("420001.meta.json"),
+        serde_json::json!({ "job_id": "420001" }).to_string(),
+    )
+    .unwrap();
     let (off_cancel_code, _) = send_json(
         &off_app,
         Request::builder()

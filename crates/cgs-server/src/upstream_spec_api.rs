@@ -207,24 +207,17 @@ async fn invoke_worker(
     })?;
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(bytes) = stdin_payload {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&bytes).await.map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to write request payload to worker: {e}"),
-                )
-            })?;
-            drop(stdin);
-        }
-    } else {
-        drop(child.stdin.take());
-    }
-
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let io_future = async {
+        let write_task = async {
+            if let (Some(bytes), Some(mut stdin)) = (stdin_payload, stdin_pipe) {
+                let _ = stdin.write_all(&bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
         let stdout_task = async {
             let mut buf = Vec::new();
             let mut truncated = false;
@@ -252,8 +245,8 @@ async fn invoke_worker(
             }
             Ok::<Vec<u8>, std::io::Error>(buf)
         };
-        let (stdout_res, stderr_res, status_res) =
-            tokio::join!(stdout_task, stderr_task, child.wait());
+        let (_, stdout_res, stderr_res, status_res) =
+            tokio::join!(write_task, stdout_task, stderr_task, child.wait());
         let (stdout, stdout_truncated) = stdout_res?;
         let stderr = stderr_res?;
         let status = status_res?;
@@ -423,7 +416,19 @@ fn validate_run_step_request(req: &RunStepRequest) -> Result<(), String> {
 }
 
 /// `GET /api/upstream-spec/status`
-pub async fn upstream_spec_status_handler(Query(query): Query<StatusQuery>) -> Response {
+pub async fn upstream_spec_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<StatusQuery>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     if !query.refresh {
         if let Ok(guard) = status_cache().lock() {
             if let Some((ts, ref cached)) = *guard {
@@ -450,6 +455,15 @@ pub async fn upstream_spec_load_spectrum_handler(
     State(state): State<AppState>,
     Json(req): Json<LoadSpectrumRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     let raw_path = req.path.trim().to_string();
     if raw_path.is_empty() {
         return (
@@ -537,6 +551,15 @@ pub async fn upstream_spec_run_step_handler(
     State(state): State<AppState>,
     Json(mut req): Json<RunStepRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     if let Err(msg) = validate_run_step_request(&req) {
         return (
             StatusCode::BAD_REQUEST,

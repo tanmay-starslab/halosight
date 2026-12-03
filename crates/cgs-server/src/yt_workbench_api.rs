@@ -1206,7 +1206,18 @@ print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "unyt": pkg_ver
 }
 
 /// `GET /api/yt-workbench/status`
-pub async fn yt_workbench_status_handler(Query(q): Query<StatusQuery>) -> Response {
+pub async fn yt_workbench_status_handler(
+    State(state): State<AppState>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason, "code": "EXECUTION_DISABLED" })),
+        )
+            .into_response();
+    }
     let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().await;
     let force_refresh = q.refresh.unwrap_or(0) != 0;
@@ -1367,6 +1378,15 @@ pub async fn yt_workbench_load_handler(
     State(state): State<AppState>,
     Json(req): Json<YtLoadRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason, "code": "EXECUTION_DISABLED" })),
+        )
+            .into_response();
+    }
+
     let roots = allowed_data_roots(Some(state.cache.root()), true);
     let canonical = match validate_confined_local_path(&req.path, &roots, true) {
         Ok(p) => p,
@@ -1410,6 +1430,15 @@ pub async fn yt_workbench_execute_handler(
     State(state): State<AppState>,
     Json(mut req): Json<YtExecuteRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason, "code": "EXECUTION_DISABLED" })),
+        )
+            .into_response();
+    }
+
     if let Err(msg) = validate_execute_request(&req) {
         return (
             StatusCode::BAD_REQUEST,
