@@ -30,7 +30,8 @@ import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 
 export const WINDOW_SYNC_CHANNEL = 'halosight-window-sync' as const;
-export const BASE_FLOATING_Z_INDEX = 1400;
+export const BASE_FLOATING_Z_INDEX = 120;
+const MAX_FLOATING_Z_INDEX_SPAN = 50;
 export const MIN_WINDOW_WIDTH = 300;
 export const MIN_WINDOW_HEIGHT = 200;
 export const DEFAULT_WINDOW_WIDTH = 560;
@@ -123,7 +124,7 @@ export interface OpenFloatingWindowOptions {
   onClose?: (id: string) => void;
   onDock?: (id: string) => void;
   onFocus?: (id: string) => void;
-  onPopOut?: (id: string, popup: Window | null) => void;
+  onPopOut?: (id: string, popup: Window | null, opened?: boolean) => void;
 }
 
 export interface FloatElementOptions extends Omit<OpenFloatingWindowOptions, 'content'> {
@@ -201,7 +202,7 @@ interface InternalFloatingWindow {
   onClose?: (id: string) => void;
   onDock?: (id: string) => void;
   onFocus?: (id: string) => void;
-  onPopOut?: (id: string, popup: Window | null) => void;
+  onPopOut?: (id: string, popup: Window | null, opened?: boolean) => void;
   cleanupFns: Array<() => void>;
 }
 
@@ -266,16 +267,18 @@ export function clampWindowRect(
   minHeight: number = MIN_WINDOW_HEIGHT,
 ): FloatingWindowRect {
   const vp = normalizeViewport(viewport);
-  const usableWidth = Math.max(minWidth, vp.width - vp.sideInset * 2);
-  const usableHeight = Math.max(minHeight, vp.height - vp.topInset - vp.bottomInset);
+  const availableWidth = Math.max(160, vp.width - vp.sideInset * 2);
+  const availableHeight = Math.max(140, vp.height - vp.topInset - vp.bottomInset);
+  const effectiveMinWidth = Math.min(minWidth, availableWidth);
+  const effectiveMinHeight = Math.min(minHeight, availableHeight);
 
-  const width = Math.round(Math.min(Math.max(rect.width, minWidth), usableWidth));
-  const height = Math.round(Math.min(Math.max(rect.height, minHeight), usableHeight));
+  const width = Math.round(Math.min(Math.max(rect.width, effectiveMinWidth), availableWidth));
+  const height = Math.round(Math.min(Math.max(rect.height, effectiveMinHeight), availableHeight));
 
-  const minX = Math.min(vp.sideInset, -(width - TITLEBAR_VISIBLE_GRIP));
-  const maxX = Math.max(vp.sideInset, vp.width - TITLEBAR_VISIBLE_GRIP);
+  const minX = vp.sideInset;
+  const maxX = Math.max(vp.sideInset, vp.width - vp.sideInset - width);
   const minY = vp.topInset;
-  const maxY = Math.max(vp.topInset, vp.height - vp.bottomInset - 40);
+  const maxY = Math.max(vp.topInset, vp.height - vp.bottomInset - Math.min(height, 40));
 
   const x = Math.round(Math.min(Math.max(rect.x, minX), maxX));
   const y = Math.round(Math.min(Math.max(rect.y, minY), maxY));
@@ -502,7 +505,20 @@ export function buildPopOutUrl(
   opts: { windowId: string; toolkitId?: string; customUrl?: string; syncState?: WindowSyncState },
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
 ): string {
-  if (opts.customUrl) return opts.customUrl;
+  if (opts.customUrl) {
+    try {
+      const base = new URL(baseHref);
+      const parsed = new URL(opts.customUrl, base);
+      if (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.origin === base.origin
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      // Reject malformed custom URLs and fall back to safe same-origin pop-out URL
+    }
+  }
   try {
     const url = new URL(baseHref);
     if (opts.toolkitId) {
@@ -616,6 +632,7 @@ export class FloatingWindowManager {
   private readonly syncListeners = new Set<(state: Partial<WindowSyncState>, msg: WindowSyncMessage) => void>();
   private readonly broadcastChannelFactory: BroadcastChannelFactory;
   private readonly windowOpener: (url: string, target: string, features: string) => Window | null;
+  private readonly hasCustomWindowOpener: boolean;
   private readonly getViewport: () => ViewportBounds;
   private readonly mountContainer: () => HTMLElement | null;
   private readonly shouldSyncStore: boolean;
@@ -630,6 +647,7 @@ export class FloatingWindowManager {
   private idSeq = 0;
   private keydownBound = false;
   private resizeBound = false;
+  private activeInteraction: { winId: string; finish: () => void } | null = null;
 
   private readonly onGlobalKeydown = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape') {
@@ -660,6 +678,7 @@ export class FloatingWindowManager {
           return null;
         }
       });
+    this.hasCustomWindowOpener = typeof opts.windowOpener === 'function';
     this.windowOpener =
       opts.windowOpener ??
       ((url: string, target: string, features: string) => {
@@ -1030,7 +1049,7 @@ export class FloatingWindowManager {
     const bodyEl = document.createElement('div');
     bodyEl.className = options.flushBody ? 'cgs-fw-body is-flush' : 'cgs-fw-body';
     if (typeof options.content === 'string') {
-      bodyEl.innerHTML = options.content;
+      bodyEl.textContent = options.content;
     } else if (options.content) {
       bodyEl.appendChild(options.content);
     }
@@ -1072,6 +1091,8 @@ export class FloatingWindowManager {
       cleanupFns,
     };
 
+    const downEvent = this.usesPointerEvents() ? 'pointerdown' : 'mousedown';
+
     // 8-edge/corner resize handles
     for (const dir of RESIZE_DIRECTIONS) {
       const handle = document.createElement('div');
@@ -1084,8 +1105,7 @@ export class FloatingWindowManager {
         ev.stopPropagation();
         this.beginResize(internal, dir, ev.clientX, ev.clientY);
       };
-      handle.addEventListener('pointerdown', onResizeStart as EventListener);
-      handle.addEventListener('mousedown', onResizeStart as EventListener);
+      handle.addEventListener(downEvent, onResizeStart as EventListener);
       winEl.appendChild(handle);
     }
 
@@ -1099,8 +1119,7 @@ export class FloatingWindowManager {
       );
       this.focusWindow(id, { focusDom: !isInteractive });
     };
-    winEl.addEventListener('pointerdown', onWindowPointerDown as EventListener);
-    winEl.addEventListener('mousedown', onWindowPointerDown as EventListener);
+    winEl.addEventListener(downEvent, onWindowPointerDown as EventListener);
 
     // Drag by titlebar
     const onTitlebarStart = (ev: MouseEvent | PointerEvent) => {
@@ -1111,8 +1130,7 @@ export class FloatingWindowManager {
       this.focusWindow(id);
       this.beginDrag(internal, ev.clientX, ev.clientY);
     };
-    titlebarEl.addEventListener('pointerdown', onTitlebarStart as EventListener);
-    titlebarEl.addEventListener('mousedown', onTitlebarStart as EventListener);
+    titlebarEl.addEventListener(downEvent, onTitlebarStart as EventListener);
 
     // Double-click titlebar to maximize/restore
     titlebarEl.addEventListener('dblclick', (ev: MouseEvent) => {
@@ -1123,6 +1141,8 @@ export class FloatingWindowManager {
 
     // Keyboard accessibility on titlebar: Alt+Arrows snap/max/min, Arrows nudge
     titlebarEl.addEventListener('keydown', (ev: KeyboardEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (target && typeof target.closest === 'function' && target.closest('button')) return;
       if (ev.altKey) {
         if (ev.key === 'ArrowLeft') {
           ev.preventDefault();
@@ -1275,6 +1295,7 @@ export class FloatingWindowManager {
       win.el.classList.remove('is-maximized');
       win.rect = { ...target };
       win.restoreRect = { ...target };
+      this.syncMaximizeButton(win);
       this.applyWindowGeometry(win);
     });
     this.renderDock();
@@ -1427,6 +1448,9 @@ export class FloatingWindowManager {
     if (this.focusedId !== id || win.zIndex < this.topZIndex) {
       win.zIndex = ++this.topZIndex;
       win.el.style.zIndex = String(win.zIndex);
+      if (this.topZIndex >= BASE_FLOATING_Z_INDEX + MAX_FLOATING_Z_INDEX_SPAN) {
+        this.normalizeZIndices();
+      }
     }
     this.focusedId = id;
 
@@ -1477,10 +1501,25 @@ export class FloatingWindowManager {
     const width = Math.max(640, Math.round(opts.width ?? Math.max(win.rect.width, 960)));
     const height = Math.max(480, Math.round(opts.height ?? Math.max(win.rect.height, 720)));
     const target = `halosight-popout-${win.toolkitId ?? win.id}`;
-    const features = `popup=yes,noopener=no,width=${width},height=${height},resizable=yes,scrollbars=yes`;
+    const features = `popup=yes,noopener,width=${width},height=${height},resizable=yes,scrollbars=yes`;
 
-    const popup = this.windowOpener(url, target, features);
-    if (popup) {
+    let opened = false;
+    let popup: Window | null = null;
+    if (
+      this.hasCustomWindowOpener ||
+      (typeof window !== 'undefined' && typeof window.open === 'function')
+    ) {
+      try {
+        popup = this.windowOpener(url, target, features);
+        // Per the HTML spec, `window.open(..., '...,noopener,...')` always returns
+        // `null` even when the popup opens successfully, so a non-throwing call
+        // must be treated as opened rather than gating on a non-null Window handle.
+        opened = true;
+      } catch {
+        opened = false;
+      }
+    }
+    if (opened) {
       win.poppedOut = true;
       win.popupRef = popup;
       this.broadcastSyncState(syncState, win.id);
@@ -1488,7 +1527,7 @@ export class FloatingWindowManager {
         this.closeWindow(id);
       }
     }
-    win.onPopOut?.(id, popup);
+    win.onPopOut?.(id, popup, opened);
     return popup;
   }
 
@@ -1498,6 +1537,10 @@ export class FloatingWindowManager {
   closeWindow(id: string, opts?: { skipRestoreElement?: boolean }): boolean {
     const win = this.windows.get(id);
     if (!win) return false;
+
+    if (this.activeInteraction?.winId === id) {
+      this.detachActiveInteraction();
+    }
 
     for (const fn of win.cleanupFns) {
       try {
@@ -1513,6 +1556,9 @@ export class FloatingWindowManager {
     }
 
     this.windows.delete(id);
+    if (this.windows.size === 0) {
+      this.topZIndex = BASE_FLOATING_Z_INDEX;
+    }
     if (typeof win.el.remove === 'function') {
       win.el.remove();
     } else if (win.el.parentNode) {
@@ -1631,7 +1677,33 @@ export class FloatingWindowManager {
     win.el.style.zIndex = String(win.zIndex);
   }
 
+  private usesPointerEvents(): boolean {
+    return (
+      typeof PointerEvent !== 'undefined' ||
+      (typeof window !== 'undefined' && 'onpointerdown' in window) ||
+      typeof MouseEvent === 'undefined'
+    );
+  }
+
+  private normalizeZIndices(): void {
+    const sorted = Array.from(this.windows.values()).sort((a, b) => a.zIndex - b.zIndex);
+    let nextZ = BASE_FLOATING_Z_INDEX;
+    for (const win of sorted) {
+      win.zIndex = ++nextZ;
+      win.el.style.zIndex = String(win.zIndex);
+    }
+    this.topZIndex = nextZ;
+  }
+
+  private detachActiveInteraction(): void {
+    const current = this.activeInteraction;
+    if (!current) return;
+    this.activeInteraction = null;
+    current.finish();
+  }
+
   private beginDrag(win: InternalFloatingWindow, startX: number, startY: number): void {
+    this.detachActiveInteraction();
     if (win.maximized) {
       // Un-maximize smoothly when user drags titlebar
       win.maximized = false;
@@ -1653,6 +1725,7 @@ export class FloatingWindowManager {
 
     const startRect = { ...win.rect };
     win.el.classList.add('is-dragging');
+    const usePointer = this.usesPointerEvents();
 
     const onMove = (ev: MouseEvent | PointerEvent) => {
       win.rect = computeDragRect(
@@ -1667,30 +1740,38 @@ export class FloatingWindowManager {
       this.applyWindowGeometry(win);
     };
 
-    const onUp = () => {
-      win.el.classList.remove('is-dragging');
-      detach();
-    };
-
     const detach = () => {
+      win.el.classList.remove('is-dragging');
+      if (this.activeInteraction?.finish === detach) {
+        this.activeInteraction = null;
+      }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('pointermove', onMove as EventListener);
-        window.removeEventListener('mousemove', onMove as EventListener);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
-        window.removeEventListener('mouseup', onUp);
+        if (usePointer) {
+          window.removeEventListener('pointermove', onMove as EventListener);
+          window.removeEventListener('pointerup', detach);
+          window.removeEventListener('pointercancel', detach);
+        } else {
+          window.removeEventListener('mousemove', onMove as EventListener);
+          window.removeEventListener('mouseup', detach);
+        }
+        window.removeEventListener('blur', detach);
       }
       const idx = win.cleanupFns.indexOf(detach);
       if (idx !== -1) win.cleanupFns.splice(idx, 1);
     };
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('pointermove', onMove as EventListener);
-      window.addEventListener('mousemove', onMove as EventListener);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
-      window.addEventListener('mouseup', onUp);
+      if (usePointer) {
+        window.addEventListener('pointermove', onMove as EventListener);
+        window.addEventListener('pointerup', detach);
+        window.addEventListener('pointercancel', detach);
+      } else {
+        window.addEventListener('mousemove', onMove as EventListener);
+        window.addEventListener('mouseup', detach);
+      }
+      window.addEventListener('blur', detach);
     }
+    this.activeInteraction = { winId: win.id, finish: detach };
     win.cleanupFns.push(detach);
   }
 
@@ -1701,9 +1782,11 @@ export class FloatingWindowManager {
     startY: number,
   ): void {
     if (win.maximized) return;
+    this.detachActiveInteraction();
     this.focusWindow(win.id);
     const startRect = { ...win.rect };
     win.el.classList.add('is-resizing');
+    const usePointer = this.usesPointerEvents();
 
     const onMove = (ev: MouseEvent | PointerEvent) => {
       win.rect = computeResizeRect(
@@ -1719,30 +1802,38 @@ export class FloatingWindowManager {
       this.applyWindowGeometry(win);
     };
 
-    const onUp = () => {
-      win.el.classList.remove('is-resizing');
-      detach();
-    };
-
     const detach = () => {
+      win.el.classList.remove('is-resizing');
+      if (this.activeInteraction?.finish === detach) {
+        this.activeInteraction = null;
+      }
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('pointermove', onMove as EventListener);
-        window.removeEventListener('mousemove', onMove as EventListener);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
-        window.removeEventListener('mouseup', onUp);
+        if (usePointer) {
+          window.removeEventListener('pointermove', onMove as EventListener);
+          window.removeEventListener('pointerup', detach);
+          window.removeEventListener('pointercancel', detach);
+        } else {
+          window.removeEventListener('mousemove', onMove as EventListener);
+          window.removeEventListener('mouseup', detach);
+        }
+        window.removeEventListener('blur', detach);
       }
       const idx = win.cleanupFns.indexOf(detach);
       if (idx !== -1) win.cleanupFns.splice(idx, 1);
     };
 
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('pointermove', onMove as EventListener);
-      window.addEventListener('mousemove', onMove as EventListener);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
-      window.addEventListener('mouseup', onUp);
+      if (usePointer) {
+        window.addEventListener('pointermove', onMove as EventListener);
+        window.addEventListener('pointerup', detach);
+        window.addEventListener('pointercancel', detach);
+      } else {
+        window.addEventListener('mousemove', onMove as EventListener);
+        window.addEventListener('mouseup', detach);
+      }
+      window.addEventListener('blur', detach);
     }
+    this.activeInteraction = { winId: win.id, finish: detach };
     win.cleanupFns.push(detach);
   }
 

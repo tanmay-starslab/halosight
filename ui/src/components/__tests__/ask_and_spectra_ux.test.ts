@@ -286,7 +286,7 @@ describe('Wave 14 Core UI XSS, accessibility, and lifecycle invariants', () => {
     assert.ok(settingsSrc.includes("this.el.setAttribute('aria-hidden', 'false')"));
     assert.ok(settingsSrc.includes('this.unsubStore = store.subscribe('));
     assert.ok(settingsSrc.includes('this.unsubStore?.();'));
-    assert.ok(settingsSrc.includes('this.previousFocus'));
+    assert.ok(settingsSrc.includes('this._focusTrap?.deactivate({ restoreFocus: !opts?.silent })'));
 
     const jwstSrc = src('components/JwstNebularModal.ts');
     assert.ok(jwstSrc.includes('private analyzeAbort: AbortController | null = null;'));
