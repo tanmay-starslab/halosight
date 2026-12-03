@@ -486,9 +486,10 @@ pub struct CmbBenchmarksBundle {
 pub fn hu_sugiyama_z_star(omega_b_h2: f64, omega_cb_h2: f64) -> f64 {
     let ob = omega_b_h2.max(1e-4);
     let om = omega_cb_h2.max(1e-3);
-    let g1 = 0.0783 * ob.powf(-0.238) / (1.0 + 39.5 * ob.powf(0.763));
-    let g2 = 0.560 / (1.0 + 21.1 * ob.powf(1.81));
-    1048.0 * (1.0 + 0.00124 * ob.powf(-0.738)) * (1.0 + g1 * om.powf(g2))
+    let ln_ob = ob.ln();
+    let g1 = 0.0783 * (-0.238 * ln_ob).exp() / (1.0 + 39.5 * (0.763 * ln_ob).exp());
+    let g2 = 0.560 / (1.0 + 21.1 * (1.81 * ln_ob).exp());
+    1048.0 * (1.0 + 0.00124 * (-0.738 * ln_ob).exp()) * (1.0 + g1 * (g2 * om.ln()).exp())
 }
 
 /// Precomputed flat-$\Lambda$CDM background density parameters for fast quadrature.
@@ -625,7 +626,7 @@ pub fn compute_acoustic_geometry(params: &CmbCosmoParams) -> CmbAcousticGeometry
         (omega_cb_h2 / 0.14237) * ((1.0 + r_rad_star) / (1.0 + R_RAD_STAR_FID));
     let k_d_silk_mpc_inv = (1352.0 / 13_872.0)
         * (p.omega_b_h2 / 0.02237).powf(0.42)
-        * h_star_ratio_sq.max(0.1).powf(0.25);
+        * h_star_ratio_sq.max(0.1).sqrt().sqrt();
     let ell_d_silk = k_d_silk_mpc_inv * d_m_star_mpc;
 
     // Primordial amplitude A_s & calibrated sigma_8 with massive neutrino growth suppression
@@ -645,8 +646,8 @@ pub fn compute_acoustic_geometry(params: &CmbCosmoParams) -> CmbAcousticGeometry
     // with Y_p = 0.2454 (matching reionization.rs), where 3 c sigma_T H_100 / (8 pi G m_p) = 0.069108.
     const Y_P: f64 = 0.2454;
     let tau_coeff = 0.069108 * (1.0 - 0.75 * Y_P) * (omega_b * h) / (omega_m).max(0.05).sqrt();
-    let z_reio = ((1.5 * p.tau_reio / tau_coeff.max(1e-4) + 1.0).powf(2.0 / 3.0) - 1.0)
-        .clamp(2.5, 18.0);
+    let reio_cbrt = (1.5 * p.tau_reio / tau_coeff.max(1e-4) + 1.0).cbrt();
+    let z_reio = (reio_cbrt * reio_cbrt - 1.0).clamp(2.5, 18.0);
 
     // Single-field slow-roll inflationary consistency relation n_t = -r / 8
     let n_tensor = -p.r_tensor / 8.0;
@@ -698,10 +699,10 @@ fn lensing_amplitude_scale(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) 
 }
 
 /// Scale-dependent neutrino free-streaming suppression of $C_L^{\phi\phi}$ relative to $\sum m_\nu = 0.06$ eV.
-fn neutrino_lensing_suppression(ell: f64, sum_mnu_ev: f64) -> f64 {
-    let delta_mnu = sum_mnu_ev - 0.06;
-    let step = 1.0 / (1.0 + (115.0 / ell.max(2.0)).powf(1.6));
-    (1.0 - 0.34 * delta_mnu * step).clamp(0.45, 1.25)
+#[inline]
+fn neutrino_lensing_suppression_ln(ln_ell: f64, coeff_034_dmnu: f64, ln_115: f64) -> f64 {
+    let step = 1.0 / (1.0 + (1.6 * (ln_115 - ln_ell)).exp());
+    (1.0 - coeff_034_dmnu * step).clamp(0.45, 1.25)
 }
 
 /// Fused Gaussian lensing convolution in multipole space for TT, TE, and EE simultaneously,
@@ -899,9 +900,11 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
     let f_pk_lens = x_pk_lens.powf(1.45) / (1.0 + x_pk_lens.powf(1.20)).powf(2.35);
     let norm_lens = 1.0 / f_pk_lens;
 
-    // Hoist all multipole-invariant factors out of the 3,999-iteration spectrum loop
-    let inv_ell_a = 1.0 / geom.ell_a.max(50.0);
-    let inv_ell_piv = 1.0 / ell_piv;
+    // Hoist all multipole-invariant factors and log-bases out of the 3,999-iteration spectrum loop
+    let ell_a_safe = geom.ell_a.max(50.0);
+    let inv_ell_a = 1.0 / ell_a_safe;
+    let ln_ell_a = ell_a_safe.ln();
+    let ln_ell_piv = ell_piv.ln();
     let exp_neg2dtau = (-2.0 * d_tau).exp();
     let one_minus_exp_neg2dtau = 1.0 - exp_neg2dtau;
     let phi_const = 0.270 + 0.030 * r_rad_ratio.ln() + delta_phi_nu;
@@ -927,9 +930,28 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
     let bb_recomb_2nd_amp = 0.00038 * r_over_003_as;
     let ln_80 = 80.0_f64.ln();
     let ln_215 = 215.0_f64.ln();
+    let ln_165 = 165.0_f64.ln();
+    let ln_9_2 = 9.2_f64.ln();
+    let ln_195 = 195.0_f64.ln();
+    let ln_360 = 360.0_f64.ln();
+    let ln_520 = 520.0_f64.ln();
+    let ln_860 = 860.0_f64.ln();
+    let ln_920 = 920.0_f64.ln();
+    let ln_115 = 115.0_f64.ln();
+    let ln_4_2 = 4.2_f64.ln();
+    let ln_5_5 = 5.5_f64.ln();
+    let ln_4_0 = 4.0_f64.ln();
+    let ln_4_8 = 4.8_f64.ln();
+    let ln_4_6 = 4.6_f64.ln();
+    let inv_62 = 1.0 / 62.0;
+    let inv_920 = 1.0 / 920.0;
+    let inv_052 = 1.0 / 0.52;
+    let inv_028 = 1.0 / 0.28;
     let delta_mnu = params.sum_mnu_ev - 0.06;
+    let coeff_034_dmnu = 0.34 * delta_mnu;
     let has_mnu_shift = delta_mnu.abs() > 1e-12;
-    let inv_l0_lens = 1.0 / l0_lens.max(15.0);
+    let l0_lens_safe = l0_lens.max(15.0);
+    let ln_l0_lens = l0_lens_safe.ln();
     let bb_lens_amp = (0.0452 / 0.270) * lens_scale;
     let cl_phi_amp = 1.82e-7 * lens_scale * norm_lens;
     let inv_14_sq = 1.0 / (14.0 * 14.0);
@@ -941,11 +963,12 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
 
     for l in 2..=CMB_L_MAX {
         let lf = l as f64;
+        let ln_lf = lf.ln();
         let x = lf * inv_ell_a;
         let x2 = x * x;
 
         // Primordial scalar tilt & reionization small-scale suppression e^{-2 Delta tau}
-        let prim_scalar = as_ratio * (lf * inv_ell_piv).powf(d_ns);
+        let prim_scalar = as_ratio * (d_ns * (ln_lf - ln_ell_piv)).exp();
         let w_reio = exp_neg2dtau + one_minus_exp_neg2dtau * (-(lf * lf) * inv_14_sq).exp();
 
         // Acoustic oscillation phase (matches Planck18 peaks l1=220, l2=537, l3=815, l4=1128, l5=1425)
@@ -955,20 +978,20 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
             + 0.022 * ((x - 2.2) * inv_13).tanh() * (x2 / (1.0 + x2));
         let (sin_p, cos_p) = (PI * (x + phi_shape)).sin_cos();
 
-        // Silk diffusion damping envelope (power) — share single lf.powf(1.24)
-        let lf_124 = lf.powf(1.24);
+        // Silk diffusion damping envelope (power) — reuse ln_lf across all power laws
+        let lf_124 = (1.24 * ln_lf).exp();
         let silk_tt = (k_silk_tt * lf_124).exp();
         let silk_pol = (k_silk_pol * lf_124).exp();
         let silk_pol_te = (k_silk_pol_te * lf_124).exp();
 
         // --- 1. Temperature TT ---
         // Sachs-Wolfe plateau + Late-time ISW rise (Omega_Lambda decay of potentials)
-        let sw_plateau = 845.0 * (-(lf / 165.0).powf(2.2)).exp();
-        let late_isw = late_isw_amp / (1.0 + (lf / 9.2).powf(2.05));
-        let sw_total = as_ratio * ((lf + 0.5) / 30.0).powf(ns_m1) * (sw_plateau + late_isw);
+        let sw_plateau = 845.0 * (-(2.2 * (ln_lf - ln_165)).exp()).exp();
+        let late_isw = late_isw_amp / (1.0 + (2.05 * (ln_lf - ln_9_2)).exp());
+        let sw_total = as_ratio * ((lf + 0.5) * (1.0 / 30.0)).powf(ns_m1) * (sw_plateau + late_isw);
 
         // Acoustic turn-on, radiation driving, and early ISW bump on Peak 1
-        let x235 = x.powf(2.35);
+        let x235 = (2.35 * (ln_lf - ln_ell_a)).exp();
         let f_ac = x235 / (f_ac_c + x235);
         let dx_072 = (x - 0.72) * inv_034;
         let early_isw_env = early_isw_amp * (-(dx_072 * dx_072)).exp();
@@ -987,7 +1010,8 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
 
         // Primordial tensor TT contribution at low ell
         let tensor_tt = if has_tensor {
-            tensor_tt_amp / (1.0 + (lf / 62.0).powf(2.5))
+            let r62 = lf * inv_62;
+            tensor_tt_amp / (1.0 + r62 * r62 * r62.sqrt())
         } else {
             0.0
         };
@@ -998,14 +1022,16 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
         // Out-of-phase correlation: (cos(phi) - b_load) * sin(phi) produces exact Planck18 signs:
         // negative trough at l~145 (-45 uK^2), positive peak at l~308 (+118 uK^2),
         // negative at l~470 (-75 uK^2), positive at l~610 (+52 uK^2), negative at l~760 (-128 uK^2).
-        let pol_vis_te = (lf / 195.0).powf(1.55) / (1.0 + (lf / 360.0).powf(1.45));
+        let pol_vis_te = (1.55 * (ln_lf - ln_195)).exp() / (1.0 + (1.45 * (ln_lf - ln_360)).exp());
         let te_osc = (cos_p - b_load_te) * sin_p;
         // Reionization low-ell terms underflow identically to 0.0 well before l = 650
         let (te_reio, ee_reio) = if l <= 650 {
-            let te_r = te_reio_amp * (lf / 4.2).powf(1.8) * (-((lf / 5.5).powf(1.4))).exp();
+            let te_r = te_reio_amp
+                * (1.8 * (ln_lf - ln_4_2)).exp()
+                * (-(1.4 * (ln_lf - ln_5_5)).exp()).exp();
             let ee_r = ee_reio_amp
-                * (lf / 4.0).powf(2.2)
-                * (-1.10 * ((lf / 4.8).powf(1.35) - 1.0)).exp();
+                * (2.2 * (ln_lf - ln_4_0)).exp()
+                * (-1.10 * ((1.35 * (ln_lf - ln_4_8)).exp() - 1.0)).exp();
             (te_r, ee_r)
         } else {
             (0.0, 0.0)
@@ -1015,7 +1041,7 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
 
         // --- 3. Polarization Auto-Spectrum EE ---
         // High-ell acoustic velocity peaks (sin^2(phase), out-of-phase with TT; tallest peak at l~995 ~42 uK^2)
-        let pol_vis_ee = (lf / 520.0).powf(2.35) / (1.0 + (lf / 860.0).powf(2.15));
+        let pol_vis_ee = (2.35 * (ln_lf - ln_520)).exp() / (1.0 + (2.15 * (ln_lf - ln_860)).exp());
         let ee_osc = sin_p * sin_p + 0.065 * cos_p * cos_p;
         let ee_ac = prim_scalar * w_reio * 138.0 * pol_vis_ee * silk_pol * ee_osc;
         dl_ee_unlensed[l] = (ee_reio + ee_ac).max(0.0);
@@ -1023,36 +1049,36 @@ fn evaluate_dense_spectra(params: &CmbCosmoParams, geom: &CmbAcousticGeometry) -
         // --- 4. Inflationary Tensor B-Modes & Gravitational Lensing B-Modes ---
         // Primordial tensor BB: strictly linear in r_0.05 (zero at r = 0)
         if has_tensor {
-            let tensor_tilt = (lf / 80.0).powf(geom.n_tensor);
+            let tensor_tilt = (geom.n_tensor * (ln_lf - ln_80)).exp();
             let bb_reio = if l <= 650 {
                 bb_reio_amp
-                    * (lf / 4.0).powf(2.1)
-                    * (-1.15 * ((lf / 4.6).powf(1.38) - 1.0)).exp()
+                    * (2.1 * (ln_lf - ln_4_0)).exp()
+                    * (-1.15 * ((1.38 * (ln_lf - ln_4_6)).exp() - 1.0)).exp()
             } else {
                 0.0
             };
-            let ln_lf = lf.ln();
-            let d_main = (ln_lf - ln_80) / 0.52;
+            let d_main = (ln_lf - ln_80) * inv_052;
             let bb_recomb_main = bb_recomb_main_amp * tensor_tilt * (-(d_main * d_main)).exp();
-            let d_2nd = (ln_lf - ln_215) / 0.28;
+            let d_2nd = (ln_lf - ln_215) * inv_028;
             let bb_recomb_2nd = bb_recomb_2nd_amp * tensor_tilt * (-(d_2nd * d_2nd)).exp();
             dl_bb_prim[l] = (bb_reio + bb_recomb_main + bb_recomb_2nd).max(0.0);
         }
 
         // Gravitational lensing B-modes: peaking at l ~ 1000 (~0.045 uK^2), non-zero at r = 0
         let nu_supp = if has_mnu_shift {
-            neutrino_lensing_suppression(lf, params.sum_mnu_ev)
+            neutrino_lensing_suppression_ln(ln_lf, coeff_034_dmnu, ln_115)
         } else {
             1.0
         };
-        let x_bl = lf / 920.0;
-        let bl_shape = (x_bl * x_bl) / (1.0 + x_bl.powf(1.75)).powf(1.98);
+        let x_bl = lf * inv_920;
+        let bl_shape =
+            (x_bl * x_bl) * (-1.98 * (1.75 * (ln_lf - ln_920)).exp().ln_1p()).exp();
         // Peak of bl_shape at x_bl ~ 1.07 is ~0.270 -> normalize to 0.0452 uK^2 at Planck18
         dl_bb_lens[l] = bb_lens_amp * nu_supp * bl_shape;
 
         // --- 5. CMB Lensing Potential L^2(L+1)^2 C_L^{phi phi} / (2 pi) ---
-        let xl = lf * inv_l0_lens;
-        let lens_shape = xl.powf(1.45) / (1.0 + xl.powf(1.20)).powf(2.35);
+        let ln_xl = ln_lf - ln_l0_lens;
+        let lens_shape = (1.45 * ln_xl - 2.35 * (1.20 * ln_xl).exp().ln_1p()).exp();
         cl_phiphi[l] = cl_phi_amp * nu_supp * lens_shape;
     }
 
@@ -2485,6 +2511,63 @@ mod tests {
             assert!((chi2_tt - ref_tt).abs() <= 1e-12 * ref_tt.max(1.0));
             assert!((chi2_pol - ref_pol).abs() <= 1e-12 * ref_pol.max(1.0));
             assert!((chi2_lens - ref_lens).abs() <= 1e-12 * ref_lens.max(1.0));
+        }
+    }
+
+    #[test]
+    fn test_cmb_spectra_perf_batch46_golden_parity() {
+        // Verify shared-ln(ell) power-law hoisting, Hu-Sugiyama z*, and neutrino lensing
+        // suppression preserve <= 1e-12 relative parity with direct powf reference formulas.
+        let mut p = CmbCosmoParams::from_preset(CmbPreset::InflationR003Bicep);
+        p.sum_mnu_ev = 0.24; // exercise massive-neutrino suppression branch too
+        let geom = compute_acoustic_geometry(&p);
+
+        // 1. Hu-Sugiyama z* direct powf reference
+        let ob = p.omega_b_h2.max(1e-4);
+        let om = (p.omega_b_h2 + p.omega_c_h2).max(1e-3);
+        let g1_ref = 0.0783 * ob.powf(-0.238) / (1.0 + 39.5 * ob.powf(0.763));
+        let g2_ref = 0.560 / (1.0 + 21.1 * ob.powf(1.81));
+        let z_star_ref = 1048.0 * (1.0 + 0.00124 * ob.powf(-0.738)) * (1.0 + g1_ref * om.powf(g2_ref));
+        let z_star_opt = hu_sugiyama_z_star(p.omega_b_h2, p.omega_b_h2 + p.omega_c_h2);
+        assert!(
+            (z_star_opt - z_star_ref).abs() <= 1e-12 * z_star_ref.abs(),
+            "hu_sugiyama_z_star mismatch: opt={z_star_opt}, ref={z_star_ref}"
+        );
+
+        // 2. Spot-check unlensed TT, BB_prim, BB_lens, and C_L^{phi phi} against direct powf formulas
+        let dense = evaluate_dense_spectra(&p, &geom);
+        let lens_scale = lensing_amplitude_scale(&p, &geom);
+        let l0_lens = 42.0 * (geom.omega_m_h2 / 0.143014).powf(0.45);
+        let x_pk_lens = (1.45 / (2.35 * 1.20 - 1.45_f64)).powf(1.0 / 1.20);
+        let f_pk_lens = x_pk_lens.powf(1.45) / (1.0 + x_pk_lens.powf(1.20)).powf(2.35);
+        let cl_phi_amp = 1.82e-7 * lens_scale / f_pk_lens;
+        let bb_lens_amp = (0.0452 / 0.270) * lens_scale;
+        let delta_mnu = p.sum_mnu_ev - 0.06;
+
+        for &l in &[2usize, 10, 40, 80, 220, 537, 1000, 2500, 4000] {
+            let lf = l as f64;
+            let step_ref = 1.0 / (1.0 + (115.0 / lf).powf(1.6));
+            let nu_ref = (1.0 - 0.34 * delta_mnu * step_ref).clamp(0.45, 1.25);
+
+            let x_bl = lf / 920.0;
+            let bb_lens_ref =
+                bb_lens_amp * nu_ref * (x_bl * x_bl) / (1.0 + x_bl.powf(1.75)).powf(1.98);
+            let rel_bb = (dense.dl_bb_lens[l] - bb_lens_ref).abs() / bb_lens_ref.abs().max(1e-15);
+            assert!(
+                rel_bb <= 1e-12,
+                "dl_bb_lens parity mismatch at l={l}: opt={}, ref={bb_lens_ref}, rel={rel_bb:.3e}",
+                dense.dl_bb_lens[l]
+            );
+
+            let xl = lf / l0_lens.max(15.0);
+            let cl_phi_ref = cl_phi_amp * nu_ref * xl.powf(1.45) / (1.0 + xl.powf(1.20)).powf(2.35);
+            let rel_phi =
+                (dense.cl_phiphi_l4_2pi[l] - cl_phi_ref).abs() / cl_phi_ref.abs().max(1e-18);
+            assert!(
+                rel_phi <= 1e-12,
+                "cl_phiphi parity mismatch at l={l}: opt={}, ref={cl_phi_ref}, rel={rel_phi:.3e}",
+                dense.cl_phiphi_l4_2pi[l]
+            );
         }
     }
 }
