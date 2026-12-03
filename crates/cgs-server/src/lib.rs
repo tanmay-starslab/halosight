@@ -467,6 +467,10 @@ pub struct AppState {
     /// Optional local directory containing `.cgs-pack` (`CGSPACK1`) offline volume packfiles
     /// (configured via `CGS_PACK_DIR` or [`AppState::with_pack_dir`]).
     pub pack_dir: Option<PathBuf>,
+    /// Per-server semaphore bounding concurrent blocking `.cgs-pack` entry decodes.
+    pub packfile_decode_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-server metadata-validated cache of parsed `.cgs-pack` TOC indexes and readers.
+    pub packfile_cache: Arc<packfile_api::PackfileCache>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
@@ -569,6 +573,10 @@ impl AppState {
             portals_dir: PathBuf::from("portals"),
             docs_dir: default_docs_dir(),
             pack_dir,
+            packfile_decode_sem: Arc::new(tokio::sync::Semaphore::new(
+                packfile_api::MAX_CONCURRENT_PACKFILE_DECODES,
+            )),
+            packfile_cache: Arc::new(packfile_api::PackfileCache::new()),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -690,6 +698,12 @@ impl AppState {
     /// Explicitly clear or set the `.cgs-pack` directory (useful in tests to isolate from `CGS_PACK_DIR`).
     pub fn with_pack_dir_opt(mut self, pack_dir: Option<PathBuf>) -> Self {
         self.pack_dir = pack_dir;
+        self
+    }
+
+    /// Override the maximum number of concurrent blocking `.cgs-pack` entry decodes.
+    pub fn with_packfile_decode_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.packfile_decode_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         self
     }
 

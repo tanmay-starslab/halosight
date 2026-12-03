@@ -369,3 +369,156 @@ async fn packfile_entry_rejects_path_traversal_and_invalid_filenames() {
         assert!(json["error"].is_string());
     }
 }
+
+#[tokio::test]
+async fn packfile_index_cache_reuses_reader_and_invalidates_on_file_replace() {
+    let tmp = TempDirGuard::new("cache-invalidation");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    let pack_path = pack_dir.join("cached.cgs-pack");
+    {
+        let mut writer = PackfileWriter::create(&pack_path).unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[11u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+        .with_pack_dir_opt(Some(pack_dir.clone()));
+    let cache = state.packfile_cache.clone();
+    let app = build_router(state);
+
+    assert_eq!(cache.len(), 0);
+
+    // First request populates cache
+    let (status, _, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=cached.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![11u8; 8]);
+    assert_eq!(cache.len(), 1);
+
+    // Second request hits cached index
+    let (status, _, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=cached.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![11u8; 8]);
+    assert_eq!(cache.len(), 1);
+
+    // Atomically replace packfile with updated payload (different inode + size)
+    let tmp_pack = pack_dir.join("cached.tmp");
+    {
+        let mut writer = PackfileWriter::create(&tmp_pack).unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[99u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "temperature",
+                [2, 2, 2],
+                &[77u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    std::fs::rename(&tmp_pack, &pack_path).unwrap();
+
+    // Cache must automatically invalidate and serve the new bytes
+    let (status, _, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=cached.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![99u8; 8]);
+
+    let (status, _, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=cached.cgs-pack&sim=TNG50-1&snap=099&field=temperature&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![77u8; 8]);
+    assert_eq!(cache.len(), 1);
+}
+
+#[tokio::test]
+async fn packfile_entry_decode_respects_concurrency_semaphore() {
+    let tmp = TempDirGuard::new("sem-bound");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    let pack_path = pack_dir.join("sem.cgs-pack");
+    {
+        let mut writer = PackfileWriter::create(&pack_path).unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[5u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+        .with_pack_dir_opt(Some(pack_dir))
+        .with_packfile_decode_concurrency(1);
+    let sem = state.packfile_decode_sem.clone();
+    let app = build_router(state);
+
+    // Hold the sole decode permit so the request must wait asynchronously.
+    let held_permit = sem.clone().acquire_owned().await.unwrap();
+    let app_clone = app.clone();
+    let mut handle = tokio::spawn(async move {
+        get_bytes(
+            &app_clone,
+            "/api/packfile/entry?pack=sem.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+        )
+        .await
+    });
+
+    // Request must not complete while the semaphore permit is held.
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_millis(60),
+        &mut handle,
+    )
+    .await;
+    assert!(
+        timed_out.is_err(),
+        "packfile entry decode completed despite exhausted concurrency semaphore"
+    );
+
+    // Releasing the permit allows the waiting request to proceed and succeed.
+    drop(held_permit);
+    let (status, _, body) = handle.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, vec![5u8; 8]);
+}

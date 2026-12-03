@@ -13,10 +13,15 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use cgs_core::packfile::{PackDtype, PackTocEntry, PackfileError, PackfileReader, MAX_KEY_PART_BYTES};
+use cgs_core::packfile::{
+    PackDtype, PackTocEntry, PackfileError, PackfileHeader, PackfileReader, MAX_KEY_PART_BYTES,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
 
 /// Required file extension for offline packfiles served from `CGS_PACK_DIR`.
 pub const PACKFILE_EXTENSION: &str = ".cgs-pack";
@@ -24,10 +29,169 @@ pub const PACKFILE_EXTENSION: &str = ".cgs-pack";
 /// Maximum accepted filename byte length for the `pack` query parameter.
 const MAX_PACK_FILENAME_BYTES: usize = 255;
 
+/// Default maximum number of concurrent blocking packfile entry decodes per server.
+pub const MAX_CONCURRENT_PACKFILE_DECODES: usize = 4;
+
+/// Maximum number of validated packfile readers/TOCs kept cached in memory per server.
+const MAX_CACHED_PACKFILES: usize = 32;
+
 /// Canonical header names returned on successful `GET /api/packfile/entry` responses.
 pub const HEADER_PACK_DIMS: &str = "x-cgs-pack-dims";
 pub const HEADER_PACK_DTYPE: &str = "x-cgs-pack-dtype";
 pub const HEADER_PACK_LOOKUP_US: &str = "x-cgs-pack-lookup-us";
+
+/// File metadata fingerprint used to invalidate cached packfile indexes when a
+/// `.cgs-pack` file is modified or atomically replaced on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+struct CachedPackfile {
+    stamp: FileStamp,
+    header: PackfileHeader,
+    reader: Arc<Mutex<PackfileReader<File>>>,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct PackfileCacheInner {
+    entries: HashMap<PathBuf, CachedPackfile>,
+    seq: u64,
+}
+
+/// Per-server LRU cache of validated `CGSPACK1` packfile indexes/readers keyed by
+/// canonical file path and automatically invalidated on file metadata changes.
+#[derive(Default)]
+pub struct PackfileCache {
+    inner: Mutex<PackfileCacheInner>,
+}
+
+impl PackfileCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of currently cached packfile readers (primarily for diagnostics/tests).
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return a cached `(PackfileHeader, reader)` if the file metadata matches,
+    /// otherwise open, validate, and cache the packfile.
+    fn get_or_open(
+        &self,
+        canonical_path: &Path,
+    ) -> Result<(PackfileHeader, Arc<Mutex<PackfileReader<File>>>), PackfileError> {
+        let meta = std::fs::metadata(canonical_path)?;
+        let stamp = FileStamp::from_metadata(&meta);
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if guard
+                .entries
+                .get(canonical_path)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                guard.seq = guard.seq.wrapping_add(1);
+                let seq = guard.seq;
+                let entry = guard.entries.get_mut(canonical_path).expect("checked above");
+                entry.last_used_seq = seq;
+                return Ok((entry.header, Arc::clone(&entry.reader)));
+            }
+        }
+
+        // Open and CRC-validate outside the cache lock so concurrent requests to other
+        // packfiles are never blocked by disk I/O.
+        let reader = match PackfileReader::open(canonical_path) {
+            Ok(reader) => reader,
+            Err(err) => {
+                self.remove(canonical_path);
+                return Err(err);
+            }
+        };
+        let header = *reader.header();
+        let reader_arc = Arc::new(Mutex::new(reader));
+
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !guard.entries.contains_key(canonical_path)
+                && guard.entries.len() >= MAX_CACHED_PACKFILES
+            {
+                if let Some(evict_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&evict_key);
+                }
+            }
+            guard.seq = guard.seq.wrapping_add(1);
+            let seq = guard.seq;
+            guard.entries.insert(
+                canonical_path.to_path_buf(),
+                CachedPackfile {
+                    stamp,
+                    header,
+                    reader: Arc::clone(&reader_arc),
+                    last_used_seq: seq,
+                },
+            );
+        }
+
+        Ok((header, reader_arc))
+    }
+
+    fn remove(&self, canonical_path: &Path) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.entries.remove(canonical_path);
+    }
+
+    fn retain_in_dir(&self, canonical_dir: &Path, active_files: &HashSet<PathBuf>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .retain(|path, _| !path.starts_with(canonical_dir) || active_files.contains(path));
+    }
+}
 
 /// Metadata for a single discovered `.cgs-pack` file inside `CGS_PACK_DIR`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,7 +310,7 @@ enum ResolvePackError {
     TraversalRejected,
 }
 
-fn scan_pack_dir(pack_dir: Option<PathBuf>) -> PackfileStatusResponse {
+fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> PackfileStatusResponse {
     let Some(dir) = pack_dir else {
         return PackfileStatusResponse {
             pack_dir: None,
@@ -196,6 +360,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>) -> PackfileStatusResponse {
     };
 
     let mut files = Vec::new();
+    let mut active_files = HashSet::new();
     let mut total_entries: u64 = 0;
     let mut total_size_bytes: u64 = 0;
 
@@ -214,13 +379,13 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>) -> PackfileStatusResponse {
         if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
             continue;
         }
+        active_files.insert(canonical_file.clone());
         let size_bytes = std::fs::metadata(&canonical_file)
             .map(|m| m.len())
             .unwrap_or(0);
 
-        match PackfileReader::open(&canonical_file) {
-            Ok(reader) => {
-                let header = *reader.header();
+        match cache.get_or_open(&canonical_file) {
+            Ok((header, _reader)) => {
                 total_entries = total_entries.saturating_add(header.entry_count as u64);
                 total_size_bytes = total_size_bytes.saturating_add(size_bytes);
                 files.push(PackfileFileInfo {
@@ -246,6 +411,8 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>) -> PackfileStatusResponse {
         }
     }
 
+    cache.retain_in_dir(&canonical_dir, &active_files);
+
     files.sort_by(|a, b| a.filename.cmp(&b.filename));
     let file_count = files.len();
     let offline_ready = files.iter().any(|f| f.valid && f.entry_count > 0);
@@ -268,7 +435,8 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>) -> PackfileStatusResponse {
 /// and whether offline packfile lookups are ready.
 pub async fn packfile_status_handler(State(state): State<AppState>) -> Response {
     let pack_dir = state.pack_dir.clone();
-    match tokio::task::spawn_blocking(move || scan_pack_dir(pack_dir)).await {
+    let cache = Arc::clone(&state.packfile_cache);
+    match tokio::task::spawn_blocking(move || scan_pack_dir(pack_dir, cache)).await {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(err) => internal_error(format!("packfile status task failed: {err}")),
     }
@@ -288,6 +456,7 @@ enum EntryLookupError {
 
 fn read_packfile_entry_blocking(
     pack_dir: Option<PathBuf>,
+    cache: Arc<PackfileCache>,
     query: PackfileEntryQuery,
 ) -> Result<ReadEntryOutcome, EntryLookupError> {
     let Some(dir) = pack_dir else {
@@ -304,12 +473,14 @@ fn read_packfile_entry_blocking(
     })?;
 
     let started = Instant::now();
-    let mut reader = PackfileReader::open(&path).map_err(|err| match err {
+    let (_header, reader_arc) = cache.get_or_open(&path).map_err(|err| match err {
         PackfileError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
             EntryLookupError::NotFound(format!("packfile '{}' not found", query.pack))
         }
         other => EntryLookupError::CorruptOrIo(format!("failed to open packfile: {other}")),
     })?;
+
+    let mut reader = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
 
     let sim = query.sim.trim();
     let snap = query.snap.trim();
@@ -331,9 +502,11 @@ fn read_packfile_entry_blocking(
             ))
         })?;
 
-    let bytes = reader
-        .read_entry_bytes(&found_entry)
-        .map_err(|err| EntryLookupError::CorruptOrIo(format!("failed to read packfile entry: {err}")))?;
+    let bytes = reader.read_entry_bytes(&found_entry).map_err(|err| {
+        drop(reader);
+        cache.remove(&path);
+        EntryLookupError::CorruptOrIo(format!("failed to read packfile entry: {err}"))
+    })?;
     let lookup_us = started.elapsed().as_micros();
 
     Ok(ReadEntryOutcome {
@@ -346,9 +519,10 @@ fn read_packfile_entry_blocking(
 /// `GET /api/packfile/entry?pack=<filename>&sim=<sim>&snap=<snap>&field=<field>&lod=<lod>`
 ///
 /// Validates `<filename>` strictly against path traversal and `.cgs-pack` extension rules,
-/// reads and CRC32-verifies the requested volume entry via [`PackfileReader`] inside
-/// `tokio::task::spawn_blocking`, and returns raw payload bytes with `X-CGS-Pack-Dims`,
-/// `X-CGS-Pack-Dtype`, and `X-CGS-Pack-Lookup-Us` headers (or a clean 404 JSON error).
+/// acquires a bounded per-server decode semaphore permit, reads and CRC32-verifies the
+/// requested volume entry via a cached [`PackfileReader`] inside `tokio::task::spawn_blocking`,
+/// and returns raw payload bytes with `X-CGS-Pack-Dims`, `X-CGS-Pack-Dtype`, and
+/// `X-CGS-Pack-Lookup-Us` headers (or a clean 404 JSON error).
 pub async fn packfile_entry_handler(
     State(state): State<AppState>,
     Query(query): Query<PackfileEntryQuery>,
@@ -366,9 +540,18 @@ pub async fn packfile_entry_handler(
         return bad_request(msg);
     }
 
+    let permit = match Arc::clone(&state.packfile_decode_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return internal_error("packfile decode semaphore closed"),
+    };
+
     let pack_dir = state.pack_dir.clone();
-    let task_result =
-        tokio::task::spawn_blocking(move || read_packfile_entry_blocking(pack_dir, query)).await;
+    let cache = Arc::clone(&state.packfile_cache);
+    let task_result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_packfile_entry_blocking(pack_dir, cache, query)
+    })
+    .await;
 
     match task_result {
         Ok(Ok(outcome)) => {
