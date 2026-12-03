@@ -326,15 +326,15 @@
     color: #fff;
   }
 
-  /* Hands-Free native stage pill & guide/options overlays: zero collision & Light/Dark frosted glass */
+  /* Hands-Free native stage pill & guide/options overlays: Calm Graphite, zero blue fill & Light/Dark parity */
   #v3d-stage .v3d-hc,
   #v3d-stage .v3d-hp {
     z-index: 44 !important;
     background: var(--cgs-glass-bg-strong) !important;
     color: var(--cgs-ink) !important;
     box-shadow: inset 0 0 0 1px var(--cgs-glass-border), var(--cgs-glass-hi), var(--cgs-glass-shadow) !important;
-    backdrop-filter: blur(22px) saturate(165%) !important;
-    -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
+    backdrop-filter: blur(18px) saturate(140%) !important;
+    -webkit-backdrop-filter: blur(18px) saturate(140%) !important;
   }
   #v3d-stage .v3d-hc {
     top: 10px !important;
@@ -345,6 +345,60 @@
     top: 66px !important;
     left: 50% !important;
     transform: translateX(-50%) !important;
+  }
+  #v3d-stage .v3d-ho input[type="range"] {
+    -webkit-appearance: none !important;
+    appearance: none !important;
+    height: 20px !important;
+    background: transparent !important;
+    accent-color: var(--cgs-gold) !important;
+  }
+  #v3d-stage .v3d-ho input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px !important;
+    border-radius: 999px !important;
+    background: linear-gradient(to right, var(--cgs-gold) var(--pc, 27.27%), rgba(161, 161, 170, 0.24) var(--pc, 27.27%)) !important;
+  }
+  [data-theme="light"] #v3d-stage .v3d-ho input[type="range"]::-webkit-slider-runnable-track {
+    background: linear-gradient(to right, var(--cgs-gold) var(--pc, 27.27%), rgba(24, 24, 27, 0.16) var(--pc, 27.27%)) !important;
+  }
+  #v3d-stage .v3d-ho input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none !important;
+    appearance: none !important;
+    width: 13px !important;
+    height: 13px !important;
+    margin-top: -4.5px !important;
+    border-radius: 50% !important;
+    background: #f4f4f5 !important;
+    border: 1.5px solid var(--cgs-gold) !important;
+    box-shadow: 0 0 0 2px var(--cgs-gold-glow), 0 1px 3px rgba(0, 0, 0, 0.36) !important;
+  }
+  [data-theme="light"] #v3d-stage .v3d-ho input[type="range"]::-webkit-slider-thumb {
+    background: #ffffff !important;
+    box-shadow: 0 0 0 2px var(--cgs-gold-glow), 0 1px 3px rgba(24, 24, 27, 0.22) !important;
+  }
+  #v3d-stage .v3d-ho input[type="range"]::-moz-range-track {
+    height: 4px !important;
+    border-radius: 999px !important;
+    background: rgba(161, 161, 170, 0.24) !important;
+  }
+  [data-theme="light"] #v3d-stage .v3d-ho input[type="range"]::-moz-range-track {
+    background: rgba(24, 24, 27, 0.16) !important;
+  }
+  #v3d-stage .v3d-ho input[type="range"]::-moz-range-progress {
+    height: 4px !important;
+    border-radius: 999px !important;
+    background: var(--cgs-gold) !important;
+  }
+  #v3d-stage .v3d-ho input[type="range"]::-moz-range-thumb {
+    width: 12px !important;
+    height: 12px !important;
+    border-radius: 50% !important;
+    background: #f4f4f5 !important;
+    border: 1.5px solid var(--cgs-gold) !important;
+    box-shadow: 0 0 0 2px var(--cgs-gold-glow), 0 1px 3px rgba(0, 0, 0, 0.34) !important;
+  }
+  #v3d-stage .v3d-ho input[type="checkbox"] {
+    accent-color: var(--cgs-gold) !important;
   }
   @media (max-width: 640px) {
     #v3d-stage .v3d-hc {
@@ -361,12 +415,16 @@
   [data-theme="light"] #v3d-stage .v3d-hc button {
     background: rgba(24, 24, 27, 0.08);
     color: #18181b;
+    border-color: rgba(24, 24, 27, 0.12);
   }
   [data-theme="light"] #v3d-stage .v3d-hc .hc-st {
     color: #52525b;
   }
   [data-theme="light"] #v3d-stage .v3d-hc .hc-st.bad {
     color: #b91c1c;
+  }
+  [data-theme="light"] #v3d-stage .v3d-ho label {
+    color: #18181b;
   }
 
   /* ===== Liquid-Glass Floating Left-Docked Inspector Drawer (Slim, Tabbed, Non-Blocking) ===== */
@@ -7137,47 +7195,95 @@ function setDrawerOpen(open, { silent = false } = {}) {
   if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
 }
 
+let pendingHandsFreeConfig = null;
+let handsFreeStartGen = 0;
+
+function applyHandsFreeConfig(cfg) {
+  if (!cfg || typeof cfg !== "object") return;
+  pendingHandsFreeConfig = { ...(pendingHandsFreeConfig || {}), ...cfg };
+  window.__cgsHeadCtl?.configure?.(pendingHandsFreeConfig);
+}
+
+document.addEventListener("cgs:headctl-state", (ev) => {
+  const detail = ev?.detail;
+  if (!detail || typeof detail !== "object") return;
+  if (detail.active && pendingHandsFreeConfig) {
+    const cfg = pendingHandsFreeConfig;
+    pendingHandsFreeConfig = null;
+    window.__cgsHeadCtl?.configure?.(cfg);
+  }
+  postToParent({
+    type: "cgs-handsfree-state",
+    active: Boolean(detail.active),
+    starting: Boolean(detail.starting),
+    status: typeof detail.status === "string" ? detail.status : "",
+    ctrl: typeof detail.ctrl === "string" ? detail.ctrl : "",
+    error: typeof detail.error === "string" ? detail.error : null,
+    sensitivity: Number.isFinite(Number(detail.sensitivity)) ? Number(detail.sensitivity) : undefined,
+    mode: detail.mode === "window" || detail.mode === "orbit" ? detail.mode : undefined,
+    invert: typeof detail.invert === "boolean" ? detail.invert : undefined,
+    hands: typeof detail.hands === "boolean" ? detail.hands : undefined,
+    preview: typeof detail.preview === "boolean" ? detail.preview : undefined,
+  });
+});
+
 async function triggerHandsFree() {
   const headBtn = document.getElementById("v3-head");
   if (!viewer || !headBtn) {
-    showToast("3D stage is still initializing — try Hands-Free in a moment.", { warn: true });
+    const msg = "3D stage is still initializing — try Hands-Free in a moment.";
+    showToast(msg, { warn: true });
+    postToParent({ type: "cgs-handsfree-state", active: false, status: msg, error: msg });
     return;
   }
   const wasActive = headBtn.getAttribute("aria-pressed") === "true";
   if (wasActive) {
-    headBtn.click();
+    handsFreeStartGen++;
+    window.__cgsHeadCtl?.stop?.();
+    if (headBtn.getAttribute("aria-pressed") === "true") headBtn.click();
     showToast("Hands-Free tracking stopped.");
     return;
   }
-  // Check camera availability gracefully so headless / camera-less desktops get a polite toast
+  const gen = ++handsFreeStartGen;
+  // Check camera availability gracefully so headless / camera-less desktops get a polite fallback
   const isTouchOnly =
     window.matchMedia("(pointer: coarse)").matches &&
     !window.matchMedia("(any-pointer: fine)").matches;
   if (!isTouchOnly) {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") {
-      showToast("Hands-Free requires webcam access (unavailable in this browser context).", { warn: true });
+      const msg = "Hands-Free requires webcam access (unavailable in this browser context).";
+      showToast(msg, { warn: true });
+      postToParent({ type: "cgs-handsfree-state", active: false, status: msg, error: msg });
       return;
     }
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
+      if (cancelled || gen !== handsFreeStartGen) return;
       const hasCam = Array.isArray(devices) && devices.some((d) => d.kind === "videoinput");
       if (!hasCam) {
-        showToast("No webcam detected — connect a camera to use Hands-Free head & hand tracking.", { warn: true });
+        const msg = "No webcam detected — connect a camera to use Hands-Free head and hand tracking.";
+        showToast(msg, { warn: true });
+        postToParent({ type: "cgs-handsfree-state", active: false, status: msg, error: msg });
         return;
       }
     } catch {
-      showToast("Camera access unavailable — allow webcam permissions for Hands-Free tracking.", { warn: true });
+      if (cancelled || gen !== handsFreeStartGen) return;
+      const msg = "Camera access unavailable — allow webcam permissions for Hands-Free tracking.";
+      showToast(msg, { warn: true });
+      postToParent({ type: "cgs-handsfree-state", active: false, status: msg, error: msg });
       return;
     }
   }
+  if (cancelled || gen !== handsFreeStartGen) return;
   headBtn.click();
   // Guard against silent module load failure in headctl.js
   window.setTimeout(() => {
-    if (cancelled) return;
+    if (cancelled || gen !== handsFreeStartGen) return;
     const nowActive = headBtn.getAttribute("aria-pressed") === "true";
     const nativePill = document.querySelector(".v3d-hc");
     if (!nowActive && !nativePill) {
-      showToast("Hands-Free could not start — verify camera availability and permissions.", { warn: true });
+      const msg = "Hands-Free could not start — verify camera availability and permissions.";
+      showToast(msg, { warn: true });
+      postToParent({ type: "cgs-handsfree-state", active: false, status: msg, error: msg });
     }
   }, 600);
 }
@@ -8777,6 +8883,9 @@ function bindViewerObservers() {
 function disposeStage() {
   if (cancelled) return;
   cancelled = true;
+  handsFreeStartGen++;
+  pendingHandsFreeConfig = null;
+  window.__cgsHeadCtl?.stop?.();
   cancelCameraPresetAnimation({ clearActive: false });
   cancelSuperresWork({ hideOverlay: true, hideBadge: true });
   cmpCaptureSeq++;
@@ -9166,6 +9275,20 @@ window.addEventListener("message", (ev) => {
     setDrawerOpen(typeof msg.open === "boolean" ? msg.open : !drawerOpen);
   } else if (msg.type === "cgs-toggle-handsfree") {
     void triggerHandsFree();
+  } else if (msg.type === "cgs-handsfree-config") {
+    applyHandsFreeConfig(msg.config || msg);
+  } else if (msg.type === "cgs-handsfree-recenter") {
+    window.__cgsHeadCtl?.recenter?.();
+    triggerRecenter();
+  } else if (msg.type === "cgs-handsfree-stop") {
+    handsFreeStartGen++;
+    pendingHandsFreeConfig = null;
+    window.__cgsHeadCtl?.stop?.();
+    const headBtn = document.getElementById("v3-head");
+    if (headBtn?.getAttribute("aria-pressed") === "true") {
+      headBtn.setAttribute("aria-pressed", "false");
+    }
+    postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
   } else if (msg.type === "cgs-toggle-layer") {
     if (msg.layer === "gas" && typeof msg.value === "boolean") {
       viewer?.setStars?.({ gasMix: msg.value ? 0.85 : 0 });
