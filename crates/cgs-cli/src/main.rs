@@ -5394,4 +5394,28 @@ mod tests {
         assert_eq!(backends_code, 200);
         assert!(backends_body.get("packages").and_then(|v| v.as_array()).is_some());
     }
+
+    #[tokio::test]
+    async fn test_cli_local_api_propagates_auth_token_when_configured() {
+        let state = AppState::new("ui/dist".to_string(), default_cache_dir())
+            .with_auth_token("cgs-cli-inprocess-test-token");
+        let (cluster_code, cluster_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/cluster/status", None)
+                .await
+                .expect("authenticated cluster status invoke");
+        assert_eq!(cluster_code, 200);
+        assert!(cluster_body.get("hostname").and_then(|v| v.as_str()).is_some());
+
+        let (orch_code, _) =
+            invoke_local_api_json(state.clone(), "GET", "/api/orchestrator/templates", None)
+                .await
+                .expect("authenticated orchestrator templates invoke");
+        assert_eq!(orch_code, 200);
+
+        let (backends_code, _) =
+            invoke_local_api_json(state, "GET", "/api/backends/status", None)
+                .await
+                .expect("authenticated backends status invoke");
+        assert_eq!(backends_code, 200);
+    }
 }

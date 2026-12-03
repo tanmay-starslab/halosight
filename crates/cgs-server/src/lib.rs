@@ -2811,8 +2811,16 @@ pub async fn invoke_local_api_json(
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    let auth_header = state
+        .auth_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Bearer {t}"));
     let router = build_router(state);
     let mut req_builder = Request::builder().method(method).uri(uri);
+    if let Some(bearer) = auth_header {
+        req_builder = req_builder.header(header::AUTHORIZATION, bearer);
+    }
     let req_body = if let Some(val) = body {
         req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
         let bytes =
