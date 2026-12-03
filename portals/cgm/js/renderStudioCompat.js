@@ -79,19 +79,23 @@ export function attachRenderStudioParity(ctx) {
   if (U && RM?.material) {
     if (!U.uClipMin) U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
     if (!U.uClipMax) U.uClipMax = {value: new T.Vector3(1, 1, 1)};
+    const boxHalf0 = Number.isFinite(U.uHalf?.value?.x) && U.uHalf.value.x > 0 ? U.uHalf.value.x : 200.0;
+    if (!U.uBoxHalf) U.uBoxHalf = {value: boxHalf0};
+    else U.uBoxHalf.value = boxHalf0;
     if (!U.uStarCrisp) U.uStarCrisp = {value: 1.0};
     if (!U.uStarBloom) U.uStarBloom = {value: 0.0};
     let fs = RM.material.fragmentShader || "";
     if (!fs.includes("uClipMin") && fs.includes("uniform vec2 uDepthBounds;")) {
+      const boxHalfDecl = /\buBoxHalf\b/.test(fs) ? "" : " uniform float uBoxHalf;";
       fs = fs.replace(
         "uniform vec2 uDepthBounds;",
-        "uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax; uniform float uStarCrisp, uStarBloom;",
+        `uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax;${boxHalfDecl} uniform float uStarCrisp, uStarBloom;`,
       );
       if (fs.includes("float t0 = max(tb.x, 0.0), t1 = tb.y;")) {
         fs = fs.replace(
           "float t0 = max(tb.x, 0.0), t1 = tb.y;",
           `vec3 cDir = mix(d, vec3(1e-12), lessThan(abs(d), vec3(1e-12)));
-  vec3 cInv = 1.0 / cDir, cA = (uClipMin * uHalf.x - o) * cInv, cB = (uClipMax * uHalf.x - o) * cInv;
+  vec3 cInv = 1.0 / cDir, cA = (uClipMin * uBoxHalf - o) * cInv, cB = (uClipMax * uBoxHalf - o) * cInv;
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
   float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`,
         );
@@ -384,8 +388,13 @@ export function attachRenderStudioParity(ctx) {
 
   function setCameraControls(cam = {}) {
     if (Number.isFinite(+cam.orbitSpeed)) {
-      const spd = Math.max(0, Math.min(60, +cam.orbitSpeed));
+      const spd = Math.max(0, Math.min(45, +cam.orbitSpeed));
       setOrbitDeg(cam.orbitReverse ? -spd : spd);
+      const rounded = Math.round(spd);
+      const spdIn = typeof document !== "undefined" ? document.getElementById("v3-orbit-speed") : null;
+      const spdOut = typeof document !== "undefined" ? document.getElementById("v3-orbit-speed-o") : null;
+      if (spdIn) spdIn.value = String(rounded);
+      if (spdOut) spdOut.textContent = rounded + "°/s";
     } else if (typeof cam.orbitReverse === "boolean") {
       setOrbitDeg(Math.abs(getOrbitDeg()) * (cam.orbitReverse ? -1 : 1));
     }
@@ -395,7 +404,7 @@ export function attachRenderStudioParity(ctx) {
     if (typeof cam.autoOrbit === "boolean") {
       const wantOrbit = cam.autoOrbit || turntableSweepOn;
       if (wantOrbit || cam.explicitOrbit !== false) {
-        setOrbit(wantOrbit);
+        if (wantOrbit !== !!getFullOrbit?.()) setOrbit(wantOrbit);
       }
     } else if (turntableSweepOn && !getFullOrbit?.()) {
       setOrbit(true);

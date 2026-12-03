@@ -1,0 +1,1562 @@
+//! Multi-Instrument Synthetic IFU Spectroscopy Data-Cube Engine (Wave 87C).
+//!
+//! Expands beyond resonant-line-only radiative transfer into general emission and
+//! absorption 3D `(x, y, lambda)` integral-field unit (IFU) data cubes across four
+//! flagship observatories spanning X-ray to mid-infrared wavelengths:
+//!
+//! - **VLT/MUSE WFM** (4650–9300 Å, `R = 3000`, `0.20"` spaxel, `0.65"` PSF; Bacon et al. 2010)
+//! - **Keck/KCWI Blue Medium** (3500–5600 Å, `R = 4000`, `0.29"` spaxel, `0.80"` PSF; Morrissey et al. 2018)
+//! - **JWST/NIRSpec IFU** (0.6–5.3 μm, `R = 2700`, `0.10"` spaxel, `0.12"` PSF; Jakobsen et al. 2022)
+//! - **XRISM/Resolve** (0.3–12.0 keV / 1.03–41.33 Å, `R = 1340` at 6.7 keV, `30"` spaxel, `78"` PSF; Tashiro et al. 2020)
+//!
+//! Pipeline stages:
+//! 1. Spatially resolved exponential surface-brightness and rotating + turbulent kinematic field.
+//! 2. General emission and/or absorption line synthesis on a uniform `(nx, ny, n_wave)` grid.
+//! 3. Flux-conserving 1D Gaussian spectrograph LSF convolution along wavelength.
+//! 4. Flux-conserving separable 2D Gaussian PSF convolution across `(x, y)`.
+//! 5. Deterministic photon (Poisson) + detector read-noise realization.
+//! 6. Moment-0 (surface brightness), Moment-1 (velocity), Moment-2 (velocity dispersion) map
+//!    extraction and circular aperture 1D spectrum extraction.
+
+use serde::{Deserialize, Serialize};
+use std::f64::consts::{PI, SQRT_2};
+
+/// Speed of light in vacuum (`km/s`).
+pub const C_KMS: f64 = 299_792.458;
+
+/// Planck's constant times speed of light in `eV * Angstrom`.
+const HC_EV_ANGSTROM: f64 = 12_398.419_84;
+
+/// XRISM/Resolve nominal constant energy resolution FWHM (`eV`; Tashiro et al. 2020).
+const XRISM_RESOLVE_FWHM_EV: f64 = 5.0;
+
+/// Gaussian FWHM to sigma conversion factor: `1 / (2 * sqrt(2 * ln 2))`.
+const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
+
+const MIN_SPATIAL_PIXELS: usize = 4;
+const MAX_SPATIAL_PIXELS: usize = 64;
+const MIN_WAVE_CHANNELS: usize = 16;
+const MAX_WAVE_CHANNELS: usize = 256;
+const MAX_LINES: usize = 16;
+
+/// Supported multi-wavelength IFU instrument presets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyntheticIfuInstrument {
+    /// VLT/MUSE Wide-Field Mode (optical, 4650–9300 Å, R ≈ 3000).
+    #[default]
+    MuseWfm,
+    /// Keck/KCWI Blue Medium Slicer (blue optical, 3500–5600 Å, R ≈ 4000).
+    KcwiBlueMedium,
+    /// JWST/NIRSpec IFU High-Resolution (near-IR, 6000–53000 Å, R ≈ 2700).
+    JwstNirspecIfu,
+    /// XRISM/Resolve X-ray Microcalorimeter IFU (0.3–12 keV / 1.03–41.33 Å, R ≈ 1340 at Fe-K).
+    XrismResolve,
+}
+
+/// Literature-calibrated instrument specifications returned alongside cube products.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InstrumentMetadata {
+    pub id: String,
+    pub display_name: String,
+    pub observatory: String,
+    pub band: String,
+    /// Minimum observable wavelength in Angstroms.
+    pub wavelength_min_a: f64,
+    /// Maximum observable wavelength in Angstroms.
+    pub wavelength_max_a: f64,
+    /// Spectral resolving power `R = lambda / FWHM_lambda`.
+    pub resolving_power: f64,
+    /// Spectrograph LSF FWHM in `km/s` (`c / R`).
+    pub lsf_fwhm_kms: f64,
+    /// Native spaxel angular scale in arcsec.
+    pub spaxel_arcsec: f64,
+    /// Spatial PSF FWHM in arcsec.
+    pub psf_fwhm_arcsec: f64,
+    /// Nominal field of view per side in arcsec.
+    pub fov_arcsec: f64,
+    /// 1-sigma surface-brightness sensitivity floor at 1 hr exposure
+    /// (`10^-18 erg s^-1 cm^-2 A^-1 arcsec^-2`).
+    pub sensitivity_1e18_cgs: f64,
+    /// Detector read noise in electrons per spaxel per spectral channel (0 for photon-counting X-ray).
+    pub read_noise_e: f64,
+    /// Effective electron count per unit flux density (`10^-18 erg s^-1 cm^-2 A^-1 arcsec^-2`) per second.
+    pub gain_e_per_flux_s: f64,
+    /// Default primary rest-frame line wavelength in Angstroms.
+    pub default_line_rest_a: f64,
+    /// Default primary line label.
+    pub default_line_name: String,
+    /// Literature reference for instrument parameters.
+    pub reference: String,
+}
+
+impl SyntheticIfuInstrument {
+    /// All four supported multi-instrument IFU presets.
+    pub const ALL: [Self; 4] = [
+        Self::MuseWfm,
+        Self::KcwiBlueMedium,
+        Self::JwstNirspecIfu,
+        Self::XrismResolve,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MuseWfm => "muse_wfm",
+            Self::KcwiBlueMedium => "kcwi_blue_medium",
+            Self::JwstNirspecIfu => "jwst_nirspec_ifu",
+            Self::XrismResolve => "xrism_resolve",
+        }
+    }
+
+    /// Return literature-accurate instrument metadata for this preset.
+    pub fn metadata(self) -> InstrumentMetadata {
+        match self {
+            Self::MuseWfm => {
+                let r = 3000.0;
+                InstrumentMetadata {
+                    id: self.as_str().to_string(),
+                    display_name: "VLT/MUSE WFM".to_string(),
+                    observatory: "ESO VLT (UT4)".to_string(),
+                    band: "Optical".to_string(),
+                    wavelength_min_a: 4650.0,
+                    wavelength_max_a: 9300.0,
+                    resolving_power: r,
+                    lsf_fwhm_kms: C_KMS / r,
+                    spaxel_arcsec: 0.20,
+                    psf_fwhm_arcsec: 0.65,
+                    fov_arcsec: 60.0,
+                    sensitivity_1e18_cgs: 0.15,
+                    read_noise_e: 2.6,
+                    gain_e_per_flux_s: 0.045,
+                    default_line_rest_a: 6562.801,
+                    default_line_name: "H-alpha 6563".to_string(),
+                    reference: "Bacon et al. (2010, Proc. SPIE 7735; 2017, A&A 608, A1)".to_string(),
+                }
+            }
+            Self::KcwiBlueMedium => {
+                let r = 4000.0;
+                InstrumentMetadata {
+                    id: self.as_str().to_string(),
+                    display_name: "Keck/KCWI Blue Medium".to_string(),
+                    observatory: "W. M. Keck Observatory (Keck II)".to_string(),
+                    band: "Blue Optical / Near-UV".to_string(),
+                    wavelength_min_a: 3500.0,
+                    wavelength_max_a: 5600.0,
+                    resolving_power: r,
+                    lsf_fwhm_kms: C_KMS / r,
+                    spaxel_arcsec: 0.29,
+                    psf_fwhm_arcsec: 0.80,
+                    fov_arcsec: 16.5,
+                    sensitivity_1e18_cgs: 0.10,
+                    read_noise_e: 2.5,
+                    gain_e_per_flux_s: 0.060,
+                    default_line_rest_a: 3727.092,
+                    default_line_name: "[O II] 3727".to_string(),
+                    reference: "Morrissey et al. (2018, ApJ 864, 93)".to_string(),
+                }
+            }
+            Self::JwstNirspecIfu => {
+                let r = 2700.0;
+                InstrumentMetadata {
+                    id: self.as_str().to_string(),
+                    display_name: "JWST/NIRSpec IFU (High-Res)".to_string(),
+                    observatory: "James Webb Space Telescope".to_string(),
+                    band: "Near-Infrared (0.6-5.3 um)".to_string(),
+                    wavelength_min_a: 6000.0,
+                    wavelength_max_a: 53_000.0,
+                    resolving_power: r,
+                    lsf_fwhm_kms: C_KMS / r,
+                    spaxel_arcsec: 0.10,
+                    psf_fwhm_arcsec: 0.12,
+                    fov_arcsec: 3.0,
+                    sensitivity_1e18_cgs: 0.05,
+                    read_noise_e: 6.0,
+                    gain_e_per_flux_s: 0.090,
+                    default_line_rest_a: 6562.801,
+                    default_line_name: "H-alpha 6563".to_string(),
+                    reference: "Jakobsen et al. (2022, A&A 661, A80); Boker et al. (2022, A&A 661, A82)".to_string(),
+                }
+            }
+            Self::XrismResolve => {
+                // 0.3 - 12.0 keV => 1.0332 - 41.328 A; 5 eV FWHM at Fe XXV 6.7004 keV => R = 1340
+                let r = 1340.0;
+                InstrumentMetadata {
+                    id: self.as_str().to_string(),
+                    display_name: "XRISM/Resolve Microcalorimeter".to_string(),
+                    observatory: "XRISM (JAXA/NASA/ESA)".to_string(),
+                    band: "X-ray (0.3-12.0 keV)".to_string(),
+                    wavelength_min_a: 1.033,
+                    wavelength_max_a: 41.328,
+                    resolving_power: r,
+                    lsf_fwhm_kms: C_KMS / r,
+                    spaxel_arcsec: 30.0,
+                    psf_fwhm_arcsec: 78.0,
+                    fov_arcsec: 180.0,
+                    sensitivity_1e18_cgs: 0.25,
+                    read_noise_e: 0.0,
+                    gain_e_per_flux_s: 0.025,
+                    default_line_rest_a: 1.8504,
+                    default_line_name: "Fe XXV w (6.700 keV)".to_string(),
+                    reference: "Tashiro et al. (2020, Proc. SPIE 11444); Ishisaki et al. (2022, Proc. SPIE 12181)".to_string(),
+                }
+            }
+        }
+    }
+}
+
+/// Return metadata for all built-in synthetic IFU instrument presets.
+pub fn get_synthetic_ifu_instruments() -> Vec<InstrumentMetadata> {
+    SyntheticIfuInstrument::ALL
+        .iter()
+        .map(|inst| inst.metadata())
+        .collect()
+}
+
+/// General emission or absorption spectral feature specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpectralFeatureSpec {
+    /// Human-readable line identifier (e.g. `"H-alpha 6563"`, `"Na I D 5890"`).
+    pub name: String,
+    /// Rest-frame central wavelength in Angstroms.
+    pub rest_wavelength_a: f64,
+    /// For emission (`is_absorption = false`): integrated line surface brightness at disk center
+    /// (`10^-18 erg s^-1 cm^-2 arcsec^-2`).
+    /// For absorption (`is_absorption = true`): dimensionless line-center optical depth `tau_0 > 0`.
+    pub amplitude: f64,
+    /// When `true`, feature attenuates the continuum as `exp(-tau(v))`; otherwise adds emission.
+    #[serde(default)]
+    pub is_absorption: bool,
+    /// Optional line-specific velocity dispersion override (`km/s`). Defaults to cube `sigma_turb_kms`.
+    #[serde(default)]
+    pub intrinsic_sigma_kms: Option<f64>,
+}
+
+/// Request configuration for 3D synthetic IFU data-cube synthesis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyntheticIfuRequest {
+    pub instrument: SyntheticIfuInstrument,
+    /// Systemic redshift `z` (`0.0..=15.0`).
+    pub redshift: f64,
+    /// Spatial cube width in spaxels (`4..=64`).
+    pub nx: usize,
+    /// Spatial cube height in spaxels (`4..=64`).
+    pub ny: usize,
+    /// Number of wavelength channels (`16..=256`).
+    pub n_wave: usize,
+    /// Half-width of the spectral window around the primary line in `km/s` (`50..=5000`).
+    pub half_window_kms: f64,
+    /// Optional spaxel scale override in arcsec (defaults to instrument native spaxel).
+    pub spaxel_arcsec: Option<f64>,
+    /// Optional PSF FWHM override in arcsec (defaults to instrument PSF FWHM).
+    pub psf_fwhm_arcsec: Option<f64>,
+    /// Optional resolving power `R` override (defaults to instrument `R`).
+    pub resolving_power: Option<f64>,
+    /// Exponential disk surface-brightness scale radius in spaxels (`0.5..=32.0`).
+    pub scale_radius_spaxels: f64,
+    /// Viewing inclination in degrees (`0 = face-on`, `90 = edge-on`).
+    pub inclination_deg: f64,
+    /// Kinematic major-axis position angle in degrees (`0 = +x axis`).
+    pub position_angle_deg: f64,
+    /// Asymptotic rotational velocity `v_rot` in `km/s` (`0..=1000`).
+    pub v_rot_kms: f64,
+    /// Rotation curve turnover radius in spaxels (`0.25..=32.0`).
+    pub v_rot_turn_spaxels: f64,
+    /// Intrinsic turbulent velocity dispersion `sigma_turb` in `km/s` (`5..=1000`).
+    pub sigma_turb_kms: f64,
+    /// Peak central integrated emission line surface brightness (`10^-18 erg s^-1 cm^-2 arcsec^-2`)
+    /// used when `features` is empty.
+    pub peak_surface_brightness: f64,
+    /// Continuum surface brightness density at disk center (`10^-18 erg s^-1 cm^-2 A^-1 arcsec^-2`).
+    /// Set `> 0` when modeling absorption features or emission + continuum.
+    pub continuum_sb: f64,
+    /// Optional list of general emission/absorption features. If empty, synthesizes the instrument's
+    /// default line with `peak_surface_brightness`.
+    pub features: Vec<SpectralFeatureSpec>,
+    /// Integration time in seconds (`10..=1e7`).
+    pub exposure_time_s: f64,
+    /// Whether to apply photon + detector read noise.
+    pub include_noise: bool,
+    /// Deterministic PRNG seed for noise realization.
+    pub seed: u64,
+    /// Circular aperture extraction radius in arcsec (defaults to `2.0 * spaxel_arcsec`).
+    pub aperture_radius_arcsec: Option<f64>,
+    /// Circular aperture center X offset in arcsec (default `0.0`).
+    pub aperture_center_x_arcsec: f64,
+    /// Circular aperture center Y offset in arcsec (default `0.0`).
+    pub aperture_center_y_arcsec: f64,
+    /// Whether to include the full flattened 3D cube in the response (default `false` to keep
+    /// HTTP payloads compact; moment maps and aperture spectrum are always returned).
+    pub include_cube: bool,
+}
+
+impl Default for SyntheticIfuRequest {
+    fn default() -> Self {
+        Self {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 20,
+            ny: 20,
+            n_wave: 64,
+            half_window_kms: 600.0,
+            spaxel_arcsec: None,
+            psf_fwhm_arcsec: None,
+            resolving_power: None,
+            scale_radius_spaxels: 4.0,
+            inclination_deg: 55.0,
+            position_angle_deg: 0.0,
+            v_rot_kms: 180.0,
+            v_rot_turn_spaxels: 2.5,
+            sigma_turb_kms: 45.0,
+            peak_surface_brightness: 25.0,
+            continuum_sb: 0.0,
+            features: Vec::new(),
+            exposure_time_s: 3600.0,
+            include_noise: true,
+            seed: 42,
+            aperture_radius_arcsec: None,
+            aperture_center_x_arcsec: 0.0,
+            aperture_center_y_arcsec: 0.0,
+            include_cube: false,
+        }
+    }
+}
+
+/// Extracted 1D circular-aperture spectrum from the synthetic IFU cube.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApertureSpectrum {
+    pub wavelength_a: Vec<f64>,
+    pub velocity_kms: Vec<f64>,
+    /// Integrated flux density summed across aperture spaxels
+    /// (`10^-18 erg s^-1 cm^-2 A^-1`).
+    pub flux: Vec<f64>,
+    /// 1-sigma propagated uncertainty per spectral channel
+    /// (`10^-18 erg s^-1 cm^-2 A^-1`).
+    pub flux_err: Vec<f64>,
+    pub aperture_radius_arcsec: f64,
+    pub aperture_center_x_arcsec: f64,
+    pub aperture_center_y_arcsec: f64,
+    pub n_spaxels: usize,
+    pub aperture_area_arcsec2: f64,
+    pub integrated_flux: f64,
+    pub peak_snr: f64,
+}
+
+/// 2D moment maps (`ny x nx` row-major) extracted from the synthesized cube.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MomentMaps {
+    pub nx: usize,
+    pub ny: usize,
+    /// Moment-0 integrated surface brightness (`10^-18 erg s^-1 cm^-2 arcsec^-2`).
+    pub moment0_sb: Vec<f64>,
+    /// Moment-1 flux-weighted line-of-sight velocity (`km/s`).
+    pub moment1_vel_kms: Vec<f64>,
+    /// Moment-2 flux-weighted velocity dispersion (`km/s`).
+    pub moment2_disp_kms: Vec<f64>,
+    /// Continuum-subtracted peak S/N per spaxel.
+    pub snr_map: Vec<f64>,
+}
+
+/// Flux conservation and pipeline diagnostic summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CubeFluxDiagnostics {
+    pub intrinsic_total_flux: f64,
+    pub post_lsf_total_flux: f64,
+    pub post_psf_total_flux: f64,
+    pub final_total_flux: f64,
+    /// Relative flux difference `|post_psf - intrinsic| / |intrinsic|` across LSF + PSF convolution.
+    pub convolution_flux_rel_err: f64,
+    pub d_lambda_a: f64,
+    pub lsf_sigma_a: f64,
+    pub psf_sigma_spaxels: f64,
+}
+
+/// Complete result returned by [`synthesize_ifu_cube`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyntheticIfuResult {
+    pub instrument: InstrumentMetadata,
+    pub redshift: f64,
+    pub primary_line_name: String,
+    pub primary_rest_wavelength_a: f64,
+    pub primary_obs_wavelength_a: f64,
+    pub nx: usize,
+    pub ny: usize,
+    pub n_wave: usize,
+    pub x_arcsec: Vec<f64>,
+    pub y_arcsec: Vec<f64>,
+    pub wavelength_a: Vec<f64>,
+    pub velocity_kms: Vec<f64>,
+    pub moments: MomentMaps,
+    pub aperture_spectrum: ApertureSpectrum,
+    pub diagnostics: CubeFluxDiagnostics,
+    /// Optional flattened 3D flux cube in `(iy * nx + ix) * n_wave + iw` order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cube_flux: Option<Vec<f64>>,
+}
+
+/// Deterministic SplitMix64 PRNG for reproducible photon + read noise.
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform float in `(0, 1)`.
+    fn next_uniform(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Standard normal `N(0, 1)` via Box-Muller transform.
+    fn next_normal(&mut self) -> f64 {
+        let u1 = self.next_uniform().max(1e-15);
+        let u2 = self.next_uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+
+    /// Sample an integer count from `Poisson(lambda)`.
+    ///
+    /// Uses Knuth's exact algorithm for `lambda < 64` (critical for low-count faint channels
+    /// where Poisson discreteness and skewness matter) and a rounded non-negative Gaussian
+    /// draw for `lambda >= 64`.
+    fn next_poisson(&mut self, lambda: f64) -> f64 {
+        if !lambda.is_finite() || lambda <= 0.0 {
+            return 0.0;
+        }
+        if lambda < 64.0 {
+            let threshold = (-lambda).exp();
+            let mut k = 0u64;
+            let mut prod = 1.0_f64;
+            loop {
+                k += 1;
+                prod *= self.next_uniform();
+                if prod <= threshold {
+                    return (k - 1) as f64;
+                }
+            }
+        } else {
+            (lambda + lambda.sqrt() * self.next_normal())
+                .round()
+                .max(0.0)
+        }
+    }
+}
+
+/// Complementary error function `erfc(x)` for `x >= 0` (Abramowitz & Stegun 7.1.26,
+/// max absolute error `< 1.5e-7`). Direct evaluation avoids catastrophic cancellation
+/// in Gaussian bin integrals far in the line wings.
+fn erfc_nonneg(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x > 26.0 {
+        return 0.0;
+    }
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    (poly * (-x * x).exp()).clamp(0.0, 1.0)
+}
+
+/// Exact fraction of a unit-area Gaussian `N(0, sigma^2)` falling inside `[x_lo, x_hi]`.
+fn gaussian_bin_fraction(x_lo: f64, x_hi: f64, sigma: f64) -> f64 {
+    if !sigma.is_finite() || sigma <= 0.0 || x_hi <= x_lo {
+        return 0.0;
+    }
+    let inv = 1.0 / (SQRT_2 * sigma);
+    let a = x_lo * inv;
+    let b = x_hi * inv;
+    let frac = if a >= 0.0 {
+        0.5 * (erfc_nonneg(a) - erfc_nonneg(b))
+    } else if b <= 0.0 {
+        0.5 * (erfc_nonneg(-b) - erfc_nonneg(-a))
+    } else {
+        1.0 - 0.5 * (erfc_nonneg(-a) + erfc_nonneg(b))
+    };
+    frac.max(0.0)
+}
+
+/// Half-sample reflecting boundary map (`-1 -> 0`, `-2 -> 1`, `n -> n-1`, `n+1 -> n-2`).
+///
+/// Periodic with period `2 * n`, making symmetric Gaussian convolution doubly-stochastic:
+/// total flux is conserved strictly (`sum(out) == sum(in)`) and flat continua remain exact.
+#[inline]
+fn reflect_half_sample(idx: isize, n: usize) -> usize {
+    let period = (2 * n) as isize;
+    let r = idx.rem_euclid(period) as usize;
+    if r < n {
+        r
+    } else {
+        2 * n - 1 - r
+    }
+}
+
+/// Build a normalized 1D discrete Gaussian kernel of half-width `ceil(4 * sigma)`.
+///
+/// Does not silently truncate broad kernels at 64 pixels; supports arbitrarily broad
+/// instrument LSFs/PSFs up to the maximum valid grid ratio.
+fn build_gaussian_kernel(sigma_pix: f64) -> Vec<f64> {
+    if !sigma_pix.is_finite() || sigma_pix <= 1e-6 {
+        return vec![1.0];
+    }
+    let radius = (4.0 * sigma_pix).ceil().clamp(1.0, 65_536.0) as usize;
+    let len = 2 * radius + 1;
+    let inv_2sig2 = 0.5 / (sigma_pix * sigma_pix);
+    let mut kernel = Vec::with_capacity(len);
+    let mut sum = 0.0;
+    for i in 0..len {
+        let d = (i as isize - radius as isize) as f64;
+        let w = (-d * d * inv_2sig2).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    if sum > 0.0 {
+        for w in &mut kernel {
+            *w /= sum;
+        }
+    }
+    kernel
+}
+
+/// Flux-conserving 1D Gaussian convolution via half-sample reflecting boundaries.
+///
+/// In the interior this is identical to standard discrete Gaussian convolution;
+/// at boundaries every unit of source flux is strictly conserved (`sum(out) == sum(in)`)
+/// and flat continua are preserved without edge pile-up. When the kernel radius exceeds
+/// the grid length `n`, weights are folded modulo `2 * n` so the result is exact in `O(n^2)`.
+fn convolve_1d_flux_conserving(input: &[f64], kernel: &[f64], out: &mut [f64]) {
+    let n = input.len();
+    out.fill(0.0);
+    if n == 0 {
+        return;
+    }
+    let radius = kernel.len() / 2;
+    if radius == 0 {
+        out.copy_from_slice(input);
+        return;
+    }
+    if radius < n {
+        for (i, &val) in input.iter().enumerate() {
+            if val == 0.0 {
+                continue;
+            }
+            let center = i as isize;
+            for (k_idx, &kw) in kernel.iter().enumerate() {
+                let offset = k_idx as isize - radius as isize;
+                let dst = reflect_half_sample(center + offset, n);
+                out[dst] += val * kw;
+            }
+        }
+    } else {
+        // Fold kernel modulo the 2*n reflection period for exact O(n^2) broad-kernel convolution.
+        let period = 2 * n;
+        let period_i = period as isize;
+        let mut folded = vec![0.0_f64; period];
+        for (k_idx, &kw) in kernel.iter().enumerate() {
+            let offset = k_idx as isize - radius as isize;
+            let m = offset.rem_euclid(period_i) as usize;
+            folded[m] += kw;
+        }
+        for (i, &val) in input.iter().enumerate() {
+            if val == 0.0 {
+                continue;
+            }
+            let center = i as isize;
+            for (m, &kw) in folded.iter().enumerate() {
+                if kw == 0.0 {
+                    continue;
+                }
+                let dst = reflect_half_sample(center + m as isize, n);
+                out[dst] += val * kw;
+            }
+        }
+    }
+}
+
+/// Validate request parameters and resolve effective instrument metadata and spectral features.
+fn validate_and_resolve(
+    req: &SyntheticIfuRequest,
+) -> Result<(InstrumentMetadata, Vec<SpectralFeatureSpec>, f64), String> {
+    if !(MIN_SPATIAL_PIXELS..=MAX_SPATIAL_PIXELS).contains(&req.nx) {
+        return Err(format!(
+            "nx must be in {}..={}, got {}",
+            MIN_SPATIAL_PIXELS, MAX_SPATIAL_PIXELS, req.nx
+        ));
+    }
+    if !(MIN_SPATIAL_PIXELS..=MAX_SPATIAL_PIXELS).contains(&req.ny) {
+        return Err(format!(
+            "ny must be in {}..={}, got {}",
+            MIN_SPATIAL_PIXELS, MAX_SPATIAL_PIXELS, req.ny
+        ));
+    }
+    if !(MIN_WAVE_CHANNELS..=MAX_WAVE_CHANNELS).contains(&req.n_wave) {
+        return Err(format!(
+            "n_wave must be in {}..={}, got {}",
+            MIN_WAVE_CHANNELS, MAX_WAVE_CHANNELS, req.n_wave
+        ));
+    }
+    if !req.redshift.is_finite() || !(0.0..=15.0).contains(&req.redshift) {
+        return Err(format!(
+            "redshift must be finite and in 0.0..=15.0, got {}",
+            req.redshift
+        ));
+    }
+    if !req.half_window_kms.is_finite() || !(50.0..=5000.0).contains(&req.half_window_kms) {
+        return Err(format!(
+            "half_window_kms must be finite and in 50.0..=5000.0, got {}",
+            req.half_window_kms
+        ));
+    }
+    if !req.scale_radius_spaxels.is_finite()
+        || !(0.5..=32.0).contains(&req.scale_radius_spaxels)
+    {
+        return Err(format!(
+            "scale_radius_spaxels must be finite and in 0.5..=32.0, got {}",
+            req.scale_radius_spaxels
+        ));
+    }
+    if !req.inclination_deg.is_finite() || !(0.0..=90.0).contains(&req.inclination_deg) {
+        return Err(format!(
+            "inclination_deg must be finite and in 0.0..=90.0, got {}",
+            req.inclination_deg
+        ));
+    }
+    if !req.position_angle_deg.is_finite() || !(-360.0..=360.0).contains(&req.position_angle_deg) {
+        return Err(format!(
+            "position_angle_deg must be finite and in -360.0..=360.0, got {}",
+            req.position_angle_deg
+        ));
+    }
+    if !req.v_rot_kms.is_finite() || !(0.0..=1000.0).contains(&req.v_rot_kms) {
+        return Err(format!(
+            "v_rot_kms must be finite and in 0.0..=1000.0, got {}",
+            req.v_rot_kms
+        ));
+    }
+    if !req.v_rot_turn_spaxels.is_finite() || !(0.25..=32.0).contains(&req.v_rot_turn_spaxels) {
+        return Err(format!(
+            "v_rot_turn_spaxels must be finite and in 0.25..=32.0, got {}",
+            req.v_rot_turn_spaxels
+        ));
+    }
+    if !req.sigma_turb_kms.is_finite() || !(5.0..=1000.0).contains(&req.sigma_turb_kms) {
+        return Err(format!(
+            "sigma_turb_kms must be finite and in 5.0..=1000.0, got {}",
+            req.sigma_turb_kms
+        ));
+    }
+    if !req.peak_surface_brightness.is_finite() || req.peak_surface_brightness < 0.0 {
+        return Err(format!(
+            "peak_surface_brightness must be finite and >= 0, got {}",
+            req.peak_surface_brightness
+        ));
+    }
+    if !req.continuum_sb.is_finite() || req.continuum_sb < 0.0 {
+        return Err(format!(
+            "continuum_sb must be finite and >= 0, got {}",
+            req.continuum_sb
+        ));
+    }
+    if !req.exposure_time_s.is_finite() || !(10.0..=1.0e7).contains(&req.exposure_time_s) {
+        return Err(format!(
+            "exposure_time_s must be finite and in 10.0..=1e7, got {}",
+            req.exposure_time_s
+        ));
+    }
+    if !req.aperture_center_x_arcsec.is_finite() || !req.aperture_center_y_arcsec.is_finite() {
+        return Err("aperture center coordinates must be finite".to_string());
+    }
+
+    let mut meta = req.instrument.metadata();
+    if let Some(spaxel) = req.spaxel_arcsec {
+        if !spaxel.is_finite() || !(0.01..=120.0).contains(&spaxel) {
+            return Err(format!(
+                "spaxel_arcsec override must be finite and in 0.01..=120.0, got {spaxel}"
+            ));
+        }
+        meta.spaxel_arcsec = spaxel;
+    }
+    if let Some(psf) = req.psf_fwhm_arcsec {
+        if !psf.is_finite() || !(0.0..=300.0).contains(&psf) {
+            return Err(format!(
+                "psf_fwhm_arcsec override must be finite and in 0.0..=300.0, got {psf}"
+            ));
+        }
+        meta.psf_fwhm_arcsec = psf;
+    }
+    if let Some(r_val) = req.resolving_power {
+        if !r_val.is_finite() || !(100.0..=100_000.0).contains(&r_val) {
+            return Err(format!(
+                "resolving_power override must be finite and in 100.0..=100000.0, got {r_val}"
+            ));
+        }
+        meta.resolving_power = r_val;
+        meta.lsf_fwhm_kms = C_KMS / r_val;
+    }
+
+    let aperture_r = req
+        .aperture_radius_arcsec
+        .unwrap_or(2.0 * meta.spaxel_arcsec);
+    if !aperture_r.is_finite() || aperture_r <= 0.0 {
+        return Err(format!(
+            "aperture_radius_arcsec must be finite and > 0, got {aperture_r}"
+        ));
+    }
+
+    if req.features.len() > MAX_LINES {
+        return Err(format!(
+            "at most {MAX_LINES} spectral features are supported, got {}",
+            req.features.len()
+        ));
+    }
+
+    let features = if req.features.is_empty() {
+        if req.peak_surface_brightness <= 0.0 && req.continuum_sb <= 0.0 {
+            return Err(
+                "peak_surface_brightness or continuum_sb must be > 0 when features is empty"
+                    .to_string(),
+            );
+        }
+        vec![SpectralFeatureSpec {
+            name: meta.default_line_name.clone(),
+            rest_wavelength_a: meta.default_line_rest_a,
+            amplitude: req.peak_surface_brightness,
+            is_absorption: false,
+            intrinsic_sigma_kms: None,
+        }]
+    } else {
+        for feat in &req.features {
+            if feat.name.trim().is_empty() {
+                return Err("spectral feature name must not be empty".to_string());
+            }
+            if !feat.rest_wavelength_a.is_finite() || feat.rest_wavelength_a <= 0.0 {
+                return Err(format!(
+                    "feature '{}' rest_wavelength_a must be finite and > 0",
+                    feat.name
+                ));
+            }
+            if !feat.amplitude.is_finite() || feat.amplitude < 0.0 {
+                return Err(format!(
+                    "feature '{}' amplitude must be finite and >= 0",
+                    feat.name
+                ));
+            }
+            if let Some(sig) = feat.intrinsic_sigma_kms {
+                if !sig.is_finite() || !(1.0..=2000.0).contains(&sig) {
+                    return Err(format!(
+                        "feature '{}' intrinsic_sigma_kms must be finite and in 1.0..=2000.0",
+                        feat.name
+                    ));
+                }
+            }
+        }
+        req.features.clone()
+    };
+
+    // Verify primary line observed wavelength lies within instrument bandpass.
+    let primary_obs_a = features[0].rest_wavelength_a * (1.0 + req.redshift);
+    if primary_obs_a < meta.wavelength_min_a || primary_obs_a > meta.wavelength_max_a {
+        return Err(format!(
+            "primary line '{}' observed wavelength {:.2} A at z={:.3} is outside {} bandpass [{:.2}, {:.2}] A",
+            features[0].name,
+            primary_obs_a,
+            req.redshift,
+            meta.display_name,
+            meta.wavelength_min_a,
+            meta.wavelength_max_a
+        ));
+    }
+
+    // XRISM/Resolve is an X-ray microcalorimeter with approximately constant energy resolution
+    // (~5 eV FWHM across 0.3-12 keV), so its resolving power R = E / dE scales inversely with
+    // observed wavelength unless the caller explicitly specifies a resolving_power override.
+    if req.instrument == SyntheticIfuInstrument::XrismResolve && req.resolving_power.is_none() {
+        let photon_energy_ev = HC_EV_ANGSTROM / primary_obs_a;
+        let eff_r = (photon_energy_ev / XRISM_RESOLVE_FWHM_EV).max(1.0);
+        meta.resolving_power = eff_r;
+        meta.lsf_fwhm_kms = C_KMS / eff_r;
+    }
+
+    Ok((meta, features, aperture_r))
+}
+
+/// Synthesize a 3D `(nx, ny, n_wave)` multi-instrument IFU data cube and extract
+/// moment maps (M0, M1, M2) and a circular-aperture 1D spectrum.
+pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResult, String> {
+    let (meta, features, aperture_r) = validate_and_resolve(req)?;
+
+    let nx = req.nx;
+    let ny = req.ny;
+    let nw = req.n_wave;
+    let n_spax = nx * ny;
+    let spaxel_arcsec = meta.spaxel_arcsec;
+    let spaxel_area = spaxel_arcsec * spaxel_arcsec;
+
+    let primary_rest_a = features[0].rest_wavelength_a;
+    let primary_obs_a = primary_rest_a * (1.0 + req.redshift);
+
+    // Uniform wavelength grid spanning [-half_window_kms, +half_window_kms] around primary_obs_a.
+    let half_dlambda = primary_obs_a * (req.half_window_kms / C_KMS);
+    let d_lambda_a = (2.0 * half_dlambda) / ((nw - 1) as f64);
+    let mut wavelength_a = Vec::with_capacity(nw);
+    let mut velocity_kms = Vec::with_capacity(nw);
+    for iw in 0..nw {
+        let lam = (primary_obs_a - half_dlambda) + (iw as f64) * d_lambda_a;
+        let vel = C_KMS * (lam - primary_obs_a) / primary_obs_a;
+        wavelength_a.push(lam);
+        velocity_kms.push(vel);
+    }
+
+    // Spatial coordinates centered at (0, 0).
+    let cx = 0.5 * ((nx - 1) as f64);
+    let cy = 0.5 * ((ny - 1) as f64);
+    let x_arcsec: Vec<f64> = (0..nx)
+        .map(|ix| ((ix as f64) - cx) * spaxel_arcsec)
+        .collect();
+    let y_arcsec: Vec<f64> = (0..ny)
+        .map(|iy| ((iy as f64) - cy) * spaxel_arcsec)
+        .collect();
+
+    let inc_rad = req.inclination_deg.to_radians();
+    let sin_i = inc_rad.sin();
+    let cos_i_eff = inc_rad.cos().max(0.15);
+    let pa_rad = req.position_angle_deg.to_radians();
+    let cos_pa = pa_rad.cos();
+    let sin_pa = pa_rad.sin();
+
+    // Stage 1: Synthesize intrinsic 3D cube (flux density per Angstrom per arcsec^2).
+    let mut cube = vec![0.0_f64; n_spax * nw];
+    let mut intrinsic_continuum = vec![0.0_f64; n_spax];
+
+    for iy in 0..ny {
+        let dy_pix = (iy as f64) - cy;
+        for ix in 0..nx {
+            let dx_pix = (ix as f64) - cx;
+            // Rotate into kinematic disk frame.
+            let x_d = dx_pix * cos_pa + dy_pix * sin_pa;
+            let y_d = -dx_pix * sin_pa + dy_pix * cos_pa;
+            let r_d = x_d.hypot(y_d / cos_i_eff);
+
+            let sb_weight = (-r_d / req.scale_radius_spaxels).exp();
+            let cont_val = if req.continuum_sb > 0.0 {
+                req.continuum_sb * (-r_d / (1.5 * req.scale_radius_spaxels)).exp()
+            } else {
+                0.0
+            };
+
+            let spax_idx = iy * nx + ix;
+            intrinsic_continuum[spax_idx] = cont_val;
+
+            // Rotating disk line-of-sight velocity.
+            let v_los = if r_d > 1e-9 {
+                req.v_rot_kms * sin_i * (x_d / r_d) * (r_d / req.v_rot_turn_spaxels).tanh()
+            } else {
+                0.0
+            };
+
+            let base = spax_idx * nw;
+            for iw in 0..nw {
+                cube[base + iw] = cont_val;
+            }
+
+            // Apply absorption features first (attenuating the continuum).
+            for feat in features.iter().filter(|f| f.is_absorption) {
+                let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
+                let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
+                let lam_shifted = lam_line_obs * (1.0 + v_los / C_KMS);
+                let sig_a = lam_line_obs * (sig_kms / C_KMS);
+                if sig_a <= 0.0 || feat.amplitude <= 0.0 {
+                    continue;
+                }
+                let inv_2sig2 = 0.5 / (sig_a * sig_a);
+                for iw in 0..nw {
+                    let dl = wavelength_a[iw] - lam_shifted;
+                    let tau = feat.amplitude * (-dl * dl * inv_2sig2).exp();
+                    cube[base + iw] *= (-tau).exp();
+                }
+            }
+
+            // Add emission features via exact bin-integrated Gaussian flux fractions so
+            // in-window lines conserve flux accurately while truncated/off-window lines
+            // retain only the true fraction inside the spectral window.
+            let half_dl = 0.5 * d_lambda_a;
+            for feat in features.iter().filter(|f| !f.is_absorption) {
+                let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
+                let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
+                let lam_shifted = lam_line_obs * (1.0 + v_los / C_KMS);
+                let sig_a = lam_line_obs * (sig_kms / C_KMS);
+                let target_sb = feat.amplitude * sb_weight;
+                if sig_a <= 0.0 || target_sb <= 0.0 {
+                    continue;
+                }
+                for (iw, &lam) in wavelength_a.iter().enumerate() {
+                    let frac = gaussian_bin_fraction(
+                        lam - half_dl - lam_shifted,
+                        lam + half_dl - lam_shifted,
+                        sig_a,
+                    );
+                    cube[base + iw] += (target_sb * frac) / d_lambda_a;
+                }
+            }
+        }
+    }
+
+    let sum_cube_flux = |c: &[f64]| -> f64 { c.iter().sum::<f64>() * d_lambda_a * spaxel_area };
+    let intrinsic_total_flux = sum_cube_flux(&cube);
+
+    // Stage 2: Flux-conserving 1D Gaussian LSF convolution along wavelength.
+    let lsf_fwhm_a = primary_obs_a / meta.resolving_power;
+    let lsf_sigma_a = lsf_fwhm_a * FWHM_TO_SIGMA;
+    let lsf_sigma_pix = lsf_sigma_a / d_lambda_a;
+    let lsf_kernel = build_gaussian_kernel(lsf_sigma_pix);
+    let mut wave_buf = vec![0.0_f64; nw];
+    for spax_idx in 0..n_spax {
+        let base = spax_idx * nw;
+        convolve_1d_flux_conserving(&cube[base..base + nw], &lsf_kernel, &mut wave_buf);
+        cube[base..base + nw].copy_from_slice(&wave_buf);
+    }
+    let post_lsf_total_flux = sum_cube_flux(&cube);
+
+    // Stage 3: Flux-conserving separable 2D Gaussian PSF convolution across (x, y).
+    let psf_sigma_spaxels = (meta.psf_fwhm_arcsec * FWHM_TO_SIGMA) / spaxel_arcsec;
+    let psf_kernel = build_gaussian_kernel(psf_sigma_spaxels);
+    let mut row_in = vec![0.0_f64; nx];
+    let mut row_out = vec![0.0_f64; nx];
+    let mut col_in = vec![0.0_f64; ny];
+    let mut col_out = vec![0.0_f64; ny];
+
+    for iw in 0..nw {
+        // Convolve along X for each row.
+        for iy in 0..ny {
+            for ix in 0..nx {
+                row_in[ix] = cube[(iy * nx + ix) * nw + iw];
+            }
+            convolve_1d_flux_conserving(&row_in, &psf_kernel, &mut row_out);
+            for ix in 0..nx {
+                cube[(iy * nx + ix) * nw + iw] = row_out[ix];
+            }
+        }
+        // Convolve along Y for each column.
+        for ix in 0..nx {
+            for iy in 0..ny {
+                col_in[iy] = cube[(iy * nx + ix) * nw + iw];
+            }
+            convolve_1d_flux_conserving(&col_in, &psf_kernel, &mut col_out);
+            for iy in 0..ny {
+                cube[(iy * nx + ix) * nw + iw] = col_out[iy];
+            }
+        }
+    }
+    let post_psf_total_flux = sum_cube_flux(&cube);
+
+    // Also convolve continuum map with the same PSF for accurate continuum baseline tracking.
+    let mut cont_psf = intrinsic_continuum.clone();
+    if req.continuum_sb > 0.0 {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                row_in[ix] = cont_psf[iy * nx + ix];
+            }
+            convolve_1d_flux_conserving(&row_in, &psf_kernel, &mut row_out);
+            for ix in 0..nx {
+                cont_psf[iy * nx + ix] = row_out[ix];
+            }
+        }
+        for ix in 0..nx {
+            for iy in 0..ny {
+                col_in[iy] = cont_psf[iy * nx + ix];
+            }
+            convolve_1d_flux_conserving(&col_in, &psf_kernel, &mut col_out);
+            for iy in 0..ny {
+                cont_psf[iy * nx + ix] = col_out[iy];
+            }
+        }
+    }
+
+    // Stage 4: Photon (Poisson) + sky + detector read noise.
+    let mut noise_sigma_cube = vec![0.0_f64; n_spax * nw];
+    let exp_hr = req.exposure_time_s / 3600.0;
+    let sky_sigma = meta.sensitivity_1e18_cgs / exp_hr.sqrt();
+    let gain_t = (meta.gain_e_per_flux_s * req.exposure_time_s).max(1e-9);
+    let read_sigma = meta.read_noise_e / gain_t;
+    let bg_sigma = (sky_sigma * sky_sigma + read_sigma * read_sigma).sqrt();
+    let mut rng = SplitMix64::new(req.seed);
+
+    for idx in 0..cube.len() {
+        let signal = cube[idx].max(0.0);
+        let photon_var = signal / gain_t;
+        let sigma = (photon_var + bg_sigma * bg_sigma).sqrt();
+        noise_sigma_cube[idx] = sigma;
+        if req.include_noise {
+            let mean_counts = signal * gain_t;
+            let sampled_counts = rng.next_poisson(mean_counts);
+            let source_flux = sampled_counts / gain_t;
+            cube[idx] = source_flux + bg_sigma * rng.next_normal();
+        }
+    }
+    let final_total_flux = sum_cube_flux(&cube);
+
+    // Stage 5: Extract 2D Moment-0, Moment-1, Moment-2, and Peak S/N maps.
+    let mut moment0_sb = vec![0.0_f64; n_spax];
+    let mut moment1_vel_kms = vec![0.0_f64; n_spax];
+    let mut moment2_disp_kms = vec![0.0_f64; n_spax];
+    let mut snr_map = vec![0.0_f64; n_spax];
+
+    let has_absorption_only = features.iter().all(|f| f.is_absorption);
+
+    for spax_idx in 0..n_spax {
+        let base = spax_idx * nw;
+        let cont_base = cont_psf[spax_idx];
+
+        let mut m0 = 0.0;
+        let mut weight_sum = 0.0;
+        let mut weighted_v = 0.0;
+        let mut peak_snr = 0.0_f64;
+
+        for iw in 0..nw {
+            let sig = if has_absorption_only {
+                // Positive absorption signal: continuum - observed flux
+                cont_base - cube[base + iw]
+            } else {
+                cube[base + iw] - cont_base
+            };
+            m0 += sig * d_lambda_a;
+            let w = sig.max(0.0);
+            weight_sum += w;
+            weighted_v += w * velocity_kms[iw];
+            let err = noise_sigma_cube[base + iw];
+            if err > 0.0 {
+                peak_snr = peak_snr.max(sig / err);
+            }
+        }
+
+        moment0_sb[spax_idx] = m0;
+        snr_map[spax_idx] = peak_snr;
+
+        if weight_sum > 1e-12 {
+            let v1 = weighted_v / weight_sum;
+            let mut weighted_v2 = 0.0;
+            for iw in 0..nw {
+                let sig = if has_absorption_only {
+                    cont_base - cube[base + iw]
+                } else {
+                    cube[base + iw] - cont_base
+                };
+                let w = sig.max(0.0);
+                let dv = velocity_kms[iw] - v1;
+                weighted_v2 += w * dv * dv;
+            }
+            moment1_vel_kms[spax_idx] = v1;
+            moment2_disp_kms[spax_idx] = (weighted_v2 / weight_sum).max(0.0).sqrt();
+        }
+    }
+
+    // Stage 6: Extract circular aperture 1D spectrum.
+    let mut ap_flux = vec![0.0_f64; nw];
+    let mut ap_var = vec![0.0_f64; nw];
+    let mut n_ap_spaxels = 0usize;
+    let r2_max = aperture_r * aperture_r;
+
+    for (iy, &y_val) in y_arcsec.iter().enumerate() {
+        let dy = y_val - req.aperture_center_y_arcsec;
+        for (ix, &x_val) in x_arcsec.iter().enumerate() {
+            let dx = x_val - req.aperture_center_x_arcsec;
+            if dx * dx + dy * dy <= r2_max {
+                n_ap_spaxels += 1;
+                let base = (iy * nx + ix) * nw;
+                for iw in 0..nw {
+                    ap_flux[iw] += cube[base + iw] * spaxel_area;
+                    let e = noise_sigma_cube[base + iw] * spaxel_area;
+                    ap_var[iw] += e * e;
+                }
+            }
+        }
+    }
+
+    // Fallback to nearest central spaxel if aperture radius is smaller than half a spaxel.
+    if n_ap_spaxels == 0 {
+        let mut best_spax = 0usize;
+        let mut best_r2 = f64::INFINITY;
+        for (iy, &y_val) in y_arcsec.iter().enumerate() {
+            let dy = y_val - req.aperture_center_y_arcsec;
+            for (ix, &x_val) in x_arcsec.iter().enumerate() {
+                let dx = x_val - req.aperture_center_x_arcsec;
+                let r2 = dx * dx + dy * dy;
+                if r2 < best_r2 {
+                    best_r2 = r2;
+                    best_spax = iy * nx + ix;
+                }
+            }
+        }
+        n_ap_spaxels = 1;
+        let base = best_spax * nw;
+        for iw in 0..nw {
+            ap_flux[iw] = cube[base + iw] * spaxel_area;
+            let e = noise_sigma_cube[base + iw] * spaxel_area;
+            ap_var[iw] = e * e;
+        }
+    }
+
+    let ap_flux_err: Vec<f64> = ap_var.iter().map(|v| v.sqrt()).collect();
+    let integrated_flux = ap_flux.iter().sum::<f64>() * d_lambda_a;
+    let ap_peak_snr = ap_flux
+        .iter()
+        .zip(ap_flux_err.iter())
+        .map(|(&f, &e)| if e > 0.0 { f.abs() / e } else { 0.0 })
+        .fold(0.0_f64, f64::max);
+
+    let convolution_flux_rel_err = if intrinsic_total_flux.abs() > 1e-15 {
+        (post_psf_total_flux - intrinsic_total_flux).abs() / intrinsic_total_flux.abs()
+    } else {
+        0.0
+    };
+
+    Ok(SyntheticIfuResult {
+        instrument: meta,
+        redshift: req.redshift,
+        primary_line_name: features[0].name.clone(),
+        primary_rest_wavelength_a: primary_rest_a,
+        primary_obs_wavelength_a: primary_obs_a,
+        nx,
+        ny,
+        n_wave: nw,
+        x_arcsec,
+        y_arcsec,
+        wavelength_a: wavelength_a.clone(),
+        velocity_kms: velocity_kms.clone(),
+        moments: MomentMaps {
+            nx,
+            ny,
+            moment0_sb,
+            moment1_vel_kms,
+            moment2_disp_kms,
+            snr_map,
+        },
+        aperture_spectrum: ApertureSpectrum {
+            wavelength_a,
+            velocity_kms,
+            flux: ap_flux,
+            flux_err: ap_flux_err,
+            aperture_radius_arcsec: aperture_r,
+            aperture_center_x_arcsec: req.aperture_center_x_arcsec,
+            aperture_center_y_arcsec: req.aperture_center_y_arcsec,
+            n_spaxels: n_ap_spaxels,
+            aperture_area_arcsec2: (n_ap_spaxels as f64) * spaxel_area,
+            integrated_flux,
+            peak_snr: ap_peak_snr,
+        },
+        diagnostics: CubeFluxDiagnostics {
+            intrinsic_total_flux,
+            post_lsf_total_flux,
+            post_psf_total_flux,
+            final_total_flux,
+            convolution_flux_rel_err,
+            d_lambda_a,
+            lsf_sigma_a,
+            psf_sigma_spaxels,
+        },
+        cube_flux: if req.include_cube { Some(cube) } else { None },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instrument_presets_have_literature_accurate_parameters() {
+        let presets = get_synthetic_ifu_instruments();
+        assert_eq!(presets.len(), 4);
+
+        let muse = SyntheticIfuInstrument::MuseWfm.metadata();
+        assert!((muse.wavelength_min_a - 4650.0).abs() < 1e-6);
+        assert!((muse.wavelength_max_a - 9300.0).abs() < 1e-6);
+        assert!((muse.resolving_power - 3000.0).abs() < 1e-6);
+        assert!((muse.spaxel_arcsec - 0.20).abs() < 1e-6);
+        assert!((muse.psf_fwhm_arcsec - 0.65).abs() < 1e-6);
+
+        let kcwi = SyntheticIfuInstrument::KcwiBlueMedium.metadata();
+        assert!((kcwi.wavelength_min_a - 3500.0).abs() < 1e-6);
+        assert!((kcwi.wavelength_max_a - 5600.0).abs() < 1e-6);
+        assert!((kcwi.resolving_power - 4000.0).abs() < 1e-6);
+        assert!((kcwi.spaxel_arcsec - 0.29).abs() < 1e-6);
+
+        let jwst = SyntheticIfuInstrument::JwstNirspecIfu.metadata();
+        assert!((jwst.wavelength_min_a - 6000.0).abs() < 1e-6);
+        assert!((jwst.wavelength_max_a - 53_000.0).abs() < 1e-6);
+        assert!((jwst.resolving_power - 2700.0).abs() < 1e-6);
+        assert!((jwst.spaxel_arcsec - 0.10).abs() < 1e-6);
+
+        let xrism = SyntheticIfuInstrument::XrismResolve.metadata();
+        assert!(xrism.wavelength_min_a < 1.1 && xrism.wavelength_max_a > 40.0);
+        assert!((xrism.resolving_power - 1340.0).abs() < 1e-6);
+        assert!((xrism.spaxel_arcsec - 30.0).abs() < 1e-6);
+        assert!((xrism.read_noise_e - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn flux_is_conserved_across_lsf_and_psf_convolution_for_all_instruments() {
+        for instrument in SyntheticIfuInstrument::ALL {
+            let req = SyntheticIfuRequest {
+                instrument,
+                redshift: 0.05,
+                nx: 16,
+                ny: 16,
+                n_wave: 64,
+                include_noise: false,
+                ..Default::default()
+            };
+            let res = synthesize_ifu_cube(&req).expect("synthesis should succeed");
+            assert!(res.diagnostics.intrinsic_total_flux > 0.0);
+            let lsf_rel = (res.diagnostics.post_lsf_total_flux
+                - res.diagnostics.intrinsic_total_flux)
+                .abs()
+                / res.diagnostics.intrinsic_total_flux;
+            let psf_rel = res.diagnostics.convolution_flux_rel_err;
+            assert!(
+                lsf_rel < 1e-11,
+                "{:?} LSF flux conservation error too large: {lsf_rel}",
+                instrument
+            );
+            assert!(
+                psf_rel < 1e-11,
+                "{:?} PSF+LSF flux conservation error too large: {psf_rel}",
+                instrument
+            );
+            assert!(
+                (res.diagnostics.final_total_flux - res.diagnostics.intrinsic_total_flux).abs()
+                    / res.diagnostics.intrinsic_total_flux
+                    < 1e-11
+            );
+        }
+    }
+
+    #[test]
+    fn moment1_recovers_known_velocity_gradient() {
+        // High spatial resolution, zero PSF blurring, no noise -> exact velocity gradient recovery.
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::JwstNirspecIfu,
+            redshift: 0.1,
+            nx: 21,
+            ny: 21,
+            n_wave: 96,
+            half_window_kms: 700.0,
+            psf_fwhm_arcsec: Some(0.0),
+            inclination_deg: 60.0,
+            position_angle_deg: 0.0,
+            v_rot_kms: 220.0,
+            v_rot_turn_spaxels: 2.0,
+            sigma_turb_kms: 40.0,
+            include_noise: false,
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("synthesis should succeed");
+        let cy = res.ny / 2;
+        let cx = res.nx / 2;
+
+        let v_center = res.moments.moment1_vel_kms[cy * res.nx + cx];
+        let v_east = res.moments.moment1_vel_kms[cy * res.nx + (res.nx - 2)];
+        let v_west = res.moments.moment1_vel_kms[cy * res.nx + 1];
+
+        // Expected asymptotic LOS velocity = v_rot * sin(60 deg) * tanh(9 / 2) ≈ 190.5 km/s
+        let expected_v = 220.0 * 60.0_f64.to_radians().sin() * (9.0_f64 / 2.0).tanh();
+
+        assert!(
+            v_center.abs() < 1.0,
+            "central moment-1 should be ~0 km/s, got {v_center}"
+        );
+        assert!(
+            (v_east - expected_v).abs() < 3.0,
+            "receding side moment-1 should match {expected_v:.1} km/s, got {v_east:.1}"
+        );
+        assert!(
+            (v_west + expected_v).abs() < 3.0,
+            "approaching side moment-1 should match -{expected_v:.1} km/s, got {v_west:.1}"
+        );
+        // Antisymmetry across the kinematic minor axis.
+        assert!((v_east + v_west).abs() < 1e-6);
+
+        // Moment-2 at center should reflect quadrature sum of sigma_turb and LSF sigma.
+        let lsf_sig_kms = res.instrument.lsf_fwhm_kms * FWHM_TO_SIGMA;
+        let expected_m2 = (40.0_f64.powi(2) + lsf_sig_kms.powi(2)).sqrt();
+        let m2_center = res.moments.moment2_disp_kms[cy * res.nx + cx];
+        assert!(
+            (m2_center - expected_m2).abs() < 4.0,
+            "moment-2 at center should match quadrature {expected_m2:.1} km/s, got {m2_center:.1}"
+        );
+    }
+
+    #[test]
+    fn absorption_feature_produces_dip_and_positive_moment0() {
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 12,
+            ny: 12,
+            n_wave: 64,
+            continuum_sb: 10.0,
+            include_noise: false,
+            features: vec![SpectralFeatureSpec {
+                name: "Na I D 5890".to_string(),
+                rest_wavelength_a: 5889.95,
+                amplitude: 1.5, // optical depth tau_0
+                is_absorption: true,
+                intrinsic_sigma_kms: Some(50.0),
+            }],
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("absorption cube should succeed");
+        let center_idx = (res.ny / 2) * res.nx + (res.nx / 2);
+        assert!(
+            res.moments.moment0_sb[center_idx] > 0.0,
+            "absorption moment-0 equivalent deficit should be positive"
+        );
+        // Aperture spectrum should show a dip at the center relative to the wings.
+        let spec = &res.aperture_spectrum.flux;
+        let edge_flux = 0.5 * (spec[0] + spec[spec.len() - 1]);
+        let min_flux = spec.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            min_flux < 0.7 * edge_flux,
+            "expected clear absorption trough: min={min_flux}, edge={edge_flux}"
+        );
+    }
+
+    #[test]
+    fn validates_invalid_parameters_and_bandpass() {
+        // Out-of-range spatial grid
+        let mut bad = SyntheticIfuRequest {
+            nx: 2,
+            ..Default::default()
+        };
+        assert!(synthesize_ifu_cube(&bad).is_err());
+
+        // Out-of-band redshift for MUSE H-alpha (6563 * (1 + 1.0) = 13126 A > 9300 A)
+        bad = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 1.0,
+            ..Default::default()
+        };
+        let err = synthesize_ifu_cube(&bad).unwrap_err();
+        assert!(err.contains("outside"), "unexpected error: {err}");
+
+        // Invalid resolving power override
+        bad = SyntheticIfuRequest {
+            resolving_power: Some(-500.0),
+            ..Default::default()
+        };
+        assert!(synthesize_ifu_cube(&bad).is_err());
+    }
+
+    #[test]
+    fn off_window_and_truncated_emission_lines_preserve_true_fraction() {
+        // 1. Secondary [N II] 6583.45 A is ~943 km/s away from H-alpha 6562.801 A,
+        // well outside a +/- 200 km/s window; it must not pile flux into the window edge.
+        let req_off = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 9,
+            ny: 9,
+            n_wave: 64,
+            half_window_kms: 200.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: 30.0,
+            include_noise: false,
+            features: vec![
+                SpectralFeatureSpec {
+                    name: "H-alpha 6563".to_string(),
+                    rest_wavelength_a: 6562.801,
+                    amplitude: 0.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+                SpectralFeatureSpec {
+                    name: "[N II] 6583".to_string(),
+                    rest_wavelength_a: 6583.45,
+                    amplitude: 50.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+            ],
+            ..Default::default()
+        };
+        let res_off = synthesize_ifu_cube(&req_off).expect("off-window feature should succeed");
+        let center_idx = (res_off.ny / 2) * res_off.nx + (res_off.nx / 2);
+        assert!(
+            res_off.moments.moment0_sb[center_idx] < 1e-4,
+            "off-window line must not renormalize into edge channels, got M0={}",
+            res_off.moments.moment0_sb[center_idx]
+        );
+
+        // 2. A line centered right at the +half_window_kms edge should retain ~50% of its SB.
+        let edge_rest_a = 6562.801 * (1.0 + 200.0 / C_KMS);
+        let req_half = SyntheticIfuRequest {
+            features: vec![
+                SpectralFeatureSpec {
+                    name: "H-alpha 6563".to_string(),
+                    rest_wavelength_a: 6562.801,
+                    amplitude: 0.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+                SpectralFeatureSpec {
+                    name: "Edge line".to_string(),
+                    rest_wavelength_a: edge_rest_a,
+                    amplitude: 20.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(30.0),
+                },
+            ],
+            ..req_off
+        };
+        let res_half = synthesize_ifu_cube(&req_half).expect("edge line should succeed");
+        let m0_half = res_half.moments.moment0_sb[center_idx];
+        assert!(
+            (m0_half - 10.0).abs() < 1.5,
+            "edge-centered line should retain ~50% (~10.0) of its SB, got {m0_half}"
+        );
+    }
+
+    #[test]
+    fn xrism_resolve_uses_constant_energy_resolution_across_bandpass() {
+        // Fe XXV w at z=0 (6.700 keV => R ≈ 1340)
+        let req_fe = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::XrismResolve,
+            redshift: 0.0,
+            nx: 8,
+            ny: 8,
+            n_wave: 48,
+            include_noise: false,
+            ..Default::default()
+        };
+        let res_fe = synthesize_ifu_cube(&req_fe).expect("XRISM Fe-K should succeed");
+        assert!(
+            (res_fe.instrument.resolving_power - 1340.0).abs() < 2.0,
+            "expected Fe-K R≈1340, got {}",
+            res_fe.instrument.resolving_power
+        );
+
+        // O VIII Ly-alpha at z=0 (18.969 A = 653.6 eV => R ≈ 130.7)
+        let req_o8 = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::XrismResolve,
+            redshift: 0.0,
+            nx: 8,
+            ny: 8,
+            n_wave: 64,
+            half_window_kms: 3000.0,
+            include_noise: false,
+            features: vec![SpectralFeatureSpec {
+                name: "O VIII Lya".to_string(),
+                rest_wavelength_a: 18.969,
+                amplitude: 15.0,
+                is_absorption: false,
+                intrinsic_sigma_kms: Some(100.0),
+            }],
+            ..Default::default()
+        };
+        let res_o8 = synthesize_ifu_cube(&req_o8).expect("XRISM O VIII should succeed");
+        let expected_r = (HC_EV_ANGSTROM / 18.969) / XRISM_RESOLVE_FWHM_EV;
+        assert!(
+            (res_o8.instrument.resolving_power - expected_r).abs() < 1.0,
+            "expected O VIII R≈{expected_r:.1}, got {}",
+            res_o8.instrument.resolving_power
+        );
+        assert!(
+            res_o8.instrument.lsf_fwhm_kms > 9.0 * res_fe.instrument.lsf_fwhm_kms,
+            "O VIII LSF FWHM should be ~10x broader in velocity than Fe-K"
+        );
+
+        // Explicit resolving_power override must still be respected.
+        let req_override = SyntheticIfuRequest {
+            resolving_power: Some(2000.0),
+            ..req_o8
+        };
+        let res_override = synthesize_ifu_cube(&req_override).expect("override should succeed");
+        assert!((res_override.instrument.resolving_power - 2000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn broad_lsf_kernel_is_not_truncated_and_preserves_flat_continuum() {
+        // MUSE with n_wave=256 and half_window_kms=50 => lsf_sigma_pix ≈ 108 (> 64).
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 8,
+            ny: 8,
+            n_wave: 256,
+            half_window_kms: 50.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: 10.0,
+            include_noise: false,
+            include_cube: true,
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("broad LSF synthesis should succeed");
+        assert!(res.diagnostics.convolution_flux_rel_err < 1e-11);
+        let lsf_sigma_pix = res.diagnostics.lsf_sigma_a / res.diagnostics.d_lambda_a;
+        assert!(lsf_sigma_pix > 100.0);
+
+        // Verify a flat continuum with zero line emission remains identically flat after LSF.
+        let req_flat = SyntheticIfuRequest {
+            peak_surface_brightness: 0.0,
+            continuum_sb: 12.0,
+            ..req
+        };
+        let res_flat = synthesize_ifu_cube(&req_flat).expect("flat continuum should succeed");
+        let cube = res_flat.cube_flux.as_ref().unwrap();
+        let center_idx = (res_flat.ny / 2) * res_flat.nx + (res_flat.nx / 2);
+        let slice = &cube[center_idx * res_flat.n_wave..(center_idx + 1) * res_flat.n_wave];
+        let first = slice[0];
+        assert!(first > 0.0);
+        for &val in slice {
+            assert!(
+                (val - first).abs() < 1e-11,
+                "flat continuum should not develop boundary ripple after LSF: {val} vs {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn poisson_photon_sampling_matches_faint_count_statistics() {
+        let mut rng = SplitMix64::new(12345);
+        let lambda = 2.0_f64;
+        let n = 20_000usize;
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+        let mut zeros = 0usize;
+        for _ in 0..n {
+            let k = rng.next_poisson(lambda);
+            assert!(k >= 0.0 && (k - k.round()).abs() < 1e-12);
+            if k == 0.0 {
+                zeros += 1;
+            }
+            sum += k;
+            sum_sq += k * k;
+        }
+        let mean = sum / (n as f64);
+        let var = (sum_sq / (n as f64)) - mean * mean;
+        let p_zero = (zeros as f64) / (n as f64);
+        let expected_p_zero = (-lambda).exp();
+        assert!((mean - lambda).abs() < 0.05, "mean={mean}");
+        assert!((var - lambda).abs() < 0.08, "var={var}");
+        assert!(
+            (p_zero - expected_p_zero).abs() < 0.015,
+            "p_zero={p_zero}, expected={expected_p_zero}"
+        );
+    }
+}

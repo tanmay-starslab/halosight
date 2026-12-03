@@ -148,8 +148,8 @@ test('HaloSight store defaults and Viewport3D bridge match CGM Atlas stellar par
   );
   assert.match(
     vpSrc,
-    /scheduleReload\(\)[\s\S]{0,900}this\.pendingStudioCamera = null;/,
-    'scheduleReload() must clear pendingStudioCamera so camera bookmarks do not leak across galaxy switches',
+    /scheduleReload\(\)[\s\S]{0,900}this\.pendingStudioCamera\s*=\s*\{\s*\.\.\.persistentCamera,\s*bookmark:\s*null\s*\};/,
+    'scheduleReload() must clear bookmark/reset on pendingStudioCamera so camera bookmarks do not leak across galaxy switches',
   );
   assert.match(
     vpSrc,

@@ -1,0 +1,161 @@
+//! HTTP API handlers for the Wave 87C Multi-Instrument Synthetic IFU Spectroscopy Data-Cube Engine.
+
+use axum::{http::StatusCode, response::IntoResponse, Json};
+use cgs_core::synthetic_ifu::{
+    get_synthetic_ifu_instruments, synthesize_ifu_cube, SyntheticIfuRequest,
+};
+
+/// `GET /api/science/synthetic-ifu/instruments` — list built-in IFU instrument presets
+/// (VLT/MUSE WFM, Keck/KCWI Blue Medium, JWST/NIRSpec IFU, XRISM/Resolve).
+pub async fn instruments_handler(req_headers: axum::http::HeaderMap) -> impl IntoResponse {
+    crate::json_cached_with_etag(
+        &req_headers,
+        &serde_json::json!({
+            "instruments": get_synthetic_ifu_instruments(),
+        }),
+        "public, max-age=3600",
+    )
+}
+
+/// `POST /api/science/synthetic-ifu` — synthesize a 3D `(x, y, lambda)` IFU data cube
+/// with Gaussian LSF + PSF convolution and photon/read noise, returning 2D moment maps
+/// (M0, M1, M2), circular aperture 1D spectrum, flux-conservation diagnostics, and
+/// instrument metadata.
+pub async fn synthesize_handler(Json(req): Json<SyntheticIfuRequest>) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || synthesize_ifu_cube(&req)).await {
+        Ok(Ok(res)) => match serde_json::to_value(res) {
+            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Failed to serialize synthetic IFU result: {err}")
+                })),
+            )
+                .into_response(),
+        },
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Synthetic IFU worker failed: {err}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn axum_synthetic_ifu_endpoint_contract_and_validation() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-synthetic-ifu-test-cache");
+        let app = build_router(state);
+
+        // 1. GET /api/science/synthetic-ifu/instruments
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/science/synthetic-ifu/instruments")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let instruments = json["instruments"].as_array().expect("instruments array");
+        assert_eq!(instruments.len(), 4);
+
+        // 2. POST /api/science/synthetic-ifu for each of the 4 instruments
+        for inst_id in [
+            "muse_wfm",
+            "kcwi_blue_medium",
+            "jwst_nirspec_ifu",
+            "xrism_resolve",
+        ] {
+            let payload = serde_json::json!({
+                "instrument": inst_id,
+                "redshift": 0.05,
+                "nx": 12,
+                "ny": 12,
+                "n_wave": 48,
+                "include_noise": false
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/science/synthetic-ifu")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed for {inst_id}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(out["instrument"]["id"].as_str().unwrap(), inst_id);
+            assert_eq!(out["moments"]["moment0_sb"].as_array().unwrap().len(), 144);
+            assert_eq!(
+                out["moments"]["moment1_vel_kms"].as_array().unwrap().len(),
+                144
+            );
+            assert_eq!(
+                out["moments"]["moment2_disp_kms"].as_array().unwrap().len(),
+                144
+            );
+            assert_eq!(
+                out["aperture_spectrum"]["wavelength_a"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                48
+            );
+            assert_eq!(
+                out["aperture_spectrum"]["flux"].as_array().unwrap().len(),
+                48
+            );
+            assert!(
+                out["diagnostics"]["convolution_flux_rel_err"]
+                    .as_f64()
+                    .unwrap()
+                    < 1e-10
+            );
+        }
+
+        // 3. POST /api/science/synthetic-ifu with out-of-band redshift -> 400
+        let bad = serde_json::json!({
+            "instrument": "muse_wfm",
+            "redshift": 2.0,
+            "nx": 12,
+            "ny": 12,
+            "n_wave": 48
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/science/synthetic-ifu")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}

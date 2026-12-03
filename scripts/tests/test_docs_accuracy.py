@@ -328,9 +328,19 @@ class TestDocsAccuracy(unittest.TestCase):
             for cdn in ("cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com", "fonts.googleapis.com"):
                 self.assertNotIn(cdn, content, f"External CDN '{cdn}' found in docs-site/{name}")
 
-        # Verify all 7 required documentation domains are present
+        # Verify all required documentation domains (including Wave 86A macOS & Offline-Pack guides) are present
+        self.assertNotRegex(index_html, r"\btitle=", "Raw HTML title= attribute found in docs-site/index.html")
         for marker in (
             "Getting Started",
+            "macos-desktop-install",
+            "./scripts/build-macos-dmg.sh",
+            "xattr -cr",
+            "offline-packs-lod",
+            "CGSPACK1",
+            ".cgs-pack",
+            "scripts/build_offline_preview_pack.py",
+            "cgs serve --snapshot demo-cgm",
+            "Hugging Face",
             "ASU Sol",
             "3D Render Studio",
             "2D Maps",

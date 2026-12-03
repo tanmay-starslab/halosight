@@ -641,7 +641,7 @@ async function create(app, opts = {}) {
       <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tip="Look across the mixing interface / stratified midplane (+z, F)">Normal (+z)</button><button type="button" class="v3c-btn" data-p="edge-on" data-tip="Look along the shear layer / ISM midplane (xy, E)">In-plane (xy)</button>
         <button type="button" class="v3c-btn" data-p="sightline" data-tip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tip="Default camera view (R)">Reset</button></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tip="Axis the orbit turns around"><option value="auto">auto</option><option value="spin">rotation axis</option><option value="major">major axis</option><option value="minor">minor axis</option></select></div>
-      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="1" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
+      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
       <div class="v3c-row v3c-proj-row" id="v3-proj-row"><span class="lab">camera</span><div class="v3c-proj-btns"><button type="button" class="v3c-btn" id="v3-proj-persp" data-v3d-proj="persp" aria-pressed="true" data-tip="Perspective camera projection">Persp</button><button type="button" class="v3c-btn" id="v3-proj-ortho" data-v3d-proj="ortho" aria-pressed="false" data-tip="Zero-parallax orthographic camera projection">Ortho</button></div></div>
       <div class="v3c-row" id="v3-fov-row"><label for="v3-fov">FOV</label><input id="v3-fov" data-v3d-fov type="range" min="15" max="90" step="1" value="${FOV}" data-tip="Perspective vertical field of view (15 to 90 degrees)"><output id="v3-fov-o" for="v3-fov">${FOV}°</output></div>
       <div class="v3c-row" id="v3-depth-near-row"><label for="v3-depth-near">near</label><input id="v3-depth-near" data-v3d-depth-near type="range" min="0" max="0.99" step="0.01" value="0" data-tip="Near depth-slab clip fraction along ray (0% to 99%)"><output id="v3-depth-near-o" for="v3-depth-near">0%</output></div>
@@ -844,7 +844,7 @@ vec3 starAt(vec3 p, int l) {`)
     const m = manifest?.levels?.L0?.r_mask_kpc;
     return m === null ? 1e9 : (Number.isFinite(m) && m > 0 ? m : (H0 === 400 ? 400 : 1e9));
   };
-  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uMask0.value = mask0();
+  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uMask0.value = mask0();
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
   const volMesh = new T.Mesh(new T.BoxGeometry(2 * half("L0"), 2 * half("L0"), 2 * half("L0")), RM.material);
   volMesh.matrixAutoUpdate = false; volMesh.matrix.makeBasis(Xv, Yv, Lv); volMesh.updateMatrixWorld(true); volMesh.renderOrder = 0; volMesh.frustumCulled = false;
@@ -1283,7 +1283,7 @@ vec3 starAt(vec3 p, int l) {`)
     return SLOT.gas.some(s => U[s].value === t) || SLOT.w.some(s => U[s].value === t) || SLOT.vel.some(s => U[s].value === t); };
   /* bind every resident level of the current field (and weights, stars) in the active 3-level sliding window; new bindings
      fade in over 300 ms, except the weights of a Weight switch (wInstant) or a sliding-window shift (winChanged) */
-  function bindAll(wInstant = false) {
+  function bindAll(wInstant = false, skipRender = false) {
     if (!manifest) return;
     const winIdx = calcWinIdx(), winChanged = winIdx !== curWinIdx; curWinIdx = winIdx;
     const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
@@ -1319,7 +1319,7 @@ vec3 starAt(vec3 p, int l) {`)
       if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
     }
     sWin.forEach((S, i) => { const c = manifest.stars?.cubes?.[S]; if (c) U["uStarRange" + i].value.set(c.vmin, c.vmax); });
-    applyTfMode(); syncTfCard(true); lodStatus(); aria(); render();
+    applyTfMode(); syncTfCard(true); lodStatus(); aria(); if (!skipRender) render();
   }
   function stepFades(now) {
     let active = false;
@@ -1411,6 +1411,8 @@ vec3 starAt(vec3 p, int l) {`)
   const onCtxLost = ev => {
     if (disposed) return;
     ev.preventDefault(); ctxLost = true; losses++;
+    if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
     try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
@@ -1738,7 +1740,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (canvas.getAttribute("aria-label") !== al) canvas.setAttribute("aria-label", al); }
 
   /* ---- render on demand: moving frames (adaptive 60->30->24 fps ladder) then progressive exact refine frames ---- */
-  let rq = false, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false;
+  let rq = false, rqId = 0, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
     movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
@@ -1748,20 +1750,21 @@ vec3 starAt(vec3 p, int l) {`)
     if (lastMoveRaf > 0) { const dt = now - lastMoveRaf; if (dt > 2 && dt < 250) syncMovingRung(movGov.push(dt)); }
     lastMoveRaf = now;
   }
-  function render() { accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
-    requestAnimationFrame(now => { rq = false; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
+  function render() { if (disposed) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
+    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
   /* tune2: progressive refine frames while the view is still (each blends 1/(k+1) into the accumulation target) */
-  function refineLater() { if (accT) return; accT = requestAnimationFrame(() => { accT = 0;
-    if (moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
+  function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
+    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
   function setPR(pr) { if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth || 600, stage.clientHeight || 400, false); }
-  function motion() { if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
+  function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { if (disposed) return; moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
   let studioParity = null;
   function draw(exact = true, acc = false) {
+    if (disposed) return;
     const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
-    if (manifest && species && calcWinIdx() !== curWinIdx) bindAll();
+    if (manifest && species && calcWinIdx() !== curWinIdx) bindAll(false, true);
     const th = docked === "thumb"; setPR(th ? PR : exact ? exactPR : Math.min(movingPR, exactPR));
     if (!acc) accK = 0;
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
@@ -1855,10 +1858,15 @@ vec3 starAt(vec3 p, int l) {`)
   controls.addEventListener("change", motion);
   let lastH = 0, endT = 0;
   controls.addEventListener("end", () => { const h = hVis(); if (Math.abs(h - lastH) / Math.max(h, 0.05) > 0.02) { lastH = h;
-    if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
+    if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (!disposed && manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
 
   /* moving-frame path (design §5.5): exact samples while moving if they reach 30 fps, else the hardware path */
-  let calPoll = 0;
+  let calPoll = 0, calQueries = [];
+  function clearCalQueries() {
+    const g = renderer.getContext?.();
+    if (g && calQueries.length) { for (const qy of calQueries) g.deleteQuery(qy); }
+    calQueries = [];
+  }
   function timeFrames(n, exact, movingExact) {
     const gl = renderer.getContext(), px = new Uint8Array(4), ts = [], keep = useMovingExact; useMovingExact = movingExact;
     for (let i = 0; i < n; i++) { const off = camera.position.clone().sub(controls.target).applyAxisAngle(camera.up, 2 * Math.PI / Math.max(n, 12));
@@ -1878,9 +1886,10 @@ vec3 starAt(vec3 p, int l) {`)
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
   function calibrate() {
-    if (docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
+    if (disposed || docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : ""); if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
     const bufPx = (stage.clientWidth || 600) * (stage.clientHeight || 400) * PR * PR, pr0 = exactPR;
     const p0 = camera.position.clone();
@@ -1909,8 +1918,9 @@ vec3 starAt(vec3 p, int l) {`)
       applyCalibration(median(mCpu), bufPx > 1.3e6 ? median(eCpu) : NaN, pr0, bufPx);
       draw(true);
       const allQ = [...mQueries, ...eQueries], tStart = performance.now();
+      calQueries = allQ;
       const poll = () => {
-        calPoll = 0; if (ctxLost || calibrated !== sig) { allQ.forEach(qy => gl.deleteQuery(qy)); return; }
+        calPoll = 0; if (disposed || ctxLost || calibrated !== sig) { clearCalQueries(); return; }
         const ready = allQ.every(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT_AVAILABLE));
         if (!ready && performance.now() - tStart < 500) { calPoll = requestAnimationFrame(poll); return; }
         const dis = gl.getParameter(tq.GPU_DISJOINT_EXT);
@@ -1919,7 +1929,7 @@ vec3 starAt(vec3 p, int l) {`)
           const te = eQueries.length ? median(eQueries.map(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT) / 1e6)) : NaN;
           if (tm > 0) { applyCalibration(tm, te, pr0, bufPx); if (!moving && !spinRaf) draw(true); }
         }
-        allQ.forEach(qy => gl.deleteQuery(qy));
+        clearCalQueries();
       };
       calPoll = requestAnimationFrame(poll);
       return;
@@ -2316,6 +2326,7 @@ vec3 starAt(vec3 p, int l) {`)
     const next = (m === "ortho" || m === "orthographic") ? "ortho" : "persp";
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     if (next !== projMode) {
+      anim++;
       const hv = hVis();
       if (next === "ortho") {
         orthoCam.position.copy(perspCam.position); orthoCam.up.copy(perspCam.up).normalize();
@@ -2398,7 +2409,7 @@ vec3 starAt(vec3 p, int l) {`)
   q("#v3-pivot").addEventListener("click", () => { recentre(); canvas.focus({preventScroll: true}); });
   q("#v3-orbit").addEventListener("click", () => { sfx(fullOrbit ? "pause" : "play"); setOrbit(!fullOrbit); });
   q("#v3-orbit-axis").addEventListener("change", ev => { orbitAxis = ["auto", "spin", "major", "minor"].includes(ev.target.value) ? ev.target.value : "auto"; orbitAxisNow = null; orbitTip(); });
-  q("#v3-orbit-speed").addEventListener("input", ev => { orbitDeg = Math.max(1, Math.min(45, +ev.target.value || 20)); q("#v3-orbit-speed-o").textContent = orbitDeg + "°/s"; });
+  q("#v3-orbit-speed").addEventListener("input", ev => { const raw = Number(ev.target.value), mag = Math.max(0, Math.min(45, Number.isFinite(raw) ? raw : 20)); orbitDeg = orbitDeg < 0 ? -mag : mag; q("#v3-orbit-speed-o").textContent = Math.round(mag) + "°/s"; });
   /* owner 2026-11-14: zooming, panning or turning the view no longer stops the orbit; only the stop button (or O) does */
   q("#v3-pv-gal").addEventListener("click", recentre);
   q("#v3-pv-ray").addEventListener("click", pivotToRay);
@@ -2466,6 +2477,7 @@ vec3 starAt(vec3 p, int l) {`)
   async function applySceneSnapshot(snap = {}) {
     if (!snap || typeof snap !== "object") return false;
     if (snap.species && canShow(snap.species)) await setSpecies(snap.species);
+    if (disposed) return false;
     if (snap.emissionLine) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
@@ -2477,6 +2489,7 @@ vec3 starAt(vec3 p, int l) {`)
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
+    anim++;
     if (Array.isArray(snap.pivot) && snap.pivot.length === 3) {
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
@@ -2577,10 +2590,11 @@ vec3 starAt(vec3 p, int l) {`)
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setEmissionLine, getEmissionLine: () => emisLine, setStars: studioParity.setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
     dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
+      if (rqId) cancelAnimationFrame(rqId); rqId = 0; rq = false; clearTimeout(endT); endT = 0;
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
-      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0;
+      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0; clearCalQueries();
       if (fallbackFs) toggleFullscreen(false); else if (fsEl() === el) document.exitFullscreen?.().catch(() => {});
       try { dprMq?.removeEventListener("change", onDpr); } catch { /* ignore */ }
       if (smoothW) { smoothW.terminate(); smoothW = null; for (const [, p] of smoothP) p[1](new Error("viewer disposed")); smoothP.clear(); }
@@ -2669,7 +2683,7 @@ vec3 starAt(vec3 p, int l) {`)
   const ORBIT_TIPS = {auto: "Slowly turn the galaxy: tilt it if face-on, else spin it", spin: "Slowly spin the galaxy around its rotation axis",
     major: "Slowly tilt the galaxy around its major axis", minor: "Slowly rock the galaxy around its minor axis"};
   function orbitTip() { const b = q("#v3-orbit"); if (b) b.dataset.tip = fullOrbit ? "Stop the orbit" : ORBIT_TIPS[orbitAxis] || ORBIT_TIPS.auto; }
-  function setOrbit(on) { fullOrbit = !!on; orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
+  function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
   function spinKick() {
@@ -2720,7 +2734,8 @@ vec3 starAt(vec3 p, int l) {`)
   }
   function _attachThumb(host, o = {}) {
     if (!host) throw new Error("mountThumb: no host element");
-    if (thumbHost && thumbHost !== host) { if (thumbClick) thumbHost.removeEventListener("click", thumbClick); io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
+    if (thumbHost && thumbClick) { thumbHost.removeEventListener("click", thumbClick); thumbClick = null; }
+    if (thumbHost && thumbHost !== host) { io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
     thumbHost = host; thumbSpin = o.spin !== false; io?.observe(host); el.classList.toggle("v3d-notags", o.tags === false);
     if (typeof o.onOpen === "function") { thumbClick = ev => { ev.preventDefault(); o.onOpen(); }; host.addEventListener("click", thumbClick); }
     if (!docked || (docked === "full" && !onScreen("full") && shown(host))) dock("thumb");
