@@ -147,7 +147,8 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
   const unified3dSrc = readFileSync(resolve(REPO_ROOT, 'portals/unified3d/index.html'), 'utf8');
   const viewportSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/Viewport3D.ts'), 'utf8');
   const explorerHudSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/ExplorerHud.ts'), 'utf8');
-  const studioCssSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/styles/studio.css'), 'utf8');
+  const explorerHudCssSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/styles/explorer-hud.css'), 'utf8');
+  const handsFreeCardCssSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/styles/hands-free-card.css'), 'utf8');
 
   test('Fix 1: embedded Studio mode suppresses iframe .v3d-lod-hud so strictly ONE LOD HUD is visible', () => {
     assert.ok(
@@ -191,7 +192,7 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
     const lodHudRule = extractCssRule(viewportSrc, '.cgs-lod-hud');
     const loadingChipRule = extractCssRule(viewportSrc, '.v3d-loading-chip');
     const camPresetRule = extractCssRule(viewportSrc, '.cgs-cam-preset-pill');
-    const hfCardRule = extractCssRule(studioCssSrc, '.cgs-hf-card');
+    const hfCardRule = extractCssRule(handsFreeCardCssSrc, '.cgs-hf-card');
 
     // Bottom-left is strictly Scale Bar ONLY
     assert.ok(parsePx(scaleRule.left) !== null && parsePx(scaleRule.bottom) !== null, 'Scale bar must be anchored bottom-left');
@@ -278,8 +279,8 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
       explorerHudSrc.includes('class="exp-scale-bar"'),
       'ExplorerHud.ts must render .exp-scale-bar inside the story card'
     );
-    const pickerRule = extractCssRule(studioCssSrc, '.exp-picker-wrap');
-    const storyCardRule = extractCssRule(studioCssSrc, '.exp-story-card');
+    const pickerRule = extractCssRule(explorerHudCssSrc, '.exp-picker-wrap');
+    const storyCardRule = extractCssRule(explorerHudCssSrc, '.exp-story-card');
     const laneRule = extractCssRule(viewportSrc, '.cgs-hud-status-lane');
 
     for (const [vw, vh] of [

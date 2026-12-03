@@ -1,3 +1,4 @@
+import '../styles/workflow-stepper.css';
 import {
   buildWorkflowShareUrl,
   workflowEngine,

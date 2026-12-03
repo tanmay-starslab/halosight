@@ -1,3 +1,4 @@
+import '../styles/explorer-hud.css';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { store } from '../state/store';
