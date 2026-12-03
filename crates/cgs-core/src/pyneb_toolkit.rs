@@ -53,12 +53,16 @@ pub struct FiveLevelAtom {
     pub omega_alpha: f64,
 }
 
-/// Temperature-cached collisional rate coefficients for a [`FiveLevelAtom`] at fixed `T_e`.
-/// Eliminates repeated `powf`, `sqrt`, and `exp` calls across density bisection loops.
+/// Temperature-cached statistical-equilibrium matrices for a [`FiveLevelAtom`] at fixed `T_e`.
+/// Precomputes the `n_e`-independent radiative and collisional equilibrium rows so each density
+/// evaluation reduces to `mat_rad + ne * mat_coll` followed by a 5x5 solve.
 struct AtomTempCache<'a> {
+    #[cfg(test)]
     atom: &'a FiveLevelAtom,
-    q_ij: [[f64; 5]; 5],
-    q_ji: [[f64; 5]; 5],
+    #[cfg(not(test))]
+    _phantom: std::marker::PhantomData<&'a FiveLevelAtom>,
+    mat_rad: [[f64; 5]; 4],
+    mat_coll: [[f64; 5]; 4],
 }
 
 impl<'a> AtomTempCache<'a> {
@@ -69,35 +73,69 @@ impl<'a> AtomTempCache<'a> {
         let coll_scale = COLL_PREFACTOR * t4_factor / sqrt_te;
         let neg_inv_kt = -1.0 / (KB_CM1_PER_K * te);
 
-        let mut q_ij = [[0.0_f64; 5]; 5];
-        let mut q_ji = [[0.0_f64; 5]; 5];
+        // Factor exp(-(E_j - E_i) / kT) = e_boltz[j] / e_boltz[i] (4 exp calls instead of 10).
+        let mut e_boltz = [1.0_f64; 5];
+        for k in 1..5 {
+            e_boltz[k] = (atom.energy_cm1[k] * neg_inv_kt).exp();
+        }
+
+        let mut mat_rad = [[0.0_f64; 5]; 4];
+        let mut mat_coll = [[0.0_f64; 5]; 4];
         for i in 0..5 {
             let inv_gi = 1.0 / atom.g[i];
+            let inv_eb_i = 1.0 / e_boltz[i];
             for j in (i + 1)..5 {
                 let q_down = coll_scale * atom.omega_10k[i][j] / atom.g[j];
-                let delta_e_cm1 = (atom.energy_cm1[j] - atom.energy_cm1[i]).max(0.0);
-                let boltz = (delta_e_cm1 * neg_inv_kt).exp();
+                let boltz = if atom.energy_cm1[j] > atom.energy_cm1[i] {
+                    e_boltz[j] * inv_eb_i
+                } else {
+                    1.0
+                };
                 let q_up = (atom.g[j] * inv_gi) * q_down * boltz;
-                q_ij[i][j] = q_up;
-                q_ji[j][i] = q_down;
+                let a_down = atom.a_ji[j][i];
+
+                // Transition i -> j (upward collisional): enters row j-1 at col i, leaves row i-1 (if i > 0)
+                if j >= 1 {
+                    mat_coll[j - 1][i] += q_up;
+                }
+                if i >= 1 {
+                    mat_coll[i - 1][i] -= q_up;
+                }
+                // Transition j -> i (downward radiative + collisional): enters row i-1 (if i > 0) at col j, leaves row j-1
+                if i >= 1 {
+                    mat_rad[i - 1][j] += a_down;
+                    mat_coll[i - 1][j] += q_down;
+                }
+                if j >= 1 {
+                    mat_rad[j - 1][j] -= a_down;
+                    mat_coll[j - 1][j] -= q_down;
+                }
             }
         }
-        Self { atom, q_ij, q_ji }
+        Self {
+            #[cfg(test)]
+            atom,
+            #[cfg(not(test))]
+            _phantom: std::marker::PhantomData,
+            mat_rad,
+            mat_coll,
+        }
     }
 
     #[inline]
     fn level_populations(&self, ne_cm3: f64) -> [f64; 5] {
         let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
-        let mut rate = [[0.0_f64; 5]; 5];
-        for i in 0..5 {
-            for j in (i + 1)..5 {
-                rate[i][j] = ne * self.q_ij[i][j];
-                rate[j][i] = self.atom.a_ji[j][i] + ne * self.q_ji[j][i];
+        let mut mat = [[0.0_f64; 5]; 5];
+        for row in 0..4 {
+            for col in 0..5 {
+                mat[row][col] = self.mat_rad[row][col] + ne * self.mat_coll[row][col];
             }
         }
-        solve_populations_from_rates(&rate)
+        mat[4] = [1.0; 5];
+        normalize_populations(solve_5x5(mat, [0.0, 0.0, 0.0, 0.0, 1.0]))
     }
 
+    #[cfg(test)]
     #[inline]
     fn line_ratio(&self, u1: usize, l1: usize, u2: usize, l2: usize, ne_cm3: f64) -> f64 {
         let pops = self.level_populations(ne_cm3);
@@ -108,25 +146,7 @@ impl<'a> AtomTempCache<'a> {
 }
 
 #[inline]
-fn solve_populations_from_rates(rate: &[[f64; 5]; 5]) -> [f64; 5] {
-    let mut mat = [[0.0_f64; 5]; 5];
-    let mut rhs = [0.0_f64; 5];
-    for row in 0..4 {
-        let lvl = row + 1;
-        let mut loss = 0.0;
-        for other in 0..5 {
-            if other != lvl {
-                mat[row][other] = rate[other][lvl];
-                loss += rate[lvl][other];
-            }
-        }
-        mat[row][lvl] = -loss;
-        rhs[row] = 0.0;
-    }
-    mat[4] = [1.0; 5];
-    rhs[4] = 1.0;
-
-    let sol = solve_5x5(mat, rhs);
+fn normalize_populations(sol: [f64; 5]) -> [f64; 5] {
     let mut out = [0.0_f64; 5];
     let mut sum = 0.0;
     for i in 0..5 {
@@ -155,22 +175,39 @@ impl FiveLevelAtom {
         let coll_scale = COLL_PREFACTOR * t4_factor / sqrt_te;
         let neg_inv_kt = -1.0 / (KB_CM1_PER_K * te);
 
-        // Build rate matrix R[from][to] = transition rate from level `from` to level `to` (s^-1).
-        let mut rate = [[0.0_f64; 5]; 5];
-        for i in 0..5 {
-            let inv_gi = 1.0 / self.g[i];
-            for j in (i + 1)..5 {
-                let q_ji = coll_scale * self.omega_10k[i][j] / self.g[j];
-                let delta_e_cm1 = (self.energy_cm1[j] - self.energy_cm1[i]).max(0.0);
-                let boltz = (delta_e_cm1 * neg_inv_kt).exp();
-                let q_ij = (self.g[j] * inv_gi) * q_ji * boltz;
-
-                rate[i][j] = ne * q_ij;
-                rate[j][i] = self.a_ji[j][i] + ne * q_ji;
-            }
+        let mut e_boltz = [1.0_f64; 5];
+        for k in 1..5 {
+            e_boltz[k] = (self.energy_cm1[k] * neg_inv_kt).exp();
         }
 
-        solve_populations_from_rates(&rate)
+        // Build equilibrium matrix directly without intermediate 5x5 rate table.
+        let mut mat = [[0.0_f64; 5]; 5];
+        for i in 0..5 {
+            let inv_gi = 1.0 / self.g[i];
+            let inv_eb_i = 1.0 / e_boltz[i];
+            for j in (i + 1)..5 {
+                let q_ji = coll_scale * self.omega_10k[i][j] / self.g[j];
+                let boltz = if self.energy_cm1[j] > self.energy_cm1[i] {
+                    e_boltz[j] * inv_eb_i
+                } else {
+                    1.0
+                };
+                let r_up = ne * (self.g[j] * inv_gi) * q_ji * boltz;
+                let r_down = self.a_ji[j][i] + ne * q_ji;
+
+                if j >= 1 {
+                    mat[j - 1][i] += r_up;
+                    mat[j - 1][j] -= r_down;
+                }
+                if i >= 1 {
+                    mat[i - 1][i] -= r_up;
+                    mat[i - 1][j] += r_down;
+                }
+            }
+        }
+        mat[4] = [1.0; 5];
+
+        normalize_populations(solve_5x5(mat, [0.0, 0.0, 0.0, 0.0, 1.0]))
     }
 
     /// Volume emissivity per ion per electron j_{ji}(T_e, n_e) in erg cm^3 s^-1
@@ -569,10 +606,24 @@ pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> O
     if !target_ratio.is_finite() || target_ratio <= 0.0 {
         return None;
     }
+    let atom = match diag {
+        TempDiagnostic::Oiii4363_5007 => &ATOM_O3,
+        TempDiagnostic::Nii5755_6584 => &ATOM_N2,
+    };
+    let ratio_pref = (atom.a_ji[4][3] * (atom.energy_cm1[4] - atom.energy_cm1[3]).max(0.0))
+        / (atom.a_ji[3][2] * (atom.energy_cm1[3] - atom.energy_cm1[2]).max(0.0));
+    let eval_ratio = |te: f64| -> f64 {
+        let pops = atom.level_populations(te, ne_cm3);
+        if pops[3] > 0.0 {
+            (pops[4] / pops[3]) * ratio_pref
+        } else {
+            0.0
+        }
+    };
     let mut lo = 2_500.0_f64;
     let mut hi = 45_000.0_f64;
-    let r_lo = diag.evaluate(lo, ne_cm3);
-    let r_hi = diag.evaluate(hi, ne_cm3);
+    let r_lo = eval_ratio(lo);
+    let r_hi = eval_ratio(hi);
     if target_ratio <= r_lo {
         return Some(lo);
     }
@@ -581,8 +632,7 @@ pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> O
     }
     for _ in 0..48 {
         let mid = 0.5 * (lo + hi);
-        let r_mid = diag.evaluate(mid, ne_cm3);
-        if r_mid < target_ratio {
+        if eval_ratio(mid) < target_ratio {
             lo = mid;
         } else {
             hi = mid;
@@ -593,7 +643,7 @@ pub fn solve_te_at_ne(diag: TempDiagnostic, target_ratio: f64, ne_cm3: f64) -> O
 
 /// Solve `diag.evaluate(te, ne) == target_ratio` for `log10(ne)` in `[0.5, 6.5]` at fixed `te`.
 /// Since `[S II] 6716/6731`, `[O II] 3729/3726`, and `[Ar IV] 4711/4740` are monotonically
-/// decreasing with `n_e`, bisection in `log10(n_e)` is unconditionally convergent.
+/// decreasing with `n_e`, geometric bisection in `n_e` is unconditionally convergent.
 pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> Option<f64> {
     if !target_ratio.is_finite() || target_ratio <= 0.0 {
         return None;
@@ -604,12 +654,20 @@ pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> 
         DensityDiagnostic::Ariv4711_4740 => (&ATOM_AR4, 2, 0, 1, 0),
     };
     let cache = AtomTempCache::new(atom, te_k);
-    let mut lo = 0.5_f64; // 3.16 cm^-3
-    let mut hi = 6.5_f64; // 3.16e6 cm^-3
-    let ne_lo = (LN_10 * lo).exp();
-    let ne_hi = (LN_10 * hi).exp();
-    let r_lo = cache.line_ratio(u1, l1, u2, l2, ne_lo);
-    let r_hi = cache.line_ratio(u1, l1, u2, l2, ne_hi);
+    let ratio_pref = (atom.a_ji[u1][l1] * (atom.energy_cm1[u1] - atom.energy_cm1[l1]).max(0.0))
+        / (atom.a_ji[u2][l2] * (atom.energy_cm1[u2] - atom.energy_cm1[l2]).max(0.0));
+    let eval_ratio = |ne: f64| -> f64 {
+        let pops = cache.level_populations(ne);
+        if pops[u2] > 0.0 {
+            (pops[u1] / pops[u2]) * ratio_pref
+        } else {
+            0.0
+        }
+    };
+    let mut ne_lo = (LN_10 * 0.5_f64).exp(); // 3.16 cm^-3
+    let mut ne_hi = (LN_10 * 6.5_f64).exp(); // 3.16e6 cm^-3
+    let r_lo = eval_ratio(ne_lo);
+    let r_hi = eval_ratio(ne_hi);
     if target_ratio >= r_lo {
         return Some(ne_lo);
     }
@@ -617,15 +675,14 @@ pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> 
         return Some(ne_hi);
     }
     for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        let r_mid = cache.line_ratio(u1, l1, u2, l2, (LN_10 * mid).exp());
-        if r_mid > target_ratio {
-            lo = mid;
+        let ne_mid = (ne_lo * ne_hi).sqrt();
+        if eval_ratio(ne_mid) > target_ratio {
+            ne_lo = ne_mid;
         } else {
-            hi = mid;
+            ne_hi = ne_mid;
         }
     }
-    Some((LN_10 * (0.5 * (lo + hi))).exp())
+    Some((ne_lo * ne_hi).sqrt())
 }
 
 /// Solve simultaneous `(T_e, n_e)` intersection for a temperature diagnostic and a density
@@ -1187,15 +1244,19 @@ pub fn run_pyneb_toolkit_with_primary_override(
     let te_min = 5_000.0_f64;
     let te_step = (25_000.0_f64 - te_min) / ((n_pts - 1) as f64);
 
+    let ne_step = (LN_10 * log_ne_step).exp();
+    let ne_start = (LN_10 * log_ne_min).exp();
     for (td, tr) in temp_specs {
         let mut lne_vec = Vec::with_capacity(n_pts);
         let mut te_vec = Vec::with_capacity(n_pts);
+        let mut ne_cur = ne_start;
         for k in 0..n_pts {
             let lne = log_ne_min + (k as f64) * log_ne_step;
-            if let Some(te) = solve_te_at_ne(td, tr, (LN_10 * lne).exp()) {
+            if let Some(te) = solve_te_at_ne(td, tr, ne_cur) {
                 lne_vec.push(lne);
                 te_vec.push(te);
             }
+            ne_cur *= ne_step;
         }
         curves.push(DiagnosticCurve {
             id: match td {
@@ -1627,5 +1688,90 @@ mod tests {
             (ngc7027.total_abundances.icf_o - exp_icf_o).abs() / exp_icf_o <= 1.0e-12,
             "ICF(O) parity mismatch"
         );
+    }
+
+    #[test]
+    fn wave108g_batch65_pyneb_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Direct 4-exp equilibrium assembly + AtomTempCache (mat_rad + ne * mat_coll)
+        //    parity against unoptimized 10-exp rate-matrix reference
+        let ref_pops = |atom: &FiveLevelAtom, te_k: f64, ne_cm3: f64| -> [f64; 5] {
+            let te = te_k.clamp(1_000.0, 100_000.0);
+            let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
+            let coll_scale = COLL_PREFACTOR * (te * 1.0e-4).powf(atom.omega_alpha) / te.sqrt();
+            let mut rate = [[0.0_f64; 5]; 5];
+            for i in 0..5 {
+                for j in (i + 1)..5 {
+                    let q_ji = coll_scale * atom.omega_10k[i][j] / atom.g[j];
+                    let de = (atom.energy_cm1[j] - atom.energy_cm1[i]).max(0.0);
+                    let q_ij = (atom.g[j] / atom.g[i]) * q_ji * (-de / (KB_CM1_PER_K * te)).exp();
+                    rate[i][j] = ne * q_ij;
+                    rate[j][i] = atom.a_ji[j][i] + ne * q_ji;
+                }
+            }
+            let mut mat = [[0.0_f64; 5]; 5];
+            for (row, mat_row) in mat.iter_mut().enumerate().take(4) {
+                let lvl = row + 1;
+                let mut loss = 0.0;
+                for (other, rate_from) in rate.iter().enumerate() {
+                    if other != lvl {
+                        mat_row[other] = rate_from[lvl];
+                        loss += rate[lvl][other];
+                    }
+                }
+                mat_row[lvl] = -loss;
+            }
+            mat[4] = [1.0; 5];
+            normalize_populations(solve_5x5(mat, [0.0, 0.0, 0.0, 0.0, 1.0]))
+        };
+
+        for atom in [&ATOM_O3, &ATOM_N2, &ATOM_S2, &ATOM_O2, &ATOM_AR4] {
+            for &(te, ne) in &[(5_500.0, 25.0), (11_500.0, 800.0), (22_000.0, 6.0e4)] {
+                let expected = ref_pops(atom, te, ne);
+                let got_direct = atom.level_populations(te, ne);
+                let got_cached = AtomTempCache::new(atom, te).level_populations(ne);
+                for lvl in 0..5 {
+                    assert!(
+                        rel(got_direct[lvl], expected[lvl]) <= 1.0e-12,
+                        "direct pops mismatch for {} lvl={lvl} at (Te={te}, ne={ne})",
+                        atom.name
+                    );
+                    assert!(
+                        rel(got_cached[lvl], expected[lvl]) <= 1.0e-12,
+                        "cached pops mismatch for {} lvl={lvl} at (Te={te}, ne={ne})",
+                        atom.name
+                    );
+                }
+            }
+        }
+
+        // 2. Geometric-bisection solve_ne_at_te & hoisted solve_te_at_ne roundtrip parity
+        for diag in [
+            DensityDiagnostic::Sii6716_6731,
+            DensityDiagnostic::Oii3729_3726,
+            DensityDiagnostic::Ariv4711_4740,
+        ] {
+            let te = 11_000.0;
+            let ne_true = 1_250.0;
+            let target = diag.evaluate(te, ne_true);
+            let ne_solved = solve_ne_at_te(diag, target, te).expect("ne solution");
+            assert!(
+                rel(ne_solved, ne_true) <= 1.0e-12,
+                "solve_ne_at_te roundtrip mismatch for {:?}: got={ne_solved} ref={ne_true}",
+                diag
+            );
+        }
+        for diag in [TempDiagnostic::Oiii4363_5007, TempDiagnostic::Nii5755_6584] {
+            let te_true = 13_400.0;
+            let ne = 500.0;
+            let target = diag.evaluate(te_true, ne);
+            let te_solved = solve_te_at_ne(diag, target, ne).expect("te solution");
+            assert!(
+                rel(te_solved, te_true) <= 1.0e-12,
+                "solve_te_at_ne roundtrip mismatch for {:?}: got={te_solved} ref={te_true}",
+                diag
+            );
+        }
     }
 }
