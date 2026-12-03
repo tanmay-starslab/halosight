@@ -827,16 +827,6 @@ float starDustAt(vec3 p, int l) {
   float sa = (l == 0 ? texture(uStar0, u).a : l == 1 ? texture(uStar1, u).a : texture(uStar2, u).a);
   if (sa * 255.0 >= 254.5) return -1.0;
   return decDust(sa * 255.0); }
-float starDustVal(vec3 p, int l) {
-  float v = starDustAt(p, l), f = hv(uStarHave, l);
-  if (f < 0.999) {
-    int c = pick(uStarHave, p, l);
-    float vc = c >= 0 ? starDustAt(p, c) : 0.0;
-    if (v < 0.0) return vc < 0.0 ? -1.0 : vc * (1.0 - f);
-    if (vc < 0.0) return v * f;
-    v = mix(vc, v, f);
-  }
-  return v; }
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
   float rDisk = length(p.xy);
@@ -848,6 +838,19 @@ float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   return mid * (gasKv + sfKv);
 }
 vec3 starAt(vec3 p, int l) {`)
+    .replace(mustHave("vec3 starVal(vec3 p, int l) { vec3 v = starAt(p, l); float f = hv(uStarHave, l);\n  if (f < 0.999) { int c = pick(uStarHave, p, l); v = mix(c >= 0 ? starAt(p, c) : vec3(0.0), v, f); } return v; }"),
+      `vec3 starVal(vec3 p, int l) { vec3 v = starAt(p, l); float f = hv(uStarHave, l);
+  if (f < 0.999) { int c = pick(uStarHave, p, l); v = mix(c >= 0 ? starAt(p, c) : vec3(0.0), v, f); } return v; }
+float starDustVal(vec3 p, int l) {
+  float v = starDustAt(p, l), f = hv(uStarHave, l);
+  if (f < 0.999) {
+    int c = pick(uStarHave, p, l);
+    float vc = c >= 0 ? starDustAt(p, c) : 0.0;
+    if (v < 0.0) return vc < 0.0 ? -1.0 : vc * (1.0 - f);
+    if (vc < 0.0) return v * f;
+    v = mix(vc, v, f);
+  }
+  return v; }`)
     .replace("if (uStarKnee > 0.0 && m > uStarKnee) { float k = uStarKnee, r = 1.0 - k; c *= (k + r * (1.0 - exp(-(m - k) / r))) / m; }\n  else if (m > 1.0) c /= m;",
       "if (m > 0.70) c *= (0.70 + 0.30 * (1.0 - exp(-(m - 0.70) / 0.45))) / m;")
     .replace("vec3 sumS = vec3(0.0), C = vec3(0.0);", "vec3 sumS = vec3(0.0), sumS0 = vec3(0.0), transS = vec3(1.0), C = vec3(0.0);")
