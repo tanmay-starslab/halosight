@@ -15,6 +15,7 @@ import {
   deserializeTransferFunction2DConfig,
   evaluateWidget2D,
   getTransferFunction2DPreset,
+  isTransferFunction2DPresetId,
   listTransferFunction2DPresets,
   sampleTransferFunction2DLut,
   sanitizeTransferFunction2DConfig,
@@ -247,6 +248,21 @@ describe('Wave 88E Drishti-Inspired 2D Gradient-Magnitude Transfer Function Engi
 
     const fromNull = deserializeTransferFunction2DConfig(null, 'multi-phase-core-halo');
     assert.equal(fromNull.presetId, 'multi-phase-core-halo');
+
+    // Inherited Object.prototype keys must never be accepted as preset IDs or colormaps
+    for (const protoKey of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+      assert.equal(isTransferFunction2DPresetId(protoKey), false);
+      const fromProtoJson = deserializeTransferFunction2DConfig(
+        JSON.stringify({ presetId: protoKey, baseColormap: protoKey }),
+      );
+      assert.equal(fromProtoJson.presetId, 'custom');
+      assert.equal(fromProtoJson.baseColormap, 'inferno');
+      assert.ok(Array.isArray(fromProtoJson.widgets) && fromProtoJson.widgets.length > 0);
+      const fromProtoPreset = getTransferFunction2DPreset(protoKey as TransferFunction2DPresetId);
+      assert.equal(fromProtoPreset.presetId, 'filament-shock-boundaries');
+      const lut = buildTransferFunction2DLut(fromProtoJson, { valueBins: 16, gradientBins: 8 });
+      assert.equal(lut.rgba.length, 16 * 8 * 4);
+    }
   });
 
   test('smooth LUT blending and shading interpolation handle matching and mismatched grids', () => {

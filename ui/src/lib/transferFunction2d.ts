@@ -575,7 +575,10 @@ export function cloneTransferFunction2DConfig(
 }
 
 export function isTransferFunction2DPresetId(value: unknown): value is TransferFunction2DPresetId {
-  return typeof value === 'string' && value in PRESET_DEFINITIONS;
+  return (
+    typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(PRESET_DEFINITIONS, value)
+  );
 }
 
 export function listTransferFunction2DPresets(): ReadonlyArray<TransferFunction2DPresetSummary> {
@@ -589,8 +592,19 @@ export function listTransferFunction2DPresets(): ReadonlyArray<TransferFunction2
 export function getTransferFunction2DPreset(
   id: TransferFunction2DPresetId,
 ): TransferFunction2DConfig {
-  const def = PRESET_DEFINITIONS[id] ?? PRESET_DEFINITIONS['filament-shock-boundaries'];
+  const def = isTransferFunction2DPresetId(id)
+    ? PRESET_DEFINITIONS[id]
+    : PRESET_DEFINITIONS['filament-shock-boundaries'];
   return cloneTransferFunction2DConfig(def);
+}
+
+function sanitizeBaseColormap(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed in Object.prototype) {
+    return fallback;
+  }
+  return trimmed;
 }
 
 export function sanitizeTransferFunction2DConfig(
@@ -634,10 +648,7 @@ export function sanitizeTransferFunction2DConfig(
       MAX_TF2D_GRADIENT_BINS,
       DEFAULT_TF2D_GRADIENT_BINS,
     ),
-    baseColormap:
-      typeof input?.baseColormap === 'string' && input.baseColormap.trim().length > 0
-        ? input.baseColormap.trim()
-        : basePreset.baseColormap,
+    baseColormap: sanitizeBaseColormap(input?.baseColormap, basePreset.baseColormap),
     baseOpacityFloor: clamp(finiteOr(input?.baseOpacityFloor, basePreset.baseOpacityFloor), 0, 0.5),
     shading: sanitizeShadingParams(input?.shading ?? basePreset.shading),
     widgets,
@@ -653,12 +664,11 @@ function evalTrapezoid1D(x: number, x0: number, x1: number, x2: number, x3: numb
   return x3 > x2 ? (x3 - x) / (x3 - x2) : 1;
 }
 
-export function evaluateWidget2D(
-  rawWidget: TransferFunction2DWidget,
+function evaluateSanitizedWidget2D(
+  widget: TransferFunction2DWidget,
   vRaw: number,
   gRaw: number,
 ): EvaluatedRgba {
-  const widget = sanitizeWidget(rawWidget);
   if (!widget.enabled || widget.opacity <= 0) {
     return { r: 0, g: 0, b: 0, a: 0 };
   }
@@ -720,6 +730,14 @@ export function evaluateWidget2D(
     b: widget.colorLow[2] * (1 - colorMix) + widget.colorHigh[2] * colorMix,
     a,
   };
+}
+
+export function evaluateWidget2D(
+  rawWidget: TransferFunction2DWidget,
+  vRaw: number,
+  gRaw: number,
+): EvaluatedRgba {
+  return evaluateSanitizedWidget2D(sanitizeWidget(rawWidget), vRaw, gRaw);
 }
 
 function computeLutStats(
@@ -821,7 +839,7 @@ export function buildTransferFunction2DLut(
       // Composite enabled 2D widgets using smooth over-compositing so overlapping
       // astrophysics phases blend cleanly without hard clipping artifacts.
       for (let wIdx = 0; wIdx < sanitizedWidgets.length; wIdx++) {
-        const sample = evaluateWidget2D(sanitizedWidgets[wIdx], v, g);
+        const sample = evaluateSanitizedWidget2D(sanitizedWidgets[wIdx], v, g);
         if (sample.a <= 0) continue;
         const remain = 1 - accumA;
         const contrib = sample.a * remain;
