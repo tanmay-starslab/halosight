@@ -1,0 +1,206 @@
+/* === CAMELS Cosmological & Feedback Suite Modal === */
+.camels-card {
+  width: min(1160px, 95vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.camels-body {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 14px;
+  padding: 14px 16px 16px;
+  overflow: auto;
+  flex: 1;
+}
+
+.camels-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+}
+
+.camels-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.camels-swatch {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+}
+
+.camels-swatch[data-suite='illustris_tng'] {
+  color: #60a5fa;
+}
+.camels-swatch[data-suite='simba'] {
+  color: #fb923c;
+}
+.camels-swatch[data-suite='astrid'] {
+  color: #34d399;
+}
+
+[data-theme='light'] .camels-swatch[data-suite='illustris_tng'] {
+  color: #1d4ed8;
+}
+[data-theme='light'] .camels-swatch[data-suite='simba'] {
+  color: #9a3412;
+}
+[data-theme='light'] .camels-swatch[data-suite='astrid'] {
+  color: #047857;
+}
+
+.camels-slider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.camels-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.camels-slider-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.camels-slider-row input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent, #3b82f6);
+}
+
+.camels-main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.camels-plot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.camels-panel {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.camels-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.camels-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.camels-ion-pills {
+  display: flex;
+  gap: 4px;
+}
+
+.camels-ion-btn {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.camels-ion-btn.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.camels-canvas-wrap {
+  width: 100%;
+  height: 175px;
+  position: relative;
+}
+
+.camels-table-wrap {
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.1));
+  background: var(--bg-surface);
+  overflow-x: auto;
+}
+
+.camels-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.camels-table th,
+.camels-table td {
+  padding: 7px 10px;
+  text-align: right;
+  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+}
+
+.camels-table th:first-child,
+.camels-table td:first-child {
+  text-align: left;
+  font-weight: 600;
+}
+
+.camels-table th {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.camels-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 7px;
+  vertical-align: middle;
+}
+
+[data-theme='light'] .camels-controls,
+[data-theme='light'] .camels-panel,
+[data-theme='light'] .camels-table-wrap {
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+@media (max-width: 860px) {
+  .camels-body {
+    grid-template-columns: 1fr;
+  }
+  .camels-plot-grid {
+    grid-template-columns: 1fr;
+  }
+}
