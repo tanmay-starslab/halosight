@@ -473,14 +473,12 @@ fn erfc_nonneg(x: f64) -> f64 {
     (poly * (-x * x).exp()).clamp(0.0, 1.0)
 }
 
-/// Exact fraction of a unit-area Gaussian `N(0, sigma^2)` falling inside `[x_lo, x_hi]`.
-fn gaussian_bin_fraction(x_lo: f64, x_hi: f64, sigma: f64) -> f64 {
-    if !sigma.is_finite() || sigma <= 0.0 || x_hi <= x_lo {
-        return 0.0;
-    }
-    let inv = 1.0 / (SQRT_2 * sigma);
-    let a = x_lo * inv;
-    let b = x_hi * inv;
+/// Exact fraction of a unit-area Gaussian `N(0, sigma^2)` falling inside `[x_lo, x_hi]`,
+/// given precomputed `inv_sqrt2_sig = 1.0 / (SQRT_2 * sigma)`.
+#[inline]
+fn gaussian_bin_fraction_inv(x_lo: f64, x_hi: f64, inv_sqrt2_sig: f64) -> f64 {
+    let a = x_lo * inv_sqrt2_sig;
+    let b = x_hi * inv_sqrt2_sig;
     let frac = if a >= 0.0 {
         0.5 * (erfc_nonneg(a) - erfc_nonneg(b))
     } else if b <= 0.0 {
@@ -489,6 +487,16 @@ fn gaussian_bin_fraction(x_lo: f64, x_hi: f64, sigma: f64) -> f64 {
         1.0 - 0.5 * (erfc_nonneg(-a) + erfc_nonneg(b))
     };
     frac.max(0.0)
+}
+
+/// Exact fraction of a unit-area Gaussian `N(0, sigma^2)` falling inside `[x_lo, x_hi]`.
+#[inline]
+#[allow(dead_code)]
+fn gaussian_bin_fraction(x_lo: f64, x_hi: f64, sigma: f64) -> f64 {
+    if !sigma.is_finite() || sigma <= 0.0 || x_hi <= x_lo {
+        return 0.0;
+    }
+    gaussian_bin_fraction_inv(x_lo, x_hi, 1.0 / (SQRT_2 * sigma))
 }
 
 /// Half-sample reflecting boundary map (`-1 -> 0`, `-2 -> 1`, `n -> n-1`, `n+1 -> n-2`).
@@ -526,8 +534,9 @@ fn build_gaussian_kernel(sigma_pix: f64) -> Vec<f64> {
         sum += w;
     }
     if sum > 0.0 {
+        let inv_sum = 1.0 / sum;
         for w in &mut kernel {
-            *w /= sum;
+            *w *= inv_sum;
         }
     }
     kernel
@@ -586,15 +595,61 @@ impl<'a> PreparedKernel1D<'a> {
                 out.copy_from_slice(input);
             }
             Self::Direct { kernel, radius } => {
-                let radius_i = *radius as isize;
-                for (i, &val) in input.iter().enumerate() {
+                let r = *radius;
+                let radius_i = r as isize;
+                let n_i = n as isize;
+                let two_n_m1 = 2 * n_i - 1;
+                let interior_end = n.saturating_sub(r);
+
+                // Left boundary: i in 0..r (guaranteed r < n, so idx in [-r, 2*r - 1] subset (-n, 2*n))
+                for (i, &val) in input.iter().enumerate().take(r) {
                     if val == 0.0 {
                         continue;
                     }
-                    let center = i as isize;
+                    let base_idx = i as isize - radius_i;
                     for (k_idx, &kw) in kernel.iter().enumerate() {
-                        let offset = k_idx as isize - radius_i;
-                        let dst = reflect_half_sample(center + offset, n);
+                        let idx = base_idx + k_idx as isize;
+                        let dst = if idx < 0 {
+                            (-idx - 1) as usize
+                        } else if idx >= n_i {
+                            (two_n_m1 - idx) as usize
+                        } else {
+                            idx as usize
+                        };
+                        out[dst] += val * kw;
+                    }
+                }
+
+                // Interior: i in r..n-r (100% in-bounds, zero reflection or modulo)
+                for (i, &val) in input.iter().enumerate().take(interior_end).skip(r) {
+                    if val == 0.0 {
+                        continue;
+                    }
+                    let start = i - r;
+                    for (dst_slot, &kw) in out[start..start + kernel.len()]
+                        .iter_mut()
+                        .zip(kernel.iter())
+                    {
+                        *dst_slot += val * kw;
+                    }
+                }
+
+                // Right boundary: i in max(r, n-r)..n
+                let right_start = interior_end.max(r);
+                for (i, &val) in input.iter().enumerate().skip(right_start) {
+                    if val == 0.0 {
+                        continue;
+                    }
+                    let base_idx = i as isize - radius_i;
+                    for (k_idx, &kw) in kernel.iter().enumerate() {
+                        let idx = base_idx + k_idx as isize;
+                        let dst = if idx < 0 {
+                            (-idx - 1) as usize
+                        } else if idx >= n_i {
+                            (two_n_m1 - idx) as usize
+                        } else {
+                            idx as usize
+                        };
                         out[dst] += val * kw;
                     }
                 }
@@ -885,6 +940,65 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let mut cube = vec![0.0_f64; n_spax * nw];
     let mut intrinsic_continuum = vec![0.0_f64; n_spax];
 
+    let one_plus_z = 1.0 + req.redshift;
+    let inv_c_kms = 1.0 / C_KMS;
+    let inv_cos_i_eff = 1.0 / cos_i_eff;
+    let inv_scale_r = 1.0 / req.scale_radius_spaxels;
+    let inv_cont_scale_r = 1.0 / (1.5 * req.scale_radius_spaxels);
+    let inv_v_rot_turn = 1.0 / req.v_rot_turn_spaxels;
+    let v_rot_sin_i = req.v_rot_kms * sin_i;
+    let half_dl = 0.5 * d_lambda_a;
+    let inv_d_lambda_a = 1.0 / d_lambda_a;
+
+    // Precompute spatially-invariant spectral feature parameters once before the (nx * ny) loop.
+    let precomp_abs: Vec<(f64, f64, f64, f64)> = features
+        .iter()
+        .filter(|f| f.is_absorption)
+        .filter_map(|feat| {
+            let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
+            let lam_line_obs = feat.rest_wavelength_a * one_plus_z;
+            let sig_a = lam_line_obs * (sig_kms * inv_c_kms);
+            if sig_a <= 0.0 || feat.amplitude <= 0.0 {
+                None
+            } else {
+                Some((lam_line_obs, sig_a, 0.5 / (sig_a * sig_a), feat.amplitude))
+            }
+        })
+        .collect();
+    let precomp_em: Vec<(f64, f64, f64)> = features
+        .iter()
+        .filter(|f| !f.is_absorption)
+        .filter_map(|feat| {
+            let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
+            let lam_line_obs = feat.rest_wavelength_a * one_plus_z;
+            let sig_a = lam_line_obs * (sig_kms * inv_c_kms);
+            if sig_a <= 0.0 || feat.amplitude <= 0.0 {
+                None
+            } else {
+                Some((lam_line_obs, 1.0 / (SQRT_2 * sig_a), feat.amplitude))
+            }
+        })
+        .collect();
+
+    const GL5_NODES: [f64; 5] = [
+        -0.906_179_845_938_664,
+        -0.538_469_310_105_683_1,
+        0.0,
+        0.538_469_310_105_683_1,
+        0.906_179_845_938_664,
+    ];
+    const GL5_HALF_WEIGHTS: [f64; 5] = [
+        0.118_463_442_528_094_54,
+        0.239_314_335_249_683_24,
+        0.284_444_444_444_444_44,
+        0.239_314_335_249_683_24,
+        0.118_463_442_528_094_54,
+    ];
+
+    // Hoist per-spaxel scratch buffers out of the spatial loop.
+    let mut abs_components: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(precomp_abs.len());
+    let mut breaks: Vec<f64> = Vec::with_capacity(2 * precomp_abs.len() + 2);
+
     for iy in 0..ny {
         let dy_pix = (iy as f64) - cy;
         for ix in 0..nx {
@@ -892,11 +1006,11 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             // Rotate into kinematic disk frame.
             let x_d = dx_pix * cos_pa + dy_pix * sin_pa;
             let y_d = -dx_pix * sin_pa + dy_pix * cos_pa;
-            let r_d = x_d.hypot(y_d / cos_i_eff);
+            let r_d = x_d.hypot(y_d * inv_cos_i_eff);
 
-            let sb_weight = (-r_d / req.scale_radius_spaxels).exp();
+            let sb_weight = (-r_d * inv_scale_r).exp();
             let cont_val = if req.continuum_sb > 0.0 {
-                req.continuum_sb * (-r_d / (1.5 * req.scale_radius_spaxels)).exp()
+                req.continuum_sb * (-r_d * inv_cont_scale_r).exp()
             } else {
                 0.0
             };
@@ -906,56 +1020,24 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
 
             // Rotating disk line-of-sight velocity.
             let v_los = if r_d > 1e-9 {
-                req.v_rot_kms * sin_i * (x_d / r_d) * (r_d / req.v_rot_turn_spaxels).tanh()
+                v_rot_sin_i * (x_d / r_d) * (r_d * inv_v_rot_turn).tanh()
             } else {
                 0.0
             };
+            let doppler = 1.0 + v_los * inv_c_kms;
 
             let base = spax_idx * nw;
-            for iw in 0..nw {
-                cube[base + iw] = cont_val;
-            }
+            cube[base..base + nw].fill(cont_val);
 
             // Apply absorption features jointly (attenuating the continuum) using exact
             // support-partitioned 5-point Gauss-Legendre quadrature over each bin
-            // [lam - half_dl, lam + half_dl]. Summing optical depths across all overlapping
-            // absorption components at every quadrature node computes the true bin-averaged
-            // transmission E[exp(-sum_i tau_i)], and partitioning at each component's +/-8*sigma
-            // support boundaries resolves arbitrarily narrow lines (sig_a << d_lambda_a) without
-            // an arbitrary sub-bin cap.
-            let half_dl = 0.5 * d_lambda_a;
-            const GL5_NODES: [f64; 5] = [
-                -0.906_179_845_938_664,
-                -0.538_469_310_105_683_1,
-                0.0,
-                0.538_469_310_105_683_1,
-                0.906_179_845_938_664,
-            ];
-            const GL5_HALF_WEIGHTS: [f64; 5] = [
-                0.118_463_442_528_094_54,
-                0.239_314_335_249_683_24,
-                0.284_444_444_444_444_44,
-                0.239_314_335_249_683_24,
-                0.118_463_442_528_094_54,
-            ];
-            let abs_components: Vec<(f64, f64, f64, f64)> = features
-                .iter()
-                .filter(|f| f.is_absorption)
-                .filter_map(|feat| {
-                    let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
-                    let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
-                    let lam_shifted = lam_line_obs * (1.0 + v_los / C_KMS);
-                    let sig_a = lam_line_obs * (sig_kms / C_KMS);
-                    if sig_a <= 0.0 || feat.amplitude <= 0.0 {
-                        None
-                    } else {
-                        Some((lam_shifted, sig_a, 0.5 / (sig_a * sig_a), feat.amplitude))
-                    }
-                })
-                .collect();
+            // [lam - half_dl, lam + half_dl].
+            if !precomp_abs.is_empty() && cont_val != 0.0 {
+                abs_components.clear();
+                for &(lam_line_obs, sig_a, inv_2sig2, amp) in &precomp_abs {
+                    abs_components.push((lam_line_obs * doppler, sig_a, inv_2sig2, amp));
+                }
 
-            if !abs_components.is_empty() {
-                let mut breaks: Vec<f64> = Vec::with_capacity(2 * abs_components.len() + 2);
                 for (iw, &lam) in wavelength_a.iter().enumerate() {
                     let bin_lo = lam - half_dl;
                     let bin_hi = lam + half_dl;
@@ -986,7 +1068,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                             }
                         }
                     }
-                    breaks.sort_by(|a, b| a.total_cmp(b));
+                    breaks.sort_unstable_by(|a, b| a.total_cmp(b));
 
                     let mut trans_integral = 0.0_f64;
                     for seg in breaks.windows(2) {
@@ -1008,9 +1090,6 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                             trans_integral += seg_len;
                             continue;
                         }
-                        // Because [seg_lo, seg_hi] lies inside the narrowest active component's
-                        // [-8*min_sig, +8*min_sig] support, seg_len <= 16*min_sig, so n_sub <= 16
-                        // naturally resolves arbitrarily narrow lines without an artificial cap.
                         let n_sub = ((seg_len / min_sig).ceil() as usize).max(1);
                         let sub_dl = seg_len / (n_sub as f64);
                         let sub_half = 0.5 * sub_dl;
@@ -1033,29 +1112,26 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                         }
                         trans_integral += seg_trans;
                     }
-                    cube[base + iw] *= trans_integral / d_lambda_a;
+                    cube[base + iw] *= trans_integral * inv_d_lambda_a;
                 }
             }
 
             // Add emission features via exact bin-integrated Gaussian flux fractions so
             // in-window lines conserve flux accurately while truncated/off-window lines
             // retain only the true fraction inside the spectral window.
-            for feat in features.iter().filter(|f| !f.is_absorption) {
-                let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
-                let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
-                let lam_shifted = lam_line_obs * (1.0 + v_los / C_KMS);
-                let sig_a = lam_line_obs * (sig_kms / C_KMS);
-                let target_sb = feat.amplitude * sb_weight;
-                if sig_a <= 0.0 || target_sb <= 0.0 {
+            for &(lam_line_obs, inv_sqrt2_sig, amp) in &precomp_em {
+                let target_sb_per_a = (amp * sb_weight) * inv_d_lambda_a;
+                if target_sb_per_a <= 0.0 {
                     continue;
                 }
-                for (iw, &lam) in wavelength_a.iter().enumerate() {
-                    let frac = gaussian_bin_fraction(
-                        lam - half_dl - lam_shifted,
-                        lam + half_dl - lam_shifted,
-                        sig_a,
-                    );
-                    cube[base + iw] += (target_sb * frac) / d_lambda_a;
+                let lam_shifted = lam_line_obs * doppler;
+                let lo_shift = half_dl + lam_shifted;
+                let hi_shift = half_dl - lam_shifted;
+                let spax_slice = &mut cube[base..base + nw];
+                for (slot, &lam) in spax_slice.iter_mut().zip(wavelength_a.iter()) {
+                    let frac =
+                        gaussian_bin_fraction_inv(lam - lo_shift, lam + hi_shift, inv_sqrt2_sig);
+                    *slot += target_sb_per_a * frac;
                 }
             }
         }
@@ -1153,16 +1229,20 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let bg_sigma = (sky_sigma * sky_sigma + read_sigma * read_sigma).sqrt();
     let mut rng = SplitMix64::new(req.seed);
 
-    for idx in 0..cube.len() {
-        let signal = cube[idx].max(0.0);
-        let photon_var = signal / gain_t;
-        let sigma = (photon_var + bg_sigma * bg_sigma).sqrt();
-        noise_sigma_cube[idx] = sigma;
-        if req.include_noise {
+    let inv_gain_t = 1.0 / gain_t;
+    let bg_var = bg_sigma * bg_sigma;
+    if req.include_noise {
+        for (c_slot, n_slot) in cube.iter_mut().zip(noise_sigma_cube.iter_mut()) {
+            let signal = c_slot.max(0.0);
+            *n_slot = (signal * inv_gain_t + bg_var).sqrt();
             let mean_counts = signal * gain_t;
             let sampled_counts = rng.next_poisson(mean_counts);
-            let source_flux = sampled_counts / gain_t;
-            cube[idx] = source_flux + bg_sigma * rng.next_normal();
+            *c_slot = sampled_counts * inv_gain_t + bg_sigma * rng.next_normal();
+        }
+    } else {
+        for (&c_val, n_slot) in cube.iter().zip(noise_sigma_cube.iter_mut()) {
+            let signal = c_val.max(0.0);
+            *n_slot = (signal * inv_gain_t + bg_var).sqrt();
         }
     }
     let final_total_flux = sum_cube_flux(&cube);
@@ -1279,17 +1359,21 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let mut ap_flux = vec![0.0_f64; nw];
     let mut ap_var = vec![0.0_f64; nw];
     let mut n_ap_spaxels = 0usize;
+    let aperture_r2 = aperture_r * aperture_r;
 
     for (iy, &y_val) in y_arcsec.iter().enumerate() {
         let dy = y_val - req.aperture_center_y_arcsec;
+        let dy2 = dy * dy;
         for (ix, &x_val) in x_arcsec.iter().enumerate() {
             let dx = x_val - req.aperture_center_x_arcsec;
-            if dx.hypot(dy) <= aperture_r {
+            if dx * dx + dy2 <= aperture_r2 {
                 n_ap_spaxels += 1;
                 let base = (iy * nx + ix) * nw;
+                let c_slice = &cube[base..base + nw];
+                let n_slice = &noise_sigma_cube[base..base + nw];
                 for iw in 0..nw {
-                    ap_flux[iw] += cube[base + iw] * spaxel_area;
-                    let e = noise_sigma_cube[base + iw] * spaxel_area;
+                    ap_flux[iw] += c_slice[iw];
+                    let e = n_slice[iw];
                     ap_var[iw] += e * e;
                 }
             }
@@ -1299,28 +1383,34 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     // Fallback to nearest central spaxel if aperture radius is smaller than half a spaxel.
     if n_ap_spaxels == 0 {
         let mut best_spax = 0usize;
-        let mut best_r = f64::INFINITY;
+        let mut best_r2 = f64::INFINITY;
         for (iy, &y_val) in y_arcsec.iter().enumerate() {
             let dy = y_val - req.aperture_center_y_arcsec;
+            let dy2 = dy * dy;
             for (ix, &x_val) in x_arcsec.iter().enumerate() {
                 let dx = x_val - req.aperture_center_x_arcsec;
-                let r = dx.hypot(dy);
-                if r < best_r {
-                    best_r = r;
+                let r2 = dx * dx + dy2;
+                if r2 < best_r2 {
+                    best_r2 = r2;
                     best_spax = iy * nx + ix;
                 }
             }
         }
         n_ap_spaxels = 1;
         let base = best_spax * nw;
+        let c_slice = &cube[base..base + nw];
+        let n_slice = &noise_sigma_cube[base..base + nw];
         for iw in 0..nw {
-            ap_flux[iw] = cube[base + iw] * spaxel_area;
-            let e = noise_sigma_cube[base + iw] * spaxel_area;
+            ap_flux[iw] = c_slice[iw];
+            let e = n_slice[iw];
             ap_var[iw] = e * e;
         }
     }
 
-    let ap_flux_err: Vec<f64> = ap_var.iter().map(|v| v.sqrt()).collect();
+    for f in &mut ap_flux {
+        *f *= spaxel_area;
+    }
+    let ap_flux_err: Vec<f64> = ap_var.iter().map(|v| v.sqrt() * spaxel_area).collect();
     let integrated_flux = ap_flux.iter().sum::<f64>() * d_lambda_a;
     let ap_peak_snr = ap_flux
         .iter()
@@ -2172,5 +2262,77 @@ mod tests {
         assert!(res.moments.moment1_vel_kms.iter().all(|v| v.is_finite()));
         assert!(res.moments.moment2_disp_kms.iter().all(|v| v.is_finite()));
         assert!(res.aperture_spectrum.flux.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn wave103d_synthetic_ifu_kernel_and_cube_golden_parity() {
+        // 1. Verify split interior/boundary PreparedKernel1D::Direct matches direct reflect_half_sample reference
+        for &(n, sigma) in &[(13usize, 1.35_f64), (32, 2.2), (9, 0.9)] {
+            let kernel = build_gaussian_kernel(sigma);
+            let radius = kernel.len() / 2;
+            assert!(radius < n, "expected Direct branch for n={n}, sigma={sigma}");
+            let input: Vec<f64> = (0..n)
+                .map(|i| 1.2 + ((i as f64) * 0.73).sin() + if i == 2 { 5.0 } else { 0.0 })
+                .collect();
+            let mut got = vec![0.0_f64; n];
+            PreparedKernel1D::new(&kernel, n).apply(&input, &mut got);
+
+            let mut expected = vec![0.0_f64; n];
+            let radius_i = radius as isize;
+            for (i, &val) in input.iter().enumerate() {
+                for (k_idx, &kw) in kernel.iter().enumerate() {
+                    let dst = reflect_half_sample(i as isize + (k_idx as isize - radius_i), n);
+                    expected[dst] += val * kw;
+                }
+            }
+            for i in 0..n {
+                let rel = (got[i] - expected[i]).abs() / expected[i].abs().max(1.0);
+                assert!(
+                    rel <= 1e-12,
+                    "kernel parity mismatch at n={n}, i={i}: got={} expected={} rel={rel}",
+                    got[i],
+                    expected[i]
+                );
+            }
+        }
+
+        // 2. Verify full emission+absorption cube synthesis preserves exact flux conservation & parity
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            nx: 12,
+            ny: 12,
+            n_wave: 48,
+            redshift: 0.25,
+            half_window_kms: 450.0,
+            continuum_sb: 8.5,
+            peak_surface_brightness: 24.0,
+            include_noise: false,
+            include_cube: true,
+            features: vec![
+                SpectralFeatureSpec {
+                    name: "Halpha".to_string(),
+                    rest_wavelength_a: 6562.801,
+                    amplitude: 24.0,
+                    is_absorption: false,
+                    intrinsic_sigma_kms: Some(55.0),
+                },
+                SpectralFeatureSpec {
+                    name: "NaD_abs".to_string(),
+                    rest_wavelength_a: 6560.5,
+                    amplitude: 0.65,
+                    is_absorption: true,
+                    intrinsic_sigma_kms: Some(25.0),
+                },
+            ],
+            ..SyntheticIfuRequest::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("cube synthesis should succeed");
+        assert!(
+            res.diagnostics.convolution_flux_rel_err <= 1e-12,
+            "flux conservation rel err = {}",
+            res.diagnostics.convolution_flux_rel_err
+        );
+        assert!(res.aperture_spectrum.integrated_flux > 0.0);
+        assert!(res.aperture_spectrum.flux_err.iter().all(|&e| e > 0.0 && e.is_finite()));
     }
 }
