@@ -974,9 +974,14 @@ describe('settingsStore', () => {
     assert.ok(spectraSrc.includes('data-beginner-callout='));
     assert.ok(labsSrc.includes('data-beginner-callout='));
 
+    const optionalAccentCssSrc = readFileSync(
+      resolve(process.cwd(), 'src/styles/accent-themes-optional.css'),
+      'utf8',
+    );
+    const combinedAccentCssSrc = `${cssSrc}\n${optionalAccentCssSrc}`;
     for (const themeId of ['sapphire', 'crimson', 'solar', 'emerald', 'amethyst', 'graphite']) {
-      assert.ok(cssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
-      assert.ok(cssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
+      assert.ok(combinedAccentCssSrc.includes(`[data-theme='dark'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
+      assert.ok(combinedAccentCssSrc.includes(`[data-theme='light'][data-accent-theme='${themeId}']:not([data-cvd='true'])`));
     }
     const termCssSrc = readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8');
     assert.ok(termCssSrc.includes('var(--cgs-terminal-height'));

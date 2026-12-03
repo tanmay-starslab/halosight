@@ -325,6 +325,8 @@ impl XrayLineComplex {
     }
 }
 
+const VOL_KPC3_PER_MSUN_PER_NH: f64 = (MSUN_G * X_HYDROGEN) / (M_P_G * KPC3_TO_CM3);
+
 /// Physical gas cell volume [kpc^3] from `mass_msun / rho`, falling back to `4/3 pi (hsml/2)^3`
 /// (`hsml` is the kernel support `2 r_cell`, the convention of `volume.rs` and the HDF5 bridge).
 #[inline]
@@ -332,9 +334,7 @@ pub fn cell_volume_kpc3(snapshot: &GasSnapshot, i: usize) -> f64 {
     let nh = snapshot.nh_cm3[i] as f64;
     let mass = snapshot.mass_msun[i] as f64;
     if mass.is_finite() && mass > 0.0 && nh.is_finite() && nh > 0.0 {
-        let rho_cgs = nh * M_P_G / X_HYDROGEN;
-        let vol_cm3 = (mass * MSUN_G) / rho_cgs;
-        let vol_kpc3 = vol_cm3 / KPC3_TO_CM3;
+        let vol_kpc3 = (mass / nh) * VOL_KPC3_PER_MSUN_PER_NH;
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             return vol_kpc3;
         }
@@ -374,14 +374,15 @@ pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let t_kev = temp_k * K_B_KEV_K;
     let g_ff = brems_gaunt_factor(1.0, t_kev);
     let e_lo = (-0.5 / t_kev).exp();
-    let e_hi = (-2.0 / t_kev).exp();
+    let e_lo_2 = e_lo * e_lo;
+    let e_hi = e_lo_2 * e_lo_2;
     let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
 
     let log_t = temp_k.log10();
     let z = z_zsun.max(0.0);
-    let lam_lines = z
-        * (2.8e-23 * (-0.5 * ((log_t - 6.45) / 0.42).powi(2)).exp()
-            + 1.6e-23 * (-0.5 * ((log_t - 7.05) / 0.35).powi(2)).exp());
+    let d1 = (log_t - 6.45) * (1.0 / 0.42);
+    let d2 = (log_t - 7.05) * (1.0 / 0.35);
+    let lam_lines = z * (2.8e-23 * (-0.5 * d1 * d1).exp() + 1.6e-23 * (-0.5 * d2 * d2).exp());
     lam_ff + lam_lines
 }
 
@@ -394,13 +395,15 @@ pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let t_kev = temp_k * K_B_KEV_K;
     let g_ff = brems_gaunt_factor(4.5, t_kev);
     let e_lo = (-2.0 / t_kev).exp();
-    let e_hi = (-10.0 / t_kev).exp();
+    let e_lo_2 = e_lo * e_lo;
+    let e_hi = e_lo_2 * e_lo_2 * e_lo;
     let lam_ff =
         BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
 
     let log_t = temp_k.log10();
     let z = z_zsun.max(0.0);
-    let lam_lines = z * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
+    let d1 = (log_t - 7.65) * (1.0 / 0.35);
+    let lam_lines = z * 4.5e-24 * (-0.5 * d1 * d1).exp();
     lam_ff + lam_lines
 }
 
@@ -1651,6 +1654,71 @@ mod tests {
             "true_v_bulk_kms parity drift: got {} vs ref {}",
             spec.true_v_bulk_kms,
             ref_v_bulk
+        );
+    }
+
+    #[test]
+    fn test_wave108e_xray_batch64_golden_parity() {
+        // 1. Soft & hard cooling power-of-exp parity vs direct exp calls
+        for &(t_k, z_met) in &[(1.5e6, 0.3), (8.0e6, 0.8), (4.5e7, 0.5), (1.2e8, 1.0)] {
+            let t_kev = t_k * K_B_KEV_K;
+            let log_t = t_k.log10();
+            let soft_ref = BREMS_PREFACTOR_CGS
+                * t_k.sqrt().recip()
+                * brems_gaunt_factor(1.0, t_kev)
+                * t_kev
+                * ((-0.5 / t_kev).exp() - (-2.0 / t_kev).exp()).max(0.0)
+                + z_met
+                    * (2.8e-23 * (-0.5 * ((log_t - 6.45) / 0.42).powi(2)).exp()
+                        + 1.6e-23 * (-0.5 * ((log_t - 7.05) / 0.35).powi(2)).exp());
+            let soft_opt = xray_cooling_soft_cgs(t_k, z_met);
+            assert!((soft_opt - soft_ref).abs() / soft_ref <= 1e-12);
+
+            let hard_ref = BREMS_PREFACTOR_CGS
+                * t_k.sqrt().recip()
+                * brems_gaunt_factor(4.5, t_kev)
+                * t_kev
+                * ((-2.0 / t_kev).exp() - (-10.0 / t_kev).exp()).max(0.0)
+                + z_met * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
+            let hard_opt = xray_cooling_hard_cgs(t_k, z_met);
+            assert!((hard_opt - hard_ref).abs() / hard_ref <= 1e-12);
+        }
+
+        // 2. Full synthesis + cached-LM kinematic recovery parity
+        let cells: Vec<XrayBeamCell> = (0..64)
+            .map(|i| {
+                let phase = (i as f64 - 31.5) / 31.5;
+                XrayBeamCell {
+                    ne_cm3: 5.0e-3 * (1.0 + 0.2 * phase * phase),
+                    nh_cm3: 4.3e-3 * (1.0 + 0.2 * phase * phase),
+                    temp_k: 4.0e7 * (1.0 + 0.1 * phase),
+                    metallicity_zsun: 0.45,
+                    v_los_kms: 180.0 + 210.0 * phase,
+                    vol_cm3: 1.0e66,
+                }
+            })
+            .collect();
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.05,
+            num_bins: 320,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+        assert_eq!(spec.flux.len(), 320);
+        assert_eq!(spec.intrinsic_flux.len(), 320);
+        assert!(spec.flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(
+            (spec.recovered_v_bulk_kms - spec.true_v_bulk_kms).abs() < 15.0,
+            "recovered v_bulk={} vs true={}",
+            spec.recovered_v_bulk_kms,
+            spec.true_v_bulk_kms
+        );
+        assert!(
+            (spec.recovered_sigma_turb_kms - spec.true_sigma_turb_kms).abs() < 25.0,
+            "recovered sigma_turb={} vs true={}",
+            spec.recovered_sigma_turb_kms,
+            spec.true_sigma_turb_kms
         );
     }
 

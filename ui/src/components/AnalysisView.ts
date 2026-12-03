@@ -1,4 +1,5 @@
 import '../styles/lab-modal-scrollability.css';
+import '../styles/modal-table-scroll-margins.css';
 import '../styles/analysis-view.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {

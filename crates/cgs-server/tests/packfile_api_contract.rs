@@ -79,7 +79,7 @@ async fn packfile_status_when_unconfigured_or_missing_dir_reports_not_ready() {
         .unwrap()
         .starts_with("application/json"));
     let parsed: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed.pack_dir, None);
+    assert!(!parsed.pack_dir_configured);
     assert!(!parsed.pack_dir_exists);
     assert!(parsed.files.is_empty());
     assert_eq!(parsed.file_count, 0);
@@ -93,8 +93,13 @@ async fn packfile_status_when_unconfigured_or_missing_dir_reports_not_ready() {
     let (status, _, body) = get_bytes(&app_missing, "/api/packfile/status").await;
     assert_eq!(status, StatusCode::OK);
     let parsed: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed.pack_dir.as_deref(), Some(missing.to_string_lossy().as_ref()));
+    assert!(parsed.pack_dir_configured);
     assert!(!parsed.pack_dir_exists);
+    let raw_json = String::from_utf8_lossy(&body);
+    assert!(
+        !raw_json.contains(missing.to_string_lossy().as_ref()),
+        "packfile status must not leak raw CGS_PACK_DIR host path: {raw_json}"
+    );
     assert!(!parsed.offline_ready);
 }
 
