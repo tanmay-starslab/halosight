@@ -104,6 +104,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "trident-yt",
     "galpy-gala",
     "emcee-dynesty",
+    "yt-workbench",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -134,6 +135,10 @@ impl BackendExecutionMode {
     }
 }
 
+fn default_engine_builtin_rust() -> String {
+    "builtin_rust".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackendPackageStatus {
     pub id: String,
@@ -149,8 +154,14 @@ pub struct BackendPackageStatus {
     pub binary_path: Option<String>,
     pub installed: bool,
     pub version: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub supported_extensions: Vec<String>,
     pub mode: BackendExecutionMode,
     pub effective_mode: String,
+    #[serde(default = "default_engine_builtin_rust")]
+    pub engine: String,
     pub install_cmd: String,
     pub upgrade_cmd: String,
     pub mamba_cmd: String,
@@ -423,6 +434,61 @@ fn compute_effective_mode(mode: BackendExecutionMode, installed: bool) -> &'stat
     }
 }
 
+fn compute_effective_engine(effective_mode: &str) -> &'static str {
+    if effective_mode == "upstream" {
+        "upstream"
+    } else {
+        "builtin_rust"
+    }
+}
+
+fn canonical_import_name(id: &str) -> &'static str {
+    match id {
+        "voigtfit" => "VoigtFit",
+        "prospector" => "prospect",
+        "cigale" => "pcigale",
+        "skirt" => "pts",
+        "radex" => "spectralradex",
+        "eazy-sextractor" => "eazy",
+        "mesa" => "mesa_reader",
+        "camb-class" => "camb",
+        "arepo-sublink" => "illustris_python",
+        "athena" => "athena_read",
+        "enzo-grackle" => "pygrackle",
+        "gizmo-fire" => "gizmo_analysis",
+        "pynbody-tangos" => "pynbody",
+        "ramses" => "pymses",
+        "swift" => "swiftsimio",
+        _ => "",
+    }
+}
+
+fn canonical_pip_package(id: &str) -> &'static str {
+    match id {
+        "voigtfit" => "VoigtFit",
+        "pyneb" => "PyNeb",
+        "prospector" => "astro-prospector",
+        "cigale" => "pcigale",
+        "galapy" => "galapy-fit",
+        "skirt" => "skirt-pts",
+        "radex" => "spectralradex",
+        "eazy-sextractor" => "eazy",
+        "mesa" => "mesa_reader",
+        "xspec" => "pyxspec",
+        "camb-class" => "camb",
+        "smart" => "smart-astro",
+        "thor" => "thor-orbit",
+        "arepo-sublink" => "illustris_python",
+        "athena" => "athena-read",
+        "enzo-grackle" => "pygrackle",
+        "gizmo-fire" => "gizmo_analysis",
+        "pynbody-tangos" => "pynbody",
+        "ramses" => "pymses",
+        "swift" => "swiftsimio",
+        _ => "",
+    }
+}
+
 fn apply_modes_overlay(
     mut response: BackendsStatusResponse,
     modes: &BTreeMap<String, BackendExecutionMode>,
@@ -434,46 +500,72 @@ fn apply_modes_overlay(
             .copied()
             .unwrap_or(BackendExecutionMode::Auto);
         pkg.mode = resolved_mode;
-        pkg.effective_mode = compute_effective_mode(resolved_mode, pkg.installed).to_string();
+        let effective = compute_effective_mode(resolved_mode, pkg.installed);
+        pkg.effective_mode = effective.to_string();
+        pkg.engine = compute_effective_engine(effective).to_string();
     }
     response.modes = modes.clone();
     response
 }
 
 fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
+    let default_exts: Vec<String> = vec![
+        ".fits".to_string(),
+        ".hdf5".to_string(),
+        ".h5".to_string(),
+        ".dat".to_string(),
+        ".csv".to_string(),
+    ];
     let packages: Vec<BackendPackageStatus> = KNOWN_BACKEND_IDS
         .iter()
-        .filter(|id| !matches!(**id, "trident-yt" | "galpy-gala" | "emcee-dynesty"))
-        .map(|id| BackendPackageStatus {
-            id: (*id).to_string(),
-            toolkit_id: match *id {
-                "yt" | "trident" => "trident-yt".to_string(),
-                "gala" | "galpy" => "galpy-gala".to_string(),
-                "emcee" | "dynesty" => "emcee-dynesty".to_string(),
-                "astropy" | "scipy" => "core".to_string(),
-                other => other.to_string(),
-            },
-            name: (*id).to_string(),
-            category: "Astrophysics".to_string(),
-            kind: if matches!(
-                *id,
-                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
-            ) {
-                "binary".to_string()
+        .filter(|id| !matches!(**id, "trident-yt" | "galpy-gala" | "emcee-dynesty" | "yt-workbench"))
+        .map(|id| {
+            let import_override = canonical_import_name(id);
+            let pip_override = canonical_pip_package(id);
+            let import_name = if import_override.is_empty() {
+                (*id).to_string()
             } else {
-                "python".to_string()
-            },
-            import_name: (*id).to_string(),
-            pip_package: (*id).to_string(),
-            binary_name: None,
-            binary_path: None,
-            installed: false,
-            version: None,
-            mode: BackendExecutionMode::Auto,
-            effective_mode: "preview".to_string(),
-            install_cmd: format!("pip install {id}"),
-            upgrade_cmd: format!("pip install --upgrade {id}"),
-            mamba_cmd: format!("mamba install -c conda-forge {id}"),
+                import_override.to_string()
+            };
+            let pip_package = if pip_override.is_empty() {
+                (*id).to_string()
+            } else {
+                pip_override.to_string()
+            };
+            BackendPackageStatus {
+                id: (*id).to_string(),
+                toolkit_id: match *id {
+                    "yt" | "trident" => "trident-yt".to_string(),
+                    "gala" | "galpy" => "galpy-gala".to_string(),
+                    "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "astropy" | "scipy" => "core".to_string(),
+                    other => other.to_string(),
+                },
+                name: (*id).to_string(),
+                category: "Astrophysics".to_string(),
+                kind: if matches!(
+                    *id,
+                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+                ) {
+                    "binary".to_string()
+                } else {
+                    "python".to_string()
+                },
+                import_name,
+                pip_package: pip_package.clone(),
+                binary_name: None,
+                binary_path: None,
+                installed: false,
+                version: None,
+                min_version: Some("0.1.0".to_string()),
+                supported_extensions: default_exts.clone(),
+                mode: BackendExecutionMode::Auto,
+                effective_mode: "preview".to_string(),
+                engine: "builtin_rust".to_string(),
+                install_cmd: format!("pip install {pip_package}"),
+                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
+                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+            }
         })
         .collect();
     let total = packages.len();
@@ -1162,5 +1254,47 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["backends_modes.json".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_status_matches_canonical_imports_and_engine_provenance() {
+        let fb = fallback_status("python3", "probe unavailable".to_string());
+        assert_eq!(fb.toolkit_count, 46);
+        assert_eq!(fb.total_packages, 51);
+        assert!(is_known_backend_id("yt-workbench"));
+
+        for pkg in &fb.packages {
+            assert_eq!(pkg.engine, "builtin_rust");
+            assert_eq!(pkg.effective_mode, "preview");
+            assert!(!pkg.supported_extensions.is_empty());
+        }
+
+        let prospector = fb.packages.iter().find(|p| p.id == "prospector").unwrap();
+        assert_eq!(prospector.import_name, "prospect");
+        assert_eq!(prospector.pip_package, "astro-prospector");
+
+        let cigale = fb.packages.iter().find(|p| p.id == "cigale").unwrap();
+        assert_eq!(cigale.import_name, "pcigale");
+
+        let swift = fb.packages.iter().find(|p| p.id == "swift").unwrap();
+        assert_eq!(swift.import_name, "swiftsimio");
+
+        // Verify engine provenance flips cleanly with apply_modes_overlay
+        let mut resp = fb;
+        let pyneb = resp.packages.iter_mut().find(|p| p.id == "pyneb").unwrap();
+        pyneb.installed = true;
+        let mut modes = BTreeMap::new();
+        modes.insert("pyneb".to_string(), BackendExecutionMode::Upstream);
+        let overlaid = apply_modes_overlay(resp, &modes);
+        let pyneb_up = overlaid.packages.iter().find(|p| p.id == "pyneb").unwrap();
+        assert_eq!(pyneb_up.effective_mode, "upstream");
+        assert_eq!(pyneb_up.engine, "upstream");
+
+        let mut preview_modes = BTreeMap::new();
+        preview_modes.insert("pyneb".to_string(), BackendExecutionMode::Preview);
+        let overlaid_preview = apply_modes_overlay(overlaid, &preview_modes);
+        let pyneb_prev = overlaid_preview.packages.iter().find(|p| p.id == "pyneb").unwrap();
+        assert_eq!(pyneb_prev.effective_mode, "preview");
+        assert_eq!(pyneb_prev.engine, "builtin_rust");
     }
 }

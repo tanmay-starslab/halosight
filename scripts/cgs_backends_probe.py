@@ -37,6 +37,8 @@ class BackendSpec:
     kind: str = "python"  # "python" | "binary"
     binary_names: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
+    min_version: str = "0.1.0"
+    supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
 
 
 BACKEND_CATALOG: tuple[BackendSpec, ...] = (
@@ -745,8 +747,11 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
         "binary_path": binary_path,
         "installed": installed,
         "version": version,
+        "min_version": spec.min_version,
+        "supported_extensions": list(spec.supported_extensions),
         "mode": "auto",
         "effective_mode": "upstream" if installed else "preview",
+        "engine": "upstream" if installed else "builtin_rust",
         "install_cmd": spec.install_cmd,
         "upgrade_cmd": spec.upgrade_cmd,
         "mamba_cmd": spec.mamba_cmd,

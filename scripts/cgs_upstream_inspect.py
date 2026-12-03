@@ -865,6 +865,7 @@ def run_upstream(
 
     payload: dict[str, Any] = {
         "ok": True,
+        "engine": "upstream",
         "module": norm_module,
         "root_package": root_pkg,
         "toolkit_id": toolkit_id,
