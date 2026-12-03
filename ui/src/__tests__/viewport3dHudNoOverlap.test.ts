@@ -69,10 +69,10 @@ function parseWidthPx(val: string | undefined, viewportW: number, fallback: numb
   if (!val || val === 'auto') return fallback;
   const direct = parsePx(val);
   if (direct !== null) return direct;
-  // Support min(Apx, calc(100% - Bpx)) or min(Apx, C%)
-  const minCalc = val.match(/^min\(\s*(\d+(?:\.\d+)?)px\s*,\s*calc\(\s*100%\s*-\s*(\d+(?:\.\d+)?)px\s*\)\s*\)$/);
+  // Support min(Apx, calc(P% - Bpx)) or min(Apx, C%)
+  const minCalc = val.match(/^min\(\s*(\d+(?:\.\d+)?)px\s*,\s*calc\(\s*(\d+(?:\.\d+)?)%\s*-\s*(\d+(?:\.\d+)?)px\s*\)\s*\)$/);
   if (minCalc) {
-    return Math.min(Number(minCalc[1]), viewportW - Number(minCalc[2]));
+    return Math.min(Number(minCalc[1]), (viewportW * Number(minCalc[2])) / 100 - Number(minCalc[3]));
   }
   const minPct = val.match(/^min\(\s*(\d+(?:\.\d+)?)px\s*,\s*(\d+(?:\.\d+)?)%\s*\)$/);
   if (minPct) {
@@ -304,5 +304,29 @@ describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () =>
     assert.ok(!viewer3dSrc.includes('id="v3-lod-hud" title='), 'viewer3d.js LOD HUD must use data-tooltip, not raw title=');
     assert.ok(!viewportSrc.includes("hud.setAttribute('title'"), 'Viewport3D.ts LOD HUD must use data-tooltip, not raw title=');
     assert.ok(!viewportSrc.includes("chip.setAttribute('title'"), 'Viewport3D.ts loading chip must not use raw title=');
+  });
+
+  test('Narrow-stage responsive guards prevent phone/tablet overlaps and zero-width clamping', () => {
+    assert.ok(
+      /@media\s*\(max-width:\s*719px\)\s*\{[\s\S]*?#v3d-stage\s+\.v3d-scale[\s\S]*?top:\s*12px\s*!important;[\s\S]*?bottom:\s*auto\s*!important;/.test(unified3dSrc),
+      'unified3d/index.html must restore top-left scale bar on narrow stages (< 720px) to clear bottom-right legend'
+    );
+    assert.ok(
+      /@media\s*\(max-width:\s*719px\)\s*\{[\s\S]*?#v3d-stage\s+\.v3d-msg[\s\S]*?max-width:\s*calc\(100%\s*-\s*28px\)\s*!important;/.test(unified3dSrc),
+      'unified3d/index.html must provide a positive responsive max-width for .v3d-msg on narrow stages (< 720px)'
+    );
+    assert.ok(
+      /@media\s*\(max-width:\s*899px\)\s*\{[\s\S]*?#v3d-superres-badge[\s\S]*?bottom:\s*118px;/.test(unified3dSrc),
+      'unified3d/index.html must lift #v3d-superres-badge above the bottom-right legend below 900px'
+    );
+    assert.ok(
+      viewer3dSrc.includes('@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}') &&
+        viewer3dSrc.includes('@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}'),
+      'viewer3d.js must reposition standalone .v3d-lod-hud below the top row on narrow stages'
+    );
+    assert.ok(
+      viewportSrc.includes('max-width: clamp(180px, calc(100% - 620px), 320px);'),
+      'Viewport3D.ts .cgs-hud-status-lane must clamp to a positive minimum width on narrow viewports'
+    );
   });
 });

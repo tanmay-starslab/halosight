@@ -477,10 +477,10 @@ body.v3d-noscroll{overflow:hidden}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
    stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the colour bar */
 .v3d{container-type:inline-size}
-@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}
+@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}
   .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}}
 @container (max-width:479px){.v3d .v3d-leg{width:min(220px,calc(100% - 150px))}}   /* phones: the colour key stops 12 px short of the ID badge */
-@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-leg{width:min(220px,62%)}
+@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d-leg{width:min(220px,62%)}
   /* tune3: the scale bar moves to the top-left corner on narrow screens, so it never shares a row with the colour bar */
   .v3d-scale{left:12px;top:12px;bottom:auto;transform:none}
   /* fix-ui V9: in fullscreen with the settings panel open, the panel is opaque and the colour bar under it is hidden */

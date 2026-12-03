@@ -146,7 +146,7 @@
     left: 14px !important;
     top: 12px !important;
     right: auto !important;
-    max-width: min(320px, calc(100% - 580px)) !important;
+    max-width: min(280px, calc(50% - 174px)) !important;
     white-space: nowrap !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
@@ -160,6 +160,17 @@
     white-space: nowrap !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
+  }
+  /* Narrow stages (< 720px): keep scale bar on top row clear of bottom-right legend, and give status messages positive width */
+  @media (max-width: 719px) {
+    #v3d-stage .v3d-scale {
+      top: 12px !important;
+      bottom: auto !important;
+    }
+    #v3d-stage .v3d-msg {
+      top: 48px !important;
+      max-width: calc(100% - 28px) !important;
+    }
   }
   /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
   #v3d-stage .v3d-leg {
@@ -1639,6 +1650,13 @@
   }
   #v3d-superres-badge[hidden] {
     display: none !important;
+  }
+  /* Narrow stages (< 900px): lift Voronoi badge above bottom-right legend so they never share the bottom row */
+  @media (max-width: 899px) {
+    #v3d-superres-badge {
+      bottom: 118px;
+      max-width: calc(100% - 28px);
+    }
   }
   #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-status,
   #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-busy {

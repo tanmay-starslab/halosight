@@ -53,7 +53,7 @@ function ensureLodHudStyles(): void {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-width: min(320px, calc(100% - 620px));
+  max-width: clamp(180px, calc(100% - 620px), 320px);
   pointer-events: none;
 }
 .cgs-lod-hud {
