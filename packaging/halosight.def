@@ -41,7 +41,7 @@ Stage: final
 %labels
     Author Tanmay Singh <tsingh65@asu.edu>
     Application HaloSight
-    Version 0.8.0
+    Version 0.8.1
     License MIT
     Source https://github.com/tanmay-starslab/halosight
     HPC_Targets ASU Sol, NERSC Perlmutter, TACC Frontera

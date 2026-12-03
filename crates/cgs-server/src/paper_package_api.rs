@@ -561,7 +561,7 @@ fn build_default_bibtex(obj: &ProvenanceObject, toolkits: &[String]) -> String {
   author  = {Singh, Tanmay},\n\
   title   = {{HaloSight: Multi-Scale Astrophysical Gas, Spectroscopy, and Simulation Workstation}},\n\
   year    = {2026},\n\
-  version = {0.8.0},\n\
+  version = {0.8.1},\n\
   url     = {https://github.com/tanmay-starslab/halosight}\n\
 }\n\n\
 @article{Ferland2017,\n\
