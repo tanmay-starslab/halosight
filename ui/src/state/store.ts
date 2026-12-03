@@ -267,6 +267,7 @@ function resolveInitialWorkspace(): {
   railCollapsed: boolean;
   uiMode: UiMode;
   experienceMode: ExperienceMode;
+  hasExplicitExperienceMode: boolean;
   soundMuted: boolean;
   colorblindSafe: boolean;
   pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null;
@@ -285,6 +286,9 @@ function resolveInitialWorkspace(): {
   const uiMode: UiMode = queryUiMode ?? hashState.uiMode ?? persistedUiMode ?? savedState.uiMode ?? 'research';
   const experienceMode: ExperienceMode =
     persistedExperienceMode ?? savedState.experienceMode ?? 'advanced';
+  const hasExplicitExperienceMode = Boolean(
+    persistedExperienceMode ?? savedState.experienceMode,
+  );
   const colorblindSafe: boolean = Boolean(savedState.colorblindSafe);
 
   let hasQuerySfx = false;
@@ -343,6 +347,7 @@ function resolveInitialWorkspace(): {
     railCollapsed,
     uiMode,
     experienceMode,
+    hasExplicitExperienceMode,
     soundMuted,
     colorblindSafe,
     pendingCatalogObject,
@@ -358,10 +363,12 @@ export class StudioStore {
   private suppressHashSync = false;
   private pendingCatalogObject: { objectId: string; scale: ScaleId | null } | null = null;
   private pendingCatalogToken = 0;
+  private hasExplicitExperienceMode = false;
 
   constructor() {
     const initial = resolveInitialWorkspace();
     this.pendingCatalogObject = initial.pendingCatalogObject;
+    this.hasExplicitExperienceMode = initial.hasExplicitExperienceMode;
     const scaleCfg = SCALE_PHYSICS[initial.scale];
     const isLocal = Boolean(initial.object.hdf5Path) || initial.object.id.startsWith('native-');
 
@@ -543,7 +550,7 @@ export class StudioStore {
       swapPanes: this.state.swapPanes,
       railCollapsed: this.state.railCollapsed,
       uiMode: this.state.uiMode,
-      experienceMode: this.state.experienceMode,
+      ...(this.hasExplicitExperienceMode ? { experienceMode: this.state.experienceMode } : {}),
       soundMuted: !uisfx.isEnabled(),
       colorblindSafe: this.state.colorblindSafe,
     };
@@ -552,7 +559,9 @@ export class StudioStore {
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
         localStorage.setItem(UI_MODE_STORAGE_KEY, this.state.uiMode);
-        localStorage.setItem(EXPERIENCE_MODE_STORAGE_KEY, this.state.experienceMode);
+        if (this.hasExplicitExperienceMode) {
+          localStorage.setItem(EXPERIENCE_MODE_STORAGE_KEY, this.state.experienceMode);
+        }
         localStorage.setItem(LEGACY_THEME_KEY, this.state.theme);
       }
     } catch (err) {
@@ -677,6 +686,7 @@ export class StudioStore {
     }
 
     if (changed.has('experienceMode')) {
+      this.hasExplicitExperienceMode = true;
       document.documentElement.dataset.experienceMode = this.state.experienceMode;
     }
 
@@ -741,7 +751,14 @@ export class StudioStore {
   }
 
   setExperienceMode(mode: ExperienceMode): void {
-    if (!isValidExperienceMode(mode) || this.state.experienceMode === mode) return;
+    if (!isValidExperienceMode(mode)) return;
+    if (this.state.experienceMode === mode) {
+      if (!this.hasExplicitExperienceMode) {
+        this.hasExplicitExperienceMode = true;
+        this.persistWorkspace(false);
+      }
+      return;
+    }
     this.patch({ experienceMode: mode });
   }
 

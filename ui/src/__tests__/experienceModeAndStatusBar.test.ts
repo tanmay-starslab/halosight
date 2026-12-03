@@ -5,12 +5,14 @@ import { resolve } from 'node:path';
 
 import {
   EXPERIENCE_MODE_STORAGE_KEY,
+  SETTINGS_STORAGE_KEY,
+  SettingsStore,
   getDefaultSettings,
   isValidExperienceMode,
   sanitizeSettingsPatch,
   settingsStore,
 } from '../state/settingsStore';
-import { readPersistedExperienceMode, store } from '../state/store';
+import { StudioStore, readPersistedExperienceMode, store } from '../state/store';
 
 function installFakeDomAndStorage() {
   const prevDoc = (globalThis as Record<string, unknown>).document;
@@ -142,6 +144,40 @@ describe('Wave 89A: Global Guided/Advanced Experience Mode', () => {
 
     const invalid = sanitizeSettingsPatch({ experienceMode: 'unknown_mode' });
     assert.equal(invalid.experienceMode, undefined);
+  });
+
+  it('preserves legacy showBeginnerExplanations: true on startup before SettingsStore migrates', () => {
+    const env = installFakeDomAndStorage();
+    let freshSettings: SettingsStore | null = null;
+    try {
+      // Simulate an upgrading user who has legacy showBeginnerExplanations: true in settings
+      // and has never written cgs.experienceMode or workspace.experienceMode yet.
+      env.storageMap.set(
+        SETTINGS_STORAGE_KEY,
+        JSON.stringify({
+          schemaVersion: 1,
+          showBeginnerExplanations: true,
+        }),
+      );
+
+      // StudioStore initializes first during app startup and calls persistWorkspace(true).
+      // It must NOT eagerly write cgs.experienceMode='advanced' before SettingsStore migrates.
+      const freshStudio = new StudioStore();
+      assert.equal(freshStudio.get().experienceMode, 'advanced');
+      assert.equal(env.storageMap.has(EXPERIENCE_MODE_STORAGE_KEY), false);
+
+      // SettingsStore initializes second and migrates showBeginnerExplanations: true -> guided.
+      freshSettings = new SettingsStore();
+      assert.equal(freshSettings.get().experienceMode, 'guided');
+      assert.equal(freshSettings.get().showBeginnerExplanations, true);
+      assert.equal(env.storageMap.get(EXPERIENCE_MODE_STORAGE_KEY), 'guided');
+      assert.equal(env.fakeEl.dataset.experienceMode, 'guided');
+      assert.equal(env.fakeEl.dataset.beginnerExplanations, 'true');
+    } finally {
+      freshSettings?.dispose();
+      settingsStore.reset();
+      env.restore();
+    }
   });
 
   it('persists cgs.experienceMode in localStorage and syncs settingsStore, store, and DOM datasets bidirectionally', () => {
