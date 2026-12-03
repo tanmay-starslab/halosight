@@ -71,6 +71,16 @@ import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backend
 import { escapeHtml } from '../utils/mathFormat';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import {
+  OFFLINE_PACK_CLI_COMMAND,
+  clearBrowserDatasetMetadataCache,
+  formatByteCount,
+  getPreferLocalOfflinePacks,
+  probeOfflinePacksStatus,
+  renderOfflinePackTiersHtml,
+  setPreferLocalOfflinePacks,
+  type OfflinePacksStatusSummary,
+} from '../lib/offlineDataPacks';
 export type SettingsCategoryId =
   | 'appearance'
   | 'rendering'
@@ -1416,6 +1426,78 @@ export class SettingsModal {
                   </div>
                 </div>
               </div>
+
+              <!-- Offline Data Packs & Cache (Wave 84E) -->
+              <div
+                class="settings-group settings-offline-packs-section"
+                data-section="offline-data-packs"
+                data-search-row
+                data-search-keywords="offline data packs local cache cgs-pack preview 64 256 mmap hugging face archive streaming"
+              >
+                <div class="settings-row settings-row-stacked settings-offline-header-row">
+                  <div class="settings-offline-head">
+                    <div class="settings-row-text">
+                      <div class="settings-row-title">Offline Data Packs &amp; Cache</div>
+                      <div class="settings-row-sub" data-diag="offline-cache-summary" role="status" aria-live="polite">
+                        Checking local pack cache and connectivity status...
+                      </div>
+                    </div>
+                    <span
+                      class="settings-offline-status-badge is-ready"
+                      data-diag="offline-connectivity-badge"
+                      data-tooltip="Current connectivity and local offline pack readiness"
+                    >Local-First Ready</span>
+                  </div>
+
+                  <div class="settings-offline-tiers" role="list" aria-label="Offline data pack tiers" data-slot="offline-pack-tiers">
+                    ${renderOfflinePackTiersHtml()}
+                  </div>
+
+                  <div class="settings-offline-cli-box">
+                    <div class="settings-offline-cli-meta">
+                      <span class="settings-offline-cli-label">Build / Verify Local Pack CLI</span>
+                      <code class="settings-offline-cli-code mono" data-slot="offline-pack-cli-cmd">${escapeHtml(OFFLINE_PACK_CLI_COMMAND)}</code>
+                    </div>
+                    <button
+                      type="button"
+                      class="settings-offline-btn"
+                      data-action="copy-offline-pack-cli"
+                      data-tooltip="Copy CLI command to build and verify local offline data packs"
+                    >Copy Command</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="prefer local offline packs hugging face remote fetch skip">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Prefer Local Offline Packs</div>
+                    <div class="settings-row-sub">Skip remote Hugging Face fetch when local pack exists.</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="true"
+                    class="settings-switch is-checked"
+                    data-offline-setting="preferLocalPacks"
+                    aria-label="Prefer Local Offline Packs"
+                    data-tooltip="Prefer local .cgs-pack volumes before contacting remote archive hosts"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="clear browser dataset metadata cache storage reset">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Browser Dataset Metadata Cache</div>
+                    <div class="settings-row-sub" data-diag="offline-browser-cache">
+                      In-memory catalog and sightline metadata cache: 0 B
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="settings-offline-btn"
+                    data-action="clear-browser-dataset-cache"
+                    data-tooltip="Clear browser-side dataset metadata and sightline caches without removing settings or keys"
+                  >Clear Metadata Cache</button>
+                </div>
+              </div>
             </section>
 
             <!-- 5. Scientific Backends & Upstream Dependencies -->
@@ -2211,6 +2293,51 @@ export class SettingsModal {
       uisfx.play('select');
       this.opts.onNotify?.('IllustrisTNG API key forgotten', 'Removed from browser storage');
       this.syncKeyBadges();
+      void this.refreshDiagnostics();
+    });
+
+    // Wave 84E: Offline Data Packs & Local Cache controls
+    const preferLocalBtn = this.el.querySelector<HTMLButtonElement>(
+      '[data-offline-setting="preferLocalPacks"]',
+    );
+    preferLocalBtn?.addEventListener('click', () => {
+      const next = !getPreferLocalOfflinePacks();
+      setPreferLocalOfflinePacks(next);
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      this.syncOfflineDataPacksUI();
+      this.opts.onNotify?.(
+        next ? 'Local offline packs preferred' : 'On-demand remote archive enabled',
+        next
+          ? 'Remote Hugging Face fetch will be skipped when a local pack exists'
+          : 'Remote archive streaming permitted when needed',
+      );
+      void this.refreshDiagnostics();
+    });
+
+    this.el.querySelector('[data-action="copy-offline-pack-cli"]')?.addEventListener('click', async () => {
+      const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-offline-pack-cli"]');
+      const copied = await this.writeClipboardText(OFFLINE_PACK_CLI_COMMAND);
+      if (copied) {
+        uisfx.play('select');
+        if (btn) {
+          this.flashCopyButtonFeedback(btn, 'Copied', 'Copy Command', 1500);
+        }
+        this.opts.onNotify?.('CLI command copied', OFFLINE_PACK_CLI_COMMAND);
+      } else {
+        this.opts.onNotify?.('Copy failed', 'Select and copy the pack verification command directly');
+      }
+    });
+
+    this.el.querySelector('[data-action="clear-browser-dataset-cache"]')?.addEventListener('click', () => {
+      const result = clearBrowserDatasetMetadataCache();
+      uisfx.play('select');
+      const totalItems = result.memoryEntries + result.storageKeysRemoved;
+      const detail =
+        totalItems > 0
+          ? `Cleared ${result.memoryEntries} in-memory entries (${formatByteCount(result.memoryBytes)}) and ${result.storageKeysRemoved} stored metadata keys`
+          : 'Browser dataset metadata cache was already empty';
+      this.opts.onNotify?.('Dataset metadata cache cleared', detail);
+      this.syncOfflineDataPacksUI();
       void this.refreshDiagnostics();
     });
 
@@ -3277,8 +3404,41 @@ export class SettingsModal {
 
     this.syncAiProvidersUI(settings);
     this.syncKeyBadges();
+    this.syncOfflineDataPacksUI();
     if (this.backendsPayload) {
       this.renderBackendsList();
+    }
+  }
+
+  private syncOfflineDataPacksUI(status?: OfflinePacksStatusSummary | null): void {
+    const preferLocal = getPreferLocalOfflinePacks();
+    const switchBtn = this.el.querySelector<HTMLButtonElement>(
+      '[data-offline-setting="preferLocalPacks"]',
+    );
+    if (switchBtn) {
+      switchBtn.setAttribute('aria-checked', String(preferLocal));
+      switchBtn.classList.toggle('is-checked', preferLocal);
+    }
+
+    if (status) {
+      const badgeEl = this.el.querySelector<HTMLElement>('[data-diag="offline-connectivity-badge"]');
+      if (badgeEl) {
+        badgeEl.textContent = status.connectivityLabel;
+        badgeEl.classList.toggle('is-ready', status.connectivity === 'online-local-server');
+        badgeEl.classList.toggle('is-offline', status.connectivity !== 'online-local-server');
+      }
+      const summaryEl = this.el.querySelector<HTMLElement>('[data-diag="offline-cache-summary"]');
+      if (summaryEl) {
+        summaryEl.textContent = status.summaryLine;
+      }
+      const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
+      if (browserCacheEl) {
+        browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(status.browserMemoryCacheBytes)}`;
+      }
+      const tiersEl = this.el.querySelector<HTMLElement>('[data-slot="offline-pack-tiers"]');
+      if (tiersEl) {
+        tiersEl.innerHTML = renderOfflinePackTiersHtml(status);
+      }
     }
   }
 
@@ -3411,6 +3571,11 @@ export class SettingsModal {
       setText('cache-rss', '—');
       setText('cache-uptime', '—');
     }
+
+    // 4. Offline Data Packs & Local Cache Summary
+    const offlineStatus = await probeOfflinePacksStatus(API_BASE, fetch, signal, tel);
+    if (signal.aborted) return;
+    this.syncOfflineDataPacksUI(offlineStatus);
   }
 
   private async runLocalProviderDetection(): Promise<void> {
