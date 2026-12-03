@@ -1031,13 +1031,21 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     // 2. Build broadband rest-frame SED grid (200 A .. 50,000 A) + spectroscopic optical grid (3400 .. 7200 A)
     // Extending down to 200 A ensures high-z UV filters (e.g. u/g at z = 6..12) remain inside the
     // modeled rest-frame grid where the 912 A Lyman limit + Madau IGM attenuate them cleanly to ~0.
-    let mut sed_lambda: Vec<f64> = Vec::with_capacity(560);
+    let mut sed_lambda: Vec<f64> = Vec::with_capacity(585);
     // Log-spaced FUV to optical (200 .. 3400 A, excluding 3400 A endpoint which starts the optical grid)
+    // plus dense local sampling around Ly-alpha (1215.67 A +/- 25 A at 2.5 A spacing) so the
+    // narrow Ly-alpha Gaussian (sigma ~ 5 A) is cleanly resolved.
     let n_uv = 100usize;
     for i in 0..n_uv {
         let f = i as f64 / n_uv as f64;
         sed_lambda.push(200.0 * (3400.0 / 200.0_f64).powf(f));
     }
+    for m in -10..=10 {
+        sed_lambda.push(1215.67 + 2.5 * m as f64);
+    }
+    sed_lambda.sort_by(|a, b| a.total_cmp(b));
+    sed_lambda.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+    sed_lambda.retain(|&lam| lam < 3400.0);
     // Fine linear grid across optical spectroscopy window (3400 .. 7200 A, 10 A step)
     let spec_start_idx = sed_lambda.len();
     let n_spec = 381usize;
@@ -1123,21 +1131,16 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         let sigma_inst_a = 5.0_f64;
         for (k, &lam) in sed_lambda.iter().enumerate() {
             // Smooth Case-B nebular continuum (bound-free + free-free; zero below the 912 A Lyman limit)
-            let cont = if lam >= 912.0 {
+            l_neb[k] = if lam >= 912.0 {
                 l_hb_lsun * 1.2e-4 * (lam / 4861.3).powf(-1.4)
             } else {
                 0.0
             };
-            let mut line_sum = cont;
-            for &(lam0, line_lum) in lines {
-                let sigma_vel = lam0 * (req.velocity_dispersion_kms / C_KMS);
-                let sigma_lam = (sigma_vel * sigma_vel + sigma_inst_a * sigma_inst_a).sqrt();
-                let d = (lam - lam0) / sigma_lam;
-                if d.abs() < 5.0 {
-                    line_sum += line_lum / (sigma_lam * (2.0 * PI).sqrt()) * (-0.5 * d * d).exp();
-                }
-            }
-            l_neb[k] = line_sum;
+        }
+        for &(lam0, line_lum) in lines {
+            let sigma_vel = lam0 * (req.velocity_dispersion_kms / C_KMS);
+            let sigma_lam = (sigma_vel * sigma_vel + sigma_inst_a * sigma_inst_a).sqrt();
+            add_normalized_gaussian_line(&sed_lambda, &mut l_neb, lam0, sigma_lam, line_lum);
         }
 
         // Compute rest-frame equivalent widths for H-alpha and [O III] 5007
@@ -1464,21 +1467,82 @@ fn mean_in_range(xs: &[f64], ys: &[f64], lo: f64, hi: f64) -> f64 {
     }
 }
 
-fn bandpass_mean(xs: &[f64], ys: &[f64], lo: f64, hi: f64, center: f64) -> f64 {
-    if xs.is_empty() || hi < xs[0] || lo > xs[xs.len() - 1] {
-        return 0.0;
+/// Add a Gaussian emission line centered at `lam0` with width `sigma_lam` and total luminosity
+/// `line_lum`, normalized by its exact discrete trapezoidal integral on `sed_lambda` so that
+/// non-uniform wavelength grids conserve integrated line flux.
+fn add_normalized_gaussian_line(
+    sed_lambda: &[f64],
+    l_neb: &mut [f64],
+    lam0: f64,
+    sigma_lam: f64,
+    line_lum: f64,
+) {
+    let n = sed_lambda.len();
+    if n < 2 || sigma_lam <= 0.0 || line_lum <= 0.0 {
+        return;
     }
-    let mut sum = 0.0;
-    let mut count = 0usize;
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        if x >= lo && x <= hi {
-            sum += y;
-            count += 1;
+    let mut entries: Vec<(usize, f64)> = Vec::new();
+    for (k, &lam) in sed_lambda.iter().enumerate() {
+        let d = (lam - lam0) / sigma_lam;
+        if d.abs() <= 5.0 {
+            entries.push((k, (-0.5 * d * d).exp()));
         }
     }
-    if count > 0 {
-        sum / count as f64
-    } else if center >= xs[0] && center <= xs[xs.len() - 1] {
+    let mut trapz = 0.0;
+    for &(k, w) in &entries {
+        let dlam_left = if k > 0 { sed_lambda[k] - sed_lambda[k - 1] } else { 0.0 };
+        let dlam_right = if k + 1 < n { sed_lambda[k + 1] - sed_lambda[k] } else { 0.0 };
+        trapz += w * 0.5 * (dlam_left + dlam_right);
+    }
+    if trapz > 0.0 {
+        let scale = line_lum / trapz;
+        for (k, w) in entries {
+            l_neb[k] += w * scale;
+        }
+    }
+}
+
+/// Photon-counting AB bandpass mean: integral(F_nu(lambda) * dlambda/lambda) / integral(dlambda/lambda)
+/// evaluated by trapezoidal integration over clipped segments `[x0.max(lo), x1.min(hi)]` with
+/// linear endpoint interpolation, eliminating density bias across piecewise non-uniform grids.
+fn bandpass_mean(xs: &[f64], ys: &[f64], lo: f64, hi: f64, center: f64) -> f64 {
+    let n = xs.len();
+    if n == 0 || ys.len() != n || hi < xs[0] || lo > xs[n - 1] {
+        return 0.0;
+    }
+    if n == 1 || hi <= lo {
+        return if center >= xs[0] && center <= xs[n - 1] {
+            interp_at(xs, ys, center)
+        } else {
+            0.0
+        };
+    }
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for i in 0..(n - 1) {
+        let x0 = xs[i];
+        let x1 = xs[i + 1];
+        if x1 <= lo {
+            continue;
+        }
+        if x0 >= hi {
+            break;
+        }
+        let a = x0.max(lo);
+        let b = x1.min(hi);
+        if b <= a || x1 <= x0 || a <= 0.0 {
+            continue;
+        }
+        let inv_dx = 1.0 / (x1 - x0);
+        let ya = ys[i] + (ys[i + 1] - ys[i]) * ((a - x0) * inv_dx);
+        let yb = ys[i] + (ys[i + 1] - ys[i]) * ((b - x0) * inv_dx);
+        let dl = b - a;
+        num += 0.5 * (ya / a + yb / b) * dl;
+        den += 0.5 * (1.0 / a + 1.0 / b) * dl;
+    }
+    if den > 0.0 {
+        num / den
+    } else if center >= xs[0] && center <= xs[n - 1] {
         interp_at(xs, ys, center)
     } else {
         0.0
@@ -1737,5 +1801,85 @@ mod tests {
                 "Salim+18 R_V,eff mismatch at delta={delta}: got={rv_eff_measured:.6} vs exact={rv_eff_exact:.6}"
             );
         }
+    }
+
+    #[test]
+    fn test_lyalpha_grid_sampling_and_nebular_line_flux_conservation() {
+        // Build the same UV + Ly-alpha + optical wavelength grid used in run_bagpipes_studio
+        let mut sed_lambda = Vec::new();
+        for i in 0..100usize {
+            let f = i as f64 / 100.0;
+            sed_lambda.push(200.0 * (3400.0 / 200.0_f64).powf(f));
+        }
+        for m in -10..=10 {
+            sed_lambda.push(1215.67 + 2.5 * m as f64);
+        }
+        sed_lambda.sort_by(|a, b| a.total_cmp(b));
+        sed_lambda.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        sed_lambda.retain(|&lam| lam < 3400.0);
+        for i in 0..381usize {
+            sed_lambda.push(3400.0 + 10.0 * i as f64);
+        }
+
+        // Verify dense Ly-alpha sampling (nearest grid point is exactly 1215.67 A)
+        let min_dist = sed_lambda
+            .iter()
+            .map(|&l| (l - 1215.67).abs())
+            .fold(f64::INFINITY, f64::min);
+        assert!(min_dist < 1e-6, "Ly-alpha center 1215.67 A must be on the UV grid, min_dist={min_dist}");
+
+        // Verify exact discrete flux conservation for both Ly-alpha and H-alpha
+        for &(lam0, sigma_lam, line_lum) in &[
+            (1215.67_f64, 5.05_f64, 2.5e8_f64),
+            (6562.8_f64, 6.20_f64, 1.0e8_f64),
+        ] {
+            let mut l_neb = vec![0.0_f64; sed_lambda.len()];
+            add_normalized_gaussian_line(&sed_lambda, &mut l_neb, lam0, sigma_lam, line_lum);
+            let mut integral = 0.0;
+            for k in 0..(sed_lambda.len() - 1) {
+                integral += 0.5 * (l_neb[k] + l_neb[k + 1]) * (sed_lambda[k + 1] - sed_lambda[k]);
+            }
+            let rel = (integral - line_lum).abs() / line_lum;
+            assert!(
+                rel < 1e-12,
+                "Line at {lam0} A failed flux conservation: integral={integral:e} vs {line_lum:e} (rel={rel:e})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bandpass_mean_photon_weighted_nonuniform_grid_invariance() {
+        // Construct a piecewise non-uniform grid mimicking Bagpipes' UV/optical jump:
+        // coarse on [0.6, 1.0] (5 points, step 0.1) and 20x denser on [1.0, 1.4] (80 points, step 0.005).
+        let mut xs = Vec::new();
+        for i in 0..4 {
+            xs.push(0.6 + 0.1 * i as f64);
+        }
+        for i in 0..=80 {
+            xs.push(1.0 + 0.005 * i as f64);
+        }
+
+        // 1. Constant F_nu(lambda) = 42.0 must return 42.0 identically despite 20x density jump.
+        let ys_const = vec![42.0_f64; xs.len()];
+        let mean_const = bandpass_mean(&xs, &ys_const, 0.7, 1.3, 1.0);
+        assert!(
+            (mean_const - 42.0).abs() < 1e-12,
+            "Constant spectrum AB bandpass mean must be exact: got {mean_const}"
+        );
+
+        // 2. Linear F_nu(lambda) = 10.0 * lambda has exact AB photon-counting mean:
+        //    integral_{lo}^{hi} (10*lambda) * (dlambda/lambda) / integral_{lo}^{hi} (dlambda/lambda)
+        //    = 10 * (hi - lo) / ln(hi / lo).
+        //    Unweighted index averaging on this 20x-skewed grid would give ~11.8 (20% error).
+        let ys_lin: Vec<f64> = xs.iter().map(|&l| 10.0 * l).collect();
+        let lo = 0.7_f64;
+        let hi = 1.3_f64;
+        let exact = 10.0 * (hi - lo) / (hi / lo).ln();
+        let got = bandpass_mean(&xs, &ys_lin, lo, hi, 1.0);
+        let rel = (got - exact).abs() / exact;
+        assert!(
+            rel < 5e-3,
+            "AB photon-weighted bandpass_mean on 20x non-uniform grid biased: got={got:.6} vs exact={exact:.6} (rel={rel:.4})"
+        );
     }
 }
