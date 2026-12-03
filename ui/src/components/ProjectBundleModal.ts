@@ -18,6 +18,16 @@ import {
   type ProjectViewportSpec,
   sanitizeProjectBundle,
 } from '../lib/projectBundle';
+import {
+  buildWorkspaceSessionFilename,
+  computeWorkspaceSessionDigest,
+  isWorkspaceSessionCandidate,
+  MAX_WORKSPACE_SESSION_BYTES,
+  parseWorkspaceSessionJson,
+  serializeWorkspaceSession,
+  type WorkspaceSessionBundleV1,
+  type WorkspaceSessionRestoreSummary,
+} from '../lib/workspaceSession';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -52,6 +62,8 @@ export type ProjectBundleTabId = 'save-restore' | 'templates' | 'reproducibility
 export interface ProjectBundleModalOptions {
   captureCurrentBundle: () => CgsProjectBundle;
   applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
+  captureWorkspaceSession?: () => WorkspaceSessionBundleV1;
+  applyWorkspaceSession?: (session: WorkspaceSessionBundleV1) => WorkspaceSessionRestoreSummary;
   onCopyText: (text: string) => Promise<boolean>;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -947,6 +959,8 @@ export class ProjectBundleModal {
   private statusBannerEl!: HTMLElement;
   private dropzoneEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
+  private sessionFileInputEl!: HTMLInputElement;
+  private sessionMetaEl!: HTMLElement;
   private templatesGridEl!: HTMLElement;
   private recentListEl!: HTMLElement;
   private fpHashEl!: HTMLElement;
@@ -990,6 +1004,7 @@ export class ProjectBundleModal {
     this.syncTabUi();
     this.syncDraftInputs();
     this.renderLiveSummary();
+    this.renderWorkspaceSessionSummary();
     this.renderRecentProjects();
     void this.validateDraftWithServer();
     if (!this.templatesLoaded) {
@@ -1111,15 +1126,47 @@ export class ProjectBundleModal {
                   <h3 class="pb-section-title">Restore Project Bundle</h3>
                   <span class="pb-kicker">Server Verified</span>
                 </div>
-                <div class="pb-dropzone" data-slot="dropzone" tabindex="0" role="button" aria-label="Import or drag and drop a .cgsproj.json file">
-                  <div class="pb-dropzone-title">Drop .cgsproj.json here or click to browse</div>
+                <div class="pb-dropzone" data-slot="dropzone" tabindex="0" role="button" aria-label="Import or drag and drop a .cgsproj.json or .halosight.json file">
+                  <div class="pb-dropzone-title">Drop .cgsproj.json or .halosight.json here or click to browse</div>
                   <div class="pb-dropzone-sub">
-                    Validates schema v1.0, verifies canonical SHA-256 fingerprint, clamps parameters safely, and restores your workspace immediately.
+                    Validates schema v1, verifies integrity, and restores your workspace immediately.
                   </div>
-                  <input type="file" accept=".json,.cgsproj.json,application/json" data-slot="file-input" hidden />
+                  <input type="file" accept=".json,.cgsproj.json,.halosight.json,application/json" data-slot="file-input" hidden />
                 </div>
 
                 <div class="pb-status-banner" data-slot="status-banner" role="status" aria-live="polite" hidden></div>
+              </div>
+            </div>
+
+            <div class="pb-panel" style="margin-top: 14px;">
+              <div class="pb-section-head">
+                <h3 class="pb-section-title">Portable Workspace Session Bundle (.halosight.json)</h3>
+                <span class="pb-kicker">Schema v1</span>
+              </div>
+              <div class="pb-pill-row" data-slot="session-meta"></div>
+              <div class="pb-btn-row">
+                <button
+                  type="button"
+                  class="pb-btn pb-btn-primary"
+                  data-action="export-workspace-session"
+                  data-tooltip="Export deterministic .halosight.json v1 bundle capturing active object, workspace tab, layout, theme, icon and logo style, sightline, colormap, and backend mode overrides"
+                >
+                  <span>Export .halosight.json</span>
+                </button>
+                <button
+                  type="button"
+                  class="pb-btn"
+                  data-action="import-workspace-session"
+                  data-tooltip="Import and strictly validate a portable .halosight.json v1 workspace session bundle"
+                >
+                  <span>Import .halosight.json</span>
+                </button>
+                <input
+                  type="file"
+                  accept=".halosight.json,.json,application/json"
+                  data-slot="session-file-input"
+                  hidden
+                />
               </div>
             </div>
           </section>
@@ -1202,6 +1249,8 @@ export class ProjectBundleModal {
     this.statusBannerEl = this.el.querySelector('[data-slot="status-banner"]')!;
     this.dropzoneEl = this.el.querySelector('[data-slot="dropzone"]')!;
     this.fileInputEl = this.el.querySelector('[data-slot="file-input"]')!;
+    this.sessionFileInputEl = this.el.querySelector('[data-slot="session-file-input"]')!;
+    this.sessionMetaEl = this.el.querySelector('[data-slot="session-meta"]')!;
     this.templatesGridEl = this.el.querySelector('[data-slot="templates-grid"]')!;
     this.recentListEl = this.el.querySelector('[data-slot="recent-list"]')!;
     this.fpHashEl = this.el.querySelector('[data-slot="fp-hash"]')!;
@@ -1270,6 +1319,28 @@ export class ProjectBundleModal {
 
     this.el.querySelector('[data-action="copy-deeplink"]')?.addEventListener('click', () => {
       void this.copyCurrentDeepLink();
+    });
+
+    this.el
+      .querySelector('[data-action="export-workspace-session"]')
+      ?.addEventListener('click', () => {
+        uisfx.play('select');
+        this.exportWorkspaceSessionBundle();
+      });
+
+    this.el
+      .querySelector('[data-action="import-workspace-session"]')
+      ?.addEventListener('click', () => {
+        uisfx.play('click');
+        this.sessionFileInputEl.click();
+      });
+
+    this.sessionFileInputEl.addEventListener('change', () => {
+      const file = this.sessionFileInputEl.files?.[0];
+      if (file) {
+        void this.handleImportWorkspaceSessionFile(file);
+        this.sessionFileInputEl.value = '';
+      }
     });
 
     this.el.querySelector('[data-action="copy-fingerprint"]')?.addEventListener('click', () => {
@@ -1521,13 +1592,117 @@ export class ProjectBundleModal {
     this.opts.onNotify?.(ok ? 'Copied shareable deep-link URL' : 'Deep-link URL ready', query);
   }
 
+  private renderWorkspaceSessionSummary(): void {
+    if (!this.sessionMetaEl) return;
+    const capture = this.opts.captureWorkspaceSession;
+    if (!capture) {
+      this.sessionMetaEl.innerHTML =
+        '<span class="pb-pill">Workspace session capture unavailable</span>';
+      return;
+    }
+    const session = capture();
+    const digest = computeWorkspaceSessionDigest(session);
+    const overrideCount = Object.keys(session.backendModeByToolkit).length;
+    const pills = [
+      `Object: ${session.object.name || session.object.id}`,
+      `Tab: ${session.workspaceTab}`,
+      `Layout: ${session.layoutMode}`,
+      `Theme: ${session.theme}`,
+      `Icons: ${session.iconStyle}`,
+      `Logo: ${session.brandLogo}`,
+      `Colormap: ${formatHumanLabel(session.colormap, PALETTE_LABELS)}`,
+      `Backend Overrides: ${overrideCount}`,
+      `Digest: ${digest.slice(0, 10)}`,
+    ];
+    this.sessionMetaEl.innerHTML = pills
+      .map((label) => `<span class="pb-pill">${escapeHtml(label)}</span>`)
+      .join('');
+  }
+
+  private exportWorkspaceSessionBundle(): void {
+    if (!this.opts.captureWorkspaceSession) {
+      this.setStatus('error', 'Workspace session export is not configured in this view.');
+      return;
+    }
+    const session = this.opts.captureWorkspaceSession();
+    const filename = buildWorkspaceSessionFilename(session);
+    const serialized = serializeWorkspaceSession(session);
+    const digest = computeWorkspaceSessionDigest(session);
+    triggerFileDownload(filename, serialized, 'application/json');
+    this.renderWorkspaceSessionSummary();
+    this.setStatus(
+      'ok',
+      `Exported ${filename} (schema v1, digest ${digest.slice(0, 10)}).`,
+    );
+    this.opts.onNotify?.('Exported workspace session bundle', filename);
+  }
+
+  private async handleImportWorkspaceSessionFile(file: File): Promise<void> {
+    if (file.size > MAX_WORKSPACE_SESSION_BYTES) {
+      const msg = `Workspace session exceeds maximum allowed size of ${Math.round(MAX_WORKSPACE_SESSION_BYTES / 1024)} KiB (${file.size} bytes).`;
+      this.setStatus('error', `Rejected "${file.name}": ${msg}`);
+      uisfx.play('click');
+      this.opts.onNotify?.('Workspace session rejected', msg);
+      return;
+    }
+    try {
+      const text = await file.text();
+      this.importWorkspaceSessionText(file.name, text);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus('error', `Could not read "${file.name}": ${msg}`);
+      uisfx.play('click');
+    }
+  }
+
+  private importWorkspaceSessionText(filename: string, rawText: string): void {
+    const parsed = parseWorkspaceSessionJson(rawText);
+    if (!parsed.ok) {
+      this.setStatus('error', `Rejected "${filename}": ${parsed.error}`);
+      uisfx.play('click');
+      this.opts.onNotify?.('Workspace session validation failed', parsed.error);
+      return;
+    }
+    if (!this.opts.applyWorkspaceSession) {
+      this.setStatus('error', 'Workspace session restore is not configured in this view.');
+      return;
+    }
+    const summary = this.opts.applyWorkspaceSession(parsed.session);
+    this.draftBundle = this.opts.captureCurrentBundle();
+    this.syncDraftInputs();
+    this.renderLiveSummary();
+    this.renderWorkspaceSessionSummary();
+    uisfx.play('select');
+
+    if (summary.warnings.length > 0) {
+      this.setStatus(
+        'warn',
+        `Restored workspace session "${filename}" (digest ${parsed.digest.slice(0, 10)}) with notice: ${summary.warnings[0]}`,
+      );
+    } else {
+      this.setStatus(
+        'ok',
+        `Restored workspace session "${filename}" (tab ${summary.workspaceTab}, layout ${summary.layoutMode}, digest ${parsed.digest.slice(0, 10)}).`,
+      );
+    }
+    this.opts.onNotify?.('Restored workspace session', filename);
+  }
+
   private async handleImportFile(file: File): Promise<void> {
+    if (file.name.trim().toLowerCase().endsWith('.halosight.json')) {
+      await this.handleImportWorkspaceSessionFile(file);
+      return;
+    }
     const gen = this.invalidateDraftRequests();
     const ctrl = new AbortController();
     this.draftAbortCtrl = ctrl;
     try {
       const text = await file.text();
       if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      if (isWorkspaceSessionCandidate(file.name, text)) {
+        this.importWorkspaceSessionText(file.name, text);
+        return;
+      }
       const parsed = JSON.parse(text) as CgsProjectBundle;
       const resp = await fetch(`${API_BASE}/api/project/validate`, {
         method: 'POST',
