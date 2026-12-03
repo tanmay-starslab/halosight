@@ -23,6 +23,11 @@ const grbAfterglowModalCss = readFileSync(resolve(process.cwd(), 'src/styles/grb
 const blazarNeutrinoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/blazar-neutrino-modal.css'), 'utf8');
 const pdrAstrochemModalCss = readFileSync(resolve(process.cwd(), 'src/styles/pdr-astrochem-modal.css'), 'utf8');
 const habitabilityEbmModalCss = readFileSync(resolve(process.cwd(), 'src/styles/habitability-ebm-modal.css'), 'utf8');
+const dustPolarizationModalCss = readFileSync(resolve(process.cwd(), 'src/styles/dust-polarization-modal.css'), 'utf8');
+const protoDiskModalCss = readFileSync(resolve(process.cwd(), 'src/styles/proto-disk-modal.css'), 'utf8');
+const transientsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/transients-modal.css'), 'utf8');
+const reionizationModalCss = readFileSync(resolve(process.cwd(), 'src/styles/reionization-modal.css'), 'utf8');
+const stellarEvoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/stellar-evo-modal.css'), 'utf8');
 const chemEvoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/chem-evo-modal.css'), 'utf8');
 const gwSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/gw-smbh-modal.css'), 'utf8');
 const cmbSpectraModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cmb-spectra-modal.css'), 'utf8');
@@ -60,6 +65,11 @@ const allModalCss = [
   blazarNeutrinoModalCss,
   pdrAstrochemModalCss,
   habitabilityEbmModalCss,
+  dustPolarizationModalCss,
+  protoDiskModalCss,
+  transientsModalCss,
+  reionizationModalCss,
+  stellarEvoModalCss,
   chemEvoModalCss,
   gwSmbhModalCss,
   cmbSpectraModalCss,
@@ -953,6 +963,31 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         stylesheet: 'cosmo-evolution-modal.css',
         markerSelector: '.cosmo-evo-backdrop',
       },
+      {
+        component: 'src/components/DustPolarizationModal.ts',
+        stylesheet: 'dust-polarization-modal.css',
+        markerSelector: '.dustpol-card',
+      },
+      {
+        component: 'src/components/ProtoDiskModal.ts',
+        stylesheet: 'proto-disk-modal.css',
+        markerSelector: '.pdisk-backdrop',
+      },
+      {
+        component: 'src/components/TransientsModal.ts',
+        stylesheet: 'transients-modal.css',
+        markerSelector: '.trn-backdrop',
+      },
+      {
+        component: 'src/components/ReionizationModal.ts',
+        stylesheet: 'reionization-modal.css',
+        markerSelector: '.reion-backdrop',
+      },
+      {
+        component: 'src/components/StellarEvoModal.ts',
+        stylesheet: 'stellar-evo-modal.css',
+        markerSelector: '.stevo-backdrop',
+      },
     ];
 
     for (const entry of lazyCssModules) {
@@ -1020,6 +1055,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/BlazarNeutrinoModal.ts', '../styles/blazar-neutrino-modal.css', blazarNeutrinoModalCss, '.blz-backdrop'],
       ['src/components/PdrAstrochemModal.ts', '../styles/pdr-astrochem-modal.css', pdrAstrochemModalCss, '.pdr-backdrop'],
       ['src/components/HabitabilityEbmModal.ts', '../styles/habitability-ebm-modal.css', habitabilityEbmModalCss, '.hab-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-98B lazy-modal stylesheets balanced, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/DustPolarizationModal.ts', '../styles/dust-polarization-modal.css', dustPolarizationModalCss, '.dustpol-card'],
+      ['src/components/ProtoDiskModal.ts', '../styles/proto-disk-modal.css', protoDiskModalCss, '.pdisk-backdrop'],
+      ['src/components/TransientsModal.ts', '../styles/transients-modal.css', transientsModalCss, '.trn-backdrop'],
+      ['src/components/ReionizationModal.ts', '../styles/reionization-modal.css', reionizationModalCss, '.reion-backdrop'],
+      ['src/components/StellarEvoModal.ts', '../styles/stellar-evo-modal.css', stellarEvoModalCss, '.stevo-backdrop'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {

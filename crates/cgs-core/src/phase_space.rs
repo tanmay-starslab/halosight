@@ -68,6 +68,17 @@ impl RheeZone {
         }
     }
 
+    #[inline]
+    fn index(self) -> usize {
+        match self {
+            Self::ZoneA => 0,
+            Self::ZoneB => 1,
+            Self::ZoneC => 2,
+            Self::ZoneD => 3,
+            Self::ZoneE => 4,
+        }
+    }
+
     /// Classify a satellite at normalized projected phase-space coordinates
     /// `(r_over_r200, abs_v_over_sigma)` into exact Rhee et al. (2017) Zones A–E.
     ///
@@ -79,15 +90,18 @@ impl RheeZone {
     /// - Zone A (First Infall): outside B ($x/2.0 + y/3.0 \ge 1$)
     #[inline]
     pub fn classify(r_over_r200: f64, abs_v_over_sigma: f64) -> Self {
+        const INV_1_5: f64 = 1.0 / 1.5;
+        const INV_1_4: f64 = 1.0 / 1.4;
+        const INV_3_0: f64 = 1.0 / 3.0;
         let x = r_over_r200.max(0.0);
         let y = abs_v_over_sigma.abs();
-        if (x / 0.5) + (y / 1.5) < 1.0 {
+        if (x * 2.0) + (y * INV_1_5) < 1.0 {
             Self::ZoneE
-        } else if (x / 1.0) + (y / 2.0) < 1.0 {
+        } else if x + (y * 0.5) < 1.0 {
             Self::ZoneD
-        } else if (x / 1.4) + (y / 2.5) < 1.0 {
+        } else if (x * INV_1_4) + (y * 0.4) < 1.0 {
             Self::ZoneC
-        } else if (x / 2.0) + (y / 3.0) < 1.0 {
+        } else if (x * 0.5) + (y * INV_3_0) < 1.0 {
             Self::ZoneB
         } else {
             Self::ZoneA
@@ -241,12 +255,19 @@ pub fn build_nfw_caustic_curve(
     let n = n_points.max(12);
     let inv_sig = 1.0 / sigma_v_kms.max(50.0);
     let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+    let inv_n_minus_1 = 1.0 / ((n - 1) as f64);
+    let r200_safe = r200c_kpc.max(1.0);
+    let inv_r200_safe = 1.0 / r200_safe;
+    let c = c200c.clamp(1.5, 25.0);
+    let f_c = (1.0 + c).ln() - c / (1.0 + c);
+    let two_phi0 = 2.0 * G_KPC_KMS2_PER_MSUN * m200c_msun / (r200_safe * f_c);
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
-        let t = (i as f64) / ((n - 1) as f64);
+        let t = (i as f64) * inv_n_minus_1;
         let r_over_r200 = 0.04 + t * (3.0 - 0.04);
         let r_kpc = r_over_r200 * r200c_kpc;
-        let v_esc_kms = nfw_escape_velocity_kms(r_kpc, m200c_msun, r200c_kpc, c200c);
+        let x = (r_kpc * inv_r200_safe).max(1.0e-4);
+        let v_esc_kms = (two_phi0 * (1.0 + c * x).ln() / x).max(0.0).sqrt();
         let v_esc_over_sigma = v_esc_kms * inv_sig;
         pts.push(CausticPoint {
             r_over_r200,
@@ -323,12 +344,13 @@ fn median_f64(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_by(|a, b| a.total_cmp(b));
     let mid = values.len() / 2;
+    let (_, &mut hi, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
     if values.len() % 2 == 1 {
-        values[mid]
+        hi
     } else {
-        0.5 * (values[mid - 1] + values[mid])
+        let (_, &mut lo, _) = values[..mid].select_nth_unstable_by(mid - 1, f64::total_cmp);
+        0.5 * (lo + hi)
     }
 }
 
@@ -339,6 +361,7 @@ impl Rng64 {
     fn new(seed: u64) -> Self {
         Self(seed.max(1))
     }
+    #[inline]
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
@@ -347,9 +370,12 @@ impl Rng64 {
         self.0 = x;
         x
     }
+    #[inline]
     fn uniform(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+        const INV_2_53: f64 = 1.0 / ((1u64 << 53) as f64);
+        ((self.next_u64() >> 11) as f64) * INV_2_53
     }
+    #[inline]
     fn normal(&mut self) -> f64 {
         let u1 = self.uniform().clamp(1.0e-12, 1.0 - 1.0e-12);
         let u2 = self.uniform();
@@ -378,10 +404,11 @@ fn generate_realistic_satellites(
 ) -> Vec<RawSatellite> {
     let mut rng = Rng64::new(seed);
     let mut sats = Vec::with_capacity(n_sat);
+    let inv_n_sat = if n_sat > 0 { 1.0 / (n_sat as f64) } else { 0.0 };
 
     // Target realistic population mix across infall epochs (First -> Core Ancient)
     for i in 0..n_sat {
-        let u = (i as f64 + 0.5) / (n_sat as f64);
+        let u = (i as f64 + 0.5) * inv_n_sat;
         // Sample infall lookback time t_infall [Gyr] spanning 0.1 to 9.5 Gyr
         let (r_over_r200, abs_v_over_sigma, t_infall_gyr) = if u < 0.24 {
             // Zone A-like first infallers (outskirts + high infall velocity)
@@ -459,9 +486,9 @@ fn generate_realistic_satellites(
         let p_hi_poor = (p_quench + 0.08).clamp(0.12, 0.98);
         let hi_poor = quenched || (rng.uniform() < p_hi_poor);
         let f_hi = if hi_poor {
-            10.0_f64.powf((-2.35 + 0.42 * rng.normal()).clamp(-3.5, -1.35))
+            ((-2.35 + 0.42 * rng.normal()).clamp(-3.5, -1.35) * std::f64::consts::LN_10).exp()
         } else {
-            10.0_f64.powf((-0.65 + 0.35 * rng.normal()).clamp(-1.22, 0.35))
+            ((-0.65 + 0.35 * rng.normal()).clamp(-1.22, 0.35) * std::f64::consts::LN_10).exp()
         };
 
         sats.push(RawSatellite {
@@ -541,7 +568,10 @@ fn extract_from_session_catalog(
         .fold(0.0_f64, |acc, v| acc.max(v.abs()));
     let v_is_physical = matches!(v_name, "v_los_kms" | "vel_z") || v_max_abs > 12.0;
 
-    let mut sats = Vec::new();
+    let inv_r200c = 1.0 / r200c_kpc;
+    let mpc_h_to_r200 = (1000.0 / crate::merger_tree::PLANCK15_LITTLE_H) * inv_r200c;
+    let inv_sigma_v = 1.0 / sigma_v_kms;
+    let mut sats = Vec::with_capacity(store.row_ids.len());
     for (idx, &sid) in store.row_ids.iter().enumerate() {
         let r_raw = r_col.get(idx).copied().unwrap_or(f64::NAN);
         let v_raw = v_col.get(idx).copied().unwrap_or(f64::NAN);
@@ -549,18 +579,16 @@ fn extract_from_session_catalog(
             continue;
         }
         let r_over_r200 = match r_units {
-            RadiusUnits::MpcOverH => {
-                let r_kpc = r_raw.abs() * (1000.0 / crate::merger_tree::PLANCK15_LITTLE_H);
-                (r_kpc / r200c_kpc).clamp(0.02, 3.0)
-            }
-            RadiusUnits::Kpc => (r_raw.abs() / r200c_kpc).clamp(0.02, 3.0),
+            RadiusUnits::MpcOverH => (r_raw.abs() * mpc_h_to_r200).clamp(0.02, 3.0),
+            RadiusUnits::Kpc => (r_raw.abs() * inv_r200c).clamp(0.02, 3.0),
             RadiusUnits::Normalized => r_raw.abs().clamp(0.02, 3.0),
         };
         let v_over_sigma = if v_is_physical {
-            (v_raw / sigma_v_kms).clamp(-3.5, 3.5)
+            (v_raw * inv_sigma_v).clamp(-3.5, 3.5)
         } else {
             v_raw.clamp(-3.5, 3.5)
         };
+        let zone = RheeZone::classify(r_over_r200, v_over_sigma.abs());
         let log_mstar = mstar_col
             .and_then(|c| c.get(idx).copied())
             .filter(|v| v.is_finite())
@@ -569,11 +597,9 @@ fn extract_from_session_catalog(
         let log_ssfr = if let Some(v) = ssfr_col.and_then(|c| c.get(idx).copied()).filter(|v| v.is_finite()) {
             if v > 0.0 { v.log10() } else { v }
         } else if let Some(sfr) = sfr_col.and_then(|c| c.get(idx).copied()).filter(|v| v.is_finite()) {
-            let mstar = 10.0_f64.powf(log_mstar);
-            (sfr.max(1e-4) / mstar).log10()
+            sfr.max(1e-4).log10() - log_mstar
         } else {
-            let z = RheeZone::classify(r_over_r200, v_over_sigma.abs());
-            match z {
+            match zone {
                 RheeZone::ZoneE | RheeZone::ZoneD => -11.8,
                 RheeZone::ZoneC => -11.1,
                 _ => -10.2,
@@ -583,7 +609,7 @@ fn extract_from_session_catalog(
             .and_then(|c| c.get(idx).copied())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or_else(|| if log_ssfr < -11.0 { 0.01 } else { 0.22 });
-        let t_infall = match RheeZone::classify(r_over_r200, v_over_sigma.abs()) {
+        let t_infall = match zone {
             RheeZone::ZoneA => 0.7,
             RheeZone::ZoneB => 2.2,
             RheeZone::ZoneC => 4.0,
@@ -768,36 +794,34 @@ pub fn analyze_phase_space(
         0.0
     };
 
-    let mut zone_stats = Vec::with_capacity(5);
-    for z in RheeZone::ALL {
-        let mut count = 0usize;
-        let mut k_q = 0usize;
-        let mut k_hi = 0usize;
-        let mut t_vals = Vec::new();
-        let mut m_vals = Vec::new();
-        for sat in &satellites {
-            if sat.zone == z {
-                count += 1;
-                if sat.is_quenched {
-                    k_q += 1;
-                }
-                if sat.is_hi_poor {
-                    k_hi += 1;
-                }
-                t_vals.push(sat.t_infall_gyr);
-                m_vals.push(sat.log_mstar);
-            }
+    // Single-pass zone bucketing (eliminates 5x full scans over satellites)
+    let mut zone_counts = [0usize; 5];
+    let mut zone_k_q = [0usize; 5];
+    let mut zone_k_hi = [0usize; 5];
+    let mut zone_t_vals: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::new());
+    let mut zone_m_vals: [Vec<f64>; 5] = std::array::from_fn(|_| Vec::new());
+    for sat in &satellites {
+        let zi = sat.zone.index();
+        zone_counts[zi] += 1;
+        if sat.is_quenched {
+            zone_k_q[zi] += 1;
         }
-        let fq = if count > 0 {
-            (k_q as f64) / (count as f64)
-        } else {
-            0.0
-        };
-        let fhi = if count > 0 {
-            (k_hi as f64) / (count as f64)
-        } else {
-            0.0
-        };
+        if sat.is_hi_poor {
+            zone_k_hi[zi] += 1;
+        }
+        zone_t_vals[zi].push(sat.t_infall_gyr);
+        zone_m_vals[zi].push(sat.log_mstar);
+    }
+
+    let inv_n_total = if n_total > 0 { 1.0 / (n_total as f64) } else { 0.0 };
+    let mut zone_stats = Vec::with_capacity(5);
+    for (zi, z) in RheeZone::ALL.into_iter().enumerate() {
+        let count = zone_counts[zi];
+        let k_q = zone_k_q[zi];
+        let k_hi = zone_k_hi[zi];
+        let inv_count = if count > 0 { 1.0 / (count as f64) } else { 0.0 };
+        let fq = (k_q as f64) * inv_count;
+        let fhi = (k_hi as f64) * inv_count;
         let (fq_lo, fq_hi) = wilson_68(k_q, count);
         let (fhi_lo, fhi_hi) = wilson_68(k_hi, count);
 
@@ -807,19 +831,15 @@ pub fn analyze_phase_space(
             label: z.display_name().to_string(),
             short_label: z.short_label().to_string(),
             count,
-            fraction_of_total: if n_total > 0 {
-                (count as f64) / (n_total as f64)
-            } else {
-                0.0
-            },
+            fraction_of_total: (count as f64) * inv_n_total,
             f_quenched: fq,
             f_quenched_lo: fq_lo,
             f_quenched_hi: fq_hi,
             f_hi_poor: fhi,
             f_hi_poor_lo: fhi_lo,
             f_hi_poor_hi: fhi_hi,
-            median_t_infall_gyr: median_f64(&mut t_vals),
-            median_log_mstar: median_f64(&mut m_vals),
+            median_t_infall_gyr: median_f64(&mut zone_t_vals[zi]),
+            median_log_mstar: median_f64(&mut zone_m_vals[zi]),
         });
     }
 
@@ -1165,5 +1185,42 @@ mod tests {
         let sat_far = res.satellites.iter().find(|s| s.id == 11).unwrap();
         assert!(sat_far.r_over_r200 > 2.0);
         assert_eq!(sat_far.zone, RheeZone::ZoneA);
+    }
+
+    #[test]
+    fn test_wave98a_phase_space_golden_parity() {
+        let m200 = 1.05e15;
+        let r200 = 2100.0;
+        let c200 = 4.5;
+        let sigma_v = 1050.0;
+        let curve = build_nfw_caustic_curve(m200, r200, c200, sigma_v, 48);
+        let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+        for (i, pt) in curve.iter().enumerate() {
+            let t = (i as f64) / 47.0;
+            let r_over = 0.04 + t * (3.0 - 0.04);
+            let r_kpc = r_over * r200;
+            let v_ref = nfw_escape_velocity_kms(r_kpc, m200, r200, c200);
+            let rel_v = (pt.v_esc_kms - v_ref).abs() / v_ref.max(1e-30);
+            assert!(rel_v <= 1e-12, "caustic v_esc parity at i={i}: rel={rel_v}");
+            let rel_los = (pt.v_esc_los_over_sigma - (v_ref / sigma_v) * inv_sqrt3).abs()
+                / ((v_ref / sigma_v) * inv_sqrt3).max(1e-30);
+            assert!(rel_los <= 1e-12, "caustic los parity at i={i}: rel={rel_los}");
+        }
+
+        // Verify median_f64 O(N) selection matches exact sort median for odd and even lengths
+        let mut odd = vec![7.2, 1.5, 9.4, 3.3, 5.1, 2.8, 6.0];
+        let mut odd_sorted = odd.clone();
+        odd_sorted.sort_by(f64::total_cmp);
+        assert_eq!(median_f64(&mut odd), odd_sorted[3]);
+
+        let mut even = vec![7.2, 1.5, 9.4, 3.3, 5.1, 2.8];
+        let mut even_sorted = even.clone();
+        even_sorted.sort_by(f64::total_cmp);
+        assert_eq!(median_f64(&mut even), 0.5 * (even_sorted[2] + even_sorted[3]));
+
+        // Verify single-pass zone stats sum to total satellite count
+        let res = analyze_phase_space(None, &PhaseSpaceRequest::default());
+        let sum_counts: usize = res.zone_stats.iter().map(|z| z.count).sum();
+        assert_eq!(sum_counts, res.n_satellites);
     }
 }

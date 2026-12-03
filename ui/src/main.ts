@@ -5630,7 +5630,7 @@ function bootstrap(): void {
       studioWorkspaceInstance?.setActive(false);
     }
 
-    if (ws === 'spectra') {
+    if (ws === 'spectra' && !spectra.el.querySelector('[data-view].active')) {
       setActiveRightTab(spectra.el, 'spectra');
     }
 

@@ -168,6 +168,7 @@ pub fn solve_linear_system_with_tol(
 
 /// Solve an `N x N` dense linear system `A x = b` via Gaussian elimination with partial pivoting
 /// using a `1e-30` singularity threshold.
+#[cfg(test)]
 pub fn solve_linear_system(a: Vec<Vec<f64>>, b: Vec<f64>) -> Option<Vec<f64>> {
     solve_linear_system_with_tol(a, b, 1.0e-30, false)
 }

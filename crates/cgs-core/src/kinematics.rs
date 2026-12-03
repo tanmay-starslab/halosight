@@ -20,6 +20,7 @@ use crate::ionization::IonId;
 use crate::voigt::{faddeeva_voigt_h, SQRT_PI_E2_OVER_MEC};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 
 /// Exact speed of light in vacuum [km/s].
 pub const C_KMS: f64 = 299_792.458;
@@ -868,11 +869,12 @@ pub fn fit_legendre_continuum(
     let eff_degree = req_degree.min(start_anchor_count.saturating_sub(1));
     let m = eff_degree + 1;
 
-    // Precompute Legendre basis vectors at all pixels
+    // Precompute Legendre basis vectors and inverse-variance weights at all pixels
     let basis: Vec<[f64; 5]> = u_grid
         .iter()
         .map(|&u| eval_orthonormal_legendre(u, eff_degree))
         .collect();
+    let inv_var: Vec<f64> = sigmas.iter().map(|&s| 1.0 / (s * s)).collect();
 
     let fit_once = |active_mask: &[bool]| -> Option<([f64; 5], [[f64; 5]; 5])> {
         let mut a = [[0.0_f64; 5]; 5];
@@ -881,7 +883,7 @@ pub fn fit_legendre_continuum(
             if !active_mask[i] {
                 continue;
             }
-            let w = 1.0 / (sigmas[i] * sigmas[i]);
+            let w = inv_var[i];
             if !w.is_finite() {
                 continue;
             }
@@ -890,9 +892,14 @@ pub fn fit_legendre_continuum(
             for r in 0..m {
                 b[r] += wf * p[r];
                 let wp = w * p[r];
-                for c in 0..m {
+                for c in r..m {
                     a[r][c] += wp * p[c];
                 }
+            }
+        }
+        for r in 0..m {
+            for c in (r + 1)..m {
+                a[c][r] = a[r][c];
             }
         }
         solve_and_invert_spd(&a, &b, m)
@@ -906,7 +913,7 @@ pub fn fit_legendre_continuum(
             let mut sum_wf = 0.0_f64;
             for i in 0..n {
                 if mask[i] {
-                    let w = 1.0 / (sigmas[i] * sigmas[i]);
+                    let w = inv_var[i];
                     if !w.is_finite() {
                         continue;
                     }
@@ -934,26 +941,38 @@ pub fn fit_legendre_continuum(
     let mut iterations = 0usize;
     let do_clip = sigma_clip.is_finite() && sigma_clip > 0.0 && max_iter > 0;
     if do_clip {
+        // Hoisted scratch buffers reused across sigma-clipping iterations
+        let mut active_indices: Vec<usize> = Vec::with_capacity(n);
+        let mut active_res: Vec<f64> = Vec::with_capacity(n);
+        let mut scratch: Vec<f64> = Vec::with_capacity(n);
+        let mut next_mask: Vec<bool> = vec![false; n];
+        let mut neg_outliers: Vec<usize> = Vec::with_capacity(n / 4 + 1);
+        let mut pos_outliers: Vec<usize> = Vec::with_capacity(n / 4 + 1);
+
         for _iter in 0..max_iter {
-            // Compute residuals on currently active anchor pixels
-            let mut active_res: Vec<f64> = Vec::new();
+            active_indices.clear();
+            active_res.clear();
             for i in 0..n {
                 if !mask[i] {
                     continue;
                 }
+                let p = &basis[i];
                 let mut c_val = 0.0;
                 for k in 0..m {
-                    c_val += coeffs[k] * basis[i][k];
+                    c_val += coeffs[k] * p[k];
                 }
+                active_indices.push(i);
                 active_res.push(flux[i] - c_val);
             }
 
             // Robust scatter scale when formal errors are absent
             let robust_sigma = if !has_formal_err && !active_res.is_empty() {
-                let mut tmp = active_res.clone();
-                let med = median_f64(&mut tmp);
-                let mut abs_dev: Vec<f64> = active_res.iter().map(|&r| (r - med).abs()).collect();
-                let mad = median_f64(&mut abs_dev);
+                scratch.clear();
+                scratch.extend_from_slice(&active_res);
+                let med = median_f64(&mut scratch);
+                scratch.clear();
+                scratch.extend(active_res.iter().map(|&r| (r - med).abs()));
+                let mad = median_f64(&mut scratch);
                 let s = 1.4826 * mad;
                 if s > 1e-12 {
                     s
@@ -967,26 +986,18 @@ pub fn fit_legendre_continuum(
                 0.0
             };
 
-            let mut next_mask = mask.clone();
-            let mut neg_outliers: Vec<usize> = Vec::new();
-            let mut pos_outliers: Vec<usize> = Vec::new();
-            for i in 0..n {
-                if !mask[i] {
-                    continue;
-                }
-                let mut c_val = 0.0;
-                for k in 0..m {
-                    c_val += coeffs[k] * basis[i][k];
-                }
-                let r = flux[i] - c_val;
+            neg_outliers.clear();
+            pos_outliers.clear();
+            for (&i, &r) in active_indices.iter().zip(active_res.iter()) {
                 let scale = if has_formal_err {
                     sigmas[i]
                 } else {
                     robust_sigma
                 };
-                if r < -sigma_clip * scale {
+                let thresh = sigma_clip * scale;
+                if r < -thresh {
                     neg_outliers.push(i);
-                } else if r > sigma_clip * scale {
+                } else if r > thresh {
                     pos_outliers.push(i);
                 }
             }
@@ -999,16 +1010,16 @@ pub fn fit_legendre_continuum(
                 &pos_outliers
             };
             let newly_clipped = to_clip.len();
-            for &idx in to_clip {
-                next_mask[idx] = false;
-            }
-
-            let remaining = next_mask.iter().filter(|&&b| b).count();
+            let remaining = active_indices.len().saturating_sub(newly_clipped);
             if newly_clipped == 0 || remaining < m {
                 break;
             }
+            next_mask.copy_from_slice(&mask);
+            for &idx in to_clip {
+                next_mask[idx] = false;
+            }
             if let Some((next_c, next_cov)) = fit_once(&next_mask) {
-                mask = next_mask;
+                std::mem::swap(&mut mask, &mut next_mask);
                 coeffs = next_c;
                 cov = next_cov;
                 iterations += 1;
@@ -1140,18 +1151,18 @@ pub struct CogResponse {
 /// across the Doppler core and intermediate wings, and its exact 3-term asymptotic Faddeeva
 /// Lorentzian expansion in the extreme far damping wings ($u > 50$ and $u > 15 a$) to avoid
 /// floating-point cancellation at $u \sim 10^4\text{--}10^6$.
+const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
+
 #[inline]
 fn voigt_h_exact(a: f64, u: f64) -> f64 {
     if a > 0.0 && u > 50.0 && u > 15.0 * a {
         let u2 = u * u;
         let a2 = a * a;
-        let r2 = u2 + a2;
-        let inv_r2 = 1.0 / r2;
+        let inv_r2 = 1.0 / (u2 + a2);
         let inv_r4 = inv_r2 * inv_r2;
-        let term1 = 1.0;
         let term2 = 0.5 * (3.0 * u2 - a2) * inv_r4;
         let term3 = 0.75 * (5.0 * u2 * u2 - 10.0 * u2 * a2 + a2 * a2) * (inv_r4 * inv_r4);
-        (a / (PI.sqrt() * r2)) * (term1 + term2 + term3)
+        (a * INV_SQRT_PI * inv_r2) * (1.0 + term2 + term3)
     } else {
         faddeeva_voigt_h(a, u)
     }
@@ -1234,18 +1245,15 @@ pub fn curve_of_growth_ew_ma(
     // 1. Core + saturated knee: composite 8-pt Gauss-Legendre on [0, u_core] (16 panels)
     const CORE_PANELS: usize = 16;
     let core_du = u_core / (CORE_PANELS as f64);
-    let mut half_integral = 0.0_f64;
+    let half_core = 0.5 * core_du;
+    let mut core_sum = 0.0_f64;
     for p in 0..CORE_PANELS {
-        let x0 = (p as f64) * core_du;
-        let mid = x0 + 0.5 * core_du;
-        let half = 0.5 * core_du;
-        let mut panel_sum = 0.0_f64;
+        let mid = (p as f64) * core_du + half_core;
         for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-            let u = mid + half * node;
-            panel_sum += weight * absorb_at(u);
+            core_sum += weight * absorb_at(mid + half_core * node);
         }
-        half_integral += half * panel_sum;
     }
+    let mut half_integral = half_core * core_sum;
 
     // 2. Logarithmic damping-wing grid on [u_core, u_max] via t = ln(u), du = u dt (16 panels)
     const WING_PANELS: usize = 16;
@@ -1253,17 +1261,16 @@ pub fn curve_of_growth_ew_ma(
     let t1 = u_max.ln();
     if t1 > t0 {
         let wing_dt = (t1 - t0) / (WING_PANELS as f64);
+        let half_wing = 0.5 * wing_dt;
+        let mut wing_sum = 0.0_f64;
         for p in 0..WING_PANELS {
-            let ta = t0 + (p as f64) * wing_dt;
-            let mid = ta + 0.5 * wing_dt;
-            let half = 0.5 * wing_dt;
-            let mut panel_sum = 0.0_f64;
+            let mid = t0 + (p as f64) * wing_dt + half_wing;
             for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
-                let u = (mid + half * node).exp();
-                panel_sum += weight * u * absorb_at(u);
+                let u = (mid + half_wing * node).exp();
+                wing_sum += weight * u * absorb_at(u);
             }
-            half_integral += half * panel_sum;
         }
+        half_integral += half_wing * wing_sum;
     }
 
     // 3. Exact analytic far-wing Lorentzian tail beyond u_max (where tau(u) ~ u_d^2 / u^2 << 1)
@@ -1521,6 +1528,21 @@ pub fn compute_velocity_xcorr(
         };
     }
 
+    // Precompute prefix sums so per-lag window means are O(1), halving memory passes
+    // while retaining two-pass centered variance stability.
+    let mut prefix_a = Vec::with_capacity(n + 1);
+    let mut prefix_b = Vec::with_capacity(n + 1);
+    prefix_a.push(0.0_f64);
+    prefix_b.push(0.0_f64);
+    let mut acc_a = 0.0_f64;
+    let mut acc_b = 0.0_f64;
+    for (&a_val, &b_val) in da.iter().zip(db.iter()) {
+        acc_a += a_val;
+        acc_b += b_val;
+        prefix_a.push(acc_a);
+        prefix_b.push(acc_b);
+    }
+
     // Exact zero-mean normalized Pearson cross-correlation at each integer pixel lag k:
     // lag k pairs d_A[i] with d_B[i + k] so positive k corresponds to v_B > v_A.
     for k in -max_lag_pix..=max_lag_pix {
@@ -1538,22 +1560,19 @@ pub fn compute_velocity_xcorr(
             continue;
         }
 
-        let mut sum_a = 0.0_f64;
-        let mut sum_b = 0.0_f64;
-        for j in 0..len {
-            sum_a += da[start_a + j];
-            sum_b += db[start_b + j];
-        }
         let inv_len = 1.0 / (len as f64);
-        let mean_a = sum_a * inv_len;
-        let mean_b = sum_b * inv_len;
+        let mean_a = (prefix_a[start_a + len] - prefix_a[start_a]) * inv_len;
+        let mean_b = (prefix_b[start_b + len] - prefix_b[start_b]) * inv_len;
 
         let mut num = 0.0_f64;
         let mut den_a = 0.0_f64;
         let mut den_b = 0.0_f64;
-        for j in 0..len {
-            let xa = da[start_a + j] - mean_a;
-            let xb = db[start_b + j] - mean_b;
+        for (&a_val, &b_val) in da[start_a..(start_a + len)]
+            .iter()
+            .zip(&db[start_b..(start_b + len)])
+        {
+            let xa = a_val - mean_a;
+            let xb = b_val - mean_b;
             num += xa * xb;
             den_a += xa * xa;
             den_b += xb * xb;
@@ -1905,18 +1924,18 @@ pub fn compute_radial_ensemble_stats(
 
 use crate::text_util::escape_latex as escape_latex_text;
 
-fn format_bin_edge_kpc(v: f64) -> String {
+fn write_bin_edge_kpc(out: &mut String, v: f64) {
     if (v - v.round()).abs() < 1e-6 {
-        format!("{:.0}", v.round())
+        let _ = write!(out, "{:.0}", v.round());
     } else {
-        format!("{v:.1}")
+        let _ = write!(out, "{v:.1}");
     }
 }
 
-fn format_wilson_latex(fc: f64, lo: f64, hi: f64) -> String {
+fn write_wilson_latex(out: &mut String, fc: f64, lo: f64, hi: f64) {
     let err_hi = (hi - fc).max(0.0);
     let err_lo = (fc - lo).max(0.0);
-    format!("${fc:.2}^{{+{err_hi:.2}}}_{{-{err_lo:.2}}}$")
+    let _ = write!(out, "${fc:.2}^{{+{err_hi:.2}}}_{{-{err_lo:.2}}}$");
 }
 
 /// Format [`RadialEnsembleStats`] as a ready-to-paste ApJ AASTeX `deluxetable`
@@ -1940,86 +1959,93 @@ pub fn format_radial_ensemble_latex(stats: &RadialEnsembleStats) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let label_slug = if ion_slug.is_empty() {
-        "ion".to_string()
+        "ion"
     } else {
-        ion_slug
+        ion_slug.as_str()
     };
 
-    let mut lines = Vec::with_capacity(stats.bins.len() + 18);
-    lines.push("% Generated by HaloSight (ApJ deluxetable radial ensemble summary)".to_string());
-    lines.push("\\begin{deluxetable}{crccc}".to_string());
-    lines.push(format!(
+    let mut out = String::with_capacity(768 + stats.bins.len() * 96);
+    out.push_str("% Generated by HaloSight (ApJ deluxetable radial ensemble summary)\n");
+    out.push_str("\\begin{deluxetable}{crccc}\n");
+    let _ = writeln!(
+        out,
         "\\tablecaption{{Radial {ion_esc} Column Density and Covering Fraction Summary for {halo_esc} \\label{{tab:radial_{label_slug}}}}}"
-    ));
-    lines.push("\\tablehead{".to_string());
-    lines.push(format!(
+    );
+    out.push_str("\\tablehead{\n");
+    let _ = writeln!(
+        out,
         "\\colhead{{$b$}} & \\colhead{{$N_{{\\rm rays}}$}} & \\colhead{{Median $\\log N$}} & \\colhead{{IQR $[p_{{25}}, p_{{75}}]$}} & \\colhead{{$f_c$ ($\\log N \\ge {:.2}$)}} \\\\",
         stats.log_n_threshold
-    ));
-    lines.push(
-        "\\colhead{(kpc)} & \\colhead{} & \\colhead{(cm$^{-2}$)} & \\colhead{(cm$^{-2}$)} & \\colhead{(68\\% Wilson CI)}"
-            .to_string(),
     );
-    lines.push("}".to_string());
-    lines.push("\\startdata".to_string());
+    out.push_str("\\colhead{(kpc)} & \\colhead{} & \\colhead{(cm$^{-2}$)} & \\colhead{(cm$^{-2}$)} & \\colhead{(68\\% Wilson CI)}\n");
+    out.push_str("}\n");
+    out.push_str("\\startdata\n");
 
     for bin in &stats.bins {
-        let b_range = format!(
-            "${}\\text{{--}}{}$",
-            format_bin_edge_kpc(bin.b_min_kpc),
-            format_bin_edge_kpc(bin.b_max_kpc)
-        );
+        out.push('$');
+        write_bin_edge_kpc(&mut out, bin.b_min_kpc);
+        out.push_str("\\text{--}");
+        write_bin_edge_kpc(&mut out, bin.b_max_kpc);
+        out.push('$');
         if bin.n_rays == 0 {
-            lines.push(format!(
-                "{b_range} & 0 & \\nodata & \\nodata & \\nodata \\\\"
-            ));
+            out.push_str(" & 0 & \\nodata & \\nodata & \\nodata \\\\\n");
         } else {
-            let med = bin
-                .median_log_n
-                .map(|m| format!("${m:.2}$"))
-                .unwrap_or_else(|| "\\nodata".to_string());
-            let iqr = match (bin.p25_log_n, bin.p75_log_n) {
-                (Some(p25), Some(p75)) => format!("$[{p25:.2},\\,{p75:.2}]$"),
-                _ => "\\nodata".to_string(),
-            };
-            let fc_str = format_wilson_latex(bin.covering_fraction, bin.fc_ci68_lo, bin.fc_ci68_hi);
-            lines.push(format!(
-                "{b_range} & {} & {med} & {iqr} & {fc_str} \\\\",
-                bin.n_rays
-            ));
+            let _ = write!(out, " & {} & ", bin.n_rays);
+            match bin.median_log_n {
+                Some(m) => {
+                    let _ = write!(out, "${m:.2}$");
+                }
+                None => out.push_str("\\nodata"),
+            }
+            out.push_str(" & ");
+            match (bin.p25_log_n, bin.p75_log_n) {
+                (Some(p25), Some(p75)) => {
+                    let _ = write!(out, "$[{p25:.2},\\,{p75:.2}]$");
+                }
+                _ => out.push_str("\\nodata"),
+            }
+            out.push_str(" & ");
+            write_wilson_latex(&mut out, bin.covering_fraction, bin.fc_ci68_lo, bin.fc_ci68_hi);
+            out.push_str(" \\\\\n");
         }
     }
 
-    lines.push("\\hline".to_string());
+    out.push_str("\\hline\n");
     if stats.total_rays == 0 {
-        lines.push("All & 0 & \\nodata & \\nodata & \\nodata \\\\".to_string());
+        out.push_str("All & 0 & \\nodata & \\nodata & \\nodata \\\\\n");
     } else {
-        let med = stats
-            .overall_median_log_n
-            .map(|m| format!("${m:.2}$"))
-            .unwrap_or_else(|| "\\nodata".to_string());
-        let iqr = match (stats.overall_p25_log_n, stats.overall_p75_log_n) {
-            (Some(p25), Some(p75)) => format!("$[{p25:.2},\\,{p75:.2}]$"),
-            _ => "\\nodata".to_string(),
-        };
-        let fc_str = format_wilson_latex(
+        let _ = write!(out, "All & {} & ", stats.total_rays);
+        match stats.overall_median_log_n {
+            Some(m) => {
+                let _ = write!(out, "${m:.2}$");
+            }
+            None => out.push_str("\\nodata"),
+        }
+        out.push_str(" & ");
+        match (stats.overall_p25_log_n, stats.overall_p75_log_n) {
+            (Some(p25), Some(p75)) => {
+                let _ = write!(out, "$[{p25:.2},\\,{p75:.2}]$");
+            }
+            _ => out.push_str("\\nodata"),
+        }
+        out.push_str(" & ");
+        write_wilson_latex(
+            &mut out,
             stats.overall_covering_fraction,
             stats.overall_fc_ci68_lo,
             stats.overall_fc_ci68_hi,
         );
-        lines.push(format!(
-            "All & {} & {med} & {iqr} & {fc_str} \\\\",
-            stats.total_rays
-        ));
+        out.push_str(" \\\\\n");
     }
 
-    lines.push("\\enddata".to_string());
-    lines.push(format!(
+    out.push_str("\\enddata\n");
+    let _ = writeln!(
+        out,
         "\\tablecomments{{Radial ensemble statistics for {ion_esc} across {halo_esc}. Covering fraction $f_c$ is evaluated at $\\log_{{10}}(N / \\mathrm{{cm}}^{{-2}}) \\ge {:.2}$ with 68\\% ($1\\sigma$) Wilson score confidence intervals.}}",
         stats.log_n_threshold
-    ));
-    lines.push("\\end{deluxetable}".to_string());
-    lines.join("\n")
+    );
+    out.push_str("\\end{deluxetable}");
+    out
 }
 
 fn escape_csv_field(s: &str) -> String {
@@ -2032,18 +2058,15 @@ fn escape_csv_field(s: &str) -> String {
 
 /// Format [`RadialEnsembleStats`] as an RFC-4180 CSV radial summary table.
 pub fn format_radial_ensemble_csv(stats: &RadialEnsembleStats) -> String {
-    let mut lines = Vec::with_capacity(stats.bins.len() + 2);
-    lines.push(
-        "halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays,n_detected,median_log_n,p25_log_n,p75_log_n,iqr_log_n,covering_fraction,fc_ci68_lo,fc_ci68_hi"
-            .to_string(),
-    );
     let halo_csv = escape_csv_field(&stats.halo_name);
     let ion_csv = escape_csv_field(&stats.ion);
+    let mut out = String::with_capacity(160 + stats.bins.len() * (halo_csv.len() + ion_csv.len() + 96));
+    out.push_str("halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays,n_detected,median_log_n,p25_log_n,p75_log_n,iqr_log_n,covering_fraction,fc_ci68_lo,fc_ci68_hi\n");
 
     for bin in &stats.bins {
-        let fmt_opt = |v: Option<f64>| v.map(|x| format!("{x:.4}")).unwrap_or_default();
-        lines.push(format!(
-            "{},{},{:.4},{:.3},{:.3},{},{},{},{},{},{},{:.4},{:.4},{:.4}",
+        let _ = write!(
+            out,
+            "{},{},{:.4},{:.3},{:.3},{},{},",
             halo_csv,
             ion_csv,
             stats.log_n_threshold,
@@ -2051,17 +2074,32 @@ pub fn format_radial_ensemble_csv(stats: &RadialEnsembleStats) -> String {
             bin.b_max_kpc,
             bin.n_rays,
             bin.n_detected,
-            fmt_opt(bin.median_log_n),
-            fmt_opt(bin.p25_log_n),
-            fmt_opt(bin.p75_log_n),
-            fmt_opt(bin.iqr_log_n),
+        );
+        if let Some(x) = bin.median_log_n {
+            let _ = write!(out, "{x:.4}");
+        }
+        out.push(',');
+        if let Some(x) = bin.p25_log_n {
+            let _ = write!(out, "{x:.4}");
+        }
+        out.push(',');
+        if let Some(x) = bin.p75_log_n {
+            let _ = write!(out, "{x:.4}");
+        }
+        out.push(',');
+        if let Some(x) = bin.iqr_log_n {
+            let _ = write!(out, "{x:.4}");
+        }
+        let _ = writeln!(
+            out,
+            ",{:.4},{:.4},{:.4}",
             bin.covering_fraction,
             bin.fc_ci68_lo,
             bin.fc_ci68_hi,
-        ));
+        );
     }
 
-    format!("{}\n", lines.join("\n"))
+    out
 }
 
 /// Default number of equal-width folded azimuthal bins spanning $[0^\circ, 90^\circ]$ (`15°` each).
@@ -4354,5 +4392,57 @@ mod tests {
             (TWO_KB_OVER_MP_KMS2_PER_K - expected_2kb_over_u).abs() / expected_2kb_over_u < 1e-6,
             "TWO_KB_OVER_MP_KMS2_PER_K={TWO_KB_OVER_MP_KMS2_PER_K} must match 2*k_B/u={expected_2kb_over_u}"
         );
+    }
+
+    #[test]
+    fn wave97c_golden_parity_kinematics_kernels_and_exporters() {
+        // 1. Velocity xcorr prefix-sum optimization parity vs direct two-pass Pearson correlation
+        let n = 121usize;
+        let vel: Vec<f64> = (0..n).map(|i| -300.0 + (i as f64) * 5.0).collect();
+        let flux_a: Vec<f64> = vel
+            .iter()
+            .map(|&v| 1.0 - 0.65 * (-((v + 20.0) / 22.0).powi(2)).exp())
+            .collect();
+        let flux_b: Vec<f64> = vel
+            .iter()
+            .map(|&v| 1.0 - 0.55 * (-((v - 15.0) / 25.0).powi(2)).exp())
+            .collect();
+        let xcorr = compute_velocity_xcorr(&vel, &flux_a, &flux_b, 120.0);
+        // Check zero-lag and peak-lag directly
+        let da: Vec<f64> = flux_a.iter().map(|&f| (1.0 - f).max(0.0)).collect();
+        let db: Vec<f64> = flux_b.iter().map(|&f| (1.0 - f).max(0.0)).collect();
+        let zero_idx = xcorr.lags_kms.iter().position(|&l| l.abs() < 1e-9).unwrap();
+        let ma = da.iter().sum::<f64>() / (n as f64);
+        let mb = db.iter().sum::<f64>() / (n as f64);
+        let num: f64 = da.iter().zip(&db).map(|(&a, &b)| (a - ma) * (b - mb)).sum();
+        let va: f64 = da.iter().map(|&a| (a - ma).powi(2)).sum();
+        let vb: f64 = db.iter().map(|&b| (b - mb).powi(2)).sum();
+        let r0_ref = num / (va * vb).sqrt();
+        assert!((xcorr.xi[zero_idx] - r0_ref).abs() <= 1e-12);
+        assert!((xcorr.dv_peak_kms - 35.0).abs() < 1.0);
+
+        // 2. Legendre continuum fit with hoisted scratch reuse
+        let flux_err = vec![0.02; n];
+        let fit = fit_legendre_continuum(&vel, &flux_a, &flux_err, &[(-300.0, 300.0)], 2, 2.5, 5);
+        assert!(fit.n_clipped_pixels > 0);
+        assert!((fit.continuum_curve[0] - 1.0).abs() < 1e-2);
+
+        // 3. Curve of growth far-wing parity
+        let ew = curve_of_growth_ew_ma(20.5, 25.0, 1215.6701, 0.4164, 6.265e8);
+        assert!(ew > 5_000.0 && ew.is_finite());
+
+        // 4. Radial ensemble LaTeX & CSV exporter formatting parity
+        let rays = vec![
+            EnsembleSightlineSample { b_kpc: 15.0, log_n: 15.2 },
+            EnsembleSightlineSample { b_kpc: 35.0, log_n: 14.1 },
+            EnsembleSightlineSample { b_kpc: 85.0, log_n: 13.0 },
+        ];
+        let stats = compute_radial_ensemble_stats("TNG50_Halo0", "HI", &rays, &[0.0, 50.0, 100.0], 14.0);
+        let tex = format_radial_ensemble_latex(&stats);
+        let csv = format_radial_ensemble_csv(&stats);
+        assert!(tex.starts_with("% Generated by HaloSight"));
+        assert!(tex.ends_with("\\end{deluxetable}"));
+        assert!(csv.starts_with("halo,ion,log_n_threshold,"));
+        assert!(csv.ends_with('\n'));
     }
 }

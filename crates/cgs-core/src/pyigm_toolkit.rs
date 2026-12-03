@@ -44,6 +44,59 @@ const M_PROTON_G: f64 = 1.672_621_923_69e-24;
 const RHO_CRIT_0_G_CM3: f64 = 8.532e-30;
 /// 1 Mpc in cm.
 const MPC_TO_CM: f64 = 3.085_677_581_491_367e24;
+/// ln(10).
+const LN_10: f64 = std::f64::consts::LN_10;
+/// Hubble distance c / H_0 in Mpc.
+const D_H_MPC: f64 = C_KMS / H0_KMS_MPC;
+/// Prefactor for Omega_HI * 10^3 = (H_0 * m_p / (c * rho_crit,0)) * 10^3.
+const OMEGA_HI_PREFACTOR_1E3: f64 =
+    (((H0_KMS_MPC * 1.0e5) / MPC_TO_CM) * M_PROTON_G / ((C_KMS * 1.0e5) * RHO_CRIT_0_G_CM3))
+        * 1.0e3;
+const INOUE_N_C: f64 = 1.6e17;
+const INV_INOUE_N_C: f64 = 1.0 / INOUE_N_C;
+const INV_INOUE_1E21: f64 = 1.0e-21;
+const INV_INOUE_3P5E21: f64 = 1.0 / 3.5e21;
+const INV_INOUE_2P4E19: f64 = 1.0 / 2.4e19;
+const INV_3P4: f64 = 1.0 / 3.4;
+
+/// Anchored knots (log N_HI, log10 f(N_HI, X)) from Prochaska+14 Table 3 / Fig. 12 at z ~ 2.4.
+const PROCHASKA_KNOTS: [(f64, f64); 8] = [
+    (12.0, -10.85),
+    (14.5, -14.85),
+    (16.2, -17.65),
+    (17.2, -19.25),
+    (19.0, -21.05),
+    (20.3, -22.58),
+    (21.5, -24.85),
+    (22.5, -28.05),
+];
+
+/// Precomputed linear slopes between consecutive `PROCHASKA_KNOTS`.
+const PROCHASKA_SLOPES: [f64; 7] = [
+    (PROCHASKA_KNOTS[1].1 - PROCHASKA_KNOTS[0].1) / (PROCHASKA_KNOTS[1].0 - PROCHASKA_KNOTS[0].0),
+    (PROCHASKA_KNOTS[2].1 - PROCHASKA_KNOTS[1].1) / (PROCHASKA_KNOTS[2].0 - PROCHASKA_KNOTS[1].0),
+    (PROCHASKA_KNOTS[3].1 - PROCHASKA_KNOTS[2].1) / (PROCHASKA_KNOTS[3].0 - PROCHASKA_KNOTS[2].0),
+    (PROCHASKA_KNOTS[4].1 - PROCHASKA_KNOTS[3].1) / (PROCHASKA_KNOTS[4].0 - PROCHASKA_KNOTS[3].0),
+    (PROCHASKA_KNOTS[5].1 - PROCHASKA_KNOTS[4].1) / (PROCHASKA_KNOTS[5].0 - PROCHASKA_KNOTS[4].0),
+    (PROCHASKA_KNOTS[6].1 - PROCHASKA_KNOTS[5].1) / (PROCHASKA_KNOTS[6].0 - PROCHASKA_KNOTS[5].0),
+    (PROCHASKA_KNOTS[7].1 - PROCHASKA_KNOTS[6].1) / (PROCHASKA_KNOTS[7].0 - PROCHASKA_KNOTS[6].0),
+];
+
+static INOUE_NORM_LAF: OnceLock<f64> = OnceLock::new();
+static INOUE_HIGH_Z_PREFACTOR: OnceLock<f64> = OnceLock::new();
+
+#[inline]
+fn inoue_norm_laf() -> f64 {
+    *INOUE_NORM_LAF.get_or_init(|| {
+        let beta_laf = 1.7_f64;
+        (beta_laf - 1.0) / (1.0e12_f64.powf(1.0 - beta_laf) - 1.0e23_f64.powf(1.0 - beta_laf))
+    })
+}
+
+#[inline]
+fn inoue_high_z_prefactor() -> f64 {
+    *INOUE_HIGH_Z_PREFACTOR.get_or_init(|| 500.0 * (5.7 / 2.2_f64).powf(2.7))
+}
 
 const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -260,8 +313,7 @@ pub fn absorption_dx_dz(z: f64) -> f64 {
 #[inline]
 pub fn dl_proper_dz_pmpc(z: f64) -> f64 {
     let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
-    let d_h_mpc = C_KMS / H0_KMS_MPC;
-    d_h_mpc / ((1.0 + z_safe) * hubble_e(z_safe))
+    D_H_MPC / ((1.0 + z_safe) * hubble_e(z_safe))
 }
 
 /// Classify a `log10(N_HI / cm^-2)` value into its standard IGM/CGM regime.
@@ -277,6 +329,169 @@ pub fn classify_nhi_regime(log_nhi: f64) -> &'static str {
     }
 }
 
+/// Precomputed per-redshift CDDF & cosmology context hoisted across all N_HI integrals.
+struct CddfZContext {
+    model: CddfModel,
+    dx_dz: f64,
+    inv_dx_dz: f64,
+    dl_dz: f64,
+    horizon_pmpc: f64,
+    // Prochaska+14 invariants
+    gamma_minus_half: f64,
+    log10_zp1_over_3p4: f64,
+    // Inoue+14 invariants
+    f_laf_z_norm: f64,
+    f_dla_z_scaled: f64,
+    // Double Power-Law invariants
+    dpl_log_n_star: f64,
+    dpl_beta_1: f64,
+    dpl_delta_beta: f64,
+    dpl_base_shift: f64,
+}
+
+impl CddfZContext {
+    fn new(
+        model: CddfModel,
+        z: f64,
+        gamma_z: f64,
+        dpl_log_n_star: f64,
+        dpl_beta_1: f64,
+        dpl_beta_2: f64,
+    ) -> Self {
+        let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
+        let zp1 = 1.0 + z_safe;
+        let e_z = (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt();
+        let dx_dz = (zp1 * zp1) / e_z;
+        let inv_dx_dz = 1.0 / dx_dz;
+        let horizon_pmpc = D_H_MPC / e_z;
+        let dl_dz = horizon_pmpc / zp1;
+        let log10_zp1_over_3p4 = (zp1 * INV_3P4).log10();
+
+        let (f_laf_z_norm, f_dla_z_scaled) = if model == CddfModel::Inoue2014 {
+            let f_laf_z = if z_safe < 1.2 {
+                500.0 * (zp1 / 2.2).powf(0.2)
+            } else if z_safe < 4.7 {
+                500.0 * (zp1 / 2.2).powf(2.7)
+            } else {
+                inoue_high_z_prefactor() * (zp1 / 5.7).powf(4.5)
+            };
+            let u_dla = zp1 / 3.0;
+            let f_dla_z = if z_safe < 2.0 {
+                1.1 * u_dla
+            } else {
+                1.1 * u_dla * u_dla
+            };
+            (f_laf_z * inoue_norm_laf(), f_dla_z * INV_INOUE_2P4E19)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let dpl_log_f_star = -23.05 - 1.48 * (dpl_log_n_star - 20.5);
+        let dpl_delta_beta = (dpl_beta_2 - dpl_beta_1).max(0.05);
+        let dpl_z_shift = (gamma_z - 0.5) * 0.7 * log10_zp1_over_3p4;
+
+        Self {
+            model,
+            dx_dz,
+            inv_dx_dz,
+            dl_dz,
+            horizon_pmpc,
+            gamma_minus_half: gamma_z - 0.5,
+            log10_zp1_over_3p4,
+            f_laf_z_norm,
+            f_dla_z_scaled,
+            dpl_log_n_star,
+            dpl_beta_1,
+            dpl_delta_beta,
+            dpl_base_shift: dpl_log_f_star + dpl_z_shift,
+        }
+    }
+
+    #[inline]
+    fn eval_prochaska14_log_f_nx(&self, log_nhi: f64) -> f64 {
+        let base_log_f = if log_nhi <= PROCHASKA_KNOTS[0].0 {
+            PROCHASKA_KNOTS[0].1 + PROCHASKA_SLOPES[0] * (log_nhi - PROCHASKA_KNOTS[0].0)
+        } else if log_nhi >= PROCHASKA_KNOTS[7].0 {
+            PROCHASKA_KNOTS[7].1 + PROCHASKA_SLOPES[6] * (log_nhi - PROCHASKA_KNOTS[7].0)
+        } else {
+            let mut idx = 0usize;
+            while idx < 6 && log_nhi > PROCHASKA_KNOTS[idx + 1].0 {
+                idx += 1;
+            }
+            PROCHASKA_KNOTS[idx].1 + PROCHASKA_SLOPES[idx] * (log_nhi - PROCHASKA_KNOTS[idx].0)
+        };
+        let dla_weight = 1.0 / (1.0 + (-2.0 * (log_nhi - 20.0)).exp());
+        let eff_gamma_x = self.gamma_minus_half * (1.0 - 0.65 * dla_weight);
+        base_log_f + eff_gamma_x * self.log10_zp1_over_3p4
+    }
+
+    #[inline]
+    fn eval_inoue14_f_nx_from_nhi(&self, nhi: f64) -> f64 {
+        let g_laf_scaled =
+            self.f_laf_z_norm * nhi.powf(-1.7) * (-(nhi * INV_INOUE_1E21).powf(1.2)).exp();
+        let x_c = nhi * INV_INOUE_N_C;
+        let g_dla_raw = x_c.powf(-0.9) * (-(nhi * INV_INOUE_3P5E21)).exp() * (1.0 - (-x_c).exp());
+        let d2n_dndz = (g_laf_scaled + self.f_dla_z_scaled * g_dla_raw.max(0.0)).max(1.0e-40);
+        (d2n_dndz * self.inv_dx_dz).max(1.0e-40)
+    }
+
+    #[inline]
+    fn eval_dpl_log_f_nx(&self, log_nhi: f64) -> f64 {
+        let x = log_nhi - self.dpl_log_n_star;
+        let u = self.dpl_delta_beta * x;
+        let log10_denom = if u > 20.0 {
+            u
+        } else if u < -20.0 {
+            0.0
+        } else {
+            (1.0 + (LN_10 * u).exp()).log10()
+        };
+        self.dpl_base_shift - self.dpl_beta_1 * x - log10_denom
+    }
+
+    #[inline]
+    fn eval_log_f_nx(&self, log_nhi: f64) -> f64 {
+        match self.model {
+            CddfModel::Prochaska2014 => self.eval_prochaska14_log_f_nx(log_nhi),
+            CddfModel::Inoue2014 => {
+                let nhi = (LN_10 * log_nhi).exp();
+                self.eval_inoue14_f_nx_from_nhi(nhi).log10()
+            }
+            CddfModel::DoublePowerLaw => self.eval_dpl_log_f_nx(log_nhi),
+        }
+    }
+
+    /// Evaluate `f(N_HI, X) * N_HI` directly, avoiding `log10` -> `10^x` round-trips for Inoue+14.
+    #[inline]
+    fn eval_n_times_f_nx(&self, log_nhi: f64, nhi: f64) -> f64 {
+        match self.model {
+            CddfModel::Prochaska2014 => {
+                let log_f = self.eval_prochaska14_log_f_nx(log_nhi);
+                (LN_10 * (log_f + log_nhi)).exp()
+            }
+            CddfModel::Inoue2014 => self.eval_inoue14_f_nx_from_nhi(nhi) * nhi,
+            CddfModel::DoublePowerLaw => {
+                let log_f = self.eval_dpl_log_f_nx(log_nhi);
+                (LN_10 * (log_f + log_nhi)).exp()
+            }
+        }
+    }
+
+    #[inline]
+    fn lambda_mfp_worseck14_pmpc(&self, z_safe: f64) -> f64 {
+        let raw = 37.0 * ((1.0 + z_safe) * 0.2).powf(-5.4);
+        if !raw.is_finite() || raw <= 0.0 {
+            return self.horizon_pmpc;
+        }
+        let combined = (raw * self.horizon_pmpc) / (raw + self.horizon_pmpc);
+        if combined.is_finite() {
+            combined
+        } else {
+            self.horizon_pmpc
+        }
+    }
+}
+
 /// Evaluate `log10 f(N_HI, X)` (in `cm^2`) for the requested model at `(log_nhi, z)`.
 pub fn eval_log_f_nx(
     model: CddfModel,
@@ -287,131 +502,8 @@ pub fn eval_log_f_nx(
     dpl_beta_1: f64,
     dpl_beta_2: f64,
 ) -> f64 {
-    let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
-    match model {
-        CddfModel::Prochaska2014 => eval_prochaska14_log_f_nx(log_nhi, z_safe, gamma_z),
-        CddfModel::Inoue2014 => eval_inoue14_log_f_nx(log_nhi, z_safe),
-        CddfModel::DoublePowerLaw => eval_double_power_law_log_f_nx(
-            log_nhi,
-            z_safe,
-            gamma_z,
-            dpl_log_n_star,
-            dpl_beta_1,
-            dpl_beta_2,
-        ),
-    }
-}
-
-/// Prochaska et al. (2014, MNRAS, 438, 476) piecewise-smooth broken power-law
-/// `log10 f(N_HI, X)` anchored at `z_ref = 2.4`, scaled by `((1+z)/(1+z_ref))^(gamma_z - 0.5)`
-/// in absorption-path space `X` (so `f(N, z) = f(N, X) * dX/dz` evolves roughly as `(1+z)^gamma_z`).
-fn eval_prochaska14_log_f_nx(log_nhi: f64, z: f64, gamma_z: f64) -> f64 {
-    // Anchored knots (log N_HI, log10 f(N_HI, X)) from Prochaska+14 Table 3 / Fig. 12 at z ~ 2.4
-    const KNOTS: [(f64, f64); 8] = [
-        (12.0, -10.85),
-        (14.5, -14.85),
-        (16.2, -17.65),
-        (17.2, -19.25),
-        (19.0, -21.05),
-        (20.3, -22.58),
-        (21.5, -24.85),
-        (22.5, -28.05),
-    ];
-
-    let base_log_f = if log_nhi <= KNOTS[0].0 {
-        let slope = (KNOTS[1].1 - KNOTS[0].1) / (KNOTS[1].0 - KNOTS[0].0);
-        KNOTS[0].1 + slope * (log_nhi - KNOTS[0].0)
-    } else if log_nhi >= KNOTS[KNOTS.len() - 1].0 {
-        let n = KNOTS.len();
-        let slope = (KNOTS[n - 1].1 - KNOTS[n - 2].1) / (KNOTS[n - 1].0 - KNOTS[n - 2].0);
-        KNOTS[n - 1].1 + slope * (log_nhi - KNOTS[n - 1].0)
-    } else {
-        let mut val = KNOTS[0].1;
-        for w in KNOTS.windows(2) {
-            if log_nhi >= w[0].0 && log_nhi <= w[1].0 {
-                let t = (log_nhi - w[0].0) / (w[1].0 - w[0].0);
-                // Smooth cubic Hermite blend near knots
-                val = w[0].1 + t * (w[1].1 - w[0].1);
-                break;
-            }
-        }
-        val
-    };
-
-    // Absorption-path redshift scaling relative to z_ref = 2.4:
-    // dX/dz scales ~ (1+z)^0.5 at high z, so f(N, X) scales with (gamma_z - 0.5) * 0.7
-    // with weaker evolution at DLA columns (log N >= 20.3).
-    let z_ref = 2.4;
-    let dla_weight = 1.0 / (1.0 + (-(log_nhi - 20.0) / 0.5).exp());
-    let eff_gamma_x = (gamma_z - 0.5) * (1.0 - 0.65 * dla_weight);
-    let z_shift = eff_gamma_x * ((1.0 + z) / (1.0 + z_ref)).log10();
-    base_log_f + z_shift
-}
-
-/// Inoue et al. (2014, MNRAS, 442, 1805) two-component (LAF + DLA) H I distribution.
-/// Returns `log10 f(N_HI, X)` converted from `d^2 N / (dN_HI dz)` via `dX/dz`.
-fn eval_inoue14_log_f_nx(log_nhi: f64, z: f64) -> f64 {
-    let nhi = 10.0_f64.powf(log_nhi);
-    let n_l = 1.0e12_f64;
-    let n_c = 1.6e17_f64;
-    let n_u = 1.0e23_f64;
-
-    // LAF component (Inoue+14 Section 2.1, beta_1 = 1.7, exponential cutoff above ~10^21)
-    let f_laf_z = if z < 1.2 {
-        500.0 * ((1.0 + z) / 2.2).powf(0.2)
-    } else if z < 4.7 {
-        500.0 * ((1.0 + z) / 2.2).powf(2.7)
-    } else {
-        500.0 * (5.7 / 2.2_f64).powf(2.7) * ((1.0 + z) / 5.7).powf(4.5)
-    };
-    let beta_laf = 1.7;
-    let norm_laf = (beta_laf - 1.0) / (n_l.powf(1.0 - beta_laf) - n_u.powf(1.0 - beta_laf));
-    let g_laf = norm_laf * nhi.powf(-beta_laf) * (-(nhi / 1.0e21).powf(1.2)).exp();
-    let d2n_dndz_laf = f_laf_z * g_laf;
-
-    // DLA / LLS component (Inoue+14 Section 2.2, beta_2 = 0.9 with turnover at N_c and cutoff at 10^21.5)
-    let f_dla_z = if z < 2.0 {
-        1.1 * ((1.0 + z) / 3.0).powf(1.0)
-    } else {
-        1.1 * ((1.0 + z) / 3.0).powf(2.0)
-    };
-    let beta_dla = 0.9;
-    let g_dla = (nhi / n_c).powf(-beta_dla)
-        * (-(nhi / 3.5e21)).exp()
-        * (1.0 - (-nhi / n_c).exp())
-        / (2.4e19);
-    let d2n_dndz_dla = f_dla_z * g_dla.max(0.0);
-
-    let d2n_dndz = (d2n_dndz_laf + d2n_dndz_dla).max(1.0e-40);
-    let f_nx = (d2n_dndz / absorption_dx_dz(z)).max(1.0e-40);
-    f_nx.log10()
-}
-
-/// Configurable smooth double power-law `f(N_HI, X)`.
-fn eval_double_power_law_log_f_nx(
-    log_nhi: f64,
-    z: f64,
-    gamma_z: f64,
-    log_n_star: f64,
-    beta_1: f64,
-    beta_2: f64,
-) -> f64 {
-    // Anchor normalization at log N_* = 20.5 -> log f_0 = -23.05 at z_ref = 2.4
-    let log_f_star = -23.05 - 1.48 * (log_n_star - 20.5);
-    let x = log_nhi - log_n_star;
-    let term1 = -beta_1 * x;
-    let delta_beta = (beta_2 - beta_1).max(0.05);
-    // -log10(1 + 10^(delta_beta * x)) computed stably
-    let u = delta_beta * x;
-    let log10_denom = if u > 20.0 {
-        u
-    } else if u < -20.0 {
-        0.0
-    } else {
-        (1.0 + 10.0_f64.powf(u)).log10()
-    };
-    let z_shift = (gamma_z - 0.5) * 0.7 * ((1.0 + z) / 3.4).log10();
-    log_f_star + term1 - log10_denom + z_shift
+    let ctx = CddfZContext::new(model, z, gamma_z, dpl_log_n_star, dpl_beta_1, dpl_beta_2);
+    ctx.eval_log_f_nx(log_nhi)
 }
 
 /// Worseck et al. (2014, MNRAS, 445, 1745, Eq. 7) mean free path of ionizing photons
@@ -420,8 +512,8 @@ fn eval_double_power_law_log_f_nx(
 pub fn lambda_mfp_worseck14_pmpc(z: f64) -> f64 {
     let z_safe = if z.is_finite() { z.max(-0.999_999) } else { 0.0 };
     // Smooth harmonic cap against the Hubble horizon c / H(z)
-    let horizon_pmpc = C_KMS / (H0_KMS_MPC * hubble_e(z_safe));
-    let raw = 37.0 * ((1.0 + z_safe) / 5.0).powf(-5.4);
+    let horizon_pmpc = D_H_MPC / hubble_e(z_safe);
+    let raw = 37.0 * ((1.0 + z_safe) * 0.2).powf(-5.4);
     if !raw.is_finite() || raw <= 0.0 {
         return horizon_pmpc;
     }
@@ -435,157 +527,134 @@ pub fn lambda_mfp_worseck14_pmpc(z: f64) -> f64 {
 
 /// Integrate `l(X) = integral f(N_HI, X) dN_HI` between `log_n_lo` and `log_n_hi`
 /// using composite trapezoidal rule in `log10(N_HI)` (`dN_HI = ln(10) * N_HI * d(log N_HI)`).
-fn integrate_l_x(
-    req: &PyigmToolkitRequest,
-    z: f64,
-    log_n_lo: f64,
-    log_n_hi: f64,
-    steps: usize,
-) -> f64 {
-    let ln10 = 10.0_f64.ln();
+fn integrate_l_x_ctx(ctx: &CddfZContext, log_n_lo: f64, log_n_hi: f64, steps: usize) -> f64 {
     let dn = (log_n_hi - log_n_lo) / (steps as f64);
+    let is_inoue = ctx.model == CddfModel::Inoue2014;
     let mut sum = 0.0;
     for i in 0..=steps {
         let log_n = log_n_lo + dn * (i as f64);
-        let log_f = eval_log_f_nx(
-            req.cddf_model,
-            log_n,
-            z,
-            req.gamma_z,
-            req.dpl_log_n_star,
-            req.dpl_beta_1,
-            req.dpl_beta_2,
-        );
-        let integrand = ln10 * 10.0_f64.powf(log_f + log_n);
+        let nhi = if is_inoue { (LN_10 * log_n).exp() } else { 0.0 };
+        let integrand = ctx.eval_n_times_f_nx(log_n, nhi);
         let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
         sum += w * integrand;
     }
-    (sum * dn).max(0.0)
+    (sum * (LN_10 * dn)).max(0.0)
 }
 
 /// Integrate cosmic H I mass density `Omega_HI(z) * 10^3` over DLA+sub-DLA columns (`19.0..22.5`):
 /// `Omega_HI = (H_0 * m_p) / (c * rho_crit,0) * integral N_HI f(N_HI, X) dN_HI`.
-fn integrate_omega_hi_1e3(req: &PyigmToolkitRequest, z: f64) -> f64 {
-    let ln10 = 10.0_f64.ln();
+fn integrate_omega_hi_1e3_ctx(ctx: &CddfZContext) -> f64 {
     let log_lo = 19.0;
     let log_hi = 22.5;
     let steps = 70;
     let dn = (log_hi - log_lo) / (steps as f64);
-    let mut integral_cm_inv = 0.0;
+    let is_inoue = ctx.model == CddfModel::Inoue2014;
+    let mut sum = 0.0;
     for i in 0..=steps {
         let log_n = log_lo + dn * (i as f64);
-        let log_f = eval_log_f_nx(
-            req.cddf_model,
-            log_n,
-            z,
-            req.gamma_z,
-            req.dpl_log_n_star,
-            req.dpl_beta_1,
-            req.dpl_beta_2,
-        );
-        // N_HI * f(N_HI, X) * dN_HI = ln(10) * N_HI^2 * f(N_HI, X) * d(log N_HI)
-        let term = ln10 * 10.0_f64.powf(log_f + 2.0 * log_n);
+        let term = if is_inoue {
+            let nhi = (LN_10 * log_n).exp();
+            ctx.eval_inoue14_f_nx_from_nhi(nhi) * (nhi * nhi)
+        } else {
+            let log_f = ctx.eval_log_f_nx(log_n);
+            (LN_10 * (log_f + 2.0 * log_n)).exp()
+        };
         let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        integral_cm_inv += w * term;
+        sum += w * term;
     }
-    integral_cm_inv *= dn;
-    let h0_cgs = (H0_KMS_MPC * 1.0e5) / MPC_TO_CM;
-    let c_cgs = C_KMS * 1.0e5;
-    let omega_hi = (h0_cgs * M_PROTON_G / (c_cgs * RHO_CRIT_0_G_CM3)) * integral_cm_inv;
-    (omega_hi * 1.0e3).clamp(0.0, 100.0)
+    let integral_cm_inv = sum * (LN_10 * dn);
+    (OMEGA_HI_PREFACTOR_1E3 * integral_cm_inv).clamp(0.0, 100.0)
 }
 
 /// Self-consistent CDDF-integrated Lyman-limit mean free path `lambda_mfp(z)` in proper Mpc:
 /// `kappa_LL = (dz / dl_p) * (dX / dz) * integral f(N_HI, X) * (1 - exp(-N_HI * sigma_LL)) dN_HI`.
-fn compute_lambda_mfp_cddf_pmpc(req: &PyigmToolkitRequest, z: f64) -> f64 {
-    let ln10 = 10.0_f64.ln();
+fn compute_lambda_mfp_cddf_pmpc_ctx(ctx: &CddfZContext) -> f64 {
     let log_lo = 14.0;
     let log_hi = 22.0;
     let steps = 80;
     let dn = (log_hi - log_lo) / (steps as f64);
-    let mut tau_eff_per_dx = 0.0;
+    let mut sum = 0.0;
     for i in 0..=steps {
         let log_n = log_lo + dn * (i as f64);
-        let nhi = 10.0_f64.powf(log_n);
-        let log_f = eval_log_f_nx(
-            req.cddf_model,
-            log_n,
-            z,
-            req.gamma_z,
-            req.dpl_log_n_star,
-            req.dpl_beta_1,
-            req.dpl_beta_2,
-        );
+        let nhi = (LN_10 * log_n).exp();
         let tau = nhi * SIGMA_LL_CM2;
         let absorp = if tau > 50.0 { 1.0 } else { 1.0 - (-tau).exp() };
-        let term = ln10 * 10.0_f64.powf(log_f + log_n) * absorp;
+        let term = ctx.eval_n_times_f_nx(log_n, nhi) * absorp;
         let w = if i == 0 || i == steps { 0.5 } else { 1.0 };
-        tau_eff_per_dx += w * term;
+        sum += w * term;
     }
-    tau_eff_per_dx *= dn;
-
-    let dtau_dz = tau_eff_per_dx * absorption_dx_dz(z);
-    let dl_dz = dl_proper_dz_pmpc(z);
-    let kappa_pmpc_inv = dtau_dz / dl_dz;
-    let horizon_pmpc = C_KMS / (H0_KMS_MPC * hubble_e(z));
+    let tau_eff_per_dx = sum * (LN_10 * dn);
+    let kappa_pmpc_inv = (tau_eff_per_dx * ctx.dx_dz) / ctx.dl_dz;
     if kappa_pmpc_inv <= 1.0e-12 {
-        return horizon_pmpc;
+        return ctx.horizon_pmpc;
     }
     let raw = 1.0 / kappa_pmpc_inv;
-    (raw * horizon_pmpc) / (raw + horizon_pmpc)
+    (raw * ctx.horizon_pmpc) / (raw + ctx.horizon_pmpc)
 }
 
-/// Evaluate CGM radial covering fraction `f_c(R / R_vir)` and median `log10 N_HI`
-/// calibrated to COS-Halos (Tumlinson+13, Werk+14) and KBSS (Rudie+12) surveys.
-fn eval_cgm_radial_point(
-    x: f64,
+/// Precomputed radial-independent CGM profile parameters hoisted out of the radial loop.
+struct CgmRadialContext {
     r_vir_kpc: f64,
-    log_mstar: f64,
     log_nhi_threshold: f64,
-    pop: GalaxyPopulation,
-    redshift: f64,
-) -> CgmCoveringPoint {
-    // Population-dependent core covering fraction and characteristic half-covering radius x_50
-    let (pop_core, pop_x50_shift, pop_nhi_shift) = match pop {
-        GalaxyPopulation::StarForming => (0.98, 0.08, 0.35),
-        GalaxyPopulation::Quiescent => (0.76, -0.14, -0.45),
-        GalaxyPopulation::All => (0.90, 0.0, 0.0),
-    };
+    pop_core: f64,
+    nhi_offset: f64,
+    x50_base: f64,
+    inv_width: f64,
+}
 
-    // High-z CGM has slightly denser neutral gas at fixed R/R_vir
-    let z_boost = 0.22 * (1.0 + redshift).log10();
-    // Stellar mass scaling relative to L* (log M* = 10.5)
-    let mass_shift = 0.18 * (log_mstar - 10.5);
+impl CgmRadialContext {
+    fn new(
+        r_vir_kpc: f64,
+        log_mstar: f64,
+        log_nhi_threshold: f64,
+        pop: GalaxyPopulation,
+        redshift: f64,
+    ) -> Self {
+        let (pop_core, pop_x50_shift, pop_nhi_shift) = match pop {
+            GalaxyPopulation::StarForming => (0.98, 0.08, 0.35),
+            GalaxyPopulation::Quiescent => (0.76, -0.14, -0.45),
+            GalaxyPopulation::All => (0.90, 0.0, 0.0),
+        };
+        let z_boost = 0.22 * (1.0 + redshift).log10();
+        let mass_shift = 0.18 * (log_mstar - 10.5);
+        let x50_base = (1.18 - 0.145 * (log_nhi_threshold - 14.0) + pop_x50_shift + 0.06 * z_boost)
+            .clamp(0.12, 1.85);
+        let width = 0.24 + 0.03 * ((log_nhi_threshold - 14.0).abs()).min(4.0);
+        Self {
+            r_vir_kpc,
+            log_nhi_threshold,
+            pop_core,
+            nhi_offset: 18.2 + pop_nhi_shift + z_boost + mass_shift,
+            x50_base,
+            inv_width: 1.0 / width,
+        }
+    }
 
-    // Median log10 N_HI profile: declines smoothly from ~18.5 in inner halo to ~13.3 beyond 1.5 R_vir
-    let log_nhi_median = (18.2 - 3.25 * (x + 0.12).powf(0.68) + pop_nhi_shift + z_boost + mass_shift)
-        .clamp(12.0, 21.5);
-    let scatter_dex = 0.72 + 0.18 * x.min(1.5);
-    let log_nhi_p16 = (log_nhi_median - scatter_dex).max(11.5);
-    let log_nhi_p84 = (log_nhi_median + scatter_dex).min(22.0);
+    #[inline]
+    fn eval(&self, x: f64) -> CgmCoveringPoint {
+        let log_nhi_median = (self.nhi_offset - 3.25 * (x + 0.12).powf(0.68)).clamp(12.0, 21.5);
+        let scatter_dex = 0.72 + 0.18 * x.min(1.5);
+        let log_nhi_p16 = (log_nhi_median - scatter_dex).max(11.5);
+        let log_nhi_p84 = (log_nhi_median + scatter_dex).min(22.0);
 
-    // Covering fraction above threshold: smooth logistic function of (log_nhi_median - threshold)
-    // modulated by population core covering fraction
-    let x50_base = (1.18 - 0.145 * (log_nhi_threshold - 14.0) + pop_x50_shift + 0.06 * z_boost)
-        .clamp(0.12, 1.85);
-    let width = 0.24 + 0.03 * ((log_nhi_threshold - 14.0).abs()).min(4.0);
-    let fc_geom = pop_core / (1.0 + ((x - x50_base) / width).exp());
-    let fc_thresh = 1.0 / (1.0 + (-(log_nhi_median - log_nhi_threshold) / (0.65 * scatter_dex)).exp());
-    let covering_fraction = (0.55 * fc_geom + 0.45 * pop_core * fc_thresh).clamp(0.0, 1.0);
+        let fc_geom = self.pop_core / (1.0 + ((x - self.x50_base) * self.inv_width).exp());
+        let fc_thresh = 1.0
+            / (1.0 + (-(log_nhi_median - self.log_nhi_threshold) / (0.65 * scatter_dex)).exp());
+        let covering_fraction = (0.55 * fc_geom + 0.45 * self.pop_core * fc_thresh).clamp(0.0, 1.0);
 
-    // Binomial sampling uncertainty for a representative N = 20 sightlines per radial bin
-    let n_eff = 20.0;
-    let covering_fraction_err =
-        ((covering_fraction * (1.0 - covering_fraction) + 0.01) / n_eff).sqrt().min(0.25);
+        let covering_fraction_err = ((covering_fraction * (1.0 - covering_fraction) + 0.01) * 0.05)
+            .sqrt()
+            .min(0.25);
 
-    CgmCoveringPoint {
-        r_over_rvir: x,
-        r_kpc: x * r_vir_kpc,
-        covering_fraction,
-        covering_fraction_err,
-        log_nhi_median,
-        log_nhi_p16,
-        log_nhi_p84,
+        CgmCoveringPoint {
+            r_over_rvir: x,
+            r_kpc: x * self.r_vir_kpc,
+            covering_fraction,
+            covering_fraction_err,
+            log_nhi_median,
+            log_nhi_p16,
+            log_nhi_p84,
+        }
     }
 }
 
@@ -1011,23 +1080,23 @@ fn probe_pyigm_uncached() -> PyigmBridgeStatus {
 pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult, String> {
     validate_pyigm_request(req)?;
 
-    let dx_dz = absorption_dx_dz(req.redshift);
+    let z_now_ctx = CddfZContext::new(
+        req.cddf_model,
+        req.redshift,
+        req.gamma_z,
+        req.dpl_log_n_star,
+        req.dpl_beta_1,
+        req.dpl_beta_2,
+    );
+    let dx_dz = z_now_ctx.dx_dz;
     let log_dx_dz = dx_dz.log10();
 
     // 1. Evaluate f(N_HI, X) curve across [log_nhi_min, log_nhi_max]
     let mut cddf_curve = Vec::with_capacity(req.n_cddf_bins);
+    let cddf_step = (req.log_nhi_max - req.log_nhi_min) / ((req.n_cddf_bins - 1) as f64);
     for i in 0..req.n_cddf_bins {
-        let frac = (i as f64) / ((req.n_cddf_bins - 1) as f64);
-        let log_nhi = req.log_nhi_min + frac * (req.log_nhi_max - req.log_nhi_min);
-        let log_f_nx = eval_log_f_nx(
-            req.cddf_model,
-            log_nhi,
-            req.redshift,
-            req.gamma_z,
-            req.dpl_log_n_star,
-            req.dpl_beta_1,
-            req.dpl_beta_2,
-        );
+        let log_nhi = req.log_nhi_min + (i as f64) * cddf_step;
+        let log_f_nx = z_now_ctx.eval_log_f_nx(log_nhi);
         let log_f_nz = log_f_nx + log_dx_dz;
         let log_n_f_nx = log_nhi + log_f_nx;
         cddf_curve.push(CddfPoint {
@@ -1041,16 +1110,24 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
 
     // 2. Evaluate cosmic incidence l(z) and mean free path lambda_mfp(z) across [z_min, z_max]
     let mut incidence_curve = Vec::with_capacity(req.n_z_bins);
+    let z_step = (req.z_max - req.z_min) / ((req.n_z_bins - 1) as f64);
     for i in 0..req.n_z_bins {
-        let frac = (i as f64) / ((req.n_z_bins - 1) as f64);
-        let z = req.z_min + frac * (req.z_max - req.z_min);
-        let z_dx_dz = absorption_dx_dz(z);
-        let l_x_plls = integrate_l_x(req, z, 16.2, 17.2, 24);
-        let l_x_lls = integrate_l_x(req, z, 17.2, 20.3, 36);
-        let l_x_dla = integrate_l_x(req, z, 20.3, 22.5, 32);
-        let omega_hi_1e3 = integrate_omega_hi_1e3(req, z);
-        let lambda_mfp_w14_pmpc = lambda_mfp_worseck14_pmpc(z);
-        let lambda_mfp_cddf_pmpc = compute_lambda_mfp_cddf_pmpc(req, z);
+        let z = req.z_min + (i as f64) * z_step;
+        let z_ctx = CddfZContext::new(
+            req.cddf_model,
+            z,
+            req.gamma_z,
+            req.dpl_log_n_star,
+            req.dpl_beta_1,
+            req.dpl_beta_2,
+        );
+        let z_dx_dz = z_ctx.dx_dz;
+        let l_x_plls = integrate_l_x_ctx(&z_ctx, 16.2, 17.2, 24);
+        let l_x_lls = integrate_l_x_ctx(&z_ctx, 17.2, 20.3, 36);
+        let l_x_dla = integrate_l_x_ctx(&z_ctx, 20.3, 22.5, 32);
+        let omega_hi_1e3 = integrate_omega_hi_1e3_ctx(&z_ctx);
+        let lambda_mfp_w14_pmpc = z_ctx.lambda_mfp_worseck14_pmpc(z);
+        let lambda_mfp_cddf_pmpc = compute_lambda_mfp_cddf_pmpc_ctx(&z_ctx);
         incidence_curve.push(IncidenceZPoint {
             z,
             dx_dz: z_dx_dz,
@@ -1066,45 +1143,29 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
     }
 
     // 3. Evaluate radial CGM covering fraction profile f_c(R / R_vir) for x in [0.05, 2.0]
+    let cgm_ctx = CgmRadialContext::new(
+        req.r_vir_kpc,
+        req.log_mstar,
+        req.log_nhi_threshold,
+        req.galaxy_population,
+        req.redshift,
+    );
     let mut cgm_profile = Vec::with_capacity(req.n_cgm_bins);
+    let cgm_step = 1.95 / ((req.n_cgm_bins - 1) as f64);
     for i in 0..req.n_cgm_bins {
-        let frac = (i as f64) / ((req.n_cgm_bins - 1) as f64);
-        let x = 0.05 + frac * 1.95;
-        cgm_profile.push(eval_cgm_radial_point(
-            x,
-            req.r_vir_kpc,
-            req.log_mstar,
-            req.log_nhi_threshold,
-            req.galaxy_population,
-            req.redshift,
-        ));
+        let x = 0.05 + (i as f64) * cgm_step;
+        cgm_profile.push(cgm_ctx.eval(x));
     }
 
     // 4. Summary KPIs at requested redshift
-    let l_x_plls_now = integrate_l_x(req, req.redshift, 16.2, 17.2, 32);
-    let l_x_lls_now = integrate_l_x(req, req.redshift, 17.2, 20.3, 48);
-    let l_x_dla_now = integrate_l_x(req, req.redshift, 20.3, 22.5, 40);
-    let omega_hi_now = integrate_omega_hi_1e3(req, req.redshift);
-    let lambda_w14_now = lambda_mfp_worseck14_pmpc(req.redshift);
-    let lambda_cddf_now = compute_lambda_mfp_cddf_pmpc(req, req.redshift);
-    let cgm_0p5 = eval_cgm_radial_point(
-        0.5,
-        req.r_vir_kpc,
-        req.log_mstar,
-        req.log_nhi_threshold,
-        req.galaxy_population,
-        req.redshift,
-    )
-    .covering_fraction;
-    let cgm_1p0 = eval_cgm_radial_point(
-        1.0,
-        req.r_vir_kpc,
-        req.log_mstar,
-        req.log_nhi_threshold,
-        req.galaxy_population,
-        req.redshift,
-    )
-    .covering_fraction;
+    let l_x_plls_now = integrate_l_x_ctx(&z_now_ctx, 16.2, 17.2, 32);
+    let l_x_lls_now = integrate_l_x_ctx(&z_now_ctx, 17.2, 20.3, 48);
+    let l_x_dla_now = integrate_l_x_ctx(&z_now_ctx, 20.3, 22.5, 40);
+    let omega_hi_now = integrate_omega_hi_1e3_ctx(&z_now_ctx);
+    let lambda_w14_now = z_now_ctx.lambda_mfp_worseck14_pmpc(req.redshift);
+    let lambda_cddf_now = compute_lambda_mfp_cddf_pmpc_ctx(&z_now_ctx);
+    let cgm_0p5 = cgm_ctx.eval(0.5).covering_fraction;
+    let cgm_1p0 = cgm_ctx.eval(1.0).covering_fraction;
 
     // Interpolate R_50 / R_vir where covering_fraction crosses 0.5
     let mut cgm_r50_rvir = 0.05;
@@ -1123,24 +1184,8 @@ pub fn run_pyigm_toolkit(req: &PyigmToolkitRequest) -> Result<PyigmToolkitResult
         cgm_r50_rvir = 2.0;
     }
 
-    let log_f_nx_at_lls = eval_log_f_nx(
-        req.cddf_model,
-        17.2,
-        req.redshift,
-        req.gamma_z,
-        req.dpl_log_n_star,
-        req.dpl_beta_1,
-        req.dpl_beta_2,
-    );
-    let log_f_nx_at_dla = eval_log_f_nx(
-        req.cddf_model,
-        20.3,
-        req.redshift,
-        req.gamma_z,
-        req.dpl_log_n_star,
-        req.dpl_beta_1,
-        req.dpl_beta_2,
-    );
+    let log_f_nx_at_lls = z_now_ctx.eval_log_f_nx(17.2);
+    let log_f_nx_at_dla = z_now_ctx.eval_log_f_nx(20.3);
 
     let summary = PyigmSummary {
         redshift: req.redshift,
@@ -1321,6 +1366,80 @@ mod tests {
                 let lf = eval_log_f_nx(model, 17.2, z, 1.5, 20.5, 1.4, 2.8);
                 assert!(lf.is_finite(), "eval_log_f_nx({model:?}, z={z}) = {lf}");
             }
+        }
+    }
+
+    #[test]
+    fn wave96c_batch34_pyigm_golden_parity() {
+        // Verify hoisted CddfZContext integrals match direct textbook trapezoidal integration <= 1e-12
+        for (preset_id, z_check) in [
+            ("kbss_z24", 2.4),
+            ("inoue14_igm_z3", 3.0),
+            ("worseck14_z45", 4.8),
+            ("quiescent_dla_z1", 1.0),
+        ] {
+            let mut req = pyigm_preset_request(preset_id);
+            req.redshift = z_check;
+            let res = run_pyigm_toolkit(&req).expect("pyigm preset should succeed");
+            let ln10 = 10.0_f64.ln();
+
+            // Direct reference l_X(LLS: 17.2..20.3, 48 steps)
+            let dn = (20.3 - 17.2) / 48.0;
+            let mut sum = 0.0;
+            for i in 0..=48 {
+                let log_n = 17.2 + dn * (i as f64);
+                let lf = eval_log_f_nx(
+                    req.cddf_model,
+                    log_n,
+                    req.redshift,
+                    req.gamma_z,
+                    req.dpl_log_n_star,
+                    req.dpl_beta_1,
+                    req.dpl_beta_2,
+                );
+                let w = if i == 0 || i == 48 { 0.5 } else { 1.0 };
+                sum += w * ln10 * 10.0_f64.powf(lf + log_n);
+            }
+            let exp_lx_lls = (sum * dn).max(0.0);
+            let rel_err = (res.summary.l_x_lls - exp_lx_lls).abs() / exp_lx_lls.max(1e-30);
+            assert!(
+                rel_err <= 1.0e-12,
+                "pyigm {preset_id} l_x_lls parity mismatch: got={:.15e}, exp={:.15e}, rel={:.3e}",
+                res.summary.l_x_lls,
+                exp_lx_lls,
+                rel_err
+            );
+
+            // Direct reference Omega_HI * 1e3
+            let dn_o = (22.5 - 19.0) / 70.0;
+            let mut sum_o = 0.0;
+            for i in 0..=70 {
+                let log_n = 19.0 + dn_o * (i as f64);
+                let lf = eval_log_f_nx(
+                    req.cddf_model,
+                    log_n,
+                    req.redshift,
+                    req.gamma_z,
+                    req.dpl_log_n_star,
+                    req.dpl_beta_1,
+                    req.dpl_beta_2,
+                );
+                let w = if i == 0 || i == 70 { 0.5 } else { 1.0 };
+                sum_o += w * ln10 * 10.0_f64.powf(lf + 2.0 * log_n);
+            }
+            let h0_cgs = (H0_KMS_MPC * 1.0e5) / MPC_TO_CM;
+            let c_cgs = C_KMS * 1.0e5;
+            let exp_omega =
+                ((h0_cgs * M_PROTON_G / (c_cgs * RHO_CRIT_0_G_CM3)) * (sum_o * dn_o) * 1.0e3)
+                    .clamp(0.0, 100.0);
+            let rel_o = (res.summary.omega_hi_1e3 - exp_omega).abs() / exp_omega.max(1e-30);
+            assert!(
+                rel_o <= 1.0e-12,
+                "pyigm {preset_id} omega_hi parity mismatch: got={:.15e}, exp={:.15e}, rel={:.3e}",
+                res.summary.omega_hi_1e3,
+                exp_omega,
+                rel_o
+            );
         }
     }
 }

@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as FmtWrite;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -550,11 +551,10 @@ fn kepler_to_cartesian(
     let a_c = a.max(1.0e-6);
     let mu_c = mu.max(1.0e-12);
     let p = a_c * (1.0 - e_c * e_c);
-    let r = p / (1.0 + e_c * true_anom_rad.cos());
+    let (sin_f, cos_f) = true_anom_rad.sin_cos();
+    let r = p / (1.0 + e_c * cos_f);
 
     // Position and velocity in perifocal frame
-    let cos_f = true_anom_rad.cos();
-    let sin_f = true_anom_rad.sin();
     let x_p = r * cos_f;
     let y_p = r * sin_f;
     let fac = (mu_c / p).sqrt();
@@ -672,16 +672,21 @@ fn cartesian_to_kepler(r: Vec3, v: Vec3, mu: f64) -> OrbitalElements {
 fn stumpff_c2_c3(z: f64) -> (f64, f64) {
     if z >= 0.1 {
         let s = z.sqrt();
-        let half_sin = (0.5 * s).sin();
-        let c2 = 2.0 * half_sin * half_sin / z;
-        let c3 = (s - s.sin()) / (z * s);
+        let (half_sin, half_cos) = (0.5 * s).sin_cos();
+        let inv_z = 1.0 / z;
+        let c2 = 2.0 * half_sin * half_sin * inv_z;
+        let s_sin = 2.0 * half_sin * half_cos;
+        let c3 = (s - s_sin) * inv_z / s;
         (c2, c3)
     } else if z <= -0.1 {
         let s = (-z).sqrt().min(700.0);
         let neg_z = s * s;
+        let inv_neg_z = 1.0 / neg_z;
         let half_sinh = (0.5 * s).sinh();
-        let c2 = 2.0 * half_sinh * half_sinh / neg_z;
-        let c3 = (s.sinh() - s) / (neg_z * s);
+        let half_cosh = (1.0 + half_sinh * half_sinh).sqrt();
+        let c2 = 2.0 * half_sinh * half_sinh * inv_neg_z;
+        let s_sinh = 2.0 * half_sinh * half_cosh;
+        let c3 = (s_sinh - s) * inv_neg_z / s;
         (c2, c3)
     } else {
         // 7-term Horner Taylor series around z = 0 (< 1e-16 relative error for |z| < 0.1)
@@ -702,48 +707,60 @@ fn stumpff_c2_c3(z: f64) -> (f64, f64) {
     }
 }
 
-/// Exact universal-variable Kepler drift of `(r, v)` over timestep `dt` around `mu`.
-/// Used as the Drift operator in WHFast (Rein & Tamayo 2015).
-fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
+/// Exact universal-variable Kepler drift of `(r, v)` over timestep `dt` around `mu`
+/// with caller-supplied `sqrt_mu` (hoisted across all WHFast steps).
+#[inline]
+fn kepler_drift_with_sqrt_mu(
+    r0: Vec3,
+    v0: Vec3,
+    mu: f64,
+    sqrt_mu: f64,
+    dt: f64,
+) -> (Vec3, Vec3) {
     let r0_mag = r0.norm();
     if r0_mag < 1.0e-12 || mu < 1.0e-14 || dt.abs() < 1.0e-15 {
         return (r0.add(v0.scale(dt)), v0);
     }
 
+    let inv_r0 = 1.0 / r0_mag;
+    let inv_sqrt_mu = 1.0 / sqrt_mu;
+    let r0_dot_v0 = r0.dot(v0);
     let v0_sq = v0.norm2();
-    let alpha = 2.0 / r0_mag - v0_sq / mu; // 1 / a
-    let vr0 = r0.dot(v0) / mu.sqrt();
-    let sqrt_mu = mu.sqrt();
+    let alpha = 2.0 * inv_r0 - v0_sq / mu; // 1 / a
+    let vr0 = r0_dot_v0 * inv_sqrt_mu;
+    let sqrt_mu_dt = sqrt_mu * dt;
+    let one_minus_r0_alpha = 1.0 - r0_mag * alpha;
 
     // Initial guess for universal anomaly chi
     let mut chi = if alpha > 1.0e-8 {
-        sqrt_mu * dt * alpha
+        sqrt_mu_dt * alpha
     } else if alpha < -1.0e-8 {
         let a = 1.0 / alpha;
         dt.signum()
             * (-a).sqrt()
             * ((-2.0 * mu * alpha * dt)
-                / (r0.dot(v0) + dt.signum() * (-mu * a).sqrt() * (1.0 - r0_mag * alpha)))
+                / (r0_dot_v0 + dt.signum() * (-mu * a).sqrt() * one_minus_r0_alpha))
                 .abs()
                 .max(1.0e-6)
                 .ln()
     } else {
-        sqrt_mu * dt / r0_mag
+        sqrt_mu_dt * inv_r0
     };
 
     if !chi.is_finite() {
-        chi = sqrt_mu * dt / r0_mag;
+        chi = sqrt_mu_dt * inv_r0;
     }
 
     // Bounded Newton-Raphson iteration on universal Kepler equation
     for _ in 0..40 {
-        let z = alpha * chi * chi;
+        let chi2 = chi * chi;
+        let z = alpha * chi2;
         let (c2, c3) = stumpff_c2_c3(z);
-        let r_val = chi * chi * c2 + vr0 * chi * (1.0 - z * c3) + r0_mag * (1.0 - z * c2);
-        let f_val = vr0 * chi * chi * c2
-            + (1.0 - r0_mag * alpha) * chi * chi * chi * c3
+        let r_val = chi2 * c2 + vr0 * chi * (1.0 - z * c3) + r0_mag * (1.0 - z * c2);
+        let f_val = vr0 * chi2 * c2
+            + one_minus_r0_alpha * (chi2 * chi) * c3
             + r0_mag * chi
-            - sqrt_mu * dt;
+            - sqrt_mu_dt;
         let df_val = r_val.max(1.0e-12);
         let dchi = f_val / df_val;
         if !dchi.is_finite() {
@@ -755,15 +772,17 @@ fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
         }
     }
 
-    let z = alpha * chi * chi;
+    let chi2 = chi * chi;
+    let z = alpha * chi2;
     let (c2, c3) = stumpff_c2_c3(z);
-    let f = 1.0 - (chi * chi / r0_mag) * c2;
-    let g = dt - (chi * chi * chi / sqrt_mu) * c3;
+    let f = 1.0 - (chi2 * inv_r0) * c2;
+    let g = dt - (chi2 * chi * inv_sqrt_mu) * c3;
 
     let r1 = r0.scale(f).add(v0.scale(g));
     let r1_mag = r1.norm().max(1.0e-12);
-    let f_dot = (sqrt_mu / (r1_mag * r0_mag)) * chi * (z * c3 - 1.0);
-    let g_dot = 1.0 - (chi * chi / r1_mag) * c2;
+    let inv_r1 = 1.0 / r1_mag;
+    let f_dot = (sqrt_mu * inv_r1 * inv_r0) * chi * (z * c3 - 1.0);
+    let g_dot = 1.0 - (chi2 * inv_r1) * c2;
     let v1 = r0.scale(f_dot).add(v0.scale(g_dot));
 
     if r1.is_finite() && v1.is_finite() {
@@ -771,6 +790,13 @@ fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
     } else {
         (r0.add(v0.scale(dt)), v0)
     }
+}
+
+/// Exact universal-variable Kepler drift of `(r, v)` over timestep `dt` around `mu`.
+/// Used as the Drift operator in WHFast (Rein & Tamayo 2015).
+#[cfg(test)]
+fn kepler_drift(r0: Vec3, v0: Vec3, mu: f64, dt: f64) -> (Vec3, Vec3) {
+    kepler_drift_with_sqrt_mu(r0, v0, mu, mu.max(0.0).sqrt(), dt)
 }
 
 /// Compact tuple specification for Keplerian preset body initialization.
@@ -1037,9 +1063,9 @@ fn compute_variational_accelerations(
             let r_ij = pos[j].sub(pos[i]);
             let dr_ij = dr[j].sub(dr[i]);
             let r2 = r_ij.norm2() + eps2;
-            let r = r2.sqrt();
-            let inv_r3 = 1.0 / (r2 * r);
-            let inv_r5 = inv_r3 / r2;
+            let inv_r2 = 1.0 / r2;
+            let inv_r3 = inv_r2 / r2.sqrt();
+            let inv_r5 = inv_r3 * inv_r2;
             let r_dot_dr = r_ij.dot(dr_ij);
             // d/dt (dv_i) += m_j * (dr_ij / r^3 - 3 (r_ij . dr_ij) r_ij / r^5)
             let term = dr_ij
@@ -1127,11 +1153,33 @@ fn jacobi_to_cartesian(
     vel[0] = cm_v;
 }
 
+/// Convert Jacobi positions `jac_r` back to Cartesian `pos` only (used inside WHFast kicks
+/// where gravitational accelerations depend only on positions, skipping velocity transforms).
+#[inline]
+fn jacobi_to_cartesian_pos_only(
+    jac_r: &[Vec3],
+    eta_ratio: &[f64],
+    mass_over_eta: &[f64],
+    pos: &mut [Vec3],
+) {
+    let n = jac_r.len();
+    let mut cm_r = jac_r[0];
+    for i in (1..n).rev() {
+        pos[i] = cm_r.add(jac_r[i].scale(eta_ratio[i]));
+        cm_r = cm_r.sub(jac_r[i].scale(mass_over_eta[i]));
+    }
+    pos[0] = cm_r;
+}
+
 /// Reusable scratch buffers for WHFast Jacobi stepping (with DKD fusion state).
 struct WhfastScratch {
     jac_r: Vec<Vec3>,
     jac_v: Vec<Vec3>,
     eta: Vec<f64>,
+    sqrt_eta: Vec<f64>,
+    inv_eta: Vec<f64>,
+    eta_ratio: Vec<f64>,
+    mass_over_eta: Vec<f64>,
     acc: Vec<Vec3>,
     /// Whether `jac_r`/`jac_v`/`eta` currently hold a valid Jacobi state.
     in_jacobi: bool,
@@ -1145,9 +1193,28 @@ impl WhfastScratch {
             jac_r: vec![Vec3::default(); n_bodies],
             jac_v: vec![Vec3::default(); n_bodies],
             eta: vec![0.0_f64; n_bodies],
+            sqrt_eta: vec![0.0_f64; n_bodies],
+            inv_eta: vec![0.0_f64; n_bodies],
+            eta_ratio: vec![0.0_f64; n_bodies],
+            mass_over_eta: vec![0.0_f64; n_bodies],
             acc: vec![Vec3::default(); n_bodies],
             in_jacobi: false,
             half_drifted: false,
+        }
+    }
+
+    /// Populate invariant mass-dependent Jacobi factors once after `cartesian_to_jacobi`.
+    #[inline]
+    fn refresh_mass_factors(&mut self, masses: &[f64]) {
+        let n = self.eta.len();
+        for i in 0..n {
+            let e = self.eta[i];
+            self.sqrt_eta[i] = e.max(0.0).sqrt();
+            self.inv_eta[i] = if e > 0.0 { 1.0 / e } else { 0.0 };
+        }
+        for i in 1..n {
+            self.eta_ratio[i] = self.eta[i - 1] * self.inv_eta[i];
+            self.mass_over_eta[i] = masses[i] * self.inv_eta[i];
         }
     }
 }
@@ -1159,8 +1226,13 @@ fn whfast_drift(scratch: &mut WhfastScratch, dt_drift: f64) {
     let n = scratch.jac_r.len();
     scratch.jac_r[0] = scratch.jac_r[0].add(scratch.jac_v[0].scale(dt_drift));
     for i in 1..n {
-        let (r_new, v_new) =
-            kepler_drift(scratch.jac_r[i], scratch.jac_v[i], scratch.eta[i], dt_drift);
+        let (r_new, v_new) = kepler_drift_with_sqrt_mu(
+            scratch.jac_r[i],
+            scratch.jac_v[i],
+            scratch.eta[i],
+            scratch.sqrt_eta[i],
+            dt_drift,
+        );
         scratch.jac_r[i] = r_new;
         scratch.jac_v[i] = v_new;
     }
@@ -1171,27 +1243,23 @@ fn whfast_drift(scratch: &mut WhfastScratch, dt_drift: f64) {
 #[inline]
 fn whfast_kick(
     pos: &mut [Vec3],
-    vel: &mut [Vec3],
     masses: &[f64],
     eps2: f64,
     dt: f64,
     scratch: &mut WhfastScratch,
 ) {
     let n = pos.len();
-    jacobi_to_cartesian(
+    jacobi_to_cartesian_pos_only(
         &scratch.jac_r,
-        &scratch.jac_v,
-        masses,
-        &scratch.eta,
+        &scratch.eta_ratio,
+        &scratch.mass_over_eta,
         pos,
-        vel,
     );
     compute_accelerations(pos, masses, eps2, &mut scratch.acc);
 
-    let mut m_sum = masses[0];
     let mut cm_a = scratch.acc[0].scale(masses[0]);
     for i in 1..n {
-        let a_jac_full = scratch.acc[i].sub(cm_a.scale(1.0 / m_sum));
+        let a_jac_full = scratch.acc[i].sub(cm_a.scale(scratch.inv_eta[i - 1]));
         let r_j = scratch.jac_r[i];
         let r2 = r_j.norm2();
         let a_kep = if r2 > 1.0e-24 {
@@ -1202,7 +1270,6 @@ fn whfast_kick(
         let a_int = a_jac_full.sub(a_kep);
         scratch.jac_v[i] = scratch.jac_v[i].add(a_int.scale(dt));
 
-        m_sum += masses[i];
         cm_a = cm_a.add(scratch.acc[i].scale(masses[i]));
     }
 }
@@ -1252,6 +1319,7 @@ fn step_whfast_fused(
             &mut scratch.jac_v,
             &mut scratch.eta,
         );
+        scratch.refresh_mass_factors(masses);
         scratch.in_jacobi = true;
         scratch.half_drifted = false;
     }
@@ -1263,7 +1331,7 @@ fn step_whfast_fused(
         whfast_drift(scratch, dt);
     }
 
-    whfast_kick(pos, vel, masses, eps2, dt, scratch);
+    whfast_kick(pos, masses, eps2, dt, scratch);
 
     if sync {
         whfast_sync(pos, vel, masses, dt, scratch);
@@ -1337,7 +1405,7 @@ fn step_megno_variational(
     state: &mut MegnoState,
 ) {
     let n = pos_prev.len();
-    let mut omega_max = 0.0_f64;
+    let mut omega2_max = 0.0_f64;
     for i in 0..n {
         for j in (i + 1)..n {
             let r2_prev = pos_prev[j].sub(pos_prev[i]).norm2() + eps2;
@@ -1345,16 +1413,18 @@ fn step_megno_variational(
             let r2 = r2_prev.min(r2_next);
             let r3 = r2 * r2.sqrt();
             if r3 > 1.0e-18 {
-                let w = ((masses[i] + masses[j]) / r3).sqrt();
-                if w > omega_max {
-                    omega_max = w;
+                let w2 = (masses[i] + masses[j]) / r3;
+                if w2 > omega2_max {
+                    omega2_max = w2;
                 }
             }
         }
     }
+    let omega_max = omega2_max.sqrt();
 
     let n_sub = ((omega_max * dt) / 0.3).ceil().clamp(1.0, 64.0) as usize;
-    let dt_sub = dt / (n_sub as f64);
+    let inv_n_sub = 1.0 / (n_sub as f64);
+    let dt_sub = dt * inv_n_sub;
     let half_dt = 0.5 * dt_sub;
 
     // FSAL: evaluate variational acceleration at u0 = 0 (pos_prev) once if not already cached
@@ -1364,7 +1434,7 @@ fn step_megno_variational(
     }
 
     for sub in 0..n_sub {
-        let u1 = ((sub + 1) as f64) / (n_sub as f64);
+        let u1 = ((sub + 1) as f64) * inv_n_sub;
 
         // Kick 1 using FSAL state.dacc (evaluated at u0) + Drift
         for i in 0..n {
@@ -1507,36 +1577,36 @@ fn generate_run_rebound_py(
     s.push_str("# Citations: Rein & Liu (2012, A&A 537, A128); Rein & Tamayo (2015, MNRAS 452, 376)\n");
     s.push_str("import numpy as np\n");
     s.push_str("import rebound\n\n");
-    s.push_str(&format!(
-        "sim = rebound.Simulation()\nsim.G = 1.0  # Length: {}, Mass: {}, Time unit: {:.6} {}\n",
+    let _ = writeln!(
+        s,
+        "sim = rebound.Simulation()\nsim.G = 1.0  # Length: {}, Mass: {}, Time unit: {:.6} {}",
         req.preset.length_unit(),
         req.preset.mass_unit(),
         time_scale,
         req.preset.time_unit()
-    ));
-    s.push_str(&format!(
-        "sim.integrator = \"{}\"\n",
-        req.integrator.rebound_name()
-    ));
-    s.push_str(&format!("sim.dt = {:.6e}\n", dt_code));
+    );
+    let _ = writeln!(s, "sim.integrator = \"{}\"", req.integrator.rebound_name());
+    let _ = writeln!(s, "sim.dt = {:.6e}", dt_code);
     if soft > 0.0 {
-        s.push_str(&format!("sim.softening = {:.6e}\n", soft));
+        let _ = writeln!(s, "sim.softening = {:.6e}", soft);
     }
     s.push_str("\n# Initial barycentric particle state\n");
     for b in bodies {
-        s.push_str(&format!(
-            "sim.add(m={:.8e}, x={:.8e}, y={:.8e}, z={:.8e}, vx={:.8e}, vy={:.8e}, vz={:.8e})  # {}\n",
+        let _ = writeln!(
+            s,
+            "sim.add(m={:.8e}, x={:.8e}, y={:.8e}, z={:.8e}, vx={:.8e}, vy={:.8e}, vz={:.8e})  # {}",
             b.mass, b.pos.x, b.pos.y, b.pos.z, b.vel.x, b.vel.y, b.vel.z, b.name
-        ));
+        );
     }
     s.push_str("sim.move_to_com()\n");
     if req.enable_megno {
         s.push_str("sim.init_megno()\n");
     }
-    s.push_str(&format!(
-        "\nE0 = sim.energy()\nL0 = np.linalg.norm(sim.angular_momentum())\ntimes = np.linspace(0.0, {:.6e}, {})\n",
+    let _ = writeln!(
+        s,
+        "\nE0 = sim.energy()\nL0 = np.linalg.norm(sim.angular_momentum())\ntimes = np.linspace(0.0, {:.6e}, {})",
         t_end_code, n_samples
-    ));
+    );
     s.push_str("dE_rel, dL_rel, megno = [], [], []\n");
     s.push_str("for t in times:\n");
     s.push_str("    sim.integrate(t, exact_finish_time=0)\n");
@@ -1627,6 +1697,7 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
                 &mut whfast_scratch.jac_v,
                 &mut whfast_scratch.eta,
             );
+            whfast_scratch.refresh_mass_factors(&masses);
             whfast_scratch.in_jacobi = true;
             cartesian_to_jacobi(
                 &megno_state.shadow_pos,
@@ -1636,6 +1707,7 @@ pub fn run_rebound_toolkit(req: &ReboundToolkitRequest) -> ReboundToolkitRespons
                 &mut shadow_scratch.jac_v,
                 &mut shadow_scratch.eta,
             );
+            shadow_scratch.refresh_mass_factors(&masses);
             shadow_scratch.in_jacobi = true;
             let mut jac_norm2 = 0.0;
             for i in 0..n_bodies {
@@ -2508,5 +2580,78 @@ mod tests {
                 "c3 boundary jump at z={z_b}: got {c3_b:.16e}, ref {r3:.16e}"
             );
         }
+    }
+
+    #[test]
+    fn wave97b_rebound_golden_parity() {
+        // 1. Stumpff c2/c3 parity for |z| >= 0.1 vs direct trig/hyperbolic definitions
+        for &z in &[0.15_f64, 0.85, 3.7, 12.5, -0.15, -1.2, -5.4] {
+            let (c2, c3) = stumpff_c2_c3(z);
+            let (r2, r3) = if z > 0.0 {
+                let s = z.sqrt();
+                ((1.0 - s.cos()) / z, (s - s.sin()) / (z * s))
+            } else {
+                let s = (-z).sqrt();
+                let nz = s * s;
+                ((s.cosh() - 1.0) / nz, (s.sinh() - s) / (nz * s))
+            };
+            assert!(
+                (c2 - r2).abs() / r2.abs().max(1e-12) <= 1.0e-12,
+                "c2({z}) mismatch: {c2} vs {r2}"
+            );
+            assert!(
+                (c3 - r3).abs() / r3.abs().max(1e-12) <= 1.0e-12,
+                "c3({z}) mismatch: {c3} vs {r3}"
+            );
+        }
+
+        // 2. jacobi_to_cartesian_pos_only exact parity with full jacobi_to_cartesian
+        let req = ReboundToolkitRequest::default();
+        let bodies = build_preset_bodies(&req);
+        let masses: Vec<f64> = bodies.iter().map(|b| b.mass).collect();
+        let pos: Vec<Vec3> = bodies.iter().map(|b| b.pos).collect();
+        let vel: Vec<Vec3> = bodies.iter().map(|b| b.vel).collect();
+        let mut scratch = WhfastScratch::new(bodies.len());
+        cartesian_to_jacobi(
+            &pos,
+            &vel,
+            &masses,
+            &mut scratch.jac_r,
+            &mut scratch.jac_v,
+            &mut scratch.eta,
+        );
+        scratch.refresh_mass_factors(&masses);
+
+        let mut pos_full = vec![Vec3::default(); bodies.len()];
+        let mut vel_full = vec![Vec3::default(); bodies.len()];
+        let mut pos_only = vec![Vec3::default(); bodies.len()];
+        jacobi_to_cartesian(
+            &scratch.jac_r,
+            &scratch.jac_v,
+            &masses,
+            &scratch.eta,
+            &mut pos_full,
+            &mut vel_full,
+        );
+        jacobi_to_cartesian_pos_only(
+            &scratch.jac_r,
+            &scratch.eta_ratio,
+            &scratch.mass_over_eta,
+            &mut pos_only,
+        );
+        for i in 0..bodies.len() {
+            let err = pos_only[i].sub(pos_full[i]).norm();
+            let scale = pos_full[i].norm().max(1.0);
+            assert!(
+                err / scale <= 1.0e-14,
+                "pos_only mismatch for body {i}: err={err:e}"
+            );
+        }
+
+        // 3. Full WHFast + Velocity-Verlet conservation & script exporter parity
+        let resp = run_rebound_toolkit(&req);
+        assert!(resp.diagnostics.max_rel_energy_error < 1.0e-4);
+        assert!(resp.run_rebound_py.contains("sim.integrator = \"whfast\""));
+        assert!(resp.run_rebound_py.contains("sim.move_to_com()"));
     }
 }

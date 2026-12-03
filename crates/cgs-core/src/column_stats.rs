@@ -150,13 +150,21 @@ pub fn column_statistics(
         counts.iter().position(|&c| c > 0),
         counts.iter().rposition(|&c| c > 0),
     ) {
+        let span_bins = last + 1 - first;
+        cddf_log_n.reserve(span_bins);
+        cddf.reserve(span_bins);
+        cddf_count.reserve(span_bins);
+        let inv_bins_per_dex = 1.0 / CDDF_BINS_PER_DEX;
+        let half_step = 0.5 * inv_bins_per_dex;
+        let d_n_factor = (inv_bins_per_dex * std::f64::consts::LN_10).exp_m1();
+        let path_valid = path_total.is_finite() && path_total > 0.0;
+        let inv_path_total = if path_valid { 1.0 / path_total } else { 0.0 };
         for (b, &c) in counts.iter().enumerate().take(last + 1).skip(first) {
-            let lo = (lo_idx + b as i64) as f64 / CDDF_BINS_PER_DEX;
-            let hi = lo + 1.0 / CDDF_BINS_PER_DEX;
-            let d_n = 10f64.powf(hi) - 10f64.powf(lo);
-            cddf_log_n.push(lo + 0.5 / CDDF_BINS_PER_DEX);
-            cddf.push(if path_total.is_finite() && path_total > 0.0 {
-                let v = c as f64 / (path_total * d_n);
+            let lo = (lo_idx + b as i64) as f64 * inv_bins_per_dex;
+            let d_n = (lo * std::f64::consts::LN_10).exp() * d_n_factor;
+            cddf_log_n.push(lo + half_step);
+            cddf.push(if path_valid {
+                let v = (c as f64 * inv_path_total) / d_n;
                 v.is_finite().then_some(v)
             } else {
                 None
@@ -186,14 +194,33 @@ pub fn column_statistics(
     let nb = cfg.n_radial_bins.clamp(1, MAX_RADIAL_BINS);
     let dr = r_max / nb as f64;
     let mut bins: Vec<Vec<f64>> = vec![Vec::new(); nb];
-    if pix_kpc > 0.0 && dr > 0.0 && dr.is_finite() {
-        for (p, &l) in log_n.iter().enumerate() {
-            let u = ((p % width) as f64 + 0.5 - half_w) * pix_kpc;
-            let v = ((p / width) as f64 + 0.5 - half_h) * pix_kpc;
-            let b = (u.hypot(v) / rvir / dr) as usize;
-            if b < nb {
-                bins[b].push(l);
+    if pix_kpc > 0.0 && dr > 0.0 && dr.is_finite() && width > 0 {
+        let scale = pix_kpc / (rvir * dr);
+        let nb_f = nb as f64;
+        let nb_sq = nb_f * nb_f;
+        let mut p = 0usize;
+        for y in 0..height {
+            if p >= n_pix {
+                break;
             }
+            let v = (y as f64 + 0.5 - half_h) * scale;
+            let v2 = v * v;
+            let row_end = width.min(n_pix - p);
+            if v2 >= nb_sq {
+                p += row_end;
+                continue;
+            }
+            for x in 0..row_end {
+                let u = (x as f64 + 0.5 - half_w) * scale;
+                let r2 = u * u + v2;
+                if r2 < nb_sq {
+                    let b = r2.sqrt() as usize;
+                    if b < nb {
+                        bins[b].push(log_n[p + x]);
+                    }
+                }
+            }
+            p += row_end;
         }
     }
     bins.par_iter_mut()
@@ -449,5 +476,55 @@ mod tests {
         assert_eq!(decoded.log_n_p50[0], None);
         assert_eq!(decoded.covering[0].f_c[0], None);
         assert!(decoded.log_n_p50.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_wave98a_column_stats_golden_parity() {
+        let (w, h) = (64, 48);
+        let c = ColumnStatsConfig {
+            pix_kpc: 2.5,
+            rvir_kpc: 120.0,
+            depth_kpc: 300.0,
+            redshift: 0.35,
+            thresholds: vec![13.2, 14.0, 15.5],
+            n_radial_bins: 12,
+            r_max_rvir: 0.0,
+        };
+        let vals: Vec<f32> = (0..(w * h))
+            .map(|p| {
+                let x = (p % w) as f64 - 31.5;
+                let y = (p / w) as f64 - 23.5;
+                let r = (x * x + y * y).sqrt();
+                10.0_f64.powf(16.2 - 0.08 * r) as f32
+            })
+            .collect();
+        let s = column_statistics(&vals, w, h, &c);
+
+        // Reference CDDF check using unhoisted 10^hi - 10^lo
+        let path_total = (w * h) as f64 * s.dx_per_pixel;
+        for (i, &centre) in s.cddf_log_n.iter().enumerate() {
+            let lo = centre - 0.05;
+            let hi = centre + 0.05;
+            let d_n_ref = 10.0_f64.powf(hi) - 10.0_f64.powf(lo);
+            let ref_f = s.cddf_count[i] as f64 / (path_total * d_n_ref);
+            let opt_f = s.cddf[i].unwrap();
+            let rel = (opt_f - ref_f).abs() / ref_f.max(1e-30);
+            assert!(rel <= 1e-12, "CDDF parity at bin {i}: rel={rel}");
+        }
+
+        // Reference radial bin counts using unhoisted hypot/div
+        let (half_w, half_h) = (w as f64 * 0.5, h as f64 * 0.5);
+        let r_max = half_w.min(half_h) * c.pix_kpc / c.rvir_kpc;
+        let dr = r_max / c.n_radial_bins as f64;
+        let mut ref_counts = vec![0usize; c.n_radial_bins];
+        for p in 0..(w * h) {
+            let u = ((p % w) as f64 + 0.5 - half_w) * c.pix_kpc;
+            let v = ((p / w) as f64 + 0.5 - half_h) * c.pix_kpc;
+            let b = (u.hypot(v) / c.rvir_kpc / dr) as usize;
+            if b < c.n_radial_bins {
+                ref_counts[b] += 1;
+            }
+        }
+        assert_eq!(s.pixels_per_bin, ref_counts);
     }
 }
