@@ -730,18 +730,22 @@ describe('RenderStudioPanel 6-tab 3D Render Studio', () => {
       assert.equal(panel.getState().stars.dustLaw, 'calzetti');
       assert.equal(mock.renderStudioCalls.at(-1)?.stars.dustLaw, 'calzetti');
 
-      // A55B-10: applyProPreset resets unpatched fields to defaults and does not double-dispatch postfx/clip
+      // Wave 85B: applyProPreset preserves user-set overlays & active orbit and does not double-dispatch postfx/clip
       assert.equal(panel.applyProPreset('publication-clean'), true);
-      assert.equal(panel.getState().overlays.showVirialSphere, true);
-      assert.equal(panel.getState().overlays.showTriad, true);
-      assert.equal(panel.getState().overlays.showImpactRings, true);
+      assert.equal(panel.getState().overlays.showVirialSphere, false);
+      assert.equal(panel.getState().overlays.showSightlines, false);
+      assert.equal(panel.getState().overlays.showTriad, false);
+      assert.equal(panel.getState().overlays.showImpactRings, false);
+      assert.equal(panel.getState().camera.autoOrbit, true);
 
       const postFxBefore = mock.postFxCalls.length;
       const clipBefore = mock.clipCalls.length;
       assert.equal(panel.applyProPreset('crisp-fire2-stars'), true);
       assert.equal(panel.getState().overlays.showVirialSphere, false);
+      assert.equal(panel.getState().overlays.showSightlines, false);
       assert.equal(panel.getState().overlays.showTriad, false);
       assert.equal(panel.getState().overlays.showImpactRings, false);
+      assert.equal(panel.getState().camera.autoOrbit, true);
       assert.equal(mock.postFxCalls.length, postFxBefore);
       assert.equal(mock.clipCalls.length, clipBefore);
 

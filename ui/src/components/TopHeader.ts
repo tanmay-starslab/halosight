@@ -3,7 +3,12 @@ import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuar
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { getBrandLogoOption, settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { WorkspaceId } from '../state/workspaceRouter';
+import {
+  isSplitViewActive,
+  resolveEffectiveSplitLayout,
+  workspaceRouter,
+  type WorkspaceId,
+} from '../state/workspaceRouter';
 import type { LayoutMode, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
@@ -17,6 +22,8 @@ const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 18);
 const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 20);
 const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 18, 'crumb-icon');
 const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 18, 'crumb-search-icon');
+const SPLIT_VIEW_ICON_SVG =
+  '<svg class="header-split-icon" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2"/><line x1="8" y1="2.5" x2="8" y2="13.5"/></svg>';
 
 export interface TopHeaderActions {
   onRecenter: () => void;
@@ -94,6 +101,7 @@ export interface TopHeaderActions {
   onOpenLabsHub?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
   onResetSplitRatio?: () => void;
+  onToggleSplitView?: () => void;
   onSelectWorkspace?: (ws: WorkspaceId) => void;
   onPopOutWorkspace?: (ws?: WorkspaceId) => void;
 }
@@ -127,6 +135,47 @@ function ensureTopHeaderStyles(): void {
     .header-macro-pill {
       gap: 5px;
       padding: 0 8px;
+    }
+    .header-split-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .header-split-toggle:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+      border-color: var(--border-hairline);
+    }
+    .header-split-toggle.active,
+    .header-split-toggle[aria-pressed='true'] {
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      font-weight: 600;
+    }
+    [data-theme='light'] .header-split-toggle.active,
+    [data-theme='light'] .header-split-toggle[aria-pressed='true'] {
+      background: #0f4c81;
+      color: #ffffff;
+      border-color: #0f4c81;
+    }
+    .header-split-toggle:focus-visible {
+      outline: 2px solid var(--accent-border, var(--gold));
+      outline-offset: 1px;
+    }
+    .header-split-icon {
+      flex-shrink: 0;
     }
     .header-macro-dot {
       width: 7px;
@@ -162,6 +211,7 @@ function ensureTopHeaderStyles(): void {
       50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.08); }
     }
     @media (prefers-reduced-motion: reduce) {
+      .header-split-toggle,
       .header-macro-dot,
       .header-macro-pill.is-recording .header-macro-dot {
         animation: none !important;
@@ -176,8 +226,12 @@ function ensureTopHeaderStyles(): void {
       }
     }
     @media (max-width: 1100px) {
-      .header-macro-label {
+      .header-macro-label,
+      .header-split-label {
         display: none;
+      }
+      .header-split-toggle {
+        padding: 0 6px;
       }
     }
   `;
@@ -186,7 +240,7 @@ function ensureTopHeaderStyles(): void {
 
 export class TopHeader {
   readonly el: HTMLElement;
-  private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
+  private splitToggleBtn!: HTMLButtonElement;
   private uiModeBtns = new Map<UiMode, HTMLButtonElement>();
   private railToggleBtn!: HTMLButtonElement;
   private breadcrumbEl!: HTMLButtonElement;
@@ -200,6 +254,7 @@ export class TopHeader {
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
   private unsubStore: (() => void) | null = null;
+  private unsubWorkspace: (() => void) | null = null;
   private unsubSound: (() => void) | null = null;
   private unsubMacro: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
@@ -224,6 +279,7 @@ export class TopHeader {
     this.syncMacro(macroStore.get());
     this.syncSettings();
     this.unsubStore = store.subscribe((state) => this.sync(state));
+    this.unsubWorkspace = workspaceRouter.subscribe(() => this.sync(store.get()));
     this.unsubSound = uisfx.subscribe((enabled) => this.syncSound(enabled));
     this.unsubMacro = macroStore.subscribe((mState) => this.syncMacro(mState));
     this.unsubSettings = settingsStore.subscribe(() => this.syncSettings());
@@ -516,11 +572,19 @@ export class TopHeader {
           >Research</button>
         </div>
 
-        <div class="segmented header-layout-group" role="group" aria-label="Workspace layout">
-          <button class="segmented-btn" data-layout="split" data-tip-title="Split" data-tip-shortcut="Alt+1">Split</button>
-          <button class="segmented-btn" data-layout="3d" data-tip-title="3D only" data-tip-shortcut="Alt+2">3D</button>
-          <button class="segmented-btn" data-layout="spectra" data-tip-title="Spectra only" data-tip-shortcut="Alt+3">Spectra</button>
-        </div>
+        <button
+          type="button"
+          class="header-pill-btn header-split-toggle"
+          data-action="toggle-split-view"
+          data-layout="split"
+          data-tooltip="Toggle Split View (3D + Spectra)"
+          data-tip-shortcut="Alt+1"
+          aria-label="Toggle Split View (3D + Spectra)"
+          aria-pressed="false"
+        >
+          ${SPLIT_VIEW_ICON_SVG}
+          <span class="header-split-label">Split View</span>
+        </button>
 
         <button
           type="button"
@@ -602,13 +666,20 @@ export class TopHeader {
       });
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
-      const mode = btn.dataset.layout as LayoutMode;
-      this.layoutBtns.set(mode, btn);
-      btn.addEventListener('click', () => {
-        if (store.get().layoutMode !== mode) tactileSound.playTab();
-        store.patch({ layoutMode: mode });
-      });
+    this.splitToggleBtn = this.el.querySelector('[data-action="toggle-split-view"]')!;
+    this.splitToggleBtn.addEventListener('click', () => {
+      if (this.actions.onToggleSplitView) {
+        this.actions.onToggleSplitView();
+        return;
+      }
+      const activeWs = workspaceRouter.getActive();
+      const splitActive = isSplitViewActive(activeWs, store.get().layoutMode);
+      tactileSound.playToggle(!splitActive);
+      const nextMode: LayoutMode = splitActive ? '3d' : 'split';
+      if (!splitActive && activeWs !== 'cgm') {
+        this.actions.onSelectWorkspace?.('cgm');
+      }
+      store.patch({ layoutMode: nextMode });
     });
 
     this.railToggleBtn.addEventListener('click', () => {
@@ -835,14 +906,45 @@ export class TopHeader {
         uisfx.play('click');
         store.toggleRail();
         break;
-      case 'toggle-3d-pane':
+      case 'toggle-3d-pane': {
         uisfx.play('select');
-        store.toggle3DPane();
+        const activeWs = workspaceRouter.getActive();
+        const effectiveLayout = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+        const selectWs = (ws: WorkspaceId) => {
+          if (this.actions.onSelectWorkspace) {
+            this.actions.onSelectWorkspace(ws);
+          } else {
+            workspaceRouter.setActive(ws);
+          }
+        };
+        if (effectiveLayout === 'spectra') {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: 'split' });
+        } else {
+          selectWs('spectra');
+        }
         break;
-      case 'toggle-spectra-pane':
+      }
+      case 'toggle-spectra-pane': {
         uisfx.play('select');
-        store.toggleSpectraPane();
+        const activeWs = workspaceRouter.getActive();
+        const effectiveLayout = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+        const selectWs = (ws: WorkspaceId) => {
+          if (this.actions.onSelectWorkspace) {
+            this.actions.onSelectWorkspace(ws);
+          } else {
+            workspaceRouter.setActive(ws);
+          }
+        };
+        if (effectiveLayout === '3d') {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: 'split' });
+        } else {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: '3d' });
+        }
         break;
+      }
       case 'toggle-status-bar': {
         const next = !settingsStore.get().showPerfFooter;
         uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -1165,10 +1267,11 @@ export class TopHeader {
   }
 
   private sync(state: StudioState): void {
-    for (const [mode, btn] of this.layoutBtns) {
-      const active = state.layoutMode === mode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-pressed', String(active));
+    const activeWs = workspaceRouter.getActive();
+    const splitActive = isSplitViewActive(activeWs, state.layoutMode);
+    if (this.splitToggleBtn) {
+      this.splitToggleBtn.classList.toggle('active', splitActive);
+      this.splitToggleBtn.setAttribute('aria-pressed', String(splitActive));
     }
 
     for (const [mode, btn] of this.uiModeBtns) {
@@ -1242,9 +1345,10 @@ export class TopHeader {
       if (node) node.textContent = checked ? '✓' : '';
       this.el.querySelector(`[data-cmd="${cmd}"]`)?.setAttribute('aria-checked', String(checked));
     };
+    const effectiveLayout = resolveEffectiveSplitLayout(activeWs, state.layoutMode);
     syncViewToggle('railVisible', 'toggle-rail', !state.railCollapsed);
-    syncViewToggle('pane3d', 'toggle-3d-pane', state.layoutMode !== 'spectra');
-    syncViewToggle('paneSpectra', 'toggle-spectra-pane', state.layoutMode !== '3d');
+    syncViewToggle('pane3d', 'toggle-3d-pane', effectiveLayout !== 'spectra');
+    syncViewToggle('paneSpectra', 'toggle-spectra-pane', effectiveLayout !== '3d');
     syncViewToggle('swapPanes', 'swap-panes', state.swapPanes);
   }
 
@@ -1311,6 +1415,8 @@ export class TopHeader {
   destroy(): void {
     this.unsubStore?.();
     this.unsubStore = null;
+    this.unsubWorkspace?.();
+    this.unsubWorkspace = null;
     this.unsubSound?.();
     this.unsubSound = null;
     this.unsubMacro?.();

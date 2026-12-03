@@ -1,3 +1,4 @@
+import '../styles/home-calm-graphite.css';
 import {
   CATALOG_OBJECTS,
   SCALE_ORDER,
@@ -811,9 +812,6 @@ export class ScaleRail {
         break;
       case 'render3d':
         this.opts.onSelectWorkspace?.('cgm');
-        if (st.layoutMode === 'spectra') {
-          store.patch({ layoutMode: 'split' });
-        }
         break;
       case 'layers':
         this.opts.onSelectWorkspace?.('cgm');

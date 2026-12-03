@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
+use std::fmt::Write as FmtWrite;
 use std::time::Instant;
 
 /// Gravitational constant $G$ in $\mathrm{kpc\,(km\,s^{-1})^2\,M_\odot^{-1}}$.
@@ -60,6 +61,7 @@ const SEC_PER_GYR: f64 = 3.155_76e16;
 const KM_PER_KPC: f64 = 3.085_677_581_491_367e16;
 
 // 32-point Gauss-Legendre quadrature nodes and weights on [-1, 1] (symmetric half, positive nodes)
+#[cfg(test)]
 #[allow(clippy::excessive_precision)]
 const GL32_HALF_X: [f64; 16] = [
     0.048_307_665_687_738_316,
@@ -80,6 +82,7 @@ const GL32_HALF_X: [f64; 16] = [
     0.997_263_861_849_481_6,
 ];
 
+#[cfg(test)]
 const GL32_HALF_W: [f64; 16] = [
     0.096_540_088_514_727_8,
     0.095_638_720_079_274_86,
@@ -154,6 +157,190 @@ pub fn nfw_params(m200c_msun: f64, c200c: f64, redshift: f64) -> (f64, f64, f64)
     (r200, rs, rho_s)
 }
 
+/// Precomputed NFW scale constants for a fixed `(M_200c, c_200c, rho_crit)` parameter vector.
+/// Hoists `rho_crit`, `r_200c` (`cbrt`), `r_s`, `g(c)` (`ln_1p`), and `rho_s` out of per-radius loops.
+#[derive(Debug, Clone, Copy)]
+struct PreparedNfw {
+    inv_rs: f64,
+    rho_s: f64,
+    m_over_gc: f64,
+    gm_over_gc: f64,
+}
+
+impl PreparedNfw {
+    #[inline]
+    fn new(m200c_msun: f64, c200c: f64, rho_crit: f64) -> Self {
+        if m200c_msun <= 0.0 || c200c <= 0.0 || !m200c_msun.is_finite() || !c200c.is_finite() {
+            return Self {
+                inv_rs: 0.0,
+                rho_s: 0.0,
+                m_over_gc: 0.0,
+                gm_over_gc: 0.0,
+            };
+        }
+        let r200 = ((3.0 * m200c_msun) / (4.0 * PI * 200.0 * rho_crit))
+            .cbrt()
+            .max(1e-6);
+        let c = c200c.max(1e-4);
+        let rs = r200 / c;
+        let gc = nfw_g(c).max(1e-30);
+        let m_over_gc = m200c_msun / gc;
+        Self {
+            inv_rs: 1.0 / rs,
+            rho_s: m_over_gc / (4.0 * PI * rs * rs * rs),
+            m_over_gc,
+            gm_over_gc: G_KPC_KMS2_PER_MSUN * m_over_gc,
+        }
+    }
+
+    #[inline]
+    fn enclosed_mass_msun(&self, r_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.m_over_gc <= 0.0 {
+            return 0.0;
+        }
+        self.m_over_gc * nfw_g(r_kpc * self.inv_rs)
+    }
+
+    #[inline]
+    fn density_msun_kpc3(&self, r_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.rho_s <= 0.0 {
+            return 0.0;
+        }
+        let x = r_kpc * self.inv_rs;
+        let xp1 = 1.0 + x;
+        self.rho_s / (x * xp1 * xp1)
+    }
+
+    #[inline]
+    fn v_circ_kms(&self, r_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.gm_over_gc <= 0.0 {
+            return 0.0;
+        }
+        (self.gm_over_gc * nfw_g(r_kpc * self.inv_rs) / r_kpc)
+            .max(0.0)
+            .sqrt()
+    }
+
+    #[inline]
+    fn core_v_circ_kms(&self, r_kpc: f64, n_core: f64, inv_rc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.gm_over_gc <= 0.0 {
+            return 0.0;
+        }
+        let gm = self.gm_over_gc * nfw_g(r_kpc * self.inv_rs);
+        let n = n_core.clamp(0.0, 1.0);
+        let gm_eff = if n == 0.0 || inv_rc <= 0.0 {
+            gm
+        } else {
+            gm * (r_kpc * inv_rc).tanh().powf(n)
+        };
+        (gm_eff / r_kpc).max(0.0).sqrt()
+    }
+
+    #[inline]
+    fn core_density_msun_kpc3(&self, r_kpc: f64, n_core: f64, r_c_kpc: f64, inv_rc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.rho_s <= 0.0 {
+            return 0.0;
+        }
+        let rho_nfw = self.density_msun_kpc3(r_kpc);
+        let n = n_core.clamp(0.0, 1.0);
+        if n == 0.0 || r_c_kpc <= 0.0 {
+            return rho_nfw;
+        }
+        let y = r_kpc * inv_rc;
+        let f = y.tanh().max(1e-30);
+        let fn_pow = f.powf(n);
+        let m_nfw = self.enclosed_mass_msun(r_kpc);
+        let sech2 = if y > 20.0 {
+            0.0
+        } else {
+            let ch = y.cosh();
+            1.0 / (ch * ch)
+        };
+        let term1 = fn_pow * rho_nfw;
+        let term2 = (n * f.powf(n - 1.0) * sech2 * m_nfw) / (4.0 * PI * r_kpc * r_kpc * r_c_kpc);
+        (term1 + term2).max(0.0)
+    }
+}
+
+/// Precomputed Burkert (1995) scale constants for a fixed `(rho_0, r_0)` parameter vector.
+#[derive(Debug, Clone, Copy)]
+struct PreparedBurkert {
+    r0: f64,
+    r02: f64,
+    inv_r0: f64,
+    rho0_r03: f64,
+    pi_rho0_r03: f64,
+    g_pi_rho0_r03: f64,
+}
+
+impl PreparedBurkert {
+    #[inline]
+    fn new(rho0: f64, r0_kpc: f64) -> Self {
+        if rho0 <= 0.0 || r0_kpc <= 0.0 || !rho0.is_finite() || !r0_kpc.is_finite() {
+            return Self {
+                r0: 0.0,
+                r02: 0.0,
+                inv_r0: 0.0,
+                rho0_r03: 0.0,
+                pi_rho0_r03: 0.0,
+                g_pi_rho0_r03: 0.0,
+            };
+        }
+        let r02 = r0_kpc * r0_kpc;
+        let rho0_r03 = rho0 * r02 * r0_kpc;
+        let pi_rho0_r03 = PI * rho0_r03;
+        Self {
+            r0: r0_kpc,
+            r02,
+            inv_r0: 1.0 / r0_kpc,
+            rho0_r03,
+            pi_rho0_r03,
+            g_pi_rho0_r03: G_KPC_KMS2_PER_MSUN * pi_rho0_r03,
+        }
+    }
+
+    #[inline]
+    fn bracket(&self, r_kpc: f64) -> f64 {
+        let x = r_kpc * self.inv_r0;
+        if x < 1.0e-2 {
+            // Exact Taylor expansion of 2*ln(1+x) + ln(1+x^2) - 2*atan(x):
+            // (4/3)*x^3 - x^4 + (4/7)*x^7 - (1/2)*x^8 + O(x^11) (x^5 and x^6 vanish identically).
+            let x2 = x * x;
+            let x3 = x2 * x;
+            let x4 = x2 * x2;
+            x3 * ((4.0 / 3.0) - x + x4 * ((4.0 / 7.0) - 0.5 * x))
+        } else {
+            2.0 * x.ln_1p() + (x * x).ln_1p() - 2.0 * x.atan()
+        }
+    }
+
+    #[inline]
+    fn enclosed_mass_msun(&self, r_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.pi_rho0_r03 <= 0.0 {
+            return 0.0;
+        }
+        self.pi_rho0_r03 * self.bracket(r_kpc).max(0.0)
+    }
+
+    #[inline]
+    fn density_msun_kpc3(&self, r_kpc: f64) -> f64 {
+        if r_kpc < 0.0 || self.rho0_r03 <= 0.0 {
+            return 0.0;
+        }
+        self.rho0_r03 / ((r_kpc + self.r0) * (r_kpc * r_kpc + self.r02))
+    }
+
+    #[inline]
+    fn v_circ_kms(&self, r_kpc: f64) -> f64 {
+        if r_kpc <= 0.0 || self.g_pi_rho0_r03 <= 0.0 {
+            return 0.0;
+        }
+        (self.g_pi_rho0_r03 * self.bracket(r_kpc).max(0.0) / r_kpc)
+            .max(0.0)
+            .sqrt()
+    }
+}
+
 /// NFW density $\rho_{\rm NFW}(r)$ [$M_\odot\,\mathrm{kpc}^{-3}$].
 #[inline]
 pub fn nfw_density_msun_kpc3(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift: f64) -> f64 {
@@ -172,8 +359,9 @@ pub fn nfw_enclosed_mass_msun(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift:
         return 0.0;
     }
     let (_, rs, _) = nfw_params(m200c_msun, c200c, redshift);
+    let c = c200c.max(1e-4);
     let x = r_kpc / rs;
-    let gc = nfw_g(c200c).max(1e-30);
+    let gc = nfw_g(c).max(1e-30);
     m200c_msun * (nfw_g(x) / gc)
 }
 
@@ -201,46 +389,124 @@ pub fn einasto_density_msun_kpc3(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e
     rho_m2 * exponent.min(700.0).exp()
 }
 
-/// Precomputed 64-point Gauss–Legendre node factors for a fixed Einasto shape parameter $\alpha_E$.
+/// Lanczos approximation to $\ln\Gamma(z)$ for $z > 0$ (relative accuracy $< 10^{-14}$).
+#[inline]
+fn ln_gamma_pos(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let x = z - 1.0;
+    let mut sum = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        sum += c / (x + i as f64);
+    }
+    let t = x + 7.5;
+    0.5 * (2.0 * PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+}
+
+/// Regularized lower incomplete gamma function $P(a, x) = \gamma(a, x) / \Gamma(a)$ for $a > 0, x \ge 0$.
+/// Uses power series for $x < a + 1$ and modified Lentz continued fraction for $x \ge a + 1$.
+fn regularized_lower_gamma(a: f64, x: f64, ln_ga: f64) -> f64 {
+    if !a.is_finite() || a <= 0.0 || x <= 0.0 || x.is_nan() {
+        return 0.0;
+    }
+    if !x.is_finite() {
+        return 1.0;
+    }
+    if x < a + 1.0 {
+        let mut ap = a;
+        let mut term = 1.0 / a;
+        let mut sum = term;
+        for _ in 0..400 {
+            ap += 1.0;
+            term *= x / ap;
+            sum += term;
+            if term.abs() <= sum.abs() * 1.0e-15 {
+                break;
+            }
+        }
+        let log_factor = -x + a * x.ln() - ln_ga;
+        if log_factor < -745.0 {
+            0.0
+        } else {
+            (log_factor.exp() * sum).clamp(0.0, 1.0)
+        }
+    } else {
+        if x > a + 50.0 * a.sqrt() + 100.0 {
+            return 1.0;
+        }
+        const FPMIN: f64 = 1.0e-30;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / FPMIN;
+        let mut d = 1.0 / b.max(FPMIN);
+        let mut h = d;
+        for i in 1..=400 {
+            let fi = i as f64;
+            let an = -fi * (fi - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < FPMIN {
+                d = FPMIN;
+            }
+            c = b + an / c;
+            if c.abs() < FPMIN {
+                c = FPMIN;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() <= 1.0e-15 {
+                break;
+            }
+        }
+        let log_factor = -x + a * x.ln() - ln_ga;
+        let q = if log_factor < -745.0 {
+            0.0
+        } else {
+            log_factor.exp() * h
+        };
+        (1.0 - q).clamp(0.0, 1.0)
+    }
+}
+
+/// Precomputed analytical Einasto (1965) enclosed-mass constants for a fixed shape parameter $\alpha_E$.
 ///
-/// Since $(r'/r_{-2})^{\alpha_E} = (r/r_{-2})^{\alpha_E} \cdot t^{2\alpha_E}$, hoisting
-/// $t_k^{2\alpha_E}$ and $w_k \cdot \mathrm{half} \cdot t_k^5$ out of the per-radius loop reduces
-/// `powf` calls by $N_{\rm data}\times$ while preserving exact quadrature parity.
+/// Exact analytical integral (Retana-Montenegro et al. 2012, A&A 540, A70):
+/// $M_{\rm Ein}(<r) = \frac{4\pi r_{-2}^3 \rho_{-2} e^{2/\alpha_E}}{\alpha_E}
+/// \left(\frac{\alpha_E}{2}\right)^{3/\alpha_E} \Gamma\!\left(\frac{3}{\alpha_E}\right)
+/// P\!\left(\frac{3}{\alpha_E},\, \frac{2}{\alpha_E}(r/r_{-2})^{\alpha_E}\right)$,
+/// which preserves machine-precision accuracy and strict monotonicity across all $r/r_{-2} \in (0, \infty)$.
 #[derive(Debug, Clone, Copy)]
 struct EinastoQuadTable {
     alpha_e: f64,
-    neg_two_over_alpha: f64,
-    t5_w: [f64; 64],
-    t_2alpha: [f64; 64],
+    a: f64,
+    ln_ga: f64,
+    two_over_alpha: f64,
+    mass_prefactor: f64,
 }
 
 impl EinastoQuadTable {
     #[inline]
     fn new(alpha_e: f64) -> Self {
-        let mut t5_w = [0.0_f64; 64];
-        let mut t_2alpha = [0.0_f64; 64];
-        let mut idx = 0usize;
-        for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            for k in 0..16 {
-                let dx = half * GL32_HALF_X[k];
-                let hw = half * GL32_HALF_W[k];
-                let t_pos = mid + dx;
-                let t_neg = mid - dx;
-                t5_w[idx] = hw * t_pos.powi(5);
-                t_2alpha[idx] = (t_pos * t_pos).powf(alpha_e);
-                idx += 1;
-                t5_w[idx] = hw * t_neg.powi(5);
-                t_2alpha[idx] = (t_neg * t_neg).powf(alpha_e);
-                idx += 1;
-            }
-        }
+        let a = 3.0 / alpha_e;
+        let ln_ga = ln_gamma_pos(a);
+        let two_over_alpha = 2.0 / alpha_e;
+        let log_pref =
+            (4.0 * PI / alpha_e).ln() + two_over_alpha + a * (0.5 * alpha_e).ln() + ln_ga;
         Self {
             alpha_e,
-            neg_two_over_alpha: -(2.0 / alpha_e),
-            t5_w,
-            t_2alpha,
+            a,
+            ln_ga,
+            two_over_alpha,
+            mass_prefactor: log_pref.exp(),
         }
     }
 
@@ -249,16 +515,9 @@ impl EinastoQuadTable {
         if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || self.alpha_e <= 0.0 {
             return 0.0;
         }
-        let x_alpha = (r_kpc / r_m2_kpc).powf(self.alpha_e);
-        let c = self.neg_two_over_alpha;
-        let mut integral = 0.0_f64;
-        for i in 0..64 {
-            let exponent = c * (x_alpha * self.t_2alpha[i] - 1.0);
-            if exponent >= -700.0 {
-                integral += self.t5_w[i] * exponent.min(700.0).exp();
-            }
-        }
-        8.0 * PI * r_kpc.powi(3) * rho_m2 * integral
+        let x_inc = self.two_over_alpha * (r_kpc / r_m2_kpc).powf(self.alpha_e);
+        let p_inc = regularized_lower_gamma(self.a, x_inc, self.ln_ga);
+        r_m2_kpc.powi(3) * rho_m2 * self.mass_prefactor * p_inc
     }
 
     #[inline]
@@ -272,7 +531,7 @@ impl EinastoQuadTable {
 }
 
 /// Einasto (1965) enclosed mass $M_{\rm Ein}(<r) = 4\pi \int_0^r r'^2 \rho_{\rm Ein}(r')\,dr'$ [$M_\odot$]
-/// evaluated via composite 32-point Gauss–Legendre quadrature with $u = (r'/r)^{1/2}$ substitution.
+/// evaluated via the exact regularized lower incomplete gamma function $P(3/\alpha_E, (2/\alpha_E)(r/r_{-2})^{\alpha_E})$.
 #[inline]
 pub fn einasto_enclosed_mass_msun(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e: f64) -> f64 {
     if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || alpha_e <= 0.0 {
@@ -400,10 +659,13 @@ pub fn burkert_enclosed_mass_msun(r_kpc: f64, rho0: f64, r0_kpc: f64) -> f64 {
         return 0.0;
     }
     let x = r_kpc / r0_kpc;
-    let bracket = if x < 1.0e-4 {
-        // Stable Taylor expansion: (4/3) x^3 - x^4 + (4/5) x^5 - (4/3) x^6 ...
-        let x3 = x * x * x;
-        x3 * ((4.0 / 3.0) - x + 0.8 * x * x)
+    let bracket = if x < 1.0e-2 {
+        // Exact Taylor expansion of 2*ln(1+x) + ln(1+x^2) - 2*atan(x):
+        // (4/3)*x^3 - x^4 + (4/7)*x^7 - (1/2)*x^8 + O(x^11) (x^5 and x^6 vanish identically).
+        let x2 = x * x;
+        let x3 = x2 * x;
+        let x4 = x2 * x2;
+        x3 * ((4.0 / 3.0) - x + x4 * ((4.0 / 7.0) - 0.5 * x))
     } else {
         2.0 * x.ln_1p() + (x * x).ln_1p() - 2.0 * x.atan()
     };
@@ -1668,15 +1930,36 @@ fn clamp_params(theta: &mut [f64], lo: &[f64], hi: &[f64]) {
     }
 }
 
+/// Reusable scratch buffers for multi-start Levenberg–Marquardt fits (zero per-start heap allocations).
+struct LmScratch {
+    res: Vec<f64>,
+    rp: Vec<f64>,
+    rm: Vec<f64>,
+    cand_res: Vec<f64>,
+    jmat: Vec<f64>,
+}
+
+impl LmScratch {
+    fn new(p: usize, n_data: usize) -> Self {
+        Self {
+            res: vec![0.0_f64; n_data],
+            rp: vec![0.0_f64; n_data],
+            rm: vec![0.0_f64; n_data],
+            cand_res: vec![0.0_f64; n_data],
+            jmat: vec![0.0_f64; p * n_data],
+        }
+    }
+}
+
 /// Damped Levenberg–Marquardt optimizer on weighted residuals $r_i(\theta) = (V_{\rm obs,i} - V_{\rm mod,i})/\sigma_i$.
-/// Uses stack-allocated `[f64; 4]` / `[[f64; 4]; 4]` normal equations and reusable residual/Jacobian
-/// scratch buffers to eliminate per-iteration heap allocations.
-fn run_lm_single<F>(
+/// Uses stack-allocated `[f64; 4]` / `[[f64; 4]; 4]` normal equations and caller-provided scratch buffers.
+fn run_lm_single_with_scratch<F>(
     init: &[f64],
     lo: &[f64],
     hi: &[f64],
     n_data: usize,
     eval_res_into: &F,
+    scratch: &mut LmScratch,
 ) -> (Vec<f64>, f64)
 where
     F: Fn(&[f64], &mut [f64]),
@@ -1687,15 +1970,8 @@ where
     theta[..p].copy_from_slice(init);
     clamp_params(&mut theta[..p], lo, hi);
 
-    let mut res = vec![0.0_f64; n_data];
-    let mut rp = vec![0.0_f64; n_data];
-    let mut rm = vec![0.0_f64; n_data];
-    let mut cand_res = vec![0.0_f64; n_data];
-    // Flat column-major Jacobian: column j at jmat[j * n_data .. (j + 1) * n_data]
-    let mut jmat = vec![0.0_f64; p * n_data];
-
-    eval_res_into(&theta[..p], &mut res);
-    let mut chi2: f64 = res.iter().map(|r| r * r).sum();
+    eval_res_into(&theta[..p], &mut scratch.res);
+    let mut chi2: f64 = scratch.res.iter().map(|r| r * r).sum();
     let mut lambda = 1.0e-2_f64;
 
     for _ in 0..80 {
@@ -1707,11 +1983,11 @@ where
             tp[j] = (theta[j] + h).min(hi[j]);
             tm[j] = (theta[j] - h).max(lo[j]);
             let inv_step = 1.0 / (tp[j] - tm[j]).max(1e-12);
-            eval_res_into(&tp[..p], &mut rp);
-            eval_res_into(&tm[..p], &mut rm);
-            let col = &mut jmat[j * n_data..(j + 1) * n_data];
+            eval_res_into(&tp[..p], &mut scratch.rp);
+            eval_res_into(&tm[..p], &mut scratch.rm);
+            let col = &mut scratch.jmat[j * n_data..(j + 1) * n_data];
             for i in 0..n_data {
-                col[i] = (rp[i] - rm[i]) * inv_step;
+                col[i] = (scratch.rp[i] - scratch.rm[i]) * inv_step;
             }
         }
 
@@ -1719,14 +1995,14 @@ where
         let mut jtj = [[0.0_f64; MAX_DM_PARAMS]; MAX_DM_PARAMS];
         let mut g = [0.0_f64; MAX_DM_PARAMS];
         for a in 0..p {
-            let col_a = &jmat[a * n_data..(a + 1) * n_data];
+            let col_a = &scratch.jmat[a * n_data..(a + 1) * n_data];
             let mut ga = 0.0_f64;
             for i in 0..n_data {
-                ga -= col_a[i] * res[i];
+                ga -= col_a[i] * scratch.res[i];
             }
             g[a] = ga;
             for b in a..p {
-                let col_b = &jmat[b * n_data..(b + 1) * n_data];
+                let col_b = &scratch.jmat[b * n_data..(b + 1) * n_data];
                 let mut sab = 0.0_f64;
                 for i in 0..n_data {
                     sab += col_a[i] * col_b[i];
@@ -1749,12 +2025,12 @@ where
                     cand[a] += delta[a];
                 }
                 clamp_params(&mut cand[..p], lo, hi);
-                eval_res_into(&cand[..p], &mut cand_res);
-                let cand_chi2: f64 = cand_res.iter().map(|r| r * r).sum();
+                eval_res_into(&cand[..p], &mut scratch.cand_res);
+                let cand_chi2: f64 = scratch.cand_res.iter().map(|r| r * r).sum();
                 if cand_chi2.is_finite() && cand_chi2 < chi2 {
                     let rel_improv = (chi2 - cand_chi2) / chi2.max(1.0e-12);
                     theta = cand;
-                    std::mem::swap(&mut res, &mut cand_res);
+                    std::mem::swap(&mut scratch.res, &mut scratch.cand_res);
                     chi2 = cand_chi2;
                     lambda = (lambda * 0.35).max(1.0e-9);
                     accepted = true;
@@ -1772,6 +2048,21 @@ where
     }
 
     (theta[..p].to_vec(), chi2)
+}
+
+#[cfg(test)]
+fn run_lm_single<F>(
+    init: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    n_data: usize,
+    eval_res_into: &F,
+) -> (Vec<f64>, f64)
+where
+    F: Fn(&[f64], &mut [f64]),
+{
+    let mut scratch = LmScratch::new(init.len(), n_data);
+    run_lm_single_with_scratch(init, lo, hi, n_data, eval_res_into, &mut scratch)
 }
 
 /// Nelder–Mead simplex polish around the best LM solution (handles flat or boundary-hugging directions cleanly).
@@ -2042,65 +2333,48 @@ fn fit_single_dm_model(
         }
     };
 
-    let eval_v_dm = |r_kpc: f64, th: &[f64]| -> f64 {
-        match kind {
-            DmProfileKind::Nfw => nfw_v_circ_kms(r_kpc, 10.0_f64.powf(th[0]), th[1], redshift),
-            DmProfileKind::Einasto => {
-                einasto_v_circ_kms(r_kpc, 10.0_f64.powf(th[0]), 10.0_f64.powf(th[1]), th[2])
-            }
-            DmProfileKind::CoreNfw => core_nfw_v_circ_kms(
-                r_kpc,
-                10.0_f64.powf(th[0]),
-                th[1],
-                th[2],
-                10.0_f64.powf(th[3]),
-                redshift,
-            ),
-            DmProfileKind::Burkert => {
-                burkert_v_circ_kms(r_kpc, 10.0_f64.powf(th[0]), 10.0_f64.powf(th[1]))
-            }
-        }
-    };
+    let rho_crit = rho_crit_dm_msun_kpc3(redshift);
+    let inv_v_err: Vec<f64> = decomposed
+        .iter()
+        .map(|p| 1.0 / p.v_err_kms.max(0.5))
+        .collect();
 
     let eval_res_into = |th: &[f64], out: &mut [f64]| {
         match kind {
             DmProfileKind::Nfw => {
-                let m200 = 10.0_f64.powf(th[0]);
-                let c200 = th[1];
-                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
-                    let v_dm = nfw_v_circ_kms(p.r_kpc, m200, c200, redshift);
+                let prep = PreparedNfw::new(10.0_f64.powf(th[0]), th[1], rho_crit);
+                for ((slot, p), &inv_e) in out.iter_mut().zip(decomposed.iter()).zip(inv_v_err.iter()) {
+                    let v_dm = prep.v_circ_kms(p.r_kpc);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    *slot = (p.v_obs_kms - v_mod) * inv_e;
                 }
             }
             DmProfileKind::Einasto => {
                 let rho_m2 = 10.0_f64.powf(th[0]);
                 let r_m2 = 10.0_f64.powf(th[1]);
                 let quad = EinastoQuadTable::new(th[2]);
-                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
+                for ((slot, p), &inv_e) in out.iter_mut().zip(decomposed.iter()).zip(inv_v_err.iter()) {
                     let v_dm = quad.v_circ_kms(p.r_kpc, rho_m2, r_m2);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    *slot = (p.v_obs_kms - v_mod) * inv_e;
                 }
             }
             DmProfileKind::CoreNfw => {
-                let m200 = 10.0_f64.powf(th[0]);
-                let c200 = th[1];
+                let prep = PreparedNfw::new(10.0_f64.powf(th[0]), th[1], rho_crit);
                 let nc = th[2];
-                let rc = 10.0_f64.powf(th[3]);
-                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
-                    let v_dm = core_nfw_v_circ_kms(p.r_kpc, m200, c200, nc, rc, redshift);
+                let inv_rc = 1.0 / 10.0_f64.powf(th[3]);
+                for ((slot, p), &inv_e) in out.iter_mut().zip(decomposed.iter()).zip(inv_v_err.iter()) {
+                    let v_dm = prep.core_v_circ_kms(p.r_kpc, nc, inv_rc);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    *slot = (p.v_obs_kms - v_mod) * inv_e;
                 }
             }
             DmProfileKind::Burkert => {
-                let rho0 = 10.0_f64.powf(th[0]);
-                let r0 = 10.0_f64.powf(th[1]);
-                for (slot, p) in out.iter_mut().zip(decomposed.iter()) {
-                    let v_dm = burkert_v_circ_kms(p.r_kpc, rho0, r0);
+                let prep = PreparedBurkert::new(10.0_f64.powf(th[0]), 10.0_f64.powf(th[1]));
+                for ((slot, p), &inv_e) in out.iter_mut().zip(decomposed.iter()).zip(inv_v_err.iter()) {
+                    let v_dm = prep.v_circ_kms(p.r_kpc);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    *slot = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    *slot = (p.v_obs_kms - v_mod) * inv_e;
                 }
             }
         }
@@ -2109,12 +2383,11 @@ fn fit_single_dm_model(
         let mut chi2 = 0.0_f64;
         match kind {
             DmProfileKind::Nfw => {
-                let m200 = 10.0_f64.powf(th[0]);
-                let c200 = th[1];
-                for p in decomposed {
-                    let v_dm = nfw_v_circ_kms(p.r_kpc, m200, c200, redshift);
+                let prep = PreparedNfw::new(10.0_f64.powf(th[0]), th[1], rho_crit);
+                for (p, &inv_e) in decomposed.iter().zip(inv_v_err.iter()) {
+                    let v_dm = prep.v_circ_kms(p.r_kpc);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    let r = (p.v_obs_kms - v_mod) * inv_e;
                     chi2 += r * r;
                 }
             }
@@ -2122,32 +2395,30 @@ fn fit_single_dm_model(
                 let rho_m2 = 10.0_f64.powf(th[0]);
                 let r_m2 = 10.0_f64.powf(th[1]);
                 let quad = EinastoQuadTable::new(th[2]);
-                for p in decomposed {
+                for (p, &inv_e) in decomposed.iter().zip(inv_v_err.iter()) {
                     let v_dm = quad.v_circ_kms(p.r_kpc, rho_m2, r_m2);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    let r = (p.v_obs_kms - v_mod) * inv_e;
                     chi2 += r * r;
                 }
             }
             DmProfileKind::CoreNfw => {
-                let m200 = 10.0_f64.powf(th[0]);
-                let c200 = th[1];
+                let prep = PreparedNfw::new(10.0_f64.powf(th[0]), th[1], rho_crit);
                 let nc = th[2];
-                let rc = 10.0_f64.powf(th[3]);
-                for p in decomposed {
-                    let v_dm = core_nfw_v_circ_kms(p.r_kpc, m200, c200, nc, rc, redshift);
+                let inv_rc = 1.0 / 10.0_f64.powf(th[3]);
+                for (p, &inv_e) in decomposed.iter().zip(inv_v_err.iter()) {
+                    let v_dm = prep.core_v_circ_kms(p.r_kpc, nc, inv_rc);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    let r = (p.v_obs_kms - v_mod) * inv_e;
                     chi2 += r * r;
                 }
             }
             DmProfileKind::Burkert => {
-                let rho0 = 10.0_f64.powf(th[0]);
-                let r0 = 10.0_f64.powf(th[1]);
-                for p in decomposed {
-                    let v_dm = burkert_v_circ_kms(p.r_kpc, rho0, r0);
+                let prep = PreparedBurkert::new(10.0_f64.powf(th[0]), 10.0_f64.powf(th[1]));
+                for (p, &inv_e) in decomposed.iter().zip(inv_v_err.iter()) {
+                    let v_dm = prep.v_circ_kms(p.r_kpc);
                     let v_mod = combine_v_tot(p.v_bar2_kms2, v_dm);
-                    let r = (p.v_obs_kms - v_mod) / p.v_err_kms.max(0.5);
+                    let r = (p.v_obs_kms - v_mod) * inv_e;
                     chi2 += r * r;
                 }
             }
@@ -2155,11 +2426,13 @@ fn fit_single_dm_model(
         chi2
     };
 
-    // Multi-start LM
+    // Multi-start LM with one reusable scratch buffer across all starts + final refinement
+    let mut lm_scratch = LmScratch::new(kind.num_params(), n_data);
     let mut best_theta = starts[0].clone();
     let mut best_chi2 = f64::INFINITY;
     for init in &starts {
-        let (th, c2) = run_lm_single(init, &lo, &hi, n_data, &eval_res_into);
+        let (th, c2) =
+            run_lm_single_with_scratch(init, &lo, &hi, n_data, &eval_res_into, &mut lm_scratch);
         if c2.is_finite() && c2 < best_chi2 {
             best_chi2 = c2;
             best_theta = th;
@@ -2170,7 +2443,14 @@ fn fit_single_dm_model(
     if nm_c2.is_finite() && nm_c2 < best_chi2 {
         best_theta = nm_th;
         best_chi2 = nm_c2;
-        let (ref_th, ref_c2) = run_lm_single(&best_theta, &lo, &hi, n_data, &eval_res_into);
+        let (ref_th, ref_c2) = run_lm_single_with_scratch(
+            &best_theta,
+            &lo,
+            &hi,
+            n_data,
+            &eval_res_into,
+            &mut lm_scratch,
+        );
         if ref_c2.is_finite() && ref_c2 < best_chi2 {
             best_theta = ref_th;
             best_chi2 = ref_c2;
@@ -2184,6 +2464,78 @@ fn fit_single_dm_model(
     let bic = best_chi2 + (k as f64) * (n_data.max(1) as f64).ln();
     let sigmas = estimate_param_sigmas(&best_theta, &lo, &hi, n_data, chi2_red, &eval_res_into);
 
+    // Precompute best-fit profile evaluator once for R200c bisection, data points, and 96-point plot grid
+    enum BestEvaluator {
+        Nfw(PreparedNfw),
+        Einasto {
+            rho_m2: f64,
+            r_m2: f64,
+            alpha_e: f64,
+            quad: Box<EinastoQuadTable>,
+        },
+        CoreNfw {
+            nfw: PreparedNfw,
+            nc: f64,
+            rc: f64,
+            inv_rc: f64,
+        },
+        Burkert(PreparedBurkert),
+    }
+    impl BestEvaluator {
+        #[inline]
+        fn v_dm(&self, r_kpc: f64) -> f64 {
+            match self {
+                Self::Nfw(p) => p.v_circ_kms(r_kpc),
+                Self::Einasto { rho_m2, r_m2, quad, .. } => quad.v_circ_kms(r_kpc, *rho_m2, *r_m2),
+                Self::CoreNfw { nfw, nc, inv_rc, .. } => nfw.core_v_circ_kms(r_kpc, *nc, *inv_rc),
+                Self::Burkert(p) => p.v_circ_kms(r_kpc),
+            }
+        }
+        #[inline]
+        fn rho_dm(&self, r_kpc: f64) -> f64 {
+            match self {
+                Self::Nfw(p) => p.density_msun_kpc3(r_kpc),
+                Self::Einasto { rho_m2, r_m2, alpha_e, .. } => {
+                    einasto_density_msun_kpc3(r_kpc, *rho_m2, *r_m2, *alpha_e)
+                }
+                Self::CoreNfw { nfw, nc, rc, inv_rc } => {
+                    nfw.core_density_msun_kpc3(r_kpc, *nc, *rc, *inv_rc)
+                }
+                Self::Burkert(p) => p.density_msun_kpc3(r_kpc),
+            }
+        }
+    }
+
+    let best_eval = match kind {
+        DmProfileKind::Nfw => {
+            BestEvaluator::Nfw(PreparedNfw::new(10.0_f64.powf(best_theta[0]), best_theta[1], rho_crit))
+        }
+        DmProfileKind::Einasto => {
+            let rho_m2 = 10.0_f64.powf(best_theta[0]);
+            let r_m2 = 10.0_f64.powf(best_theta[1]);
+            let alpha_e = best_theta[2];
+            BestEvaluator::Einasto {
+                rho_m2,
+                r_m2,
+                alpha_e,
+                quad: Box::new(EinastoQuadTable::new(alpha_e)),
+            }
+        }
+        DmProfileKind::CoreNfw => {
+            let rc = 10.0_f64.powf(best_theta[3]);
+            BestEvaluator::CoreNfw {
+                nfw: PreparedNfw::new(10.0_f64.powf(best_theta[0]), best_theta[1], rho_crit),
+                nc: best_theta[2],
+                rc,
+                inv_rc: 1.0 / rc,
+            }
+        }
+        DmProfileKind::Burkert => BestEvaluator::Burkert(PreparedBurkert::new(
+            10.0_f64.powf(best_theta[0]),
+            10.0_f64.powf(best_theta[1]),
+        )),
+    };
+
     // Derive physical quantities and structured parameter estimates
     let (
         m200c_msun,
@@ -2195,15 +2547,12 @@ fn fit_single_dm_model(
         alpha_einasto,
         alpha_in,
         params,
-    ) = match kind {
-        DmProfileKind::Nfw => {
+    ) = match (&best_eval, kind) {
+        (BestEvaluator::Nfw(_), DmProfileKind::Nfw) => {
             let m200 = 10.0_f64.powf(best_theta[0]);
             let c200 = best_theta[1];
             let (r200, rs, _) = nfw_params(m200, c200, redshift);
-            let a_in = compute_inner_log_slope(
-                |r| nfw_density_msun_kpc3(r, m200, c200, redshift),
-                r200,
-            );
+            let a_in = compute_inner_log_slope(|r| best_eval.rho_dm(r), r200);
             let params = vec![
                 FitParamEstimate {
                     name: "Halo virial mass".into(),
@@ -2222,19 +2571,13 @@ fn fit_single_dm_model(
             ];
             (m200, c200, r200, rs, None, None, None, a_in, params)
         }
-        DmProfileKind::Einasto => {
-            let rho_m2 = 10.0_f64.powf(best_theta[0]);
-            let r_m2 = 10.0_f64.powf(best_theta[1]);
-            let alpha_e = best_theta[2];
+        (BestEvaluator::Einasto { rho_m2, r_m2, alpha_e, quad }, DmProfileKind::Einasto) => {
             let (r200, m200) = solve_r200c_m200c(
-                |r| einasto_enclosed_mass_msun(r, rho_m2, r_m2, alpha_e),
+                |r| quad.enclosed_mass_msun(r, *rho_m2, *r_m2),
                 redshift,
             );
             let c200 = (r200 / r_m2.max(1e-4)).clamp(0.5, 60.0);
-            let a_in = compute_inner_log_slope(
-                |r| einasto_density_msun_kpc3(r, rho_m2, r_m2, alpha_e),
-                r200,
-            );
+            let a_in = compute_inner_log_slope(|r| best_eval.rho_dm(r), r200);
             let params = vec![
                 FitParamEstimate {
                     name: "Scale density".into(),
@@ -2247,29 +2590,24 @@ fn fit_single_dm_model(
                     name: "Scale radius".into(),
                     symbol: "r_-2".into(),
                     unit: "kpc".into(),
-                    value: r_m2,
-                    sigma: r_m2 * std::f64::consts::LN_10 * sigmas[1],
+                    value: *r_m2,
+                    sigma: *r_m2 * std::f64::consts::LN_10 * sigmas[1],
                 },
                 FitParamEstimate {
                     name: "Einasto shape index".into(),
                     symbol: "alpha_E".into(),
                     unit: "".into(),
-                    value: alpha_e,
+                    value: *alpha_e,
                     sigma: sigmas[2],
                 },
             ];
-            (m200, c200, r200, r_m2, None, None, Some(alpha_e), a_in, params)
+            (m200, c200, r200, *r_m2, None, None, Some(*alpha_e), a_in, params)
         }
-        DmProfileKind::CoreNfw => {
+        (BestEvaluator::CoreNfw { nc, rc, .. }, DmProfileKind::CoreNfw) => {
             let m200 = 10.0_f64.powf(best_theta[0]);
             let c200 = best_theta[1];
-            let nc = best_theta[2];
-            let rc = 10.0_f64.powf(best_theta[3]);
             let (r200, rs, _) = nfw_params(m200, c200, redshift);
-            let a_in = compute_inner_log_slope(
-                |r| core_nfw_density_msun_kpc3(r, m200, c200, nc, rc, redshift),
-                r200,
-            );
+            let a_in = compute_inner_log_slope(|r| best_eval.rho_dm(r), r200);
             let params = vec![
                 FitParamEstimate {
                     name: "Halo virial mass".into(),
@@ -2289,25 +2627,24 @@ fn fit_single_dm_model(
                     name: "Core index".into(),
                     symbol: "n_core".into(),
                     unit: "".into(),
-                    value: nc,
+                    value: *nc,
                     sigma: sigmas[2],
                 },
                 FitParamEstimate {
                     name: "Core radius".into(),
                     symbol: "r_c".into(),
                     unit: "kpc".into(),
-                    value: rc,
-                    sigma: rc * std::f64::consts::LN_10 * sigmas[3],
+                    value: *rc,
+                    sigma: *rc * std::f64::consts::LN_10 * sigmas[3],
                 },
             ];
-            (m200, c200, r200, rs, Some(rc), Some(nc), None, a_in, params)
+            (m200, c200, r200, rs, Some(*rc), Some(*nc), None, a_in, params)
         }
-        DmProfileKind::Burkert => {
-            let rho0 = 10.0_f64.powf(best_theta[0]);
-            let r0 = 10.0_f64.powf(best_theta[1]);
-            let (r200, m200) = solve_r200c_m200c(|r| burkert_enclosed_mass_msun(r, rho0, r0), redshift);
+        (BestEvaluator::Burkert(burk), DmProfileKind::Burkert) => {
+            let r0 = burk.r0;
+            let (r200, m200) = solve_r200c_m200c(|r| burk.enclosed_mass_msun(r), redshift);
             let c200 = (r200 / r0.max(1e-4)).clamp(0.5, 60.0);
-            let a_in = compute_inner_log_slope(|r| burkert_density_msun_kpc3(r, rho0, r0), r200);
+            let a_in = compute_inner_log_slope(|r| best_eval.rho_dm(r), r200);
             let params = vec![
                 FitParamEstimate {
                     name: "Central core density".into(),
@@ -2326,35 +2663,14 @@ fn fit_single_dm_model(
             ];
             (m200, c200, r200, r0, Some(r0), None, None, a_in, params)
         }
-    };
-
-    let eval_rho_dm = |r_kpc: f64| -> f64 {
-        match kind {
-            DmProfileKind::Nfw => {
-                nfw_density_msun_kpc3(r_kpc, 10.0_f64.powf(best_theta[0]), best_theta[1], redshift)
-            }
-            DmProfileKind::Einasto => {
-                einasto_density_msun_kpc3(r_kpc, 10.0_f64.powf(best_theta[0]), 10.0_f64.powf(best_theta[1]), best_theta[2])
-            }
-            DmProfileKind::CoreNfw => core_nfw_density_msun_kpc3(
-                r_kpc,
-                10.0_f64.powf(best_theta[0]),
-                best_theta[1],
-                best_theta[2],
-                10.0_f64.powf(best_theta[3]),
-                redshift,
-            ),
-            DmProfileKind::Burkert => {
-                burkert_density_msun_kpc3(r_kpc, 10.0_f64.powf(best_theta[0]), 10.0_f64.powf(best_theta[1]))
-            }
-        }
+        _ => unreachable!(),
     };
 
     let mut v_dm_at_data = Vec::with_capacity(n_data);
     let mut v_tot_at_data = Vec::with_capacity(n_data);
     let mut v_res_at_data = Vec::with_capacity(n_data);
     for p in decomposed {
-        let v_dm = eval_v_dm(p.r_kpc, &best_theta);
+        let v_dm = best_eval.v_dm(p.r_kpc);
         let v_tot = combine_v_tot(p.v_bar2_kms2, v_dm);
         v_dm_at_data.push(v_dm);
         v_tot_at_data.push(v_tot);
@@ -2366,17 +2682,17 @@ fn fit_single_dm_model(
     let mut rho_dm_grid = Vec::with_capacity(r_grid_kpc.len());
     let mut v_max_dm = 0.0_f64;
     for &r in r_grid_kpc {
-        let v_dm = eval_v_dm(r, &best_theta);
+        let v_dm = best_eval.v_dm(r);
         let v_bar2 = interp_v_bar2(decomposed, r);
         v_max_dm = v_max_dm.max(v_dm);
         v_dm_grid.push(v_dm);
         v_tot_grid.push(combine_v_tot(v_bar2, v_dm));
-        rho_dm_grid.push(eval_rho_dm(r));
+        rho_dm_grid.push(best_eval.rho_dm(r));
     }
 
     // f_DM(< R_e)
     let r_e = r_eff_kpc.max(0.2);
-    let v_dm_re = eval_v_dm(r_e, &best_theta);
+    let v_dm_re = best_eval.v_dm(r_e);
     let v_bar2_re = interp_v_bar2(decomposed, r_e);
     let f_dm_re = (v_dm_re * v_dm_re / (v_dm_re * v_dm_re + v_bar2_re).max(1e-6)).clamp(0.0, 1.0);
 
@@ -2529,28 +2845,36 @@ pub fn analyze_dm_halos(req: &DmHaloAnalysisRequest) -> Result<DmHaloAnalysisRes
 pub fn format_dm_halos_csv(res: &DmHaloAnalysisResult) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str("# Cosmic Gas Studio - Dark Matter Halo Mass-Model Lab\n");
-    out.push_str(&format!("# galaxy,{}\n", res.galaxy_name.replace(',', ";")));
-    out.push_str(&format!("# source_id,{}\n", res.source_id));
-    out.push_str(&format!("# redshift,{:.4}\n", res.redshift));
-    out.push_str(&format!("# upsilon_disk,{:.3}\n", res.upsilon_disk));
-    out.push_str(&format!("# upsilon_bulge,{:.3}\n", res.upsilon_bulge));
-    out.push_str(&format!("# best_model,{}\n", res.best_model_label));
-    out.push_str(&format!("# best_alpha_in,{:.4}\n", res.best_alpha_in));
-    out.push_str(&format!("# rar_rms_dex,{:.4}\n", res.rar.rms_residual_dex));
+    let _ = writeln!(out, "# galaxy,{}", res.galaxy_name.replace(',', ";"));
+    let _ = writeln!(out, "# source_id,{}", res.source_id);
+    let _ = writeln!(out, "# redshift,{:.4}", res.redshift);
+    let _ = writeln!(out, "# upsilon_disk,{:.3}", res.upsilon_disk);
+    let _ = writeln!(out, "# upsilon_bulge,{:.3}", res.upsilon_bulge);
+    let _ = writeln!(out, "# best_model,{}", res.best_model_label);
+    let _ = writeln!(out, "# best_alpha_in,{:.4}", res.best_alpha_in);
+    let _ = writeln!(out, "# rar_rms_dex,{:.4}", res.rar.rms_residual_dex);
     out.push_str("#\n# SECTION: model_comparison\n");
     out.push_str("model,log10_m200c,c200c,r200c_kpc,rs_kpc,r_core_kpc,n_core,alpha_einasto,alpha_in,f_dm_re,chi2_red,aic,bic,delta_bic_vs_nfw,winner\n");
     for m in &res.models {
-        let opt = |v: Option<f64>| v.map(|x| format!("{x:.4}")).unwrap_or_default();
-        out.push_str(&format!(
-            "{},{:.4},{:.3},{:.3},{:.3},{},{},{},{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{}\n",
-            m.id,
-            m.log10_m200c,
-            m.c200c,
-            m.r200c_kpc,
-            m.rs_kpc,
-            opt(m.r_core_kpc),
-            opt(m.n_core),
-            opt(m.alpha_einasto),
+        let _ = write!(
+            out,
+            "{},{:.4},{:.3},{:.3},{:.3},",
+            m.id, m.log10_m200c, m.c200c, m.r200c_kpc, m.rs_kpc
+        );
+        if let Some(v) = m.r_core_kpc {
+            let _ = write!(out, "{v:.4}");
+        }
+        out.push(',');
+        if let Some(v) = m.n_core {
+            let _ = write!(out, "{v:.4}");
+        }
+        out.push(',');
+        if let Some(v) = m.alpha_einasto {
+            let _ = write!(out, "{v:.4}");
+        }
+        let _ = writeln!(
+            out,
+            ",{:.4},{:.4},{:.4},{:.3},{:.3},{:.3},{}",
             m.alpha_in,
             m.f_dm_re,
             m.chi2_red,
@@ -2558,7 +2882,7 @@ pub fn format_dm_halos_csv(res: &DmHaloAnalysisResult) -> String {
             m.bic,
             m.delta_bic_vs_nfw,
             m.is_bic_winner
-        ));
+        );
     }
     out.push_str("#\n# SECTION: rotation_curve_and_rar\n");
     out.push_str("r_kpc,v_obs_kms,v_err_kms,v_gas_kms,v_disk_kms,v_bulge_kms,v_bar_kms,v_dm_inferred_kms,f_dm,log10_g_bar,log10_g_obs,rar_res_dex\n");
@@ -2594,17 +2918,9 @@ pub fn format_dm_halos_csv(res: &DmHaloAnalysisResult) -> String {
         } else {
             None
         };
-        let (lgb, lgo, rres) = matched_rar
-            .map(|r| {
-                (
-                    format!("{:.4}", r.log10_g_bar),
-                    format!("{:.4}", r.log10_g_obs),
-                    format!("{:.4}", r.residual_dex),
-                )
-            })
-            .unwrap_or_else(|| ("".into(), "".into(), "".into()));
-        out.push_str(&format!(
-            "{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},{},{},{}\n",
+        let _ = write!(
+            out,
+            "{:.4},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.4},",
             p.r_kpc,
             p.v_obs_kms,
             p.v_err_kms,
@@ -2614,10 +2930,12 @@ pub fn format_dm_halos_csv(res: &DmHaloAnalysisResult) -> String {
             p.v_bar_kms,
             p.v_dm_inferred_kms,
             p.f_dm,
-            lgb,
-            lgo,
-            rres
-        ));
+        );
+        if let Some(r) = matched_rar {
+            let _ = writeln!(out, "{:.4},{:.4},{:.4}", r.log10_g_bar, r.log10_g_obs, r.residual_dex);
+        } else {
+            out.push_str(",,\n");
+        }
     }
     out
 }
@@ -2629,10 +2947,11 @@ pub fn format_dm_halos_apj_latex(res: &DmHaloAnalysisResult) -> String {
     out.push_str("\\begin{deluxetable*}{lccccccccc}\n");
     out.push_str("\\tablecaption{Dark Matter Halo Profile Model Comparison for ");
     out.push_str(&safe_name);
-    out.push_str(&format!(
-        " ($\\Upsilon_{{\\rm disk}}={:.2}$, $\\Upsilon_{{\\rm bulge}}={:.2}$, RAR RMS $= {:.3}$\\,dex)\\label{{tab:dm_halos}}}}\n",
+    let _ = writeln!(
+        out,
+        " ($\\Upsilon_{{\\rm disk}}={:.2}$, $\\Upsilon_{{\\rm bulge}}={:.2}$, RAR RMS $= {:.3}$\\,dex)\\label{{tab:dm_halos}}}}",
         res.upsilon_disk, res.upsilon_bulge, res.rar.rms_residual_dex
-    ));
+    );
     out.push_str("\\tablehead{\n");
     out.push_str("  \\colhead{Model} & \\colhead{$\\log_{10}(M_{200c}/M_\\odot)$} & \\colhead{$c_{200c}$} & ");
     out.push_str("\\colhead{$r_c\\,[\\mathrm{kpc}]$} & \\colhead{$\\alpha_{\\rm in}$} & ");
@@ -2640,25 +2959,22 @@ pub fn format_dm_halos_apj_latex(res: &DmHaloAnalysisResult) -> String {
     out.push_str("\\colhead{AIC} & \\colhead{BIC} & \\colhead{$\\Delta\\mathrm{BIC}$}\n");
     out.push_str("}\n\\startdata\n");
     for m in &res.models {
-        let rc_str = m
-            .r_core_kpc
-            .map(|r| format!("{r:.2}"))
-            .unwrap_or_else(|| "\\nodata".into());
         let mark = if m.is_bic_winner { " $^\\star$" } else { "" };
-        out.push_str(&format!(
-            "{}{} & {:.2} & {:.2} & {} & {:.2} & {:.2} & {:.2} & {:.1} & {:.1} & {:+.1} \\\\\n",
-            m.label,
-            mark,
-            m.log10_m200c,
-            m.c200c,
-            rc_str,
-            m.alpha_in,
-            m.f_dm_re,
-            m.chi2_red,
-            m.aic,
-            m.bic,
-            m.delta_bic_vs_nfw
-        ));
+        let _ = write!(
+            out,
+            "{}{} & {:.2} & {:.2} & ",
+            m.label, mark, m.log10_m200c, m.c200c
+        );
+        if let Some(r) = m.r_core_kpc {
+            let _ = write!(out, "{r:.2}");
+        } else {
+            out.push_str("\\nodata");
+        }
+        let _ = writeln!(
+            out,
+            " & {:.2} & {:.2} & {:.2} & {:.1} & {:.1} & {:+.1} \\\\",
+            m.alpha_in, m.f_dm_re, m.chi2_red, m.aic, m.bic, m.delta_bic_vs_nfw
+        );
     }
     out.push_str("\\enddata\n");
     out.push_str("\\tablecomments{$\\alpha_{\\rm in} = d\\ln\\rho_{\\rm DM}/d\\ln r|_{1\\text{--}2\\% R_{200c}}$; $\\Delta\\mathrm{BIC} = \\mathrm{BIC} - \\mathrm{BIC}_{\\rm NFW}$ (negative favors non-NFW model); $^\\star$ marks the lowest-BIC preferred halo model. References: Navarro, Frenk \\& White (1997), Einasto (1965), Read, Agertz \\& Collins (2016), Burkert (1995), McGaugh, Lelli \\& Schombert (2016), Dutton \\& Macci\\`o (2014).}\n");
@@ -3220,7 +3536,7 @@ mod tests {
                 let m_ref = 8.0 * PI * r_kpc.powi(3) * ref_integral;
                 let m_fast = quad.enclosed_mass_msun(r_kpc, rho_m2, r_m2);
                 assert!(
-                    (m_fast - m_ref).abs() <= 1e-12 * m_ref.abs().max(1.0),
+                    (m_fast - m_ref).abs() <= 1e-10 * m_ref.abs().max(1.0),
                     "Einasto mass mismatch at alpha={alpha_e}, r={r_kpc}: fast={m_fast} vs ref={m_ref}"
                 );
             }
@@ -3295,5 +3611,148 @@ mod tests {
         assert!(interp_v_bar2(&single, 2.5).is_finite());
         assert!(interp_v_bar2(&single, 10.0).is_finite());
         assert_eq!(interp_v_bar2(&[], f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn batch27_dm_halos_prepared_profiles_and_lm_scratch_parity() {
+        let radii = [1.0e-5_f64, 0.05, 0.5, 2.5, 12.0, 45.0, 180.0];
+        for &z in &[0.0_f64, 0.8, 2.5] {
+            let rho_crit = rho_crit_dm_msun_kpc3(z);
+            let m200 = 9.5e11_f64;
+            let c200 = 11.4_f64;
+            let n_core = 0.82_f64;
+            let rc = 2.6_f64;
+            let prep_nfw = PreparedNfw::new(m200, c200, rho_crit);
+            let inv_rc = 1.0 / rc;
+
+            for &r in &radii {
+                let m_ref = nfw_enclosed_mass_msun(r, m200, c200, z);
+                let m_fast = prep_nfw.enclosed_mass_msun(r);
+                assert!(
+                    (m_fast - m_ref).abs() <= 1e-13 * m_ref.abs().max(1.0),
+                    "PreparedNfw mass parity at z={z}, r={r}: {m_fast} vs {m_ref}"
+                );
+
+                let rho_ref = nfw_density_msun_kpc3(r, m200, c200, z);
+                let rho_fast = prep_nfw.density_msun_kpc3(r);
+                assert!(
+                    (rho_fast - rho_ref).abs() <= 1e-13 * rho_ref.abs().max(1.0),
+                    "PreparedNfw density parity at z={z}, r={r}: {rho_fast} vs {rho_ref}"
+                );
+
+                let v_ref = nfw_v_circ_kms(r, m200, c200, z);
+                let v_fast = prep_nfw.v_circ_kms(r);
+                assert!(
+                    (v_fast - v_ref).abs() <= 1e-13 * v_ref.abs().max(1.0),
+                    "PreparedNfw v_circ parity at z={z}, r={r}: {v_fast} vs {v_ref}"
+                );
+
+                let vc_ref = core_nfw_v_circ_kms(r, m200, c200, n_core, rc, z);
+                let vc_fast = prep_nfw.core_v_circ_kms(r, n_core, inv_rc);
+                assert!(
+                    (vc_fast - vc_ref).abs() <= 1e-13 * vc_ref.abs().max(1.0),
+                    "PreparedNfw core_v_circ parity at z={z}, r={r}: {vc_fast} vs {vc_ref}"
+                );
+
+                let rhoc_ref = core_nfw_density_msun_kpc3(r, m200, c200, n_core, rc, z);
+                let rhoc_fast = prep_nfw.core_density_msun_kpc3(r, n_core, rc, inv_rc);
+                assert!(
+                    (rhoc_fast - rhoc_ref).abs() <= 1e-13 * rhoc_ref.abs().max(1.0),
+                    "PreparedNfw core_density parity at z={z}, r={r}: {rhoc_fast} vs {rhoc_ref}"
+                );
+            }
+        }
+
+        let rho0 = 3.2e7_f64;
+        let r0 = 3.8_f64;
+        let prep_burk = PreparedBurkert::new(rho0, r0);
+        for &r in &radii {
+            let m_ref = burkert_enclosed_mass_msun(r, rho0, r0);
+            let m_fast = prep_burk.enclosed_mass_msun(r);
+            assert!(
+                (m_fast - m_ref).abs() <= 1e-13 * m_ref.abs().max(1.0),
+                "PreparedBurkert mass parity at r={r}: {m_fast} vs {m_ref}"
+            );
+            let rho_ref = burkert_density_msun_kpc3(r, rho0, r0);
+            let rho_fast = prep_burk.density_msun_kpc3(r);
+            assert!(
+                (rho_fast - rho_ref).abs() <= 1e-13 * rho_ref.abs().max(1.0),
+                "PreparedBurkert density parity at r={r}: {rho_fast} vs {rho_ref}"
+            );
+            let v_ref = burkert_v_circ_kms(r, rho0, r0);
+            let v_fast = prep_burk.v_circ_kms(r);
+            assert!(
+                (v_fast - v_ref).abs() <= 1e-13 * v_ref.abs().max(1.0),
+                "PreparedBurkert v_circ parity at r={r}: {v_fast} vs {v_ref}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a56c11_burkert_taylor_expansion_accuracy_and_continuity() {
+        let rho0 = 1.0e7_f64;
+        let r0 = 10.0_f64;
+        // Exact integral of 4 u^2 / ((1+u)(1+u^2)) du = (4/3)x^3 - x^4 + (4/7)x^7 - (1/2)x^8 + O(x^11)
+        for &x in &[1.0e-6_f64, 1.0e-4, 5.0e-3, 9.99e-3] {
+            let m = burkert_enclosed_mass_msun(x * r0, rho0, r0);
+            let x2 = x * x;
+            let x3 = x2 * x;
+            let x4 = x2 * x2;
+            let expected_bracket = x3 * ((4.0 / 3.0) - x + x4 * ((4.0 / 7.0) - 0.5 * x));
+            let expected = PI * rho0 * r0.powi(3) * expected_bracket;
+            let rel = (m - expected).abs() / expected.max(1e-30);
+            assert!(rel < 1e-11, "Burkert small-x error at x={x:e}: rel={rel:.3e}");
+        }
+        // Smooth continuity across the x = 1e-2 branch switchover
+        let m_lo = burkert_enclosed_mass_msun(0.9999e-2 * r0, rho0, r0);
+        let m_hi = burkert_enclosed_mass_msun(1.0001e-2 * r0, rho0, r0);
+        assert!(m_hi > m_lo);
+        let rel_jump = (m_hi - m_lo) / m_lo;
+        // M(x) ~ x^3 -> dM/M ~ 3 * dx/x ~ 6e-4 for 2e-4 relative step
+        assert!(
+            (rel_jump - 6.0e-4).abs() < 2.0e-5,
+            "Discontinuity across x=1e-2 switchover: rel_jump={rel_jump:.6e}"
+        );
+    }
+
+    #[test]
+    fn test_a56c12_nfw_enclosed_mass_conserves_m200c_for_tiny_concentration() {
+        let m200c = 1.0e12_f64;
+        let c_tiny = 1.0e-5_f64;
+        let (r200, _, _) = nfw_params(m200c, c_tiny, 0.0);
+        let m_at_r200 = nfw_enclosed_mass_msun(r200, m200c, c_tiny, 0.0);
+        let rel = (m_at_r200 - m200c).abs() / m200c;
+        assert!(
+            rel < 1e-12,
+            "M_NFW(<R200c) must equal M200c for c={c_tiny:e}: got {m_at_r200:.6e} vs {m200c:.6e}"
+        );
+    }
+
+    #[test]
+    fn test_a56c13_einasto_enclosed_mass_monotonic_and_accurate_at_large_r() {
+        let rho_m2 = 2.0e6_f64;
+        let r_m2 = 15.0_f64;
+        for &alpha_e in &[0.17_f64, 1.0, 1.2] {
+            let quad = EinastoQuadTable::new(alpha_e);
+            let mut prev = 0.0_f64;
+            for &ratio in &[0.1_f64, 1.0, 10.0, 1.0e2, 1.0e4, 1.0e5, 1.0e6] {
+                let m = quad.enclosed_mass_msun(ratio * r_m2, rho_m2, r_m2);
+                assert!(
+                    m.is_finite() && m >= prev && m > 0.0,
+                    "Einasto mass non-monotonic or collapsed at alpha={alpha_e}, r/r_-2={ratio:e}: m={m:.6e}, prev={prev:.6e}"
+                );
+                prev = m;
+            }
+            // At alpha = 1.0 (exponential profile), exact total mass is 8*pi*r_s^3*rho_0
+            // with r_s = r_-2 / 2 and rho_0 = rho_-2 * e^2 => M_tot = pi * e^2 * r_-2^3 * rho_-2.
+            if (alpha_e - 1.0).abs() < 1e-12 {
+                let m_inf_exact = PI * 2.0_f64.exp() * r_m2.powi(3) * rho_m2;
+                let rel = (prev - m_inf_exact).abs() / m_inf_exact;
+                assert!(
+                    rel < 1e-12,
+                    "alpha=1.0 total mass mismatch: got={prev:.8e} vs exact={m_inf_exact:.8e} (rel={rel:.3e})"
+                );
+            }
+        }
     }
 }

@@ -1700,6 +1700,19 @@ impl AgentOrchestratorState {
         }
     }
 
+    /// Offload blocking snapshot persistence onto Tokio's blocking thread pool so async
+    /// handlers never stall worker threads on `persist_lock` or disk I/O.
+    async fn persist_current_state_async(&self) {
+        if self.storage_path.is_none() {
+            return;
+        }
+        let this = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            this.persist_current_state();
+        })
+        .await;
+    }
+
     fn next_id(&self) -> String {
         let n = self.seq.fetch_add(1, Ordering::SeqCst);
         format!("dag-{n:04}")
@@ -2472,18 +2485,31 @@ impl AgentOrchestratorState {
         };
 
         let Some(sbatch_req) = pending_slurm_req else {
-            return self.approve_node(dag_id, node_id, req);
+            let this = self.clone();
+            let dag_id_owned = dag_id.to_string();
+            let node_id_owned = node_id.to_string();
+            return tokio::task::spawn_blocking(move || {
+                this.approve_node(&dag_id_owned, &node_id_owned, req)
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("Orchestrator approve task failed: {e}") }),
+                )
+            })?;
         };
 
         // Dispatch outside the RwLock guard so async sbatch submission does not block readers.
         let outcome = slurm_cluster::dispatch_sbatch_spec(slurm_cluster, &sbatch_req).await;
 
-        let mut guard = self.dags.write().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "error": "Orchestrator state lock poisoned." }),
-            )
-        })?;
+        let result = {
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
         let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
             return Err((
                 StatusCode::NOT_FOUND,
@@ -2669,9 +2695,9 @@ impl AgentOrchestratorState {
             }
         }
 
-        let result = dag.clone();
-        drop(guard);
-        self.persist_current_state();
+            dag.clone()
+        };
+        self.persist_current_state_async().await;
         Ok(result)
     }
     ///
@@ -2720,6 +2746,7 @@ impl AgentOrchestratorState {
                     .or_else(|| node_snapshot.slurm_script_path.clone());
                 let ts = now_ms();
                 // Sync latest observed Slurm state and advance DAG only on verified terminal state.
+                let mut should_persist = false;
                 if let Ok(mut guard) = self.dags.write() {
                     if let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) {
                         if let Some(node_idx) = dag.nodes.iter().position(|n| n.id == node_id) {
@@ -2809,8 +2836,10 @@ impl AgentOrchestratorState {
                             dag_status = dag.status;
                         }
                     }
-                    drop(guard);
-                    self.persist_current_state();
+                    should_persist = true;
+                }
+                if should_persist {
+                    self.persist_current_state_async().await;
                 }
                 (Some(live), state_str, sp)
             } else {
@@ -2952,7 +2981,16 @@ pub async fn dags_post_handler(
     State(state): State<AppState>,
     Json(req): Json<CreateDagRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    match state.agent_orchestrator.create_dag(req) {
+    let orchestrator = state.agent_orchestrator.clone();
+    let res = tokio::task::spawn_blocking(move || orchestrator.create_dag(req))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Orchestrator create task failed: {e}") })),
+            )
+        })?;
+    match res {
         Ok(dag) => Ok((StatusCode::CREATED, Json(json!({ "dag": dag })))),
         Err((status, body)) => Err((status, Json(body))),
     }
@@ -2962,10 +3000,18 @@ pub async fn dag_run_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state
-        .agent_orchestrator
-        .run_dag_with_slurm_dir(&id, &state.slurm_cluster.jobs_dir)
-    {
+    let orchestrator = state.agent_orchestrator.clone();
+    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+    let res =
+        tokio::task::spawn_blocking(move || orchestrator.run_dag_with_slurm_dir(&id, &jobs_dir))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("Orchestrator run task failed: {e}") })),
+                )
+            })?;
+    match res {
         Ok(dag) => {
             mirror_dag_artifacts_to_workspace(&state, &dag);
             Ok(Json(json!({ "dag": dag })))
@@ -3022,10 +3068,19 @@ pub async fn dag_node_retry_handler(
         params: None,
         auto_resume: true,
     });
-    match state
-        .agent_orchestrator
-        .retry_node(&id, &node_id, req, &state.slurm_cluster.jobs_dir)
-    {
+    let orchestrator = state.agent_orchestrator.clone();
+    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        orchestrator.retry_node(&id, &node_id, req, &jobs_dir)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("Orchestrator retry task failed: {e}") })),
+        )
+    })?;
+    match res {
         Ok(dag) => {
             mirror_dag_artifacts_to_workspace(&state, &dag);
             Ok(Json(json!({ "dag": dag })))
@@ -3059,7 +3114,16 @@ pub async fn dag_cancel_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.agent_orchestrator.cancel_dag(&id) {
+    let orchestrator = state.agent_orchestrator.clone();
+    let res = tokio::task::spawn_blocking(move || orchestrator.cancel_dag(&id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("Orchestrator cancel task failed: {e}") })),
+            )
+        })?;
+    match res {
         Ok(dag) => Ok(Json(json!({ "dag": dag }))),
         Err((status, body)) => Err((status, Json(body))),
     }

@@ -669,8 +669,21 @@ export class DspsToolkitModal {
       this._bindRovingTablists();
   }
 
+  private destroyed = false;
+  private statusAbortController: AbortController | null = null;
+  private runAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.runSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+  }
+
   public close(): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     this.focusTrap?.deactivate();
     this.isOpen = false;
     this.overlay?.classList.remove('open');
@@ -681,8 +694,11 @@ export class DspsToolkitModal {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.onKeyDown);
     }
@@ -960,10 +976,18 @@ export class DspsToolkitModal {
   }
 
   private async fetchBridgeStatus(): Promise<void> {
+    if (this.destroyed) return;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/dsps/status`);
-      if (!resp.ok) return;
-      this.bridgeStatus = (await resp.json()) as DspsBridgeStatus;
+      const resp = await fetch(`${API_BASE}/api/toolkits/dsps/status`, {
+        signal: controller.signal,
+      });
+      if (this.destroyed || controller.signal.aborted || !resp.ok) return;
+      const status = (await resp.json()) as DspsBridgeStatus;
+      if (this.destroyed || controller.signal.aborted) return;
+      this.bridgeStatus = status;
       const badge = this.overlay?.querySelector<HTMLElement>('[data-dsps-bridge]');
       if (badge && this.bridgeStatus) {
         badge.textContent = this.bridgeStatus.external_bridge_ready
@@ -972,10 +996,18 @@ export class DspsToolkitModal {
       }
     } catch {
       // Non-fatal
+    } finally {
+      if (this.statusAbortController === controller) {
+        this.statusAbortController = null;
+      }
     }
   }
 
   private async runModel(): Promise<void> {
+    if (this.destroyed) return;
+    this.runAbortController?.abort();
+    const controller = new AbortController();
+    this.runAbortController = controller;
     const seq = ++this.runSeq;
     this.setStatus('Evaluating Diffstar SFH(t), SSP convolution, and analytic gradients...');
     try {
@@ -983,14 +1015,17 @@ export class DspsToolkitModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.state),
+        signal: controller.signal,
       });
-      if (seq !== this.runSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
+        if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
         this.setStatus(`DSPS solver error: ${err.error ?? resp.statusText}`, true);
         return;
       }
       const data = (await resp.json()) as DspsToolkitResult;
+      if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
       this.lastResult = data;
       this.renderKpis(data);
       this.renderPhotometryTable(data);
@@ -999,8 +1034,12 @@ export class DspsToolkitModal {
         `Completed in ${data.elapsed_ms.toFixed(1)} ms | t_obs = ${data.summary.t_obs_gyr.toFixed(2)} Gyr | d_L = ${data.summary.luminosity_distance_mpc.toFixed(1)} Mpc | ${data.photometry.length} filters`,
       );
     } catch (e) {
-      if (seq !== this.runSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
       this.setStatus(`Network error running DSPS toolkit: ${String(e)}`, true);
+    } finally {
+      if (this.runAbortController === controller) {
+        this.runAbortController = null;
+      }
     }
   }
 

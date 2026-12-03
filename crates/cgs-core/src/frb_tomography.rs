@@ -1037,16 +1037,18 @@ pub fn analytical_halo_ne_cm3(
     rho_g_cm3 / (MU_E_PRIMORDIAL * M_PROTON_G)
 }
 
-/// Compute turbulent scattering timescale $\tau_{\rm sc}(\nu)$ [ms] from effective Scattering Measure
+/// Compute turbulent scattering timescale $\tau_{\rm sc}(\nu)$ [ms] from rest-frame Scattering Measure
 /// $\mathrm{SM}_{\rm eff}$ [$\mathrm{kpc\,m^{-20/3}}$] and observing frequency $\nu$ [GHz]
-/// following $\tau_{\rm sc}(\nu) \propto \mathrm{SM}_{\rm eff}^{6/5} \nu^{-4.4} (1+z_l)^{-3}$.
+/// in the Kolmogorov regime: time dilation $\tau_{\rm obs} = (1+z_l)\tau_{\rm rest}$ and frequency
+/// blueshift $\nu_{\rm rest} = (1+z_l)\nu_{\rm obs}$ yield
+/// $\tau_{\rm sc}(\nu) \propto \mathrm{SM}_{\rm eff}^{6/5} \nu^{-4.4} (1+z_l)^{-3.4}$.
 #[inline]
 pub fn scattering_timescale_ms(sm_kpc_m20_3: f64, freq_ghz: f64, z_lens: f64) -> f64 {
     if sm_kpc_m20_3 <= 0.0 || !sm_kpc_m20_3.is_finite() {
         return 0.0;
     }
     let nu = freq_ghz.max(0.05);
-    let zp1 = (1.0 + z_lens.max(0.0)).powi(3);
+    let zp1 = (1.0 + z_lens.max(0.0)).powf(3.4);
     // Cordes & Lazio / Macquart & Koay (2013) normalization:
     // SM_eff = 10^-3 kpc m^-20/3 -> tau_sc(1 GHz) ~ 0.14 ms for extragalactic CGM leverage
     let a_tau = 560.0; // ms at SM = 1 kpc m^-20/3, nu = 1 GHz
@@ -2816,6 +2818,30 @@ mod tests {
         assert_eq!(p1.grid.len(), p2.grid.len());
         for (a, b) in p1.grid.iter().zip(p2.grid.iter()) {
             assert!((a - b).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn test_a56c04_kolmogorov_scattering_redshift_scaling() {
+        // In the Kolmogorov regime tau_rest ~ SM^(6/5) * nu_rest^(-4.4):
+        // tau_obs(nu_obs) = (1 + z_l) * tau_rest((1 + z_l) * nu_obs) ~ (1 + z_l)^(-3.4).
+        let sm = 1.0e-3_f64;
+        let nu_obs = 1.4_f64;
+        let tau0 = scattering_timescale_ms(sm, nu_obs, 0.0);
+        for &z_l in &[0.5_f64, 1.0, 2.0] {
+            let tau_z = scattering_timescale_ms(sm, nu_obs, z_l);
+            let expected_ratio = (1.0 + z_l).powf(-3.4);
+            let got_ratio = tau_z / tau0;
+            assert!(
+                (got_ratio - expected_ratio).abs() / expected_ratio < 1e-12,
+                "z_l={z_l}: ratio={got_ratio:.10} != (1+z_l)^(-3.4)={expected_ratio:.10}"
+            );
+            // Exact consistency with time dilation * rest-frame frequency blueshift
+            let from_rest = (1.0 + z_l) * scattering_timescale_ms(sm, nu_obs * (1.0 + z_l), 0.0);
+            assert!(
+                (tau_z - from_rest).abs() / from_rest < 1e-12,
+                "z_l={z_l}: tau_z={tau_z:.10e} != (1+z_l)*tau_rest((1+z_l)*nu)={from_rest:.10e}"
+            );
         }
     }
 

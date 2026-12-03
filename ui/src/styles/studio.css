@@ -317,12 +317,6 @@ button {
   min-width: 0;
 }
 
-[data-workspace='fits'] .top-header .header-layout-group,
-[data-workspace='spectra'] .top-header .header-layout-group,
-[data-workspace='studio'] .top-header .header-layout-group {
-  display: none;
-}
-
 .header-left {
   display: flex;
   align-items: center;

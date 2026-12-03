@@ -38,6 +38,7 @@ import {
   type RafScheduler,
 } from '../utils/canvasPerf';
 import { safeExp, safeFixed, safePrecision } from '../utils/safeFormat';
+import { resolveEffectiveSplitLayout, workspaceRouter } from '../state/workspaceRouter';
 import {
   SPECTRA_INTUITION_CARD_IDS,
   getScienceExplainer,
@@ -1228,6 +1229,7 @@ export class SpectraPane {
   private lastDetectLayout: DetectabilityLayout | null = null;
   private pendingFrame = 0;
   private unsubStore: (() => void) | null = null;
+  private unsubWorkspace: (() => void) | null = null;
   private onWindowMessageBound: (ev: MessageEvent) => void;
   private onSelectSightlineBound: (ev: Event) => void;
   private onStepSightlineBound: (ev: Event) => void;
@@ -1375,7 +1377,11 @@ export class SpectraPane {
     window.addEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
     const initState = store.get();
     const workspaceVisible = !opts?.deferInitialCast;
-    const layoutVisible = initState.layoutMode !== '3d' && initState.uiMode !== 'explorer';
+    const initEffectiveLayout = resolveEffectiveSplitLayout(
+      workspaceRouter.getActive(),
+      initState.layoutMode,
+    );
+    const layoutVisible = initEffectiveLayout !== '3d' && initState.uiMode !== 'explorer';
     this.paneVisible = workspaceVisible;
     if (!workspaceVisible || !layoutVisible) {
       this.pendingInitialCast = true;
@@ -1383,13 +1389,27 @@ export class SpectraPane {
       void this.castRay();
     }
 
+    this.unsubWorkspace = workspaceRouter.subscribe((ws) => {
+      const st = store.get();
+      const effectiveLayout = resolveEffectiveSplitLayout(ws, st.layoutMode);
+      const isLayoutVisible = effectiveLayout !== '3d' && st.uiMode !== 'explorer';
+      if (isLayoutVisible && this.paneVisible && this.pendingInitialCast) {
+        this.pendingInitialCast = false;
+        void this.castRay();
+      }
+    });
+
     this.unsubStore = store.subscribe((state, changed) => {
       this.syncControls(state);
       if (changed.has('uiMode')) {
         this.syncPhysicalIntuition(state.uiMode);
       }
       if (changed.has('layoutMode') || changed.has('uiMode')) {
-        const layoutVisible = state.layoutMode !== '3d' && state.uiMode !== 'explorer';
+        const effectiveLayout = resolveEffectiveSplitLayout(
+          workspaceRouter.getActive(),
+          state.layoutMode,
+        );
+        const layoutVisible = effectiveLayout !== '3d' && state.uiMode !== 'explorer';
         if (layoutVisible && this.paneVisible && this.pendingInitialCast) {
           this.pendingInitialCast = false;
           void this.castRay();
@@ -1511,7 +1531,11 @@ export class SpectraPane {
   setPaneVisible(visible: boolean): void {
     this.paneVisible = visible;
     const st = store.get();
-    if (visible && this.pendingInitialCast && st.layoutMode !== '3d' && st.uiMode !== 'explorer') {
+    const effectiveLayout = resolveEffectiveSplitLayout(
+      workspaceRouter.getActive(),
+      st.layoutMode,
+    );
+    if (visible && this.pendingInitialCast && effectiveLayout !== '3d' && st.uiMode !== 'explorer') {
       this.pendingInitialCast = false;
       void this.castRay();
     }
@@ -7770,6 +7794,8 @@ export class SpectraPane {
     this.pendingPointerEv = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.unsubWorkspace?.();
+    this.unsubWorkspace = null;
     this.unsubComparison();
     this.unsubCompareMode();
     this.unsubObservatory();
