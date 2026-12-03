@@ -307,7 +307,7 @@ impl MilkyWayPotential {
         let factor = if u < 1e-6 {
             1.0 - 0.5 * u + (u * u) / 3.0
         } else {
-            (1.0 + u).ln() / u
+            u.ln_1p() / u
         };
         -(G_GALDYN * m_h / self.r_s_halo_kpc) * factor
     }
@@ -427,7 +427,7 @@ impl PreparedPotential {
         let factor = if u < 1e-6 {
             1.0 - 0.5 * u + (u * u) / 3.0
         } else {
-            (1.0 + u).ln() / u
+            u.ln_1p() / u
         };
         let phi_halo = -self.gm_halo_over_rs * factor;
         phi_disk + phi_bulge + phi_halo
@@ -525,6 +525,74 @@ impl PreparedPotential {
     }
 }
 
+/// Precomputed drift/kick coefficients for a fixed-step 4th-order symplectic Yoshida (1990) step.
+#[derive(Clone, Copy)]
+struct Yoshida4Stepper {
+    c: [f64; 4],
+    d: [f64; 3],
+}
+
+impl Yoshida4Stepper {
+    #[inline]
+    fn new(dt_gyr: f64) -> Self {
+        let dtau = dt_gyr * KMS_TO_KPC_PER_GYR;
+        Self {
+            c: [
+                YOSHIDA_C[0] * dtau,
+                YOSHIDA_C[1] * dtau,
+                YOSHIDA_C[2] * dtau,
+                YOSHIDA_C[3] * dtau,
+            ],
+            d: [
+                YOSHIDA_D[0] * dtau,
+                YOSHIDA_D[1] * dtau,
+                YOSHIDA_D[2] * dtau,
+            ],
+        }
+    }
+
+    #[inline]
+    fn step(&self, prep: &PreparedPotential, pos: &mut [f64; 3], vel: &mut [f64; 3]) {
+        // Drift 1
+        pos[0] += self.c[0] * vel[0];
+        pos[1] += self.c[0] * vel[1];
+        pos[2] += self.c[0] * vel[2];
+
+        // Kick 1
+        let a1 = prep.acceleration(*pos);
+        vel[0] += self.d[0] * a1[0];
+        vel[1] += self.d[0] * a1[1];
+        vel[2] += self.d[0] * a1[2];
+
+        // Drift 2
+        pos[0] += self.c[1] * vel[0];
+        pos[1] += self.c[1] * vel[1];
+        pos[2] += self.c[1] * vel[2];
+
+        // Kick 2
+        let a2 = prep.acceleration(*pos);
+        vel[0] += self.d[1] * a2[0];
+        vel[1] += self.d[1] * a2[1];
+        vel[2] += self.d[1] * a2[2];
+
+        // Drift 3
+        pos[0] += self.c[2] * vel[0];
+        pos[1] += self.c[2] * vel[1];
+        pos[2] += self.c[2] * vel[2];
+
+        // Kick 3
+        let a3 = prep.acceleration(*pos);
+        vel[0] += self.d[2] * a3[0];
+        vel[1] += self.d[2] * a3[1];
+        vel[2] += self.d[2] * a3[2];
+
+        // Drift 4
+        pos[0] += self.c[3] * vel[0];
+        pos[1] += self.c[3] * vel[1];
+        pos[2] += self.c[3] * vel[2];
+    }
+}
+
 #[inline]
 fn yoshida4_step_prepared(
     prep: &PreparedPotential,
@@ -532,52 +600,7 @@ fn yoshida4_step_prepared(
     vel: &mut [f64; 3],
     dt_gyr: f64,
 ) {
-    let dtau = dt_gyr * KMS_TO_KPC_PER_GYR;
-
-    // Drift 1
-    let c0 = YOSHIDA_C[0] * dtau;
-    pos[0] += c0 * vel[0];
-    pos[1] += c0 * vel[1];
-    pos[2] += c0 * vel[2];
-
-    // Kick 1
-    let a1 = prep.acceleration(*pos);
-    let d0 = YOSHIDA_D[0] * dtau;
-    vel[0] += d0 * a1[0];
-    vel[1] += d0 * a1[1];
-    vel[2] += d0 * a1[2];
-
-    // Drift 2
-    let c1 = YOSHIDA_C[1] * dtau;
-    pos[0] += c1 * vel[0];
-    pos[1] += c1 * vel[1];
-    pos[2] += c1 * vel[2];
-
-    // Kick 2
-    let a2 = prep.acceleration(*pos);
-    let d1 = YOSHIDA_D[1] * dtau;
-    vel[0] += d1 * a2[0];
-    vel[1] += d1 * a2[1];
-    vel[2] += d1 * a2[2];
-
-    // Drift 3
-    let c2 = YOSHIDA_C[2] * dtau;
-    pos[0] += c2 * vel[0];
-    pos[1] += c2 * vel[1];
-    pos[2] += c2 * vel[2];
-
-    // Kick 3
-    let a3 = prep.acceleration(*pos);
-    let d2 = YOSHIDA_D[2] * dtau;
-    vel[0] += d2 * a3[0];
-    vel[1] += d2 * a3[1];
-    vel[2] += d2 * a3[2];
-
-    // Drift 4
-    let c3 = YOSHIDA_C[3] * dtau;
-    pos[0] += c3 * vel[0];
-    pos[1] += c3 * vel[1];
-    pos[2] += c3 * vel[2];
+    Yoshida4Stepper::new(dt_gyr).step(prep, pos, vel);
 }
 
 /// Perform a single 4th-order symplectic Yoshida (1990) step of duration `dt_gyr` (may be negative).
@@ -1080,28 +1103,28 @@ fn quick_orbit_summary(
 ) -> (f64, f64, f64, f64) {
     let mut pos = pos0;
     let mut vel = vel0;
-    let dt = 0.002;
+    let stepper = Yoshida4Stepper::new(0.002);
     let steps = 1000usize; // 2.0 Gyr
-    let r0_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
-    let mut r_peri_sq = r0_sq;
-    let mut r_apo_sq = r0_sq;
+    let r2_0 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+    let mut r2_peri = r2_0;
+    let mut r2_apo = r2_0;
     let mut z_max = pos[2].abs();
     for _ in 0..steps {
-        yoshida4_step_prepared(prep, &mut pos, &mut vel, dt);
-        let r_sq = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
-        if r_sq < r_peri_sq {
-            r_peri_sq = r_sq;
+        stepper.step(prep, &mut pos, &mut vel);
+        let r2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if r2 < r2_peri {
+            r2_peri = r2;
         }
-        if r_sq > r_apo_sq {
-            r_apo_sq = r_sq;
+        if r2 > r2_apo {
+            r2_apo = r2;
         }
-        let az = pos[2].abs();
-        if az > z_max {
-            z_max = az;
+        let za = pos[2].abs();
+        if za > z_max {
+            z_max = za;
         }
     }
-    let r_peri = r_peri_sq.sqrt();
-    let r_apo = r_apo_sq.sqrt();
+    let r_peri = r2_peri.sqrt();
+    let r_apo = r2_apo.sqrt();
     let ecc = if r_apo + r_peri > 1e-9 {
         (r_apo - r_peri) / (r_apo + r_peri)
     } else {
@@ -1188,6 +1211,7 @@ fn synthesize_tidal_stream(
     let n_back = ((age / dt_back).round() as usize).max(100);
     let dt_eff = age / (n_back as f64);
 
+    let back_stepper = Yoshida4Stepper::new(-dt_eff);
     let mut back_pos = Vec::with_capacity(n_back + 1);
     let mut back_vel = Vec::with_capacity(n_back + 1);
     let mut p = pos0;
@@ -1195,7 +1219,7 @@ fn synthesize_tidal_stream(
     back_pos.push(p);
     back_vel.push(v);
     for _ in 0..n_back {
-        yoshida4_step_prepared(prep, &mut p, &mut v, -dt_eff);
+        back_stepper.step(prep, &mut p, &mut v);
         back_pos.push(p);
         back_vel.push(v);
     }
@@ -1292,13 +1316,14 @@ fn synthesize_tidal_stream(
     }
 
     // Integrate all independent stream particles forward in parallel via Rayon (order-preserving)
+    let fwd_stepper = Yoshida4Stepper::new(dt_eff);
     let particles: Vec<TidalStreamParticle> = initials
         .into_par_iter()
         .filter_map(|init| {
             let mut sp = init.sp;
             let mut sv = init.sv;
             for _ in 0..init.strip_step {
-                yoshida4_step_prepared(prep, &mut sp, &mut sv, dt_eff);
+                fwd_stepper.step(prep, &mut sp, &mut sv);
             }
             if sp.iter().all(|c| c.is_finite()) && sv.iter().all(|c| c.is_finite()) {
                 let r_cyl = (sp[0] * sp[0] + sp[1] * sp[1]).sqrt();
@@ -1392,12 +1417,14 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
     let mut pos = pos0;
     let mut vel = vel0;
 
-    let r0_sph = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
-    let mut r_peri = r0_sph;
-    let mut r_apo = r0_sph;
+    let r0_sph2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+    let r0_sph = r0_sph2.sqrt();
+    let mut r_peri2 = r0_sph2;
+    let mut r_apo2 = r0_sph2;
     let mut z_max = pos[2].abs();
     let mut max_rel_energy_err = 0.0_f64;
     let mut max_abs_lz_err = 0.0_f64;
+    let half_dtau = 0.5 * dtau;
 
     // Turning-point accumulators for radial action J_R, vertical action J_z, and periods (T_R, T_phi)
     let (_, mut prev_vr, _, mut prev_vz) = cylindrical_kinematics(pos, vel);
@@ -1426,15 +1453,16 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         rel_energy_err: 0.0,
     });
 
+    let orbit_stepper = Yoshida4Stepper::new(dt_gyr);
     for step in 1..=n_diag_steps {
-        yoshida4_step_prepared(&prep, &mut pos, &mut vel, dt_gyr);
+        orbit_stepper.step(&prep, &mut pos, &mut vel);
         let t_now = (step as f64) * dt_gyr;
         let (r_cyl, v_r, _v_phi, v_z) = cylindrical_kinematics(pos, vel);
-        let r_sph = (r_cyl * r_cyl + pos[2] * pos[2]).sqrt();
+        let r_sph2 = r_cyl * r_cyl + pos[2] * pos[2];
 
         // Trapezoidal action integrals: int v_R^2 dtau and int v_z^2 dtau
-        jr_cum += 0.5 * (prev_vr * prev_vr + v_r * v_r) * dtau;
-        jz_cum += 0.5 * (prev_vz * prev_vz + v_z * v_z) * dtau;
+        jr_cum += (prev_vr * prev_vr + v_r * v_r) * half_dtau;
+        jz_cum += (prev_vz * prev_vz + v_z * v_z) * half_dtau;
 
         // Track radial turning points (v_R sign changes)
         if (prev_vr < 0.0 && v_r >= 0.0) || (prev_vr > 0.0 && v_r <= 0.0) {
@@ -1460,17 +1488,19 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
         prev_vr = v_r;
         prev_vz = v_z;
 
-        if r_sph < r_peri {
-            r_peri = r_sph;
+        if r_sph2 < r_peri2 {
+            r_peri2 = r_sph2;
         }
-        if r_sph > r_apo {
-            r_apo = r_sph;
+        if r_sph2 > r_apo2 {
+            r_apo2 = r_sph2;
         }
-        if pos[2].abs() > z_max {
-            z_max = pos[2].abs();
+        let z_abs = pos[2].abs();
+        if z_abs > z_max {
+            z_max = z_abs;
         }
 
         if step <= n_steps {
+            let r_sph = r_sph2.sqrt();
             let e_now = prep.specific_energy_from_radii(r_cyl, r_sph, pos[2], vel);
             let lz_now = specific_lz(pos, vel);
             let rel_err = (e_now - e0).abs() * inv_e0_scale;
@@ -1500,6 +1530,8 @@ pub fn integrate_galactic_orbit(req: &GalacticDynamicsRequest) -> GalacticDynami
             }
         }
     }
+    let r_peri = r_peri2.sqrt();
+    let r_apo = r_apo2.sqrt();
 
     let eccentricity = if r_apo + r_peri > 1e-9 {
         ((r_apo - r_peri) / (r_apo + r_peri)).clamp(0.0, 1.0)
@@ -1992,6 +2024,49 @@ mod tests {
             assert_eq!(a.id, b.id);
             assert!((a.r_peri_kpc - b.r_peri_kpc).abs() < 1e-12);
             assert!((a.r_apo_kpc - b.r_apo_kpc).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn wave98d_prepared_potential_energy_and_stepper_golden_parity() {
+        let pot = MilkyWayPotential {
+            q_z_halo: 0.85,
+            ..Default::default()
+        };
+        let prep = PreparedPotential::new(&pot);
+        let test_states = [
+            ([8.2, 0.0, 0.0208], [-11.1, 243.9, 7.25]),
+            ([-17.5, 2.5, -6.5], [215.0, -38.0, 205.0]),
+            ([0.0001, -0.0002, 0.0001], [10.0, -20.0, 5.0]),
+        ];
+        for &(pos, vel) in &test_states {
+            let phi_ref = pot.potential(pos);
+            let phi_opt = prep.potential(pos);
+            assert!(
+                ((phi_opt - phi_ref) / phi_ref.abs().max(1.0e-30)).abs() <= 1.0e-12,
+                "potential parity drift: opt={phi_opt} ref={phi_ref}"
+            );
+            let e_ref = pot.specific_energy(pos, vel);
+            let e_opt = prep.specific_energy(pos, vel);
+            assert!(
+                ((e_opt - e_ref) / e_ref.abs().max(1.0e-30)).abs() <= 1.0e-12,
+                "specific_energy parity drift: opt={e_opt} ref={e_ref}"
+            );
+        }
+
+        // Verify Yoshida4Stepper matches yoshida4_step_prepared bit-for-bit
+        let mut p1 = [14.2, 0.0, 5.5];
+        let mut v1 = [45.0, -215.0, 105.0];
+        let mut p2 = p1;
+        let mut v2 = v1;
+        let stepper = Yoshida4Stepper::new(0.001);
+        for _ in 0..20 {
+            stepper.step(&prep, &mut p1, &mut v1);
+            yoshida4_step_prepared(&prep, &mut p2, &mut v2, 0.001);
+        }
+        for k in 0..3 {
+            assert_eq!(p1[k].to_bits(), p2[k].to_bits());
+            assert_eq!(v1[k].to_bits(), v2[k].to_bits());
         }
     }
 
