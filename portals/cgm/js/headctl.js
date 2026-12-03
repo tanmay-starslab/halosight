@@ -96,13 +96,12 @@ const CSS = `.v3d-stage{--hc-h:48px;--hc-b:32px;--hc-top:48px}
 
 let S = null;   // the one live session
 
-let preferTilt = false, pending = false;   // set when the camera proved too slow on a touch device: the next click starts Tilt
+let preferTilt = false, pending = false, pendingBtn = null, pendingGen = 0;   // set when the camera proved too slow on a touch device: the next click starts Tilt
 
 /** The View card's Hands-free button was pressed: start at once, or stop. */
 export function toggle(viewer, btn) {
   if (!document.getElementById("hc-css")) { const st = document.createElement("style"); st.id = "hc-css"; st.textContent = CSS; document.head.appendChild(st); }
-  if (S) { stop(); return; }
-  if (pending) return;   // the quick check is still running
+  if (S || pending) { stop(); return; }
   clearFlash();
   go(viewer, btn);
 }
@@ -156,8 +155,11 @@ async function go(viewer, btn) {
   const touch = isTilt();
   if (touch && preferTilt) { start(viewer, btn, true); return; }
   btn.setAttribute("aria-pressed", "true");
-  pending = true; const q = await quick(viewer).finally(() => { pending = false; });
-  if (S) return;
+  const gen = ++pendingGen;
+  pending = true; pendingBtn = btn;
+  emitState({ active: false, starting: true, status: "Starting camera..." });
+  const q = await quick(viewer).finally(() => { if (pendingGen === gen) { pending = false; pendingBtn = null; } });
+  if (S || pendingGen !== gen) return;
   if (!touch && q.camera === "none") { btn.setAttribute("aria-pressed", "false"); flash(viewer, MSG.nocam); return; }
   const tilt = touch && q.def === "tilt";
   start(viewer, btn, tilt, q.camera === "slow" && !tilt, !tilt && q.hands !== false);
@@ -460,11 +462,24 @@ function fail(s, msg) { if (S === s) stop(msg); }
 
 /** Stop camera or tilt control: camera tracks stopped, worker ended, projection and pose restored. msg: a reason shown. */
 export function stop(msg = "") {
-  const s = S; if (!s) return; S = null;   // a start still loading sees S !== s and releases what it opened after this
+  const wasPending = pending;
+  const pBtn = pendingBtn;
+  pendingGen++;
+  pending = false;
+  pendingBtn = null;
+  const s = S;
+  if (!s) {
+    if (wasPending) {
+      pBtn?.setAttribute("aria-pressed", "false");
+      emitState({ active: false, starting: false, error: msg || null, status: msg || "" });
+    }
+    return;
+  }
+  S = null;   // a start still loading sees S !== s and releases what it opened after this
   restoreProj(s); release(s);
   s.btn.setAttribute("aria-pressed", "false");
   if (msg && s.btn.isConnected) flash(s.viewer, msg);
-  else emitState({ active: false, error: msg || null, status: msg || "" });
+  else emitState({ active: false, starting: false, error: msg || null, status: msg || "" });
   s.viewer.controls.dispatchEvent({type: "change"});
 }
 
@@ -510,15 +525,15 @@ export function recenter() {
   return true;
 }
 
-if (typeof window !== "undefined") {
-  window.__cgsHeadCtl = { toggle, stop, configure, recenter, state };
-}
-
 /** Test and debug view of the live session. */
 export const state = () => (S ? {on: !S.starting, starting: !!S.starting, tilt: S.tilt, track: S.track, mode: S.mode, calibrated: !!S.ref || !S.T.face,
   tracks: S.stream ? S.stream.getTracks().filter(t => t.readyState === "live").length : 0, delegate: S.delegate || null, main: !!S.main,
   lastSeenAgoMs: Math.round(performance.now() - S.lastSeen), pose: S.pose ? pick(S.pose) : null, proj: !!S.proj,
   ctrl: S.ctrl, hand: S.hand, pill: S.pillT?.textContent || null, guide: S.guide ? !S.guide.hidden : null, toast: S.lastToast || null, fps: S.fps, bench: S.bench} : {on: false});
+
+if (typeof window !== "undefined") {
+  window.__cgsHeadCtl = { toggle, stop, configure, recenter, state };
+}
 /** Test hook: feed one hand result ({g, score, lm} or null) as if the tracker had sent it; the tracker's own hand results
  *  are ignored from then on in this session. */
 export function _hand(h, t = performance.now()) { if (S && !S.starting && !S.tilt) { S.fed = true; onHand(S, h, t); } }

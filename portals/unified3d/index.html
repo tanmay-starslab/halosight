@@ -7196,6 +7196,7 @@ function setDrawerOpen(open, { silent = false } = {}) {
 }
 
 let pendingHandsFreeConfig = null;
+let handsFreeStartGen = 0;
 
 function applyHandsFreeConfig(cfg) {
   if (!cfg || typeof cfg !== "object") return;
@@ -7236,10 +7237,13 @@ async function triggerHandsFree() {
   }
   const wasActive = headBtn.getAttribute("aria-pressed") === "true";
   if (wasActive) {
-    headBtn.click();
+    handsFreeStartGen++;
+    window.__cgsHeadCtl?.stop?.();
+    if (headBtn.getAttribute("aria-pressed") === "true") headBtn.click();
     showToast("Hands-Free tracking stopped.");
     return;
   }
+  const gen = ++handsFreeStartGen;
   // Check camera availability gracefully so headless / camera-less desktops get a polite fallback
   const isTouchOnly =
     window.matchMedia("(pointer: coarse)").matches &&
@@ -7253,6 +7257,7 @@ async function triggerHandsFree() {
     }
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
+      if (cancelled || gen !== handsFreeStartGen) return;
       const hasCam = Array.isArray(devices) && devices.some((d) => d.kind === "videoinput");
       if (!hasCam) {
         const msg = "No webcam detected — connect a camera to use Hands-Free head and hand tracking.";
@@ -7261,16 +7266,18 @@ async function triggerHandsFree() {
         return;
       }
     } catch {
+      if (cancelled || gen !== handsFreeStartGen) return;
       const msg = "Camera access unavailable — allow webcam permissions for Hands-Free tracking.";
       showToast(msg, { warn: true });
       postToParent({ type: "cgs-handsfree-state", active: false, status: msg, error: msg });
       return;
     }
   }
+  if (cancelled || gen !== handsFreeStartGen) return;
   headBtn.click();
   // Guard against silent module load failure in headctl.js
   window.setTimeout(() => {
-    if (cancelled) return;
+    if (cancelled || gen !== handsFreeStartGen) return;
     const nowActive = headBtn.getAttribute("aria-pressed") === "true";
     const nativePill = document.querySelector(".v3d-hc");
     if (!nowActive && !nativePill) {
@@ -8876,6 +8883,9 @@ function bindViewerObservers() {
 function disposeStage() {
   if (cancelled) return;
   cancelled = true;
+  handsFreeStartGen++;
+  pendingHandsFreeConfig = null;
+  window.__cgsHeadCtl?.stop?.();
   cancelCameraPresetAnimation({ clearActive: false });
   cancelSuperresWork({ hideOverlay: true, hideBadge: true });
   cmpCaptureSeq++;
@@ -9263,7 +9273,14 @@ window.addEventListener("message", (ev) => {
     window.__cgsHeadCtl?.recenter?.();
     triggerRecenter();
   } else if (msg.type === "cgs-handsfree-stop") {
+    handsFreeStartGen++;
+    pendingHandsFreeConfig = null;
     window.__cgsHeadCtl?.stop?.();
+    const headBtn = document.getElementById("v3-head");
+    if (headBtn?.getAttribute("aria-pressed") === "true") {
+      headBtn.setAttribute("aria-pressed", "false");
+    }
+    postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
   } else if (msg.type === "cgs-toggle-layer") {
     if (msg.layer === "gas" && typeof msg.value === "boolean") {
       viewer?.setStars?.({ gasMix: msg.value ? 0.85 : 0 });

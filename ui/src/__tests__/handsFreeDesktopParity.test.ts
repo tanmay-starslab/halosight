@@ -213,6 +213,10 @@ describe('Wave 88A Desktop Hands-Free Head & Hand Tracking Parity', () => {
         assert.match(src, /\.v3d-ho input\[type=range\]::-webkit-slider-runnable-track/);
         assert.match(src, /Math\.min\(0\.05,\s*Math\.max\(0,\s*rawDt\)\)/);
         assert.match(src, /window\.__cgsHeadCtl/);
+        const stateDeclIdx = src.indexOf('export const state =');
+        const publishIdx = src.indexOf('window.__cgsHeadCtl =');
+        assert.ok(stateDeclIdx >= 0 && publishIdx > stateDeclIdx, `${rel} must declare state before publishing window.__cgsHeadCtl (no TDZ)`);
+        assert.match(src, /pendingGen\+\+/, `${rel} stop() must cancel pending startup generation`);
       }
 
       const unifiedHtml = readRepoFile('portals/unified3d/index.html');
