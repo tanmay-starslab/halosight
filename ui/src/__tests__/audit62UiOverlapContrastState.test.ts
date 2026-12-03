@@ -116,10 +116,11 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
   });
 
   it('A62-03: lifts .perf-hud above .wf-stepper when workflow stepper is visible', () => {
-    const liftMatch = studioCss.match(
+    const perfHudCss = readUi('src/styles/perf-hud.css');
+    const liftMatch = perfHudCss.match(
       /body:has\(\.wf-stepper:not\(\[hidden\]\)\)\s+\.perf-hud\s*\{([^}]*)\}/,
     );
-    assert.ok(liftMatch, 'Expected body:has(.wf-stepper:not([hidden])) .perf-hud rule in studio.css');
+    assert.ok(liftMatch, 'Expected body:has(.wf-stepper:not([hidden])) .perf-hud rule in perf-hud.css');
     const bottomMatch = liftMatch[1].match(/\bbottom:\s*(\d+)px;/);
     assert.ok(bottomMatch, 'Expected explicit px bottom offset when .wf-stepper is visible');
     const liftedBottom = Number(bottomMatch[1]);
