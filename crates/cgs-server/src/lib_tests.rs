@@ -8391,5 +8391,119 @@ use std::io::Read;
         );
     }
 
+    #[tokio::test]
+    async fn docs_portal_serves_html_assets_and_blocks_path_traversal() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_docs_portal_cache");
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state);
+
+        // 1. GET /docs returns HTTP 200 HTML with <base href="/docs/">
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/html"), "expected text/html, got {ct}");
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 512)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(html.contains("HaloSight Documentation"));
+        assert!(html.contains("<base href=\"/docs/\">"));
+
+        // 2. GET /docs/styles.css and /docs/docs.js return HTTP 200 with expected MIME types
+        let css_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs/styles.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(css_resp.status(), StatusCode::OK);
+        assert!(css_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("text/css"));
+
+        let js_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs/docs.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert!(js_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("application/javascript"));
+
+        // 3. Path traversal is strictly blocked
+        let trav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/docs/..%2F..%2FCargo.toml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                trav.status(),
+                StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND
+            ),
+            "path traversal must be blocked, got {}",
+            trav.status()
+        );
+
+        // 4. Symlink escape outside docs_dir is blocked with 403 Forbidden
+        #[cfg(unix)]
+        {
+            let tmp_root = crate::test_temp::unique_test_dir("cgs_docs_symlink_test");
+            let docs_dir = tmp_root.join("docs-site");
+            std::fs::create_dir_all(&docs_dir).unwrap();
+            std::fs::write(docs_dir.join("index.html"), "<html><head></head><body>ok</body></html>").unwrap();
+            let secret = tmp_root.join("secret.txt");
+            std::fs::write(&secret, "TOP_SECRET_DO_NOT_LEAK").unwrap();
+            std::os::unix::fs::symlink(&secret, docs_dir.join("escape.txt")).unwrap();
+
+            let state2 = AppState::new("ui/dist", &tmp_cache).with_docs_dir(&docs_dir);
+            let app2 = build_router(state2);
+            let esc = app2
+                .oneshot(
+                    Request::builder()
+                        .uri("/docs/escape.txt")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(esc.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
 
 

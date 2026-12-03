@@ -1,5 +1,5 @@
 import { normalizeToolkitId } from '../lib/toolkitIds';
-import type { CosmicObject, RayGeometry, ScaleId, ThemeMode } from '../types';
+import type { CosmicObject, LayoutMode, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { isValidScale, isValidTheme } from './store';
 
 export type WorkspaceId = 'cgm' | 'fits' | 'spectra' | 'studio';
@@ -39,6 +39,34 @@ export const WORKSPACES: readonly WorkspaceMeta[] = [
 ] as const;
 
 export const WORKSPACE_SYNC_CHANNEL = 'cgs-workspace-sync';
+
+/**
+ * Resolves which SplitPane layout is rendered for the active top-level workspace
+ * without silently mutating the persisted `layoutMode` store state.
+ *
+ * - `spectra` workspace always displays the full-width Spectra pane in place.
+ * - `cgm` workspace displays `3D + Spectra` side-by-side only when Split View
+ *   (`layoutMode === 'split'`) is explicitly enabled; otherwise full-width 3D.
+ * - Other workspaces (`fits`, `studio`) hide SplitPane and preserve `layoutMode`.
+ */
+export function resolveEffectiveSplitLayout(
+  activeWorkspace: WorkspaceId,
+  layoutMode: LayoutMode,
+): LayoutMode {
+  if (activeWorkspace === 'spectra') return 'spectra';
+  if (activeWorkspace === 'cgm') return layoutMode === 'split' ? 'split' : '3d';
+  return layoutMode;
+}
+
+/**
+ * Returns true iff side-by-side Split View (`3D + Spectra`) is actively visible.
+ */
+export function isSplitViewActive(
+  activeWorkspace: WorkspaceId,
+  layoutMode: LayoutMode,
+): boolean {
+  return activeWorkspace === 'cgm' && layoutMode === 'split';
+}
 
 export interface WorkspaceSyncPayload {
   objectId?: string;

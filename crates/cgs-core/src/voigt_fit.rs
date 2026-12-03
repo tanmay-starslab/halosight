@@ -2259,7 +2259,10 @@ fn compute_single_aod(
     if n < 3 {
         return Err("AOD profile requires at least 3 velocity/flux pixels".into());
     }
-    let cat = inp.line_id.as_deref().and_then(lookup_line);
+        if inp.vel_kms[..n].iter().any(|v| !v.is_finite()) {
+            return Err("AOD profile vel_kms contains non-finite values".into());
+        }
+        let cat = inp.line_id.as_deref().and_then(lookup_line);
     let lambda_rest_a = inp
         .lambda_rest_a
         .filter(|x| x.is_finite() && *x > 0.0)
@@ -2291,6 +2294,7 @@ fn compute_single_aod(
     let mut min_flux = f64::INFINITY;
     let mut saturated_pixels = 0usize;
 
+    let mut masked = vec![false; n];
     for i in 0..n {
         let f_raw = if inp.flux[i].is_finite() {
             inp.flux[i]
@@ -2303,8 +2307,10 @@ fn compute_single_aod(
             .copied()
             .filter(|e| e.is_finite() && *e > 0.0)
             .unwrap_or(0.03);
+        let is_masked = err_raw >= MASKED_FLUX_ERR * 0.5;
+        masked[i] = is_masked;
         let f_eff = f_raw.max(AOD_FLUX_FLOOR);
-        if inp.vel_kms[i] >= v_min && inp.vel_kms[i] <= v_max {
+        if !is_masked && inp.vel_kms[i] >= v_min && inp.vel_kms[i] <= v_max {
             min_flux = min_flux.min(f_raw);
             if f_raw < 0.05 {
                 saturated_pixels += 1;
@@ -2321,6 +2327,9 @@ fn compute_single_aod(
     let mut n_a_total = 0.0_f64;
     let mut var_n_a = 0.0_f64;
     for i in 0..n {
+        if masked[i] {
+            continue;
+        }
         let v = inp.vel_kms[i];
         if v < v_min || v > v_max {
             continue;
@@ -2522,17 +2531,18 @@ pub fn normalize_continuum_nodes(
         dedup.push(nd);
     }
 
+    const CONTINUUM_FLOOR: f64 = 1e-30;
     let continuum: Vec<f64> = if dedup.is_empty() {
         vec![1.0; n]
     } else if dedup.len() == 1 {
-        vec![dedup[0].y; n]
+        vec![dedup[0].y.max(CONTINUUM_FLOOR); n]
     } else if dedup.len() == 2 {
         let dx = dedup[1].x - dedup[0].x;
         let slope = (dedup[1].y - dedup[0].y) / dx;
         (0..n)
             .map(|i| {
                 let xq = x[i].clamp(dedup[0].x, dedup[1].x);
-                (dedup[0].y + slope * (xq - dedup[0].x)).max(1e-12)
+                (dedup[0].y + slope * (xq - dedup[0].x)).max(CONTINUUM_FLOOR)
             })
             .collect()
     } else {
@@ -2575,10 +2585,10 @@ pub fn normalize_continuum_nodes(
             .map(|i| {
                 let xi = x[i];
                 if xi <= dedup[0].x {
-                    return dedup[0].y.max(1e-12);
+                    return dedup[0].y.max(CONTINUUM_FLOOR);
                 }
                 if xi >= dedup[last].x {
-                    return dedup[last].y.max(1e-12);
+                    return dedup[last].y.max(CONTINUUM_FLOOR);
                 }
                 let mut lo = 0usize;
                 let mut hi = last - 1;
@@ -2601,7 +2611,7 @@ pub fn normalize_continuum_nodes(
                     + h10 * h[lo] * d[lo]
                     + h01 * dedup[lo + 1].y
                     + h11 * h[lo] * d[lo + 1];
-                val.max(1e-12)
+                val.max(CONTINUUM_FLOOR)
             })
             .collect()
     };
@@ -2609,7 +2619,7 @@ pub fn normalize_continuum_nodes(
     let mut flux_norm = Vec::with_capacity(n);
     let mut err_norm = Vec::with_capacity(n);
     for i in 0..n {
-        let c = continuum[i].max(1e-12);
+        let c = continuum[i].max(CONTINUUM_FLOOR);
         flux_norm.push(flux[i] / c);
         let e = err.get(i).copied().unwrap_or(0.03 * c);
         err_norm.push((e / c).max(1e-4));
@@ -2840,7 +2850,9 @@ fn estimate_flux_rms(flux: &[f64]) -> f64 {
     let mut devs: Vec<f64> = upper.iter().map(|&v| (v - med).abs()).collect();
     devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mad = devs[devs.len() / 2];
-    (1.4826 * mad).max(0.01 * med.abs().max(1.0))
+    let med_abs = med.abs();
+    let floor = if med_abs > 0.0 { 0.01 * med_abs } else { 0.01 };
+    (1.4826 * mad).max(floor)
 }
 
 fn default_continuum_anchors(vel_kms: &[f64], flux_raw: &[f64]) -> Vec<ContinuumNode> {
@@ -2906,9 +2918,9 @@ fn finalize_parsed_spectrum(
         (normed.continuum, normed.flux_norm, normed.err_norm)
     } else if let Some(mut cont) = explicit_cont {
         if cont.len() == n && vel_kms.len() == n {
-            let fn_v: Vec<f64> = (0..n).map(|i| flux_raw[i] / cont[i].max(1e-12)).collect();
+            let fn_v: Vec<f64> = (0..n).map(|i| flux_raw[i] / cont[i].max(1e-30)).collect();
             let en_v: Vec<f64> = (0..n)
-                .map(|i| (err_raw[i] / cont[i].max(1e-12)).max(1e-4))
+                .map(|i| (err_raw[i] / cont[i].max(1e-30)).max(1e-4))
                 .collect();
             (cont, fn_v, en_v)
         } else {
@@ -3304,9 +3316,22 @@ pub(crate) fn fits_wave_unit_to_angstrom(unit: &str) -> f64 {
 }
 
 /// Return multiplicative scale from flux density unit `TUNITn` to `Jy` when the column is
-/// stored in flux-per-frequency (`Jy`, `mJy`, `uJy`, `nJy`); returns `None` for `f_lambda` or unknown.
+/// stored in flux-per-frequency (`MJy`, `kJy`, `Jy`, `mJy`, `uJy`, `nJy`); returns `None` for
+/// `f_lambda` or unknown. Case-sensitive SI symbols are matched first per FITS Standard 4.0 Table 3.
 pub(crate) fn fits_flux_unit_to_jy(unit: &str) -> Option<f64> {
-    match unit.trim().to_ascii_lowercase().as_str() {
+    let trimmed = unit.trim();
+    match trimmed {
+        "MJy" => return Some(1.0e6),
+        "kJy" => return Some(1.0e3),
+        "Jy" => return Some(1.0),
+        "mJy" => return Some(1.0e-3),
+        "uJy" | "µJy" | "μJy" => return Some(1.0e-6),
+        "nJy" => return Some(1.0e-9),
+        _ => {}
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "megajansky" => Some(1.0e6),
+        "kilojansky" => Some(1.0e3),
         "jy" | "jansky" => Some(1.0),
         "mjy" | "millijansky" => Some(1.0e-3),
         "ujy" | "µjy" | "μjy" | "microjansky" => Some(1.0e-6),
@@ -3753,8 +3778,9 @@ pub fn parse_fits_1d_spectrum(
         && primary.naxis2 >= 2
         && n.checked_mul(2).is_some_and(|two_n| arr.len() >= two_n)
     {
-        // Row 0 = WAVE_OBS_A, Row 1 = FLUX, Row 2 (opt) = ERROR
-        let row0 = &arr[0..n];
+        // Row 0 = WAVE_OBS (converted via CUNIT1 to Angstroms), Row 1 = FLUX, Row 2 (opt) = ERROR
+        let wave_scale = fits_wave_unit_to_angstrom(&primary.cunit1);
+        let wave_obs_a: Vec<f64> = arr[0..n].iter().map(|&w| w * wave_scale).collect();
         let row1 = &arr[n..2 * n];
         let row2 = if primary.naxis2 >= 3
             && n.checked_mul(3).is_some_and(|three_n| arr.len() >= three_n)
@@ -3768,12 +3794,11 @@ pub fn parse_fits_1d_spectrum(
             .or(hdr_lam)
             .or_else(|| cat_line.map(|c| c.lambda_rest_a))
             .unwrap_or_else(|| {
-                identify_lines_at_wavelength(row0[n / 2], z, 15.0)
+                identify_lines_at_wavelength(wave_obs_a[n / 2], z, 15.0)
                     .first()
                     .map(|m| m.line.lambda_rest_a)
-                    .unwrap_or((row0[n / 2] / (1.0 + z)).max(10.0))
+                    .unwrap_or((wave_obs_a[n / 2] / (1.0 + z)).max(10.0))
             });
-        let wave_obs_a = row0.to_vec();
         let vel_kms: Vec<f64> = match (
             primary.ctype1.to_ascii_uppercase().contains("VEL"),
             primary.crval1,
@@ -3816,11 +3841,17 @@ pub fn parse_fits_1d_spectrum(
     let crval1 = primary.crval1.unwrap_or(-300.0);
     let cdelt1 = primary.cdelt1.unwrap_or(2.0);
     let crpix1 = primary.crpix1.unwrap_or(1.0);
-    let x_vals: Vec<f64> = (0..n)
+    let x_vals_raw: Vec<f64> = (0..n)
         .map(|i| crval1 + ((i as f64 + 1.0) - crpix1) * cdelt1)
         .collect();
     let x_is_vel = primary.ctype1.to_ascii_uppercase().contains("VEL")
-        || (x_vals[0] < 0.0 && x_vals[n - 1] > 0.0);
+        || (x_vals_raw[0] < 0.0 && x_vals_raw[n - 1] > 0.0);
+    let x_vals: Vec<f64> = if x_is_vel {
+        x_vals_raw
+    } else {
+        let wave_scale = fits_wave_unit_to_angstrom(&primary.cunit1);
+        x_vals_raw.into_iter().map(|w| w * wave_scale).collect()
+    };
     let lam0 = lambda_rest_override
         .filter(|v| v.is_finite() && *v > 0.0)
         .or(hdr_lam)
@@ -6156,5 +6187,202 @@ mod tests {
         let hdr = parse_hdu_header(&block, 0)
             .expect("multibyte UTF-8 straddling card offsets 8/10 must not panic");
         assert_eq!(hdr.naxis1, 64);
+    }
+
+    #[test]
+    fn test_a56c01_cgs_flambda_continuum_and_rms_floor() {
+        // HST/COS (~1.5e-15) and JWST (~2e-19) CGS f_lambda flux-calibrated spectra must not be
+        // crushed by a 1e-12 continuum floor or a 1.0 RMS floor.
+        for &c0 in &[1.5e-15_f64, 2.0e-19_f64] {
+            let vel: Vec<f64> = (-20..=20).map(|i| i as f64 * 10.0).collect();
+            let flux: Vec<f64> = vel
+                .iter()
+                .map(|&v| c0 * (1.0 - 0.4 * (-0.5 * (v / 25.0).powi(2)).exp()))
+                .collect();
+            let err: Vec<f64> = vec![0.02 * c0; vel.len()];
+            let nodes = vec![
+                ContinuumNode { x: -200.0, y: c0 },
+                ContinuumNode { x: 0.0, y: c0 },
+                ContinuumNode { x: 200.0, y: c0 },
+            ];
+            let res = normalize_continuum_nodes(&vel, &flux, &err, &nodes);
+            assert!(
+                (res.flux_norm[0] - 1.0).abs() < 1e-6,
+                "continuum edge flux_norm should be ~1.0 at c0={c0:e}, got {}",
+                res.flux_norm[0]
+            );
+            assert!(
+                (res.flux_norm[20] - 0.6).abs() < 1e-6,
+                "trough flux_norm should be ~0.6 at c0={c0:e}, got {}",
+                res.flux_norm[20]
+            );
+            let rms = estimate_flux_rms(&flux);
+            assert!(
+                rms > 0.0 && rms < 0.1 * c0,
+                "estimate_flux_rms at c0={c0:e} must scale with flux, got {rms:e}"
+            );
+            let parsed = finalize_parsed_spectrum(
+                "test".into(),
+                "QSO".into(),
+                lookup_line("OVI_1032"),
+                1031.9261,
+                0.0,
+                Some(20000.0),
+                "velocity",
+                vel.clone(),
+                vel.iter()
+                    .map(|&v| 1031.9261 * (1.0 + v / C_KMS))
+                    .collect(),
+                flux.clone(),
+                err.clone(),
+                Some(vec![c0; vel.len()]),
+                None,
+            )
+            .expect("finalize_parsed_spectrum should succeed");
+            assert!(
+                (parsed.flux_norm[0] - 1.0).abs() < 1e-6,
+                "explicit continuum normalization at c0={c0:e} failed: got {}",
+                parsed.flux_norm[0]
+            );
+        }
+    }
+
+    #[test]
+    fn test_a56c06_fits_primary_naxis1_naxis2_cunit1_conversion() {
+        let make_card = |text: &str| -> [u8; 80] {
+            let mut c = [b' '; 80];
+            let b = text.as_bytes();
+            let n = b.len().min(80);
+            c[..n].copy_from_slice(&b[..n]);
+            c
+        };
+        let build_fits = |cards: &[&str], payload: &[f64]| -> Vec<u8> {
+            let mut hdr = vec![b' '; FITS_BLOCK_BYTES];
+            for (i, &card) in cards.iter().enumerate() {
+                hdr[i * 80..(i + 1) * 80].copy_from_slice(&make_card(card));
+            }
+            let mut data = Vec::with_capacity(payload.len() * 8);
+            for &v in payload {
+                data.extend_from_slice(&v.to_be_bytes());
+            }
+            let rem = data.len() % FITS_BLOCK_BYTES;
+            if rem != 0 {
+                data.resize(data.len() + (FITS_BLOCK_BYTES - rem), 0);
+            }
+            let mut out = hdr;
+            out.extend_from_slice(&data);
+            out
+        };
+
+        // 1. NAXIS=1 with CUNIT1='nm' centered on O VI 1031.9261 A = 103.19261 nm
+        let n = 41usize;
+        let flux: Vec<f64> = (0..n).map(|_| 1.0).collect();
+        let fits_n1 = build_fits(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -64",
+                "NAXIS   =                    1",
+                "NAXIS1  =                   41",
+                "CTYPE1  = 'WAVE    '          ",
+                "CUNIT1  = 'nm      '          ",
+                "CRPIX1  =                 21.0",
+                "CRVAL1  =            103.19261",
+                "CDELT1  =               0.0050",
+                "END",
+            ],
+            &flux,
+        );
+        let parsed1 = parse_fits_1d_spectrum(&fits_n1, Some("OVI_1032"), Some(0.0), None, None)
+            .expect("NAXIS=1 nm FITS should parse");
+        assert!(
+            (parsed1.wave_obs_a[20] - 1031.9261).abs() < 1e-4,
+            "NAXIS=1 nm -> A conversion failed: got {}",
+            parsed1.wave_obs_a[20]
+        );
+        assert!(parsed1.vel_kms[20].abs() < 1.0);
+
+        // 2. NAXIS=2 with CUNIT1='um' (Row 0 = wavelength in microns, Row 1 = flux)
+        let mut payload2 = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            let w_um = 0.10319261 + ((i as f64) - 20.0) * 5.0e-6;
+            payload2.push(w_um);
+        }
+        payload2.extend_from_slice(&flux);
+        let fits_n2 = build_fits(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -64",
+                "NAXIS   =                    2",
+                "NAXIS1  =                   41",
+                "NAXIS2  =                    2",
+                "CUNIT1  = 'um      '          ",
+                "END",
+            ],
+            &payload2,
+        );
+        let parsed2 = parse_fits_1d_spectrum(&fits_n2, Some("OVI_1032"), Some(0.0), None, None)
+            .expect("NAXIS=2 um FITS should parse");
+        assert!(
+            (parsed2.wave_obs_a[20] - 1031.9261).abs() < 1e-4,
+            "NAXIS=2 um -> A conversion failed: got {}",
+            parsed2.wave_obs_a[20]
+        );
+        assert!(parsed2.vel_kms[20].abs() < 1.0);
+    }
+
+    #[test]
+    fn test_a56c07_fits_flux_unit_case_sensitive_si_prefixes() {
+        assert_eq!(fits_flux_unit_to_jy("MJy"), Some(1.0e6));
+        assert_eq!(fits_flux_unit_to_jy("kJy"), Some(1.0e3));
+        assert_eq!(fits_flux_unit_to_jy("Jy"), Some(1.0));
+        assert_eq!(fits_flux_unit_to_jy("mJy"), Some(1.0e-3));
+        assert_eq!(fits_flux_unit_to_jy("uJy"), Some(1.0e-6));
+        assert_eq!(fits_flux_unit_to_jy("nJy"), Some(1.0e-9));
+        assert_eq!(fits_flux_unit_to_jy("megajansky"), Some(1.0e6));
+        assert_eq!(fits_flux_unit_to_jy("millijansky"), Some(1.0e-3));
+    }
+
+    #[test]
+    fn test_a56c08_aod_skips_masked_pixels_and_rejects_non_finite_vel() {
+        let vel: Vec<f64> = (-20..=20).map(|i| i as f64 * 5.0).collect();
+        let flux: Vec<f64> = vel
+            .iter()
+            .map(|&v| (-0.8 * (-0.5 * (v / 25.0).powi(2)).exp()).exp())
+            .collect();
+        let err = vec![0.02; vel.len()];
+
+        // Reject NaN velocity
+        let mut bad_vel = vel.clone();
+        bad_vel[10] = f64::NAN;
+        let bad_inp = AodTransitionInput {
+            line_id: Some("OVI_1032".into()),
+            label: None,
+            lambda_rest_a: None,
+            f_osc: None,
+            vel_kms: bad_vel,
+            flux: flux.clone(),
+            flux_err: err.clone(),
+        };
+        assert!(compute_single_aod(&bad_inp, -80.0, 80.0).is_err());
+
+        // Masked pixel inside [v_min, v_max] with tiny flux and MASKED_FLUX_ERR must be skipped
+        let mut flux_masked = flux.clone();
+        let mut err_masked = err.clone();
+        flux_masked[20] = 1e-4;
+        err_masked[20] = MASKED_FLUX_ERR;
+        let inp_masked = AodTransitionInput {
+            line_id: Some("OVI_1032".into()),
+            label: None,
+            lambda_rest_a: None,
+            f_osc: None,
+            vel_kms: vel.clone(),
+            flux: flux_masked,
+            flux_err: err_masked,
+        };
+        let prof = compute_single_aod(&inp_masked, -80.0, 80.0)
+            .expect("AOD with masked pixel should succeed");
+        assert!(prof.n_a_err.is_finite() && prof.n_a_err < 1.0e14);
+        assert_eq!(prof.saturated_pixels, 0);
+        assert!(prof.min_flux > 0.3, "masked trough must not poison min_flux: {}", prof.min_flux);
     }
 }
