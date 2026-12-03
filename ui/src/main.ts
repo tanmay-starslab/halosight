@@ -1241,26 +1241,45 @@ function bootstrap(): void {
     spectra.resize();
   };
 
+  let uiModeSeq = 0;
   setUiMode = (mode: UiMode, opts?: { silentToast?: boolean }) => {
-    const prev = store.get().uiMode;
-    if (mode === 'explorer') {
-      void ensureExplorerHudMounted().catch(() => {});
-      modalManager.closeAll({ silent: true, includeNonExclusive: true });
-      if (workspaceRouter.getActive() !== 'cgm') {
-        activateWorkspace('cgm');
+    const seq = ++uiModeSeq;
+    const applyMode = () => {
+      if (seq !== uiModeSeq) return;
+      const prev = store.get().uiMode;
+      if (mode === 'explorer') {
+        modalManager.closeAll({ silent: true, includeNonExclusive: true });
+        if (workspaceRouter.getActive() !== 'cgm') {
+          activateWorkspace('cgm');
+        }
       }
+      store.setUiMode(mode);
+      requestAnimationFrame(handleResize);
+      window.setTimeout(handleResize, 210);
+      if (!opts?.silentToast && prev !== mode) {
+        showToast(
+          mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
+          mode === 'explorer'
+            ? 'Full-bleed 3D universe discovery | Shift+E to switch'
+            : 'Full astrophysics observatory restored | Shift+E to switch',
+        );
+      }
+    };
+
+    if (mode === 'explorer' && !explorerHudInstance) {
+      void ensureExplorerHudMounted()
+        .then(() => {
+          applyMode();
+        })
+        .catch(() => {
+          if (seq === uiModeSeq && !opts?.silentToast) {
+            showToast('Explorer Mode unavailable', 'Could not load Explorer shell assets. Please try again.');
+          }
+        });
+      return;
     }
-    store.setUiMode(mode);
-    requestAnimationFrame(handleResize);
-    window.setTimeout(handleResize, 210);
-    if (!opts?.silentToast && prev !== mode) {
-      showToast(
-        mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
-        mode === 'explorer'
-          ? 'Full-bleed 3D universe discovery | Shift+E to switch'
-          : 'Full astrophysics observatory restored | Shift+E to switch',
-      );
-    }
+
+    applyMode();
   };
 
   let explorerHudInstance: import('./components/ExplorerHud').ExplorerHud | null = null;
