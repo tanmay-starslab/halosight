@@ -30,6 +30,7 @@ use crate::subprocess_probe::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1391,34 +1392,42 @@ struct C64 {
 }
 
 impl C64 {
+    #[inline(always)]
     const fn new(re: f64, im: f64) -> Self {
         Self { re, im }
     }
+    #[inline(always)]
     fn add_re(self, x: f64) -> Self {
         Self::new(self.re + x, self.im)
     }
+    #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
         Self::new(self.re - rhs.re, self.im - rhs.im)
     }
+    #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         Self::new(
             self.re * rhs.re - self.im * rhs.im,
             self.re * rhs.im + self.im * rhs.re,
         )
     }
+    #[inline(always)]
     fn scale(self, s: f64) -> Self {
         Self::new(self.re * s, self.im * s)
     }
+    #[inline(always)]
     fn div(self, rhs: Self) -> Self {
-        let denom = (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
+        let inv_denom = 1.0 / (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
         Self::new(
-            (self.re * rhs.re + self.im * rhs.im) / denom,
-            (self.im * rhs.re - self.re * rhs.im) / denom,
+            (self.re * rhs.re + self.im * rhs.im) * inv_denom,
+            (self.im * rhs.re - self.re * rhs.im) * inv_denom,
         )
     }
+    #[inline(always)]
     fn exp(self) -> Self {
         let r = self.re.clamp(-700.0, 700.0).exp();
-        Self::new(r * self.im.cos(), r * self.im.sin())
+        let (s, c) = self.im.sin_cos();
+        Self::new(r * c, r * s)
     }
 }
 
@@ -1554,49 +1563,58 @@ fn synthesize_velocity_slice(
 
     // Evaluate intrinsic Voigt flux on an extended padded grid so LSF convolution
     // neither truncates broad kernels nor suffers edge-clamping artifacts.
-    let mut flux_intrinsic = Vec::with_capacity(n_padded);
+    let mut flux_intrinsic = vec![1.0_f64; n_padded];
     let lambda_cm = t.lambda_rest_a * 1e-8;
-    for p in 0..n_padded {
-        let v = -v_window_kms + ((p as isize - half_kernel as isize) as f64) * dv;
-        let mut tau_total = 0.0;
-        for comp in components {
-            if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
-                let n_col = 10.0_f64.powf(log_n);
-                let b_kms = comp.b_kms.max(1.0);
-                // Line-center optical depth:
-                // tau_0 = (sqrt(pi) * e^2 / (m_e c)) * (N * f * lambda) / b
-                //       = 1.49736e-2 * (N_cm2 * f * lambda_cm) / b_cm_s
-                // Using AODM_PREFACTOR: N_a(v) = (3.768e14 / (f * lambda_A)) * tau(v)
-                // Integral of tau(v) dv = N * f * lambda_A / 3.768e14
-                // For a Gaussian profile tau(v) = tau_0 * exp(-((v-v0)/b)^2), integral = tau_0 * b * sqrt(pi)
-                let tau_0 = (n_col * t.f_osc * t.lambda_rest_a) / (AODM_PREFACTOR * b_kms * PI.sqrt());
-                let u = (v - comp.v_offset_kms) / b_kms;
-                let a_damp = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * b_kms * 1e5);
-                let h = voigt_h(a_damp, u);
-                tau_total += tau_0 * h;
+    let tau_pref = (t.f_osc * t.lambda_rest_a) / (AODM_PREFACTOR * PI.sqrt());
+    let a_pref = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * 1e5);
+    let active_comps: Vec<(f64, f64, f64, f64)> = components
+        .iter()
+        .filter_map(|comp| {
+            let &log_n = comp.log_n_by_ion.get(&t.ion_key)?;
+            let n_col = 10.0_f64.powf(log_n);
+            let b_kms = comp.b_kms.max(1.0);
+            let inv_b_kms = 1.0 / b_kms;
+            let tau_0 = n_col * tau_pref * inv_b_kms;
+            let a_damp = a_pref * inv_b_kms;
+            Some((comp.v_offset_kms, inv_b_kms, a_damp, tau_0))
+        })
+        .collect();
+
+    if !active_comps.is_empty() {
+        let v_pad_start = -v_window_kms - (half_kernel as f64) * dv;
+        for (p, slot) in flux_intrinsic.iter_mut().enumerate() {
+            let v = v_pad_start + (p as f64) * dv;
+            let mut tau_total = 0.0;
+            for &(v_off, inv_b_kms, a_damp, tau_0) in &active_comps {
+                let u = (v - v_off) * inv_b_kms;
+                tau_total += tau_0 * voigt_h(a_damp, u);
             }
+            *slot = (-tau_total.min(80.0)).exp();
         }
-        flux_intrinsic.push((-tau_total.min(80.0)).exp());
     }
 
     // Convolve with Gaussian LSF kernel
-    let mut kernel = Vec::with_capacity(2 * half_kernel + 1);
+    let klen = 2 * half_kernel + 1;
+    let dv_over_sigma = dv / sigma_lsf_kms;
+    let neg_half_ds2 = -0.5 * dv_over_sigma * dv_over_sigma;
+    let mut kernel = Vec::with_capacity(klen);
     let mut k_sum = 0.0;
     for k in -(half_kernel as isize)..=(half_kernel as isize) {
-        let x = (k as f64) * dv / sigma_lsf_kms;
-        let w = (-0.5 * x * x).exp();
+        let dk = k as f64;
+        let w = (neg_half_ds2 * dk * dk).exp();
         kernel.push(w);
         k_sum += w;
     }
+    let inv_k_sum = 1.0 / k_sum;
     for w in &mut kernel {
-        *w /= k_sum;
+        *w *= inv_k_sum;
     }
 
     let mut flux_conv = vec![1.0; n_pix];
     for (i, slot) in flux_conv.iter_mut().enumerate() {
         let mut acc = 0.0;
-        for (idx, &w) in kernel.iter().enumerate() {
-            acc += flux_intrinsic[i + idx] * w;
+        for (&f_val, &w) in flux_intrinsic[i..i + klen].iter().zip(kernel.iter()) {
+            acc += f_val * w;
         }
         *slot = acc;
     }
@@ -1604,10 +1622,11 @@ fn synthesize_velocity_slice(
     // Add deterministic Gaussian noise scaled by continuum SNR (with mild photon-count scaling)
     let transition_salt = (t.lambda_rest_a * 100.0) as u64;
     let mut rng = Rng64::new(seed.wrapping_mul(6_364_136_223_846_793_005) ^ transition_salt);
+    let inv_snr = 1.0 / snr;
     let mut flux_obs = Vec::with_capacity(n_pix);
     let mut err_obs = Vec::with_capacity(n_pix);
     for &f in &flux_conv {
-        let sigma = (1.0 / snr) * (0.35 + 0.65 * f.clamp(0.0, 1.5)).sqrt();
+        let sigma = inv_snr * (0.35 + 0.65 * f.clamp(0.0, 1.5)).sqrt();
         let noisy = f + sigma * rng.next_gaussian();
         flux_obs.push(noisy.clamp(-0.25, 1.6));
         err_obs.push(sigma.max(1e-4));
@@ -2096,14 +2115,15 @@ fn build_cgm_abs_system(
 }
 
 fn format_py_float_array(vals: &[f64], decimals: usize) -> String {
-    let mut out = String::from("[\n");
+    let mut out = String::with_capacity(vals.len() * (decimals + 8) + 8);
+    out.push_str("[\n");
     for chunk in vals.chunks(8) {
         out.push_str("    ");
         for (idx, v) in chunk.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{:.*}", decimals, v));
+            let _ = write!(out, "{:.*}", decimals, v);
         }
         out.push_str(",\n");
     }
@@ -2835,5 +2855,69 @@ mod tests {
         let w_nan_v = wavelength_from_velocity_a(f64::NAN, 1215.67, 0.5);
         assert!(w_nan_v.is_finite() && (w_nan_v - 1215.67 * 1.5).abs() < 1e-6);
         assert_eq!(wavelength_from_velocity_a(0.0, -10.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn golden_parity_synthesize_velocity_slice_and_py_array_format() {
+        let t = find_transition_by_id("CIV 1548").expect("CIV 1548");
+        let comps = preset_components("cos_halos_multiphase");
+        let z_abs = 0.25;
+        let v_window = 180.0;
+        let r_pow = 20_000.0;
+        let snr = 1e6; // high SNR to isolate deterministic Voigt + LSF parity
+        let buf = synthesize_velocity_slice(&t, z_abs, v_window, r_pow, snr, 42, &comps);
+
+        // Naive unhoisted reference
+        let fwhm_kms = C_KMS / r_pow;
+        let sigma_lsf_kms = fwhm_kms / 2.354_820_045;
+        let dv_target = (fwhm_kms / 3.0).clamp(1.5, 8.0);
+        let n_pix = ((2.0 * v_window / dv_target).round() as usize).clamp(81, MAX_VELOCITY_PIXELS);
+        let dv = (2.0 * v_window) / ((n_pix - 1) as f64);
+        let half_kernel = ((4.0 * sigma_lsf_kms / dv).ceil() as usize).clamp(1, 2048);
+        let n_padded = n_pix + 2 * half_kernel;
+        let lambda_cm = t.lambda_rest_a * 1e-8;
+        let flux_intr: Vec<f64> = (0..n_padded)
+            .map(|p| {
+                let v = -v_window + ((p as isize - half_kernel as isize) as f64) * dv;
+                let mut tau = 0.0;
+                for comp in &comps {
+                    if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
+                        let n_col = 10.0_f64.powf(log_n);
+                        let b_kms = comp.b_kms.max(1.0);
+                        let tau_0 = (n_col * t.f_osc * t.lambda_rest_a)
+                            / (AODM_PREFACTOR * b_kms * PI.sqrt());
+                        let u = (v - comp.v_offset_kms) / b_kms;
+                        let a_damp = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * b_kms * 1e5);
+                        tau += tau_0 * voigt_h(a_damp, u);
+                    }
+                }
+                (-tau.min(80.0)).exp()
+            })
+            .collect();
+        let mut kern: Vec<f64> = (-(half_kernel as isize)..=(half_kernel as isize))
+            .map(|k| {
+                let x = (k as f64) * dv / sigma_lsf_kms;
+                (-0.5 * x * x).exp()
+            })
+            .collect();
+        let ksum: f64 = kern.iter().sum();
+        for w in &mut kern {
+            *w /= ksum;
+        }
+        let mut rng = Rng64::new(
+            42_u64.wrapping_mul(6_364_136_223_846_793_005) ^ ((t.lambda_rest_a * 100.0) as u64),
+        );
+        for i in 0..n_pix {
+            let conv: f64 = kern.iter().enumerate().map(|(k, &w)| flux_intr[i + k] * w).sum();
+            let sigma = (1.0 / snr) * (0.35 + 0.65 * conv.clamp(0.0, 1.5)).sqrt();
+            let expected = (conv + sigma * rng.next_gaussian()).clamp(-0.25, 1.6);
+            let rel = (buf.flux[i] - expected).abs() / expected.abs().max(1e-12);
+            assert!(rel <= 1e-12, "linetools flux parity mismatch at {i}: rel={rel}");
+        }
+
+        assert_eq!(
+            format_py_float_array(&[1.23456, -2.5, 0.0], 3),
+            "[\n    1.235, -2.500, 0.000,\n]"
+        );
     }
 }
