@@ -12,7 +12,7 @@ export type Ds9LengthUnit = 'px' | 'arcsec' | 'arcmin' | 'deg';
 export interface Ds9RegionAttributes {
   color?: string;
   text?: string;
-  width?: number;
+  lineWidth?: number;
   pointShape?: string;
   exclude?: boolean;
   frame?: Ds9RegionFrame;
@@ -134,7 +134,7 @@ function parseRaDeg(raw: string): number | null {
   if (!hasHms) return null;
   const cleaned = s.replace(/[hHmMsS]/g, ':').replace(/:+$/, '');
   const parts = cleaned.split(':').map((p) => p.trim());
-  if (parts.length < 2 || parts.length > 3) return null;
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => p.length === 0)) return null;
   const nums = parts.map((p) => Number(p));
   if (nums.some((n) => !Number.isFinite(n))) return null;
   const [h, m, sec = 0] = nums;
@@ -155,7 +155,7 @@ function parseDecDeg(raw: string): number | null {
   if (!hasDms) return null;
   const cleaned = unsigned.replace(/[dDmMsS'"]/g, ':').replace(/:+$/, '');
   const parts = cleaned.split(':').map((p) => p.trim());
-  if (parts.length < 2 || parts.length > 3) return null;
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => p.length === 0)) return null;
   const nums = parts.map((p) => Number(p));
   if (nums.some((n) => !Number.isFinite(n))) return null;
   const [d, m, sec = 0] = nums;
@@ -266,7 +266,11 @@ function extractInlineComment(line: string): { body: string; meta: string } {
       parenDepth++;
     } else if (ch === ')' && parenDepth > 0) {
       parenDepth--;
-    } else if (ch === '#' && parenDepth === 0) {
+    } else if (
+      ch === '#' &&
+      parenDepth === 0 &&
+      (i === 0 || /\s/.test(line[i - 1]) || line[i - 1] === ')' || line[i - 1] === ';')
+    ) {
       return {
         body: line.slice(0, i).trim(),
         meta: line.slice(i + 1).trim(),
@@ -291,7 +295,7 @@ function buildAttributes(
   if (metaMap.width !== undefined) {
     const w = Number(metaMap.width);
     if (Number.isFinite(w) && w > 0) {
-      attrs.width = w;
+      attrs.lineWidth = w;
     }
   }
   if (metaMap.point && SAFE_POINT_SHAPE_RE.test(metaMap.point)) {
@@ -575,8 +579,8 @@ function formatMeta(reg: Ds9RegionItem, defaultColor: string): string {
   if (reg.color && SAFE_COLOR_RE.test(reg.color) && reg.color !== defaultColor) {
     parts.push(`color=${reg.color}`);
   }
-  if (reg.width !== undefined && Number.isFinite(reg.width) && reg.width > 0) {
-    parts.push(`width=${fmtNum(reg.width, 2)}`);
+  if (reg.lineWidth !== undefined && Number.isFinite(reg.lineWidth) && reg.lineWidth > 0) {
+    parts.push(`width=${fmtNum(reg.lineWidth, 2)}`);
   }
   if (reg.text !== undefined && reg.text.length > 0) {
     parts.push(`text={${sanitizeText(reg.text)}}`);

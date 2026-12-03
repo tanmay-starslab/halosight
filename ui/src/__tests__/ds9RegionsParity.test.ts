@@ -58,7 +58,7 @@ describe('DS9 Region (.reg) Parser & Serializer Parity', () => {
       { shape: 'box', x: 200, y: 150, width: 40, height: 24, angleDeg: 15, unit: 'px', color: 'magenta', text: 'Slit Box' },
       { shape: 'annulus', x: 128.5, y: 256.25, rInner: 25, rOuter: 42, unit: 'px', color: 'white', text: 'Sky Bkg' },
       { shape: 'point', x: 312.5, y: 88.5, pointShape: 'cross', color: 'red', text: 'QSO-1' },
-      { shape: 'line', x1: 20, y1: 30, x2: 180, y2: 140, width: 3, color: 'orange', text: 'PV Cut' },
+      { shape: 'line', x1: 20, y1: 30, x2: 180, y2: 140, lineWidth: 3, color: 'orange', text: 'PV Cut' },
       { shape: 'text', x: 50, y: 50, color: 'cyan', text: 'Outflow Cone' },
       { shape: 'polygon', vertices: [[10, 10], [40, 15], [35, 50], [12, 42]], color: 'blue', text: 'Filament' },
     ];
@@ -114,7 +114,7 @@ describe('DS9 Region (.reg) Parser & Serializer Parity', () => {
     if (parsed.regions[5].shape === 'line') {
       assert.equal(parsed.regions[5].x1, 20);
       assert.equal(parsed.regions[5].y2, 140);
-      assert.equal(parsed.regions[5].width, 3);
+      assert.equal(parsed.regions[5].lineWidth, 3);
     }
 
     assert.equal(parsed.regions[6].shape, 'text');
@@ -221,6 +221,67 @@ describe('DS9 Region (.reg) Parser & Serializer Parity', () => {
     ]);
     assert.ok(!sanitized.includes('Line1\nLine2'));
     assert.ok(sanitized.includes('text={Line1 Line2  injected}'));
+  });
+
+  it('keeps box geometric width separate from DS9 # width stroke attribute on parse and serialize', () => {
+    const reg = 'image\nbox(100,100,40,20,15) # width=3 color=cyan text={Slit}\n';
+    const parsed = parseDs9RegionFile(reg);
+    assert.equal(parsed.regions.length, 1);
+    const box = parsed.regions[0];
+    assert.equal(box.shape, 'box');
+    if (box.shape === 'box') {
+      assert.equal(box.width, 40);
+      assert.equal(box.height, 20);
+      assert.equal(box.lineWidth, 3);
+    }
+
+    const plainBoxReg = serializeDs9RegionFile([
+      { shape: 'box', x: 100, y: 100, width: 40, height: 20, angleDeg: 15, unit: 'px' },
+    ]);
+    assert.ok(plainBoxReg.includes('box(100,100,40,20,15)'));
+    assert.ok(!plainBoxReg.includes('# width=40'), 'box geometric width must not leak into DS9 stroke width metadata');
+  });
+
+  it('imports point, text, and excluded regions via Observatory2DInspector.importDs9Text', () => {
+    const inspector = Object.create(Observatory2DInspector.prototype) as Observatory2DInspector;
+    const internals = inspector as unknown as Record<string, unknown>;
+    internals.opts = {
+      scopeId: 'test-ds9-parity',
+      getActiveMap: () => null,
+      onRedraw: () => {},
+      enablePvSlit: false,
+    };
+    internals.ds9Textarea = { value: '', blur: () => {}, focus: () => {} };
+    internals.ds9StatusEl = { textContent: '' };
+    internals.ds9FrameSelectEl = { value: 'image' };
+    internals.ds9CoordFrame = 'image';
+    internals.ds9OverlayEl = { classList: { contains: () => false, remove: () => {} } };
+    internals.regions = [];
+    internals.activeRegionIdx = -1;
+    internals.lastStats = null;
+    internals.lastPhotometry = null;
+    internals.statsMetaEl = { textContent: '' };
+    internals.statsReqSeq = 0;
+    internals.statsAbort = null;
+    internals.renderStatsPanel = () => {};
+    internals.fetchRegionStats = async () => {};
+    internals.fetchPvSlice = async () => {};
+    internals.closeDs9Dialog = () => {};
+
+    const reg = [
+      '# Region file format: DS9 version 4.1',
+      'physical',
+      'point(12,18) # text={QSO-1}',
+      'text(30,40) # text={Core}',
+      '-circle(50,60,8) # color=red',
+    ].join('\n');
+
+    assert.equal(inspector.importDs9Text(reg, { notify: false }), true);
+    const regions = inspector.getRegions();
+    assert.equal(regions.length, 3);
+    assert.equal(regions[0].label, 'QSO-1');
+    assert.equal(regions[1].label, 'Core');
+    assert.equal(regions[2].exclude, true);
   });
 });
 
@@ -347,5 +408,11 @@ describe('DS9 Frame Blink Controller & Cleanup', () => {
     assert.ok(inspectorSrc.includes('this.blinkCtrl?.dispose()'), 'Observatory2DInspector.destroy() must dispose blinkCtrl');
     assert.ok(!/\stitle\s*=/.test(inspectorSrc), 'Observatory2DInspector must not use raw title= attributes');
     assert.ok(!inspectorSrc.includes('\u00b7') && !inspectorSrc.includes('\u2022'), 'Observatory2DInspector must not contain dot separators');
+
+    const fitsWsSrc = readFileSync(
+      resolve(process.cwd(), 'src/components/FitsWorkspace.ts'),
+      'utf8',
+    );
+    assert.ok(fitsWsSrc.includes('onBlinkStep:'), 'FitsWorkspace must wire onBlinkStep to real frame switching');
   });
 });
