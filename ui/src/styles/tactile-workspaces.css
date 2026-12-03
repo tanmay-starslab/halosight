@@ -586,6 +586,157 @@
   flex-shrink: 0;
 }
 
+.labs-hub-toolkits-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.labs-hub-toolkits-head-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.labs-hub-backends-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--tactile-card-border);
+  background: var(--tactile-card-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.labs-hub-backends-shortcut:hover {
+  border-color: var(--tactile-card-border-hover);
+  background: var(--tactile-card-bg-hover);
+  transform: translateY(-1px);
+}
+
+.labs-hub-backends-shortcut:focus-visible {
+  outline: 2px solid var(--accent, #38bdf8);
+  outline-offset: 2px;
+}
+
+.labs-hub-provenance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.labs-hub-provenance-pill:hover {
+  transform: translateY(-1px);
+}
+
+.labs-hub-provenance-pill:focus-visible {
+  outline: 2px solid var(--accent, #38bdf8);
+  outline-offset: 2px;
+}
+
+.labs-hub-provenance-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.labs-hub-provenance-pill.is-native {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.48);
+}
+
+.labs-hub-provenance-pill.is-native:hover {
+  background: rgba(16, 185, 129, 0.26);
+  border-color: rgba(52, 211, 153, 0.72);
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-native {
+  background: #e6f6ef;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-native:hover {
+  background: #d1fae5;
+  border-color: #10b981;
+}
+
+.labs-hub-provenance-pill.is-preview {
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+}
+
+.labs-hub-provenance-pill.is-preview:hover {
+  background: rgba(148, 163, 184, 0.24);
+  border-color: rgba(203, 213, 225, 0.68);
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-preview {
+  background: #f1f5f9;
+  color: #1e293b;
+  border-color: #94a3b8;
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-preview:hover {
+  background: #e2e8f0;
+  border-color: #64748b;
+}
+
+.labs-hub-card-shell.has-toolkit-bar {
+  flex-direction: column;
+}
+
+.labs-hub-card-toolkit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 10px;
+  margin-top: -2px;
+}
+
+.labs-hub-toolkit-float.is-compact {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .labs-hub-provenance-pill,
+  .labs-hub-backends-shortcut {
+    transition: none;
+  }
+}
+
 .labs-hub-mission-card {
   border-radius: 13px !important;
   border: 1px solid var(--tactile-card-border) !important;

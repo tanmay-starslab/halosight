@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+
+import {
+  buildUpstreamSedPresetPoints,
+  defaultUpstreamSedRequest,
+  serializeUpstreamSedCsv,
+  serializeUpstreamSedLatex,
+  UPSTREAM_SED_ENGINES,
+  UPSTREAM_SED_SAMPLERS,
+  type UpstreamSedRunResponse,
+} from '../UpstreamSedWorkbenchModal';
+
+const SAMPLE_RESPONSE: UpstreamSedRunResponse = {
+  engine: 'prospector',
+  engine_mode: 'builtin_preview',
+  engine_version: null,
+  sampler_used: 'builtin_affine_mcmc',
+  sampler_version: null,
+  provenance_note: 'Built-in physical preview with reproducible prospector script.',
+  data_kind: 'photometry',
+  n_points: 10,
+  n_samples: 800,
+  chi2: 7.42,
+  reduced_chi2: 1.484,
+  dof: 5,
+  bic: 18.93,
+  log_evidence: -11.2,
+  best_fit: {
+    z: 7.28,
+    log_mstar: 9.35,
+    av_mag: 0.35,
+    log_age_gyr: -0.85,
+    log_z_zsun: -0.7,
+    sfr_msun_yr: 10.4,
+    m_uv: -20.8,
+  },
+  sed_curve: [
+    { wave_um: 0.9, model_ujy: 0.015, continuum_ujy: 0.015 },
+    { wave_um: 2.0, model_ujy: 0.19, continuum_ujy: 0.18 },
+    { wave_um: 4.1, model_ujy: 0.45, continuum_ujy: 0.31 },
+  ],
+  obs_residuals: [
+    { label: 'F090W', wave_um: 0.902, obs_ujy: 0.012, err_ujy: 0.011, model_ujy: 0.015, residual_sigma: -0.27 },
+    { label: 'F410M', wave_um: 4.082, obs_ujy: 0.465, err_ujy: 0.036, model_ujy: 0.45, residual_sigma: 0.42 },
+  ],
+  posterior_summary: [
+    { name: 'z', label: 'Redshift z', unit: '', p16: 7.12, p50: 7.28, p84: 7.41, best_fit: 7.28, prior_min: 0.5, prior_max: 11.0 },
+    { name: 'log_mstar', label: 'Stellar Mass', unit: 'dex', p16: 9.18, p50: 9.35, p84: 9.52, best_fit: 9.35, prior_min: 7.5, prior_max: 11.5 },
+  ],
+  corner_marginals: {
+    params: ['z', 'log_mstar'],
+    hist_1d: {
+      z: { centers: [7.1, 7.3, 7.5], density: [0.4, 1.0, 0.3] },
+      log_mstar: { centers: [9.1, 9.35, 9.6], density: [0.3, 1.0, 0.4] },
+    },
+    pairs_2d: [
+      {
+        x_param: 'z',
+        y_param: 'log_mstar',
+        x_edges: [7.0, 7.25, 7.5],
+        y_edges: [9.0, 9.35, 9.7],
+        grid: [
+          [0.2, 0.8],
+          [0.9, 0.4],
+        ],
+        levels: [0.135, 0.606],
+      },
+    ],
+  },
+  reproducible_script: 'from prospect.models import SpecModel\n',
+  bibtex: '@article{Johnson2021prospector, year={2021}}',
+};
+
+describe('Phase B5 UpstreamSedWorkbenchModal', () => {
+  it('exposes all 8 upstream JWST/SED/cosmology engines and 4 sampler modes', () => {
+    const engineIds = UPSTREAM_SED_ENGINES.map((e) => e.id);
+    assert.deepEqual(engineIds, [
+      'msaexp',
+      'grizli',
+      'galapy',
+      'dsps',
+      'prospector',
+      'bagpipes',
+      'ppxf',
+      'lenstronomy',
+    ]);
+    assert.equal(UPSTREAM_SED_SAMPLERS.length, 4);
+  });
+
+  it('builds valid default requests and all three built-in data presets', () => {
+    const req = defaultUpstreamSedRequest();
+    assert.equal(req.engine, 'prospector');
+    assert.equal(req.points.length, 10);
+    assert.ok(req.priors.z[0] < req.priors.z[1]);
+
+    const prism = buildUpstreamSedPresetPoints('ceers_prism');
+    assert.equal(prism.length, 42);
+    assert.ok(prism[0].wave_um < prism[prism.length - 1].wave_um);
+
+    const dusty = buildUpstreamSedPresetPoints('dusty_z2');
+    assert.equal(dusty.length, 8);
+  });
+
+  it('serializes posterior and residual CSV and AASTeX LaTeX tables cleanly', () => {
+    const csv = serializeUpstreamSedCsv(SAMPLE_RESPONSE);
+    assert.ok(csv.includes('engine=prospector'));
+    assert.ok(csv.includes('posterior,z,'));
+    assert.ok(csv.includes('residual,F410M,'));
+
+    const tex = serializeUpstreamSedLatex(SAMPLE_RESPONSE);
+    assert.ok(tex.includes('\\begin{deluxetable}{lccc}'));
+    assert.ok(tex.includes('log\\_mstar'));
+    assert.ok(tex.includes('\\end{deluxetable}'));
+  });
+
+  it('enforces UI invariants: zero raw title= attributes and zero middle dots/bullets', () => {
+    const src = readFileSync(resolve(process.cwd(), 'src/components/UpstreamSedWorkbenchModal.ts'), 'utf8');
+    assert.equal(src.includes('\u00b7'), false, 'must not contain middle dot U+00B7');
+    assert.equal(src.includes('\u2022'), false, 'must not contain bullet U+2022');
+    assert.equal(/\stitle=/.test(src), false, 'must use data-tooltip instead of raw title=');
+    assert.ok(src.includes('data-tooltip='), 'must provide unified data-tooltip attributes');
+    assert.ok(src.includes('consumeEscapeEvent'), 'must wire Escape handling via consumeEscapeEvent');
+  });
+});
