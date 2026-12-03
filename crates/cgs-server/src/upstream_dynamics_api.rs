@@ -392,23 +392,37 @@ async fn run_worker_command(
     stdin_json: Option<String>,
     timeout_secs: u64,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let _permit = tokio::time::timeout(
+    run_worker_command_with_semaphore(
+        subcommand,
+        stdin_json,
+        timeout_secs,
+        dynamics_run_semaphore(),
         SEMAPHORE_ACQUIRE_TIMEOUT,
-        dynamics_run_semaphore().acquire(),
     )
     .await
-    .map_err(|_| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Upstream dynamics worker busy; retry shortly".to_string(),
-        )
-    })?
-    .map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Dynamics worker concurrency limiter unavailable".to_string(),
-        )
-    })?;
+}
+
+async fn run_worker_command_with_semaphore(
+    subcommand: &str,
+    stdin_json: Option<String>,
+    timeout_secs: u64,
+    semaphore: &Semaphore,
+    acquire_timeout: Duration,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let _permit = tokio::time::timeout(acquire_timeout, semaphore.acquire())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Upstream dynamics worker busy; retry shortly".to_string(),
+            )
+        })?
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Dynamics worker concurrency limiter unavailable".to_string(),
+            )
+        })?;
 
     let script = locate_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let python = resolve_python_executable();
@@ -1012,14 +1026,33 @@ mod tests {
 
     #[tokio::test]
     async fn audit66a_08_semaphore_gates_status_and_load_ic() {
-        let _permits = dynamics_run_semaphore()
+        // Use an isolated Semaphore so parallel `cargo test` siblings using the
+        // process-global `dynamics_run_semaphore()` are never starved.
+        let local_sem = Semaphore::new(MAX_CONCURRENT_DYNAMICS_RUNS);
+        let _permits = local_sem
             .acquire_many(MAX_CONCURRENT_DYNAMICS_RUNS as u32)
             .await
             .unwrap();
-        let status_res = run_worker_command("status", None, SHORT_TIMEOUT_SECS).await;
+        let fast_timeout = Duration::from_millis(50);
+
+        let status_res = run_worker_command_with_semaphore(
+            "status",
+            None,
+            SHORT_TIMEOUT_SECS,
+            &local_sem,
+            fast_timeout,
+        )
+        .await;
         assert_eq!(status_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
 
-        let load_res = run_worker_command("load-ic", None, SHORT_TIMEOUT_SECS).await;
+        let load_res = run_worker_command_with_semaphore(
+            "load-ic",
+            None,
+            SHORT_TIMEOUT_SECS,
+            &local_sem,
+            fast_timeout,
+        )
+        .await;
         assert_eq!(load_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
     }
 }
