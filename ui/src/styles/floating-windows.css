@@ -80,7 +80,8 @@
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 1400;
+  z-index: var(--z-floating, 120);
+  isolation: isolate;
 }
 
 .cgs-fw-window {
@@ -357,7 +358,7 @@
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   pointer-events: auto;
-  z-index: 1600;
+  z-index: var(--z-floating-dock, 180);
   overflow-x: auto;
 }
 

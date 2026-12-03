@@ -287,6 +287,9 @@ export class AstroOrcaPanel {
   private busy = false;
   private errorMessage = '';
   private loadedOnce = false;
+  private activeAbort: AbortController | null = null;
+  private activeKind: 'refresh' | 'mutation' | null = null;
+  private requestSeq = 0;
 
   constructor(options: AstroOrcaPanelOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
@@ -320,48 +323,84 @@ export class AstroOrcaPanel {
   }
 
   unmount(): void {
+    this.requestSeq += 1;
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+    this.activeKind = null;
+    this.busy = false;
     this.containerEl = null;
   }
 
   async refresh(): Promise<void> {
+    if (this.activeKind === 'mutation') return;
+    this.activeAbort?.abort();
+    const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
+    this.activeAbort = ctrl;
+    this.activeKind = 'refresh';
     this.busy = true;
     this.errorMessage = '';
     this.render();
     try {
       const [tplRes, dagRes] = await Promise.all([
-        this.fetchImpl(this.apiUrl('/api/orchestrator/templates')),
-        this.fetchImpl(this.apiUrl('/api/orchestrator/dags')),
+        this.fetchImpl(this.apiUrl('/api/orchestrator/templates'), { signal: ctrl.signal }),
+        this.fetchImpl(this.apiUrl('/api/orchestrator/dags'), { signal: ctrl.signal }),
       ]);
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+
+      const errors: string[] = [];
+      let tplOk = false;
+      let dagOk = false;
 
       if (tplRes.ok) {
-        const tplData = (await tplRes.json()) as { templates?: DagTemplate[] };
-        this.templates = Array.isArray(tplData.templates) ? tplData.templates : [];
-        if (!this.selectedTemplateId && this.templates.length > 0) {
-          this.selectedTemplateId = this.templates[0].id;
+        const tplData = (await tplRes.json().catch(() => null)) as { templates?: DagTemplate[] } | null;
+        if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+        if (tplData && typeof tplData === 'object') {
+          this.templates = Array.isArray(tplData.templates) ? tplData.templates : [];
+          if (!this.selectedTemplateId && this.templates.length > 0) {
+            this.selectedTemplateId = this.templates[0].id;
+          }
+          tplOk = true;
+        } else {
+          errors.push('Failed to parse starter templates response.');
         }
       } else {
-        this.errorMessage = `Failed to load starter templates (HTTP ${tplRes.status}).`;
+        errors.push(`Failed to load starter templates (HTTP ${tplRes.status}).`);
       }
 
       if (dagRes.ok) {
-        const dagData = (await dagRes.json()) as { dags?: WorkflowDag[] };
-        this.dags = Array.isArray(dagData.dags) ? dagData.dags : [];
-        this.onDagCountChange?.(this.dags.length);
-        if (this.activeDagId && !this.dags.some((d) => d.id === this.activeDagId)) {
-          this.activeDagId = this.dags[0]?.id ?? null;
-        } else if (!this.activeDagId && this.dags.length > 0) {
-          this.activeDagId = this.dags[0].id;
+        const dagData = (await dagRes.json().catch(() => null)) as { dags?: WorkflowDag[] } | null;
+        if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+        if (dagData && typeof dagData === 'object') {
+          this.dags = Array.isArray(dagData.dags) ? dagData.dags : [];
+          this.onDagCountChange?.(this.dags.length);
+          if (this.activeDagId && !this.dags.some((d) => d.id === this.activeDagId)) {
+            this.activeDagId = this.dags[0]?.id ?? null;
+          } else if (!this.activeDagId && this.dags.length > 0) {
+            this.activeDagId = this.dags[0].id;
+          }
+          dagOk = true;
+        } else {
+          errors.push('Failed to parse workflow DAGs response.');
         }
       } else {
-        this.errorMessage = `Failed to load workflow DAGs (HTTP ${dagRes.status}).`;
+        errors.push(`Failed to load workflow DAGs (HTTP ${dagRes.status}).`);
       }
 
-      this.loadedOnce = true;
+      this.errorMessage = errors.join(' ');
+      if (tplOk && dagOk) {
+        this.loadedOnce = true;
+      }
     } catch {
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       this.errorMessage = 'Unable to reach Astro-Orca orchestrator API.';
     } finally {
-      this.busy = false;
-      this.render();
+      if (seq === this.requestSeq && !ctrl.signal.aborted) {
+        this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
+        this.render();
+      }
     }
   }
 
@@ -387,6 +426,10 @@ export class AstroOrcaPanel {
 
   async instantiateTemplate(templateId: string): Promise<void> {
     if (!templateId || this.busy) return;
+    const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
+    this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -395,8 +438,11 @@ export class AstroOrcaPanel {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ template_id: templateId }),
+        signal: ctrl.signal,
       });
-      const body = (await res.json()) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+      const body = (await res.json().catch(() => ({}))) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       if (!res.ok || !body.dag) {
         this.errorMessage = body.error ?? `Failed to create DAG (HTTP ${res.status}).`;
       } else {
@@ -404,25 +450,36 @@ export class AstroOrcaPanel {
         this.onNotify?.('Workflow DAG Created', body.dag.name);
       }
     } catch {
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       this.errorMessage = 'Network error creating workflow DAG.';
     } finally {
-      this.busy = false;
-      this.render();
+      if (seq === this.requestSeq && !ctrl.signal.aborted) {
+        this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
+        this.render();
+      }
     }
   }
 
   async runActiveDag(): Promise<void> {
     const dag = this.getActiveDag();
     if (!dag || this.busy) return;
+    const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
+    this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
     try {
       const res = await this.fetchImpl(
         this.apiUrl(`/api/orchestrator/dags/${encodeURIComponent(dag.id)}/run`),
-        { method: 'POST' },
+        { method: 'POST', signal: ctrl.signal },
       );
-      const body = (await res.json()) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+      const body = (await res.json().catch(() => ({}))) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       if (!res.ok || !body.dag) {
         this.errorMessage = body.error ?? `Failed to run DAG (HTTP ${res.status}).`;
       } else {
@@ -438,15 +495,24 @@ export class AstroOrcaPanel {
         }
       }
     } catch {
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       this.errorMessage = 'Network error running workflow DAG.';
     } finally {
-      this.busy = false;
-      this.render();
+      if (seq === this.requestSeq && !ctrl.signal.aborted) {
+        this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
+        this.render();
+      }
     }
   }
 
   async decideApproval(dagId: string, nodeId: string, approved: boolean): Promise<void> {
     if (this.busy) return;
+    const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
+    this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
@@ -463,9 +529,12 @@ export class AstroOrcaPanel {
             auto_resume: true,
             decided_by: 'astronomer',
           }),
+          signal: ctrl.signal,
         },
       );
-      const body = (await res.json()) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+      const body = (await res.json().catch(() => ({}))) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       if (!res.ok || !body.dag) {
         this.errorMessage = body.error ?? `Approval decision failed (HTTP ${res.status}).`;
       } else {
@@ -476,25 +545,36 @@ export class AstroOrcaPanel {
         );
       }
     } catch {
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       this.errorMessage = 'Network error submitting approval decision.';
     } finally {
-      this.busy = false;
-      this.render();
+      if (seq === this.requestSeq && !ctrl.signal.aborted) {
+        this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
+        this.render();
+      }
     }
   }
 
   async cancelActiveDag(): Promise<void> {
     const dag = this.getActiveDag();
     if (!dag || this.busy) return;
+    const ctrl = new AbortController();
+    const seq = ++this.requestSeq;
+    this.activeAbort = ctrl;
+    this.activeKind = 'mutation';
     this.busy = true;
     this.errorMessage = '';
     this.render();
     try {
       const res = await this.fetchImpl(
         this.apiUrl(`/api/orchestrator/dags/${encodeURIComponent(dag.id)}/cancel`),
-        { method: 'POST' },
+        { method: 'POST', signal: ctrl.signal },
       );
-      const body = (await res.json()) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
+      const body = (await res.json().catch(() => ({}))) as { dag?: WorkflowDag; error?: string };
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       if (!res.ok || !body.dag) {
         this.errorMessage = body.error ?? `Cancel failed (HTTP ${res.status}).`;
       } else {
@@ -502,15 +582,44 @@ export class AstroOrcaPanel {
         this.onNotify?.('Workflow DAG Cancelled', body.dag.name);
       }
     } catch {
+      if (seq !== this.requestSeq || ctrl.signal.aborted) return;
       this.errorMessage = 'Network error cancelling workflow DAG.';
     } finally {
-      this.busy = false;
-      this.render();
+      if (seq === this.requestSeq && !ctrl.signal.aborted) {
+        this.busy = false;
+        this.activeKind = null;
+        this.activeAbort = null;
+        this.render();
+      }
     }
+  }
+
+  private captureFocusSelector(container: HTMLElement): string | null {
+    if (typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || typeof container.contains !== 'function' || !container.contains(active)) {
+      return null;
+    }
+    const esc = (v: string) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(v)
+        : v.replace(/["\\]/g, '\\$&');
+    const nodeSelect = active.getAttribute('data-orca-node-select');
+    if (nodeSelect) return `[data-orca-node-select="${esc(nodeSelect)}"]`;
+    const nodeId = active.getAttribute('data-orca-node-id');
+    if (nodeId) return `[data-orca-node-select="${esc(nodeId)}"]`;
+    if (active.hasAttribute('data-orca-template-select')) return '[data-orca-template-select]';
+    if (active.hasAttribute('data-orca-dag-select')) return '[data-orca-dag-select]';
+    if (active.hasAttribute('data-orca-refresh')) return '[data-orca-refresh]';
+    if (active.hasAttribute('data-orca-instantiate')) return '[data-orca-instantiate]';
+    if (active.hasAttribute('data-orca-run')) return '[data-orca-run]';
+    if (active.hasAttribute('data-orca-cancel')) return '[data-orca-cancel]';
+    return null;
   }
 
   render(): void {
     if (!this.containerEl) return;
+    const focusSelector = this.captureFocusSelector(this.containerEl);
     this.containerEl.innerHTML = '';
 
     const root = document.createElement('div');
@@ -545,6 +654,17 @@ export class AstroOrcaPanel {
     }
 
     this.containerEl.append(root);
+
+    if (focusSelector && typeof this.containerEl.querySelector === 'function') {
+      const target = this.containerEl.querySelector<HTMLElement>(focusSelector);
+      if (target && typeof target.focus === 'function' && !(target as HTMLButtonElement).disabled) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors in non-interactive environments
+        }
+      }
+    }
   }
 
   private buildTemplatePickerCard(): HTMLElement {
@@ -556,10 +676,26 @@ export class AstroOrcaPanel {
     head.className = 'agent-ws-section-head';
     const h4 = document.createElement('h4');
     h4.textContent = 'Astro-Orca Multi-Agent Science DAG Orchestrator';
+    const headActions = document.createElement('div');
+    headActions.className = 'agent-ws-card-actions';
     const badge = document.createElement('span');
     badge.className = 'astro-orca-pill is-neutral';
     badge.textContent = `${this.templates.length} Starter Pipelines`;
-    head.append(h4, badge);
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'agent-ws-btn';
+    refreshBtn.textContent = this.busy ? 'Refreshing...' : this.errorMessage ? 'Retry' : 'Refresh';
+    refreshBtn.disabled = this.busy;
+    refreshBtn.setAttribute('data-orca-refresh', '');
+    refreshBtn.setAttribute(
+      'data-tooltip',
+      'Refresh starter DAG templates and active workflow pipelines',
+    );
+    refreshBtn.addEventListener('click', () => {
+      void this.refresh();
+    });
+    headActions.append(badge, refreshBtn);
+    head.append(h4, headActions);
 
     const row = document.createElement('div');
     row.className = 'agent-ws-form-row';
@@ -608,7 +744,9 @@ export class AstroOrcaPanel {
     tplDesc.className = 'astro-orca-muted';
     tplDesc.textContent = selectedTpl
       ? `${selectedTpl.domain}: ${selectedTpl.description}`
-      : 'Loading astrophysics DAG templates...';
+      : this.busy
+        ? 'Loading astrophysics DAG templates...'
+        : 'No starter templates available.';
 
     card.append(head, row, tplDesc);
     return card;
@@ -761,31 +899,26 @@ export class AstroOrcaPanel {
     for (const item of layout.nodes) {
       const node = item.node;
       const isSelected = this.selectedNodeId === node.id;
-      const nodeEl = document.createElement('div');
+      const nodeEl = document.createElement('article');
       nodeEl.className = `astro-orca-node is-${node.status}${isSelected ? ' is-selected' : ''}`;
       nodeEl.style.left = `${item.x}px`;
       nodeEl.style.top = `${item.y}px`;
       nodeEl.style.width = `${item.width}px`;
       nodeEl.style.minHeight = `${item.height}px`;
-      nodeEl.tabIndex = 0;
-      nodeEl.setAttribute('role', 'button');
       nodeEl.setAttribute('data-orca-node-id', node.id);
-      nodeEl.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
-      nodeEl.setAttribute(
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'astro-orca-node-select';
+      selectBtn.setAttribute('data-orca-node-select', node.id);
+      selectBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      selectBtn.setAttribute(
         'data-tooltip',
         `${node.label} (${node.tool}): ${formatNodeStatusLabel(node.status)}`,
       );
-
-      nodeEl.addEventListener('click', () => {
+      selectBtn.addEventListener('click', () => {
         this.selectedNodeId = node.id;
         this.render();
-      });
-      nodeEl.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          this.selectedNodeId = node.id;
-          this.render();
-        }
       });
 
       const topRow = document.createElement('div');
@@ -806,9 +939,10 @@ export class AstroOrcaPanel {
       roleEl.className = 'astro-orca-node-role';
       roleEl.textContent = node.role;
 
-      nodeEl.append(topRow, labelEl, roleEl);
+      selectBtn.append(topRow, labelEl, roleEl);
+      nodeEl.append(selectBtn);
 
-      // One-click Approve / Reject controls directly on gated nodes awaiting review
+      // One-click Approve / Reject controls as sibling buttons (never nested inside another interactive control)
       if (node.status === 'pending_approval') {
         const gateRow = document.createElement('div');
         gateRow.className = 'astro-orca-gate-actions';
@@ -884,6 +1018,15 @@ export class AstroOrcaPanel {
       desc.className = 'astro-orca-muted';
       desc.textContent = selected.description || `Tool: ${selected.tool}`;
       card.append(desc);
+
+      if (selected.error && selected.error.trim()) {
+        const nodeErr = document.createElement('div');
+        nodeErr.className = 'agent-ws-status is-error';
+        nodeErr.setAttribute('role', 'alert');
+        nodeErr.setAttribute('data-orca-node-error', selected.id);
+        nodeErr.textContent = selected.error;
+        card.append(nodeErr);
+      }
 
       if (selected.approval_gate) {
         const gateBox = document.createElement('div');
