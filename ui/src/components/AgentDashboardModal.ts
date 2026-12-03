@@ -906,11 +906,14 @@ export class AgentDashboardModal {
 
   private syncDefaultUseServerEnv(): void {
     if (this.useServerEnvTouched) return;
+    const settings = settingsStore.get();
     const hasSessionKey =
       this.sessionApiKey.trim().length > 0 ||
-      (settingsStore.get().aiProvider === this.provider && Boolean(getAiSessionApiKey()));
+      (settings.aiProvider === this.provider && Boolean(getAiSessionApiKey()));
     this.useServerEnv =
-      !hasSessionKey && hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
+      !hasSessionKey &&
+      (Boolean(settings.aiUseServerEnv && settings.aiProvider === this.provider) ||
+        hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider));
   }
 
   private buildShell(): void {

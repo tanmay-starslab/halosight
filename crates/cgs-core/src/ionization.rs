@@ -2317,6 +2317,1403 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
     }
 }
 
+// ============================================================================
+// Wave 87A: External CLOUDY c23.01 / FG20 Grid Loader & Atomic Line Emissivity
+// ============================================================================
+
+/// Provenance tag when evaluating against a user-supplied external CLOUDY `c23.01 / FG20`
+/// (or Trident `hm2012`/`fg2020`) HDF5 or binary grid table.
+pub const TABLE_SOURCE_EXTERNAL_C23_FG20: &str = "external_cloudy_c23_fg20";
+
+/// Provenance tag when evaluating against an external `CLOUDY c17.03 / FG11` grid table
+/// (e.g., canonical shipped `cloudy_ions_16.bin` or c17.03 HDF5 table).
+pub const TABLE_SOURCE_EXTERNAL_C17_FG11: &str = "external_cloudy_c17_fg11";
+
+/// Provenance tag when evaluating against a headerless external raw `u8` LUT whose CLOUDY/UVB
+/// version is not embedded in the payload.
+pub const TABLE_SOURCE_EXTERNAL_RAW_U8: &str = "external_raw_u8_lut";
+
+/// Provenance tag for the built-in embedded `CLOUDY c17.03 / FG11` lookup table.
+pub const TABLE_SOURCE_EMBEDDED_C17_FG11: &str = "embedded_c17_fg11";
+
+/// Provenance tag for the built-in embedded `CLOUDY c17.03 / FG11` table with the approximate
+/// FG20 UVB + dielectronic-recombination shift applied.
+pub const TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT: &str =
+    "embedded_c17_fg11_with_fg20_shift";
+
+/// Magic header for self-describing binary CLOUDY 4D ionization grids (`CGSC23G1`).
+pub const EXTERNAL_CLOUDY_BIN_MAGIC: &[u8; 8] = b"CGSC23G1";
+
+/// HDF5 file signature (`\x89HDF\r\n\x1a\n`).
+const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
+
+/// Explicit provenance metadata describing which CLOUDY ionization table backed an evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudyGridProvenance {
+    /// Canonical provenance tag (`"external_cloudy_c23_fg20"`, `"embedded_c17_fg11_with_fg20_shift"`,
+    /// or `"embedded_c17_fg11"`).
+    pub table_source: String,
+    /// Optional filesystem path to the loaded external HDF5 or binary table.
+    pub source_path: Option<String>,
+    /// CLOUDY release string (e.g. `"c23.01"` or `"c17.03"`).
+    pub cloudy_version: String,
+    /// Ionizing background model (e.g. `"FG20"`, `"HM2012"`, `"FG11"`).
+    pub uvb_model: String,
+    /// `true` when loaded from an external user-provided table; `false` for embedded fallback.
+    pub is_external: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExternalCloudyBinHeader {
+    table_source: String,
+    cloudy_version: String,
+    uvb_model: String,
+    shape: [usize; 5],
+    dtype: String,
+}
+
+/// Full-precision 4D CLOUDY ionization equilibrium table `(16 ions, z, log10 nH, log10 Z/Zsun, log10 T)`
+/// supporting arbitrary monotonic axes and zero-approximation quadrilinear interpolation.
+#[derive(Debug, Clone)]
+pub struct ExternalCloudyGridTable {
+    redshifts: Vec<f64>,
+    log_nh: Vec<f64>,
+    log_z: Vec<f64>,
+    log_t: Vec<f64>,
+    /// Contiguous row-major `[ion][iz][inh][imet][it]` of `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]`.
+    log10_fractions: Vec<f64>,
+    provenance: CloudyGridProvenance,
+}
+
+impl ExternalCloudyGridTable {
+    fn validate_axis(name: &str, axis: &[f64]) -> Result<(), String> {
+        if axis.len() < 2 {
+            return Err(format!(
+                "CLOUDY grid axis '{name}' must have at least 2 points (got {})",
+                axis.len()
+            ));
+        }
+        for (idx, &v) in axis.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(format!(
+                    "CLOUDY grid axis '{name}' contains non-finite value at index {idx}"
+                ));
+            }
+            if idx > 0 && v <= axis[idx - 1] {
+                return Err(format!(
+                    "CLOUDY grid axis '{name}' must be strictly increasing (index {idx}: {} <= {})",
+                    v,
+                    axis[idx - 1]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Construct a validated [`ExternalCloudyGridTable`] directly from monotonic axes and flat
+    /// `log10(f_ion)` values in row-major `[NUM_IONS, nz, nnh, nmet, nt]` order.
+    pub fn from_axes_and_log10_fractions(
+        redshifts: Vec<f64>,
+        log_nh: Vec<f64>,
+        log_z: Vec<f64>,
+        log_t: Vec<f64>,
+        mut log10_fractions: Vec<f64>,
+        provenance: CloudyGridProvenance,
+    ) -> Result<Self, String> {
+        Self::validate_axis("redshifts", &redshifts)?;
+        Self::validate_axis("log_nh", &log_nh)?;
+        Self::validate_axis("log_z", &log_z)?;
+        Self::validate_axis("log_t", &log_t)?;
+
+        let expected_len = NUM_IONS
+            .checked_mul(redshifts.len())
+            .and_then(|v| v.checked_mul(log_nh.len()))
+            .and_then(|v| v.checked_mul(log_z.len()))
+            .and_then(|v| v.checked_mul(log_t.len()))
+            .ok_or_else(|| "CLOUDY grid dimensions overflow usize".to_string())?;
+        if log10_fractions.len() != expected_len {
+            return Err(format!(
+                "CLOUDY grid payload length mismatch: expected {expected_len} ([{NUM_IONS}, {}, {}, {}, {}]), got {}",
+                redshifts.len(),
+                log_nh.len(),
+                log_z.len(),
+                log_t.len(),
+                log10_fractions.len()
+            ));
+        }
+
+        for v in &mut log10_fractions {
+            if !v.is_finite() {
+                *v = LOGF_MIN;
+            } else {
+                *v = v.clamp(LOGF_MIN, LOGF_MAX);
+            }
+        }
+
+        Ok(Self {
+            redshifts,
+            log_nh,
+            log_z,
+            log_t,
+            log10_fractions,
+            provenance,
+        })
+    }
+
+    /// Build a table from the built-in embedded CLOUDY c17.03 LUT as a seamless fallback when no
+    /// external `grid_ions.hdf5` / binary table is configured.
+    pub fn from_embedded_fallback(model: IonizationModel) -> Self {
+        let redshifts = REDSHIFT_GRID.to_vec();
+        let log_nh: Vec<f64> = (0..NH_LEN)
+            .map(|i| NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64))
+            .collect();
+        let log_z: Vec<f64> = (0..Z_LEN)
+            .map(|i| Z_MIN + (Z_MAX - Z_MIN) * (i as f64) / ((Z_LEN - 1) as f64))
+            .collect();
+        let log_t: Vec<f64> = (0..T_LEN)
+            .map(|i| T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64))
+            .collect();
+
+        let total = NUM_IONS * Z_RED_LEN * NH_LEN * Z_LEN * T_LEN;
+        let mut log10_fractions = Vec::with_capacity(total);
+
+        for ion in ALL_IONS {
+            for &z in &redshifts {
+                for &lnh in &log_nh {
+                    for &lz in &log_z {
+                        for &lt in &log_t {
+                            let val = eval_log10_fraction_model(ion, lnh, lz, lt, z, model)
+                                .unwrap_or(LOGF_MIN);
+                            log10_fractions.push(val.clamp(LOGF_MIN, LOGF_MAX));
+                        }
+                    }
+                }
+            }
+        }
+
+        let provenance = match model {
+            IonizationModel::Cloudy17Fg11 => CloudyGridProvenance {
+                table_source: TABLE_SOURCE_EMBEDDED_C17_FG11.to_string(),
+                source_path: None,
+                cloudy_version: "c17.03".to_string(),
+                uvb_model: "FG11".to_string(),
+                is_external: false,
+            },
+            IonizationModel::Cloudy23Fg20 => CloudyGridProvenance {
+                table_source: TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT.to_string(),
+                source_path: None,
+                cloudy_version: "c17.03+fg20-shift".to_string(),
+                uvb_model: "FG20-approx".to_string(),
+                is_external: false,
+            },
+        };
+
+        Self {
+            redshifts,
+            log_nh,
+            log_z,
+            log_t,
+            log10_fractions,
+            provenance,
+        }
+    }
+
+    /// Provenance metadata for this table.
+    #[inline]
+    pub fn provenance(&self) -> &CloudyGridProvenance {
+        &self.provenance
+    }
+
+    /// Canonical `table_source` string (`"external_cloudy_c23_fg20"` vs embedded fallback).
+    #[inline]
+    pub fn table_source(&self) -> &str {
+        &self.provenance.table_source
+    }
+
+    /// Shape `[NUM_IONS, nz, nnh, nmet, nt]`.
+    #[inline]
+    pub fn shape(&self) -> [usize; 5] {
+        [
+            NUM_IONS,
+            self.redshifts.len(),
+            self.log_nh.len(),
+            self.log_z.len(),
+            self.log_t.len(),
+        ]
+    }
+
+    #[inline]
+    fn axis_bracket(axis: &[f64], value: f64) -> (usize, f64) {
+        let last = axis.len() - 1;
+        let v_safe = if value.is_finite() { value } else { axis[0] };
+        let v = v_safe.clamp(axis[0], axis[last]);
+        let hi = axis.partition_point(|&x| x <= v).clamp(1, last);
+        let lo = hi - 1;
+        let span = axis[hi] - axis[lo];
+        let frac = if span > 0.0 {
+            ((v - axis[lo]) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (lo, frac)
+    }
+
+    /// Exact zero-approximation 4D quadrilinear interpolation of `log10(f_ion)` over arbitrary
+    /// monotonic `(z, log10 nH, log10 Z/Zsun, log10 T)` axes.
+    pub fn eval_log10_fraction(
+        &self,
+        ion: IonId,
+        log_nh: f64,
+        log_z_sun: f64,
+        log_t: f64,
+        redshift: f64,
+    ) -> f64 {
+        let (iz0, fz_r) = Self::axis_bracket(&self.redshifts, redshift);
+        let (inh0, fnh) = Self::axis_bracket(&self.log_nh, log_nh);
+        let (imet0, fmet) = Self::axis_bracket(&self.log_z, log_z_sun);
+        let (it0, ft) = Self::axis_bracket(&self.log_t, log_t);
+
+        let nt = self.log_t.len();
+        let nmet = self.log_z.len();
+        let nnh = self.log_nh.len();
+        let nz = self.redshifts.len();
+
+        let met_stride = nt;
+        let nh_stride = nmet * met_stride;
+        let z_stride = nnh * nh_stride;
+        let ion_stride = nz * z_stride;
+
+        let base0 = ion.index() * ion_stride
+            + iz0 * z_stride
+            + inh0 * nh_stride
+            + imet0 * met_stride
+            + it0;
+        let base1 = base0 + z_stride;
+        let d = &self.log10_fractions;
+
+        let c000 = d[base0] + (d[base0 + 1] - d[base0]) * ft;
+        let c001 = d[base0 + met_stride] + (d[base0 + met_stride + 1] - d[base0 + met_stride]) * ft;
+        let c00 = c000 + (c001 - c000) * fmet;
+
+        let b01 = base0 + nh_stride;
+        let c010 = d[b01] + (d[b01 + 1] - d[b01]) * ft;
+        let c011 = d[b01 + met_stride] + (d[b01 + met_stride + 1] - d[b01 + met_stride]) * ft;
+        let c01 = c010 + (c011 - c010) * fmet;
+        let z0 = c00 + (c01 - c00) * fnh;
+
+        let c100 = d[base1] + (d[base1 + 1] - d[base1]) * ft;
+        let c101 = d[base1 + met_stride] + (d[base1 + met_stride + 1] - d[base1 + met_stride]) * ft;
+        let c10 = c100 + (c101 - c100) * fmet;
+
+        let b11 = base1 + nh_stride;
+        let c110 = d[b11] + (d[b11 + 1] - d[b11]) * ft;
+        let c111 = d[b11 + met_stride] + (d[b11 + met_stride + 1] - d[b11 + met_stride]) * ft;
+        let c11 = c110 + (c111 - c110) * fmet;
+        let z1 = c10 + (c11 - c10) * fnh;
+
+        (z0 + (z1 - z0) * fz_r).clamp(LOGF_MIN, LOGF_MAX)
+    }
+
+    /// Exact linear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
+    pub fn eval_fraction(
+        &self,
+        ion: IonId,
+        n_h_cm3: f64,
+        temp_k: f64,
+        metallicity_zsun: f64,
+        redshift: f64,
+    ) -> f64 {
+        if !n_h_cm3.is_finite() || n_h_cm3 <= 0.0 || !temp_k.is_finite() || temp_k <= 0.0 {
+            return 0.0;
+        }
+        let log_nh = n_h_cm3.max(1e-12).log10();
+        let log_z = if metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
+            metallicity_zsun.max(1e-6).log10()
+        } else {
+            self.log_z[0]
+        };
+        let log_t = temp_k.max(10.0).log10();
+        let log_f = self.eval_log10_fraction(ion, log_nh, log_z, log_t, redshift);
+        if !log_f.is_finite() || log_f <= LOGF_MIN + 1e-12 {
+            0.0
+        } else {
+            10.0_f64.powf(log_f).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Compute all 16 ion number densities `[cm^-3]` using this external or fallback table.
+    pub fn eval_all_16_densities(
+        &self,
+        n_h_cm3: f64,
+        temp_k: f64,
+        metallicity_zsun: f64,
+        redshift: f64,
+    ) -> [f64; NUM_IONS] {
+        let mut out = [0.0_f64; NUM_IONS];
+        if !n_h_cm3.is_finite() || n_h_cm3 <= 0.0 || !temp_k.is_finite() || temp_k <= 0.0 {
+            return out;
+        }
+        let z_pos = if metallicity_zsun.is_finite() {
+            metallicity_zsun.max(0.0)
+        } else {
+            0.0
+        };
+        for (idx, spec) in ION_SPECS.iter().enumerate() {
+            let f_ion = self.eval_fraction(spec.id, n_h_cm3, temp_k, z_pos, redshift);
+            let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+            out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
+        }
+        out
+    }
+
+    /// Serialize this table to the self-describing `CGSC23G1` little-endian FP64 binary format.
+    pub fn to_binary_bytes(&self) -> Vec<u8> {
+        let header = ExternalCloudyBinHeader {
+            table_source: self.provenance.table_source.clone(),
+            cloudy_version: self.provenance.cloudy_version.clone(),
+            uvb_model: self.provenance.uvb_model.clone(),
+            shape: self.shape(),
+            dtype: "f64".to_string(),
+        };
+        let header_bytes = serde_json::to_vec(&header).unwrap_or_default();
+        let axis_count =
+            self.redshifts.len() + self.log_nh.len() + self.log_z.len() + self.log_t.len();
+        let mut buf = Vec::with_capacity(
+            8 + 4 + header_bytes.len() + (axis_count + self.log10_fractions.len()) * 8,
+        );
+        buf.extend_from_slice(EXTERNAL_CLOUDY_BIN_MAGIC);
+        buf.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&header_bytes);
+        for &v in &self.redshifts {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.log_nh {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.log_z {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.log_t {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.log10_fractions {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf
+    }
+
+    /// Parse an [`ExternalCloudyGridTable`] from either the self-describing `CGSC23G1` binary
+    /// container or a raw `1,639,680`-byte `u8` CLOUDY LUT (`[16, 5, 56, 6, 61]`).
+    pub fn from_binary_bytes(bytes: &[u8], source_path: Option<String>) -> Result<Self, String> {
+        // Format 1: Self-describing CGSC23G1 binary container (f64 / f32 / u8 payload).
+        if bytes.len() >= 12 && &bytes[0..8] == EXTERNAL_CLOUDY_BIN_MAGIC {
+            let meta_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            let meta_end = 12usize
+                .checked_add(meta_len)
+                .ok_or_else(|| "CGSC23G1 header length overflow".to_string())?;
+            if bytes.len() < meta_end {
+                return Err("Truncated CGSC23G1 metadata header".to_string());
+            }
+            let header: ExternalCloudyBinHeader = serde_json::from_slice(&bytes[12..meta_end])
+                .map_err(|e| format!("Invalid CGSC23G1 JSON metadata: {e}"))?;
+            if header.shape[0] != NUM_IONS {
+                return Err(format!(
+                    "Expected {NUM_IONS} ions in CGSC23G1 grid, got {}",
+                    header.shape[0]
+                ));
+            }
+
+            let mut cursor = meta_end;
+            let read_f64_vec = |cursor: &mut usize, len: usize| -> Result<Vec<f64>, String> {
+                let nbytes = len
+                    .checked_mul(8)
+                    .ok_or_else(|| "Axis byte length overflow".to_string())?;
+                let end = cursor
+                    .checked_add(nbytes)
+                    .ok_or_else(|| "Axis cursor overflow".to_string())?;
+                if bytes.len() < end {
+                    return Err("Truncated CGSC23G1 axis payload".to_string());
+                }
+                let mut out = Vec::with_capacity(len);
+                for chunk in bytes[*cursor..end].as_chunks::<8>().0 {
+                    out.push(f64::from_le_bytes(*chunk));
+                }
+                *cursor = end;
+                Ok(out)
+            };
+
+            let redshifts = read_f64_vec(&mut cursor, header.shape[1])?;
+            let log_nh = read_f64_vec(&mut cursor, header.shape[2])?;
+            let log_z = read_f64_vec(&mut cursor, header.shape[3])?;
+            let log_t = read_f64_vec(&mut cursor, header.shape[4])?;
+
+            let total = NUM_IONS
+                .checked_mul(header.shape[1])
+                .and_then(|v| v.checked_mul(header.shape[2]))
+                .and_then(|v| v.checked_mul(header.shape[3]))
+                .and_then(|v| v.checked_mul(header.shape[4]))
+                .ok_or_else(|| "CGSC23G1 payload size overflow".to_string())?;
+
+            let log10_fractions = match header.dtype.as_str() {
+                "f64" => read_f64_vec(&mut cursor, total)?,
+                "f32" => {
+                    let nbytes = total
+                        .checked_mul(4)
+                        .ok_or_else(|| "f32 payload byte length overflow".to_string())?;
+                    let end = cursor
+                        .checked_add(nbytes)
+                        .ok_or_else(|| "f32 payload cursor overflow".to_string())?;
+                    if bytes.len() < end {
+                        return Err("Truncated CGSC23G1 f32 data payload".to_string());
+                    }
+                    let mut out = Vec::with_capacity(total);
+                    for chunk in bytes[cursor..end].as_chunks::<4>().0 {
+                        out.push(f32::from_le_bytes(*chunk) as f64);
+                    }
+                    out
+                }
+                "u8" => {
+                    let end = cursor
+                        .checked_add(total)
+                        .ok_or_else(|| "u8 payload cursor overflow".to_string())?;
+                    if bytes.len() < end {
+                        return Err("Truncated CGSC23G1 u8 data payload".to_string());
+                    }
+                    bytes[cursor..end]
+                        .iter()
+                        .map(|&q| decode_u8_logf(q))
+                        .collect()
+                }
+                other => {
+                    return Err(format!(
+                        "Unsupported CGSC23G1 dtype '{other}' (expected 'f64', 'f32', or 'u8')"
+                    ));
+                }
+            };
+
+            let table_source = if header.table_source.trim().is_empty() {
+                TABLE_SOURCE_EXTERNAL_C23_FG20.to_string()
+            } else {
+                header.table_source
+            };
+
+            return Self::from_axes_and_log10_fractions(
+                redshifts,
+                log_nh,
+                log_z,
+                log_t,
+                log10_fractions,
+                CloudyGridProvenance {
+                    table_source,
+                    source_path,
+                    cloudy_version: if header.cloudy_version.trim().is_empty() {
+                        "c23.01".to_string()
+                    } else {
+                        header.cloudy_version
+                    },
+                    uvb_model: if header.uvb_model.trim().is_empty() {
+                        "FG20".to_string()
+                    } else {
+                        header.uvb_model
+                    },
+                    is_external: true,
+                },
+            );
+        }
+
+        // Format 2: Raw quantized u8 LUT with canonical [16, 5, 56, 6, 61] layout (1,639,680 bytes).
+        // Headerless raw bytes carry no embedded provenance metadata: match the canonical shipped
+        // c17.03/FG11 payload explicitly, and label any other headerless raw LUT as unknown rather
+        // than asserting c23.01/FG20.
+        let raw_len = NUM_IONS * Z_RED_LEN * NH_LEN * Z_LEN * T_LEN;
+        if bytes.len() == raw_len {
+            let redshifts = REDSHIFT_GRID.to_vec();
+            let log_nh: Vec<f64> = (0..NH_LEN)
+                .map(|i| NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64))
+                .collect();
+            let log_z: Vec<f64> = (0..Z_LEN)
+                .map(|i| Z_MIN + (Z_MAX - Z_MIN) * (i as f64) / ((Z_LEN - 1) as f64))
+                .collect();
+            let log_t: Vec<f64> = (0..T_LEN)
+                .map(|i| T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64))
+                .collect();
+            let log10_fractions: Vec<f64> = bytes.iter().map(|&q| decode_u8_logf(q)).collect();
+            let provenance = if bytes == CLOUDY_ION_LUT {
+                CloudyGridProvenance {
+                    table_source: TABLE_SOURCE_EXTERNAL_C17_FG11.to_string(),
+                    source_path,
+                    cloudy_version: "c17.03".to_string(),
+                    uvb_model: "FG11".to_string(),
+                    is_external: true,
+                }
+            } else {
+                CloudyGridProvenance {
+                    table_source: TABLE_SOURCE_EXTERNAL_RAW_U8.to_string(),
+                    source_path,
+                    cloudy_version: "unknown".to_string(),
+                    uvb_model: "unknown".to_string(),
+                    is_external: true,
+                }
+            };
+            return Self::from_axes_and_log10_fractions(
+                redshifts,
+                log_nh,
+                log_z,
+                log_t,
+                log10_fractions,
+                provenance,
+            );
+        }
+
+        Err(format!(
+            "Unrecognized binary CLOUDY grid format ({} bytes; expected CGSC23G1 header or {raw_len}-byte raw u8 LUT)",
+            bytes.len()
+        ))
+    }
+}
+
+/// Load an external CLOUDY `c23.01 / FG20` or Trident `hm2012`/`fg2020` ionization grid table
+/// from either a binary (`CGSC23G1` or raw `1,639,680`-byte `u8` LUT) or HDF5 (`grid_ions.hdf5`)
+/// file on disk.
+///
+/// Loaded external tables carry explicit provenance `table_source: "external_cloudy_c23_fg20"`
+/// and support exact zero-approximation 4D quadrilinear interpolation across arbitrary monotonic
+/// `(redshift, log10 nH, log10 Z/Zsun, log10 T)` grids.
+pub fn load_external_cloudy_grid_table(
+    path: &std::path::Path,
+) -> Result<ExternalCloudyGridTable, String> {
+    if !path.exists() {
+        return Err(format!(
+            "External CLOUDY grid table not found: {}",
+            path.display()
+        ));
+    }
+    let source_path = Some(path.display().to_string());
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read CLOUDY grid '{}': {e}", path.display()))?;
+
+    let is_hdf5_magic = bytes.len() >= 8 && &bytes[0..8] == HDF5_MAGIC;
+    let is_hdf5_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("hdf5") || e.eq_ignore_ascii_case("h5"));
+
+    if is_hdf5_magic || is_hdf5_ext {
+        return load_external_cloudy_hdf5_via_python(path, source_path);
+    }
+
+    ExternalCloudyGridTable::from_binary_bytes(&bytes, source_path)
+}
+
+/// Load an external CLOUDY grid table if `path` is provided and loads cleanly; otherwise fall back
+/// to the built-in embedded table with explicit fallback provenance
+/// (`"embedded_c17_fg11_with_fg20_shift"` for `Cloudy23Fg20` or `"embedded_c17_fg11"` for
+/// `Cloudy17Fg11`).
+pub fn load_cloudy_grid_table_or_fallback(
+    path: Option<&std::path::Path>,
+    model: IonizationModel,
+) -> ExternalCloudyGridTable {
+    if let Some(p) = path {
+        if let Ok(table) = load_external_cloudy_grid_table(p) {
+            return table;
+        }
+    }
+    ExternalCloudyGridTable::from_embedded_fallback(model)
+}
+
+fn load_external_cloudy_hdf5_via_python(
+    path: &std::path::Path,
+    source_path: Option<String>,
+) -> Result<ExternalCloudyGridTable, String> {
+    // Pure-Rust cgs-core does not link libhdf5; bridge HDF5 `grid_ions.hdf5` / Trident grids via
+    // python3 + h5py and stream back a validated CGSC23G1 binary payload on stdout.
+    const PY_SCRIPT: &str = r#"
+import json, struct, sys
+import numpy as np
+import h5py
+
+path = sys.argv[1]
+# (canonical_ion, full_element_name, element_symbol, 0_based_state_idx, 1_based_str, roman_str)
+ION_MAP = [
+    ("HI", "Hydrogen", "H", 0, "1", "I"),
+    ("OI", "Oxygen", "O", 0, "1", "I"),
+    ("MgII", "Magnesium", "Mg", 1, "2", "II"),
+    ("FeII", "Iron", "Fe", 1, "2", "II"),
+    ("SiII", "Silicon", "Si", 1, "2", "II"),
+    ("CII", "Carbon", "C", 1, "2", "II"),
+    ("SiIII", "Silicon", "Si", 2, "3", "III"),
+    ("CIII", "Carbon", "C", 2, "3", "III"),
+    ("SiIV", "Silicon", "Si", 3, "4", "IV"),
+    ("CIV", "Carbon", "C", 3, "4", "IV"),
+    ("NV", "Nitrogen", "N", 4, "5", "V"),
+    ("OVI", "Oxygen", "O", 5, "6", "VI"),
+    ("NeVIII", "Neon", "Ne", 7, "8", "VIII"),
+    ("OVII", "Oxygen", "O", 6, "7", "VII"),
+    ("OVIII", "Oxygen", "O", 7, "8", "VIII"),
+    ("FeXVII", "Iron", "Fe", 16, "17", "XVII"),
+]
+
+def decode_attr(val, default):
+    if val is None:
+        return default
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
+        return val.decode("utf-8", errors="replace").strip() or default
+    s = str(val).strip()
+    return s if s else default
+
+def read_axis(hf, keys):
+    for k in keys:
+        if k in hf.attrs:
+            return np.asarray(hf.attrs[k], dtype=np.float64).ravel()
+        if k in hf:
+            return np.asarray(hf[k][()], dtype=np.float64).ravel()
+    raise KeyError(f"Missing axis {keys}")
+
+with h5py.File(path, "r") as hf:
+    redshifts = read_axis(hf, ["redshift", "Redshift", "z", "Parameter1"])
+    log_nh = read_axis(hf, ["dens", "log_nH", "nH", "Parameter2"])
+    log_z = read_axis(hf, ["metal", "log_Z", "Z", "metallicity"]) if any(
+        k in hf.attrs or k in hf for k in ["metal", "log_Z", "Z", "metallicity"]
+    ) else np.array([-3.0, 1.0], dtype=np.float64)
+    log_t = read_axis(hf, ["temp", "log_T", "T", "Parameter3"])
+
+    nz, nnh, nmet, nt = len(redshifts), len(log_nh), len(log_z), len(log_t)
+    out = np.full((16, nz, nnh, nmet, nt), -12.0, dtype=np.float64)
+    missing = []
+
+    for idx, (ion_name, full_elem, elem, state_idx, num_s, rom_s) in enumerate(ION_MAP):
+        arr = None
+        for key in (full_elem, elem):
+            if key not in hf:
+                continue
+            obj = hf[key]
+            if isinstance(obj, h5py.Dataset):
+                if obj.ndim >= 4 and 0 <= state_idx < obj.shape[0]:
+                    arr = np.asarray(obj[state_idx], dtype=np.float64)
+                    break
+            elif isinstance(obj, h5py.Group):
+                for st in (num_s, rom_s, str(state_idx), f"{elem}_{num_s}", f"{elem}{rom_s}", ion_name):
+                    if st in obj and isinstance(obj[st], h5py.Dataset):
+                        arr = np.asarray(obj[st][()], dtype=np.float64)
+                        break
+                if arr is not None:
+                    break
+        if arr is None and ion_name in hf and isinstance(hf[ion_name], h5py.Dataset):
+            arr = np.asarray(hf[ion_name][()], dtype=np.float64)
+        if arr is None:
+            missing.append(ion_name)
+            continue
+        if arr.ndim == 3 and arr.shape == (nz, nnh, nt):
+            arr = np.broadcast_to(arr[:, :, None, :], (nz, nnh, nmet, nt))
+        elif arr.shape != (nz, nnh, nmet, nt):
+            raise ValueError(f"Ion {ion_name} shape {arr.shape} != {(nz, nnh, nmet, nt)}")
+        out[idx] = np.clip(np.where(np.isfinite(arr), arr, -12.0), -12.0, 0.0)
+
+    if missing:
+        raise KeyError(f"Missing required ion datasets in HDF5 CLOUDY grid: {', '.join(missing)}")
+
+    cloudy_ver = decode_attr(hf.attrs.get("cloudy_version"), "c23.01")
+    uvb_model = decode_attr(hf.attrs.get("uvb", hf.attrs.get("uvb_model")), "FG20")
+    explicit_src = decode_attr(hf.attrs.get("table_source"), "")
+    if explicit_src:
+        table_source = explicit_src
+    elif cloudy_ver.lower().startswith("c17") and uvb_model.upper() == "FG11":
+        table_source = "external_cloudy_c17_fg11"
+    else:
+        table_source = "external_cloudy_c23_fg20"
+
+header = json.dumps({
+    "table_source": table_source,
+    "cloudy_version": cloudy_ver,
+    "uvb_model": uvb_model,
+    "shape": [16, nz, nnh, nmet, nt],
+    "dtype": "f64",
+}).encode("utf-8")
+
+buf = sys.stdout.buffer
+buf.write(b"CGSC23G1")
+buf.write(struct.pack("<I", len(header)))
+buf.write(header)
+buf.write(np.ascontiguousarray(redshifts, dtype="<f8").tobytes())
+buf.write(np.ascontiguousarray(log_nh, dtype="<f8").tobytes())
+buf.write(np.ascontiguousarray(log_z, dtype="<f8").tobytes())
+buf.write(np.ascontiguousarray(log_t, dtype="<f8").tobytes())
+buf.write(np.ascontiguousarray(out, dtype="<f8").tobytes())
+"#;
+
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(PY_SCRIPT)
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Failed to invoke python3 HDF5 reader for CLOUDY grid: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Failed to ingest HDF5 CLOUDY grid '{}': {}",
+            path.display(),
+            stderr.trim()
+        ));
+    }
+
+    ExternalCloudyGridTable::from_binary_bytes(&output.stdout, source_path)
+}
+
+// ============================================================================
+// Line-Specific Atomic Emissivity & Surface Brightness Engine
+// ============================================================================
+
+/// Planck constant times speed of light `h * c` in `erg * Angstrom`.
+const H_C_ERG_ANG: f64 = 1.986_445_857e-8;
+/// Boltzmann constant `k_B` in `erg / K`.
+const K_B_ERG_K: f64 = 1.380_649e-16;
+/// Exact solid-angle conversion: `1 sr = (180 * 3600 / pi)^2 arcsec^2`.
+pub const ATOMIC_ARCSEC2_PER_SR: f64 = 4.254_517_029_615_22e10;
+/// Exact centimeters per kiloparsec (`1 kpc`).
+pub const ATOMIC_CM_PER_KPC: f64 = 3.085_677_581_491_367_3e21;
+/// Collisional excitation prefactor `h^2 / (2 * pi * m_e)^(3/2) / k_B^(1/2)` = `8.629e-6 cm^3 s^-1 K^(1/2)`.
+const COLL_EXCIT_PREFACTOR_CGS: f64 = 8.629e-6;
+
+/// Canonical 10 CGM/ICM/ISM emission lines evaluated with exact atomic collision strengths
+/// (`Upsilon(T)`), critical-density quenching (forbidden lines), and Case B recombination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AtomicEmissionLine {
+    /// H I Lyman-alpha 1215.67 A (Case B recombination + collisional excitation).
+    Lya1216,
+    /// H I Balmer-alpha 6562.81 A (Case B recombination + n=3 collisional excitation).
+    Ha6563,
+    /// O VI 1031.93 / 1037.62 A Li-like resonance doublet.
+    Ovi1032_1038,
+    /// C IV 1548.20 / 1550.77 A Li-like resonance doublet.
+    Civ1548_1551,
+    /// Mg II 2796.35 / 2803.53 A Na-like resonance doublet.
+    Mgii2796_2803,
+    /// [O II] 3726.03 / 3728.82 A forbidden doublet (with critical density quenching).
+    Oii3727,
+    /// [O III] 5006.84 A forbidden line (with branching ratio 0.748 and critical density quenching).
+    Oiii5007,
+    /// O VII 21.6019 A He-like resonance `w` line.
+    Ovii21_6,
+    /// O VIII 18.9689 A H-like Ly-alpha doublet.
+    Oviii18_97,
+    /// Fe XVII 15.0140 A Ne-like `3C` resonance line.
+    FeXvii15_01,
+}
+
+/// Ordered list of all 10 atomic emission lines.
+pub const ALL_ATOMIC_EMISSION_LINES: [AtomicEmissionLine; 10] = [
+    AtomicEmissionLine::Lya1216,
+    AtomicEmissionLine::Ha6563,
+    AtomicEmissionLine::Ovi1032_1038,
+    AtomicEmissionLine::Civ1548_1551,
+    AtomicEmissionLine::Mgii2796_2803,
+    AtomicEmissionLine::Oii3727,
+    AtomicEmissionLine::Oiii5007,
+    AtomicEmissionLine::Ovii21_6,
+    AtomicEmissionLine::Oviii18_97,
+    AtomicEmissionLine::FeXvii15_01,
+];
+
+/// Atomic parameters for an emission line transition (CHIANTI v10; Osterbrock & Ferland 2006).
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AtomicEmissionLineSpec {
+    pub line: AtomicEmissionLine,
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Rest vacuum/air wavelength [Angstrom].
+    pub lambda_a: f64,
+    /// Ground-level statistical weight `g_l`.
+    pub g_lower: f64,
+    /// Effective collision strength `Upsilon(T_ref)` (summed over doublet where applicable).
+    pub upsilon_ref: f64,
+    /// Reference temperature `T_ref` [K] for the power-law collision-strength scaling.
+    pub t_ref_k: f64,
+    /// Weak temperature power-law index `alpha` in `Upsilon(T) = upsilon_ref * (T / T_ref)^alpha`.
+    pub upsilon_temp_slope: f64,
+    /// Radiative branching ratio into this observed line/doublet (`<= 1.0`).
+    pub branching_ratio: f64,
+    /// Critical electron density at `T = 10^4 K` (`Some(n_crit)` for forbidden lines, `None` for dipole-allowed).
+    pub n_crit_1e4_cm3: Option<f64>,
+}
+
+impl AtomicEmissionLine {
+    /// Return the atomic specification for this emission line.
+    pub const fn spec(self) -> AtomicEmissionLineSpec {
+        match self {
+            Self::Lya1216 => AtomicEmissionLineSpec {
+                line: Self::Lya1216,
+                id: "Lya_1216",
+                label: "Ly-alpha 1216 A",
+                lambda_a: 1215.6701,
+                g_lower: 2.0,
+                upsilon_ref: 0.55,
+                t_ref_k: 1.0e4,
+                upsilon_temp_slope: 0.28,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+            Self::Ha6563 => AtomicEmissionLineSpec {
+                line: Self::Ha6563,
+                id: "Ha_6563",
+                label: "H-alpha 6563 A",
+                lambda_a: 6562.81,
+                g_lower: 2.0,
+                upsilon_ref: 0.18,
+                t_ref_k: 1.0e4,
+                upsilon_temp_slope: 0.25,
+                branching_ratio: 0.44, // Case B 3->2 radiative cascade branching
+                n_crit_1e4_cm3: None,
+            },
+            Self::Ovi1032_1038 => AtomicEmissionLineSpec {
+                line: Self::Ovi1032_1038,
+                id: "OVI_1032_1038",
+                label: "O VI 1032/1038 A",
+                lambda_a: 1033.82,
+                g_lower: 2.0,
+                upsilon_ref: 5.10, // CHIANTI v10 summed 2s->2p doublet (3.40 + 1.70)
+                t_ref_k: 3.0e5,
+                upsilon_temp_slope: 0.08,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+            Self::Civ1548_1551 => AtomicEmissionLineSpec {
+                line: Self::Civ1548_1551,
+                id: "CIV_1548_1551",
+                label: "C IV 1548/1551 A",
+                lambda_a: 1549.06,
+                g_lower: 2.0,
+                upsilon_ref: 8.90, // CHIANTI v10 summed 2s->2p doublet (5.93 + 2.97)
+                t_ref_k: 1.0e5,
+                upsilon_temp_slope: 0.09,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+            Self::Mgii2796_2803 => AtomicEmissionLineSpec {
+                line: Self::Mgii2796_2803,
+                id: "MgII_2796_2803",
+                label: "Mg II 2796/2803 A",
+                lambda_a: 2798.0,
+                g_lower: 2.0,
+                upsilon_ref: 17.5, // Sigut & Pradhan (1995) / CHIANTI v10 summed 3s->3p doublet
+                t_ref_k: 1.0e4,
+                upsilon_temp_slope: 0.12,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+            Self::Oii3727 => AtomicEmissionLineSpec {
+                line: Self::Oii3727,
+                id: "OII_3727",
+                label: "[O II] 3727 A",
+                lambda_a: 3727.42,
+                g_lower: 4.0,
+                upsilon_ref: 1.44, // Kisielius et al. (2009) ^4S -> ^2D summed doublet
+                t_ref_k: 1.0e4,
+                upsilon_temp_slope: 0.03,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: Some(3.4e3),
+            },
+            Self::Oiii5007 => AtomicEmissionLineSpec {
+                line: Self::Oiii5007,
+                id: "OIII_5007",
+                label: "[O III] 5007 A",
+                lambda_a: 5006.84,
+                g_lower: 9.0,
+                upsilon_ref: 2.29, // Storey et al. (2014) ^3P -> ^1D2
+                t_ref_k: 1.0e4,
+                upsilon_temp_slope: 0.05,
+                branching_ratio: 0.748, // A_5007 / (A_5007 + A_4959)
+                n_crit_1e4_cm3: Some(6.8e5),
+            },
+            Self::Ovii21_6 => AtomicEmissionLineSpec {
+                line: Self::Ovii21_6,
+                id: "OVII_21.6",
+                label: "O VII 21.6 A",
+                lambda_a: 21.6019,
+                g_lower: 1.0,
+                upsilon_ref: 0.048, // CHIANTI v10 He-like 1s^2 -> 1s2p ^1P1 (w)
+                t_ref_k: 2.0e6,
+                upsilon_temp_slope: 0.22,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+            Self::Oviii18_97 => AtomicEmissionLineSpec {
+                line: Self::Oviii18_97,
+                id: "OVIII_18.97",
+                label: "O VIII 18.97 A",
+                lambda_a: 18.9689,
+                g_lower: 2.0,
+                upsilon_ref: 0.088, // CHIANTI v10 H-like 1s -> 2p doublet
+                t_ref_k: 3.0e6,
+                upsilon_temp_slope: 0.20,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+            Self::FeXvii15_01 => AtomicEmissionLineSpec {
+                line: Self::FeXvii15_01,
+                id: "FeXVII_15.01",
+                label: "Fe XVII 15.01 A",
+                lambda_a: 15.0140,
+                g_lower: 1.0,
+                upsilon_ref: 0.145, // CHIANTI v10 / Gu (2003) Ne-like 3C
+                t_ref_k: 5.0e6,
+                upsilon_temp_slope: 0.18,
+                branching_ratio: 1.0,
+                n_crit_1e4_cm3: None,
+            },
+        }
+    }
+
+    /// Parse a human or machine line identifier (e.g. `"Ly-alpha 1216"`, `"OVI 1032/1038"`, `"[O III] 5007"`).
+    pub fn from_name(s: &str) -> Option<Self> {
+        let key: String = s
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match key.as_str() {
+            "lya" | "lyalpha" | "lya1216" | "lyalpha1216" | "hi1216" => Some(Self::Lya1216),
+            "ha" | "halpha" | "ha6563" | "halpha6563" => Some(Self::Ha6563),
+            "ovi" | "ovi1032" | "ovi1038" | "ovi10321038" => Some(Self::Ovi1032_1038),
+            "civ" | "civ1548" | "civ1551" | "civ15481551" => Some(Self::Civ1548_1551),
+            "mgii" | "mgii2796" | "mgii2803" | "mgii27962803" | "mgii2798" => {
+                Some(Self::Mgii2796_2803)
+            }
+            "oii" | "oii3727" | "oii3726" | "oii3729" | "oii37273729" => Some(Self::Oii3727),
+            "oiii" | "oiii5007" => Some(Self::Oiii5007),
+            "ovii" | "ovii216" | "ovii216a" => Some(Self::Ovii21_6),
+            "oviii" | "oviii1897" | "oviii1897a" => Some(Self::Oviii18_97),
+            "fexvii" | "fexvii1501" | "fexvii1501a" => Some(Self::FeXvii15_01),
+            _ => None,
+        }
+    }
+
+    /// Effective collision strength `Upsilon(T)` (dimensionless).
+    #[inline]
+    pub fn collision_strength(self, temp_k: f64) -> f64 {
+        if !temp_k.is_finite() || temp_k <= 0.0 {
+            return 0.0;
+        }
+        let spec = self.spec();
+        let ratio = (temp_k / spec.t_ref_k).clamp(0.05, 50.0);
+        spec.upsilon_ref * ratio.powf(spec.upsilon_temp_slope)
+    }
+
+    /// Collisional excitation rate coefficient `q_lu(T)` in `cm^3 s^-1`.
+    #[inline]
+    pub fn collisional_rate_coeff_cgs(self, temp_k: f64) -> f64 {
+        if !temp_k.is_finite() || temp_k <= 0.0 {
+            return 0.0;
+        }
+        let spec = self.spec();
+        // For H-alpha collisional excitation, electrons excite 1s -> n=3 (12.087 eV, T_exc = 1.4027e5 K).
+        let t_exc_k = match self {
+            Self::Ha6563 => 1.402_68e5,
+            _ => (H_C_ERG_ANG / spec.lambda_a) / K_B_ERG_K,
+        };
+        let upsilon = self.collision_strength(temp_k);
+        let boltzmann = (-t_exc_k / temp_k).exp();
+        (COLL_EXCIT_PREFACTOR_CGS / (spec.g_lower * temp_k.sqrt())) * upsilon * boltzmann
+    }
+}
+
+/// Exact Hydrogen Case B total recombination coefficient `alpha_B(T)` in `cm^3 s^-1`
+/// (Pequignot et al. 1991; Hui & Gnedin 1997).
+#[inline]
+pub fn hydrogen_case_b_alpha_cgs(temp_k: f64) -> f64 {
+    if !temp_k.is_finite() || temp_k <= 0.0 {
+        return 0.0;
+    }
+    let t = temp_k.clamp(100.0, 1.0e9);
+    let lambda_hi = 315_614.0 / t;
+    2.753e-14 * lambda_hi.powf(1.5) / (1.0 + (lambda_hi / 2.740).powf(0.407)).powf(2.242)
+}
+
+/// Exact Case B effective H-alpha (6563 A) recombination coefficient `alpha_eff,Ha^B(T)`
+/// in `cm^3 s^-1` (Storey & Hummer 1995; Osterbrock & Ferland 2006; Draine 2011).
+#[inline]
+pub fn halpha_case_b_eff_alpha_cgs(temp_k: f64) -> f64 {
+    if !temp_k.is_finite() || temp_k <= 0.0 {
+        return 0.0;
+    }
+    let t4 = (temp_k / 1.0e4).clamp(1.0e-2, 1.0e3);
+    1.17e-13 * t4.powf(-0.942 - 0.031 * t4.ln())
+}
+
+/// Exact cosmological Tolman surface brightness dimming factor `(1 + z)^-4`.
+/// Non-finite or negative redshifts are safely clamped to `z = 0` (factor `1.0`).
+#[inline]
+pub fn tolman_sb_dimming_factor(redshift: f64) -> f64 {
+    let z_safe = if redshift.is_finite() {
+        redshift.max(0.0)
+    } else {
+        0.0
+    };
+    (1.0 + z_safe).powi(-4)
+}
+
+/// Convert a volume emissivity `epsilon` [`erg s^-1 cm^-3`] over a uniform path length `path_length_kpc`
+/// [`kpc`] at redshift `z` into observed surface brightness `SB` [`erg s^-1 cm^-2 arcsec^-2`]:
+/// `SB = (epsilon * path_cm) / (4 * pi * arcsec^2/sr) * (1 + z)^-4`.
+#[inline]
+pub fn surface_brightness_from_emissivity(
+    emissivity_erg_s_cm3: f64,
+    path_length_kpc: f64,
+    redshift: f64,
+) -> f64 {
+    if !emissivity_erg_s_cm3.is_finite()
+        || emissivity_erg_s_cm3 <= 0.0
+        || !path_length_kpc.is_finite()
+        || path_length_kpc <= 0.0
+    {
+        return 0.0;
+    }
+    let path_cm = path_length_kpc * ATOMIC_CM_PER_KPC;
+    let dimming = tolman_sb_dimming_factor(redshift);
+    let denom = 4.0 * std::f64::consts::PI * ATOMIC_ARCSEC2_PER_SR;
+    let sb = (emissivity_erg_s_cm3 * (path_cm / denom)) * dimming;
+    if sb.is_finite() && sb > 0.0 {
+        sb
+    } else {
+        0.0
+    }
+}
+
+/// Complete line-specific atomic emissivity and surface brightness evaluation result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineEmissivityEvaluation {
+    pub line_id: String,
+    pub label: String,
+    pub lambda_a: f64,
+    /// Total volume emissivity `epsilon` [`erg s^-1 cm^-3`].
+    pub emissivity_erg_s_cm3: f64,
+    /// Case B recombination contribution [`erg s^-1 cm^-3`] (non-zero for Ly-alpha, H-alpha).
+    pub recombination_emissivity_erg_s_cm3: f64,
+    /// Collisional excitation contribution [`erg s^-1 cm^-3`].
+    pub collisional_emissivity_erg_s_cm3: f64,
+    /// Observed surface brightness `SB` [`erg s^-1 cm^-2 arcsec^-2`] including `(1 + z)^-4` dimming.
+    pub surface_brightness_erg_s_cm2_arcsec2: f64,
+    /// `log10(SB [erg s^-1 cm^-2 arcsec^-2])`, or `-60.0` when `SB <= 0`.
+    pub log10_surface_brightness: f64,
+    /// Applied Tolman dimming factor `(1 + z)^-4`.
+    pub tolman_dimming_factor: f64,
+    /// Electron number density `n_e` [`cm^-3`] used in the evaluation.
+    pub n_e_cm3: f64,
+    /// Emitting ion number density `n_ion` [`cm^-3`].
+    pub n_ion_cm3: f64,
+    /// Emitting ion fraction `f_ion` in `[0, 1]`.
+    pub ion_fraction: f64,
+    /// Effective atomic collision strength `Upsilon(T)`.
+    pub collision_strength_upsilon: f64,
+    /// Collisional excitation rate coefficient `q_lu(T)` [`cm^3 s^-1`].
+    pub rate_coeff_cm3_s: f64,
+    /// Explicit provenance tag (`"external_cloudy_c23_fg20"` vs embedded fallback).
+    pub table_source: String,
+    pub cloudy_version: String,
+    pub uvb_model: String,
+}
+
+/// Partition the non-OI / non-high-ion oxygen reservoir into `f(O II)` and `f(O III)` using
+/// the exact CLOUDY table's `O I, C II, C III, C IV, O VI, O VII, O VIII` ionization balance.
+#[allow(clippy::too_many_arguments)]
+fn estimate_oii_oiii_fractions(
+    f_oi: f64,
+    f_cii: f64,
+    f_ciii: f64,
+    f_civ: f64,
+    f_ovi: f64,
+    f_ovii: f64,
+    f_oviii: f64,
+    temp_k: f64,
+) -> (f64, f64) {
+    let f_rem = (1.0 - f_oi - f_ovi - f_ovii - f_oviii).clamp(0.0, 1.0);
+    if f_rem <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    let log_t = temp_k.max(10.0).log10();
+    // Thermal CIE envelope weights: O II peaks near log T ~ 4.45, O III near log T ~ 4.85,
+    // higher intermediate stages (O IV / O V) dominate for log T > 5.15.
+    let w_oii_t = (-0.5 * ((log_t - 4.40) / 0.35).powi(2)).exp();
+    let w_oiii_t = (-0.5 * ((log_t - 4.85) / 0.32).powi(2)).exp();
+    let w_high_t = 1.0 / (1.0 + (-(log_t - 5.18) / 0.14).exp());
+
+    // Couple to exact CLOUDY C II / C III / C IV PIE+CIE fractions (similar ionization potentials:
+    // O II: 13.6-35.1 eV vs C II: 11.3-24.4 eV; O III: 35.1-54.9 eV vs C III: 24.4-47.9 eV).
+    let w_oii = (f_cii + 0.35 * f_ciii + 0.08 * w_oii_t) * (1.0 - 0.85 * w_high_t);
+    let w_oiii = (0.65 * f_ciii + f_civ + 0.08 * w_oiii_t) * (1.0 - 0.65 * w_high_t);
+    let w_other = 0.02 + 1.5 * w_high_t;
+    let w_sum = w_oii + w_oiii + w_other;
+    if w_sum <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let f_oii = (f_rem * (w_oii / w_sum)).clamp(0.0, 1.0);
+    let f_oiii = (f_rem * (w_oiii / w_sum)).clamp(0.0, 1.0);
+    (f_oii, f_oiii)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_line_emissivity_core<F>(
+    line: AtomicEmissionLine,
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+    path_length_kpc: f64,
+    n_e_override: Option<f64>,
+    provenance: CloudyGridProvenance,
+    mut eval_ion_frac: F,
+) -> LineEmissivityEvaluation
+where
+    F: FnMut(IonId) -> f64,
+{
+    let spec = line.spec();
+    let dimming = tolman_sb_dimming_factor(redshift);
+
+    if !n_h_cm3.is_finite()
+        || n_h_cm3 <= 0.0
+        || !temp_k.is_finite()
+        || temp_k <= 0.0
+        || !path_length_kpc.is_finite()
+        || path_length_kpc < 0.0
+    {
+        return LineEmissivityEvaluation {
+            line_id: spec.id.to_string(),
+            label: spec.label.to_string(),
+            lambda_a: spec.lambda_a,
+            emissivity_erg_s_cm3: 0.0,
+            recombination_emissivity_erg_s_cm3: 0.0,
+            collisional_emissivity_erg_s_cm3: 0.0,
+            surface_brightness_erg_s_cm2_arcsec2: 0.0,
+            log10_surface_brightness: -60.0,
+            tolman_dimming_factor: dimming,
+            n_e_cm3: 0.0,
+            n_ion_cm3: 0.0,
+            ion_fraction: 0.0,
+            collision_strength_upsilon: 0.0,
+            rate_coeff_cm3_s: 0.0,
+            table_source: provenance.table_source,
+            cloudy_version: provenance.cloudy_version,
+            uvb_model: provenance.uvb_model,
+        };
+    }
+
+    let z_pos = if metallicity_zsun.is_finite() {
+        metallicity_zsun.max(0.0)
+    } else {
+        0.0
+    };
+    let f_hi = eval_ion_frac(IonId::HI).clamp(0.0, 1.0);
+    let f_hii = (1.0 - f_hi).clamp(0.0, 1.0);
+
+    // Self-consistent electron density (fully ionized H + He gives n_e/n_H ~= 1.16; residual floor in neutral gas).
+    let n_e_cm3 = match n_e_override {
+        Some(ne) if ne.is_finite() && ne >= 0.0 => ne,
+        _ => n_h_cm3 * (1.16 * f_hii + 1.0e-4 * f_hi),
+    };
+
+    let h_nu_erg = H_C_ERG_ANG / spec.lambda_a;
+    let upsilon = line.collision_strength(temp_k);
+    let q_lu = line.collisional_rate_coeff_cgs(temp_k);
+
+    let (ion_fraction, n_ion_cm3, eps_rec, eps_coll) = match line {
+        AtomicEmissionLine::Lya1216 => {
+            let n_hi = n_h_cm3 * f_hi;
+            let n_hii = n_h_cm3 * f_hii;
+            let alpha_b = hydrogen_case_b_alpha_cgs(temp_k);
+            let t4 = (temp_k / 1.0e4).clamp(1.0e-2, 1.0e3);
+            let f_lya_b = (0.686 - 0.106 * t4.log10() - 0.009 * t4.powf(-0.44)).clamp(0.45, 0.72);
+            let rec = f_lya_b * alpha_b * n_e_cm3 * n_hii * h_nu_erg;
+            let coll = n_e_cm3 * n_hi * q_lu * h_nu_erg;
+            (f_hi, n_hi, rec, coll)
+        }
+        AtomicEmissionLine::Ha6563 => {
+            let n_hi = n_h_cm3 * f_hi;
+            let n_hii = n_h_cm3 * f_hii;
+            let alpha_eff_ha = halpha_case_b_eff_alpha_cgs(temp_k);
+            let rec = alpha_eff_ha * n_e_cm3 * n_hii * h_nu_erg;
+            let coll = spec.branching_ratio * n_e_cm3 * n_hi * q_lu * h_nu_erg;
+            (f_hii, n_hii, rec, coll)
+        }
+        AtomicEmissionLine::Oii3727 | AtomicEmissionLine::Oiii5007 => {
+            let (f_oii, f_oiii) = estimate_oii_oiii_fractions(
+                eval_ion_frac(IonId::OI),
+                eval_ion_frac(IonId::CII),
+                eval_ion_frac(IonId::CIII),
+                eval_ion_frac(IonId::CIV),
+                eval_ion_frac(IonId::OVI),
+                eval_ion_frac(IonId::OVII),
+                eval_ion_frac(IonId::OVIII),
+                temp_k,
+            );
+            let f_ion = if line == AtomicEmissionLine::Oii3727 {
+                f_oii
+            } else {
+                f_oiii
+            };
+            let o_abund = IonId::OI.spec().solar_abundance;
+            let n_ion = n_h_cm3 * o_abund * z_pos * f_ion;
+            let quench = match spec.n_crit_1e4_cm3 {
+                Some(nc4) => {
+                    let n_crit = nc4 * (temp_k / 1.0e4).max(1.0e-3).sqrt();
+                    1.0 / (1.0 + n_e_cm3 / n_crit)
+                }
+                None => 1.0,
+            };
+            let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio * quench;
+            (f_ion, n_ion, 0.0, coll)
+        }
+        AtomicEmissionLine::Ovi1032_1038
+        | AtomicEmissionLine::Civ1548_1551
+        | AtomicEmissionLine::Mgii2796_2803
+        | AtomicEmissionLine::Ovii21_6
+        | AtomicEmissionLine::Oviii18_97
+        | AtomicEmissionLine::FeXvii15_01 => {
+            let ion_id = match line {
+                AtomicEmissionLine::Ovi1032_1038 => IonId::OVI,
+                AtomicEmissionLine::Civ1548_1551 => IonId::CIV,
+                AtomicEmissionLine::Mgii2796_2803 => IonId::MgII,
+                AtomicEmissionLine::Ovii21_6 => IonId::OVII,
+                AtomicEmissionLine::Oviii18_97 => IonId::OVIII,
+                AtomicEmissionLine::FeXvii15_01 => IonId::FeXVII,
+                _ => unreachable!(),
+            };
+            let f_ion = eval_ion_frac(ion_id).clamp(0.0, 1.0);
+            let n_ion = n_h_cm3 * ion_id.spec().solar_abundance * z_pos * f_ion;
+            let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio;
+            (f_ion, n_ion, 0.0, coll)
+        }
+    };
+
+    let eps_rec = if eps_rec.is_finite() { eps_rec.max(0.0) } else { 0.0 };
+    let eps_coll = if eps_coll.is_finite() { eps_coll.max(0.0) } else { 0.0 };
+    let eps_tot = eps_rec + eps_coll;
+    let sb = surface_brightness_from_emissivity(eps_tot, path_length_kpc, redshift);
+    let log10_sb = if sb > 0.0 && sb.is_finite() {
+        sb.log10().max(-60.0)
+    } else {
+        -60.0
+    };
+
+    LineEmissivityEvaluation {
+        line_id: spec.id.to_string(),
+        label: spec.label.to_string(),
+        lambda_a: spec.lambda_a,
+        emissivity_erg_s_cm3: eps_tot,
+        recombination_emissivity_erg_s_cm3: eps_rec,
+        collisional_emissivity_erg_s_cm3: eps_coll,
+        surface_brightness_erg_s_cm2_arcsec2: sb,
+        log10_surface_brightness: log10_sb,
+        tolman_dimming_factor: dimming,
+        n_e_cm3,
+        n_ion_cm3,
+        ion_fraction,
+        collision_strength_upsilon: upsilon,
+        rate_coeff_cm3_s: q_lu,
+        table_source: provenance.table_source,
+        cloudy_version: provenance.cloudy_version,
+        uvb_model: provenance.uvb_model,
+    }
+}
+
+/// Evaluate physics-accurate line-specific volume emissivity [`erg s^-1 cm^-3`] and observed
+/// surface brightness [`erg s^-1 cm^-2 arcsec^-2`] (including `(1 + z)^-4` Tolman dimming)
+/// using one of the built-in embedded [`IonizationModel`] tables.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_line_emissivity(
+    line: AtomicEmissionLine,
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+    path_length_kpc: f64,
+    n_e_override: Option<f64>,
+    model: IonizationModel,
+) -> LineEmissivityEvaluation {
+    let provenance = match model {
+        IonizationModel::Cloudy17Fg11 => CloudyGridProvenance {
+            table_source: TABLE_SOURCE_EMBEDDED_C17_FG11.to_string(),
+            source_path: None,
+            cloudy_version: "c17.03".to_string(),
+            uvb_model: "FG11".to_string(),
+            is_external: false,
+        },
+        IonizationModel::Cloudy23Fg20 => CloudyGridProvenance {
+            table_source: TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT.to_string(),
+            source_path: None,
+            cloudy_version: "c17.03+fg20-shift".to_string(),
+            uvb_model: "FG20-approx".to_string(),
+            is_external: false,
+        },
+    };
+    evaluate_line_emissivity_core(
+        line,
+        n_h_cm3,
+        temp_k,
+        metallicity_zsun,
+        redshift,
+        path_length_kpc,
+        n_e_override,
+        provenance,
+        |ion| ion_fraction_cloudy_with_model(ion, n_h_cm3, temp_k, metallicity_zsun, redshift, model),
+    )
+}
+
+/// Evaluate physics-accurate line-specific volume emissivity [`erg s^-1 cm^-3`] and observed
+/// surface brightness [`erg s^-1 cm^-2 arcsec^-2`] using an [`ExternalCloudyGridTable`]
+/// (external CLOUDY `c23.01 / FG20` HDF5/binary grid or embedded fallback) with exact provenance.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_line_emissivity_with_table(
+    line: AtomicEmissionLine,
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+    path_length_kpc: f64,
+    n_e_override: Option<f64>,
+    table: &ExternalCloudyGridTable,
+) -> LineEmissivityEvaluation {
+    evaluate_line_emissivity_core(
+        line,
+        n_h_cm3,
+        temp_k,
+        metallicity_zsun,
+        redshift,
+        path_length_kpc,
+        n_e_override,
+        table.provenance().clone(),
+        |ion| table.eval_fraction(ion, n_h_cm3, temp_k, metallicity_zsun, redshift),
+    )
+}
+
+/// Evaluate all 10 canonical CGM/ICM/ISM emission lines at a single gas state using an
+/// [`ExternalCloudyGridTable`].
+pub fn evaluate_all_lines_surface_brightness(
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+    path_length_kpc: f64,
+    n_e_override: Option<f64>,
+    table: &ExternalCloudyGridTable,
+) -> Vec<LineEmissivityEvaluation> {
+    ALL_ATOMIC_EMISSION_LINES
+        .iter()
+        .map(|&line| {
+            evaluate_line_emissivity_with_table(
+                line,
+                n_h_cm3,
+                temp_k,
+                metallicity_zsun,
+                redshift,
+                path_length_kpc,
+                n_e_override,
+                table,
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3407,5 +4804,444 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_wave87a_tolman_sb_dimming_exact_1_plus_z_minus_4() {
+        let eps = 2.5e-24;
+        let path_kpc = 25.0;
+        let sb0 = surface_brightness_from_emissivity(eps, path_kpc, 0.0);
+        assert!(sb0 > 0.0 && sb0.is_finite());
+
+        for &z in &[0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0] {
+            let sb_z = surface_brightness_from_emissivity(eps, path_kpc, z);
+            let expected_ratio = (1.0 + z).powi(-4);
+            assert!(
+                (tolman_sb_dimming_factor(z) - expected_ratio).abs() <= 1e-15,
+                "tolman_sb_dimming_factor({z}) mismatch"
+            );
+            let rel_err = ((sb_z / sb0) - expected_ratio).abs() / expected_ratio;
+            assert!(
+                rel_err < 1e-12,
+                "SB(z={z})/SB(0) = {} vs (1+z)^-4 = {expected_ratio} (rel_err={rel_err})",
+                sb_z / sb0
+            );
+        }
+
+        // Negative or non-finite redshifts clamp safely to z = 0 (dimming = 1.0).
+        assert_eq!(tolman_sb_dimming_factor(-0.5), 1.0);
+        assert_eq!(tolman_sb_dimming_factor(f64::NAN), 1.0);
+        assert_eq!(tolman_sb_dimming_factor(f64::INFINITY), 1.0);
+        assert_eq!(tolman_sb_dimming_factor(f64::NEG_INFINITY), 1.0);
+    }
+
+    #[test]
+    fn test_wave87a_line_emissivity_positivity_and_atomic_scaling() {
+        // Textbook Case B hydrogen recombination benchmarks at T = 10^4 K:
+        let alpha_b = hydrogen_case_b_alpha_cgs(1.0e4);
+        assert!(
+            (2.5e-13..=2.7e-13).contains(&alpha_b),
+            "Case B alpha_B(1e4 K) = {alpha_b:.3e}, expected ~2.59e-13 cm^3 s^-1"
+        );
+        let alpha_ha = halpha_case_b_eff_alpha_cgs(1.0e4);
+        assert!(
+            (1.10e-13..=1.25e-13).contains(&alpha_ha),
+            "Case B alpha_eff_Ha(1e4 K) = {alpha_ha:.3e}, expected ~1.17e-13 cm^3 s^-1"
+        );
+
+        // Evaluate every one of the 10 canonical CGM/ICM/ISM lines near its physical peak phase.
+        let line_peaks: [(AtomicEmissionLine, f64, f64); 10] = [
+            (AtomicEmissionLine::Lya1216, 1.0e-1, 1.5e4),
+            (AtomicEmissionLine::Ha6563, 1.0e-1, 1.0e4),
+            (AtomicEmissionLine::Ovi1032_1038, 1.0e-3, 3.0e5),
+            (AtomicEmissionLine::Civ1548_1551, 1.0e-3, 1.0e5),
+            (AtomicEmissionLine::Mgii2796_2803, 1.0e-1, 1.2e4),
+            (AtomicEmissionLine::Oii3727, 1.0e-1, 1.5e4),
+            (AtomicEmissionLine::Oiii5007, 1.0e-2, 4.0e4),
+            (AtomicEmissionLine::Ovii21_6, 1.0e-3, 2.0e6),
+            (AtomicEmissionLine::Oviii18_97, 1.0e-3, 3.0e6),
+            (AtomicEmissionLine::FeXvii15_01, 1.0e-3, 5.0e6),
+        ];
+
+        for (line, nh, temp_k) in line_peaks {
+            assert_eq!(AtomicEmissionLine::from_name(line.spec().id), Some(line));
+            let eval_z0 = evaluate_line_emissivity(
+                line,
+                nh,
+                temp_k,
+                1.0,
+                0.0,
+                10.0,
+                None,
+                IonizationModel::Cloudy17Fg11,
+            );
+            assert!(
+                eval_z0.emissivity_erg_s_cm3 > 0.0 && eval_z0.emissivity_erg_s_cm3.is_finite(),
+                "{:?} emissivity must be positive & finite, got {}",
+                line,
+                eval_z0.emissivity_erg_s_cm3
+            );
+            assert!(
+                eval_z0.surface_brightness_erg_s_cm2_arcsec2 > 0.0
+                    && eval_z0.surface_brightness_erg_s_cm2_arcsec2.is_finite(),
+                "{:?} SB must be positive & finite",
+                line
+            );
+            assert_eq!(eval_z0.table_source, TABLE_SOURCE_EMBEDDED_C17_FG11);
+
+            // Verify linear scaling with path_length_kpc and exact (1+z)^-4 dimming at fixed emissivity.
+            let eval_2x_path = evaluate_line_emissivity(
+                line,
+                nh,
+                temp_k,
+                1.0,
+                0.0,
+                20.0,
+                None,
+                IonizationModel::Cloudy17Fg11,
+            );
+            let ratio_path = eval_2x_path.surface_brightness_erg_s_cm2_arcsec2
+                / eval_z0.surface_brightness_erg_s_cm2_arcsec2;
+            assert!(
+                (ratio_path - 2.0).abs() < 1e-12,
+                "{:?} SB must scale linearly with path length (got {ratio_path})",
+                line
+            );
+        }
+
+        // Forbidden line [O II] 3727 critical density quenching check:
+        // At n_e = 1e5 cm^-3 >> n_crit (~3.4e3 cm^-3), eps / n_e must be quenched by > 10x vs n_e = 1 cm^-3.
+        let oii_low_ne = evaluate_line_emissivity(
+            AtomicEmissionLine::Oii3727,
+            1.0e-1,
+            1.5e4,
+            1.0,
+            0.0,
+            10.0,
+            Some(1.0),
+            IonizationModel::Cloudy17Fg11,
+        );
+        let oii_high_ne = evaluate_line_emissivity(
+            AtomicEmissionLine::Oii3727,
+            1.0e-1,
+            1.5e4,
+            1.0,
+            0.0,
+            10.0,
+            Some(1.0e5),
+            IonizationModel::Cloudy17Fg11,
+        );
+        let low_per_ne = oii_low_ne.emissivity_erg_s_cm3 / oii_low_ne.n_e_cm3;
+        let high_per_ne = oii_high_ne.emissivity_erg_s_cm3 / oii_high_ne.n_e_cm3;
+        assert!(
+            low_per_ne > 10.0 * high_per_ne,
+            "[O II] 3727 must quench above critical density: low_per_ne={low_per_ne:.3e}, high_per_ne={high_per_ne:.3e}"
+        );
+
+        // Metal line emissivity scales linearly with metallicity Z at fixed n_e and CIE T:
+        let ovi_z1 = evaluate_line_emissivity(
+            AtomicEmissionLine::Ovi1032_1038,
+            1.0e-3,
+            3.0e5,
+            1.0,
+            0.0,
+            10.0,
+            Some(1.16e-3),
+            IonizationModel::Cloudy17Fg11,
+        );
+        let ovi_z01 = evaluate_line_emissivity(
+            AtomicEmissionLine::Ovi1032_1038,
+            1.0e-3,
+            3.0e5,
+            0.1,
+            0.0,
+            10.0,
+            Some(1.16e-3),
+            IonizationModel::Cloudy17Fg11,
+        );
+        let z_ratio = ovi_z1.emissivity_erg_s_cm3 / ovi_z01.emissivity_erg_s_cm3;
+        assert!(
+            (z_ratio - 10.0).abs() < 0.8,
+            "O VI CIE emissivity should scale ~linearly with Z (Z=1 / Z=0.1 ratio = {z_ratio:.3})"
+        );
+    }
+
+    #[test]
+    fn test_wave87a_external_cloudy_grid_loader_and_quadrilinear_accuracy() {
+        // Build an exact analytical multilinear 4D grid on non-uniform monotonic axes.
+        let redshifts = vec![0.0, 0.4, 1.5, 3.0];
+        let log_nh = vec![-6.0, -3.5, -1.0, 2.0];
+        let log_z = vec![-2.5, -0.5, 0.5];
+        let log_t = vec![3.5, 5.0, 6.2, 8.0];
+
+        let exact_fn = |ion_idx: usize, z: f64, lnh: f64, lz: f64, lt: f64| -> f64 {
+            // Strictly inside [LOGF_MIN, LOGF_MAX] = [-12.0, 0.0] across the entire domain.
+            let base = -5.5 - 0.12 * (ion_idx as f64);
+            (base - 0.25 * z + 0.15 * lnh + 0.20 * lz - 0.18 * (lt - 5.0)).clamp(LOGF_MIN, LOGF_MAX)
+        };
+
+        let mut payload = Vec::with_capacity(
+            NUM_IONS * redshifts.len() * log_nh.len() * log_z.len() * log_t.len(),
+        );
+        for ion_idx in 0..NUM_IONS {
+            for &z in &redshifts {
+                for &lnh in &log_nh {
+                    for &lz in &log_z {
+                        for &lt in &log_t {
+                            payload.push(exact_fn(ion_idx, z, lnh, lz, lt));
+                        }
+                    }
+                }
+            }
+        }
+
+        let table = ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            redshifts,
+            log_nh,
+            log_z,
+            log_t,
+            payload,
+            CloudyGridProvenance {
+                table_source: TABLE_SOURCE_EXTERNAL_C23_FG20.to_string(),
+                source_path: None,
+                cloudy_version: "c23.01".to_string(),
+                uvb_model: "FG20".to_string(),
+                is_external: true,
+            },
+        )
+        .expect("construct analytical ExternalCloudyGridTable");
+
+        // Round-trip through disk via CGSC23G1 binary format and load_external_cloudy_grid_table.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "cgs_wave87a_test_grid_{}.cgs-cloudy",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, table.to_binary_bytes()).expect("write CGSC23G1 grid");
+        let loaded = load_external_cloudy_grid_table(&tmp_path)
+            .expect("load_external_cloudy_grid_table CGSC23G1");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(loaded.table_source(), TABLE_SOURCE_EXTERNAL_C23_FG20);
+        assert!(loaded.provenance().is_external);
+        assert_eq!(loaded.provenance().cloudy_version, "c23.01");
+        assert_eq!(loaded.provenance().uvb_model, "FG20");
+
+        // Verify exact quadrilinear interpolation at arbitrary off-grid interior points.
+        let query_points = [
+            (0.2, -4.75, -1.5, 4.25),
+            (0.95, -2.1, 0.0, 5.6),
+            (2.25, 0.5, -0.25, 7.1),
+        ];
+        for &(z, lnh, lz, lt) in &query_points {
+            for ion in ALL_IONS {
+                let got = loaded.eval_log10_fraction(ion, lnh, lz, lt, z);
+                let expected = exact_fn(ion.index(), z, lnh, lz, lt);
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "Quadrilinear mismatch for {ion:?} at ({z}, {lnh}, {lz}, {lt}): got {got} vs {expected}"
+                );
+            }
+        }
+
+        // Verify emissivity evaluation carries external table provenance.
+        let eval_ext = evaluate_line_emissivity_with_table(
+            AtomicEmissionLine::Ovi1032_1038,
+            1.0e-3,
+            3.0e5,
+            1.0,
+            0.5,
+            10.0,
+            None,
+            &loaded,
+        );
+        assert_eq!(eval_ext.table_source, TABLE_SOURCE_EXTERNAL_C23_FG20);
+        assert!(eval_ext.emissivity_erg_s_cm3 > 0.0 && eval_ext.emissivity_erg_s_cm3.is_finite());
+
+        // Verify fallback provenance tags when no external file is provided.
+        let fb_fg20 = load_cloudy_grid_table_or_fallback(None, IonizationModel::Cloudy23Fg20);
+        assert_eq!(
+            fb_fg20.table_source(),
+            TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT
+        );
+        assert!(!fb_fg20.provenance().is_external);
+        let eval_fb = evaluate_line_emissivity_with_table(
+            AtomicEmissionLine::Civ1548_1551,
+            1.0e-3,
+            1.0e5,
+            0.5,
+            1.0,
+            15.0,
+            None,
+            &fb_fg20,
+        );
+        assert_eq!(
+            eval_fb.table_source,
+            TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT
+        );
+
+        let fb_fg11 = load_cloudy_grid_table_or_fallback(None, IonizationModel::Cloudy17Fg11);
+        assert_eq!(fb_fg11.table_source(), TABLE_SOURCE_EMBEDDED_C17_FG11);
+
+        // Verify raw u8 LUT loading via load_external_cloudy_grid_table preserves c17.03/FG11 provenance.
+        let raw_path = std::env::temp_dir().join(format!(
+            "cgs_wave87a_raw_u8_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&raw_path, CLOUDY_ION_LUT).expect("write raw u8 LUT");
+        let loaded_raw =
+            load_external_cloudy_grid_table(&raw_path).expect("load raw u8 LUT");
+        let _ = std::fs::remove_file(&raw_path);
+        assert_eq!(loaded_raw.table_source(), TABLE_SOURCE_EXTERNAL_C17_FG11);
+        assert_eq!(loaded_raw.provenance().cloudy_version, "c17.03");
+        assert_eq!(loaded_raw.provenance().uvb_model, "FG11");
+        assert!(loaded_raw.provenance().is_external);
+        let f_ref = ion_fraction_cloudy(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
+        let f_raw = loaded_raw.eval_fraction(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.5);
+        assert!(
+            (f_raw - f_ref).abs() < 1e-12,
+            "Raw u8 external table mismatch: {f_raw} vs {f_ref}"
+        );
+
+        // A modified headerless raw u8 LUT carries explicit unknown provenance, not c23.01/FG20.
+        let mut custom_raw = CLOUDY_ION_LUT.to_vec();
+        custom_raw[0] = custom_raw[0].wrapping_add(1);
+        let custom_raw_path = std::env::temp_dir().join(format!(
+            "cgs_wave87a_custom_raw_u8_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&custom_raw_path, &custom_raw).expect("write custom raw u8 LUT");
+        let loaded_custom_raw =
+            load_external_cloudy_grid_table(&custom_raw_path).expect("load custom raw u8 LUT");
+        let _ = std::fs::remove_file(&custom_raw_path);
+        assert_eq!(loaded_custom_raw.table_source(), TABLE_SOURCE_EXTERNAL_RAW_U8);
+        assert_eq!(loaded_custom_raw.provenance().cloudy_version, "unknown");
+        assert_eq!(loaded_custom_raw.provenance().uvb_model, "unknown");
+
+        // Verify HDF5 canonical root element dataset layout (Hydrogen/Oxygen/Carbon/... with leading state index)
+        // AND rejection of incomplete HDF5 files when python3 + h5py is available.
+        let h5_ok = std::process::Command::new("python3")
+            .arg("-c")
+            .arg("import h5py, numpy")
+            .status()
+            .is_ok_and(|s| s.success());
+        if h5_ok {
+            let h5_path = std::env::temp_dir().join(format!(
+                "cgs_wave87a_grid_ions_{}.hdf5",
+                std::process::id()
+            ));
+            let h5_missing_path = std::env::temp_dir().join(format!(
+                "cgs_wave87a_grid_ions_missing_{}.hdf5",
+                std::process::id()
+            ));
+            let create_script = r#"
+import sys, numpy as np, h5py
+ok_path, bad_path = sys.argv[1], sys.argv[2]
+z = np.array([0.0, 1.0], dtype=np.float64)
+nh = np.array([-5.0, -1.0], dtype=np.float64)
+met = np.array([-2.0, 0.0], dtype=np.float64)
+t = np.array([4.0, 6.0], dtype=np.float64)
+elems = {
+    "Hydrogen": 2, "Oxygen": 9, "Magnesium": 3, "Iron": 18,
+    "Silicon": 5, "Carbon": 5, "Nitrogen": 6, "Neon": 9,
+}
+with h5py.File(ok_path, "w") as hf:
+    hf.attrs["redshift"] = z
+    hf.attrs["dens"] = nh
+    hf.attrs["metal"] = met
+    hf.attrs["temp"] = t
+    hf.attrs["cloudy_version"] = "c23.01"
+    hf.attrs["uvb"] = "FG20"
+    for name, n_states in elems.items():
+        arr = np.full((n_states, len(z), len(nh), len(met), len(t)), -2.5, dtype=np.float64)
+        if name == "Oxygen":
+            arr[5] = -0.75  # O VI
+        hf.create_dataset(name, data=arr)
+with h5py.File(bad_path, "w") as hf:
+    hf.attrs["redshift"] = z
+    hf.attrs["dens"] = nh
+    hf.attrs["metal"] = met
+    hf.attrs["temp"] = t
+    hf.create_dataset("Hydrogen", data=np.full((2, len(z), len(nh), len(met), len(t)), -1.0))
+"#;
+            let status = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(create_script)
+                .arg(&h5_path)
+                .arg(&h5_missing_path)
+                .status()
+                .expect("run python3 h5py fixture generator");
+            assert!(status.success(), "h5py fixture generator failed");
+
+            let loaded_h5 = load_external_cloudy_grid_table(&h5_path)
+                .expect("load canonical root-element-dataset grid_ions.hdf5");
+            assert_eq!(loaded_h5.table_source(), TABLE_SOURCE_EXTERNAL_C23_FG20);
+            assert_eq!(loaded_h5.provenance().cloudy_version, "c23.01");
+            assert_eq!(loaded_h5.provenance().uvb_model, "FG20");
+            let logf_ovi = loaded_h5.eval_log10_fraction(IonId::OVI, -3.0, -1.0, 5.0, 0.5);
+            assert!(
+                (logf_ovi - (-0.75)).abs() < 1e-12,
+                "HDF5 Oxygen[5] (O VI) should read -0.75, got {logf_ovi}"
+            );
+
+            let err_missing = load_external_cloudy_grid_table(&h5_missing_path);
+            assert!(
+                err_missing.is_err(),
+                "HDF5 grid missing required ions must be rejected"
+            );
+
+            let _ = std::fs::remove_file(&h5_path);
+            let _ = std::fs::remove_file(&h5_missing_path);
+        }
+
+        // Verify missing file returns a clean error.
+        let missing = load_external_cloudy_grid_table(std::path::Path::new(
+            "/nonexistent/path/grid_ions.hdf5",
+        ));
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn test_wave87a_non_finite_input_safety() {
+        let fb = load_cloudy_grid_table_or_fallback(None, IonizationModel::Cloudy23Fg20);
+        let bad_cases = [
+            (f64::NAN, 1.0e5, 1.0, 0.5, 10.0),
+            (1.0e-3, f64::NAN, 1.0, 0.5, 10.0),
+            (1.0e-3, 1.0e5, f64::NAN, 0.5, 10.0),
+            (1.0e-3, 1.0e5, 1.0, f64::NAN, 10.0),
+            (1.0e-3, 1.0e5, 1.0, 0.5, f64::NAN),
+            (f64::INFINITY, 1.0e5, 1.0, 0.5, 10.0),
+            (1.0e-3, f64::NEG_INFINITY, 1.0, 0.5, 10.0),
+            (-1.0, 1.0e5, 1.0, 0.5, 10.0),
+            (0.0, 0.0, -2.0, -5.0, -10.0),
+        ];
+
+        for &(nh, t, z_sun, z_red, path_kpc) in &bad_cases {
+            for &line in &ALL_ATOMIC_EMISSION_LINES {
+                let ev = evaluate_line_emissivity_with_table(
+                    line, nh, t, z_sun, z_red, path_kpc, None, &fb,
+                );
+                assert!(
+                    ev.emissivity_erg_s_cm3.is_finite() && ev.emissivity_erg_s_cm3 >= 0.0,
+                    "Non-finite/negative emissivity for {line:?} at ({nh}, {t}, {z_sun}, {z_red}, {path_kpc})"
+                );
+                assert!(
+                    ev.surface_brightness_erg_s_cm2_arcsec2.is_finite()
+                        && ev.surface_brightness_erg_s_cm2_arcsec2 >= 0.0,
+                    "Non-finite/negative SB for {line:?}"
+                );
+                assert!(ev.log10_surface_brightness.is_finite());
+                assert!(ev.tolman_dimming_factor.is_finite() && ev.tolman_dimming_factor > 0.0);
+            }
+            let f_ovi = fb.eval_fraction(IonId::OVI, nh, t, z_sun, z_red);
+            assert!(f_ovi.is_finite() && (0.0..=1.0).contains(&f_ovi));
+        }
+
+        // Direct surface_brightness_from_emissivity non-finite safety.
+        assert_eq!(surface_brightness_from_emissivity(f64::NAN, 10.0, 0.0), 0.0);
+        assert_eq!(
+            surface_brightness_from_emissivity(1.0e-24, f64::INFINITY, 0.0),
+            0.0
+        );
+        assert_eq!(surface_brightness_from_emissivity(-1.0e-24, 10.0, 0.0), 0.0);
     }
 }

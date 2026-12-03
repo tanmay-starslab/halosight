@@ -5841,6 +5841,7 @@ const adaptiveLodState = {
 };
 let svoWireframeGroup = null;
 let syncWebGpuSvoBricksHook = null;
+let disableWebGpuHook = null;
 let disposeWebGpuHook = null;
 let resizeWebGpuOverlayHook = null;
 let attachWebGpuViewerHook = null;
@@ -5961,6 +5962,73 @@ function applyAdaptiveLod3D(msg) {
   rebuildSvoWireframe3D();
   if (typeof syncWebGpuSvoBricksHook === "function") {
     void syncWebGpuSvoBricksHook();
+  }
+}
+
+const adaptiveQualityState = {
+  deviceTier: "webgl2-desktop",
+  backend: "webgl2",
+  fallbackFromWebGpu: false,
+  fallbackReason: null,
+  targetFps: 60,
+  frameBudgetMs: 16.67,
+  raymarchSteps: 96,
+  interactiveRaymarchSteps: 53,
+  dprScale: 1.5,
+  interactiveDprScale: 1.05,
+};
+
+function applyAdaptiveQuality3D(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (typeof msg.deviceTier === "string" && msg.deviceTier) {
+    adaptiveQualityState.deviceTier = msg.deviceTier;
+  }
+  if (msg.backend === "webgpu" || msg.backend === "webgl2") {
+    adaptiveQualityState.backend = msg.backend;
+  }
+  adaptiveQualityState.fallbackFromWebGpu = Boolean(msg.fallbackFromWebGpu);
+  adaptiveQualityState.fallbackReason =
+    typeof msg.fallbackReason === "string" && msg.fallbackReason ? msg.fallbackReason : null;
+  const targetFps = Number(msg.targetFps);
+  if (targetFps === 24 || targetFps === 30 || targetFps === 60) {
+    adaptiveQualityState.targetFps = targetFps;
+  }
+  const budget = Number(msg.frameBudgetMs);
+  if (Number.isFinite(budget) && budget > 0) {
+    adaptiveQualityState.frameBudgetMs = budget;
+  }
+  const steps = Number(msg.raymarchSteps);
+  if (Number.isFinite(steps) && steps > 0) {
+    adaptiveQualityState.raymarchSteps = Math.max(24, Math.min(160, Math.round(steps)));
+  }
+  const iSteps = Number(msg.interactiveRaymarchSteps);
+  if (Number.isFinite(iSteps) && iSteps > 0) {
+    adaptiveQualityState.interactiveRaymarchSteps = Math.max(
+      24,
+      Math.min(adaptiveQualityState.raymarchSteps, Math.round(iSteps)),
+    );
+  }
+  const dpr = Number(msg.dprScale);
+  if (Number.isFinite(dpr) && dpr > 0) {
+    adaptiveQualityState.dprScale = Math.max(0.5, Math.min(2.0, dpr));
+  }
+  const iDpr = Number(msg.interactiveDprScale);
+  if (Number.isFinite(iDpr) && iDpr > 0) {
+    adaptiveQualityState.interactiveDprScale = Math.max(
+      0.5,
+      Math.min(adaptiveQualityState.dprScale, iDpr),
+    );
+  }
+
+  document.documentElement.dataset.adaptiveTier = adaptiveQualityState.deviceTier;
+  document.documentElement.dataset.adaptiveTargetFps = String(adaptiveQualityState.targetFps);
+  document.documentElement.dataset.adaptiveBackend = adaptiveQualityState.backend;
+
+  // Apply bounded DPR / step / FPS-tier quality without resetting camera, orbit, or overlays.
+  viewer?.setAdaptiveQuality?.(adaptiveQualityState);
+
+  if (adaptiveQualityState.backend === "webgl2" && typeof disableWebGpuHook === "function") {
+    disableWebGpuHook();
   }
 }
 
@@ -9225,6 +9293,8 @@ window.addEventListener("message", (ev) => {
     applySubsetMask3D(msg);
   } else if (msg.type === "cgs:set-adaptive-lod") {
     applyAdaptiveLod3D(msg);
+  } else if (msg.type === "cgs:set-adaptive-quality") {
+    applyAdaptiveQuality3D(msg);
   } else if (msg.type === "cgs:set-colorblind-safe") {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
@@ -9720,6 +9790,10 @@ window.addEventListener("message", (ev) => {
     },
     onDeviceLost: () => {
       pill.dataset.tip = "WebGPU device lost; fell back to WebGL2";
+      postToParent({
+        type: "cgs:webgpu-device-lost",
+        reason: "WebGPU device lost; fell back to WebGL2",
+      });
     },
     onRender: (renderMs) => {
       recordTelemetryFrame(renderMs);
@@ -9748,6 +9822,11 @@ window.addEventListener("message", (ev) => {
   };
 
   syncWebGpuSvoBricksHook = syncSvoBricksToWebGpu;
+  disableWebGpuHook = () => {
+    if (activeGpuMode === "webgpu") {
+      disableWebGpu();
+    }
+  };
   disposeWebGpuHook = () => {
     svoSyncSeq++;
     svoBricksAbort?.abort();

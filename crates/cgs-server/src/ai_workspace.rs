@@ -83,7 +83,7 @@ const PROXY_TEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_OLLAMA_TAGS_URL: &str = "http://127.0.0.1:11434/api/tags";
 pub const OPENROUTER_AUTH_KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 
-const ALLOWED_LOCAL_CLIS: [&str; 4] = ["claude", "codex", "gemini", "ollama"];
+const ALLOWED_LOCAL_CLIS: [&str; 5] = ["claude", "codex", "gemini", "ollama", "vllm"];
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1571,6 +1571,7 @@ pub struct DetectedOllamaStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DetectedAiProvidersResponse {
     pub source: &'static str,
+    pub server_env_allowed: bool,
     pub env_keys: DetectedEnvKeys,
     pub local_clis: Vec<DetectedLocalCli>,
     pub ollama: DetectedOllamaStatus,
@@ -2678,8 +2679,13 @@ pub async fn providers_detect_handler(State(state): State<AppState>) -> Response
             .collect()
     });
 
+    let server_env_allowed = state
+        .ai_workspace
+        .is_server_env_allowed(state.auth_token.is_some());
+
     Json(DetectedAiProvidersResponse {
         source: "env",
+        server_env_allowed,
         env_keys,
         local_clis,
         ollama,
@@ -8109,6 +8115,7 @@ mod tests {
 
         let body: Value = serde_json::from_slice(&raw_bytes).unwrap();
         assert_eq!(body["source"], "env");
+        assert!(body["server_env_allowed"].is_boolean());
         assert_eq!(body["env_keys"]["anthropic"], true);
         assert_eq!(body["env_keys"]["openai"], false);
         assert_eq!(body["env_keys"]["gemini"], false);
@@ -8121,7 +8128,7 @@ mod tests {
             .iter()
             .filter_map(|c| c["id"].as_str())
             .collect();
-        assert_eq!(cli_ids, vec!["claude", "codex", "gemini", "ollama"]);
+        assert_eq!(cli_ids, vec!["claude", "codex", "gemini", "ollama", "vllm"]);
 
         assert_eq!(body["ollama"]["reachable"], true);
         assert_eq!(
