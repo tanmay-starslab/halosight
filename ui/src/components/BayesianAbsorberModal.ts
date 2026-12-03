@@ -1624,13 +1624,13 @@ export class BayesianAbsorberModal {
         return `
           <tr data-row="${idx}">
             <td>
-              <select class="ba-select" data-col="ion">${ionOpts}</select>
+              <select class="ba-select" data-col="ion" aria-label="Ion species for constraint row ${idx + 1}">${ionOpts}</select>
             </td>
             <td>
-              <input type="number" step="0.05" min="8" max="23" class="ba-input" data-col="log_n" value="${row.log_n.toFixed(2)}" />
+              <input type="number" step="0.05" min="8" max="23" class="ba-input" data-col="log_n" aria-label="Log10 column density for ${row.ion} row ${idx + 1}" value="${row.log_n.toFixed(2)}" />
             </td>
             <td>
-              <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" value="${row.sigma.toFixed(2)}" />
+              <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" aria-label="Column density uncertainty sigma for ${row.ion} row ${idx + 1}" value="${row.sigma.toFixed(2)}" />
             </td>
             <td>
               <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" title="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
@@ -1646,7 +1646,16 @@ export class BayesianAbsorberModal {
     this.obsTbodyEl.querySelectorAll<HTMLTableRowElement>('tr').forEach((tr) => {
       const idx = Number(tr.dataset.row);
       tr.querySelector<HTMLSelectElement>('[data-col="ion"]')?.addEventListener('change', (e) => {
-        this.observations[idx].ion = (e.target as HTMLSelectElement).value;
+        const nextIon = (e.target as HTMLSelectElement).value;
+        this.observations[idx].ion = nextIon;
+        tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.setAttribute(
+          'aria-label',
+          `Log10 column density for ${nextIon} row ${idx + 1}`,
+        );
+        tr.querySelector<HTMLInputElement>('[data-col="sigma"]')?.setAttribute(
+          'aria-label',
+          `Column density uncertainty sigma for ${nextIon} row ${idx + 1}`,
+        );
       });
       tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.addEventListener('change', (e) => {
         const v = Number((e.target as HTMLInputElement).value);
