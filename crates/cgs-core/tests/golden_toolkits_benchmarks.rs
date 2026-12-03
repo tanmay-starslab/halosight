@@ -302,12 +302,31 @@ fn toolkit_04_msaexp_presets_redshift_and_dust_scaling() {
         assert_finite("median_lsf_r", res.median_lsf_r);
         assert!(res.median_lsf_r > 0.0);
         assert!(!res.spectrum.is_empty());
-        assert!(!res.pz_curve.is_empty());
-        let pdf_sum: f64 = res.pz_curve.iter().map(|p| p.pdf).sum();
+        assert!(res.pz_curve.len() >= 2, "msaexp '{}' pz_curve must have >= 2 points", preset.id);
         assert!(
-            pdf_sum.is_finite() && pdf_sum > 0.0,
-            "msaexp '{}' pz_curve pdf sum must be positive & finite, got {pdf_sum}",
+            res.pz_curve
+                .iter()
+                .all(|p| p.z.is_finite() && p.pdf.is_finite() && p.pdf >= 0.0),
+            "msaexp '{}' pz_curve must have finite non-negative pdf values",
             preset.id
+        );
+        let mut pz_area = 0.0_f64;
+        for w in res.pz_curve.windows(2) {
+            let dz = w[1].z - w[0].z;
+            assert!(
+                dz >= 0.0,
+                "msaexp '{}' pz_curve z grid must be non-decreasing: {} -> {}",
+                preset.id,
+                w[0].z,
+                w[1].z
+            );
+            pz_area += 0.5 * (w[0].pdf + w[1].pdf) * dz;
+        }
+        assert_rel_close(
+            &format!("msaexp '{}' pz_curve trapezoidal normalization", preset.id),
+            pz_area,
+            1.0,
+            1e-6,
         );
         assert!(res
             .spectrum
