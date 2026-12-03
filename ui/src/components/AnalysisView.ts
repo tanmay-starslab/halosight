@@ -54,7 +54,6 @@ import {
   type LosParcelPayload,
 } from '../state/selection';
 import { BrushOverlay, SubsetPillTray } from './BrushOverlay';
-import { safeFixed } from '../utils/safeFormat';
 import type {
   AnalysisIonKey,
   CosmicObject,
@@ -148,6 +147,29 @@ import {
   formatRatioGuideLabel,
   formatTickValue,
 } from './analysis/analysisExport';
+import {
+  drawCardFrame as drawAnalysisCardFrame,
+  drawDashedRefLineWithLabel,
+  drawPlotGridAndFrame,
+  drawPlotHint,
+  drawTagPill,
+  drawVerticalColorbar,
+  drawVerticalHoverCrosshair,
+  drawXAxisTicksAndLabel,
+  drawYAxisTicksAndLabel,
+} from './analysis/analysisCanvasPrimitives';
+import {
+  buildDopplerProfileSignature,
+  buildDopplerRayProfilePayload,
+  buildLosVelocityHighlight,
+  buildPhaseVelocityHighlight,
+  computeLosPathBounds,
+  computeLosStateAxisRanges,
+  computeLosVelocityBounds,
+  formatLosClosestApproachTag,
+  formatLosHoverTooltip,
+  formatLosToolbarMeta,
+} from './analysis/analysisLosFormat';
 
 export {
   ANALYSIS_IONS,
@@ -1092,22 +1114,12 @@ export class AnalysisView {
   }
 
   private emitPhaseVelocityHighlight(parcel: PhaseParcelPoint): void {
-    const vLosKms = Number.isFinite(parcel.vLosKms) ? Number(parcel.vLosKms.toFixed(2)) : 0;
-    const sig = `${vLosKms}|${this.selectedIon}|${parcel.logT.toFixed(2)}|${parcel.logNh.toFixed(2)}`;
+    const { sig, eventDetail } = buildPhaseVelocityHighlight(parcel, this.selectedIon);
     if (this.lastPhaseHighlightSig === sig) return;
     this.lastPhaseHighlightSig = sig;
     window.dispatchEvent(
       new CustomEvent('cgs:highlight-velocity', {
-        detail: {
-          vLosKms,
-          v_kms: vLosKms,
-          active: true,
-          ion: this.selectedIon,
-          source: 'phase-diagram',
-          logT: Number(parcel.logT.toFixed(2)),
-          logNh: Number(parcel.logNh.toFixed(2)),
-          logZ: Number(parcel.logZ.toFixed(2)),
-        },
+        detail: eventDetail,
       }),
     );
   }
@@ -1328,87 +1340,14 @@ export class AnalysisView {
    */
   private lastDopplerEmitSig = '';
 
-  private buildDopplerRayProfile(): {
-    parcels: Array<{ s_frac: number; v_los_kms: number; log_nh: number; log_t?: number; weight: number }>;
-    sightlineId: string | null;
-    source: string;
-    vMaxKms: number;
-  } | null {
-    const src = this.losSamples;
-    if (!src || src.length < 2) return null;
-    const sMin = src[0].s_kpc;
-    const sMax = src[src.length - 1].s_kpc;
-    const sSpan = Math.max(1e-6, sMax - sMin);
-
-    let maxLogNh = -99;
-    for (let i = 0; i < src.length; i++) {
-      if (Number.isFinite(src[i].log_nh) && src[i].log_nh > maxLogNh) {
-        maxLogNh = src[i].log_nh;
-      }
-    }
-    const floorLogNh = Math.max(-7.0, maxLogNh - 3.2);
-    const denom = Math.max(0.45, maxLogNh - floorLogNh);
-
-    const maxPoints = 128;
-    const step = src.length > maxPoints ? Math.ceil(src.length / maxPoints) : 1;
-    const parcels: Array<{ s_frac: number; v_los_kms: number; log_nh: number; log_t?: number; weight: number }> = [];
-
-    for (let i = 0; i < src.length; i += step) {
-      let pick = src[i];
-      if (step > 1) {
-        const end = Math.min(src.length, i + step);
-        for (let j = i + 1; j < end; j++) {
-          if (src[j].isCloudPeak || src[j].log_nh > pick.log_nh) {
-            pick = src[j];
-          }
-        }
-      }
-      const safeNum = (v: unknown, digits: number, fallback = 0): number =>
-        typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
-      const rawSFrac = Number.isFinite(pick.s_kpc) ? (pick.s_kpc - sMin) / sSpan : 0;
-      const sFrac = Number.isFinite(rawSFrac) ? Math.max(0, Math.min(1, rawSFrac)) : 0;
-      const rawRelNh = Number.isFinite(pick.log_nh) ? (pick.log_nh - floorLogNh) / denom : 0;
-      const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-      const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (pick.isCloudPeak ? 0.14 : 0)));
-      parcels.push({
-        s_frac: safeNum(sFrac, 4),
-        v_los_kms: safeNum(pick.v_los_kms, 2),
-        log_nh: safeNum(pick.log_nh, 3),
-        ...(Number.isFinite(pick.log_t) ? { log_t: Number(pick.log_t.toFixed(3)) } : {}),
-        weight: safeNum(weight, 4),
-      });
-    }
-
-    const last = src[src.length - 1];
-    if (parcels.length > 0 && parcels[parcels.length - 1].s_frac < 0.995) {
-      const safeNum = (v: unknown, digits: number, fallback = 0): number =>
-        typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
-      const rawRelNh = Number.isFinite(last.log_nh) ? (last.log_nh - floorLogNh) / denom : 0;
-      const relNh = Number.isFinite(rawRelNh) ? Math.max(0, Math.min(1, rawRelNh)) : 0;
-      const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (last.isCloudPeak ? 0.14 : 0)));
-      parcels.push({
-        s_frac: 1,
-        v_los_kms: safeNum(last.v_los_kms, 2),
-        log_nh: safeNum(last.log_nh, 3),
-        ...(Number.isFinite(last.log_t) ? { log_t: Number(last.log_t.toFixed(3)) } : {}),
-        weight: safeNum(weight, 4),
-      });
-    }
-
-    return {
-      parcels,
-      sightlineId: this.lastUpdate?.activeHosted?.sid ?? null,
-      source: this.losFromSalsa ? 'salsa-los' : 'hosted-los',
-      vMaxKms: 250,
-    };
-  }
-
   private emitDopplerRayProfile(): void {
-    const profile = this.buildDopplerRayProfile();
+    const profile = buildDopplerRayProfilePayload(
+      this.losSamples,
+      this.lastUpdate?.activeHosted?.sid ?? null,
+      this.losFromSalsa,
+    );
     if (!profile || profile.parcels.length < 2) return;
-    const p = profile.parcels;
-    const mid = p[p.length >> 1];
-    const sig = `${profile.sightlineId ?? 'custom'}|${profile.source}|${p.length}|${p[0].v_los_kms}|${mid.v_los_kms}|${p[p.length - 1].v_los_kms}`;
+    const sig = buildDopplerProfileSignature(profile);
     if (sig === this.lastDopplerEmitSig) return;
     this.lastDopplerEmitSig = sig;
     window.dispatchEvent(new CustomEvent('cgs:los-profile-updated', { detail: profile }));
@@ -2989,55 +2928,29 @@ export class AnalysisView {
 
   private syncLosToolbarMeta(): void {
     if (!this.losSourceBadgeEl || !this.losSourceTextEl || !this.losRayMetaEl) return;
-    const u = this.lastUpdate;
-    const isSalsa = this.losFromSalsa;
-    this.losSourceBadgeEl.classList.toggle('is-salsa', isSalsa);
-    this.losSourceTextEl.textContent = isSalsa
-      ? 'SALSA Voronoi LOS Trace'
-      : 'Multiphase Sightline Profile';
-
-    if (u) {
-      const obj = u.state.activeObject;
-      const bounds = getPhysicalRayBounds(obj);
-      const bPhys = Math.max(0, Math.min(bounds.maxImpact, u.state.ray.impactB * bounds.halfBox));
-      const bKpc =
-        u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
-          ? u.activeHosted.bKpc
-          : bPhys * bounds.toKpc;
-      const bLabel =
-        bounds.unit === 'kpc'
-          ? `b = ${bKpc >= 100 ? Math.round(bKpc) : bKpc.toFixed(1)} kpc`
-          : `b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
-      this.losRayMetaEl.textContent = bLabel;
-      this.losRayMetaEl.dataset.tipTitle = u.activeHosted?.sid
-        ? `Sightline ${u.activeHosted.sid}`
-        : 'Active Sightline';
-      this.losRayMetaEl.dataset.tip = bLabel;
+    const meta = formatLosToolbarMeta({
+      update: this.lastUpdate,
+      losFromSalsa: this.losFromSalsa,
+      analysisMode: this.analysisMode,
+      losSampleCount: this.losSamples.length,
+      radialPointCount: this.radialPoints.length,
+      hasActiveCatalog: Boolean(this.activeCatalog && this.activeCatalog.entries.length > 0),
+      radialIsEstimated: this.radialIsEstimated,
+      localSurveyMeta: this.localSurveyMeta,
+      localSurveyObjectId: this.localSurveyObjectId,
+    });
+    this.losSourceBadgeEl.classList.toggle('is-salsa', meta.isSalsa);
+    this.losSourceTextEl.textContent = meta.sourceText;
+    this.losRayMetaEl.textContent = meta.rayMetaText;
+    if (meta.rayMetaTipTitle !== null && meta.rayMetaTip !== null) {
+      this.losRayMetaEl.dataset.tipTitle = meta.rayMetaTipTitle;
+      this.losRayMetaEl.dataset.tip = meta.rayMetaTip;
     } else {
-      this.losRayMetaEl.textContent = '';
       delete this.losRayMetaEl.dataset.tipTitle;
       delete this.losRayMetaEl.dataset.tip;
     }
-
-    if (this.analysisMode === 'los' && this.countPillEl) {
-      const n = this.losSamples.length;
-      this.countPillEl.textContent = isSalsa
-        ? `${n} Voronoi cells`
-        : `${n} LOS samples`;
-    } else if (this.analysisMode !== 'los' && this.countPillEl && this.radialPoints.length > 0) {
-      if (this.activeCatalog && this.activeCatalog.entries.length > 0) {
-        if (this.localSurveyMeta && u && this.localSurveyObjectId === u.state.activeObject.id) {
-          const ms = this.localSurveyMeta.elapsedMs;
-          const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
-          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} SALSA rays (${timeStr})`;
-        } else {
-          const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
-          this.countPillEl.textContent = `${this.radialPoints.length} sightlines${suffix}`;
-        }
-      } else {
-        const nMulti = Math.max(0, this.radialPoints.length - 1);
-        this.countPillEl.textContent = `${nMulti} multi-ray samples`;
-      }
+    if (this.countPillEl && meta.countPillText !== null) {
+      this.countPillEl.textContent = meta.countPillText;
     }
   }
 
@@ -4270,13 +4183,7 @@ export class AnalysisView {
 
     // Card frame
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     const plot: PlotRect = {
@@ -4427,28 +4334,7 @@ export class AnalysisView {
     const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 70))));
     const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of yTicks) {
-      const gy = Math.round(mapY(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    // Plot frame hairline
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, pal, xTicks, yTicks, mapX, mapY);
 
     // Clipped plot content
     ctx.save();
@@ -4852,67 +4738,26 @@ export class AnalysisView {
       ctx.stroke();
 
       // Compact active callout tag
-      const tag = `logN ${pt.logN.toFixed(2)}`;
-      ctx.font = `600 11.5px ${UI_MONO}`;
-      const tw = ctx.measureText(tag).width + 10;
-      const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
-      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - 22, sy - 9.5));
-      ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.94)' : 'rgba(20,18,13,0.92)';
-      ctx.strokeStyle = pal.gold;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(tx, ty, tw, 19, 4);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = pal.accentText;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(tag, tx + 5, ty + 10);
+      drawTagPill(ctx, {
+        text: `logN ${pt.logN.toFixed(2)}`,
+        anchorX: sx,
+        anchorY: sy,
+        plot,
+        fillStyle: pal.isLight ? 'rgba(252,250,242,0.94)' : 'rgba(20,18,13,0.92)',
+        strokeStyle: pal.gold,
+        textColor: pal.accentText,
+      });
       ctx.restore();
     }
 
     // Subtle "Click any dot to jump sightline" hint in bottom-left of plot if uncluttered
-    if (!isExport && plot.w >= 260 && plot.h >= 95) {
-      ctx.font = `500 11.5px ${UI_SANS}`;
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('Click any sightline dot to jump 3D ray & spectra', plot.x + 8, plot.y + plot.h - 6);
-    }
+    drawPlotHint(ctx, plot, pal, 'Click any sightline dot to jump 3D ray & spectra', { isExport });
 
     ctx.restore(); // end radial clip
 
-    // X-axis ticks & title
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    for (const xt of xTicks) {
-      const gx = mapX(xt);
-      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
-    }
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, `Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
-
-    // Y-axis ticks & rotated title
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const yt of yTicks) {
-      const gy = mapY(yt);
-      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + 16, plot.y + plot.h / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, `log_10 N(${ionOpt.key}) [cm^-2]`, 0, 0, { align: 'center', baseline: 'middle' });
-    ctx.restore();
+    // X-axis & Y-axis ticks & titles
+    drawXAxisTicksAndLabel(ctx, plot, pal, xTicks, mapX, `Impact Parameter  b  [${bounds.unit}]`);
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, yTicks, mapY, `log₁₀ N(${ionOpt.key}) [cm⁻²]`);
 
     return { rect: plot, bMin, bMax, yMin, yMax, unit: bounds.unit, screenPts };
   }
@@ -4930,13 +4775,7 @@ export class AnalysisView {
 
     // Card frame
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     const activeLocus = this.activeCloudySlice;
@@ -5010,27 +4849,7 @@ export class AnalysisView {
     const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 68))));
     const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of yTicks) {
-      const gy = Math.round(mapY(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, pal, xTicks, yTicks, mapX, mapY);
 
     // Clipped phase-diagram content
     ctx.save();
@@ -5375,94 +5194,59 @@ export class AnalysisView {
       const cbX = plot.x + plot.w + 9;
       const cbW = 8;
       if (this.phaseColorMode === 'fion') {
-        const cbTitle = `f(${fIonKey})`;
-        ctx.font = `600 10.5px ${UI_MONO}`;
-        ctx.fillStyle = pal.textSecondary;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'top';
-        ctx.fillText(cbTitle, cbX, plot.y + 2, Math.max(36, card.x + card.w - cbX - 4));
-
         const cbY = plot.y + 18;
         const cbH = Math.max(24, plot.h - 22);
-        const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
-        for (let i = 0; i <= 10; i++) {
-          const frac = i / 10;
-          grad.addColorStop(frac, fionColor(frac * fIonMax, fIonMax, pal.isLight));
-        }
-        ctx.fillStyle = grad;
-        ctx.strokeStyle = pal.borderHairline;
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        ctx.roundRect(cbX, cbY, cbW, cbH, 3);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.font = `500 11px ${UI_MONO}`;
-        ctx.fillStyle = pal.textMuted;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(fIonMax.toFixed(2), cbX + cbW + 4, cbY + 5);
-        if (cbH >= 44) {
-          ctx.fillText((fIonMax * 0.5).toFixed(2), cbX + cbW + 4, cbY + cbH * 0.5);
-        }
-        ctx.fillText('0.00', cbX + cbW + 4, cbY + cbH - 5);
+        const labels = [
+          { text: fIonMax.toFixed(2), y: cbY + 5 },
+          ...(cbH >= 44 ? [{ text: (fIonMax * 0.5).toFixed(2), y: cbY + cbH * 0.5 }] : []),
+          { text: '0.00', y: cbY + cbH - 5 },
+        ];
+        drawVerticalColorbar(ctx, {
+          x: cbX,
+          y: cbY,
+          w: cbW,
+          h: cbH,
+          mode: 'gradient',
+          steps: 10,
+          colorAt: (frac) => fionColor(frac * fIonMax, fIonMax, pal.isLight),
+          borderColor: pal.borderHairline,
+          title: {
+            text: `f(${fIonKey})`,
+            x: cbX,
+            y: plot.y + 2,
+            maxWidth: Math.max(36, card.x + card.w - cbX - 4),
+            color: pal.textSecondary,
+          },
+          labels,
+          labelFont: `500 11px ${UI_MONO}`,
+          labelColor: pal.textMuted,
+        });
       } else {
         const cbY = plot.y + 4;
         const cbH = Math.max(24, plot.h - 8);
-        const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
-        for (let i = 0; i <= 8; i++) {
-          const frac = i / 8;
-          grad.addColorStop(frac, metallicityColor(-2.5 + frac * 2.8, pal.isLight));
-        }
-        ctx.fillStyle = grad;
-        ctx.strokeStyle = pal.borderHairline;
-        ctx.lineWidth = 0.8;
-        ctx.beginPath();
-        ctx.roundRect(cbX, cbY, cbW, cbH, 3);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.font = `500 11.5px ${UI_MONO}`;
-        ctx.fillStyle = pal.textMuted;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('+0.3', cbX + cbW + 4, cbY + 5);
-        ctx.fillText('-1.1', cbX + cbW + 4, cbY + cbH * 0.5);
-        ctx.fillText('-2.5', cbX + cbW + 4, cbY + cbH - 5);
+        drawVerticalColorbar(ctx, {
+          x: cbX,
+          y: cbY,
+          w: cbW,
+          h: cbH,
+          mode: 'gradient',
+          steps: 8,
+          colorAt: (frac) => metallicityColor(-2.5 + frac * 2.8, pal.isLight),
+          borderColor: pal.borderHairline,
+          labels: [
+            { text: '+0.3', y: cbY + 5 },
+            { text: '-1.1', y: cbY + cbH * 0.5 },
+            { text: '-2.5', y: cbY + cbH - 5 },
+          ],
+          labelFont: `500 11.5px ${UI_MONO}`,
+          labelColor: pal.textMuted,
+        });
       }
     }
 
-    // X-axis ticks & title
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    for (const xt of xTicks) {
-      const gx = mapX(xt);
-      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
-    }
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, 'Hydrogen Density  log_10 n_H  [cm^-3]', plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
-
-    // Y-axis ticks & rotated title
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const yt of yTicks) {
-      const gy = mapY(yt);
-      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + 16, plot.y + plot.h / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, 'Temperature  log_10 T  [K]', 0, 0, { align: 'center', baseline: 'middle' });
-    ctx.restore();
+    // X-axis & Y-axis ticks & titles
+    drawXAxisTicksAndLabel(ctx, plot, pal, xTicks, mapX, 'Hydrogen Density  log₁₀ n_H  [cm⁻³]');
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, yTicks, mapY, 'Temperature  log₁₀ T  [K]');
 
     return { rect: plot, xMin, xMax, yMin, yMax, screenPts };
   }
@@ -5481,13 +5265,7 @@ export class AnalysisView {
     const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
 
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     const plot: PlotRect = {
@@ -5656,28 +5434,7 @@ export class AnalysisView {
     const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 70))));
     const yTicks = [0, 0.25, 0.5, 0.75, 1.0];
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of yTicks) {
-      const gy = Math.round(mapY(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    // Plot frame hairline
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, pal, xTicks, yTicks, mapX, mapY);
 
     // Clipped plot interior
     ctx.save();
@@ -6059,36 +5816,12 @@ export class AnalysisView {
       }
     }
 
-    // X-axis ticks & title
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    for (const xt of xTicks) {
-      const gx = mapX(xt);
-      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
-    }
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, `Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
-
-    // Y-axis ticks & rotated title
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const yt of yTicks) {
-      const gy = mapY(yt);
-      ctx.fillText(yt.toFixed(2), plot.x - 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + 16, plot.y + plot.h / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, 'Covering Fraction  f_c', 0, 0, { align: 'center', baseline: 'middle' });
-    ctx.restore();
+    // X-axis & Y-axis ticks & titles
+    drawXAxisTicksAndLabel(ctx, plot, pal, xTicks, mapX, `Impact Parameter  b  [${bounds.unit}]`);
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, yTicks, mapY, 'Covering Fraction  f_c', {
+      formatTick: (yt) => yt.toFixed(2),
+      skipOutOfBounds: false,
+    });
 
     return {
       rect: plot,
@@ -6118,13 +5851,7 @@ export class AnalysisView {
     const ionYOpt = ION_OPTION_MAP.get(this.selectedIon)!;
 
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     const showColorbar = card.w >= 320;
@@ -6206,27 +5933,7 @@ export class AnalysisView {
     const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 68))));
     const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of yTicks) {
-      const gy = Math.round(mapY(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, pal, xTicks, yTicks, mapX, mapY);
 
     // Clipped plot interior
     ctx.save();
@@ -6799,83 +6506,38 @@ export class AnalysisView {
       const cbW = 8;
       const cbY = plot.y + 4;
       const cbH = Math.max(24, plot.h - 8);
-      const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
-      for (let i = 0; i <= 8; i++) {
-        const frac = i / 8;
-        grad.addColorStop(frac, impactParamColor(frac, pal.isLight));
-      }
-      ctx.fillStyle = grad;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.roundRect(cbX, cbY, cbW, cbH, 3);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.font = `500 11.5px ${UI_MONO}`;
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(formatTickValue(bMax), cbX + cbW + 4, cbY + 5);
-      ctx.fillText(formatTickValue(bMax * 0.5), cbX + cbW + 4, cbY + cbH * 0.5);
-      ctx.fillText('0', cbX + cbW + 4, cbY + cbH - 5);
+      drawVerticalColorbar(ctx, {
+        x: cbX,
+        y: cbY,
+        w: cbW,
+        h: cbH,
+        mode: 'gradient',
+        steps: 8,
+        colorAt: (frac) => impactParamColor(frac, pal.isLight),
+        borderColor: pal.borderHairline,
+        labels: [
+          { text: formatTickValue(bMax), y: cbY + 5 },
+          { text: formatTickValue(bMax * 0.5), y: cbY + cbH * 0.5 },
+          { text: '0', y: cbY + cbH - 5 },
+        ],
+        labelFont: `500 11.5px ${UI_MONO}`,
+        labelColor: pal.textMuted,
+      });
     }
 
-    // X-axis ticks & title
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    for (const xt of xTicks) {
-      const gx = mapX(xt);
-      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
-    }
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(`log₁₀ N(${ionXOpt.key})  [cm⁻²]`, plot.x + plot.w / 2, plot.y + plot.h + 32);
-
-    // Y-axis ticks & rotated title
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const yt of yTicks) {
-      const gy = mapY(yt);
-      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + 16, plot.y + plot.h / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.fillText(`log₁₀ N(${ionYOpt.key})  [cm⁻²]`, 0, 0);
-    ctx.restore();
+    // X-axis & Y-axis ticks & titles
+    drawXAxisTicksAndLabel(ctx, plot, pal, xTicks, mapX, `log₁₀ N(${ionXOpt.key})  [cm⁻²]`, {
+      useMathLabel: false,
+    });
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, yTicks, mapY, `log₁₀ N(${ionYOpt.key})  [cm⁻²]`, {
+      useMathLabel: false,
+    });
 
     return { rect: plot, xMin, xMax, yMin, yMax, bMin, bMax, unit: bounds.unit, screenPts };
   }
 
   private getLosPathBounds(): { sMin: number; sMax: number } {
-    if (this.losSamples.length >= 2) {
-      let lo = Infinity;
-      let hi = -Infinity;
-      for (const s of this.losSamples) {
-        if (s.s_kpc < lo) lo = s.s_kpc;
-        if (s.s_kpc > hi) hi = s.s_kpc;
-      }
-      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo + 1e-6) {
-        return { sMin: lo, sMax: hi };
-      }
-    }
-    const obj = this.lastUpdate?.state.activeObject;
-    if (obj) {
-      const bounds = getPhysicalRayBounds(obj);
-      const halfKpc = Math.max(0.05, bounds.halfBox * bounds.toKpc * 1.05);
-      return { sMin: -halfKpc, sMax: halfKpc };
-    }
-    return { sMin: -200, sMax: 200 };
+    return computeLosPathBounds(this.losSamples, this.lastUpdate?.state.activeObject ?? null);
   }
 
   private drawLosPhysicalState(
@@ -6887,13 +6549,7 @@ export class AnalysisView {
     drawCardFrame = true,
   ): LosStatePlotCache {
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     // Shared horizontal plot geometry with bottom kinematics panel so s=0 & hover crosshair align pixel-for-pixel
@@ -6907,41 +6563,7 @@ export class AnalysisView {
     const { sMin, sMax } = this.getLosPathBounds();
 
     // Auto-scale log10 n_H and log10 T cleanly with physical margins
-    let dataNhMin = Infinity;
-    let dataNhMax = -Infinity;
-    let dataTMin = Infinity;
-    let dataTMax = -Infinity;
-    for (const pt of this.losSamples) {
-      if (pt.log_nh < dataNhMin) dataNhMin = pt.log_nh;
-      if (pt.log_nh > dataNhMax) dataNhMax = pt.log_nh;
-      if (pt.log_t < dataTMin) dataTMin = pt.log_t;
-      if (pt.log_t > dataTMax) dataTMax = pt.log_t;
-    }
-    if (!Number.isFinite(dataNhMin) || !Number.isFinite(dataNhMax)) {
-      dataNhMin = -5.5;
-      dataNhMax = -1.5;
-    }
-    if (!Number.isFinite(dataTMin) || !Number.isFinite(dataTMax)) {
-      dataTMin = 3.8;
-      dataTMax = 6.8;
-    }
-
-    let nhMin = Math.floor((dataNhMin - 0.35) * 2) / 2;
-    let nhMax = Math.ceil((dataNhMax + 0.45) * 2) / 2;
-    if (nhMax - nhMin < 2.2) {
-      const mid = (nhMin + nhMax) * 0.5;
-      nhMin = Math.floor((mid - 1.2) * 2) / 2;
-      nhMax = Math.ceil((mid + 1.2) * 2) / 2;
-    }
-
-    // Keep 10^4 K and 10^5.5 K reference bands visible when physically relevant
-    let tMin = Math.min(3.75, Math.floor((dataTMin - 0.25) * 2) / 2);
-    let tMax = Math.max(6.2, Math.ceil((dataTMax + 0.35) * 2) / 2);
-    if (tMax - tMin < 2.4) {
-      const mid = (tMin + tMax) * 0.5;
-      tMin = Math.floor((mid - 1.3) * 2) / 2;
-      tMax = Math.ceil((mid + 1.3) * 2) / 2;
-    }
+    const { nhMin, nhMax, tMin, tMax } = computeLosStateAxisRanges(this.losSamples);
 
     const mapX = (s: number) => plot.x + ((s - sMin) / Math.max(1e-9, sMax - sMin)) * plot.w;
     const mapNh = (v: number) => plot.y + (1 - (v - nhMin) / Math.max(1e-9, nhMax - nhMin)) * plot.h;
@@ -7004,27 +6626,7 @@ export class AnalysisView {
     const nhTicks = niceTicks(nhMin, nhMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
     const tTicks = niceTicks(tMin, tMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of nhTicks) {
-      const gy = Math.round(mapNh(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, pal, xTicks, nhTicks, mapX, mapNh);
 
     // Clipped plot interior
     ctx.save();
@@ -7072,59 +6674,56 @@ export class AnalysisView {
       }
       const yMid = Math.round(mapT(band.mid)) + 0.5;
       if (yMid > plot.y + 4 && yMid < plot.y + plot.h - 4) {
-        ctx.save();
-        ctx.strokeStyle = band.stroke;
-        ctx.lineWidth = 0.9;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(plot.x, yMid);
-        ctx.lineTo(plot.x + plot.w, yMid);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.font = `600 10.5px ${UI_MONO}`;
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'bottom';
-        ctx.lineJoin = 'round';
-        ctx.lineWidth = 2.6;
-        ctx.strokeStyle = pal.cardBg;
-        ctx.fillStyle = band.text;
-        ctx.strokeText(band.label, plot.x + plot.w - 6, yMid - 2);
-        ctx.fillText(band.label, plot.x + plot.w - 6, yMid - 2);
-        ctx.restore();
+        drawDashedRefLineWithLabel(ctx, {
+          orientation: 'horizontal',
+          coord: yMid,
+          plot,
+          strokeStyle: band.stroke,
+          lineWidth: 0.9,
+          dash: [4, 4],
+          label: {
+            text: band.label,
+            x: plot.x + plot.w - 6,
+            y: yMid - 2,
+            align: 'right',
+            baseline: 'bottom',
+            textColor: band.text,
+            haloColor: pal.cardBg,
+            haloWidth: 2.6,
+            font: `600 10.5px ${UI_MONO}`,
+          },
+        });
       }
     }
 
     // Vertical s = 0 closest-approach dashed marker
     if (sMin < 0 && sMax > 0) {
       const sx0 = Math.round(mapX(0)) + 0.5;
-      ctx.save();
-      ctx.strokeStyle = pal.losRefLine;
-      ctx.lineWidth = 1.1;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.moveTo(sx0, plot.y);
-      ctx.lineTo(sx0, plot.y + plot.h);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      const bounds = getPhysicalRayBounds(st.activeObject);
-      const hostedBKpc = this.lastUpdate?.activeHosted?.bKpc;
-      const bPhys =
-        typeof hostedBKpc === 'number' && Number.isFinite(hostedBKpc) && bounds.toKpc > 0
-          ? hostedBKpc / bounds.toKpc
-          : Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
-      const bTag = `s = 0 (b = ${formatPhysicalLength(bPhys, bounds.unit, true)})`;
-      ctx.font = `600 11px ${UI_MONO}`;
-      ctx.textAlign = sx0 + 130 > plot.x + plot.w ? 'right' : 'left';
-      ctx.textBaseline = 'top';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = pal.cardBg;
-      ctx.fillStyle = pal.losRefText;
-      const tx = sx0 + (sx0 + 130 > plot.x + plot.w ? -6 : 6);
-      ctx.strokeText(bTag, tx, plot.y + 5);
-      ctx.fillText(bTag, tx, plot.y + 5);
-      ctx.restore();
+      const bTag = formatLosClosestApproachTag(
+        st.activeObject,
+        st.ray.impactB,
+        this.lastUpdate?.activeHosted?.bKpc,
+      );
+      const flipLeft = sx0 + 130 > plot.x + plot.w;
+      drawDashedRefLineWithLabel(ctx, {
+        orientation: 'vertical',
+        coord: sx0,
+        plot,
+        strokeStyle: pal.losRefLine,
+        lineWidth: 1.1,
+        dash: [4, 3],
+        label: {
+          text: bTag,
+          x: sx0 + (flipLeft ? -6 : 6),
+          y: plot.y + 5,
+          align: flipLeft ? 'right' : 'left',
+          baseline: 'top',
+          textColor: pal.losRefText,
+          haloColor: pal.cardBg,
+          haloWidth: 3,
+          font: `600 11px ${UI_MONO}`,
+        },
+      });
     }
 
     const screenPts: LosStatePlotCache['screenPts'] = [];
@@ -7185,89 +6784,43 @@ export class AnalysisView {
     // Synchronized vertical hover crosshair + dual curve readout dots
     if (!isExport && this.hoveredLosIdx !== null && screenPts[this.hoveredLosIdx]) {
       const h = screenPts[this.hoveredLosIdx];
-      ctx.save();
-      ctx.strokeStyle = pal.losCrosshair;
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(h.sx, plot.y);
-      ctx.lineTo(h.sx, plot.y + plot.h);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Highlight dot on log n_H curve
-      ctx.fillStyle = pal.losNhLine;
-      ctx.strokeStyle = pal.cardBg;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(h.sx, h.syNh, 4.6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      // Highlight dot on log T curve
-      ctx.fillStyle = pal.losTLine;
-      ctx.strokeStyle = pal.cardBg;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(h.sx, h.syT, 4.6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
+      drawVerticalHoverCrosshair(ctx, {
+        x: h.sx,
+        plot,
+        lineColor: pal.losCrosshair,
+        cardBg: pal.cardBg,
+        dots: [
+          { y: h.syNh, fill: pal.losNhLine },
+          { y: h.syT, fill: pal.losTLine },
+        ],
+      });
     }
 
     ctx.restore(); // end LOS state clip
 
-    // X-axis ticks & title
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    for (const xt of xTicks) {
-      const gx = mapX(xt);
-      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
-    }
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    ctx.fillText('Path Length  s  [kpc]', plot.x + plot.w / 2, plot.y + plot.h + 32);
-
-    // Left Y-axis ticks & rotated title (log10 n_H in amber/gold)
-    ctx.font = `600 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.losNhText;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const yt of nhTicks) {
-      const gy = mapNh(yt);
-      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + 15, plot.y + plot.h / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.losNhText;
-    ctx.textAlign = 'center';
-    drawMathText(ctx, 'log₁₀ n_{H}  [cm⁻³]', 0, 0, { align: 'center', color: pal.losNhText, size: 12, weight: 600 });
-    ctx.restore();
-
-    // Right Y-axis ticks & rotated title (log10 T in cyan/teal)
-    ctx.font = `600 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.losTText;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    for (const yt of tTicks) {
-      const gy = mapT(yt);
-      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x + plot.w + 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + card.w - 14, plot.y + plot.h / 2);
-    ctx.rotate(Math.PI / 2);
-    ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.losTText;
-    ctx.textAlign = 'center';
-    ctx.fillText('log₁₀ T  [K]', 0, 0);
-    ctx.restore();
+    // X-axis, Left Y-axis (log10 n_H), and Right Y-axis (log10 T)
+    drawXAxisTicksAndLabel(ctx, plot, pal, xTicks, mapX, 'Path Length  s  [kpc]', {
+      useMathLabel: false,
+    });
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, nhTicks, mapNh, 'log₁₀ n_{H}  [cm⁻³]', {
+      side: 'left',
+      tickFont: `600 11.5px ${UI_MONO}`,
+      tickColor: pal.losNhText,
+      labelFont: `600 12px ${UI_SANS}`,
+      labelColor: pal.losNhText,
+      labelSize: 12,
+      labelWeight: 600,
+      titleX: card.x + 15,
+    });
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, tTicks, mapT, 'log₁₀ T  [K]', {
+      side: 'right',
+      useMathLabel: false,
+      tickFont: `600 11.5px ${UI_MONO}`,
+      tickColor: pal.losTText,
+      labelFont: `600 12px ${UI_SANS}`,
+      labelColor: pal.losTText,
+      titleX: card.x + card.w - 14,
+    });
 
     return { rect: plot, sMin, sMax, nhMin, nhMax, tMin, tMax, screenPts };
   }
@@ -7281,13 +6834,7 @@ export class AnalysisView {
     drawCardFrame = true,
   ): LosKinPlotCache {
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     // Exact same horizontal plot bounds as drawLosPhysicalState so crosshairs align pixel-for-pixel
@@ -7301,17 +6848,7 @@ export class AnalysisView {
     const { sMin, sMax } = this.getLosPathBounds();
 
     // Symmetric velocity bounds around v = 0 km/s
-    let maxAbsV = 0;
-    for (const pt of this.losSamples) {
-      const av = Math.abs(pt.v_los_kms);
-      if (av > maxAbsV) maxAbsV = av;
-    }
-    const minWindow = Math.min(220, Math.max(80, st.spectraControls.velWindow * 0.45));
-    const rawVLim = Math.max(minWindow, maxAbsV * 1.18);
-    const vStep = rawVLim > 400 ? 100 : rawVLim > 180 ? 50 : 25;
-    const vLim = Math.ceil(rawVLim / vStep) * vStep;
-    const vMin = -vLim;
-    const vMax = vLim;
+    const { vMin, vMax } = computeLosVelocityBounds(this.losSamples, st.spectraControls.velWindow);
 
     const mapX = (s: number) => plot.x + ((s - sMin) / Math.max(1e-9, sMax - sMin)) * plot.w;
     const mapV = (v: number) => plot.y + (1 - (v - vMin) / Math.max(1e-9, vMax - vMin)) * plot.h;
@@ -7342,27 +6879,7 @@ export class AnalysisView {
     const xTicks = niceTicks(sMin, sMax, Math.min(7, Math.max(4, Math.floor(plot.w / 76))));
     const yTicks = niceTicks(vMin, vMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
 
-    ctx.strokeStyle = pal.gridLine;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (const xt of xTicks) {
-      const gx = Math.round(mapX(xt)) + 0.5;
-      if (gx >= plot.x && gx <= plot.x + plot.w) {
-        ctx.moveTo(gx, plot.y);
-        ctx.lineTo(gx, plot.y + plot.h);
-      }
-    }
-    for (const yt of yTicks) {
-      const gy = Math.round(mapV(yt)) + 0.5;
-      if (gy >= plot.y && gy <= plot.y + plot.h) {
-        ctx.moveTo(plot.x, gy);
-        ctx.lineTo(plot.x + plot.w, gy);
-      }
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+    drawPlotGridAndFrame(ctx, plot, pal, xTicks, yTicks, mapX, mapV);
 
     // Clipped plot interior
     ctx.save();
@@ -7373,40 +6890,37 @@ export class AnalysisView {
     // Horizontal v = 0 km/s systemic reference line
     const yZero = Math.round(mapV(0)) + 0.5;
     if (yZero > plot.y + 3 && yZero < plot.y + plot.h - 3) {
-      ctx.save();
-      ctx.strokeStyle = pal.losRefLine;
-      ctx.lineWidth = 1.15;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.moveTo(plot.x, yZero);
-      ctx.lineTo(plot.x + plot.w, yZero);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.font = `600 10.5px ${UI_MONO}`;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.lineJoin = 'round';
-      ctx.lineWidth = 2.6;
-      ctx.strokeStyle = pal.cardBg;
-      ctx.fillStyle = pal.losRefText;
-      ctx.strokeText('v = 0 km/s', plot.x + plot.w - 6, yZero - 3);
-      ctx.fillText('v = 0 km/s', plot.x + plot.w - 6, yZero - 3);
-      ctx.restore();
+      drawDashedRefLineWithLabel(ctx, {
+        orientation: 'horizontal',
+        coord: yZero,
+        plot,
+        strokeStyle: pal.losRefLine,
+        lineWidth: 1.15,
+        dash: [5, 4],
+        label: {
+          text: 'v = 0 km/s',
+          x: plot.x + plot.w - 6,
+          y: yZero - 3,
+          align: 'right',
+          baseline: 'bottom',
+          textColor: pal.losRefText,
+          haloColor: pal.cardBg,
+          haloWidth: 2.6,
+          font: `600 10.5px ${UI_MONO}`,
+        },
+      });
     }
 
     // Vertical s = 0 closest-approach dashed marker (aligned with top canvas)
     if (sMin < 0 && sMax > 0) {
-      const sx0 = Math.round(mapX(0)) + 0.5;
-      ctx.save();
-      ctx.strokeStyle = pal.losRefLine;
-      ctx.lineWidth = 1.1;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.moveTo(sx0, plot.y);
-      ctx.lineTo(sx0, plot.y + plot.h);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
+      drawDashedRefLineWithLabel(ctx, {
+        orientation: 'vertical',
+        coord: Math.round(mapX(0)) + 0.5,
+        plot,
+        strokeStyle: pal.losRefLine,
+        lineWidth: 1.1,
+        dash: [4, 3],
+      });
     }
 
     const screenPts: LosKinPlotCache['screenPts'] = [];
@@ -7458,42 +6972,24 @@ export class AnalysisView {
     // Synchronized vertical hover crosshair + glowing metallicity parcel marker
     if (!isExport && this.hoveredLosIdx !== null && screenPts[this.hoveredLosIdx]) {
       const h = screenPts[this.hoveredLosIdx];
-      const col = metallicityColor(h.sample.log_z, pal.isLight);
-      ctx.save();
-      ctx.strokeStyle = pal.losCrosshair;
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(h.sx, plot.y);
-      ctx.lineTo(h.sx, plot.y + plot.h);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Outer highlight ring
-      ctx.strokeStyle = pal.goldBright;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(h.sx, h.syV, 7.2, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.fillStyle = col;
-      ctx.strokeStyle = pal.cardBg;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(h.sx, h.syV, 4.6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
+      drawVerticalHoverCrosshair(ctx, {
+        x: h.sx,
+        plot,
+        lineColor: pal.losCrosshair,
+        cardBg: pal.cardBg,
+        dots: [
+          {
+            y: h.syV,
+            fill: metallicityColor(h.sample.log_z, pal.isLight),
+            outerRingColor: pal.goldBright,
+            outerRingRadius: 7.2,
+          },
+        ],
+      });
     }
 
     // Subtle interactive hint when uncluttered
-    if (!isExport && plot.w >= 260 && plot.h >= 95) {
-      ctx.font = `500 11.5px ${UI_SANS}`;
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('Hover along sightline to pulse matching 3D gas parcel', plot.x + 8, plot.y + plot.h - 6);
-    }
+    drawPlotHint(ctx, plot, pal, 'Hover along sightline to pulse matching 3D gas parcel', { isExport });
 
     ctx.restore(); // end kinematics clip
 
@@ -7502,58 +6998,29 @@ export class AnalysisView {
     const cbW = 8;
     const cbY = plot.y + 4;
     const cbH = Math.max(24, plot.h - 8);
-    const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
-    for (let i = 0; i <= 8; i++) {
-      const frac = i / 8;
-      grad.addColorStop(frac, metallicityColor(-2.5 + frac * 2.8, pal.isLight));
-    }
-    ctx.fillStyle = grad;
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    ctx.roundRect(cbX, cbY, cbW, cbH, 3);
-    ctx.fill();
-    ctx.stroke();
+    drawVerticalColorbar(ctx, {
+      x: cbX,
+      y: cbY,
+      w: cbW,
+      h: cbH,
+      mode: 'gradient',
+      steps: 8,
+      colorAt: (frac) => metallicityColor(-2.5 + frac * 2.8, pal.isLight),
+      borderColor: pal.borderHairline,
+      labels: [
+        { text: '+0.3', y: cbY + 5 },
+        { text: '-1.1', y: cbY + cbH * 0.5 },
+        { text: '-2.5', y: cbY + cbH - 5 },
+      ],
+      labelFont: `500 11px ${UI_MONO}`,
+      labelColor: pal.textMuted,
+    });
 
-    ctx.font = `500 11px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('+0.3', cbX + cbW + 4, cbY + 5);
-    ctx.fillText('-1.1', cbX + cbW + 4, cbY + cbH * 0.5);
-    ctx.fillText('-2.5', cbX + cbW + 4, cbY + cbH - 5);
-
-    // X-axis ticks & title
-    ctx.textBaseline = 'alphabetic';
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    for (const xt of xTicks) {
-      const gx = mapX(xt);
-      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
-    }
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, 'Path Length  s  [kpc]', plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
-
-    // Left Y-axis ticks & rotated title
-    ctx.font = `500 11.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    for (const yt of yTicks) {
-      const gy = mapV(yt);
-      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
-    }
-    ctx.save();
-    ctx.translate(card.x + 15, plot.y + plot.h / 2);
-    ctx.rotate(-Math.PI / 2);
-    ctx.font = `500 12px ${UI_SANS}`;
-    ctx.fillStyle = pal.textSecondary;
-    drawMathText(ctx, 'v_los  [km s^-1]', 0, 0, { align: 'center', baseline: 'middle' });
-    ctx.restore();
+    // X-axis & Left Y-axis ticks & titles
+    drawXAxisTicksAndLabel(ctx, plot, pal, xTicks, mapX, 'Path Length  s  [kpc]');
+    drawYAxisTicksAndLabel(ctx, plot, card, pal, yTicks, mapV, 'v_los  [km s⁻¹]', {
+      titleX: card.x + 15,
+    });
 
     return { rect: plot, sMin, sMax, vMin, vMax, screenPts };
   }
@@ -7573,13 +7040,7 @@ export class AnalysisView {
     const cvd = Boolean(st.colorblindSafe);
 
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     // Header title (adaptive width so never collides with colorbar or edges)
@@ -7892,33 +7353,33 @@ export class AnalysisView {
     const cbarH = Math.max(64, Math.min(165, radiusPx * 1.45));
     const cbarX = card.x + card.w - cbarAreaW + 6;
     const cbarY = cy - cbarH * 0.5;
-    const steps = 40;
-    for (let s = 0; s < steps; s++) {
-      const t = 1 - s / (steps - 1);
-      const y0 = cbarY + (s / steps) * cbarH;
-      const segH = cbarH / steps + 0.8;
-      ctx.fillStyle = sampleAzimuthalLogNColor(t, cvd, pal.isLight);
-      ctx.fillRect(cbarX, y0, cbarW, segH);
-    }
-    ctx.strokeStyle = pal.borderStrong;
-    ctx.lineWidth = 1;
-    ctx.strokeRect(cbarX + 0.5, cbarY + 0.5, cbarW - 1, cbarH - 1);
-
-    ctx.font = `600 9.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('log N', cbarX + cbarW * 0.5, cbarY - 4);
-
-    ctx.font = `500 9.5px ${UI_MONO}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText(cMax.toFixed(1), cbarX + cbarW + 4, cbarY);
-    ctx.textBaseline = 'middle';
-    ctx.fillText(((cMin + cMax) * 0.5).toFixed(1), cbarX + cbarW + 4, cbarY + cbarH * 0.5);
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(cMin.toFixed(1), cbarX + cbarW + 4, cbarY + cbarH);
+    drawVerticalColorbar(ctx, {
+      x: cbarX,
+      y: cbarY,
+      w: cbarW,
+      h: cbarH,
+      mode: 'steps',
+      steps: 40,
+      colorAt: (t) => sampleAzimuthalLogNColor(t, cvd, pal.isLight),
+      borderColor: pal.borderStrong,
+      borderWidth: 1,
+      title: {
+        text: 'log N',
+        x: cbarX + cbarW * 0.5,
+        y: cbarY - 4,
+        font: `600 9.5px ${UI_MONO}`,
+        color: pal.textSecondary,
+        align: 'center',
+        baseline: 'bottom',
+      },
+      labels: [
+        { text: cMax.toFixed(1), y: cbarY, baseline: 'top' },
+        { text: ((cMin + cMax) * 0.5).toFixed(1), y: cbarY + cbarH * 0.5, baseline: 'middle' },
+        { text: cMin.toFixed(1), y: cbarY + cbarH, baseline: 'bottom' },
+      ],
+      labelFont: `500 9.5px ${UI_MONO}`,
+      labelColor: pal.textMuted,
+    });
 
     // Subtle CVD badge if colorblindSafe is active
     if (cvd && card.w >= 260) {
@@ -7954,13 +7415,7 @@ export class AnalysisView {
     const srcPts = this.getAzimuthalSourcePoints();
 
     if (drawCardFrame) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
-      ctx.fill();
-      ctx.stroke();
+      drawAnalysisCardFrame(ctx, card, pal);
     }
 
     const leftMargin = 52;
@@ -8793,26 +8248,13 @@ export class AnalysisView {
         ? (this.losStateCache?.screenPts[idx]?.syNh ?? y)
         : (this.losKinCache?.screenPts[idx]?.syV ?? y);
 
-      const sOk = typeof sample.s_kpc === 'number' && Number.isFinite(sample.s_kpc);
-      const sSign = sOk && sample.s_kpc >= 0 ? '+' : '';
-      const sFmt = !sOk
-        ? '\u2014'
-        : Math.abs(sample.s_kpc) < 1 && Math.abs(sample.s_kpc) > 0
-          ? sample.s_kpc.toFixed(2)
-          : sample.s_kpc.toFixed(1);
-      const zOk = typeof sample.log_z === 'number' && Number.isFinite(sample.log_z);
-      const zSign = zOk && sample.log_z >= 0 ? '+' : '';
-      const vOk = typeof sample.v_los_kms === 'number' && Number.isFinite(sample.v_los_kms);
-      const vSign = vOk && sample.v_los_kms > 0 ? '+' : '';
-      const vFmt = vOk ? `${vSign}${Math.round(sample.v_los_kms)}` : '\u2014';
-      const cloudTag = sample.ionTag ? ` [${sample.ionTag}]` : '';
       const losPlotRect = isTop ? this.losStateCache?.rect : this.losKinCache?.rect;
 
       this.showTooltip(
         canvasEl,
         sx,
         sy,
-        `s=${sSign}${sFmt} kpc  v=${vFmt} km/s${cloudTag}\nlog nH=${safeFixed(sample.log_nh, 2)}  log T=${safeFixed(sample.log_t, 2)}  log Z=${zSign}${safeFixed(sample.log_z, 2)}`,
+        formatLosHoverTooltip(sample),
         losPlotRect,
       );
       this.emitLosVelocityHighlight(sample);
@@ -8830,39 +8272,19 @@ export class AnalysisView {
   }
 
   private emitLosVelocityHighlight(sample: LosProfileSample): void {
-    const safeNum = (v: unknown, digits: number, fallback = 0): number =>
-      typeof v === 'number' && Number.isFinite(v) ? Number(v.toFixed(digits)) : fallback;
-    const { sMin, sMax } = this.getLosPathBounds();
-    const sVal = typeof sample.s_kpc === 'number' && Number.isFinite(sample.s_kpc) ? sample.s_kpc : 0;
-    const rawT = (sVal - sMin) / Math.max(1e-9, sMax - sMin);
-    const tNorm = Number.isFinite(rawT) ? Math.max(0, Math.min(1, rawT)) : 0;
     const velWindow = this.lastUpdate?.state.spectraControls.velWindow ?? 500;
-    const vRounded = safeNum(sample.v_los_kms, 2);
-    const sig = `${safeFixed(sample.s_kpc, 2)}|${safeFixed(vRounded, 1)}|${safeFixed(tNorm, 3)}|${velWindow}`;
+    const { sig, detail, eventDetail } = buildLosVelocityHighlight(
+      sample,
+      this.getLosPathBounds(),
+      velWindow,
+    );
     if (sig === this.lastLosHighlightSig) return;
     this.lastLosHighlightSig = sig;
-
-    const detail: LosVelocityHighlightDetail = {
-      active: true,
-      v_kms: vRounded,
-      s_kpc: safeNum(sample.s_kpc, 3),
-      t: safeNum(tNorm, 4),
-      ion:
-        sample.ionTag ??
-        `LOS s=${typeof sample.s_kpc === 'number' && Number.isFinite(sample.s_kpc) ? `${sample.s_kpc >= 0 ? '+' : ''}${sample.s_kpc.toFixed(1)}` : '\u2014'} kpc`,
-      log_nh: safeNum(sample.log_nh, 3),
-      log_t: safeNum(sample.log_t, 3),
-      log_z: safeNum(sample.log_z, 3),
-    };
 
     this.callbacks.onHighlightVelocity?.(detail);
     window.dispatchEvent(
       new CustomEvent('cgs:highlight-velocity', {
-        detail: {
-          ...detail,
-          s: detail.t,
-          velWindow,
-        },
+        detail: eventDetail,
       }),
     );
   }
