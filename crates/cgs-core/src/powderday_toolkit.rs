@@ -1347,57 +1347,65 @@ fn synthesize_mock_images(
         };
         let (flux_mjy, ab_mag) =
             flux_mjy_and_ab_mag_with_dl(band_lum, lam_rest_um, req.redshift, dl_mpc);
-        let k_band = dust_curve_k_over_kv(lam_rest_um, req.dust_law);
+        let (pixels_norm, r50, peak_sb_mjy_sr) = if band_lum <= 0.0 || flux_mjy <= 0.0 {
+            // Complete Lyman-limit dropout or zero-flux band: blank pixel map and zero size/SB metrics
+            (vec![0.0_f64; n_pix], 0.0, 0.0)
+        } else {
+            let k_band = dust_curve_k_over_kv(lam_rest_um, req.dust_law);
 
-        let mut raw_sum = 0.0;
-        let mut max_raw = 0.0_f64;
-        for p in 0..n_pix {
-            let val = match band_id {
-                "uv_fuv" => {
-                    let atten = (-(geom_tau_base[p] * k_band).min(12.0)).exp();
-                    (0.55 * geom_disk[p] + 1.15 * geom_clump[p]) * atten
+            let mut raw_sum = 0.0;
+            let mut max_raw = 0.0_f64;
+            for p in 0..n_pix {
+                let val = match band_id {
+                    "uv_fuv" => {
+                        let atten = (-(geom_tau_base[p] * k_band).min(12.0)).exp();
+                        (0.55 * geom_disk[p] + 1.15 * geom_clump[p]) * atten
+                    }
+                    "opt_r" => {
+                        let tau_c = (geom_tau_base[p] * k_band).min(12.0);
+                        let atten_07 = (-0.7 * tau_c).exp();
+                        (0.75 * geom_disk[p] + 0.65 * geom_bulge[p] + 0.30 * geom_clump[p])
+                            * atten_07
+                    }
+                    "jwst_f444w" => {
+                        let tau_c = (geom_tau_base[p] * k_band).min(12.0);
+                        let atten_02 = (-0.2 * tau_c).exp();
+                        (0.85 * geom_disk[p] + 0.95 * geom_bulge[p] + 0.25 * geom_clump[p])
+                            * atten_02
+                    }
+                    "alma_b7" => geom_alma[p],
+                    _ => geom_disk[p],
                 }
-                "opt_r" => {
-                    let tau_c = (geom_tau_base[p] * k_band).min(12.0);
-                    let atten_07 = (-0.7 * tau_c).exp();
-                    (0.75 * geom_disk[p] + 0.65 * geom_bulge[p] + 0.30 * geom_clump[p]) * atten_07
+                .max(0.0);
+                raw[p] = val;
+                raw_sum += val;
+                if val > max_raw {
+                    max_raw = val;
                 }
-                "jwst_f444w" => {
-                    let tau_c = (geom_tau_base[p] * k_band).min(12.0);
-                    let atten_02 = (-0.2 * tau_c).exp();
-                    (0.85 * geom_disk[p] + 0.95 * geom_bulge[p] + 0.25 * geom_clump[p]) * atten_02
+            }
+
+            let inv_max_raw = 1.0 / max_raw.max(1e-30);
+            let pixels_norm: Vec<f64> = raw
+                .iter()
+                .map(|&v| (v * inv_max_raw).clamp(0.0, 1.0))
+                .collect();
+
+            // Compute half-light radius R50 in kpc using pre-sorted radial index order
+            let half_target = 0.5 * raw_sum;
+            let mut accum = 0.0;
+            let mut r50 = req.r_eff_kpc;
+            for &(r, idx) in &radial_order {
+                accum += raw[idx];
+                if accum >= half_target {
+                    r50 = r.max(0.25 * pixel_kpc);
+                    break;
                 }
-                "alma_b7" => geom_alma[p],
-                _ => geom_disk[p],
             }
-            .max(0.0);
-            raw[p] = val;
-            raw_sum += val;
-            if val > max_raw {
-                max_raw = val;
-            }
-        }
 
-        let inv_max_raw = 1.0 / max_raw.max(1e-30);
-        let pixels_norm: Vec<f64> = raw
-            .iter()
-            .map(|&v| (v * inv_max_raw).clamp(0.0, 1.0))
-            .collect();
-
-        // Compute half-light radius R50 in kpc using pre-sorted radial index order
-        let half_target = 0.5 * raw_sum;
-        let mut accum = 0.0;
-        let mut r50 = req.r_eff_kpc;
-        for &(r, idx) in &radial_order {
-            accum += raw[idx];
-            if accum >= half_target {
-                r50 = r.max(0.25 * pixel_kpc);
-                break;
-            }
-        }
-
-        let peak_flux_mjy = flux_mjy * (max_raw.max(1e-30) / raw_sum.max(1e-30));
-        let peak_sb_mjy_sr = (peak_flux_mjy * 1e-9 / pix_sr).min(1e12);
+            let peak_flux_mjy = flux_mjy * (max_raw.max(1e-30) / raw_sum.max(1e-30));
+            let peak_sb_mjy_sr = (peak_flux_mjy * 1e-9 / pix_sr).min(1e12);
+            (pixels_norm, r50, peak_sb_mjy_sr)
+        };
 
         out.push(MockBandImage {
             band_id: band_id.to_string(),
@@ -1896,14 +1904,24 @@ mod tests {
             "ALMA Band 7 flux should match rest-frame 217.5 um K-corrected flux"
         );
 
-        // Peak surface brightness must be in MJy/sr (1e-9 MJy/mJy), not raw mJy/sr
+        // Peak surface brightness must be in MJy/sr (1e-9 MJy/mJy), not raw mJy/sr;
+        // bands below the 912 A Lyman limit (e.g. GALEX FUV at z=3 -> 375 A) drop out to 0.
         for img in &res.mock_images {
-            assert!(
-                img.peak_sb_mjy_sr > 0.0 && img.peak_sb_mjy_sr < 1e9,
-                "peak_sb_mjy_sr for {} out of realistic MJy/sr bounds: {}",
-                img.band_id,
-                img.peak_sb_mjy_sr
-            );
+            let lam_rest_um = img.wavelength_um / (1.0 + smg_req.redshift);
+            if lam_rest_um < 0.0912 {
+                assert_eq!(
+                    img.peak_sb_mjy_sr, 0.0,
+                    "Lyman-limit dropout band {} must have zero peak_sb_mjy_sr",
+                    img.band_id
+                );
+            } else {
+                assert!(
+                    img.peak_sb_mjy_sr > 0.0 && img.peak_sb_mjy_sr < 1e9,
+                    "peak_sb_mjy_sr for {} out of realistic MJy/sr bounds: {}",
+                    img.band_id,
+                    img.peak_sb_mjy_sr
+                );
+            }
         }
     }
 
@@ -2021,6 +2039,18 @@ mod tests {
                 preset.request.redshift,
                 fuv.flux_mjy,
                 fuv.ab_mag
+            );
+            assert!(
+                fuv.pixels_norm.iter().all(|&v| v == 0.0),
+                "preset {preset_id} GALEX FUV dropout must have blank pixel map"
+            );
+            assert_eq!(
+                fuv.half_light_r_kpc, 0.0,
+                "preset {preset_id} GALEX FUV dropout must report zero half-light radius"
+            );
+            assert_eq!(
+                fuv.peak_sb_mjy_sr, 0.0,
+                "preset {preset_id} GALEX FUV dropout must report zero peak surface brightness"
             );
         }
     }

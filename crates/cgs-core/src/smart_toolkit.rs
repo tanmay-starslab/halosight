@@ -761,7 +761,7 @@ impl PreparedParams {
         let inv_sb_mbb_norm = 1.0 / mbb_integral_norm(t_sb, 1.8);
         let torus_tau_los = tau_v * (0.25 + 2.1 * sin_i.powf(2.2));
         let host_tau_eff = 0.22 * tau_v * (0.6 + 0.4 * sin_i);
-        let host_dust_frac = (1.0 - (-host_tau_eff).exp()).clamp(0.02, 0.95);
+        let host_dust_frac = (-(-host_tau_eff).exp_m1()).clamp(0.0, 1.0);
 
         Self {
             sb_scale: l_sb_bol_lsun * norm_scale,
@@ -1456,8 +1456,8 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
         * (best_fit.f_agn / (1.0 - best_fit.f_agn).max(0.02));
     let dust_frac = (1.0 - (-0.55 * best_fit.tau_v).exp()).clamp(0.08, 0.99);
     let best_sin_i = best_fit.inclination_deg.clamp(0.0, 90.0).to_radians().sin();
-    let host_dust_frac =
-        (1.0 - (-0.22 * best_fit.tau_v * (0.6 + 0.4 * best_sin_i)).exp()).clamp(0.02, 0.95);
+    let host_tau_eff_best = 0.22 * best_fit.tau_v * (0.6 + 0.4 * best_sin_i);
+    let host_dust_frac = (-(-host_tau_eff_best).exp_m1()).clamp(0.0, 1.0);
     let l_ir_lsun =
         (l_sb_lsun * dust_frac + 0.65 * l_agn_lsun + host_dust_frac * l_host_lsun).max(1.0);
 
@@ -2013,7 +2013,7 @@ mod tests {
             let agn_shape = 0.14 * agn_disk + (agn_hot + agn_warm + agn_cool) * agn_sil_factor;
             let break_4000 = if l < 0.40 { 0.22 } else { 1.0 };
             let host_tau_eff = 0.22 * tau_v * (0.6 + 0.4 * sin_i);
-            let host_dust_frac = (1.0 - (-host_tau_eff).exp()).clamp(0.02, 0.95);
+            let host_dust_frac = (-(-host_tau_eff).exp_m1()).clamp(0.0, 1.0);
             let host_stellar = break_4000
                 * (l / 1.6).powf(1.35)
                 * (-1.15 * (l / 1.6)).exp()
@@ -2096,7 +2096,8 @@ mod tests {
 
         // Verify host cirrus FIR emission increases monotonically with tau_v (dust energy balance)
         let p_low = SmartModelParams {
-            tau_v: 0.2,
+            tau_v: 0.05,
+            inclination_deg: 0.0,
             ..Default::default()
         };
         let p_high = SmartModelParams {
@@ -2107,8 +2108,19 @@ mod tests {
         let cir_low = evaluate_rt_sed_components_ujy(100.0, 0.5, dl_mpc, &p_low).3;
         let cir_high = evaluate_rt_sed_components_ujy(100.0, 0.5, dl_mpc, &p_high).3;
         assert!(
-            cir_high > cir_low * 3.0,
-            "host cirrus 100 um flux should increase with tau_v: low={cir_low}, high={cir_high}"
+            cir_high > cir_low * 10.0,
+            "host cirrus 100 um flux should scale with absorbed fraction 1 - exp(-host_tau_eff): low={cir_low}, high={cir_high}"
+        );
+        // Check low-tau_v (0.05, face-on) uses exact ~0.66% absorbed fraction without a 2% floor
+        let p_mid = SmartModelParams {
+            tau_v: 0.2,
+            ..p_low
+        };
+        let cir_mid = evaluate_rt_sed_components_ujy(100.0, 0.5, dl_mpc, &p_mid).3;
+        let ratio_mid_low = cir_mid / cir_low;
+        assert!(
+            ratio_mid_low > 3.5,
+            "cirrus flux at tau_v=0.2 vs 0.05 (face-on) should scale ~4x without floor clamp, got ratio={ratio_mid_low:.3}"
         );
     }
 
