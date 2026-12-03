@@ -54,6 +54,8 @@ export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'yt-workbench',
 ] as const;
 
+export const TOOLKIT_REGISTRY_COUNT: number = BUILTIN_TOOLKIT_IDS.length;
+
 export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',

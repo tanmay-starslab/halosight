@@ -1,4 +1,5 @@
 import type { IconName } from '../components/IconSprite';
+import { registerLabsHubCatalog } from '../state/shortcutsStore';
 
 export type LabsHubCategoryId =
   | 'all'
@@ -1314,6 +1315,9 @@ export function filterLabsHubEntries(
 }
 
 export const LABS_HUB_PANEL_ID = 'labs-hub-panel';
+
+// Hydrate shortcutsStore with the full catalog once this lazy chunk loads.
+registerLabsHubCatalog(LABS_HUB_CATALOG);
 
 export function labsHubTabId(category: LabsHubCategoryId): string {
   return `labs-hub-tab-${category}`;
