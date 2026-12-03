@@ -112,6 +112,16 @@ describe('Wave-78B WCAG 1.3.1 / 4.1.2 modal form control accessible names (A54A-
     assert.match(ba, /data-col="ion"\s+aria-label=/);
     assert.match(ba, /data-col="log_n"\s+aria-label=/);
     assert.match(ba, /data-col="sigma"\s+aria-label=/);
+    assert.match(
+      ba,
+      /\[data-col="log_n"\]'\)?\??\.setAttribute\(\s*'aria-label',\s*`Log10 column density for \$\{nextIon\} row \$\{idx \+ 1\}`/,
+      'Expected ion selector change handler to sync log_n aria-label',
+    );
+    assert.match(
+      ba,
+      /\[data-col="sigma"\]'\)?\??\.setAttribute\(\s*'aria-label',\s*`Column density uncertainty sigma for \$\{nextIon\} row \$\{idx \+ 1\}`/,
+      'Expected ion selector change handler to sync sigma aria-label',
+    );
 
     const udw = readComponent('UpstreamDynamicsWorkbenchModal.ts');
     assert.match(udw, /id="udw-ic-path"\s+aria-label=/);

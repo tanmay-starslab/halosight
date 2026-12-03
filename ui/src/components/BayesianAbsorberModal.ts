@@ -1629,7 +1629,16 @@ export class BayesianAbsorberModal {
     this.obsTbodyEl.querySelectorAll<HTMLTableRowElement>('tr').forEach((tr) => {
       const idx = Number(tr.dataset.row);
       tr.querySelector<HTMLSelectElement>('[data-col="ion"]')?.addEventListener('change', (e) => {
-        this.observations[idx].ion = (e.target as HTMLSelectElement).value;
+        const nextIon = (e.target as HTMLSelectElement).value;
+        this.observations[idx].ion = nextIon;
+        tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.setAttribute(
+          'aria-label',
+          `Log10 column density for ${nextIon} row ${idx + 1}`,
+        );
+        tr.querySelector<HTMLInputElement>('[data-col="sigma"]')?.setAttribute(
+          'aria-label',
+          `Column density uncertainty sigma for ${nextIon} row ${idx + 1}`,
+        );
       });
       tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.addEventListener('change', (e) => {
         const v = Number((e.target as HTMLInputElement).value);
