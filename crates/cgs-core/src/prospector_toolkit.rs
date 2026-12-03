@@ -833,17 +833,21 @@ fn build_rest_wavelength_grid() -> Vec<f64> {
         let f = i as f64 / (n_log - 1) as f64;
         grid.push((log_min + f * (log_max - log_min)).exp());
     }
-    // Add dense sampling around major nebular lines so lines are resolved cleanly
-    let key_lines_um = [
-        0.0912, 0.1216, 0.3727, 0.4340, 0.4861, 0.4959, 0.5007, 0.6563, 0.6584, 0.6717, 1.8751,
+    // Add dense sampling around the Lyman limit and major nebular lines so lines are resolved cleanly
+    for &offset in &[-0.0025, -0.0010, 0.0, 0.0010, 0.0025] {
+        grid.push(0.0912 + offset);
+    }
+    const LINE_SIGMA_OFFSETS: [f64; 11] = [
+        -5.0, -3.5, -2.5, -1.5, -0.75, 0.0, 0.75, 1.5, 2.5, 3.5, 5.0,
     ];
-    for &lam0 in &key_lines_um {
-        for &offset in &[-0.0025, -0.0010, 0.0, 0.0010, 0.0025] {
-            grid.push(lam0 + offset);
+    for &lam0 in &NEB_LINE_WAVELENGTHS_UM {
+        let sigma_lam = lam0 * 0.0022;
+        for &m in &LINE_SIGMA_OFFSETS {
+            grid.push(lam0 + m * sigma_lam);
         }
     }
     grid.sort_by(|a, b| a.total_cmp(b));
-    grid.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+    grid.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
     grid
 }
 
@@ -924,7 +928,8 @@ fn static_sed_grid() -> &'static StaticSedGrid {
             smooth_step_4000.push(ss);
         }
 
-        // Precompute sparse Gaussian kernels for the 10 fixed nebular lines
+        // Precompute sparse Gaussian kernels for the 10 fixed nebular lines, normalized
+        // to unit discrete trapezoidal integral on (wave_rest, dnu_rest) to conserve line flux.
         let neb_line_kernels: Vec<Vec<(usize, f64)>> = NEB_LINE_WAVELENGTHS_UM
             .iter()
             .map(|&lam0_um| {
@@ -935,8 +940,20 @@ fn static_sed_grid() -> &'static StaticSedGrid {
                 let mut entries = Vec::new();
                 for (j, &lam) in wave_rest.iter().enumerate() {
                     let d = (lam - lam0_um) / sigma_lam_um;
-                    if d.abs() < 5.0 {
+                    if d.abs() <= 5.0 {
                         entries.push((j, norm * (-0.5 * d * d).exp()));
+                    }
+                }
+                let mut trapz = 0.0;
+                for &(j, w) in &entries {
+                    let dnu_left = if j > 0 { dnu_rest[j - 1] } else { 0.0 };
+                    let dnu_right = if j + 1 < n { dnu_rest[j] } else { 0.0 };
+                    trapz += w * 0.5 * (dnu_left + dnu_right);
+                }
+                if trapz > 0.0 {
+                    let inv_trapz = 1.0 / trapz;
+                    for (_, w) in &mut entries {
+                        *w *= inv_trapz;
                     }
                 }
                 entries
@@ -2858,6 +2875,37 @@ mod tests {
                 let expected = if i == j { 1.0 } else { 0.0 };
                 assert!((dot - expected).abs() < 1e-12, "5x5 inverse mismatch at ({i},{j}): {dot}");
             }
+        }
+    }
+
+    #[test]
+    fn test_nebular_line_kernels_conserve_flux_on_dnu_grid() {
+        let grid = static_sed_grid();
+        let n = grid.wave_rest.len();
+        assert_eq!(grid.neb_line_kernels.len(), NEB_LINE_WAVELENGTHS_UM.len());
+
+        for (line_idx, &lam0_um) in NEB_LINE_WAVELENGTHS_UM.iter().enumerate() {
+            let kernel = &grid.neb_line_kernels[line_idx];
+            assert!(
+                kernel.len() >= 9,
+                "Nebular line {lam0_um} um should be well-resolved on wave_rest, got {} points",
+                kernel.len()
+            );
+
+            // Reconstruct dense L_nu vector for a unit-luminosity (1 erg/s) line and integrate
+            // with the exact same trapezoidal rule over dnu_rest used in SED bolometric integrals.
+            let mut l_nu = vec![0.0_f64; n];
+            for &(j, w) in kernel {
+                l_nu[j] = w;
+            }
+            let mut integral = 0.0;
+            for j in 0..(n - 1) {
+                integral += 0.5 * (l_nu[j] + l_nu[j + 1]) * grid.dnu_rest[j];
+            }
+            assert!(
+                (integral - 1.0).abs() < 1e-12,
+                "Nebular line {lam0_um} um violates flux conservation: discrete trapz = {integral:.12}"
+            );
         }
     }
 }

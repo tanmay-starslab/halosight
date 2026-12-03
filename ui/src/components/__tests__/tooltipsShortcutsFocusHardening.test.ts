@@ -90,15 +90,15 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
     );
   });
 
-  it('preserves :focus-visible outlines on Scaling Explorer and Universal Importer inputs in studio.css', () => {
-    const css = uiSrc('styles/studio.css');
+  it('preserves :focus-visible outlines on Scaling Explorer and Universal Importer inputs in their extracted stylesheets', () => {
+    const seCss = uiSrc('styles/scaling-explorer-modal.css');
     const uimpCss = uiSrc('styles/universal-importer-modal.css');
     assert.ok(
-      css.includes('.se-axis-select:focus:not(:focus-visible) {\n  outline: none;\n}'),
+      seCss.includes('.se-axis-select:focus:not(:focus-visible) {\n  outline: none;\n}'),
       '.se-axis-select must only suppress outline for :focus:not(:focus-visible)',
     );
     assert.ok(
-      css.includes('.se-axis-select:focus-visible {\n  outline: 2px solid var(--focus-ring);'),
+      seCss.includes('.se-axis-select:focus-visible {\n  outline: 2px solid var(--focus-ring);'),
       '.se-axis-select must restore :focus-visible outline',
     );
     assert.ok(
@@ -116,17 +116,17 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
   });
 
   it('preserves :focus-visible outlines on ProjectBundleModal inputs and textareas', () => {
-    const pbSrc = uiSrc('components/ProjectBundleModal.ts');
+    const pbCss = uiSrc('styles/project-bundle-modal.css');
     assert.ok(
-      pbSrc.includes('.pb-input:focus:not(:focus-visible),\n    .pb-textarea:focus:not(:focus-visible)'),
+      pbCss.includes('.pb-input:focus:not(:focus-visible),\n.pb-textarea:focus:not(:focus-visible)'),
       'ProjectBundleModal must scope outline: none to :focus:not(:focus-visible)',
     );
     assert.ok(
-      pbSrc.includes('.pb-input:focus-visible,\n    .pb-textarea:focus-visible'),
+      pbCss.includes('.pb-input:focus-visible,\n.pb-textarea:focus-visible'),
       'ProjectBundleModal must define :focus-visible ring for inputs and textareas',
     );
     assert.ok(
-      pbSrc.includes('outline: 2px solid var(--focus-ring);'),
+      pbCss.includes('outline: 2px solid var(--focus-ring);'),
       'ProjectBundleModal :focus-visible must restore 2px var(--focus-ring)',
     );
   });
