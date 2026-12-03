@@ -886,10 +886,10 @@ impl CellTauEvaluator {
                 let ov_hi = hi.min(eval_end);
                 if ov_lo <= ov_hi {
                     let mut acc = 0.0_f64;
-                    for j in ov_lo..=ov_hi {
-                        acc += tau_0 * h_slice[j - eval_start];
+                    for &h in &h_slice[(ov_lo - eval_start)..=(ov_hi - eval_start)] {
+                        acc += h;
                     }
-                    out_tau[idx] = acc / (hi - lo + 1) as f64;
+                    out_tau[idx] = acc * (tau_0 / (hi - lo + 1) as f64);
                 } else {
                     out_tau[idx] = 0.0;
                 }
@@ -949,9 +949,12 @@ fn synthesize_ion_spectrum_impl(
     let half_k = (k - 1) / 2;
     let n_fine = (n_pix - 1) * k + 1;
     let dv_f = dv / k as f64;
-    let velocity_f: Vec<f64> = (0..n_fine)
-        .map(|j| cfg.v_min_kms + (j as f64) * dv_f)
-        .collect();
+    let velocity_f_owned: Option<Vec<f64>> = if k == 1 || lines.is_empty() {
+        None
+    } else {
+        Some((0..n_fine).map(|j| cfg.v_min_kms + (j as f64) * dv_f).collect())
+    };
+    let velocity_f: &[f64] = velocity_f_owned.as_deref().unwrap_or(&velocity_kms);
 
     let inv_dv_f = 1.0 / dv_f;
     let mut tau_f = vec![0.0_f64; n_fine];
@@ -992,78 +995,90 @@ fn synthesize_ion_spectrum_impl(
             }
         };
 
-    if use_batch_simd {
-        if lines.len() >= 64 && lines.len().saturating_mul(n_fine) >= 131_072 {
-            // Deterministic chunked parallel reduction: each chunk accumulates into its own
-            // optical-depth buffer and partials are summed in fixed chunk order.
-            let n_threads = rayon::current_num_threads().max(1);
-            let chunk_size = lines.len().div_ceil(n_threads).max(16);
-            let partials: Vec<Vec<f64>> = lines
-                .par_chunks(chunk_size)
-                .map(|chunk| {
-                    let mut local_tau = vec![0.0_f64; n_fine];
-                    let mut u_buf = vec![0.0_f64; n_fine];
-                    let mut h_buf = vec![0.0_f64; n_fine];
-                    accumulate_lines_simd(chunk, &mut local_tau, &mut u_buf, &mut h_buf);
-                    local_tau
-                })
-                .collect();
-            for partial in &partials {
-                for (dst, &src) in tau_f.iter_mut().zip(partial.iter()) {
-                    *dst += src;
+    if !lines.is_empty() {
+        if use_batch_simd {
+            if lines.len() >= 64 && lines.len().saturating_mul(n_fine) >= 131_072 {
+                // Deterministic chunked parallel reduction: each chunk accumulates into its own
+                // optical-depth buffer and partials are summed in fixed chunk order.
+                let n_threads = rayon::current_num_threads().max(1);
+                let chunk_size = lines.len().div_ceil(n_threads).max(16);
+                let partials: Vec<Vec<f64>> = lines
+                    .par_chunks(chunk_size)
+                    .map(|chunk| {
+                        let mut local_tau = vec![0.0_f64; n_fine];
+                        let mut u_buf = vec![0.0_f64; n_fine];
+                        let mut h_buf = vec![0.0_f64; n_fine];
+                        accumulate_lines_simd(chunk, &mut local_tau, &mut u_buf, &mut h_buf);
+                        local_tau
+                    })
+                    .collect();
+                for partial in &partials {
+                    for (dst, &src) in tau_f.iter_mut().zip(partial.iter()) {
+                        *dst += src;
+                    }
                 }
+            } else {
+                let mut u_buf = vec![0.0_f64; n_fine];
+                let mut h_buf = vec![0.0_f64; n_fine];
+                accumulate_lines_simd(&lines, &mut tau_f, &mut u_buf, &mut h_buf);
             }
         } else {
-            let mut u_buf = vec![0.0_f64; n_fine];
-            let mut h_buf = vec![0.0_f64; n_fine];
-            accumulate_lines_simd(&lines, &mut tau_f, &mut u_buf, &mut h_buf);
-        }
-    } else {
-        for &(v0, b_kms, a_damp, tau_0) in &lines {
-            let inv_b_kms = 1.0 / b_kms;
-            let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
-            let (p_start, p_end) = if use_full {
-                (0usize, n_fine - 1)
-            } else {
-                let half_w = 12.0 * b_kms;
-                let Some(bounds) =
-                    voigt_window_bounds(v0, half_w, cfg.v_min_kms, inv_dv_f, n_fine)
-                else {
-                    continue;
+            for &(v0, b_kms, a_damp, tau_0) in &lines {
+                let inv_b_kms = 1.0 / b_kms;
+                let use_full = tau_0 * a_damp > 1e-4 || tau_0 > 5.0;
+                let (p_start, p_end) = if use_full {
+                    (0usize, n_fine - 1)
+                } else {
+                    let half_w = 12.0 * b_kms;
+                    let Some(bounds) =
+                        voigt_window_bounds(v0, half_w, cfg.v_min_kms, inv_dv_f, n_fine)
+                    else {
+                        continue;
+                    };
+                    bounds
                 };
-                bounds
-            };
-            for p in p_start..=p_end {
-                let u = (velocity_f[p] - v0) * inv_b_kms;
-                tau_f[p] += tau_0 * faddeeva_voigt_h(a_damp, u);
+                for p in p_start..=p_end {
+                    let u = (velocity_f[p] - v0) * inv_b_kms;
+                    tau_f[p] += tau_0 * faddeeva_voigt_h(a_damp, u);
+                }
             }
         }
     }
 
-    let flux_true_f: Vec<f64> = tau_f.iter().map(|&t| (-t.min(500.0)).exp()).collect();
-
-    // Equivalent width W_r = (lambda_0 / c) * integral (1 - F) dv [Angstrom], on the fine grid
-    let ew_angstrom: f64 = flux_true_f
-        .iter()
-        .map(|&f| (1.0 - f).max(0.0))
-        .sum::<f64>()
-        * (dv_f * (spec.lambda_a / C_KMS));
-
-    // Box-average onto the output pixels (ends clamped to the grid); k == 1 is zero-copy.
-    let (tau, flux_true) = if k == 1 {
-        (tau_f, flux_true_f)
+    // Fuse exp(-tau), equivalent width integration, and disjoint box-averaging onto the output
+    // grid so k > 1 avoids allocating an intermediate `flux_true_f: Vec<f64>` of length `n_fine`.
+    let (tau, flux_true, ew_sum) = if k == 1 {
+        let mut flux_true = Vec::with_capacity(n_fine);
+        let mut ew_sum = 0.0_f64;
+        for &t in &tau_f {
+            let f = (-t.min(500.0)).exp();
+            ew_sum += (1.0 - f).max(0.0);
+            flux_true.push(f);
+        }
+        (tau_f, flux_true, ew_sum)
     } else {
-        let bin = |fine: &[f64]| -> Vec<f64> {
-            (0..n_pix)
-                .map(|i| {
-                    let lo = (i * k).saturating_sub(half_k);
-                    let hi = (i * k + half_k).min(n_fine - 1);
-                    fine[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64
-                })
-                .collect()
-        };
-        (bin(&tau_f), bin(&flux_true_f))
+        let mut tau = Vec::with_capacity(n_pix);
+        let mut flux_true = Vec::with_capacity(n_pix);
+        let mut ew_sum = 0.0_f64;
+        let n_fine_last = n_fine - 1;
+        for i in 0..n_pix {
+            let lo = (i * k).saturating_sub(half_k);
+            let hi = (i * k + half_k).min(n_fine_last);
+            let mut t_acc = 0.0_f64;
+            let mut f_acc = 0.0_f64;
+            for &t in &tau_f[lo..=hi] {
+                let f = (-t.min(500.0)).exp();
+                t_acc += t;
+                f_acc += f;
+                ew_sum += (1.0 - f).max(0.0);
+            }
+            let inv_cnt = 1.0 / (hi - lo + 1) as f64;
+            tau.push(t_acc * inv_cnt);
+            flux_true.push(f_acc * inv_cnt);
+        }
+        (tau, flux_true, ew_sum)
     };
+    let ew_angstrom = ew_sum * (dv_f * (spec.lambda_a / C_KMS));
 
     // The LSF runs on the output grid, as in Trident: its cost stays within the `sanitized()`
     // bounds and the UI's re-convolution of `flux_true` (ui/src/lib/lsf.ts) reproduces it exactly.
@@ -1175,26 +1190,32 @@ pub fn convolve_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec<f64>
         let m = ((n - 1) as f64 / stride as f64).ceil() as usize + 1;
         if m >= 3 && m < n {
             let step = (n - 1) as f64 / (m - 1) as f64;
-            let coarse: Vec<f64> = (0..m)
-                .map(|j| {
+            let inv_step = 1.0 / step;
+            let (kernel, radius) = build_gaussian_lsf_kernel(m, sigma_pix * inv_step);
+            let mut out = vec![0.0_f64; n];
+            COARSE_LSF_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (coarse, coarse_lsf) = &mut *scratch;
+                coarse.resize(m, 0.0);
+                coarse_lsf.resize(m, 0.0);
+                for (j, slot) in coarse.iter_mut().enumerate().take(m) {
                     let lo = ((j as f64 - 0.5) * step).ceil().max(0.0) as usize;
                     let hi = ((j as f64 + 0.5) * step).floor().min((n - 1) as f64) as usize;
-                    if lo <= hi {
+                    *slot = if lo <= hi {
                         flux[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64
                     } else {
                         flux[((j as f64) * step).round().clamp(0.0, (n - 1) as f64) as usize]
-                    }
-                })
-                .collect();
-            let coarse_lsf = convolve_lsf_direct(&coarse, sigma_pix / step);
-            return (0..n)
-                .map(|i| {
-                    let t = (i as f64) / step;
+                    };
+                }
+                convolve_lsf_with_kernel_into(&coarse[..m], &kernel, radius, &mut coarse_lsf[..m]);
+                for (i, slot) in out.iter_mut().enumerate().take(n) {
+                    let t = (i as f64) * inv_step;
                     let j0 = (t.floor() as usize).min(m - 2);
                     let frac = (t - j0 as f64).clamp(0.0, 1.0);
-                    coarse_lsf[j0] * (1.0 - frac) + coarse_lsf[j0 + 1] * frac
-                })
-                .collect();
+                    *slot = coarse_lsf[j0] * (1.0 - frac) + coarse_lsf[j0 + 1] * frac;
+                }
+            });
+            return out;
         }
     }
     convolve_lsf_direct(flux, sigma_pix)
@@ -1202,13 +1223,17 @@ pub fn convolve_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec<f64>
 
 fn build_gaussian_lsf_kernel(n: usize, sigma_pix: f64) -> (Vec<f64>, usize) {
     let radius = ((4.0 * sigma_pix).ceil() as usize).clamp(1, n / 2);
-    let mut kernel = Vec::with_capacity(2 * radius + 1);
-    let mut ksum = 0.0;
-    for k in -(radius as isize)..=(radius as isize) {
-        let x = (k as f64) / sigma_pix;
-        let w = (-0.5 * x * x).exp();
-        kernel.push(w);
-        ksum += w;
+    let len = 2 * radius + 1;
+    let mut kernel = vec![0.0_f64; len];
+    let neg_half_inv_s2 = -0.5 / (sigma_pix * sigma_pix);
+    kernel[radius] = 1.0;
+    let mut ksum = 1.0;
+    for k in 1..=radius {
+        let kf = k as f64;
+        let w = (neg_half_inv_s2 * kf * kf).exp();
+        kernel[radius - k] = w;
+        kernel[radius + k] = w;
+        ksum += 2.0 * w;
     }
     let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
@@ -1418,12 +1443,12 @@ pub fn snr_per_pixel(snr_res: f64, dv_kms: f64, resolving_power: Option<f64>) ->
 /// the per-resolution-element value instead.
 pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f64>) {
     let mut rng = SplitMix64::new(seed);
-    let snr = snr.clamp(1e-3, 1e4);
-    let sigma_bg = 0.15;
+    let inv_snr = 1.0 / snr.clamp(1e-3, 1e4);
+    const SIGMA_BG_SQ: f64 = 0.15 * 0.15;
     let mut noisy = Vec::with_capacity(flux.len());
     let mut errs = Vec::with_capacity(flux.len());
     for &f in flux {
-        let sigma = (f.max(0.0) + sigma_bg * sigma_bg).sqrt() / snr;
+        let sigma = (f.max(0.0) + SIGMA_BG_SQ).sqrt() * inv_snr;
         let val = f + rng.next_gaussian() * sigma;
         noisy.push(val);
         errs.push(sigma);
@@ -1432,28 +1457,34 @@ pub fn apply_photon_noise(flux: &[f64], snr: f64, seed: u64) -> (Vec<f64>, Vec<f
 }
 
 fn compute_kinematics(v: &[f64], tau: &[f64]) -> (f64, f64) {
-    let total: f64 = tau.iter().sum();
-    if total <= 1e-12 || v.is_empty() {
+    let n = v.len().min(tau.len());
+    if n == 0 {
         return (0.0, 0.0);
     }
-    let v_cen = v
-        .iter()
-        .zip(tau.iter())
-        .map(|(&vi, &ti)| vi * ti)
-        .sum::<f64>()
-        / total;
+    let mut total = 0.0_f64;
+    let mut v_weighted = 0.0_f64;
+    for (&vi, &ti) in v[..n].iter().zip(&tau[..n]) {
+        total += ti;
+        v_weighted += vi * ti;
+    }
+    if total <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    let v_cen = v_weighted / total;
 
+    let thresh_05 = 0.05 * total;
+    let thresh_95 = 0.95 * total;
     let mut cum = 0.0;
     let mut v05 = v[0];
-    let mut v95 = v.last().copied().unwrap_or(v05);
+    let mut v95 = v[n - 1];
     let mut found_05 = false;
-    for (&vi, &ti) in v.iter().zip(tau.iter()) {
-        cum += ti / total;
-        if !found_05 && cum >= 0.05 {
+    for (&vi, &ti) in v[..n].iter().zip(&tau[..n]) {
+        cum += ti;
+        if !found_05 && cum >= thresh_05 {
             v05 = vi;
             found_05 = true;
         }
-        if cum >= 0.95 {
+        if cum >= thresh_95 {
             v95 = vi;
             break;
         }
@@ -1474,10 +1505,10 @@ fn eval_component_tau_into(
 ) {
     let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.0));
     let b_kms = comp.b_kms.clamp(2.0, 300.0);
-    let b_cms = b_kms * 1e5;
     let inv_b_kms = 1.0 / b_kms;
-    let a_damp = a_prefactor / b_cms;
-    let tau_0 = coeff_tau * n_col / b_cms;
+    let inv_b_cms = inv_b_kms * 1e-5;
+    let a_damp = a_prefactor * inv_b_cms;
+    let tau_0 = coeff_tau * n_col * inv_b_cms;
     for (u, &v) in u_buf.iter_mut().zip(v_grid.iter()) {
         *u = (v - comp.v_center_kms) * inv_b_kms;
     }
@@ -1602,10 +1633,18 @@ pub fn fit_voigt_components_with_lsf(
         .iter()
         .map(|&e| if e.is_finite() && e > 0.0 { e } else { 0.05 })
         .collect();
-    let v_eval: Vec<f64> = v_slice
-        .iter()
-        .map(|&v| if v.is_finite() { v } else { v_lo })
-        .collect();
+    let all_v_finite = n_finite == n;
+    let v_eval_owned: Option<Vec<f64>> = if all_v_finite {
+        None
+    } else {
+        Some(
+            v_slice
+                .iter()
+                .map(|&v| if v.is_finite() { v } else { v_lo })
+                .collect(),
+        )
+    };
+    let v_eval: &[f64] = v_eval_owned.as_deref().unwrap_or(v_slice);
 
     let spec = ion.spec();
     let lambda_cm = spec.lambda_a * 1e-8;
@@ -1699,15 +1738,17 @@ pub fn fit_voigt_components_with_lsf(
             eval_component_tau_into(
                 a_prefactor,
                 coeff_tau,
-                &v_eval,
+                v_eval,
                 comp,
                 &mut u_buf,
                 &mut h_buf,
                 &mut ct,
             );
-            for p in 0..n {
-                if !v_slice[p].is_finite() {
-                    ct[p] = 0.0;
+            if !all_v_finite {
+                for p in 0..n {
+                    if !v_slice[p].is_finite() {
+                        ct[p] = 0.0;
+                    }
                 }
             }
             ct
@@ -1717,12 +1758,19 @@ pub fn fit_voigt_components_with_lsf(
     let eval_flux_and_chi2 = |flux_buf: &[f64], model_buf: &mut [f64]| -> f64 {
         lsf_plan.convolve_into(flux_buf, model_buf);
         let mut c2 = 0.0;
-        for i in 0..n {
-            if !v_slice[i].is_finite() {
-                continue;
+        if all_v_finite {
+            for i in 0..n {
+                let r = (clean_flux[i] - model_buf[i]) * inv_err[i];
+                c2 += r * r;
             }
-            let r = (clean_flux[i] - model_buf[i]) * inv_err[i];
-            c2 += r * r;
+        } else {
+            for i in 0..n {
+                if !v_slice[i].is_finite() {
+                    continue;
+                }
+                let r = (clean_flux[i] - model_buf[i]) * inv_err[i];
+                c2 += r * r;
+            }
         }
         c2
     };
@@ -1764,7 +1812,7 @@ pub fn fit_voigt_components_with_lsf(
                 if (cand - orig).abs() == 0.0 {
                     continue;
                 }
-                let n_scale = 10.0_f64.powf(cand) / 10.0_f64.powf(orig);
+                let n_scale = 10.0_f64.powf(cand - orig);
                 let ct_k = &comp_taus[k];
                 for p in 0..n {
                     flux_buf[p] = (-(other_tau[p] + ct_k[p] * n_scale).min(500.0)).exp();
@@ -1791,17 +1839,23 @@ pub fn fit_voigt_components_with_lsf(
                 eval_component_tau_into(
                     a_prefactor,
                     coeff_tau,
-                    &v_eval,
+                    v_eval,
                     &components[k],
                     &mut u_buf,
                     &mut h_buf,
                     &mut cand_tau,
                 );
-                for p in 0..n {
-                    if !v_slice[p].is_finite() {
-                        cand_tau[p] = 0.0;
+                if all_v_finite {
+                    for p in 0..n {
+                        flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
                     }
-                    flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
+                } else {
+                    for p in 0..n {
+                        if !v_slice[p].is_finite() {
+                            cand_tau[p] = 0.0;
+                        }
+                        flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
+                    }
                 }
                 let c2 = eval_flux_and_chi2(&flux_buf, &mut model_buf);
                 if c2 < best_chi2 {
@@ -1824,17 +1878,23 @@ pub fn fit_voigt_components_with_lsf(
                 eval_component_tau_into(
                     a_prefactor,
                     coeff_tau,
-                    &v_eval,
+                    v_eval,
                     &components[k],
                     &mut u_buf,
                     &mut h_buf,
                     &mut cand_tau,
                 );
-                for p in 0..n {
-                    if !v_slice[p].is_finite() {
-                        cand_tau[p] = 0.0;
+                if all_v_finite {
+                    for p in 0..n {
+                        flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
                     }
-                    flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
+                } else {
+                    for p in 0..n {
+                        if !v_slice[p].is_finite() {
+                            cand_tau[p] = 0.0;
+                        }
+                        flux_buf[p] = (-(other_tau[p] + cand_tau[p]).min(500.0)).exp();
+                    }
                 }
                 let c2 = eval_flux_and_chi2(&flux_buf, &mut model_buf);
                 if c2 < best_chi2 {
@@ -3398,6 +3458,153 @@ mod tests {
                 "LsfPlan::Direct COS mismatch at i={i}: got={} vs expected={}",
                 got[i],
                 expected[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_batch23_voigt_oversampled_synthesis_and_kinematics_parity() {
+        // Verify fused k > 1 box-averaging + EW integration + kinematics against an unfused
+        // reference evaluation on the fine grid, plus k == 1 and empty-sample edge cases.
+        let cfg_over = SynthesisConfig {
+            v_min_kms: -400.0,
+            v_max_kms: 400.0,
+            num_pixels: 81, // 10 km/s pixels -> forces k > 1 for narrow MgII
+            b_turb_kms: 2.0,
+            resolving_power: None,
+            snr: None,
+            ..SynthesisConfig::default()
+        };
+        let mut s1 = single_cell(&[IonId::MgII], 13.1, -37.5);
+        s1[0].temp_k = 1500.0;
+        let mut s2 = single_cell(&[IonId::MgII], 12.6, 52.3);
+        s2[0].temp_k = 4000.0;
+        let samples = vec![s1[0].clone(), s2[0].clone()];
+
+        let k = oversample_factor(IonId::MgII, &samples, &cfg_over);
+        assert!(k > 1, "expected oversampling k > 1, got {k}");
+
+        let got = synthesize_ion_spectrum(IonId::MgII, &samples, &cfg_over);
+        let got_scalar = synthesize_ion_spectrum_scalar(IonId::MgII, &samples, &cfg_over);
+
+        // Reference: synthesize directly on the fine grid (k_fixed = 1, n_fine pixels) and box-average.
+        let n_pix = cfg_over.num_pixels;
+        let n_fine = (n_pix - 1) * k + 1;
+        let half_k = (k - 1) / 2;
+        let cfg_fine = SynthesisConfig {
+            num_pixels: n_fine,
+            ..cfg_over.clone()
+        };
+        let fine = synthesize_ion_spectrum_with_k(IonId::MgII, &samples, &cfg_fine, 1);
+
+        assert!(
+            (got.ew_angstrom - fine.ew_angstrom).abs() <= 1e-13 * fine.ew_angstrom.max(1.0),
+            "EW parity mismatch: got={} vs fine={}",
+            got.ew_angstrom,
+            fine.ew_angstrom
+        );
+        for i in 0..n_pix {
+            let lo = (i * k).saturating_sub(half_k);
+            let hi = (i * k + half_k).min(n_fine - 1);
+            let ref_tau = fine.tau[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
+            let ref_flux = fine.flux_true[lo..=hi].iter().sum::<f64>() / (hi - lo + 1) as f64;
+            assert!(
+                (got.tau[i] - ref_tau).abs() <= 1e-13 * ref_tau.max(1.0),
+                "tau[{i}] mismatch: got={} vs ref={ref_tau}",
+                got.tau[i]
+            );
+            assert!(
+                (got.flux_true[i] - ref_flux).abs() <= 1e-13,
+                "flux_true[{i}] mismatch: got={} vs ref={ref_flux}",
+                got.flux_true[i]
+            );
+            assert!(
+                (got.tau[i] - got_scalar.tau[i]).abs() <= 1e-11 * got_scalar.tau[i].max(1.0),
+                "SIMD vs scalar tau[{i}] mismatch"
+            );
+        }
+
+        // Verify compute_kinematics parity against naive 3-pass reference
+        let total: f64 = got.tau.iter().sum();
+        let ref_vcen: f64 = got
+            .velocity_kms
+            .iter()
+            .zip(&got.tau)
+            .map(|(&v, &t)| v * t)
+            .sum::<f64>()
+            / total;
+        let mut cum = 0.0;
+        let mut v05 = got.velocity_kms[0];
+        let mut v95 = *got.velocity_kms.last().unwrap();
+        let mut f05 = false;
+        for (&v, &t) in got.velocity_kms.iter().zip(&got.tau) {
+            cum += t / total;
+            if !f05 && cum >= 0.05 {
+                v05 = v;
+                f05 = true;
+            }
+            if cum >= 0.95 {
+                v95 = v;
+                break;
+            }
+        }
+        assert!((got.v_centroid_kms - ref_vcen).abs() <= 1e-12);
+        assert!((got.dv90_kms - (v95 - v05).max(0.0)).abs() <= 1e-12);
+
+        // Empty-line fast path must return exact continuum
+        let empty = synthesize_ion_spectrum(IonId::OVI, &[], &cfg_over);
+        assert_eq!(empty.ew_angstrom, 0.0);
+        assert!(empty.tau.iter().all(|&t| t == 0.0));
+        assert!(empty.flux_true.iter().all(|&f| f == 1.0));
+    }
+
+    #[test]
+    fn test_batch23_gaussian_lsf_symmetry_and_coarse_scratch_parity() {
+        // Symmetric kernel builder must match the full -radius..=radius reference to <= 1e-15
+        for &(n, sigma) in &[(64usize, 1.7_f64), (257, 8.35), (1024, 31.9)] {
+            let (k_fast, r_fast) = build_gaussian_lsf_kernel(n, sigma);
+            let r_ref = ((4.0 * sigma).ceil() as usize).clamp(1, n / 2);
+            assert_eq!(r_fast, r_ref);
+            let mut k_ref = Vec::with_capacity(2 * r_ref + 1);
+            let mut sum = 0.0;
+            for k in -(r_ref as isize)..=(r_ref as isize) {
+                let x = (k as f64) / sigma;
+                let w = (-0.5 * x * x).exp();
+                k_ref.push(w);
+                sum += w;
+            }
+            for w in &mut k_ref {
+                *w /= sum;
+            }
+            for (i, (&a, &b)) in k_fast.iter().zip(&k_ref).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-15,
+                    "kernel[{i}] mismatch for n={n}, sigma={sigma}: {a} vs {b}"
+                );
+            }
+        }
+
+        // Coarse convolve_lsf path (sigma_pix > MAX_LSF_PIXELS_PER_SIGMA) must match LsfPlan::Coarse
+        let n = 512usize;
+        let dv = 1.5;
+        let r = 1_000.0;
+        let flux: Vec<f64> = (0..n)
+            .map(|i| {
+                let v = (i as f64 - 256.0) * dv;
+                1.0 - 0.7 * (-0.5 * (v / 28.0).powi(2)).exp()
+            })
+            .collect();
+        let out_direct_call = convolve_lsf(&flux, dv, r);
+        let plan = LsfPlan::build(n, dv, 1215.67, Some(r), None);
+        assert!(matches!(plan, LsfPlan::Coarse { .. }));
+        let mut out_plan = vec![0.0_f64; n];
+        plan.convolve_into(&flux, &mut out_plan);
+        for i in 0..n {
+            assert!(
+                (out_direct_call[i] - out_plan[i]).abs() <= 1e-14,
+                "coarse convolve_lsf mismatch at {i}: {} vs {}",
+                out_direct_call[i],
+                out_plan[i]
             );
         }
     }
