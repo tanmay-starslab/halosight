@@ -108,7 +108,7 @@ export const YT_DERIVED_FIELD_PRESETS: readonly YtDerivedFieldPreset[] = [
     label: 'Log Density Contrast',
     ftype: 'gas',
     name: 'density_contrast',
-    formula: 'log10(maximum(rho / (1e-28 * (m_p / m_p)), 1e-12))',
+    formula: 'log10(maximum(rho / rho_0, 1e-12))',
     units: 'dimensionless',
     aliases: {
       rho: ['gas', 'density'],
@@ -599,7 +599,8 @@ function ensureYtWorkbenchStyles(): void {
       overflow: hidden;
     }
     .ytwb-canvas {
-      display: block; max-width: 100%; max-height: 460px; cursor: crosshair;
+      display: block; width: auto; height: auto; max-width: 100%; max-height: 460px;
+      object-fit: contain; cursor: crosshair;
     }
     .ytwb-hud {
       position: absolute; left: 12px; bottom: 12px;
@@ -622,6 +623,27 @@ function ensureYtWorkbenchStyles(): void {
       color: #fecaca; font-size: 12.5px;
     }
     .ytwb-error.visible { display: block; }
+    [data-theme="light"] .ytwb-pill.ok {
+      border-color: rgba(5, 150, 105, 0.45); background: rgba(16, 185, 129, 0.12); color: #065f46;
+    }
+    [data-theme="light"] .ytwb-pill.warn {
+      border-color: rgba(217, 119, 6, 0.48); background: rgba(245, 158, 11, 0.14); color: #92400e;
+    }
+    [data-theme="light"] .ytwb-banner {
+      background: rgba(245, 158, 11, 0.14); border-bottom-color: rgba(217, 119, 6, 0.35); color: #78350f;
+    }
+    [data-theme="light"] .ytwb-badge {
+      background: rgba(2, 132, 199, 0.12); border-color: rgba(2, 132, 199, 0.35); color: #0369a1;
+    }
+    [data-theme="light"] .ytwb-error {
+      background: rgba(220, 38, 38, 0.1); border-color: rgba(220, 38, 38, 0.38); color: #991b1b;
+    }
+    [data-theme="light"] .ytwb-code-pre {
+      color: #0f172a;
+    }
+    [data-theme="light"] .ytwb-hud {
+      background: rgba(255, 255, 255, 0.94); border-color: rgba(15, 23, 42, 0.2); color: #0f172a;
+    }
     @media (prefers-reduced-motion: reduce) {
       .ytwb-btn { transition: none; }
     }
@@ -642,9 +664,11 @@ export class YtWorkbenchModal {
   private lastResult: YtExecuteResponse | null = null;
 
   private statusAbort: AbortController | null = null;
+  private browseAbort: AbortController | null = null;
   private loadAbort: AbortController | null = null;
   private execAbort: AbortController | null = null;
   private statusRequestGen = 0;
+  private browseRequestGen = 0;
   private loadRequestGen = 0;
   private execRequestGen = 0;
 
@@ -699,6 +723,8 @@ export class YtWorkbenchModal {
   public abortPendingRequests(): void {
     this.statusAbort?.abort();
     this.statusAbort = null;
+    this.browseAbort?.abort();
+    this.browseAbort = null;
     this.loadAbort?.abort();
     this.loadAbort = null;
     this.execAbort?.abort();
@@ -1370,14 +1396,21 @@ export class YtWorkbenchModal {
   }
 
   private async browseDirectory(path?: string): Promise<void> {
+    this.browseAbort?.abort();
+    const ac = new AbortController();
+    this.browseAbort = ac;
+    const gen = ++this.browseRequestGen;
     try {
       const qs = path ? `?path=${encodeURIComponent(path)}` : '';
-      const resp = await fetch(`${API_BASE}/api/yt-workbench/browse${qs}`);
+      const resp = await fetch(`${API_BASE}/api/yt-workbench/browse${qs}`, { signal: ac.signal });
+      if (gen !== this.browseRequestGen || !this.isOpenFlag) return;
       if (!resp.ok) return;
       const data = (await resp.json()) as YtBrowseResponse;
+      if (gen !== this.browseRequestGen || !this.isOpenFlag) return;
       this.browseData = data;
       this.renderBrowser();
-    } catch {
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
       // Non-fatal; user can still type confined path manually
     }
   }
@@ -1544,8 +1577,12 @@ export class YtWorkbenchModal {
         const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
         canvas.width = Math.round(img.width * dpr);
         canvas.height = Math.round(img.height * dpr);
-        canvas.style.width = `${img.width}px`;
-        canvas.style.height = `${img.height}px`;
+        const maxH = 460;
+        const wrapW = canvas.parentElement?.clientWidth || img.width;
+        const maxW = wrapW > 0 ? wrapW : img.width;
+        const scale = Math.min(1, maxH / Math.max(img.height, 1), maxW / Math.max(img.width, 1));
+        canvas.style.width = `${Math.round(img.width * scale)}px`;
+        canvas.style.height = `${Math.round(img.height * scale)}px`;
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

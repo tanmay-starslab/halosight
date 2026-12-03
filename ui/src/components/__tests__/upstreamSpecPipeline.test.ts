@@ -9,6 +9,7 @@ import {
   buildDemoCosSpectrum,
   buildPipelineCsv,
   buildPipelineLatex,
+  escapeLatex,
   provenanceLabelForMode,
   type RunStepResponse,
 } from '../UpstreamSpecPipelineModal';
@@ -124,5 +125,48 @@ describe('UpstreamSpecPipelineModal (Phase B2) exports, wiring, and UI invariant
     assert.match(mainSrc, /onOpenUpstreamSpecPipeline/);
     assert.match(paletteSrc, /onOpenUpstreamSpecPipeline/);
     assert.match(headerSrc, /onOpenUpstreamSpecPipeline/);
+  });
+
+  it('Wave-74D hardening: escapes LaTeX, avoids falsy-zero bugs, caps canvas loops, and aborts requests', () => {
+    assert.equal(escapeLatex('O_VI & $100% \\cmd{x}^2~'), 'O\\_VI \\& \\$100\\% \\textbackslash{}cmd\\{x\\}\\textasciicircum{}2\\textasciitilde{}');
+
+    const spec = buildDemoCosSpectrum();
+    const aodmRes: RunStepResponse = {
+      step: 'aodm',
+      engine_mode: 'builtin_preview',
+      engine_package: 'rbcodes',
+      engine_version: null,
+      provenance_label: 'Built-in Preview',
+      summary: {
+        ion_name: 'O_VI & %bad\\cmd',
+        v_centroid_kms: 0,
+        log_n_aodm: 14.0,
+        log_n_aodm_err: 0.1,
+        v_90_kms: 45.0,
+      },
+      plot: {
+        x_label: 'Velocity (km/s)',
+        x_values: [-50, 0, 50],
+        data_flux: [1, 0.5, 1],
+        data_err: [0.02, 0.02, 0.02],
+        model_flux: [1, 0.5, 1],
+        continuum: [1, 1, 1],
+        residual: [0, 0, 0],
+      },
+      python_script: '# ok',
+      warnings: [],
+    };
+    const latex = buildPipelineLatex(spec, { aodm: aodmRes });
+    assert.ok(latex.includes('O\\_VI \\& \\%bad\\textbackslash{}cmd'));
+
+    const modalSrc = src('components/UpstreamSpecPipelineModal.ts');
+    assert.match(modalSrc, /parseFiniteOr\(/);
+    assert.match(modalSrc, /usp-trident-logn/);
+    assert.match(modalSrc, /usp-trident-b/);
+    assert.doesNotMatch(modalSrc, /Math\.min\(\.\.\./);
+    assert.doesNotMatch(modalSrc, /Math\.max\(\.\.\./);
+    assert.match(modalSrc, /new AbortController\(\)/);
+    assert.match(modalSrc, /abortPendingRequests\(\)/);
+    assert.match(modalSrc, /this\.escapeAttr\(tip\)/);
   });
 });
