@@ -249,8 +249,11 @@ impl ColumnarArray {
         data.try_reserve_exact(total_bytes)
             .map_err(|_| ColumnarIpcError::CorruptFraming("utf8 data allocation failed".into()))?;
         if !bytes.is_empty() && count > 0 {
-            for _ in 0..count {
-                data.extend_from_slice(bytes);
+            // Exponential doubling via `extend_from_within`: O(log count) bulk memcpys instead of O(count) tiny copies.
+            data.extend_from_slice(bytes);
+            while data.len() < total_bytes {
+                let copy_len = data.len().min(total_bytes - data.len());
+                data.extend_from_within(..copy_len);
             }
         }
         Ok(Self::Utf8 { offsets, data })
@@ -1043,15 +1046,19 @@ fn read_u32_le_slice(payload: &[u8], pos: &mut usize, label: &str) -> Result<u32
 fn bulk_decode_f64_le(raw: &[u8], count: usize) -> Vec<f64> {
     #[cfg(target_endian = "little")]
     {
-        let mut vals = vec![0.0f64; count];
+        let byte_len = count.checked_mul(8).expect("f64 decode byte length overflow");
+        assert!(raw.len() >= byte_len, "f64 decode slice too short");
+        let mut vals = Vec::<f64>::with_capacity(count);
         if count > 0 {
-            // SAFETY: `vals` has `count` initialized `f64` slots (`count * 8 == raw.len()`).
+            // SAFETY: `vals` has capacity for `count` `f64` values, `raw` has at least `count * 8`
+            // readable bytes, and any 8-byte pattern is a valid `f64` representation on LE targets.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     raw.as_ptr(),
                     vals.as_mut_ptr().cast::<u8>(),
-                    count * 8,
+                    byte_len,
                 );
+                vals.set_len(count);
             }
         }
         vals
@@ -1067,15 +1074,19 @@ fn bulk_decode_f64_le(raw: &[u8], count: usize) -> Vec<f64> {
 fn bulk_decode_f32_le(raw: &[u8], count: usize) -> Vec<f32> {
     #[cfg(target_endian = "little")]
     {
-        let mut vals = vec![0.0f32; count];
+        let byte_len = count.checked_mul(4).expect("f32 decode byte length overflow");
+        assert!(raw.len() >= byte_len, "f32 decode slice too short");
+        let mut vals = Vec::<f32>::with_capacity(count);
         if count > 0 {
-            // SAFETY: `vals` has `count` initialized `f32` slots (`count * 4 == raw.len()`).
+            // SAFETY: `vals` has capacity for `count` `f32` values, `raw` has at least `count * 4`
+            // readable bytes, and any 4-byte pattern is a valid `f32` representation on LE targets.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     raw.as_ptr(),
                     vals.as_mut_ptr().cast::<u8>(),
-                    count * 4,
+                    byte_len,
                 );
+                vals.set_len(count);
             }
         }
         vals
@@ -1091,15 +1102,19 @@ fn bulk_decode_f32_le(raw: &[u8], count: usize) -> Vec<f32> {
 fn bulk_decode_i64_le(raw: &[u8], count: usize) -> Vec<i64> {
     #[cfg(target_endian = "little")]
     {
-        let mut vals = vec![0i64; count];
+        let byte_len = count.checked_mul(8).expect("i64 decode byte length overflow");
+        assert!(raw.len() >= byte_len, "i64 decode slice too short");
+        let mut vals = Vec::<i64>::with_capacity(count);
         if count > 0 {
-            // SAFETY: `vals` has `count` initialized `i64` slots (`count * 8 == raw.len()`).
+            // SAFETY: `vals` has capacity for `count` `i64` values, `raw` has at least `count * 8`
+            // readable bytes, and any 8-byte pattern is a valid `i64` representation on LE targets.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     raw.as_ptr(),
                     vals.as_mut_ptr().cast::<u8>(),
-                    count * 8,
+                    byte_len,
                 );
+                vals.set_len(count);
             }
         }
         vals
@@ -1115,15 +1130,19 @@ fn bulk_decode_i64_le(raw: &[u8], count: usize) -> Vec<i64> {
 fn bulk_decode_u32_le(raw: &[u8], count: usize) -> Vec<u32> {
     #[cfg(target_endian = "little")]
     {
-        let mut vals = vec![0u32; count];
+        let byte_len = count.checked_mul(4).expect("u32 decode byte length overflow");
+        assert!(raw.len() >= byte_len, "u32 decode slice too short");
+        let mut vals = Vec::<u32>::with_capacity(count);
         if count > 0 {
-            // SAFETY: `vals` has `count` initialized `u32` slots (`count * 4 == raw.len()`).
+            // SAFETY: `vals` has capacity for `count` `u32` values, `raw` has at least `count * 4`
+            // readable bytes, and any 4-byte pattern is a valid `u32` representation on LE targets.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     raw.as_ptr(),
                     vals.as_mut_ptr().cast::<u8>(),
-                    count * 4,
+                    byte_len,
                 );
+                vals.set_len(count);
             }
         }
         vals
@@ -1353,6 +1372,72 @@ fn copy_f32_range_or_default(src: &[f32], start: usize, end: usize, default: f32
     }
 }
 
+fn gather_strided_f32(
+    src: &[f32],
+    row_start: usize,
+    row_end: usize,
+    stride: usize,
+    default: f32,
+) -> Vec<f32> {
+    let n = row_end - row_start;
+    if n == 0 {
+        return Vec::new();
+    }
+    let last_idx = (row_end - 1) * stride;
+    if src.len() > last_idx {
+        let mut out = Vec::with_capacity(n);
+        let mut idx = row_start * stride;
+        for _ in 0..n {
+            out.push(src[idx]);
+            idx += stride;
+        }
+        out
+    } else if src.len() <= row_start * stride {
+        vec![default; n]
+    } else {
+        let mut out = Vec::with_capacity(n);
+        let mut idx = row_start * stride;
+        for _ in 0..n {
+            out.push(src.get(idx).copied().unwrap_or(default));
+            idx += stride;
+        }
+        out
+    }
+}
+
+fn gather_strided_f32_to_f64(
+    src: &[f32],
+    row_start: usize,
+    row_end: usize,
+    stride: usize,
+    default: f64,
+) -> Vec<f64> {
+    let n = row_end - row_start;
+    if n == 0 {
+        return Vec::new();
+    }
+    let last_idx = (row_end - 1) * stride;
+    if src.len() > last_idx {
+        let mut out = Vec::with_capacity(n);
+        let mut idx = row_start * stride;
+        for _ in 0..n {
+            out.push(src[idx] as f64);
+            idx += stride;
+        }
+        out
+    } else if src.len() <= row_start * stride {
+        vec![default; n]
+    } else {
+        let mut out = Vec::with_capacity(n);
+        let mut idx = row_start * stride;
+        for _ in 0..n {
+            out.push(src.get(idx).map(|&v| v as f64).unwrap_or(default));
+            idx += stride;
+        }
+        out
+    }
+}
+
 /// Build a [`ColumnarTable`] from an active [`GasSnapshot`], optionally chunked into multiple
 /// Arrow IPC record batches and optionally including `PartType4` star rows.
 pub fn columnar_from_gas_snapshot(
@@ -1462,63 +1547,61 @@ pub fn columnar_from_gas_snapshot(
             cols
         } else {
             let mut cell_id = Vec::with_capacity(n);
-            let mut x = Vec::with_capacity(n);
-            let mut y = Vec::with_capacity(n);
-            let mut z = Vec::with_capacity(n);
-            let mut vx = Vec::with_capacity(n);
-            let mut vy = Vec::with_capacity(n);
-            let mut vz = Vec::with_capacity(n);
-            let mut density = Vec::with_capacity(n);
-            let mut temperature = Vec::with_capacity(n);
-            let mut metallicity = Vec::with_capacity(n);
-            let mut hsml = Vec::with_capacity(n);
-            let mut mass = Vec::with_capacity(n);
-            let mut x_hi = Vec::with_capacity(n);
-            let mut bx = Vec::with_capacity(if has_bfield { n } else { 0 });
-            let mut by = Vec::with_capacity(if has_bfield { n } else { 0 });
-            let mut bz = Vec::with_capacity(if has_bfield { n } else { 0 });
-
-            for k in row_start..row_end {
-                let idx = k * stride;
+            let mut idx = row_start * stride;
+            for _ in 0..n {
                 cell_id.push(idx as i64);
-                x.push(snap.x_kpc[idx]);
-                y.push(snap.y_kpc[idx]);
-                z.push(snap.z_kpc[idx]);
-                vx.push(snap.vx_kms.get(idx).copied().unwrap_or(0.0));
-                vy.push(snap.vy_kms.get(idx).copied().unwrap_or(0.0));
-                vz.push(snap.vz_kms.get(idx).copied().unwrap_or(0.0));
-                density.push(snap.nh_cm3[idx]);
-                temperature.push(snap.temp_k[idx]);
-                metallicity.push(snap.metallicity_zsun.get(idx).copied().unwrap_or(0.3));
-                hsml.push(snap.hsml_kpc.get(idx).copied().unwrap_or(1.0));
-                mass.push(snap.mass_msun.get(idx).copied().unwrap_or(1e5) as f64);
-                x_hi.push(snap.x_hi.get(idx).copied().unwrap_or(0.0));
-                if has_bfield {
-                    bx.push(snap.bx_ug[idx]);
-                    by.push(snap.by_ug[idx]);
-                    bz.push(snap.bz_ug[idx]);
-                }
+                idx += stride;
             }
+            let x = gather_strided_f32(&snap.x_kpc, row_start, row_end, stride, 0.0);
+            let y = gather_strided_f32(&snap.y_kpc, row_start, row_end, stride, 0.0);
+            let z = gather_strided_f32(&snap.z_kpc, row_start, row_end, stride, 0.0);
+            let vx = gather_strided_f32(&snap.vx_kms, row_start, row_end, stride, 0.0);
+            let vy = gather_strided_f32(&snap.vy_kms, row_start, row_end, stride, 0.0);
+            let vz = gather_strided_f32(&snap.vz_kms, row_start, row_end, stride, 0.0);
+            let density = gather_strided_f32(&snap.nh_cm3, row_start, row_end, stride, 0.0);
+            let temperature = gather_strided_f32(&snap.temp_k, row_start, row_end, stride, 0.0);
+            let metallicity =
+                gather_strided_f32(&snap.metallicity_zsun, row_start, row_end, stride, 0.3);
+            let hsml = gather_strided_f32(&snap.hsml_kpc, row_start, row_end, stride, 1.0);
+            let mass = gather_strided_f32_to_f64(&snap.mass_msun, row_start, row_end, stride, 1e5);
+            let x_hi = gather_strided_f32(&snap.x_hi, row_start, row_end, stride, 0.0);
 
-            let mut cols = vec![
-                ColumnarArray::Int64(cell_id),
-                ColumnarArray::Float32(x),
-                ColumnarArray::Float32(y),
-                ColumnarArray::Float32(z),
-                ColumnarArray::Float32(vx),
-                ColumnarArray::Float32(vy),
-                ColumnarArray::Float32(vz),
-                ColumnarArray::Float32(density),
-                ColumnarArray::Float32(temperature),
-                ColumnarArray::Float32(metallicity),
-                ColumnarArray::Float32(hsml),
-                ColumnarArray::Float64(mass),
-                ColumnarArray::Float32(x_hi),
-            ];
+            let mut cols = Vec::with_capacity(if has_bfield { 17 } else { 14 });
+            cols.push(ColumnarArray::Int64(cell_id));
+            cols.push(ColumnarArray::Float32(x));
+            cols.push(ColumnarArray::Float32(y));
+            cols.push(ColumnarArray::Float32(z));
+            cols.push(ColumnarArray::Float32(vx));
+            cols.push(ColumnarArray::Float32(vy));
+            cols.push(ColumnarArray::Float32(vz));
+            cols.push(ColumnarArray::Float32(density));
+            cols.push(ColumnarArray::Float32(temperature));
+            cols.push(ColumnarArray::Float32(metallicity));
+            cols.push(ColumnarArray::Float32(hsml));
+            cols.push(ColumnarArray::Float64(mass));
+            cols.push(ColumnarArray::Float32(x_hi));
             if has_bfield {
-                cols.push(ColumnarArray::Float32(bx));
-                cols.push(ColumnarArray::Float32(by));
-                cols.push(ColumnarArray::Float32(bz));
+                cols.push(ColumnarArray::Float32(gather_strided_f32(
+                    &snap.bx_ug,
+                    row_start,
+                    row_end,
+                    stride,
+                    0.0,
+                )));
+                cols.push(ColumnarArray::Float32(gather_strided_f32(
+                    &snap.by_ug,
+                    row_start,
+                    row_end,
+                    stride,
+                    0.0,
+                )));
+                cols.push(ColumnarArray::Float32(gather_strided_f32(
+                    &snap.bz_ug,
+                    row_start,
+                    row_end,
+                    stride,
+                    0.0,
+                )));
             }
             cols.push(ColumnarArray::utf8_repeated("gas", n));
             cols
@@ -2451,5 +2534,54 @@ mod tests {
             matches!(iter_row_err, ColumnarIpcError::CorruptFraming(_)),
             "expected CorruptFraming on excessive iter row count, got {iter_row_err:?}"
         );
+    }
+
+    #[test]
+    fn wave111d_columnar_ipc_golden_parity() {
+        // 1. Exponential-doubling try_utf8_repeated across odd/even/power-of-two counts
+        for count in [0usize, 1, 2, 3, 7, 16, 127, 1025] {
+            let arr = ColumnarArray::try_utf8_repeated("gas", count).expect("utf8_repeated");
+            assert_eq!(arr.len(), count);
+            for i in 0..count {
+                assert_eq!(arr.utf8_get(i), Some("gas"));
+            }
+            assert_eq!(arr.utf8_get(count), None);
+        }
+
+        // 2. Strided columnar_from_gas_snapshot + encode/decode round-trip bit-exact parity
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(500)).expect("demo-cgm");
+        let table = columnar_from_gas_snapshot(&snap, Some(120), Some(37), true);
+        let bytes = encode_columnar_stream(&table).expect("encode");
+        let decoded = decode_columnar_stream(&bytes).expect("decode");
+        assert_eq!(decoded.total_rows(), table.total_rows());
+        assert_eq!(decoded.batches.len(), table.batches.len());
+        for (b_orig, b_dec) in table.batches.iter().zip(decoded.batches.iter()) {
+            assert_eq!(b_orig.num_rows, b_dec.num_rows);
+            for (c_orig, c_dec) in b_orig.columns.iter().zip(b_dec.columns.iter()) {
+                match (c_orig, c_dec) {
+                    (ColumnarArray::Float64(a), ColumnarArray::Float64(b)) => {
+                        assert_eq!(a.len(), b.len());
+                        for (x, y) in a.iter().zip(b.iter()) {
+                            assert_eq!(x.to_bits(), y.to_bits());
+                        }
+                    }
+                    (ColumnarArray::Float32(a), ColumnarArray::Float32(b)) => {
+                        assert_eq!(a.len(), b.len());
+                        for (x, y) in a.iter().zip(b.iter()) {
+                            assert_eq!(x.to_bits(), y.to_bits());
+                        }
+                    }
+                    (ColumnarArray::Int64(a), ColumnarArray::Int64(b)) => assert_eq!(a, b),
+                    (
+                        ColumnarArray::Utf8 { offsets: o1, data: d1 },
+                        ColumnarArray::Utf8 { offsets: o2, data: d2 },
+                    ) => {
+                        assert_eq!(o1, o2);
+                        assert_eq!(d1, d2);
+                    }
+                    _ => panic!("column dtype mismatch"),
+                }
+            }
+        }
     }
 }
