@@ -11,6 +11,12 @@ import {
   type ObsPoint,
   type ObsSurvey,
 } from '../api/client';
+import {
+  convertLiteratureTableToObsUploadCsv,
+  detectLiteratureTableFormat,
+  exportLiteratureTableToCsv,
+  getCuratedLiteratureTables,
+} from '../lib/literatureTables';
 import { uisfx } from '../utils/uisfx';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
@@ -747,11 +753,19 @@ export class ObsOverlayPicker {
     const defaultDomain = this.opts.defaultUploadDomain ?? this.opts.domains[0] ?? 'cgm_radial';
     const backdrop = document.createElement('div');
     backdrop.className = 'obs-upload-backdrop';
+    const curatedTables = getCuratedLiteratureTables();
+    const curatedOptionsHtml = curatedTables
+      .map(
+        (t) =>
+          `<option value="${escapeHtml(t.id)}">${escapeHtml(t.title)} (${escapeHtml(t.regime)})</option>`,
+      )
+      .join('');
+
     backdrop.setAttribute('data-obs-upload-modal', '');
     backdrop.innerHTML = `
       <div class="obs-upload-card" role="dialog" aria-modal="true" aria-label="Upload Custom Observational Table">
         <div class="obs-upload-head">
-          <h3 class="obs-upload-title">Upload Custom Observational CSV / TSV</h3>
+          <h3 class="obs-upload-title">Upload Observational / Literature Table</h3>
           <button type="button" class="obs-btn-sec" data-obs-up-close style="height:24px;padding:0 8px;">Close</button>
         </div>
         <div class="obs-upload-grid">
@@ -778,13 +792,20 @@ export class ObsOverlayPicker {
           </label>
         </div>
         <label class="obs-upload-field">
-          <span>CSV or TSV Data (columns: x/b_kpc/r_over_r500, y/log_n/k_kev_cm2, y_err_lo, y_err_hi, limit [= &lt; &gt;], ion, label)</span>
+          <span>Curated Literature Starter (optional — prefills table with ADS provenance)</span>
+          <select class="obs-upload-select" data-obs-up-curated>
+            <option value="">— Paste custom CSV / TSV / Markdown / JSON below —</option>
+            ${curatedOptionsHtml}
+          </select>
+        </label>
+        <label class="obs-upload-field">
+          <span>CSV, TSV, Markdown Pipe Table, or JSON (supports +/- error bars, +hi -lo, and &lt;/&gt; limits)</span>
           <textarea class="obs-upload-textarea" data-obs-up-csv>${escapeHtml(DEFAULT_CSV_TEMPLATES[defaultDomain])}</textarea>
         </label>
         <div class="obs-upload-err" data-obs-up-err role="alert" aria-live="polite" hidden></div>
         <div class="obs-upload-footer">
           <button type="button" class="obs-btn-sec" data-obs-up-file-btn>Load File...</button>
-          <input type="file" accept=".csv,.tsv,.txt" data-obs-up-file hidden tabindex="-1" aria-hidden="true" />
+          <input type="file" accept=".csv,.tsv,.txt,.md,.markdown,.json" data-obs-up-file hidden tabindex="-1" aria-hidden="true" />
           <div class="obs-upload-actions">
             <button type="button" class="obs-btn-sec" data-obs-up-cancel>Cancel</button>
             <button type="button" class="obs-btn-pri" data-obs-up-submit>Ingest &amp; Overlay</button>
@@ -844,6 +865,7 @@ export class ObsOverlayPicker {
     const domainSelect = backdrop.querySelector<HTMLSelectElement>('[data-obs-up-domain]')!;
     const ionInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-ion]')!;
     const citInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-cit]')!;
+    const curatedSelect = backdrop.querySelector<HTMLSelectElement>('[data-obs-up-curated]')!;
     const csvArea = backdrop.querySelector<HTMLTextAreaElement>('[data-obs-up-csv]')!;
     const fileBtn = backdrop.querySelector<HTMLButtonElement>('[data-obs-up-file-btn]')!;
     const fileInput = backdrop.querySelector<HTMLInputElement>('[data-obs-up-file]')!;
@@ -852,6 +874,17 @@ export class ObsOverlayPicker {
 
     fileBtn.addEventListener('click', () => {
       fileInput.click();
+    });
+
+    curatedSelect.addEventListener('change', () => {
+      const selected = curatedTables.find((t) => t.id === curatedSelect.value);
+      if (!selected) return;
+      nameInput.value = selected.title;
+      domainSelect.value = selected.provenance.domain ?? defaultDomain;
+      ionInput.value = selected.defaultMapping.defaultIon ?? '';
+      citInput.value = selected.provenance.citation ?? '';
+      csvArea.value = exportLiteratureTableToCsv(selected, { includeProvenanceComments: true });
+      errBox.hidden = true;
     });
 
     domainSelect.addEventListener('change', () => {
@@ -865,7 +898,7 @@ export class ObsOverlayPicker {
       const f = fileInput.files?.[0];
       if (!f) return;
       if (!nameInput.value.trim() || nameInput.value === 'Custom Obs Table') {
-        nameInput.value = f.name.replace(/\.(csv|tsv|txt)$/i, '');
+        nameInput.value = f.name.replace(/\.(csv|tsv|txt|md|markdown|json)$/i, '');
       }
       void f
         .text()
@@ -884,12 +917,48 @@ export class ObsOverlayPicker {
       errBox.hidden = true;
       submitBtn.disabled = true;
       submitBtn.textContent = 'Parsing...';
+
+      let uploadCsv = csvArea.value;
+      let uploadName = nameInput.value.trim() || 'Custom Obs Table';
+      let uploadCitation = citInput.value.trim() || undefined;
+      const uploadDomain = domainSelect.value as ObsDomain;
+      const uploadIon = ionInput.value.trim() || undefined;
+
+      try {
+        const detectedFmt = detectLiteratureTableFormat(uploadCsv);
+        const hasInlineLitSyntax =
+          detectedFmt === 'markdown' ||
+          detectedFmt === 'json' ||
+          /(?:\+\/-|±|\\pm|\+\d[^\s,]*\s+-\d)/.test(uploadCsv);
+        if (hasInlineLitSyntax) {
+          const converted = convertLiteratureTableToObsUploadCsv(uploadCsv, {
+            title: uploadName !== 'Custom Obs Table' ? uploadName : undefined,
+            domain: uploadDomain,
+            defaultIon: uploadIon,
+            citation: uploadCitation,
+          });
+          uploadCsv = converted.csvText;
+          if (uploadName === 'Custom Obs Table' && converted.title) {
+            uploadName = converted.title;
+          }
+          if (!uploadCitation && converted.citation) {
+            uploadCitation = converted.citation;
+          }
+        }
+      } catch (err) {
+        errBox.textContent = err instanceof Error ? err.message : String(err);
+        errBox.hidden = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Ingest & Overlay';
+        return;
+      }
+
       void uploadObsSurvey({
-        name: nameInput.value.trim() || 'Custom Obs Table',
-        csv_text: csvArea.value,
-        domain: domainSelect.value as ObsDomain,
-        ion: ionInput.value.trim() || undefined,
-        citation: citInput.value.trim() || undefined,
+        name: uploadName,
+        csv_text: uploadCsv,
+        domain: uploadDomain,
+        ion: uploadIon,
+        citation: uploadCitation,
       })
         .then((survey) => {
           uisfx.play('select');

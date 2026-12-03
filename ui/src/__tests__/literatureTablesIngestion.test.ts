@@ -4,6 +4,7 @@ import { isValidAdsBibcode } from '../data/literatureRegistry';
 import {
   LITERATURE_TABLE_LIMITS,
   LiteratureTableError,
+  convertLiteratureTableToObsUploadCsv,
   exportLiteratureTableToCsv,
   exportLiteratureTableToLatex,
   filterCuratedLiteratureTables,
@@ -363,8 +364,8 @@ describe('Wave 87E: Overlay series conversion and CSV / LaTeX exports', () => {
 
     const csv = exportLiteratureTableToCsv(cosHalos, { includeProvenanceComments: true });
     assert.ok(csv.includes('# bibcode: 2014ApJ...792....8W'));
-    assert.ok(csv.includes('18.45 +0.35 -0.25'));
-    assert.ok(csv.includes('< 13.75'));
+    assert.ok(csv.includes('16.35 +0.32 -0.28'));
+    assert.ok(csv.includes('< 13.62'));
 
     // Round-trip re-ingestion preserves provenance and row count
     const reparsed = parseLiteratureTable(csv);
@@ -378,11 +379,85 @@ describe('Wave 87E: Overlay series conversion and CSV / LaTeX exports', () => {
     assert.ok(latex.includes('\\toprule'));
     assert.ok(latex.includes('\\bottomrule'));
     assert.ok(latex.includes('2014ApJ...792....8W'));
-    assert.ok(latex.includes('$18.45^{+0.35}_{-0.25}$'));
-    assert.ok(latex.includes('$14.68 \\pm 0.08$'));
-    assert.ok(latex.includes('$< 13.75$'));
-    assert.ok(latex.includes('$> 17.2$'));
+    assert.ok(latex.includes('$16.35^{+0.32}_{-0.28}$'));
+    assert.ok(latex.includes('$14.71 \\pm 0.08$'));
+    assert.ok(latex.includes('$< 13.62$'));
+    assert.ok(latex.includes('$> 19.25$'));
     // Underscores in column headers are escaped for LaTeX safety
     assert.ok(latex.includes('logN\\_OVI'));
+  });
+
+  it('handles HTML comment metadata delimiters, deep-frozen curated cache, nested XSS, CSV edge cases, and ObsUpload conversion', () => {
+    // 1. Closing HTML comment delimiters `-->` are stripped from Markdown metadata
+    const mdWithHtmlComments = [
+      '<!-- title: Commented Survey -->',
+      '<!-- bibcode: 2011Sci...334..948T -->',
+      '<!-- doi: 10.1126/science.1209840 -->',
+      '| b_rvir | logN_OVI |',
+      '|---:|---:|',
+      '| 0.15 | 14.84 +0.08 -0.09 |',
+    ].join('\n');
+    const parsedHtmlComment = parseLiteratureTable(mdWithHtmlComments);
+    assert.equal(parsedHtmlComment.title, 'Commented Survey');
+    assert.equal(parsedHtmlComment.provenance.bibcode, '2011Sci...334..948T');
+    assert.equal(parsedHtmlComment.provenance.doi, '10.1126/science.1209840');
+
+    // 2. Cached curated catalog is deeply frozen against caller mutation
+    const curated = getCuratedLiteratureTables();
+    assert.ok(Object.isFrozen(curated));
+    assert.ok(Object.isFrozen(curated[0].rows));
+    assert.throws(
+      () => {
+        (curated[0].rows as unknown[]).pop();
+      },
+      (err: unknown) => err instanceof TypeError,
+    );
+
+    // 3. Reconciled COS-Halos J1233+4758 matches obs_benchmarks.rs coordinates
+    const cosHalos = getCuratedLiteratureTableById('cos_halos_werk14_tumlinson11');
+    assert.ok(cosHalos);
+    const j1233 = cosHalos.rows.find((r) => r.sightline.raw === 'J1233+4758');
+    assert.ok(j1233);
+    assert.equal(j1233.b_rvir.measurement?.value, 0.24);
+    assert.equal(j1233.b_kpc.measurement?.value, 62);
+    assert.equal(j1233.logN_OVI.measurement?.value, 14.55);
+
+    // 4. Nested XSS payloads and protocol smuggling do not survive fixed-point sanitization
+    assert.equal(
+      sanitizeTableText('<sc<img src=x>ript>alert(1)</sc<img src=x>ript>Safe'),
+      'Safe',
+    );
+    assert.equal(sanitizeTableText('java<script></script>script:alert(1)'), 'alert(1)');
+    assert.equal(sanitizeTableText('javascript:javascript:alert(1)'), 'alert(1)');
+
+    // 5. Leading blank lines before CSV # comments and spaces before quoted fields
+    const paddedCsv = '\n\n# bibcode: 2014ApJ...796..136B\nsightline,note,val\nPG1216, "a, b", 14.2\n';
+    const parsedCsv = parseLiteratureTable(paddedCsv);
+    assert.equal(parsedCsv.provenance.bibcode, '2014ApJ...796..136B');
+    assert.equal(parsedCsv.rows[0].note.raw, 'a, b');
+
+    // 6. JSON prototype property isolation
+    const protoJson = JSON.stringify({
+      columns: ['constructor', 'toString', 'val'],
+      rows: [{ val: 12.5 }],
+    });
+    const parsedProto = parseLiteratureTable(protoJson);
+    assert.equal(parsedProto.rows[0].col_1.raw, '');
+    const toStringCell = Object.getOwnPropertyDescriptor(parsedProto.rows[0], 'toString')?.value as
+      | { raw: string }
+      | undefined;
+    assert.equal(toStringCell?.raw, '');
+    assert.equal(parsedProto.rows[0].val.measurement?.value, 12.5);
+
+    // 7. ObsOverlayPicker upload CSV conversion from Markdown pipe table
+    const upload = convertLiteratureTableToObsUploadCsv(mdWithHtmlComments, {
+      domain: 'cgm_radial',
+      defaultIon: 'OVI',
+    });
+    assert.equal(upload.format, 'markdown');
+    assert.equal(upload.bibcode, '2011Sci...334..948T');
+    assert.ok(upload.csvText.includes('# citation: ADS: 2011Sci...334..948T'));
+    assert.ok(upload.csvText.includes('x,y,y_err_lo,y_err_hi,limit,ion,sub_sample,label'));
+    assert.ok(upload.csvText.includes('0.15,14.84,0.09,0.08,=,OVI,,'));
   });
 });

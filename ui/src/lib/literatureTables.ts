@@ -219,18 +219,26 @@ export function buildDoiUrl(doi: string): string {
 export function sanitizeTableText(raw: string, maxLen: number = LITERATURE_TABLE_LIMITS.maxCellChars): string {
   if (typeof raw !== 'string') return '';
   let text = raw
-    // Remove script/style blocks entirely before stripping remaining tags
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
-    // Strip HTML tags (preserving astro limit operators like `< 13.5` or `> 18.0` because `<` before digit/space is not a tag)
-    .replace(/<\/?[A-Za-z][^>]*>/g, '')
-    // Strip control chars except tab/space
+    // Strip control chars except tab/newline/carriage-return/space
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    // Neutralize inline javascript:/vbscript:/data: protocol payloads
-    .replace(/\b(?:javascript|vbscript|data)\s*:/gi, '')
-    .trim();
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
 
+  // Bounded fixed-point pass prevents nested tag/protocol reconstruction
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = text
+      // Remove script/style blocks and HTML comments before stripping remaining tags
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      // Strip HTML tags innermost-first (preserving astro limit operators like `< 13.5` or `> 18.0` because `<` before digit/space is not a tag)
+      .replace(/<\/?[A-Za-z][^<>]*>/g, '')
+      // Neutralize inline javascript:/vbscript:/data: protocol payloads
+      .replace(/\b(?:javascript|vbscript|data)\s*:/gi, '');
+    if (next === text) break;
+    text = next;
+  }
+
+  text = text.trim();
   if (text.length > maxLen) {
     text = text.slice(0, maxLen).trim();
   }
@@ -558,7 +566,10 @@ function extractMetadataFromCommentLines(lines: readonly string[]): {
   let description: string | undefined;
 
   for (const rawLine of lines) {
-    const line = rawLine.replace(/^\s*(?:#+|<!--|-->|>)\s*/, '').trim();
+    const line = rawLine
+      .replace(/^\s*(?:#+|<!--|-->|>)\s*/, '')
+      .replace(/\s*-->\s*$/, '')
+      .trim();
     if (!line) continue;
 
     const kvMatch = line.match(/^([A-Za-z_][A-Za-z0-9_\s-]{0,32})\s*:\s*(.+)$/);
@@ -863,7 +874,8 @@ function parseDelimitedRecords(text: string, delimiter: ',' | '\t'): string[][] 
       } else {
         field += ch;
       }
-    } else if (ch === '"' && field.length === 0) {
+    } else if (ch === '"' && field.trim().length === 0) {
+      field = '';
       inQuotes = true;
     } else if (ch === delimiter) {
       row.push(field.trim());
@@ -909,6 +921,9 @@ export function parseDelimitedLiteratureTable(
 
   for (const line of lines) {
     const trimmed = line.trim();
+    if (dataLines.length === 0 && trimmed.length === 0) {
+      continue;
+    }
     if (dataLines.length === 0 && trimmed.startsWith('#')) {
       commentLines.push(trimmed);
     } else {
@@ -1045,7 +1060,9 @@ export function parseJsonLiteratureTable(
     }
     rawHeaders = Array.from(headerSet);
     rawRows = parsed.map((rowObj) =>
-      rawHeaders.map((h) => stringifyJsonCell(rowObj[h])),
+      rawHeaders.map((h) =>
+        Object.prototype.hasOwnProperty.call(rowObj, h) ? stringifyJsonCell(rowObj[h]) : null,
+      ),
     );
   } else if (isPlainRecord(parsed)) {
     extractedMeta = extractJsonProvenance(parsed);
@@ -1117,7 +1134,12 @@ export function parseJsonLiteratureTable(
         if (!isPlainRecord(item)) {
           throw new LiteratureTableError('MALFORMED_TABLE', 'Mixed row types inside JSON `rows` array.');
         }
-        return colKeys.map((k) => stringifyJsonCell(item[k]));
+        return colKeys.map((k) => {
+          if (FORBIDDEN_OBJECT_KEYS.has(k) || !Object.prototype.hasOwnProperty.call(item, k)) {
+            return null;
+          }
+          return stringifyJsonCell(item[k]);
+        });
       });
     } else {
       throw new LiteratureTableError(
@@ -1243,11 +1265,12 @@ export function exportLiteratureTableToCsv(
 ): string {
   const lines: string[] = [];
   if (options?.includeProvenanceComments) {
-    lines.push(`# title: ${table.title}`);
-    if (table.provenance.bibcode) lines.push(`# bibcode: ${table.provenance.bibcode}`);
-    if (table.provenance.doi) lines.push(`# doi: ${table.provenance.doi}`);
-    if (table.provenance.citation) lines.push(`# citation: ${table.provenance.citation}`);
-    if (table.provenance.sourceUrl) lines.push(`# source_url: ${table.provenance.sourceUrl}`);
+    const cleanComment = (val: string) => val.replace(/[\r\n]+/g, ' ').trim();
+    lines.push(`# title: ${cleanComment(table.title)}`);
+    if (table.provenance.bibcode) lines.push(`# bibcode: ${cleanComment(table.provenance.bibcode)}`);
+    if (table.provenance.doi) lines.push(`# doi: ${cleanComment(table.provenance.doi)}`);
+    if (table.provenance.citation) lines.push(`# citation: ${cleanComment(table.provenance.citation)}`);
+    if (table.provenance.sourceUrl) lines.push(`# source_url: ${cleanComment(table.provenance.sourceUrl)}`);
   }
 
   const headerRow = table.columns.map((col) =>
@@ -1474,6 +1497,136 @@ export function toObsSurvey(
   };
 }
 
+export interface ObsUploadConversionResult {
+  csvText: string;
+  format: LiteratureTableFormat;
+  title?: string;
+  citation?: string;
+  bibcode?: string;
+}
+
+const X_COL_CANDIDATE_RE = /^(?:x|b_rvir|b_r_vir|b_kpc|r_r500|r_over_r500|r_kpc|z|z_bin|log_?m|m_?500|m_?200)$/i;
+const X_ALT_COL_CANDIDATE_RE = /^(?:x_alt|b_kpc|r_r200|r_over_r200)$/i;
+const LABEL_COL_CANDIDATE_RE = /^(?:sightline|label|name|id|object|target|galaxy|qso)$/i;
+const ION_COL_CANDIDATE_RE = /^(?:ion|species|tracer|quantity)$/i;
+const SUBSAMPLE_COL_CANDIDATE_RE = /^(?:subsample|sub_sample|sample|class|type)$/i;
+
+/**
+ * Infers an `OverlaySeriesMapping` from a parsed `LiteratureTable` and serializes
+ * its extracted measurements, asymmetric error bars, and limit flags into HaloSight's
+ * canonical observational upload CSV schema (`x,y,y_err_lo,y_err_hi,limit,ion,sub_sample,label`).
+ */
+export function convertLiteratureTableToObsUploadCsv(
+  rawInput: string,
+  options?: {
+    title?: string;
+    domain?: ObsDomain;
+    defaultIon?: string;
+    citation?: string;
+  },
+): ObsUploadConversionResult {
+  const table = parseLiteratureTable(rawInput, {
+    title: options?.title,
+    provenance: {
+      ...(options?.domain ? { domain: options.domain } : {}),
+      ...(options?.citation ? { citation: options.citation } : {}),
+    },
+  });
+
+  const numericCols = table.columns.filter((c) => c.kind === 'numeric');
+  if (numericCols.length < 2) {
+    throw new LiteratureTableError(
+      'MISSING_COLUMN',
+      'Literature table must contain at least two numeric columns (x and y) for overlay ingestion.',
+    );
+  }
+
+  const xCol =
+    numericCols.find((c) => X_COL_CANDIDATE_RE.test(c.key)) ?? numericCols[0];
+  const xAltCol = numericCols.find(
+    (c) => c.key !== xCol.key && X_ALT_COL_CANDIDATE_RE.test(c.key),
+  );
+  const yCol =
+    numericCols.find((c) => c.key !== xCol.key && c.key !== xAltCol?.key) ??
+    numericCols.find((c) => c.key !== xCol.key)!;
+
+  const labelCol = table.columns.find((c) => LABEL_COL_CANDIDATE_RE.test(c.key));
+  const ionCol = table.columns.find((c) => ION_COL_CANDIDATE_RE.test(c.key));
+  const subSampleCol = table.columns.find((c) => SUBSAMPLE_COL_CANDIDATE_RE.test(c.key));
+
+  const series = toHaloSightOverlaySeries(table, {
+    xColumn: xCol.key,
+    yColumn: yCol.key,
+    xAltColumn: xAltCol?.key,
+    labelColumn: labelCol?.key,
+    ionColumn: ionCol?.key,
+    subSampleColumn: subSampleCol?.key,
+    defaultIon: options?.defaultIon,
+    domain: options?.domain ?? table.provenance.domain,
+  });
+
+  if (series.points.length === 0) {
+    throw new LiteratureTableError(
+      'MALFORMED_TABLE',
+      'No valid numeric (x, y) measurement pairs were extracted from the literature table.',
+    );
+  }
+
+  const lines: string[] = [];
+  const citationParts: string[] = [];
+  if (series.provenance.citation) citationParts.push(series.provenance.citation);
+  if (series.provenance.bibcode && !series.provenance.citation?.includes(series.provenance.bibcode)) {
+    citationParts.push(`ADS: ${series.provenance.bibcode}`);
+  }
+  const combinedCitation = citationParts.join(' | ').replace(/[\r\n]+/g, ' ').trim();
+  if (combinedCitation) {
+    lines.push(`# citation: ${combinedCitation}`);
+  }
+
+  const includeXAlt = series.points.some((p) => typeof p.x_alt === 'number' && Number.isFinite(p.x_alt));
+  lines.push(
+    includeXAlt
+      ? 'x,x_alt,y,y_err_lo,y_err_hi,limit,ion,sub_sample,label'
+      : 'x,y,y_err_lo,y_err_hi,limit,ion,sub_sample,label',
+  );
+
+  for (const pt of series.points) {
+    const lim =
+      pt.limit_flag === 'upper_limit' ? '<' : pt.limit_flag === 'lower_limit' ? '>' : '=';
+    const cells = includeXAlt
+      ? [
+          pt.x,
+          pt.x_alt ?? '',
+          pt.y,
+          pt.y_err_lo,
+          pt.y_err_hi,
+          lim,
+          pt.ion ?? '',
+          pt.sub_sample ?? '',
+          pt.label ?? '',
+        ]
+      : [
+          pt.x,
+          pt.y,
+          pt.y_err_lo,
+          pt.y_err_hi,
+          lim,
+          pt.ion ?? '',
+          pt.sub_sample ?? '',
+          pt.label ?? '',
+        ];
+    lines.push(cells.map((c) => escapeCsvCell(c)).join(','));
+  }
+
+  return {
+    csvText: `${lines.join('\n')}\n`,
+    format: table.format,
+    title: table.title !== 'Imported Literature Table' ? table.title : undefined,
+    citation: combinedCitation || undefined,
+    bibcode: table.provenance.bibcode,
+  };
+}
+
 // ============================================================================
 // Curated Starter Catalog of Classic CGM / ICM / IGM Literature Summary Tables
 // ============================================================================
@@ -1521,12 +1674,12 @@ const CURATED_TABLE_SPECS: readonly CuratedLiteratureTableSpec[] = [
     markdown: [
       '| sightline | b_rvir [R_vir] | b_kpc [kpc] | logN_HI [dex] | logN_OVI [dex] | subsample |',
       '|---|---:|---:|---:|---:|---|',
-      '| J0910+1014 | 0.14 | 37 | 18.45 +0.35 -0.25 | 14.68 +/- 0.08 | SF |',
-      '| J0950+4831 | 0.28 | 74 | 16.92 +0.20 -0.18 | 14.54 +/- 0.09 | SF |',
-      '| J1133+0327 | 0.42 | 110 | 15.80 +/- 0.15 | 14.42 +0.10 -0.12 | SF |',
-      '| J1233+4758 | 0.56 | 147 | 14.95 +/- 0.14 | 14.21 +/- 0.11 | SF |',
-      '| J1419+4207 | 0.31 | 82 | < 13.60 | < 13.75 | Passive |',
-      '| J1550+4001 | 0.64 | 168 | > 17.20 | 13.92 +/- 0.13 | Passive |',
+      '| J0910+1014 | 0.15 | 40 | > 19.25 | 14.84 +0.08 -0.09 | SF |',
+      '| J1016+4706 | 0.14 | 37 | > 18.40 | 14.71 +/- 0.08 | SF |',
+      '| J1133+0327 | 0.19 | 50 | 17.15 +/- 0.35 | 14.62 +0.09 -0.10 | SF |',
+      '| J1233+4758 | 0.24 | 62 | 16.35 +0.32 -0.28 | 14.55 +0.10 -0.11 | SF |',
+      '| J1322+4645 | 0.39 | 101 | < 13.45 | < 13.62 | Passive |',
+      '| J2345-0059 | 0.58 | 151 | < 13.20 | < 13.50 | Passive |',
     ].join('\n'),
   },
   {
@@ -1632,11 +1785,11 @@ const CURATED_TABLE_SPECS: readonly CuratedLiteratureTableSpec[] = [
     markdown: [
       '| r_r500 [R_500c] | K_cc [keV cm\u00b2] | K_ncc [keV cm\u00b2] | n_e [cm\u207b\u00b3] |',
       '|---:|---:|---:|---:|',
-      '| 0.012 | 14.5 +6.5 -4.2 | 165.0 +75.0 -52.0 | 0.062 +/- 0.018 |',
-      '| 0.050 | 48.0 +18.0 -14.0 | 220.0 +82.0 -60.0 | 0.019 +/- 0.005 |',
-      '| 0.100 | 105.0 +32.0 -26.0 | 310.0 +95.0 -75.0 | 0.0085 +/- 0.0021 |',
-      '| 0.400 | 510.0 +130.0 -110.0 | 640.0 +160.0 -130.0 | 0.0014 +/- 0.0004 |',
-      '| 1.000 | 1480.0 +360.0 -310.0 | 1620.0 +410.0 -350.0 | 0.00032 +/- 0.00009 |',
+      '| 0.012 | 14.0 +9.0 -5.5 | 145.0 +95.0 -57.0 | 0.062 +0.036 -0.023 |',
+      '| 0.050 | 52.0 +27.0 -18.0 | 195.0 +110.0 -67.0 | 0.019 +0.011 -0.007 |',
+      '| 0.100 | 108.0 +50.0 -34.0 | 265.0 +135.0 -85.0 | 0.0088 +0.0047 -0.0030 |',
+      '| 0.400 | 470.0 +170.0 -125.0 | 660.0 +260.0 -185.0 | 0.0012 +0.00055 -0.00038 |',
+      '| 1.000 | 1220.0 +420.0 -310.0 | 1420.0 +510.0 -370.0 | 0.00017 +0.00009 -0.00006 |',
     ].join('\n'),
   },
   {
@@ -1686,25 +1839,40 @@ export interface CuratedLiteratureTable extends LiteratureTable {
   defaultMapping: OverlaySeriesMapping;
 }
 
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  return value;
+}
+
 /**
  * Returns the parsed, immutable starter catalog of classic CGM/ICM/IGM
  * literature summary tables with verified ADS bibcodes.
  */
 export function getCuratedLiteratureTables(): readonly CuratedLiteratureTable[] {
   if (!cachedCuratedTables) {
-    cachedCuratedTables = CURATED_TABLE_SPECS.map((spec) => {
-      const parsed = parseMarkdownLiteratureTable(spec.markdown, {
-        id: spec.id,
-        title: spec.title,
-        description: spec.description,
-        provenance: spec.provenance,
-      });
-      return {
-        ...parsed,
-        regime: spec.regime,
-        defaultMapping: spec.defaultMapping,
-      };
-    });
+    cachedCuratedTables = deepFreeze(
+      CURATED_TABLE_SPECS.map((spec) => {
+        const parsed = parseMarkdownLiteratureTable(spec.markdown, {
+          id: spec.id,
+          title: spec.title,
+          description: spec.description,
+          provenance: spec.provenance,
+        });
+        return {
+          ...parsed,
+          regime: spec.regime,
+          defaultMapping: { ...spec.defaultMapping },
+        };
+      }),
+    );
   }
   return cachedCuratedTables;
 }
