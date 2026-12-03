@@ -1489,15 +1489,21 @@ async fn serve_cgm_data_file(
     content_type: &'static str,
 ) -> Response {
     let path = state.portals_dir.join("cgm").join("data").join(rel);
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => {
+    match tokio::fs::File::open(&path).await {
+        Ok(file) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
             headers.insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static("public, max-age=3600"),
             );
-            (StatusCode::OK, headers, bytes).into_response()
+            if let Ok(meta) = file.metadata().await {
+                if let Ok(len_val) = HeaderValue::from_str(&meta.len().to_string()) {
+                    headers.insert(header::CONTENT_LENGTH, len_val);
+                }
+            }
+            let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
+            (StatusCode::OK, headers, axum::body::Body::from_stream(stream)).into_response()
         }
         Err(_) => (
             StatusCode::NOT_FOUND,
@@ -1896,6 +1902,39 @@ mod tests {
             ver_before,
             "snapshot_version must remain untouched so recenter CAS succeeds"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serve_cgm_data_file_streams_asset_with_content_length_and_404s_missing() {
+        use http_body_util::BodyExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-local-viz-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = tmp.join("portals").join("cgm").join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("meta.json"), br#"{"ok":true}"#).unwrap();
+
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        state.portals_dir = tmp.join("portals");
+
+        let ok_resp = serve_cgm_data_file(&state, "meta.json", "application/json").await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+            Some("11")
+        );
+        let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], br#"{"ok":true}"#);
+
+        let missing_resp = serve_cgm_data_file(&state, "missing.json", "application/json").await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

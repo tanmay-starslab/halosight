@@ -761,8 +761,18 @@ pub struct VoigtfitToolkitResult {
 /// Thermal Doppler parameter `b_th = sqrt(2 k_B T / m_ion)` in `km/s`.
 #[inline]
 pub fn thermal_b_kms(log_t_k: f64, atomic_mass_amu: f64) -> f64 {
-    let t_k = 10.0_f64.powf(log_t_k.clamp(1.0, 8.0));
-    let m_g = (atomic_mass_amu.max(1.0)) * AMU_G;
+    let log_t = if log_t_k.is_finite() {
+        log_t_k.clamp(1.0, 8.0)
+    } else {
+        4.0
+    };
+    let mass_amu = if atomic_mass_amu.is_finite() {
+        atomic_mass_amu.max(1.0)
+    } else {
+        1.0
+    };
+    let t_k = 10.0_f64.powf(log_t);
+    let m_g = mass_amu * AMU_G;
     ((2.0 * K_B_ERG_K * t_k / m_g).sqrt()) / CM_PER_KM
 }
 
@@ -770,7 +780,11 @@ pub fn thermal_b_kms(log_t_k: f64, atomic_mass_amu: f64) -> f64 {
 #[inline]
 pub fn total_b_kms(log_t_k: f64, b_turb_kms: f64, atomic_mass_amu: f64) -> f64 {
     let b_th = thermal_b_kms(log_t_k, atomic_mass_amu);
-    let b_tu = b_turb_kms.max(0.0);
+    let b_tu = if b_turb_kms.is_finite() {
+        b_turb_kms.max(0.0)
+    } else {
+        0.0
+    };
     (b_th * b_th + b_tu * b_tu).sqrt().max(0.2)
 }
 
@@ -1216,13 +1230,13 @@ fn pack_params(
 
         theta.push(comp.b_turb_kms);
         kinds.push(FitParamKind::BTurb { comp: c_idx });
-        bounds.push((0.5, 120.0));
+        bounds.push((0.5, 150.0));
         steps.push(0.15);
 
         if fit_temperature {
             theta.push(comp.log_t_k);
             kinds.push(FitParamKind::LogT { comp: c_idx });
-            bounds.push((2.2, 6.8));
+            bounds.push((2.0, 7.0));
             steps.push(0.03);
         }
 
@@ -1233,7 +1247,7 @@ fn pack_params(
                     comp: c_idx,
                     ion: ion.clone(),
                 });
-                bounds.push((9.0, 22.8));
+                bounds.push((8.0, 23.5));
                 steps.push(0.015);
             }
         }
@@ -2051,10 +2065,10 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
     let mut start_components = req.components.clone();
     if req.run_lm_fit && req.observed_lines.is_empty() && req.max_iter > 0 {
         for comp in &mut start_components {
-            comp.v_kms = (comp.v_kms + (rng.next_f64() - 0.5) * 4.0).clamp(-4900.0, 4900.0);
-            comp.b_turb_kms = (comp.b_turb_kms * (0.94 + 0.12 * rng.next_f64())).clamp(0.6, 115.0);
+            comp.v_kms = (comp.v_kms + (rng.next_f64() - 0.5) * 4.0).clamp(-5_000.0, 5_000.0);
+            comp.b_turb_kms = (comp.b_turb_kms * (0.94 + 0.12 * rng.next_f64())).clamp(0.5, 150.0);
             for log_n in comp.log_n_by_ion.values_mut() {
-                *log_n = (*log_n + (rng.next_f64() - 0.5) * 0.12).clamp(9.2, 22.5);
+                *log_n = (*log_n + (rng.next_f64() - 0.5) * 0.12).clamp(8.0, 23.5);
             }
         }
     }
@@ -2097,7 +2111,8 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
     let mut total_n_linear: BTreeMap<String, f64> = BTreeMap::new();
     let mut comp_results = Vec::with_capacity(fitted_comps.len());
     for (idx, comp) in fitted_comps.iter().enumerate() {
-        let z_comp = req.z_sys + (1.0 + req.z_sys) * (comp.v_kms / C_KMS);
+        let beta = (comp.v_kms / C_KMS).clamp(-0.99, 0.99);
+        let z_comp = (1.0 + req.z_sys) * ((1.0 + beta) / (1.0 - beta)).sqrt() - 1.0;
         let mut ion_results = Vec::new();
         for ion in &active_ions {
             if let Some(&log_n) = comp.log_n_by_ion.get(ion) {
@@ -2488,5 +2503,95 @@ mod tests {
         let res = run_voigtfit_toolkit(&req).expect("default voigtfit run should succeed");
         assert!(res.summary.reduced_chi2.is_finite() && res.summary.reduced_chi2 < 5.0);
         assert!(!res.components.is_empty());
+    }
+
+    #[test]
+    fn a56a_14_lm_bounds_match_validated_outer_margins() {
+        let mut log_n_map = BTreeMap::new();
+        log_n_map.insert("HI".to_string(), 23.15);
+        let req = VoigtfitToolkitRequest {
+            preset_id: "outer_margin_dla".to_string(),
+            z_sys: 2.5,
+            resolving_power: 45_000.0,
+            snr: 40.0,
+            v_half_kms: 8_000.0,
+            n_pixels: 300,
+            lsf_mode: VoigtfitLsfMode::Gaussian,
+            line_tags: vec!["HI_1215".to_string()],
+            fit_temperature: false,
+            run_lm_fit: true,
+            max_iter: 20,
+            seed: 42,
+            components: vec![VoigtfitComponentInput {
+                v_kms: 0.0,
+                log_t_k: 6.9,
+                b_turb_kms: 138.0,
+                tie_kinematics: true,
+                log_n_by_ion: log_n_map,
+            }],
+            observed_lines: Vec::new(),
+        };
+        let res = run_voigtfit_toolkit(&req).expect("valid outer-margin request must succeed");
+        assert!(res.summary.reduced_chi2.is_finite());
+        let comp = &res.components[0];
+        let hi = comp.ions.iter().find(|i| i.ion == "HI").expect("HI ion");
+        assert!(
+            hi.log_n > 22.9 && hi.log_n <= 23.5,
+            "log_n must not be clipped to old 22.8 bound, got {}",
+            hi.log_n
+        );
+        assert!(
+            comp.b_turb_kms > 120.0 && comp.b_turb_kms <= 150.0,
+            "b_turb_kms must not be clipped to old 120.0 bound, got {}",
+            comp.b_turb_kms
+        );
+    }
+
+    #[test]
+    fn a56a_22_component_redshift_uses_exact_relativistic_doppler() {
+        let mut log_n_map = BTreeMap::new();
+        log_n_map.insert("CIV".to_string(), 14.0);
+        let z_sys = 2.5;
+        let v_kms = 5_000.0;
+        let req = VoigtfitToolkitRequest {
+            preset_id: "rel_doppler_check".to_string(),
+            z_sys,
+            resolving_power: 45_000.0,
+            snr: 40.0,
+            v_half_kms: 6_000.0,
+            n_pixels: 200,
+            lsf_mode: VoigtfitLsfMode::Gaussian,
+            line_tags: vec!["CIV_1548".to_string()],
+            fit_temperature: false,
+            run_lm_fit: false,
+            max_iter: 0,
+            seed: 7,
+            components: vec![VoigtfitComponentInput {
+                v_kms,
+                log_t_k: 4.5,
+                b_turb_kms: 15.0,
+                tie_kinematics: true,
+                log_n_by_ion: log_n_map,
+            }],
+            observed_lines: Vec::new(),
+        };
+        let res = run_voigtfit_toolkit(&req).expect("relativistic z_comp run");
+        let beta = v_kms / C_KMS;
+        let expected_z = (1.0 + z_sys) * ((1.0 + beta) / (1.0 - beta)).sqrt() - 1.0;
+        let non_rel_z = z_sys + (1.0 + z_sys) * beta;
+        assert!(
+            (res.components[0].z_comp - expected_z).abs() < 1.0e-12,
+            "z_comp ({}) must match exact relativistic Doppler ({expected_z}), not non-rel ({non_rel_z})",
+            res.components[0].z_comp
+        );
+    }
+
+    #[test]
+    fn a56a_29_doppler_b_helpers_guard_non_finite() {
+        assert!(thermal_b_kms(f64::NAN, 12.0).is_finite());
+        assert!(thermal_b_kms(4.0, f64::INFINITY).is_finite());
+        assert!(thermal_b_kms(4.0, f64::NAN).is_finite());
+        assert!(total_b_kms(f64::NAN, f64::INFINITY, 12.0).is_finite());
+        assert!(total_b_kms(4.0, f64::NAN, 12.0).is_finite());
     }
 }

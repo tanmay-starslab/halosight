@@ -141,14 +141,11 @@ import {
   orientationToIncDeg,
   parseCloudyIonLocus,
   parseCloudyIonRatio,
-  phaseName,
   sampleCloudyFion,
 } from './analysis/analysisStats';
 import {
   buildAnalysisExportFilename,
   buildCatalogExportRows,
-  formatCloudyRatioMetallicityTag,
-  formatRatioGuideLabel,
   formatTickValue,
 } from './analysis/analysisExport';
 import {
@@ -173,6 +170,32 @@ import {
   formatLosHoverTooltip,
   formatLosToolbarMeta,
 } from './analysis/analysisLosFormat';
+import {
+  buildRayCastRequestPayload,
+  buildRaySampleSignature,
+  computeRayCastGeometry,
+  getLosTemperatureReferenceBands,
+  parseRustRayThermodynamicSamples,
+  resolveLosStateHeaderLayout,
+} from './analysis/analysis3dThermoProfile';
+import {
+  computeActiveIonTagRect,
+  computeCloudyRatioBadgeLayout,
+  computeIonIonAxisBounds,
+  computeIonIonDotRadius,
+  computeIonRatioGuideLines,
+  isRatioLabelCollidingWithBadge,
+  resolveActiveCloudyRatioBand,
+} from './analysis/analysisIonRatioDiagnostic';
+import {
+  computeTooltipMaxWidth,
+  formatAzimuthalBinTooltip,
+  formatAzimuthalPolarTooltip,
+  formatCoveringFractionBinTooltip,
+  formatIonIonHoverTooltip,
+  formatPhaseParcelTooltip,
+  formatRadialPointTooltip,
+} from './analysis/analysisTooltipFormat';
 import { renderPhaseDiagram } from './analysis/analysisPhaseDiagram';
 import { renderRadialProfile } from './analysis/analysisRadialProfile';
 import { renderCoveringFraction } from './analysis/analysisCoveringFraction';
@@ -1457,15 +1480,7 @@ export class AnalysisView {
   }
 
   private buildRaySig(u: AnalysisViewUpdate): string {
-    const r = u.state.ray;
-    return [
-      u.state.engineMode,
-      u.state.activeObject.id,
-      u.activeHosted?.sid ?? '',
-      r.impactB.toFixed(4),
-      Math.round(r.azimuthDeg),
-      Math.round(r.inclinationDeg),
-    ].join('|');
+    return buildRaySampleSignature(u);
   }
 
   private render(): void {
@@ -2665,79 +2680,23 @@ export class AnalysisView {
     const ctrl = new AbortController();
     this.samplesAbort = ctrl;
 
-    const { activeObject: obj, ray } = u.state;
-    const phi = (ray.azimuthDeg * Math.PI) / 180;
-    const theta = (ray.inclinationDeg * Math.PI) / 180;
-    const dx = Math.sin(theta) * Math.cos(phi);
-    const dy = Math.cos(theta);
-    const dz = Math.sin(theta) * Math.sin(phi);
-    const rx = Math.abs(dy) > 0.9 ? 1 : 0;
-    const ry = Math.abs(dy) > 0.9 ? 0 : 1;
-    let px = -dz * ry;
-    let py = dz * rx;
-    let pz = dx * ry - dy * rx;
-    const plen = Math.hypot(px, py, pz) || 1;
-    px /= plen;
-    py /= plen;
-    pz /= plen;
-
-    const bounds = getPhysicalRayBounds(obj);
-    const halfBoxKpc = bounds.halfBox * bounds.toKpc;
-    const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
-    const halfLenKpc = halfBoxKpc * 1.1;
-    let originKpc: [number, number, number] = [
-      px * bKpc - dx * halfLenKpc,
-      py * bKpc - dy * halfLenKpc,
-      pz * bKpc - dz * halfLenKpc,
-    ];
-    let rayDir: [number, number, number] = [dx, dy, dz];
-    let rayLengthKpc = halfLenKpc * 2;
-    const activeSid = this.optimisticSid ?? u.activeHosted?.sid ?? null;
-    if (activeSid && this.localSurveyCatalog && this.localSurveyObjectId === obj.id) {
-      const surveyMatch = this.localSurveyCatalog.entries.find((e) => e.id === activeSid);
-      if (
-        surveyMatch &&
-        Array.isArray(surveyMatch.p0) &&
-        Array.isArray(surveyMatch.p1) &&
-        surveyMatch.p0.length === 3 &&
-        surveyMatch.p1.length === 3
-      ) {
-        const vx = surveyMatch.p1[0] - surveyMatch.p0[0];
-        const vy = surveyMatch.p1[1] - surveyMatch.p0[1];
-        const vz = surveyMatch.p1[2] - surveyMatch.p0[2];
-        const vlen = Math.hypot(vx, vy, vz);
-        if (Number.isFinite(vlen) && vlen > 1e-6) {
-          originKpc = [surveyMatch.p0[0], surveyMatch.p0[1], surveyMatch.p0[2]];
-          rayDir = [vx / vlen, vy / vlen, vz / vlen];
-          rayLengthKpc = vlen;
-        }
-      }
-    }
+    const geometry = computeRayCastGeometry({
+      update: u,
+      optimisticSid: this.optimisticSid,
+      localSurveyCatalog: this.localSurveyCatalog,
+      localSurveyObjectId: this.localSurveyObjectId,
+    });
+    const requestPayload = buildRayCastRequestPayload(
+      geometry,
+      this.selectedCloudyModel,
+      u.state.spectraControls,
+    );
 
     try {
       const res = await fetch(`${API_BASE}/api/ray/cast`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ray: {
-            origin_kpc: originKpc,
-            direction: rayDir,
-            length_kpc: rayLengthKpc,
-            num_samples: 256,
-          },
-          model: this.selectedCloudyModel,
-          synthesis: {
-            v_min_kms: -u.state.spectraControls.velWindow,
-            v_max_kms: u.state.spectraControls.velWindow,
-            num_pixels: 61,
-            b_turb_kms: 5.0,
-            resolving_power: u.state.spectraControls.rUV,
-            snr: u.state.spectraControls.snr,
-            noise_seed: 42,
-            run_voigt_fit: false,
-          },
-          include_samples: true,
-        }),
+        body: JSON.stringify(requestPayload),
         signal: ctrl.signal,
       });
       if (!res.ok || ctrl.signal.aborted) return;
@@ -2752,65 +2711,8 @@ export class AnalysisView {
         }>;
       };
 
-      const parsedPhase: PhaseParcelPoint[] = [];
-      const parsedLosFromSamples: LosProfileSample[] = [];
-      if (Array.isArray(json.samples) && json.samples.length > 0) {
-        const totalN = json.samples.length;
-        for (let idx = 0; idx < totalN; idx++) {
-          const s = json.samples[idx];
-          const nh = Number(s.nh_cm3);
-          const temp = Number(s.temp_k);
-          const hasLinear = nh > 0 && temp > 0 && Number.isFinite(nh) && Number.isFinite(temp);
-          const logNh = hasLinear
-            ? Math.log10(nh)
-            : Number.isFinite(Number(s.log_nh))
-              ? Number(s.log_nh)
-              : NaN;
-          const logT = hasLinear
-            ? Math.log10(temp)
-            : Number.isFinite(Number(s.log_t))
-              ? Number(s.log_t)
-              : NaN;
-          if (!Number.isFinite(logNh) || !Number.isFinite(logT)) continue;
-
-          const zRaw = Number(s.z_zsun);
-          const logZ =
-            Number.isFinite(Number(s.log_z))
-              ? Math.max(-3.0, Math.min(0.8, Number(s.log_z)))
-              : Number.isFinite(zRaw) && zRaw > 0
-                ? Math.max(-3.0, Math.min(0.8, Math.log10(zRaw)))
-                : -1.0;
-          const dlKpc = Number.isFinite(Number(s.dl_kpc)) ? Math.max(1e-4, Number(s.dl_kpc)) : 0.5;
-          const vLosKms = Number.isFinite(Number(s.v_los_kms)) ? Number(s.v_los_kms) : 0;
-          const rawS = Number(s.s_kpc);
-          const sCentered = Number.isFinite(rawS)
-            ? rawS - halfLenKpc
-            : -halfLenKpc + (idx / Math.max(1, totalN - 1)) * (halfLenKpc * 2);
-
-          parsedPhase.push({
-            logNh,
-            logT,
-            logZ,
-            dlKpc,
-            vLosKms,
-            weight: Math.min(1, Math.max(0.15, Math.log10(dlKpc + 1) * 0.7)),
-          });
-          parsedLosFromSamples.push({
-            s_kpc: sCentered,
-            log_nh: logNh,
-            log_t: logT,
-            log_z: logZ,
-            v_los_kms: vLosKms,
-            dl_kpc: dlKpc,
-          });
-        }
-      }
-
-      const explicitLos = normalizeLosProfileSamples(json.los_profile);
-      const finalLos =
-        explicitLos.length > 0
-          ? explicitLos
-          : parsedLosFromSamples.sort((a, b) => a.s_kpc - b.s_kpc);
+      const { phaseParcels: parsedPhase, losSamples: finalLos } =
+        parseRustRayThermodynamicSamples(json.samples, geometry.halfLenKpc, json.los_profile);
 
       if ((parsedPhase.length > 0 || finalLos.length > 0) && !ctrl.signal.aborted) {
         if (parsedPhase.length > 0) {
@@ -3507,42 +3409,10 @@ export class AnalysisView {
     };
 
     // Determine data ranges
-    let dataXMin = Infinity;
-    let dataXMax = -Infinity;
-    let dataYMin = Infinity;
-    let dataYMax = -Infinity;
-    let dataBMax = bounds.maxImpact;
-    for (const item of this.ionIonPoints) {
-      if (item.logNX < dataXMin) dataXMin = item.logNX;
-      if (item.logNX > dataXMax) dataXMax = item.logNX;
-      if (item.logNY < dataYMin) dataYMin = item.logNY;
-      if (item.logNY > dataYMax) dataYMax = item.logNY;
-      if (item.pt.bPhys > dataBMax) dataBMax = item.pt.bPhys;
-    }
-    if (!Number.isFinite(dataXMin) || !Number.isFinite(dataXMax)) {
-      dataXMin = 12.0;
-      dataXMax = 18.0;
-    }
-    if (!Number.isFinite(dataYMin) || !Number.isFinite(dataYMax)) {
-      dataYMin = 12.0;
-      dataYMax = 16.0;
-    }
-    let xMin = Math.floor((dataXMin - 0.45) * 2) / 2;
-    let xMax = Math.ceil((dataXMax + 0.45) * 2) / 2;
-    if (xMax - xMin < 2.5) {
-      const mid = (xMin + xMax) * 0.5;
-      xMin = Math.floor((mid - 1.35) * 2) / 2;
-      xMax = Math.ceil((mid + 1.35) * 2) / 2;
-    }
-    let yMin = Math.floor((dataYMin - 0.45) * 2) / 2;
-    let yMax = Math.ceil((dataYMax + 0.55) * 2) / 2;
-    if (yMax - yMin < 2.5) {
-      const mid = (yMin + yMax) * 0.5;
-      yMin = Math.floor((mid - 1.35) * 2) / 2;
-      yMax = Math.ceil((mid + 1.35) * 2) / 2;
-    }
-    const bMin = 0;
-    const bMax = Math.max(1e-3, dataBMax);
+    const { xMin, xMax, yMin, yMax, bMin, bMax } = computeIonIonAxisBounds(
+      this.ionIonPoints,
+      bounds.maxImpact,
+    );
 
     const mapX = (v: number) => plot.x + ((v - xMin) / Math.max(1e-9, xMax - xMin)) * plot.w;
     const mapY = (v: number) => plot.y + (1 - (v - yMin) / Math.max(1e-9, yMax - yMin)) * plot.h;
@@ -3584,62 +3454,36 @@ export class AnalysisView {
     ctx.clip();
 
     // Diagonal constant-ratio guide lines: y = x + offset (prioritizing 0.1×, 1×, 10× + visible decades)
-    const minOffset = Math.ceil(yMin - xMax);
-    const maxOffset = Math.floor(yMax - xMin);
-    const decadeOffsets: number[] = [];
-    for (let d = Math.max(-6, minOffset); d <= Math.min(4, maxOffset); d++) {
-      decadeOffsets.push(d);
-    }
-
+    const guideSegments = computeIonRatioGuideLines(xMin, xMax, yMin, yMax, plot, mapX, mapY);
     const ratioLabels: Array<{ text: string; x: number; y: number; isPrimary: boolean }> = [];
     ctx.save();
-    for (const d of decadeOffsets) {
-      // Intersect y = x + d with [xMin, xMax] x [yMin, yMax]
-      const xStart = Math.max(xMin, yMin - d);
-      const xEnd = Math.min(xMax, yMax - d);
-      if (!(xEnd > xStart + 0.05)) continue;
-      const yStart = xStart + d;
-      const yEnd = xEnd + d;
-
-      const isUnity = d === 0;
-      const isPrimary = d === -1 || d === 0 || d === 1;
-      ctx.strokeStyle = isUnity
+    for (const seg of guideSegments) {
+      ctx.strokeStyle = seg.isUnity
         ? pal.borderStrong
-        : isPrimary
+        : seg.isPrimary
           ? pal.contourStroke
           : pal.isobarStroke;
-      ctx.lineWidth = isUnity ? 1.25 : isPrimary ? 0.95 : 0.8;
-      ctx.setLineDash(isUnity ? [5, 4] : [3, 4]);
+      ctx.lineWidth = seg.isUnity ? 1.25 : seg.isPrimary ? 0.95 : 0.8;
+      ctx.setLineDash(seg.isUnity ? [5, 4] : [3, 4]);
       ctx.beginPath();
-      ctx.moveTo(mapX(xStart), mapY(yStart));
-      ctx.lineTo(mapX(xEnd), mapY(yEnd));
+      ctx.moveTo(mapX(seg.xStart), mapY(seg.yStart));
+      ctx.lineTo(mapX(seg.xEnd), mapY(seg.yEnd));
       ctx.stroke();
 
-      // Position label cleanly near upper-right end of the visible segment
-      const frac = 0.84;
-      const lx = mapX(xStart + (xEnd - xStart) * frac);
-      const ly = mapY(yStart + (yEnd - yStart) * frac);
-      if (
-        lx > plot.x + 18 &&
-        lx < plot.x + plot.w - 18 &&
-        ly > plot.y + 12 &&
-        ly < plot.y + plot.h - 14
-      ) {
-        ratioLabels.push({ text: formatRatioGuideLabel(d), x: lx, y: ly, isPrimary });
+      if (seg.label) {
+        ratioLabels.push(seg.label);
       }
     }
     ctx.setLineDash([]);
     ctx.restore();
 
     // CLOUDY c17.03 theoretical CIE (amber/coral) and PIE (teal/cyan) diagonal ratio bands behind scatter
-    const cloudyRatio =
-      this.showCloudyRatio &&
-      this.selectedIon !== this.selectedIonX &&
-      this.activeCloudyRatio &&
-      this.activeCloudyRatio.ionNum === normalizeCloudyIonKey(this.selectedIon) &&
-      this.activeCloudyRatio.ionDen === normalizeCloudyIonKey(this.selectedIonX)
-        ? this.activeCloudyRatio
-        : null;
+    const cloudyRatio = resolveActiveCloudyRatioBand(
+      this.showCloudyRatio,
+      this.selectedIon,
+      this.selectedIonX,
+      this.activeCloudyRatio,
+    );
 
     if (cloudyRatio) {
       const cieFill = pal.isLight ? 'rgba(217, 70, 23, 0.11)' : 'rgba(251, 146, 60, 0.145)';
@@ -3747,7 +3591,7 @@ export class AnalysisView {
     // Plot all sightline points colored by impact parameter b
     const screenPts: IonIonPlotCache['screenPts'] = [];
     let activeScreen: { item: IonIonPoint; sx: number; sy: number } | null = null;
-    const dotRadius = this.ionIonPoints.length > 220 ? 2.7 : this.ionIonPoints.length > 90 ? 3.3 : 3.9;
+    const dotRadius = computeIonIonDotRadius(this.ionIonPoints.length);
 
     for (let i = 0; i < this.ionIonPoints.length; i++) {
       const item = this.ionIonPoints[i];
@@ -3779,154 +3623,40 @@ export class AnalysisView {
     let activeTagRect: PlotRect | null = null;
     if (activeScreen) {
       const { sx, sy, item } = activeScreen;
-      const sign = item.logRatio >= 0 ? '+' : '';
-      const tag = `log Y/X ${sign}${item.logRatio.toFixed(2)}`;
       ctx.font = `600 11.5px ${UI_MONO}`;
-      const tw = ctx.measureText(tag).width + 10;
-      const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
-      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - 22, sy - 9.5));
-      activeTagRect = { x: tx, y: ty, w: tw, h: 19 };
+      activeTagRect = computeActiveIonTagRect(
+        sx,
+        sy,
+        item.logRatio,
+        plot,
+        (tag) => ctx.measureText(tag).width,
+      ).rect;
     }
 
-    let cloudyBadgeLayout: {
-      rect: PlotRect;
-      compactSingleRow: boolean;
-      headerText: string;
-      cieText: string | null;
-      pieText: string | null;
-    } | null = null;
+    const cloudyBadgeLayout = cloudyRatio
+      ? computeCloudyRatioBadgeLayout({
+          cloudyRatio,
+          selectedCloudyModel: this.selectedCloudyModel,
+          plot,
+          screenPts,
+          activeTagRect,
+          showFcThreshLine,
+          fcThreshY,
+          isExport,
+          measureHeaderWidth: (text) => {
+            ctx.font = `600 11px ${UI_MONO}`;
+            return ctx.measureText(text).width;
+          },
+          measureRow2TextWidth: (text) => {
+            ctx.font = `600 11.5px ${UI_MONO}`;
+            return ctx.measureText(text).width;
+          },
+        })
+      : null;
 
-    if (cloudyRatio && plot.w >= 175 && plot.h >= 74) {
-      const fmtPeak = (v: number | null): string | null => {
-        if (v === null) return null;
-        return `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
-      };
-      const ciePeakStr = fmtPeak(cloudyRatio.cieRatioPeak);
-      const piePeakStr = fmtPeak(cloudyRatio.pieRatioPeak);
-      const cieFullText = ciePeakStr !== null ? `CIE log(Y/X) = ${ciePeakStr}` : null;
-      const pieFullText =
-        piePeakStr !== null
-          ? cieFullText !== null
-            ? `PIE = ${piePeakStr}`
-            : `PIE log(Y/X) = ${piePeakStr}`
-          : null;
-      const cieCompactText = ciePeakStr !== null ? `CIE = ${ciePeakStr}` : null;
-      const pieCompactText = piePeakStr !== null ? `PIE = ${piePeakStr}` : null;
-
-      if (cieCompactText !== null || pieCompactText !== null) {
-        const modelSpec = CLOUDY_MODEL_SPECS[cloudyRatio.model ?? this.selectedCloudyModel];
-        const zTag = formatCloudyRatioMetallicityTag(cloudyRatio);
-        const fullHeader = `${modelSpec.badgeLong}  ${zTag}`;
-        const shortHeader = modelSpec.badgeShort;
-        const compactSingleRow = plot.h < 108;
-
-        ctx.font = `600 11px ${UI_MONO}`;
-        const headerW = ctx.measureText(fullHeader).width;
-        const shortHeaderW = ctx.measureText(shortHeader).width;
-        ctx.font = `600 11.5px ${UI_MONO}`;
-        const swatchW = 16;
-        const row2Gap = cieCompactText && pieCompactText ? 10 : 0;
-        const measureRow2 = (cTxt: string | null, pTxt: string | null): number =>
-          (cTxt ? swatchW + ctx.measureText(cTxt).width : 0) +
-          (cTxt && pTxt ? row2Gap : 0) +
-          (pTxt ? swatchW + ctx.measureText(pTxt).width : 0);
-
-        const row2FullW = measureRow2(cieFullText, pieFullText);
-        const row2CompactW = measureRow2(cieCompactText, pieCompactText);
-
-        const maxAllowedW = plot.w - 14;
-        let headerText = fullHeader;
-        let cieText = cieFullText;
-        let pieText = pieFullText;
-        let bw: number;
-        let bh: number;
-
-        if (compactSingleRow) {
-          const singleFullW = shortHeaderW + 10 + row2FullW + 14;
-          const singleCompactW = shortHeaderW + 10 + row2CompactW + 14;
-          if (singleFullW <= maxAllowedW) {
-            bw = Math.max(120, singleFullW);
-          } else {
-            cieText = cieCompactText;
-            pieText = pieCompactText;
-            bw = Math.min(maxAllowedW, Math.max(120, singleCompactW));
-          }
-          bh = 22;
-          headerText = shortHeader;
-        } else {
-          const desiredFullW = Math.max(headerW, row2FullW) + 16;
-          if (desiredFullW <= maxAllowedW) {
-            bw = desiredFullW;
-          } else {
-            cieText = cieCompactText;
-            pieText = pieCompactText;
-            const desiredCompactW = Math.max(headerW, row2CompactW) + 16;
-            if (desiredCompactW <= maxAllowedW) {
-              bw = desiredCompactW;
-            } else {
-              headerText = shortHeader;
-              bw = Math.min(maxAllowedW, Math.max(shortHeaderW, row2CompactW) + 16);
-            }
-          }
-          bh = 36;
-        }
-
-        const rectsOverlap = (a: PlotRect, b: PlotRect, pad = 2): boolean =>
-          a.x - pad < b.x + b.w &&
-          a.x + a.w + pad > b.x &&
-          a.y - pad < b.y + b.h &&
-          a.y + a.h + pad > b.y;
-
-        const nThRect: PlotRect | null = showFcThreshLine
-          ? { x: plot.x + plot.w - 78, y: fcThreshY - 20, w: 76, h: 20 }
-          : null;
-        const hintRect: PlotRect | null =
-          !isExport && plot.w >= 260 && plot.h >= 95
-            ? { x: plot.x + 6, y: plot.y + plot.h - 22, w: 280, h: 20 }
-            : null;
-
-        const scoreCorner = (cand: PlotRect, preferBonus: number): number => {
-          let score = preferBonus;
-          for (const sp of screenPts) {
-            if (
-              sp.sx >= cand.x - 5 &&
-              sp.sx <= cand.x + cand.w + 5 &&
-              sp.sy >= cand.y - 5 &&
-              sp.sy <= cand.y + cand.h + 5
-            ) {
-              score += sp.item.pt.isActive ? 250 : 12;
-            }
-          }
-          if (activeTagRect && rectsOverlap(cand, activeTagRect, 4)) score += 600;
-          if (nThRect && rectsOverlap(cand, nThRect, 4)) score += 900;
-          if (hintRect && rectsOverlap(cand, hintRect, 4)) score += 500;
-          return score;
-        };
-
-        const topLeftRect: PlotRect = { x: plot.x + 6, y: plot.y + 6, w: bw, h: bh };
-        const botRightRect: PlotRect = {
-          x: Math.max(plot.x + 6, plot.x + plot.w - bw - 6),
-          y: Math.max(plot.y + 6, plot.y + plot.h - bh - 6),
-          w: bw,
-          h: bh,
-        };
-
-        const tlScore = scoreCorner(topLeftRect, -1);
-        const brScore = scoreCorner(botRightRect, 0);
-        const chosenRect = brScore < tlScore ? botRightRect : topLeftRect;
-
-        cloudyBadgeLayout = {
-          rect: chosenRect,
-          compactSingleRow,
-          headerText,
-          cieText,
-          pieText,
-        };
-        if (!isExport) {
-          this.phaseCanvas.dataset.activeCloudyModel = modelSpec.id;
-          this.phaseCanvas.dataset.cloudyBadgeLabel = headerText;
-        }
-      }
+    if (cloudyBadgeLayout && !isExport) {
+      this.phaseCanvas.dataset.activeCloudyModel = cloudyBadgeLayout.modelSpec.id;
+      this.phaseCanvas.dataset.cloudyBadgeLabel = cloudyBadgeLayout.headerText;
     }
 
     // Paint ratio labels with card-background halo so they stay crisp over scatter points
@@ -3940,16 +3670,8 @@ export class AnalysisView {
       ctx.lineWidth = 3;
       ctx.strokeStyle = pal.cardBg;
       for (const lbl of ratioLabels) {
-        if (cloudyBadgeLayout) {
-          const r = cloudyBadgeLayout.rect;
-          if (
-            lbl.x >= r.x - 16 &&
-            lbl.x <= r.x + r.w + 16 &&
-            lbl.y >= r.y - 9 &&
-            lbl.y <= r.y + r.h + 9
-          ) {
-            continue;
-          }
+        if (cloudyBadgeLayout && isRatioLabelCollidingWithBadge(lbl, cloudyBadgeLayout.rect)) {
+          continue;
         }
         ctx.fillStyle = lbl.isPrimary ? pal.contourLabel : pal.textMuted;
         ctx.strokeText(lbl.text, lbl.x, lbl.y);
@@ -4212,10 +3934,6 @@ export class AnalysisView {
     const mapT = (v: number) => plot.y + (1 - (v - tMin) / Math.max(1e-9, tMax - tMin)) * plot.h;
 
     // Header title + non-overlapping dual-curve inline legend
-    const srcLabel = this.losFromSalsa ? 'SALSA Voronoi LOS Trace' : 'Multiphase Sightline Profile';
-    const fullTitle = `1D Gas State — ${srcLabel}`;
-    const midTitle = `1D Gas State — ${this.losFromSalsa ? 'SALSA Trace' : 'Multiphase Profile'}`;
-    const shortTitle = '1D Sightline Gas State';
     const rightEdge = card.x + card.w - 12;
 
     ctx.font = `500 11.5px ${UI_MONO}`;
@@ -4225,22 +3943,16 @@ export class AnalysisView {
     const wTLeg = measureMathText(ctx, tLeg).width;
     const legendW = wNhLeg + 12 + wTLeg;
 
-    let chosenTitle = shortTitle;
-    let showLegend = false;
-    for (const cand of [fullTitle, midTitle, shortTitle]) {
-      ctx.font = `600 13.5px ${UI_SANS}`;
-      const tw = ctx.measureText(cand).width;
-      if (plot.x + tw + 14 + legendW <= rightEdge) {
-        chosenTitle = cand;
-        showLegend = true;
-        break;
-      }
-    }
-    if (!showLegend) {
-      ctx.font = `600 13.5px ${UI_SANS}`;
-      chosenTitle =
-        plot.x + ctx.measureText(midTitle).width + 8 <= rightEdge ? midTitle : shortTitle;
-    }
+    const { chosenTitle, showLegend } = resolveLosStateHeaderLayout({
+      losFromSalsa: this.losFromSalsa,
+      plotX: plot.x,
+      rightEdge,
+      legendW,
+      measureTitleWidth: (title) => {
+        ctx.font = `600 13.5px ${UI_SANS}`;
+        return ctx.measureText(title).width;
+      },
+    });
 
     ctx.font = `600 13.5px ${UI_SANS}`;
     ctx.fillStyle = pal.textPrimary;
@@ -4277,34 +3989,7 @@ export class AnalysisView {
     ctx.clip();
 
     // Subtle horizontal temperature reference bands: T = 10^4 K (Cool) and 10^5.5 K (Warm-Hot)
-    const tempBands: Array<{
-      lo: number;
-      hi: number;
-      mid: number;
-      label: string;
-      fill: string;
-      stroke: string;
-      text: string;
-    }> = [
-      {
-        lo: 3.85,
-        hi: 4.22,
-        mid: 4.0,
-        label: '10⁴ K Cool',
-        fill: pal.losCoolBandFill,
-        stroke: pal.losCoolBandStroke,
-        text: pal.losCoolBandText,
-      },
-      {
-        lo: 5.32,
-        hi: 5.68,
-        mid: 5.5,
-        label: '10⁵.⁵ K Warm–Hot',
-        fill: pal.losWarmBandFill,
-        stroke: pal.losWarmBandStroke,
-        text: pal.losWarmBandText,
-      },
-    ];
+    const tempBands = getLosTemperatureReferenceBands(pal);
 
     for (const band of tempBands) {
       if (band.hi < tMin || band.lo > tMax) continue;
@@ -4737,15 +4422,16 @@ export class AnalysisView {
       this.hoveredAzPolarIdx = idx;
       this.radialCanvas.style.cursor = 'pointer';
 
-      const bStr = formatPhysicalLength(pt.bPhys, this.azPolarCache.unit, false);
-      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
-      const zoneTag = hit.phiDeg <= 30 ? 'Major (Disk)' : hit.phiDeg >= 60 ? 'Minor (Outflow)' : 'Intermediate';
-      const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
       this.showTooltip(
         this.radialCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}\nΦ = ${hit.phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°, ${zoneTag})  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`,
+        formatAzimuthalPolarTooltip({
+          pt,
+          phiDeg: hit.phiDeg,
+          unit: this.azPolarCache.unit,
+          selectedIon: this.selectedIon,
+        }),
         this.azPolarCache.card,
       );
       if (changed) this.draw();
@@ -4778,13 +4464,17 @@ export class AnalysisView {
       item.pt.isActive = item.pt.id === pt.id;
     }
     if (this.tooltipEl.classList.contains('visible')) {
-      const bStr = formatPhysicalLength(pt.bPhys, this.azPolarCache.unit, false);
-      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
       this.showTooltip(
         this.radialCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}\nΦ = ${hit.phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°)  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}  |  ACTIVE`,
+        formatAzimuthalPolarTooltip({
+          pt,
+          phiDeg: hit.phiDeg,
+          unit: this.azPolarCache.unit,
+          selectedIon: this.selectedIon,
+          isClickConfirmation: true,
+        }),
         this.azPolarCache.card,
       );
     }
@@ -4829,22 +4519,12 @@ export class AnalysisView {
       this.hoveredAzBinIdx = bIdx;
       this.phaseCanvas.style.cursor = 'crosshair';
 
-      const medTxt =
-        b.median_log_n !== null && b.p25_log_n !== null && b.p75_log_n !== null
-          ? `Med log N = ${b.median_log_n.toFixed(2)} [${b.p25_log_n.toFixed(2)}, ${b.p75_log_n.toFixed(2)}]`
-          : 'No sightlines in bin';
-      const plusErr = Math.max(0, b.fc_hi68 - b.fc).toFixed(2);
-      const minusErr = Math.max(0, b.fc - b.fc_lo68).toFixed(2);
-      const fcTxt =
-        b.n_rays > 0
-          ? `f_c = ${b.fc.toFixed(2)} (+${plusErr}/−${minusErr})  (${b.n_detected}/${b.n_rays})`
-          : 'f_c = —';
       const anchorY = hit.syMed ?? hit.syFc;
       this.showTooltip(
         this.phaseCanvas,
         hit.sxMid,
         anchorY,
-        `Φ ∈ [${Math.round(b.phi_lo)}°, ${Math.round(b.phi_hi)}°]  |  ${b.n_rays} rays\n${medTxt}  |  ${fcTxt}`,
+        formatAzimuthalBinTooltip(b),
         this.azProfileCache.card,
       );
       if (changed) this.draw();
@@ -4998,15 +4678,16 @@ export class AnalysisView {
       this.hoveredIonIonIdx = null;
       this.radialCanvas.style.cursor = 'crosshair';
 
-      const bLoStr = formatPhysicalLength(bin.bLo, this.fcCache.unit, true);
-      const bHiStr = formatPhysicalLength(bin.bHi, this.fcCache.unit, false);
-      const plusErr = Math.max(0, bin.hi - bin.fc);
-      const minusErr = Math.max(0, bin.fc - bin.lo);
       this.showTooltip(
         this.radialCanvas,
         hit.sxMid,
         hit.syFc,
-        `Annulus #${bIdx + 1}  |  b = ${bLoStr}–${bHiStr}  |  f_c = ${bin.fc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)})  (${bin.k}/${bin.n} > 10^${this.fcThreshold.toFixed(1)})`,
+        formatCoveringFractionBinTooltip({
+          binIndex: bIdx,
+          bin,
+          unit: this.fcCache.unit,
+          fcThreshold: this.fcThreshold,
+        }),
       );
       if (changed) this.draw();
       return;
@@ -5028,38 +4709,23 @@ export class AnalysisView {
     const idx = this.findNearestIonIon(x, y, 16);
     if (idx !== null && this.ionIonCache) {
       const hit = this.ionIonCache.screenPts[idx];
-      const { pt, logNX, logNY, logRatio } = hit.item;
       const changed = this.hoveredIonIonIdx !== idx || this.hoveredFcBinIdx !== null;
       this.hoveredIonIonIdx = idx;
       this.hoveredFcBinIdx = null;
       this.phaseCanvas.style.cursor = 'pointer';
 
-      const bStr = formatPhysicalLength(pt.bPhys, this.ionIonCache.unit, false);
-      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
-      const sign = logRatio >= 0 ? '+' : '';
-      let cloudyTag = '';
-      if (this.showCloudyRatio && this.activeCloudyRatio) {
-        const cr = this.activeCloudyRatio;
-        const inCie =
-          cr.cieRatioMin !== null &&
-          cr.cieRatioMax !== null &&
-          logRatio >= cr.cieRatioMin &&
-          logRatio <= cr.cieRatioMax;
-        const inPie =
-          cr.pieRatioMin !== null &&
-          cr.pieRatioMax !== null &&
-          logRatio >= cr.pieRatioMin &&
-          logRatio <= cr.pieRatioMax;
-        if (inCie && inPie) cloudyTag = '  |  CLOUDY CIE/PIE';
-        else if (inCie) cloudyTag = '  |  CLOUDY CIE';
-        else if (inPie) cloudyTag = '  |  CLOUDY PIE';
-      }
-      const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log N(${this.selectedIonX}) = ${logNX.toFixed(2)}  |  log N(${this.selectedIon}) = ${logNY.toFixed(2)}  |  log(Y/X) = ${sign}${logRatio.toFixed(2)}${cloudyTag}${activeTag}`,
+        formatIonIonHoverTooltip({
+          item: hit.item,
+          unit: this.ionIonCache.unit,
+          selectedIonX: this.selectedIonX,
+          selectedIonY: this.selectedIon,
+          showCloudyRatio: this.showCloudyRatio,
+          activeCloudyRatio: this.activeCloudyRatio,
+        }),
       );
       if (changed) this.draw();
       return;
@@ -5082,7 +4748,7 @@ export class AnalysisView {
     if (idx === null || !this.ionIonCache) return;
 
     const hit = this.ionIonCache.screenPts[idx];
-    const { pt, logNX, logNY, logRatio } = hit.item;
+    const { pt } = hit.item;
     this.optimisticSid = pt.id;
     for (const p of this.radialPoints) {
       p.isActive = p.id === pt.id;
@@ -5091,14 +4757,17 @@ export class AnalysisView {
       item.pt.isActive = item.pt.id === pt.id;
     }
     if (this.tooltipEl.classList.contains('visible')) {
-      const bStr = formatPhysicalLength(pt.bPhys, this.ionIonCache.unit, false);
-      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
-      const sign = logRatio >= 0 ? '+' : '';
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log N(${this.selectedIonX}) = ${logNX.toFixed(2)}  |  log N(${this.selectedIon}) = ${logNY.toFixed(2)}  |  log(Y/X) = ${sign}${logRatio.toFixed(2)}  |  ACTIVE`,
+        formatIonIonHoverTooltip({
+          item: hit.item,
+          unit: this.ionIonCache.unit,
+          selectedIonX: this.selectedIonX,
+          selectedIonY: this.selectedIon,
+          isClickConfirmation: true,
+        }),
       );
     }
     this.draw();
@@ -5290,14 +4959,15 @@ export class AnalysisView {
       this.clearPhaseVelocityHighlight();
       this.radialCanvas.style.cursor = 'pointer';
 
-      const bStr = formatPhysicalLength(pt.bPhys, this.radialCache.unit, false);
-      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
-      const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
       this.showTooltip(
         this.radialCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`,
+        formatRadialPointTooltip({
+          pt,
+          unit: this.radialCache.unit,
+          selectedIon: this.selectedIon,
+        }),
       );
       if (changed) this.draw(hadOtherHover ? 'both' : 'radial');
       return;
@@ -5328,27 +4998,15 @@ export class AnalysisView {
       this.phaseCanvas.style.cursor = 'crosshair';
       this.emitPhaseVelocityHighlight(parcel);
 
-      const logP = parcel.logNh + parcel.logT;
-      const tag = parcel.ionTag ? `${parcel.ionTag}  |  ` : '';
-      const modeDetail =
-        this.phaseColorMode === 'phase'
-          ? phaseName(parcel.logT)
-          : `log Z/Z☉ = ${parcel.logZ >= 0 ? '+' : ''}${parcel.logZ.toFixed(2)}`;
-      let cloudyDetail = '';
-      if (this.activeCloudySlice) {
-        const fVal = sampleCloudyFion(this.activeCloudySlice, parcel.logNh, parcel.logT);
-        if (fVal !== null) {
-          cloudyDetail = `  |  f(${this.activeCloudySlice.ion}) = ${fVal.toFixed(2)}`;
-        }
-      }
-      const vSign = parcel.vLosKms >= 0 ? '+' : '';
-      const line1 = `${tag}log nH = ${parcel.logNh.toFixed(2)}  |  log T = ${parcel.logT.toFixed(2)}${cloudyDetail}`;
-      const line2 = `${modeDetail}  |  log P/k = ${logP.toFixed(1)}  |  v_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s`;
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${line1}\n${line2}`,
+        formatPhaseParcelTooltip({
+          parcel,
+          phaseColorMode: this.phaseColorMode,
+          activeCloudySlice: this.activeCloudySlice,
+        }),
         this.phaseCache.rect,
       );
       if (changed) this.draw(hadOtherHover ? 'both' : 'phase');
@@ -5382,13 +5040,16 @@ export class AnalysisView {
       item.pt.isActive = item.pt.id === pt.id;
     }
     if (this.tooltipEl.classList.contains('visible')) {
-      const bStr = formatPhysicalLength(pt.bPhys, this.radialCache.unit, false);
-      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
       this.showTooltip(
         this.radialCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}  |  ACTIVE`,
+        formatRadialPointTooltip({
+          pt,
+          unit: this.radialCache.unit,
+          selectedIon: this.selectedIon,
+          isClickConfirmation: true,
+        }),
       );
     }
     this.draw();
@@ -5420,7 +5081,7 @@ export class AnalysisView {
     const gx = offsetX + sx;
     const gy = offsetY + sy;
 
-    const maxWVal = clampRect ? `${Math.min(320, Math.max(140, Math.floor(clampRect.w - 16)))}px` : '';
+    const maxWVal = computeTooltipMaxWidth(clampRect);
     const contentChanged =
       text !== this.lastTooltipText ||
       maxWVal !== this.lastTooltipMaxW ||

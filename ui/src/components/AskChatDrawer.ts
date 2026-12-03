@@ -1,3 +1,4 @@
+import '../styles/ask-chat-drawer.css';
 import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';

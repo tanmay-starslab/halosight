@@ -24,8 +24,102 @@ use cgs_core::{
     },
     volume::{voxelize_cube, VolumeField, VolumeRequest},
 };
-use serde::Deserialize;
+use serde::{de, Deserialize, Deserializer};
 use std::sync::Arc;
+
+/// Maximum pixel count for direct 2D FITS exports (`4096 × 4096`).
+pub const MAX_DIRECT_FITS_2D_VALUES: usize = 4096 * 4096;
+
+/// Maximum HTTP body size for `POST /api/export/fits-2d` (256 MiB) so valid
+/// `4096 × 4096` JSON pixel arrays from `Observatory2DInspector` are accepted
+/// while [`deserialize_bounded_optional_f32_vec`] bounds decoded element count.
+pub const MAX_FITS_2D_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Streaming serde deserializer for `FitsExport2DRequest::values` that rejects
+/// arrays exceeding [`MAX_DIRECT_FITS_2D_VALUES`] before full allocation.
+fn deserialize_bounded_optional_f32_vec<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<Option<f32>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedOptVecVisitor;
+
+    impl<'de> de::Visitor<'de> for BoundedOptVecVisitor {
+        type Value = Option<Vec<Option<f32>>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "null or a JSON array of at most {MAX_DIRECT_FITS_2D_VALUES} optional floats"
+            )
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(BoundedSeqVisitor).map(Some)
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            BoundedSeqVisitor.visit_seq(seq).map(Some)
+        }
+    }
+
+    struct BoundedSeqVisitor;
+
+    impl<'de> de::Visitor<'de> for BoundedSeqVisitor {
+        type Value = Vec<Option<f32>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "a JSON array of at most {MAX_DIRECT_FITS_2D_VALUES} optional floats"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            let cap = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_DIRECT_FITS_2D_VALUES)
+                .min(65_536);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(elem) = seq.next_element::<Option<f32>>()? {
+                if out.len() >= MAX_DIRECT_FITS_2D_VALUES {
+                    return Err(de::Error::custom(format!(
+                        "values array exceeds maximum allowed length ({MAX_DIRECT_FITS_2D_VALUES})"
+                    )));
+                }
+                out.push(elem);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_option(BoundedOptVecVisitor)
+}
 
 fn sanitize_slug(raw: &str) -> String {
     let slug: String = raw
@@ -126,7 +220,7 @@ pub struct FitsExport2DRequest {
     #[serde(default)]
     pub box_size: Option<f64>,
     /// Optional direct 2D pixel array supplied by `Observatory2DInspector` (length `nx * ny`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_optional_f32_vec")]
     pub values: Option<Vec<Option<f32>>>,
     /// Optional explicit physical unit (`BUNIT`) when exporting client-supplied 2D arrays.
     #[serde(default)]
@@ -1187,5 +1281,21 @@ mod tests {
         );
         drop(p1);
         drop(p2);
+    }
+
+    #[test]
+    fn fits_2d_values_deserializer_accepts_valid_and_null_and_bounds_body_limit() {
+        let parsed_null: super::FitsExport2DRequest =
+            serde_json::from_str(r#"{"nx":4,"ny":4,"values":null}"#).unwrap();
+        assert!(parsed_null.values.is_none());
+
+        let parsed_vals: super::FitsExport2DRequest =
+            serde_json::from_str(r#"{"nx":2,"ny":2,"values":[1.0,null,2.5,3.0]}"#).unwrap();
+        assert_eq!(
+            parsed_vals.values.as_deref(),
+            Some(&[Some(1.0), None, Some(2.5), Some(3.0)][..])
+        );
+        assert_eq!(super::MAX_FITS_2D_BODY_BYTES, 256 * 1024 * 1024);
+        assert_eq!(super::MAX_DIRECT_FITS_2D_VALUES, 4096 * 4096);
     }
 }

@@ -1,0 +1,1050 @@
+//! Golden Physics, Conservation, and Scaling Benchmark Suite for the 16 Dual-Engine Toolkits
+//! (Wave-81E).
+//!
+//! Covers all 16 newest Dual-Engine Toolkits in `cgs-core`:
+//! 1.  `pianistpy_toolkit` — Eddington DF halo ICs, virial equilibrium, mass scaling
+//! 2.  `linetools_toolkit` — Atomic absorption lines, relativistic velocity, EW growth
+//! 3.  `voigtfit_toolkit`  — Voigt profile fitting, thermal/turbulent broadening, EW growth
+//! 4.  `msaexp_toolkit`    — JWST/NIRSpec extraction, (1+z) scaling, Balmer/dust attenuation
+//! 5.  `pyigm_toolkit`     — IGM CDDF, absorption path dX/dz, mean free path, CGM covering
+//! 6.  `rbcodes_toolkit`   — Continuum normalization, AODM column density, EW & redshift scaling
+//! 7.  `galax_toolkit`     — Symplectic orbit integration, E & Lz conservation, rotation curve
+//! 8.  `halox_toolkit`     — Halo mass function, clustering bias, sigma8 sensitivity
+//! 9.  `thor_toolkit`      — Voronoi resonant-line MCRT, photon conservation, tau_dust & N_HI scaling
+//! 10. `galapy_toolkit`    — Multi-component galaxy SED, UV-to-IR energy balance, cosmology
+//! 11. `rascas_toolkit`    — Resonant-line IFU MCRT, (1+z)^4 Tolman dimming, dust & luminosity scaling
+//! 12. `smart_toolkit`     — Radiative-transfer IR SED MCMC, 1/d_L^2 flux law, tau_V attenuation
+//! 13. `agama_toolkit`     — Action-based distribution functions, virialization, halo mass scaling
+//! 14. `powderday_toolkit` — Dust RT + Firefly inversion, energy balance, dust & inclination scaling
+//! 15. `grizli_toolkit`    — Slitless grism 2D forward modeling, redshift recovery, exposure scaling
+//! 16. `dsps_toolkit`      — Differentiable SPS, stellar mass conservation, dust & quenching scaling
+//!
+//! Run with:
+//! `cargo test -p cgs-core --test golden_toolkits_benchmarks`
+
+use std::collections::BTreeMap;
+
+use cgs_core::agama_toolkit::{agama_presets, run_agama_toolkit};
+use cgs_core::dsps_toolkit::{
+    calzetti_k_over_rv, cosmic_age_gyr as dsps_cosmic_age_gyr, curated_dsps_presets,
+    luminosity_distance_mpc as dsps_dl_mpc, run_dsps_toolkit,
+};
+use cgs_core::galapy_toolkit::{
+    cosmic_age_gyr as galapy_cosmic_age_gyr, galapy_presets,
+    luminosity_distance_mpc as galapy_dl_mpc, run_galapy_toolkit,
+};
+use cgs_core::galax_toolkit::{preset_request as galax_preset_request, run_galax_toolkit};
+use cgs_core::grizli_toolkit::{grizli_presets, run_grizli_toolkit};
+use cgs_core::halox_toolkit::{halox_presets, run_halox_toolkit};
+use cgs_core::linetools_toolkit::{
+    linetools_presets, relativistic_velocity_kms, run_linetools_toolkit,
+    wavelength_from_velocity_a, SyntheticAbsComponent,
+};
+use cgs_core::msaexp_toolkit::{msaexp_presets, run_msaexp_toolkit};
+use cgs_core::pianistpy_toolkit::{pianistpy_presets, run_pianistpy_toolkit};
+use cgs_core::powderday_toolkit::{powderday_presets, run_powderday_toolkit};
+use cgs_core::pyigm_toolkit::{
+    absorption_dx_dz, eval_log_f_nx, hubble_e, lambda_mfp_worseck14_pmpc, pyigm_preset_request,
+    pyigm_presets, run_pyigm_toolkit, CddfModel,
+};
+use cgs_core::rascas_toolkit::{rascas_presets, run_rascas_toolkit};
+use cgs_core::rbcodes_toolkit::{run_rbcodes_toolkit, RbcodesToolkitRequest};
+use cgs_core::smart_toolkit::{
+    evaluate_rt_sed_components_ujy, luminosity_distance_mpc as smart_dl_mpc, run_smart_toolkit,
+    smart_presets,
+};
+use cgs_core::thor_toolkit::{run_thor_toolkit, thor_presets};
+use cgs_core::voigtfit_toolkit::{
+    preset_request as voigtfit_preset_request, run_voigtfit_toolkit, thermal_b_kms, total_b_kms,
+};
+
+fn assert_finite(label: &str, v: f64) {
+    assert!(v.is_finite(), "{label}: expected finite value, got {v}");
+}
+
+fn assert_rel_close(label: &str, got: f64, expected: f64, tol_rel: f64) {
+    assert_finite(label, got);
+    let denom = expected.abs().max(1e-30);
+    let rel = (got - expected).abs() / denom;
+    assert!(
+        rel <= tol_rel,
+        "{label}: got {got:.8e}, expected {expected:.8e}, rel_err = {:.4}% > {:.4}%",
+        rel * 100.0,
+        tol_rel * 100.0
+    );
+}
+
+// ============================================================================
+// 1. PIANISTPY — Eddington DF Halo ICs, Virial Equilibrium & Mass Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_01_pianistpy_presets_and_virial_mass_scaling() {
+    let presets = pianistpy_presets();
+    assert!(!presets.is_empty(), "pianistpy presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.n_particles = req.n_particles.min(256);
+        let res = run_pianistpy_toolkit(&req)
+            .unwrap_or_else(|e| panic!("pianistpy preset '{}' failed: {e}", preset.id));
+
+        assert_finite("total_mass_msun", res.virial.total_mass_msun);
+        assert_finite("r_half_kpc", res.virial.r_half_kpc);
+        assert_finite("v_max_kms", res.virial.v_max_kms);
+        assert_finite("virial_ratio_2t_over_w", res.virial.virial_ratio_2t_over_w);
+        assert!(res.virial.total_mass_msun > 0.0);
+        assert!(res.virial.r_half_kpc > 0.0);
+        assert!(res.virial.v_max_kms > 0.0);
+        assert!(
+            (0.0..=1.0).contains(&res.virial.bound_fraction),
+            "pianistpy '{}' bound_fraction out of [0,1]: {}",
+            preset.id,
+            res.virial.bound_fraction
+        );
+        assert!(
+            (0.4..=1.8).contains(&res.virial.virial_ratio_2t_over_w),
+            "pianistpy '{}' virial ratio 2T/|W|={} far from equilibrium",
+            preset.id,
+            res.virial.virial_ratio_2t_over_w
+        );
+        assert!(
+            res.virial.df_non_negative,
+            "pianistpy '{}' Eddington DF must be non-negative",
+            preset.id
+        );
+        assert!(!res.radial_profile.is_empty());
+        assert!(!res.particles.is_empty());
+    }
+
+    // Mass scaling law: at fixed scale radius r_s, v_max ~ sqrt(M) and |Phi(0)| ~ M.
+    let mut req_base = presets[0].request.clone();
+    req_base.n_particles = 128;
+    let mut req_2m = req_base.clone();
+    req_2m.mass_msun *= 2.0;
+
+    let r1 = run_pianistpy_toolkit(&req_base).expect("pianistpy base run");
+    let r2 = run_pianistpy_toolkit(&req_2m).expect("pianistpy 2x mass run");
+
+    assert_rel_close(
+        "pianistpy v_max sqrt(2) mass scaling",
+        r2.virial.v_max_kms / r1.virial.v_max_kms,
+        2.0_f64.sqrt(),
+        0.02,
+    );
+    assert_rel_close(
+        "pianistpy |phi_center| linear mass scaling",
+        r2.virial.phi_center_kms2.abs() / r1.virial.phi_center_kms2.abs(),
+        2.0,
+        0.02,
+    );
+}
+
+// ============================================================================
+// 2. LINETOOLS — Atomic Absorption, Relativistic Velocity & EW Growth
+// ============================================================================
+
+#[test]
+fn toolkit_02_linetools_presets_velocity_and_ew_scaling() {
+    let presets = linetools_presets();
+    assert!(!presets.is_empty(), "linetools presets must be non-empty");
+
+    for preset in &presets {
+        let res = run_linetools_toolkit(&preset.request)
+            .unwrap_or_else(|e| panic!("linetools preset '{}' failed: {e}", preset.id));
+        assert!(!res.analyses.is_empty());
+        for a in &res.analyses {
+            assert_finite("ew_rest_ma", a.ew_rest_ma);
+            assert_finite("log_n_a", a.log_n_a);
+            assert_finite("peak_tau_a", a.peak_tau_a);
+            assert_finite("min_flux", a.min_flux);
+            assert_rel_close(
+                "linetools lambda_obs == lambda_rest * (1 + z)",
+                a.lambda_obs_center_a,
+                a.transition.lambda_rest_a * (1.0 + res.z_abs),
+                1e-9,
+            );
+        }
+    }
+
+    // Relativistic velocity round-trip exactness
+    let lam_rest = 1215.6701;
+    let z_abs = 2.15;
+    for &v_in in &[-450.0, -50.0, 0.0, 120.0, 1200.0] {
+        let lam_obs = wavelength_from_velocity_a(v_in, lam_rest, z_abs);
+        let v_back = relativistic_velocity_kms(lam_obs, lam_rest, z_abs);
+        assert!(
+            (v_back - v_in).abs() < 1e-6,
+            "relativistic velocity round-trip failed for v={v_in}: got {v_back}"
+        );
+    }
+
+    // Monotonic column density -> EW & peak optical depth growth
+    let mut ews = Vec::new();
+    let mut taus = Vec::new();
+    for &log_n in &[13.0, 13.7, 14.4] {
+        let mut req = presets[0].request.clone();
+        req.snr = 80.0;
+        req.transitions = vec!["CIV_1548".to_string()];
+        let mut map = BTreeMap::new();
+        map.insert("CIV".to_string(), log_n);
+        req.synthetic_components = Some(vec![SyntheticAbsComponent {
+            v_offset_kms: 0.0,
+            b_kms: 20.0,
+            log_n_by_ion: map,
+        }]);
+        let res = run_linetools_toolkit(&req).expect("linetools scaling run");
+        let a = &res.analyses[0];
+        ews.push(a.ew_rest_ma);
+        taus.push(a.peak_tau_a);
+    }
+    assert!(
+        ews[0] < ews[1] && ews[1] < ews[2],
+        "linetools EW should grow monotonically with logN: {ews:?}"
+    );
+    assert!(
+        taus[0] < taus[1] && taus[1] < taus[2],
+        "linetools peak_tau should grow monotonically with logN: {taus:?}"
+    );
+}
+
+// ============================================================================
+// 3. VOIGTFIT — Voigt Fitting, Broadening Laws & Column Density Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_03_voigtfit_presets_broadening_and_ew_scaling() {
+    for preset_id in ["sub_dla_z18", "cgm_civ_siiv", "mgii_outflow", "dla_z25"] {
+        let mut req = voigtfit_preset_request(preset_id);
+        req.max_iter = req.max_iter.min(15);
+        let res = run_voigtfit_toolkit(&req)
+            .unwrap_or_else(|e| panic!("voigtfit preset '{preset_id}' failed: {e}"));
+
+        assert_finite("chi2", res.summary.chi2);
+        assert_finite("reduced_chi2", res.summary.reduced_chi2);
+        assert!(res.summary.reduced_chi2 > 0.0);
+        assert!(!res.lines.is_empty());
+        for line in &res.lines {
+            assert_finite("ew_rest_ma", line.ew_rest_ma);
+            assert_finite("peak_tau", line.peak_tau);
+            assert!(line.ew_rest_ma >= 0.0);
+            assert!(line.peak_tau >= 0.0);
+            assert!(
+                line.model_flux
+                    .iter()
+                    .all(|f| f.is_finite() && *f >= -1e-6 && *f <= 1.05),
+                "voigtfit '{preset_id}' line '{}' has out-of-range model_flux",
+                line.line_tag
+            );
+        }
+    }
+
+    // Exact thermal & quadrature broadening laws: b_th ~ sqrt(T / m), b_tot^2 = b_th^2 + b_turb^2
+    let b_hi_4 = thermal_b_kms(4.0, 1.00794);
+    let b_hi_5 = thermal_b_kms(5.0, 1.00794);
+    assert_rel_close("thermal_b T scaling sqrt(10)", b_hi_5 / b_hi_4, 10.0_f64.sqrt(), 1e-12);
+    let b_c_4 = thermal_b_kms(4.0, 12.011);
+    assert_rel_close(
+        "thermal_b mass scaling sqrt(m_C/m_H)",
+        b_hi_4 / b_c_4,
+        (12.011 / 1.00794_f64).sqrt(),
+        1e-12,
+    );
+    let b_turb = 14.5;
+    let b_tot = total_b_kms(4.5, b_turb, 12.011);
+    let b_th = thermal_b_kms(4.5, 12.011);
+    assert_rel_close(
+        "total_b quadrature identity",
+        b_tot * b_tot,
+        b_th * b_th + b_turb * b_turb,
+        1e-12,
+    );
+
+    // Monotonic column density -> EW & peak_tau growth (forward model mode)
+    let mut ews = Vec::new();
+    let mut taus = Vec::new();
+    for &log_n in &[13.0, 13.8, 14.6] {
+        let mut req = voigtfit_preset_request("cgm_civ_siiv");
+        req.run_lm_fit = false;
+        for c in &mut req.components {
+            for val in c.log_n_by_ion.values_mut() {
+                *val = log_n;
+            }
+        }
+        let res = run_voigtfit_toolkit(&req).expect("voigtfit scaling run");
+        ews.push(res.lines[0].ew_rest_ma);
+        taus.push(res.lines[0].peak_tau);
+    }
+    assert!(
+        ews[0] < ews[1] && ews[1] < ews[2],
+        "voigtfit EW should increase with logN: {ews:?}"
+    );
+    assert!(
+        taus[0] < taus[1] && taus[1] < taus[2],
+        "voigtfit peak_tau should increase with logN: {taus:?}"
+    );
+}
+
+// ============================================================================
+// 4. MSAEXP — JWST/NIRSpec Extraction, (1+z) Scaling & Dust Attenuation
+// ============================================================================
+
+#[test]
+fn toolkit_04_msaexp_presets_redshift_and_dust_scaling() {
+    let presets = msaexp_presets();
+    assert!(!presets.is_empty(), "msaexp presets must be non-empty");
+
+    for preset in &presets {
+        let res = run_msaexp_toolkit(&preset.request)
+            .unwrap_or_else(|e| panic!("msaexp preset '{}' failed: {e}", preset.id));
+        assert_finite("z_spec", res.z_spec);
+        assert_finite("chi2_min", res.chi2_min);
+        assert_finite("median_lsf_r", res.median_lsf_r);
+        assert!(res.median_lsf_r > 0.0);
+        assert!(!res.spectrum.is_empty());
+        assert!(res.pz_curve.len() >= 2, "msaexp '{}' pz_curve must have >= 2 points", preset.id);
+        assert!(
+            res.pz_curve
+                .iter()
+                .all(|p| p.z.is_finite() && p.pdf.is_finite() && p.pdf >= 0.0),
+            "msaexp '{}' pz_curve must have finite non-negative pdf values",
+            preset.id
+        );
+        let mut pz_area = 0.0_f64;
+        for w in res.pz_curve.windows(2) {
+            let dz = w[1].z - w[0].z;
+            assert!(
+                dz >= 0.0,
+                "msaexp '{}' pz_curve z grid must be non-decreasing: {} -> {}",
+                preset.id,
+                w[0].z,
+                w[1].z
+            );
+            pz_area += 0.5 * (w[0].pdf + w[1].pdf) * dz;
+        }
+        assert_rel_close(
+            &format!("msaexp '{}' pz_curve trapezoidal normalization", preset.id),
+            pz_area,
+            1.0,
+            1e-6,
+        );
+        assert!(res
+            .spectrum
+            .iter()
+            .all(|p| p.wave_um.is_finite() && p.flux_ujy.is_finite() && p.model_ujy.is_finite()));
+    }
+
+    // Redshift recovery scaling: shifting true_redshift monotonically shifts z_spec
+    let mut req_lo = presets[0].request.clone();
+    let z_lo = req_lo.true_redshift;
+    let z_hi = (z_lo + 0.35).min(req_lo.z_max - 0.1);
+    let mut req_hi = req_lo.clone();
+    req_hi.true_redshift = z_hi;
+
+    let r_lo = run_msaexp_toolkit(&req_lo).expect("msaexp low-z run");
+    let r_hi = run_msaexp_toolkit(&req_hi).expect("msaexp high-z run");
+    assert!(
+        r_hi.z_spec > r_lo.z_spec + 0.15,
+        "msaexp z_spec should shift monotonically with true_redshift: lo={}, hi={}",
+        r_lo.z_spec,
+        r_hi.z_spec
+    );
+
+    // Dust attenuation law: increasing dust_ebv suppresses blue-to-red continuum flux ratio
+    req_lo.dust_ebv = 0.0;
+    let mut req_dusty = req_lo.clone();
+    req_dusty.dust_ebv = 0.6;
+    let r_clean = run_msaexp_toolkit(&req_lo).expect("msaexp dust-free");
+    let r_dusty = run_msaexp_toolkit(&req_dusty).expect("msaexp dusty");
+    let blue_clean: f64 = r_clean.spectrum.iter().take(20).map(|p| p.model_ujy).sum();
+    let blue_dusty: f64 = r_dusty.spectrum.iter().take(20).map(|p| p.model_ujy).sum();
+    assert!(
+        blue_dusty < blue_clean,
+        "msaexp higher dust_ebv should attenuate blue flux: clean={blue_clean}, dusty={blue_dusty}"
+    );
+}
+
+// ============================================================================
+// 5. PYIGM — IGM CDDF, Absorption Path dX/dz & Mean Free Path Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_05_pyigm_presets_cddf_and_cosmology_scaling() {
+    let presets = pyigm_presets();
+    assert!(!presets.is_empty(), "pyigm presets must be non-empty");
+
+    for preset in &presets {
+        let req = pyigm_preset_request(&preset.id);
+        let res = run_pyigm_toolkit(&req)
+            .unwrap_or_else(|e| panic!("pyigm preset '{}' failed: {e}", preset.id));
+
+        assert_finite("dx_dz", res.summary.dx_dz);
+        assert_finite("omega_hi_1e3", res.summary.omega_hi_1e3);
+        assert_finite("lambda_mfp_w14_pmpc", res.summary.lambda_mfp_w14_pmpc);
+        assert!(res.summary.dx_dz > 0.0);
+        assert!(res.summary.omega_hi_1e3 > 0.0);
+        assert!(res.summary.lambda_mfp_w14_pmpc > 0.0);
+        assert!(
+            (0.0..=1.0).contains(&res.summary.cgm_fc_at_0p5_rvir)
+                && (0.0..=1.0).contains(&res.summary.cgm_fc_at_1p0_rvir),
+            "pyigm '{}' covering fractions out of [0,1]",
+            preset.id
+        );
+        assert!(
+            res.summary.cgm_fc_at_0p5_rvir >= res.summary.cgm_fc_at_1p0_rvir - 1e-9,
+            "pyigm '{}' CGM covering fraction should decline with radius",
+            preset.id
+        );
+    }
+
+    // Cosmological monotonicity: E(z) & dX/dz grow with z; Worseck+14 lambda_mfp declines steeply
+    assert!(hubble_e(0.0) < hubble_e(1.0) && hubble_e(1.0) < hubble_e(3.0));
+    assert!(absorption_dx_dz(0.5) < absorption_dx_dz(2.0) && absorption_dx_dz(2.0) < absorption_dx_dz(4.0));
+    let mfp_z4 = lambda_mfp_worseck14_pmpc(4.0);
+    let mfp_z5 = lambda_mfp_worseck14_pmpc(5.0);
+    assert!(mfp_z5 < mfp_z4, "lambda_mfp must decrease with z: z4={mfp_z4}, z5={mfp_z5}");
+    // Well below the Hubble horizon at z >= 4, Worseck+14 follows (1+z)^-5.4 within a few percent
+    assert_rel_close(
+        "Worseck+14 lambda_mfp (1+z)^-5.4 scaling (z=4..5)",
+        mfp_z5 / mfp_z4,
+        ((1.0 + 5.0) / (1.0 + 4.0_f64)).powf(-5.4),
+        0.04,
+    );
+
+    // CDDF f(N_HI, X) strictly decreases with column density
+    let f14 = eval_log_f_nx(CddfModel::Prochaska2014, 14.0, 2.5, 1.5, 20.5, -1.5, -2.5);
+    let f18 = eval_log_f_nx(CddfModel::Prochaska2014, 18.0, 2.5, 1.5, 20.5, -1.5, -2.5);
+    let f21 = eval_log_f_nx(CddfModel::Prochaska2014, 21.0, 2.5, 1.5, 20.5, -1.5, -2.5);
+    assert!(f14 > f18 && f18 > f21, "CDDF must decline with N_HI: {f14}, {f18}, {f21}");
+}
+
+// ============================================================================
+// 6. RBCODES — Continuum Fit, AODM Column Density & Redshift Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_06_rbcodes_presets_aodm_and_redshift_scaling() {
+    for preset_id in ["cos_ovi_cgm", "hires_mgii_outflow", "uves_civ_highz"] {
+        let req = RbcodesToolkitRequest::from_preset(preset_id);
+        let res = run_rbcodes_toolkit(&req)
+            .unwrap_or_else(|e| panic!("rbcodes preset '{preset_id}' failed: {e}"));
+
+        assert_finite("ew_rest_ma", res.measurements.ew_rest_ma);
+        assert_finite("log_n_aodm", res.measurements.log_n_aodm);
+        assert_finite("max_tau_a", res.measurements.max_tau_a);
+        assert_finite("continuum_rms", res.continuum.continuum_rms);
+        assert!(!res.wavelength_obs_a.is_empty());
+        assert!(res.normalized_flux.iter().all(|v| v.is_finite()));
+        assert!(res.tau_a_profile.iter().all(|v| v.is_finite()));
+    }
+
+    // Monotonic column density -> EW, max_tau_a, and AODM logN growth
+    let mut ews = Vec::new();
+    let mut log_ns = Vec::new();
+    for &log_n in &[12.8, 13.4, 14.0] {
+        let mut req = RbcodesToolkitRequest::from_preset("cos_ovi_cgm");
+        req.snr = 60.0;
+        for c in &mut req.components {
+            c.log_n = log_n;
+        }
+        let res = run_rbcodes_toolkit(&req).expect("rbcodes scaling run");
+        ews.push(res.measurements.ew_rest_ma);
+        log_ns.push(res.measurements.log_n_aodm);
+    }
+    assert!(
+        ews[0] < ews[1] && ews[1] < ews[2],
+        "rbcodes EW should grow with logN: {ews:?}"
+    );
+    assert!(
+        log_ns[0] < log_ns[1] && log_ns[1] < log_ns[2],
+        "rbcodes AODM logN should grow with input logN: {log_ns:?}"
+    );
+
+    // Exact (1 + z) observed wavelength shift
+    let mut req_z1 = RbcodesToolkitRequest::from_preset("hires_mgii_outflow");
+    req_z1.z_abs = 0.5;
+    let mut req_z2 = req_z1.clone();
+    req_z2.z_abs = 1.5;
+    let r1 = run_rbcodes_toolkit(&req_z1).expect("rbcodes z1");
+    let r2 = run_rbcodes_toolkit(&req_z2).expect("rbcodes z2");
+    let mid = r1.wavelength_obs_a.len() / 2;
+    assert_rel_close(
+        "rbcodes (1+z) wavelength scaling",
+        r2.wavelength_obs_a[mid] / r1.wavelength_obs_a[mid],
+        (1.0 + 1.5) / (1.0 + 0.5),
+        1e-6,
+    );
+}
+
+// ============================================================================
+// 7. GALAX — Symplectic Energy/Lz Conservation & Potential Mass Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_07_galax_presets_conservation_and_mass_scaling() {
+    for preset_id in ["gd1_chen25", "solar_circle", "pal5_fardal15", "sgr_triaxial"] {
+        let mut req = galax_preset_request(preset_id);
+        req.stream.n_particles = req.stream.n_particles.min(64);
+        let res = run_galax_toolkit(&req)
+            .unwrap_or_else(|e| panic!("galax preset '{preset_id}' failed: {e}"));
+
+        assert_finite("energy_initial_kms2", res.summary.energy_initial_kms2);
+        assert_finite("max_rel_energy_drift", res.summary.max_rel_energy_drift);
+        assert_finite("eccentricity", res.summary.eccentricity);
+        assert!(res.summary.is_bound, "galax '{preset_id}' orbit should be bound");
+        assert!(res.summary.r_peri_kpc <= res.summary.r_apo_kpc + 1e-9);
+        assert!((0.0..1.0).contains(&res.summary.eccentricity));
+        assert!(
+            res.summary.max_rel_energy_drift < 1e-3,
+            "galax '{preset_id}' energy drift too high: {}",
+            res.summary.max_rel_energy_drift
+        );
+    }
+
+    // Exact Lz conservation in axisymmetric Milky Way potential
+    let mut req_axi = galax_preset_request("solar_circle");
+    req_axi.stream.enabled = false;
+    let res_axi = run_galax_toolkit(&req_axi).expect("galax solar_circle");
+    assert!(res_axi.summary.axisymmetric_exact);
+    assert!(
+        res_axi.summary.max_rel_lz_drift < 1e-6,
+        "galax axisymmetric Lz drift too high: {}",
+        res_axi.summary.max_rel_lz_drift
+    );
+
+    // Rotation curve increases with halo virial mass
+    let mut req_heavy = req_axi.clone();
+    req_heavy.potential.halo_mvir_1e12 *= 2.0;
+    let res_heavy = run_galax_toolkit(&req_heavy).expect("galax 2x halo mass");
+    let v_base = res_axi.rotation_curve.last().unwrap().v_total_kms;
+    let v_heavy = res_heavy.rotation_curve.last().unwrap().v_total_kms;
+    assert!(
+        v_heavy > v_base,
+        "galax outer circular velocity should increase with M_vir: base={v_base}, heavy={v_heavy}"
+    );
+}
+
+// ============================================================================
+// 8. HALOX — Halo Mass Function, Bias Monotonicity & Sigma8 Sensitivity
+// ============================================================================
+
+#[test]
+fn toolkit_08_halox_presets_hmf_monotonicity_and_sigma8_scaling() {
+    let presets = halox_presets();
+    assert!(!presets.is_empty(), "halox presets must be non-empty");
+
+    for preset in &presets {
+        let res = run_halox_toolkit(&preset.params)
+            .unwrap_or_else(|e| panic!("halox preset '{}' failed: {e}", preset.id));
+
+        assert_finite("e_z", res.summary.e_z);
+        assert_finite("growth_factor_d", res.summary.growth_factor_d);
+        assert_finite("n_gt_1e14_h3_mpc3", res.summary.n_gt_1e14_h3_mpc3);
+        assert_finite("sound_horizon_mpc_h", res.summary.sound_horizon_mpc_h);
+        assert!(res.summary.e_z >= 1.0 - 1e-9);
+        assert!(res.summary.growth_factor_d > 0.0 && res.summary.growth_factor_d <= 1.05);
+        assert!(res.summary.n_gt_1e14_h3_mpc3 > 0.0);
+        assert!(res.summary.sound_horizon_mpc_h > 0.0);
+
+        // Monotonic scaling across mass bins: sigma(M) & n(>M) strictly decrease, nu strictly increases
+        assert!(res.mass_points.len() >= 5);
+        for w in res.mass_points.windows(2) {
+            assert!(
+                w[1].sigma_m < w[0].sigma_m,
+                "halox '{}' sigma(M) must decrease with mass",
+                preset.id
+            );
+            assert!(
+                w[1].nu > w[0].nu,
+                "halox '{}' peak height nu must increase with mass",
+                preset.id
+            );
+            assert!(
+                w[1].n_gt_m_primary <= w[0].n_gt_m_primary,
+                "halox '{}' cumulative HMF n(>M) must decline with mass",
+                preset.id
+            );
+        }
+        assert!(
+            res.mass_points.last().unwrap().bias_tinker10
+                > res.mass_points.first().unwrap().bias_tinker10,
+            "halox '{}' massive halos must be more strongly biased",
+            preset.id
+        );
+    }
+
+    // Higher sigma8 exponentially boosts massive cluster abundance n(>1e14 Msun/h)
+    let mut req_lo = presets[0].params.clone();
+    req_lo.sigma8 = 0.76;
+    let mut req_hi = req_lo.clone();
+    req_hi.sigma8 = 0.86;
+    let r_lo = run_halox_toolkit(&req_lo).expect("halox low sigma8");
+    let r_hi = run_halox_toolkit(&req_hi).expect("halox high sigma8");
+    assert!(
+        r_hi.summary.n_gt_1e14_h3_mpc3 > r_lo.summary.n_gt_1e14_h3_mpc3,
+        "halox n(>1e14) must increase with sigma8: lo={}, hi={}",
+        r_lo.summary.n_gt_1e14_h3_mpc3,
+        r_hi.summary.n_gt_1e14_h3_mpc3
+    );
+    assert!(
+        r_lo.summary.dln_hmf_dsigma8_at_1e14 > 0.0,
+        "halox dln(HMF)/dsigma8 at 1e14 must be positive"
+    );
+}
+
+// ============================================================================
+// 9. THOR — Voronoi Resonant-Line MCRT, Photon Conservation & Dust/NHI Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_09_thor_presets_photon_conservation_and_optical_depth() {
+    let presets = thor_presets();
+    assert!(!presets.is_empty(), "thor presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.n_photons = req.n_photons.min(250);
+        let res = run_thor_toolkit(&req)
+            .unwrap_or_else(|e| panic!("thor preset '{}' failed: {e}", preset.id));
+
+        let d = &res.diagnostics;
+        assert_finite("f_esc", d.f_esc);
+        assert_finite("f_dust_absorbed", d.f_dust_absorbed);
+        assert_finite("f_truncated", d.f_truncated);
+        assert_finite("tau_0_line_center", d.tau_0_line_center);
+        assert_eq!(
+            d.photons_escaped + d.photons_dust_absorbed + d.photons_truncated,
+            d.photons_launched,
+            "thor '{}' photon count conservation violated",
+            preset.id
+        );
+        assert!(
+            (d.f_esc + d.f_dust_absorbed + d.f_truncated - 1.0).abs() < 1e-6,
+            "thor '{}' photon fraction conservation violated: sum={}",
+            preset.id,
+            d.f_esc + d.f_dust_absorbed + d.f_truncated
+        );
+    }
+
+    // Dust optical depth monotonic attenuation: higher tau_dust -> lower f_esc, higher f_dust_absorbed
+    let mut f_escs = Vec::new();
+    for &tau_d in &[0.0, 0.8, 3.0] {
+        let mut req = presets[0].request.clone();
+        req.n_photons = 300;
+        req.tau_dust = tau_d;
+        let res = run_thor_toolkit(&req).expect("thor dust sweep");
+        if tau_d == 0.0 {
+            assert_eq!(res.diagnostics.photons_dust_absorbed, 0);
+        }
+        f_escs.push(res.diagnostics.f_esc);
+    }
+    assert!(
+        f_escs[0] > f_escs[1] && f_escs[1] > f_escs[2],
+        "thor f_esc must decline monotonically with tau_dust: {f_escs:?}"
+    );
+
+    // Column density -> line-center optical depth linear scaling (1 dex -> 10x tau_0)
+    let mut req_n1 = presets[0].request.clone();
+    req_n1.n_photons = 100;
+    let mut req_n2 = req_n1.clone();
+    req_n2.log10_column_density_cm2 += 1.0;
+    let r1 = run_thor_toolkit(&req_n1).expect("thor N1");
+    let r2 = run_thor_toolkit(&req_n2).expect("thor N2");
+    assert_rel_close(
+        "thor tau_0 linear scaling with column density",
+        r2.diagnostics.tau_0_line_center / r1.diagnostics.tau_0_line_center,
+        10.0,
+        1e-6,
+    );
+}
+
+// ============================================================================
+// 10. GALAPY — Galaxy SED, UV-to-IR Energy Balance & Dust Attenuation
+// ============================================================================
+
+#[test]
+fn toolkit_10_galapy_presets_energy_balance_and_dust_scaling() {
+    let presets = galapy_presets();
+    assert!(!presets.is_empty(), "galapy presets must be non-empty");
+
+    for preset in &presets {
+        let res = run_galapy_toolkit(&preset.request)
+            .unwrap_or_else(|e| panic!("galapy preset '{}' failed: {e}", preset.id));
+
+        let s = &res.summary;
+        assert_finite("stellar_mass_msun", s.stellar_mass_msun);
+        assert_finite("l_bol_unatt_lsun", s.l_bol_unatt_lsun);
+        assert_finite("l_bol_att_lsun", s.l_bol_att_lsun);
+        assert_finite("energy_balance_ratio", s.energy_balance_ratio);
+        assert!(s.stellar_mass_msun > 0.0);
+        assert!(s.l_bol_unatt_lsun > 0.0);
+        assert!(s.l_bol_att_lsun <= s.l_bol_unatt_lsun * 1.001);
+        assert!(
+            (0.95..=1.05).contains(&s.energy_balance_ratio),
+            "galapy '{}' energy balance ratio {} out of [0.95, 1.05]",
+            preset.id,
+            s.energy_balance_ratio
+        );
+        assert_rel_close(
+            "galapy L_att + L_abs == L_unatt",
+            s.l_bol_att_lsun + s.l_abs_total_lsun,
+            s.l_bol_unatt_lsun,
+            0.02,
+        );
+    }
+
+    // Optical depth scaling: higher tau_v_ism -> higher absorbed_fraction & L_IR, lower L_att
+    let mut req_lo = presets[0].request.clone();
+    req_lo.tau_v_ism = 0.2;
+    let mut req_hi = req_lo.clone();
+    req_hi.tau_v_ism = 2.0;
+    let r_lo = run_galapy_toolkit(&req_lo).expect("galapy low tau");
+    let r_hi = run_galapy_toolkit(&req_hi).expect("galapy high tau");
+    assert!(r_hi.summary.absorbed_fraction > r_lo.summary.absorbed_fraction);
+    assert!(r_hi.summary.l_ir_total_lsun > r_lo.summary.l_ir_total_lsun);
+    assert!(r_hi.summary.l_bol_att_lsun < r_lo.summary.l_bol_att_lsun);
+
+    // Cosmology monotonicity
+    assert!(galapy_cosmic_age_gyr(0.0) > galapy_cosmic_age_gyr(2.0));
+    assert!(galapy_dl_mpc(0.5) < galapy_dl_mpc(2.0));
+}
+
+// ============================================================================
+// 11. RASCAS — Resonant-Line IFU MCRT, Tolman Dimming & Luminosity/Dust Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_11_rascas_presets_tolman_dimming_and_scaling() {
+    let presets = rascas_presets();
+    assert!(!presets.is_empty(), "rascas presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.n_photons = req.n_photons.min(350);
+        let res = run_rascas_toolkit(&req)
+            .unwrap_or_else(|e| panic!("rascas preset '{}' failed: {e}", preset.id));
+
+        assert_finite("f_esc", res.diagnostics.f_esc);
+        assert_finite("total_observed_flux_1e18", res.diagnostics.total_observed_flux_1e18);
+        assert!((0.0..=1.0).contains(&res.diagnostics.f_esc));
+        assert_rel_close(
+            "rascas lambda_obs == lambda_rest * (1+z)",
+            res.cube_summary.lambda_obs_a,
+            res.cube_summary.lambda_rest_a * (1.0 + res.redshift),
+            1e-9,
+        );
+        assert_rel_close(
+            "rascas Tolman (1+z)^4 SB dimming",
+            res.cube_summary.sb_dimming_factor,
+            (1.0 + res.redshift).powi(4),
+            1e-9,
+        );
+    }
+
+    // Dust attenuation & linear luminosity scaling
+    let mut req_base = presets[0].request.clone();
+    req_base.n_photons = 350;
+    req_base.tau_dust = 0.05;
+    let mut req_dusty = req_base.clone();
+    req_dusty.tau_dust = 2.0;
+    let mut req_2l = req_base.clone();
+    req_2l.luminosity_erg_s *= 2.0;
+
+    let r_base = run_rascas_toolkit(&req_base).expect("rascas base");
+    let r_dusty = run_rascas_toolkit(&req_dusty).expect("rascas dusty");
+    let r_2l = run_rascas_toolkit(&req_2l).expect("rascas 2x L");
+
+    assert!(
+        r_dusty.diagnostics.f_esc < r_base.diagnostics.f_esc,
+        "rascas higher tau_dust must reduce f_esc: base={}, dusty={}",
+        r_base.diagnostics.f_esc,
+        r_dusty.diagnostics.f_esc
+    );
+    assert_rel_close(
+        "rascas linear luminosity -> observed flux scaling",
+        r_2l.diagnostics.total_observed_flux_1e18 / r_base.diagnostics.total_observed_flux_1e18,
+        2.0,
+        0.02,
+    );
+}
+
+// ============================================================================
+// 12. SMART — RT IR SED MCMC, Inverse-Square Flux Law & Optical Depth Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_12_smart_presets_inverse_square_and_tau_scaling() {
+    let presets = smart_presets();
+    assert!(!presets.is_empty(), "smart presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.n_walkers = req.n_walkers.min(16);
+        req.n_steps = req.n_steps.min(120);
+        let res = run_smart_toolkit(&req)
+            .unwrap_or_else(|e| panic!("smart preset '{}' failed: {e}", preset.id));
+
+        assert_finite("reduced_chi2", res.diagnostics.reduced_chi2);
+        assert_finite("log10_l_ir_lsun", res.diagnostics.log10_l_ir_lsun);
+        assert!(res.diagnostics.reduced_chi2 > 0.0);
+        assert!(
+            res.diagnostics.acceptance_rate > 0.0 && res.diagnostics.acceptance_rate <= 1.0,
+            "smart '{}' acceptance_rate out of (0,1]: {}",
+            preset.id,
+            res.diagnostics.acceptance_rate
+        );
+        assert!(!res.sed_curve.is_empty());
+        assert!(res.sed_curve.iter().all(|p| p.total_ujy.is_finite() && p.total_ujy >= 0.0));
+    }
+
+    // Exact inverse-square distance flux law: F_nu ~ 1 / d_L^2
+    let p = &presets[0].request.initial_params;
+    let z = 1.0;
+    let dl1 = smart_dl_mpc(z);
+    let dl2 = dl1 * 2.0;
+    let (tot1, sb1, agn1, cir1) = evaluate_rt_sed_components_ujy(60.0, z, dl1, p);
+    let (tot2, sb2, agn2, cir2) = evaluate_rt_sed_components_ujy(60.0, z, dl2, p);
+    assert_rel_close("smart 1/d_L^2 total flux law", tot1 / tot2, 4.0, 1e-12);
+    assert_rel_close(
+        "smart component sum conservation",
+        sb1 + agn1 + cir1,
+        tot1,
+        1e-12,
+    );
+    assert_rel_close(
+        "smart component sum conservation (2x d_L)",
+        sb2 + agn2 + cir2,
+        tot2,
+        1e-12,
+    );
+
+    // Optical depth tau_V suppresses rest-frame optical/NIR flux
+    let mut p_clear = *p;
+    p_clear.tau_v = 0.2;
+    let mut p_obscured = *p;
+    p_obscured.tau_v = 4.0;
+    let (f_opt_clear, _, _, _) = evaluate_rt_sed_components_ujy(0.55, z, dl1, &p_clear);
+    let (f_opt_obscured, _, _, _) = evaluate_rt_sed_components_ujy(0.55, z, dl1, &p_obscured);
+    assert!(
+        f_opt_obscured < f_opt_clear,
+        "smart higher tau_V must attenuate optical flux: clear={f_opt_clear}, obscured={f_opt_obscured}"
+    );
+}
+
+// ============================================================================
+// 13. AGAMA — Action-Based Distribution Functions, Virialization & Mass Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_13_agama_presets_virial_and_halo_mass_scaling() {
+    let presets = agama_presets();
+    assert!(!presets.is_empty(), "agama presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.n_particles = req.n_particles.min(256);
+        let res = run_agama_toolkit(&req)
+            .unwrap_or_else(|e| panic!("agama preset '{}' failed: {e}", preset.id));
+
+        let s = &res.summary;
+        assert_finite("total_baryonic_mass_msun", s.total_baryonic_mass_msun);
+        assert_finite("total_model_mass_msun", s.total_model_mass_msun);
+        assert_finite("v_circ_solar_kms", s.v_circ_solar_kms);
+        assert_finite("v_max_kms", s.v_max_kms);
+        assert_finite("virial_ratio_2t_over_w", s.virial_ratio_2t_over_w);
+        assert!(s.total_baryonic_mass_msun > 0.0);
+        assert!(s.total_model_mass_msun > s.total_baryonic_mass_msun);
+        assert!(s.v_circ_solar_kms > 0.0 && s.v_max_kms > 0.0);
+        assert!((0.0..=1.0).contains(&s.mean_eccentricity));
+        assert!(
+            (0.4..=1.8).contains(&s.virial_ratio_2t_over_w),
+            "agama '{}' virial ratio {} out of physical bounds",
+            preset.id,
+            s.virial_ratio_2t_over_w
+        );
+    }
+
+    // Mass scaling: doubling halo_mass_msun increases v_max_kms & total_model_mass_msun
+    let mut req_lo = presets[0].request.clone();
+    req_lo.n_particles = 128;
+    let mut req_hi = req_lo.clone();
+    req_hi.halo_mass_msun *= 2.0;
+
+    let r_lo = run_agama_toolkit(&req_lo).expect("agama base");
+    let r_hi = run_agama_toolkit(&req_hi).expect("agama 2x halo");
+    assert!(r_hi.summary.v_max_kms > r_lo.summary.v_max_kms);
+    assert!(r_hi.summary.total_model_mass_msun > r_lo.summary.total_model_mass_msun);
+}
+
+// ============================================================================
+// 14. POWDERDAY — Dust RT + Firefly, Energy Balance & Dust/Inclination Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_14_powderday_presets_energy_balance_and_dust_scaling() {
+    let presets = powderday_presets();
+    assert!(!presets.is_empty(), "powderday presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.image_size = req.image_size.min(32);
+        let res = run_powderday_toolkit(&req)
+            .unwrap_or_else(|e| panic!("powderday preset '{}' failed: {e}", preset.id));
+
+        let s = &res.summary;
+        assert_finite("log10_l_bol_lsun", s.log10_l_bol_lsun);
+        assert_finite("energy_balance_ratio", s.energy_balance_ratio);
+        assert_finite("a_v_mag", s.a_v_mag);
+        assert_finite("firefly_reduced_chi2", res.firefly.reduced_chi2);
+        assert!(s.a_v_mag >= 0.0);
+        assert!(
+            (0.90..=1.10).contains(&s.energy_balance_ratio),
+            "powderday '{}' energy balance ratio {} out of [0.90, 1.10]",
+            preset.id,
+            s.energy_balance_ratio
+        );
+        assert!(!res.sed.is_empty());
+    }
+
+    // Dust-to-metals & inclination scaling
+    let mut req_lo = presets[0].request.clone();
+    req_lo.image_size = 24;
+    req_lo.dust_to_metals_ratio = 0.2;
+    req_lo.inclination_deg = 10.0;
+
+    let mut req_hi_dust = req_lo.clone();
+    req_hi_dust.dust_to_metals_ratio = 0.6;
+
+    let mut req_edge_on = req_lo.clone();
+    req_edge_on.inclination_deg = 85.0;
+
+    let r_lo = run_powderday_toolkit(&req_lo).expect("powderday low dust");
+    let r_hi_dust = run_powderday_toolkit(&req_hi_dust).expect("powderday high dust");
+    let r_edge = run_powderday_toolkit(&req_edge_on).expect("powderday edge-on");
+
+    assert!(r_hi_dust.summary.log10_mdust_msun > r_lo.summary.log10_mdust_msun);
+    assert!(r_hi_dust.summary.a_v_mag > r_lo.summary.a_v_mag);
+    assert!(r_hi_dust.summary.irx_log10_lir_lfuv > r_lo.summary.irx_log10_lir_lfuv);
+    assert!(
+        r_edge.summary.a_v_mag > r_lo.summary.a_v_mag,
+        "powderday edge-on inclination must increase A_V: face={}, edge={}",
+        r_lo.summary.a_v_mag,
+        r_edge.summary.a_v_mag
+    );
+}
+
+// ============================================================================
+// 15. GRIZLI — Slitless Grism 2D Forward Model, Redshift Recovery & Exposure
+// ============================================================================
+
+#[test]
+fn toolkit_15_grizli_presets_redshift_recovery_and_exposure_scaling() {
+    let presets = grizli_presets();
+    assert!(!presets.is_empty(), "grizli presets must be non-empty");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        req.n_z_grid = req.n_z_grid.min(120);
+        let res = run_grizli_toolkit(&req)
+            .unwrap_or_else(|e| panic!("grizli preset '{}' failed: {e}", preset.id));
+
+        let rf = &res.redshift_fit;
+        assert_finite("z_map", rf.z_map);
+        assert_finite("chi2_min", rf.chi2_min);
+        assert_finite("delta_chi2", rf.delta_chi2);
+        assert!(rf.z_p16 <= rf.z_med + 1e-9 && rf.z_med <= rf.z_p84 + 1e-9);
+        assert!(rf.delta_chi2 >= 0.0);
+        assert!(
+            rf.dz_over_1pz.abs() < 0.05,
+            "grizli '{}' redshift recovery |dz/(1+z)|={} >= 0.05",
+            preset.id,
+            rf.dz_over_1pz
+        );
+        assert!(!res.beams.is_empty());
+        assert!(!res.spectrum_1d.is_empty());
+    }
+
+    // Exposure time scaling: 4x deeper exposure increases line-detection delta_chi2
+    let mut req_short = presets[0].request.clone();
+    req_short.n_z_grid = 100;
+    req_short.exposure_s = 1200.0;
+    let mut req_deep = req_short.clone();
+    req_deep.exposure_s = 4800.0;
+
+    let r_short = run_grizli_toolkit(&req_short).expect("grizli short exposure");
+    let r_deep = run_grizli_toolkit(&req_deep).expect("grizli deep exposure");
+    assert!(
+        r_deep.redshift_fit.delta_chi2 > r_short.redshift_fit.delta_chi2,
+        "grizli deeper exposure must boost delta_chi2: short={}, deep={}",
+        r_short.redshift_fit.delta_chi2,
+        r_deep.redshift_fit.delta_chi2
+    );
+}
+
+// ============================================================================
+// 16. DSPS — Differentiable SPS, Mass Conservation, Dust & Quenching Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_16_dsps_presets_conservation_dust_and_quenching() {
+    let presets = curated_dsps_presets();
+    assert!(!presets.is_empty(), "dsps presets must be non-empty");
+
+    for preset in &presets {
+        let res = run_dsps_toolkit(&preset.request)
+            .unwrap_or_else(|e| panic!("dsps preset '{}' failed: {e}", preset.id));
+
+        let s = &res.summary;
+        assert_finite("log10_mstar_formed", s.log10_mstar_formed);
+        assert_finite("log10_mstar_surviving", s.log10_mstar_surviving);
+        assert_finite("f_dust_absorbed", s.f_dust_absorbed);
+        assert_finite("dn4000", s.dn4000);
+        assert_finite("distance_modulus", s.distance_modulus);
+
+        // Stellar mass-loss conservation: surviving mass never exceeds formed mass
+        assert!(
+            s.log10_mstar_surviving <= s.log10_mstar_formed + 1e-9,
+            "dsps '{}' surviving mass {} > formed mass {}",
+            preset.id,
+            s.log10_mstar_surviving,
+            s.log10_mstar_formed
+        );
+        assert!((0.0..=1.0).contains(&s.f_dust_absorbed));
+        assert!(s.dn4000 > 0.0);
+
+        // Exact distance modulus identity: mu = 5 log10(d_L / 10 pc)
+        let expected_mu = 5.0 * (s.luminosity_distance_mpc * 1e6 / 10.0).log10();
+        assert_rel_close("dsps distance modulus identity", s.distance_modulus, expected_mu, 1e-6);
+    }
+
+    // Calzetti attenuation curve monotonically declines from UV to NIR
+    assert!(calzetti_k_over_rv(1500.0) > calzetti_k_over_rv(5500.0));
+    assert!(calzetti_k_over_rv(5500.0) > calzetti_k_over_rv(16000.0));
+
+    // Cosmology monotonicity
+    assert!(dsps_cosmic_age_gyr(0.1) > dsps_cosmic_age_gyr(2.0));
+    assert!(dsps_dl_mpc(0.1) < dsps_dl_mpc(2.0));
+
+    // Dust scaling: higher A_V -> higher f_dust_absorbed & redder rest-frame U-V / V-J
+    let mut req_clear = presets[0].request.clone();
+    req_clear.a_v = 0.05;
+    let mut req_dusty = req_clear.clone();
+    req_dusty.a_v = 1.5;
+    let r_clear = run_dsps_toolkit(&req_clear).expect("dsps clear");
+    let r_dusty = run_dsps_toolkit(&req_dusty).expect("dsps dusty");
+    assert!(r_dusty.summary.f_dust_absorbed > r_clear.summary.f_dust_absorbed);
+    assert!(r_dusty.summary.u_minus_v_rest > r_clear.summary.u_minus_v_rest);
+    assert!(r_dusty.summary.v_minus_j_rest > r_clear.summary.v_minus_j_rest);
+
+    // Quenching scaling: earlier quenching -> older age, higher Dn4000, lower current SFR
+    let mut req_sf = presets[0].request.clone();
+    req_sf.t_quench_gyr = 20.0; // unquenched
+    let mut req_q = req_sf.clone();
+    req_q.t_quench_gyr = 3.0; // quenched early
+    req_q.lg_q_drop = -2.0;
+    let r_sf = run_dsps_toolkit(&req_sf).expect("dsps star-forming");
+    let r_q = run_dsps_toolkit(&req_q).expect("dsps quenched");
+    assert!(r_q.summary.mass_weighted_age_gyr > r_sf.summary.mass_weighted_age_gyr);
+    assert!(r_q.summary.dn4000 > r_sf.summary.dn4000);
+    assert!(r_q.summary.sfr_now_msun_yr < r_sf.summary.sfr_now_msun_yr);
+}

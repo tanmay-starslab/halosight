@@ -474,6 +474,9 @@ impl Rng64 {
 
 /// Flat LambdaCDM luminosity distance in Mpc (with low-z floor for z = 0).
 pub fn luminosity_distance_mpc(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 0.0;
+    }
     let z_eff = z.max(0.002);
     // 16-point composite Simpson quadrature over [0, z_eff]
     let n = 64usize;
@@ -513,24 +516,101 @@ fn dust_k_lambda(lambda_rest_um: f64) -> f64 {
     }
 }
 
-/// Madau (1995) IGM transmission below Ly-alpha (0.1216 um) and Lyman limit (0.0912 um).
+/// Madau (1995) IGM transmission below Ly-alpha (0.1216 um) and Lyman limit (0.0912 um),
+/// evaluating the Ly-alpha / Ly-beta forest optical depth at absorber redshift `z_abs`.
 #[inline]
 fn igm_transmission(lambda_rest_um: f64, z: f64) -> f64 {
-    if z <= 0.05 || lambda_rest_um >= 0.1216 {
+    if !z.is_finite() || !lambda_rest_um.is_finite() || z <= 0.05 || lambda_rest_um >= 0.1216 {
         return 1.0;
     }
     if lambda_rest_um <= 0.0912 {
         return (-12.0 * (1.0 + z).powf(1.5)).exp().max(1.0e-6);
     }
-    // Ly-alpha forest effective optical depth tau_eff ~ 0.0036 * (1 + z)^3.46
-    let tau_lya = 0.0036 * (1.0 + z).powf(3.46);
+    // Madau (1995, ApJ 441, 18, Eqs. 15-16): absorber redshift 1 + z_abs = (lam_rest / lam_line) * (1 + z)
+    let z_abs_lya = (lambda_rest_um / 0.1216) * (1.0 + z) - 1.0;
+    let tau_lya = if z_abs_lya > 0.0 {
+        0.0036 * (1.0 + z_abs_lya).powf(3.46)
+    } else {
+        0.0
+    };
     let tau_lyb = if lambda_rest_um < 0.1026 {
-        0.0017 * (1.0 + z).powf(3.46)
+        let z_abs_lyb = (lambda_rest_um / 0.1026) * (1.0 + z) - 1.0;
+        if z_abs_lyb > 0.0 {
+            0.0017 * (1.0 + z_abs_lyb).powf(3.46)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
     (-(tau_lya + tau_lyb)).exp().clamp(1.0e-5, 1.0)
 }
+
+/// da Cunha et al. (2013, ApJ 766, 13) CMB radiative-equilibrium floor for dust temperature:
+/// `T_eff = (T_0^(4+beta) + T_CMB,0^(4+beta) * ((1 + z)^(4+beta) - 1))^(1/(4+beta))`.
+#[inline]
+fn dust_temp_with_cmb_floor(t_zero_k: f64, z: f64, beta: f64) -> f64 {
+    const T_CMB0_K: f64 = 2.7255;
+    let z_pos = if z.is_finite() { z.max(0.0) } else { 0.0 };
+    let p = 4.0 + beta;
+    let t0 = t_zero_k.max(T_CMB0_K);
+    let t_eff_p = t0.powf(p) + T_CMB0_K.powf(p) * ((1.0 + z_pos).powf(p) - 1.0);
+    t_eff_p.powf(1.0 / p)
+}
+
+/// Lanczos approximation to `Gamma(s)` for `s > 0.5` (accurate to ~1e-14).
+#[inline]
+fn gamma_positive(s: f64) -> f64 {
+    const P: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let z = s - 1.0;
+    let mut x = P[0];
+    for (i, &c) in P.iter().enumerate().skip(1) {
+        x += c / (z + i as f64);
+    }
+    let t = z + 7.5;
+    (2.0 * PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
+}
+
+/// Riemann zeta `zeta(s)` for `s >= 3.0` via 15-term direct sum + Euler-Maclaurin tail (< 1e-13 error).
+#[inline]
+fn zeta_gt3(s: f64) -> f64 {
+    let mut sum = 0.0;
+    for k in 1..=15 {
+        sum += (k as f64).powf(-s);
+    }
+    let n = 16.0_f64;
+    sum + n.powf(1.0 - s) / (s - 1.0) + 0.5 * n.powf(-s) + (s / 12.0) * n.powf(-s - 1.0)
+}
+
+/// Exact analytical integral `int_0^inf modified_blackbody_nu(nu; T, beta) d(nu / nu_ref)`
+/// where `nu_ref = c / (30 um)`, ensuring unit bolometric normalization for any `(T, beta)`.
+#[inline]
+fn mbb_integral_norm(temp_k: f64, beta: f64) -> f64 {
+    const C2_UM_K: f64 = 14_387.768_77;
+    let t = temp_k.max(2.7255);
+    let s = 4.0 + beta;
+    let alpha = 100.0 * t / C2_UM_K;
+    (0.3 * alpha.powf(s) * gamma_positive(s) * zeta_gt3(s)).max(1.0e-30)
+}
+
+/// Bolometrically normalized modified blackbody `int_0^inf NMBB(nu; T, beta) d(nu / nu_ref) = 1`.
+#[inline]
+fn normalized_modified_blackbody_nu(lambda_rest_um: f64, temp_k: f64, beta: f64) -> f64 {
+    modified_blackbody_nu(lambda_rest_um, temp_k, beta) / mbb_integral_norm(temp_k, beta)
+}
+
+/// Exact frequency integral `int_0^inf pah_emission_template(nu) d(nu / nu_ref)` over the 7 Drude bands.
+const PAH_INTEGRAL_NORM: f64 = 2.352;
 
 /// Modified blackbody B_nu(lambda_um, T_K) * (lambda_0 / lambda)^beta in arbitrary units
 /// normalized cleanly so numerical overflow/underflow never occurs.
@@ -600,24 +680,26 @@ impl PreparedWavelength {
             balmer_sb * (l / 0.25).powf(0.35) * (-((l / 1.4).powf(2.2))).exp() * igm;
 
         let nu_ref = 100.0 / l_clamped_mbb;
-        let sb_fir_mbb_prefactor = 2.8 * (nu_ref * nu_ref * nu_ref) * nu_ref.powf(1.80);
-        let sb_fir_hot = 0.45 * modified_blackbody_nu(l, 115.0, 1.50);
+        // Bolometrically normalized starburst cool MBB (0.85), hot MBB (0.12), and PAH (0.03) -> sum = 1.0
+        let sb_fir_mbb_prefactor = 0.85 * (nu_ref * nu_ref * nu_ref) * nu_ref.powf(1.80);
+        let sb_fir_hot = 0.12 * normalized_modified_blackbody_nu(l, 115.0, 1.50);
         let sb_sil_gauss = (-0.5 * ((l - 9.7) / 1.25).powi(2)).exp();
         let pah = pah_emission_template(l);
-        let pah_sb = 0.085 * pah;
+        let pah_sb = (0.03 / PAH_INTEGRAL_NORM) * pah;
 
         let agn_disk_igm =
             (l / 0.25).powf(0.45) * (-((l / 1.8).powf(1.8))).exp() * igm;
-        let agn_hot_base = 0.0012 * modified_blackbody_nu(l, 1050.0, 0.2);
-        let agn_warm_cool = 0.032 * modified_blackbody_nu(l, 310.0, 0.6)
-            + 0.55 * modified_blackbody_nu(l, 110.0, 1.2);
+        let agn_hot_base = 0.25 * normalized_modified_blackbody_nu(l, 1050.0, 0.2);
+        let agn_warm_cool = 0.30 * normalized_modified_blackbody_nu(l, 310.0, 0.6)
+            + 0.45 * normalized_modified_blackbody_nu(l, 110.0, 1.2);
         let sil_profile = (-0.5 * ((l - 9.7) / 1.30).powi(2)).exp();
 
         let break_4000 = if l < 0.40 { 0.22 } else { 1.0 };
         let host_stellar_igm =
             break_4000 * (l / 1.6).powf(1.35) * (-1.15 * (l / 1.6)).exp() * igm;
+        // Bolometrically normalized host cirrus MBB (0.95) + PAH (0.05) -> sum = 1.0
         let host_cirrus =
-            1.65 * modified_blackbody_nu(l, t_cir, 2.0) + 0.045 * pah;
+            0.95 * normalized_modified_blackbody_nu(l, t_cir, 2.0) + (0.05 / PAH_INTEGRAL_NORM) * pah;
 
         Self {
             l_clamped_mbb,
@@ -647,17 +729,19 @@ struct PreparedParams {
     sb_uv_weight: f64,
     dust_reproc_frac: f64,
     inv_t_sb: f64,
+    inv_sb_mbb_norm: f64,
     sb_sil_coeff: f64,
     agn_disk_atten_coeff: f64,
     agn_hot_weight: f64,
     cos_i: f64,
     agn_sil_abs_coeff: f64,
     host_atten_coeff: f64,
+    host_dust_frac: f64,
 }
 
 impl PreparedParams {
     #[inline]
-    fn new(p: &SmartModelParams, z_sb_term: f64, norm_scale: f64) -> Self {
+    fn new(p: &SmartModelParams, z: f64, z_sb_term: f64, norm_scale: f64) -> Self {
         let m_star = 10.0_f64.powf(p.log10_m_star);
         let sfr = 10.0_f64.powf(p.log10_sfr);
         let f_agn = p.f_agn.clamp(0.0, 0.98);
@@ -672,8 +756,12 @@ impl PreparedParams {
         let l_agn_bol_lsun = l_sf_tot * (f_agn / (1.0 - f_agn).max(0.02));
 
         let dust_reproc_frac = (1.0 - (-0.55 * tau_v).exp()).clamp(0.08, 0.99);
-        let t_sb = 36.0 + z_sb_term + 2.5 * (tau_v / 10.0).min(1.5);
+        let t_sb_raw = 36.0 + z_sb_term + 2.5 * (tau_v / 10.0).min(1.5);
+        let t_sb = dust_temp_with_cmb_floor(t_sb_raw, z, 1.8);
+        let inv_sb_mbb_norm = 1.0 / mbb_integral_norm(t_sb, 1.8);
         let torus_tau_los = tau_v * (0.25 + 2.1 * sin_i.powf(2.2));
+        let host_tau_eff = 0.22 * tau_v * (0.6 + 0.4 * sin_i);
+        let host_dust_frac = (-(-host_tau_eff).exp_m1()).clamp(0.0, 1.0);
 
         Self {
             sb_scale: l_sb_bol_lsun * norm_scale,
@@ -682,21 +770,27 @@ impl PreparedParams {
             sb_atten_coeff: -0.52 * tau_v,
             sb_uv_weight: (1.0 - 0.75 * dust_reproc_frac) * 0.18,
             dust_reproc_frac,
-            inv_t_sb: 14_387.768_77 / t_sb.max(8.0),
+            inv_t_sb: 14_387.768_77 / t_sb.max(2.7255),
+            inv_sb_mbb_norm,
             sb_sil_coeff: -0.18 * tau_v,
             agn_disk_atten_coeff: -0.65 * torus_tau_los,
             agn_hot_weight: 0.35 + 0.65 * cos_i,
             cos_i,
             agn_sil_abs_coeff: -0.35 * torus_tau_los.min(18.0) * (0.55 - cos_i),
-            host_atten_coeff: -0.22 * tau_v * (0.6 + 0.4 * sin_i),
+            host_atten_coeff: -host_tau_eff,
+            host_dust_frac,
         }
     }
 }
 
 #[inline]
 fn sed_norm_scale(z: f64, dl_mpc: f64) -> f64 {
-    let dl_cm = dl_mpc * MPC_CM;
-    let geom = (1.0 + z) * L_SUN_ERG_S / (4.0 * PI * dl_cm * dl_cm * 1.0e-29);
+    if !z.is_finite() || !dl_mpc.is_finite() {
+        return 0.0;
+    }
+    let z_safe = z.max(0.0);
+    let dl_cm = dl_mpc.max(1.0e-6) * MPC_CM;
+    let geom = (1.0 + z_safe) * L_SUN_ERG_S / (4.0 * PI * dl_cm * dl_cm * 1.0e-29);
     geom / (C_UM_S / 30.0)
 }
 
@@ -707,7 +801,7 @@ fn evaluate_prepared_ujy(w: &PreparedWavelength, pp: &PreparedParams) -> (f64, f
     let sb_fir_cool = if x_sb > 120.0 {
         0.0
     } else {
-        w.sb_fir_mbb_prefactor / x_sb.exp_m1().max(1.0e-12)
+        (w.sb_fir_mbb_prefactor / x_sb.exp_m1().max(1.0e-12)) * pp.inv_sb_mbb_norm
     };
     let sb_fir = sb_fir_cool + w.sb_fir_hot;
     let sb_sil_abs = if w.sb_sil_gauss > 0.0 {
@@ -730,7 +824,7 @@ fn evaluate_prepared_ujy(w: &PreparedWavelength, pp: &PreparedParams) -> (f64, f
     let agn_shape = 0.14 * agn_disk + (agn_hot + w.agn_warm_cool) * agn_sil_factor;
 
     let host_stellar = w.host_stellar_igm * (pp.host_atten_coeff * w.k_l).exp();
-    let cirrus_shape = 0.42 * host_stellar + 0.35 * w.host_cirrus;
+    let cirrus_shape = 0.42 * host_stellar + pp.host_dust_frac * w.host_cirrus;
 
     let sb_ujy = (pp.sb_scale * sb_shape).clamp(1.0e-9, 1.0e12);
     let agn_ujy = (pp.agn_scale * agn_shape).clamp(0.0, 1.0e12);
@@ -749,10 +843,15 @@ pub fn evaluate_rt_sed_components_ujy(
     dl_mpc: f64,
     p: &SmartModelParams,
 ) -> (f64, f64, f64, f64) {
-    let t_cir = 21.0 + 4.5 * (1.0 + z).powf(0.15).min(1.5);
-    let z_sb_term = 12.0 * (1.0 + z).powf(0.18).min(1.6);
-    let w = PreparedWavelength::new(lambda_rest_um, z, t_cir);
-    let pp = PreparedParams::new(p, z_sb_term, sed_norm_scale(z, dl_mpc));
+    if !lambda_rest_um.is_finite() || !z.is_finite() || !dl_mpc.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let z_safe = z.max(0.0);
+    let t_cir_raw = 21.0 + 4.5 * (1.0 + z_safe).powf(0.15).min(1.5);
+    let t_cir = dust_temp_with_cmb_floor(t_cir_raw, z_safe, 2.0);
+    let z_sb_term = 12.0 * (1.0 + z_safe).powf(0.18).min(1.6);
+    let w = PreparedWavelength::new(lambda_rest_um, z_safe, t_cir);
+    let pp = PreparedParams::new(p, z_safe, z_sb_term, sed_norm_scale(z_safe, dl_mpc));
     evaluate_prepared_ujy(&w, &pp)
 }
 
@@ -965,6 +1064,7 @@ fn params_to_vec(p: &SmartModelParams) -> [f64; 5] {
 fn log_posterior_prepared(
     theta: &[f64; 5],
     bands: &[PreparedObsBand],
+    z: f64,
     z_sb_term: f64,
     norm_scale: f64,
 ) -> f64 {
@@ -975,7 +1075,7 @@ fn log_posterior_prepared(
         }
     }
     let p = vec_to_params(theta);
-    let pp = PreparedParams::new(&p, z_sb_term, norm_scale);
+    let pp = PreparedParams::new(&p, z, z_sb_term, norm_scale);
     let mut chi2 = 0.0;
     for b in bands {
         let (model_flux, _, _, _) = b.eval_components(&pp);
@@ -1149,7 +1249,8 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
     };
 
     // 2. Precompute band quadrature wavelengths & redshift constants once for the MCMC loop
-    let t_cir = 21.0 + 4.5 * (1.0 + z).powf(0.15).min(1.5);
+    let t_cir_raw = 21.0 + 4.5 * (1.0 + z).powf(0.15).min(1.5);
+    let t_cir = dust_temp_with_cmb_floor(t_cir_raw, z, 2.0);
     let z_sb_term = 12.0 * (1.0 + z).powf(0.18).min(1.6);
     let norm_scale = sed_norm_scale(z, dl_mpc);
     let prepared_bands: Vec<PreparedObsBand> = obs_bands
@@ -1177,7 +1278,7 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
             };
             theta[d] = (center[d] + jitter).clamp(lo + 1.0e-5, hi - 1.0e-5);
         }
-        let lp = log_posterior_prepared(&theta, &prepared_bands, z_sb_term, norm_scale);
+        let lp = log_posterior_prepared(&theta, &prepared_bands, z, z_sb_term, norm_scale);
         walkers.push(theta);
         log_probs.push(lp);
     }
@@ -1217,7 +1318,7 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
                     prop[d] = walkers[j][d] + z_stretch * (walkers[i][d] - walkers[j][d]);
                 }
                 let prop_lp =
-                    log_posterior_prepared(&prop, &prepared_bands, z_sb_term, norm_scale);
+                    log_posterior_prepared(&prop, &prepared_bands, z, z_sb_term, norm_scale);
                 total_props += 1;
                 if prop_lp.is_finite() {
                     // Metropolis-Hastings acceptance with Jacobian z^(dim - 1), dim = 5
@@ -1293,7 +1394,7 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
         .collect();
 
     // 5. Evaluate best-fit photometry residuals and goodness-of-fit
-    let best_pp = PreparedParams::new(&best_fit, z_sb_term, norm_scale);
+    let best_pp = PreparedParams::new(&best_fit, z, z_sb_term, norm_scale);
     let mut chi2 = 0.0;
     let mut photometry_out = Vec::with_capacity(obs_bands.len());
     for (b, pb) in obs_bands.iter().zip(prepared_bands.iter()) {
@@ -1354,7 +1455,11 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
     let l_agn_lsun = (l_sb_lsun + l_host_lsun)
         * (best_fit.f_agn / (1.0 - best_fit.f_agn).max(0.02));
     let dust_frac = (1.0 - (-0.55 * best_fit.tau_v).exp()).clamp(0.08, 0.99);
-    let l_ir_lsun = (l_sb_lsun * dust_frac + 0.65 * l_agn_lsun + 0.25 * l_host_lsun).max(1.0);
+    let best_sin_i = best_fit.inclination_deg.clamp(0.0, 90.0).to_radians().sin();
+    let host_tau_eff_best = 0.22 * best_fit.tau_v * (0.6 + 0.4 * best_sin_i);
+    let host_dust_frac = (-(-host_tau_eff_best).exp_m1()).clamp(0.0, 1.0);
+    let l_ir_lsun =
+        (l_sb_lsun * dust_frac + 0.65 * l_agn_lsun + host_dust_frac * l_host_lsun).max(1.0);
 
     let f_7p0 = evaluate_rt_sed_components_ujy(7.0, z, dl_mpc, &best_fit).0;
     let f_14p0 = evaluate_rt_sed_components_ujy(14.0, z, dl_mpc, &best_fit).0;
@@ -1878,12 +1983,13 @@ mod tests {
                 * (-0.52 * tau_v * k_l).exp()
                 * igm;
             let dust_reproc_frac = (1.0 - (-0.55 * tau_v).exp()).clamp(0.08, 0.99);
-            let t_sb =
+            let t_sb_raw =
                 36.0 + 12.0 * (1.0 + z).powf(0.18).min(1.6) + 2.5 * (tau_v / 10.0).min(1.5);
-            let sb_fir = 2.8 * modified_blackbody_nu(l, t_sb, 1.80)
-                + 0.45 * modified_blackbody_nu(l, 115.0, 1.50);
+            let t_sb = dust_temp_with_cmb_floor(t_sb_raw, z, 1.8);
+            let sb_fir = 0.85 * normalized_modified_blackbody_nu(l, t_sb, 1.80)
+                + 0.12 * normalized_modified_blackbody_nu(l, 115.0, 1.50);
             let sb_sil_abs = (-0.18 * tau_v * (-0.5 * ((l - 9.7) / 1.25).powi(2)).exp()).exp();
-            let sb_pah = 0.085 * pah_emission_template(l) * sb_sil_abs;
+            let sb_pah = (0.03 / PAH_INTEGRAL_NORM) * pah_emission_template(l) * sb_sil_abs;
             let sb_shape = (1.0 - 0.75 * dust_reproc_frac) * 0.18 * sb_uv
                 + dust_reproc_frac * (sb_fir * sb_sil_abs + sb_pah);
             let l_host_bol = 1.4 * m_star;
@@ -1893,10 +1999,11 @@ mod tests {
                 * (-((l / 1.8).powf(1.8))).exp()
                 * (-0.65 * torus_tau_los * k_l).exp()
                 * igm;
-            let agn_hot =
-                (0.35 + 0.65 * cos_i) * 0.0012 * modified_blackbody_nu(l, 1050.0, 0.2);
-            let agn_warm = 0.032 * modified_blackbody_nu(l, 310.0, 0.6);
-            let agn_cool = 0.55 * modified_blackbody_nu(l, 110.0, 1.2);
+            let agn_hot = (0.35 + 0.65 * cos_i)
+                * 0.25
+                * normalized_modified_blackbody_nu(l, 1050.0, 0.2);
+            let agn_warm = 0.30 * normalized_modified_blackbody_nu(l, 310.0, 0.6);
+            let agn_cool = 0.45 * normalized_modified_blackbody_nu(l, 110.0, 1.2);
             let sil_profile = (-0.5 * ((l - 9.7) / 1.30).powi(2)).exp();
             let agn_sil_factor = if cos_i > 0.55 {
                 1.0 + 0.35 * (cos_i - 0.55) * sil_profile
@@ -1905,15 +2012,18 @@ mod tests {
             };
             let agn_shape = 0.14 * agn_disk + (agn_hot + agn_warm + agn_cool) * agn_sil_factor;
             let break_4000 = if l < 0.40 { 0.22 } else { 1.0 };
+            let host_tau_eff = 0.22 * tau_v * (0.6 + 0.4 * sin_i);
+            let host_dust_frac = (-(-host_tau_eff).exp_m1()).clamp(0.0, 1.0);
             let host_stellar = break_4000
                 * (l / 1.6).powf(1.35)
                 * (-1.15 * (l / 1.6)).exp()
-                * (-0.22 * tau_v * (0.6 + 0.4 * sin_i) * k_l).exp()
+                * (-host_tau_eff * k_l).exp()
                 * igm;
-            let t_cir = 21.0 + 4.5 * (1.0 + z).powf(0.15).min(1.5);
-            let host_cirrus =
-                1.65 * modified_blackbody_nu(l, t_cir, 2.0) + 0.045 * pah_emission_template(l);
-            let cirrus_shape = 0.42 * host_stellar + 0.35 * host_cirrus;
+            let t_cir_raw = 21.0 + 4.5 * (1.0 + z).powf(0.15).min(1.5);
+            let t_cir = dust_temp_with_cmb_floor(t_cir_raw, z, 2.0);
+            let host_cirrus = 0.95 * normalized_modified_blackbody_nu(l, t_cir, 2.0)
+                + (0.05 / PAH_INTEGRAL_NORM) * pah_emission_template(l);
+            let cirrus_shape = 0.42 * host_stellar + host_dust_frac * host_cirrus;
             let norm_scale = sed_norm_scale(z, dl_mpc);
             let sb_ujy = (l_sb_bol * norm_scale * sb_shape).clamp(1.0e-9, 1.0e12);
             let agn_ujy = (l_agn_bol * norm_scale * agn_shape).clamp(0.0, 1.0e12);
@@ -1945,5 +2055,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave79e_cmb_floor_prevents_sub_cmb_dust_at_high_z() {
+        // da Cunha et al. (2013): dust cannot cool below T_CMB(z) = 2.7255 * (1 + z) K
+        for &z in &[9.5_f64, 11.4, 15.0] {
+            let t_cmb = 2.7255 * (1.0 + z);
+            let t_cir_raw = 21.0 + 4.5 * (1.0 + z).powf(0.15).min(1.5);
+            let t_cir = dust_temp_with_cmb_floor(t_cir_raw, z, 2.0);
+            assert!(
+                t_cir > t_cmb,
+                "at z={z}, cirrus T_dust ({t_cir:.2} K) must exceed T_CMB ({t_cmb:.2} K)"
+            );
+        }
+        assert!((dust_temp_with_cmb_floor(25.0, 0.0, 2.0) - 25.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn wave79e_normalized_mbb_conserves_unit_bolometric_integral_and_tau_energy_balance() {
+        // Verify int_0^inf normalized_modified_blackbody_nu(nu; T, beta) d(nu / nu_ref) == 1
+        // independent of T and beta.
+        let n = 4000usize;
+        let lmin = 0.5_f64.ln();
+        let lmax = 20_000.0_f64.ln();
+        let dl = (lmax - lmin) / (n as f64);
+        for &(t_k, beta) in &[(25.0, 2.0), (45.0, 1.8), (110.0, 1.2), (310.0, 0.6)] {
+            let mut integral = 0.0;
+            for i in 0..=n {
+                let lam = (lmin + (i as f64) * dl).exp();
+                let w = if i == 0 || i == n { 0.5 } else { 1.0 };
+                // d(nu / nu_ref) = (30 / lam) d(ln lam)
+                integral += w * normalized_modified_blackbody_nu(lam, t_k, beta) * (30.0 / lam) * dl;
+            }
+            assert!(
+                (integral - 1.0).abs() < 2.0e-3,
+                "normalized MBB integral at T={t_k} K, beta={beta} should be 1.0, got {integral:.6}"
+            );
+        }
+
+        // Verify host cirrus FIR emission increases monotonically with tau_v (dust energy balance)
+        let p_low = SmartModelParams {
+            tau_v: 0.05,
+            inclination_deg: 0.0,
+            ..Default::default()
+        };
+        let p_high = SmartModelParams {
+            tau_v: 5.0,
+            ..p_low
+        };
+        let dl_mpc = luminosity_distance_mpc(0.5);
+        let cir_low = evaluate_rt_sed_components_ujy(100.0, 0.5, dl_mpc, &p_low).3;
+        let cir_high = evaluate_rt_sed_components_ujy(100.0, 0.5, dl_mpc, &p_high).3;
+        assert!(
+            cir_high > cir_low * 10.0,
+            "host cirrus 100 um flux should scale with absorbed fraction 1 - exp(-host_tau_eff): low={cir_low}, high={cir_high}"
+        );
+        // Check low-tau_v (0.05, face-on) uses exact ~0.66% absorbed fraction without a 2% floor
+        let p_mid = SmartModelParams {
+            tau_v: 0.2,
+            ..p_low
+        };
+        let cir_mid = evaluate_rt_sed_components_ujy(100.0, 0.5, dl_mpc, &p_mid).3;
+        let ratio_mid_low = cir_mid / cir_low;
+        assert!(
+            ratio_mid_low > 3.5,
+            "cirrus flux at tau_v=0.2 vs 0.05 (face-on) should scale ~4x without floor clamp, got ratio={ratio_mid_low:.3}"
+        );
+    }
+
+    #[test]
+    fn wave79e_madau95_igm_uses_absorber_redshift_z_abs() {
+        // Madau (1995, Eqs. 15-16): between Ly-beta (0.1026 um) and Ly-alpha (0.1216 um),
+        // shorter rest wavelengths probe lower absorber redshifts z_abs, giving higher transmission.
+        let z = 4.0;
+        let t_105 = igm_transmission(0.105, z);
+        let t_118 = igm_transmission(0.118, z);
+        let z_abs_105 = (0.105 / 0.1216) * (1.0 + z) - 1.0;
+        let expected_105 = (-0.0036 * (1.0 + z_abs_105).powf(3.46)).exp();
+        assert!((t_105 - expected_105).abs() < 1e-12);
+        assert!(
+            t_105 > t_118,
+            "Madau (1995) Ly-alpha forest must not be flat: T(0.105)={t_105} should exceed T(0.118)={t_118}"
+        );
+    }
+
+    #[test]
+    fn wave79e_public_helpers_guard_non_finite_and_zero_dl() {
+        assert_eq!(luminosity_distance_mpc(f64::INFINITY), 0.0);
+        assert_eq!(luminosity_distance_mpc(f64::NAN), 0.0);
+        let p = SmartModelParams {
+            f_agn: 0.0,
+            ..Default::default()
+        };
+        let (tot, sb, agn, cir) = evaluate_rt_sed_components_ujy(10.0, 0.0, 0.0, &p);
+        assert!(tot.is_finite() && sb.is_finite() && agn.is_finite() && cir.is_finite());
+        let nan_out = evaluate_rt_sed_components_ujy(f64::NAN, 1.0, 100.0, &p);
+        assert_eq!(nan_out, (0.0, 0.0, 0.0, 0.0));
     }
 }
