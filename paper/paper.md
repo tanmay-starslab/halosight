@@ -29,15 +29,21 @@ Modern cosmological and astrophysical hydrodynamic simulations resolve baryonic 
 
 # Statement of Need
 
-Astrophysicists analyzing simulated cosmic gas currently rely on a fragmented ecosystem of specialized packages, each excelling in a distinct domain:
+Comparing multi-million-cell cosmological hydrodynamic simulations against quasar absorption-line spectroscopy, integral-field emission maps, and multi-messenger observations remains a major bottleneck in galaxy-evolution research. In typical workflows, interactive 3D sightline placement, ionization-fraction lookup, Voigt profile synthesis, Bayesian photoionization inference, and publication-grade visualization are decoupled across separate batch scripts and compiled C/Cython/HDF5/MPI dependency stacks. As a result, investigators lose the live spatial connection between individual velocity components in a 1D absorption spectrum and the 3D multiphase gas structures along the line of sight that produced them, and reproducing end-to-end analyses across heterogeneous laptops and HPC clusters requires substantial environment maintenance.
+
+HaloSight addresses this gap by unifying interactive 3D volumetric exploration and quantitative multi-messenger astrophysical modeling inside a single compiled binary architecture with zero Python C-extension friction. Because the entire numerical kernel (`cgs-core`) compiles as pure Rust with `rayon` thread-level parallelism and streams binary payloads to a zero-framework TypeScript/WebGL2/WebGPU client, researchers can cast arbitrary 3D Voronoi sightlines through multi-million-cell halos in milliseconds, brush velocity channels or temperature-density phase regions interactively in 3D, run Bayesian photoionization inference and nested-sampling model comparisons in seconds, and export publication-ready ApJ LaTeX tables, FITS products, and IVOA Virtual Observatory artifacts from one reproducible session.
+
+# State of the Field
+
+Astrophysicists analyzing simulated cosmic gas currently rely on a mature but fragmented ecosystem of specialized packages, each excelling in a distinct domain:
 
 - **Simulation I/O and synthetic sightlines:** `yt` [@Turk2011], `Trident` [@Hummels2017], and `SALSA` [@Boyd2023] provide mature Python frameworks for loading adaptive-mesh, smoothed-particle, and moving-mesh snapshots and generating synthetic UV/optical absorption spectra. However, batch Python workflows introduce substantial latency during exploratory 3D sightline placement and require managing compiled C/Cython/HDF5/MPI dependency stacks across heterogeneous HPC and laptop environments.
 - **3D and 2D visualization:** General-purpose volume renderers such as `ParaView` [@Ahrens2005] lack domain-specific ionization tables, atomic line lists, and cosmological coordinate awareness, while astronomical viewers such as `CARTA` [@Comrie2021] and `GlueViz` [@Beaumont2015] target observational image cubes or tabular cross-filtering rather than real-time unstructured Voronoi ray-casting coupled to radiative-transfer synthesis.
 - **Spectral fitting and Bayesian inference:** Standalone absorption-line fitters such as `VPFIT` [@Carswell2014] and nested-sampling visualizers such as `anesthetic` [@Handley2019] operate downstream on extracted 1D spectra or pre-computed MCMC chains, severing the live spatial link between individual velocity components in an absorption profile and the 3D gas parcels along the sightline that produced them.
 
-HaloSight addresses this gap by unifying interactive 3D volumetric exploration and quantitative multi-messenger astrophysical modeling inside a single compiled binary architecture with zero Python C-extension friction. Because the entire numerical kernel (`cgs-core`) compiles as pure Rust with `rayon` thread-level parallelism and streams binary payloads to a zero-framework TypeScript/WebGL2/WebGPU client, researchers can cast arbitrary 3D Voronoi sightlines through multi-million-cell halos in milliseconds, brush velocity channels or temperature-density phase regions interactively in 3D, run Bayesian photoionization inference and nested-sampling model comparisons in seconds, and export publication-ready ApJ LaTeX tables, FITS products, and IVOA Virtual Observatory artifacts from one reproducible session.
+HaloSight complements rather than replaces this ecosystem: it provides an interactive, zero-C-dependency Rust/WebGL2 workbench for real-time 3D-to-1D exploration while interoperating directly with community codes through 46 Dual-Engine Astronomy Toolkits, IVOA VOTable/SAMP messaging, Arrow IPC columnar catalogs, and reproducible Python script export.
 
-# Architecture and Key Scientific Capabilities
+# Software Architecture and Features
 
 ## Four-Tier Pure-Rust and WebGL2/Tauri Architecture
 
@@ -91,6 +97,10 @@ Table 1 summarizes the verified quantitative accuracy and performance metrics pr
 | 63-Bit Morton Culling & KD-Tree | `cgs_core::{io::brick_index,raycast}` | `98.4%` culled / `61.0x` NN speedup | `> 95%`, `> 5x`, exact NN | PASS |
 
 In addition to unit-level physics accuracy, release-mode workstation benchmarks (`cargo build --release --workspace`, LTO `thin`, 8 CPU cores) against a 2,028,706-cell TNG50-1 HDF5 cutout demonstrate `1.01 ms` SALSA Voronoi ray-casting (512 samples), `58.06 ms` 16-ion FP64 Weideman Voigt synthesis (501 velocity pixels), `33.5 ms` native Voronoi super-resolution preview rendering, and `< 1 ms` repeat SSD cache hits, enabling responsive interactive exploration of cosmological datasets on standard laptops and remote HPC workstations alike.
+
+# Research Impact
+
+HaloSight enables reproducible, cross-simulation astrophysical analysis across the full baryonic scale ladder, from protoplanetary disks and molecular clouds to circumgalactic, intracluster, and intergalactic gas. By pairing a deterministic, pure-Rust compute kernel with 901 curated objects spanning 11 major simulation suites and 46 Dual-Engine Astronomy Toolkits, researchers can benchmark physical diagnostics—such as CGM metal budgets, sightline covering fractions, Bayesian photoionization posteriors, FRB Macquart dispersion relations, and Lyman-$\alpha$ escape fractions—consistently across AREPO, GIZMO, Gadget, Enzo, RAMSES, SWIFT, and Athena++ outputs without re-implementing I/O or radiative-transfer boilerplate. Furthermore, SHA-256-fingerprinted `.cgsproj.json` project bundles, headless `cgs-cli` pipelines, the zero-dependency `cgs_client` Python SDK, and 10 Guided Science Workflows lower the barrier for both graduate-level astrophysics education and open, verifiable publication workflows archived with persistent Zenodo DOIs.
 
 # Acknowledgements
 
