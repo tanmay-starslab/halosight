@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -62,10 +66,13 @@ jobs:
           cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install dependencies
-        run: python -m pip install numpy h5py pytest "yt>=4.3,<5"
+        run: python -m pip install numpy h5py matplotlib pytest "yt>=4.3,<5"
 
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
+
+      - name: Astro-3DGS Moment-Conservation Sanity Gate
+        run: python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 
   ui:
     name: Vite TypeScript Build
@@ -96,6 +103,19 @@ jobs:
       - name: Audit UI and README invariants
         working-directory: .
         run: python3 scripts/audit_ui_invariants.py
+
+      - name: Verify offline docs-site zero-CDN invariant
+        working-directory: .
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("docs-site/index.html")
+          assert p.is_file(), "docs-site/index.html missing"
+          html = p.read_text(encoding="utf-8")
+          matches = re.findall(r"""<(?:script|link)\b[^>]*\b(?:src|href)=["']https?://""", html, re.IGNORECASE)
+          assert not matches, f"External CDN references found in docs-site/index.html: {matches}"
+          print("OK: docs-site/index.html exists and has zero external CDN references")
+          PY
 
   tauri:
     name: Tauri Desktop Check & Tests
