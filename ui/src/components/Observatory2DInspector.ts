@@ -165,6 +165,12 @@ export interface Map2DDescriptor {
   chMax?: number;
   /** Optional 2D projection axis ('xy' | 'xz' | 'yz') for snapshot-derived 2D maps. */
   projectionAxis?: 'xy' | 'xz' | 'yz';
+  /** Optional `yt`-style volume render mode when derived from a 3D simulation volume cube. */
+  volumeMode?: 'column' | 'density_weighted' | 'slice' | 'max';
+  /** Optional slice voxel index along the LOS axis when `volumeMode === 'slice'`. */
+  sliceIndex?: number;
+  /** Optional honest provenance label (e.g. `Volume 256^3 Projection`, `Volume 256^3 Slice`). */
+  volumeProvenance?: string;
   /** Optional PV extraction source: 'ifu' (default), 'snapshot' (3D GasSnapshot), or 'none' (2D FITS without velocity axis). */
   pvSource?: 'ifu' | 'snapshot' | 'none';
   /** Optional backend query metadata for snapshot-derived PV extraction parity with /api/maps/render. */

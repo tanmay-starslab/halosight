@@ -108,6 +108,16 @@ describe('ExternalToolkitSpec registry', () => {
       assert.ok(spec.bibtex.includes('@'), `BibTeX missing @ entry for "${id}"`);
       assert.ok(spec.nativeEngineLabel.trim().length > 0);
       assert.ok(spec.externalCodeName.trim().length > 0);
+      assert.ok(spec.upstreamPackage.trim().length > 0, `Missing upstreamPackage for "${id}"`);
+      assert.ok(spec.upstreamImportProbe.trim().length > 0, `Missing upstreamImportProbe for "${id}"`);
+      assert.ok(spec.minUpstreamVersion.trim().length > 0, `Missing minUpstreamVersion for "${id}"`);
+      assert.ok(
+        Array.isArray(spec.supportedInputExtensions) && spec.supportedInputExtensions.length > 0,
+        `Missing supportedInputExtensions for "${id}"`,
+      );
+      for (const ext of spec.supportedInputExtensions) {
+        assert.ok(ext.startsWith('.') && ext.length >= 3, `Invalid extension "${ext}" for "${id}"`);
+      }
       assert.ok(spec.installCmd.trim().length > 0);
       assert.ok(spec.canonicalDeckFilename.trim().length > 0);
       assert.equal(spec.supportsPopout, true);
@@ -209,6 +219,10 @@ describe('ExternalToolkitSpec registry', () => {
         bibtex: `@article{Author2025Tk${i}, title={Toolkit ${i}}}`,
         nativeEngineLabel: `Instant Rust Engine ${i}`,
         externalCodeName: `ExternalCode ${i}`,
+        upstreamPackage: `astro-toolkit-${i}`,
+        upstreamImportProbe: `astro_toolkit_${i}`,
+        minUpstreamVersion: '1.0.0',
+        supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
         installCmd: `pip install astro-toolkit-${i}`,
         canonicalDeckFilename: `toolkit_${i}.in`,
         supportsPopout: true,

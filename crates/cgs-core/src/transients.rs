@@ -31,6 +31,7 @@
 use crate::snapshot::GasSnapshot;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 // ============================================================================
@@ -62,6 +63,27 @@ pub const EPS_NI56_CGS: f64 = 3.90e10; // erg g^-1 s^-1
 pub const EPS_CO56_CGS: f64 = 6.78e9; // erg g^-1 s^-1
 const ARNETT_BETA: f64 = 13.8;
 const KAPPA_GAMMA_CGS: f64 = 0.027; // cm^2 g^-1 for 56Co gamma-rays
+
+// Hoisted reciprocal & combined physical constants for hot inner loops
+const H_OVER_K_CGS: f64 = H_PLANCK_CGS / K_BOLTZ_CGS;
+const TWO_H_OVER_C2_CGS: f64 = (2.0 * H_PLANCK_CGS) / (C_CGS * C_CGS);
+const INV_FOUR_PI_SIGMA_SB: f64 = 1.0 / (4.0 * PI * SIGMA_SB_CGS);
+const INV_TAU_NI56_DAYS: f64 = 1.0 / TAU_NI56_DAYS;
+const INV_TAU_CO56_DAYS: f64 = 1.0 / TAU_CO56_DAYS;
+const CO56_DECAY_FACTOR: f64 = TAU_CO56_DAYS / (TAU_CO56_DAYS - TAU_NI56_DAYS);
+const EPS_CO56_SCALED_CGS: f64 = EPS_CO56_CGS * CO56_DECAY_FACTOR;
+const INV_PI: f64 = 1.0 / PI;
+const INV_L_SUN_BOL_CGS: f64 = 1.0 / 3.828e33;
+/// Rest-frame (z = 0) effective frequencies [Hz] for Rubin LSST u, g, r, i, z, y and Ks bands.
+const TRANSIENT_BAND_NU0_HZ: [f64; 7] = [
+    C_CGS / (3671.0 * 1.0e-8),
+    C_CGS / (4827.0 * 1.0e-8),
+    C_CGS / (6223.0 * 1.0e-8),
+    C_CGS / (7546.0 * 1.0e-8),
+    C_CGS / (8691.0 * 1.0e-8),
+    C_CGS / (9712.0 * 1.0e-8),
+    C_CGS / (21590.0 * 1.0e-8),
+];
 
 /// Sedov-Taylor dimensionless similarity constant for gamma = 5/3.
 pub const SEDOV_XI0: f64 = 1.15167;
@@ -164,16 +186,21 @@ pub fn planck_b_nu_cgs_transient(nu_hz: f64, temp_k: f64) -> f64 {
     if nu_hz <= 0.0 || temp_k <= 1.0 {
         return 0.0;
     }
-    let x = (H_PLANCK_CGS * nu_hz) / (K_BOLTZ_CGS * temp_k);
+    planck_b_nu_inv_t(nu_hz, H_OVER_K_CGS / temp_k)
+}
+
+#[inline]
+fn planck_b_nu_inv_t(nu_hz: f64, h_over_kt: f64) -> f64 {
+    let x = h_over_kt * nu_hz;
     if x > 700.0 {
         return 0.0;
     }
     let denom = if x < 1e-5 {
-        x + 0.5 * x * x
+        x * (1.0 + 0.5 * x)
     } else {
         x.exp_m1()
     };
-    (2.0 * H_PLANCK_CGS * nu_hz.powi(3)) / (C_CGS * C_CGS * denom)
+    (TWO_H_OVER_C2_CGS * (nu_hz * nu_hz * nu_hz)) / denom
 }
 
 /// Specific flux density $f_\nu$ [erg s^-1 cm^-2 Hz^-1] at observed wavelength $\lambda_{\rm obs}$ [A]
@@ -190,12 +217,37 @@ pub fn blackbody_fnu_cgs(
     if l_bol_erg_s <= 0.0 || t_eff_k <= 10.0 || lambda_obs_a <= 0.0 || d_l_mpc <= 0.0 {
         return 0.0;
     }
-    let r_ph_sq = l_bol_erg_s / (4.0 * PI * SIGMA_SB_CGS * t_eff_k.powi(4));
-    let nu_obs = C_CGS / (lambda_obs_a * 1.0e-8);
-    let nu_rest = nu_obs * (1.0 + z);
-    let b_nu = planck_b_nu_cgs_transient(nu_rest, t_eff_k);
+    let t2 = t_eff_k * t_eff_k;
+    let r_ph_sq = l_bol_erg_s * INV_FOUR_PI_SIGMA_SB / (t2 * t2);
+    let one_plus_z = 1.0 + z;
+    let nu_rest = (C_CGS / (lambda_obs_a * 1.0e-8)) * one_plus_z;
+    let b_nu = planck_b_nu_inv_t(nu_rest, H_OVER_K_CGS / t_eff_k);
     let d_l_cm = d_l_mpc * MPC_CM;
-    (1.0 + z) * PI * b_nu * r_ph_sq / (d_l_cm * d_l_cm)
+    one_plus_z * PI * b_nu * r_ph_sq / (d_l_cm * d_l_cm)
+}
+
+#[inline]
+fn band_rest_frequencies_hz(z: f64) -> [f64; 7] {
+    let one_plus_z = 1.0 + z;
+    [
+        TRANSIENT_BAND_NU0_HZ[0] * one_plus_z,
+        TRANSIENT_BAND_NU0_HZ[1] * one_plus_z,
+        TRANSIENT_BAND_NU0_HZ[2] * one_plus_z,
+        TRANSIENT_BAND_NU0_HZ[3] * one_plus_z,
+        TRANSIENT_BAND_NU0_HZ[4] * one_plus_z,
+        TRANSIENT_BAND_NU0_HZ[5] * one_plus_z,
+        TRANSIENT_BAND_NU0_HZ[6] * one_plus_z,
+    ]
+}
+
+#[inline]
+fn bb_geom_prefactor(l_bol_erg_s: f64, t_eff_k: f64, one_plus_z_pi_over_dl2: f64) -> f64 {
+    if l_bol_erg_s <= 0.0 || t_eff_k <= 10.0 {
+        return 0.0;
+    }
+    let t2 = t_eff_k * t_eff_k;
+    let r_ph_sq = l_bol_erg_s * INV_FOUR_PI_SIGMA_SB / (t2 * t2);
+    one_plus_z_pi_over_dl2 * r_ph_sq
 }
 
 /// Convert specific flux $f_\nu$ [erg s^-1 cm^-2 Hz^-1] to AB magnitude (capped cleanly at 38.0).
@@ -613,10 +665,9 @@ pub fn radioactive_ni56_co56_lum_erg_s(t_days: f64, m_ni_msun: f64) -> f64 {
         return 0.0;
     }
     let t = t_days.max(0.0);
-    let e_ni = (-t / TAU_NI56_DAYS).exp();
-    let e_co = (-t / TAU_CO56_DAYS).exp();
-    let co_factor = TAU_CO56_DAYS / (TAU_CO56_DAYS - TAU_NI56_DAYS);
-    let eps_tot = EPS_NI56_CGS * e_ni + EPS_CO56_CGS * co_factor * (e_co - e_ni);
+    let e_ni = (-t * INV_TAU_NI56_DAYS).exp();
+    let e_co = (-t * INV_TAU_CO56_DAYS).exp();
+    let eps_tot = EPS_NI56_CGS * e_ni + EPS_CO56_SCALED_CGS * (e_co - e_ni);
     (m_ni_msun * MSUN_G * eps_tot).max(0.0)
 }
 
@@ -634,54 +685,57 @@ where
     if t_days <= 0.0 || tau_m_days <= 0.0 {
         return 0.0;
     }
-    let inv_tau2 = 1.0 / (tau_m_days * tau_m_days);
+    let tau2 = tau_m_days * tau_m_days;
+    let inv_tau2 = 1.0 / tau2;
     let t2 = t_days * t_days;
 
     if t_days <= 3.0 * tau_m_days {
         // Substitute t' = t * w^2, dt' = 2 * t * w dw => (2 t' / tau_m^2) dt' = (4 t^2 / tau_m^2) w^3 dw
         // At w = 0, w^3 * (t w^2)^(-1.3) ~ w^0.4 -> 0 smoothly!
-        let n = 96usize;
-        let h = 1.0 / (n as f64);
-        let coeff = 4.0 * t2 * inv_tau2;
+        const N: usize = 96;
+        const H: f64 = 1.0 / (N as f64);
+        let coeff = (4.0 * t2 * inv_tau2) * (H / 3.0);
         let mut s = 0.0;
-        for i in 1..=n {
-            let w = (i as f64) * h;
-            let tp = t_days * w * w;
+        for i in 1..=N {
+            let w = (i as f64) * H;
+            let w2 = w * w;
+            let tp = t_days * w2;
             let exponent = (tp * tp - t2) * inv_tau2;
-            let val = coeff * w * w * w * exponent.exp() * heat_fn(tp);
-            let weight = if i == n {
+            let val = (w2 * w) * exponent.exp() * heat_fn(tp);
+            let weight = if i == N {
                 1.0
-            } else if i % 2 == 1 {
+            } else if i & 1 == 1 {
                 4.0
             } else {
                 2.0
             };
             s += weight * val;
         }
-        (s * (h / 3.0)).max(0.0)
+        (s * coeff).max(0.0)
     } else {
         // Only t' where (t^2 - t'^2)/tau_m^2 <= 36 contributes (e^-36 < 2.3e-16)
-        let t_lo = (t2 - 36.0 * tau_m_days * tau_m_days).max(0.0).sqrt();
-        let n = 96usize;
-        let h = (t_days - t_lo) / (n as f64);
+        let t_lo = (t2 - 36.0 * tau2).max(0.0).sqrt();
+        const N: usize = 96;
+        let h = (t_days - t_lo) * (1.0 / (N as f64));
+        let coeff = (2.0 * inv_tau2) * (h / 3.0);
         let mut s = 0.0;
-        for i in 0..=n {
+        for i in 0..=N {
             let tp = t_lo + (i as f64) * h;
             if tp <= 0.0 {
                 continue;
             }
             let exponent = (tp * tp - t2) * inv_tau2;
-            let val = (2.0 * tp * inv_tau2) * exponent.exp() * heat_fn(tp);
-            let weight = if i == 0 || i == n {
+            let val = tp * exponent.exp() * heat_fn(tp);
+            let weight = if i == 0 || i == N {
                 1.0
-            } else if i % 2 == 1 {
+            } else if i & 1 == 1 {
                 4.0
             } else {
                 2.0
             };
             s += weight * val;
         }
-        (s * (h / 3.0)).max(0.0)
+        (s * coeff).max(0.0)
     }
 }
 
@@ -711,29 +765,38 @@ pub fn popov_sn_iip_plateau(
     m_ni_msun: f64,
 ) -> (f64, f64) {
     let e = e_kin_51.clamp(0.1, 20.0);
-    let m10 = (m_ej_msun.clamp(3.0, 40.0)) / 10.0;
-    let r500 = (r0_rsun.clamp(50.0, 2000.0)) / 500.0;
-    let k34 = (kappa_cgs.clamp(0.1, 0.6)) / 0.34;
+    let m10 = (m_ej_msun.clamp(3.0, 40.0)) * 0.1;
+    let r500 = (r0_rsun.clamp(50.0, 2000.0)) * (1.0 / 500.0);
+    let k34 = (kappa_cgs.clamp(0.1, 0.6)) * (1.0 / 0.34);
     let t_ion_ratio: f64 = 5500.0 / 5040.0;
 
-    let l_p = 1.64e42
-        * e.powf(5.0 / 6.0)
-        * m10.powf(-0.5)
-        * r500.powf(2.0 / 3.0)
-        * k34.powf(-1.0 / 3.0)
-        * t_ion_ratio.powf(4.0 / 3.0);
+    let e_1_6 = e.cbrt().sqrt();
+    let e_sqrt = e.sqrt();
+    let m10_sqrt = m10.sqrt();
+    let r500_1_6 = r500.cbrt().sqrt();
+    let r500_1_3 = r500_1_6 * r500_1_6;
+    let k34_1_6 = k34.cbrt().sqrt();
+    let k34_1_3 = k34_1_6 * k34_1_6;
+    let t_ion_2_3 = {
+        let c = t_ion_ratio.cbrt();
+        c * c
+    };
 
-    let t_p0 = 99.0
-        * e.powf(-1.0 / 6.0)
-        * m10.powf(0.5)
-        * r500.powf(1.0 / 6.0)
-        * k34.powf(1.0 / 6.0)
-        * t_ion_ratio.powf(-2.0 / 3.0);
+    // e^(5/6) = e / e^(1/6), r500^(2/3) = (r500^(1/3))^2, t_ion^(4/3) = (t_ion^(2/3))^2
+    let l_p = 1.64e42
+        * (e / e_1_6)
+        * (1.0 / m10_sqrt)
+        * (r500_1_3 * r500_1_3)
+        * (1.0 / k34_1_3)
+        * (t_ion_2_3 * t_ion_2_3);
+
+    let t_p0 = 99.0 * (1.0 / e_1_6) * m10_sqrt * r500_1_6 * k34_1_6 * (1.0 / t_ion_2_3);
 
     // Kasen & Woosley (2009) 56Ni heating extension of recombination plateau
-    let ni_boost =
-        (1.0 + 0.35 * (m_ni_msun.max(0.0) / 0.06) * e.powf(-0.5) * m10.powf(0.5) * r500.powf(-1.0))
-            .powf(1.0 / 6.0);
+    let ni_boost = (1.0
+        + 0.35 * (m_ni_msun.max(0.0) * (1.0 / 0.06)) * (m10_sqrt / (e_sqrt * r500)))
+        .cbrt()
+        .sqrt();
     (l_p, t_p0 * ni_boost)
 }
 
@@ -745,23 +808,73 @@ pub fn popov_sn_iip_plateau(
 #[inline]
 pub fn kilonova_r_process_eps_cgs(t_days: f64) -> f64 {
     let t_s = (t_days * DAY_S).max(1.0);
-    let arg = (t_s - 1.3) / 0.11;
-    let bracket = (0.5 - arg.atan() / PI).max(1e-18);
+    let arg = (t_s - 1.3) * (1.0 / 0.11);
+    let bracket = (0.5 - arg.atan() * INV_PI).max(1e-18);
     4.0e18 * bracket.powf(1.3)
+}
+
+#[derive(Clone, Copy)]
+struct KilonovaThermalCoeffs {
+    a: f64,
+    two_b: f64,
+}
+
+impl KilonovaThermalCoeffs {
+    #[inline]
+    fn new(m_ej_msun: f64, v_c: f64) -> Self {
+        let inv_v = 0.1 / v_c.max(0.03);
+        let density_scale = ((m_ej_msun * 100.0).clamp(0.2, 20.0)) * (inv_v * inv_v);
+        let a = 0.56 / density_scale.sqrt().sqrt();
+        let b = 0.17 / density_scale.powf(0.35);
+        Self { a, two_b: 2.0 * b }
+    }
+
+    #[inline]
+    fn eval(self, t_days: f64) -> f64 {
+        let t = t_days.max(0.02);
+        let x = self.two_b * t.powf(0.74);
+        let term = if x < 1e-6 { 1.0 } else { x.ln_1p() / x };
+        (0.36 * ((-self.a * t).exp() + term)).clamp(0.04, 0.85)
+    }
 }
 
 /// Barnes et al. (2016) / Metzger (2019) thermalization efficiency $f_{\rm th}(t)$.
 #[inline]
 pub fn kilonova_thermalization_eff(t_days: f64, m_ej_msun: f64, v_c: f64) -> f64 {
-    let t = t_days.max(0.02);
-    // Scale baseline Barnes+16 coefficients gently with ejecta density (~ M / v^3)
-    let density_scale = ((m_ej_msun / 0.01).clamp(0.2, 20.0)) * ((0.1 / v_c.max(0.03)).powi(2));
-    let a = 0.56 / density_scale.powf(0.25);
-    let b = 0.17 / density_scale.powf(0.35);
-    let d = 0.74;
-    let x = 2.0 * b * t.powf(d);
-    let term = if x < 1e-6 { 1.0 } else { (1.0 + x).ln() / x };
-    (0.36 * ((-a * t).exp() + term)).clamp(0.04, 0.85)
+    KilonovaThermalCoeffs::new(m_ej_msun, v_c).eval(t_days)
+}
+
+#[inline]
+fn kilonova_component_state_cached(
+    t_days: f64,
+    v_cms: f64,
+    tau_m_days: f64,
+    m_g: f64,
+    th: KilonovaThermalCoeffs,
+    t_lo: f64,
+) -> (f64, f64, f64) {
+    let l_bol = m_g
+        * arnett_diffusion_lum_erg_s(t_days, tau_m_days, |tp| {
+            kilonova_r_process_eps_cgs(tp) * th.eval(tp)
+        });
+    let r_exp = v_cms * (t_days.max(0.02) * DAY_S);
+    let t_exp = if l_bol > 0.0 && r_exp > 0.0 {
+        (l_bol * INV_FOUR_PI_SIGMA_SB / (r_exp * r_exp)).sqrt().sqrt()
+    } else {
+        t_lo
+    };
+    let t_eff = if t_exp.is_finite() {
+        t_exp.clamp(t_lo, 3.5e4)
+    } else {
+        t_lo
+    };
+    let r_ph = if l_bol > 0.0 {
+        let t2 = t_eff * t_eff;
+        (l_bol * INV_FOUR_PI_SIGMA_SB / (t2 * t2)).sqrt()
+    } else {
+        r_exp
+    };
+    (l_bol, t_eff, r_ph)
 }
 
 /// Single-component Metzger (2019) kilonova diffusion luminosity [erg/s], photospheric temperature [K],
@@ -776,31 +889,13 @@ pub fn kilonova_component_state(
     let v_cms = v_c.clamp(0.03, 0.55) * C_CGS;
     let tau_m_days = arnett_tau_m_days(m_ej_msun, v_cms, kappa_cgs);
     let m_g = m_ej_msun.max(1e-4) * MSUN_G;
-    let l_bol = arnett_diffusion_lum_erg_s(t_days, tau_m_days, |tp| {
-        m_g * kilonova_r_process_eps_cgs(tp) * kilonova_thermalization_eff(tp, m_ej_msun, v_c)
-    });
-    let r_exp = v_cms * (t_days.max(0.02) * DAY_S);
+    let th = KilonovaThermalCoeffs::new(m_ej_msun, v_c);
     let t_lo = if t_floor_k.is_finite() {
         t_floor_k.clamp(100.0, 3.5e4)
     } else {
         1500.0
     };
-    let t_exp = if l_bol > 0.0 && r_exp > 0.0 {
-        (l_bol / (4.0 * PI * SIGMA_SB_CGS * r_exp * r_exp)).powf(0.25)
-    } else {
-        t_lo
-    };
-    let t_eff = if t_exp.is_finite() {
-        t_exp.clamp(t_lo, 3.5e4)
-    } else {
-        t_lo
-    };
-    let r_ph = if l_bol > 0.0 {
-        (l_bol / (4.0 * PI * SIGMA_SB_CGS * t_eff.powi(4))).sqrt()
-    } else {
-        r_exp
-    };
-    (l_bol, t_eff, r_ph)
+    kilonova_component_state_cached(t_days, v_cms, tau_m_days, m_g, th, t_lo)
 }
 
 // ============================================================================
@@ -834,9 +929,9 @@ pub fn schwarzschild_radius_cm(m_bh_msun: f64) -> f64 {
 ///
 /// For $M_\star = 1\,M_\odot$, $R_\star = 1\,R_\odot$: $M_{\rm Hills} = 1.143\times 10^8\,M_\odot$.
 pub fn tde_hills_mass_schwarzschild_msun(m_star_msun: f64, r_star_rsun: f64) -> f64 {
-    let r_s_sun = 2.0 * G_CGS * MSUN_G / (C_CGS * C_CGS);
-    let ratio = (r_star_rsun * RSUN_CM) / (r_s_sun * m_star_msun.max(0.05).cbrt());
-    ratio.powf(1.5)
+    const R_S_SUN: f64 = 2.0 * G_CGS * MSUN_G / (C_CGS * C_CGS);
+    let ratio = (r_star_rsun * RSUN_CM) / (R_S_SUN * m_star_msun.max(0.05).cbrt());
+    ratio * ratio.sqrt()
 }
 
 /// Relativistic Kerr prograde Hills capture mass $M_{\rm Hills}(R_\star, M_\star, a_\star)$ [$M_\odot$].
@@ -850,7 +945,7 @@ pub fn tde_hills_mass_kerr_msun(m_star_msun: f64, r_star_rsun: f64, bh_spin: f64
     // plus prograde Kerr tidal tensor enhancement (Kesden 2012, Fig. 4)
     let r_plus_over_rs = 0.5 * (1.0 + (1.0 - a * a).sqrt());
     let tidal_tensor_boost = 1.0 + 1.28 * a * a;
-    m_schw * r_plus_over_rs.powf(-1.5) * tidal_tensor_boost
+    m_schw * tidal_tensor_boost / (r_plus_over_rs * r_plus_over_rs.sqrt())
 }
 
 /// Fallback timescale $t_{\rm fb}$ [days] for the most tightly bound stellar debris (Rees 1988).
@@ -914,25 +1009,29 @@ pub fn compute_tde_diagnostics(
     let mut fallback_curve = Vec::with_capacity(90);
     let t_min = (0.15 * t_fb_days).max(1.0);
     let t_max = (18.0 * t_fb_days).max(365.0);
-    for i in 0..90 {
-        let frac = (i as f64) / 89.0;
-        let t_d = t_min * (t_max / t_min).powf(frac);
-        let u = t_d / t_fb_days;
+    let t_step = (t_max / t_min).powf(1.0 / 89.0);
+    let inv_t_fb = 1.0 / t_fb_days;
+    let inv_l_edd = 1.0 / l_edd;
+    let mdot_to_l_fb = if is_direct_capture_kerr {
+        0.0
+    } else {
+        eta * (MSUN_G / YR_S) * C_CGS * C_CGS
+    };
+    let mut t_d = t_min;
+    for _ in 0..90 {
+        let u = t_d * inv_t_fb;
         let shape = if u < 1.0 {
             u.powf(2.2) * (1.1 * (1.0 - u * u)).exp().min(1.0)
         } else {
-            u.powf(-5.0 / 3.0)
+            let u_cbrt = u.cbrt();
+            1.0 / (u * u_cbrt * u_cbrt)
         };
         let mdot_t = mdot_peak * shape;
-        let l_fb = if is_direct_capture_kerr {
-            0.0
-        } else {
-            eta * (mdot_t * MSUN_G / YR_S) * C_CGS * C_CGS
-        };
+        let l_fb = mdot_t * mdot_to_l_fb;
         let l_cap = if l_fb <= 0.0 {
             0.0
         } else if l_fb > l_edd {
-            l_edd * (1.0 + (l_fb / l_edd).ln())
+            l_edd * (1.0 + (l_fb * inv_l_edd).ln())
         } else {
             l_fb
         };
@@ -943,6 +1042,7 @@ pub fn compute_tde_diagnostics(
             l_edd_erg_s: l_edd,
             mdot_msun_yr: mdot_t,
         });
+        t_d *= t_step;
     }
 
     TdeDiagnostics {
@@ -990,13 +1090,35 @@ fn evaluate_kilonova_curve(
     times_days: &[f64],
 ) -> Vec<LightcurvePoint> {
     let mut pts = Vec::with_capacity(times_days.len());
+
+    // Hoist per-component parameters & thermalization coefficients across all epochs & 96-pt quadratures
+    let v_b_cms = p.v_blue.clamp(0.03, 0.55) * C_CGS;
+    let tau_b = arnett_tau_m_days(p.m_blue, v_b_cms, p.k_blue);
+    let m_b_g = p.m_blue.max(1e-4) * MSUN_G;
+    let th_b = KilonovaThermalCoeffs::new(p.m_blue, p.v_blue);
+
+    let v_r_cms = p.v_red.clamp(0.03, 0.55) * C_CGS;
+    let tau_r = arnett_tau_m_days(p.m_red, v_r_cms, p.k_red);
+    let m_r_g = p.m_red.max(1e-4) * MSUN_G;
+    let th_r = KilonovaThermalCoeffs::new(p.m_red, p.v_red);
+
+    let m_b_in_g = p.m_blue * MSUN_G;
+    let m_r_in_g = p.m_red * MSUN_G;
+    let nu_rest = band_rest_frequencies_hz(z);
+    let d_l_cm = d_l_mpc * MPC_CM;
+    let one_plus_z_pi_over_dl2 = if d_l_mpc > 0.0 {
+        (1.0 + z) * PI / (d_l_cm * d_l_cm)
+    } else {
+        0.0
+    };
+
     for &t_d in times_days {
         let (l_b, t_b, r_b) =
-            kilonova_component_state(t_d, p.m_blue, p.v_blue, p.k_blue, 3500.0);
-        let (l_r, t_r, r_r) = kilonova_component_state(t_d, p.m_red, p.v_red, p.k_red, 2100.0);
+            kilonova_component_state_cached(t_d, v_b_cms, tau_b, m_b_g, th_b, 3500.0);
+        let (l_r, t_r, r_r) =
+            kilonova_component_state_cached(t_d, v_r_cms, tau_r, m_r_g, th_r, 2100.0);
         let l_tot = l_b + l_r;
-        let l_in = (p.m_blue * MSUN_G * kilonova_thermalization_eff(t_d, p.m_blue, p.v_blue)
-            + p.m_red * MSUN_G * kilonova_thermalization_eff(t_d, p.m_red, p.v_red))
+        let l_in = (m_b_in_g * th_b.eval(t_d) + m_r_in_g * th_r.eval(t_d))
             * kilonova_r_process_eps_cgs(t_d);
         let t_eff = if l_tot > 0.0 {
             (l_b * t_b + l_r * t_r) / l_tot
@@ -1005,20 +1127,28 @@ fn evaluate_kilonova_curve(
         };
         let r_ph = (r_b * r_b + r_r * r_r).sqrt();
 
-        let band_mag = |lam_a: f64| -> f64 {
-            let f_b = blackbody_fnu_cgs(l_b, t_b, lam_a, z, d_l_mpc);
-            let f_r = blackbody_fnu_cgs(l_r, t_r, lam_a, z, d_l_mpc);
-            fnu_to_ab_mag_capped(f_b + f_r)
-        };
-        let mag_u = band_mag(3671.0);
-        let mag_g = band_mag(4827.0);
-        let mag_r = band_mag(6223.0);
-        let mag_i = band_mag(7546.0);
-        let mag_z = band_mag(8691.0);
-        let mag_y = band_mag(9712.0);
-        let mag_ks = band_mag(21590.0);
+        let geom_b = bb_geom_prefactor(l_b, t_b, one_plus_z_pi_over_dl2);
+        let geom_r = bb_geom_prefactor(l_r, t_r, one_plus_z_pi_over_dl2);
+        let h_kt_b = if geom_b > 0.0 { H_OVER_K_CGS / t_b } else { 0.0 };
+        let h_kt_r = if geom_r > 0.0 { H_OVER_K_CGS / t_r } else { 0.0 };
+
+        let mut mags = [38.0_f64; 7];
+        for k in 0..7 {
+            let nu = nu_rest[k];
+            let f_b = if geom_b > 0.0 {
+                geom_b * planck_b_nu_inv_t(nu, h_kt_b)
+            } else {
+                0.0
+            };
+            let f_r = if geom_r > 0.0 {
+                geom_r * planck_b_nu_inv_t(nu, h_kt_r)
+            } else {
+                0.0
+            };
+            mags[k] = fnu_to_ab_mag_capped(f_b + f_r);
+        }
         let m_bol_abs = if l_tot > 0.0 {
-            4.74 - 2.5 * (l_tot / 3.828e33).log10()
+            4.74 - 2.5 * (l_tot * INV_L_SUN_BOL_CGS).log10()
         } else {
             10.0
         };
@@ -1032,15 +1162,15 @@ fn evaluate_kilonova_curve(
             t_eff_k: t_eff,
             r_ph_cm: r_ph,
             m_bol_abs,
-            mag_u,
-            mag_g,
-            mag_r,
-            mag_i,
-            mag_z,
-            mag_y,
-            mag_ks,
-            color_g_minus_r: mag_g - mag_r,
-            color_g_minus_ks: mag_g - mag_ks,
+            mag_u: mags[0],
+            mag_g: mags[1],
+            mag_r: mags[2],
+            mag_i: mags[3],
+            mag_z: mags[4],
+            mag_y: mags[5],
+            mag_ks: mags[6],
+            color_g_minus_r: mags[1] - mags[2],
+            color_g_minus_ks: mags[1] - mags[6],
         });
     }
     pts
@@ -1094,9 +1224,11 @@ pub fn compute_kilonova_diagnostics(
     let tau_red = arnett_tau_m_days(mr, vr * C_CGS, kr);
 
     let mut times = Vec::with_capacity(96);
-    for i in 0..96 {
-        let f = (i as f64) / 95.0;
-        times.push(0.25 * (20.0 / 0.25_f64).powf(f));
+    let kn_t_step = (20.0 / 0.25_f64).powf(1.0 / 95.0);
+    let mut t_cur = 0.25_f64;
+    for _ in 0..96 {
+        times.push(t_cur);
+        t_cur *= kn_t_step;
     }
     let kn_params = KilonovaParams {
         m_blue: mb,
@@ -1297,6 +1429,11 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
     let t_gamma_days = gamma_ray_trapping_days(m_ej, v_ej_cms);
     let mut plateau_days: Option<f64> = None;
 
+    let nu_rest_bands = band_rest_frequencies_hz(z);
+    let d_l_cm = d_l_mpc * MPC_CM;
+    let one_plus_z_pi_over_dl2 = (1.0 + z) * PI / (d_l_cm * d_l_cm);
+    let inv_n_minus_1 = 1.0 / ((n_pts - 1) as f64);
+
     let lightcurve: Vec<LightcurvePoint> = match req.kind {
         TransientKind::SnIa | TransientKind::SnIbc => {
             let t_max = 140.0_f64;
@@ -1307,31 +1444,52 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
             } else {
                 4800.0
             };
+            let r0_cm = r0_rsun * RSUN_CM;
+            let v_ej_day_cm = v_ej_cms * DAY_S;
+            let m_ni_g = m_ni * MSUN_G;
             for i in 0..n_pts {
-                let frac = (i as f64) / ((n_pts - 1) as f64);
+                let frac = (i as f64) * inv_n_minus_1;
                 // Dense sampling near peak, smooth out to 140 d
                 let t_d = t_min + (t_max - t_min) * frac.powf(1.35);
                 let l_in = radioactive_ni56_co56_lum_erg_s(t_d, m_ni);
-                let l_diff = arnett_diffusion_lum_erg_s(t_d, tau_diff_days, |tp| {
-                    radioactive_ni56_co56_lum_erg_s(tp, m_ni)
-                });
-                let trap = 1.0 - (-(t_gamma_days / t_d).powi(2)).exp();
+                let l_diff = if m_ni > 0.0 {
+                    m_ni_g
+                        * arnett_diffusion_lum_erg_s(t_d, tau_diff_days, |tp| {
+                            let t = tp.max(0.0);
+                            let e_ni = (-t * INV_TAU_NI56_DAYS).exp();
+                            let e_co = (-t * INV_TAU_CO56_DAYS).exp();
+                            (EPS_NI56_CGS * e_ni + EPS_CO56_SCALED_CGS * (e_co - e_ni)).max(0.0)
+                        })
+                } else {
+                    0.0
+                };
+                let tr = t_gamma_days / t_d;
+                let trap = 1.0 - (-(tr * tr)).exp();
                 // 3.5% positron kinetic energy from 56Co remains trapped at late times
                 let f_dep = trap + 0.035 * (1.0 - trap);
                 let l_bol = l_diff * f_dep;
-                let r_exp = r0_rsun * RSUN_CM + v_ej_cms * (t_d * DAY_S);
+                let r_exp = r0_cm + v_ej_day_cm * t_d;
                 let t_exp = if l_bol > 0.0 {
-                    (l_bol / (4.0 * PI * SIGMA_SB_CGS * r_exp * r_exp)).powf(0.25)
+                    (l_bol * INV_FOUR_PI_SIGMA_SB / (r_exp * r_exp)).sqrt().sqrt()
                 } else {
                     t_floor
                 };
                 let t_eff = t_exp.clamp(t_floor, 2.2e4);
                 let r_ph = if l_bol > 0.0 {
-                    (l_bol / (4.0 * PI * SIGMA_SB_CGS * t_eff.powi(4))).sqrt()
+                    let t2 = t_eff * t_eff;
+                    (l_bol * INV_FOUR_PI_SIGMA_SB / (t2 * t2)).sqrt()
                 } else {
                     r_exp
                 };
-                pts.push(make_single_bb_point(t_d, l_bol, l_in, t_eff, r_ph, z, d_l_mpc));
+                pts.push(make_single_bb_point(
+                    t_d,
+                    l_bol,
+                    l_in,
+                    t_eff,
+                    r_ph,
+                    &nu_rest_bands,
+                    one_plus_z_pi_over_dl2,
+                ));
             }
             pts
         }
@@ -1342,30 +1500,42 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
             let t_min = 0.5_f64;
             let mut pts = Vec::with_capacity(n_pts);
             for i in 0..n_pts {
-                let frac = (i as f64) / ((n_pts - 1) as f64);
+                let frac = (i as f64) * inv_n_minus_1;
                 let t_d = t_min + (t_max - t_min) * frac.powf(1.25);
                 // Early shock cooling + Popov recombination plateau + smooth drop to 56Co tail
-                let shock_cool = 1.0 + 1.6 * (-t_d / 6.5).exp();
-                let rise = 1.0 - (-t_d / 2.2).exp();
-                let drop = 1.0 / (1.0 + ((t_d - t_p) / 6.0).exp());
+                let shock_cool = 1.0 + 1.6 * (-t_d * (1.0 / 6.5)).exp();
+                let rise = 1.0 - (-t_d * (1.0 / 2.2)).exp();
+                let drop = 1.0 / (1.0 + ((t_d - t_p) * (1.0 / 6.0)).exp());
                 let l_plateau_t = l_p * rise * shock_cool * drop;
                 let l_rad = radioactive_ni56_co56_lum_erg_s(t_d, m_ni);
                 // Massive H envelope traps >95% of 56Co gamma-rays through 250 d
-                let l_tail = l_rad * (1.0 - drop) * (1.0 - (-(280.0 / t_d).powi(2)).exp()).max(0.05);
+                let tr = 280.0 / t_d;
+                let l_tail = l_rad * (1.0 - drop) * (1.0 - (-(tr * tr)).exp()).max(0.05);
                 let l_bol = (l_plateau_t + l_tail).max(1e38);
                 // Effective temperature cools from ~18,000 K (shock breakout/cooling) to ~5,600 K plateau
-                let t_eff = (5550.0 + 13500.0 * (-t_d / 9.5).exp()) * drop
+                let t_eff = (5550.0 + 13500.0 * (-t_d * (1.0 / 9.5)).exp()) * drop
                     + 4600.0 * (1.0 - drop);
-                let r_ph = (l_bol / (4.0 * PI * SIGMA_SB_CGS * t_eff.powi(4))).sqrt();
-                pts.push(make_single_bb_point(t_d, l_bol, l_rad, t_eff, r_ph, z, d_l_mpc));
+                let t2 = t_eff * t_eff;
+                let r_ph = (l_bol * INV_FOUR_PI_SIGMA_SB / (t2 * t2)).sqrt();
+                pts.push(make_single_bb_point(
+                    t_d,
+                    l_bol,
+                    l_rad,
+                    t_eff,
+                    r_ph,
+                    &nu_rest_bands,
+                    one_plus_z_pi_over_dl2,
+                ));
             }
             pts
         }
         TransientKind::Kilonova => {
             let mut times = Vec::with_capacity(n_pts);
-            for i in 0..n_pts {
-                let frac = (i as f64) / ((n_pts - 1) as f64);
-                times.push(0.25 * (20.0 / 0.25_f64).powf(frac));
+            let t_step = (20.0 / 0.25_f64).powf(inv_n_minus_1);
+            let mut t_cur = 0.25_f64;
+            for _ in 0..n_pts {
+                times.push(t_cur);
+                t_cur *= t_step;
             }
             let kn_params = KilonovaParams {
                 m_blue,
@@ -1379,34 +1549,47 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
         }
         TransientKind::Tde => {
             let t_fb = tde.t_fallback_days;
+            let inv_t_fb = 1.0 / t_fb;
+            let inv_2t_fb = 0.5 * inv_t_fb;
+            let inv_l_edd = 1.0 / tde.l_edd_erg_s;
             let t_min = (0.12 * t_fb).max(1.0);
             let t_max = (10.0 * t_fb).clamp(180.0, 900.0);
             let mut pts = Vec::with_capacity(n_pts);
             for i in 0..n_pts {
-                let frac = (i as f64) / ((n_pts - 1) as f64);
+                let frac = (i as f64) * inv_n_minus_1;
                 let t_d = t_min + (t_max - t_min) * frac.powf(1.35);
-                let u = t_d / t_fb;
+                let u = t_d * inv_t_fb;
                 let shape = if u < 1.0 {
                     u.powf(2.2) * (1.1 * (1.0 - u * u)).exp().min(1.0)
                 } else {
-                    u.powf(-5.0 / 3.0)
+                    let u_cbrt = u.cbrt();
+                    1.0 / (u * u_cbrt * u_cbrt)
                 };
                 let l_fb = tde.l_fb_peak_erg_s * shape;
                 let l_bol = if l_fb <= 0.0 {
                     0.0
                 } else if l_fb > tde.l_edd_erg_s {
-                    tde.l_edd_erg_s * (1.0 + (l_fb / tde.l_edd_erg_s).ln())
+                    tde.l_edd_erg_s * (1.0 + (l_fb * inv_l_edd).ln())
                 } else {
                     l_fb
                 };
                 // Mild optical/UV cooling as flare evolves
-                let t_eff = tde.t_bb_k * (1.0 + 0.12 * (-t_d / (2.0 * t_fb)).exp());
+                let t_eff = tde.t_bb_k * (1.0 + 0.12 * (-t_d * inv_2t_fb).exp());
                 let r_ph = if l_bol > 0.0 {
-                    (l_bol / (4.0 * PI * SIGMA_SB_CGS * t_eff.powi(4))).sqrt()
+                    let t2 = t_eff * t_eff;
+                    (l_bol * INV_FOUR_PI_SIGMA_SB / (t2 * t2)).sqrt()
                 } else {
                     tde.r_tidal_cm
                 };
-                pts.push(make_single_bb_point(t_d, l_bol, l_fb, t_eff, r_ph, z, d_l_mpc));
+                pts.push(make_single_bb_point(
+                    t_d,
+                    l_bol,
+                    l_fb,
+                    t_eff,
+                    r_ph,
+                    &nu_rest_bands,
+                    one_plus_z_pi_over_dl2,
+                ));
             }
             pts
         }
@@ -1488,25 +1671,26 @@ pub fn compute_transient_lightcurve(req: &TransientLightcurveRequest) -> Transie
     }
 }
 
+#[inline]
 fn make_single_bb_point(
     t_days: f64,
     l_bol: f64,
     l_input: f64,
     t_eff: f64,
     r_ph: f64,
-    z: f64,
-    d_l_mpc: f64,
+    nu_rest_bands: &[f64; 7],
+    one_plus_z_pi_over_dl2: f64,
 ) -> LightcurvePoint {
-    let bm = |lam: f64| fnu_to_ab_mag_capped(blackbody_fnu_cgs(l_bol, t_eff, lam, z, d_l_mpc));
-    let mag_u = bm(3671.0);
-    let mag_g = bm(4827.0);
-    let mag_r = bm(6223.0);
-    let mag_i = bm(7546.0);
-    let mag_z = bm(8691.0);
-    let mag_y = bm(9712.0);
-    let mag_ks = bm(21590.0);
+    let geom = bb_geom_prefactor(l_bol, t_eff, one_plus_z_pi_over_dl2);
+    let mut mags = [38.0_f64; 7];
+    if geom > 0.0 {
+        let h_kt = H_OVER_K_CGS / t_eff;
+        for k in 0..7 {
+            mags[k] = fnu_to_ab_mag_capped(geom * planck_b_nu_inv_t(nu_rest_bands[k], h_kt));
+        }
+    }
     let m_bol_abs = if l_bol > 0.0 {
-        4.74 - 2.5 * (l_bol / 3.828e33).log10()
+        4.74 - 2.5 * (l_bol * INV_L_SUN_BOL_CGS).log10()
     } else {
         10.0
     };
@@ -1519,15 +1703,15 @@ fn make_single_bb_point(
         t_eff_k: t_eff,
         r_ph_cm: r_ph,
         m_bol_abs,
-        mag_u,
-        mag_g,
-        mag_r,
-        mag_i,
-        mag_z,
-        mag_y,
-        mag_ks,
-        color_g_minus_r: mag_g - mag_r,
-        color_g_minus_ks: mag_g - mag_ks,
+        mag_u: mags[0],
+        mag_g: mags[1],
+        mag_r: mags[2],
+        mag_i: mags[3],
+        mag_z: mags[4],
+        mag_y: mags[5],
+        mag_ks: mags[6],
+        color_g_minus_r: mags[1] - mags[2],
+        color_g_minus_ks: mags[1] - mags[6],
     }
 }
 
@@ -1835,43 +2019,59 @@ pub fn compute_snr_feedback(
     let t_max = (t_merge_yr * 2.5).max(t_sf_yr * 40.0);
 
     let mut evolution = Vec::with_capacity(n_pts);
-    for i in 0..n_pts {
-        let frac = (i as f64) / ((n_pts - 1) as f64);
-        let t_yr = t_min * (t_max / t_min).powf(frac);
+    let t_step = (t_max / t_min).powf(1.0 / ((n_pts - 1) as f64));
+    let inv_t_st = 1.0 / t_st_yr;
+    let inv_t_sf = 1.0 / t_sf_yr;
+    let inv_t_merge = 1.0 / t_merge_yr;
+    let e_th_st = 0.717 * e_sn_51;
+    let e_th_merge = e_th_st * (t_merge_yr * inv_t_sf).powf(-4.0 / 7.0);
+    let v_ej_pc_per_yr = (v_ej_cms * YR_S) / PC_CM;
+    let sedov_r_prefactor = (SEDOV_XI0 / PC_CM) * (e_erg / rho0).powf(0.2);
+    let pc_over_yr_kms = PC_CM / (YR_S * KMS_TO_CMS);
+    let m_sw_coeff = (4.0 / 3.0) * PI * rho0 * (PC_CM * PC_CM * PC_CM) / MSUN_G;
+    let t_shock_coeff = (3.0 / 16.0) * (0.62 * M_PROTON_CGS / K_BOLTZ_CGS) * (KMS_TO_CMS * KMS_TO_CMS);
+    let c_s_floor = c_s_kms * 0.25;
+
+    let mut t_yr = t_min;
+    for _ in 0..n_pts {
         let (r_pc, v_kms, p_r, e_th_51, phase) = if t_yr < t_st_yr {
             // Free expansion
-            let r_cm = v_ej_cms * (t_yr * YR_S);
-            let frac_st = (t_yr / t_st_yr).clamp(0.0, 1.0);
-            let e_th = 0.717 * e_sn_51 * frac_st.powf(1.5);
-            (r_cm / PC_CM, v_ej_kms, p_init, e_th, "Free Expansion")
+            let frac_st = (t_yr * inv_t_st).clamp(0.0, 1.0);
+            let e_th = e_th_st * frac_st * frac_st.sqrt();
+            (v_ej_pc_per_yr * t_yr, v_ej_kms, p_init, e_th, "Free Expansion")
         } else if t_yr < t_sf_yr {
             // Exact Sedov-Taylor (R ~ t^(2/5))
-            let r_pc = sedov_taylor_radius_pc(t_yr, e_sn_51, n_h);
-            let v_kms = (0.4 * r_pc * PC_CM / (t_yr * YR_S)) / KMS_TO_CMS;
-            let p_r = p_init + (p_sf - p_init) * ((t_yr / t_sf_yr).powf(0.6));
-            (r_pc, v_kms, p_r, 0.717 * e_sn_51, "Sedov-Taylor")
+            let t_s = (t_yr.max(1e-4)) * YR_S;
+            let r_pc = sedov_r_prefactor * t_s.powf(0.4);
+            let v_kms = 0.4 * r_pc * pc_over_yr_kms / t_yr;
+            let p_r = p_init + (p_sf - p_init) * (t_yr * inv_t_sf).powf(0.6);
+            (r_pc, v_kms, p_r, e_th_st, "Sedov-Taylor")
         } else if t_yr < t_merge_yr {
             // Pressure-Driven Snowplow (R ~ t^(2/7)): adiabatic γ=5/3 interior has
             // V ~ R^3 ~ u^(6/7), P ~ R^-5 ~ u^(-10/7), so E_th = (3/2) P V ~ R^-2 ~ u^(-4/7).
-            let u = t_yr / t_sf_yr;
-            let r_pc = r_sf_pc * u.powf(2.0 / 7.0);
-            let v_kms = ((2.0 / 7.0) * r_pc * PC_CM / (t_yr * YR_S)) / KMS_TO_CMS;
-            let p_r = p_sf + (p_term - p_sf) * (1.0 - u.powf(-3.0 / 7.0));
-            let e_th = 0.717 * e_sn_51 * u.powf(-4.0 / 7.0);
+            let u = t_yr * inv_t_sf;
+            let u_1_7 = u.powf(1.0 / 7.0);
+            let u_2_7 = u_1_7 * u_1_7;
+            let inv_u_1_7 = 1.0 / u_1_7;
+            let inv_u_2_7 = inv_u_1_7 * inv_u_1_7;
+            let r_pc = r_sf_pc * u_2_7;
+            let v_kms = (2.0 / 7.0) * r_pc * pc_over_yr_kms / t_yr;
+            let p_r = p_sf + (p_term - p_sf) * (1.0 - inv_u_2_7 * inv_u_1_7);
+            let e_th = e_th_st * (inv_u_2_7 * inv_u_2_7);
             (r_pc, v_kms, p_r, e_th, "Pressure-Driven Snowplow")
         } else {
             // Momentum-Conserving Snowplow / Merged into ISM
-            let u_m = t_yr / t_merge_yr;
-            let r_pc = r_merge_pc * u_m.powf(0.25);
-            let v_kms = (c_s_kms * u_m.powf(-0.75)).max(c_s_kms * 0.25);
-            let e_th = 0.717 * e_sn_51 * (t_merge_yr / t_sf_yr).powf(-4.0 / 7.0) * u_m.powf(-1.5);
+            let u_m = t_yr * inv_t_merge;
+            let u_m_sqrt = u_m.sqrt();
+            let u_m_q = u_m_sqrt.sqrt();
+            let r_pc = r_merge_pc * u_m_q;
+            let v_kms = (c_s_kms / (u_m_sqrt * u_m_q)).max(c_s_floor);
+            let e_th = e_th_merge / (u_m * u_m_sqrt);
             (r_pc, v_kms, p_term, e_th, "ISM Fade / MCS")
         };
 
-        let m_sw = (4.0 / 3.0) * PI * rho0 * (r_pc * PC_CM).powi(3) / MSUN_G;
-        let t_shock_k =
-            ((3.0 / 16.0) * (0.62 * M_PROTON_CGS / K_BOLTZ_CGS) * (v_kms * KMS_TO_CMS).powi(2))
-                .clamp(100.0, 1.0e9);
+        let m_sw = m_sw_coeff * (r_pc * r_pc * r_pc);
+        let t_shock_k = (t_shock_coeff * (v_kms * v_kms)).clamp(100.0, 1.0e9);
 
         evolution.push(SnrEvolutionPoint {
             time_yr: t_yr,
@@ -1883,23 +2083,33 @@ pub fn compute_snr_feedback(
             e_thermal_51: e_th_51,
             phase: phase.into(),
         });
+        t_yr *= t_step;
     }
 
     // Density sweep n_H in [1e-3, 1e4] cm^-3 for Kim & Ostriker (2015) scaling curve
     let mut density_scaling = Vec::with_capacity(56);
-    for i in 0..56 {
-        let log_n = -3.0 + 7.0 * (i as f64) / 55.0;
-        let nh_i = 10.0_f64.powf(log_n);
-        let t_sf_1 = snr_shell_formation_time_yr(e_sn_51, nh_i, 1.0);
-        let r_sf_1 = sedov_taylor_radius_pc(t_sf_1, e_sn_51, nh_i);
+    let e_clamped = e_sn_51.max(0.01);
+    let p_term_e = KO15_P_TERM_FIDUCIAL_MSUN_KMS * e_clamped.powf(16.0 / 17.0);
+    let z01_fac = 0.1_f64.powf(-0.14);
+    let z2_fac = 2.0_f64.powf(-0.14);
+    let t_sf_e = 4.4e4 * e_clamped.powf(0.22);
+    let sedov_e_fac = (SEDOV_XI0 / PC_CM) * (e_clamped * ERG_PER_E51 / (1.4 * M_PROTON_CGS)).powf(0.2);
+    let nh_step = 10.0_f64.powf(7.0 / 55.0);
+    let mut nh_i = 1.0e-3_f64;
+    for _ in 0..56 {
+        let nh_clamped = nh_i.max(1e-5);
+        let t_sf_1 = t_sf_e * nh_clamped.powf(-0.55);
+        let r_sf_1 = sedov_e_fac * nh_clamped.powf(-0.2) * (t_sf_1.max(1e-4) * YR_S).powf(0.4);
+        let p_term_z1 = p_term_e * nh_clamped.powf(-0.17);
         density_scaling.push(SnrDensityScalingPoint {
             n_h_cm3: nh_i,
-            p_term_z01_msun_kms: kim_ostriker_p_term_msun_kms(e_sn_51, nh_i, 0.1),
-            p_term_z1_msun_kms: kim_ostriker_p_term_msun_kms(e_sn_51, nh_i, 1.0),
-            p_term_z2_msun_kms: kim_ostriker_p_term_msun_kms(e_sn_51, nh_i, 2.0),
+            p_term_z01_msun_kms: p_term_z1 * z01_fac,
+            p_term_z1_msun_kms: p_term_z1,
+            p_term_z2_msun_kms: p_term_z1 * z2_fac,
             r_sf_z1_pc: r_sf_1,
-            t_sf_z1_kyr: t_sf_1 / 1.0e3,
+            t_sf_z1_kyr: t_sf_1 * 1.0e-3,
         });
+        nh_i *= nh_step;
     }
 
     SnrFeedbackResult {
@@ -2201,18 +2411,20 @@ pub fn get_transients_benchmarks() -> TransientsBenchmarksBundle {
 // ============================================================================
 
 pub fn format_transients_csv(lc: &TransientLightcurveResult, snr: &SnrFeedbackResult) -> String {
-    let mut out = String::with_capacity(6144);
+    let mut out = String::with_capacity(256 + lc.lightcurve.len() * 112);
     out.push_str("# Cosmic Gas Studio Wave 57B Time-Domain Multi-Messenger Transient Export\n");
-    out.push_str(&format!(
-        "# Transient={}, z={:.4}, D_L_Mpc={:.2}, L_peak_erg_s={:.3e}, t_peak_d={:.2}, p_term_Msun_kms={:.3e}\n",
+    let _ = writeln!(
+        out,
+        "# Transient={}, z={:.4}, D_L_Mpc={:.2}, L_peak_erg_s={:.3e}, t_peak_d={:.2}, p_term_Msun_kms={:.3e}",
         lc.kind_id, lc.redshift, lc.distance_mpc, lc.l_peak_erg_s, lc.t_peak_days, snr.p_term_msun_kms
-    ));
+    );
     out.push_str(
         "time_days,l_bol_erg_s,l_input_erg_s,t_eff_k,r_ph_cm,mag_u,mag_g,mag_r,mag_i,mag_z,mag_y,mag_ks,g_minus_ks\n",
     );
     for p in &lc.lightcurve {
-        out.push_str(&format!(
-            "{:.4},{:.4e},{:.4e},{:.1},{:.3e},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}\n",
+        let _ = writeln!(
+            out,
+            "{:.4},{:.4e},{:.4e},{:.1},{:.3e},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
             p.time_days,
             p.l_bol_erg_s,
             p.l_input_erg_s,
@@ -2226,7 +2438,7 @@ pub fn format_transients_csv(lc: &TransientLightcurveResult, snr: &SnrFeedbackRe
             p.mag_y,
             p.mag_ks,
             p.color_g_minus_ks
-        ));
+        );
     }
     out
 }
@@ -2630,5 +2842,86 @@ mod tests {
         // Linear scaling with BH mass: M87* (~6.5e9 Msun -> ~1.92e15 cm)
         let rs_1e6_cm = schwarzschild_radius_cm(1.0e6);
         assert!(((rs_1e6_cm / rs_sun_cm) - 1.0e6).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn wave92b_transients_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. Popov (1993) + Kasen & Woosley (2009) plateau parity vs powf reference
+        let (e, m_ej, r0, kap, m_ni) = (1.4_f64, 12.5_f64, 650.0_f64, 0.34_f64, 0.075_f64);
+        let (lp, tp) = popov_sn_iip_plateau(e, m_ej, r0, kap, m_ni);
+        let m10 = m_ej / 10.0;
+        let r500 = r0 / 500.0;
+        let k34 = kap / 0.34;
+        let t_ion: f64 = 5500.0 / 5040.0;
+        let lp_ref = 1.64e42
+            * e.powf(5.0 / 6.0)
+            * m10.powf(-0.5)
+            * r500.powf(2.0 / 3.0)
+            * k34.powf(-1.0 / 3.0)
+            * t_ion.powf(4.0 / 3.0);
+        let tp_ref = 99.0
+            * e.powf(-1.0 / 6.0)
+            * m10.powf(0.5)
+            * r500.powf(1.0 / 6.0)
+            * k34.powf(1.0 / 6.0)
+            * t_ion.powf(-2.0 / 3.0)
+            * (1.0 + 0.35 * (m_ni / 0.06) * e.powf(-0.5) * m10.powf(0.5) * r500.powf(-1.0))
+                .powf(1.0 / 6.0);
+        assert!(rel(lp, lp_ref) <= 1e-12, "Popov L_p drift: {}", rel(lp, lp_ref));
+        assert!(rel(tp, tp_ref) <= 1e-12, "Popov t_p drift: {}", rel(tp, tp_ref));
+
+        // 2. Hills mass (Schwarzschild & Kerr) parity
+        let m_schw = tde_hills_mass_schwarzschild_msun(1.2, 1.15);
+        let r_s_sun = 2.0 * G_CGS * MSUN_G / (C_CGS * C_CGS);
+        let ratio = (1.15 * RSUN_CM) / (r_s_sun * 1.2_f64.cbrt());
+        assert!(rel(m_schw, ratio.powf(1.5)) <= 1e-12);
+        let m_kerr = tde_hills_mass_kerr_msun(1.2, 1.15, 0.9);
+        let r_plus = 0.5 * (1.0 + (1.0 - 0.81_f64).sqrt());
+        let m_kerr_ref = m_schw * r_plus.powf(-1.5) * (1.0 + 1.28 * 0.81);
+        assert!(rel(m_kerr, m_kerr_ref) <= 1e-12);
+
+        // 3. Kilonova curve + blackbody photometry parity against uncached blackbody_fnu_cgs
+        let lc_kn = compute_transient_lightcurve(&TransientLightcurveRequest {
+            kind: TransientKind::Kilonova,
+            n_points: Some(48),
+            ..Default::default()
+        });
+        let mid = &lc_kn.lightcurve[24];
+        let (l_b, t_b, _) = kilonova_component_state(
+            mid.time_days,
+            lc_kn.kilonova.m_blue_msun,
+            lc_kn.kilonova.v_blue_c,
+            lc_kn.kilonova.kappa_blue_cgs,
+            3500.0,
+        );
+        let (l_r, t_r, _) = kilonova_component_state(
+            mid.time_days,
+            lc_kn.kilonova.m_red_msun,
+            lc_kn.kilonova.v_red_c,
+            lc_kn.kilonova.kappa_red_cgs,
+            2100.0,
+        );
+        let f_ref_r = blackbody_fnu_cgs(l_b, t_b, 6223.0, lc_kn.redshift, lc_kn.distance_mpc)
+            + blackbody_fnu_cgs(l_r, t_r, 6223.0, lc_kn.redshift, lc_kn.distance_mpc);
+        let mag_r_ref = fnu_to_ab_mag_capped(f_ref_r);
+        assert!(rel(mid.mag_r, mag_r_ref) <= 1e-12, "KN mag_r drift");
+
+        // 4. SNR density scaling parity vs direct formula
+        let snr = compute_snr_feedback(&SnrFeedbackRequest::default(), None);
+        for pt in &snr.density_scaling {
+            let p_ref = kim_ostriker_p_term_msun_kms(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let t_ref = snr_shell_formation_time_yr(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let r_ref = sedov_taylor_radius_pc(t_ref, snr.e_sn_51, pt.n_h_cm3);
+            assert!(rel(pt.p_term_z1_msun_kms, p_ref) <= 1e-12);
+            assert!(rel(pt.t_sf_z1_kyr, t_ref / 1.0e3) <= 1e-12);
+            assert!(rel(pt.r_sf_z1_pc, r_ref) <= 1e-12);
+        }
+
+        // 5. CSV exporter parity
+        let csv = format_transients_csv(&lc_kn, &snr);
+        assert!(csv.starts_with("# Cosmic Gas Studio Wave 57B"));
+        assert_eq!(csv.lines().count(), 3 + lc_kn.lightcurve.len());
     }
 }

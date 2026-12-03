@@ -1,8 +1,8 @@
 import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
-import {
+import type {
   HandsFreeBridgeController,
-  type HandsFreeConfig,
-  type IncomingHandsFreeMessage,
+  HandsFreeConfig,
+  IncomingHandsFreeMessage,
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
@@ -598,7 +598,8 @@ export class Viewport3D {
   private renderStudioPanel: RenderStudioPanel | null = null;
   private renderStudioPlaceholderEl: HTMLElement | null = null;
   private renderStudioLoading: Promise<RenderStudioPanel | null> | null = null;
-  private handsFreeBridge: HandsFreeBridgeController;
+  private handsFreeBridge: HandsFreeBridgeController | null = null;
+  private handsFreeBridgeLoading: Promise<HandsFreeBridgeController | null> | null = null;
   private destroyed = false;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
@@ -707,16 +708,6 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
-
-    this.handsFreeBridge = new HandsFreeBridgeController({
-      postMessage: (msg) => this.post(msg),
-      onActiveChange: (active) => {
-        if (store.get().handsFree !== active) {
-          store.patch({ handsFree: active });
-        }
-      },
-    });
-    this.handsFreeBridge.mount(this.el);
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
@@ -1806,7 +1797,21 @@ export class Viewport3D {
         window.dispatchEvent(new CustomEvent('cgs:local-res-changed', { detail: { n: nextN } }));
       }
     } else if (msg.type === 'cgs-handsfree-state') {
-      this.handsFreeBridge.handleIncomingState(msg as IncomingHandsFreeMessage);
+      const incoming = msg as IncomingHandsFreeMessage;
+      if (this.handsFreeBridge) {
+        this.handsFreeBridge.handleIncomingState(incoming);
+      } else if (this.handsFreeBridgeLoading) {
+        void this.handsFreeBridgeLoading.then((bridge) => {
+          bridge?.handleIncomingState(incoming);
+        });
+      } else {
+        const hasError = typeof incoming.error === 'string' && incoming.error.trim().length > 0;
+        if (Boolean(incoming.active) || Boolean(incoming.starting) || hasError) {
+          void this.ensureHandsFreeBridge().then((bridge) => {
+            bridge?.handleIncomingState(incoming);
+          });
+        }
+      }
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
@@ -2405,20 +2410,63 @@ export class Viewport3D {
     this.setCameraPreset('reset');
   }
 
+  private ensureHandsFreeBridge(): Promise<HandsFreeBridgeController | null> {
+    if (this.handsFreeBridge) return Promise.resolve(this.handsFreeBridge);
+    if (this.handsFreeBridgeLoading) return this.handsFreeBridgeLoading;
+    this.handsFreeBridgeLoading = import('../lib/handsFreeBridge')
+      .then(({ HandsFreeBridgeController: BridgeCtor }) => {
+        if (this.destroyed) return null;
+        const bridge = new BridgeCtor({
+          postMessage: (msg) => this.post(msg),
+          onActiveChange: (active) => {
+            if (store.get().handsFree !== active) {
+              store.patch({ handsFree: active });
+            }
+          },
+        });
+        bridge.mount(this.el);
+        this.handsFreeBridge = bridge;
+        return bridge;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.handsFreeBridgeLoading = null;
+      });
+    return this.handsFreeBridgeLoading;
+  }
+
   toggleHandsFree(): void {
-    this.handsFreeBridge.toggle();
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.toggle();
+      return;
+    }
+    void this.ensureHandsFreeBridge().then((bridge) => {
+      bridge?.toggle();
+    });
   }
 
   stopHandsFree(): void {
-    this.handsFreeBridge.stop();
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.stop();
+    } else if (this.handsFreeBridgeLoading) {
+      void this.handsFreeBridgeLoading.then((bridge) => {
+        bridge?.stop();
+      });
+    }
   }
 
   recenterHandsFree(): void {
-    this.handsFreeBridge.recenter();
+    this.handsFreeBridge?.recenter();
   }
 
   setHandsFreeConfig(config: Partial<HandsFreeConfig>): void {
-    this.handsFreeBridge.updateConfig(config);
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.updateConfig(config);
+      return;
+    }
+    void this.ensureHandsFreeBridge().then((bridge) => {
+      bridge?.updateConfig(config);
+    });
   }
 
   exportSnapshotPng(): void {
@@ -2496,7 +2544,8 @@ export class Viewport3D {
     this.presetPillEl?.remove();
     this.presetPillEl = null;
     this.destroyed = true;
-    this.handsFreeBridge.dispose();
+    this.handsFreeBridge?.dispose();
+    this.handsFreeBridge = null;
     this.renderStudioPlaceholderEl?.remove();
     this.renderStudioPlaceholderEl = null;
     this.renderStudioPanel?.dispose();
