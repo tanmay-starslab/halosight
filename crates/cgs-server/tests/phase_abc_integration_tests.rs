@@ -103,7 +103,7 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
     let sample_fits = cache_dir.join("phase_abc_probe.fits");
     std::fs::write(&sample_fits, b"SIMPLE  =                    T").unwrap();
 
-    let state = AppState::new(ui_dir, cache_dir.clone());
+    let state = AppState::new(ui_dir, cache_dir.clone()).with_auth_token("");
     let app = build_router(state);
 
     // 1. Phase A1: GET /api/backends/status
@@ -303,7 +303,7 @@ async fn phase_abc_cross_stack_security_and_lifecycle_contracts() {
     let _ = std::fs::create_dir_all(&ui_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
 
-    let state = AppState::new(ui_dir, cache_dir);
+    let state = AppState::new(ui_dir, cache_dir).with_auth_token("");
     let app = build_router(state);
 
     // Path traversal guard on /api/upstream/browse
