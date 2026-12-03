@@ -1585,6 +1585,43 @@ export class Viewport3D {
         this.ignoreNextOrbitSync = true;
         store.patch({ autoOrbit: active });
       }
+    } else if (msg.type === 'cgs-overlay-state') {
+      const layerPatch: Partial<Pick<StudioState['layers'], 'virialShell' | 'sightline'>> = {};
+      const studioPatch: { showVirialSphere?: boolean; showSightlines?: boolean } = {};
+      const curLayers = store.get().layers;
+      if (typeof msg.virialShell === 'boolean') {
+        studioPatch.showVirialSphere = msg.virialShell;
+        if (curLayers.virialShell !== msg.virialShell) {
+          layerPatch.virialShell = msg.virialShell;
+        }
+      }
+      if (typeof msg.sightline === 'boolean') {
+        studioPatch.showSightlines = msg.sightline;
+        if (curLayers.sightline !== msg.sightline) {
+          layerPatch.sightline = msg.sightline;
+        }
+      }
+      if (Object.keys(studioPatch).length > 0) {
+        this.renderStudioPanel?.syncExternalState(studioPatch);
+        if (this.pendingRenderStudio) {
+          this.pendingRenderStudio = {
+            ...this.pendingRenderStudio,
+            overlays: {
+              ...this.pendingRenderStudio.overlays,
+              ...(typeof studioPatch.showVirialSphere === 'boolean'
+                ? { showVirialSphere: studioPatch.showVirialSphere }
+                : {}),
+              ...(typeof studioPatch.showSightlines === 'boolean'
+                ? { showSightlines: studioPatch.showSightlines }
+                : {}),
+            },
+          };
+        }
+      }
+      if (Object.keys(layerPatch).length > 0) {
+        this.ignoreNextLayerSync = true;
+        store.updateLayers(layerPatch);
+      }
     } else if (msg.type === 'cgs:capture-frame-result') {
       if (
         Array.isArray(msg.fieldRange) &&

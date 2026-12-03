@@ -471,4 +471,30 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
       );
     }
   });
+
+  it('forwards iframe overlay toggles (#v3-lines / #v3-guides) back to StudioStore and RenderStudioPanel', () => {
+    const unifiedSrc = readFileSync(resolve(REPO_ROOT, 'portals/unified3d/index.html'), 'utf8');
+    assert.match(
+      unifiedSrc,
+      /postToParent\(\{\s*type:\s*"cgs-overlay-state",\s*sightline:\s*linesSelect\.value !== "none"\s*\}\)/,
+      'unified3d must forward #v3-lines / #pill-overlays-toggle changes to parent via cgs-overlay-state',
+    );
+    assert.match(
+      unifiedSrc,
+      /postToParent\(\{\s*type:\s*"cgs-overlay-state",\s*virialShell:\s*Boolean\(guidesCb\.checked\)\s*\}\)/,
+      'unified3d must forward #v3-guides changes to parent via cgs-overlay-state',
+    );
+
+    const vpSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/Viewport3D.ts'), 'utf8');
+    assert.match(
+      vpSrc,
+      /msg\.type === 'cgs-overlay-state'/,
+      'Viewport3D must handle cgs-overlay-state messages from the iframe',
+    );
+    assert.match(
+      vpSrc,
+      /this\.ignoreNextLayerSync = true;\s*store\.updateLayers\(layerPatch\);/,
+      'Viewport3D must update StudioStore layers without re-emitting cgs-toggle-layer loop',
+    );
+  });
 });

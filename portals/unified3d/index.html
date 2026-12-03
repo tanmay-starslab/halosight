@@ -8732,9 +8732,15 @@ function bindViewerObservers() {
       lastNonNoneLines = linesSelect.value;
     }
     syncOverlaysRailBtn();
+    postToParent({ type: "cgs-overlay-state", sightline: linesSelect.value !== "none" });
     if (dopplerRayState.enabled) {
       rebuildDopplerRayGeometry({ triggerRender: true });
     }
+  });
+
+  const guidesCb = document.getElementById("v3-guides");
+  guidesCb?.addEventListener("change", () => {
+    postToParent({ type: "cgs-overlay-state", virialShell: Boolean(guidesCb.checked) });
   });
 
   // Close drawer cleanly if stage save popover is opened so they never collide
