@@ -223,3 +223,77 @@ def test_reproducible_script_matches_selected_workflow() -> None:
     res_hh = udw.handle_run({"engine": "halox", "workflow": "hmf", "cosmology": {"n_mass_bins": 16}})
     assert "import halox" in res_hh["reproducible_script"]
     assert "colossus" not in res_hh["reproducible_script"]
+
+
+def test_b4_phys_01_upstream_action_summarizer_positive_and_no_np_trapz() -> None:
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    # Ensure deprecated np.trapz is not used anywhere in upstream_dynamics_worker.py
+    src = (ROOT / "scripts" / "upstream_dynamics_worker.py").read_text(encoding="utf-8")
+    assert "np.trapz" not in src
+
+    # Construct a realistic eccentric + vertically oscillating orbit spanning >2 cycles
+    t = np.linspace(0.0, 2.0, 400)
+    r_cyl = 8.5 + 1.5 * np.cos(2.0 * np.pi * 3.0 * t)
+    phi_ang = 2.0 * np.pi * 2.5 * t
+    x = r_cyl * np.cos(phi_ang)
+    y = r_cyl * np.sin(phi_ang)
+    z = 0.8 * np.sin(2.0 * np.pi * 4.0 * t)
+    dt_kpc = (t[1] - t[0]) * udw.KMS_GYR_TO_KPC
+    vx = np.gradient(x, dt_kpc)
+    vy = np.gradient(y, dt_kpc)
+    vz = np.gradient(z, dt_kpc)
+    phi_pot = np.full_like(t, -1.5e5)
+
+    _, act = udw._summarize_upstream_orbit_and_actions("ecc_test", t, x, y, z, vx, vy, vz, phi_pot)
+    assert act["j_r_kpc_kms"] > 10.0, f"expected positive radial action, got {act['j_r_kpc_kms']}"
+    assert act["j_z_kpc_kms"] > 1.0, f"expected positive vertical action, got {act['j_z_kpc_kms']}"
+    assert act["omega_r_kms_kpc"] > 0.0 and act["omega_z_kms_kpc"] > 0.0
+
+
+def test_b4_phys_02_reproducible_scripts_cylindrical_galpy_and_user_potential() -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    custom_comps = [
+        {"name": "custom_disk", "kind": "miyamoto_nagai", "mass_msun": 5.5e10, "scale_a_kpc": 3.2, "scale_b_kpc": 0.35},
+        {"name": "custom_halo", "kind": "nfw", "mass_msun": 9.2e11, "scale_a_kpc": 18.0, "concentration": 11.0},
+    ]
+    ic = [{"label": "Solar", "x_kpc": -8.122, "y_kpc": 0.0, "z_kpc": 0.021, "vx_kms": 12.9, "vy_kms": 245.6, "vz_kms": 7.78}]
+
+    galpy_script = udw.build_reproducible_script("galpy", "orbit", custom_comps, ic, 1.5, 200, {})
+    assert "MWPotential2014" not in galpy_script
+    assert "custom_disk" in galpy_script
+    assert "Orbit([8.122000 * u.kpc" in galpy_script  # positive cylindrical R, never -8.122
+
+    gala_script = udw.build_reproducible_script("gala", "stream", custom_comps, ic, 1.5, 200, {}, progenitor_mass_msun=4.5e5)
+    assert "MilkyWayPotential2022" not in gala_script
+    assert "custom_halo" in gala_script
+    assert "450000" in gala_script or "4.5e+05" in gala_script
+
+    galax_script = udw.build_reproducible_script("galax", "orbit", custom_comps, ic, 1.5, 200, {})
+    assert "gp.MilkyWayPotential()" not in galax_script
+    assert "custom_disk" in galax_script
+
+
+def test_b4_phys_03_04_analytical_disk_density_and_tinker10_mdef_bias() -> None:
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    # B4-PHYS-03: Miyamoto-Nagai disk analytical midplane density must be strictly positive at all radii
+    mn_only = [{"name": "disk", "kind": "miyamoto_nagai", "mass_msun": 6.5e10, "scale_a_kpc": 3.0, "scale_b_kpc": 0.28}]
+    prof = udw._compute_potential_profile(mn_only, n_radial=24)
+    assert all(p["rho_msun_kpc3"] > 0.0 for p in prof)
+    # Exact check at R=0.3, z=0: rho = (b^2 M / 4 pi) * (a R^2 + (a+3b)(a+b)^2) / ((R^2+(a+b)^2)^2.5 * b^3)
+    rho_direct = float(udw._component_density(mn_only[0], np.array([0.3]), np.array([0.0]), np.array([0.0]))[0])
+    assert prof[0]["rho_msun_kpc3"] == pytest.approx(rho_direct, rel=1e-3)
+
+    # B4-PHYS-04: Tinker et al. (2010) bias must respond to mdef changes
+    b_200m = [r["bias"] for r in udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200m", "n_mass_bins": 16})]
+    b_200c = [r["bias"] for r in udw._compute_hmf_preview({"z": 0.0, "hmf_model": "tinker08", "mdef": "200c", "n_mass_bins": 16})]
+    assert any(abs(a - b) > 1e-3 for a, b in zip(b_200m, b_200c)), "Tinker10 bias must depend on mdef"

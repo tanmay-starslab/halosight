@@ -358,6 +358,15 @@ export function resolveDynamicsPresetRequest(
   }
 }
 
+function escapeCsvField(raw: string): string {
+  const str = String(raw ?? '');
+  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\r\n]/.test(neutralized) || neutralized !== str) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
 export function formatDynamicsResultsCsv(resp: UpstreamDynamicsRunResponse): string {
   if (resp.workflow === 'hmf' && resp.hmf.length > 0) {
     const header = 'log10_m_msun,dn_dlog10m_mpc3,sigma_m,c_200,bias';
@@ -371,7 +380,7 @@ export function formatDynamicsResultsCsv(resp: UpstreamDynamicsRunResponse): str
     const header = 'arm,release_t_gyr,x_kpc,y_kpc,z_kpc,vx_kms,vy_kms,vz_kms';
     const lines = resp.stream.map(
       (p) =>
-        `${p.arm},${p.release_t_gyr.toFixed(4)},${p.x_kpc.toFixed(4)},${p.y_kpc.toFixed(4)},${p.z_kpc.toFixed(4)},${p.vx_kms.toFixed(3)},${p.vy_kms.toFixed(3)},${p.vz_kms.toFixed(3)}`,
+        `${escapeCsvField(p.arm)},${p.release_t_gyr.toFixed(4)},${p.x_kpc.toFixed(4)},${p.y_kpc.toFixed(4)},${p.z_kpc.toFixed(4)},${p.vx_kms.toFixed(3)},${p.vy_kms.toFixed(3)},${p.vz_kms.toFixed(3)}`,
     );
     return [header, ...lines].join('\n');
   }
@@ -380,7 +389,7 @@ export function formatDynamicsResultsCsv(resp: UpstreamDynamicsRunResponse): str
       'label,j_r_kpc_kms,l_z_kpc_kms,j_z_kpc_kms,energy_kms2,omega_r_kms_kpc,omega_phi_kms_kpc,omega_z_kms_kpc,r_peri_kpc,r_apo_kpc,eccentricity';
     const lines = resp.actions.map(
       (a) =>
-        `${a.label},${a.j_r_kpc_kms.toFixed(3)},${a.l_z_kpc_kms.toFixed(3)},${a.j_z_kpc_kms.toFixed(3)},${a.energy_kms2.toFixed(2)},${a.omega_r_kms_kpc.toFixed(3)},${a.omega_phi_kms_kpc.toFixed(3)},${a.omega_z_kms_kpc.toFixed(3)},${a.r_peri_kpc.toFixed(4)},${a.r_apo_kpc.toFixed(4)},${a.eccentricity.toFixed(4)}`,
+        `${escapeCsvField(a.label)},${a.j_r_kpc_kms.toFixed(3)},${a.l_z_kpc_kms.toFixed(3)},${a.j_z_kpc_kms.toFixed(3)},${a.energy_kms2.toFixed(2)},${a.omega_r_kms_kpc.toFixed(3)},${a.omega_phi_kms_kpc.toFixed(3)},${a.omega_z_kms_kpc.toFixed(3)},${a.r_peri_kpc.toFixed(4)},${a.r_apo_kpc.toFixed(4)},${a.eccentricity.toFixed(4)}`,
     );
     return [header, ...lines].join('\n');
   }
@@ -426,6 +435,10 @@ export class UpstreamDynamicsWorkbenchModal {
   private icLoadSummary = 'Using 3 built-in Milky Way benchmark orbits';
   private isRunning = false;
   private isLoadingIc = false;
+  private runAbort: AbortController | null = null;
+  private runReqId = 0;
+  private icAbort: AbortController | null = null;
+  private icReqId = 0;
   private errorBanner: string | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private boundKeyHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -475,6 +488,10 @@ export class UpstreamDynamicsWorkbenchModal {
   }
 
   public destroy(): void {
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.icAbort?.abort();
+    this.icAbort = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -582,6 +599,11 @@ export class UpstreamDynamicsWorkbenchModal {
       this.renderShell();
       return;
     }
+    this.icAbort?.abort();
+    const ctrl = new AbortController();
+    this.icAbort = ctrl;
+    const reqId = ++this.icReqId;
+
     this.isLoadingIc = true;
     this.errorBanner = null;
     this.renderShell();
@@ -590,8 +612,10 @@ export class UpstreamDynamicsWorkbenchModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: trimmed, frame: this.icFrameValue }),
+        signal: ctrl.signal,
       });
       const data = await resp.json();
+      if (ctrl.signal.aborted || reqId !== this.icReqId) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -608,14 +632,25 @@ export class UpstreamDynamicsWorkbenchModal {
       this.icLoadSummary = `Loaded ${loaded.count} stars from ${loaded.file_name} (${loaded.detected_frame})`;
       this.opts.onNotify?.('Initial conditions loaded', this.icLoadSummary);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (reqId !== this.icReqId) return;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
-      this.isLoadingIc = false;
-      this.renderShell();
+      if (reqId === this.icReqId) {
+        if (this.icAbort === ctrl) this.icAbort = null;
+        this.isLoadingIc = false;
+        this.renderShell();
+      }
     }
   }
 
   private async runDynamics(): Promise<void> {
+    this.runAbort?.abort();
+    const ctrl = new AbortController();
+    this.runAbort = ctrl;
+    const reqId = ++this.runReqId;
+    const requestedWorkflow = this.requestState.workflow;
+
     this.isRunning = true;
     this.errorBanner = null;
     this.renderShell();
@@ -624,27 +659,34 @@ export class UpstreamDynamicsWorkbenchModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.requestState),
+        signal: ctrl.signal,
       });
       const data = await resp.json();
+      if (ctrl.signal.aborted || reqId !== this.runReqId) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
       this.resultData = data as UpstreamDynamicsRunResponse;
-      if (this.requestState.workflow === 'hmf') {
+      if (requestedWorkflow === 'hmf') {
         this.activeTab = 'hmf';
-      } else if (this.requestState.workflow === 'potential') {
+      } else if (requestedWorkflow === 'potential') {
         this.activeTab = 'rotation';
-      } else if (this.requestState.workflow === 'actions') {
+      } else if (requestedWorkflow === 'actions') {
         this.activeTab = 'actions';
       } else {
         this.activeTab = 'orbit';
       }
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (reqId !== this.runReqId) return;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
-      this.isRunning = false;
-      this.renderShell();
-      this.renderCanvas();
+      if (reqId === this.runReqId) {
+        if (this.runAbort === ctrl) this.runAbort = null;
+        this.isRunning = false;
+        this.renderShell();
+        this.renderCanvas();
+      }
     }
   }
 
@@ -712,6 +754,20 @@ export class UpstreamDynamicsWorkbenchModal {
           <label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Scale a (kpc)
             <input type="number" step="0.1" min="0.05" data-udw-comp-a="${idx}" value="${comp.scale_a_kpc}" style="padding:4px 6px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};font-size:11px;" />
           </label>
+          ${
+            comp.kind === 'miyamoto_nagai'
+              ? `<label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Scale b (kpc)
+                  <input type="number" step="0.05" min="0.01" max="100" data-udw-comp-b="${idx}" value="${comp.scale_b_kpc}" style="padding:4px 6px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};font-size:11px;" />
+                </label>`
+              : ''
+          }
+          ${
+            comp.kind === 'nfw'
+              ? `<label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Concentration c
+                  <input type="number" step="0.5" min="1" max="100" data-udw-comp-conc="${idx}" value="${comp.concentration ?? 12}" style="padding:4px 6px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};font-size:11px;" />
+                </label>`
+              : ''
+          }
         </div>
       </div>`,
       )
@@ -728,7 +784,15 @@ export class UpstreamDynamicsWorkbenchModal {
           <select id="udw-cosmo-model" style="padding:5px 8px;border-radius:7px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);">
             <option value="tinker08" ${this.requestState.cosmology.hmf_model === 'tinker08' ? 'selected' : ''}>Tinker et al. (2008)</option>
             <option value="sheth99" ${this.requestState.cosmology.hmf_model === 'sheth99' ? 'selected' : ''}>Sheth &amp; Tormen (1999)</option>
+            <option value="watson13" ${this.requestState.cosmology.hmf_model === 'watson13' ? 'selected' : ''}>Watson et al. (2013)</option>
             <option value="press74" ${this.requestState.cosmology.hmf_model === 'press74' ? 'selected' : ''}>Press &amp; Schechter (1974)</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;color:#cbd5e1;">Mass Definition (mdef)
+          <select id="udw-cosmo-mdef" style="padding:5px 8px;border-radius:7px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);">
+            <option value="200m" ${this.requestState.cosmology.mdef === '200m' ? 'selected' : ''}>200m (Mean)</option>
+            <option value="200c" ${this.requestState.cosmology.mdef === '200c' ? 'selected' : ''}>200c (Critical)</option>
+            <option value="vir" ${this.requestState.cosmology.mdef === 'vir' ? 'selected' : ''}>vir (Virial)</option>
           </select>
         </label>
         <label style="display:flex;flex-direction:column;gap:3px;color:#cbd5e1;">log₁₀(M_min / M☉)
@@ -860,6 +924,16 @@ export class UpstreamDynamicsWorkbenchModal {
               <label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Steps
                 <input type="number" id="udw-nsteps" step="20" min="32" max="2000" value="${this.requestState.n_steps}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
               </label>
+              ${
+                this.requestState.workflow === 'stream'
+                  ? `<label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Stream Particles
+                      <input type="number" id="udw-stream-particles" step="20" min="20" max="1000" value="${this.requestState.n_stream_particles}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
+                    </label>
+                    <label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Progenitor Mass (M☉)
+                      <input type="number" id="udw-prog-mass" step="1000" min="100" max="100000000000" value="${this.requestState.progenitor_mass_msun}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
+                    </label>`
+                  : ''
+              }
             </div>
 
             <button type="button" id="udw-run" ${this.isRunning ? 'disabled' : ''} style="padding:10px 14px;border-radius:10px;font-size:13px;font-weight:700;background:linear-gradient(135deg,#0284c7,#2563eb);color:#ffffff;border:1px solid rgba(125,211,252,0.5);cursor:pointer;box-shadow:0 8px 22px rgba(2,132,199,0.34);">${this.isRunning ? 'Computing Dynamics...' : 'Run Dynamics Workbench'}</button>
@@ -947,6 +1021,31 @@ export class UpstreamDynamicsWorkbenchModal {
       });
     });
 
+    panel.querySelectorAll<HTMLInputElement>('[data-udw-comp-b]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const idx = Number(inp.dataset.udwCompB);
+        const val = Number(inp.value);
+        if (Number.isFinite(val) && val >= 0 && this.requestState.potential_components[idx]) {
+          this.requestState.potential_components[idx].scale_b_kpc = val;
+        }
+      });
+    });
+
+    panel.querySelectorAll<HTMLInputElement>('[data-udw-comp-conc]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const idx = Number(inp.dataset.udwCompConc);
+        const val = Number(inp.value);
+        if (
+          Number.isFinite(val) &&
+          val >= 1 &&
+          val <= 100 &&
+          this.requestState.potential_components[idx]
+        ) {
+          this.requestState.potential_components[idx].concentration = val;
+        }
+      });
+    });
+
     panel.querySelector('#udw-add-comp')?.addEventListener('click', () => {
       if (this.requestState.potential_components.length < 8) {
         this.requestState.potential_components.push({
@@ -969,6 +1068,10 @@ export class UpstreamDynamicsWorkbenchModal {
     const cosmoModel = panel.querySelector('#udw-cosmo-model') as HTMLSelectElement | null;
     cosmoModel?.addEventListener('change', () => {
       this.requestState.cosmology.hmf_model = cosmoModel.value as CosmologySpec['hmf_model'];
+    });
+    const cosmoMdef = panel.querySelector('#udw-cosmo-mdef') as HTMLSelectElement | null;
+    cosmoMdef?.addEventListener('change', () => {
+      this.requestState.cosmology.mdef = cosmoMdef.value as CosmologySpec['mdef'];
     });
     const cosmoMin = panel.querySelector('#udw-cosmo-mmin') as HTMLInputElement | null;
     cosmoMin?.addEventListener('change', () => {
@@ -1003,6 +1106,20 @@ export class UpstreamDynamicsWorkbenchModal {
     nsteps?.addEventListener('change', () => {
       const v = Math.round(Number(nsteps.value));
       if (Number.isFinite(v) && v >= 32 && v <= 2000) this.requestState.n_steps = v;
+    });
+    const streamParticles = panel.querySelector('#udw-stream-particles') as HTMLInputElement | null;
+    streamParticles?.addEventListener('change', () => {
+      const v = Math.round(Number(streamParticles.value));
+      if (Number.isFinite(v) && v >= 20 && v <= 1000) {
+        this.requestState.n_stream_particles = v;
+      }
+    });
+    const progMass = panel.querySelector('#udw-prog-mass') as HTMLInputElement | null;
+    progMass?.addEventListener('change', () => {
+      const v = Number(progMass.value);
+      if (Number.isFinite(v) && v >= 1e2 && v <= 1e11) {
+        this.requestState.progenitor_mass_msun = v;
+      }
     });
 
     panel.querySelector('#udw-run')?.addEventListener('click', () => {

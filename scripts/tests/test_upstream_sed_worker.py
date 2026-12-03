@@ -224,3 +224,80 @@ def test_run_rejects_invalid_engine_and_inverted_priors() -> None:
     rc2, _, err2 = _run_worker("run", {"engine": "bagpipes", "priors": {"z": [8.0, 2.0]}})
     assert rc2 != 0
     assert "Invalid prior bounds" in err2
+
+
+def test_b5_phys_01_age_cannot_exceed_universe_age_at_high_z() -> None:
+    import importlib.util
+    import math
+
+    spec = importlib.util.spec_from_file_location("upstream_sed_worker", WORKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Planck18 age of Universe at z=7.3 is ~0.71 Gyr
+    t_u_73 = mod._age_of_universe_gyr(7.3)
+    assert 0.65 < t_u_73 < 0.78
+
+    # Run at z ~ 7.3 with wide age prior up to 6.3 Gyr (log_age_gyr = 0.8)
+    rc, out, err = _run_worker(
+        "run",
+        {
+            "engine": "prospector",
+            "sampler": "builtin_affine_mcmc",
+            "data_kind": "photometry",
+            "priors": {"z": [6.5, 8.0], "log_age_gyr": [-2.0, 0.8]},
+            "n_walkers": 14,
+            "n_steps": 50,
+            "seed": 42,
+        },
+    )
+    assert rc == 0, err
+    data = json.loads(out)
+    z_best = data["best_fit"]["z"]
+    age_best = 10.0 ** data["best_fit"]["log_age_gyr"]
+    assert age_best <= mod._age_of_universe_gyr(z_best) + 1e-6
+
+    age_q = next(q for q in data["posterior_summary"] if q["name"] == "log_age_gyr")
+    assert 10.0 ** age_q["p84"] <= mod._age_of_universe_gyr(6.5) + 1e-3
+
+
+def test_b5_phys_02_single_igm_attenuation_and_resolution_scaled_line_width() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("upstream_sed_worker", WORKER)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # At rest-frame Ly-alpha blue wing (0.1210 um, z=7.0 -> igm_trans << 1),
+    # ratio total/continuum must be independent of igm_trans (IGM applied once, not squared)
+    z = 7.0
+    wave_obs_blue = 0.1214 * (1.0 + z)
+    tot_hi_z, cont_hi_z = mod._eval_sed_flux_ujy(wave_obs_blue, z, 9.0, 0.1, -1.0, -0.5, include_lines=True)
+    wave_obs_lo_z = 0.1214 * (1.0 + 0.1)
+    tot_lo_z, cont_lo_z = mod._eval_sed_flux_ujy(wave_obs_lo_z, 0.1, 9.0, 0.1, -1.0, -0.5, include_lines=True)
+    ratio_hi = tot_hi_z / cont_hi_z
+    ratio_lo = tot_lo_z / cont_lo_z
+    assert ratio_hi == pytest.approx(ratio_lo, rel=1e-4)
+
+    # Resolution-scaled line width: at R=100, 0.005 um away from Ly-alpha (0.12157 um) is >9 sigma away
+    tot_off, cont_off = mod._eval_sed_flux_ujy(0.1270 * (1.0 + 2.0), 2.0, 9.0, 0.1, -1.0, -0.5, include_lines=True, spectral_r=100.0)
+    assert tot_off == pytest.approx(cont_off, rel=1e-6)
+
+
+def test_b5_phys_03_preserves_far_ir_submm_micron_wavelengths(tmp_path: Path) -> None:
+    submm_csv = tmp_path / "galapy_far_ir.csv"
+    submm_csv.write_text(
+        "band,wave_um,flux_ujy,err_ujy\n"
+        "F444W,4.421,12.5,0.8\n"
+        "SPIRE_250,250.0,4200.0,350.0\n"
+        "SPIRE_500,500.0,2900.0,300.0\n"
+        "ALMA_1200,1200.0,850.0,90.0\n",
+        encoding="utf-8",
+    )
+    rc, out, err = _run_worker("load-photometry", {"path": str(submm_csv)})
+    assert rc == 0, err
+    data = json.loads(out)
+    waves = [p["wave_um"] for p in data["points"]]
+    assert waves == pytest.approx([4.421, 250.0, 500.0, 1200.0], rel=1e-5)
