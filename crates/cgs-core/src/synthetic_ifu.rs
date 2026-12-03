@@ -874,7 +874,24 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 cube[base + iw] = cont_val;
             }
 
-            // Apply absorption features first (attenuating the continuum).
+            // Apply absorption features first (attenuating the continuum) using
+            // bin-averaged 5-point Gauss-Legendre quadrature over [lam - half_dl, lam + half_dl]
+            // (with sub-binning when sig_a < d_lambda_a) so narrow absorption lines conserve EW.
+            let half_dl = 0.5 * d_lambda_a;
+            const GL5_NODES: [f64; 5] = [
+                -0.906_179_845_938_664,
+                -0.538_469_310_105_683_1,
+                0.0,
+                0.538_469_310_105_683_1,
+                0.906_179_845_938_664,
+            ];
+            const GL5_HALF_WEIGHTS: [f64; 5] = [
+                0.118_463_442_528_094_54,
+                0.239_314_335_249_683_24,
+                0.284_444_444_444_444_44,
+                0.239_314_335_249_683_24,
+                0.118_463_442_528_094_54,
+            ];
             for feat in features.iter().filter(|f| f.is_absorption) {
                 let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
                 let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
@@ -884,17 +901,38 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                     continue;
                 }
                 let inv_2sig2 = 0.5 / (sig_a * sig_a);
-                for iw in 0..nw {
-                    let dl = wavelength_a[iw] - lam_shifted;
-                    let tau = feat.amplitude * (-dl * dl * inv_2sig2).exp();
-                    cube[base + iw] *= (-tau).exp();
+                let n_sub = if sig_a < d_lambda_a {
+                    ((d_lambda_a / sig_a).ceil() as usize).clamp(1, 32)
+                } else {
+                    1
+                };
+                let sub_dl = d_lambda_a / (n_sub as f64);
+                let sub_half = 0.5 * sub_dl;
+                let inv_n_sub = 1.0 / (n_sub as f64);
+                let support_half = half_dl + 8.0 * sig_a;
+                for (iw, &lam) in wavelength_a.iter().enumerate() {
+                    if (lam - lam_shifted).abs() > support_half {
+                        continue;
+                    }
+                    let bin_lo = lam - half_dl;
+                    let mut avg_trans = 0.0_f64;
+                    for isub in 0..n_sub {
+                        let sub_center = bin_lo + (isub as f64 + 0.5) * sub_dl;
+                        let mut sub_trans = 0.0_f64;
+                        for k in 0..5 {
+                            let dl = (sub_center + sub_half * GL5_NODES[k]) - lam_shifted;
+                            let tau = feat.amplitude * (-dl * dl * inv_2sig2).exp();
+                            sub_trans += GL5_HALF_WEIGHTS[k] * (-tau).exp();
+                        }
+                        avg_trans += sub_trans;
+                    }
+                    cube[base + iw] *= avg_trans * inv_n_sub;
                 }
             }
 
             // Add emission features via exact bin-integrated Gaussian flux fractions so
             // in-window lines conserve flux accurately while truncated/off-window lines
             // retain only the true fraction inside the spectral window.
-            let half_dl = 0.5 * d_lambda_a;
             for feat in features.iter().filter(|f| !f.is_absorption) {
                 let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
                 let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
@@ -988,10 +1026,17 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     }
 
     // Stage 4: Photon (Poisson) + sky + detector read noise.
+    // Normalize voxel throughput by (d_lambda_a / ref_d_lambda_a) * (spaxel_area / native_spaxel_area)
+    // so detected photoelectrons scale as F_lambda * d_lambda_a * spaxel_area * t_exp and
+    // flux-density noise scales as (d_lambda_a * spaxel_area)^(-1/2).
     let mut noise_sigma_cube = vec![0.0_f64; n_spax * nw];
     let exp_hr = req.exposure_time_s / 3600.0;
-    let sky_sigma = meta.sensitivity_1e18_cgs / exp_hr.sqrt();
-    let gain_t = (meta.gain_e_per_flux_s * req.exposure_time_s).max(1e-9);
+    let ref_d_lambda_a = (lsf_fwhm_a / 2.5).max(1e-9);
+    let native_spaxel_area = req.instrument.metadata().spaxel_arcsec.powi(2).max(1e-9);
+    let voxel_scale =
+        ((d_lambda_a / ref_d_lambda_a) * (spaxel_area / native_spaxel_area)).max(1e-9);
+    let sky_sigma = (meta.sensitivity_1e18_cgs / exp_hr.sqrt()) / voxel_scale.sqrt();
+    let gain_t = (meta.gain_e_per_flux_s * req.exposure_time_s * voxel_scale).max(1e-9);
     let read_sigma = meta.read_noise_e / gain_t;
     let bg_sigma = (sky_sigma * sky_sigma + read_sigma * read_sigma).sqrt();
     let mut rng = SplitMix64::new(req.seed);
@@ -1035,10 +1080,18 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 cube[base + iw] - cont_base
             };
             m0 += sig * d_lambda_a;
-            let w = sig.max(0.0);
+            let err = noise_sigma_cube[base + iw];
+            let w = if req.include_noise {
+                if sig > 2.5 * err {
+                    sig
+                } else {
+                    0.0
+                }
+            } else {
+                sig.max(0.0)
+            };
             weight_sum += w;
             weighted_v += w * velocity_kms[iw];
-            let err = noise_sigma_cube[base + iw];
             if err > 0.0 {
                 peak_snr = peak_snr.max(sig / err);
             }
@@ -1047,7 +1100,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
         moment0_sb[spax_idx] = m0;
         snr_map[spax_idx] = peak_snr;
 
-        if weight_sum > 1e-12 {
+        if weight_sum > 1e-12 && (!req.include_noise || peak_snr >= 3.0) {
             let v1 = weighted_v / weight_sum;
             let mut weighted_v2 = 0.0;
             for iw in 0..nw {
@@ -1056,7 +1109,16 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 } else {
                     cube[base + iw] - cont_base
                 };
-                let w = sig.max(0.0);
+                let err = noise_sigma_cube[base + iw];
+                let w = if req.include_noise {
+                    if sig > 2.5 * err {
+                        sig
+                    } else {
+                        0.0
+                    }
+                } else {
+                    sig.max(0.0)
+                };
                 let dv = velocity_kms[iw] - v1;
                 weighted_v2 += w * dv * dv;
             }
@@ -1557,6 +1619,171 @@ mod tests {
         assert!(
             (p_zero - expected_p_zero).abs() < 0.015,
             "p_zero={p_zero}, expected={expected_p_zero}"
+        );
+    }
+
+    #[test]
+    fn test_wave95c_noisy_moment1_moment2_unbiased_by_wing_noise() {
+        // A61A-03: Noise-aware channel gating prevents half-normal wing noise from inflating M2
+        // and pulling M1 toward 0, and zeroes out M1/M2 for spaxels with peak_snr < 3.0.
+        let req_noisy = SyntheticIfuRequest::default();
+        let req_clean = SyntheticIfuRequest {
+            include_noise: false,
+            ..req_noisy.clone()
+        };
+        let res_noisy = synthesize_ifu_cube(&req_noisy).expect("noisy default MUSE cube");
+        let res_clean = synthesize_ifu_cube(&req_clean).expect("clean default MUSE cube");
+
+        let center_idx = (res_noisy.ny / 2) * res_noisy.nx + (res_noisy.nx / 2);
+        let m2_clean = res_clean.moments.moment2_disp_kms[center_idx];
+        let m2_noisy = res_noisy.moments.moment2_disp_kms[center_idx];
+        assert!(
+            (m2_noisy - m2_clean).abs() / m2_clean < 0.25,
+            "Central noisy M2 ({m2_noisy:.1} km/s) should stay within 25% of clean M2 ({m2_clean:.1} km/s), not inflate +60%"
+        );
+
+        // Verify all spaxels with peak_snr < 3.0 have M1 == 0.0 and M2 == 0.0
+        for spax_idx in 0..(res_noisy.nx * res_noisy.ny) {
+            if res_noisy.moments.snr_map[spax_idx] < 3.0 {
+                assert_eq!(
+                    res_noisy.moments.moment1_vel_kms[spax_idx], 0.0,
+                    "Low-S/N spaxel {spax_idx} must have M1 == 0"
+                );
+                assert_eq!(
+                    res_noisy.moments.moment2_disp_kms[spax_idx], 0.0,
+                    "Low-S/N spaxel {spax_idx} must have M2 == 0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave95c_photon_noise_scales_with_d_lambda_and_spaxel_area() {
+        // A61A-06: Flux-density noise sigma must scale as (d_lambda_a * spaxel_area)^(-1/2)
+        // so integrated line S/N is invariant to spectral binning n_wave.
+        let base_req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            nx: 8,
+            ny: 8,
+            n_wave: 64,
+            half_window_kms: 400.0,
+            psf_fwhm_arcsec: Some(0.0),
+            continuum_sb: 5.0,
+            peak_surface_brightness: 0.0,
+            include_noise: false,
+            aperture_radius_arcsec: Some(0.5),
+            ..Default::default()
+        };
+        let res_64 = synthesize_ifu_cube(&base_req).expect("n_wave=64");
+        let res_128 = synthesize_ifu_cube(&SyntheticIfuRequest {
+            n_wave: 128,
+            ..base_req.clone()
+        })
+        .expect("n_wave=128");
+
+        let dl_ratio = res_64.diagnostics.d_lambda_a / res_128.diagnostics.d_lambda_a;
+        let err_64 = res_64.aperture_spectrum.flux_err[32];
+        let err_128 = res_128.aperture_spectrum.flux_err[64];
+        let err_ratio = err_128 / err_64;
+        // Halving d_lambda_a must scale per-channel flux_err by sqrt(dl_ratio) (~sqrt(2))
+        assert!(
+            (err_ratio - dl_ratio.sqrt()).abs() / dl_ratio.sqrt() < 0.02,
+            "flux_err ratio {err_ratio:.4} should match sqrt(d_lambda ratio) = {:.4}",
+            dl_ratio.sqrt()
+        );
+
+        // Doubling spaxel_arcsec (4x spaxel_area) with same single-spaxel aperture halves flux-density noise
+        let res_spax1 = synthesize_ifu_cube(&SyntheticIfuRequest {
+            nx: 4,
+            ny: 4,
+            spaxel_arcsec: Some(0.2),
+            aperture_radius_arcsec: Some(0.15),
+            ..base_req.clone()
+        })
+        .expect("spaxel=0.2");
+        let res_spax2 = synthesize_ifu_cube(&SyntheticIfuRequest {
+            nx: 4,
+            ny: 4,
+            spaxel_arcsec: Some(0.4),
+            aperture_radius_arcsec: Some(0.30),
+            ..base_req
+        })
+        .expect("spaxel=0.4");
+        // Single-spaxel aperture: flux = sb * spaxel_area, so flux_err = sigma_sb * spaxel_area
+        // Since sigma_sb ~ spaxel_area^(-1/2), flux_err ~ spaxel_area^(+1/2) -> 2x when spaxel doubles!
+        let spax_err_ratio =
+            res_spax2.aperture_spectrum.flux_err[32] / res_spax1.aperture_spectrum.flux_err[32];
+        assert!(
+            (spax_err_ratio - 2.0).abs() < 0.05,
+            "Doubling spaxel size (4x area) must scale aperture flux_err by 2.0 (sigma_sb by 0.5), got {spax_err_ratio:.4}"
+        );
+    }
+
+    #[test]
+    fn test_wave95c_narrow_absorption_conserves_ew_via_quadrature() {
+        // A61A-07: Narrow absorption (sig_a < d_lambda_a) must conserve equivalent width
+        // regardless of whether the line center falls on a bin center or halfway between bins.
+        let cont = 10.0_f64;
+        let tau0 = 1.5_f64;
+        let rest_a = 6562.801_f64;
+        let sig_kms = 5.0_f64; // sig_a ~ 0.109 A on d_lambda_a ~ 0.875 A (sig_a / d_lambda ~ 0.125)
+        let sig_a = rest_a * (sig_kms / C_KMS);
+
+        // Exact EW = \int_{-\infty}^{+\infty} (1 - exp(-tau0 * exp(-x^2 / (2 sig_a^2)))) dx
+        let n_ref = 4000usize;
+        let x_max = 10.0 * sig_a;
+        let dx = (2.0 * x_max) / (n_ref as f64);
+        let mut ew_exact = 0.0_f64;
+        for i in 0..=n_ref {
+            let x = -x_max + (i as f64) * dx;
+            let tau = tau0 * (-0.5 * (x / sig_a).powi(2)).exp();
+            let w = if i == 0 || i == n_ref { 0.5 } else { 1.0 };
+            ew_exact += w * (1.0 - (-tau).exp()) * dx;
+        }
+
+        let make_req = |shift_a: f64| SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.0,
+            nx: 5,
+            ny: 5,
+            n_wave: 41, // odd n_wave so index 20 is exactly at rest_a
+            half_window_kms: 800.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: sig_kms,
+            continuum_sb: cont,
+            peak_surface_brightness: 0.0,
+            include_noise: false,
+            features: vec![SpectralFeatureSpec {
+                name: "Narrow Abs".to_string(),
+                rest_wavelength_a: rest_a + shift_a,
+                amplitude: tau0,
+                is_absorption: true,
+                intrinsic_sigma_kms: Some(sig_kms),
+            }],
+            ..Default::default()
+        };
+
+        // 1. Line centered directly on a bin center
+        let res_on = synthesize_ifu_cube(&make_req(0.0)).expect("on-bin absorption");
+        let d_lam = res_on.diagnostics.d_lambda_a;
+        assert!(
+            sig_a < 0.25 * d_lam,
+            "Test requires unresolved narrow absorption: sig_a={sig_a:.4}, d_lam={d_lam:.4}"
+        );
+        let center_idx = (res_on.ny / 2) * res_on.nx + (res_on.nx / 2);
+        let ew_on = res_on.moments.moment0_sb[center_idx] / cont;
+        assert!(
+            (ew_on - ew_exact).abs() / ew_exact < 0.01,
+            "On-bin narrow absorption EW={ew_on:.6} vs exact={ew_exact:.6}"
+        );
+
+        // 2. Line centered halfway between two bin centers (worst-case aliasing for point-sampling)
+        let res_mid = synthesize_ifu_cube(&make_req(0.5 * d_lam)).expect("mid-bin absorption");
+        let ew_mid = res_mid.moments.moment0_sb[center_idx] / cont;
+        assert!(
+            (ew_mid - ew_exact).abs() / ew_exact < 0.01,
+            "Mid-bin narrow absorption EW={ew_mid:.6} vs exact={ew_exact:.6}"
         );
     }
 }

@@ -2964,18 +2964,24 @@ def decode_attr(val, default):
 def read_axis(hf, keys):
     for k in keys:
         if k in hf.attrs:
-            return np.asarray(hf.attrs[k], dtype=np.float64).ravel()
+            return np.asarray(hf.attrs[k], dtype=np.float64).ravel(), k
         if k in hf:
-            return np.asarray(hf[k][()], dtype=np.float64).ravel()
+            return np.asarray(hf[k][()], dtype=np.float64).ravel(), k
+    for obj_name in hf.keys():
+        obj = hf[obj_name]
+        for k in keys:
+            if k in obj.attrs:
+                return np.asarray(obj.attrs[k], dtype=np.float64).ravel(), k
     raise KeyError(f"Missing axis {keys}")
 
 with h5py.File(path, "r") as hf:
-    redshifts = read_axis(hf, ["redshift", "Redshift", "z", "Parameter1"])
-    log_nh = read_axis(hf, ["dens", "log_nH", "nH", "Parameter2"])
-    log_z = read_axis(hf, ["metal", "log_Z", "Z", "metallicity"]) if any(
+    log_nh, nh_key = read_axis(hf, ["dens", "log_nH", "nH", "Parameter1"])
+    redshifts, z_key = read_axis(hf, ["redshift", "Redshift", "z", "Parameter2"])
+    log_z = read_axis(hf, ["metal", "log_Z", "Z", "metallicity"])[0] if any(
         k in hf.attrs or k in hf for k in ["metal", "log_Z", "Z", "metallicity"]
     ) else np.array([-3.0, 1.0], dtype=np.float64)
-    log_t = read_axis(hf, ["temp", "log_T", "T", "Parameter3"])
+    log_t, _t_key = read_axis(hf, ["temp", "log_T", "T", "Parameter3"])
+    is_trident_layout = (nh_key == "Parameter1" and z_key == "Parameter2")
 
     nz, nnh, nmet, nt = len(redshifts), len(log_nh), len(log_z), len(log_t)
     out = np.full((16, nz, nnh, nmet, nt), -12.0, dtype=np.float64)
@@ -3003,6 +3009,8 @@ with h5py.File(path, "r") as hf:
         if arr is None:
             missing.append(ion_name)
             continue
+        if is_trident_layout and arr.ndim == 3 and arr.shape == (nnh, nz, nt):
+            arr = arr.transpose(1, 0, 2)
         if arr.ndim == 3 and arr.shape == (nz, nnh, nt):
             arr = np.broadcast_to(arr[:, :, None, :], (nz, nnh, nmet, nt))
         elif arr.shape != (nz, nnh, nmet, nt):
@@ -3162,7 +3170,7 @@ impl AtomicEmissionLine {
                 upsilon_ref: 0.18,
                 t_ref_k: 1.0e4,
                 upsilon_temp_slope: 0.25,
-                branching_ratio: 0.44, // Case B 3->2 radiative cascade branching
+                branching_ratio: 1.0, // Case B: Ly-beta (3p->1s) trapped & converted to H-alpha + Ly-alpha
                 n_crit_1e4_cm3: None,
             },
             Self::Ovi1032_1038 => AtomicEmissionLineSpec {
@@ -3555,7 +3563,9 @@ where
             let n_ion = n_h_cm3 * o_abund * z_pos * f_ion;
             let quench = match spec.n_crit_1e4_cm3 {
                 Some(nc4) => {
-                    let n_crit = nc4 * (temp_k / 1.0e4).max(1.0e-3).sqrt();
+                    let n_crit = nc4
+                        * (temp_k / 1.0e4).max(1.0e-3).sqrt()
+                        * (spec.upsilon_ref / upsilon.max(1e-12));
                     1.0 / (1.0 + n_e_cm3 / n_crit)
                 }
                 None => 1.0,
@@ -5243,5 +5253,144 @@ with h5py.File(bad_path, "w") as hf:
             0.0
         );
         assert_eq!(surface_brightness_from_emissivity(-1.0e-24, 10.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn test_wave95c_trident_hdf5_parameter1_nh_parameter2_z_axis_order() {
+        // A61A-01: Verify Trident Parameter1=log_nH, Parameter2=redshift, Parameter3=log_T
+        // with element-attr fallback and (nnh, nz, nt) -> (nz, nnh, nt) transposition even when nnh == nz.
+        let has_h5py = std::process::Command::new("python3")
+            .args(["-c", "import h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_h5py {
+            return;
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let h5_path = std::env::temp_dir().join(format!("cgs_wave95c_trident_{ts}.h5"));
+        let py_gen = r#"
+import sys, h5py, numpy as np
+out_path = sys.argv[1]
+log_nh = np.array([-5.0, -3.0, -1.0], dtype=np.float64)
+redshifts = np.array([0.0, 1.0, 2.0], dtype=np.float64)
+log_t = np.array([4.0, 5.0], dtype=np.float64)
+nnh, nz, nt = len(log_nh), len(redshifts), len(log_t)
+# Deliberately square (nnh == nz == 3) so an axis swap silently passes shape checks.
+base = np.zeros((nnh, nz, nt), dtype=np.float64)
+for inh in range(nnh):
+    for iz in range(nz):
+        for it in range(nt):
+            base[inh, iz, it] = -0.1 - 0.8 * inh - 0.15 * iz - 0.05 * it
+elems = [("H", 2), ("C", 7), ("N", 8), ("O", 9), ("Ne", 11), ("Mg", 13), ("Si", 15), ("Fe", 27)]
+with h5py.File(out_path, "w") as hf:
+    hf.attrs["cloudy_version"] = "c23.01"
+    hf.attrs["uvb"] = "FG20"
+    for name, nst in elems:
+        arr = np.broadcast_to(base[None, :, :, :], (nst, nnh, nz, nt)).copy()
+        ds = hf.create_dataset(name, data=arr)
+        # Trident stores Parameter1/2/3 on element dataset attrs, not root
+        ds.attrs["Parameter1"] = log_nh
+        ds.attrs["Parameter2"] = redshifts
+        ds.attrs["Parameter3"] = log_t
+"#;
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(py_gen)
+            .arg(&h5_path)
+            .status()
+            .expect("generate Trident HDF5 fixture");
+        assert!(status.success(), "Trident HDF5 fixture generation failed");
+
+        let loaded = load_external_cloudy_grid_table(&h5_path)
+            .expect("load Trident Parameter1/2/3 HDF5 table");
+        // At log_nH = -1.0 (inh=2), z = 0.0 (iz=0), log_T = 5.0 (it=1):
+        // Expected: -0.1 - 0.8*2 - 0.15*0 - 0.05*1 = -1.75
+        // Swapped (inh=0, iz=2, it=1) would give: -0.1 - 0.0 - 0.30 - 0.05 = -0.45!
+        let got_hi_nh_lo_z = loaded.eval_log10_fraction(IonId::OVI, -1.0, 0.0, 5.0, 0.0);
+        assert!(
+            (got_hi_nh_lo_z - (-1.75)).abs() < 1e-12,
+            "Trident axis order (log_nH=-1, z=0, log_T=5) expected -1.75, got {got_hi_nh_lo_z}"
+        );
+        // At log_nH = -5.0 (inh=0), z = 2.0 (iz=2), log_T = 4.0 (it=0):
+        // Expected: -0.1 - 0.8*0 - 0.15*2 - 0.05*0 = -0.40
+        let got_lo_nh_hi_z = loaded.eval_log10_fraction(IonId::OVI, -5.0, 0.0, 4.0, 2.0);
+        assert!(
+            (got_lo_nh_hi_z - (-0.40)).abs() < 1e-12,
+            "Trident axis order (log_nH=-5, z=2, log_T=4) expected -0.40, got {got_lo_nh_hi_z}"
+        );
+
+        let _ = std::fs::remove_file(&h5_path);
+    }
+
+    #[test]
+    fn test_wave95c_halpha_case_b_collisional_branching_ratio_is_unity() {
+        // A61A-04: Under Case B, Ly-beta (3p->1s) is trapped and converts to H-alpha + Ly-alpha,
+        // so collisional 1s -> n=3 excitation has branching_ratio = 1.0 (not Case A 0.44).
+        let spec = AtomicEmissionLine::Ha6563.spec();
+        assert!(
+            (spec.branching_ratio - 1.0).abs() < 1e-12,
+            "Case B H-alpha branching ratio must be 1.0, got {}",
+            spec.branching_ratio
+        );
+        let table = load_cloudy_grid_table_or_fallback(None, IonizationModel::Cloudy23Fg20);
+        let nh = 1.0e-2;
+        let temp_k = 2.0e4;
+        let ev = evaluate_line_emissivity_with_table(
+            AtomicEmissionLine::Ha6563,
+            nh,
+            temp_k,
+            1.0,
+            0.0,
+            10.0,
+            None,
+            &table,
+        );
+        let f_hi = table.eval_fraction(IonId::HI, nh, temp_k, 1.0, 0.0).clamp(0.0, 1.0);
+        let n_hi = nh * f_hi;
+        let q_lu = AtomicEmissionLine::Ha6563.collisional_rate_coeff_cgs(temp_k);
+        let h_nu = H_C_ERG_ANG / spec.lambda_a;
+        let expected_coll = ev.n_e_cm3 * n_hi * q_lu * h_nu;
+        assert!(expected_coll > 0.0);
+        let rel_err = (ev.collisional_emissivity_erg_s_cm3 - expected_coll).abs() / expected_coll;
+        assert!(
+            rel_err < 1e-12,
+            "Case B collisional H-alpha emissivity rel_err={rel_err:e} (got {}, expected {})",
+            ev.collisional_emissivity_erg_s_cm3,
+            expected_coll
+        );
+    }
+
+    #[test]
+    fn test_wave95c_forbidden_line_ncrit_scales_with_upsilon_ratio() {
+        // A61A-08: Detailed balance requires n_crit(T) = n_crit(1e4) * sqrt(T/1e4) * (Upsilon_ref / Upsilon(T)).
+        let table = load_cloudy_grid_table_or_fallback(None, IonizationModel::Cloudy23Fg20);
+        let temp_k = 5.0e4;
+        let nh = 5.0e5; // High density where [O II] 3727 is strongly collisionally quenched
+        let line = AtomicEmissionLine::Oii3727;
+        let spec = line.spec();
+        let ev = evaluate_line_emissivity_with_table(line, nh, temp_k, 1.0, 0.0, 10.0, None, &table);
+
+        let upsilon = line.collision_strength(temp_k);
+        assert!(
+            (upsilon / spec.upsilon_ref - 1.0).abs() > 0.03,
+            "T=5e4 K should shift Upsilon(T) away from Upsilon_ref"
+        );
+        let nc4 = spec.n_crit_1e4_cm3.expect("[O II] has n_crit");
+        let n_crit_exact = nc4 * (temp_k / 1.0e4).sqrt() * (spec.upsilon_ref / upsilon);
+        let quench_exact = 1.0 / (1.0 + ev.n_e_cm3 / n_crit_exact);
+        let q_lu = line.collisional_rate_coeff_cgs(temp_k);
+        let h_nu = H_C_ERG_ANG / spec.lambda_a;
+        let expected_eps =
+            ev.n_e_cm3 * ev.n_ion_cm3 * q_lu * h_nu * spec.branching_ratio * quench_exact;
+        let rel_err = (ev.emissivity_erg_s_cm3 - expected_eps).abs() / expected_eps.max(1e-60);
+        assert!(
+            rel_err < 1e-12,
+            "[O II] 3727 emissivity with Upsilon-scaled n_crit(T) rel_err={rel_err:e}"
+        );
     }
 }
