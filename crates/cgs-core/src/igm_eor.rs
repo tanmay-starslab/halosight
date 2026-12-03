@@ -3048,8 +3048,9 @@ fn compute_mfp_bubble_distribution(
         let pick = (rng.next_u64() as usize) % ionized_indices.len();
         let flat = ionized_indices[pick];
         let ix0 = flat / n2;
-        let iy0 = (flat / n) % n;
-        let iz0 = flat % n;
+        let rem = flat - ix0 * n2;
+        let iy0 = rem / n;
+        let iz0 = rem - iy0 * n;
 
         // Isotropic unit direction on sphere
         let cos_t = 2.0 * rng.next_f64() - 1.0;
@@ -3105,11 +3106,12 @@ fn compute_mfp_bubble_distribution(
     let mut bins = Vec::with_capacity(n_bins);
     let mut best_r = 0.0_f64;
     let mut best_val = -1.0_f64;
+    let inv_norm = 1.0 / ((n_rays as f64) * d_ln_r);
     for (b, &c) in counts.iter().enumerate() {
         let lo = (log_rmin + (b as f64) * d_ln_r).exp();
         let hi = (log_rmin + ((b + 1) as f64) * d_ln_r).exp();
         let rc = (lo * hi).sqrt();
-        let r_dp_dr = (c as f64) / ((n_rays as f64) * d_ln_r);
+        let r_dp_dr = (c as f64) * inv_norm;
         if r_dp_dr > best_val {
             best_val = r_dp_dr;
             best_r = rc;
@@ -3181,7 +3183,9 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     let growth = 9.0 / (1.0 + z); // Linear growth factor D(z) ~ (1+z)^-1 during matter domination
     let amp_prefactor =
         45.0 * growth * growth * ((n3 as f64) * (n3 as f64)) / box_size_hmpc.powi(3);
+    let sqrt_amp_prefactor = amp_prefactor.sqrt();
     const INV_K_EQ: f64 = 1.0 / 0.08;
+    const INV_K_EQ_SQ: f64 = INV_K_EQ * INV_K_EQ;
 
     for ix in 0..n {
         let kx2 = k2_1d[ix];
@@ -3205,10 +3209,11 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
                 if idx > conj_idx {
                     continue;
                 }
-                let k = k2.sqrt();
-                // Matter power spectrum P_m(k) peaking around k_eq ~ 0.02 h/Mpc
-                let transfer = 1.0 / (1.0 + (k * INV_K_EQ).powf(1.8));
-                let amp = (amp_prefactor * k.powf(0.96) * transfer * transfer).sqrt();
+                // Matter power spectrum P_m(k) peaking around k_eq ~ 0.02 h/Mpc:
+                // (k * INV_K_EQ)^1.8 == (k2 * INV_K_EQ_SQ)^0.9 and sqrt(amp_prefactor * k^0.96 * T^2)
+                // == sqrt(amp_prefactor) * k2^0.24 * T (eliminates 2 sqrt()s per Fourier mode).
+                let transfer = 1.0 / (1.0 + (k2 * INV_K_EQ_SQ).powf(0.9));
+                let amp = sqrt_amp_prefactor * k2.powf(0.24) * transfer;
                 if idx == conj_idx {
                     delta_k[idx] = Complex64::new(rng.next_normal() * amp, 0.0);
                 } else {
@@ -3342,15 +3347,29 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
             .collect()
     };
 
-    let tb_mean_mk = tb_cube.iter().sum::<f64>() / (n3 as f64);
+    let inv_n3 = 1.0 / (n3 as f64);
+    let mut tb_sum = 0.0_f64;
+    let mut tb_min_mk = f64::INFINITY;
+    let mut tb_max_mk = f64::NEG_INFINITY;
+    for &v in &tb_cube {
+        tb_sum += v;
+        if v < tb_min_mk {
+            tb_min_mk = v;
+        }
+        if v > tb_max_mk {
+            tb_max_mk = v;
+        }
+    }
+    let tb_mean_mk = tb_sum * inv_n3;
     let tb_var = tb_cube
         .iter()
-        .map(|&v| (v - tb_mean_mk).powi(2))
+        .map(|&v| {
+            let d = v - tb_mean_mk;
+            d * d
+        })
         .sum::<f64>()
-        / (n3 as f64);
+        * inv_n3;
     let tb_rms_mk = tb_var.sqrt();
-    let tb_min_mk = tb_cube.iter().copied().fold(f64::INFINITY, f64::min);
-    let tb_max_mk = tb_cube.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
     // 3. 3D FFT Spherical & 2D Cylindrical Power Spectra
     let (spherical_power, cylindrical_power) =
@@ -4460,6 +4479,50 @@ mod tests {
         assert!(eor.redshift.is_finite());
         assert!(eor.tb_mean_mk.is_finite() && eor.tb_rms_mk.is_finite());
         assert!(eor.spherical_power.iter().all(|b| b.delta2_21_mk2.is_finite()));
+    }
+
+    #[test]
+    fn wave105a_igm_eor_golden_parity() {
+        // 1. Verify k2-based Fourier amplitude identity matches k.sqrt() reference to <= 1e-12.
+        const INV_K_EQ: f64 = 1.0 / 0.08;
+        const INV_K_EQ_SQ: f64 = INV_K_EQ * INV_K_EQ;
+        let amp_prefactor = 45.0 * 1.125 * 1.125 * 4096.0 * 4096.0 / (200.0_f64.powi(3));
+        let sqrt_amp_prefactor = amp_prefactor.sqrt();
+        for &k2 in &[1e-4_f64, 4e-3, 2.5e-2, 0.15, 0.85, 3.2] {
+            let k = k2.sqrt();
+            let t_ref = 1.0 / (1.0 + (k * INV_K_EQ).powf(1.8));
+            let amp_ref = (amp_prefactor * k.powf(0.96) * t_ref * t_ref).sqrt();
+            let t_opt = 1.0 / (1.0 + (k2 * INV_K_EQ_SQ).powf(0.9));
+            let amp_opt = sqrt_amp_prefactor * k2.powf(0.24) * t_opt;
+            let rel = (amp_opt - amp_ref).abs() / amp_ref;
+            assert!(rel <= 1e-12, "k2={k2}: amp_opt={amp_opt} vs amp_ref={amp_ref}, rel={rel:.3e}");
+        }
+
+        // 2. Verify EoR 21cm end-to-end analysis (3D FFT power spectra, MFP bubbles, fused stats).
+        let eor = compute_eor_21cm_analysis(&Eor21cmRequest {
+            redshift: 8.0,
+            grid_n: 16,
+            box_size_hmpc: 150.0,
+            mean_x_hii: 0.45,
+            spin_regime: SpinTempRegime::Saturated,
+            include_rsd: true,
+            seed: 42,
+            ..Default::default()
+        });
+        assert!(eor.tb_mean_mk.is_finite() && eor.tb_rms_mk > 0.0);
+        assert!(eor.tb_min_mk <= eor.tb_mean_mk && eor.tb_mean_mk <= eor.tb_max_mk);
+        assert!(!eor.spherical_power.is_empty());
+        assert!(eor.bubble_dist.r_mean_hmpc > 0.0);
+
+        // 3. Verify fit_thermal_state_tdelta recovers exact noiseless power law T0 * Delta^(gamma-1).
+        let t0_true = 1.2e4_f64;
+        let gamma_true = 1.52_f64;
+        let deltas: Vec<f64> = (0..100).map(|i| 10.0_f64.powf(-0.45 + 0.009 * (i as f64))).collect();
+        let temps: Vec<f64> = deltas.iter().map(|&d| t0_true * d.powf(gamma_true - 1.0)).collect();
+        let fit = fit_thermal_state_tdelta(&deltas, &temps);
+        assert!(((fit.t0_k - t0_true) / t0_true).abs() <= 1e-12);
+        assert!(((fit.gamma - gamma_true) / gamma_true).abs() <= 1e-12);
+        assert!((fit.r_squared - 1.0).abs() <= 1e-12);
     }
 
     #[test]

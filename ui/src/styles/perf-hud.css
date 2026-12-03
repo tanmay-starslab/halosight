@@ -42,6 +42,12 @@ body:has(.wf-stepper:not([hidden])) .perf-hud {
   bottom: 86px;
 }
 
+/* A64-10: Offset .perf-hud above #v3d-stage .v3d-leg (bottom: 44..159px) when 3D viewport occupies right edge */
+html[data-workspace="cgm"] .perf-hud,
+html[data-workspace="cgm"] body:has(.wf-stepper:not([hidden])) .perf-hud {
+  bottom: 168px;
+}
+
 .perf-hud.visible {
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);

@@ -585,29 +585,12 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
 
             // MaxIp / MinIp only depend on kernel support (m4_kernel_weight(q) > 0 iff q^2 < 1),
             // so we can skip Pass 1 (w_sum) and all sqrt/m4 evaluations completely.
+            // Since (cx, cy) = (px.round(), py.round()) is the closest integer pixel to (px, py),
+            // support exists iff (cx, cy) itself satisfies q^2 < 1.0 (O(1) instead of O(r_pix^2)).
             if acc != Acc::Sum {
-                let mut has_support = false;
-                for oy in -r_pix..=r_pix {
-                    let ddy = (cy + oy) as f64 - py;
-                    let ddy2 = (ddy * ddy) * inv_r2;
-                    if ddy2 >= 1.0 {
-                        continue;
-                    }
-                    let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                    let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
-                    let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
-                    for ix in ix0..=ix1 {
-                        let ddx = ix as f64 - px;
-                        if ddy2 + (ddx * ddx) * inv_r2 < 1.0 {
-                            has_support = true;
-                            break;
-                        }
-                    }
-                    if has_support {
-                        break;
-                    }
-                }
-                if !has_support {
+                let dcx = cx as f64 - px;
+                let dcy = cy as f64 - py;
+                if (dcx * dcx + dcy * dcy) * inv_r2 >= 1.0 {
                     return g;
                 }
                 g.cells += 1;
@@ -738,42 +721,60 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let is_sb = matches!(field, MapField::Cell(VolumeField::SbLine(_)));
     let is_xray_sb = matches!(field, MapField::XraySoftSb | MapField::XrayHardSb);
     let xray_sb_prefactor = 1.0 / (4.0 * std::f64::consts::PI * (1.0 + z).powi(4) * ARCMIN2_PER_SR);
+    let sb_prefactor = if is_sb {
+        surface_brightness_cgs(1.0, z)
+    } else {
+        1.0
+    };
     let mut values = Vec::with_capacity(n_pix);
     let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for p in 0..n_pix {
-        let lin = if let Some((factor, _)) = column {
-            if is_sb {
-                surface_brightness_cgs(g.a[p] * factor, z)
-            } else if is_xray_sb {
-                g.a[p] * factor * xray_sb_prefactor
-            } else {
-                g.a[p] * factor
-            }
-        } else if g.b[p] <= 0.0 {
-            f64::NAN
-        } else if acc != Acc::Sum {
-            g.a[p]
-        } else if sigma {
-            (g.c[p] / g.b[p]).max(0.0).sqrt()
+    if let Some((factor, _)) = column {
+        let col_scale = if is_sb {
+            factor * sb_prefactor
+        } else if is_xray_sb {
+            factor * xray_sb_prefactor
         } else {
-            g.a[p] / g.b[p]
+            factor
         };
-        let out = if is_log {
-            if lin > 0.0 {
-                lin.log10()
-            } else {
-                f64::NAN
+        for &ga in &g.a {
+            let lin = ga * col_scale;
+            let out = if lin > 0.0 { lin.log10() } else { f64::NAN };
+            let v = out as f32;
+            if v.is_finite() {
+                let vf = v as f64;
+                min = min.min(vf);
+                max = max.max(vf);
             }
-        } else {
-            lin
-        };
-        let v = out as f32;
-        if v.is_finite() {
-            let vf = v as f64;
-            min = min.min(vf);
-            max = max.max(vf);
+            values.push(v);
         }
-        values.push(v);
+    } else {
+        for p in 0..n_pix {
+            let lin = if g.b[p] <= 0.0 {
+                f64::NAN
+            } else if acc != Acc::Sum {
+                g.a[p]
+            } else if sigma {
+                (g.c[p] / g.b[p]).max(0.0).sqrt()
+            } else {
+                g.a[p] / g.b[p]
+            };
+            let out = if is_log {
+                if lin > 0.0 {
+                    lin.log10()
+                } else {
+                    f64::NAN
+                }
+            } else {
+                lin
+            };
+            let v = out as f32;
+            if v.is_finite() {
+                let vf = v as f64;
+                min = min.min(vf);
+                max = max.max(vf);
+            }
+            values.push(v);
+        }
     }
     if !min.is_finite() {
         (min, max) = (0.0, 0.0);
@@ -1402,47 +1403,61 @@ fn finalize_stellar_composite(
         8.0
     };
 
+    const INV_3: f64 = 1.0 / 3.0;
+    let mut log_sb = Vec::with_capacity(n_pix);
+    let (mut sb_min, mut sb_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut total_flux = 0.0_f64;
+
+    // Fuse dust attenuation with log_sb / min / max / total_flux accumulation in one pass.
     let att: Option<[Vec<f64>; 3]> = if let Some(col) = nz_col.filter(|_| dust_screen) {
         let mut ei = Vec::with_capacity(n_pix);
         let mut er = Vec::with_capacity(n_pix);
         let mut eg = Vec::with_capacity(n_pix);
         for p in 0..n_pix {
             let c = col[p];
-            if c > 0.0 {
-                ei.push(band_i[p] * (DUST_EXP_I * c).exp());
-                er.push(band_r[p] * (DUST_EXP_R * c).exp());
-                eg.push(band_g[p] * (DUST_EXP_G * c).exp());
+            let (vi, vr, vg) = if c > 0.0 {
+                (
+                    band_i[p] * (DUST_EXP_I * c).exp(),
+                    band_r[p] * (DUST_EXP_R * c).exp(),
+                    band_g[p] * (DUST_EXP_G * c).exp(),
+                )
             } else {
-                ei.push(band_i[p]);
-                er.push(band_r[p]);
-                eg.push(band_g[p]);
+                (band_i[p], band_r[p], band_g[p])
+            };
+            ei.push(vi);
+            er.push(vr);
+            eg.push(vg);
+            let mean_i = (vi + vr + vg) * INV_3;
+            if mean_i > 0.0 && mean_i.is_finite() {
+                total_flux += mean_i;
+                let lv = mean_i.log10();
+                sb_min = sb_min.min(lv);
+                sb_max = sb_max.max(lv);
+                log_sb.push(lv as f32);
+            } else {
+                log_sb.push(f32::NAN);
             }
         }
         Some([ei, er, eg])
     } else {
+        for p in 0..n_pix {
+            let mean_i = (band_i[p] + band_r[p] + band_g[p]) * INV_3;
+            if mean_i > 0.0 && mean_i.is_finite() {
+                total_flux += mean_i;
+                let lv = mean_i.log10();
+                sb_min = sb_min.min(lv);
+                sb_max = sb_max.max(lv);
+                log_sb.push(lv as f32);
+            } else {
+                log_sb.push(f32::NAN);
+            }
+        }
         None
     };
     let (eff_i, eff_r, eff_g): (&[f64], &[f64], &[f64]) = match &att {
         Some([ei, er, eg]) => (ei, er, eg),
         None => (band_i, band_r, band_g),
     };
-
-    const INV_3: f64 = 1.0 / 3.0;
-    let mut log_sb = Vec::with_capacity(n_pix);
-    let (mut sb_min, mut sb_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut total_flux = 0.0_f64;
-    for p in 0..n_pix {
-        let mean_i = (eff_i[p] + eff_r[p] + eff_g[p]) * INV_3;
-        if mean_i > 0.0 && mean_i.is_finite() {
-            total_flux += mean_i;
-            let lv = mean_i.log10();
-            sb_min = sb_min.min(lv);
-            sb_max = sb_max.max(lv);
-            log_sb.push(lv as f32);
-        } else {
-            log_sb.push(f32::NAN);
-        }
-    }
     let (sb_p5, sb_p99) = if sb_min.is_finite() {
         scale_invariant_percentiles(&log_sb, 5.0, 99.0)
     } else {
@@ -2433,27 +2448,44 @@ pub fn colorize_field_map_rgba(values: &[f32], vmin: f64, vmax: f64, colormap: &
     } else {
         0.0
     };
+    let max_idx = stops.len() - 2;
     let segs = (stops.len() - 1) as f64;
-    let mut out = Vec::with_capacity(values.len() * 4);
-    for &raw in values {
-        if !raw.is_finite() {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-            continue;
+    let mut out = vec![0u8; values.len() * 4];
+    if inv_span > 0.0 {
+        for (i, &raw) in values.iter().enumerate() {
+            if !raw.is_finite() {
+                continue;
+            }
+            let t = ((f64::from(raw) - vmin) * inv_span).clamp(0.0, 1.0);
+            let pos = t * segs;
+            let i0 = (pos.floor() as usize).min(max_idx);
+            let frac = pos - (i0 as f64);
+            let c0 = stops[i0];
+            let c1 = stops[i0 + 1];
+            let o = i * 4;
+            out[o] = ((c0[0] + (c1[0] - c0[0]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[o + 1] = ((c0[1] + (c1[1] - c0[1]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[o + 2] = ((c0[2] + (c1[2] - c0[2]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
+            out[o + 3] = 255;
         }
-        let t = if inv_span > 0.0 {
-            ((f64::from(raw) - vmin) * inv_span).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let pos = t * segs;
-        let i0 = (pos.floor() as usize).min(stops.len() - 2);
+    } else {
+        let pos = 0.5 * segs;
+        let i0 = (pos.floor() as usize).min(max_idx);
         let frac = pos - (i0 as f64);
         let c0 = stops[i0];
         let c1 = stops[i0 + 1];
-        let r = ((c0[0] + (c1[0] - c0[0]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
-        let g = ((c0[1] + (c1[1] - c0[1]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
-        let b = ((c0[2] + (c1[2] - c0[2]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8;
-        out.extend_from_slice(&[r, g, b, 255]);
+        let mid_rgba = [
+            ((c0[0] + (c1[0] - c0[0]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((c0[1] + (c1[1] - c0[1]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8,
+            ((c0[2] + (c1[2] - c0[2]) * frac) * 255.0).round().clamp(0.0, 255.0) as u8,
+            255,
+        ];
+        for (i, &raw) in values.iter().enumerate() {
+            if raw.is_finite() {
+                let o = i * 4;
+                out[o..o + 4].copy_from_slice(&mid_rgba);
+            }
+        }
     }
     out
 }
@@ -3641,5 +3673,35 @@ mod tests {
             );
             assert_eq!(single.rgba8, panel.rgba8, "dust_screen={dust_screen}: RGBA8 mismatch");
         }
+    }
+
+    #[test]
+    fn wave105a_maps_golden_parity() {
+        let snap = slab(8, 4, 40.0, 20.0, |z| 1e5 * (1.0 + 0.02 * z));
+        // 1. Verify MaxIp & MinIp O(1) support check matches exact slab extrema.
+        let max_map = render_field_map(&snap, &req(&snap, "temp", MapMethod::MaxIp)).unwrap();
+        let min_map = render_field_map(&snap, &req(&snap, "temp", MapMethod::MinIp)).unwrap();
+        assert_eq!(max_map.cells_used, snap.len());
+        assert_eq!(min_map.cells_used, snap.len());
+        assert!(max_map.max >= min_map.max);
+
+        // 2. Verify hoisted surface_brightness_cgs prefactor matches direct per-pixel call to <= 1e-12.
+        let sb_map = render_field_map(&snap, &req(&snap, "sb_ha", MapMethod::Column)).unwrap();
+        let z = snap.meta.redshift.max(0.0);
+        let direct_prefactor = surface_brightness_cgs(1.0, z);
+        let expected_sb = surface_brightness_cgs(1.234e-15, z);
+        let hoisted_sb = 1.234e-15 * direct_prefactor;
+        assert!(((hoisted_sb - expected_sb) / expected_sb).abs() <= 1e-12);
+        assert!(sb_map.max.is_finite());
+
+        // 3. Verify colorize_field_map_rgba handles normal span, degenerate span, and NaN cleanly.
+        let vals = [0.0_f32, 0.5, 1.0, f32::NAN];
+        let rgba_norm = colorize_field_map_rgba(&vals, 0.0, 1.0, "viridis");
+        assert_eq!(rgba_norm.len(), 16);
+        assert_eq!(&rgba_norm[12..16], &[0, 0, 0, 0]);
+        assert_eq!(rgba_norm[3], 255);
+        let rgba_flat = colorize_field_map_rgba(&vals, 1.0, 1.0, "inferno");
+        assert_eq!(&rgba_flat[0..4], &rgba_flat[4..8]);
+        assert_eq!(&rgba_flat[12..16], &[0, 0, 0, 0]);
     }
 }
