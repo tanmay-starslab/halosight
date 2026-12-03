@@ -383,23 +383,29 @@ fn build_los_profile(
             let mut b_max_nh = lo;
             let mut b_min_t = lo;
             let mut b_max_t = lo;
-            let mut log_t_sum = 0.0_f64;
+            let mut min_t_val = samples[lo].temp_k;
+            let mut max_t_val = samples[lo].temp_k;
+            let mut max_nh_val = samples[lo].nh_cm3;
+            let mut ln_t_sum = 0.0_f64;
             for (offset, s) in samples[lo..hi].iter().enumerate() {
                 let i = lo + offset;
-                if s.nh_cm3 > samples[b_max_nh].nh_cm3 {
+                if s.nh_cm3 > max_nh_val {
+                    max_nh_val = s.nh_cm3;
                     b_max_nh = i;
                 }
-                if s.temp_k < samples[b_min_t].temp_k {
+                if s.temp_k < min_t_val {
+                    min_t_val = s.temp_k;
                     b_min_t = i;
                 }
-                if s.temp_k > samples[b_max_t].temp_k {
+                if s.temp_k > max_t_val {
+                    max_t_val = s.temp_k;
                     b_max_t = i;
                 }
-                log_t_sum += s.temp_k.max(1.0).log10();
+                ln_t_sum += s.temp_k.max(1.0).ln();
             }
-            let mean_log_t = log_t_sum / ((hi - lo) as f64);
-            let dev_min = (mean_log_t - samples[b_min_t].temp_k.max(1.0).log10()).abs();
-            let dev_max = (samples[b_max_t].temp_k.max(1.0).log10() - mean_log_t).abs();
+            let mean_ln_t = ln_t_sum / ((hi - lo) as f64);
+            let dev_min = (mean_ln_t - min_t_val.max(1.0).ln()).abs();
+            let dev_max = (max_t_val.max(1.0).ln() - mean_ln_t).abs();
             let b_ext_t = if dev_max >= dev_min { b_max_t } else { b_min_t };
 
             chosen.push(b_max_nh);
@@ -543,6 +549,10 @@ impl SpatialIndex {
         let inv_1pz2 = inv_1pz * inv_1pz;
         let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
         let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5;
+        let dm_kpc_pref = inv_1pz * KPC_TO_PC;
+        let rm_kpc_pref = RM_PREFACTOR * inv_1pz2 * KPC_TO_PC;
+        let y_kpc_pref = tsz_prefactor * KPC_TO_CM;
+        let ksz_kpc_pref = ksz_prefactor * KPC_TO_CM;
 
         let mut column_densities_cm2 = [0.0_f64; NUM_IONS];
         let mut total_nh_cm2 = 0.0_f64;
@@ -556,22 +566,21 @@ impl SpatialIndex {
         for sample in &samples {
             let dl_kpc = sample.dl_kpc;
             let dl_cm = dl_kpc * KPC_TO_CM;
-            let dl_pc = dl_kpc * KPC_TO_PC;
             covered_path_kpc += dl_kpc;
             total_nh_cm2 += sample.nh_cm3 * dl_cm;
             for (i, col) in column_densities_cm2.iter_mut().enumerate() {
                 *col += sample.ion_densities[i] * dl_cm;
             }
 
-            let ne = snapshot.electron_density(sample.cell_index);
-            dm_acc += ne * inv_1pz * dl_pc;
+            let ne_dl = snapshot.electron_density(sample.cell_index) * dl_kpc;
+            dm_acc += ne_dl * dm_kpc_pref;
             if has_bfield {
                 let b = snapshot.b_field_ug(sample.cell_index);
                 let b_par = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
-                rm_acc += RM_PREFACTOR * ne * b_par * inv_1pz2 * dl_pc;
+                rm_acc += ne_dl * b_par * rm_kpc_pref;
             }
-            y_acc += tsz_prefactor * ne * sample.temp_k.max(0.0) * dl_cm;
-            ksz_b_acc += ksz_prefactor * ne * sample.v_los_kms * dl_cm;
+            y_acc += ne_dl * sample.temp_k.max(0.0) * y_kpc_pref;
+            ksz_b_acc += ne_dl * sample.v_los_kms * ksz_kpc_pref;
             cum_mm.push((dm_acc, rm_acc, y_acc));
         }
 
@@ -1649,8 +1658,9 @@ pub fn cast_compound_periodic_ray_cancellable(
         });
     }
 
-    // Evaluate cell physics, O(1) monotonic cosmological redshift z(s), and 16 ion densities in parallel
-    let evaluated: Vec<(RayCellSample, f64)> = raw_cells
+    // Evaluate cell physics, O(1) monotonic cosmological redshift z(s), and 16 ion densities in parallel,
+    // unzipping directly into (samples, sample_redshifts) to avoid an intermediate Vec<(RayCellSample, f64)> copy.
+    let (mut samples, sample_redshifts): (Vec<RayCellSample>, Vec<f64>) = raw_cells
         .into_par_iter()
         .map(|(cell_idx, s_mid, dl_kpc)| {
             let nh = snapshot.nh_cm3[cell_idx] as f64;
@@ -1677,18 +1687,14 @@ pub fn cast_compound_periodic_ray_cancellable(
                 z_cell,
             )
         })
-        .collect();
-
-    let mut samples: Vec<RayCellSample> = Vec::with_capacity(evaluated.len());
-    let mut sample_redshifts: Vec<f64> = Vec::with_capacity(evaluated.len());
-    for (s, zc) in evaluated {
-        samples.push(s);
-        sample_redshifts.push(zc);
-    }
+        .unzip();
 
     // Integrate column densities & multi-messenger observables (with local 1/(1+z(s)) weighting)
     let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
     let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5;
+    let rm_kpc_base = RM_PREFACTOR * KPC_TO_PC;
+    let y_kpc_pref = tsz_prefactor * KPC_TO_CM;
+    let ksz_kpc_pref = ksz_prefactor * KPC_TO_CM;
 
     let mut column_densities_cm2 = [0.0_f64; NUM_IONS];
     let mut total_nh_cm2 = 0.0_f64;
@@ -1702,9 +1708,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     for (sample, &z_cell) in samples.iter().zip(sample_redshifts.iter()) {
         let dl_kpc = sample.dl_kpc;
         let dl_cm = dl_kpc * KPC_TO_CM;
-        let dl_pc = dl_kpc * KPC_TO_PC;
         let inv_1pz = 1.0 / (1.0 + z_cell.max(0.0));
-        let inv_1pz2 = inv_1pz * inv_1pz;
 
         covered_path_kpc += dl_kpc;
         total_nh_cm2 += sample.nh_cm3 * dl_cm;
@@ -1712,15 +1716,15 @@ pub fn cast_compound_periodic_ray_cancellable(
             *col += sample.ion_densities[i] * dl_cm;
         }
 
-        let ne = snapshot.electron_density(sample.cell_index);
-        dm_acc += ne * inv_1pz * dl_pc;
+        let ne_dl = snapshot.electron_density(sample.cell_index) * dl_kpc;
+        dm_acc += ne_dl * inv_1pz * KPC_TO_PC;
         if has_bfield {
             let b = snapshot.b_field_ug(sample.cell_index);
             let b_par = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
-            rm_acc += RM_PREFACTOR * ne * b_par * inv_1pz2 * dl_pc;
+            rm_acc += ne_dl * b_par * (inv_1pz * inv_1pz) * rm_kpc_base;
         }
-        y_acc += tsz_prefactor * ne * sample.temp_k.max(0.0) * dl_cm;
-        ksz_b_acc += ksz_prefactor * ne * sample.v_los_kms * dl_cm;
+        y_acc += ne_dl * sample.temp_k.max(0.0) * y_kpc_pref;
+        ksz_b_acc += ne_dl * sample.v_los_kms * ksz_kpc_pref;
         cum_mm.push((dm_acc, rm_acc, y_acc));
     }
 
@@ -3613,5 +3617,72 @@ mod tests {
             assert_eq!(res.samples.len(), single.samples.len());
             assert!((res.total_nh_cm2 - single.total_nh_cm2).abs() <= 1e-12 * single.total_nh_cm2.max(1.0));
         }
+    }
+
+    #[test]
+    fn perf_b53_raycast_hoisted_mm_unzip_and_los_profile_parity() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(1024)).unwrap();
+        let index = SpatialIndex::build(&snap);
+        let z_red = 0.35;
+        let spec = RaySpec {
+            origin_kpc: [-60.0, 12.0, -8.0],
+            direction: [1.0, 0.05, 0.02],
+            length_kpc: 120.0,
+            step_kpc: Some(0.3),
+            num_samples: None,
+            redshift: Some(z_red),
+            hubble_flow: false,
+        };
+        let res = index.cast_ray(&snap, &spec);
+        assert!(res.samples.len() > 6);
+
+        // Exercise bucketed ln(T) extremum selection in build_los_profile with a small cap
+        let dummy_cum = vec![(0.0, 0.0, 0.0); res.samples.len()];
+        let compact_los = build_los_profile(&res.samples, &dummy_cum, 0.0, 6);
+        assert!(!compact_los.is_empty() && compact_los.len() <= 6);
+
+        // Verify hoisted multi-messenger integrals match unhoisted reference formula to <= 1e-12
+        let inv_1pz = 1.0 / (1.0 + z_red);
+        let tsz_pref = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
+        let ksz_pref = -(SIGMA_T_CM2 / C_CMS) * 1.0e5;
+        let mut dm_ref = 0.0;
+        let mut y_ref = 0.0;
+        let mut ksz_ref = 0.0;
+        for s in &res.samples {
+            let ne = snap.electron_density(s.cell_index);
+            dm_ref += ne * inv_1pz * (s.dl_kpc * KPC_TO_PC);
+            y_ref += tsz_pref * ne * s.temp_k.max(0.0) * (s.dl_kpc * KPC_TO_CM);
+            ksz_ref += ksz_pref * ne * s.v_los_kms * (s.dl_kpc * KPC_TO_CM);
+        }
+        assert!((res.multi_messenger.dm_pc_cm3 - dm_ref).abs() <= 1e-12 * dm_ref.abs().max(1.0));
+        assert!((res.multi_messenger.compton_y - y_ref).abs() <= 1e-12 * y_ref.abs().max(1e-30));
+        assert!((res.multi_messenger.ksz_b - ksz_ref).abs() <= 1e-12 * ksz_ref.abs().max(1e-30));
+
+        // Verify compound periodic ray unzip preserves lengths, redshifts, and DM integral
+        let compound = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [-40.0, 10.0, 5.0],
+            [1.0, 0.15, 0.05],
+            0.2,
+            250.0,
+            false,
+        );
+        assert_eq!(compound.ray.samples.len(), compound.sample_redshifts.len());
+        assert!(!compound.ray.samples.is_empty());
+        let mut dm_comp_ref = 0.0;
+        for (s, &zc) in compound
+            .ray
+            .samples
+            .iter()
+            .zip(compound.sample_redshifts.iter())
+        {
+            let ne = snap.electron_density(s.cell_index);
+            dm_comp_ref += ne * (1.0 / (1.0 + zc.max(0.0))) * (s.dl_kpc * KPC_TO_PC);
+        }
+        assert!(
+            (compound.ray.multi_messenger.dm_pc_cm3 - dm_comp_ref).abs()
+                <= 1e-12 * dm_comp_ref.abs().max(1.0)
+        );
     }
 }

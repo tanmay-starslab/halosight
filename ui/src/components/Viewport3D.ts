@@ -58,8 +58,11 @@ function ensureLodHudStyles(): void {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  max-width: clamp(180px, calc(100% - 620px), 320px);
+  max-width: min(320px, calc(100% - 340px));
   pointer-events: none;
+}
+.cgs-hud-status-lane.cgs-hud-lane-compact .cgs-lod-hud {
+  display: none;
 }
 .cgs-lod-hud {
   position: relative;
@@ -67,6 +70,7 @@ function ensureLodHudStyles(): void {
   align-items: center;
   gap: 7px;
   height: 24px;
+  max-width: 100%;
   padding: 0 10px;
   border-radius: 8px;
   background: var(--bg-glass-strong, rgba(16, 20, 28, 0.84));
@@ -78,6 +82,9 @@ function ensureLodHudStyles(): void {
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: auto;
   transition: opacity 280ms ease, border-color 180ms ease;
 }
@@ -142,7 +149,7 @@ function ensureRenderStudioToggleStyles(): void {
   position: absolute;
   top: 48px;
   right: 12px;
-  bottom: 168px;
+  bottom: 192px;
   width: min(332px, calc(100% - 76px));
   max-width: calc(100% - 76px);
   z-index: 18;
@@ -445,11 +452,6 @@ function ensureCameraPresetStyles(): void {
   opacity: 0;
   pointer-events: none;
   transform: translateY(-4px);
-}
-@media (max-height: 680px) {
-  .cgs-cam-preset-pill {
-    top: clamp(296px, calc(100% - 172px), 374px);
-  }
 }
 .cgs-cam-preset-btn {
   appearance: none;
@@ -1163,11 +1165,13 @@ export class Viewport3D {
   }
 
   private updatePresetPillVisibility(): void {
-    if (!this.presetPillEl) return;
-    // Left-docked camera rail (left: 12px, top: 374px, width: 44px) clears #v3d-left-rail (y=52..366px);
-    // hide when viewport height cannot fit both vertical rails cleanly.
+    const width = this.el.clientWidth || 0;
     const height = this.el.clientHeight || 0;
-    const hideForTinyHeight = height > 0 && height < 512;
+    this.hudStatusLaneEl?.classList.toggle('cgs-hud-lane-compact', width > 0 && width < 480);
+    if (!this.presetPillEl) return;
+    // Left-docked camera rail (left: 12px, top: 374px, width: 44px, height: ~135px) clears #v3d-left-rail
+    // (y=52..366px) and bottom-left .v3d-scale (bottom: 14px, height: ~30px); hide when height < 564px.
+    const hideForTinyHeight = height > 0 && height < 564;
     this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
@@ -1178,6 +1182,8 @@ export class Viewport3D {
       const lane = document.createElement('div');
       lane.className = 'cgs-hud-status-lane';
       lane.setAttribute('data-hud-status-lane', '');
+      const width = this.el.clientWidth || 0;
+      lane.classList.toggle('cgs-hud-lane-compact', width > 0 && width < 480);
       this.el.appendChild(lane);
       this.hudStatusLaneEl = lane;
     }
@@ -1669,7 +1675,10 @@ export class Viewport3D {
   }
 
   onRenderStudioOpenChange(open: boolean): void {
-    if (!open || !this.drawerOpen) return;
+    if (!open) return;
+    // A64-01: Close iframe #v3-save-pop whenever Render Studio opens so the host drawer never obscures it.
+    this.post({ type: 'cgs-close-save-pop' });
+    if (!this.drawerOpen) return;
     const width = this.el.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0);
     if (width > 0 && width < 720) {
       this.post({ type: 'cgs-toggle-controls', open: false });
@@ -2081,6 +2090,10 @@ export class Viewport3D {
       } else {
         this.syncActivePresetUI(null);
         this.renderStudioPanel?.clearActiveCameraBookmark();
+      }
+    } else if (msg.type === 'cgs-save-pop-state') {
+      if (Boolean(msg.open) && this.renderStudioPanel?.isOpen()) {
+        this.renderStudioPanel.setOpen(false);
       }
     } else if (msg.type === 'cgs-drawer-state') {
       this.drawerOpen = Boolean(msg.open);
