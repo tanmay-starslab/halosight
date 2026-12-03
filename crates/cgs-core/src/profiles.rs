@@ -1460,6 +1460,74 @@ fn compute_cuspiness_alpha(bins: &[RadialShellBin], target_r_kpc: f64) -> f64 {
     -(b_hi.ne_cm3 / b_lo.ne_cm3).ln() / dlnr
 }
 
+/// Exact dimensionless double-$\beta$ spherical volume integral over $[x_{\mathrm{lo}}, x_{\mathrm{hi}}]$
+/// where $x = r / R_{200c}$:
+/// $$I_{\mathrm{vol}}(x_{\mathrm{lo}}, x_{\mathrm{hi}}) = \int_{x_{\mathrm{lo}}}^{x_{\mathrm{hi}}} 3 x^2 \left[(1 + (x/0.035)^2)^{-0.95} + 0.04 (1 + (x/0.22)^2)^{-0.85}\right] dx$$
+/// Evaluated via 8-point Gauss-Legendre quadrature split at core-radius knots so enclosed gas mass
+/// is grid-independent and strictly monotonic across coarse or custom radial grids.
+fn double_beta_vol_integral(x_lo: f64, x_hi: f64) -> f64 {
+    const GL8_X: [f64; 8] = [
+        -0.960_289_856_497_536_2,
+        -0.796_666_477_413_626_7,
+        -0.525_532_409_916_329,
+        -0.183_434_642_495_649_8,
+        0.183_434_642_495_649_8,
+        0.525_532_409_916_329,
+        0.796_666_477_413_626_7,
+        0.960_289_856_497_536_2,
+    ];
+    const GL8_W: [f64; 8] = [
+        0.101_228_536_290_376_26,
+        0.222_381_034_453_374_47,
+        0.313_706_645_877_887_3,
+        0.362_683_783_378_362,
+        0.362_683_783_378_362,
+        0.313_706_645_877_887_3,
+        0.222_381_034_453_374_47,
+        0.101_228_536_290_376_26,
+    ];
+    const INV_XC1: f64 = 1.0 / 0.035;
+    const INV_XC2: f64 = 1.0 / 0.22;
+
+    if x_hi <= x_lo {
+        return 0.0;
+    }
+
+    let gl8_panel = |a: f64, b: f64| -> f64 {
+        let mid = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        let mut acc = 0.0;
+        for k in 0..8 {
+            let x = mid + half * GL8_X[k];
+            let u1 = x * INV_XC1;
+            let u2 = x * INV_XC2;
+            let integrand =
+                3.0 * x * x * ((1.0 + u1 * u1).powf(-0.95) + 0.04 * (1.0 + u2 * u2).powf(-0.85));
+            acc += GL8_W[k] * integrand;
+        }
+        half * acc
+    };
+
+    let mut knots = [0.0_f64; 5];
+    let mut n_knots = 0usize;
+    knots[n_knots] = x_lo;
+    n_knots += 1;
+    for k in [0.035_f64, 0.22_f64, 1.0_f64] {
+        if x_lo < k && k < x_hi {
+            knots[n_knots] = k;
+            n_knots += 1;
+        }
+    }
+    knots[n_knots] = x_hi;
+    n_knots += 1;
+
+    let mut total = 0.0;
+    for i in 0..(n_knots - 1) {
+        total += gl8_panel(knots[i], knots[i + 1]);
+    }
+    total
+}
+
 /// Generate a physically calibrated analytical NFW + double-$\beta$ thermodynamic reference profile
 /// for hosted catalog objects when no local 3D Voronoi snapshot is loaded.
 pub fn compute_virial_reference_profile(
@@ -1544,8 +1612,11 @@ pub fn compute_virial_reference_profile(
         RadialProfileSector::MinorOutflow => (0.82, 1.28, 1.45, 2.35, 0.40),
     };
 
-    // Double-beta electron density profile calibrated to Milky Way CGM & TNG-Cluster ICM
-    let ne0_core = if is_cluster { 0.032 } else { 0.008 } * ne_sec;
+    // Double-beta electron density profile calibrated to Milky Way CGM & TNG-Cluster ICM.
+    // Normalize the all-sky amplitude using the same double-beta volume integral as m_enc_gas
+    // so spherical baryonic mass inside R_200c obeys M_gas(<R_200c) + M_star(<R_200c) <= f_b * M_200c
+    // for any radial binning (Audit A56C-14).
+    let double_beta_r200_vol_integral = double_beta_vol_integral(0.0, 1.0);
     let rc1 = 0.035 * r200c_kpc;
     let rc2 = 0.22 * r200c_kpc;
 
@@ -1561,6 +1632,24 @@ pub fn compute_virial_reference_profile(
     let mdot_scale = (m200c_msun / 1.0e12).powf(0.85);
     let shell_mass_prefactor =
         (4.0 * std::f64::consts::PI / 3.0) * KPC_CM.powi(3) * (M_P_G / HYDROGEN_MASS_FRAC) / MSUN_G;
+    let a_hernq = (0.015 * r200c_kpc).max(1.5);
+    let h_r200 = r200c_kpc / (r200c_kpc + a_hernq);
+    let h_r200_sq = h_r200 * h_r200;
+    // Cap effective stellar mass so stars alone cannot exhaust or exceed the cosmic baryon budget
+    // f_b * M_200c inside R_200c, preserving a positive gas budget for well-conditioned thermodynamics.
+    let max_mstar_r200 = 0.95 * f_b * m200c_msun;
+    let mstar_eff_msun = mstar_msun.min(max_mstar_r200 / h_r200_sq);
+    let m_star_r200 = mstar_eff_msun * h_r200_sq;
+    let m_gas_budget = (f_b * m200c_msun - m_star_r200).max(0.0);
+    let ne0_raw = if is_cluster { 0.032 } else { 0.008 };
+    let r200c_cubed_pref = r200c_kpc.powi(3) * shell_mass_prefactor;
+    let m_gas_raw_r200 = (ne0_raw * inv_ne_over_nh) * r200c_cubed_pref * double_beta_r200_vol_integral;
+    let ne0_allsky = if m_gas_raw_r200 > m_gas_budget {
+        ne0_raw * (m_gas_budget / m_gas_raw_r200)
+    } else {
+        ne0_raw
+    };
+    let gas_mass_norm = (ne0_allsky * inv_ne_over_nh) * r200c_cubed_pref;
     let (r_sb_in, r_sb_out) = if r_max_kpc >= 80.0 {
         (40.0, 400.0)
     } else {
@@ -1571,10 +1660,10 @@ pub fn compute_virial_reference_profile(
 
     let mut bins = Vec::with_capacity(n_bins);
     let mut ln_pth_bins = Vec::with_capacity(n_bins);
-    let mut cum_gas = 0.0_f64;
+    let mut cum_vol_integral = 0.0_f64;
+    let mut x200_prev = 0.0_f64;
     let mut sx_in = 0.0_f64;
     let mut sx_out = 0.0_f64;
-    let a_hernq = (0.015 * r200c_kpc).max(1.5);
     let mut r_in = r_min_kpc;
 
     for i in 0..n_bins {
@@ -1589,9 +1678,11 @@ pub fn compute_virial_reference_profile(
 
         let u1 = r_mid * inv_rc1;
         let u2 = r_mid * inv_rc2;
-        let ne = ne0_core * (1.0 + u1 * u1).powf(-0.95)
-            + (0.04 * ne0_core) * (1.0 + u2 * u2).powf(-0.85);
-        let nh = ne * inv_ne_over_nh;
+        let ne_allsky = ne0_allsky
+            * ((1.0 + u1 * u1).powf(-0.95) + 0.04 * (1.0 + u2 * u2).powf(-0.85));
+        let nh_allsky = ne_allsky * inv_ne_over_nh;
+        let ne = ne_allsky * ne_sec;
+        let nh = nh_allsky * ne_sec;
 
         // Vikhlinin+06 / cool-core radial temperature profile (compute u_cool once)
         let u_cool = (x200 / 0.08).powf(1.4);
@@ -1613,14 +1704,16 @@ pub fn compute_virial_reference_profile(
         let pth = NTOT_OVER_NE_IONIZED * ne * K_B_ERG * t_mw_k;
         ln_pth_bins.push(pth.ln());
 
-        // Shell gas mass from density * spherical shell volume
+        // Analytical enclosed gas mass inside r_mid from the unmodulated all-sky double-beta
+        // profile so spherical gravity g(r), t_ff(r), and M_enc_total(<r) are both sector-invariant
+        // and grid-independent (consistent with analytical m_star_enc and m_dm_enc).
         let shell_r3 = r_out * r_out * r_out - r_in * r_in * r_in;
-        let shell_mass_msun = nh * shell_r3 * shell_mass_prefactor;
-        let m_enc_gas = cum_gas + 0.5 * shell_mass_msun;
-        cum_gas += shell_mass_msun;
+        cum_vol_integral += double_beta_vol_integral(x200_prev, x200);
+        x200_prev = x200;
+        let m_enc_gas = gas_mass_norm * cum_vol_integral;
 
         let h_frac = r_mid / (r_mid + a_hernq);
-        let m_star_enc = mstar_msun * h_frac * h_frac;
+        let m_star_enc = mstar_eff_msun * h_frac * h_frac;
         let m_dm_enc = m_dm_norm * nfw_mass_fn(r_mid * inv_rs);
         let m_enc_total = (m_enc_gas + m_star_enc + m_dm_enc).max(1.0);
 
@@ -2734,6 +2827,209 @@ mod tests {
             "virial c_SB parity mismatch: {} vs {}",
             prof.scorecard.c_sb,
             c_sb_ref
+        );
+    }
+
+    #[test]
+    fn virial_reference_profile_sector_invariant_gravity_and_baryon_cap() {
+        // Audit A56C-14:
+        // 1. Spherical gravitational mass M_enc_gas, M_enc_total, and t_ff must be invariant
+        //    across AllSky / MajorDisk / MinorOutflow sectors (unmodulated all-sky density).
+        // 2. Default ICM cluster double-beta density must be normalized so
+        //    M_gas(<R_200c) + M_star(<R_200c) <= f_b * M_200c and M_enc_total(<R_200c) <= M_200c.
+        let icm_meta = HaloReferenceMeta {
+            name: Some("A56C-14-ICM".to_string()),
+            scale: Some("ICM".to_string()),
+            m200c: Some(4.5e14),
+            r200c: Some(1550.0),
+            mstar: None, // defaults to 0.03 * M_200c
+            redshift: Some(0.0),
+        };
+        let req_all = RadialProfileRequest {
+            n_bins: 24,
+            sector: RadialProfileSector::AllSky,
+            ..Default::default()
+        };
+        let req_disk = RadialProfileRequest {
+            sector: RadialProfileSector::MajorDisk,
+            ..req_all.clone()
+        };
+        let req_out = RadialProfileRequest {
+            sector: RadialProfileSector::MinorOutflow,
+            ..req_all.clone()
+        };
+
+        let p_all = compute_virial_reference_profile(&icm_meta, &req_all);
+        let p_disk = compute_virial_reference_profile(&icm_meta, &req_disk);
+        let p_out = compute_virial_reference_profile(&icm_meta, &req_out);
+
+        let f_b = 0.157_f64;
+        let m200 = 4.5e14_f64;
+        let r200 = 1550.0_f64;
+        let mstar = 0.03 * m200;
+        let a_hernq = (0.015 * r200).max(1.5);
+
+        for i in 0..p_all.bins.len() {
+            let a = &p_all.bins[i];
+            let d = &p_disk.bins[i];
+            let o = &p_out.bins[i];
+
+            // Spherical enclosed gas mass, total mass, and free-fall time are sector-invariant
+            assert!(
+                (d.m_enc_gas_msun - a.m_enc_gas_msun).abs() <= 1e-12 * a.m_enc_gas_msun.max(1.0),
+                "MajorDisk m_enc_gas shifted at bin {i}: {} vs {}",
+                d.m_enc_gas_msun,
+                a.m_enc_gas_msun
+            );
+            assert!(
+                (o.m_enc_gas_msun - a.m_enc_gas_msun).abs() <= 1e-12 * a.m_enc_gas_msun.max(1.0),
+                "MinorOutflow m_enc_gas shifted at bin {i}: {} vs {}",
+                o.m_enc_gas_msun,
+                a.m_enc_gas_msun
+            );
+            assert!(
+                (d.m_enc_total_msun - a.m_enc_total_msun).abs()
+                    <= 1e-12 * a.m_enc_total_msun.max(1.0),
+                "MajorDisk m_enc_total shifted at bin {i}"
+            );
+            assert!(
+                (o.m_enc_total_msun - a.m_enc_total_msun).abs()
+                    <= 1e-12 * a.m_enc_total_msun.max(1.0),
+                "MinorOutflow m_enc_total shifted at bin {i}"
+            );
+            assert!(
+                (d.tff_gyr - a.tff_gyr).abs() <= 1e-12 * a.tff_gyr.max(1e-12),
+                "MajorDisk t_ff shifted at bin {i}: {} vs {}",
+                d.tff_gyr,
+                a.tff_gyr
+            );
+            assert!(
+                (o.tff_gyr - a.tff_gyr).abs() <= 1e-12 * a.tff_gyr.max(1e-12),
+                "MinorOutflow t_ff shifted at bin {i}: {} vs {}",
+                o.tff_gyr,
+                a.tff_gyr
+            );
+
+            // Local sector electron density modulation still applies to thermodynamics
+            assert!(
+                ((d.ne_cm3 / a.ne_cm3) - 1.35).abs() < 1e-12,
+                "MajorDisk ne modulation expected 1.35, got {}",
+                d.ne_cm3 / a.ne_cm3
+            );
+            assert!(
+                ((o.ne_cm3 / a.ne_cm3) - 0.82).abs() < 1e-12,
+                "MinorOutflow ne modulation expected 0.82, got {}",
+                o.ne_cm3 / a.ne_cm3
+            );
+
+            // Baryon & total mass conservation inside R_200c
+            if a.r_mid_kpc <= r200 {
+                let h_frac = a.r_mid_kpc / (a.r_mid_kpc + a_hernq);
+                let m_star_enc = mstar * h_frac * h_frac;
+                let m_baryon = a.m_enc_gas_msun + m_star_enc;
+                assert!(
+                    m_baryon <= f_b * m200 * (1.0 + 1e-9),
+                    "ICM baryonic mass exceeds f_b * M_200c at r={:.1} kpc: {:.3e} > {:.3e}",
+                    a.r_mid_kpc,
+                    m_baryon,
+                    f_b * m200
+                );
+                assert!(
+                    a.m_enc_total_msun <= m200 * (1.0 + 1e-9),
+                    "ICM total enclosed mass exceeds M_200c at r={:.1} kpc: {:.3e} > {:.3e}",
+                    a.r_mid_kpc,
+                    a.m_enc_total_msun,
+                    m200
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn virial_reference_profile_coarse_grid_and_excessive_mstar_baryon_cap() {
+        let icm_meta = HaloReferenceMeta {
+            name: Some("A56C-14-ICM-Coarse".to_string()),
+            scale: Some("ICM".to_string()),
+            m200c: Some(4.5e14),
+            r200c: Some(1550.0),
+            mstar: None,
+            redshift: Some(0.0),
+        };
+        let f_b = 0.157_f64;
+        let m200 = 4.5e14_f64;
+        let r200 = 1550.0_f64;
+        let mstar = 0.03 * m200;
+        let a_hernq = (0.015 * r200).max(1.5);
+
+        // 1. Coarse custom grid (n_bins = 8, r_min_kpc = 0.5) must still strictly obey the baryon cap
+        let coarse_req = RadialProfileRequest {
+            n_bins: 8,
+            r_min_kpc: Some(0.5),
+            sector: RadialProfileSector::AllSky,
+            ..Default::default()
+        };
+        let p_coarse = compute_virial_reference_profile(&icm_meta, &coarse_req);
+        for b in &p_coarse.bins {
+            if b.r_mid_kpc <= r200 {
+                let h_frac = b.r_mid_kpc / (b.r_mid_kpc + a_hernq);
+                let m_star_enc = mstar * h_frac * h_frac;
+                let m_baryon = b.m_enc_gas_msun + m_star_enc;
+                assert!(
+                    m_baryon <= f_b * m200 * (1.0 + 1e-9),
+                    "Coarse grid baryonic mass exceeds f_b * M_200c at r={:.1} kpc: {:.3e} > {:.3e}",
+                    b.r_mid_kpc,
+                    m_baryon,
+                    f_b * m200
+                );
+                assert!(
+                    b.m_enc_total_msun <= m200 * (1.0 + 1e-9),
+                    "Coarse grid total mass exceeds M_200c at r={:.1} kpc: {:.3e} > {:.3e}",
+                    b.r_mid_kpc,
+                    b.m_enc_total_msun,
+                    m200
+                );
+            }
+        }
+
+        // 2. Caller supplying mstar_msun > f_b * M_200c (e.g. 0.2 * M_200c) must be normalized so
+        //    total enclosed mass stays <= M_200c inside R_200c and gas thermodynamics do not collapse.
+        let excess_mstar_req = RadialProfileRequest {
+            n_bins: 24,
+            mstar_msun: Some(0.20 * m200),
+            sector: RadialProfileSector::AllSky,
+            ..Default::default()
+        };
+        let p_excess = compute_virial_reference_profile(&icm_meta, &excess_mstar_req);
+        for b in &p_excess.bins {
+            assert!(
+                b.ne_cm3.is_finite() && b.ne_cm3 > 0.0,
+                "Expected positive finite ne_cm3, got {}",
+                b.ne_cm3
+            );
+            assert!(
+                b.entropy_kev_cm2.is_finite() && b.entropy_kev_cm2 > 0.0,
+                "Expected positive finite entropy, got {}",
+                b.entropy_kev_cm2
+            );
+            assert!(
+                b.tcool_gyr.is_finite() && b.tcool_gyr > 0.0 && b.tff_gyr.is_finite() && b.tff_gyr > 0.0,
+                "Expected positive finite timescales"
+            );
+            if b.r_mid_kpc <= r200 {
+                assert!(
+                    b.m_enc_total_msun <= m200 * (1.0 + 1e-9),
+                    "Excess-mstar total mass exceeds M_200c at r={:.1} kpc: {:.3e} > {:.3e}",
+                    b.r_mid_kpc,
+                    b.m_enc_total_msun,
+                    m200
+                );
+            }
+        }
+        // Core gas density must remain physically non-collapsed (at least 1% of raw cluster core)
+        assert!(
+            p_excess.bins[0].ne_cm3 > 1.0e-4,
+            "Excess-mstar gas density collapsed unexpectedly: {}",
+            p_excess.bins[0].ne_cm3
         );
     }
 }

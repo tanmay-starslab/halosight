@@ -907,14 +907,19 @@ fn cloudy23_redshift_terms(redshift: f64) -> (f64, f64) {
 
 #[inline]
 fn cloudy23_fg20_transform(ion: IonId, log_nh: f64, log_t: f64, redshift: f64) -> (f64, f64) {
+    // Sanitize non-finite log_nh / log_t to NH_MIN / T_MIN (matching InterpCoords4D::from_log)
+    // so NaN or +/-inf inputs never propagate NaN through w_pie or delta_log_f_dr (Audit A56C-18).
+    let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
+    let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
+
     // Smooth PIE regime envelope: ~1 in diffuse cool/warm photoionized gas, -> 0 in high-density
     // self-shielded ISM (log nH >= -0.5) or hot collisional ionization equilibrium (log T >= 6).
-    let s_nh = 1.0 / (1.0 + ((log_nh - (-1.75)) / 0.45).exp());
-    let s_t = 1.0 / (1.0 + ((log_t - 5.65) / 0.25).exp());
+    let s_nh = 1.0 / (1.0 + ((log_nh_safe - (-1.75)) / 0.45).exp());
+    let s_t = 1.0 / (1.0 + ((log_t_safe - 5.65) / 0.25).exp());
     let w_pie = s_nh * s_t;
 
     if w_pie < 1e-6 {
-        return (log_nh, 0.0);
+        return (log_nh_safe, 0.0);
     }
 
     let (delta_log_u_base, heii_ramp) = cloudy23_redshift_terms(redshift);
@@ -922,11 +927,11 @@ fn cloudy23_fg20_transform(ion: IonId, log_nh: f64, log_t: f64, redshift: f64) -
 
     let delta_log_u = (delta_log_u_base + heii_ramp * heii_ion_boost) * w_pie;
     // U = Phi / (c * n_H) => shifting log U by +dU is equivalent to shifting log n_H by -dU.
-    let log_nh_eff = (log_nh - delta_log_u).clamp(NH_MIN, NH_MAX);
+    let log_nh_eff = (log_nh_safe - delta_log_u).clamp(NH_MIN, NH_MAX);
 
     // Hand-set DR offsets (cold 1e4 K PIE: CII -0.0008, CIV -0.0010, OVI -0.0017, SiIII -0.0015,
     // MgII +0.0003 dex); the warm-phase C/O/Si scaling is an assumption, not a CLOUDY fit.
-    let warm_dr_scale = 0.25 + 0.75 / (1.0 + (-(log_t - 4.45) / 0.25).exp());
+    let warm_dr_scale = 0.25 + 0.75 / (1.0 + (-(log_t_safe - 4.45) / 0.25).exp());
     let dr_dex = cloudy23_dr_dex(ion, warm_dr_scale);
 
     (log_nh_eff, dr_dex * w_pie)
@@ -1190,20 +1195,23 @@ impl FixedRedshiftCloudyLut {
         let offset = self.ion_offsets[ion.index()];
         debug_assert!(offset != usize::MAX, "ion {:?} was not included in FixedRedshiftCloudyLut", ion);
 
+        let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
+        let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
+
         let (log_nh_eff, delta_log_f_dr) = match self.model {
-            IonizationModel::Cloudy17Fg11 => (log_nh, 0.0),
+            IonizationModel::Cloudy17Fg11 => (log_nh_safe, 0.0),
             IonizationModel::Cloudy23Fg20 => {
-                let s_nh = 1.0 / (1.0 + ((log_nh - (-1.75)) / 0.45).exp());
-                let s_t = 1.0 / (1.0 + ((log_t - 5.65) / 0.25).exp());
+                let s_nh = 1.0 / (1.0 + ((log_nh_safe - (-1.75)) / 0.45).exp());
+                let s_t = 1.0 / (1.0 + ((log_t_safe - 5.65) / 0.25).exp());
                 let w_pie = s_nh * s_t;
                 if w_pie < 1e-6 {
-                    (log_nh, 0.0)
+                    (log_nh_safe, 0.0)
                 } else {
                     let heii_ion_boost = cloudy23_heii_ion_boost(ion);
                     let delta_log_u =
                         (self.delta_log_u_base + self.heii_ramp * heii_ion_boost) * w_pie;
-                    let nh_eff = (log_nh - delta_log_u).clamp(NH_MIN, NH_MAX);
-                    let warm_dr_scale = 0.25 + 0.75 / (1.0 + (-(log_t - 4.45) / 0.25).exp());
+                    let nh_eff = (log_nh_safe - delta_log_u).clamp(NH_MIN, NH_MAX);
+                    let warm_dr_scale = 0.25 + 0.75 / (1.0 + (-(log_t_safe - 4.45) / 0.25).exp());
                     let dr_dex = cloudy23_dr_dex(ion, warm_dr_scale);
                     (nh_eff, dr_dex * w_pie)
                 }
@@ -1211,7 +1219,7 @@ impl FixedRedshiftCloudyLut {
         };
 
         let (i_nh0, f_nh) = Self::nh_axis_coords(log_nh_eff);
-        let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z_sun, log_t);
+        let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z_sun, log_t_safe);
         let val = self.trilinear_at(offset, i_nh0, f_nh, i_z0, f_z, i_t0, f_t);
         if val <= LOGF_MIN + 1e-12 {
             LOGF_MIN
@@ -3311,6 +3319,93 @@ mod tests {
             assert!(r.cie_ratio_peak <= r.cie_ratio_max + 1e-6);
             assert!(r.pie_ratio_min <= r.pie_ratio_peak + 1e-6);
             assert!(r.pie_ratio_peak <= r.pie_ratio_max + 1e-6);
+        }
+    }
+
+    #[test]
+    fn cloudy23_fg20_sanitizes_non_finite_log_inputs() {
+        // Audit A56C-18: NaN / +/-inf in log_nh or log_t must be sanitized to NH_MIN / T_MIN
+        // under IonizationModel::Cloudy23Fg20 (matching Cloudy17Fg11), never propagating NaN.
+        let ions = [
+            IonId::HI,
+            IonId::CII,
+            IonId::CIV,
+            IonId::OVI,
+            IonId::SiIII,
+            IonId::MgII,
+            IonId::OVII,
+        ];
+        let lut = FixedRedshiftCloudyLut::new(0.5, IonizationModel::Cloudy23Fg20, &ions);
+        let non_finite_cases = [
+            (f64::NAN, 4.5, NH_MIN, 4.5),
+            (-4.0, f64::NAN, -4.0, T_MIN),
+            (f64::NAN, f64::NAN, NH_MIN, T_MIN),
+            (f64::INFINITY, 4.5, NH_MIN, 4.5),
+            (f64::NEG_INFINITY, 4.5, NH_MIN, 4.5),
+            (-4.0, f64::INFINITY, -4.0, T_MIN),
+            (-4.0, f64::NEG_INFINITY, -4.0, T_MIN),
+        ];
+
+        for &ion in &ions {
+            for &(lnh, lt, exp_lnh, exp_lt) in &non_finite_cases {
+                let direct = log10_ion_fraction_with_model(
+                    ion,
+                    lnh,
+                    -0.5,
+                    lt,
+                    0.5,
+                    IonizationModel::Cloudy23Fg20,
+                );
+                let direct_ref = log10_ion_fraction_with_model(
+                    ion,
+                    exp_lnh,
+                    -0.5,
+                    exp_lt,
+                    0.5,
+                    IonizationModel::Cloudy23Fg20,
+                );
+                assert!(
+                    !direct.is_nan(),
+                    "4D Cloudy23Fg20 returned NaN for {ion:?} at (log_nh={lnh}, log_t={lt})"
+                );
+                if direct_ref.is_finite() {
+                    assert!(
+                        direct.is_finite() && (LOGF_MIN..=LOGF_MAX).contains(&direct),
+                        "4D Cloudy23Fg20 returned {direct} (expected finite {direct_ref}) for {ion:?} at (log_nh={lnh}, log_t={lt})"
+                    );
+                    assert!(
+                        (direct - direct_ref).abs() <= 1e-12,
+                        "4D Cloudy23Fg20 mismatch for {ion:?} at ({lnh}, {lt}): got {direct} vs ref {direct_ref}"
+                    );
+                } else {
+                    assert_eq!(
+                        direct, direct_ref,
+                        "4D Cloudy23Fg20 floor mismatch for {ion:?} at ({lnh}, {lt})"
+                    );
+                }
+
+                let sliced = lut.log10_ion_fraction_clamped(ion, lnh, -0.5, lt);
+                let sliced_ref = lut.log10_ion_fraction_clamped(ion, exp_lnh, -0.5, exp_lt);
+                assert!(
+                    sliced.is_finite() && (LOGF_MIN..=LOGF_MAX).contains(&sliced),
+                    "3D FixedRedshiftCloudyLut Cloudy23Fg20 returned non-finite/out-of-range {sliced} for {ion:?} at (log_nh={lnh}, log_t={lt})"
+                );
+                assert!(
+                    (sliced - sliced_ref).abs() <= 1e-12,
+                    "3D FixedRedshiftCloudyLut Cloudy23Fg20 mismatch for {ion:?} at ({lnh}, {lt}): got {sliced} vs ref {sliced_ref}"
+                );
+                if direct.is_finite() {
+                    assert!(
+                        (direct - sliced).abs() <= 1e-12,
+                        "4D vs 3D Cloudy23Fg20 mismatch for {ion:?} at ({lnh}, {lt}): direct={direct} vs sliced={sliced}"
+                    );
+                } else {
+                    assert!(
+                        sliced <= LOGF_MIN + 1e-12,
+                        "3D expected LOGF_MIN floor when 4D is -inf for {ion:?} at ({lnh}, {lt}), got {sliced}"
+                    );
+                }
+            }
         }
     }
 }

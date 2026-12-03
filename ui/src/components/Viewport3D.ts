@@ -18,6 +18,82 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 const RENDER_STUDIO_TOGGLE_STYLE_ID = 'cgs-render-studio-toggle-styles';
+const LOD_HUD_STYLE_ID = 'cgs-viewport-lod-hud-styles';
+
+function ensureLodHudStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(LOD_HUD_STYLE_ID)) {
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = LOD_HUD_STYLE_ID;
+  style.textContent = `
+.cgs-lod-hud {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-glass-strong, rgba(16, 20, 28, 0.78));
+  backdrop-filter: var(--glass-blur, blur(10px));
+  -webkit-backdrop-filter: var(--glass-blur, blur(10px));
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  color: var(--text-secondary, rgba(226, 232, 240, 0.88));
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  pointer-events: auto;
+  transition: opacity 280ms ease, border-color 180ms ease;
+}
+.cgs-lod-hud[hidden] {
+  display: none !important;
+}
+.cgs-lod-hud[data-settled="true"] {
+  opacity: 0.52;
+}
+.cgs-lod-hud[data-settled="true"]:hover {
+  opacity: 0.96;
+}
+.cgs-lod-hud-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d9a441;
+  flex-shrink: 0;
+}
+.cgs-lod-hud[data-stage="full_256"] .cgs-lod-hud-dot {
+  background: #4ade80;
+}
+.cgs-lod-hud[data-stage="offline_fallback"] .cgs-lod-hud-dot {
+  background: #94a3b8;
+}
+.cgs-lod-hud-bar {
+  width: 34px;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.cgs-lod-hud-bar > i {
+  display: block;
+  height: 100%;
+  width: 12%;
+  background: #d9a441;
+  border-radius: 99px;
+  transition: width 180ms ease;
+}
+.cgs-lod-hud[data-settled="true"] .cgs-lod-hud-bar {
+  display: none;
+}
+`;
+  document.head.appendChild(style);
+}
 
 function ensureRenderStudioToggleStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(RENDER_STUDIO_TOGGLE_STYLE_ID)) {
@@ -499,7 +575,8 @@ export class Viewport3D {
   private pendingSubsetMask: Record<string, unknown> | null = null;
   private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
   private pendingRenderStudio: RenderStudioState | null = null;
-  private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean }) | null = null;
+  private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
+  private ignoreNextLayerSync = false;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
   private renderStudioPanel: RenderStudioPanel | null = null;
@@ -515,6 +592,10 @@ export class Viewport3D {
   private presetPillEl: HTMLElement | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
+  private lodHudEl: HTMLElement | null = null;
+  private lodHudLabelEl: HTMLElement | null = null;
+  private lodHudBarFillEl: HTMLElement | null = null;
+  private lodHudSettleTimer: number | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
@@ -706,20 +787,47 @@ export class Viewport3D {
       }
 
       if (changed.has('layers')) {
-        this.post({ type: 'cgs-toggle-layer', layer: 'gas', value: state.layers.gas });
-        this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
-        this.post({ type: 'cgs-toggle-layer', layer: 'dust', value: state.layers.dust });
-        this.post({ type: 'cgs-toggle-layer', layer: 'dustLaw', value: state.layers.dustLaw });
-        this.setStarRender({
-          mix: state.layers.starMix,
-          mu0: state.layers.starMu0,
-          dustStrength: state.layers.dustOpacity,
+        if (this.ignoreNextLayerSync) {
+          this.ignoreNextLayerSync = false;
+        } else {
+          for (const k of ['gas', 'stars', 'dust', 'dustLaw'] as const) {
+            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
+          }
+          this.setStarRender({
+            mix: state.layers.starMix,
+            mu0: state.layers.starMu0,
+            dustStrength: state.layers.dustOpacity,
+          });
+          this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
+          this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+        }
+        this.renderStudioPanel?.syncExternalState({
+          showVirialSphere: state.layers.virialShell,
+          showSightlines: state.layers.sightline,
         });
-        this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
-        this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+        if (this.pendingRenderStudio) {
+          this.pendingRenderStudio = {
+            ...this.pendingRenderStudio,
+            overlays: {
+              ...this.pendingRenderStudio.overlays,
+              showVirialSphere: state.layers.virialShell,
+              showSightlines: state.layers.sightline,
+            },
+          };
+        }
       }
 
       if (changed.has('autoOrbit')) {
+        this.renderStudioPanel?.syncExternalState({ autoOrbit: state.autoOrbit });
+        if (this.pendingRenderStudio) {
+          this.pendingRenderStudio = {
+            ...this.pendingRenderStudio,
+            camera: { ...this.pendingRenderStudio.camera, autoOrbit: state.autoOrbit },
+          };
+        }
+        if (this.pendingStudioCamera) {
+          this.pendingStudioCamera = { ...this.pendingStudioCamera, autoOrbit: state.autoOrbit };
+        }
         if (this.ignoreNextOrbitSync) {
           this.ignoreNextOrbitSync = false;
         } else {
@@ -1131,10 +1239,14 @@ export class Viewport3D {
       this.post({ type: 'cgs:set-depth-bounds', startFrac: db.startFrac, endFrac: db.endFrac });
     }
     if (this.pendingStudioCamera) {
-      const cam = this.pendingStudioCamera;
-      const { reset: _dropReset, ...persistentCamera } = cam;
+      const syncedCam = {
+        ...this.pendingStudioCamera,
+        autoOrbit: state.autoOrbit,
+        explicitOrbit: false,
+      };
+      const { reset: _dropReset, ...persistentCamera } = syncedCam;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
-      this.post({ type: 'cgs:camera', ...cam });
+      this.post({ type: 'cgs:camera', ...syncedCam });
     }
     if (this.pendingProjection) {
       const proj = this.pendingProjection;
@@ -1187,7 +1299,20 @@ export class Viewport3D {
       });
     }
     if (this.pendingRenderStudio) {
-      this.post({ type: 'cgs:renderStudio', state: this.pendingRenderStudio });
+      const syncedStudio: RenderStudioState = {
+        ...this.pendingRenderStudio,
+        camera: {
+          ...this.pendingRenderStudio.camera,
+          autoOrbit: state.autoOrbit,
+        },
+        overlays: {
+          ...this.pendingRenderStudio.overlays,
+          showVirialSphere: state.layers.virialShell,
+          showSightlines: state.layers.sightline,
+        },
+      };
+      this.pendingRenderStudio = syncedStudio;
+      this.post({ type: 'cgs:renderStudio', state: syncedStudio });
     }
     if (this.pendingStudioPostFx) {
       this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
@@ -1320,7 +1445,13 @@ export class Viewport3D {
       .then(({ RenderStudioPanel: PanelCtor }) => {
         if (this.destroyed) return null;
         const panel = new PanelCtor(this, { initialOpen: openOnMount });
-        panel.setHidden(store.get().uiMode === 'explorer');
+        const st = store.get();
+        panel.syncExternalState({
+          autoOrbit: st.autoOrbit,
+          showVirialSphere: st.layers.virialShell,
+          showSightlines: st.layers.sightline,
+        });
+        panel.setHidden(st.uiMode === 'explorer');
         this.renderStudioPanel = panel;
         if (this.renderStudioPlaceholderEl) {
           this.renderStudioPlaceholderEl.replaceWith(panel.el);
@@ -1342,10 +1473,28 @@ export class Viewport3D {
   }
 
   applyRenderStudio(state: RenderStudioState): void {
-    this.pendingRenderStudio = state;
+    const st = store.get();
+    const nextState: RenderStudioState = {
+      ...state,
+      camera: {
+        ...state.camera,
+        autoOrbit: st.autoOrbit || state.camera.autoOrbit,
+      },
+    };
+    this.pendingRenderStudio = nextState;
     this.pendingStudioPostFx = null;
     this.pendingStudioClip = null;
-    this.post({ type: 'cgs:renderStudio', state });
+    if (
+      st.layers.virialShell !== nextState.overlays.showVirialSphere ||
+      st.layers.sightline !== nextState.overlays.showSightlines
+    ) {
+      this.ignoreNextLayerSync = true;
+      store.updateLayers({
+        virialShell: nextState.overlays.showVirialSphere,
+        sightline: nextState.overlays.showSightlines,
+      });
+    }
+    this.post({ type: 'cgs:renderStudio', state: nextState });
   }
 
   onRenderStudioOpenChange(open: boolean): void {
@@ -1356,21 +1505,27 @@ export class Viewport3D {
     }
   }
 
-  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean }): void {
-    const { reset, ...persistentCamera } = camera;
+  applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }): void {
+    const st = store.get();
+    const effectiveAutoOrbit =
+      !camera.autoOrbit && camera.explicitOrbit === false && st.autoOrbit
+        ? true
+        : camera.autoOrbit;
+    const effectiveCamera = { ...camera, autoOrbit: effectiveAutoOrbit };
+    const { reset, ...persistentCamera } = effectiveCamera;
     this.pendingStudioCamera = this.iframeReady
       ? { ...persistentCamera, bookmark: null }
-      : camera;
-    if (store.get().autoOrbit !== camera.autoOrbit) {
+      : effectiveCamera;
+    if (st.autoOrbit !== effectiveAutoOrbit && (effectiveAutoOrbit || camera.explicitOrbit !== false)) {
       this.ignoreNextOrbitSync = true;
-      store.patch({ autoOrbit: camera.autoOrbit });
+      store.patch({ autoOrbit: effectiveAutoOrbit });
     }
     if (reset) {
       this.syncActivePresetUI('reset');
-    } else if (camera.bookmark) {
-      this.syncActivePresetUI(camera.bookmark);
+    } else if (effectiveCamera.bookmark) {
+      this.syncActivePresetUI(effectiveCamera.bookmark);
     }
-    this.post({ type: 'cgs:camera', ...camera });
+    this.post({ type: 'cgs:camera', ...effectiveCamera });
   }
 
   applyStudioPostFx(postfx: RenderStudioPostFxState): void {
@@ -1500,9 +1655,56 @@ export class Viewport3D {
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
+      this.renderStudioPanel?.syncExternalState({ autoOrbit: active });
+      if (this.pendingRenderStudio) {
+        this.pendingRenderStudio = {
+          ...this.pendingRenderStudio,
+          camera: { ...this.pendingRenderStudio.camera, autoOrbit: active },
+        };
+      }
+      if (this.pendingStudioCamera) {
+        this.pendingStudioCamera = { ...this.pendingStudioCamera, autoOrbit: active };
+      }
       if (store.get().autoOrbit !== active) {
         this.ignoreNextOrbitSync = true;
         store.patch({ autoOrbit: active });
+      }
+    } else if (msg.type === 'cgs-overlay-state') {
+      const layerPatch: Partial<Pick<StudioState['layers'], 'virialShell' | 'sightline'>> = {};
+      const studioPatch: { showVirialSphere?: boolean; showSightlines?: boolean } = {};
+      const curLayers = store.get().layers;
+      if (typeof msg.virialShell === 'boolean') {
+        studioPatch.showVirialSphere = msg.virialShell;
+        if (curLayers.virialShell !== msg.virialShell) {
+          layerPatch.virialShell = msg.virialShell;
+        }
+      }
+      if (typeof msg.sightline === 'boolean') {
+        studioPatch.showSightlines = msg.sightline;
+        if (curLayers.sightline !== msg.sightline) {
+          layerPatch.sightline = msg.sightline;
+        }
+      }
+      if (Object.keys(studioPatch).length > 0) {
+        this.renderStudioPanel?.syncExternalState(studioPatch);
+        if (this.pendingRenderStudio) {
+          this.pendingRenderStudio = {
+            ...this.pendingRenderStudio,
+            overlays: {
+              ...this.pendingRenderStudio.overlays,
+              ...(typeof studioPatch.showVirialSphere === 'boolean'
+                ? { showVirialSphere: studioPatch.showVirialSphere }
+                : {}),
+              ...(typeof studioPatch.showSightlines === 'boolean'
+                ? { showSightlines: studioPatch.showSightlines }
+                : {}),
+            },
+          };
+        }
+      }
+      if (Object.keys(layerPatch).length > 0) {
+        this.ignoreNextLayerSync = true;
+        store.updateLayers(layerPatch);
       }
     } else if (msg.type === 'cgs:capture-frame-result') {
       if (
@@ -1631,6 +1833,17 @@ export class Viewport3D {
         this.lastColorbarRange = [lo, hi];
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:lod-stage') {
+      const stage = typeof msg.stage === 'string' ? msg.stage : 'instant_prior';
+      const label = typeof msg.label === 'string' ? msg.label : 'Preview';
+      const tooltip =
+        typeof msg.tooltip === 'string'
+          ? msg.tooltip
+          : 'Progressive 3D volume resolution status';
+      const progress = Math.max(0, Math.min(1, Number(msg.progress ?? 0)));
+      const settled = Boolean(msg.settled);
+      this.updateLodHud({ stage, label, tooltip, progress, settled });
+      window.dispatchEvent(new CustomEvent('cgs:lod-stage', { detail: msg }));
     } else if (
       msg.type === 'cgs:roi-mode-state' ||
       msg.type === 'cgs:depth-bounds-changed' ||
@@ -1638,6 +1851,67 @@ export class Viewport3D {
       msg.type === 'cgs:parttype-layer-changed'
     ) {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    }
+  }
+
+  private updateLodHud(info: {
+    stage: string;
+    label: string;
+    tooltip: string;
+    progress: number;
+    settled: boolean;
+  }): void {
+    if (this.destroyed) return;
+    ensureLodHudStyles();
+    if (!this.lodHudEl) {
+      const hud = document.createElement('div');
+      hud.className = 'cgs-lod-hud';
+      hud.setAttribute('role', 'status');
+      hud.setAttribute('aria-live', 'polite');
+      hud.setAttribute('data-tooltip', info.tooltip);
+
+      const dot = document.createElement('span');
+      dot.className = 'cgs-lod-hud-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const lbl = document.createElement('span');
+      lbl.className = 'cgs-lod-hud-label';
+
+      const bar = document.createElement('span');
+      bar.className = 'cgs-lod-hud-bar';
+      bar.setAttribute('aria-hidden', 'true');
+      const fill = document.createElement('i');
+      bar.appendChild(fill);
+
+      hud.append(dot, lbl, bar);
+      this.el.appendChild(hud);
+      this.lodHudEl = hud;
+      this.lodHudLabelEl = lbl;
+      this.lodHudBarFillEl = fill;
+    }
+
+    if (this.lodHudSettleTimer !== null) {
+      window.clearTimeout(this.lodHudSettleTimer);
+      this.lodHudSettleTimer = null;
+    }
+
+    this.lodHudEl.hidden = false;
+    this.lodHudEl.dataset.stage = info.stage;
+    this.lodHudEl.dataset.settled = String(info.settled);
+    this.lodHudEl.setAttribute('data-tooltip', info.tooltip);
+    if (this.lodHudLabelEl) {
+      this.lodHudLabelEl.textContent = info.label;
+    }
+    if (this.lodHudBarFillEl) {
+      this.lodHudBarFillEl.style.width = `${Math.max(8, Math.round(info.progress * 100))}%`;
+    }
+    if (info.stage === 'full_256' && info.settled) {
+      this.lodHudSettleTimer = window.setTimeout(() => {
+        this.lodHudSettleTimer = null;
+        if (this.lodHudEl && this.lodHudEl.dataset.stage === 'full_256') {
+          this.lodHudEl.hidden = true;
+        }
+      }, 2800);
     }
   }
 
@@ -2019,6 +2293,14 @@ export class Viewport3D {
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
+    if (this.lodHudSettleTimer !== null) {
+      window.clearTimeout(this.lodHudSettleTimer);
+      this.lodHudSettleTimer = null;
+    }
+    this.lodHudEl?.remove();
+    this.lodHudEl = null;
+    this.lodHudLabelEl = null;
+    this.lodHudBarFillEl = null;
     for (const resolve of this.readyWaiters) {
       resolve(false);
     }

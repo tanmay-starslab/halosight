@@ -308,6 +308,7 @@ export class ToolkitPopoutView {
   private fitsPath: string | null = null;
   private peerCount = 0;
   private currentDeck = '';
+  private unsubscribers: Array<() => void> = [];
 
   constructor(private readonly opts: ToolkitPopoutViewOptions = {}) {
     ensureToolkitPopoutStyles();
@@ -316,31 +317,33 @@ export class ToolkitPopoutView {
     this.el.setAttribute('aria-label', 'Dual-Engine Astronomy Toolkit Companion');
 
     this.peerCount = workspaceRouter.getPeerCount();
-    workspaceRouter.onPeerCountChange((count) => {
-      this.peerCount = count;
-      if (this.activeSpec) {
-        this.updateDynamicSlots();
-      }
-    });
-    workspaceRouter.onRemoteSync((payload) => {
-      if (payload.fitsPath) {
-        this.fitsPath = payload.fitsPath;
-      }
-      if (this.activeSpec) {
-        this.updateDynamicSlots();
-      }
-    });
-    store.subscribe((_state, changed) => {
-      if (
-        this.activeSpec &&
-        (changed.has('activeObject') ||
-          changed.has('activeScale') ||
-          changed.has('ray') ||
-          changed.has('theme'))
-      ) {
-        this.updateDynamicSlots();
-      }
-    });
+    this.unsubscribers.push(
+      workspaceRouter.onPeerCountChange((count) => {
+        this.peerCount = count;
+        if (this.activeSpec) {
+          this.updateDynamicSlots();
+        }
+      }),
+      workspaceRouter.onRemoteSync((payload) => {
+        if (payload.fitsPath) {
+          this.fitsPath = payload.fitsPath;
+        }
+        if (this.activeSpec) {
+          this.updateDynamicSlots();
+        }
+      }),
+      store.subscribe((_state, changed) => {
+        if (
+          this.activeSpec &&
+          (changed.has('activeObject') ||
+            changed.has('activeScale') ||
+            changed.has('ray') ||
+            changed.has('theme'))
+        ) {
+          this.updateDynamicSlots();
+        }
+      }),
+    );
   }
 
   setToolkit(toolkitId: string | null): boolean {
@@ -602,5 +605,14 @@ export class ToolkitPopoutView {
     if (deckPre) {
       deckPre.textContent = deck;
     }
+  }
+
+  destroy(): void {
+    for (const unsub of this.unsubscribers) {
+      unsub();
+    }
+    this.unsubscribers = [];
+    this.activeSpec = null;
+    this.el.remove();
   }
 }

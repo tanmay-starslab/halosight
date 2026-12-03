@@ -792,6 +792,13 @@ export class YtWorkbenchModal {
     document.removeEventListener('keydown', this.onKeyDown);
   }
 
+  public destroy(): void {
+    this.close();
+    this.focusTrap?.destroy();
+    this.focusTrap = null;
+    this.backdropEl?.remove();
+  }
+
   private buildDom(): void {
     if (typeof document === 'undefined' || !this.backdropEl) return;
     const backdrop = this.backdropEl;

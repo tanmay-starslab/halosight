@@ -394,7 +394,10 @@ export function attachRenderStudioParity(ctx) {
       turntableSweepOn = cam.turntableSweep;
     }
     if (typeof cam.autoOrbit === "boolean") {
-      setOrbit(cam.autoOrbit || turntableSweepOn);
+      const wantOrbit = cam.autoOrbit || turntableSweepOn;
+      if (wantOrbit || cam.explicitOrbit !== false) {
+        setOrbit(wantOrbit);
+      }
     } else if (turntableSweepOn && !getFullOrbit?.()) {
       setOrbit(true);
     }

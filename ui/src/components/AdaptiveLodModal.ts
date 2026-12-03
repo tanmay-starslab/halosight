@@ -1100,7 +1100,20 @@ export class AdaptiveLodModal {
     void this.fetchManifestAndBricks();
   }
 
+  private destroyed = false;
+  private manifestAbortController: AbortController | null = null;
+  private bricksAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.requestSeq += 1;
+    this.manifestAbortController?.abort();
+    this.manifestAbortController = null;
+    this.bricksAbortController?.abort();
+    this.bricksAbortController = null;
+  }
+
   close(opts?: { silent?: boolean }): void {
+    this.abortPendingRequests();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -1127,6 +1140,10 @@ export class AdaptiveLodModal {
   }
 
   private async fetchManifestAndBricks(): Promise<void> {
+    if (this.destroyed) return;
+    this.manifestAbortController?.abort();
+    const controller = new AbortController();
+    this.manifestAbortController = controller;
     const seq = ++this.requestSeq;
     this.statusEl.textContent = 'Building SVO octree…';
 
@@ -1141,12 +1158,14 @@ export class AdaptiveLodModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       const parsed = (await res.json()) as SvoManifestResponse;
-      if (seq !== this.requestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       this.manifest = parsed;
       this.renderKpis();
       this.renderHotspotsTable();
@@ -1155,17 +1174,25 @@ export class AdaptiveLodModal {
         this.pushViewportLodState(null);
       }
       await this.fetchBricksOnly(seq);
-      if (seq === this.requestSeq) {
+      if (!this.destroyed && !controller.signal.aborted && seq === this.requestSeq) {
         this.statusEl.textContent = `${this.manifest.source_label} (${this.manifest.elapsed_ms.toFixed(1)} ms)`;
       }
     } catch (err) {
-      if (seq !== this.requestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `SVO error: ${msg}`;
+    } finally {
+      if (this.manifestAbortController === controller) {
+        this.manifestAbortController = null;
+      }
     }
   }
 
   private async fetchBricksOnly(expectedSeq?: number): Promise<void> {
+    if (this.destroyed) return;
+    this.bricksAbortController?.abort();
+    const controller = new AbortController();
+    this.bricksAbortController = controller;
     const seq = expectedSeq ?? this.requestSeq;
     const st = store.get();
     const hw = this.manifest?.domain_half_size_kpc ?? Math.max(80, st.activeObject.boxSize * 0.5);
@@ -1201,10 +1228,12 @@ export class AdaptiveLodModal {
             direction: [0, 0, 1],
           },
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const parsed = (await res.json()) as SvoBricksResponse;
-      if (seq !== this.requestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       // Offload any quantized ghost-apron brick payloads to the WebWorker decoder
       const firstPacked = parsed.bricks.find(
         (b) => Array.isArray((b as { quantized_u8?: number[] }).quantized_u8),
@@ -1222,9 +1251,13 @@ export class AdaptiveLodModal {
       this.bricksPlan = parsed;
       this.renderStreamStrip();
     } catch (err) {
-      if (seq !== this.requestSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.streamMetricsEl.textContent = `Streaming preview error: ${msg}`;
+    } finally {
+      if (this.bricksAbortController === controller) {
+        this.bricksAbortController = null;
+      }
     }
   }
 
@@ -1678,12 +1711,13 @@ export class AdaptiveLodModal {
   }
 
   dispose(): void {
-    this.unsubStore();
-    this.el.remove();
+    this.destroy();
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.close({ silent: true });
+    this.abortPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubStore?.();
