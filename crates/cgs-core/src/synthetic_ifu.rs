@@ -916,9 +916,13 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 cube[base + iw] = cont_val;
             }
 
-            // Apply absorption features first (attenuating the continuum) using
-            // bin-averaged 5-point Gauss-Legendre quadrature over [lam - half_dl, lam + half_dl]
-            // (with sub-binning when sig_a < d_lambda_a) so narrow absorption lines conserve EW.
+            // Apply absorption features jointly (attenuating the continuum) using exact
+            // support-partitioned 5-point Gauss-Legendre quadrature over each bin
+            // [lam - half_dl, lam + half_dl]. Summing optical depths across all overlapping
+            // absorption components at every quadrature node computes the true bin-averaged
+            // transmission E[exp(-sum_i tau_i)], and partitioning at each component's +/-8*sigma
+            // support boundaries resolves arbitrarily narrow lines (sig_a << d_lambda_a) without
+            // an arbitrary sub-bin cap.
             let half_dl = 0.5 * d_lambda_a;
             const GL5_NODES: [f64; 5] = [
                 -0.906_179_845_938_664,
@@ -934,41 +938,102 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
                 0.239_314_335_249_683_24,
                 0.118_463_442_528_094_54,
             ];
-            for feat in features.iter().filter(|f| f.is_absorption) {
-                let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
-                let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
-                let lam_shifted = lam_line_obs * (1.0 + v_los / C_KMS);
-                let sig_a = lam_line_obs * (sig_kms / C_KMS);
-                if sig_a <= 0.0 || feat.amplitude <= 0.0 {
-                    continue;
-                }
-                let inv_2sig2 = 0.5 / (sig_a * sig_a);
-                let n_sub = if sig_a < d_lambda_a {
-                    ((d_lambda_a / sig_a).ceil() as usize).clamp(1, 32)
-                } else {
-                    1
-                };
-                let sub_dl = d_lambda_a / (n_sub as f64);
-                let sub_half = 0.5 * sub_dl;
-                let inv_n_sub = 1.0 / (n_sub as f64);
-                let support_half = half_dl + 8.0 * sig_a;
+            let abs_components: Vec<(f64, f64, f64, f64)> = features
+                .iter()
+                .filter(|f| f.is_absorption)
+                .filter_map(|feat| {
+                    let sig_kms = feat.intrinsic_sigma_kms.unwrap_or(req.sigma_turb_kms);
+                    let lam_line_obs = feat.rest_wavelength_a * (1.0 + req.redshift);
+                    let lam_shifted = lam_line_obs * (1.0 + v_los / C_KMS);
+                    let sig_a = lam_line_obs * (sig_kms / C_KMS);
+                    if sig_a <= 0.0 || feat.amplitude <= 0.0 {
+                        None
+                    } else {
+                        Some((lam_shifted, sig_a, 0.5 / (sig_a * sig_a), feat.amplitude))
+                    }
+                })
+                .collect();
+
+            if !abs_components.is_empty() {
+                let mut breaks: Vec<f64> = Vec::with_capacity(2 * abs_components.len() + 2);
                 for (iw, &lam) in wavelength_a.iter().enumerate() {
-                    if (lam - lam_shifted).abs() > support_half {
+                    let bin_lo = lam - half_dl;
+                    let bin_hi = lam + half_dl;
+                    let mut any_overlap = false;
+                    for &(lam_shifted, sig_a, _, _) in &abs_components {
+                        if lam_shifted + 8.0 * sig_a > bin_lo && lam_shifted - 8.0 * sig_a < bin_hi
+                        {
+                            any_overlap = true;
+                            break;
+                        }
+                    }
+                    if !any_overlap {
                         continue;
                     }
-                    let bin_lo = lam - half_dl;
-                    let mut avg_trans = 0.0_f64;
-                    for isub in 0..n_sub {
-                        let sub_center = bin_lo + (isub as f64 + 0.5) * sub_dl;
-                        let mut sub_trans = 0.0_f64;
-                        for k in 0..5 {
-                            let dl = (sub_center + sub_half * GL5_NODES[k]) - lam_shifted;
-                            let tau = feat.amplitude * (-dl * dl * inv_2sig2).exp();
-                            sub_trans += GL5_HALF_WEIGHTS[k] * (-tau).exp();
+
+                    breaks.clear();
+                    breaks.push(bin_lo);
+                    breaks.push(bin_hi);
+                    for &(lam_shifted, sig_a, _, _) in &abs_components {
+                        let sup_lo = lam_shifted - 8.0 * sig_a;
+                        let sup_hi = lam_shifted + 8.0 * sig_a;
+                        if sup_hi > bin_lo && sup_lo < bin_hi {
+                            if sup_lo > bin_lo {
+                                breaks.push(sup_lo);
+                            }
+                            if sup_hi < bin_hi {
+                                breaks.push(sup_hi);
+                            }
                         }
-                        avg_trans += sub_trans;
                     }
-                    cube[base + iw] *= avg_trans * inv_n_sub;
+                    breaks.sort_by(|a, b| a.total_cmp(b));
+
+                    let mut trans_integral = 0.0_f64;
+                    for seg in breaks.windows(2) {
+                        let seg_lo = seg[0];
+                        let seg_hi = seg[1];
+                        let seg_len = seg_hi - seg_lo;
+                        if seg_len <= 1e-15 {
+                            continue;
+                        }
+                        let seg_mid = 0.5 * (seg_lo + seg_hi);
+                        let mut min_sig = f64::INFINITY;
+                        for &(lam_shifted, sig_a, _, _) in &abs_components {
+                            if (seg_mid - lam_shifted).abs() <= 8.0 * sig_a {
+                                min_sig = min_sig.min(sig_a);
+                            }
+                        }
+                        if !min_sig.is_finite() {
+                            // Outside all +/-8*sigma supports: tau ~= 0, transmission == 1.
+                            trans_integral += seg_len;
+                            continue;
+                        }
+                        // Because [seg_lo, seg_hi] lies inside the narrowest active component's
+                        // [-8*min_sig, +8*min_sig] support, seg_len <= 16*min_sig, so n_sub <= 16
+                        // naturally resolves arbitrarily narrow lines without an artificial cap.
+                        let n_sub = ((seg_len / min_sig).ceil() as usize).max(1);
+                        let sub_dl = seg_len / (n_sub as f64);
+                        let sub_half = 0.5 * sub_dl;
+                        let mut seg_trans = 0.0_f64;
+                        for isub in 0..n_sub {
+                            let sub_center = seg_lo + (isub as f64 + 0.5) * sub_dl;
+                            let mut sub_trans = 0.0_f64;
+                            for k in 0..5 {
+                                let x = sub_center + sub_half * GL5_NODES[k];
+                                let mut tau_tot = 0.0_f64;
+                                for &(lam_shifted, sig_a, inv_2sig2, amp) in &abs_components {
+                                    let dl = x - lam_shifted;
+                                    if dl.abs() <= 8.0 * sig_a {
+                                        tau_tot += amp * (-dl * dl * inv_2sig2).exp();
+                                    }
+                                }
+                                sub_trans += GL5_HALF_WEIGHTS[k] * (-tau_tot).exp();
+                            }
+                            seg_trans += sub_trans * sub_dl;
+                        }
+                        trans_integral += seg_trans;
+                    }
+                    cube[base + iw] *= trans_integral / d_lambda_a;
                 }
             }
 
@@ -1076,8 +1141,10 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     // flux-density noise scales as (d_lambda_a * spaxel_area)^(-1/2).
     let mut noise_sigma_cube = vec![0.0_f64; n_spax * nw];
     let exp_hr = req.exposure_time_s / 3600.0;
-    let ref_d_lambda_a = (lsf_fwhm_a / 2.5).max(1e-9);
-    let native_spaxel_area = req.instrument.metadata().spaxel_arcsec.powi(2).max(1e-9);
+    let native_meta = req.instrument.metadata();
+    let native_lsf_fwhm_a = primary_obs_a / native_meta.resolving_power;
+    let ref_d_lambda_a = (native_lsf_fwhm_a / 2.5).max(1e-9);
+    let native_spaxel_area = native_meta.spaxel_arcsec.powi(2).max(1e-9);
     let voxel_scale =
         ((d_lambda_a / ref_d_lambda_a) * (spaxel_area / native_spaxel_area)).max(1e-9);
     let sky_sigma = (meta.sensitivity_1e18_cgs / exp_hr.sqrt()) / voxel_scale.sqrt();
@@ -1107,14 +1174,14 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let mut snr_map = vec![0.0_f64; n_spax];
 
     let has_absorption_only = features.iter().all(|f| f.is_absorption);
+    let mut spax_sig = vec![0.0_f64; nw];
+    let mut spax_mask = vec![false; nw];
 
     for spax_idx in 0..n_spax {
         let base = spax_idx * nw;
         let cont_base = cont_psf[spax_idx];
 
         let mut m0 = 0.0;
-        let mut weight_sum = 0.0;
-        let mut weighted_v = 0.0;
         let mut peak_snr = 0.0_f64;
 
         for iw in 0..nw {
@@ -1124,19 +1191,9 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             } else {
                 cube[base + iw] - cont_base
             };
+            spax_sig[iw] = sig;
             m0 += sig * d_lambda_a;
             let err = noise_sigma_cube[base + iw];
-            let w = if req.include_noise {
-                if sig > 2.5 * err {
-                    sig
-                } else {
-                    0.0
-                }
-            } else {
-                sig.max(0.0)
-            };
-            weight_sum += w;
-            weighted_v += w * velocity_kms[iw];
             if err > 0.0 {
                 peak_snr = peak_snr.max(sig / err);
             }
@@ -1145,24 +1202,70 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
         moment0_sb[spax_idx] = m0;
         snr_map[spax_idx] = peak_snr;
 
-        if weight_sum > 1e-12 && (!req.include_noise || peak_snr >= 3.0) {
+        if req.include_noise && peak_snr < 3.0 {
+            continue;
+        }
+
+        // Build a coherent spectral mask for Moment-1 and Moment-2:
+        // When noise is enabled, seed at significant channels (sig >= 3.0 * err) and
+        // grow contiguously outward across positive wing channels (sig > 0) so real
+        // lower-S/N line wings are preserved while distant baseline noise is excluded.
+        if req.include_noise {
+            spax_mask.fill(false);
+            for iw in 0..nw {
+                let err = noise_sigma_cube[base + iw];
+                if spax_sig[iw] > 0.0 && spax_sig[iw] >= 3.0 * err {
+                    spax_mask[iw] = true;
+                    let mut left = iw;
+                    while left > 0 {
+                        left -= 1;
+                        if spax_sig[left] > 0.0 && !spax_mask[left] {
+                            spax_mask[left] = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    let mut right = iw + 1;
+                    while right < nw {
+                        if spax_sig[right] > 0.0 && !spax_mask[right] {
+                            spax_mask[right] = true;
+                            right += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut weight_sum = 0.0;
+        let mut weighted_v = 0.0;
+        for iw in 0..nw {
+            let w = if req.include_noise {
+                if spax_mask[iw] {
+                    spax_sig[iw]
+                } else {
+                    0.0
+                }
+            } else {
+                spax_sig[iw].max(0.0)
+            };
+            weight_sum += w;
+            weighted_v += w * velocity_kms[iw];
+        }
+
+        if weight_sum > 1e-12 {
             let v1 = weighted_v / weight_sum;
             let mut weighted_v2 = 0.0;
             for iw in 0..nw {
-                let sig = if has_absorption_only {
-                    cont_base - cube[base + iw]
-                } else {
-                    cube[base + iw] - cont_base
-                };
-                let err = noise_sigma_cube[base + iw];
                 let w = if req.include_noise {
-                    if sig > 2.5 * err {
-                        sig
+                    if spax_mask[iw] {
+                        spax_sig[iw]
                     } else {
                         0.0
                     }
                 } else {
-                    sig.max(0.0)
+                    spax_sig[iw].max(0.0)
                 };
                 let dv = velocity_kms[iw] - v1;
                 weighted_v2 += w * dv * dv;
@@ -1828,6 +1931,153 @@ mod tests {
         assert!(
             (ew_mid - ew_exact).abs() / ew_exact < 0.01,
             "Mid-bin narrow absorption EW={ew_mid:.6} vs exact={ew_exact:.6}"
+        );
+
+        // 3. Overlapping absorption components must integrate E[exp(-(tau1 + tau2))] jointly
+        let mut req_double = make_req(0.25 * d_lam);
+        req_double.features = vec![
+            SpectralFeatureSpec {
+                name: "Comp 1".to_string(),
+                rest_wavelength_a: rest_a + 0.25 * d_lam,
+                amplitude: tau0,
+                is_absorption: true,
+                intrinsic_sigma_kms: Some(sig_kms),
+            },
+            SpectralFeatureSpec {
+                name: "Comp 2".to_string(),
+                rest_wavelength_a: rest_a + 0.25 * d_lam,
+                amplitude: tau0,
+                is_absorption: true,
+                intrinsic_sigma_kms: Some(sig_kms),
+            },
+        ];
+        let mut req_combined = make_req(0.25 * d_lam);
+        req_combined.features[0].amplitude = 2.0 * tau0;
+        let res_double = synthesize_ifu_cube(&req_double).expect("overlapping absorption");
+        let res_combined = synthesize_ifu_cube(&req_combined).expect("combined 2*tau0 absorption");
+        let ew_double = res_double.moments.moment0_sb[center_idx] / cont;
+        let ew_combined = res_combined.moments.moment0_sb[center_idx] / cont;
+        assert!(
+            (ew_double - ew_combined).abs() / ew_combined < 1e-6,
+            "Two identical overlapping absorption components EW={ew_double:.6} must match single 2*tau0 EW={ew_combined:.6}"
+        );
+
+        // 4. Extreme sub-bin regime (d_lambda_a >> 32 * sig_a, e.g. ~667 sigmas/bin) must still conserve EW
+        let ultra_sig_kms = 1.0_f64;
+        let ultra_sig_a = rest_a * (ultra_sig_kms / C_KMS);
+        let mut ew_ultra_exact = 0.0_f64;
+        let dx_u = (20.0 * ultra_sig_a) / (n_ref as f64);
+        for i in 0..=n_ref {
+            let x = -10.0 * ultra_sig_a + (i as f64) * dx_u;
+            let tau = tau0 * (-0.5 * (x / ultra_sig_a).powi(2)).exp();
+            let w = if i == 0 || i == n_ref { 0.5 } else { 1.0 };
+            ew_ultra_exact += w * (1.0 - (-tau).exp()) * dx_u;
+        }
+        let make_ultra_req = |shift_a: f64| SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.0,
+            nx: 5,
+            ny: 5,
+            n_wave: 16,
+            half_window_kms: 5000.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: 10.0,
+            continuum_sb: cont,
+            peak_surface_brightness: 0.0,
+            include_noise: false,
+            features: vec![SpectralFeatureSpec {
+                name: "Ultra-Narrow Abs".to_string(),
+                rest_wavelength_a: rest_a + shift_a,
+                amplitude: tau0,
+                is_absorption: true,
+                intrinsic_sigma_kms: Some(ultra_sig_kms),
+            }],
+            ..Default::default()
+        };
+        let res_ultra_0 = synthesize_ifu_cube(&make_ultra_req(0.0)).expect("ultra-narrow 0");
+        let d_lam_u = res_ultra_0.diagnostics.d_lambda_a;
+        assert!(d_lam_u / ultra_sig_a > 500.0);
+        let c_u = (res_ultra_0.ny / 2) * res_ultra_0.nx + (res_ultra_0.nx / 2);
+        let ew_u0 = res_ultra_0.moments.moment0_sb[c_u] / cont;
+        let res_ultra_shift =
+            synthesize_ifu_cube(&make_ultra_req(0.37 * d_lam_u)).expect("ultra-narrow shifted");
+        let ew_us = res_ultra_shift.moments.moment0_sb[c_u] / cont;
+        assert!(
+            (ew_u0 - ew_ultra_exact).abs() / ew_ultra_exact < 1e-3,
+            "Ultra-narrow EW(0)={ew_u0:.6} vs exact={ew_ultra_exact:.6}"
+        );
+        assert!(
+            (ew_us - ew_ultra_exact).abs() / ew_ultra_exact < 1e-3,
+            "Ultra-narrow EW(shifted)={ew_us:.6} vs exact={ew_ultra_exact:.6}"
+        );
+    }
+
+    #[test]
+    fn test_wave95c_resolving_power_override_does_not_alter_photon_throughput() {
+        // Changing resolving_power alone on a flat continuum must not change voxel throughput or noise.
+        let base_req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            nx: 4,
+            ny: 4,
+            n_wave: 64,
+            half_window_kms: 400.0,
+            psf_fwhm_arcsec: Some(0.0),
+            continuum_sb: 5.0,
+            peak_surface_brightness: 0.0,
+            include_noise: false,
+            aperture_radius_arcsec: Some(0.5),
+            ..Default::default()
+        };
+        let res_r1 = synthesize_ifu_cube(&SyntheticIfuRequest {
+            resolving_power: Some(1500.0),
+            ..base_req.clone()
+        })
+        .expect("R=1500");
+        let res_r2 = synthesize_ifu_cube(&SyntheticIfuRequest {
+            resolving_power: Some(6000.0),
+            ..base_req
+        })
+        .expect("R=6000");
+        let e1 = res_r1.aperture_spectrum.flux_err[32];
+        let e2 = res_r2.aperture_spectrum.flux_err[32];
+        assert!(
+            (e1 - e2).abs() / e1 < 1e-12,
+            "Resolving power override must not change flat-continuum flux_err: R=1500 gave {e1}, R=6000 gave {e2}"
+        );
+    }
+
+    #[test]
+    fn test_wave95c_moderate_snr_noisy_spaxel_retains_wings_in_moment2() {
+        // A spaxel whose peak is just above 3-sigma (~4-5 sigma) must keep its contiguous line
+        // wings via dilated masking so Moment 2 does not collapse to 0.
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            nx: 5,
+            ny: 5,
+            n_wave: 64,
+            half_window_kms: 400.0,
+            psf_fwhm_arcsec: Some(0.0),
+            v_rot_kms: 0.0,
+            sigma_turb_kms: 70.0,
+            peak_surface_brightness: 2.5,
+            continuum_sb: 0.0,
+            exposure_time_s: 3600.0,
+            include_noise: true,
+            seed: 42,
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("moderate-SNR noisy cube");
+        let center_idx = (res.ny / 2) * res.nx + (res.nx / 2);
+        let peak_snr = res.moments.snr_map[center_idx];
+        let m2 = res.moments.moment2_disp_kms[center_idx];
+        assert!(
+            (3.0..12.0).contains(&peak_snr),
+            "Expected moderate peak S/N in [3, 12), got {peak_snr:.2}"
+        );
+        assert!(
+            m2 > 35.0,
+            "Moderate-S/N spaxel (peak_snr={peak_snr:.2}) must retain line wings so M2 > 35 km/s, got {m2:.2}"
         );
     }
 
