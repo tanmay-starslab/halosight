@@ -292,6 +292,19 @@ export function buildUpstreamSedPresetPoints(
   ];
 }
 
+function escapeCsvField(raw: string): string {
+  const str = String(raw ?? '');
+  const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",\r\n]/.test(neutralized) || neutralized !== str) {
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  }
+  return neutralized;
+}
+
+function escapeLatexText(raw: string): string {
+  return String(raw ?? '').replace(/_/g, '\\_');
+}
+
 export function serializeUpstreamSedCsv(res: UpstreamSedRunResponse): string {
   const lines = [
     '# HaloSight Phase B5 Upstream JWST / SED Workbench Posterior & Residual Export',
@@ -300,12 +313,12 @@ export function serializeUpstreamSedCsv(res: UpstreamSedRunResponse): string {
   ];
   for (const q of res.posterior_summary) {
     lines.push(
-      `posterior,${q.name},,,,,,${q.p16.toFixed(4)},${q.p50.toFixed(4)},${q.p84.toFixed(4)}`,
+      `posterior,${escapeCsvField(q.name)},,,,,,${q.p16.toFixed(4)},${q.p50.toFixed(4)},${q.p84.toFixed(4)}`,
     );
   }
   for (const r of res.obs_residuals) {
     lines.push(
-      `residual,${r.label},${r.wave_um.toFixed(5)},${r.obs_ujy.toFixed(6)},${r.err_ujy.toFixed(6)},${r.model_ujy.toFixed(6)},${r.residual_sigma.toFixed(4)},,,`,
+      `residual,${escapeCsvField(r.label)},${r.wave_um.toFixed(5)},${r.obs_ujy.toFixed(6)},${r.err_ujy.toFixed(6)},${r.model_ujy.toFixed(6)},${r.residual_sigma.toFixed(4)},,,`,
     );
   }
   return lines.join('\n') + '\n';
@@ -315,16 +328,16 @@ export function serializeUpstreamSedLatex(res: UpstreamSedRunResponse): string {
   const rows = res.posterior_summary.map((q) => {
     const errUp = (q.p84 - q.p50).toFixed(3);
     const errLo = (q.p50 - q.p16).toFixed(3);
-    return `${q.name.replace(/_/g, '\\_')} & $${q.p50.toFixed(3)}^{+${errUp}}_{-${errLo}}$ & ${q.best_fit.toFixed(3)} & $[${q.prior_min.toFixed(2)}, ${q.prior_max.toFixed(2)}]$ \\\\`;
+    return `${escapeLatexText(q.name)} & $${q.p50.toFixed(3)}^{+${errUp}}_{-${errLo}}$ & ${q.best_fit.toFixed(3)} & $[${q.prior_min.toFixed(2)}, ${q.prior_max.toFixed(2)}]$ \\\\`;
   });
   return [
     '\\begin{deluxetable}{lccc}',
-    `\\tablecaption{HaloSight Upstream SED Posterior Summary (${res.engine}, ${res.engine_mode})}`,
+    `\\tablecaption{HaloSight Upstream SED Posterior Summary (${escapeLatexText(res.engine)}, ${escapeLatexText(res.engine_mode)})}`,
     '\\tablehead{\\colhead{Parameter} & \\colhead{Median ($16$th--$84$th)} & \\colhead{Best Fit} & \\colhead{Prior}}',
     '\\startdata',
     ...rows,
     '\\enddata',
-    `\\tablecomments{Sampler: ${res.sampler_used}; $\\chi^2 / \\mathrm{dof} = ${res.chi2.toFixed(2)} / ${res.dof}$; $\\ln Z = ${res.log_evidence.toFixed(2)}$.}`,
+    `\\tablecomments{Sampler: ${escapeLatexText(res.sampler_used)}; $\\chi^2 / \\mathrm{dof} = ${res.chi2.toFixed(2)} / ${res.dof}$; $\\ln Z = ${res.log_evidence.toFixed(2)}$.}`,
     '\\end{deluxetable}',
   ].join('\n');
 }
@@ -781,7 +794,7 @@ export class UpstreamSedWorkbenchModal {
                 <input id="used-seed-input" type="number" min="1" max="99999" value="${this.req.seed}" style="padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#0f1522);color:var(--text-primary,#eef2fa);font-family:${UI_MONO};font-size:12px;" />
               </label>
             </div>
-            <button type="button" id="used-run-btn" data-tooltip="Execute SED or JWST spectroscopic fit and posterior sampling" style="width:100%;padding:10px 14px;border-radius:10px;border:1px solid var(--accent,#38bdf8);background:linear-gradient(180deg,rgba(56,189,248,0.28),rgba(14,165,233,0.20));color:var(--text-primary,#ffffff);font-weight:700;font-size:13px;cursor:pointer;">${this.runningFit ? 'Running Posterior Fit...' : 'Run SED &amp; Posterior Fit'}</button>
+            <button type="button" id="used-run-btn" ${this.runningFit ? 'disabled' : ''} data-tooltip="Execute SED or JWST spectroscopic fit and posterior sampling" style="width:100%;padding:10px 14px;border-radius:10px;border:1px solid var(--accent,#38bdf8);background:linear-gradient(180deg,rgba(56,189,248,0.28),rgba(14,165,233,0.20));color:var(--text-primary,#ffffff);font-weight:700;font-size:13px;cursor:${this.runningFit ? 'wait' : 'pointer'};opacity:${this.runningFit ? '0.68' : '1'};">${this.runningFit ? 'Running Posterior Fit...' : 'Run SED &amp; Posterior Fit'}</button>
           </section>
         </aside>
 
@@ -881,7 +894,8 @@ export class UpstreamSedWorkbenchModal {
       this.filePathInputValue = pathInput.value;
     });
     card.querySelector('#used-load-file-btn')?.addEventListener('click', () => {
-      void this.loadLocalPhotometry(pathInput?.value ?? '');
+      this.filePathInputValue = pathInput?.value ?? this.filePathInputValue;
+      void this.loadLocalPhotometry(this.filePathInputValue);
     });
 
     card.querySelectorAll<HTMLButtonElement>('.used-preset-btn').forEach((btn) => {
@@ -997,25 +1011,54 @@ export class UpstreamSedWorkbenchModal {
     const sedH = H - padT - padB - residH - gap;
     const plotW = W - padL - padR;
 
-    const waves = res.sed_curve.map((p) => p.wave_um);
-    const wMin = Math.log10(Math.max(0.2, Math.min(...waves)));
-    const wMax = Math.log10(Math.max(...waves));
+    const waves = [
+      ...res.sed_curve.map((p) => p.wave_um),
+      ...res.obs_residuals.map((p) => p.wave_um),
+    ].filter((v) => Number.isFinite(v) && v > 0);
+    const waveFloor = 1e-3;
+    const fluxFloor = 1e-8;
+    const wMinLin = Math.max(waveFloor, Math.min(...waves));
+    const wMaxLin = Math.max(wMinLin * 1.1, Math.max(...waves));
+    const wMin = Math.log10(wMinLin);
+    const wMax = Math.log10(wMaxLin);
     const allFlux = [
       ...res.sed_curve.map((p) => p.model_ujy),
       ...res.obs_residuals.map((p) => p.obs_ujy + p.err_ujy),
-    ].filter((v) => v > 0);
-    const fMin = Math.log10(Math.max(1e-4, Math.min(...allFlux) * 0.6));
-    const fMax = Math.log10(Math.max(1e-2, Math.max(...allFlux) * 1.4));
+      ...res.obs_residuals.map((p) => p.obs_ujy),
+    ].filter((v) => Number.isFinite(v) && v > 0);
+    const fMinLin = allFlux.length > 0 ? Math.max(fluxFloor, Math.min(...allFlux) * 0.6) : 1e-4;
+    const fMaxLin = allFlux.length > 0 ? Math.max(fMinLin * 10, Math.max(...allFlux) * 1.4) : 1.0;
+    const fMin = Math.log10(fMinLin);
+    const fMax = Math.log10(fMaxLin);
 
     const mapX = (w: number) =>
-      padL + ((Math.log10(Math.max(0.2, w)) - wMin) / Math.max(wMax - wMin, 1e-4)) * plotW;
+      padL + ((Math.log10(Math.max(waveFloor, w)) - wMin) / Math.max(wMax - wMin, 1e-4)) * plotW;
     const mapY = (f: number) =>
-      padT + sedH - ((Math.log10(Math.max(1e-4, f)) - fMin) / Math.max(fMax - fMin, 1e-4)) * sedH;
+      padT + sedH - ((Math.log10(Math.max(fluxFloor, f)) - fMin) / Math.max(fMax - fMin, 1e-4)) * sedH;
 
     // Grid & axes
     ctx.strokeStyle = 'rgba(148,163,184,0.18)';
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, plotW, sedH);
+
+    // Numeric Y-axis ticks on SED panel
+    const nYTicks = 4;
+    ctx.font = `10px ${UI_MONO}`;
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'right';
+    for (let i = 0; i < nYTicks; i += 1) {
+      const frac = i / (nYTicks - 1);
+      const logF = fMin + frac * (fMax - fMin);
+      const fVal = 10 ** logF;
+      const yPos = padT + sedH - frac * sedH;
+      ctx.beginPath();
+      ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+      ctx.moveTo(padL, yPos);
+      ctx.lineTo(padL + plotW, yPos);
+      ctx.stroke();
+      const label = fVal >= 10 || fVal < 0.01 ? fVal.toExponential(0) : fVal.toPrecision(2);
+      ctx.fillText(label, padL - 5, yPos + 3);
+    }
 
     // Continuum curve (dashed)
     ctx.beginPath();
@@ -1046,9 +1089,9 @@ export class UpstreamSedWorkbenchModal {
     // Observed photometry / spectrum points with error bars
     for (const pt of res.obs_residuals) {
       const x = mapX(pt.wave_um);
-      const y = mapY(Math.max(1e-4, pt.obs_ujy));
-      const yHi = mapY(Math.max(1e-4, pt.obs_ujy + pt.err_ujy));
-      const yLo = mapY(Math.max(1e-4, pt.obs_ujy - pt.err_ujy));
+      const y = mapY(Math.max(fluxFloor, pt.obs_ujy));
+      const yHi = mapY(Math.max(fluxFloor, pt.obs_ujy + pt.err_ujy));
+      const yLo = mapY(Math.max(fluxFloor, pt.obs_ujy - pt.err_ujy));
 
       ctx.strokeStyle = '#f59e0b';
       ctx.lineWidth = 1.4;
@@ -1076,6 +1119,32 @@ export class UpstreamSedWorkbenchModal {
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // Numeric Y-axis ticks on residual panel (+3, 0, -3 sigma)
+    ctx.font = `10px ${UI_MONO}`;
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'right';
+    for (const sig of [3, 0, -3]) {
+      const ySig = zeroY - (sig / 3.8) * (residH / 2);
+      ctx.fillText(sig > 0 ? `+${sig}` : `${sig}`, padL - 5, ySig + 3);
+    }
+
+    // Numeric X-axis wavelength ticks along bottom of residual panel
+    const nXTicks = 5;
+    ctx.textAlign = 'center';
+    for (let i = 0; i < nXTicks; i += 1) {
+      const frac = i / (nXTicks - 1);
+      const wTick = 10 ** (wMin + frac * (wMax - wMin));
+      const xPos = padL + frac * plotW;
+      ctx.beginPath();
+      ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+      ctx.moveTo(xPos, residTop + residH);
+      ctx.lineTo(xPos, residTop + residH + 4);
+      ctx.stroke();
+      const wLbl = wTick >= 100 ? wTick.toFixed(0) : wTick >= 10 ? wTick.toFixed(1) : wTick.toFixed(2);
+      ctx.fillText(wLbl, xPos, residTop + residH + 13);
+    }
+    ctx.textAlign = 'left';
+
     for (const pt of res.obs_residuals) {
       const x = mapX(pt.wave_um);
       const clamped = Math.max(-3.5, Math.min(3.5, pt.residual_sigma));
@@ -1089,14 +1158,14 @@ export class UpstreamSedWorkbenchModal {
     // Labels using drawMathText / clean Unicode
     ctx.fillStyle = '#cbd5e1';
     ctx.font = `11px ${UI_MONO}`;
-    drawMathText(ctx, 'Observed Wavelength (μm)', padL + plotW / 2 - 70, H - 8);
+    drawMathText(ctx, 'Observed Wavelength (μm)', padL + plotW / 2 - 70, H - 3);
     ctx.save();
-    ctx.translate(14, padT + sedH / 2 + 28);
+    ctx.translate(12, padT + sedH / 2 + 28);
     ctx.rotate(-Math.PI / 2);
     drawMathText(ctx, 'F_ν (μJy)', 0, 0);
     ctx.restore();
     ctx.fillStyle = '#94a3b8';
-    ctx.fillText('Δ/σ', 14, residTop + residH / 2 + 4);
+    ctx.fillText('Δ/σ', 6, residTop + residH / 2 + 4);
   }
 
   private drawCornerCanvas(): void {

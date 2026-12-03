@@ -18,7 +18,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
@@ -28,7 +28,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::{jupyter_bridge, resolve_python_executable, security, upstream_runner, AppState};
 
@@ -84,7 +84,6 @@ pub const ALLOWED_CLI_AGENT_BINARIES: &[&str] = &[
     "gemini",
     "orca",
     "git",
-    "pytest",
 ];
 
 /// Additional standard & scientific Python modules permitted for `WorkerKind::PythonScience`
@@ -95,26 +94,24 @@ pub const ALLOWED_PYTHON_EXTRA_MODULES: &[&str] = &[
     "matplotlib",
     "numpy",
     "platform",
-    "pytest",
     "scipy",
     "site",
     "sysconfig",
-    "unittest",
 ];
 
-/// Sensitive secret environment variables stripped before spawning any worker child process.
-const STRIPPED_SECRET_ENV_VARS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "CGS_AUTH_TOKEN",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "HF_TOKEN",
+/// Minimal allowlisted host environment variables forwarded to worker subprocesses after `env_clear()`.
+const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,11 +276,13 @@ pub struct ValidatedLaunchSpec {
     pub preview: String,
 }
 
+type StdinMessage = (String, oneshot::Sender<bool>);
+
 struct LiveProcessHandle {
     pid: Option<u32>,
     kill_requested: Arc<AtomicBool>,
     kill_notify: Arc<Notify>,
-    stdin_tx: Option<mpsc::Sender<String>>,
+    stdin_tx: Option<mpsc::Sender<StdinMessage>>,
 }
 
 struct WorkerSlot {
@@ -360,6 +359,7 @@ struct WorkerRuntimeInner {
     next_message_seq: AtomicU64,
     slots: RwLock<HashMap<String, WorkerSlot>>,
     order: RwLock<VecDeque<String>>,
+    tracked_slurm_jobs: RwLock<HashSet<String>>,
 }
 
 impl Drop for WorkerRuntimeInner {
@@ -396,6 +396,7 @@ impl WorkerRuntimeState {
                 next_message_seq: AtomicU64::new(1),
                 slots: RwLock::new(HashMap::new()),
                 order: RwLock::new(VecDeque::new()),
+                tracked_slurm_jobs: RwLock::new(HashSet::new()),
             }),
         }
     }
@@ -426,6 +427,7 @@ impl WorkerRuntimeState {
                 next_message_seq: AtomicU64::new(1),
                 slots: RwLock::new(HashMap::new()),
                 order: RwLock::new(VecDeque::new()),
+                tracked_slurm_jobs: RwLock::new(HashSet::new()),
             }),
         }
     }
@@ -489,37 +491,65 @@ impl WorkerRuntimeState {
     }
 
     /// Spawn a new worker (or allocate an idle worker slot) after strict validation.
-    pub fn spawn_worker(&self, req: SpawnWorkerRequest) -> Result<WorkerRecord, (StatusCode, String)> {
+    pub async fn spawn_worker(
+        &self,
+        req: SpawnWorkerRequest,
+    ) -> Result<WorkerRecord, (StatusCode, String)> {
         let name = sanitize_label(&req.name, MAX_NAME_LEN, "Worker name")
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         let role = sanitize_label(&req.role, MAX_ROLE_LEN, "Worker role")
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
         let worker_id = self.next_worker_id();
-        let allowed_roots = self.allowed_roots();
+        let tracked_jobs = self
+            .inner
+            .tracked_slurm_jobs
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
 
-        let launch_spec = if req.start_idle {
-            None
-        } else {
-            let spec = validate_launch_spec(&req, &allowed_roots)
+        // Offload blocking filesystem checks (allowed_roots canonicalization, script/workdir
+        // validation) to Tokio's blocking pool outside any RwLock guard.
+        let rt_for_val = self.clone();
+        let req_for_val = req.clone();
+        let wid_for_val = worker_id.clone();
+        let (launch_spec, explicit_workdir) = tokio::task::spawn_blocking(move || {
+            let allowed_roots = rt_for_val.allowed_roots();
+            let launch_spec = if req_for_val.start_idle {
+                None
+            } else {
+                let spec = validate_launch_spec_with_slurm_jobs(
+                    &req_for_val,
+                    &allowed_roots,
+                    &tracked_jobs,
+                )
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-            Some(spec)
-        };
+                Some(spec)
+            };
 
-        // Pre-validate explicit workdir before acquiring locks (no filesystem side effects).
-        let explicit_workdir = if let Some(raw) = req
-            .workdir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(
-                self.resolve_confined_workdir(&worker_id, Some(raw))
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+            let explicit_workdir = if let Some(raw) = req_for_val
+                .workdir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(
+                    rt_for_val
+                        .resolve_confined_workdir(&wid_for_val, Some(raw))
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+                )
+            } else {
+                None
+            };
+            Ok::<_, (StatusCode, String)>((launch_spec, explicit_workdir))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Worker validation task failed: {e}"),
             )
-        } else {
-            None
-        };
+        })??;
 
         let now_ms = unix_now_ms();
         let stall_threshold_ms = clamp_stall_threshold(
@@ -542,9 +572,14 @@ impl WorkerRuntimeState {
             WorkerStatus::Running
         };
 
+        let provisional_workdir = explicit_workdir
+            .clone()
+            .unwrap_or_else(|| self.inner.slots_root.join(&worker_id));
+
         // Atomically enforce concurrent-worker admission, stored-slot capacity/eviction,
-        // and slot reservation under a single write lock (always locking `slots` before `order`).
-        let (workdir, evicted_auto_dirs) = {
+        // and slot reservation under a single write lock (always locking `slots` before `order`),
+        // with zero blocking filesystem I/O inside the lock.
+        let evicted_auto_dirs = {
             let mut slots = self
                 .inner
                 .slots
@@ -591,19 +626,12 @@ impl WorkerRuntimeState {
             }
 
             let auto_workdir = explicit_workdir.is_none();
-            let workdir = match explicit_workdir {
-                Some(dir) => dir,
-                None => self
-                    .resolve_confined_workdir(&worker_id, None)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-            };
-
             let slot = WorkerSlot {
                 id: worker_id.clone(),
                 name,
                 role,
                 kind: req.kind,
-                workdir: workdir.clone(),
+                workdir: provisional_workdir,
                 auto_workdir,
                 status: initial_status,
                 heartbeat_ms: now_ms,
@@ -614,7 +642,7 @@ impl WorkerRuntimeState {
                 pid: None,
                 command_preview,
                 stdout_tail: VecDeque::with_capacity(32),
-                artifacts: scan_workdir_artifacts(&workdir),
+                artifacts: Vec::new(),
                 messages: VecDeque::with_capacity(16),
                 stall_threshold_ms,
                 live: None,
@@ -622,88 +650,161 @@ impl WorkerRuntimeState {
 
             slots.insert(worker_id.clone(), slot);
             order.push_back(worker_id.clone());
-            (workdir, evicted_auto_dirs)
+            evicted_auto_dirs
         };
 
-        // Best-effort disk cleanup for evicted auto-created slot directories strictly inside `slots_root`.
-        if !evicted_auto_dirs.is_empty() {
-            if let Ok(slots_root_canon) = std::fs::canonicalize(&self.inner.slots_root) {
-                for dir in evicted_auto_dirs {
-                    if dir != slots_root_canon && dir.starts_with(&slots_root_canon) {
-                        let _ = std::fs::remove_dir_all(&dir);
+        // Materialize isolated slot directory (if needed), prune evicted auto-created slot
+        // directories, and scan initial artifacts outside locks.
+        let rt_for_fs = self.clone();
+        let wid_for_fs = worker_id.clone();
+        let fs_res = tokio::task::spawn_blocking(move || {
+            if !evicted_auto_dirs.is_empty() {
+                if let Ok(slots_root_canon) = std::fs::canonicalize(&rt_for_fs.inner.slots_root) {
+                    for dir in evicted_auto_dirs {
+                        if dir != slots_root_canon && dir.starts_with(&slots_root_canon) {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
                     }
                 }
+            }
+            let workdir = match explicit_workdir {
+                Some(dir) => dir,
+                None => rt_for_fs
+                    .resolve_confined_workdir(&wid_for_fs, None)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+            };
+            let artifacts = scan_workdir_artifacts(&workdir);
+            Ok::<_, (StatusCode, String)>((workdir, artifacts))
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Worker directory setup task failed: {e}"),
+            )
+        })?;
+
+        let (workdir, initial_artifacts) = match fs_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let (Ok(mut slots), Ok(mut order)) =
+                    (self.inner.slots.write(), self.inner.order.write())
+                {
+                    slots.remove(&worker_id);
+                    order.retain(|id| id != &worker_id);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut already_terminal = false;
+        if let Ok(mut slots) = self.inner.slots.write() {
+            if let Some(slot) = slots.get_mut(&worker_id) {
+                slot.workdir = workdir.clone();
+                slot.artifacts = initial_artifacts;
+                already_terminal = slot.status.is_terminal();
+            } else {
+                already_terminal = true;
             }
         }
 
         if let Some(spec) = launch_spec {
-            let kill_requested = Arc::new(AtomicBool::new(false));
-            let kill_notify = Arc::new(Notify::new());
-            let (stdin_tx, stdin_rx) = mpsc::channel::<String>(32);
+            if !already_terminal {
+                let kill_requested = Arc::new(AtomicBool::new(false));
+                let kill_notify = Arc::new(Notify::new());
+                let (stdin_tx, stdin_rx) = mpsc::channel::<StdinMessage>(32);
 
-            let mut cmd = Command::new(&spec.program);
-            cmd.args(&spec.args)
-                .current_dir(&workdir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+                let mut cmd = Command::new(&spec.program);
+                cmd.args(&spec.args)
+                    .current_dir(&workdir)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true);
 
-            for secret_var in STRIPPED_SECRET_ENV_VARS {
-                cmd.env_remove(secret_var);
-            }
-            cmd.env("HALOSIGHT_WORKER_ID", &worker_id);
-            cmd.env("HALOSIGHT_WORKER_WORKDIR", &workdir);
+                // Clear inherited host environment and forward only minimal allowlisted vars.
+                cmd.env_clear();
+                for var in ALLOWED_WORKER_ENV_VARS {
+                    if let Some(val) = std::env::var_os(var) {
+                        cmd.env(var, val);
+                    }
+                }
+                cmd.env("HALOSIGHT_WORKER_ID", &worker_id);
+                cmd.env("HALOSIGHT_WORKER_WORKDIR", &workdir);
+                cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+                cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
 
-            #[cfg(unix)]
-            {
-                // Place every worker in its own process group so kill/drop cleans up all descendants.
-                cmd.process_group(0);
-            }
+                #[cfg(unix)]
+                {
+                    // Place every worker in its own process group so kill/drop cleans up all descendants.
+                    cmd.process_group(0);
+                }
 
-            match cmd.spawn() {
-                Ok(child) => {
-                    let pid = child.id();
-                    let spawned_ms = unix_now_ms();
-                    if let Ok(mut slots) = self.inner.slots.write() {
-                        if let Some(slot) = slots.get_mut(&worker_id) {
-                            slot.pid = pid;
-                            slot.heartbeat_ms = spawned_ms;
-                            slot.live = Some(LiveProcessHandle {
-                                pid,
-                                kill_requested: Arc::clone(&kill_requested),
-                                kill_notify: Arc::clone(&kill_notify),
-                                stdin_tx: Some(stdin_tx),
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        let pid = child.id();
+                        let spawned_ms = unix_now_ms();
+                        let mut killed_during_spawn = false;
+                        if let Ok(mut slots) = self.inner.slots.write() {
+                            if let Some(slot) = slots.get_mut(&worker_id) {
+                                if slot.status.is_terminal() {
+                                    killed_during_spawn = true;
+                                } else {
+                                    slot.pid = pid;
+                                    slot.heartbeat_ms = spawned_ms;
+                                    slot.live = Some(LiveProcessHandle {
+                                        pid,
+                                        kill_requested: Arc::clone(&kill_requested),
+                                        kill_notify: Arc::clone(&kill_notify),
+                                        stdin_tx: Some(stdin_tx),
+                                    });
+                                }
+                            } else {
+                                killed_during_spawn = true;
+                            }
+                        }
+
+                        if killed_during_spawn {
+                            // Slot was killed while cmd.spawn() was in flight; terminate immediately
+                            // and reap the child process group so no orphan survives.
+                            if let Some(p) = pid {
+                                terminate_process_group(p, true);
+                            }
+                            tokio::spawn(async move {
+                                reap_process_group(&mut child, pid).await;
+                            });
+                        } else {
+                            let runtime = self.clone();
+                            let wid = worker_id.clone();
+                            let wd = workdir.clone();
+                            tokio::spawn(async move {
+                                supervise_child_process(
+                                    runtime,
+                                    wid,
+                                    wd,
+                                    child,
+                                    pid,
+                                    kill_requested,
+                                    kill_notify,
+                                    stdin_rx,
+                                    Duration::from_secs(timeout_secs),
+                                )
+                                .await;
                             });
                         }
                     }
-
-                    let runtime = self.clone();
-                    let wid = worker_id.clone();
-                    let wd = workdir.clone();
-                    tokio::spawn(async move {
-                        supervise_child_process(
-                            runtime,
-                            wid,
-                            wd,
-                            child,
-                            pid,
-                            kill_requested,
-                            kill_notify,
-                            stdin_rx,
-                            Duration::from_secs(timeout_secs),
-                        )
-                        .await;
-                    });
-                }
-                Err(e) => {
-                    let finish_ms = unix_now_ms();
-                    if let Ok(mut slots) = self.inner.slots.write() {
-                        if let Some(slot) = slots.get_mut(&worker_id) {
-                            slot.status = WorkerStatus::Failed;
-                            slot.finished_at_ms = Some(finish_ms);
-                            slot.heartbeat_ms = finish_ms;
-                            slot.error = Some(format!("Failed to spawn worker process: {e}"));
+                    Err(e) => {
+                        let finish_ms = unix_now_ms();
+                        if let Ok(mut slots) = self.inner.slots.write() {
+                            if let Some(slot) = slots.get_mut(&worker_id) {
+                                if !slot.status.is_terminal() {
+                                    slot.status = WorkerStatus::Failed;
+                                    slot.finished_at_ms = Some(finish_ms);
+                                    slot.heartbeat_ms = finish_ms;
+                                    slot.error =
+                                        Some(format!("Failed to spawn worker process: {e}"));
+                                }
+                            }
                         }
                     }
                 }
@@ -717,30 +818,75 @@ impl WorkerRuntimeState {
     /// List all worker records (newest first) with aggregate status counters.
     pub fn list_workers(&self) -> WorkerListResponse {
         let now_ms = unix_now_ms();
-        let mut workers = Vec::new();
         let (mut running, mut stalled, mut idle, mut completed, mut failed, mut killed) =
             (0, 0, 0, 0, 0, 0);
 
-        if let (Ok(mut slots), Ok(order)) = (self.inner.slots.write(), self.inner.order.read()) {
-            for id in order.iter().rev() {
-                if let Some(slot) = slots.get_mut(id) {
-                    if slot.status == WorkerStatus::Running
+        // Fast path: acquire shared read locks first (canonical lock order: slots -> order).
+        // Only upgrade to an exclusive write lock if at least one Running worker just crossed
+        // its stall threshold.
+        let fast_result = if let (Ok(slots), Ok(order)) =
+            (self.inner.slots.read(), self.inner.order.read())
+        {
+            let needs_stall_transition = order.iter().any(|id| {
+                slots.get(id).is_some_and(|slot| {
+                    slot.status == WorkerStatus::Running
                         && now_ms.saturating_sub(slot.heartbeat_ms) >= slot.stall_threshold_ms
-                    {
-                        slot.status = WorkerStatus::Stalled;
+                })
+            });
+            if !needs_stall_transition {
+                let mut workers = Vec::with_capacity(order.len());
+                for id in order.iter().rev() {
+                    if let Some(slot) = slots.get(id) {
+                        match slot.status {
+                            WorkerStatus::Running => running += 1,
+                            WorkerStatus::Stalled => stalled += 1,
+                            WorkerStatus::Idle => idle += 1,
+                            WorkerStatus::Completed => completed += 1,
+                            WorkerStatus::Failed => failed += 1,
+                            WorkerStatus::Killed => killed += 1,
+                        }
+                        workers.push(slot.to_record(now_ms));
                     }
-                    match slot.status {
-                        WorkerStatus::Running => running += 1,
-                        WorkerStatus::Stalled => stalled += 1,
-                        WorkerStatus::Idle => idle += 1,
-                        WorkerStatus::Completed => completed += 1,
-                        WorkerStatus::Failed => failed += 1,
-                        WorkerStatus::Killed => killed += 1,
-                    }
-                    workers.push(slot.to_record(now_ms));
                 }
+                Some(workers)
+            } else {
+                None
             }
-        }
+        } else {
+            Some(Vec::new())
+        };
+
+        let workers = match fast_result {
+            Some(w) => w,
+            None => {
+                let mut workers = Vec::new();
+                if let (Ok(mut slots), Ok(order)) =
+                    (self.inner.slots.write(), self.inner.order.read())
+                {
+                    workers.reserve(order.len());
+                    for id in order.iter().rev() {
+                        if let Some(slot) = slots.get_mut(id) {
+                            if slot.status == WorkerStatus::Running
+                                && now_ms.saturating_sub(slot.heartbeat_ms)
+                                    >= slot.stall_threshold_ms
+                            {
+                                slot.status = WorkerStatus::Stalled;
+                            }
+                            match slot.status {
+                                WorkerStatus::Running => running += 1,
+                                WorkerStatus::Stalled => stalled += 1,
+                                WorkerStatus::Idle => idle += 1,
+                                WorkerStatus::Completed => completed += 1,
+                                WorkerStatus::Failed => failed += 1,
+                                WorkerStatus::Killed => killed += 1,
+                            }
+                            workers.push(slot.to_record(now_ms));
+                        }
+                    }
+                }
+                workers
+            }
+        };
 
         let total = workers.len();
         WorkerListResponse {
@@ -759,6 +905,16 @@ impl WorkerRuntimeState {
     /// Inspect a single worker record by ID.
     pub fn get_worker(&self, id: &str) -> Option<WorkerRecord> {
         let now_ms = unix_now_ms();
+        // Fast path: shared read lock when worker does not need a Running -> Stalled transition.
+        {
+            let slots = self.inner.slots.read().ok()?;
+            let slot = slots.get(id)?;
+            if !(slot.status == WorkerStatus::Running
+                && now_ms.saturating_sub(slot.heartbeat_ms) >= slot.stall_threshold_ms)
+            {
+                return Some(slot.to_record(now_ms));
+            }
+        }
         let mut slots = self.inner.slots.write().ok()?;
         let slot = slots.get_mut(id)?;
         if slot.status == WorkerStatus::Running
@@ -826,8 +982,11 @@ impl WorkerRuntimeState {
                 "timestamp_ms": now_ms,
             })
             .to_string();
-            if tx.try_send(payload).is_ok() {
-                delivered = true;
+            let (ack_tx, ack_rx) = oneshot::channel::<bool>();
+            if tx.try_send((payload, ack_tx)).is_ok() {
+                if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(2), ack_rx).await {
+                    delivered = true;
+                }
             }
         }
 
@@ -849,6 +1008,12 @@ impl WorkerRuntimeState {
             let Some(slot) = slots.get_mut(id) else {
                 return Err((StatusCode::NOT_FOUND, format!("Worker '{id}' not found")));
             };
+            if slot.status.is_terminal() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("Worker '{id}' is already terminal ({:?})", slot.status),
+                ));
+            }
             slot.push_message(message.clone());
             if slot.status == WorkerStatus::Idle {
                 slot.heartbeat_ms = now_ms;
@@ -867,16 +1032,28 @@ impl WorkerRuntimeState {
     /// Cleanly terminate a worker's process group and mark it as `killed`.
     pub fn kill_worker(&self, id: &str) -> Result<WorkerRecord, (StatusCode, String)> {
         let now_ms = unix_now_ms();
-        let mut slots = self
-            .inner
-            .slots
-            .write()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Worker lock poisoned".into()))?;
-        let Some(slot) = slots.get_mut(id) else {
-            return Err((StatusCode::NOT_FOUND, format!("Worker '{id}' not found")));
+        let (live_opt, record) = {
+            let mut slots = self
+                .inner
+                .slots
+                .write()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Worker lock poisoned".into()))?;
+            let Some(slot) = slots.get_mut(id) else {
+                return Err((StatusCode::NOT_FOUND, format!("Worker '{id}' not found")));
+            };
+
+            let live_opt = slot.live.take();
+            if !slot.status.is_terminal() {
+                slot.status = WorkerStatus::Killed;
+                slot.finished_at_ms = Some(now_ms);
+                slot.heartbeat_ms = now_ms;
+                slot.error = Some("Terminated by supervisor".to_string());
+            }
+            (live_opt, slot.to_record(now_ms))
         };
 
-        if let Some(live) = slot.live.take() {
+        // Signal and terminate the process group outside the exclusive slots write lock.
+        if let Some(live) = live_opt {
             live.kill_requested.store(true, Ordering::SeqCst);
             live.kill_notify.notify_waiters();
             if let Some(pid) = live.pid {
@@ -884,14 +1061,7 @@ impl WorkerRuntimeState {
             }
         }
 
-        if !slot.status.is_terminal() {
-            slot.status = WorkerStatus::Killed;
-            slot.finished_at_ms = Some(now_ms);
-            slot.heartbeat_ms = now_ms;
-            slot.error = Some("Terminated by supervisor".to_string());
-        }
-
-        Ok(slot.to_record(now_ms))
+        Ok(record)
     }
 
     /// Run watchdog stall detection across all workers.
@@ -910,34 +1080,76 @@ impl WorkerRuntimeState {
         let mut killed = 0usize;
         let mut stalled_workers = Vec::new();
 
-        if let Ok(mut slots) = self.inner.slots.write() {
-            for slot in slots.values_mut() {
-                total += 1;
+        // Fast path: shared read lock when no active worker needs a stall transition.
+        let handled_readonly = if let Ok(slots) = self.inner.slots.read() {
+            let needs_transition = slots.values().any(|slot| {
                 let effective_threshold = override_threshold_ms
                     .map(clamp_stall_threshold)
                     .unwrap_or(slot.stall_threshold_ms);
-                if slot.status.is_active()
+                slot.status.is_active()
+                    && slot.status != WorkerStatus::Stalled
                     && now_ms.saturating_sub(slot.heartbeat_ms) >= effective_threshold
-                {
-                    slot.status = WorkerStatus::Stalled;
-                }
-                match slot.status {
-                    WorkerStatus::Running => running += 1,
-                    WorkerStatus::Stalled => {
-                        stalled += 1;
-                        stalled_workers.push(StalledWorkerSummary {
-                            id: slot.id.clone(),
-                            name: slot.name.clone(),
-                            role: slot.role.clone(),
-                            kind: slot.kind,
-                            heartbeat_ms: slot.heartbeat_ms,
-                            heartbeat_age_ms: now_ms.saturating_sub(slot.heartbeat_ms),
-                        });
+            });
+            if !needs_transition {
+                for slot in slots.values() {
+                    total += 1;
+                    match slot.status {
+                        WorkerStatus::Running => running += 1,
+                        WorkerStatus::Stalled => {
+                            stalled += 1;
+                            stalled_workers.push(StalledWorkerSummary {
+                                id: slot.id.clone(),
+                                name: slot.name.clone(),
+                                role: slot.role.clone(),
+                                kind: slot.kind,
+                                heartbeat_ms: slot.heartbeat_ms,
+                                heartbeat_age_ms: now_ms.saturating_sub(slot.heartbeat_ms),
+                            });
+                        }
+                        WorkerStatus::Idle => idle += 1,
+                        WorkerStatus::Completed => completed += 1,
+                        WorkerStatus::Failed => failed += 1,
+                        WorkerStatus::Killed => killed += 1,
                     }
-                    WorkerStatus::Idle => idle += 1,
-                    WorkerStatus::Completed => completed += 1,
-                    WorkerStatus::Failed => failed += 1,
-                    WorkerStatus::Killed => killed += 1,
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+
+        if !handled_readonly {
+            if let Ok(mut slots) = self.inner.slots.write() {
+                for slot in slots.values_mut() {
+                    total += 1;
+                    let effective_threshold = override_threshold_ms
+                        .map(clamp_stall_threshold)
+                        .unwrap_or(slot.stall_threshold_ms);
+                    if slot.status.is_active()
+                        && now_ms.saturating_sub(slot.heartbeat_ms) >= effective_threshold
+                    {
+                        slot.status = WorkerStatus::Stalled;
+                    }
+                    match slot.status {
+                        WorkerStatus::Running => running += 1,
+                        WorkerStatus::Stalled => {
+                            stalled += 1;
+                            stalled_workers.push(StalledWorkerSummary {
+                                id: slot.id.clone(),
+                                name: slot.name.clone(),
+                                role: slot.role.clone(),
+                                kind: slot.kind,
+                                heartbeat_ms: slot.heartbeat_ms,
+                                heartbeat_age_ms: now_ms.saturating_sub(slot.heartbeat_ms),
+                            });
+                        }
+                        WorkerStatus::Idle => idle += 1,
+                        WorkerStatus::Completed => completed += 1,
+                        WorkerStatus::Failed => failed += 1,
+                        WorkerStatus::Killed => killed += 1,
+                    }
                 }
             }
         }
@@ -971,16 +1183,38 @@ impl WorkerRuntimeState {
         false
     }
 
+    /// Helper for registering a tracked Slurm job ID in tests.
+    #[cfg(test)]
+    pub fn track_slurm_job_for_test(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.inner.tracked_slurm_jobs.write() {
+            jobs.insert(job_id.to_string());
+        }
+    }
+
     fn record_stdout_line(&self, id: &str, line: &str) {
         let now_ms = unix_now_ms();
+        let mut is_sbatch = false;
         if let Ok(mut slots) = self.inner.slots.write() {
             if let Some(slot) = slots.get_mut(id) {
+                is_sbatch = slot.kind == WorkerKind::SlurmJob
+                    && slot
+                        .command_preview
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|cmd| cmd == "sbatch");
                 slot.push_stdout_line(line, now_ms);
+            }
+        }
+        if is_sbatch {
+            if let Some(job_id) = extract_submitted_slurm_job_id(line) {
+                if let Ok(mut jobs) = self.inner.tracked_slurm_jobs.write() {
+                    jobs.insert(job_id);
+                }
             }
         }
     }
 
-    fn mark_finished(
+    async fn mark_finished(
         &self,
         id: &str,
         status: WorkerStatus,
@@ -989,7 +1223,10 @@ impl WorkerRuntimeState {
         workdir: &Path,
     ) {
         let now_ms = unix_now_ms();
-        let artifacts = scan_workdir_artifacts(workdir);
+        let wd = workdir.to_path_buf();
+        let artifacts = tokio::task::spawn_blocking(move || scan_workdir_artifacts(&wd))
+            .await
+            .unwrap_or_default();
         if let Ok(mut slots) = self.inner.slots.write() {
             if let Some(slot) = slots.get_mut(id) {
                 slot.live = None;
@@ -1015,20 +1252,20 @@ async fn supervise_child_process(
     pid: Option<u32>,
     kill_requested: Arc<AtomicBool>,
     kill_notify: Arc<Notify>,
-    mut stdin_rx: mpsc::Receiver<String>,
+    mut stdin_rx: mpsc::Receiver<StdinMessage>,
     timeout: Duration,
 ) {
-    // Forward supervisor messages to child stdin if piped.
+    // Forward supervisor messages to child stdin if piped, acknowledging write+flush via oneshot.
     if let Some(mut stdin) = child.stdin.take() {
         tokio::spawn(async move {
-            while let Some(line) = stdin_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() {
+            while let Some((line, ack_tx)) = stdin_rx.recv().await {
+                let ok = stdin.write_all(line.as_bytes()).await.is_ok()
+                    && stdin.write_all(b"\n").await.is_ok()
+                    && stdin.flush().await.is_ok();
+                let _ = ack_tx.send(ok);
+                if !ok {
                     break;
                 }
-                if stdin.write_all(b"\n").await.is_err() {
-                    break;
-                }
-                let _ = stdin.flush().await;
             }
         });
     }
@@ -1114,7 +1351,9 @@ async fn supervise_child_process(
         let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
     }
 
-    runtime.mark_finished(&worker_id, final_status, exit_code, error, &workdir);
+    runtime
+        .mark_finished(&worker_id, final_status, exit_code, error, &workdir)
+        .await;
 }
 
 /// Read lines from a child pipe while capping per-line memory at `MAX_STDOUT_LINE_BYTES`
@@ -1253,11 +1492,20 @@ pub fn validate_launch_spec(
     req: &SpawnWorkerRequest,
     allowed_roots: &[PathBuf],
 ) -> Result<ValidatedLaunchSpec, String> {
+    let empty_jobs = HashSet::new();
+    validate_launch_spec_with_slurm_jobs(req, allowed_roots, &empty_jobs)
+}
+
+fn validate_launch_spec_with_slurm_jobs(
+    req: &SpawnWorkerRequest,
+    allowed_roots: &[PathBuf],
+    tracked_slurm_jobs: &HashSet<String>,
+) -> Result<ValidatedLaunchSpec, String> {
     validate_worker_args(&req.args)?;
 
     match req.kind {
         WorkerKind::PythonScience => validate_python_science_launch(req, allowed_roots),
-        WorkerKind::SlurmJob => validate_slurm_job_launch(req, allowed_roots),
+        WorkerKind::SlurmJob => validate_slurm_job_launch(req, allowed_roots, tracked_slurm_jobs),
         WorkerKind::CliAgent => validate_cli_agent_launch(req),
     }
 }
@@ -1355,90 +1603,68 @@ fn validate_python_science_launch(
     })
 }
 
-/// Strictly allowlisted resource flags for `sbatch` in `WorkerKind::SlurmJob`.
-/// Dangerous flags (`--wrap`, `--prolog`, `--epilog`, `--output`, `--error`, `--chdir`, `--export`,
-/// `--get-user-env`, `--bcast`, etc.) are intentionally excluded and rejected.
-const ALLOWED_SBATCH_VALUE_FLAGS: &[&str] = &[
-    "-J",
-    "--job-name",
-    "-p",
-    "--partition",
-    "-A",
-    "--account",
-    "-q",
-    "--qos",
-    "-N",
-    "--nodes",
-    "-n",
-    "--ntasks",
-    "--ntasks-per-node",
-    "-c",
-    "--cpus-per-task",
-    "-t",
-    "--time",
-    "--mem",
-    "--mem-per-cpu",
-    "--gres",
-    "--gpus",
-    "--gpus-per-node",
-    "--gpus-per-task",
-    "-C",
-    "--constraint",
-    "--array",
-    "-d",
-    "--dependency",
-    "--mail-type",
-];
-
-const ALLOWED_SBATCH_BOOL_FLAGS: &[&str] = &[
-    "--parsable",
-    "--exclusive",
-    "--requeue",
-    "--no-requeue",
-    "--test-only",
-];
-
-fn validate_sbatch_args(args: &[String]) -> Result<Vec<String>, String> {
-    let mut validated = Vec::with_capacity(args.len());
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if ALLOWED_SBATCH_BOOL_FLAGS.contains(&arg) {
-            validated.push(arg.to_string());
-            i += 1;
-            continue;
-        }
-        if let Some((flag, val)) = arg.split_once('=') {
-            if ALLOWED_SBATCH_VALUE_FLAGS.contains(&flag) && !val.is_empty() && !val.starts_with('-')
-            {
-                validated.push(arg.to_string());
-                i += 1;
-                continue;
+fn extract_submitted_slurm_job_id(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("Submitted batch job ") {
+        if let Some(token) = rest.split_whitespace().next() {
+            if let Ok(valid) = crate::slurm_cluster::validate_job_id(token) {
+                return Some(valid);
             }
-            return Err(format!("Disallowed sbatch option '{arg}' in slurm_job worker"));
         }
-        if ALLOWED_SBATCH_VALUE_FLAGS.contains(&arg) {
-            let Some(next) = args.get(i + 1) else {
-                return Err(format!("sbatch option '{arg}' requires a value"));
-            };
-            if next.is_empty() || next.starts_with('-') {
-                return Err(format!(
-                    "Invalid value '{next}' for sbatch option '{arg}' in slurm_job worker"
-                ));
-            }
-            validated.push(arg.to_string());
-            validated.push(next.clone());
-            i += 2;
-            continue;
-        }
-        return Err(format!("Disallowed sbatch argument '{arg}' in slurm_job worker"));
     }
-    Ok(validated)
+    crate::slurm_cluster::parse_sbatch_job_id(trimmed).ok()
+}
+
+fn validate_confined_output_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Slurm output/error path cannot be empty or contain NUL bytes".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Slurm output/error path cannot start with '-'".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("Slurm output/error path cannot contain '..' traversal".to_string());
+        }
+    }
+    if path.exists() {
+        return security::validate_confined_local_path(trimmed, allowed_roots, true);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            "Slurm output/error path must specify a confined directory inside allowed roots"
+                .to_string()
+        })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Slurm output/error path must include a valid file name".to_string())?;
+    if file_name.starts_with('-') {
+        return Err("Slurm output/error filename cannot start with '-'".to_string());
+    }
+    let canon_parent =
+        security::validate_confined_local_path(&parent.to_string_lossy(), allowed_roots, true)?;
+    if !canon_parent.is_dir() {
+        return Err("Slurm output/error parent path is not a directory".to_string());
+    }
+    Ok(canon_parent.join(file_name))
+}
+
+fn is_valid_slurm_job_id(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 32
+        && token.chars().all(|c| c.is_ascii_digit() || c == '_')
+        && token.chars().any(|c| c.is_ascii_digit())
 }
 
 fn validate_slurm_job_launch(
     req: &SpawnWorkerRequest,
     allowed_roots: &[PathBuf],
+    tracked_slurm_jobs: &HashSet<String>,
 ) -> Result<ValidatedLaunchSpec, String> {
     let bin = req
         .launcher
@@ -1454,32 +1680,295 @@ fn validate_slurm_job_launch(
         ));
     }
 
-    let mut argv = if bin == "sbatch" {
-        validate_sbatch_args(&req.args)?
-    } else {
-        req.args.clone()
-    };
-    if bin == "sbatch" {
-        let script_raw = req
-            .script_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "sbatch worker requires a confined 'script_path'".to_string())?;
-        if !(script_raw.ends_with(".sh")
-            || script_raw.ends_with(".sbatch")
-            || script_raw.ends_with(".slurm"))
-        {
-            return Err("sbatch script_path must end with .sh, .sbatch, or .slurm".to_string());
+    let mut argv: Vec<String> = Vec::with_capacity(req.args.len() + 2);
+    match bin {
+        "squeue" => {
+            const NO_VAL: &[&str] = &["--me", "-h", "--noheader", "-l", "--long", "--json", "--start"];
+            const WITH_VAL: &[&str] = &[
+                "-u", "--user", "-o", "--format", "-O", "--Format", "-j", "--jobs", "-p",
+                "--partition", "-t", "--states",
+            ];
+            let mut i = 0;
+            while i < req.args.len() {
+                let arg = &req.args[i];
+                if NO_VAL.contains(&arg.as_str()) {
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if let Some((flag, val)) = arg.split_once('=') {
+                    if !WITH_VAL.contains(&flag) || val.is_empty() {
+                        return Err(format!("Disallowed squeue argument '{arg}'"));
+                    }
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if WITH_VAL.contains(&arg.as_str()) {
+                    let Some(val) = req.args.get(i + 1) else {
+                        return Err(format!("Missing value for squeue flag '{arg}'"));
+                    };
+                    argv.push(arg.clone());
+                    argv.push(val.clone());
+                    i += 2;
+                } else {
+                    return Err(format!("Disallowed squeue argument '{arg}'"));
+                }
+            }
+            if argv.is_empty() {
+                argv = vec![
+                    "--me".to_string(),
+                    "-o".to_string(),
+                    "%i %j %T %M %P".to_string(),
+                ];
+            }
         }
-        let canonical = security::validate_confined_local_path(script_raw, allowed_roots, true)?;
-        if !canonical.is_file() {
-            let label = security::sanitized_path_label(&canonical);
-            return Err(format!("sbatch script '{label}' is not a regular file"));
+        "sinfo" => {
+            const NO_VAL: &[&str] = &[
+                "-N", "--Node", "-s", "--summarize", "-h", "--noheader", "-l", "--long", "--json",
+            ];
+            const WITH_VAL: &[&str] = &[
+                "-p", "--partition", "-o", "--format", "-O", "--Format", "-t", "--states",
+            ];
+            let mut i = 0;
+            while i < req.args.len() {
+                let arg = &req.args[i];
+                if NO_VAL.contains(&arg.as_str()) {
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if let Some((flag, val)) = arg.split_once('=') {
+                    if !WITH_VAL.contains(&flag) || val.is_empty() {
+                        return Err(format!("Disallowed sinfo argument '{arg}'"));
+                    }
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if WITH_VAL.contains(&arg.as_str()) {
+                    let Some(val) = req.args.get(i + 1) else {
+                        return Err(format!("Missing value for sinfo flag '{arg}'"));
+                    };
+                    argv.push(arg.clone());
+                    argv.push(val.clone());
+                    i += 2;
+                } else {
+                    return Err(format!("Disallowed sinfo argument '{arg}'"));
+                }
+            }
         }
-        argv.push(canonical.to_string_lossy().to_string());
-    } else if argv.is_empty() && bin == "squeue" {
-        argv = vec!["--me".to_string(), "-o".to_string(), "%i %j %T %M %P".to_string()];
+        "sacct" => {
+            const NO_VAL: &[&str] = &[
+                "-X", "--allocations", "-n", "--noheader", "-p", "--parsable", "-P",
+                "--parsable2", "--json",
+            ];
+            const WITH_VAL: &[&str] = &[
+                "-j", "--jobs", "-o", "--format", "-u", "--user", "-S", "--starttime", "-E",
+                "--endtime", "-s", "--state",
+            ];
+            let mut i = 0;
+            while i < req.args.len() {
+                let arg = &req.args[i];
+                if NO_VAL.contains(&arg.as_str()) {
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if let Some((flag, val)) = arg.split_once('=') {
+                    if !WITH_VAL.contains(&flag) || val.is_empty() {
+                        return Err(format!("Disallowed sacct argument '{arg}'"));
+                    }
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if WITH_VAL.contains(&arg.as_str()) {
+                    let Some(val) = req.args.get(i + 1) else {
+                        return Err(format!("Missing value for sacct flag '{arg}'"));
+                    };
+                    argv.push(arg.clone());
+                    argv.push(val.clone());
+                    i += 2;
+                } else {
+                    return Err(format!("Disallowed sacct argument '{arg}'"));
+                }
+            }
+        }
+        "sbatch" => {
+            const NO_VAL: &[&str] = &["--parsable"];
+            const WITH_SAFE_VAL: &[&str] = &[
+                "-J",
+                "--job-name",
+                "-p",
+                "--partition",
+                "-t",
+                "--time",
+                "-N",
+                "--nodes",
+                "-n",
+                "--ntasks",
+                "-c",
+                "--cpus-per-task",
+                "--mem",
+                "--mem-per-cpu",
+                "-G",
+                "--gpus",
+                "--gres",
+                "-A",
+                "--account",
+                "--qos",
+            ];
+            let mut i = 0;
+            while i < req.args.len() {
+                let arg = &req.args[i];
+                if NO_VAL.contains(&arg.as_str()) {
+                    argv.push(arg.clone());
+                    i += 1;
+                    continue;
+                }
+                // Explicitly handle confined path flags: -o/--output, -e/--error, -D/--chdir
+                let path_flag: Option<(&str, &str, bool, usize)> = if arg == "-o"
+                    || arg == "--output"
+                    || arg == "-e"
+                    || arg == "--error"
+                    || arg == "-D"
+                    || arg == "--chdir"
+                {
+                    let Some(val) = req.args.get(i + 1) else {
+                        return Err(format!("Missing path value for sbatch flag '{arg}'"));
+                    };
+                    let is_dir = arg == "-D" || arg == "--chdir";
+                    Some((arg.as_str(), val.as_str(), is_dir, 2))
+                } else if let Some(val) = arg
+                    .strip_prefix("--output=")
+                    .or_else(|| arg.strip_prefix("-o"))
+                    .filter(|v| !v.is_empty() && !arg.starts_with("--o"))
+                {
+                    let flag = if arg.starts_with("--output=") {
+                        "--output"
+                    } else {
+                        "-o"
+                    };
+                    Some((flag, val, false, 1))
+                } else if let Some(val) = arg.strip_prefix("--output=") {
+                    Some(("--output", val, false, 1))
+                } else if let Some(val) = arg.strip_prefix("--error=") {
+                    Some(("--error", val, false, 1))
+                } else if let Some(val) = arg.strip_prefix("-e").filter(|v| !v.is_empty() && !arg.starts_with("--")) {
+                    Some(("-e", val, false, 1))
+                } else if let Some(val) = arg.strip_prefix("--chdir=") {
+                    Some(("--chdir", val, true, 1))
+                } else if let Some(val) = arg.strip_prefix("-D").filter(|v| !v.is_empty() && !arg.starts_with("--")) {
+                    Some(("-D", val, true, 1))
+                } else {
+                    None
+                };
+
+                if let Some((flag, raw_path, is_dir, advance)) = path_flag {
+                    let confined = if is_dir {
+                        let p = security::validate_confined_local_path(raw_path, allowed_roots, true)?;
+                        if !p.is_dir() {
+                            return Err("sbatch --chdir target must be an existing confined directory".to_string());
+                        }
+                        p
+                    } else {
+                        validate_confined_output_path(raw_path, allowed_roots)?
+                    };
+                    argv.push(flag.to_string());
+                    argv.push(confined.to_string_lossy().to_string());
+                    i += advance;
+                    continue;
+                }
+
+                if let Some((flag, val)) = arg.split_once('=') {
+                    if !WITH_SAFE_VAL.contains(&flag) || val.is_empty() {
+                        return Err(format!("Disallowed sbatch argument '{arg}'"));
+                    }
+                    argv.push(arg.clone());
+                    i += 1;
+                } else if WITH_SAFE_VAL.contains(&arg.as_str()) {
+                    let Some(val) = req.args.get(i + 1) else {
+                        return Err(format!("Missing value for sbatch flag '{arg}'"));
+                    };
+                    argv.push(arg.clone());
+                    argv.push(val.clone());
+                    i += 2;
+                } else {
+                    return Err(format!("Disallowed sbatch argument '{arg}'"));
+                }
+            }
+
+            let script_raw = req
+                .script_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "sbatch worker requires a confined 'script_path'".to_string())?;
+            if !(script_raw.ends_with(".sh")
+                || script_raw.ends_with(".sbatch")
+                || script_raw.ends_with(".slurm"))
+            {
+                return Err("sbatch script_path must end with .sh, .sbatch, or .slurm".to_string());
+            }
+            let canonical = security::validate_confined_local_path(script_raw, allowed_roots, true)?;
+            if !canonical.is_file() {
+                let label = security::sanitized_path_label(&canonical);
+                return Err(format!("sbatch script '{label}' is not a regular file"));
+            }
+            argv.push(canonical.to_string_lossy().to_string());
+        }
+        "scancel" => {
+            let mut job_ids = 0usize;
+            for arg in &req.args {
+                if matches!(arg.as_str(), "-Q" | "--quiet" | "-v" | "--verbose") {
+                    argv.push(arg.clone());
+                } else if is_valid_slurm_job_id(arg) {
+                    if !tracked_slurm_jobs.contains(arg) {
+                        return Err(format!(
+                            "scancel denied for untracked Slurm job ID '{arg}'; only jobs submitted by this worker runtime may be cancelled"
+                        ));
+                    }
+                    argv.push(arg.clone());
+                    job_ids += 1;
+                } else {
+                    return Err(format!("Disallowed scancel argument '{arg}'"));
+                }
+            }
+            if job_ids == 0 {
+                return Err("scancel requires at least one tracked Slurm job ID".to_string());
+            }
+        }
+        "scontrol" => {
+            const READONLY_ENTITIES: &[&str] = &[
+                "job",
+                "jobs",
+                "node",
+                "nodes",
+                "partition",
+                "partitions",
+                "qos",
+                "reservation",
+                "config",
+                "version",
+            ];
+            match req.args.as_slice() {
+                [cmd] if cmd == "ping" || cmd == "version" => {
+                    argv.push(cmd.clone());
+                }
+                [cmd, entity] if cmd == "show" && READONLY_ENTITIES.contains(&entity.as_str()) => {
+                    argv.push(cmd.clone());
+                    argv.push(entity.clone());
+                }
+                [cmd, entity, target]
+                    if cmd == "show"
+                        && READONLY_ENTITIES.contains(&entity.as_str())
+                        && !target.starts_with('-')
+                        && target
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) =>
+                {
+                    argv.push(cmd.clone());
+                    argv.push(entity.clone());
+                    argv.push(target.clone());
+                }
+                _ => {
+                    return Err(
+                        "scontrol only permits read-only 'ping', 'version', or 'show <entity> [id]' invocations"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
     let preview = format!("{bin} {}", argv.join(" ")).trim().to_string();
@@ -1488,6 +1977,135 @@ fn validate_slurm_job_launch(
         args: argv,
         preview,
     })
+}
+
+fn validate_git_readonly_args(args: &[String]) -> Result<Vec<String>, String> {
+    const ALLOWED_GIT_SUBCOMMANDS: &[&str] = &[
+        "status",
+        "log",
+        "diff",
+        "rev-parse",
+        "show",
+        "describe",
+        "ls-files",
+    ];
+    const ALLOWED_GIT_FLAGS: &[&str] = &[
+        "-s",
+        "--short",
+        "-b",
+        "--branch",
+        "--porcelain",
+        "--oneline",
+        "--stat",
+        "--numstat",
+        "--shortstat",
+        "--name-only",
+        "--name-status",
+        "--cached",
+        "--staged",
+        "--abbrev-ref",
+        "--show-toplevel",
+        "--verify",
+        "--all",
+        "--tags",
+        "--no-patch",
+        "-p",
+        "--patch",
+        "--graph",
+        "--decorate",
+        "--reverse",
+        "--first-parent",
+        "--no-merges",
+        "--untracked-files=no",
+        "--untracked-files=normal",
+        "--untracked-files=all",
+    ];
+    const ALLOWED_GIT_VALUE_FLAGS: &[&str] = &["-n", "--max-count", "--since", "--until", "--format", "--pretty"];
+
+    if args.is_empty() {
+        return Err(
+            "git cli_agent worker requires a read-only subcommand (status, log, diff, rev-parse, show, describe, ls-files)"
+                .to_string(),
+        );
+    }
+
+    // Reject any dangerous git config / repo-escape / external-command flags anywhere in argv.
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        if arg.starts_with("-c")
+            || arg.starts_with("-C")
+            || lower == "config"
+            || lower.starts_with("--config")
+            || lower.starts_with("--git-dir")
+            || lower.starts_with("--work-tree")
+            || lower.starts_with("--exec-path")
+            || lower.starts_with("--upload-pack")
+            || lower.starts_with("--receive-pack")
+            || lower.starts_with("--extcmd")
+            || lower.starts_with("--output")
+            || lower.starts_with("--textconv")
+        {
+            return Err(format!("Disallowed git option '{arg}' in cli_agent worker"));
+        }
+    }
+
+    let subcmd = args[0].as_str();
+    if !ALLOWED_GIT_SUBCOMMANDS.contains(&subcmd) {
+        return Err(format!(
+            "Git subcommand '{subcmd}' is not permitted (allowed read-only subcommands: {})",
+            ALLOWED_GIT_SUBCOMMANDS.join(", ")
+        ));
+    }
+
+    let mut after_double_dash = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            if arg.starts_with('/') || arg.contains("..") {
+                return Err(format!("Disallowed git pathspec '{arg}' outside workdir"));
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if ALLOWED_GIT_FLAGS.contains(&arg.as_str()) {
+                i += 1;
+                continue;
+            }
+            // Allow shorthand numeric count like -5 or -20 for git log
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                i += 1;
+                continue;
+            }
+            if let Some((flag, val)) = arg.split_once('=') {
+                if ALLOWED_GIT_VALUE_FLAGS.contains(&flag) && !val.is_empty() {
+                    i += 1;
+                    continue;
+                }
+            } else if ALLOWED_GIT_VALUE_FLAGS.contains(&arg.as_str()) {
+                if args.get(i + 1).is_none() {
+                    return Err(format!("Missing value for git flag '{arg}'"));
+                }
+                i += 2;
+                continue;
+            }
+            return Err(format!("Disallowed git flag '{arg}' in cli_agent worker"));
+        } else {
+            // Positional ref or relative pathspec
+            if arg.starts_with('/') || arg.contains("..") {
+                return Err(format!("Disallowed git positional argument '{arg}'"));
+            }
+            i += 1;
+        }
+    }
+
+    Ok(args.to_vec())
 }
 
 fn validate_cli_agent_launch(req: &SpawnWorkerRequest) -> Result<ValidatedLaunchSpec, String> {
@@ -1505,31 +2123,16 @@ fn validate_cli_agent_launch(req: &SpawnWorkerRequest) -> Result<ValidatedLaunch
         ));
     }
 
-    if bin == "git" {
-        for arg in &req.args {
-            let lower = arg.to_ascii_lowercase();
-            if lower.starts_with("-c")
-                || lower == "config"
-                || lower.starts_with("--config-env")
-                || lower.starts_with("--git-dir")
-                || lower.starts_with("--work-tree")
-                || lower.starts_with("--exec-path")
-                || lower.starts_with("--upload-pack")
-                || lower.starts_with("--receive-pack")
-                || lower.starts_with("--ssh-command")
-                || lower.starts_with("--template")
-            {
-                return Err(format!(
-                    "Disallowed git option '{arg}' in cli_agent worker"
-                ));
-            }
-        }
-    }
+    let validated_args = if bin == "git" {
+        validate_git_readonly_args(&req.args)?
+    } else {
+        req.args.clone()
+    };
 
-    let preview = format!("{bin} {}", req.args.join(" ")).trim().to_string();
+    let preview = format!("{bin} {}", validated_args.join(" ")).trim().to_string();
     Ok(ValidatedLaunchSpec {
         program: PathBuf::from(bin),
-        args: req.args.clone(),
+        args: validated_args,
         preview,
     })
 }
@@ -1694,7 +2297,7 @@ pub async fn workers_spawn_handler(
     if let Err(resp) = enforce_worker_spawn_policy(&state, &req) {
         return resp;
     }
-    match state.worker_runtime.spawn_worker(req) {
+    match state.worker_runtime.spawn_worker(req).await {
         Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
         Err((status, msg)) => error_response(status, msg),
     }
@@ -1938,6 +2541,7 @@ mod tests {
                 timeout_secs: Some(60),
                 stall_threshold_ms: Some(5_000),
             })
+            .await
             .unwrap();
         assert_eq!(rec.status, WorkerStatus::Running);
         assert!(rec.pid.is_some());
@@ -2120,8 +2724,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
-    #[test]
-    fn test_stored_worker_capacity_rejects_when_no_terminal_slot_evictable() {
+    #[tokio::test]
+    async fn test_stored_worker_capacity_rejects_when_no_terminal_slot_evictable() {
         let (rt, dir) = make_test_runtime();
         let mut first_id = String::new();
         for i in 0..MAX_STORED_WORKERS {
@@ -2139,6 +2743,7 @@ mod tests {
                     timeout_secs: None,
                     stall_threshold_ms: None,
                 })
+                .await
                 .unwrap();
             if i == 0 {
                 first_id = rec.id;
@@ -2161,6 +2766,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(rt.list_workers().total, MAX_STORED_WORKERS);
@@ -2181,6 +2787,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
         assert_eq!(rec.name, "after-evict");
         assert_eq!(rt.list_workers().total, MAX_STORED_WORKERS);
@@ -2204,6 +2811,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
 
         let mut payload = vec![b'A'; MAX_STDOUT_LINE_BYTES * 8];
@@ -2227,15 +2835,15 @@ mod tests {
         std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
 
         let attempts = MAX_CONCURRENT_WORKERS + 6;
-        let barrier = Arc::new(std::sync::Barrier::new(attempts));
+        let barrier = Arc::new(tokio::sync::Barrier::new(attempts));
         let mut handles = Vec::with_capacity(attempts);
         for i in 0..attempts {
             let rt_c = rt.clone();
             let dir_c = dir.clone();
             let script_c = script.clone();
             let bar = Arc::clone(&barrier);
-            handles.push(tokio::task::spawn_blocking(move || {
-                bar.wait();
+            handles.push(tokio::spawn(async move {
+                bar.wait().await;
                 rt_c.spawn_worker(SpawnWorkerRequest {
                     name: format!("burst-{i}"),
                     role: "burst".into(),
@@ -2249,6 +2857,7 @@ mod tests {
                     timeout_secs: Some(30),
                     stall_threshold_ms: None,
                 })
+                .await
             }));
         }
 
@@ -2303,6 +2912,7 @@ mod tests {
                 timeout_secs: Some(30),
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
         let pgid = rec.pid.expect("spawned worker must have pid/pgid");
 
@@ -2516,8 +3126,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn test_audit53b08_evicted_auto_slot_dir_is_cleaned_up_while_explicit_workdir_preserved() {
+    #[tokio::test]
+    async fn test_audit53b08_evicted_auto_slot_dir_is_cleaned_up_while_explicit_workdir_preserved() {
         let (rt, dir) = make_test_runtime();
         let explicit_dir = dir.join("user-explicit");
         std::fs::create_dir_all(&explicit_dir).unwrap();
@@ -2537,6 +3147,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
         let auto_path = PathBuf::from(&first_auto.workdir);
         assert!(auto_path.is_dir());
@@ -2556,6 +3167,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
 
         // Fill remaining capacity
@@ -2573,6 +3185,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
         }
 
@@ -2594,6 +3207,7 @@ mod tests {
                 timeout_secs: None,
                 stall_threshold_ms: None,
             })
+            .await
             .unwrap();
         }
 
@@ -2607,5 +3221,371 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_git_and_python_allowlist_hardening_c2_sec_01_02() {
+        let (_rt, dir) = make_test_runtime();
+        let roots = vec![std::fs::canonicalize(&dir).unwrap()];
+
+        // C2-SEC-01: Attached -c, -C, --config-env, --git-dir, --work-tree, clone, difftool must be rejected
+        for bad_args in [
+            vec!["-ccore.sshCommand=sh", "status"],
+            vec!["-C", "/tmp", "status"],
+            vec!["--config-env=core.sshCommand=ENV", "status"],
+            vec!["--git-dir=/etc", "status"],
+            vec!["--work-tree=/etc", "status"],
+            vec!["clone", "--config", "core.sshCommand=sh", "https://example.com"],
+            vec!["difftool", "--extcmd=sh"],
+            vec!["status", "--", "../outside"],
+        ] {
+            let req = SpawnWorkerRequest {
+                name: "git-attack".into(),
+                role: "cli".into(),
+                kind: WorkerKind::CliAgent,
+                workdir: None,
+                launcher: Some("git".into()),
+                module: None,
+                script_path: None,
+                args: bad_args.into_iter().map(String::from).collect(),
+                start_idle: false,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            };
+            assert!(
+                validate_launch_spec(&req, &roots).is_err(),
+                "must reject dangerous git invocation"
+            );
+        }
+
+        // Valid read-only git status/log succeeds
+        let git_ok = SpawnWorkerRequest {
+            name: "git-status".into(),
+            role: "cli".into(),
+            kind: WorkerKind::CliAgent,
+            workdir: None,
+            launcher: Some("git".into()),
+            module: None,
+            script_path: None,
+            args: vec!["status".into(), "--short".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec(&git_ok, &roots).is_ok());
+
+        // C2-SEC-02: pytest and unittest must be removed from unrestricted allowlists
+        let pytest_cli = SpawnWorkerRequest {
+            name: "pytest-cli".into(),
+            role: "cli".into(),
+            kind: WorkerKind::CliAgent,
+            workdir: None,
+            launcher: Some("pytest".into()),
+            module: None,
+            script_path: None,
+            args: vec!["/etc".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec(&pytest_cli, &roots).is_err());
+
+        for bad_mod in ["pytest", "unittest"] {
+            let req = SpawnWorkerRequest {
+                name: format!("py-{bad_mod}"),
+                role: "science".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: None,
+                launcher: None,
+                module: Some(bad_mod.into()),
+                script_path: None,
+                args: vec![],
+                start_idle: false,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            };
+            assert!(
+                validate_launch_spec(&req, &roots).is_err(),
+                "must reject unrestricted module '{bad_mod}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_slurm_argument_confinement_and_tracked_scancel_c2_sec_03() {
+        let (_rt, dir) = make_test_runtime();
+        let roots = vec![std::fs::canonicalize(&dir).unwrap()];
+        let script = dir.join("job.sbatch");
+        std::fs::write(&script, "#!/bin/bash\necho hi\n").unwrap();
+        let tracked = HashSet::from(["12345".to_string()]);
+
+        // sbatch --output outside allowed roots or --export=ALL must fail
+        for bad_args in [
+            vec!["--output=/etc/evil.log"],
+            vec!["-o", "/tmp/outside.log"],
+            vec!["--error=/etc/evil.err"],
+            vec!["--chdir=/etc"],
+            vec!["--export=ALL"],
+        ] {
+            let req = SpawnWorkerRequest {
+                name: "sbatch-bad".into(),
+                role: "hpc".into(),
+                kind: WorkerKind::SlurmJob,
+                workdir: None,
+                launcher: Some("sbatch".into()),
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: bad_args.into_iter().map(String::from).collect(),
+                start_idle: false,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            };
+            assert!(
+                validate_launch_spec_with_slurm_jobs(&req, &roots, &tracked).is_err(),
+                "must reject unconfined/disallowed sbatch args"
+            );
+        }
+
+        // sbatch with confined --output inside allowed root succeeds
+        let ok_log = dir.join("slurm.out");
+        let sbatch_ok = SpawnWorkerRequest {
+            name: "sbatch-ok".into(),
+            role: "hpc".into(),
+            kind: WorkerKind::SlurmJob,
+            workdir: None,
+            launcher: Some("sbatch".into()),
+            module: None,
+            script_path: Some(script.to_string_lossy().to_string()),
+            args: vec!["--output".into(), ok_log.to_string_lossy().to_string()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec_with_slurm_jobs(&sbatch_ok, &roots, &tracked).is_ok());
+
+        // scancel rejects untracked job IDs and -u flags, allows tracked job IDs
+        let scancel_untracked = SpawnWorkerRequest {
+            name: "scancel-bad".into(),
+            role: "hpc".into(),
+            kind: WorkerKind::SlurmJob,
+            workdir: None,
+            launcher: Some("scancel".into()),
+            module: None,
+            script_path: None,
+            args: vec!["99999".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec_with_slurm_jobs(&scancel_untracked, &roots, &tracked).is_err());
+
+        let scancel_ok = SpawnWorkerRequest {
+            name: "scancel-ok".into(),
+            role: "hpc".into(),
+            kind: WorkerKind::SlurmJob,
+            workdir: None,
+            launcher: Some("scancel".into()),
+            module: None,
+            script_path: None,
+            args: vec!["12345".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec_with_slurm_jobs(&scancel_ok, &roots, &tracked).is_ok());
+
+        // scontrol rejects mutating subcommands, allows read-only show
+        let scontrol_bad = SpawnWorkerRequest {
+            name: "scontrol-bad".into(),
+            role: "hpc".into(),
+            kind: WorkerKind::SlurmJob,
+            workdir: None,
+            launcher: Some("scontrol".into()),
+            module: None,
+            script_path: None,
+            args: vec!["hold".into(), "12345".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec_with_slurm_jobs(&scontrol_bad, &roots, &tracked).is_err());
+
+        let scontrol_ok = SpawnWorkerRequest {
+            name: "scontrol-ok".into(),
+            role: "hpc".into(),
+            kind: WorkerKind::SlurmJob,
+            workdir: None,
+            launcher: Some("scontrol".into()),
+            module: None,
+            script_path: None,
+            args: vec!["show".into(), "job".into(), "12345".into()],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec_with_slurm_jobs(&scontrol_ok, &roots, &tracked).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_worker_env_allowlist_strips_arbitrary_secrets_c2_sec_04() {
+        let (rt, dir) = make_test_runtime();
+        let script = dir.join("dump_env.py");
+        std::fs::write(
+            &script,
+            "import os\nprint('HAS_SECRET=' + str('CGS_TEST_SECRET_TOKEN' in os.environ), flush=True)\nprint('HAS_WID=' + str('HALOSIGHT_WORKER_ID' in os.environ), flush=True)\n",
+        )
+        .unwrap();
+
+        std::env::set_var("CGS_TEST_SECRET_TOKEN", "super-secret-value");
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "env-check".into(),
+                role: "security".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: vec![],
+                start_idle: false,
+                timeout_secs: Some(15),
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+        std::env::remove_var("CGS_TEST_SECRET_TOKEN");
+
+        let mut saw_output = false;
+        for _ in 0..40 {
+            if let Some(cur) = rt.get_worker(&rec.id) {
+                if cur.status == WorkerStatus::Completed {
+                    assert!(cur.stdout_tail.iter().any(|l| l == "HAS_SECRET=False"));
+                    assert!(cur.stdout_tail.iter().any(|l| l == "HAS_WID=True"));
+                    saw_output = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_output, "expected env-check worker to complete");
+    }
+
+    #[tokio::test]
+    async fn test_send_message_rejects_terminal_worker_c2_conc_03() {
+        let (rt, dir) = make_test_runtime();
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "term-msg".into(),
+                role: "analyst".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+        rt.kill_worker(&rec.id).unwrap();
+
+        let err = rt
+            .send_message(
+                &rec.id,
+                SendWorkerMessageRequest {
+                    sender: Some("supervisor".into()),
+                    body: "late directive".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn test_extract_submitted_slurm_job_id_handles_standard_and_parsable() {
+        assert_eq!(
+            extract_submitted_slurm_job_id("Submitted batch job 12345"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("Submitted batch job 12345 on cluster sol"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("12345"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("12345;sol"),
+            Some("12345".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("12345_0;sol"),
+            Some("12345_0".to_string())
+        );
+        assert_eq!(
+            extract_submitted_slurm_job_id("sbatch: error: invalid partition"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_readonly_fast_path_and_stall_transition_parity() {
+        let (rt, dir) = make_test_runtime();
+        let script = dir.join("fast_path_sleep.py");
+        std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "fast-path-worker".into(),
+                role: "perf-test".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: vec![],
+                start_idle: false,
+                timeout_secs: Some(30),
+                stall_threshold_ms: Some(60_000),
+            })
+            .await
+            .unwrap();
+
+        // 1. Read-lock fast path for list_workers, get_worker, and evaluate_health
+        let listed = rt.list_workers();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.running, 1);
+        assert_eq!(listed.stalled, 0);
+
+        let fetched = rt.get_worker(&rec.id).unwrap();
+        assert_eq!(fetched.id, rec.id);
+        assert_eq!(fetched.status, WorkerStatus::Running);
+
+        let health = rt.evaluate_health(None);
+        assert!(health.ok);
+        assert_eq!(health.total, 1);
+        assert_eq!(health.running, 1);
+        assert_eq!(health.stalled, 0);
+
+        // 2. Write-lock slow path when heartbeat ages past stall_threshold_ms
+        assert!(rt.set_worker_heartbeat_for_test(&rec.id, 1));
+        let health_stalled = rt.evaluate_health(Some(500));
+        assert!(!health_stalled.ok);
+        assert_eq!(health_stalled.stalled, 1);
+        assert_eq!(health_stalled.stalled_workers.len(), 1);
+        assert_eq!(health_stalled.stalled_workers[0].id, rec.id);
+
+        // 3. Subsequent list_workers / get_worker observe Stalled via read-lock fast path
+        let listed_after = rt.list_workers();
+        assert_eq!(listed_after.stalled, 1);
+        let fetched_after = rt.get_worker(&rec.id).unwrap();
+        assert_eq!(fetched_after.status, WorkerStatus::Stalled);
+
+        // 4. Cleanly terminate worker outside slots write lock
+        let killed = rt.kill_worker(&rec.id).unwrap();
+        assert_eq!(killed.status, WorkerStatus::Killed);
     }
 }

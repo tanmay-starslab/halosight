@@ -672,6 +672,55 @@ def _total_phi_and_acc(
     return phi, ax, ay, az
 
 
+def _component_density(
+    comp: Dict[str, Any], x: np.ndarray, y: np.ndarray, z: np.ndarray
+) -> np.ndarray:
+    """Exact analytical Poisson mass density rho(x, y, z) [M_sun / kpc^3] for a potential component."""
+    kind = str(comp.get("kind", "nfw")).lower()
+    mass = float(comp.get("mass_msun", 1.0e11))
+    a = max(float(comp.get("scale_a_kpc", 1.0)), 1e-4)
+    b = max(float(comp.get("scale_b_kpc", 0.25)), 1e-4)
+
+    r2 = x * x + y * y + z * z
+    r = np.sqrt(r2 + 1e-12)
+
+    if kind == "hernquist":
+        return (mass * a) / (2.0 * math.pi * r * ((r + a) ** 3))
+
+    if kind == "plummer":
+        return (3.0 * mass * a * a) / (4.0 * math.pi * ((r2 + a * a) ** 2.5))
+
+    if kind == "miyamoto_nagai":
+        rcyl2 = x * x + y * y
+        zb = np.sqrt(z * z + b * b)
+        azb = a + zb
+        num = a * rcyl2 + (a + 3.0 * zb) * (azb * azb)
+        den = ((rcyl2 + azb * azb) ** 2.5) * (zb ** 3)
+        return (b * b * mass / (4.0 * math.pi)) * (num / den)
+
+    if kind == "isothermal":
+        # From Phi = 0.5 * (GM/a) * ln(r^2 + a^2) -> nabla^2 Phi / (4 pi G)
+        return (mass / (4.0 * math.pi * a)) * (r2 + 3.0 * a * a) / ((r2 + a * a) ** 2)
+
+    if kind == "jaffe":
+        return (mass * a) / (4.0 * math.pi * r2 * ((r + a) ** 2))
+
+    # Default: NFW halo
+    c = max(float(comp.get("concentration", 12.0)), 1.5)
+    f_c = math.log(1.0 + c) - c / (1.0 + c)
+    m_scale = mass / f_c
+    return m_scale / (4.0 * math.pi * r * ((r + a) ** 2))
+
+
+def _total_density(
+    components: List[Dict[str, Any]], x: np.ndarray, y: np.ndarray, z: np.ndarray
+) -> np.ndarray:
+    rho = np.zeros_like(x, dtype=float)
+    for comp in components:
+        rho += _component_density(comp, x, y, z)
+    return rho
+
+
 def _compute_potential_profile(components: List[Dict[str, Any]], n_radial: int = 48) -> List[Dict[str, Any]]:
     r_grid = np.geomspace(0.3, 60.0, n_radial)
     zeros = np.zeros_like(r_grid)
@@ -684,10 +733,8 @@ def _compute_potential_profile(components: List[Dict[str, Any]], n_radial: int =
         _, cax, _, _ = _component_phi_and_acc(comp, r_grid, zeros, zeros)
         comp_vc[cname] = np.sqrt(np.maximum(0.0, -r_grid * cax))
 
-    # Sphericalized density estimate via Gauss's law d(r^2 g_r)/dr / (4 pi G r^2)
-    m_enc = r_grid * vc_tot * vc_tot / G_KPC_KMS2_MSUN
-    dm_dr = np.gradient(m_enc, r_grid)
-    rho = np.maximum(0.0, dm_dr / (4.0 * math.pi * r_grid * r_grid))
+    # Exact analytical 3D Poisson midplane density rho(R, z=0) summed over all components
+    rho = np.maximum(0.0, _total_density(components, r_grid, zeros, zeros))
 
     profile = []
     for i in range(n_radial):
@@ -902,14 +949,16 @@ def _generate_tidal_stream_spray(
 
         r_hat = r_vec / r_mag
         t_hat = v_vec / max(float(np.linalg.norm(v_vec)), 1.0)
+        l_mag = float(np.linalg.norm(l_vec))
+        l_hat = (l_vec / l_mag) if l_mag > 1e-6 else np.array([0.0, 0.0, 1.0])
 
         for sign, arm_name in ((-1.0, "leading"), (1.0, "trailing")):
             k_r = float(rng.normal(2.0, 0.45)) * sign
             dv_t = float(rng.normal(0.3, 0.25)) * (-sign) * sigma_v
             dv_r = float(rng.normal(0.0, 0.4)) * sigma_v
-            dv_z = float(rng.normal(0.0, 0.35)) * sigma_v
+            dv_perp = float(rng.normal(0.0, 0.35)) * sigma_v
             pos = r_vec + (k_r * r_tidal) * r_hat
-            vel = v_vec + dv_t * t_hat + dv_r * r_hat + np.array([0.0, 0.0, dv_z])
+            vel = v_vec + dv_t * t_hat + dv_r * r_hat + dv_perp * l_hat
             sx_list.append(float(pos[0]))
             sy_list.append(float(pos[1]))
             sz_list.append(float(pos[2]))
@@ -1078,12 +1127,23 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     # dn / dlog10(M) = ln(10) * (rho_m0 / M) * f(sigma) * |d ln(1/sigma) / d ln M|
     dn_dlog10m = math.log(10.0) * (rho_m0 / m_arr) * f_sigma * np.abs(dln_inv_sigma_dlnm)
 
-    # Concentration-mass relation c_200(M, z) (Dutton & Maccio / Diemer-Joyce trend)
-    c_200 = 8.4 * ((m_arr / 1.0e12) ** (-0.098)) * ((1.0 + z) ** (-0.65))
-    c_200 = np.clip(c_200, 2.2, 22.0)
+    # Concentration-mass relation c_200c(M, z) with high-z Diemer & Joyce (2019)-style upturn.
+    # Kept consistently at 200c to match the response/CSV `c_200` label and native Colossus path.
+    c_floor = 3.0 + 0.35 * np.maximum(nu - 2.0, 0.0) ** 1.3
+    c_base = 8.4 * ((m_arr / 1.0e12) ** (-0.098)) * ((1.0 + z) ** (-0.65))
+    c_200 = np.clip(np.maximum(c_base, c_floor), 2.2, 24.0)
 
-    # Tinker et al. (2010) linear halo bias
-    bias = 1.0 + (nu * nu - 1.0) / delta_c
+    # Tinker et al. (2010, ApJ 724, 878) Eq. (6) & Table 2 linear halo bias b(nu, Delta_m)
+    y_t10 = math.log10(max(delta_m, 100.0))
+    exp_t10 = math.exp(-((4.0 / y_t10) ** 4))
+    cap_a_b = 1.0 + 0.24 * y_t10 * exp_t10
+    a_b = 0.44 * y_t10 - 0.88
+    cap_b_b = 0.183
+    b_b = 1.5
+    cap_c_b = 0.019 + 0.107 * y_t10 + 0.19 * exp_t10
+    c_b = 2.4
+    nu_a = nu ** a_b
+    bias = 1.0 - cap_a_b * (nu_a / (nu_a + (delta_c ** a_b))) + cap_b_b * (nu ** b_b) + cap_c_b * (nu ** c_b)
 
     rows = []
     for i in range(n_bins):
@@ -1205,15 +1265,40 @@ def _summarize_upstream_orbit_and_actions(
     ecc = (r_apo - r_peri) / max(r_apo + r_peri, 1e-9)
 
     if j_r is None or j_z is None or omega_r is None or omega_phi is None or omega_z is None:
-        r_cyl = np.sqrt(x * x + y * y)
-        v_r = (x * vx + y * vy) / np.maximum(r_cyl, 1e-6)
-        jr_est = float(np.trapz(np.abs(v_r), r_cyl) / (2.0 * math.pi * max(len(t_gyr) / 60.0, 1.0)))
-        jz_est = float(np.trapz(np.abs(vz), np.abs(z)) / (2.0 * math.pi * max(len(t_gyr) / 60.0, 1.0)))
+        r_cyl = np.sqrt(x * x + y * y + 1e-12)
+        v_r = (x * vx + y * vy) / r_cyl
+        t_span = max(float(t_gyr[-1] - t_gyr[0]), 1e-4) if len(t_gyr) >= 2 else 0.15
+
+        dr = np.diff(r_cyl)
+        vr_mid = 0.5 * (v_r[:-1] + v_r[1:])
+        vr_crossings = np.where(np.diff(np.signbit(v_r)))[0]
+        n_half_r = max(len(vr_crossings) - 1, 0)
+        if n_half_r >= 2:
+            i0, i1 = int(vr_crossings[0]), int(vr_crossings[n_half_r])
+            n_cycles_r = n_half_r / 2.0
+            jr_est = abs(float(np.sum(vr_mid[i0:i1] * dr[i0:i1]))) / (2.0 * math.pi * n_cycles_r)
+            t_r_gyr = max(float(t_gyr[i1] - t_gyr[i0]) / n_cycles_r, 1e-4)
+        else:
+            jr_est = float(np.mean(v_r * v_r)) * max(r_apo - r_peri, 0.1) / max(2.0 * float(np.mean(v)), 1.0)
+            t_r_gyr = max(t_span, 0.15)
+
+        dz = np.diff(z)
+        vz_mid = 0.5 * (vz[:-1] + vz[1:])
+        vz_crossings = np.where(np.diff(np.signbit(vz)))[0]
+        n_half_z = max(len(vz_crossings) - 1, 0)
+        if n_half_z >= 2:
+            z0, z1 = int(vz_crossings[0]), int(vz_crossings[n_half_z])
+            n_cycles_z = n_half_z / 2.0
+            jz_est = abs(float(np.sum(vz_mid[z0:z1] * dz[z0:z1]))) / (2.0 * math.pi * n_cycles_z)
+            t_z_gyr = max(float(t_gyr[z1] - t_gyr[z0]) / n_cycles_z, 1e-4)
+        else:
+            jz_est = 0.5 * float(np.max(np.abs(z))) * float(np.max(np.abs(vz)))
+            t_z_gyr = max(t_span, 0.1)
+
         r_mean = max(float(np.mean(r_cyl)), 0.1)
-        v_phi = np.abs(lz_mean) / r_mean
-        om_phi = v_phi / r_mean
-        om_r = math.sqrt(2.0) * om_phi
-        om_z = 2.0 * om_phi
+        om_r = (2.0 * math.pi) / (t_r_gyr * KMS_GYR_TO_KPC)
+        om_z = (2.0 * math.pi) / (t_z_gyr * KMS_GYR_TO_KPC)
+        om_phi = abs(lz_mean) / (r_mean * r_mean)
         j_r = jr_est if j_r is None else j_r
         j_z = jz_est if j_z is None else j_z
         omega_r = om_r if omega_r is None else omega_r
@@ -1464,8 +1549,31 @@ def _try_run_upstream_galpy(
         r_arr = np.sqrt(x * x + y * y) * u.kpc
         phi = np.asarray(evaluatePotentials(pots, r_arr, z * u.kpc).to_value((u.km / u.s) ** 2), dtype=float)
         label = str(ic.get("label") or f"orbit_{i + 1}")
+        staeckel_kwargs: Dict[str, Any] = {}
+        try:
+            from galpy.actionAngle import actionAngleStaeckel  # type: ignore
+
+            aas = actionAngleStaeckel(pot=pots, delta=0.45)
+            jr_s, lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o)
+            jr_val = float(np.asarray(jr_s.to_value(u.kpc * u.km / u.s)).flat[0])
+            lz_val = float(np.asarray(lz_s.to_value(u.kpc * u.km / u.s)).flat[0])
+            jz_val = float(np.asarray(jz_s.to_value(u.kpc * u.km / u.s)).flat[0])
+            omr_val = float(np.asarray(omr_s.to_value(u.km / u.s / u.kpc)).flat[0])
+            omp_val = float(np.asarray(omp_s.to_value(u.km / u.s / u.kpc)).flat[0])
+            omz_val = float(np.asarray(omz_s.to_value(u.km / u.s / u.kpc)).flat[0])
+            if all(math.isfinite(val) for val in (jr_val, lz_val, jz_val, omr_val, omp_val, omz_val)):
+                staeckel_kwargs = {
+                    "j_r": max(0.0, jr_val),
+                    "l_z_act": lz_val,
+                    "j_z": max(0.0, jz_val),
+                    "omega_r": abs(omr_val),
+                    "omega_phi": abs(omp_val),
+                    "omega_z": abs(omz_val),
+                }
+        except Exception:
+            staeckel_kwargs = {}
         orb, act = _summarize_upstream_orbit_and_actions(
-            label, np.asarray(ts.to_value(u.Gyr), dtype=float), x, y, z, vx, vy, vz, phi
+            label, np.asarray(ts.to_value(u.Gyr), dtype=float), x, y, z, vx, vy, vz, phi, **staeckel_kwargs
         )
         orbits_out.append(orb)
         actions_out.append(act)
@@ -1549,6 +1657,7 @@ def build_reproducible_script(
     t_max_gyr: float,
     n_steps: int,
     cosmo_cfg: Dict[str, Any],
+    progenitor_mass_msun: float = 2.0e4,
 ) -> str:
     ic0 = ics[0] if ics else default_initial_conditions()[0]
     comp_lines = json.dumps(components, indent=2)
@@ -1665,29 +1774,50 @@ def build_reproducible_script(
         )
 
     if engine == "gala":
+        gala_pot_builder = (
+            "G_KPC_KMS2_MSUN = 4.300917270038e-6\n"
+            f"COMPONENTS = {comp_lines}\n"
+            "pot = gp.CCompositePotential()\n"
+            "for idx, c in enumerate(COMPONENTS):\n"
+            "    k, name = c['kind'], c.get('name') or f'comp_{idx}'\n"
+            "    m, a, b = float(c['mass_msun']), float(c['scale_a_kpc']), float(c.get('scale_b_kpc', 0.25))\n"
+            "    if k == 'miyamoto_nagai': pot[name] = gp.MiyamotoNagaiPotential(m=m*u.Msun, a=a*u.kpc, b=b*u.kpc, units=galactic)\n"
+            "    elif k == 'hernquist': pot[name] = gp.HernquistPotential(m=m*u.Msun, c=a*u.kpc, units=galactic)\n"
+            "    elif k == 'plummer': pot[name] = gp.PlummerPotential(m=m*u.Msun, b=a*u.kpc, units=galactic)\n"
+            "    elif k == 'isothermal': pot[name] = gp.LogarithmicPotential(v_c=math.sqrt(G_KPC_KMS2_MSUN*m/a)*u.km/u.s, r_h=a*u.kpc, q1=1, q2=1, q3=1, units=galactic)\n"
+            "    elif k == 'jaffe': pot[name] = gp.JaffePotential(m=m*u.Msun, c=a*u.kpc, units=galactic)\n"
+            "    else:\n"
+            "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+            "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
+            "        pot[name] = gp.NFWPotential(m=(m / fc)*u.Msun, r_s=a*u.kpc, units=galactic)\n"
+        )
         if workflow == "stream":
             return (
                 "#!/usr/bin/env python3\n"
                 "# Reproducible HaloSight Phase B4 Script (gala | workflow=stream)\n"
+                "import math\n"
                 "import astropy.units as u\n"
                 "import gala.dynamics as gd\n"
                 "import gala.dynamics.mockstream as ms\n"
-                "import gala.potential as gp\n\n"
-                "pot = gp.MilkyWayPotential2022()\n"
+                "import gala.potential as gp\n"
+                "from gala.units import galactic\n\n"
+                f"{gala_pot_builder}\n"
                 f"w0 = gd.PhaseSpacePosition(pos=[{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}] * u.kpc,\n"
                 f"                           vel=[{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}] * u.km / u.s)\n"
                 "df = ms.FardalStreamDF()\n"
                 "gen = ms.MockStreamGenerator(df, pot)\n"
-                f"stream, prog = gen.run(w0, 2.0e4 * u.Msun, dt=-({t_max_gyr:.3f} / {n_steps}) * u.Gyr, n_steps={n_steps})\n"
+                f"stream, prog = gen.run(w0, {progenitor_mass_msun:.6g} * u.Msun, dt=-({t_max_gyr:.3f} / {n_steps}) * u.Gyr, n_steps={n_steps})\n"
                 "print('Mock stream particles:', len(stream.x))\n"
             )
         return (
             "#!/usr/bin/env python3\n"
             f"# Reproducible HaloSight Phase B4 Script (gala | workflow={workflow})\n"
+            "import math\n"
             "import astropy.units as u\n"
             "import gala.dynamics as gd\n"
-            "import gala.potential as gp\n\n"
-            "pot = gp.MilkyWayPotential2022()\n"
+            "import gala.potential as gp\n"
+            "from gala.units import galactic\n\n"
+            f"{gala_pot_builder}\n"
             f"w0 = gd.PhaseSpacePosition(pos=[{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}] * u.kpc,\n"
             f"                           vel=[{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}] * u.km / u.s)\n"
             f"orbit = pot.integrate_orbit(w0, dt=({t_max_gyr:.3f} / {n_steps}) * u.Gyr, n_steps={n_steps})\n"
@@ -1695,19 +1825,42 @@ def build_reproducible_script(
         )
 
     if engine == "galpy":
+        r_cyl = max(math.hypot(float(ic0["x_kpc"]), float(ic0["y_kpc"])), 1e-4)
+        phi_rad = math.atan2(float(ic0["y_kpc"]), float(ic0["x_kpc"]))
+        v_r = (float(ic0["x_kpc"]) * float(ic0["vx_kms"]) + float(ic0["y_kpc"]) * float(ic0["vy_kms"])) / r_cyl
+        v_t = (float(ic0["x_kpc"]) * float(ic0["vy_kms"]) - float(ic0["y_kpc"]) * float(ic0["vx_kms"])) / r_cyl
         return (
             "#!/usr/bin/env python3\n"
             f"# Reproducible HaloSight Phase B4 Script (galpy | workflow={workflow})\n"
+            "import math\n"
             "import numpy as np\n"
             "from astropy import units as u\n"
             "from galpy.orbit import Orbit\n"
-            "from galpy.potential import MWPotential2014\n"
+            "from galpy.potential import (\n"
+            "    HernquistPotential, JaffePotential, LogarithmicHaloPotential,\n"
+            "    MiyamotoNagaiPotential, NFWPotential, PlummerPotential,\n"
+            ")\n"
             "from galpy.actionAngle import actionAngleStaeckel\n\n"
-            f"o = Orbit([{ic0['x_kpc']} * u.kpc, {ic0['vx_kms']} * u.km / u.s, {ic0['vy_kms']} * u.km / u.s,\n"
-            f"           {ic0['z_kpc']} * u.kpc, {ic0['vz_kms']} * u.km / u.s, 0.0 * u.rad])\n"
+            "G_KPC_KMS2_MSUN = 4.300917270038e-6\n"
+            f"COMPONENTS = {comp_lines}\n"
+            "pots = []\n"
+            "for c in COMPONENTS:\n"
+            "    k, m, a, b = c['kind'], float(c['mass_msun']), float(c['scale_a_kpc']), float(c.get('scale_b_kpc', 0.25))\n"
+            "    if k == 'miyamoto_nagai': pots.append(MiyamotoNagaiPotential(amp=m*u.Msun, a=a*u.kpc, b=b*u.kpc))\n"
+            "    elif k == 'hernquist': pots.append(HernquistPotential(amp=2.0*m*u.Msun, a=a*u.kpc))\n"
+            "    elif k == 'plummer': pots.append(PlummerPotential(amp=m*u.Msun, b=a*u.kpc))\n"
+            "    elif k == 'isothermal': pots.append(LogarithmicHaloPotential(amp=(G_KPC_KMS2_MSUN*m/a)*(u.km/u.s)**2, core=a*u.kpc))\n"
+            "    elif k == 'jaffe': pots.append(JaffePotential(amp=m*u.Msun, a=a*u.kpc))\n"
+            "    else:\n"
+            "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+            "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
+            "        pots.append(NFWPotential(amp=(m / fc)*u.Msun, a=a*u.kpc))\n"
+            f"# Cylindrical ICs converted from Cartesian ({ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}) kpc\n"
+            f"o = Orbit([{r_cyl:.6f} * u.kpc, {v_r:.4f} * u.km / u.s, {v_t:.4f} * u.km / u.s,\n"
+            f"           {ic0['z_kpc']} * u.kpc, {ic0['vz_kms']} * u.km / u.s, {phi_rad:.6f} * u.rad])\n"
             f"ts = np.linspace(0.0, {t_max_gyr:.3f}, {n_steps}) * u.Gyr\n"
-            "o.integrate(ts, MWPotential2014)\n"
-            "aAS = actionAngleStaeckel(pot=MWPotential2014, delta=0.45)\n"
+            "o.integrate(ts, pots)\n"
+            "aAS = actionAngleStaeckel(pot=pots, delta=0.45)\n"
             "print('Staeckel (Jr, Lz, Jz):', aAS(o))\n"
         )
 
@@ -1715,11 +1868,27 @@ def build_reproducible_script(
     return (
         "#!/usr/bin/env python3\n"
         f"# Reproducible HaloSight Phase B4 Script (galax | workflow={workflow})\n"
+        "import math\n"
         "import jax.numpy as jnp\n"
         "import unxt as u\n"
         "import galax.coordinates as gc\n"
         "import galax.potential as gp\n\n"
-        "pot = gp.MilkyWayPotential()\n"
+        "G_KPC_KMS2_MSUN = 4.300917270038e-6\n"
+        f"COMPONENTS = {comp_lines}\n"
+        "comp_map = {}\n"
+        "for idx, c in enumerate(COMPONENTS):\n"
+        "    k, name = c['kind'], c.get('name') or f'comp_{idx}'\n"
+        "    m, a, b = float(c['mass_msun']), float(c['scale_a_kpc']), float(c.get('scale_b_kpc', 0.25))\n"
+        "    if k == 'miyamoto_nagai': comp_map[name] = gp.MiyamotoNagaiPotential(m_tot=u.Quantity(m, 'Msun'), a=u.Quantity(a, 'kpc'), b=u.Quantity(b, 'kpc'), units='galactic')\n"
+        "    elif k == 'hernquist': comp_map[name] = gp.HernquistPotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'plummer': comp_map[name] = gp.PlummerPotential(m_tot=u.Quantity(m, 'Msun'), b=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'isothermal': comp_map[name] = gp.LogarithmicPotential(v_c=u.Quantity(math.sqrt(G_KPC_KMS2_MSUN*m/a), 'km/s'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    elif k == 'jaffe': comp_map[name] = gp.JaffePotential(m=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "    else:\n"
+        "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+        "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
+        "        comp_map[name] = gp.NFWPotential(m=u.Quantity(m / fc, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
+        "pot = gp.CompositePotential(**comp_map)\n"
         f"w0 = gc.PhaseSpacePosition(q=u.Quantity([{ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}], 'kpc'),\n"
         f"                           p=u.Quantity([{ic0['vx_kms']}, {ic0['vy_kms']}, {ic0['vz_kms']}], 'km/s'))\n"
         f"ts = u.Quantity(jnp.linspace(0.0, {t_max_gyr:.3f}, {n_steps}), 'Gyr')\n"
@@ -1860,7 +2029,16 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         center = np.mean(pts, axis=0)
         stream_span_kpc = float(2.0 * np.percentile(np.linalg.norm(pts - center, axis=1), 95))
 
-    script = build_reproducible_script(engine, workflow, components, ics, t_max_gyr, n_steps, cosmo_cfg)
+    script = build_reproducible_script(
+        engine,
+        workflow,
+        components,
+        ics,
+        t_max_gyr,
+        n_steps,
+        cosmo_cfg,
+        progenitor_mass_msun=progenitor_mass_msun,
+    )
     bibtex = BIBTEX_BY_ENGINE.get(engine, BIBTEX_BY_ENGINE["agama"])
 
     return {
@@ -1907,7 +2085,7 @@ def main(argv: List[str]) -> int:
             result = handle_load_ic(payload) if cmd == "load-ic" else handle_run(payload)
         else:
             raise ValueError(f"Unknown command '{cmd}'")
-        sys.stdout.write(json.dumps(result))
+        sys.stdout.write(json.dumps(result, allow_nan=False))
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")

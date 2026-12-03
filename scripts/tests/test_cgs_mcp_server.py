@@ -1567,3 +1567,91 @@ def test_wave72c_mcp_parity_validation_and_schemas() -> None:
     # 5. Invalid policy raises ValueError instead of silent fallback
     with pytest.raises(ValueError, match="Invalid policy"):
         mcp.CgsMcpServer(base_url=base, policy="ask_always", http_request=mock_http)
+
+
+def test_mcp_phase_abc_readonly_tools_parity() -> None:
+    base = "http://127.0.0.1:8790"
+    routes: dict[tuple[str, str], tuple[int, dict]] = {
+        ("GET", f"{base}/api/ai/tools"): (200, {"tools": []}),
+        ("GET", f"{base}/api/backends/status"): (200, {"ok": True, "installed_packages": 12}),
+        ("GET", f"{base}/api/backends/status?refresh=true"): (200, {"ok": True, "probe_cached": False}),
+        ("GET", f"{base}/api/cluster/status"): (200, {"slurm_available": False, "cpu_cores": 8}),
+        ("GET", f"{base}/api/orchestrator/templates"): (200, {"templates": [{"id": "cgm_survey"}]}),
+        ("GET", f"{base}/api/yt-workbench/status"): (200, {"yt_installed": False}),
+        ("GET", f"{base}/api/yt-workbench/status?refresh=1"): (200, {"yt_installed": False, "refreshed": True}),
+        ("GET", f"{base}/api/upstream-spec/status"): (200, {"ok": True}),
+        ("GET", f"{base}/api/upstream-spec/status?refresh=true"): (200, {"ok": True, "refreshed": True}),
+        ("GET", f"{base}/api/upstream-rt/status"): (200, {"ok": True}),
+        ("GET", f"{base}/api/upstream-rt/status?refresh=true"): (200, {"ok": True, "refreshed": True}),
+        ("GET", f"{base}/api/upstream-dynamics/status"): (200, {"ok": True}),
+        ("GET", f"{base}/api/upstream-sed/status"): (200, {"ok": True}),
+    }
+    mock_http = MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock_http)
+
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 910, "method": "tools/list", "params": {}})
+    assert listed is not None
+    listed_names = {t["name"] for t in listed["result"]["tools"]}
+
+    expected_tools = (
+        ("halosight_backends_status", "/api/backends/status", "?refresh=true"),
+        ("halosight_cluster_status", "/api/cluster/status", None),
+        ("halosight_orchestrator_templates", "/api/orchestrator/templates", None),
+        ("halosight_yt_workbench_status", "/api/yt-workbench/status", "?refresh=1"),
+        ("halosight_upstream_spec_status", "/api/upstream-spec/status", "?refresh=true"),
+        ("halosight_upstream_rt_status", "/api/upstream-rt/status", "?refresh=true"),
+        ("halosight_upstream_dynamics_status", "/api/upstream-dynamics/status", None),
+        ("halosight_upstream_sed_status", "/api/upstream-sed/status", None),
+    )
+
+    for tool_name, expected_path, refresh_suffix in expected_tools:
+        assert tool_name in listed_names
+        assert mcp.BRIDGE_TOOL_SPECS[tool_name]["read_only"] is True
+        assert mcp.BRIDGE_TOOL_SPECS[tool_name]["requires_confirmation"] is False
+
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 911,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": {}},
+            }
+        )
+        assert resp is not None and resp["result"]["isError"] is False
+        assert mock_http.calls[-1][0] == "GET"
+        assert mock_http.calls[-1][1] == f"{base}{expected_path}"
+
+        if refresh_suffix is not None:
+            resp_ref = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 912,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": {"refresh": True}},
+                }
+            )
+            assert resp_ref is not None and resp_ref["result"]["isError"] is False
+            assert mock_http.calls[-1][1] == f"{base}{expected_path}{refresh_suffix}"
+
+            bad_ref = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 913,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": {"refresh": "yes"}},
+                }
+            )
+            assert bad_ref is not None and bad_ref["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # Under 'ask' policy, read-only tools still require confirmation
+    ask_server = mcp.CgsMcpServer(base_url=base, policy="ask", http_request=mock_http)
+    blocked = ask_server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 914,
+            "method": "tools/call",
+            "params": {"name": "halosight_cluster_status", "arguments": {}},
+        }
+    )
+    assert blocked is not None and blocked["result"]["isError"] is True
+    assert blocked["result"]["structuredContent"]["requires_confirmation"] is True

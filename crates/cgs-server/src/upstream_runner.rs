@@ -324,10 +324,13 @@ impl UpstreamRunnerState {
         let Ok(jobs) = self.jobs.read() else {
             return Vec::new();
         };
-        order_ids
-            .iter()
-            .filter_map(|id| jobs.get(id).map(UpstreamJobRecord::snapshot))
-            .collect()
+        let mut out = Vec::with_capacity(order_ids.len());
+        for id in &order_ids {
+            if let Some(rec) = jobs.get(id) {
+                out.push(rec.snapshot());
+            }
+        }
+        out
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<UpstreamJobSnapshot> {
@@ -927,12 +930,6 @@ pub fn validate_upstream_kwargs_paths(
     allowed_roots: &[PathBuf],
 ) -> Result<(), (StatusCode, String)> {
     confine_kwargs_value(None, kwargs, allowed_roots, 0)
-}
-
-fn file_extension_lower(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
 }
 
 fn classify_file_kind(ext: &str) -> &'static str {
@@ -1866,7 +1863,7 @@ pub fn browse_upstream_dir(
         )
     })?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(64);
     let mut truncated = false;
 
     for item in read_dir.flatten() {
@@ -1909,12 +1906,15 @@ pub fn browse_upstream_dir(
                 size_bytes: None,
             });
         } else if meta.is_file() {
-            let Some(ext) = file_extension_lower(&canon) else {
+            let Some(raw_ext) = canon.extension().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !BROWSE_FILE_EXTENSIONS.contains(&ext.as_str()) {
+            let Some(&matched_ext) = BROWSE_FILE_EXTENSIONS
+                .iter()
+                .find(|allowed| raw_ext.eq_ignore_ascii_case(allowed))
+            else {
                 continue;
-            }
+            };
             if entries.len() >= MAX_BROWSE_ENTRIES {
                 truncated = true;
                 break;
@@ -1924,7 +1924,7 @@ pub fn browse_upstream_dir(
                 path: canon.to_string_lossy().to_string(),
                 is_dir: false,
                 is_yt_loadable: false,
-                kind: classify_file_kind(&ext).to_string(),
+                kind: classify_file_kind(matched_ext).to_string(),
                 size_bytes: Some(meta.len()),
             });
         }
@@ -1933,7 +1933,7 @@ pub fn browse_upstream_dir(
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| crate::cmp_ascii_case_insensitive(&a.name, &b.name))
     });
 
     let total_entries = entries.len();

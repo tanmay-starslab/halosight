@@ -2477,6 +2477,77 @@ pub(crate) fn json_cached_with_etag<T: Serialize>(
     }
 }
 
+/// Pre-serialized immutable JSON payload with a precomputed strong `ETag`.
+///
+/// Avoids re-building `serde_json::Value` trees, re-serializing JSON, and re-hashing
+/// ETags on every request to static metadata endpoints (`/api/ions`, `/api/emission-lines`,
+/// `/api/import/formats`). Cloning `axum::body::Bytes` is an O(1) atomic refcount bump.
+pub(crate) struct StaticJsonResponse {
+    bytes: axum::body::Bytes,
+    etag: String,
+    etag_header: Option<HeaderValue>,
+}
+
+impl StaticJsonResponse {
+    pub(crate) fn from_serializable<T: Serialize>(payload: &T) -> Self {
+        let raw = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+        let etag = compute_etag(&raw);
+        let etag_header = HeaderValue::from_str(&etag).ok();
+        Self {
+            bytes: axum::body::Bytes::from(raw),
+            etag,
+            etag_header,
+        }
+    }
+
+    pub(crate) fn to_cached_response(
+        &self,
+        req_headers: &axum::http::HeaderMap,
+        cache_control: &'static str,
+    ) -> axum::response::Response {
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+
+        let mut headers = HeaderMap::with_capacity(3);
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+        if let Some(etag_val) = &self.etag_header {
+            headers.insert(header::ETAG, etag_val.clone());
+        }
+        if if_none_match_matches(req_headers, &self.etag) {
+            return (StatusCode::NOT_MODIFIED, headers).into_response();
+        }
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        (StatusCode::OK, headers, self.bytes.clone()).into_response()
+    }
+
+    pub(crate) fn to_json_response(&self) -> axum::response::Response {
+        use axum::http::{header, StatusCode};
+        use axum::response::IntoResponse;
+
+        (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            self.bytes.clone(),
+        )
+            .into_response()
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive byte comparison matching
+/// `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`.
+#[inline]
+pub(crate) fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
 #[derive(serde::Deserialize)]
 struct AuthTokenQuery {
     token: Option<String>,
@@ -2814,8 +2885,16 @@ pub async fn invoke_local_api_json(
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    let auth_header = state
+        .auth_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Bearer {t}"));
     let router = build_router(state);
     let mut req_builder = Request::builder().method(method).uri(uri);
+    if let Some(bearer) = auth_header {
+        req_builder = req_builder.header(header::AUTHORIZATION, bearer);
+    }
     let req_body = if let Some(val) = body {
         req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
         let bytes =

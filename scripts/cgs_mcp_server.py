@@ -1091,6 +1091,126 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             },
         },
     },
+    "halosight_backends_status": {
+        "name": "halosight_backends_status",
+        "description": (
+            "Query local Python/native backend availability, installed astronomy packages, "
+            "and execution mode overrides via GET /api/backends/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Bypass cached backend probe results and re-probe local Python packages.",
+                },
+            },
+        },
+    },
+    "halosight_cluster_status": {
+        "name": "halosight_cluster_status",
+        "description": (
+            "Query local host resources (CPU/RAM) and Slurm HPC cluster availability, "
+            "partitions, and active jobs via GET /api/cluster/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_orchestrator_templates": {
+        "name": "halosight_orchestrator_templates",
+        "description": (
+            "List curated multi-step Agent Orchestrator scientific workflow DAG templates "
+            "via GET /api/orchestrator/templates."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_yt_workbench_status": {
+        "name": "halosight_yt_workbench_status",
+        "description": (
+            "Query Phase B1 native yt Workbench Python environment, supported frontends, "
+            "and worker readiness via GET /api/yt-workbench/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Bypass cached yt environment probe and re-check availability.",
+                },
+            },
+        },
+    },
+    "halosight_upstream_spec_status": {
+        "name": "halosight_upstream_spec_status",
+        "description": (
+            "Query Phase B2 upstream absorption spectroscopy wrapper status "
+            "(linetools, rbcodes, VoigtFit, pyigm) via GET /api/upstream-spec/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Bypass cached probe results and re-probe upstream spectroscopy packages.",
+                },
+            },
+        },
+    },
+    "halosight_upstream_rt_status": {
+        "name": "halosight_upstream_rt_status",
+        "description": (
+            "Query Phase B3 upstream radiative-transfer wrapper status "
+            "(CLOUDY, SKIRT, RASCAS, THOR, RADEX) via GET /api/upstream-rt/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Bypass cached probe results and re-probe upstream RT packages.",
+                },
+            },
+        },
+    },
+    "halosight_upstream_dynamics_status": {
+        "name": "halosight_upstream_dynamics_status",
+        "description": (
+            "Query Phase B4 upstream galactic dynamics wrapper status "
+            "(galpy, gala, galax, agama, PIANISTpy) via GET /api/upstream-dynamics/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    "halosight_upstream_sed_status": {
+        "name": "halosight_upstream_sed_status",
+        "description": (
+            "Query Phase B5 upstream panchromatic SED fitting wrapper status "
+            "(prospector, bagpipes, cigale, galapy, dsps) via GET /api/upstream-sed/status."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {"type": "object", "properties": {}},
+    },
 }
 
 BRIDGE_TOOL_NAMES = frozenset(BRIDGE_TOOL_SPECS.keys())
@@ -1930,6 +2050,41 @@ class CgsMcpServer:
         elif tool_name == "halosight_ai_tasks":
             http_method = "GET"
             path = "/api/ai/tasks"
+            payload = None
+        elif tool_name in (
+            "halosight_backends_status",
+            "halosight_cluster_status",
+            "halosight_orchestrator_templates",
+            "halosight_yt_workbench_status",
+            "halosight_upstream_spec_status",
+            "halosight_upstream_rt_status",
+            "halosight_upstream_dynamics_status",
+            "halosight_upstream_sed_status",
+        ):
+            readonly_phase_abc_routes: Dict[str, Tuple[str, Optional[str]]] = {
+                "halosight_backends_status": ("/api/backends/status", "true"),
+                "halosight_cluster_status": ("/api/cluster/status", None),
+                "halosight_orchestrator_templates": ("/api/orchestrator/templates", None),
+                "halosight_yt_workbench_status": ("/api/yt-workbench/status", "1"),
+                "halosight_upstream_spec_status": ("/api/upstream-spec/status", "true"),
+                "halosight_upstream_rt_status": ("/api/upstream-rt/status", "true"),
+                "halosight_upstream_dynamics_status": ("/api/upstream-dynamics/status", None),
+                "halosight_upstream_sed_status": ("/api/upstream-sed/status", None),
+            }
+            base_path, refresh_param = readonly_phase_abc_routes[tool_name]
+            refresh_val = arguments.get("refresh")
+            if refresh_val is not None:
+                if not isinstance(refresh_val, bool):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        f"{tool_name} 'refresh' argument must be a boolean",
+                    )
+            http_method = "GET"
+            if refresh_val is True and refresh_param is not None:
+                path = f"{base_path}?refresh={refresh_param}"
+            else:
+                path = base_path
             payload = None
         elif tool_name == "halosight_ai_task_cancel":
             try:

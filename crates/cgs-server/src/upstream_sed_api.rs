@@ -21,11 +21,36 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::{resolve_python_executable, security, upstream_runner, AppState};
+
+/// Maximum concurrent CPU-bound SED MCMC runs allowed across requests.
+const MAX_CONCURRENT_SED_RUNS: usize = 4;
+/// Minimal allowlisted host environment variables forwarded to the Python SED worker.
+const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+];
+
+fn sed_run_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_SED_RUNS))
+}
 
 /// Maximum wall-clock timeout for `GET /api/upstream-sed/status` and `load-photometry`.
 const PROBE_TIMEOUT_SECS: u64 = 15;
@@ -268,6 +293,22 @@ async fn invoke_worker(
     stdin_payload: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
+    let _permit = if mode == "run" {
+        Some(
+            sed_run_semaphore()
+                .acquire()
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "SED worker concurrency limiter unavailable".to_string(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+
     let script = resolve_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let python_exe = resolve_python_executable();
 
@@ -285,6 +326,19 @@ async fn invoke_worker(
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
 
+    cmd.env_clear();
+    for var in ALLOWED_WORKER_ENV_VARS {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("MPLBACKEND", "Agg");
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.spawn().map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -293,18 +347,7 @@ async fn invoke_worker(
     })?;
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(bytes) = stdin_payload {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes).await.map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to write payload to upstream SED worker: {e}"),
-                )
-            })?;
-            let _ = stdin.shutdown().await;
-        }
-    }
-
+    let stdin_handle = child.stdin.take();
     let mut stdout_handle = child.stdout.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -318,27 +361,40 @@ async fn invoke_worker(
         )
     })?;
 
-    let read_fut = async move {
+    let payload_owned = stdin_payload.map(|b| b.to_vec());
+    let io_fut = async {
+        let write_fut = async {
+            if let (Some(bytes), Some(mut stdin)) = (payload_owned, stdin_handle) {
+                let res = stdin.write_all(&bytes).await;
+                let _ = stdin.shutdown().await;
+                res
+            } else {
+                Ok(())
+            }
+        };
         let mut out_buf = Vec::new();
         let mut err_buf = Vec::new();
         let mut limited_out = (&mut stdout_handle).take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
         let mut limited_err = (&mut stderr_handle).take(64 * 1024);
-        let (o_res, e_res, status_res) = tokio::join!(
+        let (w_res, o_res, e_res, status_res) = tokio::join!(
+            write_fut,
             limited_out.read_to_end(&mut out_buf),
             limited_err.read_to_end(&mut err_buf),
             child.wait()
         );
-        (o_res, e_res, status_res, out_buf, err_buf)
+        (w_res, o_res, e_res, status_res, out_buf, err_buf)
     };
 
-    let (o_res, _e_res, status_res, out_buf, err_buf) =
-        match tokio::time::timeout(Duration::from_secs(timeout_secs), read_fut).await {
+    let (w_res, o_res, _e_res, status_res, out_buf, err_buf) =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), io_fut).await {
             Ok(tuple) => {
                 pg_guard.disarm();
                 tuple
             }
             Err(_) => {
                 pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
                 pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
@@ -346,6 +402,16 @@ async fn invoke_worker(
                 ));
             }
         };
+
+    if let Err(e) = w_res {
+        // Only surface stdin write failure if child didn't already exit with a diagnostic
+        if err_buf.is_empty() {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to write payload to upstream SED worker: {e}"),
+            ));
+        }
+    }
 
     o_res.map_err(|e| {
         (
@@ -498,10 +564,42 @@ pub fn validate_run_request(req: &UpstreamSedRunRequest) -> Result<(), String> {
             req.points.len()
         ));
     }
+    for (idx, pt) in req.points.iter().enumerate() {
+        if !pt.wave_um.is_finite() || pt.wave_um <= 0.0 || pt.wave_um > 1.0e6 {
+            return Err(format!(
+                "Input point #{idx} wave_um must be finite and in (0, 1e6] um"
+            ));
+        }
+        if !pt.flux_ujy.is_finite() || pt.flux_ujy.abs() > 1.0e15 {
+            return Err(format!(
+                "Input point #{idx} flux_ujy must be finite and within [-1e15, 1e15] uJy"
+            ));
+        }
+        if !pt.err_ujy.is_finite() || pt.err_ujy <= 0.0 || pt.err_ujy > 1.0e15 {
+            return Err(format!(
+                "Input point #{idx} err_ujy must be finite and in (0, 1e15] uJy"
+            ));
+        }
+    }
     for (name, [lo, hi]) in &req.priors {
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
             return Err(format!(
                 "Invalid prior bounds for '{name}': must be finite with min < max"
+            ));
+        }
+        let (phys_min, phys_max) = match name.as_str() {
+            "z" => (0.0, 30.0),
+            "log_mstar" => (3.0, 15.0),
+            "av_mag" => (0.0, 15.0),
+            "log_age_gyr" => (-4.0, 1.5),
+            "log_z_zsun" => (-4.0, 1.5),
+            _ => {
+                return Err(format!("Unknown prior parameter '{name}'"));
+            }
+        };
+        if *lo < phys_min || *hi > phys_max {
+            return Err(format!(
+                "Prior bounds for '{name}' ([{lo}, {hi}]) exceed physical range [{phys_min}, {phys_max}]"
             ));
         }
     }
@@ -584,6 +682,31 @@ mod tests {
 
         req.priors.insert("z".to_string(), [1.0, 10.0]);
         assert!(validate_run_request(&req).is_ok());
+
+        // B5-SEC-01: Out-of-bounds physical priors and invalid photometry points must be rejected
+        let mut bad_prior = req.clone();
+        bad_prior.priors.insert("log_mstar".to_string(), [7.0, 1000.0]);
+        assert!(validate_run_request(&bad_prior).is_err());
+
+        let mut bad_pt = req.clone();
+        bad_pt.points = vec![PhotometryPoint {
+            label: "F115W".to_string(),
+            wave_um: -1.0,
+            flux_ujy: 0.2,
+            err_ujy: 0.02,
+            snr: None,
+        }];
+        assert!(validate_run_request(&bad_pt).is_err());
+
+        let mut bad_err = req;
+        bad_err.points = vec![PhotometryPoint {
+            label: "F115W".to_string(),
+            wave_um: 1.15,
+            flux_ujy: 0.2,
+            err_ujy: 0.0,
+            snr: None,
+        }];
+        assert!(validate_run_request(&bad_err).is_err());
     }
 
     #[tokio::test]

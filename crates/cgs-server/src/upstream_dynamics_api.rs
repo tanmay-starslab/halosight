@@ -21,11 +21,41 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
 use crate::{resolve_python_executable, security, AppState};
+
+/// Maximum concurrent CPU-bound dynamics runs allowed across requests.
+const MAX_CONCURRENT_DYNAMICS_RUNS: usize = 4;
+/// Maximum allowed galactocentric position coordinate magnitude (kpc).
+const MAX_IC_POS_KPC: f64 = 1.0e5;
+/// Maximum allowed galactocentric velocity coordinate magnitude (km/s).
+const MAX_IC_VEL_KMS: f64 = 1.0e5;
+
+/// Minimal allowlisted host environment variables forwarded to the Python dynamics worker.
+const ALLOWED_WORKER_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+];
+
+fn dynamics_run_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_DYNAMICS_RUNS))
+}
 
 /// Supported initial-condition table extensions for `/api/upstream-dynamics/load-ic`.
 const ALLOWED_IC_EXTENSIONS: &[&str] = &["csv", "tsv", "dat", "txt", "fits", "fit"];
@@ -277,12 +307,21 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
         return Err("At most 256 initial-condition orbits can be integrated per run".to_string());
     }
     for (idx, ic) in req.initial_conditions.iter().enumerate() {
-        let vals = [
-            ic.x_kpc, ic.y_kpc, ic.z_kpc, ic.vx_kms, ic.vy_kms, ic.vz_kms,
-        ];
-        if !vals.iter().all(|v| v.is_finite()) {
+        let pos_vals = [ic.x_kpc, ic.y_kpc, ic.z_kpc];
+        let vel_vals = [ic.vx_kms, ic.vy_kms, ic.vz_kms];
+        if !pos_vals.iter().all(|v| v.is_finite()) || !vel_vals.iter().all(|v| v.is_finite()) {
             return Err(format!(
                 "Initial condition #{idx} contains non-finite coordinates"
+            ));
+        }
+        if pos_vals.iter().any(|v| v.abs() > MAX_IC_POS_KPC) {
+            return Err(format!(
+                "Initial condition #{idx} position exceeds physical bound |x,y,z| <= {MAX_IC_POS_KPC} kpc"
+            ));
+        }
+        if vel_vals.iter().any(|v| v.abs() > MAX_IC_VEL_KMS) {
+            return Err(format!(
+                "Initial condition #{idx} velocity exceeds physical bound |vx,vy,vz| <= {MAX_IC_VEL_KMS} km/s"
             ));
         }
     }
@@ -339,6 +378,22 @@ async fn run_worker_command(
     stdin_json: Option<String>,
     timeout_secs: u64,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
+    let _permit = if subcommand == "run" {
+        Some(
+            dynamics_run_semaphore()
+                .acquire()
+                .await
+                .map_err(|_| {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Dynamics worker concurrency limiter unavailable".to_string(),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+
     let script = locate_worker_script().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let python = resolve_python_executable();
 
@@ -355,6 +410,19 @@ async fn run_worker_command(
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
 
+    cmd.env_clear();
+    for var in ALLOWED_WORKER_ENV_VARS {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("MPLBACKEND", "Agg");
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.spawn().map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -363,13 +431,7 @@ async fn run_worker_command(
     })?;
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(body) = stdin_json {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(body.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-    }
-
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -384,7 +446,14 @@ async fn run_worker_command(
     })?;
 
     let work = async {
-        let (out_res, err_res, status_res) = tokio::join!(
+        let write_fut = async {
+            if let (Some(body), Some(mut stdin)) = (stdin_json, stdin_pipe) {
+                let _ = stdin.write_all(body.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, out_res, err_res, status_res) = tokio::join!(
+            write_fut,
             read_bounded(stdout_pipe, MAX_WORKER_STDOUT_BYTES),
             read_bounded(stderr_pipe, MAX_WORKER_STDERR_BYTES),
             child.wait()
@@ -400,8 +469,8 @@ async fn run_worker_command(
             }
             Err(_) => {
                 pg_guard.kill_now();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
                 pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
@@ -614,7 +683,7 @@ mod tests {
         bad_t.t_max_gyr = 999.0;
         assert!(validate_run_request(&bad_t).is_err());
 
-        let mut bad_comp = base;
+        let mut bad_comp = base.clone();
         bad_comp.potential_components = vec![PotentialComponentSpec {
             name: Some("bad".into()),
             kind: "nfw".into(),
@@ -624,6 +693,31 @@ mod tests {
             concentration: None,
         }];
         assert!(validate_run_request(&bad_comp).is_err());
+
+        // B4-SEC-01: Extreme finite IC position/velocity magnitudes must be rejected
+        let mut bad_ic_pos = base.clone();
+        bad_ic_pos.initial_conditions = vec![InitialConditionSpec {
+            label: Some("overflow_pos".into()),
+            x_kpc: 1.0e300,
+            y_kpc: 0.0,
+            z_kpc: 0.0,
+            vx_kms: 10.0,
+            vy_kms: 200.0,
+            vz_kms: 0.0,
+        }];
+        assert!(validate_run_request(&bad_ic_pos).is_err());
+
+        let mut bad_ic_vel = base;
+        bad_ic_vel.initial_conditions = vec![InitialConditionSpec {
+            label: Some("overflow_vel".into()),
+            x_kpc: -8.1,
+            y_kpc: 0.0,
+            z_kpc: 0.0,
+            vx_kms: 1.0e6,
+            vy_kms: 200.0,
+            vz_kms: 0.0,
+        }];
+        assert!(validate_run_request(&bad_ic_vel).is_err());
     }
 
     #[tokio::test]
