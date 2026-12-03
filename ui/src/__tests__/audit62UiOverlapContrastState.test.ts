@@ -83,11 +83,22 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
       /@media\s*\(max-height:\s*680px\)\s*\{\s*\.cgs-cam-preset-pill\s*\{[^}]*top:\s*clamp\(296px,\s*calc\(100%\s*-\s*172px\),\s*374px\);/,
       'Viewport3D.ts must clamp .cgs-cam-preset-pill vertical placement on short viewports (<= 680px)',
     );
-    assert.match(
-      studioCss,
-      /@media\s*\(max-height:\s*680px\)\s*\{\s*\.viewport-root\s+\.cgs-cam-preset-pill\s*\{[^}]*top:\s*clamp\(296px,\s*calc\(100%\s*-\s*172px\),\s*374px\);/,
+    const shortHeightRe =
+      /@media\s*\(max-height:\s*680px\)\s*\{\s*\.viewport-root\s+\.cgs-cam-preset-pill\s*\{[^}]*top:\s*clamp\(296px,\s*calc\(100%\s*-\s*172px\),\s*374px\);/;
+    const shortHeightMatch = shortHeightRe.exec(studioCss);
+    assert.ok(
+      shortHeightMatch,
       'studio.css must clamp .viewport-root .cgs-cam-preset-pill vertical placement on short viewports (<= 680px)',
     );
+    const narrowWidthRe =
+      /@media\s*\(max-width:\s*1180px\)\s*\{\s*\.viewport-root\s+\.cgs-cam-preset-pill\s*\{/;
+    const narrowWidthMatch = narrowWidthRe.exec(studioCss);
+    if (narrowWidthMatch) {
+      assert.ok(
+        shortHeightMatch.index > narrowWidthMatch.index,
+        'studio.css @media (max-height: 680px) rule for .cgs-cam-preset-pill must appear after @media (max-width: 1180px) so narrow+short viewports (e.g. 1024x640) are not overridden',
+      );
+    }
   });
 
   it('A62-02: hides .cgs-lod-hud and .perf-hud in Explorer Mode', () => {
@@ -280,8 +291,8 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
   it('A62-11: Observatory2DInspector exposes pauseBlink/resumeBlink and FitsWorkspace.setActive invokes them', () => {
     assert.match(
       obs2dInspectorSrc,
-      /pauseBlink\(\):\s*void\s*\{[\s\S]*?this\.blinkPausedByDeactivation\s*=\s*true;[\s\S]*?this\.blinkCtrl\.stop\(\);/,
-      'Observatory2DInspector.pauseBlink() must stop active blinkCtrl while recording deactivation pause',
+      /pauseBlink\(\):\s*void\s*\{[\s\S]*?this\.blinkPausedByDeactivation\s*=\s*true;[\s\S]*?this\.blinkCtrl\.stop\(\);[\s\S]*?this\.opts\.onBlinkStep\?\.\(0\);[\s\S]*?this\.syncBlinkUi\(\);/,
+      'Observatory2DInspector.pauseBlink() must stop active blinkCtrl, synchronize frame index to 0 via onBlinkStep(0), and sync blink UI',
     );
     assert.match(
       obs2dInspectorSrc,

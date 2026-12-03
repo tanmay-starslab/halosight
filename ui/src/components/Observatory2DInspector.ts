@@ -695,6 +695,8 @@ export class Observatory2DInspector {
     if (!this.blinkCtrl || !this.blinkCtrl.isActive()) return;
     this.blinkPausedByDeactivation = true;
     this.blinkCtrl.stop();
+    this.opts.onBlinkStep?.(0);
+    this.syncBlinkUi();
   }
 
   resumeBlink(): void {

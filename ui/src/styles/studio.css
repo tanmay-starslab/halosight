@@ -3867,12 +3867,6 @@ body:has(.wf-stepper:not([hidden])) .perf-hud {
     transform 180ms var(--ease-flow);
 }
 
-@media (max-height: 680px) {
-  .viewport-root .cgs-cam-preset-pill {
-    top: clamp(296px, calc(100% - 172px), 374px);
-  }
-}
-
 .viewport-root .cgs-cam-preset-pill.drawer-narrow-hidden {
   opacity: 0;
   pointer-events: none;
@@ -4012,6 +4006,12 @@ body:has(.wf-stepper:not([hidden])) .perf-hud {
     height: 26px;
     padding: 0 8px;
     font-size: 12px;
+  }
+}
+
+@media (max-height: 680px) {
+  .viewport-root .cgs-cam-preset-pill {
+    top: clamp(296px, calc(100% - 172px), 374px);
   }
 }
 
