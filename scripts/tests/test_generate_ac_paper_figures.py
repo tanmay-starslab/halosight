@@ -138,7 +138,7 @@ def test_latex_table_syntax_and_deterministic_values(tmp_path: Path) -> None:
 
         pattern = (
             re.escape(n_part_str)
-            + r"\s*&\s*\$\d+\\times\$\s*&\s*"
+            + r"\s*&\s*\$\d+(?:\.\d+)?\\times\$\s*&\s*"
             + re.escape(n_splats_str)
             + r"\s*&.*?"
             + re.escape(rel_l2_str)
@@ -189,3 +189,73 @@ def test_validate_benchmark_report_rejects_malformed_json() -> None:
 
     with pytest.raises(ValueError, match="non-empty list"):
         gen.validate_benchmark_report({"config": {}, "summary": {}, "results": []})
+
+
+def test_deterministic_pdf_and_png_bytes(tmp_path: Path) -> None:
+    """Two separate runs on the same report must produce byte-for-byte identical PDFs and PNGs."""
+    report = _sample_bench_report()
+    out_a = tmp_path / "run_a"
+    out_b = tmp_path / "run_b"
+    gen.generate_all_artifacts(report, out_a)
+    gen.generate_all_artifacts(report, out_b)
+
+    for filename in EXPECTED_FILES:
+        bytes_a = (out_a / filename).read_bytes()
+        bytes_b = (out_b / filename).read_bytes()
+        assert bytes_a == bytes_b, f"Artifact is not byte-for-byte deterministic: {filename}"
+
+
+def test_fractional_ratios_and_edge_cases(tmp_path: Path) -> None:
+    """Preserve fractional ratios and handle zero errors, single-ratio 1x, and missing optional keys."""
+    report = bench.run_benchmark(
+        counts=(400,),
+        ratios=(1.0, 1.5, 2.25),
+        grid_size=32,
+        seed=11,
+    )
+    out_dir = tmp_path / "fractional"
+    gen.generate_all_artifacts(report, out_dir)
+    _assert_valid_artifacts(out_dir)
+
+    tex = (out_dir / "table1_benchmarks.tex").read_text(encoding="utf-8")
+    assert r"$1\times$" in tex
+    assert r"$1.5\times$" in tex
+    assert r"$2.25\times$" in tex
+
+    # Minimal report: zero moment errors, single 1x ratio (psnr_db=None), missing optional keys
+    minimal_report: dict[str, Any] = {
+        "config": {},
+        "summary": {},
+        "results": [
+            {
+                "n_particles": 500,
+                "target_ratio": 1.0,
+                "achieved_ratio": 1.0,
+                "n_splats": 500,
+                "build_time_ms": 0.0,
+                "moments": {
+                    "mass_rel_err": 0.0,
+                    "com_rel_err": 0.0,
+                    "cov_rel_err": 0.0,
+                },
+                "cgssplt1_moments": {
+                    "mass_rel_err": 0.0,
+                    "com_rel_err": 0.0,
+                    "cov_rel_err": 0.0,
+                },
+                "projection_2d": {
+                    "rel_l2": 0.0,
+                    "psnr_db": None,
+                },
+                "memory": {
+                    "splat_mb": 0.031,
+                },
+            }
+        ],
+    }
+    minimal_dir = tmp_path / "minimal"
+    gen.generate_all_artifacts(minimal_report, minimal_dir)
+    _assert_valid_artifacts(minimal_dir)
+    minimal_tex = (minimal_dir / "table1_benchmarks.tex").read_text(encoding="utf-8")
+    assert r"$\infty$" in minimal_tex
+    assert r"$0$" in minimal_tex

@@ -138,12 +138,31 @@ def _style_box_axes(ax: plt.Axes) -> None:
 
 
 def _save_figure(fig: plt.Figure, out_dir: Path, stem: str) -> tuple[Path, Path]:
-    """Save deterministic vector PDF and 300 DPI raster PNG."""
+    """Save byte-for-byte deterministic vector PDF and 300 DPI raster PNG."""
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = out_dir / f"{stem}.pdf"
     png_path = out_dir / f"{stem}.png"
-    fig.savefig(pdf_path, format="pdf", bbox_inches="tight", pad_inches=0.06)
-    fig.savefig(png_path, format="png", dpi=FIGURE_DPI, bbox_inches="tight", pad_inches=0.06)
+    fig.savefig(
+        pdf_path,
+        format="pdf",
+        bbox_inches="tight",
+        pad_inches=0.06,
+        metadata={
+            "CreationDate": None,
+            "Creator": "HaloSight Astro-3DGS Figure Generator",
+            "Producer": "Matplotlib",
+        },
+    )
+    fig.savefig(
+        png_path,
+        format="png",
+        dpi=FIGURE_DPI,
+        bbox_inches="tight",
+        pad_inches=0.06,
+        metadata={
+            "Software": "HaloSight Astro-3DGS Figure Generator",
+        },
+    )
     plt.close(fig)
     return pdf_path, png_path
 
@@ -218,12 +237,17 @@ def _format_count_label(n_particles: int) -> str:
     return rf"$N = {n_particles:,}$"
 
 
+def _format_ratio_value(val: float) -> str:
+    """Format a compression ratio without rounding non-integral values to integers."""
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.3f}".rstrip("0").rstrip(".")
+
+
 def _format_ratio_tick(val: float, _pos: Any) -> str:
     if val <= 0:
         return ""
-    if abs(val - round(val)) < 1e-6:
-        return rf"${int(round(val))}\times$"
-    return rf"${val:.1f}\times$"
+    return rf"${_format_ratio_value(val)}\times$"
 
 
 def _format_pct_tick(val: float, _pos: Any) -> str:
@@ -323,8 +347,9 @@ def generate_fig1_moment_conservation_lod(
 
     x_min = max(0.8, float(np.min(ratios)) * 0.82)
     x_max = max(2.0, float(np.max(ratios)) * 1.25)
+    y_top = max(8.0e-4, float(np.max(err_rt_f32)) * 10.0)
     ax.set_xlim(x_min, x_max)
-    ax.set_ylim(5.0e-17, 8.0e-4)
+    ax.set_ylim(5.0e-17, y_top)
 
     # Place clean threshold annotations in open space on the right
     ax.text(
@@ -360,7 +385,17 @@ def generate_fig1_moment_conservation_lod(
 
     ax.legend(loc="upper left", frameon=True)
     _style_box_axes(ax)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0.0, 0.06, 1.0, 1.0))
+    fig.text(
+        0.5,
+        0.012,
+        "3D / 2D rendering only; 1D QSO spectroscopy uses native particles/Voronoi cells.",
+        ha="center",
+        va="bottom",
+        fontsize=6.6,
+        style="italic",
+        color=OKABE_ITO["black"],
+    )
     return _save_figure(fig, out_dir, "fig1_moment_conservation_lod")
 
 
@@ -368,15 +403,16 @@ def generate_fig2_psnr_vs_prefix_budget(
     report: dict[str, Any],
     out_dir: Path,
 ) -> tuple[Path, Path]:
-    """Figure 2: Progressive CGSSPLT1 prefix-stream PSNR (dB) and payload (MB) vs splat budget."""
+    """Figure 2: 2D column-density PSNR (dB) and CGSSPLT1 payload (MB) across independent octree LOD splat budgets."""
     grouped = _group_by_count(report["results"])
     cfg = report["config"]
     grid_f32_mb = float(cfg.get("grid_256_f32_mb", 64.0))
     grid_u8_mb = float(cfg.get("grid_256_u8_mb", 16.0))
 
-    fig, (ax_psnr, ax_mb) = plt.subplots(1, 2, figsize=(DOUBLE_COL_IN, 3.1))
+    fig, (ax_psnr, ax_mb) = plt.subplots(1, 2, figsize=(DOUBLE_COL_IN, 3.25))
 
     all_budgets: list[float] = []
+    all_psnr_budgets: list[float] = []
     all_psnrs: list[float] = []
     all_mbs: list[float] = []
 
@@ -384,16 +420,17 @@ def generate_fig2_psnr_vs_prefix_budget(
         color, linestyle, marker = SERIES_STYLES[idx % len(SERIES_STYLES)]
         label = _format_count_label(n_part)
 
-        # Left panel: finite PSNR points (ratio > 1, budget < 1)
+        # Left panel: finite PSNR points across independently built octree LOD levels (ratio > 1, budget < 1)
         psnr_budgets: list[float] = []
         psnr_vals: list[float] = []
         for row in rows:
-            budget = float(row["n_splats"]) / float(row["n_particles"])
+            budget = float(row["n_splats"]) / max(float(row["n_particles"]), 1.0)
             psnr = row["projection_2d"]["psnr_db"]
             if psnr is not None and math.isfinite(float(psnr)):
                 psnr_budgets.append(budget)
                 psnr_vals.append(float(psnr))
                 all_budgets.append(budget)
+                all_psnr_budgets.append(budget)
                 all_psnrs.append(float(psnr))
 
         if psnr_budgets:
@@ -407,9 +444,9 @@ def generate_fig2_psnr_vs_prefix_budget(
                 label=label,
             )
 
-        # Right panel: all budget fractions including 1.0 (100%)
-        mb_budgets = [float(r["n_splats"]) / float(r["n_particles"]) for r in rows]
-        mb_vals = [float(r["memory"]["splat_mb"]) for r in rows]
+        # Right panel: all LOD budget fractions including 1.0 (100%)
+        mb_budgets = [float(r["n_splats"]) / max(float(r["n_particles"]), 1.0) for r in rows]
+        mb_vals = [max(float(r["memory"]["splat_mb"]), 1.0e-6) for r in rows]
         order_mb = np.argsort(mb_budgets)
         ax_mb.plot(
             np.asarray(mb_budgets)[order_mb],
@@ -435,14 +472,20 @@ def generate_fig2_psnr_vs_prefix_budget(
         y_lo = max(0.0, math.floor(min(all_psnrs) / 5.0) * 5.0 - 2.0)
         y_hi = math.ceil(max(all_psnrs) / 5.0) * 5.0 + 6.0
         ax_psnr.set_ylim(y_lo, y_hi)
+    else:
+        ax_psnr.set_ylim(20.0, 45.0)
     min_b = min(all_budgets) if all_budgets else 1.0 / 64.0
-    ax_psnr.set_xlim(min_b * 0.78, 0.55)
-    ax_psnr.set_xticks([1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0])
+    max_psnr_b = max(all_psnr_budgets) if all_psnr_budgets else 0.25
+    psnr_x_hi = max(0.55, min(1.15, max_psnr_b * 1.35))
+    ax_psnr.set_xlim(min_b * 0.78, psnr_x_hi)
+    default_psnr_ticks = [t for t in (1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0, 0.5, 1.0) if min_b * 0.78 <= t <= psnr_x_hi]
+    if default_psnr_ticks:
+        ax_psnr.set_xticks(default_psnr_ticks)
     ax_psnr.xaxis.set_major_formatter(FuncFormatter(_format_pct_tick))
     ax_psnr.xaxis.set_minor_formatter(NullFormatter())
 
     ax_psnr.text(
-        0.50,
+        psnr_x_hi * 0.92,
         30.5,
         "30 dB visual fidelity",
         ha="right",
@@ -460,10 +503,11 @@ def generate_fig2_psnr_vs_prefix_budget(
         fontsize=6.9,
         color=OKABE_ITO["black"],
     )
-    ax_psnr.set_xlabel(r"Splat Budget Fraction ($N_{\mathrm{splats}} / N_{\mathrm{particles}}$)")
+    ax_psnr.set_xlabel(r"LOD Splat Budget Fraction ($N_{\mathrm{splats}} / N_{\mathrm{particles}}$)")
     ax_psnr.set_ylabel("2D Column-Density PSNR (dB)")
-    ax_psnr.set_title("Progressive Prefix-Stream Fidelity", pad=6)
-    ax_psnr.legend(loc="upper left", frameon=True)
+    ax_psnr.set_title("Independent Octree LOD 2D Fidelity", pad=6)
+    if all_psnrs:
+        ax_psnr.legend(loc="upper left", frameon=True)
     _style_box_axes(ax_psnr)
 
     # Configure right panel (Payload Size MB)
@@ -483,8 +527,9 @@ def generate_fig2_psnr_vs_prefix_budget(
         linewidth=0.9,
         alpha=0.9,
     )
-    ax_mb.set_xlim(min_b * 0.78, 1.35)
-    y_min_mb = min(all_mbs) * 0.55 if all_mbs else 1.0e-3
+    max_b = max(all_budgets) if all_budgets else 1.0
+    ax_mb.set_xlim(min_b * 0.78, max(1.35, max_b * 1.35))
+    y_min_mb = max(min(all_mbs) * 0.55 if all_mbs else 1.0e-3, 1.0e-6)
     y_max_mb = max(max(all_mbs) if all_mbs else 1.0, grid_f32_mb) * 2.4
     ax_mb.set_ylim(y_min_mb, y_max_mb)
     ax_mb.set_xticks([1.0 / 64.0, 1.0 / 16.0, 1.0 / 4.0, 1.0])
@@ -509,13 +554,23 @@ def generate_fig2_psnr_vs_prefix_budget(
         fontsize=7.0,
         color=OKABE_ITO["grey"],
     )
-    ax_mb.set_xlabel(r"Splat Budget Fraction ($N_{\mathrm{splats}} / N_{\mathrm{particles}}$)")
+    ax_mb.set_xlabel(r"LOD Splat Budget Fraction ($N_{\mathrm{splats}} / N_{\mathrm{particles}}$)")
     ax_mb.set_ylabel(r"$\mathrm{CGSSPLT1}$ Payload Size (MB)")
-    ax_mb.set_title(r"$\mathrm{CGSSPLT1}$ Streaming Payload Footprint", pad=6)
+    ax_mb.set_title(r"$\mathrm{CGSSPLT1}$ Payload Footprint by LOD", pad=6)
     ax_mb.legend(loc="lower right", frameon=True)
     _style_box_axes(ax_mb)
 
-    fig.tight_layout(w_pad=1.8)
+    fig.tight_layout(rect=(0.0, 0.08, 1.0, 1.0), w_pad=1.8)
+    fig.text(
+        0.5,
+        0.015,
+        SCIENTIFIC_BOUNDARY_NOTE,
+        ha="center",
+        va="bottom",
+        fontsize=7.3,
+        style="italic",
+        color=OKABE_ITO["black"],
+    )
     return _save_figure(fig, out_dir, "fig2_psnr_vs_prefix_budget")
 
 
@@ -556,13 +611,13 @@ def generate_fig3_build_and_render_scaling(
                     color=color,
                     linestyle=linestyle,
                     marker=marker,
-                    label=rf"LOD ${int(round(ratio))}\times$",
+                    label=rf"LOD ${_format_ratio_value(ratio)}\times$",
                 )
                 if idx == 0:
                     ref_times_for_slope = list(zip(xs, ys))
 
         # O(N log N) reference guide line anchored to the first curve
-        if ref_times_for_slope:
+        if ref_times_for_slope and ref_times_for_slope[0][0] > 1.0:
             x0, y0 = ref_times_for_slope[0]
             ref_y = (
                 y0
@@ -604,7 +659,7 @@ def generate_fig3_build_and_render_scaling(
                     color=color,
                     linestyle=linestyle,
                     marker=marker,
-                    label=rf"LOD ${int(round(ratio))}\times$",
+                    label=rf"LOD ${_format_ratio_value(ratio)}\times$",
                 )
 
         ax_mem.axhline(
@@ -642,8 +697,8 @@ def generate_fig3_build_and_render_scaling(
 
         ax_mem.set_xscale("log")
         ax_mem.set_yscale("log")
-        all_mb_vals = [float(r["memory"]["splat_mb"]) for r in report["results"]]
-        ax_mem.set_ylim(min(all_mb_vals) * 0.08, max(max(all_mb_vals), grid_f32_mb) * 2.6)
+        all_mb_vals = [max(float(r["memory"]["splat_mb"]), 1.0e-6) for r in report["results"]]
+        ax_mem.set_ylim(max(min(all_mb_vals) * 0.08, 1.0e-6), max(max(all_mb_vals), grid_f32_mb) * 2.6)
         ax_mem.set_xlabel(r"Input Gas Particle Count ($N_{\mathrm{particles}}$)")
         ax_mem.set_ylabel(r"$\mathrm{CGSSPLT1}$ Payload Size (MB)")
         ax_mem.set_title(r"$\mathrm{CGSSPLT1}$ Memory Scaling vs. Voxel Grids", pad=6)
@@ -653,10 +708,10 @@ def generate_fig3_build_and_render_scaling(
         # Single particle count (e.g. --hdf5 snapshot mode): clean bar comparison across LODs
         n_part = counts[0]
         rows = grouped[n_part]
-        labels = [rf"${int(round(float(r['target_ratio'])))}\times$" for r in rows]
+        labels = [rf"${_format_ratio_value(float(r['target_ratio']))}\times$" for r in rows]
         x_pos = np.arange(len(rows), dtype=np.float64)
         build_ms = [float(r["build_time_ms"]) for r in rows]
-        splat_mb = [float(r["memory"]["splat_mb"]) for r in rows]
+        splat_mb = [max(float(r["memory"]["splat_mb"]), 1.0e-6) for r in rows]
 
         ax_time.bar(
             x_pos,
@@ -739,6 +794,8 @@ def _latex_escape(text: str) -> str:
 
 def _fmt_sci_tex(val: float) -> str:
     """Format a non-negative float in clean LaTeX scientific notation."""
+    if not math.isfinite(val):
+        return r"$\mathrm{NaN}$" if math.isnan(val) else r"$\infty$"
     if val == 0.0:
         return r"$0$"
     exp = int(math.floor(math.log10(abs(val))))
@@ -751,31 +808,67 @@ def _fmt_sci_tex(val: float) -> str:
 
 def render_latex_table(report: dict[str, Any]) -> str:
     """Render an Elsevier elsarticle-ready booktabs LaTeX table from benchmark JSON."""
-    cfg = report["config"]
-    summary = report["summary"]
+    cfg = report.get("config") or {}
+    summary = report.get("summary") or {}
     rows = sorted(
         report["results"],
         key=lambda r: (int(r["n_particles"]), float(r["target_ratio"])),
     )
 
-    if "snapshot" in report:
-        snap = report["snapshot"]
-        snap_name = _latex_escape(Path(str(snap["path"])).name)
-        sim_code = _latex_escape(str(snap["sim_code"]))
+    grid_f32_mb = float(cfg.get("grid_256_f32_mb", 64.0))
+
+    snap = report.get("snapshot")
+    if isinstance(snap, dict):
+        snap_name = _latex_escape(Path(str(snap.get("path", "snapshot.hdf5"))).name)
+        sim_code = _latex_escape(str(snap.get("sim_code", "HDF5")))
         source_desc = f"HDF5 snapshot \\texttt{{{snap_name}}} ({sim_code})"
     else:
+        seed_val = int(cfg.get("seed", QUICK_SEED))
+        grid_size_val = int(cfg.get("grid_size", QUICK_GRID_SIZE))
+        fov_kpc_val = float(cfg.get("fov_kpc", 70.0))
         source_desc = (
             f"synthetic multi-phase galaxy benchmark "
-            f"(seed {int(cfg['seed'])}, {int(cfg['grid_size'])}$\\times${int(cfg['grid_size'])} "
-            f"projection over {float(cfg['fov_kpc']):.1f}~kpc FOV)"
+            f"(seed {seed_val}, {grid_size_val}$\\times${grid_size_val} "
+            f"projection over {fov_kpc_val:.1f}~kpc FOV)"
         )
+
+    worst_f64_mom = float(
+        summary.get(
+            "max_moment_rel_err",
+            max(
+                float(
+                    r["moments"].get(
+                        "max_moment_rel_err",
+                        max(
+                            float(r["moments"]["mass_rel_err"]),
+                            float(r["moments"]["com_rel_err"]),
+                            float(r["moments"]["cov_rel_err"]),
+                        ),
+                    )
+                )
+                for r in rows
+            ),
+        )
+    )
+    worst_f32_mom = float(
+        summary.get(
+            "cgssplt1_max_f32_moment_rel_err",
+            max(
+                max(
+                    float(r["cgssplt1_moments"]["com_rel_err"]),
+                    float(r["cgssplt1_moments"]["cov_rel_err"]),
+                )
+                for r in rows
+            ),
+        )
+    )
 
     caption = (
         f"Training-free moment-conserving hierarchical Astro-3DGS benchmark results for the "
         f"{source_desc}. Global 0th/1st/2nd moments are conserved to worst-case relative error "
-        f"{_fmt_sci_tex(float(summary['max_moment_rel_err']))} in float64, while serialized "
+        f"{_fmt_sci_tex(worst_f64_mom)} in float64, while serialized "
         f"64-byte \\texttt{{CGSSPLT1}} records preserve float32 position/covariance moments to "
-        f"{_fmt_sci_tex(float(summary['cgssplt1_max_f32_moment_rel_err']))}. "
+        f"{_fmt_sci_tex(worst_f32_mom)}. "
         f"Astro-3DGS is strictly scoped to 3D \\& 2D rendering; 1D QSO absorption spectroscopy "
         f"remains 100\\% on native Voronoi/SPH cells."
     )
@@ -809,7 +902,16 @@ def render_latex_table(report: dict[str, Any]) -> str:
 
         target_ratio = float(row["target_ratio"])
         n_splats = int(row["n_splats"])
-        max_mom_err = float(row["moments"]["max_moment_rel_err"])
+        max_mom_err = float(
+            row["moments"].get(
+                "max_moment_rel_err",
+                max(
+                    float(row["moments"]["mass_rel_err"]),
+                    float(row["moments"]["com_rel_err"]),
+                    float(row["moments"]["cov_rel_err"]),
+                ),
+            )
+        )
         rt_f32_err = max(
             float(row["cgssplt1_moments"]["com_rel_err"]),
             float(row["cgssplt1_moments"]["cov_rel_err"]),
@@ -818,12 +920,14 @@ def render_latex_table(report: dict[str, Any]) -> str:
         psnr = row["projection_2d"]["psnr_db"]
         psnr_tex = r"$\infty$" if psnr is None else f"{float(psnr):.2f}"
         splat_mb = float(row["memory"]["splat_mb"])
-        vs_f32 = float(row["memory"]["vs_grid_256_f32_ratio"])
+        vs_f32 = float(
+            row["memory"].get("vs_grid_256_f32_ratio", grid_f32_mb / max(splat_mb, 1.0e-12))
+        )
         build_ms = float(row["build_time_ms"])
 
         lines.append(
             f"{n_part:,} & "
-            f"${target_ratio:.0f}\\times$ & "
+            f"${_format_ratio_value(target_ratio)}\\times$ & "
             f"{n_splats:,} & "
             f"{_fmt_sci_tex(max_mom_err)} & "
             f"{_fmt_sci_tex(rt_f32_err)} & "
