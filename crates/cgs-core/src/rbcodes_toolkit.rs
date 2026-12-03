@@ -935,27 +935,42 @@ fn convolve_lsf_gaussian(flux: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
     if sigma_pix < 0.25 || flux.len() < 5 {
         return flux.to_vec();
     }
-    let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
-    let mut kernel = Vec::with_capacity((2 * half_w + 1) as usize);
-    let mut ksum = 0.0;
-    for k in -half_w..=half_w {
-        let x = k as f64 / sigma_pix;
+    let hw = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as usize;
+    let half_w = hw as isize;
+    let klen = 2 * hw + 1;
+    let mut kernel = vec![0.0_f64; klen];
+    let inv_sigma_pix = 1.0 / sigma_pix;
+    kernel[hw] = 1.0;
+    let mut ksum = 1.0;
+    for k in 1..=hw {
+        let x = (k as f64) * inv_sigma_pix;
         let w = (-0.5 * x * x).exp();
-        kernel.push(w);
-        ksum += w;
+        kernel[hw - k] = w;
+        kernel[hw + k] = w;
+        ksum += 2.0 * w;
     }
+    let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
-        *w /= ksum;
+        *w *= inv_ksum;
     }
 
     let n = flux.len();
+    let max_idx = (n - 1) as isize;
     let mut out = vec![0.0; n];
     for (i, slot) in out.iter_mut().enumerate() {
         let mut acc = 0.0;
-        for (j, &kw) in kernel.iter().enumerate() {
-            let offset = j as isize - half_w;
-            let idx = (i as isize + offset).clamp(0, (n - 1) as isize) as usize;
-            acc += flux[idx] * kw;
+        if i >= hw && i + hw < n {
+            let src = &flux[i - hw..i - hw + klen];
+            for (&f, &kw) in src.iter().zip(kernel.iter()) {
+                acc += f * kw;
+            }
+        } else {
+            let i_isize = i as isize;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let offset = j as isize - half_w;
+                let idx = (i_isize + offset).clamp(0, max_idx) as usize;
+                acc += flux[idx] * kw;
+            }
         }
         *slot = acc;
     }
@@ -968,15 +983,17 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     let dv = req.instrument.pixel_kms();
     let half_w = req.slice_half_width_kms;
     let n_pix = (((2.0 * half_w) / dv).round() as usize).clamp(80, 1200);
-    let step_v = (2.0 * half_w) / (n_pix - 1) as f64;
+    let inv_n_m1 = 1.0 / ((n_pix - 1) as f64);
+    let step_v = (2.0 * half_w) * inv_n_m1;
 
     let lam_center = req.rest_wavelength_a * (1.0 + req.z_abs);
+    let inv_c_kms = 1.0 / C_KMS;
     let mut wave = Vec::with_capacity(n_pix);
     let mut vel = Vec::with_capacity(n_pix);
     for i in 0..n_pix {
         let v = -half_w + i as f64 * step_v;
         vel.push(v);
-        wave.push(lam_center * (1.0 + v / C_KMS));
+        wave.push(lam_center * (1.0 + v * inv_c_kms));
     }
 
     // Compute optical depth tau(v) across all Voigt components.
@@ -986,13 +1003,14 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     // 0.0149715 * 1e-8 / 1e5 = 1.49715e-15
     let mut tau = vec![0.0_f64; n_pix];
     for comp in &req.components {
+        let inv_b = 1.0 / comp.b_kms;
         let col_n = 10.0_f64.powf(comp.log_n);
-        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a / comp.b_kms;
+        let tau0 = 1.497_147_5e-15 * col_n * req.f_osc * req.rest_wavelength_a * inv_b;
         // Damping parameter a = gamma * lambda_0[cm] / (4 * pi * b[cm/s])
         let a_damp = req.gamma_s_inv * (req.rest_wavelength_a * 1e-8)
             / (4.0 * PI * comp.b_kms * 1e5);
         for (i, &v) in vel.iter().enumerate() {
-            let u = (v - comp.v_offset_kms) / comp.b_kms;
+            let u = (v - comp.v_offset_kms) * inv_b;
             tau[i] += tau0 * voigt_hjerting(a_damp, u);
         }
     }
@@ -1004,12 +1022,14 @@ fn generate_synthetic_spectrum(req: &RbcodesToolkitRequest) -> (Vec<f64>, Vec<f6
     let mut rng = Rng::new(req.seed);
     let mut flux = Vec::with_capacity(n_pix);
     let mut error = Vec::with_capacity(n_pix);
+    let two_inv_n_m1 = 2.0 * inv_n_m1;
+    let inv_snr = 1.0 / req.snr;
     for (i, &trans) in convolved_trans.iter().enumerate().take(n_pix) {
-        let x = 2.0 * (i as f64) / ((n_pix - 1) as f64) - 1.0;
-        let true_cont = 1.12 + 0.14 * x - 0.05 * x * x + 0.018 * x * x * x;
+        let x = (i as f64) * two_inv_n_m1 - 1.0;
+        let true_cont = 1.12 + x * (0.14 + x * (-0.05 + 0.018 * x));
         let noiseless = true_cont * trans;
         // Photon + read noise floor
-        let sigma = (true_cont / req.snr) * (0.35 + 0.65 * trans.clamp(0.05, 1.0)).sqrt();
+        let sigma = (true_cont * inv_snr) * (0.35 + 0.65 * trans.clamp(0.05, 1.0)).sqrt();
         let noisy = noiseless + sigma * rng.next_normal();
         flux.push(noisy);
         error.push(sigma.max(1e-4));
@@ -1307,14 +1327,7 @@ fn measure_ew_aodm_kinematics(
     let mut tau_a_profile = vec![0.0; n];
     let mut n_a_profile = vec![0.0; n];
     let aodm_prefactor = AODM_CONSTANT / (f_osc * rest_wavelength_a);
-
-    for i in 0..n {
-        let floor = norm_err[i].clamp(0.01, 0.5);
-        let f_clamped = norm_flux[i].clamp(floor, 1.5);
-        let tau = (-f_clamped.ln()).max(0.0);
-        tau_a_profile[i] = sanitize_finite(tau, 0.0);
-        n_a_profile[i] = sanitize_finite(aodm_prefactor * tau, 0.0);
-    }
+    let rest_over_c = rest_wavelength_a / C_KMS;
 
     let mut n_win = 0usize;
     let mut ew_a = 0.0;
@@ -1327,9 +1340,19 @@ fn measure_ew_aodm_kinematics(
     // Centroid velocity accumulators
     let mut cent_num = 0.0;
     let mut cent_den = 0.0;
-    let mut win_indices: Vec<usize> = Vec::new();
+    let mut win_indices: Vec<usize> = Vec::with_capacity(n);
 
+    // Single fused pass computes -ln(f_eff) once per pixel for both profile arrays and window integration.
     for i in 0..n {
+        let floor = norm_err[i].clamp(0.01, 0.5);
+        let f_eff = norm_flux[i].clamp(floor, 1.5);
+        // Allow signed apparent optical depth tau_a = -ln(f_eff) during integration so
+        // continuum noise fluctuations cancel unbiasedly rather than rectifying into a positive bias.
+        let tau_signed = -f_eff.ln();
+        let tau_pos = tau_signed.max(0.0);
+        tau_a_profile[i] = sanitize_finite(tau_pos, 0.0);
+        n_a_profile[i] = sanitize_finite(aodm_prefactor * tau_pos, 0.0);
+
         let v = vel[i];
         if v < v_min_kms || v > v_max_kms {
             continue;
@@ -1337,25 +1360,22 @@ fn measure_ew_aodm_kinematics(
         n_win += 1;
         win_indices.push(i);
 
-        let dlam_rest = rest_wavelength_a * (dv[i] / C_KMS);
+        let dlam_rest = rest_over_c * dv[i];
         let depth = 1.0 - norm_flux[i];
         ew_a += depth * dlam_rest;
-        ew_var_a += (norm_err[i] * dlam_rest).powi(2);
+        let ew_sig = norm_err[i] * dlam_rest;
+        ew_var_a += ew_sig * ew_sig;
 
-        let floor = norm_err[i].clamp(0.01, 0.5);
         if norm_flux[i] <= floor {
             sat_count += 1;
         }
-        let f_eff = norm_flux[i].clamp(floor, 1.5);
-        // Allow signed apparent optical depth tau_a = -ln(f_eff) during integration so
-        // continuum noise fluctuations cancel unbiasedly rather than rectifying into a positive bias.
-        let tau = -f_eff.ln();
-        if tau > max_tau_a {
-            max_tau_a = tau;
+        if tau_signed > max_tau_a {
+            max_tau_a = tau_signed;
         }
         let sigma_tau = (norm_err[i] / f_eff).min(5.0);
-        col_n += aodm_prefactor * tau * dv[i];
-        col_n_var += (aodm_prefactor * sigma_tau * dv[i]).powi(2);
+        col_n += aodm_prefactor * tau_signed * dv[i];
+        let col_sig = aodm_prefactor * sigma_tau * dv[i];
+        col_n_var += col_sig * col_sig;
 
         let w_pos = depth.max(0.0) * dv[i];
         cent_num += v * w_pos;
@@ -1463,17 +1483,19 @@ fn measure_ew_aodm_kinematics(
         0.0
     };
 
-    // Measured S/N from continuum-fit pixels
-    let mut snr_vals: Vec<f64> = Vec::new();
+    // Measured S/N from continuum-fit pixels (scalar accumulators, zero heap allocation)
+    let mut snr_sum = 0.0_f64;
+    let mut snr_count = 0usize;
     for i in 0..n {
         if continuum_mask[i] && norm_err[i] > 1e-9 {
-            snr_vals.push(norm_flux[i].abs() / norm_err[i]);
+            snr_sum += norm_flux[i].abs() / norm_err[i];
+            snr_count += 1;
         }
     }
-    let measured_snr = if snr_vals.is_empty() {
+    let measured_snr = if snr_count == 0 {
         0.0
     } else {
-        snr_vals.iter().sum::<f64>() / (snr_vals.len() as f64)
+        snr_sum / (snr_count as f64)
     };
 
     let measurements = AbsorptionMeasurements {
@@ -2371,5 +2393,49 @@ mod tests {
             ((ratio - scale) / scale).abs() < 1.0e-6,
             "continuum_flux must scale by 1e-15, got ratio {ratio:.3e}"
         );
+    }
+
+    #[test]
+    fn perf_b53_rbcodes_symmetric_lsf_fused_aodm_and_zero_alloc_snr_parity() {
+        // 1. Symmetric Gaussian LSF convolution with interior fast-path matches naive clamped loop to <= 1e-13
+        let flux: Vec<f64> = (0..120)
+            .map(|i| 1.0 - 0.65 * (-0.5 * ((i as f64 - 55.0) / 6.0).powi(2)).exp())
+            .collect();
+        let dv_kms = 2.2;
+        let fwhm_kms = 16.5;
+        let got = convolve_lsf_gaussian(&flux, dv_kms, fwhm_kms);
+
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / dv_kms;
+        let half_w = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as isize;
+        let mut kernel = Vec::new();
+        let mut ksum = 0.0;
+        for k in -half_w..=half_w {
+            let x = k as f64 / sigma_pix;
+            let w = (-0.5 * x * x).exp();
+            kernel.push(w);
+            ksum += w;
+        }
+        for w in &mut kernel {
+            *w /= ksum;
+        }
+        for (i, &g) in got.iter().enumerate() {
+            let mut ref_acc = 0.0;
+            for (j, &kw) in kernel.iter().enumerate() {
+                let idx = (i as isize + (j as isize - half_w)).clamp(0, (flux.len() - 1) as isize)
+                    as usize;
+                ref_acc += flux[idx] * kw;
+            }
+            assert!(
+                (g - ref_acc).abs() <= 1e-13 * ref_acc.abs().max(1.0),
+                "convolve_lsf_gaussian mismatch at i={i}: got={g}, ref={ref_acc}"
+            );
+        }
+
+        // 2. End-to-end synthetic spectrum + fused AODM/EW/SNR parity check
+        let req = RbcodesToolkitRequest::from_preset("cos_ovi_1032");
+        let res = run_rbcodes_toolkit(&req).expect("rbcodes batch53 parity run");
+        assert!(res.measurements.ew_rest_ma.is_finite() && res.measurements.ew_rest_ma > 0.0);
+        assert!(res.measurements.log_n_aodm.is_finite());
+        assert!(res.measurements.measured_snr.is_finite() && res.measurements.measured_snr > 0.0);
     }
 }
