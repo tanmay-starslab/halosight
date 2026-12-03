@@ -1968,8 +1968,8 @@ pub fn compute_radial_profile(
             let b = (r2.sqrt() * inv_dr) as usize;
             if b < bins {
                 let idx = row + x;
-                sum_d[b] += data[idx];
-                sum_m[b] += model[idx];
+                sum_d[b] += data[idx] - sky;
+                sum_m[b] += model[idx] - sky;
                 counts[b] += 1;
             }
         }
@@ -1979,8 +1979,8 @@ pub fn compute_radial_profile(
     for b in 0..bins {
         if counts[b] > 0 {
             let inv_c = 1.0 / (counts[b] as f64);
-            let df = sum_d[b] * inv_c - sky;
-            let mf = sum_m[b] * inv_c - sky;
+            let df = sum_d[b] * inv_c;
+            let mf = sum_m[b] * inv_c;
             out.push(RadialProfilePoint {
                 r_px: (b as f64 + 0.5) * dr,
                 data_flux: df,
