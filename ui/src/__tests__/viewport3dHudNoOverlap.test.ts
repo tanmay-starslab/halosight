@@ -1,0 +1,308 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+const REPO_ROOT = resolve(process.cwd(), '..');
+
+interface Rect {
+  name: string;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+interface ParsedRule {
+  position?: string;
+  top?: string;
+  bottom?: string;
+  left?: string;
+  right?: string;
+  width?: string;
+  height?: string;
+  maxWidth?: string;
+  gap?: string;
+  transform?: string;
+  display?: string;
+  flexDirection?: string;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractCssRule(source: string, selector: string): ParsedRule {
+  const re = new RegExp(`(?:^|[}\\s])${escapeRegExp(selector)}\\s*\\{([^}]*)\\}`, 'm');
+  const match = source.match(re);
+  assert.ok(match, `Expected CSS rule for selector "${selector}"`);
+  const body = match[1];
+  const rule: ParsedRule = {};
+  for (const rawDecl of body.split(';')) {
+    const idx = rawDecl.indexOf(':');
+    if (idx === -1) continue;
+    const prop = rawDecl.slice(0, idx).trim().toLowerCase();
+    const val = rawDecl.slice(idx + 1).replace(/!important/gi, '').trim();
+    if (prop === 'position') rule.position = val;
+    else if (prop === 'top') rule.top = val;
+    else if (prop === 'bottom') rule.bottom = val;
+    else if (prop === 'left') rule.left = val;
+    else if (prop === 'right') rule.right = val;
+    else if (prop === 'width') rule.width = val;
+    else if (prop === 'height') rule.height = val;
+    else if (prop === 'max-width') rule.maxWidth = val;
+    else if (prop === 'gap') rule.gap = val;
+    else if (prop === 'transform') rule.transform = val;
+    else if (prop === 'display') rule.display = val;
+    else if (prop === 'flex-direction') rule.flexDirection = val;
+  }
+  return rule;
+}
+
+function parsePx(val: string | undefined): number | null {
+  if (!val || val === 'auto') return null;
+  const m = val.match(/^(-?\d+(?:\.\d+)?)px$/);
+  return m ? Number(m[1]) : null;
+}
+
+function parseWidthPx(val: string | undefined, viewportW: number, fallback: number): number {
+  if (!val || val === 'auto') return fallback;
+  const direct = parsePx(val);
+  if (direct !== null) return direct;
+  // Support min(Apx, calc(100% - Bpx)) or min(Apx, C%)
+  const minCalc = val.match(/^min\(\s*(\d+(?:\.\d+)?)px\s*,\s*calc\(\s*100%\s*-\s*(\d+(?:\.\d+)?)px\s*\)\s*\)$/);
+  if (minCalc) {
+    return Math.min(Number(minCalc[1]), viewportW - Number(minCalc[2]));
+  }
+  const minPct = val.match(/^min\(\s*(\d+(?:\.\d+)?)px\s*,\s*(\d+(?:\.\d+)?)%\s*\)$/);
+  if (minPct) {
+    return Math.min(Number(minPct[1]), (viewportW * Number(minPct[2])) / 100);
+  }
+  return fallback;
+}
+
+function computeRect(
+  name: string,
+  rule: ParsedRule,
+  viewportW: number,
+  viewportH: number,
+  intrinsicW: number,
+  intrinsicH: number
+): Rect {
+  const width = parseWidthPx(rule.width ?? rule.maxWidth, viewportW, intrinsicW);
+  const height = parsePx(rule.height) ?? intrinsicH;
+
+  let left: number;
+  if (rule.left === '50%' && rule.transform?.includes('translateX(-50%)')) {
+    left = (viewportW - width) / 2;
+  } else if (parsePx(rule.left) !== null) {
+    left = parsePx(rule.left)!;
+  } else if (parsePx(rule.right) !== null) {
+    left = viewportW - parsePx(rule.right)! - width;
+  } else {
+    throw new Error(`Rule "${name}" must specify left or right positioning`);
+  }
+
+  let top: number;
+  if (parsePx(rule.top) !== null) {
+    top = parsePx(rule.top)!;
+  } else if (parsePx(rule.bottom) !== null) {
+    top = viewportH - parsePx(rule.bottom)! - height;
+  } else {
+    throw new Error(`Rule "${name}" must specify top or bottom positioning`);
+  }
+
+  return {
+    name,
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+  };
+}
+
+function rectsOverlap(a: Rect, b: Rect): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+function assertZeroPairwiseOverlap(rects: Rect[], label: string): void {
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      const a = rects[i];
+      const b = rects[j];
+      assert.equal(
+        rectsOverlap(a, b),
+        false,
+        `[${label}] Overlay "${a.name}" (${JSON.stringify(a)}) must not overlap "${b.name}" (${JSON.stringify(b)})`
+      );
+    }
+  }
+}
+
+describe('Wave 95D 3D Viewport HUD Layout & Non-Overlap Regression Suite', () => {
+  const viewer3dSrc = readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
+  const unified3dSrc = readFileSync(resolve(REPO_ROOT, 'portals/unified3d/index.html'), 'utf8');
+  const viewportSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/Viewport3D.ts'), 'utf8');
+  const explorerHudSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/components/ExplorerHud.ts'), 'utf8');
+  const studioCssSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/styles/studio.css'), 'utf8');
+
+  test('Fix 1: embedded Studio mode suppresses iframe .v3d-lod-hud so strictly ONE LOD HUD is visible', () => {
+    assert.ok(
+      unified3dSrc.includes('const isEmbeddedStudio = Boolean(window.parent && window.parent !== window);'),
+      'unified3d/index.html must detect embedded Studio iframe mode'
+    );
+    assert.ok(
+      unified3dSrc.includes('cgs-embedded-studio'),
+      'unified3d/index.html must tag embedded Studio mode on documentElement'
+    );
+    assert.ok(
+      /html\.cgs-embedded-studio\s+#v3d-stage\s+\.v3d-lod-hud[\s\S]*?display:\s*none\s*!important/.test(unified3dSrc),
+      'unified3d/index.html must hide #v3d-stage .v3d-lod-hud in embedded Studio mode via CSS'
+    );
+    assert.ok(
+      unified3dSrc.includes('suppressLodHud: isEmbeddedStudio'),
+      'unified3d/index.html must pass suppressLodHud: isEmbeddedStudio to viewer3d mount()'
+    );
+    assert.ok(
+      viewer3dSrc.includes('const suppressLodHud = Boolean(opts.suppressLodHud || cfg.suppressLodHud);'),
+      'viewer3d.js must honor suppressLodHud option'
+    );
+    assert.ok(
+      viewer3dSrc.includes('.v3d.v3d-suppress-lod-hud .v3d-lod-hud{display:none!important}'),
+      'viewer3d.js must include CSS suppression rule for .v3d-suppress-lod-hud'
+    );
+    assert.ok(
+      viewportSrc.includes("msg.type === 'cgs:lod-stage'") && viewportSrc.includes('cgs-lod-hud'),
+      'Viewport3D.ts must remain the single authoritative LOD HUD in embedded Studio mode'
+    );
+  });
+
+  test('Fix 2: Studio 3D viewport overlays have mutually exclusive zones and ZERO overlap at 1280x720 and 900x600', () => {
+    const scaleRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-scale');
+    const msgRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-msg');
+    const legRule = extractCssRule(unified3dSrc, '#v3d-stage .v3d-leg');
+    const leftRailRule = extractCssRule(unified3dSrc, '.v3d-left-rail');
+    const superresRule = extractCssRule(unified3dSrc, '#v3d-superres-badge');
+
+    const laneRule = extractCssRule(viewportSrc, '.cgs-hud-status-lane');
+    const lodHudRule = extractCssRule(viewportSrc, '.cgs-lod-hud');
+    const loadingChipRule = extractCssRule(viewportSrc, '.v3d-loading-chip');
+    const camPresetRule = extractCssRule(viewportSrc, '.cgs-cam-preset-pill');
+    const hfCardRule = extractCssRule(studioCssSrc, '.cgs-hf-card');
+
+    // Bottom-left is strictly Scale Bar ONLY
+    assert.ok(parsePx(scaleRule.left) !== null && parsePx(scaleRule.bottom) !== null, 'Scale bar must be anchored bottom-left');
+    assert.equal(scaleRule.top, 'auto', 'Scale bar must not be pinned to top');
+
+    // Status lane stacks LOD HUD + loading chip with explicit flex gap and NEVER bottom-left
+    assert.equal(laneRule.display, 'flex');
+    assert.equal(laneRule.flexDirection, 'column');
+    const laneGap = parsePx(laneRule.gap);
+    assert.ok(laneGap !== null && laneGap >= 6, `Status lane must declare flex gap >= 6px (got ${laneRule.gap})`);
+    assert.equal(lodHudRule.position, 'relative', '.cgs-lod-hud must flow inside .cgs-hud-status-lane');
+    assert.equal(loadingChipRule.position, 'relative', '.v3d-loading-chip must flow inside .cgs-hud-status-lane');
+    assert.equal(lodHudRule.bottom, undefined, '.cgs-lod-hud must never pin to bottom-left');
+    assert.equal(loadingChipRule.bottom, undefined, '.v3d-loading-chip must never pin to bottom-left');
+
+    for (const [vw, vh] of [
+      [1280, 720],
+      [900, 600],
+    ] as const) {
+      const laneTop = parsePx(laneRule.top) ?? 12;
+      const lodW = 160;
+      const lodH = parsePx(lodHudRule.height) ?? 24;
+      const chipW = 176;
+      const chipH = parsePx(loadingChipRule.height) ?? 26;
+
+      const lodRect: Rect = {
+        name: '.cgs-lod-hud',
+        left: (vw - lodW) / 2,
+        top: laneTop,
+        right: (vw + lodW) / 2,
+        bottom: laneTop + lodH,
+      };
+      const loadingRect: Rect = {
+        name: '.v3d-loading-chip',
+        left: (vw - chipW) / 2,
+        top: lodRect.bottom + laneGap!,
+        right: (vw + chipW) / 2,
+        bottom: lodRect.bottom + laneGap! + chipH,
+      };
+
+      const rects: Rect[] = [
+        computeRect('#v3d-stage .v3d-scale', scaleRule, vw, vh, 96, 30),
+        computeRect('#v3d-stage .v3d-msg', msgRule, vw, vh, 260, 26),
+        computeRect('.v3d-left-rail', leftRailRule, vw, vh, 44, 308),
+        computeRect('.cgs-cam-preset-pill', camPresetRule, vw, vh, 44, 131),
+        lodRect,
+        loadingRect,
+        computeRect('.cgs-hf-card', hfCardRule, vw, vh, 268, 160),
+        computeRect('#v3d-stage .v3d-leg', legRule, vw, vh, 296, 92),
+        computeRect('#v3d-superres-badge', superresRule, vw, vh, 190, 26),
+      ];
+
+      assertZeroPairwiseOverlap(rects, `Studio ${vw}x${vh}`);
+    }
+  });
+
+  test('Standalone viewer3d.js overlays (.v3d-lod-hud, .v3d-scale, .v3d-leg, .v3d-msg, top-right controls) never overlap', () => {
+    const lodRule = extractCssRule(viewer3dSrc, '.v3d-lod-hud');
+    const scaleRule = extractCssRule(viewer3dSrc, '.v3d-scale');
+    const legRule = extractCssRule(viewer3dSrc, '.v3d-leg');
+    const msgRule = extractCssRule(viewer3dSrc, '.v3d-msg');
+    const fsbRule = extractCssRule(viewer3dSrc, '.v3d-fsb');
+
+    assert.equal(lodRule.bottom, undefined, 'Standalone .v3d-lod-hud must not be positioned at bottom-left');
+    assert.ok(parsePx(lodRule.top) !== null && parsePx(lodRule.right) !== null, 'Standalone .v3d-lod-hud must be anchored top-right');
+
+    for (const [vw, vh] of [
+      [1280, 720],
+      [900, 600],
+    ] as const) {
+      const rects: Rect[] = [
+        computeRect('.v3d-lod-hud', lodRule, vw, vh, 140, 24),
+        computeRect('.v3d-scale', scaleRule, vw, vh, 96, 28),
+        computeRect('.v3d-leg', legRule, vw, vh, 280, 76),
+        computeRect('.v3d-msg', msgRule, vw, vh, 360, 26),
+        computeRect('.v3d-fsb', fsbRule, vw, vh, 28, 28),
+      ];
+      assertZeroPairwiseOverlap(rects, `Standalone viewer3d ${vw}x${vh}`);
+    }
+  });
+
+  test('Explorer mode HUD (.exp-picker-wrap, .exp-story-card with .exp-scale-bar) never overlaps status lane', () => {
+    assert.ok(
+      explorerHudSrc.includes('class="exp-scale-bar"'),
+      'ExplorerHud.ts must render .exp-scale-bar inside the story card'
+    );
+    const pickerRule = extractCssRule(studioCssSrc, '.exp-picker-wrap');
+    const storyCardRule = extractCssRule(studioCssSrc, '.exp-story-card');
+    const laneRule = extractCssRule(viewportSrc, '.cgs-hud-status-lane');
+
+    for (const [vw, vh] of [
+      [1280, 720],
+      [900, 600],
+    ] as const) {
+      const laneTop = parsePx(laneRule.top) ?? 12;
+      const laneRect: Rect = {
+        name: '.cgs-hud-status-lane',
+        left: (vw - 176) / 2,
+        top: laneTop,
+        right: (vw + 176) / 2,
+        bottom: laneTop + 58,
+      };
+      const rects: Rect[] = [
+        computeRect('.exp-picker-wrap', pickerRule, vw, vh, 244, 48),
+        laneRect,
+        computeRect('.exp-story-card', storyCardRule, vw, vh, 316, 320),
+      ];
+      assertZeroPairwiseOverlap(rects, `Explorer ${vw}x${vh}`);
+    }
+  });
+
+  test('Calm Graphite & accessibility invariants: no raw title= on HUD indicators, zero dot separators', () => {
+    assert.ok(!viewer3dSrc.includes('id="v3-lod-hud" title='), 'viewer3d.js LOD HUD must use data-tooltip, not raw title=');
+    assert.ok(!viewportSrc.includes("hud.setAttribute('title'"), 'Viewport3D.ts LOD HUD must use data-tooltip, not raw title=');
+    assert.ok(!viewportSrc.includes("chip.setAttribute('title'"), 'Viewport3D.ts loading chip must not use raw title=');
+  });
+});

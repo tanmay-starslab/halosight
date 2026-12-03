@@ -38,28 +38,43 @@ function ensureLodHudStyles(): void {
   const style = document.createElement('style');
   style.id = LOD_HUD_STYLE_ID;
   style.textContent = `
-.cgs-lod-hud {
+.cgs-hud-status-lane {
   position: absolute;
-  left: 14px;
-  top: 14px;
-  z-index: 16;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 17;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: min(320px, calc(100% - 620px));
+  pointer-events: none;
+}
+.cgs-lod-hud {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   height: 24px;
   padding: 0 10px;
-  border-radius: var(--radius-pill, 999px);
-  background: var(--bg-glass-strong, rgba(16, 20, 28, 0.78));
+  border-radius: 8px;
+  background: var(--bg-glass-strong, rgba(16, 20, 28, 0.84));
   backdrop-filter: var(--glass-blur, blur(10px));
   -webkit-backdrop-filter: var(--glass-blur, blur(10px));
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
-  color: var(--text-secondary, rgba(226, 232, 240, 0.88));
+  color: var(--text-primary, rgba(236, 240, 246, 0.92));
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.01em;
   pointer-events: auto;
   transition: opacity 280ms ease, border-color 180ms ease;
+}
+[data-theme="light"] .cgs-lod-hud {
+  background: rgba(250, 250, 248, 0.92);
+  border-color: rgba(24, 24, 27, 0.14);
+  color: #18181b;
 }
 .cgs-lod-hud[hidden] {
   display: none !important;
@@ -501,26 +516,26 @@ function ensureCameraPresetStyles(): void {
   transition: opacity 180ms ease;
 }
 .v3d-loading-chip {
-  position: absolute;
-  left: 12px;
-  bottom: 52px;
-  z-index: 16;
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   height: 26px;
   padding: 0 10px;
-  border-radius: 999px;
-  background: rgba(14, 14, 17, 0.84);
+  border-radius: 8px;
+  background: var(--bg-glass-strong, rgba(14, 14, 17, 0.86));
   backdrop-filter: blur(16px) saturate(150%);
   -webkit-backdrop-filter: blur(16px) saturate(150%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #e4e4e7;
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  color: var(--text-primary, #e4e4e7);
   font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 500;
   pointer-events: none;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+}
+.v3d-loading-chip[hidden] {
+  display: none !important;
 }
 [data-theme="light"] .v3d-loading-chip {
   background: rgba(250, 250, 248, 0.90);
@@ -604,6 +619,7 @@ export class Viewport3D {
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
+  private hudStatusLaneEl: HTMLElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
   private lodHudEl: HTMLElement | null = null;
   private lodHudLabelEl: HTMLElement | null = null;
@@ -1126,6 +1142,18 @@ export class Viewport3D {
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
 
+  private ensureHudStatusLane(): HTMLElement {
+    ensureLodHudStyles();
+    if (!this.hudStatusLaneEl) {
+      const lane = document.createElement('div');
+      lane.className = 'cgs-hud-status-lane';
+      lane.setAttribute('data-hud-status-lane', '');
+      this.el.appendChild(lane);
+      this.hudStatusLaneEl = lane;
+    }
+    return this.hudStatusLaneEl;
+  }
+
   private showStaleLoadingState(label: string, frameDataUrl: string | null): void {
     if (frameDataUrl) {
       if (!this.staleFrameEl) {
@@ -1149,7 +1177,7 @@ export class Viewport3D {
       chip.setAttribute('data-v3d-loading-chip', '');
       chip.innerHTML = `<span class="v3d-loading-dot" aria-hidden="true"></span><span data-slot="v3d-loading-text">Loading 3D volume…</span>`;
       this.loadingChipEl = chip;
-      this.el.appendChild(chip);
+      this.ensureHudStatusLane().appendChild(chip);
     }
     const txt = this.loadingChipEl.querySelector('[data-slot="v3d-loading-text"]');
     if (txt) txt.textContent = label;
@@ -1990,7 +2018,7 @@ export class Viewport3D {
       bar.appendChild(fill);
 
       hud.append(dot, lbl, bar);
-      this.el.appendChild(hud);
+      this.ensureHudStatusLane().prepend(hud);
       this.lodHudEl = hud;
       this.lodHudLabelEl = lbl;
       this.lodHudBarFillEl = fill;
@@ -2465,6 +2493,8 @@ export class Viewport3D {
     this.lodHudEl = null;
     this.lodHudLabelEl = null;
     this.lodHudBarFillEl = null;
+    this.hudStatusLaneEl?.remove();
+    this.hudStatusLaneEl = null;
     for (const resolve of this.readyWaiters) {
       resolve(false);
     }

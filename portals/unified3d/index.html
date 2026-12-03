@@ -124,11 +124,11 @@
     --s-panel: #fafaf8;
     --lib-line: #52525b;
   }
-  /* Always keep scale bar at top-left above the vertical left tool rail */
+  /* Bottom-left: scale bar ONLY, unobstructed with clear margins from bottom edge and left rail */
   #v3d-stage .v3d-scale {
-    left: 12px !important;
-    top: 12px !important;
-    bottom: auto !important;
+    left: 14px !important;
+    bottom: 14px !important;
+    top: auto !important;
     right: auto !important;
     transform: none !important;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
@@ -136,12 +136,17 @@
     font-variant-numeric: tabular-nums;
     z-index: 8;
   }
-  /* Status / LOD progress pill sits cleanly to the right of the top-left scale bar */
+  /* Embedded Studio mode suppresses iframe .v3d-lod-hud so strictly ONE LOD indicator (.cgs-lod-hud) is shown */
+  html.cgs-embedded-studio #v3d-stage .v3d-lod-hud,
+  [data-ui-mode="explorer"] #v3d-stage .v3d-lod-hud {
+    display: none !important;
+  }
+  /* Transient status / warning message sits cleanly at top-left, clearing left rail (top: 52px) and top-center status lane */
   #v3d-stage .v3d-msg {
-    left: 128px !important;
+    left: 14px !important;
     top: 12px !important;
     right: auto !important;
-    max-width: min(440px, calc(100% - 296px)) !important;
+    max-width: min(320px, calc(100% - 580px)) !important;
     white-space: nowrap !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
@@ -1602,7 +1607,8 @@
   }
   #v3d-superres-badge {
     position: absolute;
-    top: 12px;
+    bottom: 14px;
+    top: auto;
     left: 50%;
     transform: translateX(-50%);
     z-index: 11;
@@ -9021,10 +9027,15 @@ window.addEventListener("beforeunload", disposeStage);
 
 app.loadHostedCatalog().finally(() => {
   if (cancelled) return;
+  const isEmbeddedStudio = Boolean(window.parent && window.parent !== window);
+  if (isEmbeddedStudio) {
+    document.documentElement.classList.add("cgs-embedded-studio");
+  }
   mount(root, app, {
     controls,
     viz: app.config.viz,
     species: qs.get("species") || "nH",
+    suppressLodHud: isEmbeddedStudio,
   }).then((v) => {
     if (cancelled) {
       try { v?.dispose?.(); } catch { /* ignore */ }
