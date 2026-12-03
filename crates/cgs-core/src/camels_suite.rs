@@ -427,6 +427,80 @@ fn resolve_params(req: &CamelsAnalyzeRequest) -> CamelsParamsResolved {
     }
 }
 
+/// Suite-invariant cosmology, halo-mass, and feedback terms hoisted once across all 3 suites.
+#[derive(Debug, Clone, Copy)]
+struct SharedSuiteTerms {
+    s_sn: f64,
+    s_agn: f64,
+    z_over_1pz: f64,
+    w_sn: f64,
+    w_agn: f64,
+    mass_cosmo_z_term: f64,
+    cosmo_scale: f64,
+    ovi_base: f64,
+    mgii_base: f64,
+    civ_base: f64,
+    pk_amp_scale: f64,
+    pk_cool_scale: f64,
+    k0_fb_exp: f64,
+    c500_fb_exp: f64,
+    x_ej_exp: f64,
+}
+
+impl SharedSuiteTerms {
+    fn new(p: &CamelsParamsResolved) -> Self {
+        let s_sn = p.a_sn1.ln() + 0.55 * p.a_sn2.ln();
+        let s_agn = p.a_agn1.ln() + 0.65 * p.a_agn2.ln();
+        let z_over_1pz = p.z / (1.0 + p.z);
+
+        // Smooth mass weighting: SN dominates below 10^12 M_sun, AGN above 10^12 M_sun.
+        let w_sn = 0.12 + 0.88 * sigmoid(-1.5 * (p.log10_m_halo - 12.1));
+        let w_agn = 0.12 + 0.88 * sigmoid(1.7 * (p.log10_m_halo - 11.9));
+
+        let mass_well_term = -0.35 * ((p.log10_m_halo - 12.2).powi(2) / 3.2).min(1.6) + 0.25;
+        let cosmo_z_term = -0.30 * (p.sigma_8 - 0.80) - 0.22 * z_over_1pz;
+
+        // (omega_m / 0.30)^0.25 = sqrt(sqrt(omega_m / 0.30))
+        let sigma8_over_08 = p.sigma_8 / 0.80;
+        let cosmo_scale = (p.omega_m / 0.30).sqrt().sqrt() * sigma8_over_08.powf(0.40);
+
+        let ovi_mass = (-0.5 * ((p.log10_m_halo - 12.1) / 0.85).powi(2)).exp();
+        let ovi_z = 1.0 + 0.10 * z_over_1pz;
+        let ovi_base = 0.92 * ovi_mass * ovi_z * (-0.06 * s_agn.max(0.0)).exp();
+
+        let mgii_mass = (-0.5 * ((p.log10_m_halo - 11.7) / 0.95).powi(2)).exp();
+        let mgii_z = 1.0 + 0.18 * z_over_1pz;
+        let mgii_base = 0.88 * mgii_mass * mgii_z * (-0.05 * s_sn.max(0.0)).exp();
+
+        let civ_mass = (-0.5 * ((p.log10_m_halo - 11.85) / 0.95).powi(2)).exp();
+        let civ_z = 1.0 + 0.22 * z_over_1pz;
+        let civ_base = 0.90 * civ_mass * civ_z;
+
+        const FB_FID: f64 = CAMELS_OMEGA_B / 0.30;
+        let cosmo_fb_scale = (p.f_b_cosmic / FB_FID).powf(0.85);
+        let sigma8_scale = 1.0 / sigma8_over_08.sqrt().sqrt();
+        let z_scale = (1.0 + p.z).powf(-0.55);
+
+        Self {
+            s_sn,
+            s_agn,
+            z_over_1pz,
+            w_sn,
+            w_agn,
+            mass_cosmo_z_term: mass_well_term + cosmo_z_term,
+            cosmo_scale,
+            ovi_base,
+            mgii_base,
+            civ_base,
+            pk_amp_scale: cosmo_fb_scale * sigma8_scale * z_scale,
+            pk_cool_scale: (-0.30 * s_agn - 0.25 * s_sn).exp().clamp(0.15, 2.2) * z_scale,
+            k0_fb_exp: (-0.18 * s_agn - 0.08 * s_sn).exp(),
+            c500_fb_exp: (-0.08 * s_agn - 0.04 * s_sn).exp(),
+            x_ej_exp: (0.14 * w_sn * s_sn + 0.20 * w_agn * s_agn - 0.08 * z_over_1pz).exp(),
+        }
+    }
+}
+
 /// Precomputed suite- and parameter-invariant coefficients hoisted out of radial and $P(k)$ loops.
 #[derive(Debug, Clone, Copy)]
 struct SuiteEvalContext {
@@ -453,53 +527,18 @@ struct SuiteEvalContext {
 }
 
 impl SuiteEvalContext {
-    fn new(cal: SuiteCalibration, p: &CamelsParamsResolved) -> Self {
-        let s_sn = p.a_sn1.ln() + 0.55 * p.a_sn2.ln();
-        let s_agn = p.a_agn1.ln() + 0.65 * p.a_agn2.ln();
-        let z_over_1pz = p.z / (1.0 + p.z);
-
-        // Smooth mass weighting: SN dominates below 10^12 M_sun, AGN above 10^12 M_sun.
-        let w_sn = 0.12 + 0.88 * sigmoid(-1.5 * (p.log10_m_halo - 12.1));
-        let w_agn = 0.12 + 0.88 * sigmoid(1.7 * (p.log10_m_halo - 11.9));
-
-        let mass_well_term = -0.35 * ((p.log10_m_halo - 12.2).powi(2) / 3.2).min(1.6) + 0.25;
-        let cosmo_z_term = -0.30 * (p.sigma_8 - 0.80) - 0.22 * z_over_1pz;
-
+    fn new(cal: SuiteCalibration, p: &CamelsParamsResolved, sh: &SharedSuiteTerms) -> Self {
+        let _ = sh.z_over_1pz;
         let ej_logit = cal.ej_logit_base
-            + mass_well_term
-            + cosmo_z_term
-            + cal.ej_sn_coeff * w_sn * s_sn
-            + cal.ej_agn_coeff * w_agn * s_agn;
+            + sh.mass_cosmo_z_term
+            + cal.ej_sn_coeff * sh.w_sn * sh.s_sn
+            + cal.ej_agn_coeff * sh.w_agn * sh.s_agn;
         let d_ej = 0.06 + 0.88 * sigmoid(ej_logit);
 
-        let x_ej = (cal.x_ej_base
-            * (0.14 * w_sn * s_sn + 0.20 * w_agn * s_agn - 0.08 * z_over_1pz).exp())
-        .clamp(0.25, 2.20);
+        let x_ej = (cal.x_ej_base * sh.x_ej_exp).clamp(0.25, 2.20);
+        let c500_eff = (cal.gnfw_c500 * sh.c500_fb_exp).clamp(0.65, 2.60);
 
-        let c500_eff = (cal.gnfw_c500 * (-0.08 * s_agn - 0.04 * s_sn).exp()).clamp(0.65, 2.60);
-        // (omega_m / 0.30)^0.25 = sqrt(sqrt(omega_m / 0.30))
-        let cosmo_scale = (p.omega_m / 0.30).sqrt().sqrt() * (p.sigma_8 / 0.80).powf(0.40);
-
-        let ovi_mass = (-0.5 * ((p.log10_m_halo - 12.1) / 0.85).powi(2)).exp();
-        let ovi_z = 1.0 + 0.10 * z_over_1pz;
-        let ovi_prefactor =
-            0.92 * cal.ovi_scale * ovi_mass * ovi_z * (-0.06 * s_agn.max(0.0)).exp();
-
-        let mgii_mass = (-0.5 * ((p.log10_m_halo - 11.7) / 0.95).powi(2)).exp();
-        let mgii_z = 1.0 + 0.18 * z_over_1pz;
-        let mgii_prefactor =
-            0.88 * cal.mgii_scale * mgii_mass * mgii_z * (-0.05 * s_sn.max(0.0)).exp();
-
-        let civ_mass = (-0.5 * ((p.log10_m_halo - 11.85) / 0.95).powi(2)).exp();
-        let civ_z = 1.0 + 0.22 * z_over_1pz;
-        let civ_prefactor = 0.90 * cal.civ_scale * civ_mass * civ_z;
-
-        const FB_FID: f64 = CAMELS_OMEGA_B / 0.30;
-        let cosmo_fb_scale = (p.f_b_cosmic / FB_FID).powf(0.85);
-        let sigma8_scale = 1.0 / (p.sigma_8 / 0.80).sqrt().sqrt();
-        let z_scale = (1.0 + p.z).powf(-0.55);
-
-        let raw_amp = cal.pk_sup_base + cal.pk_sn_coeff * s_sn + cal.pk_agn_coeff * s_agn;
+        let raw_amp = cal.pk_sup_base + cal.pk_sn_coeff * sh.s_sn + cal.pk_agn_coeff * sh.s_agn;
         let x_sp = raw_amp / 0.12;
         let softplus = if x_sp > 0.0 {
             x_sp + (-x_sp).exp().ln_1p()
@@ -507,24 +546,23 @@ impl SuiteEvalContext {
             x_sp.exp().ln_1p()
         };
         let softplus_amp = 0.02 + 0.12 * softplus;
-        let a_sup = (softplus_amp * cosmo_fb_scale * sigma8_scale * z_scale).min(0.68);
-        let k0_eff = (cal.pk_k0_hmpc * (-0.18 * s_agn - 0.08 * s_sn).exp()).clamp(0.35, 4.50);
-        let cool_amp =
-            cal.pk_cool_amp * (-0.30 * s_agn - 0.25 * s_sn).exp().clamp(0.15, 2.2) * z_scale;
+        let a_sup = (softplus_amp * sh.pk_amp_scale).min(0.68);
+        let k0_eff = (cal.pk_k0_hmpc * sh.k0_fb_exp).clamp(0.35, 4.50);
+        let cool_amp = cal.pk_cool_amp * sh.pk_cool_scale;
 
         Self {
             d_ej,
             inv_x_ej: 1.0 / x_ej,
             gamma_ej: cal.gamma_ej,
             c500_eff,
-            gnfw_p0_cosmo: cal.gnfw_p0 * cosmo_scale,
+            gnfw_p0_cosmo: cal.gnfw_p0 * sh.cosmo_scale,
             gnfw_gamma: cal.gnfw_gamma,
             gnfw_alpha: cal.gnfw_alpha,
             gnfw_beta_exp: (cal.gnfw_beta - cal.gnfw_gamma) / cal.gnfw_alpha,
             p200c_kev_cm3: p.p200c_kev_cm3,
-            ovi_prefactor,
-            mgii_prefactor,
-            civ_prefactor,
+            ovi_prefactor: cal.ovi_scale * sh.ovi_base,
+            mgii_prefactor: cal.mgii_scale * sh.mgii_base,
+            civ_prefactor: cal.civ_scale * sh.civ_base,
             a_sup,
             inv_k0_eff: 1.0 / k0_eff,
             inv_pk_kcool: 1.0 / cal.pk_kcool_hmpc,
@@ -539,31 +577,31 @@ impl SuiteEvalContext {
     }
 
     #[inline]
-    fn eval_pressure_profile(&self, x: f64, f_b_ratio: f64) -> (f64, f64) {
+    fn eval_pressure_profile_with_fb_pow(&self, x: f64, fb_pow_130: f64) -> (f64, f64) {
         let u = (self.c500_eff * x).max(1e-3);
         let denom = u.powf(self.gnfw_gamma)
             * (1.0 + u.powf(self.gnfw_alpha)).powf(self.gnfw_beta_exp);
-        let p_over_p200 = ((self.gnfw_p0_cosmo / denom) * f_b_ratio.powf(1.30)).max(1e-12);
+        let p_over_p200 = ((self.gnfw_p0_cosmo / denom) * fb_pow_130).max(1e-12);
         let p_kev_cm3 = p_over_p200 * self.p200c_kev_cm3;
         (p_over_p200, p_kev_cm3)
     }
 
     #[inline]
-    fn eval_covering_fractions(&self, x: f64, f_b_ratio: f64) -> (f64, f64, f64) {
-        const INV_082: f64 = 1.0 / 0.82;
-        const INV_048: f64 = 1.0 / 0.48;
-        const INV_068: f64 = 1.0 / 0.68;
+    fn eval_pressure_profile(&self, x: f64, f_b_ratio: f64) -> (f64, f64) {
+        self.eval_pressure_profile_with_fb_pow(x, f_b_ratio.powf(1.30))
+    }
 
-        let ovi_radial = 1.0 / (1.0 + (x * INV_082).powf(2.1));
-        let fc_ovi = (self.ovi_prefactor * ovi_radial * f_b_ratio.powf(0.85)).clamp(0.0, 0.99);
-
-        let mgii_radial = 1.0 / (1.0 + (x * INV_048).powf(2.4));
-        let fc_mgii = (self.mgii_prefactor * mgii_radial * f_b_ratio.powf(0.95)).clamp(0.0, 0.99);
-
-        let x_civ = x * INV_068;
-        let civ_radial = 1.0 / (1.0 + x_civ * x_civ);
-        let fc_civ = (self.civ_prefactor * civ_radial * f_b_ratio.powf(0.80)).clamp(0.0, 0.99);
-
+    #[inline]
+    fn eval_covering_fractions_from_radials(
+        &self,
+        ovi_radial: f64,
+        mgii_radial: f64,
+        civ_radial: f64,
+        ln_fb: f64,
+    ) -> (f64, f64, f64) {
+        let fc_ovi = (self.ovi_prefactor * ovi_radial * (0.85 * ln_fb).exp()).clamp(0.0, 0.99);
+        let fc_mgii = (self.mgii_prefactor * mgii_radial * (0.95 * ln_fb).exp()).clamp(0.0, 0.99);
+        let fc_civ = (self.civ_prefactor * civ_radial * (0.80 * ln_fb).exp()).clamp(0.0, 0.99);
         (fc_ovi, fc_mgii, fc_civ)
     }
 
@@ -584,7 +622,13 @@ impl SuiteEvalContext {
 
 /// Run the full multi-suite CAMELS analysis for IllustrisTNG, SIMBA, and Astrid.
 pub fn analyze_camels_suite(req: &CamelsAnalyzeRequest) -> CamelsAnalyzeResult {
+    const INV_082: f64 = 1.0 / 0.82;
+    const INV_048: f64 = 1.0 / 0.48;
+    const INV_068: f64 = 1.0 / 0.68;
+    const INV_18: f64 = 1.0 / 18.0;
+
     let params = resolve_params(req);
+    let shared = SharedSuiteTerms::new(&params);
     let n_radial = req.n_radial.clamp(16, 96);
     let n_k = req.n_k.clamp(24, 128);
 
@@ -596,20 +640,74 @@ pub fn analyze_camels_suite(req: &CamelsAnalyzeRequest) -> CamelsAnalyzeResult {
     let dlog_r = (log_r_max - log_r_min) / (n_radial - 1) as f64;
     let dlog_k = (log_k_max - log_k_min) / (n_k - 1) as f64;
 
+    // Precompute suite-invariant radial coordinates and covering-fraction radial kernels once.
+    let mut radial_grid = Vec::with_capacity(n_radial);
+    let step_r = dlog_r.exp();
+    let step_r_21 = (2.1 * dlog_r).exp();
+    let step_r_24 = (2.4 * dlog_r).exp();
+    let mut x_cur = 0.05_f64;
+    let mut x_ovi_pow = (0.05_f64 * INV_082).powf(2.1);
+    let mut x_mgii_pow = (0.05_f64 * INV_048).powf(2.4);
+    for _ in 0..n_radial {
+        let ovi_radial = 1.0 / (1.0 + x_ovi_pow);
+        let mgii_radial = 1.0 / (1.0 + x_mgii_pow);
+        let x_civ = x_cur * INV_068;
+        let civ_radial = 1.0 / (1.0 + x_civ * x_civ);
+        radial_grid.push((x_cur, x_cur * params.r200c_kpc, ovi_radial, mgii_radial, civ_radial));
+        x_cur *= step_r;
+        x_ovi_pow *= step_r_21;
+        x_mgii_pow *= step_r_24;
+    }
+
+    // Precompute suite-invariant k grid and cooling-enhancement shape once.
+    let mut pk_grid = Vec::with_capacity(n_k);
+    let step_k = dlog_k.exp();
+    let step_k_185 = (1.85 * dlog_k).exp();
+    let step_k_165 = (1.65 * dlog_k).exp();
+    let step_k_22 = (2.2 * dlog_k).exp();
+    let mut k_cur = 0.05_f64;
+    let mut k_cool_pow = (0.05_f64 * INV_18).powf(2.2);
+    for _ in 0..n_k {
+        let cool_shape = k_cool_pow / (1.0 + k_cool_pow);
+        pk_grid.push((k_cur, cool_shape));
+        k_cur *= step_k;
+        k_cool_pow *= step_k_22;
+    }
+
+    // Precompute suite-invariant 32-point aperture quadrature nodes & radial kernels once.
+    const N_AP: usize = 32;
+    let dx_ap = 0.95 / N_AP as f64;
+    let mut ap_grid = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); N_AP];
+    let mut w_sum = 0.0;
+    for (j, slot) in ap_grid.iter_mut().enumerate() {
+        let x = 0.05 + (j as f64 + 0.5) * dx_ap;
+        let ovi_radial = 1.0 / (1.0 + (x * INV_082).powf(2.1));
+        let mgii_radial = 1.0 / (1.0 + (x * INV_048).powf(2.4));
+        let x_civ = x * INV_068;
+        let civ_radial = 1.0 / (1.0 + x_civ * x_civ);
+        w_sum += x;
+        *slot = (x, ovi_radial, mgii_radial, civ_radial);
+    }
+    let inv_w_sum = 1.0 / w_sum;
+
     let mut suites = Vec::with_capacity(3);
     for suite in CamelsSuite::all() {
         let cal = calibration_for(suite);
-        let ctx = SuiteEvalContext::new(cal, &params);
+        let ctx = SuiteEvalContext::new(cal, &params, &shared);
 
         let mut radial_profile = Vec::with_capacity(n_radial);
-        for i in 0..n_radial {
-            let x = (log_r_min + (i as f64) * dlog_r).exp();
-            let f_b = ctx.eval_baryon_retention(x);
-            let (p_over_p200, p_kev) = ctx.eval_pressure_profile(x, f_b);
-            let (fc_ovi, fc_mgii, fc_civ) = ctx.eval_covering_fractions(x, f_b);
+        let step_x_gamma = (ctx.gamma_ej * dlog_r).exp();
+        let mut x_ej_pow = (0.05_f64 * ctx.inv_x_ej).powf(ctx.gamma_ej);
+        for &(x, r_kpc, ovi_radial, mgii_radial, civ_radial) in &radial_grid {
+            let f_b = (1.0 - ctx.d_ej / (1.0 + x_ej_pow)).clamp(0.03, 1.05);
+            let ln_fb = f_b.ln();
+            let (p_over_p200, p_kev) =
+                ctx.eval_pressure_profile_with_fb_pow(x, (1.30 * ln_fb).exp());
+            let (fc_ovi, fc_mgii, fc_civ) =
+                ctx.eval_covering_fractions_from_radials(ovi_radial, mgii_radial, civ_radial, ln_fb);
             radial_profile.push(CamelsRadialPoint {
                 r_over_r200: x,
-                r_kpc: x * params.r200c_kpc,
+                r_kpc,
                 f_b_over_fb_cosmic: f_b,
                 p_th_kev_cm3: p_kev,
                 p_th_over_p200: p_over_p200,
@@ -617,14 +715,20 @@ pub fn analyze_camels_suite(req: &CamelsAnalyzeRequest) -> CamelsAnalyzeResult {
                 fc_mgii,
                 fc_civ,
             });
+            x_ej_pow *= step_x_gamma;
         }
 
         let mut pk_suppression = Vec::with_capacity(n_k);
         let mut pk_ratio_min = f64::INFINITY;
         let mut k_pk_min_hmpc = 1.0;
-        for i in 0..n_k {
-            let k = (log_k_min + (i as f64) * dlog_k).exp();
-            let ratio = ctx.eval_pk_suppression(k);
+        let mut k_sup_pow = (0.05_f64 * ctx.inv_k0_eff).powf(1.85);
+        let mut k_roll_pow = (0.05_f64 * ctx.inv_pk_kcool).powf(1.65);
+        for &(k, cool_shape) in &pk_grid {
+            let suppression_shape = k_sup_pow / (1.0 + k_sup_pow);
+            let high_k_rolloff = 1.0 / (1.0 + k_roll_pow);
+            let ratio =
+                (1.0 - ctx.a_sup * suppression_shape * high_k_rolloff + ctx.cool_amp * cool_shape)
+                    .clamp(0.20, 1.35);
             if ratio < pk_ratio_min {
                 pk_ratio_min = ratio;
                 k_pk_min_hmpc = k;
@@ -633,26 +737,23 @@ pub fn analyze_camels_suite(req: &CamelsAnalyzeRequest) -> CamelsAnalyzeResult {
                 k_hmpc: k,
                 pk_ratio: ratio,
             });
+            k_sup_pow *= step_k_185;
+            k_roll_pow *= step_k_165;
         }
 
         // Area-weighted aperture covering fractions within R_200c (x in [0.05, 1.0])
-        let n_ap = 32usize;
-        let dx_ap = 0.95 / n_ap as f64;
-        let mut w_sum = 0.0;
         let mut ovi_sum = 0.0;
         let mut mgii_sum = 0.0;
         let mut civ_sum = 0.0;
-        for j in 0..n_ap {
-            let x = 0.05 + (j as f64 + 0.5) * dx_ap;
-            let w = x; // 2*pi*x dx
+        for &(x, ovi_radial, mgii_radial, civ_radial) in &ap_grid {
             let f_b = ctx.eval_baryon_retention(x);
-            let (fc_ovi, fc_mgii, fc_civ) = ctx.eval_covering_fractions(x, f_b);
-            w_sum += w;
-            ovi_sum += w * fc_ovi;
-            mgii_sum += w * fc_mgii;
-            civ_sum += w * fc_civ;
+            let ln_fb = f_b.ln();
+            let (fc_ovi, fc_mgii, fc_civ) =
+                ctx.eval_covering_fractions_from_radials(ovi_radial, mgii_radial, civ_radial, ln_fb);
+            ovi_sum += x * fc_ovi;
+            mgii_sum += x * fc_mgii;
+            civ_sum += x * fc_civ;
         }
-        let inv_w_sum = 1.0 / w_sum;
 
         let f_b_at_025_r200 = ctx.eval_baryon_retention(0.25);
         let f_b_at_r200 = ctx.eval_baryon_retention(1.0);
@@ -1057,6 +1158,70 @@ mod tests {
                 let civ_ref = (0.90 * cal.civ_scale * civ_mass * civ_radial * fb_ref.powf(0.80) * civ_z)
                     .clamp(0.0, 0.99);
                 assert!((pt.fc_civ - civ_ref).abs() <= 1.0e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave108e_camels_batch64_golden_parity() {
+        let req = CamelsAnalyzeRequest {
+            omega_m: 0.28,
+            sigma_8: 0.84,
+            a_sn1: 1.6,
+            a_sn2: 1.25,
+            a_agn1: 2.1,
+            a_agn2: 0.85,
+            log10_m_halo: 12.8,
+            z: 0.65,
+            n_radial: 64,
+            n_k: 96,
+            ..Default::default()
+        };
+        let res = analyze_camels_suite(&req);
+        let p = &res.params;
+        let sh = SharedSuiteTerms::new(p);
+
+        for (idx, suite) in CamelsSuite::all().into_iter().enumerate() {
+            let cal = calibration_for(suite);
+            let ctx = SuiteEvalContext::new(cal, p, &sh);
+            let s = &res.suites[idx];
+
+            for pt in &s.radial_profile {
+                let x = pt.r_over_r200;
+                let fb_ref = ctx.eval_baryon_retention(x);
+                assert!(
+                    (pt.f_b_over_fb_cosmic - fb_ref).abs() / fb_ref <= 1e-12,
+                    "suite {:?} fb parity drift at x={x}",
+                    suite
+                );
+                let (p200_ref, pkev_ref) = ctx.eval_pressure_profile(x, fb_ref);
+                assert!(
+                    (pt.p_th_over_p200 - p200_ref).abs() / p200_ref <= 1e-12,
+                    "suite {:?} p200 parity drift at x={x}",
+                    suite
+                );
+                assert!(
+                    (pt.p_th_kev_cm3 - pkev_ref).abs() / pkev_ref <= 1e-12,
+                    "suite {:?} pkev parity drift at x={x}",
+                    suite
+                );
+                let ovi_ref = (ctx.ovi_prefactor / (1.0 + (x / 0.82).powf(2.1)) * fb_ref.powf(0.85))
+                    .clamp(0.0, 0.99);
+                let mgii_ref = (ctx.mgii_prefactor / (1.0 + (x / 0.48).powf(2.4))
+                    * fb_ref.powf(0.95))
+                .clamp(0.0, 0.99);
+                assert!((pt.fc_ovi - ovi_ref).abs() <= 1e-12);
+                assert!((pt.fc_mgii - mgii_ref).abs() <= 1e-12);
+            }
+
+            for pk in &s.pk_suppression {
+                let ref_ratio = ctx.eval_pk_suppression(pk.k_hmpc);
+                assert!(
+                    (pk.pk_ratio - ref_ratio).abs() / ref_ratio <= 1e-12,
+                    "suite {:?} pk_ratio parity drift at k={}",
+                    suite,
+                    pk.k_hmpc
+                );
             }
         }
     }

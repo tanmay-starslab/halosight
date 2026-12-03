@@ -36,6 +36,16 @@ const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
 const Z_SOLAR_MASS_FRAC: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
+const INV_8PI: f64 = 1.0 / (8.0 * std::f64::consts::PI);
+const COMPTON_Y_PREF: f64 = K_B_ERG * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM;
+const TCOOL_PREF: f64 = (1.5 * 2.25 * K_B_ERG) / GYR_TO_S;
+const CS_SQ_HOT_KMS2: f64 = ((5.0 / 3.0) * K_B_ERG / (0.60 * PROTON_MASS_G)) * 1.0e-10;
+const CS_SQ_COOL_KMS2: f64 = ((5.0 / 3.0) * K_B_ERG / (1.22 * PROTON_MASS_G)) * 1.0e-10;
+const VOL_KPC3_PER_MSUN_PER_NH: f64 =
+    (MSUN_G * HYDROGEN_MASS_FRAC) / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
+const H_GAS_VOL_SCALE: f64 = 3.0 / (4.0 * std::f64::consts::PI);
+const SFR_PREF: f64 =
+    ((PROTON_MASS_G / HYDROGEN_MASS_FRAC) * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G) / 2.1e9;
 
 /// Concentric nested half-width fractions for 5-level `raymarch.js` (`tng50-viz/2`) rendering:
 /// For `H = 400 kpc`: `L0 = 400`, `L1 = 100`, `L2 = 25`, `L3 = 6.25`, `L4 = 1.5 kpc`.
@@ -109,10 +119,6 @@ impl VolumeField {
     pub fn from_name(name: &str) -> Option<Self> {
         let trimmed = name.trim();
         let lower = trimmed.to_ascii_lowercase();
-        let compact: String = lower
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '_' | '-'))
-            .collect();
         match lower.as_str() {
             "nh" | "log_nh" | "density" => Some(Self::NH),
             "t" | "temp" | "temperature" | "log_t" => Some(Self::T),
@@ -140,6 +146,10 @@ impl VolumeField {
                 {
                     return line_index_by_id(line_str).map(Self::SbLine);
                 }
+                let compact: String = lower
+                    .chars()
+                    .filter(|c| !matches!(c, ' ' | '_' | '-'))
+                    .collect();
                 match compact.as_str() {
                     "hi" => Some(Self::Ion(IonId::HI)),
                     "oi" => Some(Self::Ion(IonId::OI)),
@@ -304,19 +314,23 @@ impl VolumeCube {
 /// Radiative cooling function $\Lambda(T, Z)$ [erg cm^3 s^-1] (Sutherland & Dopita 1993 / Wiersma+09 fit).
 #[inline]
 pub fn cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
+    const INV_028: f64 = 1.0 / 0.28;
+    const INV_035: f64 = 1.0 / 0.35;
+    const INV_055: f64 = 1.0 / 0.55;
+    const INV_045: f64 = 1.0 / 0.45;
+
     let t = temp_k.max(100.0);
     let log_t = t.log10();
     let z = z_zsun.clamp(1e-4, 10.0);
 
-    let lambda_prim = 1e-23
-        * (2.5 * (-((log_t - 4.25) / 0.28).powi(2)).exp()
-            + 0.35 * (-((log_t - 4.95) / 0.35).powi(2)).exp())
-        + 1.4e-27 * t.sqrt();
+    let d1 = (log_t - 4.25) * INV_028;
+    let d2 = (log_t - 4.95) * INV_035;
+    let lambda_prim =
+        1e-23 * (2.5 * (-d1 * d1).exp() + 0.35 * (-d2 * d2).exp()) + 1.4e-27 * t.sqrt();
 
-    let lambda_metal = z
-        * 1e-22
-        * (4.2 * (-((log_t - 5.30) / 0.55).powi(2)).exp()
-            + 0.65 * (-((log_t - 6.35) / 0.45).powi(2)).exp());
+    let d3 = (log_t - 5.30) * INV_055;
+    let d4 = (log_t - 6.35) * INV_045;
+    let lambda_metal = z * 1e-22 * (4.2 * (-d3 * d3).exp() + 0.65 * (-d4 * d4).exp());
 
     (lambda_prim + lambda_metal).max(1e-28)
 }
@@ -351,22 +365,26 @@ pub fn evaluate_cell_field(
             let x_e = if t > 1.2e4 {
                 1.16
             } else {
-                0.05 + 1.11 * (t / 1.2e4).powi(2)
+                let u = t * (1.0 / 1.2e4);
+                0.05 + 1.11 * u * u
             };
             let ne = (nh * x_e).max(1e-12);
-            let k_kev_cm2 = (K_B_KEV * t) / ne.powf(2.0 / 3.0);
+            let ne_cbrt = ne.cbrt();
+            let k_kev_cm2 = (K_B_KEV * t) / (ne_cbrt * ne_cbrt);
             k_kev_cm2.max(1e-12).log10()
         }
         VolumeField::EM => (nh * nh * t.sqrt()).max(1e-30).log10(),
         VolumeField::Tcool => {
-            let n_tot = 2.25 * nh;
             let lambda = cooling_lambda_cgs(t, z);
-            let t_cool_s = (1.5 * n_tot * K_B_ERG * t) / (nh * nh * lambda);
-            (t_cool_s / GYR_TO_S).max(1e-6).log10()
+            ((TCOOL_PREF * t) / (nh * lambda)).max(1e-6).log10()
         }
         VolumeField::Mach => {
-            let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
-            let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+            let cs_sq = if t > 1.5e4 {
+                CS_SQ_HOT_KMS2
+            } else {
+                CS_SQ_COOL_KMS2
+            };
+            let c_s_kms = (cs_sq * t).sqrt();
             let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
             v_mag / c_s_kms.max(0.1)
         }
@@ -374,14 +392,12 @@ pub fn evaluate_cell_field(
         VolumeField::PlasmaBeta => {
             let ne = nh * 1.16;
             let p_th = (1.0789 * nh + ne) * K_B_ERG * t;
-            let b_g = 1.0e-12_f64;
-            let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
-            (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10).log10()
+            const P_B_DEFAULT: f64 = 1.0e-24 * INV_8PI;
+            (p_th / P_B_DEFAULT).clamp(1e-6, 1e10).log10()
         }
         VolumeField::ComptonY => {
             let ne = nh * 1.16;
-            let dy_dkpc = ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM;
-            dy_dkpc.max(1e-30).log10()
+            (ne * t * COMPTON_Y_PREF).max(1e-30).log10()
         }
         VolumeField::Ksz => nh * 1.16 * vz_kms,
         VolumeField::H2 => {
@@ -390,11 +406,7 @@ pub fn evaluate_cell_field(
         }
         VolumeField::Sfr => {
             if nh >= 0.10 && t <= 2.5e4 {
-                let rho_msun_kpc3 = ((nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC)
-                    * (KPC_CM * KPC_CM * KPC_CM)
-                    / MSUN_G;
-                let t_sfr_yr = 2.1e9 * (nh / 0.10).powf(-0.5);
-                (rho_msun_kpc3 / t_sfr_yr).max(1e-30).log10()
+                (SFR_PREF * nh * (nh * 10.0).sqrt()).max(1e-30).log10()
             } else {
                 -30.0
             }
@@ -454,17 +466,18 @@ pub fn evaluate_cell_linear_snapshot_with_lut(
             let n_tot = 1.0789 * nh + ne;
             let p_th = n_tot * K_B_ERG * t;
             let b_g = snapshot.b_mag_ug(cid).max(1e-6) * 1.0e-6;
-            let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+            let p_b = (b_g * b_g) * INV_8PI;
             (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10)
         }
         VolumeField::ComptonY => {
             let ne = snapshot.electron_density(cid);
-            (ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM).max(1e-30)
+            (ne * t * COMPTON_Y_PREF).max(1e-30)
         }
         VolumeField::Ksz => snapshot.electron_density(cid) * vz_kms,
         VolumeField::K => {
             let ne = snapshot.electron_density(cid).max(1e-12);
-            ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12)
+            let ne_cbrt = ne.cbrt();
+            ((K_B_KEV * t) / (ne_cbrt * ne_cbrt)).max(1e-12)
         }
         VolumeField::H2 => {
             let x_hi = snapshot.neutral_fraction(cid);
@@ -514,20 +527,25 @@ fn evaluate_cell_linear(
             let x_e = if t > 1.2e4 {
                 1.16
             } else {
-                0.05 + 1.11 * (t / 1.2e4).powi(2)
+                let u = t * (1.0 / 1.2e4);
+                0.05 + 1.11 * u * u
             };
             let ne = (nh * x_e).max(1e-12);
-            ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12)
+            let ne_cbrt = ne.cbrt();
+            ((K_B_KEV * t) / (ne_cbrt * ne_cbrt)).max(1e-12)
         }
         VolumeField::EM => (nh * nh * t.sqrt()).max(1e-30),
         VolumeField::Tcool => {
-            let n_tot = 2.25 * nh;
             let lambda = cooling_lambda_cgs(t, z);
-            ((1.5 * n_tot * K_B_ERG * t) / (nh * nh * lambda) / GYR_TO_S).max(1e-6)
+            ((TCOOL_PREF * t) / (nh * lambda)).max(1e-6)
         }
         VolumeField::Mach => {
-            let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
-            let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+            let cs_sq = if t > 1.5e4 {
+                CS_SQ_HOT_KMS2
+            } else {
+                CS_SQ_COOL_KMS2
+            };
+            let c_s_kms = (cs_sq * t).sqrt();
             let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
             v_mag / c_s_kms.max(0.1)
         }
@@ -535,7 +553,7 @@ fn evaluate_cell_linear(
         VolumeField::PlasmaBeta => 1.0e4,
         VolumeField::ComptonY => {
             let ne = nh * (1.0 - x_hi.clamp(0.0, 1.0)).max(1e-4) * 1.16;
-            (ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM).max(1e-30)
+            (ne * t * COMPTON_Y_PREF).max(1e-30)
         }
         VolumeField::Ksz => {
             let ne = nh * (1.0 - x_hi.clamp(0.0, 1.0)).max(1e-4) * 1.16;
@@ -544,11 +562,7 @@ fn evaluate_cell_linear(
         VolumeField::H2 => crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0),
         VolumeField::Sfr => {
             if nh >= 0.10 && t <= 2.5e4 {
-                let rho_msun_kpc3 = ((nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC)
-                    * (KPC_CM * KPC_CM * KPC_CM)
-                    / MSUN_G;
-                let t_sfr_yr = 2.1e9 * (nh / 0.10).powf(-0.5);
-                (rho_msun_kpc3 / t_sfr_yr).max(0.0)
+                (SFR_PREF * nh * (nh * 10.0).sqrt()).max(0.0)
             } else {
                 0.0
             }
@@ -573,10 +587,8 @@ fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
-        let h_gas = 2.0 * ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
+        let vol_kpc3 = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH;
+        let h_gas = 2.0 * (vol_kpc3 * H_GAS_VOL_SCALE).cbrt();
         if h_gas.is_finite() && h_gas > 0.0 {
             if hsml.is_finite() && hsml > 0.0 {
                 return h_gas.max(hsml);
@@ -629,11 +641,9 @@ fn cell_volume_and_h_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (f64, f6
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
+        let vol_kpc3 = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH;
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
-            let h_gas = 2.0 * ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
+            let h_gas = 2.0 * (vol_kpc3 * H_GAS_VOL_SCALE).cbrt();
             let h = if h_gas.is_finite() && h_gas > 0.0 {
                 if hsml.is_finite() && hsml > 0.0 {
                     h_gas.max(hsml)
@@ -854,7 +864,7 @@ pub fn voxelize_cube_raw(
     for v in &mut data {
         if v.is_finite() {
             if is_emission {
-                *v = 10.0_f32.powf(*v);
+                *v = (*v * std::f32::consts::LN_10).exp();
             }
             if *v < min_val {
                 min_val = *v;
@@ -3565,6 +3575,77 @@ mod tests {
                 "star {i}: got={} vs ref={ref_h}",
                 got[i]
             );
+        }
+    }
+
+    #[test]
+    fn test_wave108e_volume_batch64_golden_parity() {
+        let cases = [
+            (1e-4_f64, 2.5e6_f64, 0.3_f64, 120.0_f64, -45.0_f64, 80.0_f64),
+            (0.25_f64, 8.0e3_f64, 1.2_f64, -15.0_f64, 25.0_f64, -5.0_f64),
+            (5.0_f64, 1.8e4_f64, 0.05_f64, 300.0_f64, 100.0_f64, -200.0_f64),
+        ];
+        for &(nh, t, z, vx, vy, vz) in &cases {
+            // 1. cooling_lambda_cgs parity
+            let log_t = t.max(100.0).log10();
+            let zc = z.clamp(1e-4, 10.0);
+            let lam_ref = (1e-23
+                * (2.5 * (-((log_t - 4.25) / 0.28).powi(2)).exp()
+                    + 0.35 * (-((log_t - 4.95) / 0.35).powi(2)).exp())
+                + 1.4e-27 * t.max(100.0).sqrt()
+                + zc * 1e-22
+                    * (4.2 * (-((log_t - 5.30) / 0.55).powi(2)).exp()
+                        + 0.65 * (-((log_t - 6.35) / 0.45).powi(2)).exp()))
+            .max(1e-28);
+            let lam_opt = cooling_lambda_cgs(t, z);
+            assert!((lam_opt - lam_ref).abs() / lam_ref <= 1e-12);
+
+            // 2. Entropy K (cbrt^2 vs powf(2/3))
+            let x_e = if t > 1.2e4 {
+                1.16
+            } else {
+                0.05 + 1.11 * (t / 1.2e4).powi(2)
+            };
+            let ne = (nh * x_e).max(1e-12);
+            let k_ref = ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12);
+            let k_opt = evaluate_cell_linear(VolumeField::K, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((k_opt - k_ref).abs() / k_ref <= 1e-12);
+
+            // 3. Tcool & Mach & ComptonY & SFR
+            let tcool_ref = ((1.5 * (2.25 * nh) * K_B_ERG * t) / (nh * nh * lam_ref) / GYR_TO_S)
+                .max(1e-6);
+            let tcool_opt =
+                evaluate_cell_linear(VolumeField::Tcool, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((tcool_opt - tcool_ref).abs() / tcool_ref <= 1e-12);
+
+            let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
+            let cs_ref = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+            let mach_ref = (vx * vx + vy * vy + vz * vz).sqrt() / cs_ref.max(0.1);
+            let mach_opt = evaluate_cell_linear(VolumeField::Mach, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((mach_opt - mach_ref).abs() / mach_ref.max(1e-12) <= 1e-12);
+
+            let sfr_ref = if nh >= 0.10 && t <= 2.5e4 {
+                let rho = ((nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC)
+                    * (KPC_CM * KPC_CM * KPC_CM)
+                    / MSUN_G;
+                let t_sfr = 2.1e9 * (nh / 0.10).powf(-0.5);
+                (rho / t_sfr).max(0.0)
+            } else {
+                0.0
+            };
+            let sfr_opt = evaluate_cell_linear(VolumeField::Sfr, nh, t, z, vx, vy, vz, 0.0, 0.0);
+            assert!((sfr_opt - sfr_ref).abs() / sfr_ref.max(1e-30) <= 1e-12);
+
+            // 4. cell_volume_and_h_kpc parity
+            let mass = 1.0e5_f32;
+            let hsml = 0.2_f32;
+            let (v_opt, h_opt) = cell_volume_and_h_kpc(mass, nh as f32, hsml);
+            let rho_cgs = ((nh as f32 as f64) * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+            let v_ref = ((mass as f64 * MSUN_G) / rho_cgs) / (KPC_CM * KPC_CM * KPC_CM);
+            let h_ref =
+                (2.0 * ((3.0 * v_ref) / (4.0 * std::f64::consts::PI)).cbrt()).max(hsml as f64);
+            assert!((v_opt - v_ref).abs() / v_ref <= 1e-12);
+            assert!((h_opt - h_ref).abs() / h_ref <= 1e-12);
         }
     }
 }

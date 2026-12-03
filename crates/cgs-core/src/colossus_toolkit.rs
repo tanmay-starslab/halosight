@@ -309,14 +309,20 @@ struct Eh98Params {
     f_c: f64,
     theta_27_sq: f64,
     // No-wiggle constants
-    s_nw: f64,
+    om_h: f64,
+    c0_43_s_nw: f64,
     alpha_gamma: f64,
+    one_minus_alpha_gamma: f64,
     // Full BAO constants
     inv_13_41_k_eq: f64,
     s_bao: f64,
     inv_k_silk: f64,
+    #[cfg(test)]
     alpha_c: f64,
+    c14_2_over_alpha_c: f64,
+    #[cfg(test)]
     beta_c: f64,
+    c1_8_beta_c: f64,
     alpha_b: f64,
     beta_node: f64,
     beta_b: f64,
@@ -372,13 +378,19 @@ impl Eh98Params {
             f_b,
             f_c,
             theta_27_sq,
-            s_nw,
+            om_h: omega_m * h,
+            c0_43_s_nw: 0.43 * s_nw,
             alpha_gamma,
+            one_minus_alpha_gamma: 1.0 - alpha_gamma,
             inv_13_41_k_eq: 1.0 / (13.41 * k_eq),
             s_bao,
             inv_k_silk: 1.0 / k_silk,
+            #[cfg(test)]
             alpha_c,
+            c14_2_over_alpha_c: 14.2 / alpha_c,
+            #[cfg(test)]
             beta_c,
+            c1_8_beta_c: 1.8 * beta_c,
             alpha_b,
             beta_node,
             beta_b,
@@ -497,14 +509,23 @@ impl Cosmo {
         let ln_k_min = K_INT_MIN.ln();
         let ln_k_max = K_INT_MAX.ln();
         let dlnk = (ln_k_max - ln_k_min) / (K_INT_STEPS as f64);
+        let step_k = dlnk.exp();
+        let step_k_ns = (dlnk * c.n_s).exp();
+        let mut k = K_INT_MIN;
+        let mut k_ns = (ln_k_min * c.n_s).exp();
 
         for i in 0..=K_INT_STEPS {
-            let lnk = ln_k_min + (i as f64) * dlnk;
-            let k = lnk.exp();
-            let pk_raw = c.pk_z0(k, c.include_bao);
+            let tk = if c.include_bao {
+                c.transfer_eh98_bao(k)
+            } else {
+                c.transfer_eh98_no_wiggle(k)
+            };
+            let pk_raw = k_ns * tk * tk;
             let weight = if i == 0 || i == K_INT_STEPS { 0.5 } else { 1.0 };
             c.k_grid[i] = k;
             c.k3_pk_w[i] = weight * (k * k * k * pk_raw) * dlnk;
+            k *= step_k;
+            k_ns *= step_k_ns;
         }
 
         let raw_s8 = c.sigma_r_z0_exact(8.0);
@@ -515,15 +536,16 @@ impl Cosmo {
             }
         }
 
-        // Precompute 129-point ln(sigma(R, z=0)) LUT in parallel
-        let lut_vals: Vec<f64> = (0..=SIGMA_LUT_STEPS)
-            .into_par_iter()
-            .map(|i| {
+        // Precompute 129-point ln(sigma(R, z=0)) LUT in-place in parallel (zero extra heap alloc)
+        let k_grid_ref = &c.k_grid;
+        let k3_pk_w_ref = &c.k3_pk_w;
+        c.ln_sigma_lut
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(i, slot)| {
                 let r = (ln_r_min + (i as f64) * dlnr_lut).exp();
-                c.sigma_r_z0_exact(r).ln()
-            })
-            .collect();
-        c.ln_sigma_lut.copy_from_slice(&lut_vals);
+                *slot = Self::sigma_r_z0_from_grid(k_grid_ref, k3_pk_w_ref, r).ln();
+            });
 
         // Compute Hermite slopes (derivatives w.r.t. grid index u = (ln R - ln_r_min) / dlnr_lut)
         c.dln_sigma_lut[0] =
@@ -571,8 +593,8 @@ impl Cosmo {
         for i in 1..=n {
             let ap = (i as f64 - 0.5) * da;
             // a' * E(a') = sqrt(Omega_m / a' + Omega_Lambda * a'^2)
-            let ap_ez = (self.omega_m / ap + self.omega_lambda * ap * ap).sqrt();
-            let denom = ap_ez * ap_ez * ap_ez;
+            let ap_ez_sq = self.omega_m / ap + self.omega_lambda * ap * ap;
+            let denom = ap_ez_sq * ap_ez_sq.sqrt();
             if denom > 0.0 && denom.is_finite() {
                 sum += 1.0 / denom;
             }
@@ -606,12 +628,12 @@ impl Cosmo {
     }
 
     /// Eisenstein & Hu (1998) no-wiggle transfer function T_nw(k), k in h Mpc^-1.
+    #[inline]
     fn transfer_eh98_no_wiggle(&self, k_h_mpc: f64) -> f64 {
         let p = &self.eh98;
-        let k_mpc = k_h_mpc * self.h;
-        let gamma_eff = self.omega_m
-            * self.h
-            * (p.alpha_gamma + (1.0 - p.alpha_gamma) / (1.0 + (0.43 * k_mpc * p.s_nw).powi(4)));
+        let x = p.c0_43_s_nw * (k_h_mpc * self.h);
+        let x2 = x * x;
+        let gamma_eff = p.om_h * (p.alpha_gamma + p.one_minus_alpha_gamma / (1.0 + x2 * x2));
         let q = k_h_mpc * p.theta_27_sq / gamma_eff.max(1e-6);
         let l0 = (2.0 * std::f64::consts::E + 1.8 * q).ln();
         let c0 = 14.2 + 731.0 / (1.0 + 62.5 * q);
@@ -619,6 +641,7 @@ impl Cosmo {
     }
 
     /// Eisenstein & Hu (1998) full BAO-wiggle transfer function T(k), k in h Mpc^-1.
+    #[inline]
     fn transfer_eh98_bao(&self, k_h_mpc: f64) -> f64 {
         let p = &self.eh98;
         let k_mpc = k_h_mpc * self.h;
@@ -627,9 +650,9 @@ impl Cosmo {
         // Share q^2, q^1.08 term, and ln(e + 1.8 * beta_c * q) across all three T0_tilde evaluations.
         let q2 = q * q;
         let c_common = 386.0 / (1.0 + 69.9 * q.powf(1.08));
-        let l_bc = (std::f64::consts::E + 1.8 * p.beta_c * q).ln();
+        let l_bc = (std::f64::consts::E + p.c1_8_beta_c * q).ln();
         let t0_1_bc = l_bc / (l_bc + (14.2 + c_common) * q2);
-        let t0_ac_bc = l_bc / (l_bc + (14.2 / p.alpha_c + c_common) * q2);
+        let t0_ac_bc = l_bc / (l_bc + (p.c14_2_over_alpha_c + c_common) * q2);
         let l_1 = (std::f64::consts::E + 1.8 * q).ln();
         let t0_1_1 = l_1 / (l_1 + (14.2 + c_common) * q2);
 
@@ -659,6 +682,7 @@ impl Cosmo {
     }
 
     /// Linear matter power spectrum P(k, z=0) in (h^-1 Mpc)^3.
+    #[cfg(test)]
     fn pk_z0(&self, k_h_mpc: f64, with_bao: bool) -> f64 {
         let tk = if with_bao {
             self.transfer_eh98_bao(k_h_mpc)
@@ -680,15 +704,26 @@ impl Cosmo {
         }
     }
 
+    /// Direct 321-point quadrature for sigma(R, z=0) given precomputed `(k_grid, k3_pk_w)`.
+    #[inline]
+    fn sigma_r_z0_from_grid(
+        k_grid: &[f64; K_INT_STEPS + 1],
+        k3_pk_w: &[f64; K_INT_STEPS + 1],
+        r_mpc_h: f64,
+    ) -> f64 {
+        const INV_2PI2: f64 = 1.0 / (2.0 * PI * PI);
+        let mut integral = 0.0;
+        for i in 0..=K_INT_STEPS {
+            let w = Self::tophat_window(k_grid[i] * r_mpc_h);
+            integral += k3_pk_w[i] * w * w;
+        }
+        (integral * INV_2PI2).max(1e-30).sqrt()
+    }
+
     /// Direct 321-point quadrature for sigma(R, z=0) used to populate the log-R LUT
     /// and for out-of-range fallback queries.
     fn sigma_r_z0_exact(&self, r_mpc_h: f64) -> f64 {
-        let mut integral = 0.0;
-        for i in 0..=K_INT_STEPS {
-            let w = Self::tophat_window(self.k_grid[i] * r_mpc_h);
-            integral += self.k3_pk_w[i] * w * w;
-        }
-        (integral / (2.0 * PI * PI)).max(1e-30).sqrt()
+        Self::sigma_r_z0_from_grid(&self.k_grid, &self.k3_pk_w, r_mpc_h)
     }
 
     /// Evaluate `(ln sigma(R, 0), d ln sigma / d ln R)` via O(1) cubic Hermite interpolation
@@ -1066,15 +1101,37 @@ fn convert_nfw_overdensity(c_from: f64, delta_c_from: f64, delta_c_to: f64) -> (
     while f_nfw(hi) > target && hi < 2000.0 {
         hi *= 1.5;
     }
-    for _ in 0..48 {
-        let mid = 0.5 * (lo + hi);
-        if f_nfw(mid) > target {
-            lo = mid;
+    // Safeguarded Newton-Raphson on strictly decreasing f(c) = g(c) / c^3 = target
+    // with exact derivative f'(c) = (c^2 / (1 + c)^2 - 3 g(c)) / c^4.
+    let mut c = (c_in * ratio.powf(-0.33)).clamp(lo + 1e-9, hi - 1e-9);
+    for _ in 0..24 {
+        let gc = g_nfw(c);
+        let c2 = c * c;
+        let c3 = c2 * c;
+        let fc = gc / c3;
+        let err = fc - target;
+        if err > 0.0 {
+            lo = c;
         } else {
-            hi = mid;
+            hi = c;
         }
+        if err.abs() <= 1e-14 * target.max(1e-30) || (hi - lo) <= 1e-13 * (1.0 + c) {
+            break;
+        }
+        let cp1 = 1.0 + c;
+        let dfc = (c2 / (cp1 * cp1) - 3.0 * gc) / (c3 * c);
+        let cand = if dfc < -1e-30 && dfc.is_finite() {
+            c - err / dfc
+        } else {
+            0.5 * (lo + hi)
+        };
+        c = if cand > lo && cand < hi && cand.is_finite() {
+            cand
+        } else {
+            0.5 * (lo + hi)
+        };
     }
-    let c_to = 0.5 * (lo + hi);
+    let c_to = c;
     let r_ratio = c_to / c_in;
     let m_ratio = g_nfw(c_to) / g_nfw(c_in).max(1e-12);
     (c_to, r_ratio, m_ratio)
@@ -1360,15 +1417,20 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     // 1. Linear Matter Power Spectrum P(k, z) over log10(k) in [-3.0, 1.5]
     let inv_n_minus_1 = 1.0 / (n_pts.saturating_sub(1).max(1) as f64);
     let d_z_sq = d_z * d_z;
+    let pk_scale = cosmo.pk_norm * d_z_sq;
     let inv_2pi2 = 1.0 / (2.0 * PI * PI);
     let mut power_spectrum = Vec::with_capacity(n_pts);
     for i in 0..n_pts {
         let frac = i as f64 * inv_n_minus_1;
         let log10_k = -3.0 + 4.5 * frac;
-        let k = (log10_k * std::f64::consts::LN_10).exp();
-        let pk_nw_z = (cosmo.pk_z0(k, false) * d_z_sq).max(1e-30);
+        let ln_k = log10_k * std::f64::consts::LN_10;
+        let k = ln_k.exp();
+        let pk_pref = pk_scale * (ln_k * cosmo.n_s).exp();
+        let tk_nw = cosmo.transfer_eh98_no_wiggle(k);
+        let pk_nw_z = (pk_pref * tk_nw * tk_nw).max(1e-30);
         let pk_z = if cfg.include_bao {
-            (cosmo.pk_z0(k, true) * d_z_sq).max(1e-30)
+            let tk_bao = cosmo.transfer_eh98_bao(k);
+            (pk_pref * tk_bao * tk_bao).max(1e-30)
         } else {
             pk_nw_z
         };
@@ -1401,7 +1463,7 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         .map(|i| {
             let frac = i as f64 * inv_n_minus_1;
             let log10_m = logm_min + (logm_max - logm_min) * frac;
-            let mass = 10.0_f64.powf(log10_m);
+            let mass = (log10_m * std::f64::consts::LN_10).exp();
             let r_l = cosmo.lagrangian_radius(mass);
             let (sigma_0, dlns_dlnr) = if let Some((ln_s, slope)) = cosmo.ln_sigma_and_slope(r_l) {
                 (ln_s.exp(), slope)
@@ -1438,7 +1500,9 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
             // DJ19 evaluates n_eff at R_kappa = kappa * R_L (kappa = 0.41)
             let n_eff = cosmo.n_eff_at_r(0.41 * r_l);
             let c_dj19 = c200c_diemer19(nu, n_eff, f_z);
-            let c_dut14 = 10.0_f64.powf(dut_a_z + dut_b_z * (log10_m - 12.0)).clamp(1.2, 60.0);
+            let c_dut14 = ((dut_a_z + dut_b_z * (log10_m - 12.0)) * std::f64::consts::LN_10)
+                .exp()
+                .clamp(1.2, 60.0);
             let c_ish21 = c200c_ishiyama21(nu, cosmo.n_eff_at_r(1.10 * r_l), f_z);
 
             let conc_pt = ConcentrationPoint {
@@ -1539,10 +1603,6 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let einasto_alpha = (0.155 + 0.0095 * target_nu * target_nu).clamp(0.10, 0.40);
     let inv_rs = 1.0 / rs_kpc_h;
     let neg_2_over_alpha = -2.0 / einasto_alpha;
-    let ein_raw = |r_kpc: f64| -> f64 {
-        let x = (r_kpc * inv_rs).max(1e-6);
-        (neg_2_over_alpha * (x.powf(einasto_alpha) - 1.0)).exp()
-    };
     // Normalize Einasto so M_Ein(<R200c) == target_m200c (matching NFW)
     let ein_int_steps = 160usize;
     let mut ein_m_int = 0.0;
@@ -1595,6 +1655,8 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
     let eps: f64 = 0.015;
     let plus_eps = 1.0 + eps;
     let minus_eps = 1.0 - eps;
+    let plus_eps_alpha = plus_eps.powf(einasto_alpha);
+    let minus_eps_alpha = minus_eps.powf(einasto_alpha);
     let inv_dl = 1.0 / (plus_eps / minus_eps).ln();
     let mut min_dk14_slope = 0.0_f64;
     let mut r_steep_over_r200m = r_sp_over_r200m;
@@ -1607,12 +1669,15 @@ pub fn run_colossus_toolkit(req: &ColossusToolkitRequest) -> Result<ColossusTool
         let r_lo = r_kpc * minus_eps;
 
         let rn = rho_nfw_fn(r_kpc);
-        let re_raw = rho_s_einasto * ein_raw(r_kpc);
+        let x_alpha = (r_kpc * inv_rs).powf(einasto_alpha);
+        let re_raw = rho_s_einasto * (neg_2_over_alpha * (x_alpha.max(x_min_alpha) - 1.0)).exp();
         let re = re_raw.max(1e-30);
         let rd = rho_dk14_from_ein(r_kpc, re_raw);
 
-        let re_hi_raw = rho_s_einasto * ein_raw(r_hi);
-        let re_lo_raw = rho_s_einasto * ein_raw(r_lo);
+        let re_hi_raw = rho_s_einasto
+            * (neg_2_over_alpha * ((x_alpha * plus_eps_alpha).max(x_min_alpha) - 1.0)).exp();
+        let re_lo_raw = rho_s_einasto
+            * (neg_2_over_alpha * ((x_alpha * minus_eps_alpha).max(x_min_alpha) - 1.0)).exp();
         let slope_nfw = (rho_nfw_fn(r_hi) / rho_nfw_fn(r_lo)).ln() * inv_dl;
         let slope_einasto = (re_hi_raw.max(1e-30) / re_lo_raw.max(1e-30)).ln() * inv_dl;
         let slope_dk14 =
@@ -2224,6 +2289,88 @@ mod tests {
         let res_nw = run_colossus_toolkit(&req_nw).expect("colossus no-bao run");
         for pt in &res_nw.power_spectrum {
             assert_eq!(pt.pk_z, pt.pk_no_wiggle_z);
+        }
+    }
+
+    #[test]
+    fn test_wave108e_colossus_batch64_golden_parity() {
+        let req = ColossusToolkitRequest {
+            redshift: 0.5,
+            log10_halo_mass: 14.2,
+            gamma_accretion: 2.3,
+            grid_points: 48,
+            ..ColossusToolkitRequest::default()
+        };
+        let cosmo = Cosmo::new(&req);
+        let res = run_colossus_toolkit(&req).expect("colossus batch64 run");
+
+        // 1. Verify Newton-Raphson convert_nfw_overdensity vs 60-step bisection reference
+        let g_nfw = crate::profiles::nfw_mass_fn;
+        let f_nfw = |c: f64| g_nfw(c) / (c * c * c);
+        for &(c_in, d_from, d_to) in &[
+            (4.5, 200.0, 200.0 * 0.315),
+            (8.2, 200.0, 102.0),
+            (3.1, 200.0 * 0.315, 200.0),
+        ] {
+            let (c_opt, r_opt, m_opt) = convert_nfw_overdensity(c_in, d_from, d_to);
+            let target = (d_to / d_from) * f_nfw(c_in);
+            let mut lo = 0.05_f64;
+            let mut hi = (c_in * 5.0).max(20.0);
+            while f_nfw(lo) < target && lo > 1e-4 {
+                lo *= 0.5;
+            }
+            while f_nfw(hi) > target && hi < 2000.0 {
+                hi *= 1.5;
+            }
+            for _ in 0..64 {
+                let mid = 0.5 * (lo + hi);
+                if f_nfw(mid) > target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let c_ref = 0.5 * (lo + hi);
+            let r_ref = c_ref / c_in;
+            let m_ref = g_nfw(c_ref) / g_nfw(c_in).max(1e-12);
+            assert!((c_opt - c_ref).abs() / c_ref <= 1e-12, "c_to parity drift");
+            assert!((r_opt - r_ref).abs() / r_ref <= 1e-12, "r_ratio parity drift");
+            assert!((m_opt - m_ref).abs() / m_ref <= 1e-12, "m_ratio parity drift");
+        }
+
+        // 2. Verify power spectrum shared-k^n_s path against pk_z0(k, bao/no-wiggle)
+        let d_z_sq = res.growth_factor_d * res.growth_factor_d;
+        for pt in &res.power_spectrum {
+            let ref_nw = (cosmo.pk_z0(pt.k_h_mpc, false) * d_z_sq).max(1e-30);
+            let ref_bao = (cosmo.pk_z0(pt.k_h_mpc, true) * d_z_sq).max(1e-30);
+            assert!(
+                (pt.pk_no_wiggle_z - ref_nw).abs() / ref_nw <= 1e-12,
+                "pk_no_wiggle_z parity drift at k={}",
+                pt.k_h_mpc
+            );
+            assert!(
+                (pt.pk_z - ref_bao).abs() / ref_bao <= 1e-12,
+                "pk_z parity drift at k={}",
+                pt.k_h_mpc
+            );
+        }
+
+        // 3. Verify Einasto finite-difference slope with hoisted plus/minus_eps_alpha
+        let inv_rs = 1.0 / res.target_rs_kpc_h;
+        let alpha = res.einasto_alpha;
+        let neg_2_over_alpha = -2.0 / alpha;
+        let ein_raw = |r_kpc: f64| -> f64 {
+            let x = (r_kpc * inv_rs).max(1e-6);
+            (neg_2_over_alpha * (x.powf(alpha) - 1.0)).exp()
+        };
+        let eps = 0.015_f64;
+        let inv_dl = 1.0 / ((1.0 + eps) / (1.0 - eps)).ln();
+        for pt in &res.profile_curve {
+            let ref_slope = (ein_raw(pt.r_kpc_h * (1.0 + eps)) / ein_raw(pt.r_kpc_h * (1.0 - eps)))
+                .ln()
+                * inv_dl;
+            let rel = (pt.slope_einasto - ref_slope).abs() / ref_slope.abs().max(1.0);
+            assert!(rel <= 1e-12, "slope_einasto parity drift: rel={rel}");
         }
     }
 }

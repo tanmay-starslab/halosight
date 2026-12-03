@@ -694,23 +694,24 @@ where
         // At w = 0, w^3 * (t w^2)^(-1.3) ~ w^0.4 -> 0 smoothly!
         const N: usize = 96;
         const H: f64 = 1.0 / (N as f64);
-        let coeff = (4.0 * t2 * inv_tau2) * (H / 3.0);
-        let mut s = 0.0;
-        for i in 1..=N {
-            let w = (i as f64) * H;
-            let w2 = w * w;
-            let tp = t_days * w2;
-            let exponent = (tp * tp - t2) * inv_tau2;
-            let val = (w2 * w) * exponent.exp() * heat_fn(tp);
-            let weight = if i == N {
-                1.0
-            } else if i & 1 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            s += weight * val;
+        let x2 = t2 * inv_tau2;
+        let coeff = (4.0 * x2) * (H / 3.0);
+        let mut s_odd = 0.0;
+        let mut s_even = 0.0;
+        for i in (1..N).step_by(2) {
+            let w_o = (i as f64) * H;
+            let w2_o = w_o * w_o;
+            s_odd += (w2_o * w_o) * (x2 * (w2_o * w2_o - 1.0)).exp() * heat_fn(t_days * w2_o);
+
+            let j = i + 1;
+            if j < N {
+                let w_e = (j as f64) * H;
+                let w2_e = w_e * w_e;
+                s_even += (w2_e * w_e) * (x2 * (w2_e * w2_e - 1.0)).exp() * heat_fn(t_days * w2_e);
+            }
         }
+        let s_end = heat_fn(t_days); // w = 1 => w^3 = 1, exp(0) = 1
+        let s = 4.0 * s_odd + 2.0 * s_even + s_end;
         (s * coeff).max(0.0)
     } else {
         // Only t' where (t^2 - t'^2)/tau_m^2 <= 36 contributes (e^-36 < 2.3e-16)
@@ -718,23 +719,27 @@ where
         const N: usize = 96;
         let h = (t_days - t_lo) * (1.0 / (N as f64));
         let coeff = (2.0 * inv_tau2) * (h / 3.0);
-        let mut s = 0.0;
-        for i in 0..=N {
-            let tp = t_lo + (i as f64) * h;
-            if tp <= 0.0 {
-                continue;
-            }
-            let exponent = (tp * tp - t2) * inv_tau2;
-            let val = tp * exponent.exp() * heat_fn(tp);
-            let weight = if i == 0 || i == N {
-                1.0
-            } else if i & 1 == 1 {
-                4.0
-            } else {
-                2.0
-            };
-            s += weight * val;
+        let mut s_end = 0.0;
+        if t_lo > 0.0 {
+            s_end += t_lo * ((t_lo * t_lo - t2) * inv_tau2).exp() * heat_fn(t_lo);
         }
+        s_end += t_days * heat_fn(t_days); // i = N => tp = t_days, exp(0) = 1
+        let mut s_odd = 0.0;
+        let mut s_even = 0.0;
+        for i in (1..N).step_by(2) {
+            let tp_o = t_lo + (i as f64) * h;
+            if tp_o > 0.0 {
+                s_odd += tp_o * ((tp_o * tp_o - t2) * inv_tau2).exp() * heat_fn(tp_o);
+            }
+            let j = i + 1;
+            if j < N {
+                let tp_e = t_lo + (j as f64) * h;
+                if tp_e > 0.0 {
+                    s_even += tp_e * ((tp_e * tp_e - t2) * inv_tau2).exp() * heat_fn(tp_e);
+                }
+            }
+        }
+        let s = s_end + 4.0 * s_odd + 2.0 * s_even;
         (s * coeff).max(0.0)
     }
 }
@@ -1195,13 +1200,14 @@ fn interpolate_kilonova_mag(curve: &[LightcurvePoint], t_days: f64, band: &str) 
     if t_days <= curve[0].time_days {
         return get_m(&curve[0]);
     }
-    for w in curve.windows(2) {
-        if t_days <= w[1].time_days {
-            let frac = (t_days - w[0].time_days) / (w[1].time_days - w[0].time_days).max(1e-9);
-            return get_m(&w[0]) + frac * (get_m(&w[1]) - get_m(&w[0]));
-        }
+    let idx = curve.partition_point(|p| p.time_days < t_days);
+    if idx >= curve.len() {
+        return get_m(&curve[curve.len() - 1]);
     }
-    get_m(curve.last().unwrap())
+    let p0 = &curve[idx - 1];
+    let p1 = &curve[idx];
+    let frac = (t_days - p0.time_days) / (p1.time_days - p0.time_days).max(1e-9);
+    get_m(p0) + frac * (get_m(p1) - get_m(p0))
 }
 
 /// Compute complete kilonova diagnostics at $D = 40\ \mathrm{Mpc}$ including $\chi^2_\nu$ vs AT2017gfo.
@@ -1296,9 +1302,20 @@ fn compute_lsst_r_horizon(l_peak_erg_s: f64, t_eff_peak_k: f64) -> (f64, f64) {
     if l_peak_erg_s <= 0.0 || t_eff_peak_k <= 100.0 {
         return (0.001, 4.4);
     }
+    let t2 = t_eff_peak_k * t_eff_peak_k;
+    let pi_r_ph_sq_over_mpc2 =
+        PI * (l_peak_erg_s * INV_FOUR_PI_SIGMA_SB / (t2 * t2)) / (MPC_CM * MPC_CM);
+    let h_over_kt = H_OVER_K_CGS / t_eff_peak_k;
+    const NU_R_OBS_HZ: f64 = C_CGS / (6223.0 * 1.0e-8);
     let mag_at_z = |z: f64| -> f64 {
         let dl = transient_luminosity_distance_mpc(z);
-        fnu_to_ab_mag_capped(blackbody_fnu_cgs(l_peak_erg_s, t_eff_peak_k, 6223.0, z, dl))
+        if dl <= 0.0 {
+            return 38.0;
+        }
+        let one_plus_z = 1.0 + z;
+        let b_nu = planck_b_nu_inv_t(NU_R_OBS_HZ * one_plus_z, h_over_kt);
+        let f_nu = one_plus_z * b_nu * pi_r_ph_sq_over_mpc2 / (dl * dl);
+        fnu_to_ab_mag_capped(f_nu)
     };
     let mut lo = 0.0005_f64;
     let mut hi = 4.0_f64;
@@ -1744,6 +1761,7 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
 
     let stride = (n / 8192).max(1);
     let r_cut = (0.25 * snap.meta.rvir_kpc.max(20.0)) as f32;
+    let r_cut_sq = r_cut * r_cut;
     let center = snap.effective_center_kpc();
     let cx = center[0] as f32;
     let cy = center[1] as f32;
@@ -1758,13 +1776,13 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
             let dx = snap.x_kpc[i] - cx;
             let dy = snap.y_kpc[i] - cy;
             let dz = snap.z_kpc[i] - cz;
-            let r = (dx * dx + dy * dy + dz * dz).sqrt();
+            let r_sq = dx * dx + dy * dy + dz * dz;
             all_nh.push(nh);
             if z.is_finite() && z > 0.0 {
                 all_z.push(z);
             }
             all_t.push(t);
-            if nh >= 1.0e-2 || r <= r_cut {
+            if nh >= 1.0e-2 || r_sq <= r_cut_sq {
                 dense_nh.push(nh);
                 if z.is_finite() && z > 0.0 {
                     dense_z.push(z);
@@ -1791,20 +1809,26 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
         &mut all_t
     };
 
-    let quantile = |v: &mut Vec<f64>, q: f64, fallback: f64| -> f64 {
+    // Sort nh_vec once to read p16, p50, p84; use O(N) select_nth for z_vec and t_vec medians.
+    let (median_nh, p16_nh, p84_nh) = if nh_vec.is_empty() {
+        (1.0, 0.3, 3.0)
+    } else {
+        nh_vec.sort_by(|a, b| a.total_cmp(b));
+        let last = nh_vec.len() - 1;
+        let m = nh_vec[((last as f64) * 0.50).round() as usize].clamp(1.0e-4, 1.0e4);
+        let p16 = nh_vec[((last as f64) * 0.16).round() as usize].clamp(1.0e-4, 1.0e4);
+        let p84 = nh_vec[((last as f64) * 0.84).round() as usize].clamp(1.0e-4, 1.0e4);
+        (m, p16, p84)
+    };
+    let select_median = |v: &mut Vec<f64>, fallback: f64| -> f64 {
         if v.is_empty() {
             return fallback;
         }
-        v.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((v.len() - 1) as f64 * q).round() as usize;
-        v[idx.min(v.len() - 1)]
+        let idx = (((v.len() - 1) as f64) * 0.50).round() as usize;
+        *v.select_nth_unstable_by(idx, |a, b| a.total_cmp(b)).1
     };
-
-    let median_nh = quantile(nh_vec, 0.50, 1.0).clamp(1.0e-4, 1.0e4);
-    let p16_nh = quantile(nh_vec, 0.16, median_nh * 0.3).clamp(1.0e-4, 1.0e4);
-    let p84_nh = quantile(nh_vec, 0.84, median_nh * 3.0).clamp(1.0e-4, 1.0e4);
-    let median_z = quantile(z_vec, 0.50, 1.0).clamp(0.01, 5.0);
-    let median_t = quantile(t_vec, 0.50, 8000.0).clamp(100.0, 1.0e7);
+    let median_z = select_median(z_vec, 1.0).clamp(0.01, 5.0);
+    let median_t = select_median(t_vec, 8000.0).clamp(100.0, 1.0e7);
     // Adiabatic sound speed c_s = sqrt(gamma k_B T / (mu m_p))
     let cs_kms = ((5.0 / 3.0) * K_BOLTZ_CGS * median_t / (0.62 * M_PROTON_CGS)).sqrt() / KMS_TO_CMS;
 
@@ -2032,7 +2056,12 @@ pub fn compute_snr_feedback(
     let t_shock_coeff = (3.0 / 16.0) * (0.62 * M_PROTON_CGS / K_BOLTZ_CGS) * (KMS_TO_CMS * KMS_TO_CMS);
     let c_s_floor = c_s_kms * 0.25;
 
+    let step_02 = t_step.powf(0.2);
+    let step_1_7 = t_step.powf(1.0 / 7.0);
     let mut t_yr = t_min;
+    let mut t_s_02 = (t_min * YR_S).powf(0.2);
+    let mut u_sf_02 = (t_min * inv_t_sf).powf(0.2);
+    let mut u_sf_1_7 = (t_min * inv_t_sf).powf(1.0 / 7.0);
     for _ in 0..n_pts {
         let (r_pc, v_kms, p_r, e_th_51, phase) = if t_yr < t_st_yr {
             // Free expansion
@@ -2041,18 +2070,15 @@ pub fn compute_snr_feedback(
             (v_ej_pc_per_yr * t_yr, v_ej_kms, p_init, e_th, "Free Expansion")
         } else if t_yr < t_sf_yr {
             // Exact Sedov-Taylor (R ~ t^(2/5))
-            let t_s = (t_yr.max(1e-4)) * YR_S;
-            let r_pc = sedov_r_prefactor * t_s.powf(0.4);
+            let r_pc = sedov_r_prefactor * (t_s_02 * t_s_02);
             let v_kms = 0.4 * r_pc * pc_over_yr_kms / t_yr;
-            let p_r = p_init + (p_sf - p_init) * (t_yr * inv_t_sf).powf(0.6);
+            let p_r = p_init + (p_sf - p_init) * (u_sf_02 * u_sf_02 * u_sf_02);
             (r_pc, v_kms, p_r, e_th_st, "Sedov-Taylor")
         } else if t_yr < t_merge_yr {
             // Pressure-Driven Snowplow (R ~ t^(2/7)): adiabatic γ=5/3 interior has
             // V ~ R^3 ~ u^(6/7), P ~ R^-5 ~ u^(-10/7), so E_th = (3/2) P V ~ R^-2 ~ u^(-4/7).
-            let u = t_yr * inv_t_sf;
-            let u_1_7 = u.powf(1.0 / 7.0);
-            let u_2_7 = u_1_7 * u_1_7;
-            let inv_u_1_7 = 1.0 / u_1_7;
+            let u_2_7 = u_sf_1_7 * u_sf_1_7;
+            let inv_u_1_7 = 1.0 / u_sf_1_7;
             let inv_u_2_7 = inv_u_1_7 * inv_u_1_7;
             let r_pc = r_sf_pc * u_2_7;
             let v_kms = (2.0 / 7.0) * r_pc * pc_over_yr_kms / t_yr;
@@ -2084,6 +2110,9 @@ pub fn compute_snr_feedback(
             phase: phase.into(),
         });
         t_yr *= t_step;
+        t_s_02 *= step_02;
+        u_sf_02 *= step_02;
+        u_sf_1_7 *= step_1_7;
     }
 
     // Density sweep n_H in [1e-3, 1e4] cm^-3 for Kim & Ostriker (2015) scaling curve
@@ -2095,12 +2124,14 @@ pub fn compute_snr_feedback(
     let t_sf_e = 4.4e4 * e_clamped.powf(0.22);
     let sedov_e_fac = (SEDOV_XI0 / PC_CM) * (e_clamped * ERG_PER_E51 / (1.4 * M_PROTON_CGS)).powf(0.2);
     let nh_step = 10.0_f64.powf(7.0 / 55.0);
+    let step_tsf = nh_step.powf(-0.55);
+    let step_rsf = nh_step.powf(-0.42); // nh^(-0.2) * (nh^(-0.55))^0.4 = nh^(-0.42)
+    let step_pterm = nh_step.powf(-0.17);
     let mut nh_i = 1.0e-3_f64;
+    let mut t_sf_1 = t_sf_e * nh_i.powf(-0.55);
+    let mut r_sf_1 = sedov_e_fac * nh_i.powf(-0.2) * (t_sf_1 * YR_S).powf(0.4);
+    let mut p_term_z1 = p_term_e * nh_i.powf(-0.17);
     for _ in 0..56 {
-        let nh_clamped = nh_i.max(1e-5);
-        let t_sf_1 = t_sf_e * nh_clamped.powf(-0.55);
-        let r_sf_1 = sedov_e_fac * nh_clamped.powf(-0.2) * (t_sf_1.max(1e-4) * YR_S).powf(0.4);
-        let p_term_z1 = p_term_e * nh_clamped.powf(-0.17);
         density_scaling.push(SnrDensityScalingPoint {
             n_h_cm3: nh_i,
             p_term_z01_msun_kms: p_term_z1 * z01_fac,
@@ -2110,6 +2141,9 @@ pub fn compute_snr_feedback(
             t_sf_z1_kyr: t_sf_1 * 1.0e-3,
         });
         nh_i *= nh_step;
+        t_sf_1 *= step_tsf;
+        r_sf_1 *= step_rsf;
+        p_term_z1 *= step_pterm;
     }
 
     SnrFeedbackResult {
@@ -2923,5 +2957,110 @@ mod tests {
         let csv = format_transients_csv(&lc_kn, &snr);
         assert!(csv.starts_with("# Cosmic Gas Studio Wave 57B"));
         assert_eq!(csv.lines().count(), 3 + lc_kn.lightcurve.len());
+    }
+
+    #[test]
+    fn test_wave108e_transients_batch64_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. Arnett diffusion early & late-time branchless Simpson parity
+        for &(t_d, tau_m) in &[(12.0, 14.5), (30.0, 14.5), (95.0, 14.5)] {
+            let opt = arnett_diffusion_lum_erg_s(t_d, tau_m, |tp| {
+                radioactive_ni56_co56_lum_erg_s(tp, 0.6)
+            });
+            // Direct unoptimized Simpson reference
+            let tau2 = tau_m * tau_m;
+            let t2 = t_d * t_d;
+            let ref_val = if t_d <= 3.0 * tau_m {
+                let h = 1.0 / 96.0;
+                let mut s = 0.0;
+                for i in 1..=96 {
+                    let w = i as f64 * h;
+                    let tp = t_d * w * w;
+                    let weight = if i == 96 { 1.0 } else if i & 1 == 1 { 4.0 } else { 2.0 };
+                    s += weight
+                        * (w * w * w)
+                        * ((tp * tp - t2) / tau2).exp()
+                        * radioactive_ni56_co56_lum_erg_s(tp, 0.6);
+                }
+                (s * (4.0 * t2 / tau2) * (h / 3.0)).max(0.0)
+            } else {
+                let t_lo = (t2 - 36.0 * tau2).max(0.0).sqrt();
+                let h = (t_d - t_lo) / 96.0;
+                let mut s = 0.0;
+                for i in 0..=96 {
+                    let tp = t_lo + i as f64 * h;
+                    if tp <= 0.0 {
+                        continue;
+                    }
+                    let weight = if i == 0 || i == 96 { 1.0 } else if i & 1 == 1 { 4.0 } else { 2.0 };
+                    s += weight
+                        * tp
+                        * ((tp * tp - t2) / tau2).exp()
+                        * radioactive_ni56_co56_lum_erg_s(tp, 0.6);
+                }
+                (s * (2.0 / tau2) * (h / 3.0)).max(0.0)
+            };
+            assert!(rel(opt, ref_val) <= 1e-12, "arnett parity at t={t_d}: opt={opt} ref={ref_val}");
+        }
+
+        // 2. Hoisted LSST r-band horizon parity vs direct blackbody_fnu_cgs bisection
+        let (z_opt, dl_opt) = compute_lsst_r_horizon(1.4e43, 9500.0);
+        let mag_ref = |z: f64| {
+            let dl = transient_luminosity_distance_mpc(z);
+            fnu_to_ab_mag_capped(blackbody_fnu_cgs(1.4e43, 9500.0, 6223.0, z, dl))
+        };
+        let mut lo = 0.0005_f64;
+        let mut hi = 4.0_f64;
+        for _ in 0..36 {
+            let mid = 0.5 * (lo + hi);
+            if mag_ref(mid) <= 24.4 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let z_ref = 0.5 * (lo + hi);
+        let dl_ref = transient_luminosity_distance_mpc(z_ref);
+        assert!(rel(z_opt, z_ref) <= 1e-12);
+        assert!(rel(dl_opt, dl_ref) <= 1e-12);
+
+        // 3. SNR evolution (Sedov-Taylor & PDS geometric stepping) + density sweep parity
+        let snr = compute_snr_feedback(
+            &SnrFeedbackRequest {
+                e_sn_51: Some(1.5),
+                m_ej_msun: Some(8.0),
+                n_h_cm3: Some(0.5),
+                metallicity_zsun: Some(0.7),
+                c_s_kms: Some(12.0),
+                use_snapshot_ism: false,
+                n_points: Some(120),
+            },
+            None,
+        );
+        for pt in &snr.evolution {
+            if pt.phase == "Sedov-Taylor" {
+                let r_ref = sedov_taylor_radius_pc(pt.time_yr, snr.e_sn_51, snr.n_h_cm3);
+                assert!(rel(pt.radius_pc, r_ref) <= 1e-12);
+            } else if pt.phase == "Pressure-Driven Snowplow" {
+                let r_ref = snr.r_sf_pc * (pt.time_yr / snr.t_sf_yr).powf(2.0 / 7.0);
+                assert!(rel(pt.radius_pc, r_ref) <= 1e-12);
+            }
+        }
+        for pt in &snr.density_scaling {
+            let t_ref = snr_shell_formation_time_yr(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let r_ref = sedov_taylor_radius_pc(t_ref, snr.e_sn_51, pt.n_h_cm3);
+            let p_ref = kim_ostriker_p_term_msun_kms(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            assert!(rel(pt.t_sf_z1_kyr, t_ref * 1e-3) <= 1e-12);
+            assert!(rel(pt.r_sf_z1_pc, r_ref) <= 1e-12);
+            assert!(rel(pt.p_term_z1_msun_kms, p_ref) <= 1e-12);
+        }
+
+        // 4. Snapshot ISM environment single-sort / select_nth parity
+        let snap = GasSnapshot::generate_synthetic_cgm(2048, 42);
+        let env = extract_snapshot_ism_environment(&snap);
+        assert!(env.median_nh_cm3.is_finite() && env.p16_nh_cm3 <= env.median_nh_cm3);
+        assert!(env.median_nh_cm3 <= env.p84_nh_cm3);
+        assert!(env.median_z_zsun.is_finite() && env.median_temp_k.is_finite());
     }
 }

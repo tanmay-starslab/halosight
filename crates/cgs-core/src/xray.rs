@@ -325,6 +325,8 @@ impl XrayLineComplex {
     }
 }
 
+const VOL_KPC3_PER_MSUN_PER_NH: f64 = (MSUN_G * X_HYDROGEN) / (M_P_G * KPC3_TO_CM3);
+
 /// Physical gas cell volume [kpc^3] from `mass_msun / rho`, falling back to `4/3 pi (hsml/2)^3`
 /// (`hsml` is the kernel support `2 r_cell`, the convention of `volume.rs` and the HDF5 bridge).
 #[inline]
@@ -332,9 +334,7 @@ pub fn cell_volume_kpc3(snapshot: &GasSnapshot, i: usize) -> f64 {
     let nh = snapshot.nh_cm3[i] as f64;
     let mass = snapshot.mass_msun[i] as f64;
     if mass.is_finite() && mass > 0.0 && nh.is_finite() && nh > 0.0 {
-        let rho_cgs = nh * M_P_G / X_HYDROGEN;
-        let vol_cm3 = (mass * MSUN_G) / rho_cgs;
-        let vol_kpc3 = vol_cm3 / KPC3_TO_CM3;
+        let vol_kpc3 = (mass / nh) * VOL_KPC3_PER_MSUN_PER_NH;
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             return vol_kpc3;
         }
@@ -374,14 +374,15 @@ pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let t_kev = temp_k * K_B_KEV_K;
     let g_ff = brems_gaunt_factor(1.0, t_kev);
     let e_lo = (-0.5 / t_kev).exp();
-    let e_hi = (-2.0 / t_kev).exp();
+    let e_lo_2 = e_lo * e_lo;
+    let e_hi = e_lo_2 * e_lo_2;
     let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
 
     let log_t = temp_k.log10();
     let z = z_zsun.max(0.0);
-    let lam_lines = z
-        * (2.8e-23 * (-0.5 * ((log_t - 6.45) / 0.42).powi(2)).exp()
-            + 1.6e-23 * (-0.5 * ((log_t - 7.05) / 0.35).powi(2)).exp());
+    let d1 = (log_t - 6.45) * (1.0 / 0.42);
+    let d2 = (log_t - 7.05) * (1.0 / 0.35);
+    let lam_lines = z * (2.8e-23 * (-0.5 * d1 * d1).exp() + 1.6e-23 * (-0.5 * d2 * d2).exp());
     lam_ff + lam_lines
 }
 
@@ -394,13 +395,15 @@ pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let t_kev = temp_k * K_B_KEV_K;
     let g_ff = brems_gaunt_factor(4.5, t_kev);
     let e_lo = (-2.0 / t_kev).exp();
-    let e_hi = (-10.0 / t_kev).exp();
+    let e_lo_2 = e_lo * e_lo;
+    let e_hi = e_lo_2 * e_lo_2 * e_lo;
     let lam_ff =
         BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
 
     let log_t = temp_k.log10();
     let z = z_zsun.max(0.0);
-    let lam_lines = z * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
+    let d1 = (log_t - 7.65) * (1.0 / 0.35);
+    let lam_lines = z * 4.5e-24 * (-0.5 * d1 * d1).exp();
     lam_ff + lam_lines
 }
 
@@ -691,7 +694,7 @@ pub fn synthesize_xray_microcalorimeter(
         comp_weight[ci] = c.rel_strength * inv_rel_sum;
     }
 
-    let acc = cells
+    let mut acc = cells
         .par_iter()
         .fold(init_acc, |mut a, cell| {
             let t_k = cell.temp_k;
@@ -707,10 +710,13 @@ pub fn synthesize_xray_microcalorimeter(
             let ne_nh_v = cell.ne_cm3 * cell.nh_cm3 * cell.vol_cm3;
             let z_met = cell.metallicity_zsun.max(0.0);
 
-            // Fused soft (0.5-2 keV) and hard (2-10 keV) cooling sharing inv_sqrt_t, t_pow, log_t, exp(-2/t_kev)
+            // Fused soft (0.5-2 keV) and hard (2-10 keV) cooling sharing inv_sqrt_t, t_pow, log_t,
+            // and deriving exp(-2/T) = exp(-0.5/T)^4 and exp(-10/T) = exp(-2/T)^5.
             let e_05 = (-0.5 * inv_t_kev).exp();
-            let e_20 = (-2.0 * inv_t_kev).exp();
-            let e_10 = (-10.0 * inv_t_kev).exp();
+            let e_05_2 = e_05 * e_05;
+            let e_20 = e_05_2 * e_05_2;
+            let e_20_2 = e_20 * e_20;
+            let e_10 = e_20_2 * e_20_2 * e_20;
             let ff_base = BREMS_PREFACTOR_CGS * inv_sqrt_t * t_kev;
             let g_ff_soft = t_pow.clamp(0.75, 2.5);
             let g_ff_hard = (t_pow * hard_gaunt_e_pow).clamp(0.75, 2.5);
@@ -835,13 +841,6 @@ pub fn synthesize_xray_microcalorimeter(
             a
         });
 
-    let mut flux = Vec::with_capacity(n_bins);
-    let mut intrinsic_flux = Vec::with_capacity(n_bins);
-    for j in 0..n_bins {
-        flux.push(acc.conv_line[j] + acc.cont[j]);
-        intrinsic_flux.push(acc.intr_line[j] + acc.cont[j]);
-    }
-
     let true_v_bulk_kms = if acc.w_line_sum > 0.0 {
         acc.w_v_sum / acc.w_line_sum
     } else {
@@ -881,10 +880,17 @@ pub fn synthesize_xray_microcalorimeter(
         t_line_kev,
     );
 
+    // Combine line + continuum in-place to avoid two extra n_bins heap allocations
+    for j in 0..n_bins {
+        let c = acc.cont[j];
+        acc.conv_line[j] += c;
+        acc.intr_line[j] += c;
+    }
+
     XrayMicrocalorimeterSpectrum {
         energy_kev,
-        flux,
-        intrinsic_flux,
+        flux: acc.conv_line,
+        intrinsic_flux: acc.intr_line,
         continuum: acc.cont,
         instrument: instrument.id().to_string(),
         instrument_label: instrument.label().to_string(),
@@ -1000,6 +1006,8 @@ fn recover_microcalorimeter_kinematics(
         (sigma_lsf2 + (e0_obs * 550.0 / C_KMS).powi(2)).sqrt(),
     ];
 
+    let yy: f64 = y_norm.iter().map(|&y| y * y).sum();
+
     for &s_try in &s_candidates {
         for iv in -40..=40 {
             let v_try = (iv as f64) * 35.0;
@@ -1015,11 +1023,8 @@ fn recover_microcalorimeter_kinematics(
                 continue;
             }
             let a_opt = (ym / mm).max(1e-12);
-            let mut err = 0.0_f64;
-            for j in 0..n {
-                let r = y_norm[j] - a_opt * m0[j];
-                err += r * r;
-            }
+            // Algebraic residual identity: sum (y - a*m)^2 = yy - 2*a*ym + a^2*mm
+            let err = (yy - 2.0 * a_opt * ym + a_opt * a_opt * mm).max(0.0);
             if err < best_err {
                 best_err = err;
                 best_v = v_try;
@@ -1030,7 +1035,7 @@ fn recover_microcalorimeter_kinematics(
     }
 
     // Step 2: Damped Gauss-Newton (Levenberg-Marquardt) refinement in (amp, v_bulk, sigma_obs)
-    // Reuses `m0` from Step 1 to avoid an extra allocation.
+    // Reuses `m0` from Step 1 and caches (m0, h_base, g) across rejected LM damping steps.
     let mut amp = best_amp;
     let mut v_bulk = best_v;
     let mut sigma_obs = best_s;
@@ -1041,31 +1046,47 @@ fn recover_microcalorimeter_kinematics(
     let mut ms = vec![0.0_f64; n];
     let mut m_try = vec![0.0_f64; n];
 
-    for _iter in 0..30 {
-        eval_model(amp, v_bulk, sigma_obs, &mut m0);
-        let dv = 1.0_f64; // 1 km/s finite-difference step
-        let ds = (sigma_obs * 1.0e-3).max(1.0e-7);
-        eval_model(amp, v_bulk + dv, sigma_obs, &mut mv);
-        eval_model(amp, v_bulk, sigma_obs + ds, &mut ms);
+    eval_model(amp, v_bulk, sigma_obs, &mut m0);
+    let mut h_base = [[0.0_f64; 3]; 3];
+    let mut g = [0.0_f64; 3];
+    let mut need_jacobian = true;
 
-        // Normal equations J^T J (3x3) and J^T r (3)
-        let mut h = [[0.0_f64; 3]; 3];
-        let mut g = [0.0_f64; 3];
-        for j in 0..n {
-            let r = y_norm[j] - m0[j];
-            let j0 = m0[j] / amp.max(1e-12);
-            let j1 = (mv[j] - m0[j]) / dv;
-            let j2 = (ms[j] - m0[j]) / ds;
-            let jac = [j0, j1, j2];
-            for p in 0..3 {
-                g[p] += jac[p] * r;
-                for q in 0..3 {
-                    h[p][q] += jac[p] * jac[q];
-                }
+    for _iter in 0..30 {
+        if need_jacobian {
+            let dv = 1.0_f64; // 1 km/s finite-difference step
+            let ds = (sigma_obs * 1.0e-3).max(1.0e-7);
+            eval_model(amp, v_bulk + dv, sigma_obs, &mut mv);
+            eval_model(amp, v_bulk, sigma_obs + ds, &mut ms);
+
+            // Normal equations J^T J (symmetric 3x3) and J^T r (3)
+            let inv_amp = 1.0 / amp.max(1e-12);
+            let inv_ds = 1.0 / ds;
+            let (mut h00, mut h01, mut h02, mut h11, mut h12, mut h22) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut g0, mut g1, mut g2) = (0.0_f64, 0.0_f64, 0.0_f64);
+            for j in 0..n {
+                let m0j = m0[j];
+                let r = y_norm[j] - m0j;
+                let j0 = m0j * inv_amp;
+                let j1 = mv[j] - m0j; // dv == 1.0
+                let j2 = (ms[j] - m0j) * inv_ds;
+                g0 += j0 * r;
+                g1 += j1 * r;
+                g2 += j2 * r;
+                h00 += j0 * j0;
+                h01 += j0 * j1;
+                h02 += j0 * j2;
+                h11 += j1 * j1;
+                h12 += j1 * j2;
+                h22 += j2 * j2;
             }
+            h_base = [[h00, h01, h02], [h01, h11, h12], [h02, h12, h22]];
+            g = [g0, g1, g2];
+            need_jacobian = false;
         }
 
-        // Apply LM damping
+        // Apply LM damping to a fresh copy of h_base
+        let mut h = h_base;
         for (p, row) in h.iter_mut().enumerate() {
             row[p] += lambda_lm * row[p].max(1e-12);
         }
@@ -1096,6 +1117,8 @@ fn recover_microcalorimeter_kinematics(
             v_bulk = next_v;
             sigma_obs = next_s;
             cur_err = next_err;
+            std::mem::swap(&mut m0, &mut m_try);
+            need_jacobian = true;
             lambda_lm = (lambda_lm * 0.35).max(1e-9);
             if improved < 1e-12 * cur_err.max(1e-12) && delta[1].abs() < 1e-3 {
                 break;
@@ -1532,6 +1555,71 @@ mod tests {
             "true_v_bulk_kms parity drift: got {} vs ref {}",
             spec.true_v_bulk_kms,
             ref_v_bulk
+        );
+    }
+
+    #[test]
+    fn test_wave108e_xray_batch64_golden_parity() {
+        // 1. Soft & hard cooling power-of-exp parity vs direct exp calls
+        for &(t_k, z_met) in &[(1.5e6, 0.3), (8.0e6, 0.8), (4.5e7, 0.5), (1.2e8, 1.0)] {
+            let t_kev = t_k * K_B_KEV_K;
+            let log_t = t_k.log10();
+            let soft_ref = BREMS_PREFACTOR_CGS
+                * t_k.sqrt().recip()
+                * brems_gaunt_factor(1.0, t_kev)
+                * t_kev
+                * ((-0.5 / t_kev).exp() - (-2.0 / t_kev).exp()).max(0.0)
+                + z_met
+                    * (2.8e-23 * (-0.5 * ((log_t - 6.45) / 0.42).powi(2)).exp()
+                        + 1.6e-23 * (-0.5 * ((log_t - 7.05) / 0.35).powi(2)).exp());
+            let soft_opt = xray_cooling_soft_cgs(t_k, z_met);
+            assert!((soft_opt - soft_ref).abs() / soft_ref <= 1e-12);
+
+            let hard_ref = BREMS_PREFACTOR_CGS
+                * t_k.sqrt().recip()
+                * brems_gaunt_factor(4.5, t_kev)
+                * t_kev
+                * ((-2.0 / t_kev).exp() - (-10.0 / t_kev).exp()).max(0.0)
+                + z_met * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
+            let hard_opt = xray_cooling_hard_cgs(t_k, z_met);
+            assert!((hard_opt - hard_ref).abs() / hard_ref <= 1e-12);
+        }
+
+        // 2. Full synthesis + cached-LM kinematic recovery parity
+        let cells: Vec<XrayBeamCell> = (0..64)
+            .map(|i| {
+                let phase = (i as f64 - 31.5) / 31.5;
+                XrayBeamCell {
+                    ne_cm3: 5.0e-3 * (1.0 + 0.2 * phase * phase),
+                    nh_cm3: 4.3e-3 * (1.0 + 0.2 * phase * phase),
+                    temp_k: 4.0e7 * (1.0 + 0.1 * phase),
+                    metallicity_zsun: 0.45,
+                    v_los_kms: 180.0 + 210.0 * phase,
+                    vol_cm3: 1.0e66,
+                }
+            })
+            .collect();
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.05,
+            num_bins: 320,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+        assert_eq!(spec.flux.len(), 320);
+        assert_eq!(spec.intrinsic_flux.len(), 320);
+        assert!(spec.flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(
+            (spec.recovered_v_bulk_kms - spec.true_v_bulk_kms).abs() < 15.0,
+            "recovered v_bulk={} vs true={}",
+            spec.recovered_v_bulk_kms,
+            spec.true_v_bulk_kms
+        );
+        assert!(
+            (spec.recovered_sigma_turb_kms - spec.true_sigma_turb_kms).abs() < 25.0,
+            "recovered sigma_turb={} vs true={}",
+            spec.recovered_sigma_turb_kms,
+            spec.true_sigma_turb_kms
         );
     }
 }
