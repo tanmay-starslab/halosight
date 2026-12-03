@@ -802,7 +802,7 @@ pub fn build_assembly_history_from_raw(
     let mut mpb_chrono_indices = mpb_indices.clone();
     let is_strictly_desc = mpb_chrono_indices
         .windows(2)
-        .all(|w| nodes[w[0]].snap_num >= nodes[w[1]].snap_num);
+        .all(|w| nodes[w[0]].snap_num > nodes[w[1]].snap_num);
     if is_strictly_desc {
         mpb_chrono_indices.reverse();
     } else {
