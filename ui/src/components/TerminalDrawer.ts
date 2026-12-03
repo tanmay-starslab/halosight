@@ -1,3 +1,4 @@
+import '../styles/terminal-drawer.css';
 import { API_BASE } from '../api/client';
 import { settingsStore, type StudioSettings } from '../state/settingsStore';
 import { escapeHtml } from '../utils/mathFormat';

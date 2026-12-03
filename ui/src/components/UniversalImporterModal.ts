@@ -1,3 +1,4 @@
+import '../styles/universal-importer-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';

@@ -1,3 +1,4 @@
+import '../styles/agent-dashboard.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { escapeHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';

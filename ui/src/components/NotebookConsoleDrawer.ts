@@ -1,3 +1,4 @@
+import '../styles/notebook-console-drawer.css';
 import { API_BASE } from '../api/client';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
