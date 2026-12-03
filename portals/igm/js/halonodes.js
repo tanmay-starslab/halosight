@@ -22,14 +22,14 @@ export async function loadCosmicWebHalos(url = new URL("../data/cosmic_web_halos
 }
 
 const HALO_CSS = `
-.v3d-halo-hud{position:absolute;right:14px;left:auto;top:58px;z-index:60;width:min(316px,calc(100% - 88px));padding:11px 13px 12px;
+.v3d-halo-hud{position:absolute;right:14px;left:auto;top:124px;z-index:60;width:min(316px,calc(100% - 88px));padding:11px 13px 12px;
   border:1px solid var(--cgs-glass-border,rgba(255,255,255,.12));border-radius:var(--r-m,16px);
   background:var(--cgs-glass-bg-strong,rgba(23,23,23,.92));
   box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 18px 44px rgba(0,0,0,.55);
   backdrop-filter:blur(24px) saturate(1.4);-webkit-backdrop-filter:blur(24px) saturate(1.4);
   color:var(--cgs-ink,#f4f4f5);font:12px/1.4 var(--sans,system-ui,sans-serif);pointer-events:auto;color-scheme:dark;
   transition:opacity .18s ease,transform .18s ease}
-.v3d-halo-hud[hidden],.v3d-thumb .v3d-halo-hud{display:none!important}
+.v3d-halo-hud[hidden],.v3d-thumb .v3d-halo-hud,.v3d:has(#v3-save-pop:not([hidden])) .v3d-halo-hud{display:none!important}
 .v3d-halo-hud .hh-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
 .v3d-halo-hud .hh-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
   font:600 10px/1.3 var(--mono,ui-monospace,monospace);letter-spacing:.08em;text-transform:uppercase}
@@ -373,6 +373,13 @@ export function createHaloOverlay({
 
     const portalA = hud.querySelector("#v3-halo-portal");
     portalA.href = h.portal_url || (isCl ? `https://icm.tanmaysingh.uk/?g=${h.id}#tab=3d` : `https://galaxies.tanmaysingh.uk/?g=${h.id}#tab=3d`);
+    const v3dRoot = stage.closest?.(".v3d") || stage.parentElement || document;
+    const savePop = v3dRoot?.querySelector?.("#v3-save-pop");
+    if (savePop && !savePop.hidden) {
+      savePop.hidden = true;
+      v3dRoot.querySelector?.("#v3-save-stage")?.setAttribute("aria-expanded", "false");
+      v3dRoot.querySelector?.("#v3-save-open")?.setAttribute("aria-expanded", "false");
+    }
     hud.hidden = false;
   }
 
