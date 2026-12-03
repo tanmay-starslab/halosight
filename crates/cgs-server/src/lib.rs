@@ -534,7 +534,9 @@ impl AppState {
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
             ai_workspace: ai_workspace::AiWorkspaceState::default(),
-            agent_orchestrator: agent_orchestrator::AgentOrchestratorState::new(),
+            agent_orchestrator: agent_orchestrator::AgentOrchestratorState::with_storage(
+                cache_dir_buf.join("orchestrator_dags.json"),
+            ),
             tng_api: tng_api::TngApiConfig::from_env(),
             tng_archive_downloads: tng_spectra::TngArchiveDownloadStore::new(),
             remote_ssh,
@@ -1356,6 +1358,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/cluster/jobs/{id}/logs",
             get(slurm_cluster::job_logs_handler),
         )
+        .route(
+            "/api/cluster/jobs/{id}/cancel",
+            post(slurm_cluster::job_cancel_handler),
+        )
         // Phase A5: Astro-Orca Multi-Agent Science DAG Orchestrator
         .route(
             "/api/orchestrator/templates",
@@ -1372,6 +1378,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/orchestrator/dags/{id}/nodes/{node_id}/approve",
             post(agent_orchestrator::dag_node_approve_handler),
+        )
+        .route(
+            "/api/orchestrator/dags/{id}/nodes/{node_id}/retry",
+            post(agent_orchestrator::dag_node_retry_handler),
         )
         .route(
             "/api/orchestrator/dags/{id}/nodes/{node_id}/slurm-status",

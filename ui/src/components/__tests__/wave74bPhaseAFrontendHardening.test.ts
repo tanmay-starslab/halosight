@@ -446,7 +446,7 @@ describe('Wave-74B Phase A: ClusterWorkbenchPanel hardening', () => {
     assert.ok(validateSbatchFormDraft({ ...draft, gpuType: 'a100; id' }));
     assert.ok(validateSbatchFormDraft({ ...draft, nodes: Number.NaN }));
     assert.ok(validateSbatchFormDraft({ ...draft, cpusPerTask: Number.NaN }));
-    assert.equal(validateSbatchFormDraft({ ...draft, gpuType: 'a100' }), null);
+    assert.equal(validateSbatchFormDraft({ ...draft, gpus: 1, gpuType: 'a100' }), null);
   });
 
   it('rejects non-JSON 2xx responses without corrupting status, guards submitBatchJob re-entrancy, and aborts preview on edit/unmount', async () => {

@@ -2072,6 +2072,58 @@ impl AiWorkspaceState {
         }
     }
 
+    /// Mirror an artifact produced by another subsystem (e.g., Astro-Orca DAG nodes) into the
+    /// shared `/api/ai/artifacts` workspace store, deduplicating by `id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_external_artifact(
+        &self,
+        id: String,
+        name: String,
+        format: String,
+        mime_type: String,
+        task_id: Option<String>,
+        summary: String,
+        content: String,
+        created_at_ms: u64,
+    ) {
+        let size_bytes = content.len();
+        if size_bytes > MAX_ARTIFACT_BYTES {
+            return;
+        }
+        let Ok(mut guard) = self.inner.artifacts.write() else {
+            return;
+        };
+        if let Some(existing) = guard.iter_mut().find(|a| a.id == id) {
+            existing.summary = summary;
+            existing.content = content;
+            existing.size_bytes = size_bytes;
+            existing.created_at_ms = created_at_ms;
+            return;
+        }
+        let next_ver = guard
+            .iter()
+            .filter(|a| a.name == name)
+            .map(|a| a.version)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if guard.len() >= MAX_ARTIFACTS {
+            guard.remove(0);
+        }
+        guard.push(AiArtifact {
+            id,
+            name,
+            version: next_ver,
+            format,
+            mime_type,
+            task_id,
+            summary,
+            content,
+            size_bytes,
+            created_at_ms,
+        });
+    }
+
     pub fn with_proxy_test_config(
         skills_dir: PathBuf,
         timeout: Duration,
