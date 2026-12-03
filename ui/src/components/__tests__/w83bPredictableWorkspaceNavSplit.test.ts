@@ -340,4 +340,37 @@ describe('Wave-83B Predictable Workspace Navigation & Explicit Split View Toggle
     assert.match(mainSrc, /store\.toggleSwapPanes\(\)/);
     assert.match(mainSrc, /split\.resetRatio\(\)/);
   });
+
+  it('SpectraPane, StatusBar, CommandPalette, TopHeader View menu, and Tauri menus stay consistent with active workspace', () => {
+    const spectraSrc = uiSrc('components/SpectraPane.ts');
+    const statusBarSrc = uiSrc('components/StatusBar.ts');
+    const paletteSrc = uiSrc('components/CommandPalette.ts');
+    const headerSrc = uiSrc('components/TopHeader.ts');
+    const mainSrc = uiSrc('main.ts');
+
+    // Codex P1 #1: SpectraPane deferred initial cast uses effective split layout + workspaceRouter subscription
+    assert.match(spectraSrc, /resolveEffectiveSplitLayout\(\s*workspaceRouter\.getActive\(\),\s*initState\.layoutMode/);
+    assert.match(spectraSrc, /this\.unsubWorkspace = workspaceRouter\.subscribe\(/);
+    assert.match(spectraSrc, /this\.unsubWorkspace\?\.\(\)/);
+    assert.match(spectraSrc, /resolveEffectiveSplitLayout\(\s*workspaceRouter\.getActive\(\),\s*st\.layoutMode/);
+
+    // Codex P1 #2: Legacy layout actions route Spectra focus to the spectra workspace
+    assert.match(paletteSrc, /resolveEffectiveSplitLayout\(activeWs, store\.get\(\)\.layoutMode\)/);
+    assert.match(paletteSrc, /selectWs\('spectra'\)/);
+    const menuSpectraIdx = mainSrc.indexOf("case 'menu:layout-spectra':");
+    assert.ok(menuSpectraIdx > 0);
+    const menuSpectraSlice = mainSrc.slice(menuSpectraIdx, menuSpectraIdx + 200);
+    assert.match(menuSpectraSlice, /activateWorkspace\('spectra'\)/);
+    assert.match(headerSrc, /case 'toggle-3d-pane':[\s\S]*?selectWs\('spectra'\)/);
+
+    // Codex P2 #3: StatusBar never remaps spectra workspace back to cgm based on layoutMode
+    const sbStart = statusBarSrc.indexOf('function resolveEffectiveWorkspace(');
+    const sbEnd = statusBarSrc.indexOf('}', sbStart);
+    assert.ok(sbStart > 0 && sbEnd > sbStart);
+    const sbFn = statusBarSrc.slice(sbStart, sbEnd + 1);
+    assert.ok(
+      !sbFn.includes("return 'cgm'") && !sbFn.includes("return 'spectra'"),
+      'StatusBar.resolveEffectiveWorkspace must return active workspace directly',
+    );
+  });
 });

@@ -91,6 +91,7 @@ import {
   buildMainWindowUrl,
   isPopoutSearch,
   isSplitViewActive,
+  resolveEffectiveSplitLayout,
   type WorkspaceId,
   workspaceRouter,
 } from './state/workspaceRouter';
@@ -6969,15 +6970,17 @@ function bootstrap(): void {
           break;
         case 'menu:layout-split':
           uisfx.play('select');
+          if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
           store.patch({ layoutMode: 'split' });
           break;
         case 'menu:layout-3d':
           uisfx.play('select');
+          if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
           store.patch({ layoutMode: '3d' });
           break;
         case 'menu:layout-spectra':
           uisfx.play('select');
-          store.patch({ layoutMode: 'spectra' });
+          if (workspaceRouter.getActive() !== 'spectra') activateWorkspace('spectra');
           break;
         case 'menu:tab-analysis':
           uisfx.play('select');
@@ -7363,7 +7366,10 @@ function bootstrap(): void {
       e.preventDefault();
       applyCameraPreset('reset');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'v') {
-      if (st.layoutMode !== '3d' && getActiveRightTab(spectra.el) === 'spectra') {
+      if (
+        resolveEffectiveSplitLayout(workspaceRouter.getActive(), st.layoutMode) !== '3d' &&
+        getActiveRightTab(spectra.el) === 'spectra'
+      ) {
         e.preventDefault();
         const nextMode = spectra.toggleSpectraViewMode();
         showToast(
@@ -7416,7 +7422,7 @@ function bootstrap(): void {
       // When a comparison reference is pinned and user is in Spectra Focus (or right pane focused),
       // B cycles Overlay -> Δ Diff -> Blink (or toggles blink frame); otherwise B toggles 3D ROI Probe.
       const inRightPane =
-        st.layoutMode === 'spectra' ||
+        resolveEffectiveSplitLayout(workspaceRouter.getActive(), st.layoutMode) === 'spectra' ||
         Boolean(!e.fromIframe && target?.closest('.spectra-root, .analysis-root'));
       if (getPinnedRef() && inRightPane) {
         if (getCompareMode() === 'blink') {

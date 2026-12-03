@@ -16,7 +16,12 @@ import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { SCIENCE_WORKFLOWS } from '../state/workflowEngine';
 import { listWorkspacePresets } from '../state/workspacePresets';
-import { WORKSPACES, type WorkspaceId } from '../state/workspaceRouter';
+import {
+  WORKSPACES,
+  resolveEffectiveSplitLayout,
+  workspaceRouter,
+  type WorkspaceId,
+} from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
@@ -1995,9 +2000,24 @@ export class CommandPalette {
       'layout split 3d spectra focus pane',
       20,
       () => {
-        const cur = store.get().layoutMode;
-        const next = cur === 'split' ? '3d' : cur === '3d' ? 'spectra' : 'split';
-        store.patch({ layoutMode: next });
+        const activeWs = workspaceRouter.getActive();
+        const effective = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+        const selectWs = (ws: WorkspaceId) => {
+          if (this.extraActions.onSelectWorkspace) {
+            this.extraActions.onSelectWorkspace(ws);
+          } else {
+            workspaceRouter.setActive(ws);
+          }
+        };
+        if (effective === 'split') {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: '3d' });
+        } else if (effective === '3d') {
+          selectWs('spectra');
+        } else {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: 'split' });
+        }
       },
     );
     this.pushItem(

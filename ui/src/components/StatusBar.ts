@@ -73,10 +73,8 @@ const renderSbSoundIcon = (enabled: boolean) =>
 
 function resolveEffectiveWorkspace(
   ws: WorkspaceId,
-  layoutMode: StudioState['layoutMode'],
+  _layoutMode?: StudioState['layoutMode'],
 ): WorkspaceId {
-  if (ws === 'cgm' && layoutMode === 'spectra') return 'spectra';
-  if (ws === 'spectra' && layoutMode !== 'spectra') return 'cgm';
   return ws;
 }
 

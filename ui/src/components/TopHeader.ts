@@ -906,14 +906,45 @@ export class TopHeader {
         uisfx.play('click');
         store.toggleRail();
         break;
-      case 'toggle-3d-pane':
+      case 'toggle-3d-pane': {
         uisfx.play('select');
-        store.toggle3DPane();
+        const activeWs = workspaceRouter.getActive();
+        const effectiveLayout = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+        const selectWs = (ws: WorkspaceId) => {
+          if (this.actions.onSelectWorkspace) {
+            this.actions.onSelectWorkspace(ws);
+          } else {
+            workspaceRouter.setActive(ws);
+          }
+        };
+        if (effectiveLayout === 'spectra') {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: 'split' });
+        } else {
+          selectWs('spectra');
+        }
         break;
-      case 'toggle-spectra-pane':
+      }
+      case 'toggle-spectra-pane': {
         uisfx.play('select');
-        store.toggleSpectraPane();
+        const activeWs = workspaceRouter.getActive();
+        const effectiveLayout = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+        const selectWs = (ws: WorkspaceId) => {
+          if (this.actions.onSelectWorkspace) {
+            this.actions.onSelectWorkspace(ws);
+          } else {
+            workspaceRouter.setActive(ws);
+          }
+        };
+        if (effectiveLayout === '3d') {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: 'split' });
+        } else {
+          if (activeWs !== 'cgm') selectWs('cgm');
+          store.patch({ layoutMode: '3d' });
+        }
         break;
+      }
       case 'toggle-status-bar': {
         const next = !settingsStore.get().showPerfFooter;
         uisfx.play(next ? 'toggle-on' : 'toggle-off');
