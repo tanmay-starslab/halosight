@@ -437,7 +437,7 @@ impl TerminalSession {
             return None;
         }
         let chunk = {
-            let mut guard = self.inner.lock().ok()?;
+            let mut guard = self.lock_inner();
             let c = guard.ring.push_and_clone(command_id, stream, text);
             guard.updated_at_ms = now_epoch_ms();
             c
@@ -455,9 +455,7 @@ impl TerminalSession {
         timed_out: bool,
     ) {
         let event = {
-            let Ok(guard) = self.inner.lock() else {
-                return;
-            };
+            let guard = self.lock_inner();
             TerminalStreamEvent::Status {
                 session_id: self.id.clone(),
                 cwd: guard.cwd.to_string_lossy().to_string(),
@@ -479,11 +477,7 @@ impl TerminalSession {
         let pgid = self.active_pgid.load(Ordering::Acquire);
         if pgid > 1 && interrupt_process_group(pgid) {
             self.active_interrupted.store(true, Ordering::Release);
-            let cmd_id = self
-                .inner
-                .lock()
-                .map(|g| g.command_seq)
-                .unwrap_or(0);
+            let cmd_id = self.lock_inner().command_seq;
             let _ = self.push_chunk(cmd_id, "system", "^C (SIGINT)".to_string());
             return true;
         }
@@ -493,7 +487,8 @@ impl TerminalSession {
     /// Cancel any running command in this session and SIGKILL its process group immediately.
     pub fn cancel_active(&self) -> bool {
         let mut had_active = false;
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self.lock_inner();
             if let Some(token) = guard.active_cancel.take() {
                 token.cancel();
                 had_active = true;
@@ -507,8 +502,18 @@ impl TerminalSession {
         had_active
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, TerminalSessionInner> {
+        self.inner.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!(
+                session_id = %self.id,
+                "recovering poisoned terminal session mutex"
+            );
+            poisoned.into_inner()
+        })
+    }
+
     fn summary(&self) -> TerminalSessionSummary {
-        let guard = self.inner.lock().expect("terminal session lock poisoned");
+        let guard = self.lock_inner();
         TerminalSessionSummary {
             id: self.id.clone(),
             label: guard.label.clone(),
@@ -598,6 +603,24 @@ impl TerminalState {
     pub fn with_python_env_override(mut self, prefix: impl Into<PathBuf>) -> Self {
         self.python_env_override = Some(prefix.into());
         self
+    }
+
+    fn read_sessions(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<TerminalSession>>> {
+        self.sessions.read().unwrap_or_else(|poisoned| {
+            tracing::warn!("recovering poisoned terminal sessions read lock");
+            poisoned.into_inner()
+        })
+    }
+
+    fn write_sessions(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Arc<TerminalSession>>> {
+        self.sessions.write().unwrap_or_else(|poisoned| {
+            tracing::warn!("recovering poisoned terminal sessions write lock");
+            poisoned.into_inner()
+        })
     }
 
     /// True only when explicitly opted in via `CGS_ENABLE_LOCAL_TERMINAL=1` (or test override).
@@ -714,10 +737,9 @@ impl TerminalState {
 
     /// Cancel and drop all active sessions (used for deterministic cleanup).
     pub fn shutdown_all_sessions(&self) {
-        if let Ok(mut map) = self.sessions.write() {
-            for (_, session) in map.drain() {
-                let _ = session.cancel_active();
-            }
+        let mut map = self.write_sessions();
+        for (_, session) in map.drain() {
+            let _ = session.cancel_active();
         }
     }
 }
@@ -1159,7 +1181,8 @@ impl Drop for SessionExecDropGuard {
             self.session
                 .active_interrupted
                 .store(false, Ordering::Release);
-            if let Ok(mut inner) = self.session.inner.lock() {
+            {
+                let mut inner = self.session.lock_inner();
                 inner.running = false;
                 inner.active_command = None;
                 inner.active_cancel = None;
@@ -1612,9 +1635,7 @@ pub async fn list_sessions_handler(State(state): State<AppState>) -> Response {
     let (sessions, allowed_roots, active_env) = if enabled {
         let mut list: Vec<TerminalSessionSummary> = state
             .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned")
+            .read_sessions()
             .values()
             .map(|s| s.summary())
             .collect();
@@ -1696,11 +1717,7 @@ pub async fn create_session_handler(
     ));
 
     {
-        let mut sessions = state
-            .terminal
-            .sessions
-            .write()
-            .expect("terminal sessions lock poisoned");
+        let mut sessions = state.terminal.write_sessions();
         if sessions.len() >= MAX_TERMINAL_SESSIONS {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -1729,11 +1746,7 @@ pub async fn session_output_handler(
     }
 
     let session = {
-        let sessions = state
-            .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned");
+        let sessions = state.terminal.read_sessions();
         sessions.get(&id).cloned()
     };
     let Some(session) = session else {
@@ -1744,7 +1757,7 @@ pub async fn session_output_handler(
             .into_response();
     };
 
-    let guard = session.inner.lock().expect("terminal session lock poisoned");
+    let guard = session.lock_inner();
     let resp = SessionOutputResponse {
         session_id: session.id.clone(),
         label: guard.label.clone(),
@@ -1797,11 +1810,7 @@ pub async fn session_stream_handler(
     }
 
     let session = {
-        let sessions = state
-            .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned");
+        let sessions = state.terminal.read_sessions();
         sessions.get(&id).cloned()
     };
     let Some(session) = session else {
@@ -1821,7 +1830,7 @@ pub async fn session_stream_handler(
     // Subscribe BEFORE reading backlog so no chunks are missed between snapshot and live stream.
     let mut rx = session.events_tx.subscribe();
     let (snapshot_event, backlog) = {
-        let guard = session.inner.lock().expect("terminal session lock poisoned");
+        let guard = session.lock_inner();
         let snap = TerminalStreamEvent::Snapshot {
             session_id: session.id.clone(),
             label: guard.label.clone(),
@@ -1922,9 +1931,7 @@ pub async fn session_stream_handler(
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let missed = {
-                                let Ok(guard) = stream_session.inner.lock() else {
-                                    break;
-                                };
+                                let guard = stream_session.lock_inner();
                                 guard.ring.since(Some(last_sent_seq))
                             };
                             for chunk in missed {
@@ -1988,11 +1995,7 @@ pub async fn session_interrupt_handler(
     }
 
     let session = {
-        let sessions = state
-            .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned");
+        let sessions = state.terminal.read_sessions();
         sessions.get(&id).cloned()
     };
     let Some(session) = session else {
@@ -2038,11 +2041,7 @@ pub async fn session_cancel_handler(
     }
 
     let session = {
-        let sessions = state
-            .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned");
+        let sessions = state.terminal.read_sessions();
         sessions.get(&id).cloned()
     };
     let Some(session) = session else {
@@ -2072,11 +2071,7 @@ pub async fn session_clear_handler(
     }
 
     let session = {
-        let sessions = state
-            .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned");
+        let sessions = state.terminal.read_sessions();
         sessions.get(&id).cloned()
     };
     let Some(session) = session else {
@@ -2088,7 +2083,7 @@ pub async fn session_clear_handler(
     };
 
     let next_seq = {
-        let mut guard = session.inner.lock().expect("terminal session lock poisoned");
+        let mut guard = session.lock_inner();
         guard.ring.clear();
         guard.updated_at_ms = now_epoch_ms();
         guard.ring.next_seq()
@@ -2116,11 +2111,7 @@ pub async fn delete_session_handler(
     }
 
     let removed = {
-        let mut sessions = state
-            .terminal
-            .sessions
-            .write()
-            .expect("terminal sessions lock poisoned");
+        let mut sessions = state.terminal.write_sessions();
         sessions.remove(&id)
     };
     let Some(session) = removed else {
@@ -2175,11 +2166,7 @@ pub async fn session_exec_handler(
     }
 
     let session = {
-        let sessions = state
-            .terminal
-            .sessions
-            .read()
-            .expect("terminal sessions lock poisoned");
+        let sessions = state.terminal.read_sessions();
         sessions.get(&id).cloned()
     };
     let Some(session) = session else {
@@ -2199,7 +2186,7 @@ pub async fn session_exec_handler(
 
     // Determine effective starting cwd (validating any explicit override against allowed roots).
     let (start_cwd, active_env_cfg, command_id, cancel_token) = {
-        let mut guard = session.inner.lock().expect("terminal session lock poisoned");
+        let mut guard = session.lock_inner();
         let base_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match validate_confined_cwd(Path::new(raw), &allowed_roots) {
                 Ok(valid) => {
@@ -2370,21 +2357,18 @@ pub async fn session_exec_handler(
         Ok(c) => c,
         Err(err) => {
             session_drop_guard.disarm();
-            let err_chunk = if let Ok(mut guard) = session.inner.lock() {
+            let err_chunk = {
+                let mut guard = session.lock_inner();
                 guard.running = false;
                 guard.active_command = None;
                 guard.active_cancel = None;
-                Some(guard.ring.push_and_clone(
+                guard.ring.push_and_clone(
                     command_id,
                     "stderr",
                     format!("Failed to spawn shell: {err}"),
-                ))
-            } else {
-                None
+                )
             };
-            if let Some(chunk) = err_chunk {
-                let _ = session.events_tx.send(TerminalStreamEvent::Chunk(chunk));
-            }
+            let _ = session.events_tx.send(TerminalStreamEvent::Chunk(err_chunk));
             session.emit_status(None, false, false, false);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2517,7 +2501,7 @@ pub async fn session_exec_handler(
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let (final_cwd, active_env_name, next_seq, extra_chunks) = {
-        let mut inner = session.inner.lock().expect("terminal session lock poisoned");
+        let mut inner = session.lock_inner();
         inner.running = false;
         inner.active_command = None;
         inner.active_cancel = None;
@@ -4102,6 +4086,152 @@ mod tests {
             body["cwd"].as_str().unwrap(),
             canon_worker_dir.to_string_lossy()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn terminal_handlers_recover_cleanly_from_poisoned_session_and_registry_locks() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-poison-recovery");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state.clone());
+
+        // Create a session via the HTTP API
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "label": "poison-test", "activate_env": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created = read_json(create_resp).await;
+        let session_id = created["id"].as_str().unwrap().to_string();
+
+        // Deliberately poison both the per-session inner Mutex and the sessions RwLock
+        let session_arc = {
+            let guard = state.terminal.read_sessions();
+            guard.get(&session_id).cloned().unwrap()
+        };
+        let s_clone = Arc::clone(&session_arc);
+        let _ = std::thread::spawn(move || {
+            let _guard = s_clone.inner.lock().unwrap();
+            panic!("simulated panic while holding session mutex");
+        })
+        .join();
+        assert!(session_arc.inner.is_poisoned());
+
+        let reg_clone = Arc::clone(&state.terminal.sessions);
+        let _ = std::thread::spawn(move || {
+            let _guard = reg_clone.write().unwrap();
+            panic!("simulated panic while holding sessions rwlock");
+        })
+        .join();
+        assert!(state.terminal.sessions.is_poisoned());
+
+        // All HTTP endpoints must recover cleanly without panicking
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/terminal/sessions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = read_json(list_resp).await;
+        assert_eq!(list_body["sessions"].as_array().unwrap().len(), 1);
+
+        // Verify push_chunk, emit_status, cancel_active, and SessionExecDropGuard recover cleanly
+        let pushed = session_arc.push_chunk(1, "stdout", "recovered-output\n".to_string());
+        assert!(pushed.is_some());
+        {
+            let mut guard = session_arc.lock_inner();
+            guard.running = true;
+            guard.active_cancel = Some(CancellationToken::new());
+        }
+        assert!(session_arc.cancel_active());
+        {
+            let mut guard = session_arc.lock_inner();
+            guard.running = true;
+            guard.active_command = Some("echo hi".to_string());
+        }
+        {
+            let _drop_guard = SessionExecDropGuard::new(Arc::clone(&session_arc));
+        }
+        {
+            let guard = session_arc.lock_inner();
+            assert!(!guard.running);
+            assert!(guard.active_command.is_none());
+        }
+
+        let out_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/output"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out_resp.status(), StatusCode::OK);
+        let out_body = read_json(out_resp).await;
+        assert!(
+            out_body["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["text"].as_str() == Some("recovered-output\n")),
+            "expected push_chunk output to survive poisoned mutex recovery"
+        );
+
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/clear"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/terminal/sessions/{session_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
