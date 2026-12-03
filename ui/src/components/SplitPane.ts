@@ -94,7 +94,7 @@ export class SplitPane {
     this.divider.setAttribute('aria-valuemin', String(Math.round(MIN_SPLIT_RATIO * 100)));
     this.divider.setAttribute('aria-valuemax', String(Math.round(MAX_SPLIT_RATIO * 100)));
     this.divider.tabIndex = 0;
-    this.divider.title = 'Drag to resize panes (double-click to reset to default 42/58 split)';
+    this.divider.setAttribute('data-tooltip', 'Drag to resize panes (double-click to reset to default 42/58 split)');
 
     this.rightPane = document.createElement('section');
     this.rightPane.id = 'cgs-ws-panel-spectra';

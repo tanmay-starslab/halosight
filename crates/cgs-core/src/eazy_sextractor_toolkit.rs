@@ -525,18 +525,19 @@ pub fn igm_transmission(lam_rest_um: f64, z: f64) -> f64 {
     if z <= 1e-4 {
         return 1.0;
     }
+    let one_plus_z = 1.0 + z;
     if lam_rest_um < 0.0912 {
         // Lyman-continuum absorption shortward of 912 A.
-        let tau_lc = 0.25 * (1.0 + z).powf(3.0) + 12.0 * (z / (1.0 + z));
+        let tau_lc = 0.25 * (one_plus_z * one_plus_z * one_plus_z) + 12.0 * (z / one_plus_z);
         return (-tau_lc.min(40.0)).exp();
     }
     if lam_rest_um < 0.1216 {
         // Lyman-alpha & Lyman-beta forest blanketing (Madau 1995, ApJ 441, 18, Eq. 15).
-        let lam_obs = lam_rest_um * (1.0 + z);
-        let z_eff_lya = (lam_obs / 0.1216 - 1.0).max(0.0);
+        let lam_obs = lam_rest_um * one_plus_z;
+        let z_eff_lya = (lam_obs * (1.0 / 0.1216) - 1.0).max(0.0);
         let tau_lya = 0.0036 * (1.0 + z_eff_lya).powf(3.46);
         let tau_lyb = if lam_rest_um < 0.1026 {
-            let z_eff_lyb = (lam_obs / 0.1026 - 1.0).max(0.0);
+            let z_eff_lyb = (lam_obs * (1.0 / 0.1026) - 1.0).max(0.0);
             0.0017 * (1.0 + z_eff_lyb).powf(3.46)
         } else {
             0.0
@@ -546,65 +547,139 @@ pub fn igm_transmission(lam_rest_um: f64, z: f64) -> f64 {
     1.0
 }
 
+#[inline]
+fn template_step(x: f64, x0: f64, inv_w: f64) -> f64 {
+    1.0 / (1.0 + (-(x - x0) * inv_w).exp())
+}
+
+#[inline]
+fn template_line_unit(x: f64, x0: f64, inv_sigma: f64) -> f64 {
+    let d = (x - x0) * inv_sigma;
+    (-0.5 * d * d).exp()
+}
+
+/// Evaluate all `NUM_EAZY_TEMPLATES` rest-frame templates simultaneously at `lam_um`,
+/// sharing the common Lyman-limit break, emission-line Gaussians, and wavelength ratios.
+#[inline]
+fn evaluate_rest_all_templates_fnu(lam_um: f64) -> [f64; NUM_EAZY_TEMPLATES] {
+    const LN10_CALZETTI_FACTOR: f64 = -0.4 * 2.0 / 4.05 * std::f64::consts::LN_10;
+
+    let l = lam_um.max(0.05);
+    let lyman_break = 0.02 + 0.98 * template_step(l, 0.0912, 1.0 / 0.003);
+    let l_025 = l * 4.0; // l / 0.25
+    let l_030 = l * (1.0 / 0.30);
+    let line_4990 = template_line_unit(l, 0.4990, 1.0 / 0.018);
+    let line_6563_w20 = template_line_unit(l, 0.6563, 1.0 / 0.020);
+
+    // 0: Young starburst
+    let t0 = {
+        let cont = l_025.powf(-0.2) * (1.0 + 0.25 * template_step(l, 0.365, 1.0 / 0.015));
+        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.2)).powf(1.4));
+        let lines = 0.25 * template_line_unit(l, 0.3727, 1.0 / 0.012)
+            + 0.95 * line_4990
+            + 0.70 * line_6563_w20;
+        lyman_break * (cont * nir_roll + lines)
+    };
+
+    // 1: Intermediate star-forming disk
+    let t1 = {
+        let uv = 0.45 * l_025.powf(0.45);
+        let opt_break = 1.0 + 1.35 * template_step(l, 0.385, 1.0 / 0.022);
+        let h_bump = 1.0 + 0.55 * template_line_unit(l, 1.60, 1.0 / 0.65);
+        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.8)).powf(1.7));
+        let lines = 0.18 * line_4990 + 0.25 * line_6563_w20;
+        lyman_break * (uv * opt_break * h_bump * nir_roll + lines)
+    };
+
+    // 2: Old quiescent elliptical
+    let t2 = {
+        let uv = 0.04 * l_030.powf(1.4);
+        let dn4000 = 1.0 + 5.8 * template_step(l, 0.400, 1.0 / 0.018);
+        let h_bump = 1.0 + 1.15 * template_line_unit(l, 1.62, 1.0 / 0.70);
+        let r_nir = l * (1.0 / 2.6);
+        let nir_roll = 1.0 / (1.0 + r_nir * r_nir);
+        lyman_break * uv * dn4000 * h_bump * nir_roll
+    };
+
+    // 3: Dusty starburst
+    let t3 = {
+        let base = l_030.sqrt().sqrt() * (1.0 + 1.15 * template_step(l, 0.375, 1.0 / 0.020));
+        let calzetti_k = (2.659 / l.max(0.12) - 1.857).max(0.0);
+        let atten = (LN10_CALZETTI_FACTOR * calzetti_k).exp();
+        let h_bump = 1.0 + 0.55 * template_line_unit(l, 1.60, 1.0 / 0.55);
+        let warm_dust =
+            0.45 * template_step(l, 1.8, 1.0 / 0.55) * (l * (1.0 / 2.2)).powf(0.8);
+        let lines = 0.22 * line_4990 + 0.55 * template_line_unit(l, 0.6563, 1.0 / 0.022);
+        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 4.5)).powf(1.6));
+        lyman_break * (base * atten * h_bump + warm_dust + lines * atten) * nir_roll
+    };
+
+    // 4: Post-starburst (E+A)
+    let t4 = {
+        let uv = 0.30 * l_025.sqrt().sqrt();
+        let balmer = 1.0 + 3.4 * template_step(l, 0.365, 1.0 / 0.012);
+        let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.1)).powf(1.8));
+        lyman_break * uv * balmer * nir_roll
+    };
+
+    [t0, t1, t2, t3, t4]
+}
+
 /// Evaluate rest-frame template flux density `f_nu` (arbitrary normalized units) at rest
 /// wavelength `lam_um` (microns) for template index `idx` in `0..NUM_EAZY_TEMPLATES`.
 pub fn evaluate_rest_template_fnu(idx: usize, lam_um: f64) -> f64 {
     let l = lam_um.max(0.05);
-    // Smooth sigmoid helper for spectral breaks.
-    let step = |x: f64, x0: f64, w: f64| -> f64 { 1.0 / (1.0 + (-(x - x0) / w).exp()) };
-    // Gaussian emission line helper in f_nu.
-    let line = |x: f64, x0: f64, sigma: f64, amp: f64| -> f64 {
-        let d = (x - x0) / sigma;
-        amp * (-0.5 * d * d).exp()
-    };
-
-    // Intrinsic Lyman-limit break at 0.0912 um present in all stellar populations.
-    let lyman_break = 0.02 + 0.98 * step(l, 0.0912, 0.003);
+    let lyman_break = 0.02 + 0.98 * template_step(l, 0.0912, 1.0 / 0.003);
 
     match idx {
         // 0: Young starburst — blue UV, modest Balmer break, strong [OIII] 5007 & Ha 6563.
         0 => {
-            let cont = (l / 0.25).powf(-0.2) * (1.0 + 0.25 * step(l, 0.365, 0.015));
-            let nir_roll = 1.0 / (1.0 + (l / 2.2).powf(1.4));
-            let lines = line(l, 0.3727, 0.012, 0.25)
-                + line(l, 0.4990, 0.018, 0.95)
-                + line(l, 0.6563, 0.020, 0.70);
+            let cont = (l * 4.0).powf(-0.2) * (1.0 + 0.25 * template_step(l, 0.365, 1.0 / 0.015));
+            let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.2)).powf(1.4));
+            let lines = 0.25 * template_line_unit(l, 0.3727, 1.0 / 0.012)
+                + 0.95 * template_line_unit(l, 0.4990, 1.0 / 0.018)
+                + 0.70 * template_line_unit(l, 0.6563, 1.0 / 0.020);
             lyman_break * (cont * nir_roll + lines)
         }
         // 1: Intermediate star-forming disk — moderate Balmer/4000 A break, flat-ish optical.
         1 => {
-            let uv = 0.45 * (l / 0.25).powf(0.45);
-            let opt_break = 1.0 + 1.35 * step(l, 0.385, 0.022);
-            let h_bump = 1.0 + 0.55 * (-0.5 * ((l - 1.60) / 0.65).powi(2)).exp();
-            let nir_roll = 1.0 / (1.0 + (l / 2.8).powf(1.7));
-            let lines = line(l, 0.4990, 0.018, 0.18) + line(l, 0.6563, 0.020, 0.25);
+            let uv = 0.45 * (l * 4.0).powf(0.45);
+            let opt_break = 1.0 + 1.35 * template_step(l, 0.385, 1.0 / 0.022);
+            let h_bump = 1.0 + 0.55 * template_line_unit(l, 1.60, 1.0 / 0.65);
+            let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.8)).powf(1.7));
+            let lines = 0.18 * template_line_unit(l, 0.4990, 1.0 / 0.018)
+                + 0.25 * template_line_unit(l, 0.6563, 1.0 / 0.020);
             lyman_break * (uv * opt_break * h_bump * nir_roll + lines)
         }
         // 2: Old quiescent elliptical — strong Dn4000 break, weak UV, prominent 1.6 um H- bump.
         2 => {
-            let uv = 0.04 * (l / 0.30).powf(1.4);
-            let dn4000 = 1.0 + 5.8 * step(l, 0.400, 0.018);
-            let h_bump = 1.0 + 1.15 * (-0.5 * ((l - 1.62) / 0.70).powi(2)).exp();
-            let nir_roll = 1.0 / (1.0 + (l / 2.6).powf(2.0));
+            let uv = 0.04 * (l * (1.0 / 0.30)).powf(1.4);
+            let dn4000 = 1.0 + 5.8 * template_step(l, 0.400, 1.0 / 0.018);
+            let h_bump = 1.0 + 1.15 * template_line_unit(l, 1.62, 1.0 / 0.70);
+            let r_nir = l * (1.0 / 2.6);
+            let nir_roll = 1.0 / (1.0 + r_nir * r_nir);
             lyman_break * uv * dn4000 * h_bump * nir_roll
         }
         // 3: Dusty starburst (Calzetti-like reddening, Balmer break, attenuated Ha/[OIII], strong rest-NIR).
         3 => {
-            let base = (l / 0.30).powf(0.25) * (1.0 + 1.15 * step(l, 0.375, 0.020));
+            const LN10_CALZETTI_FACTOR: f64 = -0.4 * 2.0 / 4.05 * std::f64::consts::LN_10;
+            let base = (l * (1.0 / 0.30)).sqrt().sqrt()
+                * (1.0 + 1.15 * template_step(l, 0.375, 1.0 / 0.020));
             let calzetti_k = (2.659 / l.max(0.12) - 1.857).max(0.0);
-            let av = 2.0;
-            let atten = 10.0_f64.powf(-0.4 * av * (calzetti_k / 4.05));
-            let h_bump = 1.0 + 0.55 * (-0.5 * ((l - 1.60) / 0.55).powi(2)).exp();
-            let warm_dust = 0.45 * step(l, 1.8, 0.55) * (l / 2.2).powf(0.8);
-            let lines = line(l, 0.4990, 0.018, 0.22) + line(l, 0.6563, 0.022, 0.55);
-            let nir_roll = 1.0 / (1.0 + (l / 4.5).powf(1.6));
+            let atten = (LN10_CALZETTI_FACTOR * calzetti_k).exp();
+            let h_bump = 1.0 + 0.55 * template_line_unit(l, 1.60, 1.0 / 0.55);
+            let warm_dust =
+                0.45 * template_step(l, 1.8, 1.0 / 0.55) * (l * (1.0 / 2.2)).powf(0.8);
+            let lines = 0.22 * template_line_unit(l, 0.4990, 1.0 / 0.018)
+                + 0.55 * template_line_unit(l, 0.6563, 1.0 / 0.022);
+            let nir_roll = 1.0 / (1.0 + (l * (1.0 / 4.5)).powf(1.6));
             lyman_break * (base * atten * h_bump + warm_dust + lines * atten) * nir_roll
         }
         // 4: Post-starburst (E+A) — sharp Balmer break at 3646 A, blue-ish UV, weak lines.
         _ => {
-            let uv = 0.30 * (l / 0.25).powf(0.25);
-            let balmer = 1.0 + 3.4 * step(l, 0.365, 0.012);
-            let nir_roll = 1.0 / (1.0 + (l / 2.1).powf(1.8));
+            let uv = 0.30 * (l * 4.0).sqrt().sqrt();
+            let balmer = 1.0 + 3.4 * template_step(l, 0.365, 1.0 / 0.012);
+            let nir_roll = 1.0 / (1.0 + (l * (1.0 / 2.1)).powf(1.8));
             lyman_break * uv * balmer * nir_roll
         }
     }
@@ -612,19 +687,18 @@ pub fn evaluate_rest_template_fnu(idx: usize, lam_um: f64) -> f64 {
 
 /// Evaluate redshifted & bandpass-averaged template flux density for all `NUM_EAZY_TEMPLATES`
 /// templates simultaneously in band `lam_obs_um` at redshift `z`, computing `igm_transmission`
-/// once per bandpass sub-sample instead of 5x redundantly.
+/// and shared template sub-expressions once per bandpass sub-sample instead of 5x redundantly.
 fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZY_TEMPLATES] {
-    const OFFSETS: [f64; 5] = [-0.07, -0.035, 0.0, 0.035, 0.07];
+    const ONE_PLUS_OFFSETS: [f64; 5] = [0.93, 0.965, 1.0, 1.035, 1.07];
     const WEIGHTS: [f64; 5] = [0.12, 0.24, 0.28, 0.24, 0.12];
-    let one_plus_z = 1.0 + z.max(0.0);
+    let scale_rest = lam_obs_um / (1.0 + z.max(0.0));
     let mut sums = [0.0_f64; NUM_EAZY_TEMPLATES];
-    for (&off, &w) in OFFSETS.iter().zip(WEIGHTS.iter()) {
-        let lam_s = lam_obs_um * (1.0 + off);
-        let lam_rest = lam_s / one_plus_z;
-        let t_igm = igm_transmission(lam_rest, z);
-        for (k, slot) in sums.iter_mut().enumerate() {
-            let f_rest = evaluate_rest_template_fnu(k, lam_rest);
-            *slot += w * f_rest * t_igm;
+    for (&off_fac, &w) in ONE_PLUS_OFFSETS.iter().zip(WEIGHTS.iter()) {
+        let lam_rest = scale_rest * off_fac;
+        let w_igm = w * igm_transmission(lam_rest, z);
+        let f_all = evaluate_rest_all_templates_fnu(lam_rest);
+        for k in 0..NUM_EAZY_TEMPLATES {
+            sums[k] += w_igm * f_all[k];
         }
     }
     sums
@@ -634,13 +708,12 @@ fn evaluate_observed_all_templates_fnu(lam_obs_um: f64, z: f64) -> [f64; NUM_EAZ
 /// Uses 5-point Gauss-like sub-sampling across a +/-8% bandpass so spectral breaks & emission lines
 /// are smoothly integrated rather than aliased.
 pub fn evaluate_observed_template_fnu(idx: usize, lam_obs_um: f64, z: f64) -> f64 {
-    const OFFSETS: [f64; 5] = [-0.07, -0.035, 0.0, 0.035, 0.07];
+    const ONE_PLUS_OFFSETS: [f64; 5] = [0.93, 0.965, 1.0, 1.035, 1.07];
     const WEIGHTS: [f64; 5] = [0.12, 0.24, 0.28, 0.24, 0.12];
-    let one_plus_z = 1.0 + z.max(0.0);
+    let scale_rest = lam_obs_um / (1.0 + z.max(0.0));
     let mut sum = 0.0;
-    for (&off, &w) in OFFSETS.iter().zip(WEIGHTS.iter()) {
-        let lam_s = lam_obs_um * (1.0 + off);
-        let lam_rest = lam_s / one_plus_z;
+    for (&off_fac, &w) in ONE_PLUS_OFFSETS.iter().zip(WEIGHTS.iter()) {
+        let lam_rest = scale_rest * off_fac;
         let f_rest = evaluate_rest_template_fnu(idx, lam_rest);
         let t_igm = igm_transmission(lam_rest, z);
         sum += w * f_rest * t_igm;
@@ -721,12 +794,19 @@ fn solve_nnls_k5(a_cols: &[[f64; NUM_EAZY_TEMPLATES]], b: &[f64]) -> ([f64; NUM_
         }
     }
 
+    let mut inv_diag = [0.0_f64; NUM_EAZY_TEMPLATES];
+    for j in 0..NUM_EAZY_TEMPLATES {
+        if g[j][j] > 1e-24 {
+            inv_diag[j] = 1.0 / g[j][j];
+        }
+    }
+
     let mut c = [0.0_f64; NUM_EAZY_TEMPLATES];
     for _iter in 0..80 {
         let mut max_delta = 0.0_f64;
         for j in 0..NUM_EAZY_TEMPLATES {
-            let diag = g[j][j];
-            if diag <= 1e-24 {
+            let inv_d = inv_diag[j];
+            if inv_d == 0.0 {
                 c[j] = 0.0;
                 continue;
             }
@@ -736,7 +816,7 @@ fn solve_nnls_k5(a_cols: &[[f64; NUM_EAZY_TEMPLATES]], b: &[f64]) -> ([f64; NUM_
                     dot += g[j][k] * c[k];
                 }
             }
-            let new_cj = ((atb[j] - dot) / diag).max(0.0);
+            let new_cj = ((atb[j] - dot) * inv_d).max(0.0);
             let delta = (new_cj - c[j]).abs();
             if delta > max_delta {
                 max_delta = delta;
@@ -960,11 +1040,13 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
     };
     let odds = (eval_cdf(z_peak + odds_dz) - eval_cdf(z_peak - odds_dz)).clamp(0.0, 1.0);
 
-    // Best-fit SED model fluxes at z_peak (re-solve NNLS at refined z_peak).
+    // Best-fit SED model fluxes at z_peak (re-solve NNLS at refined z_peak and reuse template fluxes).
     let mut a_cols = vec![[0.0_f64; NUM_EAZY_TEMPLATES]; bands.len()];
+    let mut f_peak_all = Vec::with_capacity(bands.len());
     for (i, band) in bands.iter().enumerate() {
         let inv_s = inv_sigmas[i];
         let f_all = evaluate_observed_all_templates_fnu(band.lambda_um, z_peak);
+        f_peak_all.push(f_all);
         for k in 0..NUM_EAZY_TEMPLATES {
             a_cols[i][k] = f_all[k] * inv_s;
         }
@@ -976,9 +1058,10 @@ pub fn run_eazy_photoz(req: &EazyRequest) -> EazyResult {
 
     let mut band_fits = Vec::with_capacity(bands.len());
     for (i, band) in bands.iter().enumerate() {
+        let f_all = &f_peak_all[i];
         let mut f_mod = 0.0;
-        for (k, &wk) in best_weights.iter().enumerate() {
-            f_mod += wk * evaluate_observed_template_fnu(k, band.lambda_um, z_peak);
+        for k in 0..NUM_EAZY_TEMPLATES {
+            f_mod += best_weights[k] * f_all[k];
         }
         let residual_sigma = (band.flux_ujy - f_mod) * inv_sigmas[i];
         band_fits.push(EazyBandFit {
@@ -1162,50 +1245,74 @@ pub fn synthesize_2d_field(
 ) -> Vec<f64> {
     let mut rng = LcgRng::new(seed);
     let mut img = vec![0.0_f64; width * height];
-    let wf = (width.max(1)) as f64;
-    let hf = (height.max(1)) as f64;
+    let inv_wf = 1.0 / (width.max(1) as f64);
+    let inv_hf = 1.0 / (height.max(1) as f64);
 
     // Background pedestal + gentle 2D gradient + Gaussian noise.
     for y in 0..height {
-        let yn = (y as f64) / hf;
+        let yn = (y as f64) * inv_hf;
+        let base_y = 100.0 - 4.0 * yn;
+        let slope_x = 6.0 + 2.5 * yn;
+        let row = y * width;
         for x in 0..width {
-            let xn = (x as f64) / wf;
-            let sky = 100.0 + 6.0 * xn - 4.0 * yn + 2.5 * xn * yn;
-            img[y * width + x] = sky + sky_rms * rng.normal();
+            let xn = (x as f64) * inv_wf;
+            let sky = base_y + slope_x * xn;
+            img[row + x] = sky + sky_rms * rng.normal();
         }
     }
 
     // Add elliptical Gaussian / Sersic profiles.
     for src in sources {
-        let rad_deg = src.theta_deg.to_radians();
-        let cos_t = rad_deg.cos();
-        let sin_t = rad_deg.sin();
+        let (sin_t, cos_t) = src.theta_deg.to_radians().sin_cos();
         let a = src.a_px.max(0.6);
         let b = src.b_px.max(0.6);
+        let inv_a = 1.0 / a;
+        let inv_b = 1.0 / b;
+        let cos_a = cos_t * inv_a;
+        let sin_a = sin_t * inv_a;
+        let neg_sin_b = -sin_t * inv_b;
+        let cos_b = cos_t * inv_b;
         let n = src.sersic_n.clamp(0.5, 4.0);
         let bn = 1.9992 * n - 0.3271;
         let inv_n = 1.0 / n;
+        let is_exp = (inv_n - 1.0).abs() < 1.0e-12;
+        let is_gauss = (inv_n - 2.0).abs() < 1.0e-12;
+        let is_n2 = (inv_n - 0.5).abs() < 1.0e-12;
         let r_cut = (5.0 * a.max(b)).ceil() as isize;
         let x0 = src.x.round() as isize;
         let y0 = src.y.round() as isize;
+        let py_lo = (y0 - r_cut).max(0) as usize;
+        let py_hi = (y0 + r_cut).min(height as isize - 1);
+        let px_lo = (x0 - r_cut).max(0) as usize;
+        let px_hi = (x0 + r_cut).min(width as isize - 1);
+        if py_hi < py_lo as isize || px_hi < px_lo as isize {
+            continue;
+        }
 
-        for dy in -r_cut..=r_cut {
-            let py = y0 + dy;
-            if py < 0 || py >= height as isize {
-                continue;
-            }
-            for dx in -r_cut..=r_cut {
-                let px = x0 + dx;
-                if px < 0 || px >= width as isize {
-                    continue;
-                }
+        for py in py_lo..=(py_hi as usize) {
+            let ry = (py as f64) - src.y;
+            let ry_sin_a = ry * sin_a;
+            let ry_cos_b = ry * cos_b;
+            let row = py * width;
+            for px in px_lo..=(px_hi as usize) {
                 let rx = (px as f64) - src.x;
-                let ry = (py as f64) - src.y;
-                let u = (rx * cos_t + ry * sin_t) / a;
-                let v = (-rx * sin_t + ry * cos_t) / b;
-                let r = (u * u + v * v).sqrt();
-                let prof = (-bn * r.powf(inv_n)).exp();
-                img[(py as usize) * width + (px as usize)] += src.peak_flux * prof;
+                let u = rx * cos_a + ry_sin_a;
+                let v = rx * neg_sin_b + ry_cos_b;
+                let r2 = u * u + v * v;
+                let r_pow = if is_gauss {
+                    r2
+                } else {
+                    let r = r2.sqrt();
+                    if is_exp {
+                        r
+                    } else if is_n2 {
+                        r.sqrt()
+                    } else {
+                        r.powf(inv_n)
+                    }
+                };
+                let prof = (-bn * r_pow).exp();
+                img[row + px] += src.peak_flux * prof;
             }
         }
     }
@@ -1329,25 +1436,33 @@ fn bilinear_upsample_mesh(
     back_size: usize,
 ) -> Vec<f64> {
     let mut out = vec![0.0_f64; width * height];
-    let bs = back_size.max(1) as f64;
+    let inv_bs = 1.0 / (back_size.max(1) as f64);
+    let max_x = nx.saturating_sub(1) as f64;
+    let max_y = ny.saturating_sub(1) as f64;
+
+    // Precompute x-axis interpolation indices and weights once outside the y loop.
+    let mut x_interp = Vec::with_capacity(width);
+    for x in 0..width {
+        let fx = ((x as f64 + 0.5) * inv_bs - 0.5).clamp(0.0, max_x);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(nx - 1);
+        let tx = fx - (x0 as f64);
+        x_interp.push((x0, x1, tx, 1.0 - tx));
+    }
+
     for y in 0..height {
-        let fy = ((y as f64 + 0.5) / bs - 0.5).clamp(0.0, (ny.saturating_sub(1)) as f64);
+        let fy = ((y as f64 + 0.5) * inv_bs - 0.5).clamp(0.0, max_y);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(ny - 1);
         let ty = fy - (y0 as f64);
-        for x in 0..width {
-            let fx = ((x as f64 + 0.5) / bs - 0.5).clamp(0.0, (nx.saturating_sub(1)) as f64);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(nx - 1);
-            let tx = fx - (x0 as f64);
-
-            let v00 = mesh[y0 * nx + x0];
-            let v10 = mesh[y0 * nx + x1];
-            let v01 = mesh[y1 * nx + x0];
-            let v11 = mesh[y1 * nx + x1];
-            let top = v00 * (1.0 - tx) + v10 * tx;
-            let bot = v01 * (1.0 - tx) + v11 * tx;
-            out[y * width + x] = top * (1.0 - ty) + bot * ty;
+        let one_minus_ty = 1.0 - ty;
+        let row0 = y0 * nx;
+        let row1 = y1 * nx;
+        let out_row = y * width;
+        for (x, &(x0, x1, tx, one_minus_tx)) in x_interp.iter().enumerate() {
+            let top = mesh[row0 + x0] * one_minus_tx + mesh[row0 + x1] * tx;
+            let bot = mesh[row1 + x0] * one_minus_tx + mesh[row1 + x1] * tx;
+            out[out_row + x] = top * one_minus_ty + bot * ty;
         }
     }
     out
@@ -1357,22 +1472,59 @@ fn bilinear_upsample_mesh(
 /// for matched-filter detection.
 fn convolve_3x3_gaussian(img: &[f64], width: usize, height: usize) -> Vec<f64> {
     let mut out = vec![0.0_f64; width * height];
-    const KERN: [[f64; 3]; 3] = [
-        [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
-        [2.0 / 16.0, 4.0 / 16.0, 2.0 / 16.0],
-        [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
-    ];
-    for y in 0..height {
-        for x in 0..width {
-            let mut acc = 0.0;
-            for (ky, row) in KERN.iter().enumerate() {
-                let yy = (y as isize + ky as isize - 1).clamp(0, height as isize - 1) as usize;
-                for (kx, &weight) in row.iter().enumerate() {
-                    let xx = (x as isize + kx as isize - 1).clamp(0, width as isize - 1) as usize;
-                    acc += weight * img[yy * width + xx];
-                }
+    if width == 0 || height == 0 {
+        return out;
+    }
+    const W_CORNER: f64 = 1.0 / 16.0;
+    const W_EDGE: f64 = 2.0 / 16.0;
+    const W_CENTER: f64 = 4.0 / 16.0;
+
+    // Fast branchless interior pass (no clamping needed for 1..height-1, 1..width-1).
+    if width >= 3 && height >= 3 {
+        for y in 1..(height - 1) {
+            let r_prev = (y - 1) * width;
+            let r_curr = y * width;
+            let r_next = (y + 1) * width;
+            for x in 1..(width - 1) {
+                let corners = img[r_prev + x - 1]
+                    + img[r_prev + x + 1]
+                    + img[r_next + x - 1]
+                    + img[r_next + x + 1];
+                let edges =
+                    img[r_prev + x] + img[r_curr + x - 1] + img[r_curr + x + 1] + img[r_next + x];
+                out[r_curr + x] = W_CORNER * corners + W_EDGE * edges + W_CENTER * img[r_curr + x];
             }
-            out[y * width + x] = acc;
+        }
+    }
+
+    // Border pixels with replicate clamping.
+    let eval_clamped = |x: usize, y: usize| -> f64 {
+        let y_prev = y.saturating_sub(1) * width;
+        let y_curr = y * width;
+        let y_next = (y + 1).min(height - 1) * width;
+        let x_prev = x.saturating_sub(1);
+        let x_next = (x + 1).min(width - 1);
+        let corners = img[y_prev + x_prev]
+            + img[y_prev + x_next]
+            + img[y_next + x_prev]
+            + img[y_next + x_next];
+        let edges =
+            img[y_prev + x] + img[y_curr + x_prev] + img[y_curr + x_next] + img[y_next + x];
+        W_CORNER * corners + W_EDGE * edges + W_CENTER * img[y_curr + x]
+    };
+
+    for x in 0..width {
+        out[x] = eval_clamped(x, 0);
+        if height > 1 {
+            out[(height - 1) * width + x] = eval_clamped(x, height - 1);
+        }
+    }
+    if height > 2 {
+        for y in 1..(height - 1) {
+            out[y * width] = eval_clamped(0, y);
+            if width > 1 {
+                out[y * width + (width - 1)] = eval_clamped(width - 1, y);
+            }
         }
     }
     out
@@ -1716,6 +1868,7 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
 
     // 5. Photometry, second moments, Kron radius & FLUX_AUTO, half-light radius, ellipticity
     let mut sources = Vec::with_capacity(final_objects.len());
+    let mut radial_samples: Vec<(f64, f64)> = Vec::with_capacity(256);
     for (obj_i, (pixels, deblended)) in final_objects.iter().enumerate() {
         let obj_id = obj_i + 1;
 
@@ -1779,8 +1932,13 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         let theta_deg = theta_rad.to_degrees();
         let ellipticity = (1.0 - b_px / a_px).clamp(0.0, 0.999);
 
-        let cos_t = theta_rad.cos();
-        let sin_t = theta_rad.sin();
+        let (sin_t, cos_t) = theta_rad.sin_cos();
+        let inv_a_px = 1.0 / a_px;
+        let inv_b_px = 1.0 / b_px;
+        let cos_a = cos_t * inv_a_px;
+        let sin_a = sin_t * inv_a_px;
+        let neg_sin_b = -sin_t * inv_b_px;
+        let cos_b = cos_t * inv_b_px;
 
         // Kron radius integrated over elliptical aperture r_ell <= 6.0 (avoiding other objects in segmap).
         let search_r = (6.0 * a_px).ceil().min(28.0) as isize;
@@ -1794,24 +1952,27 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
             if py < 0 || py >= height as isize {
                 continue;
             }
+            let ry = (py as f64) - yc;
+            let ry_sin_a = ry * sin_a;
+            let ry_cos_b = ry * cos_b;
+            let row = (py as usize) * width;
             for dx in -search_r..=search_r {
                 let px = cx_i + dx;
                 if px < 0 || px >= width as isize {
                     continue;
                 }
-                let idx = (py as usize) * width + (px as usize);
+                let idx = row + (px as usize);
                 // Exclude pixels belonging to a different segmented neighbor to avoid contamination.
                 if segmap[idx] != 0 && segmap[idx] != obj_id as u32 {
                     continue;
                 }
                 let rx = (px as f64) - xc;
-                let ry = (py as f64) - yc;
-                let u = (rx * cos_t + ry * sin_t) / a_px;
-                let v = (-rx * sin_t + ry * cos_t) / b_px;
-                let r_ell = (u * u + v * v).sqrt();
-                if r_ell <= 6.0 {
+                let u = rx * cos_a + ry_sin_a;
+                let v = rx * neg_sin_b + ry_cos_b;
+                let r_ell2 = u * u + v * v;
+                if r_ell2 <= 36.0 {
                     let f = sub_image[idx].max(0.0);
-                    kron_num += r_ell * f;
+                    kron_num += r_ell2.sqrt() * f;
                     kron_den += f;
                 }
             }
@@ -1826,12 +1987,18 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
         let kron_scale = kron_k * kron_radius;
         let kron_a_px = kron_scale * a_px;
         let kron_b_px = kron_scale * b_px;
+        let inv_kron_a = 1.0 / kron_a_px;
+        let inv_kron_b = 1.0 / kron_b_px;
+        let cos_ka = cos_t * inv_kron_a;
+        let sin_ka = sin_t * inv_kron_a;
+        let neg_sin_kb = -sin_t * inv_kron_b;
+        let cos_kb = cos_t * inv_kron_b;
 
         // Kron flux (FLUX_AUTO) and half-light radius (FLUX_RADIUS 50%).
         let auto_r = kron_a_px.ceil().min(32.0) as isize;
         let mut flux_auto = 0.0;
         let mut var_auto = 0.0;
-        let mut radial_samples: Vec<(f64, f64)> = Vec::new();
+        radial_samples.clear();
         let mut flags = if *deblended { 2u32 } else { 0u32 };
 
         for dy in -auto_r..=auto_r {
@@ -1840,21 +2007,24 @@ pub fn run_sextractor_sep(req: &SextractorRequest) -> SextractorResult {
                 flags |= 8; // Aperture truncated by image boundary
                 continue;
             }
+            let ry = (py as f64) - yc;
+            let ry_sin_ka = ry * sin_ka;
+            let ry_cos_kb = ry * cos_kb;
+            let row = (py as usize) * width;
             for dx in -auto_r..=auto_r {
                 let px = cx_i + dx;
                 if px < 0 || px >= width as isize {
                     flags |= 8;
                     continue;
                 }
-                let idx = (py as usize) * width + (px as usize);
+                let idx = row + (px as usize);
                 if segmap[idx] != 0 && segmap[idx] != obj_id as u32 {
                     flags |= 1; // Bright neighbor within Kron aperture
                     continue;
                 }
                 let rx = (px as f64) - xc;
-                let ry = (py as f64) - yc;
-                let u = (rx * cos_t + ry * sin_t) / kron_a_px;
-                let v = (-rx * sin_t + ry * cos_t) / kron_b_px;
+                let u = rx * cos_ka + ry_sin_ka;
+                let v = rx * neg_sin_kb + ry_cos_kb;
                 if u * u + v * v <= 1.0 {
                     let f = sub_image[idx];
                     flux_auto += f;
@@ -2726,5 +2896,71 @@ mod tests {
             (v_1 - v_lo).abs() / v_1 < 0.03 && (v_hi - v_1).abs() / v_1 < 0.03,
             "Sersic profile must be continuous across n=1.0: n=0.99->{v_lo}, n=1.0->{v_1}, n=1.01->{v_hi}"
         );
+    }
+
+    #[test]
+    fn wave97b_eazy_sextractor_golden_parity() {
+        // 1. evaluate_rest_all_templates_fnu exact parity with single-template evaluator
+        for &lam in &[0.08_f64, 0.11, 0.25, 0.37, 0.50, 0.6563, 1.60, 3.5] {
+            let all = evaluate_rest_all_templates_fnu(lam);
+            for (k, &val) in all.iter().enumerate() {
+                let single = evaluate_rest_template_fnu(k, lam);
+                assert!(
+                    (val - single).abs() / single.abs().max(1e-30) <= 1.0e-12,
+                    "Template {k} mismatch at lam={lam}: {val} vs {single}"
+                );
+            }
+        }
+
+        // 2. convolve_3x3_gaussian parity vs naive clamped 3x3 reference
+        let w = 11usize;
+        let h = 9usize;
+        let img: Vec<f64> = (0..(w * h))
+            .map(|i| ((i as f64) * 0.37).sin() * 10.0 + (i as f64) * 0.1)
+            .collect();
+        let fast = convolve_3x3_gaussian(&img, w, h);
+        const KERN: [[f64; 3]; 3] = [
+            [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
+            [2.0 / 16.0, 4.0 / 16.0, 2.0 / 16.0],
+            [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
+        ];
+        for y in 0..h {
+            for x in 0..w {
+                let mut naive = 0.0;
+                for (ky, row) in KERN.iter().enumerate() {
+                    let yy = (y as isize + ky as isize - 1).clamp(0, h as isize - 1) as usize;
+                    for (kx, &wt) in row.iter().enumerate() {
+                        let xx = (x as isize + kx as isize - 1).clamp(0, w as isize - 1) as usize;
+                        naive += wt * img[yy * w + xx];
+                    }
+                }
+                let got = fast[y * w + x];
+                assert!(
+                    (got - naive).abs() / naive.abs().max(1e-12) <= 1.0e-12,
+                    "3x3 Gaussian mismatch at ({x},{y}): {got} vs {naive}"
+                );
+            }
+        }
+
+        // 3. bilinear_upsample_mesh parity vs naive per-pixel calculation
+        let mesh = vec![1.0, 2.5, 4.0, 3.0, 5.5, 7.0];
+        let up = bilinear_upsample_mesh(&mesh, 3, 2, 12, 8, 4);
+        for y in 0..8 {
+            let fy = ((y as f64 + 0.5) / 4.0 - 0.5).clamp(0.0, 1.0);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(1);
+            let ty = fy - y0 as f64;
+            for x in 0..12 {
+                let fx = ((x as f64 + 0.5) / 4.0 - 0.5).clamp(0.0, 2.0);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(2);
+                let tx = fx - x0 as f64;
+                let top = mesh[y0 * 3 + x0] * (1.0 - tx) + mesh[y0 * 3 + x1] * tx;
+                let bot = mesh[y1 * 3 + x0] * (1.0 - tx) + mesh[y1 * 3 + x1] * tx;
+                let naive = top * (1.0 - ty) + bot * ty;
+                let got = up[y * 12 + x];
+                assert!((got - naive).abs() / naive.abs().max(1e-12) <= 1.0e-12);
+            }
+        }
     }
 }
