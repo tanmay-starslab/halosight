@@ -54,6 +54,9 @@ function createMockWebGL2Context() {
   };
   const blendCalls: Array<[number, number]> = [];
   const drawCalls: Array<{ mode: number; first: number; count: number; instances: number }> = [];
+  const viewportCalls: Array<[number, number, number, number]> = [];
+  const clearColorCalls: Array<[number, number, number, number]> = [];
+  const clearCalls: number[] = [];
   const uniformInts = new Map<string, number>();
 
   const gl = {
@@ -69,6 +72,17 @@ function createMockWebGL2Context() {
     ONE: 1,
     ONE_MINUS_SRC_ALPHA: 0x0303,
     TRIANGLE_STRIP: 0x0005,
+    COLOR_BUFFER_BIT: 0x4000,
+
+    viewport: (x: number, y: number, w: number, h: number) => {
+      viewportCalls.push([x, y, w, h]);
+    },
+    clearColor: (r: number, g: number, b: number, a: number) => {
+      clearColorCalls.push([r, g, b, a]);
+    },
+    clear: (mask: number) => {
+      clearCalls.push(mask);
+    },
 
     createShader: () => {
       const id = nextId++;
@@ -141,7 +155,7 @@ function createMockWebGL2Context() {
     },
   };
 
-  return { gl, allocated, deleted, blendCalls, drawCalls, uniformInts };
+  return { gl, allocated, deleted, blendCalls, drawCalls, viewportCalls, clearColorCalls, clearCalls, uniformInts };
 }
 
 describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
@@ -335,14 +349,22 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
       importance: ((i * 17) % N) + 1.0,
     }));
 
-    const packed = packCgsSplats(rawSplats, { boxHalfKpc: 300, redshift: 0.25 });
+    const packed = packCgsSplats(rawSplats, { boundingRadiusKpc: 300 });
     const header = parseCgsSplatHeader(packed);
     assert.equal(header.magic, CGS_SPLAT_MAGIC);
+    assert.equal(header.flags, 0);
     assert.equal(header.splatCount, N);
     assert.equal(header.headerBytes, CGS_SPLAT_HEADER_BYTES);
     assert.equal(header.importanceSorted, true);
+    assert.ok(Math.abs(header.boundingRadiusKpc - 300) < 1e-5);
     assert.ok(Math.abs(header.boxHalfKpc - 300) < 1e-5);
-    assert.ok(Math.abs(header.redshift - 0.25) < 1e-5);
+    assert.ok(header.totalWeight > 0);
+
+    // Verify canonical 40-byte header offsets (payload_crc32 @ 20, total_weight:f64 @ 24, bounding_radius:f32 @ 32)
+    const hdrView = new DataView(packed.buffer, packed.byteOffset, CGS_SPLAT_HEADER_BYTES);
+    assert.equal(hdrView.getUint32(20, true), header.payloadCrc32);
+    assert.ok(Math.abs(hdrView.getFloat64(24, true) - header.totalWeight) < 1e-9);
+    assert.ok(Math.abs(hdrView.getFloat32(32, true) - 300) < 1e-5);
 
     const p10 = decodeProgressiveSplatPrefix(packed, 0.1);
     const p50 = decodeProgressiveSplatPrefix(packed, 0.5);
@@ -418,15 +440,21 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
     assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('1.0 - exp(-0.5 * r2)'));
     assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('1.0 - exp(-tau)'));
 
+    // F-05: GLSL shaders must explicitly reject NaN/Inf inputs and fragments
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('isnan('));
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('isinf('));
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('!(camPos.z < -1e-4)'));
+    assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('!(quad <= r2)'));
+
     // Mock WebGL2 lifecycle test
     const mock = createMockWebGL2Context();
     const renderer = createAstroSplatWebGL2Renderer(mock.gl as unknown as WebGL2RenderingContext);
 
     const packed = packCgsSplats([
-      { position: [0, 0, -5], scale: [2, 1, 1], weight: 10, importance: 10 },
-      { position: [1, 2, -20], scale: [1, 1, 1], weight: 5, importance: 5 },
-      { position: [-1, 0, -10], scale: [3, 0.5, 0.5], weight: 8, importance: 8 },
-      { position: [0, -1, -3], scale: [0.5, 0.5, 0.5], weight: 2, importance: 2 },
+      { position: [0, 0, -5], scale: [2, 1, 1], weight: 10 },
+      { position: [1, 2, -20], scale: [1, 1, 1], weight: 5 },
+      { position: [-1, 0, -10], scale: [3, 0.5, 0.5], weight: 8 },
+      { position: [0, -1, -3], scale: [0.5, 0.5, 0.5], weight: 2 },
     ]);
 
     const cameraState = { pos: [0, 0, 25], autoOrbit: true, fov: 45 };
@@ -446,29 +474,36 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
     const projMat = new Float32Array(16);
     projMat[0] = projMat[5] = projMat[10] = projMat[15] = 1;
 
-    // Optically-thin additive mode: ONE, ONE, no depth sort
+    // Optically-thin additive mode: ONE, ONE, no depth sort, sets viewport & clears
     const thinRes = renderer.render({
       viewMatrix: viewMat,
       projMatrix: projMat,
       viewport: [1280, 720],
       focal: [640, 640],
       mode: ASTRO_SPLAT_MODE_OPTICALLY_THIN,
+      clearValue: { r: 0.02, g: 0.03, b: 0.05, a: 1.0 },
     });
     assert.equal(thinRes.sorted, false);
     assert.equal(thinRes.splatCount, 4);
     assert.deepEqual(mock.blendCalls[0], [mock.gl.ONE, mock.gl.ONE]);
+    assert.deepEqual(mock.viewportCalls[0], [0, 0, 1280, 720]);
+    assert.deepEqual(mock.clearColorCalls[0], [0.02, 0.03, 0.05, 1.0]);
+    assert.equal(mock.clearCalls[0], mock.gl.COLOR_BUFFER_BIT);
     assert.equal(mock.uniformInts.get('uMode'), 0);
 
-    // Beer-Lambert mode: ONE, ONE_MINUS_SRC_ALPHA, depth sorted
+    // Resize viewport + loadOp='load' skips clear while updating gl.viewport()
     const dustRes = renderer.render({
       viewMatrix: viewMat,
       projMatrix: projMat,
-      viewport: [1280, 720],
-      focal: [640, 640],
+      viewport: [1920, 1080],
+      focal: [960, 960],
       mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+      loadOp: 'load',
     });
     assert.equal(dustRes.sorted, true);
     assert.equal(dustRes.splatCount, 4);
+    assert.deepEqual(mock.viewportCalls[1], [0, 0, 1920, 1080]);
+    assert.equal(mock.clearCalls.length, 1, 'loadOp=load must not clear framebuffer');
     assert.deepEqual(mock.blendCalls[1], [mock.gl.ONE, mock.gl.ONE_MINUS_SRC_ALPHA]);
     assert.equal(mock.uniformInts.get('uMode'), 1);
     assert.equal(mock.drawCalls.length, 2);

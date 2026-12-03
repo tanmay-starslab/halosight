@@ -476,8 +476,10 @@ pub struct AppState {
     /// Optional local directory containing `.cgs-splat` (`CGSSPLT1`) Astro-3DGS packs
     /// (configured via `CGS_SPLAT_DIR` or [`AppState::with_splat_dir`]).
     pub splat_dir: Option<PathBuf>,
-    /// Per-server semaphore bounding concurrent blocking `.cgs-splat` prefix streams.
+    /// Per-server semaphore bounding concurrent blocking `.cgs-splat` status & prefix streams.
     pub splats_stream_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-server metadata-validated cache of verified `.cgs-splat` status entries.
+    pub splats_status_cache: Arc<splats_api::SplatStatusCache>,
     /// Per-server semaphore bounding concurrent blocking synthetic IFU cube syntheses.
     pub synthetic_ifu_sem: Arc<tokio::sync::Semaphore>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
@@ -595,6 +597,7 @@ impl AppState {
             splats_stream_sem: Arc::new(tokio::sync::Semaphore::new(
                 splats_api::MAX_CONCURRENT_SPLAT_STREAMS,
             )),
+            splats_status_cache: Arc::new(splats_api::SplatStatusCache::new()),
             synthetic_ifu_sem: Arc::new(tokio::sync::Semaphore::new(
                 synthetic_ifu_api::MAX_CONCURRENT_SYNTHETIC_IFU,
             )),

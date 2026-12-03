@@ -140,6 +140,14 @@ fn floatToSortableU32(val: f32) -> u32 {
   return bits ^ mask;
 }
 
+fn isFiniteF32(v: f32) -> bool {
+  return (v >= -3.4e38) && (v <= 3.4e38);
+}
+
+fn isFiniteVec3(v: vec3<f32>) -> bool {
+  return isFiniteF32(v.x) && isFiniteF32(v.y) && isFiniteF32(v.z);
+}
+
 fn writeCulledSplat(idx: u32) {
   projectedSplats[idx] = ProjectedSplat(
     vec4<f32>(0.0, 0.0, 2.0, 0.0),
@@ -165,20 +173,38 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
 
   let s = rawSplats[idx];
   let pos = vec3<f32>(s.px, s.py, s.pz);
+  let rawScale = vec3<f32>(s.sx, s.sy, s.sz);
+  if (
+    !isFiniteVec3(pos) ||
+    !isFiniteVec3(rawScale) ||
+    !isFiniteF32(s.qx) ||
+    !isFiniteF32(s.qy) ||
+    !isFiniteF32(s.qz) ||
+    !isFiniteF32(s.qw) ||
+    !isFiniteF32(s.weight)
+  ) {
+    writeCulledSplat(idx);
+    return;
+  }
+
   let camPos = u.viewMatrix * vec4<f32>(pos, 1.0);
 
-  // Near-plane culling (camera looks along -Z)
-  if (camPos.z >= -1e-4) {
+  // Near-plane culling (camera looks along -Z); negated comparison rejects NaN
+  if (!(camPos.z < -1e-4) || !isFiniteVec3(camPos.xyz)) {
     writeCulledSplat(idx);
     return;
   }
 
   let clipCenter = u.projMatrix * camPos;
-  if (abs(clipCenter.w) < 1e-6) {
+  if (!(abs(clipCenter.w) >= 1e-6) || !isFiniteF32(clipCenter.w)) {
     writeCulledSplat(idx);
     return;
   }
   let ndcCenter = clipCenter.xyz / clipCenter.w;
+  if (!isFiniteVec3(ndcCenter)) {
+    writeCulledSplat(idx);
+    return;
+  }
 
   // 3D anisotropic covariance Sigma_3D = R * S * S^T * R^T
   let rot = quatToMat3(vec4<f32>(s.qx, s.qy, s.qz, s.qw));
@@ -249,17 +275,19 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
   let majorAxis = e1 * (sigmaRadius * sqrt(lambda1));
   let minorAxis = e2 * (sigmaRadius * sqrt(lambda2));
 
-  // Frustum culling using projected 2D bounding extent in NDC
+  // Frustum culling using projected 2D bounding extent in NDC (negated comparisons reject NaN)
   let safeViewport = max(u.viewport, vec2<f32>(1.0, 1.0));
   let extentPx = abs(majorAxis) + abs(minorAxis);
   let extentNdc = (2.0 * extentPx) / safeViewport;
   if (
-    ndcCenter.x + extentNdc.x < -1.0 ||
-    ndcCenter.x - extentNdc.x > 1.0 ||
-    ndcCenter.y + extentNdc.y < -1.0 ||
-    ndcCenter.y - extentNdc.y > 1.0 ||
-    ndcCenter.z < -1.0 ||
-    ndcCenter.z > 1.0
+    !(ndcCenter.x + extentNdc.x >= -1.0) ||
+    !(ndcCenter.x - extentNdc.x <= 1.0) ||
+    !(ndcCenter.y + extentNdc.y >= -1.0) ||
+    !(ndcCenter.y - extentNdc.y <= 1.0) ||
+    !(ndcCenter.z >= -1.0) ||
+    !(ndcCenter.z <= 1.0) ||
+    !isFiniteF32(det) ||
+    !isFiniteVec3(conic)
   ) {
     writeCulledSplat(idx);
     return;
@@ -428,7 +456,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
   let quad = dot(in.deltaPx, covInvDelta);
   let sigmaRadius = max(0.5, u.sigmaRadius);
   let r2 = sigmaRadius * sigmaRadius;
-  if (quad > r2) {
+  if (!(quad <= r2)) {
     discard;
   }
 
@@ -436,12 +464,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
   if (u.mode == 0u) {
     // Optically-thin additive mode: exact flux-conserving column density / SB
     let intensity = max(0.0, in.renormalizedFluxWeight) * g * u.dimmingFactor;
+    if (!(intensity >= 0.0 && intensity <= 3.4e38)) {
+      discard;
+    }
     return vec4<f32>(in.color.rgb * intensity, intensity);
   } else {
     // Beer-Lambert dust/star radiative transfer: alpha = 1 - exp(-tau)
     let tau = max(0.0, in.renormalizedFluxWeight) * g;
     let alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999) * clamp(in.color.a, 0.0, 1.0);
-    if (alpha <= 1e-5) {
+    if (!(alpha > 1e-5)) {
       discard;
     }
     return vec4<f32>(in.color.rgb * alpha * u.dimmingFactor, alpha);
@@ -529,26 +560,10 @@ export function computeBitonicSortSchedule(splatCount, workgroupSize = ASTRO_SPL
  */
 export function packSplatsToWebGPUStorageBuffer(splatData) {
   if (splatData instanceof ArrayBuffer || ArrayBuffer.isView(splatData)) {
-    const header = parseCgsSplatHeader(splatData);
-    const bytes = splatData instanceof Uint8Array
-      ? splatData
-      : ArrayBuffer.isView(splatData)
-        ? new Uint8Array(splatData.buffer, splatData.byteOffset, splatData.byteLength)
-        : new Uint8Array(splatData);
-    const availableCount = Math.min(
-      header.splatCount,
-      Math.floor(Math.max(0, bytes.byteLength - CGS_SPLAT_HEADER_BYTES) / CGS_SPLAT_RECORD_STRIDE_F32),
-    );
-    const out = new Float32Array(availableCount * 16);
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let i = 0; i < availableCount; i++) {
-      const byteOff = CGS_SPLAT_HEADER_BYTES + i * CGS_SPLAT_RECORD_STRIDE_F32;
-      const fOff = i * 16;
-      for (let k = 0; k < 16; k++) {
-        out[fOff + k] = view.getFloat32(byteOff + k * 4, true);
-      }
-    }
-    return { count: availableCount, buffer: out, byteLength: out.byteLength };
+    const decoded = decodeProgressiveSplatPrefix(splatData, 1.0, {
+      verifyPayloadCrc: false,
+    });
+    return packSplatsToWebGPUStorageBuffer(decoded);
   }
 
   const count = Math.max(
@@ -1309,6 +1324,32 @@ export async function createAstroSplatBackend(options = {}) {
     return null;
   }
 
+  let ownedDevice = null;
+  let ownedContext = null;
+
+  function releaseOwnedWebGPU() {
+    if (ownedContext) {
+      try {
+        if (typeof ownedContext.unconfigure === "function") {
+          ownedContext.unconfigure();
+        }
+      } catch {
+        // ignore unconfigure error during teardown
+      }
+      ownedContext = null;
+    }
+    if (ownedDevice) {
+      try {
+        if (typeof ownedDevice.destroy === "function") {
+          ownedDevice.destroy();
+        }
+      } catch {
+        // ignore device destroy error during teardown
+      }
+      ownedDevice = null;
+    }
+  }
+
   function initWebGL2Fallback(reason, preResolvedGl = null) {
     fallbackReason = reason;
     if (activeBackend) {
@@ -1319,6 +1360,7 @@ export async function createAstroSplatBackend(options = {}) {
       }
       activeBackend = null;
     }
+    releaseOwnedWebGPU();
 
     const gl = preResolvedGl || resolveWebGL2Context();
     if (!gl) {
@@ -1356,6 +1398,7 @@ export async function createAstroSplatBackend(options = {}) {
     if (probe.available && probe.adapter) {
       try {
         const device = await probe.adapter.requestDevice();
+        ownedDevice = device;
         let context = null;
         if (activeCanvas && typeof activeCanvas.getContext === "function") {
           context = activeCanvas.getContext("webgpu");
@@ -1368,6 +1411,7 @@ export async function createAstroSplatBackend(options = {}) {
               format: options.format || probe.preferredFormat,
               alphaMode: "premultiplied",
             });
+            ownedContext = context;
           }
         }
 
@@ -1392,6 +1436,7 @@ export async function createAstroSplatBackend(options = {}) {
                 initWebGL2Fallback(`WebGPU device lost: ${lostMsg}`, gl);
               } else if (activeBackend) {
                 activeBackend.dispose();
+                releaseOwnedWebGPU();
               }
             },
           });
@@ -1495,6 +1540,7 @@ export async function createAstroSplatBackend(options = {}) {
         activeBackend.dispose();
         activeBackend = null;
       }
+      releaseOwnedWebGPU();
       lastUploadedSplats = null;
     },
   };
