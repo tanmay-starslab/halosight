@@ -542,12 +542,13 @@ impl Cons {
 }
 
 impl Prim {
-    fn to_cons(self, gamma: f64) -> Cons {
+    #[inline]
+    fn to_cons_inv_gm1(self, inv_gm1: f64) -> Cons {
         let rho = self.rho.max(RHO_FLOOR);
         let p = self.p.max(P_FLOOR);
         let v2 = self.vx * self.vx + self.vy * self.vy + self.vz * self.vz;
         let b2 = self.bx * self.bx + self.by * self.by + self.bz * self.bz;
-        let e = p / (gamma - 1.0) + 0.5 * rho * v2 + 0.5 * b2;
+        let e = p * inv_gm1 + 0.5 * rho * v2 + 0.5 * b2;
         Cons {
             rho,
             mx: rho * self.vx,
@@ -560,7 +561,13 @@ impl Prim {
         }
     }
 
-    fn from_cons(u: Cons, gamma: f64) -> Prim {
+    #[inline]
+    fn to_cons(self, gamma: f64) -> Cons {
+        self.to_cons_inv_gm1(1.0 / (gamma - 1.0))
+    }
+
+    #[inline]
+    fn from_cons_gm1(u: Cons, gm1: f64) -> Prim {
         let rho = if u.rho.is_finite() {
             u.rho.max(RHO_FLOOR)
         } else {
@@ -572,7 +579,7 @@ impl Prim {
         let vz = u.mz * inv_rho;
         let ke = 0.5 * rho * (vx * vx + vy * vy + vz * vz);
         let me = 0.5 * (u.bx * u.bx + u.by * u.by + u.bz * u.bz);
-        let raw_p = (gamma - 1.0) * (u.e - ke - me);
+        let raw_p = gm1 * (u.e - ke - me);
         let p = if raw_p.is_finite() {
             raw_p.max(P_FLOOR)
         } else {
@@ -590,6 +597,13 @@ impl Prim {
         }
     }
 
+    #[inline]
+    fn from_cons(u: Cons, gamma: f64) -> Prim {
+        Self::from_cons_gm1(u, gamma - 1.0)
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn swap_xy(self) -> Prim {
         Prim {
             rho: self.rho,
@@ -603,79 +617,125 @@ impl Prim {
         }
     }
 
+    #[inline]
     fn sound_speed(self, gamma: f64) -> f64 {
         (gamma * self.p.max(P_FLOOR) / self.rho.max(RHO_FLOOR)).sqrt()
     }
 
     /// Fast magnetosonic wave speed along the x-axis.
+    #[inline]
     fn fast_speed_x(self, gamma: f64) -> f64 {
-        let rho = self.rho.max(RHO_FLOOR);
-        let a2 = gamma * self.p.max(P_FLOOR) / rho;
+        let inv_rho = 1.0 / self.rho.max(RHO_FLOOR);
+        let a2 = gamma * self.p.max(P_FLOOR) * inv_rho;
         let b2 = self.bx * self.bx + self.by * self.by + self.bz * self.bz;
-        let va2 = b2 / rho;
-        let vax2 = (self.bx * self.bx) / rho;
+        let va2 = b2 * inv_rho;
+        let vax2 = (self.bx * self.bx) * inv_rho;
         let sum = a2 + va2;
         let disc = (sum * sum - 4.0 * a2 * vax2).max(0.0).sqrt();
         (0.5 * (sum + disc)).max(0.0).sqrt()
     }
+
+    /// Fast magnetosonic wave speeds along both x and y axes, sharing `inv_rho`, `a2`, `b2`, and `sum`.
+    #[inline]
+    fn fast_speeds_xy(self, gamma: f64) -> (f64, f64) {
+        let inv_rho = 1.0 / self.rho.max(RHO_FLOOR);
+        let a2 = gamma * self.p.max(P_FLOOR) * inv_rho;
+        let bx2 = self.bx * self.bx;
+        let by2 = self.by * self.by;
+        let b2 = bx2 + by2 + self.bz * self.bz;
+        let va2 = b2 * inv_rho;
+        let sum = a2 + va2;
+        let sum2 = sum * sum;
+        let four_a2_inv_rho = 4.0 * a2 * inv_rho;
+        let disc_x = (sum2 - four_a2_inv_rho * bx2).max(0.0).sqrt();
+        let disc_y = (sum2 - four_a2_inv_rho * by2).max(0.0).sqrt();
+        (
+            (0.5 * (sum + disc_x)).max(0.0).sqrt(),
+            (0.5 * (sum + disc_y)).max(0.0).sqrt(),
+        )
+    }
 }
 
-/// Physical MHD flux in the x-direction for a given primitive state.
-fn flux_x(w: Prim, gamma: f64) -> Cons {
-    let u = w.to_cons(gamma);
+/// Fused conserved state, physical x-flux, and total pressure `p + B^2/2` in one pass.
+#[inline]
+fn flux_and_cons_x(w: Prim, inv_gm1: f64) -> (Cons, Cons, f64) {
+    let rho = w.rho.max(RHO_FLOOR);
+    let p = w.p.max(P_FLOOR);
+    let v2 = w.vx * w.vx + w.vy * w.vy + w.vz * w.vz;
     let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
-    let pt = w.p + 0.5 * b2;
+    let half_b2 = 0.5 * b2;
+    let mx = rho * w.vx;
+    let my = rho * w.vy;
+    let mz = rho * w.vz;
+    let e = p * inv_gm1 + 0.5 * rho * v2 + half_b2;
+    let u = Cons {
+        rho,
+        mx,
+        my,
+        mz,
+        e,
+        bx: w.bx,
+        by: w.by,
+        bz: w.bz,
+    };
+    let pt = w.p + half_b2;
     let vb = w.vx * w.bx + w.vy * w.by + w.vz * w.bz;
-    Cons {
-        rho: u.mx,
-        mx: u.mx * w.vx + pt - w.bx * w.bx,
-        my: u.my * w.vx - w.bx * w.by,
-        mz: u.mz * w.vx - w.bx * w.bz,
-        e: (u.e + pt) * w.vx - w.bx * vb,
+    let f = Cons {
+        rho: mx,
+        mx: mx * w.vx + pt - w.bx * w.bx,
+        my: my * w.vx - w.bx * w.by,
+        mz: mz * w.vx - w.bx * w.bz,
+        e: (e + pt) * w.vx - w.bx * vb,
         bx: 0.0,
         by: w.by * w.vx - w.bx * w.vy,
         bz: w.bz * w.vx - w.bx * w.vz,
+    };
+    (u, f, pt)
+}
+
+/// HLL flux from precomputed left/right conserved states, physical fluxes, and wave speeds.
+#[inline]
+fn riemann_hll_from_states(ul: Cons, ur: Cons, fl: Cons, fr: Cons, sl: f64, sr: f64) -> Cons {
+    let denom = (sr - sl).max(1e-12);
+    let inv = 1.0 / denom;
+    let sl_sr = sl * sr;
+    Cons {
+        rho: (sr * fl.rho - sl * fr.rho + sl_sr * (ur.rho - ul.rho)) * inv,
+        mx: (sr * fl.mx - sl * fr.mx + sl_sr * (ur.mx - ul.mx)) * inv,
+        my: (sr * fl.my - sl * fr.my + sl_sr * (ur.my - ul.my)) * inv,
+        mz: (sr * fl.mz - sl * fr.mz + sl_sr * (ur.mz - ul.mz)) * inv,
+        e: (sr * fl.e - sl * fr.e + sl_sr * (ur.e - ul.e)) * inv,
+        bx: 0.0,
+        by: (sr * fl.by - sl * fr.by + sl_sr * (ur.by - ul.by)) * inv,
+        bz: (sr * fl.bz - sl * fr.bz + sl_sr * (ur.bz - ul.bz)) * inv,
     }
 }
 
 /// HLL approximate Riemann flux in the x-direction.
 fn riemann_hll_x(wl: Prim, wr: Prim, gamma: f64) -> Cons {
+    let inv_gm1 = 1.0 / (gamma - 1.0);
     let cfl = wl.fast_speed_x(gamma);
     let cfr = wr.fast_speed_x(gamma);
     let sl = (wl.vx - cfl).min(wr.vx - cfr);
     let sr = (wl.vx + cfl).max(wr.vx + cfr);
 
-    let fl = flux_x(wl, gamma);
-    let fr = flux_x(wr, gamma);
-
     if sl >= 0.0 {
-        return fl;
+        return flux_and_cons_x(wl, inv_gm1).1;
     }
     if sr <= 0.0 {
-        return fr;
+        return flux_and_cons_x(wr, inv_gm1).1;
     }
 
-    let ul = wl.to_cons(gamma);
-    let ur = wr.to_cons(gamma);
-    let denom = (sr - sl).max(1e-12);
-    let inv = 1.0 / denom;
-
-    Cons {
-        rho: (sr * fl.rho - sl * fr.rho + sl * sr * (ur.rho - ul.rho)) * inv,
-        mx: (sr * fl.mx - sl * fr.mx + sl * sr * (ur.mx - ul.mx)) * inv,
-        my: (sr * fl.my - sl * fr.my + sl * sr * (ur.my - ul.my)) * inv,
-        mz: (sr * fl.mz - sl * fr.mz + sl * sr * (ur.mz - ul.mz)) * inv,
-        e: (sr * fl.e - sl * fr.e + sl * sr * (ur.e - ul.e)) * inv,
-        bx: 0.0,
-        by: (sr * fl.by - sl * fr.by + sl * sr * (ur.by - ul.by)) * inv,
-        bz: (sr * fl.bz - sl * fr.bz + sl * sr * (ur.bz - ul.bz)) * inv,
-    }
+    let (ul, fl, _) = flux_and_cons_x(wl, inv_gm1);
+    let (ur, fr, _) = flux_and_cons_x(wr, inv_gm1);
+    riemann_hll_from_states(ul, ur, fl, fr, sl, sr)
 }
 
 /// HLLD approximate Riemann flux in the x-direction (Miyoshi & Kusano 2005).
 /// Resolves fast magnetosonic, Alfvén, and contact discontinuities with
 /// automatic degeneracy fallback to HLL when denominators approach zero.
 fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
+    let inv_gm1 = 1.0 / (gamma - 1.0);
     let bx = 0.5 * (wl_in.bx + wr_in.bx);
     let mut wl = wl_in;
     let mut wr = wr_in;
@@ -687,60 +747,63 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
     let sl = (wl.vx - cfl).min(wr.vx - cfr);
     let sr = (wl.vx + cfl).max(wr.vx + cfr);
 
-    let fl = flux_x(wl, gamma);
-    let fr = flux_x(wr, gamma);
     if sl >= 0.0 {
-        return fl;
+        return flux_and_cons_x(wl, inv_gm1).1;
     }
     if sr <= 0.0 {
-        return fr;
+        return flux_and_cons_x(wr, inv_gm1).1;
     }
 
-    let ul = wl.to_cons(gamma);
-    let ur = wr.to_cons(gamma);
+    let (ul, fl, ptl) = flux_and_cons_x(wl, inv_gm1);
+    let (ur, fr, ptr) = flux_and_cons_x(wr, inv_gm1);
 
-    let ptl = wl.p + 0.5 * (bx * bx + wl.by * wl.by + wl.bz * wl.bz);
-    let ptr = wr.p + 0.5 * (bx * bx + wr.by * wr.by + wr.bz * wr.bz);
-
-    let sm_denom = wr.rho * (sr - wr.vx) - wl.rho * (sl - wl.vx);
+    let sl_m_vxl = sl - wl.vx;
+    let sr_m_vxr = sr - wr.vx;
+    let rho_sl = wl.rho * sl_m_vxl;
+    let rho_sr = wr.rho * sr_m_vxr;
+    let sm_denom = rho_sr - rho_sl;
     if sm_denom.abs() < 1e-12 || !sm_denom.is_finite() {
-        return riemann_hll_x(wl, wr, gamma);
+        return riemann_hll_from_states(ul, ur, fl, fr, sl, sr);
     }
-    let sm = ((sr - wr.vx) * wr.rho * wr.vx - (sl - wl.vx) * wl.rho * wl.vx - ptr + ptl) / sm_denom;
-    let pt_star = ((sr - wr.vx) * wr.rho * ptl - (sl - wl.vx) * wl.rho * ptr
-        + wl.rho * wr.rho * (sr - wr.vx) * (sl - wl.vx) * (wr.vx - wl.vx))
-        / sm_denom;
+    let inv_sm_denom = 1.0 / sm_denom;
+    let sm = (rho_sr * wr.vx - rho_sl * wl.vx - ptr + ptl) * inv_sm_denom;
+    let pt_star = (rho_sr * ptl - rho_sl * ptr + rho_sl * rho_sr * (wr.vx - wl.vx)) * inv_sm_denom;
 
     let dl = sl - sm;
     let dr = sr - sm;
     if dl.abs() < 1e-12 || dr.abs() < 1e-12 || !dl.is_finite() || !dr.is_finite() {
-        return riemann_hll_x(wl, wr, gamma);
+        return riemann_hll_from_states(ul, ur, fl, fr, sl, sr);
     }
-    let rho_l_star = wl.rho * (sl - wl.vx) / dl;
-    let rho_r_star = wr.rho * (sr - wr.vx) / dr;
+    let rho_l_star = rho_sl / dl;
+    let rho_r_star = rho_sr / dr;
 
     if !(rho_l_star > RHO_FLOOR && rho_r_star > RHO_FLOOR && pt_star.is_finite()) {
-        return riemann_hll_x(wl, wr, gamma);
+        return riemann_hll_from_states(ul, ur, fl, fr, sl, sr);
     }
+
+    let bx2 = bx * bx;
+    let denom_tol = 1e-10 * pt_star.abs().max(1.0);
 
     // Star states U_L* and U_R*
     let build_star = |w: Prim, u: Cons, pt: f64, s_k: f64, rho_star: f64| -> (Cons, f64, f64, f64, f64) {
-        let denom = w.rho * (s_k - w.vx) * (s_k - sm) - bx * bx;
-        let (vy_s, vz_s, by_s, bz_s) = if denom.abs() < 1e-10 * pt_star.abs().max(1.0) {
+        let s_m_vx = s_k - w.vx;
+        let ds = s_k - sm;
+        let denom = w.rho * s_m_vx * ds - bx2;
+        let (vy_s, vz_s, by_s, bz_s) = if denom.abs() < denom_tol {
             (w.vy, w.vz, w.by, w.bz)
         } else {
             let inv_d = 1.0 / denom;
-            let vy_s = w.vy - bx * w.by * (sm - w.vx) * inv_d;
-            let vz_s = w.vz - bx * w.bz * (sm - w.vx) * inv_d;
-            let num_b = w.rho * (s_k - w.vx) * (s_k - w.vx) - bx * bx;
-            let by_s = w.by * num_b * inv_d;
-            let bz_s = w.bz * num_b * inv_d;
+            let bx_sm_vx_inv = bx * (sm - w.vx) * inv_d;
+            let vy_s = w.vy - w.by * bx_sm_vx_inv;
+            let vz_s = w.vz - w.bz * bx_sm_vx_inv;
+            let num_b_inv = (w.rho * s_m_vx * s_m_vx - bx2) * inv_d;
+            let by_s = w.by * num_b_inv;
+            let bz_s = w.bz * num_b_inv;
             (vy_s, vz_s, by_s, bz_s)
         };
         let vb = w.vx * bx + w.vy * w.by + w.vz * w.bz;
         let vb_s = sm * bx + vy_s * by_s + vz_s * bz_s;
-        let ds = s_k - sm;
-        let e_s = ((s_k - w.vx) * u.e - pt * w.vx + pt_star * sm + bx * (vb - vb_s))
+        let e_s = (s_m_vx * u.e - pt * w.vx + pt_star * sm + bx * (vb - vb_s))
             / ds.abs().max(1e-12).copysign(ds);
         let u_s = Cons {
             rho: rho_star,
@@ -760,10 +823,11 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
 
     let sqrt_rho_l = rho_l_star.sqrt();
     let sqrt_rho_r = rho_r_star.sqrt();
-    let sl_star = sm - bx.abs() / sqrt_rho_l;
-    let sr_star = sm + bx.abs() / sqrt_rho_r;
+    let abs_bx = bx.abs();
+    let sl_star = sm - abs_bx / sqrt_rho_l;
+    let sr_star = sm + abs_bx / sqrt_rho_r;
 
-    if bx.abs() < 1e-10 {
+    if abs_bx < 1e-10 {
         // Pure hydro / transverse-B HLLC limit
         let flux = if sm >= 0.0 {
             fl.add_scaled(ul_s.sub(ul), sl)
@@ -773,7 +837,7 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
         return if flux.rho.is_finite() && flux.e.is_finite() {
             flux
         } else {
-            riemann_hll_x(wl, wr, gamma)
+            riemann_hll_from_states(ul, ur, fl, fr, sl, sr)
         };
     }
 
@@ -787,13 +851,12 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
     // Double-star states U_L** and U_R**
     let sign_bx = if bx >= 0.0 { 1.0 } else { -1.0 };
     let inv_sum_sqrt = 1.0 / (sqrt_rho_l + sqrt_rho_r);
+    let sqrt_prod_sign = sqrt_rho_l * sqrt_rho_r * sign_bx;
     let vy_ss = (sqrt_rho_l * vyl_s + sqrt_rho_r * vyr_s + (byr_s - byl_s) * sign_bx) * inv_sum_sqrt;
     let vz_ss = (sqrt_rho_l * vzl_s + sqrt_rho_r * vzr_s + (bzr_s - bzl_s) * sign_bx) * inv_sum_sqrt;
-    let by_ss = (sqrt_rho_l * byr_s + sqrt_rho_r * byl_s
-        + sqrt_rho_l * sqrt_rho_r * (vyr_s - vyl_s) * sign_bx)
+    let by_ss = (sqrt_rho_l * byr_s + sqrt_rho_r * byl_s + sqrt_prod_sign * (vyr_s - vyl_s))
         * inv_sum_sqrt;
-    let bz_ss = (sqrt_rho_l * bzr_s + sqrt_rho_r * bzl_s
-        + sqrt_rho_l * sqrt_rho_r * (vzr_s - vzl_s) * sign_bx)
+    let bz_ss = (sqrt_rho_l * bzr_s + sqrt_rho_r * bzl_s + sqrt_prod_sign * (vzr_s - vzl_s))
         * inv_sum_sqrt;
 
     let vb_ss = sm * bx + vy_ss * by_ss + vz_ss * bz_ss;
@@ -833,7 +896,7 @@ fn riemann_hlld_x(wl_in: Prim, wr_in: Prim, gamma: f64) -> Cons {
     if flux.rho.is_finite() && flux.e.is_finite() {
         flux
     } else {
-        riemann_hll_x(wl, wr, gamma)
+        riemann_hll_from_states(ul, ur, fl, fr, sl, sr)
     }
 }
 
@@ -928,9 +991,16 @@ impl SweepScratch {
     }
 }
 
-/// Enforce finite density and internal-energy floors on a conserved MHD state.
+#[cfg(test)]
 #[inline]
 fn enforce_cons_floors(u: &mut Cons, gamma: f64) {
+    enforce_cons_floors_with_eth(u, P_FLOOR / (gamma - 1.0));
+}
+
+/// Enforce finite density and internal-energy floors on a conserved MHD state
+/// using a precomputed thermal floor `e_floor_th = P_FLOOR / (gamma - 1.0)`.
+#[inline]
+fn enforce_cons_floors_with_eth(u: &mut Cons, e_floor_th: f64) {
     if !u.rho.is_finite() || u.rho < RHO_FLOOR {
         u.rho = RHO_FLOOR;
     }
@@ -954,7 +1024,7 @@ fn enforce_cons_floors(u: &mut Cons, gamma: f64) {
     }
     let ke = 0.5 * (u.mx * u.mx + u.my * u.my + u.mz * u.mz) / u.rho;
     let me = 0.5 * (u.bx * u.bx + u.by * u.by + u.bz * u.bz);
-    let e_min = P_FLOOR / (gamma - 1.0) + ke + me;
+    let e_min = e_floor_th + ke + me;
     if !u.e.is_finite() || u.e < e_min {
         u.e = e_min;
     }
@@ -980,9 +1050,11 @@ fn sweep_1d_into(
     }
     scratch.ensure_len(n);
 
+    let gm1 = gamma - 1.0;
+    let e_floor_th = P_FLOOR / gm1;
     let prims = &mut scratch.prims[..n];
     for (p, &u) in prims.iter_mut().zip(cells.iter()) {
-        *p = Prim::from_cons(u, gamma);
+        *p = Prim::from_cons_gm1(u, gm1);
     }
 
     let slopes = &mut scratch.slopes[..n];
@@ -1028,7 +1100,7 @@ fn sweep_1d_into(
     for i in 0..n {
         let df = fluxes[i + 1].sub(fluxes[i]);
         let mut u_new = cells[i].add_scaled(df, -dtdx);
-        enforce_cons_floors(&mut u_new, gamma);
+        enforce_cons_floors_with_eth(&mut u_new, e_floor_th);
         next[i] = u_new;
     }
 
@@ -1353,6 +1425,7 @@ fn glm_clean_div_b_2d(
 
     let dtdx = dt / dx;
     let dtdy = dt / dy;
+    let e_floor_th = P_FLOOR / (gamma - 1.0);
     // Dedner parabolic damping factor: exp(-alpha_p * ch * dt / min(dx, dy))
     let damp = (-0.2 * ch * dt / dx.min(dy)).exp();
 
@@ -1393,7 +1466,7 @@ fn glm_clean_div_b_2d(
                 } else {
                     0.0
                 };
-                enforce_cons_floors(cell, gamma);
+                enforce_cons_floors_with_eth(cell, e_floor_th);
             };
 
             update_cell(0, nx - 1);
@@ -1612,14 +1685,19 @@ fn simulate_2d(
         });
     };
 
+    let gm1 = gamma - 1.0;
+    let inv_gm1 = 1.0 / gm1;
+    let inv_dx = 1.0 / dx;
+    let inv_dy = 1.0 / dy;
+    let inv_rate_sum = 1.0 / (inv_dx + inv_dy);
+
     while t < cfg.t_end && steps < cfg.max_steps {
         let max_rate = grid
             .par_iter()
             .map(|&u| {
-                let w = Prim::from_cons(u, gamma);
-                let cfx = w.fast_speed_x(gamma);
-                let cfy = w.swap_xy().fast_speed_x(gamma);
-                let rate = (w.vx.abs() + cfx) / dx + (w.vy.abs() + cfy) / dy;
+                let w = Prim::from_cons_gm1(u, gm1);
+                let (cfx, cfy) = w.fast_speeds_xy(gamma);
+                let rate = (w.vx.abs() + cfx) * inv_dx + (w.vy.abs() + cfy) * inv_dy;
                 if rate.is_finite() { rate } else { 1e-6_f64 }
             })
             .reduce(|| 1e-6_f64, f64::max);
@@ -1643,7 +1721,7 @@ fn simulate_2d(
         // Dedner GLM hyperbolic/parabolic div(B) cleaning with CFL-safe wave speed ch
         // computed from the unclipped maximum characteristic rate so ch stays bounded
         // when the final timestep is clipped to t_end - t.
-        let ch = max_rate / (1.0 / dx + 1.0 / dy);
+        let ch = max_rate * inv_rate_sum;
         glm_clean_div_b_2d(
             &mut grid,
             &mut psi,
@@ -1680,18 +1758,26 @@ fn simulate_2d(
     let mut p_2d = Vec::with_capacity(nx * ny);
     let mut speed_2d = Vec::with_capacity(nx * ny);
     let mut bmag_2d = Vec::with_capacity(nx * ny);
+    let inv_2dx = 0.5 * inv_dx;
+    let inv_2dy = 0.5 * inv_dy;
 
     for j in 0..ny {
+        let jp = if j + 1 == ny { 0 } else { j + 1 };
+        let jm = if j == 0 { ny - 1 } else { j - 1 };
+        let row_j = j * nx;
+        let row_jp = jp * nx;
+        let row_jm = jm * nx;
         for i in 0..nx {
-            let u = grid[j * nx + i];
-            let w = Prim::from_cons(u, gamma);
+            let u = grid[row_j + i];
+            let w = Prim::from_cons_gm1(u, gm1);
             let v2 = w.vx * w.vx + w.vy * w.vy + w.vz * w.vz;
+            let speed = v2.sqrt();
             let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
             let cs = w.sound_speed(gamma).max(1e-12);
-            let mach = v2.sqrt() / cs;
+            let mach = speed / cs;
             let beta = if b2 > 1e-14 { 2.0 * w.p / b2 } else { 1e6 };
 
-            thermal_energy += (w.p / (gamma - 1.0)) * dv;
+            thermal_energy += (w.p * inv_gm1) * dv;
             kinetic_energy += 0.5 * w.rho * v2 * dv;
             magnetic_energy += 0.5 * b2 * dv;
             peak_density = peak_density.max(w.rho);
@@ -1702,12 +1788,10 @@ fn simulate_2d(
             }
 
             // Centered finite-difference div(B) diagnostic
-            let ip = (i + 1) % nx;
-            let im = (i + nx - 1) % nx;
-            let jp = (j + 1) % ny;
-            let jm = (j + ny - 1) % ny;
-            let div_b = ((grid[j * nx + ip].bx - grid[j * nx + im].bx) / (2.0 * dx)
-                + (grid[jp * nx + i].by - grid[jm * nx + i].by) / (2.0 * dy))
+            let ip = if i + 1 == nx { 0 } else { i + 1 };
+            let im = if i == 0 { nx - 1 } else { i - 1 };
+            let div_b = ((grid[row_j + ip].bx - grid[row_j + im].bx) * inv_2dx
+                + (grid[row_jp + i].by - grid[row_jm + i].by) * inv_2dy)
                 .abs();
             if div_b.is_finite() {
                 max_div_b = max_div_b.max(div_b);
@@ -1715,7 +1799,7 @@ fn simulate_2d(
 
             rho_2d.push(w.rho);
             p_2d.push(w.p);
-            speed_2d.push(v2.sqrt());
+            speed_2d.push(speed);
             bmag_2d.push(b2.sqrt());
         }
     }
@@ -2731,5 +2815,83 @@ mod tests {
             rel_me_jump < 1.0e-6,
             "Tiny clipped final dt=1e-12 must not cause O(CFL) jump in magnetic energy: rel_jump={rel_me_jump:.3e}"
         );
+    }
+
+    #[test]
+    fn wave109d_athena_riemann_and_mhd_golden_parity() {
+        let gamma = 5.0 / 3.0;
+        let naive_flux_x = |w: Prim| -> Cons {
+            let rho = w.rho.max(RHO_FLOOR);
+            let p = w.p.max(P_FLOOR);
+            let v2 = w.vx * w.vx + w.vy * w.vy + w.vz * w.vz;
+            let b2 = w.bx * w.bx + w.by * w.by + w.bz * w.bz;
+            let u = Cons {
+                rho,
+                mx: rho * w.vx,
+                my: rho * w.vy,
+                mz: rho * w.vz,
+                e: p / (gamma - 1.0) + 0.5 * rho * v2 + 0.5 * b2,
+                bx: w.bx,
+                by: w.by,
+                bz: w.bz,
+            };
+            let pt = w.p + 0.5 * b2;
+            let vb = w.vx * w.bx + w.vy * w.by + w.vz * w.bz;
+            Cons {
+                rho: u.mx,
+                mx: u.mx * w.vx + pt - w.bx * w.bx,
+                my: u.my * w.vx - w.bx * w.by,
+                mz: u.mz * w.vx - w.bx * w.bz,
+                e: (u.e + pt) * w.vx - w.bx * vb,
+                bx: 0.0,
+                by: w.by * w.vx - w.bx * w.vy,
+                bz: w.bz * w.vx - w.bx * w.vz,
+            }
+        };
+
+        let states = [
+            (
+                Prim { rho: 1.0, vx: 0.3, vy: -0.2, vz: 0.1, p: 1.0, bx: 0.75, by: 1.0, bz: 0.2 },
+                Prim { rho: 0.125, vx: -0.1, vy: 0.4, vz: -0.05, p: 0.1, bx: 0.75, by: -1.0, bz: 0.3 },
+            ),
+            (
+                Prim { rho: 2.0, vx: 4.5, vy: 0.1, vz: 0.0, p: 0.5, bx: 0.2, by: 0.3, bz: 0.0 },
+                Prim { rho: 1.5, vx: 3.8, vy: -0.2, vz: 0.0, p: 0.4, bx: 0.2, by: -0.1, bz: 0.0 },
+            ),
+            (
+                Prim { rho: 0.8, vx: -5.0, vy: 0.2, vz: 0.1, p: 0.3, bx: 0.0, by: 0.5, bz: -0.2 },
+                Prim { rho: 0.6, vx: -4.2, vy: 0.1, vz: -0.1, p: 0.25, bx: 0.0, by: 0.4, bz: 0.1 },
+            ),
+        ];
+
+        for (wl, wr) in states {
+            let (cfx, cfy) = wl.fast_speeds_xy(gamma);
+            let ref_cfx = wl.fast_speed_x(gamma);
+            let ref_cfy = wl.swap_xy().fast_speed_x(gamma);
+            assert!((cfx - ref_cfx).abs() <= 1e-12 * ref_cfx.abs().max(1.0));
+            assert!((cfy - ref_cfy).abs() <= 1e-12 * ref_cfy.abs().max(1.0));
+
+            let (ul_opt, fl_opt, _) = flux_and_cons_x(wl, 1.0 / (gamma - 1.0));
+            let fl_ref = naive_flux_x(wl);
+            assert!((fl_opt.rho - fl_ref.rho).abs() <= 1e-12 * fl_ref.rho.abs().max(1.0));
+            assert!((fl_opt.mx - fl_ref.mx).abs() <= 1e-12 * fl_ref.mx.abs().max(1.0));
+            assert!((fl_opt.e - fl_ref.e).abs() <= 1e-12 * fl_ref.e.abs().max(1.0));
+            let w_rt = Prim::from_cons_gm1(ul_opt, gamma - 1.0);
+            assert!((w_rt.p - wl.p).abs() <= 1e-12 * wl.p.abs().max(1.0));
+
+            let fhll = riemann_hll_x(wl, wr, gamma);
+            let fhlld = riemann_hlld_x(wl, wr, gamma);
+            assert!(fhll.rho.is_finite() && fhll.e.is_finite());
+            assert!(fhlld.rho.is_finite() && fhlld.e.is_finite());
+            if wl.vx > 3.0 && wr.vx > 3.0 {
+                assert!((fhll.e - fl_ref.e).abs() <= 1e-12 * fl_ref.e.abs().max(1.0));
+                assert!((fhlld.e - fl_ref.e).abs() <= 1e-12 * fl_ref.e.abs().max(1.0));
+            }
+            if wl.vx < -3.0 && wr.vx < -3.0 {
+                let fr_ref = naive_flux_x(wr);
+                assert!((fhll.e - fr_ref.e).abs() <= 1e-12 * fr_ref.e.abs().max(1.0));
+                assert!((fhlld.e - fr_ref.e).abs() <= 1e-12 * fr_ref.e.abs().max(1.0));
+            }
+        }
     }
 }
