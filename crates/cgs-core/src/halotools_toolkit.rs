@@ -591,26 +591,37 @@ fn dutton_maccio_c200(m_msun_h: f64, z: f64) -> f64 {
     10.0_f64.powf(log10_c).clamp(2.0, 25.0)
 }
 
+fn nfw_mass_fn(c: f64) -> f64 {
+    (1.0 + c).ln() - c / (1.0 + c)
+}
+
 /// Convert NFW concentration from $c_{200c}$ (relative to $200\rho_{\rm crit}$) to
 /// $c_{200m}$ (relative to $200\rho_m = 200\Omega_m(z)\rho_{\rm crit}$) via Hu & Kravtsov (2003,
 /// ApJ 584, 702, Appendix C):
 /// $$f_{\rm NFW}(c_{200m}) / c_{200m}^3 = \Omega_m(z) \, f_{\rm NFW}(c_{200c}) / c_{200c}^3$$
 /// where $f_{\rm NFW}(c) = \ln(1 + c) - c / (1 + c)$.
 fn convert_c200c_to_c200m_hu_kravtsov(c200c: f64, omega_m_z: f64) -> f64 {
-    let c_in = c200c.max(1.0e-3);
-    let om = omega_m_z.clamp(1.0e-3, 1.0);
+    let c_in = if c200c.is_finite() {
+        c200c.max(1.0e-3)
+    } else {
+        5.0
+    };
+    let om = if omega_m_z.is_finite() {
+        omega_m_z.clamp(1.0e-3, 1.0)
+    } else {
+        1.0
+    };
     if (1.0 - om).abs() < 1.0e-12 {
         return c_in;
     }
-    let f_nfw = |c: f64| -> f64 { (1.0 + c).ln() - c / (1.0 + c) };
-    let target = om * f_nfw(c_in) / (c_in * c_in * c_in);
+    let target = om * nfw_mass_fn(c_in) / (c_in * c_in * c_in);
     let target_ln = target.ln();
 
     // Since g(c) = f_NFW(c) / c^3 is strictly decreasing in c and om <= 1, c200m >= c200c.
     // Solve ln g(c) = ln(target) via Newton-Raphson in c, starting from c_in * om^(-1/3).
     let mut c = c_in * om.powf(-1.0 / 3.0);
     for _ in 0..16 {
-        let f = f_nfw(c);
+        let f = nfw_mass_fn(c);
         let g = f / (c * c * c);
         let err = g.ln() - target_ln;
         if err.abs() < 1.0e-13 {
@@ -622,6 +633,40 @@ fn convert_c200c_to_c200m_hu_kravtsov(c200c: f64, omega_m_z: f64) -> f64 {
         c = (c - step).max(c_in * 0.5);
     }
     c
+}
+
+/// Self-consistent Dutton & Maccio (2014) + Hu & Kravtsov (2003) $c_{200m}(M_{200m}, z)$:
+/// solves the coupled NFW mass-concentration system
+/// $M_{200c} / M_{200m} = f_{\rm NFW}(c_{200c}) / f_{\rm NFW}(c_{200m})$,
+/// $c_{200c} = c_{200c}^{\rm DM14}(M_{200c}, z)$,
+/// $f_{\rm NFW}(c_{200m}) / c_{200m}^3 = \Omega_m(z) f_{\rm NFW}(c_{200c}) / c_{200c}^3$.
+fn dutton_maccio_c200m_from_m200m(m200m_msun_h: f64, z: f64, omega_m_z: f64) -> f64 {
+    let m200m = if m200m_msun_h.is_finite() {
+        m200m_msun_h.max(1.0)
+    } else {
+        1.0e12
+    };
+    let om = if omega_m_z.is_finite() {
+        omega_m_z.clamp(1.0e-3, 1.0)
+    } else {
+        1.0
+    };
+    let mut m200c = m200m;
+    let mut c200c = dutton_maccio_c200(m200c, z);
+    let mut c200m = convert_c200c_to_c200m_hu_kravtsov(c200c, om);
+    if (1.0 - om).abs() < 1.0e-12 {
+        return c200m;
+    }
+    for _ in 0..12 {
+        let m200c_next = m200m * nfw_mass_fn(c200c) / nfw_mass_fn(c200m);
+        if (m200c_next - m200c).abs() <= 1.0e-12 * m200c.max(1.0) {
+            break;
+        }
+        m200c = m200c_next;
+        c200c = dutton_maccio_c200(m200c, z);
+        c200m = convert_c200c_to_c200m_hu_kravtsov(c200c, om);
+    }
+    c200m
 }
 
 /// Sine and Cosine integrals $(\mathrm{Si}(x), \mathrm{Ci}(x))$ for $x > 0$.
@@ -942,8 +987,8 @@ pub fn run_halotools_toolkit(req: &HalotoolsRequest) -> Result<HalotoolsResult, 
         } else {
             sat_cond
         };
-        let c200c = dutton_maccio_c200(m_arr[i], req.redshift);
-        let c200 = convert_c200c_to_c200m_hu_kravtsov(c200c, omega_m_z) * req.sat_conc_ratio;
+        let c200 =
+            dutton_maccio_c200m_from_m200m(m_arr[i], req.redshift, omega_m_z) * req.sat_conc_ratio;
 
         n_cen_arr.push(nc);
         sat_cond_arr.push(sat_cond);
@@ -1691,5 +1736,26 @@ mod tests {
         // At high redshift (Omega_m(z) -> 1), c_200m must converge to c_200c
         let c_high_z = convert_c200c_to_c200m_hu_kravtsov(c200c, 1.0);
         assert!((c_high_z - c200c).abs() < 1.0e-12);
+
+        // Coupled M_200m <-> M_200c solver must evaluate Dutton-Maccio at M_200c < M_200m
+        let m200m = 1.0e12;
+        let c200m_coupled = dutton_maccio_c200m_from_m200m(m200m, 0.0, omega_m0);
+        let c200m_uncoupled =
+            convert_c200c_to_c200m_hu_kravtsov(dutton_maccio_c200(m200m, 0.0), omega_m0);
+        assert!(
+            c200m_coupled > c200m_uncoupled * 1.02,
+            "Coupled M200m->M200c conversion should raise c200m by >2% over uncoupled at z=0: coupled={c200m_coupled:.4}, uncoupled={c200m_uncoupled:.4}"
+        );
+        // Verify fixed-point self-consistency: M_200c = M_200m * f(c200c) / f(c200m)
+        // recovers c200m_coupled via DM14(M_200c) -> HK03
+        let c200c_implied = (0..16).fold(8.0_f64, |c_c, _| {
+            let m200c = m200m * nfw_mass_fn(c_c) / nfw_mass_fn(c200m_coupled);
+            dutton_maccio_c200(m200c, 0.0)
+        });
+        let c200m_check = convert_c200c_to_c200m_hu_kravtsov(c200c_implied, omega_m0);
+        assert!(
+            (c200m_check - c200m_coupled).abs() / c200m_coupled < 1.0e-10,
+            "Coupled c200m fixed-point self-consistency failed: {c200m_check:.8} vs {c200m_coupled:.8}"
+        );
     }
 }
