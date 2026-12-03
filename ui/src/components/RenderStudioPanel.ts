@@ -418,7 +418,7 @@ export function createDefaultRenderStudioState(): RenderStudioState {
     },
     camera: {
       autoOrbit: false,
-      orbitSpeed: 18,
+      orbitSpeed: 20,
       orbitReverse: false,
       fov: 35,
       projection: 'persp',
@@ -513,7 +513,7 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
   if (obj.camera && typeof obj.camera === 'object') {
     const c = obj.camera as Record<string, unknown>;
     if (typeof c.autoOrbit === 'boolean') base.camera.autoOrbit = c.autoOrbit;
-    base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 60);
+    base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 45);
     if (typeof c.orbitReverse === 'boolean') base.camera.orbitReverse = c.orbitReverse;
     base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 20, 90);
     if (c.projection === 'persp' || c.projection === 'ortho') base.camera.projection = c.projection;
@@ -1326,6 +1326,84 @@ function ensureRenderStudioStyles(): void {
     flex-wrap: wrap;
   }
 }
+/* Transfer-Function Histogram Range Control (Wave 88B) */
+.cgs-rs-tf-hist {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+.cgs-rs-tf-plot {
+  position: relative;
+  height: 74px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: rgba(10, 12, 18, 0.56);
+  border: 1px solid var(--cgs-glass-border, rgba(255, 255, 255, 0.1));
+  touch-action: none;
+  cursor: ew-resize;
+}
+:root[data-theme="light"] .cgs-rs-tf-plot {
+  background: rgba(24, 24, 27, 0.05);
+  border-color: rgba(24, 24, 27, 0.14);
+}
+.cgs-rs-tf-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.cgs-rs-tf-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  pointer-events: none;
+  border-left: 1.5px solid var(--cgs-accent, #7db2f0);
+  border-right: 1.5px solid var(--cgs-accent, #7db2f0);
+  background: rgba(125, 178, 240, 0.08);
+}
+.cgs-rs-tf-handle {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 28px;
+  padding: 0;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  border-radius: 6px;
+  border: 1.5px solid var(--cgs-accent, #7db2f0);
+  background: rgba(18, 22, 30, 0.92);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  cursor: grab;
+  touch-action: none;
+  z-index: 2;
+}
+.cgs-rs-tf-handle:active,
+.cgs-rs-tf-handle.is-dragging {
+  cursor: grabbing;
+  background: var(--cgs-accent, #7db2f0);
+}
+.cgs-rs-tf-handle:focus-visible {
+  outline: 2px solid var(--cgs-accent, #7db2f0);
+  outline-offset: 2px;
+}
+:root[data-theme="light"] .cgs-rs-tf-handle {
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
+}
+.cgs-rs-tf-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--cgs-ink-muted, #9aa4b6);
+}
+.cgs-rs-tf-axis-label {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.85;
+}
 @media (prefers-reduced-motion: reduce) {
   .cgs-rs-toggle,
   .cgs-rs-panel,
@@ -1361,6 +1439,46 @@ export class RenderStudioPanel {
   private panes = new Map<RenderStudioTabId, HTMLElement>();
   private starListEl!: HTMLElement;
   private starNameInput!: HTMLInputElement;
+  private tfHistCanvas: HTMLCanvasElement | null = null;
+  private tfHistBandEl: HTMLElement | null = null;
+  private tfMinHandleEl: HTMLButtonElement | null = null;
+  private tfMaxHandleEl: HTMLButtonElement | null = null;
+  private tfMinReadoutEl: HTMLElement | null = null;
+  private tfMaxReadoutEl: HTMLElement | null = null;
+  private tfHistogramBins: number[] = RenderStudioPanel.buildDefaultHistogramBins();
+
+  private static readonly TF_DOMAIN_MIN = -6.0;
+  private static readonly TF_DOMAIN_MAX = 3.0;
+  private static readonly TF_FLOOR_MAX = 0.0;
+  private static readonly TF_CEIL_MIN = -3.0;
+  private static readonly TF_MIN_GAP = 0.2;
+
+  private static buildDefaultHistogramBins(count = 64): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const t = i / (count - 1);
+      const hotHalo = 0.72 * Math.exp(-0.5 * ((t - 0.26) / 0.14) ** 2);
+      const warmCgm = 0.95 * Math.exp(-0.5 * ((t - 0.48) / 0.12) ** 2);
+      const coldDisk = 0.56 * Math.exp(-0.5 * ((t - 0.74) / 0.1) ** 2);
+      out.push(Math.max(0.04, Math.min(1, hotHalo + warmCgm + coldDisk)));
+    }
+    return out;
+  }
+
+  setHistogramBins(bins: ArrayLike<number>): void {
+    const arr: number[] = [];
+    let maxVal = 0;
+    for (let i = 0; i < bins.length; i++) {
+      const v = Number(bins[i]);
+      const safe = Number.isFinite(v) && v > 0 ? v : 0;
+      arr.push(safe);
+      if (safe > maxVal) maxVal = safe;
+    }
+    if (arr.length > 0 && maxVal > 0) {
+      this.tfHistogramBins = arr.map((v) => Math.log1p(v) / Math.log1p(maxVal));
+      this.drawTfHistogramCanvas();
+    }
+  }
 
   constructor(host: RenderStudioHost, opts?: { storage?: Storage | null; initialOpen?: boolean }) {
     ensureRenderStudioStyles();
@@ -1776,6 +1894,304 @@ export class RenderStudioPanel {
     return wrap;
   }
 
+  private buildTfHistogramRange(): HTMLElement {
+    const wrap = document.createElement('div');
+    wrap.className = 'cgs-rs-tf-hist';
+    wrap.setAttribute('data-rs-tf-hist', '');
+
+    const plot = document.createElement('div');
+    plot.className = 'cgs-rs-tf-plot';
+    plot.setAttribute('data-rs-tf-plot', '');
+
+    const canvas = document.createElement('canvas');
+    canvas.className = 'cgs-rs-tf-canvas';
+    canvas.setAttribute('data-rs-tf-canvas', '');
+    canvas.setAttribute('aria-hidden', 'true');
+    canvas.width = 260;
+    canvas.height = 72;
+    this.tfHistCanvas = canvas;
+
+    const band = document.createElement('div');
+    band.className = 'cgs-rs-tf-band';
+    band.setAttribute('data-rs-tf-band', '');
+    band.setAttribute('aria-hidden', 'true');
+    this.tfHistBandEl = band;
+
+    const makeHandle = (which: 'min' | 'max'): HTMLButtonElement => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `cgs-rs-tf-handle is-${which}`;
+      btn.setAttribute('data-rs-tf-handle', which);
+      btn.setAttribute('role', 'slider');
+      btn.tabIndex = 0;
+      btn.setAttribute(
+        'aria-label',
+        which === 'min' ? 'Transfer function minimum density' : 'Transfer function maximum density',
+      );
+      btn.setAttribute(
+        'aria-valuemin',
+        String(which === 'min' ? RenderStudioPanel.TF_DOMAIN_MIN : RenderStudioPanel.TF_CEIL_MIN),
+      );
+      btn.setAttribute(
+        'aria-valuemax',
+        String(which === 'min' ? RenderStudioPanel.TF_FLOOR_MAX : RenderStudioPanel.TF_DOMAIN_MAX),
+      );
+      btn.setAttribute(
+        'data-tooltip',
+        which === 'min'
+          ? 'Drag or press ArrowLeft/ArrowRight to adjust minimum density cutoff'
+          : 'Drag or press ArrowLeft/ArrowRight to adjust maximum density ceiling',
+      );
+      return btn;
+    };
+
+    const minHandle = makeHandle('min');
+    const maxHandle = makeHandle('max');
+    this.tfMinHandleEl = minHandle;
+    this.tfMaxHandleEl = maxHandle;
+
+    const snapVal = (v: number): number => Math.round(v * 10) / 10;
+    const clientXToDensity = (clientX: number): number => {
+      const rect =
+        typeof plot.getBoundingClientRect === 'function'
+          ? plot.getBoundingClientRect()
+          : { left: 0, width: 260 };
+      const width = rect.width > 0 ? rect.width : 260;
+      const frac = clamp((clientX - rect.left) / width, 0, 1);
+      return snapVal(
+        RenderStudioPanel.TF_DOMAIN_MIN +
+          frac * (RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN),
+      );
+    };
+
+    const applyRangeBound = (which: 'min' | 'max', rawVal: number): void => {
+      if (which === 'min') {
+        const nextFloor = clamp(
+          snapVal(rawVal),
+          RenderStudioPanel.TF_DOMAIN_MIN,
+          RenderStudioPanel.TF_FLOOR_MAX,
+        );
+        this.state.volume.densityFloor = nextFloor;
+        if (this.state.volume.densityCeiling < nextFloor + RenderStudioPanel.TF_MIN_GAP) {
+          this.state.volume.densityCeiling = clamp(
+            snapVal(nextFloor + RenderStudioPanel.TF_MIN_GAP),
+            RenderStudioPanel.TF_CEIL_MIN,
+            RenderStudioPanel.TF_DOMAIN_MAX,
+          );
+        }
+      } else {
+        const nextCeil = clamp(
+          snapVal(rawVal),
+          RenderStudioPanel.TF_CEIL_MIN,
+          RenderStudioPanel.TF_DOMAIN_MAX,
+        );
+        this.state.volume.densityCeiling = nextCeil;
+        if (this.state.volume.densityFloor > nextCeil - RenderStudioPanel.TF_MIN_GAP) {
+          this.state.volume.densityFloor = clamp(
+            snapVal(nextCeil - RenderStudioPanel.TF_MIN_GAP),
+            RenderStudioPanel.TF_DOMAIN_MIN,
+            RenderStudioPanel.TF_FLOOR_MAX,
+          );
+        }
+      }
+      this.setSliderDom('vol-floor', this.state.volume.densityFloor, (x) => x.toFixed(1));
+      this.setSliderDom('vol-ceil', this.state.volume.densityCeiling, (x) => x.toFixed(1));
+      this.syncTfHistogramDom();
+      this.emitRenderStudio();
+    };
+
+    let activeDrag: 'min' | 'max' | null = null;
+    const setDragState = (which: 'min' | 'max' | null): void => {
+      activeDrag = which;
+      minHandle.classList.toggle('is-dragging', which === 'min');
+      maxHandle.classList.toggle('is-dragging', which === 'max');
+    };
+
+    const beginDrag = (which: 'min' | 'max', ev: PointerEvent, targetEl: HTMLElement): void => {
+      if (typeof ev.button === 'number' && ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      setDragState(which);
+      try {
+        if (typeof targetEl.setPointerCapture === 'function' && typeof ev.pointerId === 'number') {
+          targetEl.setPointerCapture(ev.pointerId);
+        }
+      } catch {
+        // synthetic pointer events in tests
+      }
+      if (typeof ev.clientX === 'number') {
+        applyRangeBound(which, clientXToDensity(ev.clientX));
+      }
+    };
+
+    const moveDrag = (ev: PointerEvent): void => {
+      if (!activeDrag || typeof ev.clientX !== 'number') return;
+      ev.preventDefault();
+      applyRangeBound(activeDrag, clientXToDensity(ev.clientX));
+    };
+
+    const endDrag = (): void => {
+      if (!activeDrag) return;
+      setDragState(null);
+    };
+
+    minHandle.addEventListener('pointerdown', (ev) => beginDrag('min', ev as PointerEvent, minHandle));
+    maxHandle.addEventListener('pointerdown', (ev) => beginDrag('max', ev as PointerEvent, maxHandle));
+    plot.addEventListener('pointerdown', (ev) => {
+      const pe = ev as PointerEvent;
+      if (pe.target === minHandle || pe.target === maxHandle) return;
+      const val = typeof pe.clientX === 'number' ? clientXToDensity(pe.clientX) : this.state.volume.densityFloor;
+      const dMin = Math.abs(val - this.state.volume.densityFloor);
+      const dMax = Math.abs(val - this.state.volume.densityCeiling);
+      beginDrag(dMin <= dMax ? 'min' : 'max', pe, plot);
+    });
+
+    for (const el of [minHandle, maxHandle, plot]) {
+      el.addEventListener('pointermove', (ev) => moveDrag(ev as PointerEvent));
+      el.addEventListener('pointerup', () => endDrag());
+      el.addEventListener('pointercancel', () => endDrag());
+      el.addEventListener('lostpointercapture', () => endDrag());
+    }
+
+    const bindHandleKeys = (which: 'min' | 'max', handleEl: HTMLButtonElement): void => {
+      handleEl.addEventListener('keydown', (ev) => {
+        const ke = ev as KeyboardEvent;
+        const step = ke.shiftKey ? 0.5 : 0.1;
+        const cur = which === 'min' ? this.state.volume.densityFloor : this.state.volume.densityCeiling;
+        if (ke.key === 'ArrowLeft' || ke.key === 'ArrowDown') {
+          ke.preventDefault();
+          ke.stopPropagation();
+          applyRangeBound(which, cur - step);
+        } else if (ke.key === 'ArrowRight' || ke.key === 'ArrowUp') {
+          ke.preventDefault();
+          ke.stopPropagation();
+          applyRangeBound(which, cur + step);
+        } else if (ke.key === 'Home') {
+          ke.preventDefault();
+          ke.stopPropagation();
+          applyRangeBound(
+            which,
+            which === 'min'
+              ? RenderStudioPanel.TF_DOMAIN_MIN
+              : Math.max(RenderStudioPanel.TF_CEIL_MIN, this.state.volume.densityFloor + RenderStudioPanel.TF_MIN_GAP),
+          );
+        } else if (ke.key === 'End') {
+          ke.preventDefault();
+          ke.stopPropagation();
+          applyRangeBound(
+            which,
+            which === 'min'
+              ? Math.min(RenderStudioPanel.TF_FLOOR_MAX, this.state.volume.densityCeiling - RenderStudioPanel.TF_MIN_GAP)
+              : RenderStudioPanel.TF_DOMAIN_MAX,
+          );
+        }
+      });
+    };
+    bindHandleKeys('min', minHandle);
+    bindHandleKeys('max', maxHandle);
+
+    plot.append(canvas, band, minHandle, maxHandle);
+
+    const axis = document.createElement('div');
+    axis.className = 'cgs-rs-tf-axis';
+    const minOut = document.createElement('span');
+    minOut.setAttribute('data-rs-tf-min-val', '');
+    const midLab = document.createElement('span');
+    midLab.className = 'cgs-rs-tf-axis-label';
+    midLab.textContent = 'Density Range (dex)';
+    const maxOut = document.createElement('span');
+    maxOut.setAttribute('data-rs-tf-max-val', '');
+    this.tfMinReadoutEl = minOut;
+    this.tfMaxReadoutEl = maxOut;
+    axis.append(minOut, midLab, maxOut);
+
+    wrap.append(plot, axis);
+    return wrap;
+  }
+
+  private syncTfHistogramDom(): void {
+    const floor = this.state.volume.densityFloor;
+    const ceil = this.state.volume.densityCeiling;
+    const span = RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN;
+    const minPct = clamp(((floor - RenderStudioPanel.TF_DOMAIN_MIN) / span) * 100, 0, 100);
+    const maxPct = clamp(((ceil - RenderStudioPanel.TF_DOMAIN_MIN) / span) * 100, 0, 100);
+
+    if (this.tfMinHandleEl) {
+      this.tfMinHandleEl.style.left = `${minPct.toFixed(2)}%`;
+      this.tfMinHandleEl.setAttribute('aria-valuenow', floor.toFixed(1));
+      this.tfMinHandleEl.setAttribute('aria-valuetext', `${floor.toFixed(1)} dex`);
+    }
+    if (this.tfMaxHandleEl) {
+      this.tfMaxHandleEl.style.left = `${maxPct.toFixed(2)}%`;
+      this.tfMaxHandleEl.setAttribute('aria-valuenow', ceil.toFixed(1));
+      this.tfMaxHandleEl.setAttribute('aria-valuetext', `${ceil.toFixed(1)} dex`);
+    }
+    if (this.tfHistBandEl) {
+      this.tfHistBandEl.style.left = `${minPct.toFixed(2)}%`;
+      this.tfHistBandEl.style.width = `${Math.max(1, maxPct - minPct).toFixed(2)}%`;
+    }
+    if (this.tfMinReadoutEl) this.tfMinReadoutEl.textContent = floor.toFixed(1);
+    if (this.tfMaxReadoutEl) this.tfMaxReadoutEl.textContent = ceil.toFixed(1);
+    this.drawTfHistogramCanvas();
+  }
+
+  private drawTfHistogramCanvas(): void {
+    const cv = this.tfHistCanvas;
+    if (!cv || typeof cv.getContext !== 'function') return;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+
+    const w = cv.width || 260;
+    const h = cv.height || 72;
+    ctx.clearRect(0, 0, w, h);
+
+    const bins = this.tfHistogramBins;
+    const bw = w / Math.max(1, bins.length);
+    const span = RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN;
+    const minFrac = clamp((this.state.volume.densityFloor - RenderStudioPanel.TF_DOMAIN_MIN) / span, 0, 1);
+    const maxFrac = clamp((this.state.volume.densityCeiling - RenderStudioPanel.TF_DOMAIN_MIN) / span, 0, 1);
+
+    // Background log-density histogram bars
+    for (let i = 0; i < bins.length; i++) {
+      const frac = (i + 0.5) / bins.length;
+      const inRange = frac >= minFrac && frac <= maxFrac;
+      const barH = Math.max(2, bins[i] * (h - 10));
+      ctx.fillStyle = inRange ? 'rgba(148, 178, 224, 0.34)' : 'rgba(148, 163, 184, 0.14)';
+      ctx.fillRect(i * bw, h - barH, Math.max(1, bw - 0.6), barH);
+    }
+
+    // Active opacity / gamma transfer curve over [minFrac, maxFrac]
+    const opacity = clamp(this.state.volume.opacity, 0.05, 1.0);
+    const gamma = clamp(this.state.volume.gamma, 0.3, 3.0);
+    const x0 = minFrac * w;
+    const x1 = Math.max(x0 + 2, maxFrac * w);
+    ctx.beginPath();
+    ctx.moveTo(x0, h - 1);
+    const steps = 48;
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps;
+      const yVal = Math.pow(u, gamma) * opacity;
+      ctx.lineTo(x0 + u * (x1 - x0), h - 2 - yVal * (h - 10));
+    }
+    ctx.lineTo(x1, h - 1);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(125, 178, 240, 0.24)';
+    ctx.fill();
+
+    ctx.beginPath();
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps;
+      const yVal = Math.pow(u, gamma) * opacity;
+      const px = x0 + u * (x1 - x0);
+      const py = h - 2 - yVal * (h - 10);
+      if (s === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = 'rgba(216, 232, 255, 0.92)';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+
   private buildVolumePane(): HTMLElement {
     const pane = this.createPane('volume');
 
@@ -1783,6 +2199,7 @@ export class RenderStudioPanel {
     transferSec.className = 'cgs-rs-section';
     transferSec.innerHTML = '<div class="cgs-rs-sec-head"><span>Transfer & Density</span></div>';
     transferSec.append(
+      this.buildTfHistogramRange(),
       this.createSliderRow({
         id: 'vol-opacity',
         label: 'Opacity',
@@ -1793,6 +2210,7 @@ export class RenderStudioPanel {
         format: (v) => v.toFixed(2),
         onChange: (v) => {
           this.state.volume.opacity = v;
+          this.syncTfHistogramDom();
           this.emitRenderStudio();
         },
       }),
@@ -1806,6 +2224,7 @@ export class RenderStudioPanel {
         format: (v) => v.toFixed(2),
         onChange: (v) => {
           this.state.volume.gamma = v;
+          this.syncTfHistogramDom();
           this.emitRenderStudio();
         },
       }),
@@ -1823,6 +2242,7 @@ export class RenderStudioPanel {
             this.state.volume.densityCeiling = Math.min(3.0, +(v + 0.2).toFixed(1));
             this.setSliderDom('vol-ceil', this.state.volume.densityCeiling, (x) => x.toFixed(1));
           }
+          this.syncTfHistogramDom();
           this.emitRenderStudio();
         },
       }),
@@ -1840,6 +2260,7 @@ export class RenderStudioPanel {
             this.state.volume.densityFloor = Math.max(-6.0, +(v - 0.2).toFixed(1));
             this.setSliderDom('vol-floor', this.state.volume.densityFloor, (x) => x.toFixed(1));
           }
+          this.syncTfHistogramDom();
           this.emitRenderStudio();
         },
       }),
@@ -2061,9 +2482,9 @@ export class RenderStudioPanel {
       this.createSliderRow({
         id: 'cam-speed',
         label: 'Orbit Speed',
-        tip: 'Angular orbit speed in degrees per second',
+        tip: 'Angular orbit speed in degrees per second (default 20, max 45)',
         min: 0,
-        max: 60,
+        max: 45,
         step: 1,
         format: (v) => `${Math.round(v)} deg/s`,
         onChange: (v) => {
@@ -2634,6 +3055,7 @@ export class RenderStudioPanel {
     this.setSliderDom('vol-gamma', volume.gamma, (v) => v.toFixed(2));
     this.setSliderDom('vol-floor', volume.densityFloor, (v) => v.toFixed(1));
     this.setSliderDom('vol-ceil', volume.densityCeiling, (v) => v.toFixed(1));
+    this.syncTfHistogramDom();
     this.syncColormapDom();
     this.markSegmented('vol-scale', volume.scaleMode);
     this.markSegmented('vol-quality', volume.quality);

@@ -2605,7 +2605,7 @@ vec3 starAt(vec3 p, int l) {`)
   const ORBIT_TIPS = {auto: "Slowly turn the cluster: tilt it if face-on, else spin it", spin: "Slowly spin the cluster around its principal axis",
     major: "Slowly tilt the cluster around its major axis", minor: "Slowly rock the cluster around its minor axis"};
   function orbitTip() { const b = q("#v3-orbit"); if (b) b.dataset.tip = fullOrbit ? "Stop the orbit" : ORBIT_TIPS[orbitAxis] || ORBIT_TIPS.auto; }
-  function setOrbit(on) { fullOrbit = !!on; orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
+  function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
   function spinKick() {

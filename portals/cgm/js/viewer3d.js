@@ -3308,8 +3308,11 @@ void main() {
 
   function setCameraControls(cam = {}) {
     if (Number.isFinite(+cam.orbitSpeed)) {
-      const spd = Math.max(0, Math.min(60, +cam.orbitSpeed));
+      const spd = Math.max(0, Math.min(45, +cam.orbitSpeed));
       orbitDeg = cam.orbitReverse ? -spd : spd;
+      const spdIn = q("#v3-orbit-speed"), spdOut = q("#v3-orbit-speed-o");
+      if (spdIn) { spdIn.value = String(Math.max(1, Math.min(45, Math.round(spd) || 20))); fillRanges(); }
+      if (spdOut) spdOut.textContent = Math.round(spd) + "°/s";
     } else if (typeof cam.orbitReverse === "boolean") {
       orbitDeg = Math.abs(orbitDeg) * (cam.orbitReverse ? -1 : 1);
     }
@@ -3317,7 +3320,8 @@ void main() {
       turntableSweepOn = cam.turntableSweep;
     }
     if (typeof cam.autoOrbit === "boolean") {
-      setOrbit(cam.autoOrbit || turntableSweepOn);
+      const wantOrbit = cam.autoOrbit || turntableSweepOn;
+      if (wantOrbit !== fullOrbit) setOrbit(wantOrbit);
     } else if (turntableSweepOn && !fullOrbit) {
       setOrbit(true);
     }
@@ -3518,7 +3522,7 @@ void main() {
   const ORBIT_TIPS = {auto: "Slowly turn the galaxy: tilt it if face-on, else spin it", spin: "Slowly spin the galaxy around its rotation axis",
     major: "Slowly tilt the galaxy around its major axis", minor: "Slowly rock the galaxy around its minor axis"};
   function orbitTip() { const b = q("#v3-orbit"); if (b) b.dataset.tip = fullOrbit ? "Stop the orbit" : ORBIT_TIPS[orbitAxis] || ORBIT_TIPS.auto; }
-  function setOrbit(on) { fullOrbit = !!on; orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
+  function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
   function spinKick() {
