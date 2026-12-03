@@ -258,6 +258,44 @@ function getDefaultObjectForScale(scale: ScaleId): CosmicObject {
   return CATALOG_OBJECTS.find((o) => o.scale === scale) ?? NATIVE_BENCHMARK_GALAXY;
 }
 
+export function resolveInitialLayoutMode(opts: {
+  hashLayoutMode?: LayoutMode;
+  savedLayoutMode?: LayoutMode;
+  search?: string;
+}): LayoutMode {
+  if (opts.hashLayoutMode) {
+    return opts.hashLayoutMode;
+  }
+  const rawSearch =
+    opts.search ?? (typeof window !== 'undefined' ? window.location.search : '');
+  if (rawSearch) {
+    try {
+      const params = new URLSearchParams(
+        rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch,
+      );
+      const rawWs = (params.get('workspace') ?? params.get('ws') ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[\s_-]+/g, '');
+      if (
+        rawWs === 'spectra' ||
+        rawWs === '1d' ||
+        rawWs === 'spec' ||
+        rawWs === 'spectroscopy' ||
+        rawWs === 'voigt'
+      ) {
+        return 'spectra';
+      }
+    } catch {
+      // ignore malformed URL search string
+    }
+  }
+  if (opts.savedLayoutMode && opts.savedLayoutMode !== 'spectra') {
+    return opts.savedLayoutMode;
+  }
+  return '3d';
+}
+
 function resolveInitialWorkspace(): {
   object: CosmicObject;
   scale: ScaleId;
@@ -280,7 +318,10 @@ function resolveInitialWorkspace(): {
   const persistedExperienceMode = readPersistedExperienceMode();
 
   const theme: ThemeMode = queryTheme ?? hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
-  const layoutMode: LayoutMode = hashState.layoutMode ?? savedState.layoutMode ?? 'split';
+  const layoutMode: LayoutMode = resolveInitialLayoutMode({
+    hashLayoutMode: hashState.layoutMode,
+    savedLayoutMode: savedState.layoutMode,
+  });
   const swapPanes: boolean = Boolean(hashState.swapPanes ?? savedState.swapPanes ?? false);
   const railCollapsed: boolean = Boolean(savedState.railCollapsed ?? false);
   const uiMode: UiMode = queryUiMode ?? hashState.uiMode ?? persistedUiMode ?? savedState.uiMode ?? 'research';

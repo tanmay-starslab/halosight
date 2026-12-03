@@ -4,10 +4,16 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { SplitPane } from '../SplitPane';
 import { resolveEffectiveWorkspaceTab } from '../WorkspaceBar';
-import { store, WORKSPACE_STORAGE_KEY } from '../../state/store';
+import {
+  resolveInitialLayoutMode,
+  store,
+  StudioStore,
+  WORKSPACE_STORAGE_KEY,
+} from '../../state/store';
 import {
   isSplitViewActive,
   resolveEffectiveSplitLayout,
+  WorkspaceRouter,
   workspaceRouter,
 } from '../../state/workspaceRouter';
 
@@ -372,5 +378,101 @@ describe('Wave-83B Predictable Workspace Navigation & Explicit Split View Toggle
       !sbFn.includes("return 'cgm'") && !sbFn.includes("return 'spectra'"),
       'StatusBar.resolveEffectiveWorkspace must return active workspace directly',
     );
+  });
+
+  it('Wave-102F: fresh boot with empty URL & empty localStorage defaults to 3D View (cgm, layoutMode=3d)', () => {
+    const env = installMinimalDom();
+    try {
+      const router = new WorkspaceRouter({ autoConnect: false });
+      const freshStore = new StudioStore();
+      assert.equal(router.getActive(), 'cgm');
+      assert.equal(freshStore.get().layoutMode, '3d');
+      assert.equal(resolveEffectiveSplitLayout('cgm', '3d'), '3d');
+      assert.equal(isSplitViewActive('cgm', freshStore.get().layoutMode), false);
+      assert.equal(resolveInitialLayoutMode({ search: '' }), '3d');
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('Wave-102F: stale localStorage layoutMode=spectra normalizes to 3D View on fresh load without URL param', () => {
+    const env = installMinimalDom();
+    try {
+      env.storage.setItem(
+        WORKSPACE_STORAGE_KEY,
+        JSON.stringify({
+          scale: 'CGM',
+          objectId: 'native-benchmark-galaxy',
+          theme: 'dark',
+          layoutMode: 'spectra',
+          soundMuted: false,
+        }),
+      );
+      const router = new WorkspaceRouter({ autoConnect: false });
+      const freshStore = new StudioStore();
+      assert.equal(router.getActive(), 'cgm');
+      assert.equal(freshStore.get().layoutMode, '3d');
+      assert.equal(
+        resolveInitialLayoutMode({ savedLayoutMode: 'spectra', search: '' }),
+        '3d',
+      );
+      assert.equal(resolveEffectiveSplitLayout('cgm', freshStore.get().layoutMode), '3d');
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('Wave-102F: explicit ?workspace=spectra and #layout=spectra deep links still open spectra cleanly', () => {
+    const env = installMinimalDom();
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g.window;
+    try {
+      g.window = {
+        ...(prevWindow as Record<string, unknown>),
+        location: {
+          search: '?workspace=spectra',
+          hash: '',
+          pathname: '/',
+          href: 'http://localhost/?workspace=spectra',
+          origin: 'http://localhost',
+        },
+      };
+      const router = new WorkspaceRouter({ autoConnect: false });
+      const freshStore = new StudioStore();
+      assert.equal(router.getActive(), 'spectra');
+      assert.equal(freshStore.get().layoutMode, 'spectra');
+      assert.equal(resolveEffectiveSplitLayout('spectra', freshStore.get().layoutMode), 'spectra');
+      assert.equal(
+        resolveInitialLayoutMode({ hashLayoutMode: 'spectra', savedLayoutMode: '3d', search: '' }),
+        'spectra',
+      );
+    } finally {
+      g.window = prevWindow;
+      env.restore();
+    }
+  });
+
+  it('Wave-102F: explicit Split View toggle activates 3D + Spectra side-by-side and hotkeys do not overwrite layoutMode to spectra', () => {
+    const env = installMinimalDom();
+    try {
+      const freshStore = new StudioStore();
+      assert.equal(freshStore.get().layoutMode, '3d');
+      assert.equal(freshStore.toggleSplitView(), 'split');
+      assert.equal(freshStore.get().layoutMode, 'split');
+      assert.equal(resolveEffectiveSplitLayout('cgm', freshStore.get().layoutMode), 'split');
+      assert.equal(isSplitViewActive('cgm', freshStore.get().layoutMode), true);
+      assert.equal(
+        resolveInitialLayoutMode({ savedLayoutMode: 'split', search: '' }),
+        'split',
+      );
+
+      const mainSrc = uiSrc('main.ts');
+      assert.ok(
+        !mainSrc.includes("layoutMode: 'spectra'"),
+        'main.ts must not permanently mutate store layoutMode to spectra when switching to Spectra workspace',
+      );
+    } finally {
+      env.restore();
+    }
   });
 });

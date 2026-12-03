@@ -1,0 +1,201 @@
+/* emcee / dynesty Bayesian MCMC & Nested Sampling Studio */
+.emcee-dynesty-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: var(--modal-scrim);
+  backdrop-filter: blur(6px);
+  padding: 16px;
+}
+
+.emcee-dynesty-overlay.open {
+  display: flex;
+}
+
+.emcee-dynesty-dialog {
+  width: min(1160px, 96vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-subtle, #273244);
+  border-radius: 12px;
+  overflow: hidden;
+  color: var(--text-primary, #e2e8f0);
+}
+
+.emcee-dynesty-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle, #273244);
+}
+
+.emcee-dynesty-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.emcee-dynesty-body {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.emcee-dynesty-sidebar {
+  padding: 14px;
+  border-right: 1px solid var(--border-subtle, #273244);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.emcee-dynesty-sidebar .control-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.emcee-dynesty-sidebar .control-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted, #94a3b8);
+}
+
+.emcee-dynesty-sidebar .slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.emcee-dynesty-sidebar .slider-row span {
+  display: flex;
+  justify-content: space-between;
+}
+
+.emcee-dynesty-sidebar .checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.emcee-dynesty-sidebar .control-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.emcee-dynesty-main {
+  padding: 14px;
+  min-width: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.emcee-dynesty-main .kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.emcee-dynesty-main .kpi-card {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle, #273244);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.emcee-dynesty-main .kpi-label {
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.emcee-dynesty-main .kpi-value {
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+
+.emcee-dynesty-main .tablist-bar {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-subtle, #273244);
+  padding-bottom: 8px;
+}
+
+.emcee-dynesty-main .tablist-bar button[role="tab"] {
+  background: transparent;
+  color: var(--text-muted, #94a3b8);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.emcee-dynesty-main .tablist-bar button[role="tab"].active {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+[data-theme='light'] .emcee-dynesty-main .tablist-bar button[role="tab"].active {
+  background: rgba(3, 105, 161, 0.12);
+  color: #0369a1;
+  border-color: rgba(3, 105, 161, 0.4);
+}
+
+.emcee-dynesty-panels .studio-canvas {
+  width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, #273244);
+  display: block;
+}
+
+.emcee-dynesty-panels .param-table-wrap {
+  margin-top: 10px;
+  overflow-x: auto;
+}
+
+.emcee-dynesty-panels .evidence-banner {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  font-size: 12px;
+}
+
+.emcee-dynesty-panels .export-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.emcee-dynesty-panels .code-preview {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle, #273244);
+  border-radius: 8px;
+  padding: 12px;
+  font-size: 11px;
+  overflow-x: auto;
+  max-height: 240px;
+  margin-bottom: 10px;
+}
