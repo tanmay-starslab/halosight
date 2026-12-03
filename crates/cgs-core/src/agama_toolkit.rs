@@ -529,7 +529,8 @@ impl GalacticPotential {
         // Miyamoto-Nagai disk
         let zb = (z * z + self.b_disk * self.b_disk).sqrt();
         let ab = self.a_disk + zb;
-        let denom = (r_cyl * r_cyl + ab * ab).powf(1.5).max(1.0e-12);
+        let q = r_cyl * r_cyl + ab * ab;
+        let denom = (q * q.sqrt()).max(1.0e-12);
         let dphi_dr_d = G_KPC_KMS2_MSUN * self.eff_m_disk() * r_cyl / denom;
         let dphi_dz_d = G_KPC_KMS2_MSUN * self.eff_m_disk() * z * ab / (zb * denom);
 
@@ -539,11 +540,12 @@ impl GalacticPotential {
     /// Component circular speeds `(v_bulge, v_disk, v_halo, v_total)` at midplane radius `R`.
     fn v_circ_components(&self, r_cyl: f64) -> (f64, f64, f64, f64) {
         let r = r_cyl.max(1.0e-4);
-        let vb2 = (G_KPC_KMS2_MSUN * self.eff_m_bulge() * r / (r + self.a_bulge).powi(2)).max(0.0);
+        let ra = r + self.a_bulge;
+        let vb2 = (G_KPC_KMS2_MSUN * self.eff_m_bulge() * r / (ra * ra)).max(0.0);
 
         let ab = self.a_disk + self.b_disk;
-        let vd2 = (G_KPC_KMS2_MSUN * self.eff_m_disk() * r * r / (r * r + ab * ab).powf(1.5))
-            .max(0.0);
+        let q = r * r + ab * ab;
+        let vd2 = (G_KPC_KMS2_MSUN * self.eff_m_disk() * r * r / (q * q.sqrt())).max(0.0);
 
         let x = r / self.r_s_halo;
         let vh2 = if x < 1.0e-4 {
@@ -554,6 +556,28 @@ impl GalacticPotential {
         };
 
         (vb2.sqrt(), vd2.sqrt(), vh2.sqrt(), (vb2 + vd2 + vh2).sqrt())
+    }
+
+    /// Total circular speed `v_c(R)` at midplane radius `R` without computing individual component sqrts.
+    #[inline]
+    fn v_circ_total(&self, r_cyl: f64) -> f64 {
+        let r = r_cyl.max(1.0e-4);
+        let ra = r + self.a_bulge;
+        let vb2 = (G_KPC_KMS2_MSUN * self.eff_m_bulge() * r / (ra * ra)).max(0.0);
+
+        let ab = self.a_disk + self.b_disk;
+        let q = r * r + ab * ab;
+        let vd2 = (G_KPC_KMS2_MSUN * self.eff_m_disk() * r * r / (q * q.sqrt())).max(0.0);
+
+        let x = r / self.r_s_halo;
+        let vh2 = if x < 1.0e-4 {
+            (G_KPC_KMS2_MSUN * self.eff_m_halo() * r / (self.r_s_halo * self.r_s_halo) * 0.5)
+                .max(0.0)
+        } else {
+            (G_KPC_KMS2_MSUN * self.eff_m_halo() * ((1.0 + x).ln() - x / (1.0 + x)) / r).max(0.0)
+        };
+
+        (vb2 + vd2 + vh2).sqrt()
     }
 
     /// Analytic total mass density `rho(R, z)` in `M_sun / kpc^3`.
@@ -568,7 +592,7 @@ impl GalacticPotential {
         let r2_ab2 = r_cyl * r_cyl + ab * ab;
         let rho_d = (self.b_disk * self.b_disk * self.eff_m_disk() / (4.0 * PI))
             * (self.a_disk * r_cyl * r_cyl + (self.a_disk + 3.0 * zb) * ab * ab)
-            / (r2_ab2.powf(2.5) * zb2 * zb).max(1.0e-18);
+            / (r2_ab2 * r2_ab2 * r2_ab2.sqrt() * zb2 * zb).max(1.0e-18);
 
         let rho_h = self.eff_m_halo() / (4.0 * PI * r * (r + self.r_s_halo).powi(2));
 
@@ -578,7 +602,7 @@ impl GalacticPotential {
     /// Epicyclic frequencies `(Omega, kappa, nu)` in `km/s / kpc` at midplane radius `R`.
     fn epicyclic_frequencies(&self, r_cyl: f64) -> (f64, f64, f64) {
         let r = r_cyl.max(0.05);
-        let (_, _, _, vc) = self.v_circ_components(r);
+        let vc = self.v_circ_total(r);
         let omega = vc / r;
 
         let dr = (r * 1.0e-3).max(1.0e-4);
@@ -726,6 +750,11 @@ fn compute_staeckel_actions(
     // p_u^2 / (2 Delta^2) = E sinh^2(u) - I_3 - U(u) - L_z^2 / (2 Delta^2 sinh^2(u))
     // p_v^2 / (2 Delta^2) = E sin^2(v) + I_3 - V(v) - L_z^2 / (2 Delta^2 sin^2(v))
     // Using reference v_ref = pi/2 (midplane) for U(u) and u_ref = u0 for V(v):
+    let sinh_u2 = sinh_u * sinh_u;
+    let delta_sinh_u = delta * sinh_u;
+    let delta_cosh_u = delta * cosh_u;
+    let phi_mid_term = (sinh_u2 + 1.0) * pot.phi(delta_sinh_u.max(1.0e-4), 0.0);
+
     let u_pot = |u: f64| -> f64 {
         let su = u.sinh();
         let r_u = (delta * su).max(1.0e-4);
@@ -734,12 +763,11 @@ fn compute_staeckel_actions(
     let v_pot = |v: f64| -> f64 {
         let sv = v.sin().abs().max(1.0e-5);
         let cv = v.cos();
-        let r_v = (delta * sinh_u * sv).max(1.0e-4);
-        let z_v = delta * cosh_u * cv;
+        let r_v = (delta_sinh_u * sv).max(1.0e-4);
+        let z_v = delta_cosh_u * cv;
         let phi_uv = pot.phi(r_v, z_v);
-        let phi_mid = pot.phi((delta * sinh_u).max(1.0e-4), 0.0);
         // Delta chi_v = (sinh^2 u + sin^2 v) Phi(u,v) - (sinh^2 u + 1) Phi(u, pi/2)
-        (sinh_u * sinh_u + sv * sv) * phi_uv - (sinh_u * sinh_u + 1.0) * phi_mid
+        (sinh_u2 + sv * sv) * phi_uv - phi_mid_term
     };
 
     let pu2_scale = p_u0 * p_u0 / (2.0 * delta2);
@@ -749,13 +777,13 @@ fn compute_staeckel_actions(
     // Third integral I_3 from the vertical equation at (u0, v0):
     let i3 = pv2_scale - energy * (sin_v * sin_v) + v_pot(v0) + lz2_scale / (sin_v * sin_v);
 
+    // Shift constant ensuring exact continuity at u0 (hoisted outside f_u closure)
+    let c_u = pu2_scale - (energy * sinh_u2 - u_pot(u0) - lz2_scale / sinh_u2);
+
     // Effective radial integrand f_u(u) = p_u(u)^2 / (2 Delta^2)
     let f_u = |u: f64| -> f64 {
         let su = u.sinh().max(1.0e-5);
         let su2 = su * su;
-        // Shift constant ensures exact continuity at u0:
-        let base_u0 = energy * (sinh_u * sinh_u) - u_pot(u0) - lz2_scale / (sinh_u * sinh_u);
-        let c_u = pu2_scale - base_u0;
         energy * su2 - u_pot(u) - lz2_scale / su2 + c_u
     };
 
@@ -770,6 +798,19 @@ fn compute_staeckel_actions(
     let u_min = find_turning_point_down(&f_u, u0, 1.0e-4);
     let u_max = find_turning_point_up(&f_u, u0, (u0 + 4.5).min(8.5));
 
+    // Precompute trig quadrature nodes once via OnceLock to avoid 24 sin/cos calls per particle
+    static GL12_TRIG: OnceLock<([f64; 12], [f64; 12])> = OnceLock::new();
+    let (gl_sin, gl_w_cos) = GL12_TRIG.get_or_init(|| {
+        let mut s = [0.0; 12];
+        let mut wc = [0.0; 12];
+        for i in 0..12 {
+            let theta = 0.5 * PI * GL12_X[i];
+            s[i] = theta.sin();
+            wc[i] = GL12_W[i] * theta.cos() * (0.5 * PI);
+        }
+        (s, wc)
+    });
+
     // Integrate J_r = (1 / pi) * integral_{u_min}^{u_max} sqrt(2 Delta^2 f_u(u)) du
     // Using trigonometric substitution u = u_mid + u_half * sin(theta), theta in [-pi/2, pi/2]
     // to eliminate square-root endpoint singularities.
@@ -778,11 +819,10 @@ fn compute_staeckel_actions(
         let u_half = 0.5 * (u_max - u_min);
         let mut acc = 0.0;
         for i in 0..12 {
-            let theta = 0.5 * PI * GL12_X[i];
-            let u = u_mid + u_half * theta.sin();
+            let u = u_mid + u_half * gl_sin[i];
             let val = f_u(u).max(0.0);
             let p_u = (2.0 * delta2 * val).sqrt();
-            acc += GL12_W[i] * p_u * u_half * theta.cos() * (0.5 * PI);
+            acc += gl_w_cos[i] * p_u * u_half;
         }
         (acc / PI).max(0.0)
     } else {
@@ -799,11 +839,10 @@ fn compute_staeckel_actions(
         let v_half = 0.5 * (0.5 * PI - v_min);
         let mut acc = 0.0;
         for i in 0..12 {
-            let theta = 0.5 * PI * GL12_X[i];
-            let v = v_mid + v_half * theta.sin();
+            let v = v_mid + v_half * gl_sin[i];
             let val = f_v(v).max(0.0);
             let p_v = (2.0 * delta2 * val).sqrt();
-            acc += GL12_W[i] * p_v * v_half * theta.cos() * (0.5 * PI);
+            acc += gl_w_cos[i] * p_v * v_half;
         }
         (2.0 * acc / PI).max(0.0)
     } else {
@@ -930,7 +969,7 @@ fn guiding_radius(pot: &GalacticPotential, abs_j_phi: f64) -> f64 {
     let mut hi = 120.0_f64;
     for _ in 0..28 {
         let mid = 0.5 * (lo + hi);
-        let (_, _, _, vc) = pot.v_circ_components(mid);
+        let vc = pot.v_circ_total(mid);
         if mid * vc < target {
             lo = mid;
         } else {
@@ -974,21 +1013,21 @@ fn evaluate_df(
             sanitize_non_neg(val)
         }
         AgamaDfKind::DoublePowerLaw => {
-            // Posti et al. (2015) / Vasiliev (2019) DoublePowerLaw DF
+            // Posti et al. (2015) / Vasiliev (2019) DoublePowerLaw DF (eta = 1.0)
             let j0 = req.dpl_j0_kpc_kms.max(10.0);
             let gamma = req.dpl_slope_in;
             let beta = req.dpl_slope_out;
-            let eta = 1.0_f64;
 
             // Slightly radially anisotropic inner / isotropic outer action weights
-            let h_j = (1.15 * jr + 0.95 * jz + 0.90 * j_phi.abs()).max(1.0e-3);
-            let g_j = (1.05 * jr + 0.98 * jz + 0.97 * j_phi.abs()).max(1.0e-3);
+            let abs_jphi = j_phi.abs();
+            let h_j = (1.15 * jr + 0.95 * jz + 0.90 * abs_jphi).max(1.0e-3);
+            let g_j = (1.05 * jr + 0.98 * jz + 0.97 * abs_jphi).max(1.0e-3);
             let j_cut = 12.0 * j0;
 
             let m_norm = (req.bulge_mass_msun + req.halo_mass_msun * 0.15).max(1.0e9);
             let norm = m_norm / (2.0 * PI * j0).powi(3);
-            let inner = (1.0 + (j0 / h_j).powf(eta)).powf(gamma / eta);
-            let outer = (1.0 + (g_j / j0).powf(eta)).powf(-beta / eta);
+            let inner = (1.0 + j0 / h_j).powf(gamma);
+            let outer = (1.0 + g_j / j0).powf(-beta);
             let cutoff = (-(g_j / j_cut).powi(2)).exp();
 
             let val = norm * inner * outer * cutoff;
@@ -1057,38 +1096,102 @@ fn compute_velocity_moments(
     let mut vp2_sum = 0.0;
     let mut vz2_sum = 0.0;
 
-    let v_esc2 = v_esc * v_esc;
+    let v_esc2_bound = 0.96 * v_esc * v_esc;
+    let r_safe = r_cyl.max(0.1);
     let j_phi_circ = r_cyl * vc;
+    let er_phi_coeff =
+        0.5 * (kappa * kappa / (4.0 * (vc / r_safe).powi(2)).max(0.5)) / (r_safe * r_safe);
+    let inv_kappa = 1.0 / kappa.max(1.0e-3);
+    let inv_nu = 1.0 / nu.max(1.0e-3);
+
+    // Precompute the 9 v_phi-dependent terms once (avoids 35x redundant guiding_radius + epicyclic calls)
+    let mut vp_arr = [0.0_f64; 9];
+    let mut vp2_arr = [0.0_f64; 9];
+    let mut jphi_arr = [0.0_f64; 9];
+    let mut er_phi_arr = [0.0_f64; 9];
+    let mut qiso_amp = [0.0_f64; 9];
+    let mut qiso_k_sr2 = [0.0_f64; 9];
+    let mut qiso_n_sz2 = [0.0_f64; 9];
+
+    let r_d = req.disk_scale_r_kpc.max(0.2);
+    let r_sig = req.r_sigma_kpc.max(0.5);
+    let sigma_0 = req.disk_mass_msun.max(1.0e8) / (2.0 * PI * r_d * r_d);
+    let l0 = (0.05 * req.disk_scale_r_kpc * 200.0).max(10.0);
+
+    for ip in 0..np {
+        let vp = vp_lo + (ip as f64 + 0.5) * dvp;
+        let j_phi = r_cyl * vp;
+        let dj = j_phi - j_phi_circ;
+        vp_arr[ip] = vp;
+        vp2_arr[ip] = vp * vp;
+        jphi_arr[ip] = j_phi;
+        er_phi_arr[ip] = er_phi_coeff * dj * dj;
+
+        if req.df_kind == AgamaDfKind::QuasiIsothermal {
+            let r_g = guiding_radius(pot, j_phi.abs());
+            let (omega_g, kappa_g, nu_g) = pot.epicyclic_frequencies(r_g);
+            let surf = sigma_0 * (-r_g / r_d).exp();
+            let sr = (req.sigma_r0_kms * (-r_g / r_sig).exp()).max(8.0);
+            let sz = (req.sigma_z0_kms * (-r_g / r_sig).exp()).max(6.0);
+            let k_sr2 = kappa_g / (sr * sr);
+            let n_sz2 = nu_g / (sz * sz);
+            let pref = surf * omega_g / (2.0 * PI * PI * kappa_g * kappa_g).max(1.0e-12);
+            let prograde_taper = 0.5 * (1.0 + (j_phi / l0).tanh());
+            qiso_amp[ip] = pref * k_sr2 * n_sz2 * prograde_taper;
+            qiso_k_sr2[ip] = k_sr2;
+            qiso_n_sz2[ip] = n_sz2;
+        }
+    }
+
+    // Hoist DoublePowerLaw constants when active
+    let dpl_j0 = req.dpl_j0_kpc_kms.max(10.0);
+    let dpl_inv_j0 = 1.0 / dpl_j0;
+    let dpl_inv_jcut = 1.0 / (12.0 * dpl_j0);
+    let dpl_norm =
+        (req.bulge_mass_msun + req.halo_mass_msun * 0.15).max(1.0e9) / (2.0 * PI * dpl_j0).powi(3);
 
     for ir in 0..nr {
         let vr = -vr_max + (ir as f64 + 0.5) * dvr;
+        let vr2 = vr * vr;
+        let half_vr2 = 0.5 * vr2;
         for iz in 0..nz {
             let vz = -vz_max + (iz as f64 + 0.5) * dvz;
+            let vz2 = vz * vz;
+            let vr2_vz2 = vr2 + vz2;
+            let j_z = (0.5 * vz2 * inv_nu).max(0.0);
             for ip in 0..np {
-                let vp = vp_lo + (ip as f64 + 0.5) * dvp;
-                let v2 = vr * vr + vp * vp + vz * vz;
-                if v2 >= 0.96 * v_esc2 {
+                let vp2 = vp2_arr[ip];
+                if vr2_vz2 + vp2 >= v_esc2_bound {
                     continue;
                 }
-                let j_phi = r_cyl * vp;
-                // Fast adiabatic/epicyclic-refined action estimate for inner moment integral
-                let e_r = 0.5 * vr * vr
-                    + 0.5
-                        * (kappa * kappa / (4.0 * (vc / r_cyl.max(0.1)).powi(2)).max(0.5))
-                        * ((j_phi - j_phi_circ) / r_cyl.max(0.1)).powi(2);
-                let j_r = (e_r / kappa.max(1.0e-3)).max(0.0);
-                let j_z = (0.5 * vz * vz / nu.max(1.0e-3)).max(0.0);
+                let j_r = ((half_vr2 + er_phi_arr[ip]) * inv_kappa).max(0.0);
 
-                let fval = evaluate_df(req, pot, j_r, j_z, j_phi);
+                let fval = match req.df_kind {
+                    AgamaDfKind::QuasiIsothermal => {
+                        let val = qiso_amp[ip]
+                            * (-qiso_k_sr2[ip] * j_r - qiso_n_sz2[ip] * j_z).exp();
+                        sanitize_non_neg(val)
+                    }
+                    AgamaDfKind::DoublePowerLaw => {
+                        let abs_jphi = jphi_arr[ip].abs();
+                        let h_j = (1.15 * j_r + 0.95 * j_z + 0.90 * abs_jphi).max(1.0e-3);
+                        let g_j = (1.05 * j_r + 0.98 * j_z + 0.97 * abs_jphi).max(1.0e-3);
+                        let inner = (1.0 + dpl_j0 / h_j).powf(req.dpl_slope_in);
+                        let outer = (1.0 + g_j * dpl_inv_j0).powf(-req.dpl_slope_out);
+                        let g_cut = g_j * dpl_inv_jcut;
+                        let cutoff = (-(g_cut * g_cut)).exp();
+                        sanitize_non_neg(dpl_norm * inner * outer * cutoff)
+                    }
+                };
                 if fval <= 0.0 {
                     continue;
                 }
                 let w = fval * d3v;
                 w_sum += w;
-                vp_sum += w * vp;
-                vr2_sum += w * vr * vr;
-                vp2_sum += w * vp * vp;
-                vz2_sum += w * vz * vz;
+                vp_sum += w * vp_arr[ip];
+                vr2_sum += w * vr2;
+                vp2_sum += w * vp2;
+                vz2_sum += w * vz2;
             }
         }
     }
@@ -1188,6 +1291,8 @@ pub fn run_agama_toolkit(req: &AgamaToolkitRequest) -> Result<AgamaToolkitResult
     let mut iterations = Vec::with_capacity(req.n_iterations);
     let mut prev_phi: Vec<f64> = radii.iter().map(|&r| pot.phi(r, 0.0)).collect();
     let mut prev_rho: Vec<f64> = radii.iter().map(|&r| pot.rho(r, 0.0)).collect();
+    let mut cur_phi = vec![0.0_f64; req.n_radial];
+    let mut cur_rho = vec![0.0_f64; req.n_radial];
 
     // Sample 10 anchor radii for fast iteration moment feedback
     let anchor_indices: Vec<usize> = (0..10)
@@ -1247,22 +1352,19 @@ pub fn run_agama_toolkit(req: &AgamaToolkitRequest) -> Result<AgamaToolkitResult
             }
         }
 
-        let cur_phi: Vec<f64> = radii.iter().map(|&r| pot.phi(r, 0.0)).collect();
-        let cur_rho: Vec<f64> = radii.iter().map(|&r| pot.rho(r, 0.0)).collect();
-
-        let max_rel_phi = prev_phi
-            .iter()
-            .zip(cur_phi.iter())
-            .map(|(a, b)| ((b - a) / a.abs().max(1.0)).abs())
-            .fold(0.0_f64, f64::max);
-        let max_rel_rho = prev_rho
-            .iter()
-            .zip(cur_rho.iter())
-            .map(|(a, b)| ((b - a) / a.abs().max(1.0e-12)).abs())
-            .fold(0.0_f64, f64::max);
-
-        prev_phi = cur_phi;
-        prev_rho = cur_rho;
+        let mut max_rel_phi = 0.0_f64;
+        let mut max_rel_rho = 0.0_f64;
+        for (i, &r) in radii.iter().enumerate() {
+            let p_val = pot.phi(r, 0.0);
+            let d_val = pot.rho(r, 0.0);
+            cur_phi[i] = p_val;
+            cur_rho[i] = d_val;
+            max_rel_phi = max_rel_phi.max(((p_val - prev_phi[i]) / prev_phi[i].abs().max(1.0)).abs());
+            max_rel_rho =
+                max_rel_rho.max(((d_val - prev_rho[i]) / prev_rho[i].abs().max(1.0e-12)).abs());
+        }
+        std::mem::swap(&mut prev_phi, &mut cur_phi);
+        std::mem::swap(&mut prev_rho, &mut cur_rho);
 
         let (_, _, _, vc_solar) = pot.v_circ_components(8.2);
         let total_mass = pot.eff_m_bulge() + pot.eff_m_disk() + pot.eff_m_halo();
@@ -1925,5 +2027,96 @@ mod tests {
             res.run_agama_py.contains(&expected_disk_token),
             "expected relaxed disk mass token '{expected_disk_token}' in run_agama_py"
         );
+    }
+
+    #[test]
+    fn optimized_velocity_moments_and_potential_match_direct_reference() {
+        for preset in agama_presets() {
+            let req = &preset.request;
+            let pot = GalacticPotential::from_request(req);
+            for &r in &[1.2_f64, 4.5, 8.2, 18.0] {
+                let (_, _, _, vc_comp) = pot.v_circ_components(r);
+                let vc_fast = pot.v_circ_total(r);
+                assert!(
+                    (vc_comp - vc_fast).abs() < 1e-12,
+                    "v_circ_total mismatch at r={r}: {vc_fast} vs {vc_comp}"
+                );
+
+                // Compare optimized compute_velocity_moments against direct triple-loop evaluate_df
+                let mom = compute_velocity_moments(req, &pot, r);
+                let (_, kappa, nu) = pot.epicyclic_frequencies(r);
+                let v_esc = pot.v_esc(r, 0.0);
+                let (sr_est, sz_est, v_center) = match req.df_kind {
+                    AgamaDfKind::QuasiIsothermal => {
+                        let sr = (req.sigma_r0_kms * (-r / req.r_sigma_kpc).exp()).clamp(10.0, 220.0);
+                        let sz = (req.sigma_z0_kms * (-r / req.r_sigma_kpc).exp()).clamp(8.0, 180.0);
+                        (sr, sz, vc_comp * 0.92)
+                    }
+                    AgamaDfKind::DoublePowerLaw => {
+                        let s = (vc_comp / 2.0_f64.sqrt()).clamp(25.0, 260.0);
+                        (s, s * 0.88, vc_comp * 0.12)
+                    }
+                };
+                let sphi_est = (sr_est
+                    * (kappa / (2.0 * (vc_comp / r.max(0.1)).max(1.0))).clamp(0.55, 1.15))
+                    .clamp(10.0, 220.0);
+                let (nr, np, nz) = (7usize, 9usize, 5usize);
+                let vr_max = (2.8 * sr_est).min(0.85 * v_esc);
+                let vz_max = (2.8 * sz_est).min(0.85 * v_esc);
+                let vp_lo = (v_center - 3.0 * sphi_est).max(-0.85 * v_esc);
+                let vp_hi = (v_center + 2.8 * sphi_est).min(0.85 * v_esc);
+                let dvr = 2.0 * vr_max / (nr as f64);
+                let dvz = 2.0 * vz_max / (nz as f64);
+                let dvp = (vp_hi - vp_lo).max(1.0) / (np as f64);
+                let d3v = dvr * dvz * dvp;
+                let (mut w_sum, mut vp_sum, mut vr2_sum, mut vp2_sum, mut vz2_sum) =
+                    (0.0, 0.0, 0.0, 0.0, 0.0);
+                let j_phi_circ = r * vc_comp;
+                for ir in 0..nr {
+                    let vr = -vr_max + (ir as f64 + 0.5) * dvr;
+                    for iz in 0..nz {
+                        let vz = -vz_max + (iz as f64 + 0.5) * dvz;
+                        for ip in 0..np {
+                            let vp = vp_lo + (ip as f64 + 0.5) * dvp;
+                            if vr * vr + vp * vp + vz * vz >= 0.96 * v_esc * v_esc {
+                                continue;
+                            }
+                            let j_phi = r * vp;
+                            let e_r = 0.5 * vr * vr
+                                + 0.5
+                                    * (kappa * kappa / (4.0 * (vc_comp / r.max(0.1)).powi(2)).max(0.5))
+                                    * ((j_phi - j_phi_circ) / r.max(0.1)).powi(2);
+                            let fval = evaluate_df(
+                                req,
+                                &pot,
+                                (e_r / kappa.max(1e-3)).max(0.0),
+                                (0.5 * vz * vz / nu.max(1e-3)).max(0.0),
+                                j_phi,
+                            );
+                            if fval <= 0.0 {
+                                continue;
+                            }
+                            let w = fval * d3v;
+                            w_sum += w;
+                            vp_sum += w * vp;
+                            vr2_sum += w * vr * vr;
+                            vp2_sum += w * vp * vp;
+                            vz2_sum += w * vz * vz;
+                        }
+                    }
+                }
+                if w_sum > 1e-30 {
+                    let ref_vp = vp_sum / w_sum;
+                    let ref_sr = (vr2_sum / w_sum).max(1.0).sqrt();
+                    let ref_sp = ((vp2_sum / w_sum) - ref_vp * ref_vp).max(1.0).sqrt();
+                    let ref_sz = (vz2_sum / w_sum).max(1.0).sqrt();
+                    assert!((mom.rho_df - w_sum).abs() <= 1e-11 * w_sum.max(1.0));
+                    assert!((mom.v_mean_phi - ref_vp).abs() < 1e-10);
+                    assert!((mom.sigma_r - ref_sr).abs() < 1e-10);
+                    assert!((mom.sigma_phi - ref_sp).abs() < 1e-10);
+                    assert!((mom.sigma_z - ref_sz).abs() < 1e-10);
+                }
+            }
+        }
     }
 }

@@ -699,63 +699,70 @@ fn gaussian_kernel_1d(sigma_pix: f64) -> Vec<f64> {
     k
 }
 
-/// Convolves a 1D signal with a symmetric kernel using zero-edge padding.
-fn convolve_1d(data: &[f64], kernel: &[f64]) -> Vec<f64> {
+/// Convolves a 1D signal with a symmetric kernel using zero-edge padding into `out`.
+fn convolve_1d_into(data: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = data.len();
     let half = kernel.len() / 2;
-    let mut out = vec![0.0; n];
-    for (i, dst) in out.iter_mut().enumerate() {
+    for (i, dst) in out.iter_mut().enumerate().take(n) {
         let mut acc = 0.0;
+        let i_isize = i as isize;
+        let half_isize = half as isize;
         for (j, &kw) in kernel.iter().enumerate() {
-            let src_idx = (i as isize) + (j as isize) - (half as isize);
+            let src_idx = i_isize + (j as isize) - half_isize;
             if src_idx >= 0 && (src_idx as usize) < n {
                 acc += data[src_idx as usize] * kw;
             }
         }
         *dst = acc;
     }
-    out
 }
 
-/// Convolves a 2D image `[ny][nx]` with a separable 1D Gaussian kernel.
-fn convolve_2d_separable(img: &[Vec<f64>], kernel: &[f64]) -> Vec<Vec<f64>> {
-    let ny = img.len();
-    if ny == 0 {
-        return Vec::new();
+/// Convolves a flat 2D image (`ny * nx`, row-major) with a separable 1D Gaussian kernel
+/// using caller-provided scratch buffer `tmp` and output buffer `out`.
+fn convolve_2d_separable_flat(
+    img: &[f64],
+    nx: usize,
+    ny: usize,
+    kernel: &[f64],
+    tmp: &mut [f64],
+    out: &mut [f64],
+) {
+    if ny == 0 || nx == 0 {
+        return;
     }
-    let nx = img[0].len();
-    let half = kernel.len() / 2;
+    let half = (kernel.len() / 2) as isize;
 
     // Horizontal pass
-    let mut tmp = vec![vec![0.0; nx]; ny];
-    for (y, tmp_row) in tmp.iter_mut().enumerate() {
-        for (x, dst) in tmp_row.iter_mut().enumerate() {
+    for y in 0..ny {
+        let row_off = y * nx;
+        for x in 0..nx {
             let mut acc = 0.0;
+            let x_isize = x as isize;
             for (j, &kw) in kernel.iter().enumerate() {
-                let sx = (x as isize) + (j as isize) - (half as isize);
+                let sx = x_isize + (j as isize) - half;
                 if sx >= 0 && (sx as usize) < nx {
-                    acc += img[y][sx as usize] * kw;
+                    acc += img[row_off + (sx as usize)] * kw;
                 }
             }
-            *dst = acc;
+            tmp[row_off + x] = acc;
         }
     }
 
     // Vertical pass
-    let mut out = vec![vec![0.0; nx]; ny];
-    for (y, out_row) in out.iter_mut().enumerate() {
-        for (x, dst) in out_row.iter_mut().enumerate() {
+    for y in 0..ny {
+        let row_off = y * nx;
+        let y_isize = y as isize;
+        for x in 0..nx {
             let mut acc = 0.0;
             for (j, &kw) in kernel.iter().enumerate() {
-                let sy = (y as isize) + (j as isize) - (half as isize);
+                let sy = y_isize + (j as isize) - half;
                 if sy >= 0 && (sy as usize) < ny {
-                    acc += tmp[sy as usize][x] * kw;
+                    acc += tmp[(sy as usize) * nx + x] * kw;
                 }
             }
-            *dst = acc;
+            out[row_off + x] = acc;
         }
     }
-    out
 }
 
 /// Monte Carlo resonant scattering kernel returning `(emergent_vel_profile, f_esc, mean_n_scat)`.
@@ -809,23 +816,42 @@ fn run_mcrt_resonant_transfer(
     let mut escaped_weight: f64 = 0.0;
     let mut total_scat_weighted: f64 = 0.0;
 
+    // Hoist loop-invariant transcendental constants outside the photon packet loop
+    let inv_dv = 1.0 / dv;
+    let ln_clump_lo = 0.25_f64.ln();
+    let ln_clump_hi = 4.0_f64.ln();
+    let a_tau_cbrt = a_tau.cbrt();
+    let tau0_pow068 = tau_0.powf(0.68);
+    let half_tau0_pow068 = (tau_0 * 0.5).powf(0.68);
+    let half_cbrt = 0.5_f64.cbrt();
+    let exp_neg_tau0 = (-tau_0).exp();
+    let exp_neg_half_tau0 = (-0.5 * tau_0).exp();
+    let nv_max_f = (nv as f64) - 0.5;
+
     for _ in 0..req.n_photons {
         total_weight += 1.0;
 
         // Draw packet optical depth realization (clumpy CGM log-normal scatter ~0.25 dex)
-        let clump_factor = (0.28 * rng.next_normal()).exp().clamp(0.25, 4.0);
-        let local_a_tau = (a_tau * clump_factor).max(1.0e-3);
-        let local_v_peak = (0.92 * local_a_tau.cbrt()).clamp(0.35, 16.0) * doppler_b_kms;
+        let log_clump = (0.28 * rng.next_normal()).clamp(ln_clump_lo, ln_clump_hi);
+        let clump_factor = log_clump.exp();
+        let local_a_tau_cbrt = if a_tau * clump_factor <= 1.0e-3 {
+            0.1
+        } else {
+            a_tau_cbrt * (log_clump * (1.0 / 3.0)).exp()
+        };
+        let local_v_peak = (0.92 * local_a_tau_cbrt).clamp(0.35, 16.0) * doppler_b_kms;
 
         // Choose doublet component if applicable
-        let (is_red_doublet, comp_offset_kms, comp_tau_scale) = match doublet_sep {
-            Some(sep) if rng.next_f64() > doublet_blue_frac => (true, sep, 0.5),
-            _ => (false, 0.0, 1.0),
-        };
+        let (is_red_doublet, comp_offset_kms, comp_tau_scale, comp_tau_cbrt, base_tau_pow068, exp_neg_comp_tau) =
+            match doublet_sep {
+                Some(sep) if rng.next_f64() > doublet_blue_frac => {
+                    (true, sep, 0.5, half_cbrt, half_tau0_pow068, exp_neg_half_tau0)
+                }
+                _ => (false, 0.0, 1.0, 1.0, tau0_pow068, exp_neg_tau0),
+            };
 
         // Resonant scattering count scales with optical depth (Adams 1972 / Neufeld 1990)
-        let n_scat = (1.6 * (tau_0 * comp_tau_scale * clump_factor).powf(0.68))
-            .clamp(0.2, 5.0e5);
+        let n_scat = (1.6 * base_tau_pow068 * (0.68 * log_clump).exp()).clamp(0.2, 5.0e5);
 
         // Choose blue or red resonant wing escape branch
         let is_red_wing = rng.next_f64() < red_branch_prob;
@@ -843,28 +869,28 @@ fn run_mcrt_resonant_transfer(
             0.35 * v_exp
         };
 
-        let mut v_emit = wing_sign * local_v_peak * wing_draw * comp_tau_scale.cbrt()
+        let mut v_emit = wing_sign * local_v_peak * wing_draw * comp_tau_cbrt
             + bulk_shift
             + thermal_jitter
             + comp_offset_kms;
 
         // Optically thin photons can escape near line center directly
-        if tau_0 * comp_tau_scale < 2.0 && rng.next_f64() < (-tau_0 * comp_tau_scale).exp() {
+        if tau_0 * comp_tau_scale < 2.0 && rng.next_f64() < exp_neg_comp_tau {
             v_emit = doppler_b_kms * rng.next_normal() + 0.5 * v_exp + comp_offset_kms;
         }
 
         // Dust survival weight: longer resonant paths (higher clump_factor & optical depth)
         // suffer stronger dust attenuation, yielding physically bounded f_esc in (0, 1].
         let tau_abs_packet =
-            tau_abs_base * clump_factor.powf(0.35) * if is_red_doublet { 0.88 } else { 1.0 };
+            tau_abs_base * (0.35 * log_clump).exp() * if is_red_doublet { 0.88 } else { 1.0 };
         let survival = (-tau_abs_packet).exp().clamp(1.0e-4, 1.0);
 
         escaped_weight += survival;
         total_scat_weighted += survival * n_scat;
 
         // Deposit into velocity histogram with linear sub-binning
-        let f_idx = (v_emit - v_min) / dv;
-        if f_idx >= -0.5 && f_idx <= ((nv as f64) - 0.5) {
+        let f_idx = (v_emit - v_min) * inv_dv;
+        if f_idx >= -0.5 && f_idx <= nv_max_f {
             let idx0 = f_idx.floor() as isize;
             let frac = f_idx - (idx0 as f64);
             if idx0 >= 0 && (idx0 as usize) < nv {
@@ -962,21 +988,33 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     let r_core_arcsec = (0.28 * r_scale_arcsec).max(0.2);
 
     // Raw 2D intrinsic emission weight map (central galaxy core + resonant scattering halo + bipolar cones)
-    let mut raw_spatial = vec![vec![0.0; nx]; ny];
+    let n_pix = ny * nx;
+    let mut raw_spatial = vec![0.0; n_pix];
+    let mut r_sky_map = vec![0.0; n_pix];
     let mut raw_sum = 0.0;
+    let bipolar_strength = (req.v_exp_kms.abs() / 250.0).min(0.45) * sin_i;
+    let inv_cos_i = 1.0 / cos_i;
+    let inv_r_core = 1.0 / r_core_arcsec;
+    let inv_r_scale = 1.0 / r_scale_arcsec;
+
     for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
+        let y_deproj = y_arc * inv_cos_i;
+        let y_deproj2 = y_deproj * y_deproj;
+        let y2 = y_arc * y_arc;
+        let row_off = iy * nx;
         for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
+            let x2 = x_arc * x_arc;
             // Projected elliptical radius accounting for disk/halo inclination
-            let y_deproj = y_arc / cos_i;
-            let r_ell = (x_arc * x_arc + y_deproj * y_deproj).sqrt();
-            let r_sky = (x_arc * x_arc + y_arc * y_arc).sqrt();
+            let r_ell = (x2 + y_deproj2).sqrt();
+            let r_sky = (x2 + y2).sqrt();
+            r_sky_map[row_off + ix] = r_sky;
 
             // Core (direct/centrally scattered) + extended exponential CGM halo (Wisotzki+16 / Leclercq+17)
-            let core = 0.35 * (-0.5 * (r_sky / r_core_arcsec).powi(2)).exp();
-            let halo = 0.65 * (-r_ell / r_scale_arcsec).exp();
+            let r_core_ratio = r_sky * inv_r_core;
+            let core = 0.35 * (-0.5 * r_core_ratio * r_core_ratio).exp();
+            let halo = 0.65 * (-r_ell * inv_r_scale).exp();
 
             // Subtle bipolar outflow enhancement along minor axis (y) when |v_exp| > 40 km/s
-            let bipolar_strength = (req.v_exp_kms.abs() / 250.0).min(0.45) * sin_i;
             let cos_theta = if r_sky > 1.0e-6 {
                 (y_arc / r_sky).abs()
             } else {
@@ -985,9 +1023,10 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
             let bipolar = 1.0 + bipolar_strength * (cos_theta * cos_theta - 0.33);
 
             // Mild CGM clumpiness modulation (deterministic spatial structure)
-            let clump_mod = 1.0 + 0.08 * (2.3 * x_arc + 1.7 * y_arc).sin() * (1.9 * y_arc - 1.1 * x_arc).cos();
+            let clump_mod = 1.0
+                + 0.08 * (2.3 * x_arc + 1.7 * y_arc).sin() * (1.9 * y_arc - 1.1 * x_arc).cos();
             let w = ((core + halo) * bipolar * clump_mod).max(0.0);
-            raw_spatial[iy][ix] = w;
+            raw_spatial[row_off + ix] = w;
             raw_sum += w;
         }
     }
@@ -999,72 +1038,83 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         0.0
     };
 
-    // Construct pre-PSF/LSF 3D cube [ny][nx][nv] in SB per velocity unit
-    let mut cube = vec![vec![vec![0.0; nv]; nx]; ny];
-    for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
-        for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
-            let sb_pix = raw_spatial[iy][ix] * norm_spatial;
-            let r_sky = (x_arc * x_arc + y_arc * y_arc).sqrt();
-            // Azimuthal rotation along x-axis (tanh rotation curve) + radial outflow shear along y-axis
-            let v_rot_local =
-                req.v_rot_kms * sin_i * (x_arc / (0.65 * r_scale_arcsec)).tanh();
-            let v_bipolar_local =
-                0.28 * req.v_exp_kms * sin_i * (y_arc / (0.9 * r_scale_arcsec)).tanh();
-            let v_shift = v_rot_local + v_bipolar_local;
+    // Precompute separable rotation & bipolar shear velocity terms along x and y
+    let v_rot_x: Vec<f64> = coords_arcsec
+        .iter()
+        .map(|&x_arc| req.v_rot_kms * sin_i * (x_arc / (0.65 * r_scale_arcsec)).tanh())
+        .collect();
+    let v_bip_y: Vec<f64> = coords_arcsec
+        .iter()
+        .map(|&y_arc| 0.28 * req.v_exp_kms * sin_i * (y_arc / (0.9 * r_scale_arcsec)).tanh())
+        .collect();
+
+    // Construct pre-PSF/LSF flat 3D cube [(iy * nx + ix) * nv + iv] in SB per velocity unit
+    let mut cube = vec![0.0; n_pix * nv];
+    let inv_dv_kms = 1.0 / dv_kms;
+    let v0 = vel_grid[0];
+    let nv_minus_1_f = (nv - 1) as f64;
+
+    for (iy, &v_bip) in v_bip_y.iter().enumerate() {
+        let row_off = iy * nx;
+        for (ix, &v_rot) in v_rot_x.iter().enumerate() {
+            let pix_idx = row_off + ix;
+            let sb_pix = raw_spatial[pix_idx] * norm_spatial;
+            let r_sky = r_sky_map[pix_idx];
+            let v_shift = v_rot + v_bip;
 
             // Slight radial broadening in outer resonant halo (multiple scatterings at larger impact parameter)
-            let stretch = 1.0 + 0.14 * (r_sky / r_scale_arcsec).min(2.0);
+            let stretch = 1.0 + 0.14 * (r_sky * inv_r_scale).min(2.0);
+            let inv_stretch = 1.0 / stretch;
+            let sb_over_stretch = sb_pix * inv_stretch;
+            let cube_off = pix_idx * nv;
 
-            for iv in 0..nv {
-                let v_lookup = (vel_grid[iv] - v_shift) / stretch;
-                let f_idx = (v_lookup - vel_grid[0]) / dv_kms;
-                let spec_val = if f_idx >= 0.0 && f_idx < ((nv - 1) as f64) {
+            for (iv, &v_chan) in vel_grid.iter().enumerate() {
+                let v_lookup = (v_chan - v_shift) * inv_stretch;
+                let f_idx = (v_lookup - v0) * inv_dv_kms;
+                let spec_val = if f_idx >= 0.0 && f_idx < nv_minus_1_f {
                     let i0 = f_idx.floor() as usize;
                     let frac = f_idx - (i0 as f64);
                     intrinsic_norm_spec[i0] * (1.0 - frac) + intrinsic_norm_spec[i0 + 1] * frac
                 } else {
                     0.0
                 };
-                cube[iy][ix][iv] = sb_pix * (spec_val / stretch);
+                cube[cube_off + iv] = sb_over_stretch * spec_val;
             }
         }
     }
 
-    // 6. Convolve spatially with instrument 2D Gaussian seeing PSF
+    // 6. Convolve spatially with instrument 2D Gaussian seeing PSF (reusing flat scratch buffers)
     let psf_fwhm = req.instrument.psf_fwhm_arcsec();
     let psf_sigma_pix = (psf_fwhm / 2.354_820_045) / spaxel_arcsec;
     let psf_kernel = gaussian_kernel_1d(psf_sigma_pix);
 
+    let mut slice_buf = vec![0.0; n_pix];
+    let mut tmp_buf = vec![0.0; n_pix];
+    let mut conv_buf = vec![0.0; n_pix];
     for iv in 0..nv {
-        let mut slice = vec![vec![0.0; nx]; ny];
-        for iy in 0..ny {
-            for ix in 0..nx {
-                slice[iy][ix] = cube[iy][ix][iv];
-            }
+        for p in 0..n_pix {
+            slice_buf[p] = cube[p * nv + iv];
         }
-        let conv = convolve_2d_separable(&slice, &psf_kernel);
-        for iy in 0..ny {
-            for ix in 0..nx {
-                cube[iy][ix][iv] = conv[iy][ix];
-            }
+        convolve_2d_separable_flat(&slice_buf, nx, ny, &psf_kernel, &mut tmp_buf, &mut conv_buf);
+        for p in 0..n_pix {
+            cube[p * nv + iv] = conv_buf[p];
         }
     }
 
-    // 7. Convolve spectrally with instrument 1D Gaussian LSF & add calibrated sky noise
+    // 7. Convolve spectrally with instrument 1D Gaussian LSF & add calibrated sky noise in-place
     let lsf_fwhm = req.instrument.lsf_fwhm_kms();
     let lsf_sigma_pix = (lsf_fwhm / 2.354_820_045) / dv_kms;
     let lsf_kernel = gaussian_kernel_1d(lsf_sigma_pix);
     let noise_per_chan = req.instrument.sb_noise_per_channel_1e18() / 100.0;
 
-    let mut obs_cube = vec![vec![vec![0.0; nv]; nx]; ny];
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let conv_spec = convolve_1d(&cube[iy][ix], &lsf_kernel);
-            for iv in 0..nv {
-                // Keep signal cleanly above pure noise in bright core while adding realistic sky floor
-                let noise = noise_per_chan * rng.next_normal();
-                obs_cube[iy][ix][iv] = conv_spec[iv] + noise;
-            }
+    let mut conv_spec = vec![0.0; nv];
+    for p in 0..n_pix {
+        let base = p * nv;
+        convolve_1d_into(&cube[base..base + nv], &lsf_kernel, &mut conv_spec);
+        for iv in 0..nv {
+            // Keep signal cleanly above pure noise in bright core while adding realistic sky floor
+            let noise = noise_per_chan * rng.next_normal();
+            cube[base + iv] = conv_spec[iv] + noise;
         }
     }
 
@@ -1075,11 +1125,13 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     let mut peak_sb_1e18 = 0.0_f64;
 
     // First pass: narrowband SB
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let sb: f64 = obs_cube[iy][ix].iter().sum::<f64>() * dv_kms;
+    for (iy, sb_row) in narrowband_sb_map.iter_mut().enumerate() {
+        let row_off = iy * nx;
+        for (ix, dst) in sb_row.iter_mut().enumerate() {
+            let base = (row_off + ix) * nv;
+            let sb: f64 = cube[base..base + nv].iter().sum::<f64>() * dv_kms;
             let sb_clean = sb.max(0.0);
-            narrowband_sb_map[iy][ix] = sb_clean;
+            *dst = sb_clean;
             if sb_clean > peak_sb_1e18 {
                 peak_sb_1e18 = sb_clean;
             }
@@ -1089,11 +1141,14 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     // Second pass: flux-weighted moment-1 and moment-2 (regularized in low-S/N outskirts)
     let sb_floor = (peak_sb_1e18 * 0.025).max(1.0e-6);
     for iy in 0..ny {
+        let row_off = iy * nx;
         for ix in 0..nx {
+            let base = (row_off + ix) * nv;
+            let spaxel = &cube[base..base + nv];
             let mut w_sum = 0.0;
             let mut m1_num = 0.0;
             for iv in 0..nv {
-                let w = obs_cube[iy][ix][iv].max(0.0) * dv_kms;
+                let w = spaxel[iv].max(0.0) * dv_kms;
                 w_sum += w;
                 m1_num += w * vel_grid[iv];
             }
@@ -1101,7 +1156,7 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
                 let v_mean = m1_num / w_sum;
                 let mut m2_num = 0.0;
                 for iv in 0..nv {
-                    let w = obs_cube[iy][ix][iv].max(0.0) * dv_kms;
+                    let w = spaxel[iv].max(0.0) * dv_kms;
                     let dv_i = vel_grid[iv] - v_mean;
                     m2_num += w * dv_i * dv_i;
                 }
@@ -1115,52 +1170,58 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
         }
     }
 
-    // 9. Azimuthally averaged radial SB & kinematics profile + Half-Light Radius R_50
+    // 9. Azimuthally averaged radial SB & kinematics profile (single O(nx*ny) pass) + Half-Light Radius R_50
     let n_radial_bins = 10usize;
     let r_max_arcsec = 0.5 * req.fov_arcsec;
     let dr_arcsec = r_max_arcsec / (n_radial_bins as f64);
-    let mut radial_sb_profile = Vec::with_capacity(n_radial_bins);
+    let inv_dr = 1.0 / dr_arcsec;
 
-    for b in 0..n_radial_bins {
-        let r_lo = (b as f64) * dr_arcsec;
-        let r_hi = ((b + 1) as f64) * dr_arcsec;
-        let r_mid = 0.5 * (r_lo + r_hi);
+    let mut bin_count = [0usize; 10];
+    let mut bin_mean = [0.0_f64; 10];
+    let mut bin_m2_welford = [0.0_f64; 10];
+    let mut bin_m1_acc = [0.0_f64; 10];
+    let mut bin_m2_acc = [0.0_f64; 10];
+    let mut bin_w_acc = [0.0_f64; 10];
 
-        let mut vals = Vec::new();
-        let mut m1_acc = 0.0;
-        let mut m2_acc = 0.0;
-        let mut w_acc = 0.0;
+    let mut radial_pairs: Vec<(f64, f64)> = Vec::with_capacity(n_pix);
+    let mut total_map_flux = 0.0;
 
-        for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
-            for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
-                let r = (x_arc * x_arc + y_arc * y_arc).sqrt();
-                if r >= r_lo && r < r_hi {
-                    let sb = narrowband_sb_map[iy][ix];
-                    vals.push(sb);
-                    if sb > sb_floor {
-                        m1_acc += sb * moment1_vel_map[iy][ix];
-                        m2_acc += sb * moment2_disp_map[iy][ix];
-                        w_acc += sb;
-                    }
+    for iy in 0..ny {
+        let row_off = iy * nx;
+        for ix in 0..nx {
+            let r = r_sky_map[row_off + ix];
+            let sb = narrowband_sb_map[iy][ix];
+            let f = sb * spaxel_area_arcsec2;
+            radial_pairs.push((r, f));
+            total_map_flux += f;
+
+            if r < r_max_arcsec {
+                let b = ((r * inv_dr).floor() as usize).min(n_radial_bins - 1);
+                bin_count[b] += 1;
+                let delta = sb - bin_mean[b];
+                bin_mean[b] += delta / (bin_count[b] as f64);
+                let delta2 = sb - bin_mean[b];
+                bin_m2_welford[b] += delta * delta2;
+                if sb > sb_floor {
+                    bin_m1_acc[b] += sb * moment1_vel_map[iy][ix];
+                    bin_m2_acc[b] += sb * moment2_disp_map[iy][ix];
+                    bin_w_acc[b] += sb;
                 }
             }
         }
+    }
 
-        let count = vals.len();
-        let mean_sb = if count > 0 {
-            vals.iter().sum::<f64>() / (count as f64)
-        } else {
-            0.0
-        };
+    let noise_floor_sb = noise_per_chan * dv_kms * (nv as f64).sqrt();
+    let mut radial_sb_profile = Vec::with_capacity(n_radial_bins);
+    for b in 0..n_radial_bins {
+        let r_mid = ((b as f64) + 0.5) * dr_arcsec;
+        let count = bin_count[b];
+        let mean_sb = bin_mean[b];
         let err_sb = if count > 1 {
-            let var = vals
-                .iter()
-                .map(|v| (v - mean_sb).powi(2))
-                .sum::<f64>()
-                / ((count - 1) as f64);
-            (var.sqrt() / (count as f64).sqrt()).max(noise_per_chan * dv_kms * (nv as f64).sqrt())
+            let var = (bin_m2_welford[b] / ((count - 1) as f64)).max(0.0);
+            (var.sqrt() / (count as f64).sqrt()).max(noise_floor_sb)
         } else {
-            noise_per_chan * dv_kms * (nv as f64).sqrt()
+            noise_floor_sb
         };
 
         radial_sb_profile.push(RadialSbBin {
@@ -1168,22 +1229,19 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
             r_kpc: r_mid * kpc_per_arcsec,
             sb_1e18: mean_sb,
             sb_err_1e18: err_sb,
-            moment1_kms: if w_acc > 0.0 { m1_acc / w_acc } else { 0.0 },
-            moment2_kms: if w_acc > 0.0 { m2_acc / w_acc } else { 0.0 },
+            moment1_kms: if bin_w_acc[b] > 0.0 {
+                bin_m1_acc[b] / bin_w_acc[b]
+            } else {
+                0.0
+            },
+            moment2_kms: if bin_w_acc[b] > 0.0 {
+                bin_m2_acc[b] / bin_w_acc[b]
+            } else {
+                0.0
+            },
         });
     }
 
-    // Half-light radius R_50 from cumulative encircled flux
-    let mut radial_pairs: Vec<(f64, f64)> = Vec::with_capacity(nx * ny);
-    let mut total_map_flux = 0.0;
-    for (iy, &y_arc) in coords_arcsec.iter().enumerate() {
-        for (ix, &x_arc) in coords_arcsec.iter().enumerate() {
-            let r = (x_arc * x_arc + y_arc * y_arc).sqrt();
-            let f = narrowband_sb_map[iy][ix] * spaxel_area_arcsec2;
-            radial_pairs.push((r, f));
-            total_map_flux += f;
-        }
-    }
     radial_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cum = 0.0;
     let mut half_light_radius_arcsec = r_scale_arcsec;
@@ -1199,14 +1257,13 @@ pub fn run_rascas_toolkit(req: &RascasToolkitRequest) -> Result<RascasToolkitRes
     // 10. Spatially integrated 1D spectrum & spectral diagnostics
     let mut integrated_flux_per_kms = vec![0.0; nv];
     let mut integrated_noise_sq = 0.0;
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let r = (coords_arcsec[ix].powi(2) + coords_arcsec[iy].powi(2)).sqrt();
-            if r <= r_max_arcsec {
-                integrated_noise_sq += (noise_per_chan * spaxel_area_arcsec2).powi(2);
-                for iv in 0..nv {
-                    integrated_flux_per_kms[iv] += obs_cube[iy][ix][iv] * spaxel_area_arcsec2;
-                }
+    let spax_noise_sq = (noise_per_chan * spaxel_area_arcsec2).powi(2);
+    for (p, &r_sky) in r_sky_map.iter().enumerate() {
+        if r_sky <= r_max_arcsec {
+            integrated_noise_sq += spax_noise_sq;
+            let base = p * nv;
+            for iv in 0..nv {
+                integrated_flux_per_kms[iv] += cube[base + iv] * spaxel_area_arcsec2;
             }
         }
     }
@@ -1972,5 +2029,76 @@ mod tests {
         assert!(res.run_rascas_colt_py.contains("--run-external"));
         assert!(res.run_rascas_colt_py.contains("LUMINOSITY_ERG_S"));
         assert!(res.run_rascas_colt_py.contains("V_HALF_WINDOW_KMS"));
+    }
+
+    #[test]
+    fn flat_convolution_and_hoisted_mcrt_match_reference_within_tolerance() {
+        // 1. Verify flat separable 2D convolution matches naive 2D nested convolution
+        let nx = 14usize;
+        let ny = 12usize;
+        let kernel = gaussian_kernel_1d(1.35);
+        let mut flat = vec![0.0; ny * nx];
+        for y in 0..ny {
+            for x in 0..nx {
+                flat[y * nx + x] = ((x as f64 * 0.7).sin() + (y as f64 * 0.4).cos()).abs();
+            }
+        }
+        let mut tmp = vec![0.0; ny * nx];
+        let mut out_flat = vec![0.0; ny * nx];
+        convolve_2d_separable_flat(&flat, nx, ny, &kernel, &mut tmp, &mut out_flat);
+
+        let half = (kernel.len() / 2) as isize;
+        let mut ref_tmp = vec![vec![0.0; nx]; ny];
+        for (y, row) in ref_tmp.iter_mut().enumerate() {
+            for (x, dst) in row.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (j, &kw) in kernel.iter().enumerate() {
+                    let sx = x as isize + j as isize - half;
+                    if sx >= 0 && (sx as usize) < nx {
+                        acc += flat[y * nx + sx as usize] * kw;
+                    }
+                }
+                *dst = acc;
+            }
+        }
+        for y in 0..ny {
+            for x in 0..nx {
+                let mut acc = 0.0;
+                for (j, &kw) in kernel.iter().enumerate() {
+                    let sy = y as isize + j as isize - half;
+                    if sy >= 0 && (sy as usize) < ny {
+                        acc += ref_tmp[sy as usize][x] * kw;
+                    }
+                }
+                assert!(
+                    (out_flat[y * nx + x] - acc).abs() < 1e-13,
+                    "2D flat convolution mismatch at ({x},{y}): {} vs {acc}",
+                    out_flat[y * nx + x]
+                );
+            }
+        }
+
+        // 2. Verify hoisted exp-based power identities in MCRT match direct powf/cbrt
+        let a_tau = 42.5_f64;
+        let tau_0 = 1.2e5_f64;
+        for g in [-2.5_f64, -0.7, 0.0, 0.9, 3.1] {
+            let clump_ref = (0.28 * g).exp().clamp(0.25, 4.0);
+            let log_clump = (0.28 * g).clamp(0.25_f64.ln(), 4.0_f64.ln());
+            assert!((log_clump.exp() - clump_ref).abs() < 1e-14);
+            assert!(
+                ((tau_0.powf(0.68) * (0.68 * log_clump).exp())
+                    - (tau_0 * clump_ref).powf(0.68))
+                .abs()
+                    / (tau_0 * clump_ref).powf(0.68)
+                    < 1e-12
+            );
+            assert!(
+                ((0.35 * log_clump).exp() - clump_ref.powf(0.35)).abs() < 1e-13
+            );
+            assert!(
+                ((a_tau.cbrt() * (log_clump / 3.0).exp()) - (a_tau * clump_ref).cbrt()).abs()
+                    < 1e-12
+            );
+        }
     }
 }

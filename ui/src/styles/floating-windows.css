@@ -518,12 +518,57 @@
   flex-wrap: wrap;
 }
 
+.cgs-fw-provenance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.cgs-fw-provenance-pill:focus-visible {
+  outline: 2px solid var(--fw-focus-ring);
+  outline-offset: 2px;
+}
+
+.cgs-fw-provenance-pill.is-native {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.48);
+}
+
+[data-theme='light'] .cgs-fw-provenance-pill.is-native {
+  background: #e6f6ef;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+.cgs-fw-provenance-pill.is-preview {
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+}
+
+[data-theme='light'] .cgs-fw-provenance-pill.is-preview {
+  background: #f1f5f9;
+  color: #1e293b;
+  border-color: #94a3b8;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cgs-fw-window,
   .cgs-fw-ctrl-btn,
   .cgs-fw-dock-pill,
   .cgs-fw-dock-action,
-  .labs-hub-toolkit-float {
+  .labs-hub-toolkit-float,
+  .cgs-fw-provenance-pill {
     transition: none;
   }
 }
