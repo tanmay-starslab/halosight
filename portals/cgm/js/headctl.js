@@ -26,15 +26,15 @@ const VENDOR = new URL("../vendor/mediapipe/", import.meta.url).href;
 const NO_FACE_MS = 60000, CAL_MS = 600, FACE_W = 256, HAND_W = 192;
 export const PRIVACY = "Your camera video stays on your device.";
 const GUIDE_MS = 6000;
-const GUIDE = [["🙂", "Turn head", "look around"], ["✋", "Move hand", "rotate"], ["🤏", "Pinch, pull", "zoom"], ["👋", "Swipe", "next sightline"],
-  ["👍", "Hold", "recentre"], ["✌️", "Hold", "volume"], ["☝️", "Hold", "orbit"], ["✊", "Fist", "pause"]];
-const TILT_GUIDE = [["📱", "Tilt", "look around"]];
+const GUIDE = [["HEAD", "Turn head", "look around"], ["HAND", "Move hand", "rotate"], ["PINCH", "Pinch, pull", "zoom"], ["SWIPE", "Swipe", "next sightline"],
+  ["THUMB", "Hold", "recenter"], ["TWO", "Hold", "volume"], ["POINT", "Hold", "orbit"], ["FIST", "Fist", "pause"]];
+const TILT_GUIDE = [["TILT", "Tilt", "look around"]];
 const MSG = {unsupported: "This browser cannot run camera control", denied: "Camera permission denied", nocam: "No camera found",
   noface: "No face found", nohand: "No hand found", lost: "Stopped: nobody seen for a minute", load: "Tracking failed to load", tiltDenied: "Motion permission denied",
   noTilt: "No tilt sensor found", busy: "Camera could not start", centre: "Look at the centre", tiltCentre: "Hold still", slow: "May be slow on this device",
   toTilt: "Camera too slow here: tap again for Tilt"};
-const PILL = {rotate: "Hand ✋ rotate", zoom: "Hand 🤏 zoom", paused: "Hand ✊ paused"};
-const HOLD = {thumb: "👍", victory: "✌️", point: "☝️"};
+const PILL = {rotate: "Hand rotate", zoom: "Hand zoom", paused: "Hand paused"};
+const HOLD = {thumb: "Recenter", victory: "Volume", point: "Orbit"};
 
 /* Stage slots while Hands-free is on: nothing in the page flow changes (the View card gets no new box) and no stage overlay
    moves. The pill sits at the top (top-left at 12px/48px on narrow stages under the scale bar; top-centre at 10px on wide stages
@@ -47,45 +47,50 @@ const CSS = `.v3d-stage{--hc-h:48px;--hc-b:32px;--hc-top:48px}
 .v3d-stage:has(.v3d-hc) .v3d-msg[data-prog="1"],.v3d-stage:has(.v3d-hc) .v3d-msg[data-transient="1"],.v3d-stage:has(.v3d-ho:not([hidden])) .v3d-msg{visibility:hidden}
 .v3d-stage:has(.v3d-hc) .v3d-msg{top:calc(var(--hc-top) + var(--hc-h) + 8px);max-width:min(340px,calc(100% - 24px))}
 .v3d-stage:has(.v3d-msg:not(:empty):not([data-prog="1"]):not([data-transient="1"])) .v3d-hg{visibility:hidden}
-#v3-head[aria-pressed=true]{border-color:var(--s-accent,#7db2f0)}
-.v3d-hc,.v3d-hp{position:absolute;left:12px;z-index:3;box-sizing:border-box;color:var(--s-ink,#eef0f7);
-  background:var(--s-mat,rgba(12,16,22,.74));box-shadow:inset 0 0 0 1px var(--s-edge,rgba(200,215,240,.16)),var(--s-hi,none),0 6px 20px rgba(0,0,0,.3);
-  backdrop-filter:var(--s-blur,blur(14px) saturate(1.5));-webkit-backdrop-filter:var(--s-blur,blur(14px) saturate(1.5));border-radius:14px}
+#v3-head[aria-pressed=true]{border-color:var(--cgs-gold,#d9a441)}
+.v3d-hc,.v3d-hp{position:absolute;left:12px;z-index:3;box-sizing:border-box;color:var(--cgs-ink,#f2f2f3);
+  background:var(--cgs-glass-bg-strong,rgba(24,24,27,.92));box-shadow:inset 0 0 0 1px var(--cgs-glass-border,rgba(255,255,255,.12)),var(--cgs-glass-hi,inset 0 1px 0 rgba(255,255,255,.08)),0 8px 24px rgba(0,0,0,.38);
+  backdrop-filter:blur(16px) saturate(140%);-webkit-backdrop-filter:blur(16px) saturate(140%);border-radius:12px}
 @container (min-width:720px){.v3d-hc,.v3d-hp,.v3d-stage:has(.v3d-hc) .v3d-msg{left:50%;transform:translateX(-50%)}}
 @container (min-width:720px) and (max-width:1099px){.v3d-panel .v3d-hc,.v3d-panel .v3d-hp,.v3d-panel .v3d-stage:has(.v3d-hc) .v3d-msg{left:12px;transform:none}}
-.v3d-hc{top:var(--hc-top);width:min(264px,calc(100% - 24px));height:var(--hc-h);display:flex;align-items:center;gap:7px;padding:4px;font:600 12px/15px system-ui,sans-serif}
-.v3d-hc .hc-cam{flex:none;height:100%;aspect-ratio:4/3;border-radius:10px;overflow:hidden;background:rgba(255,255,255,.06)}
+.v3d-hc{top:var(--hc-top);width:min(286px,calc(100% - 24px));height:var(--hc-h);display:flex;align-items:center;gap:6px;padding:4px 6px 4px 4px;font:600 12px/15px system-ui,sans-serif}
+.v3d-hc .hc-cam{flex:none;height:100%;aspect-ratio:4/3;border-radius:8px;overflow:hidden;background:rgba(255,255,255,.06)}
 .v3d-hc.tilt .hc-cam{display:none}
 .v3d-hc video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:block}
 .v3d-hc video[hidden]{display:none}
 .v3d-hc .hc-txt{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:1px;padding-left:3px}
 .v3d-hc .hc-m{display:flex;align-items:center;gap:6px;white-space:nowrap;overflow:hidden}
-.v3d-hc .hc-m i{width:8px;height:8px;border-radius:50%;background:#5ad19a;box-shadow:0 0 6px #5ad19a;flex:none}
-.v3d-hc.off .hc-m i{background:#d9a35a;box-shadow:none}
-.v3d-hc .hc-st{margin:0;font:500 11px/13px system-ui,sans-serif;color:var(--s-ink2,#a9b2c3);max-height:26px;overflow:hidden;overflow-wrap:anywhere}
-.v3d-hc .hc-st.bad{color:var(--s-bad,#ff8a8a)}
-.v3d-hc button{flex:none;width:var(--hc-b);height:var(--hc-b);padding:0;border:0;border-radius:50%;cursor:pointer;display:grid;place-items:center;
-  font:600 13px/1 system-ui,sans-serif;color:inherit;background:rgba(255,255,255,.12)}
-.v3d-hc button:hover{background:rgba(255,255,255,.2)}
-.v3d-hc button svg{width:15px;height:15px}
-.v3d-hc button[aria-expanded=true]{background:var(--s-accent,#7db2f0);color:#0c1016}
-.v3d-hc button:focus-visible,.v3d-hp :focus-visible{outline:2px solid var(--s-accent,#7db2f0);outline-offset:2px}
+.v3d-hc .hc-m i{width:8px;height:8px;border-radius:50%;background:#5ad19a;box-shadow:0 0 6px rgba(90,209,154,.55);flex:none}
+.v3d-hc.off .hc-m i{background:#d9a441;box-shadow:none}
+.v3d-hc .hc-st{margin:0;font:500 11px/13px system-ui,sans-serif;color:var(--cgs-muted,#a1a1aa);max-height:26px;overflow:hidden;overflow-wrap:anywhere}
+.v3d-hc .hc-st.bad{color:#f87171}
+.v3d-hc button{flex:none;width:var(--hc-b);height:var(--hc-b);padding:0;border:1px solid rgba(255,255,255,.08);border-radius:8px;cursor:pointer;display:grid;place-items:center;
+  font:600 12px/1 system-ui,sans-serif;color:inherit;background:rgba(255,255,255,.08)}
+.v3d-hc button:hover{background:rgba(255,255,255,.16)}
+.v3d-hc button svg{width:14px;height:14px}
+.v3d-hc button[aria-expanded=true]{background:var(--cgs-gold,#d9a441);color:#141416;border-color:transparent}
+.v3d-hc button:focus-visible,.v3d-hp :focus-visible{outline:2px solid var(--cgs-gold,#d9a441);outline-offset:2px}
 .v3d-hc.idle button{visibility:hidden}
-.v3d-hp{top:calc(var(--hc-top) + var(--hc-h) + 8px);max-width:calc(100% - 24px);max-height:calc(100% - var(--hc-top) - var(--hc-h) - 110px);overflow:auto;padding:10px 14px;font:500 12px/1.3 system-ui,sans-serif;transition:opacity .25s}
-.v3d-hp[hidden]{display:block;opacity:0;visibility:hidden}
+.v3d-hp{top:calc(var(--hc-top) + var(--hc-h) + 8px);max-width:calc(100% - 24px);max-height:calc(100% - var(--hc-top) - var(--hc-h) - 110px);overflow:auto;padding:10px 14px;font:500 12px/1.35 system-ui,sans-serif;transition:opacity .2s}
+.v3d-hp[hidden]{display:block;opacity:0;visibility:hidden;pointer-events:none}
 .v3d-hg{pointer-events:none}
-.v3d-hg ul{display:grid;grid-template-columns:auto auto;gap:6px 18px;margin:0;padding:0;list-style:none;white-space:nowrap}
-.v3d-hg li span{display:inline-block;width:1.5em}
+.v3d-hg ul{display:grid;grid-template-columns:auto auto;gap:6px 16px;margin:0;padding:0;list-style:none;white-space:nowrap}
+.v3d-hg li span{display:inline-block;min-width:3.6em;font:600 9.5px/1.2 ui-monospace,monospace;letter-spacing:.04em;color:var(--cgs-muted,#a1a1aa)}
 .v3d-hg li b{font-weight:600}
-.v3d-hg p{margin:8px 0 0;font-size:11px;color:var(--s-ink2,#a9b2c3);text-align:center}
-.v3d-ho{width:min(284px,calc(100% - 24px))}
-.v3d-ho .hc-row{display:grid;grid-template-columns:auto minmax(0,1fr) 2.6em;align-items:center;gap:10px;min-height:var(--hc-b)}
-.v3d-ho label{display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;min-height:var(--hc-b)}
-.v3d-ho input[type=range]{width:100%;margin:0;accent-color:var(--s-accent,#7db2f0)}
-.v3d-ho input[type=checkbox]{margin:0;accent-color:var(--s-accent,#7db2f0)}
-.v3d-ho output{font:500 11px var(--mono,ui-monospace,monospace);text-align:right}
+.v3d-hg p{margin:8px 0 0;font-size:11px;color:var(--cgs-muted,#a1a1aa);text-align:center}
+.v3d-ho{width:min(286px,calc(100% - 24px))}
+.v3d-ho .hc-row{display:grid;grid-template-columns:auto minmax(0,1fr) 2.8em;align-items:center;gap:10px;min-height:var(--hc-b)}
+.v3d-ho label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;min-height:var(--hc-b);color:var(--cgs-ink,#f2f2f3)}
+.v3d-ho input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:20px;margin:0;background:transparent;cursor:pointer;accent-color:var(--cgs-gold,#d9a441);--pc:27.27%}
+.v3d-ho input[type=range]::-webkit-slider-runnable-track{height:4px;border-radius:999px;background:linear-gradient(to right,var(--cgs-gold,#d9a441) var(--pc,27.27%),rgba(161,161,170,.26) var(--pc,27.27%))}
+.v3d-ho input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:13px;height:13px;border-radius:50%;margin-top:-4.5px;background:#f4f4f5;border:1.5px solid var(--cgs-gold,#d9a441);box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.v3d-ho input[type=range]::-moz-range-track{height:4px;border-radius:999px;background:rgba(161,161,170,.26);border:0}
+.v3d-ho input[type=range]::-moz-range-progress{height:4px;border-radius:999px;background:var(--cgs-gold,#d9a441)}
+.v3d-ho input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#f4f4f5;border:1.5px solid var(--cgs-gold,#d9a441);box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.v3d-ho input[type=checkbox]{margin:0;accent-color:var(--cgs-gold,#d9a441)}
+.v3d-ho output{font:500 11px var(--mono,ui-monospace,monospace);font-variant-numeric:tabular-nums;text-align:right;color:var(--cgs-muted,#a1a1aa)}
 .v3d-ho .hc-checks{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
-@container (max-width:479px){.v3d-hc{width:min(256px,calc(100% - 24px))}.v3d-ho{width:min(256px,calc(100% - 24px))}.v3d-ho .hc-row,.v3d-ho label{min-height:30px}.v3d-hp{padding:6px 10px;font-size:11px}.v3d-hg ul{gap:4px 10px}.v3d-hg li span{width:1.3em}}   /* phones: two columns still fit 334 px */
+@container (max-width:479px){.v3d-hc{width:min(264px,calc(100% - 24px))}.v3d-ho{width:min(264px,calc(100% - 24px))}.v3d-ho .hc-row,.v3d-ho label{min-height:30px}.v3d-hp{padding:6px 10px;font-size:11px}.v3d-hg ul{gap:4px 10px}}
 @media (prefers-reduced-motion:reduce){.v3d-hp{transition:none}}
 .v3d-thumb .v3d-hc,.v3d-thumb .v3d-hp{display:none}`;
 
@@ -104,11 +109,33 @@ export function toggle(viewer, btn) {
 
 function el(html) { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstChild; }
 const ICON_OPT = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 4.5h7M12 4.5h2M2 11.5h2M7 11.5h7"/><circle cx="10.5" cy="4.5" r="1.5"/><circle cx="5.5" cy="11.5" r="1.5"/></svg>`;
-/* the stage pill: preview, status dot, who is in control, a status line, and the options and guide buttons */
+const ICON_CLOSE = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`;
+function emitState(extra = {}) {
+  try {
+    const detail = S
+      ? {
+          active: true,
+          starting: !!S.starting,
+          status: S.box?.querySelector(".hc-st")?.textContent || "",
+          ctrl: pillText(S),
+          error: null,
+          sensitivity: S.sens,
+          mode: S.mode,
+          invert: S.invert,
+          hands: !!S.T.hands,
+          preview: !!S.preview,
+          ...extra,
+        }
+      : { active: false, starting: false, status: "", ctrl: "", error: null, ...extra };
+    document.dispatchEvent(new CustomEvent("cgs:headctl-state", { detail }));
+  } catch {}
+}
+/* the stage pill: preview, status dot, who is in control, a status line, and the options, guide and stop buttons */
 function makePill(viewer, tilt) {
   const ind = el(`<div class="v3d-hc${tilt ? " tilt" : ""}" role="group" aria-label="Hands-free"><div class="hc-cam"></div><div class="hc-txt"><div class="hc-m"><i></i><span role="status" aria-live="polite"></span></div>
-    <p class="hc-st" role="status" aria-live="polite"></p></div><button type="button" class="hc-o" aria-expanded="false" aria-label="Hands-free options" data-tip="Window view, sensitivity and preview">${ICON_OPT}</button>
-    <button type="button" class="hc-q" aria-expanded="false" aria-label="Show the gestures" data-tip="Show the gestures">?</button></div>`);
+    <p class="hc-st" role="status" aria-live="polite"></p></div><button type="button" class="hc-o" aria-expanded="false" aria-label="Hands-free options" data-tooltip="Window view, sensitivity and preview">${ICON_OPT}</button>
+    <button type="button" class="hc-q" aria-expanded="false" aria-label="Show the gestures" data-tooltip="Show the gestures">?</button>
+    <button type="button" class="hc-x" aria-label="Stop hands-free tracking" data-tooltip="Stop hands-free (Esc)">${ICON_CLOSE}</button></div>`);
   viewer.el.append(ind); return {ind, off: () => {}};
 }
 let flashBox = null;
@@ -116,7 +143,8 @@ function clearFlash() { if (flashBox) { flashBox.off(); flashBox.ind.remove(); f
 function flash(viewer, msg) {   // a short message in the stage pill that clears itself (no session: no buttons)
   clearFlash(); if (!viewer?.el?.isConnected) return;
   const f = flashBox = makePill(viewer, true); f.ind.classList.add("idle", "off"); f.ind.querySelector(".hc-m span").textContent = "Hands-free";
-  say(f.ind, msg, true); setTimeout(() => { if (flashBox === f) clearFlash(); }, 6000); }
+  say(f.ind, msg, true); emitState({ active: false, error: msg, status: msg });
+  setTimeout(() => { if (flashBox === f) clearFlash(); }, 6000); }
 /** Step 1 of the capability check: no permission prompt (enumerateDevices lists kinds even without labels). */
 const quick = viewer => (navigator.mediaDevices?.enumerateDevices ? navigator.mediaDevices.enumerateDevices().then(L => L.some(d => d.kind === "videoinput")).catch(() => null) : Promise.resolve(false))
   .then(hasCam => decideQuick({touch: isTilt(), tier: tier() || "mid", cores: navigator.hardwareConcurrency || 4, mem: navigator.deviceMemory, w: innerWidth, h: innerHeight, hasCam,
@@ -144,17 +172,18 @@ async function start(viewer, btn, tilt, slow = false, handsOn = !tilt) {
   const pl = makePill(viewer, tilt), box = pl.ind;
   const T = tilt ? {face: true, hands: false} : {face: true, hands: !!handsOn};
   const s = {viewer, btn, box, tilt, track: tilt ? "tilt" : T.hands ? "both" : "head", T, slow, mode: "orbit", sens: 1, invert: false, preview: true, ref: null, cal: [], calT: 0, base: null, set: null,
-    last: null, lastSeen: performance.now(), filt: ["yaw", "pitch", "x", "y", "z"].map(() => oneEuro(reduced() ? {minCutoff: 0.4, beta: 0.004} : {minCutoff: 1, beta: 0.01})),
+    last: null, lastSeen: performance.now(), filt: ["yaw", "pitch", "x", "y", "z"].map(() => oneEuro(reduced() ? {minCutoff: 0.4, beta: 0.004} : {minCutoff: 0.9, beta: 0.012})),
     hc: handController(), arb: arbiter(), ctrl: T.face ? "head" : "hand", hand: "none", fps: 24, bench: null,
     stream: null, video: null, worker: null, busy: false, offs: [pl.off]};
   const bg = window.__liquidBg?.explorer?.handle; if (bg) { bg.pause("handsfree"); s.offs.push(() => bg.resume("handsfree")); }
-  S = s; s.starting = true; ui(s); watch(s);   // watched while it loads too: leaving the tab mid-start still turns the camera off
+  S = s; s.starting = true; ui(s); watch(s); emitState();   // watched while it loads too: leaving the tab mid-start still turns the camera off
   try { tilt ? await startTilt(s) : await startCam(s); }
   catch (x) { if (S !== s) return; S = null; if (!x?.hc) console.warn("head control:", x); release(s); btn.setAttribute("aria-pressed", "false"); flash(viewer, x?.hc || MSG.unsupported); return; }
   if (S !== s) { release(s); return; }
   s.starting = false;
   if (s.video) { s.video.hidden = !s.preview; box.querySelector(".hc-cam").appendChild(s.video); }
   if (!s.ref && !s.slow) say(box, tilt ? MSG.tiltCentre : MSG.centre);
+  emitState();
 }
 
 /* ---- sources ---- */
@@ -304,14 +333,14 @@ function stepHandBase(s, dt) {
 }
 function act(s, a) {
   const V = s.viewer, orb = V.el.querySelector("#v3-orbit");
-  if (a === "recentre") { V.setPreset?.("reset"); recentre(s); toast(s, "👍 Recentred"); }
-  else if (a === "mode") { const m = V.mode === "volume" ? "integral" : "volume"; toast(s, V.setMode?.(m) ? `✌️ ${m === "volume" ? "Volume" : "Integral"}` : "✌️ No volume view"); }
-  else if (a === "orbit") { orb?.click(); toast(s, `☝️ Orbit ${orb?.getAttribute("aria-pressed") === "true" ? "on" : "off"}`); }
-  else { document.getElementById(a)?.click(); toast(s, a === "next" ? "👋 Next sightline" : "👋 Previous sightline"); }
+  if (a === "recentre") { V.setPreset?.("reset"); recentre(s); toast(s, "Recentered"); }
+  else if (a === "mode") { const m = V.mode === "volume" ? "integral" : "volume"; toast(s, V.setMode?.(m) ? (m === "volume" ? "Volume" : "Integral") : "No volume view"); }
+  else if (a === "orbit") { orb?.click(); toast(s, `Orbit ${orb?.getAttribute("aria-pressed") === "true" ? "on" : "off"}`); }
+  else { document.getElementById(a)?.click(); toast(s, a === "next" ? "Next sightline" : "Previous sightline"); }
 }
 function recentre(s) { restoreProj(s); s.ref = null; s.cal = []; s.calT = 0; s.base = null; s.set = null; s.pose = null; s.smooth = null; s.handRem = null; }
-const pillText = s => (s.tilt ? "Tilt" : s.ctrl !== "hand" ? "Head" : s.hand === "hold" && HOLD[s.sign] ? `${HOLD[s.sign]} hold…` : PILL[s.hand] || "Hand");
-function pill(s) { const t = s.pillT; if (t && t.textContent !== pillText(s)) t.textContent = pillText(s); }
+const pillText = s => (s.tilt ? "Tilt" : s.ctrl !== "hand" ? "Head" : s.hand === "hold" && HOLD[s.sign] ? `${HOLD[s.sign]} hold` : PILL[s.hand] || "Hand");
+function pill(s) { const t = s.pillT; if (t && t.textContent !== pillText(s)) { t.textContent = pillText(s); emitState(); } }
 function toast(s, text) {   // an action's confirmation in the pill's status line for 1.6 s, then the status comes back
   const st = s.box?.querySelector(".hc-st"); if (!st) return; s.lastToast = text;
   if (!s.toasting) s.keep = [st.textContent, st.classList.contains("bad")];
@@ -353,12 +382,13 @@ function apply(s) {
   if (!c.parent && !V.canvas.isConnected) { stop(); return; }
   if (s.set && camState(c).some((v, i) => Math.abs(v - s.set[i]) > 1e-6)) { rebase(s); return; }   // something else moved the camera
   if (!s.base) rebase(s);
-  const now = performance.now(), dt = s.smoothT ? (now - s.smoothT) / 1000 : 0; s.smoothT = now;
+  const now = performance.now(), rawDt = s.smoothT ? (now - s.smoothT) / 1000 : 0; s.smoothT = now;
+  const dt = s.smooth ? Math.min(0.05, Math.max(0, rawDt)) : rawDt;
   const hMoved = stepHandBase(s, dt);
   const k = reduced() ? 0.5 : 1, opts = {sens: s.sens * k, invert: s.invert}, head = !!(s.pose && s.ref);
   const goal = s.mode === "orbit" ? (head && s.ctrl !== "hand" ? orbitMap(s.pose, s.ref, opts) : {yaw: 0, pitch: 0, zoom: 1})
     : (head ? windowMap(s.pose, s.ref, opts) : {ex: 0, ey: 0, ez: 1});
-  const st = stepToward(s.smooth, goal, dt, {tau: reduced() ? 0.02 : 0.045, snap: s.mode === "orbit" ? 0.04 : 0.0015});
+  const st = stepToward(s.smooth, goal, dt, {tau: reduced() ? 0.025 : 0.05, snap: s.mode === "orbit" ? 0.04 : 0.0015});
   s.smooth = st.val; drawPose(s, st.val);
   if ((st.moved || hMoved) && !s.raf && typeof requestAnimationFrame === "function") {
     const tick = () => { s.raf = 0; if (S === s && !s.starting && (s.ctrl !== "hand" || s.mode === "window" || s.handRem)) apply(s); };
@@ -384,22 +414,24 @@ function ui(s) {
   const g = s.guide = el(`<div class="v3d-hp v3d-hg" role="note" aria-label="Hands-free gestures" hidden><ul>${(tilt ? TILT_GUIDE : GUIDE).map(([i, a, b]) =>
     `<li><span aria-hidden="true">${i}</span><b>${a}:</b> ${b}</li>`).join("")}</ul><p>${PRIVACY}</p></div>`);
   const o = s.opts = el(`<div class="v3d-hp v3d-ho" role="group" aria-label="Hands-free options" hidden>
-    <div class="hc-row"><label for="hc-sens">sensitivity</label><input id="hc-sens" type="range" min="0.25" max="3" step="0.05" value="1" data-tip="How strongly ${tilt ? "tilt" : "motion"} moves the view"><output>1.0</output></div>
-    <div class="hc-checks"><label><input type="checkbox" data-c="window" data-tip="The screen becomes a window onto the galaxy">window</label><label><input type="checkbox" data-c="invert" data-tip="Reverse the direction">invert</label>${tilt ? "" : `<label><input type="checkbox" data-c="hands"${s.T.hands ? " checked" : ""} data-tip="Track hand gestures too; uncheck for head only">hands</label><label><input type="checkbox" data-c="preview" checked data-tip="Show the small camera preview">preview</label>`}</div></div>`);
+    <div class="hc-row"><label for="hc-sens">Sensitivity</label><input id="hc-sens" type="range" min="0.25" max="3" step="0.05" value="1" data-tooltip="How strongly ${tilt ? "tilt" : "motion"} moves the view"><output>1.0x</output></div>
+    <div class="hc-checks"><label><input type="checkbox" data-c="window" data-tooltip="The screen becomes a window onto the galaxy">Window</label><label><input type="checkbox" data-c="invert" data-tooltip="Reverse the direction">Invert</label>${tilt ? "" : `<label><input type="checkbox" data-c="hands"${s.T.hands ? " checked" : ""} data-tooltip="Track hand gestures too; uncheck for head only">Hands</label><label><input type="checkbox" data-c="preview" checked data-tooltip="Show the small camera preview">Preview</label>`}</div></div>`);
   o.querySelector('[data-c="window"]').addEventListener("change", ev => { const m = ev.target.checked ? "window" : "orbit"; if (s.mode === m) return;
-    restoreProj(s); s.mode = m; s.base = null; s.set = null; s.last = null; s.smooth = null; if (s.pose) s.ref = {...s.ref, ...pick(s.pose)}; });
-  const sens = o.querySelector("#hc-sens"), syncSens = () => { s.sens = +sens.value; sens.nextElementSibling.textContent = s.sens.toFixed(1);
+    restoreProj(s); s.mode = m; s.base = null; s.set = null; s.last = null; s.smooth = null; if (s.pose) s.ref = {...s.ref, ...pick(s.pose)}; emitState(); });
+  const sens = o.querySelector("#hc-sens"), syncSens = () => { s.sens = +sens.value; sens.nextElementSibling.textContent = s.sens.toFixed(1) + "x";
     const a = +sens.min || 0, b = +sens.max || 100; sens.style.setProperty("--pc", (b > a ? Math.min(100, Math.max(0, (s.sens - a) / (b - a) * 100)) : 0).toFixed(2) + "%"); };
-  syncSens(); sens.addEventListener("input", () => { syncSens(); s.last = null; });
-  o.querySelector('[data-c="invert"]').addEventListener("change", ev => { s.invert = ev.target.checked; s.last = null; });
-  o.querySelector('[data-c="hands"]')?.addEventListener("change", ev => setHands(s, ev.target.checked));
-  o.querySelector('[data-c="preview"]')?.addEventListener("change", ev => { s.preview = ev.target.checked; if (s.video) s.video.hidden = !s.preview; });
-  const qb = ind.querySelector(".hc-q"), ob = ind.querySelector(".hc-o");
-  /* one panel at a time in the slot above the pill */
+  s.syncSens = syncSens;
+  syncSens(); sens.addEventListener("input", () => { syncSens(); s.last = null; emitState(); });
+  o.querySelector('[data-c="invert"]').addEventListener("change", ev => { s.invert = ev.target.checked; s.last = null; emitState(); });
+  o.querySelector('[data-c="hands"]')?.addEventListener("change", ev => { setHands(s, ev.target.checked); emitState(); });
+  o.querySelector('[data-c="preview"]')?.addEventListener("change", ev => { s.preview = ev.target.checked; if (s.video) s.video.hidden = !s.preview; emitState(); });
+  const qb = ind.querySelector(".hc-q"), ob = ind.querySelector(".hc-o"), xb = ind.querySelector(".hc-x");
+  /* one panel at a time in the slot below the pill */
   const show = which => { clearTimeout(s.guideT); g.hidden = which !== "guide"; o.hidden = which !== "opts";
     qb.setAttribute("aria-expanded", String(which === "guide")); ob.setAttribute("aria-expanded", String(which === "opts")); V.el.classList.toggle("hc-panel", !!which); };
   qb.addEventListener("click", () => show(g.hidden ? "guide" : null));
   ob.addEventListener("click", () => show(o.hidden ? "opts" : null));
+  xb?.addEventListener("click", () => stop());
   V.el.append(g, o);
   show("guide"); s.guideT = setTimeout(() => { if (!g.hidden) show(null); }, GUIDE_MS);
 }
@@ -432,7 +464,54 @@ export function stop(msg = "") {
   restoreProj(s); release(s);
   s.btn.setAttribute("aria-pressed", "false");
   if (msg && s.btn.isConnected) flash(s.viewer, msg);
+  else emitState({ active: false, error: msg || null, status: msg || "" });
   s.viewer.controls.dispatchEvent({type: "change"});
+}
+
+/** Update live hands-free parameters from external host UI (e.g. desktop Studio control card). */
+export function configure(opts = {}) {
+  const s = S; if (!s || !opts || typeof opts !== "object") return false;
+  if (Number.isFinite(Number(opts.sensitivity))) {
+    const clamped = Math.min(3, Math.max(0.25, Number(opts.sensitivity)));
+    const sensEl = s.opts?.querySelector("#hc-sens");
+    if (sensEl) { sensEl.value = String(clamped); s.syncSens?.(); }
+    else s.sens = clamped;
+    s.last = null;
+  }
+  if (opts.mode === "window" || opts.mode === "orbit") {
+    if (s.mode !== opts.mode) {
+      restoreProj(s); s.mode = opts.mode; s.base = null; s.set = null; s.last = null; s.smooth = null;
+      if (s.pose) s.ref = {...s.ref, ...pick(s.pose)};
+      const cb = s.opts?.querySelector('[data-c="window"]'); if (cb) cb.checked = opts.mode === "window";
+    }
+  }
+  if (typeof opts.invert === "boolean") {
+    s.invert = opts.invert; s.last = null;
+    const cb = s.opts?.querySelector('[data-c="invert"]'); if (cb) cb.checked = opts.invert;
+  }
+  if (typeof opts.hands === "boolean" && !s.tilt) {
+    setHands(s, opts.hands);
+  }
+  if (typeof opts.preview === "boolean") {
+    s.preview = opts.preview;
+    if (s.video) s.video.hidden = !s.preview;
+    const cb = s.opts?.querySelector('[data-c="preview"]'); if (cb) cb.checked = opts.preview;
+  }
+  emitState();
+  return true;
+}
+
+/** Re-center neutral head pose and camera reference. */
+export function recenter() {
+  const s = S; if (!s) return false;
+  recentre(s);
+  say(s.box, s.tilt ? MSG.tiltCentre : MSG.centre);
+  emitState();
+  return true;
+}
+
+if (typeof window !== "undefined") {
+  window.__cgsHeadCtl = { toggle, stop, configure, recenter, state };
 }
 
 /** Test and debug view of the live session. */

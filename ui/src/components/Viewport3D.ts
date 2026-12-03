@@ -1,4 +1,9 @@
 import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
+import {
+  HandsFreeBridgeController,
+  type HandsFreeConfig,
+  type IncomingHandsFreeMessage,
+} from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
@@ -505,6 +510,7 @@ export class Viewport3D {
   private renderStudioPanel: RenderStudioPanel | null = null;
   private renderStudioPlaceholderEl: HTMLElement | null = null;
   private renderStudioLoading: Promise<RenderStudioPanel | null> | null = null;
+  private handsFreeBridge: HandsFreeBridgeController;
   private destroyed = false;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
@@ -572,6 +578,16 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
+
+    this.handsFreeBridge = new HandsFreeBridgeController({
+      postMessage: (msg) => this.post(msg),
+      onActiveChange: (active) => {
+        if (store.get().handsFree !== active) {
+          store.patch({ handsFree: active });
+        }
+      },
+    });
+    this.handsFreeBridge.mount(this.el);
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
@@ -1491,6 +1507,7 @@ export class Viewport3D {
         window.dispatchEvent(new CustomEvent('cgs:local-res-changed', { detail: { n: nextN } }));
       }
     } else if (msg.type === 'cgs-handsfree-state') {
+      this.handsFreeBridge.handleIncomingState(msg as IncomingHandsFreeMessage);
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
@@ -1930,7 +1947,19 @@ export class Viewport3D {
   }
 
   toggleHandsFree(): void {
-    this.post({ type: 'cgs-toggle-handsfree' });
+    this.handsFreeBridge.toggle();
+  }
+
+  stopHandsFree(): void {
+    this.handsFreeBridge.stop();
+  }
+
+  recenterHandsFree(): void {
+    this.handsFreeBridge.recenter();
+  }
+
+  setHandsFreeConfig(config: Partial<HandsFreeConfig>): void {
+    this.handsFreeBridge.updateConfig(config);
   }
 
   exportSnapshotPng(): void {
@@ -2001,6 +2030,7 @@ export class Viewport3D {
     this.presetPillEl?.remove();
     this.presetPillEl = null;
     this.destroyed = true;
+    this.handsFreeBridge.dispose();
     this.renderStudioPlaceholderEl?.remove();
     this.renderStudioPlaceholderEl = null;
     this.renderStudioPanel?.dispose();

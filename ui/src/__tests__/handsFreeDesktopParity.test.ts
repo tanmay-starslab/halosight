@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  HANDS_FREE_SENS_DEFAULT,
+  HANDS_FREE_SENS_MAX,
+  HANDS_FREE_SENS_MIN,
+  HandsFreeBridgeController,
+  clampSensitivity,
+  createEmaDamper,
+  createOneEuroFilter,
+  mapHandsFreeError,
+  sensitivityToPercent,
+} from '../lib/handsFreeBridge';
+
+const UI_ROOT = process.cwd();
+const REPO_ROOT = resolve(UI_ROOT, '..');
+
+function readRepoFile(relPath: string): string {
+  return readFileSync(resolve(REPO_ROOT, relPath), 'utf8');
+}
+
+const EMOJI_RE =
+  /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F1E6}-\u{1F1FF}]/u;
+
+describe('Wave 88A Desktop Hands-Free Head & Hand Tracking Parity', () => {
+  describe('Smooth One-Euro & EMA camera damping (zero jitter / zero resume snap)', () => {
+    it('attenuates high-frequency jitter while converging cleanly on steady signal', () => {
+      const filt = createOneEuroFilter({ minCutoff: 0.9, beta: 0.012 });
+      const base = 15;
+      const outputs: number[] = [];
+      for (let i = 0; i < 40; i += 1) {
+        const noise = i % 2 === 0 ? 1.8 : -1.8;
+        outputs.push(filt.filter(base + noise, i * (1 / 30)));
+      }
+      const tail = outputs.slice(-10);
+      const spread = Math.max(...tail) - Math.min(...tail);
+      assert.ok(spread < 1.2, `expected jitter spread < 1.2 deg, got ${spread.toFixed(3)}`);
+      assert.ok(Math.abs(tail[tail.length - 1] - base) < 1.0);
+    });
+
+    it('clamps large dt gaps so camera orbit/zoom never snaps after a pause', () => {
+      const damper = createEmaDamper({ tauSec: 0.05, snapThreshold: 0.02, maxDtSec: 0.05 });
+      damper.step({ yaw: 0, pitch: 0, zoom: 1.0 }, 0);
+
+      // Simulate a 2-second pause followed by a sudden target jump
+      const first = damper.step({ yaw: 40, pitch: -20, zoom: 1.5 }, 2.0);
+      assert.equal(first.moved, true);
+      assert.ok(first.value.yaw > 10 && first.value.yaw < 30, `expected damped yaw, got ${first.value.yaw}`);
+      assert.ok(first.value.pitch < -5 && first.value.pitch > -15, `expected damped pitch, got ${first.value.pitch}`);
+      assert.ok(first.value.zoom > 1.1 && first.value.zoom < 1.4, `expected damped zoom, got ${first.value.zoom}`);
+
+      // Converges smoothly over subsequent 60fps frames
+      let cur = first;
+      for (let i = 0; i < 30; i += 1) {
+        cur = damper.step({ yaw: 40, pitch: -20, zoom: 1.5 }, 1 / 60);
+      }
+      assert.ok(Math.abs(cur.value.yaw - 40) < 0.05);
+      assert.ok(Math.abs(cur.value.pitch - -20) < 0.05);
+      assert.ok(Math.abs(cur.value.zoom - 1.5) < 0.01);
+    });
+
+    it('resets One-Euro filter and EMA damper cleanly', () => {
+      const filt = createOneEuroFilter();
+      assert.equal(filt.filter(25, 1.0), 25);
+      filt.reset();
+      assert.equal(filt.filter(-10, 0.5), -10);
+
+      const damper = createEmaDamper();
+      damper.step({ yaw: 30, pitch: 10, zoom: 1.2 }, 0);
+      damper.reset();
+      const after = damper.step({ yaw: 0, pitch: 0, zoom: 1.0 }, 0);
+      assert.deepEqual(after.value, { yaw: 0, pitch: 0, zoom: 1.0 });
+    });
+  });
+
+  describe('Sensitivity slider clamping & track percentage calculation', () => {
+    it('clamps values to [0.25, 3.0] and computes exact --pc fill percentages', () => {
+      assert.equal(clampSensitivity(0.05), HANDS_FREE_SENS_MIN);
+      assert.equal(clampSensitivity(9.5), HANDS_FREE_SENS_MAX);
+      assert.equal(clampSensitivity(Number.NaN), HANDS_FREE_SENS_DEFAULT);
+      assert.equal(clampSensitivity(1.35), 1.35);
+
+      assert.equal(sensitivityToPercent(HANDS_FREE_SENS_MIN), '0.00%');
+      assert.equal(sensitivityToPercent(HANDS_FREE_SENS_MAX), '100.00%');
+      assert.equal(sensitivityToPercent(1.0), '27.27%');
+    });
+  });
+
+  describe('Graceful permission and no-webcam fallback messages', () => {
+    it('maps camera errors to clear user-facing fallback guidance without emojis', () => {
+      const denied = mapHandsFreeError('NotAllowedError');
+      assert.match(denied, /permission denied/i);
+      assert.equal(EMOJI_RE.test(denied), false);
+
+      const nocam = mapHandsFreeError('NotFoundError');
+      assert.match(nocam, /no webcam detected/i);
+      assert.equal(EMOJI_RE.test(nocam), false);
+
+      const unsupported = mapHandsFreeError('Hands-Free unavailable in this browser context');
+      assert.match(unsupported, /unavailable/i);
+      assert.equal(EMOJI_RE.test(unsupported), false);
+    });
+  });
+
+  describe('HandsFreeBridgeController postMessage bridge & state transitions', () => {
+    it('bridges toggle, config, recenter, stop, and incoming iframe state cleanly', () => {
+      const posted: Array<Record<string, unknown>> = [];
+      const activeChanges: boolean[] = [];
+
+      const ctrl = new HandsFreeBridgeController({
+        postMessage: (msg) => posted.push(msg),
+        onActiveChange: (active) => activeChanges.push(active),
+      });
+
+      ctrl.toggle();
+      assert.deepEqual(posted[0], { type: 'cgs-toggle-handsfree' });
+
+      ctrl.handleIncomingState({
+        active: true,
+        starting: false,
+        ctrl: 'Head',
+        status: 'Look at the centre',
+        sensitivity: 1.0,
+        mode: 'orbit',
+        invert: false,
+        hands: true,
+        preview: true,
+      });
+      assert.equal(ctrl.getState().active, true);
+      assert.deepEqual(activeChanges, [true]);
+
+      ctrl.updateConfig({ sensitivity: 2.25, invert: true, mode: 'window' });
+      assert.deepEqual(posted[1], {
+        type: 'cgs-handsfree-config',
+        config: { sensitivity: 2.25, invert: true, mode: 'window' },
+      });
+      assert.equal(ctrl.getState().sensitivity, 2.25);
+      assert.equal(ctrl.getState().mode, 'window');
+      assert.equal(ctrl.getState().invert, true);
+
+      ctrl.recenter();
+      assert.deepEqual(posted[2], { type: 'cgs-handsfree-recenter' });
+
+      ctrl.stop();
+      assert.deepEqual(posted[3], { type: 'cgs-handsfree-stop' });
+      assert.equal(ctrl.getState().active, false);
+      assert.deepEqual(activeChanges, [true, false]);
+
+      ctrl.handleIncomingState({ active: false, error: 'NotFoundError' });
+      assert.equal(ctrl.getState().active, false);
+      assert.match(ctrl.getState().error ?? '', /no webcam detected/i);
+
+      ctrl.dismissError();
+      assert.equal(ctrl.getState().error, null);
+    });
+  });
+
+  describe('Desktop parity, Calm Graphite slider CSS, and strict UI invariants', () => {
+    it('keeps orphaned ui/src/engine/handsFree.ts deleted while bridging cleanly via handsFreeBridge.ts', () => {
+      assert.equal(
+        existsSync(resolve(UI_ROOT, 'src/engine/handsFree.ts')),
+        false,
+        'legacy orphaned ui/src/engine/handsFree.ts must remain deleted',
+      );
+      const vp = readRepoFile('ui/src/components/Viewport3D.ts');
+      assert.match(vp, /HandsFreeBridgeController/);
+      assert.match(vp, /cgs-handsfree-state/);
+      assert.match(vp, /iframe\.allow\s*=\s*'[^']*camera/);
+    });
+
+    it('enforces single tooltip engine (data-tooltip only, zero raw title=), zero dot separators, and zero emojis', () => {
+      const files = [
+        'ui/src/lib/handsFreeBridge.ts',
+        'portals/shared/js/headctl.js',
+        'portals/cgm/js/headctl.js',
+      ];
+      for (const rel of files) {
+        const src = readRepoFile(rel);
+        assert.equal(
+          /\btitle\s*=\s*["']/.test(src),
+          false,
+          `${rel} must not contain raw HTML title= attributes`,
+        );
+        assert.equal(
+          src.includes('\u00b7') || src.includes('\u2022'),
+          false,
+          `${rel} must not contain middle-dot or bullet separators`,
+        );
+        assert.equal(
+          EMOJI_RE.test(src),
+          false,
+          `${rel} must not contain emojis`,
+        );
+        assert.match(src, /data-tooltip=/, `${rel} must use data-tooltip for tooltips`);
+      }
+
+      const headerSrc = readRepoFile('ui/src/components/TopHeader.ts');
+      assert.match(headerSrc, /data-cmd="toggle-handsfree"[^>]*data-tooltip=/);
+    });
+
+    it('fixes the sensitivity slider blue-fill bug across studio.css, unified3d/index.html, and headctl.js', () => {
+      const studioCss = readRepoFile('ui/src/styles/studio.css');
+      assert.match(studioCss, /\.cgs-hf-card\s*\{/);
+      assert.match(studioCss, /\.cgs-hf-slider::-webkit-slider-runnable-track/);
+      assert.match(studioCss, /\.cgs-hf-slider::-webkit-slider-thumb/);
+      assert.match(studioCss, /\.cgs-hf-slider::-moz-range-progress/);
+
+      for (const rel of ['portals/shared/js/headctl.js', 'portals/cgm/js/headctl.js']) {
+        const src = readRepoFile(rel);
+        assert.equal(src.includes('#7db2f0'), false, `${rel} must not use legacy blue #7db2f0`);
+        assert.match(src, /\.v3d-ho input\[type=range\]::-webkit-slider-runnable-track/);
+        assert.match(src, /Math\.min\(0\.05,\s*Math\.max\(0,\s*rawDt\)\)/);
+        assert.match(src, /window\.__cgsHeadCtl/);
+      }
+
+      const unifiedHtml = readRepoFile('portals/unified3d/index.html');
+      assert.match(unifiedHtml, /#v3d-stage \.v3d-ho input\[type="range"\]::-webkit-slider-runnable-track/);
+      assert.match(unifiedHtml, /cgs-handsfree-config/);
+      assert.match(unifiedHtml, /cgs-handsfree-recenter/);
+      assert.match(unifiedHtml, /cgs-handsfree-stop/);
+      assert.match(unifiedHtml, /cgs:headctl-state/);
+    });
+  });
+});
