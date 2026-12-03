@@ -1273,4 +1273,68 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_wave108e_camels_batch64_golden_parity() {
+        let req = CamelsAnalyzeRequest {
+            omega_m: 0.28,
+            sigma_8: 0.84,
+            a_sn1: 1.6,
+            a_sn2: 1.25,
+            a_agn1: 2.1,
+            a_agn2: 0.85,
+            log10_m_halo: 12.8,
+            z: 0.65,
+            n_radial: 64,
+            n_k: 96,
+            ..Default::default()
+        };
+        let res = analyze_camels_suite(&req);
+        let p = &res.params;
+        let sh = SharedParamsContext::new(p);
+
+        for (idx, suite) in CamelsSuite::all().into_iter().enumerate() {
+            let cal = calibration_for(suite);
+            let ctx = SuiteEvalContext::from_shared(cal, &sh);
+            let s = &res.suites[idx];
+
+            for pt in &s.radial_profile {
+                let x = pt.r_over_r200;
+                let fb_ref = ctx.eval_baryon_retention(x);
+                assert!(
+                    (pt.f_b_over_fb_cosmic - fb_ref).abs() / fb_ref <= 1e-12,
+                    "suite {:?} fb parity drift at x={x}",
+                    suite
+                );
+                let (p200_ref, pkev_ref) = ctx.eval_pressure_profile(x, fb_ref);
+                assert!(
+                    (pt.p_th_over_p200 - p200_ref).abs() / p200_ref <= 1e-12,
+                    "suite {:?} p200 parity drift at x={x}",
+                    suite
+                );
+                assert!(
+                    (pt.p_th_kev_cm3 - pkev_ref).abs() / pkev_ref <= 1e-12,
+                    "suite {:?} pkev parity drift at x={x}",
+                    suite
+                );
+                let ovi_ref = (ctx.ovi_prefactor / (1.0 + (x / 0.82).powf(2.1)) * fb_ref.powf(0.85))
+                    .clamp(0.0, 0.99);
+                let mgii_ref = (ctx.mgii_prefactor / (1.0 + (x / 0.48).powf(2.4))
+                    * fb_ref.powf(0.95))
+                .clamp(0.0, 0.99);
+                assert!((pt.fc_ovi - ovi_ref).abs() <= 1e-12);
+                assert!((pt.fc_mgii - mgii_ref).abs() <= 1e-12);
+            }
+
+            for pk in &s.pk_suppression {
+                let ref_ratio = ctx.eval_pk_suppression(pk.k_hmpc);
+                assert!(
+                    (pk.pk_ratio - ref_ratio).abs() / ref_ratio <= 1e-12,
+                    "suite {:?} pk_ratio parity drift at k={}",
+                    suite,
+                    pk.k_hmpc
+                );
+            }
+        }
+    }
 }
