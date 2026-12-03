@@ -1,3 +1,4 @@
+import '../styles/starforge-gmc-modal.css';
 import { downloadBlob } from '../utils/binaryExport';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';

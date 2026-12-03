@@ -16,7 +16,8 @@ use crate::cosmology::{
     planck18_cosmic_age_gyr, planck18_luminosity_distance_mpc, planck18_redshift_from_cosmic_age,
 };
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
+use std::fmt::Write as _;
 
 /// Speed of light in km/s.
 const C_KMS: f64 = 299_792.458;
@@ -461,21 +462,83 @@ fn sfh_unnormalized(req: &BagpipesRunRequest, t_gyr: f64, t_obs_gyr: f64) -> f64
     }
 }
 
+const CALZETTI_K_22: f64 = 2.659 * (-1.857 + 1.040 / 2.20) + 4.05;
+
 /// Calzetti et al. (2000) attenuation curve k(lambda) = A(lambda) / E(B-V), with R_V = 4.05.
 pub fn calzetti_k_lambda(lambda_angstrom: f64) -> f64 {
     let lam_um = (lambda_angstrom * 1e-4).clamp(0.09, 5.0);
-    let rv = 4.05;
+    const RV: f64 = 4.05;
     if lam_um < 0.63 {
         let inv = 1.0 / lam_um;
-        let k = 2.659 * (-2.156 + 1.509 * inv - 0.198 * inv * inv + 0.011 * inv * inv * inv) + rv;
+        let k = 2.659 * (-2.156 + inv * (1.509 + inv * (-0.198 + 0.011 * inv))) + RV;
         k.max(0.0)
     } else if lam_um <= 2.20 {
-        let k = 2.659 * (-1.857 + 1.040 / lam_um) + rv;
+        let k = 2.659 * (-1.857 + 1.040 / lam_um) + RV;
         k.max(0.0)
     } else {
         // Smooth power-law extrapolation into MIR
-        let k_22 = 2.659 * (-1.857 + 1.040 / 2.20) + rv;
-        (k_22 * (2.20 / lam_um).powf(1.7)).max(0.0)
+        (CALZETTI_K_22 * (2.20 / lam_um).powf(1.7)).max(0.0)
+    }
+}
+
+/// Precomputed wavelength-independent dust attenuation cache for Calzetti (2000) / Salim (2018).
+#[derive(Debug, Clone, Copy)]
+struct DustAttenuationCache {
+    law: BagpipesDustLaw,
+    salim_delta: f64,
+    salim_bump: f64,
+    inv_rv_eff: f64,
+}
+
+impl DustAttenuationCache {
+    #[inline]
+    fn new(law: BagpipesDustLaw, salim_delta: f64, salim_bump: f64) -> Self {
+        const RV_CALZ: f64 = 4.05;
+        let inv_rv_eff = match law {
+            BagpipesDustLaw::Calzetti => 1.0 / RV_CALZ,
+            BagpipesDustLaw::Salim => {
+                let rv_eff = (RV_CALZ
+                    / ((RV_CALZ + 1.0) * (0.44 / 0.55_f64).powf(salim_delta) - RV_CALZ))
+                    .clamp(1.8, 7.5);
+                1.0 / rv_eff
+            }
+        };
+        Self {
+            law,
+            salim_delta,
+            salim_bump,
+            inv_rv_eff,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, lambda_angstrom: f64) -> f64 {
+        const INV_RV_CALZ: f64 = 1.0 / 4.05;
+        let k_calz = calzetti_k_lambda(lambda_angstrom);
+        match self.law {
+            BagpipesDustLaw::Calzetti => (k_calz * INV_RV_CALZ).max(0.0),
+            BagpipesDustLaw::Salim => {
+                let lam_um = (lambda_angstrom * 1e-4).clamp(0.09, 5.0);
+                // Drude profile for 2175 A UV bump (Salim+18 Eq. 9)
+                let drude = if self.salim_bump != 0.0 {
+                    const LAM0_SQ: f64 = 0.2175 * 0.2175;
+                    const GAMMA_SQ: f64 = 0.035 * 0.035;
+                    let lam2 = lam_um * lam_um;
+                    let num = lam2 * GAMMA_SQ;
+                    let diff = lam2 - LAM0_SQ;
+                    let den = diff * diff + num;
+                    self.salim_bump * (num / den.max(1e-12))
+                } else {
+                    0.0
+                };
+                let slope = if self.salim_delta != 0.0 {
+                    (lam_um * (1.0 / 0.55)).powf(self.salim_delta)
+                } else {
+                    1.0
+                };
+                ((k_calz * INV_RV_CALZ) * slope + drude * self.inv_rv_eff).max(0.0)
+            }
+        }
     }
 }
 
@@ -486,51 +549,70 @@ pub fn dust_attenuation_ratio(
     salim_delta: f64,
     salim_bump: f64,
 ) -> f64 {
-    let rv_calz = 4.05;
-    let k_calz = calzetti_k_lambda(lambda_angstrom);
-    match law {
-        BagpipesDustLaw::Calzetti => (k_calz / rv_calz).max(0.0),
-        BagpipesDustLaw::Salim => {
-            let lam_um = (lambda_angstrom * 1e-4).clamp(0.09, 5.0);
-            // Drude profile for 2175 A UV bump (Salim+18 Eq. 9)
-            let lam0 = 0.2175;
-            let gamma = 0.035;
-            let num = lam_um * lam_um * gamma * gamma;
-            let den = (lam_um * lam_um - lam0 * lam0).powi(2) + num;
-            let drude = salim_bump * (num / den.max(1e-12));
-            // Effective R_V scales with delta (Salim+18 Eq. 5, with k_Calz(B) = R_V,Calz + 1)
-            let rv_eff = (rv_calz
-                / ((rv_calz + 1.0) * (0.44 / 0.55_f64).powf(salim_delta) - rv_calz))
-                .clamp(1.8, 7.5);
-            // Salim+18 Eq. 8: k_Salim(lam) = k_Calz(lam) * (rv_eff / rv_calz) * (lam / 0.55)^delta + D(lam),
-            // so A(lam) / A_V = k_Salim / rv_eff = (k_Calz / rv_calz) * (lam / 0.55)^delta + D(lam) / rv_eff.
-            ((k_calz / rv_calz) * (lam_um / 0.55).powf(salim_delta) + drude / rv_eff).max(0.0)
+    DustAttenuationCache::new(law, salim_delta, salim_bump).eval(lambda_angstrom)
+}
+
+/// Precomputed redshift-dependent Madau (1995) IGM transmission cache.
+#[derive(Debug, Clone, Copy)]
+struct IgmTransmissionCache {
+    active: bool,
+    zp1_346_lya: f64,
+    zp1_346_lyb: f64,
+    zp1_346_lyg: f64,
+    zp1_3_lc: f64,
+}
+
+impl IgmTransmissionCache {
+    #[inline]
+    fn new(z: f64) -> Self {
+        if z <= 0.05 {
+            return Self {
+                active: false,
+                zp1_346_lya: 0.0,
+                zp1_346_lyb: 0.0,
+                zp1_346_lyg: 0.0,
+                zp1_3_lc: 0.0,
+            };
         }
+        let zp1 = 1.0 + z;
+        let zp1_346 = zp1.powf(3.46);
+        let zp1_3 = zp1 * zp1 * zp1;
+        Self {
+            active: true,
+            zp1_346_lya: 0.0036 * zp1_346 / 1215.67_f64.powf(3.46),
+            zp1_346_lyb: 0.0017 * zp1_346 / 1025.72_f64.powf(3.46),
+            zp1_346_lyg: 0.0012 * zp1_346 / 972.54_f64.powf(3.46),
+            zp1_3_lc: 0.25 * zp1_3,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, lambda_rest_a: f64) -> f64 {
+        if !self.active || lambda_rest_a >= 1215.67 {
+            return 1.0;
+        }
+        let lam_346 = lambda_rest_a.powf(3.46);
+        let mut tau = self.zp1_346_lya * lam_346;
+        if lambda_rest_a < 1025.72 {
+            tau += self.zp1_346_lyb * lam_346;
+        }
+        if lambda_rest_a < 972.54 {
+            tau += self.zp1_346_lyg * lam_346;
+        }
+        if lambda_rest_a < 911.8 {
+            let r = lambda_rest_a * (1.0 / 911.8);
+            let r3 = r * r * r;
+            let tau_lc = self.zp1_3_lc * r3 * (1.0 - r * r.sqrt()).max(0.0);
+            tau += tau_lc;
+        }
+        (-tau.min(40.0)).exp()
     }
 }
 
 /// Madau (1995) IGM transmission factor at rest-frame wavelength lambda_rest (Angstrom) and redshift z.
+#[cfg(test)]
 fn igm_transmission(lambda_rest_a: f64, z: f64) -> f64 {
-    if z <= 0.05 || lambda_rest_a >= 1215.67 {
-        return 1.0;
-    }
-    let zp1 = 1.0 + z;
-    // Lyman-alpha + Lyman-beta + Lyman-gamma forest optical depth
-    let mut tau = 0.0036 * (zp1 * lambda_rest_a / 1215.67).powf(3.46);
-    if lambda_rest_a < 1025.72 {
-        tau += 0.0017 * (zp1 * lambda_rest_a / 1025.72).powf(3.46);
-    }
-    if lambda_rest_a < 972.54 {
-        tau += 0.0012 * (zp1 * lambda_rest_a / 972.54).powf(3.46);
-    }
-    if lambda_rest_a < 911.8 {
-        // Lyman continuum absorption added smoothly on top of Lyman-series forest
-        let tau_lc = 0.25
-            * (zp1 * lambda_rest_a / 911.8).powf(3.0)
-            * (1.0 - (lambda_rest_a / 911.8).powf(1.5)).max(0.0);
-        tau += tau_lc;
-    }
-    (-tau.min(40.0)).exp()
+    IgmTransmissionCache::new(z).eval(lambda_rest_a)
 }
 
 /// Stellar mass return fraction R(age_gyr) for a Chabrier (2003) IMF.
@@ -538,97 +620,217 @@ fn chabrier_return_fraction(age_gyr: f64) -> f64 {
     if age_gyr <= 0.003 {
         return 0.0;
     }
-    let x = (age_gyr / 0.003).ln();
+    let x = (age_gyr * (1.0 / 0.003)).ln();
     (0.05 * x.powf(0.85)).clamp(0.0, 0.45)
 }
 
-/// Analytic SSP specific luminosity L_lambda (L_sun / A per M_sun formed) for age (Gyr) and Z/Z_sun.
-fn ssp_l_lambda_per_msun(lambda_a: f64, age_gyr: f64, z_zsun: f64) -> f64 {
-    let age = age_gyr.max(0.001);
-    let log_age = age.log10(); // -3 .. +1.1
-    let log_z = z_zsun.clamp(0.02, 2.5).log10();
-
-    // Effective temperature evolves from ~32,000 K (1 Myr) to ~4,200 K (10 Gyr), shifted cooler at higher Z
-    let t_hot = (34000.0 * (age / 0.002).powf(-0.32)).clamp(5200.0, 42000.0);
-    let t_cool = (5800.0 * (age / 0.3).powf(-0.11) * (1.0 - 0.08 * log_z)).clamp(3300.0, 7200.0);
-    let w_hot = (-age / 0.045).exp();
-
-    // Normalized Planck-like shapes
-    let planck = |lam_a: f64, temp_k: f64| -> f64 {
-        let x = 1.438_776_9e8 / (lam_a * temp_k);
-        if x > 200.0 {
-            return 0.0;
-        }
-        let lam_um = lam_a * 1e-4;
-        (1.0 / (lam_um.powi(5) * x.exp_m1().max(1e-30))) / temp_k.powi(4)
-    };
-
-    // Total bolometric M/L evolution: young populations are ~1000x brighter per M_sun than old ones
-    let l_bol_per_msun = 2.4 * (age / 1.0).powf(-0.88) * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
-
-    let shape_hot = planck(lambda_a, t_hot) * 1.15e12;
-    let shape_cool = planck(lambda_a, t_cool) * 1.15e12;
-    let mut f = l_bol_per_msun * (w_hot * shape_hot + (1.0 - w_hot) * shape_cool);
-
-    // Lyman limit break at 912 A
-    if lambda_a < 912.0 {
-        f *= 0.04 * (age / 0.005).powf(-0.8).min(1.0);
-    }
-
-    // Balmer / 4000 A break (stronger for older & more metal-rich stars)
-    let break_amp = (0.12 + 0.58 * ((log_age + 2.0) / 3.0).clamp(0.0, 1.0) + 0.12 * log_z).clamp(0.05, 0.82);
-    let sigmoid_4000 = 1.0 / (1.0 + (-(lambda_a - 3960.0) / 95.0).exp());
-    f *= (1.0 - break_amp) + break_amp * sigmoid_4000;
-
-    // Stellar absorption features (rest-frame)
-    let abs_dip = |center: f64, width: f64, depth: f64| -> f64 {
-        let d = (lambda_a - center) / width;
-        1.0 - depth * (-0.5 * d * d).exp()
-    };
-
-    // Balmer absorption (peaks in A-stars around 0.3-0.8 Gyr, key for post-starburst E+A galaxies)
-    let a_star_weight = (-(log_age + 0.35).powi(2) / (2.0 * 0.45 * 0.45)).exp();
-    let balmer_depth = 0.08 + 0.34 * a_star_weight;
-    f *= abs_dip(4101.7, 14.0, balmer_depth); // H-delta
-    f *= abs_dip(4340.5, 14.0, balmer_depth * 0.92); // H-gamma
-    f *= abs_dip(4861.3, 15.0, balmer_depth * 0.85); // H-beta
-
-    // Metal absorption (grows with age and Z)
-    let old_z_weight = (((log_age + 1.0) / 2.0).clamp(0.0, 1.0)) * (1.0 + 0.45 * log_z).clamp(0.3, 1.5);
-    f *= abs_dip(3933.7, 11.0, (0.38 * old_z_weight).min(0.65)); // Ca II K
-    f *= abs_dip(3968.5, 11.0, (0.35 * old_z_weight).min(0.60)); // Ca II H
-    f *= abs_dip(4304.0, 15.0, (0.24 * old_z_weight).min(0.45)); // G-band
-    f *= abs_dip(5175.0, 16.0, (0.22 * old_z_weight).min(0.42)); // Mg b
-    f *= abs_dip(5893.0, 14.0, (0.18 * old_z_weight).min(0.35)); // Na D
-
-    f.max(0.0)
+/// Precomputed wavelength-only features for `ssp_l_lambda_per_msun` (independent of age and Z).
+struct SspWaveSample {
+    below_lyman: bool,
+    hc_over_k_lam: f64,
+    inv_lam_um5: f64,
+    sigmoid_4000: f64,
+    g_hdelta: f64,
+    g_hgamma: f64,
+    g_hbeta: f64,
+    g_cak: f64,
+    g_cah: f64,
+    g_gband: f64,
+    g_mgb: f64,
+    g_nad: f64,
 }
 
-/// Convolve a spectrum on a wavelength grid with a Gaussian velocity dispersion sigma_v (km/s).
-fn convolve_velocity_dispersion(lambda_a: &[f64], flux: &[f64], sigma_v_kms: f64) -> Vec<f64> {
+impl SspWaveSample {
+    #[inline]
+    fn new(lambda_a: f64) -> Self {
+        #[inline]
+        fn gauss(lam: f64, center: f64, inv_width: f64) -> f64 {
+            let d = (lam - center) * inv_width;
+            if d.abs() > 9.0 {
+                0.0
+            } else {
+                (-0.5 * d * d).exp()
+            }
+        }
+        let lam_um = lambda_a * 1e-4;
+        let lam_um2 = lam_um * lam_um;
+        Self {
+            below_lyman: lambda_a < 912.0,
+            hc_over_k_lam: 1.438_776_9e8 / lambda_a,
+            inv_lam_um5: 1.0 / (lam_um2 * lam_um2 * lam_um),
+            sigmoid_4000: 1.0 / (1.0 + (-(lambda_a - 3960.0) * (1.0 / 95.0)).exp()),
+            g_hdelta: gauss(lambda_a, 4101.7, 1.0 / 14.0),
+            g_hgamma: gauss(lambda_a, 4340.5, 1.0 / 14.0),
+            g_hbeta: gauss(lambda_a, 4861.3, 1.0 / 15.0),
+            g_cak: gauss(lambda_a, 3933.7, 1.0 / 11.0),
+            g_cah: gauss(lambda_a, 3968.5, 1.0 / 11.0),
+            g_gband: gauss(lambda_a, 4304.0, 1.0 / 15.0),
+            g_mgb: gauss(lambda_a, 5175.0, 1.0 / 16.0),
+            g_nad: gauss(lambda_a, 5893.0, 1.0 / 14.0),
+        }
+    }
+}
+
+/// Precomputed age- and metallicity-dependent SSP parameters hoisted outside the wavelength loop.
+struct SspAgeParams {
+    inv_t_hot: f64,
+    inv_t_cool: f64,
+    hot_scale: f64,
+    cool_scale: f64,
+    lyman_scale: f64,
+    one_minus_break: f64,
+    break_amp: f64,
+    d_hdelta: f64,
+    d_hgamma: f64,
+    d_hbeta: f64,
+    d_cak: f64,
+    d_cah: f64,
+    d_gband: f64,
+    d_mgb: f64,
+    d_nad: f64,
+}
+
+impl SspAgeParams {
+    #[inline]
+    fn new(age_gyr: f64, log_z: f64) -> Self {
+        let age = age_gyr.max(0.001);
+        let log_age = age.log10();
+
+        let t_hot = (34000.0 * (age * 500.0).powf(-0.32)).clamp(5200.0, 42000.0);
+        let t_cool = (5800.0 * (age * (1.0 / 0.3)).powf(-0.11) * (1.0 - 0.08 * log_z)).clamp(3300.0, 7200.0);
+        let w_hot = (-age * (1.0 / 0.045)).exp();
+
+        let l_bol_per_msun = 2.4 * age.powf(-0.88) * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
+        let t_hot2 = t_hot * t_hot;
+        let t_cool2 = t_cool * t_cool;
+        let hot_scale = l_bol_per_msun * w_hot * (1.15e12 / (t_hot2 * t_hot2));
+        let cool_scale = l_bol_per_msun * (1.0 - w_hot) * (1.15e12 / (t_cool2 * t_cool2));
+
+        let lyman_scale = 0.04 * (age * 200.0).powf(-0.8).min(1.0);
+        let break_amp = (0.12 + 0.58 * ((log_age + 2.0) * (1.0 / 3.0)).clamp(0.0, 1.0) + 0.12 * log_z)
+            .clamp(0.05, 0.82);
+
+        let a_arg = log_age + 0.35;
+        let a_star_weight = (-(a_arg * a_arg) * (1.0 / (2.0 * 0.45 * 0.45))).exp();
+        let balmer_depth = 0.08 + 0.34 * a_star_weight;
+
+        let old_z_weight = (((log_age + 1.0) * 0.5).clamp(0.0, 1.0)) * (1.0 + 0.45 * log_z).clamp(0.3, 1.5);
+
+        Self {
+            inv_t_hot: 1.0 / t_hot,
+            inv_t_cool: 1.0 / t_cool,
+            hot_scale,
+            cool_scale,
+            lyman_scale,
+            one_minus_break: 1.0 - break_amp,
+            break_amp,
+            d_hdelta: balmer_depth,
+            d_hgamma: balmer_depth * 0.92,
+            d_hbeta: balmer_depth * 0.85,
+            d_cak: (0.38 * old_z_weight).min(0.65),
+            d_cah: (0.35 * old_z_weight).min(0.60),
+            d_gband: (0.24 * old_z_weight).min(0.45),
+            d_mgb: (0.22 * old_z_weight).min(0.42),
+            d_nad: (0.18 * old_z_weight).min(0.35),
+        }
+    }
+
+    #[inline]
+    fn eval(&self, w: &SspWaveSample) -> f64 {
+        let x_hot = w.hc_over_k_lam * self.inv_t_hot;
+        let p_hot = if x_hot > 200.0 {
+            0.0
+        } else {
+            self.hot_scale / x_hot.exp_m1().max(1e-30)
+        };
+        let x_cool = w.hc_over_k_lam * self.inv_t_cool;
+        let p_cool = if x_cool > 200.0 {
+            0.0
+        } else {
+            self.cool_scale / x_cool.exp_m1().max(1e-30)
+        };
+        let mut f = (p_hot + p_cool) * w.inv_lam_um5;
+        if w.below_lyman {
+            f *= self.lyman_scale;
+        }
+        f *= self.one_minus_break + self.break_amp * w.sigmoid_4000;
+        f *= (1.0 - self.d_hdelta * w.g_hdelta)
+            * (1.0 - self.d_hgamma * w.g_hgamma)
+            * (1.0 - self.d_hbeta * w.g_hbeta)
+            * (1.0 - self.d_cak * w.g_cak)
+            * (1.0 - self.d_cah * w.g_cah)
+            * (1.0 - self.d_gband * w.g_gband)
+            * (1.0 - self.d_mgb * w.g_mgb)
+            * (1.0 - self.d_nad * w.g_nad);
+        f.max(0.0)
+    }
+}
+
+/// Analytic SSP specific luminosity L_lambda (L_sun / A per M_sun formed) for age (Gyr) and Z/Z_sun.
+#[cfg(test)]
+fn ssp_l_lambda_per_msun(lambda_a: f64, age_gyr: f64, z_zsun: f64) -> f64 {
+    let log_z = z_zsun.clamp(0.02, 2.5).log10();
+    let params = SspAgeParams::new(age_gyr, log_z);
+    let sample = SspWaveSample::new(lambda_a);
+    params.eval(&sample)
+}
+
+/// Convolve two spectra on a sorted wavelength grid with a shared Gaussian velocity dispersion
+/// `sigma_v_kms` using a two-pointer sliding window (eliminating O(N^2) scanning and 2x exp work).
+fn convolve_velocity_dispersion_pair(
+    lambda_a: &[f64],
+    flux_a: &[f64],
+    flux_b: &[f64],
+    sigma_v_kms: f64,
+) -> (Vec<f64>, Vec<f64>) {
     let n = lambda_a.len();
     if n < 3 || sigma_v_kms <= 1.0 {
-        return flux.to_vec();
+        return (flux_a.to_vec(), flux_b.to_vec());
     }
-    let mut out = vec![0.0; n];
+    let mut out_a = vec![0.0; n];
+    let mut out_b = vec![0.0; n];
+    let frac = sigma_v_kms / C_KMS;
+    let mut lo = 0usize;
+    let mut hi = 0usize;
+
     for i in 0..n {
         let lam0 = lambda_a[i];
-        let sigma_lam = lam0 * (sigma_v_kms / C_KMS);
+        let sigma_lam = lam0 * frac;
+        let inv_sigma_lam = 1.0 / sigma_lam;
         let cutoff = 3.5 * sigma_lam;
-        let mut num = 0.0;
+        let min_lam = lam0 - cutoff;
+        let max_lam = lam0 + cutoff;
+
+        while lo < n && lambda_a[lo] < min_lam {
+            lo += 1;
+        }
+        if hi < lo {
+            hi = lo;
+        }
+        while hi < n && lambda_a[hi] <= max_lam {
+            hi += 1;
+        }
+
+        let mut num_a = 0.0;
+        let mut num_b = 0.0;
         let mut den = 0.0;
-        for j in 0..n {
-            let dlam = lambda_a[j] - lam0;
-            if dlam.abs() > cutoff {
-                continue;
-            }
-            let w = (-0.5 * (dlam / sigma_lam).powi(2)).exp();
-            num += w * flux[j];
+        for j in lo..hi {
+            let z = (lambda_a[j] - lam0) * inv_sigma_lam;
+            let w = (-0.5 * z * z).exp();
+            num_a += w * flux_a[j];
+            num_b += w * flux_b[j];
             den += w;
         }
-        out[i] = if den > 0.0 { num / den } else { flux[i] };
+        if den > 0.0 {
+            let inv_den = 1.0 / den;
+            out_a[i] = num_a * inv_den;
+            out_b[i] = num_b * inv_den;
+        } else {
+            out_a[i] = flux_a[i];
+            out_b[i] = flux_b[i];
+        }
     }
-    out
+    (out_a, out_b)
 }
 
 /// Deterministic SplitMix64 PRNG for reproducible mock observations & posterior sampling.
@@ -693,162 +895,125 @@ fn ujy_to_ab_mag(f_ujy: f64) -> f64 {
 
 /// Generate a canonical, runnable `run_bagpipes.py` script matching the studio configuration.
 pub fn generate_bagpipes_python_script(req: &BagpipesRunRequest) -> String {
-    let sfh_block = match req.sfh_kind {
-        BagpipesSfhKind::DoublePowerLaw => format!(
-            r#"dblplaw = {{
-    "tau": (0.1, {t_obs:.3}),          # Peak cosmic time [Gyr] (model: {tau:.3})
-    "alpha": (0.1, 100.0),             # Falling slope (model: {alpha:.2})
-    "beta": (0.1, 100.0),              # Rising slope (model: {beta:.2})
-    "alpha_prior": "log_10",
-    "beta_prior": "log_10",
-    "massformed": (7.0, 12.5),         # log10(M_formed / M_sun) (model: {mass:.2})
-    "metallicity": (0.02, 2.5),        # Z / Z_sun (model: {z_met:.2})
-    "metallicity_prior": "log_10",
-}}
-fit_instructions["dblplaw"] = dblplaw"#,
-            t_obs = cosmic_age_gyr(req.redshift),
-            tau = req.tau_gyr,
-            alpha = req.alpha,
-            beta = req.beta,
-            mass = req.log10_mass_formed,
-            z_met = req.metallicity_zsun,
-        ),
-        BagpipesSfhKind::DelayedTau => format!(
-            r#"delayed = {{
-    "age": (0.05, {t_obs:.3}),         # Age since SF onset [Gyr] (model: {age:.3})
-    "tau": (0.05, 10.0),               # e-folding timescale [Gyr] (model: {tau:.3})
-    "massformed": (7.0, 12.5),         # log10(M_formed / M_sun) (model: {mass:.2})
-    "metallicity": (0.02, 2.5),        # Z / Z_sun (model: {z_met:.2})
-    "metallicity_prior": "log_10",
-}}
-fit_instructions["delayed"] = delayed"#,
-            t_obs = cosmic_age_gyr(req.redshift),
-            age = req.age_gyr,
-            tau = req.tau_gyr,
-            mass = req.log10_mass_formed,
-            z_met = req.metallicity_zsun,
-        ),
-    };
+    generate_bagpipes_python_script_with_age(req, cosmic_age_gyr(req.redshift))
+}
 
-    let dust_block = match req.dust_law {
-        BagpipesDustLaw::Calzetti => format!(
-            r#"dust = {{
-    "type": "Calzetti",
-    "Av": (0.0, 4.0),                  # V-band attenuation [mag] (model: {av:.2})
-    "eta": {eta:.2},                   # Birth-cloud dust multiplier (< 10 Myr)
-}}"#,
-            av = req.av_mag,
-            eta = req.dust_eta,
-        ),
-        BagpipesDustLaw::Salim => format!(
-            r#"dust = {{
-    "type": "Salim",
-    "Av": (0.0, 4.0),                  # V-band attenuation [mag] (model: {av:.2})
-    "delta": (-0.6, 0.4),              # Power-law slope deviation (model: {delta:.2})
-    "B": (0.0, 5.0),                   # 2175 A UV bump strength (model: {bump:.2})
-    "eta": {eta:.2},                   # Birth-cloud dust multiplier (< 10 Myr)
-}}"#,
-            av = req.av_mag,
-            delta = req.salim_delta,
-            bump = req.salim_bump,
-            eta = req.dust_eta,
-        ),
-    };
-
-    let nebular_block = if req.include_nebular {
-        format!(
-            r#"nebular = {{
-    "logU": (-4.0, -1.0),              # Ionization parameter (model: {logu:.2})
-}}
-fit_instructions["nebular"] = nebular"#,
-            logu = req.log_u
-        )
+fn generate_bagpipes_python_script_with_age(req: &BagpipesRunRequest, t_obs: f64) -> String {
+    let mut out = String::with_capacity(2400);
+    let _ = writeln!(out, "#!/usr/bin/env python3");
+    let _ = writeln!(out, "\"\"\"");
+    let _ = writeln!(out, "Canonical Bagpipes Spectro-Photometric Fitting Script");
+    let _ = writeln!(out, "Generated by Cosmic Gas Studio — Bagpipes Dual-Engine Galaxy Studio");
+    let _ = writeln!(out, "References: Carnall et al. (2018, MNRAS, 480, 4379); Carnall et al. (2019, MNRAS, 490, 417)");
+    let _ = writeln!(out, "\"\"\"\n");
+    let _ = writeln!(out, "import numpy as np");
+    let _ = writeln!(out, "import bagpipes as pipes\n\n");
+    let _ = writeln!(out, "def load_data(galaxy_id: str):");
+    let _ = writeln!(out, "    \"\"\"Load observed spectrum [wavelength_A, f_lambda, f_lambda_err] and photometry [uJy].\"\"\"");
+    let _ = writeln!(out, "    spec = np.loadtxt(f\"{{galaxy_id}}_spectrum.txt\")");
+    let _ = writeln!(out, "    phot = np.loadtxt(f\"{{galaxy_id}}_photometry.txt\")");
+    let _ = writeln!(out, "    return spec, phot\n\n");
+    let _ = writeln!(out, "filt_list = [");
+    for f in STANDARD_FILTERS {
+        let _ = writeln!(out, "    \"{}\",", f.filter_file);
+    }
+    let _ = writeln!(out, "]\n");
+    let _ = writeln!(out, "galaxy = pipes.galaxy(");
+    let _ = writeln!(out, "    \"{}\",", req.preset_id);
+    let _ = writeln!(out, "    load_data,");
+    let _ = writeln!(out, "    spectrum_exists=True,");
+    let _ = writeln!(out, "    photometry_exists=True,");
+    let _ = writeln!(out, "    filt_list=filt_list,");
+    let _ = writeln!(out, "    phot_units=\"mujy\",");
+    let _ = writeln!(out, ")\n");
+    let _ = writeln!(out, "fit_instructions = {{");
+    let _ = writeln!(
+        out,
+        "    \"redshift\": ({:.4}, {:.4}),    # Target redshift z = {:.4}",
+        (req.redshift - 0.05).max(0.005),
+        req.redshift + 0.05,
+        req.redshift
+    );
+    let _ = writeln!(
+        out,
+        "    \"veldisp\": (30.0, 500.0),                # Velocity dispersion [km/s] (model: {:.1})",
+        req.velocity_dispersion_kms
+    );
+    let _ = writeln!(out, "    \"t_bc\": 0.01,                            # Birth-cloud lifetime [Gyr]");
+    let _ = writeln!(out, "}}\n");
+    match req.sfh_kind {
+        BagpipesSfhKind::DoublePowerLaw => {
+            let _ = writeln!(out, "dblplaw = {{");
+            let _ = writeln!(out, "    \"tau\": (0.1, {t_obs:.3}),          # Peak cosmic time [Gyr] (model: {:.3})", req.tau_gyr);
+            let _ = writeln!(out, "    \"alpha\": (0.1, 100.0),             # Falling slope (model: {:.2})", req.alpha);
+            let _ = writeln!(out, "    \"beta\": (0.1, 100.0),              # Rising slope (model: {:.2})", req.beta);
+            let _ = writeln!(out, "    \"alpha_prior\": \"log_10\",");
+            let _ = writeln!(out, "    \"beta_prior\": \"log_10\",");
+            let _ = writeln!(out, "    \"massformed\": (7.0, 12.5),         # log10(M_formed / M_sun) (model: {:.2})", req.log10_mass_formed);
+            let _ = writeln!(out, "    \"metallicity\": (0.02, 2.5),        # Z / Z_sun (model: {:.2})", req.metallicity_zsun);
+            let _ = writeln!(out, "    \"metallicity_prior\": \"log_10\",");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "fit_instructions[\"dblplaw\"] = dblplaw\n");
+        }
+        BagpipesSfhKind::DelayedTau => {
+            let _ = writeln!(out, "delayed = {{");
+            let _ = writeln!(out, "    \"age\": (0.05, {t_obs:.3}),         # Age since SF onset [Gyr] (model: {:.3})", req.age_gyr);
+            let _ = writeln!(out, "    \"tau\": (0.05, 10.0),               # e-folding timescale [Gyr] (model: {:.3})", req.tau_gyr);
+            let _ = writeln!(out, "    \"massformed\": (7.0, 12.5),         # log10(M_formed / M_sun) (model: {:.2})", req.log10_mass_formed);
+            let _ = writeln!(out, "    \"metallicity\": (0.02, 2.5),        # Z / Z_sun (model: {:.2})", req.metallicity_zsun);
+            let _ = writeln!(out, "    \"metallicity_prior\": \"log_10\",");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "fit_instructions[\"delayed\"] = delayed\n");
+        }
+    }
+    match req.dust_law {
+        BagpipesDustLaw::Calzetti => {
+            let _ = writeln!(out, "dust = {{");
+            let _ = writeln!(out, "    \"type\": \"Calzetti\",");
+            let _ = writeln!(out, "    \"Av\": (0.0, 4.0),                  # V-band attenuation [mag] (model: {:.2})", req.av_mag);
+            let _ = writeln!(out, "    \"eta\": {:.2},                   # Birth-cloud dust multiplier (< 10 Myr)", req.dust_eta);
+            let _ = writeln!(out, "}}");
+        }
+        BagpipesDustLaw::Salim => {
+            let _ = writeln!(out, "dust = {{");
+            let _ = writeln!(out, "    \"type\": \"Salim\",");
+            let _ = writeln!(out, "    \"Av\": (0.0, 4.0),                  # V-band attenuation [mag] (model: {:.2})", req.av_mag);
+            let _ = writeln!(out, "    \"delta\": (-0.6, 0.4),              # Power-law slope deviation (model: {:.2})", req.salim_delta);
+            let _ = writeln!(out, "    \"B\": (0.0, 5.0),                   # 2175 A UV bump strength (model: {:.2})", req.salim_bump);
+            let _ = writeln!(out, "    \"eta\": {:.2},                   # Birth-cloud dust multiplier (< 10 Myr)", req.dust_eta);
+            let _ = writeln!(out, "}}");
+        }
+    }
+    let _ = writeln!(out, "fit_instructions[\"dust\"] = dust\n");
+    if req.include_nebular {
+        let _ = writeln!(out, "nebular = {{");
+        let _ = writeln!(out, "    \"logU\": (-4.0, -1.0),              # Ionization parameter (model: {:.2})", req.log_u);
+        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "fit_instructions[\"nebular\"] = nebular\n");
     } else {
-        "# Nebular emission disabled in studio configuration".to_string()
-    };
-
-    let filt_lines: Vec<String> = STANDARD_FILTERS
-        .iter()
-        .map(|f| format!("    \"{}\",", f.filter_file))
-        .collect();
-
-    format!(
-        r#"#!/usr/bin/env python3
-"""
-Canonical Bagpipes Spectro-Photometric Fitting Script
-Generated by Cosmic Gas Studio — Bagpipes Dual-Engine Galaxy Studio
-References: Carnall et al. (2018, MNRAS, 480, 4379); Carnall et al. (2019, MNRAS, 490, 417)
-"""
-
-import numpy as np
-import bagpipes as pipes
-
-
-def load_data(galaxy_id: str):
-    """Load observed spectrum [wavelength_A, f_lambda, f_lambda_err] and photometry [uJy]."""
-    spec = np.loadtxt(f"{{galaxy_id}}_spectrum.txt")
-    phot = np.loadtxt(f"{{galaxy_id}}_photometry.txt")
-    return spec, phot
-
-
-filt_list = [
-{filt_list}
-]
-
-galaxy = pipes.galaxy(
-    "{preset_id}",
-    load_data,
-    spectrum_exists=True,
-    photometry_exists=True,
-    filt_list=filt_list,
-    phot_units="mujy",
-)
-
-fit_instructions = {{
-    "redshift": ({z_lo:.4}, {z_hi:.4}),    # Target redshift z = {z:.4}
-    "veldisp": (30.0, 500.0),                # Velocity dispersion [km/s] (model: {sigv:.1})
-    "t_bc": 0.01,                            # Birth-cloud lifetime [Gyr]
-}}
-
-{sfh_block}
-
-{dust_block}
-fit_instructions["dust"] = dust
-
-{nebular_block}
-
-# Calibration & noise scaling for joint spectro-photometric fit (Carnall et al. 2019)
-calib = {{
-    "type": "polynomial_bayesian",
-    "0": (0.5, 1.5),
-    "1": (-0.5, 0.5),
-    "2": (-0.5, 0.5),
-}}
-noise = {{
-    "type": "white_scal",
-    "scaling": (1.0, 10.0),
-    "scaling_prior": "log_10",
-}}
-fit_instructions["calib"] = calib
-fit_instructions["noise"] = noise
-
-if __name__ == "__main__":
-    fit = pipes.fit(galaxy, fit_instructions, run="{preset_id}_bagpipes")
-    fit.fit(verbose=True, sampler="nautilus")
-    fit.plot_spectrum_posterior(save=True, show=False)
-    fit.plot_sfh_posterior(save=True, show=False)
-    fit.plot_corner(save=True, show=False)
-"#,
-        filt_list = filt_lines.join("\n"),
-        preset_id = req.preset_id,
-        z_lo = (req.redshift - 0.05).max(0.005),
-        z_hi = req.redshift + 0.05,
-        z = req.redshift,
-        sigv = req.velocity_dispersion_kms,
-        sfh_block = sfh_block,
-        dust_block = dust_block,
-        nebular_block = nebular_block,
-    )
+        let _ = writeln!(out, "# Nebular emission disabled in studio configuration\n");
+    }
+    let _ = writeln!(out, "# Calibration & noise scaling for joint spectro-photometric fit (Carnall et al. 2019)");
+    let _ = writeln!(out, "calib = {{");
+    let _ = writeln!(out, "    \"type\": \"polynomial_bayesian\",");
+    let _ = writeln!(out, "    \"0\": (0.5, 1.5),");
+    let _ = writeln!(out, "    \"1\": (-0.5, 0.5),");
+    let _ = writeln!(out, "    \"2\": (-0.5, 0.5),");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "noise = {{");
+    let _ = writeln!(out, "    \"type\": \"white_scal\",");
+    let _ = writeln!(out, "    \"scaling\": (1.0, 10.0),");
+    let _ = writeln!(out, "    \"scaling_prior\": \"log_10\",");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "fit_instructions[\"calib\"] = calib");
+    let _ = writeln!(out, "fit_instructions[\"noise\"] = noise\n");
+    let _ = writeln!(out, "if __name__ == \"__main__\":");
+    let _ = writeln!(out, "    fit = pipes.fit(galaxy, fit_instructions, run=\"{}_bagpipes\")", req.preset_id);
+    let _ = writeln!(out, "    fit.fit(verbose=True, sampler=\"nautilus\")");
+    let _ = writeln!(out, "    fit.plot_spectrum_posterior(save=True, show=False)");
+    let _ = writeln!(out, "    fit.plot_sfh_posterior(save=True, show=False)");
+    let _ = writeln!(out, "    fit.plot_corner(save=True, show=False)");
+    out
 }
 
 /// ADS BibTeX references for Bagpipes and its physical ingredients.
@@ -1063,13 +1228,16 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let n_lam = sed_lambda.len();
     let mut l_young = vec![0.0; n_lam];
     let mut l_old = vec![0.0; n_lam];
+    let log_z = req.metallicity_zsun.clamp(0.02, 2.5).log10();
+    let wave_grid: Vec<SspWaveSample> = sed_lambda.iter().map(|&lam| SspWaveSample::new(lam)).collect();
 
     // Integrate sub-10 Myr young stellar population separately so birth-cloud dust_eta always
     // attenuates recent (< 10 Myr) stellar continuum regardless of SFH bin width.
     if young_mass_10myr > 0.0 {
         let young_mean_age = (young_age_weighted_sum / young_mass_10myr).clamp(0.001, 0.01);
-        for (k, &lam) in sed_lambda.iter().enumerate() {
-            l_young[k] += young_mass_10myr * ssp_l_lambda_per_msun(lam, young_mean_age, req.metallicity_zsun);
+        let young_params = SspAgeParams::new(young_mean_age, log_z);
+        for (k, w) in wave_grid.iter().enumerate() {
+            l_young[k] += young_mass_10myr * young_params.eval(w);
         }
     }
 
@@ -1090,8 +1258,9 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
             continue;
         }
         let mean_age = (age_num / dm_chunk).max(0.01);
-        for (k, &lam) in sed_lambda.iter().enumerate() {
-            l_old[k] += dm_chunk * ssp_l_lambda_per_msun(lam, mean_age, req.metallicity_zsun);
+        let age_params = SspAgeParams::new(mean_age, log_z);
+        for (k, w) in wave_grid.iter().enumerate() {
+            l_old[k] += dm_chunk * age_params.eval(w);
         }
     }
 
@@ -1101,16 +1270,18 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let mut ew_oiii = 0.0;
     if req.include_nebular && young_mass_10myr > 0.0 {
         // Effective SFR over last 10 Myr
-        let sfr_10 = young_mass_10myr / 1.0e7;
+        let sfr_10 = young_mass_10myr * 1.0e-7;
         // Kennicutt (1998) / Chabrier IMF: L(Ha) ~ 1.8e41 erg/s per M_sun/yr -> in L_sun: 4.7e7 L_sun / (M_sun/yr)
-        let l_ha_lsun = sfr_10 * 4.7e7 * (1.0 - 0.15 * req.metallicity_zsun.log10()).clamp(0.5, 1.8);
+        let l_ha_lsun = sfr_10 * 4.7e7 * (1.0 - 0.15 * log_z).clamp(0.5, 1.8);
         let l_hb_lsun = l_ha_lsun / 2.86;
         // [O III] 5007 / H-beta scales strongly with log U and peaks around Z ~ 0.3 Z_sun
-        let u_factor = 10.0_f64.powf(0.55 * (req.log_u + 2.5));
-        let z_oiii = (-((req.metallicity_zsun.log10() + 0.45).powi(2)) / (2.0 * 0.55 * 0.55)).exp();
+        let u_factor = (0.55 * (req.log_u + 2.5) * LN_10).exp();
+        let z_oiii_arg = log_z + 0.45;
+        let z_oiii = (-(z_oiii_arg * z_oiii_arg) * (1.0 / (2.0 * 0.55 * 0.55))).exp();
         let oiii_over_hb = (4.8 * u_factor * z_oiii).clamp(0.15, 10.5);
         // [O II] 3727 / H-beta anti-correlates with log U
-        let oii_over_hb = (2.2 * 10.0_f64.powf(-0.35 * (req.log_u + 2.8)) * (0.4 + 0.6 * z_oiii)).clamp(0.2, 5.5);
+        let oii_over_hb =
+            (2.2 * (-0.35 * (req.log_u + 2.8) * LN_10).exp() * (0.4 + 0.6 * z_oiii)).clamp(0.2, 5.5);
         // [N II] 6584 / H-alpha scales with metallicity
         let nii_over_ha = (0.32 * req.metallicity_zsun.powf(0.85)).clamp(0.02, 0.75);
         let sii_over_ha = (0.18 * req.metallicity_zsun.powf(0.45)).clamp(0.03, 0.40);
@@ -1129,18 +1300,29 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         ];
 
         let sigma_inst_a = 5.0_f64;
+        let neb_cont_pref = l_hb_lsun * 1.2e-4;
+        const INV_4861: f64 = 1.0 / 4861.3;
         for (k, &lam) in sed_lambda.iter().enumerate() {
             // Smooth Case-B nebular continuum (bound-free + free-free; zero below the 912 A Lyman limit)
             l_neb[k] = if lam >= 912.0 {
-                l_hb_lsun * 1.2e-4 * (lam / 4861.3).powf(-1.4)
+                neb_cont_pref * (lam * INV_4861).powf(-1.4)
             } else {
                 0.0
             };
         }
+        let mut line_scratch: Vec<(usize, f64)> = Vec::with_capacity(32);
+        let vel_frac = req.velocity_dispersion_kms / C_KMS;
         for &(lam0, line_lum) in lines {
-            let sigma_vel = lam0 * (req.velocity_dispersion_kms / C_KMS);
+            let sigma_vel = lam0 * vel_frac;
             let sigma_lam = (sigma_vel * sigma_vel + sigma_inst_a * sigma_inst_a).sqrt();
-            add_normalized_gaussian_line(&sed_lambda, &mut l_neb, lam0, sigma_lam, line_lum);
+            add_normalized_gaussian_line_with_scratch(
+                &sed_lambda,
+                &mut l_neb,
+                lam0,
+                sigma_lam,
+                line_lum,
+                &mut line_scratch,
+            );
         }
 
         // Compute rest-frame equivalent widths for H-alpha and [O III] 5007
@@ -1161,12 +1343,23 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     let mut l_neb_att = vec![0.0; n_lam];
     let mut l_attenuated = vec![0.0; n_lam];
 
+    let dust_cache = DustAttenuationCache::new(req.dust_law, req.salim_delta, req.salim_bump);
+    let igm_cache = IgmTransmissionCache::new(req.redshift);
+    let neg_04_ln10_av = -0.4 * LN_10 * req.av_mag;
+    let neg_04_ln10_av_eta = neg_04_ln10_av * req.dust_eta;
+
     for k in 0..n_lam {
         let lam = sed_lambda[k];
-        let a_ratio = dust_attenuation_ratio(lam, req.dust_law, req.salim_delta, req.salim_bump);
-        let att_ism = 10.0_f64.powf(-0.4 * req.av_mag * a_ratio);
-        let att_bc = 10.0_f64.powf(-0.4 * req.av_mag * req.dust_eta * a_ratio);
-        let igm = igm_transmission(lam, req.redshift);
+        let (att_ism, att_bc) = if req.av_mag > 0.0 {
+            let a_ratio = dust_cache.eval(lam);
+            (
+                (neg_04_ln10_av * a_ratio).exp(),
+                (neg_04_ln10_av_eta * a_ratio).exp(),
+            )
+        } else {
+            (1.0, 1.0)
+        };
+        let igm = igm_cache.eval(lam);
 
         l_stellar_intr[k] = (l_old[k] + l_young[k]) * igm;
         l_stellar_att[k] = (l_old[k] * att_ism + l_young[k] * att_bc) * igm;
@@ -1178,22 +1371,16 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
     // 5. Convolve ONLY the stellar optical spectrum with velocity dispersion sigma_v, then add
     // nebular emission (whose line profiles already include single-pass sigma_v + instrumental width).
     let spec_lam = &sed_lambda[spec_start_idx..spec_end_idx];
-    let spec_stellar_att_conv = convolve_velocity_dispersion(
+    let (mut spec_att_conv, mut spec_intr_conv) = convolve_velocity_dispersion_pair(
         spec_lam,
         &l_stellar_att[spec_start_idx..spec_end_idx],
-        req.velocity_dispersion_kms,
-    );
-    let spec_stellar_intr_conv = convolve_velocity_dispersion(
-        spec_lam,
         &l_stellar_intr[spec_start_idx..spec_end_idx],
         req.velocity_dispersion_kms,
     );
-    let spec_att_conv: Vec<f64> = (0..n_spec)
-        .map(|i| spec_stellar_att_conv[i] + l_neb_att[spec_start_idx + i])
-        .collect();
-    let spec_intr_conv: Vec<f64> = (0..n_spec)
-        .map(|i| spec_stellar_intr_conv[i] + l_neb_intr[spec_start_idx + i])
-        .collect();
+    for i in 0..n_spec {
+        spec_att_conv[i] += l_neb_att[spec_start_idx + i];
+        spec_intr_conv[i] += l_neb_intr[spec_start_idx + i];
+    }
 
     // 6. Convert rest-frame L_lambda (L_sun / A) to observed-frame F_nu (uJy)
     // f_lambda_obs = L_lambda * L_sun / (4 * pi * d_L^2 * (1 + z))  [erg / s / cm^2 / A]
@@ -1391,7 +1578,7 @@ pub fn run_bagpipes_studio(raw_req: &BagpipesRunRequest) -> BagpipesRunResult {
         chi2_reduced,
     };
 
-    let python_script = generate_bagpipes_python_script(&req);
+    let python_script = generate_bagpipes_python_script_with_age(&req, t_obs);
     let bibtex = bagpipes_bibtex();
 
     BagpipesRunResult {
@@ -1470,6 +1657,7 @@ fn mean_in_range(xs: &[f64], ys: &[f64], lo: f64, hi: f64) -> f64 {
 /// Add a Gaussian emission line centered at `lam0` with width `sigma_lam` and total luminosity
 /// `line_lum`, normalized by its exact discrete trapezoidal integral on `sed_lambda` so that
 /// non-uniform wavelength grids conserve integrated line flux.
+#[cfg(test)]
 fn add_normalized_gaussian_line(
     sed_lambda: &[f64],
     l_neb: &mut [f64],
@@ -1477,26 +1665,52 @@ fn add_normalized_gaussian_line(
     sigma_lam: f64,
     line_lum: f64,
 ) {
+    let mut scratch = Vec::with_capacity(32);
+    add_normalized_gaussian_line_with_scratch(
+        sed_lambda,
+        l_neb,
+        lam0,
+        sigma_lam,
+        line_lum,
+        &mut scratch,
+    );
+}
+
+fn add_normalized_gaussian_line_with_scratch(
+    sed_lambda: &[f64],
+    l_neb: &mut [f64],
+    lam0: f64,
+    sigma_lam: f64,
+    line_lum: f64,
+    entries: &mut Vec<(usize, f64)>,
+) {
     let n = sed_lambda.len();
     if n < 2 || sigma_lam <= 0.0 || line_lum <= 0.0 {
         return;
     }
-    let mut entries: Vec<(usize, f64)> = Vec::new();
-    for (k, &lam) in sed_lambda.iter().enumerate() {
-        let d = (lam - lam0) / sigma_lam;
+    entries.clear();
+    let inv_sigma = 1.0 / sigma_lam;
+    let lo_lam = lam0 - 5.0 * sigma_lam;
+    let hi_lam = lam0 + 5.0 * sigma_lam;
+    let start = sed_lambda.partition_point(|&lam| lam < lo_lam);
+    for (k, &lam) in sed_lambda.iter().enumerate().skip(start) {
+        if lam > hi_lam {
+            break;
+        }
+        let d = (lam - lam0) * inv_sigma;
         if d.abs() <= 5.0 {
             entries.push((k, (-0.5 * d * d).exp()));
         }
     }
     let mut trapz = 0.0;
-    for &(k, w) in &entries {
+    for &(k, w) in entries.iter() {
         let dlam_left = if k > 0 { sed_lambda[k] - sed_lambda[k - 1] } else { 0.0 };
         let dlam_right = if k + 1 < n { sed_lambda[k + 1] - sed_lambda[k] } else { 0.0 };
         trapz += w * 0.5 * (dlam_left + dlam_right);
     }
     if trapz > 0.0 {
         let scale = line_lum / trapz;
-        for (k, w) in entries {
+        for &(k, w) in entries.iter() {
             l_neb[k] += w * scale;
         }
     }
@@ -1519,7 +1733,8 @@ fn bandpass_mean(xs: &[f64], ys: &[f64], lo: f64, hi: f64, center: f64) -> f64 {
     }
     let mut num = 0.0;
     let mut den = 0.0;
-    for i in 0..(n - 1) {
+    let start = xs.partition_point(|&x| x <= lo).saturating_sub(1);
+    for i in start..(n - 1) {
         let x0 = xs[i];
         let x1 = xs[i + 1];
         if x1 <= lo {
@@ -1537,8 +1752,10 @@ fn bandpass_mean(xs: &[f64], ys: &[f64], lo: f64, hi: f64, center: f64) -> f64 {
         let ya = ys[i] + (ys[i + 1] - ys[i]) * ((a - x0) * inv_dx);
         let yb = ys[i] + (ys[i + 1] - ys[i]) * ((b - x0) * inv_dx);
         let dl = b - a;
-        num += 0.5 * (ya / a + yb / b) * dl;
-        den += 0.5 * (1.0 / a + 1.0 / b) * dl;
+        let inv_a = 1.0 / a;
+        let inv_b = 1.0 / b;
+        num += 0.5 * (ya * inv_a + yb * inv_b) * dl;
+        den += 0.5 * (inv_a + inv_b) * dl;
     }
     if den > 0.0 {
         num / den
@@ -1881,5 +2098,106 @@ mod tests {
             rel < 5e-3,
             "AB photon-weighted bandpass_mean on 20x non-uniform grid biased: got={got:.6} vs exact={exact:.6} (rel={rel:.4})"
         );
+    }
+
+    #[test]
+    fn wave95a_bagpipes_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. Precomputed SSP grid + age params parity vs explicit unoptimized formula
+        for &(age, z_zsun) in &[(0.005_f64, 0.15_f64), (0.4, 0.9), (3.5, 1.2)] {
+            let log_age = age.max(0.001_f64).log10();
+            let log_z = z_zsun.clamp(0.02_f64, 2.5).log10();
+            let t_hot = (34000.0 * (age / 0.002).powf(-0.32)).clamp(5200.0, 42000.0);
+            let t_cool = (5800.0 * (age / 0.3).powf(-0.11) * (1.0 - 0.08 * log_z)).clamp(3300.0, 7200.0);
+            let w_hot = (-age / 0.045).exp();
+            let l_bol = 2.4 * age.powf(-0.88) * (1.0 - 0.14 * log_z).clamp(0.65, 1.35);
+            for &lam in &[850.0, 1500.0, 3933.7, 4101.7, 4861.3, 6562.8, 22000.0] {
+                let got = ssp_l_lambda_per_msun(lam, age, z_zsun);
+                let planck = |temp_k: f64| -> f64 {
+                    let x = 1.438_776_9e8 / (lam * temp_k);
+                    if x > 200.0 {
+                        0.0
+                    } else {
+                        (1.0 / ((lam * 1e-4).powi(5) * x.exp_m1().max(1e-30))) / temp_k.powi(4)
+                    }
+                };
+                let mut ref_f = l_bol * (w_hot * planck(t_hot) + (1.0 - w_hot) * planck(t_cool)) * 1.15e12;
+                if lam < 912.0 {
+                    ref_f *= 0.04 * (age / 0.005).powf(-0.8).min(1.0);
+                }
+                let break_amp = (0.12 + 0.58 * ((log_age + 2.0) / 3.0).clamp(0.0, 1.0) + 0.12 * log_z).clamp(0.05, 0.82);
+                let sig = 1.0 / (1.0 + (-(lam - 3960.0) / 95.0).exp());
+                ref_f *= (1.0 - break_amp) + break_amp * sig;
+                let dip = |c: f64, w: f64, d: f64| 1.0 - d * (-0.5 * ((lam - c) / w).powi(2)).exp();
+                let balmer = 0.08 + 0.34 * (-(log_age + 0.35).powi(2) / (2.0 * 0.45 * 0.45)).exp();
+                let oz = (((log_age + 1.0) / 2.0).clamp(0.0, 1.0)) * (1.0 + 0.45 * log_z).clamp(0.3, 1.5);
+                ref_f *= dip(4101.7, 14.0, balmer)
+                    * dip(4340.5, 14.0, balmer * 0.92)
+                    * dip(4861.3, 15.0, balmer * 0.85)
+                    * dip(3933.7, 11.0, (0.38 * oz).min(0.65))
+                    * dip(3968.5, 11.0, (0.35 * oz).min(0.60))
+                    * dip(4304.0, 15.0, (0.24 * oz).min(0.45))
+                    * dip(5175.0, 16.0, (0.22 * oz).min(0.42))
+                    * dip(5893.0, 14.0, (0.18 * oz).min(0.35));
+                assert!(
+                    rel(got, ref_f.max(0.0)) <= 1.0e-12,
+                    "SSP mismatch at age={age}, Z={z_zsun}, lam={lam}: got={got} ref={ref_f}"
+                );
+            }
+        }
+
+        // 2. IgmTransmissionCache parity vs direct Madau (1995) formula
+        for &lam in &[800.0, 950.0, 1010.0, 1150.0, 1300.0] {
+            let z = 6.2;
+            let got = igm_transmission(lam, z);
+            let zp1 = 1.0 + z;
+            let mut tau = if lam >= 1215.67 {
+                0.0
+            } else {
+                let mut t = 0.0036 * (zp1 * lam / 1215.67).powf(3.46);
+                if lam < 1025.72 {
+                    t += 0.0017 * (zp1 * lam / 1025.72).powf(3.46);
+                }
+                if lam < 972.54 {
+                    t += 0.0012 * (zp1 * lam / 972.54).powf(3.46);
+                }
+                if lam < 911.8 {
+                    t += 0.25 * (zp1 * lam / 911.8).powf(3.0) * (1.0 - (lam / 911.8).powf(1.5)).max(0.0);
+                }
+                t
+            };
+            tau = tau.min(40.0);
+            let ref_igm = (-tau).exp();
+            assert!(rel(got, ref_igm) <= 1.0e-12, "IGM mismatch at lam={lam}");
+        }
+
+        // 3. Sliding-window pair convolution parity vs naive O(N^2) convolution
+        let lam: Vec<f64> = (0..64).map(|i| 4000.0 + 10.0 * i as f64).collect();
+        let fa: Vec<f64> = lam.iter().map(|&l| 1.0 + 0.5 * ((l - 4250.0) / 30.0).sin()).collect();
+        let fb: Vec<f64> = lam.iter().map(|&l| 2.0 + 0.3 * ((l - 4100.0) / 40.0).cos()).collect();
+        let (ca, cb) = convolve_velocity_dispersion_pair(&lam, &fa, &fb, 220.0);
+        for i in 0..lam.len() {
+            let sigma_lam = lam[i] * (220.0 / C_KMS);
+            let cutoff = 3.5 * sigma_lam;
+            let (mut na, mut nb, mut den) = (0.0, 0.0, 0.0);
+            for j in 0..lam.len() {
+                let dlam = lam[j] - lam[i];
+                if dlam.abs() <= cutoff {
+                    let w = (-0.5 * (dlam / sigma_lam).powi(2)).exp();
+                    na += w * fa[j];
+                    nb += w * fb[j];
+                    den += w;
+                }
+            }
+            assert!(rel(ca[i], na / den) <= 1.0e-12);
+            assert!(rel(cb[i], nb / den) <= 1.0e-12);
+        }
+
+        // 4. Full pipeline + script exporter parity
+        let res = run_bagpipes_studio(&BagpipesRunRequest::preset("star_forming_z2"));
+        assert!(res.python_script.contains("fit_instructions[\"dblplaw\"] = dblplaw"));
+        assert!(res.python_script.contains("fit_instructions[\"dust\"] = dust"));
+        assert!(res.python_script.contains("fit_instructions[\"nebular\"] = nebular"));
     }
 }
