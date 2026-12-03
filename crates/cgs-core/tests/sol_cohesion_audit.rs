@@ -7,15 +7,14 @@
 //!    - Radial thermodynamic profile finiteness & monotonicity
 //!    - Multi-sim comparison invariants (self-symmetry SSIM=1 / RMSE=0 / EMD=0, cross-suite divergence)
 //!    - Adaptive 16-NN `StellarHsml` & `PartType4` sanity invariants
-//! 2. **Real ASU Sol Dataset Stress Audit** (`#[ignore]`d; run on Sol with `--ignored`, where the
-//!    `/scratch/tsingh65/...` datasets exist):
-//!    - Real TNG50-1 cutout (`/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5`):
+//! 2. **Real HPC Dataset Stress Audit** (`#[ignore]`d; run with `--ignored` and `CGS_SOL_DATA_DIR` set):
+//!    - Real TNG50-1 cutout (`$CGS_SOL_DATA_DIR/FIRE_FINESST/cutout_590218.hdf5`):
 //!      gas + star particle counts, `StellarHsml` bounds, radial profiles finiteness,
 //!      SALSA Voronoi raycast -> 16-ion Voigt synthesis -> LM Voigt + AOD convergence,
 //!      JWST/ALMA BPT + SED energy balance!
-//!    - Real TNG50-1 Subhalo 488530 (`/scratch/tsingh65/cgm_work/data/cutout_slim_R400_sub488530.hdf5`),
-//!      Real FIRE-2 `m12i` (`/scratch/tsingh65/cgm_work/data/fire2_server_gal/m12i/cutout_slim_R400.hdf5`),
-//!      and Real SIMBA-100 `g825` (`/scratch/tsingh65/cgm_work/data/simba_gal/simba100_g825/cutout_slim_R400.hdf5`):
+//!    - Real TNG50-1 Subhalo 488530 (`$CGS_SOL_DATA_DIR/cgm_work/data/cutout_slim_R400_sub488530.hdf5`),
+//!      Real FIRE-2 `m12i` (`$CGS_SOL_DATA_DIR/cgm_work/data/fire2_server_gal/m12i/cutout_slim_R400.hdf5`),
+//!      and Real SIMBA-100 `g825` (`$CGS_SOL_DATA_DIR/cgm_work/data/simba_gal/simba100_g825/cutout_slim_R400.hdf5`):
 //!      multi-sim cross-code physics invariants (TNG50-1 vs FIRE-2, TNG50-1 vs SIMBA-100, and self-symmetry)!
 
 use cgs_core::{
@@ -27,15 +26,19 @@ use cgs_core::{
     SimTargetSpec, SpatialIndex, SubvolumeFilter, SynthesisConfig, TransitionSpectrumInput,
     VoigtComponentGuess, VoigtLmRequest,
 };
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
-const SOL_TNG50_590218: &str = "/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5";
-const SOL_TNG50_488530: &str = "/scratch/tsingh65/cgm_work/data/cutout_slim_R400_sub488530.hdf5";
-const SOL_FIRE2_M12I: &str =
-    "/scratch/tsingh65/cgm_work/data/fire2_server_gal/m12i/cutout_slim_R400.hdf5";
-const SOL_SIMBA_G825: &str =
-    "/scratch/tsingh65/cgm_work/data/simba_gal/simba100_g825/cutout_slim_R400.hdf5";
+fn sol_data_path(env_key: &str, rel_subpath: &str) -> PathBuf {
+    if let Ok(explicit) = std::env::var(env_key) {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let base = std::env::var("CGS_SOL_DATA_DIR")
+        .unwrap_or_else(|_| "/data/simulations".to_string());
+    PathBuf::from(base).join(rel_subpath)
+}
 
 fn assert_radial_profiles_sane(snap: &GasSnapshot, label: &str) {
     let req = RadialProfileRequest {
@@ -374,14 +377,14 @@ fn ci_cohesion_radial_profiles_nebular_sed_and_multisim_invariants() {
 
 // ============================================================================
 // 2. Guarded Real ASU Sol Multi-Sim End-to-End Scientific Stress Audit
-//    (Skips gracefully when /scratch/tsingh65 is absent, e.g. on GitHub CI)
+//    (Skips gracefully when $CGS_SOL_DATA_DIR is absent, e.g. on GitHub CI)
 // ============================================================================
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
-    let path = Path::new(SOL_TNG50_590218);
-    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
+    let path = sol_data_path("HALOSIGHT_SOL_TNG50_590218", "FIRE_FINESST/cutout_590218.hdf5");
+    assert!(path.exists(), "needs local simulation data: {}", path.display());
 
     let t0 = Instant::now();
     // Bounded 150 kpc crop keeps the end-to-end audit fast while loading >250k real gas cells + stars
@@ -390,7 +393,7 @@ fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
         radius_kpc: Some(150.0),
         max_cells: None,
     };
-    let (snap, stats) = load_hdf5_subvolume(path, &filter)
+    let (snap, stats) = load_hdf5_subvolume(&path, &filter)
         .expect("load real TNG50-1 cutout_590218.hdf5 (150 kpc crop)");
 
     // 1) Particle count & adaptive / explicit PartType4 StellarHsml sanity
@@ -523,15 +526,24 @@ fn sol_tng50_cutout_590218_full_physics_cohesion_audit() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
-    let p_tng = Path::new(SOL_TNG50_488530);
-    let p_fire = Path::new(SOL_FIRE2_M12I);
-    let p_simba = Path::new(SOL_SIMBA_G825);
+    let p_tng = sol_data_path(
+        "HALOSIGHT_SOL_TNG50_488530",
+        "cgm_work/data/cutout_slim_R400_sub488530.hdf5",
+    );
+    let p_fire = sol_data_path(
+        "HALOSIGHT_SOL_FIRE2_M12I",
+        "cgm_work/data/fire2_server_gal/m12i/cutout_slim_R400.hdf5",
+    );
+    let p_simba = sol_data_path(
+        "HALOSIGHT_SOL_SIMBA_G825",
+        "cgm_work/data/simba_gal/simba100_g825/cutout_slim_R400.hdf5",
+    );
 
     assert!(
         p_tng.exists() || p_fire.exists() || p_simba.exists(),
-        "needs Sol /scratch data"
+        "needs local simulation data (set CGS_SOL_DATA_DIR)"
     );
 
     let t0 = Instant::now();
@@ -545,7 +557,7 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
     let mut loaded: Vec<(&'static str, GasSnapshot, SimTargetSpec)> = Vec::new();
 
     if p_tng.exists() {
-        let (s, st) = load_hdf5_subvolume(p_tng, &budget).expect("load real TNG50-1 sub488530");
+        let (s, st) = load_hdf5_subvolume(&p_tng, &budget).expect("load real TNG50-1 sub488530");
         assert!(s.len() > 10_000 && s.len() <= 60_000);
         assert_radial_profiles_sane(&s, "sol_tng50_488530");
         eprintln!(
@@ -556,7 +568,7 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
     }
 
     if p_fire.exists() {
-        let (s, st) = load_hdf5_subvolume(p_fire, &budget).expect("load real FIRE-2 m12i cutout");
+        let (s, st) = load_hdf5_subvolume(&p_fire, &budget).expect("load real FIRE-2 m12i cutout");
         assert!(s.len() > 10_000 && s.len() <= 60_000);
         assert_radial_profiles_sane(&s, "sol_fire2_m12i");
         if let Some(stars) = s.stars.as_ref() {
@@ -580,7 +592,7 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
     }
 
     if p_simba.exists() {
-        let (s, st) = load_hdf5_subvolume(p_simba, &budget).expect("load real SIMBA-100 g825");
+        let (s, st) = load_hdf5_subvolume(&p_simba, &budget).expect("load real SIMBA-100 g825");
         assert!(s.len() > 1_000 && s.len() <= 60_000);
         assert_radial_profiles_sane(&s, "sol_simba100_g825");
         eprintln!(

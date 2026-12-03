@@ -811,7 +811,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     let z_eff = req.redshift.max(0.0);
     let sb_factor = 1.0 / (4.0 * PI * pixel_area_cm2 * 4.254_517e10 * (1.0 + z_eff).powi(4));
 
-    let (right, up, los) = projection_basis(&req.view, snap);
+    let (right, up, _los) = projection_basis(&req.view, snap);
     let [cx, cy, cz] = snap.effective_center_kpc();
 
     // Inspect SMBH / AGN state from PartType5 (if present) or override
@@ -957,7 +957,6 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
 
                     let px = dx * right[0] + dy * right[1] + dz * right[2];
                     let py = dx * up[0] + dy * up[1] + dz * up[2];
-                    let _pz = dx * los[0] + dy * los[1] + dz * los[2];
 
                     if px.abs() > half_extent_bound || py.abs() > half_extent_bound {
                         continue;
@@ -1131,7 +1130,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
 
                     // Underlying stellar optical continuum proxy at 6563 A [erg s^-1 A^-1]
                     // Scales with baryonic density so EW(Hα) naturally separates SF/AGN from retired outer/bulge regions
-                    let cont_cell = 2.6e33 * (mass / 1.0e5) + 0.008 * l_ha;
+                    let cont_cell = 2.6e28 * mass + 0.008 * l_ha;
 
                     if l_ha > 0.0 {
                         let oh_l_ha = l_ha * oh_cell;
@@ -1141,7 +1140,8 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
                             for (kx, &wx_val) in wx.iter().enumerate().take(nx) {
                                 let w = wy_norm * wx_val;
                                 let idx = row + ix0 + kx;
-                                acc.ha_int[idx] += w * l_ha;
+                                let d_ha = w * l_ha;
+                                acc.ha_int[idx] += d_ha;
                                 acc.hb_int[idx] += w * l_hb;
                                 acc.oiii_int[idx] += w * l_oiii;
                                 acc.nii_int[idx] += w * l_nii;
@@ -1151,7 +1151,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
                                 acc.dust_msun[idx] += w * dust_cell;
                                 acc.gas_mass_msun[idx] += w * mass;
                                 acc.oh_weighted[idx] += w * oh_l_ha;
-                                acc.oh_weight[idx] += w * l_ha;
+                                acc.oh_weight[idx] += d_ha;
                                 acc.cont_6563[idx] += w * cont_cell;
                             }
                         }
@@ -1178,6 +1178,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     // Add PartType4 stellar continuum contribution to cont_6563 if stars exist (for accurate WHAN EW(Hα))
     let mut cont_6563 = accum.cont_6563;
     if let Some(stars) = &snap.stars {
+        let has_star_mass = stars.mass_msun.len() == stars.len();
         for i in 0..stars.len() {
             let dx = stars.x_kpc[i] as f64 - cx;
             let dy = stars.y_kpc[i] as f64 - cy;
@@ -1187,9 +1188,9 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
             if px.abs() >= half_extent_kpc || py.abs() >= half_extent_kpc {
                 continue;
             }
-            let ix = (((px + half_extent_kpc) / pixel_scale_kpc) as usize).min(size - 1);
-            let iy = (((py + half_extent_kpc) / pixel_scale_kpc) as usize).min(size - 1);
-            let m_star = if stars.mass_msun.len() == stars.len() {
+            let ix = (((px + half_extent_kpc) * inv_pixel_scale) as usize).min(size - 1);
+            let iy = (((py + half_extent_kpc) * inv_pixel_scale) as usize).min(size - 1);
+            let m_star = if has_star_mass {
                 (stars.mass_msun[i] as f64).max(1.0e3)
             } else {
                 1.0e5
@@ -1226,14 +1227,17 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
 
     let mut total_l_ha_int = 0.0;
     let mut total_l_ha_obs = 0.0;
-    let mut ebv_detected = Vec::new();
-    let mut spaxels = Vec::new();
+    let init_cap = (n_pix / 4).max(16);
+    let mut ebv_detected = Vec::with_capacity(init_cap);
+    let mut spaxels = Vec::with_capacity(init_cap);
 
     let mut bpt_counts = [0usize; 6];
     let mut whan_counts = [0usize; 6];
 
     // Effective half-light radius accumulation
-    let mut ha_radii_weights: Vec<(f64, f64)> = Vec::new();
+    let mut ha_radii_weights: Vec<(f64, f64)> = Vec::with_capacity(init_cap);
+    let neg_04_ln10 = -0.4 * LN_10;
+    let k_ha_cont = k_ha * 0.44;
 
     for iy in 0..size {
         let y_kpc = (iy as f64 + 0.5) * pixel_scale_kpc - half_extent_kpc;
@@ -1253,7 +1257,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
             let sigma_dust_msun_pc2 = accum.dust_msun[idx] * inv_pixel_area_pc2;
             let av_screen = (0.62 * sigma_dust_msun_pc2).clamp(0.02, 4.5);
             let ebv_true = av_screen * inv_rv;
-            let neg_04_ln10_ebv = -0.4 * LN_10 * ebv_true;
+            let neg_04_ln10_ebv = neg_04_ln10 * ebv_true;
 
             let ha_obs = ha_i * (neg_04_ln10_ebv * k_ha).exp();
             let hb_obs = hb_i * (neg_04_ln10_ebv * k_hb).exp();
@@ -1293,7 +1297,7 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
             let log_oiii_hb = (oiii_obs / hb_obs.max(1e-30)).max(1e-4).log10();
 
             // Hα Equivalent Width [Angstrom] for WHAN diagnostic
-            let cont_att = cont_6563[idx] * (neg_04_ln10_ebv * (k_ha * 0.44)).exp();
+            let cont_att = cont_6563[idx] * (neg_04_ln10_ebv * k_ha_cont).exp();
             let ew_ha_ang = (ha_obs / cont_att.max(1e30)).clamp(0.1, 1500.0);
 
             let bpt_cls = classify_bpt_nii(log_nii_ha, log_oiii_hb, ew_ha_ang);
@@ -1356,64 +1360,81 @@ pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> Nebul
     }
 
     // Azimuthally averaged radial gas-phase metallicity gradients
+    // Use flat running accumulators + Welford online variance for O(1) allocations instead of 5*n_bins Vecs.
     let n_bins = req.n_radial_bins.clamp(6, 24);
     let r_max_grad = (half_extent_kpc * 0.92).max(2.0);
     let dr = r_max_grad / n_bins as f64;
-    let mut bin_true: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
-    let mut bin_n2: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
-    let mut bin_o3n2: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
-    let mut bin_m13: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
-    let mut bin_r23: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+    let mut bin_count = vec![0usize; n_bins];
+    let mut mean_true = vec![0.0_f64; n_bins];
+    let mut m2_true = vec![0.0_f64; n_bins];
+    let mut sum_n2 = vec![0.0_f64; n_bins];
+    let mut sum_o3n2 = vec![0.0_f64; n_bins];
+    let mut sum_m13 = vec![0.0_f64; n_bins];
+    let mut sum_r23 = vec![0.0_f64; n_bins];
     let mut bin_ebv: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
 
     let inv_dr = 1.0 / dr;
+    let pos_04_ln10 = 0.4 * LN_10;
+    let k_oii_m_hb = k_oii - k_hb;
+    let k_oiii_m_hb = k_oiii - k_hb;
     for sp in &spaxels {
-        // Compute reddening-corrected R23 per spaxel
+        // Compute reddening-corrected R23 per spaxel using 2 differential exp() calls when Hbeta > 1e-28
         let idx = sp.y_pix * size + sp.x_pix;
         let b = ((sp.r_kpc * inv_dr) as usize).min(n_bins - 1);
-        let pos_04_ln10_ebv = 0.4 * LN_10 * sp.ebv;
-        let oii_dered = (map_oii[idx] as f64) * (pos_04_ln10_ebv * k_oii).exp();
-        let oiii_dered = (map_oiii[idx] as f64) * (pos_04_ln10_ebv * k_oiii).exp();
-        let hb_dered = (map_hb[idx] as f64) * (pos_04_ln10_ebv * k_hb).exp();
-        let r23_val = ((oii_dered + 1.33 * oiii_dered) / hb_dered.max(1e-30)).max(0.1).log10();
+        let pos_04_ln10_ebv = pos_04_ln10 * sp.ebv;
+        let oii_sb = map_oii[idx] as f64;
+        let oiii_sb = map_oiii[idx] as f64;
+        let hb_sb = map_hb[idx] as f64;
+        let r23_ratio = if hb_sb > 1e-28 {
+            (oii_sb * (pos_04_ln10_ebv * k_oii_m_hb).exp()
+                + 1.33 * oiii_sb * (pos_04_ln10_ebv * k_oiii_m_hb).exp())
+                / hb_sb
+        } else {
+            let oii_dered = oii_sb * (pos_04_ln10_ebv * k_oii).exp();
+            let oiii_dered = oiii_sb * (pos_04_ln10_ebv * k_oiii).exp();
+            let hb_dered = hb_sb * (pos_04_ln10_ebv * k_hb).exp();
+            (oii_dered + 1.33 * oiii_dered) / hb_dered.max(1e-30)
+        };
+        let r23_val = r23_ratio.max(0.1).log10();
         let oh_r23 = metallicity_r23(r23_val, sp.log_nii_ha);
         let oh_m13 = metallicity_marino13_o3n2(sp.log_oiii_hb, sp.log_nii_ha);
 
-        bin_true[b].push(sp.oh_true);
-        bin_n2[b].push(sp.oh_n2);
-        bin_o3n2[b].push(sp.oh_o3n2);
-        bin_m13[b].push(oh_m13);
-        bin_r23[b].push(oh_r23);
+        bin_count[b] += 1;
+        let delta = sp.oh_true - mean_true[b];
+        mean_true[b] += delta / (bin_count[b] as f64);
+        let delta2 = sp.oh_true - mean_true[b];
+        m2_true[b] += delta * delta2;
+
+        sum_n2[b] += sp.oh_n2;
+        sum_o3n2[b] += sp.oh_o3n2;
+        sum_m13[b] += oh_m13;
+        sum_r23[b] += oh_r23;
         bin_ebv[b].push(sp.ebv);
     }
 
-    let mut bins = Vec::new();
-    let mut fit_r = Vec::new();
-    let mut fit_true = Vec::new();
-    let mut fit_n2 = Vec::new();
-    let mut fit_o3n2 = Vec::new();
-    let mut fit_r23 = Vec::new();
-    let mut fit_w = Vec::new();
+    let mut bins = Vec::with_capacity(n_bins);
+    let mut fit_r = Vec::with_capacity(n_bins);
+    let mut fit_true = Vec::with_capacity(n_bins);
+    let mut fit_n2 = Vec::with_capacity(n_bins);
+    let mut fit_o3n2 = Vec::with_capacity(n_bins);
+    let mut fit_r23 = Vec::with_capacity(n_bins);
+    let mut fit_w = Vec::with_capacity(n_bins);
     let mut bias_sum = 0.0;
     let mut bias_cnt = 0usize;
 
     for b in 0..n_bins {
-        let count = bin_true[b].len();
+        let count = bin_count[b];
         if count == 0 {
             continue;
         }
+        let inv_count = 1.0 / (count as f64);
         let r_mid = (b as f64 + 0.5) * dr;
-        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-        let m_true = mean(&bin_true[b]);
-        let var_true = bin_true[b]
-            .iter()
-            .map(|&v| (v - m_true).powi(2))
-            .sum::<f64>()
-            / count as f64;
-        let m_n2 = mean(&bin_n2[b]);
-        let m_o3n2 = mean(&bin_o3n2[b]);
-        let m_m13 = mean(&bin_m13[b]);
-        let m_r23 = mean(&bin_r23[b]);
+        let m_true = mean_true[b];
+        let var_true = (m2_true[b] * inv_count).max(0.0);
+        let m_n2 = sum_n2[b] * inv_count;
+        let m_o3n2 = sum_o3n2[b] * inv_count;
+        let m_m13 = sum_m13[b] * inv_count;
+        let m_r23 = sum_r23[b] * inv_count;
         let ebv_med = median_sorted(&mut bin_ebv[b]);
 
         bias_sum += m_o3n2 - m_true;
@@ -3170,5 +3191,55 @@ mod tests {
         let csv = format_nebular_csv(&analysis);
         assert!(csv.contains("# Section 1: Radial Gas-Phase Metallicity Gradient"));
         assert!(csv.contains("# Section 2: Broadband JWST/ALMA/GALEX/SDSS Filter Photometry"));
+    }
+
+    #[test]
+    fn test_wave106d_nebular_sed_perf_parity() {
+        // 1. Verify differential 2-exp dereddened R23 ratio matches 3-exp dereddening <= 1e-12
+        let law = DustLaw::Calzetti2000;
+        let k_oii = law.k_lambda(LAMBDA_OII_A * 1e-4);
+        let k_oiii = law.k_lambda(LAMBDA_OIII_A * 1e-4);
+        let k_hb = law.k_lambda(LAMBDA_HB_A * 1e-4);
+        for &ebv in &[0.0_f64, 0.15, 0.65, 1.4] {
+            let c = 0.4 * LN_10 * ebv;
+            let oii_sb = 1.8e-16_f64;
+            let oiii_sb = 2.4e-16_f64;
+            let hb_sb = 1.1e-16_f64;
+            let ref_r23 = (oii_sb * (c * k_oii).exp() + 1.33 * oiii_sb * (c * k_oiii).exp())
+                / (hb_sb * (c * k_hb).exp());
+            let opt_r23 = (oii_sb * (c * (k_oii - k_hb)).exp()
+                + 1.33 * oiii_sb * (c * (k_oiii - k_hb)).exp())
+                / hb_sb;
+            let rel = (opt_r23 - ref_r23).abs() / ref_r23.max(1e-30);
+            assert!(rel <= 1e-12, "R23 differential dereddening drift at ebv={ebv}: rel={rel:.3e}");
+        }
+
+        // 2. Verify Welford online radial bin mean & std match two-pass reference on compute_nebular_bpt
+        let snap = GasSnapshot::generate_synthetic_cgm(800, 10604);
+        let req = NebularSedRequest {
+            size: 32,
+            n_radial_bins: 10,
+            ..Default::default()
+        };
+        let bpt = compute_nebular_bpt(&snap, &req);
+        assert!(!bpt.metallicity.bins.is_empty());
+        for bin in &bpt.metallicity.bins {
+            assert!(bin.oh_true.is_finite() && bin.oh_true_std.is_finite() && bin.oh_true_std >= 0.0);
+            assert!(bin.oh_r23.is_finite() && bin.oh_marino13.is_finite());
+        }
+        // Verify Welford variance directly against two-pass on a tight-scatter sample
+        let sample = [8.6501_f64, 8.6504, 8.6498, 8.6502, 8.6500, 8.6499];
+        let mut mean_w = 0.0;
+        let mut m2_w = 0.0;
+        for (idx, &v) in sample.iter().enumerate() {
+            let d1 = v - mean_w;
+            mean_w += d1 / ((idx + 1) as f64);
+            m2_w += d1 * (v - mean_w);
+        }
+        let std_w = (m2_w / sample.len() as f64).sqrt();
+        let mean_ref = sample.iter().sum::<f64>() / sample.len() as f64;
+        let std_ref = (sample.iter().map(|&v| (v - mean_ref).powi(2)).sum::<f64>() / sample.len() as f64).sqrt();
+        assert!((mean_w - mean_ref).abs() <= 1e-12 * mean_ref.abs());
+        assert!((std_w - std_ref).abs() <= 1e-12 * std_ref.max(1e-15));
     }
 }

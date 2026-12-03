@@ -1564,11 +1564,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs Sol /scratch data"]
+    #[ignore = "needs local HPC FITS data (set HALOSIGHT_TEST_M61_FITS or CGS_SOL_DATA_DIR)"]
     fn test_real_m61_fits_cube_when_available() {
-        let path = Path::new("/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits");
-        assert!(path.is_file(), "needs Sol /scratch data: {}", path.display());
-        let ifu = IfuCube::from_fits_path(path).expect("M61 FITS cube should load cleanly");
+        let path = std::env::var("HALOSIGHT_TEST_M61_FITS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                let base = std::env::var("CGS_SOL_DATA_DIR")
+                    .unwrap_or_else(|_| "/data/simulations".to_string());
+                std::path::PathBuf::from(base)
+                    .join("FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits")
+            });
+        assert!(path.is_file(), "needs local FITS data: {}", path.display());
+        let ifu = IfuCube::from_fits_path(&path).expect("M61 FITS cube should load cleanly");
         assert_eq!((ifu.cube.nx, ifu.cube.ny, ifu.cube.nz), (71, 71, 26));
         assert_eq!(ifu.cube.telescope, "VLA");
         assert_eq!(ifu.cube.unit, "Jy/beam");

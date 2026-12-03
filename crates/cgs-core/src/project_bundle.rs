@@ -786,12 +786,12 @@ pub fn build_reproducibility_card(
     );
 
     let cgs_bibtex = format!(
-        r#"@software{{CosmicGasStudio_v{ver_key},
+        r#"@software{{HaloSight_v{ver_key},
   author  = {{Singh, Tanmay}},
-  title   = "{{Cosmic Gas Studio: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
+  title   = "{{HaloSight: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
   version = {{{ver}}},
   year    = 2026,
-  url     = {{https://github.com/tanmay-starslab/cosmic-gas-studio}},
+  url     = {{https://github.com/tanmay-starslab/halosight}},
   note    = {{Reproducible project bundle fingerprint: {fp}}}
 }}"#,
         ver_key = normalized.app_version.replace('.', "_"),
@@ -1615,7 +1615,11 @@ mod tests {
                 .expect("missing starter template");
             let rep = validate_and_normalize_bundle(tpl.bundle.clone());
             assert_eq!(rep.reproducibility.suite_citation_key, exp_key);
-            assert!(rep.reproducibility.bibtex.contains("@software{CosmicGasStudio_v"));
+            assert!(rep.reproducibility.bibtex.contains("@software{HaloSight_v"));
+            assert!(rep
+                .reproducibility
+                .bibtex
+                .contains("https://github.com/tanmay-starslab/halosight"));
             assert!(rep.reproducibility.bibtex.contains(exp_key));
             assert!(rep.reproducibility.methods_text.contains("Cosmic Gas Studio"));
             assert!(rep.reproducibility.markdown.contains("# Cosmic Gas Studio Reproducibility Card"));

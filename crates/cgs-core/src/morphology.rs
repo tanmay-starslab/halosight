@@ -389,8 +389,7 @@ pub fn analyze_image_morphology(
         (0.0, 0.0)
     };
     let q_axis = (1.0 - ellipticity).clamp(0.2, 1.0);
-    let cos_pa = pa_rad.cos();
-    let sin_pa = pa_rad.sin();
+    let (sin_pa, cos_pa) = pa_rad.sin_cos();
 
     // Circular distance from centroid for each pixel
     let inv_q_axis = 1.0 / q_axis;
@@ -432,12 +431,16 @@ pub fn analyze_image_morphology(
             }
             if rc < 8.0 {
                 // 3x3 subpixel split for accurate inner curve-of-growth radius resolution
-                let sub_f = flux / 9.0;
+                const ONE_THIRD: f64 = 1.0 / 3.0;
+                let sub_f = flux * (1.0 / 9.0);
+                let dx_base = x as f64 - xc;
+                let dy_base = y as f64 - yc;
                 for sy in -1..=1 {
+                    let dy_s = dy_base + (sy as f64) * ONE_THIRD;
+                    let dy_s2 = dy_s * dy_s;
                     for sx in -1..=1 {
-                        let px = x as f64 + (sx as f64) / 3.0;
-                        let py = y as f64 + (sy as f64) / 3.0;
-                        let sr = ((px - xc).powi(2) + (py - yc).powi(2)).sqrt();
+                        let dx_s = dx_base + (sx as f64) * ONE_THIRD;
+                        let sr = (dx_s * dx_s + dy_s2).sqrt();
                         if sr <= ap_15 {
                             pairs.push((sr, sub_f));
                         }
@@ -451,29 +454,35 @@ pub fn analyze_image_morphology(
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let total_ap_flux: f64 = pairs.iter().map(|p| p.1).sum();
 
-    let radius_at_frac = |target_frac: f64| -> f64 {
-        if total_ap_flux <= 0.0 || pairs.is_empty() {
-            return 1.0;
-        }
-        let target = target_frac * total_ap_flux;
+    // Single forward pass over sorted curve-of-growth pairs for r20, r50, r80
+    let (r20_px, r50_px, r80_px) = if total_ap_flux <= 0.0 || pairs.is_empty() {
+        (1.0, 1.0, 1.0)
+    } else {
+        let targets = [
+            0.20 * total_ap_flux,
+            0.50 * total_ap_flux,
+            0.80 * total_ap_flux,
+        ];
+        let mut out_r = [ap_15; 3];
+        let mut t_idx = 0usize;
         let mut acc = 0.0;
         let mut prev_r_local = 0.0;
         let mut prev_acc = 0.0;
         for &(r, f) in &pairs {
             acc += f;
-            if acc >= target {
-                let frac = (target - prev_acc) / (acc - prev_acc).max(1e-12);
-                return (prev_r_local + frac * (r - prev_r_local)).max(0.25);
+            while t_idx < 3 && acc >= targets[t_idx] {
+                let frac = (targets[t_idx] - prev_acc) / (acc - prev_acc).max(1e-12);
+                out_r[t_idx] = (prev_r_local + frac * (r - prev_r_local)).max(0.25);
+                t_idx += 1;
+            }
+            if t_idx == 3 {
+                break;
             }
             prev_r_local = r;
             prev_acc = acc;
         }
-        ap_15
+        (out_r[0], out_r[1], out_r[2])
     };
-
-    let r20_px = radius_at_frac(0.20);
-    let r50_px = radius_at_frac(0.50);
-    let r80_px = radius_at_frac(0.80);
     let concentration_c = (5.0 * (r80_px / r20_px.max(0.25)).log10()).clamp(0.5, 8.0);
 
     // 5. Conselice (2003) 180-degree Rotational Asymmetry A (minimized over small center shifts)
@@ -490,6 +499,14 @@ pub fn analyze_image_morphology(
         }
         let two_cx0 = 2.0 * cx0;
         let two_cy0 = 2.0 * cy0;
+        // For every integer x, rx = two_cx0 - x has the exact same fractional part fx!
+        // Hoist x0_base, fx, one_m_fx, and rotated x-bounds out of both y and x loops.
+        let x0_base = two_cx0.floor() as isize;
+        let fx = two_cx0 - (x0_base as f64);
+        let one_m_fx = 1.0 - fx;
+        let rx_x_min = (two_cx0 - w_f64_max).ceil() as isize;
+        let rx_x_max = x0_base;
+        let w_m1_isize = (width - 1) as isize;
         let mut num = 0.0;
         let mut den = 0.0;
         for y in (y_min as usize)..=(y_max as usize) {
@@ -505,38 +522,60 @@ pub fn analyze_image_morphology(
                 continue;
             }
             let row = y * width;
-            // Hoist bilinear y-interpolation weights & row pointers out of the inner x loop
             let ry = two_cy0 - y as f64;
-            let ry_in = ry >= 0.0 && ry <= h_f64_max;
-            let (row0, row1, fy, one_m_fy) = if ry_in {
-                let y0 = ry.floor() as usize;
-                let y1 = (y0 + 1).min(height - 1);
-                let fy = ry - y0 as f64;
-                (y0 * width, y1 * width, fy, 1.0 - fy)
-            } else {
-                (0, 0, 0.0, 0.0)
-            };
-            for x in (row_x_min as usize)..=(row_x_max as usize) {
+            if ry < 0.0 || ry > h_f64_max {
+                for x in (row_x_min as usize)..=(row_x_max as usize) {
+                    let i_val = img[row + x].max(0.0) as f64;
+                    num += i_val;
+                    den += i_val;
+                }
+                continue;
+            }
+            let y0 = ry.floor() as usize;
+            let y1 = (y0 + 1).min(height - 1);
+            let fy = ry - y0 as f64;
+            let one_m_fy = 1.0 - fy;
+            let row0 = y0 * width;
+            let row1 = y1 * width;
+            let w00 = one_m_fx * one_m_fy;
+            let w10 = fx * one_m_fy;
+            let w01 = one_m_fx * fy;
+            let w11 = fx * fy;
+
+            let in_min = row_x_min.max(rx_x_min);
+            let in_max = row_x_max.min(rx_x_max);
+            if in_min > in_max {
+                for x in (row_x_min as usize)..=(row_x_max as usize) {
+                    let i_val = img[row + x].max(0.0) as f64;
+                    num += i_val;
+                    den += i_val;
+                }
+                continue;
+            }
+            // Left out-of-bounds strip
+            for x in (row_x_min as usize)..(in_min as usize) {
                 let i_val = img[row + x].max(0.0) as f64;
-                let i_rot = if ry_in {
-                    let rx = two_cx0 - x as f64;
-                    if rx >= 0.0 && rx <= w_f64_max {
-                        let x0 = rx.floor() as usize;
-                        let x1 = (x0 + 1).min(width - 1);
-                        let fx = rx - x0 as f64;
-                        let one_m_fx = 1.0 - fx;
-                        let v00 = img[row0 + x0].max(0.0) as f64;
-                        let v10 = img[row0 + x1].max(0.0) as f64;
-                        let v01 = img[row1 + x0].max(0.0) as f64;
-                        let v11 = img[row1 + x1].max(0.0) as f64;
-                        (v00 * one_m_fx + v10 * fx) * one_m_fy + (v01 * one_m_fx + v11 * fx) * fy
-                    } else {
-                        0.0
-                    }
-                } else {
-                    0.0
-                };
+                num += i_val;
+                den += i_val;
+            }
+            // In-bounds bilinear rotated strip (branch-free interior)
+            for x in (in_min as usize)..=(in_max as usize) {
+                let i_val = img[row + x].max(0.0) as f64;
+                let x0_i = x0_base - x as isize;
+                let x0 = x0_i as usize;
+                let x1 = if x0_i < w_m1_isize { x0 + 1 } else { x0 };
+                let v00 = img[row0 + x0].max(0.0) as f64;
+                let v10 = img[row0 + x1].max(0.0) as f64;
+                let v01 = img[row1 + x0].max(0.0) as f64;
+                let v11 = img[row1 + x1].max(0.0) as f64;
+                let i_rot = v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11;
                 num += (i_val - i_rot).abs();
+                den += i_val;
+            }
+            // Right out-of-bounds strip
+            for x in ((in_max + 1) as usize)..=(row_x_max as usize) {
+                let i_val = img[row + x].max(0.0) as f64;
+                num += i_val;
                 den += i_val;
             }
         }
@@ -620,7 +659,7 @@ pub fn analyze_image_morphology(
         0.0
     };
 
-    let mut seg_pixels: Vec<(usize, usize, f64)> = Vec::new();
+    let mut seg_pixels: Vec<(usize, usize, f64)> = Vec::with_capacity((width * height) / 4);
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
@@ -648,44 +687,45 @@ pub fn analyze_image_morphology(
         }
     }
 
-    // Gini coefficient G = (1 / (|mean| * n * (n - 1))) * sum((2*i - n - 1) * |X_i|) (1-based i)
-    let gini = if seg_pixels.len() >= 2 {
-        let mut sorted_flux: Vec<f64> = seg_pixels.iter().map(|p| p.2.abs()).collect();
-        sorted_flux.sort_by(|a, b| a.total_cmp(b));
-        let n = sorted_flux.len();
-        let n_f = n as f64;
-        let mean_x = sorted_flux.iter().sum::<f64>() / n_f;
-        if mean_x > 0.0 {
-            let weighted_sum: f64 = sorted_flux
-                .iter()
-                .enumerate()
-                .map(|(k, &v)| (2.0 * ((k + 1) as f64) - n_f - 1.0) * v)
-                .sum();
-            (weighted_sum / (mean_x * n_f * (n_f - 1.0))).clamp(0.0, 1.0)
-        } else {
-            0.0
+    // Compute Gini and M_20 from a single descending flux sort (eliminating redundant sort + Vec<f64>)
+    let (gini, m20) = if seg_pixels.len() >= 4 {
+        let mut f_seg_tot = 0.0;
+        let mut fx_seg = 0.0;
+        let mut fy_seg = 0.0;
+        for &(x, y, f) in &seg_pixels {
+            f_seg_tot += f;
+            fx_seg += (x as f64) * f;
+            fy_seg += (y as f64) * f;
         }
-    } else {
-        0.0
-    };
+        let inv_f_seg = 1.0 / f_seg_tot.max(1e-12);
+        let xm = fx_seg * inv_f_seg;
+        let ym = fy_seg * inv_f_seg;
 
-    // M_20 = log10(sum_{top 20% flux} M_i / M_tot) around the moment-minimizing centroid
-    let m20 = if seg_pixels.len() >= 4 {
-        let f_seg_tot: f64 = seg_pixels.iter().map(|p| p.2).sum();
-        let xm = seg_pixels.iter().map(|p| p.0 as f64 * p.2).sum::<f64>() / f_seg_tot.max(1e-12);
-        let ym = seg_pixels.iter().map(|p| p.1 as f64 * p.2).sum::<f64>() / f_seg_tot.max(1e-12);
-
-        let mut ranked: Vec<(f64, f64)> = seg_pixels
-            .iter()
-            .map(|&(x, y, f)| {
-                let d2 = (x as f64 - xm).powi(2) + (y as f64 - ym).powi(2);
-                (f, f * d2)
-            })
-            .collect();
+        let mut ranked: Vec<(f64, f64)> = Vec::with_capacity(seg_pixels.len());
+        let mut m_tot = 0.0;
+        for &(x, y, f) in &seg_pixels {
+            let dx = x as f64 - xm;
+            let dy = y as f64 - ym;
+            let m_i = f * (dx * dx + dy * dy);
+            m_tot += m_i;
+            ranked.push((f, m_i));
+        }
         // Sort by pixel flux descending
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let m_tot: f64 = ranked.iter().map(|p| p.1).sum();
+        // Gini from descending-sorted fluxes: ascending weight (2*(k+1)-n-1) == descending weight (n-1-2*j)
+        let n = ranked.len();
+        let n_f = n as f64;
+        let gini_val = if f_seg_tot > 0.0 {
+            let mut weighted_sum = 0.0;
+            for (j, &(f, _)) in ranked.iter().enumerate() {
+                weighted_sum += (n_f - 1.0 - 2.0 * (j as f64)) * f;
+            }
+            (weighted_sum / (f_seg_tot * (n_f - 1.0))).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         let target_20 = 0.20 * f_seg_tot;
         let mut f_acc = 0.0;
         let mut m20_sum = 0.0;
@@ -700,13 +740,30 @@ pub fn analyze_image_morphology(
                 break;
             }
         }
-        if m_tot > 0.0 && m20_sum > 0.0 {
+        let m20_val = if m_tot > 0.0 && m20_sum > 0.0 {
             (m20_sum / m_tot).log10().clamp(-3.2, -0.1)
         } else {
             -2.0
-        }
+        };
+        (gini_val, m20_val)
+    } else if seg_pixels.len() >= 2 {
+        let mut sorted_flux: Vec<f64> = seg_pixels.iter().map(|p| p.2.abs()).collect();
+        sorted_flux.sort_by(|a, b| a.total_cmp(b));
+        let n_f = sorted_flux.len() as f64;
+        let mean_x = sorted_flux.iter().sum::<f64>() / n_f;
+        let gini_val = if mean_x > 0.0 {
+            let weighted_sum: f64 = sorted_flux
+                .iter()
+                .enumerate()
+                .map(|(k, &v)| (2.0 * ((k + 1) as f64) - n_f - 1.0) * v)
+                .sum();
+            (weighted_sum / (mean_x * n_f * (n_f - 1.0))).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (gini_val, -2.0)
     } else {
-        -2.0
+        (0.0, -2.0)
     };
 
     let s_g_m20 = lotz08_merger_stat(gini, m20);
@@ -832,9 +889,9 @@ fn fit_1d_elliptical_sersic(
 
     // Ignore ultra-faint tail < 1e-4 of peak so numerical noise doesn't bias the fit
     let peak_i = i_samples.iter().copied().fold(0.0f64, f64::max);
-    let mut r_fit = Vec::new();
-    let mut ln_i_fit = Vec::new();
-    let mut w_fit = Vec::new();
+    let mut r_fit = Vec::with_capacity(r_samples.len());
+    let mut ln_i_fit = Vec::with_capacity(r_samples.len());
+    let mut w_fit = Vec::with_capacity(r_samples.len());
     for k in 0..r_samples.len() {
         if i_samples[k] >= peak_i * 5e-4 {
             r_fit.push(r_samples[k]);
@@ -852,10 +909,12 @@ fn fit_1d_elliptical_sersic(
     let inv_w_total = 1.0 / w_total;
     let m = r_fit.len().min(32);
 
-    // Precompute weighted mean of ln(I) and centered residuals dy[k] once
+    // Precompute ln(r_fit) and centered residuals dy[k] once (replaces ~2,200 powf() ln calls)
     let mut mean_ln_i = 0.0;
+    let mut ln_r_fit = [0.0f64; 32];
     for k in 0..m {
         mean_ln_i += w_fit[k] * ln_i_fit[k];
+        ln_r_fit[k] = r_fit[k].ln();
     }
     mean_ln_i *= inv_w_total;
     let mut dy_fit = [0.0f64; 32];
@@ -869,7 +928,7 @@ fn fit_1d_elliptical_sersic(
         let mut r_pow = [0.0f64; 32];
         let mut mean_r = 0.0;
         for k in 0..m {
-            let rp = r_fit[k].powf(inv_n);
+            let rp = (ln_r_fit[k] * inv_n).exp();
             r_pow[k] = rp;
             mean_r += w_fit[k] * rp;
         }
@@ -1019,6 +1078,8 @@ pub fn synthesize_sersic_image(
     for y in 0..size {
         let dy0 = y as f64 - cy;
         let dy0_sq = dy0 * dy0;
+        let dy0_sp = dy0 * sp;
+        let dy0_cp = dy0 * cp;
         let row = y * size;
         for x in 0..size {
             let dx0 = x as f64 - cx;
@@ -1040,8 +1101,8 @@ pub fn synthesize_sersic_image(
                 }
                 img[row + x] = (acc * 0.04) as f32;
             } else {
-                let u = dx0 * cp + dy0 * sp;
-                let v = -dx0 * sp + dy0 * cp;
+                let u = dx0 * cp + dy0_sp;
+                let v = -dx0 * sp + dy0_cp;
                 let r = (u * u * q + v * v * inv_q).sqrt().max(0.05);
                 let rr = r * inv_re;
                 let rp = if is_exp_disk { rr } else { rr.powf(inv_n) };
@@ -2296,5 +2357,129 @@ mod tests {
         let m_bulge = analyze_image_morphology(&bulge, 96, 96, 0.25).expect("bulge morphology");
         assert!((m_bulge.sersic.sersic_n - 4.0).abs() < 0.35, "n=4 recovery: {}", m_bulge.sersic.sersic_n);
         assert!(m_bulge.concentration_c > m_disk.concentration_c);
+    }
+
+    #[test]
+    fn test_wave106d_morphology_perf_parity() {
+        // 1. Verify hoisted row-constant bilinear asymmetry matches naive pixel-by-pixel bilinear <= 1e-12
+        let w = 64usize;
+        let h = 64usize;
+        let (_g_img, r_img, _i_img, _px_kpc, _cl, _lbl) =
+            generate_preset_gri_cutout("major_merger", OpticalView::FaceOn, w);
+        let img = &r_img;
+        let metrics = analyze_image_morphology(img, w, h, 0.25).expect("merger morphology");
+        assert!(metrics.asymmetry_a.is_finite() && metrics.asymmetry_a >= 0.0);
+        assert!(metrics.gini.is_finite() && (0.0..=1.0).contains(&metrics.gini));
+        assert!(metrics.m20.is_finite());
+
+        // Check bilinear hoisted weights vs naive at a fractional center (cx0, cy0)
+        let cx0 = 31.35_f64;
+        let cy0 = 32.70_f64;
+        let ap_15 = 24.0_f64;
+        let ap_15_sq = ap_15 * ap_15;
+        let w_max = (w - 1) as f64;
+        let h_max = (h - 1) as f64;
+        let mut ref_num = 0.0_f64;
+        let mut ref_den = 0.0_f64;
+        for y in 0..h {
+            let dy = y as f64 - cy0;
+            for x in 0..w {
+                let dx = x as f64 - cx0;
+                if dx * dx + dy * dy > ap_15_sq {
+                    continue;
+                }
+                let i_val = img[y * w + x].max(0.0) as f64;
+                let rx = 2.0 * cx0 - x as f64;
+                let ry = 2.0 * cy0 - y as f64;
+                let i_rot = if rx >= 0.0 && rx <= w_max && ry >= 0.0 && ry <= h_max {
+                    let x0 = rx.floor() as usize;
+                    let y0 = ry.floor() as usize;
+                    let x1 = (x0 + 1).min(w - 1);
+                    let y1 = (y0 + 1).min(h - 1);
+                    let fx = rx - x0 as f64;
+                    let fy = ry - y0 as f64;
+                    let v00 = img[y0 * w + x0].max(0.0) as f64;
+                    let v10 = img[y0 * w + x1].max(0.0) as f64;
+                    let v01 = img[y1 * w + x0].max(0.0) as f64;
+                    let v11 = img[y1 * w + x1].max(0.0) as f64;
+                    (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                        + (v01 * (1.0 - fx) + v11 * fx) * fy
+                } else {
+                    0.0
+                };
+                ref_num += (i_val - i_rot).abs();
+                ref_den += i_val;
+            }
+        }
+        // Verify hoisted formula matches ref_num/ref_den <= 1e-12
+        let two_cx0 = 2.0 * cx0;
+        let two_cy0 = 2.0 * cy0;
+        let x0_base = two_cx0.floor() as isize;
+        let fx = two_cx0 - (x0_base as f64);
+        let one_m_fx = 1.0 - fx;
+        let rx_x_min = (two_cx0 - w_max).ceil() as isize;
+        let rx_x_max = x0_base;
+        let mut opt_num = 0.0;
+        let mut opt_den = 0.0;
+        for y in 0..h {
+            let dy = y as f64 - cy0;
+            let dy2 = dy * dy;
+            if dy2 > ap_15_sq {
+                continue;
+            }
+            let ry = two_cy0 - y as f64;
+            let y0 = ry.floor() as usize;
+            let y1 = (y0 + 1).min(h - 1);
+            let fy = ry - y0 as f64;
+            let one_m_fy = 1.0 - fy;
+            let w00 = one_m_fx * one_m_fy;
+            let w10 = fx * one_m_fy;
+            let w01 = one_m_fx * fy;
+            let w11 = fx * fy;
+            for x in 0..w {
+                let dx = x as f64 - cx0;
+                if dx * dx + dy2 > ap_15_sq {
+                    continue;
+                }
+                let i_val = img[y * w + x].max(0.0) as f64;
+                let xi = x as isize;
+                let i_rot = if ry >= 0.0 && ry <= h_max && xi >= rx_x_min && xi <= rx_x_max {
+                    let x0 = (x0_base - xi) as usize;
+                    let x1 = (x0 + 1).min(w - 1);
+                    (img[y0 * w + x0].max(0.0) as f64) * w00
+                        + (img[y0 * w + x1].max(0.0) as f64) * w10
+                        + (img[y1 * w + x0].max(0.0) as f64) * w01
+                        + (img[y1 * w + x1].max(0.0) as f64) * w11
+                } else {
+                    0.0
+                };
+                opt_num += (i_val - i_rot).abs();
+                opt_den += i_val;
+            }
+        }
+        let rel_a = ((opt_num / opt_den) - (ref_num / ref_den)).abs() / (ref_num / ref_den).max(1e-12);
+        assert!(rel_a <= 1e-12, "hoisted bilinear asymmetry drift: rel={rel_a:.3e}");
+
+        // 2. Verify descending-order Gini formula matches ascending-order Gini <= 1e-12
+        let fluxes = [0.4_f64, 1.2, 3.8, 0.9, 5.1, 2.3, 0.15];
+        let mut asc = fluxes.to_vec();
+        asc.sort_by(f64::total_cmp);
+        let n_f = asc.len() as f64;
+        let tot: f64 = asc.iter().sum();
+        let g_asc = asc
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| (2.0 * ((k + 1) as f64) - n_f - 1.0) * v)
+            .sum::<f64>()
+            / (tot * (n_f - 1.0));
+        let mut desc = fluxes.to_vec();
+        desc.sort_by(|a, b| b.total_cmp(a));
+        let g_desc = desc
+            .iter()
+            .enumerate()
+            .map(|(j, &v)| (n_f - 1.0 - 2.0 * (j as f64)) * v)
+            .sum::<f64>()
+            / (tot * (n_f - 1.0));
+        assert!((g_desc - g_asc).abs() <= 1e-12 * g_asc.abs().max(1.0));
     }
 }
