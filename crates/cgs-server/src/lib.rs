@@ -110,6 +110,7 @@ pub mod trident_yt_api;
 pub mod halotools_toolkit_api;
 pub mod universal_import_api;
 pub mod upstream_dynamics_api;
+pub mod upstream_rt_api;
 pub mod upstream_runner;
 pub mod upstream_sed_api;
 pub mod upstream_spec_api;
@@ -1965,6 +1966,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/upstream/browse",
             get(upstream_runner::upstream_browse_handler),
+        )
+        // Phase B3: Real Upstream Photoionization, Radiative Transfer & Nebular Pipeline Wrapper
+        .route(
+            "/api/upstream-rt/status",
+            get(upstream_rt_api::upstream_rt_status_handler),
+        )
+        .route(
+            "/api/upstream-rt/generate-deck",
+            post(upstream_rt_api::upstream_rt_generate_deck_handler),
+        )
+        .route(
+            "/api/upstream-rt/run",
+            post(upstream_rt_api::upstream_rt_run_handler),
         )
         // Phase B4: Real Upstream Galactic Dynamics & Dark Matter Halo Workbench Wrapper
         .route(

@@ -1072,6 +1072,18 @@ const LAB_GLASS_SPECS: Readonly<Record<string, LabGlassSpec>> = {
     `,
   },
 
+  'upstream-rt-workbench': {
+    palette: PAL_PRISM_CYAN,
+    renderArtwork: (p) => `
+      <polygon points="24,10 37,33 11,33" fill="none" stroke="url(#${p}-fg1)" stroke-width="1.7" stroke-linejoin="round"/>
+      <line x1="8" y1="24" x2="18.5" y2="21.5" stroke="#fde68a" stroke-width="1.8" stroke-linecap="round"/>
+      <line x1="29.5" y1="20.5" x2="40" y2="16" stroke="#38bdf8" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="30.5" y1="23.5" x2="40.5" y2="24" stroke="#34d399" stroke-width="1.6" stroke-linecap="round"/>
+      <line x1="29.5" y1="26.5" x2="40" y2="32" stroke="#f472b6" stroke-width="1.6" stroke-linecap="round"/>
+      <circle cx="24" cy="24" r="3" fill="url(#${p}-fg2)"/>
+    `,
+  },
+
   'upstream-dynamics-workbench': {
     palette: PAL_VIOLET_ASTRO,
     renderArtwork: (p) => `
