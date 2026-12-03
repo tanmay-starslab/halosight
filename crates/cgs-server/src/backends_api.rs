@@ -9,10 +9,11 @@
 //!   preferences (`"auto"` | `"upstream"` | `"preview"`) in server config state.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Query, State},
@@ -230,6 +231,55 @@ pub struct BackendsState {
     semaphore: Arc<Semaphore>,
 }
 
+fn write_atomic_exclusive(target: &Path, prefix: &str, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target path has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_name = format!(".{prefix}.tmp.{pid}.{seq}.{nanos:x}");
+        let tmp_path = parent.join(tmp_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        match opts.open(&tmp_path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|_| file.flush()) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                drop(file);
+                if let Err(e) = std::fs::rename(&tmp_path, target) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Exhausted attempts to allocate exclusive temp file",
+    ))
+}
+
 impl BackendsState {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         let cache_dir = cache_dir.into();
@@ -269,23 +319,10 @@ impl BackendsState {
         };
         let payload = serde_json::to_vec_pretty(&cfg)
             .map_err(|e| format!("Failed to serialize backend modes: {e}"))?;
-        if let Some(parent) = self.config_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create backend config directory: {e}"))?;
-        }
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            "backends_modes.json.tmp.{}.{seq}",
-            std::process::id()
-        );
-        let tmp_path = self.config_path.with_file_name(tmp_name);
-        std::fs::write(&tmp_path, payload)
-            .map_err(|e| format!("Failed to write backend modes temp file: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp_path, &self.config_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Failed to persist backend modes: {e}"));
-        }
-        Ok(())
+        write_atomic_exclusive(&self.config_path, "backends_modes.json", &payload).map_err(|e| {
+            tracing::warn!("Failed to persist backend modes to {:?}: {e}", self.config_path);
+            "Failed to persist backend execution mode preferences".to_string()
+        })
     }
 }
 
@@ -349,19 +386,8 @@ fn materialize_embedded_probe(cache_dir: &Path) -> Option<PathBuf> {
             return Some(target);
         }
     }
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = cache_dir.join(format!(
-        "cgs_backends_probe.py.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    if std::fs::write(&tmp_path, EMBEDDED_PROBE_SCRIPT).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return None;
-    }
-    if std::fs::rename(&tmp_path, &target).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return None;
-    }
+    write_atomic_exclusive(&target, "cgs_backends_probe.py", EMBEDDED_PROBE_SCRIPT.as_bytes())
+        .ok()?;
     Some(target)
 }
 
@@ -469,8 +495,26 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
 }
 
 async fn run_probe_uncached(backends: &BackendsState) -> (BackendsStatusResponse, bool) {
-    let py_bin = resolve_python_executable();
-    let Some(script_path) = locate_probe_script(&backends.cache_dir) else {
+    let cache_dir = backends.cache_dir.clone();
+    let prep = tokio::task::spawn_blocking(move || {
+        let py_bin = resolve_python_executable();
+        let script_path = locate_probe_script(&cache_dir);
+        (py_bin, script_path)
+    })
+    .await;
+    let (py_bin, script_path_opt) = match prep {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                fallback_status(
+                    "python3",
+                    "Backend probe preparation worker failed.".to_string(),
+                ),
+                false,
+            );
+        }
+    };
+    let Some(script_path) = script_path_opt else {
         return (
             fallback_status(
                 &py_bin,
@@ -598,7 +642,8 @@ pub async fn backends_status_handler(
         let mut guard = state.backends.probe_cache.lock().await;
         *guard = Some((Instant::now(), fresh.clone()));
     }
-    Json(apply_modes_overlay(fresh, &modes))
+    let latest_modes = state.backends.snapshot_modes();
+    Json(apply_modes_overlay(fresh, &latest_modes))
 }
 
 /// `POST /api/backends/mode`
@@ -608,33 +653,42 @@ pub async fn backends_mode_handler(
 ) -> Response {
     if req.reset.unwrap_or(false) {
         let _persist_guard = state.backends.persist_lock.lock().await;
-        let (previous, snapshot) = {
-            let Ok(mut guard) = state.backends.modes.write() else {
+        let next_modes: BTreeMap<String, BackendExecutionMode> = BTreeMap::new();
+        let backends_for_io = state.backends.clone();
+        let snapshot_for_io = next_modes.clone();
+        let persist_res =
+            tokio::task::spawn_blocking(move || backends_for_io.persist_modes(&snapshot_for_io))
+                .await;
+        match persist_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "ok": false, "error": "Backend state lock poisoned" })),
+                    Json(serde_json::json!({ "ok": false, "error": err })),
                 )
                     .into_response();
-            };
-            let prev = guard.clone();
-            guard.clear();
-            (prev, guard.clone())
-        };
-        if let Err(err) = state.backends.persist_modes(&snapshot) {
-            if let Ok(mut guard) = state.backends.modes.write() {
-                *guard = previous;
             }
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "ok": false, "error": "Backend persistence worker failed" })),
+                )
+                    .into_response();
+            }
+        }
+        let Ok(mut guard) = state.backends.modes.write() else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "ok": false, "error": err })),
+                Json(serde_json::json!({ "ok": false, "error": "Backend state lock poisoned" })),
             )
                 .into_response();
-        }
+        };
+        *guard = next_modes.clone();
         return (
             StatusCode::OK,
             Json(BackendsModeResponse {
                 ok: true,
-                modes: snapshot,
+                modes: next_modes,
                 updated: Vec::new(),
             }),
         )
@@ -725,41 +779,61 @@ pub async fn backends_mode_handler(
 
     let mut updated = Vec::with_capacity(pending.len());
     let _persist_guard = state.backends.persist_lock.lock().await;
-    let (previous, snapshot) = {
-        let Ok(mut guard) = state.backends.modes.write() else {
+    let mut next_modes = {
+        let Ok(guard) = state.backends.modes.read() else {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "ok": false, "error": "Backend state lock poisoned" })),
             )
                 .into_response();
         };
-        let prev = guard.clone();
-        for (id, mode) in pending {
-            if mode == BackendExecutionMode::Auto {
-                guard.remove(&id);
-            } else {
-                guard.insert(id.clone(), mode);
-            }
-            updated.push(id);
-        }
-        (prev, guard.clone())
+        guard.clone()
     };
-
-    if let Err(err) = state.backends.persist_modes(&snapshot) {
-        if let Ok(mut guard) = state.backends.modes.write() {
-            *guard = previous;
+    for (id, mode) in pending {
+        if mode == BackendExecutionMode::Auto {
+            next_modes.remove(&id);
+        } else {
+            next_modes.insert(id.clone(), mode);
         }
+        updated.push(id);
+    }
+
+    let backends_for_io = state.backends.clone();
+    let snapshot_for_io = next_modes.clone();
+    let persist_res =
+        tokio::task::spawn_blocking(move || backends_for_io.persist_modes(&snapshot_for_io)).await;
+    match persist_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "ok": false, "error": "Backend persistence worker failed" })),
+            )
+                .into_response();
+        }
+    }
+
+    let Ok(mut guard) = state.backends.modes.write() else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "ok": false, "error": err })),
+            Json(serde_json::json!({ "ok": false, "error": "Backend state lock poisoned" })),
         )
             .into_response();
-    }
+    };
+    *guard = next_modes.clone();
+
     (
         StatusCode::OK,
         Json(BackendsModeResponse {
             ok: true,
-            modes: snapshot,
+            modes: next_modes,
             updated,
         }),
     )
@@ -1072,6 +1146,21 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(state.backends.mode_for("pyneb"), BackendExecutionMode::Auto);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_exclusive_persists_cleanly_without_leaving_temp_files() {
+        let dir = crate::test_temp::unique_test_dir("cgs_backends_atomic_excl");
+        let target = dir.join("backends_modes.json");
+        write_atomic_exclusive(&target, "backends_modes.json", br#"{"modes":{}}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"modes":{}}"#);
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["backends_modes.json".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
