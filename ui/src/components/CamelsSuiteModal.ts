@@ -157,7 +157,24 @@ export class CamelsSuiteModal {
     }
   }
 
+  private destroyed = false;
+  private analyzeAbortController: AbortController | null = null;
+  private exportAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.reqSeq += 1;
+    if (this.fetchTimer !== null) {
+      window.clearTimeout(this.fetchTimer);
+      this.fetchTimer = null;
+    }
+    this.analyzeAbortController?.abort();
+    this.analyzeAbortController = null;
+    this.exportAbortController?.abort();
+    this.exportAbortController = null;
+  }
+
   close(opts?: { silent?: boolean }): void {
+    this.abortPendingRequests();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -491,6 +508,10 @@ export class CamelsSuiteModal {
   }
 
   private async runAnalysis(): Promise<void> {
+    if (this.destroyed) return;
+    this.analyzeAbortController?.abort();
+    const controller = new AbortController();
+    this.analyzeAbortController = controller;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing...';
     try {
@@ -498,35 +519,53 @@ export class CamelsSuiteModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.buildPayload()),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const res = (await resp.json()) as CamelsAnalyzeResult;
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.data = res;
       this.statusEl.textContent = `R₂₀₀c = ${res.params.r200c_kpc.toFixed(0)} kpc`;
       this.renderTable();
       this.redrawAllPlots();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Offline';
       this.opts.onNotify?.('CAMELS analysis failed', String(err));
+    } finally {
+      if (this.analyzeAbortController === controller) {
+        this.analyzeAbortController = null;
+      }
     }
   }
 
   private async exportData(format: 'csv' | 'latex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortController?.abort();
+    const controller = new AbortController();
+    this.exportAbortController = controller;
     try {
       const resp = await fetch(`${API_BASE}/api/camels/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ format, params: this.buildPayload() }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const payload = (await resp.json()) as { filename: string; content: string };
+      if (this.destroyed || controller.signal.aborted) return;
       const blob = new Blob([payload.content], { type: 'text/plain;charset=utf-8' });
       triggerBlobDownload(blob, payload.filename);
       this.opts.onNotify?.('Exported CAMELS table', payload.filename);
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted) return;
       this.opts.onNotify?.('CAMELS export failed', String(err));
+    } finally {
+      if (this.exportAbortController === controller) {
+        this.exportAbortController = null;
+      }
     }
   }
 
@@ -777,7 +816,9 @@ export class CamelsSuiteModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.close({ silent: true });
+    this.abortPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.resizeObserver?.disconnect();

@@ -579,7 +579,7 @@ pub async fn load_ic_handler(
             .into_response();
     }
 
-    if let Ok(meta) = std::fs::metadata(&canonical) {
+    if let Ok(meta) = tokio::fs::metadata(&canonical).await {
         if meta.len() > MAX_IC_FILE_BYTES {
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,

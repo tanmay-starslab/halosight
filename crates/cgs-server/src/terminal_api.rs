@@ -31,7 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,8 +61,12 @@ pub const MAX_SESSION_RING_CHUNKS: usize = 512;
 pub const MAX_SESSION_RING_BYTES: usize = 512 * 1024;
 /// Capacity of the per-session real-time SSE broadcast channel.
 pub const SESSION_STREAM_CHANNEL_CAP: usize = 256;
+/// Maximum concurrent terminal SSE subscribers across all sessions.
+pub const MAX_TERMINAL_SSE_CLIENTS: usize = 32;
 /// Keep-alive comment interval for SSE terminal streams.
 const SSE_KEEPALIVE_SECS: u64 = 15;
+/// Maximum time to wait when writing/flushing an SSE frame into the duplex pipe.
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pre-built quick-command snippet for astrophysics & cluster workflows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -561,6 +565,43 @@ pub struct TerminalState {
     sessions: Arc<RwLock<HashMap<String, Arc<TerminalSession>>>>,
     /// Monotonic counter for session IDs.
     next_session_seq: Arc<AtomicU64>,
+    /// Active concurrent SSE subscriber count.
+    active_sse_clients: Arc<AtomicUsize>,
+}
+
+/// RAII guard tracking an active terminal SSE subscriber slot.
+pub(crate) struct TerminalSseClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl TerminalSseClientGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    })
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for TerminalSseClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for TerminalState {
@@ -578,7 +619,18 @@ impl TerminalState {
             python_env_override: None,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             next_session_seq: Arc::new(AtomicU64::new(1)),
+            active_sse_clients: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Atomically acquire a terminal SSE subscriber slot up to `MAX_TERMINAL_SSE_CLIENTS`.
+    pub(crate) fn try_acquire_sse_client(&self) -> Option<TerminalSseClientGuard> {
+        TerminalSseClientGuard::try_acquire(&self.active_sse_clients, MAX_TERMINAL_SSE_CLIENTS)
+    }
+
+    /// Current number of active terminal SSE subscribers.
+    pub fn active_sse_client_count(&self) -> usize {
+        self.active_sse_clients.load(Ordering::Acquire)
     }
 
     /// Override opt-in flag explicitly (primarily for deterministic security tests).
@@ -1793,6 +1845,36 @@ fn format_sse_frame(event_name: &str, id: Option<u64>, data: &str) -> String {
     frame
 }
 
+async fn write_sse_bytes_with_timeout(
+    writer: &mut tokio::io::DuplexStream,
+    bytes: &[u8],
+    flush: bool,
+    timeout: Duration,
+) -> Result<(), ()> {
+    match tokio::time::timeout(timeout, async {
+        writer.write_all(bytes).await?;
+        if flush {
+            writer.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+async fn flush_sse_with_timeout(
+    writer: &mut tokio::io::DuplexStream,
+    timeout: Duration,
+) -> Result<(), ()> {
+    match tokio::time::timeout(timeout, writer.flush()).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(()),
+    }
+}
+
 /// `GET /api/terminal/sessions/{id}/stream`
 ///
 /// Real-time Server-Sent Events (SSE) output stream for an interactive terminal session.
@@ -1817,6 +1899,17 @@ pub async fn session_stream_handler(
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("Terminal session '{id}' not found.") })),
+        )
+            .into_response();
+    };
+
+    let Some(sse_guard) = state.terminal.try_acquire_sse_client() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!("Maximum concurrent terminal SSE clients ({MAX_TERMINAL_SSE_CLIENTS}) reached."),
+                "max_clients": MAX_TERMINAL_SSE_CLIENTS,
+            })),
         )
             .into_response();
     };
@@ -1847,11 +1940,15 @@ pub async fn session_stream_handler(
     let stream_session = Arc::clone(&session);
 
     tokio::spawn(async move {
+        let _sse_guard = sse_guard;
         let mut last_sent_seq = since_seq.unwrap_or(0);
 
         if let Ok(json_str) = serde_json::to_string(&snapshot_event) {
             let frame = format_sse_frame("snapshot", None, &json_str);
-            if writer.write_all(frame.as_bytes()).await.is_err() {
+            if write_sse_bytes_with_timeout(&mut writer, frame.as_bytes(), false, SSE_WRITE_TIMEOUT)
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -1861,13 +1958,24 @@ pub async fn session_stream_handler(
                 last_sent_seq = chunk.seq;
                 if let Ok(json_str) = serde_json::to_string(&chunk) {
                     let frame = format_sse_frame("chunk", Some(chunk.seq), &json_str);
-                    if writer.write_all(frame.as_bytes()).await.is_err() {
+                    if write_sse_bytes_with_timeout(
+                        &mut writer,
+                        frame.as_bytes(),
+                        false,
+                        SSE_WRITE_TIMEOUT,
+                    )
+                    .await
+                    .is_err()
+                    {
                         return;
                     }
                 }
             }
         }
-        if writer.flush().await.is_err() {
+        if flush_sse_with_timeout(&mut writer, SSE_WRITE_TIMEOUT)
+            .await
+            .is_err()
+        {
             return;
         }
 
@@ -1883,8 +1991,14 @@ pub async fn session_stream_handler(
                                 last_sent_seq = chunk.seq;
                                 if let Ok(json_str) = serde_json::to_string(&chunk) {
                                     let frame = format_sse_frame("chunk", Some(chunk.seq), &json_str);
-                                    if writer.write_all(frame.as_bytes()).await.is_err()
-                                        || writer.flush().await.is_err()
+                                    if write_sse_bytes_with_timeout(
+                                        &mut writer,
+                                        frame.as_bytes(),
+                                        true,
+                                        SSE_WRITE_TIMEOUT,
+                                    )
+                                    .await
+                                    .is_err()
                                     {
                                         break;
                                     }
@@ -1894,8 +2008,14 @@ pub async fn session_stream_handler(
                         Ok(ev @ TerminalStreamEvent::Status { .. }) => {
                             if let Ok(json_str) = serde_json::to_string(&ev) {
                                 let frame = format_sse_frame("status", None, &json_str);
-                                if writer.write_all(frame.as_bytes()).await.is_err()
-                                    || writer.flush().await.is_err()
+                                if write_sse_bytes_with_timeout(
+                                    &mut writer,
+                                    frame.as_bytes(),
+                                    true,
+                                    SSE_WRITE_TIMEOUT,
+                                )
+                                .await
+                                .is_err()
                                 {
                                     break;
                                 }
@@ -1904,8 +2024,14 @@ pub async fn session_stream_handler(
                         Ok(ev @ TerminalStreamEvent::Cleared { .. }) => {
                             if let Ok(json_str) = serde_json::to_string(&ev) {
                                 let frame = format_sse_frame("cleared", None, &json_str);
-                                if writer.write_all(frame.as_bytes()).await.is_err()
-                                    || writer.flush().await.is_err()
+                                if write_sse_bytes_with_timeout(
+                                    &mut writer,
+                                    frame.as_bytes(),
+                                    true,
+                                    SSE_WRITE_TIMEOUT,
+                                )
+                                .await
+                                .is_err()
                                 {
                                     break;
                                 }
@@ -1914,8 +2040,14 @@ pub async fn session_stream_handler(
                         Ok(ev @ TerminalStreamEvent::Snapshot { .. }) => {
                             if let Ok(json_str) = serde_json::to_string(&ev) {
                                 let frame = format_sse_frame("snapshot", None, &json_str);
-                                if writer.write_all(frame.as_bytes()).await.is_err()
-                                    || writer.flush().await.is_err()
+                                if write_sse_bytes_with_timeout(
+                                    &mut writer,
+                                    frame.as_bytes(),
+                                    true,
+                                    SSE_WRITE_TIMEOUT,
+                                )
+                                .await
+                                .is_err()
                                 {
                                     break;
                                 }
@@ -1924,8 +2056,13 @@ pub async fn session_stream_handler(
                         Ok(ev @ TerminalStreamEvent::Closed { .. }) => {
                             if let Ok(json_str) = serde_json::to_string(&ev) {
                                 let frame = format_sse_frame("closed", None, &json_str);
-                                let _ = writer.write_all(frame.as_bytes()).await;
-                                let _ = writer.flush().await;
+                                let _ = write_sse_bytes_with_timeout(
+                                    &mut writer,
+                                    frame.as_bytes(),
+                                    true,
+                                    SSE_WRITE_TIMEOUT,
+                                )
+                                .await;
                             }
                             break;
                         }
@@ -1939,13 +2076,24 @@ pub async fn session_stream_handler(
                                     last_sent_seq = chunk.seq;
                                     if let Ok(json_str) = serde_json::to_string(&chunk) {
                                         let frame = format_sse_frame("chunk", Some(chunk.seq), &json_str);
-                                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                                        if write_sse_bytes_with_timeout(
+                                            &mut writer,
+                                            frame.as_bytes(),
+                                            false,
+                                            SSE_WRITE_TIMEOUT,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
                                             return;
                                         }
                                     }
                                 }
                             }
-                            if writer.flush().await.is_err() {
+                            if flush_sse_with_timeout(&mut writer, SSE_WRITE_TIMEOUT)
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -1953,8 +2101,14 @@ pub async fn session_stream_handler(
                     }
                 }
                 () = &mut keepalive => {
-                    if writer.write_all(b": keepalive\n\n").await.is_err()
-                        || writer.flush().await.is_err()
+                    if write_sse_bytes_with_timeout(
+                        &mut writer,
+                        b": keepalive\n\n",
+                        true,
+                        SSE_WRITE_TIMEOUT,
+                    )
+                    .await
+                    .is_err()
                     {
                         break;
                     }
@@ -4233,5 +4387,116 @@ mod tests {
         assert_eq!(del_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn terminal_sse_client_cap_returns_503_and_releases_on_drop() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-sse-cap");
+        let ui_dir = root.join("ui");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+
+        let mut state = AppState::new(ui_dir, cache_dir);
+        state.terminal = TerminalState::new()
+            .with_enabled_override(true)
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state.clone());
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "label": "sse-cap-test", "activate_env": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created = read_json(create_resp).await;
+        let session_id = created["id"].as_str().unwrap().to_string();
+
+        // Saturate all SSE client slots.
+        let mut guards = Vec::with_capacity(MAX_TERMINAL_SSE_CLIENTS);
+        for _ in 0..MAX_TERMINAL_SSE_CLIENTS {
+            guards.push(
+                state
+                    .terminal
+                    .try_acquire_sse_client()
+                    .expect("slot should be available under cap"),
+            );
+        }
+        assert_eq!(
+            state.terminal.active_sse_client_count(),
+            MAX_TERMINAL_SSE_CLIENTS
+        );
+        assert!(state.terminal.try_acquire_sse_client().is_none());
+
+        // HTTP stream request must fail fast with 503 Service Unavailable.
+        let resp_503 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_503 = read_json(resp_503).await;
+        assert_eq!(
+            body_503["max_clients"].as_u64(),
+            Some(MAX_TERMINAL_SSE_CLIENTS as u64)
+        );
+
+        // Dropping one guard releases a slot and allows a new stream to open.
+        guards.pop();
+        assert_eq!(
+            state.terminal.active_sse_client_count(),
+            MAX_TERMINAL_SSE_CLIENTS - 1
+        );
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/api/terminal/sessions/{session_id}/stream"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        drop(resp_ok);
+        drop(guards);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sse_write_timeout_terminates_stalled_duplex_pipe() {
+        let (mut writer, _reader) = tokio::io::duplex(64);
+        // Writing more than the 64-byte duplex capacity without draining `_reader` must time out.
+        let payload = vec![b'x'; 256];
+        let res = write_sse_bytes_with_timeout(
+            &mut writer,
+            &payload,
+            true,
+            Duration::from_millis(40),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "stalled duplex pipe write should time out cleanly"
+        );
     }
 }
