@@ -267,6 +267,11 @@ describe('Wave 85A Progressive Multi-Resolution 3D LOD Streaming', () => {
     assert.ok(viewer3dSrc.includes('data-tooltip="Progressive 3D volume resolution status"'));
     assert.ok(!viewer3dSrc.includes('id="v3-lod-hud" title='), 'must not use raw title= on LOD HUD');
     assert.ok(viewer3dSrc.includes('activeFieldAbort'), 'viewer3d.js must track AbortController for stale fetches');
+    assert.ok(viewer3dSrc.includes('hasPriorBound()'), 'viewer3d.js must disable exact texelFetch while 32^3 prior is bound');
+    assert.ok(viewer3dSrc.includes('!isSoftGL && !priorBound'), 'uExact must be 0 when priorBound is true');
+    assert.ok(viewer3dSrc.includes('proj: {kind: "column"'), 'offline fallback manifest must supply proj metadata for nH');
+    assert.ok(viewer3dSrc.includes('vol_window: [-5.5, -1.5]'), 'offline fallback manifest must supply vol_window metadata');
+    assert.ok(viewer3dSrc.includes('if (U[sl]?.value === prev.tex) U[sl].value = it.tex'), 'setTexReplacePrior must rebind slots before disposing prior texture');
     assert.ok(vizloadSrc.includes('opts.signal'), 'vizload.js must forward AbortSignal');
     assert.ok(viewportSrc.includes("msg.type === 'cgs:lod-stage'"), 'Viewport3D.ts must handle cgs:lod-stage');
     assert.ok(viewportSrc.includes('cgs-lod-hud'), 'Viewport3D.ts must render Calm Graphite LOD HUD');

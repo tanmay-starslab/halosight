@@ -581,18 +581,53 @@ async function create(app, opts = {}) {
         yhat: frame.yhat || [0, 1, 0],
       },
       levels: {
-        L0: {n: 32, half_kpc: h0, r_mask_kpc: h0},
-        S0: {n: 32, half_kpc: h0 * 0.45},
+        L0: {n: 32, half_kpc: h0, voxel_kpc: (2 * h0) / 32, r_mask_kpc: h0},
+        S0: {n: 32, half_kpc: h0 * 0.45, voxel_kpc: (2 * h0 * 0.45) / 32, r_mask_kpc: null},
       },
       gas: {
         levels: ["L0"],
         fields: {
-          nH: {label: "Gas density", units: "cm^-3", vmin: -6.5, vmax: -0.5, cubes: {L0: {n: 32, raw_bytes: 32768}}},
-          T: {label: "Temperature", units: "K", vmin: 4.0, vmax: 7.0, cubes: {L0: {n: 32, raw_bytes: 32768}}},
-          Z: {label: "Metallicity", units: "Zsun", vmin: -2.5, vmax: 0.5, cubes: {L0: {n: 32, raw_bytes: 32768}}},
+          nH: {
+            label: "Gas density",
+            units: "cm^-3",
+            kind: "density",
+            vmin: -6.5,
+            vmax: -0.5,
+            cmap: "tng_dusk",
+            proj: {kind: "column", vmin: 17.5, vmax: 21.5},
+            vol_window: [-5.5, -1.5],
+            cubes: {L0: {n: 32, vmin: -6.5, vmax: -0.5, raw_bytes: 32768}},
+          },
+          T: {
+            label: "Temperature",
+            units: "K",
+            kind: "mass_weighted",
+            vmin: 4.0,
+            vmax: 7.0,
+            cmap: "magma",
+            proj: {kind: "weighted_mean", vmin: 4.5, vmax: 6.5},
+            vol_window: [4.5, 6.5],
+            cubes: {L0: {n: 32, vmin: 4.0, vmax: 7.0, raw_bytes: 32768}},
+          },
+          Z: {
+            label: "Metallicity",
+            units: "Zsun",
+            kind: "mass_weighted",
+            vmin: -2.5,
+            vmax: 0.5,
+            cmap: "viridis",
+            proj: {kind: "weighted_mean", vmin: -2.0, vmax: 0.2},
+            vol_window: [-2.0, 0.2],
+            cubes: {L0: {n: 32, vmin: -2.5, vmax: 0.5, raw_bytes: 32768}},
+          },
         },
       },
-      stars: {levels: ["S0"], cubes: {S0: {n: 32, vmin: -4.0, vmax: 4.0, raw_bytes: 131072}}},
+      stars: {
+        levels: ["S0"],
+        bands: ["i", "r", "g"],
+        display: {mu0: 25.0, Q: 8.0, stretch: 1.0},
+        cubes: {S0: {n: 32, vmin: -4.0, vmax: 4.0, raw_bytes: 131072}},
+      },
     };
   }
   if (manifest?.galaxy) { for (const k of ["Lhat", "xhat", "yhat"]) if (manifest.galaxy[k]) frame[k] = manifest.galaxy[k]; if (manifest.galaxy.R200c_kpc) frame.R200c = manifest.galaxy.R200c_kpc; }
@@ -1247,10 +1282,17 @@ void main() {
     if (!manifest || !k || isVel(k) || mode === "emission") return false;
     const gKey = keyOf("gas", k, L);
     const needGas = !TEX.has(gKey);
+    const needWeight = Boolean(weighted(k) && k !== "nH" && fld("nH")?.cubes?.[L] && !TEX.has(keyOf("gas", "nH", L)));
     const sL = manifest.stars?.cubes?.S0 ? "S0" : manifest.stars?.cubes?.S1 ? "S1" : null;
     const sKey = sL ? keyOf("stars", "", sL) : null;
     const needStars = Boolean(layer.stars && sKey && !TEX.has(sKey));
-    if (!needGas && !needStars) return false;
+    if (!needGas && !needWeight && !needStars) {
+      if (TEX.get(gKey)?.prior) {
+        TEX.get(gKey).used = performance.now();
+        return true;
+      }
+      return false;
+    }
     const prior = generateInstantHaloPrior({
       n: 32,
       field: k,
@@ -1261,20 +1303,46 @@ void main() {
     if (needGas) {
       const r = {n: prior.n, kind: "gas", data: prior.gas};
       const tex = makeTex(r);
+      tex.userData.prior = true;
       uploadTex3D(tex, r.data, r.n, false);
       TEX.set(gKey, {tex, bytes: r.data.length, used: performance.now(), format: "prior", ms: prior.generatedMs, prior: true, n: prior.n});
+    }
+    if (needWeight) {
+      const wKeyNH = keyOf("gas", "nH", L);
+      const wPrior = generateInstantHaloPrior({
+        n: 32,
+        field: "nH",
+        scale: G.scale || cfg.scale || "CGM",
+        datasetId: G.subhalo_id || G.sim || "default",
+        includeStars: false,
+      });
+      const rw = {n: wPrior.n, kind: "gas", data: wPrior.gas};
+      const wtex = makeTex(rw);
+      wtex.userData.prior = true;
+      uploadTex3D(wtex, rw.data, rw.n, false);
+      TEX.set(wKeyNH, {tex: wtex, bytes: rw.data.length, used: performance.now(), format: "prior", ms: wPrior.generatedMs, prior: true, n: wPrior.n});
     }
     if (needStars && prior.stars && sKey) {
       const rs = {n: prior.n, kind: "stars", data: prior.stars};
       const stex = makeTex(rs);
+      stex.userData.prior = true;
       uploadTex3D(stex, rs.data, rs.n, true);
       TEX.set(sKey, {tex: stex, bytes: rs.data.length, used: performance.now(), format: "prior", ms: prior.generatedMs, prior: true, n: prior.n});
     }
     return true;
   }
+  function hasPriorBound() {
+    for (const sl of [...SLOT.gas, ...SLOT.w, ...SLOT.stars]) {
+      if (U[sl]?.value?.userData?.prior) return true;
+    }
+    return false;
+  }
   function setTexReplacePrior(key, it) {
     const prev = TEX.get(key);
     if (prev?.prior && prev.tex && prev.tex !== it.tex) {
+      for (const sl of [...SLOT.gas, ...SLOT.w, ...SLOT.stars, ...SLOT.vel]) {
+        if (U[sl]?.value === prev.tex) U[sl].value = it.tex;
+      }
       try { prev.tex.dispose(); } catch { /* ignore */ }
     }
     TEX.set(key, it);
@@ -2149,7 +2217,8 @@ void main() {
     const zw = zoomW();
     const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
     const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    const priorBound = hasPriorBound();
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && !priorBound && (exact || useMovingExact) ? 1 : 0;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
     if (U.uStarCrisp) U.uStarCrisp.value = layer.starCrispness;
