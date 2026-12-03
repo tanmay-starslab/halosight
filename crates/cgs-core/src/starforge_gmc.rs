@@ -1168,8 +1168,9 @@ fn ionizing_photon_rate_s1(m: f64) -> f64 {
         return 0.0;
     }
     // Smooth calibration matching Sternberg+03 / Grudić+21 (M=15 -> ~3e47, M=30 -> ~5e48, M=60 -> ~4e49 s^-1)
-    let log_q = 47.45 + 3.45 * (m / 15.0).log10() - 0.65 * (m / 15.0).log10().powi(2);
-    10.0_f64.powf(log_q.clamp(45.0, 50.4))
+    let lm = (m * (1.0 / 15.0)).log10();
+    let log_q = 47.45 + 3.45 * lm - 0.65 * lm * lm;
+    (log_q.clamp(45.0, 50.4) * std::f64::consts::LN_10).exp()
 }
 
 /// Generate a realistic turbulent filamentary + collapsing-hub 2D column-density map ($\log_{10} N_{\rm H_2}$)
@@ -1309,8 +1310,9 @@ fn synthesize_gmc_column_map(
     let mut nh2_buf = vec![0.0_f64; n * n];
     let mut nh2_sum = 0.0;
     let tail_exp = (2.0 / preset.npdf_powerlaw_alpha.clamp(1.2, 3.2)).clamp(0.65, 1.65);
-    let hub_exp = tail_exp * 1.45;
+    let neg_hub_exp = -(tail_exp * 1.45);
     let r_core = 0.022 * preset.r_cloud_pc;
+    let inv_r_core = 1.0 / r_core;
     let sigma_ln = preset.npdf_sigma_ln;
     let neg_half_sig_sq = -0.5 * sigma_ln * sigma_ln;
     let mut hub_dy_sq = [0.0_f64; 8];
@@ -1344,7 +1346,7 @@ fn synthesize_gmc_column_map(
             for (h_idx, &(hx, _, strength)) in hubs.iter().enumerate() {
                 let dx = x - hx;
                 let d_pc = (dx * dx + hub_dy_sq[h_idx]).sqrt();
-                let prof = (r_core / (d_pc + r_core)).powf(hub_exp);
+                let prof = (neg_hub_exp * (d_pc * inv_r_core).ln_1p()).exp();
                 hub_boost += strength * prof;
             }
             col *= 1.0 + collapse_coeff * hub_boost;
@@ -1426,7 +1428,7 @@ fn sample_parttype5_sinks(
         42.0
     };
 
-    // Build custom preset IMF CDF over [IMF_M_MIN, m_max_cap]
+    // Build custom preset IMF CDF directly in log10(M) over [IMF_M_MIN, m_max_cap]
     let log_min = IMF_M_MIN.log10();
     let log_max = m_max_cap.log10();
     let steps = 512usize;
@@ -1450,9 +1452,7 @@ fn sample_parttype5_sinks(
         }
     };
 
-    let mut xs = Vec::with_capacity(steps + 1);
     let mut cdf = Vec::with_capacity(steps + 1);
-    xs.push(log_min);
     cdf.push(0.0);
     let mut acc = 0.0;
     let mut prev = eval_preset_imf_log10(log_min);
@@ -1460,7 +1460,6 @@ fn sample_parttype5_sinks(
         let x = log_min + (i as f64) * dx;
         let cur = eval_preset_imf_log10(x);
         acc += 0.5 * (prev + cur) * dx;
-        xs.push(x);
         cdf.push(acc);
         prev = cur;
     }
@@ -1475,14 +1474,14 @@ fn sample_parttype5_sinks(
         let c0 = cdf[idx - 1];
         let c1 = cdf[idx];
         let frac = if c1 > c0 { (u - c0) / (c1 - c0) } else { 0.5 };
-        let lm = xs[idx - 1] + frac * (xs[idx] - xs[idx - 1]);
-        10.0_f64.powf(lm)
+        let lm = log_min + ((idx - 1) as f64 + frac) * dx;
+        (lm * std::f64::consts::LN_10).exp()
     };
 
-    let mut masses = Vec::new();
-    let mut m_acc = 0.0;
     // Cap particle sample count to keep API payloads crisp while accurately sampling the IMF
     let max_particles = 1400usize;
+    let mut masses = Vec::with_capacity(((m_star_target_msun * 2.0) as usize).clamp(32, max_particles));
+    let mut m_acc = 0.0;
     while m_acc < m_star_target_msun && masses.len() < max_particles {
         let m = sample_mass(rng);
         masses.push(m);
@@ -1730,10 +1729,15 @@ pub fn compute_npdf_analysis(column_map: &GmcColumnMap) -> NpdfAnalysis {
     let mut aperture_vals: Vec<f64> = Vec::with_capacity(vals.len());
     for iy in 0..n_grid {
         let y = -half_pc + (iy as f64 + 0.5) * pix_pc;
+        let y2 = y * y;
+        if y2 > r_ap_sq {
+            continue;
+        }
+        let row_off = iy * n_grid;
         for ix in 0..n_grid {
             let x = -half_pc + (ix as f64 + 0.5) * pix_pc;
-            if x * x + y * y <= r_ap_sq {
-                if let Some(&lg) = vals.get(iy * n_grid + ix) {
+            if x * x + y2 <= r_ap_sq {
+                if let Some(&lg) = vals.get(row_off + ix) {
                     aperture_vals.push(lg);
                 }
             }
@@ -2677,6 +2681,68 @@ mod tests {
         };
         let npdf_empty = compute_npdf_analysis(&empty_map);
         assert!(npdf_empty.bins.is_empty());
+    }
+
+    #[test]
+    fn test_wave106d_starforge_gmc_perf_parity() {
+        // 1. Verify ionizing_photon_rate_s1 matches direct 10^log_q formula <= 1e-12
+        for &m in &[10.0_f64, 15.0, 30.0, 60.0, 100.0] {
+            let opt = ionizing_photon_rate_s1(m);
+            let ref_q = 10.0_f64.powf(
+                (47.45 + 3.45 * (m / 15.0).log10() - 0.65 * (m / 15.0).log10().powi(2))
+                    .clamp(45.0, 50.4),
+            );
+            let rel = (opt - ref_q).abs() / ref_q.max(1.0);
+            assert!(rel <= 1e-12, "ionizing_photon_rate_s1 mismatch at m={m}: rel={rel:.3e}");
+        }
+
+        // 2. Verify ln_1p hub profile matches (r_core / (d + r_core))^hub_exp <= 1e-12
+        let r_core = 0.22_f64;
+        let hub_exp = 1.75_f64;
+        for &d in &[0.0_f64, 1e-4, 0.05, 0.5, 5.0, 25.0] {
+            let opt = (-hub_exp * (d / r_core).ln_1p()).exp();
+            let ref_p = (r_core / (d + r_core)).powf(hub_exp);
+            let rel = (opt - ref_p).abs() / ref_p.max(1e-30);
+            assert!(rel <= 1e-12, "hub profile parity mismatch at d={d}: rel={rel:.3e}");
+        }
+
+        // 3. Verify O(N) quantile N-PDF matches full-sort percentiles exactly on a synthesized GMC map
+        let preset = find_starforge_preset(Some("m2e4_full_physics"));
+        let mut rng = DetRng::new(777);
+        let (map, hubs) = synthesize_gmc_column_map(&preset, 1.3, 48, &mut rng);
+        let npdf = compute_npdf_analysis(&map);
+        let mut s_sorted: Vec<f64> = {
+            let ln10 = std::f64::consts::LN_10;
+            let n_grid = map.grid_size;
+            let half_pc = map.half_extent_pc;
+            let pix_pc = map.pixel_size_pc;
+            let r_ap_sq = (half_pc / 1.15).powi(2);
+            let mut ap = Vec::new();
+            for iy in 0..n_grid {
+                let y = -half_pc + (iy as f64 + 0.5) * pix_pc;
+                for ix in 0..n_grid {
+                    let x = -half_pc + (ix as f64 + 0.5) * pix_pc;
+                    if x * x + y * y <= r_ap_sq {
+                        ap.push(map.log10_nh2_grid[iy * n_grid + ix]);
+                    }
+                }
+            }
+            let mean = (ap.iter().map(|&lg| 10.0_f64.powf(lg)).sum::<f64>() / ap.len() as f64).max(1.0);
+            let ln_m = mean.ln();
+            let mut s: Vec<f64> = ap.into_iter().map(|lg| lg * ln10 - ln_m).collect();
+            s.sort_by(f64::total_cmp);
+            s
+        };
+        let n = s_sorted.len();
+        let ref_p50 = s_sorted[(n as f64 * 0.50) as usize];
+        let rel_mu = (npdf.mu_ln_sigma - ref_p50).abs() / ref_p50.abs().max(1.0);
+        assert!(rel_mu <= 1e-12, "N-PDF O(N) quantile parity drift: rel={rel_mu:.3e}");
+        s_sorted.clear();
+
+        // 4. Verify PartType5 sink sampling produces finite physical sinks
+        let sinks = sample_parttype5_sinks(&preset, 300.0, 2.5, &hubs, &mut rng);
+        assert!(!sinks.is_empty());
+        assert!(sinks.iter().all(|s| s.mass_msun.is_finite() && s.luminosity_lsun.is_finite()));
     }
 
     #[test]
