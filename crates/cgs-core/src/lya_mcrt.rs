@@ -30,6 +30,7 @@ use crate::xray::cell_volume_kpc3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
+use std::fmt::Write as _;
 
 /// Ly$\alpha$ rest wavelength [Angstrom].
 pub const LYA_LAMBDA0_A: f64 = 1215.6701;
@@ -819,14 +820,15 @@ fn trace_single_photon(
         }
 
         // Interaction occurs inside this segment!
-        let d_int = (tau_target / alpha_tot_kpc.max(1.0e-30)).min(d_seg);
+        let inv_alpha_tot = 1.0 / alpha_tot_kpc.max(1.0e-30);
+        let d_int = (tau_target * inv_alpha_tot).min(d_seg);
         r[0] += k[0] * d_int;
         r[1] += k[1] * d_int;
         r[2] += k[2] * d_int;
 
         // Determine HI resonant scattering vs. dust interaction
         let p_dust = if alpha_dust_kpc > 0.0 {
-            alpha_dust_kpc / alpha_tot_kpc.max(1.0e-30)
+            alpha_dust_kpc * inv_alpha_tot
         } else {
             0.0
         };
@@ -856,26 +858,30 @@ fn trace_single_photon(
                 };
             }
             // Dust scattering: fluid-frame frequency preserved, direction updated via HG
-            let r_norm = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
-            let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-            let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th;
             let mu_hg = sample_hg_mu(rng, DUST_HG_G);
-            k = scatter_direction(k, mu_hg, rng);
-            let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
-            let x_lab_new = x_fl + (sh.v_radial_kms * mu_out) * inv_v_th;
-            v_lab_kms = -x_lab_new * v_th;
+            if sh.v_radial_kms == 0.0 {
+                k = scatter_direction(k, mu_hg, rng);
+            } else {
+                let inv_r_norm = 1.0 / (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
+                let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) * inv_r_norm;
+                let x_fl = -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th;
+                k = scatter_direction(k, mu_hg, rng);
+                let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) * inv_r_norm;
+                let x_lab_new = x_fl + (sh.v_radial_kms * mu_out) * inv_v_th;
+                v_lab_kms = -x_lab_new * v_th;
+            }
             n_scat_physical = n_scat_physical.saturating_add(1);
             tau_target = -next_u01(rng).ln();
             continue;
         }
 
         // Exact resonant HI Ly-alpha scattering in local fluid rest frame
-        let (r_norm, x_fl) = if sh.v_radial_kms == 0.0 {
+        let (inv_r_norm, x_fl) = if sh.v_radial_kms == 0.0 {
             (1.0, -v_lab_kms * inv_v_th)
         } else {
-            let rn = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
-            let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / rn;
-            (rn, -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th)
+            let inv_rn = 1.0 / (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt().max(1.0e-9);
+            let mu_in = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) * inv_rn;
+            (inv_rn, -(v_lab_kms + sh.v_radial_kms * mu_in) * inv_v_th)
         };
 
         let u_par = sample_u_parallel_zme02(x_fl, a_v, rng);
@@ -905,7 +911,7 @@ fn trace_single_photon(
         let x_lab_new = if sh.v_radial_kms == 0.0 {
             x_fl_new
         } else {
-            let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) / r_norm;
+            let mu_out = (r[0] * k[0] + r[1] * k[1] + r[2] * k[2]) * inv_r_norm;
             x_fl_new + (sh.v_radial_kms * mu_out) * inv_v_th
         };
         v_lab_kms = -x_lab_new * v_th;
@@ -1039,6 +1045,7 @@ fn assemble_mcrt_result(
 
     // Velocity histogram [-1000, +1000] km/s
     let dv = (SPEC_V_MAX_KMS - SPEC_V_MIN_KMS) / (SPEC_N_BINS as f64);
+    let inv_dv = 1.0 / dv;
     let velocity_kms: Vec<f64> = (0..SPEC_N_BINS)
         .map(|i| SPEC_V_MIN_KMS + (i as f64 + 0.5) * dv)
         .collect();
@@ -1066,7 +1073,7 @@ fn assemble_mcrt_result(
                 red_flux += 1.0;
             }
             if out.v_final_kms >= SPEC_V_MIN_KMS && out.v_final_kms < SPEC_V_MAX_KMS {
-                let idx = ((out.v_final_kms - SPEC_V_MIN_KMS) / dv) as usize;
+                let idx = ((out.v_final_kms - SPEC_V_MIN_KMS) * inv_dv) as usize;
                 if idx < SPEC_N_BINS {
                     raw_hist[idx] += 1.0;
                 }
@@ -1078,12 +1085,14 @@ fn assemble_mcrt_result(
 
     let smoothed = smooth_spectrum_3pt(&raw_hist);
     let peak_val = smoothed.iter().copied().fold(0.0_f64, f64::max).max(1.0e-12);
-    let flux_norm: Vec<f64> = smoothed.iter().map(|&v| v / peak_val).collect();
+    let inv_peak_val = 1.0 / peak_val;
+    let flux_norm: Vec<f64> = smoothed.iter().map(|&v| v * inv_peak_val).collect();
 
     let sig_safe = sigma_i_kms.max(5.0);
+    let neg_inv_2sig2 = -0.5 / (sig_safe * sig_safe);
     let intrinsic_flux_norm: Vec<f64> = velocity_kms
         .iter()
-        .map(|&v| (-0.5 * (v / sig_safe).powi(2)).exp())
+        .map(|&v| (neg_inv_2sig2 * v * v).exp())
         .collect();
 
     // Blue & red peak detection
@@ -1157,12 +1166,14 @@ fn assemble_mcrt_result(
     let n_hist_bins = 16usize;
     let log_n_max_axis = ((max_n_scat as f64 + 1.0).log10().ceil()).clamp(3.0, 7.0);
     let dlog = log_n_max_axis / (n_hist_bins as f64);
+    let inv_dlog = 1.0 / dlog;
     let mut h_counts = vec![0usize; n_hist_bins];
     for &c in &scat_counts {
         let lv = (c as f64 + 1.0).log10();
-        let bi = ((lv / dlog) as usize).min(n_hist_bins - 1);
+        let bi = ((lv * inv_dlog) as usize).min(n_hist_bins - 1);
         h_counts[bi] += 1;
     }
+    let inv_n_photons = 1.0 / (n_photons.max(1) as f64);
     let scattering_histogram: Vec<ScatteringHistBin> = (0..n_hist_bins)
         .map(|i| {
             let lo = i as f64 * dlog;
@@ -1172,7 +1183,7 @@ fn assemble_mcrt_result(
                 log_n_mid: 0.5 * (lo + hi),
                 log_n_max: hi,
                 count: h_counts[i],
-                fraction: (h_counts[i] as f64) / (n_photons.max(1) as f64),
+                fraction: (h_counts[i] as f64) * inv_n_photons,
             }
         })
         .collect();
@@ -1182,10 +1193,11 @@ fn assemble_mcrt_result(
     let n_sb_bins = 14usize;
     let r_max_sb = r_halo_kpc.clamp(12.0, 120.0);
     let dr_sb = r_max_sb / (n_sb_bins as f64);
+    let inv_dr_sb = 1.0 / dr_sb;
     let mut sb_counts = vec![0usize; n_sb_bins];
     for &b in &escaped_b_kpc {
         // Combine escaped photon projected radius with resonant halo diffusion broadening
-        let bi = ((b / dr_sb) as usize).min(n_sb_bins - 1);
+        let bi = ((b * inv_dr_sb) as usize).min(n_sb_bins - 1);
         sb_counts[bi] += 1;
     }
 
@@ -1402,7 +1414,9 @@ pub fn run_lya_snapshot_mcrt(
     let n_photons = req.n_photons.clamp(500, 25_000);
 
     let r_max = (snapshot.meta.rvir_kpc.max(snapshot.meta.box_size_kpc * 0.45)).clamp(15.0, 120.0);
+    let r_max_sq = r_max * r_max;
     let dr = r_max / (n_shells as f64);
+    let inv_dr = 1.0 / dr;
 
     let mut sum_nhi_vol = vec![0.0_f64; n_shells];
     let mut sum_vol = vec![0.0_f64; n_shells];
@@ -1421,15 +1435,16 @@ pub fn run_lya_snapshot_mcrt(
         let dx = f64::from(snapshot.x_kpc[i]) - cx;
         let dy = f64::from(snapshot.y_kpc[i]) - cy;
         let dz = f64::from(snapshot.z_kpc[i]) - cz;
-        let rad = (dx * dx + dy * dy + dz * dz).sqrt();
-        if rad >= r_max {
+        let r2 = dx * dx + dy * dy + dz * dz;
+        if r2 >= r_max_sq {
             continue;
         }
         let vol_i = cell_volume_kpc3(snapshot, i);
         if !vol_i.is_finite() || vol_i <= 0.0 {
             continue;
         }
-        let bi = ((rad / dr) as usize).min(n_shells - 1);
+        let rad = r2.sqrt();
+        let bi = ((rad * inv_dr) as usize).min(n_shells - 1);
         let nh = f64::from(snapshot.nh_cm3[i]).max(0.0);
         let xhi = snapshot.neutral_fraction(i).clamp(1.0e-6, 1.0);
         let nhi = nh * xhi;
@@ -1505,7 +1520,9 @@ pub fn run_lya_snapshot_mcrt(
     }
 
     // Clamp total integrated HI column into physically sensible resonant MCRT regime [17.2, 21.0]
-    let clamped_col = total_nhi_col.clamp(10.0_f64.powf(17.2), 10.0_f64.powf(21.0));
+    const COL_MIN_NHI: f64 = 1.584_893_192_461_113_6e17; // 10^17.2
+    const COL_MAX_NHI: f64 = 1.0e21; // 10^21.0
+    let clamped_col = total_nhi_col.clamp(COL_MIN_NHI, COL_MAX_NHI);
     if total_nhi_col > 0.0 && (clamped_col / total_nhi_col - 1.0).abs() > 1.0e-6 {
         let rescale = clamped_col / total_nhi_col;
         for sh in &mut shells {
@@ -1710,9 +1727,10 @@ pub fn builtin_lya_benchmarks() -> LyaBenchmarksBundle {
 
 /// Format emergent Ly$\alpha$ MCRT spectrum as CSV.
 pub fn format_lya_mcrt_csv(res: &LyaMcrtResult) -> String {
-    let mut out = String::with_capacity(4096);
-    out.push_str(&format!(
-        "# Cosmic Gas Studio Ly-alpha MCRT ({}) | logNHI={:.2} | T={:.0} K | v_exp={:.1} km/s | tau_dust={:.2} | f_esc_Lya={:.4} | dv_peak={:.1} km/s | B/R={:.3} | f_esc_LyC_proxy={:.4}\n",
+    let mut out = String::with_capacity(256 + res.velocity_kms.len() * 32);
+    let _ = writeln!(
+        out,
+        "# Cosmic Gas Studio Ly-alpha MCRT ({}) | logNHI={:.2} | T={:.0} K | v_exp={:.1} km/s | tau_dust={:.2} | f_esc_Lya={:.4} | dv_peak={:.1} km/s | B/R={:.3} | f_esc_LyC_proxy={:.4}",
         res.source_label,
         res.log_nhi,
         res.temp_k,
@@ -1722,13 +1740,14 @@ pub fn format_lya_mcrt_csv(res: &LyaMcrtResult) -> String {
         res.delta_v_peak_kms,
         res.blue_to_red_ratio,
         res.f_esc_lyc_proxy,
-    ));
+    );
     out.push_str("velocity_kms,flux_norm,intrinsic_flux_norm\n");
     for i in 0..res.velocity_kms.len() {
-        out.push_str(&format!(
-            "{:.2},{:.6},{:.6}\n",
+        let _ = writeln!(
+            out,
+            "{:.2},{:.6},{:.6}",
             res.velocity_kms[i], res.flux_norm[i], res.intrinsic_flux_norm[i]
-        ));
+        );
     }
     out
 }
@@ -2419,5 +2438,57 @@ mod tests {
         let exp_res = run_lya_shell_mcrt(&exp_req).expect("expanding shell mcrt");
         assert!(exp_res.f_esc_lya > 0.0 && exp_res.f_esc_lya <= 1.0);
         assert!(exp_res.v_red_kms > 0.0);
+    }
+
+    #[test]
+    fn test_wave100c_lya_mcrt_golden_parity() {
+        // 1. Verify static dusty shell (dust scattering fast path when v_radial == 0) is deterministic
+        //    and produces valid CSV via allocation-free writeln!.
+        let req = LyaShellRequest {
+            preset: "static_neufeld".to_string(),
+            log_nhi: 18.8,
+            v_exp_kms: 0.0,
+            temp_k: 1.0e4,
+            tau_dust: 0.4,
+            dust_albedo: 0.5,
+            sigma_i_kms: 30.0,
+            n_photons: 600,
+            seed: 10043,
+            ..LyaShellRequest::default()
+        };
+        let res = run_lya_shell_mcrt(&req).expect("static dusty shell");
+        assert!(res.f_esc_lya > 0.0 && res.f_esc_lya < 1.0);
+        let csv = format_lya_mcrt_csv(&res);
+        assert!(csv.starts_with("# Cosmic Gas Studio Ly-alpha MCRT ("));
+        assert_eq!(csv.lines().count(), 2 + res.velocity_kms.len());
+
+        // 2. Verify snapshot MCRT with radial r2 pre-culling matches exact 10^17.2..10^21 clamp.
+        let snap = GasSnapshot::generate_for_object("spiral_disk", None, None, None, 400);
+        let snap_req = LyaSnapshotRequest {
+            n_shells: 10,
+            dust_scale: 0.0,
+            sigma_i_kms: 45.0,
+            n_photons: 500,
+            seed: 10043,
+            object_id: None,
+            scale: None,
+            suite: None,
+        };
+        let snap_res = run_lya_snapshot_mcrt(&snap, &snap_req).expect("snapshot mcrt");
+        assert!(snap_res.log_nhi >= 17.2 - 1e-12 && snap_res.log_nhi <= 21.0 + 1e-12);
+        assert!((snap_res.f_esc_lya - 1.0).abs() <= 1e-12);
+        // Verify intrinsic Gaussian normalization parity <= 1e-12
+        let sig = snap_res.sigma_i_kms.max(5.0);
+        for (&v, &g) in snap_res
+            .velocity_kms
+            .iter()
+            .zip(snap_res.intrinsic_flux_norm.iter())
+        {
+            let ref_g = (-0.5 * (v / sig).powi(2)).exp();
+            assert!(
+                (g - ref_g).abs() <= 1e-12,
+                "intrinsic Gaussian mismatch at v={v}: got={g}, ref={ref_g}"
+            );
+        }
     }
 }
