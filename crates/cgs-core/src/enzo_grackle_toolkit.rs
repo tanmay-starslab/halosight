@@ -563,7 +563,7 @@ fn sigmoid(x: f64) -> f64 {
 /// and collapse-track loops (~400+ evaluations per toolkit run).
 #[derive(Debug, Clone, Copy)]
 struct GrackleEnvCache {
-    redshift: f64,
+    uv_background: bool,
     uv_active: bool,
     z_att_uv: f64,
     x_e_freeze_z_pref: f64,
@@ -593,7 +593,7 @@ impl GrackleEnvCache {
             0.0
         };
         Self {
-            redshift: z,
+            uv_background,
             uv_active,
             z_att_uv,
             x_e_freeze_z_pref: 1.2e-4 * (zp1 * (1.0 / 21.0)).powf(0.3),
@@ -889,7 +889,7 @@ fn evaluate_grackle_rates_cached(
     } else {
         0.0
     };
-    let gamma_pe = if metal_cooling && z_solar > 1.0e-4 && env.uv_active && env.redshift < 11.0 {
+    let gamma_pe = if metal_cooling && z_solar > 1.0e-4 && env.uv_background {
         3.0e-26 * z_solar / (1.0 + (t * (1.0 / 2.0e4)).powf(0.8)) / nh.max(1.0e-2)
     } else {
         0.0
@@ -1988,7 +1988,17 @@ mod tests {
             assert!(l_h2.is_finite() && l_met.is_finite() && g_heat.is_finite());
         }
 
-        // 2. AMR hoisted Jeans-length parity vs direct jeans_mass_and_length
+        // 2. Preserve dust photoelectric heating above z >= 11 when uv_background && metal_cooling
+        let sp_hi_z = solve_primordial_9species(1000.0, 1.0, 15.0, 0.0, true, 2);
+        let (_, _, _, _, g_heat_hi_z) =
+            evaluate_grackle_rates(1000.0, 1.0, 0.2, 15.0, true, true, &sp_hi_z);
+        let gamma_pe_ref = 3.0e-26 * 0.2 / (1.0 + (1000.0_f64 / 2.0e4).powf(0.8)) / 1.0_f64.max(1.0e-2);
+        assert!(
+            rel(g_heat_hi_z, gamma_pe_ref) <= 1.0e-12,
+            "High-z photoelectric heating mismatch: got={g_heat_hi_z}, ref={gamma_pe_ref}"
+        );
+
+        // 3. AMR hoisted Jeans-length parity vs direct jeans_mass_and_length
         let res = run_enzo_grackle_toolkit(&EnzoGracklePreset::FirstGalaxyEnriched.default_request())
             .expect("FirstGalaxyEnriched preset must succeed");
         for lvl in &res.amr_levels {
