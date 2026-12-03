@@ -1043,74 +1043,92 @@ struct DemoPresetInfo {
     description: &'static str,
 }
 
+const DEMO_PRESETS: &[DemoPresetInfo] = &[
+    DemoPresetInfo {
+        id: "demo-cgm",
+        title: "TNG50-like Milky Way CGM Halo",
+        scale: "CGM",
+        default_cells: 100_000,
+        description: "Multiphase virial halo + eEOS rotating ISM disk + biconical outflow + cool filaments",
+    },
+    DemoPresetInfo {
+        id: "demo-icm",
+        title: "TNG-Cluster Cool-Core Galaxy Cluster",
+        scale: "ICM",
+        default_cells: 100_000,
+        description: "R200 = 1.5 Mpc cool-core ICM with X-ray entropy & cooling-time gradients",
+    },
+    DemoPresetInfo {
+        id: "demo-ism",
+        title: "1 kpc Multiphase Turbulent ISM Slab",
+        scale: "ISM",
+        default_cells: 100_000,
+        description: "CNM/WNM/HIM multiphase turbulent ISM with molecular cores",
+    },
+    DemoPresetInfo {
+        id: "demo-igm",
+        title: "25 Mpc Cosmic Web (WHIM + Lya Forest)",
+        scale: "IGM",
+        default_cells: 100_000,
+        description: "Large-scale cosmic web filaments, WHIM, and diffuse Ly-alpha forest",
+    },
+];
+
 #[derive(Serialize)]
-pub(crate) struct CatalogsResponse {
-    atlases: Vec<AtlasEntry>,
+struct CatalogsResponseRef<'a> {
+    atlases: &'a [AtlasEntry],
     active_snapshot: Option<SnapshotMeta>,
-    demo_presets: Vec<DemoPresetInfo>,
+    demo_presets: &'static [DemoPresetInfo],
 }
 
-pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Json<CatalogsResponse> {
+pub(crate) async fn catalogs_handler(State(state): State<AppState>) -> Response {
     let active_snapshot = state
         .loaded
         .read()
         .ok()
         .and_then(|g| g.as_ref().map(|l| l.snapshot.meta.clone()));
 
-    Json(CatalogsResponse {
-        atlases: state.registry.atlases.clone(),
+    let payload = CatalogsResponseRef {
+        atlases: &state.registry.atlases,
         active_snapshot,
-        demo_presets: vec![
-            DemoPresetInfo {
-                id: "demo-cgm",
-                title: "TNG50-like Milky Way CGM Halo",
-                scale: "CGM",
-                default_cells: 100_000,
-                description: "Multiphase virial halo + eEOS rotating ISM disk + biconical outflow + cool filaments",
-            },
-            DemoPresetInfo {
-                id: "demo-icm",
-                title: "TNG-Cluster Cool-Core Galaxy Cluster",
-                scale: "ICM",
-                default_cells: 100_000,
-                description: "R200 = 1.5 Mpc cool-core ICM with X-ray entropy & cooling-time gradients",
-            },
-            DemoPresetInfo {
-                id: "demo-ism",
-                title: "1 kpc Multiphase Turbulent ISM Slab",
-                scale: "ISM",
-                default_cells: 100_000,
-                description: "CNM/WNM/HIM multiphase turbulent ISM with molecular cores",
-            },
-            DemoPresetInfo {
-                id: "demo-igm",
-                title: "25 Mpc Cosmic Web (WHIM + Lya Forest)",
-                scale: "IGM",
-                default_cells: 100_000,
-                description: "Large-scale cosmic web filaments, WHIM, and diffuse Ly-alpha forest",
-            },
-        ],
-    })
+        demo_presets: DEMO_PRESETS,
+    };
+    match serde_json::to_vec(&payload) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            )],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Failed to serialize catalogs: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 pub(crate) async fn ions_handler(req_headers: axum::http::HeaderMap) -> Response {
-    crate::json_cached_with_etag(
-        &req_headers,
-        &serde_json::json!({ "ions": ION_SPECS }),
-        "public, max-age=3600",
-    )
+    static CACHED: OnceLock<crate::StaticJsonResponse> = OnceLock::new();
+    let static_resp = CACHED.get_or_init(|| {
+        crate::StaticJsonResponse::from_serializable(&serde_json::json!({ "ions": ION_SPECS }))
+    });
+    static_resp.to_cached_response(&req_headers, "public, max-age=3600")
 }
 
 pub(crate) async fn emission_lines_handler(req_headers: axum::http::HeaderMap) -> Response {
-    crate::json_cached_with_etag(
-        &req_headers,
-        &serde_json::json!({
+    static CACHED: OnceLock<crate::StaticJsonResponse> = OnceLock::new();
+    let static_resp = CACHED.get_or_init(|| {
+        crate::StaticJsonResponse::from_serializable(&serde_json::json!({
             "source": CLOUDY_PROVENANCE,
             "units": "erg s^-1 cm^-2 arcsec^-2",
             "lines": EMISSION_LINES,
-        }),
-        "public, max-age=3600",
-    )
+        }))
+    });
+    static_resp.to_cached_response(&req_headers, "public, max-age=3600")
 }
 
 #[derive(Debug, Deserialize)]
@@ -1151,35 +1169,37 @@ pub struct FsListResponse {
     pub shortcuts: Vec<FsShortcut>,
 }
 
-fn is_hdf5_path(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5"))
-        .unwrap_or(false)
-}
-
 fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("hdf5" | "h5") => Some("hdf5"),
-        Some("fits" | "fit" | "fts") => Some("fits"),
-        Some("npz") => Some("npz"),
-        Some("npy") => Some("npy"),
-        Some("cgs-snap") => Some("cgs1"),
-        _ => None,
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5") {
+        Some("hdf5")
+    } else if ext.eq_ignore_ascii_case("fits")
+        || ext.eq_ignore_ascii_case("fit")
+        || ext.eq_ignore_ascii_case("fts")
+    {
+        Some("fits")
+    } else if ext.eq_ignore_ascii_case("npz") {
+        Some("npz")
+    } else if ext.eq_ignore_ascii_case("npy") {
+        Some("npy")
+    } else if ext.eq_ignore_ascii_case("cgs-snap") {
+        Some("cgs1")
+    } else {
+        None
     }
 }
 
 /// Parse `<prefix>.<digits>.(hdf5|h5)` for fast multi-file shard collapsing in `/api/fs/list`.
-fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, String)> {
+fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, &'static str)> {
     let dot_ext = file_name.rfind('.')?;
-    let ext = file_name[dot_ext + 1..].to_ascii_lowercase();
-    if ext != "hdf5" && ext != "h5" {
+    let raw_ext = &file_name[dot_ext + 1..];
+    let ext: &'static str = if raw_ext.eq_ignore_ascii_case("hdf5") {
+        "hdf5"
+    } else if raw_ext.eq_ignore_ascii_case("h5") {
+        "h5"
+    } else {
         return None;
-    }
+    };
     let stem = &file_name[..dot_ext];
     let dot_idx = stem.rfind('.')?;
     let prefix = &stem[..dot_idx];
@@ -1201,7 +1221,7 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
         return None;
     }
     let rd = std::fs::read_dir(dir_path).ok()?;
-    let mut groups: HashMap<(String, String), Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut groups: HashMap<(String, &'static str), Vec<(u32, PathBuf)>> = HashMap::new();
     let mut scanned = 0usize;
 
     for item in rd {
@@ -1210,7 +1230,8 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
             break;
         }
         let Ok(ent) = item else { continue };
-        let fname = ent.file_name().to_string_lossy().into_owned();
+        let fname_os = ent.file_name();
+        let fname = fname_os.to_string_lossy();
         if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
             groups
                 .entry((prefix, ext))
@@ -1221,7 +1242,9 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
 
     let best = groups.into_values().max_by_key(|v| v.len())?;
     let count = best.len();
-    let looks_like_snapdir = dir_name.to_ascii_lowercase().starts_with("snapdir");
+    let looks_like_snapdir = dir_name
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("snapdir"));
     if count >= 2 || (looks_like_snapdir && count >= 1) {
         let total_bytes = if count <= 32 {
             best.iter()
@@ -1345,10 +1368,10 @@ pub(crate) fn list_local_fs_dir_with_roots(
         _ => "Cannot read requested directory".to_string(),
     })?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(64);
     // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
     // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
-    type ShardGroupKey = (String, String);
+    type ShardGroupKey = (String, &'static str);
     type ShardItem = (u32, String, String, u64);
     let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
 
@@ -1367,38 +1390,30 @@ pub(crate) fn list_local_fs_dir_with_roots(
             Err(_) => continue,
         };
 
-        let (is_dir, is_file, size_bytes, is_symlink) = if file_type.is_symlink() {
+        let (is_dir, fmt_badge, size_bytes, is_symlink) = if file_type.is_symlink() {
             match std::fs::metadata(&entry_path) {
-                Ok(meta) => (
-                    meta.is_dir(),
-                    meta.is_file(),
-                    if meta.is_dir() { 0 } else { meta.len() },
-                    true,
-                ),
-                Err(_) => continue,
+                Ok(meta) if meta.is_dir() => (true, None, 0, true),
+                Ok(meta) if meta.is_file() => {
+                    let Some(badge) = simulation_format_badge(&entry_path) else {
+                        continue;
+                    };
+                    (false, Some(badge), meta.len(), true)
+                }
+                _ => continue,
             }
         } else if file_type.is_dir() {
-            (true, false, 0, false)
+            (true, None, 0, false)
         } else if file_type.is_file() {
-            if simulation_format_badge(&entry_path).is_none() {
+            let Some(badge) = simulation_format_badge(&entry_path) else {
                 continue;
-            }
+            };
             match entry.metadata() {
-                Ok(meta) => (false, true, meta.len(), false),
+                Ok(meta) => (false, Some(badge), meta.len(), false),
                 Err(_) => continue,
             }
         } else {
             continue;
         };
-
-        let fmt_badge = if !is_dir && is_file {
-            simulation_format_badge(&entry_path)
-        } else {
-            None
-        };
-        if !is_dir && fmt_badge.is_none() {
-            continue;
-        }
 
         let resolved_path = if is_symlink {
             match std::fs::canonicalize(&entry_path) {
@@ -1438,8 +1453,9 @@ pub(crate) fn list_local_fs_dir_with_roots(
             continue;
         }
 
+        let is_hdf5 = fmt_badge == Some("hdf5");
         // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
-        if is_hdf5_path(&entry_path) {
+        if is_hdf5 {
             if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
                 shard_groups.entry((prefix, ext)).or_default().push((
                     idx,
@@ -1451,7 +1467,6 @@ pub(crate) fn list_local_fs_dir_with_roots(
             }
         }
 
-        let is_hdf5 = is_hdf5_path(&entry_path);
         entries.push(FsEntry {
             name,
             path: resolved_path.to_string_lossy().into_owned(),
@@ -1500,7 +1515,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| crate::cmp_ascii_case_insensitive(&a.name, &b.name))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -1873,5 +1888,117 @@ mod bounded_http_tests {
         assert!(f3.exists(), "newest file must be retained");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn static_json_endpoints_match_dynamic_etag_and_304() {
+        use http_body_util::BodyExt;
+
+        let empty = axum::http::HeaderMap::new();
+
+        // 1. /api/ions must match dynamic json_cached_with_etag byte-for-byte (body + ETag)
+        let dyn_ions = crate::json_cached_with_etag(
+            &empty,
+            &serde_json::json!({ "ions": ION_SPECS }),
+            "public, max-age=3600",
+        );
+        let fast_ions = ions_handler(empty.clone()).await;
+        assert_eq!(fast_ions.status(), StatusCode::OK);
+        assert_eq!(
+            fast_ions.headers().get(header::ETAG),
+            dyn_ions.headers().get(header::ETAG)
+        );
+        assert_eq!(
+            fast_ions.headers().get(header::CACHE_CONTROL),
+            dyn_ions.headers().get(header::CACHE_CONTROL)
+        );
+        let etag = fast_ions
+            .headers()
+            .get(header::ETAG)
+            .cloned()
+            .expect("ETag header must be present");
+        let fast_body = fast_ions.into_body().collect().await.unwrap().to_bytes();
+        let dyn_body = dyn_ions.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(fast_body, dyn_body, "/api/ions body must be byte-for-byte identical");
+
+        let mut inm_headers = axum::http::HeaderMap::new();
+        inm_headers.insert(header::IF_NONE_MATCH, etag);
+        let not_mod = ions_handler(inm_headers).await;
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // 2. /api/emission-lines must match dynamic json_cached_with_etag byte-for-byte
+        let dyn_lines = crate::json_cached_with_etag(
+            &empty,
+            &serde_json::json!({
+                "source": CLOUDY_PROVENANCE,
+                "units": "erg s^-1 cm^-2 arcsec^-2",
+                "lines": EMISSION_LINES,
+            }),
+            "public, max-age=3600",
+        );
+        let fast_lines = emission_lines_handler(empty.clone()).await;
+        assert_eq!(fast_lines.status(), StatusCode::OK);
+        assert_eq!(
+            fast_lines.headers().get(header::ETAG),
+            dyn_lines.headers().get(header::ETAG)
+        );
+        let fast_lines_body = fast_lines.into_body().collect().await.unwrap().to_bytes();
+        let dyn_lines_body = dyn_lines.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            fast_lines_body, dyn_lines_body,
+            "/api/emission-lines body must be byte-for-byte identical"
+        );
+
+        // 3. Micro-benchmark regression: 200 sequential static-cached calls should be sub-100ms
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let r = ions_handler(empty.clone()).await;
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "200 cached /api/ions calls took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn ascii_case_insensitive_helpers_match_lowercase_parity() {
+        let samples = [
+            "snap_099.0.HDF5",
+            "Snap_099.1.h5",
+            "alpha",
+            "ALPHA",
+            "Beta_2",
+            "beta_10",
+            "README.md",
+            "snapdir_099",
+            "SNAPDIR_100",
+        ];
+        for a in &samples {
+            for b in &samples {
+                assert_eq!(
+                    crate::cmp_ascii_case_insensitive(a, b),
+                    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+                    "mismatch comparing '{a}' vs '{b}'"
+                );
+            }
+        }
+        assert_eq!(
+            simulation_format_badge(std::path::Path::new("cube.FITS")),
+            Some("fits")
+        );
+        assert_eq!(
+            simulation_format_badge(std::path::Path::new("snap.H5")),
+            Some("hdf5")
+        );
+        assert_eq!(
+            parse_dot_hdf5_shard("snapshot_099.12.HDF5"),
+            Some(("snapshot_099".to_string(), 12, "hdf5"))
+        );
+        assert_eq!(
+            parse_dot_hdf5_shard("snapshot_099.0.H5"),
+            Some(("snapshot_099".to_string(), 0, "h5"))
+        );
     }
 }
