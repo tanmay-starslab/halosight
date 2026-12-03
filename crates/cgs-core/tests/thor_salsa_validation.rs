@@ -599,9 +599,9 @@ fn test_salsa_voigt_optical_depth_profile_and_integral_conservation_all_regimes(
         let int_tau_cms = trap_sum * dv_kms * 1.0e5;
         let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8);
         // Account for finite Lorentzian wing truncation outside [-v_span, +v_span]:
-        // tail fraction ~= 2 * a / (sqrt(pi) * u_max)
+        // \int_{|u|>u_max} H(a, u) du / \sqrt(pi) ~= (2 a / (sqrt(pi) * u_max)) / sqrt(pi) = 2 a / (pi * u_max)
         let u_max = (c.v_span_kms - c.v0_kms.abs()) / b_kms;
-        let tail_frac = 2.0 * a_ref / (PI.sqrt() * u_max);
+        let tail_frac = 2.0 * a_ref / (PI * u_max);
         let int_rel_err = ((int_tau_cms / (1.0 - tail_frac)) - expected_int_cms).abs() / expected_int_cms;
         assert!(
             int_rel_err < 5.0e-3,
