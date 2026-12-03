@@ -17,6 +17,8 @@ import { getToolkitRegistry } from '../toolkitRegistry';
 import { DEFAULT_SHORTCUT_ENTRIES, LABS_HUB_COUNT, LABS_HUB_IDS } from '../../data/defaultShortcuts';
 import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
 import { hashSeed } from '../../utils/sharedHelpers';
+import { CORE_CONTROL_GLASS_ICONS } from '../../icons/coreControlIcons';
+import { RENDER_GLASS_ICONS } from '../../icons/renderGlassIcons';
 
 const UI_ROOT = process.cwd();
 
@@ -297,5 +299,65 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
       /pickPrimaryDroppedFile\(files\.map\(\(f\)\s*=>\s*f\.name\)\)[\s\S]*?extractNativePathFromDrop\(targetFile,\s*null\)/,
       'main.ts onDrop must choose primary targetFile before extracting its native path',
     );
+  });
+
+  it('w80e keeps entry JS below 750 kB by lazy-loading secondary SpectraPane renderers, dispatchers, HUDs, and full renderGlassIcons', () => {
+    // Core control icons subset stays strictly identical to RENDER_GLASS_ICONS
+    for (const [iconName, svg] of Object.entries(CORE_CONTROL_GLASS_ICONS)) {
+      assert.equal(
+        RENDER_GLASS_ICONS[iconName as keyof typeof RENDER_GLASS_ICONS],
+        svg,
+        `CORE_CONTROL_GLASS_ICONS[${iconName}] must stay identical to RENDER_GLASS_ICONS`,
+      );
+    }
+
+    const spectraSrc = readUi('src/components/SpectraPane.ts');
+    assert.ok(
+      !/from\s+['"]\.\.\/icons\/renderGlassIcons['"]/.test(spectraSrc),
+      'SpectraPane.ts must not import ../icons/renderGlassIcons directly (keeps glass-icons-lazy out of entry graph)',
+    );
+    assert.ok(
+      /from\s+['"]\.\.\/icons\/coreControlIcons['"]/.test(spectraSrc),
+      'SpectraPane.ts must import renderCoreControlGlassIcon directly from ../icons/coreControlIcons',
+    );
+    for (const mod of [
+      './spectra/velocityStackRenderer',
+      './spectra/detectabilityRenderer',
+      './spectra/caliperExportTools',
+    ]) {
+      const esc = mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.ok(
+        !new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*['"]${esc}['"]`, 'm').test(spectraSrc),
+        `SpectraPane.ts must not statically value-import ${mod}`,
+      );
+      assert.ok(
+        new RegExp(`import\\(\\s*['"]${esc}['"]\\s*\\)`).test(spectraSrc),
+        `SpectraPane.ts must dynamically import ${mod}`,
+      );
+    }
+
+    const mainSrc = readUi('src/main.ts');
+    assert.ok(
+      !/^\s*import\s+(?!type\b)[^;]*['"]\.\/lib\/workspaceSession['"]/m.test(mainSrc),
+      'main.ts must not statically value-import ./lib/workspaceSession',
+    );
+    for (const mod of [
+      './lib/askAgentDispatcher',
+      './lib/sessionBundleDispatcher',
+      './components/ExplorerHud',
+      './components/PerfHud',
+      './lib/aiAuth',
+      './lib/fitsWorkspaceSync',
+    ]) {
+      const esc = mod.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      assert.ok(
+        !new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*['"]${esc}['"]`, 'm').test(mainSrc),
+        `main.ts must not statically value-import ${mod}`,
+      );
+      assert.ok(
+        new RegExp(`import\\(\\s*['"]${esc}['"]\\s*\\)`).test(mainSrc),
+        `main.ts must dynamically import ${mod}`,
+      );
+    }
   });
 });

@@ -688,6 +688,12 @@ export class StudioStore {
     return next;
   }
 
+  toggleSplitView(fallbackMode: '3d' | 'spectra' = '3d'): LayoutMode {
+    const next: LayoutMode = this.state.layoutMode === 'split' ? fallbackMode : 'split';
+    this.patch({ layoutMode: next });
+    return next;
+  }
+
   setUiMode(mode: UiMode): void {
     if (this.state.uiMode === mode) return;
     this.patch({ uiMode: mode });

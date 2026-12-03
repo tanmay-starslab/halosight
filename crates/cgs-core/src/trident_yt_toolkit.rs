@@ -502,6 +502,7 @@ struct IonLineData {
     trident_line: &'static str,
     rest_wave_a: f64,
     f_osc: f64,
+    gamma_s_inv: f64,
     atomic_mass_amu: f64,
     log_t_peak: f64,
     sigma_log_t: f64,
@@ -515,6 +516,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "H I 1216",
         rest_wave_a: 1215.6701,
         f_osc: 0.4164,
+        gamma_s_inv: 6.265e8,
         atomic_mass_amu: 1.008,
         log_t_peak: 4.15,
         sigma_log_t: 0.45,
@@ -526,6 +528,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "Mg II 2796",
         rest_wave_a: 2796.3543,
         f_osc: 0.6155,
+        gamma_s_inv: 2.625e8,
         atomic_mass_amu: 24.305,
         log_t_peak: 4.20,
         sigma_log_t: 0.30,
@@ -537,6 +540,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "Si II 1260",
         rest_wave_a: 1260.4221,
         f_osc: 1.180,
+        gamma_s_inv: 2.570e9,
         atomic_mass_amu: 28.085,
         log_t_peak: 4.20,
         sigma_log_t: 0.32,
@@ -548,6 +552,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "Si III 1206",
         rest_wave_a: 1206.500,
         f_osc: 1.630,
+        gamma_s_inv: 2.550e9,
         atomic_mass_amu: 28.085,
         log_t_peak: 4.55,
         sigma_log_t: 0.32,
@@ -559,6 +564,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "C IV 1548",
         rest_wave_a: 1548.204,
         f_osc: 0.1899,
+        gamma_s_inv: 2.643e8,
         atomic_mass_amu: 12.011,
         log_t_peak: 5.05,
         sigma_log_t: 0.32,
@@ -570,6 +576,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "O VI 1032",
         rest_wave_a: 1031.9261,
         f_osc: 0.1325,
+        gamma_s_inv: 4.149e8,
         atomic_mass_amu: 15.999,
         log_t_peak: 5.48,
         sigma_log_t: 0.28,
@@ -581,6 +588,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "Ne VIII 770",
         rest_wave_a: 770.409,
         f_osc: 0.1030,
+        gamma_s_inv: 5.790e8,
         atomic_mass_amu: 20.180,
         log_t_peak: 5.82,
         sigma_log_t: 0.28,
@@ -592,6 +600,7 @@ const ION_CATALOG: &[IonLineData] = &[
         trident_line: "O VII 21.6",
         rest_wave_a: 21.6019,
         f_osc: 0.696,
+        gamma_s_inv: 3.310e12,
         atomic_mass_amu: 15.999,
         log_t_peak: 6.15,
         sigma_log_t: 0.38,
@@ -605,6 +614,7 @@ const ION_CATALOG: &[IonLineData] = &[
         // matching `ionization::ION_SPECS`, `voigt_fit`, and UI tables.
         rest_wave_a: 18.9689,
         f_osc: 0.416,
+        gamma_s_inv: 2.570e12,
         atomic_mass_amu: 15.999,
         log_t_peak: 6.42,
         sigma_log_t: 0.35,
@@ -1206,21 +1216,115 @@ else:
     )
 }
 
-/// Fast Voigt profile approximation H(a, u) via pseudo-Voigt / Humlicek blend.
+#[derive(Clone, Copy)]
+struct VoigtC64 {
+    re: f64,
+    im: f64,
+}
+
+impl VoigtC64 {
+    #[inline]
+    fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+    #[inline]
+    fn add_re(self, x: f64) -> Self {
+        Self::new(self.re + x, self.im)
+    }
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.re - rhs.re, self.im - rhs.im)
+    }
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(
+            self.re * rhs.re - self.im * rhs.im,
+            self.re * rhs.im + self.im * rhs.re,
+        )
+    }
+    #[inline]
+    fn scale(self, s: f64) -> Self {
+        Self::new(self.re * s, self.im * s)
+    }
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        let denom = (rhs.re * rhs.re + rhs.im * rhs.im).max(1e-300);
+        Self::new(
+            (self.re * rhs.re + self.im * rhs.im) / denom,
+            (self.im * rhs.re - self.re * rhs.im) / denom,
+        )
+    }
+    #[inline]
+    fn exp(self) -> Self {
+        let r = self.re.clamp(-700.0, 700.0).exp();
+        Self::new(r * self.im.cos(), r * self.im.sin())
+    }
+}
+
+/// Humlicek (1982, JQSRT 27, 437) W4 rational approximation to the Voigt function
+/// `H(a, u) = Re[w(u + i a)]` (normalized so `H(0, 0) = 1`, `int H(a, u) du = sqrt(pi)`).
 #[inline]
 fn voigt_h(a: f64, u: f64) -> f64 {
-    const INV_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI * 0.5;
-    let u2 = u * u;
-    let gauss = (-u2).exp();
-    if a < 1e-6 {
-        return gauss;
+    let x = u.abs();
+    let y = a.max(0.0);
+    if y <= 1e-12 {
+        return (-x * x).exp();
     }
-    // Asymptotic wing + core blend accurate to ~1% for CGM absorption lines.
-    if u.abs() < 3.5 {
-        gauss + (a * INV_SQRT_PI / (1.0 + u2)) * (1.0 - gauss * 0.5)
+    let t = VoigtC64::new(y, -x);
+    let s = x + y;
+    let w = if s >= 15.0 {
+        // Region I
+        let t2 = t.mul(t);
+        t.scale(0.5641896).div(t2.add_re(0.5))
+    } else if s >= 5.5 {
+        // Region II
+        let u_c = t.mul(t);
+        let num = t.mul(u_c.scale(0.5641896).add_re(1.410474));
+        let den = u_c.mul(u_c.add_re(3.0)).add_re(0.75);
+        num.div(den)
+    } else if y >= 0.195 * x - 0.176 {
+        // Region III
+        let num = t
+            .mul(
+                t.mul(t.mul(t.scale(0.5642236).add_re(3.778987)).add_re(11.96482))
+                    .add_re(20.20933),
+            )
+            .add_re(16.4955);
+        let den = t
+            .mul(
+                t.mul(
+                    t.mul(t.mul(t.add_re(6.699398)).add_re(21.69274))
+                        .add_re(39.27121),
+                )
+                .add_re(38.82363),
+            )
+            .add_re(16.4955);
+        num.div(den)
     } else {
-        let lorentz = (a * INV_SQRT_PI) / (u2 + a * a);
-        gauss + lorentz
+        // Region IV: exact Gaussian core + rational wing correction
+        let u_c = t.mul(t);
+        let p = VoigtC64::new(0.56419, 0.0);
+        let p = VoigtC64::new(1.320522, 0.0).sub(u_c.mul(p));
+        let p = VoigtC64::new(35.76683, 0.0).sub(u_c.mul(p));
+        let p = VoigtC64::new(219.0313, 0.0).sub(u_c.mul(p));
+        let p = VoigtC64::new(1540.787, 0.0).sub(u_c.mul(p));
+        let p = VoigtC64::new(3321.9905, 0.0).sub(u_c.mul(p));
+        let num = t.mul(VoigtC64::new(36183.31, 0.0).sub(u_c.mul(p)));
+
+        let q = VoigtC64::new(1.841439, 0.0).sub(u_c);
+        let q = VoigtC64::new(61.57037, 0.0).sub(u_c.mul(q));
+        let q = VoigtC64::new(364.2191, 0.0).sub(u_c.mul(q));
+        let q = VoigtC64::new(2186.181, 0.0).sub(u_c.mul(q));
+        let q = VoigtC64::new(9022.228, 0.0).sub(u_c.mul(q));
+        let q = VoigtC64::new(24322.84, 0.0).sub(u_c.mul(q));
+        let den = VoigtC64::new(32066.6, 0.0).sub(u_c.mul(q));
+
+        u_c.exp().sub(num.div(den))
+    };
+    if w.re.is_finite() {
+        w.re.max(0.0)
+    } else {
+        (-x * x).exp()
     }
 }
 
@@ -1506,6 +1610,9 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
         let b_therm2_prefactor =
             (2.0 * 1.380649e-16 / (line.atomic_mass_amu * 1.660539e-24)) * 1e-10;
         let tau0_prefactor = 1.497e-15 * line.f_osc * line.rest_wave_a;
+        // Voigt damping parameter prefactor: a = Gamma * lambda_cm / (4 * pi * b_cm_s)
+        let damp_prefactor =
+            line.gamma_s_inv * (line.rest_wave_a * 1.0e-8) / (4.0 * std::f64::consts::PI * 1.0e5);
 
         for (sample_idx, s) in ray_samples.iter().enumerate() {
             let dt_norm = (s.log_t_k - line.log_t_peak) * inv_sigma_log_t;
@@ -1522,7 +1629,7 @@ pub fn run_trident_yt_toolkit(req: &TridentYtRequest) -> Result<TridentYtResult,
                 let inv_b_eff = 1.0 / b_eff;
                 // Optical depth prefactor: tau_0 = 1.497e-15 * N * f * lambda_A / b_kms
                 let tau_0 = tau0_prefactor * d_col * inv_b_eff;
-                let damp_a = 1.5e-3 * (10.0 * inv_b_eff);
+                let damp_a = damp_prefactor * inv_b_eff;
                 let half_span = 12.0 * b_eff;
                 let f_lo = (s.v_los_kms - half_span - v_min) * inv_dv;
                 let f_hi = (s.v_los_kms + half_span - v_min) * inv_dv;
@@ -2062,7 +2169,8 @@ mod tests {
     fn voigt_h_asymptotic_wing_matches_analytic_a_over_sqrt_pi_u2() {
         let a = 1e-2;
         let u = 10.0;
-        let expected = a / (PI.sqrt() * u * u);
+        // Exact Voigt asymptotic expansion: H(a, u) = (a / (sqrt(pi) * u^2)) * (1 + 3/(2*u^2) + 15/(4*u^4) + ...)
+        let expected = (a / (PI.sqrt() * u * u)) * (1.0 + 1.5 / (u * u) + 3.75 / u.powi(4));
         let got = voigt_h(a, u);
         let rel_err = (got - expected).abs() / expected;
         assert!(
@@ -2161,25 +2269,55 @@ mod tests {
     }
 
     #[test]
-    fn voigt_h_and_separable_phase_plot_match_direct_reference() {
-        for &a in &[0.0, 1e-7, 1e-3, 0.05] {
-            for &u in &[-8.0, -3.5, -1.2, 0.0, 2.4, 5.1] {
-                let fast = voigt_h(a, u);
-                let g = (-u * u).exp();
-                let ref_v = if a < 1e-6 {
-                    g
-                } else if u.abs() < 3.5 {
-                    g + a * (1.0 / (PI.sqrt() * (1.0 + u * u))) * (1.0 - g * 0.5)
-                } else {
-                    g + (a / PI.sqrt()) / (u * u + a * a)
-                };
-                assert!(
-                    (fast - ref_v).abs() < 1e-14,
-                    "voigt_h mismatch (a={a}, u={u}): fast={fast}, ref={ref_v}"
-                );
-            }
+    fn voigt_h_humlicek_normalization_continuity_and_atomic_damping() {
+        // 1. Exact Gaussian limit as a -> 0
+        for &u in &[-5.0, -1.2, 0.0, 2.4, 5.1] {
+            let v0 = voigt_h(0.0, u);
+            assert!((v0 - (-u * u).exp()).abs() < 1e-14);
         }
 
+        // 2. Peak attenuation: H(a, 0) = exp(a^2) * erfc(a) < 1 for all a > 0
+        // Known reference values: H(0.1, 0) = 0.896457, H(1.0, 0) = 0.427584
+        assert!((voigt_h(0.1, 0.0) - 0.896457).abs() < 1e-4);
+        assert!((voigt_h(1.0, 0.0) - 0.427584).abs() < 1e-4);
+
+        // 3. Area conservation: integral_{-inf}^{inf} H(a, u) du = sqrt(pi)
+        let sqrt_pi = PI.sqrt();
+        for &a in &[0.0, 0.01, 0.1] {
+            let n = 4000usize;
+            let u_max = 60.0;
+            let du = (2.0 * u_max) / (n as f64);
+            let mut area = 0.0;
+            for i in 0..=n {
+                let u = -u_max + i as f64 * du;
+                let w = if i == 0 || i == n { 0.5 } else { 1.0 };
+                area += w * voigt_h(a, u) * du;
+            }
+            let rel_err = (area - sqrt_pi).abs() / sqrt_pi;
+            assert!(
+                rel_err < 2.5e-3,
+                "Voigt integral must equal sqrt(pi) for a={a}: area={area:.6}, rel_err={rel_err:.4e}"
+            );
+        }
+
+        // 4. Continuity across |u| = 3.5 (old pseudo-Voigt had a jump discontinuity here)
+        let left = voigt_h(0.05, 3.4999);
+        let right = voigt_h(0.05, 3.5001);
+        assert!(
+            (left - right).abs() < 1e-4,
+            "voigt_h must be continuous across u=3.5: left={left:.6}, right={right:.6}"
+        );
+
+        // 5. Atomic damping parameter for X-ray O VII 21.6 A at b = 100 km/s:
+        // a = Gamma * lambda_cm / (4 * pi * b_cm_s) ~ 5.69e-3 (vs old hardcoded 1.5e-4)
+        let ovii = lookup_ion("O VII");
+        let a_ovii_100 = ovii.gamma_s_inv * (ovii.rest_wave_a * 1.0e-8) / (4.0 * PI * 100.0e5);
+        assert!(
+            (a_ovii_100 - 5.69e-3).abs() / 5.69e-3 < 0.02,
+            "O VII 21.6 A damping parameter at b=100 km/s should be ~5.69e-3, got {a_ovii_100:.4e}"
+        );
+
+        // 6. Separable phase plot parity
         let mut req = TridentYtRequest::default();
         req.plot.plot_type = YtPlotType::PhasePlot;
         let meta = req.sim_code.meta();

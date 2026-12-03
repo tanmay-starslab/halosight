@@ -235,8 +235,8 @@ describe('HaloSight Glossy Prismatic-Glass Icon System - Pack I2', () => {
     );
 
     assert.ok(
-      spectraSrc.includes("from '../icons/renderGlassIcons'"),
-      'SpectraPane.ts should import renderGlassIcons',
+      spectraSrc.includes("from '../icons/coreControlIcons'"),
+      'SpectraPane.ts should import coreControlIcons directly so renderGlassIcons stays lazy',
     );
     assert.ok(
       spectraSrc.includes("renderControlGlassIcon('spec-lsf'") &&

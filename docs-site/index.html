@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HaloSight Documentation</title>
+  <meta name="description" content="Complete searchable documentation for HaloSight: 3D volumetric raymarching, synthetic and observational spectroscopy, native yt Workbench, 46 Dual-Engine toolkits, Astro-Orca multi-agent DAG, Python SDK, cgs-cli, MCP server, REST API, and Golden Science benchmarks.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="docs-topbar">
+    <div class="topbar-left">
+      <button type="button" id="menu-toggle" class="menu-btn" aria-label="Toggle documentation navigation" aria-expanded="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+          <line x1="4" y1="7" x2="20" y2="7"></line>
+          <line x1="4" y1="12" x2="20" y2="12"></line>
+          <line x1="4" y1="17" x2="20" y2="17"></line>
+        </svg>
+      </button>
+      <a class="brand-link" href="#overview">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"></circle>
+          <ellipse cx="12" cy="12" rx="9" ry="3.8" transform="rotate(-24 12 12)"></ellipse>
+          <circle cx="12" cy="12" r="2.2" fill="currentColor"></circle>
+        </svg>
+        <span>HaloSight Docs</span>
+      </a>
+      <span class="brand-badge">v0.6.0</span>
+    </div>
+
+    <div class="search-wrap" role="search">
+      <div class="search-input-row">
+        <span class="search-icon" aria-hidden="true">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="20" y1="20" x2="16.65" y2="16.65"></line>
+          </svg>
+        </span>
+        <input
+          id="docs-search"
+          class="search-input"
+          type="search"
+          placeholder="Search docs, toolkits, CLI, API, benchmarks..."
+          autocomplete="off"
+          aria-label="Search HaloSight documentation"
+        >
+        <span class="search-kbd" aria-hidden="true">/</span>
+      </div>
+      <div id="search-results" class="search-results" hidden></div>
+    </div>
+
+    <div class="topbar-actions">
+      <a class="icon-btn" href="/" aria-label="Back to HaloSight Workbench">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="15 18 9 12 15 6"></polyline>
+        </svg>
+        <span class="topbar-label">Workbench</span>
+      </a>
+      <button type="button" id="theme-toggle" class="icon-btn" aria-label="Switch theme">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="2" x2="12" y2="4"></line>
+          <line x1="12" y1="20" x2="12" y2="22"></line>
+          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+          <line x1="2" y1="12" x2="4" y2="12"></line>
+          <line x1="20" y1="12" x2="22" y2="12"></line>
+          <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+          <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+        </svg>
+        <span id="theme-toggle-label" class="topbar-label">Light</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside id="docs-sidebar" class="docs-sidebar" aria-label="Documentation Table of Contents">
+      <div class="toc-group">
+        <div class="toc-group-label">Start Here</div>
+        <ul class="toc-list">
+          <li><a class="toc-link is-active" href="#overview">Overview</a></li>
+          <li><a class="toc-link" href="#getting-started">Getting Started &amp; Installation</a></li>
+          <li><a class="toc-link toc-sub" href="#install-macos-linux">macOS &amp; Linux</a></li>
+          <li><a class="toc-link toc-sub" href="#install-docker">Docker Container</a></li>
+          <li><a class="toc-link toc-sub" href="#install-hpc">Apptainer &amp; ASU Sol Slurm HPC</a></li>
+        </ul>
+      </div>
+
+      <div class="toc-group">
+        <div class="toc-group-label">Visualization &amp; Spectra</div>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#render-studio">3D Render Studio &amp; Raymarching</a></li>
+          <li><a class="toc-link toc-sub" href="#render-tabs">6-Tab Pro 3D Studio</a></li>
+          <li><a class="toc-link toc-sub" href="#render-simulations">Simulation Scales &amp; Codes</a></li>
+          <li><a class="toc-link" href="#maps-and-spectra">2D Maps &amp; Spectroscopy</a></li>
+          <li><a class="toc-link toc-sub" href="#maps-projections">2D Projections &amp; Phase Space</a></li>
+          <li><a class="toc-link toc-sub" href="#spectra-voigt">Synthetic &amp; Observed Spectra</a></li>
+        </ul>
+      </div>
+
+      <div class="toc-group">
+        <div class="toc-group-label">Scientific Engines</div>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#yt-and-toolkits">Native yt &amp; 46 Toolkits</a></li>
+          <li><a class="toc-link toc-sub" href="#yt-workbench">Full Native yt Workbench</a></li>
+          <li><a class="toc-link toc-sub" href="#dual-engine-toolkits">46 Dual-Engine Toolkits</a></li>
+          <li><a class="toc-link" href="#astro-orca">Astro-Orca, Terminal &amp; Slurm</a></li>
+          <li><a class="toc-link toc-sub" href="#orca-dag">Multi-Agent Science DAG</a></li>
+          <li><a class="toc-link toc-sub" href="#sse-terminal-slurm">SSE Terminal &amp; Cluster Orchestrator</a></li>
+        </ul>
+      </div>
+
+      <div class="toc-group">
+        <div class="toc-group-label">Automation &amp; APIs</div>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#sdk-cli-mcp-api">SDK, CLI, MCP &amp; REST API</a></li>
+          <li><a class="toc-link toc-sub" href="#python-sdk">Python SDK &amp; JupyterLab</a></li>
+          <li><a class="toc-link toc-sub" href="#cgs-cli">cgs-cli (28 Subcommands)</a></li>
+          <li><a class="toc-link toc-sub" href="#mcp-server">MCP Server (38 Tools)</a></li>
+          <li><a class="toc-link toc-sub" href="#rest-api">REST API Reference</a></li>
+        </ul>
+      </div>
+
+      <div class="toc-group">
+        <div class="toc-group-label">Verification</div>
+        <ul class="toc-list">
+          <li><a class="toc-link" href="#reproducible-science">Reproducible Science &amp; Benchmarks</a></li>
+          <li><a class="toc-link toc-sub" href="#paper-packages">Paper Packages &amp; .halosight.json</a></li>
+          <li><a class="toc-link toc-sub" href="#golden-benchmarks">28 Golden Science Benchmarks</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <main class="docs-main">
+      <article class="docs-content">
+        <section id="overview" class="docs-hero doc-section" data-keywords="halosight overview architecture rust webgl2 tauri cgm ism icm igm">
+          <span class="docs-eyebrow">Astrophysics Workbench Documentation</span>
+          <h1>HaloSight</h1>
+          <p class="docs-lead">
+            Real-time 3D volumetric visualization, synthetic quasar absorption spectroscopy, native <code>yt</code> analysis,
+            and 46 Dual-Engine astronomy toolkits for cosmological hydrodynamical simulations.
+            Built in Rust (<code>cgs-core</code>, <code>cgs-server</code>, <code>cgs-cli</code>), TypeScript/WebGL2, and Tauri 2.0.
+          </p>
+          <div class="stat-grid">
+            <div class="stat-card">
+              <div class="stat-value">46</div>
+              <div class="stat-label">Dual-Engine Astronomy Toolkits</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">28</div>
+              <div class="stat-label">cgs-cli Subcommands</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">38</div>
+              <div class="stat-label">MCP Agent Tools</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">28 (&lt;1%)</div>
+              <div class="stat-label">Golden Science Benchmarks</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 1: GETTING STARTED & INSTALLATION -->
+        <section id="getting-started" class="doc-section" data-keywords="install installation quickstart macos apple silicon intel linux docker apptainer singularity slurm asu sol hpc ssh tunnel">
+          <h2>1. Getting Started &amp; Installation</h2>
+          <p>
+            HaloSight runs locally on macOS and Linux workstations, inside Docker containers, or on multi-node Slurm HPC
+            clusters via Apptainer. The backend server listens on <code>http://127.0.0.1:8790</code> by default and serves
+            both the interactive workbench (<code>/</code>) and this searchable documentation portal (<code>/docs</code>).
+          </p>
+
+          <h3 id="install-macos-linux">macOS (Apple Silicon &amp; Intel) and Linux</h3>
+          <p>
+            <strong>Prerequisites:</strong> Rust 1.85+ (<code>cargo</code>), Node.js 22+ (<code>npm</code>), and optional
+            Python 3.9+ (<code>numpy</code>, <code>h5py</code>, <code>yt</code>) for direct HDF5 streaming and local scientific backends.
+          </p>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Clone and install frontend dependencies + release Rust binaries
+git clone https://github.com/tanmay-starslab/halosight.git
+cd halosight
+make setup
+
+# Launch HaloSight on http://127.0.0.1:8790 with the demo-cgm benchmark preloaded
+make dev
+
+# Optional: build native macOS (.dmg / Universal Apple Silicon + Intel) or Linux (.AppImage / .deb) via Tauri 2.0
+cd src-tauri &amp;&amp; cargo tauri build</code></pre>
+          </div>
+
+          <h3 id="install-docker">Docker Container</h3>
+          <p>
+            The 3-stage <code>Dockerfile</code> builds the UI bundle and release <code>cgs-server</code> binary into a
+            non-root <code>debian:bookworm-slim</code> image with a built-in <code>/api/health</code> healthcheck.
+          </p>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Build the production container image
+docker build -t halosight:latest .
+
+# Run with read-only simulation snapshots and a persistent SSD tile cache
+docker run --rm -p 127.0.0.1:8790:8790 \
+  -v /path/to/snapshots:/data:ro \
+  -v halosight-cache:/app/.cgs-cache \
+  -e CGS_SNAPSHOT=demo-cgm \
+  halosight:latest
+
+# Verify readiness
+curl -fsS http://127.0.0.1:8790/api/health</code></pre>
+          </div>
+
+          <div class="callout callout-warn">
+            <strong>Remote &amp; Multi-User Security:</strong> Set <code>CGS_AUTH_TOKEN="$(openssl rand -hex 24)"</code>
+            whenever binding beyond loopback. HaloSight also enforces a DNS-rebinding and CORS origin guard
+            (configure trusted non-loopback origins via <code>CGS_CORS_ORIGINS</code>).
+          </div>
+
+          <h3 id="install-hpc">Apptainer &amp; ASU Sol Slurm HPC</h3>
+          <p>
+            Deploy HaloSight on <strong>ASU Sol</strong>, <strong>NERSC Perlmutter</strong>, <strong>TACC Frontera</strong>,
+            or any Slurm cluster using <code>packaging/halosight.def</code> and the <code>scripts/halosight-hpc</code> launcher.
+          </p>
+          <div class="code-block" data-lang="bash">
+            <pre><code># 1. Build the Apptainer .sif image (Apptainer &gt;= 1.2)
+apptainer build halosight.sif packaging/halosight.def
+
+# 2. Request a Slurm compute node on ASU Sol
+srun --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=32G --time=02:00:00 --pty bash
+
+# 3. Launch HaloSight (auto-selects a free port and prints the exact SSH tunnel)
+./scripts/halosight-hpc \
+  --apptainer ./halosight.sif \
+  --data-dir "/scratch/$USER" \
+  --snapshot demo-cgm
+
+# 4. Connect from your laptop via the printed jump-host tunnel
+ssh -N -L 41234:127.0.0.1:41234 -J &lt;user&gt;@sol.asu.edu &lt;user&gt;@&lt;compute-node&gt;</code></pre>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Environment Variable</th>
+                  <th>Default</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>CGS_BIND</code></td>
+                  <td><code>127.0.0.1:8790</code></td>
+                  <td>Server bind address (<code>0.0.0.0:8790</code> inside Docker).</td>
+                </tr>
+                <tr>
+                  <td><code>CGS_UI_DIR</code></td>
+                  <td><code>ui/dist</code></td>
+                  <td>Built Vite frontend bundle directory.</td>
+                </tr>
+                <tr>
+                  <td><code>CGS_DOCS_DIR</code></td>
+                  <td><code>docs-site</code></td>
+                  <td>Static searchable documentation directory served at <code>/docs</code>.</td>
+                </tr>
+                <tr>
+                  <td><code>CGS_PORTALS_DIR</code></td>
+                  <td><code>portals</code></td>
+                  <td>Bundled educational and unified 3D portal assets.</td>
+                </tr>
+                <tr>
+                  <td><code>CGS_CACHE_DIR</code></td>
+                  <td>OS cache / <code>$TMPDIR</code></td>
+                  <td>Writable SSD cache for voxel tiles and catalog responses.</td>
+                </tr>
+                <tr>
+                  <td><code>CGS_SNAPSHOT</code></td>
+                  <td><em>(unset)</em></td>
+                  <td>Optional startup preset (<code>demo-cgm</code>) or HDF5/FITS snapshot path.</td>
+                </tr>
+                <tr>
+                  <td><code>CGS_AUTH_TOKEN</code></td>
+                  <td><em>(unset)</em></td>
+                  <td>Optional bearer token required for API/WS endpoints on shared hosts.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- SECTION 2: 3D RENDER STUDIO & VOLUMETRIC RAYMARCHING -->
+        <section id="render-studio" class="doc-section" data-keywords="3d render studio volumetric raymarching webgl2 webgpu fire-2 tng50 eagle ism cgm icm igm svo clipmap voronoi stars post-fx slice presets">
+          <h2>2. 3D Render Studio &amp; Volumetric Raymarching</h2>
+          <p>
+            HaloSight pairs interactive WebGL2/WebGPU volumetric raymarching over nested <code>256&sup3;</code> grids with
+            exact pure-Rust SALSA Voronoi ray-stepping in <code>cgs-core</code>. Camera-locked adaptive clipmaps
+            (<code>L2..L4</code>) and Adaptive Spatial Sparse Voxel Octrees (SVO) keep GPU VRAM bounded during deep zooms
+            from cosmological filaments down to parsec-scale turbulent clouds.
+          </p>
+
+          <h3 id="render-tabs">6-Tab Pro 3D Render Studio</h3>
+          <div class="card-grid">
+            <div class="info-card">
+              <h4>Volume</h4>
+              <p>Transfer function opacity, density/temperature/metallicity/ion channels, emission blending, and step-size quality.</p>
+            </div>
+            <div class="info-card">
+              <h4>Stars</h4>
+              <p>Resolved multi-band stellar luminosity (<code>i/r/g</code>), dark dust attenuation lanes, and point-spread bloom.</p>
+            </div>
+            <div class="info-card">
+              <h4>Camera</h4>
+              <p>Orbit, fly-through, halo-centric <code>R_vir</code> framing, face-on/edge-on disk alignment, and keyframed camera paths.</p>
+            </div>
+            <div class="info-card">
+              <h4>Post-FX</h4>
+              <p>Filmic tone mapping, bloom threshold, chromatic contrast, subtle vignette, and publication-safe linear output.</p>
+            </div>
+            <div class="info-card">
+              <h4>Slice</h4>
+              <p>Interactive orthogonal and arbitrary-angle clipping planes plus focal-plane Voronoi super-resolution slices.</p>
+            </div>
+            <div class="info-card">
+              <h4>Presets</h4>
+              <p>One-click curated visual styles for FIRE-2 disks, TNG50 CGM halos, X-ray ICM clusters, and cosmic-web filaments.</p>
+            </div>
+          </div>
+
+          <h3 id="render-simulations">Supported Simulation Scales &amp; Hydro Codes</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Scale</th>
+                  <th>Physical Regime</th>
+                  <th>Supported Simulation Suites &amp; Formats</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>ISM</strong> (<code>Shift+1</code>)</td>
+                  <td>1 pc to 1 kpc, turbulent molecular clouds, supernovae, multiphase disks</td>
+                  <td>TIGRESS, STARFORGE, Athena++, RAMSES, FITS 3D cubes</td>
+                </tr>
+                <tr>
+                  <td><strong>CGM</strong> (<code>Shift+2</code>)</td>
+                  <td>10 to 300 kpc, disk-halo inflows, biconical outflows, warm-hot coronae</td>
+                  <td>FIRE-2 / GIZMO (<code>m12f</code>, <code>m12i</code>), IllustrisTNG / TNG50 (AREPO), EAGLE / SWIFT, SIMBA, FOGGIE / Enzo</td>
+                </tr>
+                <tr>
+                  <td><strong>ICM</strong> (<code>Shift+3</code>)</td>
+                  <td>0.1 to 5 Mpc, virialized galaxy clusters, cool cores, AGN cavities, shocks</td>
+                  <td>TNG-Cluster, Magneticum, X-ray &amp; Sunyaev-Zel'dovich maps</td>
+                </tr>
+                <tr>
+                  <td><strong>IGM</strong> (<code>Shift+4</code>)</td>
+                  <td>5 to 100 Mpc, cosmic web filaments, WHIM bridges, cosmological voids</td>
+                  <td>CAMELS, IllustrisTNG boxes, Tipsy, Gadget-2/4 HDF5</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p>
+            Open local single-file or multi-shard <code>snapdir_*</code> HDF5 snapshots directly via
+            <code>POST /api/simulation/open</code> with bounded-RAM subvolume cropping (<code>center_kpc</code>,
+            <code>radius_kpc</code>, <code>max_cells</code>).
+          </p>
+        </section>
+
+        <!-- SECTION 3: 2D MAPS, PROJECTIONS & SPECTRA -->
+        <section id="maps-and-spectra" class="doc-section" data-keywords="2d maps projections column density temperature metallicity pressure entropy cooling time spectra voigt fitting aod dv90 cloudy hst cos keck hires xrism muse fits">
+          <h2>3. 2D Maps, Projections &amp; Synthetic/Observational Spectra</h2>
+          <p>
+            Every 3D sightline, 2D projected field map, and 1D absorption spectrum stays synchronized through HaloSight's
+            cross-view linked brushing engine. Clicking any point in a 2D map or radial <code>N(b)</code> plot immediately
+            updates the 3D ray geometry and recomputes all 16 absorption ions.
+          </p>
+
+          <h3 id="maps-projections">2D Projected Field Maps &amp; Phase Diagnostics</h3>
+          <ul>
+            <li><strong>Thermodynamic &amp; Chemical Projections:</strong> Column density, mass/volume-weighted temperature, metallicity, thermal pressure <code>P_th</code>, entropy <code>K</code>, cooling time <code>t_cool</code>, and Mach number.</li>
+            <li><strong>CLOUDY c17.03 Line Emission:</strong> 12-line optically thin surface brightness maps (<code>Ha_6563</code> through <code>FeXXV_1.85</code>) with facility <code>5&sigma;</code> detectability overlays (MUSE, KCWI, Aspera, Athena X-IFU).</li>
+            <li><strong>Phase &amp; Radial Profiles:</strong> Sightline <code>T-n_H</code> phase-space loci over CLOUDY CIE+PIE ionization contours, radial <code>N(b)</code> covering fraction profiles, and folded azimuthal bimodality tests.</li>
+            <li><strong>Region &amp; Export Tools:</strong> CARTA/DS9 region statistics, Position-Velocity (PV) slit extraction, DS9 <code>.reg</code> import/export, and WCS-tagged FITS / publication PNG export.</li>
+          </ul>
+
+          <h3 id="spectra-voigt">Synthetic &amp; Observational Absorption Spectroscopy</h3>
+          <ul>
+            <li><strong>16-Ion Voigt Synthesis:</strong> FP64 Weideman Faddeeva quadrature across UV, EUV, and X-ray transitions (<code>HI</code>, <code>MgII</code>, <code>SiII</code>, <code>SiIII</code>, <code>SiIV</code>, <code>CII</code>, <code>CIV</code>, <code>NV</code>, <code>OVI</code>, <code>NeVIII</code>, <code>OVII</code>, <code>OVIII</code>, etc.).</li>
+            <li><strong>Instrument LSF &amp; Noise:</strong> Built-in kernels for HST/COS, Keck/HIRES, VLT/UVES, Magellan/MIKE, and XRISM/Resolve with configurable S/N and pixel sampling.</li>
+            <li><strong>Multi-Component Voigt Fitter:</strong> Damped Levenberg-Marquardt fitter with joint multiplet tying, covariance <code>1&sigma;</code> uncertainties, AIC/BIC model selection, Apparent Optical Depth (AOD) saturation checks, and <code>&Delta;v_90</code> kinematics.</li>
+            <li><strong>Real Observational FITS Loaders:</strong> Native parsers for multi-row HST/COS FUVA/FUVB (with DQ masking and gzip support) and VLT/MUSE MEF cubes (air-to-vacuum wavelength conversion, STAT/DQ extensions, CD matrix WCS), plus observer-ready FITS and VPFIT/<code>linetools</code> ASCII export.</li>
+          </ul>
+        </section>
+
+        <!-- SECTION 4: NATIVE YT WORKBENCH & 46 DUAL-ENGINE TOOLKITS -->
+        <section id="yt-and-toolkits" class="doc-section" data-keywords="yt workbench sliceplot projectionplot phaseplot profileplot lightray scientific backends 46 dual-engine toolkits cloudy trident voigtfit prospector bagpipes cigale skirt agama galax halox dsps powderday grizli msaexp pyigm pianistpy linetools rascas smart thor rbcodes">
+          <h2>4. Full Native <code>yt</code> Workbench &amp; 46 Dual-Engine Toolkits</h2>
+          <p>
+            Configure local Python environments, binaries, and backend routing inside
+            <strong>Settings &rarr; Scientific Backends</strong>. HaloSight automatically probes available upstream packages
+            (with 60 s cached status and bounded timeouts) while keeping fast, deterministic pure-Rust solvers active by default.
+          </p>
+
+          <h3 id="yt-workbench">Full Native <code>yt</code> Workbench</h3>
+          <p>
+            The dedicated <code>yt</code> Workbench bridges HaloSight directly to your local <code>yt</code> and
+            <code>trident</code> Python environment for full AMR, SPH, and moving-mesh analysis without leaving the app:
+          </p>
+          <ul>
+            <li><strong>Plot Types:</strong> <code>SlicePlot</code>, <code>ProjectionPlot</code>, <code>PhasePlot</code>, and <code>ProfilePlot</code> with arbitrary fields, colormaps, and weight fields.</li>
+            <li><strong>Trident LightRays:</strong> Generate cosmological or single-snapshot LightRays and stream them directly into HaloSight's 16-ion Voigt spectrum viewer.</li>
+            <li><strong>Backend Status Endpoint:</strong> Inspect live probe telemetry via <code>GET /api/yt-workbench/status</code> or MCP tool <code>halosight_yt_workbench_status</code>.</li>
+          </ul>
+
+          <h3 id="dual-engine-toolkits">46 Dual-Engine Upstream Toolkits</h3>
+          <p>
+            Every toolkit implements a uniform dual-engine HTTP contract (<code>GET /api/toolkits/&lt;slug&gt;/status</code> and
+            <code>POST /api/toolkits/&lt;slug&gt;/run</code>), pairing an instant pure-Rust physics kernel in <code>cgs-core</code>
+            with an optional local upstream Python/CLI engine when installed.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Science Domain</th>
+                  <th>Count</th>
+                  <th>Canonical Toolkit Slugs</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>CGM &amp; Spectroscopy</strong></td>
+                  <td>12</td>
+                  <td><code>cloudy</code>, <code>grizli</code>, <code>linetools</code>, <code>msaexp</code>, <code>ppxf</code>, <code>pyigm</code>, <code>rascas</code>, <code>rbcodes</code>, <code>thor</code>, <code>trident-yt</code>, <code>voigtfit</code>, <code>vpfit</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Galaxy, ISM, Dynamics &amp; Stars</strong></td>
+                  <td>23</td>
+                  <td><code>agama</code>, <code>arepo-sublink</code>, <code>athena</code>, <code>bagpipes</code>, <code>cigale</code>, <code>dsps</code>, <code>eazy-sextractor</code>, <code>galapy</code>, <code>galax</code>, <code>galfit</code>, <code>galpy-gala</code>, <code>gizmo-fire</code>, <code>mesa</code>, <code>phoebe</code>, <code>pianistpy</code>, <code>powderday</code>, <code>prospector</code>, <code>pynbody-tangos</code>, <code>pyneb</code>, <code>radex</code>, <code>ramses</code>, <code>skirt</code>, <code>smart</code></td>
+                </tr>
+                <tr>
+                  <td><strong>High-Energy &amp; Clusters</strong></td>
+                  <td>1</td>
+                  <td><code>xspec</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Cosmology, Halos &amp; Exoplanets</strong></td>
+                  <td>9</td>
+                  <td><code>camb-class</code>, <code>colossus</code>, <code>enzo-grackle</code>, <code>halotools</code>, <code>halox</code>, <code>lenstronomy</code>, <code>rebound</code>, <code>rockstar</code>, <code>swift</code></td>
+                </tr>
+                <tr>
+                  <td><strong>Inference &amp; Compute</strong></td>
+                  <td>1</td>
+                  <td><code>emcee-dynesty</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- SECTION 5: ASTRO-ORCA, TERMINAL & SLURM ORCHESTRATOR -->
+        <section id="astro-orca" class="doc-section" data-keywords="astro-orca multi-agent science dag workflow embedded sse terminal slurm cluster orchestrator ssh pbs lsf ai tasks artifacts skills">
+          <h2>5. Astro-Orca Multi-Agent DAG, SSE Terminal &amp; Slurm Orchestrator</h2>
+          <p>
+            HaloSight integrates an Orca-style scientific automation workspace combining visual multi-agent DAG execution,
+            a live Server-Sent Events (SSE) terminal, and a remote HPC cluster orchestrator.
+          </p>
+
+          <h3 id="orca-dag">Astro-Orca Multi-Agent Science DAG</h3>
+          <ul>
+            <li><strong>Template &amp; Custom DAGs:</strong> Instantiate multi-step astrophysics pipelines (e.g., snapshot discovery &rarr; sightline survey &rarr; Voigt decomposition &rarr; CLOUDY photoionization inference &rarr; ApJ table export) with topological dependency scheduling.</li>
+            <li><strong>Node Inspector &amp; Artifacts:</strong> Inspect per-node parameters, structured JSON/plot artifacts (<code>/api/ai/artifacts</code>), live task cancellation (<code>POST /api/ai/tasks/{id}/cancel</code>), and reusable scientific skills (<code>/api/ai/skills</code>).</li>
+            <li><strong>BYO-AI Compatibility:</strong> Connect Claude, Codex, Gemini, or local OpenAI-compatible endpoints via the MCP server or REST task API.</li>
+          </ul>
+
+          <h3 id="sse-terminal-slurm">Embedded SSE Terminal &amp; Live Slurm Cluster Orchestrator</h3>
+          <ul>
+            <li><strong>Embedded SSE Terminal:</strong> Stream live stdout/stderr from local or remote analysis scripts directly inside HaloSight without switching windows.</li>
+            <li><strong>Live Slurm / PBS / LSF Cluster Orchestrator:</strong> Probe remote login/compute nodes (<code>POST /api/remote/probe</code>), establish managed SSH tunnels (<code>POST /api/remote/connect</code>), monitor active Slurm queues and GPU/CPU allocation (<code>GET /api/cluster/status</code>), and proxy heavy HDF5 voxelization to remote HPC nodes seamlessly.</li>
+          </ul>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Inspect local scientific backends, live cluster queue, and orchestrator templates via cgs-cli
+cgs backends
+cgs cluster
+cgs orchestrator</code></pre>
+          </div>
+        </section>
+
+        <!-- SECTION 6: PYTHON SDK, CLI, MCP SERVER & REST API -->
+        <section id="sdk-cli-mcp-api" class="doc-section" data-keywords="python sdk cgs_client jupyterlab widget cgs-cli 28 subcommands completions mcp server 38 tools rest api reference websocket json-rpc">
+          <h2>6. Python SDK, <code>cgs-cli</code>, MCP Server &amp; REST API</h2>
+
+          <h3 id="python-sdk">Python SDK (<code>cgs_client</code>) &amp; JupyterLab Widget</h3>
+          <p>
+            <code>cgs_client</code> is a zero-dependency Python 3.9+ client supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
+            NumPy 3D volume push, <code>yt</code>/Trident LightRay streaming, interactive JupyterLab widgets, and all 46 Dual-Engine Toolkits.
+          </p>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Install core zero-dependency SDK (or with optional NumPy / dev extras)
+pip install ./python/cgs_client
+pip install "./python/cgs_client[numpy]"</code></pre>
+          </div>
+          <div class="code-block" data-lang="python">
+            <pre><code>from cgs_client import CgsClient
+
+with CgsClient("http://127.0.0.1:8790") as cgs:
+    print(cgs.health())
+    # Cast an exact 3D SALSA Voronoi sightline
+    ray = cgs.cast_ray(object_id="cgm-488530", scale="CGM")
+    # Invoke any of the 46 Dual-Engine Astronomy Toolkits
+    voigt = cgs.run_toolkit("voigtfit", {"preset": "civ_doublet"})
+    # Embed live synchronized HaloSight viewport inside JupyterLab
+    widget = cgs.jupyter_widget(height=640)</code></pre>
+          </div>
+
+          <h3 id="cgs-cli"><code>cgs-cli</code> (28 Subcommands &amp; Shell Completions)</h3>
+          <p>
+            The headless Rust CLI (<code>cgs</code>) executes direct <code>cgs-core</code> computations, batch surveys,
+            voxelization, benchmarks, and server management without requiring a browser.
+          </p>
+          <div class="tag-list" aria-label="All 28 cgs-cli subcommands">
+            <span class="tag">serve</span><span class="tag">bench</span><span class="tag">raycast</span><span class="tag">radial-stats</span>
+            <span class="tag">grizli</span><span class="tag">galapy</span><span class="tag">galax</span><span class="tag">halox</span>
+            <span class="tag">dsps</span><span class="tag">powderday</span><span class="tag">msaexp</span><span class="tag">pyigm</span>
+            <span class="tag">pianistpy</span><span class="tag">agama</span><span class="tag">linetools</span><span class="tag">rascas</span>
+            <span class="tag">smart</span><span class="tag">voigtfit</span><span class="tag">thor</span><span class="tag">rbcodes</span>
+            <span class="tag">toolkit</span><span class="tag">maps</span><span class="tag">camels</span><span class="tag">voxelize</span>
+            <span class="tag">completions</span><span class="tag">backends</span><span class="tag">cluster</span><span class="tag">orchestrator</span>
+          </div>
+          <div class="code-block" data-lang="bash">
+            <pre><code># Cast a 3D SALSA Voronoi sightline and emit an ApJ-formatted LaTeX table
+cgs raycast --snapshot demo-cgm --origin 25,0,-200 --direction 0,0,1 --length 400 --latex
+
+# Generate shell completions for bash, zsh, or fish
+cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
+          </div>
+
+          <h3 id="mcp-server">Model Context Protocol (MCP) Server (38 Tools)</h3>
+          <p>
+            Run <code>python3 scripts/cgs_mcp_server.py</code> to expose all <strong>38 HaloSight MCP tools</strong> over stdio
+            JSON-RPC to Claude Desktop, Claude Code, Cursor, or custom scientific agents:
+          </p>
+          <div class="tag-list" aria-label="All 38 MCP server tools">
+            <span class="tag">halosight_agent_plan_and_run</span><span class="tag">halosight_camels_analyze</span>
+            <span class="tag">halosight_camels_export</span><span class="tag">halosight_obs_archive_catalog</span>
+            <span class="tag">halosight_obs_archive_fetch</span><span class="tag">halosight_toolkit_status</span>
+            <span class="tag">halosight_toolkit_run</span><span class="tag">halosight_dsps_run</span>
+            <span class="tag">halosight_galapy_run</span><span class="tag">halosight_galax_run</span>
+            <span class="tag">halosight_halox_run</span><span class="tag">halosight_powderday_run</span>
+            <span class="tag">halosight_pyigm_run</span><span class="tag">halosight_grizli_run</span>
+            <span class="tag">halosight_linetools_run</span><span class="tag">halosight_rascas_run</span>
+            <span class="tag">halosight_thor_run</span><span class="tag">halosight_smart_run</span>
+            <span class="tag">halosight_pianistpy_run</span><span class="tag">halosight_voigtfit_run</span>
+            <span class="tag">halosight_msaexp_run</span><span class="tag">halosight_rbcodes_run</span>
+            <span class="tag">halosight_agama_run</span><span class="tag">halosight_jwst_nebular_presets</span>
+            <span class="tag">halosight_jwst_nebular_analyze</span><span class="tag">halosight_maps_render</span>
+            <span class="tag">halosight_maps_fits</span><span class="tag">halosight_maps_panel_grid</span>
+            <span class="tag">halosight_ai_tasks</span><span class="tag">halosight_ai_task_cancel</span>
+            <span class="tag">halosight_backends_status</span><span class="tag">halosight_cluster_status</span>
+            <span class="tag">halosight_orchestrator_templates</span><span class="tag">halosight_yt_workbench_status</span>
+            <span class="tag">halosight_upstream_spec_status</span><span class="tag">halosight_upstream_rt_status</span>
+            <span class="tag">halosight_upstream_dynamics_status</span><span class="tag">halosight_upstream_sed_status</span>
+          </div>
+
+          <h3 id="rest-api">REST API &amp; WebSocket Reference</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Endpoint</th>
+                  <th>Method</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>/docs</code>, <code>/docs/*</code></td>
+                  <td><code>GET</code></td>
+                  <td>Serves this searchable static documentation portal with path-traversal protection.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/health</code>, <code>/api/telemetry</code></td>
+                  <td><code>GET</code></td>
+                  <td>Server readiness, RSS/cache metrics, core version, and active snapshot status.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/ions</code>, <code>/api/emission-lines</code></td>
+                  <td><code>GET</code></td>
+                  <td>Atomic constants for 16 absorption ions and 12 CLOUDY c17.03 emission lines.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/cloudy/ion-locus</code>, <code>/api/cloudy/ion-fractions</code></td>
+                  <td><code>GET</code></td>
+                  <td>CLOUDY c17.03 CIE+PIE ionization fractions, ratios, and line emissivities.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/ray/cast</code>, <code>/api/ray/bundle</code></td>
+                  <td><code>POST</code></td>
+                  <td>Exact SALSA Voronoi 3D sightline ray-cast and Rayon-parallel <code>n&times;n</code> ROI ray bundles.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/voigt/fit</code>, <code>/api/voigt/aod</code></td>
+                  <td><code>POST</code></td>
+                  <td>Damped Levenberg-Marquardt multi-component Voigt fitting and AOD saturation diagnostics.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/simulation/inspect</code>, <code>/api/simulation/open</code></td>
+                  <td><code>POST</code></td>
+                  <td>Sub-150 ms HDF5/FITS/NPZ metadata inspector and bounded-RAM subvolume loader.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/volume/voxelize</code>, <code>/api/local-viz/superres</code></td>
+                  <td><code>POST</code></td>
+                  <td>On-demand <code>128&sup3;/256&sup3;</code> voxel cubes and pure-Rust Voronoi super-resolution projections.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/toolkits/&lt;slug&gt;/status</code>, <code>/run</code></td>
+                  <td><code>GET</code> / <code>POST</code></td>
+                  <td>Uniform Dual-Engine status probe and execution contract across all 46 toolkits.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/ai/tasks</code>, <code>/api/ai/artifacts</code>, <code>/api/ai/skills</code></td>
+                  <td><code>GET</code> / <code>POST</code></td>
+                  <td>Astro-Orca multi-agent DAG task queue, artifacts, and reusable science skills.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/remote/probe</code>, <code>/api/remote/connect</code></td>
+                  <td><code>POST</code></td>
+                  <td>Remote Slurm/PBS/LSF/SSH compute cluster discovery and tunnel orchestration.</td>
+                </tr>
+                <tr>
+                  <td><code>/api/vo/votable</code>, <code>/api/vo/samp/broadcast</code></td>
+                  <td><code>POST</code></td>
+                  <td>IVOA VOTable 1.4 XML export and SAMP 1.3 broadcast to TOPCAT, Aladin, and DS9.</td>
+                </tr>
+                <tr>
+                  <td><code>/ws/live</code>, <code>/ws/telemetry</code></td>
+                  <td><code>WS</code></td>
+                  <td>Bidirectional JSON-RPC 2.0 live control channel and 1 Hz server telemetry stream.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- SECTION 7: REPRODUCIBLE SCIENCE & GOLDEN BENCHMARKS -->
+        <section id="reproducible-science" class="doc-section" data-keywords="reproducible science export paper package zip halosight.json cgs.json sha-256 bibtex votable samp 28 golden science validation benchmarks cloudy trident voigtfit astropy colossus gala">
+          <h2>7. Reproducible Science &amp; Validation Benchmarks</h2>
+
+          <h3 id="paper-packages">Export Paper Package (<code>.zip</code>) &amp; Shareable <code>.halosight.json</code></h3>
+          <div class="card-grid">
+            <div class="info-card">
+              <h4>Export Paper Package (<code>.zip</code>)</h4>
+              <p>Bundles publication-ready figures (PNG/SVG), WCS-tagged FITS spectra and 2D maps, ApJ-formatted LaTeX tables, context-aware Auto-BibTeX citations, and a self-contained Python reproduction script.</p>
+            </div>
+            <div class="info-card">
+              <h4>Shareable <code>.halosight.json</code></h4>
+              <p>SHA-256 fingerprinted session state capturing active snapshot provenance, 3D camera, transfer function, sightline geometry, Voigt fit components, and toolkit parameters (<code>POST /api/vo/session/export</code>).</p>
+            </div>
+          </div>
+
+          <h3 id="golden-benchmarks">28 <code>&lt;1%</code> Golden Science Validation Benchmarks</h3>
+          <p>
+            HaloSight's numerical accuracy is continuously verified in CI by <strong>28 Golden Science Validation Benchmarks</strong>
+            in <code>crates/cgs-core/tests/golden_science_benchmarks.rs</code> (25 core astrophysics benchmarks held to
+            <code>&lt;1%</code> relative agreement against published reference codes plus 3 real-data FITS/HDF5 regression suites),
+            alongside 16 dedicated toolkit golden benchmarks in <code>golden_toolkits_benchmarks.rs</code>.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Benchmark Suite</th>
+                  <th>Reference Standard</th>
+                  <th>Validated Physics &amp; Observables</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Golden 01 to 06</strong></td>
+                  <td>CLOUDY c17.03 (CIE + PIE)</td>
+                  <td><code>OVI</code>, <code>CIV</code>, <code>NV</code>, <code>NeVIII</code> CIE peaks, <code>OVII</code> He-like plateau, and <code>HI</code> z=0 self-shielding transition.</td>
+                </tr>
+                <tr>
+                  <td><strong>Golden 07 to 11</strong></td>
+                  <td>Trident</td>
+                  <td>Optically thin <code>HI</code> Ly&alpha;, <code>OVI</code> doublet, <code>MgII 2796</code> (z=0.5), DLA square-root Curve of Growth, and LightRay column integral.</td>
+                </tr>
+                <tr>
+                  <td><strong>Golden 12 to 15</strong></td>
+                  <td>VoigtFit</td>
+                  <td>Faddeeva tabulated grid, thermal/turbulent <code>b</code> decomposition, <code>CIV</code> doublet LM + AOD parity, and COS LSF saturated <code>OVI</code> recovery.</td>
+                </tr>
+                <tr>
+                  <td><strong>Golden 16 to 18</strong></td>
+                  <td>Astropy (Planck18 Flat&Lambda;CDM)</td>
+                  <td>Luminosity/comoving/angular-diameter distances (z=0.5, 1, 2, 6), cosmic age &amp; <code>H(z)</code>, and critical density <code>&rho;_crit(z=0)</code>.</td>
+                </tr>
+                <tr>
+                  <td><strong>Golden 19 to 22</strong></td>
+                  <td>Colossus</td>
+                  <td>Tinker+08 halo multiplicity (200m, z=0), Dutton+14 concentration (200c), Planck18 <code>&sigma;_8</code> &amp; growth factor, and More+15 splashback ratio.</td>
+                </tr>
+                <tr>
+                  <td><strong>Golden 23 to 25</strong></td>
+                  <td>Gala (MilkyWayPotential)</td>
+                  <td>Component potentials &amp; circular velocity at 8 kpc, Yoshida-4 symplectic 5 Gyr circular orbit conservation, and eccentric orbit apsides.</td>
+                </tr>
+                <tr>
+                  <td><strong>Regressions 26 to 28</strong></td>
+                  <td>HST/COS, VLT/MUSE, FIRE-2</td>
+                  <td>Multi-row COS FUVA/FUVB + DQ masking + gzip, MUSE air-to-vacuum + MEF STAT/DQ + CD matrix, and CGS1 v4 / FIRE-2 element abundances.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block" data-lang="bash">
+            <pre><code># Run all 28 Golden Science Validation Benchmarks locally
+cargo test -p cgs-core --test golden_science_benchmarks
+cargo test -p cgs-core --test golden_toolkits_benchmarks</code></pre>
+          </div>
+        </section>
+
+        <footer class="docs-footer">
+          <span>HaloSight v0.6.0 | Zero-dependency static + in-app documentation portal</span>
+          <span>Served at <code>/docs</code> by <code>cgs-server</code> and deployable to GitHub Pages</span>
+        </footer>
+      </article>
+    </main>
+  </div>
+
+  <script src="docs.js" defer></script>
+</body>
+</html>

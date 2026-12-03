@@ -351,6 +351,7 @@ pub fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 /// Linearly interpolated percentile `p` in `[0, 1]` on an unsorted slice.
+#[allow(dead_code)]
 pub fn percentile_unsorted(vals: &[f64], p: f64) -> f64 {
     if vals.is_empty() {
         return 0.0;

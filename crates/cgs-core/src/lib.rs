@@ -102,6 +102,7 @@ pub mod nebular_sed;
 pub mod neutron_star;
 pub mod obs_benchmarks;
 pub mod outflows;
+pub mod packfile;
 pub mod pdr_astrochem;
 pub mod perf_accel;
 pub mod phase_space;
@@ -621,6 +622,13 @@ pub use outflows::{
     ObsOutflowGalaxyPoint, OutflowAnalysisRequest, OutflowBenchmarksBundle, OutflowDemoPreset,
     OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
     ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
+};
+pub use packfile::{
+    crc32_ieee, CompressionCodec, PackDtype, PackKey, PackTocEntry, PackfileError, PackfileHeader,
+    PackfileLimits, PackfileReader, PackfileVerifyReport, PackfileWriter, BRICK_DIM,
+    COARSE_PREVIEW_DIM, DEFAULT_MAX_ENTRY_COMPRESSED_BYTES, DEFAULT_MAX_ENTRY_RAW_BYTES,
+    DEFAULT_MAX_PACKFILE_ENTRIES, DEFAULT_MAX_TOC_BYTES, MAX_KEY_PART_BYTES, PACKFILE_HEADER_SIZE,
+    PACKFILE_MAGIC, PACKFILE_VERSION,
 };
 pub use pdr_astrochem::{
     analyze_pdr_astrochem, bakes_tielens_pe_efficiency, builtin_co_sled_templates,

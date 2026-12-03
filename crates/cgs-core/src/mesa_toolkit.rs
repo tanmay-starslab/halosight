@@ -637,7 +637,7 @@ fn compute_wind_mdot_msun_yr(
             } else if phase == MesaPhase::WhiteDwarf {
                 1e-13
             } else {
-                (eta.max(0.5) * reimers).min(2.0e-4)
+                (eta * reimers).min(2.0e-4)
             }
         }
         MesaWindScheme::Dutch => {
@@ -1847,5 +1847,33 @@ mod tests {
                 "1 M_sun ZAMS T_eff unphysical at Z={z}: {teff_k} K"
             );
         }
+    }
+
+    #[test]
+    fn blocker_wind_rgb_is_continuous_as_eta_approaches_zero() {
+        let rgb_state = WindEvalState {
+            phase: MesaPhase::Rgb,
+            log_l_lsun: 2.5,
+            log_r_rsun: 1.5,
+            log_teff_k: 3.6,
+            mass_msun: 2.0,
+            metallicity_z: Z_SUN_ASPLUND09,
+        };
+        let mdot_zero = compute_wind_mdot_msun_yr(MesaWindScheme::Blocker, 0.0, &rgb_state);
+        let mdot_tiny = compute_wind_mdot_msun_yr(MesaWindScheme::Blocker, 1.0e-6, &rgb_state);
+        let mdot_02 = compute_wind_mdot_msun_yr(MesaWindScheme::Blocker, 0.2, &rgb_state);
+        let mdot_04 = compute_wind_mdot_msun_yr(MesaWindScheme::Blocker, 0.4, &rgb_state);
+
+        assert_eq!(mdot_zero, 0.0);
+        assert!(
+            mdot_tiny < 1.0e-12,
+            "Blocker RGB wind must approach 0 continuously as eta -> 0+, got {mdot_tiny:.3e}"
+        );
+        // Must scale linearly with eta (no hidden eta.max(0.5) floor)
+        let ratio = mdot_04 / mdot_02;
+        assert!(
+            (ratio - 2.0).abs() < 1.0e-12,
+            "Blocker RGB wind at eta=0.4 must be 2x eta=0.2 (matching exported inlist), got ratio={ratio}"
+        );
     }
 }

@@ -370,7 +370,7 @@ describe('?toolkit=<id> pop-out routing and BroadcastChannel sync', () => {
 
     // Every built-in toolkit deepLinkLabId (all 30) must have a matching case in openLabByDeepLinkId
     const openLabStart = mainSrc.indexOf('const openLabByDeepLinkId');
-    const openLabEnd = mainSrc.indexOf('const captureCurrentProjectBundle');
+    const openLabEnd = mainSrc.indexOf('const projectBundleModal = createLazyModal', openLabStart);
     assert.ok(openLabStart >= 0 && openLabEnd > openLabStart, 'openLabByDeepLinkId block must exist in main.ts');
     const openLabSwitch = mainSrc.slice(openLabStart, openLabEnd);
     for (const spec of [...FLAGSHIP_TOOLKIT_SPECS, ...EXTENDED_TOOLKIT_SPECS]) {
