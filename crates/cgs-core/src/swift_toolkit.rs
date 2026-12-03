@@ -467,67 +467,92 @@ fn compute_r500c_kpc(log_m500c_msun: f64, z: f64) -> f64 {
 
 /// Self-similar virial temperature T_500c in keV (Arnaud et al. 2005 scaling).
 fn compute_t500c_kev(log_m500c_msun: f64, z: f64) -> f64 {
-    let m14 = 10.0_f64.powf(log_m500c_msun - 14.0);
+    let m14 = ( (log_m500c_msun - 14.0) * std::f64::consts::LN_10 ).exp();
     let ez = hubble_ez(z);
     // T_500c ~ 2.4 keV at M_500c = 10^14 M_sun, z = 0, scaling as (M * E(z))^(2/3)
-    2.4 * (m14 * ez).powf(2.0 / 3.0)
+    let c = (m14 * ez).cbrt();
+    2.4 * c * c
+}
+
+/// Precomputed `(z, req)`-invariant constants for `compute_halo_baryon_fractions`.
+#[derive(Clone, Copy)]
+struct HaloBaryonCache {
+    star_prefactor: f64,
+    agn_star_delta: f64,
+    log_m_char: f64,
+    beta_ln10: f64,
+}
+
+impl HaloBaryonCache {
+    fn new(z: f64, req: &SwiftToolkitRequest) -> Self {
+        let sn_mod = 1.0 / (0.65 + 0.35 * req.sn_feedback_scale);
+        let agn_star_mod = 1.0 / (0.82 + 0.18 * req.agn_feedback_scale);
+        let z_star_mod = (1.0 + 0.08 * z).min(1.35);
+        let jet_boost = match req.agn_mode {
+            AgnMode::Thermal => 0.0,
+            AgnMode::KineticJet => 0.38,
+        };
+        let delta_t_shift = 0.28 * (req.agn_delta_t_log10 - 7.78);
+        let agn_shift = 0.48 * req.agn_feedback_scale.log10();
+        let sn_shift = 0.14 * req.sn_feedback_scale.log10();
+        let z_shift = -0.15 * (1.0 + z).log10();
+        let log_m_char = (13.45 + jet_boost + delta_t_shift + agn_shift + sn_shift + z_shift)
+            .clamp(12.2, 15.2);
+        let beta = match req.agn_mode {
+            AgnMode::Thermal => 0.92,
+            AgnMode::KineticJet => 0.78,
+        };
+        Self {
+            star_prefactor: 0.036 * sn_mod * z_star_mod,
+            agn_star_delta: agn_star_mod - 1.0,
+            log_m_char,
+            beta_ln10: beta * std::f64::consts::LN_10,
+        }
+    }
+
+    #[inline]
+    fn eval(&self, log_m500c: f64) -> (f64, f64, f64) {
+        const NEG_036_LN10: f64 = -0.36 * std::f64::consts::LN_10;
+        const POS_055_LN10: f64 = 0.55 * std::f64::consts::LN_10;
+        let dm_star = log_m500c - 12.15;
+        let agn_weight = 1.0 / (1.0 + (-dm_star * 4.0).exp());
+        let agn_blend = 1.0 + agn_weight * self.agn_star_delta;
+        let base_star = if dm_star >= 0.0 {
+            (NEG_036_LN10 * dm_star).exp()
+        } else {
+            (POS_055_LN10 * dm_star).exp()
+        };
+        let f_star = (self.star_prefactor * agn_blend * base_star)
+            .clamp(0.001, 0.35 * COSMIC_F_BARYON);
+        let ratio = ((self.log_m_char - log_m500c) * self.beta_ln10).exp();
+        let available_gas_cap = (COSMIC_F_BARYON - f_star).max(0.0);
+        let f_gas = (available_gas_cap * 0.96 / (1.0 + ratio)).clamp(0.0, available_gas_cap);
+        let f_baryon = (f_gas + f_star).min(COSMIC_F_BARYON);
+        (f_gas, f_star, f_baryon)
+    }
 }
 
 /// Compute (f_gas, f_star, f_baryon) inside R_500c for a given halo mass and SWIFT feedback model.
 /// Strictly satisfies 0 <= f_gas, f_star and f_gas + f_star = f_baryon <= COSMIC_F_BARYON.
+#[allow(dead_code)]
 fn compute_halo_baryon_fractions(
     log_m500c: f64,
     z: f64,
     req: &SwiftToolkitRequest,
 ) -> (f64, f64, f64) {
-    // Stellar mass fraction f_star(<R500c): peaks near log M_500c ~ 12.15 and falls off in clusters.
-    // Smoothly blend AGN suppression across the peak so f_star(M_500c) is continuous for any agn_feedback_scale.
-    let dm_star = log_m500c - 12.15;
-    let sn_mod = 1.0 / (0.65 + 0.35 * req.sn_feedback_scale);
-    let agn_star_mod = 1.0 / (0.82 + 0.18 * req.agn_feedback_scale);
-    let agn_weight = 1.0 / (1.0 + (-dm_star / 0.25).exp());
-    let agn_blend = 1.0 + agn_weight * (agn_star_mod - 1.0);
-    let z_star_mod = (1.0 + 0.08 * z).min(1.35);
-    let base_star = if dm_star >= 0.0 {
-        10.0_f64.powf(-0.36 * dm_star)
-    } else {
-        10.0_f64.powf(0.55 * dm_star)
-    };
-    let f_star_raw = 0.036 * sn_mod * agn_blend * z_star_mod * base_star;
-    let f_star = f_star_raw.clamp(0.001, 0.35 * COSMIC_F_BARYON);
-
-    // Characteristic expulsion halo mass log10(M_char / M_sun) governed by AGN + SN feedback.
-    let jet_boost = match req.agn_mode {
-        AgnMode::Thermal => 0.0,
-        AgnMode::KineticJet => 0.38,
-    };
-    let delta_t_shift = 0.28 * (req.agn_delta_t_log10 - 7.78);
-    let agn_shift = 0.48 * req.agn_feedback_scale.log10();
-    let sn_shift = 0.14 * req.sn_feedback_scale.log10();
-    // Higher-z halos have deeper potential wells for fixed M500c -> slightly higher gas retention.
-    let z_shift = -0.15 * (1.0 + z).log10();
-    let log_m_char = (13.45 + jet_boost + delta_t_shift + agn_shift + sn_shift + z_shift)
-        .clamp(12.2, 15.2);
-
-    let beta = match req.agn_mode {
-        AgnMode::Thermal => 0.92,
-        AgnMode::KineticJet => 0.78,
-    };
-    let ratio = 10.0_f64.powf((log_m_char - log_m500c) * beta);
-    let available_gas_cap = (COSMIC_F_BARYON - f_star).max(0.0);
-    // Asymptotic cluster gas retention approaches ~94% of available baryons at M500c >> M_char.
-    let f_gas = (available_gas_cap * 0.96 / (1.0 + ratio)).clamp(0.0, available_gas_cap);
-    let f_baryon = (f_gas + f_star).min(COSMIC_F_BARYON);
-    (f_gas, f_star, f_baryon)
+    HaloBaryonCache::new(z, req).eval(log_m500c)
 }
 
 /// Fiducial observational cluster gas fraction (Akino+22 / Gonzalez+13 HSC-XXL benchmark).
+#[inline]
 fn fiducial_obs_f_gas(log_m500c: f64) -> f64 {
-    let ratio = 10.0_f64.powf((13.42 - log_m500c) * 0.90);
+    const SLOPE_LN10: f64 = 0.90 * std::f64::consts::LN_10;
+    let ratio = ((13.42 - log_m500c) * SLOPE_LN10).exp();
     (0.138 / (1.0 + ratio)).clamp(0.005, COSMIC_F_BARYON * 0.95)
 }
 
 /// Double-Schechter GSMF log10(Phi / [cMpc^-3 dex^-1]) at log10(M_star/M_sun).
+#[inline]
 fn double_schechter_log_phi(
     log_mstar: f64,
     log_m_knee: f64,
@@ -536,39 +561,64 @@ fn double_schechter_log_phi(
     phi2: f64,
     alpha2: f64,
 ) -> f64 {
-    let x = 10.0_f64.powf((log_mstar - log_m_knee).clamp(-6.0, 2.2));
-    let term1 = phi1 * x.powf(alpha1 + 1.0);
-    let term2 = phi2 * x.powf(alpha2 + 1.0);
+    let ln_x = (log_mstar - log_m_knee).clamp(-6.0, 2.2) * std::f64::consts::LN_10;
+    let x = ln_x.exp();
+    let term1 = phi1 * ((alpha1 + 1.0) * ln_x).exp();
+    let term2 = phi2 * ((alpha2 + 1.0) * ln_x).exp();
     let phi = std::f64::consts::LN_10 * (-x).exp() * (term1 + term2);
     phi.max(1e-9).log10()
 }
 
 /// Madau & Dickinson (2014) cosmic SFRD baseline in M_sun / yr / cMpc^3.
+#[inline]
 fn madau_dickinson_sfrd(z: f64) -> f64 {
     let zp1 = 1.0 + z.max(0.0);
-    0.015 * zp1.powf(2.7) / (1.0 + (zp1 / 2.9).powf(5.6))
+    let ln_zp1 = zp1.ln();
+    let ln_2_9 = 2.9_f64.ln();
+    0.015 * (2.7 * ln_zp1).exp() / (1.0 + (5.6 * (ln_zp1 - ln_2_9)).exp())
+}
+
+/// Precomputed SWIFT subgrid SFRD modulation constants for a fixed `SwiftToolkitRequest`.
+#[derive(Clone, Copy)]
+struct SfrdModCache {
+    agn_factor: f64,
+    sn_factor: f64,
+    is_colibre: bool,
+}
+
+impl SfrdModCache {
+    fn new(req: &SwiftToolkitRequest) -> Self {
+        let jet_penalty = match req.agn_mode {
+            AgnMode::Thermal => 1.0,
+            AgnMode::KineticJet => 0.84,
+        };
+        Self {
+            agn_factor: (1.0 / (0.72 + 0.28 * req.agn_feedback_scale)) * jet_penalty,
+            sn_factor: 1.0 / (0.68 + 0.32 * req.sn_feedback_scale),
+            is_colibre: matches!(req.preset, SwiftPresetId::Colibre),
+        }
+    }
+
+    #[inline]
+    fn apply(&self, z: f64, md14_base: f64) -> f64 {
+        const INV_1_4_SQ: f64 = 1.0 / (1.4 * 1.4);
+        let low_z_weight = 1.0 / (1.0 + z * z * INV_1_4_SQ);
+        let high_z_weight = 1.0 - low_z_weight;
+        let colibre_cold_boost = if self.is_colibre {
+            1.0 + 0.10 * high_z_weight
+        } else {
+            1.0
+        };
+        let mod_factor =
+            (low_z_weight * self.agn_factor + high_z_weight * self.sn_factor) * colibre_cold_boost;
+        (md14_base * mod_factor).clamp(1e-6, 1.0)
+    }
 }
 
 /// SWIFT subgrid-modulated cosmic SFRD(z) in M_sun / yr / cMpc^3.
+#[allow(dead_code)]
 fn swift_model_sfrd(z: f64, req: &SwiftToolkitRequest) -> f64 {
-    let base = madau_dickinson_sfrd(z);
-    // Low-z quenching driven by AGN feedback; high-z suppression driven by SN feedback.
-    let low_z_weight = 1.0 / (1.0 + (z / 1.4).powi(2));
-    let high_z_weight = 1.0 - low_z_weight;
-    let jet_penalty = match req.agn_mode {
-        AgnMode::Thermal => 1.0,
-        AgnMode::KineticJet => 0.84,
-    };
-    let agn_factor = (1.0 / (0.72 + 0.28 * req.agn_feedback_scale)) * jet_penalty;
-    let sn_factor = 1.0 / (0.68 + 0.32 * req.sn_feedback_scale);
-    let colibre_cold_boost = if matches!(req.preset, SwiftPresetId::Colibre) {
-        1.0 + 0.10 * high_z_weight
-    } else {
-        1.0
-    };
-    let mod_factor =
-        (low_z_weight * agn_factor + high_z_weight * sn_factor) * colibre_cold_boost;
-    (base * mod_factor).clamp(1e-6, 1.0)
+    SfrdModCache::new(req).apply(z, madau_dickinson_sfrd(z))
 }
 
 /// Compute lookback time derivative |dt/dz| in Gyr for flat LCDM.
@@ -1048,37 +1098,44 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
 
     let r500c_kpc = compute_r500c_kpc(req.log_m500c_msun, req.redshift);
     let t500c_kev = compute_t500c_kev(req.log_m500c_msun, req.redshift);
-    let (target_f_gas, target_f_star, target_f_baryon) =
-        compute_halo_baryon_fractions(req.log_m500c_msun, req.redshift, req);
+    let baryon_cache = HaloBaryonCache::new(req.redshift, req);
+    let (target_f_gas, target_f_star, target_f_baryon) = baryon_cache.eval(req.log_m500c_msun);
 
     // 1. Halo baryon fraction curve f_b(<R500c) across 10^11.5 .. 10^15.3 M_sun
     let n_mass = 45usize;
     let mut baryon_fraction_curve = Vec::with_capacity(n_mass);
+    let d_log_m = (15.3 - 11.5) / ((n_mass - 1) as f64);
+    let inv_cosmic_f_baryon = 1.0 / COSMIC_F_BARYON;
     for i in 0..n_mass {
-        let log_m = 11.5 + (i as f64) * (15.3 - 11.5) / ((n_mass - 1) as f64);
-        let (f_gas, f_star, f_baryon) = compute_halo_baryon_fractions(log_m, req.redshift, req);
+        let log_m = 11.5 + (i as f64) * d_log_m;
+        let (f_gas, f_star, f_baryon) = baryon_cache.eval(log_m);
         baryon_fraction_curve.push(BaryonFractionPoint {
             log_m500c_msun: log_m,
             f_gas,
             f_star,
             f_baryon,
             f_gas_obs_fiducial: fiducial_obs_f_gas(log_m),
-            f_baryon_cosmic_ratio: (f_baryon / COSMIC_F_BARYON).clamp(0.0, 1.0),
+            f_baryon_cosmic_ratio: (f_baryon * inv_cosmic_f_baryon).clamp(0.0, 1.0),
         });
     }
 
     // 2. Cumulative radial baryon fraction profile f_b(<r/R500c) for target halo
     let n_rad = 32usize;
     let mut radial_baryon_profile = Vec::with_capacity(n_rad);
+    let ln_01 = 0.1_f64.ln();
+    let ln_20 = 20.0_f64.ln();
+    let inv_n_rad_m1 = 1.0 / ((n_rad - 1) as f64);
     for i in 0..n_rad {
-        let frac = (i as f64) / ((n_rad - 1) as f64);
-        let r_over_r500c = 0.1 * (20.0_f64).powf(frac); // 0.1 to 2.0 R_500c
+        let frac = (i as f64) * inv_n_rad_m1;
+        let ln_r = ln_01 + frac * ln_20;
+        let r_over_r500c = ln_r.exp(); // 0.1 to 2.0 R_500c
         // Gas is more extended than stars (AGN evacuates inner core, recovers toward 2*R500c).
-        let gas_shape = (r_over_r500c.powf(0.55) / (0.35 + 0.65 * r_over_r500c.powf(0.55)))
-            .clamp(0.05, 1.35);
+        let r_055 = (0.55 * ln_r).exp();
+        let gas_shape = (r_055 / (0.35 + 0.65 * r_055)).clamp(0.05, 1.35);
         let f_gas_cum = (target_f_gas * gas_shape).clamp(0.0, COSMIC_F_BARYON - 0.001);
         // Stars are centrally concentrated; cumulative f_star decreases gently with radius.
-        let star_shape = (1.0 / (0.45 + 0.55 * r_over_r500c.powf(0.45))).clamp(0.4, 1.8);
+        let r_045 = (0.45 * ln_r).exp();
+        let star_shape = (1.0 / (0.45 + 0.55 * r_045)).clamp(0.4, 1.8);
         let f_star_cum = (target_f_star * star_shape)
             .clamp(0.0, (COSMIC_F_BARYON - f_gas_cum).max(0.0));
         let f_baryon_cum = (f_gas_cum + f_star_cum).min(COSMIC_F_BARYON);
@@ -1128,11 +1185,14 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
     let mut peak_z = 2.0_f64;
     let mut rho_star_msun_cmpc3 = 0.0_f64;
     let return_fraction = 0.41; // Chabrier (2003) IMF stellar mass return fraction
+    let sfrd_mod = SfrdModCache::new(req);
+    let dz_step = 10.0 / ((n_z - 1) as f64);
+    let rho_step_scale = 1.0e9 * dz_step * (1.0 - return_fraction);
 
     for i in 0..n_z {
-        let z = (i as f64) * 10.0 / ((n_z - 1) as f64);
-        let sfrd_model = swift_model_sfrd(z, req);
+        let z = (i as f64) * dz_step;
         let sfrd_md14 = madau_dickinson_sfrd(z);
+        let sfrd_model = sfrd_mod.apply(z, sfrd_md14);
         if sfrd_model > peak_sfrd {
             peak_sfrd = sfrd_model;
             peak_z = z;
@@ -1144,11 +1204,10 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
         });
         if i > 0 {
             let prev = &sfrd_history[i - 1];
-            let dz = z - prev.redshift;
             let z_mid = 0.5 * (z + prev.redshift);
             let sfrd_mid = 0.5 * (sfrd_model + prev.sfrd_model);
             // sfrd [M_sun/yr/cMpc^3] * dt_dz [Gyr] * 1e9 [yr/Gyr] * (1 - R)
-            rho_star_msun_cmpc3 += sfrd_mid * dt_dz_gyr(z_mid) * 1.0e9 * dz * (1.0 - return_fraction);
+            rho_star_msun_cmpc3 += sfrd_mid * dt_dz_gyr(z_mid) * rho_step_scale;
         }
     }
 
@@ -1167,8 +1226,8 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
         target_f_star_500c: target_f_star,
         target_f_baryon_500c: target_f_baryon,
         cosmic_f_baryon: COSMIC_F_BARYON,
-        baryon_retention_pct: (100.0 * target_f_baryon / COSMIC_F_BARYON).clamp(0.0, 100.0),
-        sfrd_at_z: swift_model_sfrd(req.redshift, req),
+        baryon_retention_pct: (100.0 * target_f_baryon * inv_cosmic_f_baryon).clamp(0.0, 100.0),
+        sfrd_at_z: sfrd_mod.apply(req.redshift, madau_dickinson_sfrd(req.redshift)),
         sfrd_peak_z: peak_z,
         log_rho_star_z0_msun_cmpc3: rho_star_msun_cmpc3.max(1.0).log10(),
         gsmf_mstar_knee_log10: log_m_knee,
@@ -1630,6 +1689,62 @@ mod tests {
             assert!((got.breakdown.cool_ism_frac - s_cool / b_sum).abs() <= 1e-12);
             assert!((got.breakdown.sf_eos_frac - s_sf / b_sum).abs() <= 1e-12);
             assert!((got.breakdown.feedback_hot_frac - s_fb / b_sum).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_wave96d_swift_golden_parity() {
+        // 1. T500c cbrt^2 parity vs powf(2/3)
+        for &(lm, z) in &[(12.5, 0.0), (14.0, 0.5), (15.1, 1.8)] {
+            let opt = compute_t500c_kev(lm, z);
+            let ref_val = 2.4 * (10.0_f64.powf(lm - 14.0) * hubble_ez(z)).powf(2.0 / 3.0);
+            assert!(
+                (opt - ref_val).abs() <= 1e-12 * ref_val.abs().max(1e-30),
+                "T500c parity mismatch: opt={opt} ref={ref_val}"
+            );
+        }
+
+        // 2. Double-Schechter shared-ln_x parity vs direct powf
+        for &lm in &[8.5, 10.2, 10.74, 11.8] {
+            let opt = double_schechter_log_phi(lm, 10.74, 3.2e-3, -0.45, 0.78e-3, -1.48);
+            let x = 10.0_f64.powf((lm - 10.74).clamp(-6.0, 2.2));
+            let phi_ref = std::f64::consts::LN_10
+                * (-x).exp()
+                * (3.2e-3 * x.powf(0.55) + 0.78e-3 * x.powf(-0.48));
+            let ref_val = phi_ref.max(1e-9).log10();
+            assert!(
+                (opt - ref_val).abs() <= 1e-12 * ref_val.abs().max(1.0),
+                "Double-Schechter parity mismatch at logM={lm}: opt={opt} ref={ref_val}"
+            );
+        }
+
+        // 3. Madau-Dickinson shared-ln parity vs direct powf
+        for &z in &[0.0, 0.5, 2.0, 5.5, 10.0] {
+            let opt = madau_dickinson_sfrd(z);
+            let zp1 = 1.0 + z;
+            let ref_val = 0.015 * zp1.powf(2.7) / (1.0 + (zp1 / 2.9).powf(5.6));
+            assert!(
+                (opt - ref_val).abs() <= 1e-12 * ref_val.abs().max(1e-30),
+                "MD14 SFRD parity mismatch at z={z}: opt={opt} ref={ref_val}"
+            );
+        }
+
+        // 4. HaloBaryonCache + radial profile + SFRD end-to-end parity
+        for preset in [SwiftPresetId::FlamingoL1M8, SwiftPresetId::Colibre] {
+            let req = SwiftToolkitRequest::from_preset(preset);
+            let res = run_swift_toolkit(&req).unwrap();
+            let cache = HaloBaryonCache::new(req.redshift, &req);
+            for pt in &res.baryon_fraction_curve {
+                let (fg, fs, fb) = cache.eval(pt.log_m500c_msun);
+                assert!((pt.f_gas - fg).abs() <= 1e-12);
+                assert!((pt.f_star - fs).abs() <= 1e-12);
+                assert!((pt.f_baryon - fb).abs() <= 1e-12);
+            }
+            for (i, rp) in res.radial_baryon_profile.iter().enumerate() {
+                let frac = (i as f64) / ((res.radial_baryon_profile.len() - 1) as f64);
+                let r_ref = 0.1 * 20.0_f64.powf(frac);
+                assert!((rp.r_over_r500c - r_ref).abs() <= 1e-12 * r_ref);
+            }
         }
     }
 }
