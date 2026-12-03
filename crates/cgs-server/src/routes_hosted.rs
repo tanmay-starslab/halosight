@@ -253,10 +253,10 @@ pub(crate) fn is_allowed_hosted_redirect(previous: &reqwest::Url, next: &reqwest
     is_hf_hosted_domain(&prev_host) && is_hf_hosted_domain(&next_host)
 }
 
-/// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches.
-/// Blocks arbitrary cross-host redirects while preserving HTTPS same-host and HF CDN redirects.
-pub(crate) fn build_hosted_http_client() -> reqwest::Client {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
+/// Redirect policy for hosted asset & Hugging Face fetches (`huggingface.co`,
+/// `cdn-lfs*.huggingface.co`, `*.xethub.hf.co`, `*.hf.co`).
+pub(crate) fn build_hosted_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_HOSTED_REDIRECTS {
             return attempt.error("hosted upstream redirect limit exceeded");
         }
@@ -268,11 +268,17 @@ pub(crate) fn build_hosted_http_client() -> reqwest::Client {
         } else {
             attempt.error("hosted upstream cross-host redirect blocked")
         }
-    });
+    })
+}
+
+/// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches.
+/// Blocks arbitrary cross-host redirects while preserving HTTPS same-host and HF CDN redirects.
+pub(crate) fn build_hosted_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
-        .redirect(policy)
+        .redirect(build_hosted_redirect_policy())
         .dns_resolver(crate::security::global_ip_dns_resolver())
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .build()
         .expect("failed to build SSRF-safe hosted reqwest client")
@@ -380,13 +386,68 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
                     .into_response(),
             }
         }
-        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((status, msg)) => build_hf_error_response(status, msg, &upstream_url),
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct HfCacheQuery {
     url: String,
+    #[serde(default)]
+    prefer_local: Option<String>,
+}
+
+impl HfCacheQuery {
+    fn prefer_local_enabled(&self) -> bool {
+        self.prefer_local
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+    }
+}
+
+fn build_hf_error_response(status: StatusCode, msg: String, upstream_url: &str) -> Response {
+    let lower = msg.to_ascii_lowercase();
+    let (code, offline) = if lower.contains("circuit breaker open") {
+        ("hf_circuit_open", true)
+    } else if lower.contains("redirect") {
+        ("hf_redirect_blocked", false)
+    } else if lower.contains("returned http") {
+        ("hf_upstream_http_error", false)
+    } else if lower.contains("exceeds") {
+        ("hf_body_too_large", false)
+    } else if lower.contains("offline")
+        || lower.contains("unreachable")
+        || lower.contains("dns")
+        || lower.contains("lookup")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connect")
+    {
+        ("hf_offline_cache_miss", true)
+    } else {
+        ("hf_upstream_error", false)
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+    let hint = if offline {
+        Some("Asset is not yet present in the local SSD cache (<cache_dir>/hf/). Connect to the internet once so HaloSight can download and cache it atomically on disk, or switch to a bundled local dataset.")
+    } else {
+        None
+    };
+    (
+        status,
+        headers,
+        Json(serde_json::json!({
+            "error": msg,
+            "code": code,
+            "offline": offline,
+            "cached": false,
+            "url": upstream_url,
+            "hint": hint,
+        })),
+    )
+        .into_response()
 }
 
 /// Largest upstream HF body the proxy will buffer (the biggest published cube is well under this).
@@ -577,9 +638,25 @@ async fn fetch_and_cache_to_disk(
     cache_path: &Path,
     req_timeout: Option<Duration>,
 ) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    fetch_and_cache_to_disk_with_opts(state, upstream_url, cache_path, req_timeout, false).await
+}
+
+async fn fetch_and_cache_to_disk_with_opts(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+    prefer_local: bool,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
     let _pin = state.cache.pin_path(cache_path);
-    let cache_header =
-        fetch_and_cache_to_disk_inner(state, upstream_url, cache_path, req_timeout).await?;
+    let cache_header = fetch_and_cache_to_disk_inner(
+        state,
+        upstream_url,
+        cache_path,
+        req_timeout,
+        prefer_local,
+    )
+    .await?;
     let file = tokio::fs::File::open(cache_path).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -594,6 +671,7 @@ async fn fetch_and_cache_to_disk_inner(
     upstream_url: &str,
     cache_path: &Path,
     req_timeout: Option<Duration>,
+    prefer_local: bool,
 ) -> Result<&'static str, (StatusCode, String)> {
     let mut has_stale = false;
     if let Some(status) = check_cache_file_status(&state.cache, cache_path).await {
@@ -603,6 +681,10 @@ async fn fetch_and_cache_to_disk_inner(
                 return Ok("HIT");
             }
             DiskCacheEntryStatus::Stale => {
+                if prefer_local {
+                    state.inc_stale_serve();
+                    return Ok("STALE");
+                }
                 has_stale = true;
             }
         }
@@ -697,7 +779,19 @@ async fn fetch_and_cache_to_disk_inner(
                     Ok(r) => r,
                     Err(e) => {
                         permit.record_failure();
-                        let msg = format!("Upstream HF fetch failed for {upstream_url}: {e}");
+                        let msg = if e.is_redirect() {
+                            format!(
+                                "Upstream Hugging Face redirect blocked or exceeded limit for {upstream_url}: {e}"
+                            )
+                        } else if e.is_connect() || e.is_timeout() {
+                            format!(
+                                "Hugging Face asset is not in local SSD cache and upstream is unreachable (offline or connection/DNS timeout) for {upstream_url}: {e}"
+                            )
+                        } else {
+                            format!(
+                                "Hugging Face asset is not in local SSD cache and upstream fetch failed (offline or network error) for {upstream_url}: {e}"
+                            )
+                        };
                         leader_guard.finish(SingleflightResult::Failed {
                             status: StatusCode::BAD_GATEWAY,
                             message: msg.clone(),
@@ -937,7 +1031,10 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     let content_type = proxy_content_type(path_part);
     let precompressed = is_precompressed_path(path_part);
-    match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
+    let prefer_local = q.prefer_local_enabled();
+    match fetch_and_cache_to_disk_with_opts(&state, &upstream_url, &cache_path, None, prefer_local)
+        .await
+    {
         Ok((file, cache_header)) => {
             let cache_control = if cache_header == "STALE" {
                 Some("public, max-age=300")
@@ -963,7 +1060,7 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
                     .into_response(),
             }
         }
-        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((status, msg)) => build_hf_error_response(status, msg, &upstream_url),
     }
 }
 
@@ -1021,6 +1118,13 @@ pub(crate) async fn portals_asset_handler(
         if let Ok(loc) =
             HeaderValue::from_str(&format!("/portals/{trimmed}/index.html{query_suffix}"))
         {
+            headers.insert(header::LOCATION, loc);
+        }
+        return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+    }
+    if trimmed == "index.html" || trimmed.is_empty() {
+        let mut headers = HeaderMap::new();
+        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/cgm/index.html{query_suffix}")) {
             headers.insert(header::LOCATION, loc);
         }
         return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
@@ -1206,8 +1310,16 @@ pub(crate) async fn portals_asset_handler(
 
     let make_portal_resp =
         |extra_name: &'static str, extra_val: &'static str, cache_control: &'static str, bytes: Vec<u8>| {
-            let extra: &[(&str, &str)] = if precompressed {
+            let extra: &[(&str, &str)] = if precompressed && is_html {
+                &[
+                    (extra_name, extra_val),
+                    ("x-cgs-precompressed", "1"),
+                    ("referrer-policy", "same-origin"),
+                ]
+            } else if precompressed {
                 &[(extra_name, extra_val), ("x-cgs-precompressed", "1")]
+            } else if is_html {
+                &[(extra_name, extra_val), ("referrer-policy", "same-origin")]
             } else {
                 &[(extra_name, extra_val)]
             };
@@ -1259,6 +1371,51 @@ pub(crate) async fn portals_asset_handler(
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // 1d. Transparent fallback & redirect for relative `learn/...` references inside scale portals
+    //     (e.g. `tier_worker.js` importing `../learn/how-a-spectrum-is-made/js/stage/glcheck.js`,
+    //     or relative `learn/how-a-spectrum-is-made/` story handoff links).
+    if portal != "learn" && (inside == "learn" || inside.starts_with("learn/")) {
+        let raw_inside = trimmed
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or("learn/index.html");
+        let learn_candidate = safe_join_relative(&state.portals_dir, inside);
+        let is_learn_dir = if let Some(ref lp) = learn_candidate {
+            if let Some(resolved_lp) = resolve_confined_path(&state.portals_dir, lp).await {
+                tokio::fs::metadata(&resolved_lp)
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_html || is_learn_dir {
+            let target_rel = if raw_inside.ends_with('/') || raw_inside.to_ascii_lowercase().ends_with(".html") {
+                raw_inside.to_string()
+            } else {
+                format!("{raw_inside}/")
+            };
+            let mut headers = HeaderMap::new();
+            if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{target_rel}{query_suffix}")) {
+                headers.insert(header::LOCATION, loc);
+            }
+            return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+        }
+        if let Some(learn_path) = learn_candidate {
+            if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &learn_path).await {
+                return make_portal_resp(
+                    "x-cgs-portal-source",
+                    "bundled-learn",
+                    portal_fresh_cc,
+                    bytes,
+                );
             }
         }
     }
@@ -2962,5 +3119,302 @@ mod tests {
         // Truncated v1 and v2 buffers must return Err without panicking.
         assert!(decode_tngs_bytes(b"TNGS\x01\x03\x00\x00\x01\x00", None).is_err());
         assert!(decode_tngs_bytes(b"TNGS\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", None).is_err());
+    }
+
+    #[test]
+    fn hf_redirect_policy_allows_all_hf_lfs_and_xethub_cdn_hops() {
+        let origin = reqwest::Url::parse(
+            "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/gas/L0/nH.webp",
+        )
+        .unwrap();
+        let hops = [
+            "https://huggingface.co/api/resolve-cache/datasets/tanmay-starslab/tng50-sub488530-viz/rev/gas/L0/nH.webp",
+            "https://cdn-lfs.huggingface.co/repos/ab/cd/blob123",
+            "https://cdn-lfs-us-1.huggingface.co/repos/ab/cd/blob123",
+            "https://cdn-lfs-eu-1.hf.co/repos/ab/cd/blob123",
+            "https://cas-bridge.xethub.hf.co/xet-bridge-us/blob123",
+            "https://us.aws.cdn.hf.co/xet-bridge-us/blob123",
+        ];
+        let mut prev = origin.clone();
+        for raw_next in hops {
+            let next = reqwest::Url::parse(raw_next).unwrap();
+            assert!(
+                is_allowed_hosted_redirect(&origin, &next),
+                "origin -> {raw_next} must be allowed"
+            );
+            assert!(
+                is_allowed_hosted_redirect(&prev, &next),
+                "chained HF CDN hop {} -> {raw_next} must be allowed",
+                prev
+            );
+            prev = next;
+        }
+    }
+
+    #[tokio::test]
+    async fn hf_cache_follows_302_redirects_caches_atomically_and_reports_clear_offline_diagnostics() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let cdn_payload = b"HF_XETHUB_LFS_CUBE_PAYLOAD_W112C".to_vec();
+        let cdn_payload_route = cdn_payload.clone();
+        let cdn_app = Router::new().route(
+            "/xet-bridge/cube.bin",
+            get(move || {
+                let body = cdn_payload_route.clone();
+                async move { body }
+            }),
+        );
+        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_server = tokio::spawn(async move {
+            let _ = axum::serve(cdn_listener, cdn_app).await;
+        });
+
+        let redirect_loc = format!("http://{cdn_addr}/xet-bridge/cube.bin");
+        let hub_app = Router::new().route(
+            "/datasets/tanmay-starslab/test-viz/resolve/main/cube.bin",
+            get(move || {
+                let loc = redirect_loc.clone();
+                async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+                    (StatusCode::FOUND, headers, Body::empty())
+                }
+            }),
+        );
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_server = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, hub_app).await;
+        });
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-w112c-hf-302-offline-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache"))
+            .with_auth_token("w112c-desktop-tok");
+        state.hosted_http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(MAX_HOSTED_REDIRECTS))
+            .connect_timeout(Duration::from_millis(400))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        // 1. Exercise 302 redirect hop -> atomic disk cache write -> HIT -> offline STALE
+        let cache_file = root
+            .join("cache")
+            .join("hf")
+            .join("test-viz/resolve/main/cube.json");
+        let upstream_redirect_url =
+            format!("http://{hub_addr}/datasets/tanmay-starslab/test-viz/resolve/main/cube.bin");
+        let (mut f_miss, hdr_miss) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &upstream_redirect_url,
+            &cache_file,
+            None,
+            false,
+        )
+        .await
+        .expect("302 redirect hop must stream and cache atomically");
+        assert_eq!(hdr_miss, "MISS");
+        let mut got = Vec::new();
+        f_miss.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, cdn_payload);
+        assert_eq!(std::fs::read(&cache_file).unwrap(), cdn_payload);
+
+        // Verify zero leftover .tmp files in parent directory
+        let leftovers: Vec<_> = std::fs::read_dir(cache_file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic rename must leave zero .tmp files");
+
+        // Shut down both mock servers to simulate offline desktop mode
+        hub_server.abort();
+        cdn_server.abort();
+
+        // Backdate cached JSON mtime so it is Stale, and verify prefer_local=1 serves STALE
+        // immediately via cookie-free Bearer auth on /api/hf-cache without touching network.
+        let stale_mtime = SystemTime::now() - Duration::from_secs(86_400 * 30);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_modified(stale_mtime)
+            .unwrap();
+
+        let app = crate::build_router(state);
+        let prefer_local_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https%3A%2F%2Fhuggingface.co%2Fdatasets%2Ftanmay-starslab%2Ftest-viz%2Fresolve%2Fmain%2Fcube.json&prefer_local=1")
+                    .header(header::AUTHORIZATION, "Bearer w112c-desktop-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefer_local_resp.status(), StatusCode::OK);
+        assert_eq!(
+            prefer_local_resp
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+        let body_bytes = prefer_local_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body_bytes[..], &cdn_payload[..]);
+
+        // 2. Verify uncached /api/hf-cache request when upstream is unreachable/offline returns
+        //    structured JSON error diagnostics (code, offline, cached=false, hint, x-cgs-cache=MISS).
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let offline_state = {
+            let mut s = AppState::new(root.join("ui"), root.join("cache2"));
+            s.hosted_http_client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(300))
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap();
+            s
+        };
+        let uncached_path = root.join("cache2/hf/uncached.bin");
+        let err = fetch_and_cache_to_disk_with_opts(
+            &offline_state,
+            &format!("http://{closed_addr}/datasets/tanmay-starslab/missing.bin"),
+            &uncached_path,
+            Some(Duration::from_millis(300)),
+            true,
+        )
+        .await
+        .expect_err("offline uncached HF fetch must fail cleanly");
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        let diag_resp = build_hf_error_response(
+            err.0,
+            err.1,
+            "https://huggingface.co/datasets/tanmay-starslab/missing/resolve/main/cube.bin",
+        );
+        assert_eq!(diag_resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            diag_resp
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let diag_json: serde_json::Value = serde_json::from_slice(
+            &diag_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(diag_json["code"], "hf_offline_cache_miss");
+        assert_eq!(diag_json["offline"], true);
+        assert_eq!(diag_json["cached"], false);
+        assert!(
+            diag_json["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("local SSD cache")),
+            "offline error must include actionable SSD cache hint: {diag_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn all_portals_serve_cookie_free_with_same_origin_referrer_policy_and_learn_fallbacks() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let portals_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        if !portals_root.join("cgm/index.html").exists() {
+            return;
+        }
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("cgs-w112c-all-portals-{uniq}"));
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_portals_dir(&portals_root)
+            .with_auth_token("w112c-secret-tok");
+        let app = crate::build_router(state);
+
+        // 1. Every embedded portal HTML loads HTTP 200 without cookies and sets Referrer-Policy: same-origin
+        for uri in [
+            "/portals/cgm/index.html?token=w112c-secret-tok",
+            "/portals/icm/index.html?token=w112c-secret-tok",
+            "/portals/igm/index.html?token=w112c-secret-tok",
+            "/portals/ism/index.html?token=w112c-secret-tok",
+            "/portals/local3d/index.html?token=w112c-secret-tok",
+            "/portals/unified3d/index.html?token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/clean/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/damped/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/empty/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/hot/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/multiphase/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/render.html?token=w112c-secret-tok",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} must load cookie-free");
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin"),
+                "{uri} must carry Referrer-Policy: same-origin"
+            );
+        }
+
+        // 2. Relative `../learn/...` JS module imports inside scale workers (`tier_worker.js`) resolve cleanly
+        for worker_dep in [
+            "/portals/cgm/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+            "/portals/icm/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+            "/portals/igm/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+            "/portals/ism/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(worker_dep).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{worker_dep} must resolve to bundled learn module");
+        }
+
+        // 3. Relative `/portals/{scale}/learn/how-a-spectrum-is-made` redirects to `/portals/learn/...` preserving `?token=`
+        let redir = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/learn/how-a-spectrum-is-made?token=w112c-secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            redir
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/portals/learn/how-a-spectrum-is-made/?token=w112c-secret-tok")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

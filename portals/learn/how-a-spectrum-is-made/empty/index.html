@@ -5,6 +5,88 @@
 <script>(function(){var h=history;["pushState","replaceState"].forEach(function(k){var f=h[k];h[k]=function(s,t,u){return f.call(h,s,t,u==null?u:new URL(u,location.href).href);};});var q=new URLSearchParams(location.search);if(q.get("story")!=="empty"){q.set("story","empty");history.replaceState(history.state,"",location.pathname+"?"+q+location.hash);}})()</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="same-origin">
+<script>
+/* HaloSight: Cookie-free Bearer token forwarding for same-origin /api/* requests inside cross-site desktop WebView iframes */
+(function () {
+  if (typeof window === "undefined" || window.__CGS_API_AUTH_HOOKED__) return;
+  var token = "";
+  try {
+    token = (new URLSearchParams(window.location.search).get("token") || "").trim();
+  } catch (_e) {
+    token = "";
+  }
+  if (!token) return;
+  window.__CGS_PORTAL_TOKEN__ = token;
+  window.__CGS_API_AUTH_HOOKED__ = true;
+
+  function isSameOriginApiUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      var resolved = new URL(rawUrl, window.location.href);
+      return (
+        (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+        resolved.origin === window.location.origin &&
+        (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  if (typeof window.fetch === "function") {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        var url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : (input && input.url) || "";
+        if (isSameOriginApiUrl(url)) {
+          var headers = new Headers(
+            (init && init.headers) ||
+              (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined)
+          );
+          if (!headers.has("Authorization")) {
+            headers.set("Authorization", "Bearer " + token);
+          }
+          var nextInit = init ? Object.assign({}, init, { headers: headers }) : { headers: headers };
+          return origFetch(input, nextInit);
+        }
+      } catch (_e) {}
+      return origFetch(input, init);
+    };
+  }
+
+  if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__cgsAuthApiUrl = isSameOriginApiUrl(typeof url === "string" ? url : String(url || ""));
+      this.__cgsHasAuthHeader = false;
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      if (typeof name === "string" && name.toLowerCase() === "authorization") {
+        this.__cgsHasAuthHeader = true;
+      }
+      return origSetHeader.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      if (this.__cgsAuthApiUrl && !this.__cgsHasAuthHeader) {
+        try {
+          origSetHeader.call(this, "Authorization", "Bearer " + token);
+          this.__cgsHasAuthHeader = true;
+        } catch (_e) {}
+      }
+      return origSend.apply(this, arguments);
+    };
+  }
+})();
+</script>
 <link rel="icon" href="../../favicon.ico" sizes="32x32">
 <link rel="icon" href="../../img/icon/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="../../img/icon/icon-180.png">
@@ -89,7 +171,7 @@ f.forEach(function(h){var l=document.createElement("link");l.rel="preload";l.hre
 if(t==="light"||t==="dark"){d.dataset.theme=t;try{localStorage.setItem("tngsight.theme",t)}catch(x){}}if(localStorage.getItem("story.physics")==="1")d.classList.add("physics")}catch(e){}
 if(q.has("still"))d.classList.add("still");if(q.get("embed")==="1")d.classList.add("embed");
 if(matchMedia("(prefers-reduced-motion: reduce)").matches)d.classList.add("reduced");d.classList.add("js");
-window.addEventListener("message",function(ev){if(ev.origin!==location.origin||!ev.data||ev.data.type!=="cgs:set-theme")return;var nt=ev.data.theme;if(nt==="light"||nt==="dark"){d.dataset.theme=nt;try{localStorage.setItem("tngsight.theme",nt)}catch(x){}}});})();</script>
+window.addEventListener("message",function(ev){var isLoop=/^(127\.0\.0\.1|localhost|::1|\[::1\])$/.test(location.hostname),isTauriParent=isLoop&&ev.source===window.parent&&(ev.origin==="tauri://localhost"||ev.origin==="http://tauri.localhost"||ev.origin==="https://tauri.localhost");if((ev.origin!==location.origin&&!isTauriParent)||!ev.data||ev.data.type!=="cgs:set-theme")return;if(ev.source===window.parent&&ev.origin&&ev.origin!=="null")window.__cgsParentOrigin=ev.origin;var nt=ev.data.theme;if(nt==="light"||nt==="dark"){d.dataset.theme=nt;try{localStorage.setItem("tngsight.theme",nt)}catch(x){}}});})();</script>
 <script>/* three.js for the 3D stage: local same-origin bundle (zero external CDN requests) */
 (function(){var q=new URLSearchParams(location.search),pin=new URL("vendor/three/three.module.min.js",document.baseURI).href,t=q.get("three"),m={imports:{three:pin}};
 try{if(t&&new URL(t,location.href).origin===location.origin)m.imports.three=new URL(t,location.href).href;}catch(e){}

@@ -1168,6 +1168,7 @@ export class Viewport3D {
     iframe.style.display = 'block';
     iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
     iframe.title = 'HaloSight Unified 3D Renderer';
+    iframe.referrerPolicy = 'same-origin';
     iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
@@ -1530,7 +1531,10 @@ export class Viewport3D {
       if (targetLoadId !== this.activeLoadId || !this.iframe) return;
       const latest = store.get();
       this.mountedKey = this.objectReloadKey(latest.activeObject);
-      const url = new URL(this.buildIframeUrl(latest, targetLoadId), window.location.origin);
+      const url = new URL(
+        this.buildIframeUrl(latest, targetLoadId),
+        window.location.href || 'http://localhost/',
+      );
       url.searchParams.set('_v', String(Date.now()));
       this.iframe.src = url.toString();
     }, RAPID_SWITCH_DEBOUNCE_MS);

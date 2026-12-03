@@ -57,7 +57,10 @@ function buildStoryUrl(caseId: StoryCaseId, theme: 'dark' | 'light'): string {
 function resolveStoryFrameOrigin(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return new URL(toServerAssetUrl(`${STORY_BASE_PATH}/index.html`), window.location.href).origin;
+    return new URL(
+      toServerAssetUrl(`${STORY_BASE_PATH}/index.html`),
+      window.location.href || 'http://localhost/',
+    ).origin;
   } catch {
     return window.location.origin;
   }
@@ -356,6 +359,7 @@ export class SpectrumExplainerModal {
             class="explainer-story-frame"
             data-explainer-frame
             title="How an absorption spectrum is made interactive story"
+            referrerpolicy="same-origin"
             allow="fullscreen"
           ></iframe>
         </div>

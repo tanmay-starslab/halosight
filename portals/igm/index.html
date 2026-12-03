@@ -1,9 +1,91 @@
 <!doctype html>
 <html lang="en">
 <head>
-<script src="js/cgs-hf-cache.js"></script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
+<script>
+/* HaloSight: Cookie-free Bearer token forwarding for same-origin /api/* requests inside cross-site desktop WebViews */
+(function () {
+  if (typeof window === "undefined" || window.__CGS_API_AUTH_HOOKED__) return;
+  var token = "";
+  try {
+    token = (new URLSearchParams(window.location.search).get("token") || "").trim();
+  } catch (_e) {
+    token = "";
+  }
+  if (!token) return;
+  window.__CGS_PORTAL_TOKEN__ = token;
+  window.__CGS_API_AUTH_HOOKED__ = true;
+
+  function isSameOriginApiUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      var resolved = new URL(rawUrl, window.location.href);
+      return (
+        (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+        resolved.origin === window.location.origin &&
+        (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  if (typeof window.fetch === "function") {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        var url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : (input && input.url) || "";
+        if (isSameOriginApiUrl(url)) {
+          var headers = new Headers(
+            (init && init.headers) ||
+              (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined)
+          );
+          if (!headers.has("Authorization")) {
+            headers.set("Authorization", "Bearer " + token);
+          }
+          var nextInit = init ? Object.assign({}, init, { headers: headers }) : { headers: headers };
+          return origFetch(input, nextInit);
+        }
+      } catch (_e) {}
+      return origFetch(input, init);
+    };
+  }
+
+  if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__cgsAuthApiUrl = isSameOriginApiUrl(typeof url === "string" ? url : String(url || ""));
+      this.__cgsHasAuthHeader = false;
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      if (typeof name === "string" && name.toLowerCase() === "authorization") {
+        this.__cgsHasAuthHeader = true;
+      }
+      return origSetHeader.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      if (this.__cgsAuthApiUrl && !this.__cgsHasAuthHeader) {
+        try {
+          origSetHeader.call(this, "Authorization", "Bearer " + token);
+          this.__cgsHasAuthHeader = true;
+        } catch (_e) {}
+      }
+      return origSend.apply(this, arguments);
+    };
+  }
+})();
+</script>
+<script src="js/cgs-hf-cache.js"></script>
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" href="img/icon/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="img/icon/icon-180.png">
@@ -287,15 +369,19 @@ window.TNG_DATA = DATA;
    galaxy) as #g=<subhalo>. Once the app is up its story-entry hook (js/app.js) owns these links and adds the sightline,
    lead ion, R and S/N of the current view (window.__storyEntry set). */
 (function () {
-  var BASE = "learn/how-a-spectrum-is-made/";
+  var BASE = location.pathname.indexOf("/portals/") === 0 ? "../learn/how-a-spectrum-is-made/" : "learn/how-a-spectrum-is-made/";
+  function storyQuery() {
+    var tok = (new URLSearchParams(location.search).get("token") || "").trim();
+    return tok ? "?token=" + encodeURIComponent(tok) : "";
+  }
   function gal() {
     var h = new URLSearchParams(location.hash.replace(/^#/, "")), q = new URLSearchParams(location.search);
     var v = h.get("g") || q.get("g") || (((window.TNG_DATA || {}).galaxy) || {}).subhalo_id;
     var m = String(v == null ? "" : v).match(/(\d+)$/);
     return m ? m[1] : "";
   }
-  function all() { if (window.__storyEntry) return; var g = gal(), l = document.querySelectorAll("a[data-story]");
-    for (var i = 0; i < l.length; i++) l[i].setAttribute("href", BASE + (g ? "#g=" + g : "")); }
+  function all() { if (window.__storyEntry) return; var g = gal(), sq = storyQuery(), l = document.querySelectorAll("a[data-story]");
+    for (var i = 0; i < l.length; i++) l[i].setAttribute("href", BASE + sq + (g ? "#g=" + g : "")); }
   addEventListener("hashchange", all);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", all); else all();
 })();

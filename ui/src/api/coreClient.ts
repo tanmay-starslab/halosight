@@ -179,7 +179,36 @@ function installDesktopFetchAuth(): void {
           : input instanceof URL
             ? input.toString()
             : input.url;
-      if (urlStr === base || urlStr.startsWith(`${base}/`) || urlStr.startsWith(`${base}?`)) {
+      const isRootRelativeApi =
+        urlStr === '/api' || urlStr.startsWith('/api/') || urlStr.startsWith('/api?');
+      if (isRootRelativeApi) {
+        const target = `${base}${urlStr}`;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        if (!headers.has('Authorization')) {
+          headers.set('Authorization', `Bearer ${token}`);
+        }
+        if (typeof input === 'string' || input instanceof URL) {
+          return nativeFetch(target, { ...init, headers });
+        }
+        return nativeFetch(new Request(target, input), { ...init, headers });
+      }
+      let matchesEmbeddedApi = false;
+      try {
+        const expected = new URL(base);
+        const resolved = new URL(urlStr, window.location?.href || 'http://localhost/');
+        matchesEmbeddedApi =
+          (resolved.protocol === 'http:' || resolved.protocol === 'https:') &&
+          resolved.origin === expected.origin &&
+          (resolved.pathname === '/api' ||
+            resolved.pathname.startsWith('/api/') ||
+            resolved.pathname === '/live' ||
+            resolved.pathname.startsWith('/live/'));
+      } catch {
+        matchesEmbeddedApi = false;
+      }
+      if (matchesEmbeddedApi) {
         const headers = new Headers(
           init?.headers ?? (input instanceof Request ? input.headers : undefined),
         );

@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
 <title>Unified 3D Stage — HaloSight</title>
 <script>
 /* HaloSight: Cookie-free Bearer token forwarding for same-origin /api/* requests inside cross-site WKWebView iframes */
@@ -15,6 +16,7 @@
     token = "";
   }
   if (!token) return;
+  window.__CGS_PORTAL_TOKEN__ = token;
   window.__CGS_API_AUTH_HOOKED__ = true;
 
   function isSameOriginApiUrl(rawUrl) {
@@ -22,6 +24,7 @@
     try {
       var resolved = new URL(rawUrl, window.location.href);
       return (
+        (resolved.protocol === "http:" || resolved.protocol === "https:") &&
         resolved.origin === window.location.origin &&
         (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
       );
