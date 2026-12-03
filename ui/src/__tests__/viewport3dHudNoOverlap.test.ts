@@ -616,10 +616,11 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
   });
 
   test('A64-10 (P2): .perf-hud offsets above #v3d-stage .v3d-leg in 3D-only / cgm workspace (including with workflow stepper visible)', () => {
-    const perfCgmMatch = studioCssSrc.match(/html\[data-workspace="cgm"\]\s+\.perf-hud,\s*html\[data-workspace="cgm"\]\s+body:has\(\.wf-stepper:not\(\[hidden\]\)\)\s+\.perf-hud\s*\{([^}]*)\}/);
+    const perfHudCssSrc = readFileSync(resolve(REPO_ROOT, 'ui/src/styles/perf-hud.css'), 'utf8');
+    const perfCgmMatch = perfHudCssSrc.match(/html\[data-workspace="cgm"\]\s+\.perf-hud,\s*html\[data-workspace="cgm"\]\s+body:has\(\.wf-stepper:not\(\[hidden\]\)\)\s+\.perf-hud\s*\{([^}]*)\}/);
     assert.ok(
       perfCgmMatch,
-      'studio.css must combine html[data-workspace="cgm"] .perf-hud with html[data-workspace="cgm"] body:has(.wf-stepper:not([hidden])) .perf-hud so workflow stepper never overrides the CGM offset'
+      'perf-hud.css must combine html[data-workspace="cgm"] .perf-hud with html[data-workspace="cgm"] body:has(.wf-stepper:not([hidden])) .perf-hud so workflow stepper never overrides the CGM offset'
     );
     const perfBottomMatch = perfCgmMatch[1].match(/bottom:\s*(\d+)px/);
     const perfBottom = perfBottomMatch ? Number(perfBottomMatch[1]) : null;

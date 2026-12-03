@@ -1,3 +1,5 @@
+import '../styles/perf-hud.css';
+
 export interface GpuTelemetryData {
   fps: number;
   frameMs: number;
