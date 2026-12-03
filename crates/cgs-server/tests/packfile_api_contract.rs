@@ -1,0 +1,371 @@
+//! Wave 86B HTTP integration tests for `/api/packfile/status` and `/api/packfile/entry`.
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use cgs_core::packfile::{CompressionCodec, PackfileWriter, COARSE_PREVIEW_DIM};
+use cgs_server::packfile_api::{
+    packfile_object_id, PackfileStatusResponse, HEADER_PACK_DIMS, HEADER_PACK_DTYPE,
+    HEADER_PACK_LOOKUP_US,
+};
+use cgs_server::{build_router, AppState};
+use http_body_util::BodyExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tower::ServiceExt;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cgs-w86b-{label}-{pid}-{seq}-{nanos}"));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn router_with_pack_dir(base: &Path, pack_dir: Option<PathBuf>) -> axum::Router {
+    let state = AppState::new(base.join("no-ui"), base.join("cache")).with_pack_dir_opt(pack_dir);
+    build_router(state)
+}
+
+async fn get_bytes(
+    app: &axum::Router,
+    uri: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, bytes)
+}
+
+#[tokio::test]
+async fn packfile_status_when_unconfigured_or_missing_dir_reports_not_ready() {
+    let tmp = TempDirGuard::new("status-empty");
+
+    // 1. Unconfigured (None)
+    let app_none = router_with_pack_dir(tmp.path(), None);
+    let (status, headers, body) = get_bytes(&app_none, "/api/packfile/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    let parsed: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.pack_dir, None);
+    assert!(!parsed.pack_dir_exists);
+    assert!(parsed.files.is_empty());
+    assert_eq!(parsed.file_count, 0);
+    assert_eq!(parsed.total_entries, 0);
+    assert_eq!(parsed.total_size_bytes, 0);
+    assert!(!parsed.offline_ready);
+
+    // 2. Configured to a non-existent path
+    let missing = tmp.path().join("does-not-exist");
+    let app_missing = router_with_pack_dir(tmp.path(), Some(missing.clone()));
+    let (status, _, body) = get_bytes(&app_missing, "/api/packfile/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.pack_dir.as_deref(), Some(missing.to_string_lossy().as_ref()));
+    assert!(!parsed.pack_dir_exists);
+    assert!(!parsed.offline_ready);
+}
+
+#[tokio::test]
+async fn packfile_status_and_roundtrip_entry_fetch_64_cubed_u8_and_f32() {
+    let tmp = TempDirGuard::new("roundtrip");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    let n_voxels = (COARSE_PREVIEW_DIM as usize).pow(3);
+    assert_eq!(n_voxels, 262_144);
+
+    // Deterministic 64^3 u8 volume (zlib compressed)
+    let u8_voxels: Vec<u8> = (0..n_voxels)
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 6)) & 0xFF) as u8)
+        .collect();
+
+    // Deterministic 64^3 f32 volume (uncompressed)
+    let f32_voxels: Vec<f32> = (0..n_voxels)
+        .map(|i| ((i % 1024) as f32) * 0.125 - 42.5)
+        .collect();
+    let mut expected_f32_bytes = Vec::with_capacity(n_voxels * 4);
+    for &v in &f32_voxels {
+        expected_f32_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let pack_path = pack_dir.join("tng50-preview.cgs-pack");
+    {
+        let mut writer = PackfileWriter::create(&pack_path).unwrap();
+        let obj_id = packfile_object_id("TNG50-1", "099");
+        writer
+            .write_coarse_preview_u8(&obj_id, "density", &u8_voxels, CompressionCodec::Zlib)
+            .unwrap();
+        writer
+            .write_coarse_preview_f32(&obj_id, "temperature", &f32_voxels, CompressionCodec::None)
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    // Also place a non-packfile file to verify it is ignored by /api/packfile/status
+    std::fs::write(pack_dir.join("README.txt"), b"ignore me").unwrap();
+
+    let expected_pack_size = std::fs::metadata(&pack_path).unwrap().len();
+    let app = router_with_pack_dir(tmp.path(), Some(pack_dir));
+
+    // 1. Status endpoint
+    let (status, _, body) = get_bytes(&app, "/api/packfile/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let st: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(st.pack_dir_exists);
+    assert!(st.offline_ready);
+    assert_eq!(st.file_count, 1);
+    assert_eq!(st.total_entries, 2);
+    assert_eq!(st.total_size_bytes, expected_pack_size);
+    assert_eq!(st.files[0].filename, "tng50-preview.cgs-pack");
+    assert_eq!(st.files[0].entry_count, 2);
+    assert_eq!(st.files[0].size_bytes, expected_pack_size);
+    assert!(st.files[0].valid);
+    assert!(st.files[0].error.is_none());
+
+    // 2. Fetch 64^3 u8 entry
+    let (status, headers, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=tng50-preview.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        headers.get(HEADER_PACK_DIMS).unwrap().to_str().unwrap(),
+        "64x64x64"
+    );
+    assert_eq!(
+        headers.get(HEADER_PACK_DTYPE).unwrap().to_str().unwrap(),
+        "u8"
+    );
+    let lookup_us: u128 = headers
+        .get(HEADER_PACK_LOOKUP_US)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric lookup microseconds");
+    assert!(lookup_us < 10_000_000, "unexpectedly slow lookup_us={lookup_us}");
+    assert_eq!(body.len(), n_voxels);
+    assert_eq!(body, u8_voxels);
+
+    // 3. Fetch 64^3 f32 entry
+    let (status, headers, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=tng50-preview.cgs-pack&sim=TNG50-1&snap=099&field=temperature&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        headers.get(HEADER_PACK_DIMS).unwrap().to_str().unwrap(),
+        "64x64x64"
+    );
+    assert_eq!(
+        headers.get(HEADER_PACK_DTYPE).unwrap().to_str().unwrap(),
+        "f32"
+    );
+    let _lookup_us: u128 = headers
+        .get(HEADER_PACK_LOOKUP_US)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric lookup microseconds");
+    assert_eq!(body.len(), expected_f32_bytes.len());
+    assert_eq!(body, expected_f32_bytes);
+}
+
+#[tokio::test]
+async fn packfile_entry_returns_clean_404_json_when_missing() {
+    let tmp = TempDirGuard::new("missing");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    let pack_path = pack_dir.join("sample.cgs-pack");
+    {
+        let mut writer = PackfileWriter::create(&pack_path).unwrap();
+        let voxels = vec![1u8; 8];
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG100-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &voxels,
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    let app = router_with_pack_dir(tmp.path(), Some(pack_dir));
+
+    // Missing entry key inside existing packfile
+    let (status, headers, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=sample.cgs-pack&sim=TNG100-1&snap=099&field=metallicity&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["error"].as_str().unwrap().contains("not found"));
+
+    // Missing packfile in configured directory
+    let (status, headers, body) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=nonexistent.cgs-pack&sim=TNG100-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["error"].as_str().unwrap().contains("not found"));
+
+    // Unconfigured CGS_PACK_DIR
+    let app_none = router_with_pack_dir(tmp.path(), None);
+    let (status, headers, body) = get_bytes(
+        &app_none,
+        "/api/packfile/entry?pack=sample.cgs-pack&sim=TNG100-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(headers
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["error"].is_string());
+}
+
+#[tokio::test]
+async fn packfile_entry_rejects_path_traversal_and_invalid_filenames() {
+    let tmp = TempDirGuard::new("traversal");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    // Place a valid packfile OUTSIDE pack_dir to ensure traversal cannot reach it
+    let secret_pack = tmp.path().join("secret.cgs-pack");
+    {
+        let mut writer = PackfileWriter::create(&secret_pack).unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[42u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+
+    let app = router_with_pack_dir(tmp.path(), Some(pack_dir.clone()));
+
+    let bad_packs = [
+        "../secret.cgs-pack",
+        "..%2Fsecret.cgs-pack",
+        "..%5Csecret.cgs-pack",
+        "subdir/ok.cgs-pack",
+        "/etc/passwd.cgs-pack",
+        "secret.txt",
+        ".cgs-pack",
+        "a..b.cgs-pack",
+        "",
+    ];
+
+    for pack in bad_packs {
+        let uri = format!(
+            "/api/packfile/entry?pack={pack}&sim=TNG50-1&snap=099&field=density&lod=0"
+        );
+        let (status, headers, body) = get_bytes(&app, &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for pack={pack:?}, got {status} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].is_string(), "pack={pack:?}, json={json}");
+    }
+
+    // Also verify symlink escape outside pack_dir is rejected with 400
+    #[cfg(unix)]
+    {
+        let escape_link = pack_dir.join("escape.cgs-pack");
+        std::os::unix::fs::symlink(&secret_pack, &escape_link).unwrap();
+        let (status, headers, body) = get_bytes(
+            &app,
+            "/api/packfile/entry?pack=escape.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("application/json"));
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].is_string());
+    }
+}
