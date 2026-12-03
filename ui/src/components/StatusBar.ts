@@ -13,7 +13,7 @@ import { LABS_HUB_COUNT } from '../data/defaultShortcuts';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
-import { renderControlGlassIcon } from '../icons/renderGlassIcons';
+import { renderCoreControlGlassIcon as renderControlGlassIcon } from '../icons/coreControlIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { GITHUB_REPO_URL } from './TopHeader';
 

@@ -10,28 +10,24 @@
 :root,
 [data-theme='dark'] {
   --tactile-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --tactile-card-bg: #151822;
-  --tactile-card-bg-hover: #1b202e;
-  --tactile-card-border: rgba(255, 255, 255, 0.10);
-  --tactile-card-border-hover: rgba(125, 211, 252, 0.45);
+  --tactile-card-bg: #2a2a2a;
+  --tactile-card-bg-hover: #323232;
+  --tactile-card-border: rgba(255, 255, 255, 0.08);
+  --tactile-card-border-hover: rgba(255, 255, 255, 0.16);
   --tactile-card-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.34),
-    0 8px 20px rgba(0, 0, 0, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    0 2px 6px rgba(0, 0, 0, 0.24),
+    0 6px 16px rgba(0, 0, 0, 0.18);
   --tactile-card-shadow-hover:
-    0 8px 24px rgba(0, 0, 0, 0.48),
-    0 2px 6px rgba(0, 0, 0, 0.32),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  --tactile-pill-track: rgba(255, 255, 255, 0.05);
-  --tactile-pill-track-border: rgba(255, 255, 255, 0.10);
-  --tactile-pill-indicator-bg: #232a3b;
-  --tactile-pill-indicator-border: rgba(255, 255, 255, 0.16);
-  --tactile-pill-indicator-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.36),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
-  --tactile-toolbar-pill-bg: #161a24;
-  --tactile-toolbar-pill-hover: #1e2433;
-  --tactile-toolbar-pill-border: rgba(255, 255, 255, 0.11);
+    0 6px 18px rgba(0, 0, 0, 0.34),
+    0 2px 6px rgba(0, 0, 0, 0.22);
+  --tactile-pill-track: transparent;
+  --tactile-pill-track-border: transparent;
+  --tactile-pill-indicator-bg: #2a2a2a;
+  --tactile-pill-indicator-border: rgba(255, 255, 255, 0.08);
+  --tactile-pill-indicator-shadow: none;
+  --tactile-toolbar-pill-bg: transparent;
+  --tactile-toolbar-pill-hover: #323232;
+  --tactile-toolbar-pill-border: transparent;
   --tactile-star-idle: #9aa3b5;
   --tactile-star-active: #fcd34d;
   --tactile-star-active-bg: #33270d;
@@ -52,28 +48,24 @@
 }
 
 [data-theme='light'] {
-  --tactile-card-bg: #ffffff;
-  --tactile-card-bg-hover: #fdfdfb;
-  --tactile-card-border: rgba(17, 19, 24, 0.12);
-  --tactile-card-border-hover: rgba(15, 76, 129, 0.45);
+  --tactile-card-bg: #f4f4f4;
+  --tactile-card-bg-hover: #ececec;
+  --tactile-card-border: rgba(0, 0, 0, 0.08);
+  --tactile-card-border-hover: rgba(0, 0, 0, 0.16);
   --tactile-card-shadow:
-    0 1px 3px rgba(15, 18, 26, 0.08),
-    0 6px 16px rgba(15, 18, 26, 0.06),
-    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    0 1px 3px rgba(0, 0, 0, 0.05),
+    0 4px 12px rgba(0, 0, 0, 0.04);
   --tactile-card-shadow-hover:
-    0 10px 24px rgba(15, 18, 26, 0.13),
-    0 2px 6px rgba(15, 18, 26, 0.07),
-    inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  --tactile-pill-track: rgba(17, 19, 24, 0.055);
-  --tactile-pill-track-border: rgba(17, 19, 24, 0.11);
-  --tactile-pill-indicator-bg: #ffffff;
-  --tactile-pill-indicator-border: rgba(17, 19, 24, 0.14);
-  --tactile-pill-indicator-shadow:
-    0 2px 6px rgba(15, 18, 26, 0.12),
-    inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  --tactile-toolbar-pill-bg: #ffffff;
-  --tactile-toolbar-pill-hover: #f3f4f6;
-  --tactile-toolbar-pill-border: rgba(17, 19, 24, 0.14);
+    0 6px 16px rgba(0, 0, 0, 0.09),
+    0 2px 4px rgba(0, 0, 0, 0.05);
+  --tactile-pill-track: transparent;
+  --tactile-pill-track-border: transparent;
+  --tactile-pill-indicator-bg: #f4f4f4;
+  --tactile-pill-indicator-border: rgba(0, 0, 0, 0.08);
+  --tactile-pill-indicator-shadow: none;
+  --tactile-toolbar-pill-bg: transparent;
+  --tactile-toolbar-pill-hover: #ececec;
+  --tactile-toolbar-pill-border: transparent;
   --tactile-star-idle: #4b5563;
   --tactile-star-active: #ffffff;
   --tactile-star-active-bg: #78350f;

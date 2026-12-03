@@ -923,7 +923,9 @@ ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.4} * 100.0, tem=te_low, den=den, to_
 # 5. Total elemental abundances with Ionization Correction Factors (ICFs)
 # Delgado-Inglada et al. (2014) / Peimbert & Costero (1969); S+-only scaling when [S III] is absent
 flux_he2_4686_hb = {i_he2:.4}
-icf_o = (1.0 + 0.08 * flux_he2_4686_hb) ** (2.0 / 3.0)
+he2p_over_h = 0.0805 * flux_he2_4686_hb
+he2p_over_hep = float(np.clip(he2p_over_h / max(0.09 - he2p_over_h, 0.01), 0.0, 10.0))
+icf_o = (1.0 + he2p_over_hep) ** (2.0 / 3.0)
 o_h = (ab_Op + ab_O2p) * icf_o
 icf_n = float(np.clip(o_h / ab_Op, 1.0, 50.0)) if ab_Op > 0 else 1.0
 n_h = ab_Np * icf_n
@@ -1196,9 +1198,11 @@ pub fn run_pyneb_toolkit_with_primary_override(
     ];
 
     // 4. Ionization Correction Factors (Delgado-Inglada et al. 2014 / Peimbert & Costero 1969).
-    let he2_corr = flux_he2;
-    // Approximate He++/He+ ~ 0.08 * I(4686)/I(Hb); ICF(O) = (1 + He++/He+)^(2/3)
-    let icf_o = (1.0 + 0.08 * he2_corr).powf(2.0 / 3.0);
+    // At T_e = 1e4 K (Case B), He++/H+ ~ 0.0805 * I(He II 4686)/I(Hb), and with He/H ~ 0.09:
+    // He++/He+ = (He++/H+) / max(0.09 - He++/H+, 0.01); ICF(O) = (1 + He++/He+)^(2/3).
+    let he2p_over_h = 0.0805 * flux_he2;
+    let he2p_over_hep = (he2p_over_h / (0.09 - he2p_over_h).max(0.01)).clamp(0.0, 10.0);
+    let icf_o = (1.0 + he2p_over_hep).powf(2.0 / 3.0);
     let o_over_h = (o_plus + o_2plus) * icf_o;
     let log12_o_h = 12.0 + o_over_h.log10();
 
@@ -1375,7 +1379,8 @@ mod tests {
         assert!(!script.contains("pn.ICF()"));
         assert!(!script.contains("atom_abun"));
         assert!(script.contains("flux_he2_4686_hb = 0.4200"));
-        assert!(script.contains("icf_o = (1.0 + 0.08 * flux_he2_4686_hb) ** (2.0 / 3.0)"));
+        assert!(script.contains("he2p_over_h = 0.0805 * flux_he2_4686_hb"));
+        assert!(script.contains("icf_o = (1.0 + he2p_over_hep) ** (2.0 / 3.0)"));
         assert!(script.contains("icf_s = "));
         assert!(script.contains("Total 12 + log10(S/H)"));
     }
@@ -1453,6 +1458,32 @@ mod tests {
             "I Zw 18 S+-only ICF(S) ({:.3}) should exceed (S+ + S2+) ICF ({:.3}) by >2x",
             izw18.total_abundances.icf_s,
             old_stasinska_s12
+        );
+    }
+
+    #[test]
+    fn icf_o_uses_he2_over_he_plus_ratio_in_rust_and_python_script() {
+        // NGC 7027 has strong He II 4686/Hbeta ~ 0.42:
+        // He++/H+ ~ 0.0805 * 0.42 = 0.03381; He++/He+ = 0.03381 / (0.09 - 0.03381) ~ 0.602;
+        // ICF(O) = (1 + He++/He+)^(2/3) ~ 1.37 (Delgado-Inglada+14 / Kingsburgh & Barlow 1994).
+        let ngc7027 = run_pyneb_toolkit(&PynebToolkitRequest::preset("ngc7027"));
+        assert!(
+            ngc7027.total_abundances.icf_o > 1.25 && ngc7027.total_abundances.icf_o < 1.55,
+            "NGC 7027 ICF(O) should be ~1.37 (using He++/He+, not He++/H+), got {:.4}",
+            ngc7027.total_abundances.icf_o
+        );
+        assert!(
+            ngc7027.run_pyneb_py.contains("he2p_over_h = 0.0805 * flux_he2_4686_hb")
+                && ngc7027.run_pyneb_py.contains("he2p_over_hep ="),
+            "Exported run_pyneb.py must compute He++/He+ for ICF(O)"
+        );
+
+        // Orion H II region has negligible He II 4686 -> ICF(O) == 1.0
+        let orion = run_pyneb_toolkit(&PynebToolkitRequest::preset("orion"));
+        assert!(
+            (orion.total_abundances.icf_o - 1.0).abs() < 1.0e-6,
+            "Orion H II region (no He II 4686) must have ICF(O) ~ 1.0, got {:.6}",
+            orion.total_abundances.icf_o
         );
     }
 }

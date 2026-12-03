@@ -22,6 +22,7 @@
 //!   and RFC-4180 CSV, ApJ `deluxetable*` LaTeX, and ADS BibTeX exporters.
 
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -557,13 +558,20 @@ pub fn effective_sigma_uv(z: f64, sigma_uv_param: f64) -> f64 {
 #[derive(Clone, Copy)]
 struct UvlfZParams {
     m_star: f64,
-    alpha_p1_04: f64,
-    beta_p1_04: f64,
+    alpha_p1_04_ln10: f64,
+    beta_p1_04_ln10: f64,
     schechter_pref: f64,
     dpl_pref: f64,
 }
 
 impl UvlfZParams {
+    const LN10_04: f64 = 0.4 * std::f64::consts::LN_10;
+    const CLAMP_NEG20_LN10: f64 = -20.0 * std::f64::consts::LN_10;
+    const CLAMP_1_8_LN10: f64 = 1.8 * std::f64::consts::LN_10;
+    const CLAMP_NEG30_LN10: f64 = -30.0 * std::f64::consts::LN_10;
+    const CLAMP_20_LN10: f64 = 20.0 * std::f64::consts::LN_10;
+    const CLAMP_30_LN10: f64 = 30.0 * std::f64::consts::LN_10;
+
     #[inline]
     fn new(z: f64) -> Self {
         let (m_star, log10_phi_star, alpha, beta_dpl) = uvlf_base_params(z);
@@ -571,30 +579,35 @@ impl UvlfZParams {
         let phi_star = (log10_phi_star * ln10).exp();
         Self {
             m_star,
-            alpha_p1_04: 0.4 * (alpha + 1.0),
-            beta_p1_04: 0.4 * (beta_dpl + 1.0),
-            schechter_pref: 0.4 * ln10 * phi_star,
+            alpha_p1_04_ln10: Self::LN10_04 * (alpha + 1.0),
+            beta_p1_04_ln10: Self::LN10_04 * (beta_dpl + 1.0),
+            schechter_pref: Self::LN10_04 * phi_star,
             dpl_pref: phi_star * 0.68,
         }
     }
 
     #[inline]
     fn eval_raw(&self, m_uv: f64, model: UvlfModelKind) -> f64 {
-        let ln10 = std::f64::consts::LN_10;
         let dm = self.m_star - m_uv; // > 0 for bright galaxies (M < M_star)
 
         let phi = match model {
             UvlfModelKind::Schechter => {
-                let x_exp = (0.4 * dm).clamp(-20.0, 1.8);
-                let x = (x_exp * ln10).exp();
-                let power_log = (dm * self.alpha_p1_04).clamp(-30.0, 20.0);
-                self.schechter_pref * (power_log * ln10).exp() * (-x).exp()
+                let x = (Self::LN10_04 * dm)
+                    .clamp(Self::CLAMP_NEG20_LN10, Self::CLAMP_1_8_LN10)
+                    .exp();
+                let power_ln = (dm * self.alpha_p1_04_ln10)
+                    .clamp(Self::CLAMP_NEG30_LN10, Self::CLAMP_20_LN10);
+                self.schechter_pref * (power_ln - x).exp()
             }
             UvlfModelKind::DoublePowerLaw => {
                 // Bowler+20 / Harikane+23 DPL: Phi(M) = phi_star / (10^(0.4*(alpha+1)*(M-M*)) + 10^(0.4*(beta+1)*(M-M*)))
                 let m_minus_mstar = -dm;
-                let t_faint = ((self.alpha_p1_04 * m_minus_mstar).clamp(-30.0, 30.0) * ln10).exp();
-                let t_bright = ((self.beta_p1_04 * m_minus_mstar).clamp(-30.0, 30.0) * ln10).exp();
+                let t_faint = (self.alpha_p1_04_ln10 * m_minus_mstar)
+                    .clamp(Self::CLAMP_NEG30_LN10, Self::CLAMP_30_LN10)
+                    .exp();
+                let t_bright = (self.beta_p1_04_ln10 * m_minus_mstar)
+                    .clamp(Self::CLAMP_NEG30_LN10, Self::CLAMP_30_LN10)
+                    .exp();
                 // Scale normalization slightly to match Schechter knee density at M = M*
                 self.dpl_pref / (t_faint + t_bright).max(1.0e-30)
             }
@@ -702,15 +715,18 @@ pub fn integrate_rho_uv_cgs_mpc3(
     let dm = (m_max - m_min) / (N_STEPS as f64);
     let z_params = UvlfZParams::new(z);
     let sigma = effective_sigma_uv(z, sigma_uv_param);
+    let l_uv_step = 10.0_f64.powf(-0.4 * dm);
+    let mut l_uv = m_uv_to_l_uv_cgs(m_min);
     let mut integral = 0.0;
 
     for i in 0..=N_STEPS {
         let m = m_min + (i as f64) * dm;
         let w = if i == 0 || i == N_STEPS { 0.5 } else { 1.0 };
         let phi = evaluate_uvlf_with_params(m, &z_params, model, sigma);
-        let l_uv = m_uv_to_l_uv_cgs(m);
-        integral += w * l_uv * phi * dm;
+        integral += w * l_uv * phi;
+        l_uv *= l_uv_step;
     }
+    integral *= dm;
 
     if integral.is_finite() {
         integral.max(1.0e18)
@@ -731,6 +747,34 @@ pub fn cosmic_age_gyr(z: f64) -> f64 {
 // Reionization History ODE & CMB Optical Depth tau_e
 // ---------------------------------------------------------------------------
 
+/// Precomputed low-redshift CMB Thomson optical depth contribution $\tau_e(z \in [0, 4])$,
+/// which depends only on Planck 2018 cosmological constants and smooth He II reionization.
+fn tau_e_below_z4() -> f64 {
+    static TAU_LOWZ: OnceLock<f64> = OnceLock::new();
+    *TAU_LOWZ.get_or_init(|| {
+        let prefactor = C_LIGHT_CGS * SIGMA_THOMSON_CGS * mean_nh_comoving_cm3();
+        let dtau_dz_full = |z: f64| -> f64 {
+            let zp1 = 1.0 + z;
+            let f_heii = 1.0 / (1.0 + ((z - 3.0) / 0.25).exp());
+            let ne_factor = 1.0 + CHI_HE * (1.0 + f_heii);
+            prefactor * (zp1 * zp1 / hubble_z_s_inv(z)) * ne_factor
+        };
+        let mut tau_below_4 = 0.0;
+        const N_LOWZ: usize = 200;
+        let dz_low = 4.0 / (N_LOWZ as f64);
+        let mut prev = dtau_dz_full(0.0);
+        for i in 0..N_LOWZ {
+            let z0 = (i as f64) * dz_low;
+            let z1 = z0 + dz_low;
+            let zm = 0.5 * (z0 + z1);
+            let next = dtau_dz_full(z1);
+            tau_below_4 += (dz_low / 6.0) * (prev + 4.0 * dtau_dz_full(zm) + next);
+            prev = next;
+        }
+        tau_below_4
+    })
+}
+
 /// Solve Madau, Haardt & Rees (1999) / Robertson et al. (2015) ODE from z = 20 down to z = 4:
 /// dQ_HII/dt = n_dot_ion(z) / <n_H> - Q_HII / t_rec(z).
 #[allow(clippy::too_many_arguments)]
@@ -748,60 +792,67 @@ fn solve_reionization_history(
     let z_min = 4.0;
     const N_GRID: usize = 160; // dz = 0.10
     let dz_out = (z_max - z_min) / (N_GRID as f64);
-    let nh_mpc3 = mean_nh_comoving_mpc3();
+    let nh0_cm3 = mean_nh_comoving_cm3();
+    let nh_mpc3 = nh0_cm3 * MPC_TO_CM * MPC_TO_CM * MPC_TO_CM;
+    let inv_nh_mpc3 = 1.0 / nh_mpc3;
     let xi_ion = 10.0_f64.powf(log10_xi_ion.clamp(24.0, 26.5));
     let t_igm_k = 2.0e4;
+    let rec_rate_pref = alpha_b_case_b_cm3_s(t_igm_k) * (1.0 + CHI_HE) * nh0_cm3;
+    let c_hii_base = c_hii_z6.clamp(0.5, 20.0);
+    let f_esc_base = f_esc.clamp(0.005, 0.95);
+    let f_esc_exp = f_esc_slope.clamp(-2.0, 3.0);
 
-    // Precompute rho_UV on 33 smooth knots (dz = 0.5 from z = 20 down to z = 4) and log-interpolate onto N_SUB = 320
+    // Precompute log(rho_UV) on 33 smooth knots (dz = 0.5 from z = 20 down to z = 4) and
+    // linearly interpolate in log-space onto N_SUB = 320 on the stack (avoiding redundant ln/exp).
     const N_KNOTS: usize = 32;
     let dz_knot = (z_max - z_min) / (N_KNOTS as f64);
-    let mut log_rho_knots = Vec::with_capacity(N_KNOTS + 1);
-    for i in 0..=N_KNOTS {
+    let inv_dz_knot = 1.0 / dz_knot;
+    let mut log_rho_knots = [0.0_f64; N_KNOTS + 1];
+    for (i, slot) in log_rho_knots.iter_mut().enumerate() {
         let z = z_max - (i as f64) * dz_knot;
-        log_rho_knots.push(
-            integrate_rho_uv_cgs_mpc3(z, model, m_uv_lim, sigma_uv, dust_scale)
-                .max(1.0e18)
-                .ln(),
-        );
+        *slot = integrate_rho_uv_cgs_mpc3(z, model, m_uv_lim, sigma_uv, dust_scale)
+            .max(1.0e18)
+            .ln();
     }
 
     const N_SUB: usize = 320;
     let dz_sub = (z_max - z_min) / (N_SUB as f64);
-    let mut rho_uv_sub = Vec::with_capacity(N_SUB + 1);
-    for i in 0..=N_SUB {
+    let inv_dz_sub = 1.0 / dz_sub;
+    let mut log_rho_sub = [0.0_f64; N_SUB + 1];
+    for (i, slot) in log_rho_sub.iter_mut().enumerate() {
         let z = z_max - (i as f64) * dz_sub;
-        let kf = ((z_max - z) / dz_knot).clamp(0.0, N_KNOTS as f64);
+        let kf = ((z_max - z) * inv_dz_knot).clamp(0.0, N_KNOTS as f64);
         let k0 = (kf.floor() as usize).min(N_KNOTS - 1);
         let frac = kf - (k0 as f64);
-        let lr = log_rho_knots[k0] + frac * (log_rho_knots[k0 + 1] - log_rho_knots[k0]);
-        rho_uv_sub.push(lr.exp());
+        *slot = log_rho_knots[k0] + frac * (log_rho_knots[k0 + 1] - log_rho_knots[k0]);
     }
 
     let interp_rho_uv = |z_query: f64| -> f64 {
-        let idx_f = ((z_max - z_query) / dz_sub).clamp(0.0, N_SUB as f64);
+        let idx_f = ((z_max - z_query) * inv_dz_sub).clamp(0.0, N_SUB as f64);
         let i0 = (idx_f.floor() as usize).min(N_SUB - 1);
         let frac = idx_f - (i0 as f64);
-        let r0 = rho_uv_sub[i0].max(1.0e18).ln();
-        let r1 = rho_uv_sub[i0 + 1].max(1.0e18).ln();
-        (r0 + frac * (r1 - r0)).exp()
+        (log_rho_sub[i0] + frac * (log_rho_sub[i0 + 1] - log_rho_sub[i0])).exp()
     };
 
     let dq_dz_down = |z: f64, q: f64| -> f64 {
         // Integrating downward in z (ds = -dz > 0), so dt/ds = 1 / ((1+z) * H(z))
-        let dt_ds = 1.0 / ((1.0 + z).max(1.0) * hubble_z_s_inv(z));
+        let zp1 = (1.0 + z).max(1.0);
+        let dt_ds = 1.0 / (zp1 * hubble_z_s_inv(z));
         let rho_uv = interp_rho_uv(z);
-        let fesc_z = f_esc_at_z(z, f_esc, f_esc_slope);
+        let zp1_over_7 = (1.0 + z) / 7.0;
+        let fesc_z = (f_esc_base * zp1_over_7.powf(f_esc_exp)).clamp(0.005, 0.95);
         let n_dot_ion = fesc_z * xi_ion * rho_uv;
-        let c_z = clumping_factor_at_z(z, c_hii_z6);
-        let t_rec = recombination_time_s(z, c_z, t_igm_k);
-        let dq_dt = (n_dot_ion / nh_mpc3) - (q / t_rec);
+        let c_z = (c_hii_base * zp1_over_7.powf(-0.45)).clamp(1.0, 25.0);
+        let rec_rate = (c_z * rec_rate_pref * zp1 * zp1 * zp1).max(1.0e-30);
+        let dq_dt = (n_dot_ion * inv_nh_mpc3) - (q * rec_rate);
         dq_dt * dt_ds
     };
 
     // Integrate Q_HII(z) from z = 20 -> 4 with RK4 starting from a neutral IGM
-    let mut q_sub = vec![0.0_f64; N_SUB + 1];
+    let mut q_sub = [0.0_f64; N_SUB + 1];
     let mut q = 0.0;
     q_sub[0] = q;
+    let h_6 = dz_sub / 6.0;
     for i in 0..N_SUB {
         let z = z_max - (i as f64) * dz_sub;
         let h = dz_sub;
@@ -809,7 +860,7 @@ fn solve_reionization_history(
         let k2 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k1).clamp(0.0, 1.0));
         let k3 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k2).clamp(0.0, 1.0));
         let k4 = dq_dz_down(z - h, (q + h * k3).clamp(0.0, 1.0));
-        let q_next = q + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+        let q_next = q + h_6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
         // Ensure physical volume-fraction bounds [0, 1] without forcing monotonicity
         // when recombination exceeds ionization (dQ_HII/dt < 0).
         if q_next.is_finite() {
@@ -819,8 +870,8 @@ fn solve_reionization_history(
     }
 
     // Compute exact CMB Thomson optical depth tau_e(z) integrating from z = 0 up to z = 20
-    // Step 1: z = 0..4 where Q_HII = 1.0 and He II -> He III turns on smoothly around z = 3.0
-    let prefactor = C_LIGHT_CGS * SIGMA_THOMSON_CGS * mean_nh_comoving_cm3();
+    // Step 1: cached z = 0..4 contribution
+    let prefactor = C_LIGHT_CGS * SIGMA_THOMSON_CGS * nh0_cm3;
     let dtau_dz = |z: f64, q_val: f64| -> f64 {
         let zp1 = 1.0 + z;
         let f_heii = 1.0 / (1.0 + ((z - 3.0) / 0.25).exp());
@@ -828,19 +879,10 @@ fn solve_reionization_history(
         prefactor * (zp1 * zp1 / hubble_z_s_inv(z)) * q_val * ne_factor
     };
 
-    let mut tau_below_4 = 0.0;
-    const N_LOWZ: usize = 200;
-    let dz_low = z_min / (N_LOWZ as f64);
-    for i in 0..N_LOWZ {
-        let z0 = (i as f64) * dz_low;
-        let z1 = z0 + dz_low;
-        let zm = 0.5 * (z0 + z1);
-        tau_below_4 += (dz_low / 6.0) * (dtau_dz(z0, 1.0) + 4.0 * dtau_dz(zm, 1.0) + dtau_dz(z1, 1.0));
-    }
-
-    // Step 2: Cumulative tau_e from z = 4 up to z = 20 on the sub-grid
-    let mut tau_sub = vec![0.0_f64; N_SUB + 1];
-    tau_sub[N_SUB] = tau_below_4;
+    // Step 2: Cumulative tau_e from z = 4 up to z = 20 on the sub-grid (reuse shared endpoints)
+    let mut tau_sub = [0.0_f64; N_SUB + 1];
+    tau_sub[N_SUB] = tau_e_below_z4();
+    let mut prev_dtau = dtau_dz(z_min, q_sub[N_SUB]);
     for i in (0..N_SUB).rev() {
         let z_hi = z_max - (i as f64) * dz_sub;
         let z_lo = z_max - ((i + 1) as f64) * dz_sub;
@@ -848,9 +890,10 @@ fn solve_reionization_history(
         let q_hi = q_sub[i];
         let q_lo = q_sub[i + 1];
         let q_mid = 0.5 * (q_lo + q_hi);
-        let dtau = (dz_sub / 6.0)
-            * (dtau_dz(z_lo, q_lo) + 4.0 * dtau_dz(z_mid, q_mid) + dtau_dz(z_hi, q_hi));
+        let next_dtau = dtau_dz(z_hi, q_hi);
+        let dtau = h_6 * (prev_dtau + 4.0 * dtau_dz(z_mid, q_mid) + next_dtau);
         tau_sub[i] = tau_sub[i + 1] + dtau;
+        prev_dtau = next_dtau;
     }
 
     // Emit output points ordered from z = 4.0 to z = 20.0 (161 points, dz = 0.1)
@@ -860,7 +903,7 @@ fn solve_reionization_history(
         let sub_idx = N_SUB - 2 * k;
         let q_val = q_sub[sub_idx].clamp(0.0, 1.0);
         let x_hi = (1.0 - q_val).clamp(0.0, 1.0);
-        let rho_uv = rho_uv_sub[sub_idx];
+        let rho_uv = log_rho_sub[sub_idx].exp();
         let sfrd = rho_uv * KAPPA_UV_MD14;
         let fesc_z = f_esc_at_z(z, f_esc, f_esc_slope);
         let n_dot_ion = (fesc_z * xi_ion * rho_uv).max(1.0e30);
@@ -988,57 +1031,45 @@ fn compute_global_21cm_signal(
         (l0 + frac * (l1 - l0)).exp()
     };
 
-    let mut sfrd_grid = Vec::with_capacity(N_TK + 1);
-    for i in 0..=N_TK {
+    let mut sfrd_grid = [0.0_f64; N_TK + 1];
+    for (i, slot) in sfrd_grid.iter_mut().enumerate() {
         let z = z_start - (i as f64) * dz;
         let sfrd = if z <= 20.0 {
             interp_history_sfrd(z)
         } else {
             sfrd_z20 * (-highz_slope * (z - 20.0)).exp()
         };
-        sfrd_grid.push(sfrd.max(1.0e-14));
+        *slot = sfrd.max(1.0e-14);
     }
 
     // Initial adiabatic gas temperature at z = 40 (decoupled from CMB at z_dec ~ 150)
     let z_dec = 150.0;
-    let mut tk_grid = vec![0.0_f64; N_TK + 1];
+    let mut tk_grid = [0.0_f64; N_TK + 1];
     let mut tk = T_CMB_0_K * (1.0 + z_dec) * ((1.0 + z_start) / (1.0 + z_dec)).powi(2);
     tk_grid[0] = tk;
 
     // X-ray heating constant calibrated to Furlanetto (2006) / Pritchard & Loeb (2012) / 21cmFAST:
-    // L_X / SFR = 3.4e40 erg s^-1 (M_sun yr^-1)^-1, f_heat ~ 0.14 in neutral IGM, soft-X-ray absorbed fraction ~ 0.25
-    // dT_K/dt|_X = (2 / (3 k_B n_b)) * eps_X_comoving => dT_K/dt|_X [K s^-1] ~ 6.2e-12 * f_X * SFRD [M_sun yr^-1 Mpc^-3]
-    // Wait: let's verify! At z = 12, SFRD ~ 2.5e-3 M_sun yr^-1 Mpc^-3, dt(z=15->10) ~ 200 Myr = 6.3e15 s.
-    // Delta T_K ~ 6.2e-12 * 1.0 * 2.5e-3 * 6.3e15 ~ 98 K, crossing T_gamma(z=10) = 30 K right around z ~ 11!
-    // Let's compute directly from CGS physics:
-    // eps_X_comoving = f_X * f_heat_abs * 3.4e40 [erg s^-1 / (M_sun yr^-1)] * SFRD [M_sun yr^-1 Mpc^-3] / MPC_TO_CM^3
-    // Divide by (1.5 * k_B * n_b_comoving) where n_b_comoving = nh0_cm3 * (1 + CHI_HE):
-    // 3.4e40 / (MPC_TO_CM^3 * 1.5 * K_BOLTZ_CGS * nh0_cm3 * (1.0 + CHI_HE))
-    // = 3.4e40 / (2.938e73 * 1.5 * 1.3806e-16 * 1.894e-7 * 1.0813)
-    // = 3.4e40 / (1.246e51) = 2.73e-11 K s^-1 per unit SFRD!
-    // With f_heat * f_abs_softX = 0.22 (Shull & van Steenberg 1985 + Furlanetto 2006), coefficient = 6.0e-12 K s^-1!
     let c_xray_k_s = 0.22 * 3.4e40
         / (MPC_TO_CM * MPC_TO_CM * MPC_TO_CM * 1.5 * K_BOLTZ_CGS * nh0_cm3 * (1.0 + CHI_HE));
+    let xray_rate_coeff = f_x_eff * c_xray_k_s;
+    let x_e_res = 2.2e-4;
+    let comp_pref = (8.0 * SIGMA_THOMSON_CGS * 7.5657e-15)
+        / (3.0 * 9.109_383_7e-28 * C_LIGHT_CGS)
+        * (x_e_res / (1.0 + CHI_HE + x_e_res));
 
-    let dtk_dz_down = |z: f64, tk_val: f64, sfrd_val: f64| -> f64 {
+    let tk_kinematics = |z: f64, sfrd_val: f64| -> (f64, f64, f64, f64, f64) {
         let zp1 = 1.0 + z;
         let hz = hubble_z_s_inv(z);
         let dt_ds = 1.0 / (zp1 * hz);
         let t_gamma = T_CMB_0_K * zp1;
-        // Adiabatic cooling: dT_K/dt = -2 H(z) T_K
-        let cool_ad = -2.0 * hz * tk_val;
-        // Weak Compton coupling from residual free electron fraction x_e ~ 2e-4
-        let u_cmb = 7.5657e-15 * t_gamma.powi(4);
-        let x_e_res = 2.2e-4;
-        let gamma_comp = (8.0 * SIGMA_THOMSON_CGS * u_cmb)
-            / (3.0 * 9.109_383_7e-28 * C_LIGHT_CGS)
-            * (x_e_res / (1.0 + CHI_HE + x_e_res));
-        let heat_comp = gamma_comp * (t_gamma - tk_val);
-        // X-ray heating from high-z HMXBs (saturated smoothly at ~1.2e4 K for photoheated IGM)
-        let heat_xray = f_x_eff * c_xray_k_s * sfrd_val;
-        (cool_ad + heat_comp + heat_xray) * dt_ds
+        let tg2 = t_gamma * t_gamma;
+        let gamma_comp = comp_pref * tg2 * tg2;
+        let heat_xray = xray_rate_coeff * sfrd_val;
+        (hz, dt_ds, t_gamma, gamma_comp, heat_xray)
     };
 
+    let dz_6 = dz / 6.0;
+    let mut kin0 = tk_kinematics(z_start, sfrd_grid[0]);
     for i in 0..N_TK {
         let z0 = z_start - (i as f64) * dz;
         let z1 = z0 - dz;
@@ -1046,32 +1077,27 @@ fn compute_global_21cm_signal(
         let s0 = sfrd_grid[i];
         let s1 = sfrd_grid[i + 1];
         let sm = 0.5 * (s0 + s1);
-        let k1 = dtk_dz_down(z0, tk, s0);
-        let k2 = dtk_dz_down(zm, (tk + 0.5 * dz * k1).max(1.0), sm);
-        let k3 = dtk_dz_down(zm, (tk + 0.5 * dz * k2).max(1.0), sm);
-        let k4 = dtk_dz_down(z1, (tk + dz * k3).max(1.0), s1);
-        tk = (tk + (dz / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(1.0, 1.5e4);
+
+        let (hz0, dt0, tg0, gc0, hx0) = kin0;
+        let k1 = (-2.0 * hz0 * tk + gc0 * (tg0 - tk) + hx0) * dt0;
+
+        let (hzm, dtm, tgm, gcm, hxm) = tk_kinematics(zm, sm);
+        let tk2 = (tk + 0.5 * dz * k1).max(1.0);
+        let k2 = (-2.0 * hzm * tk2 + gcm * (tgm - tk2) + hxm) * dtm;
+        let tk3 = (tk + 0.5 * dz * k2).max(1.0);
+        let k3 = (-2.0 * hzm * tk3 + gcm * (tgm - tk3) + hxm) * dtm;
+
+        let kin1 = tk_kinematics(z1, s1);
+        let (hz1, dt1, tg1, gc1, hx1) = kin1;
+        let tk4 = (tk + dz * k3).max(1.0);
+        let k4 = (-2.0 * hz1 * tk4 + gc1 * (tg1 - tk4) + hx1) * dt1;
+
+        tk = (tk + dz_6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)).clamp(1.0, 1.5e4);
         tk_grid[i + 1] = tk;
+        kin0 = kin1;
     }
 
-    let interp_tk = |z_q: f64| -> f64 {
-        let idx_f = ((z_start - z_q) / dz).clamp(0.0, N_TK as f64);
-        let i0 = (idx_f.floor() as usize).min(N_TK - 1);
-        let frac = idx_f - (i0 as f64);
-        let t0 = tk_grid[i0].ln();
-        let t1 = tk_grid[i0 + 1].ln();
-        (t0 + frac * (t1 - t0)).exp()
-    };
-
-    let interp_sfrd = |z_q: f64| -> f64 {
-        let idx_f = ((z_start - z_q) / dz).clamp(0.0, N_TK as f64);
-        let i0 = (idx_f.floor() as usize).min(N_TK - 1);
-        let frac = idx_f - (i0 as f64);
-        let s0 = sfrd_grid[i0].ln();
-        let s1 = sfrd_grid[i0 + 1].ln();
-        (s0 + frac * (s1 - s0)).exp()
-    };
-
+    let inv_dz = 1.0 / dz;
     // Sample 181 frequencies from 40.0 to 220.0 MHz (1 MHz spacing)
     const N_FREQ: usize = 181;
     let nu_min = 40.0;
@@ -1090,6 +1116,9 @@ fn compute_global_21cm_signal(
     // Cosmology prefactor for delta T_b (mK): 27 * (Omega_b h^2 / 0.023) * sqrt(0.15 / Omega_m h^2)
     let tb_cosmo_prefactor =
         27.0 * (PLANCK18_OMEGA_B_H2 / 0.023) * (0.15 / PLANCK18_OMEGA_M_H2).sqrt();
+    let hz_18 = hubble_z_s_inv(18.0);
+    let xc_pref = T_STAR_21CM_K / A10_21CM_S_INV;
+    let x_alpha_pref = f_alpha_eff / (2.6e-4 * 19.0);
 
     for i in 0..N_FREQ {
         let nu_mhz = nu_min + (i as f64) * dnu;
@@ -1098,23 +1127,25 @@ fn compute_global_21cm_signal(
 
         let x_hi = interp_xhi_from_history(history, z);
         let t_gamma = T_CMB_0_K * zp1;
-        let t_k = interp_tk(z);
-        let sfrd = interp_sfrd(z);
+
+        let idx_f = ((z_start - z) * inv_dz).clamp(0.0, N_TK as f64);
+        let i0 = (idx_f.floor() as usize).min(N_TK - 1);
+        let frac = idx_f - (i0 as f64);
+        let t0 = tk_grid[i0].ln();
+        let t1 = tk_grid[i0 + 1].ln();
+        let t_k = (t0 + frac * (t1 - t0)).exp();
+        let s0 = sfrd_grid[i0].ln();
+        let s1 = sfrd_grid[i0 + 1].ln();
+        let sfrd = (s0 + frac * (s1 - s0)).exp();
 
         // Collisional coupling x_c(z)
         let nh_phys = nh0_cm3 * zp1 * zp1 * zp1 * x_hi.max(1.0e-4);
-        let x_c = (T_STAR_21CM_K / (A10_21CM_S_INV * t_gamma)) * nh_phys * kappa_hh_10_cm3_s(t_k);
+        let x_c = (xc_pref / t_gamma) * nh_phys * kappa_hh_10_cm3_s(t_k);
 
-        // Wouthuysen-Field Ly-alpha coupling x_alpha(z) (Pritchard & Loeb 2012):
-        // J_alpha(z) ~ c / (4 pi) * (1+z)^2 / H(z) * eps_Lya(z), calibrated so x_alpha = 1
-        // when SFRD ~ 2.5e-4 M_sun yr^-1 Mpc^-3 at z ~ 18 (Barkana & Loeb 2005 Pop II N_alpha = 9690).
-        let hz_ratio = hubble_z_s_inv(18.0) / hubble_z_s_inv(z);
+        // Wouthuysen-Field Ly-alpha coupling x_alpha(z) (Pritchard & Loeb 2012)
+        let hz_ratio = hz_18 / hubble_z_s_inv(z);
         let s_alpha = (1.0 - 0.0631789 / t_k.max(2.0)).clamp(0.55, 1.0);
-        let x_alpha = f_alpha_eff
-            * s_alpha
-            * (sfrd / 2.6e-4)
-            * (zp1 / 19.0)
-            * hz_ratio;
+        let x_alpha = x_alpha_pref * s_alpha * sfrd * zp1 * hz_ratio;
 
         // Spin temperature T_S(z)
         let inv_ts = (1.0 / t_gamma + (x_c + x_alpha) / t_k) / (1.0 + x_c + x_alpha);
@@ -1444,6 +1475,36 @@ pub fn get_reionization_benchmarks() -> ReionizationBenchmarksBundle {
 // Core Analyzer & Preset Scorecard
 // ---------------------------------------------------------------------------
 
+fn cached_xhi_obs_constraints() -> &'static [XhiObsConstraint] {
+    static XHI_OBS: OnceLock<Vec<XhiObsConstraint>> = OnceLock::new();
+    XHI_OBS.get_or_init(builtin_xhi_obs_constraints)
+}
+
+struct CachedUvlfObs {
+    z: f64,
+    m_uv: f64,
+    log10_phi: f64,
+    err_lo: f64,
+    err_hi: f64,
+}
+
+fn cached_uvlf_z12_obs_points() -> &'static [CachedUvlfObs] {
+    static UVLF_Z12: OnceLock<Vec<CachedUvlfObs>> = OnceLock::new();
+    UVLF_Z12.get_or_init(|| {
+        builtin_uvlf_obs_points()
+            .into_iter()
+            .filter(|pt| (pt.z - 12.0).abs() < 0.5)
+            .map(|pt| CachedUvlfObs {
+                z: pt.z,
+                m_uv: pt.m_uv,
+                log10_phi: pt.log10_phi,
+                err_lo: pt.err_lo,
+                err_hi: pt.err_hi,
+            })
+            .collect()
+    })
+}
+
 fn score_against_observations(
     history: &[ReionizationHistoryPoint],
     model: UvlfModelKind,
@@ -1451,12 +1512,11 @@ fn score_against_observations(
     dust_scale: f64,
     tau_e: f64,
 ) -> (f64, usize, f64, usize, f64, f64) {
-    let xhi_obs = builtin_xhi_obs_constraints();
+    let xhi_obs = cached_xhi_obs_constraints();
     let mut chi2_xhi = 0.0;
-    let mut n_xhi = 0usize;
-    for c in &xhi_obs {
+    let n_xhi = xhi_obs.len();
+    for c in xhi_obs {
         let pred = interp_xhi_from_history(history, c.z);
-        n_xhi += 1;
         if c.is_upper_limit {
             if pred > c.x_hi {
                 let d = (pred - c.x_hi) / c.err_hi.max(0.03);
@@ -1474,29 +1534,44 @@ fn score_against_observations(
         }
     }
 
-    let uvlf_obs = builtin_uvlf_obs_points();
+    let uvlf_z12 = cached_uvlf_z12_obs_points();
+    let z12_params = UvlfZParams::new(12.0);
+    let sigma_z12 = effective_sigma_uv(12.0, sigma_uv);
     let mut chi2_uvlf_z12 = 0.0;
-    let mut n_uvlf_z12 = 0usize;
-    for pt in &uvlf_obs {
-        if (pt.z - 12.0).abs() < 0.5 {
-            let pred_log_phi =
-                evaluate_uvlf(pt.m_uv, pt.z, model, sigma_uv, dust_scale, true).log10();
-            let err = if pred_log_phi >= pt.log10_phi {
-                pt.err_hi
-            } else {
-                pt.err_lo
-            }
-            .max(0.10);
-            let d = (pred_log_phi - pt.log10_phi) / err;
-            chi2_uvlf_z12 += d * d;
-            n_uvlf_z12 += 1;
+    let n_uvlf_z12 = uvlf_z12.len();
+    for pt in uvlf_z12 {
+        let pred_log_phi = if (pt.z - 12.0).abs() < 1.0e-12 {
+            let m_eval = pt.m_uv - uv_dust_attenuation_mag(pt.m_uv, pt.z, dust_scale);
+            evaluate_uvlf_with_params(m_eval, &z12_params, model, sigma_z12).log10()
+        } else {
+            evaluate_uvlf(pt.m_uv, pt.z, model, sigma_uv, dust_scale, true).log10()
+        };
+        let err = if pred_log_phi >= pt.log10_phi {
+            pt.err_hi
+        } else {
+            pt.err_lo
         }
+        .max(0.10);
+        let d = (pred_log_phi - pt.log10_phi) / err;
+        chi2_uvlf_z12 += d * d;
     }
 
     let d_tau = (tau_e - PLANCK18_TAU_E) / PLANCK18_TAU_E_ERR;
     let chi2_tau = d_tau * d_tau;
     let chi2_total = chi2_xhi + chi2_uvlf_z12 + chi2_tau;
     (chi2_xhi, n_xhi, chi2_uvlf_z12, n_uvlf_z12, chi2_tau, chi2_total)
+}
+
+fn cached_preset_comparison() -> Vec<PresetComparisonRow> {
+    static PRESET_COMP: OnceLock<Vec<PresetComparisonRow>> = OnceLock::new();
+    PRESET_COMP
+        .get_or_init(|| {
+            ReionizationPreset::ALL
+                .iter()
+                .map(|&p| evaluate_preset_summary(p))
+                .collect()
+        })
+        .clone()
 }
 
 fn evaluate_preset_summary(preset: ReionizationPreset) -> PresetComparisonRow {
@@ -1687,10 +1762,7 @@ pub fn analyze_reionization(req: &ReionizationRequest) -> ReionizationResult {
     let (chi2_xhi, n_xhi_constraints, chi2_uvlf_z12, n_uvlf_z12_points, chi2_tau_planck, chi2_total) =
         score_against_observations(&history, uvlf_model, sigma_uv, dust_scale, tau_e);
 
-    let preset_comparison: Vec<PresetComparisonRow> = ReionizationPreset::ALL
-        .iter()
-        .map(|&p| evaluate_preset_summary(p))
-        .collect();
+    let preset_comparison = cached_preset_comparison();
 
     ReionizationResult {
         preset_id: spec.id,
@@ -2180,5 +2252,86 @@ mod tests {
             }
         }
         assert!(checked >= 5, "Expected >= 5 interior ODE points checked, got {checked}");
+    }
+
+    #[test]
+    fn test_perf_batch26_reionization_numerical_parity() {
+        // 1. UvlfZParams::eval_raw (hoisted LN_10 factors) vs direct base-10 formula
+        for &model in &[UvlfModelKind::Schechter, UvlfModelKind::DoublePowerLaw] {
+            for &z in &[6.0_f64, 9.5, 14.0] {
+                let (m_star, log10_phi_star, alpha, beta_dpl) = uvlf_base_params(z);
+                let phi_star = 10.0_f64.powf(log10_phi_star);
+                let zp = UvlfZParams::new(z);
+                for &m_uv in &[-23.0_f64, -21.0, -18.5, -14.0] {
+                    let fast = zp.eval_raw(m_uv, model);
+                    let dm = m_star - m_uv;
+                    let reference = match model {
+                        UvlfModelKind::Schechter => {
+                            let x = 10.0_f64.powf((0.4 * dm).clamp(-20.0, 1.8));
+                            let p = 10.0_f64.powf((0.4 * dm * (alpha + 1.0)).clamp(-30.0, 20.0));
+                            (0.4 * std::f64::consts::LN_10 * phi_star * p * (-x).exp()).max(1.0e-30)
+                        }
+                        UvlfModelKind::DoublePowerLaw => {
+                            let t_faint =
+                                10.0_f64.powf((0.4 * (alpha + 1.0) * (-dm)).clamp(-30.0, 30.0));
+                            let t_bright =
+                                10.0_f64.powf((0.4 * (beta_dpl + 1.0) * (-dm)).clamp(-30.0, 30.0));
+                            (phi_star * 0.68 / (t_faint + t_bright).max(1.0e-30)).max(1.0e-30)
+                        }
+                    };
+                    let rel = (fast - reference).abs() / reference.max(1.0e-30);
+                    assert!(
+                        rel < 1.0e-12,
+                        "UvlfZParams::eval_raw mismatch for {model:?} z={z} M={m_uv}: rel={rel:.3e}"
+                    );
+                }
+            }
+        }
+
+        // 2. integrate_rho_uv_cgs_mpc3 multiplicative l_uv stepping vs direct powf sum
+        for &model in &[UvlfModelKind::Schechter, UvlfModelKind::DoublePowerLaw] {
+            let z = 10.0;
+            let m_lim = -13.0;
+            let fast = integrate_rho_uv_cgs_mpc3(z, model, m_lim, 0.8, 1.0);
+            let m_min = -24.5;
+            let dm = (m_lim - m_min) / 48.0;
+            let mut ref_int = 0.0;
+            for i in 0..=48 {
+                let m = m_min + (i as f64) * dm;
+                let w = if i == 0 || i == 48 { 0.5 } else { 1.0 };
+                let phi = evaluate_uvlf(m, z, model, 0.8, 1.0, false);
+                ref_int += w * m_uv_to_l_uv_cgs(m) * phi * dm;
+            }
+            let rel = (fast - ref_int).abs() / ref_int.max(1.0e-30);
+            assert!(rel < 1.0e-12, "integrate_rho_uv mismatch for {model:?}: rel={rel:.3e}");
+        }
+
+        // 3. Cached tau_e_below_z4 matches direct 200-panel Simpson integral
+        let prefactor = C_LIGHT_CGS * SIGMA_THOMSON_CGS * mean_nh_comoving_cm3();
+        let dtau_ref = |z: f64| -> f64 {
+            let zp1 = 1.0 + z;
+            let f_heii = 1.0 / (1.0 + ((z - 3.0) / 0.25).exp());
+            let ne_factor = 1.0 + CHI_HE * (1.0 + f_heii);
+            prefactor * (zp1 * zp1 / hubble_z_s_inv(z)) * ne_factor
+        };
+        let dz_low = 4.0 / 200.0;
+        let mut tau_ref = 0.0;
+        for i in 0..200 {
+            let z0 = (i as f64) * dz_low;
+            let z1 = z0 + dz_low;
+            let zm = 0.5 * (z0 + z1);
+            tau_ref += (dz_low / 6.0) * (dtau_ref(z0) + 4.0 * dtau_ref(zm) + dtau_ref(z1));
+        }
+        assert!((tau_e_below_z4() - tau_ref).abs() < 1.0e-14);
+
+        // 4. Cached preset comparison matches fresh evaluation bit-identically
+        let cached = cached_preset_comparison();
+        for (row, &preset) in cached.iter().zip(ReionizationPreset::ALL.iter()) {
+            let fresh = evaluate_preset_summary(preset);
+            assert_eq!(row.tau_e.to_bits(), fresh.tau_e.to_bits());
+            assert_eq!(row.z_50.to_bits(), fresh.z_50.to_bits());
+            assert_eq!(row.t21_min_mk.to_bits(), fresh.t21_min_mk.to_bits());
+            assert_eq!(row.chi2_total.to_bits(), fresh.chi2_total.to_bits());
+        }
     }
 }
