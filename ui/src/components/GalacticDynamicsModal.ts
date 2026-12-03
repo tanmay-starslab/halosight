@@ -1,3 +1,4 @@
+import '../styles/galactic-dynamics-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
