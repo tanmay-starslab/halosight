@@ -633,7 +633,7 @@ export class UpstreamDynamicsWorkbenchModal {
         signal: ctrl.signal,
       });
       const data = await resp.json();
-      if (ctrl.signal.aborted || reqId !== this.icReqId) return;
+      if (ctrl.signal.aborted || reqId !== this.icReqId) return false;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -651,8 +651,8 @@ export class UpstreamDynamicsWorkbenchModal {
       this.opts.onNotify?.('Initial conditions loaded', this.icLoadSummary);
       ok = true;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      if (reqId !== this.icReqId) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return false;
+      if (reqId !== this.icReqId) return false;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       if (reqId === this.icReqId) {
