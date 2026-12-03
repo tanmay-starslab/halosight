@@ -71,6 +71,7 @@ pub mod neutron_star_api;
 pub mod obs_api;
 pub mod obs_archive_api;
 pub mod outflows_api;
+pub mod packfile_api;
 pub mod paper_package_api;
 pub mod pdr_astrochem_api;
 pub mod pianistpy_toolkit_api;
@@ -464,6 +465,13 @@ pub struct AppState {
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
     pub docs_dir: PathBuf,
+    /// Optional local directory containing `.cgs-pack` (`CGSPACK1`) offline volume packfiles
+    /// (configured via `CGS_PACK_DIR` or [`AppState::with_pack_dir`]).
+    pub pack_dir: Option<PathBuf>,
+    /// Per-server semaphore bounding concurrent blocking `.cgs-pack` entry decodes.
+    pub packfile_decode_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-server metadata-validated cache of parsed `.cgs-pack` TOC indexes and readers.
+    pub packfile_cache: Arc<packfile_api::PackfileCache>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
@@ -497,6 +505,11 @@ impl AppState {
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let pack_dir = std::env::var("CGS_PACK_DIR")
+            .ok()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
 
         Self {
             loaded: Arc::new(RwLock::new(None)),
@@ -560,6 +573,11 @@ impl AppState {
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
             docs_dir: default_docs_dir(),
+            pack_dir,
+            packfile_decode_sem: Arc::new(tokio::sync::Semaphore::new(
+                packfile_api::MAX_CONCURRENT_PACKFILE_DECODES,
+            )),
+            packfile_cache: Arc::new(packfile_api::PackfileCache::new()),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -669,6 +687,24 @@ impl AppState {
 
     pub fn with_docs_dir(mut self, docs_dir: impl Into<PathBuf>) -> Self {
         self.docs_dir = docs_dir.into();
+        self
+    }
+
+    /// Configure the local `.cgs-pack` offline volume packfile directory (overrides `CGS_PACK_DIR`).
+    pub fn with_pack_dir(mut self, pack_dir: impl Into<PathBuf>) -> Self {
+        self.pack_dir = Some(pack_dir.into());
+        self
+    }
+
+    /// Explicitly clear or set the `.cgs-pack` directory (useful in tests to isolate from `CGS_PACK_DIR`).
+    pub fn with_pack_dir_opt(mut self, pack_dir: Option<PathBuf>) -> Self {
+        self.pack_dir = pack_dir;
+        self
+    }
+
+    /// Override the maximum number of concurrent blocking `.cgs-pack` entry decodes.
+    pub fn with_packfile_decode_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.packfile_decode_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         self
     }
 
@@ -1438,6 +1474,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
         .route("/api/perf/benchmark", post(perf_api::perf_benchmark_handler))
         .route("/api/perf/hdf5-plan", post(perf_api::perf_hdf5_plan_handler))
+        .route("/api/packfile/status", get(packfile_api::packfile_status_handler))
+        .route("/api/packfile/entry", get(packfile_api::packfile_entry_handler))
         .route("/api/stats", get(routes_system::stats_handler))
         .route("/api/cache/clear", post(routes_system::cache_clear_handler))
         .route("/api/cache/quota", post(routes_system::cache_quota_handler))
