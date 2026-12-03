@@ -283,5 +283,19 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
         `main.ts must dynamically import ${mod}`,
       );
     }
+
+    // ScaleRail must hydrate lazy labsHubCatalog when cross-tab updates introduce unresolved shortcut IDs
+    assert.match(
+      railSrc,
+      /shortcutsStore\.subscribe\(\(\)\s*=>\s*\{[\s\S]*?hasUnresolvedShortcutIds\(shortcutsStore\.getIds\(\)\)[\s\S]*?this\.ensureLabsCatalogLoaded\(\)/,
+      'ScaleRail.ts must trigger ensureLabsCatalogLoaded() on shortcutsStore updates with unresolved IDs',
+    );
+
+    // main.ts onDrop must pick the primary supported file before extracting its native File.path
+    assert.match(
+      mainSrc,
+      /pickPrimaryDroppedFile\(files\.map\(\(f\)\s*=>\s*f\.name\)\)[\s\S]*?extractNativePathFromDrop\(targetFile,\s*null\)/,
+      'main.ts onDrop must choose primary targetFile before extracting its native path',
+    );
   });
 });

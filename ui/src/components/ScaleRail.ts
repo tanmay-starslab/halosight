@@ -242,6 +242,9 @@ export class ScaleRail {
     this.syncActivityHighlight(workspaceRouter.getActive(), store.get());
     this.unsubStore = store.subscribe((state) => this.sync(state));
     this.unsubShortcuts = shortcutsStore.subscribe(() => {
+      if (hasUnresolvedShortcutIds(shortcutsStore.getIds())) {
+        this.ensureLabsCatalogLoaded();
+      }
       this.renderShortcuts();
       if (this.customizeOpen) this.renderShortcutPicker();
     });

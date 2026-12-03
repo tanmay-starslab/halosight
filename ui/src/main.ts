@@ -689,26 +689,31 @@ function installWindowHdf5DropOverlay(
   const onDrop = (e: DragEvent) => {
     const dt = e.dataTransfer;
     const files = Array.from(dt?.files ?? []);
-    const firstFile = files[0] ?? null;
-    const nativePath = extractNativePathFromDrop(firstFile, dt);
-    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || nativePath !== null;
+    const dtNativePath = extractNativePathFromDrop(null, dt);
+    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || dtNativePath !== null;
     resetOverlay();
     if (!isFileDrop) return;
 
     e.preventDefault();
     e.stopPropagation();
 
-    if (nativePath) {
-      handleNativePaths([nativePath]);
+    if (files.length === 0) {
+      if (dtNativePath) {
+        handleNativePaths([dtNativePath]);
+      }
       return;
     }
 
-    if (files.length === 0) return;
     void import('./lib/fileDropRouter').then(({ classifyDroppedFile, pickPrimaryDroppedFile }) => {
       const primaryRoute = pickPrimaryDroppedFile(files.map((f) => f.name));
       const targetFile = primaryRoute
         ? files.find((f) => f.name === primaryRoute.filename) ?? files[0] ?? null
         : files[0] ?? null;
+      const nativePath = extractNativePathFromDrop(targetFile, null) ?? dtNativePath;
+      if (nativePath) {
+        handleNativePaths([nativePath]);
+        return;
+      }
       if (!targetFile) return;
 
       const route = classifyDroppedFile(targetFile.name);

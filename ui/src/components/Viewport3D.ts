@@ -1297,26 +1297,29 @@ export class Viewport3D {
       if (openOnMount) this.renderStudioPanel.setOpen(true);
       return this.renderStudioPanel;
     }
-    if (!this.renderStudioLoading) {
-      this.renderStudioLoading = import('./RenderStudioPanel')
-        .then(({ RenderStudioPanel: PanelCtor }) => {
-          if (this.destroyed) return null;
-          const panel = new PanelCtor(this, { initialOpen: openOnMount });
-          panel.setHidden(store.get().uiMode === 'explorer');
-          this.renderStudioPanel = panel;
-          if (this.renderStudioPlaceholderEl) {
-            this.renderStudioPlaceholderEl.replaceWith(panel.el);
-            this.renderStudioPlaceholderEl = null;
-          } else {
-            this.el.appendChild(panel.el);
-          }
-          return panel;
-        })
-        .catch(() => null)
-        .finally(() => {
-          this.renderStudioLoading = null;
-        });
+    if (this.renderStudioLoading) {
+      const panel = await this.renderStudioLoading;
+      if (panel && openOnMount) panel.setOpen(true);
+      return panel;
     }
+    this.renderStudioLoading = import('./RenderStudioPanel')
+      .then(({ RenderStudioPanel: PanelCtor }) => {
+        if (this.destroyed) return null;
+        const panel = new PanelCtor(this, { initialOpen: openOnMount });
+        panel.setHidden(store.get().uiMode === 'explorer');
+        this.renderStudioPanel = panel;
+        if (this.renderStudioPlaceholderEl) {
+          this.renderStudioPlaceholderEl.replaceWith(panel.el);
+          this.renderStudioPlaceholderEl = null;
+        } else {
+          this.el.appendChild(panel.el);
+        }
+        return panel;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.renderStudioLoading = null;
+      });
     return this.renderStudioLoading;
   }
 
