@@ -6,6 +6,15 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent, hasOpenModalOverlay, isEditableKeyTarget } from '../lib/modalOverlayGuard';
 import {
+  FrameBlinkController,
+  MAX_DS9_INPUT_CHARS,
+  parseDs9RegionFile,
+  serializeDs9RegionFile,
+  type Ds9LengthUnit,
+  type Ds9RegionFrame,
+  type Ds9RegionItem,
+} from '../lib/ds9Regions';
+import {
   buildTangentWcs,
   computeAperturePhotometry,
   computeWcsGridLines,
@@ -13,8 +22,9 @@ import {
   exportDs9Regions,
   formatDecSexagesimal,
   formatRaSexagesimal,
-  parseDs9Regions,
   pixelToSky,
+  skyToPixel,
+  wcsPixelScaleArcsec,
   type AperturePhotometryResult,
   type Ds9CoordFrame,
   type Ds9Region,
@@ -71,13 +81,19 @@ export type InspectorToolMode =
   | 'polygon'
   | 'slit';
 
+export interface Region2DMeta {
+  label?: string;
+  color?: string;
+  exclude?: boolean;
+}
+
 export type Region2D =
-  | { kind: 'circle'; cx: number; cy: number; r: number }
-  | { kind: 'annulus'; cx: number; cy: number; r_inner: number; r_outer: number }
-  | { kind: 'box'; cx: number; cy: number; width: number; height: number; angle_deg: number }
-  | { kind: 'ellipse'; cx: number; cy: number; rx: number; ry: number; angle_deg: number }
-  | { kind: 'polygon'; vertices: Array<[number, number]> }
-  | { kind: 'slit'; x0: number; y0: number; x1: number; y1: number; width_px: number };
+  | ({ kind: 'circle'; cx: number; cy: number; r: number } & Region2DMeta)
+  | ({ kind: 'annulus'; cx: number; cy: number; r_inner: number; r_outer: number } & Region2DMeta)
+  | ({ kind: 'box'; cx: number; cy: number; width: number; height: number; angle_deg: number } & Region2DMeta)
+  | ({ kind: 'ellipse'; cx: number; cy: number; rx: number; ry: number; angle_deg: number } & Region2DMeta)
+  | ({ kind: 'polygon'; vertices: Array<[number, number]> } & Region2DMeta)
+  | ({ kind: 'slit'; x0: number; y0: number; x1: number; y1: number; width_px: number } & Region2DMeta);
 
 export interface RadialProfilePoint {
   r_px: number;
@@ -199,6 +215,10 @@ export interface Observatory2DInspectorOptions {
   onPvChange?: (pv: PvSlicePayload | null, cubeName?: string, fluxUnit?: string) => void;
   /** Optional toast/notification callback. */
   onNotify?: (message: string, sub?: string) => void;
+  /** Optional callback invoked on each DS9 Frame Blink tick with the active frame index. */
+  onBlinkStep?: (frameIndex: number) => void;
+  /** Number of frames to cycle in DS9 Frame Blink mode (default 2). */
+  blinkFrameCount?: number;
 }
 
 
@@ -410,7 +430,8 @@ export class Observatory2DInspector {
   private wcsProjection: WcsProjection = 'TAN';
   private wcsProjectionOverride: WcsProjection | null = null;
   private lastExplicitWcs: WcsParams | null = null;
-  private ds9CoordFrame: Ds9CoordFrame = 'image';
+  private ds9CoordFrame: Ds9RegionFrame = 'image';
+  private blinkCtrl: FrameBlinkController;
   private showContours = false;
   private contourMode: ContourAutoMode = 'sigma';
   private contourLevels: IsoContourLevelPayload[] = [];
@@ -451,6 +472,9 @@ export class Observatory2DInspector {
   private contoursBtnEl!: HTMLButtonElement;
   private contourModeSelectEl!: HTMLSelectElement;
   private freezeBtnEl!: HTMLButtonElement;
+  private blinkBtnEl!: HTMLButtonElement;
+  private blinkRateSelectEl!: HTMLSelectElement;
+  private ds9FileInputEl!: HTMLInputElement;
   private profMetaEl!: HTMLElement;
   private xSparkCanvas!: HTMLCanvasElement;
   private ySparkCanvas!: HTMLCanvasElement;
@@ -484,6 +508,19 @@ export class Observatory2DInspector {
       if (this.lastPv) this.drawPvDiagram();
     });
     this.stretch = opts.initialStretch ?? 'asinh';
+    this.blinkCtrl = new FrameBlinkController({
+      intervalMs: 800,
+      frameCount: opts.blinkFrameCount ?? 2,
+      onStep: (frameIdx) => {
+        if (!this.opts.isHostOpen()) {
+          this.setBlink(false);
+          return;
+        }
+        this.syncBlinkUi();
+        this.opts.onBlinkStep?.(frameIdx);
+        this.opts.onRedraw();
+      },
+    });
     const initialWcs = opts.getActiveMap()?.wcs;
     if (initialWcs) {
       this.wcsProjection = initialWcs.projection;
@@ -496,6 +533,7 @@ export class Observatory2DInspector {
     this.ds9OverlayEl = this.buildDs9Overlay();
 
     this.bindToolbarEvents();
+    this.syncBlinkUi();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
@@ -626,6 +664,60 @@ export class Observatory2DInspector {
 
   isFrozen(): boolean {
     return this.frozen;
+  }
+
+  isBlinking(): boolean {
+    return this.blinkCtrl?.isActive() ?? false;
+  }
+
+  getBlinkFrameIndex(): number {
+    return this.blinkCtrl?.getFrameIndex() ?? 0;
+  }
+
+  setBlink(enabled: boolean): void {
+    if (!this.blinkCtrl) return;
+    if (enabled) {
+      this.blinkCtrl.start();
+    } else {
+      const wasActive = this.blinkCtrl.isActive();
+      this.blinkCtrl.stop();
+      if (wasActive) {
+        this.opts.onBlinkStep?.(0);
+      }
+    }
+    this.syncBlinkUi();
+    this.opts.onRedraw();
+  }
+
+  toggleBlink(): boolean {
+    if (!this.blinkCtrl) return false;
+    const next = !this.blinkCtrl.isActive();
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    this.setBlink(next);
+    return this.blinkCtrl.isActive();
+  }
+
+  setBlinkIntervalMs(ms: number): void {
+    this.blinkCtrl?.setIntervalMs(ms);
+    if (this.blinkRateSelectEl) {
+      this.blinkRateSelectEl.value = String(this.blinkCtrl.getIntervalMs());
+    }
+  }
+
+  private syncBlinkUi(): void {
+    const hasBlinkSource = Boolean(this.opts?.onBlinkStep);
+    const active = this.blinkCtrl?.isActive() ?? false;
+    const frameIdx = this.blinkCtrl?.getFrameIndex() ?? 0;
+    const frameLetter = String.fromCharCode(65 + (frameIdx % 26));
+    if (this.blinkBtnEl) {
+      this.blinkBtnEl.style.display = hasBlinkSource ? '' : 'none';
+      this.blinkBtnEl.classList.toggle('blinking', active);
+      this.blinkBtnEl.setAttribute('aria-pressed', String(active));
+      this.blinkBtnEl.textContent = active ? `Blink ${frameLetter}` : 'Blink';
+    }
+    if (this.blinkRateSelectEl) {
+      this.blinkRateSelectEl.style.display = hasBlinkSource && active ? '' : 'none';
+    }
   }
 
   getRegions(): readonly Region2D[] {
@@ -1018,6 +1110,9 @@ export class Observatory2DInspector {
     ctx.rect(x, y, w, h);
     ctx.clip();
 
+    const isBlinking = this.blinkCtrl?.isActive() ?? false;
+    const blinkFrame = this.blinkCtrl?.getFrameIndex() ?? 0;
+
     if (this.showWcsGrid) {
       this.drawWcsGridOverlay(ctx, mapRect, map);
     }
@@ -1062,7 +1157,8 @@ export class Observatory2DInspector {
 
     this.regions.forEach((reg, idx) => {
       const isActive = idx === this.activeRegionIdx;
-      this.strokeRegion(ctx, reg, toCanvas, scaleX, scaleY, isActive ? '#34d399' : '#60a5fa', false, isLight);
+      const strokeColor = reg.exclude ? '#f87171' : isActive ? '#34d399' : '#60a5fa';
+      this.strokeRegion(ctx, reg, toCanvas, scaleX, scaleY, strokeColor, Boolean(reg.exclude), isLight);
       if (isActive && (reg.kind === 'circle' || reg.kind === 'annulus')) {
         const phot = this.lastPhotometry ?? this.computeActivePhotometry(map, reg);
         if (phot) {
@@ -1072,6 +1168,30 @@ export class Observatory2DInspector {
     });
     if (this.draftRegion) {
       this.strokeRegion(ctx, this.draftRegion, toCanvas, scaleX, scaleY, '#f5b841', true, isLight);
+    }
+
+    if (isBlinking) {
+      const frameLetter = String.fromCharCode(65 + (blinkFrame % 26));
+      const badgeLabel = `BLINK FRAME ${frameLetter}`;
+      ctx.save();
+      ctx.font = `600 9px ${UI_MONO}`;
+      const tw = ctx.measureText(badgeLabel).width;
+      const bw = tw + 12;
+      const bh = 16;
+      const bx = x + w - bw - 8;
+      const by = y + (this.showWcsGrid ? 20 : 8);
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(15, 23, 42, 0.88)';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 4);
+      ctx.fill();
+      ctx.strokeStyle = blinkFrame === 0 ? '#38bdf8' : '#f5b841';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeLabel, bx + 6, by + bh * 0.5 + 0.5);
+      ctx.restore();
     }
 
     ctx.restore();
@@ -1614,6 +1734,13 @@ export class Observatory2DInspector {
           <option value="log">Log</option>
         </select>
         <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" data-tip-title="Freeze Cursor Profile" data-tip="Freeze X/Y cursor profile as gold reference." data-tip-shortcut="F">Freeze (F)</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-blink aria-pressed="false" data-tooltip="Toggle DS9 frame blink between current and reference frames">Blink</button>
+        <select class="obs2d-select" data-obs2d-blink-rate aria-label="DS9 frame blink cadence" data-tooltip="DS9 frame blink interval" style="display:none">
+          <option value="500">500 ms</option>
+          <option value="800" selected>800 ms</option>
+          <option value="1500">1.5 s</option>
+          <option value="2500">2.5 s</option>
+        </select>
         <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 data-tip-title="DS9 Regions" data-tip="Import or Export SAOImage DS9 v4.1 .reg region files.">DS9 .reg</button>
         ${this.opts.hideExportFitsButton ? '' : '<button type="button" class="obs2d-chip-btn" data-obs2d-export-fits data-tip-title="Export FITS (WCS)" data-tip="Download active 2D map as standards-compliant FITS 4.0 with physical kpc WCS headers (DS9 / CARTA / Astropy).">Export FITS (WCS)</button>'}
         <button type="button" class="obs2d-chip-btn" data-obs2d-clear data-tip-title="Clear Regions" data-tip="Clear all drawn 2D regions.">Clear</button>
@@ -1658,6 +1785,8 @@ export class Observatory2DInspector {
     this.contourModeSelectEl = bar.querySelector('[data-obs2d-contour-mode]')!;
     this.contourModeSelectEl.value = this.contourMode;
     this.freezeBtnEl = bar.querySelector('[data-obs2d-freeze]')!;
+    this.blinkBtnEl = bar.querySelector('[data-obs2d-blink]')!;
+    this.blinkRateSelectEl = bar.querySelector('[data-obs2d-blink-rate]')!;
     return bar;
   }
 
@@ -1747,15 +1876,18 @@ export class Observatory2DInspector {
           <div class="obs2d-group">
             <select class="obs2d-select" data-obs2d-ds9-frame aria-label="DS9 coordinate frame">
               <option value="image">image</option>
+              <option value="physical">physical</option>
               <option value="fk5">fk5</option>
               <option value="icrs">icrs</option>
             </select>
             <span class="obs2d-card-meta" data-obs2d-ds9-status>DS9 v4.1</span>
           </div>
           <div class="obs2d-group">
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy>Copy</button>
-            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download>Download .reg</button>
-            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import>Import .reg</button>
+            <input type="file" accept=".reg,.txt,text/plain" data-obs2d-ds9-file style="display:none" aria-label="Load DS9 region file from disk" />
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-upload data-tooltip="Load a DS9 .reg file from disk">Load .reg</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy data-tooltip="Copy DS9 .reg text to clipboard">Copy</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download data-tooltip="Download DS9 v4.1 .reg file">Download .reg</button>
+            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import data-tooltip="Parse and apply DS9 .reg regions onto the 2D map">Import .reg</button>
           </div>
         </div>
       </div>
@@ -1763,10 +1895,33 @@ export class Observatory2DInspector {
     this.ds9Textarea = ov.querySelector('[data-obs2d-ds9-text]')!;
     this.ds9StatusEl = ov.querySelector('[data-obs2d-ds9-status]')!;
     this.ds9FrameSelectEl = ov.querySelector('[data-obs2d-ds9-frame]')!;
+    this.ds9FileInputEl = ov.querySelector('[data-obs2d-ds9-file]')!;
     this.ds9FrameSelectEl.value = this.ds9CoordFrame;
     this.ds9FrameSelectEl.addEventListener('change', () => {
-      this.ds9CoordFrame = this.ds9FrameSelectEl.value as Ds9CoordFrame;
+      this.ds9CoordFrame = this.ds9FrameSelectEl.value as Ds9RegionFrame;
       this.refreshDs9ExportText();
+    });
+    ov.querySelector('[data-obs2d-ds9-upload]')?.addEventListener('click', () => {
+      this.ds9FileInputEl.value = '';
+      this.ds9FileInputEl.click();
+    });
+    this.ds9FileInputEl.addEventListener('change', () => {
+      const file = this.ds9FileInputEl.files?.[0];
+      if (!file) return;
+      if (file.size > MAX_DS9_INPUT_CHARS) {
+        this.ds9StatusEl.textContent = `File exceeds ${MAX_DS9_INPUT_CHARS} byte DS9 region limit`;
+        return;
+      }
+      void file
+        .text()
+        .then((content) => {
+          if (this.blinkCtrl?.isDisposed()) return;
+          this.importDs9Text(content);
+        })
+        .catch(() => {
+          if (this.blinkCtrl?.isDisposed()) return;
+          this.ds9StatusEl.textContent = 'Failed to read DS9 .reg file';
+        });
     });
 
     ov.addEventListener('click', (e) => {
@@ -1845,6 +2000,18 @@ export class Observatory2DInspector {
 
     this.freezeBtnEl.addEventListener('click', () => {
       this.toggleFreeze();
+    });
+
+    this.blinkBtnEl.addEventListener('click', () => {
+      this.toggleBlink();
+    });
+
+    this.blinkRateSelectEl.addEventListener('change', () => {
+      const nextMs = Number(this.blinkRateSelectEl.value);
+      if (Number.isFinite(nextMs)) {
+        this.setBlinkIntervalMs(nextMs);
+      }
+      uisfx.play('select');
     });
 
     this.toolbarEl.querySelector('[data-obs2d-ds9]')?.addEventListener('click', () => {
@@ -1926,6 +2093,7 @@ export class Observatory2DInspector {
     this.freezeBtnEl.classList.toggle('frozen', this.frozen);
     this.freezeBtnEl.setAttribute('aria-pressed', String(this.frozen));
     this.freezeBtnEl.textContent = this.frozen ? 'Frozen (F)' : 'Freeze (F)';
+    this.syncBlinkUi();
   }
 
   private sampleCrossSections(
@@ -2627,32 +2795,171 @@ export class Observatory2DInspector {
     });
   }
 
-  private fromDs9Region(r: Ds9Region): Region2D {
-    if (r.kind === 'circle') {
-      return { kind: 'circle', cx: r.cx + 0.5, cy: r.cy + 0.5, r: r.r };
+  private toDs9RegionItems(): Ds9RegionItem[] {
+    return this.regions.map((r): Ds9RegionItem => {
+      const meta = {
+        ...(r.color ? { color: r.color } : {}),
+        ...(r.label ? { text: r.label } : {}),
+        ...(r.exclude ? { exclude: true } : {}),
+      };
+      if (r.kind === 'circle') {
+        return { shape: 'circle', x: r.cx + 0.5, y: r.cy + 0.5, radius: r.r, unit: 'px', ...meta };
+      }
+      if (r.kind === 'annulus') {
+        return { shape: 'annulus', x: r.cx + 0.5, y: r.cy + 0.5, rInner: r.r_inner, rOuter: r.r_outer, unit: 'px', ...meta };
+      }
+      if (r.kind === 'box') {
+        return {
+          shape: 'box',
+          x: r.cx + 0.5,
+          y: r.cy + 0.5,
+          width: r.width,
+          height: r.height,
+          angleDeg: r.angle_deg,
+          unit: 'px',
+          ...meta,
+        };
+      }
+      if (r.kind === 'ellipse') {
+        return {
+          shape: 'ellipse',
+          x: r.cx + 0.5,
+          y: r.cy + 0.5,
+          rx: r.rx,
+          ry: r.ry,
+          angleDeg: r.angle_deg,
+          unit: 'px',
+          ...meta,
+        };
+      }
+      if (r.kind === 'polygon') {
+        return { shape: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx + 0.5, vy + 0.5]), ...meta };
+      }
+      return {
+        shape: 'line',
+        x1: r.x0 + 0.5,
+        y1: r.y0 + 0.5,
+        x2: r.x1 + 0.5,
+        y2: r.y1 + 0.5,
+        lineWidth: r.width_px,
+        ...meta,
+      };
+    });
+  }
+
+  private ds9ItemCoordToRegionPx(
+    x: number,
+    y: number,
+    frame: Ds9RegionFrame,
+    wcs?: WcsParams,
+  ): [number, number] | null {
+    if (frame === 'fk5' || frame === 'icrs') {
+      if (!wcs) return null;
+      const px = skyToPixel(wcs, x, y);
+      return px ? [px.x + 0.5, px.y + 0.5] : null;
     }
-    if (r.kind === 'annulus') {
-      return { kind: 'annulus', cx: r.cx + 0.5, cy: r.cy + 0.5, r_inner: r.r_inner, r_outer: r.r_outer };
+    return [x - 0.5, y - 0.5];
+  }
+
+  private ds9ItemLengthToPx(
+    value: number,
+    unit: Ds9LengthUnit | undefined,
+    frame: Ds9RegionFrame,
+    wcs?: WcsParams,
+  ): number | null {
+    const resolvedUnit = unit ?? (frame === 'fk5' || frame === 'icrs' ? 'deg' : 'px');
+    if (resolvedUnit === 'px') return value;
+    if (!wcs) return null;
+    const arcsecPerPx = wcsPixelScaleArcsec(wcs);
+    if (!Number.isFinite(arcsecPerPx) || arcsecPerPx <= 0) return null;
+    const arcsec =
+      resolvedUnit === 'arcsec' ? value : resolvedUnit === 'arcmin' ? value * 60 : value * 3600;
+    return arcsec / arcsecPerPx;
+  }
+
+  private fromDs9RegionItem(item: Ds9RegionItem, wcs?: WcsParams): Region2D | null {
+    const frame: Ds9RegionFrame = item.frame ?? 'image';
+    const meta: Region2DMeta = {
+      ...(item.text ? { label: item.text } : {}),
+      ...(item.color ? { color: item.color } : {}),
+      ...(item.exclude ? { exclude: true } : {}),
+    };
+
+    if (item.shape === 'circle') {
+      const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      const r = this.ds9ItemLengthToPx(item.radius, item.unit, frame, wcs);
+      if (!pt || r === null || r <= 0) return null;
+      return { kind: 'circle', cx: pt[0], cy: pt[1], r, ...meta };
     }
-    if (r.kind === 'box') {
-      return { kind: 'box', cx: r.cx + 0.5, cy: r.cy + 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg };
+    if (item.shape === 'annulus') {
+      const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      const rIn = this.ds9ItemLengthToPx(item.rInner, item.unit, frame, wcs);
+      const rOut = this.ds9ItemLengthToPx(item.rOuter, item.unit, frame, wcs);
+      if (!pt || rIn === null || rOut === null || rIn < 0 || rOut <= rIn) return null;
+      return { kind: 'annulus', cx: pt[0], cy: pt[1], r_inner: rIn, r_outer: rOut, ...meta };
     }
-    if (r.kind === 'ellipse') {
-      return { kind: 'ellipse', cx: r.cx + 0.5, cy: r.cy + 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg };
+    if (item.shape === 'box') {
+      const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      const w = this.ds9ItemLengthToPx(item.width, item.unit, frame, wcs);
+      const h = this.ds9ItemLengthToPx(item.height, item.unit, frame, wcs);
+      if (!pt || w === null || h === null || w <= 0 || h <= 0) return null;
+      return { kind: 'box', cx: pt[0], cy: pt[1], width: w, height: h, angle_deg: item.angleDeg, ...meta };
     }
-    if (r.kind === 'polygon') {
-      return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx + 0.5, vy + 0.5]) };
+    if (item.shape === 'ellipse') {
+      const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      const rx = this.ds9ItemLengthToPx(item.rx, item.unit, frame, wcs);
+      const ry = this.ds9ItemLengthToPx(item.ry, item.unit, frame, wcs);
+      if (!pt || rx === null || ry === null || rx <= 0 || ry <= 0) return null;
+      return { kind: 'ellipse', cx: pt[0], cy: pt[1], rx, ry, angle_deg: item.angleDeg, ...meta };
     }
-    return { kind: 'slit', x0: r.x0 + 0.5, y0: r.y0 + 0.5, x1: r.x1 + 0.5, y1: r.y1 + 0.5, width_px: r.width_px };
+    if (item.shape === 'polygon') {
+      const vertices: Array<[number, number]> = [];
+      for (const [vx, vy] of item.vertices) {
+        const pt = this.ds9ItemCoordToRegionPx(vx, vy, frame, wcs);
+        if (!pt) return null;
+        vertices.push(pt);
+      }
+      if (vertices.length < 3) return null;
+      return { kind: 'polygon', vertices, ...meta };
+    }
+    if (item.shape === 'line') {
+      const p1 = this.ds9ItemCoordToRegionPx(item.x1, item.y1, frame, wcs);
+      const p2 = this.ds9ItemCoordToRegionPx(item.x2, item.y2, frame, wcs);
+      if (!p1 || !p2) return null;
+      return {
+        kind: 'slit',
+        x0: p1[0],
+        y0: p1[1],
+        x1: p2[0],
+        y1: p2[1],
+        width_px: item.lineWidth ?? 3,
+        ...meta,
+      };
+    }
+    if (item.shape === 'point' || item.shape === 'text') {
+      const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      return {
+        kind: 'circle',
+        cx: pt[0],
+        cy: pt[1],
+        r: item.shape === 'point' ? 2.5 : 2.0,
+        ...meta,
+      };
+    }
+    return null;
   }
 
   private refreshDs9ExportText(): void {
     const map = this.opts.getActiveMap();
     const wcs = map ? this.resolveMapWcs(map) : undefined;
-    const text = exportDs9Regions(this.toDs9Regions(), {
-      frame: this.ds9CoordFrame,
-      wcs,
-    });
+    const text =
+      this.ds9CoordFrame === 'physical'
+        ? serializeDs9RegionFile(this.toDs9RegionItems(), { frame: 'physical' })
+        : exportDs9Regions(this.toDs9Regions(), {
+            frame: this.ds9CoordFrame as Ds9CoordFrame,
+            wcs,
+          });
     this.ds9Textarea.value = text;
     this.ds9StatusEl.textContent = `${this.regions.length} region(s) (${this.ds9CoordFrame})`;
   }
@@ -2694,15 +3001,27 @@ export class Observatory2DInspector {
     }
     const map = this.opts.getActiveMap();
     const wcs = map ? this.resolveMapWcs(map) : undefined;
-    const parsed = parseDs9Regions(raw, wcs);
-    if (parsed.regions.length === 0) {
+    const strictParsed = parseDs9RegionFile(raw);
+    const imported: Region2D[] = [];
+    let missingWcsCount = 0;
+    for (const item of strictParsed.regions) {
+      const converted = this.fromDs9RegionItem(item, wcs);
+      if (converted) {
+        imported.push(converted);
+      } else if ((item.frame === 'fk5' || item.frame === 'icrs') && !wcs) {
+        missingWcsCount++;
+      }
+    }
+    if (imported.length === 0) {
       this.ds9StatusEl.textContent =
-        parsed.warnings[0] ?? 'No valid DS9 regions found';
+        missingWcsCount > 0
+          ? `WCS required to import ${strictParsed.frame} regions`
+          : strictParsed.warnings[0] ?? 'No valid DS9 regions found';
       return false;
     }
-    const imported = parsed.regions.map((r) => this.fromDs9Region(r));
-    this.ds9CoordFrame = parsed.frame;
-    this.ds9FrameSelectEl.value = parsed.frame;
+    const resolvedFrame: Ds9RegionFrame = strictParsed.frame;
+    this.ds9CoordFrame = resolvedFrame;
+    this.ds9FrameSelectEl.value = resolvedFrame;
     this.regions = imported;
     this.activeRegionIdx = imported.length - 1;
     const active = this.regions[this.activeRegionIdx];
@@ -2722,7 +3041,7 @@ export class Observatory2DInspector {
       void this.fetchPvSlice(active);
     }
     if (opts?.notify !== false) {
-      this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${parsed.frame})`);
+      this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${resolvedFrame})`);
     }
     return true;
   }
@@ -2778,6 +3097,7 @@ export class Observatory2DInspector {
   }
 
   destroy(): void {
+    this.blinkCtrl?.dispose();
     this.redrawScheduler.cancel();
     window.removeEventListener('keydown', this.keydownHandler);
     this.unsubStore?.();

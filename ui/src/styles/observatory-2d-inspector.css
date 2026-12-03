@@ -95,6 +95,17 @@
   border-color: #b45309;
   color: #92400e;
 }
+.obs2d-chip-btn.blinking {
+  border-color: #0284c7;
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+  font-weight: 600;
+}
+[data-theme='light'] .obs2d-chip-btn.blinking {
+  background: #e0f2fe;
+  border-color: #0369a1;
+  color: #0c4a6e;
+}
 .obs2d-select {
   height: 23px;
   padding: 0 6px;

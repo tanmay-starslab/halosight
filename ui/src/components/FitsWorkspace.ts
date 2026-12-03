@@ -471,6 +471,9 @@ export class FitsWorkspace {
   private readonly syncCtrl: Live2DSyncController;
   private loadedFits: ParsedSimpleFits2D | null = null;
   private currentMap: Map2DDescriptor | null = null;
+  private referenceMap: Map2DDescriptor | null = null;
+  private fallbackBlinkRefMap: { key: string; map: Map2DDescriptor } | null = null;
+  private blinkFrameIdx = 0;
   private inspector: Observatory2DInspector;
   private canvasEl!: HTMLCanvasElement;
   private titleEl!: HTMLElement;
@@ -533,7 +536,12 @@ export class FitsWorkspace {
       enablePvSlit: true,
       hideExportFitsButton: true,
       isHostOpen: () => this.active,
-      getActiveMap: () => this.currentMap,
+      getActiveMap: () => this.getDisplayMap(),
+      blinkFrameCount: 2,
+      onBlinkStep: (frameIdx) => {
+        this.blinkFrameIdx = frameIdx;
+        this.updateHeaderMeta();
+      },
       onRedraw: () => this.redrawCanvas(),
       onToolChange: () => this.emitStatusChange(),
       onNotify: this.opts.onNotify,
@@ -1286,7 +1294,7 @@ export class FitsWorkspace {
           Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleArcsec * kpcPerArcsec,
         );
       }
-      this.currentMap = {
+      this.setActiveMap({
         width: parsed.width,
         height: parsed.height,
         values: parsed.values,
@@ -1299,7 +1307,7 @@ export class FitsWorkspace {
         decDeg: parsed.decDeg,
         pvSource: 'none',
         wcs: parsed.wcs,
-      };
+      });
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       this.redrawCanvas();
@@ -1477,7 +1485,7 @@ export class FitsWorkspace {
     // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
     if (!this.currentMap) {
       this.syncCtrl.setDataSource('procedural-fallback');
-      this.currentMap = buildHaloProjectionMap(obj, field, axis);
+      this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       if (this.active) {
@@ -1534,7 +1542,7 @@ export class FitsWorkspace {
       this.activeWeightCube = null;
       this.activeVolumeMeta = null;
       this.syncCtrl.setDataSource(identity.dataSource);
-      this.currentMap = {
+      this.setActiveMap({
         width: w,
         height: h,
         values: resp.values,
@@ -1553,7 +1561,7 @@ export class FitsWorkspace {
           demoScale: reqBody.demo_scale,
           halfExtentKpc: halfExtent,
         },
-      };
+      });
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       if (this.active) {
@@ -1600,7 +1608,7 @@ export class FitsWorkspace {
         this.activeWeightCube = null;
         this.activeVolumeMeta = null;
         this.syncCtrl.setDataSource('procedural-fallback');
-        this.currentMap = buildHaloProjectionMap(obj, field, axis);
+        this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
         this.updateHeaderMeta();
         this.inspector.onMapDataUpdated();
         if (this.active) {
@@ -1615,10 +1623,41 @@ export class FitsWorkspace {
       });
   }
 
-  private updateHeaderMeta(): void {
-    if (!this.currentMap) return;
+  private setActiveMap(next: Map2DDescriptor): void {
+    if (this.currentMap && this.currentMap.label !== next.label) {
+      this.referenceMap = this.currentMap;
+    }
+    this.currentMap = next;
+  }
+
+  private getBlinkReferenceMap(): Map2DDescriptor | null {
+    if (this.referenceMap) return this.referenceMap;
+    if (!this.currentMap) return null;
+    const st = store.get();
     const snap = this.syncCtrl.getSnapshot();
-    this.titleEl.textContent = this.currentMap.label;
+    const altAxis: Map2DAxisId = snap.axis === 'xy' ? 'xz' : 'xy';
+    const key = `${st.activeObject.id}:${snap.field}:${altAxis}`;
+    if (!this.fallbackBlinkRefMap || this.fallbackBlinkRefMap.key !== key) {
+      this.fallbackBlinkRefMap = {
+        key,
+        map: buildHaloProjectionMap(st.activeObject, snap.field, altAxis),
+      };
+    }
+    return this.fallbackBlinkRefMap.map;
+  }
+
+  private getDisplayMap(): Map2DDescriptor | null {
+    if (this.blinkFrameIdx === 1 && this.inspector?.isBlinking()) {
+      return this.getBlinkReferenceMap() ?? this.currentMap;
+    }
+    return this.currentMap;
+  }
+
+  private updateHeaderMeta(): void {
+    const desc = this.getDisplayMap();
+    if (!desc) return;
+    const snap = this.syncCtrl.getSnapshot();
+    this.titleEl.textContent = desc.label;
     const sourceBadge =
       snap.dataSource === 'local-fits'
         ? `FITS: ${snap.loadedFitsPath ?? 'local'}`
@@ -1636,11 +1675,11 @@ export class FitsWorkspace {
               : 'Procedural Projection';
     const metaParts = [
       sourceBadge,
-      `${this.currentMap.width} x ${this.currentMap.height}`,
-      this.currentMap.unit,
+      `${desc.width} x ${desc.height}`,
+      desc.unit,
     ];
-    if (this.currentMap.raDeg !== undefined && this.currentMap.decDeg !== undefined) {
-      metaParts.push(`RA ${this.currentMap.raDeg.toFixed(2)} deg Dec ${this.currentMap.decDeg.toFixed(2)} deg`);
+    if (desc.raDeg !== undefined && desc.decDeg !== undefined) {
+      metaParts.push(`RA ${desc.raDeg.toFixed(2)} deg Dec ${desc.decDeg.toFixed(2)} deg`);
     }
     this.metaEl.textContent = metaParts.join(' | ');
   }
@@ -1649,7 +1688,8 @@ export class FitsWorkspace {
     const pad = 20;
     const availW = Math.max(32, w - pad * 2);
     const availH = Math.max(32, h - pad * 2);
-    const aspect = this.currentMap ? this.currentMap.width / Math.max(1, this.currentMap.height) : 1;
+    const desc = this.getDisplayMap();
+    const aspect = desc ? desc.width / Math.max(1, desc.height) : 1;
     let rw = availW;
     let rh = rw / aspect;
     if (rh > availH) {
@@ -1801,7 +1841,7 @@ export class FitsWorkspace {
   }
 
   redrawCanvas(): void {
-    const desc = this.currentMap;
+    const desc = this.getDisplayMap();
     if (!desc) return;
     const rect = this.canvasEl.getBoundingClientRect();
     const cssW = Math.max(200, Math.floor(rect.width));

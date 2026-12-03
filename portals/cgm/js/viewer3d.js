@@ -753,7 +753,7 @@ async function create(app, opts = {}) {
       <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tip="Look down the disk normal (F)">Face-on</button><button type="button" class="v3c-btn" data-p="edge-on" data-tip="Look at the disk from its side (E)">Edge-on</button>
         <button type="button" class="v3c-btn" data-p="sightline" data-tip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tip="Default camera view (R)">Reset</button></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tip="Axis the orbit turns around"><option value="auto">auto</option><option value="spin">rotation axis</option><option value="major">major axis</option><option value="minor">minor axis</option></select></div>
-      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="1" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
+      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
       <div class="v3c-row v3c-proj-row" id="v3-proj-row"><span class="lab">camera</span><div class="v3c-proj-btns"><button type="button" class="v3c-btn" id="v3-proj-persp" data-v3d-proj="persp" aria-pressed="true" data-tip="Perspective camera projection">Persp</button><button type="button" class="v3c-btn" id="v3-proj-ortho" data-v3d-proj="ortho" aria-pressed="false" data-tip="Zero-parallax orthographic camera projection">Ortho</button></div></div>
       <div class="v3c-row" id="v3-fov-row"><label for="v3-fov">FOV</label><input id="v3-fov" data-v3d-fov type="range" min="15" max="90" step="1" value="${FOV}" data-tip="Perspective vertical field of view (15 to 90 degrees)"><output id="v3-fov-o" for="v3-fov">${FOV}°</output></div>
       <div class="v3c-row" id="v3-depth-near-row"><label for="v3-depth-near">near</label><input id="v3-depth-near" data-v3d-depth-near type="range" min="0" max="0.99" step="0.01" value="0" data-tip="Near depth-slab clip fraction along ray (0% to 99%)"><output id="v3-depth-near-o" for="v3-depth-near">0%</output></div>
@@ -830,7 +830,16 @@ async function create(app, opts = {}) {
      stays sharp; desktop allows native HiDPI up to 2.0 (phones 1.0) so embedded zoom:1 viewports match full Retina crispness */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   let prCap = Infinity;
-  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
+  let adaptiveDprCap = null;
+  let adaptiveInteractiveDprCap = null;
+  let adaptiveSpvCap = null;
+  let adaptiveInteractiveSpvCap = null;
+  let adaptiveTargetFps = 60;
+  let adaptiveQualitySnapshot = null;
+  const calcPR = () => {
+    const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
+    return adaptiveDprCap !== null ? Math.min(base, adaptiveDprCap) : base;
+  };
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
@@ -1764,6 +1773,8 @@ void main() {
   const onCtxLost = ev => {
     if (disposed) return;
     ev.preventDefault(); ctxLost = true; losses++;
+    if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
     try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
@@ -2181,7 +2192,10 @@ void main() {
   let rq = false, rqId = 0, moving = false, quietT = null, calResizeT = 0, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
-    movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
+    const rawMovePR = Math.min(PR * fsScale, exactPR);
+    movingPR = adaptiveInteractiveDprCap !== null ? Math.min(rawMovePR, adaptiveInteractiveDprCap) : rawMovePR;
+    movingSpv = adaptiveInteractiveSpvCap !== null ? Math.min(r.spv, adaptiveInteractiveSpvCap) : r.spv;
+    movingShade = r.shade;
     if (!benching) useMovingExact = r.exact === 1;
   }
   function stepGov(now) {
@@ -2215,8 +2229,13 @@ void main() {
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
-    const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
-    const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
+    const baseExactSpv = hVis() < 30 ? 2.0 : 1.0;
+    const exactSpv = studioQualitySpv !== null
+      ? studioQualitySpv
+      : (adaptiveSpvCap !== null ? Math.min(baseExactSpv, adaptiveSpvCap) : baseExactSpv);
+    const moveSpv = studioQualitySpv !== null
+      ? Math.min(movingSpv, studioQualitySpv)
+      : (adaptiveInteractiveSpvCap !== null ? Math.min(movingSpv, adaptiveInteractiveSpvCap) : movingSpv);
     const priorBound = hasPriorBound();
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && !priorBound && (exact || useMovingExact) ? 1 : 0;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
@@ -2312,7 +2331,12 @@ void main() {
     if (selId) select(selId, true); if (manifest && species) { bindAll(); clearTimeout(endT); endT = setTimeout(() => { if (!disposed && manifest && species) { ensure().catch(() => {}); bindAll(); } }, 140); } } });
 
   /* moving-frame path (design §5.5): exact samples while moving if they reach 30 fps, else the hardware path */
-  let calPoll = 0;
+  let calPoll = 0, calQueries = [];
+  function clearCalQueries() {
+    const g = renderer.getContext?.();
+    if (g && calQueries.length) { for (const qy of calQueries) g.deleteQuery(qy); }
+    calQueries = [];
+  }
   function timeFrames(n, exact, movingExact) {
     const gl = renderer.getContext(), px = new Uint8Array(4), ts = [], keep = useMovingExact; useMovingExact = movingExact;
     for (let i = 0; i < n; i++) { const off = camera.position.clone().sub(controls.target).applyAxisAngle(camera.up, 2 * Math.PI / Math.max(n, 12));
@@ -2336,6 +2360,7 @@ void main() {
     const bufPx = (stage.clientWidth || 600) * (stage.clientHeight || 400) * PR * PR, pr0 = exactPR;
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : "") + `|px${Math.round(bufPx / 2e5)}`; if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
+    clearCalQueries();
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
     const p0 = camera.position.clone();
     if (tq && gl.createQuery) {
@@ -2363,8 +2388,9 @@ void main() {
       applyCalibration(median(mCpu), bufPx > CAL_EXACT_PX ? median(eCpu) : NaN, pr0, bufPx);
       draw(true);
       const allQ = [...mQueries, ...eQueries], tStart = performance.now();
+      calQueries = allQ;
       const poll = () => {
-        calPoll = 0; if (ctxLost || calibrated !== sig) { allQ.forEach(qy => gl.deleteQuery(qy)); return; }
+        calPoll = 0; if (disposed || ctxLost || calibrated !== sig) { clearCalQueries(); return; }
         const ready = allQ.every(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT_AVAILABLE));
         if (!ready && performance.now() - tStart < 500) { calPoll = requestAnimationFrame(poll); return; }
         const dis = gl.getParameter(tq.GPU_DISJOINT_EXT);
@@ -2373,7 +2399,7 @@ void main() {
           const te = eQueries.length ? median(eQueries.map(qy => gl.getQueryParameter(qy, gl.QUERY_RESULT) / 1e6)) : NaN;
           if (tm > 0) { applyCalibration(tm, te, pr0, bufPx); if (!moving && !spinRaf) draw(true); }
         }
-        allQ.forEach(qy => gl.deleteQuery(qy));
+        clearCalQueries();
       };
       calPoll = requestAnimationFrame(poll);
       return;
@@ -2794,6 +2820,7 @@ void main() {
     const next = (m === "ortho" || m === "orthographic") ? "ortho" : "persp";
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     if (next !== projMode) {
+      anim++;
       const hv = hVis();
       if (next === "ortho") {
         orthoCam.position.copy(perspCam.position); orthoCam.up.copy(perspCam.up).normalize();
@@ -2876,7 +2903,7 @@ void main() {
   q("#v3-pivot").addEventListener("click", () => { recentre(); canvas.focus({preventScroll: true}); });
   q("#v3-orbit").addEventListener("click", () => { sfx(fullOrbit ? "pause" : "play"); setOrbit(!fullOrbit); });
   q("#v3-orbit-axis").addEventListener("change", ev => { orbitAxis = ["auto", "spin", "major", "minor"].includes(ev.target.value) ? ev.target.value : "auto"; orbitAxisNow = null; orbitTip(); });
-  q("#v3-orbit-speed").addEventListener("input", ev => { orbitDeg = Math.max(1, Math.min(45, +ev.target.value || 20)); q("#v3-orbit-speed-o").textContent = orbitDeg + "°/s"; });
+  q("#v3-orbit-speed").addEventListener("input", ev => { const raw = Number(ev.target.value), mag = Math.max(0, Math.min(45, Number.isFinite(raw) ? raw : 20)); orbitDeg = orbitDeg < 0 ? -mag : mag; q("#v3-orbit-speed-o").textContent = Math.round(mag) + "°/s"; });
   /* owner 2026-11-14: zooming, panning or turning the view no longer stops the orbit; only the stop button (or O) does */
   q("#v3-pv-gal").addEventListener("click", recentre);
   q("#v3-pv-ray").addEventListener("click", pivotToRay);
@@ -2945,6 +2972,7 @@ void main() {
   async function applySceneSnapshot(snap = {}) {
     if (!snap || typeof snap !== "object") return false;
     if (snap.species && canShow(snap.species)) await setSpecies(snap.species);
+    if (disposed) return false;
     if (snap.emissionLine && isCloudyLine(snap.emissionLine)) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
@@ -2972,6 +3000,7 @@ void main() {
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
+    anim++;
     if (Array.isArray(snap.pivot) && snap.pivot.length === 3) {
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
@@ -3541,8 +3570,12 @@ void main() {
 
   function setCameraControls(cam = {}) {
     if (Number.isFinite(+cam.orbitSpeed)) {
-      const spd = Math.max(0, Math.min(60, +cam.orbitSpeed));
+      const spd = Math.max(0, Math.min(45, +cam.orbitSpeed));
       orbitDeg = cam.orbitReverse ? -spd : spd;
+      const rounded = Math.round(spd);
+      const spdIn = q("#v3-orbit-speed"), spdOut = q("#v3-orbit-speed-o");
+      if (spdIn) { spdIn.value = String(rounded); fillRanges(); }
+      if (spdOut) spdOut.textContent = rounded + "°/s";
     } else if (typeof cam.orbitReverse === "boolean") {
       orbitDeg = Math.abs(orbitDeg) * (cam.orbitReverse ? -1 : 1);
     }
@@ -3552,7 +3585,7 @@ void main() {
     if (typeof cam.autoOrbit === "boolean") {
       const wantOrbit = cam.autoOrbit || turntableSweepOn;
       if (wantOrbit || cam.explicitOrbit !== false) {
-        setOrbit(wantOrbit);
+        if (wantOrbit !== fullOrbit) setOrbit(wantOrbit);
       }
     } else if (turntableSweepOn && !fullOrbit) {
       setOrbit(true);
@@ -3650,8 +3683,52 @@ void main() {
     render();
   }
 
+  function setAdaptiveQuality(directive) {
+    if (disposed || !directive || typeof directive !== "object") return;
+    const rawDpr = Number(directive.dprScale);
+    if (Number.isFinite(rawDpr) && rawDpr > 0) {
+      adaptiveDprCap = Math.max(0.5, Math.min(2.0, rawDpr));
+    }
+    const rawInteractiveDpr = Number(directive.interactiveDprScale);
+    if (Number.isFinite(rawInteractiveDpr) && rawInteractiveDpr > 0) {
+      const hi = adaptiveDprCap !== null ? adaptiveDprCap : 2.0;
+      adaptiveInteractiveDprCap = Math.max(0.5, Math.min(hi, rawInteractiveDpr));
+    }
+    const rawSteps = Number(directive.raymarchSteps);
+    if (Number.isFinite(rawSteps) && rawSteps > 0) {
+      const clampedSteps = Math.max(24, Math.min(160, Math.round(rawSteps)));
+      adaptiveSpvCap = Math.max(0.25, Math.min(2.0, clampedSteps / 96));
+    }
+    const rawInteractiveSteps = Number(directive.interactiveRaymarchSteps);
+    if (Number.isFinite(rawInteractiveSteps) && rawInteractiveSteps > 0) {
+      const clampedISteps = Math.max(24, Math.min(160, Math.round(rawInteractiveSteps)));
+      const hiSpv = adaptiveSpvCap !== null ? adaptiveSpvCap : 2.0;
+      adaptiveInteractiveSpvCap = Math.max(0.25, Math.min(hiSpv, clampedISteps / 96));
+    }
+    const rawFps = Number(directive.targetFps);
+    if (rawFps === 24 || rawFps === 30 || rawFps === 60) {
+      adaptiveTargetFps = rawFps;
+    }
+    adaptiveQualitySnapshot = {
+      deviceTier: typeof directive.deviceTier === "string" ? directive.deviceTier : null,
+      backend: typeof directive.backend === "string" ? directive.backend : "webgl2",
+      targetFps: adaptiveTargetFps,
+      dprCap: adaptiveDprCap,
+      interactiveDprCap: adaptiveInteractiveDprCap,
+      spvCap: adaptiveSpvCap,
+      interactiveSpvCap: adaptiveInteractiveSpvCap,
+      preserveViewState: true,
+    };
+    PR = calcPR();
+    exactPR = PR;
+    syncMovingRung();
+    setPR(exactPR);
+    render();
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit, compositePostFxToCanvas,
+    setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
     sampleRayVelocityProfile, setSelectedRaySuppressed,
@@ -3665,7 +3742,7 @@ void main() {
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
       document.removeEventListener("pointerdown", onDocClickSave);
-      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0;
+      document.removeEventListener("visibilitychange", spinKick); if (thumbHost && thumbClick) thumbHost.removeEventListener("click", thumbClick); ctlBox.remove(); clearTimeout(quietT); clearTimeout(progT); clearTimeout(liveT); if (accT) cancelAnimationFrame(accT); accT = 0; if (calPoll) cancelAnimationFrame(calPoll); calPoll = 0; clearCalQueries();
       if (fallbackFs) toggleFullscreen(false); else if (fsEl() === el) document.exitFullscreen?.().catch(() => {});
       try { dprMq?.removeEventListener("change", onDpr); } catch { /* ignore */ }
       if (smoothW) { smoothW.terminate(); smoothW = null; for (const [, p] of smoothP) p[1](new Error("viewer disposed")); smoothP.clear(); }
@@ -3755,7 +3832,7 @@ void main() {
   const ORBIT_TIPS = {auto: "Slowly turn the galaxy: tilt it if face-on, else spin it", spin: "Slowly spin the galaxy around its rotation axis",
     major: "Slowly tilt the galaxy around its major axis", minor: "Slowly rock the galaxy around its minor axis"};
   function orbitTip() { const b = q("#v3-orbit"); if (b) b.dataset.tip = fullOrbit ? "Stop the orbit" : ORBIT_TIPS[orbitAxis] || ORBIT_TIPS.auto; }
-  function setOrbit(on) { fullOrbit = !!on; orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
+  function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
   function spinKick() {
@@ -3821,7 +3898,8 @@ void main() {
   }
   function _attachThumb(host, o = {}) {
     if (!host) throw new Error("mountThumb: no host element");
-    if (thumbHost && thumbHost !== host) { if (thumbClick) thumbHost.removeEventListener("click", thumbClick); io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
+    if (thumbHost && thumbClick) { thumbHost.removeEventListener("click", thumbClick); thumbClick = null; }
+    if (thumbHost && thumbHost !== host) { io?.unobserve(thumbHost); if (docked === "thumb") { docked = null; el.remove(); } }
     thumbHost = host; thumbSpin = o.spin !== false; io?.observe(host); el.classList.toggle("v3d-notags", o.tags === false);
     if (typeof o.onOpen === "function") { thumbClick = ev => { ev.preventDefault(); o.onOpen(); }; host.addEventListener("click", thumbClick); }
     if (!docked || (docked === "full" && !onScreen("full") && shown(host))) dock("thumb");
