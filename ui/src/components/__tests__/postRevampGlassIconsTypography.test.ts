@@ -15,7 +15,7 @@ function readComponent(name: string): string {
 describe('w70b post-revamp glass icons, typography, and surface cohesion', () => {
   it('UI-46C-01: SettingsModal uses Prismatic-Glass icons and removes double-framed header box', () => {
     const src = readComponent('SettingsModal.ts');
-    const css = readFileSync(STUDIO_CSS_PATH, 'utf8');
+    const css = readFileSync(resolve(process.cwd(), 'src', 'styles', 'settings-modal.css'), 'utf8');
 
     assert.ok(src.includes("import { renderShellGlassIcon } from '../icons/shellGlassIcons';"));
     assert.ok(src.includes("renderShellGlassIcon('settings-gear'"));
@@ -118,7 +118,7 @@ describe('w70b post-revamp glass icons, typography, and surface cohesion', () =>
 
   it('UI-46C-07: BackgroundActivityDrawer and TerminalDrawer share frosted-glass tokens and --z-drawer layering', () => {
     const bgSrc = readComponent('BackgroundActivityDrawer.ts');
-    const css = readFileSync(STUDIO_CSS_PATH, 'utf8');
+    const css = readFileSync(resolve(process.cwd(), 'src', 'styles', 'terminal-drawer.css'), 'utf8');
 
     const bgRule = bgSrc.match(/\.bg-activity-drawer\s*\{[^}]*\}/)?.[0] ?? '';
     assert.ok(bgRule.includes('background: var(--bg-glass-strong);'));

@@ -291,6 +291,7 @@ struct WorkerSlot {
     role: String,
     kind: WorkerKind,
     workdir: PathBuf,
+    auto_workdir: bool,
     status: WorkerStatus,
     heartbeat_ms: u64,
     created_at_ms: u64,
@@ -578,7 +579,7 @@ impl WorkerRuntimeState {
         // Atomically enforce concurrent-worker admission, stored-slot capacity/eviction,
         // and slot reservation under a single write lock (always locking `slots` before `order`),
         // with zero blocking filesystem I/O inside the lock.
-        {
+        let evicted_auto_dirs = {
             let mut slots = self
                 .inner
                 .slots
@@ -601,13 +602,18 @@ impl WorkerRuntimeState {
             }
 
             // Evict oldest terminal slots when at capacity; reject if none can be evicted.
+            let mut evicted_auto_dirs: Vec<PathBuf> = Vec::new();
             while slots.len() >= MAX_STORED_WORKERS {
                 let evict_idx = order
                     .iter()
                     .position(|id| slots.get(id).is_some_and(|s| s.status.is_terminal()));
                 if let Some(idx) = evict_idx {
                     if let Some(evicted_id) = order.remove(idx) {
-                        slots.remove(&evicted_id);
+                        if let Some(evicted_slot) = slots.remove(&evicted_id) {
+                            if evicted_slot.auto_workdir {
+                                evicted_auto_dirs.push(evicted_slot.workdir);
+                            }
+                        }
                     }
                 } else {
                     return Err((
@@ -619,12 +625,14 @@ impl WorkerRuntimeState {
                 }
             }
 
+            let auto_workdir = explicit_workdir.is_none();
             let slot = WorkerSlot {
                 id: worker_id.clone(),
                 name,
                 role,
                 kind: req.kind,
                 workdir: provisional_workdir,
+                auto_workdir,
                 status: initial_status,
                 heartbeat_ms: now_ms,
                 created_at_ms: now_ms,
@@ -642,12 +650,23 @@ impl WorkerRuntimeState {
 
             slots.insert(worker_id.clone(), slot);
             order.push_back(worker_id.clone());
-        }
+            evicted_auto_dirs
+        };
 
-        // Materialize isolated slot directory (if needed) and scan initial artifacts outside locks.
+        // Materialize isolated slot directory (if needed), prune evicted auto-created slot
+        // directories, and scan initial artifacts outside locks.
         let rt_for_fs = self.clone();
         let wid_for_fs = worker_id.clone();
         let fs_res = tokio::task::spawn_blocking(move || {
+            if !evicted_auto_dirs.is_empty() {
+                if let Ok(slots_root_canon) = std::fs::canonicalize(&rt_for_fs.inner.slots_root) {
+                    for dir in evicted_auto_dirs {
+                        if dir != slots_root_canon && dir.starts_with(&slots_root_canon) {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        }
+                    }
+                }
+            }
             let workdir = match explicit_workdir {
                 Some(dir) => dir,
                 None => rt_for_fs
@@ -2249,12 +2268,33 @@ pub async fn workers_list_handler(State(state): State<AppState>) -> Response {
     (StatusCode::OK, Json(payload)).into_response()
 }
 
+/// Enforce execution policy on `POST /api/workers/spawn` so `CGS_AUTH_TOKEN` remote workers
+/// cannot bypass `CGS_ALLOW_LOCAL_PYTHON=1` or `CGS_ENABLE_LOCAL_TERMINAL=1` opt-in gates.
+fn enforce_worker_spawn_policy(state: &AppState, req: &SpawnWorkerRequest) -> Result<(), Response> {
+    enforce_worker_access(state)?;
+    match req.kind {
+        WorkerKind::PythonScience => {
+            let (allowed, reason) = state.notebook.execution_policy();
+            if !allowed {
+                return Err(error_response(StatusCode::FORBIDDEN, reason));
+            }
+        }
+        WorkerKind::CliAgent | WorkerKind::SlurmJob => {
+            let bind_addr = state.notebook.bind_addr();
+            if let Err(reason) = state.terminal.execution_policy(&bind_addr) {
+                return Err(error_response(StatusCode::FORBIDDEN, reason));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/workers/spawn`
 pub async fn workers_spawn_handler(
     State(state): State<AppState>,
     Json(req): Json<SpawnWorkerRequest>,
 ) -> Response {
-    if let Err(resp) = enforce_worker_access(&state) {
+    if let Err(resp) = enforce_worker_spawn_policy(&state, &req) {
         return resp;
     }
     match state.worker_runtime.spawn_worker(req).await {
@@ -2903,6 +2943,284 @@ mod tests {
             group_gone,
             "entire process group {pgid} (including SIGTERM-ignoring descendant) must be terminated"
         );
+    }
+
+    #[tokio::test]
+    async fn test_audit53b01_spawn_enforces_execution_policy_on_token_protected_remote_worker() {
+        let dir = crate::test_temp::unique_test_dir("cgs-worker-policy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = crate::AppState::new(dir.join("ui"), dir.join("cache"));
+        state.auth_token = Some("test-remote-token".to_string());
+        state.notebook = state.notebook.with_token_protected(true);
+        state.terminal = state.terminal.with_enabled_override(false);
+        let app = crate::build_router(state.clone());
+
+        // PythonScience spawn must be refused (403) on token-protected remote worker without opt-in
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workers/spawn")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-remote-token")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "remote-py",
+                            "role": "analyst",
+                            "kind": "python_science",
+                            "start_idle": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // CliAgent spawn must be refused (403) when terminal opt-in is disabled
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workers/spawn")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-remote-token")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "remote-cli",
+                            "role": "cli",
+                            "kind": "cli_agent",
+                            "launcher": "git",
+                            "args": ["status"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // SlurmJob spawn must be refused (403) when terminal opt-in is disabled
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/workers/spawn")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-remote-token")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "remote-slurm",
+                            "role": "hpc",
+                            "kind": "slurm_job",
+                            "launcher": "squeue"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit53b02_blocks_attached_git_flags_and_unsafe_sbatch_flags() {
+        let (_rt, dir) = make_test_runtime();
+        let script = dir.join("job.sbatch");
+        std::fs::write(&script, "#!/bin/bash\necho ok\n").unwrap();
+        let roots = vec![std::fs::canonicalize(&dir).unwrap()];
+
+        // Attached git config / directory-override flags must all be rejected
+        for bad_args in [
+            vec!["-ccore.sshCommand=sh", "status"],
+            vec!["-C/etc", "status"],
+            vec!["-C", "/etc", "status"],
+            vec!["--config-env=core.sshCommand=X", "status"],
+            vec!["--git-dir=/tmp/evil", "status"],
+            vec!["--work-tree=/etc", "status"],
+            vec!["--template=/tmp/hooks", "init"],
+        ] {
+            let req = SpawnWorkerRequest {
+                name: "git-bypass".into(),
+                role: "cli".into(),
+                kind: WorkerKind::CliAgent,
+                workdir: None,
+                launcher: Some("git".into()),
+                module: None,
+                script_path: None,
+                args: bad_args.into_iter().map(String::from).collect(),
+                start_idle: false,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            };
+            assert!(
+                validate_launch_spec(&req, &roots).is_err(),
+                "must reject git args {:?}",
+                req.args
+            );
+        }
+
+        // Unsafe sbatch flags must be rejected
+        for bad_args in [
+            vec!["--wrap=id"],
+            vec!["--wrap", "id"],
+            vec!["--prolog=/tmp/evil.sh"],
+            vec!["--epilog=/tmp/evil.sh"],
+            vec!["--output=/etc/cron.d/pwn"],
+            vec!["-o", "/tmp/out"],
+            vec!["--error=/tmp/err"],
+            vec!["--chdir=/etc"],
+            vec!["--export=ALL"],
+        ] {
+            let req = SpawnWorkerRequest {
+                name: "sbatch-bad".into(),
+                role: "hpc".into(),
+                kind: WorkerKind::SlurmJob,
+                workdir: None,
+                launcher: Some("sbatch".into()),
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: bad_args.into_iter().map(String::from).collect(),
+                start_idle: false,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            };
+            assert!(
+                validate_launch_spec(&req, &roots).is_err(),
+                "must reject sbatch args {:?}",
+                req.args
+            );
+        }
+
+        // Safe allowlisted sbatch resource flags succeed
+        let good_sbatch = SpawnWorkerRequest {
+            name: "sbatch-good".into(),
+            role: "hpc".into(),
+            kind: WorkerKind::SlurmJob,
+            workdir: None,
+            launcher: Some("sbatch".into()),
+            module: None,
+            script_path: Some(script.to_string_lossy().to_string()),
+            args: vec![
+                "--partition=general".into(),
+                "-c".into(),
+                "4".into(),
+                "--mem=16G".into(),
+                "--time".into(),
+                "01:00:00".into(),
+                "--parsable".into(),
+            ],
+            start_idle: false,
+            timeout_secs: None,
+            stall_threshold_ms: None,
+        };
+        assert!(validate_launch_spec(&good_sbatch, &roots).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_audit53b08_evicted_auto_slot_dir_is_cleaned_up_while_explicit_workdir_preserved() {
+        let (rt, dir) = make_test_runtime();
+        let explicit_dir = dir.join("user-explicit");
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+
+        // Slot 0: auto-created slot directory (workdir: None)
+        let first_auto = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "auto-0".into(),
+                role: "slot".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: None,
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+        let auto_path = PathBuf::from(&first_auto.workdir);
+        assert!(auto_path.is_dir());
+
+        // Slot 1: explicit user workdir
+        let second_explicit = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "explicit-1".into(),
+                role: "slot".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(explicit_dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+
+        // Fill remaining capacity
+        for i in 2..MAX_STORED_WORKERS {
+            rt.spawn_worker(SpawnWorkerRequest {
+                name: format!("idle-{i}"),
+                role: "slot".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(explicit_dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Mark both first slots terminal and trigger two evictions
+        rt.kill_worker(&first_auto.id).unwrap();
+        rt.kill_worker(&second_explicit.id).unwrap();
+
+        for i in 0..2 {
+            rt.spawn_worker(SpawnWorkerRequest {
+                name: format!("evictor-{i}"),
+                role: "slot".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(explicit_dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        assert!(
+            !auto_path.exists(),
+            "evicted auto-created worker slot dir must be removed from disk"
+        );
+        assert!(
+            explicit_dir.is_dir(),
+            "user-specified explicit workdir must never be removed on eviction"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

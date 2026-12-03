@@ -5,6 +5,9 @@ import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export interface SmartPhotometryInput {
   band: string;
   flux_ujy: number;
@@ -270,7 +273,22 @@ function formatPow10Unicode(exp: number): string {
 }
 
 export class SmartToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly cb: SmartToolkitModalCallbacks;
   private overlay: HTMLDivElement | null = null;
   private dialog: HTMLDivElement | null = null;
@@ -310,6 +328,7 @@ export class SmartToolkitModal {
     this.isOpenState = true;
     this.overlay.classList.toggle('sm-tk-popout', this.isPopout);
     this.overlay.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.overlay.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.attachResizeObservers();
@@ -321,9 +340,12 @@ export class SmartToolkitModal {
     }
     const closeBtn = this.dialog?.querySelector<HTMLButtonElement>('[data-action="close"]');
     closeBtn?.focus();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this.abortPendingRequests();
@@ -340,6 +362,8 @@ export class SmartToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.abortPendingRequests();
     this.detachResizeObservers();
     if (this.keydownHandler) {
@@ -717,6 +741,7 @@ export class SmartToolkitModal {
 
     this.keydownHandler = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && this.isOpenState && !this.isPopout) {
+        consumeEscapeEvent(e);
         this.close();
       }
     };

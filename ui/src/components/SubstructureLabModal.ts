@@ -402,7 +402,7 @@ export class SubstructureLabModal {
           <div class="sub-header-left">
             <span class="sub-header-icon">${iconSvg('morph-web', 15)}</span>
             <h2 id="cgs-substructure-title" class="sub-title">Substructure &amp; Satellites Lab</h2>
-            <span class="sub-status mono" data-slot="sub-status">Ready</span>
+            <span class="sub-status mono" data-slot="sub-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="sub-header-controls">

@@ -6,6 +6,9 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -466,7 +469,22 @@ function ensureVpfitStyles(): void {
 }
 
 export class VpfitToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: VpfitToolkitModalOptions;
   private openState = false;
   private presetId = 'cos_halos_cgm';
@@ -493,6 +511,7 @@ export class VpfitToolkitModal {
       e.key === 'Escape' &&
       !this.el.classList.contains('vpfit-popout')
     ) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -597,7 +616,7 @@ export class VpfitToolkitModal {
                   <tbody data-vpfit-comp-tbody></tbody>
                 </table>
               </div>
-              <div class="vpfit-status-err" data-vpfit-error hidden></div>
+              <div class="vpfit-status-err" data-vpfit-error hidden role="status" aria-live="polite"></div>
             </section>
           </div>
 
@@ -792,6 +811,7 @@ export class VpfitToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.toggle('vpfit-popout', Boolean(opts?.popout));
     this.el.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.handleKeyDown);
@@ -818,9 +838,12 @@ export class VpfitToolkitModal {
     } else {
       this.drawPlot();
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.openState) return;
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -847,6 +870,8 @@ export class VpfitToolkitModal {
   }
 
   dispose(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.fetchSeq += 1;

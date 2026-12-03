@@ -1,3 +1,4 @@
+import '../styles/settings-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { API_BASE, syncServerCacheQuota } from '../api/client';
@@ -67,6 +68,8 @@ import { SHORTCUT_GROUPS } from './ShortcutsModal';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type SettingsCategoryId =
   | 'appearance'
   | 'rendering'
@@ -370,6 +373,20 @@ function renderShortcutTableRows(): string {
 }
 
 export class SettingsModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLDivElement;
   private openState = false;
@@ -443,9 +460,11 @@ export class SettingsModal {
         void this.refreshBackendsStatus(false);
       }
     }
+      this._bindRovingTablists();
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -1800,6 +1819,7 @@ export class SettingsModal {
 
     this.el.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.openState) {
+      consumeEscapeEvent(e);
         if (this.searchQuery.trim().length > 0) {
           e.preventDefault();
           e.stopPropagation();
@@ -3488,6 +3508,7 @@ export class SettingsModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     if (this.backendModeAborts) {
       for (const ctrl of this.backendModeAborts.values()) {

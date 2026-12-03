@@ -8,6 +8,8 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type PyigmCddfModel = 'prochaska2014' | 'inoue2014' | 'double_power_law';
 export type PyigmGalaxyPopulation = 'star_forming' | 'quiescent' | 'all';
 
@@ -540,7 +542,22 @@ function ensureStyles(): void {
 }
 
 export class PyigmToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly overlay: HTMLDivElement;
   private readonly opts: PyigmToolkitModalOptions;
   private req: PyigmToolkitRequest = defaultPyigmRequest();
@@ -843,6 +860,7 @@ export class PyigmToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.overlay.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.overlay.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.onKeyDown);
     uisfx.play('popover-open');
@@ -851,9 +869,12 @@ export class PyigmToolkitModal {
     void this.runCalculation();
     const closeBtn = this.overlay.querySelector<HTMLElement>('[data-action="close"]');
     closeBtn?.focus();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
     this.overlay.classList.remove('open');
@@ -868,6 +889,8 @@ export class PyigmToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     document.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();

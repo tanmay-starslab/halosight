@@ -9,6 +9,9 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { formatFinite } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
@@ -654,7 +657,22 @@ function ensureStyles(): void {
 }
 
 export class PynbodyToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: PynbodyToolkitModalOptions;
   private backdrop: HTMLElement | null = null;
   private isOpen = false;
@@ -672,6 +690,7 @@ export class PynbodyToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly keydownHandler = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.isOpen && e.key === 'Escape' && !this.isPopout) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -698,6 +717,7 @@ export class PynbodyToolkitModal {
     this.isPopout = Boolean(options?.popout);
     this.isOpen = true;
     this.backdrop?.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop?.classList.toggle('popout', this.isPopout);
     this.backdrop?.setAttribute('aria-hidden', 'false');
     document.addEventListener('keydown', this.keydownHandler);
@@ -726,9 +746,12 @@ export class PynbodyToolkitModal {
     }
     void this.fetchBridgeStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
     this.pendingPresetId = null;
@@ -753,6 +776,8 @@ export class PynbodyToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     document.removeEventListener('keydown', this.keydownHandler);
     this.el.remove();

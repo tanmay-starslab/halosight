@@ -280,6 +280,7 @@ impl UpstreamRunnerState {
             ));
         }
         jobs.insert(job_id.clone(), record);
+        let mut evicted_ids: Vec<String> = Vec::new();
         if let Ok(mut order) = self.job_order.lock() {
             order.push_back(job_id);
             while order.len() > MAX_STORED_UPSTREAM_JOBS {
@@ -290,9 +291,24 @@ impl UpstreamRunnerState {
                 if let Some(idx) = evict_idx {
                     if let Some(evicted_id) = order.remove(idx) {
                         jobs.remove(&evicted_id);
+                        evicted_ids.push(evicted_id);
                     }
                 } else {
                     break;
+                }
+            }
+        }
+        drop(jobs);
+        // Best-effort disk cleanup for auto-created artifact directories of evicted terminal jobs.
+        if !evicted_ids.is_empty() {
+            if let Ok(root_canon) = std::fs::canonicalize(&self.artifacts_root) {
+                for evicted_id in evicted_ids {
+                    let candidate = self.artifacts_root.join(&evicted_id);
+                    if let Ok(cand_canon) = std::fs::canonicalize(&candidate) {
+                        if cand_canon != root_canon && cand_canon.starts_with(&root_canon) {
+                            let _ = std::fs::remove_dir_all(&cand_canon);
+                        }
+                    }
                 }
             }
         }
@@ -1352,6 +1368,7 @@ async fn execute_upstream_job(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1366,6 +1383,7 @@ async fn execute_upstream_job(
             return;
         }
     };
+    let mut pg_guard = security::ChildProcessGroupGuard::new(child.id());
 
     let stdout_handle = child.stdout.take().map(|out| {
         let r = runner.clone();
@@ -1381,14 +1399,21 @@ async fn execute_upstream_job(
     let wait_outcome = tokio::select! {
         biased;
         _ = wait_for_cancel(&cancel_requested, &cancel_notify) => {
-            kill_child_process_group(&mut child).await;
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pg_guard.disarm();
             Err((UpstreamJobStatus::Cancelled, "Job cancelled by user".to_string()))
         }
         _ = tokio::time::sleep(timeout) => {
-            kill_child_process_group(&mut child).await;
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            pg_guard.disarm();
             Err((UpstreamJobStatus::Failed, format!("Job exceeded {}s timeout", timeout.as_secs())))
         }
         status_res = child.wait() => {
+            pg_guard.disarm();
             match status_res {
                 Ok(status) => Ok(status),
                 Err(e) => Err((UpstreamJobStatus::Failed, format!("Failed waiting on child process: {e}"))),
@@ -2524,6 +2549,66 @@ else:
             .expect("confined input path and relative output path should pass");
         assert_eq!(ok_kwargs["output_file"], "spectrum.fits");
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_audit53b08_evicted_terminal_upstream_job_removes_artifact_dir() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-upstream-evict");
+        let artifacts_root = tmp.join("upstream_jobs");
+        std::fs::create_dir_all(&artifacts_root).unwrap();
+        let runner = UpstreamRunnerState::new(tmp.clone());
+
+        let first_id = "upjob-evict-0".to_string();
+        let first_dir = artifacts_root.join(&first_id);
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::write(first_dir.join("out.fits"), b"dummy").unwrap();
+
+        let make_rec = |id: String| UpstreamJobRecord {
+            job_id: id,
+            module: "yt".to_string(),
+            method: "load".to_string(),
+            status: UpstreamJobStatus::Succeeded,
+            progress: 1.0,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            started_instant: Instant::now(),
+            final_elapsed_ms: Some(10),
+            exit_code: Some(0),
+            error: None,
+            dataset_path: None,
+            artifacts: Vec::new(),
+            created_at_ms: 1,
+            finished_at_ms: Some(2),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+        };
+
+        runner.try_insert_job(make_rec(first_id.clone())).unwrap();
+        assert!(first_dir.is_dir());
+
+        // Fill past MAX_STORED_UPSTREAM_JOBS to trigger eviction of `first_id`
+        for i in 1..=MAX_STORED_UPSTREAM_JOBS {
+            let id = format!("upjob-evict-{i}");
+            let dir = artifacts_root.join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            runner.try_insert_job(make_rec(id)).unwrap();
+        }
+
+        assert!(
+            runner.get_job(&first_id).is_none(),
+            "evicted job must be removed from memory"
+        );
+        assert!(
+            !first_dir.exists(),
+            "evicted terminal job artifact directory must be pruned from disk"
+        );
+        assert!(
+            artifacts_root
+                .join(format!("upjob-evict-{MAX_STORED_UPSTREAM_JOBS}"))
+                .is_dir(),
+            "newest job artifact directory must remain on disk"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

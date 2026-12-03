@@ -1,4 +1,7 @@
+import '../styles/terminal-drawer.css';
 import { API_BASE } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { settingsStore, type StudioSettings } from '../state/settingsStore';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
@@ -383,8 +386,7 @@ export class TerminalDrawer {
 
     this.el.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
+        consumeEscapeEvent(ev);
         this.close();
       }
     });
@@ -720,6 +722,8 @@ export class TerminalDrawer {
     }
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   open(): void {
     if (!this.openState) {
       const active = document.activeElement;
@@ -728,6 +732,7 @@ export class TerminalDrawer {
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('is-open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     uisfx.play('click');
     void this.refreshStatus().then(() => {
       if (this.openState) {
@@ -742,6 +747,7 @@ export class TerminalDrawer {
 
   close(): void {
     if (!this.openState) return;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('is-open');
     this.el.hidden = true;
@@ -784,6 +790,7 @@ export class TerminalDrawer {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.destroyed = true;
     this.savingEntryIds.clear();
     this.unsubSettings?.();

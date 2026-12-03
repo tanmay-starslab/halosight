@@ -194,7 +194,7 @@ export class CamelsSuiteModal {
           <div class="lss-header-left">
             <span class="lss-header-icon" aria-hidden="true">${iconSvg('compare', 14)}</span>
             <h2 class="lss-title">CAMELS Feedback Suite</h2>
-            <span class="lss-status mono" data-slot="status">Ready</span>
+            <span class="lss-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="lss-header-controls">
             <label class="lss-select-wrap">

@@ -789,6 +789,19 @@ def run_upstream(
     allowed_roots = _parse_allowed_roots()
     out_path_obj = Path(output_dir).resolve() if output_dir else None
     kwargs = _confine_kwarg_value(None, kwargs, allowed_roots, out_path_obj)
+    if dataset_path is not None:
+        if not isinstance(dataset_path, str):
+            raise ValidationError("dataset_path must be a string", code="path_not_confined")
+        ds_trimmed = dataset_path.strip()
+        if ds_trimmed.startswith("-"):
+            raise ValidationError(
+                "Invalid dataset_path: leading '-' is not permitted",
+                code="path_not_confined",
+            )
+        if ds_trimmed:
+            dataset_path = _confine_kwarg_value("dataset_path", ds_trimmed, allowed_roots, out_path_obj)
+        else:
+            dataset_path = None
 
     spec = importlib.util.find_spec(root_pkg)
     if spec is None:
@@ -863,11 +876,11 @@ def run_upstream(
 
     if out_path_obj is not None:
         result_file = out_path_obj / "result.json"
-        encoded = json.dumps(payload, indent=2, default=str)
+        encoded = json.dumps(payload, indent=2, default=str, allow_nan=False)
         if len(encoded.encode("utf-8")) > MAX_RESULT_JSON_BYTES:
             payload["result"] = repr(result)[:1024]
             payload["result_truncated"] = True
-            encoded = json.dumps(payload, indent=2, default=str)
+            encoded = json.dumps(payload, indent=2, default=str, allow_nan=False)
         result_file.write_text(encoded, encoding="utf-8")
         payload["result_artifact"] = str(result_file)
 
@@ -911,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
                 "toolkit_count": len(set(UPSTREAM_MODULE_TO_TOOLKIT.values())),
                 "modules": sorted(ALLOWED_UPSTREAM_MODULES),
             }
-            print(json.dumps(payload))
+            print(json.dumps(payload, allow_nan=False))
             return 0
 
         if not args.module:
@@ -923,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
                 symbol=args.symbol,
                 max_symbols=args.max_symbols,
             )
-            print(json.dumps(payload))
+            print(json.dumps(payload, allow_nan=False))
             return 0
 
         if args.mode == "run":
@@ -937,13 +950,13 @@ def main(argv: list[str] | None = None) -> int:
                 dataset_path=args.dataset_path,
                 output_dir=args.output_dir,
             )
-            print(json.dumps(payload))
+            print(json.dumps(payload, allow_nan=False))
             return 0
 
         raise ValidationError(f"Unknown mode: {args.mode}")
     except ValidationError as exc:
         print(
-            json.dumps({"ok": False, "error": str(exc), "code": exc.code}),
+            json.dumps({"ok": False, "error": str(exc), "code": exc.code}, allow_nan=False),
             file=sys.stderr,
         )
         return 2
@@ -955,7 +968,8 @@ def main(argv: list[str] | None = None) -> int:
                     "error": f"{type(exc).__name__}: {exc}",
                     "code": "execution_error",
                     "traceback": traceback.format_exc(limit=8),
-                }
+                },
+                allow_nan=False,
             ),
             file=sys.stderr,
         )

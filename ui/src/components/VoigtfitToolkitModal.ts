@@ -8,6 +8,8 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type VoigtfitLsfMode = 'gaussian' | 'cos_g130m_lp4' | 'cos_g160m_lp4';
 
 export interface VoigtfitComponentInput {
@@ -752,7 +754,22 @@ function ensureStyles(): void {
 }
 
 export class VoigtfitToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private opts: VoigtfitToolkitModalOptions;
   private isOpen = false;
   private isPopout = false;
@@ -783,6 +800,7 @@ export class VoigtfitToolkitModal {
     this.isPopout = Boolean(opts?.popout);
     this.el.classList.toggle('popout', this.isPopout);
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.style.display = 'flex';
     this.isOpen = true;
     uisfx.play('popover-open');
@@ -790,9 +808,12 @@ export class VoigtfitToolkitModal {
     void this.fetchBridgeStatus();
     void this.runFit();
     this.q<HTMLButtonElement>('#vf-tk-close')?.focus();
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
@@ -805,6 +826,8 @@ export class VoigtfitToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.abortPendingRequests();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();

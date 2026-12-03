@@ -9,6 +9,8 @@ import {
   ensureFullCatalogLoaded,
   isFullCatalogLoaded,
 } from '../data/catalog';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { SCIENCE_WORKFLOWS } from '../state/workflowEngine';
@@ -251,6 +253,7 @@ export class CommandPalette {
   private totalMatches = 0;
   private selectedIndex = 0;
   private unsubStore: (() => void) | null = null;
+  private focusTrap: ModalFocusTrap | null = null;
 
   constructor(
     private onCastRay: () => void,
@@ -266,6 +269,7 @@ export class CommandPalette {
       this.el.classList.toggle('open', isOpen);
       this.el.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
       if (isOpen) {
+        (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
         this.input.setAttribute('aria-expanded', 'true');
         this.input.value = '';
         this.selectedIndex = 0;
@@ -280,6 +284,7 @@ export class CommandPalette {
           });
         }
       } else {
+        this.focusTrap?.deactivate();
         this.input.setAttribute('aria-expanded', 'false');
         this.input.removeAttribute('aria-activedescendant');
       }
@@ -300,6 +305,7 @@ export class CommandPalette {
   }
 
   dispose(): void {
+    this.focusTrap?.destroy();
     this.unsubStore?.();
     this.unsubStore = null;
     this.el.remove();
@@ -346,7 +352,7 @@ export class CommandPalette {
     card?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (!store.get().paletteOpen) return;
-        e.preventDefault();
+        consumeEscapeEvent(e);
         e.stopPropagation();
         uisfx.play('popover-close');
         store.patch({ paletteOpen: false });

@@ -4,6 +4,9 @@ import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type GizmoFirePresetId =
   | 'm12i_latte_mw'
   | 'm12f_bursty_z2'
@@ -534,7 +537,22 @@ const FOCUSABLE_SELECTOR = [
 ].join(', ');
 
 export class GizmoFireToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: GizmoFireToolkitModalOptions;
   private overlay: HTMLDivElement | null = null;
   private isOpenFlag = false;
@@ -617,6 +635,7 @@ export class GizmoFireToolkitModal {
 
     if (this.overlay) {
       this.overlay.style.display = 'flex';
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
       this.overlay.setAttribute('aria-hidden', 'false');
     }
     this.isOpenFlag = true;
@@ -624,9 +643,12 @@ export class GizmoFireToolkitModal {
 
     void this.fetchBridgeStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.cancelPendingWork();
     if (this.overlay) {
       this.overlay.style.display = 'none';
@@ -647,6 +669,8 @@ export class GizmoFireToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.cancelPendingWork();
     if (this.resizeHandler) {
       window.removeEventListener('resize', this.resizeHandler);
@@ -1012,6 +1036,7 @@ export class GizmoFireToolkitModal {
     this.keydownHandler = (e: KeyboardEvent) => {
       if (!this.isOpenFlag) return;
       if (!e.defaultPrevented && e.key === 'Escape' && !this.isPopout) {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();

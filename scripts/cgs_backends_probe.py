@@ -801,9 +801,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     payload = probe_all(package_filter=args.package)
     if args.pretty:
-        print(json.dumps(payload, indent=2, sort_keys=False))
+        print(json.dumps(payload, indent=2, sort_keys=False, allow_nan=False))
     else:
-        print(json.dumps(payload, separators=(",", ":")))
+        print(json.dumps(payload, separators=(",", ":"), allow_nan=False))
     return 0
 
 

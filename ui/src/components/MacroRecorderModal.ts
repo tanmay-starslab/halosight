@@ -28,6 +28,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
 
 export interface MacroReplayStepResult {
@@ -859,6 +860,20 @@ function ensureMacroRecorderStyles(): void {
 }
 
 export class MacroRecorderModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
@@ -942,6 +957,7 @@ export class MacroRecorderModal {
       this.el.querySelector<HTMLElement>('.mrm-card')?.focus({ preventScroll: true });
     }
     uisfx.play('popover-open');
+      this._bindRovingTablists();
   }
 
   cancelReplay(reason = 'Replay cancelled'): void {
@@ -965,6 +981,7 @@ export class MacroRecorderModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this.cancelReplay('Replay cancelled (modal closed)');
     this.compileAbortCtrl?.abort();
     this.compileAbortCtrl = null;
@@ -983,6 +1000,7 @@ export class MacroRecorderModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.cancelReplay('Replay cancelled');
     this.compileAbortCtrl?.abort();
     this.compileAbortCtrl = null;
@@ -1121,7 +1139,7 @@ export class MacroRecorderModal {
           </div>
 
           <div class="mrm-footer-group">
-            <span class="mrm-status-msg" data-slot="status">Ready</span>
+            <span class="mrm-status-msg" data-slot="status" role="status" aria-live="polite">Ready</span>
             <button
               type="button"
               class="mrm-btn mrm-btn-primary"
@@ -1447,8 +1465,9 @@ export class MacroRecorderModal {
       if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
 
       if (!valRes.ok || !pyRes.ok || !nbRes.ok) {
-        const errBody = await pyRes.text();
-        throw new Error(errBody || `HTTP ${pyRes.status}`);
+        const failedRes = [valRes, pyRes, nbRes].find((r) => !r.ok) ?? pyRes;
+        const errBody = await failedRes.text();
+        throw new Error(errBody || `HTTP ${failedRes.status}`);
       }
 
       this.validationReport = (await valRes.json()) as ValidationResponse;

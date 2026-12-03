@@ -478,6 +478,7 @@ async fn invoke_rt_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -485,6 +486,7 @@ async fn invoke_rt_worker(
             format!("Failed to spawn upstream RT worker: {e}"),
         )
     })?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     if let Some(payload) = stdin_json {
         if let Some(mut stdin) = child.stdin.take() {
@@ -519,16 +521,22 @@ async fn invoke_rt_worker(
     };
 
     let (status, stdout, out_trunc, stderr) = match tokio::time::timeout(timeout, run_fut).await {
-        Ok(Ok(res)) => res,
+        Ok(Ok(res)) => {
+            pg_guard.disarm();
+            res
+        }
         Ok(Err(e)) => {
+            pg_guard.kill_now();
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Worker I/O error: {e}"),
             ));
         }
         Err(_) => {
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
+            pg_guard.disarm();
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 format!("Upstream RT worker timed out after {}s", timeout.as_secs()),

@@ -1,4 +1,5 @@
 import { toServerAssetUrl } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { store } from '../state/store';
 import type { ScaleId } from '../types';
@@ -322,7 +323,7 @@ export class SpectrumExplainerModal {
       >
         <div class="explainer-header">
           <div class="explainer-title-group">
-            <span class="explainer-beam-badge" aria-hidden="true">
+            <span class="explainer-beam-badge" aria-hidden="true" role="status" aria-live="polite">
               ${iconSvg('explainer', 14)}
             </span>
             <h2 id="cgs-explainer-title" class="explainer-title">How an Absorption Spectrum Is Made</h2>
@@ -556,6 +557,8 @@ export class SpectrumExplainerModal {
     }
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   open(initialCase?: ExplainerCaseId): void {
     const targetCase = normalizeStoryCase(initialCase);
     this.activeCase = targetCase;
@@ -579,6 +582,7 @@ export class SpectrumExplainerModal {
 
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     this.loadStoryIntoFrame(targetCase);
 
     uisfx.play('popover-open');
@@ -605,6 +609,7 @@ export class SpectrumExplainerModal {
     }
 
     this.openState = false;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDownBound, true);
@@ -638,6 +643,7 @@ export class SpectrumExplainerModal {
   }
 
   dispose(): void {
+    this.focusTrap?.destroy();
     document.removeEventListener('keydown', this.onKeyDownBound, true);
     document.removeEventListener('fullscreenchange', this.onFullscreenChangeBound);
     window.removeEventListener('message', this.onWindowMessageBound);

@@ -7,6 +7,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type XspecPresetId = 'seyfert_agn' | 'galaxy_cluster' | 'bh_xrb_soft' | 'obscured_agn';
 export type XspecInstrumentId = 'chandra_acis' | 'xmm_epic' | 'xrism_resolve';
 export type XspecStatisticId = 'cstat' | 'chi2';
@@ -470,6 +472,7 @@ function ensureStylesInjected(): void {
 
 export class XspecToolkitModal {
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly backdrop: HTMLDivElement;
   private readonly options: XspecToolkitModalOptions;
   private readonly resizeObserver: ResizeObserver | null;
@@ -506,6 +509,7 @@ export class XspecToolkitModal {
 
     this.onKeyDown = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && this.openState && e.key === 'Escape') {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -538,6 +542,7 @@ export class XspecToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.backdrop.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .xspec-modal, .xspec-card') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -557,6 +562,7 @@ export class XspecToolkitModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (!this.openState) return;
     this.openState = false;
     this.requestGen += 1;
@@ -575,6 +581,7 @@ export class XspecToolkitModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.openState = false;
     this.requestGen += 1;
     this.runAbortController?.abort();
