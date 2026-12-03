@@ -1344,12 +1344,12 @@ export class SettingsModal {
                       spellcheck="false"
                     />
                     <button type="button" class="mini-pill-btn" data-action="save-tng-key">Save Key</button>
-                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Forget Key</button>
+                    <button type="button" class="mini-pill-btn" data-action="clear-tng-key" hidden>Clear saved key</button>
                   </div>
                   <div class="settings-inline-check">
                     <label class="settings-checkbox-label">
                       <input type="checkbox" data-slot="tng-remember-session" checked />
-                      <span>Remember across sessions (uncheck for tab session only)</span>
+                      <span>Remember key locally (uncheck for tab session only)</span>
                     </label>
                   </div>
                 </div>
