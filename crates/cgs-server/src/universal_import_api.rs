@@ -47,11 +47,11 @@ fn is_extensionless_enzo_param_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    let upper = name.to_ascii_uppercase();
-    let Some(suffix) = upper.strip_prefix("RD").or_else(|| upper.strip_prefix("DD")) else {
-        return false;
-    };
-    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+    let bytes = name.as_bytes();
+    bytes.len() >= 3
+        && (bytes[0].eq_ignore_ascii_case(&b'R') || bytes[0].eq_ignore_ascii_case(&b'D'))
+        && bytes[1].eq_ignore_ascii_case(&b'D')
+        && bytes[2..].iter().all(u8::is_ascii_digit)
 }
 
 /// Strictly validate a user-supplied local dataset path before reading:
@@ -144,16 +144,16 @@ pub(crate) fn validate_import_path_with_roots(
         )));
     }
 
-    let ext = canonical
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !ALLOWED_IMPORT_EXTS.contains(&ext.as_str()) && !is_extensionless_enzo_param_name(&canonical) {
+    let ext = canonical.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if !ALLOWED_IMPORT_EXTS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        && !is_extensionless_enzo_param_name(&canonical)
+    {
         let ext_desc = if ext.is_empty() {
             "(none)".to_string()
         } else {
-            format!(".{ext}")
+            format!(".{}", ext.to_ascii_lowercase())
         };
         return Err(UniversalImportError::InvalidFormat(format!(
             "Unsupported import file extension '{ext_desc}' for '{}'",
@@ -298,7 +298,10 @@ fn resolve_raw_dataset(
 
 /// `GET /api/import/formats`
 pub async fn import_formats_handler() -> Response {
-    Json(import_formats_catalog()).into_response()
+    static CACHED: std::sync::OnceLock<crate::StaticJsonResponse> = std::sync::OnceLock::new();
+    let static_resp =
+        CACHED.get_or_init(|| crate::StaticJsonResponse::from_serializable(&import_formats_catalog()));
+    static_resp.to_json_response()
 }
 
 /// `POST /api/import/inspect`
@@ -335,7 +338,6 @@ pub async fn import_load_handler(
     State(state): State<AppState>,
     Json(req): Json<ImportLoadRequest>,
 ) -> Response {
-    let state_clone = state.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<ImportLoadResponse, UniversalImportError> {
         let (raw, source) = resolve_raw_dataset(
             req.demo_id.as_deref(),
@@ -344,18 +346,18 @@ pub async fn import_load_handler(
             req.content_text.as_deref(),
             req.content_base64.as_deref(),
         )?;
-        let col_names: Vec<String> = raw.columns.keys().cloned().collect();
-        let mapping = req
-            .mapping
-            .unwrap_or_else(|| suggest_schema_mapping(&col_names));
+        let mapping = req.mapping.unwrap_or_else(|| {
+            let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+            suggest_schema_mapping(&col_names)
+        });
         let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
 
         let (mut snapshot, diagnostics) =
             convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
         apply_eeos_unless_grid_code(&mut snapshot);
 
-        let open_resp = state_clone.load_snapshot_blocking(snapshot, source.clone());
-        let snapshot_version = state_clone.current_snapshot_version();
+        let open_resp = state.load_snapshot_blocking(snapshot, source.clone());
+        let snapshot_version = state.current_snapshot_version();
 
         Ok(ImportLoadResponse {
             status: "ok".into(),
@@ -552,9 +554,9 @@ pub async fn columnar_inspect_handler(headers: HeaderMap, body: Bytes) -> Respon
                         .into_response();
                 }
             };
-            (decoded, parsed.sample_rows.unwrap_or(8))
+            (Bytes::from(decoded), parsed.sample_rows.unwrap_or(8))
         } else {
-            (body.to_vec(), 8)
+            (body, 8)
         };
 
     let res = tokio::task::spawn_blocking(move || inspect_columnar_bytes(&raw_bytes, sample_limit))

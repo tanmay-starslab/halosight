@@ -85,14 +85,14 @@ pub fn validate_catalog_path_confined(
     let canonical = crate::security::validate_confined_local_path(raw, allowed_roots, true)?;
 
     if canonical.is_file() {
-        let ext = canonical
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !ALLOWED_CATALOG_EXTS.contains(&ext.as_str()) {
+        let ext = canonical.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !ALLOWED_CATALOG_EXTS
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        {
             return Err(format!(
-                "Unsupported catalog extension '.{ext}'. Supported: .hdf5, .h5, .csv, .tsv"
+                "Unsupported catalog extension '.{}'. Supported: .hdf5, .h5, .csv, .tsv",
+                ext.to_ascii_lowercase()
             ));
         }
     } else if !canonical.is_dir() {
@@ -112,23 +112,17 @@ pub fn validate_catalog_path(raw: &str) -> Result<PathBuf, String> {
 }
 
 fn is_hdf5_path(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("hdf5") | Some("h5")
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("hdf5") || e.eq_ignore_ascii_case("h5"))
 }
 
 fn is_csv_path(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("csv") | Some("tsv") | Some("tab")
-    )
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("csv")
+            || e.eq_ignore_ascii_case("tsv")
+            || e.eq_ignore_ascii_case("tab")
+    })
 }
 
 const CATALOG_BRIDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -151,8 +145,8 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     limit: usize,
 ) -> Result<(Vec<u8>, bool), std::io::Error> {
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
+    let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+    let mut chunk = [0u8; 16384];
     let mut truncated = false;
     loop {
         let n = reader.read(&mut chunk).await?;
@@ -173,13 +167,13 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     Ok((buf, truncated))
 }
 
-async fn run_command_bounded(
+async fn run_command_bounded_bytes(
     program: &str,
     args: &[String],
     timeout: std::time::Duration,
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
-) -> Result<serde_json::Value, String> {
+) -> Result<Vec<u8>, String> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -237,11 +231,25 @@ async fn run_command_bounded(
         ));
     }
 
+    Ok(stdout_bytes)
+}
+
+#[cfg(test)]
+async fn run_command_bounded(
+    program: &str,
+    args: &[String],
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<serde_json::Value, String> {
+    let stdout_bytes =
+        run_command_bounded_bytes(program, args, timeout, max_stdout_bytes, max_stderr_bytes)
+            .await?;
     serde_json::from_slice(&stdout_bytes)
         .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
 }
 
-fn run_catalog_bridge(args: &[String], max_stdout_bytes: usize) -> Result<serde_json::Value, String> {
+fn run_catalog_bridge_bytes(args: &[String], max_stdout_bytes: usize) -> Result<Vec<u8>, String> {
     let bridge = locate_catalog_bridge_script().ok_or_else(|| {
         "Could not locate scripts/tng_catalog_bridge.py; set CGS_CATALOG_BRIDGE".to_string()
     })?;
@@ -249,13 +257,19 @@ fn run_catalog_bridge(args: &[String], max_stdout_bytes: usize) -> Result<serde_
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(bridge.to_string_lossy().into_owned());
     full_args.extend_from_slice(args);
-    tokio::runtime::Handle::current().block_on(run_command_bounded(
+    tokio::runtime::Handle::current().block_on(run_command_bounded_bytes(
         &python,
         &full_args,
         CATALOG_BRIDGE_TIMEOUT,
         max_stdout_bytes,
         MAX_CATALOG_BRIDGE_STDERR_BYTES,
     ))
+}
+
+fn run_catalog_bridge(args: &[String], max_stdout_bytes: usize) -> Result<serde_json::Value, String> {
+    let stdout_bytes = run_catalog_bridge_bytes(args, max_stdout_bytes)?;
+    serde_json::from_slice(&stdout_bytes)
+        .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
 }
 
 fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
@@ -369,7 +383,6 @@ fn inspect_catalog_blocking(
 
     // Directory inspection: scan HDF5 and CSV/TSV catalog files confined to allowed_roots
     let t0 = std::time::Instant::now();
-    let mut entries = Vec::new();
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&canonical)
         .map_err(|e| {
             format!(
@@ -382,6 +395,7 @@ fn inspect_catalog_blocking(
         .filter(|p| p.is_file() && (is_hdf5_path(p) || is_csv_path(p)))
         .collect();
     paths.sort();
+    let mut entries = Vec::with_capacity(paths.len().min(48));
 
     for p in paths.into_iter().take(48) {
         let item = if is_csv_path(&p) {
@@ -430,12 +444,11 @@ fn load_single_hdf5_table(
     group: Option<&str>,
     max_rows: usize,
 ) -> Result<CatalogTable, String> {
-    let mut args = vec![
-        "--extract".to_string(),
-        path.to_string_lossy().into_owned(),
-        "--max-rows".to_string(),
-        max_rows.to_string(),
-    ];
+    let mut args = Vec::with_capacity(8);
+    args.push("--extract".to_string());
+    args.push(path.to_string_lossy().into_owned());
+    args.push("--max-rows".to_string());
+    args.push(max_rows.to_string());
     if let Some(snap) = snapshot {
         args.push("--snapshot".to_string());
         args.push(snap.to_string());
@@ -445,8 +458,11 @@ fn load_single_hdf5_table(
         args.push(grp.to_string());
     }
 
-    let raw_val = run_catalog_bridge(&args, catalog_bridge_stdout_limit_bytes(Some(max_rows)))?;
-    let parsed: BridgeExtractPayload = serde_json::from_value(raw_val).map_err(|e| {
+    // Deserialize directly from raw bridge stdout bytes into BridgeExtractPayload
+    // without building an intermediate serde_json::Value DOM tree.
+    let raw_bytes =
+        run_catalog_bridge_bytes(&args, catalog_bridge_stdout_limit_bytes(Some(max_rows)))?;
+    let parsed: BridgeExtractPayload = serde_json::from_slice(&raw_bytes).map_err(|e| {
         format!(
             "Malformed extract response for '{}': {e}",
             sanitized_file_label(path)
@@ -509,8 +525,9 @@ fn load_catalog_tables_blocking(
     }
 
     let max_rows = req.max_rows.unwrap_or(100_000).clamp(10, 500_000);
-    let mut expanded_files: Vec<PathBuf> = Vec::new();
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let init_cap = req.paths.len().min(MAX_CATALOG_FILES);
+    let mut expanded_files: Vec<PathBuf> = Vec::with_capacity(init_cap);
+    let mut seen_files: HashSet<PathBuf> = HashSet::with_capacity(init_cap);
     for raw in &req.paths {
         let canonical = validate_catalog_path_confined(raw, allowed_roots)?;
         if canonical.is_dir() {
@@ -592,12 +609,11 @@ pub async fn catalog_load_handler(
     State(state): State<AppState>,
     Json(req): Json<CatalogLoadRequest>,
 ) -> Response {
-    let state_clone = state.clone();
     let allowed_roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
     let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
         let new_tables = load_catalog_tables_blocking(&req, &allowed_roots)?;
         let mut combined = if req.append {
-            let existing = state_clone
+            let existing = state
                 .catalog_store
                 .read()
                 .map_err(|_| "Catalog store lock poisoned".to_string())?;
@@ -617,7 +633,7 @@ pub async fn catalog_load_handler(
 
         let joined = JoinedCatalogStore::join_tables(combined, req.join_mode)?;
         let overview = joined.overview();
-        let mut guard = state_clone
+        let mut guard = state
             .catalog_store
             .write()
             .map_err(|_| "Catalog store lock poisoned".to_string())?;
@@ -642,14 +658,18 @@ pub async fn catalog_load_handler(
 }
 
 pub async fn catalog_columns_handler(State(state): State<AppState>) -> Response {
-    match state.catalog_store.read() {
-        Ok(guard) => (StatusCode::OK, Json(guard.overview())).into_response(),
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
-        )
-            .into_response(),
-    }
+    // Drop the RwLock read guard before JSON serialization.
+    let overview = match state.catalog_store.read() {
+        Ok(guard) => guard.overview(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
+    (StatusCode::OK, Json(overview)).into_response()
 }
 
 
@@ -688,18 +708,22 @@ pub async fn catalog_subhalo_dossier_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> Response {
-    match state.catalog_store.read() {
-        Ok(guard) => match guard.get_subhalo_dossier(id) {
-            Some(dossier) => (StatusCode::OK, Json(dossier)).into_response(),
-            None => (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("Subhalo ID {id} not found in joined catalogs") })),
+    // Drop the RwLock read guard before JSON serialization.
+    let dossier_opt = match state.catalog_store.read() {
+        Ok(guard) => guard.get_subhalo_dossier(id),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
             )
-                .into_response(),
-        },
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
+                .into_response();
+        }
+    };
+    match dossier_opt {
+        Some(dossier) => (StatusCode::OK, Json(dossier)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Subhalo ID {id} not found in joined catalogs") })),
         )
             .into_response(),
     }
@@ -707,24 +731,27 @@ pub async fn catalog_subhalo_dossier_handler(
 
 
 pub async fn catalog_clear_handler(State(state): State<AppState>) -> Response {
+    // Drop the exclusive write lock immediately after clearing.
     match state.catalog_store.write() {
         Ok(mut guard) => {
             guard.clear();
-            (
-                StatusCode::OK,
-                Json(CatalogClearResponse {
-                    status: "cleared",
-                    loaded_count: 0,
-                }),
-            )
-                .into_response()
         }
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
-        )
-            .into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
+            )
+                .into_response();
+        }
     }
+    (
+        StatusCode::OK,
+        Json(CatalogClearResponse {
+            status: "cleared",
+            loaded_count: 0,
+        }),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1153,5 +1180,16 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_extension_predicates_are_case_insensitive() {
+        assert!(is_hdf5_path(Path::new("subhalo.HDF5")));
+        assert!(is_hdf5_path(Path::new("subhalo.H5")));
+        assert!(!is_hdf5_path(Path::new("subhalo.csv")));
+        assert!(is_csv_path(Path::new("catalog.CSV")));
+        assert!(is_csv_path(Path::new("catalog.TSV")));
+        assert!(is_csv_path(Path::new("catalog.TAB")));
+        assert!(!is_csv_path(Path::new("catalog.h5")));
     }
 }
