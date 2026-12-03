@@ -1359,6 +1359,7 @@ class YtWorkbenchWorker:
 
         return {
             "dataset_id": dataset_id,
+            "engine_mode": "upstream",
             "basename": label,
             "frontend": frontend_cls,
             "sim_code_label": sim_code,
@@ -1385,6 +1386,7 @@ class YtWorkbenchWorker:
         return {
             "yt_available": yt_ver is not None,
             "unyt_available": unyt_ver is not None,
+            "engine_mode": "upstream" if yt_ver is not None else "unavailable",
             "yt_version": yt_ver,
             "unyt_version": unyt_ver,
             "python_executable": Path(sys.executable).name,
@@ -1878,6 +1880,7 @@ class YtWorkbenchWorker:
 
         return {
             "dataset_id": ds_id,
+            "engine_mode": "upstream",
             "mode": mode,
             "field": list(field),
             "registered_derived_fields": registered_fields,
@@ -1936,6 +1939,19 @@ class YtWorkbenchWorker:
             }
 
 
+def _sanitize_json_strict(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None for strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_strict(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_strict(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_strict(v) for v in obj]
+    return obj
+
+
 def serve_stdio() -> int:
     worker = YtWorkbenchWorker()
     for raw_line in sys.stdin:
@@ -1953,7 +1969,7 @@ def serve_stdio() -> int:
             }
         else:
             resp = worker.handle_request(req)
-        sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
+        sys.stdout.write(json.dumps(_sanitize_json_strict(resp), separators=(",", ":"), allow_nan=False) + "\n")
         sys.stdout.flush()
     return 0
 

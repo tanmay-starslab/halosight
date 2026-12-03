@@ -1098,7 +1098,7 @@ def main(argv: List[str]) -> int:
                 result = generate_deck(payload)
             else:
                 result = run_pipeline(payload)
-        sys.stdout.write(json.dumps(result))
+        sys.stdout.write(json.dumps(result, allow_nan=False))
         sys.stdout.flush()
         return 0
     except ValueError as exc:
