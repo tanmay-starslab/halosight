@@ -538,6 +538,7 @@ pub fn lvg_escape_probability(tau: f64) -> f64 {
 }
 
 /// Planck radiation temperature $J_\nu(T) = (h\nu / k_B) / (\exp(h\nu / (k_B T)) - 1)$ in K.
+#[cfg(test)]
 fn radiation_temp_k(nu_hz: f64, temp_k: f64) -> f64 {
     let t_nu = H_PLANCK_CGS * nu_hz / K_BOLTZ_CGS;
     let t = temp_k.max(0.5);
@@ -625,9 +626,10 @@ fn solve_3level_populations(
     let a10 = a10_eff.max(0.0);
     let a21 = a21_eff.max(0.0);
 
-    let e1 = (-e1_k / t).exp();
-    let e2 = (-e2_k / t).exp();
-    let e21 = (-(e2_k - e1_k) / t).exp();
+    let inv_t = 1.0 / t;
+    let e1 = (-e1_k * inv_t).exp();
+    let e21 = (-(e2_k - e1_k) * inv_t).exp();
+    let e2 = e1 * e21;
 
     let c10 = r;
     let c20 = r;
@@ -795,19 +797,36 @@ impl SlabThermalContext {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn eval_at_temp(&self, temp_k: f64) -> SlabThermalEval {
         let t = temp_k.clamp(2.7, 2.0e4);
+        self.eval_at_clamped_temp(t, t.ln())
+    }
+
+    #[inline]
+    fn eval_at_clamped_temp(&self, t: f64, ln_t: f64) -> SlabThermalEval {
+        const LN_10: f64 = std::f64::consts::LN_10;
+        const TWO_LN_10: f64 = 2.0 * std::f64::consts::LN_10;
+        const FOUR_LN_10: f64 = 4.0 * std::f64::consts::LN_10;
+
         let t_sqrt = t.sqrt();
         let inv_t = 1.0 / t;
-        let t100 = t * 0.01;
+        let ln_t100 = ln_t - TWO_LN_10;
 
         // 1. Photoelectric heating (Bakes & Tielens 1994)
-        let t_pe = t.clamp(5.0, 2.0e4);
-        let t_pe_sqrt = if t_pe == t { t_sqrt } else { t_pe.sqrt() };
+        let (t_pe_sqrt, ln_t_pe_1e4) = if t >= 5.0 {
+            (t_sqrt, ln_t - FOUR_LN_10)
+        } else {
+            (5.0_f64.sqrt(), (5.0e-4_f64).ln())
+        };
         let gamma_pe_param = (self.g_eff.max(0.0) * t_pe_sqrt * self.inv_n_e).clamp(0.0, 1.0e11);
-        let eps1 = 4.87e-2 / (1.0 + 4.0e-3 * gamma_pe_param.powf(0.73));
-        let eps2 = 3.65e-2 * (t_pe * 1.0e-4).powf(0.7) / (1.0 + 2.0e-4 * gamma_pe_param);
+        let eps1 = if gamma_pe_param > 0.0 {
+            4.87e-2 / (1.0 + 4.0e-3 * gamma_pe_param.powf(0.73))
+        } else {
+            4.87e-2
+        };
+        let eps2 = 3.65e-2 * (0.7 * ln_t_pe_1e4).exp() / (1.0 + 2.0e-4 * gamma_pe_param);
         let eps_pe = (eps1 + eps2).clamp(1.0e-5, 0.085);
         let gamma_pe = self.gamma_pe_pref * eps_pe;
 
@@ -818,10 +837,10 @@ impl SlabThermalContext {
 
         let gamma_tot = gamma_pe + self.gamma_h2 + self.gamma_cr + self.gamma_xray + gamma_grain;
 
-        // 1. [C II] 158 μm fine-structure cooling
-        let k_cii_hi = 8.0e-10 * t100.powf(0.07);
-        let k_cii_h2 = 4.7e-10 * t100.powf(0.12);
-        let k_cii_e = 1.4e-7 * t100.powf(-0.37);
+        // 1. [C II] 158 μm fine-structure cooling (shared ln_t100 across all T/100 power laws)
+        let k_cii_hi = 8.0e-10 * (0.07 * ln_t100).exp();
+        let k_cii_h2 = 4.7e-10 * (0.12 * ln_t100).exp();
+        let k_cii_e = 1.4e-7 * (-0.37 * ln_t100).exp();
         let r_coll_cii = k_cii_hi * self.n_hi + k_cii_h2 * self.n_h2 + k_cii_e * self.n_e;
         let exp_cii = (-91.2 * inv_t).exp();
         let f_u_cii = (2.0 * r_coll_cii * exp_cii)
@@ -829,7 +848,7 @@ impl SlabThermalContext {
         let cool_cii = self.cii_cool_pref * f_u_cii;
 
         // 2. [O I] 3-level ^3P_{2,1,0} statistical equilibrium
-        let r_coll_oi = (9.2e-11 * t100.powf(0.67)) * self.n_oi_coll;
+        let r_coll_oi = (9.2e-11 * (0.67 * ln_t100).exp()) * self.n_oi_coll;
         let (_f0_oi, f_u_oi63, f_u_oi145) = solve_3level_populations(
             5.0,
             3.0,
@@ -846,7 +865,7 @@ impl SlabThermalContext {
         let cool_oi = cool_oi63 + cool_oi145;
 
         // 3. [C I] 3-level ^3P_{0,1,2} statistical equilibrium
-        let r_coll_ci = (1.8e-10 * t100.powf(0.30)) * self.n_ci_coll;
+        let r_coll_ci = (1.8e-10 * (0.30 * ln_t100).exp()) * self.n_ci_coll;
         let (_f0_ci, f_u_ci1, f_u_ci2) = solve_3level_populations(
             1.0,
             3.0,
@@ -863,18 +882,28 @@ impl SlabThermalContext {
         let cool_ci = cool_ci609 + cool_ci370;
 
         // 4. CO rotational cooling (Neufeld & Kaufman 1993 / Hollenbach & McKee 1979)
-        let l_co_low = 2.2e-26 * (t * 0.1).powf(1.8) * (-5.5 * inv_t).exp();
+        let l_co_low = 2.2e-26 * (1.8 * (ln_t - LN_10)).exp() * (-5.5 * inv_t).exp();
         let n_half_co = 3.3e4 * (0.1 * t_sqrt);
         let nh2_over_nhalf = self.n_h2 / n_half_co;
         let l_co_eff = l_co_low / (1.0 + nh2_over_nhalf + 1.5 * nh2_over_nhalf.sqrt());
         let cool_co = self.co_cool_pref * l_co_eff;
 
         // 5. H2 rovibrational cooling (T > 150 K) + atomic Ly-alpha / metastable cooling (T > 3500 K)
+        // Guard against IEEE-754 underflow (exp(-x) == 0 for x > 745) to skip cold-slab subnormal exp().
         const INV_SQRT_1E5: f64 = 0.003_162_277_660_168_379_4;
-        let cool_h2_rot = self.h2_rot_pref
-            * (3.5e-26 * (-510.0 * inv_t).exp() + 2.5e-24 * (-1800.0 * inv_t).exp());
-        let cool_lya = self.lya_pref * (-118_348.0 * inv_t).exp() / (1.0 + t_sqrt * INV_SQRT_1E5);
-        let cool_oi6300 = self.oi6300_pref * (-22_800.0 * inv_t).exp();
+        let h2_510 = (-510.0 * inv_t).exp();
+        let h2_1800 = if t > 2.5 { (-1800.0 * inv_t).exp() } else { 0.0 };
+        let cool_h2_rot = self.h2_rot_pref * (3.5e-26 * h2_510 + 2.5e-24 * h2_1800);
+        let cool_lya = if t > 160.0 {
+            self.lya_pref * (-118_348.0 * inv_t).exp() / (1.0 + t_sqrt * INV_SQRT_1E5)
+        } else {
+            0.0
+        };
+        let cool_oi6300 = if t > 31.0 {
+            self.oi6300_pref * (-22_800.0 * inv_t).exp()
+        } else {
+            0.0
+        };
         let cool_other = cool_h2_rot + cool_lya + cool_oi6300;
 
         let lambda_tot = cool_cii + cool_oi + cool_ci + cool_co + cool_other + cool_grain;
@@ -960,8 +989,8 @@ fn solve_slab_temperature_k(
     f_o0: f64,
     x_e: f64,
 ) -> (f64, SlabThermalEval) {
-    let mut lo = t_cmb_k.max(2.7).log10();
-    let mut hi = 4.10_f64; // 12,589 K upper bracket
+    let mut lo = t_cmb_k.max(2.7).ln();
+    let mut hi = 4.10_f64 * std::f64::consts::LN_10; // 12,589 K upper bracket
 
     let ctx = SlabThermalContext::new(
         t_dust_k,
@@ -982,30 +1011,30 @@ fn solve_slab_temperature_k(
         x_e,
     );
 
-    let t_lo = 10.0_f64.powf(lo);
-    let e_lo = ctx.eval_at_temp(t_lo);
+    let t_lo = lo.exp();
+    let e_lo = ctx.eval_at_clamped_temp(t_lo, lo);
     if e_lo.gamma_tot - e_lo.lambda_tot <= 0.0 {
         return (t_lo, e_lo);
     }
 
-    let t_hi = 10.0_f64.powf(hi);
-    let e_hi = ctx.eval_at_temp(t_hi);
+    let t_hi = hi.exp();
+    let e_hi = ctx.eval_at_clamped_temp(t_hi, hi);
     if e_hi.gamma_tot - e_hi.lambda_tot >= 0.0 {
         return (t_hi, e_hi);
     }
 
     for _ in 0..44 {
         let mid = 0.5 * (lo + hi);
-        let e = ctx.eval_at_temp(10.0_f64.powf(mid));
+        let e = ctx.eval_at_clamped_temp(mid.exp(), mid);
         if e.gamma_tot - e.lambda_tot > 0.0 {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let log_t = 0.5 * (lo + hi);
-    let t = 10.0_f64.powf(log_t);
-    (t, ctx.eval_at_temp(t))
+    let ln_t = 0.5 * (lo + hi);
+    let t = ln_t.exp();
+    (t, ctx.eval_at_clamped_temp(t, ln_t))
 }
 
 use crate::math_util::solve_linear_system_fixed as solve_linear_system;
@@ -1014,6 +1043,7 @@ struct CoMolecularData {
     energies_k: [f64; CO_N_LEVELS],
     g_stat: [f64; CO_N_LEVELS],
     freqs_ghz: [f64; CO_N_TRANSITIONS],
+    #[allow(dead_code)]
     freqs_hz: [f64; CO_N_TRANSITIONS],
     t_nu: [f64; CO_N_TRANSITIONS],
     einstein_a: [f64; CO_N_TRANSITIONS],
@@ -1143,15 +1173,34 @@ pub fn solve_lvg_co_sled(
         rad_up_coeff[idx] = a_ul * mol.g_ratio[idx] * occ;
     }
 
+    // Precompute Boltzmann factors exp(-E_j / T_k) once (11 exp() instead of 66)
+    let mut boltz = [0.0_f64; CO_N_LEVELS];
+    let mut inv_boltz = [0.0_f64; CO_N_LEVELS];
+    let mut pops = [0.0_f64; CO_N_LEVELS];
+    let mut z_part = 0.0;
+    for j in 0..CO_N_LEVELS {
+        let b = (-mol.energies_k[j] * inv_tk).exp();
+        boltz[j] = b;
+        inv_boltz[j] = 1.0 / b.max(1.0e-300);
+        let w = mol.g_stat[j] * b;
+        pops[j] = w;
+        z_part += w;
+    }
+    let inv_z_part = 1.0 / z_part.max(1.0e-30);
+    for p in &mut pops {
+        *p *= inv_z_part;
+    }
+
     // Precompute collisional transition rate matrix and assemble the base statistical-equilibrium
     // matrix once outside the 40-iteration LVG fixed-point loop.
     let coll_t_scale = (t_k.clamp(5.0, 5000.0) * 0.01).powf(0.32) * n_h2;
     let mut base_mat = [[0.0_f64; CO_N_LEVELS]; CO_N_LEVELS];
     for u in 1..CO_N_LEVELS {
+        let g_u = mol.g_stat[u];
+        let b_u = boltz[u];
         for l in 0..u {
             let c_ul = mol.coll_down_pref[u][l] * coll_t_scale;
-            let de_k = (mol.energies_k[u] - mol.energies_k[l]).max(0.0);
-            let c_lu = c_ul * (mol.g_stat[u] / mol.g_stat[l]) * (-de_k * inv_tk).exp();
+            let c_lu = c_ul * (g_u / mol.g_stat[l]) * (b_u * inv_boltz[l]);
             // Downward u -> l
             base_mat[l][u] += c_ul;
             base_mat[u][u] -= c_ul;
@@ -1164,19 +1213,6 @@ pub fn solve_lvg_co_sled(
     base_mat[0].fill(1.0);
     let mut rhs = [0.0_f64; CO_N_LEVELS];
     rhs[0] = 1.0;
-
-    // Initialize populations with LTE at kinetic temperature
-    let mut pops = [0.0_f64; CO_N_LEVELS];
-    let mut z_part = 0.0;
-    for j in 0..CO_N_LEVELS {
-        let w = mol.g_stat[j] * (-mol.energies_k[j] * inv_tk).exp();
-        pops[j] = w;
-        z_part += w;
-    }
-    let inv_z_part = 1.0 / z_part.max(1.0e-30);
-    for p in &mut pops {
-        *p *= inv_z_part;
-    }
 
     let mut taus = [0.0_f64; CO_N_TRANSITIONS];
     let mut betas = [1.0_f64; CO_N_TRANSITIONS];
@@ -1245,7 +1281,6 @@ pub fn solve_lvg_co_sled(
         let l = idx;
         let u = idx + 1;
         let j_u = u as u8;
-        let nu = mol.freqs_hz[idx];
         let a_ul = mol.einstein_a[idx];
         let coeff = tau_coeff[idx];
         let pop_diff = pops[l] * mol.g_ratio[idx] - pops[u];
@@ -1260,7 +1295,8 @@ pub fn solve_lvg_co_sled(
             t_k
         };
 
-        let j_bg = radiation_temp_k(nu, t_cmb);
+        // Reuse precomputed bg_occ[idx] = 1 / exp_m1(t_nu / t_cmb) instead of recomputing exp_m1
+        let j_bg = t_nu * bg_occ[idx];
         let one_minus_exp = -(-tau).exp_m1();
         // Exact radiative-transfer brightness temperature T_R = (J_nu(T_ex) - J_nu(T_CMB)) * (1 - exp(-tau)),
         // using J_nu(T_ex) = (h*nu/k_B) / (ratio - 1) so suprathermal population inversions (ratio < 1, tau < 0)
@@ -1377,6 +1413,7 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
     let mut col_h2_dark_cloud = 0.0_f64;
 
     let ratio_av = PDR_AV_MAX / PDR_AV_MIN;
+    let av_step = ratio_av.powf(1.0 / (PDR_N_SLABS - 1) as f64);
     let inv_4pi = 1.0 / (4.0 * PI);
     let nh_per_av = NH_PER_AV_SOLAR / z_sun;
     let inv_n_h = 1.0 / n_h;
@@ -1384,15 +1421,37 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
     let inv_x_o_tot = 1.0 / x_o_tot.max(1.0e-9);
     let d_co_hep_scale = 0.10 * (1.0 / (x_c_tot + 5.0e-5)).min(800.0);
 
+    // Hoist slab-invariant dust temperature factors out of the 80-slab loop
+    let g_eff_dust = g0.max(0.1);
+    let t_uv_base = 12.2 * g_eff_dust.powf(0.20);
+    let t_fir_base = 8.4 * g_eff_dust.powf(0.18);
+    let t_x_base = if fx > 0.0 {
+        11.0 * fx.powf(0.20)
+    } else {
+        0.0
+    };
+    let t_cmb_pow5 = t_cmb_k.powi(5);
+
+    let mut av = PDR_AV_MIN;
     for i in 0..PDR_N_SLABS {
-        let frac = i as f64 / (PDR_N_SLABS - 1) as f64;
-        let av = PDR_AV_MIN * ratio_av.powf(frac);
+        if i == PDR_N_SLABS - 1 {
+            av = PDR_AV_MAX;
+        }
         let d_av = (av - prev_av).max(1.0e-5);
         let d_nh = nh_per_av * d_av;
         let d_z_cm = d_nh * inv_n_h;
         let mid_nh = cum_nh + 0.5 * d_nh;
 
-        let t_dust = dust_temperature_k(g0, av, fx, t_cmb_k);
+        let t_uv = t_uv_base * (-0.34 * av).exp();
+        let t_fir = t_fir_base * (1.0 + 0.10 * av).powf(-0.14);
+        let t_x = if t_x_base > 0.0 {
+            t_x_base * (1.0 + 0.08 * av).powf(-0.12)
+        } else {
+            0.0
+        };
+        let t_dust = (t_uv.powi(5) + t_fir.powi(5) + t_x.powi(5) + t_cmb_pow5)
+            .powf(0.2)
+            .max(t_cmb_k);
         let hx_erg_s = xray_energy_deposition_erg_s(fx, mid_nh);
         let zeta_x = hx_erg_s / (37.0 * EV_TO_ERG);
         let zeta_eff = zeta_cr + zeta_x;
@@ -1447,8 +1506,9 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
             let c_shield = (-1.6e-17 * cum_nc0 - 9.0e-22 * nh2_mid).exp();
             let gamma_c0 = att_c0 * c_shield;
             // Radiative + grain-assisted C+ recombination (Weingartner & Draine 2001)
-            let alpha_rad_c = 4.67e-12 * (t_gas / 300.0).powf(-0.6);
-            let alpha_gr_c = 4.5e-14 * z_sun * (t_gas * 0.01).powf(-0.3);
+            let ln_t_gas = t_gas.ln();
+            let alpha_rad_c = 4.67e-12 * (-0.6 * (ln_t_gas - 300.0_f64.ln())).exp();
+            let alpha_gr_c = 4.5e-14 * z_sun * (-0.3 * (ln_t_gas - 100.0_f64.ln())).exp();
             let r_rec_cplus = alpha_rad_c * n_e + alpha_gr_c * n_h;
 
             // CO photodissociation (Visser+09) + He+ CR/X-ray destruction (Bisbas+15)
@@ -1505,6 +1565,8 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
         cum_nco += x_c_d_nh * f_co;
         cum_nc0 += x_c_d_nh * f_c0;
         prev_av = av;
+        let av_slab = av;
+        av *= av_step;
 
         // Accumulate emergent fine-structure intensities (erg s^-1 cm^-2 sr^-1)
         let dz_inv_4pi = d_z_cm * inv_4pi;
@@ -1532,7 +1594,7 @@ fn solve_core_pdr(req: &PdrAstrochemRequest) -> CorePdrOutput {
 
         let is_co_dark = f_h2 >= 0.5 && f_co < 0.5;
         slabs.push(PdrDepthSlab {
-            av_mag: av,
+            av_mag: av_slab,
             nh_col_cm2: cum_nh,
             nh2_col_cm2: cum_nh2,
             nco_col_cm2: cum_nco,
@@ -2797,6 +2859,73 @@ mod tests {
                 row.co_dark_h2_fraction.to_bits(),
                 fresh.co_dark_h2_fraction.to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn wave106b_pdr_thermal_bisection_lvg_and_dust_golden_parity() {
+        // 1. 3-level population solver e2 = e1 * e21 vs independent 3-exp reference
+        for &temp_k in &[15.0_f64, 80.0, 350.0, 2200.0] {
+            let (f0, f1, f2) = solve_3level_populations(
+                5.0, 3.0, 1.0, 227.7, 326.6, 8.91e-5, 1.75e-5, 1.2e-4, temp_k,
+            );
+            assert!((f0 + f1 + f2 - 1.0).abs() < 1e-14);
+            let e1 = (-227.7 / temp_k).exp();
+            let e2 = (-326.6 / temp_k).exp();
+            let e21 = (-(326.6 - 227.7) / temp_k).exp();
+            let r = 1.2e-4;
+            let c01 = (3.0 / 5.0) * e1 * r;
+            let c02 = (1.0 / 5.0) * e2 * r;
+            let c12 = (1.0 / 3.0) * e21 * r;
+            let d1 = 8.91e-5 + r + c12;
+            let d2 = 1.75e-5 + 2.0 * r;
+            let r21 = 1.75e-5 + r;
+            let det = (8.91e-5 + r) * d2 + c12 * r;
+            let u1 = (c01 * d2 + r21 * c02) / det;
+            let u2 = (d1 * c02 + c12 * c01) / det;
+            let z = 1.0 + u1 + u2;
+            assert!(((f1 - u1 / z) / (u1 / z).max(1e-30)).abs() <= 1e-12);
+            assert!(((f2 - u2 / z) / (u2 / z).max(1e-30)).abs() <= 1e-12);
+        }
+
+        // 2. LVG bg_occ * t_nu matches radiation_temp_k(nu, t_cmb) to <= 1e-12
+        let mol = co_molecular_data();
+        for &t_cmb in &[2.7255_f64, 10.9, 21.8] {
+            for idx in 0..CO_N_TRANSITIONS {
+                let x_bg = (mol.t_nu[idx] / t_cmb).clamp(1.0e-5, 500.0);
+                let fast = mol.t_nu[idx] / x_bg.exp_m1();
+                let reference = radiation_temp_k(mol.freqs_hz[idx], t_cmb);
+                let rel = (fast - reference).abs() / reference.max(1e-30);
+                assert!(
+                    rel <= 1e-12,
+                    "j_bg parity mismatch at idx={idx}, T_cmb={t_cmb}: rel={rel:.3e}"
+                );
+            }
+        }
+
+        // 3. Full PDR + LVG solve preserves dust temp & physical invariants across presets
+        for &preset in &[
+            PdrPreset::OrionBarPdr,
+            PdrPreset::Arp220Ulirg,
+            PdrPreset::LowZDwarfLmc,
+        ] {
+            let req = PdrAstrochemRequest::from_preset(preset);
+            let out = solve_core_pdr(&req);
+            assert_eq!(out.slabs.len(), PDR_N_SLABS);
+            assert_eq!(out.co_sled.len(), CO_N_TRANSITIONS);
+            let t_dust_ref = dust_temperature_k(
+                10.0_f64.powf(req.log10_g0),
+                out.slabs[40].av_mag,
+                req.xray_flux_cgs,
+                out.t_cmb_k,
+            );
+            let rel_dust = (out.slabs[40].t_dust_k - t_dust_ref).abs() / t_dust_ref;
+            assert!(
+                rel_dust <= 1e-12,
+                "dust temp parity mismatch: rel={rel_dust:.3e}"
+            );
+            assert!(out.t_gas_surface_k.is_finite() && out.t_gas_surface_k > 10.0);
+            assert!(out.alpha_co.is_finite() && out.alpha_co > 0.4);
         }
     }
 }
