@@ -2003,7 +2003,7 @@ fn extract_snapshot_igm_skewers(
             // (1 exp() per cell instead of up to 71) and derive tau_heii in one contiguous post-pass.
             let mut kern = [0.0_f64; 72];
             let he_factor = 0.25 * eta_base;
-            let cell_scale = (n_pixels as f64 / (cell_ids.len().max(1) as f64)).clamp(0.1, 4.0);
+            let cell_scale = n_pixels as f64 / (cell_ids.len().max(1) as f64);
             for &ci in cell_ids {
                 let z_frac = (((snap.z_kpc[ci] as f64) - zmin) / lz).clamp(0.0, 0.999999);
                 let v_hubble = z_frac * velocity_length_kms;
@@ -2188,21 +2188,32 @@ pub fn compute_lya_forest_analysis(
 ) -> LyaForestResult {
     let t_start = Instant::now();
 
-    let z = req.redshift.clamp(2.2, 6.0);
+    let finite_clamp = |v: f64, default: f64, lo: f64, hi: f64| -> f64 {
+        (if v.is_finite() { v } else { default }).clamp(lo, hi)
+    };
+    let z = finite_clamp(req.redshift, default_lya_redshift(), 2.2, 6.0);
     let n_skewers = req.n_skewers.clamp(16, 256);
     let n_pixels = req
         .n_pixels
         .clamp(128, 1024)
         .next_power_of_two()
         .min(1024);
-    let box_length_hmpc = req.box_length_hmpc.clamp(10.0, 200.0);
+    let box_length_hmpc = finite_clamp(req.box_length_hmpc, default_box_length_hmpc(), 10.0, 200.0);
     let v2c = velocity_to_comoving_k_factor(z);
     let velocity_length_kms = box_length_hmpc * v2c;
     let dv_kms = velocity_length_kms / (n_pixels as f64);
 
     let (t0_default, gamma_default) = empirical_thermal_state(z);
-    let t0_syn = req.t0_k_override.unwrap_or(t0_default).clamp(3000.0, 30_000.0);
-    let gamma_syn = req.gamma_override.unwrap_or(gamma_default).clamp(1.0, 1.8);
+    let t0_syn = req
+        .t0_k_override
+        .filter(|v| v.is_finite())
+        .unwrap_or(t0_default)
+        .clamp(3000.0, 30_000.0);
+    let gamma_syn = req
+        .gamma_override
+        .filter(|v| v.is_finite())
+        .unwrap_or(gamma_default)
+        .clamp(1.0, 1.8);
 
     let use_active = req.source.trim().eq_ignore_ascii_case("active") && snapshot.is_some();
     let (source_label, snap_name, ensemble) = if let (true, Some(snap)) = (use_active, snapshot) {
@@ -2243,6 +2254,7 @@ pub fn compute_lya_forest_analysis(
 
     let target_tau_eff = req
         .target_tau_eff
+        .filter(|v| v.is_finite())
         .unwrap_or_else(|| empirical_tau_eff_target(z))
         .clamp(0.05, 12.0);
 
@@ -3056,19 +3068,26 @@ fn compute_mfp_bubble_distribution(
 pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     let t_start = Instant::now();
 
-    let z = req.redshift.clamp(6.0, 12.0);
+    let finite_clamp = |v: f64, default: f64, lo: f64, hi: f64| -> f64 {
+        (if v.is_finite() { v } else { default }).clamp(lo, hi)
+    };
+    let z = finite_clamp(req.redshift, default_eor_z(), 6.0, 12.0);
     let n = req.grid_n.clamp(16, 64).next_power_of_two().min(64);
     let n3 = n * n * n;
-    let box_size_hmpc = req.box_size_hmpc.clamp(50.0, 400.0);
+    let box_size_hmpc = finite_clamp(req.box_size_hmpc, default_eor_box_hmpc(), 50.0, 400.0);
     let voxel_size_hmpc = box_size_hmpc / (n as f64);
-    let target_x_hii = req.mean_x_hii.clamp(0.0, 1.0);
+    let target_x_hii = finite_clamp(req.mean_x_hii, default_mean_x_hii(), 0.0, 1.0);
     let tcmb = t_cmb_k(z);
 
     let t_spin_k = match req.spin_regime {
         SpinTempRegime::Saturated => 1.0e5, // T_s >> T_CMB -> 1 - T_CMB/T_s ~ 0.9997
         SpinTempRegime::ColdAbsorption => 0.42 * tcmb, // Cold IGM absorption (delta T_b < 0)
         SpinTempRegime::Equilibrium => tcmb, // Exact null: delta T_b == 0
-        SpinTempRegime::Custom => req.spin_temp_k.unwrap_or(1.0e4).clamp(1.0, 1.0e6),
+        SpinTempRegime::Custom => req
+            .spin_temp_k
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0e4)
+            .clamp(1.0, 1.0e6),
     };
 
     let dk = 2.0 * PI / box_size_hmpc;
@@ -4278,5 +4297,94 @@ mod tests {
             .collect();
         let (a_scale, tau_ach, _) = rescale_tau_bisection(&tau_sk, 1.25);
         assert!(a_scale > 0.0 && (tau_ach - 1.25).abs() < 1e-7);
+    }
+
+    #[test]
+    fn test_a56c03_skewer_optical_depth_conserved_across_cell_densities() {
+        // Duplicating cells 20x in a uniform snapshot (pushing N_cell > 10 * N_pix in buckets)
+        // must conserve total Lya optical depth integral per skewer without cell_scale clamping bias.
+        let make_uniform = |n_per_axis: usize| -> GasSnapshot {
+            let mut x = Vec::new();
+            let mut y = Vec::new();
+            let mut z = Vec::new();
+            let mut nh = Vec::new();
+            let mut temp = Vec::new();
+            let mut vz = Vec::new();
+            let mut xhi = Vec::new();
+            let mut mass = Vec::new();
+            let n_xy = 4usize;
+            for ix in 0..n_xy {
+                for iy in 0..n_xy {
+                    for iz in 0..n_per_axis {
+                        x.push(-100.0 + (ix as f32 + 0.5) * 50.0);
+                        y.push(-100.0 + (iy as f32 + 0.5) * 50.0);
+                        z.push(-100.0 + (iz as f32 + 0.5) * (200.0 / n_per_axis as f32));
+                        nh.push(1.0e-5);
+                        temp.push(1.2e4);
+                        vz.push(0.0);
+                        xhi.push(1.0e-5);
+                        mass.push(1.0e5);
+                    }
+                }
+            }
+            let n = x.len();
+            let mut snap = GasSnapshot::generate_synthetic_cgm(n, 7);
+            snap.x_kpc = x;
+            snap.y_kpc = y;
+            snap.z_kpc = z;
+            snap.vx_kms = vec![0.0; n];
+            snap.vy_kms = vec![0.0; n];
+            snap.vz_kms = vz;
+            snap.nh_cm3 = nh;
+            snap.temp_k = temp;
+            snap.mass_msun = mass;
+            snap.hsml_kpc = vec![1.0; n];
+            snap.x_hi = xhi;
+            snap
+        };
+        let s_sparse = make_uniform(8); // N_cell per bucket ~ 8 << N_pix/4 = 32
+        let s_dense = make_uniform(2000); // N_cell per bucket ~ 2000 >> 10 * N_pix = 1280
+        let e_sparse = extract_snapshot_igm_skewers(&s_sparse, 3.0, 16, 128, 40.0, 7);
+        let e_dense = extract_snapshot_igm_skewers(&s_dense, 3.0, 16, 128, 40.0, 7);
+        let sum_sparse: f64 = e_sparse.tau_hi_skewers.iter().flatten().sum();
+        let sum_dense: f64 = e_dense.tau_hi_skewers.iter().flatten().sum();
+        let rel = (sum_dense - sum_sparse).abs() / sum_sparse.max(1e-30);
+        assert!(
+            rel < 1e-4,
+            "Integrated optical depth must be resolution-invariant: sparse={sum_sparse:.6e}, dense={sum_dense:.6e}, rel={rel:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_a56c17_nan_request_params_sanitized_in_lya_and_eor() {
+        let lya = compute_lya_forest_analysis(
+            None,
+            &LyaForestRequest {
+                redshift: f64::NAN,
+                box_length_hmpc: f64::NAN,
+                t0_k_override: Some(f64::NAN),
+                gamma_override: Some(f64::NAN),
+                target_tau_eff: Some(f64::NAN),
+                n_skewers: 16,
+                n_pixels: 128,
+                ..Default::default()
+            },
+        );
+        assert!(lya.redshift.is_finite());
+        assert!(lya.mean_flux.is_finite() && lya.tau_eff.is_finite());
+        assert!(lya.p1d_bins.iter().all(|b| b.p1d_km_s.is_finite()));
+
+        let eor = compute_eor_21cm_analysis(&Eor21cmRequest {
+            redshift: f64::NAN,
+            grid_n: 16,
+            box_size_hmpc: f64::NAN,
+            mean_x_hii: f64::NAN,
+            spin_regime: SpinTempRegime::Custom,
+            spin_temp_k: Some(f64::NAN),
+            ..Default::default()
+        });
+        assert!(eor.redshift.is_finite());
+        assert!(eor.tb_mean_mk.is_finite() && eor.tb_rms_mk.is_finite());
+        assert!(eor.spherical_power.iter().all(|b| b.delta2_21_mk2.is_finite()));
     }
 }

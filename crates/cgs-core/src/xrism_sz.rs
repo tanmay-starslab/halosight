@@ -674,26 +674,36 @@ pub fn tsz_null_frequency_ghz() -> f64 {
     TSZ_NULL_X0 * (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K / (XRISM_H_PLANCK_CGS * 1.0e9))
 }
 
-const LOS_N_STEPS: usize = 96;
-const LOS_THETA_MAX: f64 = 0.5 * PI - 1e-4;
-const LOS_DTHETA: f64 = LOS_THETA_MAX / (LOS_N_STEPS as f64);
+const LOS_SEG_STEPS: usize = 96;
+const LOS_TOTAL_STEPS: usize = 2 * LOS_SEG_STEPS;
 
-/// Precomputed `(tan(theta_i), sec^2(theta_i))` midpoint quadrature table for line-of-sight integrals.
+/// Precomputed two-segment `(sinh(u_i), cosh(u_i) * du_i)` midpoint quadrature table
+/// over $u \in [0, 12]$ (96 steps, fine core resolution) and $u \in [12, 180]$
+/// (96 steps, smooth exponential tail) for line-of-sight integrals.
 #[inline]
-fn los_quad_table() -> &'static [(f64, f64); LOS_N_STEPS] {
-    static TABLE: OnceLock<[(f64, f64); LOS_N_STEPS]> = OnceLock::new();
+fn los_quad_table() -> &'static [(f64, f64); LOS_TOTAL_STEPS] {
+    static TABLE: OnceLock<[(f64, f64); LOS_TOTAL_STEPS]> = OnceLock::new();
     TABLE.get_or_init(|| {
+        const DU_CORE: f64 = 12.0 / (LOS_SEG_STEPS as f64);
+        const DU_TAIL: f64 = (180.0 - 12.0) / (LOS_SEG_STEPS as f64);
         std::array::from_fn(|i| {
-            let theta = ((i as f64) + 0.5) * LOS_DTHETA;
-            let (sin_t, cos_t) = theta.sin_cos();
-            let inv_cos = 1.0 / cos_t;
-            (sin_t * inv_cos, inv_cos * inv_cos)
+            let (u, du) = if i < LOS_SEG_STEPS {
+                (((i as f64) + 0.5) * DU_CORE, DU_CORE)
+            } else {
+                (12.0 + (((i - LOS_SEG_STEPS) as f64) + 0.5) * DU_TAIL, DU_TAIL)
+            };
+            (u.sinh(), u.cosh() * du)
         })
     })
 }
 
-/// Numerical line-of-sight Compton-$y$ integral using exact substitution $l = \sqrt{R^2 + r_c^2}\tan\theta$:
+/// Numerical line-of-sight Compton-$y$ integral using smooth hyperbolic substitution
+/// $l = \sqrt{R^2 + r_c^2}\sinh u$ ($dl/du = \sqrt{R^2 + r_c^2}\cosh u$):
 /// $y(R) = \frac{\sigma_T}{m_e c^2} \int_{-\infty}^{+\infty} n_e(r) k_B T_e(r)\,dl$.
+///
+/// The $\sinh u$ change of variables eliminates the integrable endpoint singularity of
+/// $l = a\tan\theta$ for $1/3 < \beta < 2/3$, since the transformed integrand decays
+/// exponentially as $\cosh(u)^{1 - 3\beta} \sim e^{-(3\beta - 1)u}$.
 pub fn integrate_compton_y_los<FnNe, FnT>(
     r_proj_kpc: f64,
     scale_kpc: f64,
@@ -704,24 +714,27 @@ where
     FnNe: Fn(f64) -> f64,
     FnT: Fn(f64) -> f64,
 {
-    let r_proj2 = r_proj_kpc * r_proj_kpc;
-    let a = (r_proj2 + scale_kpc * scale_kpc).sqrt().max(1.0);
+    let a = r_proj_kpc.hypot(scale_kpc).max(1.0);
+    // Two-segment midpoint rule over u in [0, 12] (96 steps, fine core resolution) and
+    // u in [12, 180] (96 steps, smooth exponential tail) using symmetric LOS -> factor 2.
+    // Using hypot(r_proj_kpc, l) prevents overflow at large u while driving tail truncation
+    // below 2e-4 even at beta = 0.35 and below 1e-6 for all beta >= 0.42.
     let table = los_quad_table();
     let mut sum = 0.0;
-    for &(tan_t, sec2_t) in table {
-        let l = a * tan_t;
-        let r = (r_proj2 + l * l).sqrt();
-        let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * sec2_t;
+    for &(sinh_u, cosh_u_du) in table {
+        let l = a * sinh_u;
+        let r = r_proj_kpc.hypot(l);
+        let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * cosh_u_du;
         if integrand.is_finite() {
             sum += integrand;
         }
     }
-    let integral_kpc = 2.0 * a * sum * LOS_DTHETA;
+    let integral_kpc = 2.0 * a * sum;
     (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * integral_kpc * XRISM_KPC_TO_CM
 }
 
 /// Fused single-pass LOS quadrature computing `(compton_y, tau_e_los, sx_los)` simultaneously
-/// so `ne_fn(r)`, `kt_fn(r)`, and `sqrt(R^2 + l^2)` are evaluated once per quadrature node instead of 3x.
+/// so `ne_fn(r)`, `kt_fn(r)`, and `hypot(R, l)` are evaluated once per quadrature node instead of 3x.
 #[inline]
 fn integrate_sz_and_sx_los<FnNe, FnT>(
     r_proj_kpc: f64,
@@ -733,31 +746,30 @@ where
     FnNe: Fn(f64) -> f64,
     FnT: Fn(f64) -> f64,
 {
-    let r_proj2 = r_proj_kpc * r_proj_kpc;
-    let a = (r_proj2 + scale_kpc * scale_kpc).sqrt().max(1.0);
+    let a = r_proj_kpc.hypot(scale_kpc).max(1.0);
     let table = los_quad_table();
     let mut sum_y = 0.0_f64;
     let mut sum_tau = 0.0_f64;
     let mut sum_sx = 0.0_f64;
-    for &(tan_t, sec2_t) in table {
-        let l = a * tan_t;
-        let r = (r_proj2 + l * l).sqrt();
+    for &(sinh_u, cosh_u_du) in table {
+        let l = a * sinh_u;
+        let r = r_proj_kpc.hypot(l);
         let ne = ne_fn(r).max(0.0);
         let kt = kt_fn(r).max(0.0);
-        let ne_sec2 = ne * sec2_t;
-        let iy = ne_sec2 * kt;
+        let ne_w = ne * cosh_u_du;
+        let iy = ne_w * kt;
         if iy.is_finite() {
             sum_y += iy;
         }
-        if ne_sec2.is_finite() {
-            sum_tau += ne_sec2;
+        if ne_w.is_finite() {
+            sum_tau += ne_w;
         }
-        let isx = ne_sec2 * ne * kt.sqrt();
+        let isx = ne_w * ne * kt.sqrt();
         if isx.is_finite() {
             sum_sx += isx;
         }
     }
-    let scale = (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * (2.0 * a * LOS_DTHETA) * XRISM_KPC_TO_CM;
+    let scale = (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * (2.0 * a) * XRISM_KPC_TO_CM;
     (scale * sum_y, scale * XRISM_ME_KEV * sum_tau, scale * sum_sx)
 }
 
@@ -3532,6 +3544,30 @@ mod tests {
                 (sx_fused - sx_sep).abs() <= 1e-13 * sx_sep.abs().max(1e-30),
                 "fused sx mismatch at R={r_proj}: {sx_fused} vs {sx_sep}"
             );
+        }
+    }
+
+    #[test]
+    fn test_a56c02_sinh_quadrature_matches_analytical_beta_model_for_low_beta() {
+        let ne0 = 0.02_f64;
+        let rc = 120.0_f64;
+        let kt = 5.5_f64;
+        for &beta in &[0.35_f64, 0.42, 0.49, 0.52, 0.58, 0.67, 0.80] {
+            for &r_proj in &[0.0_f64, 100.0, 400.0] {
+                let exact = analytical_beta_model_compton_y(r_proj, ne0, rc, beta, kt);
+                let num = integrate_compton_y_los(
+                    r_proj,
+                    rc,
+                    |r| ne0 * (1.0 + (r / rc).powi(2)).powf(-1.5 * beta),
+                    |_| kt,
+                );
+                let rel_err = (num - exact).abs() / exact.max(1e-30);
+                let tol = if beta >= 0.42 { 1.0e-3 } else { 5.0e-3 };
+                assert!(
+                    rel_err < tol,
+                    "beta={beta}, R={r_proj}: num={num:.6e} vs exact={exact:.6e} (rel_err={rel_err:.3e})"
+                );
+            }
         }
     }
 }

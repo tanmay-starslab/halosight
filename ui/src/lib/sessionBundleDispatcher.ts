@@ -166,7 +166,6 @@ export interface ProjectBundleDispatcherHost {
   applyPaletteFromParam: (rawPalette: string) => void;
   openLabByDeepLinkId: (rawLabId: string, presetId?: string | null) => boolean;
   activateWorkspace: (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => void;
-  setPrevCgmLayoutMode: (mode: 'split' | '3d') => void;
 }
 
 export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): {
@@ -347,13 +346,8 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
         host.activateWorkspace(tab);
       },
       setLayoutMode: (layoutMode, swapPanes) => {
-        const activeWs = workspaceRouter.getActive();
-        const effectiveLayoutMode = activeWs === 'spectra' ? 'spectra' : layoutMode;
-        if (effectiveLayoutMode !== 'spectra') {
-          host.setPrevCgmLayoutMode(effectiveLayoutMode);
-        }
         store.patch({
-          layoutMode: effectiveLayoutMode,
+          layoutMode,
           ...(typeof swapPanes === 'boolean' ? { swapPanes } : {}),
         });
       },

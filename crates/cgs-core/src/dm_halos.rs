@@ -61,6 +61,7 @@ const SEC_PER_GYR: f64 = 3.155_76e16;
 const KM_PER_KPC: f64 = 3.085_677_581_491_367e16;
 
 // 32-point Gauss-Legendre quadrature nodes and weights on [-1, 1] (symmetric half, positive nodes)
+#[cfg(test)]
 #[allow(clippy::excessive_precision)]
 const GL32_HALF_X: [f64; 16] = [
     0.048_307_665_687_738_316,
@@ -81,6 +82,7 @@ const GL32_HALF_X: [f64; 16] = [
     0.997_263_861_849_481_6,
 ];
 
+#[cfg(test)]
 const GL32_HALF_W: [f64; 16] = [
     0.096_540_088_514_727_8,
     0.095_638_720_079_274_86,
@@ -300,9 +302,13 @@ impl PreparedBurkert {
     #[inline]
     fn bracket(&self, r_kpc: f64) -> f64 {
         let x = r_kpc * self.inv_r0;
-        if x < 1.0e-4 {
-            let x3 = x * x * x;
-            x3 * ((4.0 / 3.0) - x + 0.8 * x * x)
+        if x < 1.0e-2 {
+            // Exact Taylor expansion of 2*ln(1+x) + ln(1+x^2) - 2*atan(x):
+            // (4/3)*x^3 - x^4 + (4/7)*x^7 - (1/2)*x^8 + O(x^11) (x^5 and x^6 vanish identically).
+            let x2 = x * x;
+            let x3 = x2 * x;
+            let x4 = x2 * x2;
+            x3 * ((4.0 / 3.0) - x + x4 * ((4.0 / 7.0) - 0.5 * x))
         } else {
             2.0 * x.ln_1p() + (x * x).ln_1p() - 2.0 * x.atan()
         }
@@ -353,8 +359,9 @@ pub fn nfw_enclosed_mass_msun(r_kpc: f64, m200c_msun: f64, c200c: f64, redshift:
         return 0.0;
     }
     let (_, rs, _) = nfw_params(m200c_msun, c200c, redshift);
+    let c = c200c.max(1e-4);
     let x = r_kpc / rs;
-    let gc = nfw_g(c200c).max(1e-30);
+    let gc = nfw_g(c).max(1e-30);
     m200c_msun * (nfw_g(x) / gc)
 }
 
@@ -382,46 +389,124 @@ pub fn einasto_density_msun_kpc3(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e
     rho_m2 * exponent.min(700.0).exp()
 }
 
-/// Precomputed 64-point Gauss–Legendre node factors for a fixed Einasto shape parameter $\alpha_E$.
+/// Lanczos approximation to $\ln\Gamma(z)$ for $z > 0$ (relative accuracy $< 10^{-14}$).
+#[inline]
+fn ln_gamma_pos(z: f64) -> f64 {
+    const COEFFS: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.520_368_121_885_1,
+        -1_259.139_216_722_402_8,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507_343_278_686_905,
+        -0.138_571_095_265_720_12,
+        9.984_369_578_019_572e-6,
+        1.505_632_735_149_311_6e-7,
+    ];
+    let x = z - 1.0;
+    let mut sum = COEFFS[0];
+    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
+        sum += c / (x + i as f64);
+    }
+    let t = x + 7.5;
+    0.5 * (2.0 * PI).ln() + (x + 0.5) * t.ln() - t + sum.ln()
+}
+
+/// Regularized lower incomplete gamma function $P(a, x) = \gamma(a, x) / \Gamma(a)$ for $a > 0, x \ge 0$.
+/// Uses power series for $x < a + 1$ and modified Lentz continued fraction for $x \ge a + 1$.
+fn regularized_lower_gamma(a: f64, x: f64, ln_ga: f64) -> f64 {
+    if !a.is_finite() || a <= 0.0 || x <= 0.0 || x.is_nan() {
+        return 0.0;
+    }
+    if !x.is_finite() {
+        return 1.0;
+    }
+    if x < a + 1.0 {
+        let mut ap = a;
+        let mut term = 1.0 / a;
+        let mut sum = term;
+        for _ in 0..400 {
+            ap += 1.0;
+            term *= x / ap;
+            sum += term;
+            if term.abs() <= sum.abs() * 1.0e-15 {
+                break;
+            }
+        }
+        let log_factor = -x + a * x.ln() - ln_ga;
+        if log_factor < -745.0 {
+            0.0
+        } else {
+            (log_factor.exp() * sum).clamp(0.0, 1.0)
+        }
+    } else {
+        if x > a + 50.0 * a.sqrt() + 100.0 {
+            return 1.0;
+        }
+        const FPMIN: f64 = 1.0e-30;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / FPMIN;
+        let mut d = 1.0 / b.max(FPMIN);
+        let mut h = d;
+        for i in 1..=400 {
+            let fi = i as f64;
+            let an = -fi * (fi - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < FPMIN {
+                d = FPMIN;
+            }
+            c = b + an / c;
+            if c.abs() < FPMIN {
+                c = FPMIN;
+            }
+            d = 1.0 / d;
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() <= 1.0e-15 {
+                break;
+            }
+        }
+        let log_factor = -x + a * x.ln() - ln_ga;
+        let q = if log_factor < -745.0 {
+            0.0
+        } else {
+            log_factor.exp() * h
+        };
+        (1.0 - q).clamp(0.0, 1.0)
+    }
+}
+
+/// Precomputed analytical Einasto (1965) enclosed-mass constants for a fixed shape parameter $\alpha_E$.
 ///
-/// Since $(r'/r_{-2})^{\alpha_E} = (r/r_{-2})^{\alpha_E} \cdot t^{2\alpha_E}$, hoisting
-/// $t_k^{2\alpha_E}$ and $w_k \cdot \mathrm{half} \cdot t_k^5$ out of the per-radius loop reduces
-/// `powf` calls by $N_{\rm data}\times$ while preserving exact quadrature parity.
+/// Exact analytical integral (Retana-Montenegro et al. 2012, A&A 540, A70):
+/// $M_{\rm Ein}(<r) = \frac{4\pi r_{-2}^3 \rho_{-2} e^{2/\alpha_E}}{\alpha_E}
+/// \left(\frac{\alpha_E}{2}\right)^{3/\alpha_E} \Gamma\!\left(\frac{3}{\alpha_E}\right)
+/// P\!\left(\frac{3}{\alpha_E},\, \frac{2}{\alpha_E}(r/r_{-2})^{\alpha_E}\right)$,
+/// which preserves machine-precision accuracy and strict monotonicity across all $r/r_{-2} \in (0, \infty)$.
 #[derive(Debug, Clone, Copy)]
 struct EinastoQuadTable {
     alpha_e: f64,
-    neg_two_over_alpha: f64,
-    t5_w: [f64; 64],
-    t_2alpha: [f64; 64],
+    a: f64,
+    ln_ga: f64,
+    two_over_alpha: f64,
+    mass_prefactor: f64,
 }
 
 impl EinastoQuadTable {
     #[inline]
     fn new(alpha_e: f64) -> Self {
-        let mut t5_w = [0.0_f64; 64];
-        let mut t_2alpha = [0.0_f64; 64];
-        let mut idx = 0usize;
-        for &(a, b) in &[(0.0_f64, 0.5_f64), (0.5_f64, 1.0_f64)] {
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            for k in 0..16 {
-                let dx = half * GL32_HALF_X[k];
-                let hw = half * GL32_HALF_W[k];
-                let t_pos = mid + dx;
-                let t_neg = mid - dx;
-                t5_w[idx] = hw * t_pos.powi(5);
-                t_2alpha[idx] = (t_pos * t_pos).powf(alpha_e);
-                idx += 1;
-                t5_w[idx] = hw * t_neg.powi(5);
-                t_2alpha[idx] = (t_neg * t_neg).powf(alpha_e);
-                idx += 1;
-            }
-        }
+        let a = 3.0 / alpha_e;
+        let ln_ga = ln_gamma_pos(a);
+        let two_over_alpha = 2.0 / alpha_e;
+        let log_pref =
+            (4.0 * PI / alpha_e).ln() + two_over_alpha + a * (0.5 * alpha_e).ln() + ln_ga;
         Self {
             alpha_e,
-            neg_two_over_alpha: -(2.0 / alpha_e),
-            t5_w,
-            t_2alpha,
+            a,
+            ln_ga,
+            two_over_alpha,
+            mass_prefactor: log_pref.exp(),
         }
     }
 
@@ -430,16 +515,9 @@ impl EinastoQuadTable {
         if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || self.alpha_e <= 0.0 {
             return 0.0;
         }
-        let x_alpha = (r_kpc / r_m2_kpc).powf(self.alpha_e);
-        let c = self.neg_two_over_alpha;
-        let mut integral = 0.0_f64;
-        for i in 0..64 {
-            let exponent = c * (x_alpha * self.t_2alpha[i] - 1.0);
-            if exponent >= -700.0 {
-                integral += self.t5_w[i] * exponent.min(700.0).exp();
-            }
-        }
-        8.0 * PI * r_kpc.powi(3) * rho_m2 * integral
+        let x_inc = self.two_over_alpha * (r_kpc / r_m2_kpc).powf(self.alpha_e);
+        let p_inc = regularized_lower_gamma(self.a, x_inc, self.ln_ga);
+        r_m2_kpc.powi(3) * rho_m2 * self.mass_prefactor * p_inc
     }
 
     #[inline]
@@ -453,7 +531,7 @@ impl EinastoQuadTable {
 }
 
 /// Einasto (1965) enclosed mass $M_{\rm Ein}(<r) = 4\pi \int_0^r r'^2 \rho_{\rm Ein}(r')\,dr'$ [$M_\odot$]
-/// evaluated via composite 32-point Gauss–Legendre quadrature with $u = (r'/r)^{1/2}$ substitution.
+/// evaluated via the exact regularized lower incomplete gamma function $P(3/\alpha_E, (2/\alpha_E)(r/r_{-2})^{\alpha_E})$.
 #[inline]
 pub fn einasto_enclosed_mass_msun(r_kpc: f64, rho_m2: f64, r_m2_kpc: f64, alpha_e: f64) -> f64 {
     if r_kpc <= 0.0 || rho_m2 <= 0.0 || r_m2_kpc <= 0.0 || alpha_e <= 0.0 {
@@ -581,10 +659,13 @@ pub fn burkert_enclosed_mass_msun(r_kpc: f64, rho0: f64, r0_kpc: f64) -> f64 {
         return 0.0;
     }
     let x = r_kpc / r0_kpc;
-    let bracket = if x < 1.0e-4 {
-        // Stable Taylor expansion: (4/3) x^3 - x^4 + (4/5) x^5 - (4/3) x^6 ...
-        let x3 = x * x * x;
-        x3 * ((4.0 / 3.0) - x + 0.8 * x * x)
+    let bracket = if x < 1.0e-2 {
+        // Exact Taylor expansion of 2*ln(1+x) + ln(1+x^2) - 2*atan(x):
+        // (4/3)*x^3 - x^4 + (4/7)*x^7 - (1/2)*x^8 + O(x^11) (x^5 and x^6 vanish identically).
+        let x2 = x * x;
+        let x3 = x2 * x;
+        let x4 = x2 * x2;
+        x3 * ((4.0 / 3.0) - x + x4 * ((4.0 / 7.0) - 0.5 * x))
     } else {
         2.0 * x.ln_1p() + (x * x).ln_1p() - 2.0 * x.atan()
     };
@@ -3455,7 +3536,7 @@ mod tests {
                 let m_ref = 8.0 * PI * r_kpc.powi(3) * ref_integral;
                 let m_fast = quad.enclosed_mass_msun(r_kpc, rho_m2, r_m2);
                 assert!(
-                    (m_fast - m_ref).abs() <= 1e-12 * m_ref.abs().max(1.0),
+                    (m_fast - m_ref).abs() <= 1e-10 * m_ref.abs().max(1.0),
                     "Einasto mass mismatch at alpha={alpha_e}, r={r_kpc}: fast={m_fast} vs ref={m_ref}"
                 );
             }
@@ -3604,6 +3685,74 @@ mod tests {
                 (v_fast - v_ref).abs() <= 1e-13 * v_ref.abs().max(1.0),
                 "PreparedBurkert v_circ parity at r={r}: {v_fast} vs {v_ref}"
             );
+        }
+    }
+
+    #[test]
+    fn test_a56c11_burkert_taylor_expansion_accuracy_and_continuity() {
+        let rho0 = 1.0e7_f64;
+        let r0 = 10.0_f64;
+        // Exact integral of 4 u^2 / ((1+u)(1+u^2)) du = (4/3)x^3 - x^4 + (4/7)x^7 - (1/2)x^8 + O(x^11)
+        for &x in &[1.0e-6_f64, 1.0e-4, 5.0e-3, 9.99e-3] {
+            let m = burkert_enclosed_mass_msun(x * r0, rho0, r0);
+            let x2 = x * x;
+            let x3 = x2 * x;
+            let x4 = x2 * x2;
+            let expected_bracket = x3 * ((4.0 / 3.0) - x + x4 * ((4.0 / 7.0) - 0.5 * x));
+            let expected = PI * rho0 * r0.powi(3) * expected_bracket;
+            let rel = (m - expected).abs() / expected.max(1e-30);
+            assert!(rel < 1e-11, "Burkert small-x error at x={x:e}: rel={rel:.3e}");
+        }
+        // Smooth continuity across the x = 1e-2 branch switchover
+        let m_lo = burkert_enclosed_mass_msun(0.9999e-2 * r0, rho0, r0);
+        let m_hi = burkert_enclosed_mass_msun(1.0001e-2 * r0, rho0, r0);
+        assert!(m_hi > m_lo);
+        let rel_jump = (m_hi - m_lo) / m_lo;
+        // M(x) ~ x^3 -> dM/M ~ 3 * dx/x ~ 6e-4 for 2e-4 relative step
+        assert!(
+            (rel_jump - 6.0e-4).abs() < 2.0e-5,
+            "Discontinuity across x=1e-2 switchover: rel_jump={rel_jump:.6e}"
+        );
+    }
+
+    #[test]
+    fn test_a56c12_nfw_enclosed_mass_conserves_m200c_for_tiny_concentration() {
+        let m200c = 1.0e12_f64;
+        let c_tiny = 1.0e-5_f64;
+        let (r200, _, _) = nfw_params(m200c, c_tiny, 0.0);
+        let m_at_r200 = nfw_enclosed_mass_msun(r200, m200c, c_tiny, 0.0);
+        let rel = (m_at_r200 - m200c).abs() / m200c;
+        assert!(
+            rel < 1e-12,
+            "M_NFW(<R200c) must equal M200c for c={c_tiny:e}: got {m_at_r200:.6e} vs {m200c:.6e}"
+        );
+    }
+
+    #[test]
+    fn test_a56c13_einasto_enclosed_mass_monotonic_and_accurate_at_large_r() {
+        let rho_m2 = 2.0e6_f64;
+        let r_m2 = 15.0_f64;
+        for &alpha_e in &[0.17_f64, 1.0, 1.2] {
+            let quad = EinastoQuadTable::new(alpha_e);
+            let mut prev = 0.0_f64;
+            for &ratio in &[0.1_f64, 1.0, 10.0, 1.0e2, 1.0e4, 1.0e5, 1.0e6] {
+                let m = quad.enclosed_mass_msun(ratio * r_m2, rho_m2, r_m2);
+                assert!(
+                    m.is_finite() && m >= prev && m > 0.0,
+                    "Einasto mass non-monotonic or collapsed at alpha={alpha_e}, r/r_-2={ratio:e}: m={m:.6e}, prev={prev:.6e}"
+                );
+                prev = m;
+            }
+            // At alpha = 1.0 (exponential profile), exact total mass is 8*pi*r_s^3*rho_0
+            // with r_s = r_-2 / 2 and rho_0 = rho_-2 * e^2 => M_tot = pi * e^2 * r_-2^3 * rho_-2.
+            if (alpha_e - 1.0).abs() < 1e-12 {
+                let m_inf_exact = PI * 2.0_f64.exp() * r_m2.powi(3) * rho_m2;
+                let rel = (prev - m_inf_exact).abs() / m_inf_exact;
+                assert!(
+                    rel < 1e-12,
+                    "alpha=1.0 total mass mismatch: got={prev:.8e} vs exact={m_inf_exact:.8e} (rel={rel:.3e})"
+                );
+            }
         }
     }
 }

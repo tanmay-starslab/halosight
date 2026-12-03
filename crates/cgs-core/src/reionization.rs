@@ -848,9 +848,9 @@ fn solve_reionization_history(
         dq_dt * dt_ds
     };
 
-    // Integrate Q_HII(z) from z = 20 -> 4 with RK4
+    // Integrate Q_HII(z) from z = 20 -> 4 with RK4 starting from a neutral IGM
     let mut q_sub = [0.0_f64; N_SUB + 1];
-    let mut q = 0.0005; // Tiny primordial pre-reionization floor at z = 20
+    let mut q = 0.0;
     q_sub[0] = q;
     let h_6 = dz_sub / 6.0;
     for i in 0..N_SUB {
@@ -861,9 +861,10 @@ fn solve_reionization_history(
         let k3 = dq_dz_down(z - 0.5 * h, (q + 0.5 * h * k2).clamp(0.0, 1.0));
         let k4 = dq_dz_down(z - h, (q + h * k3).clamp(0.0, 1.0));
         let q_next = q + h_6 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
-        // Ensure physical monotonicity & bounds [0, 1]
+        // Ensure physical volume-fraction bounds [0, 1] without forcing monotonicity
+        // when recombination exceeds ionization (dQ_HII/dt < 0).
         if q_next.is_finite() {
-            q = q_next.clamp(q.clamp(0.0, 1.0), 1.0);
+            q = q_next.clamp(0.0, 1.0);
         }
         q_sub[i + 1] = q;
     }
@@ -2194,6 +2195,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_a56c10_ode_residual_and_bounds_without_forced_monotonicity() {
+        // Verify that solve_reionization_history integrates the exact Madau+99 / Robertson+15 ODE
+        // dQ/dt = n_dot_ion / n_H - Q / t_rec(z) within physical bounds [0, 1] without an
+        // artificial monotonicity clamp.
+        let model = UvlfModelKind::DoublePowerLaw;
+        let f_esc = 0.05;
+        let f_esc_slope = 2.5;
+        let log10_xi_ion = 25.4;
+        let m_uv_lim = -17.0;
+        let c_hii_z6 = 12.0;
+        let sigma_uv = 0.85;
+        let dust_scale = 1.0;
+
+        let hist = solve_reionization_history(
+            model,
+            f_esc,
+            f_esc_slope,
+            log10_xi_ion,
+            m_uv_lim,
+            c_hii_z6,
+            sigma_uv,
+            dust_scale,
+        );
+        assert!(hist.iter().all(|p| p.q_hii.is_finite() && (0.0..=1.0).contains(&p.q_hii)));
+
+        // Check ODE consistency at interior points where 0.01 < Q_HII < 0.99:
+        // hist is sorted ascending in z (z_0 = 4.0 .. z_N = 20.0), so ds = -dz > 0 corresponds
+        // to (q_low_z - q_high_z) / (z_high - z_low).
+        let nh_mpc3 = mean_nh_comoving_mpc3();
+        let xi_ion = 10.0_f64.powf(log10_xi_ion);
+        let mut checked = 0usize;
+        for w in hist.windows(2) {
+            let p_lo = &w[0];
+            let p_hi = &w[1];
+            if p_lo.q_hii > 0.01 && p_lo.q_hii < 0.99 && p_hi.q_hii > 0.01 && p_hi.q_hii < 0.99 {
+                let dz = p_hi.z - p_lo.z;
+                let dq_ds_num = (p_lo.q_hii - p_hi.q_hii) / dz;
+                let z_mid = 0.5 * (p_lo.z + p_hi.z);
+                let q_mid = 0.5 * (p_lo.q_hii + p_hi.q_hii);
+                let dt_ds = 1.0 / ((1.0 + z_mid) * hubble_z_s_inv(z_mid));
+                let rho_uv = integrate_rho_uv_cgs_mpc3(z_mid, model, m_uv_lim, sigma_uv, dust_scale);
+                let fesc_z = f_esc_at_z(z_mid, f_esc, f_esc_slope);
+                let c_z = clumping_factor_at_z(z_mid, c_hii_z6);
+                let t_rec = recombination_time_s(z_mid, c_z, 2.0e4);
+                let dq_ds_ode = ((fesc_z * xi_ion * rho_uv) / nh_mpc3 - q_mid / t_rec) * dt_ds;
+                let err = (dq_ds_num - dq_ds_ode).abs();
+                assert!(
+                    err < 0.05 * dq_ds_ode.abs().max(0.05),
+                    "Madau+99 ODE mismatch at z={z_mid:.2}: num={dq_ds_num:.5e} vs ode={dq_ds_ode:.5e}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "Expected >= 5 interior ODE points checked, got {checked}");
     }
 
     #[test]
