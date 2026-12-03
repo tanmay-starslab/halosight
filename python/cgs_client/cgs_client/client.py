@@ -24,7 +24,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
+
+from .jupyter import (
+    CgsResponse,
+    HaloSightWidget,
+    embed_workbench,
+    render_client_html,
+    wrap_response,
+)
 
 try:
     import numpy as _np  # type: ignore[import-not-found]
@@ -630,6 +638,44 @@ class CgsClient:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def _repr_html_(self) -> str:
+        """Render a rich HTML connection summary card in JupyterLab / IPython."""
+        return render_client_html(
+            base_url=self.base_url,
+            timeout=self.timeout,
+            has_token=bool(self.token),
+            ws_connected=self._ws is not None,
+            notification_count=len(self.notifications),
+        )
+
+    def embed(
+        self,
+        workspace: str | None = None,
+        object_id: str | None = None,
+        height: int = 680,
+        *,
+        width: int | str = "100%",
+        title: str = "HaloSight Workbench",
+        status: str | None = None,
+        theme: str | None = None,
+        toolkit: str | None = None,
+        extra_params: Mapping[str, Any] | None = None,
+    ) -> HaloSightWidget:
+        """Return a `HaloSightWidget` iframe pointing at this client's `base_url`."""
+        resolved_status = status if status is not None else ("connected" if self._ws is not None else "ready")
+        return embed_workbench(
+            self.base_url,
+            workspace=workspace,
+            object_id=object_id,
+            height=height,
+            width=width,
+            title=title,
+            status=resolved_status,
+            theme=theme,
+            toolkit=toolkit,
+            extra_params=extra_params,
+        )
+
     def _ws_url(self) -> str:
         parsed = urllib.parse.urlparse(self.base_url)
         scheme = "wss" if parsed.scheme == "https" else "ws"
@@ -668,11 +714,12 @@ class CgsClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                    return (
+                    parsed = (
                         json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
                         if raw
                         else {}
                     )
+                    return wrap_response(parsed, endpoint=path)
             except urllib.error.HTTPError as exc:
                 try:
                     raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
@@ -842,7 +889,7 @@ class CgsClient:
                             str(err.get("message", "Unknown JSON-RPC error")),
                             err.get("data"),
                         )
-                    return msg.get("result")
+                    return wrap_response(msg.get("result"), endpoint=f"rpc:{method}")
                 skipped_notifications += 1
                 if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
                     raise ConnectionError(
@@ -913,7 +960,7 @@ class CgsClient:
             ]
             result["entries"] = filtered
             result["count"] = len(filtered)
-        return result
+        return wrap_response(result, endpoint="/api/catalogs")
 
     def load_snapshot(
         self,
