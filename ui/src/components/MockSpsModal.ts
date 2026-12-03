@@ -10,6 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type MockSpsTabId = 'imaging' | 'spectrum' | 'kauffmann' | 'gradients';
 export type SpsPresetId =
   | 'fire2_spiral'
@@ -241,6 +242,20 @@ function fmtSigned(v: number, digits = 2): string {
 }
 
 export class MockSpsModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
@@ -336,9 +351,11 @@ export class MockSpsModal {
       }
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (this.sspAbortCtrl) {
       this.sspAbortCtrl.abort();
       this.sspAbortCtrl = null;
@@ -372,7 +389,7 @@ export class MockSpsModal {
           <div class="sps-header-left">
             <span class="sps-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
             <h2 class="sps-title">${formatMathHtml('SPS, Lick Indices & Mock JWST / HST / Rubin / Roman Studio')}</h2>
-            <span class="sps-status mono" data-slot="status">Ready</span>
+            <span class="sps-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="sps-header-controls">
             <label class="sps-select-wrap" data-tip-title="Galaxy Model / Snapshot" data-tip="Switch between 4 calibrated galaxy models or active simulation PartType4 star particles.">
@@ -2120,6 +2137,7 @@ export class MockSpsModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

@@ -16,6 +16,8 @@ import {
   type StudioSettings,
 } from '../state/settingsStore';
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
@@ -27,6 +29,7 @@ import {
   type TerminalSessionSummary,
 } from './TerminalWorkbenchPanel';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type AgentDashboardTab =
   | 'tasks'
   | 'orchestrator'
@@ -720,6 +723,20 @@ export function formatByteSize(bytes: number): string {
 }
 
 export class AgentDashboardModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLDivElement;
 
   private readonly apiBase: string;
@@ -1009,8 +1026,7 @@ export class AgentDashboardModal {
     this.el.addEventListener('keydown', (ev) => {
       if (!this.openState) return;
       if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
+        consumeEscapeEvent(ev);
         this.close();
         return;
       }
@@ -1035,6 +1051,8 @@ export class AgentDashboardModal {
     });
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   isOpen(): boolean {
     return this.openState;
   }
@@ -1049,12 +1067,14 @@ export class AgentDashboardModal {
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.dialogEl)).activate({ focusFirst: false });
     this.renderNav();
     this.renderBody();
     void this.refreshAll();
 
     const activeBtn = this.navListEl.querySelector<HTMLButtonElement>('[aria-selected="true"]');
     activeBtn?.focus();
+      this._bindRovingTablists();
   }
 
   private cancelActiveAgentTask(): void {
@@ -1087,6 +1107,8 @@ export class AgentDashboardModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
@@ -1107,6 +1129,8 @@ export class AgentDashboardModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.destroyed = true;
     this.openState = false;
     this.orcaPanel?.destroy();

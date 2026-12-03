@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -642,6 +643,20 @@ function isLightTheme(): boolean {
 }
 
 export class CosmicRaysModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
@@ -705,9 +720,11 @@ export class CosmicRaysModal {
     void this.loadBenchmarksIfNeeded().then(() => {
       if (this.openState) return this.runCompute();
     });
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -720,6 +737,7 @@ export class CosmicRaysModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.openState = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
@@ -776,7 +794,7 @@ export class CosmicRaysModal {
             </div>
           </div>
           <div class="cr-header-actions">
-            <span class="cr-status-pill" data-slot="status">Ready</span>
+            <span class="cr-status-pill" data-slot="status" role="status" aria-live="polite">Ready</span>
             <button
               type="button"
               class="icon-btn"

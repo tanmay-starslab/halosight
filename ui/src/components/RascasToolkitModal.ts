@@ -11,6 +11,9 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_SANS } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type RascasResonantLine = 'lya' | 'mgii' | 'civ';
 export type RascasIfuInstrument = 'muse_wide' | 'muse_deep' | 'kcwi_medium' | 'kcwi_small';
 
@@ -652,7 +655,22 @@ function sampleViridis(t: number): [number, number, number] {
 }
 
 export class RascasToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly options: RascasToolkitModalOptions;
   private backdrop: HTMLDivElement | null = null;
   private req: RascasToolkitRequest = defaultRascasRequest();
@@ -667,6 +685,7 @@ export class RascasToolkitModal {
   private statusRequestGen = 0;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'Escape' && this.openState) {
+      consumeEscapeEvent(e);
       this.close();
     }
   };
@@ -703,6 +722,7 @@ export class RascasToolkitModal {
     }
     if (this.backdrop) {
       this.backdrop.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
       this.backdrop.setAttribute('aria-hidden', 'false');
     }
     this.openState = true;
@@ -711,9 +731,12 @@ export class RascasToolkitModal {
     closeBtn?.focus();
     void this.fetchStatus();
     void this.runSimulation();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.openState = false;
     this.abortPendingRequests();
     window.removeEventListener('keydown', this.onKeyDown);
@@ -728,6 +751,8 @@ export class RascasToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     this.backdrop?.remove();
     this.backdrop = null;

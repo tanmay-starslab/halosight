@@ -8,6 +8,8 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type RbcodesContinuumBasis = 'legendre' | 'chebyshev';
 export type RbcodesInstrumentId = 'cos' | 'hires' | 'uves' | 'muse' | 'jwst';
 
@@ -729,7 +731,22 @@ function ensureStyles(): void {
 }
 
 export class RbcodesToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: RbcodesToolkitModalOptions;
   private backdrop: HTMLDivElement | null = null;
   private isOpenFlag = false;
@@ -780,6 +797,7 @@ export class RbcodesToolkitModal {
         : null;
     this.backdrop.classList.remove('hidden');
     this.backdrop.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.classList.toggle('popout', this.isPopout);
     this.isOpenFlag = true;
     uisfx.play('popover-open');
@@ -788,9 +806,12 @@ export class RbcodesToolkitModal {
     this.q<HTMLButtonElement>('#rbc-close-btn')?.focus();
     void this.fetchBridgeStatus();
     void this.runAnalysis();
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpenFlag) return;
     this.abortPendingRequests();
     this.isOpenFlag = false;
@@ -805,6 +826,8 @@ export class RbcodesToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     for (const obs of this.resizeObservers) obs.disconnect();
     this.resizeObservers = [];

@@ -105,8 +105,10 @@ pub(crate) async fn run_bounded_command<P: AsRef<OsStr>, S: AsRef<OsStr>>(
             Stdio::null()
         })
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(BoundedCommandError::Spawn)?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
     let stdout = child.stdout.take().ok_or_else(|| {
         BoundedCommandError::Io(std::io::Error::other("subprocess stdout pipe unavailable"))
     })?;
@@ -142,10 +144,15 @@ pub(crate) async fn run_bounded_command<P: AsRef<OsStr>, S: AsRef<OsStr>>(
     };
 
     match tokio::time::timeout(timeout, run_fut).await {
-        Ok(res) => res,
+        Ok(res) => {
+            pg_guard.disarm();
+            res
+        }
         Err(_) => {
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
+            pg_guard.disarm();
             Err(BoundedCommandError::Timeout)
         }
     }

@@ -8,6 +8,9 @@ import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type SimCodeId =
   | 'IllustrisTNG'
   | 'FIRE-2/GIZMO'
@@ -603,7 +606,22 @@ function viridisRgb(t: number): [number, number, number] {
 }
 
 export class TridentYtToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: TridentYtToolkitModalOptions;
   private req: TridentYtRequestPayload = defaultTridentYtRequest();
   private result: TridentYtResultPayload | null = null;
@@ -639,6 +657,7 @@ export class TridentYtToolkitModal {
 
     this.onKeyDown = (ev: KeyboardEvent) => {
       if (!ev.defaultPrevented && ev.key === 'Escape' && this.isOpen() && !this.popoutMode) {
+        consumeEscapeEvent(ev);
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation();
@@ -673,6 +692,7 @@ export class TridentYtToolkitModal {
     this.popoutMode = Boolean(options?.popout);
     this.el.classList.toggle('tyt-popout', this.popoutMode);
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.render();
@@ -684,9 +704,12 @@ export class TridentYtToolkitModal {
     (firstFocusable ?? dialog).focus();
     void this.fetchEngineStatus();
     void this.runToolkit();
+      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     this.loading = false;
     if (!this.isOpen()) return;
@@ -701,6 +724,8 @@ export class TridentYtToolkitModal {
   }
 
   public dispose(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.abortPendingRequests();
     this.loading = false;
     this.unsubscribeTheme?.();
@@ -1099,7 +1124,7 @@ export class TridentYtToolkitModal {
     if (!panel) return;
 
     if (this.errorMsg) {
-      panel.innerHTML = `<div class="tyt-error">${escapeHtml(this.errorMsg)}</div>`;
+      panel.innerHTML = `<div class="tyt-error" role="alert" aria-live="assertive">${escapeHtml(this.errorMsg)}</div>`;
       return;
     }
 

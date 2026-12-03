@@ -23,6 +23,7 @@ import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 interface FsEntry {
   name: string;
   path: string;
@@ -1442,6 +1443,7 @@ export class Hdf5Modal {
         uisfx.play('select');
         void this.attachCatalogPath(this.catPathInput.value.trim());
       } else if (e.key === 'Escape') {
+      consumeEscapeEvent(e);
         uisfx.play('popover-close');
         store.patch({ hdf5ModalOpen: false });
       }
@@ -1543,6 +1545,7 @@ export class Hdf5Modal {
         uisfx.play('select');
         void this.openPath(this.pathInput.value.trim());
       } else if (e.key === 'Escape') {
+      consumeEscapeEvent(e);
         uisfx.play('popover-close');
         store.patch({ hdf5ModalOpen: false });
       }

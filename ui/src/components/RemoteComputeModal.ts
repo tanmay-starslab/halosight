@@ -6,6 +6,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml as escHtml } from '../utils/mathFormat';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type SchedulerKind = 'auto' | 'direct' | 'slurm' | 'pbs' | 'lsf';
 export type ConnectionStateKind = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -214,6 +215,7 @@ export class RemoteComputeModal {
   private openState = false;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();

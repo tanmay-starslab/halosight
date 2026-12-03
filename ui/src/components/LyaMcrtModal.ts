@@ -22,6 +22,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type LyaMcrtTabId = 'profile' | 'lyc' | 'halo' | 'diagnostics';
 export type LyaPresetId =
   | 'outflow_starburst'
@@ -580,6 +581,20 @@ function ensureLyaMcrtStyles(): void {
 }
 
 export class LyaMcrtModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
@@ -628,9 +643,11 @@ export class LyaMcrtModal {
     this.syncTabs();
     uisfx.play('popover-open');
     void this.ensureBenchmarksAndRun();
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -755,7 +772,7 @@ export class LyaMcrtModal {
             <button type="button" class="lya-btn" data-action="copy-latex" data-tip-title="Copy ApJ LaTeX Table" data-tip="Copy publication-ready deluxetable summary for AAS / ApJ manuscripts.">Copy ApJ LaTeX</button>
             <button type="button" class="lya-btn" data-action="copy-bibtex" data-tip-title="Copy ADS BibTeX" data-tip="Copy verified BibTeX citations (Neufeld+90, Verhamme+06/15, Gronke+16, Leclercq+17, Wisotzki+18, Izotov+18, RASCAS).">Copy BibTeX</button>
           </div>
-          <span class="lya-status" data-slot="status">Ready</span>
+          <span class="lya-status" data-slot="status" role="status" aria-live="polite">Ready</span>
         </div>
       </div>
     `;
@@ -1701,6 +1718,7 @@ export class LyaMcrtModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

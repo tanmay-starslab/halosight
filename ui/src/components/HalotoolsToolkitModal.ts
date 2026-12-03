@@ -7,6 +7,9 @@ import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type HaloModelFamilyId = 'tinker10' | 'sheth_tormen';
 
 export type HodSurveyPresetId =
@@ -537,7 +540,22 @@ function injectStyles(): void {
 }
 
 export class HalotoolsToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly opts: HalotoolsToolkitModalOptions;
   private domMounted = false;
   private isOpenFlag = false;
@@ -556,6 +574,7 @@ export class HalotoolsToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.isOpenFlag && e.key === 'Escape' && !this.isPopoutMode) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -598,6 +617,7 @@ export class HalotoolsToolkitModal {
     }
     this.isOpenFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.toggle('ht-popout', this.isPopoutMode);
     this.el.setAttribute('aria-hidden', 'false');
     if (typeof document !== 'undefined') {
@@ -612,9 +632,12 @@ export class HalotoolsToolkitModal {
     this.syncControlsToState();
     void this.fetchEngineStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.abortPendingRequests();
     this.isOpenFlag = false;
     if (typeof document !== 'undefined') {
@@ -632,6 +655,8 @@ export class HalotoolsToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.abortPendingRequests();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;

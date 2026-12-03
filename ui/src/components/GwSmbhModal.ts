@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type GwSmbhTabId = 'strain' | 'hardening' | 'sgwb' | 'recoil';
 export type GwPresetId = 'lisa_golden' | 'nanograv_pta' | 'jwst_seed' | 'tng50_merger' | 'gw150914';
 
@@ -261,6 +262,20 @@ function fmtGyr(gyr: number): string {
 }
 
 export class GwSmbhModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -339,9 +354,11 @@ export class GwSmbhModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -365,6 +382,7 @@ export class GwSmbhModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.dispose();
   }
 
@@ -416,7 +434,7 @@ export class GwSmbhModal {
           <div class="gw-header-left">
             <span class="gw-header-icon" aria-hidden="true">${iconSvg('shockwave', 14)}</span>
             <h2 class="gw-title">${formatMathHtml('GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio')}</h2>
-            <span class="gw-status mono" data-slot="status">Ready</span>
+            <span class="gw-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="gw-header-controls">
             <label class="gw-preset-wrap" data-tip-title="Landmark Binary Presets" data-tip="Switch between LISA golden SMBH, NANOGrav PTA nanohertz binary, JWST z = 7 seed, TNG50-1 major merger, and GW150914 LVK anchor.">

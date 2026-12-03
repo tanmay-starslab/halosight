@@ -4,6 +4,9 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
 export type PhoebePresetId =
@@ -327,7 +330,22 @@ export interface PhoebeOpenOptions {
 }
 
 export class PhoebeToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly callbacks: PhoebeToolkitModalCallbacks;
   private overlay: HTMLDivElement | null = null;
   private activePreset: PhoebePresetId = 'detached_kepler';
@@ -384,6 +402,7 @@ export class PhoebeToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.overlay.hidden = false;
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.overlay.classList.add('open');
     this.overlay.setAttribute('aria-hidden', 'false');
     if (opts.popout) {
@@ -402,9 +421,12 @@ export class PhoebeToolkitModal {
     (firstFocusable ?? dialog).focus();
     void this.fetchBridgeStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.isOpen = false;
     this.clearPendingTimersAndRequests();
     this.detachKeyHandler();
@@ -420,6 +442,8 @@ export class PhoebeToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -444,6 +468,7 @@ export class PhoebeToolkitModal {
     if (this.onKeyDownBound) return;
     this.onKeyDownBound = (e: KeyboardEvent) => {
       if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen) {
+        consumeEscapeEvent(e);
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();

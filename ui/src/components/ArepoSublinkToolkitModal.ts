@@ -8,6 +8,8 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
 import { fmtSciHtml } from '../utils/safeFormat';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export { fmtSciHtml };
 export type ArepoSublinkPresetId =
   | 'tng50_mw_analog'
@@ -259,6 +261,7 @@ const FOCUSABLE_SELECTOR =
 
 export class ArepoSublinkToolkitModal {
   readonly el: HTMLElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private params: ArepoSublinkParams = { ...PRESET_DEFAULTS.tng50_mw_analog };
   private activeTab: ArepoSublinkTabId = 'voronoi';
@@ -300,6 +303,7 @@ export class ArepoSublinkToolkitModal {
 
     this.openFlag = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
 
@@ -314,6 +318,7 @@ export class ArepoSublinkToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -341,6 +346,7 @@ export class ArepoSublinkToolkitModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     this.unbindTablist?.();
     this.unbindTablist = null;
@@ -352,6 +358,7 @@ export class ArepoSublinkToolkitModal {
   private handleKeydown(ev: KeyboardEvent): void {
     if (!this.openFlag) return;
     if (!ev.defaultPrevented && ev.key === 'Escape') {
+      consumeEscapeEvent(ev);
       ev.preventDefault();
       ev.stopPropagation();
       ev.stopImmediatePropagation();
@@ -400,7 +407,7 @@ export class ArepoSublinkToolkitModal {
             <span class="arepo-icon">${iconSvg('history-tree')}</span>
             <div>
               <h2>AREPO / SubLink Voronoi &amp; Merger-Tree Studio</h2>
-              <span class="arepo-subtitle">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
+              <span class="arepo-subtitle" role="status" aria-live="polite">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
             </div>
           </div>
           <div class="arepo-header-actions">

@@ -9,6 +9,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type TransientsTabId = 'lightcurves' | 'kilonova' | 'tde' | 'snr';
 export type TransientKindId = 'sn_ia' | 'sn_iip' | 'sn_ibc' | 'kilonova' | 'tde';
 
@@ -266,6 +267,20 @@ export const PRESET_DEFAULTS: Record<
 };
 
 export class TransientsModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -360,9 +375,11 @@ export class TransientsModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -386,6 +403,7 @@ export class TransientsModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.dispose();
   }
 
@@ -426,7 +444,7 @@ export class TransientsModal {
           <div class="trn-header-left">
             <span class="trn-header-icon" aria-hidden="true">${iconSvg('star', 14)}</span>
             <h2 class="trn-title">${formatMathHtml('Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain Studio')}</h2>
-            <span class="trn-status mono" data-slot="status">Ready</span>
+            <span class="trn-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="trn-header-controls">
             <label class="trn-preset-wrap" data-tip-title="Transient Channel Preset" data-tip="Switch between Type Ia Arnett, Type II-P Popov plateau, Stripped SN Ib/c, AT2017gfo r-process kilonova, and SMBH TDE.">

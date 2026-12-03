@@ -8,6 +8,9 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
 export type EazyPresetId =
   | 'jwst_highz_dropout'
@@ -520,7 +523,22 @@ function ensureStyles(): void {
 }
 
 export class EazySextractorToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private activeTab: EazySepTabId = 'eazy';
   private activeExportDoc: ExportDocId = 'zphot_param';
@@ -561,6 +579,7 @@ export class EazySextractorToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.isOpen()) {
+      consumeEscapeEvent(e);
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
@@ -639,6 +658,7 @@ export class EazySextractorToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (initialTab) this.activeTab = initialTab;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     this.syncTabButtons();
     this.render();
@@ -653,6 +673,7 @@ export class EazySextractorToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawCanvases());
     }
+      this._bindRovingTablists();
   }
 
   private abortPendingRun(): void {
@@ -666,6 +687,8 @@ export class EazySextractorToolkitModal {
 
   close(): void {
     this.abortPendingRun();
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
@@ -676,6 +699,8 @@ export class EazySextractorToolkitModal {
 
   destroy(): void {
     this.abortPendingRun();
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     window.removeEventListener('resize', this.onWindowResize);
     window.removeEventListener('keydown', this.onKeyDown);
     if (this.resizeObserver) {

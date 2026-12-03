@@ -760,7 +760,7 @@ export class VoInteropModal {
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                   <span class="vo-samp-pill offline" data-samp-pill>
-                    <span class="vo-status-dot"></span>
+                    <span class="vo-status-dot" role="status" aria-live="polite"></span>
                     <span>Checking ~/.samp...</span>
                   </span>
                   <button type="button" class="mini-pill-btn" data-samp-refresh>
@@ -815,7 +815,7 @@ export class VoInteropModal {
                   </button>
                 </div>
               </div>
-              <div class="vo-status-msg mono" data-samp-log>Ready to broadcast via ~/.samp XML-RPC or download IVOA VOTable 1.4 below.</div>
+              <div class="vo-status-msg mono" data-samp-log role="status" aria-live="polite">Ready to broadcast via ~/.samp XML-RPC or download IVOA VOTable 1.4 below.</div>
             </div>
 
             <div class="vo-section-card">
@@ -860,7 +860,7 @@ export class VoInteropModal {
               </div>
               <div class="vo-pill-row" data-vot-ucds></div>
               <pre class="vo-code-box" data-vot-preview>Loading IVOA VOTable 1.4 XML...</pre>
-              <div class="vo-status-msg" data-vot-parse-status></div>
+              <div class="vo-status-msg" data-vot-parse-status role="status" aria-live="polite"></div>
             </div>
           </section>
 
@@ -903,7 +903,7 @@ export class VoInteropModal {
                 </div>
               </div>
               <textarea class="vo-textarea" data-session-paste aria-label="Paste .cgs.json session bundle contents" placeholder='Paste .cgs.json bundle contents here...'></textarea>
-              <div class="vo-status-msg" data-session-val-status></div>
+              <div class="vo-status-msg" data-session-val-status role="status" aria-live="polite"></div>
             </div>
           </section>
 
@@ -951,7 +951,7 @@ export class VoInteropModal {
         </div>
 
         <div class="vo-footer">
-          <span class="vo-status-msg" data-vo-footer-status>IVOA VOTable 1.4 / SAMP 1.3 / Reproducible Provenance Engine</span>
+          <span class="vo-status-msg" data-vo-footer-status role="status" aria-live="polite">IVOA VOTable 1.4 / SAMP 1.3 / Reproducible Provenance Engine</span>
           <span class="mono">Loopback-Only SAMP Security | Pure-Rust Core</span>
         </div>
       </div>
@@ -1371,7 +1371,7 @@ export class VoInteropModal {
   private renderSampStatus(status: SampStatusPayload): void {
     const online = status.hub_detected && status.connected;
     this.sampPillEl.className = `vo-samp-pill ${online ? 'online' : 'offline'}`;
-    this.sampPillEl.innerHTML = `<span class="vo-status-dot"></span><span>${escapeHtml(
+    this.sampPillEl.innerHTML = `<span class="vo-status-dot" role="status" aria-live="polite"></span><span>${escapeHtml(
       online ? 'SAMP 1.3 Hub Connected' : 'SAMP Hub Offline',
     )}</span>`;
 

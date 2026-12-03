@@ -15,6 +15,8 @@
 import { API_BASE } from '../api/client';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
@@ -449,6 +451,8 @@ export class UpstreamDynamicsWorkbenchModal {
     this.el.id = 'upstream-dynamics-workbench-modal';
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   public isOpen(): boolean {
     return this.overlay !== null && this.overlay.style.display !== 'none';
   }
@@ -460,6 +464,7 @@ export class UpstreamDynamicsWorkbenchModal {
     if (this.overlay) {
       this.overlay.style.display = 'flex';
       this.overlay.setAttribute('aria-hidden', 'false');
+      (this.focusTrap ??= new ModalFocusTrap(this.overlay)).activate();
       uisfx.play('popover-open');
     }
     if (!this.statusData) {
@@ -490,6 +495,7 @@ export class UpstreamDynamicsWorkbenchModal {
   }
 
   public close(): void {
+    this.focusTrap?.deactivate();
     if (this.overlay) {
       this.overlay.style.display = 'none';
       this.overlay.setAttribute('aria-hidden', 'true');
@@ -505,6 +511,7 @@ export class UpstreamDynamicsWorkbenchModal {
   }
 
   public destroy(): void {
+    this.focusTrap?.destroy();
     this.runAbort?.abort();
     this.runAbort = null;
     this.icAbort?.abort();
@@ -570,7 +577,7 @@ export class UpstreamDynamicsWorkbenchModal {
     this.boundKeyHandler = (e: KeyboardEvent) => {
       if (!this.isOpen()) return;
       if (e.key === 'Escape') {
-        e.preventDefault();
+        consumeEscapeEvent(e);
         this.close();
         return;
       }
