@@ -238,6 +238,7 @@ export function getBrandLogoOption(id: BrandLogoId): BrandLogoOption {
 }
 
 export type IconStyleId =
+  | 'monochrome-integrated'
   | 'liquid-crystal'
   | 'obsidian-titanium'
   | 'tactile-3d'
@@ -252,6 +253,11 @@ export interface IconStyleOption {
 }
 
 export const ICON_STYLE_OPTIONS: readonly IconStyleOption[] = [
+  {
+    id: 'monochrome-integrated',
+    label: 'Monochrome Integrated',
+    subtitle: 'Clean 1.6px currentColor hairline',
+  },
   {
     id: 'liquid-crystal',
     label: 'Liquid Crystal',
@@ -982,6 +988,7 @@ function isValidBrandLogo(v: unknown): v is BrandLogoId {
 
 export function isValidIconStyle(v: unknown): v is IconStyleId {
   return (
+    v === 'monochrome-integrated' ||
     v === 'liquid-crystal' ||
     v === 'obsidian-titanium' ||
     v === 'tactile-3d' ||
@@ -1345,7 +1352,7 @@ export function getDefaultSettings(): StudioSettings {
     accentTheme: 'sapphire',
     workspaceLayoutPreset: 'balanced',
     brandLogo: 'solar_sapphire',
-    iconStyle: 'liquid-crystal',
+    iconStyle: 'monochrome-integrated',
     colorblindSafe: false,
     mathTypography: 'latex',
     uiDensity: 'standard',

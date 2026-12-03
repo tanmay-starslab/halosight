@@ -15,7 +15,8 @@ import {
 import { RENDER_GLASS_ICONS } from '../renderGlassIcons';
 import { SHELL_GLASS_ICONS } from '../shellGlassIcons';
 
-const ALL_SIX_ICON_STYLES: readonly IconStyleId[] = [
+const ALL_SEVEN_ICON_STYLES: readonly IconStyleId[] = [
+  'monochrome-integrated',
   'liquid-crystal',
   'obsidian-titanium',
   'tactile-3d',
@@ -68,12 +69,12 @@ function withMockDomAndStorage(run: (env: {
   }
 }
 
-describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-Function Audit', () => {
-  it('defaults iconStyle to liquid-crystal, validates all 6 styles, persists, and syncs documentElement.dataset.iconStyle', () => {
-    assert.equal(getDefaultSettings().iconStyle, 'liquid-crystal');
-    assert.equal(ICON_STYLE_OPTIONS.length, 6);
+describe('HaloSight Switchable Icon System (Monochrome Integrated Default + 6 Expressive Styles)', () => {
+  it('defaults iconStyle to monochrome-integrated, validates all 7 styles, persists, and syncs documentElement.dataset.iconStyle', () => {
+    assert.equal(getDefaultSettings().iconStyle, 'monochrome-integrated');
+    assert.equal(ICON_STYLE_OPTIONS.length, 7);
 
-    for (const style of ALL_SIX_ICON_STYLES) {
+    for (const style of ALL_SEVEN_ICON_STYLES) {
       assert.equal(isValidIconStyle(style), true, `Expected ${style} to be valid`);
       assert.equal(sanitizeSettingsPatch({ iconStyle: style }).iconStyle, style);
       assert.equal(getIconStyleOption(style).id, style);
@@ -84,16 +85,17 @@ describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-F
     assert.equal(sanitizeSettingsPatch({ iconStyle: 'not-a-real-style' }).iconStyle, undefined);
 
     withMockDomAndStorage(({ storage, fakeEl }) => {
-      assert.equal(settingsStore.get().iconStyle, 'liquid-crystal');
+      assert.equal(settingsStore.get().iconStyle, 'monochrome-integrated');
 
       // Cycle through non-default styles first so every transition triggers DOM sync + persistence
       const cycleOrder: readonly IconStyleId[] = [
+        'liquid-crystal',
         'obsidian-titanium',
         'tactile-3d',
         'enamel-jewel',
         'spatial-frosted',
         'satin-vibrant',
-        'liquid-crystal',
+        'monochrome-integrated',
       ];
       for (const style of cycleOrder) {
         settingsStore.update({ iconStyle: style });
@@ -107,8 +109,8 @@ describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-F
       assert.equal(fakeEl.dataset.iconStyle, 'enamel-jewel');
 
       settingsStore.reset();
-      assert.equal(settingsStore.get().iconStyle, 'liquid-crystal');
-      assert.equal(fakeEl.dataset.iconStyle, 'liquid-crystal');
+      assert.equal(settingsStore.get().iconStyle, 'monochrome-integrated');
+      assert.equal(fakeEl.dataset.iconStyle, 'monochrome-integrated');
     });
   });
 
@@ -224,9 +226,9 @@ describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-F
     assert.ok(labsHubSrc.includes("getLabGlassIcon(entry.id, 40, 'hub')"), 'LabsHubModal lab icons must be 40-44px');
   });
 
-  it('defines all 6 [data-icon-style="..."] CSS themes in BOTH Dark and Light modes with isolated previews and prefers-reduced-motion compliance', () => {
+  it('defines all 7 [data-icon-style="..."] CSS themes in BOTH Dark and Light modes with isolated previews and prefers-reduced-motion compliance', () => {
     const css = uiSrc('styles/glass-icons.css');
-    for (const style of ALL_SIX_ICON_STYLES) {
+    for (const style of ALL_SEVEN_ICON_STYLES) {
       assert.ok(
         css.includes(`[data-icon-style='${style}'] .hs-glass-icon`),
         `glass-icons.css missing dark/base rule for [data-icon-style='${style}'] .hs-glass-icon`,
@@ -246,8 +248,8 @@ describe('HaloSight 6-Style Switchable Icon System, Larger Sizing & Unique-Per-F
     }
     const backdropDecls = css.match(/--hs-icon-backdrop:/g) ?? [];
     assert.ok(
-      backdropDecls.length >= 14,
-      `Expected --hs-icon-backdrop to be explicitly declared in base + all 6 dark/light blocks (>=14), got ${backdropDecls.length}`,
+      backdropDecls.length >= 16,
+      `Expected --hs-icon-backdrop to be explicitly declared in base + all 7 dark/light blocks (>=16), got ${backdropDecls.length}`,
     );
     assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'glass-icons.css must honor prefers-reduced-motion');
     assert.ok(!/[\u00b7\u2022]/.test(css), 'glass-icons.css must contain zero middle dots or bullets');
