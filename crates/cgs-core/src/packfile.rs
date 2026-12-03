@@ -291,6 +291,9 @@ pub enum PackfileError {
         expected: u32,
         actual: u32,
     },
+
+    #[error("packfile writer sink must be empty (found {0} existing bytes)")]
+    NonEmptySink(u64),
 }
 
 // ── Pure-Rust IEEE 802.3 CRC32 (const lookup table, zero extra dependencies) ──
@@ -396,7 +399,7 @@ fn decode_header(buf: &[u8; PACKFILE_HEADER_SIZE as usize]) -> Result<PackfileHe
 }
 
 fn serialize_toc(entries: &[PackTocEntry]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len() * 64);
+    let mut out = Vec::with_capacity(entries.len().saturating_mul(64));
     for entry in entries {
         let obj_bytes = entry.key.object_id.as_bytes();
         let fld_bytes = entry.key.field.as_bytes();
@@ -643,8 +646,15 @@ impl PackfileWriter<File> {
 }
 
 impl<W: Write + Seek> PackfileWriter<W> {
-    /// Initialize a `CGSPACK1` writer over any `Write + Seek` sink (such as `File` or `Cursor<Vec<u8>>`).
+    /// Initialize a `CGSPACK1` writer over any empty `Write + Seek` sink (such as a newly created `File` or empty `Cursor<Vec<u8>>`).
+    ///
+    /// Returns [`PackfileError::NonEmptySink`] if the sink already contains bytes so stale
+    /// trailing data cannot corrupt the finalized packfile.
     pub fn new(mut writer: W) -> Result<Self, PackfileError> {
+        let existing_len = writer.seek(SeekFrom::End(0))?;
+        if existing_len != 0 {
+            return Err(PackfileError::NonEmptySink(existing_len));
+        }
         writer.seek(SeekFrom::Start(0))?;
         let placeholder = [0u8; PACKFILE_HEADER_SIZE as usize];
         writer.write_all(&placeholder)?;
@@ -726,6 +736,12 @@ impl<W: Write + Seek> PackfileWriter<W> {
 
         let compressed_len = match codec {
             CompressionCodec::None => {
+                if raw_len > self.limits.max_entry_compressed_bytes {
+                    return Err(PackfileError::OversizedEntry(format!(
+                        "compressed_len {} exceeds limit {}",
+                        raw_len, self.limits.max_entry_compressed_bytes
+                    )));
+                }
                 self.writer.write_all(raw_bytes)?;
                 raw_len
             }
@@ -793,6 +809,20 @@ impl<W: Write + Seek> PackfileWriter<W> {
         voxels: &[f32],
         codec: CompressionCodec,
     ) -> Result<PackTocEntry, PackfileError> {
+        let raw_len = (voxels.len() as u64).checked_mul(4).ok_or_else(|| {
+            PackfileError::DimensionMismatch("f32 volume byte length overflow".to_string())
+        })?;
+        if let Some(expected) = expected_raw_len_for_typed(PackDtype::F32Le, dims)? {
+            if raw_len != expected {
+                return Err(PackfileError::DimensionMismatch(format!(
+                    "dtype {:?} dims {:?} expects {} bytes, got {}",
+                    PackDtype::F32Le,
+                    dims,
+                    expected,
+                    raw_len
+                )));
+            }
+        }
         let mut raw = Vec::with_capacity(voxels.len().saturating_mul(4));
         for &v in voxels {
             raw.extend_from_slice(&v.to_le_bytes());
@@ -910,6 +940,7 @@ pub struct PackfileReader<R: Read + Seek> {
     reader: R,
     header: PackfileHeader,
     entries: Vec<PackTocEntry>,
+    limits: PackfileLimits,
 }
 
 impl PackfileReader<File> {
@@ -987,7 +1018,13 @@ impl<R: Read + Seek> PackfileReader<R> {
         }
 
         reader.seek(SeekFrom::Start(header.toc_offset))?;
-        let mut toc_bytes = vec![0u8; header.toc_len as usize];
+        let toc_len_usize = usize::try_from(header.toc_len).map_err(|_| {
+            PackfileError::OversizedToc(format!(
+                "toc_len {} exceeds platform addressable size",
+                header.toc_len
+            ))
+        })?;
+        let mut toc_bytes = vec![0u8; toc_len_usize];
         reader.read_exact(&mut toc_bytes)?;
 
         let actual_toc_crc = crc32_ieee(&toc_bytes);
@@ -1003,6 +1040,7 @@ impl<R: Read + Seek> PackfileReader<R> {
             reader,
             header,
             entries,
+            limits,
         })
     }
 
@@ -1063,8 +1101,55 @@ impl<R: Read + Seek> PackfileReader<R> {
 
     /// Read, decompress, and CRC32-verify the raw bytes for an already-located TOC entry.
     pub fn read_entry_bytes(&mut self, entry: &PackTocEntry) -> Result<Vec<u8>, PackfileError> {
+        if entry.raw_len > self.limits.max_entry_raw_bytes {
+            return Err(PackfileError::OversizedEntry(format!(
+                "entry raw_len {} exceeds limit {}",
+                entry.raw_len, self.limits.max_entry_raw_bytes
+            )));
+        }
+        if entry.compressed_len > self.limits.max_entry_compressed_bytes {
+            return Err(PackfileError::OversizedEntry(format!(
+                "entry compressed_len {} exceeds limit {}",
+                entry.compressed_len, self.limits.max_entry_compressed_bytes
+            )));
+        }
+        if entry.codec == CompressionCodec::None && entry.compressed_len != entry.raw_len {
+            return Err(PackfileError::CorruptToc(format!(
+                "uncompressed entry has compressed_len {} != raw_len {}",
+                entry.compressed_len, entry.raw_len
+            )));
+        }
+        if entry.offset < PACKFILE_HEADER_SIZE {
+            return Err(PackfileError::EntryOutOfBounds(format!(
+                "entry offset {} overlaps file header (< {})",
+                entry.offset, PACKFILE_HEADER_SIZE
+            )));
+        }
+        let end = entry.offset.checked_add(entry.compressed_len).ok_or_else(|| {
+            PackfileError::EntryOutOfBounds("entry offset + compressed_len overflow".to_string())
+        })?;
+        if end > self.header.toc_offset {
+            return Err(PackfileError::EntryOutOfBounds(format!(
+                "entry range {}..{} exceeds toc_offset {}",
+                entry.offset, end, self.header.toc_offset
+            )));
+        }
+
+        let compressed_len_usize = usize::try_from(entry.compressed_len).map_err(|_| {
+            PackfileError::OversizedEntry(format!(
+                "entry compressed_len {} exceeds platform addressable size",
+                entry.compressed_len
+            ))
+        })?;
+        let raw_len_usize = usize::try_from(entry.raw_len).map_err(|_| {
+            PackfileError::OversizedEntry(format!(
+                "entry raw_len {} exceeds platform addressable size",
+                entry.raw_len
+            ))
+        })?;
+
         self.reader.seek(SeekFrom::Start(entry.offset))?;
-        let mut encoded = vec![0u8; entry.compressed_len as usize];
+        let mut encoded = vec![0u8; compressed_len_usize];
         self.reader.read_exact(&mut encoded).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 PackfileError::Truncated(format!(
@@ -1079,10 +1164,11 @@ impl<R: Read + Seek> PackfileReader<R> {
         let raw = match entry.codec {
             CompressionCodec::None => encoded,
             CompressionCodec::Zlib => {
-                // Bounded decompression prevents decompression bombs.
+                // Bounded decompression prevents decompression bombs and avoids
+                // allocating huge buffers upfront for malformed/tiny streams.
                 let decoder = ZlibDecoder::new(encoded.as_slice());
                 let mut bounded = decoder.take(entry.raw_len.saturating_add(1));
-                let mut decoded = Vec::with_capacity(entry.raw_len as usize);
+                let mut decoded = Vec::with_capacity(raw_len_usize.min(1024 * 1024));
                 bounded.read_to_end(&mut decoded)?;
                 if decoded.len() as u64 != entry.raw_len {
                     return Err(PackfileError::DecompressedLengthMismatch {
@@ -1523,5 +1609,94 @@ mod tests {
         assert_eq!(got, b"first");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_writer_enforces_compressed_limit_for_raw_entries_and_rejects_non_empty_sink() {
+        // 1. Non-empty sink must be rejected so stale trailing bytes cannot corrupt the packfile.
+        let non_empty = Cursor::new(vec![0xFFu8; 128]);
+        let err = PackfileWriter::new(non_empty)
+            .err()
+            .expect("expected NonEmptySink error");
+        assert!(matches!(err, PackfileError::NonEmptySink(128)));
+
+        // 2. Uncompressed entry exceeding max_entry_compressed_bytes (< max_entry_raw_bytes)
+        // must be rejected on write so the resulting packfile can always be reopened with the
+        // same PackfileLimits.
+        let limits = PackfileLimits {
+            max_entry_raw_bytes: 128,
+            max_entry_compressed_bytes: 32,
+            ..PackfileLimits::default()
+        };
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::<u8>::new()))
+            .unwrap()
+            .with_limits(limits);
+        let err = writer
+            .write_entry(
+                PackKey::new("halo_limit", 0, "density"),
+                &[1u8; 64],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PackfileError::OversizedEntry(_)));
+    }
+
+    #[test]
+    fn test_decompression_bomb_and_forged_entry_rejection() {
+        // Compress a 64 KiB zero buffer, then craft a TOC claiming raw_len = 64 bytes.
+        let bomb_raw = vec![0u8; 64 * 1024];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&bomb_raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let claimed_raw_len = 64u64;
+        let entry = PackTocEntry {
+            key: PackKey::new("bomb_halo", 0, "density"),
+            codec: CompressionCodec::Zlib,
+            dtype: PackDtype::Bytes,
+            dims: [claimed_raw_len as u32, 1, 1],
+            offset: PACKFILE_HEADER_SIZE,
+            compressed_len: compressed.len() as u64,
+            raw_len: claimed_raw_len,
+            crc32: crc32_ieee(&bomb_raw[..claimed_raw_len as usize]),
+        };
+        let toc = serialize_toc(&[entry]);
+        let toc_offset = PACKFILE_HEADER_SIZE + compressed.len() as u64;
+        let header = PackfileHeader {
+            version: PACKFILE_VERSION,
+            flags: 0,
+            entry_count: 1,
+            toc_offset,
+            toc_len: toc.len() as u64,
+            toc_crc32: crc32_ieee(&toc),
+        };
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&encode_header(&header));
+        pack.extend_from_slice(&compressed);
+        pack.extend_from_slice(&toc);
+
+        let mut reader = PackfileReader::from_reader(Cursor::new(pack)).unwrap();
+        let err = reader.read_bytes("bomb_halo", 0, "density").unwrap_err();
+        assert!(matches!(
+            err,
+            PackfileError::DecompressedLengthMismatch {
+                expected: 64,
+                actual: 65,
+            }
+        ));
+
+        // Forged PackTocEntry with huge compressed_len/raw_len must be rejected without panicking.
+        let forged = PackTocEntry {
+            key: PackKey::new("forged", 0, "density"),
+            codec: CompressionCodec::None,
+            dtype: PackDtype::Bytes,
+            dims: [1, 1, 1],
+            offset: PACKFILE_HEADER_SIZE,
+            compressed_len: u64::MAX,
+            raw_len: u64::MAX,
+            crc32: 0,
+        };
+        let err = reader.read_entry_bytes(&forged).unwrap_err();
+        assert!(matches!(err, PackfileError::OversizedEntry(_)));
     }
 }
