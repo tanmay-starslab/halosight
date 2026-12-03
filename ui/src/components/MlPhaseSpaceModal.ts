@@ -1,3 +1,4 @@
+import '../styles/ml-phase-space-modal.css';
 import { API_BASE } from '../api/client';
 import { selectionStore } from '../state/selection';
 import { store } from '../state/store';
