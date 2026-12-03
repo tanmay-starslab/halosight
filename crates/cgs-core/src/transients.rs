@@ -1735,15 +1735,17 @@ pub struct SnapshotIsmEnvironment {
 /// Extract ambient ISM density $n_H$, metallicity $Z/Z_\odot$, and sound speed from a loaded `GasSnapshot`.
 pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnvironment {
     let n = snap.len();
-    let mut dense_nh = Vec::new();
-    let mut all_nh = Vec::with_capacity(n.min(4096));
-    let mut dense_z = Vec::new();
-    let mut all_z = Vec::with_capacity(n.min(4096));
-    let mut dense_t = Vec::new();
-    let mut all_t = Vec::with_capacity(n.min(4096));
+    let sample_cap = n.min(4096);
+    let mut dense_nh = Vec::with_capacity(sample_cap);
+    let mut all_nh = Vec::with_capacity(sample_cap);
+    let mut dense_z = Vec::with_capacity(sample_cap);
+    let mut all_z = Vec::with_capacity(sample_cap);
+    let mut dense_t = Vec::with_capacity(sample_cap);
+    let mut all_t = Vec::with_capacity(sample_cap);
 
     let stride = (n / 8192).max(1);
     let r_cut = (0.25 * snap.meta.rvir_kpc.max(20.0)) as f32;
+    let r_cut_sq = r_cut * r_cut;
     let center = snap.effective_center_kpc();
     let cx = center[0] as f32;
     let cy = center[1] as f32;
@@ -1758,15 +1760,16 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
             let dx = snap.x_kpc[i] - cx;
             let dy = snap.y_kpc[i] - cy;
             let dz = snap.z_kpc[i] - cz;
-            let r = (dx * dx + dy * dy + dz * dz).sqrt();
+            let r_sq = dx * dx + dy * dy + dz * dz;
+            let z_valid = z.is_finite() && z > 0.0;
             all_nh.push(nh);
-            if z.is_finite() && z > 0.0 {
+            if z_valid {
                 all_z.push(z);
             }
             all_t.push(t);
-            if nh >= 1.0e-2 || r <= r_cut {
+            if nh >= 1.0e-2 || r_sq <= r_cut_sq {
                 dense_nh.push(nh);
-                if z.is_finite() && z > 0.0 {
+                if z_valid {
                     dense_z.push(z);
                 }
                 dense_t.push(t);
@@ -1795,9 +1798,9 @@ pub fn extract_snapshot_ism_environment(snap: &GasSnapshot) -> SnapshotIsmEnviro
         if v.is_empty() {
             return fallback;
         }
-        v.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((v.len() - 1) as f64 * q).round() as usize;
-        v[idx.min(v.len() - 1)]
+        let idx = (((v.len() - 1) as f64 * q).round() as usize).min(v.len() - 1);
+        let (_, nth, _) = v.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+        *nth
     };
 
     let median_nh = quantile(nh_vec, 0.50, 1.0).clamp(1.0e-4, 1.0e4);
@@ -2027,6 +2030,7 @@ pub fn compute_snr_feedback(
     let e_th_merge = e_th_st * (t_merge_yr * inv_t_sf).powf(-4.0 / 7.0);
     let v_ej_pc_per_yr = (v_ej_cms * YR_S) / PC_CM;
     let sedov_r_prefactor = (SEDOV_XI0 / PC_CM) * (e_erg / rho0).powf(0.2);
+    let sedov_r_at_tsf = sedov_r_prefactor * (t_sf_yr * YR_S).powf(0.4);
     let pc_over_yr_kms = PC_CM / (YR_S * KMS_TO_CMS);
     let m_sw_coeff = (4.0 / 3.0) * PI * rho0 * (PC_CM * PC_CM * PC_CM) / MSUN_G;
     let t_shock_coeff = (3.0 / 16.0) * (0.62 * M_PROTON_CGS / K_BOLTZ_CGS) * (KMS_TO_CMS * KMS_TO_CMS);
@@ -2040,11 +2044,12 @@ pub fn compute_snr_feedback(
             let e_th = e_th_st * frac_st * frac_st.sqrt();
             (v_ej_pc_per_yr * t_yr, v_ej_kms, p_init, e_th, "Free Expansion")
         } else if t_yr < t_sf_yr {
-            // Exact Sedov-Taylor (R ~ t^(2/5))
-            let t_s = (t_yr.max(1e-4)) * YR_S;
-            let r_pc = sedov_r_prefactor * t_s.powf(0.4);
+            // Exact Sedov-Taylor (R ~ t^(2/5), p_r ~ (t/t_sf)^(3/5)): share single powf(0.2)
+            let u_02 = (t_yr * inv_t_sf).powf(0.2);
+            let u_04 = u_02 * u_02;
+            let r_pc = sedov_r_at_tsf * u_04;
             let v_kms = 0.4 * r_pc * pc_over_yr_kms / t_yr;
-            let p_r = p_init + (p_sf - p_init) * (t_yr * inv_t_sf).powf(0.6);
+            let p_r = p_init + (p_sf - p_init) * (u_04 * u_02);
             (r_pc, v_kms, p_r, e_th_st, "Sedov-Taylor")
         } else if t_yr < t_merge_yr {
             // Pressure-Driven Snowplow (R ~ t^(2/7)): adiabatic γ=5/3 interior has
@@ -2086,7 +2091,10 @@ pub fn compute_snr_feedback(
         t_yr *= t_step;
     }
 
-    // Density sweep n_H in [1e-3, 1e4] cm^-3 for Kim & Ostriker (2015) scaling curve
+    // Density sweep n_H in [1e-3, 1e4] cm^-3 for Kim & Ostriker (2015) scaling curve.
+    // Because n_H steps geometrically and stays >= 1e-3 > 1e-5 with t_sf >= 1e2 yr >> 1e-4 yr,
+    // all power-law scalings (t_sf ~ n^-0.55, r_sf ~ n^-0.42, p_term ~ n^-0.17) advance via
+    // exact geometric recurrences (eliminating 224 in-loop powf calls).
     let mut density_scaling = Vec::with_capacity(56);
     let e_clamped = e_sn_51.max(0.01);
     let p_term_e = KO15_P_TERM_FIDUCIAL_MSUN_KMS * e_clamped.powf(16.0 / 17.0);
@@ -2094,13 +2102,16 @@ pub fn compute_snr_feedback(
     let z2_fac = 2.0_f64.powf(-0.14);
     let t_sf_e = 4.4e4 * e_clamped.powf(0.22);
     let sedov_e_fac = (SEDOV_XI0 / PC_CM) * (e_clamped * ERG_PER_E51 / (1.4 * M_PROTON_CGS)).powf(0.2);
-    let nh_step = 10.0_f64.powf(7.0 / 55.0);
+    let d_log_nh = 7.0 / 55.0;
+    let nh_step = 10.0_f64.powf(d_log_nh);
+    let t_sf_step = 10.0_f64.powf(-0.55 * d_log_nh);
+    let r_sf_step = 10.0_f64.powf(-0.42 * d_log_nh);
+    let p_term_step = 10.0_f64.powf(-0.17 * d_log_nh);
     let mut nh_i = 1.0e-3_f64;
+    let mut t_sf_1 = t_sf_e * nh_i.powf(-0.55);
+    let mut r_sf_1 = sedov_e_fac * nh_i.powf(-0.2) * (t_sf_1.max(1e-4) * YR_S).powf(0.4);
+    let mut p_term_z1 = p_term_e * nh_i.powf(-0.17);
     for _ in 0..56 {
-        let nh_clamped = nh_i.max(1e-5);
-        let t_sf_1 = t_sf_e * nh_clamped.powf(-0.55);
-        let r_sf_1 = sedov_e_fac * nh_clamped.powf(-0.2) * (t_sf_1.max(1e-4) * YR_S).powf(0.4);
-        let p_term_z1 = p_term_e * nh_clamped.powf(-0.17);
         density_scaling.push(SnrDensityScalingPoint {
             n_h_cm3: nh_i,
             p_term_z01_msun_kms: p_term_z1 * z01_fac,
@@ -2110,6 +2121,9 @@ pub fn compute_snr_feedback(
             t_sf_z1_kyr: t_sf_1 * 1.0e-3,
         });
         nh_i *= nh_step;
+        t_sf_1 *= t_sf_step;
+        r_sf_1 *= r_sf_step;
+        p_term_z1 *= p_term_step;
     }
 
     SnrFeedbackResult {
@@ -2923,5 +2937,52 @@ mod tests {
         let csv = format_transients_csv(&lc_kn, &snr);
         assert!(csv.starts_with("# Cosmic Gas Studio Wave 57B"));
         assert_eq!(csv.lines().count(), 3 + lc_kn.lightcurve.len());
+    }
+
+    #[test]
+    fn test_wave108c_transients_perf_golden_parity() {
+        let rel = |a: f64, b: f64| -> f64 { (a - b).abs() / b.abs().max(1e-30) };
+
+        // 1. Sedov-Taylor shared powf(0.2) & 56-point geometric density sweep parity
+        let snr = compute_snr_feedback(
+            &SnrFeedbackRequest {
+                e_sn_51: Some(1.5),
+                m_ej_msun: Some(10.0),
+                n_h_cm3: Some(0.5),
+                metallicity_zsun: Some(0.8),
+                c_s_kms: Some(12.0),
+                n_points: Some(120),
+                use_snapshot_ism: false,
+            },
+            None,
+        );
+        for pt in &snr.evolution {
+            if pt.phase == "Sedov-Taylor" {
+                let r_ref = sedov_taylor_radius_pc(pt.time_yr, snr.e_sn_51, snr.n_h_cm3);
+                assert!(
+                    rel(pt.radius_pc, r_ref) <= 1e-12,
+                    "Sedov-Taylor r_pc drift: {} vs {}",
+                    pt.radius_pc,
+                    r_ref
+                );
+            }
+        }
+        for pt in &snr.density_scaling {
+            let p_ref = kim_ostriker_p_term_msun_kms(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let t_ref = snr_shell_formation_time_yr(snr.e_sn_51, pt.n_h_cm3, 1.0);
+            let r_ref = sedov_taylor_radius_pc(t_ref, snr.e_sn_51, pt.n_h_cm3);
+            assert!(rel(pt.p_term_z1_msun_kms, p_ref) <= 1e-12);
+            assert!(rel(pt.t_sf_z1_kyr, t_ref * 1.0e-3) <= 1e-12);
+            assert!(rel(pt.r_sf_z1_pc, r_ref) <= 1e-12);
+        }
+
+        // 2. extract_snapshot_ism_environment select_nth_unstable_by & r_cut_sq parity
+        let snap = crate::radio::generate_demo_radio_disk(512);
+        let env = extract_snapshot_ism_environment(&snap);
+        assert!(env.num_cells_used > 0);
+        assert!(env.p16_nh_cm3 <= env.median_nh_cm3);
+        assert!(env.median_nh_cm3 <= env.p84_nh_cm3);
+        assert!(env.median_temp_k.is_finite() && env.median_temp_k >= 100.0);
+        assert!(env.median_cs_kms.is_finite() && env.median_cs_kms >= 1.0);
     }
 }
