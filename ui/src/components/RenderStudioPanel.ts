@@ -1993,6 +1993,10 @@ export class RenderStudioPanel {
     };
 
     const applyRangeBound = (which: 'min' | 'max', rawVal: number): void => {
+      if (this.activePresetId !== null) {
+        this.activePresetId = null;
+        this.syncProPresetsDom();
+      }
       if (which === 'min') {
         const nextFloor = clamp(
           snapVal(rawVal),

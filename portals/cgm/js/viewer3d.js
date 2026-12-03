@@ -753,7 +753,7 @@ async function create(app, opts = {}) {
       <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tip="Look down the disk normal (F)">Face-on</button><button type="button" class="v3c-btn" data-p="edge-on" data-tip="Look at the disk from its side (E)">Edge-on</button>
         <button type="button" class="v3c-btn" data-p="sightline" data-tip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tip="Default camera view (R)">Reset</button></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tip="Axis the orbit turns around"><option value="auto">auto</option><option value="spin">rotation axis</option><option value="major">major axis</option><option value="minor">minor axis</option></select></div>
-      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="1" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
+      <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
       <div class="v3c-row v3c-proj-row" id="v3-proj-row"><span class="lab">camera</span><div class="v3c-proj-btns"><button type="button" class="v3c-btn" id="v3-proj-persp" data-v3d-proj="persp" aria-pressed="true" data-tip="Perspective camera projection">Persp</button><button type="button" class="v3c-btn" id="v3-proj-ortho" data-v3d-proj="ortho" aria-pressed="false" data-tip="Zero-parallax orthographic camera projection">Ortho</button></div></div>
       <div class="v3c-row" id="v3-fov-row"><label for="v3-fov">FOV</label><input id="v3-fov" data-v3d-fov type="range" min="15" max="90" step="1" value="${FOV}" data-tip="Perspective vertical field of view (15 to 90 degrees)"><output id="v3-fov-o" for="v3-fov">${FOV}°</output></div>
       <div class="v3c-row" id="v3-depth-near-row"><label for="v3-depth-near">near</label><input id="v3-depth-near" data-v3d-depth-near type="range" min="0" max="0.99" step="0.01" value="0" data-tip="Near depth-slab clip fraction along ray (0% to 99%)"><output id="v3-depth-near-o" for="v3-depth-near">0%</output></div>
@@ -2876,7 +2876,7 @@ void main() {
   q("#v3-pivot").addEventListener("click", () => { recentre(); canvas.focus({preventScroll: true}); });
   q("#v3-orbit").addEventListener("click", () => { sfx(fullOrbit ? "pause" : "play"); setOrbit(!fullOrbit); });
   q("#v3-orbit-axis").addEventListener("change", ev => { orbitAxis = ["auto", "spin", "major", "minor"].includes(ev.target.value) ? ev.target.value : "auto"; orbitAxisNow = null; orbitTip(); });
-  q("#v3-orbit-speed").addEventListener("input", ev => { orbitDeg = Math.max(1, Math.min(45, +ev.target.value || 20)); q("#v3-orbit-speed-o").textContent = orbitDeg + "°/s"; });
+  q("#v3-orbit-speed").addEventListener("input", ev => { const raw = Number(ev.target.value), mag = Math.max(0, Math.min(45, Number.isFinite(raw) ? raw : 20)); orbitDeg = orbitDeg < 0 ? -mag : mag; q("#v3-orbit-speed-o").textContent = Math.round(mag) + "°/s"; });
   /* owner 2026-11-14: zooming, panning or turning the view no longer stops the orbit; only the stop button (or O) does */
   q("#v3-pv-gal").addEventListener("click", recentre);
   q("#v3-pv-ray").addEventListener("click", pivotToRay);
@@ -3543,9 +3543,10 @@ void main() {
     if (Number.isFinite(+cam.orbitSpeed)) {
       const spd = Math.max(0, Math.min(45, +cam.orbitSpeed));
       orbitDeg = cam.orbitReverse ? -spd : spd;
+      const rounded = Math.round(spd);
       const spdIn = q("#v3-orbit-speed"), spdOut = q("#v3-orbit-speed-o");
-      if (spdIn) { spdIn.value = String(Math.max(1, Math.min(45, Math.round(spd) || 20))); fillRanges(); }
-      if (spdOut) spdOut.textContent = Math.round(spd) + "°/s";
+      if (spdIn) { spdIn.value = String(rounded); fillRanges(); }
+      if (spdOut) spdOut.textContent = rounded + "°/s";
     } else if (typeof cam.orbitReverse === "boolean") {
       orbitDeg = Math.abs(orbitDeg) * (cam.orbitReverse ? -1 : 1);
     }
@@ -3554,8 +3555,8 @@ void main() {
     }
     if (typeof cam.autoOrbit === "boolean") {
       const wantOrbit = cam.autoOrbit || turntableSweepOn;
-      if ((wantOrbit || cam.explicitOrbit !== false) && wantOrbit !== fullOrbit) {
-        setOrbit(wantOrbit);
+      if (wantOrbit || cam.explicitOrbit !== false) {
+        if (wantOrbit !== fullOrbit) setOrbit(wantOrbit);
       }
     } else if (turntableSweepOn && !fullOrbit) {
       setOrbit(true);

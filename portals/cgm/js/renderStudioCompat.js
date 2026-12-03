@@ -386,10 +386,11 @@ export function attachRenderStudioParity(ctx) {
     if (Number.isFinite(+cam.orbitSpeed)) {
       const spd = Math.max(0, Math.min(45, +cam.orbitSpeed));
       setOrbitDeg(cam.orbitReverse ? -spd : spd);
+      const rounded = Math.round(spd);
       const spdIn = typeof document !== "undefined" ? document.getElementById("v3-orbit-speed") : null;
       const spdOut = typeof document !== "undefined" ? document.getElementById("v3-orbit-speed-o") : null;
-      if (spdIn) spdIn.value = String(Math.max(1, Math.min(45, Math.round(spd) || 20)));
-      if (spdOut) spdOut.textContent = Math.round(spd) + "°/s";
+      if (spdIn) spdIn.value = String(rounded);
+      if (spdOut) spdOut.textContent = rounded + "°/s";
     } else if (typeof cam.orbitReverse === "boolean") {
       setOrbitDeg(Math.abs(getOrbitDeg()) * (cam.orbitReverse ? -1 : 1));
     }
@@ -398,8 +399,8 @@ export function attachRenderStudioParity(ctx) {
     }
     if (typeof cam.autoOrbit === "boolean") {
       const wantOrbit = cam.autoOrbit || turntableSweepOn;
-      if ((wantOrbit || cam.explicitOrbit !== false) && wantOrbit !== !!getFullOrbit?.()) {
-        setOrbit(wantOrbit);
+      if (wantOrbit || cam.explicitOrbit !== false) {
+        if (wantOrbit !== !!getFullOrbit?.()) setOrbit(wantOrbit);
       }
     } else if (turntableSweepOn && !getFullOrbit?.()) {
       setOrbit(true);

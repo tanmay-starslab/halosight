@@ -273,8 +273,8 @@ describe('Wave 88B: 3D Viewer Transfer-Function Histogram Range Drag, Orbit Spee
     for (const scale of ['cgm', 'icm', 'igm', 'ism']) {
       const src = readRepoFile(`../portals/${scale}/js/viewer3d.js`);
       assert.ok(
-        src.includes('id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="1" max="45" step="1" value="20"'),
-        `portals/${scale}/js/viewer3d.js must have orbit speed slider default 20 and max 45`,
+        src.includes('id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20"'),
+        `portals/${scale}/js/viewer3d.js must have orbit speed slider min 0, default 20, and max 45`,
       );
       assert.ok(
         src.includes('let orbitDeg = 20, orbitAxis = "auto";'),
@@ -289,10 +289,12 @@ describe('Wave 88B: 3D Viewer Transfer-Function Histogram Range Drag, Orbit Spee
     const cgmSrc = readRepoFile('../portals/cgm/js/viewer3d.js');
     assert.ok(cgmSrc.includes('Math.max(0, Math.min(45, +cam.orbitSpeed))'), 'cgm setCameraControls must clamp orbitSpeed to 45');
     assert.ok(!cgmSrc.includes('Math.min(60, +cam.orbitSpeed)'), 'cgm must not retain stale 60 deg/s orbit clamp');
+    assert.ok(!cgmSrc.includes('Math.round(spd) || 20'), 'cgm setCameraControls must keep orbitSpeed=0 synchronized instead of falling back to 20');
 
     const compatSrc = readRepoFile('../portals/cgm/js/renderStudioCompat.js');
     assert.ok(compatSrc.includes('Math.max(0, Math.min(45, +cam.orbitSpeed))'), 'renderStudioCompat setCameraControls must clamp orbitSpeed to 45');
     assert.ok(!compatSrc.includes('Math.min(60, +cam.orbitSpeed)'), 'renderStudioCompat must not retain stale 60 deg/s orbit clamp');
+    assert.ok(!compatSrc.includes('Math.round(spd) || 20'), 'renderStudioCompat setCameraControls must keep orbitSpeed=0 synchronized instead of falling back to 20');
   });
 
   it('2. RenderStudioPanel transfer-function histogram supports pointer-drag min/max handles and keyboard ArrowLeft/ArrowRight without resetting camera or orbit', () => {
@@ -343,6 +345,20 @@ describe('Wave 88B: 3D Viewer Transfer-Function Histogram Range Drag, Orbit Spee
       const beforeOps = canvasEl.drawOps;
       panel.setHistogramBins([10, 40, 120, 80, 30, 5]);
       assert.ok(canvasEl.drawOps > beforeOps, 'setHistogramBins should redraw background histogram');
+
+      // Editing the TF histogram must clear any active Pro Look preset
+      const presetBtn = panel.el.querySelector('[data-rs-pro-preset]') as unknown as FakeElement;
+      assert.ok(presetBtn, 'Expected at least one Pro Look preset button');
+      presetBtn.click();
+      assert.equal(presetBtn.getAttribute('aria-pressed'), 'true', 'Preset should be active after click');
+      minHandle.dispatchEvent({ type: 'keydown', key: 'ArrowRight', shiftKey: false });
+      assert.equal(presetBtn.getAttribute('aria-pressed'), 'false', 'Keyboard TF histogram edit must clear active preset');
+
+      presetBtn.click();
+      assert.equal(presetBtn.getAttribute('aria-pressed'), 'true', 'Preset should be active again after click');
+      maxHandle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 3, clientX: 280 });
+      maxHandle.dispatchEvent({ type: 'pointerup', pointerId: 3 });
+      assert.equal(presetBtn.getAttribute('aria-pressed'), 'false', 'Pointer drag TF histogram edit must clear active preset');
     } finally {
       cleanup();
     }
