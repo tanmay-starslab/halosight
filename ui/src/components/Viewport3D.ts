@@ -1,8 +1,8 @@
 import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
-import {
+import type {
   HandsFreeBridgeController,
-  type HandsFreeConfig,
-  type IncomingHandsFreeMessage,
+  HandsFreeConfig,
+  IncomingHandsFreeMessage,
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
@@ -20,7 +20,12 @@ import type {
   RenderStudioClipState,
   RenderStudioPostFxState,
   RenderStudioState,
+  RenderStudioTransferFunction2DPayload,
 } from './RenderStudioPanel';
+import {
+  applyTransferFunction2DPresetToState,
+  type TransferFunction2DPresetId,
+} from '../lib/transferFunction2d';
 
 function isLocalHdf5Object(obj: CosmicObject): boolean {
   return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -590,10 +595,12 @@ export class Viewport3D {
   private ignoreNextLayerSync = false;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
+  private pendingTransferFunction2D: RenderStudioTransferFunction2DPayload | null = null;
   private renderStudioPanel: RenderStudioPanel | null = null;
   private renderStudioPlaceholderEl: HTMLElement | null = null;
   private renderStudioLoading: Promise<RenderStudioPanel | null> | null = null;
-  private handsFreeBridge: HandsFreeBridgeController;
+  private handsFreeBridge: HandsFreeBridgeController | null = null;
+  private handsFreeBridgeLoading: Promise<HandsFreeBridgeController | null> | null = null;
   private destroyed = false;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
@@ -696,16 +703,6 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
-
-    this.handsFreeBridge = new HandsFreeBridgeController({
-      postMessage: (msg) => this.post(msg),
-      onActiveChange: (active) => {
-        if (store.get().handsFree !== active) {
-          store.patch({ handsFree: active });
-        }
-      },
-    });
-    this.handsFreeBridge.mount(this.el);
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
@@ -1391,6 +1388,9 @@ export class Viewport3D {
     if (this.pendingStudioClip) {
       this.post({ type: 'cgs:clip', ...this.pendingStudioClip });
     }
+    if (this.pendingTransferFunction2D) {
+      this.postTransferFunction2D(this.pendingTransferFunction2D);
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -1559,6 +1559,33 @@ export class Viewport3D {
     this.pendingRenderStudio = nextState;
     this.pendingStudioPostFx = null;
     this.pendingStudioClip = null;
+    const tf2dPreset = nextState.volume.transferFunction2dPreset;
+    if (tf2dPreset) {
+      if (
+        !this.pendingTransferFunction2D ||
+        !this.pendingTransferFunction2D.enabled ||
+        this.pendingTransferFunction2D.presetId !== tf2dPreset ||
+        !this.pendingTransferFunction2D.lut
+      ) {
+        const applied = applyTransferFunction2DPresetToState(
+          nextState as unknown as Record<string, unknown>,
+          tf2dPreset,
+        );
+        this.pendingTransferFunction2D = {
+          enabled: true,
+          presetId: tf2dPreset,
+          config: applied.config,
+          lut: applied.lut,
+        };
+      }
+    } else if (this.pendingTransferFunction2D?.enabled) {
+      this.pendingTransferFunction2D = {
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      };
+    }
     if (
       st.layers.virialShell !== nextState.overlays.showVirialSphere ||
       st.layers.sightline !== nextState.overlays.showSightlines
@@ -1611,6 +1638,62 @@ export class Viewport3D {
   applyStudioClip(clip: RenderStudioClipState): void {
     this.pendingStudioClip = clip;
     this.post({ type: 'cgs:clip', ...clip });
+  }
+
+  private postTransferFunction2D(payload: RenderStudioTransferFunction2DPayload): void {
+    if (!payload.enabled || !payload.presetId || !payload.config || !payload.lut) {
+      this.post({
+        type: 'cgs:set-transfer-function-2d',
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      });
+      return;
+    }
+    this.post({
+      type: 'cgs:set-transfer-function-2d',
+      enabled: true,
+      presetId: payload.presetId,
+      config: payload.config,
+      lut: {
+        valueBins: payload.lut.valueBins,
+        gradientBins: payload.lut.gradientBins,
+        rgba: payload.lut.rgba,
+        stats: payload.lut.stats,
+      },
+    });
+  }
+
+  /**
+   * Forward Drishti 2D value-vs-gradient transfer function preset & RGBA8 LUT
+   * to the unified 3D iframe without touching overlay toggles or active auto-orbit.
+   */
+  applyStudioTransferFunction2D(payload: RenderStudioTransferFunction2DPayload): void {
+    this.pendingTransferFunction2D = payload;
+    this.postTransferFunction2D(payload);
+  }
+
+  setTransferFunction2DPreset(presetId: TransferFunction2DPresetId | null): void {
+    if (presetId === null) {
+      this.applyStudioTransferFunction2D({
+        enabled: false,
+        presetId: null,
+        config: null,
+        lut: null,
+      });
+      return;
+    }
+    const applied = applyTransferFunction2DPresetToState(
+      (this.pendingRenderStudio ?? {}) as Record<string, unknown>,
+      presetId,
+    );
+    this.applyStudioTransferFunction2D({
+      enabled: true,
+      presetId,
+      config: applied.config,
+      lut: applied.lut,
+    });
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -1727,7 +1810,21 @@ export class Viewport3D {
         window.dispatchEvent(new CustomEvent('cgs:local-res-changed', { detail: { n: nextN } }));
       }
     } else if (msg.type === 'cgs-handsfree-state') {
-      this.handsFreeBridge.handleIncomingState(msg as IncomingHandsFreeMessage);
+      const incoming = msg as IncomingHandsFreeMessage;
+      if (this.handsFreeBridge) {
+        this.handsFreeBridge.handleIncomingState(incoming);
+      } else if (this.handsFreeBridgeLoading) {
+        void this.handsFreeBridgeLoading.then((bridge) => {
+          bridge?.handleIncomingState(incoming);
+        });
+      } else {
+        const hasError = typeof incoming.error === 'string' && incoming.error.trim().length > 0;
+        if (Boolean(incoming.active) || Boolean(incoming.starting) || hasError) {
+          void this.ensureHandsFreeBridge().then((bridge) => {
+            bridge?.handleIncomingState(incoming);
+          });
+        }
+      }
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
@@ -2310,20 +2407,63 @@ export class Viewport3D {
     this.setCameraPreset('reset');
   }
 
+  private ensureHandsFreeBridge(): Promise<HandsFreeBridgeController | null> {
+    if (this.handsFreeBridge) return Promise.resolve(this.handsFreeBridge);
+    if (this.handsFreeBridgeLoading) return this.handsFreeBridgeLoading;
+    this.handsFreeBridgeLoading = import('../lib/handsFreeBridge')
+      .then(({ HandsFreeBridgeController: BridgeCtor }) => {
+        if (this.destroyed) return null;
+        const bridge = new BridgeCtor({
+          postMessage: (msg) => this.post(msg),
+          onActiveChange: (active) => {
+            if (store.get().handsFree !== active) {
+              store.patch({ handsFree: active });
+            }
+          },
+        });
+        bridge.mount(this.el);
+        this.handsFreeBridge = bridge;
+        return bridge;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.handsFreeBridgeLoading = null;
+      });
+    return this.handsFreeBridgeLoading;
+  }
+
   toggleHandsFree(): void {
-    this.handsFreeBridge.toggle();
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.toggle();
+      return;
+    }
+    void this.ensureHandsFreeBridge().then((bridge) => {
+      bridge?.toggle();
+    });
   }
 
   stopHandsFree(): void {
-    this.handsFreeBridge.stop();
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.stop();
+    } else if (this.handsFreeBridgeLoading) {
+      void this.handsFreeBridgeLoading.then((bridge) => {
+        bridge?.stop();
+      });
+    }
   }
 
   recenterHandsFree(): void {
-    this.handsFreeBridge.recenter();
+    this.handsFreeBridge?.recenter();
   }
 
   setHandsFreeConfig(config: Partial<HandsFreeConfig>): void {
-    this.handsFreeBridge.updateConfig(config);
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.updateConfig(config);
+      return;
+    }
+    void this.ensureHandsFreeBridge().then((bridge) => {
+      bridge?.updateConfig(config);
+    });
   }
 
   exportSnapshotPng(): void {
@@ -2395,7 +2535,8 @@ export class Viewport3D {
     this.presetPillEl?.remove();
     this.presetPillEl = null;
     this.destroyed = true;
-    this.handsFreeBridge.dispose();
+    this.handsFreeBridge?.dispose();
+    this.handsFreeBridge = null;
     this.renderStudioPlaceholderEl?.remove();
     this.renderStudioPlaceholderEl = null;
     this.renderStudioPanel?.dispose();
@@ -2404,6 +2545,7 @@ export class Viewport3D {
     this.pendingStudioCamera = null;
     this.pendingStudioPostFx = null;
     this.pendingStudioClip = null;
+    this.pendingTransferFunction2D = null;
     this.staleFrameEl?.remove();
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();

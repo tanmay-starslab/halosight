@@ -115,21 +115,24 @@ impl DustLaw {
 /// Calzetti et al. (2000), ApJ 533, 682, Eq. (4) attenuation curve $k(\lambda)$ ($R_V = 4.05$),
 /// smoothly extrapolated into the far-UV ($0.0912\text{–}0.12\,\mu\mathrm{m}$) and NIR/MIR ($>2.2\,\mu\mathrm{m}$).
 pub fn calzetti2000_k(lambda_um: f64) -> f64 {
-    let rv = 4.05;
+    const RV: f64 = 4.05;
+    const INV_012: f64 = 1.0 / 0.12;
+    const K_012: f64 =
+        2.659 * (-2.156 + INV_012 * (1.509 + INV_012 * (-0.198 + 0.011 * INV_012))) + RV;
+    const K_22_RAW: f64 = 2.659 * (-1.857 + 1.040 / 2.20) + RV;
+    const K_22: f64 = if K_22_RAW > 0.05 { K_22_RAW } else { 0.05 };
     if lambda_um < 0.12 {
         // Smooth power-law extension shortward of 0.12 um
-        let k012 = calzetti2000_k(0.12);
-        k012 * (0.12 / lambda_um).powf(0.85)
+        K_012 * (0.12 / lambda_um).powf(0.85)
     } else if lambda_um <= 0.63 {
         let inv = 1.0 / lambda_um;
-        2.659 * (-2.156 + 1.509 * inv - 0.198 * inv * inv + 0.011 * inv * inv * inv) + rv
+        2.659 * (-2.156 + inv * (1.509 + inv * (-0.198 + 0.011 * inv))) + RV
     } else if lambda_um <= 2.20 {
         let inv = 1.0 / lambda_um;
-        (2.659 * (-1.857 + 1.040 * inv) + rv).max(0.0)
+        (2.659 * (-1.857 + 1.040 * inv) + RV).max(0.0)
     } else {
         // Power-law NIR/MIR dust opacity tail ($\propto \lambda^{-1.7}$) continuous at 2.20 um
-        let k22 = (2.659 * (-1.857 + 1.040 / 2.20) + rv).max(0.05);
-        k22 * (2.20 / lambda_um).powf(1.7)
+        K_22 * (2.20 / lambda_um).powf(1.7)
     }
 }
 
@@ -159,10 +162,7 @@ pub fn cardelli1989_k(lambda_um: f64, r_v: f64) -> f64 {
         let (fa, fb) = if x >= 5.9 {
             let d = x - 5.9;
             let d2 = d * d;
-            (
-                d2 * (-0.04473 - 0.009779 * d),
-                d2 * (0.2130 + 0.1207 * d),
-            )
+            (d2 * (-0.04473 - 0.009779 * d), d2 * (0.2130 + 0.1207 * d))
         } else {
             (0.0, 0.0)
         };
@@ -1585,7 +1585,7 @@ impl SspBinCache {
         let scale_old = (1.05 * L_SUN_CGS * w_old) / t4(t_old);
 
         let break_strength =
-            (1.0 + 0.55 * (age / 0.5).clamp(0.0, 3.0).powf(0.45) * z_fac.powf(0.15))
+            (1.0 + 0.55 * (age / 0.5).clamp(0.0, 3.0).powf(0.45) * (0.15 * ln_z).exp())
                 .clamp(1.0, 2.4);
 
         Self {
@@ -1723,7 +1723,6 @@ fn rest_sed_grid() -> &'static RestSedGrid {
         }
     })
 }
-
 /// Analytic BC03/FSPS-calibrated Simple Stellar Population (SSP) specific luminosity $L_\lambda$
 /// [$\mathrm{erg\,s^{-1}\,\mu m^{-1}\,M_\odot^{-1}}$] as a function of rest wavelength `lam_um`,
 /// stellar age `age_gyr`, and metallicity `z_zsun`.
@@ -2117,7 +2116,7 @@ pub fn compute_broadband_sed(
         let mbb_cold = nu_ratio.powf(beta) * planck_b_nu(nu, t_dust_cold_k) * dnu_dlam_um;
         raw_cold[i] = mbb_cold;
 
-        // Warm stochastic VSG dust + Draine & Li (2007) PAH MIR emission
+        // Warm stochastic VSG dust + Draine & Li (2007) PAH MIR emission: (nu/nu_ref)^1.5
         let mbb_warm = (nu_ratio * nu_ratio.sqrt()) * planck_b_nu(nu, t_dust_warm_k) * dnu_dlam_um;
         raw_warm_pah[i] = mbb_warm;
     }
@@ -2143,9 +2142,11 @@ pub fn compute_broadband_sed(
     let mut l_lam_dust_tot = vec![0.0_f64; n_lam];
 
     for i in 0..n_lam {
-        l_lam_cold[i] = scale_cold * raw_cold[i];
-        l_lam_warm_pah[i] = scale_warm * raw_warm_pah[i] + scale_pah * raw_pah[i];
-        l_lam_dust_tot[i] = l_lam_cold[i] + l_lam_warm_pah[i];
+        let cold_i = scale_cold * raw_cold[i];
+        let wp_i = scale_warm * raw_warm_pah[i] + scale_pah * raw_pah[i];
+        l_lam_cold[i] = cold_i;
+        l_lam_warm_pah[i] = wp_i;
+        l_lam_dust_tot[i] = cold_i + wp_i;
     }
 
     let l_ir_erg_s = trapz(&lambda_rest_um, &l_lam_dust_tot);
@@ -2392,7 +2393,9 @@ pub fn export_nebular_map_fits(res: &NebularBptResult, layer: NebularFitsLayer) 
 
 /// Export radial metallicity gradient + JWST/ALMA filter photometry as a clean CSV table.
 pub fn format_nebular_csv(res: &NebularSedAnalysisResult) -> String {
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(
+        512 + res.bpt.metallicity.bins.len() * 96 + res.sed.filters.len() * 112,
+    );
     out.push_str(
         "# Section 1: Radial Gas-Phase Metallicity Gradient\n\
          r_kpc,r_over_re,oh_true,oh_true_std,oh_pp04_n2,oh_pp04_o3n2,oh_marino13,oh_r23,ebv_median_mag,n_spaxels\n",
@@ -3148,11 +3151,18 @@ mod tests {
         let mut even = vec![3.2, 1.1, 5.4, 2.0, 4.9, 2.6];
         assert!((median_sorted(&mut even) - 2.9).abs() < 1.0e-15);
 
-        // 3. Cardelli+89 Horner polynomial parity across IR, Optical, UV, Far-UV
-        for &lam in &[5.0, 1.2, 0.55, 0.35, 0.2175, 0.14, 0.10] {
+        // 3. Cardelli+89 Horner polynomial & far-IR continuity parity across IR, Optical, UV, Far-UV
+        for &lam in &[12.0, 5.0, 1.25, 0.55, 0.35, 0.2175, 0.14, 0.10] {
             let k = cardelli1989_k(lam, 3.10);
             assert!(k.is_finite() && k >= 0.0);
         }
+        let lam_fir = 5.0_f64;
+        let x = 1.0 / lam_fir;
+        let a_ref = (0.574 * 0.3_f64.powf(1.61)) * (x / 0.3).powf(1.61);
+        let b_ref = (-0.527 * 0.3_f64.powf(1.61)) * (x / 0.3).powf(1.61);
+        let k_ref = (3.10 * (a_ref + b_ref / 3.10)).max(0.0);
+        let k_opt = cardelli1989_k(lam_fir, 3.10);
+        assert!((k_opt - k_ref).abs() / k_ref <= 1.0e-12);
 
         // 4. Allocation-free CSV exporter integrity
         let snap = GasSnapshot::generate_synthetic_cgm(600, 9301);
