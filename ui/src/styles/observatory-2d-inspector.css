@@ -6,15 +6,15 @@
   justify-content: space-between;
   gap: 6px;
   padding: 5px 12px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: color-mix(in srgb, var(--bg-surface-2) 72%, transparent);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   flex-shrink: 0;
   flex-wrap: wrap;
   font-family: var(--font-sans);
 }
 [data-theme='light'] .obs2d-toolbar {
-  background: #f3f1eb;
-  border-bottom-color: rgba(17, 19, 24, 0.12);
+  background: var(--bg-surface);
+  border-bottom-color: var(--border-subtle);
 }
 .obs2d-group {
   display: inline-flex;
@@ -95,6 +95,17 @@
   border-color: #b45309;
   color: #92400e;
 }
+.obs2d-chip-btn.blinking {
+  border-color: #0284c7;
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+  font-weight: 600;
+}
+[data-theme='light'] .obs2d-chip-btn.blinking {
+  background: #e0f2fe;
+  border-color: #0369a1;
+  color: #0c4a6e;
+}
 .obs2d-select {
   height: 23px;
   padding: 0 6px;
@@ -130,8 +141,8 @@
   grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
   gap: 8px;
   padding: 6px 8px;
-  border-top: 1px solid var(--border-hairline);
-  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
   flex-shrink: 0;
   height: 118px;
   min-height: 118px;
@@ -139,8 +150,8 @@
   font-family: var(--font-sans);
 }
 [data-theme='light'] .obs2d-drawer {
-  background: #f7f5f0;
-  border-top-color: rgba(17, 19, 24, 0.12);
+  background: var(--bg-surface);
+  border-top-color: var(--border-subtle);
 }
 .obs2d-drawer.collapsed {
   display: none;
@@ -294,7 +305,7 @@
 .obs2d-ds9-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(6, 9, 15, 0.62);
+  background: var(--modal-scrim, rgba(17, 17, 17, 0.62));
   display: none;
   align-items: center;
   justify-content: center;
