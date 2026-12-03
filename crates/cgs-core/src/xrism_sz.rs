@@ -28,6 +28,8 @@ use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::fmt::Write as FmtWrite;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Speed of light [km/s].
@@ -672,6 +674,24 @@ pub fn tsz_null_frequency_ghz() -> f64 {
     TSZ_NULL_X0 * (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K / (XRISM_H_PLANCK_CGS * 1.0e9))
 }
 
+const LOS_N_STEPS: usize = 96;
+const LOS_THETA_MAX: f64 = 0.5 * PI - 1e-4;
+const LOS_DTHETA: f64 = LOS_THETA_MAX / (LOS_N_STEPS as f64);
+
+/// Precomputed `(tan(theta_i), sec^2(theta_i))` midpoint quadrature table for line-of-sight integrals.
+#[inline]
+fn los_quad_table() -> &'static [(f64, f64); LOS_N_STEPS] {
+    static TABLE: OnceLock<[(f64, f64); LOS_N_STEPS]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let theta = ((i as f64) + 0.5) * LOS_DTHETA;
+            let (sin_t, cos_t) = theta.sin_cos();
+            let inv_cos = 1.0 / cos_t;
+            (sin_t * inv_cos, inv_cos * inv_cos)
+        })
+    })
+}
+
 /// Numerical line-of-sight Compton-$y$ integral using exact substitution $l = \sqrt{R^2 + r_c^2}\tan\theta$:
 /// $y(R) = \frac{\sigma_T}{m_e c^2} \int_{-\infty}^{+\infty} n_e(r) k_B T_e(r)\,dl$.
 pub fn integrate_compton_y_los<FnNe, FnT>(
@@ -684,25 +704,61 @@ where
     FnNe: Fn(f64) -> f64,
     FnT: Fn(f64) -> f64,
 {
-    let a = (r_proj_kpc * r_proj_kpc + scale_kpc * scale_kpc).sqrt().max(1.0);
-    // 64-point midpoint rule over theta in [0, pi/2) (symmetric LOS -> factor 2)
-    let n_steps = 96usize;
-    let theta_max = 0.5 * PI - 1e-4;
-    let dtheta = theta_max / (n_steps as f64);
+    let r_proj2 = r_proj_kpc * r_proj_kpc;
+    let a = (r_proj2 + scale_kpc * scale_kpc).sqrt().max(1.0);
+    let table = los_quad_table();
     let mut sum = 0.0;
-    for i in 0..n_steps {
-        let theta = ((i as f64) + 0.5) * dtheta;
-        let cos_t = theta.cos();
-        let l = a * theta.tan();
-        let r = (r_proj_kpc * r_proj_kpc + l * l).sqrt();
-        let dl_dtheta = a / (cos_t * cos_t);
-        let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * dl_dtheta;
+    for &(tan_t, sec2_t) in table {
+        let l = a * tan_t;
+        let r = (r_proj2 + l * l).sqrt();
+        let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * sec2_t;
         if integrand.is_finite() {
             sum += integrand;
         }
     }
-    let integral_kpc = 2.0 * sum * dtheta;
+    let integral_kpc = 2.0 * a * sum * LOS_DTHETA;
     (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * integral_kpc * XRISM_KPC_TO_CM
+}
+
+/// Fused single-pass LOS quadrature computing `(compton_y, tau_e_los, sx_los)` simultaneously
+/// so `ne_fn(r)`, `kt_fn(r)`, and `sqrt(R^2 + l^2)` are evaluated once per quadrature node instead of 3x.
+#[inline]
+fn integrate_sz_and_sx_los<FnNe, FnT>(
+    r_proj_kpc: f64,
+    scale_kpc: f64,
+    ne_fn: &FnNe,
+    kt_fn: &FnT,
+) -> (f64, f64, f64)
+where
+    FnNe: Fn(f64) -> f64,
+    FnT: Fn(f64) -> f64,
+{
+    let r_proj2 = r_proj_kpc * r_proj_kpc;
+    let a = (r_proj2 + scale_kpc * scale_kpc).sqrt().max(1.0);
+    let table = los_quad_table();
+    let mut sum_y = 0.0_f64;
+    let mut sum_tau = 0.0_f64;
+    let mut sum_sx = 0.0_f64;
+    for &(tan_t, sec2_t) in table {
+        let l = a * tan_t;
+        let r = (r_proj2 + l * l).sqrt();
+        let ne = ne_fn(r).max(0.0);
+        let kt = kt_fn(r).max(0.0);
+        let ne_sec2 = ne * sec2_t;
+        let iy = ne_sec2 * kt;
+        if iy.is_finite() {
+            sum_y += iy;
+        }
+        if ne_sec2.is_finite() {
+            sum_tau += ne_sec2;
+        }
+        let isx = ne_sec2 * ne * kt.sqrt();
+        if isx.is_finite() {
+            sum_sx += isx;
+        }
+    }
+    let scale = (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * (2.0 * a * LOS_DTHETA) * XRISM_KPC_TO_CM;
+    (scale * sum_y, scale * XRISM_ME_KEV * sum_tau, scale * sum_sx)
 }
 
 /// Non-thermal pressure support fraction:
@@ -1140,11 +1196,13 @@ fn fit_fe_k_complex(
     let lo_win = e_z_guess - pad;
     let hi_win = e_z_guess * ratios[N_LINES - 1] + pad;
 
-    let n_win = energy_kev
-        .iter()
-        .filter(|&&e| e >= lo_win && e <= hi_win)
-        .count();
-    if n_win < N_LINES {
+    // Pre-slice the fitting window once (energy_kev is sorted ascending) so LM loops only visit in-window bins.
+    let n_common = energy_kev.len().min(line_flux.len());
+    let win_lo = energy_kev[..n_common].partition_point(|&e| e < lo_win);
+    let win_hi = energy_kev[..n_common].partition_point(|&e| e <= hi_win);
+    let win_e = &energy_kev[win_lo..win_hi];
+    let win_f = &line_flux[win_lo..win_hi];
+    if win_e.len() < N_LINES {
         return (e_z_guess, sig_lsf.max(0.003));
     }
 
@@ -1175,15 +1233,20 @@ fn fit_fe_k_complex(
     // collinearity when the 6 Gaussian profiles overlap heavily under broad LSF.
     let eval_tied_sse = |scale: f64, mu: f64, sz: f64| -> f64 {
         let (sk, _) = line_sigmas(sz);
+        let mut mu_k = [0.0_f64; N_LINES];
+        let mut inv_sk = [0.0_f64; N_LINES];
+        let mut w_inv_sk = [0.0_f64; N_LINES];
+        for k in 0..N_LINES {
+            mu_k[k] = mu * ratios[k];
+            inv_sk[k] = 1.0 / sk[k];
+            w_inv_sk[k] = weights[k] * inv_sk[k];
+        }
         let mut sse = 0.0;
-        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
-            if e < lo_win || e > hi_win {
-                continue;
-            }
+        for (&e, &obs) in win_e.iter().zip(win_f.iter()) {
             let mut model = 0.0;
             for k in 0..N_LINES {
-                let z = (e - mu * ratios[k]) / sk[k];
-                model += (weights[k] / sk[k]) * (-0.5 * z * z).exp();
+                let z = (e - mu_k[k]) * inv_sk[k];
+                model += w_inv_sk[k] * (-0.5 * z * z).exp();
             }
             let r = obs - scale * model;
             sse += r * r;
@@ -1195,14 +1258,19 @@ fn fit_fe_k_complex(
     let mut bb = 0.0;
     let mut by = 0.0;
     let mut obs_norm2 = 0.0;
-    for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
-        if e < lo_win || e > hi_win {
-            continue;
-        }
+    let mut mu_init = [0.0_f64; N_LINES];
+    let mut inv_sk_init = [0.0_f64; N_LINES];
+    let mut w_inv_sk_init = [0.0_f64; N_LINES];
+    for k in 0..N_LINES {
+        mu_init[k] = mu_z * ratios[k];
+        inv_sk_init[k] = 1.0 / sk_init[k];
+        w_inv_sk_init[k] = weights[k] * inv_sk_init[k];
+    }
+    for (&e, &obs) in win_e.iter().zip(win_f.iter()) {
         let mut basis = 0.0;
         for k in 0..N_LINES {
-            let z = (e - mu_z * ratios[k]) / sk_init[k];
-            basis += (weights[k] / sk_init[k]) * (-0.5 * z * z).exp();
+            let z = (e - mu_init[k]) * inv_sk_init[k];
+            basis += w_inv_sk_init[k] * (-0.5 * z * z).exp();
         }
         bb += basis * basis;
         by += basis * obs;
@@ -1217,32 +1285,46 @@ fn fit_fe_k_complex(
             break;
         }
         let (sk, dsk_dsz) = line_sigmas(sigma_z);
+        let mut mu_k = [0.0_f64; N_LINES];
+        let mut inv_sk = [0.0_f64; N_LINES];
+        let mut w_inv_sk = [0.0_f64; N_LINES];
+        let mut ratio_inv_sk = [0.0_f64; N_LINES];
+        let mut dsk_inv_sk = [0.0_f64; N_LINES];
+        for k in 0..N_LINES {
+            mu_k[k] = mu_z * ratios[k];
+            inv_sk[k] = 1.0 / sk[k];
+            w_inv_sk[k] = weights[k] * inv_sk[k];
+            ratio_inv_sk[k] = ratios[k] * inv_sk[k];
+            dsk_inv_sk[k] = dsk_dsz[k] * inv_sk[k];
+        }
         let mut h = [[0.0_f64; 3]; 3];
         let mut g = [0.0_f64; 3];
 
-        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
-            if e < lo_win || e > hi_win {
-                continue;
-            }
+        for (&e, &obs) in win_e.iter().zip(win_f.iter()) {
             let mut basis = 0.0;
             let mut d_mu = 0.0;
             let mut d_sig = 0.0;
             for k in 0..N_LINES {
-                let z = (e - mu_z * ratios[k]) / sk[k];
+                let z = (e - mu_k[k]) * inv_sk[k];
                 let ex = (-0.5 * z * z).exp();
-                let bk = (weights[k] / sk[k]) * ex;
+                let bk = w_inv_sk[k] * ex;
                 let mk = scale * bk;
                 basis += bk;
-                d_mu += mk * z * (ratios[k] / sk[k]);
-                d_sig += mk * (z * z - 1.0) * (dsk_dsz[k] / sk[k]);
+                d_mu += mk * z * ratio_inv_sk[k];
+                d_sig += mk * (z * z - 1.0) * dsk_inv_sk[k];
             }
             let j = [basis, d_mu, d_sig];
             let r = obs - scale * basis;
             for a in 0..3 {
                 g[a] += j[a] * r;
-                for b in 0..3 {
+                for b in a..3 {
                     h[a][b] += j[a] * j[b];
                 }
+            }
+        }
+        for a in 0..3 {
+            for b in (a + 1)..3 {
+                h[b][a] = h[a][b];
             }
         }
 
@@ -1299,14 +1381,17 @@ fn fit_fe_k_complex(
 
     let eval_free_sse = |a_vec: &[f64; N_LINES], mu: f64, sz: f64| -> f64 {
         let (sk, _) = line_sigmas(sz);
+        let mut mu_k = [0.0_f64; N_LINES];
+        let mut inv_sk = [0.0_f64; N_LINES];
+        for k in 0..N_LINES {
+            mu_k[k] = mu * ratios[k];
+            inv_sk[k] = 1.0 / sk[k];
+        }
         let mut err2 = 0.0;
-        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
-            if e < lo_win || e > hi_win {
-                continue;
-            }
+        for (&e, &obs) in win_e.iter().zip(win_f.iter()) {
             let mut model = 0.0;
             for k in 0..N_LINES {
-                let z = (e - mu * ratios[k]) / sk[k];
+                let z = (e - mu_k[k]) * inv_sk[k];
                 model += a_vec[k] * (-0.5 * z * z).exp();
             }
             let r = obs - model;
@@ -1323,34 +1408,46 @@ fn fit_fe_k_complex(
             break;
         }
         let (sk, dsk_dsz) = line_sigmas(sigma_z);
+        let mut mu_k = [0.0_f64; N_LINES];
+        let mut inv_sk = [0.0_f64; N_LINES];
+        let mut ratio_inv_sk = [0.0_f64; N_LINES];
+        let mut dsk_inv_sk = [0.0_f64; N_LINES];
+        for k in 0..N_LINES {
+            mu_k[k] = mu_z * ratios[k];
+            inv_sk[k] = 1.0 / sk[k];
+            ratio_inv_sk[k] = ratios[k] * inv_sk[k];
+            dsk_inv_sk[k] = dsk_dsz[k] * inv_sk[k];
+        }
         let mut h = [[0.0_f64; N_PARAMS]; N_PARAMS];
         let mut g = [0.0_f64; N_PARAMS];
 
-        for (&e, &obs) in energy_kev.iter().zip(line_flux.iter()) {
-            if e < lo_win || e > hi_win {
-                continue;
-            }
+        for (&e, &obs) in win_e.iter().zip(win_f.iter()) {
             let mut j = [0.0_f64; N_PARAMS];
             let mut model = 0.0;
             let mut d_mu = 0.0;
             let mut d_sig = 0.0;
             for k in 0..N_LINES {
-                let z = (e - mu_z * ratios[k]) / sk[k];
+                let z = (e - mu_k[k]) * inv_sk[k];
                 let ex = (-0.5 * z * z).exp();
                 let m = amps[k] * ex;
                 j[k] = ex;
                 model += m;
-                d_mu += m * z * (ratios[k] / sk[k]);
-                d_sig += m * z * z * (dsk_dsz[k] / sk[k]);
+                d_mu += m * z * ratio_inv_sk[k];
+                d_sig += m * z * z * dsk_inv_sk[k];
             }
             j[N_LINES] = d_mu;
             j[N_LINES + 1] = d_sig;
             let r = obs - model;
             for a in 0..N_PARAMS {
                 g[a] += j[a] * r;
-                for b in 0..N_PARAMS {
+                for b in a..N_PARAMS {
                     h[a][b] += j[a] * j[b];
                 }
+            }
+        }
+        for a in 0..N_PARAMS {
+            for b in (a + 1)..N_PARAMS {
+                h[b][a] = h[a][b];
             }
         }
 
@@ -1521,11 +1618,13 @@ pub fn synthesize_xrism_fe_k_spectrum(
 
     // Continuum baseline [counts / bin]
     let ref_brems = gaunt_ff_hard(6.7, 4.05) * (-6.7 / 4.05_f64).exp() / 4.05_f64.sqrt();
+    let inv_kt = 1.0 / kt_kev;
+    let cont_scale = cont_counts_norm / (ref_brems * kt_kev.sqrt());
     let continuum_counts: Vec<f64> = energy_rest_kev
         .iter()
         .map(|&e| {
-            let b = gaunt_ff_hard(e, kt_kev) * (-e / kt_kev).exp() / kt_kev.sqrt();
-            (cont_counts_norm * (b / ref_brems)).max(0.05)
+            let val = cont_scale * gaunt_ff_hard(e, kt_kev) * (-e * inv_kt).exp();
+            val.max(0.05)
         })
         .collect();
 
@@ -1573,15 +1672,23 @@ pub fn synthesize_xrism_fe_k_spectrum(
         let norm_ccd = total_comp_counts * de_kev * inv_sqrt_2pi / sigma_ccd_tot;
         let inv_2s2_ccd = 0.5 / (sigma_ccd_tot * sigma_ccd_tot);
 
-        for (j, &e) in energy_rest_kev.iter().enumerate() {
-            let diff = e - e_shifted;
-            let val = norm * (-diff * diff * inv_2s2).exp();
-            comp_arrays[idx][j] = val;
-            counts_ccd_comparison[j] += norm_ccd * (-diff * diff * inv_2s2_ccd).exp();
-            if idx == 0 {
-                let norm_thin = total_thin_counts * de_kev * inv_sqrt_2pi / sigma_thin_kev;
-                let inv_2s2_thin = 0.5 / (sigma_thin_kev * sigma_thin_kev);
-                comp_w_thin[j] = norm_thin * (-diff * diff * inv_2s2_thin).exp();
+        if idx == 0 {
+            let norm_thin = total_thin_counts * de_kev * inv_sqrt_2pi / sigma_thin_kev;
+            let inv_2s2_thin = 0.5 / (sigma_thin_kev * sigma_thin_kev);
+            for (j, &e) in energy_rest_kev.iter().enumerate() {
+                let diff = e - e_shifted;
+                let diff2 = diff * diff;
+                comp_arrays[0][j] = norm * (-diff2 * inv_2s2).exp();
+                counts_ccd_comparison[j] += norm_ccd * (-diff2 * inv_2s2_ccd).exp();
+                comp_w_thin[j] = norm_thin * (-diff2 * inv_2s2_thin).exp();
+            }
+        } else {
+            let comp_dst = &mut comp_arrays[idx];
+            for (j, &e) in energy_rest_kev.iter().enumerate() {
+                let diff = e - e_shifted;
+                let diff2 = diff * diff;
+                comp_dst[j] = norm * (-diff2 * inv_2s2).exp();
+                counts_ccd_comparison[j] += norm_ccd * (-diff2 * inv_2s2_ccd).exp();
             }
         }
 
@@ -1799,30 +1906,37 @@ pub fn compute_xrism_sz_hydrostatic(
     let map_size = req.map_size.clamp(32, 160);
     let n_radial = req.n_radial_bins.clamp(16, 80);
 
-    // Analytic radial profiles:
+    // Analytic radial profiles with hoisted reciprocals and exponents:
     // n_e(r) = ne0 * (1 + (r/rc)^2)^(-3 beta / 2)
+    let inv_rc = 1.0 / rc_kpc;
+    let neg_1p5_beta = -1.5 * beta;
     let ne_profile = move |r_kpc: f64| -> f64 {
-        ne0 * (1.0 + (r_kpc / rc_kpc).powi(2)).powf(-1.5 * beta)
+        let u = r_kpc * inv_rc;
+        ne0 * (1.0 + u * u).powf(neg_1p5_beta)
     };
 
     // Universal cluster temperature profile (Vikhlinin+06 style): gentle cool-core dip & outer decline
+    let inv_r500 = 1.0 / r500_kpc;
+    let norm_ref = if cool_core { 0.88 } else { 0.96 };
+    let kt_norm = kt_core_kev / norm_ref;
+    const INV_0085: f64 = 1.0 / 0.085;
+    const INV_055: f64 = 1.0 / 0.55;
     let kt_profile = move |r_kpc: f64| -> f64 {
-        let x500 = (r_kpc / r500_kpc).max(1e-4);
+        let x500 = (r_kpc * inv_r500).max(1e-4);
         let cc_factor = if cool_core {
-            let xc = x500 / 0.085;
-            (0.62 + xc.powf(1.6)) / (1.0 + xc.powf(1.6))
+            let xc16 = (x500 * INV_0085).powf(1.6);
+            (0.62 + xc16) / (1.0 + xc16)
         } else {
             1.0
         };
-        let outer_decline = (1.0 + (x500 / 0.55).powi(2)).powf(-0.22);
-        // Normalize so T(0.18 R500) ~ kt_core_kev
-        let norm_ref = if cool_core { 0.88 } else { 0.96 };
-        (kt_core_kev / norm_ref) * cc_factor * outer_decline
+        let u_out = x500 * INV_055;
+        let outer_decline = (1.0 + u_out * u_out).powf(-0.22);
+        kt_norm * cc_factor * outer_decline
     };
 
     // Radial turbulent velocity dispersion rising with radius (Nelson+14 / Angelinelli+20)
     let sigma_profile = move |r_kpc: f64| -> f64 {
-        let x500 = (r_kpc / r500_kpc).max(0.0);
+        let x500 = (r_kpc * inv_r500).max(0.0);
         sigma_turb_0 * (1.0 + alpha_nt * x500.powf(0.75))
     };
 
@@ -1882,19 +1996,13 @@ pub fn compute_xrism_sz_hydrostatic(
         let one_minus_b = (m_hse / m_true).clamp(0.15, 1.0);
         let b_hse = (1.0 - one_minus_b).clamp(0.0, 0.85);
 
-        let y_num = integrate_compton_y_los(r, rc_kpc, ne_profile, kt_profile);
+        let (y_num, tau_e_los, sx_rel) =
+            integrate_sz_and_sx_los(r, rc_kpc, &ne_profile, &kt_profile);
         let y_beta = analytical_beta_model_compton_y(r, ne0, rc_kpc, beta, kt_core_kev);
 
         // Azimuthally-representative peak kSZ signal along radius R
-        let tau_e_los = integrate_compton_y_los(r, rc_kpc, ne_profile, |_| XRISM_ME_KEV);
         let v_eff_kms = (v_bulk_kms.abs() + 0.55 * v_slosh * (r / (r + rc_kpc))).min(1400.0);
         let ksz_uk = -XRISM_T_CMB_UK * tau_e_los * (v_eff_kms / XRISM_C_KMS);
-
-        // X-ray surface brightness proxy S_X \propto \int n_e^2 T^{1/2} dl
-        let sx_rel = integrate_compton_y_los(r, rc_kpc, |rr| {
-            let n = ne_profile(rr);
-            n * n
-        }, |rr| kt_profile(rr).sqrt());
 
         radial_bins.push(XrismRadialProfileBin {
             r_kpc: r,
@@ -1930,6 +2038,19 @@ pub fn compute_xrism_sz_hydrostatic(
         project_snapshot_sz_maps(snap, map_size, half_extent_kpc)
     } else {
         let total_px = map_size * map_size;
+        let (sin_seed, cos_seed) = seed_phase.sin_cos();
+        let sub_cx = 0.34 * r500_kpc * cos_seed;
+        let sub_cy = 0.34 * r500_kpc * sin_seed;
+        let (sub_amp, sub_sig) = if cool_core {
+            (0.08, 0.18 * r500_kpc)
+        } else {
+            (0.22, 0.24 * r500_kpc)
+        };
+        let neg_half_inv_sub_sig2 = -0.5 / (sub_sig * sub_sig);
+        let inv_028_r500 = 1.0 / (0.28 * r500_kpc);
+        let inv_c_kms = 1.0 / XRISM_C_KMS;
+        let v_bulk_quarter = 0.25 * v_bulk_kms;
+
         let rows: Vec<(f64, f64, f64)> = (0..total_px)
             .into_par_iter()
             .map(|idx| {
@@ -1944,47 +2065,34 @@ pub fn compute_xrism_sz_hydrostatic(
                 let phi = ye.atan2(xe);
 
                 // Subtle merger substructure clump at ~0.35 R500 for non-cool-core or sloshing spiral
-                let sub_x = x_kpc - 0.34 * r500_kpc * seed_phase.cos();
-                let sub_y = y_kpc - 0.34 * r500_kpc * seed_phase.sin();
-                let r_sub = (sub_x * sub_x + sub_y * sub_y).sqrt();
-                let sub_boost = if cool_core {
-                    0.08 * (-0.5 * (r_sub / (0.18 * r500_kpc)).powi(2)).exp()
-                } else {
-                    0.22 * (-0.5 * (r_sub / (0.24 * r500_kpc)).powi(2)).exp()
-                };
+                let sub_x = x_kpc - sub_cx;
+                let sub_y = y_kpc - sub_cy;
+                let r_sub2 = sub_x * sub_x + sub_y * sub_y;
+                let sub_boost = sub_amp * (neg_half_inv_sub_sig2 * r_sub2).exp();
 
-                let y_val = integrate_compton_y_los(r_proj, rc_kpc, ne_profile, kt_profile)
-                    * (1.0 + sub_boost);
-
-                // Optical depth tau_e = \sigma_T \int n_e dl
-                let tau_e = integrate_compton_y_los(r_proj, rc_kpc, ne_profile, |_| XRISM_ME_KEV)
-                    * (1.0 + 0.5 * sub_boost);
+                // Single-pass fused LOS quadrature for tSZ Compton-y, tau_e, and S_X
+                let (y_raw, tau_raw, sx_raw) =
+                    integrate_sz_and_sx_los(r_proj, rc_kpc, &ne_profile, &kt_profile);
+                let y_val = y_raw * (1.0 + sub_boost);
+                let tau_e = tau_raw * (1.0 + 0.5 * sub_boost);
 
                 // Coherent 2D LOS velocity field: bulk + sloshing dipole + multi-scale turbulent eddies
-                let r_norm = r_proj / r500_kpc;
+                let r_norm = r_proj * inv_r500;
                 let spiral_phase = phi + 1.8 * (r_norm + 0.08).ln() + seed_phase;
                 let v_dipole = v_slosh
                     * (r_norm / (r_norm + 0.14))
                     * (-0.45 * r_norm * r_norm).exp()
                     * spiral_phase.cos();
-                let eddy1 = (x_kpc / (0.28 * r500_kpc) + seed_phase).sin()
-                    * (y_kpc / (0.28 * r500_kpc) - 0.5 * seed_phase).cos();
-                let eddy2 = (1.9 * x_kpc / (0.28 * r500_kpc) - 0.7 * seed_phase).cos()
-                    * (1.9 * y_kpc / (0.28 * r500_kpc) + 0.9 * seed_phase).sin();
+                let x_eddy = x_kpc * inv_028_r500;
+                let y_eddy = y_kpc * inv_028_r500;
+                let eddy1 = (x_eddy + seed_phase).sin() * (y_eddy - 0.5 * seed_phase).cos();
+                let eddy2 =
+                    (1.9 * x_eddy - 0.7 * seed_phase).cos() * (1.9 * y_eddy + 0.9 * seed_phase).sin();
                 let v_turb_los = sigma_turb_0 * (0.65 * eddy1 + 0.35 * eddy2);
-                let v_los_eff = 0.25 * v_bulk_kms + v_dipole + v_turb_los;
+                let v_los_eff = v_bulk_quarter + v_dipole + v_turb_los;
 
-                let ksz_uk = -XRISM_T_CMB_UK * tau_e * (v_los_eff / XRISM_C_KMS);
-
-                let sx = integrate_compton_y_los(
-                    r_proj,
-                    rc_kpc,
-                    |rr| {
-                        let n = ne_profile(rr);
-                        n * n
-                    },
-                    |rr| kt_profile(rr).sqrt(),
-                ) * (1.0 + 1.5 * sub_boost);
+                let ksz_uk = -XRISM_T_CMB_UK * tau_e * (v_los_eff * inv_c_kms);
+                let sx = sx_raw * (1.0 + 1.5 * sub_boost);
 
                 (y_val, ksz_uk, sx)
             })
@@ -2111,9 +2219,13 @@ fn project_snapshot_sz_maps(
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let total_px = map_size * map_size;
     let pixel_kpc = (2.0 * half_extent_kpc) / (map_size as f64);
-    let pixel_area_cm2 = (pixel_kpc * XRISM_KPC_TO_CM).powi(2);
+    let inv_pixel_kpc = 1.0 / pixel_kpc;
+    let inv_pixel_area_cm2 = 1.0 / (pixel_kpc * XRISM_KPC_TO_CM).powi(2);
     let center = snapshot.effective_center_kpc();
-    let kpc3_to_cm3 = XRISM_KPC_TO_CM.powi(3);
+    let sphere_vol_cm3 = (4.0 / 3.0) * PI * XRISM_KPC_TO_CM.powi(3);
+    let mass_vol_coeff = (XRISM_MSUN_G * XRISM_X_HYDROGEN) / XRISM_MP_G;
+    let y_coeff = XRISM_SIGMA_T_CM2 / XRISM_ME_KEV;
+    let ksz_coeff = -XRISM_T_CMB_UK * XRISM_SIGMA_T_CM2 / XRISM_C_KMS;
 
     let (y_map, ksz_map, sx_map) = (0..snapshot.len())
         .into_par_iter()
@@ -2134,28 +2246,27 @@ fn project_snapshot_sz_maps(
                 if dx.abs() >= half_extent_kpc || dy.abs() >= half_extent_kpc {
                     return acc;
                 }
-                let px = (((dx + half_extent_kpc) / pixel_kpc).floor() as isize)
+                let px = (((dx + half_extent_kpc) * inv_pixel_kpc).floor() as isize)
                     .clamp(0, (map_size - 1) as isize) as usize;
-                let py = (((dy + half_extent_kpc) / pixel_kpc).floor() as isize)
+                let py = (((dy + half_extent_kpc) * inv_pixel_kpc).floor() as isize)
                     .clamp(0, (map_size - 1) as isize) as usize;
                 let idx = py * map_size + px;
 
                 let mass = snapshot.mass_msun[i] as f64;
                 let vol_cm3 = if mass.is_finite() && mass > 0.0 {
-                    let rho_cgs = nh * XRISM_MP_G / XRISM_X_HYDROGEN;
-                    (mass * XRISM_MSUN_G) / rho_cgs
+                    (mass * mass_vol_coeff) / nh
                 } else {
                     let h = (snapshot.hsml_kpc[i] as f64).max(1.0);
-                    (4.0 / 3.0) * PI * h * h * h * kpc3_to_cm3
+                    sphere_vol_cm3 * h * h * h
                 };
 
                 let kt_kev = t_k * XRISM_KB_KEV_K;
                 let vz = snapshot.vz_kms[i] as f64;
                 // Surface-averaged LOS contribution: \int f dl = (f * V_cell) / A_pixel
-                let dl_eff = vol_cm3 / pixel_area_cm2;
-                acc.0[idx] += (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * ne * kt_kev * dl_eff;
-                acc.1[idx] += -XRISM_T_CMB_UK * XRISM_SIGMA_T_CM2 * ne * (vz / XRISM_C_KMS) * dl_eff;
-                acc.2[idx] += ne * nh * kt_kev.sqrt() * dl_eff;
+                let ne_dl = ne * (vol_cm3 * inv_pixel_area_cm2);
+                acc.0[idx] += y_coeff * ne_dl * kt_kev;
+                acc.1[idx] += ksz_coeff * ne_dl * vz;
+                acc.2[idx] += ne_dl * nh * kt_kev.sqrt();
                 acc
             },
         )
@@ -2491,37 +2602,42 @@ pub fn format_xrism_sz_csv(
     let mut out = String::with_capacity(4096);
     out.push_str("# Cosmic Gas Studio - Wave 51B XRISM Microcalorimeter, SZ & Hydrostatic Bias Export\n");
     if let Some(s) = spec {
-        out.push_str(&format!(
-            "# Spectrum: preset={}, z={:.4}, kT={:.2} keV, sigma_turb={:.1} km/s, v_bulk={:.1} km/s, Z_Fe={:.2} Zsun, tau_w={:.2}, exp={:.1} ks\n",
+        let _ = writeln!(
+            out,
+            "# Spectrum: preset={}, z={:.4}, kT={:.2} keV, sigma_turb={:.1} km/s, v_bulk={:.1} km/s, Z_Fe={:.2} Zsun, tau_w={:.2}, exp={:.1} ks",
             s.preset_id, s.redshift, s.kt_kev, s.sigma_turb_kms, s.v_bulk_kms, s.z_fe_solar, s.tau_w, s.exposure_ks
-        ));
-        out.push_str(&format!(
-            "# Recovery: recovered_sigma_turb={:.2} km/s, recovered_fwhm={:.3} eV, p_nt_over_p_tot={:.4}, w_over_z={:.3}\n",
+        );
+        let _ = writeln!(
+            out,
+            "# Recovery: recovered_sigma_turb={:.2} km/s, recovered_fwhm={:.3} eV, p_nt_over_p_tot={:.4}, w_over_z={:.3}",
             s.recovered_sigma_turb_kms, s.recovered_fwhm_ev, s.p_nt_over_p_tot, s.w_to_z_ratio
-        ));
+        );
         out.push_str("section,energy_rest_kev,energy_obs_kev,counts_model,counts_observed,counts_err,continuum_counts\n");
         let step = (s.energy_rest_kev.len() / 120).max(1);
         for j in (0..s.energy_rest_kev.len()).step_by(step) {
-            out.push_str(&format!(
-                "spectrum,{:.5},{:.5},{:.3},{:.1},{:.3},{:.3}\n",
+            let _ = writeln!(
+                out,
+                "spectrum,{:.5},{:.5},{:.3},{:.1},{:.3},{:.3}",
                 s.energy_rest_kev[j],
                 s.energy_obs_kev[j],
                 s.counts_model[j],
                 s.counts_observed[j],
                 s.counts_err[j],
                 s.continuum_counts[j]
-            ));
+            );
         }
     }
     if let Some(h) = sz {
-        out.push_str(&format!(
-            "# SZ_Hydrostatic: preset={}, R500={:.1} kpc, M500_true={:.3e} Msun, M500_hse={:.3e} Msun, 1-b500={:.4}, Y500={:.3e} Mpc^2, Lx={:.3e} erg/s\n",
+        let _ = writeln!(
+            out,
+            "# SZ_Hydrostatic: preset={}, R500={:.1} kpc, M500_true={:.3e} Msun, M500_hse={:.3e} Msun, 1-b500={:.4}, Y500={:.3e} Mpc^2, Lx={:.3e} erg/s",
             h.preset_id, h.r500_kpc, h.m500_true_msun, h.m500_hse_msun, h.one_minus_b_500, h.y500_mpc2, h.lx_erg_s
-        ));
+        );
         out.push_str("section,r_kpc,r_over_r500,ne_cm3,kt_kev,sigma_turb_kms,p_nt_over_p_tot,m_hse_msun,m_true_msun,one_minus_b,compton_y,ksz_dt_uk\n");
         for b in &h.radial_bins {
-            out.push_str(&format!(
-                "radial,{:.2},{:.4},{:.5e},{:.3},{:.2},{:.4},{:.4e},{:.4e},{:.4},{:.5e},{:.3}\n",
+            let _ = writeln!(
+                out,
+                "radial,{:.2},{:.4},{:.5e},{:.3},{:.2},{:.4},{:.4e},{:.4e},{:.4},{:.5e},{:.3}",
                 b.r_kpc,
                 b.r_over_r500,
                 b.ne_cm3,
@@ -2533,7 +2649,7 @@ pub fn format_xrism_sz_csv(
                 b.one_minus_b,
                 b.compton_y,
                 b.ksz_dt_uk
-            ));
+            );
         }
     }
     out
@@ -2559,14 +2675,15 @@ pub fn format_xrism_sz_apj_latex(
     out.push_str("}\n\\startdata\n");
 
     if let Some(s) = spec {
-        out.push_str(&format!(
-            "XRISM Fe-K ({}) & {:.2} & {:.1} (rec: {:.1}) & {:.3} & \\nodata & \\nodata & \\nodata \\\\\n",
+        let _ = writeln!(
+            out,
+            "XRISM Fe-K ({}) & {:.2} & {:.1} (rec: {:.1}) & {:.3} & \\nodata & \\nodata & \\nodata \\\\",
             s.preset_label.replace('&', "\\&"),
             s.kt_kev,
             s.sigma_turb_kms,
             s.recovered_sigma_turb_kms,
             s.p_nt_over_p_tot
-        ));
+        );
     }
     if let Some(h) = sz {
         out.push_str("\\hline\n");
@@ -2575,8 +2692,9 @@ pub fn format_xrism_sz_apj_latex(
             let indices = [0usize, n_bins / 4, n_bins / 2, (3 * n_bins) / 4, n_bins - 1];
             for &idx in &indices {
                 if let Some(b) = h.radial_bins.get(idx) {
-                    out.push_str(&format!(
-                        "$r = {:.2}\\,R_{{500}}$ ({:.0}\\,kpc) & {:.2} & {:.1} & {:.3} & {:.3} & ${:.2e}$ & {:+.1} \\\\\n",
+                    let _ = writeln!(
+                        out,
+                        "$r = {:.2}\\,R_{{500}}$ ({:.0}\\,kpc) & {:.2} & {:.1} & {:.3} & {:.3} & ${:.2e}$ & {:+.1} \\\\",
                         b.r_over_r500,
                         b.r_kpc,
                         b.kt_kev,
@@ -2585,13 +2703,14 @@ pub fn format_xrism_sz_apj_latex(
                         b.one_minus_b,
                         b.compton_y,
                         b.ksz_dt_uk
-                    ));
+                    );
                 }
             }
         }
         out.push_str("\\hline\n");
-        out.push_str(&format!(
-            "Integrated $R_{{500}} = {:.0}$\\,kpc & {:.2} & {:.1} & {:.3} & {:.3} & $Y_{{500}} = {:.2e}$\\,Mpc$^2$ & $L_X = {:.2e}$\\,erg\\,s$^{{-1}}$ \\\\\n",
+        let _ = writeln!(
+            out,
+            "Integrated $R_{{500}} = {:.0}$\\,kpc & {:.2} & {:.1} & {:.3} & {:.3} & $Y_{{500}} = {:.2e}$\\,Mpc$^2$ & $L_X = {:.2e}$\\,erg\\,s$^{{-1}}$ \\\\",
             h.r500_kpc,
             h.kt_kev,
             h.sigma_turb_kms,
@@ -2599,7 +2718,7 @@ pub fn format_xrism_sz_apj_latex(
             h.one_minus_b_500,
             h.y500_mpc2,
             h.lx_erg_s
-        ));
+        );
     }
 
     out.push_str("\\enddata\n");
@@ -3370,6 +3489,48 @@ mod tests {
                 (ratio - bin.p_nt_over_p_tot).abs() < 1e-12,
                 "p_nt/(p_th+p_nt)={ratio} != p_nt_over_p_tot={}",
                 bin.p_nt_over_p_tot
+            );
+        }
+    }
+
+    #[test]
+    fn batch27_xrism_sz_fused_los_and_quad_table_parity() {
+        let ne0 = 0.045;
+        let rc_kpc = 50.0;
+        let beta = 0.62;
+        let r500_kpc = 1280.0;
+        let ne_fn = |r: f64| ne0 * (1.0 + (r / rc_kpc).powi(2)).powf(-1.5 * beta);
+        let kt_fn = |r: f64| {
+            let x500 = (r / r500_kpc).max(1e-4);
+            let xc = (x500 / 0.085).powf(1.6);
+            (4.05 / 0.88) * ((0.62 + xc) / (1.0 + xc)) * (1.0 + (x500 / 0.55).powi(2)).powf(-0.22)
+        };
+
+        for &r_proj in &[0.0_f64, 18.0, 50.0, 220.0, 640.0, 1280.0] {
+            let (y_fused, tau_fused, sx_fused) =
+                integrate_sz_and_sx_los(r_proj, rc_kpc, &ne_fn, &kt_fn);
+            let y_sep = integrate_compton_y_los(r_proj, rc_kpc, ne_fn, kt_fn);
+            let tau_sep = integrate_compton_y_los(r_proj, rc_kpc, ne_fn, |_| XRISM_ME_KEV);
+            let sx_sep = integrate_compton_y_los(
+                r_proj,
+                rc_kpc,
+                |r| {
+                    let n = ne_fn(r);
+                    n * n
+                },
+                |r| kt_fn(r).sqrt(),
+            );
+            assert!(
+                (y_fused - y_sep).abs() <= 1e-13 * y_sep.abs().max(1e-30),
+                "fused y mismatch at R={r_proj}: {y_fused} vs {y_sep}"
+            );
+            assert!(
+                (tau_fused - tau_sep).abs() <= 1e-13 * tau_sep.abs().max(1e-30),
+                "fused tau_e mismatch at R={r_proj}: {tau_fused} vs {tau_sep}"
+            );
+            assert!(
+                (sx_fused - sx_sep).abs() <= 1e-13 * sx_sep.abs().max(1e-30),
+                "fused sx mismatch at R={r_proj}: {sx_fused} vs {sx_sep}"
             );
         }
     }
