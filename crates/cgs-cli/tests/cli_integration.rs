@@ -247,6 +247,9 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
         "camels",
         "voxelize",
         "completions",
+        "backends",
+        "cluster",
+        "orchestrator",
     ];
     let expected_toolkits = [
         "agama",
@@ -295,25 +298,30 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
 
         // Validate generated bash script syntax directly with `bash -n` when bash is available
         if shell == "bash" {
-            let mut child = Command::new("bash")
+            match Command::new("bash")
                 .arg("-n")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .expect("spawn bash -n");
-            child
-                .stdin
-                .as_mut()
-                .expect("bash stdin")
-                .write_all(&out.stdout)
-                .expect("write bash completion script to stdin");
-            let check = child.wait_with_output().expect("wait for bash -n");
-            assert!(
-                check.status.success(),
-                "generated bash completion script has syntax errors: {}",
-                String::from_utf8_lossy(&check.stderr)
-            );
+            {
+                Ok(mut child) => {
+                    child
+                        .stdin
+                        .as_mut()
+                        .expect("bash stdin")
+                        .write_all(&out.stdout)
+                        .expect("write bash completion script to stdin");
+                    let check = child.wait_with_output().expect("wait for bash -n");
+                    assert!(
+                        check.status.success(),
+                        "generated bash completion script has syntax errors: {}",
+                        String::from_utf8_lossy(&check.stderr)
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("failed to spawn bash -n: {e}"),
+            }
         }
     }
 

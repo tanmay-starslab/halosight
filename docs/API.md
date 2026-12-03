@@ -166,15 +166,16 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ### Zero-Dependency Python SDK (`python/cgs_client/`)
 
-`CgsClient` exposes **84 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, and 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
+`CgsClient` exposes **92 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
-### MCP Server (`scripts/cgs_mcp_server.py`, 30 Tools)
+### MCP Server (`scripts/cgs_mcp_server.py`, 38 Tools)
 
-`scripts/cgs_mcp_server.py` exposes **30 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
+`scripts/cgs_mcp_server.py` exposes **38 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
 
 | Category | MCP Tools |
 | :--- | :--- |
 | **Agent &amp; Task Orchestration (3)** | `halosight_agent_plan_and_run`, `halosight_ai_tasks`, `halosight_ai_task_cancel` |
+| **Phase A/B/C Backends, HPC, Orchestrator &amp; Upstream Status (8)** | `halosight_backends_status`, `halosight_cluster_status`, `halosight_orchestrator_templates`, `halosight_yt_workbench_status`, `halosight_upstream_spec_status`, `halosight_upstream_rt_status`, `halosight_upstream_dynamics_status`, `halosight_upstream_sed_status` |
 | **Observational Archives &amp; JWST Nebular (4)** | `halosight_obs_archive_catalog`, `halosight_obs_archive_fetch`, `halosight_jwst_nebular_presets`, `halosight_jwst_nebular_analyze` |
 | **CAMELS &amp; 2D Field Maps (5)** | `halosight_camels_analyze`, `halosight_camels_export`, `halosight_maps_render`, `halosight_maps_fits`, `halosight_maps_panel_grid` |
 | **Generic Dual-Engine Toolkits (2)** | `halosight_toolkit_status`, `halosight_toolkit_run` |
@@ -182,14 +183,15 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 ---
 
-## 6. Headless CLI (`cgs`) — 25 Subcommands
+## 6. Headless CLI (`cgs`) — 28 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **9 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+`crates/cgs-cli` (`cgs`) provides **12 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
-### Core &amp; Workflow Commands (9)
+### Core &amp; Workflow Commands (12)
 
 - `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting, radial statistics, and benchmarks
 - `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs completions` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, `N^3` volume voxelization, and dynamic `bash`/`zsh`/`fish` shell completions
+- `cgs backends`, `cgs cluster`, `cgs orchestrator` — local Python/native scientific backend probe (`--refresh`, `--json`), host &amp; Slurm HPC cluster status (`--json`), and Agent Orchestrator workflow DAG templates (`--json`)
 
 ```bash
 # Start workstation server
