@@ -197,6 +197,7 @@ export class ScaleRail {
   private massBand: MassBandId = 'ALL';
   private browseExpanded = false;
   private customizeOpen = false;
+  private customizerCssLoaded = false;
   private shortcutFilterQuery = '';
   private filteredObjects: CosmicObject[] = [];
   private lastListKey = '';
@@ -889,6 +890,12 @@ export class ScaleRail {
 
   private setCustomizeOpen(open: boolean): void {
     this.customizeOpen = open;
+    if (open && !this.customizerCssLoaded) {
+      this.customizerCssLoaded = true;
+      void import('../styles/rail-shortcuts-customizer.css').catch(() => {
+        this.customizerCssLoaded = false;
+      });
+    }
     this.customizerEl.hidden = !open;
     this.customizeBtn.setAttribute('aria-expanded', String(open));
     this.customizeBtn.textContent = open ? 'Close' : 'Customize';
