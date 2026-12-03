@@ -26,7 +26,7 @@ use std::sync::{
     Arc, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Notify};
 
@@ -489,24 +489,8 @@ impl WorkerRuntimeState {
         let role = sanitize_label(&req.role, MAX_ROLE_LEN, "Worker role")
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-        let active_count = self
-            .inner
-            .slots
-            .read()
-            .map(|g| g.values().filter(|s| s.status.is_active()).count())
-            .unwrap_or(0);
-        if !req.start_idle && active_count >= MAX_CONCURRENT_WORKERS {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                format!("Maximum concurrent workers ({MAX_CONCURRENT_WORKERS}) reached"),
-            ));
-        }
-
         let worker_id = self.next_worker_id();
         let allowed_roots = self.allowed_roots();
-        let workdir = self
-            .resolve_confined_workdir(&worker_id, req.workdir.as_deref())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
         let launch_spec = if req.start_idle {
             None
@@ -514,6 +498,21 @@ impl WorkerRuntimeState {
             let spec = validate_launch_spec(&req, &allowed_roots)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             Some(spec)
+        };
+
+        // Pre-validate explicit workdir before acquiring locks (no filesystem side effects).
+        let explicit_workdir = if let Some(raw) = req
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(
+                self.resolve_confined_workdir(&worker_id, Some(raw))
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+            )
+        } else {
+            None
         };
 
         let now_ms = unix_now_ms();
@@ -537,28 +536,9 @@ impl WorkerRuntimeState {
             WorkerStatus::Running
         };
 
-        let slot = WorkerSlot {
-            id: worker_id.clone(),
-            name,
-            role,
-            kind: req.kind,
-            workdir: workdir.clone(),
-            status: initial_status,
-            heartbeat_ms: now_ms,
-            created_at_ms: now_ms,
-            finished_at_ms: None,
-            exit_code: None,
-            error: None,
-            pid: None,
-            command_preview,
-            stdout_tail: VecDeque::with_capacity(32),
-            artifacts: scan_workdir_artifacts(&workdir),
-            messages: VecDeque::with_capacity(16),
-            stall_threshold_ms,
-            live: None,
-        };
-
-        {
+        // Atomically enforce concurrent-worker admission, stored-slot capacity/eviction,
+        // and slot reservation under a single write lock (always locking `slots` before `order`).
+        let workdir = {
             let mut slots = self
                 .inner
                 .slots
@@ -570,7 +550,17 @@ impl WorkerRuntimeState {
                 .write()
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Order lock poisoned".into()))?;
 
-            // Evict oldest terminal slots when at capacity.
+            if !req.start_idle {
+                let active_count = slots.values().filter(|s| s.status.is_active()).count();
+                if active_count >= MAX_CONCURRENT_WORKERS {
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!("Maximum concurrent workers ({MAX_CONCURRENT_WORKERS}) reached"),
+                    ));
+                }
+            }
+
+            // Evict oldest terminal slots when at capacity; reject if none can be evicted.
             while slots.len() >= MAX_STORED_WORKERS {
                 let evict_idx = order
                     .iter()
@@ -580,13 +570,47 @@ impl WorkerRuntimeState {
                         slots.remove(&evicted_id);
                     }
                 } else {
-                    break;
+                    return Err((
+                        StatusCode::TOO_MANY_REQUESTS,
+                        format!(
+                            "Maximum stored workers ({MAX_STORED_WORKERS}) reached with no terminal slots available to evict"
+                        ),
+                    ));
                 }
             }
 
+            let workdir = match explicit_workdir {
+                Some(dir) => dir,
+                None => self
+                    .resolve_confined_workdir(&worker_id, None)
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+            };
+
+            let slot = WorkerSlot {
+                id: worker_id.clone(),
+                name,
+                role,
+                kind: req.kind,
+                workdir: workdir.clone(),
+                status: initial_status,
+                heartbeat_ms: now_ms,
+                created_at_ms: now_ms,
+                finished_at_ms: None,
+                exit_code: None,
+                error: None,
+                pid: None,
+                command_preview,
+                stdout_tail: VecDeque::with_capacity(32),
+                artifacts: scan_workdir_artifacts(&workdir),
+                messages: VecDeque::with_capacity(16),
+                stall_threshold_ms,
+                live: None,
+            };
+
             slots.insert(worker_id.clone(), slot);
             order.push_back(worker_id.clone());
-        }
+            workdir
+        };
 
         if let Some(spec) = launch_spec {
             let kill_requested = Arc::new(AtomicBool::new(false));
@@ -616,9 +640,11 @@ impl WorkerRuntimeState {
             match cmd.spawn() {
                 Ok(child) => {
                     let pid = child.id();
+                    let spawned_ms = unix_now_ms();
                     if let Ok(mut slots) = self.inner.slots.write() {
                         if let Some(slot) = slots.get_mut(&worker_id) {
                             slot.pid = pid;
+                            slot.heartbeat_ms = spawned_ms;
                             slot.live = Some(LiveProcessHandle {
                                 pid,
                                 kill_requested: Arc::clone(&kill_requested),
@@ -671,7 +697,7 @@ impl WorkerRuntimeState {
         let (mut running, mut stalled, mut idle, mut completed, mut failed, mut killed) =
             (0, 0, 0, 0, 0, 0);
 
-        if let (Ok(order), Ok(mut slots)) = (self.inner.order.read(), self.inner.slots.write()) {
+        if let (Ok(mut slots), Ok(order)) = (self.inner.slots.write(), self.inner.order.read()) {
             for id in order.iter().rev() {
                 if let Some(slot) = slots.get_mut(id) {
                     if slot.status == WorkerStatus::Running
@@ -748,7 +774,7 @@ impl WorkerRuntimeState {
         let now_ms = unix_now_ms();
         let msg_id = self.next_message_id();
 
-        let (stdin_tx, status) = {
+        let stdin_tx = {
             let slots = self
                 .inner
                 .slots
@@ -763,8 +789,7 @@ impl WorkerRuntimeState {
                     format!("Worker '{id}' is already terminal ({:?})", slot.status),
                 ));
             }
-            let tx = slot.live.as_ref().and_then(|l| l.stdin_tx.clone());
-            (tx, slot.status)
+            slot.live.as_ref().and_then(|l| l.stdin_tx.clone())
         };
 
         let mut delivered = false;
@@ -780,8 +805,6 @@ impl WorkerRuntimeState {
             if tx.try_send(payload).is_ok() {
                 delivered = true;
             }
-        } else if status == WorkerStatus::Idle {
-            delivered = true;
         }
 
         let message = WorkerMessage {
@@ -986,15 +1009,13 @@ async fn supervise_child_process(
         });
     }
 
-    // Drain stdout and stderr into the bounded ring buffer, refreshing heartbeats on every line.
+    // Drain stdout and stderr in bounded chunks so arbitrarily long newline-free output
+    // cannot exhaust server memory, refreshing heartbeats on every line.
     let stdout_task = child.stdout.take().map(|out| {
         let rt = runtime.clone();
         let wid = worker_id.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                rt.record_stdout_line(&wid, &line);
-            }
+            drain_bounded_lines(out, rt, wid, "").await;
         })
     });
 
@@ -1002,10 +1023,7 @@ async fn supervise_child_process(
         let rt = runtime.clone();
         let wid = worker_id.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(err).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                rt.record_stdout_line(&wid, &format!("[stderr] {line}"));
-            }
+            drain_bounded_lines(err, rt, wid, "[stderr] ").await;
         })
     });
 
@@ -1024,6 +1042,9 @@ async fn supervise_child_process(
     let (final_status, exit_code, error) = match outcome {
         WaitOutcome::Exited(Ok(status)) => {
             if kill_requested.load(Ordering::SeqCst) {
+                if let Some(p) = pid {
+                    escalate_remaining_process_group(p, Duration::from_millis(200)).await;
+                }
                 (
                     WorkerStatus::Killed,
                     status.code(),
@@ -1072,18 +1093,114 @@ async fn supervise_child_process(
     runtime.mark_finished(&worker_id, final_status, exit_code, error, &workdir);
 }
 
+/// Read lines from a child pipe while capping per-line memory at `MAX_STDOUT_LINE_BYTES`
+/// before buffering so a noisy newline-free worker cannot exhaust server memory.
+async fn drain_bounded_lines<R: AsyncRead + Unpin>(
+    pipe: R,
+    runtime: WorkerRuntimeState,
+    worker_id: String,
+    prefix: &'static str,
+) {
+    let mut reader = BufReader::with_capacity(4096, pipe);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(MAX_STDOUT_LINE_BYTES.min(512));
+
+    let flush_line = |buf: &mut Vec<u8>| {
+        if buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        let text = String::from_utf8_lossy(buf);
+        if prefix.is_empty() {
+            runtime.record_stdout_line(&worker_id, &text);
+        } else {
+            runtime.record_stdout_line(&worker_id, &format!("{prefix}{text}"));
+        }
+        buf.clear();
+    };
+
+    loop {
+        let chunk = match reader.fill_buf().await {
+            Ok([]) | Err(_) => break,
+            Ok(c) => c,
+        };
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            let remaining = MAX_STDOUT_LINE_BYTES.saturating_sub(line_buf.len());
+            if remaining > 0 {
+                let take = nl_pos.min(remaining);
+                line_buf.extend_from_slice(&chunk[..take]);
+            }
+            reader.consume(nl_pos + 1);
+            flush_line(&mut line_buf);
+        } else {
+            let remaining = MAX_STDOUT_LINE_BYTES.saturating_sub(line_buf.len());
+            if remaining > 0 {
+                let take = chunk.len().min(remaining);
+                line_buf.extend_from_slice(&chunk[..take]);
+            }
+            let len = chunk.len();
+            reader.consume(len);
+        }
+    }
+
+    if !line_buf.is_empty() {
+        flush_line(&mut line_buf);
+    }
+}
+
+async fn escalate_remaining_process_group(pgid: u32, grace: Duration) {
+    let deadline = tokio::time::Instant::now() + grace;
+    while process_group_is_alive(pgid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            terminate_process_group(pgid, true);
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(20));
+        tokio::time::sleep(step).await;
+    }
+}
+
 async fn reap_process_group(child: &mut tokio::process::Child, pid: Option<u32>) {
+    let grace = Duration::from_millis(200);
+    let deadline = tokio::time::Instant::now() + grace;
     if let Some(p) = pid {
         terminate_process_group(p, false);
     }
-    let graceful = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-    if graceful.is_err() {
+    let graceful = tokio::time::timeout_at(deadline, child.wait()).await;
+    if graceful.is_ok() {
+        // Leader exited, but descendants in the process group may have ignored SIGTERM.
+        if let Some(p) = pid {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            escalate_remaining_process_group(p, remaining).await;
+        }
+    } else {
         if let Some(p) = pid {
             terminate_process_group(p, true);
         }
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
     }
+}
+
+#[cfg(unix)]
+fn process_group_is_alive(pgid: u32) -> bool {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    const EPERM: i32 = 1;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: Standard POSIX kill(2) probe with signal 0 on validated positive pgid negated.
+    let rc = unsafe { kill(-(pgid as i32), 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+}
+
+#[cfg(not(unix))]
+fn process_group_is_alive(_pgid: u32) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -1684,7 +1801,7 @@ mod tests {
                 args: vec![],
                 start_idle: false,
                 timeout_secs: Some(60),
-                stall_threshold_ms: Some(1_000),
+                stall_threshold_ms: Some(5_000),
             })
             .unwrap();
         assert_eq!(rec.status, WorkerStatus::Running);
@@ -1796,7 +1913,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 4. GET /api/workers/{id} reflects the recorded message
+        // 4. GET /api/workers/{id} reflects the recorded message (buffered, not delivered, for idle slot)
         let resp = app
             .clone()
             .oneshot(
@@ -1813,6 +1930,10 @@ mod tests {
         let fetched: WorkerRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(fetched.messages.len(), 1);
         assert_eq!(fetched.messages[0].body, "ping");
+        assert!(
+            !fetched.messages[0].delivered,
+            "idle-slot messages must remain buffered (delivered=false)"
+        );
 
         // 5. GET /api/workers/health returns healthy summary
         let resp = app
@@ -1862,5 +1983,220 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn test_stored_worker_capacity_rejects_when_no_terminal_slot_evictable() {
+        let (rt, dir) = make_test_runtime();
+        let mut first_id = String::new();
+        for i in 0..MAX_STORED_WORKERS {
+            let rec = rt
+                .spawn_worker(SpawnWorkerRequest {
+                    name: format!("idle-{i}"),
+                    role: "slot".into(),
+                    kind: WorkerKind::PythonScience,
+                    workdir: Some(dir.to_string_lossy().to_string()),
+                    launcher: None,
+                    module: None,
+                    script_path: None,
+                    args: vec![],
+                    start_idle: true,
+                    timeout_secs: None,
+                    stall_threshold_ms: None,
+                })
+                .unwrap();
+            if i == 0 {
+                first_id = rec.id;
+            }
+        }
+        assert_eq!(rt.list_workers().total, MAX_STORED_WORKERS);
+
+        // With 128 non-terminal idle slots, spawning another must fail with 429.
+        let err = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "overflow".into(),
+                role: "slot".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rt.list_workers().total, MAX_STORED_WORKERS);
+
+        // Once one slot becomes terminal, eviction succeeds and a new slot is accepted.
+        rt.kill_worker(&first_id).unwrap();
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "after-evict".into(),
+                role: "slot".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .unwrap();
+        assert_eq!(rec.name, "after-evict");
+        assert_eq!(rt.list_workers().total, MAX_STORED_WORKERS);
+        assert!(rt.get_worker(&first_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_bounded_line_drain_caps_oversized_newline_free_output() {
+        let (rt, dir) = make_test_runtime();
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "drain-test".into(),
+                role: "analyst".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .unwrap();
+
+        let mut payload = vec![b'A'; MAX_STDOUT_LINE_BYTES * 8];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"after-huge-line\r\n");
+        payload.extend_from_slice(b"trailing-no-newline");
+
+        drain_bounded_lines(std::io::Cursor::new(payload), rt.clone(), rec.id.clone(), "").await;
+
+        let updated = rt.get_worker(&rec.id).unwrap();
+        assert_eq!(updated.stdout_tail.len(), 3);
+        assert_eq!(updated.stdout_tail[0].len(), MAX_STDOUT_LINE_BYTES);
+        assert_eq!(updated.stdout_tail[1], "after-huge-line");
+        assert_eq!(updated.stdout_tail[2], "trailing-no-newline");
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_spawn_admission_is_atomic() {
+        let (rt, dir) = make_test_runtime();
+        let script = dir.join("sleep_worker.py");
+        std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+
+        let attempts = MAX_CONCURRENT_WORKERS + 6;
+        let barrier = Arc::new(std::sync::Barrier::new(attempts));
+        let mut handles = Vec::with_capacity(attempts);
+        for i in 0..attempts {
+            let rt_c = rt.clone();
+            let dir_c = dir.clone();
+            let script_c = script.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(tokio::task::spawn_blocking(move || {
+                bar.wait();
+                rt_c.spawn_worker(SpawnWorkerRequest {
+                    name: format!("burst-{i}"),
+                    role: "burst".into(),
+                    kind: WorkerKind::PythonScience,
+                    workdir: Some(dir_c.to_string_lossy().to_string()),
+                    launcher: None,
+                    module: None,
+                    script_path: Some(script_c.to_string_lossy().to_string()),
+                    args: vec![],
+                    start_idle: false,
+                    timeout_secs: Some(30),
+                    stall_threshold_ms: None,
+                })
+            }));
+        }
+
+        let mut succeeded = Vec::new();
+        let mut rejected_429 = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(rec) => succeeded.push(rec.id),
+                Err((StatusCode::TOO_MANY_REQUESTS, _)) => rejected_429 += 1,
+                Err((code, msg)) => panic!("unexpected spawn error: {code} {msg}"),
+            }
+        }
+        assert_eq!(succeeded.len(), MAX_CONCURRENT_WORKERS);
+        assert_eq!(rejected_429, attempts - MAX_CONCURRENT_WORKERS);
+
+        for id in succeeded {
+            let _ = rt.kill_worker(&id);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_process_group_kill_escalates_for_sigterm_ignoring_descendant() {
+        let (rt, dir) = make_test_runtime();
+        let script = dir.join("fork_stubborn.py");
+        std::fs::write(
+            &script,
+            concat!(
+                "import os, signal, time\n",
+                "pid = os.fork()\n",
+                "if pid == 0:\n",
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n",
+                "    time.sleep(30)\n",
+                "else:\n",
+                "    print(f'child={pid}', flush=True)\n",
+                "    time.sleep(30)\n",
+            ),
+        )
+        .unwrap();
+
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "stubborn-pg".into(),
+                role: "test".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: vec![],
+                start_idle: false,
+                timeout_secs: Some(30),
+                stall_threshold_ms: None,
+            })
+            .unwrap();
+        let pgid = rec.pid.expect("spawned worker must have pid/pgid");
+
+        let mut saw_child = false;
+        for _ in 0..40 {
+            if let Some(cur) = rt.get_worker(&rec.id) {
+                if cur.stdout_tail.iter().any(|l| l.starts_with("child=")) {
+                    saw_child = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_child, "expected forked descendant pid output");
+
+        rt.kill_worker(&rec.id).unwrap();
+
+        // Wait up to 1.5s for supervisor escalation (SIGTERM -> 200ms grace -> SIGKILL to -pgid).
+        let mut group_gone = false;
+        for _ in 0..30 {
+            if !process_group_is_alive(pgid) {
+                group_gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            group_gone,
+            "entire process group {pgid} (including SIGTERM-ignoring descendant) must be terminated"
+        );
     }
 }

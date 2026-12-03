@@ -517,8 +517,17 @@ export class WorkerSupervisorPanel {
         this.errorBanner = `Message delivery failed (${res.status}): ${errText}`;
         return false;
       }
+      let delivered = false;
+      try {
+        const payload = (await res.json()) as { message?: { delivered?: boolean } };
+        delivered = Boolean(payload?.message?.delivered);
+      } catch {
+        // Ignore parse failures and default to buffered wording
+      }
       this.messageBody = '';
-      this.onStatusToast?.(`Message delivered to ${id}`);
+      this.onStatusToast?.(
+        delivered ? `Message delivered to ${id}` : `Message buffered for ${id}`,
+      );
       await this.refreshAll(true);
       return true;
     } catch (err) {
