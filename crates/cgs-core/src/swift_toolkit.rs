@@ -629,6 +629,196 @@ fn dt_dz_gyr(z: f64) -> f64 {
     T_H_GYR / ((1.0 + z) * hubble_ez(z))
 }
 
+/// Precomputed request-independent 2D phase-diagram kernels (`PHASE_NX * PHASE_NY = 1152` cells),
+/// eliminating 2,304+ inner-loop `exp()` calls per `build_gas_phase_diagram` invocation.
+struct PhaseDiagramStaticKernels {
+    p_igm: Vec<f64>,
+    sum_igm: f64,
+    p_cool_unit: Vec<f64>,
+    sum_cool_unit: f64,
+    p_sf_unit_std: Vec<f64>,
+    sum_sf_unit_std: f64,
+    p_sf_unit_colibre: Vec<f64>,
+    sum_sf_unit_colibre: f64,
+    ex_whim: [f64; PHASE_NX],
+    ex_sn: [f64; PHASE_NX],
+    ex_agn: [f64; PHASE_NX],
+    ey_sn: [f64; PHASE_NY],
+    log_t_y: [f64; PHASE_NY],
+}
+
+static PHASE_STATIC_KERNELS: OnceLock<PhaseDiagramStaticKernels> = OnceLock::new();
+
+fn phase_static_kernels() -> &'static PhaseDiagramStaticKernels {
+    PHASE_STATIC_KERNELS.get_or_init(|| {
+        let log_nh_min = -7.0;
+        let log_nh_max = 3.0;
+        let log_t_min = 1.5;
+        let log_t_max = 9.0;
+        let dx_step = (log_nh_max - log_nh_min) / (PHASE_NX as f64);
+        let dy_step = (log_t_max - log_t_min) / (PHASE_NY as f64);
+        let w_igm = 0.36;
+        let log_t_sn = 7.5;
+
+        let mut t_igm_x = [0.0_f64; PHASE_NX];
+        let mut gx_igm = [0.0_f64; PHASE_NX];
+        let mut ex_whim = [0.0_f64; PHASE_NX];
+        let mut ex_cool = [0.0_f64; PHASE_NX];
+        let mut t_sf_std_x = [0.0_f64; PHASE_NX];
+        let mut gx_sf_std = [0.0_f64; PHASE_NX];
+        let mut gate_sf_std = [0.0_f64; PHASE_NX];
+        let mut t_sf_col_x = [0.0_f64; PHASE_NX];
+        let mut gx_sf_col = [0.0_f64; PHASE_NX];
+        let mut ex_sn = [0.0_f64; PHASE_NX];
+        let mut ex_agn = [0.0_f64; PHASE_NX];
+
+        for ix in 0..PHASE_NX {
+            let log_nh = log_nh_min + (ix as f64 + 0.5) * dx_step;
+            t_igm_x[ix] = 4.05 + 0.55 * (log_nh + 5.3);
+            gx_igm[ix] = -0.5 * ((log_nh + 5.5) / 0.85).powi(2);
+            ex_whim[ix] = (-0.5 * ((log_nh + 3.6) / 1.15).powi(2)).exp();
+            ex_cool[ix] = (-0.5 * ((log_nh + 1.1) / 1.05).powi(2)).exp();
+
+            t_sf_std_x[ix] = 3.90 + (1.0 / 3.0) * (log_nh + 1.0).max(0.0);
+            gate_sf_std[ix] = if log_nh >= -1.2 { 1.0 } else { 0.05 };
+            gx_sf_std[ix] = -0.5 * ((log_nh - 0.55) / 0.90).powi(2);
+
+            t_sf_col_x[ix] = (2.35 - 0.35 * (log_nh - 0.5)).clamp(1.6, 3.6);
+            gx_sf_col[ix] = -0.5 * ((log_nh - 1.1) / 0.85).powi(2);
+
+            ex_sn[ix] = (-0.5 * ((log_nh + 1.2) / 0.85).powi(2)).exp();
+            ex_agn[ix] = (-0.5 * ((log_nh + 2.2) / 1.05).powi(2)).exp();
+        }
+
+        let inv_sig_igm = 1.0 / 0.32;
+        let inv_sig_sf_std = 1.0 / 0.22;
+        let inv_sig_sf_col = 1.0 / 0.38;
+
+        let n_cells = PHASE_NX * PHASE_NY;
+        let mut p_igm = vec![0.0_f64; n_cells];
+        let mut p_cool_unit = vec![0.0_f64; n_cells];
+        let mut p_sf_unit_std = vec![0.0_f64; n_cells];
+        let mut p_sf_unit_colibre = vec![0.0_f64; n_cells];
+        let mut ey_sn = [0.0_f64; PHASE_NY];
+        let mut log_t_y = [0.0_f64; PHASE_NY];
+
+        let mut sum_igm = 0.0_f64;
+        let mut sum_cool_unit = 0.0_f64;
+        let mut sum_sf_unit_std = 0.0_f64;
+        let mut sum_sf_unit_colibre = 0.0_f64;
+
+        for iy in 0..PHASE_NY {
+            let log_t = log_t_min + (iy as f64 + 0.5) * dy_step;
+            log_t_y[iy] = log_t;
+            let ey_cool = (-0.5 * ((log_t - 4.05) / 0.28).powi(2)).exp();
+            ey_sn[iy] = (-0.5 * ((log_t - log_t_sn) / 0.38).powi(2)).exp();
+            let row_offset = iy * PHASE_NX;
+
+            for ix in 0..PHASE_NX {
+                let idx = row_offset + ix;
+                let dy_igm = (log_t - t_igm_x[ix]) * inv_sig_igm;
+                let v_igm = w_igm * (gx_igm[ix] - 0.5 * dy_igm * dy_igm).exp();
+                p_igm[idx] = v_igm;
+                sum_igm += v_igm;
+
+                let v_cool = ey_cool * ex_cool[ix];
+                p_cool_unit[idx] = v_cool;
+                sum_cool_unit += v_cool;
+
+                let dy_sf_std = (log_t - t_sf_std_x[ix]) * inv_sig_sf_std;
+                let v_sf_std = gate_sf_std[ix] * (gx_sf_std[ix] - 0.5 * dy_sf_std * dy_sf_std).exp();
+                p_sf_unit_std[idx] = v_sf_std;
+                sum_sf_unit_std += v_sf_std;
+
+                let dy_sf_col = (log_t - t_sf_col_x[ix]) * inv_sig_sf_col;
+                let v_sf_col = (gx_sf_col[ix] - 0.5 * dy_sf_col * dy_sf_col).exp();
+                p_sf_unit_colibre[idx] = v_sf_col;
+                sum_sf_unit_colibre += v_sf_col;
+            }
+        }
+
+        PhaseDiagramStaticKernels {
+            p_igm,
+            sum_igm,
+            p_cool_unit,
+            sum_cool_unit,
+            p_sf_unit_std,
+            sum_sf_unit_std,
+            p_sf_unit_colibre,
+            sum_sf_unit_colibre,
+            ex_whim,
+            ex_sn,
+            ex_agn,
+            ey_sn,
+            log_t_y,
+        }
+    })
+}
+
+/// Precomputed request-independent benchmark curves for `run_swift_toolkit`.
+struct SwiftStaticCurves {
+    obs_fgas_curve: [f64; 45],
+    radial_shapes: [(f64, f64, f64); 32],
+    gsmf_obs_log_phi: [f64; 43],
+    sfrd_md14: [f64; 51],
+    dt_dz_mid: [f64; 50],
+}
+
+static SWIFT_STATIC_CURVES: OnceLock<SwiftStaticCurves> = OnceLock::new();
+
+fn swift_static_curves() -> &'static SwiftStaticCurves {
+    SWIFT_STATIC_CURVES.get_or_init(|| {
+        let mut obs_fgas_curve = [0.0_f64; 45];
+        let d_log_m = (15.3 - 11.5) / 44.0;
+        for (i, slot) in obs_fgas_curve.iter_mut().enumerate() {
+            let log_m = 11.5 + (i as f64) * d_log_m;
+            *slot = fiducial_obs_f_gas(log_m);
+        }
+
+        let mut radial_shapes = [(0.0_f64, 0.0_f64, 0.0_f64); 32];
+        let ln_01 = 0.1_f64.ln();
+        let ln_20 = 20.0_f64.ln();
+        let inv_31 = 1.0 / 31.0;
+        for (i, slot) in radial_shapes.iter_mut().enumerate() {
+            let frac = (i as f64) * inv_31;
+            let ln_r = ln_01 + frac * ln_20;
+            let r_over_r500c = ln_r.exp();
+            let r_055 = (0.55 * ln_r).exp();
+            let gas_shape = (r_055 / (0.35 + 0.65 * r_055)).clamp(0.05, 1.35);
+            let r_045 = (0.45 * ln_r).exp();
+            let star_shape = (1.0 / (0.45 + 0.55 * r_045)).clamp(0.4, 1.8);
+            *slot = (r_over_r500c, gas_shape, star_shape);
+        }
+
+        let mut gsmf_obs_log_phi = [0.0_f64; 43];
+        let d_mstar = (12.2 - 8.0) / 42.0;
+        for (i, slot) in gsmf_obs_log_phi.iter_mut().enumerate() {
+            let log_mstar = 8.0 + (i as f64) * d_mstar;
+            *slot = double_schechter_log_phi(log_mstar, 10.74, 3.2e-3, -0.45, 0.78e-3, -1.48);
+        }
+
+        let mut sfrd_md14 = [0.0_f64; 51];
+        let mut dt_dz_mid = [0.0_f64; 50];
+        let dz_step = 10.0 / 50.0;
+        for i in 0..51 {
+            let z = (i as f64) * dz_step;
+            sfrd_md14[i] = madau_dickinson_sfrd(z);
+            if i > 0 {
+                let z_mid = 0.5 * (z + ((i - 1) as f64) * dz_step);
+                dt_dz_mid[i - 1] = dt_dz_gyr(z_mid);
+            }
+        }
+
+        SwiftStaticCurves {
+            obs_fgas_curve,
+            radial_shapes,
+            gsmf_obs_log_phi,
+            sfrd_md14,
+            dt_dz_mid,
+        }
+    })
+}
+
 /// Build the SPHENIX SPH 2D gas-phase diagram (`log10 n_H` vs `log10 T`) with strict mass conservation.
 fn build_gas_phase_diagram(req: &SwiftToolkitRequest, t500c_kev: f64) -> GasPhaseDiagram {
     let log_nh_min = -7.0;
@@ -639,140 +829,60 @@ fn build_gas_phase_diagram(req: &SwiftToolkitRequest, t500c_kev: f64) -> GasPhas
     let is_colibre = matches!(req.preset, SwiftPresetId::Colibre);
     let log_t_vir = (t500c_kev * 1.16045e7).clamp(1e5, 2e8).log10();
     let log_t_agn = req.agn_delta_t_log10;
-    let log_t_sn = 7.5;
 
     // Feedback hot gas weight scales with AGN/SN coupling and jet mode.
     let jet_hot_boost = match req.agn_mode {
         AgnMode::Thermal => 1.0,
         AgnMode::KineticJet => 1.45,
     };
-    let w_igm = 0.36;
     let w_whim = 0.34;
     let w_cool = if is_colibre { 0.16 } else { 0.13 };
     let w_sf = if is_colibre { 0.07 } else { 0.09 };
     let w_fb = (0.06 * req.agn_feedback_scale * jet_hot_boost + 0.02 * req.sn_feedback_scale)
         .clamp(0.02, 0.28);
 
-    // Precompute column-invariant log_nh profiles and separable 1D x-Gaussian factors
-    // on the stack, plus column sums for separable components, and gate narrow ridge
-    // exponentials beyond IEEE-754 underflow (0.5 * dy^2 >= 700 => exp(-700) < 1e-303).
-    const INV_085: f64 = 1.0 / 0.85;
-    const INV_115: f64 = 1.0 / 1.15;
-    const INV_105: f64 = 1.0 / 1.05;
-    const INV_090: f64 = 1.0 / 0.90;
-    const INV_065: f64 = 1.0 / 0.65;
-    const INV_028: f64 = 1.0 / 0.28;
-    const INV_038: f64 = 1.0 / 0.38;
-    const INV_042: f64 = 1.0 / 0.42;
-
-    let dx_step = (log_nh_max - log_nh_min) / (PHASE_NX as f64);
-    let dy_step = (log_t_max - log_t_min) / (PHASE_NY as f64);
-    let mut t_igm_x = [0.0_f64; PHASE_NX];
-    let mut ex_igm = [0.0_f64; PHASE_NX];
-    let mut ex_whim = [0.0_f64; PHASE_NX];
-    let mut ex_cool = [0.0_f64; PHASE_NX];
-    let mut t_sf_x = [0.0_f64; PHASE_NX];
-    let mut ex_sf = [0.0_f64; PHASE_NX];
-    let mut ex_sn = [0.0_f64; PHASE_NX];
-    let mut ex_agn = [0.0_f64; PHASE_NX];
-    let mut sum_ex_whim = 0.0_f64;
-    let mut sum_ex_cool = 0.0_f64;
-    let mut sum_ex_sn = 0.0_f64;
-    let mut sum_ex_agn = 0.0_f64;
-
-    for ix in 0..PHASE_NX {
-        let log_nh = log_nh_min + (ix as f64 + 0.5) * dx_step;
-        t_igm_x[ix] = 4.05 + 0.55 * (log_nh + 5.3);
-        let d_igm = (log_nh + 5.5) * INV_085;
-        ex_igm[ix] = w_igm * (-0.5 * d_igm * d_igm).exp();
-        let d_whim = (log_nh + 3.6) * INV_115;
-        let ew = (-0.5 * d_whim * d_whim).exp();
-        ex_whim[ix] = ew;
-        sum_ex_whim += ew;
-        let d_cool = (log_nh + 1.1) * INV_105;
-        let ec = (-0.5 * d_cool * d_cool).exp();
-        ex_cool[ix] = ec;
-        sum_ex_cool += ec;
-        if is_colibre {
-            t_sf_x[ix] = (2.35 - 0.35 * (log_nh - 0.5)).clamp(1.6, 3.6);
-            let d_sf = (log_nh - 1.1) * INV_085;
-            ex_sf[ix] = w_sf * (-0.5 * d_sf * d_sf).exp();
-        } else {
-            t_sf_x[ix] = 3.90 + (1.0 / 3.0) * (log_nh + 1.0).max(0.0);
-            let density_gate = if log_nh >= -1.2 { 1.0 } else { 0.05 };
-            let d_sf = (log_nh - 0.55) * INV_090;
-            ex_sf[ix] = (w_sf * density_gate) * (-0.5 * d_sf * d_sf).exp();
-        }
-        let d_sn = (log_nh + 1.2) * INV_085;
-        let esn = (-0.5 * d_sn * d_sn).exp();
-        ex_sn[ix] = esn;
-        sum_ex_sn += esn;
-        let d_agn = (log_nh + 2.2) * INV_105;
-        let eagn = (-0.5 * d_agn * d_agn).exp();
-        ex_agn[ix] = eagn;
-        sum_ex_agn += eagn;
-    }
-
-    let inv_sig_igm = 1.0 / 0.32;
-    let inv_sig_sf = if is_colibre { 1.0 / 0.38 } else { 1.0 / 0.22 };
+    let k = phase_static_kernels();
+    let (p_sf_unit, sum_sf_unit) = if is_colibre {
+        (&k.p_sf_unit_colibre, k.sum_sf_unit_colibre)
+    } else {
+        (&k.p_sf_unit_std, k.sum_sf_unit_std)
+    };
 
     let mut grid = vec![0.0_f64; PHASE_NX * PHASE_NY];
     let mut grand_total = 0.0_f64;
-    let mut sum_igm = 0.0_f64;
+    let sum_igm = k.sum_igm;
+    let sum_cool = w_cool * k.sum_cool_unit;
+    let sum_sf = w_sf * sum_sf_unit;
     let mut sum_whim = 0.0_f64;
-    let mut sum_cool = 0.0_f64;
-    let mut sum_sf = 0.0_f64;
     let mut sum_fb = 0.0_f64;
 
+    const INV_065: f64 = 1.0 / 0.65;
+    const INV_042: f64 = 1.0 / 0.42;
+    let w_sn = 0.35 * w_fb;
+    let w_agn = 0.65 * w_fb;
+
     for iy in 0..PHASE_NY {
-        let log_t = log_t_min + (iy as f64 + 0.5) * dy_step;
-        let d_whim_y = (log_t - log_t_vir) * INV_065;
-        let wy_whim = w_whim * (-0.5 * d_whim_y * d_whim_y).exp();
-        let d_cool_y = (log_t - 4.05) * INV_028;
-        let wy_cool = w_cool * (-0.5 * d_cool_y * d_cool_y).exp();
-        let d_sn_y = (log_t - log_t_sn) * INV_038;
-        let wy_sn = 0.35 * w_fb * (-0.5 * d_sn_y * d_sn_y).exp();
-        let d_agn_y = (log_t - log_t_agn) * INV_042;
-        let wy_agn = 0.65 * w_fb * (-0.5 * d_agn_y * d_agn_y).exp();
+        let log_t = k.log_t_y[iy];
+        let d_vir = (log_t - log_t_vir) * INV_065;
+        let wy_whim = w_whim * (-0.5 * d_vir * d_vir).exp();
+        let wy_sn = w_sn * k.ey_sn[iy];
+        let d_agn = (log_t - log_t_agn) * INV_042;
+        let wy_agn = w_agn * (-0.5 * d_agn * d_agn).exp();
+        let row_offset = iy * PHASE_NX;
 
-        sum_whim += wy_whim * sum_ex_whim;
-        sum_cool += wy_cool * sum_ex_cool;
-        sum_fb += wy_sn * sum_ex_sn + wy_agn * sum_ex_agn;
-
-        let row = &mut grid[iy * PHASE_NX..(iy + 1) * PHASE_NX];
         for ix in 0..PHASE_NX {
-            // 1. Diffuse IGM photoheating adiabat: T ~ 10^4 K * (n_H / 10^-5)^0.55
-            let dy_igm = (log_t - t_igm_x[ix]) * inv_sig_igm;
-            let q_igm = 0.5 * dy_igm * dy_igm;
-            let p_igm = if q_igm < 700.0 {
-                ex_igm[ix] * (-q_igm).exp()
-            } else {
-                0.0
-            };
+            let idx = row_offset + ix;
+            let p_igm = k.p_igm[idx];
+            let p_whim = wy_whim * k.ex_whim[ix];
+            let p_cool = w_cool * k.p_cool_unit[idx];
+            let p_sf = w_sf * p_sf_unit[idx];
+            let p_fb = wy_sn * k.ex_sn[ix] + wy_agn * k.ex_agn[ix];
 
-            // 2. WHIM & shock-heated CGM/ICM around halo virial temperature T_500c
-            let p_whim = wy_whim * ex_whim[ix];
-
-            // 3. Cool CGM / warm ISM cooling ridge near T ~ 10^4 K
-            let p_cool = wy_cool * ex_cool[ix];
-
-            // 4. Star-forming EoS floor (polytrope P ~ rho^(4/3) => T ~ n_H^(1/3)) or COLIBRE cold ISM
-            let dy_sf = (log_t - t_sf_x[ix]) * inv_sig_sf;
-            let q_sf = 0.5 * dy_sf * dy_sf;
-            let p_sf = if q_sf < 700.0 {
-                ex_sf[ix] * (-q_sf).exp()
-            } else {
-                0.0
-            };
-
-            // 5. SN + AGN feedback heating plumes
-            let p_fb = wy_sn * ex_sn[ix] + wy_agn * ex_agn[ix];
-
-            let total_cell = p_igm + p_whim + p_cool + p_sf + p_fb;
-            row[ix] = total_cell;
+            let total_cell = (p_igm + p_whim + p_cool + p_sf + p_fb).max(0.0);
+            grid[idx] = total_cell;
             grand_total += total_cell;
-            sum_igm += p_igm;
-            sum_sf += p_sf;
+            sum_whim += p_whim;
+            sum_fb += p_fb;
         }
     }
 
@@ -1143,12 +1253,14 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
     let baryon_cache = HaloBaryonCache::new(req.redshift, req);
     let (target_f_gas, target_f_star, target_f_baryon) = baryon_cache.eval(req.log_m500c_msun);
 
+    let static_curves = swift_static_curves();
+
     // 1. Halo baryon fraction curve f_b(<R500c) across 10^11.5 .. 10^15.3 M_sun
-    let n_mass = 45usize;
+    let n_mass = static_curves.obs_fgas_curve.len();
     let mut baryon_fraction_curve = Vec::with_capacity(n_mass);
     let d_log_m = (15.3 - 11.5) / ((n_mass - 1) as f64);
     let inv_cosmic_f_baryon = 1.0 / COSMIC_F_BARYON;
-    for i in 0..n_mass {
+    for (i, &f_gas_obs_fiducial) in static_curves.obs_fgas_curve.iter().enumerate() {
         let log_m = 11.5 + (i as f64) * d_log_m;
         let (f_gas, f_star, f_baryon) = baryon_cache.eval(log_m);
         baryon_fraction_curve.push(BaryonFractionPoint {
@@ -1156,29 +1268,15 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
             f_gas,
             f_star,
             f_baryon,
-            f_gas_obs_fiducial: fiducial_obs_f_gas(log_m),
+            f_gas_obs_fiducial,
             f_baryon_cosmic_ratio: (f_baryon * inv_cosmic_f_baryon).clamp(0.0, 1.0),
         });
     }
 
     // 2. Cumulative radial baryon fraction profile f_b(<r/R500c) for target halo
-    let n_rad = 32usize;
-    let mut radial_baryon_profile = Vec::with_capacity(n_rad);
-    let ln_01 = 0.1_f64.ln();
-    let ln_20 = 20.0_f64.ln();
-    let inv_n_rad_m1 = 1.0 / ((n_rad - 1) as f64);
-    for i in 0..n_rad {
-        let frac = (i as f64) * inv_n_rad_m1;
-        let ln_r = ln_01 + frac * ln_20;
-        // Exact identity: exp(0.55 * ln_r) * exp(0.45 * ln_r) == exp(ln_r), saving 1/3 of exp() calls.
-        let r_055 = (0.55 * ln_r).exp();
-        let r_045 = (0.45 * ln_r).exp();
-        let r_over_r500c = r_055 * r_045; // 0.1 to 2.0 R_500c
-        // Gas is more extended than stars (AGN evacuates inner core, recovers toward 2*R500c).
-        let gas_shape = (r_055 / (0.35 + 0.65 * r_055)).clamp(0.05, 1.35);
+    let mut radial_baryon_profile = Vec::with_capacity(static_curves.radial_shapes.len());
+    for &(r_over_r500c, gas_shape, star_shape) in &static_curves.radial_shapes {
         let f_gas_cum = (target_f_gas * gas_shape).clamp(0.0, COSMIC_F_BARYON - 0.001);
-        // Stars are centrally concentrated; cumulative f_star decreases gently with radius.
-        let star_shape = (1.0 / (0.45 + 0.55 * r_045)).clamp(0.4, 1.8);
         let f_star_cum = (target_f_star * star_shape)
             .clamp(0.0, (COSMIC_F_BARYON - f_gas_cum).max(0.0));
         let f_baryon_cum = (f_gas_cum + f_star_cum).min(COSMIC_F_BARYON);
@@ -1206,15 +1304,13 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
     let alpha1 = -0.45;
     let alpha2 = (-1.48 + 0.16 * (req.sn_feedback_scale - 1.0)).clamp(-1.75, -1.10);
 
-    let n_gsmf = 43usize;
-    let d_log_mstar = (12.2 - 8.0) / ((n_gsmf - 1) as f64);
+    let n_gsmf = static_curves.gsmf_obs_log_phi.len();
     let mut gsmf = Vec::with_capacity(n_gsmf);
-    for i in 0..n_gsmf {
-        let log_mstar = 8.0 + (i as f64) * d_log_mstar;
+    let d_mstar = (12.2 - 8.0) / ((n_gsmf - 1) as f64);
+    for (i, &log_phi_obs) in static_curves.gsmf_obs_log_phi.iter().enumerate() {
+        let log_mstar = 8.0 + (i as f64) * d_mstar;
         let log_phi_model =
             double_schechter_log_phi(log_mstar, log_m_knee, phi1, alpha1, phi2, alpha2);
-        // Driver et al. (2022) GAMA z=0 fiducial double-Schechter
-        let log_phi_obs = double_schechter_log_phi(log_mstar, 10.74, 3.2e-3, -0.45, 0.78e-3, -1.48);
         gsmf.push(GsmfPoint {
             log_mstar_msun: log_mstar,
             log_phi_model,
@@ -1232,12 +1328,11 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
     let sfrd_mod = SfrdModCache::new(req);
     let dz_step = 10.0 / ((n_z - 1) as f64);
     let rho_step_scale = 1.0e9 * dz_step * (1.0 - return_fraction);
+    let mut prev_sfrd_model = 0.0_f64;
 
-    let mut prev_z = 0.0_f64;
-    let mut prev_sfrd = 0.0_f64;
     for i in 0..n_z {
         let z = (i as f64) * dz_step;
-        let sfrd_md14 = madau_dickinson_sfrd(z);
+        let sfrd_md14 = static_curves.sfrd_md14[i];
         let sfrd_model = sfrd_mod.apply(z, sfrd_md14);
         if sfrd_model > peak_sfrd {
             peak_sfrd = sfrd_model;
@@ -1249,13 +1344,11 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
             sfrd_md14,
         });
         if i > 0 {
-            let z_mid = 0.5 * (z + prev_z);
-            let sfrd_mid = 0.5 * (sfrd_model + prev_sfrd);
+            let sfrd_mid = 0.5 * (sfrd_model + prev_sfrd_model);
             // sfrd [M_sun/yr/cMpc^3] * dt_dz [Gyr] * 1e9 [yr/Gyr] * (1 - R)
-            rho_star_msun_cmpc3 += sfrd_mid * dt_dz_gyr(z_mid) * rho_step_scale;
+            rho_star_msun_cmpc3 += sfrd_mid * static_curves.dt_dz_mid[i - 1] * rho_step_scale;
         }
-        prev_z = z;
-        prev_sfrd = sfrd_model;
+        prev_sfrd_model = sfrd_model;
     }
 
     // 5. Gas-phase diagram
@@ -1796,17 +1889,22 @@ mod tests {
     }
 
     #[test]
-    fn wave109d_swift_phase_diagram_and_radial_golden_parity() {
-        for preset in [SwiftPresetId::FlamingoL1M8, SwiftPresetId::Colibre] {
+    fn wave109h_batch70_swift_golden_parity() {
+        // Verify static-cached 2D phase-diagram kernels and benchmark curves against direct
+        // cell-by-cell uncached formulas to <= 1e-12 relative parity across standard and COLIBRE presets.
+        for preset in [
+            SwiftPresetId::FlamingoL1M8,
+            SwiftPresetId::Colibre,
+            SwiftPresetId::FlamingoJetFgasM8,
+        ] {
             let req = SwiftToolkitRequest::from_preset(preset);
-            let t500c = compute_t500c_kev(req.log_m500c_msun, req.redshift);
-            let diag = build_gas_phase_diagram(&req, t500c);
+            let res = run_swift_toolkit(&req).expect("swift toolkit run must succeed");
+            let t500c_kev = compute_t500c_kev(req.log_m500c_msun, req.redshift);
 
-            // Recompute un-gated naive phase diagram reference and assert <= 1e-12 parity
+            // Direct uncached phase diagram reference
             let is_colibre = matches!(req.preset, SwiftPresetId::Colibre);
-            let log_t_vir = (t500c * 1.16045e7).clamp(1e5, 2e8).log10();
+            let log_t_vir = (t500c_kev * 1.16045e7).clamp(1e5, 2e8).log10();
             let log_t_agn = req.agn_delta_t_log10;
-            let log_t_sn = 7.5;
             let jet_hot_boost = match req.agn_mode {
                 AgnMode::Thermal => 1.0,
                 AgnMode::KineticJet => 1.45,
@@ -1815,17 +1913,17 @@ mod tests {
             let w_whim = 0.34;
             let w_cool = if is_colibre { 0.16 } else { 0.13 };
             let w_sf = if is_colibre { 0.07 } else { 0.09 };
-            let w_fb = (0.06 * req.agn_feedback_scale * jet_hot_boost
-                + 0.02 * req.sn_feedback_scale)
+            let w_fb = (0.06 * req.agn_feedback_scale * jet_hot_boost + 0.02 * req.sn_feedback_scale)
                 .clamp(0.02, 0.28);
-            let dx = (3.0 - (-7.0)) / (PHASE_NX as f64);
-            let dy = (9.0 - 1.5) / (PHASE_NY as f64);
+
+            let dx_step = 10.0 / (PHASE_NX as f64);
+            let dy_step = 7.5 / (PHASE_NY as f64);
             let mut ref_grid = vec![0.0_f64; PHASE_NX * PHASE_NY];
-            let mut ref_sum = 0.0_f64;
+            let mut ref_total = 0.0_f64;
             for iy in 0..PHASE_NY {
-                let log_t = 1.5 + (iy as f64 + 0.5) * dy;
+                let log_t = 1.5 + (iy as f64 + 0.5) * dy_step;
                 for ix in 0..PHASE_NX {
-                    let log_nh = -7.0 + (ix as f64 + 0.5) * dx;
+                    let log_nh = -7.0 + (ix as f64 + 0.5) * dx_step;
                     let t_igm = 4.05 + 0.55 * (log_nh + 5.3);
                     let p_igm = w_igm
                         * (-0.5 * ((log_nh + 5.5) / 0.85).powi(2)
@@ -1855,24 +1953,51 @@ mod tests {
                     let p_fb = 0.35
                         * w_fb
                         * (-0.5 * ((log_nh + 1.2) / 0.85).powi(2)
-                            - 0.5 * ((log_t - log_t_sn) / 0.38).powi(2))
+                            - 0.5 * ((log_t - 7.5) / 0.38).powi(2))
                         .exp()
                         + 0.65
                             * w_fb
                             * (-0.5 * ((log_nh + 2.2) / 1.05).powi(2)
                                 - 0.5 * ((log_t - log_t_agn) / 0.42).powi(2))
                             .exp();
-                    let v = p_igm + p_whim + p_cool + p_sf + p_fb;
-                    ref_grid[iy * PHASE_NX + ix] = v;
-                    ref_sum += v;
+                    let tot = (p_igm + p_whim + p_cool + p_sf + p_fb).max(0.0);
+                    ref_grid[iy * PHASE_NX + ix] = tot;
+                    ref_total += tot;
                 }
             }
-            for (opt, r) in diag.mass_fraction_grid.iter().zip(ref_grid.iter()) {
-                let r_norm = r / ref_sum;
+            for (idx, (&opt_v, &ref_raw)) in res
+                .phase_diagram
+                .mass_fraction_grid
+                .iter()
+                .zip(ref_grid.iter())
+                .enumerate()
+            {
+                let ref_v = ref_raw / ref_total;
+                let rel = (opt_v - ref_v).abs() / ref_v.abs().max(1e-15);
                 assert!(
-                    (opt - r_norm).abs() <= 1e-12 * r_norm.abs().max(1.0),
-                    "Phase grid mismatch for {:?}: opt={opt}, ref={r_norm}",
-                    preset
+                    rel <= 1e-12,
+                    "{preset:?} phase cell {idx} parity mismatch: opt={opt_v:.15e} ref={ref_v:.15e} rel={rel:.3e}"
+                );
+            }
+
+            // Verify static observational curves parity
+            for pt in &res.baryon_fraction_curve {
+                let ref_obs = fiducial_obs_f_gas(pt.log_m500c_msun);
+                assert!(
+                    (pt.f_gas_obs_fiducial - ref_obs).abs() <= 1e-12 * ref_obs.max(1e-30)
+                );
+            }
+            for pt in &res.gsmf {
+                let ref_obs = double_schechter_log_phi(
+                    pt.log_mstar_msun,
+                    10.74,
+                    3.2e-3,
+                    -0.45,
+                    0.78e-3,
+                    -1.48,
+                );
+                assert!(
+                    (pt.log_phi_obs - ref_obs).abs() <= 1e-12 * ref_obs.abs().max(1.0)
                 );
             }
         }
