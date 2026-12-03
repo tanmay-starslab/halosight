@@ -18,6 +18,9 @@ const PROTON_MASS_G: f64 = 1.67262192369e-24;
 const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
+const PROTON_OVER_XH: f64 = PROTON_MASS_G / HYDROGEN_MASS_FRAC;
+const MSUN_OVER_KPC3: f64 = MSUN_G / (KPC_CM * KPC_CM * KPC_CM);
+const THREE_OVER_FOUR_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
 
 const GAS_H_MIN_VOX: f32 = 2.0;
 const K_MAX_VOX: f32 = 16.0;
@@ -61,8 +64,8 @@ impl ClipmapHysteresis {
         let dx = new_center[0] - cur_center[0];
         let dy = new_center[1] - cur_center[1];
         let dz = new_center[2] - cur_center[2];
-        let drift = (dx * dx + dy * dy + dz * dz).sqrt();
-        if drift > self.pan_threshold_frac * cur_h {
+        let drift_thresh = self.pan_threshold_frac * cur_h;
+        if drift_thresh < 0.0 || dx * dx + dy * dy + dz * dz > drift_thresh * drift_thresh {
             return true;
         }
         let ratio = (new_h / cur_h).max(cur_h / new_h);
@@ -138,166 +141,166 @@ impl AdaptiveClipmapBrick {
         let is_extensive = field.is_extensive_density();
         let is_vel = field.is_linear_velocity();
 
-        // Candidate cell culling: use SpatialIndex radius query when available, else parallel scan.
-        let candidate_ids: Vec<usize> = if let Some(idx) = index {
-            let cull_r = (hw * 3.0_f64.sqrt()) as f32
-                + (idx.max_hsml_kpc * 2.5).max(hw as f32 * 0.25);
-            idx.within_radius(
-                [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
-                cull_r,
-            )
-        } else {
-            (0..snapshot.len())
-                .into_par_iter()
-                .filter(|&cid| {
-                    let h_kpc = gas_smoothing_length_kpc(
-                        snapshot.mass_msun[cid],
-                        snapshot.nh_cm3[cid],
-                        snapshot.hsml_kpc[cid],
-                    );
-                    let margin = hw + h_kpc.max(2.0 * voxel_size_kpc);
-                    let dx = (snapshot.x_kpc[cid] as f64 - center_kpc[0]).abs();
-                    let dy = (snapshot.y_kpc[cid] as f64 - center_kpc[1]).abs();
-                    let dz = (snapshot.z_kpc[cid] as f64 - center_kpc[2]).abs();
-                    dx <= margin && dy <= margin && dz <= margin
-                })
-                .collect()
-        };
-
         let n_max = (n - 1) as isize;
+        let n_f32 = n as f32;
         let nc = (n / 4).max(16);
         let nc_max = (nc - 1) as isize;
+        let nc_f32 = nc as f32;
         let coarse_scale = nc as f64 / n as f64;
         let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);
 
-        let (fine_cells, coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) = candidate_ids
-            .par_iter()
-            .fold(
-                || (Vec::new(), Vec::new()),
-                |(mut fine, mut coarse), &cid| {
-                    let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
-                    let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
-                    let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
+        let classify_cell = |fine: &mut Vec<ActiveBrickCell>,
+                             coarse: &mut Vec<ActiveBrickCell>,
+                             cid: usize| {
+            let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
+            let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
+            let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
 
-                    let h_kpc = gas_smoothing_length_kpc(
-                        snapshot.mass_msun[cid],
-                        snapshot.nh_cm3[cid],
-                        snapshot.hsml_kpc[cid],
-                    );
-                    let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
-
-                    if gx + raw_rad_vox < 0.0
-                        || gx - raw_rad_vox >= n as f32
-                        || gy + raw_rad_vox < 0.0
-                        || gy - raw_rad_vox >= n as f32
-                        || gz + raw_rad_vox < 0.0
-                        || gz - raw_rad_vox >= n as f32
-                    {
-                        return (fine, coarse);
-                    }
-
-                    let val_lin = crate::volume::evaluate_cell_linear_snapshot(
-                        field,
-                        snapshot,
-                        cid,
-                        z_red,
-                    );
-                    if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
-                        return (fine, coarse);
-                    }
-
-                    let (num, den) = if is_extensive {
-                        let vol = cell_volume_kpc3(
-                            snapshot.mass_msun[cid],
-                            snapshot.nh_cm3[cid],
-                            snapshot.hsml_kpc[cid],
-                        );
-                        (val_lin * vol, 1.0)
-                    } else {
-                        let m = (snapshot.mass_msun[cid] as f64).max(1.0);
-                        (m * val_lin, m)
-                    };
-
-                    if raw_rad_vox <= K_MAX_VOX {
-                        let r_f64 = raw_rad_vox as f64;
-                        let ix0 = ((gx - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
-                        let ix1 = ((gx + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                        let iy0 = ((gy - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
-                        let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                        let iz0 = ((gz - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
-                        let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                        if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
-                            fine.push(ActiveBrickCell {
-                                gx,
-                                gy,
-                                gz,
-                                rad_vox: raw_rad_vox,
-                                num,
-                                den,
-                                weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
-                                ix0,
-                                ix1,
-                                iy0,
-                                iy1,
-                                iz0,
-                                iz1,
-                            });
-                        }
-                    } else {
-                        let cgx = (gx as f64 * coarse_scale) as f32;
-                        let cgy = (gy as f64 * coarse_scale) as f32;
-                        let cgz = (gz as f64 * coarse_scale) as f32;
-                        let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).max(1.5);
-                        if cgx + crad >= 0.0
-                            && cgx - crad < nc as f32
-                            && cgy + crad >= 0.0
-                            && cgy - crad < nc as f32
-                            && cgz + crad >= 0.0
-                            && cgz - crad < nc as f32
-                        {
-                            let r_f64 = crad as f64;
-                            let ix0 = ((cgx - crad).floor() as isize).clamp(0, nc_max) as usize;
-                            let ix1 = ((cgx + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                            let iy0 = ((cgy - crad).floor() as isize).clamp(0, nc_max) as usize;
-                            let iy1 = ((cgy + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                            let iz0 = ((cgz - crad).floor() as isize).clamp(0, nc_max) as usize;
-                            let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                            if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
-                                coarse.push(ActiveBrickCell {
-                                    gx: cgx,
-                                    gy: cgy,
-                                    gz: cgz,
-                                    rad_vox: crad,
-                                    num,
-                                    den,
-                                    weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
-                                    ix0,
-                                    ix1,
-                                    iy0,
-                                    iy1,
-                                    iz0,
-                                    iz1,
-                                });
-                            }
-                        }
-                    }
-                    (fine, coarse)
-                },
-            )
-            .reduce(
-                || (Vec::new(), Vec::new()),
-                |(mut f1, mut c1), (mut f2, mut c2)| {
-                    if f1.len() < f2.len() {
-                        std::mem::swap(&mut f1, &mut f2);
-                    }
-                    f1.append(&mut f2);
-                    if c1.len() < c2.len() {
-                        std::mem::swap(&mut c1, &mut c2);
-                    }
-                    c1.append(&mut c2);
-                    (f1, c1)
-                },
+            let (vol_opt, h_kpc) = cell_volume_and_hsml_kpc(
+                snapshot.mass_msun[cid],
+                snapshot.nh_cm3[cid],
+                snapshot.hsml_kpc[cid],
             );
+            let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
+
+            if !(gx + raw_rad_vox >= 0.0
+                && gx - raw_rad_vox < n_f32
+                && gy + raw_rad_vox >= 0.0
+                && gy - raw_rad_vox < n_f32
+                && gz + raw_rad_vox >= 0.0
+                && gz - raw_rad_vox < n_f32)
+            {
+                return;
+            }
+
+            let val_lin =
+                crate::volume::evaluate_cell_linear_snapshot(field, snapshot, cid, z_red);
+            if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
+                return;
+            }
+
+            let (num, den) = if is_extensive {
+                let vol = vol_opt.unwrap_or_else(|| {
+                    let r = (snapshot.hsml_kpc[cid] as f64 * 0.5).max(1e-4);
+                    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
+                });
+                (val_lin * vol, 1.0)
+            } else {
+                let m = (snapshot.mass_msun[cid] as f64).max(1.0);
+                (m * val_lin, m)
+            };
+
+            if raw_rad_vox <= K_MAX_VOX {
+                let r_f64 = raw_rad_vox as f64;
+                let ix0 = ((gx - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
+                let ix1 = ((gx + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                let iy0 = ((gy - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
+                let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                let iz0 = ((gz - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
+                let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
+                    fine.push(ActiveBrickCell {
+                        gx,
+                        gy,
+                        gz,
+                        rad_vox: raw_rad_vox,
+                        num,
+                        den,
+                        weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                        ix0,
+                        ix1,
+                        iy0,
+                        iy1,
+                        iz0,
+                        iz1,
+                    });
+                }
+            } else {
+                let cgx = (gx as f64 * coarse_scale) as f32;
+                let cgy = (gy as f64 * coarse_scale) as f32;
+                let cgz = (gz as f64 * coarse_scale) as f32;
+                let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).max(1.5);
+                if cgx + crad >= 0.0
+                    && cgx - crad < nc_f32
+                    && cgy + crad >= 0.0
+                    && cgy - crad < nc_f32
+                    && cgz + crad >= 0.0
+                    && cgz - crad < nc_f32
+                {
+                    let r_f64 = crad as f64;
+                    let ix0 = ((cgx - crad).floor() as isize).clamp(0, nc_max) as usize;
+                    let ix1 = ((cgx + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                    let iy0 = ((cgy - crad).floor() as isize).clamp(0, nc_max) as usize;
+                    let iy1 = ((cgy + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                    let iz0 = ((cgz - crad).floor() as isize).clamp(0, nc_max) as usize;
+                    let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                    if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
+                        coarse.push(ActiveBrickCell {
+                            gx: cgx,
+                            gy: cgy,
+                            gz: cgz,
+                            rad_vox: crad,
+                            num,
+                            den,
+                            weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                            ix0,
+                            ix1,
+                            iy0,
+                            iy1,
+                            iz0,
+                            iz1,
+                        });
+                    }
+                }
+            }
+        };
+
+        let merge_pair = |(mut f1, mut c1): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>),
+                          (mut f2, mut c2): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>)| {
+            if f1.len() < f2.len() {
+                std::mem::swap(&mut f1, &mut f2);
+            }
+            f1.append(&mut f2);
+            if c1.len() < c2.len() {
+                std::mem::swap(&mut c1, &mut c2);
+            }
+            c1.append(&mut c2);
+            (f1, c1)
+        };
+
+        // Candidate cell culling + classification: use SpatialIndex radius query when available,
+        // otherwise fuse culling and classification into a single parallel pass (zero candidate_ids
+        // Vec allocation and zero duplicate cbrt() calls).
+        let (fine_cells, coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) =
+            if let Some(idx) = index {
+                let cull_r = (hw * 3.0_f64.sqrt()) as f32
+                    + (idx.max_hsml_kpc * 2.5).max(hw as f32 * 0.25);
+                let candidate_ids = idx.within_radius(
+                    [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
+                    cull_r,
+                );
+                candidate_ids
+                    .par_iter()
+                    .fold(
+                        || (Vec::new(), Vec::new()),
+                        |(mut fine, mut coarse), &cid| {
+                            classify_cell(&mut fine, &mut coarse, cid);
+                            (fine, coarse)
+                        },
+                    )
+                    .reduce(|| (Vec::new(), Vec::new()), merge_pair)
+            } else {
+                (0..snapshot.len())
+                    .into_par_iter()
+                    .fold(
+                        || (Vec::new(), Vec::new()),
+                        |(mut fine, mut coarse), cid| {
+                            classify_cell(&mut fine, &mut coarse, cid);
+                            (fine, coarse)
+                        },
+                    )
+                    .reduce(|| (Vec::new(), Vec::new()), merge_pair)
+            };
         let active_cells_used = fine_cells.len() + coarse_cells.len();
 
         // 1. Deposit oversized halo cells onto coarse nc^3 lattice (if any)
@@ -407,6 +410,23 @@ impl AdaptiveClipmapBrick {
         let vol_ratio = coarse_scale * coarse_scale * coarse_scale;
         let mut values = vec![f32::NAN; total_voxels];
 
+        // Precompute 1D coarse-axis trilinear index/weight LUT once for all x/y/z prolongation axes.
+        let coarse_axis_lut: Vec<(usize, usize, f64)> = if coarse_num.is_some() {
+            let max_c = (nc as f64) - 1.0001;
+            let nc_last = nc - 1;
+            (0..n)
+                .map(|i| {
+                    let c = ((i as f64 + 0.5) * coarse_scale - 0.5).clamp(0.0, max_c);
+                    let i0 = c.floor() as usize;
+                    let i1 = (i0 + 1).min(nc_last);
+                    (i0, i1, c - i0 as f64)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let nc2 = nc * nc;
+
         // Reuse one contiguous scratch slab buffer per Rayon worker thread instead of
         // allocating 512 KB–1 MB per z-slice, hoist all invariant branches out of
         // the inner splat and writeout loops, and fuse (min_val, max_val, non_empty_voxels)
@@ -428,7 +448,6 @@ impl AdaptiveClipmapBrick {
                 |(num_slab, den_slab), (iz, slab)| {
                     num_slab.fill(0.0);
                     let fz = iz as f32 + 0.5;
-                    let fz_f64 = iz as f64 + 0.5;
                     let bucket = &z_indices[z_offsets[iz]..z_offsets[iz + 1]];
 
                     let mut slab_min = f32::INFINITY;
@@ -473,20 +492,22 @@ impl AdaptiveClipmapBrick {
                         }
 
                         if let Some(ref c_num) = coarse_num {
+                            let (z0, z1, tz) = coarse_axis_lut[iz];
+                            let z0_off = nc2 * z0;
+                            let z1_off = nc2 * z1;
                             for iy in 0..n {
                                 let row_off = iy * n;
-                                let fy_f64 = iy as f64 + 0.5;
-                                for ix in 0..n {
+                                let (y0, y1, ty) = coarse_axis_lut[iy];
+                                let off00 = nc * y0 + z0_off;
+                                let off10 = nc * y1 + z0_off;
+                                let off01 = nc * y0 + z1_off;
+                                let off11 = nc * y1 + z1_off;
+                                for (ix, &(x0, x1, tx)) in coarse_axis_lut.iter().enumerate() {
                                     let idx = row_off + ix;
-                                    let val = num_slab[idx] * inv_v_vox
-                                        + sample_coarse_trilinear(
-                                            c_num,
-                                            nc,
-                                            ix as f64 + 0.5,
-                                            fy_f64,
-                                            fz_f64,
-                                            coarse_scale,
-                                        );
+                                    let cn = sample_trilinear_hoisted(
+                                        c_num, off00, off10, off01, off11, x0, x1, tx, ty, tz,
+                                    );
+                                    let val = num_slab[idx] * inv_v_vox + cn;
                                     if val > 1e-55 && val.is_finite() {
                                         let out_v = val.log10() as f32;
                                         slab[idx] = out_v;
@@ -555,28 +576,24 @@ impl AdaptiveClipmapBrick {
                         }
 
                         if let (Some(ref c_num), Some(ref c_den)) = (&coarse_num, &coarse_den) {
+                            let (z0, z1, tz) = coarse_axis_lut[iz];
+                            let z0_off = nc2 * z0;
+                            let z1_off = nc2 * z1;
                             if is_vel {
                                 for iy in 0..n {
                                     let row_off = iy * n;
-                                    let fy_f64 = iy as f64 + 0.5;
-                                    for ix in 0..n {
+                                    let (y0, y1, ty) = coarse_axis_lut[iy];
+                                    let off00 = nc * y0 + z0_off;
+                                    let off10 = nc * y1 + z0_off;
+                                    let off01 = nc * y0 + z1_off;
+                                    let off11 = nc * y1 + z1_off;
+                                    for (ix, &(x0, x1, tx)) in coarse_axis_lut.iter().enumerate() {
                                         let idx = row_off + ix;
-                                        let fx_f64 = ix as f64 + 0.5;
-                                        let cn = sample_coarse_trilinear(
-                                            c_num,
-                                            nc,
-                                            fx_f64,
-                                            fy_f64,
-                                            fz_f64,
-                                            coarse_scale,
+                                        let cn = sample_trilinear_hoisted(
+                                            c_num, off00, off10, off01, off11, x0, x1, tx, ty, tz,
                                         );
-                                        let cd = sample_coarse_trilinear(
-                                            c_den,
-                                            nc,
-                                            fx_f64,
-                                            fy_f64,
-                                            fz_f64,
-                                            coarse_scale,
+                                        let cd = sample_trilinear_hoisted(
+                                            c_den, off00, off10, off01, off11, x0, x1, tx, ty, tz,
                                         );
                                         let d_tot = den_slab[idx] + cd * vol_ratio;
                                         if d_tot > 0.0 {
@@ -596,25 +613,18 @@ impl AdaptiveClipmapBrick {
                             } else {
                                 for iy in 0..n {
                                     let row_off = iy * n;
-                                    let fy_f64 = iy as f64 + 0.5;
-                                    for ix in 0..n {
+                                    let (y0, y1, ty) = coarse_axis_lut[iy];
+                                    let off00 = nc * y0 + z0_off;
+                                    let off10 = nc * y1 + z0_off;
+                                    let off01 = nc * y0 + z1_off;
+                                    let off11 = nc * y1 + z1_off;
+                                    for (ix, &(x0, x1, tx)) in coarse_axis_lut.iter().enumerate() {
                                         let idx = row_off + ix;
-                                        let fx_f64 = ix as f64 + 0.5;
-                                        let cn = sample_coarse_trilinear(
-                                            c_num,
-                                            nc,
-                                            fx_f64,
-                                            fy_f64,
-                                            fz_f64,
-                                            coarse_scale,
+                                        let cn = sample_trilinear_hoisted(
+                                            c_num, off00, off10, off01, off11, x0, x1, tx, ty, tz,
                                         );
-                                        let cd = sample_coarse_trilinear(
-                                            c_den,
-                                            nc,
-                                            fx_f64,
-                                            fy_f64,
-                                            fz_f64,
-                                            coarse_scale,
+                                        let cd = sample_trilinear_hoisted(
+                                            c_den, off00, off10, off01, off11, x0, x1, tx, ty, tz,
                                         );
                                         let d_tot = den_slab[idx] + cd * vol_ratio;
                                         if d_tot > 0.0 {
@@ -681,16 +691,17 @@ impl AdaptiveClipmapBrick {
         }
 
         let v_cap = max_val.abs().max(min_val.abs()).max(1.0);
-        let quantized_u8: Vec<u8> = values
-            .par_iter()
-            .map(|&v| {
-                if is_vel {
-                    quantize_linear_velocity(v, v_cap)
-                } else {
-                    quantize_log10_raymarch(v, min_val, max_val)
-                }
-            })
-            .collect();
+        let quantized_u8: Vec<u8> = if is_vel {
+            values
+                .par_iter()
+                .map(|&v| quantize_linear_velocity(v, v_cap))
+                .collect()
+        } else {
+            values
+                .par_iter()
+                .map(|&v| quantize_log10_raymarch(v, min_val, max_val))
+                .collect()
+        };
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -927,43 +938,47 @@ fn build_z_buckets_csr(cells: &[ActiveBrickCell], num_slices: usize) -> (Vec<usi
 }
 
 #[inline]
-fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Option<f64>, f64) {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
+    let hsml = hsml_kpc as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
-        if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
-            return vol_kpc3;
+        let rho_cgs = (nh * PROTON_OVER_XH).max(1e-40);
+        let vol_kpc3 = (m * MSUN_OVER_KPC3) / rho_cgs;
+        let vol_opt = if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
+            Some(vol_kpc3)
+        } else {
+            None
+        };
+        let h_gas = 2.0 * (vol_kpc3 * THREE_OVER_FOUR_PI).cbrt();
+        if h_gas.is_finite() && h_gas > 0.0 {
+            let h = if hsml.is_finite() && hsml > 0.0 {
+                h_gas.max(hsml)
+            } else {
+                h_gas
+            };
+            return (vol_opt, h);
         }
+        return (vol_opt, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 });
+    }
+    (None, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 })
+}
+
+#[cfg(test)]
+#[inline]
+fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+    let (vol_opt, _) = cell_volume_and_hsml_kpc(mass_msun, nh_cm3, hsml_kpc);
+    if let Some(v) = vol_opt {
+        return v;
     }
     let r = (hsml_kpc as f64 * 0.5).max(1e-4);
     (4.0 / 3.0) * std::f64::consts::PI * r * r * r
 }
 
+#[cfg(test)]
 #[inline]
 fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
-    let m = mass_msun as f64;
-    let nh = nh_cm3 as f64;
-    let hsml = hsml_kpc as f64;
-    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
-        let h_gas = 2.0 * ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
-        if h_gas.is_finite() && h_gas > 0.0 {
-            if hsml.is_finite() && hsml > 0.0 {
-                return h_gas.max(hsml);
-            }
-            return h_gas;
-        }
-    }
-    if hsml.is_finite() && hsml > 0.0 {
-        hsml
-    } else {
-        0.0
-    }
+    cell_volume_and_hsml_kpc(mass_msun, nh_cm3, hsml_kpc).1
 }
 
 #[inline]
@@ -978,6 +993,39 @@ fn sph_cubic_spline(q: f64) -> f64 {
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_trilinear_hoisted(
+    grid: &[f64],
+    off00: usize,
+    off10: usize,
+    off01: usize,
+    off11: usize,
+    x0: usize,
+    x1: usize,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> f64 {
+    let c000 = grid[x0 + off00];
+    let c100 = grid[x1 + off00];
+    let c010 = grid[x0 + off10];
+    let c110 = grid[x1 + off10];
+    let c001 = grid[x0 + off01];
+    let c101 = grid[x1 + off01];
+    let c011 = grid[x0 + off11];
+    let c111 = grid[x1 + off11];
+
+    let c00 = c000 + (c100 - c000) * tx;
+    let c10 = c010 + (c110 - c010) * tx;
+    let c01 = c001 + (c101 - c001) * tx;
+    let c11 = c011 + (c111 - c011) * tx;
+    let c0 = c00 + (c10 - c00) * ty;
+    let c1 = c01 + (c11 - c01) * ty;
+    c0 + (c1 - c0) * tz
+}
+
+#[cfg(test)]
 #[inline]
 fn sample_coarse_trilinear(
     grid: &[f64],
@@ -1279,5 +1327,108 @@ mod tests {
             assert_eq!(brick.min_val.to_bits(), ref_min.to_bits());
             assert_eq!(brick.max_val.to_bits(), ref_max.to_bits());
         }
+    }
+
+    #[test]
+    fn clipmap_wave103c_golden_parity() {
+        // Verify fused cell_volume_and_hsml_kpc, hoisted trilinear LUT, and hysteresis parity.
+        let snap = make_mixed_fine_coarse_snapshot();
+        for i in 0..snap.len() {
+            let m = snap.mass_msun[i];
+            let nh = snap.nh_cm3[i];
+            let h = snap.hsml_kpc[i];
+            let (vol_opt, h_got) = cell_volume_and_hsml_kpc(m, nh, h);
+            let rho_ref = (nh as f64 * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+            let vol_ref = (m as f64 * MSUN_G) / rho_ref.max(1e-40) / (KPC_CM * KPC_CM * KPC_CM);
+            let h_ref = (2.0 * ((3.0 * vol_ref) / (4.0 * std::f64::consts::PI)).cbrt()).max(h as f64);
+            let vol_got = vol_opt.unwrap();
+            assert!((vol_got - vol_ref).abs() <= 1e-12 * vol_ref.abs().max(1.0));
+            assert!((h_got - h_ref).abs() <= 1e-12 * h_ref.abs().max(1.0));
+        }
+
+        // Verify hoisted trilinear LUT matches sample_coarse_trilinear to <= 1e-12 across a 24^3 grid.
+        let n = 24usize;
+        let nc = 16usize;
+        let nc2 = nc * nc;
+        let scale = nc as f64 / n as f64;
+        let grid: Vec<f64> = (0..nc * nc2)
+            .map(|i| (i as f64 * 0.13).sin() * 2.5 + 4.0)
+            .collect();
+        let max_c = (nc as f64) - 1.0001;
+        let lut: Vec<(usize, usize, f64)> = (0..n)
+            .map(|i| {
+                let c = ((i as f64 + 0.5) * scale - 0.5).clamp(0.0, max_c);
+                let i0 = c.floor() as usize;
+                (i0, (i0 + 1).min(nc - 1), c - i0 as f64)
+            })
+            .collect();
+        for iz in 0..n {
+            let (z0, z1, tz) = lut[iz];
+            let z0_off = nc2 * z0;
+            let z1_off = nc2 * z1;
+            for iy in 0..n {
+                let (y0, y1, ty) = lut[iy];
+                let off00 = nc * y0 + z0_off;
+                let off10 = nc * y1 + z0_off;
+                let off01 = nc * y0 + z1_off;
+                let off11 = nc * y1 + z1_off;
+                for (ix, &(x0, x1, tx)) in lut.iter().enumerate() {
+                    let got = sample_trilinear_hoisted(
+                        &grid, off00, off10, off01, off11, x0, x1, tx, ty, tz,
+                    );
+                    let exp = sample_coarse_trilinear(
+                        &grid,
+                        nc,
+                        ix as f64 + 0.5,
+                        iy as f64 + 0.5,
+                        iz as f64 + 0.5,
+                        scale,
+                    );
+                    assert!(
+                        (got - exp).abs() <= 1e-12 * exp.abs().max(1.0),
+                        "({ix},{iy},{iz}): {got} vs {exp}"
+                    );
+                }
+            }
+        }
+
+        // Verify squared-drift hysteresis boundary matches Euclidean drift.
+        let hyst = ClipmapHysteresis::default();
+        assert!(!hyst.needs_rebuild([0.0, 0.0, 0.0], 100.0, [29.9, 0.0, 0.0], 100.0));
+        assert!(hyst.needs_rebuild([0.0, 0.0, 0.0], 100.0, [30.1, 0.0, 0.0], 100.0));
+
+        // Verify NaN-coordinate cells are culled when SpatialIndex is None.
+        let mut snap_nan = make_mixed_fine_coarse_snapshot();
+        let baseline = AdaptiveClipmapBrick::build(
+            &snap_nan,
+            None,
+            [0.0, 0.0, 0.0],
+            60.0,
+            24,
+            VolumeField::NH,
+            None,
+        );
+        snap_nan.x_kpc.push(f32::NAN);
+        snap_nan.y_kpc.push(0.0);
+        snap_nan.z_kpc.push(0.0);
+        snap_nan.vx_kms.push(0.0);
+        snap_nan.vy_kms.push(0.0);
+        snap_nan.vz_kms.push(0.0);
+        snap_nan.nh_cm3.push(1e-2);
+        snap_nan.temp_k.push(1e4);
+        snap_nan.metallicity_zsun.push(0.3);
+        snap_nan.mass_msun.push(1e5);
+        snap_nan.hsml_kpc.push(1.0);
+        let with_nan = AdaptiveClipmapBrick::build(
+            &snap_nan,
+            None,
+            [0.0, 0.0, 0.0],
+            60.0,
+            24,
+            VolumeField::NH,
+            None,
+        );
+        assert_eq!(with_nan.active_cells_used, baseline.active_cells_used);
+        assert_eq!(with_nan.non_empty_voxels, baseline.non_empty_voxels);
     }
 }
