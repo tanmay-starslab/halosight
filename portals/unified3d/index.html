@@ -9320,6 +9320,8 @@ window.addEventListener("message", (ev) => {
     viewer?.setPostFx?.(msg);
   } else if (msg.type === "cgs:clip") {
     viewer?.setClipPlanes?.(msg);
+  } else if (msg.type === "cgs:set-transfer-function-2d") {
+    viewer?.setTransferFunction2D?.(msg);
   } else if (msg.type === "cgs:camera-step") {
     applyCameraStep(msg);
   } else if (msg.type === "cgs:set-depth-bounds") {
