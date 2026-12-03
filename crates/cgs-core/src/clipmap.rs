@@ -163,12 +163,12 @@ impl AdaptiveClipmapBrick {
             );
             let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
 
-            if gx + raw_rad_vox < 0.0
-                || gx - raw_rad_vox >= n_f32
-                || gy + raw_rad_vox < 0.0
-                || gy - raw_rad_vox >= n_f32
-                || gz + raw_rad_vox < 0.0
-                || gz - raw_rad_vox >= n_f32
+            if !(gx + raw_rad_vox >= 0.0
+                && gx - raw_rad_vox < n_f32
+                && gy + raw_rad_vox >= 0.0
+                && gy - raw_rad_vox < n_f32
+                && gz + raw_rad_vox >= 0.0
+                && gz - raw_rad_vox < n_f32)
             {
                 return;
             }
@@ -1396,5 +1396,39 @@ mod tests {
         let hyst = ClipmapHysteresis::default();
         assert!(!hyst.needs_rebuild([0.0, 0.0, 0.0], 100.0, [29.9, 0.0, 0.0], 100.0));
         assert!(hyst.needs_rebuild([0.0, 0.0, 0.0], 100.0, [30.1, 0.0, 0.0], 100.0));
+
+        // Verify NaN-coordinate cells are culled when SpatialIndex is None.
+        let mut snap_nan = make_mixed_fine_coarse_snapshot();
+        let baseline = AdaptiveClipmapBrick::build(
+            &snap_nan,
+            None,
+            [0.0, 0.0, 0.0],
+            60.0,
+            24,
+            VolumeField::NH,
+            None,
+        );
+        snap_nan.x_kpc.push(f32::NAN);
+        snap_nan.y_kpc.push(0.0);
+        snap_nan.z_kpc.push(0.0);
+        snap_nan.vx_kms.push(0.0);
+        snap_nan.vy_kms.push(0.0);
+        snap_nan.vz_kms.push(0.0);
+        snap_nan.nh_cm3.push(1e-2);
+        snap_nan.temp_k.push(1e4);
+        snap_nan.metallicity_zsun.push(0.3);
+        snap_nan.mass_msun.push(1e5);
+        snap_nan.hsml_kpc.push(1.0);
+        let with_nan = AdaptiveClipmapBrick::build(
+            &snap_nan,
+            None,
+            [0.0, 0.0, 0.0],
+            60.0,
+            24,
+            VolumeField::NH,
+            None,
+        );
+        assert_eq!(with_nan.active_cells_used, baseline.active_cells_used);
+        assert_eq!(with_nan.non_empty_voxels, baseline.non_empty_voxels);
     }
 }
