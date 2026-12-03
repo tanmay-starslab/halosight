@@ -132,13 +132,13 @@ export class MapPanel {
     const s = this.state;
     this.el.innerHTML = `
       <div class="map-panel-bar">
-        <label class="analysis-field" title="Field">
+        <label class="analysis-field" data-tooltip="Field">
           <select class="analysis-select mono" data-map="field" aria-label="Map field">${opts(
             FIELDS.map((f) => [f.value, f.label]),
             s.field,
           )}</select>
         </label>
-        <label class="analysis-field" title="Method">
+        <label class="analysis-field" data-tooltip="Method">
           <select class="analysis-select" data-map="method" aria-label="Map method">${opts(
             [
               ['proj', 'Proj'],
@@ -149,7 +149,7 @@ export class MapPanel {
             s.method,
           )}</select>
         </label>
-        <label class="analysis-field" title="Weight">
+        <label class="analysis-field" data-tooltip="Weight">
           <select class="analysis-select" data-map="weight" aria-label="Map weight">${opts(
             [
               ['mass', 'Mass'],
@@ -159,7 +159,7 @@ export class MapPanel {
             s.weight,
           )}</select>
         </label>
-        <label class="analysis-field" title="View">
+        <label class="analysis-field" data-tooltip="View">
           <select class="analysis-select" data-map="view" aria-label="Map view">${opts(
             [
               ['face', 'Face'],
@@ -171,7 +171,7 @@ export class MapPanel {
             s.view,
           )}</select>
         </label>
-        <label class="analysis-field" title="Width in virial radii">
+        <label class="analysis-field" data-tooltip="Width in virial radii">
           <input type="range" class="studio-range" data-map="width" aria-label="Map width in virial radii"
             min="0.25" max="4" step="0.25" value="${s.widthRvir}" style="width:72px;" />
           <span class="map-panel-width mono" data-map="width-val"></span>

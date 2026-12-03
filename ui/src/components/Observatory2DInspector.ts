@@ -432,6 +432,7 @@ export class Observatory2DInspector {
   private lastExplicitWcs: WcsParams | null = null;
   private ds9CoordFrame: Ds9RegionFrame = 'image';
   private blinkCtrl: FrameBlinkController;
+  private blinkPausedByDeactivation = false;
   private showContours = false;
   private contourMode: ContourAutoMode = 'sigma';
   private contourLevels: IsoContourLevelPayload[] = [];
@@ -676,6 +677,7 @@ export class Observatory2DInspector {
 
   setBlink(enabled: boolean): void {
     if (!this.blinkCtrl) return;
+    this.blinkPausedByDeactivation = false;
     if (enabled) {
       this.blinkCtrl.start();
     } else {
@@ -685,6 +687,23 @@ export class Observatory2DInspector {
         this.opts.onBlinkStep?.(0);
       }
     }
+    this.syncBlinkUi();
+    this.opts.onRedraw();
+  }
+
+  pauseBlink(): void {
+    if (!this.blinkCtrl || !this.blinkCtrl.isActive()) return;
+    this.blinkPausedByDeactivation = true;
+    this.blinkCtrl.stop();
+    this.opts.onBlinkStep?.(0);
+    this.syncBlinkUi();
+  }
+
+  resumeBlink(): void {
+    if (!this.blinkPausedByDeactivation) return;
+    this.blinkPausedByDeactivation = false;
+    if (!this.blinkCtrl || this.blinkCtrl.isDisposed()) return;
+    this.blinkCtrl.start();
     this.syncBlinkUi();
     this.opts.onRedraw();
   }
@@ -3100,6 +3119,7 @@ export class Observatory2DInspector {
   }
 
   destroy(): void {
+    this.blinkPausedByDeactivation = false;
     this.blinkCtrl?.dispose();
     this.redrawScheduler.cancel();
     window.removeEventListener('keydown', this.keydownHandler);

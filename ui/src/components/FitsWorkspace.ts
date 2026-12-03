@@ -504,6 +504,12 @@ function ensureFitsWorkspaceStyles(): void {
         min-height: 112px;
       }
     }
+    @media (max-height: 680px) {
+      .cgs-fits-body > .obs2d-pv-panel.visible {
+        height: 112px;
+        min-height: 96px;
+      }
+    }
     .cgs-fits-body > .obs2d-drawer {
       flex-shrink: 0;
       margin: 0 10px 10px;
@@ -1222,6 +1228,7 @@ export class FitsWorkspace {
       ) {
         this.refreshFromActiveObject();
       }
+      this.inspector.resumeBlink();
       if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
       }
@@ -1233,6 +1240,7 @@ export class FitsWorkspace {
         this.inspector.redrawInspectorCanvases();
       });
     } else {
+      this.inspector.pauseBlink();
       if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
@@ -2273,8 +2281,8 @@ export class FitsWorkspace {
     const desc = this.getDisplayMap();
     if (!desc) return;
     const rect = this.canvasEl.getBoundingClientRect();
-    const cssW = Math.max(200, Math.floor(rect.width));
-    const cssH = Math.max(180, Math.floor(rect.height));
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     if (this.canvasEl.width !== Math.round(cssW * dpr) || this.canvasEl.height !== Math.round(cssH * dpr)) {
       this.canvasEl.width = Math.round(cssW * dpr);

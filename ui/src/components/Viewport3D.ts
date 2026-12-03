@@ -90,7 +90,7 @@ function ensureLodHudStyles(): void {
   display: none !important;
 }
 .cgs-lod-hud[data-settled="true"] {
-  opacity: 0.52;
+  opacity: 0.88;
 }
 .cgs-lod-hud[data-settled="true"]:hover {
   opacity: 0.96;
@@ -445,6 +445,11 @@ function ensureCameraPresetStyles(): void {
   opacity: 0;
   pointer-events: none;
   transform: translateY(-4px);
+}
+@media (max-height: 680px) {
+  .cgs-cam-preset-pill {
+    top: clamp(296px, calc(100% - 172px), 374px);
+  }
 }
 .cgs-cam-preset-btn {
   appearance: none;
