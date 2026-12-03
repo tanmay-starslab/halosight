@@ -1721,10 +1721,17 @@ export class Viewport3D {
       const incoming = msg as IncomingHandsFreeMessage;
       if (this.handsFreeBridge) {
         this.handsFreeBridge.handleIncomingState(incoming);
-      } else {
-        void this.ensureHandsFreeBridge().then((bridge) => {
+      } else if (this.handsFreeBridgeLoading) {
+        void this.handsFreeBridgeLoading.then((bridge) => {
           bridge?.handleIncomingState(incoming);
         });
+      } else {
+        const hasError = typeof incoming.error === 'string' && incoming.error.trim().length > 0;
+        if (Boolean(incoming.active) || Boolean(incoming.starting) || hasError) {
+          void this.ensureHandsFreeBridge().then((bridge) => {
+            bridge?.handleIncomingState(incoming);
+          });
+        }
       }
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
@@ -2344,7 +2351,13 @@ export class Viewport3D {
   }
 
   stopHandsFree(): void {
-    this.handsFreeBridge?.stop();
+    if (this.handsFreeBridge) {
+      this.handsFreeBridge.stop();
+    } else if (this.handsFreeBridgeLoading) {
+      void this.handsFreeBridgeLoading.then((bridge) => {
+        bridge?.stop();
+      });
+    }
   }
 
   recenterHandsFree(): void {

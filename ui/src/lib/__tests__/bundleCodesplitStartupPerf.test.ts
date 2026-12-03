@@ -378,6 +378,11 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
       /this\.handsFreeBridgeLoading\s*=\s*null;/,
       'Viewport3D.ts must clear handsFreeBridgeLoading on rejection/settlement so retries work',
     );
+    assert.match(
+      vpSrc,
+      /Boolean\(incoming\.active\)\s*\|\|\s*Boolean\(incoming\.starting\)\s*\|\|\s*hasError/,
+      'Viewport3D.ts must defer handsFreeBridge import for initial inactive cgs-handsfree-state messages',
+    );
 
     // 2. StatusBar imports lightweight fitsFieldMeta instead of pulling fitsWorkspaceSync into entry
     const statusBarSrc = readUi('src/components/StatusBar.ts');
