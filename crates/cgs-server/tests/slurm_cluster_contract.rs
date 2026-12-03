@@ -28,6 +28,7 @@ impl SlurmBackend for OfflineSlurmBackend {
             sinfo: false,
             sacct: false,
             sbatch: false,
+            scancel: false,
         }
     }
     fn query_squeue(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -50,6 +51,7 @@ impl SlurmBackend for MockOnlineSlurmBackend {
             sinfo: true,
             sacct: true,
             sbatch: true,
+            scancel: true,
         }
     }
     fn query_squeue(&self) -> BoxFuture<'_, Result<String, String>> {
@@ -66,6 +68,13 @@ impl SlurmBackend for MockOnlineSlurmBackend {
                 .to_string())
         })
     }
+    fn query_sacct_recent(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async {
+            Ok("419900|halosight_cloudy|htc|COMPLETED|0:0|00:18:10\n\
+                419901|halosight_yt|public|OUT_OF_MEMORY|0:125|00:42:00\n"
+                .to_string())
+        })
+    }
     fn submit_sbatch(&self, script_path: &Path) -> BoxFuture<'_, Result<String, String>> {
         let exists = script_path.is_file();
         Box::pin(async move {
@@ -74,6 +83,10 @@ impl SlurmBackend for MockOnlineSlurmBackend {
             }
             Ok("420099;sol\n".to_string())
         })
+    }
+    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let id = job_id.to_string();
+        Box::pin(async move { Ok(format!("Cancelled job {id}")) })
     }
 }
 
@@ -327,4 +340,132 @@ async fn sbatch_submit_enforces_confirmation_gate_and_offline_503() {
     assert_eq!(miss_status, StatusCode::NOT_FOUND);
 
     let _ = std::fs::remove_dir_all(online_dir.parent().unwrap());
+}
+
+struct FailingControllerBackend;
+
+impl SlurmBackend for FailingControllerBackend {
+    fn probe_binaries(&self) -> SlurmBinariesStatus {
+        SlurmBinariesStatus {
+            squeue: true,
+            sinfo: true,
+            sacct: true,
+            sbatch: true,
+            scancel: true,
+        }
+    }
+    fn query_squeue(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("slurm_load_jobs error: Unable to contact slurm controller".to_string()) })
+    }
+    fn query_sinfo(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("slurm_load_partitions error: Unable to contact slurm controller".to_string()) })
+    }
+    fn query_sacct_recent(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("sacct error: slurmdbd down".to_string()) })
+    }
+    fn submit_sbatch(&self, _script_path: &Path) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("sbatch: error: Batch job submission failed".to_string()) })
+    }
+}
+
+#[tokio::test]
+async fn cluster_cancel_sacct_history_and_outage_recovery() {
+    // 1. Online cancel + sacct recent_jobs
+    let (online_app, online_dir) = make_test_app(Arc::new(MockOnlineSlurmBackend), "w74e-online");
+    let (st_code, st_json) = send_json(
+        &online_app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/cluster/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_code, StatusCode::OK);
+    assert_eq!(st_json["slurm_available"], true);
+    assert_eq!(st_json["binaries"]["scancel"], true);
+    assert_eq!(st_json["partitions"][0]["is_default"], true);
+    assert_eq!(st_json["recent_jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(st_json["recent_jobs"][0]["job_id"], "419901");
+
+    let (cancel_code, cancel_json) = send_json(
+        &online_app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/jobs/420001/cancel")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cancel_code, StatusCode::OK, "cancel_json={cancel_json}");
+    assert_eq!(cancel_json["cancelled"], true);
+    assert_eq!(cancel_json["job_id"], "420001");
+
+    let (bad_cancel_code, _) = send_json(
+        &online_app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/jobs/420001;id/cancel")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bad_cancel_code, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(online_dir.parent().unwrap());
+
+    // 2. Offline cancel returns 503
+    let (off_app, off_dir) = make_test_app(Arc::new(OfflineSlurmBackend), "w74e-offline");
+    let (off_cancel_code, _) = send_json(
+        &off_app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/jobs/420001/cancel")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(off_cancel_code, StatusCode::SERVICE_UNAVAILABLE);
+    let _ = std::fs::remove_dir_all(off_dir.parent().unwrap());
+
+    // 3. Controller outage -> slurm_available=false and failed submit leaves no orphan .sbatch
+    let (fail_app, fail_dir) = make_test_app(Arc::new(FailingControllerBackend), "w74e-fail");
+    let (outage_code, outage_json) = send_json(
+        &fail_app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/cluster/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(outage_code, StatusCode::OK);
+    assert_eq!(outage_json["slurm_available"], false);
+    assert!(!outage_json["warnings"].as_array().unwrap().is_empty());
+
+    let submit_payload = serde_json::json!({
+        "toolkit": "yt",
+        "job_name": "orphan_check",
+        "confirm": true
+    });
+    let (sub_code, _) = send_json(
+        &fail_app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/sbatch/submit")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(submit_payload.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sub_code, StatusCode::BAD_GATEWAY);
+    let remaining_scripts: Vec<_> = std::fs::read_dir(&fail_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sbatch"))
+        .collect();
+    assert!(
+        remaining_scripts.is_empty(),
+        "failed submit must not leave orphaned .sbatch scripts"
+    );
+    let _ = std::fs::remove_dir_all(fail_dir.parent().unwrap());
 }

@@ -1,14 +1,17 @@
 //! Phase A4: HPC / Slurm Cluster Orchestrator API for HaloSight (`cgs-server`).
 //!
-//! Provides four hardened HTTP endpoints:
-//! - `GET  /api/cluster/status`: probes Slurm binaries (`squeue`, `sinfo`, `sacct`, `sbatch`),
-//!   host CPU/RAM/hostname, partition summary, and active user jobs (gracefully returning
-//!   `slurm_available: false` on non-HPC workstations/CI).
+//! Provides five hardened HTTP endpoints:
+//! - `GET  /api/cluster/status`: probes Slurm binaries (`squeue`, `sinfo`, `sacct`, `sbatch`, `scancel`),
+//!   host CPU/RAM/hostname, deduplicated partition summary, active user jobs, and recent
+//!   completed/failed `sacct` job history (gracefully returning `slurm_available: false` on
+//!   non-HPC workstations/CI).
 //! - `POST /api/cluster/sbatch/preview`: generates a validated, reproducible `sbatch` script for
 //!   heavy astrophysics toolkits (`yt`, `cloudy`, `rascas`, `powderday`, `prospector`, `voigtfit`,
-//!   `agama`, `trident`, or `custom_python`) with strict anti-injection validation.
+//!   `agama`, `trident`, or `custom_python`) with strict anti-injection validation (`--qos`,
+//!   `--chdir`, `--ntasks-per-node`, module load, and conda/mamba environment activation).
 //! - `POST /api/cluster/sbatch/submit`: gated behind explicit `confirm: true`, writes the
 //!   validated script into a confined workspace job directory, and submits via argv-only `sbatch`.
+//! - `POST /api/cluster/jobs/{id}/cancel`: cancels an active Slurm job via argv-only `scancel`.
 //! - `GET  /api/cluster/jobs/{id}/logs`: bounded safe tail of job stdout/stderr logs.
 
 use crate::{security, AppState};
@@ -33,6 +36,8 @@ const MAX_JOBS_RETURNED: usize = 256;
 const MAX_PARTITIONS_RETURNED: usize = 64;
 const MAX_EXTRA_ARGS: usize = 16;
 const MAX_EXTRA_ARG_LEN: usize = 128;
+const MAX_MODULES: usize = 16;
+const MAX_MODULE_LEN: usize = 64;
 const MAX_PYTHON_CMD_LEN: usize = 512;
 const DEFAULT_TAIL_LINES: usize = 200;
 const MAX_TAIL_LINES: usize = 1000;
@@ -55,26 +60,32 @@ pub const SUPPORTED_TOOLKITS: &[&str] = &[
     "custom_python",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SlurmBinariesStatus {
     pub squeue: bool,
     pub sinfo: bool,
     pub sacct: bool,
     pub sbatch: bool,
+    #[serde(default)]
+    pub scancel: bool,
 }
 
 impl SlurmBinariesStatus {
     pub fn any_available(&self) -> bool {
-        self.squeue || self.sinfo || self.sacct || self.sbatch
+        self.squeue || self.sinfo || self.sacct || self.sbatch || self.scancel
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SlurmPartitionInfo {
     pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
     pub availability: String,
     pub timelimit: String,
     pub nodes: u32,
+    #[serde(default)]
+    pub idle_nodes: u32,
     pub state: String,
     pub cpus_per_node: String,
     pub memory_mb: String,
@@ -95,6 +106,17 @@ pub struct SlurmJobInfo {
     pub log_available: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlurmRecentJobInfo {
+    pub job_id: String,
+    pub name: String,
+    pub partition: String,
+    pub state: String,
+    pub exit_code: String,
+    pub elapsed: String,
+    pub log_available: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterStatusResponse {
     pub slurm_available: bool,
@@ -106,10 +128,12 @@ pub struct ClusterStatusResponse {
     pub workspace_jobs_dir: String,
     pub partitions: Vec<SlurmPartitionInfo>,
     pub active_jobs: Vec<SlurmJobInfo>,
+    #[serde(default)]
+    pub recent_jobs: Vec<SlurmRecentJobInfo>,
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct SbatchPreviewRequest {
     pub toolkit: String,
     #[serde(default)]
@@ -119,7 +143,11 @@ pub struct SbatchPreviewRequest {
     #[serde(default)]
     pub account: Option<String>,
     #[serde(default)]
+    pub qos: Option<String>,
+    #[serde(default)]
     pub nodes: Option<u32>,
+    #[serde(default)]
+    pub ntasks_per_node: Option<u32>,
     #[serde(default)]
     pub cpus_per_task: Option<u32>,
     #[serde(default)]
@@ -133,7 +161,13 @@ pub struct SbatchPreviewRequest {
     #[serde(default)]
     pub output_dir: Option<String>,
     #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
     pub input_path: Option<String>,
+    #[serde(default)]
+    pub modules: Option<Vec<String>>,
+    #[serde(default)]
+    pub conda_env: Option<String>,
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
     #[serde(default)]
@@ -145,16 +179,26 @@ pub struct SbatchPreviewResponse {
     pub toolkit: String,
     pub job_name: String,
     pub partition: String,
+    #[serde(default)]
+    pub qos: Option<String>,
     pub nodes: u32,
+    #[serde(default = "default_ntasks_per_node")]
+    pub ntasks_per_node: u32,
     pub cpus_per_task: u32,
     pub mem_gb: u32,
     pub gpus: u32,
     pub walltime: String,
     pub output_dir: String,
+    #[serde(default)]
+    pub working_dir: String,
     pub script_filename: String,
     pub script: String,
     pub estimated_command: String,
     pub warnings: Vec<String>,
+}
+
+fn default_ntasks_per_node() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -218,7 +262,13 @@ pub trait SlurmBackend: Send + Sync {
     fn query_sacct(&self, _job_id: &str) -> BoxFuture<'_, Result<String, String>> {
         Box::pin(async move { Err("sacct query not supported by backend".to_string()) })
     }
+    fn query_sacct_recent(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move { Err("sacct recent query not supported by backend".to_string()) })
+    }
     fn submit_sbatch(&self, script_path: &Path) -> BoxFuture<'_, Result<String, String>>;
+    fn cancel_job(&self, _job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move { Err("scancel not supported by backend".to_string()) })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -283,6 +333,7 @@ impl SlurmBackend for SystemSlurmBackend {
             sinfo: find_executable_in_path("sinfo").is_some(),
             sacct: find_executable_in_path("sacct").is_some(),
             sbatch: find_executable_in_path("sbatch").is_some(),
+            scancel: find_executable_in_path("scancel").is_some(),
         }
     }
 
@@ -337,6 +388,27 @@ impl SlurmBackend for SystemSlurmBackend {
         })
     }
 
+    fn query_sacct_recent(&self) -> BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            let Some(bin) = find_executable_in_path("sacct") else {
+                return Err("sacct binary not found".to_string());
+            };
+            run_argv_command(
+                bin,
+                &[
+                    "-X",
+                    "-n",
+                    "-P",
+                    "-o",
+                    "JobIDRaw,JobName,Partition,State,ExitCode,Elapsed",
+                    "--starttime=now-24hours",
+                ],
+                SLURM_QUERY_TIMEOUT,
+            )
+            .await
+        })
+    }
+
     fn submit_sbatch(&self, script_path: &Path) -> BoxFuture<'_, Result<String, String>> {
         let script = script_path.to_path_buf();
         Box::pin(async move {
@@ -347,6 +419,16 @@ impl SlurmBackend for SystemSlurmBackend {
                 .to_str()
                 .ok_or_else(|| "Script path is not valid UTF-8".to_string())?;
             run_argv_command(bin, &["--parsable", script_str], SLURM_SUBMIT_TIMEOUT).await
+        })
+    }
+
+    fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let job_id = job_id.to_string();
+        Box::pin(async move {
+            let Some(bin) = find_executable_in_path("scancel") else {
+                return Err("scancel binary not found".to_string());
+            };
+            run_argv_command(bin, &[&job_id], SLURM_SUBMIT_TIMEOUT).await
         })
     }
 }
@@ -646,19 +728,65 @@ fn shell_quote_safe(token: &str) -> String {
     format!("'{}'", token.replace('\'', "'\\''"))
 }
 
+fn validate_modules(raw: Option<&[String]>) -> Result<Vec<String>, String> {
+    let Some(mods) = raw else {
+        return Ok(Vec::new());
+    };
+    if mods.len() > MAX_MODULES {
+        return Err(format!(
+            "Too many modules: maximum {MAX_MODULES} modules allowed"
+        ));
+    }
+    let mut out = Vec::with_capacity(mods.len());
+    for m in mods {
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_MODULE_LEN {
+            return Err(format!(
+                "Invalid module name: must be 1..={MAX_MODULE_LEN} characters"
+            ));
+        }
+        if trimmed.starts_with('-') || trimmed.contains("..") {
+            return Err("Invalid module name: leading '-' and '..' are not permitted".to_string());
+        }
+        if contains_shell_metachar(trimmed) || trimmed.contains(' ') {
+            return Err(
+                "Invalid module name: shell metacharacters and whitespace are not permitted"
+                    .to_string(),
+            );
+        }
+        if !trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '+' | '-')
+        }) {
+            return Err(
+                "Invalid module name: only [A-Za-z0-9._/+-] characters are permitted".to_string(),
+            );
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
 struct ValidatedSbatchSpec {
     toolkit: String,
     job_name: String,
     partition: String,
     account: Option<String>,
+    qos: Option<String>,
     nodes: u32,
+    ntasks_per_node: u32,
     cpus_per_task: u32,
     mem_gb: u32,
     gpus: u32,
     gpu_type: Option<String>,
     walltime: String,
     output_dir: PathBuf,
+    working_dir: PathBuf,
     input_path: Option<String>,
+    modules: Vec<String>,
+    conda_env: Option<String>,
     extra_args: Vec<String>,
     custom_python_tokens: Vec<String>,
 }
@@ -692,9 +820,19 @@ fn validate_sbatch_spec(
         None => None,
     };
 
+    let qos = match req.qos.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => Some(validate_identifier("qos", q, 64, false)?),
+        None => None,
+    };
+
     let nodes = req.nodes.unwrap_or(1);
     if !(1..=64).contains(&nodes) {
         return Err("Invalid nodes: must be between 1 and 64".to_string());
+    }
+
+    let ntasks_per_node = req.ntasks_per_node.unwrap_or(1);
+    if !(1..=256).contains(&ntasks_per_node) {
+        return Err("Invalid ntasks_per_node: must be between 1 and 256".to_string());
     }
 
     let cpus_per_task = req.cpus_per_task.unwrap_or(8);
@@ -713,7 +851,12 @@ fn validate_sbatch_spec(
     }
 
     let gpu_type = match req.gpu_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(gt) => Some(validate_identifier("gpu_type", gt, 32, true)?),
+        Some(gt) => {
+            if gpus == 0 {
+                return Err("Invalid gpu_type: set gpus >= 1 when specifying a GPU type".to_string());
+            }
+            Some(validate_identifier("gpu_type", gt, 32, true)?)
+        }
         None => None,
     };
 
@@ -723,9 +866,20 @@ fn validate_sbatch_spec(
     };
 
     let output_dir = resolve_safe_output_dir(req.output_dir.as_deref(), default_jobs_dir)?;
+    let working_dir = match req.working_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(wd) => resolve_safe_output_dir(Some(wd), default_jobs_dir)
+            .map_err(|e| e.replace("output_dir", "working_dir"))?,
+        None => output_dir.clone(),
+    };
 
     let input_path = match req.input_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(ip) => Some(validate_safe_path_token("input_path", ip)?),
+        None => None,
+    };
+
+    let modules = validate_modules(req.modules.as_deref())?;
+    let conda_env = match req.conda_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(env) => Some(validate_identifier("conda_env", env, 64, true)?),
         None => None,
     };
 
@@ -752,14 +906,19 @@ fn validate_sbatch_spec(
         job_name,
         partition,
         account,
+        qos,
         nodes,
+        ntasks_per_node,
         cpus_per_task,
         mem_gb,
         gpus,
         gpu_type,
         walltime,
         output_dir,
+        working_dir,
         input_path,
+        modules,
+        conda_env,
         extra_args,
         custom_python_tokens,
     })
@@ -828,6 +987,7 @@ fn build_toolkit_command(spec: &ValidatedSbatchSpec) -> String {
 
 fn render_sbatch_script(spec: &ValidatedSbatchSpec) -> (String, String, Vec<String>) {
     let out_dir_str = spec.output_dir.to_string_lossy();
+    let work_dir_str = spec.working_dir.to_string_lossy();
     let stdout_pattern = format!("{out_dir_str}/halosight-{}-%j.out", spec.job_name);
     let stderr_pattern = format!("{out_dir_str}/halosight-{}-%j.err", spec.job_name);
     let command = build_toolkit_command(spec);
@@ -837,16 +997,20 @@ fn render_sbatch_script(spec: &ValidatedSbatchSpec) -> (String, String, Vec<Stri
         format!("#SBATCH --job-name={}", spec.job_name),
         format!("#SBATCH --partition={}", spec.partition),
         format!("#SBATCH --nodes={}", spec.nodes),
-        "#SBATCH --ntasks-per-node=1".to_string(),
+        format!("#SBATCH --ntasks-per-node={}", spec.ntasks_per_node),
         format!("#SBATCH --cpus-per-task={}", spec.cpus_per_task),
         format!("#SBATCH --mem={}G", spec.mem_gb),
         format!("#SBATCH --time={}", spec.walltime),
+        format!("#SBATCH --chdir={work_dir_str}"),
         format!("#SBATCH --output={stdout_pattern}"),
         format!("#SBATCH --error={stderr_pattern}"),
     ];
 
     if let Some(acct) = &spec.account {
         lines.push(format!("#SBATCH --account={acct}"));
+    }
+    if let Some(qos) = &spec.qos {
+        lines.push(format!("#SBATCH --qos={qos}"));
     }
     if spec.gpus > 0 {
         if let Some(gt) = &spec.gpu_type {
@@ -856,11 +1020,30 @@ fn render_sbatch_script(spec: &ValidatedSbatchSpec) -> (String, String, Vec<Stri
         }
     }
 
+    lines.push(format!(
+        "# Pre-submit note (if submitting manually): mkdir -p {}",
+        shell_quote_safe(&out_dir_str)
+    ));
     lines.push(String::new());
     lines.push("set -euo pipefail".to_string());
     lines.push(format!("export OMP_NUM_THREADS={}", spec.cpus_per_task));
     lines.push(format!("export OPENBLAS_NUM_THREADS={}", spec.cpus_per_task));
     lines.push(format!("mkdir -p {}", shell_quote_safe(&out_dir_str)));
+
+    if !spec.modules.is_empty() {
+        let quoted_mods: Vec<String> = spec.modules.iter().map(|m| shell_quote_safe(m)).collect();
+        lines.push(format!(
+            "if command -v module >/dev/null 2>&1; then module load {}; fi",
+            quoted_mods.join(" ")
+        ));
+    }
+    if let Some(env_name) = &spec.conda_env {
+        let q_env = shell_quote_safe(env_name);
+        lines.push(format!(
+            "if command -v mamba >/dev/null 2>&1; then eval \"$(mamba shell hook --shell bash)\" && mamba activate {q_env}; elif command -v conda >/dev/null 2>&1; then eval \"$(conda shell.bash hook)\" && conda activate {q_env}; fi"
+        ));
+    }
+
     lines.push(format!(
         "echo \"[HaloSight] Starting {} job {} on $(hostname) at $(date -u +%Y-%m-%dT%H:%M:%SZ)\"",
         spec.toolkit, spec.job_name
@@ -883,16 +1066,108 @@ fn render_sbatch_script(spec: &ValidatedSbatchSpec) -> (String, String, Vec<Stri
             spec.toolkit
         ));
     }
+    if spec.toolkit == "rascas" && spec.ntasks_per_node == 1 && spec.nodes == 1 {
+        warnings.push(
+            "RASCAS is an MPI toolkit; consider setting ntasks_per_node > 1 for multi-rank execution."
+                .to_string(),
+        );
+    }
 
     (lines.join("\n"), command, warnings)
 }
 
-/// Parse `squeue --me -h -o "%i|%j|%P|%T|%M|%l|%D|%C|%R"` output lines.
-pub fn parse_squeue_pipe_output(
-    raw: &str,
-    known_logs: &HashMap<String, SubmittedJobRecord>,
-    jobs_dir: &Path,
-) -> Vec<SlurmJobInfo> {
+/// Pre-indexed lookup of available stdout/stderr log files in `jobs_dir` and `known_logs`.
+/// Built once per status call on a blocking thread to avoid N×`read_dir` on Tokio workers.
+#[derive(Debug, Default)]
+pub struct JobLogIndex {
+    available_ids: std::collections::HashSet<String>,
+}
+
+impl JobLogIndex {
+    pub fn build(known_logs: &HashMap<String, SubmittedJobRecord>, jobs_dir: &Path) -> Self {
+        let mut available_ids = std::collections::HashSet::new();
+        let mut allowed = security::allowed_data_roots(Some(jobs_dir), true);
+        if let Ok(canon_jobs) = std::fs::canonicalize(jobs_dir) {
+            if !allowed.contains(&canon_jobs) {
+                allowed.push(canon_jobs);
+            }
+        }
+
+        for (job_id, rec) in known_logs {
+            let has_out = rec
+                .log_path
+                .exists()
+                .then(|| std::fs::canonicalize(&rec.log_path).ok())
+                .flatten()
+                .is_some_and(|p| security::is_within_allowed_roots(&p, &allowed));
+            let has_err = rec
+                .err_path
+                .exists()
+                .then(|| std::fs::canonicalize(&rec.err_path).ok())
+                .flatten()
+                .is_some_and(|p| security::is_within_allowed_roots(&p, &allowed));
+            if has_out || has_err {
+                available_ids.insert(job_id.clone());
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir(jobs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some(stem) = fname.strip_suffix(".meta.json") {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if let Ok(rec) = serde_json::from_slice::<SubmittedJobRecord>(&bytes) {
+                            let has_out = rec
+                                .log_path
+                                .exists()
+                                .then(|| std::fs::canonicalize(&rec.log_path).ok())
+                                .flatten()
+                                .is_some_and(|p| security::is_within_allowed_roots(&p, &allowed));
+                            let has_err = rec
+                                .err_path
+                                .exists()
+                                .then(|| std::fs::canonicalize(&rec.err_path).ok())
+                                .flatten()
+                                .is_some_and(|p| security::is_within_allowed_roots(&p, &allowed));
+                            if has_out || has_err {
+                                available_ids.insert(stem.to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let maybe_id = fname
+                    .strip_suffix(".out")
+                    .or_else(|| fname.strip_suffix(".err"))
+                    .and_then(|s| s.rsplit_once('-').map(|(_, id)| id));
+                if let Some(id) = maybe_id {
+                    if validate_job_id(id).is_ok() {
+                        if let Ok(canon) = std::fs::canonicalize(&path) {
+                            if security::is_within_allowed_roots(&canon, &allowed) {
+                                available_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self { available_ids }
+    }
+
+    pub fn has_logs(&self, job_id: &str) -> bool {
+        self.available_ids.contains(job_id)
+    }
+}
+
+/// Parse `squeue --me -h -o "%i|%j|%P|%T|%M|%l|%D|%C|%R"` output lines using a pre-built log index.
+pub fn parse_squeue_pipe_output_with_index(raw: &str, log_index: &JobLogIndex) -> Vec<SlurmJobInfo> {
     let mut jobs = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -907,9 +1182,7 @@ pub fn parse_squeue_pipe_output(
         if job_id.is_empty() {
             continue;
         }
-        let log_available = find_job_log_files(&job_id, known_logs, jobs_dir)
-            .map(|(o, e)| o.is_some() || e.is_some())
-            .unwrap_or(false);
+        let log_available = log_index.has_logs(&job_id);
         jobs.push(SlurmJobInfo {
             job_id,
             name: cols[1].trim().to_string(),
@@ -929,9 +1202,114 @@ pub fn parse_squeue_pipe_output(
     jobs
 }
 
-/// Parse `sinfo -h -o "%P|%a|%l|%D|%t|%c|%m|%G"` output lines.
+/// Parse `squeue --me -h -o "%i|%j|%P|%T|%M|%l|%D|%C|%R"` output lines.
+pub fn parse_squeue_pipe_output(
+    raw: &str,
+    known_logs: &HashMap<String, SubmittedJobRecord>,
+    jobs_dir: &Path,
+) -> Vec<SlurmJobInfo> {
+    let index = JobLogIndex::build(known_logs, jobs_dir);
+    parse_squeue_pipe_output_with_index(raw, &index)
+}
+
+/// Parse `sacct -X -n -P -o JobIDRaw,JobName,Partition,State,ExitCode,Elapsed --starttime=now-24hours`.
+pub fn parse_sacct_recent_output(raw: &str, log_index: &JobLogIndex) -> Vec<SlurmRecentJobInfo> {
+    let mut jobs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('|').collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let job_id = cols[0].trim().to_string();
+        if job_id.is_empty() || !seen.insert(job_id.clone()) {
+            continue;
+        }
+        let raw_state = cols[3].trim();
+        let upper_state = raw_state.to_ascii_uppercase();
+        // Skip currently active jobs (already shown in squeue)
+        if upper_state.starts_with("RUNNING") || upper_state.starts_with("PENDING") {
+            continue;
+        }
+        let log_available = log_index.has_logs(&job_id);
+        jobs.push(SlurmRecentJobInfo {
+            job_id,
+            name: cols[1].trim().to_string(),
+            partition: cols[2].trim().to_string(),
+            state: raw_state.to_string(),
+            exit_code: cols[4].trim().to_string(),
+            elapsed: cols[5].trim().to_string(),
+            log_available,
+        });
+        if jobs.len() >= MAX_JOBS_RETURNED {
+            break;
+        }
+    }
+    // Most recent jobs first
+    jobs.reverse();
+    jobs
+}
+
+fn sinfo_state_rank(state: &str) -> u8 {
+    let s = state.trim().to_ascii_lowercase();
+    if s.starts_with("idle") {
+        5
+    } else if s.starts_with("mix") {
+        4
+    } else if s.starts_with("alloc") {
+        3
+    } else if s.starts_with("comp") {
+        2
+    } else if s.starts_with("drng") || s.starts_with("drain") {
+        1
+    } else {
+        0
+    }
+}
+
+fn parse_numeric_prefix(raw: &str) -> Option<u64> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+/// Parse and aggregate `sinfo -h -o "%P|%a|%l|%D|%t|%c|%m|%G"` output lines by partition name.
+///
+/// On clusters like ASU Sol (Slurm 26.05.4), `sinfo` emits 70+ raw rows across ~8 unique
+/// partitions because Slurm splits rows by `(partition, node-state, cpus, mem, gres)`.
+/// Aggregating by partition ensures default (`htc*`) and specialized partitions are never
+/// truncated or hidden.
 pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
-    let mut partitions = Vec::new();
+    struct Agg {
+        name: String,
+        is_default: bool,
+        availability: String,
+        timelimit: String,
+        nodes: u32,
+        idle_nodes: u32,
+        best_state: String,
+        best_state_rank: u8,
+        max_cpus_num: Option<u64>,
+        cpus_str: String,
+        max_mem_num: Option<u64>,
+        mem_str: String,
+        gres_list: Vec<String>,
+    }
+
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, Agg> = HashMap::new();
+
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -941,31 +1319,117 @@ pub fn parse_sinfo_pipe_output(raw: &str) -> Vec<SlurmPartitionInfo> {
         if cols.len() < 8 {
             continue;
         }
-        let name = cols[0].trim().trim_end_matches('*').to_string();
+        let raw_name = cols[0].trim();
+        let is_default = raw_name.ends_with('*');
+        let name = raw_name.trim_end_matches('*').to_string();
         if name.is_empty() {
             continue;
         }
-        let gres_raw = cols[7].trim();
-        let gres = if gres_raw.is_empty() || gres_raw == "(null)" {
-            "none".to_string()
+        let avail = cols[1].trim();
+        let timelimit = cols[2].trim();
+        let row_nodes = cols[3].trim().parse::<u32>().unwrap_or(0);
+        let state = cols[4].trim();
+        let state_lower = state.to_ascii_lowercase();
+        let row_idle = if state_lower.starts_with("idle") {
+            row_nodes
         } else {
-            gres_raw.to_string()
+            0
         };
-        partitions.push(SlurmPartitionInfo {
-            name,
-            availability: cols[1].trim().to_string(),
-            timelimit: cols[2].trim().to_string(),
-            nodes: cols[3].trim().parse::<u32>().unwrap_or(0),
-            state: cols[4].trim().to_string(),
-            cpus_per_node: cols[5].trim().to_string(),
-            memory_mb: cols[6].trim().to_string(),
-            gres,
-        });
-        if partitions.len() >= MAX_PARTITIONS_RETURNED {
-            break;
+        let cpus_raw = cols[5].trim();
+        let mem_raw = cols[6].trim();
+        let gres_raw = cols[7].trim();
+
+        let entry = match map.get_mut(&name) {
+            Some(existing) => existing,
+            None => {
+                if order.len() >= MAX_PARTITIONS_RETURNED {
+                    continue;
+                }
+                order.push(name.clone());
+                map.insert(
+                    name.clone(),
+                    Agg {
+                        name: name.clone(),
+                        is_default,
+                        availability: avail.to_string(),
+                        timelimit: timelimit.to_string(),
+                        nodes: 0,
+                        idle_nodes: 0,
+                        best_state: state.to_string(),
+                        best_state_rank: sinfo_state_rank(state),
+                        max_cpus_num: parse_numeric_prefix(cpus_raw),
+                        cpus_str: cpus_raw.to_string(),
+                        max_mem_num: parse_numeric_prefix(mem_raw),
+                        mem_str: mem_raw.to_string(),
+                        gres_list: Vec::new(),
+                    },
+                );
+                map.get_mut(&name).expect("just inserted")
+            }
+        };
+
+        entry.is_default |= is_default;
+        if avail.eq_ignore_ascii_case("up") {
+            entry.availability = "up".to_string();
+        }
+        entry.nodes = entry.nodes.saturating_add(row_nodes);
+        entry.idle_nodes = entry.idle_nodes.saturating_add(row_idle);
+
+        let rank = sinfo_state_rank(state);
+        if rank > entry.best_state_rank {
+            entry.best_state_rank = rank;
+            entry.best_state = state.to_string();
+        }
+
+        if let Some(c_num) = parse_numeric_prefix(cpus_raw) {
+            if entry.max_cpus_num.is_none_or(|prev| c_num > prev) {
+                entry.max_cpus_num = Some(c_num);
+                entry.cpus_str = c_num.to_string();
+            }
+        }
+        if let Some(m_num) = parse_numeric_prefix(mem_raw) {
+            if entry.max_mem_num.is_none_or(|prev| m_num > prev) {
+                entry.max_mem_num = Some(m_num);
+                entry.mem_str = m_num.to_string();
+            }
+        }
+        if !gres_raw.is_empty() && gres_raw != "(null)" && !gres_raw.eq_ignore_ascii_case("none") {
+            for spec in gres_raw.split(',') {
+                let s = spec.trim();
+                if !s.is_empty()
+                    && s != "(null)"
+                    && !s.eq_ignore_ascii_case("none")
+                    && !entry.gres_list.iter().any(|g| g == s)
+                {
+                    entry.gres_list.push(s.to_string());
+                }
+            }
         }
     }
-    partitions
+
+    order
+        .into_iter()
+        .filter_map(|k| map.remove(&k))
+        .map(|agg| {
+            let gres = if agg.gres_list.is_empty() {
+                "none".to_string()
+            } else {
+                agg.gres_list.join(", ")
+            };
+            SlurmPartitionInfo {
+                name: agg.name,
+                is_default: agg.is_default,
+                availability: agg.availability,
+                timelimit: agg.timelimit,
+                nodes: agg.nodes,
+                idle_nodes: agg.idle_nodes,
+                state: agg.best_state,
+                cpus_per_node: agg.cpus_str,
+                memory_mb: agg.mem_str,
+                gres,
+            }
+        })
+        .collect()
 }
 
 /// Parse `sbatch --parsable` stdout (e.g. `3004123` or `3004123;sol`).
@@ -1109,7 +1573,19 @@ fn read_bounded_tail(
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read log file: {e}"))?;
 
-    let text = String::from_utf8_lossy(&buf).into_owned();
+    // When seeking into the middle of a file, drop the partial leading UTF-8 codepoint/line
+    // up to and including the first newline so the tail begins on a clean line boundary.
+    let slice_bytes: &[u8] = if truncated {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            &buf[pos + 1..]
+        } else {
+            &buf
+        }
+    } else {
+        &buf
+    };
+
+    let text = String::from_utf8_lossy(slice_bytes).into_owned();
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() > tail_lines {
         truncated = true;
@@ -1123,7 +1599,6 @@ fn read_bounded_tail(
 /// `GET /api/cluster/status`
 pub async fn cluster_status_handler(State(state): State<AppState>) -> Response {
     let binaries = state.slurm_cluster.backend.probe_binaries();
-    let slurm_available = binaries.any_available();
 
     let mut sys = System::new();
     sys.refresh_memory();
@@ -1137,28 +1612,88 @@ pub async fn cluster_status_handler(State(state): State<AppState>) -> Response {
     let mut warnings = Vec::new();
     let mut partitions = Vec::new();
     let mut active_jobs = Vec::new();
+    let mut recent_jobs = Vec::new();
 
-    if binaries.sinfo {
-        match state.slurm_cluster.backend.query_sinfo().await {
-            Ok(out) => partitions = parse_sinfo_pipe_output(&out),
+    let sinfo_fut = async {
+        if binaries.sinfo {
+            Some(state.slurm_cluster.backend.query_sinfo().await)
+        } else {
+            None
+        }
+    };
+    let squeue_fut = async {
+        if binaries.squeue {
+            Some(state.slurm_cluster.backend.query_squeue().await)
+        } else {
+            None
+        }
+    };
+    let sacct_fut = async {
+        if binaries.sacct {
+            Some(state.slurm_cluster.backend.query_sacct_recent().await)
+        } else {
+            None
+        }
+    };
+
+    let known = state
+        .slurm_cluster
+        .submitted_jobs
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+    let log_index_fut = tokio::task::spawn_blocking(move || JobLogIndex::build(&known, &jobs_dir));
+
+    let (sinfo_res, squeue_res, sacct_res, log_index_res) =
+        tokio::join!(sinfo_fut, squeue_fut, sacct_fut, log_index_fut);
+
+    let log_index = log_index_res.unwrap_or_default();
+
+    let mut sinfo_ok = false;
+    let mut squeue_ok = false;
+    let mut sacct_ok = false;
+
+    if let Some(res) = sinfo_res {
+        match res {
+            Ok(out) => {
+                sinfo_ok = true;
+                partitions = parse_sinfo_pipe_output(&out);
+            }
             Err(e) => warnings.push(format!("sinfo unavailable: {e}")),
         }
     }
 
-    if binaries.squeue {
-        match state.slurm_cluster.backend.query_squeue().await {
+    if let Some(res) = squeue_res {
+        match res {
             Ok(out) => {
-                let known = state
-                    .slurm_cluster
-                    .submitted_jobs
-                    .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
-                active_jobs = parse_squeue_pipe_output(&out, &known, &state.slurm_cluster.jobs_dir);
+                squeue_ok = true;
+                active_jobs = parse_squeue_pipe_output_with_index(&out, &log_index);
             }
             Err(e) => warnings.push(format!("squeue unavailable: {e}")),
         }
     }
+
+    if let Some(res) = sacct_res {
+        match res {
+            Ok(out) => {
+                sacct_ok = true;
+                recent_jobs = parse_sacct_recent_output(&out, &log_index);
+            }
+            Err(e) => {
+                // Only warn if it wasn't simply an unimplemented mock backend default
+                if !e.contains("not supported by backend") {
+                    warnings.push(format!("sacct unavailable: {e}"));
+                }
+            }
+        }
+    }
+
+    let slurm_available = if binaries.sinfo || binaries.squeue {
+        sinfo_ok || squeue_ok || sacct_ok
+    } else {
+        binaries.any_available()
+    };
 
     let resp = ClusterStatusResponse {
         slurm_available,
@@ -1170,6 +1705,7 @@ pub async fn cluster_status_handler(State(state): State<AppState>) -> Response {
         workspace_jobs_dir: state.slurm_cluster.jobs_dir.to_string_lossy().to_string(),
         partitions,
         active_jobs,
+        recent_jobs,
         warnings,
     };
 
@@ -1221,12 +1757,15 @@ pub fn preview_sbatch_for_spec(
         toolkit: spec.toolkit,
         job_name: spec.job_name.clone(),
         partition: spec.partition,
+        qos: spec.qos,
         nodes: spec.nodes,
+        ntasks_per_node: spec.ntasks_per_node,
         cpus_per_task: spec.cpus_per_task,
         mem_gb: spec.mem_gb,
         gpus: spec.gpus,
         walltime: spec.walltime,
         output_dir: spec.output_dir.to_string_lossy().to_string(),
+        working_dir: spec.working_dir.to_string_lossy().to_string(),
         script_filename: format!("{}.sbatch", spec.job_name),
         script,
         estimated_command,
@@ -1301,12 +1840,15 @@ async fn dispatch_sbatch_spec_with_options(
             toolkit: spec.toolkit,
             job_name: spec.job_name,
             partition: spec.partition,
+            qos: spec.qos,
             nodes: spec.nodes,
+            ntasks_per_node: spec.ntasks_per_node,
             cpus_per_task: spec.cpus_per_task,
             mem_gb: spec.mem_gb,
             gpus: spec.gpus,
             walltime: spec.walltime,
             output_dir: spec.output_dir.to_string_lossy().to_string(),
+            working_dir: spec.working_dir.to_string_lossy().to_string(),
             script_filename,
             script,
             estimated_command,
@@ -1383,6 +1925,8 @@ async fn dispatch_sbatch_spec_with_options(
     let raw_out = match cluster.backend.submit_sbatch(&script_path).await {
         Ok(s) => s,
         Err(e) => {
+            // Remove orphaned script file on submission failure.
+            let _ = std::fs::remove_file(&script_path);
             return SlurmDispatchOutcome::Failed {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!("Slurm sbatch submission failed: {e}"),
@@ -1393,6 +1937,7 @@ async fn dispatch_sbatch_spec_with_options(
     let job_id = match parse_sbatch_job_id(&raw_out) {
         Ok(id) => id,
         Err(e) => {
+            let _ = std::fs::remove_file(&script_path);
             return SlurmDispatchOutcome::Failed {
                 status: StatusCode::BAD_GATEWAY,
                 message: e,
@@ -1422,7 +1967,20 @@ async fn dispatch_sbatch_spec_with_options(
     }
     if let Ok(meta_json) = serde_json::to_vec_pretty(&record) {
         let meta_path = cluster.jobs_dir.join(format!("{job_id}.meta.json"));
-        let _ = std::fs::write(meta_path, meta_json);
+        let tmp_path = cluster
+            .jobs_dir
+            .join(format!("{job_id}.meta.{pid}.{now_ms}.tmp"));
+        if let Err(e) = std::fs::write(&tmp_path, &meta_json)
+            .and_then(|_| std::fs::rename(&tmp_path, &meta_path))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::warn!(
+                job_id = %job_id,
+                path = %meta_path.display(),
+                error = %e,
+                "Failed to persist Slurm job metadata atomically"
+            );
+        }
     }
 
     SlurmDispatchOutcome::Submitted(SbatchSubmitResponse {
@@ -1511,20 +2069,29 @@ pub async fn query_slurm_job_live_status(
         }
     }
 
-    let (stdout_path, stderr_path) =
-        find_job_log_files(job_id, &known, &cluster.jobs_dir).unwrap_or((None, None));
+    let known_for_logs = known.clone();
+    let jobs_dir_for_logs = cluster.jobs_dir.clone();
+    let job_id_owned = job_id.to_string();
+    let (stdout_path, stderr_path, stdout_tail, stderr_tail) =
+        tokio::task::spawn_blocking(move || {
+            let (out_p, err_p) =
+                find_job_log_files(&job_id_owned, &known_for_logs, &jobs_dir_for_logs)
+                    .unwrap_or((None, None));
+            let out_tail = out_p
+                .as_deref()
+                .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
+                .map(|(text, _)| text)
+                .unwrap_or_default();
+            let err_tail = err_p
+                .as_deref()
+                .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
+                .map(|(text, _)| text)
+                .unwrap_or_default();
+            (out_p, err_p, out_tail, err_tail)
+        })
+        .await
+        .unwrap_or((None, None, String::new(), String::new()));
     let log_available = stdout_path.is_some() || stderr_path.is_some();
-
-    let stdout_tail = stdout_path
-        .as_deref()
-        .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
-        .map(|(text, _)| text)
-        .unwrap_or_default();
-    let stderr_tail = stderr_path
-        .as_deref()
-        .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
-        .map(|(text, _)| text)
-        .unwrap_or_default();
 
     let mut exit_code: Option<String> = None;
     let queue_state = if let Some(ref j) = queue_job {
@@ -1635,6 +2202,45 @@ pub async fn sbatch_submit_handler(
     }
 }
 
+/// `POST /api/cluster/jobs/{id}/cancel`
+pub async fn job_cancel_handler(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Response {
+    let job_id = match validate_job_id(&raw_id) {
+        Ok(id) => id,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let binaries = state.slurm_cluster.backend.probe_binaries();
+    if !binaries.scancel {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Slurm scancel is not available on this host",
+        );
+    }
+
+    match state.slurm_cluster.backend.cancel_job(&job_id).await {
+        Ok(out) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "job_id": job_id,
+                "cancelled": true,
+                "message": if out.trim().is_empty() {
+                    format!("Cancellation requested for Slurm job {job_id}")
+                } else {
+                    out.trim().to_string()
+                }
+            })),
+        )
+            .into_response(),
+        Err(e) => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("Slurm scancel failed for job {job_id}: {e}"),
+        ),
+    }
+}
+
 /// `GET /api/cluster/jobs/{id}/logs`
 pub async fn job_logs_handler(
     State(state): State<AppState>,
@@ -1661,48 +2267,54 @@ pub async fn job_logs_handler(
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+    let job_id_blocking = job_id.clone();
 
-    let (stdout_path, stderr_path) =
-        match find_job_log_files(&job_id, &known, &state.slurm_cluster.jobs_dir) {
-            Ok(pair) => pair,
-            Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    let blocking_result = tokio::task::spawn_blocking(move || {
+        let (stdout_path, stderr_path) =
+            find_job_log_files(&job_id_blocking, &known, &jobs_dir)
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+
+        if stdout_path.is_none() && stderr_path.is_none() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("No stdout/stderr log files found yet for Slurm job {job_id_blocking}"),
+            ));
+        }
+
+        let (stdout, stdout_truncated) = match stdout_path.as_deref() {
+            Some(p) => read_bounded_tail(p, tail_lines, max_bytes)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
+            None => (String::new(), false),
         };
 
-    if stdout_path.is_none() && stderr_path.is_none() {
-        return json_error(
-            StatusCode::NOT_FOUND,
-            format!("No stdout/stderr log files found yet for Slurm job {job_id}"),
-        );
+        let (stderr, stderr_truncated) = match stderr_path.as_deref() {
+            Some(p) => read_bounded_tail(p, tail_lines, max_bytes)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
+            None => (String::new(), false),
+        };
+
+        Ok(JobLogsResponse {
+            job_id: job_id_blocking,
+            stdout_path: stdout_path.map(|p| p.to_string_lossy().to_string()),
+            stderr_path: stderr_path.map(|p| p.to_string_lossy().to_string()),
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            tail_lines,
+        })
+    })
+    .await;
+
+    match blocking_result {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err((status, msg))) => json_error(status, msg),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Log reader task failed: {e}"),
+        ),
     }
-
-    let (stdout, stdout_truncated) = match stdout_path.as_deref() {
-        Some(p) => match read_bounded_tail(p, tail_lines, max_bytes) {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        },
-        None => (String::new(), false),
-    };
-
-    let (stderr, stderr_truncated) = match stderr_path.as_deref() {
-        Some(p) => match read_bounded_tail(p, tail_lines, max_bytes) {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        },
-        None => (String::new(), false),
-    };
-
-    let resp = JobLogsResponse {
-        job_id,
-        stdout_path: stdout_path.map(|p| p.to_string_lossy().to_string()),
-        stderr_path: stderr_path.map(|p| p.to_string_lossy().to_string()),
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
-        tail_lines,
-    };
-
-    (StatusCode::OK, Json(resp)).into_response()
 }
 
 #[cfg(test)]
@@ -1726,17 +2338,12 @@ mod tests {
             toolkit: "yt".to_string(),
             job_name: Some("valid_job".to_string()),
             partition: Some("public".to_string()),
-            account: None,
             nodes: Some(1),
             cpus_per_task: Some(8),
             mem_gb: Some(32),
             gpus: Some(0),
-            gpu_type: None,
             walltime: Some("01:00:00".to_string()),
-            output_dir: None,
-            input_path: None,
-            extra_args: None,
-            python_command: None,
+            ..Default::default()
         };
         assert!(validate_sbatch_spec(&base, &jobs_dir).is_ok());
 
@@ -1833,6 +2440,115 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "script-a");
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "script-b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sinfo_aggregates_70_plus_sol_rows_preserving_default_and_specialized_partitions() {
+        let mut lines = Vec::new();
+        for i in 0..12 {
+            lines.push(format!("public|up|7-00:00:00|2|mix|{}|515558|(null)", 64 + (i % 2) * 64));
+        }
+        for i in 0..22 {
+            let st = if i % 3 == 0 { "idle" } else { "alloc" };
+            let gres = if i % 4 == 0 { "gpu:a100:4" } else { "gpu:a30:3" };
+            lines.push(format!("general|up|7-00:00:00|1|{st}|128|515582|{gres}"));
+        }
+        for i in 0..32 {
+            let st = if i % 2 == 0 { "idle" } else { "mix" };
+            lines.push(format!("htc*|up|4:00:00|1|{st}|64|256000|(null)"));
+        }
+        lines.push("lightwork|up|12:00:00|4|idle|32|128000|(null)".to_string());
+        lines.push("highmem|up|7-00:00:00|2|idle|128|2048000|(null)".to_string());
+        lines.push("gaudi|up|2-00:00:00|2|idle|96|512000|hpu:gaudi2:8".to_string());
+        lines.push("arm|up|2-00:00:00|2|idle|80|256000|(null)".to_string());
+        lines.push("fpga|up|2-00:00:00|1|idle|32|128000|fpga:u280:2".to_string());
+
+        let raw = lines.join("\n");
+        let parts = parse_sinfo_pipe_output(&raw);
+        assert_eq!(parts.len(), 8);
+
+        let htc = parts.iter().find(|p| p.name == "htc").expect("htc must not be truncated");
+        assert!(htc.is_default);
+        assert_eq!(htc.nodes, 32);
+        assert_eq!(htc.idle_nodes, 16);
+
+        let general = parts.iter().find(|p| p.name == "general").unwrap();
+        assert!(!general.is_default);
+        assert_eq!(general.nodes, 22);
+        assert_eq!(general.gres, "gpu:a100:4, gpu:a30:3");
+
+        assert!(parts.iter().any(|p| p.name == "lightwork"));
+        assert!(parts.iter().any(|p| p.name == "highmem" && p.memory_mb == "2048000"));
+        assert!(parts.iter().any(|p| p.name == "gaudi" && p.gres == "hpu:gaudi2:8"));
+        assert!(parts.iter().any(|p| p.name == "arm"));
+        assert!(parts.iter().any(|p| p.name == "fpga"));
+    }
+
+    #[test]
+    fn sbatch_renders_qos_chdir_ntasks_modules_and_conda_env() {
+        let jobs_dir = std::env::temp_dir().join("halosight-slurm-a52b02");
+        let req = SbatchPreviewRequest {
+            toolkit: "rascas".to_string(),
+            job_name: Some("rascas_run".to_string()),
+            partition: Some("htc".to_string()),
+            qos: Some("debug".to_string()),
+            nodes: Some(2),
+            ntasks_per_node: Some(16),
+            cpus_per_task: Some(2),
+            mem_gb: Some(64),
+            gpus: Some(0),
+            walltime: Some("00:15:00".to_string()),
+            working_dir: Some("rascas_work".to_string()),
+            modules: Some(vec!["openmpi/4.1.5".to_string(), "mamba/latest".to_string()]),
+            conda_env: Some("astro-sol".to_string()),
+            ..Default::default()
+        };
+        let resp = preview_sbatch_for_spec(&req, &jobs_dir).expect("valid spec");
+        assert_eq!(resp.qos.as_deref(), Some("debug"));
+        assert_eq!(resp.ntasks_per_node, 16);
+        assert!(resp.script.contains("#SBATCH --qos=debug"));
+        assert!(resp.script.contains("#SBATCH --ntasks-per-node=16"));
+        assert!(resp.script.contains("#SBATCH --chdir="));
+        assert!(resp.script.contains("module load 'openmpi/4.1.5' 'mamba/latest'"));
+        assert!(resp.script.contains("mamba activate 'astro-sol'"));
+        assert!(resp.script.contains("# Pre-submit note"));
+
+        // Reject gpu_type when gpus == 0
+        let mut bad_gpu = req.clone();
+        bad_gpu.gpu_type = Some("a100".to_string());
+        assert!(validate_sbatch_spec(&bad_gpu, &jobs_dir).is_err());
+
+        // Reject shell injection in qos, modules, conda_env
+        let mut bad_qos = req.clone();
+        bad_qos.qos = Some("debug;id".to_string());
+        assert!(validate_sbatch_spec(&bad_qos, &jobs_dir).is_err());
+
+        let mut bad_mod = req.clone();
+        bad_mod.modules = Some(vec!["gcc;rm -rf /".to_string()]);
+        assert!(validate_sbatch_spec(&bad_mod, &jobs_dir).is_err());
+    }
+
+    #[test]
+    fn parse_sacct_recent_and_trimmed_log_tail() {
+        let raw = "1001|job_old|htc|COMPLETED|0:0|00:12:00\n\
+                   1002|job_fail|public|OUT_OF_MEMORY|0:125|01:05:00\n\
+                   1003|job_live|htc|RUNNING|0:0|00:01:00\n";
+        let recent = parse_sacct_recent_output(raw, &JobLogIndex::default());
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].job_id, "1002");
+        assert_eq!(recent[0].state, "OUT_OF_MEMORY");
+        assert_eq!(recent[1].job_id, "1001");
+
+        // Truncated tail trims leading partial line
+        let dir = std::env::temp_dir().join(format!("halosight-tail-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sample.log");
+        let content = "line-0001-aaaaaaaaaaaaaaaaaaaa\nline-0002-bbbbbbbbbbbbbbbbbbbb\nline-0003-final\n";
+        std::fs::write(&p, content).unwrap();
+        let (tail, truncated) = read_bounded_tail(&p, 10, 40).unwrap();
+        assert!(truncated);
+        assert_eq!(tail.trim(), "line-0003-final");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

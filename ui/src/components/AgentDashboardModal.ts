@@ -793,6 +793,7 @@ export class AgentDashboardModal {
   private clusterPanel: ClusterWorkbenchPanel;
   private clusterJobCount = 0;
   private readonly orcaPanel: AstroOrcaPanel;
+  private orcaDagCount = 0;
   private readonly workerPanel: WorkerSupervisorPanel;
   private activeWorkerCount = 0;
 
@@ -806,8 +807,9 @@ export class AgentDashboardModal {
       apiBase: this.apiBase,
       fetchImpl: this.fetchImpl,
       onNotify: this.onNotify,
-      onDagCountChange: () => {
-        if (this.openState) this.renderNav();
+      onDagCountChange: (count) => {
+        this.orcaDagCount = count;
+        if (this.openState && !this.destroyed) this.renderNav();
       },
     });
     this.workerPanel = new WorkerSupervisorPanel({
@@ -1076,6 +1078,7 @@ export class AgentDashboardModal {
     if (!this.openState) return;
     this.openState = false;
     this.orcaPanel?.unmount();
+    this.clusterPanel?.unmount();
     this.workerPanel?.unmount();
     this.abortActiveRequests();
     this.refreshSeq += 1;
@@ -1093,7 +1096,7 @@ export class AgentDashboardModal {
   destroy(): void {
     this.destroyed = true;
     this.openState = false;
-    this.orcaPanel?.unmount();
+    this.orcaPanel?.destroy();
     this.workerPanel?.destroy();
     this.abortActiveRequests();
     this.clusterPanel?.destroy();
@@ -1195,6 +1198,43 @@ export class AgentDashboardModal {
       if (manifestData) {
         this.manifest = manifestData;
       }
+
+      // Synchronize embedded Orchestrator & Cluster panels or refresh their lightweight badge counts.
+      const panelSyncPromises: Array<Promise<void>> = [];
+      if (this.activeTab === 'orchestrator') {
+        panelSyncPromises.push(this.orcaPanel.refresh().catch(() => undefined));
+      } else {
+        panelSyncPromises.push(
+          abortableFetch(this.apiUrl('/api/orchestrator/dags'))
+            .then(async (res) => {
+              if (!res.ok || !isCurrent()) return;
+              const data = (await res.json()) as { dags?: unknown[] };
+              if (isCurrent() && Array.isArray(data.dags)) {
+                this.orcaDagCount = data.dags.length;
+              }
+            })
+            .catch(() => undefined),
+        );
+      }
+
+      if (this.activeTab === 'cluster') {
+        panelSyncPromises.push(this.clusterPanel.refreshStatus().catch(() => undefined));
+      } else {
+        panelSyncPromises.push(
+          abortableFetch(this.apiUrl('/api/cluster/status'))
+            .then(async (res) => {
+              if (!res.ok || !isCurrent()) return;
+              const data = (await res.json()) as { active_jobs?: unknown[] };
+              if (isCurrent() && Array.isArray(data.active_jobs)) {
+                this.clusterJobCount = data.active_jobs.length;
+              }
+            })
+            .catch(() => undefined),
+        );
+      }
+
+      await Promise.all(panelSyncPromises);
+      if (!isCurrent()) return;
     } catch {
       if (!isCurrent()) return;
       this.errorBanner = 'Unable to reach workspace API. Showing cached state.';
@@ -1215,7 +1255,7 @@ export class AgentDashboardModal {
       case 'tasks':
         return this.tasks.length;
       case 'orchestrator':
-        return this.orcaPanel.getDagCount();
+        return this.orcaDagCount || this.orcaPanel.getDagCount();
       case 'workers':
         return this.activeWorkerCount;
       case 'artifacts':
@@ -1312,6 +1352,19 @@ export class AgentDashboardModal {
     if (this.activeTab !== 'terminal') {
       this.terminalPanel?.pausePolling();
     }
+
+    // Preserve mounted embedded panels across background refreshes so form focus and scroll state are not wiped.
+    if (this.activeTab === 'cluster' && this.clusterPanel?.isMountedIn(this.bodyEl)) {
+      this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+      this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
+      return;
+    }
+    if (this.activeTab === 'orchestrator' && this.orcaPanel.isMountedIn(this.bodyEl)) {
+      this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+      this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
+      return;
+    }
+
     this.bodyEl.innerHTML = '';
     this.bodyEl.setAttribute('data-active-tab', this.activeTab);
     this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));

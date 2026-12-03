@@ -7,10 +7,12 @@ import {
   SLURM_TOOLKIT_PRESETS,
   buildSbatchPreviewPayload,
   buildSbatchSubmitPayload,
+  checkPartitionTimelimitWarning,
   createDefaultSbatchDraft,
   extractSlurmDagNodes,
   formatDagSlurmResources,
   formatRamGb,
+  parseModulesInput,
   validateSbatchFormDraft,
   type ClusterStatusResponse,
   type JobLogsResponse,
@@ -306,5 +308,113 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
     assert.equal(panel.getSlurmDagNodes().length, 1);
     assert.equal(panel.getSlurmDagNodes()[0].dagId, 'dag-0009');
     panel.destroy();
+  });
+
+  it('validates Wave-74E Sol fields (qos, workingDir, modules, condaEnv, gpuType, walltime, partition limit) and cancelJob', async () => {
+    const draft = createDefaultSbatchDraft('rascas');
+    assert.equal(draft.ntasksPerNode, 4);
+    draft.qos = 'debug';
+    draft.workingDir = 'rascas_work';
+    draft.modules = 'openmpi/4.1.5, mamba/latest';
+    draft.condaEnv = 'astro-sol';
+    assert.equal(validateSbatchFormDraft(draft), null);
+
+    const payload = buildSbatchPreviewPayload(draft);
+    assert.equal(payload.qos, 'debug');
+    assert.equal(payload.working_dir, 'rascas_work');
+    assert.equal(payload.ntasks_per_node, 4);
+    assert.deepEqual(payload.modules, ['openmpi/4.1.5', 'mamba/latest']);
+    assert.equal(payload.conda_env, 'astro-sol');
+    assert.deepEqual(parseModulesInput('gcc/12  openmpi/4.1.5, hdf5'), ['gcc/12', 'openmpi/4.1.5', 'hdf5']);
+
+    // Backend-aligned validation checks (A52B-11)
+    assert.ok(validateSbatchFormDraft({ ...draft, walltime: '00:00:00' }));
+    assert.ok(validateSbatchFormDraft({ ...draft, walltime: '15-00:00:00' }));
+    assert.ok(validateSbatchFormDraft({ ...draft, walltime: '337:00:00' }));
+    assert.ok(validateSbatchFormDraft({ ...draft, gpus: 0, gpuType: 'a100' }));
+    assert.ok(validateSbatchFormDraft({ ...draft, outputDir: 'run_%j' }));
+    assert.ok(validateSbatchFormDraft({ ...draft, jobName: '-bad' }));
+    assert.ok(validateSbatchFormDraft({ ...draft, nodes: Number.NaN }));
+
+    // Partition timelimit warning (A52B-11)
+    const warn = checkPartitionTimelimitWarning(
+      { ...createDefaultSbatchDraft('prospector'), partition: 'htc', walltime: '08:00:00' },
+      [
+        {
+          name: 'htc',
+          is_default: true,
+          availability: 'up',
+          timelimit: '4:00:00',
+          nodes: 32,
+          idle_nodes: 16,
+          state: 'idle',
+          cpus_per_node: '64',
+          memory_mb: '256000',
+          gres: 'none',
+        },
+      ],
+    );
+    assert.ok(warn && warn.includes('htc') && warn.includes('4:00:00'));
+
+    // cancelJob calls POST /api/cluster/jobs/{id}/cancel (A52B-05)
+    let cancelledUrl = '';
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/cluster/jobs/420001/cancel') && init?.method === 'POST') {
+        cancelledUrl = url;
+        return new Response(JSON.stringify({ job_id: '420001', cancelled: true }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          slurm_available: true,
+          binaries: { squeue: true, sinfo: true, sacct: true, sbatch: true, scancel: true },
+          hostname: 'sc029',
+          cpu_cores: 32,
+          ram_total_mb: 320000,
+          ram_available_mb: 250000,
+          workspace_jobs_dir: '/tmp/slurm_jobs',
+          partitions: [
+            {
+              name: 'htc',
+              is_default: true,
+              availability: 'up',
+              timelimit: '4:00:00',
+              nodes: 32,
+              idle_nodes: 16,
+              state: 'idle',
+              cpus_per_node: '64',
+              memory_mb: '256000',
+              gres: 'none',
+            },
+          ],
+          active_jobs: [],
+          recent_jobs: [
+            {
+              job_id: '419900',
+              name: 'cloudy_grid',
+              partition: 'htc',
+              state: 'COMPLETED',
+              exit_code: '0:0',
+              elapsed: '00:12:00',
+              log_available: true,
+            },
+          ],
+          warnings: [],
+        }),
+        { status: 200 },
+      );
+    };
+    const panel = new ClusterWorkbenchPanel({
+      apiBase: 'http://127.0.0.1:8790',
+      fetchImpl,
+    });
+    await panel.cancelJob('420001');
+    assert.ok(cancelledUrl.endsWith('/api/cluster/jobs/420001/cancel'));
+    panel.destroy();
+
+    const code = readSrc('components/ClusterWorkbenchPanel.ts');
+    assert.ok(!code.includes('parts.slice(0, 20)'), 'must not slice partitions to 20 rows');
+    assert.ok(code.includes('data-cluster-cancel-job'), 'must render Cancel button for active jobs');
+    assert.ok(code.includes('data-cluster-recent-jobs'), 'must render sacct recent jobs table');
   });
 });
