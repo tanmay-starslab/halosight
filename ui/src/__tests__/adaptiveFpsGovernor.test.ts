@@ -1,5 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   AdaptiveFpsGovernor,
   DEVICE_TIER_PROFILES,
@@ -10,9 +12,12 @@ import {
   clampDprScale,
   clampRaymarchSteps,
   classifyDeviceTier,
+  probeWebGpuAdapter,
   probeWebGpuWithFallback,
   type AdaptiveQualityDirective,
 } from '../lib/adaptiveFpsGovernor.ts';
+
+const REPO_ROOT = resolve(process.cwd(), '..');
 
 describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
   describe('device-tier classification', () => {
@@ -60,6 +65,20 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
       assert.equal(c.backend, 'webgl2');
       assert.equal(c.profile.initialFpsTier, 30);
       assert.equal(c.effectiveMaxFpsTier, 60);
+    });
+
+    test('classifies integrated laptop GPU with WebGPU enabled as webgl2-integrated, not webgpu-high', () => {
+      const c = classifyDeviceTier({
+        hasWebGpu: true,
+        webGpuAdapterAvailable: true,
+        rendererString: 'ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11)',
+        hardwareConcurrency: 8,
+        deviceMemoryGb: 16,
+        devicePixelRatio: 2,
+      });
+
+      assert.equal(c.deviceTier, 'webgl2-integrated');
+      assert.equal(c.profile.initialFpsTier, 30);
     });
 
     test('classifies software renderer, performance caveat, or low-core/power-save device as low-power', () => {
@@ -452,6 +471,95 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
       assertPreserved(gov.updatePreferences({ powerSaveMode: true }).directive);
       assertPreserved(gov.updatePreferences({ powerSaveMode: false, fpsCap: 60 }).directive);
       for (let i = 0; i < 25; i++) assertPreserved(gov.recordFrame(8).directive);
+    });
+  });
+
+  describe('runtime GPU identity discovery & unified3d wiring parity', () => {
+    test('updateProbe reclassifies unknown initial GPU to integrated/low-power and adopts initialFpsTier', () => {
+      const gov = new AdaptiveFpsGovernor({
+        hasWebGpu: true,
+        hardwareConcurrency: 8,
+        deviceMemoryGb: 16,
+        devicePixelRatio: 2,
+      });
+      assert.equal(gov.getDirective().deviceTier, 'webgpu-high');
+      assert.equal(gov.getDirective().targetFps, 60);
+
+      const integratedRes = gov.updateProbe({
+        webGpuAdapterAvailable: true,
+        rendererString: 'Intel(R) UHD Graphics 630',
+      });
+      assert.equal(integratedRes.changed, true);
+      assert.equal(integratedRes.directive.deviceTier, 'webgl2-integrated');
+      assert.equal(integratedRes.directive.targetFps, 30);
+      assert.equal(integratedRes.directive.preserveViewState, true);
+      assert.equal(integratedRes.directive.resetCamera, false);
+      assert.equal(integratedRes.directive.resetOrbit, false);
+      assert.equal(integratedRes.directive.resetOverlays, false);
+
+      const swRes = gov.updateProbe({
+        rendererString: 'Google SwiftShader',
+      });
+      assert.equal(swRes.changed, true);
+      assert.equal(swRes.directive.deviceTier, 'low-power');
+      assert.equal(swRes.directive.backend, 'webgl2');
+      assert.equal(swRes.directive.targetFps, 24);
+    });
+
+    test('probeWebGpuAdapter extracts adapter description and never throws', async () => {
+      const originalNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      try {
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          value: {
+            hardwareConcurrency: 8,
+            userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+            gpu: {
+              requestAdapter: async () => ({
+                info: { description: 'Intel(R) Iris(R) Xe Graphics' },
+              }),
+            },
+          },
+        });
+        const probed = await probeWebGpuAdapter();
+        assert.equal(probed.hasWebGpu, true);
+        assert.equal(probed.webGpuAdapterAvailable, true);
+        assert.equal(probed.rendererString, 'Intel(R) Iris(R) Xe Graphics');
+      } finally {
+        if (originalNav) {
+          Object.defineProperty(globalThis, 'navigator', originalNav);
+        } else {
+          delete (globalThis as Record<string, unknown>).navigator;
+        }
+      }
+    });
+
+    test('Viewport3D, unified3d iframe, and viewer3d wire initial directive, telemetry identity, and adaptive handler', () => {
+      const viewportSrc = readFileSync(
+        resolve(REPO_ROOT, 'ui/src/components/Viewport3D.ts'),
+        'utf8',
+      );
+      const unifiedSrc = readFileSync(
+        resolve(REPO_ROOT, 'portals/unified3d/index.html'),
+        'utf8',
+      );
+      const viewerSrc = readFileSync(
+        resolve(REPO_ROOT, 'portals/cgm/js/viewer3d.js'),
+        'utf8',
+      );
+
+      assert.match(viewportSrc, /probeWebGpuAdapter\(/);
+      assert.match(viewportSrc, /this\.fpsGovernor\.updateProbe\(\{\s*rendererString:\s*trimmedRenderer\s*\}\)/);
+      assert.match(viewportSrc, /type:\s*'cgs:set-adaptive-quality',\s*\.\.\.this\.fpsGovernor\.getDirective\(\)/);
+      assert.match(viewportSrc, /msg\.type === 'cgs:webgpu-device-lost'/);
+
+      assert.match(unifiedSrc, /msg\.type === "cgs:set-adaptive-quality"/);
+      assert.match(unifiedSrc, /applyAdaptiveQuality3D\(msg\)/);
+      assert.match(unifiedSrc, /viewer\?\.setAdaptiveQuality\?\.\(adaptiveQualityState\)/);
+      assert.match(unifiedSrc, /type:\s*"cgs:webgpu-device-lost"/);
+
+      assert.match(viewerSrc, /function setAdaptiveQuality\(directive\)/);
+      assert.match(viewerSrc, /setAdaptiveQuality,\s*getAdaptiveQuality:/);
     });
   });
 });

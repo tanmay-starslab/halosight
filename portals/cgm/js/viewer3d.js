@@ -830,7 +830,16 @@ async function create(app, opts = {}) {
      stays sharp; desktop allows native HiDPI up to 2.0 (phones 1.0) so embedded zoom:1 viewports match full Retina crispness */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   let prCap = Infinity;
-  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
+  let adaptiveDprCap = null;
+  let adaptiveInteractiveDprCap = null;
+  let adaptiveSpvCap = null;
+  let adaptiveInteractiveSpvCap = null;
+  let adaptiveTargetFps = 60;
+  let adaptiveQualitySnapshot = null;
+  const calcPR = () => {
+    const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
+    return adaptiveDprCap !== null ? Math.min(base, adaptiveDprCap) : base;
+  };
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
@@ -2183,7 +2192,10 @@ void main() {
   let rq = false, rqId = 0, moving = false, quietT = null, calResizeT = 0, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
-    movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
+    const rawMovePR = Math.min(PR * fsScale, exactPR);
+    movingPR = adaptiveInteractiveDprCap !== null ? Math.min(rawMovePR, adaptiveInteractiveDprCap) : rawMovePR;
+    movingSpv = adaptiveInteractiveSpvCap !== null ? Math.min(r.spv, adaptiveInteractiveSpvCap) : r.spv;
+    movingShade = r.shade;
     if (!benching) useMovingExact = r.exact === 1;
   }
   function stepGov(now) {
@@ -2217,8 +2229,13 @@ void main() {
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
-    const exactSpv = studioQualitySpv !== null ? studioQualitySpv : (hVis() < 30 ? 2.0 : 1.0);
-    const moveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
+    const baseExactSpv = hVis() < 30 ? 2.0 : 1.0;
+    const exactSpv = studioQualitySpv !== null
+      ? studioQualitySpv
+      : (adaptiveSpvCap !== null ? Math.min(baseExactSpv, adaptiveSpvCap) : baseExactSpv);
+    const moveSpv = studioQualitySpv !== null
+      ? Math.min(movingSpv, studioQualitySpv)
+      : (adaptiveInteractiveSpvCap !== null ? Math.min(movingSpv, adaptiveInteractiveSpvCap) : movingSpv);
     const priorBound = hasPriorBound();
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && !priorBound && (exact || useMovingExact) ? 1 : 0;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
@@ -3662,8 +3679,52 @@ void main() {
     render();
   }
 
+  function setAdaptiveQuality(directive) {
+    if (disposed || !directive || typeof directive !== "object") return;
+    const rawDpr = Number(directive.dprScale);
+    if (Number.isFinite(rawDpr) && rawDpr > 0) {
+      adaptiveDprCap = Math.max(0.5, Math.min(2.0, rawDpr));
+    }
+    const rawInteractiveDpr = Number(directive.interactiveDprScale);
+    if (Number.isFinite(rawInteractiveDpr) && rawInteractiveDpr > 0) {
+      const hi = adaptiveDprCap !== null ? adaptiveDprCap : 2.0;
+      adaptiveInteractiveDprCap = Math.max(0.5, Math.min(hi, rawInteractiveDpr));
+    }
+    const rawSteps = Number(directive.raymarchSteps);
+    if (Number.isFinite(rawSteps) && rawSteps > 0) {
+      const clampedSteps = Math.max(24, Math.min(160, Math.round(rawSteps)));
+      adaptiveSpvCap = Math.max(0.25, Math.min(2.0, clampedSteps / 96));
+    }
+    const rawInteractiveSteps = Number(directive.interactiveRaymarchSteps);
+    if (Number.isFinite(rawInteractiveSteps) && rawInteractiveSteps > 0) {
+      const clampedISteps = Math.max(24, Math.min(160, Math.round(rawInteractiveSteps)));
+      const hiSpv = adaptiveSpvCap !== null ? adaptiveSpvCap : 2.0;
+      adaptiveInteractiveSpvCap = Math.max(0.25, Math.min(hiSpv, clampedISteps / 96));
+    }
+    const rawFps = Number(directive.targetFps);
+    if (rawFps === 24 || rawFps === 30 || rawFps === 60) {
+      adaptiveTargetFps = rawFps;
+    }
+    adaptiveQualitySnapshot = {
+      deviceTier: typeof directive.deviceTier === "string" ? directive.deviceTier : null,
+      backend: typeof directive.backend === "string" ? directive.backend : "webgl2",
+      targetFps: adaptiveTargetFps,
+      dprCap: adaptiveDprCap,
+      interactiveDprCap: adaptiveInteractiveDprCap,
+      spvCap: adaptiveSpvCap,
+      interactiveSpvCap: adaptiveInteractiveSpvCap,
+      preserveViewState: true,
+    };
+    PR = calcPR();
+    exactPR = PR;
+    syncMovingRung();
+    setPR(exactPR);
+    render();
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit, compositePostFxToCanvas,
+    setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
     sampleRayVelocityProfile, setSelectedRaySuppressed,

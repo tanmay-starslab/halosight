@@ -324,9 +324,9 @@ export function classifyDeviceTier(probe: DeviceCapabilityProbe = {}): DeviceCla
       fallbackFromWebGpu = true;
       fallbackReason = 'low-power device tier; fell back to WebGL2';
     }
-  } else if (backend === 'webgpu' && !isMobile && !isIntegratedGpu) {
+  } else if (backend === 'webgpu' && isDiscreteGpu) {
     deviceTier = 'webgpu-high';
-  } else if (backend === 'webgpu' && (isDiscreteGpu || (!isMobile && cores >= 6 && memGb >= 8))) {
+  } else if (backend === 'webgpu' && !isIntegratedGpu && !isMobile && cores >= 6 && memGb >= 8) {
     deviceTier = 'webgpu-high';
   } else if (isDiscreteGpu) {
     deviceTier = 'webgl2-desktop';
@@ -396,16 +396,33 @@ export function probeBrowserDeviceCapabilities(
   };
 }
 
+export interface WebGpuAdapterProbeResult {
+  hasWebGpu: boolean;
+  webGpuAdapterAvailable: boolean;
+  rendererString: string;
+}
+
 /**
- * Async WebGPU adapter probe with automatic WebGL2 fallback classification.
- * Never throws even if `navigator.gpu.requestAdapter()` rejects.
+ * Non-throwing async WebGPU adapter & identity probe.
+ * Resolves `{ hasWebGpu, webGpuAdapterAvailable, rendererString }` and never rejects.
  */
-export async function probeWebGpuWithFallback(
+export async function probeWebGpuAdapter(
   overrides: DeviceCapabilityProbe = {},
-): Promise<DeviceClassification> {
+): Promise<WebGpuAdapterProbeResult> {
   const base = probeBrowserDeviceCapabilities(overrides);
-  if (!base.hasWebGpu || overrides.webGpuAdapterAvailable !== undefined) {
-    return classifyDeviceTier(base);
+  if (!base.hasWebGpu) {
+    return {
+      hasWebGpu: false,
+      webGpuAdapterAvailable: false,
+      rendererString: base.rendererString ?? '',
+    };
+  }
+  if (overrides.webGpuAdapterAvailable !== undefined) {
+    return {
+      hasWebGpu: true,
+      webGpuAdapterAvailable: overrides.webGpuAdapterAvailable,
+      rendererString: base.rendererString ?? '',
+    };
   }
 
   try {
@@ -421,7 +438,11 @@ export async function probeWebGpuWithFallback(
       powerPreference: base.powerSaveMode ? 'low-power' : 'high-performance',
     });
     if (!adapter) {
-      return classifyDeviceTier({ ...base, webGpuAdapterAvailable: false });
+      return {
+        hasWebGpu: true,
+        webGpuAdapterAvailable: false,
+        rendererString: base.rendererString ?? '',
+      };
     }
     const info =
       typeof adapter.requestAdapterInfo === 'function'
@@ -433,14 +454,37 @@ export async function probeWebGpuWithFallback(
       info?.device ||
       info?.vendor ||
       '';
-    return classifyDeviceTier({
-      ...base,
+    return {
+      hasWebGpu: true,
       webGpuAdapterAvailable: true,
       rendererString,
-    });
+    };
   } catch {
-    return classifyDeviceTier({ ...base, webGpuAdapterAvailable: false });
+    return {
+      hasWebGpu: true,
+      webGpuAdapterAvailable: false,
+      rendererString: base.rendererString ?? '',
+    };
   }
+}
+
+/**
+ * Async WebGPU adapter probe with automatic WebGL2 fallback classification.
+ * Never throws even if `navigator.gpu.requestAdapter()` rejects.
+ */
+export async function probeWebGpuWithFallback(
+  overrides: DeviceCapabilityProbe = {},
+): Promise<DeviceClassification> {
+  const base = probeBrowserDeviceCapabilities(overrides);
+  const probed = await probeWebGpuAdapter(overrides);
+  if (!base.hasWebGpu || overrides.webGpuAdapterAvailable !== undefined) {
+    return classifyDeviceTier(base);
+  }
+  return classifyDeviceTier({
+    ...base,
+    webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
+    rendererString: probed.rendererString,
+  });
 }
 
 function tierIndex(fps: TargetFpsTier): number {
@@ -745,24 +789,37 @@ export class AdaptiveFpsGovernor {
   }
 
   /**
-   * Update runtime user preferences (`rendererPreference`, `fpsCap`, `powerSaveMode`,
-   * `devicePixelRatio`) without resetting camera, orbit, or overlays.
+   * Update runtime hardware/capability probe details (e.g. async WebGPU adapter
+   * discovery or WebGL2 telemetry `UNMASKED_RENDERER_WEBGL`) without resetting
+   * camera, orbit, or overlays.
    */
-  updatePreferences(
-    patch: Pick<
-      DeviceCapabilityProbe,
-      'rendererPreference' | 'fpsCap' | 'powerSaveMode' | 'devicePixelRatio' | 'rendererString'
-    >,
-  ): FrameStepResult {
+  updateProbe(patch: Partial<DeviceCapabilityProbe>): FrameStepResult {
     const previousTargetFps = this.targetFps;
     const prevDirective = this.getDirective();
 
     this.probe = { ...this.probe, ...patch };
     this.classification = classifyDeviceTier(this.probe);
-    this.targetFps = clampTierToMax(
-      this.targetFps,
+
+    const tierChanged = prevDirective.deviceTier !== this.classification.deviceTier;
+    const initialForTier = clampTierToMax(
+      this.classification.profile.initialFpsTier,
       this.classification.effectiveMaxFpsTier,
     );
+    if (tierChanged && this.sampleCount === 0) {
+      this.targetFps = initialForTier;
+      this.emaFrameMs = fpsToBudgetMs(this.targetFps);
+    } else if (
+      tierChanged &&
+      this.sampleCount <= 1 &&
+      tierIndex(this.targetFps) < tierIndex(initialForTier)
+    ) {
+      this.targetFps = initialForTier;
+    } else {
+      this.targetFps = clampTierToMax(
+        this.targetFps,
+        this.classification.effectiveMaxFpsTier,
+      );
+    }
     this.overBudgetStreak = 0;
     this.underBudgetStreak = 0;
 
@@ -770,6 +827,7 @@ export class AdaptiveFpsGovernor {
     const changed =
       prevDirective.deviceTier !== nextDirective.deviceTier ||
       prevDirective.backend !== nextDirective.backend ||
+      prevDirective.fallbackFromWebGpu !== nextDirective.fallbackFromWebGpu ||
       prevDirective.targetFps !== nextDirective.targetFps ||
       prevDirective.raymarchSteps !== nextDirective.raymarchSteps ||
       prevDirective.dprScale !== nextDirective.dprScale;
@@ -783,5 +841,18 @@ export class AdaptiveFpsGovernor {
       previousTargetFps,
       directive: nextDirective,
     };
+  }
+
+  /**
+   * Update runtime user preferences (`rendererPreference`, `fpsCap`, `powerSaveMode`,
+   * `devicePixelRatio`) without resetting camera, orbit, or overlays.
+   */
+  updatePreferences(
+    patch: Pick<
+      DeviceCapabilityProbe,
+      'rendererPreference' | 'fpsCap' | 'powerSaveMode' | 'devicePixelRatio' | 'rendererString'
+    >,
+  ): FrameStepResult {
+    return this.updateProbe(patch);
   }
 }
