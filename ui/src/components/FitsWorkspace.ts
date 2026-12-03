@@ -56,6 +56,7 @@ import {
   Observatory2DInspector,
   planck18KpcPerArcsec,
   prepareStretchContext,
+  type StretchContext,
 } from './Observatory2DInspector';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
@@ -114,7 +115,7 @@ export function computeFitsCanvasHudLayout(
 
   const availW = Math.max(48, safeW - padL - padR);
   const availH = Math.max(48, safeH - padT - padB);
-  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? Math.max(0.25, Math.min(4, aspect)) : 1;
+  const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
 
   let rw = availW;
   let rh = rw / safeAspect;
@@ -123,8 +124,8 @@ export function computeFitsCanvasHudLayout(
     rw = rh * safeAspect;
   }
 
-  const mapW = Math.max(32, Math.floor(rw));
-  const mapH = Math.max(32, Math.floor(rh));
+  const mapW = Math.max(1, Math.min(availW, Math.round(rw)));
+  const mapH = Math.max(1, Math.min(availH, Math.round(rh)));
   const mapX = Math.max(padL, Math.floor(padL + (availW - mapW) * 0.5));
   const mapY = Math.max(padT, Math.floor(padT + (availH - mapH) * 0.5));
   const mapRect: FitsCanvasRect = { x: mapX, y: mapY, w: mapW, h: mapH };
@@ -132,7 +133,10 @@ export function computeFitsCanvasHudLayout(
   const provH = compact ? 18 : 20;
   const provGap = 5;
   const provY = Math.max(4, mapY - provH - provGap);
-  const provW = Math.max(48, Math.min(mapW, compact ? 210 : 280));
+  const provW = Math.max(
+    48,
+    Math.min(compact ? 210 : 280, Math.max(mapW, 48), Math.max(48, safeW - mapX - 4)),
+  );
   const provenanceRect: FitsCanvasRect = {
     x: mapX,
     y: provY,
@@ -152,11 +156,12 @@ export function computeFitsCanvasHudLayout(
   };
 
   const sbInset = compact ? 6 : 8;
-  const sbH = compact ? 22 : 24;
-  const sbW = Math.max(56, Math.min(compact ? 116 : 142, Math.floor(mapW * 0.44)));
+  const maxSbW = Math.max(0, mapW - sbInset * 2);
+  const sbH = Math.min(compact ? 22 : 24, Math.max(0, mapH - sbInset * 2));
+  const sbW = Math.min(maxSbW, Math.min(compact ? 116 : 142, Math.floor(mapW * 0.44)));
   const scalebarRect: FitsCanvasRect = {
     x: mapX + sbInset,
-    y: Math.max(mapY + 4, mapY + mapH - sbH - sbInset),
+    y: Math.max(mapY + sbInset, mapY + mapH - sbH - sbInset),
     w: sbW,
     h: sbH,
   };
@@ -171,37 +176,80 @@ export function computeFitsCanvasHudLayout(
   };
 }
 
-/** Compute a clean 1-2-5 physical scalebar length and pixel span clamped to the scalebar box. */
+/**
+ * Evaluate the normalized LUT lookup coordinate for a linear colorbar position
+ * `frac` in [0, 1] spanning `[vLo, vHi]` under the active stretch context.
+ */
+export function sampleColorbarStretchFraction(
+  stretchCtx: StretchContext | null,
+  vLo: number,
+  vHi: number,
+  frac: number,
+): number {
+  const clampedFrac = Math.max(0, Math.min(1, frac));
+  if (!stretchCtx || !Number.isFinite(vLo) || !Number.isFinite(vHi) || vHi <= vLo) {
+    return clampedFrac;
+  }
+  const val = vLo + clampedFrac * (vHi - vLo);
+  return Math.max(0, Math.min(1, evalStretchValue(stretchCtx, val)));
+}
+
+/**
+ * Compute a clean 1-2-5 physical scalebar length whose exact pixel span
+ * fits within `[18, maxBarPx]` without ever distorting the pixel-to-kpc ratio.
+ */
 export function computeNicePhysicalScalebar(
   halfExtentKpc: number,
   mapWidthPx: number,
   maxBarPx: number,
 ): PhysicalScalebarMetrics | null {
-  if (!Number.isFinite(halfExtentKpc) || halfExtentKpc <= 0 || mapWidthPx <= 0 || maxBarPx < 16) {
+  const minBarPx = 18;
+  if (
+    !Number.isFinite(halfExtentKpc) ||
+    halfExtentKpc <= 0 ||
+    !Number.isFinite(mapWidthPx) ||
+    mapWidthPx <= 0 ||
+    !Number.isFinite(maxBarPx) ||
+    maxBarPx < minBarPx
+  ) {
     return null;
   }
   const fovKpc = 2 * halfExtentKpc;
-  const targetFrac = Math.min(0.24, maxBarPx / Math.max(1, mapWidthPx));
+  const targetFrac = Math.min(0.24, maxBarPx / mapWidthPx);
   const targetKpc = fovKpc * targetFrac;
-  const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1e-6, targetKpc))));
-  const norm = targetKpc / mag;
-  let niceKpc = norm >= 5 ? 5 * mag : norm >= 2 ? 2 * mag : mag;
-  let barPx = (niceKpc / fovKpc) * mapWidthPx;
-  if (barPx > maxBarPx) {
-    niceKpc = norm >= 5 ? 2 * mag : norm >= 2 ? mag : 0.5 * mag;
-    barPx = (niceKpc / fovKpc) * mapWidthPx;
+  const baseExp = Math.floor(Math.log10(Math.max(1e-12, targetKpc)));
+
+  let best: { kpc: number; px: number; dist: number } | null = null;
+  for (let exp = baseExp - 2; exp <= baseExp + 2; exp++) {
+    const decade = Math.pow(10, exp);
+    for (const mult of [1, 2, 5]) {
+      const kpc = mult * decade;
+      const px = (kpc / fovKpc) * mapWidthPx;
+      if (px < minBarPx || px > maxBarPx) continue;
+      const dist = Math.abs(Math.log(kpc / targetKpc));
+      if (
+        !best ||
+        dist < best.dist - 1e-9 ||
+        (Math.abs(dist - best.dist) <= 1e-9 && kpc <= targetKpc && best.kpc > targetKpc)
+      ) {
+        best = { kpc, px, dist };
+      }
+    }
   }
-  barPx = Math.max(18, Math.min(maxBarPx, barPx));
+  if (!best) return null;
+
+  const niceKpc = best.kpc;
+  const barPx = best.px;
 
   let label: string;
   if (niceKpc >= 1000) {
     const mpc = niceKpc / 1000;
-    label = `${mpc >= 10 ? mpc.toFixed(0) : mpc.toFixed(1)} Mpc`;
+    label = `${mpc >= 10 ? mpc.toFixed(0) : Number(mpc.toFixed(1))} Mpc`;
   } else if (niceKpc >= 1) {
     label = `${niceKpc >= 10 ? niceKpc.toFixed(0) : Number(niceKpc.toFixed(1))} kpc`;
   } else {
     const pc = niceKpc * 1000;
-    label = `${pc >= 10 ? pc.toFixed(0) : pc.toFixed(1)} pc`;
+    label = `${pc >= 10 ? pc.toFixed(0) : Number(pc.toFixed(1))} pc`;
   }
 
   return { valueKpc: niceKpc, label, barPx };
@@ -703,6 +751,7 @@ export class FitsWorkspace {
     canvas: HTMLCanvasElement;
     stretchLo: number;
     stretchHi: number;
+    stretchCtx: StretchContext;
   } | null = null;
 
   constructor(opts: FitsWorkspaceOptions = {}) {
@@ -1968,6 +2017,7 @@ export class FitsWorkspace {
     vHi: number,
     unit: string,
     isLight: boolean,
+    stretchCtx: StretchContext | null,
   ): void {
     const { colorbarBarRect, colorbarGroupRect, compact } = layout;
     const { x: cbX, y: cbY, w: cbW, h: cbH } = colorbarBarRect;
@@ -1976,7 +2026,8 @@ export class FitsWorkspace {
     const table = lut(cmapName);
     ctx.save();
     for (let i = 0; i < cbH; i++) {
-      const u = 1 - i / Math.max(1, cbH - 1);
+      const frac = 1 - i / Math.max(1, cbH - 1);
+      const u = sampleColorbarStretchFraction(stretchCtx, vLo, vHi, frac);
       const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
       ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
       ctx.fillRect(cbX, cbY + i, cbW, 1);
@@ -2029,16 +2080,17 @@ export class FitsWorkspace {
   ): void {
     if (typeof ctx.fillText !== 'function' || typeof ctx.measureText !== 'function') return;
     const { scalebarRect, mapRect, compact } = layout;
+    const padX = 7;
+    if (scalebarRect.h < 18 || scalebarRect.w < padX * 2 + 18) return;
     const metrics = computeNicePhysicalScalebar(
       desc.halfExtentKpc,
       mapRect.w,
-      Math.max(20, scalebarRect.w - 14),
+      scalebarRect.w - padX * 2,
     );
     if (!metrics) return;
 
     ctx.save();
     ctx.font = `600 ${compact ? 8.5 : 9.5}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-    const padX = 7;
     const contentW = Math.max(metrics.barPx, ctx.measureText(metrics.label).width);
     const boxW = Math.min(scalebarRect.w, Math.ceil(contentW) + padX * 2);
     const boxH = scalebarRect.h;
@@ -2057,18 +2109,18 @@ export class FitsWorkspace {
     ctx.fill();
     ctx.stroke();
 
-    const clampedBarPx = Math.min(metrics.barPx, Math.max(16, boxW - padX * 2));
+    const barPx = metrics.barPx;
     const barX0 = bx + padX;
     const barY = by + boxH - 5.5;
     ctx.strokeStyle = isLight ? '#171717' : '#f2cf80';
     ctx.lineWidth = 1.8;
     ctx.beginPath();
     ctx.moveTo(barX0, barY);
-    ctx.lineTo(barX0 + clampedBarPx, barY);
+    ctx.lineTo(barX0 + barPx, barY);
     ctx.moveTo(barX0, barY - 2.5);
     ctx.lineTo(barX0, barY + 2.5);
-    ctx.moveTo(barX0 + clampedBarPx, barY - 2.5);
-    ctx.lineTo(barX0 + clampedBarPx, barY + 2.5);
+    ctx.moveTo(barX0 + barPx, barY - 2.5);
+    ctx.lineTo(barX0 + barPx, barY + 2.5);
     ctx.stroke();
 
     ctx.fillStyle = isLight ? '#171717' : '#ececec';
@@ -2320,6 +2372,7 @@ export class FitsWorkspace {
             canvas: nextCanvas,
             stretchLo: sctx.lo,
             stretchHi: sctx.hi,
+            stretchCtx: sctx,
           };
         }
       }
@@ -2338,7 +2391,8 @@ export class FitsWorkspace {
 
       const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
       const cbHi = this.rasterCache?.map === desc ? this.rasterCache.stretchHi : 1;
-      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight);
+      const cbStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
+      this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch);
       this.drawCanvasScalebar(ctx, hudLayout, desc, isLight);
       this.drawCanvasProvenanceBadge(ctx, hudLayout, this.getProvenanceBadgeText(desc), isLight);
     } finally {

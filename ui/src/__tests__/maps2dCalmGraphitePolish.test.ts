@@ -5,8 +5,13 @@ import { resolve } from 'node:path';
 import {
   computeFitsCanvasHudLayout,
   computeNicePhysicalScalebar,
+  sampleColorbarStretchFraction,
   type FitsCanvasRect,
 } from '../components/FitsWorkspace';
+import {
+  evalStretchValue,
+  prepareStretchContext,
+} from '../components/Observatory2DInspector';
 
 const UI_ROOT = process.cwd();
 
@@ -197,6 +202,53 @@ describe('Wave 97D: 2D Maps Calm Graphite Polish & Colorbar/Scalebar Contrast', 
     assert.ok(ism !== null && ism.label.endsWith(' pc') && ism.barPx <= 120);
 
     assert.equal(computeNicePhysicalScalebar(0, 420, 120), null);
+
+    // Exact pixel-to-kpc consistency on narrow maps (never independently clamp barPx)
+    const narrow = computeNicePhysicalScalebar(150, 55, 40);
+    assert.ok(narrow !== null, '55px map with 40px budget should pick 100 kpc (~18.3px)');
+    assert.ok(
+      Math.abs(narrow.barPx - (narrow.valueKpc / 300) * 55) < 1e-9,
+      `narrow scalebar barPx (${narrow.barPx}) must match exact physical span`,
+    );
+    assert.ok(narrow.barPx >= 18 && narrow.barPx <= 40);
+
+    // Omit scalebar instead of drawing an inaccurate bar when no 1-2-5 step fits
+    assert.equal(computeNicePhysicalScalebar(150, 40, 17), null);
+  });
+
+  it('preserves full source aspect ratio for extreme FITS maps and samples active stretch on colorbar', () => {
+    const wide = computeFitsCanvasHudLayout(1280, 720, 8);
+    assert.ok(
+      Math.abs(wide.mapRect.w / wide.mapRect.h - 8) < 0.1,
+      `8:1 map aspect ratio must be preserved, got ${wide.mapRect.w}/${wide.mapRect.h}`,
+    );
+    assert.equal(rectsOverlap(wide.provenanceRect, wide.mapRect), false);
+    assert.equal(rectsOverlap(wide.colorbarGroupRect, wide.mapRect), false);
+
+    const tall = computeFitsCanvasHudLayout(1280, 720, 0.125);
+    assert.ok(
+      Math.abs(tall.mapRect.w / tall.mapRect.h - 0.125) < 0.01,
+      `1:8 map aspect ratio must be preserved, got ${tall.mapRect.w}/${tall.mapRect.h}`,
+    );
+    assert.equal(rectsOverlap(tall.provenanceRect, tall.mapRect), false);
+    assert.equal(rectsOverlap(tall.colorbarGroupRect, tall.mapRect), false);
+
+    // Colorbar stretch sampling must match evalStretchValue for log/sqrt/contrast+bias
+    const values = [0, 10, 25, 50, 100];
+    const logCtx = prepareStretchContext(values, 0, 100, 'log', false, false, 1.0, 0.5);
+    const logMid = sampleColorbarStretchFraction(logCtx, 0, 100, 0.5);
+    assert.ok(
+      Math.abs(logMid - evalStretchValue(logCtx, 50)) < 1e-12,
+      'log colorbar midpoint must match evalStretchValue at (vLo + vHi) / 2',
+    );
+    assert.ok(logMid > 0.8, `log stretch midpoint should be > 0.8, got ${logMid}`);
+
+    const biasedCtx = prepareStretchContext(values, 0, 100, 'linear', false, false, 1.8, 0.35);
+    const biasedMid = sampleColorbarStretchFraction(biasedCtx, 0, 100, 0.5);
+    assert.ok(
+      Math.abs(biasedMid - evalStretchValue(biasedCtx, 50)) < 1e-12,
+      'contrast/bias colorbar midpoint must match evalStretchValue',
+    );
   });
 
   it('enforces zero raw title=, zero dot separators, zero emojis, and WCAG 2.2 AA (>= 4.5:1) contrast', () => {
