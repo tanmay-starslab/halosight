@@ -407,7 +407,7 @@ export class OutflowsLabModal {
           <div class="of-header-left">
             <span class="of-header-icon">${iconSvg('shockwave', 15)}</span>
             <h2 id="cgs-outflows-lab-title" class="of-title">Galactic Outflows &amp; Winds Lab</h2>
-            <span class="of-status mono" data-slot="of-status">Ready</span>
+            <span class="of-status mono" data-slot="of-status" role="status" aria-live="polite">Ready</span>
           </div>
 
           <div class="of-header-controls">

@@ -92,6 +92,7 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
 
   it('preserves :focus-visible outlines on Scaling Explorer and Universal Importer inputs in studio.css', () => {
     const css = uiSrc('styles/studio.css');
+    const uimpCss = uiSrc('styles/universal-importer-modal.css');
     assert.ok(
       css.includes('.se-axis-select:focus:not(:focus-visible) {\n  outline: none;\n}'),
       '.se-axis-select must only suppress outline for :focus:not(:focus-visible)',
@@ -101,13 +102,13 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
       '.se-axis-select must restore :focus-visible outline',
     );
     assert.ok(
-      css.includes(
+      uimpCss.includes(
         '.uimp-select:focus:not(:focus-visible),\n.uimp-num-input:focus:not(:focus-visible) {\n  outline: none;\n}',
       ),
       '.uimp-select and .uimp-num-input must only suppress outline for :focus:not(:focus-visible)',
     );
     assert.ok(
-      css.includes(
+      uimpCss.includes(
         '.uimp-select:focus-visible,\n.uimp-num-input:focus-visible {\n  outline: 2px solid var(--focus-ring);',
       ),
       '.uimp-select and .uimp-num-input must restore :focus-visible outline',

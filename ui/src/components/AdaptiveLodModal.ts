@@ -886,7 +886,7 @@ export class AdaptiveLodModal {
               <span>Frustum streaming initializing…</span>
             </div>
             <div class="svo-toggle-row">
-              <span class="svo-panel-meta" data-slot="status-text">Ready</span>
+              <span class="svo-panel-meta" data-slot="status-text" role="status" aria-live="polite">Ready</span>
               <button type="button" class="svo-btn svo-btn-primary" data-action="stream-bricks">
                 ${iconSvg('refresh', 13)}
                 <span>Stream Frustum Bricks</span>

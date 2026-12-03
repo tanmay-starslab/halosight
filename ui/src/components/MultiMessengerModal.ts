@@ -14,6 +14,7 @@ import {
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type ProjectionMapId =
   | 'xray_soft'
   | 'xray_hard'
@@ -260,6 +261,7 @@ export class MultiMessengerModal {
   private ro: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
+      consumeEscapeEvent(e);
       if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
       e.preventDefault();
       e.stopPropagation();
@@ -401,7 +403,7 @@ export class MultiMessengerModal {
           <div class="mm-header-left">
             <span class="mm-header-icon">${iconSvg('explainer', 15)}</span>
             <h2 id="cgs-mm-studio-title" class="mm-title">Multi-Messenger &amp; X-Ray Studio</h2>
-            <span class="mm-status mono" data-slot="mm-status">Ready</span>
+            <span class="mm-status mono" data-slot="mm-status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="mm-header-controls">
             <select class="mm-source-select" data-slot="mm-source" aria-label="Snapshot or demo halo">

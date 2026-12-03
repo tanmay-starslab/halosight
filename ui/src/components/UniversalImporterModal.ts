@@ -1,3 +1,4 @@
+import '../styles/universal-importer-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
@@ -446,7 +447,7 @@ export class UniversalImporterModal {
               <span class="uimp-drop-text">Drop file or click to browse (.tipsy, info_*.txt, .enzo, .ecsv, .csv, .tsv, .json)</span>
             </div>
             <div class="uimp-path-wrap">
-              <input type="text" class="uimp-path-input" data-slot="path-input" placeholder="/path/to/snapshot or info_00042.txt or halo.tipsy" spellcheck="false" autocomplete="off" />
+              <input type="text" class="uimp-path-input" data-slot="path-input" aria-label="Local snapshot or parameter file path" placeholder="/path/to/snapshot or info_00042.txt or halo.tipsy" spellcheck="false" autocomplete="off" />
               <button type="button" class="uimp-btn uimp-btn-secondary" data-action="inspect-path">Inspect Path</button>
             </div>
           </div>
@@ -564,7 +565,7 @@ export class UniversalImporterModal {
         </div>
 
         <div class="uimp-footer">
-          <div class="uimp-status" data-slot="status">Ready to inspect multi-code simulation snapshots.</div>
+          <div class="uimp-status" data-slot="status" role="status" aria-live="polite">Ready to inspect multi-code simulation snapshots.</div>
           <div class="uimp-footer-actions">
             <button type="button" class="uimp-btn uimp-btn-secondary" data-action="reset-map">Reset Auto-Map</button>
             <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D Studio</button>

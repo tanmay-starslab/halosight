@@ -345,7 +345,7 @@ export class MhdTopologyModal {
             <span class="mhd-header-icon">${iconSvg('mhd-field', 17)}</span>
             <div class="mhd-title-block">
               <h2 id="mhd-modal-title" class="mhd-title">3D MHD Topology, LIC &amp; Faraday RM Synthesis Studio</h2>
-              <span class="mhd-status" data-mhd-status>Ready</span>
+              <span class="mhd-status" data-mhd-status role="status" aria-live="polite">Ready</span>
             </div>
           </div>
           <div class="mhd-header-controls">

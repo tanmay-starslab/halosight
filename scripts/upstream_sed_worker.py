@@ -506,13 +506,78 @@ def _load_delimited_table(path: Path) -> Tuple[str, List[Dict[str, Any]], str]:
     return data_kind, points, source_format
 
 
+def _validate_confined_path(
+    raw_path: str, allowed_roots: Optional[Sequence[str]] = None
+) -> Path:
+    """Defense-in-depth path confinement against allowed_roots or CGS_DATA_ROOTS."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("Missing required 'path' field")
+    trimmed = raw_path.strip()
+    if "\x00" in trimmed:
+        raise ValueError("Invalid path: contains NUL byte")
+    if trimmed.startswith("-"):
+        raise ValueError("Invalid path: leading '-' is not permitted")
+    expanded = os.path.expanduser(trimmed)
+    if ".." in Path(expanded).parts:
+        raise ValueError("Path traversal ('..') is not permitted")
+
+    p = Path(expanded)
+    if not p.is_file():
+        raise FileNotFoundError(f"File '{p.name}' does not exist")
+    canonical = p.resolve(strict=True)
+
+    roots: List[Path] = []
+    confinement_requested = False
+    if allowed_roots is not None:
+        confinement_requested = True
+        for r in allowed_roots:
+            try:
+                rc = Path(os.path.expanduser(str(r))).resolve(strict=True)
+                if rc.is_dir():
+                    roots.append(rc)
+            except OSError:
+                continue
+    else:
+        env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
+        if env_roots:
+            confinement_requested = True
+            for r in env_roots.split(os.pathsep):
+                r = r.strip()
+                if not r:
+                    continue
+                try:
+                    rc = Path(os.path.expanduser(r)).resolve(strict=True)
+                    if rc.is_dir():
+                        roots.append(rc)
+                except OSError:
+                    continue
+
+    if confinement_requested and not roots:
+        raise ValueError("No valid allowed data roots configured")
+
+    if roots:
+        inside = False
+        for root in roots:
+            try:
+                canonical.relative_to(root)
+                inside = True
+                break
+            except ValueError:
+                continue
+        if not inside:
+            raise ValueError(f"Photometry path '{p.name}' is outside allowed data roots")
+
+    return canonical
+
+
 def handle_load_photometry(payload: Dict[str, Any]) -> Dict[str, Any]:
     raw_path = str(payload.get("path", "")).strip()
     if not raw_path:
         raise ValueError("Missing required 'path' field")
-    path = Path(raw_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"File '{path.name}' does not exist")
+    allowed_roots = payload.get("allowed_roots")
+    if allowed_roots is not None and not isinstance(allowed_roots, list):
+        raise ValueError("'allowed_roots' must be a list of directory paths")
+    path = _validate_confined_path(raw_path, allowed_roots=allowed_roots)
 
     ext = path.suffix.lower()
     if ext in (".fits", ".fit"):

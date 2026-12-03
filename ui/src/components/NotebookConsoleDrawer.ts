@@ -1,4 +1,6 @@
+import '../styles/notebook-console-drawer.css';
 import { API_BASE } from '../api/client';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -233,6 +235,8 @@ export class NotebookConsoleDrawer {
     return this.openState;
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   open(snippetId?: string): void {
     const wasOpen = this.openState;
     if (!wasOpen) {
@@ -243,6 +247,9 @@ export class NotebookConsoleDrawer {
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate({
+      focusFirst: false,
+    });
     this.syncContextBadge();
     if (!wasOpen) {
       uisfx.play('popover-open');
@@ -255,6 +262,7 @@ export class NotebookConsoleDrawer {
 
   close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
     this.el.hidden = true;

@@ -701,7 +701,7 @@ export class MergerHistoryModal {
           <select class="mh-cached-select mono" data-slot="mh-cached-select" aria-label="Cached TNG SubLink mpb.hdf5">
             <option value="">Cached TNG Trees (0)</option>
           </select>
-          <span class="mh-loader-status mono" data-slot="mh-loader-status"></span>
+          <span class="mh-loader-status mono" data-slot="mh-loader-status" role="status" aria-live="polite"></span>
         </div>
 
         <div class="mh-milestones" data-slot="mh-milestones"></div>

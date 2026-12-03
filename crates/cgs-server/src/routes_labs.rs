@@ -25,7 +25,10 @@ use axum::{
 };
 
 /// Mount all astrophysical Science Lab, catalog, archive, and multi-messenger API routes.
-pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
+pub fn mount_science_lab_routes(
+    router: Router<AppState>,
+    fits_2d_export_sem: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Router<AppState> {
     router
         // Galaxy Properties, Morphology & Environment
         .route(
@@ -871,15 +874,17 @@ pub fn mount_science_lab_routes(router: Router<AppState>) -> Router<AppState> {
             post(pdr_astrochem_api::pdr_export_handler),
         )
         // Wave 65A: Pure-Rust Standard FITS 4.0 WCS 2D/3D Exporter (DS9 / CARTA / Astropy)
-        // Bounded 64 MiB body limit with pre-body concurrency gate so at most 2 requests buffer bodies.
+        // Bounded 256 MiB body limit guarded by a pre-body 2-slot concurrency middleware (AUDIT53B-05)
+        // so concurrent 4096x4096 JSON uploads cannot spike RSS before semaphore admission.
         .route(
             "/api/export/fits-2d",
             post(fits_export_api::export_fits_2d_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(
                     fits_export_api::MAX_FITS_2D_BODY_BYTES,
                 ))
-                .layer(axum::middleware::from_fn(
-                    fits_export_api::limit_fits_2d_concurrency,
+                .layer(axum::middleware::from_fn_with_state(
+                    fits_2d_export_sem,
+                    fits_export_api::fits_2d_concurrency_guard_middleware,
                 )),
         )
         .route(

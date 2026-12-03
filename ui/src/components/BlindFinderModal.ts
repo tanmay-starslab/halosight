@@ -22,6 +22,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type BlindFinderTabId = 'continuum' | 'ranker' | 'deblend' | 'export';
 export type BlindFinderPresetId =
   | 'cos_ovi_civ'
@@ -749,6 +750,20 @@ function ensureStyles(): void {
 }
 
 export class BlindFinderModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
@@ -810,9 +825,11 @@ export class BlindFinderModal {
     } else {
       this.renderMain();
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this.requestAbortCtrl?.abort();
     this.requestAbortCtrl = null;
     this.requestSeq++;
@@ -2328,6 +2345,7 @@ export class BlindFinderModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

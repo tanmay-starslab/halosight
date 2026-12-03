@@ -33,7 +33,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
 
 const MAX_JOBS_RETURNED: usize = 256;
-const MAX_SUBMITTED_JOBS: usize = 1024;
 const MAX_PARTITIONS_RETURNED: usize = 64;
 const MAX_EXTRA_ARGS: usize = 16;
 const MAX_EXTRA_ARG_LEN: usize = 128;
@@ -298,95 +297,55 @@ fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     None
 }
 
-const MAX_SLURM_CMD_STDOUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SLURM_CMD_STDERR_BYTES: usize = 1024 * 1024;
-
-async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
-    pipe: Option<R>,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, bool), String> {
-    use tokio::io::AsyncReadExt;
-
-    let Some(reader) = pipe else {
-        return Ok((Vec::new(), false));
-    };
-    let mut buf = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    reader
-        .take(limit)
-        .read_to_end(&mut buf)
-        .await
-        .map_err(|e| format!("Failed reading subprocess pipe: {e}"))?;
-    let exceeded = buf.len() > max_bytes;
-    if exceeded {
-        buf.truncate(max_bytes);
-    }
-    Ok((buf, exceeded))
-}
+/// Maximum stdout bytes buffered from a Slurm CLI query (`squeue`/`sinfo`/`sacct`/`sbatch`).
+pub const MAX_SLURM_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum stderr bytes buffered from a Slurm CLI query.
+pub const MAX_SLURM_STDERR_BYTES: usize = 256 * 1024;
+/// Maximum submitted job metadata records retained in memory and on disk (FIFO eviction).
+pub const MAX_SUBMITTED_SLURM_JOBS: usize = 256;
 
 async fn run_argv_command(
     program: PathBuf,
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
-    let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to execute {}: {e}", program.display()))?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let run_fut = async {
-        let (stdout_res, stderr_res) = tokio::join!(
-            read_pipe_bounded(stdout_pipe, MAX_SLURM_CMD_STDOUT_BYTES),
-            read_pipe_bounded(stderr_pipe, MAX_SLURM_CMD_STDERR_BYTES),
-        );
-        let (stdout_buf, stdout_exceeded) = stdout_res?;
-        let (stderr_buf, stderr_exceeded) = stderr_res?;
-        if stdout_exceeded || stderr_exceeded {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(format!(
-                "{} output exceeded bounded memory cap ({MAX_SLURM_CMD_STDOUT_BYTES} bytes stdout / {MAX_SLURM_CMD_STDERR_BYTES} bytes stderr)",
-                program.display()
-            ));
+    let output = crate::pyneb_toolkit_api::run_bounded_command(
+        &program,
+        args,
+        timeout,
+        MAX_SLURM_STDOUT_BYTES,
+        MAX_SLURM_STDERR_BYTES,
+    )
+    .await
+    .map_err(|err| match err {
+        crate::pyneb_toolkit_api::BoundedCommandError::Timeout => {
+            format!("{} timed out after {}s", program.display(), timeout.as_secs())
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("Failed waiting on {}: {e}", program.display()))?;
-        Ok((status, stdout_buf, stderr_buf))
-    };
-
-    let (status, stdout_buf, stderr_buf) = match tokio::time::timeout(timeout, run_fut).await {
-        Ok(res) => res?,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(format!(
-                "{} timed out after {}s",
-                program.display(),
-                timeout.as_secs()
-            ));
+        crate::pyneb_toolkit_api::BoundedCommandError::Spawn(e) => {
+            format!("Failed to execute {}: {e}", program.display())
         }
-    };
+        crate::pyneb_toolkit_api::BoundedCommandError::Io(e) => {
+            format!("I/O error executing {}: {e}", program.display())
+        }
+    })?;
 
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+    if output.stdout_truncated {
+        return Err(format!(
+            "{} output exceeded bounded memory cap ({MAX_SLURM_STDOUT_BYTES} bytes stdout / {MAX_SLURM_STDERR_BYTES} bytes stderr)",
+            program.display()
+        ));
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() {
-            format!("exit status {status}")
+            format!("exit status {}", output.status)
         } else {
             stderr
         };
         return Err(detail);
     }
-    Ok(String::from_utf8_lossy(&stdout_buf).to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 impl SlurmBackend for SystemSlurmBackend {
@@ -500,6 +459,7 @@ impl SlurmBackend for SystemSlurmBackend {
 pub struct SlurmClusterState {
     pub jobs_dir: PathBuf,
     pub submitted_jobs: Arc<RwLock<HashMap<String, SubmittedJobRecord>>>,
+    pub submitted_order: Arc<RwLock<std::collections::VecDeque<String>>>,
     pub backend: Arc<dyn SlurmBackend>,
 }
 
@@ -512,7 +472,60 @@ impl SlurmClusterState {
         Self {
             jobs_dir,
             submitted_jobs: Arc::new(RwLock::new(HashMap::new())),
+            submitted_order: Arc::new(RwLock::new(std::collections::VecDeque::new())),
             backend,
+        }
+    }
+
+    /// Look up a single submitted job record without cloning the entire map.
+    pub fn get_submitted_job(&self, job_id: &str) -> Option<SubmittedJobRecord> {
+        self.submitted_jobs
+            .read()
+            .ok()
+            .and_then(|g| g.get(job_id).cloned())
+    }
+
+    /// Insert a submitted job record with bounded FIFO eviction (`MAX_SUBMITTED_SLURM_JOBS`)
+    /// and best-effort pruning of evicted `.meta.json` and `.sbatch` files inside `jobs_dir`.
+    pub fn record_submitted_job(&self, record: SubmittedJobRecord) {
+        let job_id = record.job_id.clone();
+        let mut evicted: Vec<(String, Option<SubmittedJobRecord>)> = Vec::new();
+
+        if let (Ok(mut map), Ok(mut order)) =
+            (self.submitted_jobs.write(), self.submitted_order.write())
+        {
+            if map.insert(job_id.clone(), record).is_some() {
+                if let Some(pos) = order.iter().position(|id| id == &job_id) {
+                    order.remove(pos);
+                }
+            }
+            order.push_back(job_id);
+            while order.len() > MAX_SUBMITTED_SLURM_JOBS {
+                if let Some(old_id) = order.pop_front() {
+                    let old_rec = map.remove(&old_id);
+                    evicted.push((old_id, old_rec));
+                }
+            }
+        }
+
+        if !evicted.is_empty() {
+            if let Ok(jobs_dir_canon) = std::fs::canonicalize(&self.jobs_dir) {
+                for (old_id, old_rec) in evicted {
+                    let meta_path = self.jobs_dir.join(format!("{old_id}.meta.json"));
+                    if let Ok(meta_canon) = std::fs::canonicalize(&meta_path) {
+                        if meta_canon.starts_with(&jobs_dir_canon) {
+                            let _ = std::fs::remove_file(&meta_canon);
+                        }
+                    }
+                    if let Some(rec) = old_rec {
+                        if let Ok(script_canon) = std::fs::canonicalize(&rec.script_path) {
+                            if script_canon.starts_with(&jobs_dir_canon) {
+                                let _ = std::fs::remove_file(&script_canon);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1677,9 +1690,9 @@ pub fn validate_job_id(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn find_job_log_files(
+fn find_job_log_files_for_record(
     job_id: &str,
-    known_logs: &HashMap<String, SubmittedJobRecord>,
+    known_record: Option<&SubmittedJobRecord>,
     jobs_dir: &Path,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
     let mut allowed = security::allowed_data_roots(Some(jobs_dir), true);
@@ -1689,7 +1702,7 @@ fn find_job_log_files(
         }
     }
 
-    if let Some(rec) = known_logs.get(job_id) {
+    if let Some(rec) = known_record {
         let out = rec
             .log_path
             .exists()
@@ -2284,24 +2297,7 @@ async fn dispatch_sbatch_spec_with_options(
         submitted_at_ms: now_ms,
     };
 
-    match cluster.submitted_jobs.write() {
-        Ok(mut guard) => {
-            guard.insert(job_id.clone(), record.clone());
-            if guard.len() > MAX_SUBMITTED_JOBS {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, rec)| rec.submitted_at_ms)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
-            }
-        }
-        Err(_) => {
-            tracing::warn!("SlurmClusterState.submitted_jobs lock poisoned while recording job {job_id}");
-        }
-    }
-
+    cluster.record_submitted_job(record.clone());
     if let Ok(meta_json) = serde_json::to_vec_pretty(&record) {
         let meta_jobs_dir = cluster.jobs_dir.clone();
         let meta_job_id = job_id.clone();
@@ -2400,37 +2396,35 @@ pub async fn query_slurm_job_live_status(
     let mut queue_job: Option<SlurmJobInfo> = None;
     let mut squeue_succeeded = false;
 
-    // Clone only the single matching SubmittedJobRecord instead of cloning the entire map.
-    let mut known = HashMap::with_capacity(1);
-    if let Ok(guard) = cluster.submitted_jobs.read() {
-        if let Some(rec) = guard.get(job_id) {
-            known.insert(job_id.to_string(), rec.clone());
-        }
-    }
-
-    let script_path = known
-        .get(job_id)
+    let known_record = cluster.get_submitted_job(job_id);
+    let script_path = known_record
+        .as_ref()
         .map(|r| r.script_path.to_string_lossy().to_string());
 
     if binaries.squeue {
         match cluster.backend.query_squeue().await {
             Ok(out) => {
                 squeue_succeeded = true;
-                let jobs = parse_squeue_pipe_output(&out, &known, &cluster.jobs_dir);
-                queue_job = jobs.into_iter().find(|j| j.job_id == job_id);
+                if let Ok(known) = cluster.submitted_jobs.read() {
+                    let jobs = parse_squeue_pipe_output(&out, &known, &cluster.jobs_dir);
+                    queue_job = jobs.into_iter().find(|j| j.job_id == job_id);
+                }
             }
             Err(e) => warnings.push(format!("squeue query failed: {e}")),
         }
     }
 
-    let known_for_logs = known.clone();
+    let known_record_for_logs = known_record.clone();
     let jobs_dir_for_logs = cluster.jobs_dir.clone();
     let job_id_owned = job_id.to_string();
     let (stdout_path, stderr_path, stdout_tail, stderr_tail) =
         tokio::task::spawn_blocking(move || {
-            let (out_p, err_p) =
-                find_job_log_files(&job_id_owned, &known_for_logs, &jobs_dir_for_logs)
-                    .unwrap_or((None, None));
+            let (out_p, err_p) = find_job_log_files_for_record(
+                &job_id_owned,
+                known_record_for_logs.as_ref(),
+                &jobs_dir_for_logs,
+            )
+            .unwrap_or((None, None));
             let out_tail = out_p
                 .as_deref()
                 .and_then(|p| read_bounded_tail(p, 40, 8 * 1024).ok())
@@ -2621,22 +2615,13 @@ pub async fn job_logs_handler(
         .unwrap_or(DEFAULT_LOG_MAX_BYTES)
         .clamp(1024, MAX_LOG_MAX_BYTES);
 
-    let known_record = state
-        .slurm_cluster
-        .submitted_jobs
-        .read()
-        .ok()
-        .and_then(|g| g.get(&job_id).cloned());
+    let known_record = state.slurm_cluster.get_submitted_job(&job_id);
     let jobs_dir = state.slurm_cluster.jobs_dir.clone();
     let job_id_for_io = job_id.clone();
 
     let io_res = tokio::task::spawn_blocking(move || {
-        let mut single_known = HashMap::new();
-        if let Some(rec) = known_record {
-            single_known.insert(job_id_for_io.clone(), rec);
-        }
         let (stdout_path, stderr_path) =
-            find_job_log_files(&job_id_for_io, &single_known, &jobs_dir)
+            find_job_log_files_for_record(&job_id_for_io, known_record.as_ref(), &jobs_dir)
                 .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
         if stdout_path.is_none() && stderr_path.is_none() {
@@ -2818,6 +2803,50 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!(std::fs::read_to_string(&p1).unwrap(), "script-a");
         assert_eq!(std::fs::read_to_string(&p2).unwrap(), "script-b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit53b06_submitted_jobs_fifo_eviction_caps_map_and_prunes_disk_files() {
+        let dir = crate::test_temp::unique_test_dir("cgs-slurm-evict");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cluster = SlurmClusterState::new(dir.clone());
+
+        let total = MAX_SUBMITTED_SLURM_JOBS + 5;
+        for i in 0..total {
+            let job_id = format!("job{i}");
+            let script_path = dir.join(format!("{job_id}.sbatch"));
+            let meta_path = dir.join(format!("{job_id}.meta.json"));
+            std::fs::write(&script_path, "#!/bin/bash\necho hi\n").unwrap();
+            let rec = SubmittedJobRecord {
+                job_id: job_id.clone(),
+                job_name: format!("test-{i}"),
+                toolkit: "cloudy".to_string(),
+                script_path,
+                log_path: dir.join(format!("{job_id}.out")),
+                err_path: dir.join(format!("{job_id}.err")),
+                submitted_at_ms: i as u64,
+            };
+            std::fs::write(&meta_path, serde_json::to_vec(&rec).unwrap()).unwrap();
+            cluster.record_submitted_job(rec);
+        }
+
+        assert_eq!(
+            cluster.submitted_jobs.read().unwrap().len(),
+            MAX_SUBMITTED_SLURM_JOBS
+        );
+        // Oldest 5 entries evicted from memory AND pruned from disk
+        for i in 0..5 {
+            let old_id = format!("job{i}");
+            assert!(cluster.get_submitted_job(&old_id).is_none());
+            assert!(!dir.join(format!("{old_id}.meta.json")).exists());
+            assert!(!dir.join(format!("{old_id}.sbatch")).exists());
+        }
+        // Newest entry retained in memory and on disk
+        let newest = format!("job{}", total - 1);
+        assert!(cluster.get_submitted_job(&newest).is_some());
+        assert!(dir.join(format!("{newest}.sbatch")).exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3093,7 +3122,7 @@ mod tests {
             Duration::from_secs(5),
         )
         .await
-        .expect_err("stdout exceeding 4 MiB cap must be rejected");
+        .expect_err("stdout exceeding 2 MiB cap must be rejected");
         assert!(
             err.contains("bounded memory cap"),
             "expected bounded memory cap error, got: {err}"

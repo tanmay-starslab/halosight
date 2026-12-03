@@ -2962,6 +2962,7 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     }
     const LOCAL_ONLY_EXACT: &[&str] = &[
         "/api/health",
+        "/api/auth/embed-ticket",
         "/api/check-update",
         "/api/stats",
         "/api/telemetry",

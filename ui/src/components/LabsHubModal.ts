@@ -5,6 +5,7 @@ import {
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
 } from '../lib/backendProvenance';
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -1032,6 +1033,8 @@ export class LabsHubModal {
     );
   }
 
+  private focusTrap: ModalFocusTrap | null = null;
+
   open(): void {
     if (this.openState) {
       this.searchInput.focus();
@@ -1052,6 +1055,7 @@ export class LabsHubModal {
 
     this.openState = true;
     this.el.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     document.addEventListener('keydown', this.keydownHandler, true);
     uisfx.play('popover-open');
     requestAnimationFrame(() => {
@@ -1062,6 +1066,7 @@ export class LabsHubModal {
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     if (!this.openState) return;
+    this.focusTrap?.deactivate();
     this.openState = false;
     this.el.classList.remove('open');
     document.removeEventListener('keydown', this.keydownHandler, true);
@@ -1089,6 +1094,7 @@ export class LabsHubModal {
   }
 
   destroy(): void {
+    this.focusTrap?.destroy();
     this.close({ silent: true });
     this._unsubStore?.();
     this._unsubStore = null;

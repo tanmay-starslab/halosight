@@ -36,7 +36,7 @@ RUN cargo build --release --bin cgs-server --bin cgs
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-numpy python3-h5py \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 halosight \
     && useradd --system --uid 10001 --gid halosight --home-dir /app --shell /usr/sbin/nologin halosight
@@ -47,6 +47,7 @@ COPY --from=rust-builder /build/target/release/cgs-server /usr/local/bin/cgs-ser
 COPY --from=rust-builder /build/target/release/cgs /usr/local/bin/cgs
 COPY --from=ui-builder /build/ui/dist /app/ui/dist
 COPY portals/ /app/portals/
+COPY scripts/ /app/scripts/
 
 RUN mkdir -p /app/.cgs-cache \
     && chown -R halosight:halosight /app
@@ -54,6 +55,11 @@ RUN mkdir -p /app/.cgs-cache \
 ENV CGS_BIND="0.0.0.0:8790" \
     CGS_UI_DIR="/app/ui/dist" \
     CGS_PORTALS_DIR="/app/portals" \
+    CGS_SCRIPTS_DIR="/app/scripts" \
+    CGS_HDF5_BRIDGE="/app/scripts/hdf5_mmap_bridge.py" \
+    CGS_CATALOG_BRIDGE="/app/scripts/tng_catalog_bridge.py" \
+    CGS_TNG_SPECTRA_BRIDGE="/app/scripts/tng_spectra_bridge.py" \
+    CGS_PYTHON="/usr/bin/python3" \
     CGS_CACHE_DIR="/app/.cgs-cache" \
     RUST_LOG="info"
 
@@ -62,6 +68,6 @@ EXPOSE 8790
 USER halosight
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD if [ -n "${CGS_AUTH_TOKEN:-}" ]; then curl -fsS -H "Authorization: Bearer ${CGS_AUTH_TOKEN}" http://127.0.0.1:8790/api/health; else curl -fsS http://127.0.0.1:8790/api/health; fi || exit 1
+    CMD port="${CGS_BIND##*:}"; port="${port:-8790}"; if [ -n "${CGS_AUTH_TOKEN:-}" ]; then curl -fsS -H "Authorization: Bearer ${CGS_AUTH_TOKEN}" "http://127.0.0.1:${port}/api/health"; else curl -fsS "http://127.0.0.1:${port}/api/health"; fi || exit 1
 
 ENTRYPOINT ["/usr/local/bin/cgs-server"]

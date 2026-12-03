@@ -30,8 +30,10 @@ use std::sync::Arc;
 /// Maximum pixel count for direct 2D FITS exports (`4096 × 4096`).
 pub const MAX_DIRECT_FITS_2D_VALUES: usize = 4096 * 4096;
 
-/// Maximum HTTP body size for `POST /api/export/fits-2d` (64 MiB).
-pub const MAX_FITS_2D_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum HTTP body size for `POST /api/export/fits-2d` (256 MiB) so valid
+/// `4096 × 4096` JSON pixel arrays from `Observatory2DInspector` are accepted
+/// while [`deserialize_bounded_optional_f32_vec`] bounds decoded element count.
+pub const MAX_FITS_2D_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Streaming serde deserializer for `FitsExport2DRequest::values` that rejects
 /// arrays exceeding [`MAX_DIRECT_FITS_2D_VALUES`] before full allocation.
@@ -282,20 +284,14 @@ fn build_fits_response(fits_bytes: Vec<u8>, filename: &str, shape_header: &str) 
     (StatusCode::OK, headers, fits_bytes).into_response()
 }
 
-/// Bounded concurrency semaphore for direct 2D pixel-array FITS exports (up to 4096x4096).
-pub(crate) fn direct_fits_export_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
-    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
-}
-
-/// Pre-body concurrency gate for `POST /api/export/fits-2d`.
-/// Mounted outside `DefaultBodyLimit` so excess concurrent requests are rejected with
-/// `429 Too Many Requests` before buffering or deserializing large JSON payloads.
-pub async fn limit_fits_2d_concurrency(
-    req: axum::extract::Request,
+/// Route-scoped middleware that acquires a concurrency permit BEFORE Axum buffers up to 256 MiB
+/// of request body or deserializes `FitsExport2DRequest` JSON, preventing multi-gigabyte RSS spikes.
+pub async fn fits_2d_concurrency_guard_middleware(
+    State(sem): State<Arc<tokio::sync::Semaphore>>,
+    request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let permit = match Arc::clone(direct_fits_export_semaphore()).try_acquire_owned() {
+    let permit = match Arc::clone(&sem).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return (
@@ -307,9 +303,9 @@ pub async fn limit_fits_2d_concurrency(
                 .into_response();
         }
     };
-    let resp = next.run(req).await;
+    let response = next.run(request).await;
     drop(permit);
-    resp
+    response
 }
 
 /// `POST /api/export/fits-2d` — Render 2D projected map (or wrap inspected 2D map) as FITS 4.0 WCS.
@@ -1165,7 +1161,9 @@ mod tests {
 
     #[tokio::test]
     async fn direct_2d_fits_rejects_invalid_celestial_wcs_and_limits_concurrency() {
-        let app = test_router();
+        let tmp = crate::test_temp::unique_test_dir("cgs-fits-sem");
+        let state = AppState::new(&tmp, &tmp);
+        let app = crate::build_router(state.clone());
         let vals: Vec<f32> = vec![1.0; 16];
 
         // Partial RA/Dec must return 400
@@ -1239,11 +1237,12 @@ mod tests {
             .unwrap();
         assert_eq!(bad_ra.status(), StatusCode::BAD_REQUEST);
 
-        // Exhaust semaphore permits -> 429 TOO_MANY_REQUESTS
-        let sem = std::sync::Arc::clone(super::direct_fits_export_semaphore());
+        // Exhaust semaphore permits -> 429 TOO_MANY_REQUESTS BEFORE JSON body parsing
+        let sem = std::sync::Arc::clone(&state.fits_2d_export_sem);
         let p1 = sem.clone().try_acquire_owned().unwrap();
         let p2 = sem.clone().try_acquire_owned().unwrap();
         let throttled = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1263,20 +1262,23 @@ mod tests {
             .unwrap();
         assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        // Pre-body concurrency gate must also reject malformed JSON with 429 before
-        // Json<FitsExport2DRequest> runs.
-        let throttled_malformed = test_router()
+        // AUDIT53B-05: Even malformed JSON must be rejected with 429 (not 400) because the
+        // concurrency middleware acquires the permit BEFORE buffering/deserializing the body.
+        let throttled_before_parse = app
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/export/fits-2d")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{not valid json"))
+                    .body(Body::from("{not-valid-json"))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(throttled_malformed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            throttled_before_parse.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         drop(p1);
         drop(p2);
     }
@@ -1293,7 +1295,7 @@ mod tests {
             parsed_vals.values.as_deref(),
             Some(&[Some(1.0), None, Some(2.5), Some(3.0)][..])
         );
-        assert_eq!(super::MAX_FITS_2D_BODY_BYTES, 64 * 1024 * 1024);
+        assert_eq!(super::MAX_FITS_2D_BODY_BYTES, 256 * 1024 * 1024);
         assert_eq!(super::MAX_DIRECT_FITS_2D_VALUES, 4096 * 4096);
     }
 }

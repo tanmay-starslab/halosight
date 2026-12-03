@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type ObsCensorFlag = 'detection' | 'upper_limit' | 'lower_limit';
 export type AbsorberModelKind = 'single_phase_pie' | 'two_phase_pie_cie' | 'pure_cie';
 export type BayesianTabId = 'corner' | 'predictive' | 'evidence' | 'chains';
@@ -968,6 +969,20 @@ function kdeHeatColor(t: number, isLight: boolean, cvd: boolean): [number, numbe
 }
 
 export class BayesianAbsorberModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   readonly el: HTMLElement;
   private opts: BayesianAbsorberModalOptions;
   private openState = false;
@@ -1090,9 +1105,11 @@ export class BayesianAbsorberModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveCanvas());
     }
+      this._bindRovingTablists();
   }
 
   close(options?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -1113,7 +1130,7 @@ export class BayesianAbsorberModal {
             <div class="ba-title-group">
               <span class="ba-icon">${iconSvg('scatter', 14)}</span>
               <h2 class="ba-title">Bayesian Photoionization &amp; MCMC Absorber Lab</h2>
-              <span class="ba-status-pill" data-slot="status-pill">Ready (FG20 approx.)</span>
+              <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (FG20 approx.)</span>
             </div>
             <div class="ba-header-actions">
               <button type="button" class="ba-btn" data-action="export-latex" title="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
@@ -1607,13 +1624,13 @@ export class BayesianAbsorberModal {
         return `
           <tr data-row="${idx}">
             <td>
-              <select class="ba-select" data-col="ion">${ionOpts}</select>
+              <select class="ba-select" data-col="ion" aria-label="Ion species for constraint row ${idx + 1}">${ionOpts}</select>
             </td>
             <td>
-              <input type="number" step="0.05" min="8" max="23" class="ba-input" data-col="log_n" value="${row.log_n.toFixed(2)}" />
+              <input type="number" step="0.05" min="8" max="23" class="ba-input" data-col="log_n" aria-label="Log10 column density for ${row.ion} row ${idx + 1}" value="${row.log_n.toFixed(2)}" />
             </td>
             <td>
-              <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" value="${row.sigma.toFixed(2)}" />
+              <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" aria-label="Column density uncertainty sigma for ${row.ion} row ${idx + 1}" value="${row.sigma.toFixed(2)}" />
             </td>
             <td>
               <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" title="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
@@ -1629,7 +1646,16 @@ export class BayesianAbsorberModal {
     this.obsTbodyEl.querySelectorAll<HTMLTableRowElement>('tr').forEach((tr) => {
       const idx = Number(tr.dataset.row);
       tr.querySelector<HTMLSelectElement>('[data-col="ion"]')?.addEventListener('change', (e) => {
-        this.observations[idx].ion = (e.target as HTMLSelectElement).value;
+        const nextIon = (e.target as HTMLSelectElement).value;
+        this.observations[idx].ion = nextIon;
+        tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.setAttribute(
+          'aria-label',
+          `Log10 column density for ${nextIon} row ${idx + 1}`,
+        );
+        tr.querySelector<HTMLInputElement>('[data-col="sigma"]')?.setAttribute(
+          'aria-label',
+          `Column density uncertainty sigma for ${nextIon} row ${idx + 1}`,
+        );
       });
       tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.addEventListener('change', (e) => {
         const v = Number((e.target as HTMLInputElement).value);
@@ -2985,6 +3011,7 @@ export class BayesianAbsorberModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this.focusTrap.destroy();
     this.resizeObserver?.disconnect();

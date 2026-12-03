@@ -653,7 +653,7 @@ export class MorphEnvModal {
           <div class="me-title-group">
             <span class="me-header-icon">${iconSvg('morph-web', 15)}</span>
             <h2 id="cgs-morph-env-title" class="me-title">Optical Morphology, UVJ &amp; Cosmic Web</h2>
-            <span class="me-subtitle mono" data-slot="me-subtitle">CAS / Gini-M20 / Williams+09 UVJ / T-Web</span>
+            <span class="me-subtitle mono" data-slot="me-subtitle" role="status" aria-live="polite">CAS / Gini-M20 / Williams+09 UVJ / T-Web</span>
           </div>
           <div class="me-header-controls">
             <div class="me-seg" role="group" aria-label="Galaxy morphology preset">

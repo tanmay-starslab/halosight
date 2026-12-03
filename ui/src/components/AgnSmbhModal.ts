@@ -8,6 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -391,6 +392,20 @@ function prepCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D;
 }
 
 export class AgnSmbhModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
@@ -490,9 +505,11 @@ export class AgnSmbhModal {
       const card = this.el.querySelector<HTMLElement>('.agn-card');
       card?.focus({ preventScroll: true });
     });
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this.resizeObs?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -532,7 +549,7 @@ export class AgnSmbhModal {
           <div class="agn-header-left">
             <span class="agn-header-icon">${iconSvg('morph-web', 14)}</span>
             <h2 class="agn-title">${formatMathHtml('AGN Accretion Disk, Reverberation & SMBH Scaling Studio')}</h2>
-            <span class="agn-status mono" data-slot="status">Ready</span>
+            <span class="agn-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="agn-header-controls">
             <select class="agn-select" data-slot="preset-select" aria-label="AGN Benchmark Preset">
@@ -663,7 +680,7 @@ export class AgnSmbhModal {
               <div class="agn-panel">
                 <div class="agn-panel-head">
                   <span class="agn-panel-title">${formatMathHtml('Kinetic-Jet Power $P_{\\rm jet}$ vs Core Cooling $L_{\\rm cool}$ (Weinberger+17)')}</span>
-                  <span class="agn-panel-readout mono" data-slot="feedback-readout">Computing...</span>
+                  <span class="agn-panel-readout mono" data-slot="feedback-readout" role="status" aria-live="polite">Computing...</span>
                 </div>
                 <div class="agn-canvas-wrap">
                   <canvas class="agn-canvas" data-canvas="fb-power"></canvas>
@@ -2842,6 +2859,7 @@ export class AgnSmbhModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

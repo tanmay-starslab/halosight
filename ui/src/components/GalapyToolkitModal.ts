@@ -7,6 +7,8 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
+import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type GalapySfhKind = 'in_situ' | 'delayed_exponential' | 'log_normal';
 
 export interface GalapyToolkitRequest {
@@ -776,7 +778,22 @@ type ActiveTab = 'sed' | 'sfh' | 'photometry' | 'export';
 type SedDisplayMode = 'fnu_obs' | 'nu_lnu_rest';
 
 export class GalapyToolkitModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   public readonly el: HTMLDivElement;
+  private focusTrap: ModalFocusTrap | null = null;
   private readonly backdrop: HTMLDivElement;
   private readonly options: GalapyToolkitModalOptions;
   private isOpen = false;
@@ -953,7 +970,7 @@ export class GalapyToolkitModal {
             <div class="gp-tk-panel-wrap" data-slot="panel"></div>
 
             <footer class="gp-tk-status-bar">
-              <span data-slot="status-text">Ready</span>
+              <span data-slot="status-text" role="status" aria-live="polite">Ready</span>
               <span data-slot="bridge-text">Probing local GalaPy bridge...</span>
             </footer>
           </section>
@@ -1127,15 +1144,19 @@ export class GalapyToolkitModal {
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.isOpen = true;
     this.backdrop.classList.add('open');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     window.addEventListener('keydown', this.onKeyDown);
     this.syncControlsFromRequest();
     this.backdrop.querySelector<HTMLButtonElement>('[data-action="close"]')?.focus();
     void this.fetchStatus();
     void this.runModel();
+      this._bindRovingTablists();
   }
 
   public close(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.deactivate();
     if (!this.isOpen) return;
     this.isOpen = false;
     this.backdrop.classList.remove('open');
@@ -1149,6 +1170,8 @@ export class GalapyToolkitModal {
   }
 
   public destroy(): void {
+    this._unbindRovingTablists();
+    this.focusTrap?.destroy();
     this.close();
     this.backdrop.remove();
   }
@@ -1216,7 +1239,7 @@ export class GalapyToolkitModal {
       const panel = this.backdrop.querySelector<HTMLElement>('[data-slot="panel"]');
       const msg = err instanceof Error ? err.message : String(err);
       if (panel) {
-        panel.innerHTML = `<div class="gp-tk-error">GalaPy synthesis failed: ${escapeHtml(msg)}</div>`;
+        panel.innerHTML = `<div class="gp-tk-error" role="alert" aria-live="assertive">GalaPy synthesis failed: ${escapeHtml(msg)}</div>`;
       }
       if (statusEl) statusEl.textContent = 'Error running GalaPy model';
     }

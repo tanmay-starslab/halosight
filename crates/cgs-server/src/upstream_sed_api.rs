@@ -52,24 +52,6 @@ fn sed_run_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_SED_RUNS))
 }
 
-#[cfg(unix)]
-fn terminate_worker_process_group(pgid: u32) {
-    if pgid <= 1 || pgid > i32::MAX as u32 {
-        return;
-    }
-    const SIGKILL: i32 = 9;
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    // SAFETY: Validated positive process group id negated for POSIX kill(2).
-    unsafe {
-        let _ = kill(-(pgid as i32), SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate_worker_process_group(_pgid: u32) {}
-
 /// Maximum wall-clock timeout for `GET /api/upstream-sed/status` and `load-photometry`.
 const PROBE_TIMEOUT_SECS: u64 = 15;
 /// Maximum wall-clock timeout for `POST /api/upstream-sed/run`.
@@ -342,6 +324,7 @@ async fn invoke_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     cmd.env_clear();
     for var in ALLOWED_WORKER_ENV_VARS {
@@ -362,7 +345,7 @@ async fn invoke_worker(
             format!("Failed to spawn Python upstream SED worker: {e}"),
         )
     })?;
-    let child_pid = child.id();
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     let stdin_handle = child.stdin.take();
     let mut stdout_handle = child.stdout.take().ok_or_else(|| {
@@ -404,13 +387,15 @@ async fn invoke_worker(
 
     let (w_res, o_res, _e_res, status_res, out_buf, err_buf) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), io_fut).await {
-            Ok(tuple) => tuple,
+            Ok(tuple) => {
+                pg_guard.disarm();
+                tuple
+            }
             Err(_) => {
-                if let Some(pid) = child_pid {
-                    terminate_worker_process_group(pid);
-                }
+                pg_guard.kill_now();
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     format!("Upstream SED worker timed out after {timeout_secs}s"),
@@ -529,8 +514,13 @@ pub async fn upstream_sed_load_photometry_handler(
             .into_response();
     }
 
+    let allowed_root_strings: Vec<String> = allowed_roots
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let payload = match serde_json::to_vec(&serde_json::json!({
-        "path": canonical.to_string_lossy()
+        "path": canonical.to_string_lossy(),
+        "allowed_roots": allowed_root_strings,
     })) {
         Ok(b) => b,
         Err(e) => {

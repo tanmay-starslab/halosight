@@ -9,6 +9,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
+import { bindRovingTablist } from '../lib/rovingTablist';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -263,6 +264,20 @@ function fmtSciShort(val: number): string {
 }
 
 export class CmbSpectraModal {
+  private _rovingTablistCleanups: Array<() => void> = [];
+  private _bindRovingTablists(): void {
+    this._unbindRovingTablists();
+    if (typeof this.el?.querySelectorAll !== 'function') return;
+    this._rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => bindRovingTablist(tl));
+  }
+  private _unbindRovingTablists(): void {
+    if (Array.isArray(this._rovingTablistCleanups)) {
+      for (const fn of this._rovingTablistCleanups) fn();
+    }
+    this._rovingTablistCleanups = [];
+  }
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
@@ -332,9 +347,11 @@ export class CmbSpectraModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
+      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -358,6 +375,7 @@ export class CmbSpectraModal {
   }
 
   destroy(): void {
+    this._unbindRovingTablists();
     this.dispose();
   }
 
@@ -397,7 +415,7 @@ export class CmbSpectraModal {
           <div class="cmb-header-left">
             <span class="cmb-header-icon" aria-hidden="true">${iconSvg('morph-web', 14)}</span>
             <h2 class="cmb-title">CMB Power Spectra &amp; Inflationary Polarization Lab</h2>
-            <span class="cmb-status mono" data-slot="status">Ready</span>
+            <span class="cmb-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="cmb-header-controls">
             <label class="cmb-select-wrap" data-tip-title="Cosmological Model Preset" data-tip="Switch across 5 calibrated CMB benchmarks: Planck 2018 Fiducial, ACT DR6 High-ell, Hubble-Tension Early Expansion, Massive Neutrinos (0.30 eV), and Inflationary Tensor r = 0.030.">

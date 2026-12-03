@@ -24,7 +24,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
+
+from .jupyter import (
+    CgsResponse,
+    HaloSightWidget,
+    embed_workbench,
+    render_client_html,
+    wrap_response,
+)
 
 try:
     import numpy as _np  # type: ignore[import-not-found]
@@ -630,6 +638,73 @@ class CgsClient:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def _repr_html_(self) -> str:
+        """Render a rich HTML connection summary card in JupyterLab / IPython."""
+        return render_client_html(
+            base_url=self.base_url,
+            timeout=self.timeout,
+            has_token=bool(self.token),
+            ws_connected=self._ws is not None,
+            notification_count=len(self.notifications),
+        )
+
+    def create_embed_ticket(self) -> dict[str, Any]:
+        """Mint a short-lived, single-use browser authentication handoff ticket.
+
+        Calls `POST /api/auth/embed-ticket` using this client's configured bearer token so an
+        embedded JupyterLab iframe can establish an `HttpOnly` `cgs_token` cookie without placing
+        the long-lived `CGS_AUTH_TOKEN` in HTML or notebook outputs.
+        """
+        return self._request_json("POST", "/api/auth/embed-ticket", body={})
+
+    def embed(
+        self,
+        workspace: str | None = None,
+        object_id: str | None = None,
+        height: int = 680,
+        *,
+        width: int | str = "100%",
+        title: str = "HaloSight Workbench",
+        status: str | None = None,
+        theme: str | None = None,
+        toolkit: str | None = None,
+        extra_params: Mapping[str, Any] | None = None,
+        authenticate: bool = True,
+    ) -> HaloSightWidget:
+        """Return a `HaloSightWidget` iframe pointing at this client's `base_url`.
+
+        When this client is configured with a bearer token (`token` / `CGS_AUTH_TOKEN`) and
+        `authenticate=True` (the default), a short-lived single-use handoff ticket is minted via
+        `POST /api/auth/embed-ticket` so the iframe establishes an `HttpOnly` `cgs_token` cookie
+        without exposing the bearer token in HTML or URLs.
+        """
+        resolved_status = status if status is not None else ("connected" if self._ws is not None else "ready")
+        auth_ticket: str | None = None
+        auth_redeem_path = "/auth/embed"
+        if self.token and authenticate:
+            ticket_resp = self.create_embed_ticket()
+            if isinstance(ticket_resp, Mapping):
+                raw_ticket = ticket_resp.get("ticket")
+                if isinstance(raw_ticket, str) and raw_ticket.strip():
+                    auth_ticket = raw_ticket.strip()
+                raw_redeem = ticket_resp.get("redeem_path")
+                if isinstance(raw_redeem, str) and raw_redeem.strip():
+                    auth_redeem_path = raw_redeem.strip()
+        return embed_workbench(
+            self.base_url,
+            workspace=workspace,
+            object_id=object_id,
+            height=height,
+            width=width,
+            title=title,
+            status=resolved_status,
+            theme=theme,
+            toolkit=toolkit,
+            extra_params=extra_params,
+            auth_ticket=auth_ticket,
+            auth_redeem_path=auth_redeem_path,
+        )
+
     def _ws_url(self) -> str:
         parsed = urllib.parse.urlparse(self.base_url)
         scheme = "wss" if parsed.scheme == "https" else "ws"
@@ -668,11 +743,12 @@ class CgsClient:
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                    return (
+                    parsed = (
                         json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
                         if raw
                         else {}
                     )
+                    return wrap_response(parsed, endpoint=path)
             except urllib.error.HTTPError as exc:
                 try:
                     raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
@@ -842,7 +918,7 @@ class CgsClient:
                             str(err.get("message", "Unknown JSON-RPC error")),
                             err.get("data"),
                         )
-                    return msg.get("result")
+                    return wrap_response(msg.get("result"), endpoint=f"rpc:{method}")
                 skipped_notifications += 1
                 if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
                     raise ConnectionError(
@@ -913,7 +989,7 @@ class CgsClient:
             ]
             result["entries"] = filtered
             result["count"] = len(filtered)
-        return result
+        return wrap_response(result, endpoint="/api/catalogs")
 
     def load_snapshot(
         self,
