@@ -1063,6 +1063,37 @@ fn fit_continuum_sigma_clipped(
     let v_hi = vel.last().copied().unwrap_or(1.0);
     let v_span = (v_hi - v_lo).abs().max(1e-6);
 
+    // Rescale flux and error by a positive characteristic scale (median positive flux)
+    // so internal regularization and positivity floors are dimensionless and preserve
+    // physical CGS f_lambda spectra (~1e-16 .. 1e-13 erg/s/cm^2/A).
+    let flux_scale = {
+        let mut pos: Vec<f64> = flux
+            .iter()
+            .copied()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .collect();
+        if !pos.is_empty() {
+            pos.sort_by(|a, b| a.total_cmp(b));
+            pos[pos.len() / 2].max(1e-300)
+        } else {
+            let mut mag: Vec<f64> = flux
+                .iter()
+                .copied()
+                .filter(|f| f.is_finite() && *f != 0.0)
+                .map(|f| f.abs())
+                .collect();
+            if !mag.is_empty() {
+                mag.sort_by(|a, b| a.total_cmp(b));
+                mag[mag.len() / 2].max(1e-300)
+            } else {
+                1.0
+            }
+        }
+    };
+    let inv_flux_scale = 1.0 / flux_scale;
+    let scaled_flux: Vec<f64> = flux.iter().map(|&f| f * inv_flux_scale).collect();
+    let scaled_error: Vec<f64> = error.iter().map(|&e| e * inv_flux_scale).collect();
+
     // Precompute polynomial basis rows and inverse variances once across all clipping iterations
     let basis_rows: Vec<[f64; MAX_CONTINUUM_DIM]> = vel
         .iter()
@@ -1071,7 +1102,7 @@ fn fit_continuum_sigma_clipped(
             eval_ortho_basis_array(basis, poly_order, xn)
         })
         .collect();
-    let inv_var: Vec<f64> = error
+    let inv_var: Vec<f64> = scaled_error
         .iter()
         .map(|&e| 1.0 / (e * e).max(1e-12))
         .collect();
@@ -1106,7 +1137,7 @@ fn fit_continuum_sigma_clipped(
                 continue;
             }
             let w = inv_var[i];
-            let wf = w * flux[i];
+            let wf = w * scaled_flux[i];
             let phi = &basis_rows[i];
             for r in 0..m_dim {
                 let pr = phi[r];
@@ -1128,7 +1159,7 @@ fn fit_continuum_sigma_clipped(
         if let Some(solved) = solve_linear_system_small(ata, atb, m_dim) {
             coeffs = solved;
         } else {
-            let mean_f = flux.iter().copied().sum::<f64>() / (n.max(1) as f64);
+            let mean_f = scaled_flux.iter().copied().sum::<f64>() / (n.max(1) as f64);
             coeffs = [0.0; MAX_CONTINUUM_DIM];
             coeffs[0] = if mean_f.is_finite() && mean_f.abs() > 1e-6 {
                 mean_f
@@ -1157,14 +1188,14 @@ fn fit_continuum_sigma_clipped(
         let mut sum_r = 0.0;
         for i in 0..n {
             if mask[i] {
-                sum_r += flux[i] - continuum[i];
+                sum_r += scaled_flux[i] - continuum[i];
             }
         }
         let mean_r = sum_r / (n_unmasked as f64);
         let mut sum_sq = 0.0;
         for i in 0..n {
             if mask[i] {
-                let d = (flux[i] - continuum[i]) - mean_r;
+                let d = (scaled_flux[i] - continuum[i]) - mean_r;
                 sum_sq += d * d;
             }
         }
@@ -1177,8 +1208,8 @@ fn fit_continuum_sigma_clipped(
             if !mask[i] {
                 continue;
             }
-            let r = flux[i] - continuum[i];
-            let scale = std_r.max(error[i]);
+            let r = scaled_flux[i] - continuum[i];
+            let scale = std_r.max(scaled_error[i]);
             if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
                 newly_clipped += 1;
             }
@@ -1191,8 +1222,8 @@ fn fit_continuum_sigma_clipped(
             if !mask[i] {
                 continue;
             }
-            let r = flux[i] - continuum[i];
-            let scale = std_r.max(error[i]);
+            let r = scaled_flux[i] - continuum[i];
+            let scale = std_r.max(scaled_error[i]);
             if r < -sigma_clip_low * scale || r > sigma_clip_high * scale {
                 mask[i] = false;
             }
@@ -1200,16 +1231,16 @@ fn fit_continuum_sigma_clipped(
         n_unmasked -= newly_clipped;
     }
 
-    // Final continuum quality metrics
+    // Final continuum quality metrics (computed in dimensionless scaled units)
     let mut sum_sq_norm = 0.0;
     let mut chi2 = 0.0;
     let mut n_used = 0usize;
     for i in 0..n {
         if mask[i] {
-            let diff = flux[i] - continuum[i];
+            let diff = scaled_flux[i] - continuum[i];
             let rel = diff / continuum[i].max(1e-6);
             sum_sq_norm += rel * rel;
-            chi2 += (diff / error[i].max(1e-9)).powi(2);
+            chi2 += (diff / scaled_error[i].max(1e-9)).powi(2);
             n_used += 1;
         }
     }
@@ -1222,12 +1253,16 @@ fn fit_continuum_sigma_clipped(
     let continuum_chi2_red = chi2 / dof;
     let n_clipped_pixels = initial_continuum_candidates.saturating_sub(n_used);
 
+    // Rescale continuum and polynomial coefficients back to physical flux units
+    for c in &mut continuum {
+        *c *= flux_scale;
+    }
     let summary = ContinuumFitSummary {
         basis,
         poly_order,
         poly_coeffs: coeffs[..m_dim]
             .iter()
-            .map(|&c| sanitize_finite(c, 0.0))
+            .map(|&c| sanitize_finite(c * flux_scale, 0.0))
             .collect(),
         sigma_clip_low,
         sigma_clip_high,
@@ -1874,15 +1909,28 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
         req.max_clip_iters,
     );
 
+    let cont_floor = {
+        let mut pos: Vec<f64> = continuum_flux
+            .iter()
+            .copied()
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .collect();
+        if pos.is_empty() {
+            1e-6
+        } else {
+            pos.sort_by(|a, b| a.total_cmp(b));
+            (pos[pos.len() / 2] * 1e-6).max(1e-300)
+        }
+    };
     let normalized_flux: Vec<f64> = raw_flux
         .iter()
         .zip(continuum_flux.iter())
-        .map(|(&f, &c)| sanitize_finite(f / c.max(1e-6), 1.0))
+        .map(|(&f, &c)| sanitize_finite(f / c.max(cont_floor), 1.0))
         .collect();
     let normalized_error: Vec<f64> = raw_error
         .iter()
         .zip(continuum_flux.iter())
-        .map(|(&e, &c)| sanitize_finite((e / c.max(1e-6)).max(1e-5), 0.05))
+        .map(|(&e, &c)| sanitize_finite((e / c.max(cont_floor)).max(1e-5), 0.05))
         .collect();
 
     let (mut measurements, tau_a_profile, n_a_profile) = measure_ew_aodm_kinematics(
@@ -2266,5 +2314,62 @@ mod tests {
         assert!(!script.is_empty());
         assert!(script.contains("rbcodes"));
         assert!(script.contains("import"));
+    }
+
+    #[test]
+    fn a56a_06_cgs_flambda_flux_scale_invariance() {
+        // Generate a realistic quasar absorption spectrum in O(1) units, then scale to
+        // physical CGS f_lambda = 1e-15 erg/s/cm^2/A (HST/COS / Keck/HIRES regime).
+        let base_req = RbcodesToolkitRequest::default();
+        let (wave, raw_flux_1, raw_err_1) = generate_synthetic_spectrum(&base_req);
+        let scale = 1.0e-15_f64;
+        let raw_flux_cgs: Vec<f64> = raw_flux_1.iter().map(|&f| f * scale).collect();
+        let raw_err_cgs: Vec<f64> = raw_err_1.iter().map(|&e| e * scale).collect();
+
+        let req_unit = RbcodesToolkitRequest {
+            custom_spectrum: Some(CustomSpectrumInput {
+                wavelength_obs_a: wave.clone(),
+                flux: raw_flux_1,
+                error: raw_err_1,
+            }),
+            prefer_python_bridge: false,
+            ..base_req.clone()
+        };
+        let req_cgs = RbcodesToolkitRequest {
+            custom_spectrum: Some(CustomSpectrumInput {
+                wavelength_obs_a: wave,
+                flux: raw_flux_cgs,
+                error: raw_err_cgs,
+            }),
+            prefer_python_bridge: false,
+            ..base_req
+        };
+
+        let res_unit = run_rbcodes_toolkit(&req_unit).expect("unit-scale run");
+        let res_cgs = run_rbcodes_toolkit(&req_cgs).expect("CGS f_lambda run");
+
+        assert!(
+            (res_cgs.measurements.ew_rest_a - res_unit.measurements.ew_rest_a).abs() < 1.0e-6,
+            "EW must be invariant under CGS flux scaling: cgs={}, unit={}",
+            res_cgs.measurements.ew_rest_a,
+            res_unit.measurements.ew_rest_a
+        );
+        assert!(
+            (res_cgs.measurements.log_n_aodm - res_unit.measurements.log_n_aodm).abs() < 1.0e-5,
+            "log N_aodm must be invariant under CGS flux scaling: cgs={}, unit={}",
+            res_cgs.measurements.log_n_aodm,
+            res_unit.measurements.log_n_aodm
+        );
+        assert!(
+            (res_cgs.continuum.continuum_rms - res_unit.continuum.continuum_rms).abs() < 1.0e-6,
+            "continuum_rms must be invariant under CGS flux scaling"
+        );
+        // Continuum flux itself must scale linearly by 1e-15
+        let mid = res_cgs.continuum_flux.len() / 2;
+        let ratio = res_cgs.continuum_flux[mid] / res_unit.continuum_flux[mid];
+        assert!(
+            ((ratio - scale) / scale).abs() < 1.0e-6,
+            "continuum_flux must scale by 1e-15, got ratio {ratio:.3e}"
+        );
     }
 }

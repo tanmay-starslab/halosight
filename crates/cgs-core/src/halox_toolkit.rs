@@ -982,8 +982,10 @@ fn interp_table_dual(table: &[(f64, f64)], log10_delta: Dual) -> Dual {
     Dual::constant(y0) + t * Dual::constant(y1 - y0)
 }
 
-/// Tinker et al. (2008, ApJ 688, 709) multiplicity function `f(sigma, z)`.
-fn tinker08_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
+/// Log-space Tinker et al. (2008, ApJ 688, 709) multiplicity function `ln f(sigma, z)`.
+/// Evaluates in log-space so dual derivatives remain smooth and finite even when
+/// `exp(-c0 / sigma^2)` underflows `f64` at high redshift and high halo mass.
+fn tinker08_ln_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
     // Table 2 of Tinker et al. (2008)
     const A_TAB: [(f64, f64); 9] = [
         (2.30103, 0.186),
@@ -1045,11 +1047,16 @@ fn tinker08_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
     let b_z = b0 * Dual::constant(zp1).pow_dual(-alpha);
 
     let term = (sigma / b_z).pow_dual(-aa_z) + Dual::constant(1.0);
-    a_z * term * (-c0 / (sigma * sigma)).exp()
+    a_z.ln() + term.ln() - c0 / (sigma * sigma)
 }
 
-/// Tinker et al. (2010, ApJ 724, 878) multiplicity function `nu * f(nu, z)`.
-fn tinker10_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
+/// Tinker et al. (2008, ApJ 688, 709) multiplicity function `f(sigma, z)`.
+fn tinker08_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
+    tinker08_ln_f_sigma(sigma, delta_m, z).exp()
+}
+
+/// Log-space Tinker et al. (2010, ApJ 724, 878) multiplicity function `ln(nu * f(nu, z))`.
+fn tinker10_ln_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
     // Table 4 of Tinker et al. (2010)
     const ALPHA_TAB: [(f64, f64); 9] = [
         (2.30103, 0.368),
@@ -1121,8 +1128,15 @@ fn tinker10_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
     let gamma = gamma0 * Dual::constant(zp1.powf(-0.01));
 
     let bracket = Dual::constant(1.0) + (beta * nu).pow_dual(Dual::constant(-2.0) * phi);
-    alpha * bracket * nu.pow_dual(Dual::constant(2.0) * eta + Dual::constant(1.0))
-        * (-(gamma * nu * nu) / Dual::constant(2.0)).exp()
+    alpha.ln()
+        + bracket.ln()
+        + (Dual::constant(2.0) * eta + Dual::constant(1.0)) * nu.ln()
+        - (gamma * nu * nu) / Dual::constant(2.0)
+}
+
+/// Tinker et al. (2010, ApJ 724, 878) multiplicity function `nu * f(nu, z)`.
+fn tinker10_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
+    tinker10_ln_nu_f_nu(nu, delta_m, z).exp()
 }
 
 /// Tinker et al. (2010, ApJ 724, 878, Eq. 6 & Table 2) linear halo bias `b(nu, Delta_m)`.
@@ -1274,6 +1288,7 @@ struct DualMassEval {
     dn_dlnm_t08: Dual,
     dn_dlnm_t10: Dual,
     dn_dlnm_primary: Dual,
+    ln_dn_dlnm_primary: Dual,
     bias_t10: Dual,
 }
 
@@ -1290,6 +1305,7 @@ struct DualEvalPass {
     dn_dlnm_t08: Vec<Dual>,
     dn_dlnm_t10: Vec<Dual>,
     dn_dlnm_primary: Vec<Dual>,
+    ln_dn_dlnm_primary: Vec<Dual>,
     bias_t10: Vec<Dual>,
     r_lag: Vec<Dual>,
 }
@@ -1303,15 +1319,16 @@ impl DualEvalPass {
         let sig_z = sig0 * self.growth_d;
         let nu_z = Dual::constant(DELTA_C) / sig_z;
 
-        let f08 = tinker08_f_sigma(sig_z, self.delta_m, req.redshift);
-        let hmf08 = f08 * (self.rho_m0 / mass) * dlnsig;
+        let ln_prefac = (self.rho_m0 / mass).ln() + dlnsig.ln();
+        let ln_hmf08 = tinker08_ln_f_sigma(sig_z, self.delta_m, req.redshift) + ln_prefac;
+        let hmf08 = ln_hmf08.exp();
 
-        let g10 = tinker10_nu_f_nu(nu_z, self.delta_m, req.redshift);
-        let hmf10 = g10 * (self.rho_m0 / mass) * dlnsig;
+        let ln_hmf10 = tinker10_ln_nu_f_nu(nu_z, self.delta_m, req.redshift) + ln_prefac;
+        let hmf10 = ln_hmf10.exp();
 
-        let hmf_pri = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => hmf08,
-            HaloxHmfModel::Tinker10 => hmf10,
+        let (hmf_pri, ln_hmf_pri) = match req.hmf_model {
+            HaloxHmfModel::Tinker08 => (hmf08, ln_hmf08),
+            HaloxHmfModel::Tinker10 => (hmf10, ln_hmf10),
         };
         let b10 = tinker10_bias(nu_z, self.delta_m);
 
@@ -1323,6 +1340,7 @@ impl DualEvalPass {
             dn_dlnm_t08: hmf08,
             dn_dlnm_t10: hmf10,
             dn_dlnm_primary: hmf_pri,
+            ln_dn_dlnm_primary: ln_hmf_pri,
             bias_t10: b10,
         }
     }
@@ -1353,7 +1371,8 @@ impl DualEvalPass {
         mult * (self.rho_m0.val / mass) * dlnsig
     }
 
-    /// Analytic `d/d(sigma_8)` propagation for primary HMF and Tinker+10 bias, exploiting `sigma(R) ∝ sigma_8`.
+    /// Analytic `d/d(sigma_8)` propagation for log primary HMF (`ln(dn/dlnM)`) and Tinker+10 bias,
+    /// exploiting `sigma(R) ∝ sigma_8` directly in log-space to avoid `exp()` underflow.
     fn sigma8_derivs_from_values(
         &self,
         req: &HaloxToolkitRequest,
@@ -1361,24 +1380,20 @@ impl DualEvalPass {
         sig_z_val: f64,
         dlnsig_val: f64,
     ) -> (Dual, Dual) {
-        let mass = Dual::constant(10.0_f64.powf(log10_m));
+        let mass_val = 10.0_f64.powf(log10_m);
         let sig_z = Dual {
             val: sig_z_val,
             d: sig_z_val / req.sigma8,
         };
         let nu_z = Dual::constant(DELTA_C) / sig_z;
         let delta_m_c = Dual::constant(self.delta_m.val);
-        let rho_over_m_dlnsig = Dual::constant((self.rho_m0.val / mass.val) * dlnsig_val);
-        let hmf_pri = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => {
-                tinker08_f_sigma(sig_z, delta_m_c, req.redshift) * rho_over_m_dlnsig
-            }
-            HaloxHmfModel::Tinker10 => {
-                tinker10_nu_f_nu(nu_z, delta_m_c, req.redshift) * rho_over_m_dlnsig
-            }
-        };
+        let ln_prefac = Dual::constant(((self.rho_m0.val / mass_val) * dlnsig_val).max(1.0e-300).ln());
+        let ln_hmf_pri = match req.hmf_model {
+            HaloxHmfModel::Tinker08 => tinker08_ln_f_sigma(sig_z, delta_m_c, req.redshift),
+            HaloxHmfModel::Tinker10 => tinker10_ln_nu_f_nu(nu_z, delta_m_c, req.redshift),
+        } + ln_prefac;
         let b10 = tinker10_bias(nu_z, delta_m_c);
-        (hmf_pri, b10)
+        (ln_hmf_pri, b10)
     }
 
     /// Integrate `dn/dlnM` from `log10_m_start` deep into the high-mass tail
@@ -1492,6 +1507,7 @@ fn evaluate_dual_pass(
         dn_dlnm_t08: Vec::with_capacity(n),
         dn_dlnm_t10: Vec::with_capacity(n),
         dn_dlnm_primary: Vec::with_capacity(n),
+        ln_dn_dlnm_primary: Vec::with_capacity(n),
         bias_t10: Vec::with_capacity(n),
         r_lag: Vec::with_capacity(n),
     };
@@ -1505,6 +1521,7 @@ fn evaluate_dual_pass(
         pass.dn_dlnm_t08.push(ev.dn_dlnm_t08);
         pass.dn_dlnm_t10.push(ev.dn_dlnm_t10);
         pass.dn_dlnm_primary.push(ev.dn_dlnm_primary);
+        pass.ln_dn_dlnm_primary.push(ev.ln_dn_dlnm_primary);
         pass.bias_t10.push(ev.bias_t10);
     }
 
@@ -1558,8 +1575,9 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
     let mut mass_points = Vec::with_capacity(n_mass);
     for i in 0..n_mass {
         let hmf_om = pass_om.dn_dlnm_primary[i];
+        let ln_hmf_om = pass_om.ln_dn_dlnm_primary[i];
         let bias_om = pass_om.bias_t10[i];
-        let (hmf_s8, bias_s8) = pass_om.sigma8_derivs_from_values(
+        let (ln_hmf_s8, bias_s8) = pass_om.sigma8_derivs_from_values(
             req,
             log10_masses[i],
             pass_om.sigma_m[i].val,
@@ -1567,16 +1585,8 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         );
 
         let hmf_val = hmf_om.val.max(1.0e-30);
-        let dln_hmf_dsigma8 = if hmf_s8.val > 1.0e-290 {
-            sanitize_finite(hmf_s8.d / hmf_s8.val, 0.0)
-        } else {
-            0.0
-        };
-        let dln_hmf_domega_m = if hmf_om.val > 1.0e-290 {
-            sanitize_finite(hmf_om.d / hmf_om.val, 0.0)
-        } else {
-            0.0
-        };
+        let dln_hmf_dsigma8 = sanitize_finite(ln_hmf_s8.d, 0.0);
+        let dln_hmf_domega_m = sanitize_finite(ln_hmf_om.d, 0.0);
         let dln_bias_dsigma8 = if bias_s8.val > 1.0e-12 {
             sanitize_finite(bias_s8.d / bias_s8.val, 0.0)
         } else {
@@ -1669,7 +1679,7 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
     // Evaluate fixed 10^14 Msun/h diagnostics directly at log10(M) = 14.0,
     // independent of the user's display mass grid [log10_m_min, log10_m_max].
     let eval_1e14_om = pass_om.eval_at_log10_mass(req, 14.0);
-    let (hmf_1e14_s8, _) = pass_om.sigma8_derivs_from_values(
+    let (ln_hmf_1e14_s8, _) = pass_om.sigma8_derivs_from_values(
         req,
         14.0,
         eval_1e14_om.sigma_m.val,
@@ -1683,19 +1693,8 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         eval_1e14_om.dlnsiginv_dlnm.val,
         growth_rate_f,
     );
-    let dln_hmf_dsigma8_at_1e14 = if hmf_1e14_s8.val > 1.0e-290 {
-        sanitize_finite(hmf_1e14_s8.d / hmf_1e14_s8.val, 0.0)
-    } else {
-        0.0
-    };
-    let dln_hmf_domega_m_at_1e14 = if eval_1e14_om.dn_dlnm_primary.val > 1.0e-290 {
-        sanitize_finite(
-            eval_1e14_om.dn_dlnm_primary.d / eval_1e14_om.dn_dlnm_primary.val,
-            0.0,
-        )
-    } else {
-        0.0
-    };
+    let dln_hmf_dsigma8_at_1e14 = sanitize_finite(ln_hmf_1e14_s8.d, 0.0);
+    let dln_hmf_domega_m_at_1e14 = sanitize_finite(eval_1e14_om.ln_dn_dlnm_primary.d, 0.0);
 
     let summary = HaloxSummary {
         e_z: sanitize_finite(pass_om.e_z.val, 1.0),
@@ -2262,26 +2261,69 @@ mod tests {
             let hmf_s = pass_om.hmf_primary_scalar(&req, lm);
             assert!((hmf_s - pass_om.dn_dlnm_primary[i].val).abs() <= 1.0e-12 * hmf_s.abs().max(1.0e-30));
 
-            // Analytic sigma8 derivatives match full Dual pass_s8_ref
-            let (hmf_s8, bias_s8) = pass_om.sigma8_derivs_from_values(
+            // Analytic sigma8 derivatives match full Dual pass_s8_ref in log-space
+            let (ln_hmf_s8, bias_s8) = pass_om.sigma8_derivs_from_values(
                 &req,
                 lm,
                 pass_om.sigma_m[i].val,
                 pass_om.dlnsiginv_dlnm[i].val,
             );
-            let ref_hmf = pass_s8_ref.dn_dlnm_primary[i];
+            let ref_ln_hmf = pass_s8_ref.ln_dn_dlnm_primary[i];
             let ref_bias = pass_s8_ref.bias_t10[i];
             assert!(
-                (hmf_s8.d - ref_hmf.d).abs() <= 1.0e-11 * ref_hmf.d.abs().max(1.0e-30),
-                "d(hmf)/dsigma8 mismatch at log10M={lm}: got {}, ref {}",
-                hmf_s8.d,
-                ref_hmf.d
+                (ln_hmf_s8.d - ref_ln_hmf.d).abs() <= 1.0e-11 * ref_ln_hmf.d.abs().max(1.0e-12),
+                "d(ln hmf)/dsigma8 mismatch at log10M={lm}: got {}, ref {}",
+                ln_hmf_s8.d,
+                ref_ln_hmf.d
             );
             assert!(
                 (bias_s8.d - ref_bias.d).abs() <= 1.0e-11 * ref_bias.d.abs().max(1.0e-12),
                 "d(bias)/dsigma8 mismatch at log10M={lm}: got {}, ref {}",
                 bias_s8.d,
                 ref_bias.d
+            );
+        }
+    }
+
+    #[test]
+    fn a56a_18_log_space_hmf_derivs_do_not_underflow_at_high_z_high_m() {
+        for model in [HaloxHmfModel::Tinker08, HaloxHmfModel::Tinker10] {
+            let req = HaloxToolkitRequest {
+                redshift: 12.0,
+                log10_m_min: 14.5,
+                log10_m_max: 15.5,
+                n_mass_bins: 16,
+                hmf_model: model,
+                ..Default::default()
+            };
+            let res = run_halox_toolkit(&req).expect("high-z high-M halox run");
+            let pt = res.mass_points.last().expect("log10M=15.5 point");
+            assert!(
+                pt.dln_hmf_dsigma8.is_finite() && pt.dln_hmf_dsigma8 > 100.0,
+                "{model:?}: dln_hmf_dsigma8 must remain smooth and positive despite exp() underflow, got {}",
+                pt.dln_hmf_dsigma8
+            );
+            assert!(
+                pt.dln_hmf_domega_m.is_finite() && pt.dln_hmf_domega_m.abs() > 10.0,
+                "{model:?}: dln_hmf_domega_m must remain smooth and non-zero despite exp() underflow, got {}",
+                pt.dln_hmf_domega_m
+            );
+
+            // Verify against log-space central finite difference in sigma8
+            let eps = 1.0e-4;
+            let mut req_p = req.clone();
+            req_p.sigma8 += eps;
+            let mut req_m = req.clone();
+            req_m.sigma8 -= eps;
+            let pass_p = evaluate_dual_pass(&req_p, &[15.5], false, false);
+            let pass_m = evaluate_dual_pass(&req_m, &[15.5], false, false);
+            let fd_s8 = (pass_p.ln_dn_dlnm_primary[0].val - pass_m.ln_dn_dlnm_primary[0].val)
+                / (2.0 * eps);
+            let rel_err = ((pt.dln_hmf_dsigma8 - fd_s8) / fd_s8).abs();
+            assert!(
+                rel_err < 1.0e-4,
+                "{model:?}: log-space dln_hmf_dsigma8 ({}) must match FD ({fd_s8}), rel={rel_err:.3e}",
+                pt.dln_hmf_dsigma8
             );
         }
     }

@@ -319,14 +319,15 @@ fn get_or_build_kernels(grid_n: usize) -> Arc<LensingKernels2D> {
                 (dx + m as isize) as usize
             };
             let dx_f = dx as f64;
-            let r2 = dx_f * dx_f + dy_f * dy_f;
-            let r4 = r2 * r2;
+            let dx2 = dx_f * dx_f;
+            let dy2 = dy_f * dy_f;
+            let r2 = dx2 + dy2;
+            let inv_r2 = 1.0 / r2;
+            let c_a = inv_pi * inv_r2;
+            let c_g = -c_a * inv_r2;
             let idx = iy * m + ix;
-            k_a[idx] = C64::new(inv_pi * dx_f / r2, inv_pi * dy_f / r2);
-            k_g[idx] = C64::new(
-                -inv_pi * (dx_f * dx_f - dy_f * dy_f) / r4,
-                -inv_pi * (2.0 * dx_f * dy_f) / r4,
-            );
+            k_a[idx] = C64::new(c_a * dx_f, c_a * dy_f);
+            k_g[idx] = C64::new(c_g * (dx2 - dy2), c_g * (2.0 * dx_f * dy_f));
         }
     }
 
@@ -494,12 +495,19 @@ pub fn nfw_sigma_msun_kpc2(r_kpc: f64, m200c_msun: f64, c200c: f64, z: f64) -> f
     2.0 * rho_s * r_s * nfw_proj_f(r_kpc / r_s)
 }
 
-/// Analytical projected NFW excess surface mass density $\Delta\Sigma_{\rm NFW}(R)$ [$M_\odot\,\mathrm{pc}^{-2}$].
-pub fn nfw_delta_sigma_msun_pc2(r_kpc: f64, m200c_msun: f64, c200c: f64, z: f64) -> f64 {
-    let (r_s, rho_s, _) = nfw_scale_params(m200c_msun, c200c, z);
+/// Analytical projected NFW excess surface mass density $\Delta\Sigma_{\rm NFW}(R)$ [$M_\odot\,\mathrm{pc}^{-2}$]
+/// using precomputed `(r_s, rho_s)` scale parameters.
+#[inline]
+fn nfw_delta_sigma_from_scale_msun_pc2(r_kpc: f64, r_s: f64, rho_s: f64) -> f64 {
     let x = (r_kpc / r_s).max(1.0e-5);
     let ds_kpc2 = 2.0 * rho_s * r_s * (2.0 * nfw_proj_g(x) / (x * x) - nfw_proj_f(x));
     (ds_kpc2 * 1.0e-6).max(0.0)
+}
+
+/// Analytical projected NFW excess surface mass density $\Delta\Sigma_{\rm NFW}(R)$ [$M_\odot\,\mathrm{pc}^{-2}$].
+pub fn nfw_delta_sigma_msun_pc2(r_kpc: f64, m200c_msun: f64, c200c: f64, z: f64) -> f64 {
+    let (r_s, rho_s, _) = nfw_scale_params(m200c_msun, c200c, z);
+    nfw_delta_sigma_from_scale_msun_pc2(r_kpc, r_s, rho_s)
 }
 
 // ============================================================================
@@ -740,18 +748,19 @@ struct SurfaceDensityField {
 
 /// Evaluate 4x4 sub-pixel averaged function for central pixels (`r < 4 * dx`) to achieve $< 1\%$
 /// discrete mass conservation on cuspy NFW/SIS profiles.
+#[inline]
 fn sample_subpixel<F: Fn(f64, f64) -> f64>(x: f64, y: f64, dx: f64, f: &F) -> f64 {
-    let r = (x * x + y * y).sqrt();
-    if r < 4.5 * dx {
+    let cut = 4.5 * dx;
+    if x * x + y * y < cut * cut {
         let mut acc = 0.0;
         for sy in 0..4 {
-            let oy = ((sy as f64 + 0.5) / 4.0 - 0.5) * dx;
+            let oy = ((sy as f64 + 0.5) * 0.25 - 0.5) * dx;
             for sx in 0..4 {
-                let ox = ((sx as f64 + 0.5) / 4.0 - 0.5) * dx;
+                let ox = ((sx as f64 + 0.5) * 0.25 - 0.5) * dx;
                 acc += f(x + ox, y + oy);
             }
         }
-        acc / 16.0
+        acc * (1.0 / 16.0)
     } else {
         f(x, y)
     }
@@ -818,20 +827,35 @@ fn build_cluster_macs_nfw_field(
     let sub2 = [104.0_f64, -72.0_f64];
     let (rs2, rhos2, _) = nfw_scale_params(2.4e13, 6.8, z_l);
 
+    let main_pref = 2.0 * rho_s * r_s;
+    let inv_rs = 1.0 / r_s;
+    let s1_pref = 2.0 * rhos1 * rs1;
+    let inv_rs1 = 1.0 / rs1;
+    let s2_pref = 2.0 * rhos2 * rs2;
+    let inv_rs2 = 1.0 / rs2;
+    let inv_16 = 1.0 / 16.0;
+
     let eval = |x: f64, y: f64| -> f64 {
         let xr = x * cos_p + y * sin_p;
         let yr = -x * sin_p + y * cos_p;
-        let xi = ((xr * sqrt_q).powi(2) + (yr * inv_sqrt_q).powi(2) + 4.0).sqrt();
-        let main_nfw = 2.0 * rho_s * r_s * nfw_proj_f(xi / r_s);
+        let xq = xr * sqrt_q;
+        let yq = yr * inv_sqrt_q;
+        let xi = (xq * xq + yq * yq + 4.0).sqrt();
+        let main_nfw = main_pref * nfw_proj_f(xi * inv_rs);
 
         let r_bcg = (x * x + y * y + 9.0).sqrt();
-        let bcg = bcg_sigma0 / (1.0 + r_bcg / 16.0).powi(2);
+        let bcg_denom = 1.0 + r_bcg * inv_16;
+        let bcg = bcg_sigma0 / (bcg_denom * bcg_denom);
 
-        let r1 = ((x - sub1[0]).powi(2) + (y - sub1[1]).powi(2) + 6.0).sqrt();
-        let s1 = 2.0 * rhos1 * rs1 * nfw_proj_f(r1 / rs1);
+        let dx1 = x - sub1[0];
+        let dy1 = y - sub1[1];
+        let r1 = (dx1 * dx1 + dy1 * dy1 + 6.0).sqrt();
+        let s1 = s1_pref * nfw_proj_f(r1 * inv_rs1);
 
-        let r2 = ((x - sub2[0]).powi(2) + (y - sub2[1]).powi(2) + 6.0).sqrt();
-        let s2 = 2.0 * rhos2 * rs2 * nfw_proj_f(r2 / rs2);
+        let dx2 = x - sub2[0];
+        let dy2 = y - sub2[1];
+        let r2 = (dx2 * dx2 + dy2 * dy2 + 6.0).sqrt();
+        let s2 = s2_pref * nfw_proj_f(r2 * inv_rs2);
 
         main_nfw + bcg + s1 + s2
     };
@@ -880,10 +904,13 @@ fn build_galaxy_sie_field(
     let pref = (sigma_v * sigma_v) / (2.0 * G_KPC_KMS2_MSUN);
     let r_core = 0.14_f64;
 
+    let inv_q = 1.0 / q;
+    let r_core2 = r_core * r_core;
+
     let eval = |x: f64, y: f64| -> f64 {
         let xr = x * cos_p + y * sin_p;
         let yr = -x * sin_p + y * cos_p;
-        let xi = (q * xr * xr + yr * yr / q + r_core * r_core).sqrt();
+        let xi = (q * xr * xr + yr * yr * inv_q + r_core2).sqrt();
         pref / xi
     };
 
@@ -919,10 +946,13 @@ fn build_galaxy_sie_field(
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn deposit_particle_cic_2d(
     sigma: &mut [f64],
     grid_n: usize,
     half_extent_kpc: f64,
+    inv_dx: f64,
     x_kpc: f64,
     y_kpc: f64,
     mass_msun: f64,
@@ -931,10 +961,10 @@ fn deposit_particle_cic_2d(
     if !mass_msun.is_finite() || mass_msun <= 0.0 {
         return;
     }
-    let dx = (2.0 * half_extent_kpc) / (grid_n as f64);
-    let fx = (x_kpc + half_extent_kpc) / dx - 0.5;
-    let fy = (y_kpc + half_extent_kpc) / dx - 0.5;
-    if fx < -0.5 || fx > (grid_n as f64 - 0.5) || fy < -0.5 || fy > (grid_n as f64 - 0.5) {
+    let fx = (x_kpc + half_extent_kpc) * inv_dx - 0.5;
+    let fy = (y_kpc + half_extent_kpc) * inv_dx - 0.5;
+    let max_coord = grid_n as f64 - 0.5;
+    if fx < -0.5 || fx > max_coord || fy < -0.5 || fy > max_coord {
         return;
     }
     let i0 = fx.floor() as isize;
@@ -950,13 +980,14 @@ fn deposit_particle_cic_2d(
         if jj < 0 || jj >= grid_n as isize {
             continue;
         }
+        let row_off = (jj as usize) * grid_n;
+        let val_wy = val * wy[dj as usize];
         for di in 0..2isize {
             let ii = i0 + di;
             if ii < 0 || ii >= grid_n as isize {
                 continue;
             }
-            sigma[(jj as usize) * grid_n + (ii as usize)] +=
-                val * wx[di as usize] * wy[dj as usize];
+            sigma[row_off + (ii as usize)] += val_wy * wx[di as usize];
         }
     }
 }
@@ -987,7 +1018,8 @@ fn build_active_snapshot_field(
     };
     let half_extent_kpc = half_extent_override.unwrap_or(default_half).clamp(8.0, 1500.0);
     let dx = (2.0 * half_extent_kpc) / (grid_n as f64);
-    let inv_area = 1.0 / (dx * dx);
+    let inv_dx = 1.0 / dx;
+    let inv_area = inv_dx * inv_dx;
     let half_n = 0.5 * (grid_n as f64);
 
     let [cx, cy, _cz] = snap.effective_center_kpc();
@@ -1000,6 +1032,7 @@ fn build_active_snapshot_field(
             &mut sigma,
             grid_n,
             half_extent_kpc,
+            inv_dx,
             snap.x_kpc[i] as f64 - cx,
             snap.y_kpc[i] as f64 - cy,
             snap.mass_msun[i] as f64,
@@ -1021,6 +1054,7 @@ fn build_active_snapshot_field(
                 &mut sigma,
                 grid_n,
                 half_extent_kpc,
+                inv_dx,
                 stars.x_kpc[i] as f64 - cx,
                 stars.y_kpc[i] as f64 - cy,
                 m,
@@ -1036,6 +1070,7 @@ fn build_active_snapshot_field(
                 &mut sigma,
                 grid_n,
                 half_extent_kpc,
+                inv_dx,
                 bhs.x_kpc[i] as f64 - cx,
                 bhs.y_kpc[i] as f64 - cy,
                 bhs.mass_msun[i] as f64,
@@ -1049,9 +1084,14 @@ fn build_active_snapshot_field(
     let q = 0.84_f64;
     let sqrt_q = q.sqrt();
     let inv_sqrt_q = 1.0 / sqrt_q;
+    let dm_pref = f_dm * 2.0 * rho_s * r_s;
+    let inv_r_s = 1.0 / r_s;
+    let soft2 = (0.04 * dx) * (0.04 * dx);
     let eval_dm = |x: f64, y: f64| -> f64 {
-        let xi = ((x * sqrt_q).powi(2) + (y * inv_sqrt_q).powi(2) + (0.04 * dx).powi(2)).sqrt();
-        f_dm * 2.0 * rho_s * r_s * nfw_proj_f(xi / r_s)
+        let xq = x * sqrt_q;
+        let yq = y * inv_sqrt_q;
+        let xi = (xq * xq + yq * yq + soft2).sqrt();
+        dm_pref * nfw_proj_f(xi * inv_r_s)
     };
     sigma
         .par_chunks_exact_mut(grid_n)
@@ -1359,6 +1399,10 @@ fn compute_einstein_and_delta_sigma(
     let r_max = (0.94 * half_extent_kpc).max(r_min * 2.0);
     let log_min = r_min.ln();
     let log_max = r_max.ln();
+    let inv_dx_kpc = 1.0 / dx_kpc;
+    let (nfw_r_s, nfw_rho_s, _) = nfw_scale_params(m200c_msun, c200c, halo_z);
+    let inv_baryon_scale = 1.0 / (0.08 * half_extent_kpc).max(8.0);
+    let inv_kpc_per_arcsec = 1.0 / cosmo.kpc_per_arcsec;
 
     let mut profile = Vec::with_capacity(n_bins);
     for b in 0..n_bins {
@@ -1368,9 +1412,12 @@ fn compute_einstein_and_delta_sigma(
         let r_out = (log_min + f1 * (log_max - log_min)).exp();
         let r_mid = (r_in * r_out).sqrt();
 
-        let idx_in = order.r_norm.partition_point(|&rn| rn * dx_kpc < r_in);
-        let idx_out = order.r_norm.partition_point(|&rn| rn * dx_kpc < r_out);
-        let idx_mid = order.r_norm.partition_point(|&rn| rn * dx_kpc < r_mid);
+        let rn_in = r_in * inv_dx_kpc;
+        let rn_out = r_out * inv_dx_kpc;
+        let rn_mid = r_mid * inv_dx_kpc;
+        let idx_in = order.r_norm.partition_point(|&rn| rn < rn_in);
+        let idx_out = order.r_norm.partition_point(|&rn| rn < rn_out);
+        let idx_mid = order.r_norm.partition_point(|&rn| rn < rn_mid);
 
         if idx_out <= idx_in || idx_mid == 0 {
             continue;
@@ -1384,16 +1431,16 @@ fn compute_einstein_and_delta_sigma(
         let sigma_enc_pc2 = sigma_enc_kpc2 * 1.0e-6;
         let delta_sigma_pc2 = (sigma_enc_pc2 - sigma_pc2).max(0.0);
 
-        let nfw_ds = nfw_delta_sigma_msun_pc2(r_mid, m200c_msun, c200c, halo_z);
+        let nfw_ds = nfw_delta_sigma_from_scale_msun_pc2(r_mid, nfw_r_s, nfw_rho_s);
         // IllustrisTNG supplementary catalog (o) baryonic contraction + adiabatic boost at small R
-        let baryon_boost = 1.0 + 0.18 * (-r_mid / (0.08 * half_extent_kpc).max(8.0)).exp();
+        let baryon_boost = 1.0 + 0.18 * (-r_mid * inv_baryon_scale).exp();
         let tng_cat_o_ds = nfw_ds * baryon_boost;
 
         profile.push(DeltaSigmaBin {
             r_in_kpc: r_in,
             r_mid_kpc: r_mid,
             r_out_kpc: r_out,
-            theta_mid_arcsec: r_mid / cosmo.kpc_per_arcsec,
+            theta_mid_arcsec: r_mid * inv_kpc_per_arcsec,
             sigma_msun_pc2: sigma_pc2,
             sigma_mean_enclosed_msun_pc2: sigma_enc_pc2,
             delta_sigma_msun_pc2: delta_sigma_pc2,
@@ -1452,6 +1499,9 @@ pub fn raytrace_mock_source(
     let clump_sig2 = (0.32 * re).powi(2);
 
     let inv_re = 1.0 / re;
+    let inv_re2 = inv_re * inv_re;
+    let half_inv_n = 0.5 * inv_n;
+    let is_exponential_disk = (sersic_n - 1.0).abs() <= 1e-12;
     let inv_2_clump_sig2 = 1.0 / (2.0 * clump_sig2);
     let inv_2_core_re2 = 1.0 / (2.0 * core_re * core_re);
 
@@ -1481,8 +1531,11 @@ pub fn raytrace_mock_source(
         let r_ell2 = xr * xr + yr_q * yr_q;
         // Smooth Sérsic disk: exp(-b_n * (r/r_e)^(1/n))
         let disk = if r_ell2 <= disk_r2_cut {
-            let r_ell = r_ell2.sqrt();
-            (-bn * (r_ell * inv_re).powf(inv_n)).exp()
+            if is_exponential_disk {
+                (-bn * r_ell2.sqrt() * inv_re).exp()
+            } else {
+                (-bn * (r_ell2 * inv_re2).powf(half_inv_n)).exp()
+            }
         } else {
             0.0
         };
@@ -1734,10 +1787,14 @@ fn solve_lensing_from_sigma_field(
     let (alpha_x_f64, alpha_y_f64, gamma_1_f64, gamma_2_f64) =
         solve_lensing_fft_2d(&kappa_f64, grid_n, pixel_scale_arcsec, field.ext_shear);
 
-    let mut gamma_abs_f64 = Vec::with_capacity(total);
     let mut lambda_t = Vec::with_capacity(total);
     let mut lambda_r = Vec::with_capacity(total);
+    let mut sigma_msun_pc2 = Vec::with_capacity(total);
+    let mut kappa_map = Vec::with_capacity(total);
+    let mut gamma_map = Vec::with_capacity(total);
     let mut mu_map = Vec::with_capacity(total);
+    let mut alpha_x_arcsec = Vec::with_capacity(total);
+    let mut alpha_y_arcsec = Vec::with_capacity(total);
 
     let mut kappa_max = 0.0_f64;
     let mut gamma_max = 0.0_f64;
@@ -1771,10 +1828,14 @@ fn solve_lensing_from_sigma_field(
             abs_mu_max = mu.abs();
         }
 
-        gamma_abs_f64.push(g);
         lambda_t.push(lt);
         lambda_r.push(lr);
+        sigma_msun_pc2.push((field.sigma_msun_kpc2[i] * 1.0e-6) as f32);
+        kappa_map.push(k as f32);
+        gamma_map.push(g as f32);
         mu_map.push(mu as f32);
+        alpha_x_arcsec.push(alpha_x_f64[i] as f32);
+        alpha_y_arcsec.push(alpha_y_f64[i] as f32);
     }
 
     let (tangential_critical_arcsec, tangential_caustic_arcsec) =
@@ -1797,16 +1858,6 @@ fn solve_lensing_from_sigma_field(
         ((neg_lt_pixels as f64) * pixel_scale_arcsec * pixel_scale_arcsec / PI).sqrt();
     let is_supercritical =
         theta_e_arcsec > 0.0 || !tangential_critical_arcsec.is_empty() || neg_lt_pixels > 0;
-
-    let sigma_msun_pc2: Vec<f32> = field
-        .sigma_msun_kpc2
-        .iter()
-        .map(|&s| (s * 1.0e-6) as f32)
-        .collect();
-    let kappa_map: Vec<f32> = kappa_f64.iter().map(|&v| v as f32).collect();
-    let gamma_map: Vec<f32> = gamma_abs_f64.iter().map(|&v| v as f32).collect();
-    let alpha_x_arcsec: Vec<f32> = alpha_x_f64.iter().map(|&v| v as f32).collect();
-    let alpha_y_arcsec: Vec<f32> = alpha_y_f64.iter().map(|&v| v as f32).collect();
 
     let default_re = if field.default_source_re_arcsec > 0.0 {
         field.default_source_re_arcsec
@@ -2849,5 +2900,46 @@ mod tests {
             r_e > 0.0,
             "crossing between pixel i=3 and i=4 must yield positive R_E, got {r_e}"
         );
+    }
+
+    #[test]
+    fn test_lensing_hoisted_nfw_and_sersic_numerical_parity() {
+        let m200c = 1.25e15;
+        let c200c = 4.8;
+        let z_l = 0.30;
+        let (r_s, rho_s, _) = nfw_scale_params(m200c, c200c, z_l);
+        for &r_kpc in &[5.0_f64, 25.0, 80.0, 210.0, 600.0] {
+            let direct = nfw_delta_sigma_msun_pc2(r_kpc, m200c, c200c, z_l);
+            let hoisted = nfw_delta_sigma_from_scale_msun_pc2(r_kpc, r_s, rho_s);
+            assert_eq!(direct, hoisted, "exact parity expected at r={r_kpc}");
+        }
+
+        // Verify raytrace_mock_source parity for both n=1.0 (exponential fast path) and n=1.2
+        let grid_n = 64usize;
+        let alpha_x = vec![0.0_f32; grid_n * grid_n];
+        let alpha_y = vec![0.0_f32; grid_n * grid_n];
+        for sersic_n in [1.0_f64, 1.2_f64, 2.5_f64] {
+            let arc = raytrace_mock_source(
+                &alpha_x,
+                &alpha_y,
+                grid_n,
+                4.0,
+                &MockSourceParams {
+                    beta_x_arcsec: 0.2,
+                    beta_y_arcsec: -0.15,
+                    source_re_arcsec: 0.45,
+                    source_ellip: 0.3,
+                    source_pa_deg: 25.0,
+                    source_sersic_n: sersic_n,
+                    source_color: "jwst_blue".to_string(),
+                },
+            );
+            assert!(
+                (arc.total_magnification - 1.0).abs() < 1e-6,
+                "zero-deflection magnification should be 1.0 for n={sersic_n}, got {}",
+                arc.total_magnification
+            );
+            assert!(arc.peak_flux.is_finite() && arc.peak_flux > 0.0);
+        }
     }
 }

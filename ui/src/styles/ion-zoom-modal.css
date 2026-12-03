@@ -1,0 +1,495 @@
+/* Lazy-loaded stylesheet for IonZoomModal (Voigt Ion Zoom, Kinematics, Caliper & LSF Overlay). */
+/* Extracted from studio.css (Wave-79B) for on-demand CSS chunking. */
+
+/* Voigt Ion Zoom Modal (Obsidian Glass & Alabaster Glass) */
+.ion-zoom-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal-top);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: var(--modal-scrim);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.ion-zoom-backdrop.open {
+  display: flex;
+  animation: modal-scrim-in 170ms var(--ease-flow) both;
+}
+
+.ion-zoom-backdrop[hidden] {
+  display: none !important;
+}
+
+[data-theme='light'] .ion-zoom-head {
+  background: rgba(246, 246, 241, 0.94);
+}
+
+[data-theme='light'] .ion-zoom-table th {
+  background: rgba(243, 243, 238, 0.96);
+  border-bottom-color: rgba(17, 19, 24, 0.16);
+}
+
+
+/* Ion Zoom Kinematics Strip, v / λ_rest Segmented Toggle & LaTeX Copy Buttons */
+.ion-zoom-card .ion-zoom-kinematics-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-glass);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.35;
+  flex-shrink: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.ion-zoom-card .ion-zoom-kinematics-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.ion-zoom-card .ion-zoom-kin-items strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.ion-zoom-card .ion-zoom-kin-sep {
+  background: var(--border-strong);
+  opacity: 0.7;
+}
+
+.ion-zoom-card .ion-zoom-kin-range {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-subbar {
+  background: rgba(244, 244, 239, 0.96);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-kinematics-strip {
+  background: rgba(251, 251, 248, 0.96);
+  border-bottom-color: rgba(17, 19, 24, 0.13);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-kin-range {
+  color: var(--text-muted);
+}
+
+.ion-zoom-card .ion-zoom-toggles .segmented {
+  background: var(--bg-canvas);
+  border-color: var(--border-hairline);
+}
+
+.ion-zoom-card [data-zoom-xaxis] {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.ion-zoom-card [data-zoom-xaxis].active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--glass-specular);
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-toggles .segmented {
+  background: rgba(235, 235, 229, 0.94);
+  border-color: rgba(17, 19, 24, 0.16);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-xaxis] {
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-xaxis].active {
+  background: #ffffff;
+  color: #5c3b00;
+  border-color: rgba(154, 101, 8, 0.45);
+  box-shadow: 0 1px 2px rgba(15, 18, 26, 0.10);
+}
+
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-obs-pill {
+  background: rgba(154, 101, 8, 0.12);
+  border-color: rgba(154, 101, 8, 0.42);
+  color: #5c3b00;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-obs-status.is-in {
+  background: rgba(21, 128, 61, 0.12);
+  border-color: rgba(21, 128, 61, 0.42);
+  color: #14532d;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-obs-status.is-out {
+  background: rgba(17, 19, 24, 0.06);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #4f5561;
+}
+
+.ion-zoom-card {
+  background: var(--bg-glass-strong);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+}
+
+[data-theme='light'] .ion-zoom-card {
+  background: rgba(255, 255, 253, 0.90);
+  border-color: rgba(17, 19, 24, 0.22);
+  box-shadow: var(--shadow-modal);
+}
+
+
+/* Ion Zoom Blinking Controls (< / >) with Fitts >= 24px hit targets */
+.ion-zoom-card .ion-zoom-blink-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ion-zoom-card [data-zoom-prev-ion],
+.ion-zoom-card [data-zoom-next-ion] {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-secondary);
+  transition: background-color 140ms var(--ease-flow), color 140ms ease;
+}
+
+.ion-zoom-card [data-zoom-prev-ion]:hover:not(:disabled),
+.ion-zoom-card [data-zoom-next-ion]:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-blink-group {
+  background: rgba(244, 244, 238, 0.96);
+  border-color: rgba(17, 19, 24, 0.18);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-prev-ion],
+[data-theme='light'] .ion-zoom-card [data-zoom-next-ion] {
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-prev-ion]:hover:not(:disabled),
+[data-theme='light'] .ion-zoom-card [data-zoom-next-ion]:hover:not(:disabled) {
+  background: rgba(17, 19, 24, 0.08);
+  color: var(--text-primary);
+}
+
+/* Ion Zoom Measure Chip & EW/AOD Caliper Readout Bar */
+.ion-zoom-card [data-zoom-measure] {
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ion-zoom-card [data-zoom-measure]:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ion-zoom-card [data-zoom-measure].active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  box-shadow: var(--glass-specular);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-measure] {
+  background: rgba(17, 19, 24, 0.045);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-measure].active {
+  background: rgba(154, 101, 8, 0.14);
+  border-color: rgba(154, 101, 8, 0.50);
+  color: #5c3b00;
+}
+
+.ion-zoom-card [data-zoom-caliper-readout] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--accent-border);
+  background: rgba(220, 168, 67, 0.10);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.ion-zoom-card [data-zoom-caliper-readout][hidden] {
+  display: none !important;
+}
+
+.ion-zoom-card [data-zoom-copy-caliper],
+.ion-zoom-card [data-zoom-clear-caliper] {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-caliper-readout] {
+  background: rgba(154, 101, 8, 0.09);
+  border-bottom-color: rgba(154, 101, 8, 0.34);
+  color: #111318;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-caliper-tag {
+  background: rgba(154, 101, 8, 0.16);
+  border-color: rgba(154, 101, 8, 0.42);
+  color: #5c3b00;
+}
+
+
+.ion-zoom-card [data-zoom-view] {
+  font-family: var(--font-sans);
+  color: var(--text-secondary);
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+
+.ion-zoom-card [data-zoom-view]:hover {
+  color: var(--text-primary);
+}
+
+.ion-zoom-card [data-zoom-view].active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+  font-weight: 600;
+  box-shadow: var(--glass-specular);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-view] {
+  color: #3f4552;
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-view]:hover {
+  color: #111318;
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-view].active {
+  background: #ffffff;
+  color: #5c3b00;
+  border-color: var(--accent-border);
+}
+
+[data-zoom-view]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
+}
+
+
+@media (max-width: 1180px) {
+  .ion-zoom-card .ion-zoom-subbar {
+    padding: 6px 12px;
+    gap: 6px 10px;
+  }
+
+  .ion-zoom-card .ion-zoom-toggles {
+    gap: 4px;
+  }
+
+  .ion-zoom-card .ion-zoom-toggles .segmented-btn,
+  .ion-zoom-card .ion-zoom-toggles .toggle-chip {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+}
+
+/* ===== Wave 24B: Multi-Instrument LSF Comparison Overlay in IonZoomModal ===== */
+.ion-zoom-lsf-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ion-zoom-lsf-picker.is-active {
+  border-color: rgba(20, 217, 176, 0.52);
+  background: rgba(20, 217, 176, 0.10);
+}
+
+[data-theme='light'] .ion-zoom-lsf-picker.is-active {
+  border-color: rgba(0, 134, 99, 0.52);
+  background: rgba(0, 134, 99, 0.09);
+}
+
+.ion-zoom-lsf-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ion-zoom-lsf-picker.is-active .ion-zoom-lsf-label {
+  color: #2dd4bf;
+}
+
+[data-theme='light'] .ion-zoom-lsf-picker.is-active .ion-zoom-lsf-label {
+  color: #007a5a;
+}
+
+.ion-zoom-lsf-select {
+  height: 20px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ion-zoom-lsf-select:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+.ion-zoom-lsf-picker:focus-within {
+  border-color: var(--gold);
+}
+
+.ion-zoom-lsf-select option {
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+}
+
+.ion-zoom-lsf-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 6px 16px;
+  border-bottom: 1px solid rgba(20, 217, 176, 0.28);
+  background: rgba(20, 217, 176, 0.08);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+[data-theme='light'] .ion-zoom-lsf-bar {
+  border-bottom-color: rgba(0, 134, 99, 0.28);
+  background: rgba(0, 134, 99, 0.075);
+}
+
+.ion-zoom-lsf-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ion-zoom-lsf-swatch {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px dashed #14d9b0;
+  flex-shrink: 0;
+}
+
+[data-theme='light'] .ion-zoom-lsf-swatch {
+  border-top-color: #008663;
+}
+
+.ion-zoom-lsf-tag {
+  font-weight: 650;
+  color: #2dd4bf;
+}
+
+[data-theme='light'] .ion-zoom-lsf-tag {
+  color: #007a5a;
+}
+
+.ion-zoom-lsf-sep {
+  display: inline-block;
+  width: 1px;
+  height: 11px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.ion-zoom-lsf-metrics strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.ion-zoom-lsf-delta {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  background: rgba(20, 217, 176, 0.14);
+  border: 1px solid rgba(20, 217, 176, 0.38);
+  color: #5eead4;
+}
+
+[data-theme='light'] .ion-zoom-lsf-delta {
+  background: rgba(0, 134, 99, 0.12);
+  border-color: rgba(0, 134, 99, 0.36);
+  color: #00664b;
+}
+
+.ion-zoom-lsf-clear {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ion-zoom-lsf-clear:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+

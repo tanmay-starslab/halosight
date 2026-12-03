@@ -899,11 +899,13 @@ impl YtWorkerManager {
             None => true,
             Some(proc) => matches!(proc.child.try_wait(), Ok(Some(_)) | Err(_)),
         };
-        if need_spawn {
-            *guard = Some(Self::spawn_process()?);
-        }
-
-        let proc = guard.as_mut().expect("worker just spawned");
+        let proc = if need_spawn {
+            guard.insert(Self::spawn_process()?)
+        } else if let Some(existing) = guard.as_mut() {
+            existing
+        } else {
+            guard.insert(Self::spawn_process()?)
+        };
 
         let io_fut = async {
             proc.stdin

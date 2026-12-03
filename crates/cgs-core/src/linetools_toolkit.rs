@@ -1342,15 +1342,45 @@ fn validate_request(req: &LinetoolsToolkitRequest) -> Result<Vec<AtomicTransitio
 /// Relativistic Doppler velocity (`km/s`) for observed wavelength `lambda_obs_a`
 /// relative to rest wavelength `lambda_rest_a` at absorber redshift `z_abs`.
 pub fn relativistic_velocity_kms(lambda_obs_a: f64, lambda_rest_a: f64, z_abs: f64) -> f64 {
-    let ratio = lambda_obs_a / (lambda_rest_a * (1.0 + z_abs));
+    if !lambda_obs_a.is_finite()
+        || !lambda_rest_a.is_finite()
+        || !z_abs.is_finite()
+        || lambda_rest_a <= 0.0
+        || z_abs <= -1.0
+    {
+        return 0.0;
+    }
+    if lambda_obs_a <= 0.0 {
+        return -C_KMS;
+    }
+    let denom = lambda_rest_a * (1.0 + z_abs);
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let ratio = lambda_obs_a / denom;
+    if !ratio.is_finite() || ratio >= 1.0e8 {
+        return C_KMS;
+    }
+    if ratio <= 1.0e-8 {
+        return -C_KMS;
+    }
     let r2 = ratio * ratio;
     C_KMS * (r2 - 1.0) / (r2 + 1.0)
 }
 
 /// Inverse relativistic Doppler transformation: observed wavelength (`A`) for rest-frame velocity `v_kms`.
 pub fn wavelength_from_velocity_a(v_kms: f64, lambda_rest_a: f64, z_abs: f64) -> f64 {
-    let beta = (v_kms / C_KMS).clamp(-0.99, 0.99);
-    lambda_rest_a * (1.0 + z_abs) * ((1.0 + beta) / (1.0 - beta)).sqrt()
+    if !lambda_rest_a.is_finite() || lambda_rest_a <= 0.0 {
+        return 0.0;
+    }
+    let z_safe = if z_abs.is_finite() {
+        z_abs.max(-0.999_999)
+    } else {
+        0.0
+    };
+    let v_safe = if v_kms.is_finite() { v_kms } else { 0.0 };
+    let beta = (v_safe / C_KMS).clamp(-0.99, 0.99);
+    lambda_rest_a * (1.0 + z_safe) * ((1.0 + beta) / (1.0 - beta)).sqrt()
 }
 
 /// Complex helper for Humlicek (1982) W4 Faddeeva/Voigt evaluation.
@@ -1511,16 +1541,23 @@ fn synthesize_velocity_slice(
     let n_pix = ((2.0 * v_window_kms / dv_target).round() as usize).clamp(81, MAX_VELOCITY_PIXELS);
     let dv = (2.0 * v_window_kms) / ((n_pix - 1) as f64);
 
+    let half_kernel = ((4.0 * sigma_lsf_kms / dv).ceil() as usize).clamp(1, 2048);
+    let n_padded = n_pix + 2 * half_kernel;
+
     let mut v_grid = Vec::with_capacity(n_pix);
     let mut lam_grid = Vec::with_capacity(n_pix);
-    let mut flux_intrinsic = Vec::with_capacity(n_pix);
-
-    let lambda_cm = t.lambda_rest_a * 1e-8;
     for i in 0..n_pix {
         let v = -v_window_kms + (i as f64) * dv;
         v_grid.push(v);
         lam_grid.push(wavelength_from_velocity_a(v, t.lambda_rest_a, z_abs));
+    }
 
+    // Evaluate intrinsic Voigt flux on an extended padded grid so LSF convolution
+    // neither truncates broad kernels nor suffers edge-clamping artifacts.
+    let mut flux_intrinsic = Vec::with_capacity(n_padded);
+    let lambda_cm = t.lambda_rest_a * 1e-8;
+    for p in 0..n_padded {
+        let v = -v_window_kms + ((p as isize - half_kernel as isize) as f64) * dv;
         let mut tau_total = 0.0;
         for comp in components {
             if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
@@ -1543,7 +1580,6 @@ fn synthesize_velocity_slice(
     }
 
     // Convolve with Gaussian LSF kernel
-    let half_kernel = ((4.0 * sigma_lsf_kms / dv).ceil() as usize).clamp(1, 40);
     let mut kernel = Vec::with_capacity(2 * half_kernel + 1);
     let mut k_sum = 0.0;
     for k in -(half_kernel as isize)..=(half_kernel as isize) {
@@ -1560,9 +1596,7 @@ fn synthesize_velocity_slice(
     for (i, slot) in flux_conv.iter_mut().enumerate() {
         let mut acc = 0.0;
         for (idx, &w) in kernel.iter().enumerate() {
-            let offset = idx as isize - half_kernel as isize;
-            let j = (i as isize + offset).clamp(0, (n_pix - 1) as isize) as usize;
-            acc += flux_intrinsic[j] * w;
+            acc += flux_intrinsic[i + idx] * w;
         }
         *slot = acc;
     }
@@ -1663,10 +1697,12 @@ fn analyze_transition(
         let f = flux[i];
         let e = err[i].max(1e-4);
         let in_win = v >= v_int_min_kms && v <= v_int_max_kms;
-        let floor = (1.5 * e).max(0.02);
+        let floor = (1.5 * e).clamp(0.02, 1.0);
         let saturated = f < floor;
         let f_clamped = f.clamp(floor, 1.5);
-        let tau_a = (-f_clamped.ln()).max(0.0);
+        // Preserve signed apparent optical depth tau_a = -ln(F) per Savage & Sembach (1991)
+        // so continuum noise fluctuations (F > 1) cancel rather than biasing N_a high.
+        let tau_a = -f_clamped.ln();
         let sigma_tau = e / f_clamped;
         let n_a_v = aodm_scale * tau_a;
         let sigma_n_a_v = aodm_scale * sigma_tau;
@@ -1721,13 +1757,14 @@ fn analyze_transition(
         n_a_cm2 += p.n_a_v * dv;
         var_n_a_cm2 += (p.sigma_n_a_v * dv).powi(2);
 
-        peak_tau_a = peak_tau_a.max(p.tau_a);
+        let tau_pos = p.tau_a.max(0.0);
+        peak_tau_a = peak_tau_a.max(tau_pos);
         min_flux = min_flux.min(p.flux);
         if p.saturated {
             any_saturated = true;
         }
 
-        let w_tau = p.tau_a * dv;
+        let w_tau = tau_pos * dv;
         tau_dv_sum += w_tau;
         v_tau_sum += p.v_kms * w_tau;
         v2_tau_sum += p.v_kms * p.v_kms * w_tau;
@@ -2659,5 +2696,144 @@ mod tests {
         assert!(res.run_linetools_py.contains("flux = np.array(["));
         assert!(res.run_linetools_py.contains("sig = np.array(["));
         assert!(res.run_linetools_py.contains("XSpectrum1D.from_tuple((wave, flux, sig))"));
+    }
+
+    #[test]
+    fn a56a_05_large_error_pixels_do_not_panic_in_analyze_transition() {
+        let t = find_transition_by_id("OVI 1031").expect("OVI 1031");
+        let z_abs = 0.2;
+        let n = 61usize;
+        let mut wave = Vec::with_capacity(n);
+        let mut flux = Vec::with_capacity(n);
+        let mut err = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = -200.0 + (i as f64) * (400.0 / ((n - 1) as f64));
+            wave.push(wavelength_from_velocity_a(v, t.lambda_rest_a, z_abs));
+            flux.push(if i == 30 { 0.85 } else { 1.0 });
+            // Include chip-gap / bad pixels with error > 1.0 (previously panicked in f.clamp)
+            err.push(if i == 30 { 2.5 } else if i == 31 { 1.2 } else { 0.05 });
+        }
+        let req = LinetoolsToolkitRequest {
+            preset_id: "large_err_guard".to_string(),
+            z_abs,
+            transitions: vec!["OVI 1031".to_string()],
+            v_window_kms: 200.0,
+            v_int_min_kms: -100.0,
+            v_int_max_kms: 100.0,
+            resolving_power: 20_000.0,
+            snr: 20.0,
+            seed: 1,
+            catalog_query: None,
+            catalog_lambda_min_a: None,
+            catalog_lambda_max_a: None,
+            spectrum: Some(ObservedSpectrum1D {
+                wavelength_obs_a: wave,
+                flux,
+                error: err,
+            }),
+            synthetic_components: None,
+        };
+        let res = run_linetools_toolkit(&req).expect("error > 1.0 pixels must not panic");
+        assert_eq!(res.analyses.len(), 1);
+        assert!(res.analyses[0].log_n_a.is_finite());
+        assert!(res.analyses[0].ew_rest_ma.is_finite());
+    }
+
+    #[test]
+    fn a56a_12_signed_aodm_unbiased_and_conserves_optically_thin_ew_na() {
+        let t = find_transition_by_id("OVI 1031").expect("OVI 1031");
+        let z_abs = 0.25;
+        let n = 121usize;
+        let dv = 300.0 / ((n - 1) as f64);
+
+        // 1. Symmetric multiplicative continuum noise around F = 1.0 must integrate to N_a ~ 0
+        let mut v_grid = Vec::with_capacity(n);
+        let mut lam_grid = Vec::with_capacity(n);
+        let mut flux = Vec::with_capacity(n);
+        let err = vec![0.05; n];
+        for i in 0..n {
+            let v = -150.0 + (i as f64) * dv;
+            v_grid.push(v);
+            lam_grid.push(wavelength_from_velocity_a(v, t.lambda_rest_a, z_abs));
+            // Alternating 1.05 and 1/1.05 gives exact zero mean of -ln(F)
+            flux.push(if i % 2 == 0 { 1.05 } else { 1.0 / 1.05 });
+        }
+        let buf_noise = VelocitySliceBuffers {
+            v_grid: v_grid.clone(),
+            lam_grid: lam_grid.clone(),
+            flux,
+            err: err.clone(),
+        };
+        let an_noise = analyze_transition(&t, z_abs, -120.0, 120.0, &buf_noise);
+        assert_eq!(an_noise.flag, "upper_limit");
+        assert!(
+            an_noise.n_a_cm2.abs() < 2.0e12,
+            "symmetric continuum noise must not bias N_a high: got {}",
+            an_noise.n_a_cm2
+        );
+
+        // 2. Optically thin line (tau_0 = 0.04) must satisfy Savage & Sembach (1991):
+        //    N_a = 1.13e20 * W_r(A) / (f * lambda_A^2)
+        let b_kms = 25.0;
+        let tau_0 = 0.04;
+        let flux_thin: Vec<f64> = v_grid
+            .iter()
+            .map(|&v| (-tau_0 * (-(v / b_kms).powi(2)).exp()).exp())
+            .collect();
+        let buf_thin = VelocitySliceBuffers {
+            v_grid,
+            lam_grid,
+            flux: flux_thin,
+            err: vec![0.002; n],
+        };
+        let an_thin = analyze_transition(&t, z_abs, -120.0, 120.0, &buf_thin);
+        let n_from_ew =
+            1.13e20 * an_thin.ew_rest_a / (t.f_osc * t.lambda_rest_a * t.lambda_rest_a);
+        let rel_diff = ((an_thin.n_a_cm2 - n_from_ew) / n_from_ew).abs();
+        assert!(
+            rel_diff < 0.03,
+            "optically thin AODM N_a ({:.3e}) must match EW linear-COG N ({:.3e}), rel_diff={rel_diff:.4}",
+            an_thin.n_a_cm2,
+            n_from_ew
+        );
+    }
+
+    #[test]
+    fn a56a_21_low_resolving_power_narrow_window_preserves_lsf_broadening() {
+        let t = find_transition_by_id("CIV 1548").expect("CIV 1548");
+        let mut comp_map = BTreeMap::new();
+        comp_map.insert("CIV".to_string(), 13.5);
+        let comp = SyntheticAbsComponent {
+            v_offset_kms: 0.0,
+            b_kms: 10.0,
+            log_n_by_ion: comp_map,
+        };
+        // R = 1000 => FWHM = 299.8 km/s, sigma_lsf = 127.3 km/s >> v_window = 30 km/s.
+        // With un-truncated padded convolution, the narrow b=10 km/s trough is heavily
+        // diluted across +/-4*sigma_lsf, so central flux remains > 0.94 (vs. < 0.78 when
+        // truncated to half_kernel = 40 pixels).
+        let buf = synthesize_velocity_slice(&t, 0.5, 30.0, 1_000.0, 500.0, 7, &[comp]);
+        let mid = buf.flux.len() / 2;
+        assert!(
+            buf.flux[mid] > 0.92,
+            "R=1000 LSF must strongly broaden narrow b=10 km/s line, got central flux {}",
+            buf.flux[mid]
+        );
+    }
+
+    #[test]
+    fn a56a_24_doppler_helpers_guard_non_finite_and_out_of_domain() {
+        assert!(relativistic_velocity_kms(1500.0, 1000.0, -1.0).is_finite());
+        assert!(relativistic_velocity_kms(1500.0, 0.0, 0.5).is_finite());
+        assert!(relativistic_velocity_kms(1e200, 1.0, 0.0).is_finite());
+        assert_eq!(relativistic_velocity_kms(1e200, 1.0, 0.0), C_KMS);
+        assert_eq!(relativistic_velocity_kms(0.0, 1215.67, 0.2), -C_KMS);
+        assert!(relativistic_velocity_kms(f64::NAN, 1215.67, 0.2).is_finite());
+
+        let w_neg_z = wavelength_from_velocity_a(100.0, 1215.67, -2.0);
+        assert!(w_neg_z.is_finite() && w_neg_z > 0.0);
+        let w_nan_v = wavelength_from_velocity_a(f64::NAN, 1215.67, 0.5);
+        assert!(w_nan_v.is_finite() && (w_nan_v - 1215.67 * 1.5).abs() < 1e-6);
+        assert_eq!(wavelength_from_velocity_a(0.0, -10.0, 0.5), 0.0);
     }
 }

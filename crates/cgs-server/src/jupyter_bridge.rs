@@ -498,16 +498,41 @@ print(json.dumps({
         &[("PYTHONDONTWRITEBYTECODE", "1"), ("MPLBACKEND", "Agg")],
     );
 
-    let output = std::process::Command::new("python3")
+    const MAX_PYTHON_PROBE_STDOUT_BYTES: usize = 256 * 1024;
+    let spawned = std::process::Command::new("python3")
         .arg("-c")
         .arg(probe_script)
         .env_clear()
         .envs(clean_env)
-        .output();
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 
-    match output {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(_) => return fallback_probe(scripts_dir),
+    };
+
+    let mut stdout_buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::Read;
+        let limit = (MAX_PYTHON_PROBE_STDOUT_BYTES as u64).saturating_add(1);
+        if stdout.take(limit).read_to_end(&mut stdout_buf).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return fallback_probe(scripts_dir);
+        }
+    }
+    if stdout_buf.len() > MAX_PYTHON_PROBE_STDOUT_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return fallback_probe(scripts_dir);
+    }
+
+    match child.wait() {
+        Ok(status) if status.success() => {
+            let stdout = String::from_utf8_lossy(&stdout_buf);
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
                 return PythonEnvProbe {
                     python_available: true,

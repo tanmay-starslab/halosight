@@ -1,3 +1,4 @@
+import '../styles/command-palette.css';
 import {
   CATALOG_OBJECTS,
   EMISSION_LINES_12,

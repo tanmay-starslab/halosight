@@ -879,7 +879,9 @@ pub fn mount_science_lab_routes(
         .route(
             "/api/export/fits-2d",
             post(fits_export_api::export_fits_2d_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    fits_export_api::MAX_FITS_2D_BODY_BYTES,
+                ))
                 .layer(axum::middleware::from_fn_with_state(
                     fits_2d_export_sem,
                     fits_export_api::fits_2d_concurrency_guard_middleware,
@@ -893,7 +895,12 @@ pub fn mount_science_lab_routes(
         .route(
             "/api/export/paper-package",
             post(paper_package_api::export_paper_package_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    paper_package_api::MAX_PAPER_PACKAGE_BODY_BYTES,
+                ))
+                .layer(axum::middleware::from_fn(
+                    paper_package_api::limit_paper_package_concurrency,
+                )),
         )
         // Wave 65B: Planetary Habitability, Kopparapu+13 HZ, 1D Climate EBM & Tidal-Locking Studio
         .route(

@@ -109,11 +109,17 @@ impl FlatLcdmCosmology {
         HUBBLE_TIME_UNIT_GYR_KMS_MPC / self.h0_kms_mpc
     }
 
+    /// Dimensionless squared Hubble parameter $E^2(z) = (H(z)/H_0)^2 = \Omega_m (1+z)^3 + \Omega_\Lambda$.
+    #[inline]
+    pub fn e_z_sq(self, z: f64) -> f64 {
+        let zp1 = 1.0 + z.max(0.0);
+        self.omega_m * zp1 * zp1 * zp1 + self.omega_l
+    }
+
     /// Dimensionless Hubble parameter $E(z) = H(z) / H_0 = \sqrt{\Omega_m (1+z)^3 + \Omega_\Lambda}$.
     #[inline]
     pub fn e_z(self, z: f64) -> f64 {
-        let zp1 = 1.0 + z.max(0.0);
-        (self.omega_m * zp1 * zp1 * zp1 + self.omega_l).sqrt()
+        self.e_z_sq(z).sqrt()
     }
 
     /// Luminosity distance $d_L(z)$ in Mpc via 16-point Gauss-Legendre quadrature
@@ -127,6 +133,8 @@ impl FlatLcdmCosmology {
         let one_minus_w_lo = z_clamped / (sqrt_zp1 * (sqrt_zp1 + 1.0));
         let w_half = 0.5 * one_minus_w_lo;
         let w_mid = 0.5 * (1.0 + w_lo);
+        let om = self.omega_m;
+        let ol = self.omega_l;
         let mut sum = 0.0;
         for i in 0..8 {
             let dw = w_half * GL16_HALF_X[i];
@@ -134,9 +142,10 @@ impl FlatLcdmCosmology {
             let wp = w_mid + dw;
             let wm2 = wm * wm;
             let wp2 = wp * wp;
-            let fm = 1.0 / (self.omega_m + self.omega_l * wm2 * wm2 * wm2).sqrt();
-            let fp = 1.0 / (self.omega_m + self.omega_l * wp2 * wp2 * wp2).sqrt();
-            sum += GL16_HALF_W[i] * (fm + fp);
+            let sm = (om + ol * wm2 * wm2 * wm2).sqrt();
+            let sp = (om + ol * wp2 * wp2 * wp2).sqrt();
+            // 1/sm + 1/sp = (sm + sp) / (sm * sp): halves the divisions in the inner loop
+            sum += GL16_HALF_W[i] * ((sm + sp) / (sm * sp));
         }
         let dc = 2.0 * w_half * sum;
         (1.0 + z_clamped) * (C_KMS / self.h0_kms_mpc) * dc
@@ -165,20 +174,35 @@ impl FlatLcdmCosmology {
     /// clamped to `[0.0, 40.0]`.
     #[inline]
     pub fn redshift_from_cosmic_age(self, t_gyr: f64) -> f64 {
-        let t0 = self.cosmic_age_gyr(0.0);
-        if t_gyr >= t0 {
-            return 0.0;
-        }
         if t_gyr <= 0.05 {
+            // Preserve t_gyr >= t0 precedence when t0 <= 0.05 (degenerate cosmology)
+            if self.omega_m <= 0.0 {
+                return 0.0;
+            }
+            let t0 = self.cosmic_age_gyr(0.0);
+            if t_gyr >= t0 {
+                return 0.0;
+            }
             return 40.0;
         }
+        let t_h = self.t_hubble_gyr();
         let a = if self.omega_l > 0.0 && self.omega_m > 0.0 {
             let sqrt_ol = self.omega_l.sqrt();
-            let s = (1.5 * sqrt_ol * t_gyr / self.t_hubble_gyr()).sinh();
-            let a_3_2 = (self.omega_m / self.omega_l).sqrt() * s;
+            let sqrt_ol_over_om = (self.omega_l / self.omega_m).sqrt();
+            let t0 = (2.0 * t_h / (3.0 * sqrt_ol)) * sqrt_ol_over_om.asinh();
+            if t_gyr >= t0 {
+                return 0.0;
+            }
+            let s = (1.5 * sqrt_ol * t_gyr / t_h).sinh();
+            let a_3_2 = s / sqrt_ol_over_om;
             (a_3_2 * a_3_2).cbrt()
         } else if self.omega_m > 0.0 {
-            let a_3_2 = 1.5 * self.omega_m.sqrt() * t_gyr / self.t_hubble_gyr();
+            let sqrt_om = self.omega_m.sqrt();
+            let t0 = 2.0 * t_h / (3.0 * sqrt_om);
+            if t_gyr >= t0 {
+                return 0.0;
+            }
+            let a_3_2 = 1.5 * sqrt_om * t_gyr / t_h;
             (a_3_2 * a_3_2).cbrt()
         } else {
             return 0.0;
@@ -192,37 +216,45 @@ impl FlatLcdmCosmology {
     /// Critical density $\rho_{\mathrm{crit}}(z) = 3 H(z)^2 / (8\pi G)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
     #[inline]
     pub fn rho_crit_msun_kpc3(self, z: f64) -> f64 {
-        let h = self.h0_kms_mpc / 100.0;
-        let ez = self.e_z(z);
-        RHO_CRIT_0_H2_MSUN_KPC3 * h * h * ez * ez
+        let h = self.h0_kms_mpc * 0.01;
+        RHO_CRIT_0_H2_MSUN_KPC3 * h * h * self.e_z_sq(z)
     }
 
     /// Critical overdensity virial radius $R_{200c}(M_{200c}, z)$ in kpc.
     #[inline]
     pub fn r200c_kpc(self, m200c_msun: f64, z: f64) -> f64 {
+        const THREE_OVER_800PI: f64 = 3.0 / (4.0 * std::f64::consts::PI * 200.0);
         let m = m200c_msun.max(1.0);
         let rho_c = self.rho_crit_msun_kpc3(z);
-        ((3.0 * m) / (4.0 * std::f64::consts::PI * 200.0 * rho_c)).cbrt()
+        (THREE_OVER_800PI * m / rho_c).cbrt()
     }
 
     /// Bryan & Norman (1998, ApJ 495, 80, Eq. 6) spherical-collapse virial overdensity
     /// $\Delta_{\mathrm{vir}}(z) = 18\pi^2 + 82 x - 39 x^2$ with $x = \Omega_m(z) - 1$.
     #[inline]
     pub fn bryan_norman_delta_vir(self, z: f64) -> f64 {
+        const EIGHTEEN_PI2: f64 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
         let zp1 = 1.0 + z.max(0.0);
         let om_z_num = self.omega_m * zp1 * zp1 * zp1;
         let ez2 = om_z_num + self.omega_l;
         let x = (om_z_num / ez2) - 1.0;
-        18.0 * std::f64::consts::PI * std::f64::consts::PI + 82.0 * x - 39.0 * x * x
+        EIGHTEEN_PI2 + 82.0 * x - 39.0 * x * x
     }
 
     /// Bryan & Norman (1998) virial radius $R_{\mathrm{vir}}(M_{\mathrm{vir}}, z)$ in kpc.
     #[inline]
     pub fn r_vir_bryan_norman_kpc(self, m_vir_msun: f64, z: f64) -> f64 {
+        const THREE_OVER_4PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
+        const EIGHTEEN_PI2: f64 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
         let m = m_vir_msun.max(1.0);
-        let delta = self.bryan_norman_delta_vir(z);
-        let rho_c = self.rho_crit_msun_kpc3(z);
-        ((3.0 * m) / (4.0 * std::f64::consts::PI * delta * rho_c)).cbrt()
+        let zp1 = 1.0 + z.max(0.0);
+        let om_z_num = self.omega_m * zp1 * zp1 * zp1;
+        let ez2 = om_z_num + self.omega_l;
+        let x = (om_z_num / ez2) - 1.0;
+        let delta = EIGHTEEN_PI2 + 82.0 * x - 39.0 * x * x;
+        let h = self.h0_kms_mpc * 0.01;
+        let rho_c = RHO_CRIT_0_H2_MSUN_KPC3 * h * h * ez2;
+        (THREE_OVER_4PI * m / (delta * rho_c)).cbrt()
     }
 
     /// Virial temperature $T_{200c} = \frac{\mu m_p G M_{200c}}{2 k_B R_{200c}}$ in K
@@ -484,6 +516,60 @@ mod tests {
                     "luminosity_distance_mpc GL16 mismatch at z={z} ({cosmo:?}): got={dl_got} vs ref={dl_ref} (rel={dl_rel:.3e})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn batch24_hoisted_virial_and_inverse_age_exact_parity() {
+        let cosmologies = [
+            FlatLcdmCosmology::PLANCK18,
+            FlatLcdmCosmology::CONCORDANCE_H70,
+            FlatLcdmCosmology {
+                h0_kms_mpc: 70.0,
+                omega_m: 1.0,
+                omega_l: 0.0,
+            },
+        ];
+        for cosmo in cosmologies {
+            for &z in &[0.0_f64, 0.25, 1.0, 3.0, 8.0] {
+                let h = cosmo.h0_kms_mpc / 100.0;
+                let ez_ref = cosmo.e_z(z);
+                let rho_ref = RHO_CRIT_0_H2_MSUN_KPC3 * h * h * ez_ref * ez_ref;
+                let rho_got = cosmo.rho_crit_msun_kpc3(z);
+                assert!(
+                    (rho_got - rho_ref).abs() / rho_ref < 1e-14,
+                    "rho_crit mismatch at z={z}: {rho_got} vs {rho_ref}"
+                );
+
+                for &m in &[1.0e10_f64, 1.0e12, 1.0e15] {
+                    let r200_ref = ((3.0 * m) / (4.0 * std::f64::consts::PI * 200.0 * rho_ref)).cbrt();
+                    let r200_got = cosmo.r200c_kpc(m, z);
+                    assert!(
+                        (r200_got - r200_ref).abs() / r200_ref < 1e-14,
+                        "r200c mismatch at M={m:.1e}, z={z}: {r200_got} vs {r200_ref}"
+                    );
+
+                    let delta_ref = cosmo.bryan_norman_delta_vir(z);
+                    let rvir_ref = ((3.0 * m) / (4.0 * std::f64::consts::PI * delta_ref * rho_ref)).cbrt();
+                    let rvir_got = cosmo.r_vir_bryan_norman_kpc(m, z);
+                    assert!(
+                        (rvir_got - rvir_ref).abs() / rvir_ref < 1e-14,
+                        "r_vir_bn mismatch at M={m:.1e}, z={z}: {rvir_got} vs {rvir_ref}"
+                    );
+                }
+
+                // Inverse age boundary & interior checks
+                let t = cosmo.cosmic_age_gyr(z);
+                if t > 0.05 {
+                    let z_rec = cosmo.redshift_from_cosmic_age(t);
+                    assert!(
+                        (z_rec - z).abs() <= 1e-12 * (1.0 + z),
+                        "redshift_from_cosmic_age parity failed at z={z}: got {z_rec}"
+                    );
+                }
+            }
+            assert_eq!(cosmo.redshift_from_cosmic_age(100.0), 0.0);
+            assert_eq!(cosmo.redshift_from_cosmic_age(0.01), 40.0);
         }
     }
 }

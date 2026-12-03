@@ -758,7 +758,7 @@ fn compute_staeckel_actions(
     let u_pot = |u: f64| -> f64 {
         let su = u.sinh();
         let r_u = (delta * su).max(1.0e-4);
-        su * su * pot.phi(r_u, 0.0)
+        (su * su + 1.0) * pot.phi(r_u, 0.0)
     };
     let v_pot = |v: f64| -> f64 {
         let sv = v.sin().abs().max(1.0e-5);
@@ -1099,8 +1099,9 @@ fn compute_velocity_moments(
     let v_esc2_bound = 0.96 * v_esc * v_esc;
     let r_safe = r_cyl.max(0.1);
     let j_phi_circ = r_cyl * vc;
-    let er_phi_coeff =
-        0.5 * (kappa * kappa / (4.0 * (vc / r_safe).powi(2)).max(0.5)) / (r_safe * r_safe);
+    let omega = vc / r_safe;
+    let epi_ratio = (4.0 * omega * omega / (kappa * kappa).max(1.0e-12)).clamp(1.0, 4.0);
+    let er_phi_coeff = 0.5 * epi_ratio / (r_safe * r_safe);
     let inv_kappa = 1.0 / kappa.max(1.0e-3);
     let inv_nu = 1.0 / nu.max(1.0e-3);
 
@@ -2082,9 +2083,13 @@ mod tests {
                                 continue;
                             }
                             let j_phi = r * vp;
+                            let omega_ref = vc_comp / r.max(0.1);
+                            let epi_ratio_ref =
+                                (4.0 * omega_ref * omega_ref / (kappa * kappa).max(1.0e-12))
+                                    .clamp(1.0, 4.0);
                             let e_r = 0.5 * vr * vr
                                 + 0.5
-                                    * (kappa * kappa / (4.0 * (vc_comp / r.max(0.1)).powi(2)).max(0.5))
+                                    * epi_ratio_ref
                                     * ((j_phi - j_phi_circ) / r.max(0.1)).powi(2);
                             let fval = evaluate_df(
                                 req,
@@ -2117,6 +2122,80 @@ mod tests {
                     assert!((mom.sigma_z - ref_sz).abs() < 1e-10);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wave79e_staeckel_fudge_conserves_radial_action_and_brackets_turning_points() {
+        // Binney (2012, MNRAS 426, 1324, Eqs. 11-14): U(u) = (sinh^2(u) + 1) * Phi(Delta*sinh(u), 0)
+        // must conserve radial action J_r along an eccentric orbit in an axisymmetric potential.
+        let req = AgamaToolkitRequest::default();
+        let pot = GalacticPotential::from_request(&req);
+
+        // Leapfrog integrate an eccentric orbit in the meridional (R, z) plane with conserved L_z
+        let mut r = 8.0_f64;
+        let mut z = 0.5_f64;
+        let mut vr = 45.0_f64;
+        let vphi0 = 210.0_f64;
+        let lz = r * vphi0;
+        let mut vz = 25.0_f64;
+
+        let dt = 0.0005_f64; // kpc / (km/s) ~ 0.49 Myr
+        let mut j_r_vals = Vec::new();
+        let mut j_z_vals = Vec::new();
+
+        for step in 0..=400 {
+            if step % 40 == 0 {
+                let vphi = lz / r;
+                let act = compute_staeckel_actions(&pot, r, z, vr, vphi, vz);
+                assert!(
+                    act.r_peri <= r + 0.05 && r <= act.r_apo + 0.05,
+                    "turning points [{}, {}] must bracket r={}",
+                    act.r_peri,
+                    act.r_apo,
+                    r
+                );
+                j_r_vals.push(act.j_r);
+                j_z_vals.push(act.j_z);
+            }
+            let (dphi_dr1, dphi_dz1) = pot.grad_phi(r, z);
+            let ar1 = -dphi_dr1 + (lz * lz) / (r * r * r);
+            vr += 0.5 * dt * ar1;
+            vz += 0.5 * dt * (-dphi_dz1);
+            r += dt * vr;
+            z += dt * vz;
+            let (dphi_dr2, dphi_dz2) = pot.grad_phi(r, z);
+            let ar2 = -dphi_dr2 + (lz * lz) / (r * r * r);
+            vr += 0.5 * dt * ar2;
+            vz += 0.5 * dt * (-dphi_dz2);
+        }
+
+        let jr_mean = j_r_vals.iter().sum::<f64>() / j_r_vals.len() as f64;
+        let jr_max_dev = j_r_vals
+            .iter()
+            .map(|&v| (v - jr_mean).abs() / jr_mean.max(1.0))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            jr_max_dev < 0.05,
+            "Staeckel-fudge J_r should be conserved to <5% along orbit, got max_dev={jr_max_dev:.4}, vals={j_r_vals:?}"
+        );
+    }
+
+    #[test]
+    fn wave79e_epicyclic_ratio_satisfies_lindblad_sigma_phi_over_sigma_r() {
+        // Binney & Tremaine (2008): sigma_phi / sigma_R = kappa / (2 * Omega) <= 1.0
+        // (~0.707 for a flat rotation curve), and must remain physical at large R where 4*Omega^2 < 0.5.
+        let req = AgamaToolkitRequest::default();
+        let pot = GalacticPotential::from_request(&req);
+        for &r_kpc in &[8.0_f64, 25.0, 80.0] {
+            let mom = compute_velocity_moments(&req, &pot, r_kpc);
+            let ratio = mom.sigma_phi / mom.sigma_r.max(1e-6);
+            assert!(
+                ratio > 0.35 && ratio < 1.0,
+                "at R={r_kpc} kpc, Lindblad epicyclic ratio sigma_phi/sigma_R must be in (0.35, 1.0), got {ratio:.4} (sigma_phi={}, sigma_r={})",
+                mom.sigma_phi,
+                mom.sigma_r
+            );
         }
     }
 }

@@ -3241,7 +3241,7 @@ pub async fn tng_spectra_load_local_handler(
                 .map_err(|e| ApiError::internal(format!("Invalid bridge match JSON: {e}")))?;
             Ok(Json(val))
         }
-        _ => unreachable!(),
+        _ => Err(ApiError::bad_request(format!("Unsupported action: {action}"))),
     }
 }
 

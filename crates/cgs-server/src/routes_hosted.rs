@@ -34,6 +34,36 @@ pub const MAX_CONCURRENT_HF_DOWNLOADS: usize = 4;
 /// Streaming read buffer size when serving cached files from disk (64 KiB).
 const DISK_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Maximum in-memory byte cap for hosted JSON catalogs and component manifests (16 MiB).
+pub(crate) const MAX_HOSTED_JSON_ASSET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum in-memory byte cap for bundled portal static assets (32 MiB).
+const MAX_HOSTED_PORTAL_ASSET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum in-memory byte cap for optional remote HF precomputed volume cubes (64 MiB).
+pub(crate) const MAX_HOSTED_VOLUME_ASSET_BYTES: usize = 64 * 1024 * 1024;
+
+async fn read_file_bounded(
+    file: tokio::fs::File,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed reading cached asset: {e}"),
+        )
+    })?;
+    if bytes.len() > max_bytes {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Asset exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(bytes)
+}
+
 static STREAM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
@@ -163,18 +193,17 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     state: &AppState,
     scale: Option<&str>,
     rel_path: &str,
+    max_bytes: usize,
 ) -> Option<Vec<u8>> {
     let scale_slug = scale?.trim().to_ascii_lowercase();
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = resolve_confined_hf_url(state, &proxy_path)?;
     let cache_path = state.cache.safe_path(entry.scale, &rel)?;
-    let (mut file, _hdr) =
+    let (file, _hdr) =
         fetch_and_cache_to_disk(state, &upstream_url, &cache_path, Some(Duration::from_secs(4)))
             .await
             .ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).await.ok()?;
-    Some(bytes)
+    read_file_bounded(file, max_bytes).await.ok()
 }
 
 /// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
@@ -835,25 +864,39 @@ async fn verify_open_file_confined(
 }
 
 /// Read a portal file after confirming both its canonical path and the opened file
-/// handle remain strictly confined inside `base` (eliminating check/use races).
+/// handle remain strictly confined inside `base` (eliminating check/use races) and enforcing
+/// an explicit `max_bytes` cap so oversized files return HTTP 413 instead of OOMing.
+async fn read_confined_portal_file_bounded(
+    base: &std::path::Path,
+    candidate: &std::path::Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, (StatusCode, String)> {
+    let Ok(canonical_base) = tokio::fs::canonicalize(base).await else {
+        return Ok(None);
+    };
+    let Ok(canonical_target) = tokio::fs::canonicalize(candidate).await else {
+        return Ok(None);
+    };
+    if !canonical_target.starts_with(&canonical_base) {
+        return Ok(None);
+    }
+    let Ok(file) = tokio::fs::File::open(&canonical_target).await else {
+        return Ok(None);
+    };
+    if !verify_open_file_confined(&file, &canonical_base, &canonical_target).await {
+        return Ok(None);
+    }
+    read_file_bounded(file, max_bytes).await.map(Some)
+}
+
 async fn read_confined_portal_file(
     base: &std::path::Path,
     candidate: &std::path::Path,
 ) -> Option<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    let canonical_base = tokio::fs::canonicalize(base).await.ok()?;
-    let canonical_target = tokio::fs::canonicalize(candidate).await.ok()?;
-    if !canonical_target.starts_with(&canonical_base) {
-        return None;
-    }
-    let mut file = tokio::fs::File::open(&canonical_target).await.ok()?;
-    if !verify_open_file_confined(&file, &canonical_base, &canonical_target).await {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).await.ok()?;
-    Some(bytes)
+    read_confined_portal_file_bounded(base, candidate, MAX_HOSTED_PORTAL_ASSET_BYTES)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Transparent local SSD cache proxy for Hugging Face datasets under `tanmay-starslab`:
@@ -1336,6 +1379,39 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
     let mut lines: HashMap<String, TngsLine> = HashMap::new();
     let mut skipped: Vec<String> = Vec::new();
 
+    fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
+        let end = off
+            .checked_add(2)
+            .ok_or_else(|| "truncated TNGS binary".to_string())?;
+        let slice = buf
+            .get(off..end)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .ok_or_else(|| "truncated TNGS binary".to_string())?;
+        Ok(u16::from_le_bytes(slice))
+    }
+
+    fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+        let end = off
+            .checked_add(4)
+            .ok_or_else(|| "truncated TNGS binary".to_string())?;
+        let slice = buf
+            .get(off..end)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .ok_or_else(|| "truncated TNGS binary".to_string())?;
+        Ok(u32::from_le_bytes(slice))
+    }
+
+    fn read_f64_le(buf: &[u8], off: usize) -> Result<f64, String> {
+        let end = off
+            .checked_add(8)
+            .ok_or_else(|| "truncated TNGS binary".to_string())?;
+        let slice = buf
+            .get(off..end)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+            .ok_or_else(|| "truncated TNGS binary".to_string())?;
+        Ok(f64::from_le_bytes(slice))
+    }
+
     if ver == 1 {
         const V1_KEYS: [&str; 3] = ["OVI", "HILyb", "CIII"];
         if nl != 3 {
@@ -1343,16 +1419,21 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
         }
         let mut o = 8usize;
         for &k in &V1_KEYS {
-            if o + 36 > len {
+            if o.checked_add(36).is_none_or(|end| end > len) {
                 return Err("truncated TNGS binary".to_string());
             }
-            let n = u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()) as usize;
-            let lam0 = f64::from_le_bytes(raw[o + 4..o + 12].try_into().unwrap());
-            let dlg = f64::from_le_bytes(raw[o + 12..o + 20].try_into().unwrap());
-            let rest = f64::from_le_bytes(raw[o + 20..o + 28].try_into().unwrap());
+            let n = read_u32_le(raw, o)? as usize;
+            let lam0 = read_f64_le(raw, o + 4)?;
+            let dlg = read_f64_le(raw, o + 12)?;
+            let rest = read_f64_le(raw, o + 20)?;
             o += 36;
+            if !(1..=TNGS_MAX_WEB_N).contains(&n) {
+                return Err(format!(
+                    "TNGS v1: line {k:?} has n {n} outside 1..{TNGS_MAX_WEB_N}"
+                ));
+            }
             let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v1 size overflow".to_string())?;
-            if o + payload_bytes > len {
+            if o.checked_add(payload_bytes).is_none_or(|end| end > len) {
                 return Err("truncated TNGS binary".to_string());
             }
             if k == "HILyb" || !reg.contains(k) {
@@ -1360,7 +1441,7 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
             } else {
                 let mut flux = Vec::with_capacity(n);
                 for i in 0..n {
-                    let q = u16::from_le_bytes(raw[o + 2 * i..o + 2 * i + 2].try_into().unwrap());
+                    let q = read_u16_le(raw, o + 2 * i)?;
                     flux.push(f64::from(q) / 65535.0);
                 }
                 let u0 = C_KMS * (lam0 / rest - 1.0);
@@ -1389,7 +1470,7 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
     if nl < 1 || nl > reg.len() {
         return Err(format!("TNGS v2: nlines {nl} outside 1..{}", reg.len()));
     }
-    let v_sys = f64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let v_sys = read_f64_le(raw, 8)?;
     if !v_sys.is_finite() {
         return Err("TNGS v2: v_sys not finite".to_string());
     }
@@ -1397,7 +1478,7 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
     let mut o = 16usize;
     let mut seen: HashSet<String> = HashSet::with_capacity(nl);
     for _ in 0..nl {
-        if o + 40 > len {
+        if o.checked_add(40).is_none_or(|end| end > len) {
             return Err("truncated TNGS binary".to_string());
         }
         let key_bytes = &raw[o..o + 8];
@@ -1414,10 +1495,10 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
             }
         }
 
-        let n = u32::from_le_bytes(raw[o + 8..o + 12].try_into().unwrap()) as usize;
-        let u0 = f64::from_le_bytes(raw[o + 16..o + 24].try_into().unwrap());
-        let du = f64::from_le_bytes(raw[o + 24..o + 32].try_into().unwrap());
-        let rest = f64::from_le_bytes(raw[o + 32..o + 40].try_into().unwrap());
+        let n = read_u32_le(raw, o + 8)? as usize;
+        let u0 = read_f64_le(raw, o + 16)?;
+        let du = read_f64_le(raw, o + 24)?;
+        let rest = read_f64_le(raw, o + 32)?;
         o += 40;
 
         if !seen.insert(key.clone()) {
@@ -1438,7 +1519,7 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
         }
 
         let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v2 size overflow".to_string())?;
-        if o + payload_bytes > len {
+        if o.checked_add(payload_bytes).is_none_or(|end| end > len) {
             return Err("truncated TNGS binary".to_string());
         }
         if !reg.contains(key.as_str()) {
@@ -1446,7 +1527,7 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
         } else {
             let mut flux = Vec::with_capacity(n);
             for i in 0..n {
-                let q = u16::from_le_bytes(raw[o + 2 * i..o + 2 * i + 2].try_into().unwrap());
+                let q = read_u16_le(raw, o + 2 * i)?;
                 flux.push(f64::from(q) / 65535.0);
             }
             lines.insert(key, TngsLine { n, u0, du, rest, flux });
@@ -1821,6 +1902,7 @@ pub(crate) async fn fetch_hosted_asset_bytes(
     state: &AppState,
     base_url: &str,
     rel_path: &str,
+    max_bytes: usize,
 ) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
     let rel_clean = rel_path.trim_start_matches('/');
     if base_url.starts_with(HF_ALLOWED_PREFIX) {
@@ -1834,15 +1916,9 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let cache_path = safe_join_relative(&hf_cache_root, path_part)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
-        let (mut file, cache_header) =
+        let (file, cache_header) =
             fetch_and_cache_to_disk(state, &full_url, &cache_path, None).await?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed reading cached HF asset: {e}"),
-            )
-        })?;
+        let bytes = read_file_bounded(file, max_bytes).await?;
         return Ok((bytes, cache_header));
     }
 
@@ -1857,7 +1933,9 @@ pub(crate) async fn fetch_hosted_asset_bytes(
         let local_path = safe_join_relative(&state.portals_dir, &effective_rel)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid portal asset path".to_string()))?;
 
-        if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &local_path).await {
+        if let Some(bytes) =
+            read_confined_portal_file_bounded(&state.portals_dir, &local_path, max_bytes).await?
+        {
             return Ok((bytes, "BUNDLED"));
         }
 
@@ -1865,13 +1943,11 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             let fallback_root = state.cache.root().join("portals-fallback");
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
-            if let Ok((mut file, cache_header)) =
+            if let Ok((file, cache_header)) =
                 fetch_and_cache_to_disk(state, &upstream_url, &cache_path, None).await
             {
-                let mut bytes = Vec::new();
-                if file.read_to_end(&mut bytes).await.is_ok() {
-                    return Ok((bytes, cache_header));
-                }
+                let bytes = read_file_bounded(file, max_bytes).await?;
+                return Ok((bytes, cache_header));
             }
         }
         return Err((StatusCode::NOT_FOUND, format!("Portal asset not found: {effective_rel}")));
@@ -1896,7 +1972,9 @@ pub(crate) async fn hosted_catalog_handler(
         )
             .into_response();
     };
-    match fetch_hosted_asset_bytes(&state, &base_url, "catalog.json").await {
+    match fetch_hosted_asset_bytes(&state, &base_url, "catalog.json", MAX_HOSTED_JSON_ASSET_BYTES)
+        .await
+    {
         Ok((bytes, cache_status)) => match serde_json::from_slice::<HostedCatalog>(&bytes) {
             Ok(catalog) => {
                 let mut headers = HeaderMap::new();
@@ -2010,7 +2088,14 @@ pub(crate) async fn hosted_spectrum_handler(
             .into_response();
     };
 
-    let (cat_bytes, cat_cache) = match fetch_hosted_asset_bytes(&state, &base_url, "catalog.json").await {
+    let (cat_bytes, cat_cache) = match fetch_hosted_asset_bytes(
+        &state,
+        &base_url,
+        "catalog.json",
+        MAX_HOSTED_JSON_ASSET_BYTES,
+    )
+    .await
+    {
         Ok(v) => v,
         Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
     };
@@ -2050,7 +2135,14 @@ pub(crate) async fn hosted_spectrum_handler(
     }
 
     let bin_rel = format!("s/{}.bin", entry.id);
-    let (bin_bytes, bin_cache) = match fetch_hosted_asset_bytes(&state, &base_url, &bin_rel).await {
+    let (bin_bytes, bin_cache) = match fetch_hosted_asset_bytes(
+        &state,
+        &base_url,
+        &bin_rel,
+        MAX_DECOMPRESSED_TNGS_BYTES,
+    )
+    .await
+    {
         Ok(v) => v,
         Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
     };
@@ -2085,11 +2177,25 @@ pub(crate) async fn hosted_spectrum_handler(
 
     // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
     let slice_rel = format!("c/{}.json", entry.id);
-    let components = match fetch_hosted_asset_bytes(&state, &base_url, &slice_rel).await {
+    let components = match fetch_hosted_asset_bytes(
+        &state,
+        &base_url,
+        &slice_rel,
+        MAX_HOSTED_JSON_ASSET_BYTES,
+    )
+    .await
+    {
         Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
             .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
-        Err(_) => match fetch_hosted_asset_bytes(&state, &base_url, "components.json").await {
+        Err(_) => match fetch_hosted_asset_bytes(
+            &state,
+            &base_url,
+            "components.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
+        )
+        .await
+        {
             Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
                 .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
@@ -2267,6 +2373,7 @@ mod tests {
             &state,
             "https://huggingface.co/datasets/tanmay-starslab/%2e%2e/attacker/repo/resolve/main/",
             "catalog.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
         )
         .await
         .unwrap_err();
@@ -2277,6 +2384,7 @@ mod tests {
             &state,
             "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/",
             "%2e%2e/%2e%2e/%2e%2e/attacker/secret.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
         )
         .await
         .unwrap_err();
@@ -2287,6 +2395,7 @@ mod tests {
             &state,
             "https://evil.example/datasets/tanmay-starslab/cgm-atlas/",
             "catalog.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
         )
         .await
         .unwrap_err();
@@ -2492,7 +2601,13 @@ mod tests {
         state.portals_dir = portals_dir;
 
         // 1. fetch_hosted_asset_bytes must NOT follow symlinks outside portals_dir
-        let fetch_res = fetch_hosted_asset_bytes(&state, "/portals/cgm/", "data/escape.json").await;
+        let fetch_res = fetch_hosted_asset_bytes(
+            &state,
+            "/portals/cgm/",
+            "data/escape.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
+        )
+        .await;
         assert!(
             fetch_res.is_err(),
             "fetch_hosted_asset_bytes must block symlink escape outside portals_dir"
@@ -2788,5 +2903,64 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fetch_hosted_asset_bytes_enforces_max_bytes_with_413() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-hosted-cap-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let portals_dir = root.join("portals");
+        let cgm_data = portals_dir.join("cgm").join("data");
+        std::fs::create_dir_all(&cgm_data).unwrap();
+        let payload = vec![b'x'; 256];
+        std::fs::write(cgm_data.join("sample.json"), &payload).unwrap();
+
+        let mut state = AppState::new(root.join("ui"), root.join("cache"));
+        state.portals_dir = portals_dir;
+
+        let err = fetch_hosted_asset_bytes(&state, "/portals/cgm/", "data/sample.json", 64)
+            .await
+            .expect_err("file exceeding max_bytes must fail with 413");
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let (bytes, tag) =
+            fetch_hosted_asset_bytes(&state, "/portals/cgm/", "data/sample.json", 256)
+                .await
+                .expect("file within max_bytes must succeed");
+        assert_eq!(tag, "BUNDLED");
+        assert_eq!(bytes.len(), 256);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decode_tngs_v1_enforces_max_web_n_and_handles_truncated_buffers() {
+        // Construct a TNGS v1 header whose first line declares n = TNGS_MAX_WEB_N + 1.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TNGS");
+        buf.push(1); // version 1
+        buf.push(3); // 3 lines
+        buf.extend_from_slice(&[0u8; 2]);
+        let oversized_n = (TNGS_MAX_WEB_N as u32) + 1;
+        buf.extend_from_slice(&oversized_n.to_le_bytes());
+        buf.extend_from_slice(&1031.9_f64.to_le_bytes()); // lam0
+        buf.extend_from_slice(&0.01_f64.to_le_bytes()); // dlg
+        buf.extend_from_slice(&1031.9_f64.to_le_bytes()); // rest
+        buf.extend_from_slice(&[0u8; 8]); // remaining header padding to 36 bytes
+
+        let err = decode_tngs_bytes(&buf, None).expect_err("TNGS v1 oversized n must be rejected");
+        assert!(
+            err.contains("outside 1.."),
+            "expected TNGS v1 n range error, got: {err}"
+        );
+
+        // Truncated v1 and v2 buffers must return Err without panicking.
+        assert!(decode_tngs_bytes(b"TNGS\x01\x03\x00\x00\x01\x00", None).is_err());
+        assert!(decode_tngs_bytes(b"TNGS\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", None).is_err());
     }
 }
