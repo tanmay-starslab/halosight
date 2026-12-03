@@ -114,15 +114,20 @@ describe('Audit 59A — 3D Viewer & Render Studio GPU Resource Leaks & Async Rac
     }
   });
 
-  it('A59A-05: renderStudioCompat uses constant uBoxHalf for clip planes instead of sliding uHalf.x', async () => {
+  it('A59A-05: renderStudioCompat uses constant uBoxHalf for clip planes without redeclaring existing uBoxHalf', async () => {
     const src = readRepoFile('portals/cgm/js/renderStudioCompat.js');
-    assert.match(src, /if\s*\(!U\.uBoxHalf\)\s*U\.uBoxHalf\s*=\s*\{value:\s*U\.uHalf\?\.value\?\.x\s*\?\?\s*200\.0\};/);
     assert.match(src, /uClipMin\s*\*\s*uBoxHalf/);
     assert.match(src, /uClipMax\s*\*\s*uBoxHalf/);
     assert.doesNotMatch(src, /uClipMin\s*\*\s*uHalf\.x/);
     assert.doesNotMatch(src, /uClipMax\s*\*\s*uHalf\.x/);
 
-    // Behavioral check: import attachRenderStudioParity and verify uBoxHalf stays fixed when uHalf.x slides
+    for (const portal of PORTALS) {
+      const vSrc = readRepoFile(`portals/${portal}/js/viewer3d.js`);
+      assert.match(vSrc, /U\.uBoxHalf\.value\s*=\s*half\("L0"\)/, `${portal}: must sync U.uBoxHalf.value = half("L0")`);
+    }
+
+    // Behavioral check: import attachRenderStudioParity and verify both real raymarch.js shaders
+    // (which already declare uniform float uBoxHalf) and shaders without uBoxHalf.
     const mod = await import(resolve(REPO_ROOT, 'portals/cgm/js/renderStudioCompat.js'));
     class FakeVec2 {
       constructor(public x = 0, public y = 0) {}
@@ -132,19 +137,8 @@ describe('Audit 59A — 3D Viewer & Render Studio GPU Resource Leaks & Async Rac
       constructor(public x = 0, public y = 0, public z = 0) {}
       set(x: number, y: number, z: number) { this.x = x; this.y = y; this.z = z; return this; }
     }
-    const U: Record<string, { value: any }> = {
-      uHalf: { value: new FakeVec3(1200, 300, 75) },
-    };
-    const RM = {
-      material: {
-        fragmentShader: 'uniform vec2 uDepthBounds;\nvoid main() {\n  float t0 = max(tb.x, 0.0), t1 = tb.y;\n}',
-        needsUpdate: false,
-      },
-    };
-    mod.attachRenderStudioParity({
+    const baseCtx = {
       T: { Vector2: FakeVec2, Vector3: FakeVec3, HalfFloatType: 0, UnsignedByteType: 0, LinearFilter: 0, RGBAFormat: 0 },
-      RM,
-      U,
       accRT: null,
       accType: 0,
       blitScene: null,
@@ -171,15 +165,44 @@ describe('Audit 59A — 3D Viewer & Render Studio GPU Resource Leaks & Async Rac
       setOrbitDeg: () => {},
       getMode: () => 'integral',
       render: () => {},
-    });
+    };
 
-    assert.equal(U.uBoxHalf.value, 1200);
-    assert.match(RM.material.fragmentShader, /uniform float uBoxHalf,/);
-    assert.match(RM.material.fragmentShader, /uClipMin \* uBoxHalf/);
-    assert.match(RM.material.fragmentShader, /uClipMax \* uBoxHalf/);
-    // Simulate sliding window zoom shrinking uHalf.x by 4x
-    U.uHalf.value.set(300, 75, 18.75);
-    assert.equal(U.uBoxHalf.value, 1200, 'uBoxHalf must remain constant when uHalf.x slides');
+    // Case 1: raymarch.js shader already declares `uniform float uBoxHalf, uN;` and `U.uBoxHalf = { value: 400 }`
+    const U1: Record<string, { value: any }> = {
+      uHalf: { value: new FakeVec3(1200, 300, 75) },
+      uBoxHalf: { value: 400 },
+    };
+    const RM1 = {
+      material: {
+        fragmentShader: 'uniform vec3 uHalf; uniform float uBoxHalf, uN;\nuniform vec2 uDepthBounds;\nvoid main() {\n  float t0 = max(tb.x, 0.0), t1 = tb.y;\n}',
+        needsUpdate: false,
+      },
+    };
+    mod.attachRenderStudioParity({ ...baseCtx, RM: RM1, U: U1 });
+    assert.equal(U1.uBoxHalf.value, 1200, 'existing U.uBoxHalf must sync to U.uHalf.value.x');
+    const decls1 = RM1.material.fragmentShader.match(/uniform\s+float\s+[^;]*\buBoxHalf\b/g) || [];
+    assert.equal(decls1.length, 1, 'must NOT redeclare uBoxHalf when shader already declares it');
+    assert.match(RM1.material.fragmentShader, /uClipMin \* uBoxHalf/);
+    assert.match(RM1.material.fragmentShader, /uClipMax \* uBoxHalf/);
+    U1.uHalf.value.set(300, 75, 18.75);
+    assert.equal(U1.uBoxHalf.value, 1200, 'uBoxHalf must remain constant when uHalf.x slides');
+
+    // Case 2: shader without pre-existing uBoxHalf declaration
+    const U2: Record<string, { value: any }> = {
+      uHalf: { value: new FakeVec3(800, 200, 50) },
+    };
+    const RM2 = {
+      material: {
+        fragmentShader: 'uniform vec2 uDepthBounds;\nvoid main() {\n  float t0 = max(tb.x, 0.0), t1 = tb.y;\n}',
+        needsUpdate: false,
+      },
+    };
+    mod.attachRenderStudioParity({ ...baseCtx, RM: RM2, U: U2 });
+    assert.equal(U2.uBoxHalf.value, 800);
+    const decls2 = RM2.material.fragmentShader.match(/uniform\s+float\s+[^;]*\buBoxHalf\b/g) || [];
+    assert.equal(decls2.length, 1, 'must declare uBoxHalf once when absent');
+    U2.uHalf.value.set(200, 50, 12.5);
+    assert.equal(U2.uBoxHalf.value, 800, 'uBoxHalf must remain constant when uHalf.x slides');
   });
 
   it('A59A-06: _attachThumb() unconditionally detaches prior thumbClick listener before attaching a new one in all 4 portals', () => {
@@ -206,7 +229,7 @@ describe('Audit 59A — 3D Viewer & Render Studio GPU Resource Leaks & Async Rac
     const syncStart = src.indexOf('private syncLiveStateAfterReady(');
     assert.ok(syncStart >= 0, 'syncLiveStateAfterReady must exist');
     const syncSlice = src.slice(syncStart, syncStart + 4500);
-    const studioCamIdx = syncSlice.indexOf("this.post({ type: 'cgs:camera', ...cam })");
+    const studioCamIdx = syncSlice.indexOf("this.post({ type: 'cgs:camera', ...syncedCam })");
     const projIdx = syncSlice.indexOf("this.post({ type: 'cgs:set-projection'");
     const fovIdx = syncSlice.indexOf("this.post({ type: 'cgs:set-fov'");
     assert.ok(studioCamIdx >= 0, 'syncLiveStateAfterReady must post cgs:camera');
@@ -218,7 +241,7 @@ describe('Audit 59A — 3D Viewer & Render Studio GPU Resource Leaks & Async Rac
     );
     assert.match(
       syncSlice,
-      /if\s*\(this\.pendingStudioCamera\)\s*\{\s*\n\s*const\s+cam\s*=\s*this\.pendingStudioCamera;\s*\n\s*const\s*\{\s*reset:\s*_dropReset,\s*\.\.\.persistentCamera\s*\}\s*=\s*cam;\s*\n\s*this\.pendingStudioCamera\s*=\s*\{\s*\.\.\.persistentCamera,\s*bookmark:\s*null\s*\};\s*\n\s*this\.post\(\{\s*type:\s*'cgs:camera',\s*\.\.\.cam\s*\}\);/,
+      /if\s*\(this\.pendingStudioCamera\)\s*\{\s*\n\s*const\s+syncedCam\s*=\s*\{\s*\n\s*\.\.\.this\.pendingStudioCamera,\s*\n\s*autoOrbit:\s*state\.autoOrbit,\s*\n\s*explicitOrbit:\s*false,\s*\n\s*\};\s*\n\s*const\s*\{\s*reset:\s*_dropReset,\s*\.\.\.persistentCamera\s*\}\s*=\s*syncedCam;\s*\n\s*this\.pendingStudioCamera\s*=\s*\{\s*\.\.\.persistentCamera,\s*bookmark:\s*null\s*\};\s*\n\s*this\.post\(\{\s*type:\s*'cgs:camera',\s*\.\.\.syncedCam\s*\}\);/,
     );
   });
 

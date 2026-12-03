@@ -79,14 +79,17 @@ export function attachRenderStudioParity(ctx) {
   if (U && RM?.material) {
     if (!U.uClipMin) U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
     if (!U.uClipMax) U.uClipMax = {value: new T.Vector3(1, 1, 1)};
-    if (!U.uBoxHalf) U.uBoxHalf = {value: U.uHalf?.value?.x ?? 200.0};
+    const boxHalf0 = Number.isFinite(U.uHalf?.value?.x) && U.uHalf.value.x > 0 ? U.uHalf.value.x : 200.0;
+    if (!U.uBoxHalf) U.uBoxHalf = {value: boxHalf0};
+    else U.uBoxHalf.value = boxHalf0;
     if (!U.uStarCrisp) U.uStarCrisp = {value: 1.0};
     if (!U.uStarBloom) U.uStarBloom = {value: 0.0};
     let fs = RM.material.fragmentShader || "";
     if (!fs.includes("uClipMin") && fs.includes("uniform vec2 uDepthBounds;")) {
+      const boxHalfDecl = /\buBoxHalf\b/.test(fs) ? "" : " uniform float uBoxHalf;";
       fs = fs.replace(
         "uniform vec2 uDepthBounds;",
-        "uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax; uniform float uBoxHalf, uStarCrisp, uStarBloom;",
+        `uniform vec2 uDepthBounds; uniform vec3 uClipMin, uClipMax;${boxHalfDecl} uniform float uStarCrisp, uStarBloom;`,
       );
       if (fs.includes("float t0 = max(tb.x, 0.0), t1 = tb.y;")) {
         fs = fs.replace(

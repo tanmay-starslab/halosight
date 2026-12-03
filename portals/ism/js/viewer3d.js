@@ -844,7 +844,7 @@ vec3 starAt(vec3 p, int l) {`)
     const m = manifest?.levels?.L0?.r_mask_kpc;
     return m === null ? 1e9 : (Number.isFinite(m) && m > 0 ? m : (H0 === 400 ? 400 : 1e9));
   };
-  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uMask0.value = mask0();
+  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uMask0.value = mask0();
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
   const volMesh = new T.Mesh(new T.BoxGeometry(2 * half("L0"), 2 * half("L0"), 2 * half("L0")), RM.material);
   volMesh.matrixAutoUpdate = false; volMesh.matrix.makeBasis(Xv, Yv, Lv); volMesh.updateMatrixWorld(true); volMesh.renderOrder = 0; volMesh.frustumCulled = false;
