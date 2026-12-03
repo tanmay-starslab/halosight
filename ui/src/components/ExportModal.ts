@@ -1800,9 +1800,15 @@ export class ExportModal {
         scale: ctx.scale,
       });
       void copyTextToClipboard(bibtex).then(() => {
+        if (this.destroyed) return;
         this.setFigureStatus('Copied verified NASA ADS BibTeX');
         copyCitationsBtn.textContent = 'Copied BibTeX';
-        window.setTimeout(() => {
+        if (this.copyCitationsTimer !== null) {
+          window.clearTimeout(this.copyCitationsTimer);
+        }
+        this.copyCitationsTimer = window.setTimeout(() => {
+          this.copyCitationsTimer = null;
+          if (this.destroyed) return;
           copyCitationsBtn.textContent = 'Copy Citations (BibTeX)';
         }, 1600);
       });
@@ -1878,8 +1884,13 @@ export class ExportModal {
       void this.refreshPreview();
     }
 
-    requestAnimationFrame(() => {
-      if (!this.openState) return;
+    if (this.focusRafId !== null) {
+      cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
+    }
+    this.focusRafId = requestAnimationFrame(() => {
+      this.focusRafId = null;
+      if (this.destroyed || !this.openState) return;
       const activeModeBtn = this.el.querySelector<HTMLButtonElement>(
         `[data-export-mode="${this.activeMode}"]`,
       );
@@ -1890,6 +1901,8 @@ export class ExportModal {
   private destroyed = false;
   private fitsAbortController: AbortController | null = null;
   private packageAbortController: AbortController | null = null;
+  private copyCitationsTimer: number | null = null;
+  private focusRafId: number | null = null;
 
   private abortPendingExports(): void {
     this.fitsAbortController?.abort();
@@ -1898,8 +1911,20 @@ export class ExportModal {
     this.packageAbortController = null;
   }
 
+  private clearPreviewCache(): void {
+    this.previewReqId++;
+    this.cached3dDataUrl = null;
+    this.cached3dImg = null;
+    this.cachedRightCanvases = [];
+  }
+
   close(opts: { silent?: boolean } = {}): void {
     this.abortPendingExports();
+    this.clearPreviewCache();
+    if (this.focusRafId !== null) {
+      cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
+    }
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
@@ -1912,8 +1937,9 @@ export class ExportModal {
     const target = this.previousFocus;
     this.previousFocus = null;
     if (target && target.isConnected) {
-      requestAnimationFrame(() => {
-        if (!this.openState && target.isConnected) {
+      this.focusRafId = requestAnimationFrame(() => {
+        this.focusRafId = null;
+        if (!this.destroyed && !this.openState && target.isConnected) {
           target.focus({ preventScroll: true });
         }
       });
@@ -1944,12 +1970,21 @@ export class ExportModal {
   dispose(): void {
     this.destroyed = true;
     this.abortPendingExports();
+    this.clearPreviewCache();
+    if (this.focusRafId !== null) {
+      cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
+    }
     this.focusTrap?.destroy();
     this.focusTrap = null;
     document.removeEventListener('keydown', this.onKeyDownBound, true);
     if (this.ensembleCopyTimer !== null) {
       window.clearTimeout(this.ensembleCopyTimer);
       this.ensembleCopyTimer = null;
+    }
+    if (this.copyCitationsTimer !== null) {
+      window.clearTimeout(this.copyCitationsTimer);
+      this.copyCitationsTimer = null;
     }
     this.el.remove();
   }

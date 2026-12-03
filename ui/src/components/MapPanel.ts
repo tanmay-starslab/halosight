@@ -110,7 +110,11 @@ export class MapPanel {
   private data: FieldMapResponse | null = null;
   private error: string | null = null;
   private abort: AbortController | null = null;
+  private fitsDownloadAbort: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private resizeRafId: number | null = null;
+  private errorFlashTimer: number | null = null;
+  private destroyed = false;
   private image: HTMLCanvasElement | null = null;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
@@ -229,9 +233,17 @@ export class MapPanel {
 
   setVisible(visible: boolean): void {
     this.isVisible = visible;
-    if (!visible) return;
+    if (!visible || this.destroyed) return;
     this.refresh();
-    requestAnimationFrame(() => this.resize());
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+      if (this.destroyed) return;
+      this.resize();
+    });
   }
 
   update(u: MapPanelUpdate): void {
@@ -457,21 +469,40 @@ export class MapPanel {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    if (this.errorFlashTimer !== null) {
+      window.clearTimeout(this.errorFlashTimer);
+      this.errorFlashTimer = null;
+    }
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.abort?.abort();
     this.abort = null;
+    this.fitsDownloadAbort?.abort();
+    this.fitsDownloadAbort = null;
   }
 
   private async downloadFits(): Promise<void> {
+    if (this.destroyed) return;
+    this.fitsDownloadAbort?.abort();
+    const ctrl = new AbortController();
+    this.fitsDownloadAbort = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/maps/fits`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.body()),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const url = URL.createObjectURL(await res.blob());
+      const blob = await res.blob();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `halosight_map_${this.state.field}_${this.state.method}.fits`;
@@ -480,16 +511,26 @@ export class MapPanel {
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
     } catch (err) {
+      if (this.destroyed || ctrl.signal.aborted) return;
       // a failed download only flashes its error; the map stays usable
       const msg = mapErrorText(err);
       this.error = msg;
       this.draw();
-      window.setTimeout(() => {
+      if (this.errorFlashTimer !== null) {
+        window.clearTimeout(this.errorFlashTimer);
+      }
+      this.errorFlashTimer = window.setTimeout(() => {
+        this.errorFlashTimer = null;
+        if (this.destroyed) return;
         if (this.error === msg && this.data) {
           this.error = null;
           this.draw();
         }
       }, 4000);
+    } finally {
+      if (this.fitsDownloadAbort === ctrl) {
+        this.fitsDownloadAbort = null;
+      }
     }
   }
 }

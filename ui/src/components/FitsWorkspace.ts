@@ -751,6 +751,7 @@ export class FitsWorkspace {
   private needsRefresh = true;
   private rafId: number | null = null;
   private destroyed = false;
+  private ds9LoadGen = 0;
   private rasterCache: {
     map: Map2DDescriptor;
     key: string;
@@ -1496,6 +1497,10 @@ export class FitsWorkspace {
   }
 
   async loadFitsFile(file: File): Promise<boolean> {
+    if (this.destroyed) return false;
+    const loadGen = (this.fetchGen = (this.fetchGen ?? 0) + 1);
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
     try {
       if (file.size > MAX_DROPPED_FITS_BYTES) {
         const limitMb = Math.round(MAX_DROPPED_FITS_BYTES / (1024 * 1024));
@@ -1506,8 +1511,10 @@ export class FitsWorkspace {
         return false;
       }
       let buf = await file.arrayBuffer();
+      if (this.destroyed || loadGen !== this.fetchGen) return false;
       if (isGzippedFitsFilename(file.name) || isGzipBuffer(buf)) {
         const decompressed = await decompressGzipBuffer(buf, MAX_DROPPED_FITS_BYTES);
+        if (this.destroyed || loadGen !== this.fetchGen) return false;
         if (!decompressed) {
           this.opts.onNotify?.(
             'Unable to decompress FITS file',
@@ -1518,6 +1525,7 @@ export class FitsWorkspace {
         buf = decompressed;
       }
       const parsed = parseSimpleFits2D(buf, file.name);
+      if (this.destroyed || loadGen !== this.fetchGen) return false;
       if (!parsed) {
         this.opts.onNotify?.(
           'FITS file routed to 2D Maps Workspace',
@@ -1525,9 +1533,6 @@ export class FitsWorkspace {
         );
         return false;
       }
-      this.fetchAbort?.abort();
-      this.fetchAbort = null;
-      ++this.fetchGen;
       this.setLoading(false);
       this.needsRefresh = false;
       this.loadedFits = parsed;
@@ -1565,6 +1570,7 @@ export class FitsWorkspace {
       this.opts.onNotify?.('Loaded 2D FITS Image', `${parsed.objectName} (${parsed.width} x ${parsed.height})`);
       return true;
     } catch (err) {
+      if (this.destroyed || loadGen !== this.fetchGen) return false;
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('Failed to read FITS file', msg);
       return false;
@@ -1572,6 +1578,8 @@ export class FitsWorkspace {
   }
 
   async loadDs9RegionsFile(file: File): Promise<boolean> {
+    if (this.destroyed) return false;
+    const loadGen = (this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1);
     try {
       if (file.size > MAX_DROPPED_TEXT_BYTES) {
         const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
@@ -1579,6 +1587,7 @@ export class FitsWorkspace {
         return false;
       }
       const text = await file.text();
+      if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
       const imported = this.inspector.importDs9Text(text, { notify: false });
       if (!imported) {
         this.opts.onNotify?.('No valid DS9 regions found', file.name);
@@ -1587,6 +1596,7 @@ export class FitsWorkspace {
       this.opts.onNotify?.('Imported DS9 Regions', file.name);
       return true;
     } catch (err) {
+      if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('Failed to read DS9 region file', msg);
       return false;
@@ -2419,7 +2429,8 @@ export class FitsWorkspace {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
-    ++this.fetchGen;
+    this.fetchGen = (this.fetchGen ?? 0) + 1;
+    this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
     this.detachCanvas?.();

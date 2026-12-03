@@ -898,6 +898,9 @@ export class AnalysisView {
   private radialBrushOverlay: BrushOverlay | null = null;
   private unsubSelection: (() => void) | null = null;
   private onBrushKeyDownBound: (e: KeyboardEvent) => void;
+  private destroyed = false;
+  private resizeRafId: number | null = null;
+  private profilesResizeRafId: number | null = null;
 
   constructor(callbacks: AnalysisViewCallbacks) {
     ensureAnalysisStyles();
@@ -1344,11 +1347,11 @@ export class AnalysisView {
             lastSource: this.lastUpdate.lastSource,
           });
         }
-        requestAnimationFrame(() => this.profilesPanel.resize());
+        this.scheduleProfilesResize();
       } else {
         this.ensureDataLoaded();
         this.rebuildPlotsData();
-        requestAnimationFrame(() => this.resize());
+        this.scheduleResize();
       }
     } else {
       this.hoveredLosIdx = null;
@@ -2187,7 +2190,7 @@ export class AnalysisView {
               lastSource: this.lastUpdate.lastSource,
             });
           }
-          requestAnimationFrame(() => this.profilesPanel.resize());
+          this.scheduleProfilesResize();
           return;
         }
         if (mode === 'azimuthal') {
@@ -2200,7 +2203,7 @@ export class AnalysisView {
         } else {
           this.ensureCloudyLocusLoaded();
         }
-        requestAnimationFrame(() => this.resize());
+        this.scheduleResize();
       });
     });
 
@@ -2634,12 +2637,13 @@ export class AnalysisView {
     if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
     this.mapFcTimer = setTimeout(() => {
       this.mapFcTimer = null;
+      if (this.destroyed) return;
       this.mapFcAbort?.abort();
       const ctrl = new AbortController();
       this.mapFcAbort = ctrl;
       fetchColumnStats({ ion: this.selectedIon, thresholds: [this.fcThreshold], signal: ctrl.signal })
         .then((res) => {
-          if (ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
+          if (this.destroyed || ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
           // Only the loaded snapshot belongs on this object's plot, never a demo halo.
           if (res.source !== 'active') {
             this.mapFcStats = null;
@@ -4905,12 +4909,12 @@ export class AnalysisView {
       ctrl.signal,
     )
       .then((res) => {
-        if (ctrl.signal.aborted || this.obsCrossmatchKey !== reqKey) return;
+        if (this.destroyed || ctrl.signal.aborted || this.obsCrossmatchKey !== reqKey) return;
         this.activeObsCrossmatch = res;
         renderScorecardIntoElement(this.obsScorecardEl, res, unitSuffix);
       })
       .catch(() => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted) return;
         renderScorecardIntoElement(this.obsScorecardEl, null);
       });
   }
@@ -5181,7 +5185,42 @@ export class AnalysisView {
     }, 'image/png');
   }
 
+  private scheduleResize(): void {
+    if (this.destroyed) return;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+      if (this.destroyed) return;
+      this.resize();
+    });
+  }
+
+  private scheduleProfilesResize(): void {
+    if (this.destroyed) return;
+    if (this.profilesResizeRafId !== null) {
+      cancelAnimationFrame(this.profilesResizeRafId);
+      this.profilesResizeRafId = null;
+    }
+    this.profilesResizeRafId = requestAnimationFrame(() => {
+      this.profilesResizeRafId = null;
+      if (this.destroyed) return;
+      this.profilesPanel.resize();
+    });
+  }
+
   destroy(): void {
+    this.destroyed = true;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    if (this.profilesResizeRafId !== null) {
+      cancelAnimationFrame(this.profilesResizeRafId);
+      this.profilesResizeRafId = null;
+    }
     this.radialMoveScheduler?.cancel();
     this.phaseMoveScheduler?.cancel();
     this.fcSliderScheduler?.cancel();
@@ -5197,13 +5236,25 @@ export class AnalysisView {
     this.phaseBrushOverlay?.dispose();
     this.radialBrushOverlay?.dispose();
     this.subsetTray?.dispose();
+    this.obsPicker?.dispose();
     this.catalogAbort?.abort();
+    this.catalogAbort = null;
     this.samplesAbort?.abort();
+    this.samplesAbort = null;
     this.cloudyAbort?.abort();
+    this.cloudyAbort = null;
     this.cloudyRatioAbort?.abort();
+    this.cloudyRatioAbort = null;
     this.mapFcAbort?.abort();
-    if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
+    this.mapFcAbort = null;
+    if (this.mapFcTimer !== null) {
+      clearTimeout(this.mapFcTimer);
+      this.mapFcTimer = null;
+    }
+    this.obsCrossmatchAbort?.abort();
+    this.obsCrossmatchAbort = null;
     this.azimuthalAbort?.abort();
+    this.azimuthalAbort = null;
     this.mapPanel.destroy();
     this.profilesPanel.destroy();
     this.resizeObserver.disconnect();

@@ -462,6 +462,10 @@ export class Observatory2DInspector {
   private pvReqSeq = 0;
   private statsAbort: AbortController | null = null;
   private pvAbort: AbortController | null = null;
+  private exportFitsAbort: AbortController | null = null;
+  private drawerRafId: number | null = null;
+  private pvRafId: number | null = null;
+  private destroyed = false;
 
   private stretchSelectEl!: HTMLSelectElement;
   private contrastInputEl!: HTMLInputElement;
@@ -2093,8 +2097,16 @@ export class Observatory2DInspector {
       drawerToggle.setAttribute('aria-pressed', String(!this.drawerCollapsed));
       uisfx.play('click');
       this.opts.onRedraw();
-      if (!this.drawerCollapsed) {
-        requestAnimationFrame(() => this.redrawInspectorCanvases());
+      if (!this.drawerCollapsed && !this.destroyed) {
+        if (this.drawerRafId !== null) {
+          cancelAnimationFrame(this.drawerRafId);
+          this.drawerRafId = null;
+        }
+        this.drawerRafId = requestAnimationFrame(() => {
+          this.drawerRafId = null;
+          if (this.destroyed) return;
+          this.redrawInspectorCanvases();
+        });
       }
     });
   }
@@ -2517,13 +2529,21 @@ export class Observatory2DInspector {
         pv: PvSlicePayload;
         elapsed_ms: number;
       };
-      if (seq !== this.pvReqSeq) return;
+      if (this.destroyed || seq !== this.pvReqSeq) return;
       this.lastPv = json.pv;
       this.lastPvCubeName = json.cube_name;
       this.lastPvUnit = json.flux_unit;
       this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${json.pv.width_px.toFixed(0)} px | ${json.elapsed_ms.toFixed(1)} ms`;
       this.opts.onPvChange?.(json.pv, json.cube_name, json.flux_unit);
-      requestAnimationFrame(() => this.drawPvDiagram());
+      if (this.pvRafId !== null) {
+        cancelAnimationFrame(this.pvRafId);
+        this.pvRafId = null;
+      }
+      this.pvRafId = requestAnimationFrame(() => {
+        this.pvRafId = null;
+        if (this.destroyed) return;
+        this.drawPvDiagram();
+      });
     } catch (err) {
       if (controller.signal.aborted || seq !== this.pvReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -2739,6 +2759,10 @@ export class Observatory2DInspector {
       btn.textContent = 'Exporting FITS...';
     }
 
+    if (this.destroyed) return;
+    this.exportFitsAbort?.abort();
+    const exportCtrl = new AbortController();
+    this.exportFitsAbort = exportCtrl;
     try {
       const payloadVals = new Array<number | null>(map.width * map.height);
       for (let i = 0; i < payloadVals.length; i++) {
@@ -2751,6 +2775,7 @@ export class Observatory2DInspector {
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: exportCtrl.signal,
         body: JSON.stringify({
           field: map.label || this.opts.scopeId,
           object_label: map.label || `CGS-${this.opts.scopeId}`,
@@ -2765,9 +2790,11 @@ export class Observatory2DInspector {
           values: payloadVals,
         }),
       });
+      if (this.destroyed || exportCtrl.signal.aborted) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const blob = await res.blob();
+      if (this.destroyed || exportCtrl.signal.aborted) return;
       const slug = (map.label || this.opts.scopeId)
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
@@ -2786,10 +2813,14 @@ export class Observatory2DInspector {
       const shape = res.headers.get('x-cgs-fits-shape') || `${map.width}x${map.height}`;
       this.opts.onNotify?.('Exported 2D FITS (WCS)', `${filename} (${shape})`);
     } catch (err) {
+      if (this.destroyed || exportCtrl.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.('FITS export failed', msg);
     } finally {
-      if (btn) {
+      if (this.exportFitsAbort === exportCtrl) {
+        this.exportFitsAbort = null;
+      }
+      if (btn && !this.destroyed) {
         btn.disabled = false;
         btn.textContent = prevLabel;
       }
@@ -3119,15 +3150,29 @@ export class Observatory2DInspector {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.blinkPausedByDeactivation = false;
     this.blinkCtrl?.dispose();
     this.redrawScheduler.cancel();
+    if (this.drawerRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawerRafId);
+      this.drawerRafId = null;
+    }
+    if (this.pvRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pvRafId);
+      this.pvRafId = null;
+    }
     window.removeEventListener('keydown', this.keydownHandler);
     this.unsubStore?.();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.statsAbort?.abort();
+    this.statsAbort = null;
     this.pvAbort?.abort();
+    this.pvAbort = null;
     this.contourAbort?.abort();
+    this.contourAbort = null;
+    this.exportFitsAbort?.abort();
+    this.exportFitsAbort = null;
   }
 }

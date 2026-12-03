@@ -2503,7 +2503,7 @@ export class Viewport3D {
   }
 
   captureFrameDataUrl(timeoutMs = 5000): Promise<string | null> {
-    if (!this.iframe || !this.iframe.contentWindow) {
+    if (this.disposed || this.destroyed || !this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
     }
     const requestId = `cgs-cap-${++this.captureSeq}-${Date.now()}`;
@@ -2718,7 +2718,7 @@ export class Viewport3D {
   }
 
   waitForReady(timeoutMs = 8000, signal?: AbortSignal): Promise<boolean> {
-    if (signal?.aborted) return Promise.resolve(false);
+    if (this.disposed || this.destroyed || signal?.aborted) return Promise.resolve(false);
     if (this.iframeReady && this.reloadTimer === null) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;
