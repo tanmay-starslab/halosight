@@ -682,7 +682,18 @@ export class UnifiedTooltipController {
     this.hide();
   }
 
+  private tooltipCssLoaded = false;
+
+  private ensureTooltipCssLoaded(): void {
+    if (this.tooltipCssLoaded) return;
+    this.tooltipCssLoaded = true;
+    void import('../styles/unified-tooltip.css').catch(() => {
+      this.tooltipCssLoaded = false;
+    });
+  }
+
   private scheduleShow(anchor: Element, delayMs: number): void {
+    this.ensureTooltipCssLoaded();
     this.clearTimer();
     this.unlinkDescribedBy();
     this.activeAnchor = anchor;
@@ -704,6 +715,7 @@ export class UnifiedTooltipController {
   }
 
   private renderForAnchor(anchor: Element): void {
+    this.ensureTooltipCssLoaded();
     if (!this.el || !this.headEl || !this.titleEl || !this.shortcutEl || !this.bodyEl || !this.physicsEl) {
       return;
     }

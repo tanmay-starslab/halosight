@@ -1,0 +1,61 @@
+/* Extracted from studio.css (Wave-108B lazy-loaded by lib/toastBanner.ts) */
+
+/* Ephemeral Frosted Liquid-Glass Toast — Top-Right (never collides with 3D stage or status bar) */
+.cgs-toast {
+  position: fixed;
+  top: 56px;
+  right: 16px;
+  bottom: auto;
+  left: auto;
+  z-index: var(--z-toast);
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  font-size: 13px;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate3d(0, -8px, 0) scale(0.97);
+  transition: opacity 180ms var(--ease-flow), transform 200ms var(--ease-flow);
+}
+
+.cgs-toast.visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.cgs-toast-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--gold) 65%, transparent);
+  flex-shrink: 0;
+}
+
+.cgs-toast-text {
+  font-weight: 550;
+  white-space: nowrap;
+}
+
+.cgs-toast-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+[data-theme='light'] .cgs-toast {
+  background: rgba(255, 255, 253, 0.96);
+  border-color: rgba(154, 101, 8, 0.45);
+  box-shadow: 0 12px 30px rgba(15, 18, 26, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}

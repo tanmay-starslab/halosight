@@ -438,36 +438,30 @@ async function copyTextReliable(text: string): Promise<boolean> {
 }
 
 function createToastController(root: HTMLElement): (message: string, sub?: string) => void {
-  const toastEl = document.createElement('div');
-  toastEl.className = 'cgs-toast';
-  toastEl.setAttribute('role', 'status');
-  toastEl.setAttribute('aria-live', 'polite');
-  toastEl.setAttribute('aria-atomic', 'true');
-  root.appendChild(toastEl);
+  let renderToast: ((message: string, sub?: string) => void) | null = null;
+  let pending: { message: string; sub?: string } | null = null;
+  let loading: Promise<void> | null = null;
 
-  let hideTimer: number | null = null;
   return (message: string, sub?: string) => {
-    toastEl.innerHTML = '';
-    const dot = document.createElement('span');
-    dot.className = 'cgs-toast-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const mainSpan = document.createElement('span');
-    mainSpan.className = 'cgs-toast-text';
-    mainSpan.textContent = message;
-    toastEl.append(dot, mainSpan);
-    if (sub) {
-      const subSpan = document.createElement('span');
-      subSpan.className = 'cgs-toast-sub mono';
-      subSpan.textContent = sub;
-      toastEl.appendChild(subSpan);
+    if (renderToast) {
+      renderToast(message, sub);
+      return;
     }
-
-    toastEl.classList.add('visible');
-    if (hideTimer !== null) window.clearTimeout(hideTimer);
-    hideTimer = window.setTimeout(() => {
-      toastEl.classList.remove('visible');
-      hideTimer = null;
-    }, 2400);
+    pending = { message, sub };
+    if (!loading) {
+      loading = import('./lib/toastBanner')
+        .then(({ createLazyToastRenderer }) => {
+          renderToast = createLazyToastRenderer(root);
+          if (pending) {
+            const next = pending;
+            pending = null;
+            renderToast(next.message, next.sub);
+          }
+        })
+        .catch(() => {
+          loading = null;
+        });
+    }
   };
 }
 

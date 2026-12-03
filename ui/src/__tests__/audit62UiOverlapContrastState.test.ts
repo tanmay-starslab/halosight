@@ -243,7 +243,8 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
     );
     assert.match(rowMatch[1], /\bborder-style:\s*dashed;/, '.obs-ion-row.is-out should use dashed border indicator');
 
-    const lightRowMatch = studioCss.match(
+    const observatoryControlsCss = readUi('src/styles/observatory-controls.css');
+    const lightRowMatch = observatoryControlsCss.match(
       /\[data-theme='light'\]\s+\.spectra-root\s+\.obs-ion-row\.is-out\s*\{([^}]*)\}/,
     );
     assert.ok(lightRowMatch, 'Expected light-theme .spectra-root .obs-ion-row.is-out rule');

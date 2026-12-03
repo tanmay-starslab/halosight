@@ -978,6 +978,9 @@ export class SpectraPane {
   private detectabilityPromise: Promise<typeof import('./spectra/detectabilityRenderer')> | null = null;
   private caliperExportMod: typeof import('./spectra/caliperExportTools') | null = null;
   private caliperExportPromise: Promise<typeof import('./spectra/caliperExportTools')> | null = null;
+  private controlsPopoverCssLoaded = false;
+  private observatoryControlsCssLoaded = false;
+  private inspectorBarCssLoaded = false;
   private paneVisible = true;
   private pendingInitialCast = false;
   private bandFilterGroupEl!: HTMLElement;
@@ -3997,6 +4000,18 @@ export class SpectraPane {
 
   private setControlsOpen(open: boolean): void {
     if (this.controlsOpen === open) return;
+    if (open && !this.controlsPopoverCssLoaded) {
+      this.controlsPopoverCssLoaded = true;
+      void import('../styles/spectra-controls-popover.css').catch(() => {
+        this.controlsPopoverCssLoaded = false;
+      });
+    }
+    if (open && !this.observatoryControlsCssLoaded) {
+      this.observatoryControlsCssLoaded = true;
+      void import('../styles/observatory-controls.css').catch(() => {
+        this.observatoryControlsCssLoaded = false;
+      });
+    }
     if (open && this.sightlineFinderOpen) {
       this.closeSightlineFinder({ silent: true });
     }
@@ -4948,6 +4963,12 @@ export class SpectraPane {
       `;
     }
 
+    if (!this.inspectorBarCssLoaded) {
+      this.inspectorBarCssLoaded = true;
+      void import('../styles/spectra-inspector-bar.css').catch(() => {
+        this.inspectorBarCssLoaded = false;
+      });
+    }
     this.inspectorEl.hidden = false;
     this.inspectorEl.innerHTML = `
       <div class="inspector-main">
@@ -5328,6 +5349,12 @@ export class SpectraPane {
         this.bandFilterGroupEl.hidden = !isSpectra;
         if (this.spectraLayoutGroupEl) {
           this.spectraLayoutGroupEl.hidden = !isSpectra;
+        }
+        if (isDetectability && !this.observatoryControlsCssLoaded) {
+          this.observatoryControlsCssLoaded = true;
+          void import('../styles/observatory-controls.css').catch(() => {
+            this.observatoryControlsCssLoaded = false;
+          });
         }
         this.obsControlsEl.hidden = !isDetectability;
         this.detectIonRailEl.hidden = !isDetectability;

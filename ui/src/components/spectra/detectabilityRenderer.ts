@@ -1,4 +1,5 @@
 import '../../styles/detectability-strip.css';
+import '../../styles/observatory-controls.css';
 import { formatPhysicalLength, getPhysicalRayBounds } from '../../api/coreClient';
 import {
   formatObservedWavelengthA,

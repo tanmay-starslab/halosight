@@ -72,6 +72,11 @@ const spectraCaliperOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles
 const detectabilityStripCss = readFileSync(resolve(process.cwd(), 'src/styles/detectability-strip.css'), 'utf8');
 const velocityStackXcorrCss = readFileSync(resolve(process.cwd(), 'src/styles/velocity-stack-xcorr.css'), 'utf8');
 const sightlineFinderPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/sightline-finder-popover.css'), 'utf8');
+const observatoryControlsCss = readFileSync(resolve(process.cwd(), 'src/styles/observatory-controls.css'), 'utf8');
+const unifiedTooltipCss = readFileSync(resolve(process.cwd(), 'src/styles/unified-tooltip.css'), 'utf8');
+const cgsToastCss = readFileSync(resolve(process.cwd(), 'src/styles/cgs-toast.css'), 'utf8');
+const spectraControlsPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-controls-popover.css'), 'utf8');
+const spectraInspectorBarCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-inspector-bar.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -153,6 +158,11 @@ const allModalCss = [
   detectabilityStripCss,
   velocityStackXcorrCss,
   sightlineFinderPopoverCss,
+  observatoryControlsCss,
+  unifiedTooltipCss,
+  cgsToastCss,
+  spectraControlsPopoverCss,
+  spectraInspectorBarCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -311,8 +321,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       'CommandPalette root backdrop must include the palette-backdrop class so --z-palette applies',
     );
     assert.match(extractRuleBody(allModalCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
-    assert.match(extractRuleBody(studioCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
-    assert.match(extractRuleBody(studioCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
+    assert.match(extractRuleBody(allModalCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
+    assert.match(extractRuleBody(allModalCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
   });
 
   it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode --gold and --emerald tokens', () => {
@@ -1522,6 +1532,81 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(
       studioCss.includes('.sightline-finder-popover:not(.open)'),
       'Expected .sightline-finder-popover:not(.open) closed-state guard to remain in studio.css',
+    );
+  });
+
+  it('keeps Wave-108B lazy-component stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const staticPairs: Array<[string, string, string, string]> = [
+      ['src/components/spectra/detectabilityRenderer.ts', '../../styles/observatory-controls.css', observatoryControlsCss, '.spectra-root .obs-controls-strip'],
+      ['src/lib/toastBanner.ts', '../styles/cgs-toast.css', cgsToastCss, '.cgs-toast'],
+    ];
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of staticPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    const dynamicPairs: Array<[string, string, string, string]> = [
+      ['src/lib/unifiedTooltip.ts', '../styles/unified-tooltip.css', unifiedTooltipCss, '.cgs-tooltip-card'],
+      ['src/components/SpectraPane.ts', '../styles/spectra-controls-popover.css', spectraControlsPopoverCss, '.spectra-controls-popover'],
+      ['src/components/SpectraPane.ts', '../styles/spectra-inspector-bar.css', spectraInspectorBarCss, '.spectra-inspector-bar'],
+      ['src/components/SpectraPane.ts', '../styles/observatory-controls.css', observatoryControlsCss, '.spectra-root .obs-popover-row'],
+    ];
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of dynamicPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import('${cssImport}')`),
+        `Expected ${componentRel} to lazily import('${cssImport}')`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Closed-state guards must remain in studio.css so initial render has zero flash
+    assert.ok(
+      studioCss.includes('.spectra-controls-popover:not(.open)'),
+      'Expected .spectra-controls-popover:not(.open) closed-state guard to remain in studio.css',
+    );
+    assert.ok(
+      studioCss.includes('.spectra-inspector-bar[hidden]'),
+      'Expected .spectra-inspector-bar[hidden] closed-state guard to remain in studio.css',
+    );
+    assert.ok(
+      studioCss.includes('.cgs-tooltip-card:not(.visible)'),
+      'Expected .cgs-tooltip-card:not(.visible) closed-state guard to remain in studio.css',
     );
   });
 });
