@@ -533,56 +533,87 @@ fn build_gaussian_kernel(sigma_pix: f64) -> Vec<f64> {
     kernel
 }
 
-/// Flux-conserving 1D Gaussian convolution via half-sample reflecting boundaries.
+/// Maximum allowed surface brightness / spectral feature amplitude (in 1e-18 erg/s/cm^2/arcsec^2)
+/// to prevent Inf/NaN overflow in bin-integrated emission and Poisson sampling.
+pub const MAX_SURFACE_BRIGHTNESS: f64 = 1.0e12;
+
+/// Maximum allowed absolute circular aperture center coordinate (arcsec).
+pub const MAX_APERTURE_COORD_ARCSEC: f64 = 1.0e5;
+
+/// Maximum allowed circular aperture radius (arcsec).
+pub const MAX_APERTURE_RADIUS_ARCSEC: f64 = 1.0e5;
+
+/// Pre-folded 1D convolution kernel for a fixed grid length `n`.
 ///
-/// In the interior this is identical to standard discrete Gaussian convolution;
-/// at boundaries every unit of source flux is strictly conserved (`sum(out) == sum(in)`)
-/// and flat continua are preserved without edge pile-up. When the kernel radius exceeds
-/// the grid length `n`, weights are folded modulo `2 * n` so the result is exact in `O(n^2)`.
-fn convolve_1d_flux_conserving(input: &[f64], kernel: &[f64], out: &mut [f64]) {
-    let n = input.len();
-    out.fill(0.0);
-    if n == 0 {
-        return;
-    }
-    let radius = kernel.len() / 2;
-    if radius == 0 {
-        out.copy_from_slice(input);
-        return;
-    }
-    if radius < n {
-        for (i, &val) in input.iter().enumerate() {
-            if val == 0.0 {
-                continue;
-            }
-            let center = i as isize;
+/// When the Gaussian kernel radius meets or exceeds `n`, folding the kernel modulo the
+/// `2 * n` half-sample reflection period once per axis avoids repeating an `O(radius)` fold
+/// and heap allocation inside every spaxel/wavelength convolution call.
+enum PreparedKernel1D<'a> {
+    Identity,
+    Direct { kernel: &'a [f64], radius: usize },
+    Folded { folded: Vec<f64> },
+}
+
+impl<'a> PreparedKernel1D<'a> {
+    fn new(kernel: &'a [f64], n: usize) -> Self {
+        let radius = kernel.len() / 2;
+        if n == 0 || radius == 0 {
+            return Self::Identity;
+        }
+        if radius < n {
+            Self::Direct { kernel, radius }
+        } else {
+            let period = 2 * n;
+            let period_i = period as isize;
+            let mut folded = vec![0.0_f64; period];
             for (k_idx, &kw) in kernel.iter().enumerate() {
                 let offset = k_idx as isize - radius as isize;
-                let dst = reflect_half_sample(center + offset, n);
-                out[dst] += val * kw;
+                let m = offset.rem_euclid(period_i) as usize;
+                folded[m] += kw;
             }
+            Self::Folded { folded }
         }
-    } else {
-        // Fold kernel modulo the 2*n reflection period for exact O(n^2) broad-kernel convolution.
-        let period = 2 * n;
-        let period_i = period as isize;
-        let mut folded = vec![0.0_f64; period];
-        for (k_idx, &kw) in kernel.iter().enumerate() {
-            let offset = k_idx as isize - radius as isize;
-            let m = offset.rem_euclid(period_i) as usize;
-            folded[m] += kw;
+    }
+
+    fn apply(&self, input: &[f64], out: &mut [f64]) {
+        let n = input.len();
+        out.fill(0.0);
+        if n == 0 {
+            return;
         }
-        for (i, &val) in input.iter().enumerate() {
-            if val == 0.0 {
-                continue;
+        match self {
+            Self::Identity => {
+                out.copy_from_slice(input);
             }
-            let center = i as isize;
-            for (m, &kw) in folded.iter().enumerate() {
-                if kw == 0.0 {
-                    continue;
+            Self::Direct { kernel, radius } => {
+                let radius_i = *radius as isize;
+                for (i, &val) in input.iter().enumerate() {
+                    if val == 0.0 {
+                        continue;
+                    }
+                    let center = i as isize;
+                    for (k_idx, &kw) in kernel.iter().enumerate() {
+                        let offset = k_idx as isize - radius_i;
+                        let dst = reflect_half_sample(center + offset, n);
+                        out[dst] += val * kw;
+                    }
                 }
-                let dst = reflect_half_sample(center + m as isize, n);
-                out[dst] += val * kw;
+            }
+            Self::Folded { folded } => {
+                debug_assert_eq!(folded.len(), 2 * n);
+                for (i, &val) in input.iter().enumerate() {
+                    if val == 0.0 {
+                        continue;
+                    }
+                    let center = i as isize;
+                    for (m, &kw) in folded.iter().enumerate() {
+                        if kw == 0.0 {
+                            continue;
+                        }
+                        let dst = reflect_half_sample(center + m as isize, n);
+                        out[dst] += val * kw;
+                    }
+                }
             }
         }
     }
@@ -660,15 +691,18 @@ fn validate_and_resolve(
             req.sigma_turb_kms
         ));
     }
-    if !req.peak_surface_brightness.is_finite() || req.peak_surface_brightness < 0.0 {
+    if !req.peak_surface_brightness.is_finite()
+        || !(0.0..=MAX_SURFACE_BRIGHTNESS).contains(&req.peak_surface_brightness)
+    {
         return Err(format!(
-            "peak_surface_brightness must be finite and >= 0, got {}",
+            "peak_surface_brightness must be finite and in 0.0..={MAX_SURFACE_BRIGHTNESS:e}, got {}",
             req.peak_surface_brightness
         ));
     }
-    if !req.continuum_sb.is_finite() || req.continuum_sb < 0.0 {
+    if !req.continuum_sb.is_finite() || !(0.0..=MAX_SURFACE_BRIGHTNESS).contains(&req.continuum_sb)
+    {
         return Err(format!(
-            "continuum_sb must be finite and >= 0, got {}",
+            "continuum_sb must be finite and in 0.0..={MAX_SURFACE_BRIGHTNESS:e}, got {}",
             req.continuum_sb
         ));
     }
@@ -678,8 +712,14 @@ fn validate_and_resolve(
             req.exposure_time_s
         ));
     }
-    if !req.aperture_center_x_arcsec.is_finite() || !req.aperture_center_y_arcsec.is_finite() {
-        return Err("aperture center coordinates must be finite".to_string());
+    if !req.aperture_center_x_arcsec.is_finite()
+        || !req.aperture_center_y_arcsec.is_finite()
+        || req.aperture_center_x_arcsec.abs() > MAX_APERTURE_COORD_ARCSEC
+        || req.aperture_center_y_arcsec.abs() > MAX_APERTURE_COORD_ARCSEC
+    {
+        return Err(format!(
+            "aperture center coordinates must be finite and within ±{MAX_APERTURE_COORD_ARCSEC:e} arcsec"
+        ));
     }
 
     let mut meta = req.instrument.metadata();
@@ -712,9 +752,9 @@ fn validate_and_resolve(
     let aperture_r = req
         .aperture_radius_arcsec
         .unwrap_or(2.0 * meta.spaxel_arcsec);
-    if !aperture_r.is_finite() || aperture_r <= 0.0 {
+    if !aperture_r.is_finite() || aperture_r <= 0.0 || aperture_r > MAX_APERTURE_RADIUS_ARCSEC {
         return Err(format!(
-            "aperture_radius_arcsec must be finite and > 0, got {aperture_r}"
+            "aperture_radius_arcsec must be finite and in (0, {MAX_APERTURE_RADIUS_ARCSEC:e}], got {aperture_r}"
         ));
     }
 
@@ -750,9 +790,11 @@ fn validate_and_resolve(
                     feat.name
                 ));
             }
-            if !feat.amplitude.is_finite() || feat.amplitude < 0.0 {
+            if !feat.amplitude.is_finite()
+                || !(0.0..=MAX_SURFACE_BRIGHTNESS).contains(&feat.amplitude)
+            {
                 return Err(format!(
-                    "feature '{}' amplitude must be finite and >= 0",
+                    "feature '{}' amplitude must be finite and in 0.0..={MAX_SURFACE_BRIGHTNESS:e}",
                     feat.name
                 ));
             }
@@ -924,10 +966,11 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let lsf_sigma_a = lsf_fwhm_a * FWHM_TO_SIGMA;
     let lsf_sigma_pix = lsf_sigma_a / d_lambda_a;
     let lsf_kernel = build_gaussian_kernel(lsf_sigma_pix);
+    let lsf_prepared = PreparedKernel1D::new(&lsf_kernel, nw);
     let mut wave_buf = vec![0.0_f64; nw];
     for spax_idx in 0..n_spax {
         let base = spax_idx * nw;
-        convolve_1d_flux_conserving(&cube[base..base + nw], &lsf_kernel, &mut wave_buf);
+        lsf_prepared.apply(&cube[base..base + nw], &mut wave_buf);
         cube[base..base + nw].copy_from_slice(&wave_buf);
     }
     let post_lsf_total_flux = sum_cube_flux(&cube);
@@ -935,6 +978,8 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     // Stage 3: Flux-conserving separable 2D Gaussian PSF convolution across (x, y).
     let psf_sigma_spaxels = (meta.psf_fwhm_arcsec * FWHM_TO_SIGMA) / spaxel_arcsec;
     let psf_kernel = build_gaussian_kernel(psf_sigma_spaxels);
+    let psf_x_prepared = PreparedKernel1D::new(&psf_kernel, nx);
+    let psf_y_prepared = PreparedKernel1D::new(&psf_kernel, ny);
     let mut row_in = vec![0.0_f64; nx];
     let mut row_out = vec![0.0_f64; nx];
     let mut col_in = vec![0.0_f64; ny];
@@ -946,7 +991,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             for ix in 0..nx {
                 row_in[ix] = cube[(iy * nx + ix) * nw + iw];
             }
-            convolve_1d_flux_conserving(&row_in, &psf_kernel, &mut row_out);
+            psf_x_prepared.apply(&row_in, &mut row_out);
             for ix in 0..nx {
                 cube[(iy * nx + ix) * nw + iw] = row_out[ix];
             }
@@ -956,7 +1001,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             for iy in 0..ny {
                 col_in[iy] = cube[(iy * nx + ix) * nw + iw];
             }
-            convolve_1d_flux_conserving(&col_in, &psf_kernel, &mut col_out);
+            psf_y_prepared.apply(&col_in, &mut col_out);
             for iy in 0..ny {
                 cube[(iy * nx + ix) * nw + iw] = col_out[iy];
             }
@@ -971,7 +1016,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             for ix in 0..nx {
                 row_in[ix] = cont_psf[iy * nx + ix];
             }
-            convolve_1d_flux_conserving(&row_in, &psf_kernel, &mut row_out);
+            psf_x_prepared.apply(&row_in, &mut row_out);
             for ix in 0..nx {
                 cont_psf[iy * nx + ix] = row_out[ix];
             }
@@ -980,7 +1025,7 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
             for iy in 0..ny {
                 col_in[iy] = cont_psf[iy * nx + ix];
             }
-            convolve_1d_flux_conserving(&col_in, &psf_kernel, &mut col_out);
+            psf_y_prepared.apply(&col_in, &mut col_out);
             for iy in 0..ny {
                 cont_psf[iy * nx + ix] = col_out[iy];
             }
@@ -1069,13 +1114,12 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     let mut ap_flux = vec![0.0_f64; nw];
     let mut ap_var = vec![0.0_f64; nw];
     let mut n_ap_spaxels = 0usize;
-    let r2_max = aperture_r * aperture_r;
 
     for (iy, &y_val) in y_arcsec.iter().enumerate() {
         let dy = y_val - req.aperture_center_y_arcsec;
         for (ix, &x_val) in x_arcsec.iter().enumerate() {
             let dx = x_val - req.aperture_center_x_arcsec;
-            if dx * dx + dy * dy <= r2_max {
+            if dx.hypot(dy) <= aperture_r {
                 n_ap_spaxels += 1;
                 let base = (iy * nx + ix) * nw;
                 for iw in 0..nw {
@@ -1090,14 +1134,14 @@ pub fn synthesize_ifu_cube(req: &SyntheticIfuRequest) -> Result<SyntheticIfuResu
     // Fallback to nearest central spaxel if aperture radius is smaller than half a spaxel.
     if n_ap_spaxels == 0 {
         let mut best_spax = 0usize;
-        let mut best_r2 = f64::INFINITY;
+        let mut best_r = f64::INFINITY;
         for (iy, &y_val) in y_arcsec.iter().enumerate() {
             let dy = y_val - req.aperture_center_y_arcsec;
             for (ix, &x_val) in x_arcsec.iter().enumerate() {
                 let dx = x_val - req.aperture_center_x_arcsec;
-                let r2 = dx * dx + dy * dy;
-                if r2 < best_r2 {
-                    best_r2 = r2;
+                let r = dx.hypot(dy);
+                if r < best_r {
+                    best_r = r;
                     best_spax = iy * nx + ix;
                 }
             }
@@ -1558,5 +1602,98 @@ mod tests {
             (p_zero - expected_p_zero).abs() < 0.015,
             "p_zero={p_zero}, expected={expected_p_zero}"
         );
+    }
+
+    #[test]
+    fn broad_psf_and_lsf_prefolded_kernel_completes_rapidly_and_conserves_flux() {
+        // spaxel_arcsec=0.01 + psf_fwhm_arcsec=300.0 produces radius ~50,960 (>> nx, ny).
+        // Pre-folding the 1D kernel once per axis keeps runtime tiny instead of O(n^2 * radius).
+        let req = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 16,
+            ny: 16,
+            n_wave: 64,
+            half_window_kms: 50.0,
+            spaxel_arcsec: Some(0.01),
+            psf_fwhm_arcsec: Some(300.0),
+            resolving_power: Some(100.0),
+            include_noise: false,
+            ..Default::default()
+        };
+        let res = synthesize_ifu_cube(&req).expect("broad PSF+LSF synthesis should succeed");
+        assert!(res.diagnostics.convolution_flux_rel_err < 1e-10);
+        assert!(res.moments.moment0_sb.iter().all(|v| v.is_finite()));
+        assert!(res.aperture_spectrum.flux.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn upper_bounds_reject_overflowing_flux_amplitude_and_aperture() {
+        let base = SyntheticIfuRequest {
+            instrument: SyntheticIfuInstrument::MuseWfm,
+            redshift: 0.05,
+            nx: 8,
+            ny: 8,
+            n_wave: 32,
+            ..Default::default()
+        };
+
+        assert!(synthesize_ifu_cube(&SyntheticIfuRequest {
+            peak_surface_brightness: 1.0e308,
+            ..base.clone()
+        })
+        .is_err());
+
+        assert!(synthesize_ifu_cube(&SyntheticIfuRequest {
+            continuum_sb: MAX_SURFACE_BRIGHTNESS * 10.0,
+            ..base.clone()
+        })
+        .is_err());
+
+        assert!(synthesize_ifu_cube(&SyntheticIfuRequest {
+            features: vec![SpectralFeatureSpec {
+                name: "Halpha".to_string(),
+                rest_wavelength_a: 6562.8,
+                amplitude: 1.0e20,
+                is_absorption: false,
+                intrinsic_sigma_kms: None,
+            }],
+            ..base.clone()
+        })
+        .is_err());
+
+        assert!(synthesize_ifu_cube(&SyntheticIfuRequest {
+            aperture_center_x_arcsec: 1.0e200,
+            ..base.clone()
+        })
+        .is_err());
+
+        assert!(synthesize_ifu_cube(&SyntheticIfuRequest {
+            aperture_center_y_arcsec: -(MAX_APERTURE_COORD_ARCSEC + 1.0),
+            ..base.clone()
+        })
+        .is_err());
+
+        assert!(synthesize_ifu_cube(&SyntheticIfuRequest {
+            aperture_radius_arcsec: Some(1.0e200),
+            ..base.clone()
+        })
+        .is_err());
+
+        // Maximum allowed finite boundary values must succeed with all finite outputs.
+        let max_valid = SyntheticIfuRequest {
+            peak_surface_brightness: MAX_SURFACE_BRIGHTNESS,
+            continuum_sb: MAX_SURFACE_BRIGHTNESS,
+            aperture_center_x_arcsec: MAX_APERTURE_COORD_ARCSEC,
+            aperture_center_y_arcsec: -MAX_APERTURE_COORD_ARCSEC,
+            aperture_radius_arcsec: Some(MAX_APERTURE_RADIUS_ARCSEC),
+            include_noise: true,
+            ..base
+        };
+        let res = synthesize_ifu_cube(&max_valid).expect("max valid bounds should succeed");
+        assert!(res.moments.moment0_sb.iter().all(|v| v.is_finite()));
+        assert!(res.moments.moment1_vel_kms.iter().all(|v| v.is_finite()));
+        assert!(res.moments.moment2_disp_kms.iter().all(|v| v.is_finite()));
+        assert!(res.aperture_spectrum.flux.iter().all(|v| v.is_finite()));
     }
 }

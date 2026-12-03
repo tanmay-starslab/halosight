@@ -15,7 +15,7 @@ export default defineConfig({
     outDir: 'dist',
     sourcemap: false,
     target: 'es2022',
-    chunkSizeWarningLimit: 750,
+    chunkSizeWarningLimit: 700,
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -30,6 +30,15 @@ export default defineConfig({
           }
           if (id.includes('src/icons/coreControlIcons.ts')) {
             return 'core-control-icons';
+          }
+          if (id.includes('src/icons/shellGlassIcons.ts')) {
+            return 'shell-glass-icons';
+          }
+          if (id.includes('src/utils/mathFormat.ts')) {
+            return 'math-format';
+          }
+          if (id.includes('src/state/settingsStore.ts')) {
+            return 'settings-store';
           }
           if (
             id.includes('src/icons/toolkitGlassIcons.ts') ||

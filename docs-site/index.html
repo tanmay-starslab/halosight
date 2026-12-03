@@ -96,9 +96,15 @@
           <li><a class="toc-link" href="#render-studio">3D Render Studio &amp; Raymarching</a></li>
           <li><a class="toc-link toc-sub" href="#render-tabs">6-Tab Pro 3D Studio</a></li>
           <li><a class="toc-link toc-sub" href="#render-simulations">Simulation Scales &amp; Codes</a></li>
+          <li><a class="toc-link" href="#astro-3dgs">Astro-3DGS &amp; CGSSPLT1 Packs</a></li>
+          <li><a class="toc-link toc-sub" href="#astro-3dgs-physics">Training-Free Physics &amp; 1D Boundary</a></li>
+          <li><a class="toc-link toc-sub" href="#cgssplt1-packs">Progressive CGSSPLT1 Packs</a></li>
           <li><a class="toc-link" href="#maps-and-spectra">2D Maps &amp; Spectroscopy</a></li>
           <li><a class="toc-link toc-sub" href="#maps-projections">2D Projections &amp; Phase Space</a></li>
           <li><a class="toc-link toc-sub" href="#spectra-voigt">Synthetic &amp; Observed Spectra</a></li>
+          <li><a class="toc-link" href="#maps-ds9-blink">yt 2D Maps, DS9 .reg &amp; Blink</a></li>
+          <li><a class="toc-link toc-sub" href="#yt-2d-maps">yt ProjectionPlot &amp; SlicePlot</a></li>
+          <li><a class="toc-link toc-sub" href="#ds9-regions-blink">DS9 v4.1 .reg &amp; Frame Blink</a></li>
         </ul>
       </div>
 
@@ -108,6 +114,10 @@
           <li><a class="toc-link" href="#yt-and-toolkits">Native yt &amp; 46 Toolkits</a></li>
           <li><a class="toc-link toc-sub" href="#yt-workbench">Full Native yt Workbench</a></li>
           <li><a class="toc-link toc-sub" href="#dual-engine-toolkits">46 Dual-Engine Toolkits</a></li>
+          <li><a class="toc-link" href="#literature-cloudy-ifu">Literature, CLOUDY c23 &amp; IFU</a></li>
+          <li><a class="toc-link toc-sub" href="#literature-table-ingestion">Structured Literature Tables</a></li>
+          <li><a class="toc-link toc-sub" href="#cloudy-c23-grid">CLOUDY c23.01 External Grids</a></li>
+          <li><a class="toc-link toc-sub" href="#multi-instrument-ifu">Multi-Instrument Synthetic IFU</a></li>
           <li><a class="toc-link" href="#astro-orca">Astro-Orca, Terminal &amp; Slurm</a></li>
           <li><a class="toc-link toc-sub" href="#orca-dag">Multi-Agent Science DAG</a></li>
           <li><a class="toc-link toc-sub" href="#sse-terminal-slurm">SSE Terminal &amp; Cluster Orchestrator</a></li>
@@ -484,6 +494,87 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
           </p>
         </section>
 
+        <!-- SECTION 2B: ASTROPHYSICAL 3D GAUSSIAN SPLATTING (ASTRO-3DGS) & CGSSPLT1 -->
+        <section id="astro-3dgs" class="doc-section" data-keywords="astro-3dgs 3d gaussian splatting cgssplt1 splat progressive pack training-free real-time 3d 2d rendering mass conservation flux conservation optically thin additive beer-lambert dust absorption native simulation particles voronoi cells modeling degeneracy">
+          <h2>Astrophysical 3D Gaussian Splatting (Astro-3DGS) &amp; <code>CGSSPLT1</code> Packs</h2>
+          <p>
+            <strong>Astro-3DGS</strong> is a <strong>strictly training-free</strong> astrophysical renderer that
+            represents multiphase gas, stars, and dust directly from physical simulation particles and cells as
+            anisotropic 3D Gaussian primitives with exact mass, luminosity, and opacity attributes. Astro-3DGS is used
+            for <strong>real-time 3D and 2D rendering only</strong>: 1D synthetic absorption spectroscopy always runs
+            directly on <strong>native simulation particles and Voronoi cells</strong> (never on splatted
+            approximations) to preserve exact kinematics and avoid modeling degeneracy.
+          </p>
+
+          <h3 id="astro-3dgs-physics" data-keywords="training-free mass conservation flux conservation optically-thin additive beer-lambert dust attenuation absorption transmittance native simulation particles voronoi cells 1d spectroscopy boundary modeling degeneracy">Training-Free Conservation, Radiative Modes &amp; 1D Spectroscopy Boundary</h3>
+          <div class="card-grid">
+            <div class="info-card">
+              <h4>Exact Mass &amp; Flux Conservation</h4>
+              <p>
+                Each 3D Gaussian kernel is projected analytically from physical simulation attributes via Zwicker/EWA
+                marginal covariance (<code>1 / (2&pi; det(&Sigma;_2D)&sup1;&frasl;&sup2;)</code>) with zero neural
+                training, preserving total integrated mass and flux under arbitrary camera zoom, aspect ratio, and
+                anisotropic stretching.
+              </p>
+            </div>
+            <div class="info-card">
+              <h4>Optically-Thin vs Beer-Lambert Dust Modes</h4>
+              <p>
+                Switch live between <strong>optically-thin additive blending</strong> (exact order-independent
+                line-of-sight emission and column-density accumulation) and <strong>Beer-Lambert dust/absorption
+                mode</strong> (depth-sorted front-to-back radiative transfer with transmittance
+                <code>T = exp(-&tau;)</code> for dusty disks and self-absorbed filaments).
+              </p>
+            </div>
+            <div class="info-card">
+              <h4>Native-Particle 1D Spectroscopy Boundary</h4>
+              <p>
+                Astro-3DGS is strictly training-free and scoped to real-time 3D and 2D rendering only. All 1D synthetic
+                absorption spectroscopy (Voigt synthesis, AOD, and velocity kinematics) always executes directly on
+                native simulation particles and Voronoi cells, never on splatted approximations, preventing modeling
+                degeneracy.
+              </p>
+            </div>
+          </div>
+
+          <h3 id="cgssplt1-packs" data-keywords="cgssplt1 binary splat pack progressive streaming lod crc32 importance sorted prefix streaming 64-byte records">Progressive <code>CGSSPLT1</code> Binary Splat Packs</h3>
+          <p>
+            Companion to the voxel <code>CGSPACK1</code> format, <code>CGSSPLT1</code> stores importance-sorted 3D
+            Gaussian splat ensembles in a deterministic binary packfile with a 40-byte little-endian header,
+            <strong>IEEE 802.3 CRC32</strong> header and payload checksums, and fixed 64-byte splat records. Clients
+            stream coarse global halo structure immediately via <code>O(k)</code> prefix reads and refine progressively
+            to parsec-scale clumps as higher-detail splat tiers arrive.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Mode / Format</th>
+                  <th>Physical Invariant</th>
+                  <th>Primary Scientific Use Case</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Optically-Thin Additive</strong></td>
+                  <td>Order-independent integral conservation (<code>&Sigma; w_i</code>)</td>
+                  <td>Real-time 3D/2D CGM/ICM emission maps, column density projections, X-ray bremsstrahlung</td>
+                </tr>
+                <tr>
+                  <td><strong>Beer-Lambert Dust</strong></td>
+                  <td>Front-to-back attenuation (<code>I_out = I_in e^-&tau; + S(1 - e^-&tau;)</code>)</td>
+                  <td>Real-time 3D/2D dusty ISM spiral lanes, molecular clouds, optical stellar composites</td>
+                </tr>
+                <tr>
+                  <td><strong><code>CGSSPLT1</code> Pack</strong></td>
+                  <td>40-byte header + IEEE CRC32 verified 64-byte importance-sorted records</td>
+                  <td>Instant offline preview and progressive 3D/2D streaming of large galaxy/halo catalogs</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
         <!-- SECTION 3: 2D MAPS, PROJECTIONS & SPECTRA -->
         <section id="maps-and-spectra" class="doc-section" data-keywords="2d maps projections column density temperature metallicity pressure entropy cooling time spectra voigt fitting aod dv90 cloudy hst cos keck hires xrism muse fits">
           <h2>3. 2D Maps, Projections &amp; Synthetic/Observational Spectra</h2>
@@ -508,6 +599,52 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
             <li><strong>Multi-Component Voigt Fitter:</strong> Damped Levenberg-Marquardt fitter with joint multiplet tying, covariance <code>1&sigma;</code> uncertainties, AIC/BIC model selection, Apparent Optical Depth (AOD) saturation checks, and <code>&Delta;v_90</code> kinematics.</li>
             <li><strong>Real Observational FITS Loaders:</strong> Native parsers for multi-row HST/COS FUVA/FUVB (with DQ masking and gzip support) and VLT/MUSE MEF cubes (air-to-vacuum wavelength conversion, STAT/DQ extensions, CD matrix WCS), plus observer-ready FITS and VPFIT/<code>linetools</code> ASCII export.</li>
           </ul>
+        </section>
+
+        <!-- SECTION 3B: YT-GRADE 2D MAPS, SAOIMAGE DS9 .REG REGIONS & FRAME BLINK -->
+        <section id="maps-ds9-blink" class="doc-section" data-keywords="yt 2d maps projectionplot sliceplot saoimage ds9 reg regions v4.1 frame blink wcs fk5 icrs image physical circle ellipse box annulus polygon">
+          <h2><code>yt</code>-Grade 2D Maps, SAOImage DS9 <code>.reg</code> Regions &amp; Frame Blink</h2>
+          <p>
+            HaloSight brings crisp <code>yt</code>-grade 2D projection and slice diagnostics together with
+            <strong>SAOImage DS9 v4.1</strong> region interoperability and multi-frame blinking directly inside the
+            2D Maps and FITS workspaces.
+          </p>
+
+          <h3 id="yt-2d-maps" data-keywords="yt projectionplot sliceplot 256^3 volume cube mass-weighted column density colorbar scalebar panel grid">Crisp <code>yt</code>-Grade <code>ProjectionPlot</code> &amp; <code>SlicePlot</code></h3>
+          <ul>
+            <li><strong><code>ProjectionPlot</code>:</strong> Computes exact line-of-sight column integrals, density-weighted projections, and maximum-intensity maps directly from active <code>256&sup3;</code> simulation cubes across orthogonal axes (<code>x</code>, <code>y</code>, <code>z</code>).</li>
+            <li><strong><code>SlicePlot</code>:</strong> Extracts razor-sharp midplane or offset slices at arbitrary depth with synchronized physical scalebars, WCS coordinates, log/asinh/linear stretch controls, and multi-panel comparison grids.</li>
+            <li><strong>Linked Diagnostics:</strong> Hovering or clicking any pixel reports physical field values and updates the linked 3D sightline and 16-ion absorption spectrum.</li>
+          </ul>
+
+          <h3 id="ds9-regions-blink" data-keywords="saoimage ds9 v4.1 reg parser serializer import export frame blink blinking interval fk5 icrs image physical exclude">SAOImage DS9 v4.1 <code>.reg</code> Import/Export &amp; Frame Blink</h3>
+          <div class="card-grid">
+            <div class="info-card">
+              <h4>DS9 v4.1 <code>.reg</code> Parser &amp; Exporter</h4>
+              <p>
+                Pure-TypeScript, zero-<code>eval</code> parser and serializer supporting <code>image</code>, <code>fk5</code>,
+                <code>icrs</code>, and <code>physical</code> coordinate frames across <code>circle</code>, <code>ellipse</code>,
+                <code>box</code>, <code>annulus</code>, <code>point</code>, <code>polygon</code>, <code>line</code>, and
+                <code>text</code> shapes (<code>px</code>, <code>arcsec</code>, <code>arcmin</code>, <code>deg</code> units),
+                including exclude regions (<code>-</code>) and per-region color, width, and label attributes.
+              </p>
+            </div>
+            <div class="info-card">
+              <h4>Interactive Frame Blink</h4>
+              <p>
+                Compare multi-wavelength observations, simulation epochs, or synthetic vs real FITS frames with
+                a Blink toggle, adjustable automatic cadence (<code>150 ms</code> to <code>10 s</code>), and synchronized pan/zoom and WCS registration.
+              </p>
+            </div>
+          </div>
+          <div class="code-block" data-lang="text">
+            <pre><code># Region file format: DS9 version 4.1
+global color=cyan width=2 font="helvetica 10 normal"
+fk5
+circle(150.1191,2.2058,12") # text={CGM OVI Cloud}
+annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
+-box(150.1150,2.2090,6",6",0) # text={Masked Star}</code></pre>
+          </div>
         </section>
 
         <!-- SECTION 4: NATIVE YT WORKBENCH & 46 DUAL-ENGINE TOOLKITS -->
@@ -573,6 +710,90 @@ cgs serve --snapshot demo-cgm --cache-dir "$HOME/.cache/halosight/cache"</code><
                 </tr>
               </tbody>
             </table>
+          </div>
+        </section>
+
+        <!-- SECTION 4B: STRUCTURED LITERATURE TABLE INGESTION, CLOUDY C23.01 & MULTI-INSTRUMENT IFU -->
+        <section id="literature-cloudy-ifu" class="doc-section" data-keywords="structured literature table ingestion lodestone vizier markdown csv tsv json ads bibcode doi cloudy c23.01 fg20 external hdf5 grid multi-instrument synthetic ifu muse kcwi jwst nirspec xrism resolve">
+          <h2>Structured Literature Table Ingestion, CLOUDY <code>c23.01</code> &amp; Multi-Instrument IFU</h2>
+          <p>
+            Compare simulations directly against published observational surveys, swap in external <strong>CLOUDY
+            <code>c23.01</code></strong> HDF5 ionization tables, and synthesize full 3D spectral data cubes across
+            optical, near-IR, and X-ray integral-field spectrographs.
+          </p>
+
+          <h3 id="literature-table-ingestion" data-keywords="literature table ingestion markdown csv tsv json lodestone vizier apj mnras ads bibcode doi asymmetric errors upper limits obssurvey latex">Structured Literature Table Ingestion (Markdown / CSV / JSON)</h3>
+          <p>
+            Paste or upload published astrophysical survey tables (from Lodestone, VizieR, or ApJ/MNRAS papers) in
+            <strong>Markdown pipe-table</strong>, <strong>CSV/TSV</strong>, or <strong>JSON</strong> format into the
+            Observational Overlay Picker. The zero-<code>eval</code> bounded parser (capped at <code>512 KiB</code>,
+            <code>2,000</code> rows, and <code>64</code> columns) automatically handles:
+          </p>
+          <ul>
+            <li><strong>Uncertainties &amp; Limits:</strong> Symmetric (<code>val +/- err</code>), asymmetric (<code>val +hi -lo</code>, <code>val^{+hi}_{-lo}</code>), and upper/lower limits (<code>&lt;</code>, <code>&gt;</code>, <code>&lt;=</code>, <code>&gt;=</code>).</li>
+            <li><strong>Citation Provenance:</strong> Validates canonical 19-character NASA ADS bibcodes and DOIs, alongside a built-in starter catalog of classic CGM, ICM, and IGM surveys.</li>
+            <li><strong>Clean Export:</strong> Convert ingested tables directly into HaloSight <code>ObsSurvey</code> plot overlays, RFC-4180 CSV, or publication-ready LaTeX <code>tabular</code> blocks.</li>
+          </ul>
+
+          <h3 id="cloudy-c23-grid" data-keywords="cloudy c23.01 fg20 external hdf5 grid loader grid_ions.hdf5 cgsc23g1 trident hm2012 fg2020 provenance ionization">CLOUDY <code>c23.01</code> External HDF5 Grid Loader</h3>
+          <p>
+            Alongside the embedded bit-exact <code>CLOUDY c17.03 / FG11</code> 4D lookup table and the approximate
+            <code>c23-fg20</code> response, <code>cgs-core</code> provides <code>load_external_cloudy_grid_table</code>
+            (and <code>load_cloudy_grid_table_or_fallback</code>) to load user-supplied external
+            <strong>CLOUDY <code>c23.01 / FG20</code></strong> or Trident (<code>hm2012</code> / <code>fg2020</code>)
+            grids from either HDF5 (<code>grid_ions.hdf5</code>) or binary (<code>CGSC23G1</code> / raw <code>u8</code> LUT)
+            files with explicit <code>CloudyGridProvenance</code> metadata tracking.
+          </p>
+
+          <h3 id="multi-instrument-ifu" data-keywords="multi-instrument synthetic ifu data cube muse kcwi jwst nirspec xrism resolve lsf psf moment maps m0 m1 m2 flux conservation">Multi-Instrument Synthetic IFU Data-Cube Engine</h3>
+          <p>
+            Generate 3D <code>(x, y, &lambda;)</code> integral-field spectroscopy cubes with realistic instrument Line
+            Spread Function (LSF) and Point Spread Function (PSF) convolution, photon and read noise, 2D moment maps
+            (<code>M0</code>, <code>M1</code>, <code>M2</code>), circular aperture 1D spectra, and flux-conservation
+            diagnostics via <code>GET /api/science/synthetic-ifu/instruments</code> and
+            <code>POST /api/science/synthetic-ifu</code>.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Instrument Preset</th>
+                  <th>Bandpass &amp; Regime</th>
+                  <th>Typical CGM / ISM / ICM Science Targets</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>VLT/MUSE WFM</strong></td>
+                  <td>Optical IFU (4650 to 9300 A)</td>
+                  <td>H&alpha;, [O III], [O II], Mg II halos and nebular kinematics</td>
+                </tr>
+                <tr>
+                  <td><strong>Keck/KCWI Blue Medium</strong></td>
+                  <td>Blue Optical / Near-UV IFU</td>
+                  <td>Ly&alpha;, C IV, He II cosmic-web and CGM emission filaments</td>
+                </tr>
+                <tr>
+                  <td><strong>JWST/NIRSpec IFU</strong></td>
+                  <td>Near-IR IFU (0.6 to 5.3 &mu;m)</td>
+                  <td>High-z rest-optical outflows, [O III] + H&beta; metallicity gradients</td>
+                </tr>
+                <tr>
+                  <td><strong>XRISM/Resolve</strong></td>
+                  <td>High-Resolution X-Ray Microcalorimeter</td>
+                  <td>ICM turbulence, Fe XXV / O VII / O VIII velocity broadening and bulk flows</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="code-block" data-lang="bash">
+            <pre><code># List built-in synthetic IFU instrument presets
+curl -fsS http://127.0.0.1:8790/api/science/synthetic-ifu/instruments
+
+# Synthesize a VLT/MUSE WFM 3D IFU cube with moment maps and aperture 1D spectrum
+curl -fsS -X POST http://127.0.0.1:8790/api/science/synthetic-ifu \
+  -H "Content-Type: application/json" \
+  -d '{"instrument":"muse_wfm","redshift":0.25,"exposure_time_s":3600.0,"peak_surface_brightness":15.0,"include_noise":true}'</code></pre>
           </div>
         </section>
 
@@ -709,7 +930,12 @@ cgs completions zsh &gt; ~/.zsh/completions/_cgs</code></pre>
                 <tr>
                   <td><code>/api/cloudy/ion-locus</code>, <code>/api/cloudy/ion-fractions</code></td>
                   <td><code>GET</code></td>
-                  <td>CLOUDY c17.03 CIE+PIE ionization fractions, ratios, and line emissivities.</td>
+                  <td>CLOUDY c17.03 / c23-fg20 ionization fractions, ratios, and line emissivities (with external c23.01 HDF5 grid support).</td>
+                </tr>
+                <tr>
+                  <td><code>/api/science/synthetic-ifu/instruments</code>, <code>/api/science/synthetic-ifu</code></td>
+                  <td><code>GET</code> / <code>POST</code></td>
+                  <td>Multi-instrument synthetic IFU presets and 3D <code>(x, y, &lambda;)</code> cube synthesis (MUSE, KCWI, JWST/NIRSpec, XRISM/Resolve).</td>
                 </tr>
                 <tr>
                   <td><code>/api/ray/cast</code>, <code>/api/ray/bundle</code></td>
