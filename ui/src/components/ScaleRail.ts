@@ -82,6 +82,8 @@ const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('rail-shortcuts', 24);
 const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 22);
 const ACTIVITY_KEYBOARD_SVG = renderShellGlassIcon('shortcuts-keys', 22);
 const ACTIVITY_HELP_SVG = renderShellGlassIcon('help-compass', 22);
+const ACTIVITY_DOCS_SVG =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M8 7h8"/><path d="M8 11h6"/></svg>';
 const ACTIVITY_SETTINGS_SVG = renderShellGlassIcon('settings-gear', 22);
 
 export type ActivityRailSection =
@@ -105,6 +107,7 @@ export interface ScaleRailActions {
   onOpenMultiSimCompare?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenSettings?: () => void;
+  onOpenDocs?: () => void;
   onSelectWorkspace?: (ws: WorkspaceId) => void;
   onFocusLayers?: () => void;
 }
@@ -406,6 +409,15 @@ export class ScaleRail {
           <button
             type="button"
             class="rail-activity-btn rail-utility-btn"
+            data-rail-util="open-docs"
+            aria-label="Documentation Portal"
+            data-tooltip="Open Searchable Documentation (/docs)"
+          >
+            ${ACTIVITY_DOCS_SVG}
+          </button>
+          <button
+            type="button"
+            class="rail-activity-btn rail-utility-btn"
             data-rail-util="open-help"
             aria-label="Help and Guide"
             data-tip-title="Help and Guide"
@@ -647,6 +659,15 @@ export class ScaleRail {
       store.patch({ theme: cur === 'dark' ? 'light' : 'dark' });
     });
 
+    this.el.querySelector('[data-rail-util="open-docs"]')?.addEventListener('click', () => {
+      tactileSound.playClick();
+      if (this.opts.onOpenDocs) {
+        this.opts.onOpenDocs();
+      } else {
+        window.open('/docs', '_blank', 'noopener,noreferrer');
+      }
+    });
+
     this.el.querySelector('[data-rail-util="open-help"]')?.addEventListener('click', () => {
       tactileSound.playClick();
       store.openHelp('quickstart');
@@ -791,9 +812,6 @@ export class ScaleRail {
         break;
       case 'render3d':
         this.opts.onSelectWorkspace?.('cgm');
-        if (st.layoutMode === 'spectra') {
-          store.patch({ layoutMode: 'split' });
-        }
         break;
       case 'layers':
         this.opts.onSelectWorkspace?.('cgm');

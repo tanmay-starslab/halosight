@@ -286,8 +286,9 @@ pub fn macquart_quantiles(sigma_dm: f64) -> (MacquartPdfParams, MacquartQuantile
     let a_sig = MACQUART_ALPHA * sig;
     let inv_2as2 = 0.5 / (a_sig * a_sig);
     let s_max = (params.c0.max(0.0) + 9.0 * a_sig).max(1.0e-3).cbrt();
-    let n: usize = 512;
-    let ds = s_max / (n as f64);
+    const N: usize = 512;
+    let ds = s_max / (N as f64);
+    let half_ds = 0.5 * ds;
     let min_pen = if params.c0 < 0.0 {
         params.c0 * params.c0 * inv_2as2
     } else {
@@ -296,26 +297,26 @@ pub fn macquart_quantiles(sigma_dm: f64) -> (MacquartPdfParams, MacquartQuantile
 
     // Cumulative probability in s from s=0 (Delta = +inf) to s_max (Delta -> 0)
     // Note: P(Delta <= d) = P(s >= 1/d) = 1 - CDF_s(1/d)
-    let mut cdf_s = vec![0.0_f64; n + 1];
+    let mut cdf_s = [0.0_f64; N + 1];
     let mut prev_f = 0.0_f64;
-    for k in 1..=n {
+    for k in 1..=N {
         let s = (k as f64) * ds;
         let diff = s * s * s - params.c0;
         let expo = -(diff * diff * inv_2as2 - min_pen);
         let f = if expo < -700.0 { 0.0 } else { s * expo.exp() };
-        cdf_s[k] = cdf_s[k - 1] + 0.5 * (prev_f + f) * ds;
+        cdf_s[k] = cdf_s[k - 1] + (prev_f + f) * half_ds;
         prev_f = f;
     }
-    let total = cdf_s[n].max(1.0e-30);
+    let inv_total = 1.0 / cdf_s[N].max(1.0e-30);
     for v in &mut cdf_s {
-        *v /= total;
+        *v *= inv_total;
     }
 
     // Quantile q of Delta corresponds to CDF_s(s) = 1 - q
     let quantile_delta = |q: f64| -> f64 {
         let target_s_cdf = (1.0 - q).clamp(1.0e-6, 1.0 - 1.0e-6);
         let mut lo = 0usize;
-        let mut hi = n;
+        let mut hi = N;
         while lo + 1 < hi {
             let mid = (lo + hi) / 2;
             if cdf_s[mid] < target_s_cdf {
@@ -343,16 +344,22 @@ pub fn macquart_quantiles(sigma_dm: f64) -> (MacquartPdfParams, MacquartQuantile
 /// Numerically verify $\int_0^{\Delta_{\max}} P(\Delta)\,d\Delta$ directly in $\Delta$ coordinates
 /// (using adaptive log-linear grid over $\Delta \in [10^{-3}, 12.0]$).
 pub fn integrate_macquart_pdf(params: &MacquartPdfParams) -> f64 {
+    let a_sig = MACQUART_ALPHA * params.sigma_dm;
+    let inv_2as2 = 0.5 / (a_sig * a_sig);
+    let c0 = params.c0;
+    let norm_a = params.norm_a;
+
     // Combine fine linear grid on [0.005, 4.0] + log-spaced tail on [4.0, 25.0]
     let n1 = 800usize;
     let d0 = 0.005_f64;
     let d1 = 4.0_f64;
     let h1 = (d1 - d0) / (n1 as f64);
-    let mut sum1 = macquart_pdf_eval(d0, params) + macquart_pdf_eval(d1, params);
+    let mut sum1 = macquart_pdf_eval_fast(d0, c0, norm_a, inv_2as2)
+        + macquart_pdf_eval_fast(d1, c0, norm_a, inv_2as2);
     for i in 1..n1 {
         let d = d0 + (i as f64) * h1;
         let w = if i % 2 == 0 { 2.0 } else { 4.0 };
-        sum1 += w * macquart_pdf_eval(d, params);
+        sum1 += w * macquart_pdf_eval_fast(d, c0, norm_a, inv_2as2);
     }
     let part1 = sum1 * (h1 / 3.0);
 
@@ -363,7 +370,7 @@ pub fn integrate_macquart_pdf(params: &MacquartPdfParams) -> f64 {
     let h2 = (u1 - u0) / (n2 as f64);
     let tail_f = |u: f64| -> f64 {
         let d = u.exp();
-        d * macquart_pdf_eval(d, params)
+        d * macquart_pdf_eval_fast(d, c0, norm_a, inv_2as2)
     };
     let mut sum2 = tail_f(u0) + tail_f(u1);
     for i in 1..n2 {
@@ -971,7 +978,15 @@ fn regime_params(regime: FeedbackRegime, log_m200c: f64) -> RegimeModelParams {
 #[inline]
 fn mnfw_shape(y: f64, y0: f64, alpha: f64) -> f64 {
     let ys = y.max(1.0e-3);
-    ys.powf(alpha - 1.0) * (y0 + ys).powf(-(2.0 + alpha))
+    let s = y0 + ys;
+    if alpha == 0.0 {
+        1.0 / (ys * s * s)
+    } else if alpha == 2.0 {
+        let s2 = s * s;
+        ys / (s2 * s2)
+    } else {
+        ys.powf(alpha - 1.0) * s.powf(-(2.0 + alpha))
+    }
 }
 
 /// Compute normalization $\rho_0$ [$\mathrm{g\,cm^{-3}}$] such that the enclosed ionized gas mass
@@ -1022,16 +1037,18 @@ pub fn analytical_halo_ne_cm3(
     rho_g_cm3 / (MU_E_PRIMORDIAL * M_PROTON_G)
 }
 
-/// Compute turbulent scattering timescale $\tau_{\rm sc}(\nu)$ [ms] from effective Scattering Measure
+/// Compute turbulent scattering timescale $\tau_{\rm sc}(\nu)$ [ms] from rest-frame Scattering Measure
 /// $\mathrm{SM}_{\rm eff}$ [$\mathrm{kpc\,m^{-20/3}}$] and observing frequency $\nu$ [GHz]
-/// following $\tau_{\rm sc}(\nu) \propto \mathrm{SM}_{\rm eff}^{6/5} \nu^{-4.4} (1+z_l)^{-3}$.
+/// in the Kolmogorov regime: time dilation $\tau_{\rm obs} = (1+z_l)\tau_{\rm rest}$ and frequency
+/// blueshift $\nu_{\rm rest} = (1+z_l)\nu_{\rm obs}$ yield
+/// $\tau_{\rm sc}(\nu) \propto \mathrm{SM}_{\rm eff}^{6/5} \nu^{-4.4} (1+z_l)^{-3.4}$.
 #[inline]
 pub fn scattering_timescale_ms(sm_kpc_m20_3: f64, freq_ghz: f64, z_lens: f64) -> f64 {
     if sm_kpc_m20_3 <= 0.0 || !sm_kpc_m20_3.is_finite() {
         return 0.0;
     }
     let nu = freq_ghz.max(0.05);
-    let zp1 = (1.0 + z_lens.max(0.0)).powi(3);
+    let zp1 = (1.0 + z_lens.max(0.0)).powf(3.4);
     // Cordes & Lazio / Macquart & Koay (2013) normalization:
     // SM_eff = 10^-3 kpc m^-20/3 -> tau_sc(1 GHz) ~ 0.14 ms for extragalactic CGM leverage
     let a_tau = 560.0; // ms at SM = 1 kpc m^-20/3, nu = 1 GHz
@@ -1092,7 +1109,8 @@ where
     if rho_kpc >= r_max_kpc || r_max_kpc <= 0.0 {
         return (0.0, 0.0);
     }
-    let l_max = (r_max_kpc * r_max_kpc - rho_kpc * rho_kpc).max(0.0).sqrt();
+    let rho_sq = rho_kpc * rho_kpc;
+    let l_max = (r_max_kpc * r_max_kpc - rho_sq).max(0.0).sqrt();
     if l_max <= 0.0 {
         return (0.0, 0.0);
     }
@@ -1104,7 +1122,7 @@ where
         }
         let h = (b - a) / (n as f64);
         let eval = |l: f64| -> (f64, f64) {
-            let r = (rho_kpc * rho_kpc + l * l).sqrt();
+            let r = (rho_sq + l * l).sqrt();
             let ne = ne_fn(r).max(0.0);
             (ne, ne * ne)
         };
@@ -1144,28 +1162,39 @@ pub fn compute_analytical_halo_curve(
     let r_max_kpc = p.r_max_r200 * r200c_kpc;
     let zp1 = 1.0 + z_halo.max(0.0);
 
+    let ne0 = rho0 / (MU_E_PRIMORDIAL * M_PROTON_G);
+    let c200_over_r200 = c200 / r200c_kpc.max(1.0e-3);
+    let inv_zp1 = 1.0 / zp1;
+    let inv_zp1_sq = inv_zp1 * inv_zp1;
+    let tau_pref = 560.0 * freq_ghz.max(0.05).powf(-4.4) * (inv_zp1_sq * inv_zp1);
+
     let ne_at_r = |r_kpc: f64| -> f64 {
         if r_kpc > r_max_kpc {
             return 0.0;
         }
-        let y = c200 * (r_kpc / r200c_kpc.max(1.0e-3));
-        (rho0 * mnfw_shape(y, p.y0, p.alpha)) / (MU_E_PRIMORDIAL * M_PROTON_G)
+        ne0 * mnfw_shape(c200_over_r200 * r_kpc, p.y0, p.alpha)
     };
     let ne_ref = ne_at_r(0.1 * r200c_kpc).max(1.0e-6);
+    let inv_ne_ref = 1.0 / ne_ref;
+    let b0_scaled = p.b0_ug * 0.35;
 
     let bins: Vec<HaloImpactBin> = rho_over_r200_grid
         .iter()
         .map(|&rr| {
             let rho_kpc = rr * r200c_kpc;
             let (dm_rest, em_rest) = integrate_spherical_los(rho_kpc, r_max_kpc, ne_at_r);
-            let dm = dm_rest / zp1;
+            let dm = dm_rest * inv_zp1;
             // Analytical Faraday RM assuming flux-frozen B(r) ~ B_0 (n_e / n_e,ref)^(2/3) with
             // random-walk coherence factor ~ 0.35
             let ne_mid = ne_at_r(rho_kpc.max(0.05 * r200c_kpc));
-            let b_eff_ug = p.b0_ug * (ne_mid / ne_ref).powf(2.0 / 3.0).clamp(0.03, 4.0) * 0.35;
-            let rm_abs = (RM_PREFACTOR * dm_rest * b_eff_ug) / (zp1 * zp1);
+            let b_eff_ug = b0_scaled * (ne_mid * inv_ne_ref).powf(2.0 / 3.0).clamp(0.03, 4.0);
+            let rm_abs = (RM_PREFACTOR * dm_rest * b_eff_ug) * inv_zp1_sq;
             let sm = emission_measure_to_sm(em_rest, p.fluct_f_tilde);
-            let tau_sc_ms = scattering_timescale_ms(sm, freq_ghz, z_halo);
+            let tau_sc_ms = if sm > 0.0 && sm.is_finite() {
+                tau_pref * sm.powf(1.2)
+            } else {
+                0.0
+            };
             HaloImpactBin {
                 rho_over_r200: rr,
                 rho_kpc,
@@ -1181,7 +1210,7 @@ pub fn compute_analytical_halo_curve(
 
     let interp_dm = |target: f64| -> f64 {
         let (dm_rest, _) = integrate_spherical_los(target * r200c_kpc, r_max_kpc, ne_at_r);
-        dm_rest / zp1
+        dm_rest * inv_zp1
     };
 
     HaloProfileCurve {
@@ -1215,6 +1244,27 @@ pub fn raytrace_single_chord(
     length_kpc: f64,
     n_steps: usize,
 ) -> ChordFrbIntegral {
+    let mut neighbors: Vec<(usize, f32)> = Vec::with_capacity(8);
+    raytrace_single_chord_with_scratch(
+        snapshot,
+        index,
+        origin_kpc,
+        dir_unit,
+        length_kpc,
+        n_steps,
+        &mut neighbors,
+    )
+}
+
+fn raytrace_single_chord_with_scratch(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    origin_kpc: [f64; 3],
+    dir_unit: [f64; 3],
+    length_kpc: f64,
+    n_steps: usize,
+    neighbors: &mut Vec<(usize, f32)>,
+) -> ChordFrbIntegral {
     if snapshot.is_empty() || length_kpc <= 0.0 || n_steps == 0 {
         return ChordFrbIntegral::default();
     }
@@ -1222,25 +1272,25 @@ pub fn raytrace_single_chord(
     let ds_kpc = length_kpc / (n_steps as f64);
     let ds_pc = ds_kpc * 1000.0;
     let zp1 = 1.0 + snapshot.meta.redshift.max(0.0);
+    let rvir_quarter = (snapshot.meta.rvir_kpc as f32) * 0.25;
 
     let mut dm_sum = 0.0_f64;
     let mut rm_sum = 0.0_f64;
     let mut em_sum = 0.0_f64;
-    let mut neighbors: Vec<(usize, f32)> = Vec::with_capacity(8);
 
     for step in 0..n_steps {
         let s = (step as f64 + 0.5) * ds_kpc;
         let px = (origin_kpc[0] + s * dir_unit[0]) as f32;
         let py = (origin_kpc[1] + s * dir_unit[1]) as f32;
         let pz = (origin_kpc[2] + s * dir_unit[2]) as f32;
-        index.nearest_k_into([px, py, pz], 8, &mut neighbors);
+        index.nearest_k_into([px, py, pz], 8, neighbors);
         if neighbors.is_empty() {
             continue;
         }
         let (c0, d0) = neighbors[0];
         // Avoid smearing empty exterior vacuum far outside the particle cloud
         let h_pad = (snapshot.hsml_kpc[c0].max(1.5)) * 2.5;
-        if d0 > h_pad && d0 > (snapshot.meta.rvir_kpc as f32) * 0.25 {
+        if d0 > h_pad && d0 > rvir_quarter {
             continue;
         }
 
@@ -1257,7 +1307,7 @@ pub fn raytrace_single_chord(
             let mut w_sum = 0.0_f64;
             let mut ne_acc = 0.0_f64;
             let mut bp_acc = 0.0_f64;
-            for &(ci, di) in &neighbors {
+            for &(ci, di) in neighbors.iter() {
                 let df = di as f64;
                 let w = 1.0 / (df * df * df + 1.0e-10);
                 let ne_i = snapshot.electron_density(ci);
@@ -1271,7 +1321,8 @@ pub fn raytrace_single_chord(
                 }
             }
             if w_sum > 0.0 {
-                (ne_acc / w_sum, bp_acc / w_sum)
+                let inv_w = 1.0 / w_sum;
+                (ne_acc * inv_w, bp_acc * inv_w)
             } else {
                 (0.0, 0.0)
             }
@@ -1280,21 +1331,21 @@ pub fn raytrace_single_chord(
         if ne <= 0.0 || !ne.is_finite() {
             continue;
         }
-        dm_sum += ne * ds_pc;
-        em_sum += ne * ne * ds_pc;
+        dm_sum += ne;
+        em_sum += ne * ne;
         if has_b {
-            rm_sum += RM_PREFACTOR * ne * b_par * ds_pc;
+            rm_sum += ne * b_par;
         }
     }
 
     ChordFrbIntegral {
-        dm_pc_cm3: dm_sum / zp1,
-        rm_rad_m2: rm_sum / (zp1 * zp1),
-        em_pc_cm6: em_sum,
+        dm_pc_cm3: (dm_sum * ds_pc) / zp1,
+        rm_rad_m2: (RM_PREFACTOR * rm_sum * ds_pc) / (zp1 * zp1),
+        em_pc_cm6: em_sum * ds_pc,
     }
 }
 
-use crate::math_util::percentile_unsorted as sorted_percentile;
+use crate::math_util::sorted_percentile;
 
 /// Multi-sightline `rayon`-parallelized free-electron halo ray tracer through a loaded 3D `GasSnapshot`.
 pub fn raytrace_snapshot_halo_profile(
@@ -1313,23 +1364,27 @@ pub fn raytrace_snapshot_halo_profile(
     let n_steps = 160usize;
     let z_halo = snapshot.meta.redshift.max(0.0);
     let has_b = snapshot.has_bfield();
+    let two_pi_over_n = 2.0 * std::f64::consts::PI / (n_az as f64);
+    let rm_fallback_scale = RM_PREFACTOR * 0.45 / (1.0 + z_halo);
 
     let bins: Vec<HaloImpactBin> = rho_over_r200_grid
         .par_iter()
         .map(|&rr| {
             let rho_kpc = rr * r200;
-            let mut dms = Vec::with_capacity(n_az);
-            let mut rms = Vec::with_capacity(n_az);
-            let mut sms = Vec::with_capacity(n_az);
+            let mut dms_buf = [0.0_f64; 32];
+            let mut rms_buf = [0.0_f64; 32];
+            let mut sms_buf = [0.0_f64; 32];
+            let mut neighbors: Vec<(usize, f32)> = Vec::with_capacity(8);
 
             for k in 0..n_az {
-                let phi = 2.0 * std::f64::consts::PI * (k as f64) / (n_az as f64);
+                let phi = two_pi_over_n * (k as f64);
+                let (sin_phi, cos_phi) = phi.sin_cos();
                 // Alternate projection planes (z-axis and x-axis) for 3D spherical averaging
                 let (origin, dir) = if k % 2 == 0 {
                     (
                         [
-                            center[0] + rho_kpc * phi.cos(),
-                            center[1] + rho_kpc * phi.sin(),
+                            center[0] + rho_kpc * cos_phi,
+                            center[1] + rho_kpc * sin_phi,
                             center[2] - half_len,
                         ],
                         [0.0, 0.0, 1.0],
@@ -1338,30 +1393,44 @@ pub fn raytrace_snapshot_halo_profile(
                     (
                         [
                             center[0] - half_len,
-                            center[1] + rho_kpc * phi.cos(),
-                            center[2] + rho_kpc * phi.sin(),
+                            center[1] + rho_kpc * cos_phi,
+                            center[2] + rho_kpc * sin_phi,
                         ],
                         [1.0, 0.0, 0.0],
                     )
                 };
-                let res = raytrace_single_chord(snapshot, index, origin, dir, chord_len, n_steps);
-                dms.push(res.dm_pc_cm3);
-                let rm_abs = if has_b {
+                let res = raytrace_single_chord_with_scratch(
+                    snapshot,
+                    index,
+                    origin,
+                    dir,
+                    chord_len,
+                    n_steps,
+                    &mut neighbors,
+                );
+                dms_buf[k] = res.dm_pc_cm3;
+                rms_buf[k] = if has_b {
                     res.rm_rad_m2.abs()
                 } else {
                     // Graceful equipartition B ~ 0.5 uG fallback if snapshot lacks MHD B-field.
                     // res.dm_pc_cm3 is already in observer frame (1/(1+z)); RM scales as (1+z)^(-2).
-                    RM_PREFACTOR * res.dm_pc_cm3 * 0.45 / (1.0 + z_halo)
+                    res.dm_pc_cm3 * rm_fallback_scale
                 };
-                rms.push(rm_abs);
-                sms.push(emission_measure_to_sm(res.em_pc_cm6, 2.2e-3));
+                sms_buf[k] = emission_measure_to_sm(res.em_pc_cm6, 2.2e-3);
             }
 
-            let dm_med = sorted_percentile(&dms, 0.50);
-            let dm_p16 = sorted_percentile(&dms, 0.16);
-            let dm_p84 = sorted_percentile(&dms, 0.84);
-            let rm_med = sorted_percentile(&rms, 0.50);
-            let sm_med = sorted_percentile(&sms, 0.50);
+            let dms = &mut dms_buf[..n_az];
+            let rms = &mut rms_buf[..n_az];
+            let sms = &mut sms_buf[..n_az];
+            dms.sort_by(|a, b| a.total_cmp(b));
+            rms.sort_by(|a, b| a.total_cmp(b));
+            sms.sort_by(|a, b| a.total_cmp(b));
+
+            let dm_med = sorted_percentile(dms, 0.50);
+            let dm_p16 = sorted_percentile(dms, 0.16);
+            let dm_p84 = sorted_percentile(dms, 0.84);
+            let rm_med = sorted_percentile(rms, 0.50);
+            let sm_med = sorted_percentile(sms, 0.50);
             let tau_sc_ms = scattering_timescale_ms(sm_med, freq_ghz, z_halo);
 
             HaloImpactBin {
@@ -1390,13 +1459,14 @@ pub fn raytrace_snapshot_halo_profile(
 
     // Estimate retained baryon fraction within R_200 from cell masses
     let m200 = infer_m200c_from_r200c(r200, z_halo).max(1.0e10);
+    let r200_sq = r200 * r200;
     let gas_mass_r200: f64 = (0..snapshot.len())
         .into_par_iter()
         .map(|i| {
             let dx = snapshot.x_kpc[i] as f64 - center[0];
             let dy = snapshot.y_kpc[i] as f64 - center[1];
             let dz = snapshot.z_kpc[i] as f64 - center[2];
-            if dx * dx + dy * dy + dz * dz <= r200 * r200 {
+            if dx * dx + dy * dy + dz * dz <= r200_sq {
                 (snapshot.mass_msun[i] as f64).max(0.0)
             } else {
                 0.0
@@ -1678,6 +1748,7 @@ pub struct MacquartAnalysisResult {
 
 /// Evaluate log-normal host DM probability density $P_{\rm host}(\mathrm{DM}_h)$ at observed frame
 /// with median $\mathrm{DM}_{\rm host,rest} / (1+z)$ and scatter $\sigma_{\ln} = 0.55$.
+#[cfg(test)]
 #[inline]
 fn host_dm_pdf(dm_h: f64, dm_host_rest: f64, z: f64) -> f64 {
     if dm_h <= 1.0e-3 {
@@ -1697,8 +1768,10 @@ fn compute_baryon_posterior(
     f_feedback: f64,
     dm_host_rest: f64,
 ) -> BaryonPartitionPosterior {
-    let n_igm = 36usize;
-    let n_cgm = 36usize;
+    const N_IGM: usize = 36;
+    const N_CGM: usize = 36;
+    let n_igm = N_IGM;
+    let n_cgm = N_CGM;
     let f_igm_min = 0.20_f64;
     let f_igm_max = 0.90_f64;
     let f_cgm_min = 0.02_f64;
@@ -1714,11 +1787,14 @@ fn compute_baryon_posterior(
     // Precompute unit-f_d cosmic DM and reference foreground-halo DM for every FRB
     struct PrecompFrb {
         z: f64,
+        inv_sqrt_z: f64,
+        mu_host: f64,
         dm_ext: f64,
         dm_cosmic_unit: f64,
         dm_fg_ref: f64,
         has_fg: bool,
     }
+    let dm_host_eff = dm_host_rest.max(10.0);
     let precomp: Vec<PrecompFrb> = frbs
         .iter()
         .filter(|e| e.z > 0.005 && e.dm_ext > 5.0)
@@ -1733,12 +1809,13 @@ fn compute_baryon_posterior(
                     let p = regime_params(FeedbackRegime::ModifiedNfw, log_m);
                     let rho0 = mnfw_rho0_cgs(m200, r200, c200, p);
                     let r_max = p.r_max_r200 * r200;
+                    let ne0 = rho0 / (MU_E_PRIMORDIAL * M_PROTON_G);
+                    let c200_over_r200 = c200 / r200.max(1.0);
                     let (dm_rest, _) = integrate_spherical_los(b_kpc, r_max, |r| {
                         if r > r_max {
                             0.0
                         } else {
-                            let y = c200 * (r / r200.max(1.0));
-                            (rho0 * mnfw_shape(y, p.y0, p.alpha)) / (MU_E_PRIMORDIAL * M_PROTON_G)
+                            ne0 * mnfw_shape(c200_over_r200 * r, p.y0, p.alpha)
                         }
                     });
                     // Reference DM_fg at fiducial f_CGM = 0.25
@@ -1748,6 +1825,8 @@ fn compute_baryon_posterior(
             };
             PrecompFrb {
                 z: e.z,
+                inv_sqrt_z: 1.0 / e.z.sqrt(),
+                mu_host: (dm_host_eff / (1.0 + e.z.max(0.0))).ln(),
                 dm_ext: e.dm_ext,
                 dm_cosmic_unit: dm_unit,
                 dm_fg_ref,
@@ -1784,6 +1863,10 @@ fn compute_baryon_posterior(
     };
 
     const N_Q: usize = 14;
+    const HOST_SIGMA_LN: f64 = 0.55;
+    let inv_host_sigma_ln = 1.0 / HOST_SIGMA_LN;
+    let inv_host_norm = 1.0 / (HOST_SIGMA_LN * (2.0 * std::f64::consts::PI).sqrt());
+
     struct FrbRowPrecomp {
         has_fg: bool,
         dm_cosmic_unit: f64,
@@ -1796,28 +1879,30 @@ fn compute_baryon_posterior(
         w_host_dh: [f64; N_Q],
     }
 
-    // Evaluate log-posterior row-by-row over f_CGM in parallel so f_CGM-only PDF lookups and
-    // 14-point host DM quadrature weights are hoisted out of the 36-element f_IGM loop.
-    let log_post: Vec<f64> = (0..n_cgm)
-        .into_par_iter()
-        .flat_map_iter(|j| {
-            let f_cgm = f_cgm_axis[j];
-            // Effective cosmic variance increases with CGM retention fraction (more gas bound in halos)
-            let f_eff = (f_feedback * (0.55 + 1.85 * f_cgm)).clamp(0.08, 0.62);
+    // Evaluate log-posterior row-by-row over f_CGM in parallel directly into a preallocated grid
+    // buffer, reusing a per-worker `frb_rows` scratch buffer and hoisting host-DM quadrature terms.
+    let mut grid = vec![0.0_f64; n_cgm * n_igm];
+    grid.par_chunks_mut(n_igm)
+        .enumerate()
+        .for_each_init(
+            || Vec::with_capacity(precomp.len()),
+            |frb_rows, (j, row)| {
+                let f_cgm = f_cgm_axis[j];
+                // Effective cosmic variance increases with CGM retention fraction (more gas bound in halos)
+                let f_eff = (f_feedback * (0.55 + 1.85 * f_cgm)).clamp(0.08, 0.62);
 
-            let frb_rows: Vec<FrbRowPrecomp> = precomp
-                .iter()
-                .map(|frb| {
-                    let sig = f_eff / frb.z.sqrt();
+                frb_rows.clear();
+                for frb in &precomp {
+                    let sig = f_eff * frb.inv_sqrt_z;
                     let (pdf_p, inv_2as2) = lookup_pdf(sig);
                     let dm_fg = if frb.has_fg {
-                        frb.dm_fg_ref * (f_cgm / 0.25)
+                        frb.dm_fg_ref * (f_cgm * 4.0)
                     } else {
                         0.0
                     };
                     let dm_avail = frb.dm_ext - dm_fg;
                     if dm_avail <= 5.0 {
-                        return FrbRowPrecomp {
+                        frb_rows.push(FrbRowPrecomp {
                             has_fg: frb.has_fg,
                             dm_cosmic_unit: frb.dm_cosmic_unit,
                             c0: pdf_p.c0,
@@ -1827,10 +1912,13 @@ fn compute_baryon_posterior(
                             n_nodes: 0,
                             dm_c: [0.0; N_Q],
                             w_host_dh: [0.0; N_Q],
-                        };
+                        });
+                        continue;
                     }
                     let h_max = (dm_avail - 2.0).min(450.0 / (1.0 + frb.z) + 120.0);
                     let dh = h_max / (N_Q as f64);
+                    let dh_norm = dh * inv_host_norm;
+                    let mu = frb.mu_host;
                     let mut dm_c_arr = [0.0_f64; N_Q];
                     let mut w_arr = [0.0_f64; N_Q];
                     let mut n_nodes = 0usize;
@@ -1841,10 +1929,15 @@ fn compute_baryon_posterior(
                             continue;
                         }
                         dm_c_arr[n_nodes] = dm_c;
-                        w_arr[n_nodes] = host_dm_pdf(dm_h, dm_host_rest, frb.z) * dh;
+                        w_arr[n_nodes] = if dm_h <= 1.0e-3 {
+                            0.0
+                        } else {
+                            let d = (dm_h.ln() - mu) * inv_host_sigma_ln;
+                            (-0.5 * d * d).exp() * (dh_norm / dm_h)
+                        };
                         n_nodes += 1;
                     }
-                    FrbRowPrecomp {
+                    frb_rows.push(FrbRowPrecomp {
                         has_fg: frb.has_fg,
                         dm_cosmic_unit: frb.dm_cosmic_unit,
                         c0: pdf_p.c0,
@@ -1854,73 +1947,67 @@ fn compute_baryon_posterior(
                         n_nodes,
                         dm_c: dm_c_arr,
                         w_host_dh: w_arr,
-                    }
-                })
-                .collect();
-
-            let mut row = Vec::with_capacity(n_igm);
-            for &f_igm in &f_igm_axis {
-                let f_d = f_igm + f_cgm;
-                // Physical cosmic baryon budget prior: f_stars + f_ISM ~ 0.095 +/- 0.035, and f_d <= 0.96
-                if f_d > 0.985 {
-                    row.push(-1.0e9);
-                    continue;
-                }
-                let mut lp = -0.5 * ((f_d - 0.86) / 0.14).powi(2);
-                if f_d > 0.92 {
-                    lp -= 0.5 * ((f_d - 0.92) / 0.025).powi(2);
+                    });
                 }
 
-                let f_cosmic_fg = (f_igm + 0.65 * f_cgm).max(0.15);
-                let f_cosmic_plain = f_d.max(0.15);
-
-                for frb in &frb_rows {
-                    if !frb.valid {
-                        lp += -18.0;
+                for (i, &f_igm) in f_igm_axis.iter().enumerate() {
+                    let f_d = f_igm + f_cgm;
+                    // Physical cosmic baryon budget prior: f_stars + f_ISM ~ 0.095 +/- 0.035, and f_d <= 0.96
+                    if f_d > 0.985 {
+                        row[i] = -1.0e9;
                         continue;
                     }
-                    let f_cosmic_bg = if frb.has_fg {
-                        f_cosmic_fg
-                    } else {
-                        f_cosmic_plain
-                    };
-                    let dm_cosmic_mean = (frb.dm_cosmic_unit * f_cosmic_bg).max(5.0);
-                    let inv_dm_mean = 1.0 / dm_cosmic_mean;
-
-                    let mut like = 0.0_f64;
-                    for q in 0..frb.n_nodes {
-                        let delta = frb.dm_c[q] * inv_dm_mean;
-                        let p_c =
-                            macquart_pdf_eval_fast(delta, frb.c0, frb.norm_a, frb.inv_2as2);
-                        like += p_c * frb.w_host_dh[q];
+                    let mut lp = -0.5 * ((f_d - 0.86) / 0.14).powi(2);
+                    if f_d > 0.92 {
+                        lp -= 0.5 * ((f_d - 0.92) / 0.025).powi(2);
                     }
-                    like *= inv_dm_mean;
-                    lp += (like.max(1.0e-18)).ln();
-                }
-                row.push(lp);
-            }
-            row
-        })
-        .collect();
 
-    let max_lp = log_post
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let mut grid: Vec<f64> = log_post
-        .iter()
-        .map(|&v| {
-            let d = v - max_lp;
-            if d < -60.0 || !d.is_finite() {
-                0.0
-            } else {
-                d.exp()
-            }
-        })
-        .collect();
-    let total: f64 = grid.iter().sum::<f64>().max(1.0e-30);
+                    let f_cosmic_fg = (f_igm + 0.65 * f_cgm).max(0.15);
+                    let f_cosmic_plain = f_d.max(0.15);
+
+                    for frb in frb_rows.iter() {
+                        if !frb.valid {
+                            lp += -18.0;
+                            continue;
+                        }
+                        let f_cosmic_bg = if frb.has_fg {
+                            f_cosmic_fg
+                        } else {
+                            f_cosmic_plain
+                        };
+                        let dm_cosmic_mean = (frb.dm_cosmic_unit * f_cosmic_bg).max(5.0);
+                        let inv_dm_mean = 1.0 / dm_cosmic_mean;
+
+                        let mut like = 0.0_f64;
+                        for q in 0..frb.n_nodes {
+                            let delta = frb.dm_c[q] * inv_dm_mean;
+                            let p_c =
+                                macquart_pdf_eval_fast(delta, frb.c0, frb.norm_a, frb.inv_2as2);
+                            like += p_c * frb.w_host_dh[q];
+                        }
+                        like *= inv_dm_mean;
+                        lp += (like.max(1.0e-18)).ln();
+                    }
+                    row[i] = lp;
+                }
+            },
+        );
+
+    let max_lp = grid.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut total = 0.0_f64;
     for v in &mut grid {
-        *v /= total;
+        let d = *v - max_lp;
+        let p = if d < -60.0 || !d.is_finite() {
+            0.0
+        } else {
+            d.exp()
+        };
+        *v = p;
+        total += p;
+    }
+    let inv_total = 1.0 / total.max(1.0e-30);
+    for v in &mut grid {
+        *v *= inv_total;
     }
 
     // Highest posterior density contour thresholds for 68% and 95% probability mass
@@ -1943,15 +2030,17 @@ fn compute_baryon_posterior(
     }
 
     // Marginal 1D distributions and quantiles
-    let mut marg_igm = vec![0.0_f64; n_igm];
-    let mut marg_cgm = vec![0.0_f64; n_cgm];
+    let mut marg_igm = [0.0_f64; N_IGM];
+    let mut marg_cgm = [0.0_f64; N_CGM];
     let mut fd_samples: Vec<(f64, f64)> = Vec::with_capacity(n_igm * n_cgm);
     for j in 0..n_cgm {
+        let row_off = j * n_igm;
+        let f_cgm_j = f_cgm_axis[j];
         for i in 0..n_igm {
-            let p = grid[j * n_igm + i];
+            let p = grid[row_off + i];
             marg_igm[i] += p;
             marg_cgm[j] += p;
-            fd_samples.push((f_igm_axis[i] + f_cgm_axis[j], p));
+            fd_samples.push((f_igm_axis[i] + f_cgm_j, p));
         }
     }
     let marginal_q = |axis: &[f64], probs: &[f64], q: f64| -> f64 {
@@ -2102,12 +2191,14 @@ pub fn compute_macquart_analysis(req: &MacquartRequest) -> Result<MacquartAnalys
     let pdf_sigma = (req.f_feedback / pdf_z.sqrt()).clamp(0.04, 4.0);
     let pdf_params = solve_macquart_pdf(pdf_sigma);
     let pdf_integral = integrate_macquart_pdf(&pdf_params);
+    let pdf_a_sig = MACQUART_ALPHA * pdf_params.sigma_dm;
+    let pdf_inv_2as2 = 0.5 / (pdf_a_sig * pdf_a_sig);
     let pdf_curve: Vec<PdfSamplePoint> = (0..96)
         .map(|i| {
             let delta = 0.08 + (3.2 - 0.08) * (i as f64) / 95.0;
             PdfSamplePoint {
                 delta,
-                pdf: macquart_pdf_eval(delta, &pdf_params),
+                pdf: macquart_pdf_eval_fast(delta, pdf_params.c0, pdf_params.norm_a, pdf_inv_2as2),
             }
         })
         .collect();
@@ -2727,6 +2818,90 @@ mod tests {
         assert_eq!(p1.grid.len(), p2.grid.len());
         for (a, b) in p1.grid.iter().zip(p2.grid.iter()) {
             assert!((a - b).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn test_a56c04_kolmogorov_scattering_redshift_scaling() {
+        // In the Kolmogorov regime tau_rest ~ SM^(6/5) * nu_rest^(-4.4):
+        // tau_obs(nu_obs) = (1 + z_l) * tau_rest((1 + z_l) * nu_obs) ~ (1 + z_l)^(-3.4).
+        let sm = 1.0e-3_f64;
+        let nu_obs = 1.4_f64;
+        let tau0 = scattering_timescale_ms(sm, nu_obs, 0.0);
+        for &z_l in &[0.5_f64, 1.0, 2.0] {
+            let tau_z = scattering_timescale_ms(sm, nu_obs, z_l);
+            let expected_ratio = (1.0 + z_l).powf(-3.4);
+            let got_ratio = tau_z / tau0;
+            assert!(
+                (got_ratio - expected_ratio).abs() / expected_ratio < 1e-12,
+                "z_l={z_l}: ratio={got_ratio:.10} != (1+z_l)^(-3.4)={expected_ratio:.10}"
+            );
+            // Exact consistency with time dilation * rest-frame frequency blueshift
+            let from_rest = (1.0 + z_l) * scattering_timescale_ms(sm, nu_obs * (1.0 + z_l), 0.0);
+            assert!(
+                (tau_z - from_rest).abs() / from_rest < 1e-12,
+                "z_l={z_l}: tau_z={tau_z:.10e} != (1+z_l)*tau_rest((1+z_l)*nu)={from_rest:.10e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_perf_batch26_frb_numerical_parity() {
+        // 1. mnfw_shape fast paths (alpha = 0, 2) vs general powf formula
+        for &(y0, alpha) in &[(1.0, 0.0), (2.0, 2.0), (2.5, 1.6), (3.1, 1.8)] {
+            for &y in &[1.0e-4, 0.05, 0.5, 1.7, 8.3, 24.0] {
+                let fast = mnfw_shape(y, y0, alpha);
+                let ys = y.max(1.0e-3);
+                let reference = ys.powf(alpha - 1.0) * (y0 + ys).powf(-(2.0 + alpha));
+                let rel = (fast - reference).abs() / reference.max(1.0e-30);
+                assert!(
+                    rel < 1.0e-14,
+                    "mnfw_shape parity mismatch for y={y}, y0={y0}, alpha={alpha}: rel={rel:.3e}"
+                );
+            }
+        }
+
+        // 2. Hoisted host_dm_pdf quadrature weight vs direct host_dm_pdf
+        let dm_host_rest = 100.0_f64;
+        let z = 0.35_f64;
+        let dh = 12.5_f64;
+        let mu = (dm_host_rest.max(10.0) / (1.0 + z)).ln();
+        let inv_sig = 1.0 / 0.55_f64;
+        let dh_norm = dh / (0.55_f64 * (2.0 * std::f64::consts::PI).sqrt());
+        for q in 0..14 {
+            let dm_h = (q as f64 + 0.5) * dh;
+            let fast = {
+                let d = (dm_h.ln() - mu) * inv_sig;
+                (-0.5 * d * d).exp() * (dh_norm / dm_h)
+            };
+            let reference = host_dm_pdf(dm_h, dm_host_rest, z) * dh;
+            let rel = (fast - reference).abs() / reference.max(1.0e-30);
+            assert!(
+                rel < 1.0e-14,
+                "hoisted host_dm_pdf parity mismatch at q={q}: rel={rel:.3e}"
+            );
+        }
+
+        // 3. Reused scratch buffer in raytrace_single_chord_with_scratch matches fresh chord
+        let snap = build_spherical_lattice_snapshot(80.0, 24, |r| 1.0e-3 / (1.0 + r / 30.0));
+        let idx = SpatialIndex::build(&snap);
+        let mut scratch = Vec::with_capacity(8);
+        for &rho in &[10.0_f64, 30.0, 55.0] {
+            let origin = [rho, 0.0, -90.0];
+            let dir = [0.0, 0.0, 1.0];
+            let fresh = raytrace_single_chord(&snap, &idx, origin, dir, 180.0, 160);
+            let reused = raytrace_single_chord_with_scratch(
+                &snap,
+                &idx,
+                origin,
+                dir,
+                180.0,
+                160,
+                &mut scratch,
+            );
+            assert_eq!(fresh.dm_pc_cm3.to_bits(), reused.dm_pc_cm3.to_bits());
+            assert_eq!(fresh.rm_rad_m2.to_bits(), reused.rm_rad_m2.to_bits());
+            assert_eq!(fresh.em_pc_cm6.to_bits(), reused.em_pc_cm6.to_bits());
         }
     }
 }

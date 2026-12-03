@@ -672,8 +672,13 @@ pub fn tsz_null_frequency_ghz() -> f64 {
     TSZ_NULL_X0 * (XRISM_K_BOLTZ_CGS * XRISM_T_CMB_K / (XRISM_H_PLANCK_CGS * 1.0e9))
 }
 
-/// Numerical line-of-sight Compton-$y$ integral using exact substitution $l = \sqrt{R^2 + r_c^2}\tan\theta$:
+/// Numerical line-of-sight Compton-$y$ integral using smooth hyperbolic substitution
+/// $l = \sqrt{R^2 + r_c^2}\sinh u$ ($dl/du = \sqrt{R^2 + r_c^2}\cosh u$):
 /// $y(R) = \frac{\sigma_T}{m_e c^2} \int_{-\infty}^{+\infty} n_e(r) k_B T_e(r)\,dl$.
+///
+/// The $\sinh u$ change of variables eliminates the integrable endpoint singularity of
+/// $l = a\tan\theta$ for $1/3 < \beta < 2/3$, since the transformed integrand decays
+/// exponentially as $\cosh(u)^{1 - 3\beta} \sim e^{-(3\beta - 1)u}$.
 pub fn integrate_compton_y_los<FnNe, FnT>(
     r_proj_kpc: f64,
     scale_kpc: f64,
@@ -685,23 +690,27 @@ where
     FnT: Fn(f64) -> f64,
 {
     let a = (r_proj_kpc * r_proj_kpc + scale_kpc * scale_kpc).sqrt().max(1.0);
-    // 64-point midpoint rule over theta in [0, pi/2) (symmetric LOS -> factor 2)
-    let n_steps = 96usize;
-    let theta_max = 0.5 * PI - 1e-4;
-    let dtheta = theta_max / (n_steps as f64);
-    let mut sum = 0.0;
-    for i in 0..n_steps {
-        let theta = ((i as f64) + 0.5) * dtheta;
-        let cos_t = theta.cos();
-        let l = a * theta.tan();
-        let r = (r_proj_kpc * r_proj_kpc + l * l).sqrt();
-        let dl_dtheta = a / (cos_t * cos_t);
-        let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * dl_dtheta;
-        if integrand.is_finite() {
-            sum += integrand;
+    // Two-segment midpoint rule over u in [0, 12] (96 steps, fine core resolution) and
+    // u in [12, 180] (96 steps, smooth exponential tail) using symmetric LOS -> factor 2.
+    // Using hypot(r_proj_kpc, l) prevents overflow at large u while driving tail truncation
+    // below 2e-4 even at beta = 0.35 and below 1e-6 for all beta >= 0.42.
+    let integrate_segment = |u_lo: f64, u_hi: f64, n_steps: usize| -> f64 {
+        let du = (u_hi - u_lo) / (n_steps as f64);
+        let mut sum = 0.0;
+        for i in 0..n_steps {
+            let u = u_lo + ((i as f64) + 0.5) * du;
+            let l = a * u.sinh();
+            let r = r_proj_kpc.hypot(l);
+            let dl_du = a * u.cosh();
+            let integrand = ne_fn(r).max(0.0) * kt_fn(r).max(0.0) * dl_du;
+            if integrand.is_finite() {
+                sum += integrand;
+            }
         }
-    }
-    let integral_kpc = 2.0 * sum * dtheta;
+        sum * du
+    };
+    let integral_kpc =
+        2.0 * (integrate_segment(0.0, 12.0, 96) + integrate_segment(12.0, 180.0, 96));
     (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * integral_kpc * XRISM_KPC_TO_CM
 }
 
@@ -3371,6 +3380,30 @@ mod tests {
                 "p_nt/(p_th+p_nt)={ratio} != p_nt_over_p_tot={}",
                 bin.p_nt_over_p_tot
             );
+        }
+    }
+
+    #[test]
+    fn test_a56c02_sinh_quadrature_matches_analytical_beta_model_for_low_beta() {
+        let ne0 = 0.02_f64;
+        let rc = 120.0_f64;
+        let kt = 5.5_f64;
+        for &beta in &[0.35_f64, 0.42, 0.49, 0.52, 0.58, 0.67, 0.80] {
+            for &r_proj in &[0.0_f64, 100.0, 400.0] {
+                let exact = analytical_beta_model_compton_y(r_proj, ne0, rc, beta, kt);
+                let num = integrate_compton_y_los(
+                    r_proj,
+                    rc,
+                    |r| ne0 * (1.0 + (r / rc).powi(2)).powf(-1.5 * beta),
+                    |_| kt,
+                );
+                let rel_err = (num - exact).abs() / exact.max(1e-30);
+                let tol = if beta >= 0.42 { 1.0e-3 } else { 5.0e-3 };
+                assert!(
+                    rel_err < tol,
+                    "beta={beta}, R={r_proj}: num={num:.6e} vs exact={exact:.6e} (rel_err={rel_err:.3e})"
+                );
+            }
         }
     }
 }
