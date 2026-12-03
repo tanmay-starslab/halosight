@@ -1,10 +1,12 @@
-"""Tests for Astro-3DGS CGSSPLT1 pack builder and exact analytical 1D sightlines."""
+"""Tests for Astro-3DGS CGSSPLT1 pack builder (3D/2D rendering only) and cross-language wire parity."""
 
 from __future__ import annotations
 
 import json
 import math
+import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,22 +18,6 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import build_astro_splat_pack as bsp  # noqa: E402
-
-
-def _trapz(y: np.ndarray, x: np.ndarray) -> float:
-    fn = getattr(np, "trapezoid", None) or np.trapz
-    return float(fn(y, x))
-
-
-def _orthonormal_basis(direction: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    d = np.asarray(direction, dtype=np.float64)
-    d = d / np.linalg.norm(d)
-    ref = np.array([1.0, 0.0, 0.0]) if abs(d[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
-    e1 = np.cross(d, ref)
-    e1 /= np.linalg.norm(e1)
-    e2 = np.cross(d, e1)
-    e2 /= np.linalg.norm(e2)
-    return e1, e2, d
 
 
 # ---------------------------------------------------------------------------
@@ -111,145 +97,154 @@ def test_cube_to_splats_exact_mass_conservation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. Exact Analytical 1D Ray-Gaussian Sightline & 2D Column Conservation
+# 2. Strict Scientific Boundary (F-08) & Cross-Language Wire Parity (F-01)
 # ---------------------------------------------------------------------------
 
 
-def test_analytical_1d_sightline_matches_direct_3d_gaussian_pointwise() -> None:
-    q = bsp.quat_from_axis_angle((0.3, -0.7, 0.65), 1.17)
-    splat = bsp.AstroGaussianSplat(
-        position_kpc=(3.5, -2.2, 4.1),
-        scale_kpc=(5.2, 1.8, 0.9),
-        quat=q,
-        weight=2.5e8,
-        temperature_k=3.5e5,
-        metallicity_zsun=0.45,
-        opacity_kappa=0.0,
-        phase=bsp.SplatPhase.FILAMENT,
-    )
-    origin = np.array([-4.0, 1.5, -18.0])
-    direction = np.array([0.35, -0.25, 0.90])
-    d_hat = direction / np.linalg.norm(direction)
-    s_grid = np.linspace(-25.0, 55.0, 2001)
+def test_f08_scientific_boundary_no_1d_sightline_on_splats() -> None:
+    """Astro-3DGS is strictly for 3D/2D rendering; 1D QSO sightlines must stay on native particles."""
+    assert not hasattr(bsp, "extract_analytical_1d_sightline")
+    assert not hasattr(bsp, "SightlineGaussianComponent")
+    assert not hasattr(bsp, "AnalyticalSightlineResult")
+    assert not hasattr(bsp, "_cmd_sightline")
 
-    res = bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=s_grid)
-    assert res.n_intersected_splats == 1
-
-    # Direct 3D evaluation using explicit matrix inverse Sigma^{-1}
-    sigma = splat.covariance_3d()
-    inv_sigma = np.linalg.inv(sigma)
-    det_sigma = np.linalg.det(sigma)
-    norm_3d = splat.weight / (((2.0 * math.pi) ** 1.5) * math.sqrt(det_sigma))
-    mu = np.array(splat.position_kpc)
-    pts = origin[np.newaxis, :] + s_grid[:, np.newaxis] * d_hat[np.newaxis, :]
-    diff = pts - mu[np.newaxis, :]
-    quad = np.einsum("ni,ij,nj->n", diff, inv_sigma, diff)
-    direct_rho = norm_3d * np.exp(-0.5 * quad)
-
-    np.testing.assert_allclose(res.rho_msun_per_kpc3, direct_rho, rtol=1e-12, atol=1e-12)
-
-    # Exact integral matches high-resolution trapezoidal quadrature
-    quad_col = _trapz(res.rho_msun_per_kpc3, s_grid)
-    assert math.isclose(res.total_column_msun_per_kpc2, quad_col, rel_tol=1e-10)
-    assert math.isclose(res.segment_column_msun_per_kpc2, quad_col, rel_tol=1e-10)
-
-    # Shifting origin along the ray leaves total column density identically invariant
-    shifted = bsp.extract_analytical_1d_sightline(
-        [splat], origin + 17.3 * d_hat, d_hat, s_kpc=s_grid - 17.3
-    )
-    assert math.isclose(
-        shifted.total_column_msun_per_kpc2, res.total_column_msun_per_kpc2, rel_tol=1e-14
-    )
-
-    # Descending, duplicate, or non-finite sample grids are rejected
-    with pytest.raises(bsp.SplatFormatError):
-        bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=s_grid[::-1])
-    with pytest.raises(bsp.SplatFormatError):
-        bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=np.array([0.0, 1.0, 1.0]))
-    with pytest.raises(bsp.SplatFormatError):
-        bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=np.array([0.0, float("nan")]))
+    parser = bsp.build_arg_parser()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["sightline", "dummy.cgs-splat"])
+    assert exc_info.value.code != 0
 
 
-def test_analytical_1d_column_density_exact_2d_mass_conservation() -> None:
-    """Verify iint N(x, y) dx dy == M_total for rotated anisotropic 3D Gaussians."""
+def test_f01_cross_language_python_js_cgssplt1_byte_exact_roundtrip(tmp_path: Path) -> None:
+    """Verify Python <-> JS CGSSPLT1 v1 wire format is byte-exact (40-byte header + 64-byte records)."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not available in PATH")
+
+    repo_root = SCRIPTS_DIR.parent
+    renderer_js = (repo_root / "portals" / "shared" / "js" / "gaussianSplatRenderer.js").resolve()
+    webgpu_js = (repo_root / "portals" / "shared" / "js" / "gaussianSplatWebGPU.js").resolve()
+
     splats = [
         bsp.AstroGaussianSplat(
-            position_kpc=(1.2, -0.8, 0.5),
-            scale_kpc=(2.8, 1.3, 0.7),
-            quat=bsp.quat_from_axis_angle((1.0, 2.0, -0.5), 0.9),
-            weight=1.4e8,
-            temperature_k=2.0e5,
-            metallicity_zsun=0.3,
+            position_kpc=(12.5, -4.25, 8.0),
+            scale_kpc=(3.5, 1.5, 0.75),
+            quat=bsp.quat_from_axis_angle((0.0, 1.0, 0.0), 0.7),
+            weight=1.25e8,
+            temperature_k=1.2e6,
+            metallicity_zsun=0.25,
+            opacity_kappa=0.0,
             phase=bsp.SplatPhase.GAS,
         ),
         bsp.AstroGaussianSplat(
-            position_kpc=(-1.7, 1.4, -2.0),
-            scale_kpc=(1.9, 1.1, 0.8),
-            quat=bsp.quat_from_axis_angle((-0.4, 0.5, 1.0), 2.1),
-            weight=8.5e7,
-            temperature_k=5.0e4,
-            metallicity_zsun=0.8,
+            position_kpc=(-3.0, 2.0, -5.5),
+            scale_kpc=(1.2, 1.2, 1.2),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=5.0e7,
+            temperature_k=5778.0,
+            metallicity_zsun=1.0,
+            opacity_kappa=0.0,
+            phase=bsp.SplatPhase.STAR,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(0.5, 0.25, -1.0),
+            scale_kpc=(0.8, 0.6, 0.4),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            weight=2.0e6,
+            temperature_k=40.0,
+            metallicity_zsun=1.5,
+            opacity_kappa=2.5e-6,
+            phase=bsp.SplatPhase.DUST,
+        ),
+        bsp.AstroGaussianSplat(
+            position_kpc=(-18.0, 9.0, 4.0),
+            scale_kpc=(6.0, 1.1, 1.1),
+            quat=bsp.quat_from_axis_angle((1.0, 0.0, 1.0), 1.1),
+            weight=8.0e7,
+            temperature_k=3.5e4,
+            metallicity_zsun=0.1,
+            opacity_kappa=0.0,
             phase=bsp.SplatPhase.FILAMENT,
         ),
-        bsp.AstroGaussianSplat.isotropic(
-            position_kpc=(0.3, 0.6, 1.8),
-            sigma_kpc=1.6,
-            weight=6.0e7,
-            temperature_k=1.2e6,
-            metallicity_zsun=0.2,
-            phase=bsp.SplatPhase.GAS,
-        ),
     ]
-    m_total = sum(s.weight for s in splats)
 
-    # Test under an oblique viewing direction (not axis-aligned!)
-    e1, e2, d_hat = _orthonormal_basis(np.array([0.42, -0.61, 0.67]))
+    hdr, py_bytes = bsp.write_splat_pack_bytes(splats)
+    in_file = tmp_path / "py_out.cgs-splat"
+    out_file = tmp_path / "js_roundtrip.cgs-splat"
+    in_file.write_bytes(py_bytes)
 
-    # 2D Gauss-Legendre / uniform midpoint grid covering > 8 sigma in transverse plane
-    n_xy = 81
-    extent = 18.0
-    coords = np.linspace(-extent, extent, n_xy)
-    dxy = float(coords[1] - coords[0])
+    js_script = f"""
+import fs from 'node:fs';
+import {{
+  parseCgsSplatHeader,
+  decodeProgressiveSplatPrefix,
+  packCgsSplats,
+}} from {json.dumps(renderer_js.as_uri())};
+import {{
+  packSplatsToWebGPUStorageBuffer,
+}} from {json.dumps(webgpu_js.as_uri())};
 
-    # Evaluate exact analytical 1D sightline column density on every (x, y) pixel
-    col_grid = np.zeros((n_xy, n_xy), dtype=np.float64)
-    s_dummy = np.array([-1.0, 1.0], dtype=np.float64)
-    for ix, x in enumerate(coords):
-        for iy, y in enumerate(coords):
-            origin = x * e1 + y * e2 - 20.0 * d_hat
-            res = bsp.extract_analytical_1d_sightline(
-                splats, origin, d_hat, s_kpc=s_dummy, cutoff_sigma=12.0
-            )
-            col_grid[ix, iy] = res.total_column_msun_per_kpc2
+const raw = fs.readFileSync({json.dumps(str(in_file))});
+const hdr = parseCgsSplatHeader(raw);
+const dec = decodeProgressiveSplatPrefix(raw, 1.0);
+const gpu = packSplatsToWebGPUStorageBuffer(raw);
 
-    integrated_mass = float(np.sum(col_grid) * dxy * dxy)
-    # Periodic-like Gaussian tails vanish to < 1e-10 on [-18, 18] with dx=0.45 kpc
-    assert math.isclose(integrated_mass, m_total, rel_tol=1e-9)
+// Validate decoded physical & GPU arrays
+if (dec.count !== {len(splats)}) throw new Error('count mismatch: ' + dec.count);
+if (gpu.count !== {len(splats)}) throw new Error('gpu count mismatch: ' + gpu.count);
+for (let i = 0; i < dec.count; i++) {{
+  if (!(dec.weights[i] > 0)) throw new Error('weight zeroed at ' + i);
+  for (let c = 0; c < 4; c++) {{
+    const ch = dec.colors[i * 4 + c];
+    if (!Number.isFinite(ch) || ch < 0 || ch > 1) {{
+      throw new Error('invalid RGBA channel at ' + i + ':' + c + ' = ' + ch);
+    }}
+  }}
+}}
 
-
-def test_analytical_sightline_density_weighted_temp_metal_and_phase_filter() -> None:
-    s_cold = bsp.AstroGaussianSplat.isotropic(
-        (0.0, 0.0, 0.0), sigma_kpc=2.0, weight=1.0e8, temperature_k=1.0e4, metallicity_zsun=1.0, phase=bsp.SplatPhase.GAS
+// Re-encode in JS from decoded physical fields and write out for byte-exact comparison
+const recs = [];
+for (let i = 0; i < dec.count; i++) {{
+  recs.push({{
+    position: [dec.positions[i*3], dec.positions[i*3+1], dec.positions[i*3+2]],
+    scale: [dec.scales[i*3], dec.scales[i*3+1], dec.scales[i*3+2]],
+    quaternion: [dec.quaternions[i*4], dec.quaternions[i*4+1], dec.quaternions[i*4+2], dec.quaternions[i*4+3]],
+    weight: dec.weightsF64[i],
+    temperatureK: dec.temperaturesK[i],
+    metallicityZsun: dec.metallicitiesZsun[i],
+    opacityKappa: dec.opacityKappas[i],
+    phase: dec.phases[i],
+  }});
+}}
+const repacked = packCgsSplats(recs, {{ sortByImportance: false }});
+fs.writeFileSync({json.dumps(str(out_file))}, repacked);
+console.log(JSON.stringify({{
+  splatCount: hdr.splatCount,
+  payloadCrc32: hdr.payloadCrc32,
+  totalWeight: hdr.totalWeight,
+  boundingRadiusKpc: hdr.boundingRadiusKpc,
+  phases: Array.from(dec.phases),
+}}));
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", js_script],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    s_hot = bsp.AstroGaussianSplat.isotropic(
-        (0.0, 0.0, 0.0), sigma_kpc=2.0, weight=3.0e8, temperature_k=1.0e6, metallicity_zsun=0.2, phase=bsp.SplatPhase.GAS
-    )
-    s_dust = bsp.AstroGaussianSplat.isotropic(
-        (0.0, 0.0, 0.0), sigma_kpc=2.0, weight=5.0e7, temperature_k=30.0, metallicity_zsun=2.0, opacity_kappa=1e-7, phase=bsp.SplatPhase.DUST
-    )
+    assert proc.returncode == 0, f"Node cross-language test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    js_info = json.loads(proc.stdout)
+    assert js_info["splatCount"] == hdr.splat_count
+    assert js_info["payloadCrc32"] == hdr.payload_crc32
+    assert math.isclose(js_info["totalWeight"], hdr.total_weight, rel_tol=1e-12)
+    assert math.isclose(js_info["boundingRadiusKpc"], hdr.bounding_radius_kpc, rel_tol=1e-6)
 
-    res_gas = bsp.extract_analytical_1d_sightline(
-        [s_cold, s_hot, s_dust],
-        origin_kpc=(0.0, 0.0, -10.0),
-        dir_unit=(0.0, 0.0, 1.0),
-        s_kpc=np.array([10.0]),
-        phase_filter={bsp.SplatPhase.GAS},
-    )
-    assert res_gas.n_intersected_splats == 2
-    expected_t = (1.0e8 * 1.0e4 + 3.0e8 * 1.0e6) / 4.0e8
-    expected_z = (1.0e8 * 1.0 + 3.0e8 * 0.2) / 4.0e8
-    assert math.isclose(float(res_gas.temperature_k[0]), expected_t, rel_tol=1e-12)
-    assert math.isclose(float(res_gas.metallicity_zsun[0]), expected_z, rel_tol=1e-12)
+    js_bytes = out_file.read_bytes()
+    assert len(js_bytes) == len(py_bytes)
+    assert js_bytes == py_bytes, "JS repacked CGSSPLT1 buffer must be byte-for-byte identical to Python/Rust pack"
+
+    hdr_rt, loaded_rt = bsp.read_splat_pack(js_bytes)
+    assert hdr_rt == hdr
+    assert len(loaded_rt) == len(splats)
 
 
 # ---------------------------------------------------------------------------
@@ -288,20 +283,6 @@ def test_cgssplt1_roundtrip_importance_sorting_and_prefix_streaming(tmp_path: Pa
     assert prefix == loaded[:k]
     assert sum(s.weight for s in prefix) / expected_mass > 0.35
     assert sum(s.importance_score() for s in prefix) / sum(scores) > 0.65
-
-    # Sightline column density converges monotonically as prefix grows
-    cols = []
-    for frac in (0.1, 0.25, 0.5, 1.0):
-        _, sub = bsp.read_splat_pack_prefix(pack_path, max(1, int(len(loaded) * frac)))
-        sl = bsp.extract_analytical_1d_sightline(
-            sub, origin_kpc=(0.0, 0.0, -150.0), dir_unit=(0.0, 0.0, 1.0), n_samples=64
-        )
-        cols.append(sl.total_column_msun_per_kpc2)
-    assert cols[0] <= cols[1] <= cols[2] <= cols[3]
-    full_sl = bsp.extract_analytical_1d_sightline(
-        loaded, origin_kpc=(0.0, 0.0, -150.0), dir_unit=(0.0, 0.0, 1.0), n_samples=64
-    )
-    assert math.isclose(cols[-1], full_sl.total_column_msun_per_kpc2, rel_tol=1e-14)
 
 
 def test_cgssplt1_crc32_corruption_and_format_rejection() -> None:
@@ -364,10 +345,10 @@ def test_cgssplt1_crc32_corruption_and_format_rejection() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_demo_verify_sightline_particles_and_cube(
+def test_cli_demo_verify_particles_and_cube(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Demo -> Verify -> Sightline
+    # Demo -> Verify
     demo_pack = tmp_path / "demo.cgs-splat"
     assert bsp.main(["demo", "--output", str(demo_pack), "--n-gas", "40", "--n-filaments", "10", "--n-dust", "5"]) == 0
     demo_out = json.loads(capsys.readouterr().out)
@@ -378,22 +359,6 @@ def test_cli_demo_verify_sightline_particles_and_cube(
     assert ver_out["status"] == "ok"
     assert ver_out["importance_monotone_descending"] is True
     assert ver_out["header_weight_rel_err"] < 1e-12
-
-    assert bsp.main([
-        "sightline",
-        str(demo_pack),
-        "--origin",
-        "0,0,-150",
-        "--dir",
-        "0,0,1",
-        "--n-samples",
-        "64",
-        "--summary-only",
-    ]) == 0
-    sl_out = json.loads(capsys.readouterr().out)
-    assert sl_out["total_column_msun_per_kpc2"] > 0.0
-    assert sl_out["total_nh_cm2"] > 0.0
-    assert sl_out["n_intersected_splats"] > 0
 
     # Particles CLI
     part_npz = tmp_path / "particles.npz"

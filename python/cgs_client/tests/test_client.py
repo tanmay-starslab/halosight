@@ -1177,3 +1177,38 @@ def test_phase_abc_sdk_status_and_orchestrator_methods() -> None:
         ("GET", "/api/upstream-dynamics/status", None, None),
         ("GET", "/api/upstream-sed/status", None, None),
     ]
+
+
+def test_splats_benchmark_summary_method() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    expected_payload = {
+        "format": "CGSSPLT1",
+        "training_free": True,
+        "moment_conservation_orders": [0, 1, 2],
+        "scientific_scope": "3d_2d_rendering_only",
+        "spectroscopy_1d_native_only": True,
+        "supported_backends": ["webgpu_compute_ewa", "webgl2_instanced_fallback"],
+        "loaded_packfiles": {
+            "count": 2,
+            "total_bytes": 4096,
+            "max_splats": 64,
+        },
+    }
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path))
+        return expected_payload
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        res = c.splats_benchmark_summary()
+
+    assert calls == [("GET", "/api/splats/benchmark-summary")]
+    assert res == expected_payload
+    assert res["format"] == "CGSSPLT1"
+    assert res["training_free"] is True
+    assert res["moment_conservation_orders"] == [0, 1, 2]
+    assert res["scientific_scope"] == "3d_2d_rendering_only"
+    assert res["spectroscopy_1d_native_only"] is True
+    assert res["supported_backends"] == ["webgpu_compute_ewa", "webgl2_instanced_fallback"]
+    assert res["loaded_packfiles"]["count"] == 2

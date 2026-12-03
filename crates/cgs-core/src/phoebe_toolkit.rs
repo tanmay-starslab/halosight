@@ -543,9 +543,12 @@ fn validate_and_clamp_request(req: &PhoebeRunRequest) -> Result<PhoebeRunRequest
 // ---------------------------------------------------------------------------
 
 /// Kopal dimensionless Roche potential in corotating frame (primary at x=0, secondary at x=1).
+#[inline]
 pub fn roche_potential(x: f64, y: f64, z: f64, q: f64) -> f64 {
-    let r1 = (x * x + y * y + z * z).sqrt().max(1e-9);
-    let r2 = ((x - 1.0).powi(2) + y * y + z * z).sqrt().max(1e-9);
+    let yz2 = y * y + z * z;
+    let xm1 = x - 1.0;
+    let r1 = (x * x + yz2).sqrt().max(1e-9);
+    let r2 = (xm1 * xm1 + yz2).sqrt().max(1e-9);
     1.0 / r1 + q * (1.0 / r2 - x) + 0.5 * (1.0 + q) * (x * x + y * y)
 }
 
@@ -619,18 +622,34 @@ fn trace_roche_contour(
     n_angles: usize,
 ) -> Vec<RocheContourPoint> {
     let mut pts = Vec::with_capacity(n_angles + 1);
+    let dtheta = 2.0 * PI / (n_angles as f64);
+    let half_one_plus_q = 0.5 * (1.0 + q);
+    let r_hi_init = r_max.max(2e-4);
+    let at_primary = center_x == 0.0;
+    let at_secondary = center_x == 1.0;
+
     for i in 0..=n_angles {
-        let theta = 2.0 * PI * (i as f64) / (n_angles as f64);
-        let ct = theta.cos();
-        let st = theta.sin();
+        let (st, ct) = (dtheta * (i as f64)).sin_cos();
         let mut lo = 1e-4_f64;
-        let mut hi = r_max.max(2e-4);
+        let mut hi = r_hi_init;
         // Omega decreases monotonically outward from star center until saddle point
         for _ in 0..42 {
             let mid = 0.5 * (lo + hi);
             let x = center_x + mid * ct;
             let y = mid * st;
-            let om = roche_potential(x, y, 0.0, q);
+            let y2 = y * y;
+            let om = if at_primary {
+                let r1 = mid.max(1e-9);
+                let xm1 = x - 1.0;
+                let r2 = (xm1 * xm1 + y2).sqrt().max(1e-9);
+                1.0 / r1 + q * (1.0 / r2 - x) + half_one_plus_q * (mid * mid)
+            } else if at_secondary {
+                let r1 = (x * x + y2).sqrt().max(1e-9);
+                let r2 = mid.max(1e-9);
+                1.0 / r1 + q * (1.0 / r2 - x) + half_one_plus_q * (x * x + y2)
+            } else {
+                roche_potential(x, y, 0.0, q)
+            };
             if om > omega_target {
                 lo = mid;
             } else {
@@ -739,8 +758,9 @@ pub fn solve_kepler_equation(mean_anomaly: f64, ecc: f64) -> f64 {
     }
     let mut e_anom = if ecc < 0.8 { m } else { PI };
     for _ in 0..32 {
-        let f = e_anom - ecc * e_anom.sin() - m;
-        let fp = 1.0 - ecc * e_anom.cos();
+        let (sin_e, cos_e) = e_anom.sin_cos();
+        let f = e_anom - ecc * sin_e - m;
+        let fp = 1.0 - ecc * cos_e;
         let delta = f / fp.max(1e-12);
         e_anom -= delta;
         if delta.abs() < 1e-12 {
@@ -755,16 +775,21 @@ fn true_to_mean_anomaly(nu: f64, ecc: f64) -> f64 {
     if ecc < 1e-12 {
         return nu.rem_euclid(2.0 * PI);
     }
-    let sin_e = ((1.0 - ecc * ecc).sqrt() * nu.sin()) / (1.0 + ecc * nu.cos());
-    let cos_e = (ecc + nu.cos()) / (1.0 + ecc * nu.cos());
+    let (sin_nu, cos_nu) = nu.sin_cos();
+    let inv_denom = 1.0 / (1.0 + ecc * cos_nu);
+    let sin_e = ((1.0 - ecc * ecc).sqrt() * sin_nu) * inv_denom;
+    let cos_e = (ecc + cos_nu) * inv_denom;
     let e_anom = sin_e.atan2(cos_e);
     (e_anom - ecc * e_anom.sin()).rem_euclid(2.0 * PI)
 }
 
-/// Convert eccentric anomaly `E` to true anomaly `nu`.
-fn eccentric_to_true_anomaly(e_anom: f64, ecc: f64) -> f64 {
-    let sin_nu = ((1.0 - ecc * ecc).sqrt() * e_anom.sin()) / (1.0 - ecc * e_anom.cos());
-    let cos_nu = (e_anom.cos() - ecc) / (1.0 - ecc * e_anom.cos());
+/// Convert eccentric anomaly `E` to true anomaly `nu` using precomputed `sqrt(1 - e^2)`.
+#[inline]
+fn eccentric_to_true_anomaly_fast(e_anom: f64, ecc: f64, sqrt_1me2: f64) -> f64 {
+    let (sin_e, cos_e) = e_anom.sin_cos();
+    let inv_denom = 1.0 / (1.0 - ecc * cos_e);
+    let sin_nu = (sqrt_1me2 * sin_e) * inv_denom;
+    let cos_nu = (cos_e - ecc) * inv_denom;
     sin_nu.atan2(cos_nu)
 }
 
@@ -905,14 +930,8 @@ impl LimbDarkeningTable {
             let rocc2 = r_occulter * r_occulter;
             let two_d = 2.0 * d;
             let inv_pi = std::f64::consts::FRAC_1_PI;
-            for (i, &w) in self
-                .weights
-                .iter()
-                .enumerate()
-                .take(i_hi_excl)
-                .skip(i_lo)
-            {
-                let r = ((i as f64 + 0.5) * drho) * r_eclipsed;
+            for (offset, &w) in self.weights[i_lo..i_hi_excl].iter().enumerate() {
+                let r = (((i_lo + offset) as f64 + 0.5) * drho) * r_eclipsed;
                 let cos_theta = ((d2 + r * r - rocc2) / (two_d * r)).clamp(-1.0, 1.0);
                 obscured_flux += w * (cos_theta.acos() * inv_pi);
             }
@@ -1003,14 +1022,15 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     // RV semi-amplitudes K1, K2 (km/s)
     let a1_km = (a_m * (q / (1.0 + q))) * 1e-3;
     let a2_km = (a_m * (1.0 / (1.0 + q))) * 1e-3;
-    let sqrt_1me2 = (1.0 - ecc * ecc).max(1e-6).sqrt();
+    let one_minus_e2 = 1.0 - ecc * ecc;
+    let sqrt_1me2 = one_minus_e2.max(1e-6).sqrt();
     let k1_kms = (2.0 * PI * a1_km * sin_i) / (p_sec * sqrt_1me2);
     let k2_kms = (2.0 * PI * a2_km * sin_i) / (p_sec * sqrt_1me2);
 
     // Spectroscopic mass function f(M2) = P K1^3 (1-e^2)^(3/2) / (2 pi G)
     let k1_ms = k1_kms * 1e3;
-    let mass_function_msun =
-        (p_sec * k1_ms.powi(3) * (1.0 - ecc * ecc).powf(1.5)) / (2.0 * PI * GM_SUN_SI);
+    let mass_function_msun = (p_sec * k1_ms.powi(3) * (one_minus_e2 * one_minus_e2.max(0.0).sqrt()))
+        / (2.0 * PI * GM_SUN_SI);
     let m1_sin3i_msun = m1 * sin_i.powi(3);
     let m2_sin3i_msun = m2 * sin_i.powi(3);
 
@@ -1108,28 +1128,49 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     let ld_table1 = LimbDarkeningTable::new(cfg.ld1_u1, cfg.ld1_u2);
     let ld_table2 = LimbDarkeningTable::new(cfg.ld2_u1, cfg.ld2_u2);
 
+    // Hoist orbital & proximity constants outside the phase loop
+    let sqrt_1me2_exact = one_minus_e2.max(0.0).sqrt();
+    let a_one_minus_e2 = a_rsun * one_minus_e2;
+    let sin_i2 = sin_i * sin_i;
+    let ecc_cos_omega = ecc * omega_rad.cos();
+    let r_sum = r1 + r2;
+    let r_min = r1.min(r2);
+    let r_max = r1.max(r2);
+    let ell_coeff = (l1_rel * alpha_ell1 * q * r1.powi(3)
+        + l2_rel * alpha_ell2 * (1.0 / q) * r2.powi(3))
+        * sin_i2
+        * contact_boost;
+    let refl1_coeff = 0.5 * cfg.albedo1 * l2_rel * r1 * r1;
+    let refl2_coeff = 0.5 * cfg.albedo2 * l1_rel * r2 * r2;
+    let inv_c_kms = 1.0 / C_KMS;
+    let beam1_coeff = -l1_rel * alpha_beam1 * inv_c_kms;
+    let beam2_coeff = -l2_rel * alpha_beam2 * inv_c_kms;
+
     for phase in phases {
         let mean_anom = m0_pri + 2.0 * PI * phase;
         let ecc_anom = solve_kepler_equation(mean_anom, ecc);
-        let nu = eccentric_to_true_anomaly(ecc_anom, ecc);
+        let nu = eccentric_to_true_anomaly_fast(ecc_anom, ecc, sqrt_1me2_exact);
         let u = nu + omega_rad; // argument of latitude
 
         // Instantaneous orbital separation in R_sun
-        let r_orb_rsun = a_rsun * (1.0 - ecc * ecc) / (1.0 + ecc * nu.cos());
-        let sin_u = u.sin();
-        let sky_sep_rsun = r_orb_rsun * (1.0 - sin_u * sin_u * sin_i * sin_i).max(0.0).sqrt();
-        let z_rel = r_orb_rsun * sin_u * sin_i; // > 0 => star 2 in front of star 1 (primary eclipse)
+        let r_orb_rsun = a_one_minus_e2 / (1.0 + ecc * nu.cos());
+        let (sin_u, cos_u) = u.sin_cos();
+        let sin_u_sin_i = sin_u * sin_i;
+        let sky_sep_rsun = r_orb_rsun * (1.0 - sin_u_sin_i * sin_u_sin_i).max(0.0).sqrt();
+        let z_rel = r_orb_rsun * sin_u_sin_i; // > 0 => star 2 in front of star 1 (primary eclipse)
 
         // Radial velocities (km/s)
-        let rv_factor = u.cos() + ecc * omega_rad.cos();
-        let rv1_kms = cfg.gamma_kms + k1_kms * rv_factor;
-        let rv2_kms = cfg.gamma_kms - k2_kms * rv_factor;
+        let rv_factor = cos_u + ecc_cos_omega;
+        let dv1 = k1_kms * rv_factor;
+        let dv2 = -k2_kms * rv_factor;
+        let rv1_kms = cfg.gamma_kms + dv1;
+        let rv2_kms = cfg.gamma_kms + dv2;
 
         // Eclipse flux decrement
         let mut eclipse_loss = 0.0_f64;
-        if sky_sep_rsun < r1 + r2 {
+        if sky_sep_rsun < r_sum {
             any_eclipse = true;
-            if sky_sep_rsun + r1.min(r2) <= r1.max(r2) {
+            if sky_sep_rsun + r_min <= r_max {
                 any_total_eclipse = true;
             }
             if z_rel >= 0.0 {
@@ -1142,32 +1183,29 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
         }
         let flux_eclipse_only = (1.0 - eclipse_loss).max(1e-6);
 
+        let inv_r_orb = 1.0 / r_orb_rsun;
+        let inv_r_orb2 = inv_r_orb * inv_r_orb;
+
         // Proximity effects
         let delta_ellipsoidal = if cfg.include_ellipsoidal {
-            let a_ell1 = alpha_ell1 * q * (r1 / r_orb_rsun).powi(3) * sin_i * sin_i * contact_boost;
-            let a_ell2 =
-                alpha_ell2 * (1.0 / q) * (r2 / r_orb_rsun).powi(3) * sin_i * sin_i * contact_boost;
+            let inv_r_orb3 = inv_r_orb2 * inv_r_orb;
             // Clamp amplitude to physical bound (< 0.25)
-            let amp = (l1_rel * a_ell1 + l2_rel * a_ell2).min(0.25);
-            amp * (2.0 * u).cos()
+            let amp = (ell_coeff * inv_r_orb3).min(0.25);
+            amp * (cos_u * cos_u - sin_u * sin_u)
         } else {
             0.0
         };
 
         let delta_reflection = if cfg.include_reflection {
-            let phase1 = 0.5 * (1.0 + sin_u * sin_i); // irradiated face of star 1 visible near pri eclipse
-            let phase2 = 0.5 * (1.0 - sin_u * sin_i); // irradiated face of star 2 visible near sec eclipse
-            let refl1 = cfg.albedo1 * l2_rel * (r1 / r_orb_rsun).powi(2) * phase1;
-            let refl2 = cfg.albedo2 * l1_rel * (r2 / r_orb_rsun).powi(2) * phase2;
+            let refl1 = refl1_coeff * inv_r_orb2 * (1.0 + sin_u_sin_i);
+            let refl2 = refl2_coeff * inv_r_orb2 * (1.0 - sin_u_sin_i);
             (refl1 + refl2).min(0.25)
         } else {
             0.0
         };
 
         let delta_beaming = if cfg.include_beaming {
-            let b1_term = l1_rel * alpha_beam1 * (-(rv1_kms - cfg.gamma_kms) / C_KMS);
-            let b2_term = l2_rel * alpha_beam2 * (-(rv2_kms - cfg.gamma_kms) / C_KMS);
-            b1_term + b2_term
+            beam1_coeff * dv1 + beam2_coeff * dv2
         } else {
             0.0
         };
@@ -1230,22 +1268,25 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
     let mut light_curve = Vec::with_capacity(cfg.n_phases);
     let mut lc_chi2 = 0.0_f64;
     let lc_sigma = cfg.lc_noise_ppm * 1e-6;
+    let inv_norm_flux = 1.0 / norm_flux;
+    let inv_lc_sigma = if lc_sigma > 0.0 { 1.0 / lc_sigma } else { 0.0 };
 
     for (phase, total_raw, ecl_only, d_ell, d_refl, d_beam, sky_sep_rsun) in raw_points {
-        let flux_norm = (total_raw / norm_flux).max(1e-6);
+        let flux_norm = (total_raw * inv_norm_flux).max(1e-6);
         let delta_mag = -2.5 * flux_norm.log10();
         let noise = lc_sigma * rng.next_normal();
         let obs_flux = (flux_norm + noise).max(1e-6);
         if lc_sigma > 0.0 {
-            lc_chi2 += ((obs_flux - flux_norm) / lc_sigma).powi(2);
+            let resid = (obs_flux - flux_norm) * inv_lc_sigma;
+            lc_chi2 += resid * resid;
         }
         light_curve.push(PhoebeLightCurvePoint {
             phase,
             flux_norm,
-            flux_eclipse_only: (ecl_only / norm_flux).max(1e-6),
-            delta_ellipsoidal: d_ell / norm_flux,
-            delta_reflection: d_refl / norm_flux,
-            delta_beaming: d_beam / norm_flux,
+            flux_eclipse_only: (ecl_only * inv_norm_flux).max(1e-6),
+            delta_ellipsoidal: d_ell * inv_norm_flux,
+            delta_reflection: d_refl * inv_norm_flux,
+            delta_beaming: d_beam * inv_norm_flux,
             delta_mag,
             obs_flux,
             obs_err: lc_sigma,
@@ -1255,9 +1296,11 @@ pub fn run_phoebe_toolkit(req: &PhoebeRunRequest) -> Result<PhoebeRunResponse, S
 
     let mut rv_chi2 = 0.0_f64;
     if cfg.rv_noise_kms > 0.0 {
+        let inv_rv_sigma = 1.0 / cfg.rv_noise_kms;
         for p in &rv_curve {
-            rv_chi2 += ((p.obs_rv1_kms - p.rv1_kms) / cfg.rv_noise_kms).powi(2);
-            rv_chi2 += ((p.obs_rv2_kms - p.rv2_kms) / cfg.rv_noise_kms).powi(2);
+            let r1_res = (p.obs_rv1_kms - p.rv1_kms) * inv_rv_sigma;
+            let r2_res = (p.obs_rv2_kms - p.rv2_kms) * inv_rv_sigma;
+            rv_chi2 += r1_res * r1_res + r2_res * r2_res;
         }
     }
 
@@ -1980,5 +2023,62 @@ mod tests {
                 geom.omega2
             );
         }
+    }
+
+    #[test]
+    fn test_wave100c_phoebe_golden_parity() {
+        // Verify fast Roche contour, Kepler/true anomaly, and eccentric binary solver match exact formulas.
+        let q = 0.65;
+        let x_l1 = solve_x_l1(q);
+        let omega_l1 = roche_potential(x_l1, 0.0, 0.0, q);
+        let c1 = trace_roche_contour(0.0, omega_l1 * 1.05, q, x_l1, 36);
+        let c2 = trace_roche_contour(1.0, omega_l1 * 1.05, q, 1.0 - x_l1, 36);
+        for pt in &c1 {
+            let om = roche_potential(pt.x, pt.y, 0.0, q);
+            assert!(
+                (om - omega_l1 * 1.05).abs() / (omega_l1 * 1.05) < 1e-10,
+                "primary contour potential drift: {om}"
+            );
+        }
+        for pt in &c2 {
+            let om = roche_potential(pt.x, pt.y, 0.0, q);
+            assert!(
+                (om - omega_l1 * 1.05).abs() / (omega_l1 * 1.05) < 1e-10,
+                "secondary contour potential drift: {om}"
+            );
+        }
+
+        // Eccentric binary round-trip: Kepler + eccentric_to_true_anomaly_fast + mass function
+        let ecc = 0.35_f64;
+        let sqrt_1me2 = (1.0 - ecc * ecc).sqrt();
+        for step in 0..24 {
+            let m = 2.0 * PI * (step as f64) / 24.0;
+            let e = solve_kepler_equation(m, ecc);
+            let nu_fast = eccentric_to_true_anomaly_fast(e, ecc, sqrt_1me2);
+            let nu_ref = (((1.0 - ecc * ecc).sqrt() * e.sin()) / (1.0 - ecc * e.cos()))
+                .atan2((e.cos() - ecc) / (1.0 - ecc * e.cos()));
+            assert!(
+                (nu_fast - nu_ref).abs() <= 1e-12,
+                "true anomaly mismatch: fast={nu_fast}, ref={nu_ref}"
+            );
+        }
+
+        // Full eccentric binary run with proximity effects enabled
+        let mut req = PhoebeRunRequest::from_preset("eccentric_heartbeat");
+        req.include_ellipsoidal = true;
+        req.include_reflection = true;
+        req.include_beaming = true;
+        let res = run_phoebe_toolkit(&req).expect("eccentric heartbeat run");
+        let p_sec = res.config.period_days * DAY_S;
+        let k1_ms = res.derived.k1_kms * 1e3;
+        let ref_mf = (p_sec * k1_ms.powi(3) * (1.0 - res.config.eccentricity.powi(2)).powf(1.5))
+            / (2.0 * PI * GM_SUN_SI);
+        let rel_mf = (res.derived.mass_function_msun - ref_mf).abs() / ref_mf.abs().max(1e-30);
+        assert!(
+            rel_mf <= 1e-12,
+            "mass function parity failed: got={}, ref={}, rel={rel_mf:.3e}",
+            res.derived.mass_function_msun,
+            ref_mf
+        );
     }
 }
