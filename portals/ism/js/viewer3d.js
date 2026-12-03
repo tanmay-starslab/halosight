@@ -46,6 +46,7 @@ import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
 import {initTips} from "./tips.js?v=20261124c";
 import {sfx} from "./uisound.js?v=20261124c";
+import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
 
 export {VOL_KEYS, DERIVED_KEYS, decodeU8, gunzipIfNeeded, speciesList, derivedList, velocityList,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
@@ -2553,11 +2554,18 @@ vec3 starAt(vec3 p, int l) {`)
   };
   document.addEventListener("pointerdown", onDocClickSave);
 
+  const studioParity = attachRenderStudioParity({
+    T, RM, U, blitMat, renderer, canvas, el, layer, STAR_DEFAULT, CMAPS,
+    setTransfer, baseSetStars: setStars, setGuides, setLines, setProjectionMode, setFov,
+    setOrbit: on => setOrbit(on), getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
+    getMode: () => mode, render,
+  });
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
+    ...studioParity,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
-    setMode, setEmissionLine, getEmissionLine: () => emisLine, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
+    setMode, setEmissionLine, getEmissionLine: () => emisLine, setStars: studioParity.setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
     dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
       canvas.removeEventListener("webglcontextlost", onCtxLost);
       canvas.removeEventListener("webglcontextrestored", onCtxRestored);
