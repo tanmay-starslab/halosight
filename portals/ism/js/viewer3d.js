@@ -583,7 +583,7 @@ async function create(app, opts = {}) {
         <label><input type="checkbox" id="v3-exp-cap" checked data-tip="Include centered figure caption below the plot">Figure caption</label>
         <label><input type="checkbox" id="v3-exp-leg" checked data-tip="Include vertical colour bar with LaTeX units">Vertical bar</label>
         <label><input type="checkbox" id="v3-exp-scale" checked data-tip="Include physical length scale bar">Scale bar</label>
-        <label><input type="checkbox" id="v3-exp-lines" checked data-tip="Include sightlines and sightline legend">Sightlines</label>
+        <label><input type="checkbox" id="v3-exp-lines" data-tip="Include sightlines and sightline legend">Sightlines</label>
       </div>
       <div class="v3s-dl">
         <button type="button" class="v3c-btn pri" id="v3-dl-pdf" data-tip="Download vector publication PDF with Computer Modern axes">Publication PDF</button>
@@ -658,7 +658,7 @@ async function create(app, opts = {}) {
       <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-dust" checked data-tip="Attenuate starlight through cold dust along the ray">dust lanes</label></div>
       <div class="v3c-row"><label for="v3-dust-law">dust law</label><select id="v3-dust-law" data-tip="Dust radiative transfer law: SKIRT, Temet MW, Calzetti, CCM89, or Pei"><option value="skirt">SKIRT (THEMIS + HG)</option><option value="temet">Temet MW (Cardelli+89)</option><option value="calzetti">Calzetti+00 starburst</option><option value="cardelli">Milky Way (CCM89)</option><option value="pei">FIRE Studio (Pei+92)</option></select></div>
       <details><summary>star brightness</summary><div class="v3c-row"><label for="v3-mu0">μ₀ base</label><input id="v3-mu0" type="range" min="17" max="26" step="0.1" data-tip="Asinh stretch level, mag/arcsec²; higher shows fainter starlight"><output id="v3-mu0-o" for="v3-mu0"></output></div></details>
-      <div class="v3c-row"><label for="v3-lines">lines</label><select id="v3-lines" data-tip="Which sightlines to draw in 3D"><option value="selected">selected only</option><option value="showcase">highlights + your rays</option><option value="all">all</option><option value="none">none</option></select></div>
+      <div class="v3c-row"><label for="v3-lines">lines</label><select id="v3-lines" data-tip="Which sightlines to draw in 3D"><option value="selected">selected only</option><option value="showcase">highlights + your rays</option><option value="all">all</option><option value="none" selected>none</option></select></div>
       <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tip="Draw the characteristic scale ring and box normal">guides</label><label><input type="checkbox" id="v3-scale" checked data-tip="Show physical length scale bar">scale bar</label></div></section></div>
     <div class="v3c-col" data-col="b"><section class="v3c-card" data-group="mode" data-tab="view"><h2>Mode</h2>
       <div id="v3-mode" class="v3c-seg" role="radiogroup" aria-label="Render mode"><label><input type="radio" name="v3-mode" value="integral" data-testid="v3-mode-integral" data-tip="Projected map: column or weighted mean along each ray"><span>integral</span></label>
@@ -877,7 +877,7 @@ vec3 starAt(vec3 p, int l) {`)
   /* ---- sightlines: one LineSegments with per-vertex alpha ---- */
   const lineMat = new T.LineBasicMaterial({vertexColors: true, transparent: true, depthTest: false, depthWrite: false});
   const lines = new T.LineSegments(new T.BufferGeometry(), lineMat); lines.renderOrder = 3; scene.add(lines);
-  let LINE_IDS = [], LINE_P = [], linesMode = "selected", selId = null, nNoEnds = 0;
+  let LINE_IDS = [], LINE_P = [], linesMode = "none", selId = null, nNoEnds = 0;
   const selGroup = new T.Group(); scene.add(selGroup);
   /* tune1: the selected sightline is a fixed-width screen-space ribbon (SEL_PX CSS px) plus round end dots, not a
      world-space tube, so it never swells into a bar when it passes near the camera or through the view centre */
@@ -2540,7 +2540,7 @@ vec3 starAt(vec3 p, int l) {`)
       background: bgEl?.value || "white",
       legend: q("#v3-exp-leg")?.checked ?? true,
       scaleBar: q("#v3-exp-scale")?.checked ?? true,
-      sightlines: q("#v3-exp-lines")?.checked ?? true,
+      sightlines: q("#v3-exp-lines")?.checked ?? false,
       stamp: stampOn,
       caption: capOn,
       ...extra
@@ -2611,7 +2611,7 @@ vec3 starAt(vec3 p, int l) {`)
       disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(blitMat); studioParity?.disposeParity(); controls.dispose();
       renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});
-  setStars({}); setGuides({ring: false, scale: true}); markMode(mode);
+  setStars({}); setGuides({ring: false, scale: true}); q("#v3-lines").value = linesMode; markMode(mode);
   stats.mountAt = Math.round(performance.now());
 
   /* ---- Phase 3 docking: one canvas, shown on the full stage or in the Spectra-tab thumbnail ---- */

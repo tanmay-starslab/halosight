@@ -725,6 +725,16 @@ export class UpstreamRtWorkbenchModal {
     this.el.style.display = 'none';
   }
 
+  public destroy(): void {
+    this.close({ silent: true });
+    this.focusTrap?.destroy();
+    this.focusTrap = null;
+    this.statusAbortController = null;
+    this.deckAbortController = null;
+    this.runAbortController = null;
+    this.el.remove();
+  }
+
   private async fetchStatus(refresh: boolean): Promise<void> {
     this.statusAbortController?.abort();
     this.statusAbortController = new AbortController();

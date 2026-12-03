@@ -758,15 +758,15 @@ function fetchCogDataset(ionKey: string, atom: AtomicParams): Promise<CogDataset
 
   const url = `${API_BASE}/api/kinematics/cog?ion=${encodeURIComponent(ionKey)}&b=${COG_B_VALUES.join(',')}`;
   const req = (async (): Promise<CogDataset> => {
+    let timer: number | undefined;
     try {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 3500);
+      timer = window.setTimeout(() => controller.abort(), 3500);
       const resp = await fetch(url, {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: controller.signal,
       });
-      window.clearTimeout(timer);
       if (resp.ok) {
         const json: unknown = await resp.json();
         const parsed = parseCogApiResponse(json, ionKey, atom);
@@ -778,6 +778,9 @@ function fetchCogDataset(ionKey: string, atom: AtomicParams): Promise<CogDataset
     } catch {
       // Offline or endpoint unavailable -> fall back cleanly to exact TS Voigt integrator
     } finally {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
       cogInFlight.delete(ionKey);
     }
     const existing = cogDatasetCache.get(ionKey);

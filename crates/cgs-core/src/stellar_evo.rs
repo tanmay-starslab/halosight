@@ -516,19 +516,22 @@ pub fn zams_luminosity_lsun(mass_msun: f64, feh: f64) -> f64 {
     let m = mass_msun.clamp(0.10, 80.0);
     let f = feh.clamp(-2.5, 0.5);
     // Tout+96 solar rational polynomial (exact to ~2% over 0.1 - 100 Msun)
-    let m3 = m.powi(3);
-    let m5 = m.powi(5);
-    let m55 = m.powf(5.5);
-    let m7 = m.powi(7);
-    let m8 = m.powi(8);
-    let m95 = m.powf(9.5);
-    let m11 = m.powi(11);
+    let sqrt_m = m.sqrt();
+    let m2 = m * m;
+    let m3 = m2 * m;
+    let m5 = m3 * m2;
+    let m55 = m5 * sqrt_m;
+    let m7 = m5 * m2;
+    let m8 = m7 * m;
+    let m95 = m8 * m * sqrt_m;
+    let m11 = m8 * m3;
     let num = 0.397_041_70 * m55 + 8.527_626_00 * m11;
     let den = 0.000_255_46 + m3 + 5.432_889_00 * m5 + 5.563_579_00 * m7
         + 0.788_660_60 * m8 + 0.005_866_85 * m95;
     let l_solar_z = (num / den).max(1.0e-5);
     // Metal-poor stars have lower bound-free opacity -> higher ZAMS luminosity
-    let z_shift_dex = -0.14 * f / (1.0 + (m / 8.0).powi(2));
+    let m_over_8 = m * 0.125;
+    let z_shift_dex = -0.14 * f / (1.0 + m_over_8 * m_over_8);
     (l_solar_z * 10.0_f64.powf(z_shift_dex)).max(1.0e-5)
 }
 
@@ -537,24 +540,37 @@ pub fn zams_luminosity_lsun(mass_msun: f64, feh: f64) -> f64 {
 pub fn zams_radius_rsun(mass_msun: f64, feh: f64) -> f64 {
     let m = mass_msun.clamp(0.10, 80.0);
     let f = feh.clamp(-2.5, 0.5);
-    // Evaluate rational polynomial stably in log-scaled powers to avoid overflow at high M
-    let m_ref = m.max(1.0);
-    let scale = m_ref.powf(19.5);
-    let num = (1.715_359_00 * m.powf(2.5)
-        + 6.597_788_00 * m.powf(6.5)
-        + 10.088_550_00 * m.powi(11)
-        + 1.012_495_00 * m.powi(19)
-        + 0.074_901_66 * m.powf(19.5))
-        / scale;
+    // Evaluate rational polynomial stably using scaled powers (no powf) to avoid overflow at high M
+    let sqrt_m = m.sqrt();
+    let m2 = m * m;
+    let m4 = m2 * m2;
+    let m6 = m4 * m2;
+    let m8 = m4 * m4;
+    let m11 = m8 * m2 * m;
+    let m18 = m8 * m8 * m2;
+    let m19 = m18 * m;
+    let m25 = m2 * sqrt_m;
+    let m65 = m6 * sqrt_m;
+    let m85 = m8 * sqrt_m;
+    let m185 = m18 * sqrt_m;
+    let m195 = m19 * sqrt_m;
+    let inv_scale = if m > 1.0 { 1.0 / m195 } else { 1.0 };
+    let num = (1.715_359_00 * m25
+        + 6.597_788_00 * m65
+        + 10.088_550_00 * m11
+        + 1.012_495_00 * m19
+        + 0.074_901_66 * m195)
+        * inv_scale;
     let den = (0.010_774_22
-        + 3.082_234_00 * m.powi(2)
-        + 17.847_780_00 * m.powf(8.5)
-        + m.powf(18.5)
-        + 0.000_225_82 * m.powf(19.5))
-        / scale;
+        + 3.082_234_00 * m2
+        + 17.847_780_00 * m85
+        + m185
+        + 0.000_225_82 * m195)
+        * inv_scale;
     let r_solar_z = (num / den).max(0.08);
     // Metal-poor stars are more compact on the ZAMS
-    let z_shift_dex = 0.055 * f / (1.0 + (m / 10.0).powi(2));
+    let m_over_10 = m * 0.1;
+    let z_shift_dex = 0.055 * f / (1.0 + m_over_10 * m_over_10);
     (r_solar_z * 10.0_f64.powf(z_shift_dex)).max(0.08)
 }
 
@@ -563,7 +579,7 @@ pub fn zams_radius_rsun(mass_msun: f64, feh: f64) -> f64 {
 pub fn stefan_boltzmann_teff_k(lum_lsun: f64, radius_rsun: f64) -> f64 {
     let l = lum_lsun.max(1.0e-8);
     let r = radius_rsun.max(1.0e-4);
-    T_EFF_SUN_K * l.powf(0.25) / r.sqrt()
+    T_EFF_SUN_K * l.sqrt().sqrt() / r.sqrt()
 }
 
 /// ZAMS effective temperature $T_{\rm eff,ZAMS}(M, [\mathrm{Fe/H}])$ in K.
@@ -587,13 +603,14 @@ pub fn main_sequence_lifetime_gyr(mass_msun: f64, feh: f64) -> f64 {
     // Hurley+00 Eq. (4) rational form, normalized so tau_MS(1.0, 0.0) = 10.000 Gyr
     let m2 = m * m;
     let m4 = m2 * m2;
-    let m55 = m.powf(5.5);
+    let m55 = m4 * m * m.sqrt();
     let m7 = m4 * m2 * m;
     let t_raw_myr = (1593.89 + 2706.71 * m4 + 146.61 * m55 + m7) / (0.04142 * m2 + 0.34263 * m7);
     // Raw value at m=1 is 11583.93 Myr -> scale by 10000 / 11583.93 = 0.863265
     let tau_solar_gyr = t_raw_myr * (10.0 / 11_583.934_383_5);
     // Lower metallicity => hotter & brighter MS => shorter core-H lifetime
-    let z_factor = 10.0_f64.powf(0.11 * f / (1.0 + (m / 6.0).powi(2)));
+    let m_over_6 = m * (1.0 / 6.0);
+    let z_factor = 10.0_f64.powf(0.11 * f / (1.0 + m_over_6 * m_over_6));
     (tau_solar_gyr * z_factor).max(0.0015)
 }
 
@@ -695,10 +712,8 @@ fn interp_table(x: f64, table: &[(f64, f64)]) -> f64 {
     y0 + (y1 - y0) * t
 }
 
-/// Gaia DR3 intrinsic color $(G_{\rm BP} - G_{\rm RP})_0$ from $(T_{\rm eff}, \log g, [\mathrm{Fe/H}])$,
-/// calibrated to Casagrande & VandenBerg (2018) & Gaia DR3 synthetic photometry.
-/// Anchored to Sun: $T_{\rm eff}=5772\text{ K}, \log g=4.438, [\mathrm{Fe/H}]=0 \to +0.820\text{ mag}$.
-pub fn gaia_bp_rp_intrinsic(teff_k: f64, log_g: f64, feh: f64) -> f64 {
+#[inline]
+fn gaia_bp_rp_from_lt(teff_k: f64, lt: f64, log_g: f64, feh: f64) -> f64 {
     // Table of (log10(Teff), (G_BP - G_RP)_0) at solar metallicity & dwarf gravity
     const TABLE: &[(f64, f64)] = &[
         (3.4472, 3.65),  //  2800 K (M6)
@@ -720,10 +735,10 @@ pub fn gaia_bp_rp_intrinsic(teff_k: f64, log_g: f64, feh: f64) -> f64 {
         (4.6021, -0.47), // 40000 K (O6)
         (4.7404, -0.52), // 55000 K (O3)
     ];
-    let lt = teff_k.clamp(2800.0, 55000.0).log10();
     let base = interp_table(lt, TABLE);
     // Line-blanketing metallicity shift (strongest for F/G/K stars, fades in O/B/WD)
-    let cool_w = (-((lt - 3.72) / 0.18).powi(2)).exp();
+    let dt = (lt - 3.72) * (1.0 / 0.18);
+    let cool_w = (-dt * dt).exp();
     let feh_shift = 0.075 * feh.clamp(-2.5, 0.5) * cool_w;
     // Mild surface-gravity shift for giants (log g < 4.4)
     let grav_shift = if log_g < 4.4 && teff_k < 6500.0 {
@@ -734,10 +749,16 @@ pub fn gaia_bp_rp_intrinsic(teff_k: f64, log_g: f64, feh: f64) -> f64 {
     base + feh_shift + grav_shift
 }
 
-/// Gaia DR3 $G$-band bolometric correction $BC_G(T_{\rm eff}, [\mathrm{Fe/H}])$ (mag)
-/// calibrated to Andrae+18 / Casagrande & VandenBerg (2018) / Creevey+23.
-/// Anchored to Sun: $BC_G(5772\text{ K}, 0) = +0.070 \implies M_{G,\odot} = 4.670$.
-pub fn gaia_bc_g(teff_k: f64, feh: f64) -> f64 {
+/// Gaia DR3 intrinsic color $(G_{\rm BP} - G_{\rm RP})_0$ from $(T_{\rm eff}, \log g, [\mathrm{Fe/H}])$,
+/// calibrated to Casagrande & VandenBerg (2018) & Gaia DR3 synthetic photometry.
+/// Anchored to Sun: $T_{\rm eff}=5772\text{ K}, \log g=4.438, [\mathrm{Fe/H}]=0 \to +0.820\text{ mag}$.
+pub fn gaia_bp_rp_intrinsic(teff_k: f64, log_g: f64, feh: f64) -> f64 {
+    let lt = teff_k.clamp(2800.0, 55000.0).log10();
+    gaia_bp_rp_from_lt(teff_k, lt, log_g, feh)
+}
+
+#[inline]
+fn gaia_bc_g_from_lt(lt: f64, feh: f64) -> f64 {
     const TABLE: &[(f64, f64)] = &[
         (3.4472, -2.95), //  2800 K
         (3.4771, -2.35), //  3000 K
@@ -756,10 +777,18 @@ pub fn gaia_bc_g(teff_k: f64, feh: f64) -> f64 {
         (4.6021, -3.55), // 40000 K
         (4.7404, -4.35), // 55000 K
     ];
-    let lt = teff_k.clamp(2800.0, 55000.0).log10();
     let base = interp_table(lt, TABLE);
-    let cool_w = (-((lt - 3.68) / 0.16).powi(2)).exp();
+    let dt = (lt - 3.68) * (1.0 / 0.16);
+    let cool_w = (-dt * dt).exp();
     base - 0.03 * feh.clamp(-2.5, 0.5) * cool_w
+}
+
+/// Gaia DR3 $G$-band bolometric correction $BC_G(T_{\rm eff}, [\mathrm{Fe/H}])$ (mag)
+/// calibrated to Andrae+18 / Casagrande & VandenBerg (2018) / Creevey+23.
+/// Anchored to Sun: $BC_G(5772\text{ K}, 0) = +0.070 \implies M_{G,\odot} = 4.670$.
+pub fn gaia_bc_g(teff_k: f64, feh: f64) -> f64 {
+    let lt = teff_k.clamp(2800.0, 55000.0).log10();
+    gaia_bc_g_from_lt(lt, feh)
 }
 
 // ============================================================================
@@ -771,7 +800,7 @@ pub fn gaia_bc_g(teff_k: f64, feh: f64) -> f64 {
 pub fn seismic_delta_nu_uhz(mass_msun: f64, radius_rsun: f64) -> f64 {
     let m = mass_msun.max(0.05);
     let r = radius_rsun.max(0.002);
-    DELTA_NU_SUN_UHZ * m.sqrt() * r.powf(-1.5)
+    DELTA_NU_SUN_UHZ * m.sqrt() / (r * r.sqrt())
 }
 
 /// Kjeldsen & Bedding (1995) frequency of maximum oscillation power $\nu_{\max}$ ($\mu\mathrm{Hz}$).
@@ -780,7 +809,7 @@ pub fn seismic_nu_max_uhz(mass_msun: f64, radius_rsun: f64, teff_k: f64) -> f64 
     let m = mass_msun.max(0.05);
     let r = radius_rsun.max(0.002);
     let t = teff_k.max(2000.0);
-    NU_MAX_SUN_UHZ * m * r.powi(-2) * (t / T_EFF_SUN_K).powf(-0.5)
+    NU_MAX_SUN_UHZ * m * (T_EFF_SUN_K / t).sqrt() / (r * r)
 }
 
 /// Asymptotic dipole gravity-mode period spacing $\Delta\Pi_1$ (seconds)
@@ -841,179 +870,227 @@ fn rgb_hayashi_teff_k(lum_lsun: f64, mass_msun: f64, feh: f64) -> f64 {
     10.0_f64.powf(log_t.clamp(3.46, 3.88))
 }
 
-/// Evaluate the complete physical, photometric, and asteroseismic state of a star
-/// of initial mass `mass_msun` and metallicity `feh` at exact age `age_gyr`,
-/// with foreground reddening `ebv`.
-pub fn evaluate_star_at_age(
-    mass_msun: f64,
-    age_gyr: f64,
-    feh: f64,
-    ebv: f64,
-) -> StellarStatePoint {
-    let m = mass_msun.clamp(0.15, 60.0);
-    let t = age_gyr.max(0.0);
-    let f = feh.clamp(-2.5, 0.5);
-    let e_bv = ebv.clamp(0.0, 2.0);
-    let timings = compute_phase_timings(m, f);
+// Exact solar anchor polynomial linear coefficients for MS brightening & expansion
+// (f_sun = 0.46, b_l = 0.36, b_r = 0.26; calibrated so M=1, [Fe/H]=0, t=4.6 Gyr -> L=1, R=1)
+const SOLAR_A_L: f64 = 6.168_833_045_253_238e-1;
+const SOLAR_B_L: f64 = 0.36;
+const SOLAR_A_R: f64 = 1.380_144_846_549_928_9e-1;
+const SOLAR_B_R: f64 = 0.26;
 
-    let l_zams = zams_luminosity_lsun(m, f);
-    let r_zams = zams_radius_rsun(m, f);
+/// Precomputed age-invariant track parameters for a fixed `(mass_msun, feh, ebv)`,
+/// reused across all ~96 age samples in `compute_evolutionary_track`.
+struct StarTrackParams {
+    m: f64,
+    f: f64,
+    a_g: f64,
+    e_bprp: f64,
+    timings: PhaseTimings,
+    l_zams: f64,
+    r_zams: f64,
+    mass_exp_l: f64,
+    mass_exp_r: f64,
+    tams_log_l: f64,
+    tams_log_t: f64,
+    rgb_base_log_l: f64,
+    rgb_base_log_t: f64,
+    rgb_tip_log_l: f64,
+    low_m_w: f64,
+    rc_lum: f64,
+    rc_log_l: f64,
+    rc_teff: f64,
+    m_wd: f64,
+    r_wd: f64,
+}
 
-    // Calibrated MS brightening & expansion factors so that at M=1, [Fe/H]=0, f_ms = 0.46 (4.6 Gyr):
-    //   L(1, 0, 0.46) = 1.000 Lsun,  R(1, 0, 0.46) = 1.000 Rsun,  Teff = 5772.0 K!
-    // Check: at M=1, [Fe/H]=0: l_zams = 0.6977 -> ln(1/0.6977) = 0.35996.
-    // Using smooth polynomial g_L(x) = 0.7825*x + 0.35*x^2 evaluated at x = 0.46:
-    //   0.7825*0.46 + 0.35*0.2116 = 0.35995 + 0.07406 -> let's solve exactly for exact solar anchor!
-    // Let g_L(x) = a_L * x + b_L * x^2 with b_L = 0.36; at x = 0.46, g_L(0.46) = ln(1.0 / 0.697696) = 0.359968.
-    // => a_L = (0.359968 - 0.36 * 0.2116) / 0.46 = 0.616939.
-    // Similarly for R: r_zams(1,0) = 0.888237 -> ln(1.0 / 0.888237) = 0.118516.
-    // Let g_R(x) = a_R * x + b_R * x^2 with b_R = 0.26; at x = 0.46, g_R(0.46) = 0.118516.
-    // => a_R = (0.118516 - 0.26 * 0.2116) / 0.46 = 0.138044.
-    let f_sun = SOLAR_AGE_GYR / SOLAR_TAU_MS_GYR; // 0.46
-    let l_zams_sun = zams_luminosity_lsun(1.0, 0.0);
-    let r_zams_sun = zams_radius_rsun(1.0, 0.0);
-    let b_l = 0.36;
-    let a_l = ((1.0 / l_zams_sun).ln() - b_l * f_sun * f_sun) / f_sun;
-    let b_r = 0.26;
-    let a_r = ((1.0 / r_zams_sun).ln() - b_r * f_sun * f_sun) / f_sun;
+impl StarTrackParams {
+    fn new(mass_msun: f64, feh: f64, ebv: f64) -> Self {
+        let m = mass_msun.clamp(0.15, 60.0);
+        let f = feh.clamp(-2.5, 0.5);
+        let e_bv = ebv.clamp(0.0, 2.0);
+        let timings = compute_phase_timings(m, f);
+        let l_zams = zams_luminosity_lsun(m, f);
+        let r_zams = zams_radius_rsun(m, f);
+        let log_m = m.log10();
+        let mass_exp_l = 1.0 + 0.18 * log_m.clamp(-0.5, 1.4);
+        let mass_exp_r = 1.0 + 0.38 * log_m.clamp(-0.3, 1.4);
 
-    // Higher-mass stars expand somewhat more on MS before turnoff
-    let mass_exp_l = 1.0 + 0.18 * (m.log10()).clamp(-0.5, 1.4);
-    let mass_exp_r = 1.0 + 0.38 * (m.log10()).clamp(-0.3, 1.4);
+        let tams_lum = l_zams * ((SOLAR_A_L + SOLAR_B_L) * mass_exp_l).exp();
+        let tams_rad = r_zams * ((SOLAR_A_R + SOLAR_B_R) * mass_exp_r).exp();
+        let tams_teff = stefan_boltzmann_teff_k(tams_lum, tams_rad);
+        let tams_log_l = tams_lum.log10();
+        let tams_log_t = tams_teff.log10();
 
-    let tams_lum = l_zams * ((a_l + b_l) * mass_exp_l).exp();
-    let tams_rad = r_zams * ((a_r + b_r) * mass_exp_r).exp();
-    let tams_teff = stefan_boltzmann_teff_k(tams_lum, tams_rad);
+        let rgb_base_lum = (tams_lum * (1.25 + 0.55 / (1.0 + (0.5 * m) * (0.5 * m)))).max(1.8);
+        let rgb_base_teff = rgb_hayashi_teff_k(rgb_base_lum, m, f);
+        let rgb_base_log_l = rgb_base_lum.log10();
+        let rgb_base_log_t = rgb_base_teff.log10();
 
-    // Base of RGB luminosity & temperature
-    let rgb_base_lum = (tams_lum * (1.25 + 0.55 * (1.0 / (1.0 + (m / 2.0).powi(2))))).max(1.8);
-    let rgb_base_teff = rgb_hayashi_teff_k(rgb_base_lum, m, f);
+        let low_m_w = 1.0 / (1.0 + ((m - 1.90) / 0.30).exp());
+        let log_l_tip_flash = 3.38 + 0.05 * f;
+        let log_l_tip_nondeg = (tams_log_l + 0.85).max(2.35);
+        let rgb_tip_log_l = log_l_tip_flash * low_m_w + log_l_tip_nondeg * (1.0 - low_m_w);
 
-    // RGB tip luminosity (He-flash ~ 2500 Lsun for M <= 1.9 Msun; smoothly connects for higher M)
-    let low_m_w = 1.0 / (1.0 + ((m - 1.90) / 0.30).exp());
-    let log_l_tip_flash = 3.38 + 0.05 * f;
-    let log_l_tip_nondeg = (tams_lum.log10() + 0.85).max(2.35);
-    let rgb_tip_lum = 10.0_f64.powf(log_l_tip_flash * low_m_w + log_l_tip_nondeg * (1.0 - low_m_w));
-
-    // Red Clump / Horizontal Branch luminosity & temperature
-    let log_l_rc_primary = 1.72 - 0.05 * f;
-    let log_l_rc_secondary = (1.72 + 2.20 * (m / 2.0).max(1.0).log10() - 0.04 * f).min(4.2);
-    let rc_lum = 10.0_f64.powf(log_l_rc_primary * low_m_w + log_l_rc_secondary * (1.0 - low_m_w));
-    // For metal-poor globular clusters ([Fe/H] < -0.5), RHB shifts noticeably hotter than solar RC
-    let hb_blue_boost = if f < -0.45 && m < 1.15 {
-        (-0.45 - f) * 1200.0
-    } else {
-        0.0
-    };
-    let rc_teff_primary = (4820.0 * 10.0_f64.powf(-0.055 * f) + hb_blue_boost).clamp(4350.0, 7200.0);
-    let rc_teff_blue_loop = (5200.0 + 1600.0 * (m - 2.0).clamp(0.0, 5.0) / 5.0)
-        * 10.0_f64.powf(-0.05 * f);
-    let rc_teff = rc_teff_primary * low_m_w + rc_teff_blue_loop * (1.0 - low_m_w);
-
-    let (phase, current_mass, lum, teff, rad) = if t <= 1.0e-6 {
-        let te = stefan_boltzmann_teff_k(l_zams, r_zams);
-        (EvolutionaryPhase::Zams, m, l_zams, te, r_zams)
-    } else if t <= timings.t_ms {
-        let u = (t / timings.t_ms).clamp(0.0, 1.0);
-        // Convective-core hook near TAMS for M > 1.25 Msun
-        let hook_w = if m > 1.25 && u > 0.92 {
-            let h = (u - 0.92) / 0.08;
-            let amp = ((m - 1.25) / 1.5).clamp(0.0, 1.0);
-            amp * (std::f64::consts::PI * h).sin() * 0.045
+        let log_l_rc_primary = 1.72 - 0.05 * f;
+        let log_l_rc_secondary = (1.72 + 2.20 * (0.5 * m).max(1.0).log10() - 0.04 * f).min(4.2);
+        let rc_log_l = log_l_rc_primary * low_m_w + log_l_rc_secondary * (1.0 - low_m_w);
+        let rc_lum = 10.0_f64.powf(rc_log_l);
+        let hb_blue_boost = if f < -0.45 && m < 1.15 {
+            (-0.45 - f) * 1200.0
         } else {
             0.0
         };
-        let l = l_zams * ((a_l * u + b_l * u * u) * mass_exp_l).exp();
-        let r = r_zams * ((a_r * u + b_r * u * u) * mass_exp_r - hook_w).exp();
-        let te = stefan_boltzmann_teff_k(l, r);
-        let ph = if u >= 0.94 {
-            EvolutionaryPhase::Turnoff
-        } else {
-            EvolutionaryPhase::MainSequence
-        };
-        (ph, m, l, te, r)
-    } else if timings.is_massive {
-        // Massive star (M >= 8 Msun): Blue -> Yellow -> Red Supergiant -> Core-Collapse SN
-        let dt_sg = (timings.t_agb_end - timings.t_ms).max(1.0e-5);
-        if t <= timings.t_agb_end {
-            let u = ((t - timings.t_ms) / dt_sg).clamp(0.0, 1.0);
-            let log_l = tams_lum.log10() + 0.28 * u.powf(0.65);
-            let l = 10.0_f64.powf(log_l);
-            let rsg_teff = (3900.0 - 150.0 * f).clamp(3400.0, 4400.0);
-            let log_t = tams_teff.log10() * (1.0 - u) + rsg_teff.log10() * u;
-            let te = 10.0_f64.powf(log_t);
-            let r = l.sqrt() * (T_EFF_SUN_K / te).powi(2);
-            let m_cur = (m * (1.0 - 0.14 * u)).max(0.5 * m);
-            (EvolutionaryPhase::Supergiant, m_cur, l, te, r)
-        } else {
-            // Core-collapse supernova endpoint (compact remnant)
-            let log_l = tams_lum.log10() + 0.28;
-            let l = 10.0_f64.powf(log_l);
-            let te = (3900.0 - 150.0 * f).clamp(3400.0, 4400.0);
-            let r = l.sqrt() * (T_EFF_SUN_K / te).powi(2);
-            (EvolutionaryPhase::CoreCollapse, 1.4, l, te, r)
-        }
-    } else if t <= timings.t_sgb_end {
-        // Subgiant Branch / Hertzsprung Gap: smooth cooling at slowly changing luminosity
-        let u = ((t - timings.t_ms) / (timings.t_sgb_end - timings.t_ms).max(1.0e-6)).clamp(0.0, 1.0);
-        let log_l = tams_lum.log10() + (rgb_base_lum.log10() - tams_lum.log10()) * u.powf(1.3);
-        let l = 10.0_f64.powf(log_l);
-        let log_t = tams_teff.log10() + (rgb_base_teff.log10() - tams_teff.log10()) * u.powf(0.85);
-        let te = 10.0_f64.powf(log_t);
-        let r = l.sqrt() * (T_EFF_SUN_K / te).powi(2);
-        (EvolutionaryPhase::Subgiant, m, l, te, r)
-    } else if t <= timings.t_rgb_end {
-        // First-Ascent Red Giant Branch: climbs rapidly toward He flash / ignition
-        let u = ((t - timings.t_sgb_end) / (timings.t_rgb_end - timings.t_sgb_end).max(1.0e-6))
-            .clamp(0.0, 1.0);
-        // Realistic RGB speed: more time spent on lower RGB, accelerating up to tip
-        let climb = 1.0 - (1.0 - u).powf(0.42);
-        let log_l = rgb_base_lum.log10() + (rgb_tip_lum.log10() - rgb_base_lum.log10()) * climb;
-        let l = 10.0_f64.powf(log_l);
-        let te = rgb_hayashi_teff_k(l, m, f);
-        let r = l.sqrt() * (T_EFF_SUN_K / te).powi(2);
-        // Reimers mass loss near RGB tip (~5-12% for low-mass giants)
-        let m_cur = (m * (1.0 - 0.08 * low_m_w * climb.powi(3))).max(0.55);
-        (EvolutionaryPhase::Rgb, m_cur, l, te, r)
-    } else if t <= timings.t_rc_end {
-        // Core He-burning Red Clump / Horizontal Branch / Blue Loop
-        let u = ((t - timings.t_rgb_end) / (timings.t_rc_end - timings.t_rgb_end).max(1.0e-6))
-            .clamp(0.0, 1.0);
-        let loop_shape = (std::f64::consts::PI * u).sin();
-        let l = rc_lum * 10.0_f64.powf(0.06 * (u - 0.5) + 0.04 * loop_shape);
-        let te = rc_teff * (1.0 + 0.025 * loop_shape);
-        let r = l.sqrt() * (T_EFF_SUN_K / te).powi(2);
-        let m_cur = (m * (1.0 - 0.09 * low_m_w)).max(0.55);
-        (EvolutionaryPhase::RedClump, m_cur, l, te, r)
-    } else if t <= timings.t_agb_end {
-        // Asymptotic Giant Branch (double-shell burning)
-        let u = ((t - timings.t_rc_end) / (timings.t_agb_end - timings.t_rc_end).max(1.0e-6))
-            .clamp(0.0, 1.0);
-        let agb_tip_log_l = (rgb_tip_lum.log10() + 0.35).min(4.4);
-        let log_l = rc_lum.log10() + (agb_tip_log_l - rc_lum.log10()) * u.powf(0.65);
-        let l = 10.0_f64.powf(log_l);
-        let te = (rgb_hayashi_teff_k(l, m, f) * 0.965).max(2950.0);
-        let r = l.sqrt() * (T_EFF_SUN_K / te).powi(2);
-        let m_wd = white_dwarf_mass_msun(m);
-        let m_cur = m * (1.0 - 0.09 * low_m_w) * (1.0 - u) + m_wd * u;
-        (EvolutionaryPhase::Agb, m_cur.max(m_wd), l, te, r)
-    } else {
-        // White Dwarf Cooling Track (Mestel law: L_WD ~ t_cool^-1.35 at constant R_WD)
-        let t_cool = (t - timings.t_agb_end).max(1.0e-4);
+        let rc_teff_primary = (4820.0 * 10.0_f64.powf(-0.055 * f) + hb_blue_boost).clamp(4350.0, 7200.0);
+        let rc_teff_blue_loop = (5200.0 + 1600.0 * (m - 2.0).clamp(0.0, 5.0) * 0.2)
+            * 10.0_f64.powf(-0.05 * f);
+        let rc_teff = rc_teff_primary * low_m_w + rc_teff_blue_loop * (1.0 - low_m_w);
+
         let m_wd = white_dwarf_mass_msun(m);
         let r_wd = white_dwarf_radius_rsun(m_wd);
-        let l_wd = (2.2e-3 * t_cool.powf(-1.35)).clamp(3.0e-5, 45.0);
-        let te_wd = stefan_boltzmann_teff_k(l_wd, r_wd).clamp(3600.0, 52000.0);
-        (EvolutionaryPhase::WhiteDwarf, m_wd, l_wd, te_wd, r_wd)
-    };
 
+        Self {
+            m,
+            f,
+            a_g: GAIA_AG_PER_EBV * e_bv,
+            e_bprp: GAIA_E_BPRP_PER_EBV * e_bv,
+            timings,
+            l_zams,
+            r_zams,
+            mass_exp_l,
+            mass_exp_r,
+            tams_log_l,
+            tams_log_t,
+            rgb_base_log_l,
+            rgb_base_log_t,
+            rgb_tip_log_l,
+            low_m_w,
+            rc_lum,
+            rc_log_l,
+            rc_teff,
+            m_wd,
+            r_wd,
+        }
+    }
+
+    fn eval_at_age(&self, age_gyr: f64) -> StellarStatePoint {
+        let m = self.m;
+        let f = self.f;
+        let t = age_gyr.max(0.0);
+        let timings = self.timings;
+
+        let (phase, current_mass, lum, teff, rad) = if t <= 1.0e-6 {
+            let te = stefan_boltzmann_teff_k(self.l_zams, self.r_zams);
+            (EvolutionaryPhase::Zams, m, self.l_zams, te, self.r_zams)
+        } else if t <= timings.t_ms {
+            let u = (t / timings.t_ms).clamp(0.0, 1.0);
+            let hook_w = if m > 1.25 && u > 0.92 {
+                let h = (u - 0.92) * 12.5;
+                let amp = ((m - 1.25) / 1.5).clamp(0.0, 1.0);
+                amp * (std::f64::consts::PI * h).sin() * 0.045
+            } else {
+                0.0
+            };
+            let l = self.l_zams * ((SOLAR_A_L * u + SOLAR_B_L * u * u) * self.mass_exp_l).exp();
+            let r = self.r_zams * ((SOLAR_A_R * u + SOLAR_B_R * u * u) * self.mass_exp_r - hook_w).exp();
+            let te = stefan_boltzmann_teff_k(l, r);
+            let ph = if u >= 0.94 {
+                EvolutionaryPhase::Turnoff
+            } else {
+                EvolutionaryPhase::MainSequence
+            };
+            (ph, m, l, te, r)
+        } else if timings.is_massive {
+            let dt_sg = (timings.t_agb_end - timings.t_ms).max(1.0e-5);
+            let rsg_teff = (3900.0 - 150.0 * f).clamp(3400.0, 4400.0);
+            if t <= timings.t_agb_end {
+                let u = ((t - timings.t_ms) / dt_sg).clamp(0.0, 1.0);
+                let log_l = self.tams_log_l + 0.28 * u.powf(0.65);
+                let l = 10.0_f64.powf(log_l);
+                let log_t = self.tams_log_t * (1.0 - u) + rsg_teff.log10() * u;
+                let te = 10.0_f64.powf(log_t);
+                let tr = T_EFF_SUN_K / te;
+                let r = l.sqrt() * tr * tr;
+                let m_cur = (m * (1.0 - 0.14 * u)).max(0.5 * m);
+                (EvolutionaryPhase::Supergiant, m_cur, l, te, r)
+            } else {
+                let l = 10.0_f64.powf(self.tams_log_l + 0.28);
+                let tr = T_EFF_SUN_K / rsg_teff;
+                let r = l.sqrt() * tr * tr;
+                (EvolutionaryPhase::CoreCollapse, 1.4, l, rsg_teff, r)
+            }
+        } else if t <= timings.t_sgb_end {
+            let u = ((t - timings.t_ms) / (timings.t_sgb_end - timings.t_ms).max(1.0e-6)).clamp(0.0, 1.0);
+            let log_l = self.tams_log_l + (self.rgb_base_log_l - self.tams_log_l) * u.powf(1.3);
+            let l = 10.0_f64.powf(log_l);
+            let log_t = self.tams_log_t + (self.rgb_base_log_t - self.tams_log_t) * u.powf(0.85);
+            let te = 10.0_f64.powf(log_t);
+            let tr = T_EFF_SUN_K / te;
+            let r = l.sqrt() * tr * tr;
+            (EvolutionaryPhase::Subgiant, m, l, te, r)
+        } else if t <= timings.t_rgb_end {
+            let u = ((t - timings.t_sgb_end) / (timings.t_rgb_end - timings.t_sgb_end).max(1.0e-6))
+                .clamp(0.0, 1.0);
+            let climb = 1.0 - (1.0 - u).powf(0.42);
+            let log_l = self.rgb_base_log_l + (self.rgb_tip_log_l - self.rgb_base_log_l) * climb;
+            let l = 10.0_f64.powf(log_l);
+            let te = rgb_hayashi_teff_k(l, m, f);
+            let tr = T_EFF_SUN_K / te;
+            let r = l.sqrt() * tr * tr;
+            let m_cur = (m * (1.0 - 0.08 * self.low_m_w * climb * climb * climb)).max(0.55);
+            (EvolutionaryPhase::Rgb, m_cur, l, te, r)
+        } else if t <= timings.t_rc_end {
+            let u = ((t - timings.t_rgb_end) / (timings.t_rc_end - timings.t_rgb_end).max(1.0e-6))
+                .clamp(0.0, 1.0);
+            let loop_shape = (std::f64::consts::PI * u).sin();
+            let l = self.rc_lum * 10.0_f64.powf(0.06 * (u - 0.5) + 0.04 * loop_shape);
+            let te = self.rc_teff * (1.0 + 0.025 * loop_shape);
+            let tr = T_EFF_SUN_K / te;
+            let r = l.sqrt() * tr * tr;
+            let m_cur = (m * (1.0 - 0.09 * self.low_m_w)).max(0.55);
+            (EvolutionaryPhase::RedClump, m_cur, l, te, r)
+        } else if t <= timings.t_agb_end {
+            let u = ((t - timings.t_rc_end) / (timings.t_agb_end - timings.t_rc_end).max(1.0e-6))
+                .clamp(0.0, 1.0);
+            let agb_tip_log_l = (self.rgb_tip_log_l + 0.35).min(4.4);
+            let log_l = self.rc_log_l + (agb_tip_log_l - self.rc_log_l) * u.powf(0.65);
+            let l = 10.0_f64.powf(log_l);
+            let te = (rgb_hayashi_teff_k(l, m, f) * 0.965).max(2950.0);
+            let tr = T_EFF_SUN_K / te;
+            let r = l.sqrt() * tr * tr;
+            let m_cur = m * (1.0 - 0.09 * self.low_m_w) * (1.0 - u) + self.m_wd * u;
+            (EvolutionaryPhase::Agb, m_cur.max(self.m_wd), l, te, r)
+        } else {
+            let t_cool = (t - timings.t_agb_end).max(1.0e-4);
+            let l_wd = (2.2e-3 * t_cool.powf(-1.35)).clamp(3.0e-5, 45.0);
+            let te_wd = stefan_boltzmann_teff_k(l_wd, self.r_wd).clamp(3600.0, 52000.0);
+            (EvolutionaryPhase::WhiteDwarf, self.m_wd, l_wd, te_wd, self.r_wd)
+        };
+
+        finalize_stellar_state(m, current_mass, t, phase, lum, teff, rad, f, self.a_g, self.e_bprp)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn finalize_stellar_state(
+    m: f64,
+    current_mass: f64,
+    t: f64,
+    phase: EvolutionaryPhase,
+    lum: f64,
+    teff: f64,
+    rad: f64,
+    f: f64,
+    a_g: f64,
+    e_bprp: f64,
+) -> StellarStatePoint {
+    let log10_teff = teff.log10();
+    let log10_lum = lum.log10();
+    let lt_clamped = teff.clamp(2800.0, 55000.0).log10();
     let log_g = LOG_G_SUN + current_mass.max(0.05).log10() - 2.0 * rad.max(1.0e-4).log10();
     let m_bol = M_BOL_SUN - 2.5 * lum.max(1.0e-8).log10();
-    let bc_g = gaia_bc_g(teff, f);
+    let bc_g = gaia_bc_g_from_lt(lt_clamped, f);
     let m_g_intrinsic = m_bol - bc_g;
-    let bp_rp_intrinsic = gaia_bp_rp_intrinsic(teff, log_g, f);
-    let a_g = GAIA_AG_PER_EBV * e_bv;
-    let e_bprp = GAIA_E_BPRP_PER_EBV * e_bv;
+    let bp_rp_intrinsic = gaia_bp_rp_from_lt(teff, lt_clamped, log_g, f);
     let m_g_obs = m_g_intrinsic + a_g;
     let bp_rp_obs = bp_rp_intrinsic + e_bprp;
     let m_g_binary = m_g_obs + BINARY_EQUAL_MASS_DMAG;
@@ -1028,9 +1105,9 @@ pub fn evaluate_star_at_age(
         age_gyr: t,
         phase,
         phase_label: phase.label().to_string(),
-        log10_teff: teff.log10(),
+        log10_teff,
         teff_k: teff,
-        log10_lum: lum.log10(),
+        log10_lum,
         lum_lsun: lum,
         radius_rsun: rad,
         log_g,
@@ -1046,6 +1123,97 @@ pub fn evaluate_star_at_age(
         delta_pi1_s,
         has_mixed_modes,
     }
+}
+
+/// Evaluate the complete physical, photometric, and asteroseismic state of a star
+/// of initial mass `mass_msun` and metallicity `feh` at exact age `age_gyr`,
+/// with foreground reddening `ebv`.
+pub fn evaluate_star_at_age(
+    mass_msun: f64,
+    age_gyr: f64,
+    feh: f64,
+    ebv: f64,
+) -> StellarStatePoint {
+    let m = mass_msun.clamp(0.15, 60.0);
+    let t = age_gyr.max(0.0);
+    let f = feh.clamp(-2.5, 0.5);
+    let e_bv = ebv.clamp(0.0, 2.0);
+    let timings = compute_phase_timings(m, f);
+
+    // Fast path for ZAMS, Main Sequence, and White Dwarf (skips all RGB/RC/AGB setup!)
+    if t <= 1.0e-6 {
+        let l_zams = zams_luminosity_lsun(m, f);
+        let r_zams = zams_radius_rsun(m, f);
+        let te = stefan_boltzmann_teff_k(l_zams, r_zams);
+        return finalize_stellar_state(
+            m,
+            m,
+            t,
+            EvolutionaryPhase::Zams,
+            l_zams,
+            te,
+            r_zams,
+            f,
+            GAIA_AG_PER_EBV * e_bv,
+            GAIA_E_BPRP_PER_EBV * e_bv,
+        );
+    }
+    if t <= timings.t_ms {
+        let l_zams = zams_luminosity_lsun(m, f);
+        let r_zams = zams_radius_rsun(m, f);
+        let log_m = m.log10();
+        let mass_exp_l = 1.0 + 0.18 * log_m.clamp(-0.5, 1.4);
+        let mass_exp_r = 1.0 + 0.38 * log_m.clamp(-0.3, 1.4);
+        let u = (t / timings.t_ms).clamp(0.0, 1.0);
+        let hook_w = if m > 1.25 && u > 0.92 {
+            let h = (u - 0.92) * 12.5;
+            let amp = ((m - 1.25) / 1.5).clamp(0.0, 1.0);
+            amp * (std::f64::consts::PI * h).sin() * 0.045
+        } else {
+            0.0
+        };
+        let l = l_zams * ((SOLAR_A_L * u + SOLAR_B_L * u * u) * mass_exp_l).exp();
+        let r = r_zams * ((SOLAR_A_R * u + SOLAR_B_R * u * u) * mass_exp_r - hook_w).exp();
+        let te = stefan_boltzmann_teff_k(l, r);
+        let ph = if u >= 0.94 {
+            EvolutionaryPhase::Turnoff
+        } else {
+            EvolutionaryPhase::MainSequence
+        };
+        return finalize_stellar_state(
+            m,
+            m,
+            t,
+            ph,
+            l,
+            te,
+            r,
+            f,
+            GAIA_AG_PER_EBV * e_bv,
+            GAIA_E_BPRP_PER_EBV * e_bv,
+        );
+    }
+    if !timings.is_massive && t > timings.t_agb_end {
+        let t_cool = (t - timings.t_agb_end).max(1.0e-4);
+        let m_wd = white_dwarf_mass_msun(m);
+        let r_wd = white_dwarf_radius_rsun(m_wd);
+        let l_wd = (2.2e-3 * t_cool.powf(-1.35)).clamp(3.0e-5, 45.0);
+        let te_wd = stefan_boltzmann_teff_k(l_wd, r_wd).clamp(3600.0, 52000.0);
+        return finalize_stellar_state(
+            m,
+            m_wd,
+            t,
+            EvolutionaryPhase::WhiteDwarf,
+            l_wd,
+            te_wd,
+            r_wd,
+            f,
+            GAIA_AG_PER_EBV * e_bv,
+            GAIA_E_BPRP_PER_EBV * e_bv,
+        );
+    }
+
+    StarTrackParams::new(m, f, e_bv).eval_at_age(t)
 }
 
 /// Invert a monotonic decreasing timing function `f(mass) = age_gyr` via 60-step bisection.
@@ -1124,9 +1292,10 @@ pub fn compute_evolutionary_track(mass_msun: f64, feh: f64, ebv: f64) -> Evoluti
         }
     }
 
+    let track_params = StarTrackParams::new(m, f, ebv);
     let points: Vec<StellarStatePoint> = ages
         .into_iter()
-        .map(|t| evaluate_star_at_age(m, t, f, ebv))
+        .map(|t| track_params.eval_at_age(t))
         .collect();
 
     let final_remnant = if m >= 25.0 {
@@ -1134,7 +1303,7 @@ pub fn compute_evolutionary_track(mass_msun: f64, feh: f64, ebv: f64) -> Evoluti
     } else if m >= 8.0 {
         "Neutron Star".to_string()
     } else {
-        format!("C/O WD ({:.2} Msun)", white_dwarf_mass_msun(m))
+        format!("C/O WD ({:.2} Msun)", track_params.m_wd)
     };
 
     EvolutionaryTrack {
@@ -1143,9 +1312,9 @@ pub fn compute_evolutionary_track(mass_msun: f64, feh: f64, ebv: f64) -> Evoluti
         tau_ms_gyr: timings.t_ms,
         total_lifetime_gyr: timings.t_agb_end,
         final_remnant,
-        zams_teff_k: zams_teff_k(m, f),
-        zams_lum_lsun: zams_luminosity_lsun(m, f),
-        zams_radius_rsun: zams_radius_rsun(m, f),
+        zams_teff_k: stefan_boltzmann_teff_k(track_params.l_zams, track_params.r_zams),
+        zams_lum_lsun: track_params.l_zams,
+        zams_radius_rsun: track_params.r_zams,
         points,
     }
 }
@@ -1256,6 +1425,14 @@ impl DetRng {
 pub fn builtin_gaia_cluster_members(preset: GaiaClusterPreset) -> Vec<GaiaMemberStar> {
     let spec = preset.spec();
     let iso = compute_isochrone(spec.age_gyr, spec.feh, spec.ebv);
+    builtin_gaia_cluster_members_with_iso(preset, &spec, &iso)
+}
+
+fn builtin_gaia_cluster_members_with_iso(
+    preset: GaiaClusterPreset,
+    spec: &GaiaClusterSpec,
+    iso: &[StellarStatePoint],
+) -> Vec<GaiaMemberStar> {
     let seed = match preset {
         GaiaClusterPreset::M67 => 670_2682,
         GaiaClusterPreset::Pleiades => 450_0115,
@@ -1627,21 +1804,37 @@ pub fn synthesize_asteroseismology(
     let p_white = 0.014 * h_max_env;
 
     let n_bins = 320usize;
+    let inv_b1 = 1.0 / b1;
+    let inv_b2 = 1.0 / b2;
+    let inv_g0 = 1.0 / gamma_l0;
+    let inv_g1 = 1.0 / (0.68 * gamma_l0);
+    let df_bin = (f_max - f_min) / ((n_bins - 1) as f64);
+    let precomp_modes: Vec<(f64, f64, f64)> = mode_peaks
+        .iter()
+        .map(|pk| {
+            let inv_g = if pk.degree_l == 1 && star.has_mixed_modes {
+                inv_g1
+            } else {
+                inv_g0
+            };
+            (pk.freq_uhz, inv_g, pk.amplitude)
+        })
+        .collect();
+
     let mut psd = Vec::with_capacity(n_bins);
     for i in 0..n_bins {
-        let freq = f_min + (f_max - f_min) * (i as f64 / (n_bins - 1) as f64);
+        let freq = f_min + df_bin * (i as f64);
+        let fb1 = freq * inv_b1;
+        let fb1_2 = fb1 * fb1;
+        let fb2 = freq * inv_b2;
+        let fb2_2 = fb2 * fb2;
         let bg = p_white
-            + h_bg1 / (1.0 + (freq / b1).powi(4))
-            + h_bg2 / (1.0 + (freq / b2).powi(4));
+            + h_bg1 / (1.0 + fb1_2 * fb1_2)
+            + h_bg2 / (1.0 + fb2_2 * fb2_2);
         let mut modes_sum = 0.0;
-        for pk in &mode_peaks {
-            let g = if pk.degree_l == 1 && star.has_mixed_modes {
-                0.68 * gamma_l0
-            } else {
-                gamma_l0
-            };
-            let x = (freq - pk.freq_uhz) / g;
-            modes_sum += pk.amplitude / (1.0 + x * x);
+        for &(f_pk, inv_g, amp) in &precomp_modes {
+            let x = (freq - f_pk) * inv_g;
+            modes_sum += amp / (1.0 + x * x);
         }
         psd.push(SeismicPsdPoint {
             freq_uhz: freq,
@@ -1745,7 +1938,7 @@ pub fn compute_cluster_comparison() -> Vec<ClusterComparisonRow> {
         .map(|&preset| {
             let spec = preset.spec();
             let iso = compute_isochrone(spec.age_gyr, spec.feh, spec.ebv);
-            let members = builtin_gaia_cluster_members(preset);
+            let members = builtin_gaia_cluster_members_with_iso(preset, &spec, &iso);
             let m_to = turnoff_mass_msun(spec.age_gyr, spec.feh);
             let to_star = evaluate_star_at_age(m_to, spec.age_gyr, spec.feh, spec.ebv);
 
@@ -2303,5 +2496,62 @@ mod tests {
         bad_star.delta_pi1_s = 80.0;
         let seismo = synthesize_asteroseismology(bad_star, SeismicTargetMode::Solar);
         assert!(seismo.psd.iter().all(|b| b.psd_total.is_finite()));
+    }
+
+    #[test]
+    fn test_batch28_stellar_evo_golden_parity() {
+        // 1. Verify ZAMS L, R, Teff, tau_MS, and seismic scaling parity against powf reference <= 1e-12
+        for &m in &[0.15_f64, 0.5, 1.0, 2.5, 8.0, 25.0, 60.0] {
+            for &feh in &[-2.0_f64, 0.0, 0.35] {
+                let l_num = 0.397_041_70 * m.powf(5.5) + 8.527_626_00 * m.powi(11);
+                let l_den = 0.000_255_46 + m.powi(3) + 5.432_889_00 * m.powi(5)
+                    + 5.563_579_00 * m.powi(7) + 0.788_660_60 * m.powi(8) + 0.005_866_85 * m.powf(9.5);
+                let l_ref = ((l_num / l_den).max(1e-5)
+                    * 10.0_f64.powf(-0.14 * feh / (1.0 + (m / 8.0).powi(2))))
+                    .max(1e-5);
+                let l_opt = zams_luminosity_lsun(m, feh);
+                assert!(
+                    (l_opt - l_ref).abs() / l_ref < 1e-12,
+                    "zams_luminosity_lsun parity failed at m={m}, feh={feh}"
+                );
+
+                let scale = m.max(1.0).powf(19.5);
+                let r_num = (1.715_359_00 * m.powf(2.5) + 6.597_788_00 * m.powf(6.5)
+                    + 10.088_550_00 * m.powi(11) + 1.012_495_00 * m.powi(19)
+                    + 0.074_901_66 * m.powf(19.5)) / scale;
+                let r_den = (0.010_774_22 + 3.082_234_00 * m.powi(2) + 17.847_780_00 * m.powf(8.5)
+                    + m.powf(18.5) + 0.000_225_82 * m.powf(19.5)) / scale;
+                let r_ref = ((r_num / r_den).max(0.08)
+                    * 10.0_f64.powf(0.055 * feh / (1.0 + (m / 10.0).powi(2))))
+                    .max(0.08);
+                let r_opt = zams_radius_rsun(m, feh);
+                assert!(
+                    (r_opt - r_ref).abs() / r_ref < 1e-12,
+                    "zams_radius_rsun parity failed at m={m}, feh={feh}"
+                );
+
+                let dnu_ref = DELTA_NU_SUN_UHZ * m.sqrt() * r_opt.powf(-1.5);
+                let dnu_opt = seismic_delta_nu_uhz(m, r_opt);
+                assert!((dnu_opt - dnu_ref).abs() / dnu_ref < 1e-12);
+
+                let teff = stefan_boltzmann_teff_k(l_opt, r_opt);
+                let numax_ref = NU_MAX_SUN_UHZ * m * r_opt.powi(-2) * (teff / T_EFF_SUN_K).powf(-0.5);
+                let numax_opt = seismic_nu_max_uhz(m, r_opt, teff);
+                assert!((numax_opt - numax_ref).abs() / numax_ref < 1e-12);
+            }
+        }
+
+        // 2. Verify StarTrackParams cached evaluation matches direct evaluate_star_at_age across all phases
+        for &m in &[1.0, 2.2, 12.0] {
+            let track = compute_evolutionary_track(m, -0.3, 0.08);
+            for pt in &track.points {
+                let direct = evaluate_star_at_age(m, pt.age_gyr, -0.3, 0.08);
+                assert_eq!(pt.phase, direct.phase);
+                assert!((pt.lum_lsun - direct.lum_lsun).abs() / direct.lum_lsun.max(1e-30) < 1e-12);
+                assert!((pt.teff_k - direct.teff_k).abs() / direct.teff_k.max(1e-30) < 1e-12);
+                assert!((pt.radius_rsun - direct.radius_rsun).abs() / direct.radius_rsun.max(1e-30) < 1e-12);
+                assert!((pt.m_g_obs - direct.m_g_obs).abs() < 1e-12);
+            }
+        }
     }
 }

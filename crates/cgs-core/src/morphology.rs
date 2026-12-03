@@ -135,64 +135,83 @@ pub struct MorphologyAnalysisResponse {
 
 use crate::math_util::SplitMix64;
 
-/// Bilinear sample of a 2D `f32` image (`0.0` outside bounds).
-#[inline]
-fn sample_bilinear(img: &[f32], w: usize, h: usize, x: f64, y: f64) -> f64 {
-    if x < 0.0 || y < 0.0 || x > (w - 1) as f64 || y > (h - 1) as f64 {
-        return 0.0;
-    }
-    let x0 = x.floor() as usize;
-    let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let fx = x - x0 as f64;
-    let fy = y - y0 as f64;
-
-    let v00 = img[y0 * w + x0].max(0.0) as f64;
-    let v10 = img[y0 * w + x1].max(0.0) as f64;
-    let v01 = img[y1 * w + x0].max(0.0) as f64;
-    let v11 = img[y1 * w + x1].max(0.0) as f64;
-
-    (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
-}
-
 /// Separable Gaussian blur of a 2D `f32` image.
 fn gaussian_blur_2d(img: &[f32], w: usize, h: usize, sigma: f64) -> Vec<f64> {
     let sig = sigma.max(0.5);
     let radius = (sig * 3.0).ceil() as isize;
-    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let r_usize = radius as usize;
+    let k_len = (2 * radius + 1) as usize;
+    let inv_sig = 1.0 / sig;
+    let mut kernel = Vec::with_capacity(k_len);
     let mut ksum = 0.0;
     for k in -radius..=radius {
-        let v = (-0.5 * (k as f64 / sig).powi(2)).exp();
+        let ks = (k as f64) * inv_sig;
+        let v = (-0.5 * ks * ks).exp();
         kernel.push(v);
         ksum += v;
     }
+    let inv_ksum = 1.0 / ksum;
     for v in &mut kernel {
-        *v /= ksum;
+        *v *= inv_ksum;
     }
 
     let mut tmp = vec![0.0f64; w * h];
+    let w_max = (w - 1) as isize;
     for y in 0..h {
         let row = y * w;
-        for x in 0..w {
-            let mut acc = 0.0;
-            for k in -radius..=radius {
-                let sx = (x as isize + k).clamp(0, (w - 1) as isize) as usize;
-                acc += (img[row + sx].max(0.0) as f64) * kernel[(k + radius) as usize];
+        let img_row = &img[row..row + w];
+        let tmp_row = &mut tmp[row..row + w];
+        if w > 2 * r_usize {
+            // Left border
+            for (x, slot) in tmp_row.iter_mut().enumerate().take(r_usize) {
+                let mut acc = 0.0;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - radius).clamp(0, w_max) as usize;
+                    acc += (img_row[sx].max(0.0) as f64) * kw;
+                }
+                *slot = acc;
             }
-            tmp[row + x] = acc;
+            // Branch-free interior
+            for (x, slot) in tmp_row.iter_mut().enumerate().take(w - r_usize).skip(r_usize) {
+                let base = x - r_usize;
+                let mut acc = 0.0;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    acc += (img_row[base + ki].max(0.0) as f64) * kw;
+                }
+                *slot = acc;
+            }
+            // Right border
+            for (x, slot) in tmp_row.iter_mut().enumerate().skip(w - r_usize) {
+                let mut acc = 0.0;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - radius).clamp(0, w_max) as usize;
+                    acc += (img_row[sx].max(0.0) as f64) * kw;
+                }
+                *slot = acc;
+            }
+        } else {
+            for (x, slot) in tmp_row.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - radius).clamp(0, w_max) as usize;
+                    acc += (img_row[sx].max(0.0) as f64) * kw;
+                }
+                *slot = acc;
+            }
         }
     }
 
+    // Vertical pass: (y, k, x) loop order keeps inner x-loop contiguous & SIMD-friendly
     let mut out = vec![0.0f64; w * h];
+    let h_max = (h - 1) as isize;
     for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0;
-            for k in -radius..=radius {
-                let sy = (y as isize + k).clamp(0, (h - 1) as isize) as usize;
-                acc += tmp[sy * w + x] * kernel[(k + radius) as usize];
+        let out_row = &mut out[y * w..(y + 1) * w];
+        for (ki, &kw) in kernel.iter().enumerate() {
+            let sy = (y as isize + ki as isize - radius).clamp(0, h_max) as usize;
+            let tmp_row = &tmp[sy * w..(sy + 1) * w];
+            for x in 0..w {
+                out_row[x] += tmp_row[x] * kw;
             }
-            out[y * w + x] = acc;
         }
     }
     out
@@ -296,17 +315,23 @@ pub fn analyze_image_morphology(
 
     for iter in 0..3 {
         let ap_r = if iter == 0 { max_rad } else { 0.38 * (width.min(height) as f64) };
+        let ap_r_sq = ap_r * ap_r;
         let mut f_sum = 0.0;
         let mut fx = 0.0;
         let mut fy = 0.0;
         for y in 0..height {
             let dy = y as f64 - yc;
+            let dy2 = dy * dy;
+            if dy2 > ap_r_sq {
+                continue;
+            }
+            let row = y * width;
             for x in 0..width {
                 let dx = x as f64 - xc;
-                if dx * dx + dy * dy > ap_r * ap_r {
+                if dx * dx + dy2 > ap_r_sq {
                     continue;
                 }
-                let v = img[y * width + x].max(0.0) as f64;
+                let v = img[row + x].max(0.0) as f64;
                 if v > 0.0 {
                     f_sum += v;
                     fx += v * (x as f64);
@@ -326,18 +351,24 @@ pub fn analyze_image_morphology(
     let mut m_yy = 0.0;
     let mut m_xy = 0.0;
     let mom_r = 0.42 * (width.min(height) as f64);
+    let mom_r_sq = mom_r * mom_r;
     for y in 0..height {
         let dy = y as f64 - yc;
+        let dy2 = dy * dy;
+        if dy2 > mom_r_sq {
+            continue;
+        }
+        let row = y * width;
         for x in 0..width {
             let dx = x as f64 - xc;
-            if dx * dx + dy * dy > mom_r * mom_r {
+            if dx * dx + dy2 > mom_r_sq {
                 continue;
             }
-            let v = img[y * width + x].max(0.0) as f64;
+            let v = img[row + x].max(0.0) as f64;
             if v > 0.0 {
                 f_mom += v;
                 m_xx += v * dx * dx;
-                m_yy += v * dy * dy;
+                m_yy += v * dy2;
                 m_xy += v * dx * dy;
             }
         }
@@ -362,18 +393,23 @@ pub fn analyze_image_morphology(
     let sin_pa = pa_rad.sin();
 
     // Circular distance from centroid for each pixel
+    let inv_q_axis = 1.0 / q_axis;
     let mut r_circ = vec![0.0f64; width * height];
     let mut r_ellip = vec![0.0f64; width * height];
     for y in 0..height {
         let dy = y as f64 - yc;
+        let dy2 = dy * dy;
+        let dy_sin = dy * sin_pa;
+        let dy_cos = dy * cos_pa;
+        let row = y * width;
         for x in 0..width {
             let dx = x as f64 - xc;
-            let idx = y * width + x;
-            r_circ[idx] = (dx * dx + dy * dy).sqrt();
-            let u = dx * cos_pa + dy * sin_pa;
-            let v = -dx * sin_pa + dy * cos_pa;
+            let idx = row + x;
+            r_circ[idx] = (dx * dx + dy2).sqrt();
+            let u = dx * cos_pa + dy_sin;
+            let v = -dx * sin_pa + dy_cos;
             // Geometric-mean elliptical radius sqrt(u^2 * q + v^2 / q) preserves area pi * r^2
-            r_ellip[idx] = (u * u * q_axis + (v * v) / q_axis).sqrt();
+            r_ellip[idx] = (u * u * q_axis + v * v * inv_q_axis).sqrt();
         }
     }
 
@@ -442,6 +478,8 @@ pub fn analyze_image_morphology(
 
     // 5. Conselice (2003) 180-degree Rotational Asymmetry A (minimized over small center shifts)
     let ap_15_sq = ap_15 * ap_15;
+    let w_f64_max = (width - 1) as f64;
+    let h_f64_max = (height - 1) as f64;
     let eval_asym = |cx0: f64, cy0: f64| -> f64 {
         let y_min = ((cy0 - ap_15).floor() as isize).max(0);
         let y_max = ((cy0 + ap_15).ceil() as isize).min(height as isize - 1);
@@ -450,21 +488,54 @@ pub fn analyze_image_morphology(
         if y_max < y_min || x_max < x_min {
             return 0.0;
         }
+        let two_cx0 = 2.0 * cx0;
+        let two_cy0 = 2.0 * cy0;
         let mut num = 0.0;
         let mut den = 0.0;
         for y in (y_min as usize)..=(y_max as usize) {
             let dy = y as f64 - cy0;
             let dy2 = dy * dy;
+            if dy2 > ap_15_sq {
+                continue;
+            }
+            let dx_max = (ap_15_sq - dy2).sqrt();
+            let row_x_min = ((cx0 - dx_max).ceil() as isize).max(x_min);
+            let row_x_max = ((cx0 + dx_max).floor() as isize).min(x_max);
+            if row_x_max < row_x_min {
+                continue;
+            }
             let row = y * width;
-            for x in (x_min as usize)..=(x_max as usize) {
-                let dx = x as f64 - cx0;
-                if dx * dx + dy2 > ap_15_sq {
-                    continue;
-                }
+            // Hoist bilinear y-interpolation weights & row pointers out of the inner x loop
+            let ry = two_cy0 - y as f64;
+            let ry_in = ry >= 0.0 && ry <= h_f64_max;
+            let (row0, row1, fy, one_m_fy) = if ry_in {
+                let y0 = ry.floor() as usize;
+                let y1 = (y0 + 1).min(height - 1);
+                let fy = ry - y0 as f64;
+                (y0 * width, y1 * width, fy, 1.0 - fy)
+            } else {
+                (0, 0, 0.0, 0.0)
+            };
+            for x in (row_x_min as usize)..=(row_x_max as usize) {
                 let i_val = img[row + x].max(0.0) as f64;
-                let rx = 2.0 * cx0 - x as f64;
-                let ry = 2.0 * cy0 - y as f64;
-                let i_rot = sample_bilinear(img, width, height, rx, ry);
+                let i_rot = if ry_in {
+                    let rx = two_cx0 - x as f64;
+                    if rx >= 0.0 && rx <= w_f64_max {
+                        let x0 = rx.floor() as usize;
+                        let x1 = (x0 + 1).min(width - 1);
+                        let fx = rx - x0 as f64;
+                        let one_m_fx = 1.0 - fx;
+                        let v00 = img[row0 + x0].max(0.0) as f64;
+                        let v10 = img[row0 + x1].max(0.0) as f64;
+                        let v01 = img[row1 + x0].max(0.0) as f64;
+                        let v11 = img[row1 + x1].max(0.0) as f64;
+                        (v00 * one_m_fx + v10 * fx) * one_m_fy + (v01 * one_m_fx + v11 * fx) * fy
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 num += (i_val - i_rot).abs();
                 den += i_val;
             }
@@ -481,6 +552,9 @@ pub fn analyze_image_morphology(
     let mut best_cy = yc;
     for oy in -3..=3 {
         for ox in -3..=3 {
+            if ox == 0 && oy == 0 {
+                continue;
+            }
             let tx = xc + (ox as f64) * 0.5;
             let ty = yc + (oy as f64) * 0.5;
             let a = eval_asym(tx, ty);
@@ -495,6 +569,9 @@ pub fn analyze_image_morphology(
     let (base_cx, base_cy) = (best_cx, best_cy);
     for oy in -2..=2 {
         for ox in -2..=2 {
+            if ox == 0 && oy == 0 {
+                continue;
+            }
             let tx = base_cx + (ox as f64) * 0.15;
             let ty = base_cy + (oy as f64) * 0.15;
             let a = eval_asym(tx, ty);
@@ -772,44 +849,60 @@ fn fit_1d_elliptical_sersic(
     }
 
     let w_total: f64 = w_fit.iter().sum();
+    let inv_w_total = 1.0 / w_total;
     let m = r_fit.len().min(32);
 
-    // Evaluate weighted SSE in ln(I) space with analytic optimal ln(I_e) given precomputed r_fit[k]^(1/n)
-    let eval_cost_precomp = |bn: f64, r_pow: &[f64; 32], inv_re_pow: f64| -> (f64, f64) {
-        let mut num_ln_ie = 0.0;
-        let mut g_vals = [0.0f64; 32];
+    // Precompute weighted mean of ln(I) and centered residuals dy[k] once
+    let mut mean_ln_i = 0.0;
+    for k in 0..m {
+        mean_ln_i += w_fit[k] * ln_i_fit[k];
+    }
+    mean_ln_i *= inv_w_total;
+    let mut dy_fit = [0.0f64; 32];
+    for k in 0..m {
+        dy_fit[k] = ln_i_fit[k] - mean_ln_i;
+    }
+
+    // Prepare centered r^(1/n) basis once per Sersic index n
+    let prep_n_basis = |cand_n: f64| -> (f64, f64, [f64; 32]) {
+        let inv_n = 1.0 / cand_n;
+        let mut r_pow = [0.0f64; 32];
+        let mut mean_r = 0.0;
         for k in 0..m {
-            let g = -bn * (r_pow[k] * inv_re_pow - 1.0);
-            g_vals[k] = g;
-            num_ln_ie += w_fit[k] * (ln_i_fit[k] - g);
+            let rp = r_fit[k].powf(inv_n);
+            r_pow[k] = rp;
+            mean_r += w_fit[k] * rp;
         }
-        let ln_ie = num_ln_ie / w_total;
+        mean_r *= inv_w_total;
+        let mut dr = [0.0f64; 32];
+        for k in 0..m {
+            dr[k] = r_pow[k] - mean_r;
+        }
+        (sersic_bn(cand_n), mean_r, dr)
+    };
+
+    // Single-pass weighted SSE in ln(I) space with analytic optimal ln(I_e) (zero cancellation)
+    let eval_cost_basis = |bn: f64, mean_r: f64, dr: &[f64; 32], inv_re_pow: f64| -> (f64, f64) {
+        let a = bn * inv_re_pow;
+        let ln_ie = mean_ln_i - bn + a * mean_r;
         let mut sse = 0.0;
         for k in 0..m {
-            let res = ln_i_fit[k] - (ln_ie + g_vals[k]);
+            let res = dy_fit[k] + a * dr[k];
             sse += w_fit[k] * res * res;
         }
         (sse, ln_ie)
-    };
-
-    let eval_cost = |n: f64, re: f64| -> (f64, f64) {
-        let bn = sersic_bn(n);
-        let inv_n = 1.0 / n;
-        let mut r_pow = [0.0f64; 32];
-        for k in 0..m {
-            r_pow[k] = r_fit[k].powf(inv_n);
-        }
-        eval_cost_precomp(bn, &r_pow, re.powf(-inv_n))
     };
 
     // Coarse 2D grid search over n in [0.4, 6.5] and Re around r50_init_px
     let re_min = (r50_init_px * 0.25).max(1.2);
     let re_max = (r50_init_px * 3.2).min(r_max * 1.4).max(re_min + 2.0);
     let re_ratio = re_max / re_min;
+    let re_step = re_ratio.powf(1.0 / 28.0);
     let mut cand_res = [0.0f64; 29];
-    for (ri, slot) in cand_res.iter_mut().enumerate() {
-        let t = (ri as f64) / 28.0;
-        *slot = re_min * re_ratio.powf(t);
+    let mut cur_re = re_min;
+    for slot in &mut cand_res {
+        *slot = cur_re;
+        cur_re *= re_step;
     }
 
     let mut best_n = 1.0;
@@ -819,36 +912,40 @@ fn fit_1d_elliptical_sersic(
 
     for ni in 0..=61 {
         let cand_n = 0.4 + 0.1 * (ni as f64);
-        let bn = sersic_bn(cand_n);
         let inv_n = 1.0 / cand_n;
-        let mut r_pow = [0.0f64; 32];
-        for k in 0..m {
-            r_pow[k] = r_fit[k].powf(inv_n);
-        }
+        let (bn, mean_r, dr) = prep_n_basis(cand_n);
+        // Geometric progression for cand_re^(-1/n) avoids 28 powf() calls per n
+        let mut inv_re_pow = re_min.powf(-inv_n);
+        let inv_re_step = re_step.powf(-inv_n);
         for &cand_re in &cand_res {
-            let (sse, ln_ie) = eval_cost_precomp(bn, &r_pow, cand_re.powf(-inv_n));
+            let (sse, ln_ie) = eval_cost_basis(bn, mean_r, &dr, inv_re_pow);
             if sse < best_sse {
                 best_sse = sse;
                 best_n = cand_n;
                 best_re = cand_re;
                 best_ln_ie = ln_ie;
             }
+            inv_re_pow *= inv_re_step;
         }
     }
 
-    // Multi-scale local coordinate refinement
+    // Multi-scale local coordinate refinement (hoist r^(1/n) basis per candidate n)
     let mut step_n = 0.06;
     let mut step_re = best_re * 0.08;
     for _ in 0..14 {
         let mut improved = false;
+        let cur_best_n = best_n;
+        let cur_best_re = best_re;
         for &dn in &[-step_n, 0.0, step_n] {
+            let cn = (cur_best_n + dn).clamp(0.38, 7.5);
+            let inv_n = 1.0 / cn;
+            let (bn, mean_r, dr_basis) = prep_n_basis(cn);
             for &dr in &[-step_re, 0.0, step_re] {
                 if dn == 0.0 && dr == 0.0 {
                     continue;
                 }
-                let cn = (best_n + dn).clamp(0.38, 7.5);
-                let cre = (best_re + dr).clamp(1.0, r_max * 2.0);
-                let (sse, ln_ie) = eval_cost(cn, cre);
+                let cre = (cur_best_re + dr).clamp(1.0, r_max * 2.0);
+                let (sse, ln_ie) = eval_cost_basis(bn, mean_r, &dr_basis, cre.powf(-inv_n));
                 if sse < best_sse {
                     best_sse = sse;
                     best_n = cn;
@@ -912,30 +1009,44 @@ pub fn synthesize_sersic_image(
     let cy = 0.5 * (size as f64 - 1.0);
     let bn = sersic_bn(sersic_n);
     let inv_n = 1.0 / sersic_n;
+    let is_exp_disk = (sersic_n - 1.0).abs() < 1e-12;
     let q = (1.0 - ellipticity).clamp(0.25, 1.0);
+    let inv_q = 1.0 / q;
+    let inv_re = 1.0 / re_px;
     let pa = pa_deg.to_radians();
-    let (cp, sp) = (pa.cos(), pa.sin());
+    let (sp, cp) = pa.sin_cos();
 
     for y in 0..size {
+        let dy0 = y as f64 - cy;
+        let dy0_sq = dy0 * dy0;
+        let row = y * size;
         for x in 0..size {
             let dx0 = x as f64 - cx;
-            let dy0 = y as f64 - cy;
-            let r_approx = (dx0 * dx0 + dy0 * dy0).sqrt();
-            let sub = if r_approx < 6.0 { 5isize } else { 1isize };
-            let mut acc = 0.0;
-            let half = sub / 2;
-            let step = 1.0 / (sub as f64);
-            for sy in -half..=half {
-                for sx in -half..=half {
-                    let dx = dx0 + (sx as f64) * step;
-                    let dy = dy0 + (sy as f64) * step;
-                    let u = dx * cp + dy * sp;
-                    let v = -dx * sp + dy * cp;
-                    let r = ((u * u * q + v * v / q).sqrt()).max(0.05);
-                    acc += (-bn * ((r / re_px).powf(inv_n) - 1.0)).exp();
+            if dx0 * dx0 + dy0_sq < 36.0 {
+                let mut acc = 0.0;
+                for sy in -2..=2 {
+                    let dy = dy0 + (sy as f64) * 0.2;
+                    let dy_sp = dy * sp;
+                    let dy_cp = dy * cp;
+                    for sx in -2..=2 {
+                        let dx = dx0 + (sx as f64) * 0.2;
+                        let u = dx * cp + dy_sp;
+                        let v = -dx * sp + dy_cp;
+                        let r = (u * u * q + v * v * inv_q).sqrt().max(0.05);
+                        let rr = r * inv_re;
+                        let rp = if is_exp_disk { rr } else { rr.powf(inv_n) };
+                        acc += (-bn * (rp - 1.0)).exp();
+                    }
                 }
+                img[row + x] = (acc * 0.04) as f32;
+            } else {
+                let u = dx0 * cp + dy0 * sp;
+                let v = -dx0 * sp + dy0 * cp;
+                let r = (u * u * q + v * v * inv_q).sqrt().max(0.05);
+                let rr = r * inv_re;
+                let rp = if is_exp_disk { rr } else { rr.powf(inv_n) };
+                img[row + x] = (-bn * (rp - 1.0)).exp() as f32;
             }
-            img[y * size + x] = (acc / ((sub * sub) as f64)) as f32;
         }
     }
     img
@@ -2126,5 +2237,64 @@ mod tests {
             (fast_rp - ref_rp).abs() < 1e-12,
             "Petrosian radius mismatch: fast={fast_rp:.12}, ref={ref_rp:.12}"
         );
+    }
+
+    #[test]
+    fn test_batch28_morphology_golden_parity() {
+        // 1. Verify separable Gaussian blur matches direct reference to <= 1e-12
+        let w = 48usize;
+        let h = 40usize;
+        let img = synthesize_sersic_image(w, 1.0, 7.5, 0.3, 25.0);
+        let sub_img = &img[..(w * h)];
+        let sig = 2.4_f64;
+        let opt_blur = gaussian_blur_2d(sub_img, w, h, sig);
+
+        let radius = (sig * 3.0).ceil() as isize;
+        let mut kernel = Vec::new();
+        let mut ksum = 0.0;
+        for k in -radius..=radius {
+            let v = (-0.5 * (k as f64 / sig).powi(2)).exp();
+            kernel.push(v);
+            ksum += v;
+        }
+        for v in &mut kernel {
+            *v /= ksum;
+        }
+        let mut tmp = vec![0.0_f64; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0;
+                for k in -radius..=radius {
+                    let sx = (x as isize + k).clamp(0, (w - 1) as isize) as usize;
+                    acc += (sub_img[y * w + sx].max(0.0) as f64) * kernel[(k + radius) as usize];
+                }
+                tmp[y * w + x] = acc;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = 0.0;
+                for k in -radius..=radius {
+                    let sy = (y as isize + k).clamp(0, (h - 1) as isize) as usize;
+                    acc += tmp[sy * w + x] * kernel[(k + radius) as usize];
+                }
+                let diff = (opt_blur[y * w + x] - acc).abs();
+                assert!(
+                    diff <= 1e-12 * acc.abs().max(1.0),
+                    "gaussian_blur_2d parity mismatch at ({x},{y}): diff={diff}"
+                );
+            }
+        }
+
+        // 2. Verify Sersic n=1 and n=4 synthesis + full morphology recovery
+        let disk = synthesize_sersic_image(96, 1.0, 12.0, 0.25, 35.0);
+        let m_disk = analyze_image_morphology(&disk, 96, 96, 0.25).expect("disk morphology");
+        assert!((m_disk.sersic.sersic_n - 1.0).abs() < 0.12, "n=1 recovery: {}", m_disk.sersic.sersic_n);
+        assert!(m_disk.asymmetry_a < 0.02, "symmetric disk asymmetry should be ~0, got {}", m_disk.asymmetry_a);
+
+        let bulge = synthesize_sersic_image(96, 4.0, 10.0, 0.2, -15.0);
+        let m_bulge = analyze_image_morphology(&bulge, 96, 96, 0.25).expect("bulge morphology");
+        assert!((m_bulge.sersic.sersic_n - 4.0).abs() < 0.35, "n=4 recovery: {}", m_bulge.sersic.sersic_n);
+        assert!(m_bulge.concentration_c > m_disk.concentration_c);
     }
 }

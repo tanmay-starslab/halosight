@@ -779,8 +779,18 @@ export class ShocksCavitiesModal {
       this._bindRovingTablists();
   }
 
+  private destroyed = false;
+  private fetchAbortController: AbortController | null = null;
+
+  private abortPendingRequests(): void {
+    this.reqSeq += 1;
+    this.fetchAbortController?.abort();
+    this.fetchAbortController = null;
+  }
+
   close(options: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.cavDebounceTimer !== null) {
       window.clearTimeout(this.cavDebounceTimer);
       this.cavDebounceTimer = null;
@@ -803,7 +813,9 @@ export class ShocksCavitiesModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this.abortPendingRequests();
     if (this.cavDebounceTimer !== null) {
       window.clearTimeout(this.cavDebounceTimer);
       this.cavDebounceTimer = null;
@@ -1086,6 +1098,10 @@ export class ShocksCavitiesModal {
   }
 
   private async fetchShocks(): Promise<void> {
+    if (this.destroyed) return;
+    this.fetchAbortController?.abort();
+    const controller = new AbortController();
+    this.fetchAbortController = controller;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.shocksData) this.renderBody();
@@ -1098,22 +1114,32 @@ export class ShocksCavitiesModal {
           exclude_cold_ism: this.excludeColdIsm,
           map_size: 96,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as ShockAnalysisResult;
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.shocksData = data;
       this.sourcePillEl.textContent = data.source_label;
       this.renderBody();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
+    } finally {
+      if (this.fetchAbortController === controller) {
+        this.fetchAbortController = null;
+      }
     }
   }
 
   private async fetchRps(): Promise<void> {
+    if (this.destroyed) return;
     this.pendingRpsRefresh = false;
+    this.fetchAbortController?.abort();
+    const controller = new AbortController();
+    this.fetchAbortController = controller;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.rpsData) this.renderBody();
@@ -1132,10 +1158,12 @@ export class ShocksCavitiesModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as RpsAnalysisResult;
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.rpsData = data;
       this.sourcePillEl.textContent = data.source_label;
       if (this.rpsLogNEnv === null || this.rpsVRelKms === null) {
@@ -1143,14 +1171,22 @@ export class ShocksCavitiesModal {
       }
       this.renderBody();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
+    } finally {
+      if (this.fetchAbortController === controller) {
+        this.fetchAbortController = null;
+      }
     }
   }
 
   private async fetchCavities(): Promise<void> {
+    if (this.destroyed) return;
     this.pendingCavRefresh = false;
+    this.fetchAbortController?.abort();
+    const controller = new AbortController();
+    this.fetchAbortController = controller;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
     if (!this.cavitiesData) this.renderBody();
@@ -1163,10 +1199,12 @@ export class ShocksCavitiesModal {
           sigma_thresh: this.sigmaThresh,
           map_size: 128,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as XrayCavityResult;
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.cavitiesData = data;
       this.sourcePillEl.textContent = data.source_label;
       const metaEl = this.subbarEl.querySelector('[data-slot="beta-fit-meta"]');
@@ -1175,9 +1213,13 @@ export class ShocksCavitiesModal {
       }
       this.renderBody();
     } catch (err) {
-      if (seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
+    } finally {
+      if (this.fetchAbortController === controller) {
+        this.fetchAbortController = null;
+      }
     }
   }
 

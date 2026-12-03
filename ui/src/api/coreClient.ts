@@ -503,10 +503,17 @@ export async function fetchVolumeCube(params: {
   ];
   const halfExtentKpc = halfExtent * kpcScale;
 
+  const preferLocalHeader: Record<string, string> = {
+    'X-CGS-Prefer-Local': isPreferLocalOfflinePacksEnabled() ? '1' : '0',
+  };
+
   try {
     const res = await fetch(endpoint, {
       method: engineMode === 'rust-local' ? 'POST' : 'GET',
-      headers: engineMode === 'rust-local' ? { 'Content-Type': 'application/json' } : undefined,
+      headers:
+        engineMode === 'rust-local'
+          ? { 'Content-Type': 'application/json' }
+          : preferLocalHeader,
       body:
         engineMode === 'rust-local'
           ? JSON.stringify({
@@ -974,6 +981,25 @@ export function resolveHostedBaseUrl(object: CosmicObject): string | null {
   return object.baseUrl ? ensureSlash(object.baseUrl) : null;
 }
 
+const OFFLINE_PREFER_LOCAL_STORAGE_KEY = 'cgs.offline.preferLocalPacks';
+
+/**
+ * Read the persisted Wave 84E "Prefer Local Offline Packs" preference directly
+ * without introducing a circular module dependency. Defaults to `true`.
+ */
+export function isPreferLocalOfflinePacksEnabled(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem(OFFLINE_PREFER_LOCAL_STORAGE_KEY);
+    if (raw === null || raw === '') return true;
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'false' || normalized === '0' || normalized === 'off') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Route Hugging Face URLs through `cgs-server`'s local SSD cache (`/api/hf-cache?url=...`)
  * and bundled portal paths through `${API_BASE}/portals/...`.
@@ -981,7 +1007,8 @@ export function resolveHostedBaseUrl(object: CosmicObject): string | null {
 export function toServerAssetUrl(url: string): string {
   let resolved = url;
   if (url.startsWith(HF_ALLOWED_PREFIX)) {
-    resolved = `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}`;
+    const preferLocal = isPreferLocalOfflinePacksEnabled() ? '1' : '0';
+    resolved = `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}&prefer_local=${preferLocal}`;
   } else if (url.startsWith('/')) {
     resolved = `${API_BASE}${url}`;
   }
@@ -1408,6 +1435,31 @@ export function applyClientCacheQuota(quotaMb: number): ClientCacheLimits {
   return { ...activeClientCacheLimits };
 }
 
+/** Monotonic generation counter bumped on cache clear so in-flight fetches cannot repopulate stale entries. */
+let clientDatasetCacheGeneration = 0;
+
+/**
+ * Clear all browser-side in-memory dataset metadata and binary sightline caches.
+ * Also invalidates in-flight cache writes via a generation guard so concurrent loads
+ * cannot repopulate the cache after it has been cleared.
+ * Returns the number of evicted entries and estimated bytes reclaimed.
+ */
+export function clearClientDatasetCache(): { clearedEntries: number; freedBytes: number } {
+  clientDatasetCacheGeneration += 1;
+  const freedBytes = getClientCacheBytes();
+  let clearedEntries = 0;
+  for (const m of getAllHostedCaches()) {
+    clearedEntries += m.size;
+    m.clear();
+    const tbl = cacheEntryBytes.get(m);
+    if (tbl) tbl.clear();
+  }
+  hostedCatalogInFlight.clear();
+  hostedBinInFlight.clear();
+  hostedCompsBundleInFlight.clear();
+  return { clearedEntries, freedBytes };
+}
+
 export interface ServerCacheQuotaResult {
   quota_mb: number;
   evicted_files: number;
@@ -1462,6 +1514,7 @@ async function fetchHostedCatalogCached(
   }
   let task = hostedCatalogInFlight.get(baseUrl);
   if (!task) {
+    const cacheGen = clientDatasetCacheGeneration;
     const url = toServerAssetUrl(`${baseUrl}catalog.json`);
     task = (async () => {
       try {
@@ -1472,12 +1525,16 @@ async function fetchHostedCatalogCached(
         const cacheStatus =
           res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
         const entry = { catalog: raw, cacheStatus };
-        lruSet(hostedCatalogCache, baseUrl, entry, activeClientCacheLimits.catalogMax);
+        if (cacheGen === clientDatasetCacheGeneration) {
+          lruSet(hostedCatalogCache, baseUrl, entry, activeClientCacheLimits.catalogMax);
+        }
         return entry;
       } catch {
         return null;
       } finally {
-        hostedCatalogInFlight.delete(baseUrl);
+        if (cacheGen === clientDatasetCacheGeneration) {
+          hostedCatalogInFlight.delete(baseUrl);
+        }
       }
     })();
     hostedCatalogInFlight.set(baseUrl, task);
@@ -1532,6 +1589,7 @@ async function fetchHostedBinCached(
   const existing = hostedBinInFlight.get(key);
   if (existing) return existing;
 
+  const cacheGen = clientDatasetCacheGeneration;
   const url = toServerAssetUrl(`${baseUrl}s/${encodeURIComponent(sid)}.bin`);
   const task = (async () => {
     try {
@@ -1542,13 +1600,17 @@ async function fetchHostedBinCached(
       const cacheStatus =
         res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
       const val = { decoded, cacheStatus };
-      lruSet(hostedBinCache, key, val, activeClientCacheLimits.binMax);
+      if (cacheGen === clientDatasetCacheGeneration) {
+        lruSet(hostedBinCache, key, val, activeClientCacheLimits.binMax);
+      }
       return val;
     } catch (err) {
       if (signal?.aborted) throw err;
       return null;
     } finally {
-      hostedBinInFlight.delete(key);
+      if (cacheGen === clientDatasetCacheGeneration) {
+        hostedBinInFlight.delete(key);
+      }
     }
   })();
 
@@ -1568,12 +1630,15 @@ async function fetchHostedComponentsBundleCached(
   const existing = hostedCompsBundleInFlight.get(baseUrl);
   if (existing) return existing;
 
+  const cacheGen = clientDatasetCacheGeneration;
   const url = toServerAssetUrl(`${baseUrl}components.json`);
   const task = (async () => {
     try {
       const res = await fetch(url, { signal });
       if (!res.ok) {
-        lruSet(hostedCompsBundleCache, baseUrl, null, activeClientCacheLimits.compsBundleMax);
+        if (cacheGen === clientDatasetCacheGeneration) {
+          lruSet(hostedCompsBundleCache, baseUrl, null, activeClientCacheLimits.compsBundleMax);
+        }
         return null;
       }
       const raw = (await res.json()) as Record<string, unknown>;
@@ -1595,13 +1660,17 @@ async function fetchHostedComponentsBundleCached(
             ? (raw.aod as Record<string, Record<string, unknown>>)
             : {},
       };
-      lruSet(hostedCompsBundleCache, baseUrl, bundle, activeClientCacheLimits.compsBundleMax);
+      if (cacheGen === clientDatasetCacheGeneration) {
+        lruSet(hostedCompsBundleCache, baseUrl, bundle, activeClientCacheLimits.compsBundleMax);
+      }
       return bundle;
     } catch (err) {
       if (signal?.aborted) throw err;
       return null;
     } finally {
-      hostedCompsBundleInFlight.delete(baseUrl);
+      if (cacheGen === clientDatasetCacheGeneration) {
+        hostedCompsBundleInFlight.delete(baseUrl);
+      }
     }
   })();
 
@@ -1632,6 +1701,7 @@ async function fetchHostedSightlineComponents(
     return val;
   }
 
+  const cacheGen = clientDatasetCacheGeneration;
   // Per-sightline `c/<sid>.json` slices are hosted on the CGM portal; HF dataset packs
   // (ISM/ICM/IGM/multi-galaxy CGM) bundle all sightlines in `components.json` (cached once on SSD + RAM).
   const tryPerSightlineSliceFirst = baseUrl.startsWith('/portals/cgm/');
@@ -1663,7 +1733,9 @@ async function fetchHostedSightlineComponents(
           const topAod = (aodMap?.[sid] as Record<string, unknown> | undefined) ?? aodMap;
           const ions = normalizeComponentsForEntry(entryRaw, compKeys, topAod);
           const val: CachedSightlineComponents = { ions, atomic: parseAtomicMap(raw.params) };
-          lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
+          if (cacheGen === clientDatasetCacheGeneration) {
+            lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
+          }
           return val;
         }
       }
@@ -1678,7 +1750,9 @@ async function fetchHostedSightlineComponents(
     ? normalizeComponentsForEntry(bundle.entries[sid], bundle.compKeys, bundle.aod[sid])
     : {};
   const val: CachedSightlineComponents = { ions, atomic: bundle?.atomic ?? {} };
-  lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
+  if (cacheGen === clientDatasetCacheGeneration) {
+    lruSet(hostedSightlineCompsCache, key, val, activeClientCacheLimits.sightlineCompsMax);
+  }
   return val;
 }
 
