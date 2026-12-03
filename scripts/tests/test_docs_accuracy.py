@@ -237,7 +237,7 @@ class TestDocsAccuracy(unittest.TestCase):
         m = re.search(r"ICON_STYLE_OPTIONS.*?=\s*\[(.*?)\];", ss, re.S)
         self.assertIsNotNone(m)
         labels = re.findall(r"label:\s*'([^']+)'", m.group(1))
-        self.assertEqual(len(labels), 6)
+        self.assertEqual(len(labels), 7)
         for label in labels:
             self.assertIn(label, readme, f"Missing icon style '{label}' in README.md")
             self.assertIn(label, guide, f"Missing icon style '{label}' in docs/GUIDE.md")

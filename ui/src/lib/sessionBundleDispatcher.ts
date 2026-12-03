@@ -1,0 +1,487 @@
+import { unitToKpcFactor } from '../api/coreClient';
+import {
+  APP_VERSION,
+  CATALOG_OBJECTS,
+  EMISSION_LINE_MAP,
+  ensureFullCatalogLoaded,
+} from '../data/catalog';
+import { clearPinnedRef, getPinnedRef, setPinnedRef, type PinnedComparisonRef } from '../state/comparison';
+import { settingsStore } from '../state/settingsStore';
+import { store } from '../state/store';
+import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
+import { findFirstObjectForScale, readFavoriteIds, writeFavoriteIds } from './appOrchestration';
+import type { ExportContext } from '../components/ExportModal';
+import type { Viewport3D } from '../components/Viewport3D';
+import type { CgsProjectBundle } from '../components/ProjectBundleModal';
+import type { SpectraPane } from '../components/SpectraPane';
+import type { SplitPane } from '../components/SplitPane';
+import type { CosmicObject, LayoutMode, ScaleId, SpectraViewMode, ThemeMode, UiMode } from '../types';
+import {
+  sanitizeLayersImport,
+  sanitizeProjectBundleRay,
+  sanitizeSessionRenderState,
+  sanitizeSpectraControlsImport,
+  sanitizeTransferImport,
+} from './mainLifecycleGuards';
+import {
+  applyWorkspaceSession,
+  captureWorkspaceSession,
+  type WorkspaceSessionBundleV1,
+  type WorkspaceSessionRestoreSummary,
+} from './workspaceSession';
+
+export interface SessionImportHost {
+  spectra: SpectraPane;
+  split: SplitPane;
+  setActiveRightTab: (spectraEl: HTMLElement, tab: SpectraViewMode) => void;
+  applyAnalysisSessionState: (spectraEl: HTMLElement, state: Record<string, unknown>) => void;
+  showToast: (message: string, sub?: string) => void;
+}
+
+export async function handleImportSessionAction(
+  host: SessionImportHost,
+  session: Record<string, unknown>,
+): Promise<void> {
+  const st = store.get();
+  const patch: Partial<typeof st> = {};
+
+  if (session.theme === 'dark' || session.theme === 'light') {
+    patch.theme = session.theme as ThemeMode;
+  }
+  if (session.layoutMode === 'split' || session.layoutMode === '3d' || session.layoutMode === 'spectra') {
+    patch.layoutMode = session.layoutMode as LayoutMode;
+  }
+  if (typeof session.railCollapsed === 'boolean') {
+    patch.railCollapsed = session.railCollapsed;
+  }
+  if (Object.keys(patch).length > 0) {
+    store.patch(patch);
+  }
+
+  if (typeof session.splitRatio === 'number' && Number.isFinite(session.splitRatio)) {
+    const normalized = session.splitRatio > 1 ? session.splitRatio / 100 : session.splitRatio;
+    host.split.setRatio(normalized, true);
+  }
+
+  if (Array.isArray(session.favorites)) {
+    writeFavoriteIds(session.favorites.filter((x): x is string => typeof x === 'string'));
+  }
+
+  const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+  const reqObjId = typeof session.objectId === 'string' ? session.objectId.trim() : '';
+  const reqScale =
+    typeof session.scale === 'string' ? (session.scale.trim().toUpperCase() as ScaleId) : null;
+  let targetObj = reqObjId
+    ? allObjs.find((o) => o.id === reqObjId || o.rawId === reqObjId) ?? null
+    : null;
+  if (!targetObj && reqScale && (reqScale === 'ISM' || reqScale === 'CGM' || reqScale === 'ICM' || reqScale === 'IGM')) {
+    targetObj = allObjs.find((o) => o.scale === reqScale) ?? null;
+  }
+  if (targetObj && targetObj.id !== store.get().activeObject.id) {
+    store.selectObject(targetObj);
+  }
+
+  if (session.ray && typeof session.ray === 'object') {
+    const r = session.ray as Record<string, unknown>;
+    const impactB = Number(r.impactB);
+    const azimuthDeg = Number(r.azimuthDeg);
+    const inclinationDeg = Number(r.inclinationDeg);
+    const rayPatch: Partial<typeof st.ray> = {};
+    if (Number.isFinite(impactB)) rayPatch.impactB = impactB;
+    if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
+    if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
+
+    const sid = typeof session.selectedSightlineId === 'string' ? session.selectedSightlineId : null;
+    if (session.customRayActive === true) {
+      store.updateRay({ ...rayPatch, custom: true });
+    } else if (sid) {
+      store.selectSightline(sid, rayPatch);
+    } else if (Object.keys(rayPatch).length > 0) {
+      store.updateRay(rayPatch);
+    }
+  }
+
+  const safeSpectraControls = sanitizeSpectraControlsImport(session.spectraControls);
+  if (Object.keys(safeSpectraControls).length > 0) {
+    store.updateSpectraControls(safeSpectraControls);
+  }
+  const safeLayers = sanitizeLayersImport(session.layers);
+  if (Object.keys(safeLayers).length > 0) {
+    store.updateLayers(safeLayers);
+  }
+  const safeTransfer = sanitizeTransferImport(session.transfer);
+  if (Object.keys(safeTransfer).length > 0) {
+    store.updateTransfer(safeTransfer);
+  }
+  const safeRenderState = sanitizeSessionRenderState(session, EMISSION_LINE_MAP);
+  if (Object.keys(safeRenderState).length > 0) {
+    store.patch(safeRenderState);
+  }
+
+  const tabRaw = typeof session.activeTab === 'string' ? session.activeTab.toLowerCase() : '';
+  if (tabRaw === 'analysis' || tabRaw === 'detectability' || tabRaw === 'spectra') {
+    host.setActiveRightTab(host.spectra.el, tabRaw);
+  }
+
+  if (session.analysis && typeof session.analysis === 'object') {
+    requestAnimationFrame(() => {
+      host.applyAnalysisSessionState(host.spectra.el, session.analysis as Record<string, unknown>);
+    });
+  }
+
+  const rawPinned = session.pinnedReference;
+  if (rawPinned === null) {
+    clearPinnedRef();
+  } else if (rawPinned && typeof rawPinned === 'object') {
+    const p = rawPinned as Record<string, unknown>;
+    const refId = typeof p.id === 'string' ? p.id : '';
+    const refObj = refId ? allObjs.find((o) => o.id === refId) ?? null : null;
+    if (refObj) {
+      const ref: PinnedComparisonRef = {
+        id: refObj.id,
+        label: typeof p.label === 'string' ? p.label : refObj.name,
+        suite: typeof p.suite === 'string' ? p.suite : refObj.suite,
+        scale: refObj.scale,
+        bKpc: typeof p.bKpc === 'number' && Number.isFinite(p.bKpc) ? p.bKpc : 50,
+        rayLabel: typeof p.rayLabel === 'string' ? p.rayLabel : undefined,
+        catalog: [],
+        spectrum: null,
+        pinnedAt: Date.now(),
+        unit: refObj.unit,
+        object: { ...refObj },
+      };
+      setPinnedRef(ref);
+      host.spectra.hydrateAnalysisCatalogForRef(ref, refObj);
+    }
+  }
+
+  host.showToast('Restored research session', store.get().activeObject.name);
+}
+
+export interface ProjectBundleDispatcherHost {
+  spectra: SpectraPane;
+  isAdaptiveLodOpen: () => boolean;
+  setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void;
+  applyLayerFromParam: (rawLayer: string) => void;
+  applyPaletteFromParam: (rawPalette: string) => void;
+  openLabByDeepLinkId: (rawLabId: string, presetId?: string | null) => boolean;
+  activateWorkspace: (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => void;
+}
+
+export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): {
+  captureCurrentBundle: () => CgsProjectBundle;
+  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
+  captureWorkspaceSession: () => WorkspaceSessionBundleV1;
+  applyWorkspaceSession: (session: WorkspaceSessionBundleV1) => Promise<WorkspaceSessionRestoreSummary>;
+} {
+  const captureCurrentBundle = (): CgsProjectBundle => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const impactKpc = Math.max(0, Number((st.ray.impactB * halfBoxPhys * toKpc).toFixed(3)));
+    const zoomKpc = Math.max(1e-6, Number((st.zoomHalfExtent * toKpc).toFixed(4)));
+    const activeIons = host.spectra
+      .getActiveSpectra()
+      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
+      .slice(0, 6)
+      .map((s) => s.ionId.split('_')[0]);
+    const ions = activeIons.length > 0 ? Array.from(new Set(activeIons)) : ['HI', 'MgII', 'OVI'];
+
+    return {
+      schema_version: '1.0',
+      app_version: APP_VERSION,
+      title: `${obj.name} (${obj.scale}) Session`,
+      author: '',
+      notes: `Captured from HaloSight v${APP_VERSION} in ${st.uiMode} mode.`,
+      created_utc: new Date().toISOString(),
+      ui_mode: st.uiMode,
+      theme: st.theme,
+      dataset: {
+        id: obj.id,
+        simulation_code: obj.suite,
+        halo_id: obj.name,
+        redshift: obj.redshift,
+      },
+      viewport: {
+        layer: st.activeField,
+        palette: st.transfer.colormap,
+        stretch: 'log',
+        azimuth_deg: Number(st.ray.azimuthDeg.toFixed(2)),
+        elevation_deg: Number((90 - st.ray.inclinationDeg).toFixed(2)),
+        zoom_kpc: zoomKpc,
+        adaptive_svo_enabled: host.isAdaptiveLodOpen(),
+      },
+      sightline: {
+        enabled: st.layers.sightline,
+        impact_kpc: impactKpc,
+        angle_deg: Number(st.ray.azimuthDeg.toFixed(2)),
+        ions,
+      },
+      active_lab: null,
+      tags: [
+        obj.scale.toLowerCase(),
+        obj.suite.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+      ].filter(Boolean),
+      fingerprint: '',
+    };
+  };
+
+  const applyProjectBundle = (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => {
+    if (!bundle || typeof bundle !== 'object') return;
+    const modeRaw = typeof bundle.ui_mode === 'string' ? bundle.ui_mode.trim().toLowerCase() : '';
+    if (modeRaw === 'explorer' || modeRaw === 'research') {
+      host.setUiMode(modeRaw, { silentToast: true });
+    }
+    const themeRaw = typeof bundle.theme === 'string' ? bundle.theme.trim().toLowerCase() : '';
+    if (themeRaw === 'dark' || themeRaw === 'light') {
+      store.patch({ theme: themeRaw as ThemeMode });
+    }
+
+    const dsId = typeof bundle.dataset?.id === 'string' ? bundle.dataset.id.trim() : '';
+    if (dsId) {
+      const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+      const targetObj =
+        allObjs.find((o) => o.id === dsId) ??
+        allObjs.find((o) => o.id.toLowerCase() === dsId.toLowerCase()) ??
+        allObjs.find((o) => o.rawId?.toLowerCase() === dsId.toLowerCase()) ??
+        null;
+      if (targetObj && targetObj.id !== store.get().activeObject.id) {
+        store.selectObject(targetObj);
+      }
+    }
+
+    if (typeof bundle.viewport?.layer === 'string') {
+      host.applyLayerFromParam(bundle.viewport.layer);
+    }
+    if (typeof bundle.viewport?.palette === 'string') {
+      host.applyPaletteFromParam(bundle.viewport.palette);
+    }
+
+    const objNow = store.get().activeObject;
+    const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * unitToKpcFactor(objNow.unit));
+    const { sightlineEnabled, rayPatch } = sanitizeProjectBundleRay(bundle, halfBoxKpc);
+    if (typeof sightlineEnabled === 'boolean') {
+      store.updateLayers({ sightline: sightlineEnabled });
+    }
+    if (Object.keys(rayPatch).length > 0) {
+      store.updateRay(rayPatch);
+    }
+
+    if (opts?.openLab && typeof bundle.active_lab?.lab_id === 'string' && bundle.active_lab.lab_id.trim()) {
+      const labId = bundle.active_lab.lab_id;
+      const presetId =
+        typeof bundle.active_lab.preset_id === 'string' ? bundle.active_lab.preset_id : undefined;
+      requestAnimationFrame(() => {
+        host.openLabByDeepLinkId(labId, presetId);
+      });
+    }
+  };
+
+  const captureCurrentWorkspaceSession = (): WorkspaceSessionBundleV1 => {
+    const st = store.get();
+    const s = settingsStore.get();
+    return captureWorkspaceSession({
+      appVersion: APP_VERSION,
+      activeObject: st.activeObject,
+      workspaceTab: workspaceRouter.getActive(),
+      layoutMode: st.layoutMode,
+      swapPanes: st.swapPanes,
+      theme: st.theme,
+      themePreference: s.themePreference,
+      accentTheme: s.accentTheme,
+      iconStyle: s.iconStyle,
+      brandLogo: s.brandLogo,
+      sightlineEnabled: st.layers.sightline,
+      ray: st.ray,
+      colormap: st.transfer.colormap,
+      activeField: st.activeField,
+      backendModeByToolkit: s.backendModeByToolkit,
+    });
+  };
+
+  const resolveSessionObject = (objectId: string): CosmicObject | null => {
+    const clean = objectId.trim();
+    if (!clean) return null;
+    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+    return (
+      allObjs.find((o) => o.id === clean) ??
+      allObjs.find((o) => o.id.toLowerCase() === clean.toLowerCase()) ??
+      allObjs.find((o) => o.rawId?.toLowerCase() === clean.toLowerCase()) ??
+      null
+    );
+  };
+
+  const applyCurrentWorkspaceSession = async (
+    session: WorkspaceSessionBundleV1,
+  ): Promise<WorkspaceSessionRestoreSummary> => {
+    if (!resolveSessionObject(session.object.id)) {
+      try {
+        await ensureFullCatalogLoaded();
+      } catch {
+        // Proceed with scale fallback if deferred catalog hydration fails.
+      }
+    }
+    return applyWorkspaceSession(session, {
+      resolveObject: resolveSessionObject,
+      selectObject: (obj) => {
+        if (obj.id !== store.get().activeObject.id) {
+          store.selectObject(obj);
+        }
+      },
+      setScale: (scale) => {
+        const st = store.get();
+        const fallbackObj = findFirstObjectForScale(scale, st.nativeSnapshots, CATALOG_OBJECTS);
+        if (fallbackObj) {
+          if (fallbackObj.id !== st.activeObject.id) {
+            store.selectObject(fallbackObj);
+          } else if (st.activeScale !== scale) {
+            store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+          }
+        } else {
+          store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+        }
+      },
+      setWorkspaceTab: (tab) => {
+        host.activateWorkspace(tab);
+      },
+      setLayoutMode: (layoutMode, swapPanes) => {
+        store.patch({
+          layoutMode,
+          ...(typeof swapPanes === 'boolean' ? { swapPanes } : {}),
+        });
+      },
+      setTheme: (theme, themePreference, accentTheme) => {
+        store.patch({ theme });
+        settingsStore.update({
+          theme,
+          themePreference: themePreference ?? theme,
+          ...(accentTheme !== undefined ? { accentTheme } : {}),
+        });
+      },
+      setIconAndLogoStyle: (iconStyle, brandLogo) => {
+        settingsStore.update({ iconStyle, brandLogo });
+      },
+      setSightline: (sightline) => {
+        store.updateLayers({ sightline: sightline.enabled });
+        store.updateRay({
+          impactB: sightline.impactB,
+          azimuthDeg: sightline.azimuthDeg,
+          inclinationDeg: sightline.inclinationDeg,
+        });
+      },
+      setColormap: (colormap, activeField) => {
+        if (activeField) {
+          host.applyLayerFromParam(activeField);
+        }
+        host.applyPaletteFromParam(colormap);
+      },
+      setBackendModeOverrides: (overrides) => {
+        settingsStore.update({ backendModeByToolkit: overrides });
+      },
+    });
+  };
+
+  return {
+    captureCurrentBundle,
+    applyProjectBundle,
+    captureWorkspaceSession: captureCurrentWorkspaceSession,
+    applyWorkspaceSession: applyCurrentWorkspaceSession,
+  };
+}
+
+export interface ExportContextHost {
+  spectra: SpectraPane;
+  viewport: Viewport3D;
+  split: SplitPane;
+  getActiveRightTab: (spectraEl: HTMLElement) => SpectraViewMode;
+  readAnalysisSessionState: (spectraEl: HTMLElement) => Record<string, unknown>;
+}
+
+export function buildExportContext(host: ExportContextHost): ExportContext {
+  const st = store.get();
+  const obj = st.activeObject;
+  const toKpc = unitToKpcFactor(obj.unit);
+  const halfBoxPhys = obj.boxSize * 0.5;
+  const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+  const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+  const activeTab = host.getActiveRightTab(host.spectra.el);
+
+  return {
+    scale: st.activeScale,
+    objectId: obj.id,
+    galaxyLabel: obj.name,
+    suite: obj.suite,
+    bKpc,
+    rVirKpc,
+    redshift: obj.redshift,
+    activeField: st.activeField,
+    activeTab,
+    theme: st.theme,
+    rUV: st.spectraControls.rUV,
+    snr: st.spectraControls.snr,
+    azimuthDeg: st.ray.azimuthDeg,
+    inclinationDeg: st.ray.inclinationDeg,
+    capture3dDataUrl: () => host.viewport.captureFrameDataUrl(5000),
+    captureRightCanvases: (themeOverride?: 'dark' | 'light') => {
+      const curTab = host.getActiveRightTab(host.spectra.el);
+      if (curTab === 'analysis') {
+        const rendered = host.spectra.renderAnalysisExportCanvas(themeOverride);
+        if (rendered && rendered.width > 0 && rendered.height > 0) {
+          return [rendered];
+        }
+        return Array.from(host.spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas')).filter(
+          (c) => !c.hidden && c.width > 0 && c.height > 0,
+        );
+      }
+      const rendered = host.spectra.renderExportCanvas(themeOverride);
+      if (rendered && rendered.width > 0 && rendered.height > 0) {
+        return [rendered];
+      }
+      const specCanvas = host.spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
+      if (specCanvas && !specCanvas.hidden && specCanvas.width > 0 && specCanvas.height > 0) {
+        return [specCanvas];
+      }
+      return [];
+    },
+    serializeSession: () => {
+      const cur = store.get();
+      const pinned = getPinnedRef();
+      return {
+        schema: 'cgs-session',
+        schemaVersion: 1,
+        scale: cur.activeScale,
+        objectId: cur.activeObject.id,
+        galaxyLabel: cur.activeObject.name,
+        suite: cur.activeObject.suite,
+        theme: cur.theme,
+        layoutMode: cur.layoutMode,
+        railCollapsed: cur.railCollapsed,
+        splitRatio: Number(host.split.getRatio().toFixed(4)),
+        activeTab: host.getActiveRightTab(host.spectra.el),
+        ray: { ...cur.ray },
+        selectedSightlineId: store.getSelectedSightlineId(),
+        customRayActive: store.isCustomRayActive(),
+        spectraControls: { ...cur.spectraControls },
+        layers: { ...cur.layers },
+        transfer: { ...cur.transfer },
+        activeField: cur.activeField,
+        renderMode: cur.renderMode,
+        activeEmissionLine: cur.activeEmissionLine,
+        favorites: readFavoriteIds(),
+        analysis: host.readAnalysisSessionState(host.spectra.el),
+        pinnedReference: pinned
+          ? {
+              id: pinned.id,
+              label: pinned.label,
+              suite: pinned.suite,
+              scale: pinned.scale,
+              bKpc: pinned.bKpc,
+              rayLabel: pinned.rayLabel,
+            }
+          : null,
+      };
+    },
+    getCatalogRows: () => host.spectra.getAnalysisCatalogExportRows(),
+  };
+}
