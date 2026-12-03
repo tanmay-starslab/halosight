@@ -400,10 +400,8 @@ function ensureWorkspaceBarStyles(): void {
 
 export function resolveEffectiveWorkspaceTab(
   active: WorkspaceId,
-  layoutMode: StudioState['layoutMode'],
+  _layoutMode?: StudioState['layoutMode'],
 ): WorkspaceId {
-  if (active === 'cgm' && layoutMode === 'spectra') return 'spectra';
-  if (active === 'spectra' && layoutMode !== 'spectra') return 'cgm';
   return active;
 }
 
@@ -418,7 +416,6 @@ export class WorkspaceBar {
   private readonly actions: WorkspaceBarActions;
   private unsubWs: (() => void) | null = null;
   private unsubPeers: (() => void) | null = null;
-  private unsubStore: (() => void) | null = null;
   private unbindRoving: (() => void) | null = null;
 
   constructor(actions: WorkspaceBarActions) {
@@ -428,11 +425,10 @@ export class WorkspaceBar {
     this.el.className = 'cgs-ws-nav';
     this.el.setAttribute('data-workspace-bar', 'true');
     this.render();
-    this.syncActive(workspaceRouter.getActive(), store.get().layoutMode);
+    this.syncActive(workspaceRouter.getActive());
     this.syncPeers(workspaceRouter.getPeerCount());
 
-    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws, store.get().layoutMode));
-    this.unsubStore = store.subscribe((st) => this.syncActive(workspaceRouter.getActive(), st.layoutMode));
+    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws));
     this.unsubPeers = workspaceRouter.onPeerCountChange((count) => this.syncPeers(count));
   }
 
@@ -503,11 +499,8 @@ export class WorkspaceBar {
     });
   }
 
-  private syncActive(
-    active: WorkspaceId,
-    layoutMode: StudioState['layoutMode'] = store.get().layoutMode,
-  ): void {
-    const effective = resolveEffectiveWorkspaceTab(active, layoutMode);
+  private syncActive(active: WorkspaceId): void {
+    const effective = resolveEffectiveWorkspaceTab(active);
     const activeBtn = this.tabEls.get(effective) ?? null;
     syncRovingTablistState(Array.from(this.tabEls.values()), (tab) => tab === activeBtn);
     this.positionIndicator(activeBtn);
@@ -538,7 +531,6 @@ export class WorkspaceBar {
 
   destroy(): void {
     this.unsubWs?.();
-    this.unsubStore?.();
     this.unsubPeers?.();
     this.unbindRoving?.();
   }
