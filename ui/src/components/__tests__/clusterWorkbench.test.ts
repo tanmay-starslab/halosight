@@ -368,7 +368,7 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
         JSON.stringify({
           slurm_available: true,
           binaries: { squeue: true, sinfo: true, sacct: true, sbatch: true, scancel: true },
-          hostname: 'sc029',
+          hostname: 'compute01',
           cpu_cores: 32,
           ram_total_mb: 320000,
           ram_available_mb: 250000,
