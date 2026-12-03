@@ -1,3 +1,4 @@
+import '../styles/notebook-console-drawer.css';
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';

@@ -1,3 +1,4 @@
+import '../styles/remote-compute-modal.css';
 import { API_BASE } from '../api/client';
 import { queuedJobLabel, validateRemoteResources } from '../lib/remoteQueue';
 import { settingsStore } from '../state/settingsStore';
