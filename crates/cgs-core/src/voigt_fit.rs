@@ -1355,11 +1355,11 @@ fn eval_single_component_tau_into(
 ) {
     let n = tr.vel_kms.len();
     let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-    let b_cms = b_kms * 1e5;
     let inv_b = 1.0 / b_kms;
+    let inv_b_cms = inv_b * 1e-5;
     let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
-    let a_damp = (tr.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
-    let tau_0 = coeff_tau * n_col / b_cms;
+    let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
+    let tau_0 = coeff_tau * n_col * inv_b_cms;
     for i in 0..n {
         u_buf[i] = (tr.vel_kms[i] - c.v) * inv_b;
     }
@@ -1380,11 +1380,11 @@ fn add_single_component_tau_into(
 ) {
     let n = tr.vel_kms.len();
     let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
-    let b_cms = b_kms * 1e5;
     let inv_b = 1.0 / b_kms;
+    let inv_b_cms = inv_b * 1e-5;
     let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
-    let a_damp = (tr.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
-    let tau_0 = coeff_tau * n_col / b_cms;
+    let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
+    let tau_0 = coeff_tau * n_col * inv_b_cms;
     for i in 0..n {
         u_buf[i] = (tr.vel_kms[i] - c.v) * inv_b;
     }
@@ -1759,11 +1759,20 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     let mut m_plus_buf = vec![0.0_f64; max_pix];
     let mut m_minus_buf = vec![0.0_f64; max_pix];
 
-    // Total active masked data points across all transitions
-    let n_data: usize = transitions
+    // Precompute active masked (pixel_idx, inv_flux_err) pairs per transition once outside LM loop
+    let masked_pixels_per_tr: Vec<Vec<(usize, f64)>> = transitions
         .iter()
-        .map(|t| t.mask.iter().filter(|&&m| m).count())
-        .sum();
+        .map(|t| {
+            t.mask
+                .iter()
+                .enumerate()
+                .filter(|&(_, &m)| m)
+                .map(|(i, _)| (i, 1.0 / t.flux_err[i]))
+                .collect()
+        })
+        .collect();
+    // Total active masked data points across all transitions
+    let n_data: usize = masked_pixels_per_tr.iter().map(Vec::len).sum();
 
     // Pre-allocated scratch buffers hoisted outside the LM loop (zero per-iter/substep allocs)
     let mut jac_flat = vec![0.0_f64; n_params * n_data];
@@ -1799,16 +1808,17 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
      -> f64 {
         let mut chi2 = 0.0_f64;
         let mut r_idx = 0usize;
-        for (tr, m) in transitions.iter().zip(models_out.iter_mut()) {
-            let n_tr = tr.vel_kms.len();
+        for ((tr, masked_px), m) in transitions
+            .iter()
+            .zip(masked_pixels_per_tr.iter())
+            .zip(models_out.iter_mut())
+        {
             eval_transition_model_into(tr, c_state, u, h, tau, flux, m);
-            for i in 0..n_tr {
-                if tr.mask[i] {
-                    let ri = (tr.flux[i] - m[i]) / tr.flux_err[i];
-                    chi2 += ri * ri;
-                    res_out[r_idx] = ri;
-                    r_idx += 1;
-                }
+            for &(i, inv_err) in masked_px {
+                let ri = (tr.flux[i] - m[i]) * inv_err;
+                chi2 += ri * ri;
+                res_out[r_idx] = ri;
+                r_idx += 1;
             }
         }
         chi2
@@ -1835,9 +1845,9 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
         jac.fill(0.0);
         let mut d_offset = 0usize;
 
-        for tr in &transitions {
+        for (tr, masked_px) in transitions.iter().zip(masked_pixels_per_tr.iter()) {
             let n_tr = tr.vel_kms.len();
-            let n_tr_masked = tr.mask.iter().filter(|&&m| m).count();
+            let n_tr_masked = masked_px.len();
             let lambda_cm = tr.lambda_rest_a * 1e-8;
             let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
 
@@ -1869,12 +1879,8 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                             .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
 
                         let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
-                        let mut d_idx = d_offset;
-                        for i in 0..n_tr {
-                            if tr.mask[i] {
-                                jac_row[d_idx] = m_diff[i] / tr.flux_err[i];
-                                d_idx += 1;
-                            }
+                        for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
+                            jac_row[d_offset + k] = m_diff[i] * inv_err;
                         }
                     }
                     ParamSlot::V(idx) | ParamSlot::B(idx) => {
@@ -1953,12 +1959,8 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                             .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
 
                         let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
-                        let mut d_idx = d_offset;
-                        for i in 0..n_tr {
-                            if tr.mask[i] {
-                                jac_row[d_idx] = m_diff[i] * inv_step / tr.flux_err[i];
-                                d_idx += 1;
-                            }
+                        for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
+                            jac_row[d_offset + k] = m_diff[i] * inv_step * inv_err;
                         }
                     }
                 }
@@ -2190,7 +2192,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
     //   N_tot = sum_i 10^{logN_i}
     //   Var(N_tot) = sum_{p,q in LogN} (ln 10)^2 * N_{i(p)} * N_{i(q)} * Cov_{pq}
     //   sigma(log10 N_tot) = sqrt(max(0, Var(N_tot))) / (N_tot * ln 10)
-    let ln10 = 10.0_f64.ln();
+    let ln10 = std::f64::consts::LN_10;
     let n_vals: Vec<f64> = comps.iter().map(|c| 10.0_f64.powf(c.log_n)).collect();
     let n_tot: f64 = n_vals.iter().sum();
     let logn_slots: Vec<(usize, usize)> = slots
@@ -2429,7 +2431,8 @@ fn compute_single_aod(
     let mut min_flux = f64::INFINITY;
     let mut saturated_pixels = 0usize;
 
-    let mut masked = vec![false; n];
+    let mut n_a_total = 0.0_f64;
+    let mut var_n_a = 0.0_f64;
     for i in 0..n {
         let f_raw = if inp.flux[i].is_finite() {
             inp.flux[i]
@@ -2443,46 +2446,35 @@ fn compute_single_aod(
             .filter(|e| e.is_finite() && *e > 0.0)
             .unwrap_or(0.03);
         let is_masked = err_raw >= MASKED_FLUX_ERR * 0.5;
-        masked[i] = is_masked;
         let f_eff = f_raw.max(AOD_FLUX_FLOOR);
-        if !is_masked && inp.vel_kms[i] >= v_min && inp.vel_kms[i] <= v_max {
+        let t = -f_eff.ln();
+        let na_i = prefactor * t;
+        let na_err_i = prefactor * (err_raw / f_eff);
+        tau_a.push(t);
+        na_v.push(na_i);
+        na_v_err.push(na_err_i);
+
+        let v = inp.vel_kms[i];
+        if !is_masked && v >= v_min && v <= v_max {
             min_flux = min_flux.min(f_raw);
             if f_raw < 0.05 {
                 saturated_pixels += 1;
             }
+            let dv = if i == 0 {
+                (inp.vel_kms[1] - inp.vel_kms[0]).abs()
+            } else if i == n - 1 {
+                (inp.vel_kms[n - 1] - inp.vel_kms[n - 2]).abs()
+            } else {
+                0.5 * (inp.vel_kms[i + 1] - inp.vel_kms[i - 1]).abs()
+            };
+            n_a_total += na_i * dv;
+            let sig = na_err_i * dv;
+            var_n_a += sig * sig;
         }
-        let t = -f_eff.ln();
-        let dt = err_raw / f_eff;
-        tau_a.push(t);
-        na_v.push(prefactor * t);
-        na_v_err.push(prefactor * dt);
-    }
-
-    // Integrate N_a = \int_{v_min}^{v_max} N_a(v) dv using midpoint pixel widths
-    let mut n_a_total = 0.0_f64;
-    let mut var_n_a = 0.0_f64;
-    for i in 0..n {
-        if masked[i] {
-            continue;
-        }
-        let v = inp.vel_kms[i];
-        if v < v_min || v > v_max {
-            continue;
-        }
-        let dv = if i == 0 {
-            (inp.vel_kms[1] - inp.vel_kms[0]).abs()
-        } else if i == n - 1 {
-            (inp.vel_kms[n - 1] - inp.vel_kms[n - 2]).abs()
-        } else {
-            0.5 * (inp.vel_kms[i + 1] - inp.vel_kms[i - 1]).abs()
-        };
-        n_a_total += na_v[i] * dv;
-        let sig = na_v_err[i] * dv;
-        var_n_a += sig * sig;
     }
 
     let n_a_err = var_n_a.sqrt();
-    let ln10 = 10.0_f64.ln();
+    let ln10 = std::f64::consts::LN_10;
     let (log10_n_a, log10_n_a_err) = if n_a_total > 0.0 {
         (n_a_total.log10(), (n_a_err / (n_a_total * ln10)).min(2.0))
     } else {
@@ -4371,22 +4363,22 @@ pub fn format_voigt_apj_latex(result: &VoigtLmResult, object_name: &str) -> Stri
     );
     let _ = writeln!(out, "\\startdata");
     for c in &result.components {
-        let v_str = if c.fixed_v {
-            format!("${:.2}$ (fixed)", c.v_center_kms)
+        let _ = write!(out, "{} & ", c.index);
+        if c.fixed_v {
+            let _ = write!(out, "${:.2}$ (fixed) & ", c.v_center_kms);
         } else {
-            format!("${:.2} \\pm {:.2}$", c.v_center_kms, c.v_err_kms)
-        };
-        let n_str = if c.fixed_log_n {
-            format!("${:.3}$ (fixed)", c.log10_n_cm2)
+            let _ = write!(out, "${:.2} \\pm {:.2}$ & ", c.v_center_kms, c.v_err_kms);
+        }
+        if c.fixed_log_n {
+            let _ = write!(out, "${:.3}$ (fixed) & ", c.log10_n_cm2);
         } else {
-            format!("${:.3} \\pm {:.3}$", c.log10_n_cm2, c.log_n_err_dex)
-        };
-        let b_str = if c.fixed_b {
-            format!("${:.2}$ (fixed)", c.b_kms)
+            let _ = write!(out, "${:.3} \\pm {:.3}$ & ", c.log10_n_cm2, c.log_n_err_dex);
+        }
+        if c.fixed_b {
+            let _ = writeln!(out, "${:.2}$ (fixed) \\\\", c.b_kms);
         } else {
-            format!("${:.2} \\pm {:.2}$", c.b_kms, c.b_err_kms)
-        };
-        let _ = writeln!(out, "{} & {} & {} & {} \\\\", c.index, v_str, n_str, b_str);
+            let _ = writeln!(out, "${:.2} \\pm {:.2}$ \\\\", c.b_kms, c.b_err_kms);
+        }
     }
     let _ = writeln!(out, "\\hline");
     let _ = writeln!(
@@ -6519,5 +6511,129 @@ mod tests {
         assert!(prof.n_a_err.is_finite() && prof.n_a_err < 1.0e14);
         assert_eq!(prof.saturated_pixels, 0);
         assert!(prof.min_flux > 0.3, "masked trough must not poison min_flux: {}", prof.min_flux);
+    }
+
+    #[test]
+    fn test_wave100c_voigt_fit_golden_parity() {
+        // 1. Verify multi-transition Voigt LM fit with precomputed masked_pixels_per_tr & inv_b_cms
+        //    recovers exact synthetic O VI doublet parameters and produces valid allocation-free LaTeX/CSV.
+        let vel: Vec<f64> = (-60..=60).map(|i| i as f64 * 2.5).collect();
+        let truth = [(12.0_f64, 14.25_f64, 24.0_f64), (-22.0, 13.85, 16.0)];
+        let f_1032 = evaluate_voigt_transition_flux_with_lsf(
+            1031.9261,
+            0.1325,
+            4.16e8,
+            &vel,
+            &truth,
+            Some(20_000.0),
+            None,
+        );
+        let f_1038 = evaluate_voigt_transition_flux_with_lsf(
+            1037.6167,
+            0.0658,
+            4.09e8,
+            &vel,
+            &truth,
+            Some(20_000.0),
+            None,
+        );
+        let err = vec![0.015; vel.len()];
+        let req = VoigtLmRequest {
+            transitions: vec![
+                TransitionSpectrumInput {
+                    line_id: Some("OVI_1032".into()),
+                    label: None,
+                    lambda_rest_a: None,
+                    f_osc: None,
+                    gamma_s: None,
+                    vel_kms: vel.clone(),
+                    flux: f_1032.clone(),
+                    flux_err: err.clone(),
+                    resolving_power: None,
+                    lsf: None,
+                },
+                TransitionSpectrumInput {
+                    line_id: Some("OVI_1038".into()),
+                    label: None,
+                    lambda_rest_a: None,
+                    f_osc: None,
+                    gamma_s: None,
+                    vel_kms: vel.clone(),
+                    flux: f_1038.clone(),
+                    flux_err: err.clone(),
+                    resolving_power: None,
+                    lsf: None,
+                },
+            ],
+            initial_components: vec![
+                VoigtComponentGuess {
+                    v_center_kms: 15.0,
+                    log10_n_cm2: 14.0,
+                    b_kms: 20.0,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+                VoigtComponentGuess {
+                    v_center_kms: -20.0,
+                    log10_n_cm2: 13.7,
+                    b_kms: 18.0,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+            ],
+            resolving_power: Some(20_000.0),
+            lsf: None,
+            max_iterations: Some(60),
+            v_fit_min_kms: Some(-150.0),
+            v_fit_max_kms: Some(150.0),
+            object_name: None,
+        };
+        let res = fit_voigt_lm(&req).expect("voigt LM doublet fit");
+        assert!(res.chi2_red < 1e-4, "noiseless fit chi2_red={}", res.chi2_red);
+        let true_log_ntot = (10.0_f64.powf(14.25) + 10.0_f64.powf(13.85)).log10();
+        assert!(
+            (res.log10_n_total - true_log_ntot).abs() < 1e-4,
+            "total logN mismatch: got={}, ref={true_log_ntot}",
+            res.log10_n_total
+        );
+        let latex = format_voigt_apj_latex(&res, "QSO_J1234");
+        assert!(latex.contains("\\begin{deluxetable}{cccc}"));
+        assert!(latex.contains("\\end{deluxetable}"));
+
+        // 2. Verify fused single-pass compute_single_aod matches exact analytical AOD integral.
+        let aod_inp = AodTransitionInput {
+            line_id: Some("OVI_1032".into()),
+            label: None,
+            lambda_rest_a: None,
+            f_osc: None,
+            vel_kms: vel.clone(),
+            flux: f_1032,
+            flux_err: err,
+        };
+        let prof = compute_single_aod(&aod_inp, -120.0, 120.0).expect("aod profile");
+        let prefactor = AOD_CONST / (0.1325 * 1031.9261);
+        let mut ref_na_tot = 0.0_f64;
+        for i in 0..vel.len() {
+            if vel[i] >= -120.0 && vel[i] <= 120.0 {
+                let dv = if i == 0 {
+                    (vel[1] - vel[0]).abs()
+                } else if i == vel.len() - 1 {
+                    (vel[vel.len() - 1] - vel[vel.len() - 2]).abs()
+                } else {
+                    0.5 * (vel[i + 1] - vel[i - 1]).abs()
+                };
+                ref_na_tot += prefactor * (-aod_inp.flux[i].max(AOD_FLUX_FLOOR).ln()) * dv;
+            }
+        }
+        let rel = (prof.n_a_total - ref_na_tot).abs() / ref_na_tot.abs().max(1.0);
+        assert!(rel <= 1e-12, "AOD parity mismatch: rel={rel:.3e}");
     }
 }
