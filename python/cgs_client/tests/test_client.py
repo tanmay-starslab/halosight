@@ -1139,3 +1139,41 @@ def test_toolkits_31_40_sdk_run_aliases_and_voigtfit_kwargs() -> None:
             "line_tags": ["HI_1215", "CIV_1548"],
         },
     )
+
+
+def test_phase_abc_sdk_status_and_orchestrator_methods() -> None:
+    c = CgsClient("http://127.0.0.1:8790")
+    calls: list[tuple[str, str, Any, Any]] = []
+
+    def fake_request(method: str, path: str, body: Any = None, query: Any = None) -> Any:
+        calls.append((method, path, body, query))
+        return {"ok": True, "path": path, "query": query}
+
+    with mock.patch.object(c, "_request_json", side_effect=fake_request):
+        assert c.backends_status()["path"] == "/api/backends/status"
+        assert c.backends_status(refresh=True)["query"] == {"refresh": "true"}
+        assert c.cluster_status()["path"] == "/api/cluster/status"
+        assert c.orchestrator_templates()["path"] == "/api/orchestrator/templates"
+        assert c.yt_workbench_status()["path"] == "/api/yt-workbench/status"
+        assert c.yt_workbench_status(refresh=True)["query"] == {"refresh": 1}
+        assert c.upstream_spec_status()["path"] == "/api/upstream-spec/status"
+        assert c.upstream_spec_status(refresh=True)["query"] == {"refresh": "true"}
+        assert c.upstream_rt_status()["path"] == "/api/upstream-rt/status"
+        assert c.upstream_rt_status(refresh=True)["query"] == {"refresh": "true"}
+        assert c.upstream_dynamics_status()["path"] == "/api/upstream-dynamics/status"
+        assert c.upstream_sed_status()["path"] == "/api/upstream-sed/status"
+
+    assert calls == [
+        ("GET", "/api/backends/status", None, None),
+        ("GET", "/api/backends/status", None, {"refresh": "true"}),
+        ("GET", "/api/cluster/status", None, None),
+        ("GET", "/api/orchestrator/templates", None, None),
+        ("GET", "/api/yt-workbench/status", None, None),
+        ("GET", "/api/yt-workbench/status", None, {"refresh": 1}),
+        ("GET", "/api/upstream-spec/status", None, None),
+        ("GET", "/api/upstream-spec/status", None, {"refresh": "true"}),
+        ("GET", "/api/upstream-rt/status", None, None),
+        ("GET", "/api/upstream-rt/status", None, {"refresh": "true"}),
+        ("GET", "/api/upstream-dynamics/status", None, None),
+        ("GET", "/api/upstream-sed/status", None, None),
+    ]

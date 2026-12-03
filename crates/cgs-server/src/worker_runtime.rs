@@ -799,30 +799,75 @@ impl WorkerRuntimeState {
     /// List all worker records (newest first) with aggregate status counters.
     pub fn list_workers(&self) -> WorkerListResponse {
         let now_ms = unix_now_ms();
-        let mut workers = Vec::new();
         let (mut running, mut stalled, mut idle, mut completed, mut failed, mut killed) =
             (0, 0, 0, 0, 0, 0);
 
-        if let (Ok(mut slots), Ok(order)) = (self.inner.slots.write(), self.inner.order.read()) {
-            for id in order.iter().rev() {
-                if let Some(slot) = slots.get_mut(id) {
-                    if slot.status == WorkerStatus::Running
+        // Fast path: acquire shared read locks first (canonical lock order: slots -> order).
+        // Only upgrade to an exclusive write lock if at least one Running worker just crossed
+        // its stall threshold.
+        let fast_result = if let (Ok(slots), Ok(order)) =
+            (self.inner.slots.read(), self.inner.order.read())
+        {
+            let needs_stall_transition = order.iter().any(|id| {
+                slots.get(id).is_some_and(|slot| {
+                    slot.status == WorkerStatus::Running
                         && now_ms.saturating_sub(slot.heartbeat_ms) >= slot.stall_threshold_ms
-                    {
-                        slot.status = WorkerStatus::Stalled;
+                })
+            });
+            if !needs_stall_transition {
+                let mut workers = Vec::with_capacity(order.len());
+                for id in order.iter().rev() {
+                    if let Some(slot) = slots.get(id) {
+                        match slot.status {
+                            WorkerStatus::Running => running += 1,
+                            WorkerStatus::Stalled => stalled += 1,
+                            WorkerStatus::Idle => idle += 1,
+                            WorkerStatus::Completed => completed += 1,
+                            WorkerStatus::Failed => failed += 1,
+                            WorkerStatus::Killed => killed += 1,
+                        }
+                        workers.push(slot.to_record(now_ms));
                     }
-                    match slot.status {
-                        WorkerStatus::Running => running += 1,
-                        WorkerStatus::Stalled => stalled += 1,
-                        WorkerStatus::Idle => idle += 1,
-                        WorkerStatus::Completed => completed += 1,
-                        WorkerStatus::Failed => failed += 1,
-                        WorkerStatus::Killed => killed += 1,
-                    }
-                    workers.push(slot.to_record(now_ms));
                 }
+                Some(workers)
+            } else {
+                None
             }
-        }
+        } else {
+            Some(Vec::new())
+        };
+
+        let workers = match fast_result {
+            Some(w) => w,
+            None => {
+                let mut workers = Vec::new();
+                if let (Ok(mut slots), Ok(order)) =
+                    (self.inner.slots.write(), self.inner.order.read())
+                {
+                    workers.reserve(order.len());
+                    for id in order.iter().rev() {
+                        if let Some(slot) = slots.get_mut(id) {
+                            if slot.status == WorkerStatus::Running
+                                && now_ms.saturating_sub(slot.heartbeat_ms)
+                                    >= slot.stall_threshold_ms
+                            {
+                                slot.status = WorkerStatus::Stalled;
+                            }
+                            match slot.status {
+                                WorkerStatus::Running => running += 1,
+                                WorkerStatus::Stalled => stalled += 1,
+                                WorkerStatus::Idle => idle += 1,
+                                WorkerStatus::Completed => completed += 1,
+                                WorkerStatus::Failed => failed += 1,
+                                WorkerStatus::Killed => killed += 1,
+                            }
+                            workers.push(slot.to_record(now_ms));
+                        }
+                    }
+                }
+                workers
+            }
+        };
 
         let total = workers.len();
         WorkerListResponse {
@@ -841,6 +886,16 @@ impl WorkerRuntimeState {
     /// Inspect a single worker record by ID.
     pub fn get_worker(&self, id: &str) -> Option<WorkerRecord> {
         let now_ms = unix_now_ms();
+        // Fast path: shared read lock when worker does not need a Running -> Stalled transition.
+        {
+            let slots = self.inner.slots.read().ok()?;
+            let slot = slots.get(id)?;
+            if !(slot.status == WorkerStatus::Running
+                && now_ms.saturating_sub(slot.heartbeat_ms) >= slot.stall_threshold_ms)
+            {
+                return Some(slot.to_record(now_ms));
+            }
+        }
         let mut slots = self.inner.slots.write().ok()?;
         let slot = slots.get_mut(id)?;
         if slot.status == WorkerStatus::Running
@@ -958,16 +1013,28 @@ impl WorkerRuntimeState {
     /// Cleanly terminate a worker's process group and mark it as `killed`.
     pub fn kill_worker(&self, id: &str) -> Result<WorkerRecord, (StatusCode, String)> {
         let now_ms = unix_now_ms();
-        let mut slots = self
-            .inner
-            .slots
-            .write()
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Worker lock poisoned".into()))?;
-        let Some(slot) = slots.get_mut(id) else {
-            return Err((StatusCode::NOT_FOUND, format!("Worker '{id}' not found")));
+        let (live_opt, record) = {
+            let mut slots = self
+                .inner
+                .slots
+                .write()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Worker lock poisoned".into()))?;
+            let Some(slot) = slots.get_mut(id) else {
+                return Err((StatusCode::NOT_FOUND, format!("Worker '{id}' not found")));
+            };
+
+            let live_opt = slot.live.take();
+            if !slot.status.is_terminal() {
+                slot.status = WorkerStatus::Killed;
+                slot.finished_at_ms = Some(now_ms);
+                slot.heartbeat_ms = now_ms;
+                slot.error = Some("Terminated by supervisor".to_string());
+            }
+            (live_opt, slot.to_record(now_ms))
         };
 
-        if let Some(live) = slot.live.take() {
+        // Signal and terminate the process group outside the exclusive slots write lock.
+        if let Some(live) = live_opt {
             live.kill_requested.store(true, Ordering::SeqCst);
             live.kill_notify.notify_waiters();
             if let Some(pid) = live.pid {
@@ -975,14 +1042,7 @@ impl WorkerRuntimeState {
             }
         }
 
-        if !slot.status.is_terminal() {
-            slot.status = WorkerStatus::Killed;
-            slot.finished_at_ms = Some(now_ms);
-            slot.heartbeat_ms = now_ms;
-            slot.error = Some("Terminated by supervisor".to_string());
-        }
-
-        Ok(slot.to_record(now_ms))
+        Ok(record)
     }
 
     /// Run watchdog stall detection across all workers.
@@ -1001,34 +1061,76 @@ impl WorkerRuntimeState {
         let mut killed = 0usize;
         let mut stalled_workers = Vec::new();
 
-        if let Ok(mut slots) = self.inner.slots.write() {
-            for slot in slots.values_mut() {
-                total += 1;
+        // Fast path: shared read lock when no active worker needs a stall transition.
+        let handled_readonly = if let Ok(slots) = self.inner.slots.read() {
+            let needs_transition = slots.values().any(|slot| {
                 let effective_threshold = override_threshold_ms
                     .map(clamp_stall_threshold)
                     .unwrap_or(slot.stall_threshold_ms);
-                if slot.status.is_active()
+                slot.status.is_active()
+                    && slot.status != WorkerStatus::Stalled
                     && now_ms.saturating_sub(slot.heartbeat_ms) >= effective_threshold
-                {
-                    slot.status = WorkerStatus::Stalled;
-                }
-                match slot.status {
-                    WorkerStatus::Running => running += 1,
-                    WorkerStatus::Stalled => {
-                        stalled += 1;
-                        stalled_workers.push(StalledWorkerSummary {
-                            id: slot.id.clone(),
-                            name: slot.name.clone(),
-                            role: slot.role.clone(),
-                            kind: slot.kind,
-                            heartbeat_ms: slot.heartbeat_ms,
-                            heartbeat_age_ms: now_ms.saturating_sub(slot.heartbeat_ms),
-                        });
+            });
+            if !needs_transition {
+                for slot in slots.values() {
+                    total += 1;
+                    match slot.status {
+                        WorkerStatus::Running => running += 1,
+                        WorkerStatus::Stalled => {
+                            stalled += 1;
+                            stalled_workers.push(StalledWorkerSummary {
+                                id: slot.id.clone(),
+                                name: slot.name.clone(),
+                                role: slot.role.clone(),
+                                kind: slot.kind,
+                                heartbeat_ms: slot.heartbeat_ms,
+                                heartbeat_age_ms: now_ms.saturating_sub(slot.heartbeat_ms),
+                            });
+                        }
+                        WorkerStatus::Idle => idle += 1,
+                        WorkerStatus::Completed => completed += 1,
+                        WorkerStatus::Failed => failed += 1,
+                        WorkerStatus::Killed => killed += 1,
                     }
-                    WorkerStatus::Idle => idle += 1,
-                    WorkerStatus::Completed => completed += 1,
-                    WorkerStatus::Failed => failed += 1,
-                    WorkerStatus::Killed => killed += 1,
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+
+        if !handled_readonly {
+            if let Ok(mut slots) = self.inner.slots.write() {
+                for slot in slots.values_mut() {
+                    total += 1;
+                    let effective_threshold = override_threshold_ms
+                        .map(clamp_stall_threshold)
+                        .unwrap_or(slot.stall_threshold_ms);
+                    if slot.status.is_active()
+                        && now_ms.saturating_sub(slot.heartbeat_ms) >= effective_threshold
+                    {
+                        slot.status = WorkerStatus::Stalled;
+                    }
+                    match slot.status {
+                        WorkerStatus::Running => running += 1,
+                        WorkerStatus::Stalled => {
+                            stalled += 1;
+                            stalled_workers.push(StalledWorkerSummary {
+                                id: slot.id.clone(),
+                                name: slot.name.clone(),
+                                role: slot.role.clone(),
+                                kind: slot.kind,
+                                heartbeat_ms: slot.heartbeat_ms,
+                                heartbeat_age_ms: now_ms.saturating_sub(slot.heartbeat_ms),
+                            });
+                        }
+                        WorkerStatus::Idle => idle += 1,
+                        WorkerStatus::Completed => completed += 1,
+                        WorkerStatus::Failed => failed += 1,
+                        WorkerStatus::Killed => killed += 1,
+                    }
                 }
             }
         }
@@ -3110,5 +3212,62 @@ mod tests {
             extract_submitted_slurm_job_id("sbatch: error: invalid partition"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_readonly_fast_path_and_stall_transition_parity() {
+        let (rt, dir) = make_test_runtime();
+        let script = dir.join("fast_path_sleep.py");
+        std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "fast-path-worker".into(),
+                role: "perf-test".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: vec![],
+                start_idle: false,
+                timeout_secs: Some(30),
+                stall_threshold_ms: Some(60_000),
+            })
+            .await
+            .unwrap();
+
+        // 1. Read-lock fast path for list_workers, get_worker, and evaluate_health
+        let listed = rt.list_workers();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.running, 1);
+        assert_eq!(listed.stalled, 0);
+
+        let fetched = rt.get_worker(&rec.id).unwrap();
+        assert_eq!(fetched.id, rec.id);
+        assert_eq!(fetched.status, WorkerStatus::Running);
+
+        let health = rt.evaluate_health(None);
+        assert!(health.ok);
+        assert_eq!(health.total, 1);
+        assert_eq!(health.running, 1);
+        assert_eq!(health.stalled, 0);
+
+        // 2. Write-lock slow path when heartbeat ages past stall_threshold_ms
+        assert!(rt.set_worker_heartbeat_for_test(&rec.id, 1));
+        let health_stalled = rt.evaluate_health(Some(500));
+        assert!(!health_stalled.ok);
+        assert_eq!(health_stalled.stalled, 1);
+        assert_eq!(health_stalled.stalled_workers.len(), 1);
+        assert_eq!(health_stalled.stalled_workers[0].id, rec.id);
+
+        // 3. Subsequent list_workers / get_worker observe Stalled via read-lock fast path
+        let listed_after = rt.list_workers();
+        assert_eq!(listed_after.stalled, 1);
+        let fetched_after = rt.get_worker(&rec.id).unwrap();
+        assert_eq!(fetched_after.status, WorkerStatus::Stalled);
+
+        // 4. Cleanly terminate worker outside slots write lock
+        let killed = rt.kill_worker(&rec.id).unwrap();
+        assert_eq!(killed.status, WorkerStatus::Killed);
     }
 }
