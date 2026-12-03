@@ -158,6 +158,7 @@ const VALID_ACCENT_THEMES: ReadonlySet<string> = new Set<AccentThemeId>([
   'graphite',
 ]);
 const VALID_ICON_STYLES: ReadonlySet<string> = new Set<IconStyleId>([
+  'monochrome-integrated',
   'liquid-crystal',
   'obsidian-titanium',
   'tactile-3d',
