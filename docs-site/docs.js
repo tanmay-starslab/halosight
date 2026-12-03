@@ -209,6 +209,14 @@
   const searchInput = document.getElementById('docs-search');
   const resultsEl = document.getElementById('search-results');
 
+  function normalizeSearchText(str) {
+    return (str || '')
+      .toLowerCase()
+      .replace(/[-_./]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   function buildSearchIndex() {
     const entries = [];
     const sections = document.querySelectorAll('section.doc-section[id]');
@@ -225,13 +233,15 @@
         .replace(/\s+/g, ' ')
         .trim();
 
+      const combined = `${secTitle} ${keywords} ${directText}`;
       entries.push({
         id: sec.id,
         title: secTitle,
         section: secTitle,
         keywords: keywords.toLowerCase(),
         text: directText,
-        textLower: `${secTitle} ${keywords} ${directText}`.toLowerCase(),
+        textLower: combined.toLowerCase(),
+        textNormalized: normalizeSearchText(combined),
       });
 
       // Index each subsection h3[id]
@@ -246,13 +256,15 @@
         const subTitle = h3.textContent.trim();
         const subKeywords = `${keywords} ${h3.getAttribute('data-keywords') || ''}`.trim();
         const subText = chunks.join(' ').replace(/\s+/g, ' ').trim();
+        const subCombined = `${subTitle} ${secTitle} ${subKeywords} ${subText}`;
         entries.push({
           id: h3.id,
           title: subTitle,
           section: secTitle,
           keywords: subKeywords.toLowerCase(),
           text: subText,
-          textLower: `${subTitle} ${secTitle} ${subKeywords} ${subText}`.toLowerCase(),
+          textLower: subCombined.toLowerCase(),
+          textNormalized: normalizeSearchText(subCombined),
         });
       });
     });
@@ -268,7 +280,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function highlightTerms(text, terms) {
@@ -296,7 +309,7 @@
     const raw = text.slice(start, start + 150).trim();
     const prefix = start > 0 ? '...' : '';
     const suffix = start + 150 < text.length ? '...' : '';
-    return highlightTerms(`${prefix}${raw}${suffix}`, terms);
+    return `${prefix}${highlightTerms(raw, terms)}${suffix}`;
   }
 
   function searchEntries(rawQuery, entries) {
@@ -307,14 +320,23 @@
     const scored = [];
 
     for (const entry of entries) {
-      const allMatch = terms.every((t) => entry.textLower.includes(t));
+      const normText = entry.textNormalized || normalizeSearchText(entry.textLower);
+      const allMatch = terms.every((t) => {
+        if (entry.textLower.includes(t)) return true;
+        const normTerm = normalizeSearchText(t);
+        return normTerm ? normText.includes(normTerm) : false;
+      });
       if (!allMatch) continue;
       let score = 0;
       const titleLower = entry.title.toLowerCase();
+      const titleNorm = normalizeSearchText(titleLower);
       for (const t of terms) {
-        if (titleLower === t) score += 40;
-        else if (titleLower.includes(t)) score += 20;
-        if (entry.keywords.includes(t)) score += 10;
+        const normTerm = normalizeSearchText(t);
+        if (titleLower === t || (normTerm && titleNorm === normTerm)) score += 40;
+        else if (titleLower.includes(t) || (normTerm && titleNorm.includes(normTerm))) score += 20;
+        if (entry.keywords.includes(t) || (normTerm && normalizeSearchText(entry.keywords).includes(normTerm))) {
+          score += 10;
+        }
         score += 2;
       }
       scored.push({ entry, score });
@@ -471,7 +493,9 @@
 
   window.HaloSightDocsSearch = {
     buildSearchIndex,
+    normalizeSearchText,
     searchEntries,
+    search: (query) => searchEntries(query, searchIndex),
     getIndex: () => searchIndex,
   };
 })();

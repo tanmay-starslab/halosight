@@ -17,6 +17,15 @@ import {
   type RenderGlassIconName,
 } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import {
+  applyTransferFunction2DPresetToState,
+  isTransferFunction2DPresetId,
+  listTransferFunction2DPresets,
+  type TransferFunction2DConfig,
+  type TransferFunction2DLut,
+  type TransferFunction2DPresetId,
+  type TransferFunction2DPresetSummary,
+} from '../lib/transferFunction2d';
 
 export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
 
@@ -101,7 +110,25 @@ export interface RenderStudioVolumeState {
   quality: RaymarchQuality;
   isoEnabled: boolean;
   isoThreshold: number;
+  transferFunction2dPreset: TransferFunction2DPresetId | null;
 }
+
+export interface RenderStudioTransferFunction2DPayload {
+  enabled: boolean;
+  presetId: TransferFunction2DPresetId | null;
+  config: TransferFunction2DConfig | null;
+  lut: TransferFunction2DLut | null;
+}
+
+export const DRISHTI_2D_TF_PRESETS: ReadonlyArray<TransferFunction2DPresetSummary> =
+  listTransferFunction2DPresets();
+
+const DRISHTI_2D_TF_TAGS: Record<TransferFunction2DPresetId, string> = {
+  'filament-shock-boundaries': 'Shocks',
+  'multi-phase-core-halo': 'Phases',
+  'optically-thin-emission': 'Emission',
+  'iso-surface-shells': 'Shells',
+};
 
 export interface RenderStudioStarsState {
   starsVisible: boolean;
@@ -190,6 +217,7 @@ export interface RenderStudioHost {
   applyStudioPostFx(postfx: RenderStudioPostFxState): void;
   applyStudioClip(clip: RenderStudioClipState): void;
   applySplatRenderMode?(config: SplatRenderModeConfig): void;
+  applyStudioTransferFunction2D?(payload: RenderStudioTransferFunction2DPayload): void;
   onRenderStudioOpenChange?(open: boolean): void;
 }
 
@@ -447,6 +475,7 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       quality: 'balanced',
       isoEnabled: false,
       isoThreshold: 0.45,
+      transferFunction2dPreset: null,
     },
     stars: {
       starsVisible: true,
@@ -537,6 +566,11 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (v.quality === 'draft' || v.quality === 'balanced' || v.quality === 'ultra') base.volume.quality = v.quality;
     if (typeof v.isoEnabled === 'boolean') base.volume.isoEnabled = v.isoEnabled;
     base.volume.isoThreshold = clamp(Number(v.isoThreshold ?? base.volume.isoThreshold), 0.05, 0.95);
+    if (v.transferFunction2dPreset === null) {
+      base.volume.transferFunction2dPreset = null;
+    } else if (isTransferFunction2DPresetId(v.transferFunction2dPreset)) {
+      base.volume.transferFunction2dPreset = v.transferFunction2dPreset;
+    }
   }
   if (obj.stars && typeof obj.stars === 'object') {
     const s = obj.stars as Record<string, unknown>;
@@ -1602,6 +1636,25 @@ function ensureRenderStudioStyles(): void {
   white-space: normal;
   line-height: 1.2;
 }
+/* Drishti 2D Value-vs-Gradient Transfer Function Presets (Wave 93A) */
+.cgs-rs-tf2d-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cgs-rs-tf2d-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #b4b4be;
+  padding: 2px 2px 0;
+}
+[data-theme="light"] .cgs-rs-tf2d-meta {
+  color: #52525b;
+}
 @media (prefers-reduced-motion: reduce) {
   .cgs-rs-toggle,
   .cgs-rs-panel,
@@ -1628,6 +1681,8 @@ export class RenderStudioPanel {
   private state: RenderStudioState;
   private activeTab: RenderStudioTabId = 'volume';
   private activePresetId: string | null = null;
+  private activeTf2dConfig: TransferFunction2DConfig | null = null;
+  private activeTf2dLut: TransferFunction2DLut | null = null;
   private open = false;
   private starredPresets: StarredPresetRecord[] = [];
 
@@ -1644,6 +1699,8 @@ export class RenderStudioPanel {
   private tfMaxHandleEl: HTMLButtonElement | null = null;
   private tfMinReadoutEl: HTMLElement | null = null;
   private tfMaxReadoutEl: HTMLElement | null = null;
+  private tf2dMetaEl: HTMLElement | null = null;
+  private tf2dClearBtn: HTMLButtonElement | null = null;
   private tfHistogramBins: number[] = RenderStudioPanel.buildDefaultHistogramBins();
 
   private static readonly TF_DOMAIN_MIN = -6.0;
@@ -1828,9 +1885,64 @@ export class RenderStudioPanel {
       sanitized.camera.autoOrbit = true;
     }
     this.state = sanitized;
+    this.refreshActiveTf2dCache();
     this.syncControlsFromState();
     this.emitAll(Boolean(this.state.camera.bookmark));
     this.emitSplatRenderMode();
+    this.emitTransferFunction2D();
+  }
+
+  applyTransferFunction2DPreset(presetId: TransferFunction2DPresetId | null): TransferFunction2DLut | null {
+    if (presetId === null) {
+      this.state.volume.transferFunction2dPreset = null;
+      this.activeTf2dConfig = null;
+      this.activeTf2dLut = null;
+      this.syncTf2dDom();
+      this.emitRenderStudio();
+      this.emitTransferFunction2D();
+      return null;
+    }
+    if (!isTransferFunction2DPresetId(presetId)) {
+      return null;
+    }
+    // Non-mutating Drishti 2D TF application: never touches overlays, clip planes, or active auto-orbit.
+    const applied = applyTransferFunction2DPresetToState(
+      this.state as unknown as Record<string, unknown>,
+      presetId,
+    );
+    this.state.volume.transferFunction2dPreset = presetId;
+    this.activeTf2dConfig = applied.config;
+    this.activeTf2dLut = applied.lut;
+    this.syncTf2dDom();
+    this.emitRenderStudio();
+    this.emitTransferFunction2D();
+    return applied.lut;
+  }
+
+  getActiveTransferFunction2D(): RenderStudioTransferFunction2DPayload {
+    const presetId = this.state.volume.transferFunction2dPreset;
+    const enabled = Boolean(presetId && this.activeTf2dConfig && this.activeTf2dLut);
+    return {
+      enabled,
+      presetId: enabled ? presetId : null,
+      config: enabled ? this.activeTf2dConfig : null,
+      lut: enabled ? this.activeTf2dLut : null,
+    };
+  }
+
+  private refreshActiveTf2dCache(): void {
+    const presetId = this.state.volume.transferFunction2dPreset;
+    if (presetId && isTransferFunction2DPresetId(presetId)) {
+      const applied = applyTransferFunction2DPresetToState(
+        this.state as unknown as Record<string, unknown>,
+        presetId,
+      );
+      this.activeTf2dConfig = applied.config;
+      this.activeTf2dLut = applied.lut;
+    } else {
+      this.activeTf2dConfig = null;
+      this.activeTf2dLut = null;
+    }
   }
 
   applyProPreset(presetId: string): boolean {
@@ -1897,9 +2009,12 @@ export class RenderStudioPanel {
     this.activePresetId = null;
     this.state = createDefaultRenderStudioState();
     this.state.camera.autoOrbit = wasOrbiting;
+    this.activeTf2dConfig = null;
+    this.activeTf2dLut = null;
     this.syncControlsFromState();
     this.emitAll();
     this.emitSplatRenderMode();
+    this.emitTransferFunction2D();
     this.host.applyStudioCamera({ ...this.state.camera, reset: true, explicitOrbit: false });
   }
 
@@ -1930,6 +2045,10 @@ export class RenderStudioPanel {
 
   private emitClip(): void {
     this.host.applyStudioClip({ ...this.state.clip });
+  }
+
+  private emitTransferFunction2D(): void {
+    this.host.applyStudioTransferFunction2D?.(this.getActiveTransferFunction2D());
   }
 
   private emitAll(applyBookmark = false): void {
@@ -2729,7 +2848,56 @@ export class RenderStudioPanel {
       }),
     );
 
-    pane.append(engineSec, transferSec, cmapSec, modeSec);
+    const tf2dSec = document.createElement('div');
+    tf2dSec.className = 'cgs-rs-section';
+    tf2dSec.setAttribute('data-rs-tf2d-section', '');
+    const tf2dHead = document.createElement('div');
+    tf2dHead.className = 'cgs-rs-sec-head';
+    tf2dHead.innerHTML = '<span>2D Gradient Transfer</span>';
+
+    const tf2dClearBtn = document.createElement('button');
+    tf2dClearBtn.type = 'button';
+    tf2dClearBtn.className = 'cgs-rs-btn-sm';
+    tf2dClearBtn.textContent = '1D Off';
+    tf2dClearBtn.setAttribute('data-rs-tf2d-clear', '');
+    tf2dClearBtn.setAttribute(
+      'data-tooltip',
+      'Disable 2D gradient transfer shading and return to standard 1D transfer curve',
+    );
+    tf2dClearBtn.addEventListener('click', () => {
+      this.applyTransferFunction2DPreset(null);
+    });
+    this.tf2dClearBtn = tf2dClearBtn;
+    tf2dHead.appendChild(tf2dClearBtn);
+    tf2dSec.appendChild(tf2dHead);
+
+    const tf2dList = document.createElement('div');
+    tf2dList.className = 'cgs-rs-tf2d-list';
+    tf2dList.setAttribute('role', 'group');
+    tf2dList.setAttribute('aria-label', 'Drishti 2D gradient transfer function presets');
+    for (const preset of DRISHTI_2D_TF_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-preset-card';
+      btn.setAttribute('data-rs-tf2d-preset', preset.id);
+      btn.setAttribute('data-tooltip', preset.description);
+      btn.setAttribute('aria-pressed', 'false');
+      const tag = DRISHTI_2D_TF_TAGS[preset.id];
+      btn.innerHTML = `<span>${preset.name}</span><span class="cgs-rs-preset-tag">${tag}</span>`;
+      btn.addEventListener('click', () => {
+        this.applyTransferFunction2DPreset(preset.id);
+      });
+      tf2dList.appendChild(btn);
+    }
+
+    const tf2dMeta = document.createElement('div');
+    tf2dMeta.className = 'cgs-rs-tf2d-meta';
+    tf2dMeta.setAttribute('data-rs-tf2d-meta', '');
+    this.tf2dMetaEl = tf2dMeta;
+
+    tf2dSec.append(tf2dList, tf2dMeta);
+
+    pane.append(engineSec, transferSec, tf2dSec, cmapSec, modeSec);
     return pane;
   }
 
@@ -3444,6 +3612,28 @@ export class RenderStudioPanel {
     }
   }
 
+  private syncTf2dDom(): void {
+    const activeId = this.state.volume.transferFunction2dPreset;
+    this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-tf2d-preset]').forEach((btn) => {
+      const act = btn.getAttribute('data-rs-tf2d-preset') === activeId;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+    if (this.tf2dClearBtn) {
+      this.tf2dClearBtn.disabled = activeId === null;
+      this.tf2dClearBtn.setAttribute('aria-pressed', String(activeId === null));
+    }
+    if (this.tf2dMetaEl) {
+      if (this.activeTf2dConfig && this.activeTf2dLut) {
+        const grad = this.activeTf2dConfig.shading.gradientEmphasis.toFixed(2);
+        const dims = `${this.activeTf2dLut.valueBins}x${this.activeTf2dLut.gradientBins}`;
+        this.tf2dMetaEl.innerHTML = `<span>Grad ${grad}x</span><span>LUT ${dims}</span>`;
+      } else {
+        this.tf2dMetaEl.innerHTML = '<span>Mode 1D curve</span><span>2D LUT off</span>';
+      }
+    }
+  }
+
   private syncControlsFromState(): void {
     const { volume, stars, camera, postfx, overlays } = this.state;
 
@@ -3456,6 +3646,7 @@ export class RenderStudioPanel {
     this.setSliderDom('vol-floor', volume.densityFloor, (v) => v.toFixed(1));
     this.setSliderDom('vol-ceil', volume.densityCeiling, (v) => v.toFixed(1));
     this.syncTfHistogramDom();
+    this.syncTf2dDom();
     this.syncColormapDom();
     this.markSegmented('vol-scale', volume.scaleMode);
     this.markSegmented('vol-quality', volume.quality);
