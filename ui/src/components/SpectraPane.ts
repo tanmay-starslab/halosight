@@ -2055,7 +2055,9 @@ export class SpectraPane {
     }
     if (!this.salsaBannerCssLoaded) {
       this.salsaBannerCssLoaded = true;
-      void import('../styles/tng-salsa-banner.css');
+      void import('../styles/tng-salsa-banner.css').catch(() => {
+        this.salsaBannerCssLoaded = false;
+      });
     }
     this.salsaBannerEl.hidden = false;
     const rayPart =
@@ -3845,7 +3847,9 @@ export class SpectraPane {
     const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride);
     if (visible && !this.physicalIntuitionCssLoaded) {
       this.physicalIntuitionCssLoaded = true;
-      void import('../styles/physical-intuition-strip.css');
+      void import('../styles/physical-intuition-strip.css').catch(() => {
+        this.physicalIntuitionCssLoaded = false;
+      });
     }
     this.intuitionStripEl.hidden = !visible;
     this.intuitionStripEl.classList.toggle('collapsed', this.intuitionCollapsed);
@@ -5922,7 +5926,9 @@ export class SpectraPane {
     if (this.localSurveyWrapEl) {
       if (isLocal && !this.localSurveyCssLoaded) {
         this.localSurveyCssLoaded = true;
-        void import('../styles/local-survey-control.css');
+        void import('../styles/local-survey-control.css').catch(() => {
+          this.localSurveyCssLoaded = false;
+        });
       }
       this.localSurveyWrapEl.hidden = !isLocal;
     }

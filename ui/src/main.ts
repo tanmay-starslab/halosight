@@ -503,25 +503,30 @@ function installWindowHdf5DropOverlay(
   handlers: GlobalDropRouteHandlers,
 ): () => void {
   let overlay: HTMLElement | null = null;
-  let overlayLoading: Promise<HTMLElement> | null = null;
+  let overlayLoading: Promise<HTMLElement | null> | null = null;
   let disposed = false;
   let dragDepth = 0;
   let visible = false;
 
-  const ensureOverlayMounted = (): Promise<HTMLElement> => {
+  const ensureOverlayMounted = (): Promise<HTMLElement | null> => {
     if (overlay) return Promise.resolve(overlay);
     if (!overlayLoading) {
-      overlayLoading = import('./lib/dndOverlay').then(({ mountWindowDndOverlay }) => {
-        const el = mountWindowDndOverlay(root);
-        if (disposed) {
-          el.remove();
-        } else {
+      overlayLoading = import('./lib/dndOverlay')
+        .then(({ mountWindowDndOverlay }) => {
+          const el = mountWindowDndOverlay(root);
+          if (disposed) {
+            el.remove();
+            return null;
+          }
           overlay = el;
           el.classList.toggle('visible', visible);
           el.setAttribute('aria-hidden', String(!visible));
-        }
-        return el;
-      });
+          return el;
+        })
+        .catch(() => {
+          overlayLoading = null;
+          return null;
+        });
     }
     return overlayLoading;
   };
