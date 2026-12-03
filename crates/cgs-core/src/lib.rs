@@ -171,9 +171,9 @@ pub mod xspec_toolkit;
 pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
 pub use adaptive_svo::{
     build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
-    GhostApronBrick, RefinementHotspot, RefinementMode, SelectedBrickEntry, SightlineRay,
-    SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode, SvoRaymarchResult, WireframeBrick3D,
-    BRICK_VRAM_BYTES_PER_VOXEL,
+    GhostApronBrick, IgmZoomLodPlan, IgmZoomRequest, RefinementHotspot, RefinementMode,
+    SelectedBrickEntry, SightlineRay, SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode,
+    SvoRaymarchResult, WireframeBrick3D, ZoomScaleRegime, BRICK_VRAM_BYTES_PER_VOXEL,
 };
 pub use agn_smbh::{
     bentz13_r_blr_days, bondi_hoyle_accretion, builtin_rm_anchors, compute_agn_scaling_and_feedback,
