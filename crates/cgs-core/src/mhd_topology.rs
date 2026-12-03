@@ -506,57 +506,74 @@ pub fn generate_demo_mhd_dynamo(num_cells: usize) -> GasSnapshot {
         ));
     }
 
+    let (sin_pitch, cos_pitch) = 18.0_f64.to_radians().sin_cos();
+    let disk_cutoff = n * 72 / 100;
+
     for i in 0..n {
-        let in_disk = i < (n * 72 / 100);
+        let in_disk = i < disk_cutoff;
         let (x, y, z) = if in_disk {
             let r = (-22.0 * (1.0 - rand_u01(&mut rng) * 0.96).ln()).min(26.0);
             let phi = rand_u01(&mut rng) * TAU;
             let z_h = 0.65 + 0.08 * r;
             let zz = rand_normal(&mut rng) * z_h;
-            (r * phi.cos(), r * phi.sin(), zz.clamp(-14.0, 14.0))
+            let (sp, cp) = phi.sin_cos();
+            (r * cp, r * sp, zz.clamp(-14.0, 14.0))
         } else {
             let u = rand_u01(&mut rng) * 2.0 - 1.0;
             let phi = rand_u01(&mut rng) * TAU;
             let r = 28.0 * rand_u01(&mut rng).cbrt();
             let s = (1.0 - u * u).max(0.0).sqrt();
-            (r * s * phi.cos(), r * s * phi.sin(), r * u)
+            let (sp, cp) = phi.sin_cos();
+            (r * s * cp, r * s * sp, r * u)
         };
 
         let r_cyl = x.hypot(y).max(0.15);
         let r_sph = r_cyl.hypot(z).max(0.2);
         let phi = y.atan2(x);
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let abs_z = z.abs();
 
         // Spiral pitch angle ~18 deg + helical vertical wrap.
-        let pitch = 18.0_f64.to_radians();
-        let b_ordered = 14.0 * (-r_cyl / 9.5).exp() * (-z.abs() / 3.2).exp() + 1.2 * (-r_sph / 22.0).exp();
-        let spiral_mod = 1.0 + 0.45 * (2.0 * phi - 3.6 * (r_cyl / 4.0).max(0.2).ln()).cos();
-        let b_tan = b_ordered * spiral_mod * pitch.cos();
-        let b_rad = -b_ordered * spiral_mod * pitch.sin();
-        let mut bx = -b_tan * phi.sin() + b_rad * phi.cos();
-        let mut by = b_tan * phi.cos() + b_rad * phi.sin();
-        let mut bz = 0.35 * b_ordered * (z / (r_sph + 1.5)) + 1.8 * (-r_cyl / 8.0).exp() * (phi * 2.0).sin();
+        let b_ordered = 14.0 * (-r_cyl / 9.5).exp() * (-abs_z / 3.2).exp() + 1.2 * (-r_sph / 22.0).exp();
+        let spiral_mod = 1.0 + 0.45 * (2.0 * phi - 3.6 * (r_cyl * 0.25).max(0.2).ln()).cos();
+        let b_ord_mod = b_ordered * spiral_mod;
+        let b_tan = b_ord_mod * cos_pitch;
+        let b_rad = -b_ord_mod * sin_pitch;
+        let mut bx = -b_tan * sin_phi + b_rad * cos_phi;
+        let mut by = b_tan * cos_phi + b_rad * sin_phi;
+        let mut bz =
+            0.35 * b_ordered * (z / (r_sph + 1.5)) + 1.8 * (-r_cyl * 0.125).exp() * (2.0 * sin_phi * cos_phi);
 
-        // Add multi-mode turbulent MHD fluctuations.
+        // Add multi-mode turbulent MHD fluctuations (env hoisted outside the 16-mode loop).
+        let env = (-r_sph / 26.0).exp();
+        let mut dbx = 0.0;
+        let mut dby = 0.0;
+        let mut dbz = 0.0;
         let mut dvx = 0.0;
         let mut dvy = 0.0;
         let mut dvz = 0.0;
         for &(kx, ky, kz, ax, ay, az, ph) in &modes {
             let arg = kx * x + ky * y + kz * z + ph;
-            let c = arg.cos();
-            let s = arg.sin();
-            let env = (-r_sph / 26.0).exp();
-            bx += env * ax * c;
-            by += env * ay * c;
-            bz += env * az * c;
-            dvx += env * 14.0 * ax * s;
-            dvy += env * 14.0 * ay * s;
-            dvz += env * 14.0 * az * s;
+            let (s, c) = arg.sin_cos();
+            dbx += ax * c;
+            dby += ay * c;
+            dbz += az * c;
+            dvx += ax * s;
+            dvy += ay * s;
+            dvz += az * s;
         }
+        bx += env * dbx;
+        by += env * dby;
+        bz += env * dbz;
+        let env_v = env * 14.0;
+        dvx *= env_v;
+        dvy *= env_v;
+        dvz *= env_v;
 
         // Flat rotation curve + turbulent velocity.
-        let v_rot = 215.0 * (r_cyl / (r_cyl + 2.2));
-        let vx = -v_rot * phi.sin() * (-z.abs() / 6.0).exp() + dvx;
-        let vy = v_rot * phi.cos() * (-z.abs() / 6.0).exp() + dvy;
+        let v_rot_z = 215.0 * (r_cyl / (r_cyl + 2.2)) * (-abs_z / 6.0).exp();
+        let vx = -v_rot_z * sin_phi + dvx;
+        let vy = v_rot_z * cos_phi + dvy;
         let vz = 18.0 * (z / (r_sph + 2.0)) * (-r_cyl / 12.0).exp() + dvz;
 
         // Multiphase disk + warm CGM density & temperature.
@@ -681,40 +698,56 @@ pub fn generate_demo_mhd_cluster(num_cells: usize) -> GasSnapshot {
         ));
     }
 
+    let inv_r_core = 1.0 / 85.0;
+    let inv_nh0 = 1.0 / 0.032;
     for _ in 0..n {
         let u = rand_u01(&mut rng) * 2.0 - 1.0;
         let phi = rand_u01(&mut rng) * TAU;
         let r = half_ext * rand_u01(&mut rng).powf(0.48);
         let s = (1.0 - u * u).max(0.0).sqrt();
-        let x = r * s * phi.cos();
-        let y = r * s * phi.sin();
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let x = r * s * cos_phi;
+        let y = r * s * sin_phi;
         let z = r * u;
 
-        let r_core = 85.0;
-        let nh = 0.032 * (1.0 + (r / r_core).powi(2)).powf(-0.95);
+        let rc = r * inv_r_core;
+        let nh = 0.032 * (1.0 + rc * rc).powf(-0.95);
         let temp = 4.5e7 * (0.45 + 0.55 * (r / (r + 120.0)));
         let ne = nh * 1.16;
 
         // Tangled cluster B-field scaling with n_e^0.5 + large-scale sloshing swirl.
-        let b_env = (nh / 0.032).powf(0.5);
-        let mut bx = -3.8 * b_env * (y / (r + 40.0));
-        let mut by = 3.8 * b_env * (x / (r + 40.0));
+        let b_env = (nh * inv_nh0).sqrt();
+        let b_swirl = 3.8 * b_env / (r + 40.0);
+        let v_swirl = 180.0 / (r + 60.0);
+        let mut bx = -b_swirl * y;
+        let mut by = b_swirl * x;
         let mut bz = 2.6 * b_env * (0.5 + 0.5 * (r / 180.0).cos());
-        let mut vx = -180.0 * (y / (r + 60.0));
-        let mut vy = 180.0 * (x / (r + 60.0));
+        let mut vx = -v_swirl * y;
+        let mut vy = v_swirl * x;
         let mut vz = 65.0 * (z / (r + 80.0));
 
+        let mut dbx = 0.0;
+        let mut dby = 0.0;
+        let mut dbz = 0.0;
+        let mut dvx = 0.0;
+        let mut dvy = 0.0;
+        let mut dvz = 0.0;
         for &(kx, ky, kz, ax, ay, az, ph) in &modes {
             let arg = kx * x + ky * y + kz * z + ph;
-            let c = arg.cos();
-            let sn = arg.sin();
-            bx += b_env * ax * c;
-            by += b_env * ay * c;
-            bz += b_env * az * c;
-            vx += 42.0 * ax * sn;
-            vy += 42.0 * ay * sn;
-            vz += 42.0 * az * sn;
+            let (sn, c) = arg.sin_cos();
+            dbx += ax * c;
+            dby += ay * c;
+            dbz += az * c;
+            dvx += ax * sn;
+            dvy += ay * sn;
+            dvz += az * sn;
         }
+        bx += b_env * dbx;
+        by += b_env * dby;
+        bz += b_env * dbz;
+        vx += 42.0 * dvx;
+        vy += 42.0 * dvy;
+        vz += 42.0 * dvz;
 
         x_kpc.push(x as f32);
         y_kpc.push(y as f32);
@@ -1310,121 +1343,122 @@ pub fn compute_mhd_lic_slice(
         .min(nf - 1.0) as usize;
 
     let dl_pc = cube.dx_kpc * KPC_TO_PC;
+    let rm_dl = RM_PREFACTOR * dl_pc;
 
-    let rows: Vec<_> = (0..n_out)
-        .into_par_iter()
-        .map(|py| {
-            let v_coord = ((py as f64) + 0.5) / (n_out as f64) * (nf - 1.0);
-            let iv0 = v_coord.floor() as usize;
-            let iv1 = (iv0 + 1).min(cube.n - 1);
-            let tv = v_coord - (iv0 as f64);
+    // Precompute full-depth LOS Faraday Rotation Measure once per coarse (iu, iv) grid column
+    // (cube.n^2 columns instead of n_out^2, eliminating up to 64x redundant LOS integrations).
+    let cn = cube.n;
+    let mut rm_coarse = vec![0.0_f64; cn * cn];
+    for iv in 0..cn {
+        for iu in 0..cn {
+            let mut rm_los = 0.0;
+            for iw in 0..cn {
+                let (ix, iy, iz) = match axis {
+                    SliceAxis::Z => (iu, iv, iw),
+                    SliceAxis::Y => (iu, iw, iv),
+                    SliceAxis::X => (iw, iu, iv),
+                };
+                let idx = cube.idx(ix, iy, iz);
+                let b_par = match axis {
+                    SliceAxis::Z => cube.bz_ug[idx],
+                    SliceAxis::Y => cube.by_ug[idx],
+                    SliceAxis::X => cube.bx_ug[idx],
+                };
+                rm_los += cube.ne_cm3[idx] * b_par * rm_dl;
+            }
+            rm_coarse[iv * cn + iu] = rm_los;
+        }
+    }
 
-            let mut row_bu = Vec::with_capacity(n_out);
-            let mut row_bv = Vec::with_capacity(n_out);
-            let mut row_bmag = Vec::with_capacity(n_out);
-            let mut row_beta = Vec::with_capacity(n_out);
-            let mut row_ma = Vec::with_capacity(n_out);
-            let mut row_j = Vec::with_capacity(n_out);
-            let mut row_rm = Vec::with_capacity(n_out);
+    let inv_n_out_scale = (nf - 1.0) / (n_out as f64);
+    let mut bu_f64 = vec![0.0_f64; total];
+    let mut bv_f64 = vec![0.0_f64; total];
+    let mut b_mag_ug = vec![0.0_f32; total];
+    let mut plasma_beta = vec![0.0_f32; total];
+    let mut alfven_mach = vec![0.0_f32; total];
+    let mut current_density = vec![0.0_f32; total];
+    let mut rm_map_rad_m2 = vec![0.0_f32; total];
 
-            for px in 0..n_out {
-                let u_coord = ((px as f64) + 0.5) / (n_out as f64) * (nf - 1.0);
-                let iu0 = u_coord.floor() as usize;
-                let iu1 = (iu0 + 1).min(cube.n - 1);
-                let tu = u_coord - (iu0 as f64);
+    bu_f64
+        .par_chunks_mut(n_out)
+        .zip(bv_f64.par_chunks_mut(n_out))
+        .zip(b_mag_ug.par_chunks_mut(n_out))
+        .zip(plasma_beta.par_chunks_mut(n_out))
+        .zip(alfven_mach.par_chunks_mut(n_out))
+        .zip(current_density.par_chunks_mut(n_out))
+        .zip(rm_map_rad_m2.par_chunks_mut(n_out))
+        .enumerate()
+        .for_each(
+            |(py, ((((((row_bu, row_bv), row_bmag), row_beta), row_ma), row_j), row_rm))| {
+                let v_coord = ((py as f64) + 0.5) * inv_n_out_scale;
+                let iv0 = v_coord.floor() as usize;
+                let iv1 = (iv0 + 1).min(cn - 1);
+                let tv = v_coord - (iv0 as f64);
+                let one_m_tv = 1.0 - tv;
+                let rm_row_off = iv0 * cn;
 
-                let mut bu_acc = 0.0;
-                let mut bv_acc = 0.0;
-                let mut b2_acc = 0.0;
-                let mut beta_acc = 0.0;
-                let mut ma_acc = 0.0;
-                let mut j_acc = 0.0;
-                let mut w_acc = 0.0;
+                for px in 0..n_out {
+                    let u_coord = ((px as f64) + 0.5) * inv_n_out_scale;
+                    let iu0 = u_coord.floor() as usize;
+                    let iu1 = (iu0 + 1).min(cn - 1);
+                    let tu = u_coord - (iu0 as f64);
+                    let one_m_tu = 1.0 - tu;
 
-                // Slab-averaged fields weighted by local |B| + mass proxy.
-                for iw in w_start..=w_end {
                     let corners = [
-                        (iu0, iv0, (1.0 - tu) * (1.0 - tv)),
-                        (iu1, iv0, tu * (1.0 - tv)),
-                        (iu0, iv1, (1.0 - tu) * tv),
+                        (iu0, iv0, one_m_tu * one_m_tv),
+                        (iu1, iv0, tu * one_m_tv),
+                        (iu0, iv1, one_m_tu * tv),
                         (iu1, iv1, tu * tv),
                     ];
-                    for (iu, iv, w_bilin) in corners {
-                        let (ix, iy, iz) = match axis {
-                            SliceAxis::Z => (iu, iv, iw),
-                            SliceAxis::Y => (iu, iw, iv),
-                            SliceAxis::X => (iw, iu, iv),
-                        };
-                        let idx = cube.idx(ix, iy, iz);
-                        let (bu, bv) = match axis {
-                            SliceAxis::Z => (cube.bx_ug[idx], cube.by_ug[idx]),
-                            SliceAxis::Y => (cube.bx_ug[idx], cube.bz_ug[idx]),
-                            SliceAxis::X => (cube.by_ug[idx], cube.bz_ug[idx]),
-                        };
-                        let b2 = cube.bx_ug[idx].powi(2)
-                            + cube.by_ug[idx].powi(2)
-                            + cube.bz_ug[idx].powi(2);
-                        let wt = w_bilin * (0.2 + b2.sqrt());
-                        bu_acc += wt * bu;
-                        bv_acc += wt * bv;
-                        b2_acc += wt * b2;
-                        beta_acc += wt * cube.plasma_beta(idx);
-                        ma_acc += wt * cube.alfven_mach(idx);
-                        j_acc += wt * j_mag_3d[idx];
-                        w_acc += wt;
+
+                    let mut bu_acc = 0.0;
+                    let mut bv_acc = 0.0;
+                    let mut b2_acc = 0.0;
+                    let mut beta_acc = 0.0;
+                    let mut ma_acc = 0.0;
+                    let mut j_acc = 0.0;
+                    let mut w_acc = 0.0;
+
+                    // Slab-averaged fields weighted by local |B| + mass proxy.
+                    for iw in w_start..=w_end {
+                        for &(iu, iv, w_bilin) in &corners {
+                            let (ix, iy, iz) = match axis {
+                                SliceAxis::Z => (iu, iv, iw),
+                                SliceAxis::Y => (iu, iw, iv),
+                                SliceAxis::X => (iw, iu, iv),
+                            };
+                            let idx = cube.idx(ix, iy, iz);
+                            let bx_v = cube.bx_ug[idx];
+                            let by_v = cube.by_ug[idx];
+                            let bz_v = cube.bz_ug[idx];
+                            let (bu, bv) = match axis {
+                                SliceAxis::Z => (bx_v, by_v),
+                                SliceAxis::Y => (bx_v, bz_v),
+                                SliceAxis::X => (by_v, bz_v),
+                            };
+                            let b2 = bx_v * bx_v + by_v * by_v + bz_v * bz_v;
+                            let wt = w_bilin * (0.2 + b2.sqrt());
+                            bu_acc += wt * bu;
+                            bv_acc += wt * bv;
+                            b2_acc += wt * b2;
+                            beta_acc += wt * cube.plasma_beta(idx);
+                            ma_acc += wt * cube.alfven_mach(idx);
+                            j_acc += wt * j_mag_3d[idx];
+                            w_acc += wt;
+                        }
                     }
+
+                    let inv_w = 1.0 / w_acc.max(1.0e-12);
+                    row_bu[px] = bu_acc * inv_w;
+                    row_bv[px] = bv_acc * inv_w;
+                    row_bmag[px] = (b2_acc * inv_w).sqrt() as f32;
+                    row_beta[px] = (beta_acc * inv_w) as f32;
+                    row_ma[px] = (ma_acc * inv_w) as f32;
+                    row_j[px] = (j_acc * inv_w) as f32;
+                    row_rm[px] = rm_coarse[rm_row_off + iu0] as f32;
                 }
-
-                // Full-depth LOS Faraday Rotation Measure integral.
-                let mut rm_los = 0.0;
-                for iw in 0..cube.n {
-                    let (ix, iy, iz) = match axis {
-                        SliceAxis::Z => (iu0, iv0, iw),
-                        SliceAxis::Y => (iu0, iw, iv0),
-                        SliceAxis::X => (iw, iu0, iv0),
-                    };
-                    let idx = cube.idx(ix, iy, iz);
-                    let b_par = match axis {
-                        SliceAxis::Z => cube.bz_ug[idx],
-                        SliceAxis::Y => cube.by_ug[idx],
-                        SliceAxis::X => cube.bx_ug[idx],
-                    };
-                    rm_los += RM_PREFACTOR * cube.ne_cm3[idx] * b_par * dl_pc;
-                }
-
-                let inv_w = 1.0 / w_acc.max(1.0e-12);
-                row_bu.push(bu_acc * inv_w);
-                row_bv.push(bv_acc * inv_w);
-                row_bmag.push((b2_acc * inv_w).sqrt());
-                row_beta.push(beta_acc * inv_w);
-                row_ma.push(ma_acc * inv_w);
-                row_j.push(j_acc * inv_w);
-                row_rm.push(rm_los);
-            }
-
-            (
-                row_bu, row_bv, row_bmag, row_beta, row_ma, row_j, row_rm,
-            )
-        })
-        .collect();
-
-    let mut bu_f64 = Vec::with_capacity(total);
-    let mut bv_f64 = Vec::with_capacity(total);
-    let mut b_mag_ug = Vec::with_capacity(total);
-    let mut plasma_beta = Vec::with_capacity(total);
-    let mut alfven_mach = Vec::with_capacity(total);
-    let mut current_density = Vec::with_capacity(total);
-    let mut rm_map_rad_m2 = Vec::with_capacity(total);
-
-    for (rbu, rbv, rbm, rbeta, rma, rj, rrm) in rows {
-        bu_f64.extend_from_slice(&rbu);
-        bv_f64.extend_from_slice(&rbv);
-        b_mag_ug.extend(rbm.into_iter().map(|v| v as f32));
-        plasma_beta.extend(rbeta.into_iter().map(|v| v as f32));
-        alfven_mach.extend(rma.into_iter().map(|v| v as f32));
-        current_density.extend(rj.into_iter().map(|v| v as f32));
-        rm_map_rad_m2.extend(rrm.into_iter().map(|v| v as f32));
-    }
+            },
+        );
 
     let lic_texture = compute_lic_2d(&bu_f64, &bv_f64, n_out, kernel_len, 0x44A1_1C5E_ED01);
 
@@ -1432,7 +1466,10 @@ pub fn compute_mhd_lic_slice(
         .iter()
         .copied()
         .fold(0.0_f32, f32::max) as f64;
-    let b_rms_ug = (b_mag_ug.iter().map(|&v| (v as f64).powi(2)).sum::<f64>()
+    let b_rms_ug = (b_mag_ug.iter().map(|&v| {
+        let vf = v as f64;
+        vf * vf
+    }).sum::<f64>()
         / (total as f64))
         .sqrt();
     let rm_max_abs_rad_m2 = rm_map_rad_m2
@@ -1440,13 +1477,15 @@ pub fn compute_mhd_lic_slice(
         .map(|&v| (v as f64).abs())
         .fold(0.0_f64, f64::max);
 
-    let mut beta_sorted: Vec<f64> = plasma_beta.iter().map(|&v| v as f64).collect();
-    beta_sorted.sort_by(|a, b| a.total_cmp(b));
-    let beta_median = beta_sorted[total / 2];
+    let mut beta_scratch: Vec<f64> = plasma_beta.iter().map(|&v| v as f64).collect();
+    let beta_median = *beta_scratch
+        .select_nth_unstable_by(total / 2, |a, b| a.total_cmp(b))
+        .1;
 
-    let mut ma_sorted: Vec<f64> = alfven_mach.iter().map(|&v| v as f64).collect();
-    ma_sorted.sort_by(|a, b| a.total_cmp(b));
-    let ma_median = ma_sorted[total / 2];
+    let mut ma_scratch: Vec<f64> = alfven_mach.iter().map(|&v| v as f64).collect();
+    let ma_median = *ma_scratch
+        .select_nth_unstable_by(total / 2, |a, b| a.total_cmp(b))
+        .1;
 
     LicSliceResult {
         size: n_out,
@@ -1518,42 +1557,43 @@ where
     let unit = |v: [f64; 3]| -> Option<[f64; 3]> {
         let m = v[0].hypot(v[1]).hypot(v[2]);
         if m > 1.0e-12 && m.is_finite() {
-            Some([v[0] / m, v[1] / m, v[2] / m])
+            let inv_m = 1.0 / m;
+            Some([v[0] * inv_m, v[1] * inv_m, v[2] * inv_m])
         } else {
             None
         }
     };
 
+    let bound = half_extent_kpc * 0.98;
     let integrate_dir = |dir: f64| -> Vec<[f64; 3]> {
         let mut pts = Vec::with_capacity(max_steps_per_dir);
         let mut p = seed;
         let h = step_kpc * dir;
+        let half_h = 0.5 * h;
+        let h_over_6 = h * (1.0 / 6.0);
         for _ in 0..max_steps_per_dir {
             let Some(k1) = unit(field_fn(p)) else { break };
             let p2 = [
-                p[0] + 0.5 * h * k1[0],
-                p[1] + 0.5 * h * k1[1],
-                p[2] + 0.5 * h * k1[2],
+                p[0] + half_h * k1[0],
+                p[1] + half_h * k1[1],
+                p[2] + half_h * k1[2],
             ];
             let Some(k2) = unit(field_fn(p2)) else { break };
             let p3 = [
-                p[0] + 0.5 * h * k2[0],
-                p[1] + 0.5 * h * k2[1],
-                p[2] + 0.5 * h * k2[2],
+                p[0] + half_h * k2[0],
+                p[1] + half_h * k2[1],
+                p[2] + half_h * k2[2],
             ];
             let Some(k3) = unit(field_fn(p3)) else { break };
             let p4 = [p[0] + h * k3[0], p[1] + h * k3[1], p[2] + h * k3[2]];
             let Some(k4) = unit(field_fn(p4)) else { break };
 
             let next = [
-                p[0] + (h / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]),
-                p[1] + (h / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1]),
-                p[2] + (h / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]),
+                p[0] + h_over_6 * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0]),
+                p[1] + h_over_6 * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1]),
+                p[2] + h_over_6 * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2]),
             ];
-            if next[0].abs() > half_extent_kpc * 0.98
-                || next[1].abs() > half_extent_kpc * 0.98
-                || next[2].abs() > half_extent_kpc * 0.98
-            {
+            if next[0].abs() > bound || next[1].abs() > bound || next[2].abs() > bound {
                 break;
             }
             pts.push(next);
@@ -4170,5 +4210,47 @@ mod tests {
         assert_eq!(lic_a, lic_b);
         assert_eq!(lic_a.len(), n * n);
         assert!(lic_a.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    }
+
+    #[test]
+    fn batch42_mhd_topology_golden_parity() {
+        // 1. Verify coarse RM precomputation & flat par_chunks_mut slice parity against direct LOS RM
+        let snap = generate_demo_mhd_dynamo(4_000);
+        let cube = deposit_mhd_grid(&snap, 16, None);
+        let (j_mag, _) = cube.compute_current_and_helicity();
+        let slice = compute_mhd_lic_slice(&cube, &j_mag, SliceAxis::Z, 0.0, 48, 12);
+        let dl_pc = cube.dx_kpc * KPC_TO_PC;
+        let nf = cube.n as f64;
+        for py in [0usize, 11, 24, 47] {
+            let iv0 = (((py as f64 + 0.5) / 48.0) * (nf - 1.0)).floor() as usize;
+            for px in [0usize, 15, 31, 47] {
+                let iu0 = (((px as f64 + 0.5) / 48.0) * (nf - 1.0)).floor() as usize;
+                let mut ref_rm = 0.0;
+                for iw in 0..cube.n {
+                    let idx = cube.idx(iu0, iv0, iw);
+                    ref_rm += RM_PREFACTOR * cube.ne_cm3[idx] * cube.bz_ug[idx] * dl_pc;
+                }
+                let got_rm = slice.rm_map_rad_m2[py * 48 + px] as f64;
+                assert!(
+                    (got_rm - ref_rm).abs() <= 1e-5 * ref_rm.abs().max(1.0),
+                    "RM mismatch at ({px},{py}): got {got_rm}, ref {ref_rm}"
+                );
+            }
+        }
+
+        // 2. Verify cluster generator determinism & finiteness
+        let cl1 = generate_demo_mhd_cluster(4_000);
+        let cl2 = generate_demo_mhd_cluster(4_000);
+        assert_eq!(cl1.bx_ug, cl2.bx_ug);
+        assert_eq!(cl1.nh_cm3, cl2.nh_cm3);
+        assert!(cl1.bx_ug.iter().all(|v| v.is_finite()));
+
+        // 3. Verify RK4 streamline parity on a circular azimuthal field (exact circle)
+        let pts = trace_rk4_streamline_fn([5.0, 0.0, 0.0], 0.25, 20, 20.0, |p| [-p[1], p[0], 0.0]);
+        assert!(pts.len() >= 20);
+        for p in &pts {
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - 5.0).abs() <= 1e-5, "RK4 circle drift: r={r}");
+        }
     }
 }
