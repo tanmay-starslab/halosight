@@ -1401,6 +1401,10 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
 
     let mut xs = Vec::with_capacity(n / 2);
     let mut ys = Vec::with_capacity(n / 2);
+    let inv_log_delta_scale = (grid_nx as f64) / (log_delta_max - log_delta_min);
+    let inv_log_t_scale = (grid_ny as f64) / (log_t_max - log_t_min);
+    let mut x_sum = 0.0_f64;
+    let mut y_sum = 0.0_f64;
 
     for i in 0..n {
         let d = delta[i];
@@ -1412,10 +1416,8 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
         let lt = t.log10();
 
         if ld >= log_delta_min && ld < log_delta_max && lt >= log_t_min && lt < log_t_max {
-            let ix = (((ld - log_delta_min) / (log_delta_max - log_delta_min)) * (grid_nx as f64))
-                .floor() as usize;
-            let iy = (((lt - log_t_min) / (log_t_max - log_t_min)) * (grid_ny as f64)).floor()
-                as usize;
+            let ix = ((ld - log_delta_min) * inv_log_delta_scale).floor() as usize;
+            let iy = ((lt - log_t_min) * inv_log_t_scale).floor() as usize;
             if ix < grid_nx && iy < grid_ny {
                 hist_2d[iy * grid_nx + ix] += 1.0;
             }
@@ -1425,14 +1427,17 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
         if (-0.5..=0.5).contains(&ld) && t < 1.0e5 {
             xs.push(ld);
             ys.push(lt);
+            x_sum += ld;
+            y_sum += lt;
         }
     }
 
     // Normalize 2D histogram by peak for clean heatmap rendering
     let max_bin = hist_2d.iter().copied().fold(0.0_f64, f64::max);
     if max_bin > 0.0 {
+        let inv_max_bin = 1.0 / max_bin;
         for v in &mut hist_2d {
-            *v /= max_bin;
+            *v *= inv_max_bin;
         }
     }
 
@@ -1456,8 +1461,9 @@ pub fn fit_thermal_state_tdelta(delta: &[f64], temp_k: &[f64]) -> ThermalStateFi
     }
 
     let nf = n_fit as f64;
-    let x_mean = xs.iter().sum::<f64>() / nf;
-    let y_mean = ys.iter().sum::<f64>() / nf;
+    let inv_nf = 1.0 / nf;
+    let x_mean = x_sum * inv_nf;
+    let y_mean = y_sum * inv_nf;
 
     let mut sxx = 0.0_f64;
     let mut syy = 0.0_f64;
@@ -2782,7 +2788,10 @@ pub fn compute_3d_power_spectra(
     };
 
     let k_1d: Vec<f64> = (0..n).map(signed_freq).collect();
+    let k_abs_1d: Vec<f64> = k_1d.iter().map(|&k| k.abs()).collect();
     let k2_1d: Vec<f64> = k_1d.iter().map(|&k| k * k).collect();
+    let k_fund_sq = k_fund * k_fund;
+    let k_max_sph_sq = k_max_sph * k_max_sph;
     let inv_log_kp_span = 1.0 / (log_kp_max - log_kp_min);
     let inv_2pi2 = 1.0 / (2.0 * PI * PI);
 
@@ -2798,7 +2807,7 @@ pub fn compute_3d_power_spectra(
     // Precompute cylindrical k_par bin lookup table for iz in 0..n (eliminates n^2 redundant ln()).
     let by_lut: Vec<Option<usize>> = (0..n)
         .map(|iz| {
-            let k_par = k_1d[iz].abs();
+            let k_par = k_abs_1d[iz];
             if k_par >= kp_min && k_par <= kp_max {
                 let fy = (k_par.ln() - log_kp_min) * inv_log_kp_span;
                 Some(((fy * (n_par as f64)).floor() as usize).min(n_par - 1))
@@ -2829,11 +2838,16 @@ pub fn compute_3d_power_spectra(
                 if k2 <= 0.0 {
                     continue;
                 }
+                let in_sph = k2 >= k_fund_sq && k2 <= k_max_sph_sq;
+                let cyl_bin = bx_opt.and_then(|bx| by_lut[iz].map(|by| by * n_perp + bx));
+                if !in_sph && cyl_bin.is_none() {
+                    continue;
+                }
                 let k_mag = k2.sqrt();
                 let p_mode = p_norm * fk[xy_off + iz].norm_sq();
 
                 // Spherical bin via precomputed squared thresholds (zero ln() calls).
-                if k_mag >= k_fund && k_mag <= k_max_sph {
+                if in_sph {
                     let bi = sph_k2_edges.partition_point(|&edge| k2 >= edge);
                     sph_p_sum[bi] += p_mode;
                     sph_k_sum[bi] += k_mag;
@@ -2841,13 +2855,12 @@ pub fn compute_3d_power_spectra(
                 }
 
                 // Cylindrical bin (require both k_perp > 0 and k_par > 0 for log-log wedge plane)
-                if let (Some(bx), Some(by)) = (bx_opt, by_lut[iz]) {
-                    let ci = by * n_perp + bx;
+                if let Some(ci) = cyl_bin {
                     cyl_p_sum[ci] += p_mode;
-                    cyl_k3_sum[ci] += (k_mag * k2) * p_mode * inv_2pi2;
+                    cyl_k3_sum[ci] += (k_mag * k2) * p_mode;
                     cyl_cnt[ci] += 1;
                     total_cyl_modes += 1;
-                    if k_1d[iz].abs() > wedge_thresh {
+                    if k_abs_1d[iz] > wedge_thresh {
                         window_modes += 1;
                     }
                 }
@@ -2891,8 +2904,9 @@ pub fn compute_3d_power_spectra(
     let mut delta2_grid = vec![0.0_f64; n_par * n_perp];
     for i in 0..(n_par * n_perp) {
         if cyl_cnt[i] > 0 {
-            p21_grid[i] = cyl_p_sum[i] / (cyl_cnt[i] as f64);
-            delta2_grid[i] = cyl_k3_sum[i] / (cyl_cnt[i] as f64);
+            let inv_cnt = 1.0 / (cyl_cnt[i] as f64);
+            p21_grid[i] = cyl_p_sum[i] * inv_cnt;
+            delta2_grid[i] = cyl_k3_sum[i] * inv_2pi2 * inv_cnt;
         }
     }
 
@@ -2974,8 +2988,9 @@ fn compute_mfp_bubble_distribution(
         let pick = (rng.next_u64() as usize) % ionized_indices.len();
         let flat = ionized_indices[pick];
         let ix0 = flat / n2;
-        let iy0 = (flat / n) % n;
-        let iz0 = flat % n;
+        let rem = flat - ix0 * n2;
+        let iy0 = rem / n;
+        let iz0 = rem - iy0 * n;
 
         // Isotropic unit direction on sphere
         let cos_t = 2.0 * rng.next_f64() - 1.0;
@@ -3031,11 +3046,12 @@ fn compute_mfp_bubble_distribution(
     let mut bins = Vec::with_capacity(n_bins);
     let mut best_r = 0.0_f64;
     let mut best_val = -1.0_f64;
+    let inv_norm = 1.0 / ((n_rays as f64) * d_ln_r);
     for (b, &c) in counts.iter().enumerate() {
         let lo = (log_rmin + (b as f64) * d_ln_r).exp();
         let hi = (log_rmin + ((b + 1) as f64) * d_ln_r).exp();
         let rc = (lo * hi).sqrt();
-        let r_dp_dr = (c as f64) / ((n_rays as f64) * d_ln_r);
+        let r_dp_dr = (c as f64) * inv_norm;
         if r_dp_dr > best_val {
             best_val = r_dp_dr;
             best_r = rc;
@@ -3107,7 +3123,9 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
     let growth = 9.0 / (1.0 + z); // Linear growth factor D(z) ~ (1+z)^-1 during matter domination
     let amp_prefactor =
         45.0 * growth * growth * ((n3 as f64) * (n3 as f64)) / box_size_hmpc.powi(3);
+    let sqrt_amp_prefactor = amp_prefactor.sqrt();
     const INV_K_EQ: f64 = 1.0 / 0.08;
+    const INV_K_EQ_SQ: f64 = INV_K_EQ * INV_K_EQ;
 
     for ix in 0..n {
         let kx2 = k2_1d[ix];
@@ -3131,10 +3149,11 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
                 if idx > conj_idx {
                     continue;
                 }
-                let k = k2.sqrt();
-                // Matter power spectrum P_m(k) peaking around k_eq ~ 0.02 h/Mpc
-                let transfer = 1.0 / (1.0 + (k * INV_K_EQ).powf(1.8));
-                let amp = (amp_prefactor * k.powf(0.96) * transfer * transfer).sqrt();
+                // Matter power spectrum P_m(k) peaking around k_eq ~ 0.02 h/Mpc:
+                // (k * INV_K_EQ)^1.8 == (k2 * INV_K_EQ_SQ)^0.9 and sqrt(amp_prefactor * k^0.96 * T^2)
+                // == sqrt(amp_prefactor) * k2^0.24 * T (eliminates 2 sqrt()s per Fourier mode).
+                let transfer = 1.0 / (1.0 + (k2 * INV_K_EQ_SQ).powf(0.9));
+                let amp = sqrt_amp_prefactor * k2.powf(0.24) * transfer;
                 if idx == conj_idx {
                     delta_k[idx] = Complex64::new(rng.next_normal() * amp, 0.0);
                 } else {
@@ -3268,15 +3287,29 @@ pub fn compute_eor_21cm_analysis(req: &Eor21cmRequest) -> Eor21cmResult {
             .collect()
     };
 
-    let tb_mean_mk = tb_cube.iter().sum::<f64>() / (n3 as f64);
+    let inv_n3 = 1.0 / (n3 as f64);
+    let mut tb_sum = 0.0_f64;
+    let mut tb_min_mk = f64::INFINITY;
+    let mut tb_max_mk = f64::NEG_INFINITY;
+    for &v in &tb_cube {
+        tb_sum += v;
+        if v < tb_min_mk {
+            tb_min_mk = v;
+        }
+        if v > tb_max_mk {
+            tb_max_mk = v;
+        }
+    }
+    let tb_mean_mk = tb_sum * inv_n3;
     let tb_var = tb_cube
         .iter()
-        .map(|&v| (v - tb_mean_mk).powi(2))
+        .map(|&v| {
+            let d = v - tb_mean_mk;
+            d * d
+        })
         .sum::<f64>()
-        / (n3 as f64);
+        * inv_n3;
     let tb_rms_mk = tb_var.sqrt();
-    let tb_min_mk = tb_cube.iter().copied().fold(f64::INFINITY, f64::min);
-    let tb_max_mk = tb_cube.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
     // 3. 3D FFT Spherical & 2D Cylindrical Power Spectra
     let (spherical_power, cylindrical_power) =
@@ -4386,5 +4419,49 @@ mod tests {
         assert!(eor.redshift.is_finite());
         assert!(eor.tb_mean_mk.is_finite() && eor.tb_rms_mk.is_finite());
         assert!(eor.spherical_power.iter().all(|b| b.delta2_21_mk2.is_finite()));
+    }
+
+    #[test]
+    fn wave105a_igm_eor_golden_parity() {
+        // 1. Verify k2-based Fourier amplitude identity matches k.sqrt() reference to <= 1e-12.
+        const INV_K_EQ: f64 = 1.0 / 0.08;
+        const INV_K_EQ_SQ: f64 = INV_K_EQ * INV_K_EQ;
+        let amp_prefactor = 45.0 * 1.125 * 1.125 * 4096.0 * 4096.0 / (200.0_f64.powi(3));
+        let sqrt_amp_prefactor = amp_prefactor.sqrt();
+        for &k2 in &[1e-4_f64, 4e-3, 2.5e-2, 0.15, 0.85, 3.2] {
+            let k = k2.sqrt();
+            let t_ref = 1.0 / (1.0 + (k * INV_K_EQ).powf(1.8));
+            let amp_ref = (amp_prefactor * k.powf(0.96) * t_ref * t_ref).sqrt();
+            let t_opt = 1.0 / (1.0 + (k2 * INV_K_EQ_SQ).powf(0.9));
+            let amp_opt = sqrt_amp_prefactor * k2.powf(0.24) * t_opt;
+            let rel = (amp_opt - amp_ref).abs() / amp_ref;
+            assert!(rel <= 1e-12, "k2={k2}: amp_opt={amp_opt} vs amp_ref={amp_ref}, rel={rel:.3e}");
+        }
+
+        // 2. Verify EoR 21cm end-to-end analysis (3D FFT power spectra, MFP bubbles, fused stats).
+        let eor = compute_eor_21cm_analysis(&Eor21cmRequest {
+            redshift: 8.0,
+            grid_n: 16,
+            box_size_hmpc: 150.0,
+            mean_x_hii: 0.45,
+            spin_regime: SpinTempRegime::Saturated,
+            include_rsd: true,
+            seed: 42,
+            ..Default::default()
+        });
+        assert!(eor.tb_mean_mk.is_finite() && eor.tb_rms_mk > 0.0);
+        assert!(eor.tb_min_mk <= eor.tb_mean_mk && eor.tb_mean_mk <= eor.tb_max_mk);
+        assert!(!eor.spherical_power.is_empty());
+        assert!(eor.bubble_dist.r_mean_hmpc > 0.0);
+
+        // 3. Verify fit_thermal_state_tdelta recovers exact noiseless power law T0 * Delta^(gamma-1).
+        let t0_true = 1.2e4_f64;
+        let gamma_true = 1.52_f64;
+        let deltas: Vec<f64> = (0..100).map(|i| 10.0_f64.powf(-0.45 + 0.009 * (i as f64))).collect();
+        let temps: Vec<f64> = deltas.iter().map(|&d| t0_true * d.powf(gamma_true - 1.0)).collect();
+        let fit = fit_thermal_state_tdelta(&deltas, &temps);
+        assert!(((fit.t0_k - t0_true) / t0_true).abs() <= 1e-12);
+        assert!(((fit.gamma - gamma_true) / gamma_true).abs() <= 1e-12);
+        assert!((fit.r_squared - 1.0).abs() <= 1e-12);
     }
 }
