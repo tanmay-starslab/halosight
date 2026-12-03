@@ -826,17 +826,19 @@ fn solve_reionization_history(
         *slot = log_rho_knots[k0] + frac * (log_rho_knots[k0 + 1] - log_rho_knots[k0]);
     }
 
+    const INV_7: f64 = 1.0 / 7.0;
     // Factor out redshift-only ionization and recombination rates per unit downward dz
     // so RK4 reuses the midpoint rate across k2/k3 and the endpoint rate across adjacent steps
-    // (halving powf/exp/Hubble evaluations from 1,280 to 641).
+    // (halving powf/exp/Hubble evaluations from 1,280 to 641), and shares ln((1+z)/7) across
+    // f_esc(z) and C_HII(z).
     let rates_at_z = |z: f64, log_rho_uv: f64| -> (f64, f64) {
         let zp1 = (1.0 + z).max(1.0);
         let dt_ds = 1.0 / (zp1 * hubble_z_s_inv(z));
         let rho_uv = log_rho_uv.exp();
-        let zp1_over_7 = (1.0 + z) * (1.0 / 7.0);
-        let fesc_z = (f_esc_base * zp1_over_7.powf(f_esc_exp)).clamp(0.005, 0.95);
+        let ln_zp1_7 = (zp1 * INV_7).ln();
+        let fesc_z = (f_esc_base * (f_esc_exp * ln_zp1_7).exp()).clamp(0.005, 0.95);
         let n_dot_ion = fesc_z * xi_ion * rho_uv;
-        let c_z = (c_hii_base * zp1_over_7.powf(-0.45)).clamp(1.0, 25.0);
+        let c_z = (c_hii_base * (-0.45 * ln_zp1_7).exp()).clamp(1.0, 25.0);
         let rec_rate = (c_z * rec_rate_pref * zp1 * zp1 * zp1).max(1.0e-30);
         (n_dot_ion * inv_nh_mpc3 * dt_ds, rec_rate * dt_ds)
     };
@@ -1170,11 +1172,11 @@ fn compute_global_21cm_signal(
         let x_alpha = x_alpha_pref * s_alpha * sfrd * zp1 * hz_ratio;
 
         // Spin temperature T_S(z)
-        let inv_ts = (1.0 / t_gamma + (x_c + x_alpha) / t_k) / (1.0 + x_c + x_alpha);
-        let t_s = (1.0 / inv_ts).clamp(1.0, 1.0e5);
+        let x_sum = x_c + x_alpha;
+        let t_s = ((1.0 + x_sum) / (1.0 / t_gamma + x_sum / t_k)).clamp(1.0, 1.0e5);
 
         // Differential 21 cm brightness temperature delta T_b (mK)
-        let delta_tb_mk = tb_cosmo_prefactor * x_hi * (1.0 - t_gamma / t_s) * (zp1 / 10.0).sqrt();
+        let delta_tb_mk = tb_cosmo_prefactor * x_hi * (1.0 - t_gamma / t_s) * (zp1 * 0.1).sqrt();
 
         if delta_tb_mk < t21_min_mk {
             t21_min_mk = delta_tb_mk;
@@ -2406,6 +2408,39 @@ mod tests {
                 pt.delta_tb_mk,
                 tb_ref
             );
+        }
+    }
+
+    #[test]
+    fn wave106e_reionization_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // Verify shared-ln f_esc(z) & C_HII(z) rates in solve_reionization_history match direct powf
+        for &z in &[5.5_f64, 7.0, 10.5, 16.0] {
+            let zp1 = 1.0 + z;
+            let ln_zp1_7 = (zp1 / 7.0).ln();
+            let f_esc_opt = (0.12 * (0.45 * ln_zp1_7).exp()).clamp(0.005, 0.95);
+            let f_esc_ref = f_esc_at_z(z, 0.12, 0.45);
+            assert!(rel(f_esc_opt, f_esc_ref) <= 1.0e-12);
+
+            let c_opt = (3.0 * (-0.45 * ln_zp1_7).exp()).clamp(1.0, 25.0);
+            let c_ref = clumping_factor_at_z(z, 3.0);
+            assert!(rel(c_opt, c_ref) <= 1.0e-12);
+        }
+
+        // Verify full RK4 reionization history & 21cm spin-temperature solver invariants
+        let res = analyze_reionization(&ReionizationRequest {
+            preset: ReionizationPreset::FiducialJwstPlanck,
+            ..Default::default()
+        });
+        assert!(res.tau_e.is_finite() && (0.04..=0.075).contains(&res.tau_e));
+        assert!(res.z_50.is_finite() && (6.0..=9.0).contains(&res.z_50));
+        assert!(res.global_21cm.len() == 181);
+        for pt in &res.global_21cm {
+            let x_sum = pt.x_c + pt.x_alpha;
+            let t_s_ref = (1.0 / ((1.0 / pt.t_gamma_k + x_sum / pt.t_k_k) / (1.0 + x_sum)))
+                .clamp(1.0, 1.0e5);
+            assert!(rel(pt.t_s_k, t_s_ref) <= 1.0e-12);
         }
     }
 }

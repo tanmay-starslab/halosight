@@ -586,7 +586,8 @@ impl SplitMix64 {
         let mu = 2.0 * self.next_f64_open() - 1.0;
         let sin_t = (1.0 - mu * mu).max(0.0).sqrt();
         let phi = 2.0 * PI * self.next_f64_open();
-        [sin_t * phi.cos(), sin_t * phi.sin(), mu]
+        let (sin_p, cos_p) = phi.sin_cos();
+        [sin_t * cos_p, sin_t * sin_p, mu]
     }
 }
 
@@ -594,15 +595,18 @@ impl SplitMix64 {
 /// Accurate to < 1% across the core and Lorentzian wings for `a < 0.1`.
 #[inline]
 pub fn voigt_h(a: f64, x: f64) -> f64 {
+    // 1 / sqrt(pi) = sqrt(pi) / pi
+    const FRAC_1_SQRT_PI: f64 = 0.564_189_583_547_756_3;
     let x2 = x * x;
     let core = (-x2).exp();
     let z = (x2 - 0.855) / (x2 + 3.42);
-    let q = if z <= 0.0 {
+    let wing = if z <= 0.0 {
         0.0
     } else {
-        z * (1.0 + 21.0 / x2) * (a / (PI * (x2 + 1.0))) * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
+        z * (1.0 + 21.0 / x2) * (a * FRAC_1_SQRT_PI / (x2 + 1.0))
+            * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
     };
-    let h = PI.sqrt() * q + core;
+    let h = wing + core;
     if h.is_finite() {
         h.max(0.0)
     } else {
@@ -667,6 +671,7 @@ impl VoronoiHaloMesh {
         let remainder = n_cells % n_shells;
         let dr_shell = (r_out - r_in) / (n_shells as f64);
 
+        let inv_r_in = 1.0 / r_in;
         for s in 0..n_shells {
             shell_offsets.push(cells.len());
             let count = base_per_shell + usize::from(s < remainder);
@@ -675,10 +680,11 @@ impl VoronoiHaloMesh {
             let shell_vol = (4.0 / 3.0) * PI * (r_hi.powi(3) - r_lo.powi(3));
             let cell_vol = shell_vol / (count.max(1) as f64);
             let cell_rad = ((3.0 * cell_vol) / (4.0 * PI)).cbrt().max(0.05);
+            let inv_count = 1.0 / (count.max(1) as f64);
 
             for j in 0..count {
                 // Fibonacci-sphere site with deterministic Voronoi jitter
-                let frac = (j as f64 + 0.5) / (count.max(1) as f64);
+                let frac = (j as f64 + 0.5) * inv_count;
                 let z_u = (1.0 - 2.0 * frac).clamp(-1.0, 1.0);
                 let r_xy = (1.0 - z_u * z_u).max(0.0).sqrt();
                 let theta = golden_angle * (j as f64 + 17.0 * (s as f64))
@@ -686,12 +692,13 @@ impl VoronoiHaloMesh {
                 let r_jitter = r_lo + (0.15 + 0.70 * rng.next_f64_open()) * dr_shell;
                 let r_site = r_jitter.clamp(r_in, r_out);
 
+                let (sin_t, cos_t) = theta.sin_cos();
                 let pos = [
-                    r_site * r_xy * theta.cos(),
-                    r_site * r_xy * theta.sin(),
+                    r_site * r_xy * cos_t,
+                    r_site * r_xy * sin_t,
                     r_site * z_u,
                 ];
-                let scale_factor = (r_site / r_in).powf(-alpha);
+                let scale_factor = (r_site * inv_r_in).powf(-alpha);
                 // Slight +/-8% unstructured clumpiness across Voronoi cells
                 let clump = 1.0 + 0.08 * (2.0 * rng.next_f64_open() - 1.0);
                 let n_ion_cm3 = (n0_at_rin * scale_factor * clump).max(1.0e-30);
@@ -911,11 +918,21 @@ impl VoronoiHaloMesh {
             if slice.is_empty() {
                 continue;
             }
-            let n = slice.len() as f64;
-            let r_mean = slice.iter().map(|c| c.r_kpc).sum::<f64>() / n;
-            let rad_mean = slice.iter().map(|c| c.cell_radius_kpc).sum::<f64>() / n;
-            let n_ion_mean = slice.iter().map(|c| c.n_ion_cm3).sum::<f64>() / n;
-            let v_mean = slice.iter().map(|c| c.v_rad_kms).sum::<f64>() / n;
+            let mut r_sum = 0.0;
+            let mut rad_sum = 0.0;
+            let mut n_ion_sum = 0.0;
+            let mut v_sum = 0.0;
+            for c in slice {
+                r_sum += c.r_kpc;
+                rad_sum += c.cell_radius_kpc;
+                n_ion_sum += c.n_ion_cm3;
+                v_sum += c.v_rad_kms;
+            }
+            let inv_n = 1.0 / (slice.len() as f64);
+            let r_mean = r_sum * inv_n;
+            let rad_mean = rad_sum * inv_n;
+            let n_ion_mean = n_ion_sum * inv_n;
+            let v_mean = v_sum * inv_n;
             let tau_cell = n_ion_mean * sigma0_cm2 * (2.0 * rad_mean * KPC_TO_CM);
             out.push(ThorVoronoiRadialBin {
                 r_kpc: r_mean,
@@ -1079,12 +1096,23 @@ fn trace_photon_packet(
     let mut tau_accum = 0.0;
     let mut last_cell: Option<usize> = None;
 
+    // Hoist loop-invariant geometric and atomic constants out of the cell-stepping loop
+    let r_outer = req.r_outer_kpc;
+    let r_outer_sq = r_outer * r_outer;
+    let r_inner = req.r_inner_kpc;
+    let r_inner_sq = r_inner * r_inner;
+    let r_inner_thresh_sq = (r_inner * 0.999) * (r_inner * 0.999);
+    let inv_b_doppler = 1.0 / b_doppler_kms;
+    let has_secondary = spec.secondary.is_some();
+    let sigma0_prim_kpc = sigma0_primary_cm2 * KPC_TO_CM;
+    let sigma0_sec_kpc = sigma0_secondary_cm2 * KPC_TO_CM;
+
     for _step in 0..MAX_CELL_STEPS_PER_PHOTON {
-        let r = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
-        if r >= req.r_outer_kpc {
+        let r2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if r2 >= r_outer_sq {
             let v_emergent = -x_lab * b_doppler_kms;
             let r_proj = (last_pos[0] * last_pos[0] + last_pos[1] * last_pos[1]).sqrt();
-            let is_blue_emergent = if spec.secondary.is_some() {
+            let is_blue_emergent = if has_secondary {
                 v_emergent < 0.5 * (-x_doublet_sep * b_doppler_kms)
             } else {
                 v_emergent < 0.0
@@ -1103,10 +1131,10 @@ fn trace_photon_packet(
             };
         }
 
-        // Inside inner cavity: stream directly to r_inner_kpc shell
-        if r < req.r_inner_kpc * 0.999 {
+        // Inside inner cavity: stream directly to r_inner_kpc shell (avoiding sqrt(r2))
+        if r2 < r_inner_thresh_sq {
             let b_dot = pos[0] * dir[0] + pos[1] * dir[1] + pos[2] * dir[2];
-            let c_val = r * r - req.r_inner_kpc * req.r_inner_kpc;
+            let c_val = r2 - r_inner_sq;
             let disc = (b_dot * b_dot - c_val).max(0.0);
             let ds_in = (-b_dot + disc.sqrt()).max(0.05);
             pos[0] += ds_in * dir[0];
@@ -1116,27 +1144,25 @@ fn trace_photon_packet(
             continue;
         }
 
+        let r = r2.sqrt();
         let cell_idx = mesh.locate_cell_hint(pos, r, last_cell);
         last_cell = Some(cell_idx);
         let cell = &mesh.cells[cell_idx];
         cells_traversed += 1;
 
-        // Local radial velocity vector at photon position
+        // Compute pos . dir once and reuse for both local radial Doppler shift and outer boundary distance
         let inv_r = 1.0 / r.max(1.0e-6);
-        let v_cell = [
-            cell.v_rad_kms * pos[0] * inv_r,
-            cell.v_rad_kms * pos[1] * inv_r,
-            cell.v_rad_kms * pos[2] * inv_r,
-        ];
-        let v_dot_k = v_cell[0] * dir[0] + v_cell[1] * dir[1] + v_cell[2] * dir[2];
-        let x_cell = x_lab - v_dot_k / b_doppler_kms;
+        let b_dot = pos[0] * dir[0] + pos[1] * dir[1] + pos[2] * dir[2];
+        let v_rad_over_r = cell.v_rad_kms * inv_r;
+        let v_dot_k = v_rad_over_r * b_dot;
+        let x_cell = x_lab - v_dot_k * inv_b_doppler;
 
         // Line opacity in this Voronoi cell (primary + optional doublet secondary)
         let h_prim = voigt_h(voigt_a, x_cell);
-        let kappa_prim_per_kpc = cell.n_ion_cm3 * sigma0_primary_cm2 * h_prim * KPC_TO_CM;
-        let kappa_sec_per_kpc = if spec.secondary.is_some() {
+        let kappa_prim_per_kpc = cell.n_ion_cm3 * sigma0_prim_kpc * h_prim;
+        let kappa_sec_per_kpc = if has_secondary {
             let h_sec = voigt_h(voigt_a, x_cell - x_doublet_sep);
-            cell.n_ion_cm3 * sigma0_secondary_cm2 * h_sec * KPC_TO_CM
+            cell.n_ion_cm3 * sigma0_sec_kpc * h_sec
         } else {
             0.0
         };
@@ -1145,8 +1171,7 @@ fn trace_photon_packet(
         let kappa_tot = kappa_line + kappa_dust;
 
         // Voronoi cell crossing step size (bounded by outer halo boundary)
-        let b_dot = pos[0] * dir[0] + pos[1] * dir[1] + pos[2] * dir[2];
-        let c_out = r * r - req.r_outer_kpc * req.r_outer_kpc;
+        let c_out = r2 - r_outer_sq;
         let ds_to_outer = (-b_dot + (b_dot * b_dot - c_out).max(0.0).sqrt()).max(1.0e-4);
         let ds_cell = (cell.cell_radius_kpc * 1.15).min(ds_to_outer + 1.0e-3);
 
@@ -1160,7 +1185,12 @@ fn trace_photon_packet(
             continue;
         }
 
-        // Interaction occurs inside this Voronoi cell
+        // Interaction occurs inside this Voronoi cell; materialize v_cell using pre-hit pos
+        let v_cell = [
+            v_rad_over_r * pos[0],
+            v_rad_over_r * pos[1],
+            v_rad_over_r * pos[2],
+        ];
         let ds_hit = if kappa_tot > 1.0e-30 {
             ((tau_target - tau_accum) / kappa_tot).clamp(0.0, ds_cell)
         } else {
@@ -1201,7 +1231,7 @@ fn trace_photon_packet(
             // Dust scattering: Henyey-Greenstein-like forward/isotropic deflection (coherent in cell frame)
             let new_dir = rng.next_unit_vec();
             let v_dot_new = v_cell[0] * new_dir[0] + v_cell[1] * new_dir[1] + v_cell[2] * new_dir[2];
-            x_lab = x_cell + v_dot_new / b_doppler_kms;
+            x_lab = x_cell + v_dot_new * inv_b_doppler;
             dir = new_dir;
             scatterings += 1;
             if scatterings >= MAX_SCATTERINGS_PER_PHOTON {
@@ -1211,7 +1241,7 @@ fn trace_photon_packet(
         }
 
         // Resonant line scattering
-        let scatter_on_secondary = spec.secondary.is_some()
+        let scatter_on_secondary = has_secondary
             && kappa_line > 0.0
             && rng.next_f64_open() < (kappa_sec_per_kpc / kappa_line);
 
@@ -1240,7 +1270,7 @@ fn trace_photon_packet(
 
         // Transform back to lab frame
         let v_dot_new = v_cell[0] * new_dir[0] + v_cell[1] * new_dir[1] + v_cell[2] * new_dir[2];
-        x_lab = x_cell_new + v_dot_new / b_doppler_kms;
+        x_lab = x_cell_new + v_dot_new * inv_b_doppler;
         dir = new_dir;
         scatterings += 1;
 
@@ -1393,15 +1423,19 @@ pub fn run_thor_toolkit(req: &ThorToolkitRequest) -> Result<ThorToolkitResult, S
         scat_list.push(o.scatterings);
     }
 
-    scat_list.sort_unstable();
+    // O(N) exact median via select_nth_unstable instead of O(N log N) full sort
     let median_scatterings = if scat_list.is_empty() {
         0.0
     } else {
-        let mid = scat_list.len() / 2;
-        if scat_list.len().is_multiple_of(2) {
-            0.5 * (scat_list[mid - 1] + scat_list[mid]) as f64
+        let len = scat_list.len();
+        let mid = len / 2;
+        let (left, mid_val, _) = scat_list.select_nth_unstable(mid);
+        let upper = *mid_val;
+        if len.is_multiple_of(2) {
+            let lower = left.iter().copied().max().unwrap_or(upper);
+            0.5 * (lower + upper) as f64
         } else {
-            scat_list[mid] as f64
+            upper as f64
         }
     };
     let mean_scatterings = total_scat as f64 / (n_launched.max(1) as f64);
@@ -1420,16 +1454,17 @@ pub fn run_thor_toolkit(req: &ThorToolkitRequest) -> Result<ThorToolkitResult, S
     };
     let n_spec_bins = 120usize;
     let dv = (v_max - v_min) / (n_spec_bins as f64);
+    let inv_dv = 1.0 / dv;
     let mut emer_counts = vec![0usize; n_spec_bins];
     let mut intr_counts = vec![0usize; n_spec_bins];
 
     for o in &outcomes {
         if o.escaped && o.v_emergent_kms >= v_min && o.v_emergent_kms < v_max {
-            let bin = (((o.v_emergent_kms - v_min) / dv).floor() as usize).min(n_spec_bins - 1);
+            let bin = (((o.v_emergent_kms - v_min) * inv_dv).floor() as usize).min(n_spec_bins - 1);
             emer_counts[bin] += 1;
         }
         if o.v_intrinsic_kms >= v_min && o.v_intrinsic_kms < v_max {
-            let bin = (((o.v_intrinsic_kms - v_min) / dv).floor() as usize).min(n_spec_bins - 1);
+            let bin = (((o.v_intrinsic_kms - v_min) * inv_dv).floor() as usize).min(n_spec_bins - 1);
             intr_counts[bin] += 1;
         }
     }
@@ -2155,5 +2190,78 @@ mod tests {
             (mean_red + 0.20).abs() < 0.05,
             "red wing <u_par>(x=-5) should match -1/|x| = -0.20, got {mean_red:.4}"
         );
+    }
+
+    #[test]
+    fn wave105e_batch54_thor_voigt_radial_summary_and_median_golden_parity() {
+        // 1. Verify hoisted FRAC_1_SQRT_PI voigt_h matches unhoisted Tasitsiomi formula <= 1e-12
+        for &a in &[1e-5, 4.7e-4, 2.5e-2] {
+            for &x in &[-20.0, -3.5, -0.4, 0.0, 0.85, 1.5, 8.0, 25.0] {
+                let fast = voigt_h(a, x);
+                let x2 = x * x;
+                let core = (-x2).exp();
+                let z = (x2 - 0.855) / (x2 + 3.42);
+                let q = if z <= 0.0 {
+                    0.0
+                } else {
+                    z * (1.0 + 21.0 / x2)
+                        * (a / (PI * (x2 + 1.0)))
+                        * (0.1117 + z * (4.421 + z * (-9.207 + 5.674 * z)))
+                };
+                let ref_h = (PI.sqrt() * q + core).max(0.0);
+                let rel = (fast - ref_h).abs() / ref_h.abs().max(1e-30);
+                assert!(rel <= 1e-12, "voigt_h mismatch a={a} x={x}: {fast} vs {ref_h} (rel={rel:.3e})");
+            }
+        }
+
+        // 2. Verify fused single-pass radial_summary matches 4-pass reference <= 1e-12
+        let req = ThorToolkitRequest {
+            n_voronoi_cells: 160,
+            n_photons: 256,
+            ..Default::default()
+        };
+        let mesh = VoronoiHaloMesh::build(&req);
+        let sigma0 = 5.9e-14;
+        let summary = mesh.radial_summary(sigma0);
+        assert_eq!(summary.len(), mesh.n_shells);
+        for (s, bin) in summary.iter().enumerate() {
+            let slice = &mesh.cells[mesh.shell_offsets[s]..mesh.shell_offsets[s + 1]];
+            let n = slice.len() as f64;
+            let ref_r = slice.iter().map(|c| c.r_kpc).sum::<f64>() / n;
+            let ref_rad = slice.iter().map(|c| c.cell_radius_kpc).sum::<f64>() / n;
+            let ref_n = slice.iter().map(|c| c.n_ion_cm3).sum::<f64>() / n;
+            let ref_v = slice.iter().map(|c| c.v_rad_kms).sum::<f64>() / n;
+            assert!((bin.r_kpc - ref_r).abs() <= 1e-12 * ref_r.abs().max(1e-12));
+            assert!((bin.mean_cell_radius_kpc - ref_rad).abs() <= 1e-12 * ref_rad.abs().max(1e-12));
+            assert!((bin.n_ion_cm3 - ref_n).abs() <= 1e-12 * ref_n.abs().max(1e-30));
+            assert!((bin.v_rad_kms - ref_v).abs() <= 1e-12 * ref_v.abs().max(1e-12));
+        }
+
+        // 3. Verify O(N) select_nth_unstable median matches full sort for both odd and even lengths
+        for vals in [vec![9usize, 1, 7, 3, 5], vec![12, 4, 8, 2, 10, 6]] {
+            let mut sorted = vals.clone();
+            sorted.sort_unstable();
+            let mid = sorted.len() / 2;
+            let ref_med = if sorted.len().is_multiple_of(2) {
+                0.5 * (sorted[mid - 1] + sorted[mid]) as f64
+            } else {
+                sorted[mid] as f64
+            };
+            let mut sel = vals;
+            let len = sel.len();
+            let (left, mid_v, _) = sel.select_nth_unstable(mid);
+            let upper = *mid_v;
+            let fast_med = if len.is_multiple_of(2) {
+                0.5 * (left.iter().copied().max().unwrap_or(upper) + upper) as f64
+            } else {
+                upper as f64
+            };
+            assert!((fast_med - ref_med).abs() <= 1e-12);
+        }
+
+        // 4. Verify end-to-end THOR run succeeds cleanly with hoisted trace_photon_packet invariants
+        let res = run_thor_toolkit(&req).expect("thor run");
+        assert!(res.diagnostics.f_esc.is_finite());
+        assert!(res.diagnostics.median_scatterings.is_finite());
     }
 }

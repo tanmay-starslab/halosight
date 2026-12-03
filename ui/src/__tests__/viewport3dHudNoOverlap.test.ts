@@ -691,9 +691,15 @@ describe('Audit 64A: Cross-Portal HUD Non-Overlap, Z-Index, Ellipsis & Contrast 
       /\.v3d-hc \.hc-m\{[^}]*text-overflow:ellipsis/.test(headctlSrc),
       'portals/shared/js/headctl.js: .v3d-hc .hc-m must declare text-overflow:ellipsis'
     );
-    for (const sel of ['.spectra-caliper-badge', '.emission-sb-meta', '.spectra-xcorr-strip']) {
+    const extractedEllipsisTargets: Array<[string, string]> = [
+      ['ui/src/styles/spectra-caliper-overlay.css', '.spectra-caliper-badge'],
+      ['ui/src/styles/detectability-strip.css', '.emission-sb-meta'],
+      ['ui/src/styles/velocity-stack-xcorr.css', '.spectra-xcorr-strip'],
+    ];
+    for (const [cssRel, sel] of extractedEllipsisTargets) {
+      const cssSrc = readFileSync(resolve(REPO_ROOT, cssRel), 'utf8');
       const re = new RegExp(`${escapeRegExp(sel)}\\s*\\{[^}]*text-overflow:\\s*ellipsis;`);
-      assert.ok(re.test(studioCssSrc), `ui/src/styles/studio.css: ${sel} must declare text-overflow: ellipsis`);
+      assert.ok(re.test(cssSrc), `${cssRel}: ${sel} must declare text-overflow: ellipsis`);
     }
   });
 
