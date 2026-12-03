@@ -9,69 +9,69 @@
 
 :root,
 [data-theme='dark'] {
-  --fw-surface: var(--tactile-card-bg, #151822);
-  --fw-surface-elevated: #1b202e;
-  --fw-header-bg: #181d2a;
-  --fw-header-focused-bg: #1e2536;
-  --fw-border: rgba(255, 255, 255, 0.14);
-  --fw-border-focused: rgba(125, 211, 252, 0.62);
+  --fw-surface: var(--bg-surface-1, #212121);
+  --fw-surface-elevated: var(--bg-surface-2, #2a2a2a);
+  --fw-header-bg: var(--bg-surface-2, #2a2a2a);
+  --fw-header-focused-bg: var(--bg-surface-2, #2a2a2a);
+  --fw-border: var(--border-subtle, rgba(255, 255, 255, 0.08));
+  --fw-border-focused: var(--border-strong, rgba(255, 255, 255, 0.18));
   --fw-shadow:
     0 10px 30px rgba(0, 0, 0, 0.48),
     0 2px 8px rgba(0, 0, 0, 0.34),
-    inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
   --fw-shadow-focused:
     0 18px 46px rgba(0, 0, 0, 0.62),
     0 4px 14px rgba(0, 0, 0, 0.42),
-    0 0 0 1px rgba(125, 211, 252, 0.34),
-    inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  --fw-text: var(--text-primary, #f1f5f9);
-  --fw-text-muted: var(--text-secondary, #9aa5b8);
-  --fw-btn-bg: rgba(255, 255, 255, 0.06);
-  --fw-btn-hover: rgba(255, 255, 255, 0.14);
-  --fw-btn-border: rgba(255, 255, 255, 0.12);
+    0 0 0 1px rgba(125, 211, 252, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --fw-text: var(--text-primary, #ececec);
+  --fw-text-muted: var(--text-secondary, #b4b4b4);
+  --fw-btn-bg: transparent;
+  --fw-btn-hover: var(--bg-hover, #323232);
+  --fw-btn-border: transparent;
   --fw-btn-close-hover-bg: #991b1b;
   --fw-btn-close-hover-fg: #ffffff;
   --fw-accent-bg: #0f4c81;
   --fw-accent-hover: #135d9e;
   --fw-accent-fg: #ffffff;
-  --fw-dock-bg: rgba(21, 24, 34, 0.94);
-  --fw-dock-border: rgba(255, 255, 255, 0.16);
-  --fw-dock-pill-bg: #1f2637;
-  --fw-dock-pill-hover: #283148;
+  --fw-dock-bg: var(--bg-surface-2, #2a2a2a);
+  --fw-dock-border: var(--border-subtle, rgba(255, 255, 255, 0.08));
+  --fw-dock-pill-bg: transparent;
+  --fw-dock-pill-hover: var(--bg-hover, #323232);
   --fw-focus-ring: var(--focus-ring, #38bdf8);
   --fw-sync-dot: #10b981;
 }
 
 [data-theme='light'] {
-  --fw-surface: var(--tactile-card-bg, #ffffff);
-  --fw-surface-elevated: #f8fafc;
-  --fw-header-bg: #f1f5f9;
-  --fw-header-focused-bg: #e7eff8;
-  --fw-border: rgba(15, 23, 42, 0.16);
-  --fw-border-focused: rgba(15, 76, 129, 0.58);
+  --fw-surface: var(--bg-surface-1, #ffffff);
+  --fw-surface-elevated: var(--bg-surface-2, #f4f4f4);
+  --fw-header-bg: var(--bg-surface-2, #f4f4f4);
+  --fw-header-focused-bg: var(--bg-surface-2, #f4f4f4);
+  --fw-border: var(--border-subtle, rgba(0, 0, 0, 0.08));
+  --fw-border-focused: var(--border-strong, rgba(15, 23, 42, 0.22));
   --fw-shadow:
-    0 8px 24px rgba(15, 23, 42, 0.14),
-    0 2px 6px rgba(15, 23, 42, 0.08),
+    0 8px 24px rgba(15, 23, 42, 0.12),
+    0 2px 6px rgba(15, 23, 42, 0.06),
     inset 0 1px 0 rgba(255, 255, 255, 0.96);
   --fw-shadow-focused:
-    0 16px 38px rgba(15, 23, 42, 0.22),
-    0 4px 12px rgba(15, 23, 42, 0.12),
-    0 0 0 1px rgba(15, 76, 129, 0.30),
+    0 16px 38px rgba(15, 23, 42, 0.18),
+    0 4px 12px rgba(15, 23, 42, 0.10),
+    0 0 0 1px rgba(15, 76, 129, 0.24),
     inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  --fw-text: var(--text-primary, #0f172a);
+  --fw-text: var(--text-primary, #111318);
   --fw-text-muted: var(--text-secondary, #475569);
-  --fw-btn-bg: rgba(15, 23, 42, 0.05);
-  --fw-btn-hover: rgba(15, 23, 42, 0.12);
-  --fw-btn-border: rgba(15, 23, 42, 0.14);
+  --fw-btn-bg: transparent;
+  --fw-btn-hover: var(--bg-hover, #ececec);
+  --fw-btn-border: transparent;
   --fw-btn-close-hover-bg: #b91c1c;
   --fw-btn-close-hover-fg: #ffffff;
   --fw-accent-bg: #0f4c81;
   --fw-accent-hover: #0c3d68;
   --fw-accent-fg: #ffffff;
-  --fw-dock-bg: rgba(255, 255, 255, 0.95);
-  --fw-dock-border: rgba(15, 23, 42, 0.16);
-  --fw-dock-pill-bg: #f1f5f9;
-  --fw-dock-pill-hover: #e2e8f0;
+  --fw-dock-bg: var(--bg-surface-1, #ffffff);
+  --fw-dock-border: var(--border-subtle, rgba(0, 0, 0, 0.08));
+  --fw-dock-pill-bg: transparent;
+  --fw-dock-pill-hover: var(--bg-hover, #ececec);
   --fw-focus-ring: var(--focus-ring, #0f4c81);
   --fw-sync-dot: #047857;
 }
@@ -176,12 +176,12 @@
 .cgs-fw-badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 19px;
-  padding: 0 7px;
-  border-radius: 999px;
-  border: 1px solid var(--fw-border);
-  background: var(--fw-btn-bg);
+  gap: 5px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
   color: var(--fw-text-muted);
   font-size: 10.5px;
   font-weight: 600;
@@ -213,9 +213,9 @@
   height: 26px;
   padding: 0;
   border-radius: 6px;
-  border: 1px solid var(--fw-btn-border);
+  border: 1px solid transparent;
   background: var(--fw-btn-bg);
-  color: var(--fw-text);
+  color: var(--fw-text-muted);
   cursor: pointer;
   transition:
     background-color 120ms ease,
@@ -225,7 +225,8 @@
 
 .cgs-fw-ctrl-btn:hover {
   background: var(--fw-btn-hover);
-  border-color: var(--fw-border-focused);
+  border-color: transparent;
+  color: var(--fw-text);
 }
 
 .cgs-fw-ctrl-btn:focus-visible {
@@ -340,7 +341,7 @@
   display: none;
 }
 
-/* Bottom Floating Dock Pill Bar */
+/* Bottom Floating Dock Bar */
 .cgs-fw-dock {
   position: fixed;
   left: 50%;
@@ -351,7 +352,7 @@
   gap: 6px;
   max-width: calc(100vw - 24px);
   padding: 5px 8px;
-  border-radius: 999px;
+  border-radius: 10px;
   background: var(--fw-dock-bg);
   border: 1px solid var(--fw-dock-border);
   box-shadow: var(--fw-shadow);
@@ -373,8 +374,8 @@
   height: 28px;
   max-width: 210px;
   padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--fw-btn-border);
+  border-radius: 7px;
+  border: 1px solid transparent;
   background: var(--fw-dock-pill-bg);
   color: var(--fw-text);
   font-family: inherit;
@@ -391,7 +392,7 @@
 
 .cgs-fw-dock-pill:hover {
   background: var(--fw-dock-pill-hover);
-  border-color: var(--fw-border-focused);
+  border-color: transparent;
 }
 
 .cgs-fw-dock-pill:focus-visible {
@@ -405,7 +406,7 @@
   gap: 5px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--fw-accent-bg);
   background: var(--fw-accent-bg);
   color: var(--fw-accent-fg);
@@ -435,21 +436,23 @@
   height: 26px;
   padding: 0 9px;
   border-radius: 6px;
-  border: 1px solid var(--fw-border);
-  background: var(--fw-btn-bg);
-  color: var(--fw-text);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fw-text-muted);
   font-family: inherit;
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   transition:
     background-color 120ms ease,
-    border-color 120ms ease;
+    border-color 120ms ease,
+    color 120ms ease;
 }
 
 .labs-hub-toolkit-float:hover {
   background: var(--fw-btn-hover);
-  border-color: var(--fw-border-focused);
+  border-color: transparent;
+  color: var(--fw-text);
 }
 
 .labs-hub-toolkit-float:focus-visible {
@@ -523,15 +526,16 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: none;
   font-family: inherit;
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
   transition:
     background-color 120ms ease,
-    border-color 120ms ease;
+    color 120ms ease;
 }
 
 .cgs-fw-provenance-pill:focus-visible {
@@ -540,27 +544,23 @@
 }
 
 .cgs-fw-provenance-pill.is-native {
-  background: rgba(16, 185, 129, 0.18);
+  background: rgba(16, 185, 129, 0.16);
   color: #6ee7b7;
-  border: 1px solid rgba(52, 211, 153, 0.48);
 }
 
 [data-theme='light'] .cgs-fw-provenance-pill.is-native {
   background: #e6f6ef;
   color: #065f46;
-  border-color: #6ee7b7;
 }
 
 .cgs-fw-provenance-pill.is-preview {
-  background: rgba(148, 163, 184, 0.16);
-  color: #e2e8f0;
-  border: 1px solid rgba(148, 163, 184, 0.42);
+  background: var(--fw-surface-elevated);
+  color: var(--fw-text-muted);
 }
 
 [data-theme='light'] .cgs-fw-provenance-pill.is-preview {
-  background: #f1f5f9;
-  color: #1e293b;
-  border-color: #94a3b8;
+  background: var(--fw-surface-elevated);
+  color: var(--fw-text-muted);
 }
 
 @media (prefers-reduced-motion: reduce) {

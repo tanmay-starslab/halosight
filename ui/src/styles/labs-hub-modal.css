@@ -21,8 +21,8 @@
   height: min(86vh, 840px);
   display: flex;
   flex-direction: column;
-  background: var(--bg-surface-solid);
-  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-1);
+  border: 1px solid var(--border-subtle);
   border-radius: 14px;
   box-shadow: var(--shadow-modal);
   overflow: hidden;
@@ -38,8 +38,8 @@
   justify-content: space-between;
   gap: 16px;
   padding: 16px 20px 14px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface-1);
   flex-shrink: 0;
   flex-wrap: wrap;
 }
@@ -97,7 +97,7 @@
   height: 34px;
   padding: 0 12px 0 32px;
   border-radius: 8px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface-2);
   color: var(--text-primary);
   font-size: 13px;
@@ -115,7 +115,7 @@
 }
 
 [data-theme='light'] .labs-hub-search {
-  background: #ffffff;
+  background: var(--bg-surface-1);
 }
 
 .labs-hub-close-btn {
@@ -124,9 +124,9 @@
   gap: 6px;
   height: 34px;
   padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface-2);
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 500;
@@ -137,7 +137,7 @@
 
 .labs-hub-close-btn:hover {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  border-color: transparent;
   color: var(--text-primary);
 }
 
@@ -151,8 +151,8 @@
   align-items: center;
   gap: 6px;
   padding: 10px 20px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface-1);
   overflow-x: auto;
   flex-shrink: 0;
 }
@@ -238,7 +238,7 @@
   gap: 10px;
   padding: 11px 12px;
   border-radius: 9px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface-2);
   color: var(--text-primary);
   text-align: left;
@@ -247,7 +247,7 @@
 }
 
 [data-theme='light'] .labs-hub-card {
-  background: #ffffff;
+  background: var(--bg-surface-1);
 }
 
 .labs-hub-card:hover {
@@ -355,16 +355,18 @@
   height: 32px;
   padding: 0 14px;
   border-radius: 7px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-surface-2);
-  color: var(--text-primary);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  transition: background-color 140ms var(--ease-crisp), color 140ms var(--ease-crisp);
 }
 
 .labs-hub-clear-btn:hover {
   background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .labs-hub-clear-btn:focus-visible {
@@ -400,14 +402,14 @@
   gap: 8px;
   padding: 11px 12px;
   border-radius: 10px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface-2);
   color: var(--text-primary);
   transition: border-color 140ms var(--ease-crisp), background-color 140ms var(--ease-crisp);
 }
 
 [data-theme='light'] .labs-hub-toolkit-card {
-  background: #ffffff;
+  background: var(--bg-surface-1);
 }
 
 .labs-hub-toolkit-card:hover {
@@ -416,7 +418,7 @@
 }
 
 [data-theme='light'] .labs-hub-toolkit-card:hover {
-  background: #f8fafc;
+  background: var(--bg-surface-2);
 }
 
 .labs-hub-toolkit-top {
@@ -582,33 +584,29 @@
   display: inline-flex;
   align-items: center;
   padding: 2px 7px;
-  border-radius: 5px;
+  border-radius: 6px;
   font-size: 10.5px;
   font-weight: 600;
-  border: 1px solid var(--border-hairline);
+  border: none;
 }
 
 .labs-hub-toolkit-badge.is-rust {
   background: rgba(16, 185, 129, 0.14);
-  border-color: rgba(16, 185, 129, 0.36);
-  color: #34d399;
+  color: #6ee7b7;
 }
 
 [data-theme='light'] .labs-hub-toolkit-badge.is-rust {
   background: #e6f6ef;
-  border-color: #86d3b2;
   color: #065f46;
 }
 
 .labs-hub-toolkit-badge.is-bridge {
   background: rgba(56, 189, 248, 0.14);
-  border-color: rgba(56, 189, 248, 0.36);
   color: #7dd3fc;
 }
 
 [data-theme='light'] .labs-hub-toolkit-badge.is-bridge {
   background: #e7f2fc;
-  border-color: #93c5fd;
   color: #0c4a6e;
 }
 
@@ -630,8 +628,8 @@
   min-height: 30px;
   padding: 0 10px;
   border-radius: 7px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface-2);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
@@ -643,7 +641,7 @@
 
 .labs-hub-explainer-toggle:hover {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  border-color: transparent;
   color: var(--text-primary);
 }
 
@@ -655,9 +653,9 @@
 }
 
 [data-theme='light'] .labs-hub-explainer-toggle {
-  background: #ffffff;
-  color: #334155;
-  border-color: rgba(15, 23, 42, 0.18);
+  background: transparent;
+  color: var(--text-secondary);
+  border-color: transparent;
 }
 
 [data-theme='light'] .labs-hub-explainer-toggle.active {
@@ -725,7 +723,7 @@
   gap: 6px;
   padding: 11px 12px;
   border-radius: 9px;
-  border: 1px solid var(--accent-border, var(--border-strong));
+  border: 1px solid var(--border-subtle);
   background: var(--bg-surface-2);
   color: var(--text-primary);
   text-align: left;
@@ -734,8 +732,8 @@
 }
 
 [data-theme='light'] .labs-hub-mission-card {
-  background: #ffffff;
-  border-color: rgba(37, 99, 235, 0.28);
+  background: var(--bg-surface-1);
+  border-color: var(--border-subtle);
 }
 
 .labs-hub-mission-card:hover {
@@ -745,8 +743,8 @@
 }
 
 [data-theme='light'] .labs-hub-mission-card:hover {
-  background: #f8fafc;
-  border-color: #2563eb;
+  background: var(--bg-surface-2);
+  border-color: var(--border-strong);
 }
 
 .labs-hub-mission-card:focus-visible {
