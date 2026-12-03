@@ -980,7 +980,7 @@ export class SpectraPane {
   private viewMode: SpectraViewMode = 'spectra';
   private spectraLayoutMode: SpectraLayoutMode = 'grid';
   private analysisView: AnalysisView | null = null;
-  private analysisViewPromise: Promise<AnalysisView> | null = null;
+  private analysisViewPromise: Promise<AnalysisView | null> | null = null;
   private selectedCloudyModel: CloudyModelId = 'c17-fg11';
   private pendingAnalysisIonId: string | null = null;
   private pendingAnalysisLocalSurvey: {
@@ -1105,6 +1105,9 @@ export class SpectraPane {
   private localSurveyMenuOpen = false;
   private localSurveySelectedCount: 36 | 64 | 100 = 64;
   private localSurveyAbort: AbortController | null = null;
+  private destroyed = false;
+  private resizeRafId: number | null = null;
+  private analysisResizeRafId: number | null = null;
   private snapHostedBtn!: HTMLButtonElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
@@ -1521,11 +1524,13 @@ export class SpectraPane {
     return changed;
   }
 
-  async ensureAnalysisViewLoaded(): Promise<AnalysisView> {
+  async ensureAnalysisViewLoaded(): Promise<AnalysisView | null> {
+    if (this.destroyed) return null;
     if (this.analysisView) return this.analysisView;
     if (!this.analysisViewPromise) {
       this.analysisViewPromise = import('./AnalysisView')
         .then(({ AnalysisView }) => {
+          if (this.destroyed) return null;
           const av = new AnalysisView({
             onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
             onCloudyModelChange: (model) => {
@@ -1836,7 +1841,33 @@ export class SpectraPane {
       this.setControlsOpen(false);
     }
     this.syncControlsBarVisibility();
-    requestAnimationFrame(() => this.resize());
+    this.scheduleResize();
+  }
+
+  private scheduleResize(): void {
+    if (this.destroyed) return;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+      if (this.destroyed) return;
+      this.resize();
+    });
+  }
+
+  private scheduleAnalysisResize(av: AnalysisView | null): void {
+    if (this.destroyed || !av) return;
+    if (this.analysisResizeRafId !== null) {
+      cancelAnimationFrame(this.analysisResizeRafId);
+      this.analysisResizeRafId = null;
+    }
+    this.analysisResizeRafId = requestAnimationFrame(() => {
+      this.analysisResizeRafId = null;
+      if (this.destroyed) return;
+      av.resize();
+    });
   }
 
   public toggleControlsBar(): boolean {
@@ -5403,18 +5434,19 @@ export class SpectraPane {
         if (isAnalysis) {
           if (this.analysisView) {
             this.syncAnalysisView(store.get());
-            requestAnimationFrame(() => this.analysisView?.resize());
+            this.scheduleAnalysisResize(this.analysisView);
           } else {
             void this.ensureAnalysisViewLoaded().then((av) => {
+              if (!av || this.destroyed) return;
               if (this.viewMode === 'analysis') {
                 av.setVisible(true);
                 this.syncAnalysisView(store.get());
-                requestAnimationFrame(() => av.resize());
+                this.scheduleAnalysisResize(av);
               }
             });
           }
         } else {
-          requestAnimationFrame(() => this.resize());
+          this.scheduleResize();
         }
       });
     });
@@ -7754,6 +7786,7 @@ export class SpectraPane {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.pointerMoveScheduler?.cancel();
     this.pendingPointerEv = null;
     this.unsubStore?.();
@@ -7771,12 +7804,27 @@ export class SpectraPane {
       cancelAnimationFrame(this.pendingFrame);
       this.pendingFrame = 0;
     }
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    if (this.analysisResizeRafId !== null) {
+      cancelAnimationFrame(this.analysisResizeRafId);
+      this.analysisResizeRafId = null;
+    }
     this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.localSurveyAbort?.abort();
+    this.localSurveyAbort = null;
     this.cancelHoverHighlight();
     this.cancelPendingStackClick();
     if (this.prefetchTimer !== null) {
       window.clearTimeout(this.prefetchTimer);
       this.prefetchTimer = null;
+    }
+    if (this.xcorrHoverTimer !== null) {
+      window.clearTimeout(this.xcorrHoverTimer);
+      this.xcorrHoverTimer = null;
     }
     if (this.copyLatexTimer !== null) {
       window.clearTimeout(this.copyLatexTimer);
@@ -7793,5 +7841,7 @@ export class SpectraPane {
     window.removeEventListener('click', this.onWindowClickBound);
     window.removeEventListener('keydown', this.onWindowKeyDownBound);
     this.analysisView?.destroy();
+    this.analysisView = null;
+    this.analysisViewPromise = null;
   }
 }

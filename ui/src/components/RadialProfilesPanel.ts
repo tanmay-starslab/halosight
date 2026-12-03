@@ -532,6 +532,9 @@ export class RadialProfilesPanel {
   private ctxs!: Record<PanelId, CanvasRenderingContext2D>;
   private plotMetas: Partial<Record<PanelId, ChartPlotMeta>> = {};
   private resizeObserver: ResizeObserver;
+  private destroyed = false;
+  private resizeRafId: number | null = null;
+  private exportFlashTimers = new Set<number>();
 
   constructor() {
     ensureStyles();
@@ -767,13 +770,17 @@ export class RadialProfilesPanel {
   }
 
   private flashExportButton(btn: HTMLButtonElement, label: string): void {
+    if (this.destroyed) return;
     const span = btn.querySelector('span');
     btn.classList.add('is-done');
     if (span) span.textContent = 'Saved';
-    window.setTimeout(() => {
+    const timerId = window.setTimeout(() => {
+      this.exportFlashTimers.delete(timerId);
+      if (this.destroyed) return;
       btn.classList.remove('is-done');
       if (span) span.textContent = label;
     }, 1100);
+    this.exportFlashTimers.add(timerId);
   }
 
   private safeSlug(): string {
@@ -788,7 +795,15 @@ export class RadialProfilesPanel {
       if (changed || !this.data) {
         this.refresh(false);
       }
-      requestAnimationFrame(() => this.resize());
+      if (this.resizeRafId !== null) {
+        cancelAnimationFrame(this.resizeRafId);
+        this.resizeRafId = null;
+      }
+      this.resizeRafId = requestAnimationFrame(() => {
+        this.resizeRafId = null;
+        if (this.destroyed) return;
+        this.resize();
+      });
     } else {
       this.hoveredBinIdx = null;
       this.hoveredPanel = null;
@@ -1960,8 +1975,19 @@ export class RadialProfilesPanel {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    for (const timerId of this.exportFlashTimers) {
+      window.clearTimeout(timerId);
+    }
+    this.exportFlashTimers.clear();
     this.abortCtrl?.abort();
+    this.abortCtrl = null;
     this.obsCrossmatchAbort?.abort();
+    this.obsCrossmatchAbort = null;
     this.obsPicker.dispose();
     this.resizeObserver.disconnect();
   }
