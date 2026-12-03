@@ -14,11 +14,12 @@ use axum::{
     Json,
 };
 use cgs_core::packfile::{
-    PackDtype, PackTocEntry, PackfileError, PackfileHeader, PackfileReader, MAX_KEY_PART_BYTES,
+    PackDtype, PackTocEntry, PackfileError, PackfileHeader, PackfileLimits, PackfileReader,
+    MAX_KEY_PART_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
@@ -34,6 +35,37 @@ pub const MAX_CONCURRENT_PACKFILE_DECODES: usize = 4;
 
 /// Maximum number of validated packfile readers/TOCs kept cached in memory per server.
 const MAX_CACHED_PACKFILES: usize = 32;
+
+/// Tighter HTTP-layer safety bounds for `.cgs-pack` files served over the API.
+/// Sized comfortably for `256^3` `f32` volumetric bricks (`64 MiB` raw) with headroom while
+/// keeping peak per-request decode memory bounded.
+pub const HTTP_PACKFILE_LIMITS: PackfileLimits = PackfileLimits {
+    max_entries: 16_384,
+    max_toc_bytes: 4 * 1024 * 1024,
+    max_entry_raw_bytes: 128 * 1024 * 1024,
+    max_entry_compressed_bytes: 128 * 1024 * 1024,
+};
+
+/// Open a canonicalized packfile path for reading without following symlinks on Unix,
+/// verifying via the opened file descriptor that it is a regular file.
+fn open_regular_nofollow(canonical_path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(canonical_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "packfile path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
 
 /// Canonical header names returned on successful `GET /api/packfile/entry` responses.
 pub const HEADER_PACK_DIMS: &str = "x-cgs-pack-dims";
@@ -117,20 +149,28 @@ impl PackfileCache {
     }
 
     /// Return a cached `(PackfileHeader, reader)` if the file metadata matches,
-    /// otherwise open, validate, and cache the packfile.
+    /// otherwise open with `O_NOFOLLOW`, stamp from the opened file descriptor,
+    /// validate with HTTP-layer limits, and cache the packfile.
     fn get_or_open(
         &self,
         canonical_path: &Path,
     ) -> Result<(PackfileHeader, SharedPackfileReader), PackfileError> {
-        let meta = std::fs::metadata(canonical_path)?;
-        let stamp = FileStamp::from_metadata(&meta);
+        // Fast path: inspect without following symlinks so cache hits avoid open().
+        let stat_meta = std::fs::symlink_metadata(canonical_path)?;
+        if stat_meta.file_type().is_symlink() || !stat_meta.is_file() {
+            return Err(PackfileError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "packfile path is not a regular file or is a symlink",
+            )));
+        }
+        let stat_stamp = FileStamp::from_metadata(&stat_meta);
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if guard
                 .entries
                 .get(canonical_path)
-                .is_some_and(|entry| entry.stamp == stamp)
+                .is_some_and(|entry| entry.stamp == stat_stamp)
             {
                 guard.seq = guard.seq.wrapping_add(1);
                 let seq = guard.seq;
@@ -140,9 +180,27 @@ impl PackfileCache {
             }
         }
 
-        // Open and CRC-validate outside the cache lock so concurrent requests to other
+        // Open once with O_NOFOLLOW and compute FileStamp from the opened FD so the cached
+        // stamp always matches the exact reader handle (eliminating TOCTOU races).
+        let file = match open_regular_nofollow(canonical_path) {
+            Ok(file) => file,
+            Err(err) => {
+                self.remove(canonical_path);
+                return Err(PackfileError::Io(err));
+            }
+        };
+        let fd_meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.remove(canonical_path);
+                return Err(PackfileError::Io(err));
+            }
+        };
+        let fd_stamp = FileStamp::from_metadata(&fd_meta);
+
+        // Validate TOC and CRC outside the cache lock so concurrent requests to other
         // packfiles are never blocked by disk I/O.
-        let reader = match PackfileReader::open(canonical_path) {
+        let reader = match PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS) {
             Ok(reader) => reader,
             Err(err) => {
                 self.remove(canonical_path);
@@ -154,9 +212,24 @@ impl PackfileCache {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if !guard.entries.contains_key(canonical_path)
-                && guard.entries.len() >= MAX_CACHED_PACKFILES
-            {
+            if let Some(existing) = guard.entries.get(canonical_path) {
+                if existing.stamp == fd_stamp {
+                    guard.seq = guard.seq.wrapping_add(1);
+                    let seq = guard.seq;
+                    let entry = guard.entries.get_mut(canonical_path).expect("checked above");
+                    entry.last_used_seq = seq;
+                    return Ok((entry.header, Arc::clone(&entry.reader)));
+                }
+                // Avoid letting a slower/older concurrent open overwrite a newer entry that
+                // already matches the current on-disk file.
+                let current_on_disk = std::fs::symlink_metadata(canonical_path)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                    .map(|m| FileStamp::from_metadata(&m));
+                if current_on_disk == Some(existing.stamp) {
+                    return Ok((header, reader_arc));
+                }
+            } else if guard.entries.len() >= MAX_CACHED_PACKFILES {
                 if let Some(evict_key) = guard
                     .entries
                     .iter()
@@ -171,7 +244,7 @@ impl PackfileCache {
             guard.entries.insert(
                 canonical_path.to_path_buf(),
                 CachedPackfile {
-                    stamp,
+                    stamp: fd_stamp,
                     header,
                     reader: Arc::clone(&reader_arc),
                     last_used_seq: seq,
@@ -180,6 +253,15 @@ impl PackfileCache {
         }
 
         Ok((header, reader_arc))
+    }
+
+    fn get_cached_header(&self, canonical_path: &Path, stamp: FileStamp) -> Option<PackfileHeader> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .get(canonical_path)
+            .filter(|entry| entry.stamp == stamp)
+            .map(|entry| entry.header)
     }
 
     fn remove(&self, canonical_path: &Path) {
@@ -361,10 +443,8 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
         };
     };
 
-    let mut files = Vec::new();
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut active_files = HashSet::new();
-    let mut total_entries: u64 = 0;
-    let mut total_size_bytes: u64 = 0;
 
     for dir_entry in read_dir.flatten() {
         let os_name = dir_entry.file_name();
@@ -382,16 +462,53 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
             continue;
         }
         active_files.insert(canonical_file.clone());
-        let size_bytes = std::fs::metadata(&canonical_file)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        candidates.push((filename.to_owned(), canonical_file));
+    }
 
-        match cache.get_or_open(&canonical_file) {
-            Ok((header, _reader)) => {
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // When the directory holds more packfiles than the LRU cache capacity, fully validate
+    // uncached files without inserting them into the cache so status polls never thrash the
+    // 32-entry LRU while still verifying TOC CRCs and payload bounds before reporting `valid`.
+    let bypass_cache_insert = candidates.len() > MAX_CACHED_PACKFILES;
+
+    let mut files = Vec::with_capacity(candidates.len());
+    let mut total_entries: u64 = 0;
+    let mut total_size_bytes: u64 = 0;
+
+    for (filename, canonical_file) in candidates {
+        let Ok(meta) = std::fs::symlink_metadata(&canonical_file) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let size_bytes = meta.len();
+        let stamp = FileStamp::from_metadata(&meta);
+
+        let inspect_result = if bypass_cache_insert {
+            if let Some(header) = cache.get_cached_header(&canonical_file, stamp) {
+                Ok(header)
+            } else {
+                open_regular_nofollow(&canonical_file)
+                    .map_err(PackfileError::Io)
+                    .and_then(|file| {
+                        PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS)
+                            .map(|reader| *reader.header())
+                    })
+            }
+        } else {
+            cache
+                .get_or_open(&canonical_file)
+                .map(|(header, _reader)| header)
+        };
+
+        match inspect_result {
+            Ok(header) => {
                 total_entries = total_entries.saturating_add(header.entry_count as u64);
                 total_size_bytes = total_size_bytes.saturating_add(size_bytes);
                 files.push(PackfileFileInfo {
-                    filename: filename.to_owned(),
+                    filename,
                     entry_count: header.entry_count,
                     size_bytes,
                     version: header.version,
@@ -402,7 +519,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
             Err(err) => {
                 total_size_bytes = total_size_bytes.saturating_add(size_bytes);
                 files.push(PackfileFileInfo {
-                    filename: filename.to_owned(),
+                    filename,
                     entry_count: 0,
                     size_bytes,
                     version: 0,
@@ -415,7 +532,6 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
 
     cache.retain_in_dir(&canonical_dir, &active_files);
 
-    files.sort_by(|a, b| a.filename.cmp(&b.filename));
     let file_count = files.len();
     let offline_ready = files.iter().any(|f| f.valid && f.entry_count > 0);
 
@@ -432,13 +548,22 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
 
 /// `GET /api/packfile/status`
 ///
-/// Inspects the configured `CGS_PACK_DIR` (if any) on a blocking worker thread and
-/// reports discovered `.cgs-pack` files, total entry count, total size in bytes,
-/// and whether offline packfile lookups are ready.
+/// Inspects the configured `CGS_PACK_DIR` (if any) on a blocking worker thread guarded by
+/// `packfile_decode_sem` and reports discovered `.cgs-pack` files, total entry count, total
+/// size in bytes, and whether offline packfile lookups are ready.
 pub async fn packfile_status_handler(State(state): State<AppState>) -> Response {
+    let permit = match Arc::clone(&state.packfile_decode_sem).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return internal_error("packfile decode semaphore closed"),
+    };
     let pack_dir = state.pack_dir.clone();
     let cache = Arc::clone(&state.packfile_cache);
-    match tokio::task::spawn_blocking(move || scan_pack_dir(pack_dir, cache)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scan_pack_dir(pack_dir, cache)
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(err) => internal_error(format!("packfile status task failed: {err}")),
     }
@@ -584,5 +709,64 @@ pub async fn packfile_entry_handler(
         }
         Ok(Err(EntryLookupError::CorruptOrIo(msg))) => internal_error(msg),
         Err(err) => internal_error(format!("packfile entry task failed: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgs_core::packfile::{CompressionCodec, PackfileWriter};
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_rejects_symlink_and_cache_handles_atomic_replace() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::test_temp::TestTempDir::new("cgs-packfile-nofollow");
+        let target_v1 = dir.path().join("v1.cgs-pack");
+        let target_v2 = dir.path().join("v2.cgs-pack");
+        let link_path = dir.path().join("alias.cgs-pack");
+
+        for (path, fill) in [(&target_v1, 1u8), (&target_v2, 2u8)] {
+            let mut w = PackfileWriter::create(path).unwrap();
+            w.write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[fill; 8],
+                CompressionCodec::None,
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        symlink(&target_v1, &link_path).unwrap();
+
+        // Direct open with O_NOFOLLOW must reject symlinks.
+        assert!(open_regular_nofollow(&link_path).is_err());
+
+        // Cache rejects symlink path and properly invalidates on atomic file replacement.
+        let cache = PackfileCache::new();
+        assert!(cache.get_or_open(&link_path).is_err());
+
+        let live_path = dir.path().join("live.cgs-pack");
+        std::fs::copy(&target_v1, &live_path).unwrap();
+        let (_, r1) = cache.get_or_open(&live_path).unwrap();
+        let b1 = r1
+            .lock()
+            .unwrap()
+            .read_bytes(&packfile_object_id("TNG50-1", "099"), 0, "density")
+            .unwrap();
+        assert_eq!(b1, vec![1u8; 8]);
+
+        // Atomic rename replacement with new inode must invalidate cached reader.
+        std::fs::rename(&target_v2, &live_path).unwrap();
+        let (_, r2) = cache.get_or_open(&live_path).unwrap();
+        let b2 = r2
+            .lock()
+            .unwrap()
+            .read_bytes(&packfile_object_id("TNG50-1", "099"), 0, "density")
+            .unwrap();
+        assert_eq!(b2, vec![2u8; 8]);
     }
 }

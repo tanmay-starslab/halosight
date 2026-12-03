@@ -18,6 +18,7 @@
 //! - Curated JWST CEERS / JADES / GLASS high-z benchmark presets plus CSV and ApJ LaTeX export.
 
 use serde::{Deserialize, Serialize};
+use std::f64::consts::LN_10;
 use std::fmt::Write as _;
 
 /// Case B intrinsic Balmer decrement `Hα / Hβ` at `T_e = 10^4 K`, `n_e = 10^2 cm^-3`
@@ -376,68 +377,60 @@ pub struct JwstNebularAnalysisResult {
 /// Cardelli, Clayton & Mathis (1989, ApJ 345, 245) optical/NIR `k(λ) = A(λ) / E(B-V)`
 /// for `R_V = 3.1` (wavelength in Angstroms).
 pub fn cardelli89_k_lambda(lambda_angstrom: f64) -> f64 {
-    let r_v = 3.1;
+    const R_V: f64 = 3.1;
     let x = 1.0e4 / lambda_angstrom.max(1000.0); // inverse microns
     let (a, b) = if x < 1.1 {
         // Infrared
         let x161 = x.powf(1.61);
         (0.574 * x161, -0.527 * x161)
     } else if x <= 3.3 {
-        // Optical / NIR polynomial in y = x - 1.82
+        // Optical / NIR polynomial in y = x - 1.82 via Horner's method
         let y = x - 1.82;
         let a = 1.0
-            + 0.17699 * y
-            - 0.50447 * y.powi(2)
-            - 0.02427 * y.powi(3)
-            + 0.72085 * y.powi(4)
-            + 0.01979 * y.powi(5)
-            - 0.77530 * y.powi(6)
-            + 0.32999 * y.powi(7);
-        let b = 1.41338 * y
-            + 2.28305 * y.powi(2)
-            + 1.07233 * y.powi(3)
-            - 5.38434 * y.powi(4)
-            - 0.62251 * y.powi(5)
-            + 5.30260 * y.powi(6)
-            - 2.09002 * y.powi(7);
+            + y * (0.17699
+                + y * (-0.50447
+                    + y * (-0.02427
+                        + y * (0.72085 + y * (0.01979 + y * (-0.77530 + 0.32999 * y))))));
+        let b = y
+            * (1.41338
+                + y * (2.28305
+                    + y * (1.07233
+                        + y * (-5.38434 + y * (-0.62251 + y * (5.30260 - 2.09002 * y))))));
         (a, b)
     } else if x <= 8.0 {
         // Near-UV (3.3 < x <= 8.0 um^-1), Cardelli, Clayton & Mathis (1989) Eqs. (4a)-(4b)
-        let fa = if x >= 5.9 {
+        let (fa, fb) = if x >= 5.9 {
             let d = x - 5.9;
-            -0.04473 * d.powi(2) - 0.009779 * d.powi(3)
+            let d2 = d * d;
+            (d2 * (-0.04473 - 0.009779 * d), d2 * (0.2130 + 0.1207 * d))
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        let fb = if x >= 5.9 {
-            let d = x - 5.9;
-            0.2130 * d.powi(2) + 0.1207 * d.powi(3)
-        } else {
-            0.0
-        };
-        let denom = (x - 4.67).powi(2) + 0.341;
-        let a = 1.752 - 0.316 * x - 0.104 / denom + fa;
-        let b = -3.090 + 1.825 * x + 1.206 / ((x - 4.62).powi(2) + 0.263) + fb;
+        let dx_a = x - 4.67;
+        let dx_b = x - 4.62;
+        let a = 1.752 - 0.316 * x - 0.104 / (dx_a * dx_a + 0.341) + fa;
+        let b = -3.090 + 1.825 * x + 1.206 / (dx_b * dx_b + 0.263) + fb;
         (a, b)
     } else {
         // Far-UV (8.0 < x <= 10.0 um^-1), Cardelli, Clayton & Mathis (1989) Eqs. (5a)-(5b)
         let d = x - 8.0;
-        let a = -1.073 - 0.628 * d + 0.137 * d.powi(2) - 0.070 * d.powi(3);
-        let b = 13.670 + 4.257 * d - 0.420 * d.powi(2) + 0.374 * d.powi(3);
+        let a = -1.073 + d * (-0.628 + d * (0.137 - 0.070 * d));
+        let b = 13.670 + d * (4.257 + d * (-0.420 + 0.374 * d));
         (a, b)
     };
-    (a + b / r_v) * r_v
+    a * R_V + b
 }
 
 /// Calzetti et al. (2000, ApJ 533, 682) starburst attenuation `k(λ)` (`R_V = 4.05`,
 /// wavelength in Angstroms).
 pub fn calzetti00_k_lambda(lambda_angstrom: f64) -> f64 {
-    let r_v = 4.05;
-    let lam_um = (lambda_angstrom / 1.0e4).clamp(0.12, 2.20);
+    const R_V: f64 = 4.05;
+    let lam_um = (lambda_angstrom * 1.0e-4).clamp(0.12, 2.20);
+    let inv = 1.0 / lam_um;
     if lam_um < 0.63 {
-        2.659 * (-2.156 + 1.509 / lam_um - 0.198 / lam_um.powi(2) + 0.011 / lam_um.powi(3)) + r_v
+        2.659 * (-2.156 + inv * (1.509 + inv * (-0.198 + 0.011 * inv))) + R_V
     } else {
-        2.659 * (-1.857 + 1.040 / lam_um) + r_v
+        2.659 * (-1.857 + 1.040 * inv) + R_V
     }
 }
 
@@ -457,6 +450,14 @@ pub fn balmer_decrement_ebv(obs_ha_hb: f64, law: DustLaw) -> f64 {
     }
     let k_hb = dust_k_lambda(law, WAVE_HBETA_4861_A);
     let k_ha = dust_k_lambda(law, WAVE_HALPHA_6563_A);
+    balmer_decrement_ebv_with_k(obs_ha_hb, k_hb, k_ha)
+}
+
+#[inline]
+fn balmer_decrement_ebv_with_k(obs_ha_hb: f64, k_hb: f64, k_ha: f64) -> f64 {
+    if !obs_ha_hb.is_finite() || obs_ha_hb <= BALMER_CASE_B_HA_HB {
+        return 0.0;
+    }
     let delta_k = (k_hb - k_ha).max(1.0e-6);
     ((2.5 / delta_k) * (obs_ha_hb / BALMER_CASE_B_HA_HB).log10()).max(0.0)
 }
@@ -467,7 +468,7 @@ pub fn deredden_flux(flux: f64, lambda_angstrom: f64, ebv: f64, law: DustLaw) ->
         return flux;
     }
     let k_lam = dust_k_lambda(law, lambda_angstrom);
-    flux * 10.0_f64.powf(0.4 * k_lam * ebv)
+    flux * (0.4 * LN_10 * k_lam * ebv).exp()
 }
 
 // ============================================================================
@@ -712,7 +713,7 @@ pub fn direct_te_oiii_k(r_o3_ratio: f64) -> Option<f64> {
     let log_r = r_o3_ratio.log10();
     let mut t3 = 1.5_f64; // initial guess 15,000 K
     for _ in 0..12 {
-        let ct = (8.44 - 1.09 * t3 + 0.5 * t3.powi(2) - 0.08 * t3.powi(3)).max(0.5);
+        let ct = (8.44 + t3 * (-1.09 + t3 * (0.5 - 0.08 * t3))).max(0.5);
         let denom = log_r - ct.log10();
         if denom <= 0.05 {
             return None;
@@ -743,13 +744,37 @@ pub fn compute_direct_te_metallicity(
     }
     let r_o3 = (f_4959 + f_5007) / f_4363;
     let te_oiii_k = direct_te_oiii_k(r_o3)?;
-    let t3 = te_oiii_k / 1.0e4;
+    Some(compute_direct_te_metallicity_with_te(
+        f_4363,
+        f_4959,
+        f_5007,
+        f_hbeta,
+        f_oii_sum,
+        ne_cm3,
+        r_o3,
+        te_oiii_k,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_direct_te_metallicity_with_te(
+    f_4363: f64,
+    f_4959: f64,
+    f_5007: f64,
+    f_hbeta: f64,
+    f_oii_sum: Option<f64>,
+    ne_cm3: f64,
+    r_o3: f64,
+    te_oiii_k: f64,
+) -> DirectTeResult {
+    let t3 = te_oiii_k * 1.0e-4;
     // Garnett (1992) low-ionization zone temperature relation
     let t2 = (0.7 * t3 + 0.3).clamp(0.5, 2.8);
     let te_oii_k = t2 * 1.0e4;
+    let inv_hb = 1.0 / f_hbeta;
 
     // Izotov et al. (2006) Eq. 3: 12 + log(O2+ / H+)
-    let log_o2plus_h = ((f_4959 + f_5007) / f_hbeta).log10()
+    let log_o2plus_h = ((f_4959 + f_5007) * inv_hb).log10()
         + 6.200
         + 1.251 / t3
         - 0.55 * t3.log10()
@@ -757,8 +782,8 @@ pub fn compute_direct_te_metallicity(
 
     // Izotov et al. (2006) Eq. 4: 12 + log(O+ / H+)
     let log_o1plus_h = f_oii_sum.filter(|&v| v > 0.0).map(|oii| {
-        let x_e = 1.0e-4 * ne_cm3 * t2.powf(-0.5);
-        (oii / f_hbeta).log10()
+        let x_e = 1.0e-4 * ne_cm3 / t2.sqrt();
+        (oii * inv_hb).log10()
             + 5.961
             + 1.676 / t2
             - 0.40 * t2.log10()
@@ -766,15 +791,15 @@ pub fn compute_direct_te_metallicity(
             + (1.0 + 1.35 * x_e).log10()
     });
 
-    let o2_lin = 10.0_f64.powf(log_o2plus_h - 12.0);
+    let o2_lin = ((log_o2plus_h - 12.0) * LN_10).exp();
     let o1_lin = log_o1plus_h
-        .map(|v| 10.0_f64.powf(v - 12.0))
+        .map(|v| ((v - 12.0) * LN_10).exp())
         .unwrap_or(0.0);
     let direct_12_plus_log_oh = 12.0 + (o2_lin + o1_lin).log10();
     // Solar oxygen abundance 12 + log(O/H)_sun = 8.69 (Asplund et al. 2009)
-    let z_over_zsun = 10.0_f64.powf(direct_12_plus_log_oh - 8.69);
+    let z_over_zsun = ((direct_12_plus_log_oh - 8.69) * LN_10).exp();
 
-    Some(DirectTeResult {
+    DirectTeResult {
         oiii_4363_to_5007: f_4363 / f_5007,
         r_o3_ratio: r_o3,
         te_oiii_k,
@@ -783,7 +808,7 @@ pub fn compute_direct_te_metallicity(
         log_o1plus_h,
         direct_12_plus_log_oh,
         z_over_zsun,
-    })
+    }
 }
 
 /// Compute strong-line metallicity calibrations (`N2`, `O3N2`, `R23`) and `O32` ionization parameter.
@@ -805,7 +830,7 @@ pub fn compute_strong_line_metallicity(
     let log_n2_pp04 = log_n2.clamp(-2.5, -0.3);
     let oh_n2_pp04_linear = 8.90 + 0.57 * log_n2_pp04;
     let oh_n2_pp04_cubic =
-        9.37 + 2.03 * log_n2_pp04 + 1.26 * log_n2_pp04.powi(2) + 0.32 * log_n2_pp04.powi(3);
+        9.37 + log_n2_pp04 * (2.03 + log_n2_pp04 * (1.26 + 0.32 * log_n2_pp04));
     let o3n2_pp04 = o3n2_index.clamp(-1.0, 2.5);
     let oh_o3n2_pp04 = 8.73 - 0.32 * o3n2_pp04;
     // Marino et al. (2013)
@@ -862,17 +887,24 @@ pub fn compute_strong_line_metallicity(
 
 /// Sample all BPT and VO87 demarcation curves for interactive plotting.
 pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
-    let mut bpt_nii_ke01 = Vec::new();
-    let mut bpt_nii_ka03 = Vec::new();
-    let mut bpt_nii_highz_jwst = Vec::new();
-    let mut bpt_nii_schawinski07 = Vec::new();
-    let mut vo87_sii_ke01 = Vec::new();
-    let mut vo87_sii_ke06_sy_liner = Vec::new();
-    let mut vo87_oi_ke01 = Vec::new();
-    let mut vo87_oi_ke06_sy_liner = Vec::new();
+    let mut bpt_nii_ke01 = Vec::with_capacity(81);
+    let mut bpt_nii_ka03 = Vec::with_capacity(81);
+    let mut bpt_nii_highz_jwst = Vec::with_capacity(81);
+    let mut bpt_nii_schawinski07 = Vec::with_capacity(32);
+    let mut vo87_sii_ke01 = Vec::with_capacity(81);
+    let mut vo87_sii_ke06_sy_liner = Vec::with_capacity(32);
+    let mut vo87_oi_ke01 = Vec::with_capacity(81);
+    let mut vo87_oi_ke06_sy_liner = Vec::with_capacity(48);
+
+    const STEP_BPT: f64 = 2.8 / 80.0;
+    const STEP_SII: f64 = 2.4 / 80.0;
+    const STEP_OI: f64 = 2.5 / 80.0;
+
+    let z_curve = if redshift > 4.0 { redshift } else { 6.0 };
+    let (hz_dx, hz_dy) = jwst_highz_bpt_shift(z_curve);
 
     for i in 0..=80 {
-        let x = -2.2 + 2.8 * (i as f64 / 80.0);
+        let x = -2.2 + (i as f64) * STEP_BPT;
         if let Some(y) = kewley01_bpt_nii(x) {
             if (-1.5..=1.6).contains(&y) {
                 bpt_nii_ke01.push(CurvePoint { x, y });
@@ -883,8 +915,9 @@ pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
                 bpt_nii_ka03.push(CurvePoint { x, y });
             }
         }
-        let z_curve = if redshift > 4.0 { redshift } else { 6.0 };
-        if let Some(y) = jwst_highz_bpt_nii_curve(x, z_curve) {
+        let x_shifted = x - hz_dx;
+        if x_shifted < 0.47 {
+            let y = 0.61 / (x_shifted - 0.47) + 1.19 + hz_dy;
             if (-1.5..=1.6).contains(&y) {
                 bpt_nii_highz_jwst.push(CurvePoint { x, y });
             }
@@ -898,7 +931,7 @@ pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
     }
 
     for i in 0..=80 {
-        let x = -1.8 + 2.4 * (i as f64 / 80.0);
+        let x = -1.8 + (i as f64) * STEP_SII;
         if let Some(y) = kewley01_vo87_sii(x) {
             if (-1.5..=1.6).contains(&y) {
                 vo87_sii_ke01.push(CurvePoint { x, y });
@@ -913,7 +946,7 @@ pub fn sample_diagnostic_curves(redshift: f64) -> DiagnosticCurves {
     }
 
     for i in 0..=80 {
-        let x = -2.6 + 2.5 * (i as f64 / 80.0);
+        let x = -2.6 + (i as f64) * STEP_OI;
         if let Some(y) = kewley01_vo87_oi(x) {
             if (-1.5..=1.6).contains(&y) {
                 vo87_oi_ke01.push(CurvePoint { x, y });
@@ -1168,14 +1201,22 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         .or_else(|| preset.as_ref().map(|p| p.label.clone()))
         .unwrap_or_else(|| format!("JWST Target (z = {redshift:.2})"));
 
-    // 1. Balmer decrement dust extinction
+    // 1. Balmer decrement dust extinction (hoist k_hb and k_ha across ebv + dereddening)
     let obs_ha_hb = fluxes.halpha_6563 / fluxes.hbeta_4861;
-    let ebv = balmer_decrement_ebv(obs_ha_hb, req.dust_law);
     let k_hb = dust_k_lambda(req.dust_law, WAVE_HBETA_4861_A);
     let k_ha = dust_k_lambda(req.dust_law, WAVE_HALPHA_6563_A);
+    let ebv = balmer_decrement_ebv_with_k(obs_ha_hb, k_hb, k_ha);
     let r_v = req.dust_law.r_v();
     let a_v_mag = r_v * ebv;
     let applied_ebv = if req.apply_dust_correction { ebv } else { 0.0 };
+    let dered_exp_scale = 0.4 * LN_10 * applied_ebv;
+    let dered_with_k = |flux: f64, k_lam: f64| -> f64 {
+        if applied_ebv <= 0.0 {
+            flux
+        } else {
+            flux * (dered_exp_scale * k_lam).exp()
+        }
+    };
 
     let dust = DustExtinctionResult {
         law: req.dust_law,
@@ -1203,7 +1244,7 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
             .oiii_4363
             .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OIII_4363_A, applied_ebv, req.dust_law)),
-        hbeta_4861: deredden_flux(fluxes.hbeta_4861, WAVE_HBETA_4861_A, applied_ebv, req.dust_law),
+        hbeta_4861: dered_with_k(fluxes.hbeta_4861, k_hb),
         oiii_4959: fluxes
             .oiii_4959
             .filter(|&v| v.is_finite() && v > 0.0)
@@ -1213,12 +1254,7 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
             .oi_6300
             .filter(|&v| v.is_finite() && v > 0.0)
             .map(|v| deredden_flux(v, WAVE_OI_6300_A, applied_ebv, req.dust_law)),
-        halpha_6563: deredden_flux(
-            fluxes.halpha_6563,
-            WAVE_HALPHA_6563_A,
-            applied_ebv,
-            req.dust_law,
-        ),
+        halpha_6563: dered_with_k(fluxes.halpha_6563, k_ha),
         nii_6584: deredden_flux(fluxes.nii_6584, WAVE_NII_6584_A, applied_ebv, req.dust_law),
         sii_6716: fluxes
             .sii_6716
@@ -1241,11 +1277,15 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         _ => None,
     };
 
-    // 2. Preliminary T_e([O III]) for density scaling
-    let prelim_te_k = dered
-        .oiii_4363
-        .and_then(|f4363| direct_te_oiii_k((f_4959 + dered.oiii_5007) / f4363))
-        .unwrap_or(1.0e4);
+    // 2. Direct T_e([O III]) computed once and reused for both density scaling and abundance
+    let direct_te_pair = dered.oiii_4363.and_then(|f4363| {
+        if f4363 <= 0.0 || dered.oiii_5007 <= 0.0 || dered.hbeta_4861 <= 0.0 {
+            return None;
+        }
+        let r_o3 = (f_4959 + dered.oiii_5007) / f4363;
+        direct_te_oiii_k(r_o3).map(|te_k| (f4363, r_o3, te_k))
+    });
+    let prelim_te_k = direct_te_pair.map(|(_, _, te_k)| te_k).unwrap_or(1.0e4);
 
     // 3. Electron density n_e from [S II] and [O II] doublets
     let ne_sii = match (dered.sii_6716, dered.sii_6731) {
@@ -1262,15 +1302,17 @@ pub fn analyze_jwst_nebular(req: &JwstNebularRequest) -> Result<JwstNebularAnaly
         .or_else(|| ne_oii.as_ref().map(|d| d.ne_cm3))
         .unwrap_or(100.0);
 
-    // 4. Direct T_e metallicity
-    let direct_te = dered.oiii_4363.and_then(|f4363| {
-        compute_direct_te_metallicity(
+    // 4. Direct T_e metallicity (reusing precomputed T_e([O III]))
+    let direct_te = direct_te_pair.map(|(f4363, r_o3, te_oiii_k)| {
+        compute_direct_te_metallicity_with_te(
             f4363,
             f_4959,
             dered.oiii_5007,
             dered.hbeta_4861,
             f_oii_sum,
             adopted_ne_cm3,
+            r_o3,
+            te_oiii_k,
         )
     });
 
@@ -1898,5 +1940,92 @@ mod tests {
             (k_hi - k_lo).abs() < 0.05,
             "CCM89 discontinuity at 1250 A: k(1250.1)={k_lo:.4}, k(1249.9)={k_hi:.4}"
         );
+    }
+
+    #[test]
+    fn wave95a_jwst_nebular_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. CCM89 & Calzetti00 Horner/reciprocal parity across IR, optical, NUV, FUV
+        for &lam in &[1050.0_f64, 1500.0, 2175.0, 3727.0, 4861.33, 6562.8, 12000.0] {
+            let x = 1.0e4 / lam.max(1000.0);
+            let k_ccm_ref = if x < 1.1 {
+                let x161 = x.powf(1.61);
+                (0.574 * x161 + (-0.527 * x161) / 3.1) * 3.1
+            } else if x <= 3.3 {
+                let y = x - 1.82;
+                let a = 1.0 + 0.17699 * y - 0.50447 * y.powi(2) - 0.02427 * y.powi(3)
+                    + 0.72085 * y.powi(4) + 0.01979 * y.powi(5) - 0.77530 * y.powi(6)
+                    + 0.32999 * y.powi(7);
+                let b = 1.41338 * y + 2.28305 * y.powi(2) + 1.07233 * y.powi(3)
+                    - 5.38434 * y.powi(4) - 0.62251 * y.powi(5) + 5.30260 * y.powi(6)
+                    - 2.09002 * y.powi(7);
+                (a + b / 3.1) * 3.1
+            } else if x <= 8.0 {
+                let fa = if x >= 5.9 {
+                    let d = x - 5.9;
+                    -0.04473 * d.powi(2) - 0.009779 * d.powi(3)
+                } else {
+                    0.0
+                };
+                let fb = if x >= 5.9 {
+                    let d = x - 5.9;
+                    0.2130 * d.powi(2) + 0.1207 * d.powi(3)
+                } else {
+                    0.0
+                };
+                let a = 1.752 - 0.316 * x - 0.104 / ((x - 4.67).powi(2) + 0.341) + fa;
+                let b = -3.090 + 1.825 * x + 1.206 / ((x - 4.62).powi(2) + 0.263) + fb;
+                (a + b / 3.1) * 3.1
+            } else {
+                let d = x - 8.0;
+                let a = -1.073 - 0.628 * d + 0.137 * d.powi(2) - 0.070 * d.powi(3);
+                let b = 13.670 + 4.257 * d - 0.420 * d.powi(2) + 0.374 * d.powi(3);
+                (a + b / 3.1) * 3.1
+            };
+            assert!(
+                rel(cardelli89_k_lambda(lam), k_ccm_ref) <= 1.0e-12,
+                "CCM89 mismatch at {lam}"
+            );
+
+            let lum = (lam / 1.0e4).clamp(0.12, 2.20);
+            let k_cal_ref = if lum < 0.63 {
+                2.659 * (-2.156 + 1.509 / lum - 0.198 / lum.powi(2) + 0.011 / lum.powi(3)) + 4.05
+            } else {
+                2.659 * (-1.857 + 1.040 / lum) + 4.05
+            };
+            assert!(
+                rel(calzetti00_k_lambda(lam), k_cal_ref) <= 1.0e-12,
+                "Calzetti00 mismatch at {lam}"
+            );
+        }
+
+        // 2. Direct T_e and strong-line parity against explicit reference
+        let te_res = compute_direct_te_metallicity(15.2, 225.0, 670.0, 100.0, Some(39.0), 350.0)
+            .expect("direct Te must succeed");
+        let t2 = (0.7 * (te_res.te_oiii_k / 1.0e4) + 0.3).clamp(0.5, 2.8);
+        let x_e_ref = 1.0e-4 * 350.0 * t2.powf(-0.5);
+        let log_o1_ref = (39.0 / 100.0_f64).log10() + 5.961 + 1.676 / t2 - 0.40 * t2.log10()
+            - 0.034 * t2
+            + (1.0 + 1.35 * x_e_ref).log10();
+        assert!(rel(te_res.log_o1plus_h.unwrap(), log_o1_ref) <= 1.0e-12);
+
+        // 3. Full pipeline + hoisted curve sampling parity
+        let req = JwstNebularRequest {
+            preset_id: Some(JwstNebularPresetId::JadesGsZ7),
+            label: None,
+            redshift: Some(7.28),
+            dust_law: DustLaw::Calzetti00,
+            apply_dust_correction: true,
+            fluxes: None,
+        };
+        let res = analyze_jwst_nebular(&req).unwrap();
+        assert!(!res.curves.bpt_nii_highz_jwst.is_empty());
+        for pt in &res.curves.bpt_nii_highz_jwst {
+            let y_ref = jwst_highz_bpt_nii_curve(pt.x, 7.28).unwrap();
+            assert!(rel(pt.y, y_ref) <= 1.0e-12);
+        }
+        assert!(res.csv.contains("direct_12_plus_log_oh"));
+        assert!(res.apj_latex.contains("\\begin{deluxetable}"));
     }
 }

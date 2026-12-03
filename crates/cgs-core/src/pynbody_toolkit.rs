@@ -568,12 +568,12 @@ fn bessel_i1(x: f64) -> f64 {
     }
 }
 
+#[inline]
 #[allow(clippy::approx_constant)]
-fn bessel_k0(x: f64) -> f64 {
-    let ax = x.max(1e-12);
+fn bessel_k0_with_i0(ax: f64, i0: f64) -> f64 {
     if ax <= 2.0 {
-        let y = ax * ax / 4.0;
-        -(ax / 2.0).ln() * bessel_i0(ax)
+        let y = 0.25 * ax * ax;
+        -(0.5 * ax).ln() * i0
             + (-0.577_215_66
                 + y * (0.422_784_20
                     + y * (0.230_697_56
@@ -590,11 +590,11 @@ fn bessel_k0(x: f64) -> f64 {
     }
 }
 
-fn bessel_k1(x: f64) -> f64 {
-    let ax = x.max(1e-12);
+#[inline]
+fn bessel_k1_with_i1(ax: f64, i1: f64) -> f64 {
     if ax <= 2.0 {
-        let y = ax * ax / 4.0;
-        (ax / 2.0).ln() * bessel_i1(ax)
+        let y = 0.25 * ax * ax;
+        (0.5 * ax).ln() * i1
             + (1.0 / ax)
                 * (1.0
                     + y * (0.154_431_44
@@ -615,6 +615,7 @@ fn bessel_k1(x: f64) -> f64 {
 
 /// Freeman (1970) thin exponential disk circular velocity squared [km^2 s^-2]
 /// at radius `r_kpc` for total disk mass `m_disk_msun` and scale length `r_d_kpc`.
+#[inline]
 fn freeman_disk_v2(r_kpc: f64, m_disk_msun: f64, r_d_kpc: f64) -> f64 {
     if m_disk_msun <= 0.0 || r_d_kpc <= 0.0 || r_kpc <= 0.0 {
         return 0.0;
@@ -624,9 +625,14 @@ fn freeman_disk_v2(r_kpc: f64, m_disk_msun: f64, r_d_kpc: f64) -> f64 {
     if y > 18.0 {
         return (G_KPC_KMS2_MSUN * m_disk_msun / r_kpc).max(0.0);
     }
-    let bessel_term = (bessel_i0(y) * bessel_k0(y) - bessel_i1(y) * bessel_k1(y)).max(0.0);
-    let sigma0 = m_disk_msun / (2.0 * PI * r_d_kpc * r_d_kpc);
-    let v2 = 4.0 * PI * G_KPC_KMS2_MSUN * sigma0 * r_d_kpc * y * y * bessel_term;
+    let ay = y.max(1e-12);
+    let i0 = bessel_i0(ay);
+    let i1 = bessel_i1(ay);
+    let k0 = bessel_k0_with_i0(ay, i0);
+    let k1 = bessel_k1_with_i1(ay, i1);
+    let bessel_term = (i0 * k0 - i1 * k1).max(0.0);
+    // 4 * pi * G * (M / (2 * pi * r_d^2)) * r_d == 2 * G * M / r_d
+    let v2 = (2.0 * G_KPC_KMS2_MSUN * m_disk_msun / r_d_kpc) * y * y * bessel_term;
     if v2.is_finite() {
         v2.max(0.0)
     } else {
@@ -635,11 +641,12 @@ fn freeman_disk_v2(r_kpc: f64, m_disk_msun: f64, r_d_kpc: f64) -> f64 {
 }
 
 /// Flat LCDM cosmic time [Gyr] at redshift `z` (analytical integral for flat Omega_m + Omega_L = 1).
+#[inline]
 fn cosmic_time_gyr(z: f64) -> f64 {
     let zp1 = (1.0 + z.max(0.0)).max(1.0);
     // Hubble time t_H = 1 / H0 in Gyr (977.792 / H0).
     let t_h_gyr = 977.792_221_68 / H0_KMS_MPC;
-    let ratio = (OMEGA_L / OMEGA_M).sqrt() * zp1.powf(-1.5);
+    let ratio = (OMEGA_L / OMEGA_M).sqrt() / (zp1 * zp1.sqrt());
     (2.0 / (3.0 * OMEGA_L.sqrt())) * t_h_gyr * ratio.asinh()
 }
 
@@ -699,14 +706,6 @@ fn build_alignment_matrix(mode: AlignmentMode, inclination_rad: f64, pa_rad: f64
     }
 }
 
-/// Evaluate Gaussian PDF N(x | mu, sigma^2).
-#[inline]
-fn gaussian_pdf(x: f64, mu: f64, sigma: f64) -> f64 {
-    let inv_s = 1.0 / sigma.max(1e-6);
-    let z = (x - mu) * inv_s;
-    (inv_s / (2.0 * PI).sqrt()) * (-0.5 * z * z).exp()
-}
-
 /// Compute stellar kinematic circularity decomposition P(j_z / j_circ).
 fn compute_circularity(
     bulge_fraction: f64,
@@ -726,13 +725,13 @@ fn compute_circularity(
 
     let eps_min = -1.2_f64;
     let eps_max = 1.2_f64;
-    let n_bins: usize = 49;
-    let bin_width = (eps_max - eps_min) / (n_bins - 1) as f64;
+    const N_BINS: usize = 49;
+    let bin_width = (eps_max - eps_min) / (N_BINS - 1) as f64;
 
-    let mut raw_thin = Vec::with_capacity(n_bins);
-    let mut raw_thick = Vec::with_capacity(n_bins);
-    let mut raw_bulge = Vec::with_capacity(n_bins);
-    let mut eps_grid = Vec::with_capacity(n_bins);
+    let mut raw_thin = [0.0_f64; N_BINS];
+    let mut raw_thick = [0.0_f64; N_BINS];
+    let mut raw_bulge = [0.0_f64; N_BINS];
+    let mut eps_grid = [0.0_f64; N_BINS];
 
     let mu_thin = (0.93 - 0.14 * turb_ratio).clamp(0.78, 0.96);
     let sig_thin = (0.095 + 0.12 * turb_ratio).clamp(0.08, 0.20);
@@ -740,18 +739,32 @@ fn compute_circularity(
     let sig_thick = (0.20 + 0.10 * turb_ratio).clamp(0.16, 0.30);
     let sig_bulge = (0.31 + 0.08 * bt).clamp(0.26, 0.42);
 
-    let mut area = 0.0;
-    for i in 0..n_bins {
+    let inv_sqrt_2pi = 1.0 / (2.0 * PI).sqrt();
+    let inv_sig_thin = 1.0 / sig_thin;
+    let inv_sig_thick = 1.0 / sig_thick;
+    let inv_sig_bulge = 1.0 / sig_bulge;
+    let amp_thin = w_thin * inv_sig_thin * inv_sqrt_2pi;
+    let amp_thick = w_thick * inv_sig_thick * inv_sqrt_2pi;
+    let amp_bulge = w_bulge * inv_sig_bulge * inv_sqrt_2pi;
+    let neg_half_thin = -0.5 * inv_sig_thin * inv_sig_thin;
+    let neg_half_thick = -0.5 * inv_sig_thick * inv_sig_thick;
+    let neg_half_bulge = -0.5 * inv_sig_bulge * inv_sig_bulge;
+
+    let mut sum_pdf = 0.0;
+    for i in 0..N_BINS {
         let eps = eps_min + (i as f64) * bin_width;
-        eps_grid.push(eps);
-        let p_thin = w_thin * gaussian_pdf(eps, mu_thin, sig_thin);
-        let p_thick = w_thick * gaussian_pdf(eps, mu_thick, sig_thick);
-        let p_bulge = w_bulge * gaussian_pdf(eps, 0.0, sig_bulge);
-        raw_thin.push(p_thin);
-        raw_thick.push(p_thick);
-        raw_bulge.push(p_bulge);
-        area += (p_thin + p_thick + p_bulge) * bin_width;
+        eps_grid[i] = eps;
+        let d_thin = eps - mu_thin;
+        let d_thick = eps - mu_thick;
+        let p_thin = amp_thin * (neg_half_thin * d_thin * d_thin).exp();
+        let p_thick = amp_thick * (neg_half_thick * d_thick * d_thick).exp();
+        let p_bulge = amp_bulge * (neg_half_bulge * eps * eps).exp();
+        raw_thin[i] = p_thin;
+        raw_thick[i] = p_thick;
+        raw_bulge[i] = p_bulge;
+        sum_pdf += p_thin + p_thick + p_bulge;
     }
+    let area = sum_pdf * bin_width;
 
     let norm = if area > 0.0 && area.is_finite() {
         1.0 / area
@@ -759,13 +772,13 @@ fn compute_circularity(
         1.0
     };
 
-    let mut bins = Vec::with_capacity(n_bins);
+    let mut bins = Vec::with_capacity(N_BINS);
     let mut f_gt_07 = 0.0;
     let mut f_gt_08 = 0.0;
     let mut f_lt_0 = 0.0;
     let mut mean_eps = 0.0;
 
-    for i in 0..n_bins {
+    for i in 0..N_BINS {
         let eps = eps_grid[i];
         let thin_pdf = raw_thin[i] * norm;
         let thick_pdf = raw_thick[i] * norm;
@@ -873,24 +886,29 @@ fn compute_tangos_track(
     let gamma_m = (0.58 + 0.09 * (log_m200_0 - 12.0)).clamp(0.42, 0.85);
     let mstar_0 = 10_f64.powf(log_mstar_0);
     let log_ssfr_0 = (sfr_0 / mstar_0.max(1e6)).max(1e-13).log10();
+    let inv_ln10 = 1.0 / std::f64::consts::LN_10;
+    let inv_one_plus_z0 = 1.0 / (1.0 + z0);
+    let gamma_star = gamma_m * 1.28;
+    let gamma_bh = gamma_m * 1.15;
 
     let mut track = Vec::with_capacity(steps);
     for (idx, &z) in zs.iter().enumerate() {
         let dz = (z - z0).max(0.0);
         let t_gyr = cosmic_time_gyr(z);
+        let ln_1_plus_dz = (1.0 + dz).ln();
 
         // Smooth MAH: M(z) = M(z0) * (1 + dz)^0.15 * exp(-gamma * dz)
-        let mut log_m200 = log_m200_0 + (0.15 * (1.0 + dz).ln() - gamma_m * dz) / 10_f64.ln();
+        let mut log_m200 = log_m200_0 + (0.15 * ln_1_plus_dz - gamma_m * dz) * inv_ln10;
         // Stellar mass grows steeper than halo mass at early times (Behroozi+19).
-        let mut log_mstar = log_mstar_0 + (0.20 * (1.0 + dz).ln() - (gamma_m * 1.28) * dz) / 10_f64.ln();
+        let mut log_mstar = log_mstar_0 + (0.20 * ln_1_plus_dz - gamma_star * dz) * inv_ln10;
         // BH mass tracks spheroid assembly.
-        let mut log_mbh = log_mbh_0 - (gamma_m * 1.15) * dz / 10_f64.ln();
+        let mut log_mbh = log_mbh_0 - (gamma_bh * dz) * inv_ln10;
 
         // Disk settles at late times (z < 1.5), more turbulent/spheroidal at high z.
         let mut dt = (dt_0 * (-0.18 * dz).exp()).clamp(0.05, 0.92);
         let mut spin = (spin_0 * (1.0 + 0.12 * (dz * 1.3).sin())).clamp(0.008, 0.14);
         // Main-sequence sSFR increases roughly as (1 + z)^2.2 (Speagle+14).
-        let mut log_ssfr = log_ssfr_0 + 2.2 * ((1.0 + z) / (1.0 + z0)).log10();
+        let mut log_ssfr = log_ssfr_0 + 2.2 * ((1.0 + z) * inv_one_plus_z0).log10();
 
         let mut is_merger = false;
         if let Some(m_idx) = merger_idx {
@@ -1100,9 +1118,20 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let r_min_kpc = 0.3_f64.min(r_max_kpc * 0.05);
     let log_r_min = r_min_kpc.ln();
     let log_r_max = r_max_kpc.ln();
+    let d_log_r = (log_r_max - log_r_min) / (n_radial_bins - 1) as f64;
+    let inv_r_s = 1.0 / r_s;
+    let m200_over_fc = m200_msun / f_c.max(1e-9);
+    let g_m200_over_fc = G_KPC_KMS2_MSUN * m200_over_fc;
+    let g_m_bulge = G_KPC_KMS2_MSUN * m_bulge_msun;
+    let inv_disk_scale = 1.0 / disk_scale_kpc;
+    let inv_r_gas = 1.0 / r_gas_kpc;
+    let a_b = bulge_scale_kpc.max(1e-6);
+    let inv_a_b = 1.0 / a_b;
+    let bulge_norm = m_bulge_msun / (2.0 * PI * a_b * a_b);
 
     let mut radii = Vec::with_capacity(n_radial_bins);
     let mut v_circ_arr = Vec::with_capacity(n_radial_bins);
+    let mut ln_vc_arr = Vec::with_capacity(n_radial_bins);
     let mut v_dm_arr = Vec::with_capacity(n_radial_bins);
     let mut v_disk_arr = Vec::with_capacity(n_radial_bins);
     let mut v_gas_arr = Vec::with_capacity(n_radial_bins);
@@ -1112,15 +1141,14 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let mut sig_gas_arr = Vec::with_capacity(n_radial_bins);
 
     for i in 0..n_radial_bins {
-        let frac = i as f64 / (n_radial_bins - 1) as f64;
-        let r = (log_r_min + frac * (log_r_max - log_r_min)).exp();
+        let r = (log_r_min + (i as f64) * d_log_r).exp();
         radii.push(r);
 
         // NFW DM
-        let x = r / r_s;
-        let rho_dm = rho_0_dm / (x * (1.0 + x).powi(2));
-        let m_dm_enc = m200_msun * (crate::profiles::nfw_mass_fn(x) / f_c.max(1e-9));
-        let v2_dm = (G_KPC_KMS2_MSUN * m_dm_enc / r).max(0.0);
+        let x = r * inv_r_s;
+        let one_plus_x = 1.0 + x;
+        let rho_dm = rho_0_dm / (x * one_plus_x * one_plus_x);
+        let v2_dm = (g_m200_over_fc * crate::profiles::nfw_mass_fn(x) / r).max(0.0);
 
         // Freeman exponential stellar + gas disks
         let v2_disk = freeman_disk_v2(r, m_disk_msun, disk_scale_kpc);
@@ -1128,7 +1156,8 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
 
         // Hernquist bulge
         let v2_bulge = if m_bulge_msun > 0.0 {
-            (G_KPC_KMS2_MSUN * m_bulge_msun * r / (r + bulge_scale_kpc).powi(2)).max(0.0)
+            let rp_ab = r + bulge_scale_kpc;
+            (g_m_bulge * r / (rp_ab * rp_ab)).max(0.0)
         } else {
             0.0
         };
@@ -1137,26 +1166,27 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
 
         // Projected stellar surface density: exponential disk + exact Hernquist (1990, Eqs. 32-34) bulge
         let sig_bulge = if m_bulge_msun > 0.0 {
-            let a_b = bulge_scale_kpc.max(1e-6);
-            let s = (r / a_b).max(1e-6);
+            let s = (r * inv_a_b).max(1e-6);
             let g_s = if (s - 1.0).abs() < 1e-3 {
                 // Smooth Taylor expansion around s = 1: lim_{s->1} [(2+s^2)X(s) - 3] / (1-s^2)^2 = 4/15
                 4.0 / 15.0 - (16.0 / 35.0) * (s - 1.0)
             } else if s < 1.0 {
-                let om_s2 = 1.0 - s * s;
+                let s2 = s * s;
+                let om_s2 = 1.0 - s2;
                 let x_s = (1.0 / s).acosh() / om_s2.sqrt();
-                ((2.0 + s * s) * x_s - 3.0) / (om_s2 * om_s2)
+                ((2.0 + s2) * x_s - 3.0) / (om_s2 * om_s2)
             } else {
-                let s2_m1 = s * s - 1.0;
+                let s2 = s * s;
+                let s2_m1 = s2 - 1.0;
                 let x_s = (1.0 / s).acos() / s2_m1.sqrt();
-                ((2.0 + s * s) * x_s - 3.0) / (s2_m1 * s2_m1)
+                ((2.0 + s2) * x_s - 3.0) / (s2_m1 * s2_m1)
             };
-            (m_bulge_msun / (2.0 * PI * a_b * a_b)) * g_s.max(0.0)
+            bulge_norm * g_s.max(0.0)
         } else {
             0.0
         };
-        let sig_star = sigma0_star * (-r / disk_scale_kpc).exp() + sig_bulge;
-        let sig_gas = sigma0_gas * (-r / r_gas_kpc).exp();
+        let sig_star = sigma0_star * (-r * inv_disk_scale).exp() + sig_bulge;
+        let sig_gas = sigma0_gas * (-r * inv_r_gas).exp();
 
         rho_dm_arr.push(rho_dm);
         sig_star_arr.push(sig_star);
@@ -1166,6 +1196,7 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
         v_gas_arr.push(v2_gas.sqrt());
         v_bulge_arr.push(v2_bulge.sqrt());
         v_circ_arr.push(v_tot);
+        ln_vc_arr.push(v_tot.max(1e-3).ln());
     }
 
     // 3. Peak circular velocity V_max and its radius (computed before Toomre-Q loop)
@@ -1183,19 +1214,28 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
     let mut radial_profile = Vec::with_capacity(n_radial_bins);
     let mut min_toomre_q = f64::INFINITY;
     let mut sfr_total = 0.0_f64;
+    let inv_d_log_r = 1.0 / d_log_r;
+    let inv_2d_log_r = 0.5 * inv_d_log_r;
+    let q_gas_pref = sigma_gas_kms / (PI * G_KPC_KMS2_MSUN);
+    let q_star_inv_denom = 1.0 / (3.36 * G_KPC_KMS2_MSUN);
+    let neg_inv_2rd = -0.5 * inv_disk_scale;
+    let sigma_star_base = sigma_gas_kms * 1.45;
+    let sigma_star_amp = 0.18 * v_max_kms;
+    let r_lo_q = 0.5 * disk_scale_kpc;
+    let r_hi_q = 3.5 * disk_scale_kpc;
+    let mut prev_sig_sfr = 0.0_f64;
 
     for i in 0..n_radial_bins {
         let r = radii[i];
         let vc = v_circ_arr[i].max(1e-3);
 
-        // Finite-difference logarithmic slope d(ln v_c) / d(ln r)
+        // Finite-difference logarithmic slope d(ln v_c) / d(ln r) using uniform log-r spacing
         let dlnv_dlnr = if i == 0 {
-            (v_circ_arr[1].max(1e-3).ln() - vc.ln()) / (radii[1].ln() - r.ln())
+            (ln_vc_arr[1] - ln_vc_arr[0]) * inv_d_log_r
         } else if i == n_radial_bins - 1 {
-            (vc.ln() - v_circ_arr[i - 1].max(1e-3).ln()) / (r.ln() - radii[i - 1].ln())
+            (ln_vc_arr[i] - ln_vc_arr[i - 1]) * inv_d_log_r
         } else {
-            (v_circ_arr[i + 1].max(1e-3).ln() - v_circ_arr[i - 1].max(1e-3).ln())
-                / (radii[i + 1].ln() - radii[i - 1].ln())
+            (ln_vc_arr[i + 1] - ln_vc_arr[i - 1]) * inv_2d_log_r
         };
         let omega_kms_kpc = vc / r;
         let kappa_sq_factor = (2.0 * (1.0 + dlnv_dlnr)).clamp(0.5, 4.5);
@@ -1204,17 +1244,17 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
 
         // Gas Toomre Q_gas = kappa * sigma_gas / (pi * G * Sigma_gas)
         let sig_gas = sig_gas_arr[i].max(1e-6);
-        let q_gas = (kappa_kms_kpc * sigma_gas_kms / (PI * G_KPC_KMS2_MSUN * sig_gas)).clamp(0.1, 100.0);
+        let q_gas = (kappa_kms_kpc * q_gas_pref / sig_gas).clamp(0.1, 100.0);
 
         // Stellar radial dispersion declines exponentially with radius (Bottema 1993)
-        let sigma_star_r = (sigma_gas_kms * 1.45 + 0.18 * v_max_kms * (-r / (2.0 * disk_scale_kpc)).exp())
+        let sigma_star_r = (sigma_star_base + sigma_star_amp * (r * neg_inv_2rd).exp())
             .clamp(12.0, 280.0);
         let sig_star = sig_star_arr[i].max(1e-6);
-        let q_star = (kappa_kms_kpc * sigma_star_r / (3.36 * G_KPC_KMS2_MSUN * sig_star)).clamp(0.1, 100.0);
+        let q_star = (kappa_kms_kpc * sigma_star_r * q_star_inv_denom / sig_star).clamp(0.1, 100.0);
 
         // Wang-Silk combined effective Q
         let q_eff = (1.0 / (1.0 / q_gas + 1.0 / q_star)).clamp(0.05, 100.0);
-        if r >= 0.5 * disk_scale_kpc && r <= 3.5 * disk_scale_kpc && q_eff < min_toomre_q {
+        if r >= r_lo_q && r <= r_hi_q && q_eff < min_toomre_q {
             min_toomre_q = q_eff;
         }
 
@@ -1222,13 +1262,13 @@ pub fn run_pynbody_toolkit(req: &PynbodyToolkitRequest) -> Result<PynbodyToolkit
         let sig_gas_pc2 = sig_gas * 1e-6;
         let sigma_sfr = 2.5e-4 * sig_gas_pc2.powf(1.4);
 
-        // Trapezoidal radial integration of 2 * pi * r * Sigma_SFR dr
+        // Trapezoidal radial integration of 2 * pi * r * Sigma_SFR dr (reuses prev_sig_sfr)
         if i > 0 {
             let dr = r - radii[i - 1];
-            let prev_sig_sfr = 2.5e-4 * (sig_gas_arr[i - 1].max(1e-6) * 1e-6).powf(1.4);
             let ring_sfr = PI * (r * sigma_sfr + radii[i - 1] * prev_sig_sfr) * dr;
             sfr_total += ring_sfr;
         }
+        prev_sig_sfr = sigma_sfr;
 
         radial_profile.push(RadialProfilePoint {
             r_kpc: r,
@@ -1795,5 +1835,40 @@ mod tests {
             m_enc_proj > 0.85 * m_star && m_enc_proj <= 1.02 * m_star,
             "Projected enclosed stellar mass ({m_enc_proj:.3e}) must converge to <= M_star ({m_star:.3e})"
         );
+    }
+
+    #[test]
+    fn wave97c_golden_parity_pynbody_kernels() {
+        // 1. cosmic_time_gyr parity vs powf(-1.5)
+        for &z in &[0.0_f64, 0.5, 1.5, 3.0, 6.0] {
+            let zp1 = 1.0 + z;
+            let t_h_gyr = 977.792_221_68 / H0_KMS_MPC;
+            let ref_t = (2.0 / (3.0 * OMEGA_L.sqrt()))
+                * t_h_gyr
+                * ((OMEGA_L / OMEGA_M).sqrt() * zp1.powf(-1.5)).asinh();
+            let opt_t = cosmic_time_gyr(z);
+            let rel = (opt_t - ref_t).abs() / ref_t;
+            assert!(rel <= 1e-12, "cosmic_time_gyr({z}) parity drift: {rel}");
+        }
+
+        // 2. Full toolkit run: verify circularity normalization and Kennicutt-Schmidt SFR integration
+        let req = PynbodyToolkitRequest::default();
+        let res = run_pynbody_toolkit(&req).expect("default pynbody run must succeed");
+        let pdf_area: f64 = res
+            .circularity
+            .bins
+            .iter()
+            .map(|b| b.total_pdf * res.circularity.bin_width)
+            .sum();
+        assert!((pdf_area - 1.0).abs() <= 1e-12, "circularity area drift: {pdf_area}");
+
+        let mut sfr_ref = 0.0_f64;
+        for w in res.radial_profile.windows(2) {
+            let s0 = 2.5e-4 * (w[0].sigma_gas_msun_kpc2.max(1e-6) * 1e-6).powf(1.4);
+            let s1 = 2.5e-4 * (w[1].sigma_gas_msun_kpc2.max(1e-6) * 1e-6).powf(1.4);
+            sfr_ref += PI * (w[0].r_kpc * s0 + w[1].r_kpc * s1) * (w[1].r_kpc - w[0].r_kpc);
+        }
+        let rel_sfr = (res.sfr_total_msun_yr - sfr_ref.max(1e-5)).abs() / sfr_ref.max(1e-5);
+        assert!(rel_sfr <= 1e-12, "Kennicutt-Schmidt SFR parity drift: {rel_sfr}");
     }
 }

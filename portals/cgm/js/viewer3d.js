@@ -268,7 +268,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
   box-shadow:inset 0 0 0 1px var(--s-edge),var(--s-hi),0 6px 20px rgba(0,0,0,.30);backdrop-filter:var(--s-blur);-webkit-backdrop-filter:var(--s-blur)}
 .v3d-msg{left:12px;top:10px;max-width:min(560px,calc(100% - 24px));padding:4px 8px;overflow-wrap:anywhere;color:var(--s-ink)}
 .v3d-msg:empty{display:none}.v3d-msg.bad{color:var(--s-bad);background:${BG};z-index:2}.v3d-msg small{display:block;color:var(--s-ink2);font:11px var(--mono,ui-monospace,monospace)}
-.v3d-lod-hud{position:absolute;left:12px;bottom:42px;z-index:4;display:inline-flex;align-items:center;gap:7px;padding:4px 9px;border-radius:999px;background:rgba(15,19,27,.76);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.12);color:rgba(232,236,242,.88);font:500 11px/1.2 var(--sans,system-ui,sans-serif);letter-spacing:.01em;pointer-events:auto;transition:opacity 280ms ease,transform 220ms ease}
+.v3d-lod-hud{position:absolute;top:12px;right:164px;z-index:4;display:inline-flex;align-items:center;gap:7px;padding:4px 9px;border-radius:8px;background:rgba(15,19,27,.82);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.12);color:rgba(232,236,242,.90);font:500 11px/1.2 var(--sans,system-ui,sans-serif);letter-spacing:.01em;pointer-events:auto;transition:opacity 280ms ease,transform 220ms ease}
 .v3d-lod-hud[hidden]{display:none}
 .v3d-lod-hud[data-settled="true"]{opacity:.56}
 .v3d-lod-hud[data-settled="true"]:hover{opacity:.95}
@@ -278,7 +278,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3d-lod-bar{width:38px;height:3px;border-radius:99px;background:rgba(255,255,255,.14);overflow:hidden;flex-shrink:0}
 .v3d-lod-bar>i{display:block;height:100%;width:12%;background:#d9a441;border-radius:99px;transition:width 180ms ease}
 .v3d-lod-hud[data-settled="true"] .v3d-lod-bar{display:none}
-.v3d-thumb .v3d-lod-hud{display:none}
+.v3d-thumb .v3d-lod-hud,.v3d.v3d-suppress-lod-hud .v3d-lod-hud{display:none!important}
 .v3d-tr{position:absolute;right:10px;top:10px;display:none;gap:6px;z-index:3}
 .v3d-tr button{background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,0) 70%),var(--s-mat);color:var(--s-ink);border:1px solid var(--s-edge);border-radius:var(--r-s,10px);font-size:12.5px;padding:4px 10px;cursor:pointer;
   box-shadow:var(--s-hi),0 4px 14px rgba(0,0,0,.28);backdrop-filter:var(--s-blur);-webkit-backdrop-filter:var(--s-blur)}
@@ -477,10 +477,10 @@ body.v3d-noscroll{overflow:hidden}
 /* Phase 3: the stage is a square fraction of the page (614 px at a 1024 px viewport), so the narrow-stage rule keys on the
    stage width too: under 720 px of stage the scale bar leaves the bottom row it would share with the colour bar */
 .v3d{container-type:inline-size}
-@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}
+@container (max-width:719px){.v3d-scale{left:12px;top:12px;bottom:auto;transform:none}.v3d-msg{top:48px}.v3d-lod-hud{top:48px;right:10px}
   .v3d-id{flex-direction:column;align-items:flex-end;gap:0;padding:4px 8px;font-size:11px}.v3d-id .g{font-size:11px}}
 @container (max-width:479px){.v3d .v3d-leg{width:min(220px,calc(100% - 150px))}}   /* phones: the colour key stops 12 px short of the ID badge */
-@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-leg{width:min(220px,62%)}
+@media (max-width:720px){.v3d-msg{max-width:calc(100% - 24px);top:48px}.v3d-lod-hud{top:48px;right:10px}.v3d-leg{width:min(220px,62%)}
   /* tune3: the scale bar moves to the top-left corner on narrow screens, so it never shares a row with the colour bar */
   .v3d-scale{left:12px;top:12px;bottom:auto;transform:none}
   /* fix-ui V9: in fullscreen with the settings panel open, the panel is opaque and the colour bar under it is hidden */
@@ -643,7 +643,7 @@ async function create(app, opts = {}) {
   const SPEC = [...speciesList(cfg.ions, manifest), ...temetList(manifest), ...MM_SPEC, ...ISM_SPEC, ...velocityList(manifest)], specOf = k => SPEC.find(x => x.key === k);
   const VELI = velocityInfo(manifest);   // vel3d: null with an old manifest (the Velocity buttons are then disabled)
   { const vc = document.getElementById("methods-vcap"); if (vc && VELI?.V) vc.textContent = `±${Math.round(VELI.V)} km/s`; }   // the methods text names the clip from the manifest
-  const el = document.createElement("div"); el.className = "v3d";
+  const el = document.createElement("div"); el.className = "v3d" + (opts.suppressLodHud || cfg.suppressLodHud ? " v3d-suppress-lod-hud" : "");
   el.innerHTML = `<div class="v3d-stage"><canvas tabindex="0" role="img" aria-label="3D view"></canvas>
     <div class="v3d-ov v3d-msg"></div><div class="v3d-sr" id="v3-live" role="status" aria-live="polite"></div>
     <div class="v3d-lod-hud" id="v3-lod-hud" role="status" aria-live="polite" data-stage="idle" data-settled="false" data-tooltip="Progressive 3D volume resolution status" hidden><span class="v3d-lod-dot" aria-hidden="true"></span><span class="v3d-lod-lbl">Preview</span><span class="v3d-lod-bar" aria-hidden="true"><i></i></span></div>
@@ -1270,6 +1270,7 @@ void main() {
   /* ---- textures, LOD, GPU budget ---- */
   const loader = manifest && !offlinePriorOnly && viz ? makeLoader({manifest, base: viz.base, fallbackBase: viz.fallback_base, cache: viz.cache !== false}) : null;
   const TEX = new Map(), PEND = new Map(), FADE = new Map(), PROG = new Map();   // PROG: key -> {got, total} bytes (tune2)   // key "gas|nH|L1" / "stars||S1" -> {tex, bytes, used, prior?}
+  const suppressLodHud = Boolean(opts.suppressLodHud || cfg.suppressLodHud);
   let activeFieldAbort = null, lodHudState = null;
   const lodHudEl = q("#v3-lod-hud"), lodHudLbl = lodHudEl?.querySelector(".v3d-lod-lbl"), lodHudBar = lodHudEl?.querySelector(".v3d-lod-bar > i");
   const hasRealTex = key => TEX.has(key) && !TEX.get(key).prior;
@@ -1277,13 +1278,17 @@ void main() {
     const desc = formatLodStatusDescriptor(stage, opts);
     lodHudState = {...desc, field: opts.field || species || wanted || "nH"};
     if (lodHudEl) {
-      lodHudEl.hidden = false;
-      lodHudEl.dataset.stage = desc.stage;
-      lodHudEl.dataset.settled = String(Boolean(desc.settled));
-      lodHudEl.setAttribute("data-tooltip", desc.tooltip);
-      lodHudEl.dataset.tip = desc.tooltip;
-      if (lodHudLbl) lodHudLbl.textContent = desc.label;
-      if (lodHudBar) lodHudBar.style.width = `${Math.max(8, Math.round(desc.progress * 100))}%`;
+      if (suppressLodHud) {
+        lodHudEl.hidden = true;
+      } else {
+        lodHudEl.hidden = false;
+        lodHudEl.dataset.stage = desc.stage;
+        lodHudEl.dataset.settled = String(Boolean(desc.settled));
+        lodHudEl.setAttribute("data-tooltip", desc.tooltip);
+        lodHudEl.dataset.tip = desc.tooltip;
+        if (lodHudLbl) lodHudLbl.textContent = desc.label;
+        if (lodHudBar) lodHudBar.style.width = `${Math.max(8, Math.round(desc.progress * 100))}%`;
+      }
     }
     try { viewer?.hooks?.onLodStage?.({...lodHudState}); } catch { /* ignore hook errors */ }
   }
@@ -2024,7 +2029,73 @@ void main() {
   const tfTex = RM.tfTex || (() => { const t = new T.DataTexture(new Uint8Array(TF_W * TF_H * 4), TF_W, TF_H, T.RGBAFormat, T.UnsignedByteType);
     t.minFilter = t.magFilter = T.LinearFilter; t.wrapS = t.wrapT = T.ClampToEdgeWrapping; t.needsUpdate = true; if (U.uTF) U.uTF.value = t; return t; })();
   let tfBaked = "", tfRow = null;
-  function applyTfMode() { const on = !!manifest && tfOn();
+  let studioTf2d = null;
+  let studioTf2dTex = null;
+  function applyStudioTf2dUniforms() {
+    if (!studioTf2d?.enabled || !U) return false;
+    if (U.uTFOn) U.uTFOn.value = 1;
+    if (U.uTF2D) U.uTF2D.value = 1;
+    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
+    if (U.uShade) U.uShade.value = studioTf2d.shade;
+    if (U.uTFW) U.uTFW.value = 0;
+    if (U.uGamma) U.uGamma.value = 0;
+    return true;
+  }
+  function setTransferFunction2D(msg = {}) {
+    const enabled = Boolean(msg && msg.enabled && msg.lut && msg.lut.rgba);
+    if (!enabled) {
+      studioTf2d = null;
+      if (studioTf2dTex) {
+        if (U.uTF && U.uTF.value === studioTf2dTex) U.uTF.value = tfTex;
+        studioTf2dTex.dispose?.();
+        studioTf2dTex = null;
+      }
+      tfBaked = "";
+      applyTfMode();
+      render();
+      return { enabled: false, presetId: null };
+    }
+    const w = Math.max(2, Math.round(Number(msg.lut.valueBins) || TF_W));
+    const h = Math.max(2, Math.round(Number(msg.lut.gradientBins) || TF_H));
+    const raw = msg.lut.rgba instanceof Uint8Array ? msg.lut.rgba : new Uint8Array(msg.lut.rgba);
+    const expected = w * h * 4;
+    if (raw.length < expected) return { enabled: false, presetId: null };
+    if (tfTex?.image?.data?.length === expected) {
+      if (studioTf2dTex) {
+        studioTf2dTex.dispose?.();
+        studioTf2dTex = null;
+      }
+      tfTex.image.data.set(raw.subarray(0, expected));
+      tfTex.needsUpdate = true;
+      if (U.uTF && U.uTF.value !== tfTex) U.uTF.value = tfTex;
+    } else if (T?.DataTexture) {
+      if (studioTf2dTex) studioTf2dTex.dispose?.();
+      studioTf2dTex = new T.DataTexture(new Uint8Array(raw.subarray(0, expected)), w, h, T.RGBAFormat, T.UnsignedByteType);
+      studioTf2dTex.minFilter = studioTf2dTex.magFilter = T.LinearFilter;
+      studioTf2dTex.wrapS = studioTf2dTex.wrapT = T.ClampToEdgeWrapping;
+      studioTf2dTex.needsUpdate = true;
+      if (U.uTF) U.uTF.value = studioTf2dTex;
+    }
+    const shading = msg.config?.shading || {};
+    const gradEmph = Number.isFinite(+shading.gradientEmphasis) ? Math.max(0.25, Math.min(4.0, +shading.gradientEmphasis)) : 1.0;
+    const gradMax = Math.max(0.08, Math.min(2.0, 0.5 / gradEmph));
+    const diff = Number.isFinite(+shading.diffuse) ? Math.max(0, Math.min(1, +shading.diffuse)) : 0.62;
+    const spec = Number.isFinite(+shading.specular) ? Math.max(0, Math.min(1, +shading.specular)) : 0.25;
+    const shade = Math.max(0, Math.min(1, diff * 0.7 + spec * 0.5));
+    studioTf2d = {
+      enabled: true,
+      presetId: typeof msg.presetId === "string" ? msg.presetId : "custom",
+      gradMax,
+      shade,
+      width: w,
+      height: h,
+    };
+    applyStudioTf2dUniforms();
+    render();
+    return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
+  }
+  function applyTfMode() { if (studioTf2d?.enabled) { applyStudioTf2dUniforms(); return; } const on = !!manifest && tfOn();
     if (U.uTFOn) U.uTFOn.value = on ? 1 : 0; if (!on) return;
     const st = tfs[species], f = fld(species), cm = fieldTf(species, "volume").cmap, key = encodeTF(st) + "|" + cm;
     if (key !== tfBaked) { const b = buildTF(st, lut(cm), st.win); tfTex.image.data.set(b); tfTex.needsUpdate = true; tfBaked = key;
@@ -3643,7 +3714,8 @@ void main() {
         RM.lutTex.needsUpdate = true;
         lastCmap = "__studio_custom__";
       }
-      if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
+      if (studioTf2d?.enabled) applyStudioTf2dUniforms();
+      else if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
     }
     if (state.stars && typeof state.stars === "object") {
       const s = state.stars;
@@ -3727,7 +3799,7 @@ void main() {
   }
 
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
-    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setStudioOverlays, setOrbit, compositePostFxToCanvas,
+    applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
@@ -3770,7 +3842,7 @@ void main() {
       disposeObj(volMesh.geometry); disposeObj(blitGeom);
       for (const o of TEX.values()) disposeObj(o.tex);
       TEX.clear();
-      disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex);
+      disposeObj(RM.empty1); disposeObj(RM.empty4); disposeObj(RM.tfTex); disposeObj(tfTex); disposeObj(studioTf2dTex);
       disposeObj(RM.lutTex); disposeObj(RM.material); disposeObj(accRT); disposeObj(moveRT); disposeObj(blitMat); controls.dispose();
       renderer.forceContextLoss?.(); renderer.dispose(); el.remove(); }});
   if (loader) loader.prune().catch(() => {});

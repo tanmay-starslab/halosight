@@ -124,11 +124,11 @@
     --s-panel: #fafaf8;
     --lib-line: #52525b;
   }
-  /* Always keep scale bar at top-left above the vertical left tool rail */
+  /* Bottom-left: scale bar ONLY, unobstructed with clear margins from bottom edge and left rail */
   #v3d-stage .v3d-scale {
-    left: 12px !important;
-    top: 12px !important;
-    bottom: auto !important;
+    left: 14px !important;
+    bottom: 14px !important;
+    top: auto !important;
     right: auto !important;
     transform: none !important;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
@@ -136,12 +136,17 @@
     font-variant-numeric: tabular-nums;
     z-index: 8;
   }
-  /* Status / LOD progress pill sits cleanly to the right of the top-left scale bar */
+  /* Embedded Studio mode suppresses iframe .v3d-lod-hud so strictly ONE LOD indicator (.cgs-lod-hud) is shown */
+  html.cgs-embedded-studio #v3d-stage .v3d-lod-hud,
+  [data-ui-mode="explorer"] #v3d-stage .v3d-lod-hud {
+    display: none !important;
+  }
+  /* Transient status / warning message sits cleanly at top-left, clearing left rail (top: 52px) and top-center status lane */
   #v3d-stage .v3d-msg {
-    left: 128px !important;
+    left: 14px !important;
     top: 12px !important;
     right: auto !important;
-    max-width: min(440px, calc(100% - 296px)) !important;
+    max-width: min(280px, calc(50% - 174px)) !important;
     white-space: nowrap !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
@@ -155,6 +160,17 @@
     white-space: nowrap !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
+  }
+  /* Narrow stages (< 720px): keep scale bar on top row clear of bottom-right legend, and give status messages positive width */
+  @media (max-width: 719px) {
+    #v3d-stage .v3d-scale {
+      top: 12px !important;
+      bottom: auto !important;
+    }
+    #v3d-stage .v3d-msg {
+      top: 48px !important;
+      max-width: calc(100% - 28px) !important;
+    }
   }
   /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
   #v3d-stage .v3d-leg {
@@ -1602,7 +1618,8 @@
   }
   #v3d-superres-badge {
     position: absolute;
-    top: 12px;
+    bottom: 14px;
+    top: auto;
     left: 50%;
     transform: translateX(-50%);
     z-index: 11;
@@ -1633,6 +1650,13 @@
   }
   #v3d-superres-badge[hidden] {
     display: none !important;
+  }
+  /* Narrow stages (< 900px): lift Voronoi badge above bottom-right legend so they never share the bottom row */
+  @media (max-width: 899px) {
+    #v3d-superres-badge {
+      bottom: 118px;
+      max-width: calc(100% - 28px);
+    }
   }
   #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-status,
   #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-busy {
@@ -6032,6 +6056,48 @@ function applyAdaptiveQuality3D(msg) {
   }
 }
 
+const splatRenderModeState = {
+  engineMode: "volume-raymarch",
+  radiativeTransfer: "optically-thin",
+  scope: "3d-2d-rendering-only",
+};
+
+function applySplatRenderMode3D(msg) {
+  if (!msg || typeof msg !== "object") return { ...splatRenderModeState };
+  if (
+    msg.engineMode === "volume-raymarch" ||
+    msg.engineMode === "astro-3dgs" ||
+    msg.engineMode === "hybrid-volume-3dgs"
+  ) {
+    splatRenderModeState.engineMode = msg.engineMode;
+  }
+  if (msg.radiativeTransfer === "optically-thin" || msg.radiativeTransfer === "beer-lambert") {
+    splatRenderModeState.radiativeTransfer = msg.radiativeTransfer;
+  }
+  document.documentElement.dataset.splatEngineMode = splatRenderModeState.engineMode;
+  document.documentElement.dataset.splatRadiativeTransfer = splatRenderModeState.radiativeTransfer;
+
+  // Strictly preserve Wave 85B invariants: never touch overlays, user settings, or active auto-orbit.
+  viewer?.setSplatRenderMode?.({ ...splatRenderModeState });
+  try {
+    window.dispatchEvent(
+      new CustomEvent("cgs:splat-render-mode-changed", { detail: { ...splatRenderModeState } }),
+    );
+  } catch {
+    // ignore CustomEvent errors in restricted contexts
+  }
+  postToParent({
+    type: "cgs:splat-render-mode-state",
+    engineMode: splatRenderModeState.engineMode,
+    radiativeTransfer: splatRenderModeState.radiativeTransfer,
+    scope: splatRenderModeState.scope,
+  });
+  return { ...splatRenderModeState };
+}
+
+window.__cgsSetSplatRenderMode = applySplatRenderMode3D;
+window.__cgsGetSplatRenderMode = () => ({ ...splatRenderModeState });
+
 function attachPartTypeControls() {
   const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
   if (!layersCard) return;
@@ -9021,10 +9087,15 @@ window.addEventListener("beforeunload", disposeStage);
 
 app.loadHostedCatalog().finally(() => {
   if (cancelled) return;
+  const isEmbeddedStudio = Boolean(window.parent && window.parent !== window);
+  if (isEmbeddedStudio) {
+    document.documentElement.classList.add("cgs-embedded-studio");
+  }
   mount(root, app, {
     controls,
     viz: app.config.viz,
     species: qs.get("species") || "nH",
+    suppressLodHud: isEmbeddedStudio,
   }).then((v) => {
     if (cancelled) {
       try { v?.dispose?.(); } catch { /* ignore */ }
@@ -9299,6 +9370,8 @@ window.addEventListener("message", (ev) => {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
     setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:set-splat-render-mode") {
+    applySplatRenderMode3D(msg);
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:renderStudio") {
@@ -9320,6 +9393,8 @@ window.addEventListener("message", (ev) => {
     viewer?.setPostFx?.(msg);
   } else if (msg.type === "cgs:clip") {
     viewer?.setClipPlanes?.(msg);
+  } else if (msg.type === "cgs:set-transfer-function-2d") {
+    viewer?.setTransferFunction2D?.(msg);
   } else if (msg.type === "cgs:camera-step") {
     applyCameraStep(msg);
   } else if (msg.type === "cgs:set-depth-bounds") {

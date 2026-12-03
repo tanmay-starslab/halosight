@@ -17,6 +17,7 @@ use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 /// Primordial hydrogen mass fraction (AREPO / IllustrisTNG standard).
@@ -41,6 +42,27 @@ pub const BR06_ALPHA: f64 = 0.92;
 const SIGMA_SFR_MW: f64 = 1.0e-3;
 /// Characteristic cold-ISM 1D turbulent velocity dispersion $\sigma_{\rm turb}$ [cm/s] ($10\,\mathrm{km\,s^{-1}}$).
 const SIGMA_TURB_CMS: f64 = 1.0e6;
+/// Precomputed reciprocal of $P_0/k_B$ for BR06.
+const INV_BR06_P0: f64 = 1.0 / BR06_P0_K_CM3;
+/// Conversion factor from $M_\odot\,\mathrm{pc}^{-2}$ to $\mathrm{g\,cm^{-2}}$.
+const MSUN_PER_PC2_TO_CGS: f64 = MSUN_G / (PC_CM * PC_CM);
+/// Precomputed turbulent pressure coefficient $P_{\rm turb}/(k_B\,n_{\rm H})$.
+const P_TURB_COEFF: f64 =
+    ((PROTON_MASS_G / HYDROGEN_MASS_FRAC) * SIGMA_TURB_CMS * SIGMA_TURB_CMS) / K_B_ERG;
+/// Precomputed hydrostatic self-gravity pressure coefficient $P_{\rm grav}/(k_B\,\Sigma_{\rm gas}^2)$.
+const P_GRAV_COEFF: f64 =
+    (0.5 * std::f64::consts::PI * G_CGS * MSUN_PER_PC2_TO_CGS * MSUN_PER_PC2_TO_CGS) / K_B_ERG;
+/// Precomputed hydrostatic CNM density coefficient $n_{\rm CNM,hydro}/\Sigma_{\rm gas}^2$ ($T_{\rm CNM}=100\,\mathrm{K}$).
+const N_CNM_HYDRO_COEFF: f64 = P_GRAV_COEFF / (1.1 * 100.0);
+/// Precomputed cell volume conversion coefficient $(M_\odot \cdot X_{\rm H}) / (m_p \cdot \mathrm{kpc}^3)$.
+const CELL_VOL_KPC3_COEFF: f64 =
+    (MSUN_G * HYDROGEN_MASS_FRAC) / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
+const FOUR_THIRDS_PI: f64 = (4.0 / 3.0) * std::f64::consts::PI;
+const THREE_OVER_FOUR_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
+const INV_PI: f64 = 1.0 / std::f64::consts::PI;
+/// Reciprocal of Springel & Hernquist (2003) star-formation timescale $t_0^\star = 2.1\,\mathrm{Gyr}$.
+const INV_SH03_T0_YR: f64 = 1.0 / 2.1e9;
+const K13_CHI_2P_SCALE: f64 = 3.1 / 4.1;
 
 /// Canonical molecular hydrogen ($\mathrm{H}_2$) partitioning prescription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -96,7 +118,7 @@ pub fn f_h2_br06(p_ext_k_cm3: f64) -> f64 {
     if !p_ext_k_cm3.is_finite() || p_ext_k_cm3 <= 0.0 {
         return 0.0;
     }
-    let r_mol = (p_ext_k_cm3 / BR06_P0_K_CM3).powf(BR06_ALPHA);
+    let r_mol = (p_ext_k_cm3 * INV_BR06_P0).powf(BR06_ALPHA);
     if !r_mol.is_finite() {
         return 1.0;
     }
@@ -121,12 +143,10 @@ pub fn f_h2_k13(sigma_gas_msun_pc2: f64, z_zsun: f64, u_mw: f64) -> f64 {
 
     // K13 radiation-to-density parameter chi combining two-phase CNM equilibrium and
     // hydrostatic midplane minimum CNM density (Krumholz 2013 Eq. 8-12)
-    let chi_2p = 3.1 * (1.0 + 3.1 * d_mw.powf(0.365)) / 4.1;
+    let chi_2p = K13_CHI_2P_SCALE * (1.0 + 3.1 * d_mw.powf(0.365));
     let n_cnm_2p = (71.0 * u / chi_2p).max(1.0e-3);
     // Hydrostatic midplane pressure P_hydro/k_B ~ (pi/2) G Sigma_gas^2 / k_B -> n_CNM,hydro ~ P / (1.1 T_CNM)
-    let sigma_cgs = sigma_gas_msun_pc2 * MSUN_G / (PC_CM * PC_CM);
-    let p_hydro_k = (0.5 * std::f64::consts::PI * G_CGS * sigma_cgs * sigma_cgs) / K_B_ERG;
-    let n_cnm_hydro = p_hydro_k / (1.1 * 100.0); // T_CNM ~ 100 K
+    let n_cnm_hydro = N_CNM_HYDRO_COEFF * sigma_gas_msun_pc2 * sigma_gas_msun_pc2;
     let n_cnm = n_cnm_2p.max(n_cnm_hydro).max(1.0e-3);
     let chi = (71.0 * u / n_cnm).max(1.0e-6);
 
@@ -165,11 +185,10 @@ pub fn cell_midplane_pressure_k_cm3(
     let t = temp_k.max(10.0);
     let p_th = 1.15 * nh * t;
     // Turbulent pressure P_turb / k_B = rho * sigma_turb^2 / k_B
-    let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-    let p_turb = (rho_cgs * SIGMA_TURB_CMS * SIGMA_TURB_CMS) / K_B_ERG;
+    let p_turb = nh * P_TURB_COEFF;
     // Hydrostatic disk self-gravity pressure (pi/2) G Sigma_gas^2 / k_B
-    let sigma_cgs = sigma_gas_msun_pc2.max(0.0) * MSUN_G / (PC_CM * PC_CM);
-    let p_grav = (0.5 * std::f64::consts::PI * G_CGS * sigma_cgs * sigma_cgs) / K_B_ERG;
+    let s = sigma_gas_msun_pc2.max(0.0);
+    let p_grav = P_GRAV_COEFF * s * s;
     (p_th + p_turb + p_grav).max(0.0)
 }
 
@@ -217,8 +236,8 @@ pub fn cell_sfr_msun_yr(snap: &GasSnapshot, cid: usize) -> f64 {
     let m = snap.mass_msun[cid] as f64;
     if nh >= 0.10 && t <= 2.5e4 && m > 0.0 && m.is_finite() {
         // Springel & Hernquist (2003): t_sfr = t_0* (n_H / n_th)^(-0.5), t_0* ~ 2.1 Gyr
-        let t_sfr_yr = 2.1e9 * (nh / 0.10).powf(-0.5);
-        (m / t_sfr_yr).max(0.0)
+        // => m / t_sfr = m * sqrt(n_H / 0.10) / 2.1e9
+        (m * (nh * 10.0).sqrt() * INV_SH03_T0_YR).max(0.0)
     } else {
         0.0
     }
@@ -229,15 +248,13 @@ fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
+        let vol_kpc3 = (m / nh.max(1e-16)) * CELL_VOL_KPC3_COEFF;
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             return vol_kpc3;
         }
     }
     let r = (hsml_kpc as f64 * 0.5).max(1e-4);
-    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
+    FOUR_THIRDS_PI * r * r * r
 }
 
 /// Request parameters for multi-model HI/H2 partitioning and resolved Kennicutt-Schmidt analysis.
@@ -353,27 +370,30 @@ pub struct HiH2Result {
 impl HiH2Result {
     /// Export integrated HI/H2 summary, radial profiles, and resolved KS pixels as CSV.
     pub fn to_csv(&self) -> String {
-        let mut out = String::with_capacity(8192);
+        let mut out = String::with_capacity(
+            2048 + self.radial_profile.len() * 128 + self.ks_pixels.len() * 96,
+        );
         out.push_str("# Cosmic Gas Studio - HI/H2 Partitioning & Resolved Kennicutt-Schmidt\n");
-        out.push_str(&format!("# snapshot,{}\n", self.snapshot_name.replace(',', ";")));
-        out.push_str(&format!("# redshift,{:.4}\n", self.redshift));
-        out.push_str(&format!("# model,{}\n", self.model.canonical_name()));
-        out.push_str(&format!("# model_name,{}\n", self.model_name));
-        out.push_str(&format!("# m_hi_msun,{:.6e}\n", self.m_hi_msun));
-        out.push_str(&format!("# m_h2_msun,{:.6e}\n", self.m_h2_msun));
-        out.push_str(&format!("# m_neutral_h_msun,{:.6e}\n", self.m_neutral_h_msun));
-        out.push_str(&format!("# f_h2,{:.6}\n", self.f_h2));
-        out.push_str(&format!("# r_half_hi_kpc,{:.4}\n", self.r_half_hi_kpc));
-        out.push_str(&format!("# r_half_h2_kpc,{:.4}\n", self.r_half_h2_kpc));
-        out.push_str(&format!("# total_sfr_msun_yr,{:.6e}\n", self.total_sfr_msun_yr));
+        let _ = writeln!(out, "# snapshot,{}", self.snapshot_name.replace(',', ";"));
+        let _ = writeln!(out, "# redshift,{:.4}", self.redshift);
+        let _ = writeln!(out, "# model,{}", self.model.canonical_name());
+        let _ = writeln!(out, "# model_name,{}", self.model_name);
+        let _ = writeln!(out, "# m_hi_msun,{:.6e}", self.m_hi_msun);
+        let _ = writeln!(out, "# m_h2_msun,{:.6e}", self.m_h2_msun);
+        let _ = writeln!(out, "# m_neutral_h_msun,{:.6e}", self.m_neutral_h_msun);
+        let _ = writeln!(out, "# f_h2,{:.6}", self.f_h2);
+        let _ = writeln!(out, "# r_half_hi_kpc,{:.4}", self.r_half_hi_kpc);
+        let _ = writeln!(out, "# r_half_h2_kpc,{:.4}", self.r_half_h2_kpc);
+        let _ = writeln!(out, "# total_sfr_msun_yr,{:.6e}", self.total_sfr_msun_yr);
         if let Some(tdep) = self.tau_dep_h2_gyr {
-            out.push_str(&format!("# tau_dep_h2_gyr,{:.4}\n", tdep));
+            let _ = writeln!(out, "# tau_dep_h2_gyr,{:.4}", tdep);
         }
         out.push_str("#\n# SECTION: radial_surface_density\n");
         out.push_str("r_min_kpc,r_max_kpc,r_mid_kpc,sigma_hi_msun_pc2,sigma_h2_msun_pc2,sigma_neutral_msun_pc2,sigma_gas_msun_pc2,sigma_sfr_msun_yr_kpc2,f_h2\n");
         for b in &self.radial_profile {
-            out.push_str(&format!(
-                "{:.4},{:.4},{:.4},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6}\n",
+            let _ = writeln!(
+                out,
+                "{:.4},{:.4},{:.4},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6}",
                 b.r_min_kpc,
                 b.r_max_kpc,
                 b.r_mid_kpc,
@@ -383,19 +403,21 @@ impl HiH2Result {
                 b.sigma_gas_msun_pc2,
                 b.sigma_sfr_msun_yr_kpc2,
                 b.f_h2
-            ));
+            );
         }
         out.push_str("#\n# SECTION: kennicutt_schmidt_pixels\n");
         out.push_str("x_kpc,y_kpc,r_kpc,sigma_gas,sigma_hi,sigma_h2,sigma_sfr,tau_dep_gyr\n");
         for p in &self.ks_pixels {
-            let tdep_s = p
-                .tau_dep_gyr
-                .map(|v| format!("{v:.4}"))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "{:.3},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{:.6e},{}\n",
-                p.x_kpc, p.y_kpc, p.r_kpc, p.sigma_gas, p.sigma_hi, p.sigma_h2, p.sigma_sfr, tdep_s
-            ));
+            let _ = write!(
+                out,
+                "{:.3},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{:.6e},",
+                p.x_kpc, p.y_kpc, p.r_kpc, p.sigma_gas, p.sigma_hi, p.sigma_h2, p.sigma_sfr
+            );
+            if let Some(v) = p.tau_dep_gyr {
+                let _ = writeln!(out, "{v:.4}");
+            } else {
+                out.push('\n');
+            }
         }
         out
     }
@@ -487,8 +509,12 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
 
     let n_pix_side = ((2.0 * max_radius_kpc / pixel_kpc).ceil() as usize).clamp(8, 80);
     let eff_pix_kpc = (2.0 * max_radius_kpc) / (n_pix_side as f64);
+    let inv_eff_pix_kpc = 1.0 / eff_pix_kpc;
     let pix_area_kpc2 = eff_pix_kpc * eff_pix_kpc;
+    let inv_pix_area_kpc2 = 1.0 / pix_area_kpc2;
     let pix_area_pc2 = pix_area_kpc2 * 1.0e6;
+    let inv_pix_area_pc2 = 1.0 / pix_area_pc2;
+    let inv_sfr_norm = inv_pix_area_kpc2 / SIGMA_SFR_MW;
     let total_pix = n_pix_side * n_pix_side;
 
     let n_cells = snap.len();
@@ -517,8 +543,8 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
                 if xd.abs() >= max_radius_kpc || yd.abs() >= max_radius_kpc {
                     return acc;
                 }
-                let ix = (((xd + max_radius_kpc) / eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
-                let iy = (((yd + max_radius_kpc) / eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
+                let ix = (((xd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
+                let iy = (((yd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
                 let idx = iy * n_pix_side + ix;
                 if (snap.temp_k[i] as f64) <= 1.0e5 || snap.neutral_fraction(i) > 1e-3 {
                     acc.0[idx] += m;
@@ -538,16 +564,17 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
             },
         );
 
-    let pix_sigma_gas: Vec<f64> = pix_mass_gas.iter().map(|&m| m / pix_area_pc2).collect();
+    let pix_sigma_gas: Vec<f64> = pix_mass_gas.iter().map(|&m| m * inv_pix_area_pc2).collect();
     let pix_u_mw: Vec<f64> = pix_sfr_grid
         .iter()
-        .map(|&sfr| ((sfr / pix_area_kpc2) / SIGMA_SFR_MW).clamp(0.1, 200.0))
+        .map(|&sfr| (sfr * inv_sfr_norm).clamp(0.1, 200.0))
         .collect();
 
     // Pass 2: Cell-by-cell exact neutral-H partitioning with strict mass conservation:
     // M_HI,i + M_H2,i = M_neutral_H,i
     let n_rbins = 24usize;
     let dr = max_radius_kpc / (n_rbins as f64);
+    let inv_dr = 1.0 / dr;
 
     struct CellPart {
         r_cyl: f64,
@@ -586,26 +613,26 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
             let sfr = cell_sfr_msun_yr(snap, i);
 
             let pix_idx = if xd.abs() < max_radius_kpc && yd.abs() < max_radius_kpc {
-                let ix = (((xd + max_radius_kpc) / eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
-                let iy = (((yd + max_radius_kpc) / eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
+                let ix = (((xd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
+                let iy = (((yd + max_radius_kpc) * inv_eff_pix_kpc).floor() as usize).min(n_pix_side - 1);
                 Some(iy * n_pix_side + ix)
             } else {
                 None
             };
 
-            let (sigma_pix, u_mw) = match pix_idx {
-                Some(idx) => (pix_sigma_gas[idx], pix_u_mw[idx]),
-                None => (0.0, 1.0),
-            };
-            // Local cell column estimate Sigma_cell = rho * (2 * R_cell) [Msun/pc^2] blended with pixel surface density
-            let vol_kpc3 = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
-            let r_cell_pc = ((3.0 * vol_kpc3 / (4.0 * std::f64::consts::PI)).cbrt() * 1000.0).max(1.0);
-            let sigma_cell = m / (std::f64::consts::PI * r_cell_pc * r_cell_pc);
-            let sigma_eff = sigma_pix.max(sigma_cell);
-
             let f_h2 = if m_neut <= 0.0 || t > 3.0e4 {
                 0.0
             } else {
+                let (sigma_pix, u_mw) = match pix_idx {
+                    Some(idx) => (pix_sigma_gas[idx], pix_u_mw[idx]),
+                    None => (0.0, 1.0),
+                };
+                // Local cell column estimate Sigma_cell = rho * (2 * R_cell) [Msun/pc^2] blended with pixel surface density
+                let vol_kpc3 = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let r_cell_pc = ((vol_kpc3 * THREE_OVER_FOUR_PI).cbrt() * 1000.0).max(1.0);
+                let sigma_cell = (m * INV_PI) / (r_cell_pc * r_cell_pc);
+                let sigma_eff = sigma_pix.max(sigma_cell);
+
                 match req.model {
                     H2Model::Br06 => {
                         let p_ext = cell_midplane_pressure_k_cm3(nh, t, sigma_eff);
@@ -664,7 +691,7 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
             h2_rm.push((p.r_cyl, p.m_h2));
         }
         if p.r_cyl < max_radius_kpc {
-            let b = ((p.r_cyl / dr).floor() as usize).min(n_rbins - 1);
+            let b = ((p.r_cyl * inv_dr).floor() as usize).min(n_rbins - 1);
             rad_hi[b] += p.m_hi;
             rad_h2[b] += p.m_h2;
             rad_gas[b] += p.m_gas;
@@ -749,10 +776,10 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
                 continue;
             }
             let idx = iy * n_pix_side + ix;
-            let sigma_gas = ks_gas[idx] / pix_area_pc2;
-            let sigma_hi = ks_hi[idx] / pix_area_pc2;
-            let sigma_h2 = ks_h2[idx] / pix_area_pc2;
-            let sigma_sfr = ks_sfr[idx] / pix_area_kpc2;
+            let sigma_gas = ks_gas[idx] * inv_pix_area_pc2;
+            let sigma_hi = ks_hi[idx] * inv_pix_area_pc2;
+            let sigma_h2 = ks_h2[idx] * inv_pix_area_pc2;
+            let sigma_sfr = ks_sfr[idx] * inv_pix_area_kpc2;
             if sigma_sfr <= 0.0 || (sigma_h2 <= 0.0 && sigma_gas <= 0.0) {
                 continue;
             }
@@ -955,5 +982,73 @@ mod tests {
                 .abs()
                 < 1.0e-9
         );
+    }
+
+    #[test]
+    fn test_hih2_perf_golden_parity() {
+        // Verify exact (<= 1e-12) parity of optimized BR06/K13/GK11, midplane pressure,
+        // cell volume, and Springel-Hernquist SFR kernels against textbook reference formulas.
+        for &(nh, t, sig, z, u) in &[
+            (0.05_f64, 8000.0_f64, 2.5_f64, 0.3_f64, 0.5_f64),
+            (1.5, 500.0, 18.0, 1.0, 1.2),
+            (25.0, 80.0, 120.0, 2.2, 8.0),
+        ] {
+            let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+            let p_turb_ref = (rho_cgs * SIGMA_TURB_CMS * SIGMA_TURB_CMS) / K_B_ERG;
+            let sig_cgs = sig * MSUN_G / (PC_CM * PC_CM);
+            let p_grav_ref = (0.5 * std::f64::consts::PI * G_CGS * sig_cgs * sig_cgs) / K_B_ERG;
+            let p_ref = 1.15 * nh * t + p_turb_ref + p_grav_ref;
+            let p_opt = cell_midplane_pressure_k_cm3(nh, t, sig);
+            assert!(
+                (p_opt - p_ref).abs() / p_ref <= 1.0e-12,
+                "midplane pressure parity: opt={p_opt} ref={p_ref}"
+            );
+
+            let r_mol_ref = (p_ref / BR06_P0_K_CM3).powf(BR06_ALPHA);
+            let br06_ref = (r_mol_ref / (1.0 + r_mol_ref)).clamp(0.0, 1.0);
+            let br06_opt = f_h2_br06(p_ref);
+            assert!((br06_opt - br06_ref).abs() / br06_ref.max(1e-30) <= 1.0e-12);
+
+            let d_mw = z.clamp(1.0e-4, 20.0);
+            let u_c = u.clamp(0.05, 500.0);
+            let tau_c = (0.066 * 5.0 * d_mw * sig).max(1.0e-12);
+            let chi_2p = 3.1 * (1.0 + 3.1 * d_mw.powf(0.365)) / 4.1;
+            let n_cnm = (71.0 * u_c / chi_2p)
+                .max(p_grav_ref / (1.1 * 100.0))
+                .max(1.0e-3);
+            let chi = (71.0 * u_c / n_cnm).max(1.0e-6);
+            let s = (1.0 + 0.6 * chi + 0.01 * chi * chi).ln() / (0.6 * tau_c);
+            let k13_ref = if s >= 2.0 {
+                0.0
+            } else {
+                (1.0 - (3.0 * s) / (4.0 + s)).clamp(0.0, 1.0)
+            };
+            let k13_opt = f_h2_k13(sig, z, u);
+            assert!((k13_opt - k13_ref).abs() <= 1.0e-12);
+
+            let vol_ref = ((1.0e5 * MSUN_G) / rho_cgs) / (KPC_CM * KPC_CM * KPC_CM);
+            let vol_opt = cell_volume_kpc3(1.0e5_f32, nh as f32, 0.5_f32);
+            let rel_vol = (vol_opt - vol_ref).abs() / vol_ref;
+            assert!(rel_vol <= 1.0e-6, "cell_volume parity (f32 input): rel={rel_vol:e}");
+        }
+
+        // Verify SH03 SFR fallback sqrt parity against powf(-0.5)
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        snap.sfr_msun_yr.clear();
+        for cid in 0..snap.len() {
+            let nh = snap.nh_cm3[cid] as f64;
+            let t = snap.temp_k[cid] as f64;
+            let m = snap.mass_msun[cid] as f64;
+            let ref_sfr = if nh >= 0.10 && t <= 2.5e4 && m > 0.0 && m.is_finite() {
+                (m / (2.1e9 * (nh / 0.10).powf(-0.5))).max(0.0)
+            } else {
+                0.0
+            };
+            let opt_sfr = cell_sfr_msun_yr(&snap, cid);
+            assert!(
+                (opt_sfr - ref_sfr).abs() <= 1.0e-12 * ref_sfr.max(1.0),
+                "SH03 SFR parity: opt={opt_sfr} ref={ref_sfr}"
+            );
+        }
     }
 }

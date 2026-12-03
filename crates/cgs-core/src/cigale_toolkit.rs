@@ -13,7 +13,8 @@
 //! - Canonical `pcigale.ini` configuration file generator and BibTeX references.
 
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
+use std::fmt::Write as _;
 
 /// Speed of light in um * Hz (c = 2.99792458e8 m/s = 2.99792458e14 um/s).
 const C_UM_S: f64 = 2.997_924_58e14;
@@ -416,26 +417,59 @@ pub fn luminosity_distance_mpc(z: f64) -> f64 {
     crate::cosmology::planck18_luminosity_distance_mpc(z)
 }
 
+/// Precomputed temperature-dependent Planck constants so `B_nu(nu, T)` avoids repeated
+/// `nu = c / lambda` and `h / (k_B T)` divisions across hundreds of wavelength grid points.
+#[derive(Debug, Clone, Copy)]
+struct PlanckTempCache {
+    h_over_kt: f64,
+    rj_prefactor: f64,
+}
+
+const PLANCK_PREFACTOR: f64 = 2.0 * H_PLANCK / (C_M_S * C_M_S);
+
+impl PlanckTempCache {
+    #[inline]
+    fn new(temp_k: f64) -> Self {
+        let t_clamped = temp_k.max(2.725);
+        Self {
+            h_over_kt: H_PLANCK / (K_BOLTZ * t_clamped),
+            rj_prefactor: 2.0 * K_BOLTZ * temp_k / (C_M_S * C_M_S),
+        }
+    }
+
+    #[inline]
+    fn eval_nu(&self, nu: f64) -> f64 {
+        let x = self.h_over_kt * nu;
+        if x > 700.0 {
+            return 0.0;
+        }
+        let nu2 = nu * nu;
+        if x < 1.0e-6 {
+            return nu2 * self.rj_prefactor;
+        }
+        (PLANCK_PREFACTOR * nu2 * nu) / x.exp_m1()
+    }
+}
+
 /// Normalized Planck function B_nu(T) in arbitrary units (peak ~ 1) to avoid overflow/underflow.
+#[inline]
 fn planck_nu_shape(lambda_um: f64, temp_k: f64) -> f64 {
-    let lam_m = lambda_um * 1.0e-6;
-    let nu = C_M_S / lam_m;
-    let x = (H_PLANCK * nu) / (K_BOLTZ * temp_k.max(2.725));
-    if x > 700.0 {
-        return 0.0;
-    }
-    if x < 1.0e-6 {
-        return (nu * nu) * (2.0 * K_BOLTZ * temp_k / (C_M_S * C_M_S));
-    }
-    (2.0 * H_PLANCK * nu * nu * nu / (C_M_S * C_M_S)) / x.exp_m1()
+    let nu = C_M_S / (lambda_um * 1.0e-6);
+    PlanckTempCache::new(temp_k).eval_nu(nu)
 }
 
 /// Drude profile centered at `lam0_um` with fractional width `gamma_frac`.
+#[inline]
 fn drude_profile(lam_um: f64, lam0_um: f64, gamma_frac: f64) -> f64 {
     let r = lam_um / lam0_um;
-    let denom = (r - 1.0 / r).powi(2) + gamma_frac * gamma_frac;
-    (gamma_frac * gamma_frac) / denom.max(1.0e-12)
+    let diff = r - 1.0 / r;
+    let g2 = gamma_frac * gamma_frac;
+    g2 / (diff * diff + g2).max(1.0e-12)
 }
+
+const CALZETTI_K_012: f64 =
+    2.659 * (-2.156 + 1.509 / 0.12 - 0.198 / (0.12 * 0.12) + 0.011 / (0.12 * 0.12 * 0.12)) + 4.05;
+const CALZETTI_K_220: f64 = 2.659 * (-1.857 + 1.040 / 2.20) + 4.05;
 
 /// Modified Calzetti (2000) + Leitherer (2002) attenuation curve A(lambda) in magnitudes.
 fn attenuation_curve_mag(
@@ -447,32 +481,38 @@ fn attenuation_curve_mag(
     if av_mag <= 0.0 {
         return 0.0;
     }
-    let rv = 4.05;
-    let ebv = av_mag / rv;
+    const RV: f64 = 4.05;
+    let ebv = av_mag * (1.0 / RV);
     let k_base = if lambda_um < 0.12 {
         // Smooth Leitherer+02 FUV extrapolation below 0.12 um
-        let k_012 = 2.659 * (-2.156 + 1.509 / 0.12 - 0.198 / (0.12 * 0.12) + 0.011 / (0.12_f64.powi(3))) + rv;
-        k_012 * (0.12 / lambda_um.max(0.0912)).powf(0.42)
+        CALZETTI_K_012 * (0.12 / lambda_um.max(0.0912)).powf(0.42)
     } else if lambda_um <= 0.63 {
         let inv = 1.0 / lambda_um;
-        (2.659 * (-2.156 + 1.509 * inv - 0.198 * inv * inv + 0.011 * inv * inv * inv) + rv).max(0.0)
+        (2.659 * (-2.156 + inv * (1.509 + inv * (-0.198 + 0.011 * inv))) + RV).max(0.0)
     } else if lambda_um <= 2.20 {
-        let inv = 1.0 / lambda_um;
-        (2.659 * (-1.857 + 1.040 * inv) + rv).max(0.0)
+        (2.659 * (-1.857 + 1.040 / lambda_um) + RV).max(0.0)
     } else {
         // Smooth power-law roll-off in NIR/MIR
-        let k_220 = (2.659 * (-1.857 + 1.040 / 2.20) + rv).max(0.1);
-        k_220 * (lambda_um / 2.20).powf(-1.75)
+        CALZETTI_K_220.max(0.1) * (lambda_um * (1.0 / 2.20)).powf(-1.75)
     };
 
     // Noll+09 / Boquien+19 power-law slope modification & 2175 A Drude bump
-    let bump = uv_bump_amp * drude_profile(lambda_um, 0.2175, 0.035 / 0.2175);
-    let slope_factor = (lambda_um / 0.55).powf(powerlaw_slope);
+    let bump = if uv_bump_amp != 0.0 {
+        uv_bump_amp * drude_profile(lambda_um, 0.2175, 0.035 / 0.2175)
+    } else {
+        0.0
+    };
+    let slope_factor = if powerlaw_slope != 0.0 {
+        (lambda_um * (1.0 / 0.55)).powf(powerlaw_slope)
+    } else {
+        1.0
+    };
     let a_lam = ebv * (k_base + bump) * slope_factor;
 
     // Physical cutoff in FIR/radio so dust does not self-attenuate at mm/radio
     let fir_rolloff = if lambda_um > 10.0 {
-        (10.0 / lambda_um).powf(2.0)
+        let r = 10.0 / lambda_um;
+        r * r
     } else {
         1.0
     };
@@ -521,7 +561,14 @@ fn synthesize_stellar_l_nu(
     let mut raw_mid = vec![0.0; lambdas_um.len()];
     let mut raw_old = vec![0.0; lambdas_um.len()];
 
-    for (i, &lam) in lambdas_um.iter().enumerate() {
+    let d4000_old_below = 0.22 * z_factor.powf(-0.15);
+    let p_young = PlanckTempCache::new(t_young);
+    let p_young_cool = PlanckTempCache::new(14_500.0);
+    let p_mid = PlanckTempCache::new(t_mid);
+    let p_old = PlanckTempCache::new(t_old);
+    const INV_035: f64 = 1.0 / 0.35;
+
+    for (i, (&lam, &nu)) in lambdas_um.iter().zip(nu_hz.iter()).enumerate() {
         if lam > 60.0 {
             continue;
         }
@@ -529,46 +576,42 @@ fn synthesize_stellar_l_nu(
         let lyman_t = if lam < 0.0912 { 0.05 } else { 1.0 };
         let balmer_young = if lam < 0.3646 { 0.72 } else { 1.0 };
         let balmer_mid = if lam < 0.375 { 0.40 } else { 1.0 };
-        let d4000_old = if lam < 0.40 {
-            0.22 * z_factor.powf(-0.15)
-        } else {
-            1.0
-        };
+        let d4000_old = if lam < 0.40 { d4000_old_below } else { 1.0 };
         // 1.6 um H- opacity bump in evolved stellar atmospheres
-        let h_minus_bump = 1.0 + 0.25 * (-((lam - 1.62) / 0.35).powi(2)).exp();
+        let h_arg = (lam - 1.62) * INV_035;
+        let h_minus_bump = 1.0 + 0.25 * (-(h_arg * h_arg)).exp();
         // Smooth Rayleigh-Jeans taper past 20 um
         let mir_taper = if lam > 20.0 {
-            (20.0 / lam).powf(2.5)
+            let r = 20.0 / lam;
+            r * r * r.sqrt()
         } else {
             1.0
         };
+        let common = lyman_t * mir_taper;
 
         raw_young[i] =
-            (planck_nu_shape(lam, t_young) + 0.35 * planck_nu_shape(lam, 14_500.0))
-                * lyman_t
-                * balmer_young
-                * mir_taper;
-        raw_mid[i] = planck_nu_shape(lam, t_mid) * lyman_t * balmer_mid * mir_taper;
-        raw_old[i] =
-            planck_nu_shape(lam, t_old) * lyman_t * d4000_old * h_minus_bump * mir_taper;
+            (p_young.eval_nu(nu) + 0.35 * p_young_cool.eval_nu(nu)) * balmer_young * common;
+        raw_mid[i] = p_mid.eval_nu(nu) * balmer_mid * common;
+        raw_old[i] = p_old.eval_nu(nu) * d4000_old * h_minus_bump * common;
     }
 
     let iy = integrate_over_nu(nu_hz, &raw_young).max(1.0e-30);
     let im = integrate_over_nu(nu_hz, &raw_mid).max(1.0e-30);
     let io = integrate_over_nu(nu_hz, &raw_old).max(1.0e-30);
 
-    let mut out = vec![0.0; lambdas_um.len()];
+    let scale_y = young_l_w / iy;
+    let scale_m = mid_l_w / im;
+    let scale_o = old_l_w / io;
     for i in 0..lambdas_um.len() {
-        out[i] = raw_young[i] * (young_l_w / iy)
-            + raw_mid[i] * (mid_l_w / im)
-            + raw_old[i] * (old_l_w / io);
+        raw_young[i] = raw_young[i] * scale_y + raw_mid[i] * scale_m + raw_old[i] * scale_o;
     }
-    out
+    raw_young
 }
 
 /// Unnormalized IR dust emission template S_nu(lambda) for DL2014 or Dale+14.
 fn dust_template_shape(
     lambdas_um: &[f64],
+    nu_hz: &[f64],
     model: CigaleDustModel,
     q_pah: f64,
     u_min: f64,
@@ -591,64 +634,83 @@ fn dust_template_shape(
 
     match model {
         CigaleDustModel::DraineLi2014 => {
-            let t_cold = 18.2 * u_min.clamp(0.1, 80.0).powf(1.0 / 6.0);
-            let t_warm_list = [42.0, 75.0, 135.0];
-            let warm_weights = [0.65, 0.27, 0.08];
+            let t_cold = 18.2 * u_min.clamp(0.1, 80.0).sqrt().cbrt();
+            let t_warm_list = [42.0_f64, 75.0, 135.0];
+            let warm_weights = [0.65_f64, 0.27, 0.08];
             let gamma = gamma_dust.clamp(0.0, 1.0);
+            let one_minus_gamma = 1.0 - gamma;
             let pah_scale = (q_pah / 2.5).clamp(0.05, 4.0) * 0.09;
 
-            for (i, &lam) in lambdas_um.iter().enumerate() {
+            let p_cold = PlanckTempCache::new(t_cold);
+            let warm_terms: [(f64, PlanckTempCache); 3] = [
+                (
+                    gamma * warm_weights[0] * (t_cold / t_warm_list[0]).powf(4.2),
+                    PlanckTempCache::new(t_warm_list[0]),
+                ),
+                (
+                    gamma * warm_weights[1] * (t_cold / t_warm_list[1]).powf(4.2),
+                    PlanckTempCache::new(t_warm_list[1]),
+                ),
+                (
+                    gamma * warm_weights[2] * (t_cold / t_warm_list[2]).powf(4.2),
+                    PlanckTempCache::new(t_warm_list[2]),
+                ),
+            ];
+            let pah_pref = pah_scale * planck_nu_shape(100.0, t_cold);
+
+            for (i, (&lam, &nu)) in lambdas_um.iter().zip(nu_hz.iter()).enumerate() {
                 if lam < 1.5 || lam > 20_000.0 {
                     continue;
                 }
                 let kappa = (100.0 / lam).powf(beta);
-                let cold = (1.0 - gamma) * kappa * planck_nu_shape(lam, t_cold);
-                let mut warm = 0.0;
-                for (&tw, &ww) in t_warm_list.iter().zip(warm_weights.iter()) {
-                    warm += gamma * ww * kappa * planck_nu_shape(lam, tw) * (t_cold / tw).powf(4.2);
-                }
+                let cold = one_minus_gamma * p_cold.eval_nu(nu);
+                let warm = warm_terms[0].0 * warm_terms[0].1.eval_nu(nu)
+                    + warm_terms[1].0 * warm_terms[1].1.eval_nu(nu)
+                    + warm_terms[2].0 * warm_terms[2].1.eval_nu(nu);
                 let mut pah = 0.0;
                 if (2.2..=30.0).contains(&lam) {
                     for &(l0, gf, w) in &PAH_BANDS {
                         pah += w * drude_profile(lam, l0, gf);
                     }
                     // Scale PAH relative to peak cold dust emission
-                    let ref_cold = planck_nu_shape(100.0, t_cold);
-                    pah *= pah_scale * ref_cold * (lam / 7.7).powf(1.1);
+                    pah *= pah_pref * (lam * (1.0 / 7.7)).powf(1.1);
                 }
                 // Sub-mm/mm Rayleigh-Jeans continuity
                 let mm_taper = if lam > 3000.0 {
-                    (3000.0 / lam).powf(0.5)
+                    (3000.0 / lam).sqrt()
                 } else {
                     1.0
                 };
-                out[i] = (cold + warm + pah).max(0.0) * mm_taper;
+                out[i] = (kappa * (cold + warm) + pah).max(0.0) * mm_taper;
             }
         }
         CigaleDustModel::Dale2014 => {
             // Dale+14 heating intensity distribution dM_d/dU ~ U^(-alpha)
             let alpha = alpha_dale.clamp(0.0625, 4.0);
             let u_grid = [0.5_f64, 1.5, 4.0, 12.0, 35.0, 100.0, 300.0];
-            let ref_peak = planck_nu_shape(95.0, 22.0);
-            let pah_scale = 0.075 * (alpha / 2.0).clamp(0.3, 2.0);
+            let dale_terms: [(f64, PlanckTempCache); 7] = std::array::from_fn(|k| {
+                let u = u_grid[k];
+                let t_d = 17.5 * u.powf(1.0 / 5.8);
+                (u.powf(-alpha), PlanckTempCache::new(t_d))
+            });
+            let pah_pref = 0.075 * (alpha * 0.5).clamp(0.3, 2.0) * planck_nu_shape(95.0, 22.0);
 
-            for (i, &lam) in lambdas_um.iter().enumerate() {
+            for (i, (&lam, &nu)) in lambdas_um.iter().zip(nu_hz.iter()).enumerate() {
                 if lam < 1.5 || lam > 20_000.0 {
                     continue;
                 }
                 let kappa = (100.0 / lam).powf(beta);
                 let mut sum = 0.0;
-                for &u in &u_grid {
-                    let t_d = 17.5 * u.powf(1.0 / 5.8);
-                    let w_u = u.powf(-alpha);
-                    sum += w_u * kappa * planck_nu_shape(lam, t_d);
+                for &(w_u, ref p_d) in &dale_terms {
+                    sum += w_u * p_d.eval_nu(nu);
                 }
+                sum *= kappa;
                 let mut pah = 0.0;
                 if (2.2..=30.0).contains(&lam) {
                     for &(l0, gf, w) in &PAH_BANDS {
                         pah += w * drude_profile(lam, l0, gf);
                     }
-                    pah *= pah_scale * ref_peak * (lam / 7.7).powf(1.1);
+                    pah *= pah_pref * (lam * (1.0 / 7.7)).powf(1.1);
                 }
                 out[i] = (sum + pah).max(0.0);
             }
@@ -676,63 +738,81 @@ fn synthesize_agn_l_nu(
     let target_l_agn_ir_w = l_dust_w * (f / (1.0 - f));
     let theta = viewing_angle_deg.clamp(0.0, 90.0);
     // Smooth Type 1 -> Type 2 transition around opening angle ~40 deg
-    let type1_vis = 1.0 / (1.0 + ((theta - 40.0) / 8.0).exp());
+    let type1_vis = 1.0 / (1.0 + ((theta - 40.0) * 0.125).exp());
     let tau = tau_97.clamp(1.0, 15.0);
     let is_clumpy = matches!(model, CigaleAgnModel::Skirtor2016);
 
-    let mut raw = vec![0.0; lambdas_um.len()];
-    let mut raw_ir_only = vec![0.0; lambdas_um.len()];
+    let disk_scale = (0.04 + 0.96 * type1_vis) * 1.4e-13;
+    let hot_w = if is_clumpy { 0.45e-3 } else { 0.35e-3 };
+    let p_hot = PlanckTempCache::new(1100.0);
+    let p_warm = PlanckTempCache::new(320.0);
+    let p_outer = PlanckTempCache::new(115.0);
+    const OUTER_W: f64 = 0.22 * 3.5;
+    let sil_depth = if is_clumpy { 0.11 } else { 0.18 } * tau;
+    let is_type1 = type1_vis > 0.5;
+    let type1_sil_coeff = 0.22 * (type1_vis - 0.5) * 2.0;
+    let neg_obsc_depth = -(0.5 - type1_vis) * 2.0 * sil_depth;
 
-    for (i, &lam) in lambdas_um.iter().enumerate() {
-        if lam > 5000.0 {
-            continue;
-        }
-        // 1) Accretion disk (Big Blue Bump) visible for Type 1 / partially obscured for Type 2
-        let disk_raw = if (0.08..=5.0).contains(&lam) {
-            let nu_shape = (lam / 0.25).powf(0.5) * (-(0.11 / lam).powf(1.5)).exp()
-                * (-(lam / 1.5).powf(1.8)).exp();
-            // Scale disk to ~1.2x torus peak for unobscured Type 1
-            nu_shape * (0.04 + 0.96 * type1_vis) * 1.4e-13
+    let mut raw = vec![0.0; lambdas_um.len()];
+    let mut ir_int = 0.0_f64;
+    let mut bol_raw_int = 0.0_f64;
+    let mut prev_ir = 0.0_f64;
+
+    for (i, (&lam, &nu)) in lambdas_um.iter().zip(nu_hz.iter()).enumerate() {
+        let val = if lam <= 5000.0 {
+            // 1) Accretion disk (Big Blue Bump) visible for Type 1 / partially obscured for Type 2
+            let disk_raw = if (0.08..=5.0).contains(&lam) {
+                let r_uv = 0.11 / lam;
+                let nu_shape = (lam * 4.0).sqrt()
+                    * (-(r_uv * r_uv.sqrt())).exp()
+                    * (-(lam * (1.0 / 1.5)).powf(1.8)).exp();
+                // Scale disk to ~1.2x torus peak for unobscured Type 1
+                nu_shape * disk_scale
+            } else {
+                0.0
+            };
+
+            // 2) Torus thermal emission: hot graphite (1100 K) + warm silicate (340 K) + outer (120 K)
+            let torus_base = hot_w * p_hot.eval_nu(nu)
+                + 0.42 * p_warm.eval_nu(nu)
+                + OUTER_W * p_outer.eval_nu(nu);
+
+            // 9.7 um silicate feature: emission in Type 1, absorption trough in Type 2
+            let sil_97 = drude_profile(lam, 9.7, 0.24);
+            let sil_18 = drude_profile(lam, 18.0, 0.28);
+            let sil_mod = if is_type1 {
+                1.0 + type1_sil_coeff * (sil_97 + 0.45 * sil_18)
+            } else {
+                (neg_obsc_depth * (sil_97 + 0.35 * sil_18)).exp()
+            };
+
+            // Sub-mm roll-off for torus
+            let submm_cut = if lam > 100.0 {
+                (100.0 / lam).powf(2.2)
+            } else {
+                1.0
+            };
+
+            (disk_raw + torus_base * sil_mod * submm_cut).max(0.0)
         } else {
             0.0
         };
-
-        // 2) Torus thermal emission: hot graphite (1100 K) + warm silicate (340 K) + outer (120 K)
-        let hot_w = if is_clumpy { 0.45 } else { 0.35 };
-        let torus_base = hot_w * planck_nu_shape(lam, 1100.0) * 1.0e-3
-            + 0.42 * planck_nu_shape(lam, 320.0)
-            + 0.22 * planck_nu_shape(lam, 115.0) * 3.5;
-
-        // 9.7 um silicate feature: emission in Type 1, absorption trough in Type 2
-        let sil_97 = drude_profile(lam, 9.7, 0.24);
-        let sil_18 = drude_profile(lam, 18.0, 0.28);
-        let sil_depth = if is_clumpy { 0.11 } else { 0.18 } * tau;
-        let sil_mod = if type1_vis > 0.5 {
-            1.0 + 0.22 * (type1_vis - 0.5) * 2.0 * (sil_97 + 0.45 * sil_18)
-        } else {
-            let obsc = (0.5 - type1_vis) * 2.0;
-            (-obsc * sil_depth * (sil_97 + 0.35 * sil_18)).exp()
-        };
-
-        // Sub-mm roll-off for torus
-        let submm_cut = if lam > 100.0 {
-            (100.0 / lam).powf(2.2)
-        } else {
-            1.0
-        };
-
-        let val = (disk_raw + torus_base * sil_mod * submm_cut).max(0.0);
         raw[i] = val;
-        if (8.0..=1000.0).contains(&lam) {
-            raw_ir_only[i] = val;
+        let curr_ir = if (8.0..=1000.0).contains(&lam) { val } else { 0.0 };
+        if i > 0 {
+            let dnu = (nu_hz[i - 1] - nu).abs();
+            bol_raw_int += 0.5 * (raw[i - 1] + val) * dnu;
+            ir_int += 0.5 * (prev_ir + curr_ir) * dnu;
         }
+        prev_ir = curr_ir;
     }
 
-    let ir_int = integrate_over_nu(nu_hz, &raw_ir_only).max(1.0e-30);
-    let scale = target_l_agn_ir_w / ir_int;
-    let out: Vec<f64> = raw.iter().map(|&v| v * scale).collect();
-    let l_agn_bol_w = integrate_over_nu(nu_hz, &out);
-    (out, l_agn_bol_w, target_l_agn_ir_w)
+    let scale = target_l_agn_ir_w / ir_int.max(1.0e-30);
+    for v in &mut raw {
+        *v *= scale;
+    }
+    let l_agn_bol_w = bol_raw_int * scale;
+    (raw, l_agn_bol_w, target_l_agn_ir_w)
 }
 
 /// Synthesize star-forming synchrotron + free-free radio continuum via the q_IR relation
@@ -748,13 +828,13 @@ fn synthesize_radio_l_nu(
 ) -> (Vec<f64>, f64) {
     // CIGALE radio module: L_1.4GHz,SF = L_IR / (3.75e12 Hz * 10^q_IR)
     let l_1p4_sf = if l_dust_w > 0.0 {
-        l_dust_w / (HELOU_NORM_HZ * 10.0_f64.powf(q_ir.clamp(1.0, 3.8)))
+        l_dust_w / (HELOU_NORM_HZ * (q_ir.clamp(1.0, 3.8) * LN_10).exp())
     } else {
         0.0
     };
     // Optional radio-loud AGN jet (scaled by R_AGN and L_AGN,bol)
     let l_1p4_agn = if r_agn_radio > 0.0 && l_agn_bol_w > 0.0 {
-        let l_2500a_proxy = l_agn_bol_w / (1.5e15);
+        let l_2500a_proxy = l_agn_bol_w * (1.0 / 1.5e15);
         r_agn_radio.clamp(0.0, 500.0) * l_2500a_proxy * 0.25
     } else {
         0.0
@@ -762,20 +842,33 @@ fn synthesize_radio_l_nu(
     let l_1p4_tot = l_1p4_sf + l_1p4_agn;
 
     let mut out = vec![0.0; lambdas_um.len()];
-    let f_sync = 0.90;
-    let f_ff = 0.10;
-    let alpha_sf = alpha_sync.clamp(0.3, 1.4);
+    let sf_sync_pref = l_1p4_sf * 0.90;
+    let sf_ff_pref = l_1p4_sf * 0.10;
+    let neg_alpha_sf = -alpha_sync.clamp(0.3, 1.4);
+    const INV_6E11: f64 = 1.0 / 6.0e11;
+    const INV_NU_1P4: f64 = 1.0 / NU_1P4_GHZ;
+    // exp(-x^2) < 1e-12 <=> x^2 > 12 * ln(10) = 27.631021115928547
+    const HF_CUT_X2_LIMIT: f64 = 12.0 * LN_10;
 
     for (i, &nu) in nu_hz.iter().enumerate() {
+        let x = nu * INV_6E11;
+        let x2 = x * x;
+        if x2 > HF_CUT_X2_LIMIT {
+            continue;
+        }
         // High-frequency cutoff above 300 GHz (lambda < 1 mm)
-        let hf_cut = (-(nu / 6.0e11).powf(2.0)).exp();
+        let hf_cut = (-x2).exp();
         if hf_cut < 1.0e-12 {
             continue;
         }
-        let ratio = nu / NU_1P4_GHZ;
-        let sf_sync = l_1p4_sf * f_sync * ratio.powf(-alpha_sf);
-        let sf_ff = l_1p4_sf * f_ff * ratio.powf(-0.10);
-        let agn_jet = l_1p4_agn * ratio.powf(-0.70);
+        let ln_ratio = (nu * INV_NU_1P4).ln();
+        let sf_sync = sf_sync_pref * (neg_alpha_sf * ln_ratio).exp();
+        let sf_ff = sf_ff_pref * (-0.10 * ln_ratio).exp();
+        let agn_jet = if l_1p4_agn > 0.0 {
+            l_1p4_agn * (-0.70 * ln_ratio).exp()
+        } else {
+            0.0
+        };
         out[i] = (sf_sync + sf_ff + agn_jet) * hf_cut;
     }
     (out, l_1p4_tot)
@@ -814,114 +907,124 @@ pub fn generate_pcigale_ini(req: &CigaleRequest) -> String {
     };
     let sfr_a = ((1.0 - f_burst) * mstar_msun / (1.0e6 * sfh_integral)).max(1.0e-6);
 
-    let dust_block = match req.dust_model {
-        CigaleDustModel::DraineLi2014 => format!(
-            "  [[dl2014]]\n    qpah = {:.2}\n    umin = {:.2}\n    alpha = 2.0\n    gamma = {:.3}",
-            req.q_pah, req.u_min, req.gamma_dust
-        ),
-        CigaleDustModel::Dale2014 => format!(
-            "  [[dale2014]]\n    fracAGN = 0.0\n    alpha = {:.3}",
-            req.alpha_dale
-        ),
-    };
-
-    let agn_block = match req.agn_model {
-        CigaleAgnModel::Skirtor2016 => format!(
-            "  [[skirtor2016]]\n    t = {:.1}\n    pl = 1.0\n    q = 1.0\n    oa = 40\n    R = 20\n    Mcl = 0.97\n    i = {:.1}\n    disk_type = 1\n    delta = -0.36\n    fracAGN = {:.3}\n    fracAGN_dale2014 = 0.0\n    law = 0\n    EBV = 0.03\n    temperature = 100.0\n    emissivity = 1.6",
-            req.tau_97, req.viewing_angle_deg, req.frac_agn
-        ),
-        CigaleAgnModel::Fritz2006 => format!(
-            "  [[fritz2006]]\n    r_ratio = 60.0\n    tau = {:.1}\n    beta = -0.5\n    gamma = 0.0\n    opening_angle = 100.0\n    psy = {:.1}\n    disk_type = 1\n    delta = -0.36\n    fracAGN = {:.3}\n    fracAGN_dale2014 = 0.0\n    law = 0\n    EBV = 0.03\n    temperature = 100.0\n    emissivity = 1.6",
-            req.tau_97,
-            (90.0 - req.viewing_angle_deg).clamp(0.0, 90.0),
-            req.frac_agn
-        ),
-    };
-
-    format!(
-        r#"# Generated by HaloSight CIGALE UV-to-Radio Energy-Balance Studio
-# Reference: Boquien et al. (2019, A&A 622, A103) & Yang et al. (2022, ApJ 927, 192)
-# Target amplitude: log10(M_star/M_sun) = {log10_mstar:.2}, SFR = {sfr:.2} M_sun/yr
-
-data_file = observations.txt
-parameters_file =
-sed_modules = sfhdelayed, bc03, dustatt_modified_starburst, {dust_mod}, {agn_mod}, radio, redshifting
-analysis_method = pdf_analysis
-cores = 4
-
-bands = galex.FUV, galex.NUV, sdss.gp, sdss.rp, 2mass.Ks, wise.W1, wise.W3, wise.W4, herschel.pacs.70, herschel.pacs.160, herschel.spire.PSW, alma.B6, radio.1.4GHz
-properties = sfh.sfr, stellar.m_star, dust.luminosity, agn.fracAGN, radio.L_1400MHz
-additionalerror = 0.1
-
-[sed_modules_params]
-
-  [[sfhdelayed]]
-    tau_main = {tau_myr:.0}
-    age_main = {age_myr:.0}
-    tau_burst = {tau_burst_myr:.1}
-    age_burst = {age_burst_myr:.1}
-    f_burst = {f_burst:.4}
-    sfr_A = {sfr_a:.4e}
-    normalise = False
-
-  [[bc03]]
-    imf = 1
-    metallicity = {metal:.4}
-    separation_age = 10
-
-  [[dustatt_modified_starburst]]
-    E_BV_lines = {ebv_lines:.3}
-    E_BV_factor = 0.44
-    uv_bump_wavelength = 217.5
-    uv_bump_width = 35.0
-    uv_bump_amplitude = {uv_bump:.2}
-    powerlaw_slope = {slope:.2}
-    Ext_law_emission_lines = 1
-    Rv = 4.05
-
-{dust_block}
-
-{agn_block}
-
-  [[radio]]
-    qir_sf = {q_ir:.2}
-    alpha_sf = {alpha_sync:.2}
-    R_agn = {r_agn:.2}
-    alpha_agn = 0.70
-
-  [[redshifting]]
-    redshift = {z:.4}
-
-[analysis_params]
-  variables = sfh.sfr, stellar.m_star, dust.luminosity, agn.fracAGN
-  save_best_sed = True
-  save_chi2 = none
-  lim_flag = noscaling
-  mock_flag = False
-  redshift_decimals = 3
-  blocks = 1
-"#,
-        log10_mstar = req.log10_mstar_msun,
-        sfr = req.sfr_msun_yr,
-        dust_mod = dust_mod,
-        agn_mod = agn_mod,
-        tau_myr = tau_myr,
-        age_myr = age_myr,
-        tau_burst_myr = tau_burst_myr,
-        age_burst_myr = age_burst_myr,
-        f_burst = f_burst,
-        sfr_a = sfr_a,
-        metal = req.metallicity,
-        ebv_lines = ebv / 0.44,
-        uv_bump = req.uv_bump_amplitude,
-        slope = req.powerlaw_slope,
-        dust_block = dust_block,
-        agn_block = agn_block,
-        q_ir = req.q_ir,
-        alpha_sync = req.alpha_sync,
-        r_agn = req.r_agn_radio,
-        z = req.redshift,
-    )
+    let mut out = String::with_capacity(1450);
+    let _ = writeln!(out, "# Generated by HaloSight CIGALE UV-to-Radio Energy-Balance Studio");
+    let _ = writeln!(out, "# Reference: Boquien et al. (2019, A&A 622, A103) & Yang et al. (2022, ApJ 927, 192)");
+    let _ = writeln!(
+        out,
+        "# Target amplitude: log10(M_star/M_sun) = {:.2}, SFR = {:.2} M_sun/yr\n",
+        req.log10_mstar_msun, req.sfr_msun_yr
+    );
+    let _ = writeln!(out, "data_file = observations.txt");
+    let _ = writeln!(out, "parameters_file =");
+    let _ = writeln!(
+        out,
+        "sed_modules = sfhdelayed, bc03, dustatt_modified_starburst, {dust_mod}, {agn_mod}, radio, redshifting"
+    );
+    let _ = writeln!(out, "analysis_method = pdf_analysis");
+    let _ = writeln!(out, "cores = 4\n");
+    let _ = writeln!(
+        out,
+        "bands = galex.FUV, galex.NUV, sdss.gp, sdss.rp, 2mass.Ks, wise.W1, wise.W3, wise.W4, herschel.pacs.70, herschel.pacs.160, herschel.spire.PSW, alma.B6, radio.1.4GHz"
+    );
+    let _ = writeln!(
+        out,
+        "properties = sfh.sfr, stellar.m_star, dust.luminosity, agn.fracAGN, radio.L_1400MHz"
+    );
+    let _ = writeln!(out, "additionalerror = 0.1\n");
+    let _ = writeln!(out, "[sed_modules_params]\n");
+    let _ = writeln!(out, "  [[sfhdelayed]]");
+    let _ = writeln!(out, "    tau_main = {tau_myr:.0}");
+    let _ = writeln!(out, "    age_main = {age_myr:.0}");
+    let _ = writeln!(out, "    tau_burst = {tau_burst_myr:.1}");
+    let _ = writeln!(out, "    age_burst = {age_burst_myr:.1}");
+    let _ = writeln!(out, "    f_burst = {f_burst:.4}");
+    let _ = writeln!(out, "    sfr_A = {sfr_a:.4e}");
+    let _ = writeln!(out, "    normalise = False\n");
+    let _ = writeln!(out, "  [[bc03]]");
+    let _ = writeln!(out, "    imf = 1");
+    let _ = writeln!(out, "    metallicity = {:.4}", req.metallicity);
+    let _ = writeln!(out, "    separation_age = 10\n");
+    let _ = writeln!(out, "  [[dustatt_modified_starburst]]");
+    let _ = writeln!(out, "    E_BV_lines = {:.3}", ebv / 0.44);
+    let _ = writeln!(out, "    E_BV_factor = 0.44");
+    let _ = writeln!(out, "    uv_bump_wavelength = 217.5");
+    let _ = writeln!(out, "    uv_bump_width = 35.0");
+    let _ = writeln!(out, "    uv_bump_amplitude = {:.2}", req.uv_bump_amplitude);
+    let _ = writeln!(out, "    powerlaw_slope = {:.2}", req.powerlaw_slope);
+    let _ = writeln!(out, "    Ext_law_emission_lines = 1");
+    let _ = writeln!(out, "    Rv = 4.05\n");
+    match req.dust_model {
+        CigaleDustModel::DraineLi2014 => {
+            let _ = writeln!(out, "  [[dl2014]]");
+            let _ = writeln!(out, "    qpah = {:.2}", req.q_pah);
+            let _ = writeln!(out, "    umin = {:.2}", req.u_min);
+            let _ = writeln!(out, "    alpha = 2.0");
+            let _ = writeln!(out, "    gamma = {:.3}\n", req.gamma_dust);
+        }
+        CigaleDustModel::Dale2014 => {
+            let _ = writeln!(out, "  [[dale2014]]");
+            let _ = writeln!(out, "    fracAGN = 0.0");
+            let _ = writeln!(out, "    alpha = {:.3}\n", req.alpha_dale);
+        }
+    }
+    match req.agn_model {
+        CigaleAgnModel::Skirtor2016 => {
+            let _ = writeln!(out, "  [[skirtor2016]]");
+            let _ = writeln!(out, "    t = {:.1}", req.tau_97);
+            let _ = writeln!(out, "    pl = 1.0");
+            let _ = writeln!(out, "    q = 1.0");
+            let _ = writeln!(out, "    oa = 40");
+            let _ = writeln!(out, "    R = 20");
+            let _ = writeln!(out, "    Mcl = 0.97");
+            let _ = writeln!(out, "    i = {:.1}", req.viewing_angle_deg);
+            let _ = writeln!(out, "    disk_type = 1");
+            let _ = writeln!(out, "    delta = -0.36");
+            let _ = writeln!(out, "    fracAGN = {:.3}", req.frac_agn);
+            let _ = writeln!(out, "    fracAGN_dale2014 = 0.0");
+            let _ = writeln!(out, "    law = 0");
+            let _ = writeln!(out, "    EBV = 0.03");
+            let _ = writeln!(out, "    temperature = 100.0");
+            let _ = writeln!(out, "    emissivity = 1.6\n");
+        }
+        CigaleAgnModel::Fritz2006 => {
+            let _ = writeln!(out, "  [[fritz2006]]");
+            let _ = writeln!(out, "    r_ratio = 60.0");
+            let _ = writeln!(out, "    tau = {:.1}", req.tau_97);
+            let _ = writeln!(out, "    beta = -0.5");
+            let _ = writeln!(out, "    gamma = 0.0");
+            let _ = writeln!(out, "    opening_angle = 100.0");
+            let _ = writeln!(
+                out,
+                "    psy = {:.1}",
+                (90.0 - req.viewing_angle_deg).clamp(0.0, 90.0)
+            );
+            let _ = writeln!(out, "    disk_type = 1");
+            let _ = writeln!(out, "    delta = -0.36");
+            let _ = writeln!(out, "    fracAGN = {:.3}", req.frac_agn);
+            let _ = writeln!(out, "    fracAGN_dale2014 = 0.0");
+            let _ = writeln!(out, "    law = 0");
+            let _ = writeln!(out, "    EBV = 0.03");
+            let _ = writeln!(out, "    temperature = 100.0");
+            let _ = writeln!(out, "    emissivity = 1.6\n");
+        }
+    }
+    let _ = writeln!(out, "  [[radio]]");
+    let _ = writeln!(out, "    qir_sf = {:.2}", req.q_ir);
+    let _ = writeln!(out, "    alpha_sf = {:.2}", req.alpha_sync);
+    let _ = writeln!(out, "    R_agn = {:.2}", req.r_agn_radio);
+    let _ = writeln!(out, "    alpha_agn = 0.70\n");
+    let _ = writeln!(out, "  [[redshifting]]");
+    let _ = writeln!(out, "    redshift = {:.4}\n", req.redshift);
+    let _ = writeln!(out, "[analysis_params]");
+    let _ = writeln!(out, "  variables = sfh.sfr, stellar.m_star, dust.luminosity, agn.fracAGN");
+    let _ = writeln!(out, "  save_best_sed = True");
+    let _ = writeln!(out, "  save_chi2 = none");
+    let _ = writeln!(out, "  lim_flag = noscaling");
+    let _ = writeln!(out, "  mock_flag = False");
+    let _ = writeln!(out, "  redshift_decimals = 3");
+    let _ = writeln!(out, "  blocks = 1");
+    out
 }
 
 /// Linearly interpolate log10(F_nu) in log10(lambda_obs) for synthetic broad-band photometry.
@@ -995,15 +1098,21 @@ pub fn run_cigale_sed(input: &CigaleRequest) -> CigaleResponse {
     // Log-spaced rest-frame wavelength grid: 0.1 um to 1.0 m (1e6 um)
     let lambda_min_um = 0.1_f64;
     let lambda_max_um = 1.0e6_f64;
-    let log_min = lambda_min_um.log10();
-    let log_max = lambda_max_um.log10();
-    let lambdas_um: Vec<f64> = (0..n)
-        .map(|i| {
-            let f = i as f64 / (n - 1) as f64;
-            10.0_f64.powf(log_min + f * (log_max - log_min))
-        })
-        .collect();
-    let nu_hz: Vec<f64> = lambdas_um.iter().map(|&lam| C_UM_S / lam).collect();
+    let ln_min = lambda_min_um.ln();
+    let d_ln = (lambda_max_um.ln() - ln_min) / (n - 1) as f64;
+    let mut lambdas_um = Vec::with_capacity(n);
+    let mut nu_hz = Vec::with_capacity(n);
+    for i in 0..n {
+        let lam = if i == 0 {
+            lambda_min_um
+        } else if i + 1 == n {
+            lambda_max_um
+        } else {
+            (ln_min + (i as f64) * d_ln).exp()
+        };
+        lambdas_um.push(lam);
+        nu_hz.push(C_UM_S / lam);
+    }
 
     // 1. Intrinsic stellar population SED
     let l_nu_stellar_int = synthesize_stellar_l_nu(
@@ -1016,10 +1125,14 @@ pub fn run_cigale_sed(input: &CigaleRequest) -> CigaleResponse {
         req.metallicity,
     );
 
-    // 2. Dust attenuation & exact absorbed luminosity L_abs
-    let mut a_mag = vec![0.0; n];
-    let mut l_nu_stellar_att = vec![0.0; n];
-    let mut l_nu_absorbed = vec![0.0; n];
+    // 2. Dust attenuation & exact absorbed luminosity L_abs (fused single-pass integration)
+    let mut a_mag = Vec::with_capacity(n);
+    let mut l_nu_stellar_att = Vec::with_capacity(n);
+    let mut l_stellar_int_w = 0.0_f64;
+    let mut l_stellar_att_w = 0.0_f64;
+    let mut l_abs_w = 0.0_f64;
+    let mut prev_abs = 0.0_f64;
+    const NEG_04_LN10: f64 = -0.4 * LN_10;
     for i in 0..n {
         let a = attenuation_curve_mag(
             lambdas_um[i],
@@ -1027,33 +1140,42 @@ pub fn run_cigale_sed(input: &CigaleRequest) -> CigaleResponse {
             req.uv_bump_amplitude,
             req.powerlaw_slope,
         );
-        a_mag[i] = a;
-        let trans = 10.0_f64.powf(-0.4 * a);
-        l_nu_stellar_att[i] = l_nu_stellar_int[i] * trans;
-        l_nu_absorbed[i] = (l_nu_stellar_int[i] - l_nu_stellar_att[i]).max(0.0);
+        a_mag.push(a);
+        let trans = (NEG_04_LN10 * a).exp();
+        let l_int = l_nu_stellar_int[i];
+        let l_att = l_int * trans;
+        let l_abs = (l_int - l_att).max(0.0);
+        l_nu_stellar_att.push(l_att);
+        if i > 0 {
+            let dnu = (nu_hz[i - 1] - nu_hz[i]).abs();
+            l_stellar_int_w += 0.5 * (l_nu_stellar_int[i - 1] + l_int) * dnu;
+            l_stellar_att_w += 0.5 * (l_nu_stellar_att[i - 1] + l_att) * dnu;
+            l_abs_w += 0.5 * (prev_abs + l_abs) * dnu;
+        }
+        prev_abs = l_abs;
     }
 
-    let l_stellar_int_w = integrate_over_nu(&nu_hz, &l_nu_stellar_int);
-    let l_stellar_att_w = integrate_over_nu(&nu_hz, &l_nu_stellar_att);
-    let l_abs_w = integrate_over_nu(&nu_hz, &l_nu_absorbed);
-
-    // 3. Strict energy-balance dust re-emission: L_dust === L_abs
-    let dust_raw = dust_template_shape(
+    // 3. Strict energy-balance dust re-emission: L_dust === L_abs (in-place scaling)
+    let mut l_nu_dust = dust_template_shape(
         &lambdas_um,
+        &nu_hz,
         req.dust_model,
         req.q_pah,
         req.u_min,
         req.gamma_dust,
         req.alpha_dale,
     );
-    let dust_raw_int = integrate_over_nu(&nu_hz, &dust_raw);
-    let l_nu_dust: Vec<f64> = if l_abs_w > 0.0 && dust_raw_int > 0.0 {
+    let dust_raw_int = integrate_over_nu(&nu_hz, &l_nu_dust);
+    let l_dust_w = if l_abs_w > 0.0 && dust_raw_int > 0.0 {
         let norm = l_abs_w / dust_raw_int;
-        dust_raw.iter().map(|&v| v * norm).collect()
+        for v in &mut l_nu_dust {
+            *v *= norm;
+        }
+        integrate_over_nu(&nu_hz, &l_nu_dust)
     } else {
-        vec![0.0; n]
+        l_nu_dust.fill(0.0);
+        0.0
     };
-    let l_dust_w = integrate_over_nu(&nu_hz, &l_nu_dust);
     let energy_balance_rel_err = if l_abs_w > 0.0 {
         (l_dust_w - l_abs_w).abs() / l_abs_w
     } else {
@@ -1088,20 +1210,23 @@ pub fn run_cigale_sed(input: &CigaleRequest) -> CigaleResponse {
     // F_nu [W m^-2 Hz^-1] = (1 + z) * L_nu / (4 pi D_L^2); 1 mJy = 1e-29 W m^-2 Hz^-1
     let w_hz_to_mjy = (1.0 + req.redshift) / (4.0 * PI * dl_m * dl_m * 1.0e-29);
 
+    let one_plus_z = 1.0 + req.redshift;
+    let inv_l_sun = 1.0 / L_SUN_W;
     let mut sed = Vec::with_capacity(n);
     for i in 0..n {
         let nu = nu_hz[i];
+        let nu_over_lsun = nu * inv_l_sun;
         let tot_l_nu = l_nu_stellar_att[i] + l_nu_dust[i] + l_nu_agn[i] + l_nu_radio[i];
         sed.push(CigaleSedPoint {
             lambda_rest_um: lambdas_um[i],
-            lambda_obs_um: lambdas_um[i] * (1.0 + req.redshift),
+            lambda_obs_um: lambdas_um[i] * one_plus_z,
             nu_rest_hz: nu,
-            nu_l_nu_stellar_int_lsun: (nu * l_nu_stellar_int[i]) / L_SUN_W,
-            nu_l_nu_stellar_att_lsun: (nu * l_nu_stellar_att[i]) / L_SUN_W,
-            nu_l_nu_dust_lsun: (nu * l_nu_dust[i]) / L_SUN_W,
-            nu_l_nu_agn_lsun: (nu * l_nu_agn[i]) / L_SUN_W,
-            nu_l_nu_radio_lsun: (nu * l_nu_radio[i]) / L_SUN_W,
-            nu_l_nu_total_lsun: (nu * tot_l_nu) / L_SUN_W,
+            nu_l_nu_stellar_int_lsun: nu_over_lsun * l_nu_stellar_int[i],
+            nu_l_nu_stellar_att_lsun: nu_over_lsun * l_nu_stellar_att[i],
+            nu_l_nu_dust_lsun: nu_over_lsun * l_nu_dust[i],
+            nu_l_nu_agn_lsun: nu_over_lsun * l_nu_agn[i],
+            nu_l_nu_radio_lsun: nu_over_lsun * l_nu_radio[i],
+            nu_l_nu_total_lsun: nu_over_lsun * tot_l_nu,
             f_nu_total_mjy: tot_l_nu * w_hz_to_mjy,
             attenuation_mag: a_mag[i],
         });
@@ -1424,5 +1549,71 @@ mod tests {
         req_dl.dust_model = CigaleDustModel::DraineLi2014;
         let resp_dl = run_cigale_sed(&req_dl);
         assert!(resp_dl.summary.m_dust_msun.is_some_and(|m| m > 0.0 && m.is_finite()));
+    }
+
+    #[test]
+    fn wave95a_cigale_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. PlanckTempCache parity against direct Planck formula
+        for &temp_k in &[25.0, 115.0, 1100.0, 4200.0, 27_500.0] {
+            let cache = PlanckTempCache::new(temp_k);
+            for &lam_um in &[0.15, 0.55, 2.2, 10.0, 100.0, 1000.0] {
+                let nu = C_M_S / (lam_um * 1.0e-6);
+                let x = (H_PLANCK * nu) / (K_BOLTZ * temp_k.max(2.725));
+                let ref_val = if x > 700.0 {
+                    0.0
+                } else if x < 1.0e-6 {
+                    (nu * nu) * (2.0 * K_BOLTZ * temp_k / (C_M_S * C_M_S))
+                } else {
+                    (2.0 * H_PLANCK * nu * nu * nu / (C_M_S * C_M_S)) / x.exp_m1()
+                };
+                assert!(
+                    rel(cache.eval_nu(nu), ref_val) <= 1.0e-12,
+                    "Planck cache mismatch at T={temp_k}, lam={lam_um}"
+                );
+            }
+        }
+
+        // 2. Attenuation curve parity across FUV, optical, NIR, FIR
+        for &lam_um in &[0.10_f64, 0.2175, 0.55, 1.25, 4.5, 25.0] {
+            let got = attenuation_curve_mag(lam_um, 1.5, 1.2, -0.15);
+            let rv = 4.05;
+            let k_base = if lam_um < 0.12 {
+                let k_012 = 2.659
+                    * (-2.156 + 1.509 / 0.12 - 0.198 / (0.12 * 0.12) + 0.011 / 0.12_f64.powi(3))
+                    + rv;
+                k_012 * (0.12 / lam_um.max(0.0912)).powf(0.42)
+            } else if lam_um <= 0.63 {
+                let inv = 1.0 / lam_um;
+                (2.659 * (-2.156 + 1.509 * inv - 0.198 * inv * inv + 0.011 * inv * inv * inv) + rv)
+                    .max(0.0)
+            } else if lam_um <= 2.20 {
+                (2.659 * (-1.857 + 1.040 / lam_um) + rv).max(0.0)
+            } else {
+                let k_220 = (2.659 * (-1.857 + 1.040 / 2.20) + rv).max(0.1);
+                k_220 * (lam_um / 2.20).powf(-1.75)
+            };
+            let bump = 1.2 * drude_profile(lam_um, 0.2175, 0.035 / 0.2175);
+            let slope = (lam_um / 0.55).powf(-0.15);
+            let roll = if lam_um > 10.0 {
+                (10.0 / lam_um).powf(2.0)
+            } else {
+                1.0
+            };
+            let ref_a = ((1.5 / rv) * (k_base + bump) * slope * roll).max(0.0);
+            assert!(
+                rel(got, ref_a) <= 1.0e-12,
+                "Attenuation mismatch at lam={lam_um}: got={got} ref={ref_a}"
+            );
+        }
+
+        // 3. Full DL2014 + Dale2014 + Type 1/2 AGN energy balance & pcigale.ini parity
+        for preset in [CigalePreset::Type1QuasarHost, CigalePreset::HighzSmg] {
+            let res = run_cigale_sed(&preset.default_request());
+            assert!(res.summary.energy_balance_rel_err <= 1.0e-12);
+            assert!(res.summary.l_agn_bol_lsun > 0.0);
+            assert!(res.pcigale_ini.contains("[analysis_params]"));
+        }
     }
 }

@@ -17,6 +17,15 @@ import {
   type RenderGlassIconName,
 } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import {
+  applyTransferFunction2DPresetToState,
+  isTransferFunction2DPresetId,
+  listTransferFunction2DPresets,
+  type TransferFunction2DConfig,
+  type TransferFunction2DLut,
+  type TransferFunction2DPresetId,
+  type TransferFunction2DPresetSummary,
+} from '../lib/transferFunction2d';
 
 export type RenderStudioTabId = 'volume' | 'stars' | 'camera' | 'postfx' | 'slice' | 'presets';
 
@@ -31,6 +40,54 @@ export type StudioColormapId =
 
 export type RaymarchQuality = 'draft' | 'balanced' | 'ultra';
 export type ScaleMode = 'log' | 'linear';
+export type AstroRenderEngineMode = 'volume-raymarch' | 'astro-3dgs' | 'hybrid-volume-3dgs';
+export type SplatRadiativeTransferMode = 'optically-thin' | 'beer-lambert';
+
+export interface SplatRenderModeConfig {
+  engineMode: AstroRenderEngineMode;
+  radiativeTransfer: SplatRadiativeTransferMode;
+}
+
+export const ASTRO_RENDER_ENGINE_MODES: ReadonlyArray<{
+  value: AstroRenderEngineMode;
+  label: string;
+  badge?: string;
+  tip: string;
+}> = [
+  {
+    value: 'volume-raymarch',
+    label: 'Volume Raymarch',
+    badge: 'Default',
+    tip: 'Native 3D volume raymarching across multi-level density cubes (1D spectroscopy always uses native simulation particles)',
+  },
+  {
+    value: 'astro-3dgs',
+    label: 'Astro-3DGS Splats',
+    tip: 'Training-free anisotropic 3D Gaussian splatting for real-time 3D and 2D rendering (never used for 1D spectroscopy)',
+  },
+  {
+    value: 'hybrid-volume-3dgs',
+    label: 'Hybrid: Volume + 3DGS Stars/Dust',
+    tip: 'Gas volume raymarch composited with anisotropic 3DGS stars and dust lanes for real-time 3D and 2D rendering',
+  },
+];
+
+export const SPLAT_RADIATIVE_TRANSFER_MODES: ReadonlyArray<{
+  value: SplatRadiativeTransferMode;
+  label: string;
+  tip: string;
+}> = [
+  {
+    value: 'optically-thin',
+    label: 'Optically Thin Additive',
+    tip: 'Exact order-independent additive projection conserving total mass, flux, and integrated column density',
+  },
+  {
+    value: 'beer-lambert',
+    label: 'Beer-Lambert Dust',
+    tip: 'Depth-sorted front-to-back Beer-Lambert radiative transfer with dust attenuation',
+  },
+];
 export type StudioProjection = 'persp' | 'ortho';
 export type ToneMappingMode = 'aces' | 'reinhard' | 'linear';
 export type BackdropMode = 'deep-space' | 'pure-black' | 'paper-light';
@@ -53,7 +110,25 @@ export interface RenderStudioVolumeState {
   quality: RaymarchQuality;
   isoEnabled: boolean;
   isoThreshold: number;
+  transferFunction2dPreset: TransferFunction2DPresetId | null;
 }
+
+export interface RenderStudioTransferFunction2DPayload {
+  enabled: boolean;
+  presetId: TransferFunction2DPresetId | null;
+  config: TransferFunction2DConfig | null;
+  lut: TransferFunction2DLut | null;
+}
+
+export const DRISHTI_2D_TF_PRESETS: ReadonlyArray<TransferFunction2DPresetSummary> =
+  listTransferFunction2DPresets();
+
+const DRISHTI_2D_TF_TAGS: Record<TransferFunction2DPresetId, string> = {
+  'filament-shock-boundaries': 'Shocks',
+  'multi-phase-core-halo': 'Phases',
+  'optically-thin-emission': 'Emission',
+  'iso-surface-shells': 'Shells',
+};
 
 export interface RenderStudioStarsState {
   starsVisible: boolean;
@@ -112,6 +187,7 @@ export interface RenderStudioState {
   postfx: RenderStudioPostFxState;
   clip: RenderStudioClipState;
   overlays: RenderStudioOverlaysState;
+  renderEngine: SplatRenderModeConfig;
 }
 
 export interface StarredPresetRecord {
@@ -140,6 +216,8 @@ export interface RenderStudioHost {
   applyStudioCamera(camera: RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }): void;
   applyStudioPostFx(postfx: RenderStudioPostFxState): void;
   applyStudioClip(clip: RenderStudioClipState): void;
+  applySplatRenderMode?(config: SplatRenderModeConfig): void;
+  applyStudioTransferFunction2D?(payload: RenderStudioTransferFunction2DPayload): void;
   onRenderStudioOpenChange?(open: boolean): void;
 }
 
@@ -397,6 +475,7 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       quality: 'balanced',
       isoEnabled: false,
       isoThreshold: 0.45,
+      transferFunction2dPreset: null,
     },
     stars: {
       starsVisible: true,
@@ -443,6 +522,10 @@ export function createDefaultRenderStudioState(): RenderStudioState {
       showImpactRings: false,
       showVelocityVectors: false,
     },
+    renderEngine: {
+      engineMode: 'volume-raymarch',
+      radiativeTransfer: 'optically-thin',
+    },
   };
 }
 
@@ -454,6 +537,7 @@ export function cloneRenderStudioState(state: RenderStudioState): RenderStudioSt
     postfx: { ...state.postfx },
     clip: { ...state.clip },
     overlays: { ...state.overlays },
+    renderEngine: { ...state.renderEngine },
   };
 }
 
@@ -482,6 +566,11 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (v.quality === 'draft' || v.quality === 'balanced' || v.quality === 'ultra') base.volume.quality = v.quality;
     if (typeof v.isoEnabled === 'boolean') base.volume.isoEnabled = v.isoEnabled;
     base.volume.isoThreshold = clamp(Number(v.isoThreshold ?? base.volume.isoThreshold), 0.05, 0.95);
+    if (v.transferFunction2dPreset === null) {
+      base.volume.transferFunction2dPreset = null;
+    } else if (isTransferFunction2DPresetId(v.transferFunction2dPreset)) {
+      base.volume.transferFunction2dPreset = v.transferFunction2dPreset;
+    }
   }
   if (obj.stars && typeof obj.stars === 'object') {
     const s = obj.stars as Record<string, unknown>;
@@ -548,6 +637,19 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (typeof ov.showSightlines === 'boolean') base.overlays.showSightlines = ov.showSightlines;
     if (typeof ov.showImpactRings === 'boolean') base.overlays.showImpactRings = ov.showImpactRings;
     if (typeof ov.showVelocityVectors === 'boolean') base.overlays.showVelocityVectors = ov.showVelocityVectors;
+  }
+  if (obj.renderEngine && typeof obj.renderEngine === 'object') {
+    const re = obj.renderEngine as Record<string, unknown>;
+    if (
+      re.engineMode === 'volume-raymarch' ||
+      re.engineMode === 'astro-3dgs' ||
+      re.engineMode === 'hybrid-volume-3dgs'
+    ) {
+      base.renderEngine.engineMode = re.engineMode;
+    }
+    if (re.radiativeTransfer === 'optically-thin' || re.radiativeTransfer === 'beer-lambert') {
+      base.renderEngine.radiativeTransfer = re.radiativeTransfer;
+    }
   }
   return base;
 }
@@ -1396,6 +1498,163 @@ function ensureRenderStudioStyles(): void {
   letter-spacing: 0.06em;
   opacity: 0.85;
 }
+/* Astro-3DGS Render Engine Mode Selector (Wave 94B) */
+.cgs-rs-engine-scope {
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0.02em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #d4d4d8;
+}
+[data-theme="light"] .cgs-rs-engine-scope {
+  background: rgba(24, 24, 27, 0.07);
+  border-color: rgba(24, 24, 27, 0.16);
+  color: #3f3f46;
+}
+.cgs-rs-engine-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cgs-rs-engine-btn {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 28px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e4e4e7;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.cgs-rs-engine-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #ffffff;
+}
+.cgs-rs-engine-btn.active {
+  background: rgba(217, 164, 65, 0.22);
+  border-color: rgba(217, 164, 65, 0.56);
+  color: #f8de97;
+  font-weight: 600;
+}
+[data-theme="light"] .cgs-rs-engine-btn {
+  border-color: rgba(24, 24, 27, 0.16);
+  background: #ffffff;
+  color: #27272a;
+}
+[data-theme="light"] .cgs-rs-engine-btn:hover {
+  background: rgba(24, 24, 27, 0.06);
+  color: #18181b;
+}
+[data-theme="light"] .cgs-rs-engine-btn.active {
+  background: #f5e7c6;
+  border-color: #8a5c0c;
+  color: #5c3a04;
+}
+.cgs-rs-engine-btn:focus-visible {
+  outline: 2px solid #e5bc66;
+  outline-offset: 2px;
+}
+[data-theme="light"] .cgs-rs-engine-btn:focus-visible {
+  outline-color: #8a5c0c;
+}
+.cgs-rs-engine-badge {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  color: #e4e4e7;
+}
+.cgs-rs-engine-btn.active .cgs-rs-engine-badge {
+  background: rgba(217, 164, 65, 0.24);
+  color: #f8de97;
+}
+[data-theme="light"] .cgs-rs-engine-badge {
+  background: rgba(24, 24, 27, 0.08);
+  color: #27272a;
+}
+[data-theme="light"] .cgs-rs-engine-btn.active .cgs-rs-engine-badge {
+  background: rgba(138, 92, 12, 0.14);
+  color: #5c3a04;
+}
+.cgs-rs-rt-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+[data-theme="light"] .cgs-rs-rt-wrap {
+  border-top-color: rgba(24, 24, 27, 0.10);
+}
+.cgs-rs-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #c7c7d1;
+}
+[data-theme="light"] .cgs-rs-subhead {
+  color: #3f3f46;
+}
+.cgs-rs-rt-seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+[data-theme="light"] .cgs-rs-rt-seg {
+  background: rgba(24, 24, 27, 0.06);
+  border-color: rgba(24, 24, 27, 0.12);
+}
+.cgs-rs-rt-seg .cgs-rs-seg-btn {
+  height: auto;
+  min-height: 26px;
+  padding: 4px 6px;
+  white-space: normal;
+  line-height: 1.2;
+}
+/* Drishti 2D Value-vs-Gradient Transfer Function Presets (Wave 93A) */
+.cgs-rs-tf2d-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cgs-rs-tf2d-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: #b4b4be;
+  padding: 2px 2px 0;
+}
+[data-theme="light"] .cgs-rs-tf2d-meta {
+  color: #52525b;
+}
 @media (prefers-reduced-motion: reduce) {
   .cgs-rs-toggle,
   .cgs-rs-panel,
@@ -1404,6 +1663,7 @@ function ensureRenderStudioStyles(): void {
   .cgs-rs-switch,
   .cgs-rs-switch::after,
   .cgs-rs-seg-btn,
+  .cgs-rs-engine-btn,
   .cgs-rs-cmap-btn,
   .cgs-rs-chip-btn,
   .cgs-rs-preset-card {
@@ -1421,6 +1681,8 @@ export class RenderStudioPanel {
   private state: RenderStudioState;
   private activeTab: RenderStudioTabId = 'volume';
   private activePresetId: string | null = null;
+  private activeTf2dConfig: TransferFunction2DConfig | null = null;
+  private activeTf2dLut: TransferFunction2DLut | null = null;
   private open = false;
   private starredPresets: StarredPresetRecord[] = [];
 
@@ -1437,6 +1699,8 @@ export class RenderStudioPanel {
   private tfMaxHandleEl: HTMLButtonElement | null = null;
   private tfMinReadoutEl: HTMLElement | null = null;
   private tfMaxReadoutEl: HTMLElement | null = null;
+  private tf2dMetaEl: HTMLElement | null = null;
+  private tf2dClearBtn: HTMLButtonElement | null = null;
   private tfHistogramBins: number[] = RenderStudioPanel.buildDefaultHistogramBins();
 
   private static readonly TF_DOMAIN_MIN = -6.0;
@@ -1549,6 +1813,8 @@ export class RenderStudioPanel {
     autoOrbit?: boolean;
     showVirialSphere?: boolean;
     showSightlines?: boolean;
+    engineMode?: AstroRenderEngineMode;
+    radiativeTransfer?: SplatRadiativeTransferMode;
   }): void {
     let changed = false;
     if (typeof patch.autoOrbit === 'boolean' && this.state.camera.autoOrbit !== patch.autoOrbit) {
@@ -1563,9 +1829,53 @@ export class RenderStudioPanel {
       this.state.overlays.showSightlines = patch.showSightlines;
       changed = true;
     }
+    if (
+      (patch.engineMode === 'volume-raymarch' ||
+        patch.engineMode === 'astro-3dgs' ||
+        patch.engineMode === 'hybrid-volume-3dgs') &&
+      this.state.renderEngine.engineMode !== patch.engineMode
+    ) {
+      this.state.renderEngine.engineMode = patch.engineMode;
+      changed = true;
+    }
+    if (
+      (patch.radiativeTransfer === 'optically-thin' || patch.radiativeTransfer === 'beer-lambert') &&
+      this.state.renderEngine.radiativeTransfer !== patch.radiativeTransfer
+    ) {
+      this.state.renderEngine.radiativeTransfer = patch.radiativeTransfer;
+      changed = true;
+    }
     if (changed) {
       this.syncControlsFromState();
     }
+  }
+
+  getSplatRenderMode(): SplatRenderModeConfig {
+    return { ...this.state.renderEngine };
+  }
+
+  setSplatRenderMode(patch: Partial<SplatRenderModeConfig>): void {
+    let changed = false;
+    if (
+      patch.engineMode === 'volume-raymarch' ||
+      patch.engineMode === 'astro-3dgs' ||
+      patch.engineMode === 'hybrid-volume-3dgs'
+    ) {
+      if (this.state.renderEngine.engineMode !== patch.engineMode) {
+        this.state.renderEngine.engineMode = patch.engineMode;
+        changed = true;
+      }
+    }
+    if (patch.radiativeTransfer === 'optically-thin' || patch.radiativeTransfer === 'beer-lambert') {
+      if (this.state.renderEngine.radiativeTransfer !== patch.radiativeTransfer) {
+        this.state.renderEngine.radiativeTransfer = patch.radiativeTransfer;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    // Strictly preserve Wave 85B invariants: never mutate overlays, user settings, or active auto-orbit.
+    this.syncRenderEngineDom();
+    this.emitSplatRenderMode();
   }
 
   applyState(next: RenderStudioState): void {
@@ -1575,8 +1885,64 @@ export class RenderStudioPanel {
       sanitized.camera.autoOrbit = true;
     }
     this.state = sanitized;
+    this.refreshActiveTf2dCache();
     this.syncControlsFromState();
     this.emitAll(Boolean(this.state.camera.bookmark));
+    this.emitSplatRenderMode();
+    this.emitTransferFunction2D();
+  }
+
+  applyTransferFunction2DPreset(presetId: TransferFunction2DPresetId | null): TransferFunction2DLut | null {
+    if (presetId === null) {
+      this.state.volume.transferFunction2dPreset = null;
+      this.activeTf2dConfig = null;
+      this.activeTf2dLut = null;
+      this.syncTf2dDom();
+      this.emitRenderStudio();
+      this.emitTransferFunction2D();
+      return null;
+    }
+    if (!isTransferFunction2DPresetId(presetId)) {
+      return null;
+    }
+    // Non-mutating Drishti 2D TF application: never touches overlays, clip planes, or active auto-orbit.
+    const applied = applyTransferFunction2DPresetToState(
+      this.state as unknown as Record<string, unknown>,
+      presetId,
+    );
+    this.state.volume.transferFunction2dPreset = presetId;
+    this.activeTf2dConfig = applied.config;
+    this.activeTf2dLut = applied.lut;
+    this.syncTf2dDom();
+    this.emitRenderStudio();
+    this.emitTransferFunction2D();
+    return applied.lut;
+  }
+
+  getActiveTransferFunction2D(): RenderStudioTransferFunction2DPayload {
+    const presetId = this.state.volume.transferFunction2dPreset;
+    const enabled = Boolean(presetId && this.activeTf2dConfig && this.activeTf2dLut);
+    return {
+      enabled,
+      presetId: enabled ? presetId : null,
+      config: enabled ? this.activeTf2dConfig : null,
+      lut: enabled ? this.activeTf2dLut : null,
+    };
+  }
+
+  private refreshActiveTf2dCache(): void {
+    const presetId = this.state.volume.transferFunction2dPreset;
+    if (presetId && isTransferFunction2DPresetId(presetId)) {
+      const applied = applyTransferFunction2DPresetToState(
+        this.state as unknown as Record<string, unknown>,
+        presetId,
+      );
+      this.activeTf2dConfig = applied.config;
+      this.activeTf2dLut = applied.lut;
+    } else {
+      this.activeTf2dConfig = null;
+      this.activeTf2dLut = null;
+    }
   }
 
   applyProPreset(presetId: string): boolean {
@@ -1643,8 +2009,12 @@ export class RenderStudioPanel {
     this.activePresetId = null;
     this.state = createDefaultRenderStudioState();
     this.state.camera.autoOrbit = wasOrbiting;
+    this.activeTf2dConfig = null;
+    this.activeTf2dLut = null;
     this.syncControlsFromState();
     this.emitAll();
+    this.emitSplatRenderMode();
+    this.emitTransferFunction2D();
     this.host.applyStudioCamera({ ...this.state.camera, reset: true, explicitOrbit: false });
   }
 
@@ -1654,6 +2024,10 @@ export class RenderStudioPanel {
 
   private emitRenderStudio(): void {
     this.host.applyRenderStudio(cloneRenderStudioState(this.state));
+  }
+
+  private emitSplatRenderMode(): void {
+    this.host.applySplatRenderMode?.({ ...this.state.renderEngine });
   }
 
   private emitCamera(reset = false, applyBookmark = false, explicitOrbit = false): void {
@@ -1671,6 +2045,10 @@ export class RenderStudioPanel {
 
   private emitClip(): void {
     this.host.applyStudioClip({ ...this.state.clip });
+  }
+
+  private emitTransferFunction2D(): void {
+    this.host.applyStudioTransferFunction2D?.(this.getActiveTransferFunction2D());
   }
 
   private emitAll(applyBookmark = false): void {
@@ -2224,8 +2602,103 @@ export class RenderStudioPanel {
     ctx.stroke();
   }
 
+  private buildRenderEngineSection(): HTMLElement {
+    const engineSec = document.createElement('div');
+    engineSec.className = 'cgs-rs-section';
+    engineSec.setAttribute('data-rs-render-engine-section', '');
+
+    const head = document.createElement('div');
+    head.className = 'cgs-rs-sec-head';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = 'Render Engine Mode';
+    const scopeBadge = document.createElement('span');
+    scopeBadge.className = 'cgs-rs-engine-scope';
+    scopeBadge.setAttribute('data-rs-engine-scope', '');
+    scopeBadge.setAttribute(
+      'data-tooltip',
+      'Astro-3DGS applies strictly to real-time 3D and 2D rendering. 1D absorption spectroscopy always uses native simulation particles.',
+    );
+    scopeBadge.textContent = '3D / 2D Only';
+    head.append(titleSpan, scopeBadge);
+
+    const modeGroup = document.createElement('div');
+    modeGroup.className = 'cgs-rs-engine-list';
+    modeGroup.setAttribute('role', 'group');
+    modeGroup.setAttribute('aria-label', 'Render Engine Mode');
+    modeGroup.setAttribute('data-rs-seg', 'render-engine-mode');
+
+    for (const opt of ASTRO_RENDER_ENGINE_MODES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-engine-btn';
+      btn.setAttribute('data-rs-seg-val', opt.value);
+      btn.setAttribute('data-rs-engine-mode', opt.value);
+      btn.setAttribute('data-tooltip', opt.tip);
+      btn.setAttribute('aria-pressed', 'false');
+
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = opt.label;
+      btn.appendChild(labelSpan);
+
+      if (opt.badge) {
+        const badge = document.createElement('span');
+        badge.className = 'cgs-rs-engine-badge';
+        badge.textContent = opt.badge;
+        btn.appendChild(badge);
+      }
+
+      btn.addEventListener('click', () => {
+        // Strictly preserve Wave 85B invariants: switching render engine mode never
+        // alters overlays, user settings, or active auto-orbit.
+        this.state.renderEngine.engineMode = opt.value;
+        this.syncRenderEngineDom();
+        this.emitSplatRenderMode();
+      });
+      modeGroup.appendChild(btn);
+    }
+
+    const rtWrap = document.createElement('div');
+    rtWrap.className = 'cgs-rs-rt-wrap';
+    rtWrap.setAttribute('data-rs-rt-submode-wrap', '');
+
+    const rtHead = document.createElement('div');
+    rtHead.className = 'cgs-rs-subhead';
+    const rtTitle = document.createElement('span');
+    rtTitle.textContent = 'Radiative Transfer';
+    rtHead.appendChild(rtTitle);
+
+    const rtGroup = document.createElement('div');
+    rtGroup.className = 'cgs-rs-rt-seg';
+    rtGroup.setAttribute('role', 'group');
+    rtGroup.setAttribute('aria-label', 'Radiative Transfer Mode');
+    rtGroup.setAttribute('data-rs-seg', 'splat-rt-mode');
+
+    for (const opt of SPLAT_RADIATIVE_TRANSFER_MODES) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-seg-btn';
+      btn.textContent = opt.label;
+      btn.setAttribute('data-rs-seg-val', opt.value);
+      btn.setAttribute('data-rs-rt-mode', opt.value);
+      btn.setAttribute('data-tooltip', opt.tip);
+      btn.setAttribute('aria-pressed', 'false');
+      btn.addEventListener('click', () => {
+        this.state.renderEngine.radiativeTransfer = opt.value;
+        this.syncRenderEngineDom();
+        this.emitSplatRenderMode();
+      });
+      rtGroup.appendChild(btn);
+    }
+
+    rtWrap.append(rtHead, rtGroup);
+    engineSec.append(head, modeGroup, rtWrap);
+    return engineSec;
+  }
+
   private buildVolumePane(): HTMLElement {
     const pane = this.createPane('volume');
+
+    const engineSec = this.buildRenderEngineSection();
 
     const transferSec = document.createElement('div');
     transferSec.className = 'cgs-rs-section';
@@ -2375,7 +2848,56 @@ export class RenderStudioPanel {
       }),
     );
 
-    pane.append(transferSec, cmapSec, modeSec);
+    const tf2dSec = document.createElement('div');
+    tf2dSec.className = 'cgs-rs-section';
+    tf2dSec.setAttribute('data-rs-tf2d-section', '');
+    const tf2dHead = document.createElement('div');
+    tf2dHead.className = 'cgs-rs-sec-head';
+    tf2dHead.innerHTML = '<span>2D Gradient Transfer</span>';
+
+    const tf2dClearBtn = document.createElement('button');
+    tf2dClearBtn.type = 'button';
+    tf2dClearBtn.className = 'cgs-rs-btn-sm';
+    tf2dClearBtn.textContent = '1D Off';
+    tf2dClearBtn.setAttribute('data-rs-tf2d-clear', '');
+    tf2dClearBtn.setAttribute(
+      'data-tooltip',
+      'Disable 2D gradient transfer shading and return to standard 1D transfer curve',
+    );
+    tf2dClearBtn.addEventListener('click', () => {
+      this.applyTransferFunction2DPreset(null);
+    });
+    this.tf2dClearBtn = tf2dClearBtn;
+    tf2dHead.appendChild(tf2dClearBtn);
+    tf2dSec.appendChild(tf2dHead);
+
+    const tf2dList = document.createElement('div');
+    tf2dList.className = 'cgs-rs-tf2d-list';
+    tf2dList.setAttribute('role', 'group');
+    tf2dList.setAttribute('aria-label', 'Drishti 2D gradient transfer function presets');
+    for (const preset of DRISHTI_2D_TF_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-rs-preset-card';
+      btn.setAttribute('data-rs-tf2d-preset', preset.id);
+      btn.setAttribute('data-tooltip', preset.description);
+      btn.setAttribute('aria-pressed', 'false');
+      const tag = DRISHTI_2D_TF_TAGS[preset.id];
+      btn.innerHTML = `<span>${preset.name}</span><span class="cgs-rs-preset-tag">${tag}</span>`;
+      btn.addEventListener('click', () => {
+        this.applyTransferFunction2DPreset(preset.id);
+      });
+      tf2dList.appendChild(btn);
+    }
+
+    const tf2dMeta = document.createElement('div');
+    tf2dMeta.className = 'cgs-rs-tf2d-meta';
+    tf2dMeta.setAttribute('data-rs-tf2d-meta', '');
+    this.tf2dMetaEl = tf2dMeta;
+
+    tf2dSec.append(tf2dList, tf2dMeta);
+
+    pane.append(engineSec, transferSec, tf2dSec, cmapSec, modeSec);
     return pane;
   }
 
@@ -3079,8 +3601,44 @@ export class RenderStudioPanel {
     });
   }
 
+  private syncRenderEngineDom(): void {
+    const { engineMode, radiativeTransfer } = this.state.renderEngine;
+    this.markSegmented('render-engine-mode', engineMode);
+    this.markSegmented('splat-rt-mode', radiativeTransfer);
+    const rtWrap = this.panelEl.querySelector<HTMLElement>('[data-rs-rt-submode-wrap]');
+    if (rtWrap) {
+      const usesSplats = engineMode === 'astro-3dgs' || engineMode === 'hybrid-volume-3dgs';
+      rtWrap.dataset.splatActive = String(usesSplats);
+    }
+  }
+
+  private syncTf2dDom(): void {
+    const activeId = this.state.volume.transferFunction2dPreset;
+    this.panelEl.querySelectorAll<HTMLButtonElement>('[data-rs-tf2d-preset]').forEach((btn) => {
+      const act = btn.getAttribute('data-rs-tf2d-preset') === activeId;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+    if (this.tf2dClearBtn) {
+      this.tf2dClearBtn.disabled = activeId === null;
+      this.tf2dClearBtn.setAttribute('aria-pressed', String(activeId === null));
+    }
+    if (this.tf2dMetaEl) {
+      if (this.activeTf2dConfig && this.activeTf2dLut) {
+        const grad = this.activeTf2dConfig.shading.gradientEmphasis.toFixed(2);
+        const dims = `${this.activeTf2dLut.valueBins}x${this.activeTf2dLut.gradientBins}`;
+        this.tf2dMetaEl.innerHTML = `<span>Grad ${grad}x</span><span>LUT ${dims}</span>`;
+      } else {
+        this.tf2dMetaEl.innerHTML = '<span>Mode 1D curve</span><span>2D LUT off</span>';
+      }
+    }
+  }
+
   private syncControlsFromState(): void {
     const { volume, stars, camera, postfx, overlays } = this.state;
+
+    // Render Engine Mode & Radiative Transfer
+    this.syncRenderEngineDom();
 
     // Volume
     this.setSliderDom('vol-opacity', volume.opacity, (v) => v.toFixed(2));
@@ -3088,6 +3646,7 @@ export class RenderStudioPanel {
     this.setSliderDom('vol-floor', volume.densityFloor, (v) => v.toFixed(1));
     this.setSliderDom('vol-ceil', volume.densityCeiling, (v) => v.toFixed(1));
     this.syncTfHistogramDom();
+    this.syncTf2dDom();
     this.syncColormapDom();
     this.markSegmented('vol-scale', volume.scaleMode);
     this.markSegmented('vol-quality', volume.quality);

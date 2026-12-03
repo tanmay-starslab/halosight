@@ -522,3 +522,83 @@ async fn packfile_entry_decode_respects_concurrency_semaphore() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, vec![5u8; 8]);
 }
+
+#[tokio::test]
+async fn packfile_status_respects_semaphore_and_avoids_lru_thrash_over_cache_cap() {
+    let tmp = TempDirGuard::new("status-cap");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    // Create 35 packfiles (> MAX_CACHED_PACKFILES=32) to verify non-caching full status scanning
+    // does not thrash the LRU cache and still rejects a packfile with a valid header + corrupt TOC.
+    for i in 0..35usize {
+        let pack_path = pack_dir.join(format!("pack_{i:02}.cgs-pack"));
+        let mut writer = PackfileWriter::create(&pack_path).unwrap();
+        writer
+            .write_u8_volume(
+                packfile_object_id("TNG50-1", "099"),
+                0,
+                "density",
+                [2, 2, 2],
+                &[i as u8; 8],
+                CompressionCodec::Zlib,
+            )
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    // Corrupt the TOC CRC of pack_34 while leaving its 40-byte header intact.
+    let corrupt_path = pack_dir.join("pack_34.cgs-pack");
+    let mut corrupt_bytes = std::fs::read(&corrupt_path).unwrap();
+    let last = corrupt_bytes.len() - 1;
+    corrupt_bytes[last] ^= 0xff;
+    std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+
+    let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+        .with_pack_dir_opt(Some(pack_dir))
+        .with_packfile_decode_concurrency(1);
+    let sem = state.packfile_decode_sem.clone();
+    let cache = state.packfile_cache.clone();
+    let app = build_router(state);
+
+    // Warm one entry into the LRU cache.
+    let (st, _, bytes) = get_bytes(
+        &app,
+        "/api/packfile/entry?pack=pack_00.cgs-pack&sim=TNG50-1&snap=099&field=density&lod=0",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bytes, vec![0u8; 8]);
+    assert_eq!(cache.len(), 1);
+
+    // Hold sole semaphore permit: /api/packfile/status must wait until released.
+    let held_permit = sem.acquire_owned().await.unwrap();
+    let app_clone = app.clone();
+    let mut handle =
+        tokio::spawn(async move { get_bytes(&app_clone, "/api/packfile/status").await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(60), &mut handle)
+            .await
+            .is_err(),
+        "packfile status completed despite exhausted concurrency semaphore"
+    );
+
+    drop(held_permit);
+    let (status, _, body) = handle.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let parsed: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.file_count, 35);
+    assert_eq!(parsed.total_entries, 34);
+    assert!(parsed.offline_ready);
+    let corrupt_info = parsed
+        .files
+        .iter()
+        .find(|f| f.filename == "pack_34.cgs-pack")
+        .expect("corrupt packfile must be listed");
+    assert!(
+        !corrupt_info.valid,
+        "packfile with corrupted TOC must not be reported valid even when > MAX_CACHED_PACKFILES"
+    );
+    assert!(corrupt_info.error.is_some());
+    // Cache was not thrashed by the 35-file status scan; the single warmed entry remains.
+    assert_eq!(cache.len(), 1);
+}
