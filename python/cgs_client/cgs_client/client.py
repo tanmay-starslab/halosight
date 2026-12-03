@@ -2065,3 +2065,9 @@ class CgsClient:
     def upstream_sed_status(self) -> dict[str, Any]:
         """Query Phase B5 upstream panchromatic SED pipeline status (`GET /api/upstream-sed/status`)."""
         return self._request_json("GET", "/api/upstream-sed/status")
+
+    # ── Wave 102C: Astro-3DGS Splats Benchmark Summary ───────────────────────
+
+    def splats_benchmark_summary(self) -> dict[str, Any]:
+        """Query training-free Astro-3DGS (`CGSSPLT1`) benchmark metadata and indexed packfile summary (`GET /api/splats/benchmark-summary`)."""
+        return self._request_json("GET", "/api/splats/benchmark-summary")

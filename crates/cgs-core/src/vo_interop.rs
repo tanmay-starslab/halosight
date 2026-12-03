@@ -3565,4 +3565,80 @@ mod tests {
         assert!(call.contains("<boolean>1</boolean>"));
         assert!(call.contains("<string>O VI &lt;1032&gt; &amp; H I</string>"));
     }
+
+    #[test]
+    fn test_wave102b_vo_interop_golden_parity() {
+        // Verify chunked push_escaped_xml & fast-path unescape_xml exact parity
+        let cases = [
+            "14.2305",
+            "plain_ascii_token",
+            "A & B < C > D \"E\" 'F'",
+            "ctrl\x00\x07\x1fkeep\t\n\rok",
+            "unicode: α β γ λ=1031.9261 Å & O VI",
+        ];
+        for s in cases {
+            let esc = escape_xml(s);
+            assert!(!esc.contains('\x00') && !esc.contains('\x07') && !esc.contains('\x1f'));
+            let unesc = unescape_xml(&esc);
+            let expected_clean: String = s
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                .collect();
+            assert_eq!(unesc, expected_clean);
+        }
+
+        // Verify VOTable write -> parse roundtrip parity with special characters and numeric cells
+        let doc = VotableDocument {
+            resource_name: "CGM & IGM <Survey>".to_string(),
+            description: "Synthetic \"Voigt\" & 'EW' table".to_string(),
+            table_id: "123-bad id".to_string(),
+            table_name: "abs_table".to_string(),
+            coosys: VotableCoosys {
+                id: "J2000".to_string(),
+                system: "ICRS".to_string(),
+                epoch: Some("J2015.5".to_string()),
+                equinox: Some("J2000".to_string()),
+            },
+            params: vec![VotableParam {
+                name: "suite".to_string(),
+                datatype: VotableDatatype::Char,
+                arraysize: None,
+                value: "TNG50-1 & EAGLE".to_string(),
+                ucd: Some("meta.dataset".to_string()),
+                unit: None,
+                description: Some("Simulation <suite>".to_string()),
+            }],
+            fields: vec![
+                VotableField {
+                    id: "ion_name".to_string(),
+                    name: "ion".to_string(),
+                    datatype: VotableDatatype::Char,
+                    arraysize: None,
+                    ucd: Some("phys.atmol.ionStage".to_string()),
+                    unit: None,
+                    description: Some("Ion & transition".to_string()),
+                },
+                VotableField {
+                    id: "logN".to_string(),
+                    name: "logN".to_string(),
+                    datatype: VotableDatatype::Double,
+                    arraysize: None,
+                    ucd: Some("phys.columnDensity".to_string()),
+                    unit: Some("cm-2".to_string()),
+                    description: None,
+                },
+            ],
+            rows: vec![
+                vec!["O VI <1032>".to_string(), "14.3250".to_string()],
+                vec!["C IV & Si IV".to_string(), "13.8125".to_string()],
+            ],
+        };
+        let xml = write_votable_xml(&doc);
+        assert!(xml.contains("ID=\"_123-bad_id\""));
+        let parsed = parse_votable_xml(&xml).expect("round-trip parse must succeed");
+        assert_eq!(parsed.fields.len(), 2);
+        assert_eq!(parsed.rows, doc.rows);
+        assert_eq!(parsed.params.len(), 1);
+        assert_eq!(parsed.params[0].value, "TNG50-1 & EAGLE");
+    }
 }

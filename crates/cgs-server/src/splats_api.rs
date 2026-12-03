@@ -1,5 +1,6 @@
-//! Wave 96A: Progressive `.cgs-splat` (`CGSSPLT1`) Prefix-Streaming HTTP API
-//! (`GET /api/splats/status`, `GET /api/splats/prefix`).
+//! Wave 96A & Wave 102C: Progressive `.cgs-splat` (`CGSSPLT1`) Prefix-Streaming
+//! & Benchmark-Summary HTTP API (`GET /api/splats/status`, `GET /api/splats/prefix`,
+//! `GET /api/splats/benchmark-summary`).
 //!
 //! Serves importance-sorted Astro-3DGS `.cgs-splat` files from an optional local
 //! `CGS_SPLAT_DIR` with `O_NOFOLLOW` symlink defense, strict filename validation,
@@ -155,6 +156,55 @@ pub struct SplatsStatusResponse {
     pub total_splats: u64,
     pub total_size_bytes: u64,
     pub ready: bool,
+}
+
+/// Cached in-memory summary of currently indexed `CGSSPLT1` `.cgs-splat` packfiles.
+///
+/// Updated asynchronously whenever `GET /api/splats/status` scans `CGS_SPLAT_DIR`,
+/// so `GET /api/splats/benchmark-summary` can respond in `O(1)` without performing
+/// blocking disk or CPU work on the request path.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoadedSplatPackfilesSummary {
+    /// Number of valid `CGSSPLT1` splat packs currently indexed.
+    pub count: usize,
+    /// Total file size in bytes across currently indexed valid `CGSSPLT1` splat packs.
+    pub total_bytes: u64,
+    /// Maximum splat count among currently indexed valid `CGSSPLT1` splat packs (`0` if none).
+    pub max_splats: u32,
+}
+
+impl LoadedSplatPackfilesSummary {
+    /// Build a compact in-memory summary from a completed `GET /api/splats/status` scan,
+    /// counting only validated `CGSSPLT1` packfiles.
+    pub fn from_status(status: &SplatsStatusResponse) -> Self {
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut max_splats = 0u32;
+        for file in &status.files {
+            if file.valid {
+                count = count.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(file.size_bytes);
+                max_splats = max_splats.max(file.splat_count);
+            }
+        }
+        Self {
+            count,
+            total_bytes,
+            max_splats,
+        }
+    }
+}
+
+/// Response payload for `GET /api/splats/benchmark-summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SplatsBenchmarkSummaryResponse {
+    pub format: String,
+    pub training_free: bool,
+    pub moment_conservation_orders: Vec<u8>,
+    pub scientific_scope: String,
+    pub spectroscopy_1d_native_only: bool,
+    pub supported_backends: Vec<String>,
+    pub loaded_packfiles: LoadedSplatPackfilesSummary,
 }
 
 fn default_fraction() -> f64 {
@@ -470,9 +520,46 @@ pub async fn splats_status_handler(State(state): State<AppState>) -> Response {
     })
     .await
     {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(status) => {
+            let summary = LoadedSplatPackfilesSummary::from_status(&status);
+            if let Ok(mut guard) = state.splats_index_summary.write() {
+                *guard = summary;
+            }
+            (StatusCode::OK, Json(status)).into_response()
+        }
         Err(err) => internal_error(format!("splats status task failed: {err}")),
     }
+}
+
+/// `GET /api/splats/benchmark-summary`
+///
+/// Lightweight read-only metadata endpoint describing HaloSight's training-free
+/// Astro-3DGS (`CGSSPLT1`) format, moment-conservation orders, strict 3D/2D
+/// rendering boundary (1D QSO absorption spectroscopy stays 100% on native
+/// simulation particles/Voronoi cells), supported GPU backends, and currently
+/// indexed `CGSSPLT1` packfile counts without performing blocking disk or CPU
+/// work on the request path.
+pub async fn splats_benchmark_summary_handler(State(state): State<AppState>) -> Response {
+    let loaded_packfiles = state
+        .splats_index_summary
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+
+    let payload = SplatsBenchmarkSummaryResponse {
+        format: "CGSSPLT1".to_string(),
+        training_free: true,
+        moment_conservation_orders: vec![0, 1, 2],
+        scientific_scope: "3d_2d_rendering_only".to_string(),
+        spectroscopy_1d_native_only: true,
+        supported_backends: vec![
+            "webgpu_compute_ewa".to_string(),
+            "webgl2_instanced_fallback".to_string(),
+        ],
+        loaded_packfiles,
+    };
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 struct PrefixStreamOutcome {
@@ -677,5 +764,64 @@ pub async fn splats_prefix_handler(
         }
         Ok(Err(PrefixReadError::CorruptOrIo(msg))) => internal_error(msg),
         Err(err) => internal_error(format!("splats prefix task failed: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_packfiles_summary_counts_only_valid_packs() {
+        let status = SplatsStatusResponse {
+            splat_dir_configured: true,
+            splat_dir_exists: true,
+            files: vec![
+                SplatFileInfo {
+                    filename: "a.cgs-splat".to_string(),
+                    splat_count: 100,
+                    size_bytes: 6_464,
+                    version: 1,
+                    total_weight: 10.0,
+                    bounding_radius_kpc: 50.0,
+                    valid: true,
+                    error: None,
+                },
+                SplatFileInfo {
+                    filename: "corrupt.cgs-splat".to_string(),
+                    splat_count: 999_999,
+                    size_bytes: 99_999,
+                    version: 1,
+                    total_weight: 0.0,
+                    bounding_radius_kpc: 0.0,
+                    valid: false,
+                    error: Some("bad crc".to_string()),
+                },
+                SplatFileInfo {
+                    filename: "b.cgs-splat".to_string(),
+                    splat_count: 250,
+                    size_bytes: 16_064,
+                    version: 1,
+                    total_weight: 25.0,
+                    bounding_radius_kpc: 120.0,
+                    valid: true,
+                    error: None,
+                },
+            ],
+            file_count: 3,
+            total_splats: 350,
+            total_size_bytes: 122_527,
+            ready: true,
+        };
+
+        let summary = LoadedSplatPackfilesSummary::from_status(&status);
+        assert_eq!(
+            summary,
+            LoadedSplatPackfilesSummary {
+                count: 2,
+                total_bytes: 6_464 + 16_064,
+                max_splats: 250,
+            }
+        );
     }
 }

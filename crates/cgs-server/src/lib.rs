@@ -480,6 +480,10 @@ pub struct AppState {
     pub splats_stream_sem: Arc<tokio::sync::Semaphore>,
     /// Per-server metadata-validated cache of verified `.cgs-splat` status entries.
     pub splats_status_cache: Arc<splats_api::SplatStatusCache>,
+    /// Cached in-memory summary of currently indexed `.cgs-splat` packfiles
+    /// (updated by `GET /api/splats/status` so `GET /api/splats/benchmark-summary`
+    /// never performs blocking disk/CPU work on the request path).
+    pub splats_index_summary: Arc<RwLock<splats_api::LoadedSplatPackfilesSummary>>,
     /// Per-server semaphore bounding concurrent blocking synthetic IFU cube syntheses.
     pub synthetic_ifu_sem: Arc<tokio::sync::Semaphore>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
@@ -598,6 +602,9 @@ impl AppState {
                 splats_api::MAX_CONCURRENT_SPLAT_STREAMS,
             )),
             splats_status_cache: Arc::new(splats_api::SplatStatusCache::new()),
+            splats_index_summary: Arc::new(RwLock::new(
+                splats_api::LoadedSplatPackfilesSummary::default(),
+            )),
             synthetic_ifu_sem: Arc::new(tokio::sync::Semaphore::new(
                 synthetic_ifu_api::MAX_CONCURRENT_SYNTHETIC_IFU,
             )),
@@ -734,12 +741,18 @@ impl AppState {
     /// Configure the local `.cgs-splat` Astro-3DGS pack directory (overrides `CGS_SPLAT_DIR`).
     pub fn with_splat_dir(mut self, splat_dir: impl Into<PathBuf>) -> Self {
         self.splat_dir = Some(splat_dir.into());
+        self.splats_index_summary = Arc::new(RwLock::new(
+            splats_api::LoadedSplatPackfilesSummary::default(),
+        ));
         self
     }
 
     /// Explicitly clear or set the `.cgs-splat` directory (useful in tests to isolate from `CGS_SPLAT_DIR`).
     pub fn with_splat_dir_opt(mut self, splat_dir: Option<PathBuf>) -> Self {
         self.splat_dir = splat_dir;
+        self.splats_index_summary = Arc::new(RwLock::new(
+            splats_api::LoadedSplatPackfilesSummary::default(),
+        ));
         self
     }
 
@@ -1525,6 +1538,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/packfile/entry", get(packfile_api::packfile_entry_handler))
         .route("/api/splats/status", get(splats_api::splats_status_handler))
         .route("/api/splats/prefix", get(splats_api::splats_prefix_handler))
+        .route(
+            "/api/splats/benchmark-summary",
+            get(splats_api::splats_benchmark_summary_handler),
+        )
         .route("/api/stats", get(routes_system::stats_handler))
         .route("/api/cache/clear", post(routes_system::cache_clear_handler))
         .route("/api/cache/quota", post(routes_system::cache_quota_handler))
