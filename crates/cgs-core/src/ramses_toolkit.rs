@@ -959,24 +959,24 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
 
     let base_refine_rate = (-(3.0 - df_eff)).exp2() * 0.62;
     let refine_steps = n_levels.saturating_sub(1);
-    let inv_refine_steps_m1 = if refine_steps > 1 {
-        1.0 / (refine_steps - 1) as f64
+    let step_decay = if refine_steps > 1 {
+        (-2.0 / (refine_steps - 1) as f64).exp2()
     } else {
-        0.0
+        1.0
     };
+    let mut refine_rate = base_refine_rate;
     for i in 0..refine_steps {
         let avail = level_cells[i];
         if avail <= 1 {
             break;
         }
-        let depth_frac = (i as f64) * inv_refine_steps_m1;
-        // 0.25^depth_frac == 2^(-2 * depth_frac)
-        let refine_frac = (base_refine_rate * (-2.0 * depth_frac).exp2()).clamp(0.01, 0.55);
+        let refine_frac = refine_rate.clamp(0.01, 0.55);
         let desired = ((avail as f64) * refine_frac).round() as u64;
         let max_allowed = (avail - 1).min(MAX_REFINE_PER_STEP);
         let refine_count = desired.clamp(1, max_allowed);
         level_cells[i] -= refine_count;
         level_cells[i + 1] = refine_count * 8;
+        refine_rate *= step_decay;
     }
 
     let mut raw_mass = Vec::with_capacity(n_levels);
@@ -1082,6 +1082,10 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
     let inv_dx_min_pc = 1.0 / dx_min_pc.max(1.0e-12);
     let inv_n_star = 1.0 / clean.n_star_cm3;
     let gamma_m1 = clean.gamma_poly - 1.0;
+    let n_h_step = 10.0_f64.powf(d_log_n);
+    let t_poly_step = 10.0_f64.powf(d_log_n * gamma_m1);
+    let mut n_h = 10.0_f64.powf(log_n_min);
+    let mut t_poly_k = clean.t_floor_k * (n_h * inv_n_star).powf(gamma_m1);
     let target_nj = clean.jeans_ncells.max(4) as f64;
     let truelove_prefactor =
         G_CGS * M_P_CGS * (target_nj * dx_min_cm).powi(2) / (PI * GAMMA_AD * K_B_CGS);
@@ -1095,12 +1099,10 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
 
     for i in 0..N_JEANS_PTS {
         let log10_nh = log_n_min + (i as f64) * d_log_n;
-        let n_h = 10.0_f64.powf(log10_nh);
         let rho = mu_h_mp * n_h;
 
         let t_eq_k =
             equilibrium_temperature_from_log_n(log10_nh.max(-7.0), t_hot, t_warm, t_cold, t_cmb);
-        let t_poly_k = clean.t_floor_k * (n_h * inv_n_star).powf(gamma_m1);
         let t_eff_k = t_eq_k.max(t_poly_k);
 
         let mu = mean_molecular_weight(n_h, t_eff_k);
@@ -1128,6 +1130,8 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
             n_jeans,
             truelove_safe,
         });
+        n_h *= n_h_step;
+        t_poly_k *= t_poly_step;
     }
 
     // Jeans mass at n_star: M_J = (pi / 6) * rho * lambda_J^3
@@ -1609,5 +1613,43 @@ mod tests {
         assert!(resp.ramses_nml.contains("&REFINE_PARAMS\nm_refine="));
         assert!(resp.ramses_nml.contains("\njeans_refine="));
         assert!(resp.ramses_nml.contains("&OUTPUT_PARAMS\nnoutput=1\n"));
+    }
+
+    #[test]
+    fn golden_parity_ramses_jeans_and_mu_curves() {
+        let req = RamsesToolkitRequest::default();
+        let res = run_ramses_toolkit(&req).expect("default RAMSES run should succeed");
+        let (_, clean) = validate_request(&req).expect("validate");
+
+        // Verify mean_molecular_weight against direct powf reference
+        for &(n_h, t_k) in &[(1e-4, 1.0e6), (1.0, 8.0e3), (1.0e3, 35.0)] {
+            let got = mean_molecular_weight(n_h, t_k);
+            let x_ion = 1.0 / (1.0 + (8000.0 / t_k.max(10.0)).powf(3.0));
+            let x_mol = 1.0 / (1.0 + (100.0 / n_h.max(1e-8)).powf(1.5));
+            let expected = 0.60 * x_ion + (1.22 + 0.90 * x_mol * (1.0 - x_ion)) * (1.0 - x_ion);
+            let rel = (got - expected).abs() / expected.abs().max(1e-12);
+            assert!(rel <= 1e-12, "mu parity mismatch: got={got}, expected={expected}");
+        }
+
+        // Verify Jeans curve points against direct powf/log10 reference
+        let dx_min_pc = res.summary.dx_min_pc;
+        for (i, pt) in res.jeans_curve.iter().enumerate() {
+            let frac = i as f64 / 63.0;
+            let log10_nh = -5.0 + frac * 10.0;
+            let n_h = 10.0_f64.powf(log10_nh);
+            let rho = MU_H * M_P_CGS * n_h;
+            let t_eq = equilibrium_temperature_k(n_h, clean.rt_enabled, clean.redshift);
+            let t_poly = clean.t_floor_k * (n_h / clean.n_star_cm3).powf(clean.gamma_poly - 1.0);
+            let t_eff = t_eq.max(t_poly);
+            let mu = mean_molecular_weight(n_h, t_eff);
+            let c_s2 = GAMMA_AD * K_B_CGS * t_eff / (mu * M_P_CGS);
+            let lambda_j_pc = (PI * c_s2 / (G_CGS * rho)).sqrt() / PC_CM;
+            let n_jeans = lambda_j_pc / dx_min_pc.max(1.0e-12);
+
+            let rel_t = (pt.t_eff_k - t_eff).abs() / t_eff.abs().max(1e-12);
+            let rel_nj = (pt.n_jeans - n_jeans).abs() / n_jeans.abs().max(1e-12);
+            assert!(rel_t <= 1e-12, "T_eff parity mismatch at {i}: rel={rel_t}");
+            assert!(rel_nj <= 1e-12, "N_J parity mismatch at {i}: rel={rel_nj}");
+        }
     }
 }

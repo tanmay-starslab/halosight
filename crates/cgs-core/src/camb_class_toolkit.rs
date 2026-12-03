@@ -524,15 +524,23 @@ impl BackgroundCosmo {
         }
     }
 
-    /// Dimensionless Hubble function $E(z) = H(z)/H_0$.
-    fn e_z(&self, z: f64) -> f64 {
-        let zp1 = 1.0 + z.max(0.0);
-        let a = 1.0 / zp1;
-        let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * zp1.ln() - 3.0 * self.wa * (1.0 - a))
+    /// Dimensionless Hubble function $E(z) = H(z)/H_0$ from precomputed $(1+z)$, $\ln(1+z)$, and $a = 1/(1+z)$.
+    #[inline]
+    fn e_z_from_zp1_ln(&self, zp1: f64, ln_zp1: f64, a: f64) -> f64 {
+        let de_exp = (3.0 * (1.0 + self.w0 + self.wa) * ln_zp1 - 3.0 * self.wa * (1.0 - a))
             .clamp(-40.0, 40.0);
         let de_term = self.omega_lambda * de_exp.exp();
-        let e2 = self.omega_r * zp1.powi(4) + self.omega_m * zp1.powi(3) + de_term;
+        let zp1_2 = zp1 * zp1;
+        let zp1_3 = zp1_2 * zp1;
+        let e2 = self.omega_r * (zp1_2 * zp1_2) + self.omega_m * zp1_3 + de_term;
         e2.max(1.0e-12).sqrt()
+    }
+
+    /// Dimensionless Hubble function $E(z) = H(z)/H_0$.
+    #[inline]
+    fn e_z(&self, z: f64) -> f64 {
+        let zp1 = 1.0 + z.max(0.0);
+        self.e_z_from_zp1_ln(zp1, zp1.ln(), 1.0 / zp1)
     }
 
     /// Comoving distance $\chi(z) = \int_0^z \frac{c}{H(z')} dz'$ in Mpc via composite Simpson rule.
@@ -548,8 +556,7 @@ impl BackgroundCosmo {
         for i in 0..=n {
             let u = i as f64 * du;
             let zp1 = u.exp();
-            let z = zp1 - 1.0;
-            let integrand = zp1 / self.e_z(z);
+            let integrand = zp1 / self.e_z_from_zp1_ln(zp1, u, 1.0 / zp1);
             let w = if i == 0 || i == n {
                 1.0
             } else if i % 2 == 1 {
@@ -576,10 +583,9 @@ impl BackgroundCosmo {
         for i in 1..=n {
             let a = i as f64 * da;
             let r_b = r_b0 * a;
-            let cs_over_c = 1.0 / (3.0 * (1.0 + r_b)).sqrt();
-            // a^2 E(a) at high redshift: sqrt(Omega_r + Omega_cb * a)
-            let a2_e = (self.omega_r + omega_cb * a).max(1.0e-12).sqrt();
-            let integrand = cs_over_c / a2_e;
+            // Fuse cs/c / (a^2 E(a)) = 1 / sqrt(3(1 + R_b) * (Omega_r + Omega_cb * a))
+            let denom = (3.0 * (1.0 + r_b) * (self.omega_r + omega_cb * a).max(1.0e-12)).sqrt();
+            let integrand = 1.0 / denom;
             let w = if i == n {
                 1.0
             } else if i % 2 == 1 {
@@ -589,7 +595,7 @@ impl BackgroundCosmo {
             };
             sum += w * integrand;
         }
-        let f0 = (1.0 / 3.0_f64.sqrt()) / self.omega_r.max(1.0e-12).sqrt();
+        let f0 = 1.0 / (3.0 * self.omega_r.max(1.0e-12)).sqrt();
         sum += f0;
         (C_LIGHT_KMS / self.h0) * (da / 3.0) * sum
     }
@@ -601,8 +607,9 @@ impl BackgroundCosmo {
         let mut sum = 0.0;
         for i in 1..=n {
             let a = i as f64 * da;
-            let z = 1.0 / a - 1.0;
-            let integrand = 1.0 / (a * self.e_z(z)).max(1.0e-12);
+            let zp1 = 1.0 / a;
+            let ln_zp1 = -a.ln();
+            let integrand = 1.0 / (a * self.e_z_from_zp1_ln(zp1, ln_zp1, a)).max(1.0e-12);
             let w = if i == n {
                 1.0
             } else if i % 2 == 1 {
@@ -661,8 +668,10 @@ impl BackgroundCosmo {
         // Matter + CPL dark energy expansion rate and exact closed-form d(ln E)/d(ln a)
         // (radiation-era Meszaros suppression is already encoded in T(k), so
         // g_0 = D_unnorm(a=1) isolates late-time DE growth).
+        // The linear ODE coefficients depend only on lna, so we evaluate them once at each
+        // midpoint (shared by k2 and k3) and carry endpoint coefficients to the next step (2x fewer exp()).
         let w_sum = 1.0 + self.w0 + self.wa;
-        let deriv = |lna: f64, y0: f64, y1: f64| -> (f64, f64) {
+        let growth_coeffs = |lna: f64| -> (f64, f64) {
             let a = lna.exp();
             let inv_a = 1.0 / a;
             let om_inv_a3 = self.omega_m * inv_a * inv_a * inv_a;
@@ -678,27 +687,46 @@ impl BackgroundCosmo {
             };
             let dlne_dlna = -1.5 * (om_inv_a3 + de_deriv_factor * de_term) * inv_e2;
             let om_a = om_inv_a3 * inv_e2;
-            let dy0 = y1;
-            let dy1 = -(2.0 + dlne_dlna) * y1 + 1.5 * om_a * y0;
-            (dy0, dy1)
+            (-(2.0 + dlne_dlna), 1.5 * om_a)
         };
 
+        let half_dlna = 0.5 * dlna;
+        let sixth_dlna = dlna / 6.0;
+        let inv_dlna = 1.0 / dlna;
         let lna_target = a_target.ln();
+        let mut c_start = growth_coeffs(lna_min);
         for i in 0..n {
             let lna = lna_min + i as f64 * dlna;
             let next_lna = lna + dlna;
-            let (k1_0, k1_1) = deriv(lna, d, dp);
-            let (k2_0, k2_1) = deriv(lna + 0.5 * dlna, d + 0.5 * dlna * k1_0, dp + 0.5 * dlna * k1_1);
-            let (k3_0, k3_1) = deriv(lna + 0.5 * dlna, d + 0.5 * dlna * k2_0, dp + 0.5 * dlna * k2_1);
-            let (k4_0, k4_1) = deriv(next_lna, d + dlna * k3_0, dp + dlna * k3_1);
+            let c_mid = growth_coeffs(lna + half_dlna);
+            let c_end = growth_coeffs(next_lna);
+
+            let k1_0 = dp;
+            let k1_1 = c_start.0 * dp + c_start.1 * d;
+
+            let d2 = d + half_dlna * k1_0;
+            let dp2 = dp + half_dlna * k1_1;
+            let k2_0 = dp2;
+            let k2_1 = c_mid.0 * dp2 + c_mid.1 * d2;
+
+            let d3 = d + half_dlna * k2_0;
+            let dp3 = dp + half_dlna * k2_1;
+            let k3_0 = dp3;
+            let k3_1 = c_mid.0 * dp3 + c_mid.1 * d3;
+
+            let d4 = d + dlna * k3_0;
+            let dp4 = dp + dlna * k3_1;
+            let k4_0 = dp4;
+            let k4_1 = c_end.0 * dp4 + c_end.1 * d4;
 
             let d_prev = d;
             let dp_prev = dp;
-            d += (dlna / 6.0) * (k1_0 + 2.0 * k2_0 + 2.0 * k3_0 + k4_0);
-            dp += (dlna / 6.0) * (k1_1 + 2.0 * k2_1 + 2.0 * k3_1 + k4_1);
+            d += sixth_dlna * (k1_0 + 2.0 * k2_0 + 2.0 * k3_0 + k4_0);
+            dp += sixth_dlna * (k1_1 + 2.0 * k2_1 + 2.0 * k3_1 + k4_1);
+            c_start = c_end;
 
             if !captured && lna_target >= lna && lna_target <= next_lna {
-                let frac = ((lna_target - lna) / dlna).clamp(0.0, 1.0);
+                let frac = ((lna_target - lna) * inv_dlna).clamp(0.0, 1.0);
                 let d_interp = d_prev + frac * (d - d_prev);
                 let dp_interp = dp_prev + frac * (dp - dp_prev);
                 d_at_target = d_interp;
@@ -870,25 +898,23 @@ fn transfer_function_eh98(cosmo: &BackgroundCosmo, k_mpc: f64, z_pk: f64) -> f64
 }
 
 /// Compute unnormalized raw linear matter power spectrum $P_{\rm raw}(k)$ in $(\mathrm{Mpc}/h)^3$
-/// using a precomputed `Eh98TransferCache`.
+/// using a precomputed `Eh98TransferCache` and precomputed primordial tilt factor `(k_mpc / k_0)^(n_s - 1)`.
 #[inline]
-fn linear_pk_mpc3_h3_cached(
+fn linear_pk_mpc3_h3_with_tilt(
     cache: &Eh98TransferCache,
-    cosmo: &BackgroundCosmo,
     pk_prefactor: f64,
-    n_s_minus_1: f64,
-    k_h_mpc: f64,
+    k_mpc: f64,
+    tilt_factor: f64,
 ) -> f64 {
-    let k_mpc = k_h_mpc * cosmo.h;
     let t_k = cache.eval(k_mpc);
     // Exact linear-theory relation:
     // P(k) [Mpc^3] = (2 pi^2 / k^3) * (4/25) * (k / (H0/c))^4 / Omega_m^2 * A_s (k/k_0)^(n_s-1) * T(k)^2 * D(z)^2 * g_0^2
     // Notice (k^4 / k^3) = k_mpc, and all k-invariant factors are hoisted in `pk_prefactor`.
-    let pk_h3 = pk_prefactor * k_mpc * (k_mpc / PIVOT_K_MPC_INV).powf(n_s_minus_1) * (t_k * t_k);
+    let pk_h3 = pk_prefactor * k_mpc * tilt_factor * (t_k * t_k);
     pk_h3.max(1.0e-12)
 }
 
-/// Precompute the k-invariant amplitude prefactor for `linear_pk_mpc3_h3_cached`.
+/// Precompute the k-invariant amplitude prefactor for `linear_pk_mpc3_h3_with_tilt`.
 #[inline]
 fn linear_pk_prefactor(cosmo: &BackgroundCosmo, a_s: f64, growth_d: f64, g_0: f64) -> f64 {
     let h0_over_c = cosmo.h0 / C_LIGHT_KMS;
@@ -913,19 +939,23 @@ fn compute_sigma8_cached(
     let dlnk = (lnk_max - lnk_min) / n as f64;
     let pk_prefactor = linear_pk_prefactor(cosmo, a_s, growth_d, g_0);
     let n_s_minus_1 = n_s - 1.0;
+    let ln_h_over_pivot = (cosmo.h / PIVOT_K_MPC_INV).ln();
     let inv_2pi2 = 1.0 / (2.0 * PI * PI);
     let mut sum = 0.0;
     for i in 0..=n {
         let lnk = lnk_min + i as f64 * dlnk;
         let k = lnk.exp();
-        let pk = linear_pk_mpc3_h3_cached(cache, cosmo, pk_prefactor, n_s_minus_1, k);
+        let k_mpc = k * cosmo.h;
+        let tilt = ((lnk + ln_h_over_pivot) * n_s_minus_1).exp();
+        let pk = linear_pk_mpc3_h3_with_tilt(cache, pk_prefactor, k_mpc, tilt);
         let x = k * r8;
         let w_th = if x < 1.0e-3 {
-            1.0 - x * x / 10.0
+            1.0 - x * x * 0.1
         } else {
-            3.0 * (x.sin() - x * x.cos()) / (x * x * x)
+            let (sx, cx) = x.sin_cos();
+            3.0 * (sx - x * cx) / (x * x * x)
         };
-        let integrand = (k * k * k * pk) * (w_th * w_th) * inv_2pi2;
+        let integrand = (k * k * k * pk) * (w_th * w_th);
         let weight = if i == 0 || i == n {
             1.0
         } else if i % 2 == 1 {
@@ -935,7 +965,7 @@ fn compute_sigma8_cached(
         };
         sum += weight * integrand;
     }
-    ((dlnk / 3.0) * sum).max(0.0).sqrt()
+    ((dlnk / 3.0) * inv_2pi2 * sum).max(0.0).sqrt()
 }
 
 /// Precomputed k-invariant constants for `nonlinear_boost`.
@@ -973,23 +1003,31 @@ impl NonlinearBoostCache {
         if self.model == NonlinearModel::Linear {
             return 1.0;
         }
-        let delta2_l = (k_h_mpc * k_h_mpc * k_h_mpc * p_lin_mpc3_h3) / (2.0 * PI * PI);
+        const INV_2PI2: f64 = 1.0 / (2.0 * PI * PI);
+        const INV_4_5: f64 = 1.0 / 4.5;
+        const NEG_INV_1_2: f64 = -1.0 / 1.2;
+        let delta2_l = (k_h_mpc * k_h_mpc * k_h_mpc * p_lin_mpc3_h3) * INV_2PI2;
         let y = k_h_mpc * self.inv_k_nl;
         let nu_damp = (1.0 - self.f_nu_1_2 * (y / (1.0 + y))).clamp(0.65, 1.0);
         let one_halo_amp = match self.model {
             NonlinearModel::HalofitTakahashi => 1.0,
             NonlinearModel::Hmcode2020 => {
-                let baryon_dip = 1.0 - 0.11 * (-(k_h_mpc / 4.5).ln().powi(2) / 1.2).exp();
+                let ln_k = (k_h_mpc * INV_4_5).ln();
+                let baryon_dip = 1.0 - 0.11 * (ln_k * ln_k * NEG_INV_1_2).exp();
                 0.96 * baryon_dip
             }
             NonlinearModel::Linear => 0.0,
         };
+        let ln_y = y.ln();
+        let y_145 = (1.45 * ln_y).exp();
+        let y_115 = (1.15 * ln_y).exp();
+        let y_210 = (2.1 * ln_y).exp();
         let rise = one_halo_amp
             * self.amp_prefactor
             * nu_damp
             * delta2_l.powf(0.72)
-            * y.powf(1.45)
-            / (1.0 + 0.18 * y.powf(1.15) + 0.015 * y.powf(2.1));
+            * y_145
+            / (1.0 + 0.18 * y_115 + 0.015 * y_210);
         (1.0 + rise.max(0.0)).clamp(1.0, 60.0)
     }
 }
@@ -1074,105 +1112,154 @@ fn compute_cmb_spectra(
     // Phase shift from relativistic species N_eff (Baumann et al. 2016)
     let phase_shift = 0.267 * (req.n_eff / 3.044);
 
+    // Hoist all ell-invariant constants, reciprocals, and logs outside the multipole loop.
+    let inv_ell_a = 1.0 / ell_a;
+    let ln_ell_d = ell_d.ln();
+    let ln_ell_d_94 = (ell_d * 0.94).ln();
+    let te_silk_scale = (1.0_f64 / 0.96).powf(1.28);
+    let sw_isw_coeff = 0.18 * (cosmo.omega_lambda / 0.685) * (1.0 + 0.15 * (1.0 + cosmo.w0));
+    let n_s_tilt_exp = req.n_s - 0.9649;
+    let n_s_sw_exp = req.n_s - 1.0;
+    let acoustic_prefactor = 7250.0 * eq_factor;
+    let tau_ratio = req.tau_reio / 0.0544;
+    let tau_ratio2 = tau_ratio * tau_ratio;
+    let reio_bump_prefactor = 0.042 * tau_ratio2 * a_s_ratio;
+    let te_reio_prefactor = 0.45 * tau_ratio * a_s_ratio;
+    let ee_acoustic_prefactor = 38.0 * amp_scale;
+    let te_acoustic_prefactor = -148.0 * amp_scale;
+    let has_tensor = req.r_tensor > 0.0;
+    let n_t = -req.r_tensor / 8.0;
+    let r_ratio = req.r_tensor / 0.03;
+    let reio_bb_prefactor = 0.0022 * r_ratio * tau_ratio2 * a_s_ratio;
+    let recomb_bb_prefactor = 0.0021 * r_ratio * a_s_ratio;
+    let bb_lens_prefactor = 0.122 * lens_amp;
+    let lens_smooth_coeff = 0.055 * lens_amp;
+    let bb_lens_exp_scale = (1500.0_f64 / 2400.0).powf(1.4);
+    let l_peak = 45.0 * (cosmo.omega_m / 0.315).sqrt().sqrt();
+    let inv_l_peak = 1.0 / l_peak;
+    let ln_l_peak = l_peak.ln();
+    let phiphi_prefactor = 1.32 * lens_amp * 2.2;
+    let baryon_mod_coeff = 0.28 * baryon_boost;
+
+    const LN_220: f64 = 5.393_627_546_352_362; // 220.0_f64.ln()
+    const LN_10: f64 = std::f64::consts::LN_10;
+    const LN_780: f64 = 6.659_293_919_683_638; // 780.0_f64.ln()
+    const LN_1500: f64 = 7.313_220_387_090_301; // 1500.0_f64.ln()
+    const LN_880: f64 = 6.779_921_907_472_252; // 880.0_f64.ln()
+    const LN_80: f64 = 4.382_026_634_673_881; // 80.0_f64.ln()
+    const LN_950: f64 = 6.856_461_984_594_585; // 950.0_f64.ln()
+    const LN_2200: f64 = 7.696_212_639_346_407; // 2200.0_f64.ln()
+    const INV_18: f64 = 1.0 / 18.0;
+    const INV_90: f64 = 1.0 / 90.0;
+    const INV_165: f64 = 1.0 / 165.0;
+    const INV_4_5: f64 = 1.0 / 4.5;
+    const INV_3_8: f64 = 1.0 / 3.8;
+    const INV_280: f64 = 1.0 / 280.0;
+    const INV_120: f64 = 1.0 / 120.0;
+    const INV_3_2: f64 = 1.0 / 3.2;
+    const INV_80: f64 = 1.0 / 80.0;
+    const INV_55: f64 = 1.0 / 55.0;
+    const INV_160: f64 = 1.0 / 160.0;
+
     let mut samples = Vec::with_capacity(ells.len());
     let mut ell_peak1 = 220u32;
     let mut d_tt_peak1 = 0.0_f64;
 
     for &ell_u32 in &ells {
         let ell = ell_u32 as f64;
-        let tilt = (ell / 220.0).powf(req.n_s - 0.9649);
-        let silk = (-(ell / ell_d).powf(1.28)).exp();
+        let ln_ell = ell.ln();
+        let tilt = (n_s_tilt_exp * (ln_ell - LN_220)).exp();
+        let u_d_128 = (1.28 * (ln_ell - ln_ell_d)).exp();
+        let silk = (-u_d_128).exp();
         // Phase phi = pi * (ell / ell_A + phase_shift) so first compression peak (phi = pi)
         // occurs at ell_1 = ell_A * (1 - phase_shift) ~ 220 for Planck 2018.
-        let phi = PI * (ell / ell_a + phase_shift);
+        let phi = PI * (ell * inv_ell_a + phase_shift);
 
         // Sachs-Wolfe + late ISW plateau at low ell
+        let ell_18 = ell * INV_18;
+        let ell_90 = ell * INV_90;
         let sw_plateau = 960.0
-            * (1.0 + 0.18 * (cosmo.omega_lambda / 0.685) * (1.0 + 0.15 * (1.0 + cosmo.w0)) / (1.0 + (ell / 18.0).powi(2)))
-            * (ell / 10.0).powf(req.n_s - 1.0)
-            / (1.0 + (ell / 90.0).powi(2));
+            * (1.0 + sw_isw_coeff / (1.0 + ell_18 * ell_18))
+            * (n_s_sw_exp * (ln_ell - LN_10)).exp()
+            / (1.0 + ell_90 * ell_90);
 
         // Acoustic oscillation envelope with odd/even peak asymmetry from baryon loading
-        let cos_phi = phi.cos();
-        let sin_phi = phi.sin();
-        let acoustic_env = 7250.0
-            * eq_factor
-            * (1.0 - (-((ell / 165.0).powi(2))).exp())
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let ell_165 = ell * INV_165;
+        let acoustic_env = acoustic_prefactor
+            * (1.0 - (-(ell_165 * ell_165)).exp())
             * silk
-            / (1.0 + (ell / 780.0).powf(1.05));
+            / (1.0 + (1.05 * (ln_ell - LN_780)).exp());
 
         // Lensing slightly smooths the high-ell acoustic peaks; baryon loading enhances odd peaks (cos_phi < 0)
-        let lens_smooth = (1.0 - 0.055 * lens_amp * (ell / 1500.0).powf(1.4)).clamp(0.55, 1.0);
-        let peak_mod = (1.0 - 0.28 * baryon_boost * cos_phi.signum() * cos_phi.abs().powf(0.8))
+        let ell_1500_14 = (1.4 * (ln_ell - LN_1500)).exp();
+        let lens_smooth = (1.0 - lens_smooth_coeff * ell_1500_14).clamp(0.55, 1.0);
+        let peak_mod = (1.0 - baryon_mod_coeff * cos_phi.signum() * cos_phi.abs().powf(0.8))
             * (0.28 + 0.72 * lens_smooth * cos_phi * cos_phi);
         let doppler = 0.22 * sin_phi * sin_phi;
 
         let d_tt = (amp_scale * tilt * (sw_plateau + acoustic_env * (peak_mod + doppler))).max(0.0);
 
         // EE polarization: reionization bump at low ell + acoustic peaks out of phase with TT (sin^2)
-        let reio_bump = 0.042
-            * (req.tau_reio / 0.0544).powi(2)
-            * a_s_ratio
-            * (ell / 4.5).powi(2)
-            * (-((ell - 4.5) / 3.8).powi(2)).exp();
-        let ee_acoustic = 38.0
-            * amp_scale
+        let ell_45 = ell * INV_4_5;
+        let reio_ee_arg = (ell - 4.5) * INV_3_8;
+        let reio_bump =
+            reio_bump_prefactor * (ell_45 * ell_45) * (-(reio_ee_arg * reio_ee_arg)).exp();
+        let ell_280 = ell * INV_280;
+        let s_ell_1000 = (ell * 1.0e-3).sqrt();
+        let ee_acoustic = ee_acoustic_prefactor
             * tilt
-            * (1.0 - (-((ell / 280.0).powi(2))).exp())
-            * (ell / 1000.0).powf(0.75)
-            * (-(ell / (ell_d * 0.94)).powf(1.30)).exp()
+            * (1.0 - (-(ell_280 * ell_280)).exp())
+            * (s_ell_1000 * s_ell_1000.sqrt())
+            * (-(1.30 * (ln_ell - ln_ell_d_94)).exp()).exp()
             * (0.14 + 0.86 * lens_smooth * sin_phi * sin_phi);
         let d_ee = (reio_bump + ee_acoustic).max(0.0);
 
         // TE cross-spectrum: oscillates as -sin(2 phi) between positive and negative
-        let te_reio = 0.45
-            * (req.tau_reio / 0.0544)
-            * a_s_ratio
-            * (-((ell - 5.5) / 4.5).powi(2)).exp();
-        let te_acoustic = -148.0
-            * amp_scale
+        let te_reio_arg = (ell - 5.5) * INV_4_5;
+        let te_reio = te_reio_prefactor * (-(te_reio_arg * te_reio_arg)).exp();
+        let ell_120 = ell * INV_120;
+        let te_acoustic = te_acoustic_prefactor
             * tilt
-            * (1.0 - (-((ell / 120.0).powi(2))).exp())
-            * (-(ell / (ell_d * 0.96)).powf(1.28)).exp()
-            / (1.0 + (ell / 880.0).powf(0.85))
-            * (2.0 * phi).sin()
+            * (1.0 - (-(ell_120 * ell_120)).exp())
+            * (-(u_d_128 * te_silk_scale)).exp()
+            / (1.0 + (0.85 * (ln_ell - LN_880)).exp())
+            * (2.0 * sin_phi * cos_phi)
             * lens_smooth;
         let d_te = te_reio + te_acoustic;
 
         // BB polarization: primordial tensor B-modes (reionization + recombination bumps) + lensing B-modes
-        let n_t = -req.r_tensor / 8.0;
-        let bb_tensor = if req.r_tensor > 0.0 {
-            let reio_bb = 0.0022
-                * (req.r_tensor / 0.03)
-                * (req.tau_reio / 0.0544).powi(2)
-                * (-((ell - 4.0) / 3.2).powi(2)).exp();
-            let recomb_bb = 0.0021
-                * (req.r_tensor / 0.03)
-                * (ell / 80.0).powf(n_t)
-                * (ell / 80.0).powi(2)
-                * (-((ell - 80.0) / 55.0).powi(2)).exp()
-                / (1.0 + (ell / 160.0).powi(3));
-            (reio_bb + recomb_bb) * a_s_ratio
+        let bb_tensor = if has_tensor {
+            let reio_bb_arg = (ell - 4.0) * INV_3_2;
+            let reio_bb = reio_bb_prefactor * (-(reio_bb_arg * reio_bb_arg)).exp();
+            let ell_80 = ell * INV_80;
+            let recomb_bb_arg = (ell - 80.0) * INV_55;
+            let ell_160 = ell * INV_160;
+            let recomb_bb = recomb_bb_prefactor
+                * (n_t * (ln_ell - LN_80)).exp()
+                * (ell_80 * ell_80)
+                * (-(recomb_bb_arg * recomb_bb_arg)).exp()
+                / (1.0 + ell_160 * ell_160 * ell_160);
+            reio_bb + recomb_bb
         } else {
             0.0
         };
         // Lensing B-mode peaks near ell ~ 1000 at ~ 0.12 uK^2 for Planck 2018
-        let bb_lensing = 0.122
-            * lens_amp
-            * (ell / 1000.0).powi(2)
-            / (1.0 + (ell / 950.0).powf(2.65))
-            * (-(ell / 2400.0).powf(1.4)).exp();
+        let ell_1000 = ell * 1.0e-3;
+        let bb_lensing = bb_lens_prefactor
+            * (ell_1000 * ell_1000)
+            / (1.0 + (2.65 * (ln_ell - LN_950)).exp())
+            * (-(ell_1500_14 * bb_lens_exp_scale)).exp();
         let d_bb = (bb_tensor + bb_lensing).max(0.0);
 
         // CMB lensing potential power spectrum: 10^7 * [L(L+1)]^2 C_L^{phiphi} / (2 pi)
         // Peaks near L ~ 40-60 at ~ 1.32 (in units of 10^-7) for Planck 2018.
-        let l_peak = 45.0 * (cosmo.omega_m / 0.315).powf(0.25);
-        let x_l = ell / l_peak;
-        let d_phiphi_1e7 = 1.32
-            * lens_amp
-            * (2.2 * x_l.powf(1.35))
-            / (1.0 + 1.2 * x_l.powf(2.35))
-            * (-(ell / 2200.0).powf(1.1)).exp();
+        let x_l = ell * inv_l_peak;
+        let x_l_135 = (1.35 * (ln_ell - ln_l_peak)).exp();
+        let d_phiphi_1e7 = phiphi_prefactor
+            * x_l_135
+            / (1.0 + 1.2 * x_l_135 * x_l)
+            * (-(1.1 * (ln_ell - LN_2200)).exp()).exp();
 
         if (140..=320).contains(&ell_u32) && d_tt > d_tt_peak1 {
             d_tt_peak1 = d_tt;
@@ -1517,7 +1604,13 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
     };
 
     let (growth_z, growth_rate_f_z, g_0) = cosmo.growth_at_z(clean.redshift_pk);
-    let (growth_z_massless, _, g_0_massless) = cosmo_massless.growth_at_z(clean.redshift_pk);
+    let has_massive_nu = clean.sum_mnu_ev > 0.0;
+    let (growth_z_massless, g_0_massless) = if has_massive_nu {
+        let (gz, _, g0m) = cosmo_massless.growth_at_z(clean.redshift_pk);
+        (gz, g0m)
+    } else {
+        (growth_z, g_0)
+    };
     let transfer_z0 = Eh98TransferCache::new(&cosmo, 0.0);
     let transfer_z = if clean.redshift_pk.abs() < 1.0e-12 {
         None
@@ -1525,10 +1618,18 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
         Some(Eh98TransferCache::new(&cosmo, clean.redshift_pk))
     };
     let transfer_z_ref = transfer_z.as_ref().unwrap_or(&transfer_z0);
-    let transfer_massless_z = Eh98TransferCache::new(&cosmo_massless, clean.redshift_pk);
+    let transfer_massless_z_owned = if has_massive_nu {
+        Some(Eh98TransferCache::new(&cosmo_massless, clean.redshift_pk))
+    } else {
+        None
+    };
 
     let sigma_8_z0 = compute_sigma8_cached(&transfer_z0, &cosmo, a_s, clean.n_s, 1.0, g_0);
-    let sigma_8_z = compute_sigma8_cached(transfer_z_ref, &cosmo, a_s, clean.n_s, growth_z, g_0);
+    let sigma_8_z = if transfer_z.is_none() && (growth_z - 1.0).abs() < 1.0e-15 {
+        sigma_8_z0
+    } else {
+        compute_sigma8_cached(transfer_z_ref, &cosmo, a_s, clean.n_s, growth_z, g_0)
+    };
     let s_8 = sigma_8_z0 * (cosmo.omega_m / 0.3).sqrt();
     let age_gyr = cosmo.age_gyr();
     let h_z_kms_mpc = cosmo.h0 * cosmo.e_z(clean.redshift_pk);
@@ -1536,36 +1637,33 @@ pub fn run_camb_class_toolkit(req: &CambClassRequest) -> Result<CambClassRespons
     // Matter power spectrum P(k, z) grid
     let lnk_min = (1.0e-4_f64).ln();
     let lnk_max = (10.0_f64).ln();
+    let dlnk_grid = (lnk_max - lnk_min) / (clean.num_k - 1).max(1) as f64;
     let mut matter_pk = Vec::with_capacity(clean.num_k);
     let mut min_nu_ratio = 1.0_f64;
 
     let pk_prefactor_z = linear_pk_prefactor(&cosmo, a_s, growth_z, g_0);
-    let pk_prefactor_massless =
-        linear_pk_prefactor(&cosmo_massless, a_s, growth_z_massless, g_0_massless);
+    let pk_prefactor_massless = if has_massive_nu {
+        linear_pk_prefactor(&cosmo_massless, a_s, growth_z_massless, g_0_massless)
+    } else {
+        pk_prefactor_z
+    };
     let n_s_minus_1 = clean.n_s - 1.0;
+    let ln_h_over_pivot = (cosmo.h / PIVOT_K_MPC_INV).ln();
     let boost_cache =
         NonlinearBoostCache::new(clean.nonlinear_model, &cosmo, clean.redshift_pk, sigma_8_z);
 
     for i in 0..clean.num_k {
-        let frac = i as f64 / (clean.num_k - 1).max(1) as f64;
-        let k_h_mpc = (lnk_min + frac * (lnk_max - lnk_min)).exp();
+        let lnk = lnk_min + i as f64 * dlnk_grid;
+        let k_h_mpc = lnk.exp();
         let k_mpc = k_h_mpc * cosmo.h;
-        let p_lin = linear_pk_mpc3_h3_cached(
-            transfer_z_ref,
-            &cosmo,
-            pk_prefactor_z,
-            n_s_minus_1,
-            k_h_mpc,
-        );
+        let tilt_k = ((lnk + ln_h_over_pivot) * n_s_minus_1).exp();
+        let p_lin = linear_pk_mpc3_h3_with_tilt(transfer_z_ref, pk_prefactor_z, k_mpc, tilt_k);
         let boost = boost_cache.eval(k_h_mpc, p_lin);
         let p_nl = p_lin * boost;
-        let p_massless = linear_pk_mpc3_h3_cached(
-            &transfer_massless_z,
-            &cosmo_massless,
-            pk_prefactor_massless,
-            n_s_minus_1,
-            k_h_mpc,
-        );
+        let p_massless = match &transfer_massless_z_owned {
+            Some(tm) => linear_pk_mpc3_h3_with_tilt(tm, pk_prefactor_massless, k_mpc, tilt_k),
+            None => p_lin,
+        };
         let nu_ratio = (p_lin / p_massless.max(1.0e-12)).clamp(0.05, 1.5);
         if k_h_mpc >= 0.05 && nu_ratio < min_nu_ratio {
             min_nu_ratio = nu_ratio;
@@ -2134,5 +2232,107 @@ mod tests {
         let (d0, f0, _) = cosmo.growth_at_z(0.0);
         assert!((d0 - 1.0).abs() < 1e-12);
         assert!((f0 - cosmo.omega_m.powf(0.55)).abs() < 0.04);
+    }
+
+    #[test]
+    fn wave98d_camb_class_golden_parity() {
+        let mut req = CambClassPreset::Planck18Lcdm.default_request();
+        req.preset = None;
+        req.sum_mnu_ev = 0.12;
+        req.r_tensor = 0.03;
+        req.w0 = -0.92;
+        req.wa = 0.15;
+        req.redshift_pk = 0.5;
+        req.nonlinear_model = NonlinearModel::Hmcode2020;
+        let (clean, _, _) = validate_and_clamp_request(&req).expect("valid request");
+        let cosmo = BackgroundCosmo::from_req(&clean, None);
+
+        // Reference unoptimized comoving distance, sound horizon, and age
+        let ref_ez = |z: f64| -> f64 {
+            let zp1 = 1.0 + z.max(0.0);
+            let a = 1.0 / zp1;
+            let de_exp = (3.0 * (1.0 + cosmo.w0 + cosmo.wa) * zp1.ln()
+                - 3.0 * cosmo.wa * (1.0 - a))
+                .clamp(-40.0, 40.0);
+            (cosmo.omega_r * zp1.powi(4)
+                + cosmo.omega_m * zp1.powi(3)
+                + cosmo.omega_lambda * de_exp.exp())
+                .max(1.0e-12)
+                .sqrt()
+        };
+        let z_star = cosmo.z_star();
+        let u_max = (1.0 + z_star).ln();
+        let du = u_max / 400.0;
+        let mut ref_chi = 0.0;
+        for i in 0..=400usize {
+            let zp1 = (i as f64 * du).exp();
+            let w = if i == 0 || i == 400 { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+            ref_chi += w * (zp1 / ref_ez(zp1 - 1.0));
+        }
+        ref_chi *= (C_LIGHT_KMS / cosmo.h0) * (du / 3.0);
+        let opt_chi = cosmo.comoving_distance_mpc(z_star);
+        assert!(
+            ((opt_chi - ref_chi) / ref_chi).abs() <= 1.0e-12,
+            "comoving_distance_mpc parity drift: opt={opt_chi} ref={ref_chi}"
+        );
+
+        let a_max = 1.0 / (1.0 + z_star.max(1.0));
+        let da = a_max / 400.0;
+        let r_b0 = (3.0 * cosmo.omega_b_h2) / (4.0 * OMEGA_GAMMA_H2);
+        let omega_cb = cosmo.omega_b + cosmo.omega_c;
+        let mut ref_rs = (1.0 / 3.0_f64.sqrt()) / cosmo.omega_r.max(1.0e-12).sqrt();
+        for i in 1..=400usize {
+            let a = i as f64 * da;
+            let cs = 1.0 / (3.0 * (1.0 + r_b0 * a)).sqrt();
+            let a2e = (cosmo.omega_r + omega_cb * a).max(1.0e-12).sqrt();
+            let w = if i == 400 { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+            ref_rs += w * (cs / a2e);
+        }
+        ref_rs *= (C_LIGHT_KMS / cosmo.h0) * (da / 3.0);
+        let opt_rs = cosmo.sound_horizon_mpc(z_star);
+        assert!(
+            ((opt_rs - ref_rs) / ref_rs).abs() <= 1.0e-12,
+            "sound_horizon_mpc parity drift: opt={opt_rs} ref={ref_rs}"
+        );
+
+        // Reference CMB spectra at sample multipoles (ell = 2, 220, 1000)
+        let res = run_camb_class_toolkit(&req).expect("run_camb_class_toolkit");
+        assert!(!res.cmb.is_empty() && !res.matter_pk.is_empty());
+        let a_s = clean.ln10_10_as.exp() * 1.0e-10;
+        let ell_d = 1380.0
+            * (cosmo.omega_b_h2 / 0.02237).powf(0.24)
+            * (cosmo.omega_m_h2 / 0.1424).powf(0.11)
+            * (3.044 / clean.n_eff).powf(0.14);
+        let lens_amp = ((res.derived.sigma_8_z0 / 0.811).powi(2)
+            * (cosmo.omega_m / 0.315).powf(0.55))
+            .clamp(0.2, 3.0);
+        let l_peak = 45.0 * (cosmo.omega_m / 0.315).powf(0.25);
+        for &target_ell in &[2u32, 220u32, 1000u32] {
+            let sample = res.cmb.iter().find(|s| s.ell == target_ell).expect("ell present");
+            let ell = target_ell as f64;
+            let x_l = ell / l_peak;
+            let ref_phiphi = 1.32
+                * lens_amp
+                * (2.2 * x_l.powf(1.35))
+                / (1.0 + 1.2 * x_l.powf(2.35))
+                * (-(ell / 2200.0).powf(1.1)).exp();
+            assert!(
+                ((sample.d_phiphi_1e7 - ref_phiphi) / ref_phiphi.max(1.0e-30)).abs() <= 1.0e-12,
+                "d_phiphi parity drift at ell={target_ell}: opt={} ref={ref_phiphi}",
+                sample.d_phiphi_1e7
+            );
+            let ref_bb_lens = 0.122
+                * lens_amp
+                * (ell / 1000.0).powi(2)
+                / (1.0 + (ell / 950.0).powf(2.65))
+                * (-(ell / 2400.0).powf(1.4)).exp();
+            assert!(
+                ((sample.d_bb_lensing_uk2 - ref_bb_lens) / ref_bb_lens.max(1.0e-30)).abs()
+                    <= 1.0e-12,
+                "d_bb_lensing parity drift at ell={target_ell}: opt={} ref={ref_bb_lens}",
+                sample.d_bb_lensing_uk2
+            );
+            let _ = (a_s, ell_d);
+        }
     }
 }
