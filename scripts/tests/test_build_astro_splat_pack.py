@@ -161,6 +161,14 @@ def test_analytical_1d_sightline_matches_direct_3d_gaussian_pointwise() -> None:
         shifted.total_column_msun_per_kpc2, res.total_column_msun_per_kpc2, rel_tol=1e-14
     )
 
+    # Descending, duplicate, or non-finite sample grids are rejected
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=s_grid[::-1])
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=np.array([0.0, 1.0, 1.0]))
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.extract_analytical_1d_sightline([splat], origin, d_hat, s_kpc=np.array([0.0, float("nan")]))
+
 
 def test_analytical_1d_column_density_exact_2d_mass_conservation() -> None:
     """Verify iint N(x, y) dx dy == M_total for rotated anisotropic 3D Gaussians."""
@@ -322,9 +330,13 @@ def test_cgssplt1_crc32_corruption_and_format_rejection() -> None:
     with pytest.raises(bsp.SplatFormatError):
         bsp.read_splat_pack(raw[:-10])
 
-    # 5. Trailing bytes -> SplatFormatError
+    # 5. Trailing bytes -> SplatFormatError (both full read and full-prefix read)
     with pytest.raises(bsp.SplatFormatError):
         bsp.read_splat_pack(raw + b"\x00")
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.read_splat_pack_prefix(raw + b"\x00", len(splats))
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.read_splat_pack_prefix(raw + b"\x00", len(splats) + 5)
 
     # 6. Non-zero reserved byte in record (with recomputed payload CRC) -> SplatFormatError
     bad_res = bytearray(raw)

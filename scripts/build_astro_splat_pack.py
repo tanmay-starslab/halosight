@@ -792,6 +792,8 @@ def write_splat_pack_bytes(
     payload_bytes = bytes(payload)
     payload_crc32 = crc32_ieee(payload_bytes)
     bounding_radius_f32 = float(np.float32(bounding_radius_kpc))
+    if not math.isfinite(total_weight) or not math.isfinite(bounding_radius_f32):
+        raise SplatFormatError("Summary metadata overflowed to non-finite value")
 
     header_body = _HEADER_BODY_STRUCT.pack(
         SPLAT_PACK_MAGIC,
@@ -975,6 +977,9 @@ def read_splat_pack_prefix(
                 f"Truncated CGSSPLT1 prefix: requested {to_read} splats ({prefix_bytes} bytes), got {len(buf)} bytes"
             )
         if to_read == header.splat_count:
+            extra = stream.read(1)
+            if extra:
+                raise SplatFormatError("Trailing bytes detected after CGSSPLT1 payload")
             computed_crc = crc32_ieee(buf)
             if computed_crc != header.payload_crc32:
                 raise SplatCrcError(
@@ -1046,6 +1051,10 @@ def extract_analytical_1d_sightline(
         s_grid = np.asarray(s_kpc, dtype=np.float64)
         if s_grid.ndim != 1 or s_grid.size == 0:
             raise SplatFormatError("s_kpc must be a non-empty 1D array")
+        if not np.all(np.isfinite(s_grid)):
+            raise SplatFormatError("s_kpc must contain only finite values")
+        if s_grid.size >= 2 and not np.all(np.diff(s_grid) > 0.0):
+            raise SplatFormatError("s_kpc must be strictly increasing")
     else:
         if s_min_kpc is None or s_max_kpc is None:
             if len(splats) > 0:
@@ -1067,11 +1076,14 @@ def extract_analytical_1d_sightline(
         else:
             lo = float(s_min_kpc)
             hi = float(s_max_kpc)
-        if hi <= lo:
-            raise SplatFormatError("s_max_kpc must be strictly greater than s_min_kpc")
+        if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
+            raise SplatFormatError("s_min_kpc and s_max_kpc must be finite with s_max_kpc > s_min_kpc")
         if n_samples < 2:
             raise SplatFormatError("n_samples must be >= 2")
         s_grid = np.linspace(lo, hi, int(n_samples), dtype=np.float64)
+
+    if not math.isfinite(cutoff_sigma) or cutoff_sigma <= 0.0:
+        raise SplatFormatError("cutoff_sigma must be finite and strictly positive")
 
     n_pts = s_grid.size
     rho = np.zeros(n_pts, dtype=np.float64)
