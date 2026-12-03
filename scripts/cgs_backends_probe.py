@@ -53,6 +53,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install yt",
         upgrade_cmd="pip install --upgrade yt",
         mamba_cmd="mamba install -c conda-forge yt",
+        min_version="4.2.0",
+        supported_extensions=(".hdf5", ".h5", ".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="trident",
@@ -64,6 +66,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install trident",
         upgrade_cmd="pip install --upgrade trident",
         mamba_cmd="mamba install -c conda-forge trident",
+        min_version="1.2.0",
+        supported_extensions=(".hdf5", ".h5", ".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="linetools",
@@ -75,6 +79,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install linetools",
         upgrade_cmd="pip install --upgrade linetools",
         mamba_cmd="mamba install -c conda-forge linetools",
+        min_version="0.3.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="voigtfit",
@@ -87,6 +93,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade VoigtFit",
         mamba_cmd="mamba install -c conda-forge voigtfit",
         dist_names=("VoigtFit", "voigtfit"),
+        min_version="3.20.0",
+        supported_extensions=(".fits", ".dat", ".csv", ".hdf5"),
     ),
     BackendSpec(
         id="pyigm",
@@ -98,6 +106,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install pyigm",
         upgrade_cmd="pip install --upgrade pyigm",
         mamba_cmd="mamba install -c conda-forge pyigm",
+        min_version="1.1.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="rbcodes",
@@ -109,6 +119,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install rbcodes",
         upgrade_cmd="pip install --upgrade rbcodes",
         mamba_cmd="pip install rbcodes",
+        min_version="0.1.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="cloudy",
@@ -122,6 +134,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge cloudy",
         kind="binary",
         binary_names=("cloudy", "cloudy.exe"),
+        min_version="23.01",
+        supported_extensions=(".dat", ".csv", ".txt"),
     ),
     BackendSpec(
         id="vpfit",
@@ -135,6 +149,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge vpfit",
         kind="binary",
         binary_names=("vpfit", "vpfit12"),
+        min_version="12.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="msaexp",
@@ -146,6 +162,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install msaexp",
         upgrade_cmd="pip install --upgrade msaexp",
         mamba_cmd="pip install msaexp",
+        min_version="0.7.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="grizli",
@@ -157,6 +175,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install grizli",
         upgrade_cmd="pip install --upgrade grizli",
         mamba_cmd="mamba install -c conda-forge grizli",
+        min_version="1.9.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="rascas",
@@ -169,6 +189,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade rascas",
         mamba_cmd="pip install rascas",
         binary_names=("rascas",),
+        min_version="1.0.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     # --- Galaxy, ISM & Stars ---
     BackendSpec(
@@ -182,6 +204,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade PyNeb",
         mamba_cmd="mamba install -c conda-forge pyneb",
         dist_names=("PyNeb", "pyneb"),
+        min_version="1.1.18",
+        supported_extensions=(".dat", ".csv", ".fits"),
     ),
     BackendSpec(
         id="ppxf",
@@ -193,6 +217,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install ppxf",
         upgrade_cmd="pip install --upgrade ppxf",
         mamba_cmd="mamba install -c conda-forge ppxf",
+        min_version="9.0.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="prospector",
@@ -205,6 +231,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade astro-prospector",
         mamba_cmd="mamba install -c conda-forge astro-prospector",
         dist_names=("astro-prospector", "prospector"),
+        min_version="1.3.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="bagpipes",
@@ -216,6 +244,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install bagpipes",
         upgrade_cmd="pip install --upgrade bagpipes",
         mamba_cmd="mamba install -c conda-forge bagpipes",
+        min_version="1.0.0",
+        supported_extensions=(".fits", ".dat", ".csv", ".hdf5"),
     ),
     BackendSpec(
         id="cigale",
@@ -227,6 +257,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install pcigale",
         upgrade_cmd="pip install --upgrade pcigale",
         mamba_cmd="pip install pcigale",
+        min_version="2022.1",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="dsps",
@@ -238,6 +270,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install dsps",
         upgrade_cmd="pip install --upgrade dsps",
         mamba_cmd="mamba install -c conda-forge dsps",
+        min_version="0.3.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="galapy",
@@ -250,6 +284,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade galapy-fit",
         mamba_cmd="pip install galapy-fit",
         dist_names=("galapy-fit", "galapy"),
+        min_version="1.0.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="powderday",
@@ -261,6 +297,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install powderday",
         upgrade_cmd="pip install --upgrade powderday",
         mamba_cmd="pip install powderday",
+        min_version="0.2.0",
+        supported_extensions=(".hdf5", ".h5", ".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="skirt",
@@ -274,6 +312,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge skirt",
         kind="binary",
         binary_names=("skirt",),
+        min_version="9.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="radex",
@@ -286,6 +326,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade spectralradex",
         mamba_cmd="pip install spectralradex",
         binary_names=("radex",),
+        min_version="0.3.0",
+        supported_extensions=(".dat", ".csv", ".fits"),
     ),
     BackendSpec(
         id="galfit",
@@ -299,6 +341,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge galfit",
         kind="binary",
         binary_names=("galfit",),
+        min_version="3.0.5",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="eazy-sextractor",
@@ -311,6 +355,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade eazy sep",
         mamba_cmd="mamba install -c conda-forge eazy sep",
         dist_names=("eazy", "eazy-py"),
+        min_version="0.6.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="mesa",
@@ -322,6 +368,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install mesa_reader",
         upgrade_cmd="pip install --upgrade mesa_reader",
         mamba_cmd="pip install mesa_reader",
+        min_version="0.3.0",
+        supported_extensions=(".dat", ".csv", ".hdf5"),
     ),
     BackendSpec(
         id="phoebe",
@@ -333,6 +381,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install phoebe",
         upgrade_cmd="pip install --upgrade phoebe",
         mamba_cmd="mamba install -c conda-forge phoebe",
+        min_version="2.4.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="agama",
@@ -344,6 +394,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install agama",
         upgrade_cmd="pip install --upgrade agama",
         mamba_cmd="mamba install -c conda-forge agama",
+        min_version="1.0.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="galax",
@@ -355,6 +407,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install galax",
         upgrade_cmd="pip install --upgrade galax",
         mamba_cmd="pip install galax",
+        min_version="0.2.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="gala",
@@ -366,6 +420,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install gala",
         upgrade_cmd="pip install --upgrade gala",
         mamba_cmd="mamba install -c conda-forge gala",
+        min_version="1.8.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="galpy",
@@ -377,6 +433,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install galpy",
         upgrade_cmd="pip install --upgrade galpy",
         mamba_cmd="mamba install -c conda-forge galpy",
+        min_version="1.9.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     # --- High-Energy & Clusters ---
     BackendSpec(
@@ -391,6 +449,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge heasoft",
         kind="binary",
         binary_names=("xspec",),
+        min_version="12.13",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="lenstronomy",
@@ -402,6 +462,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install lenstronomy",
         upgrade_cmd="pip install --upgrade lenstronomy",
         mamba_cmd="mamba install -c conda-forge lenstronomy",
+        min_version="1.11.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="halox",
@@ -413,6 +475,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install halox",
         upgrade_cmd="pip install --upgrade halox",
         mamba_cmd="pip install halox",
+        min_version="0.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="pianistpy",
@@ -424,6 +488,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install pianistpy",
         upgrade_cmd="pip install --upgrade pianistpy",
         mamba_cmd="pip install pianistpy",
+        min_version="0.1.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     # --- Cosmology & Exoplanets ---
     BackendSpec(
@@ -436,6 +502,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install colossus",
         upgrade_cmd="pip install --upgrade colossus",
         mamba_cmd="mamba install -c conda-forge colossus",
+        min_version="1.3.0",
+        supported_extensions=(".dat", ".csv", ".hdf5"),
     ),
     BackendSpec(
         id="camb-class",
@@ -447,6 +515,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install camb classy",
         upgrade_cmd="pip install --upgrade camb classy",
         mamba_cmd="mamba install -c conda-forge camb classy",
+        min_version="1.5.0",
+        supported_extensions=(".dat", ".csv", ".hdf5"),
     ),
     BackendSpec(
         id="halotools",
@@ -458,6 +528,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install halotools",
         upgrade_cmd="pip install --upgrade halotools",
         mamba_cmd="mamba install -c conda-forge halotools",
+        min_version="0.8.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="rebound",
@@ -469,6 +541,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install rebound",
         upgrade_cmd="pip install --upgrade rebound",
         mamba_cmd="mamba install -c conda-forge rebound",
+        min_version="4.0.0",
+        supported_extensions=(".dat", ".csv", ".hdf5", ".h5"),
     ),
     BackendSpec(
         id="smart",
@@ -481,6 +555,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade smart-astro",
         mamba_cmd="pip install smart-astro",
         dist_names=("smart-astro", "smart"),
+        min_version="1.0.0",
+        supported_extensions=(".fits", ".dat", ".csv"),
     ),
     BackendSpec(
         id="thor",
@@ -493,6 +569,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade thor-orbit",
         mamba_cmd="pip install thor-orbit",
         dist_names=("thor-orbit", "thor"),
+        min_version="1.0.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     # --- Simulations & Data / Compute ---
     BackendSpec(
@@ -505,6 +583,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install h5py illustris_python",
         upgrade_cmd="pip install --upgrade h5py illustris_python",
         mamba_cmd="mamba install -c conda-forge h5py",
+        min_version="0.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="athena",
@@ -516,6 +596,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install athena-read",
         upgrade_cmd="pip install --upgrade athena-read",
         mamba_cmd="pip install athena-read",
+        min_version="0.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="enzo-grackle",
@@ -527,6 +609,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install pygrackle",
         upgrade_cmd="pip install --upgrade pygrackle",
         mamba_cmd="mamba install -c conda-forge grackle",
+        min_version="3.2.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="gizmo-fire",
@@ -538,6 +622,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install gizmo_analysis",
         upgrade_cmd="pip install --upgrade gizmo_analysis",
         mamba_cmd="pip install gizmo_analysis",
+        min_version="0.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="pynbody-tangos",
@@ -549,6 +635,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install pynbody tangos",
         upgrade_cmd="pip install --upgrade pynbody tangos",
         mamba_cmd="mamba install -c conda-forge pynbody tangos",
+        min_version="1.6.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="ramses",
@@ -560,6 +648,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install pymses",
         upgrade_cmd="pip install --upgrade pymses",
         mamba_cmd="mamba install -c conda-forge yt",
+        min_version="4.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="rockstar",
@@ -573,6 +663,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge rockstar",
         kind="binary",
         binary_names=("rockstar",),
+        min_version="0.99.9",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="swift",
@@ -584,6 +676,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install swiftsimio",
         upgrade_cmd="pip install --upgrade swiftsimio",
         mamba_cmd="mamba install -c conda-forge swiftsimio",
+        min_version="9.0.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="emcee",
@@ -595,6 +689,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install emcee",
         upgrade_cmd="pip install --upgrade emcee",
         mamba_cmd="mamba install -c conda-forge emcee",
+        min_version="3.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="dynesty",
@@ -606,6 +702,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install dynesty",
         upgrade_cmd="pip install --upgrade dynesty",
         mamba_cmd="mamba install -c conda-forge dynesty",
+        min_version="2.1.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     # --- Core Scientific Python ---
     BackendSpec(
@@ -618,6 +716,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install astropy",
         upgrade_cmd="pip install --upgrade astropy",
         mamba_cmd="mamba install -c conda-forge astropy",
+        min_version="5.0.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="scipy",
@@ -629,6 +729,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install scipy",
         upgrade_cmd="pip install --upgrade scipy",
         mamba_cmd="mamba install -c conda-forge scipy",
+        min_version="1.10.0",
+        supported_extensions=(".dat", ".csv", ".hdf5", ".h5", ".txt"),
     ),
 )
 

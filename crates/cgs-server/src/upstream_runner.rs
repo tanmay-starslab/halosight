@@ -144,29 +144,48 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
 ];
 
 /// Supported observational & simulation file extensions for `/api/upstream/browse`.
-pub const BROWSE_FILE_EXTENSIONS: &[&str] =
-    &["h5", "hdf5", "fits", "fit", "fts", "csv", "tsv", "dat", "txt"];
+pub const BROWSE_FILE_EXTENSIONS: &[&str] = &[
+    "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "txt",
+];
 
 /// Supported local scientific dataset & parameter file extensions for `POST /api/upstream/run`
 /// `dataset_path` when pointing to a regular file (directories such as Enzo/RAMSES/Gadget
 /// snapshots are always permitted once root-confined).
 pub const SUPPORTED_UPSTREAM_FILE_EXTENSIONS: &[&str] = &[
-    "h5", "hdf5", "fits", "fit", "fts", "csv", "tsv", "dat", "txt", "asc", "ascii", "in", "cfg",
-    "toml", "yaml", "yml", "ini", "param", "feedme", "json", "npz", "npy",
+    "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "txt", "asc", "ascii", "in",
+    "cfg", "toml", "yaml", "yml", "ini", "param", "feedme", "json", "npz", "npy",
 ];
 
+/// Recognizes extensionless Enzo parameter entrypoints (`DDxxxx` / `RDxxxx`).
+fn is_enzo_entrypoint_name(name: &str) -> bool {
+    name.len() >= 4
+        && (name.starts_with("DD") || name.starts_with("RD"))
+        && name[2..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// Recognizes FLASH HDF5 plot/checkpoint filenames (`*_hdf5_plt_cnt_*` / `*_hdf5_chk_*`).
+fn is_flash_dataset_name(lower_name: &str) -> bool {
+    lower_name.contains("_hdf5_plt_cnt_") || lower_name.contains("_hdf5_chk_")
+}
+
 /// Returns `true` if `path` is either a directory (e.g. Enzo/RAMSES/Gadget snapshot folder)
-/// or a regular file with a supported scientific dataset/parameter extension (including `.fits.gz`).
+/// or a regular file with a supported scientific dataset/parameter extension or yt simulation
+/// naming pattern (`.fits.gz`, `.athdf`, FLASH `_hdf5_plt_cnt_*`/`_hdf5_chk_*`, or Enzo
+/// `DDxxxx`/`RDxxxx` entrypoints).
 pub fn is_supported_upstream_dataset_file(path: &Path) -> bool {
     if path.is_dir() {
         return true;
     }
-    let lower_name = path
+    let raw_name = path
         .file_name()
         .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if lower_name.ends_with(".fits.gz") || lower_name.ends_with(".fit.gz") {
+    let lower_name = raw_name.to_ascii_lowercase();
+    if lower_name.ends_with(".fits.gz")
+        || lower_name.ends_with(".fit.gz")
+        || is_flash_dataset_name(&lower_name)
+        || is_enzo_entrypoint_name(raw_name)
+    {
         return true;
     }
     path.extension()
@@ -963,8 +982,8 @@ pub fn validate_upstream_kwargs_paths(
 
 fn classify_file_kind(ext: &str) -> &'static str {
     match ext {
-        "h5" | "hdf5" => "hdf5",
-        "fits" | "fit" | "fts" | "fits.gz" => "fits",
+        "h5" | "hdf5" | "athdf" | "flash" => "hdf5",
+        "fits" | "fit" | "fts" | "fits.gz" | "fit.gz" => "fits",
         "csv" | "tsv" | "dat" | "txt" => "table",
         _ => "file",
     }
@@ -1952,6 +1971,12 @@ pub fn browse_upstream_dir(
             let lower_name = name.to_ascii_lowercase();
             let matched_ext = if lower_name.ends_with(".fits.gz") {
                 "fits.gz"
+            } else if lower_name.ends_with(".fit.gz") {
+                "fit.gz"
+            } else if is_flash_dataset_name(&lower_name) {
+                "flash"
+            } else if is_enzo_entrypoint_name(name) {
+                "enzo"
             } else {
                 let Some(raw_ext) = canon.extension().and_then(|s| s.to_str()) else {
                     continue;
@@ -2772,25 +2797,47 @@ else:
         let tmp = make_test_dir("ds-ext-validation");
         let fits_gz = tmp.join("cos_spectrum.fits.gz");
         let hdf5_file = tmp.join("halo_snap.hdf5");
+        let athdf_file = tmp.join("blast.out1.00010.athdf");
+        let flash_plt = tmp.join("sedov_hdf5_plt_cnt_0000");
+        let flash_chk = tmp.join("sedov_hdf5_chk_0001");
         let dat_file = tmp.join("absorber.dat");
         let csv_file = tmp.join("catalog.csv");
         let bad_exe = tmp.join("payload.exe");
         let bad_sh = tmp.join("run.sh");
         let sim_dir = tmp.join("DD0042");
+        let enzo_entry = sim_dir.join("DD0042");
+        let enzo_rd_entry = tmp.join("RD0005");
         std::fs::create_dir_all(&sim_dir).unwrap();
-        for p in [&fits_gz, &hdf5_file, &dat_file, &csv_file, &bad_exe, &bad_sh] {
+        for p in [
+            &fits_gz,
+            &hdf5_file,
+            &athdf_file,
+            &flash_plt,
+            &flash_chk,
+            &dat_file,
+            &csv_file,
+            &bad_exe,
+            &bad_sh,
+            &enzo_entry,
+            &enzo_rd_entry,
+        ] {
             std::fs::write(p, b"test").unwrap();
         }
 
         assert!(is_supported_upstream_dataset_file(&fits_gz));
         assert!(is_supported_upstream_dataset_file(&hdf5_file));
+        assert!(is_supported_upstream_dataset_file(&athdf_file));
+        assert!(is_supported_upstream_dataset_file(&flash_plt));
+        assert!(is_supported_upstream_dataset_file(&flash_chk));
+        assert!(is_supported_upstream_dataset_file(&enzo_entry));
+        assert!(is_supported_upstream_dataset_file(&enzo_rd_entry));
         assert!(is_supported_upstream_dataset_file(&dat_file));
         assert!(is_supported_upstream_dataset_file(&csv_file));
         assert!(is_supported_upstream_dataset_file(&sim_dir));
         assert!(!is_supported_upstream_dataset_file(&bad_exe));
         assert!(!is_supported_upstream_dataset_file(&bad_sh));
 
-        // Browse includes .fits.gz with kind == "fits" and excludes .exe / .sh
+        // Browse includes .fits.gz, .athdf, FLASH, and Enzo entrypoints and excludes .exe / .sh
         let browse = browse_upstream_dir(Some(tmp.to_string_lossy().to_string()), Some(&tmp))
             .expect("browse should succeed");
         let gz_entry = browse
@@ -2799,6 +2846,25 @@ else:
             .find(|e| e.name == "cos_spectrum.fits.gz")
             .expect("should list .fits.gz");
         assert_eq!(gz_entry.kind, "fits");
+        assert_eq!(
+            browse
+                .entries
+                .iter()
+                .find(|e| e.name == "blast.out1.00010.athdf")
+                .expect("should list .athdf")
+                .kind,
+            "hdf5"
+        );
+        assert_eq!(
+            browse
+                .entries
+                .iter()
+                .find(|e| e.name == "sedov_hdf5_plt_cnt_0000")
+                .expect("should list FLASH plt_cnt")
+                .kind,
+            "hdf5"
+        );
+        assert!(browse.entries.iter().any(|e| e.name == "RD0005"));
         assert!(!browse.entries.iter().any(|e| e.name == "payload.exe"));
         assert!(!browse.entries.iter().any(|e| e.name == "run.sh"));
 

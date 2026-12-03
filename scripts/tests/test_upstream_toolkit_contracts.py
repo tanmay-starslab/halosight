@@ -185,6 +185,19 @@ def test_ui_toolkit_registry_declares_upstream_package_probe_version_and_extensi
             f"UI {ui_id} upstreamImportProbe={import_probe!r} not in probe import_names {probe_imports}"
         )
 
+        # Verify per-backend min_version & supported_extensions parity with cgs_backends_probe.py
+        primary_specs = [
+            s for s in matching_probe_specs if s.pip_package == pkg and s.import_name == import_probe
+        ]
+        assert len(primary_specs) == 1, f"Expected unique primary probe spec for {ui_id}, got {primary_specs}"
+        primary = primary_specs[0]
+        assert primary.min_version == min_ver, (
+            f"UI {ui_id} minUpstreamVersion={min_ver!r} != probe {primary.id} min_version={primary.min_version!r}"
+        )
+        assert list(primary.supported_extensions) == exts, (
+            f"UI {ui_id} supportedInputExtensions={exts!r} != probe {primary.id} supported_extensions={list(primary.supported_extensions)!r}"
+        )
+
         # Every Python-kind backend's import_name must be allowlisted in upstream_runner.rs
         if any(s.kind == "python" for s in matching_probe_specs):
             assert import_probe in rust_allowed, (
@@ -226,16 +239,18 @@ def test_provenance_metadata_contract_in_probe_and_runner(monkeypatch: pytest.Mo
 
 def test_upstream_runner_input_file_extension_validation_invariants() -> None:
     exts = set(_parse_rust_str_slice(UPSTREAM_RUNNER_RS, "SUPPORTED_UPSTREAM_FILE_EXTENSIONS"))
-    for required in ("fits", "hdf5", "h5", "dat", "csv"):
+    for required in ("fits", "hdf5", "h5", "athdf", "dat", "csv"):
         assert required in exts, f"Missing required scientific extension {required!r} in upstream_runner.rs"
 
     browse_exts = set(_parse_rust_str_slice(UPSTREAM_RUNNER_RS, "BROWSE_FILE_EXTENSIONS"))
-    for required in ("fits", "hdf5", "h5", "dat", "csv"):
+    for required in ("fits", "hdf5", "h5", "athdf", "dat", "csv"):
         assert required in browse_exts, f"Missing required browse extension {required!r} in upstream_runner.rs"
 
     runner_src = UPSTREAM_RUNNER_RS.read_text(encoding="utf-8")
     assert "is_supported_upstream_dataset_file(&canon)" in runner_src
     assert '".fits.gz"' in runner_src
+    assert "is_flash_dataset_name" in runner_src
+    assert "is_enzo_entrypoint_name" in runner_src
 
     # Verify all 4 specialized upstream APIs are wired in lib.rs
     lib_src = SERVER_LIB_RS.read_text(encoding="utf-8")

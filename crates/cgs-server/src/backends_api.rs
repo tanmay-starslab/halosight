@@ -316,11 +316,11 @@ impl BackendsState {
     /// Returns the persisted execution mode preference for a package or toolkit ID
     /// (defaults to `BackendExecutionMode::Auto` when unset).
     pub fn mode_for(&self, id: &str) -> BackendExecutionMode {
-        let normalized = id.trim().to_ascii_lowercase();
+        let key = canonical_mode_key(id);
         self.modes
             .read()
             .ok()
-            .and_then(|guard| guard.get(&normalized).copied())
+            .and_then(|guard| guard.get(&key).copied())
             .unwrap_or(BackendExecutionMode::Auto)
     }
 
@@ -337,6 +337,14 @@ impl BackendsState {
     }
 }
 
+fn canonical_mode_key(id: &str) -> String {
+    let normalized = id.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "yt-workbench" => "yt".to_string(),
+        _ => normalized,
+    }
+}
+
 fn load_persisted_modes(path: &Path) -> BTreeMap<String, BackendExecutionMode> {
     let Ok(bytes) = std::fs::read(path) else {
         return BTreeMap::new();
@@ -347,6 +355,7 @@ fn load_persisted_modes(path: &Path) -> BTreeMap<String, BackendExecutionMode> {
     cfg.modes
         .into_iter()
         .filter(|(k, v)| is_known_backend_id(k) && *v != BackendExecutionMode::Auto)
+        .map(|(k, v)| (canonical_mode_key(&k), v))
         .collect()
 }
 
@@ -496,6 +505,13 @@ fn apply_modes_overlay(
     for pkg in &mut response.packages {
         let resolved_mode = modes
             .get(&pkg.id)
+            .or_else(|| {
+                if pkg.id == "yt" {
+                    modes.get("yt-workbench")
+                } else {
+                    None
+                }
+            })
             .or_else(|| modes.get(&pkg.toolkit_id))
             .copied()
             .unwrap_or(BackendExecutionMode::Auto);
@@ -819,7 +835,7 @@ pub async fn backends_mode_handler(
                 )
                     .into_response();
             };
-            pending.push((id, mode));
+            pending.push((canonical_mode_key(&id), mode));
         }
     }
 
@@ -855,7 +871,7 @@ pub async fn backends_mode_handler(
             )
                 .into_response();
         };
-        pending.push((id, mode));
+        pending.push((canonical_mode_key(&id), mode));
     }
 
     if pending.is_empty() {
@@ -1296,5 +1312,43 @@ mod tests {
         let pyneb_prev = overlaid_preview.packages.iter().find(|p| p.id == "pyneb").unwrap();
         assert_eq!(pyneb_prev.effective_mode, "preview");
         assert_eq!(pyneb_prev.engine, "builtin_rust");
+
+        // Verify yt-workbench alias maps to the yt package in apply_modes_overlay
+        let mut yt_resp = overlaid_preview;
+        let yt_pkg = yt_resp.packages.iter_mut().find(|p| p.id == "yt").unwrap();
+        yt_pkg.installed = true;
+        let mut yt_wb_modes = BTreeMap::new();
+        yt_wb_modes.insert("yt-workbench".to_string(), BackendExecutionMode::Preview);
+        let yt_overlaid = apply_modes_overlay(yt_resp, &yt_wb_modes);
+        let yt_after = yt_overlaid.packages.iter().find(|p| p.id == "yt").unwrap();
+        assert_eq!(yt_after.mode, BackendExecutionMode::Preview);
+        assert_eq!(yt_after.effective_mode, "preview");
+        assert_eq!(yt_after.engine, "builtin_rust");
+    }
+
+    #[tokio::test]
+    async fn yt_workbench_mode_post_aliases_to_yt_package() {
+        let ui_dir = crate::test_temp::unique_test_dir("cgs_backends_ytwb_ui");
+        let cache_dir = crate::test_temp::unique_test_dir("cgs_backends_ytwb_cache");
+        let state = crate::AppState::new(ui_dir, cache_dir);
+        let app = crate::build_router(state.clone());
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"toolkit":"yt-workbench","mode":"preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.backends.mode_for("yt"), BackendExecutionMode::Preview);
+        assert_eq!(
+            state.backends.mode_for("yt-workbench"),
+            BackendExecutionMode::Preview
+        );
     }
 }
