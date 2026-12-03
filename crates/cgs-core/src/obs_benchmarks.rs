@@ -1016,8 +1016,8 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
 
 /// Split a CSV or TSV line respecting optional double quotes and escaped `""`.
 fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
+    let mut fields = Vec::with_capacity(8);
+    let mut cur = String::with_capacity(32);
     let mut in_quotes = false;
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1047,18 +1047,39 @@ fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
 }
 
 fn parse_limit_flag(raw: &str) -> Result<ObsLimitFlag, String> {
-    let clean = raw.trim().to_ascii_lowercase();
-    match clean.as_str() {
-        "" | "=" | "==" | "det" | "detection" | "0" => Ok(ObsLimitFlag::Detection),
-        "<" | "<=" | "ul" | "upper" | "upper_limit" | "upperlimit" | "-1" => {
-            Ok(ObsLimitFlag::UpperLimit)
-        }
-        ">" | ">=" | "ll" | "lower" | "lower_limit" | "lowerlimit" | "1" | "+1" => {
-            Ok(ObsLimitFlag::LowerLimit)
-        }
-        other => Err(format!(
-            "Unrecognized limit flag '{other}' (expected '=', '<', '>', 'ul', 'll', or 'det')"
-        )),
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "="
+        || trimmed == "=="
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("det")
+        || trimmed.eq_ignore_ascii_case("detection")
+    {
+        Ok(ObsLimitFlag::Detection)
+    } else if trimmed == "<"
+        || trimmed == "<="
+        || trimmed == "-1"
+        || trimmed.eq_ignore_ascii_case("ul")
+        || trimmed.eq_ignore_ascii_case("upper")
+        || trimmed.eq_ignore_ascii_case("upper_limit")
+        || trimmed.eq_ignore_ascii_case("upperlimit")
+    {
+        Ok(ObsLimitFlag::UpperLimit)
+    } else if trimmed == ">"
+        || trimmed == ">="
+        || trimmed == "1"
+        || trimmed == "+1"
+        || trimmed.eq_ignore_ascii_case("ll")
+        || trimmed.eq_ignore_ascii_case("lower")
+        || trimmed.eq_ignore_ascii_case("lower_limit")
+        || trimmed.eq_ignore_ascii_case("lowerlimit")
+    {
+        Ok(ObsLimitFlag::LowerLimit)
+    } else {
+        Err(format!(
+            "Unrecognized limit flag '{}' (expected '=', '<', '>', 'ul', 'll', or 'det')",
+            trimmed.to_ascii_lowercase()
+        ))
     }
 }
 
@@ -1543,15 +1564,35 @@ fn kolmogorov_survival(lambda: f64) -> f64 {
     let mut sum = 0.0_f64;
     let mut fac = 2.0_f64;
     let mut prev_term = 0.0_f64;
-    for k in 1..=100 {
-        let kf = k as f64;
-        let term = fac * (a2 * kf * kf).exp();
-        sum += term;
-        if term.abs() <= 1e-12 * prev_term.abs() || term.abs() <= 1e-14 {
-            break;
+    if lambda >= 0.1 {
+        // Exact multiplicative recurrence: exp(a2 * (k+1)^2) = exp(a2 * k^2) * exp(a2 * (2k+1))
+        // replaces up to 100 exp() calls with a single exp(a2) + multiplies.
+        let q = a2.exp();
+        let q2 = q * q;
+        let mut exp_k2 = q;
+        let mut step = q * q2;
+        for _k in 1..=100 {
+            let term = fac * exp_k2;
+            sum += term;
+            if term.abs() <= 1e-12 * prev_term.abs() || term.abs() <= 1e-14 {
+                break;
+            }
+            fac = -fac;
+            prev_term = term;
+            exp_k2 *= step;
+            step *= q2;
         }
-        fac = -fac;
-        prev_term = term;
+    } else {
+        for k in 1..=100 {
+            let kf = k as f64;
+            let term = fac * (a2 * kf * kf).exp();
+            sum += term;
+            if term.abs() <= 1e-12 * prev_term.abs() || term.abs() <= 1e-14 {
+                break;
+            }
+            fac = -fac;
+            prev_term = term;
+        }
     }
     sum.clamp(0.0, 1.0)
 }
@@ -1573,16 +1614,20 @@ fn median_slice(vals: &[f64]) -> f64 {
     if tmp.is_empty() {
         return 0.0;
     }
-    tmp.sort_by(|a, b| a.total_cmp(b));
+    tmp.sort_unstable_by(|a, b| a.total_cmp(b));
     median_sorted(&tmp)
 }
 
-/// Build a monotonic `(x, y_med)` curve from simulation `(sim_x, sim_y)` points for interpolation.
-/// Preserves exact points if `sim_x` is already strictly monotonic; otherwise aggregates duplicate
-/// or dense unordered scatter clouds into median bins.
-fn build_sim_curve(sim_x: &[f64], sim_y: &[f64], use_log_y: bool) -> Vec<(f64, f64)> {
+/// Build a monotonic `(x, y_med)` curve and clean `y` vector in a single pass over `(sim_x, sim_y)`,
+/// avoiding duplicate `log10()` calls and per-bin scratch allocations.
+fn build_sim_curve_and_clean_y(
+    sim_x: &[f64],
+    sim_y: &[f64],
+    use_log_y: bool,
+) -> (Vec<(f64, f64)>, Vec<f64>) {
     let n = sim_x.len().min(sim_y.len());
     let mut raw: Vec<(f64, f64)> = Vec::with_capacity(n);
+    let mut sim_y_clean: Vec<f64> = Vec::with_capacity(n);
     let mut strictly_inc = true;
     let mut prev_x = f64::NEG_INFINITY;
 
@@ -1605,13 +1650,14 @@ fn build_sim_curve(sim_x: &[f64], sim_y: &[f64], use_log_y: bool) -> Vec<(f64, f
         }
         prev_x = x;
         raw.push((x, y));
+        sim_y_clean.push(y);
     }
 
     if raw.is_empty() {
-        return Vec::new();
+        return (Vec::new(), sim_y_clean);
     }
     if strictly_inc {
-        return raw;
+        return (raw, sim_y_clean);
     }
 
     raw.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1620,32 +1666,44 @@ fn build_sim_curve(sim_x: &[f64], sim_y: &[f64], use_log_y: bool) -> Vec<(f64, f
     if raw.len() > 30 {
         let n_bins = 10usize.min(raw.len() / 3).max(4);
         let mut curve = Vec::with_capacity(n_bins);
+        let mut ys_buf: Vec<f64> = Vec::with_capacity(raw.len() / n_bins + 2);
         for b in 0..n_bins {
             let start = b * raw.len() / n_bins;
             let end = ((b + 1) * raw.len() / n_bins).max(start + 1).min(raw.len());
             let slice = &raw[start..end];
-            let xs: Vec<f64> = slice.iter().map(|p| p.0).collect();
-            let ys: Vec<f64> = slice.iter().map(|p| p.1).collect();
-            curve.push((median_slice(&xs), median_slice(&ys)));
+            // `raw` is already sorted by x, so median_x is O(1) without allocating or sorting.
+            let m = slice.len();
+            let med_x = if m % 2 == 1 {
+                slice[m / 2].0
+            } else {
+                0.5 * (slice[m / 2 - 1].0 + slice[m / 2].0)
+            };
+            ys_buf.clear();
+            ys_buf.extend(slice.iter().map(|p| p.1));
+            ys_buf.sort_unstable_by(|a, b| a.total_cmp(b));
+            curve.push((med_x, median_sorted(&ys_buf)));
         }
-        return curve;
+        return (curve, sim_y_clean);
     }
 
-    // Group near-identical x values by median y
+    // Group near-identical x values by median y, reusing a single scratch buffer.
     let mut grouped: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    let mut ys_buf: Vec<f64> = Vec::with_capacity(8);
     let mut i = 0;
     while i < raw.len() {
         let x0 = raw[i].0;
-        let mut ys = vec![raw[i].1];
+        ys_buf.clear();
+        ys_buf.push(raw[i].1);
         let mut j = i + 1;
         while j < raw.len() && (raw[j].0 - x0).abs() <= 1e-12 {
-            ys.push(raw[j].1);
+            ys_buf.push(raw[j].1);
             j += 1;
         }
-        grouped.push((x0, median_slice(&ys)));
+        ys_buf.sort_unstable_by(|a, b| a.total_cmp(b));
+        grouped.push((x0, median_sorted(&ys_buf)));
         i = j;
     }
-    grouped
+    (grouped, sim_y_clean)
 }
 
 /// Linearly interpolate `y(x)` on a sorted `(x, y)` curve, clamping cleanly at endpoints.
@@ -1698,29 +1756,15 @@ pub fn crossmatch_observations_with_meta(
     ion: Option<&str>,
     sub_sample: Option<&str>,
 ) -> CrossmatchResult {
-    let curve = build_sim_curve(sim_x, sim_y, use_log_y);
+    let (curve, sim_y_clean) = build_sim_curve_and_clean_y(sim_x, sim_y, use_log_y);
     let sim_x_domain = curve
         .first()
         .zip(curve.last())
         .map(|(first, last)| (first.0, last.0));
-    let sim_y_clean: Vec<f64> = sim_x
-        .iter()
-        .zip(sim_y.iter())
-        .filter_map(|(&x, &y)| {
-            if !x.is_finite() || !y.is_finite() {
-                return None;
-            }
-            if use_log_y {
-                if y > 0.0 { Some(y.log10()) } else { None }
-            } else {
-                Some(y)
-            }
-        })
-        .collect();
 
-    let mut obs_det_y: Vec<f64> = Vec::new();
-    let mut sim_det_y: Vec<f64> = Vec::new();
-    let mut offsets: Vec<f64> = Vec::new();
+    let mut obs_det_y: Vec<f64> = Vec::with_capacity(obs_points.len());
+    let mut sim_det_y: Vec<f64> = Vec::with_capacity(obs_points.len());
+    let mut offsets: Vec<f64> = Vec::with_capacity(obs_points.len());
     let mut chi2_total = 0.0_f64;
     let mut n_det = 0usize;
     let mut n_limits = 0usize;
@@ -2421,5 +2465,47 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_wave102b_obs_benchmarks_golden_parity() {
+        // 1. Verify Kolmogorov survival recurrence matches direct exp(-2 k^2 lambda^2) to <= 1e-12
+        for &lambda in &[0.02, 0.08, 0.1, 0.25, 0.5, 0.85, 1.25, 2.0, 3.5, 8.0] {
+            let got = kolmogorov_survival(lambda);
+            let a2 = -2.0 * lambda * lambda;
+            let mut sum = 0.0_f64;
+            let mut fac = 2.0_f64;
+            let mut prev = 0.0_f64;
+            for k in 1..=100 {
+                let kf = k as f64;
+                let term = fac * (a2 * kf * kf).exp();
+                sum += term;
+                if term.abs() <= 1e-12 * prev.abs() || term.abs() <= 1e-14 {
+                    break;
+                }
+                fac = -fac;
+                prev = term;
+            }
+            let expected = sum.clamp(0.0, 1.0);
+            let rel = (got - expected).abs() / expected.abs().max(1e-15);
+            assert!(
+                rel <= 1e-12,
+                "kolmogorov_survival parity mismatch at lambda={lambda}: got={got}, expected={expected}, rel={rel}"
+            );
+        }
+
+        // 2. Verify single-pass build_sim_curve_and_clean_y + crossmatch on dense unsorted cloud
+        let surveys = builtin_obs_surveys();
+        let cos_halos = surveys.iter().find(|s| s.id == "cos_halos").unwrap();
+        let pts = filter_survey_points(cos_halos, Some("OVI"), None);
+        let sim_x: Vec<f64> = (0..120).map(|i| 10.0 + ((i * 37) % 120) as f64 * 1.4).collect();
+        let sim_y: Vec<f64> = sim_x
+            .iter()
+            .map(|&r| 10.0_f64.powf(14.7 - 0.008 * r))
+            .collect();
+        let res = crossmatch_observations(&sim_x, &sim_y, &pts, true);
+        assert!(res.chi2_red.is_finite() && res.chi2_red >= 0.0);
+        assert!(res.ks_p.is_finite() && (0.0..=1.0).contains(&res.ks_p));
+        assert!(res.n_det > 0);
     }
 }

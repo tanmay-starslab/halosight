@@ -1,5 +1,6 @@
-//! Wave 96A HTTP Contract Tests for Progressive `.cgs-splat` Prefix-Streaming API
-//! (`GET /api/splats/status` and `GET /api/splats/prefix`).
+//! Wave 96A & Wave 102C HTTP Contract Tests for Progressive `.cgs-splat` Prefix-Streaming
+//! & Benchmark-Summary API (`GET /api/splats/status`, `GET /api/splats/prefix`,
+//! `GET /api/splats/benchmark-summary`).
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -8,7 +9,8 @@ use cgs_core::gaussian_splat::{
     AstroGaussianSplat, SplatPhase, SPLAT_PACK_HEADER_SIZE, SPLAT_PACK_MAGIC, SPLAT_RECORD_BYTES,
 };
 use cgs_server::splats_api::{
-    SplatsStatusResponse, HEADER_SPLAT_FRACTION, HEADER_SPLAT_RETURNED, HEADER_SPLAT_TOTAL,
+    LoadedSplatPackfilesSummary, SplatsBenchmarkSummaryResponse, SplatsStatusResponse,
+    HEADER_SPLAT_FRACTION, HEADER_SPLAT_RETURNED, HEADER_SPLAT_TOTAL,
 };
 use cgs_server::{build_router, AppState};
 use http_body_util::BodyExt;
@@ -91,7 +93,7 @@ async fn test_splats_status_unconfigured_missing_and_populated() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed.splat_dir, None);
+    assert!(!parsed.splat_dir_configured);
     assert!(!parsed.splat_dir_exists);
     assert!(!parsed.ready);
     assert_eq!(parsed.file_count, 0);
@@ -110,11 +112,13 @@ async fn test_splats_status_unconfigured_missing_and_populated() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        parsed.splat_dir.as_deref(),
-        Some(missing.to_string_lossy().as_ref())
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        !body_str.contains(missing.to_string_lossy().as_ref()),
+        "raw local filesystem path must NEVER be exposed in /api/splats/status JSON: {body_str}"
     );
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(parsed.splat_dir_configured);
     assert!(!parsed.splat_dir_exists);
     assert!(!parsed.ready);
 
@@ -434,5 +438,158 @@ async fn test_splats_prefix_bounded_concurrency_semaphore() {
             .get(HEADER_SPLAT_RETURNED)
             .and_then(|v| v.to_str().ok()),
         Some("3")
+    );
+}
+
+#[tokio::test]
+async fn test_f03_splats_status_semaphore_cache_and_no_path_leak() {
+    let tmp = TempDirGuard::new("splats-status-f03");
+    let splat_dir = tmp.path().join("secret-local-splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+    let bytes = write_splat_pack_to_bytes(&sample_splats(8)).unwrap();
+    std::fs::write(splat_dir.join("cached.cgs-splat"), &bytes).unwrap();
+
+    let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+        .with_splat_dir(splat_dir.clone())
+        .with_splats_stream_concurrency(1);
+    let sem = state.splats_stream_sem.clone();
+    let cache = state.splats_status_cache.clone();
+    let app = build_router(state);
+
+    // 1. Bounded concurrency: holding the only permit must block /api/splats/status.
+    let permit = sem.clone().acquire_owned().await.unwrap();
+    let app_for_task = app.clone();
+    let handle = tokio::spawn(async move {
+        app_for_task
+            .oneshot(
+                Request::builder()
+                    .uri("/api/splats/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!handle.is_finished(), "status handler should wait on bounded semaphore");
+    drop(permit);
+
+    let resp = handle.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        !body_str.contains("secret-local-splats") && !body_str.contains(splat_dir.to_string_lossy().as_ref()),
+        "raw local CGS_SPLAT_DIR path leaked in /api/splats/status JSON: {body_str}"
+    );
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(parsed.splat_dir_configured);
+    assert!(parsed.splat_dir_exists);
+    assert!(parsed.ready);
+    assert_eq!(parsed.file_count, 1);
+    assert_eq!(cache.len(), 1, "first status scan should populate metadata cache");
+
+    // 2. Second request hits the metadata cache without growing it.
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+    let parsed2: SplatsStatusResponse = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(parsed2, parsed);
+    assert_eq!(cache.len(), 1);
+}
+
+#[tokio::test]
+async fn test_splats_benchmark_summary_contract_and_cached_packfile_index() {
+    let tmp = TempDirGuard::new("splats-bench-summary");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let small_bytes = write_splat_pack_to_bytes(&sample_splats(12)).unwrap();
+    let large_bytes = write_splat_pack_to_bytes(&sample_splats(40)).unwrap();
+    std::fs::write(splat_dir.join("small.cgs-splat"), &small_bytes).unwrap();
+    std::fs::write(splat_dir.join("large.cgs-splat"), &large_bytes).unwrap();
+    std::fs::write(splat_dir.join("corrupt.cgs-splat"), b"not-a-valid-pack").unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir.clone()));
+
+    // 1. Before any /api/splats/status scan, benchmark-summary must NOT touch disk
+    //    on the request path, returning zero indexed packs with all contract metadata.
+    let resp_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/benchmark-summary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_before.status(), StatusCode::OK);
+    let body_before = resp_before.into_body().collect().await.unwrap().to_bytes();
+    let parsed_before: SplatsBenchmarkSummaryResponse =
+        serde_json::from_slice(&body_before).unwrap();
+    assert_eq!(parsed_before.format, "CGSSPLT1");
+    assert!(parsed_before.training_free);
+    assert_eq!(parsed_before.moment_conservation_orders, vec![0, 1, 2]);
+    assert_eq!(parsed_before.scientific_scope, "3d_2d_rendering_only");
+    assert!(parsed_before.spectroscopy_1d_native_only);
+    assert_eq!(
+        parsed_before.supported_backends,
+        vec![
+            "webgpu_compute_ewa".to_string(),
+            "webgl2_instanced_fallback".to_string(),
+        ]
+    );
+    assert_eq!(
+        parsed_before.loaded_packfiles,
+        LoadedSplatPackfilesSummary {
+            count: 0,
+            total_bytes: 0,
+            max_splats: 0,
+        }
+    );
+
+    // 2. Triggering /api/splats/status populates the in-memory packfile summary cache.
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+
+    // 3. Subsequent /api/splats/benchmark-summary reflects valid packs only (ignores corrupt).
+    let resp_after = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/benchmark-summary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_after.status(), StatusCode::OK);
+    let body_after = resp_after.into_body().collect().await.unwrap().to_bytes();
+    let parsed_after: SplatsBenchmarkSummaryResponse =
+        serde_json::from_slice(&body_after).unwrap();
+    assert_eq!(
+        parsed_after.loaded_packfiles,
+        LoadedSplatPackfilesSummary {
+            count: 2,
+            total_bytes: (small_bytes.len() + large_bytes.len()) as u64,
+            max_splats: 40,
+        }
     );
 }

@@ -1,3 +1,4 @@
+import '../styles/emcee-dynesty-toolkit-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
