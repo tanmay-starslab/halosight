@@ -1,4 +1,5 @@
 import type { MapRenderBody } from './mapRequest';
+import type { Volume2DDisplayMode } from './volume2dProjection';
 import type { FieldId, RayGeometry, ScaleId } from '../types';
 
 export type Map2DAxisId = 'xy' | 'xz' | 'yz';
@@ -200,6 +201,35 @@ export function mapStoreFieldTo2DField(field: FieldId): Map2DFieldId {
   }
 }
 
+/** Map a 2D Maps `Map2DFieldId` to the corresponding 3D volume cube `FieldId`, or `null` if unavailable as a 3D cube. */
+export function map2DFieldToVolumeField(field: Map2DFieldId): FieldId | null {
+  switch (field) {
+    case 'nH':
+    case 'HI':
+    case 'OVI':
+    case 'MgII':
+    case 'CIV':
+    case 'OVII':
+    case 'OVIII':
+    case 'T':
+    case 'Z':
+    case 'Pth':
+    case 'K':
+      return field;
+    default:
+      return null;
+  }
+}
+
+/** Resolve the physical display unit for a volume-derived 2D map given field and `yt` mode. */
+export function getVolume2DUnit(field: Map2DFieldId, mode: Volume2DDisplayMode): string {
+  const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
+  if (meta.extensive) {
+    return mode === 'column' ? 'log₁₀(cm⁻²)' : 'log₁₀(cm⁻³)';
+  }
+  return meta.unit;
+}
+
 export function isMap2DAxisId(raw: string): raw is Map2DAxisId {
   return raw === 'xy' || raw === 'xz' || raw === 'yz';
 }
@@ -372,7 +402,12 @@ export function projectRayTo2DMap(
   };
 }
 
-export type Map2DDataSource = 'live-backend' | 'backend-demo' | 'procedural-fallback' | 'local-fits';
+export type Map2DDataSource =
+  | 'volume-cube'
+  | 'live-backend'
+  | 'backend-demo'
+  | 'procedural-fallback'
+  | 'local-fits';
 
 export interface Live2DSyncSnapshot {
   syncWith3D: boolean;
