@@ -1,0 +1,450 @@
+/* HaloSight Documentation Portal — Zero-Dependency Search, TOC, Theme & Copy */
+(function () {
+  'use strict';
+
+  const THEME_KEY = 'halosight_docs_theme_v1';
+
+  // -------------------------------------------------------------------------
+  // 1. Theme Initialization & Toggle (honors ?theme=dark|light, localStorage, OS)
+  // -------------------------------------------------------------------------
+  const root = document.documentElement;
+  const themeBtn = document.getElementById('theme-toggle');
+  const themeLabel = document.getElementById('theme-toggle-label');
+
+  function resolveInitialTheme() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const qTheme = params.get('theme');
+      if (qTheme === 'light' || qTheme === 'dark') {
+        return qTheme;
+      }
+    } catch (_) {
+      // ignore URL parsing errors
+    }
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark') return saved;
+    } catch (_) {
+      // ignore storage errors
+    }
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+      return 'light';
+    }
+    return 'dark';
+  }
+
+  function applyTheme(theme, persist) {
+    root.setAttribute('data-theme', theme);
+    if (themeBtn) {
+      const next = theme === 'dark' ? 'light' : 'dark';
+      themeBtn.setAttribute('aria-label', `Switch to ${next} theme`);
+      themeBtn.setAttribute('data-theme-state', theme);
+    }
+    if (themeLabel) {
+      themeLabel.textContent = theme === 'dark' ? 'Light' : 'Dark';
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_KEY, theme);
+      } catch (_) {
+        // ignore
+      }
+    }
+  }
+
+  applyTheme(resolveInitialTheme(), false);
+
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      const current = root.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      applyTheme(current === 'dark' ? 'light' : 'dark', true);
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Mobile Sidebar Drawer
+  // -------------------------------------------------------------------------
+  const sidebar = document.getElementById('docs-sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  const menuBtn = document.getElementById('menu-toggle');
+
+  function setSidebarOpen(open) {
+    if (!sidebar || !backdrop) return;
+    sidebar.classList.toggle('is-open', open);
+    backdrop.classList.toggle('is-open', open);
+    if (menuBtn) menuBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  if (menuBtn) {
+    menuBtn.addEventListener('click', () => {
+      const isOpen = sidebar ? sidebar.classList.contains('is-open') : false;
+      setSidebarOpen(!isOpen);
+    });
+  }
+
+  if (backdrop) {
+    backdrop.addEventListener('click', () => setSidebarOpen(false));
+  }
+
+  document.querySelectorAll('a[href^="#"]').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      const href = link.getAttribute('href') || '';
+      const id = href.slice(1);
+      if (id && document.getElementById(id)) {
+        e.preventDefault();
+        setSidebarOpen(false);
+        jumpToTarget(id);
+      } else if (link.classList.contains('toc-link')) {
+        setSidebarOpen(false);
+      }
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 3. Copy-Code Buttons for every .code-block
+  // -------------------------------------------------------------------------
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  document.querySelectorAll('.code-block').forEach((block) => {
+    const pre = block.querySelector('pre');
+    if (!pre) return;
+    const lang = block.getAttribute('data-lang') || 'code';
+    const header = document.createElement('div');
+    header.className = 'code-block-header';
+
+    const label = document.createElement('span');
+    label.textContent = lang;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'copy-btn';
+    btn.textContent = 'Copy';
+    btn.setAttribute('aria-label', `Copy ${lang} snippet`);
+
+    btn.addEventListener('click', async () => {
+      const codeText = (pre.textContent || '').trim();
+      let copied = false;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(codeText);
+          copied = true;
+        } catch (_) {
+          copied = fallbackCopy(codeText);
+        }
+      } else {
+        copied = fallbackCopy(codeText);
+      }
+      if (copied) {
+        btn.textContent = 'Copied';
+        btn.classList.add('is-copied');
+        window.setTimeout(() => {
+          btn.textContent = 'Copy';
+          btn.classList.remove('is-copied');
+        }, 1600);
+      }
+    });
+
+    header.appendChild(label);
+    header.appendChild(btn);
+    block.insertBefore(header, pre);
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. Scroll-Spy for Sidebar TOC
+  // -------------------------------------------------------------------------
+  const tocLinks = Array.from(document.querySelectorAll('.toc-link'));
+  const observedTargets = tocLinks
+    .map((a) => {
+      const id = (a.getAttribute('href') || '').replace(/^#/, '');
+      const el = id ? document.getElementById(id) : null;
+      return el ? { id, el, link: a } : null;
+    })
+    .filter(Boolean);
+
+  function setActiveToc(id) {
+    tocLinks.forEach((a) => {
+      const match = a.getAttribute('href') === `#${id}`;
+      a.classList.toggle('is-active', match);
+      if (match) {
+        a.setAttribute('aria-current', 'location');
+      } else {
+        a.removeAttribute('aria-current');
+      }
+    });
+  }
+
+  if ('IntersectionObserver' in window && observedTargets.length > 0) {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible.length > 0 && visible[0].target.id) {
+          setActiveToc(visible[0].target.id);
+        }
+      },
+      { rootMargin: '-70px 0px -65% 0px', threshold: 0.01 },
+    );
+    observedTargets.forEach((t) => observer.observe(t.el));
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Instant Client-Side Full-Text Search
+  // -------------------------------------------------------------------------
+  const searchInput = document.getElementById('docs-search');
+  const resultsEl = document.getElementById('search-results');
+
+  function buildSearchIndex() {
+    const entries = [];
+    const sections = document.querySelectorAll('section.doc-section[id]');
+    sections.forEach((sec) => {
+      const secHeading = sec.querySelector('h2');
+      const secTitle = secHeading ? secHeading.textContent.trim() : sec.id;
+      const keywords = sec.getAttribute('data-keywords') || '';
+
+      // Index top-level section
+      const directText = Array.from(sec.children)
+        .filter((el) => el.tagName !== 'H3')
+        .map((el) => el.textContent || '')
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      entries.push({
+        id: sec.id,
+        title: secTitle,
+        section: secTitle,
+        keywords: keywords.toLowerCase(),
+        text: directText,
+        textLower: `${secTitle} ${keywords} ${directText}`.toLowerCase(),
+      });
+
+      // Index each subsection h3[id]
+      const subHeadings = Array.from(sec.querySelectorAll('h3[id]'));
+      subHeadings.forEach((h3) => {
+        const chunks = [];
+        let node = h3.nextElementSibling;
+        while (node && node.tagName !== 'H3' && node.tagName !== 'H2') {
+          chunks.push(node.textContent || '');
+          node = node.nextElementSibling;
+        }
+        const subTitle = h3.textContent.trim();
+        const subText = chunks.join(' ').replace(/\s+/g, ' ').trim();
+        entries.push({
+          id: h3.id,
+          title: subTitle,
+          section: secTitle,
+          keywords: keywords.toLowerCase(),
+          text: subText,
+          textLower: `${subTitle} ${secTitle} ${keywords} ${subText}`.toLowerCase(),
+        });
+      });
+    });
+    return entries;
+  }
+
+  const searchIndex = buildSearchIndex();
+  let selectedIdx = -1;
+  let currentMatches = [];
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function highlightTerms(text, terms) {
+    const unique = Array.from(new Set(terms.filter(Boolean))).sort((a, b) => b.length - a.length);
+    if (unique.length === 0) return escapeHtml(text);
+    const pattern = unique.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    const re = new RegExp(`(${pattern})`, 'ig');
+    return text
+      .split(re)
+      .map((part, idx) => (idx % 2 === 1 ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part)))
+      .join('');
+  }
+
+  function makeSnippet(text, terms) {
+    if (!text) return '';
+    const lower = text.toLowerCase();
+    let bestPos = -1;
+    for (const term of terms) {
+      const idx = lower.indexOf(term);
+      if (idx !== -1 && (bestPos === -1 || idx < bestPos)) {
+        bestPos = idx;
+      }
+    }
+    const start = bestPos > 48 ? bestPos - 48 : 0;
+    const raw = text.slice(start, start + 150).trim();
+    const prefix = start > 0 ? '...' : '';
+    const suffix = start + 150 < text.length ? '...' : '';
+    return highlightTerms(`${prefix}${raw}${suffix}`, terms);
+  }
+
+  function runSearch(rawQuery) {
+    if (!resultsEl) return;
+    const query = rawQuery.trim().toLowerCase();
+    if (!query) {
+      resultsEl.hidden = true;
+      resultsEl.innerHTML = '';
+      currentMatches = [];
+      selectedIdx = -1;
+      return;
+    }
+
+    const terms = query.split(/\s+/).filter(Boolean);
+    const scored = [];
+
+    for (const entry of searchIndex) {
+      const allMatch = terms.every((t) => entry.textLower.includes(t));
+      if (!allMatch) continue;
+      let score = 0;
+      const titleLower = entry.title.toLowerCase();
+      for (const t of terms) {
+        if (titleLower === t) score += 40;
+        else if (titleLower.includes(t)) score += 20;
+        if (entry.keywords.includes(t)) score += 10;
+        score += 2;
+      }
+      scored.push({ entry, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    currentMatches = scored.slice(0, 12).map((s) => s.entry);
+    selectedIdx = currentMatches.length > 0 ? 0 : -1;
+
+    if (currentMatches.length === 0) {
+      resultsEl.innerHTML =
+        '<div class="search-meta"><span>No matching documentation sections</span><span>Esc to close</span></div>';
+      resultsEl.hidden = false;
+      return;
+    }
+
+    const itemsHtml = currentMatches
+      .map((item, idx) => {
+        const selectedClass = idx === selectedIdx ? ' is-selected' : '';
+        return `
+          <button type="button" class="search-result-item${selectedClass}" data-target-id="${escapeHtml(item.id)}" data-idx="${idx}">
+            <div class="search-result-title">
+              <span>${highlightTerms(item.title, terms)}</span>
+              <span class="search-result-section">${escapeHtml(item.section)}</span>
+            </div>
+            <div class="search-result-snippet">${makeSnippet(item.text, terms)}</div>
+          </button>`;
+      })
+      .join('');
+
+    resultsEl.innerHTML = `
+      <div class="search-meta">
+        <span>${scored.length} result${scored.length === 1 ? '' : 's'}</span>
+        <span>Enter to jump | Esc to close</span>
+      </div>
+      ${itemsHtml}`;
+    resultsEl.hidden = false;
+
+    resultsEl.querySelectorAll('.search-result-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-target-id');
+        if (id) jumpToTarget(id);
+      });
+    });
+  }
+
+  function jumpToTarget(id) {
+    const target = document.getElementById(id);
+    if (!target) return;
+    if (resultsEl) resultsEl.hidden = true;
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}#${id}`,
+      );
+    }
+    target.classList.remove('section-flash');
+    void target.offsetWidth;
+    target.classList.add('section-flash');
+    setActiveToc(id);
+  }
+
+  if (searchInput) {
+    searchInput.addEventListener('input', () => runSearch(searchInput.value));
+    searchInput.addEventListener('focus', () => {
+      if (searchInput.value.trim()) runSearch(searchInput.value);
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        searchInput.value = '';
+        runSearch('');
+        searchInput.blur();
+        return;
+      }
+      if (!currentMatches.length) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx + 1) % currentMatches.length;
+        updateSelectedResult();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx - 1 + currentMatches.length) % currentMatches.length;
+        updateSelectedResult();
+      } else if (e.key === 'Enter' && selectedIdx >= 0) {
+        e.preventDefault();
+        jumpToTarget(currentMatches[selectedIdx].id);
+      }
+    });
+  }
+
+  function updateSelectedResult() {
+    if (!resultsEl) return;
+    resultsEl.querySelectorAll('.search-result-item').forEach((el, idx) => {
+      el.classList.toggle('is-selected', idx === selectedIdx);
+      if (idx === selectedIdx) {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  document.addEventListener('click', (e) => {
+    if (!resultsEl || resultsEl.hidden) return;
+    const wrap = document.querySelector('.search-wrap');
+    if (wrap && !wrap.contains(e.target)) {
+      resultsEl.hidden = true;
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable);
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (searchInput) {
+        searchInput.focus();
+        searchInput.select();
+      }
+    } else if (e.key === '/' && !typing) {
+      e.preventDefault();
+      if (searchInput) {
+        searchInput.focus();
+      }
+    }
+  });
+})();

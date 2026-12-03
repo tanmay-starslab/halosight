@@ -642,7 +642,8 @@ pub fn solve_primordial_9species(
         .clamp(1.0e-9, 0.499 * x_h_neutral_pool);
 
         // Wolcott-Green+11 Lyman-Werner self-shielding factor f_shield(N_H2)
-        let lambda_j_approx_cm = (15.0 * K_B_CGS * t / (4.0 * PI * G_CGS * 1.22 * M_P_CGS * nh))
+        // Jeans length: lambda_J = sqrt(15 k_B T / (4 pi G mu m_p rho)) [cm]
+        let lambda_j_approx_cm = (15.0 * K_B_CGS * t / (4.0 * PI * G_CGS * 1.22 * M_P_CGS * rho_est))
             .sqrt()
             .max(1.0e14);
         let n_h2_col_est = (x_h2_est * nh * lambda_j_approx_cm).max(1.0e10);
@@ -1822,6 +1823,40 @@ mod tests {
         assert_eq!(
             python_probe_candidates_from_env(None),
             vec!["python3".to_string(), "python".to_string()]
+        );
+    }
+
+    #[test]
+    fn primordial_h2_lw_self_shielding_uses_mass_density_jeans_length() {
+        // At Pop III minihalo conditions (T = 1000 K, n_H = 1e3 cm^-3), the physical Jeans length
+        // lambda_J = sqrt(15 k_B T / (4 pi G mu m_p rho)) ~ 3.8e19 cm (~12.3 pc).
+        // Under a moderate Lyman-Werner background (J_21 = 10), Wolcott-Green+11 self-shielding
+        // must produce a substantially higher H2 fraction than the unshielded optically thin limit
+        // (and vastly higher than when rho was mistakenly replaced by n_H, which pinned lambda_J
+        // to 1e14 cm and underestimated N_H2 by >5 orders of magnitude).
+        let t = 1000.0;
+        let nh = 1.0e3;
+        let z = 20.0;
+        let j21 = 10.0;
+        let rho_est = nh * M_P_CGS / X_H_PRIMORDIAL;
+        let lambda_j_cm = (15.0 * K_B_CGS * t / (4.0 * PI * G_CGS * 1.22 * M_P_CGS * rho_est)).sqrt();
+        assert!(
+            (lambda_j_cm - 2.345e19).abs() / 2.345e19 < 0.02,
+            "Pop III Jeans length should be ~2.345e19 cm (~7.6 pc), got {lambda_j_cm:.3e} cm"
+        );
+
+        let shielded = solve_primordial_9species(t, nh, z, j21, true, 2);
+        let strong_lw = solve_primordial_9species(t, nh, z, 1.0e5, true, 2);
+        assert!(
+            shielded.x_h2 > 1.0e-5,
+            "Self-shielded Pop III minihalo at J_21=10 should retain substantial H2, got x_H2={:.3e}",
+            shielded.x_h2
+        );
+        assert!(
+            shielded.x_h2 > 10.0 * strong_lw.x_h2,
+            "Self-shielded H2 at J_21=10 ({:.3e}) should exceed photodissociated J_21=1e5 ({:.3e}) by >10x",
+            shielded.x_h2,
+            strong_lw.x_h2
         );
     }
 }

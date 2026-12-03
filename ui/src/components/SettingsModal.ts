@@ -1093,20 +1093,20 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="icon style theme liquid crystal obsidian titanium tactile 3d enamel cloisonne spatial frosted satin vibrant">
+                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="icon style theme monochrome integrated hairline minimal liquid crystal obsidian titanium tactile 3d enamel cloisonne spatial frosted satin vibrant">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Icon Style</div>
-                    <div class="settings-row-sub">Switch material finish for workspace, rail, status bar, and studio icons.</div>
+                    <div class="settings-row-sub">Choose calm monochrome-integrated line icons (default) or expressive material finishes.</div>
                   </div>
                   <div class="settings-icon-style-grid" role="group" aria-label="HaloSight icon style">
                     ${ICON_STYLE_OPTIONS.map(
                       (opt) => `
                         <button
                           type="button"
-                          class="settings-icon-style-tile${opt.id === 'liquid-crystal' ? ' active' : ''}"
+                          class="settings-icon-style-tile${opt.id === 'monochrome-integrated' ? ' active' : ''}"
                           data-setting-seg="iconStyle"
                           data-value="${opt.id}"
-                          aria-pressed="${opt.id === 'liquid-crystal' ? 'true' : 'false'}"
+                          aria-pressed="${opt.id === 'monochrome-integrated' ? 'true' : 'false'}"
                         >
                           <span class="settings-icon-style-preview" data-icon-style="${opt.id}" aria-hidden="true">
                             ${renderShellGlassIcon('tab-3d', 22)}

@@ -462,6 +462,7 @@ pub struct AppState {
     pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
+    pub docs_dir: PathBuf,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
@@ -557,6 +558,7 @@ impl AppState {
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
+            docs_dir: default_docs_dir(),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -661,6 +663,11 @@ impl AppState {
 
     pub fn with_portals_dir(mut self, portals_dir: impl Into<PathBuf>) -> Self {
         self.portals_dir = portals_dir.into();
+        self
+    }
+
+    pub fn with_docs_dir(mut self, docs_dir: impl Into<PathBuf>) -> Self {
+        self.docs_dir = docs_dir.into();
         self
     }
 
@@ -1305,6 +1312,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let core_routes = Router::new()
         // Health, Chat, Telemetry, Performance & Cache Administration
         .route("/api/health", get(routes_system::health_handler))
+        .route("/docs", get(docs_index_no_slash_handler))
+        .route("/docs/", get(docs_index_handler))
+        .route("/docs/{*path}", get(docs_asset_handler))
         .route("/api/auth/embed-ticket", post(auth_embed_ticket_handler))
         .route("/auth/embed", get(auth_embed_redeem_handler))
         .route("/api/chat", post(chat::chat_post_handler))
@@ -2363,6 +2373,155 @@ impl Predicate for CgsCompressionPredicate {
     }
 }
 
+/// Default static documentation directory (`docs-site`), falling back to the workspace root
+/// when invoked from a crate subdirectory (e.g., `cargo test`).
+pub fn default_docs_dir() -> PathBuf {
+    let local = PathBuf::from("docs-site");
+    if local.is_dir() {
+        return local;
+    }
+    let workspace_docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("docs-site");
+    if workspace_docs.is_dir() {
+        return workspace_docs;
+    }
+    local
+}
+
+fn docs_content_type_for_path(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("txt") | Some("md") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn safe_join_docs_rel(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return None;
+    }
+    let mut joined = base.to_path_buf();
+    for component in std::path::Path::new(rel).components() {
+        match component {
+            std::path::Component::Normal(seg) => joined.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(joined)
+}
+
+async fn serve_docs_file(
+    docs_dir: &std::path::Path,
+    rel: &str,
+    inject_base_href: bool,
+) -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+
+    let Some(candidate) = safe_join_docs_rel(docs_dir, rel) else {
+        return (StatusCode::FORBIDDEN, "Forbidden documentation path").into_response();
+    };
+
+    let Ok(canonical_base) = tokio::fs::canonicalize(docs_dir).await else {
+        return (StatusCode::NOT_FOUND, "Documentation site not found").into_response();
+    };
+    let Ok(canonical_target) = tokio::fs::canonicalize(&candidate).await else {
+        return (StatusCode::NOT_FOUND, "Documentation asset not found").into_response();
+    };
+
+    if !canonical_target.starts_with(&canonical_base) {
+        return (StatusCode::FORBIDDEN, "Forbidden documentation path").into_response();
+    }
+
+    let final_target = if canonical_target.is_dir() {
+        let index_candidate = canonical_target.join("index.html");
+        match tokio::fs::canonicalize(&index_candidate).await {
+            Ok(idx) if idx.starts_with(&canonical_base) && idx.is_file() => idx,
+            _ => return (StatusCode::NOT_FOUND, "Documentation index not found").into_response(),
+        }
+    } else if canonical_target.is_file() {
+        canonical_target
+    } else {
+        return (StatusCode::NOT_FOUND, "Documentation asset not found").into_response();
+    };
+
+    let Ok(mut bytes) = tokio::fs::read(&final_target).await else {
+        return (StatusCode::NOT_FOUND, "Failed to read documentation asset").into_response();
+    };
+
+    let content_type = docs_content_type_for_path(&final_target);
+    if inject_base_href && content_type.starts_with("text/html") {
+        if let Ok(html) = String::from_utf8(bytes.clone()) {
+            if !html.contains("<base ") {
+                if let Some(pos) = html.find("<head>") {
+                    let insert_at = pos + "<head>".len();
+                    let mut rewritten = String::with_capacity(html.len() + 32);
+                    rewritten.push_str(&html[..insert_at]);
+                    rewritten.push_str("\n  <base href=\"/docs/\">");
+                    rewritten.push_str(&html[insert_at..]);
+                    bytes = rewritten.into_bytes();
+                }
+            }
+        }
+    }
+
+    let cache_control = if content_type.starts_with("text/html") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
+
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn docs_index_no_slash_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    serve_docs_file(&state.docs_dir, "index.html", true).await
+}
+
+async fn docs_index_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    serve_docs_file(&state.docs_dir, "index.html", false).await
+}
+
+async fn docs_asset_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return serve_docs_file(&state.docs_dir, "index.html", false).await;
+    }
+    serve_docs_file(&state.docs_dir, trimmed, false).await
+}
+
 /// Attach `Cache-Control` headers to `ui/dist` static assets served via `ServeDir`:
 /// - Vite content-hashed `/assets/*` bundles get `public, max-age=31536000, immutable`
 /// - `index.html`, `/`, and HTML fallbacks get `no-cache`
@@ -2628,7 +2787,9 @@ async fn auth_token_middleware(
     use axum::response::IntoResponse;
     // `/auth/embed` performs its own constant-time single-use ticket verification before minting
     // the `HttpOnly` `cgs_token` cookie, so browsers can redeem a ticket without already holding it.
-    if req.uri().path() == "/auth/embed" {
+    // Static documentation under `/docs` is public like the static UI bundle.
+    let req_path = req.uri().path();
+    if req_path == "/auth/embed" || req_path == "/docs" || req_path.starts_with("/docs/") {
         return next.run(req).await;
     }
     let query = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())

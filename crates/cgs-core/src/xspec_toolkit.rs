@@ -300,7 +300,7 @@ impl XspecPreset {
                 pl_gamma: 2.35,
                 pl_norm: 0.015,
                 diskbb_tin_kev: 1.15,
-                diskbb_norm: 0.08,
+                diskbb_norm: 25.0,
             },
             Self::ObscuredAgn => XspecModelParams {
                 nh_1e22: 3.2,
@@ -371,7 +371,7 @@ impl XspecModelParams {
             pl_gamma: finite_clamp(self.pl_gamma, d.pl_gamma, 0.5, 4.5),
             pl_norm: finite_clamp(self.pl_norm, d.pl_norm, 0.0, 10.0),
             diskbb_tin_kev: finite_clamp(self.diskbb_tin_kev, d.diskbb_tin_kev, 0.08, 5.0),
-            diskbb_norm: finite_clamp(self.diskbb_norm, d.diskbb_norm, 0.0, 100.0),
+            diskbb_norm: finite_clamp(self.diskbb_norm, d.diskbb_norm, 0.0, 1.0e5),
         }
     }
 }
@@ -681,16 +681,22 @@ struct DiskbbPrepared {
     nodes: [(f64, f64); DISKBB_N_QUAD],
 }
 
+/// Exact Mitsuda et al. (1984) / XSPEC `diskbb` photon-flux prefactor:
+/// `(16*pi/3) * (1 km / 10 kpc)^2 * (1 keV)^3 / (h^3 c^2) = 2.76802e-3 photons cm^-2 s^-1 keV^-1`
+/// for `norm = (R_in / km / D_10)^2 * cos(theta)`.
+const DISKBB_XSPEC_PREFACTOR: f64 = 2.768_02e-3;
+
 impl DiskbbPrepared {
     fn new(tin_kev: f64, norm: f64) -> Self {
-        if norm <= 0.0 || tin_kev <= 0.0 {
+        if !norm.is_finite() || !tin_kev.is_finite() || norm <= 0.0 || tin_kev <= 0.0 {
             return Self {
                 active: false,
                 norm_scale: 0.0,
                 nodes: [(0.0, 0.0); DISKBB_N_QUAD],
             };
         }
-        let t_min = (0.05 * tin_kev).max(0.01);
+        // Keep t_min strictly below tin_kev even for cool disks with tin_kev < 0.01 keV.
+        let t_min = (0.05 * tin_kev).max(1.0e-6).min(0.5 * tin_kev);
         let ln_min = t_min.ln();
         let ln_max = tin_kev.ln();
         let d_ln = (ln_max - ln_min) / (DISKBB_N_QUAD as f64);
@@ -706,7 +712,7 @@ impl DiskbbPrepared {
 
         Self {
             active: true,
-            norm_scale: norm * 0.85,
+            norm_scale: norm * DISKBB_XSPEC_PREFACTOR,
             nodes,
         }
     }
@@ -1145,7 +1151,7 @@ fn unpack_params(base: XspecModelParams, free: &[FreeParam], x: &[f64]) -> Xspec
             FreeParam::PlGamma => p.pl_gamma = v.clamp(0.5, 4.5),
             FreeParam::PlNorm => p.pl_norm = v.clamp(-18.0, 2.3).exp(),
             FreeParam::DiskTin => p.diskbb_tin_kev = v.clamp(-2.5, 1.6).exp(),
-            FreeParam::DiskNorm => p.diskbb_norm = v.clamp(-18.0, 4.6).exp(),
+            FreeParam::DiskNorm => p.diskbb_norm = v.clamp(-18.0, 11.5129).exp(),
         }
     }
     p.clamped()
@@ -1337,7 +1343,7 @@ pub fn format_xspec_xcm(
     }
     if params.diskbb_norm > 0.0 {
         lines.push(format!("{:.4}  0.01   0.08 0.08  5.0   5.0", params.diskbb_tin_kev));
-        lines.push(format!("{:.6e}  1e-3  0.0  0.0 100.0 100.0", params.diskbb_norm));
+        lines.push(format!("{:.6e}  1e-3  0.0  0.0 1.0e5 1.0e5", params.diskbb_norm));
     }
 
     lines.extend([
@@ -1986,6 +1992,32 @@ mod tests {
                     "RMF parity mismatch for {instrument:?} bin {i}: rel={rel}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_diskbb_matches_xspec_mitsuda84_normalization_and_cool_disk_positivity() {
+        // Mitsuda et al. (1984) / XSPEC diskbb convention:
+        // N(E) = (16*pi/3) * (1 km / 10 kpc)^2 * ((1 keV)^3 / (h^3 c^2)) * K
+        //        * integral_{T_out}^{T_in} (T/T_in)^(-11/3) (dT/T_in) * E^2 / (exp(E/kT) - 1)
+        // Prefactor = 2.76802e-3 photons cm^-2 s^-1 keV^-1.
+        // At E = 1 keV, T_in = 1 keV, K = 1.0, substituting x = 1/T gives
+        // integral_1^20 x^(5/3) / (exp(x) - 1) dx ~ 1.498, so
+        // N(1 keV) = 2.76802e-3 * 1.498 ~ 4.146e-3 photons cm^-2 s^-1 keV^-1.
+        let flux_1kev = diskbb_photon_flux(1.0, 1.0, 1.0);
+        assert!(
+            (flux_1kev - 4.146e-3).abs() / 4.146e-3 < 0.01,
+            "XSPEC diskbb N(1 keV, Tin=1 keV, K=1) should be ~4.146e-3 ph cm^-2 s^-1 keV^-1, got {flux_1kev:.4e}"
+        );
+
+        // Cool disks with 0 < T_in < 0.01 keV (< 10 eV) must return strictly non-negative flux
+        // (regression test for t_min = (0.05 * tin).max(0.01) inverting integration bounds).
+        for &tin in &[1.0e-4, 1.0e-3, 5.0e-3, 9.9e-3] {
+            let f = diskbb_photon_flux(tin, tin, 10.0);
+            assert!(
+                f.is_finite() && f > 0.0,
+                "Cool disk (T_in={tin} keV) must yield finite positive flux at E=T_in, got {f}"
+            );
         }
     }
 }

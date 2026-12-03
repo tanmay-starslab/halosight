@@ -54,10 +54,10 @@ function ensureWorkspaceBarStyles(): void {
       align-items: center;
       gap: 2px;
       padding: 2px;
-      border-radius: var(--radius-control, 9px);
-      background: var(--bg-canvas);
-      border: 1px solid var(--border-hairline);
-      box-shadow: var(--specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.09));
+      border-radius: var(--radius-control, 8px);
+      background: transparent;
+      border: 1px solid transparent;
+      box-shadow: none;
     }
     .cgs-ws-tab-indicator {
       position: absolute;
@@ -66,13 +66,13 @@ function ensureWorkspaceBarStyles(): void {
       left: 0;
       border-radius: 7px;
       background: var(--bg-surface-2);
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), var(--specular-top, inset 0 1px 0 rgba(255, 255, 255, 0.09));
+      box-shadow: none;
       pointer-events: none;
       z-index: 0;
       opacity: 0;
       transition:
-        transform 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
-        width 220ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+        transform 200ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+        width 200ms var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
         opacity 140ms ease;
     }
     [data-theme='light'] .cgs-ws-tab-indicator {
@@ -400,10 +400,8 @@ function ensureWorkspaceBarStyles(): void {
 
 export function resolveEffectiveWorkspaceTab(
   active: WorkspaceId,
-  layoutMode: StudioState['layoutMode'],
+  _layoutMode?: StudioState['layoutMode'],
 ): WorkspaceId {
-  if (active === 'cgm' && layoutMode === 'spectra') return 'spectra';
-  if (active === 'spectra' && layoutMode !== 'spectra') return 'cgm';
   return active;
 }
 
@@ -418,7 +416,6 @@ export class WorkspaceBar {
   private readonly actions: WorkspaceBarActions;
   private unsubWs: (() => void) | null = null;
   private unsubPeers: (() => void) | null = null;
-  private unsubStore: (() => void) | null = null;
   private unbindRoving: (() => void) | null = null;
 
   constructor(actions: WorkspaceBarActions) {
@@ -428,11 +425,10 @@ export class WorkspaceBar {
     this.el.className = 'cgs-ws-nav';
     this.el.setAttribute('data-workspace-bar', 'true');
     this.render();
-    this.syncActive(workspaceRouter.getActive(), store.get().layoutMode);
+    this.syncActive(workspaceRouter.getActive());
     this.syncPeers(workspaceRouter.getPeerCount());
 
-    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws, store.get().layoutMode));
-    this.unsubStore = store.subscribe((st) => this.syncActive(workspaceRouter.getActive(), st.layoutMode));
+    this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws));
     this.unsubPeers = workspaceRouter.onPeerCountChange((count) => this.syncPeers(count));
   }
 
@@ -503,11 +499,8 @@ export class WorkspaceBar {
     });
   }
 
-  private syncActive(
-    active: WorkspaceId,
-    layoutMode: StudioState['layoutMode'] = store.get().layoutMode,
-  ): void {
-    const effective = resolveEffectiveWorkspaceTab(active, layoutMode);
+  private syncActive(active: WorkspaceId): void {
+    const effective = resolveEffectiveWorkspaceTab(active);
     const activeBtn = this.tabEls.get(effective) ?? null;
     syncRovingTablistState(Array.from(this.tabEls.values()), (tab) => tab === activeBtn);
     this.positionIndicator(activeBtn);
@@ -538,7 +531,6 @@ export class WorkspaceBar {
 
   destroy(): void {
     this.unsubWs?.();
-    this.unsubStore?.();
     this.unsubPeers?.();
     this.unbindRoving?.();
   }

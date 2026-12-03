@@ -17,6 +17,7 @@ const NON_LAB_PALETTE_OPENERS = new Set([
   'onOpenSettings',
   'onOpenShortcuts',
   'onOpenLabsHub',
+  'onOpenDocs',
 ]);
 
 describe('LabsHubModal catalog completeness and invariants', () => {
