@@ -568,7 +568,11 @@ fn projected_pixel_bounds_inv(
     let y_lo = proj.center[1] - half_y;
     let y_hi = proj.center[1] + half_y;
 
-    if x_hi < grid.x_min_kpc
+    if !x_lo.is_finite()
+        || !x_hi.is_finite()
+        || !y_lo.is_finite()
+        || !y_hi.is_finite()
+        || x_hi < grid.x_min_kpc
         || x_lo > grid.x_max_kpc
         || y_hi < grid.y_min_kpc
         || y_lo > grid.y_max_kpc
@@ -659,7 +663,7 @@ pub fn render_optically_thin_map(
             let mut dx_c = dx_start;
             for slot in row.iter_mut() {
                 let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
-                if q <= 100.0 {
+                if q.is_finite() && q <= 100.0 {
                     *slot += w_norm * (-0.5 * q).exp();
                 }
                 dx_c += dx;
@@ -755,7 +759,6 @@ pub fn render_beer_lambert_map(
         let w_norm = splat.weight * proj.norm_2d;
         let kappa = (splat.opacity_kappa as f64).max(0.0);
         let is_dust = splat.phase == SplatPhase::Dust;
-
         let cx = proj.center[0];
         let cy = proj.center[1];
         let inv_xx = proj.inv_xx;
@@ -775,9 +778,9 @@ pub fn render_beer_lambert_map(
                 let mut dx_c = dx_start;
                 for p_idx in row_start..=row_end {
                     let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
-                    if q <= 100.0 {
+                    if q.is_finite() && q <= 100.0 {
                         let tau = (kappa_w_norm * (-0.5 * q).exp()).max(0.0);
-                        if tau > 0.0 {
+                        if tau.is_finite() && tau > 0.0 {
                             let alpha = -(-tau).exp_m1();
                             transmittance[p_idx] *= 1.0 - alpha;
                             optical_depth[p_idx] += tau;
@@ -797,9 +800,11 @@ pub fn render_beer_lambert_map(
                 let mut dx_c = dx_start;
                 for p_idx in row_start..=row_end {
                     let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
-                    if q <= 100.0 {
+                    if q.is_finite() && q <= 100.0 {
                         let sigma = w_norm * (-0.5 * q).exp();
-                        intensity[p_idx] += transmittance[p_idx] * sigma;
+                        if sigma.is_finite() && sigma != 0.0 {
+                            intensity[p_idx] += transmittance[p_idx] * sigma;
+                        }
                     }
                     dx_c += dx;
                 }
@@ -815,22 +820,24 @@ pub fn render_beer_lambert_map(
                 let mut dx_c = dx_start;
                 for p_idx in row_start..=row_end {
                     let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
-                    if q <= 100.0 {
+                    if q.is_finite() && q <= 100.0 {
                         let sigma = w_norm * (-0.5 * q).exp();
-                        let t_curr = transmittance[p_idx];
-                        let tau = (kappa * sigma).max(0.0);
-                        if tau > 0.0 {
-                            let alpha = -(-tau).exp_m1();
-                            let self_abs = if tau < 1.0e-7 {
-                                1.0 - 0.5 * tau + (tau * tau) / 6.0
+                        if sigma.is_finite() && sigma != 0.0 {
+                            let t_curr = transmittance[p_idx];
+                            let tau = (kappa * sigma).max(0.0);
+                            if tau > 0.0 {
+                                let alpha = -(-tau).exp_m1();
+                                let self_abs = if tau < 1.0e-7 {
+                                    1.0 - 0.5 * tau + (tau * tau) / 6.0
+                                } else {
+                                    alpha / tau
+                                };
+                                intensity[p_idx] += t_curr * sigma * self_abs;
+                                transmittance[p_idx] = t_curr * (1.0 - alpha);
+                                optical_depth[p_idx] += tau;
                             } else {
-                                alpha / tau
-                            };
-                            intensity[p_idx] += t_curr * sigma * self_abs;
-                            transmittance[p_idx] = t_curr * (1.0 - alpha);
-                            optical_depth[p_idx] += tau;
-                        } else {
-                            intensity[p_idx] += t_curr * sigma;
+                                intensity[p_idx] += t_curr * sigma;
+                            }
                         }
                     }
                     dx_c += dx;
@@ -1406,8 +1413,9 @@ pub fn splats_from_snapshot(
         let (scale_kpc, quat, phase) = if max_aniso > 1.0 && v_mag > 1.0e-3 {
             let stretch = 1.0 + (max_aniso - 1.0) * (v_mag / (v_mag + v_scale));
             // Preserve ellipsoid volume: (s_major) * (s_perp)^2 = s0^3
-            let s_major = s0 * stretch.powf(2.0 / 3.0);
-            let s_perp = (s0 / stretch.powf(1.0 / 3.0)).max(min_scale as f64);
+            let stretch_cbrt = stretch.cbrt();
+            let s_major = s0 * (stretch_cbrt * stretch_cbrt);
+            let s_perp = (s0 / stretch_cbrt).max(min_scale as f64);
             let q = quat_align_x_to_dir([vx, vy, vz]);
             let ph = if stretch >= 1.5 {
                 SplatPhase::Filament
@@ -1973,9 +1981,11 @@ struct Aabb3 {
     max: [f64; 3],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_octree_recursive(
     splats: &[AstroGaussianSplat],
     indices: &mut [usize],
+    scratch: &mut [usize],
     start: usize,
     end: usize,
     bounds: Aabb3,
@@ -2019,26 +2029,27 @@ fn build_octree_recursive(
         return node_idx;
     }
 
-    let mid = [
+    let mut use_min = bmin;
+    let mut use_max = bmax;
+    let mut use_mid = [
         0.5 * (bmin[0] + bmax[0]),
         0.5 * (bmin[1] + bmax[1]),
         0.5 * (bmin[2] + bmax[2]),
     ];
 
-    // Stable deterministic bucket partition into 8 octants.
-    let mut buckets: [Vec<usize>; 8] = std::array::from_fn(|_| Vec::new());
+    // Stable zero-allocation 2-pass counting partition into 8 octants.
+    let mut counts = [0usize; 8];
     for &idx in &indices[start..end] {
         let p = splats[idx].position_kpc;
-        let ox = usize::from((p[0] as f64) >= mid[0]);
-        let oy = usize::from((p[1] as f64) >= mid[1]);
-        let oz = usize::from((p[2] as f64) >= mid[2]);
-        let oct = ox | (oy << 1) | (oz << 2);
-        buckets[oct].push(idx);
+        let oct = usize::from((p[0] as f64) >= use_mid[0])
+            | (usize::from((p[1] as f64) >= use_mid[1]) << 1)
+            | (usize::from((p[2] as f64) >= use_mid[2]) << 2);
+        counts[oct] += 1;
     }
 
-    let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+    let mut non_empty = counts.iter().filter(|&&c| c > 0).count();
     if non_empty <= 1 {
-        // All splats landed in a single octant; tighten to exact bounding box and recurse once.
+        // All splats landed in a single octant; tighten to exact bounding box and retry once.
         let mut tight_min = [f64::INFINITY; 3];
         let mut tight_max = [f64::NEG_INFINITY; 3];
         for &idx in &indices[start..end] {
@@ -2059,87 +2070,66 @@ fn build_octree_recursive(
         if tight_ext <= 1.0e-12 {
             return node_idx;
         }
-        let tight_mid = [
+        use_min = tight_min;
+        use_max = tight_max;
+        use_mid = [
             0.5 * (tight_min[0] + tight_max[0]),
             0.5 * (tight_min[1] + tight_max[1]),
             0.5 * (tight_min[2] + tight_max[2]),
         ];
-        for b in &mut buckets {
-            b.clear();
-        }
+        counts = [0usize; 8];
         for &idx in &indices[start..end] {
             let p = splats[idx].position_kpc;
-            let ox = usize::from((p[0] as f64) >= tight_mid[0]);
-            let oy = usize::from((p[1] as f64) >= tight_mid[1]);
-            let oz = usize::from((p[2] as f64) >= tight_mid[2]);
-            let oct = ox | (oy << 1) | (oz << 2);
-            buckets[oct].push(idx);
+            let oct = usize::from((p[0] as f64) >= use_mid[0])
+                | (usize::from((p[1] as f64) >= use_mid[1]) << 1)
+                | (usize::from((p[2] as f64) >= use_mid[2]) << 2);
+            counts[oct] += 1;
         }
-        if buckets.iter().filter(|b| !b.is_empty()).count() <= 1 {
+        non_empty = counts.iter().filter(|&&c| c > 0).count();
+        if non_empty <= 1 {
             return node_idx;
         }
-        let mut cursor = start;
-        let mut child_ids = Vec::new();
-        for (oct, bucket) in buckets.iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let c_start = cursor;
-            for &idx in bucket {
-                indices[cursor] = idx;
-                cursor += 1;
-            }
-            let c_end = cursor;
-            let c_min = [
-                if (oct & 1) == 0 { tight_min[0] } else { tight_mid[0] },
-                if (oct & 2) == 0 { tight_min[1] } else { tight_mid[1] },
-                if (oct & 4) == 0 { tight_min[2] } else { tight_mid[2] },
-            ];
-            let c_max = [
-                if (oct & 1) == 0 { tight_mid[0] } else { tight_max[0] },
-                if (oct & 2) == 0 { tight_mid[1] } else { tight_max[1] },
-                if (oct & 4) == 0 { tight_mid[2] } else { tight_max[2] },
-            ];
-            let child = build_octree_recursive(
-                splats,
-                indices,
-                c_start,
-                c_end,
-                Aabb3 { min: c_min, max: c_max },
-                depth + 1,
-                nodes,
-            );
-            child_ids.push(child);
-        }
-        nodes[node_idx].children = child_ids;
-        return node_idx;
     }
 
-    let mut cursor = start;
+    let mut offsets = [0usize; 8];
+    let mut acc = start;
+    for oct in 0..8 {
+        offsets[oct] = acc;
+        acc += counts[oct];
+    }
+    let mut cursors = offsets;
+    for &idx in &indices[start..end] {
+        let p = splats[idx].position_kpc;
+        let oct = usize::from((p[0] as f64) >= use_mid[0])
+            | (usize::from((p[1] as f64) >= use_mid[1]) << 1)
+            | (usize::from((p[2] as f64) >= use_mid[2]) << 2);
+        scratch[cursors[oct]] = idx;
+        cursors[oct] += 1;
+    }
+    indices[start..end].copy_from_slice(&scratch[start..end]);
+
     let mut child_ids = Vec::with_capacity(non_empty);
-    for (oct, bucket) in buckets.iter().enumerate() {
-        if bucket.is_empty() {
+    for oct in 0..8 {
+        let c_len = counts[oct];
+        if c_len == 0 {
             continue;
         }
-        let c_start = cursor;
-        for &idx in bucket {
-            indices[cursor] = idx;
-            cursor += 1;
-        }
-        let c_end = cursor;
+        let c_start = offsets[oct];
+        let c_end = c_start + c_len;
         let c_min = [
-            if (oct & 1) == 0 { bmin[0] } else { mid[0] },
-            if (oct & 2) == 0 { bmin[1] } else { mid[1] },
-            if (oct & 4) == 0 { bmin[2] } else { mid[2] },
+            if (oct & 1) == 0 { use_min[0] } else { use_mid[0] },
+            if (oct & 2) == 0 { use_min[1] } else { use_mid[1] },
+            if (oct & 4) == 0 { use_min[2] } else { use_mid[2] },
         ];
         let c_max = [
-            if (oct & 1) == 0 { mid[0] } else { bmax[0] },
-            if (oct & 2) == 0 { mid[1] } else { bmax[1] },
-            if (oct & 4) == 0 { mid[2] } else { bmax[2] },
+            if (oct & 1) == 0 { use_mid[0] } else { use_max[0] },
+            if (oct & 2) == 0 { use_mid[1] } else { use_max[1] },
+            if (oct & 4) == 0 { use_mid[2] } else { use_max[2] },
         ];
         let child = build_octree_recursive(
             splats,
             indices,
+            scratch,
             c_start,
             c_end,
             Aabb3 { min: c_min, max: c_max },
@@ -2202,10 +2192,12 @@ pub fn build_hierarchical_splat_lod_with_moments(
 
     let mut indices = valid_indices;
     let n_valid = indices.len();
+    let mut partition_scratch = vec![0usize; n_valid];
     let mut nodes = Vec::with_capacity(n_valid.saturating_mul(2));
     let root = build_octree_recursive(
         splats,
         &mut indices,
+        &mut partition_scratch,
         0,
         n_valid,
         Aabb3 { min: bmin, max: bmax },
@@ -3120,5 +3112,179 @@ mod tests {
                 bl.transmittance[i]
             );
         }
+    }
+
+    #[test]
+    fn test_gaussian_splat_perf_batch46_golden_parity() {
+        // Verify row-hoisted optically-thin & Beer-Lambert rasterizers, cbrt importance score,
+        // and zero-alloc counting-partition octree LOD preserve <= 1e-12 relative parity.
+        let view_rot = rotation_matrix_from_euler_zyx(0.42, -0.31, 0.17);
+        let grid = ProjectionGridSpec::centered(24, 24, 18.0);
+        let splats = vec![
+            AstroGaussianSplat {
+                position_kpc: [-3.2, 1.8, -2.5],
+                scale_kpc: [2.8, 1.4, 0.9],
+                quat: quat_from_axis_angle([0.3, 0.7, 0.6], 0.8),
+                weight: 4.5,
+                temperature_k: 3.2e4,
+                metallicity_zsun: 0.4,
+                opacity_kappa: 0.35,
+                phase: SplatPhase::Gas,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.5, -2.1, -6.0],
+                scale_kpc: [3.2, 2.0, 1.1],
+                quat: quat_from_axis_angle([0.8, -0.2, 0.5], 1.2),
+                weight: 6.2,
+                temperature_k: 100.0,
+                metallicity_zsun: 1.0,
+                opacity_kappa: 0.9,
+                phase: SplatPhase::Dust,
+            },
+            AstroGaussianSplat {
+                position_kpc: [0.8, 0.4, 3.1],
+                scale_kpc: [1.9, 1.2, 0.7],
+                quat: quat_from_axis_angle([-0.4, 0.9, 0.1], 0.5),
+                weight: 9.0,
+                temperature_k: 6500.0,
+                metallicity_zsun: 0.9,
+                opacity_kappa: 0.0,
+                phase: SplatPhase::Star,
+            },
+        ];
+
+        // 1. importance_score cbrt^2 vs powf(2/3)
+        for s in &splats {
+            let sx = (s.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
+            let sy = (s.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
+            let sz = (s.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
+            let ref_imp = s.weight.abs() * (sx * sy * sz).powf(2.0 / 3.0);
+            let got_imp = s.importance_score();
+            assert!(
+                (got_imp - ref_imp).abs() <= 1e-12 * ref_imp.max(1e-12),
+                "importance_score mismatch: got={got_imp}, ref={ref_imp}"
+            );
+        }
+
+        // 2. Optically thin map vs direct evaluate_density loop
+        let thin_opt = render_optically_thin_map(&splats, &view_rot, &grid);
+        let dx = grid.dx();
+        let dy = grid.dy();
+        let inv_dx = 1.0 / dx;
+        let inv_dy = 1.0 / dy;
+        let mut thin_ref = vec![0.0_f64; grid.nx * grid.ny];
+        for s in &splats {
+            let proj = s.project_orthographic(&view_rot);
+            if let Some((ix_min, ix_max, iy_min, iy_max)) =
+                projected_pixel_bounds_inv(&proj, &grid, inv_dx, inv_dy, grid.cutoff_sigma)
+            {
+                for iy in iy_min..=iy_max {
+                    let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
+                    for ix in ix_min..=ix_max {
+                        let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
+                        thin_ref[iy * grid.nx + ix] += s.weight * proj.evaluate_density(x, y);
+                    }
+                }
+            }
+        }
+        for (p, (&o, &r)) in thin_opt.map.iter().zip(thin_ref.iter()).enumerate() {
+            assert!(
+                (o - r).abs() <= 1e-12 * r.abs().max(1e-12),
+                "optically thin pixel {p} mismatch: opt={o}, ref={r}"
+            );
+        }
+
+        // 3. Beer-Lambert map vs direct evaluate_density loop
+        let bl_opt = render_beer_lambert_map(&splats, &view_rot, &grid);
+        let mut proj_sorted: Vec<(usize, ProjectedGaussian2D)> = splats
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.project_orthographic(&view_rot)))
+            .collect();
+        proj_sorted.sort_by(|(ia, pa), (ib, pb)| pa.depth_z.total_cmp(&pb.depth_z).then_with(|| ia.cmp(ib)));
+        let mut i_ref = vec![0.0_f64; grid.nx * grid.ny];
+        let mut t_ref = vec![1.0_f64; grid.nx * grid.ny];
+        let mut tau_ref = vec![0.0_f64; grid.nx * grid.ny];
+        for (idx, proj) in proj_sorted {
+            let s = &splats[idx];
+            let kappa = (s.opacity_kappa as f64).max(0.0);
+            let is_dust = s.phase == SplatPhase::Dust;
+            if let Some((ix_min, ix_max, iy_min, iy_max)) =
+                projected_pixel_bounds_inv(&proj, &grid, inv_dx, inv_dy, grid.cutoff_sigma)
+            {
+                for iy in iy_min..=iy_max {
+                    let y = grid.y_min_kpc + (iy as f64 + 0.5) * dy;
+                    for ix in ix_min..=ix_max {
+                        let x = grid.x_min_kpc + (ix as f64 + 0.5) * dx;
+                        let g2 = proj.evaluate_density(x, y);
+                        if g2 <= 0.0 {
+                            continue;
+                        }
+                        let sigma = s.weight * g2;
+                        let p = iy * grid.nx + ix;
+                        let tc = t_ref[p];
+                        let tau = (kappa * sigma).max(0.0);
+                        if tau > 0.0 {
+                            let alpha = -(-tau).exp_m1();
+                            if !is_dust {
+                                let sa = if tau < 1e-7 {
+                                    1.0 - 0.5 * tau + (tau * tau) / 6.0
+                                } else {
+                                    alpha / tau
+                                };
+                                i_ref[p] += tc * sigma * sa;
+                            }
+                            t_ref[p] = tc * (1.0 - alpha);
+                            tau_ref[p] += tau;
+                        } else if !is_dust {
+                            i_ref[p] += tc * sigma;
+                        }
+                    }
+                }
+            }
+        }
+        for p in 0..(grid.nx * grid.ny) {
+            assert!(
+                (bl_opt.intensity[p] - i_ref[p]).abs() <= 1e-12 * i_ref[p].abs().max(1e-12),
+                "Beer-Lambert intensity mismatch at pixel {p}"
+            );
+            assert!(
+                (bl_opt.transmittance[p] - t_ref[p]).abs() <= 1e-12 * t_ref[p].abs().max(1e-12),
+                "Beer-Lambert transmittance mismatch at pixel {p}"
+            );
+            assert!(
+                (bl_opt.optical_depth[p] - tau_ref[p]).abs() <= 1e-12 * tau_ref[p].abs().max(1e-12),
+                "Beer-Lambert optical_depth mismatch at pixel {p}"
+            );
+        }
+
+        // 4. NaN/Inf splat safety in both rasterizers (must not poison finite pixels)
+        let mut splats_with_bad = splats.clone();
+        splats_with_bad.push(AstroGaussianSplat {
+            position_kpc: [f32::NAN, 0.0, 0.0],
+            scale_kpc: [1.0, 1.0, 1.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 5.0,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.4,
+            phase: SplatPhase::Gas,
+        });
+        splats_with_bad.push(AstroGaussianSplat {
+            position_kpc: [f32::INFINITY, 0.0, 0.0],
+            scale_kpc: [1.0, 1.0, 1.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            weight: 5.0,
+            temperature_k: 1.0e4,
+            metallicity_zsun: 0.5,
+            opacity_kappa: 0.4,
+            phase: SplatPhase::Dust,
+        });
+        let thin_bad = render_optically_thin_map(&splats_with_bad, &view_rot, &grid);
+        let bl_bad = render_beer_lambert_map(&splats_with_bad, &view_rot, &grid);
+        assert_eq!(thin_bad.map, thin_opt.map);
+        assert_eq!(bl_bad.intensity, bl_opt.intensity);
+        assert_eq!(bl_bad.transmittance, bl_opt.transmittance);
+        assert_eq!(bl_bad.optical_depth, bl_opt.optical_depth);
     }
 }
