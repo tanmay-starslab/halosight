@@ -1,3 +1,4 @@
+import '../styles/fits-workspace-tactile.css';
 import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,

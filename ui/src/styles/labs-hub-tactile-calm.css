@@ -1,0 +1,393 @@
+/* ============================================================================
+ * Extracted from tactile-workspaces.css & home-calm-graphite.css
+ * (Wave 112A — CSS Split Part 21, lazy-loaded by LabsHubModal.ts)
+ * Preserves exact cascade order: Tactile base -> Calm Graphite overrides.
+ * ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+ * LabsHubModal — Tactile Elevated Cards, Starred Pill & Sliding Tabs
+ * ---------------------------------------------------------------------------- */
+
+.labs-hub-tabs.cgs-swipe-pills {
+  margin: 10px 18px 0;
+  padding: 4px;
+  border-radius: 11px;
+  border-bottom: 1px solid var(--tactile-pill-track-border);
+  overflow-x: auto;
+  flex-wrap: nowrap;
+}
+
+.labs-hub-tabs.cgs-swipe-pills .labs-hub-tab {
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: color 160ms ease;
+}
+
+.labs-hub-tabs.cgs-swipe-pills .labs-hub-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.labs-hub-card-shell {
+  position: relative;
+  display: flex;
+  border-radius: 13px;
+  border: 1px solid var(--tactile-card-border);
+  background: var(--tactile-card-bg);
+  box-shadow: var(--tactile-card-shadow);
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease);
+}
+
+.labs-hub-card-shell:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover);
+  background: var(--tactile-card-bg-hover);
+  box-shadow: var(--tactile-card-shadow-hover);
+}
+
+.labs-hub-card-shell.is-starred {
+  border-color: var(--tactile-star-active-border);
+}
+
+.labs-hub-card-shell .labs-hub-card {
+  width: 100%;
+  border: none;
+  border-radius: 13px;
+  background: transparent;
+  padding: 12px 42px 12px 13px;
+  box-shadow: none;
+  transform: none;
+}
+
+.labs-hub-card-shell .labs-hub-card:hover {
+  background: transparent;
+  border-color: transparent;
+  transform: none;
+  box-shadow: none;
+}
+
+.labs-hub-card-shell .cgs-star-btn {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  z-index: 2;
+}
+
+.labs-hub-card-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.labs-hub-toolkit-card {
+  border-radius: 13px !important;
+  border: 1px solid var(--tactile-card-border) !important;
+  background: var(--tactile-card-bg) !important;
+  box-shadow: var(--tactile-card-shadow) !important;
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    background-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease) !important;
+}
+
+.labs-hub-toolkit-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover) !important;
+  background: var(--tactile-card-bg-hover) !important;
+  box-shadow: var(--tactile-card-shadow-hover) !important;
+}
+
+.labs-hub-toolkit-card.is-starred {
+  border-color: var(--tactile-star-active-border) !important;
+}
+
+.labs-hub-toolkit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.labs-hub-toolkits-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.labs-hub-toolkits-head-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.labs-hub-backends-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--tactile-card-border);
+  background: var(--tactile-card-bg);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.labs-hub-backends-shortcut:hover {
+  border-color: var(--tactile-card-border-hover);
+  background: var(--tactile-card-bg-hover);
+  transform: translateY(-1px);
+}
+
+.labs-hub-backends-shortcut:focus-visible {
+  outline: 2px solid var(--accent, #38bdf8);
+  outline-offset: 2px;
+}
+
+.labs-hub-provenance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.labs-hub-provenance-pill:hover {
+  transform: translateY(-1px);
+}
+
+.labs-hub-provenance-pill:focus-visible {
+  outline: 2px solid var(--accent, #38bdf8);
+  outline-offset: 2px;
+}
+
+.labs-hub-provenance-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.labs-hub-provenance-pill.is-native {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.48);
+}
+
+.labs-hub-provenance-pill.is-native:hover {
+  background: rgba(16, 185, 129, 0.26);
+  border-color: rgba(52, 211, 153, 0.72);
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-native {
+  background: #e6f6ef;
+  color: #065f46;
+  border-color: #6ee7b7;
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-native:hover {
+  background: #d1fae5;
+  border-color: #10b981;
+}
+
+.labs-hub-provenance-pill.is-preview {
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+}
+
+.labs-hub-provenance-pill.is-preview:hover {
+  background: rgba(148, 163, 184, 0.24);
+  border-color: rgba(203, 213, 225, 0.68);
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-preview {
+  background: #f1f5f9;
+  color: #1e293b;
+  border-color: #94a3b8;
+}
+
+[data-theme='light'] .labs-hub-provenance-pill.is-preview:hover {
+  background: #e2e8f0;
+  border-color: #64748b;
+}
+
+.labs-hub-card-shell.has-toolkit-bar {
+  flex-direction: column;
+}
+
+.labs-hub-card-toolkit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 10px;
+  margin-top: -2px;
+}
+
+.labs-hub-toolkit-float.is-compact {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .labs-hub-provenance-pill,
+  .labs-hub-backends-shortcut {
+    transition: none;
+  }
+}
+
+.labs-hub-mission-card {
+  border-radius: 13px !important;
+  border: 1px solid var(--tactile-card-border) !important;
+  background: var(--tactile-card-bg) !important;
+  box-shadow: var(--tactile-card-shadow) !important;
+  transition:
+    transform 180ms var(--tactile-ease),
+    border-color 180ms ease,
+    box-shadow 180ms var(--tactile-ease) !important;
+}
+
+.labs-hub-mission-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--tactile-card-border-hover) !important;
+  box-shadow: var(--tactile-card-shadow-hover) !important;
+}
+
+.labs-hub-window input[type='range'] {
+  accent-color: var(--accent-primary, #0277bd);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .labs-hub-card-shell,
+  .labs-hub-toolkit-card,
+  .labs-hub-mission-card {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+/* ----------------------------------------------------------------------------
+ * LabsHubModal — Calm Graphite Overview & Starter Missions Declutter
+ * ---------------------------------------------------------------------------- */
+
+.labs-hub-window .labs-hub-header {
+  padding: 18px 24px 16px;
+  border-bottom: 1px solid var(--calm-hairline);
+}
+
+.labs-hub-window .labs-hub-close-btn,
+.labs-hub-window .labs-hub-explainer-toggle,
+.labs-hub-window .cgs-starred-filter-pill {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.labs-hub-window .labs-hub-close-btn:hover,
+.labs-hub-window .labs-hub-explainer-toggle:hover,
+.labs-hub-window .cgs-starred-filter-pill:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  transform: none;
+}
+
+.labs-hub-window .labs-hub-explainer-toggle[aria-pressed='true'] {
+  background: var(--calm-ghost-active);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  font-weight: 600;
+}
+
+.labs-hub-window .cgs-starred-filter-pill[aria-pressed='true'] {
+  background: var(--calm-star-active-bg);
+  border-color: transparent;
+  color: var(--calm-star-active-fg);
+}
+
+.labs-hub-window .labs-hub-tabs.cgs-swipe-pills {
+  margin: 0;
+  padding: 10px 24px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--calm-hairline);
+  box-shadow: none;
+}
+
+.labs-hub-window .labs-hub-tabs.cgs-swipe-pills .cgs-swipe-pill-indicator {
+  border-radius: 6px;
+  background: var(--calm-ghost-active);
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.labs-hub-window .labs-hub-body {
+  padding: 20px 24px 28px;
+}
+
+.labs-hub-window .labs-hub-card-shell,
+.labs-hub-window .labs-hub-mission-card,
+.labs-hub-window .labs-hub-toolkit-card {
+  border-radius: 10px !important;
+  border: 1px solid var(--calm-hairline) !important;
+  background: var(--calm-surface) !important;
+  box-shadow: none !important;
+  transition: border-color 140ms ease, background-color 140ms ease !important;
+}
+
+.labs-hub-window .labs-hub-card-shell:hover,
+.labs-hub-window .labs-hub-mission-card:hover,
+.labs-hub-window .labs-hub-toolkit-card:hover {
+  transform: none !important;
+  border-color: var(--calm-hairline-hover) !important;
+  background: var(--calm-surface) !important;
+  box-shadow: none !important;
+}
+
+.labs-hub-window .labs-hub-toolkit-card.is-starred {
+  border-color: var(--calm-hairline-hover) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .labs-hub-window .labs-hub-card-shell,
+  .labs-hub-window .labs-hub-mission-card,
+  .labs-hub-window .labs-hub-toolkit-card {
+    transition: none !important;
+  }
+}

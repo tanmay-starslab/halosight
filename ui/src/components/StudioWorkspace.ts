@@ -1,4 +1,6 @@
 import '../styles/home-calm-graphite.css';
+import '../styles/workspace-card-pills-stars.css';
+import '../styles/studio-workspace.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { renderControlGlassIcon } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';

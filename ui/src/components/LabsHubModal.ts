@@ -1,3 +1,5 @@
+import '../styles/workspace-card-pills-stars.css';
+import '../styles/labs-hub-tactile-calm.css';
 import '../styles/labs-hub-modal.css';
 import '../styles/physical-intuition-strip.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
