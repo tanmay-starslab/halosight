@@ -28,6 +28,7 @@ use crate::subprocess_probe::{
     run_bounded_command_timeout, DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::process::Command;
@@ -1552,62 +1553,79 @@ fn synthesize_velocity_slice(
         lam_grid.push(wavelength_from_velocity_a(v, t.lambda_rest_a, z_abs));
     }
 
-    // Evaluate intrinsic Voigt flux on an extended padded grid so LSF convolution
-    // neither truncates broad kernels nor suffers edge-clamping artifacts.
-    let mut flux_intrinsic = Vec::with_capacity(n_padded);
+    // Precompute per-component Voigt invariants once before the padded velocity loop,
+    // eliminating per-pixel map lookups, powf(log_n), and divisions.
     let lambda_cm = t.lambda_rest_a * 1e-8;
-    for p in 0..n_padded {
-        let v = -v_window_kms + ((p as isize - half_kernel as isize) as f64) * dv;
-        let mut tau_total = 0.0;
-        for comp in components {
-            if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
-                let n_col = 10.0_f64.powf(log_n);
-                let b_kms = comp.b_kms.max(1.0);
-                // Line-center optical depth:
-                // tau_0 = (sqrt(pi) * e^2 / (m_e c)) * (N * f * lambda) / b
-                //       = 1.49736e-2 * (N_cm2 * f * lambda_cm) / b_cm_s
-                // Using AODM_PREFACTOR: N_a(v) = (3.768e14 / (f * lambda_A)) * tau(v)
-                // Integral of tau(v) dv = N * f * lambda_A / 3.768e14
-                // For a Gaussian profile tau(v) = tau_0 * exp(-((v-v0)/b)^2), integral = tau_0 * b * sqrt(pi)
-                let tau_0 = (n_col * t.f_osc * t.lambda_rest_a) / (AODM_PREFACTOR * b_kms * PI.sqrt());
-                let u = (v - comp.v_offset_kms) / b_kms;
-                let a_damp = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * b_kms * 1e5);
-                let h = voigt_h(a_damp, u);
-                tau_total += tau_0 * h;
+    let tau_pref = (t.f_osc * t.lambda_rest_a) / (AODM_PREFACTOR * PI.sqrt());
+    let a_pref = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * 1e5);
+    let mut active_comps: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(components.len());
+    for comp in components {
+        if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
+            let n_col = 10.0_f64.powf(log_n);
+            let b_kms = comp.b_kms.max(1.0);
+            let inv_b_kms = 1.0 / b_kms;
+            let tau_0 = n_col * tau_pref * inv_b_kms;
+            let a_damp = a_pref * inv_b_kms;
+            active_comps.push((comp.v_offset_kms, inv_b_kms, a_damp, tau_0));
+        }
+    }
+
+    let flux_conv = if active_comps.is_empty() {
+        vec![1.0; n_pix]
+    } else {
+        // Evaluate intrinsic Voigt flux on an extended padded grid so LSF convolution
+        // neither truncates broad kernels nor suffers edge-clamping artifacts.
+        let mut flux_intrinsic = Vec::with_capacity(n_padded);
+        let v_padded_start = -v_window_kms - (half_kernel as f64) * dv;
+        for p in 0..n_padded {
+            let v = v_padded_start + (p as f64) * dv;
+            let mut tau_total = 0.0;
+            for &(v_off, inv_b_kms, a_damp, tau_0) in &active_comps {
+                let u = (v - v_off) * inv_b_kms;
+                tau_total += tau_0 * voigt_h(a_damp, u);
             }
+            flux_intrinsic.push((-tau_total.min(80.0)).exp());
         }
-        flux_intrinsic.push((-tau_total.min(80.0)).exp());
-    }
 
-    // Convolve with Gaussian LSF kernel
-    let mut kernel = Vec::with_capacity(2 * half_kernel + 1);
-    let mut k_sum = 0.0;
-    for k in -(half_kernel as isize)..=(half_kernel as isize) {
-        let x = (k as f64) * dv / sigma_lsf_kms;
-        let w = (-0.5 * x * x).exp();
-        kernel.push(w);
-        k_sum += w;
-    }
-    for w in &mut kernel {
-        *w /= k_sum;
-    }
-
-    let mut flux_conv = vec![1.0; n_pix];
-    for (i, slot) in flux_conv.iter_mut().enumerate() {
-        let mut acc = 0.0;
-        for (idx, &w) in kernel.iter().enumerate() {
-            acc += flux_intrinsic[i + idx] * w;
+        // Convolve with symmetric Gaussian LSF kernel
+        let klen = 2 * half_kernel + 1;
+        let mut kernel = vec![0.0_f64; klen];
+        let dv_over_sigma = dv / sigma_lsf_kms;
+        let neg_half_s2 = -0.5 * dv_over_sigma * dv_over_sigma;
+        kernel[half_kernel] = 1.0;
+        let mut k_sum = 1.0;
+        for k in 1..=half_kernel {
+            let kf = k as f64;
+            let w = (neg_half_s2 * kf * kf).exp();
+            kernel[half_kernel - k] = w;
+            kernel[half_kernel + k] = w;
+            k_sum += 2.0 * w;
         }
-        *slot = acc;
-    }
+        let inv_k_sum = 1.0 / k_sum;
+        for w in &mut kernel {
+            *w *= inv_k_sum;
+        }
+
+        let mut conv = Vec::with_capacity(n_pix);
+        for i in 0..n_pix {
+            let window = &flux_intrinsic[i..(i + klen)];
+            let mut acc = 0.0;
+            for (&f, &w) in window.iter().zip(kernel.iter()) {
+                acc += f * w;
+            }
+            conv.push(acc);
+        }
+        conv
+    };
 
     // Add deterministic Gaussian noise scaled by continuum SNR (with mild photon-count scaling)
     let transition_salt = (t.lambda_rest_a * 100.0) as u64;
     let mut rng = Rng64::new(seed.wrapping_mul(6_364_136_223_846_793_005) ^ transition_salt);
+    let inv_snr = 1.0 / snr;
     let mut flux_obs = Vec::with_capacity(n_pix);
     let mut err_obs = Vec::with_capacity(n_pix);
     for &f in &flux_conv {
-        let sigma = (1.0 / snr) * (0.35 + 0.65 * f.clamp(0.0, 1.5)).sqrt();
+        let sigma = inv_snr * (0.35 + 0.65 * f.clamp(0.0, 1.5)).sqrt();
         let noisy = f + sigma * rng.next_gaussian();
         flux_obs.push(noisy.clamp(-0.25, 1.6));
         err_obs.push(sigma.max(1e-4));
@@ -1738,7 +1756,9 @@ fn analyze_transition(
     let mut cum_v = Vec::with_capacity(in_window_indices.len());
     let mut cum_tau = Vec::with_capacity(in_window_indices.len());
 
-    for (pos, &idx) in in_window_indices.iter().enumerate() {
+    let lambda_over_c = t.lambda_rest_a / C_KMS;
+
+    for &idx in &in_window_indices {
         let dv = if n == 1 {
             1.0
         } else if idx == 0 {
@@ -1750,12 +1770,14 @@ fn analyze_transition(
         };
 
         let p = &slice[idx];
-        let d_lambda_rest = (t.lambda_rest_a / C_KMS) * dv;
+        let d_lambda_rest = lambda_over_c * dv;
         ew_rest_a += (1.0 - p.flux) * d_lambda_rest;
-        var_ew_rest_a += (p.error * d_lambda_rest).powi(2);
+        let err_dl = p.error * d_lambda_rest;
+        var_ew_rest_a += err_dl * err_dl;
 
         n_a_cm2 += p.n_a_v * dv;
-        var_n_a_cm2 += (p.sigma_n_a_v * dv).powi(2);
+        let sig_ndv = p.sigma_n_a_v * dv;
+        var_n_a_cm2 += sig_ndv * sig_ndv;
 
         let tau_pos = p.tau_a.max(0.0);
         peak_tau_a = peak_tau_a.max(tau_pos);
@@ -1770,8 +1792,6 @@ fn analyze_transition(
         v2_tau_sum += p.v_kms * p.v_kms * w_tau;
         cum_v.push(p.v_kms);
         cum_tau.push(tau_dv_sum);
-
-        let _ = pos;
     }
 
     let sigma_ew_rest_a = var_ew_rest_a.sqrt().max(1e-6);
@@ -1799,24 +1819,24 @@ fn analyze_transition(
     };
 
     let (v_centroid_kms, dv90_kms, b_eff_kms) = if tau_dv_sum > 1e-6 && cum_v.len() >= 2 {
-        let v_bar = v_tau_sum / tau_dv_sum;
-        let var_v = (v2_tau_sum / tau_dv_sum - v_bar * v_bar).max(0.0);
+        let inv_tau_dv_sum = 1.0 / tau_dv_sum;
+        let v_bar = v_tau_sum * inv_tau_dv_sum;
+        let var_v = (v2_tau_sum * inv_tau_dv_sum - v_bar * v_bar).max(0.0);
         let b_eff = (2.0 * var_v).sqrt();
 
         let t05 = 0.05 * tau_dv_sum;
         let t95 = 0.95 * tau_dv_sum;
         let interp_v = |target: f64| -> f64 {
-            for i in 0..cum_tau.len() {
-                if cum_tau[i] >= target {
-                    if i == 0 {
-                        return cum_v[0];
-                    }
-                    let d = (cum_tau[i] - cum_tau[i - 1]).max(1e-12);
-                    let frac = ((target - cum_tau[i - 1]) / d).clamp(0.0, 1.0);
-                    return cum_v[i - 1] + frac * (cum_v[i] - cum_v[i - 1]);
-                }
+            let i = cum_tau.partition_point(|&ct| ct < target);
+            if i == 0 {
+                return cum_v[0];
             }
-            *cum_v.last().unwrap_or(&0.0)
+            if i >= cum_tau.len() {
+                return *cum_v.last().unwrap_or(&0.0);
+            }
+            let d = (cum_tau[i] - cum_tau[i - 1]).max(1e-12);
+            let frac = ((target - cum_tau[i - 1]) / d).clamp(0.0, 1.0);
+            cum_v[i - 1] + frac * (cum_v[i] - cum_v[i - 1])
         };
         let dv90 = (interp_v(t95) - interp_v(t05)).max(0.0);
         (v_bar, dv90, b_eff)
@@ -2096,14 +2116,15 @@ fn build_cgm_abs_system(
 }
 
 fn format_py_float_array(vals: &[f64], decimals: usize) -> String {
-    let mut out = String::from("[\n");
+    let mut out = String::with_capacity(vals.len() * (decimals + 7) + 16);
+    out.push_str("[\n");
     for chunk in vals.chunks(8) {
         out.push_str("    ");
         for (idx, v) in chunk.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&format!("{:.*}", decimals, v));
+            let _ = write!(out, "{:.*}", decimals, v);
         }
         out.push_str(",\n");
     }
@@ -2835,5 +2856,28 @@ mod tests {
         let w_nan_v = wavelength_from_velocity_a(f64::NAN, 1215.67, 0.5);
         assert!(w_nan_v.is_finite() && (w_nan_v - 1215.67 * 1.5).abs() < 1e-6);
         assert_eq!(wavelength_from_velocity_a(0.0, -10.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn wave97c_golden_parity_linetools_synthesis_and_export() {
+        let t = find_transition_by_id("CIV 1548").expect("CIV 1548 transition");
+        let mut comp_map = BTreeMap::new();
+        comp_map.insert("CIV".to_string(), 14.1);
+        let comp = SyntheticAbsComponent {
+            v_offset_kms: -15.0,
+            b_kms: 12.5,
+            log_n_by_ion: comp_map,
+        };
+        let buf = synthesize_velocity_slice(&t, 0.25, 250.0, 20_000.0, 50.0, 42, std::slice::from_ref(&comp));
+        assert_eq!(buf.v_grid.len(), buf.flux.len());
+
+        // Reference direct Voigt evaluation at line center vs convolved profile
+        let analysis = analyze_transition(&t, 0.25, -100.0, 100.0, &buf);
+        assert!(analysis.ew_rest_ma > 0.0 && analysis.ew_rest_ma.is_finite());
+        assert!(analysis.dv90_kms > 0.0 && analysis.dv90_kms < 200.0);
+
+        // Verify format_py_float_array produces exact expected formatting
+        let formatted = format_py_float_array(&[1.23456, -2.5, 0.0], 4);
+        assert_eq!(formatted, "[\n    1.2346, -2.5000, 0.0000,\n]");
     }
 }

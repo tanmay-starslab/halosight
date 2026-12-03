@@ -29,6 +29,7 @@ distributions (e.g. 10k -> 100k particles) and octree LOD compression ratios
 Usage:
   python3 scripts/benchmark_astro_3dgs.py
   python3 scripts/benchmark_astro_3dgs.py --counts 10000 30000 100000 --ratios 1 4 16 64
+  python3 scripts/benchmark_astro_3dgs.py --hdf5 snap_600.hdf5 --ratios 1 4 16 64
   python3 scripts/benchmark_astro_3dgs.py --json-out bench.json --md-out bench.md
 """
 
@@ -63,7 +64,59 @@ DEFAULT_FOV_KPC = 70.0
 DEFAULT_SEED = 42
 DEFAULT_OCTREE_MAX_DEPTH = 10
 MIN_VARIANCE_KPC2 = 1.0e-12
+MIN_SIGMA_KPC = 1.0e-6
 CGSSPLT1_F32_MOMENT_TOL = 1.0e-5
+
+# Physical & default Gadget/GIZMO/Arepo code-unit constants
+KPC_IN_CM = 3.085677581491367e21
+MSUN_IN_G = 1.98847e33
+DEFAULT_UNIT_LENGTH_IN_CM = KPC_IN_CM            # 1 kpc/h
+DEFAULT_UNIT_MASS_IN_G = 1.0e10 * MSUN_IN_G      # 1e10 Msun/h
+DEFAULT_HSML_TO_SIGMA = 0.5                      # Matches crates/cgs-core/src/gaussian_splat.rs
+
+
+class H5pyUnavailableError(RuntimeError):
+    """Raised when --hdf5 mode is requested but optional dependency h5py is absent."""
+
+
+@dataclass(frozen=True)
+class Hdf5SnapshotMetadata:
+    """Physical metadata and unit-scaling provenance for an HDF5 gas snapshot."""
+
+    path: str
+    sim_code: str
+    radius_source: str
+    total_gas_particles: int
+    loaded_particles: int
+    box_size_kpc: float | None
+    hubble_param: float
+    redshift: float
+    scale_factor: float
+    unit_length_in_cm: float
+    unit_mass_in_g: float
+    length_scale_kpc: float
+    mass_scale_msun: float
+    hsml_to_sigma: float
+    original_com_kpc: tuple[float, float, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "sim_code": self.sim_code,
+            "radius_source": self.radius_source,
+            "total_gas_particles": self.total_gas_particles,
+            "loaded_particles": self.loaded_particles,
+            "box_size_kpc": self.box_size_kpc,
+            "hubble_param": self.hubble_param,
+            "redshift": self.redshift,
+            "scale_factor": self.scale_factor,
+            "unit_length_in_cm": self.unit_length_in_cm,
+            "unit_mass_in_g": self.unit_mass_in_g,
+            "length_scale_kpc": self.length_scale_kpc,
+            "mass_scale_msun": self.mass_scale_msun,
+            "hsml_to_sigma": self.hsml_to_sigma,
+            "original_com_kpc": list(self.original_com_kpc),
+        }
 
 
 @dataclass(frozen=True)
@@ -273,6 +326,290 @@ def generate_multiphase_galaxy(n_particles: int, seed: int = DEFAULT_SEED) -> Pa
         covariances_kpc2=covariances,
         phases=phases,
     )
+
+
+def _import_h5py() -> Any:
+    """Lazily import optional h5py dependency with a clear error if absent."""
+    try:
+        import h5py  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise H5pyUnavailableError(
+            "Optional dependency 'h5py' is required for --hdf5 snapshot mode. "
+            "Install it with: pip install h5py"
+        ) from exc
+    return h5py
+
+
+def _read_scalar_attr(attrs_list: Sequence[Any], names: Sequence[str], default: float | None = None) -> float | None:
+    """Read a scalar float attribute from the first matching HDF5 attribute mapping."""
+    for attrs in attrs_list:
+        for name in names:
+            if name in attrs:
+                raw = attrs[name]
+                arr = np.asarray(raw)
+                val = float(arr.flat[0]) if arr.size > 0 else float(raw)
+                if math.isfinite(val):
+                    return val
+    return default
+
+
+def _detect_hdf5_sim_code(
+    header_attrs: Any,
+    part0_keys: set[str],
+    root_keys: set[str],
+) -> str:
+    """Identify cosmological hydro simulation family from HDF5 schema & header attributes."""
+    has_smoothing = ("SmoothingLength" in part0_keys) or ("SmoothingLengths" in part0_keys)
+    header_text = " ".join(
+        str(v) for v in header_attrs.values() if isinstance(v, (str, bytes))
+    ).upper()
+
+    # IllustrisTNG / Arepo: Voronoi mesh without SPH SmoothingLength, or GFM_* / SubfindHsml fields
+    if (
+        "GFM_Metallicity" in part0_keys
+        or "GFM_InitialMass" in part0_keys
+        or "SubfindHsml" in part0_keys
+        or ("Git_commit" in header_attrs and not has_smoothing)
+        or ("AREPO" in header_text or "ILLUSTRIS" in header_text or "TNG" in header_text)
+        or ("Density" in part0_keys and not has_smoothing)
+    ):
+        return "IllustrisTNG / Arepo"
+
+    # EAGLE / SIMBA (Gadget): Units group, SmoothingLengths, or explicit RunLabel/header tags
+    if (
+        "SmoothingLengths" in part0_keys
+        or "Units" in root_keys
+        or "RunLabel" in header_attrs
+        or "EAGLE" in header_text
+        or "SIMBA" in header_text
+    ):
+        return "EAGLE / SIMBA (Gadget)"
+
+    # FIRE-2 / GIZMO: SmoothingLength + GIZMO/FIRE metadata or Metallicity
+    if has_smoothing and (
+        "CompactLevel" in header_attrs
+        or "KernelEta" in header_attrs
+        or "MaxHsml" in header_attrs
+        or "Metallicity" in part0_keys
+        or "GIZMO" in header_text
+        or "FIRE" in header_text
+    ):
+        return "FIRE-2 / GIZMO"
+
+    if has_smoothing:
+        return "FIRE-2 / GIZMO (SPH)"
+    return "Generic Gadget/HDF5"
+
+
+def load_hdf5_gas_particles(
+    hdf5_path: str | Path,
+    *,
+    max_particles: int | None = None,
+    seed: int = DEFAULT_SEED,
+    hsml_to_sigma: float = DEFAULT_HSML_TO_SIGMA,
+    center: bool = False,
+) -> tuple[ParticleEnsemble, Hdf5SnapshotMetadata]:
+    """Load PartType0 gas particles from a FIRE-2/GIZMO, IllustrisTNG/Arepo, or EAGLE/SIMBA HDF5 snapshot.
+
+    Reads:
+      - `PartType0/Coordinates` (N, 3)
+      - `PartType0/Masses` (N,) (or `Header.attrs["MassTable"][0]` fallback)
+      - `PartType0/SmoothingLength` / `SmoothingLengths` (SPH) OR `PartType0/Density`
+        converted to Voronoi effective cell radius `r_eff = (3 m / (4 pi rho))^(1/3)`
+
+    Applies physical unit scaling using `Header` (and optional `Units`/`Parameters`)
+    attributes (`UnitLength_in_cm`, `UnitMass_in_g`, `HubbleParam`, `Redshift`/`Time`,
+    `BoxSize`) to convert coordinates and radii to physical kpc and masses to Msun.
+    """
+    if hsml_to_sigma <= 0.0:
+        raise ValueError(f"hsml_to_sigma must be > 0, got {hsml_to_sigma}")
+    if max_particles is not None and max_particles < 1:
+        raise ValueError(f"max_particles must be >= 1, got {max_particles}")
+
+    h5py = _import_h5py()
+    path = Path(hdf5_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"HDF5 snapshot not found: {path}")
+
+    with h5py.File(path, "r") as handle:
+        root_keys = set(handle.keys())
+        if "PartType0" not in handle:
+            raise ValueError(f"HDF5 snapshot '{path}' does not contain a 'PartType0' gas group")
+
+        header_attrs = handle["Header"].attrs if "Header" in handle else {}
+        attr_sources: list[Any] = [header_attrs]
+        if "Units" in handle:
+            attr_sources.append(handle["Units"].attrs)
+        if "Parameters" in handle:
+            attr_sources.append(handle["Parameters"].attrs)
+
+        hubble_param = _read_scalar_attr(attr_sources, ("HubbleParam", "h"), default=1.0)
+        assert hubble_param is not None
+        if hubble_param <= 0.0:
+            raise ValueError(f"HubbleParam must be strictly positive, got {hubble_param}")
+
+        comoving_flag = _read_scalar_attr(attr_sources, ("ComovingIntegrationOn",), default=1.0)
+        is_comoving = comoving_flag is None or comoving_flag != 0.0
+
+        redshift_attr = _read_scalar_attr(attr_sources, ("Redshift",), default=None)
+        time_attr = _read_scalar_attr(attr_sources, ("Time", "ExpansionFactor"), default=None)
+        if not is_comoving:
+            # Isolated / non-comoving snapshots are already in physical code units:
+            # skip both expansion-factor (a) and little-h (1/h) scaling, and do not
+            # misinterpret simulation time `Time` as a cosmological scale factor.
+            redshift = redshift_attr if redshift_attr is not None else 0.0
+            scale_factor = 1.0
+        elif redshift_attr is not None:
+            redshift = redshift_attr
+            scale_factor = 1.0 / (1.0 + redshift) if (1.0 + redshift) > 0.0 else 1.0
+        elif time_attr is not None and time_attr > 0.0:
+            scale_factor = time_attr
+            redshift = (1.0 / scale_factor) - 1.0
+        else:
+            redshift = 0.0
+            scale_factor = 1.0
+
+        effective_a = scale_factor if is_comoving else 1.0
+        effective_h = hubble_param if is_comoving else 1.0
+
+        unit_length_in_cm = _read_scalar_attr(
+            attr_sources,
+            ("UnitLength_in_cm", "UnitLength_In_CGS", "Unit length in cgs (U_L)"),
+            default=DEFAULT_UNIT_LENGTH_IN_CM,
+        )
+        unit_mass_in_g = _read_scalar_attr(
+            attr_sources,
+            ("UnitMass_in_g", "UnitMass_In_CGS", "Unit mass in cgs (U_M)"),
+            default=DEFAULT_UNIT_MASS_IN_G,
+        )
+        assert unit_length_in_cm is not None and unit_mass_in_g is not None
+        if unit_length_in_cm <= 0.0 or unit_mass_in_g <= 0.0:
+            raise ValueError("UnitLength_in_cm and UnitMass_in_g must be strictly positive")
+
+        length_scale_kpc = (unit_length_in_cm / KPC_IN_CM) * (effective_a / effective_h)
+        mass_scale_msun = (unit_mass_in_g / MSUN_IN_G) / effective_h
+
+        box_size_code = _read_scalar_attr(attr_sources, ("BoxSize",), default=None)
+        box_size_kpc = (
+            box_size_code * length_scale_kpc
+            if (box_size_code is not None and box_size_code > 0.0)
+            else None
+        )
+
+        part0 = handle["PartType0"]
+        part0_keys = set(part0.keys())
+        if "Coordinates" not in part0:
+            raise ValueError(f"HDF5 snapshot '{path}' is missing 'PartType0/Coordinates'")
+
+        coords_code = np.asarray(part0["Coordinates"][:], dtype=np.float64)
+        if coords_code.ndim != 2 or coords_code.shape[1] != 3:
+            raise ValueError(
+                f"PartType0/Coordinates must have shape (N, 3), got {coords_code.shape}"
+            )
+        n_raw = int(coords_code.shape[0])
+        if n_raw == 0:
+            raise ValueError(f"HDF5 snapshot '{path}' contains zero PartType0 gas particles")
+
+        if "Masses" in part0:
+            masses_code = np.asarray(part0["Masses"][:], dtype=np.float64).reshape(-1)
+        elif "MassTable" in header_attrs and len(header_attrs["MassTable"]) > 0 and float(header_attrs["MassTable"][0]) > 0.0:
+            masses_code = np.full(n_raw, float(header_attrs["MassTable"][0]), dtype=np.float64)
+        else:
+            raise ValueError(
+                f"HDF5 snapshot '{path}' is missing 'PartType0/Masses' and positive Header MassTable[0]"
+            )
+        if masses_code.shape[0] != n_raw:
+            raise ValueError(
+                f"PartType0/Masses length ({masses_code.shape[0]}) != Coordinates length ({n_raw})"
+            )
+
+        if "SmoothingLength" in part0:
+            radii_code = np.asarray(part0["SmoothingLength"][:], dtype=np.float64).reshape(-1)
+            radius_source = "SmoothingLength"
+        elif "SmoothingLengths" in part0:
+            radii_code = np.asarray(part0["SmoothingLengths"][:], dtype=np.float64).reshape(-1)
+            radius_source = "SmoothingLengths"
+        elif "Density" in part0:
+            density_code = np.asarray(part0["Density"][:], dtype=np.float64).reshape(-1)
+            if density_code.shape[0] != n_raw:
+                raise ValueError(
+                    f"PartType0/Density length ({density_code.shape[0]}) != Coordinates length ({n_raw})"
+                )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                radii_code = np.cbrt(3.0 * masses_code / (4.0 * math.pi * density_code))
+            radius_source = "Density (Voronoi effective radius)"
+        else:
+            raise ValueError(
+                f"HDF5 snapshot '{path}' must provide 'PartType0/SmoothingLength', "
+                "'PartType0/SmoothingLengths', or 'PartType0/Density'"
+            )
+
+        if radii_code.shape[0] != n_raw:
+            raise ValueError(
+                f"PartType0 radius array length ({radii_code.shape[0]}) != Coordinates length ({n_raw})"
+            )
+
+        sim_code = _detect_hdf5_sim_code(header_attrs, part0_keys, root_keys)
+
+    valid_mask = (
+        np.all(np.isfinite(coords_code), axis=1)
+        & np.isfinite(masses_code)
+        & (masses_code > 0.0)
+        & np.isfinite(radii_code)
+        & (radii_code > 0.0)
+    )
+    valid_indices = np.flatnonzero(valid_mask)
+    total_valid = int(valid_indices.size)
+    if total_valid == 0:
+        raise ValueError(f"HDF5 snapshot '{path}' contains no valid positive-mass gas particles")
+
+    if max_particles is not None and total_valid > max_particles:
+        rng = np.random.default_rng(seed)
+        chosen = np.sort(rng.choice(valid_indices, size=max_particles, replace=False))
+    else:
+        chosen = valid_indices
+
+    positions_kpc = coords_code[chosen] * length_scale_kpc
+    weights_msun = masses_code[chosen] * mass_scale_msun
+    sigma_kpc = np.maximum(radii_code[chosen] * length_scale_kpc * hsml_to_sigma, MIN_SIGMA_KPC)
+
+    total_mass = float(np.sum(weights_msun))
+    com_kpc = np.einsum("i,ij->j", weights_msun, positions_kpc) / total_mass
+    if center:
+        positions_kpc = positions_kpc - com_kpc[None, :]
+
+    n_loaded = int(positions_kpc.shape[0])
+    covariances = np.zeros((n_loaded, 3, 3), dtype=np.float64)
+    variances = sigma_kpc * sigma_kpc
+    covariances[:, 0, 0] = variances
+    covariances[:, 1, 1] = variances
+    covariances[:, 2, 2] = variances
+    phases = np.zeros(n_loaded, dtype=np.uint8)
+
+    ensemble = ParticleEnsemble(
+        positions_kpc=positions_kpc,
+        weights_msun=weights_msun,
+        covariances_kpc2=covariances,
+        phases=phases,
+    )
+    metadata = Hdf5SnapshotMetadata(
+        path=str(path),
+        sim_code=sim_code,
+        radius_source=radius_source,
+        total_gas_particles=total_valid,
+        loaded_particles=n_loaded,
+        box_size_kpc=box_size_kpc,
+        hubble_param=float(hubble_param),
+        redshift=float(redshift),
+        scale_factor=float(scale_factor),
+        unit_length_in_cm=float(unit_length_in_cm),
+        unit_mass_in_g=float(unit_mass_in_g),
+        length_scale_kpc=float(length_scale_kpc),
+        mass_scale_msun=float(mass_scale_msun),
+        hsml_to_sigma=float(hsml_to_sigma),
+        original_com_kpc=(float(com_kpc[0]), float(com_kpc[1]), float(com_kpc[2])),
+    )
+    return ensemble, metadata
 
 
 def compute_global_moments(
@@ -773,6 +1110,96 @@ def compute_memory_metrics(n_particles: int, n_splats: int) -> dict[str, float |
     }
 
 
+def _benchmark_ensemble(
+    ensemble: ParticleEnsemble,
+    ratios: Sequence[float],
+    rotation: np.ndarray,
+    grid_size: int,
+    fov_kpc: float,
+) -> list[dict[str, Any]]:
+    """Run the moment-conserving LOD sweep for a single ParticleEnsemble."""
+    orig_moments = compute_global_moments(
+        ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
+    )
+    ref_image = project_gaussians_2d(
+        ensemble.positions_kpc,
+        ensemble.weights_msun,
+        ensemble.covariances_kpc2,
+        rotation=rotation,
+        grid_size=grid_size,
+        fov_kpc=fov_kpc,
+    )
+
+    rows: list[dict[str, Any]] = []
+    for ratio in ratios:
+        lod = merge_octree_lod(ensemble, target_ratio=float(ratio))
+        merged_moments = compute_global_moments(
+            lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
+        )
+        moment_metrics = evaluate_moment_conservation(orig_moments, merged_moments)
+
+        rt_pos, rt_w, rt_cov = roundtrip_cgssplt1_quantization(
+            lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
+        )
+        rt_moments = compute_global_moments(rt_pos, rt_w, rt_cov)
+        cgssplt1_moment_metrics = evaluate_moment_conservation(orig_moments, rt_moments)
+
+        if float(ratio) <= 1.0 + 1.0e-12:
+            lod_image = ref_image
+        else:
+            lod_image = project_gaussians_2d(
+                lod.positions_kpc,
+                lod.weights_msun,
+                lod.covariances_kpc2,
+                rotation=rotation,
+                grid_size=grid_size,
+                fov_kpc=fov_kpc,
+            )
+
+        image_metrics = compute_image_metrics(ref_image, lod_image)
+        memory_metrics = compute_memory_metrics(ensemble.count, lod.count)
+        throughput_k_per_s = (
+            (ensemble.count / 1000.0) / max(lod.build_time_ms / 1000.0, 1.0e-9)
+        )
+
+        rows.append(
+            {
+                "n_particles": int(ensemble.count),
+                "target_ratio": float(ratio),
+                "achieved_ratio": lod.achieved_ratio,
+                "n_splats": lod.count,
+                "octree_base_depth": lod.octree_base_depth,
+                "build_time_ms": lod.build_time_ms,
+                "build_throughput_kparticles_per_s": throughput_k_per_s,
+                "moments": moment_metrics,
+                "cgssplt1_moments": cgssplt1_moment_metrics,
+                "projection_2d": image_metrics,
+                "memory": memory_metrics,
+            }
+        )
+    return rows
+
+
+def _summarize_results(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Build the standardized summary block across all benchmark rows."""
+    max_global_moment_err = max(r["moments"]["max_moment_rel_err"] for r in results)
+    cgssplt1_max_mass_err = max(r["cgssplt1_moments"]["mass_rel_err"] for r in results)
+    cgssplt1_max_f32_err = max(
+        max(r["cgssplt1_moments"]["com_rel_err"], r["cgssplt1_moments"]["cov_rel_err"])
+        for r in results
+    )
+    return {
+        "max_moment_rel_err": max_global_moment_err,
+        "moment_conservation_passed": bool(max_global_moment_err < 1.0e-12),
+        "cgssplt1_max_mass_rel_err": cgssplt1_max_mass_err,
+        "cgssplt1_max_f32_moment_rel_err": cgssplt1_max_f32_err,
+        "cgssplt1_roundtrip_passed": bool(
+            cgssplt1_max_mass_err < 1.0e-12 and cgssplt1_max_f32_err < CGSSPLT1_F32_MOMENT_TOL
+        ),
+        "total_cases": len(results),
+    }
+
+
 def run_benchmark(
     counts: Sequence[int] = DEFAULT_COUNTS,
     ratios: Sequence[float] = DEFAULT_RATIOS,
@@ -788,71 +1215,16 @@ def run_benchmark(
 
     for n_particles in counts:
         ensemble = generate_multiphase_galaxy(int(n_particles), seed=seed)
-        orig_moments = compute_global_moments(
-            ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
-        )
-        ref_image = project_gaussians_2d(
-            ensemble.positions_kpc,
-            ensemble.weights_msun,
-            ensemble.covariances_kpc2,
-            rotation=rotation,
-            grid_size=grid_size,
-            fov_kpc=fov_kpc,
+        results.extend(
+            _benchmark_ensemble(
+                ensemble=ensemble,
+                ratios=ratios,
+                rotation=rotation,
+                grid_size=grid_size,
+                fov_kpc=fov_kpc,
+            )
         )
 
-        for ratio in ratios:
-            lod = merge_octree_lod(ensemble, target_ratio=float(ratio))
-            merged_moments = compute_global_moments(
-                lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
-            )
-            moment_metrics = evaluate_moment_conservation(orig_moments, merged_moments)
-
-            rt_pos, rt_w, rt_cov = roundtrip_cgssplt1_quantization(
-                lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
-            )
-            rt_moments = compute_global_moments(rt_pos, rt_w, rt_cov)
-            cgssplt1_moment_metrics = evaluate_moment_conservation(orig_moments, rt_moments)
-
-            if float(ratio) <= 1.0 + 1.0e-12:
-                lod_image = ref_image
-            else:
-                lod_image = project_gaussians_2d(
-                    lod.positions_kpc,
-                    lod.weights_msun,
-                    lod.covariances_kpc2,
-                    rotation=rotation,
-                    grid_size=grid_size,
-                    fov_kpc=fov_kpc,
-                )
-
-            image_metrics = compute_image_metrics(ref_image, lod_image)
-            memory_metrics = compute_memory_metrics(ensemble.count, lod.count)
-            throughput_k_per_s = (
-                (ensemble.count / 1000.0) / max(lod.build_time_ms / 1000.0, 1.0e-9)
-            )
-
-            results.append(
-                {
-                    "n_particles": int(n_particles),
-                    "target_ratio": float(ratio),
-                    "achieved_ratio": lod.achieved_ratio,
-                    "n_splats": lod.count,
-                    "octree_base_depth": lod.octree_base_depth,
-                    "build_time_ms": lod.build_time_ms,
-                    "build_throughput_kparticles_per_s": throughput_k_per_s,
-                    "moments": moment_metrics,
-                    "cgssplt1_moments": cgssplt1_moment_metrics,
-                    "projection_2d": image_metrics,
-                    "memory": memory_metrics,
-                }
-            )
-
-    max_global_moment_err = max(r["moments"]["max_moment_rel_err"] for r in results)
-    cgssplt1_max_mass_err = max(r["cgssplt1_moments"]["mass_rel_err"] for r in results)
-    cgssplt1_max_f32_err = max(
-        max(r["cgssplt1_moments"]["com_rel_err"], r["cgssplt1_moments"]["cov_rel_err"])
-        for r in results
-    )
     return {
         "schema_version": "astro-3dgs-bench-v1",
         "scientific_boundary": (
@@ -860,6 +1232,7 @@ def run_benchmark(
             "1D synthetic absorption spectroscopy remains 100% on native particles/Voronoi cells."
         ),
         "config": {
+            "mode": "synthetic",
             "counts": [int(c) for c in counts],
             "ratios": [float(r) for r in ratios],
             "grid_size": int(grid_size),
@@ -872,16 +1245,71 @@ def run_benchmark(
             "grid_256_f32_mb": GRID_256_F32_BYTES / float(BYTES_PER_MB),
             "grid_256_u8_mb": GRID_256_U8_BYTES / float(BYTES_PER_MB),
         },
-        "summary": {
-            "max_moment_rel_err": max_global_moment_err,
-            "moment_conservation_passed": bool(max_global_moment_err < 1.0e-12),
-            "cgssplt1_max_mass_rel_err": cgssplt1_max_mass_err,
-            "cgssplt1_max_f32_moment_rel_err": cgssplt1_max_f32_err,
-            "cgssplt1_roundtrip_passed": bool(
-                cgssplt1_max_mass_err < 1.0e-12 and cgssplt1_max_f32_err < CGSSPLT1_F32_MOMENT_TOL
-            ),
-            "total_cases": len(results),
+        "summary": _summarize_results(results),
+        "results": results,
+    }
+
+
+def run_hdf5_benchmark(
+    hdf5_path: str | Path,
+    ratios: Sequence[float] = DEFAULT_RATIOS,
+    grid_size: int = DEFAULT_GRID_SIZE,
+    fov_kpc: float | None = None,
+    seed: int = DEFAULT_SEED,
+    inclination_deg: float = 35.0,
+    azimuth_deg: float = 25.0,
+    max_particles: int | None = None,
+    hsml_to_sigma: float = DEFAULT_HSML_TO_SIGMA,
+) -> dict[str, Any]:
+    """Run the Astro-3DGS LOD benchmark on real PartType0 gas particles from an HDF5 snapshot."""
+    ensemble, metadata = load_hdf5_gas_particles(
+        hdf5_path,
+        max_particles=max_particles,
+        seed=seed,
+        hsml_to_sigma=hsml_to_sigma,
+        center=True,
+    )
+    orig_moments = compute_global_moments(
+        ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
+    )
+    effective_fov_kpc = (
+        float(fov_kpc)
+        if fov_kpc is not None
+        else max(6.0 * orig_moments.rms_radius_kpc, 1.0e-3)
+    )
+    rotation = make_camera_rotation(inclination_deg=inclination_deg, azimuth_deg=azimuth_deg)
+    results = _benchmark_ensemble(
+        ensemble=ensemble,
+        ratios=ratios,
+        rotation=rotation,
+        grid_size=grid_size,
+        fov_kpc=effective_fov_kpc,
+    )
+
+    return {
+        "schema_version": "astro-3dgs-bench-v1",
+        "scientific_boundary": (
+            "Training-free Astro-3DGS strictly for 3D & 2D rendering; "
+            "1D synthetic absorption spectroscopy remains 100% on native particles/Voronoi cells."
+        ),
+        "snapshot": metadata.to_dict(),
+        "config": {
+            "mode": "hdf5",
+            "counts": [int(ensemble.count)],
+            "ratios": [float(r) for r in ratios],
+            "grid_size": int(grid_size),
+            "fov_kpc": effective_fov_kpc,
+            "seed": int(seed),
+            "inclination_deg": float(inclination_deg),
+            "azimuth_deg": float(azimuth_deg),
+            "max_particles": int(max_particles) if max_particles is not None else None,
+            "hsml_to_sigma": float(hsml_to_sigma),
+            "splat_header_bytes": SPLAT_PACK_HEADER_BYTES,
+            "splat_record_bytes": SPLAT_RECORD_BYTES,
+            "grid_256_f32_mb": GRID_256_F32_BYTES / float(BYTES_PER_MB),
+            "grid_256_u8_mb": GRID_256_U8_BYTES / float(BYTES_PER_MB),
         },
+        "summary": _summarize_results(results),
         "results": results,
     }
 
@@ -895,40 +1323,54 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         f"> **Scientific Boundary:** {report['scientific_boundary']}",
         "",
-        (
-            f"- **Seed:** `{cfg['seed']}` | **2D Projection Grid:** `{cfg['grid_size']}x{cfg['grid_size']}` "
-            f"(`{cfg['fov_kpc']:.1f} kpc` FOV, inclination `{cfg['inclination_deg']:.1f} deg`)"
-        ),
-        (
-            f"- **Format:** `CGSSPLT1` (`{cfg['splat_header_bytes']} B` header + `{cfg['splat_record_bytes']} B/splat`) "
-            f"vs. uniform `256^3` voxel grids (`{cfg['grid_256_f32_mb']:.1f} MB` float32 / "
-            f"`{cfg['grid_256_u8_mb']:.1f} MB` uint8)"
-        ),
-        (
-            f"- **Float64 Exact Moment Conservation (< 1e-12):** "
-            f"`{'PASS' if summary['moment_conservation_passed'] else 'FAIL'}` "
-            f"(worst relative error `{summary['max_moment_rel_err']:.2e}`)"
-        ),
-        (
-            f"- **CGSSPLT1 64-Byte Quantized Round-Trip Moments (f64 mass < 1e-12; f32 pos/cov < 1e-5):** "
-            f"`{'PASS' if summary['cgssplt1_roundtrip_passed'] else 'FAIL'}` "
-            f"(worst f64 mass `{summary['cgssplt1_max_mass_rel_err']:.2e}`, "
-            f"worst f32 pos/cov `{summary['cgssplt1_max_f32_moment_rel_err']:.2e}`)"
-        ),
-        "",
-        (
-            "| Particles | Target LOD | Splats | Achieved Ratio | "
-            "0th Err (f64) | 1st Err (f64) | 2nd Err (f64) | CGSSPLT1 f32 Err | "
-            "2D Rel L2 | 2D PSNR (dB) | "
-            "Size (MB) | vs 256^3 f32 | vs 256^3 u8 | Build (ms) |"
-        ),
-        (
-            "|---:|---:|---:|---:|"
-            "---:|---:|---:|---:|"
-            "---:|---:|"
-            "---:|---:|---:|---:|"
-        ),
     ]
+    if "snapshot" in report:
+        snap = report["snapshot"]
+        box_str = f"{snap['box_size_kpc']:.1f} kpc" if snap.get("box_size_kpc") is not None else "n/a"
+        lines.append(
+            f"- **Snapshot:** `{Path(snap['path']).name}` ({snap['sim_code']}) | "
+            f"**Radius:** `{snap['radius_source']}` | "
+            f"**z:** `{snap['redshift']:.3f}` | **h:** `{snap['hubble_param']:.4f}` | "
+            f"**BoxSize:** `{box_str}` | "
+            f"**Gas Particles:** `{snap['loaded_particles']:,}` / `{snap['total_gas_particles']:,}`"
+        )
+    lines.extend(
+        [
+            (
+                f"- **Seed:** `{cfg['seed']}` | **2D Projection Grid:** `{cfg['grid_size']}x{cfg['grid_size']}` "
+                f"(`{cfg['fov_kpc']:.1f} kpc` FOV, inclination `{cfg['inclination_deg']:.1f} deg`)"
+            ),
+            (
+                f"- **Format:** `CGSSPLT1` (`{cfg['splat_header_bytes']} B` header + `{cfg['splat_record_bytes']} B/splat`) "
+                f"vs. uniform `256^3` voxel grids (`{cfg['grid_256_f32_mb']:.1f} MB` float32 / "
+                f"`{cfg['grid_256_u8_mb']:.1f} MB` uint8)"
+            ),
+            (
+                f"- **Float64 Exact Moment Conservation (< 1e-12):** "
+                f"`{'PASS' if summary['moment_conservation_passed'] else 'FAIL'}` "
+                f"(worst relative error `{summary['max_moment_rel_err']:.2e}`)"
+            ),
+            (
+                f"- **CGSSPLT1 64-Byte Quantized Round-Trip Moments (f64 mass < 1e-12; f32 pos/cov < 1e-5):** "
+                f"`{'PASS' if summary['cgssplt1_roundtrip_passed'] else 'FAIL'}` "
+                f"(worst f64 mass `{summary['cgssplt1_max_mass_rel_err']:.2e}`, "
+                f"worst f32 pos/cov `{summary['cgssplt1_max_f32_moment_rel_err']:.2e}`)"
+            ),
+            "",
+            (
+                "| Particles | Target LOD | Splats | Achieved Ratio | "
+                "0th Err (f64) | 1st Err (f64) | 2nd Err (f64) | CGSSPLT1 f32 Err | "
+                "2D Rel L2 | 2D PSNR (dB) | "
+                "Size (MB) | vs 256^3 f32 | vs 256^3 u8 | Build (ms) |"
+            ),
+            (
+                "|---:|---:|---:|---:|"
+                "---:|---:|---:|---:|"
+                "---:|---:|"
+                "---:|---:|---:|---:|"
+            ),
+        ]
+    )
 
     for row in report["results"]:
         mom = row["moments"]
@@ -963,11 +1405,29 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         description="Reproducible Training-Free Astro-3DGS vs. Grid/SPH Benchmark Harness"
     )
     parser.add_argument(
+        "--hdf5",
+        type=Path,
+        default=None,
+        help="Path to a real FIRE-2/GIZMO, IllustrisTNG/Arepo, or EAGLE/SIMBA HDF5 snapshot",
+    )
+    parser.add_argument(
+        "--max-particles",
+        type=int,
+        default=None,
+        help="Optional deterministic gas-particle subsample cap when using --hdf5",
+    )
+    parser.add_argument(
+        "--hsml-to-sigma",
+        type=float,
+        default=DEFAULT_HSML_TO_SIGMA,
+        help="Gaussian 1-sigma fraction of SPH SmoothingLength / Voronoi radius in --hdf5 mode (default: 0.5)",
+    )
+    parser.add_argument(
         "--counts",
         type=int,
         nargs="+",
         default=list(DEFAULT_COUNTS),
-        help="Particle counts to benchmark (default: 10000 30000 100000)",
+        help="Particle counts to benchmark in synthetic mode (default: 10000 30000 100000)",
     )
     parser.add_argument(
         "--ratios",
@@ -985,8 +1445,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--fov-kpc",
         type=float,
-        default=DEFAULT_FOV_KPC,
-        help="2D projection field-of-view in kpc (default: 70.0)",
+        default=None,
+        help="2D projection field-of-view in kpc (default: 70.0 synthetic; auto 6*R_rms for --hdf5)",
     )
     parser.add_argument(
         "--seed",
@@ -1016,13 +1476,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    report = run_benchmark(
-        counts=args.counts,
-        ratios=args.ratios,
-        grid_size=args.grid_size,
-        fov_kpc=args.fov_kpc,
-        seed=args.seed,
-    )
+    if args.hdf5 is not None:
+        try:
+            report = run_hdf5_benchmark(
+                hdf5_path=args.hdf5,
+                ratios=args.ratios,
+                grid_size=args.grid_size,
+                fov_kpc=args.fov_kpc,
+                seed=args.seed,
+                max_particles=args.max_particles,
+                hsml_to_sigma=args.hsml_to_sigma,
+            )
+        except H5pyUnavailableError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        report = run_benchmark(
+            counts=args.counts,
+            ratios=args.ratios,
+            grid_size=args.grid_size,
+            fov_kpc=DEFAULT_FOV_KPC if args.fov_kpc is None else args.fov_kpc,
+            seed=args.seed,
+        )
     md = render_markdown_report(report)
 
     if args.json_out is not None:

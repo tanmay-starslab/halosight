@@ -460,7 +460,7 @@ export class ExplorerHud {
             data-slot="story-collapse"
             aria-expanded="true"
             aria-label="Collapse guide card"
-            title="Collapse or expand guide"
+            data-tooltip="Collapse or expand guide"
           >−</button>
         </div>
 

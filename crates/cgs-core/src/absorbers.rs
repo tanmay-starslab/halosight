@@ -118,14 +118,6 @@ fn cell_columns(samples: &[RayCellSample], k: usize) -> Vec<f64> {
         .collect()
 }
 
-fn weighted_v(samples: &[RayCellSample], col: &[f64], a: usize, b: usize) -> f64 {
-    let n: f64 = col[a..b].iter().sum();
-    let nv: f64 = (a..b)
-        .map(|i| col[i] * finite_or(samples[i].v_los_kms, 0.0))
-        .sum();
-    nv / n.max(f64::MIN_POSITIVE)
-}
-
 #[inline]
 fn finite_or(x: f64, fallback: f64) -> f64 {
     if x.is_finite() {
@@ -135,13 +127,32 @@ fn finite_or(x: f64, fallback: f64) -> f64 {
     }
 }
 
-fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, a: usize, b: usize) -> Absorber {
-    let n: f64 = col[a..b].iter().sum();
-    let w = |f: &dyn Fn(&RayCellSample) -> f64| -> f64 {
-        (a..b).map(|i| col[i] * f(&samples[i])).sum::<f64>() / n
-    };
-    let v = weighted_v(samples, col, a, b);
-    let var = w(&|s| (finite_or(s.v_los_kms, 0.0) - v).powi(2));
+/// Single-pass absorber summary reusing precomputed total column `n` and column-weighted `nv`.
+fn summarize(
+    samples: &[RayCellSample],
+    col: &[f64],
+    ion: IonId,
+    a: usize,
+    b: usize,
+    n: f64,
+    nv: f64,
+) -> Absorber {
+    let inv_n = 1.0 / n.max(f64::MIN_POSITIVE);
+    let v = nv * inv_n;
+    let mut sum_var = 0.0_f64;
+    let mut sum_log_t = 0.0_f64;
+    let mut sum_log_nh = 0.0_f64;
+    let mut sum_log_z = 0.0_f64;
+    for i in a..b {
+        let c = col[i];
+        let s = &samples[i];
+        let dv = finite_or(s.v_los_kms, 0.0) - v;
+        sum_var += c * dv * dv;
+        sum_log_t += c * finite_or(s.temp_k, 1.0).max(1.0).log10();
+        sum_log_nh += c * finite_or(s.nh_cm3, 1e-30).max(1e-30).log10();
+        sum_log_z += c * finite_or(s.z_zsun, 1e-10).max(1e-10).log10();
+    }
+    let var = sum_var * inv_n;
     Absorber {
         ion: ion.spec().name.to_string(),
         sample_start: a,
@@ -151,9 +162,9 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, a: usize, b: us
         log_n: n.log10(),
         v_los_kms: v,
         sigma_v_kms: var.max(0.0).sqrt(),
-        log_t: w(&|s| finite_or(s.temp_k, 1.0).max(1.0).log10()),
-        log_nh: w(&|s| finite_or(s.nh_cm3, 1e-30).max(1e-30).log10()),
-        log_z: w(&|s| finite_or(s.z_zsun, 1e-10).max(1e-10).log10()),
+        log_t: sum_log_t * inv_n,
+        log_nh: sum_log_nh * inv_n,
+        log_z: sum_log_z * inv_n,
     }
 }
 
@@ -172,8 +183,15 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
     free.sort_unstable_by(|&a, &b| dens(b).total_cmp(&dens(a)));
     // Every pass masks at least the densest free cell, so n passes always suffice.
     for _ in 0..n {
-        free.retain(|&i| !masked[i]);
-        let remaining: f64 = free.iter().map(|&i| col[i]).sum();
+        let mut remaining = 0.0_f64;
+        free.retain(|&i| {
+            if !masked[i] {
+                remaining += col[i];
+                true
+            } else {
+                false
+            }
+        });
         if free.is_empty() || remaining < n_min {
             break;
         }
@@ -210,10 +228,13 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
     let mut merged: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(pieces.len());
     let mean_v = |nn: f64, nv: f64| nv / nn.max(f64::MIN_POSITIVE);
     for (a, b) in pieces {
-        let nn: f64 = col[a..b].iter().sum();
-        let nv: f64 = (a..b)
-            .map(|i| col[i] * finite_or(samples[i].v_los_kms, 0.0))
-            .sum();
+        let mut nn = 0.0_f64;
+        let mut nv = 0.0_f64;
+        for i in a..b {
+            let c = col[i];
+            nn += c;
+            nv += c * finite_or(samples[i].v_los_kms, 0.0);
+        }
         if let Some(last) = merged.last_mut() {
             if last.1 == a && (mean_v(last.2, last.3) - mean_v(nn, nv)).abs() < cfg.velocity_res_kms
             {
@@ -229,7 +250,7 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
     merged
         .into_iter()
         .filter(|m| m.2 >= n_min)
-        .map(|(a, b, _, _)| summarize(samples, &col, ion, a, b))
+        .map(|(a, b, nn, nv)| summarize(samples, &col, ion, a, b, nn, nv))
         .collect()
 }
 
@@ -412,6 +433,51 @@ mod tests {
             },
         ] {
             assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn test_wave98a_absorbers_golden_parity() {
+        let mut samples = ray(&[(15, 22, 2.5e-8, -35.0), (22, 28, 4.0e-9, -31.0), (60, 68, 9.0e-9, 72.0)]);
+        for (i, s) in samples.iter_mut().enumerate() {
+            s.temp_k = 1.0e4 * (1.0 + 0.1 * (i as f64));
+            s.nh_cm3 = 1.0e-3 * (1.0 + 0.02 * (i as f64));
+            s.z_zsun = 0.1 + 0.005 * (i as f64);
+            s.v_los_kms += 0.3 * ((i % 5) as f64 - 2.0);
+        }
+        let cfg = SpiceConfig::default();
+        let abs = spice_extract(&samples, IonId::HI, &cfg);
+        assert_eq!(abs.len(), 2);
+
+        let col = cell_columns(&samples, IonId::HI.index());
+        for a in &abs {
+            let n: f64 = col[a.sample_start..a.sample_end].iter().sum();
+            let v: f64 = (a.sample_start..a.sample_end)
+                .map(|i| col[i] * samples[i].v_los_kms)
+                .sum::<f64>()
+                / n;
+            let var: f64 = (a.sample_start..a.sample_end)
+                .map(|i| col[i] * (samples[i].v_los_kms - v).powi(2))
+                .sum::<f64>()
+                / n;
+            let log_t: f64 = (a.sample_start..a.sample_end)
+                .map(|i| col[i] * samples[i].temp_k.log10())
+                .sum::<f64>()
+                / n;
+            let log_nh: f64 = (a.sample_start..a.sample_end)
+                .map(|i| col[i] * samples[i].nh_cm3.log10())
+                .sum::<f64>()
+                / n;
+            let log_z: f64 = (a.sample_start..a.sample_end)
+                .map(|i| col[i] * samples[i].z_zsun.log10())
+                .sum::<f64>()
+                / n;
+            assert!((a.log_n - n.log10()).abs() <= 1e-12);
+            assert!((a.v_los_kms - v).abs() <= 1e-12);
+            assert!((a.sigma_v_kms - var.sqrt()).abs() <= 1e-12);
+            assert!((a.log_t - log_t).abs() <= 1e-12);
+            assert!((a.log_nh - log_nh).abs() <= 1e-12);
+            assert!((a.log_z - log_z).abs() <= 1e-12);
         }
     }
 }

@@ -14,6 +14,7 @@ const HC_ERG_CM: f64 = 1.986_445_857e-16;
 const KB_CM1_PER_K: f64 = 0.695_034_800;
 /// Collisional de-excitation prefactor 8.629e-6 cm^3 s^-1 K^(1/2).
 const COLL_PREFACTOR: f64 = 8.629e-6;
+const LN_10: f64 = std::f64::consts::LN_10;
 
 /// Canonical BibTeX citation for PyNeb (Luridiana et al. 2015).
 pub const PYNEB_BIBTEX: &str = r#"@ARTICLE{Luridiana2015A&A...573A..42L,
@@ -52,6 +53,97 @@ pub struct FiveLevelAtom {
     pub omega_alpha: f64,
 }
 
+/// Temperature-cached collisional rate coefficients for a [`FiveLevelAtom`] at fixed `T_e`.
+/// Eliminates repeated `powf`, `sqrt`, and `exp` calls across density bisection loops.
+struct AtomTempCache<'a> {
+    atom: &'a FiveLevelAtom,
+    q_ij: [[f64; 5]; 5],
+    q_ji: [[f64; 5]; 5],
+}
+
+impl<'a> AtomTempCache<'a> {
+    fn new(atom: &'a FiveLevelAtom, te_k: f64) -> Self {
+        let te = te_k.clamp(1_000.0, 100_000.0);
+        let sqrt_te = te.sqrt();
+        let t4_factor = (te * 1.0e-4).powf(atom.omega_alpha);
+        let coll_scale = COLL_PREFACTOR * t4_factor / sqrt_te;
+        let neg_inv_kt = -1.0 / (KB_CM1_PER_K * te);
+
+        let mut q_ij = [[0.0_f64; 5]; 5];
+        let mut q_ji = [[0.0_f64; 5]; 5];
+        for i in 0..5 {
+            let inv_gi = 1.0 / atom.g[i];
+            for j in (i + 1)..5 {
+                let q_down = coll_scale * atom.omega_10k[i][j] / atom.g[j];
+                let delta_e_cm1 = (atom.energy_cm1[j] - atom.energy_cm1[i]).max(0.0);
+                let boltz = (delta_e_cm1 * neg_inv_kt).exp();
+                let q_up = (atom.g[j] * inv_gi) * q_down * boltz;
+                q_ij[i][j] = q_up;
+                q_ji[j][i] = q_down;
+            }
+        }
+        Self { atom, q_ij, q_ji }
+    }
+
+    #[inline]
+    fn level_populations(&self, ne_cm3: f64) -> [f64; 5] {
+        let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
+        let mut rate = [[0.0_f64; 5]; 5];
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                rate[i][j] = ne * self.q_ij[i][j];
+                rate[j][i] = self.atom.a_ji[j][i] + ne * self.q_ji[j][i];
+            }
+        }
+        solve_populations_from_rates(&rate)
+    }
+
+    #[inline]
+    fn line_ratio(&self, u1: usize, l1: usize, u2: usize, l2: usize, ne_cm3: f64) -> f64 {
+        let pops = self.level_populations(ne_cm3);
+        let num = pops[u1] * self.atom.a_ji[u1][l1] * (self.atom.energy_cm1[u1] - self.atom.energy_cm1[l1]).max(0.0);
+        let den = pops[u2] * self.atom.a_ji[u2][l2] * (self.atom.energy_cm1[u2] - self.atom.energy_cm1[l2]).max(0.0);
+        if den > 0.0 { num / den } else { 0.0 }
+    }
+}
+
+#[inline]
+fn solve_populations_from_rates(rate: &[[f64; 5]; 5]) -> [f64; 5] {
+    let mut mat = [[0.0_f64; 5]; 5];
+    let mut rhs = [0.0_f64; 5];
+    for row in 0..4 {
+        let lvl = row + 1;
+        let mut loss = 0.0;
+        for other in 0..5 {
+            if other != lvl {
+                mat[row][other] = rate[other][lvl];
+                loss += rate[lvl][other];
+            }
+        }
+        mat[row][lvl] = -loss;
+        rhs[row] = 0.0;
+    }
+    mat[4] = [1.0; 5];
+    rhs[4] = 1.0;
+
+    let sol = solve_5x5(mat, rhs);
+    let mut out = [0.0_f64; 5];
+    let mut sum = 0.0;
+    for i in 0..5 {
+        out[i] = sol[i].max(0.0);
+        sum += out[i];
+    }
+    if sum > 0.0 {
+        let inv_sum = 1.0 / sum;
+        for v in &mut out {
+            *v *= inv_sum;
+        }
+    } else {
+        out[0] = 1.0;
+    }
+    out
+}
+
 impl FiveLevelAtom {
     /// Solve the 5-level statistical equilibrium equations for fractional level populations n_i
     /// (normalized so sum_i n_i = 1) at electron temperature `te_k` (K) and density `ne_cm3` (cm^-3).
@@ -59,58 +151,26 @@ impl FiveLevelAtom {
         let te = te_k.clamp(1_000.0, 100_000.0);
         let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
         let sqrt_te = te.sqrt();
-        let t4_factor = (te / 1.0e4).powf(self.omega_alpha);
+        let t4_factor = (te * 1.0e-4).powf(self.omega_alpha);
+        let coll_scale = COLL_PREFACTOR * t4_factor / sqrt_te;
+        let neg_inv_kt = -1.0 / (KB_CM1_PER_K * te);
 
         // Build rate matrix R[from][to] = transition rate from level `from` to level `to` (s^-1).
         let mut rate = [[0.0_f64; 5]; 5];
         for i in 0..5 {
+            let inv_gi = 1.0 / self.g[i];
             for j in (i + 1)..5 {
-                let omega = self.omega_10k[i][j] * t4_factor;
-                let q_ji = COLL_PREFACTOR * omega / (self.g[j] * sqrt_te);
+                let q_ji = coll_scale * self.omega_10k[i][j] / self.g[j];
                 let delta_e_cm1 = (self.energy_cm1[j] - self.energy_cm1[i]).max(0.0);
-                let boltz = (-delta_e_cm1 / (KB_CM1_PER_K * te)).exp();
-                let q_ij = (self.g[j] / self.g[i]) * q_ji * boltz;
+                let boltz = (delta_e_cm1 * neg_inv_kt).exp();
+                let q_ij = (self.g[j] * inv_gi) * q_ji * boltz;
 
                 rate[i][j] = ne * q_ij;
                 rate[j][i] = self.a_ji[j][i] + ne * q_ji;
             }
         }
 
-        // Linear system M * n = b.
-        // Rows 0..4: equilibrium for levels 1..5; Row 4: normalization sum_j n_j = 1.
-        let mut mat = [[0.0_f64; 5]; 5];
-        let mut rhs = [0.0_f64; 5];
-        for row in 0..4 {
-            let lvl = row + 1;
-            let mut loss = 0.0;
-            for other in 0..5 {
-                if other != lvl {
-                    mat[row][other] = rate[other][lvl];
-                    loss += rate[lvl][other];
-                }
-            }
-            mat[row][lvl] = -loss;
-            rhs[row] = 0.0;
-        }
-        mat[4] = [1.0; 5];
-        rhs[4] = 1.0;
-
-        let sol = solve_5x5(mat, rhs);
-        // Clamp numerical dust and renormalize.
-        let mut out = [0.0_f64; 5];
-        let mut sum = 0.0;
-        for i in 0..5 {
-            out[i] = sol[i].max(0.0);
-            sum += out[i];
-        }
-        if sum > 0.0 {
-            for v in &mut out {
-                *v /= sum;
-            }
-        } else {
-            out[0] = 1.0;
-        }
-        out
+        solve_populations_from_rates(&rate)
     }
 
     /// Volume emissivity per ion per electron j_{ji}(T_e, n_e) in erg cm^3 s^-1
@@ -121,10 +181,30 @@ impl FiveLevelAtom {
             return 0.0;
         }
         let pops = self.level_populations(te_k, ne_cm3);
+        self.line_emissivity_from_pops(&pops, upper, lower, ne_cm3)
+    }
+
+    #[inline]
+    fn line_emissivity_from_pops(
+        &self,
+        pops: &[f64; 5],
+        upper: usize,
+        lower: usize,
+        ne_cm3: f64,
+    ) -> f64 {
         let ne = ne_cm3.clamp(1.0e-2, 1.0e9);
         let delta_e_cm1 = (self.energy_cm1[upper] - self.energy_cm1[lower]).max(0.0);
         let h_nu = HC_ERG_CM * delta_e_cm1;
         (pops[upper] / ne) * self.a_ji[upper][lower] * h_nu
+    }
+
+    /// Evaluate the emissivity ratio `j(u1->l1) / j(u2->l2)` with a single 5x5 population solve.
+    #[inline]
+    fn line_ratio(&self, u1: usize, l1: usize, u2: usize, l2: usize, te_k: f64, ne_cm3: f64) -> f64 {
+        let pops = self.level_populations(te_k, ne_cm3);
+        let num = pops[u1] * self.a_ji[u1][l1] * (self.energy_cm1[u1] - self.energy_cm1[l1]).max(0.0);
+        let den = pops[u2] * self.a_ji[u2][l2] * (self.energy_cm1[u2] - self.energy_cm1[l2]).max(0.0);
+        if den > 0.0 { num / den } else { 0.0 }
     }
 }
 
@@ -134,8 +214,9 @@ fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> [f64; 5] {
         let mut pivot_row = col;
         let mut max_abs = a[col][col].abs();
         for (r, row) in a.iter().enumerate().skip(col + 1) {
-            if row[col].abs() > max_abs {
-                max_abs = row[col].abs();
+            let v = row[col].abs();
+            if v > max_abs {
+                max_abs = v;
                 pivot_row = r;
             }
         }
@@ -146,9 +227,9 @@ fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> [f64; 5] {
             a.swap(col, pivot_row);
             b.swap(col, pivot_row);
         }
-        let pivot = a[col][col];
+        let inv_pivot = 1.0 / a[col][col];
         for r in (col + 1)..5 {
-            let factor = a[r][col] / pivot;
+            let factor = a[r][col] * inv_pivot;
             a[r][col] = 0.0;
             for c in (col + 1)..5 {
                 a[r][c] -= factor * a[col][c];
@@ -172,8 +253,7 @@ fn solve_5x5(mut a: [[f64; 5]; 5], mut b: [f64; 5]) -> [f64; 5] {
     x
 }
 
-/// Standard PyNeb atomic dataset for `[O III]` (Storey et al. 2014; Froese Fischer & Tachiev 2004).
-pub fn atom_o3() -> FiveLevelAtom {
+const fn atom_o3_const() -> FiveLevelAtom {
     let mut a = [[0.0; 5]; 5];
     // 0: 3P0, 1: 3P1, 2: 3P2, 3: 1D2, 4: 1S0
     a[1][0] = 2.61e-5;
@@ -208,8 +288,7 @@ pub fn atom_o3() -> FiveLevelAtom {
     }
 }
 
-/// Standard PyNeb atomic dataset for `[N II]` (Tayal 2011; Froese Fischer & Tachiev 2004).
-pub fn atom_n2() -> FiveLevelAtom {
+const fn atom_n2_const() -> FiveLevelAtom {
     let mut a = [[0.0; 5]; 5];
     // 0: 3P0, 1: 3P1, 2: 3P2, 3: 1D2, 4: 1S0
     a[1][0] = 2.08e-6;
@@ -244,8 +323,7 @@ pub fn atom_n2() -> FiveLevelAtom {
     }
 }
 
-/// Standard PyNeb atomic dataset for `[S II]` (Tayal & Zatsarinny 2010; Podobedova et al. 2009).
-pub fn atom_s2() -> FiveLevelAtom {
+const fn atom_s2_const() -> FiveLevelAtom {
     let mut a = [[0.0; 5]; 5];
     // 0: 4S3/2, 1: 2D3/2, 2: 2D5/2, 3: 2P1/2, 4: 2P3/2
     a[1][0] = 6.84e-4; // 6731 A
@@ -283,8 +361,7 @@ pub fn atom_s2() -> FiveLevelAtom {
     }
 }
 
-/// Standard PyNeb atomic dataset for `[O II]` (Kisielius et al. 2009; Zeippen 1982).
-pub fn atom_o2() -> FiveLevelAtom {
+const fn atom_o2_const() -> FiveLevelAtom {
     let mut a = [[0.0; 5]; 5];
     // 0: 4S3/2, 1: 2D5/2, 2: 2D3/2, 3: 2P3/2, 4: 2P1/2
     a[1][0] = 3.06e-5; // 3729 A
@@ -321,8 +398,7 @@ pub fn atom_o2() -> FiveLevelAtom {
     }
 }
 
-/// Standard PyNeb atomic dataset for `[Ar IV]` (Ramsbottom & Bell 1997; Mendoza & Zeippen 1982).
-pub fn atom_ar4() -> FiveLevelAtom {
+const fn atom_ar4_const() -> FiveLevelAtom {
     let mut a = [[0.0; 5]; 5];
     // 0: 4S3/2, 1: 2D3/2, 2: 2D5/2, 3: 2P1/2, 4: 2P3/2
     a[1][0] = 2.23e-2; // 4740 A
@@ -359,49 +435,65 @@ pub fn atom_ar4() -> FiveLevelAtom {
     }
 }
 
+static ATOM_O3: FiveLevelAtom = atom_o3_const();
+static ATOM_N2: FiveLevelAtom = atom_n2_const();
+static ATOM_S2: FiveLevelAtom = atom_s2_const();
+static ATOM_O2: FiveLevelAtom = atom_o2_const();
+static ATOM_AR4: FiveLevelAtom = atom_ar4_const();
+
+/// Standard PyNeb atomic dataset for `[O III]` (Storey et al. 2014; Froese Fischer & Tachiev 2004).
+pub fn atom_o3() -> FiveLevelAtom {
+    ATOM_O3.clone()
+}
+
+/// Standard PyNeb atomic dataset for `[N II]` (Tayal 2011; Froese Fischer & Tachiev 2004).
+pub fn atom_n2() -> FiveLevelAtom {
+    ATOM_N2.clone()
+}
+
+/// Standard PyNeb atomic dataset for `[S II]` (Tayal & Zatsarinny 2010; Podobedova et al. 2009).
+pub fn atom_s2() -> FiveLevelAtom {
+    ATOM_S2.clone()
+}
+
+/// Standard PyNeb atomic dataset for `[O II]` (Kisielius et al. 2009; Zeippen 1982).
+pub fn atom_o2() -> FiveLevelAtom {
+    ATOM_O2.clone()
+}
+
+/// Standard PyNeb atomic dataset for `[Ar IV]` (Ramsbottom & Bell 1997; Mendoza & Zeippen 1982).
+pub fn atom_ar4() -> FiveLevelAtom {
+    ATOM_AR4.clone()
+}
+
 /// Case B H-beta volume emissivity j_{Hbeta}(T_e, n_e) in erg cm^3 s^-1
 /// (Storey & Hummer 1995 / Osterbrock & Ferland 2006).
 pub fn hbeta_emissivity(te_k: f64, ne_cm3: f64) -> f64 {
-    let t4 = (te_k.clamp(1_000.0, 100_000.0)) / 1.0e4;
+    let t4 = te_k.clamp(1_000.0, 100_000.0) * 1.0e-4;
     let log_ne = ne_cm3.clamp(1.0, 1.0e8).log10();
     let ne_corr = 1.0 + 0.008 * (log_ne - 2.0);
     1.238e-25 * t4.powf(-0.874) * ne_corr.clamp(0.92, 1.12)
 }
 
-/// Evaluate the 5 supported nebular diagnostic line ratios at `(te_k, ne_cm3)`.
+/// Evaluate the 5 supported nebular diagnostic line ratios at `(te_k, ne_cm3)` using a single 5x5 solve.
 pub fn ratio_o3_4363_5007(te_k: f64, ne_cm3: f64) -> f64 {
-    let atom = atom_o3();
-    let j4363 = atom.line_emissivity(4, 3, te_k, ne_cm3);
-    let j5007 = atom.line_emissivity(3, 2, te_k, ne_cm3);
-    if j5007 > 0.0 { j4363 / j5007 } else { 0.0 }
+    ATOM_O3.line_ratio(4, 3, 3, 2, te_k, ne_cm3)
 }
 
 pub fn ratio_n2_5755_6584(te_k: f64, ne_cm3: f64) -> f64 {
-    let atom = atom_n2();
-    let j5755 = atom.line_emissivity(4, 3, te_k, ne_cm3);
-    let j6584 = atom.line_emissivity(3, 2, te_k, ne_cm3);
-    if j6584 > 0.0 { j5755 / j6584 } else { 0.0 }
+    ATOM_N2.line_ratio(4, 3, 3, 2, te_k, ne_cm3)
 }
 
 pub fn ratio_s2_6716_6731(te_k: f64, ne_cm3: f64) -> f64 {
-    let atom = atom_s2();
-    let j6716 = atom.line_emissivity(2, 0, te_k, ne_cm3);
-    let j6731 = atom.line_emissivity(1, 0, te_k, ne_cm3);
-    if j6731 > 0.0 { j6716 / j6731 } else { 0.0 }
+    ATOM_S2.line_ratio(2, 0, 1, 0, te_k, ne_cm3)
 }
 
 pub fn ratio_o2_3729_3726(te_k: f64, ne_cm3: f64) -> f64 {
-    let atom = atom_o2();
-    let j3729 = atom.line_emissivity(1, 0, te_k, ne_cm3);
-    let j3726 = atom.line_emissivity(2, 0, te_k, ne_cm3);
-    if j3726 > 0.0 { j3729 / j3726 } else { 0.0 }
+    ATOM_O2.line_ratio(1, 0, 2, 0, te_k, ne_cm3)
 }
 
 pub fn ratio_ar4_4711_4740(te_k: f64, ne_cm3: f64) -> f64 {
-    let atom = atom_ar4();
-    let j4711 = atom.line_emissivity(2, 0, te_k, ne_cm3);
-    let j4740 = atom.line_emissivity(1, 0, te_k, ne_cm3);
-    if j4740 > 0.0 { j4711 / j4740 } else { 0.0 }
+    ATOM_AR4.line_ratio(2, 0, 1, 0, te_k, ne_cm3)
 }
 
 /// Supported temperature diagnostic identifiers.
@@ -506,26 +598,34 @@ pub fn solve_ne_at_te(diag: DensityDiagnostic, target_ratio: f64, te_k: f64) -> 
     if !target_ratio.is_finite() || target_ratio <= 0.0 {
         return None;
     }
+    let (atom, u1, l1, u2, l2) = match diag {
+        DensityDiagnostic::Sii6716_6731 => (&ATOM_S2, 2, 0, 1, 0),
+        DensityDiagnostic::Oii3729_3726 => (&ATOM_O2, 1, 0, 2, 0),
+        DensityDiagnostic::Ariv4711_4740 => (&ATOM_AR4, 2, 0, 1, 0),
+    };
+    let cache = AtomTempCache::new(atom, te_k);
     let mut lo = 0.5_f64; // 3.16 cm^-3
     let mut hi = 6.5_f64; // 3.16e6 cm^-3
-    let r_lo = diag.evaluate(te_k, 10.0_f64.powf(lo));
-    let r_hi = diag.evaluate(te_k, 10.0_f64.powf(hi));
+    let ne_lo = (LN_10 * lo).exp();
+    let ne_hi = (LN_10 * hi).exp();
+    let r_lo = cache.line_ratio(u1, l1, u2, l2, ne_lo);
+    let r_hi = cache.line_ratio(u1, l1, u2, l2, ne_hi);
     if target_ratio >= r_lo {
-        return Some(10.0_f64.powf(lo));
+        return Some(ne_lo);
     }
     if target_ratio <= r_hi {
-        return Some(10.0_f64.powf(hi));
+        return Some(ne_hi);
     }
     for _ in 0..48 {
         let mid = 0.5 * (lo + hi);
-        let r_mid = diag.evaluate(te_k, 10.0_f64.powf(mid));
+        let r_mid = cache.line_ratio(u1, l1, u2, l2, (LN_10 * mid).exp());
         if r_mid > target_ratio {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    Some(10.0_f64.powf(0.5 * (lo + hi)))
+    Some((LN_10 * (0.5 * (lo + hi))).exp())
 }
 
 /// Solve simultaneous `(T_e, n_e)` intersection for a temperature diagnostic and a density
@@ -536,15 +636,18 @@ pub fn solve_cross_tem_den(
     d_diag: DensityDiagnostic,
     d_ratio: f64,
 ) -> Option<(f64, f64, usize)> {
+    let mut log_ne = 2.0_f64;
     let mut ne = 100.0_f64;
     let mut te = 10_000.0_f64;
     for iter in 1..=40 {
         let next_te = solve_te_at_ne(t_diag, t_ratio, ne)?;
         let next_ne = solve_ne_at_te(d_diag, d_ratio, next_te)?;
+        let next_log_ne = next_ne.log10();
         let rel_te = (next_te - te).abs() / next_te.max(1.0);
-        let rel_ne = (next_ne.log10() - ne.log10()).abs();
+        let rel_ne = (next_log_ne - log_ne).abs();
         te = 0.75 * next_te + 0.25 * te;
-        ne = 10.0_f64.powf(0.75 * next_ne.log10() + 0.25 * ne.log10());
+        log_ne = 0.75 * next_log_ne + 0.25 * log_ne;
+        ne = (LN_10 * log_ne).exp();
         if rel_te < 1.0e-5 && rel_ne < 1.0e-5 {
             return Some((next_te, next_ne, iter));
         }
@@ -1080,17 +1183,16 @@ pub fn run_pyneb_toolkit_with_primary_override(
     // 2. Build diagnostic locus curves across log10(n_e) in [1.0, 5.5] and T_e in [5000, 25000] K.
     let mut curves = Vec::with_capacity(5);
     let log_ne_min = 1.0_f64;
-    let log_ne_max = 5.5_f64;
+    let log_ne_step = (5.5_f64 - log_ne_min) / ((n_pts - 1) as f64);
     let te_min = 5_000.0_f64;
-    let te_max = 25_000.0_f64;
+    let te_step = (25_000.0_f64 - te_min) / ((n_pts - 1) as f64);
 
     for (td, tr) in temp_specs {
         let mut lne_vec = Vec::with_capacity(n_pts);
         let mut te_vec = Vec::with_capacity(n_pts);
         for k in 0..n_pts {
-            let frac = k as f64 / (n_pts - 1) as f64;
-            let lne = log_ne_min + frac * (log_ne_max - log_ne_min);
-            if let Some(te) = solve_te_at_ne(td, tr, 10.0_f64.powf(lne)) {
+            let lne = log_ne_min + (k as f64) * log_ne_step;
+            if let Some(te) = solve_te_at_ne(td, tr, (LN_10 * lne).exp()) {
                 lne_vec.push(lne);
                 te_vec.push(te);
             }
@@ -1112,8 +1214,7 @@ pub fn run_pyneb_toolkit_with_primary_override(
         let mut lne_vec = Vec::with_capacity(n_pts);
         let mut te_vec = Vec::with_capacity(n_pts);
         for k in 0..n_pts {
-            let frac = k as f64 / (n_pts - 1) as f64;
-            let te = te_min + frac * (te_max - te_min);
+            let te = te_min + (k as f64) * te_step;
             if let Some(ne) = solve_ne_at_te(dd, dr, te) {
                 lne_vec.push(ne.log10());
                 te_vec.push(te);
@@ -1134,20 +1235,17 @@ pub fn run_pyneb_toolkit_with_primary_override(
     }
 
     // 3. Ionic abundances: X^{i+}/H+ = (I_line / I_Hb) * (j_Hb / j_line).
-    let o2_atom = atom_o2();
-    let o3_atom = atom_o3();
-    let n2_atom = atom_n2();
-    let s2_atom = atom_s2();
-
     let j_hb_low = hbeta_emissivity(te_low, ne_primary);
     let j_hb_high = hbeta_emissivity(te_high, ne_primary);
 
-    let j_o2_3727 =
-        o2_atom.line_emissivity(1, 0, te_low, ne_primary) + o2_atom.line_emissivity(2, 0, te_low, ne_primary);
-    let j_o3_5007 = o3_atom.line_emissivity(3, 2, te_high, ne_primary);
-    let j_n2_6584 = n2_atom.line_emissivity(3, 2, te_low, ne_primary);
-    let j_s2_6724 =
-        s2_atom.line_emissivity(2, 0, te_low, ne_primary) + s2_atom.line_emissivity(1, 0, te_low, ne_primary);
+    let o2_pops = ATOM_O2.level_populations(te_low, ne_primary);
+    let j_o2_3727 = ATOM_O2.line_emissivity_from_pops(&o2_pops, 1, 0, ne_primary)
+        + ATOM_O2.line_emissivity_from_pops(&o2_pops, 2, 0, ne_primary);
+    let j_o3_5007 = ATOM_O3.line_emissivity(3, 2, te_high, ne_primary);
+    let j_n2_6584 = ATOM_N2.line_emissivity(3, 2, te_low, ne_primary);
+    let s2_pops = ATOM_S2.level_populations(te_low, ne_primary);
+    let j_s2_6724 = ATOM_S2.line_emissivity_from_pops(&s2_pops, 2, 0, ne_primary)
+        + ATOM_S2.line_emissivity_from_pops(&s2_pops, 1, 0, ne_primary);
 
     let o_plus = (flux_o2 * j_hb_low / j_o2_3727.max(1e-40)).max(1e-12);
     let o_2plus = (flux_o3 * j_hb_high / j_o3_5007.max(1e-40)).max(1e-12);
@@ -1202,7 +1300,8 @@ pub fn run_pyneb_toolkit_with_primary_override(
     // He++/He+ = (He++/H+) / max(0.09 - He++/H+, 0.01); ICF(O) = (1 + He++/He+)^(2/3).
     let he2p_over_h = 0.0805 * flux_he2;
     let he2p_over_hep = (he2p_over_h / (0.09 - he2p_over_h).max(0.01)).clamp(0.0, 10.0);
-    let icf_o = (1.0 + he2p_over_hep).powf(2.0 / 3.0);
+    let icf_o_cbrt = (1.0 + he2p_over_hep).cbrt();
+    let icf_o = icf_o_cbrt * icf_o_cbrt;
     let o_over_h = (o_plus + o_2plus) * icf_o;
     let log12_o_h = 12.0 + o_over_h.log10();
 
@@ -1484,6 +1583,49 @@ mod tests {
             (orion.total_abundances.icf_o - 1.0).abs() < 1.0e-6,
             "Orion H II region (no He II 4686) must have ICF(O) ~ 1.0, got {:.6}",
             orion.total_abundances.icf_o
+        );
+    }
+
+    #[test]
+    fn wave96c_batch34_pyneb_golden_parity() {
+        // Verify single-solve line_ratio and AtomTempCache match direct double line_emissivity within <= 1e-12
+        for (te, ne) in [(7_500.0, 50.0), (10_000.0, 1_000.0), (18_000.0, 3.5e4)] {
+            let checks = [
+                ("O III", ratio_o3_4363_5007(te, ne), atom_o3().line_emissivity(4, 3, te, ne) / atom_o3().line_emissivity(3, 2, te, ne)),
+                ("N II", ratio_n2_5755_6584(te, ne), atom_n2().line_emissivity(4, 3, te, ne) / atom_n2().line_emissivity(3, 2, te, ne)),
+                ("S II", ratio_s2_6716_6731(te, ne), atom_s2().line_emissivity(2, 0, te, ne) / atom_s2().line_emissivity(1, 0, te, ne)),
+                ("O II", ratio_o2_3729_3726(te, ne), atom_o2().line_emissivity(1, 0, te, ne) / atom_o2().line_emissivity(2, 0, te, ne)),
+                ("Ar IV", ratio_ar4_4711_4740(te, ne), atom_ar4().line_emissivity(2, 0, te, ne) / atom_ar4().line_emissivity(1, 0, te, ne)),
+            ];
+            for (name, got, expected) in checks {
+                let rel = (got - expected).abs() / expected.abs().max(1e-30);
+                assert!(
+                    rel <= 1.0e-12,
+                    "{name} ratio parity mismatch at (Te={te}, ne={ne}): got={got:.15e}, exp={expected:.15e}, rel={rel:.3e}"
+                );
+            }
+            // Verify AtomTempCache matches direct FiveLevelAtom::level_populations
+            for (atom, u1, l1, u2, l2) in [
+                (&ATOM_S2, 2, 0, 1, 0),
+                (&ATOM_O2, 1, 0, 2, 0),
+                (&ATOM_AR4, 2, 0, 1, 0),
+            ] {
+                let cache = AtomTempCache::new(atom, te);
+                let got_r = cache.line_ratio(u1, l1, u2, l2, ne);
+                let exp_r = atom.line_ratio(u1, l1, u2, l2, te, ne);
+                let rel = (got_r - exp_r).abs() / exp_r.abs().max(1e-30);
+                assert!(rel <= 1.0e-12, "AtomTempCache mismatch for {}: rel={rel:.3e}", atom.name);
+            }
+        }
+
+        // Verify cbrt-squared ICF(O) parity against powf(2/3)
+        let ngc7027 = run_pyneb_toolkit(&PynebToolkitRequest::preset("ngc7027"));
+        let he2p_over_h: f64 = 0.0805 * 0.42;
+        let he2p_over_hep = (he2p_over_h / (0.09 - he2p_over_h).max(0.01)).clamp(0.0, 10.0);
+        let exp_icf_o = (1.0 + he2p_over_hep).powf(2.0 / 3.0);
+        assert!(
+            (ngc7027.total_abundances.icf_o - exp_icf_o).abs() / exp_icf_o <= 1.0e-12,
+            "ICF(O) parity mismatch"
         );
     }
 }

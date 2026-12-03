@@ -450,7 +450,7 @@ fn dust_optics(lambda_um: f64, dust_mix: &str, beta: f64) -> DustOptics {
     const INV_0032: f64 = 1.0 / 0.032;
     const INV_1_4: f64 = 1.0 / 1.4;
     // (0.55 / 15.0)^1.62
-    const K15_CONST: f64 = 0.004_719_659_611_484_741;
+    const K15_CONST: f64 = 0.004_721_931_877_657_104;
     let base_k = if lam <= 0.55 {
         let x = 0.55 / lam;
         let d = (lam - 0.2175) * INV_0032;
@@ -2156,6 +2156,19 @@ mod tests {
             let s_ref = s_raw.clamp(0.0, (1.0 - d_ref).max(0.0) * 0.85);
             assert!((d_opt - d_ref).abs() / d_ref.max(1e-30) <= 1.0e-12);
             assert!((s_opt - s_ref).abs() / s_ref.max(1e-30) <= 1.0e-12);
+        }
+
+        // Verify far-IR dust_optics normalization (lam > 15 um) matches exact (0.55 / 15.0)^1.62
+        let k15_ref = (0.55_f64 / 15.0).powf(1.62);
+        for &lam in &[15.0001_f64, 24.0, 100.0, 870.0] {
+            let opt = dust_optics(lam, "themis", beta);
+            let k_ref = (k15_ref * (15.0 / lam).powf(beta)).max(1e-7);
+            let rel = (opt.k_ext - k_ref).abs() / k_ref.max(1e-30);
+            assert!(
+                rel <= 1.0e-12,
+                "dust_optics far-IR parity drift at lam={lam}: opt={} ref={k_ref} rel={rel}",
+                opt.k_ext
+            );
         }
     }
 }

@@ -19,6 +19,25 @@ const PROTON_MASS_G: f64 = 1.67262192369e-24;
 const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.085677581491367e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
+const CS_SQ_KMS_HOT: f64 = ((5.0 / 3.0) * K_B_ERG / (0.60 * PROTON_MASS_G)) * 1e-10;
+const CS_SQ_KMS_COLD: f64 = ((5.0 / 3.0) * K_B_ERG / (1.22 * PROTON_MASS_G)) * 1e-10;
+const CELL_VOL_KPC3_PER_MSUN_OVER_NH: f64 =
+    (MSUN_G * HYDROGEN_MASS_FRAC) / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
+const RHO_FLOOR_NH: f64 = 1e-40 * HYDROGEN_MASS_FRAC / PROTON_MASS_G;
+const CELL_VOL_KPC3_AT_RHO_FLOOR: f64 = MSUN_G / (1e-40 * KPC_CM * KPC_CM * KPC_CM);
+const INV_12000: f64 = 1.0 / 1.2e4;
+const LN_10: f64 = std::f64::consts::LN_10;
+
+#[inline]
+fn exp10_fast(x: f64) -> f64 {
+    (x * LN_10).exp()
+}
+
+#[inline]
+fn pow_two_thirds(x: f64) -> f64 {
+    let c = x.cbrt();
+    c * c
+}
 
 /// Physical gas field supported by composable selection predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,11 +105,11 @@ impl SelectionField {
             Self::Log10Pth => (nh * t).max(1e-30).log10(),
             Self::Log10EntropyK => {
                 let ne = snap.electron_density(i).max(1e-12);
-                ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12).log10()
+                ((K_B_KEV * t) / pow_two_thirds(ne)).max(1e-12).log10()
             }
             Self::Mach => {
-                let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
-                let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+                let cs_sq = if t > 1.5e4 { CS_SQ_KMS_HOT } else { CS_SQ_KMS_COLD };
+                let c_s_kms = (cs_sq * t).sqrt();
                 let v_mag = (vx * vx + vy * vy + vz * vz).sqrt();
                 v_mag / c_s_kms.max(0.1)
             }
@@ -100,8 +119,6 @@ impl SelectionField {
     /// Evaluate this physical field in FP64 for a 1D LOS parcel.
     #[inline]
     pub fn evaluate_parcel(self, p: &LosParcelInput) -> f64 {
-        let nh = 10.0_f64.powf(p.log_nh).max(1e-12);
-        let t = 10.0_f64.powf(p.log_t).max(10.0);
         match self {
             Self::Log10Nh => p.log_nh,
             Self::Log10T => p.log_t,
@@ -110,19 +127,23 @@ impl SelectionField {
             Self::VlosKms => p.v_los_kms,
             Self::BMagUg => p.b_mag_ug,
             Self::RadiusKpc => p.radius_kpc,
-            Self::Log10Pth => (nh * t).max(1e-30).log10(),
+            Self::Log10Pth => (p.log_nh.max(-12.0) + p.log_t.max(1.0)).max(-30.0),
             Self::Log10EntropyK => {
+                let nh = exp10_fast(p.log_nh).max(1e-12);
+                let t = exp10_fast(p.log_t).max(10.0);
                 let x_e = if t > 1.2e4 {
                     1.16
                 } else {
-                    0.05 + 1.11 * (t / 1.2e4).powi(2)
+                    let tr = t * INV_12000;
+                    0.05 + 1.11 * tr * tr
                 };
                 let ne = (nh * x_e).max(1e-12);
-                ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12).log10()
+                ((K_B_KEV * t) / pow_two_thirds(ne)).max(1e-12).log10()
             }
             Self::Mach => {
-                let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
-                let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+                let t = exp10_fast(p.log_t).max(10.0);
+                let cs_sq = if t > 1.5e4 { CS_SQ_KMS_HOT } else { CS_SQ_KMS_COLD };
+                let c_s_kms = (cs_sq * t).sqrt();
                 p.v_los_kms.abs() / c_s_kms.max(0.1)
             }
         }
@@ -642,9 +663,9 @@ impl<'a> CompiledPredicate<'a> {
                 let Some(ion_id) = *ion else {
                     return false;
                 };
-                let nh = 10.0_f64.powf(p.log_nh).max(1e-12);
-                let t = 10.0_f64.powf(p.log_t).max(10.0);
-                let z = 10.0_f64.powf(p.log_z).max(1e-6);
+                let nh = exp10_fast(p.log_nh).max(1e-12);
+                let t = exp10_fast(p.log_t).max(10.0);
+                let z = exp10_fast(p.log_z).max(1e-6);
                 let n_ion = ion_number_density(ion_id, nh, t, z, redshift);
                 let col = n_ion * p.dl_kpc.max(1e-4) * KPC_CM;
                 col > 0.0 && col.log10() >= *min_log_n
@@ -659,9 +680,11 @@ pub fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
-        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
+        let vol_kpc3 = if nh >= RHO_FLOOR_NH {
+            (m / nh) * CELL_VOL_KPC3_PER_MSUN_OVER_NH
+        } else {
+            m * CELL_VOL_KPC3_AT_RHO_FLOOR
+        };
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             return vol_kpc3;
         }
@@ -1209,9 +1232,9 @@ pub fn evaluate_subsets_with_vel_grid(
     let mut s_cum_kpc = 0.0_f64;
 
     for (idx, parcel) in los_parcels.iter().enumerate() {
-        let nh = 10.0_f64.powf(parcel.log_nh).max(1e-12);
-        let t = 10.0_f64.powf(parcel.log_t).max(10.0);
-        let z = 10.0_f64.powf(parcel.log_z).max(1e-6);
+        let nh = exp10_fast(parcel.log_nh).max(1e-12);
+        let t = exp10_fast(parcel.log_t).max(10.0);
+        let z = exp10_fast(parcel.log_z).max(1e-6);
         let dl_kpc = parcel.dl_kpc.max(1e-6);
         let dl_cm = dl_kpc * KPC_CM;
         let ion_n = all_16_ion_densities(nh, t, z, z_red);
@@ -1432,19 +1455,74 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
     }
 }
 
+struct ExportedCellFields {
+    radius_kpc: f64,
+    log10_nh: f64,
+    log10_t: f64,
+    log10_z: f64,
+    v_r_kms: f64,
+    v_los_kms: f64,
+    b_mag_ug: f64,
+    log10_pth: f64,
+    log10_entropy_k: f64,
+    mach: f64,
+}
+
+#[inline]
+fn eval_cell_export_fields(snap: &GasSnapshot, i: usize, center: [f64; 3]) -> ExportedCellFields {
+    let dx = snap.x_kpc[i] as f64 - center[0];
+    let dy = snap.y_kpc[i] as f64 - center[1];
+    let dz = snap.z_kpc[i] as f64 - center[2];
+    let vx = snap.vx_kms[i] as f64;
+    let vy = snap.vy_kms[i] as f64;
+    let vz = snap.vz_kms[i] as f64;
+    let nh = (snap.nh_cm3[i] as f64).max(1e-12);
+    let t = (snap.temp_k[i] as f64).max(10.0);
+    let z = (snap.metallicity_zsun[i] as f64).max(1e-6);
+    let radius_kpc = (dx * dx + dy * dy + dz * dz).sqrt();
+    let v_r_kms = if radius_kpc > 1e-9 {
+        (vx * dx + vy * dy + vz * dz) / radius_kpc
+    } else {
+        0.0
+    };
+    let log10_nh = nh.log10();
+    let log10_t = t.log10();
+    let log10_z = z.log10();
+    let log10_pth = (nh * t).max(1e-30).log10();
+    let ne = snap.electron_density(i).max(1e-12);
+    let log10_entropy_k = ((K_B_KEV * t) / pow_two_thirds(ne)).max(1e-12).log10();
+    let cs_sq = if t > 1.5e4 { CS_SQ_KMS_HOT } else { CS_SQ_KMS_COLD };
+    let c_s_kms = (cs_sq * t).sqrt();
+    let mach = (vx * vx + vy * vy + vz * vz).sqrt() / c_s_kms.max(0.1);
+    ExportedCellFields {
+        radius_kpc,
+        log10_nh,
+        log10_t,
+        log10_z,
+        v_r_kms,
+        v_los_kms: vz,
+        b_mag_ug: snap.b_mag_ug(i),
+        log10_pth,
+        log10_entropy_k,
+        mach,
+    }
+}
+
 /// Export selected cells as RFC-4180 CSV with full physical & derived thermodynamic columns.
 pub fn export_subset_csv(snap: &GasSnapshot, mask: &[bool], max_rows: usize) -> String {
-    let mut out = String::from(
-        "cell_index,x_kpc,y_kpc,z_kpc,radius_kpc,log10_nh,log10_t,log10_z,v_r_kms,v_los_kms,b_mag_ug,log10_pth,log10_entropy_k,mach,mass_msun\n",
-    );
     let n = snap.len().min(mask.len());
     let limit = max_rows.max(1);
+    let mut out = String::with_capacity(limit.min(n).saturating_mul(140) + 160);
+    out.push_str(
+        "cell_index,x_kpc,y_kpc,z_kpc,radius_kpc,log10_nh,log10_t,log10_z,v_r_kms,v_los_kms,b_mag_ug,log10_pth,log10_entropy_k,mach,mass_msun\n",
+    );
     let center = snap.effective_center_kpc();
     let mut written = 0usize;
     for (i, &sel) in mask.iter().enumerate().take(n) {
         if !sel {
             continue;
         }
+        let f = eval_cell_export_fields(snap, i, center);
         let _ = writeln!(
             out,
             "{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.5},{:.5},{:.5},{:.4},{:.5e}",
@@ -1452,16 +1530,16 @@ pub fn export_subset_csv(snap: &GasSnapshot, mask: &[bool], max_rows: usize) -> 
             snap.x_kpc[i],
             snap.y_kpc[i],
             snap.z_kpc[i],
-            SelectionField::RadiusKpc.evaluate_cell_with_center(snap, i, center),
-            SelectionField::Log10Nh.evaluate_cell_with_center(snap, i, center),
-            SelectionField::Log10T.evaluate_cell_with_center(snap, i, center),
-            SelectionField::Log10Z.evaluate_cell_with_center(snap, i, center),
-            SelectionField::VrKms.evaluate_cell_with_center(snap, i, center),
-            SelectionField::VlosKms.evaluate_cell_with_center(snap, i, center),
-            SelectionField::BMagUg.evaluate_cell_with_center(snap, i, center),
-            SelectionField::Log10Pth.evaluate_cell_with_center(snap, i, center),
-            SelectionField::Log10EntropyK.evaluate_cell_with_center(snap, i, center),
-            SelectionField::Mach.evaluate_cell_with_center(snap, i, center),
+            f.radius_kpc,
+            f.log10_nh,
+            f.log10_t,
+            f.log10_z,
+            f.v_r_kms,
+            f.v_los_kms,
+            f.b_mag_ug,
+            f.log10_pth,
+            f.log10_entropy_k,
+            f.mach,
             snap.mass_msun[i],
         );
         written += 1;
@@ -1482,26 +1560,27 @@ pub fn export_subset_json(
     let n = snap.len().min(eval.selected_mask.len());
     let limit = max_rows.max(1);
     let center = snap.effective_center_kpc();
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(limit.min(n));
     for (i, &sel) in eval.selected_mask.iter().enumerate().take(n) {
         if !sel {
             continue;
         }
+        let f = eval_cell_export_fields(snap, i, center);
         rows.push(serde_json::json!({
             "cell_index": i,
             "x_kpc": snap.x_kpc[i],
             "y_kpc": snap.y_kpc[i],
             "z_kpc": snap.z_kpc[i],
-            "radius_kpc": SelectionField::RadiusKpc.evaluate_cell_with_center(snap, i, center),
-            "log10_nh": SelectionField::Log10Nh.evaluate_cell_with_center(snap, i, center),
-            "log10_t": SelectionField::Log10T.evaluate_cell_with_center(snap, i, center),
-            "log10_z": SelectionField::Log10Z.evaluate_cell_with_center(snap, i, center),
-            "v_r_kms": SelectionField::VrKms.evaluate_cell_with_center(snap, i, center),
-            "v_los_kms": SelectionField::VlosKms.evaluate_cell_with_center(snap, i, center),
-            "b_mag_ug": SelectionField::BMagUg.evaluate_cell_with_center(snap, i, center),
-            "log10_pth": SelectionField::Log10Pth.evaluate_cell_with_center(snap, i, center),
-            "log10_entropy_k": SelectionField::Log10EntropyK.evaluate_cell_with_center(snap, i, center),
-            "mach": SelectionField::Mach.evaluate_cell_with_center(snap, i, center),
+            "radius_kpc": f.radius_kpc,
+            "log10_nh": f.log10_nh,
+            "log10_t": f.log10_t,
+            "log10_z": f.log10_z,
+            "v_r_kms": f.v_r_kms,
+            "v_los_kms": f.v_los_kms,
+            "b_mag_ug": f.b_mag_ug,
+            "log10_pth": f.log10_pth,
+            "log10_entropy_k": f.log10_entropy_k,
+            "mach": f.mach,
             "mass_msun": snap.mass_msun[i],
         }));
         if rows.len() >= limit {
@@ -2235,5 +2314,75 @@ mod tests {
         assert_eq!(without_snap.b_mag_ug, 0.0);
         assert_eq!(without_snap.radius_kpc, 25.0);
         assert_eq!(without_snap.v_r_kms, -42.0);
+    }
+
+    #[test]
+    fn test_wave99d_selection_golden_parity() {
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 77);
+        let center = snap.effective_center_kpc();
+        for i in 0..snap.len() {
+            let f = eval_cell_export_fields(&snap, i, center);
+            let r_ref = SelectionField::RadiusKpc.evaluate_cell_with_center(&snap, i, center);
+            let ent_ref = {
+                let t = (snap.temp_k[i] as f64).max(10.0);
+                let ne = snap.electron_density(i).max(1e-12);
+                ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12).log10()
+            };
+            let mach_ref = {
+                let t = (snap.temp_k[i] as f64).max(10.0);
+                let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
+                let c_s = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+                let vx = snap.vx_kms[i] as f64;
+                let vy = snap.vy_kms[i] as f64;
+                let vz = snap.vz_kms[i] as f64;
+                (vx * vx + vy * vy + vz * vz).sqrt() / c_s.max(0.1)
+            };
+            assert!((f.radius_kpc - r_ref).abs() <= 1e-12 * r_ref.abs().max(1.0));
+            assert!((f.log10_entropy_k - ent_ref).abs() <= 1e-12 * ent_ref.abs().max(1.0));
+            assert!((f.mach - mach_ref).abs() <= 1e-12 * mach_ref.abs().max(1.0));
+
+            let vol_opt = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            let rho_cgs = ((snap.nh_cm3[i] as f64) * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+            let vol_ref = ((snap.mass_msun[i] as f64) * MSUN_G / rho_cgs.max(1e-40))
+                / (KPC_CM * KPC_CM * KPC_CM);
+            if snap.mass_msun[i] > 0.0 && snap.nh_cm3[i] > 0.0 {
+                assert!((vol_opt - vol_ref).abs() <= 1e-12 * vol_ref.abs().max(1.0));
+            }
+        }
+
+        // Parcel evaluation parity <= 1e-12
+        for (log_nh, log_t) in [(-4.2, 5.8), (-1.5, 3.8), (-6.0, 6.9), (-13.0, 0.5)] {
+            let p = LosParcelInput {
+                log_nh,
+                log_t,
+                log_z: -0.7,
+                v_los_kms: 85.0,
+                v_r_kms: -30.0,
+                radius_kpc: 40.0,
+                dl_kpc: 1.2,
+                b_mag_ug: 1.1,
+            };
+            let nh_ref = 10.0_f64.powf(log_nh).max(1e-12);
+            let t_ref = 10.0_f64.powf(log_t).max(10.0);
+            let pth_ref = (nh_ref * t_ref).max(1e-30).log10();
+            let pth_opt = SelectionField::Log10Pth.evaluate_parcel(&p);
+            assert!((pth_opt - pth_ref).abs() <= 1e-12 * pth_ref.abs().max(1.0));
+
+            let x_e = if t_ref > 1.2e4 {
+                1.16
+            } else {
+                0.05 + 1.11 * (t_ref / 1.2e4).powi(2)
+            };
+            let ne_ref = (nh_ref * x_e).max(1e-12);
+            let ent_ref = ((K_B_KEV * t_ref) / ne_ref.powf(2.0 / 3.0)).max(1e-12).log10();
+            let ent_opt = SelectionField::Log10EntropyK.evaluate_parcel(&p);
+            assert!((ent_opt - ent_ref).abs() <= 1e-12 * ent_ref.abs().max(1.0));
+
+            let mu = if t_ref > 1.5e4 { 0.60 } else { 1.22 };
+            let cs_ref = ((5.0 / 3.0) * K_B_ERG * t_ref / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+            let mach_ref = p.v_los_kms.abs() / cs_ref.max(0.1);
+            let mach_opt = SelectionField::Mach.evaluate_parcel(&p);
+            assert!((mach_opt - mach_ref).abs() <= 1e-12 * mach_ref.abs().max(1.0));
+        }
     }
 }

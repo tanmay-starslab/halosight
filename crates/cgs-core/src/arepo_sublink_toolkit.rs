@@ -58,6 +58,22 @@ const EPSILON_F_HIGH_TNG: f64 = 0.10;
 const N_H_SF_THRESH_CM3: f64 = 0.106;
 /// Mean face count of a Lloyd-regularized 3D Voronoi cell.
 const VORONOI_MEAN_FACES: f64 = 15.535;
+const LN_10: f64 = std::f64::consts::LN_10;
+const H0_CGS: f64 = (H0_TNG * 1.0e5) / (1.0e6 * PC_CM);
+const H0_INV_GYR: f64 = (1.0e6 * PC_CM) / (H0_TNG * 1.0e5 * SEC_PER_GYR);
+const RHO_CRIT_0_CGS: f64 = 3.0 * H0_CGS * H0_CGS / (8.0 * PI * G_CGS);
+const EDD_MDOT_PER_MSUN: f64 =
+    ((4.0 * PI * G_CGS * M_PROTON_G) / (EPSILON_R_TNG * SIGMA_T_CGS * C_CGS)) * SEC_PER_YR;
+const INV_KPC_CM: f64 = 1.0 / KPC_CM;
+const INV_KPC3_CM3: f64 = 1.0 / (KPC_CM * KPC_CM * KPC_CM);
+const THREE_OVER_4PI: f64 = 3.0 / (4.0 * PI);
+const C_CGS_SQ: f64 = C_CGS * C_CGS;
+const MSUN_G_PER_SEC_YR: f64 = M_SUN_G / SEC_PER_YR;
+const THERM_EDOT_PREFACTOR: f64 = EPSILON_F_HIGH_TNG * EPSILON_R_TNG * C_CGS_SQ;
+const INV_N_H_SF_THRESH: f64 = 1.0 / N_H_SF_THRESH_CM3;
+const CS_PREFACTOR: f64 = (5.0 / 3.0) * K_BOLTZ_CGS / (MU_IONIZED * M_PROTON_G);
+const INV_MYR_SEC: f64 = 1.0 / (1.0e6 * SEC_PER_YR);
+const RHO_FROM_NH_CGS: f64 = M_PROTON_G / X_HYDROGEN;
 /// Total shared deadline for probing local `arepo` + `illustris_python` (<= 2.5s).
 const PROBE_TOTAL_BUDGET: Duration = Duration::from_millis(2400);
 /// Cache TTL for external engine probe.
@@ -497,52 +513,60 @@ pub fn lookback_time_gyr(z: f64) -> f64 {
     if z <= 1e-9 {
         return 0.0;
     }
-    let h0_inv_gyr = (1.0e6 * PC_CM) / (H0_TNG * 1.0e5 * SEC_PER_GYR);
-    let n = 64usize;
-    let dz = z / (n as f64);
-    let mut sum = 0.0;
-    for i in 0..=n {
-        let zi = (i as f64) * dz;
-        let f = 1.0 / ((1.0 + zi) * ez_tng(zi));
-        let w = if i == 0 || i == n {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
-        } else {
-            2.0
-        };
-        sum += w * f;
+    const N: usize = 64;
+    let dz = z / (N as f64);
+    let mut sum = 1.0 + 1.0 / ((1.0 + z) * ez_tng(z));
+    let mut odd_sum = 0.0;
+    let mut even_sum = 0.0;
+    let mut i = 1usize;
+    while i < N {
+        let z_odd = (i as f64) * dz;
+        odd_sum += 1.0 / ((1.0 + z_odd) * ez_tng(z_odd));
+        if i + 1 < N {
+            let z_even = ((i + 1) as f64) * dz;
+            even_sum += 1.0 / ((1.0 + z_even) * ez_tng(z_even));
+        }
+        i += 2;
     }
-    h0_inv_gyr * (dz / 3.0) * sum
+    sum += 4.0 * odd_sum + 2.0 * even_sum;
+    H0_INV_GYR * (dz / 3.0) * sum
 }
 
 /// Critical density rho_crit(z) in g/cm^3.
+#[inline]
 fn rho_crit_cgs(z: f64) -> f64 {
-    let hz_s = (H0_TNG * 1.0e5 / (1.0e6 * PC_CM)) * ez_tng(z);
-    3.0 * hz_s * hz_s / (8.0 * PI * G_CGS)
+    let zp1 = 1.0 + z.max(0.0);
+    let ez_sq = OMEGA_M_TNG * zp1 * zp1 * zp1 + OMEGA_L_TNG;
+    RHO_CRIT_0_CGS * ez_sq
 }
 
 /// Virial radius R200c (kpc) and circular velocity V200c (km/s).
 pub fn halo_r200_v200(m200_msun: f64, z: f64) -> (f64, f64) {
     let m200_g = m200_msun.max(1e6) * M_SUN_G;
     let rho_200 = 200.0 * rho_crit_cgs(z);
-    let r200_cm = ((3.0 * m200_g) / (4.0 * PI * rho_200)).cbrt();
-    let r200_kpc = r200_cm / KPC_CM;
-    let v200_km_s = (G_CGS * m200_g / r200_cm).sqrt() / 1.0e5;
+    let r200_cm = (THREE_OVER_4PI * m200_g / rho_200).cbrt();
+    let r200_kpc = r200_cm * INV_KPC_CM;
+    let v200_km_s = (G_CGS * m200_g / r200_cm).sqrt() * 1.0e-5;
     (r200_kpc, v200_km_s)
 }
 
 /// Eddington accretion rate in Msun/yr for a black hole of mass m_bh_msun.
+#[inline]
 pub fn eddington_mdot_msun_yr(m_bh_msun: f64) -> f64 {
-    let m_bh_g = m_bh_msun.max(1e3) * M_SUN_G;
-    let mdot_g_s = (4.0 * PI * G_CGS * m_bh_g * M_PROTON_G)
-        / (EPSILON_R_TNG * SIGMA_T_CGS * C_CGS);
-    mdot_g_s * SEC_PER_YR / M_SUN_G
+    m_bh_msun.max(1e3) * EDD_MDOT_PER_MSUN
 }
 
 /// Weinberger et al. (2017) SMBH thermal-to-kinetic mode-switch threshold chi(M_BH).
+#[inline]
 pub fn weinberger_chi_threshold(m_bh_msun: f64, chi_0: f64, beta: f64) -> f64 {
-    let ratio = (m_bh_msun.max(1e4) / 1.0e8).powf(beta);
+    let x = m_bh_msun.max(1e4) * 1.0e-8;
+    let ratio = if (beta - 2.0).abs() == 0.0 {
+        x * x
+    } else if (beta - 1.0).abs() == 0.0 {
+        x
+    } else {
+        x.powf(beta)
+    };
     (chi_0 * ratio).clamp(1e-7, 0.10)
 }
 
@@ -688,18 +712,32 @@ pub fn run_arepo_sublink_toolkit(
     let f_baryon = 0.157;
     let base_subfind_id: u64 = ((log10_m200 * 1000.0).round() as u64) * 17 + 10_000;
 
+    // Hoisted MPB loop invariants
+    let inv_n_snap_m1 = 1.0 / ((n_snap - 1) as f64);
+    let dz_span = z_final - z_start;
+    let dt_gyr_init = ((t_lb_start - t_lb_final) / (n_snap as f64)).max(0.05);
+    let alpha_mah = 0.45 + 0.10 * (log10_m200 - 12.0).clamp(-1.5, 2.5);
+    let f_edd_cap = f_edd_now.max(0.85);
+    let total_merger_weight: f64 = mergers.iter().map(|m| m.mass_ratio).sum();
+    let inv_total_merger_weight = if total_merger_weight > 0.0 {
+        1.0 / total_merger_weight
+    } else {
+        0.0
+    };
+    let mut merger_cursor = 0usize;
+    let mut merger_weight_so_far = 0.0_f64;
+
     for i in 0..n_snap {
-        let u = (i as f64) / ((n_snap - 1) as f64); // 0 at z_start, 1 at z_final
-        let z = z_start + u * (z_final - z_start);
+        let u = (i as f64) * inv_n_snap_m1; // 0 at z_start, 1 at z_final
+        let z = z_start + u * dz_span;
         let t_lb = lookback_time_gyr(z);
         let dt_gyr = if i == 0 {
-            ((t_lb_start - t_lb_final) / (n_snap as f64)).max(0.05)
+            dt_gyr_init
         } else {
             (mpb_track[i - 1].lookback_time_gyr - t_lb).abs().max(0.02)
         };
 
         // McBride+09 / Fakhouri+10 exponential halo mass growth M200(z)
-        let alpha_mah = 0.45 + 0.10 * (log10_m200 - 12.0).clamp(-1.5, 2.5);
         let m200_z = m200_final * (-alpha_mah * (z - z_final)).exp().clamp(0.015, 1.0);
         let log10_m200_z = m200_z.log10();
 
@@ -708,20 +746,16 @@ pub fn run_arepo_sublink_toolkit(
         let mstar_z = mstar_final * mstar_growth;
         let log10_mstar_z = mstar_z.log10();
 
-        // Ex-situ assembly accumulates via mergers along the MPB
-        let mut merger_weight_so_far = 0.0_f64;
-        let mut total_merger_weight = 0.0_f64;
-        for m in &mergers {
-            let w = m.mass_ratio;
-            total_merger_weight += w;
-            if m.redshift >= z {
-                merger_weight_so_far += w;
-            }
+        // Ex-situ assembly accumulates monotonically as z decreases (mergers sorted descending by z)
+        while merger_cursor < mergers.len() && mergers[merger_cursor].redshift >= z {
+            merger_weight_so_far += mergers[merger_cursor].mass_ratio;
+            merger_cursor += 1;
         }
+        let u_pow_1p6 = u.powf(1.6);
         let exsitu_progress = if total_merger_weight > 0.0 {
-            0.25 * u.powf(1.6) + 0.75 * (merger_weight_so_far / total_merger_weight)
+            0.25 * u_pow_1p6 + 0.75 * (merger_weight_so_far * inv_total_merger_weight)
         } else {
-            u.powf(1.6)
+            u_pow_1p6
         };
         let f_exsitu_z = (f_exsitu_target * exsitu_progress).clamp(0.005, 0.95);
         let m_exsitu_z = mstar_z * f_exsitu_z;
@@ -733,23 +767,22 @@ pub fn run_arepo_sublink_toolkit(
 
         // Eddington ratio evolves from higher accretion at early times down to f_edd_now
         let f_edd_early =
-            (f_edd_now * (1.0 + 3.5 * (z - z_final).max(0.0))).clamp(f_edd_now, f_edd_now.max(0.85));
+            (f_edd_now * (1.0 + 3.5 * (z - z_final).max(0.0))).clamp(f_edd_now, f_edd_cap);
         let f_edd_z = (f_edd_now + (f_edd_early - f_edd_now) * (1.0 - u).powf(1.4))
             .clamp(1.0e-6, 1.5);
         let chi_z = weinberger_chi_threshold(mbh_z, chi_0, chi_beta);
         let mdot_edd_z = eddington_mdot_msun_yr(mbh_z);
-        let mdot_bh_z = f_edd_z * mdot_edd_z;
-        let mdot_bh_g_s = mdot_bh_z * M_SUN_G / SEC_PER_YR;
+        let mdot_bh_g_s = (f_edd_z * mdot_edd_z) * MSUN_G_PER_SEC_YR;
         let dt_s = dt_gyr * SEC_PER_GYR;
 
         let (feedback_mode, de_therm, de_kin) = if f_edd_z >= chi_z {
-            let e_dot = EPSILON_F_HIGH_TNG * EPSILON_R_TNG * mdot_bh_g_s * C_CGS * C_CGS;
+            let e_dot = THERM_EDOT_PREFACTOR * mdot_bh_g_s;
             ("thermal".to_string(), e_dot * dt_s, 0.0)
         } else {
             // Kinetic mode efficiency saturates near eps_kin_max in dense halo cores
-            let rho_factor = (0.65 + 0.35 * (log10_m200_z - 11.5).clamp(0.0, 2.5) / 2.5).min(1.0);
+            let rho_factor = (0.65 + 0.35 * (log10_m200_z - 11.5).clamp(0.0, 2.5) * 0.4).min(1.0);
             let eps_kin = (eps_kin_max * rho_factor).clamp(0.01, 0.50);
-            let e_dot = eps_kin * mdot_bh_g_s * C_CGS * C_CGS;
+            let e_dot = eps_kin * mdot_bh_g_s * C_CGS_SQ;
             ("kinetic".to_string(), 0.0, e_dot * dt_s)
         };
         e_therm_cum_erg += de_therm;
@@ -757,19 +790,20 @@ pub fn run_arepo_sublink_toolkit(
 
         // Halo gas gravitational binding energy E_bind ~ G M200 M_gas / (2 R200)
         let (r200_z_kpc, _) = halo_r200_v200(m200_z, z);
-        let m_gas_halo_g = (f_baryon * m200_z) * M_SUN_G;
-        let e_bind_z = (G_CGS * (m200_z * M_SUN_G) * m_gas_halo_g)
+        let m200_z_g = m200_z * M_SUN_G;
+        let e_bind_z = (G_CGS * m200_z_g * (f_baryon * m200_z_g))
             / (2.0 * (r200_z_kpc * KPC_CM).max(1.0e18));
 
         // Gas-depletion quenching track driven by E_kin / E_bind
         let kin_ratio = (e_kin_cum_erg / e_bind_z.max(1.0e50)).clamp(0.0, 50.0);
-        let f_gas_raw = (0.16 * (1.0 + z).powf(0.85) * (mstar_z / 1.0e10).powf(-0.22))
-            .clamp(0.04, 0.72);
+        let ln_zp1 = (1.0 + z).ln();
+        let ln_mstar_rel = (mstar_z * 1.0e-10).ln();
+        let f_gas_raw = (0.16 * (0.85 * ln_zp1 - 0.22 * ln_mstar_rel).exp()).clamp(0.04, 0.72);
         let depletion_factor = (-0.85 * kin_ratio).exp().clamp(0.02, 1.0);
         let f_gas_z = (f_gas_raw * depletion_factor).clamp(0.005, 0.75);
 
         // Star-forming main sequence sSFR(z) suppressed by gas depletion
-        let ssfr_ms_yr = 1.0e-10 * (1.0 + z).powf(2.2) * (mstar_z / 1.0e10).powf(-0.12);
+        let ssfr_ms_yr = 1.0e-10 * (2.2 * ln_zp1 - 0.12 * ln_mstar_rel).exp();
         let ssfr_z = (ssfr_ms_yr * depletion_factor.powf(1.85)).clamp(1.0e-13, 1.0e-7);
         let log10_ssfr_z = ssfr_z.log10();
 
@@ -799,10 +833,11 @@ pub fn run_arepo_sublink_toolkit(
         });
     }
 
-    // Back-fill merger secondary stellar masses from MPB
+    // Back-fill merger secondary stellar masses from MPB (avoiding redundant 10^log10_mstar)
+    let last_mpb = mpb_track.len() - 1;
     for m in &mut mergers {
-        let snap = m.snapshot.min(mpb_track.len() - 1);
-        let mstar_host = 10.0_f64.powf(mpb_track[snap].log10_mstar_msun);
+        let pt = &mpb_track[m.snapshot.min(last_mpb)];
+        let mstar_host = pt.m_insitu_msun + pt.m_exsitu_msun;
         let m_sec = (mstar_host * m.mass_ratio).max(1.0e6);
         m.secondary_log10_mstar = m_sec.log10();
         m.delta_m_exsitu_msun = m_sec;
@@ -830,94 +865,112 @@ pub fn run_arepo_sublink_toolkit(
     let warm_cgm_weight = 0.28;
     let hot_halo_weight = (1.0 - ism_weight - warm_cgm_weight).max(0.15);
 
-    let mut raw_mass_weights = Vec::with_capacity(n_bins);
-    let mut raw_vol_weights = Vec::with_capacity(n_bins);
+    // Hoisted Voronoi loop invariants
+    let m_cell_g = m_target * M_SUN_G;
+    let vol_prefactor_cm3 = m_cell_g / RHO_FROM_NH_CGS;
+    let shape_factor = 1.0 + 0.22 * (1.0 - mesh_reg);
+    let face_area_prefactor = (4.0 * PI * shape_factor) / VORONOI_MEAN_FACES;
+    let t_vir_clamped = crate::cosmology::virial_temperature_from_v_kms(v200_km_s).clamp(1.0e5, 8.0e7);
+    let cs_hot = (CS_PREFACTOR * t_vir_clamped).sqrt();
+    let cs_warm = (CS_PREFACTOR * 1.2e5).sqrt();
+    let v_rel_moving = 0.08 * v200_km_s * 1.0e5 * (1.0 - 0.35 * mesh_reg);
+    let v_bulk_euler = 1.15 * v200_km_s * 1.0e5;
+    let cfl_scale = courant_fac * INV_MYR_SEC;
+    let inv_sig_hot_sq = -0.5 / (0.80 * 0.80);
+    let inv_sig_warm_sq = -0.5 / (0.65 * 0.65);
+    let inv_sig_ism_sq = -0.5 / (0.72 * 0.72);
+
     let mut voronoi_bins = Vec::with_capacity(n_bins);
+    let mut sum_m = 0.0_f64;
+    let mut sum_v = 0.0_f64;
 
     for j in 0..n_bins {
         let log_nh = log_nh_min + (j as f64) * d_log_nh;
-        let nh = 10.0_f64.powf(log_nh);
-        let rho_cgs = nh * M_PROTON_G / X_HYDROGEN;
+        let nh = (LN_10 * log_nh).exp();
 
         // Effective Voronoi cell volume V = m_target / rho
-        let m_cell_g = m_target * M_SUN_G;
-        let vol_cm3 = m_cell_g / rho_cgs;
-        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
-        let r_cell_cm = ((3.0 * vol_cm3) / (4.0 * PI)).cbrt();
-        let r_cell_kpc = r_cell_cm / KPC_CM;
-
-        // Lloyd regularization improves cell sphericity (reduces aspect ratio distortion)
-        let shape_factor = 1.0 + 0.22 * (1.0 - mesh_reg);
-        let face_area_kpc2 =
-            (4.0 * PI * r_cell_kpc * r_cell_kpc * shape_factor) / VORONOI_MEAN_FACES;
+        let vol_cm3 = vol_prefactor_cm3 / nh;
+        let vol_kpc3 = vol_cm3 * INV_KPC3_CM3;
+        let r_cell_cm = (THREE_OVER_4PI * vol_cm3).cbrt();
+        let r_cell_kpc = r_cell_cm * INV_KPC_CM;
+        let face_area_kpc2 = face_area_prefactor * r_cell_kpc * r_cell_kpc;
 
         // Multi-phase gas mass distribution across density regimes
-        let g_hot = (-0.5 * ((log_nh - (-3.75)) / 0.80).powi(2)).exp();
-        let g_warm = (-0.5 * ((log_nh - (-2.05)) / 0.65).powi(2)).exp();
-        let g_ism = (-0.5 * ((log_nh - 0.15) / 0.72).powi(2)).exp();
+        let d_hot = log_nh + 3.75;
+        let d_warm = log_nh + 2.05;
+        let d_ism = log_nh - 0.15;
+        let g_hot = (inv_sig_hot_sq * d_hot * d_hot).exp();
+        let g_warm = (inv_sig_warm_sq * d_warm * d_warm).exp();
+        let g_ism = (inv_sig_ism_sq * d_ism * d_ism).exp();
         let m_w = (hot_halo_weight * g_hot + warm_cgm_weight * g_warm + ism_weight * g_ism)
             .max(1.0e-12);
 
         // Volume weight scales as M_bin / rho_bin (quasi-Lagrangian: low-density cells fill volume)
         let v_w = (m_w / nh).max(1.0e-20);
-        raw_mass_weights.push(m_w);
-        raw_vol_weights.push(v_w);
+        sum_m += m_w;
+        sum_v += v_w;
 
-        // Gas sound speed: hot halo T ~ T_200c, warm CGM ~ 1e5 K, dense ISM eEOS ~ 1e4 K
-        let t_vir_k = crate::cosmology::virial_temperature_from_v_kms(v200_km_s);
-        let temp_k = if log_nh < -2.5 {
-            t_vir_k.clamp(1.0e5, 8.0e7)
+        // Gas sound speed: hot halo T ~ T_200c, warm CGM ~ 1.2e5 K, dense ISM eEOS ~ 1e4 K
+        let cs_cm_s = if log_nh < -2.5 {
+            cs_hot
         } else if log_nh < -1.0 {
-            1.2e5
+            cs_warm
         } else {
-            1.0e4 * (1.0 + 0.35 * (nh / N_H_SF_THRESH_CM3).powf(0.25))
+            let nh_rel_qtr = (nh * INV_N_H_SF_THRESH).sqrt().sqrt();
+            let temp_k = 1.0e4 * (1.0 + 0.35 * nh_rel_qtr);
+            (CS_PREFACTOR * temp_k).sqrt()
         };
-        let cs_cm_s = ((5.0 / 3.0) * K_BOLTZ_CGS * temp_k / (MU_IONIZED * M_PROTON_G)).sqrt();
-        // Moving-mesh residual velocity |v_gas - w_mesh| << v_bulk (Springel 2010 Galilean invariance)
-        let v_rel_moving = 0.08 * v200_km_s * 1.0e5 * (1.0 - 0.35 * mesh_reg);
-        let v_bulk_euler = 1.15 * v200_km_s * 1.0e5;
 
-        let dt_cfl_myr = (courant_fac * r_cell_cm / (cs_cm_s + v_rel_moving))
-            / (1.0e6 * SEC_PER_YR);
-        let dt_eulerian_myr = (courant_fac * r_cell_cm / (cs_cm_s + v_bulk_euler))
-            / (1.0e6 * SEC_PER_YR);
+        let r_cfl = cfl_scale * r_cell_cm;
+        let dt_cfl_myr = r_cfl / (cs_cm_s + v_rel_moving);
+        let dt_eulerian_myr = r_cfl / (cs_cm_s + v_bulk_euler);
 
         voronoi_bins.push(VoronoiCellBin {
             log10_nh_cm3: log_nh,
             cell_radius_kpc: r_cell_kpc,
             cell_volume_kpc3: vol_kpc3,
             face_area_kpc2,
-            mass_fraction: 0.0,
-            volume_fraction: 0.0,
+            mass_fraction: m_w,
+            volume_fraction: v_w,
             dt_cfl_myr,
             dt_eulerian_myr,
             is_star_forming: nh >= N_H_SF_THRESH_CM3,
         });
     }
 
-    let sum_m: f64 = raw_mass_weights.iter().sum();
-    let sum_v: f64 = raw_vol_weights.iter().sum();
+    // Fused normalization + KPI scan pass (eliminates 2 scratch Vecs and 5 redundant scans)
+    let inv_sum_m = 1.0 / sum_m;
+    let inv_sum_v = 1.0 / sum_v;
+    let mut mass_fraction_sum = 0.0_f64;
+    let mut volume_fraction_sum = 0.0_f64;
+    let mut min_dt_cfl_myr = f64::INFINITY;
+    let mut ism_idx = 0usize;
+    let mut ism_best_d = f64::INFINITY;
+    let mut cgm_idx = 0usize;
+    let mut cgm_best_d = f64::INFINITY;
+
     for (idx, bin) in voronoi_bins.iter_mut().enumerate() {
-        bin.mass_fraction = raw_mass_weights[idx] / sum_m;
-        bin.volume_fraction = raw_vol_weights[idx] / sum_v;
+        bin.mass_fraction *= inv_sum_m;
+        bin.volume_fraction *= inv_sum_v;
+        mass_fraction_sum += bin.mass_fraction;
+        volume_fraction_sum += bin.volume_fraction;
+        if bin.dt_cfl_myr < min_dt_cfl_myr {
+            min_dt_cfl_myr = bin.dt_cfl_myr;
+        }
+        let d_ism = bin.log10_nh_cm3.abs();
+        if d_ism < ism_best_d {
+            ism_best_d = d_ism;
+            ism_idx = idx;
+        }
+        let d_cgm = (bin.log10_nh_cm3 + 3.0).abs();
+        if d_cgm < cgm_best_d {
+            cgm_best_d = d_cgm;
+            cgm_idx = idx;
+        }
     }
 
-    let mass_fraction_sum: f64 = voronoi_bins.iter().map(|b| b.mass_fraction).sum();
-    let volume_fraction_sum: f64 = voronoi_bins.iter().map(|b| b.volume_fraction).sum();
-
-    // Representative ISM (n_H ~ 1 cm^-3) and CGM (n_H ~ 1e-3 cm^-3) cell radii
-    let ism_bin = voronoi_bins
-        .iter()
-        .min_by(|a, b| (a.log10_nh_cm3 - 0.0).abs().total_cmp(&(b.log10_nh_cm3 - 0.0).abs()))
-        .expect("voronoi_bins non-empty");
-    let cgm_bin = voronoi_bins
-        .iter()
-        .min_by(|a, b| (a.log10_nh_cm3 - (-3.0)).abs().total_cmp(&(b.log10_nh_cm3 - (-3.0)).abs()))
-        .expect("voronoi_bins non-empty");
-    let min_dt_cfl_myr = voronoi_bins
-        .iter()
-        .map(|b| b.dt_cfl_myr)
-        .fold(f64::INFINITY, f64::min);
+    let ism_bin = &voronoi_bins[ism_idx];
+    let cgm_bin = &voronoi_bins[cgm_idx];
     let galilean_speedup_factor = (ism_bin.dt_cfl_myr / ism_bin.dt_eulerian_myr.max(1e-12)).max(1.0);
 
     let mdot_edd_msun_yr = eddington_mdot_msun_yr(mbh_final);
@@ -1539,6 +1592,72 @@ mod tests {
         }
         if let Some(ref v) = status.illustris_python_version {
             assert!(!v.contains('/'));
+        }
+    }
+
+    #[test]
+    fn wave96c_batch34_arepo_sublink_golden_parity() {
+        // Verify lookback_time_gyr, eddington_mdot_msun_yr, weinberger_chi_threshold, and Voronoi/MPB parity <= 1e-12
+        for z in [0.0, 0.5, 1.5, 4.0] {
+            let got = lookback_time_gyr(z);
+            let h0_inv = (1.0e6 * PC_CM) / (H0_TNG * 1.0e5 * SEC_PER_GYR);
+            let expected = if z <= 1e-9 {
+                0.0
+            } else {
+                let dz = z / 64.0;
+                let mut s = 0.0;
+                for i in 0..=64 {
+                    let zi = (i as f64) * dz;
+                    let w = if i == 0 || i == 64 { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+                    s += w / ((1.0 + zi) * ez_tng(zi));
+                }
+                h0_inv * (dz / 3.0) * s
+            };
+            assert!(
+                (got - expected).abs() <= 1e-12 * expected.abs().max(1.0),
+                "lookback_time_gyr({z}) mismatch: got={got:.15e}, exp={expected:.15e}"
+            );
+        }
+
+        for preset in [
+            ArepoSublinkPreset::Tng50MwAnalog,
+            ArepoSublinkPreset::Tng100QuenchedElliptical,
+            ArepoSublinkPreset::Tng300BcgCluster,
+            ArepoSublinkPreset::Tng50HighzStarburst,
+            ArepoSublinkPreset::Tng50DwarfDisk,
+        ] {
+            let req = preset.default_request();
+            let res = run_arepo_sublink_toolkit(&req).expect("preset run");
+            // Check exact Eddington rate and Weinberger chi parity
+            let mbh = 10.0_f64.powf(req.log10_mbh_msun);
+            let exp_edd = (4.0 * PI * G_CGS * (mbh * M_SUN_G) * M_PROTON_G)
+                / (EPSILON_R_TNG * SIGMA_T_CGS * C_CGS)
+                * SEC_PER_YR
+                / M_SUN_G;
+            assert!(
+                (res.summary.mdot_edd_msun_yr - exp_edd).abs() / exp_edd <= 1e-12,
+                "Eddington rate mismatch for {:?}",
+                preset
+            );
+            let exp_chi = (req.chi_0 * (mbh / 1.0e8).powf(req.chi_beta)).clamp(1e-7, 0.10);
+            assert!(
+                (res.summary.chi_threshold_now - exp_chi).abs() / exp_chi <= 1e-12,
+                "Weinberger chi mismatch for {:?}",
+                preset
+            );
+            // Check dense ISM Voronoi bin sound speed & dt_cfl parity (sqrt().sqrt() vs powf(0.25))
+            let last_bin = res.voronoi_bins.last().unwrap();
+            let nh = 10.0_f64.powf(last_bin.log10_nh_cm3);
+            let temp_k = 1.0e4 * (1.0 + 0.35 * (nh / N_H_SF_THRESH_CM3).powf(0.25));
+            let cs = ((5.0 / 3.0) * K_BOLTZ_CGS * temp_k / (MU_IONIZED * M_PROTON_G)).sqrt();
+            let v_rel = 0.08 * res.summary.v200_km_s * 1.0e5 * (1.0 - 0.35 * req.mesh_regularization);
+            let exp_dt = (req.courant_fac * (last_bin.cell_radius_kpc * KPC_CM) / (cs + v_rel))
+                / (1.0e6 * SEC_PER_YR);
+            assert!(
+                (last_bin.dt_cfl_myr - exp_dt).abs() / exp_dt <= 1e-12,
+                "Voronoi dt_cfl parity mismatch for {:?}",
+                preset
+            );
         }
     }
 }

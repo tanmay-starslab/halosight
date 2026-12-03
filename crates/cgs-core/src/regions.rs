@@ -314,70 +314,312 @@ pub struct RegionStats {
     pub radial_profile: Vec<RadialProfilePoint>,
 }
 
-fn sorted_median(sorted: &[f64]) -> f64 {
-    let n = sorted.len();
+/// Precomputed edge data for fast point-in-polygon testing across pixel bounding boxes.
+struct PreparedPolyEdge {
+    xi: f64,
+    yi: f64,
+    yj: f64,
+    dx: f64,
+    dy: f64,
+    inv_seg_len2: f64,
+    slope_x_over_y: f64,
+}
+
+/// Precomputed region representation that hoists trig, `sqrt`, and divisions out of pixel loops.
+enum PreparedRegion {
+    Empty,
+    Circle {
+        cx: f64,
+        cy: f64,
+        r2_eps: f64,
+    },
+    Annulus {
+        cx: f64,
+        cy: f64,
+        rin2_eps: f64,
+        rout2_eps: f64,
+    },
+    Box {
+        cx: f64,
+        cy: f64,
+        cos_a: f64,
+        sin_a: f64,
+        hw_eps: f64,
+        hh_eps: f64,
+    },
+    Polygon {
+        edges: Vec<PreparedPolyEdge>,
+    },
+    Slit {
+        x0: f64,
+        y0: f64,
+        tx: f64,
+        ty: f64,
+        len_eps: f64,
+        hw_eps: f64,
+    },
+}
+
+impl PreparedRegion {
+    fn from_region(region: &Region2D) -> Self {
+        match region {
+            Region2D::Circle { cx, cy, r } => {
+                if !r.is_finite() || *r <= 0.0 {
+                    Self::Empty
+                } else {
+                    Self::Circle {
+                        cx: *cx,
+                        cy: *cy,
+                        r2_eps: r * r + 1e-12,
+                    }
+                }
+            }
+            Region2D::Annulus {
+                cx,
+                cy,
+                r_inner,
+                r_outer,
+            } => {
+                let rin = r_inner.min(*r_outer).max(0.0);
+                let rout = r_inner.max(*r_outer);
+                if !rout.is_finite() || rout <= 0.0 {
+                    Self::Empty
+                } else {
+                    Self::Annulus {
+                        cx: *cx,
+                        cy: *cy,
+                        rin2_eps: rin * rin - 1e-12,
+                        rout2_eps: rout * rout + 1e-12,
+                    }
+                }
+            }
+            Region2D::Box {
+                cx,
+                cy,
+                width,
+                height,
+                angle_deg,
+            } => {
+                let hw = 0.5 * width.abs();
+                let hh = 0.5 * height.abs();
+                if hw <= 0.0 || hh <= 0.0 {
+                    Self::Empty
+                } else {
+                    let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
+                    Self::Box {
+                        cx: *cx,
+                        cy: *cy,
+                        cos_a,
+                        sin_a,
+                        hw_eps: hw + 1e-12,
+                        hh_eps: hh + 1e-12,
+                    }
+                }
+            }
+            Region2D::Polygon { vertices } => {
+                let n = vertices.len();
+                if n < 3 {
+                    Self::Empty
+                } else {
+                    let mut edges = Vec::with_capacity(n);
+                    let mut j = n - 1;
+                    for i in 0..n {
+                        let [xi, yi] = vertices[i];
+                        let [xj, yj] = vertices[j];
+                        let dx = xj - xi;
+                        let dy = yj - yi;
+                        let seg_len2 = dx * dx + dy * dy;
+                        let inv_seg_len2 = if seg_len2 > 1e-18 { 1.0 / seg_len2 } else { 0.0 };
+                        let slope_x_over_y = if dy != 0.0 { dx / dy } else { 0.0 };
+                        edges.push(PreparedPolyEdge {
+                            xi,
+                            yi,
+                            yj,
+                            dx,
+                            dy,
+                            inv_seg_len2,
+                            slope_x_over_y,
+                        });
+                        j = i;
+                    }
+                    Self::Polygon { edges }
+                }
+            }
+            Region2D::Slit {
+                x0,
+                y0,
+                x1,
+                y1,
+                width_px,
+            } => {
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = (dx * dx + dy * dy).sqrt();
+                if !len.is_finite() || len <= 1e-9 {
+                    Self::Empty
+                } else {
+                    let inv_len = 1.0 / len;
+                    Self::Slit {
+                        x0: *x0,
+                        y0: *y0,
+                        tx: dx * inv_len,
+                        ty: dy * inv_len,
+                        len_eps: len + 1e-12,
+                        hw_eps: 0.5 * width_px.abs().max(1.0) + 1e-12,
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn contains_point(&self, x: f64, y: f64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Circle { cx, cy, r2_eps } => {
+                let dx = x - cx;
+                let dy = y - cy;
+                dx * dx + dy * dy <= *r2_eps
+            }
+            Self::Annulus {
+                cx,
+                cy,
+                rin2_eps,
+                rout2_eps,
+            } => {
+                let dx = x - cx;
+                let dy = y - cy;
+                let d2 = dx * dx + dy * dy;
+                d2 >= *rin2_eps && d2 <= *rout2_eps
+            }
+            Self::Box {
+                cx,
+                cy,
+                cos_a,
+                sin_a,
+                hw_eps,
+                hh_eps,
+            } => {
+                let dx = x - cx;
+                let dy = y - cy;
+                let lx = dx * cos_a + dy * sin_a;
+                let ly = -dx * sin_a + dy * cos_a;
+                lx.abs() <= *hw_eps && ly.abs() <= *hh_eps
+            }
+            Self::Polygon { edges } => {
+                let mut inside = false;
+                for e in edges {
+                    if e.inv_seg_len2 > 0.0 {
+                        let t = (((x - e.xi) * e.dx + (y - e.yi) * e.dy) * e.inv_seg_len2)
+                            .clamp(0.0, 1.0);
+                        let rx = x - (e.xi + t * e.dx);
+                        let ry = y - (e.yi + t * e.dy);
+                        if rx * rx + ry * ry <= 1e-18 {
+                            return true;
+                        }
+                    }
+                    if ((e.yi > y) != (e.yj > y)) && (x < e.slope_x_over_y * (y - e.yi) + e.xi) {
+                        inside = !inside;
+                    }
+                }
+                inside
+            }
+            Self::Slit {
+                x0,
+                y0,
+                tx,
+                ty,
+                len_eps,
+                hw_eps,
+            } => {
+                let px = x - x0;
+                let py = y - y0;
+                let proj = px * tx + py * ty;
+                let perp = (-px * ty + py * tx).abs();
+                proj >= -1e-12 && proj <= *len_eps && perp <= *hw_eps
+            }
+        }
+    }
+}
+
+/// O(N) in-place median via `select_nth_unstable_by` (avoids O(N log N) full sort).
+fn select_median_in_place(vals: &mut [f64]) -> f64 {
+    let n = vals.len();
     if n == 0 {
         return 0.0;
     }
     let mid = n / 2;
+    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(Ordering::Equal);
+    let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, cmp);
     if n % 2 == 1 {
-        sorted[mid]
+        hi
     } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
+        let (_, &mut lo, _) = vals[..mid].select_nth_unstable_by(mid - 1, cmp);
+        0.5 * (lo + hi)
     }
 }
 
-/// Compute exact aperture statistics, 64-bin intensity histogram, and azimuthal radial profile
-/// over all pixels belonging to `region` inside a row-major `width x height` 2D map.
-pub fn compute_region_stats(
-    data: &[f64],
+fn empty_region_stats(pixel_count: usize) -> RegionStats {
+    RegionStats {
+        pixel_count,
+        finite_count: 0,
+        sum: 0.0,
+        mean: 0.0,
+        median: 0.0,
+        std_dev: 0.0,
+        mad_rms: 0.0,
+        min: 0.0,
+        max: 0.0,
+        peak_xy: [0, 0],
+        min_xy: [0, 0],
+        snr: 0.0,
+        histogram_64: vec![0; 64],
+        hist_edges: (0.0, 1.0),
+        radial_profile: Vec::new(),
+    }
+}
+
+fn compute_region_stats_with<F>(
+    data_len: usize,
     width: usize,
     height: usize,
     region: &Region2D,
-) -> RegionStats {
-    if width == 0 || height == 0 || data.len() < width.saturating_mul(height) {
-        return RegionStats {
-            pixel_count: 0,
-            finite_count: 0,
-            sum: 0.0,
-            mean: 0.0,
-            median: 0.0,
-            std_dev: 0.0,
-            mad_rms: 0.0,
-            min: 0.0,
-            max: 0.0,
-            peak_xy: [0, 0],
-            min_xy: [0, 0],
-            snr: 0.0,
-            histogram_64: vec![0; 64],
-            hist_edges: (0.0, 1.0),
-            radial_profile: Vec::new(),
-        };
+    get_val: F,
+) -> RegionStats
+where
+    F: Fn(usize) -> f64,
+{
+    if width == 0 || height == 0 || data_len < width.saturating_mul(height) {
+        return empty_region_stats(0);
     }
 
     let (ix0, ix1, iy0, iy1) = region.pixel_bounds(width, height);
     let [rcx, rcy] = region.center();
+    let prepared = PreparedRegion::from_region(region);
+    let bbox_est = (ix1.saturating_sub(ix0)).saturating_mul(iy1.saturating_sub(iy0));
 
     let mut pixel_count = 0usize;
-    let mut vals: Vec<f64> = Vec::new();
-    let mut radial_samples: Vec<(f64, f64)> = Vec::new();
+    let mut vals: Vec<f64> = Vec::with_capacity(bbox_est);
+    let mut radial_samples: Vec<(f64, f64)> = Vec::with_capacity(bbox_est);
     let mut sum = 0.0_f64;
     let mut min_val = f64::INFINITY;
     let mut max_val = f64::NEG_INFINITY;
     let mut min_xy = [0usize, 0usize];
     let mut peak_xy = [0usize, 0usize];
-    let mut max_r = 0.0_f64;
+    let mut max_r2 = 0.0_f64;
 
     for iy in iy0..iy1 {
         let py = (iy as f64) + 0.5;
+        let dy_c = py - rcy;
+        let dy_c2 = dy_c * dy_c;
         let row_off = iy * width;
         for ix in ix0..ix1 {
             let px = (ix as f64) + 0.5;
-            if !region.contains_point(px, py) {
+            if !prepared.contains_point(px, py) {
                 continue;
             }
             pixel_count += 1;
-            let v = data[row_off + ix];
+            let v = get_val(row_off + ix);
             if !v.is_finite() {
                 continue;
             }
@@ -391,50 +633,53 @@ pub fn compute_region_stats(
                 max_val = v;
                 peak_xy = [ix, iy];
             }
-            let r = ((px - rcx).powi(2) + (py - rcy).powi(2)).sqrt();
-            if r > max_r {
-                max_r = r;
+            let dx_c = px - rcx;
+            let r2 = dx_c * dx_c + dy_c2;
+            if r2 > max_r2 {
+                max_r2 = r2;
             }
-            radial_samples.push((r, v));
+            radial_samples.push((r2.sqrt(), v));
         }
     }
 
     let finite_count = vals.len();
     if finite_count == 0 {
-        return RegionStats {
-            pixel_count,
-            finite_count: 0,
-            sum: 0.0,
-            mean: 0.0,
-            median: 0.0,
-            std_dev: 0.0,
-            mad_rms: 0.0,
-            min: 0.0,
-            max: 0.0,
-            peak_xy: [0, 0],
-            min_xy: [0, 0],
-            snr: 0.0,
-            histogram_64: vec![0; 64],
-            hist_edges: (0.0, 1.0),
-            radial_profile: Vec::new(),
-        };
+        return empty_region_stats(pixel_count);
     }
 
-    let mean = sum / (finite_count as f64);
+    let inv_finite = 1.0 / (finite_count as f64);
+    let mean = sum * inv_finite;
     let mut var_sum = 0.0_f64;
     for &v in &vals {
         let d = v - mean;
         var_sum += d * d;
     }
-    let std_dev = (var_sum / (finite_count as f64)).sqrt();
+    let std_dev = (var_sum * inv_finite).sqrt();
 
-    let mut sorted = vals.clone();
-    sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let median = sorted_median(&sorted);
+    // 64-bin intensity histogram over [min_val, max_val] (computed before in-place median selection)
+    let mut histogram_64 = vec![0u32; 64];
+    let span = max_val - min_val;
+    let hist_edges = if span.abs() > 1e-30 {
+        (min_val, max_val)
+    } else {
+        (min_val, min_val + 1.0)
+    };
+    if span.abs() <= 1e-30 {
+        histogram_64[0] = finite_count as u32;
+    } else {
+        let inv_span = 64.0 / span;
+        for &v in &vals {
+            let b = (((v - min_val) * inv_span).floor() as isize).clamp(0, 63) as usize;
+            histogram_64[b] += 1;
+        }
+    }
 
-    let mut abs_devs: Vec<f64> = sorted.iter().map(|&v| (v - median).abs()).collect();
-    abs_devs.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let mad = sorted_median(&abs_devs);
+    // In-place O(N) median and MAD (zero clone, zero abs_devs allocation)
+    let median = select_median_in_place(&mut vals);
+    for v in &mut vals {
+        *v = (*v - median).abs();
+    }
+    let mad = select_median_in_place(&mut vals);
     let mad_rms = MAD_TO_RMS * mad;
 
     let snr = if mad_rms > 1e-30 {
@@ -455,40 +700,26 @@ pub fn compute_region_stats(
         0.0
     };
 
-    // 64-bin intensity histogram over [min_val, max_val]
-    let mut histogram_64 = vec![0u32; 64];
-    let span = max_val - min_val;
-    let hist_edges = if span.abs() > 1e-30 {
-        (min_val, max_val)
-    } else {
-        (min_val, min_val + 1.0)
-    };
-    if span.abs() <= 1e-30 {
-        histogram_64[0] = finite_count as u32;
-    } else {
-        let inv_span = 64.0 / span;
-        for &v in &vals {
-            let b = (((v - min_val) * inv_span).floor() as isize).clamp(0, 63) as usize;
-            histogram_64[b] += 1;
-        }
-    }
-
     // Azimuthal radial profile (up to 16 bins from region center)
+    let max_r = max_r2.sqrt();
     let mut radial_profile = Vec::new();
     if max_r > 1e-6 && !radial_samples.is_empty() {
         let n_bins = (max_r.ceil() as usize).clamp(4, 16);
         let dr = max_r / (n_bins as f64);
+        let inv_dr = 1.0 / dr;
         let mut bins: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
         for (r, v) in radial_samples {
-            let b = ((r / dr).floor() as usize).min(n_bins - 1);
+            let b = ((r * inv_dr).floor() as usize).min(n_bins - 1);
             bins[b].push(v);
         }
+        radial_profile.reserve(n_bins);
         for (b, mut bvals) in bins.into_iter().enumerate() {
             if bvals.is_empty() {
                 continue;
             }
             let cnt = bvals.len();
-            let bmean = bvals.iter().sum::<f64>() / (cnt as f64);
+            let inv_cnt = 1.0 / (cnt as f64);
+            let bmean = bvals.iter().sum::<f64>() * inv_cnt;
             let bvar = bvals
                 .iter()
                 .map(|&v| {
@@ -496,9 +727,8 @@ pub fn compute_region_stats(
                     d * d
                 })
                 .sum::<f64>()
-                / (cnt as f64);
-            bvals.sort_unstable_by(|a, b_v| a.partial_cmp(b_v).unwrap_or(Ordering::Equal));
-            let bmed = sorted_median(&bvals);
+                * inv_cnt;
+            let bmed = select_median_in_place(&mut bvals);
             radial_profile.push(RadialProfilePoint {
                 r_px: ((b as f64) + 0.5) * dr,
                 mean: bmean,
@@ -528,15 +758,25 @@ pub fn compute_region_stats(
     }
 }
 
-/// Convenience wrapper for `&[f32]` 2D images.
+/// Compute exact aperture statistics, 64-bin intensity histogram, and azimuthal radial profile
+/// over all pixels belonging to `region` inside a row-major `width x height` 2D map.
+pub fn compute_region_stats(
+    data: &[f64],
+    width: usize,
+    height: usize,
+    region: &Region2D,
+) -> RegionStats {
+    compute_region_stats_with(data.len(), width, height, region, |idx| data[idx])
+}
+
+/// Convenience wrapper for `&[f32]` 2D images (zero full-image `Vec<f64>` copy).
 pub fn compute_region_stats_f32(
     data: &[f32],
     width: usize,
     height: usize,
     region: &Region2D,
 ) -> RegionStats {
-    let f64_buf: Vec<f64> = data.iter().map(|&v| v as f64).collect();
-    compute_region_stats(&f64_buf, width, height, region)
+    compute_region_stats_with(data.len(), width, height, region, |idx| data[idx] as f64)
 }
 
 /// Oriented Position-Velocity (PV) slit definition in 0-based image pixel coordinates.
@@ -575,42 +815,80 @@ pub struct PvSliceResult {
     pub width_px: f64,
 }
 
-/// Bilinearly sample a single channel slice (`nx x ny`, x-fastest) at 0-based pixel coordinate
-/// `(px, py)` where pixel `(ix, iy)` center is `(ix + 0.5, iy + 0.5)`.
-#[inline]
-fn bilinear_sample_slice(slice: &[f32], nx: usize, ny: usize, px: f64, py: f64) -> Option<f64> {
-    let fx = px - 0.5;
-    let fy = py - 0.5;
-    if fx < -0.5 || fy < -0.5 || fx > (nx as f64) - 0.5 || fy > (ny as f64) - 0.5 {
-        return None;
-    }
-    let fx_c = fx.clamp(0.0, (nx.saturating_sub(1)) as f64);
-    let fy_c = fy.clamp(0.0, (ny.saturating_sub(1)) as f64);
-    let x0 = fx_c.floor() as usize;
-    let y0 = fy_c.floor() as usize;
-    let x1 = (x0 + 1).min(nx - 1);
-    let y1 = (y0 + 1).min(ny - 1);
-    let tx = fx_c - (x0 as f64);
-    let ty = fy_c - (y0 as f64);
+/// Precomputed bilinear interpolation stencil for a single `(px, py)` sample across all channels.
+#[derive(Clone, Copy)]
+struct BilinearStencil {
+    idx00: usize,
+    idx10: usize,
+    idx01: usize,
+    idx11: usize,
+    w00: f64,
+    w10: f64,
+    w01: f64,
+    w11: f64,
+}
 
-    let corners = [
-        (slice[x0 + nx * y0] as f64, (1.0 - tx) * (1.0 - ty)),
-        (slice[x1 + nx * y0] as f64, tx * (1.0 - ty)),
-        (slice[x0 + nx * y1] as f64, (1.0 - tx) * ty),
-        (slice[x1 + nx * y1] as f64, tx * ty),
-    ];
-    let mut w_sum = 0.0_f64;
-    let mut v_sum = 0.0_f64;
-    for (v, w) in corners {
-        if v.is_finite() && w > 0.0 {
-            v_sum += v * w;
-            w_sum += w;
+impl BilinearStencil {
+    #[inline]
+    fn build(nx: usize, ny: usize, px: f64, py: f64) -> Option<Self> {
+        let fx = px - 0.5;
+        let fy = py - 0.5;
+        if fx < -0.5 || fy < -0.5 || fx > (nx as f64) - 0.5 || fy > (ny as f64) - 0.5 {
+            return None;
         }
+        let fx_c = fx.clamp(0.0, (nx.saturating_sub(1)) as f64);
+        let fy_c = fy.clamp(0.0, (ny.saturating_sub(1)) as f64);
+        let x0 = fx_c.floor() as usize;
+        let y0 = fy_c.floor() as usize;
+        let x1 = (x0 + 1).min(nx - 1);
+        let y1 = (y0 + 1).min(ny - 1);
+        let tx = fx_c - (x0 as f64);
+        let ty = fy_c - (y0 as f64);
+        let omt_x = 1.0 - tx;
+        let omt_y = 1.0 - ty;
+        let row0 = nx * y0;
+        let row1 = nx * y1;
+        Some(Self {
+            idx00: x0 + row0,
+            idx10: x1 + row0,
+            idx01: x0 + row1,
+            idx11: x1 + row1,
+            w00: omt_x * omt_y,
+            w10: tx * omt_y,
+            w01: omt_x * ty,
+            w11: tx * ty,
+        })
     }
-    if w_sum > 1e-12 {
-        Some(v_sum / w_sum)
-    } else {
-        None
+
+    #[inline]
+    fn sample(&self, slice: &[f32]) -> Option<f64> {
+        let v00 = slice[self.idx00] as f64;
+        let v10 = slice[self.idx10] as f64;
+        let v01 = slice[self.idx01] as f64;
+        let v11 = slice[self.idx11] as f64;
+        let mut w_sum = 0.0_f64;
+        let mut v_sum = 0.0_f64;
+        if v00.is_finite() && self.w00 > 0.0 {
+            v_sum += v00 * self.w00;
+            w_sum += self.w00;
+        }
+        if v10.is_finite() && self.w10 > 0.0 {
+            v_sum += v10 * self.w10;
+            w_sum += self.w10;
+        }
+        if v01.is_finite() && self.w01 > 0.0 {
+            v_sum += v01 * self.w01;
+            w_sum += self.w01;
+        }
+        if v11.is_finite() && self.w11 > 0.0 {
+            v_sum += v11 * self.w11;
+            w_sum += self.w11;
+        }
+        if w_sum > 1e-12 {
+            Some(v_sum / w_sum)
+        } else {
+            None
+        }
     }
 }
 
@@ -676,59 +954,55 @@ pub fn extract_pv_slice(
             .collect()
     };
 
-    // Precompute all longitudinal sample coordinates
+    // Precompute flat bilinear stencils once across all spectral channels
     let mut offset_px = Vec::with_capacity(n_pos);
-    let mut sample_coords: Vec<Vec<(f64, f64)>> = Vec::with_capacity(n_pos);
+    let mut stencils: Vec<Option<BilinearStencil>> = Vec::with_capacity(n_pos * n_perp);
+    let inv_n_pos_m1 = 1.0 / ((n_pos - 1) as f64);
     for ip in 0..n_pos {
-        let frac = (ip as f64) / ((n_pos - 1) as f64);
-        let s = frac * length_px;
+        let s = ((ip as f64) * inv_n_pos_m1) * length_px;
         offset_px.push(s - 0.5 * length_px);
         let base_x = slit.x0 + tx * s;
         let base_y = slit.y0 + ty * s;
-        let pts: Vec<(f64, f64)> = perp_offsets
-            .iter()
-            .map(|&off| (base_x + norm_x * off, base_y + norm_y * off))
-            .collect();
-        sample_coords.push(pts);
+        for &off in &perp_offsets {
+            stencils.push(BilinearStencil::build(
+                nx,
+                ny,
+                base_x + norm_x * off,
+                base_y + norm_y * off,
+            ));
+        }
     }
 
     let stride_z = nx * ny;
-    let rows: Vec<Vec<f64>> = (0..nz)
-        .into_par_iter()
-        .map(|k| {
+    let mut values = vec![0.0_f64; nz * n_pos];
+    values
+        .par_chunks_mut(n_pos)
+        .enumerate()
+        .for_each(|(k, row)| {
             let slice = &cube_data[k * stride_z..(k + 1) * stride_z];
-            let mut row = Vec::with_capacity(n_pos);
-            for pts in &sample_coords {
+            for (ip, slot) in row.iter_mut().enumerate() {
+                let st_slice = &stencils[ip * n_perp..(ip + 1) * n_perp];
                 let mut acc = 0.0_f64;
                 let mut cnt = 0usize;
-                for &(px, py) in pts {
-                    if let Some(val) = bilinear_sample_slice(slice, nx, ny, px, py) {
+                for st in st_slice.iter().flatten() {
+                    if let Some(val) = st.sample(slice) {
                         acc += val;
                         cnt += 1;
                     }
                 }
-                row.push(if cnt > 0 { acc / (cnt as f64) } else { 0.0 });
+                let val = if cnt > 0 { acc / (cnt as f64) } else { 0.0 };
+                *slot = if val.is_finite() { val } else { 0.0 };
             }
-            row
-        })
-        .collect();
+        });
 
-    let mut values = Vec::with_capacity(nz * n_pos);
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
-    for row in rows {
-        for v in row {
-            if v.is_finite() {
-                if v < vmin {
-                    vmin = v;
-                }
-                if v > vmax {
-                    vmax = v;
-                }
-                values.push(v);
-            } else {
-                values.push(0.0);
-            }
+    for &v in &values {
+        if v < vmin {
+            vmin = v;
+        }
+        if v > vmax {
+            vmax = v;
         }
     }
     if !vmin.is_finite() || !vmax.is_finite() {
@@ -774,8 +1048,9 @@ pub fn extract_pv_slice(
         1.0
     };
     let kpc_per_arcsec = wcs_kpc_per_arcsec_or_distance(redshift, 20.0);
+    let inv_kpc_per_arcsec = 1.0 / kpc_per_arcsec;
     let offset_kpc: Vec<f64> = offset_px.iter().map(|&p| p * pix_kpc).collect();
-    let offset_arcsec: Vec<f64> = offset_kpc.iter().map(|&k| k / kpc_per_arcsec).collect();
+    let offset_arcsec: Vec<f64> = offset_kpc.iter().map(|&k| k * inv_kpc_per_arcsec).collect();
     let slit_pa_deg = dy.atan2(dx).to_degrees();
 
     Ok(PvSliceResult {
@@ -928,7 +1203,7 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
         _ => "image",
     };
     let shift = if frame == "image" { 0.5 } else { 0.0 };
-    let mut out = String::new();
+    let mut out = String::with_capacity(256 + regions.len() * 64);
     out.push_str("# Region file format: DS9 version 4.1\n");
     out.push_str(
         "global color=green dashlist=8 3 width=1 font=\"helvetica 10 normal roman\" select=1 highlite=1 dash=0 fixed=0 edit=1 move=1 delete=1 include=1 source=1\n",
@@ -974,11 +1249,14 @@ pub fn format_ds9_regions(regions: &[Region2D], coord_frame: &str) -> String {
             }
             Region2D::Polygon { vertices } => {
                 if vertices.len() >= 3 {
-                    let coords: Vec<String> = vertices
-                        .iter()
-                        .flat_map(|v| [format!("{:.6}", v[0] + shift), format!("{:.6}", v[1] + shift)])
-                        .collect();
-                    let _ = writeln!(out, "polygon({})", coords.join(","));
+                    out.push_str("polygon(");
+                    for (vi, v) in vertices.iter().enumerate() {
+                        if vi > 0 {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "{:.6},{:.6}", v[0] + shift, v[1] + shift);
+                    }
+                    out.push_str(")\n");
                 }
             }
             Region2D::Slit {
@@ -1219,24 +1497,24 @@ pub fn smooth_grid_gaussian(grid: &[f32], width: usize, height: usize, sigma_px:
         kernel.push((-df * df * inv_2s2).exp());
     }
 
-    // Horizontal pass
+    // Horizontal pass (clamp kernel range once per ix to avoid per-tap bounds checks)
+    let r_usize = radius as usize;
     let mut horiz = vec![f64::NAN; n];
     for iy in 0..height {
         let row = iy * width;
         for ix in 0..width {
-            let center = grid[row + ix];
-            if !center.is_finite() {
+            if !grid[row + ix].is_finite() {
                 continue;
             }
+            let x_lo = ix.saturating_sub(r_usize);
+            let x_hi = (ix + r_usize).min(width - 1);
+            let k_start = r_usize + x_lo - ix;
             let mut sum = 0.0;
             let mut wsum = 0.0;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let nx = ix as isize + (ki as isize - radius);
-                if nx < 0 || nx >= width as isize {
-                    continue;
-                }
-                let val = grid[row + nx as usize];
+            for (offset, nx) in (x_lo..=x_hi).enumerate() {
+                let val = grid[row + nx];
                 if val.is_finite() {
+                    let kw = kernel[k_start + offset];
                     sum += kw * f64::from(val);
                     wsum += kw;
                 }
@@ -1247,23 +1525,23 @@ pub fn smooth_grid_gaussian(grid: &[f32], width: usize, height: usize, sigma_px:
         }
     }
 
-    // Vertical pass
+    // Vertical pass (clamp kernel range once per iy outside the inner ix loop)
     let mut out = vec![f64::NAN; n];
     for iy in 0..height {
         let row = iy * width;
+        let y_lo = iy.saturating_sub(r_usize);
+        let y_hi = (iy + r_usize).min(height - 1);
+        let k_start = r_usize + y_lo - iy;
         for ix in 0..width {
             if !grid[row + ix].is_finite() {
                 continue;
             }
             let mut sum = 0.0;
             let mut wsum = 0.0;
-            for (ki, &kw) in kernel.iter().enumerate() {
-                let ny = iy as isize + (ki as isize - radius);
-                if ny < 0 || ny >= height as isize {
-                    continue;
-                }
-                let val = horiz[ny as usize * width + ix];
+            for (offset, ny) in (y_lo..=y_hi).enumerate() {
+                let val = horiz[ny * width + ix];
                 if val.is_finite() {
+                    let kw = kernel[k_start + offset];
                     sum += kw * val;
                     wsum += kw;
                 }
@@ -1314,13 +1592,10 @@ pub fn compute_auto_contour_levels(grid: &[f32], mode: &str, count: usize) -> Ve
             } else {
                 0.5 * (finite[n / 2 - 1] + finite[n / 2])
             };
-            let mut abs_dev: Vec<f64> = finite.iter().map(|&v| (v - median).abs()).collect();
-            abs_dev.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-            let mad = if n % 2 == 1 {
-                abs_dev[n / 2]
-            } else {
-                0.5 * (abs_dev[n / 2 - 1] + abs_dev[n / 2])
-            };
+            for v in &mut finite {
+                *v = (*v - median).abs();
+            }
+            let mad = select_median_in_place(&mut finite);
             let sigma = MAD_TO_RMS * mad;
             if sigma > 1e-30 {
                 let multipliers: &[f64] = match k {
@@ -2238,5 +2513,54 @@ mod tests {
         let small = decimate_minmax_envelope(&x[..50], &y[..50], 200);
         assert!(!small.decimated);
         assert_eq!(small.x.len(), 50);
+    }
+
+    #[test]
+    fn test_wave98a_regions_golden_parity() {
+        let (w, h) = (40, 36);
+        let data_f64: Vec<f64> = (0..(w * h))
+            .map(|i| {
+                let x = (i % w) as f64;
+                let y = (i / w) as f64;
+                2.5 + 0.4 * (x * 0.21).sin() + 0.3 * (y * 0.17).cos() + 0.01 * x * y
+            })
+            .collect();
+        let data_f32: Vec<f32> = data_f64.iter().map(|&v| v as f32).collect();
+
+        let test_regions = [
+            Region2D::Circle { cx: 20.0, cy: 18.0, r: 9.5 },
+            Region2D::Annulus { cx: 20.0, cy: 18.0, r_inner: 4.0, r_outer: 11.0 },
+            Region2D::Box { cx: 19.5, cy: 17.5, width: 14.0, height: 8.0, angle_deg: 33.0 },
+            Region2D::Polygon {
+                vertices: vec![[10.0, 8.0], [28.0, 10.0], [31.0, 26.0], [18.0, 20.0], [9.0, 25.0]],
+            },
+            Region2D::Slit { x0: 6.0, y0: 7.0, x1: 33.0, y1: 29.0, width_px: 4.5 },
+        ];
+
+        for reg in &test_regions {
+            let prep = PreparedRegion::from_region(reg);
+            for iy in 0..h {
+                for ix in 0..w {
+                    let px = ix as f64 + 0.5;
+                    let py = iy as f64 + 0.5;
+                    assert_eq!(
+                        prep.contains_point(px, py),
+                        reg.contains_point(px, py),
+                        "PreparedRegion mismatch at ({px}, {py}) for {reg:?}"
+                    );
+                }
+            }
+            let st64 = compute_region_stats(&data_f64, w, h, reg);
+            let st32 = compute_region_stats_f32(&data_f32, w, h, reg);
+            assert_eq!(st64.pixel_count, st32.pixel_count);
+            assert!((st64.mean - st32.mean).abs() < 1e-5);
+            assert!((st64.median - st32.median).abs() < 1e-5);
+            assert!((st64.mad_rms - st32.mad_rms).abs() < 1e-5);
+        }
+
+        // Verify DS9 polygon formatting parity without intermediate Vec<String>
+        let ds9 = format_ds9_regions(&test_regions, "image");
+        let parsed = parse_ds9_regions(&ds9).expect("parse ds9");
+        assert_eq!(parsed.regions.len(), test_regions.len());
     }
 }
