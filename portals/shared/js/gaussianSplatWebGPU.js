@@ -1371,23 +1371,48 @@ export async function createAstroSplatBackend(options = {}) {
           }
         }
 
-        activeBackend = createAstroSplatWebGPURenderer(device, {
-          mode: currentMode,
-          sigmaRadius: options.sigmaRadius,
-          lowPassVar: options.lowPassVar,
-          format: options.format || probe.preferredFormat,
-          context,
-          onDeviceLost: (info) => {
-            if (disposed) return;
-            const lostMsg = info?.message || info?.reason || "WebGPU device lost";
-            const gl = resolveWebGL2Context();
-            if (gl) {
-              initWebGL2Fallback(`WebGPU device lost: ${lostMsg}`, gl);
-            } else if (activeBackend) {
-              activeBackend.dispose();
+        const hasErrorScope =
+          typeof device.pushErrorScope === "function" &&
+          typeof device.popErrorScope === "function";
+        if (hasErrorScope) {
+          device.pushErrorScope("validation");
+        }
+        try {
+          activeBackend = createAstroSplatWebGPURenderer(device, {
+            mode: currentMode,
+            sigmaRadius: options.sigmaRadius,
+            lowPassVar: options.lowPassVar,
+            format: options.format || probe.preferredFormat,
+            context,
+            onDeviceLost: (info) => {
+              if (disposed) return;
+              const lostMsg = info?.message || info?.reason || "WebGPU device lost";
+              const gl = resolveWebGL2Context();
+              if (gl) {
+                initWebGL2Fallback(`WebGPU device lost: ${lostMsg}`, gl);
+              } else if (activeBackend) {
+                activeBackend.dispose();
+              }
+            },
+          });
+        } catch (initErr) {
+          if (hasErrorScope) {
+            try {
+              await device.popErrorScope();
+            } catch {
+              // ignore secondary error-scope pop failure
             }
-          },
-        });
+          }
+          throw initErr;
+        }
+        if (hasErrorScope) {
+          const validationErr = await device.popErrorScope();
+          if (validationErr) {
+            throw new Error(
+              `WebGPU pipeline validation failed: ${validationErr.message || String(validationErr)}`,
+            );
+          }
+        }
         activeKind = "webgpu";
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);

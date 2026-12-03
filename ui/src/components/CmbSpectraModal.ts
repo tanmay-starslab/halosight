@@ -1,3 +1,4 @@
+import '../styles/cmb-spectra-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';

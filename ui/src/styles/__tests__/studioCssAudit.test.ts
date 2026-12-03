@@ -28,6 +28,11 @@ const protoDiskModalCss = readFileSync(resolve(process.cwd(), 'src/styles/proto-
 const transientsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/transients-modal.css'), 'utf8');
 const reionizationModalCss = readFileSync(resolve(process.cwd(), 'src/styles/reionization-modal.css'), 'utf8');
 const stellarEvoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/stellar-evo-modal.css'), 'utf8');
+const chemEvoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/chem-evo-modal.css'), 'utf8');
+const gwSmbhModalCss = readFileSync(resolve(process.cwd(), 'src/styles/gw-smbh-modal.css'), 'utf8');
+const cmbSpectraModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cmb-spectra-modal.css'), 'utf8');
+const galacticDynamicsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/galactic-dynamics-modal.css'), 'utf8');
+const stellarWindModalCss = readFileSync(resolve(process.cwd(), 'src/styles/stellar-wind-modal.css'), 'utf8');
 const athenaToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/athena-toolkit-modal.css'), 'utf8');
 const cigaleToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/cigale-toolkit-modal.css'), 'utf8');
 const arepoSublinkToolkitModalCss = readFileSync(resolve(process.cwd(), 'src/styles/arepo-sublink-toolkit-modal.css'), 'utf8');
@@ -70,6 +75,11 @@ const allModalCss = [
   transientsModalCss,
   reionizationModalCss,
   stellarEvoModalCss,
+  chemEvoModalCss,
+  gwSmbhModalCss,
+  cmbSpectraModalCss,
+  galacticDynamicsModalCss,
+  stellarWindModalCss,
   athenaToolkitModalCss,
   cigaleToolkitModalCss,
   arepoSublinkToolkitModalCss,
@@ -1090,6 +1100,41 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ['src/components/TransientsModal.ts', '../styles/transients-modal.css', transientsModalCss, '.trn-backdrop'],
       ['src/components/ReionizationModal.ts', '../styles/reionization-modal.css', reionizationModalCss, '.reion-backdrop'],
       ['src/components/StellarEvoModal.ts', '../styles/stellar-evo-modal.css', stellarEvoModalCss, '.stevo-backdrop'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-99A lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/ChemEvoModal.ts', '../styles/chem-evo-modal.css', chemEvoModalCss, '.ce-backdrop'],
+      ['src/components/GwSmbhModal.ts', '../styles/gw-smbh-modal.css', gwSmbhModalCss, '.gw-backdrop'],
+      ['src/components/CmbSpectraModal.ts', '../styles/cmb-spectra-modal.css', cmbSpectraModalCss, '.cmb-backdrop'],
+      ['src/components/GalacticDynamicsModal.ts', '../styles/galactic-dynamics-modal.css', galacticDynamicsModalCss, '.gal-dyn-card'],
+      ['src/components/StellarWindModal.ts', '../styles/stellar-wind-modal.css', stellarWindModalCss, '.swind-card'],
     ];
 
     for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
