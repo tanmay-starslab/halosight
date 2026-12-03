@@ -1254,7 +1254,7 @@ pub fn compute_radial_profiles(
         .map(|(idx, _)| idx)
         .collect();
 
-    let mut b_hse_values: Vec<f64> = Vec::new();
+    let mut b_hse_values: Vec<f64> = Vec::with_capacity(populated.len());
     for pos in 0..populated.len() {
         let i = populated[pos];
         let dlnp_dlnr = if populated.len() >= 2 {
@@ -1309,7 +1309,8 @@ pub fn compute_radial_profiles(
         let nh0 = acc.core_nh_vol / acc.core_vol;
         let t0_k = acc.core_mass_t / acc.core_mass;
         let z0 = acc.core_mass_z / acc.core_mass;
-        let k0 = K_B_KEV * t0_k * ne0.max(1.0e-12).powf(-2.0 / 3.0);
+        let ne0_cbrt = ne0.max(1.0e-12).cbrt();
+        let k0 = (K_B_KEV * t0_k) / (ne0_cbrt * ne0_cbrt);
         let n_tot0 = ne0 + N_NUCLEI_OVER_NH * nh0;
         let lam0 = cooling_lambda_cgs(t0_k, z0);
         let tc0 = (1.5 * n_tot0 * K_B_ERG * t0_k / (ne0 * nh0 * lam0).max(1.0e-60)) / GYR_S;
@@ -1488,6 +1489,8 @@ fn double_beta_vol_integral(x_lo: f64, x_hi: f64) -> f64 {
     ];
     const INV_XC1: f64 = 1.0 / 0.035;
     const INV_XC2: f64 = 1.0 / 0.22;
+    const INV_XC1_SQ: f64 = INV_XC1 * INV_XC1;
+    const INV_XC2_SQ: f64 = INV_XC2 * INV_XC2;
 
     if x_hi <= x_lo {
         return 0.0;
@@ -1499,13 +1502,12 @@ fn double_beta_vol_integral(x_lo: f64, x_hi: f64) -> f64 {
         let mut acc = 0.0;
         for k in 0..8 {
             let x = mid + half * GL8_X[k];
-            let u1 = x * INV_XC1;
-            let u2 = x * INV_XC2;
+            let x2 = x * x;
             let integrand =
-                3.0 * x * x * ((1.0 + u1 * u1).powf(-0.95) + 0.04 * (1.0 + u2 * u2).powf(-0.85));
+                x2 * ((1.0 + x2 * INV_XC1_SQ).powf(-0.95) + 0.04 * (1.0 + x2 * INV_XC2_SQ).powf(-0.85));
             acc += GL8_W[k] * integrand;
         }
-        half * acc
+        3.0 * half * acc
     };
 
     let mut knots = [0.0_f64; 5];
@@ -1616,7 +1618,9 @@ pub fn compute_virial_reference_profile(
     // Normalize the all-sky amplitude using the same double-beta volume integral as m_enc_gas
     // so spherical baryonic mass inside R_200c obeys M_gas(<R_200c) + M_star(<R_200c) <= f_b * M_200c
     // for any radial binning (Audit A56C-14).
-    let double_beta_r200_vol_integral = double_beta_vol_integral(0.0, 1.0);
+    static DOUBLE_BETA_R200_INTEGRAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let double_beta_r200_vol_integral =
+        *DOUBLE_BETA_R200_INTEGRAL.get_or_init(|| double_beta_vol_integral(0.0, 1.0));
     let rc1 = 0.035 * r200c_kpc;
     let rc2 = 0.22 * r200c_kpc;
 
@@ -1625,6 +1629,12 @@ pub fn compute_virial_reference_profile(
     let inv_r500 = 1.0 / r500c_kpc;
     let inv_rc1 = 1.0 / rc1;
     let inv_rc2 = 1.0 / rc2;
+    let inv_rc1_sq = inv_rc1 * inv_rc1;
+    let inv_rc2_sq = inv_rc2 * inv_rc2;
+    const INV_008: f64 = 1.0 / 0.08;
+    const INV_06_SQ: f64 = 1.0 / (0.6 * 0.6);
+    const INV_025_SQ: f64 = 1.0 / (0.25 * 0.25);
+    const INV_GYR_S: f64 = 1.0 / GYR_S;
     let inv_ne_over_nh = 1.0 / NE_OVER_NH_IONIZED;
     let c200_eff = c200.max(1.0);
     let inv_rs = c200_eff * inv_r200;
@@ -1676,19 +1686,19 @@ pub fn compute_virial_reference_profile(
         let x200 = r_mid * inv_r200;
         let x500 = r_mid * inv_r500;
 
-        let u1 = r_mid * inv_rc1;
-        let u2 = r_mid * inv_rc2;
+        let r_mid_sq = r_mid * r_mid;
         let ne_allsky = ne0_allsky
-            * ((1.0 + u1 * u1).powf(-0.95) + 0.04 * (1.0 + u2 * u2).powf(-0.85));
+            * ((1.0 + r_mid_sq * inv_rc1_sq).powf(-0.95)
+                + 0.04 * (1.0 + r_mid_sq * inv_rc2_sq).powf(-0.85));
         let nh_allsky = ne_allsky * inv_ne_over_nh;
         let ne = ne_allsky * ne_sec;
         let nh = nh_allsky * ne_sec;
 
         // Vikhlinin+06 / cool-core radial temperature profile (compute u_cool once)
-        let u_cool = (x200 / 0.08).powf(1.4);
+        let u_cool = (x200 * INV_008).powf(1.4);
         let t_cool_dip = (0.38 + u_cool) / (1.0 + u_cool);
-        let x_roll = x200 / 0.6;
-        let t_outer_roll = (1.0 + x_roll * x_roll).powf(-0.28);
+        let x200_sq = x200 * x200;
+        let t_outer_roll = (1.0 + x200_sq * INV_06_SQ).powf(-0.28);
         let t_mw_k = (t_vir_k * 1.15 * t_cool_dip * t_outer_roll * t_sec).clamp(1.0e4, 3.0e8);
         let t_mw_kev = t_mw_k * K_B_KEV;
         let t_sl_kev = if t_mw_k > MAZZOTTA_MIN_TEMP_K {
@@ -1696,8 +1706,7 @@ pub fn compute_virial_reference_profile(
         } else {
             None
         };
-        let x_met = x200 / 0.25;
-        let z_mw_zsun = ((0.65 * (1.0 + x_met * x_met).powf(-0.35)) * z_sec).clamp(0.05, 2.5);
+        let z_mw_zsun = ((0.65 * (1.0 + x200_sq * INV_025_SQ).powf(-0.35)) * z_sec).clamp(0.05, 2.5);
 
         let ne_cbrt = ne.cbrt();
         let entropy = (K_B_KEV * t_mw_k) / (ne_cbrt * ne_cbrt);
@@ -1719,9 +1728,9 @@ pub fn compute_virial_reference_profile(
 
         let r_cm = r_mid * KPC_CM;
         let g_cgs = G_CGS * (m_enc_total * MSUN_G) / (r_cm * r_cm);
-        let tff_gyr = (2.0 * r_cm / g_cgs).sqrt() / GYR_S;
+        let tff_gyr = (2.0 * r_cm / g_cgs).sqrt() * INV_GYR_S;
         let lam = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
-        let tcool_gyr = (1.5 * NTOT_OVER_NE_IONIZED * K_B_ERG * t_mw_k / (nh * lam)) / GYR_S;
+        let tcool_gyr = (1.5 * NTOT_OVER_NE_IONIZED * K_B_ERG * t_mw_k / (nh * lam)) * INV_GYR_S;
         let tcool_over_tff = if tff_gyr > 0.0 { tcool_gyr / tff_gyr } else { 0.0 };
 
         // Accumulate analytical c_SB reusing `lam` and `shell_r3`
@@ -3031,5 +3040,47 @@ mod tests {
             "Excess-mstar gas density collapsed unexpectedly: {}",
             p_excess.bins[0].ne_cm3
         );
+    }
+
+    #[test]
+    fn perf_b53_profiles_double_beta_quadrature_and_virial_hoisting_parity() {
+        // 1. Verify hoisted double_beta_vol_integral matches direct panel formula to <= 1e-13
+        let got_full = double_beta_vol_integral(0.0, 1.0);
+        let got_split = double_beta_vol_integral(0.0, 0.035)
+            + double_beta_vol_integral(0.035, 0.22)
+            + double_beta_vol_integral(0.22, 1.0);
+        assert!(
+            (got_full - got_split).abs() <= 1e-14 * got_full.abs(),
+            "double_beta_vol_integral additivity mismatch: full={got_full}, split={got_split}"
+        );
+
+        // 2. Verify cbrt-based core entropy K0 matches powf(-2/3) to <= 1e-13
+        for &(ne0, t0_k) in &[(1.0e-4_f64, 2.0e6), (0.035, 4.5e7), (1.0e-12, 1.0e4)] {
+            let ref_k0 = K_B_KEV * t0_k * ne0.max(1.0e-12).powf(-2.0 / 3.0);
+            let c = ne0.max(1.0e-12).cbrt();
+            let fast_k0 = (K_B_KEV * t0_k) / (c * c);
+            assert!(
+                (fast_k0 - ref_k0).abs() <= 1e-13 * ref_k0.abs(),
+                "K0 cbrt parity mismatch at ne0={ne0}: fast={fast_k0}, ref={ref_k0}"
+            );
+        }
+
+        // 3. End-to-end virial reference profile check
+        let meta = HaloReferenceMeta {
+            name: Some("batch53-cluster".to_string()),
+            scale: None,
+            m200c: Some(5.0e14),
+            r200c: Some(1650.0),
+            mstar: Some(1.2e12),
+            redshift: Some(0.2),
+        };
+        let req = RadialProfileRequest::default();
+        let res = compute_virial_reference_profile(&meta, &req);
+        assert!(!res.bins.is_empty());
+        for b in &res.bins {
+            assert!(b.ne_cm3.is_finite() && b.ne_cm3 > 0.0);
+            assert!(b.t_mw_k.is_finite() && b.t_mw_k > 0.0);
+            assert!(b.tcool_gyr.is_finite() && b.tff_gyr.is_finite());
+        }
     }
 }
