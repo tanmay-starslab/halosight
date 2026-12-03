@@ -1,3 +1,4 @@
+import '../styles/stellar-evo-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';

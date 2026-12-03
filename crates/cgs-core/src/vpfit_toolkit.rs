@@ -631,15 +631,17 @@ fn convolve_gaussian_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec
     }
     let half = ((4.0 * sigma_pix).ceil() as usize).clamp(1, 64);
     let klen = 2 * half + 1;
-    let inv_sigma = 1.0 / sigma_pix;
-    let neg_half_inv_s2 = -0.5 * inv_sigma * inv_sigma;
-    let mut kernel = Vec::with_capacity(klen);
-    let mut ksum = 0.0;
-    for i in -(half as isize)..=(half as isize) {
-        let di = i as f64;
-        let w = (neg_half_inv_s2 * di * di).exp();
-        kernel.push(w);
-        ksum += w;
+    let mut kernel = vec![0.0_f64; klen];
+    let inv_sigma_pix = 1.0 / sigma_pix;
+    let neg_half_inv_s2 = -0.5 * inv_sigma_pix * inv_sigma_pix;
+    kernel[half] = 1.0;
+    let mut ksum = 1.0;
+    for k in 1..=half {
+        let kf = k as f64;
+        let w = (neg_half_inv_s2 * kf * kf).exp();
+        kernel[half - k] = w;
+        kernel[half + k] = w;
+        ksum += 2.0 * w;
     }
     let inv_ksum = 1.0 / ksum;
     for w in &mut kernel {
@@ -647,36 +649,46 @@ fn convolve_gaussian_lsf(flux: &[f64], dv_kms: f64, resolving_power: f64) -> Vec
     }
     let n = flux.len();
     let mut out = vec![1.0_f64; n];
-    let left_end = half.min(n);
-    let right_start = n.saturating_sub(half).max(left_end);
-    let last_idx = (n - 1) as isize;
-    let half_i = half as isize;
-
-    for (i, slot) in out[..left_end].iter_mut().enumerate() {
-        let i_i = i as isize;
-        let mut acc = 0.0;
-        for (k_idx, &w) in kernel.iter().enumerate() {
-            let j = (i_i + (k_idx as isize - half_i)).clamp(0, last_idx) as usize;
-            acc += flux[j] * w;
+    if n > 2 * half {
+        let last_idx = (n - 1) as isize;
+        // Left edge
+        for (i, slot) in out.iter_mut().enumerate().take(half) {
+            let mut acc = 0.0;
+            for (k_idx, &w) in kernel.iter().enumerate() {
+                let j = (i as isize + k_idx as isize - half as isize).clamp(0, last_idx) as usize;
+                acc += flux[j] * w;
+            }
+            *slot = acc;
         }
-        *slot = acc;
-    }
-    for (idx_rel, slot) in out[left_end..right_start].iter_mut().enumerate() {
-        let start = idx_rel;
-        let mut acc = 0.0;
-        for (&f_val, &w) in flux[start..start + klen].iter().zip(kernel.iter()) {
-            acc += f_val * w;
+        // Branchless interior
+        for i in half..(n - half) {
+            let window = &flux[(i - half)..(i - half + klen)];
+            let mut acc = 0.0;
+            for (&f, &w) in window.iter().zip(kernel.iter()) {
+                acc += f * w;
+            }
+            out[i] = acc;
         }
-        *slot = acc;
-    }
-    for (idx_rel, slot) in out[right_start..].iter_mut().enumerate() {
-        let i_i = (right_start + idx_rel) as isize;
-        let mut acc = 0.0;
-        for (k_idx, &w) in kernel.iter().enumerate() {
-            let j = (i_i + (k_idx as isize - half_i)).clamp(0, last_idx) as usize;
-            acc += flux[j] * w;
+        // Right edge
+        for (offset_i, slot) in out[(n - half)..].iter_mut().enumerate() {
+            let i = n - half + offset_i;
+            let mut acc = 0.0;
+            for (k_idx, &w) in kernel.iter().enumerate() {
+                let j = (i as isize + k_idx as isize - half as isize).clamp(0, last_idx) as usize;
+                acc += flux[j] * w;
+            }
+            *slot = acc;
         }
-        *slot = acc;
+    } else {
+        let last_idx = (n - 1) as isize;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let mut acc = 0.0;
+            for (k_idx, &w) in kernel.iter().enumerate() {
+                let j = (i as isize + k_idx as isize - half as isize).clamp(0, last_idx) as usize;
+                acc += flux[j] * w;
+            }
+            *slot = acc;
+        }
     }
     out
 }
@@ -688,35 +700,35 @@ pub fn synthesize_ion_flux(
     components: &[&VpfitResolvedComponent],
     resolving_power: f64,
 ) -> Vec<f64> {
+    if vel_kms.is_empty() || components.is_empty() {
+        return vec![1.0_f64; vel_kms.len()];
+    }
     let lambda_cm = spec.primary_transition.lambda_rest_a * ANGSTROM_TO_CM;
     let f_osc = spec.primary_transition.f_osc;
     let gamma = spec.primary_transition.gamma_s;
-    let mut raw = vec![1.0_f64; vel_kms.len()];
+    let gamma_lam_over_4pi = (gamma * lambda_cm) / (4.0 * PI);
+    let tau_prefactor = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
 
-    if !components.is_empty() {
-        let gamma_lambda_over_4pi = (gamma * lambda_cm) / (4.0 * PI);
-        let tau_prefactor = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
-        let precomp: Vec<(f64, f64, f64, f64)> = components
-            .iter()
-            .map(|comp| {
-                let b_kms = comp.b_total_kms.max(0.5);
-                let inv_b_kms = 1.0 / b_kms;
-                let inv_b_cms = inv_b_kms * (1.0 / CM_PER_KM);
-                let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.5));
-                let a = gamma_lambda_over_4pi * inv_b_cms;
-                let tau_0 = tau_prefactor * n_col * inv_b_cms;
-                (comp.v_kms, inv_b_kms, a, tau_0)
-            })
-            .collect();
+    // Hoist per-component invariants (powf, a_damp, tau_0, 1/b) out of the velocity pixel loop
+    let mut prepared: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(components.len());
+    for comp in components {
+        let b_kms = comp.b_total_kms.max(0.5);
+        let inv_b_kms = 1.0 / b_kms;
+        let inv_b_cms = inv_b_kms * (1.0 / CM_PER_KM);
+        let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.5));
+        let a = gamma_lam_over_4pi * inv_b_cms;
+        let tau_0 = tau_prefactor * n_col * inv_b_cms;
+        prepared.push((comp.v_kms, inv_b_kms, a, tau_0));
+    }
 
-        for (slot, &v) in raw.iter_mut().zip(vel_kms.iter()) {
-            let mut tau = 0.0_f64;
-            for &(v_c, inv_b_kms, a, tau_0) in &precomp {
-                let u = (v - v_c) * inv_b_kms;
-                tau += tau_0 * faddeeva_voigt_h(a, u);
-            }
-            *slot = (-tau).exp();
+    let mut raw = Vec::with_capacity(vel_kms.len());
+    for &v in vel_kms {
+        let mut tau = 0.0_f64;
+        for &(v_c, inv_b_kms, a, tau_0) in &prepared {
+            let u = (v - v_c) * inv_b_kms;
+            tau += tau_0 * faddeeva_voigt_h(a, u);
         }
+        raw.push((-tau).exp());
     }
 
     let dv = if vel_kms.len() >= 2 {
@@ -894,7 +906,7 @@ pub fn format_vpfit_f26(
     resolved: &[VpfitResolvedComponent],
     chi2_red: f64,
 ) -> String {
-    let mut out = String::with_capacity(256 + tie_groups.len() * 80 + resolved.len() * 120);
+    let mut out = String::with_capacity(256 + tie_groups.len() * 80 + resolved.len() * 128);
     out.push_str("! VPFIT v12.4 fort.26 parameter deck generated by HaloSight\n");
     let _ = writeln!(
         out,
@@ -911,7 +923,7 @@ pub fn format_vpfit_f26(
     out.push_str("%%\n");
     out.push_str("! Ion     z_abs         sig_z      b_kms      sig_b     logN      sig_N\n");
 
-    let mut z_field = String::with_capacity(16);
+    let mut z_field = String::with_capacity(20);
     let mut b_field = String::with_capacity(16);
     let mut n_field = String::with_capacity(16);
 
@@ -920,26 +932,20 @@ pub fn format_vpfit_f26(
         let _ = write!(z_field, "{:.7}", c.z_abs);
         if c.fixed_z {
             z_field.push('%');
-        } else if let Some(ch) = c
-            .tie_z_group
-            .as_deref()
-            .and_then(|g| g.chars().next())
-            .map(|ch| ch.to_ascii_lowercase())
-        {
-            z_field.push(ch);
+        } else if let Some(ref g) = c.tie_z_group {
+            if let Some(ch) = g.chars().next() {
+                z_field.push(ch.to_ascii_lowercase());
+            }
         }
 
         b_field.clear();
         let _ = write!(b_field, "{:.3}", c.b_total_kms);
         if c.fixed_b {
             b_field.push('%');
-        } else if let Some(ch) = c
-            .tie_b_group
-            .as_deref()
-            .and_then(|g| g.chars().next())
-            .map(|ch| ch.to_ascii_uppercase())
-        {
-            b_field.push(ch);
+        } else if let Some(ref g) = c.tie_b_group {
+            if let Some(ch) = g.chars().next() {
+                b_field.push(ch.to_ascii_uppercase());
+            }
         }
 
         n_field.clear();
@@ -996,7 +1002,7 @@ pub fn format_voigtfit_py(
     ions: &[VpfitIonSpec],
     resolved: &[VpfitResolvedComponent],
 ) -> String {
-    let mut out = String::with_capacity(640 + ions.len() * 32 + resolved.len() * 160);
+    let mut out = String::with_capacity(768 + ions.len() * 32 + resolved.len() * 140);
     out.push_str("#!/usr/bin/env python3\n");
     out.push_str("\"\"\"VoigtFit (Krogager 2018) multi-component absorber script generated by HaloSight.\"\"\"\n\n");
     out.push_str("import numpy as np\n");
@@ -1011,11 +1017,7 @@ pub fn format_voigtfit_py(
 
     out.push_str("# Register absorption transitions\n");
     for spec in ions {
-        let _ = writeln!(
-            out,
-            "dataset.add_line('{}')",
-            spec.primary_transition.line_id
-        );
+        let _ = writeln!(out, "dataset.add_line('{}')", spec.primary_transition.line_id);
     }
     out.push_str("\n# Multi-component Voigt model (with redshift & thermal/turbulent b ties)\n");
 
@@ -1065,19 +1067,18 @@ pub fn format_voigtfit_py(
             } else {
                 first_b_ref.insert(key, format!("b{}_{}", idx, c.ion));
             }
-        }
-
-        out.push(')');
-        if let Some(ref g) = c.tie_b_group {
             if thermal_temp > 0.0 {
-                let _ = write!(
+                let _ = writeln!(
                     out,
-                    "  # thermal+turbulent group '{}': T={:.2e} K, b_turb={:.2} km/s (b^2 = 2 k_B T / m + b_turb^2)",
+                    ")  # thermal+turbulent group '{}': T={:.2e} K, b_turb={:.2} km/s (b^2 = 2 k_B T / m + b_turb^2)",
                     g, thermal_temp, c.b_turb_kms
                 );
+            } else {
+                out.push_str(")\n");
             }
+        } else {
+            out.push_str(")\n");
         }
-        out.push('\n');
     }
 
     out.push_str("\n# Run chi-squared minimization and inspect residuals\n");
@@ -1210,13 +1211,6 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
         .map(|i| vel_min + (i as f64) * dv_eff)
         .collect();
 
-    // Pre-resolve ground-truth preset components for deterministic benchmark synthetic data
-    let truth_resolved = resolve_components(
-        z_sys,
-        &chosen_preset.tie_groups,
-        &chosen_preset.components,
-    )?;
-
     let obs_map: BTreeMap<String, &VpfitObservedIon> = req
         .observed_spectra
         .as_ref()
@@ -1226,6 +1220,18 @@ pub fn evaluate_vpfit_studio(req: &VpfitRequest) -> Result<VpfitResult, String> 
                 .collect()
         })
         .unwrap_or_default();
+
+    // Only resolve preset ground-truth components if at least one ion needs synthetic benchmark data
+    let needs_truth = ion_specs.iter().any(|s| !obs_map.contains_key(&s.ion_id));
+    let truth_resolved = if needs_truth {
+        resolve_components(
+            z_sys,
+            &chosen_preset.tie_groups,
+            &chosen_preset.components,
+        )?
+    } else {
+        Vec::new()
+    };
 
     let mut ion_spectra = Vec::with_capacity(ion_specs.len());
     let mut total_chi2 = 0.0_f64;
@@ -1777,6 +1783,47 @@ mod tests {
         assert_eq!(narrow_spec.vel_kms.len(), 21);
         assert!((narrow_spec.vel_kms[0] - (-20.0)).abs() < 1e-9);
         assert!((*narrow_spec.vel_kms.last().unwrap() - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wave97c_golden_parity_vpfit_synthesis_and_exporters() {
+        let req = VpfitRequest::default();
+        let res = evaluate_vpfit_studio(&req).expect("default vpfit studio evaluation must succeed");
+        let spec = lookup_vpfit_ion(&res.ion_spectra[0].ion).expect("known ion");
+        let comps: Vec<&VpfitResolvedComponent> = res
+            .resolved_components
+            .iter()
+            .filter(|c| c.ion == spec.ion_id)
+            .collect();
+        let vel = &res.ion_spectra[0].vel_kms;
+
+        // Reference unhoisted synthesis
+        let lambda_cm = spec.primary_transition.lambda_rest_a * ANGSTROM_TO_CM;
+        let mut raw_ref = Vec::with_capacity(vel.len());
+        for &v in vel {
+            let mut tau = 0.0_f64;
+            for c in &comps {
+                let b_kms = c.b_total_kms.max(0.5);
+                let b_cms = b_kms * CM_PER_KM;
+                let n_col = 10.0_f64.powf(c.log10_n_cm2.clamp(8.0, 22.5));
+                let a = (spec.primary_transition.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+                let u = (v - c.v_kms) / b_kms;
+                let tau_0 = SQRT_PI_E2_OVER_MEC * (n_col * spec.primary_transition.f_osc * lambda_cm) / b_cms;
+                tau += tau_0 * faddeeva_voigt_h(a, u);
+            }
+            raw_ref.push((-tau).exp());
+        }
+        let dv = (vel[1] - vel[0]).abs();
+        let flux_ref = convolve_gaussian_lsf(&raw_ref, dv, res.resolving_power);
+        for (&opt_f, &ref_f) in res.ion_spectra[0].flux_model.iter().zip(flux_ref.iter()) {
+            let rel = (opt_f - ref_f).abs() / ref_f.abs().max(1e-12);
+            assert!(rel <= 1e-12, "vpfit synthesis parity drift: {rel}");
+        }
+
+        // Verify exporter structure
+        assert!(res.vpfit_f26.contains("! VPFIT v12.4 fort.26 parameter deck"));
+        assert!(res.vpfit_f26.contains("%%\n"));
+        assert!(res.voigtfit_py.contains("dataset.add_component_velocity("));
     }
 
     #[test]

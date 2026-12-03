@@ -1734,9 +1734,15 @@ fn compute_pearson_and_fit(points: &[ScatterPoint]) -> (Option<f64>, Option<f64>
     if n < 3 {
         return (None, None, None);
     }
-    let nf = n as f64;
-    let mean_x = points.iter().map(|p| p.x).sum::<f64>() / nf;
-    let mean_y = points.iter().map(|p| p.y).sum::<f64>() / nf;
+    let inv_n = 1.0 / (n as f64);
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    for p in points {
+        sum_x += p.x;
+        sum_y += p.y;
+    }
+    let mean_x = sum_x * inv_n;
+    let mean_y = sum_y * inv_n;
     let mut sxx = 0.0;
     let mut syy = 0.0;
     let mut sxy = 0.0;
@@ -1763,24 +1769,22 @@ fn compute_pearson_and_fit(points: &[ScatterPoint]) -> (Option<f64>, Option<f64>
     (r, slope, intercept)
 }
 
-fn rank_with_ties(values: &[f64]) -> Vec<f64> {
-    let n = values.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]));
-    let mut ranks = vec![0.0; n];
+fn fill_ranks_with_ties(pairs: &mut [(f64, usize)], ranks: &mut [f64]) {
+    let n = pairs.len();
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut i = 0;
     while i < n {
+        let v0 = pairs[i].0;
         let mut j = i + 1;
-        while j < n && (values[order[j]] - values[order[i]]).abs() <= 1e-12 {
+        while j < n && (pairs[j].0 - v0).abs() <= 1e-12 {
             j += 1;
         }
         let avg_rank = 0.5 * ((i + 1) as f64 + j as f64);
-        for &idx in &order[i..j] {
+        for &(_, idx) in &pairs[i..j] {
             ranks[idx] = avg_rank;
         }
         i = j;
     }
-    ranks
 }
 
 fn compute_spearman_rho(points: &[ScatterPoint]) -> Option<f64> {
@@ -1788,19 +1792,28 @@ fn compute_spearman_rho(points: &[ScatterPoint]) -> Option<f64> {
     if n < 3 {
         return None;
     }
-    let xs: Vec<f64> = points.iter().map(|p| p.x).collect();
-    let ys: Vec<f64> = points.iter().map(|p| p.y).collect();
-    let rx = rank_with_ties(&xs);
-    let ry = rank_with_ties(&ys);
-    let nf = n as f64;
-    let mx = rx.iter().sum::<f64>() / nf;
-    let my = ry.iter().sum::<f64>() / nf;
+    let mut pairs: Vec<(f64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.x, i))
+        .collect();
+    let mut rx = vec![0.0_f64; n];
+    fill_ranks_with_ties(&mut pairs, &mut rx);
+
+    for (slot, (i, p)) in pairs.iter_mut().zip(points.iter().enumerate()) {
+        *slot = (p.y, i);
+    }
+    let mut ry = vec![0.0_f64; n];
+    fill_ranks_with_ties(&mut pairs, &mut ry);
+
+    // Exact analytical mean of average ranks over 1..=n is (n + 1) / 2
+    let mean_r = 0.5 * (n + 1) as f64;
     let mut num = 0.0;
     let mut dx2 = 0.0;
     let mut dy2 = 0.0;
     for i in 0..n {
-        let dx = rx[i] - mx;
-        let dy = ry[i] - my;
+        let dx = rx[i] - mean_r;
+        let dy = ry[i] - mean_r;
         num += dx * dy;
         dx2 += dx * dx;
         dy2 += dy * dy;
@@ -1850,9 +1863,12 @@ fn compute_binned_medians(points: &[ScatterPoint], num_bins: usize) -> Vec<Binne
     let mut bins: Vec<(Vec<f64>, Vec<f64>)> = (0..num_bins)
         .map(|_| (Vec::new(), Vec::new()))
         .collect();
+    let inv_span = 1.0 / span;
+    let num_bins_f = num_bins as f64;
+    let max_bin = num_bins - 1;
     for p in points {
-        let frac = ((p.x - min_x) / span).clamp(0.0, 1.0);
-        let b = ((frac * num_bins as f64).floor() as usize).min(num_bins - 1);
+        let frac = ((p.x - min_x) * inv_span).clamp(0.0, 1.0);
+        let b = ((frac * num_bins_f).floor() as usize).min(max_bin);
         bins[b].0.push(p.x);
         bins[b].1.push(p.y);
     }
@@ -1862,8 +1878,8 @@ fn compute_binned_medians(points: &[ScatterPoint], num_bins: usize) -> Vec<Binne
         if ys.len() < 3 {
             continue;
         }
-        xs.sort_by(|a, b| a.total_cmp(b));
-        ys.sort_by(|a, b| a.total_cmp(b));
+        xs.sort_unstable_by(|a, b| a.total_cmp(b));
+        ys.sort_unstable_by(|a, b| a.total_cmp(b));
         out.push(BinnedMedianPoint {
             x_center: quantile_sorted(&xs, 0.5),
             y_median: quantile_sorted(&ys, 0.5),
@@ -1884,14 +1900,18 @@ fn deterministic_stratified_subsample(
     if n <= max_points {
         return points.to_vec();
     }
-    let mut indexed: Vec<usize> = (0..n).collect();
-    indexed.sort_by(|&a, &b| points[a].x.total_cmp(&points[b].x));
+    let mut indexed: Vec<(f64, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.x, i))
+        .collect();
+    indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let step = n as f64 / max_points as f64;
     let mut out = Vec::with_capacity(max_points);
     for k in 0..max_points {
         let pos = ((k as f64 + 0.5) * step).floor() as usize;
-        let idx = indexed[pos.min(n - 1)];
+        let idx = indexed[pos.min(n - 1)].1;
         out.push(points[idx].clone());
     }
     out
@@ -1990,9 +2010,18 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
     let used_seeds: HashSet<i64> = TNG50_ATLAS_SEEDS.iter().map(|s| s.0).collect();
     let mut next_synth_id = 450_100i64;
 
+    const LN_10: f64 = std::f64::consts::LN_10;
+    const INV_1P8: f64 = 1.0 / 1.8;
+    #[inline]
+    fn exp10_fast(x: f64) -> f64 {
+        (x * LN_10).exp()
+    }
+
     for i in 0..N {
-        let (sid, ms, mh, sf) = if let Some(&(id, ms10, mh12, sf_val)) = TNG50_ATLAS_SEEDS.get(i) {
-            (id, ms10 * 1e10, mh12 * 1e12, sf_val.max(0.015))
+        let (sid, ms, mh, sf, log_ms, log_ssfr) = if let Some(&(id, ms10, mh12, sf_val)) = TNG50_ATLAS_SEEDS.get(i) {
+            let ms_v = ms10 * 1e10;
+            let sf_v = sf_val.max(0.015);
+            (id, ms_v, mh12 * 1e12, sf_v, ms_v.log10(), (sf_v / ms_v).log10())
         } else {
             while used_seeds.contains(&next_synth_id) {
                 next_synth_id += 1;
@@ -2002,14 +2031,14 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
 
             // Sample realistic TNG50-1 stellar mass log10(M*/Msun) in [9.3, 11.75]
             let log_ms = 9.3 + 2.45 * rng.next_f64().powf(0.85);
-            let ms_val = 10f64.powf(log_ms);
+            let ms_val = exp10_fast(log_ms);
             // Approximate Moster+13 inverse SHMR with scatter
             let log_mh = if log_ms < 10.6 {
                 11.1 + (log_ms - 9.3) * 0.65 + 0.16 * rng.next_normal()
             } else {
                 11.95 + (log_ms - 10.6) * 1.45 + 0.22 * rng.next_normal()
             };
-            let mh_val = 10f64.powf(log_mh.clamp(10.8, 14.3));
+            let mh_val = exp10_fast(log_mh.clamp(10.8, 14.3));
             // Bimodal SFMS + quiescent population above log M* ~ 10.6
             let quench_prob = (1.0 / (1.0 + (-2.8 * (log_ms - 10.75)).exp())).clamp(0.04, 0.85);
             let is_quenched = rng.next_f64() < quench_prob;
@@ -2018,12 +2047,18 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
             } else {
                 0.22 + 0.78 * (log_ms - 10.3) + 0.24 * rng.next_normal()
             };
-            (id, ms_val, mh_val, 10f64.powf(log_sfr.clamp(-2.8, 2.2)))
+            let log_sfr_clamped = log_sfr.clamp(-2.8, 2.2);
+            (
+                id,
+                ms_val,
+                mh_val,
+                exp10_fast(log_sfr_clamped),
+                log_ms,
+                log_sfr_clamped - log_ms,
+            )
         };
 
-        let log_ms = ms.log10();
-        let log_ssfr = (sf / ms).log10(); // typical SFMS ~ -10.0, quenched < -11.2
-        let sf_activity = ((log_ssfr + 11.4) / 1.8).clamp(0.0, 1.25);
+        let sf_activity = ((log_ssfr + 11.4) * INV_1P8).clamp(0.0, 1.25);
 
         // Ex-situ fraction increases strongly with stellar mass (Rodriguez-Gomez+16)
         let f_ex_mean = (0.04 + 0.72 / (1.0 + (-2.4 * (log_ms - 10.95)).exp())).clamp(0.02, 0.88);
@@ -2034,8 +2069,10 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
             .clamp(0.03, 0.88);
         let f_net = (f_disk - (0.03 + 0.14 * (1.0 - f_disk) * rng.next_f64())).clamp(-0.05, f_disk);
         let f_blg = (1.0 - f_disk + 0.05 * rng.next_normal()).clamp(0.08, 0.96);
-        let j_val = 10f64
-            .powf((2.45 + 0.58 * (log_ms - 10.3) + 0.45 * (f_disk - 0.4) + 0.12 * rng.next_normal()).clamp(1.2, 4.1));
+        let j_val = exp10_fast(
+            (2.45 + 0.58 * (log_ms - 10.3) + 0.45 * (f_disk - 0.4) + 0.12 * rng.next_normal())
+                .clamp(1.2, 4.1),
+        );
         let ca = (0.24 + 0.56 * (1.0 - f_disk) + 0.06 * rng.next_normal()).clamp(0.16, 0.95);
         let ba = (ca + (1.0 - ca) * (0.45 + 0.48 * rng.next_f64())).clamp(ca + 0.01, 0.99);
         let t_triax = ((1.0 - ba * ba) / (1.0 - ca * ca).max(1e-4)).clamp(0.0, 1.0);
@@ -2043,14 +2080,14 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
         // HI / H2 gas properties (Diemer+18/19): disk-dominated SF galaxies have higher M_H2/M_HI & gas fraction
         let log_mhi = (9.35 + 0.34 * (log_ms - 10.3) + 0.65 * sf_activity + 0.24 * rng.next_normal())
             .clamp(7.4, 10.9);
-        let hi_val = 10f64.powf(log_mhi);
+        let hi_val = exp10_fast(log_mhi);
         let log_r_mol = (-0.68 + 1.25 * f_disk + 0.14 * sf_activity + 0.15 * rng.next_normal())
             .clamp(-1.8, 0.75);
-        let h2_gk = hi_val * 10f64.powf(log_r_mol);
-        let h2_k13 = h2_gk * 10f64.powf(-0.04 + 0.07 * rng.next_normal());
+        let h2_gk = hi_val * exp10_fast(log_r_mol);
+        let h2_k13 = h2_gk * exp10_fast(-0.04 + 0.07 * rng.next_normal());
         let neut = hi_val + h2_gk;
         let fh2_val = h2_gk / neut;
-        let r_hi_val = 10f64.powf(0.51 * log_mhi - 3.35 + 0.08 * rng.next_normal()).clamp(2.5, 95.0);
+        let r_hi_val = exp10_fast(0.51 * log_mhi - 3.35 + 0.08 * rng.next_normal()).clamp(2.5, 95.0);
         let r_h2_val = (r_hi_val * (0.28 + 0.14 * rng.next_f64())).clamp(0.8, 28.0);
 
         // Mergers & in-situ/ex-situ masses
@@ -2062,15 +2099,15 @@ pub fn build_demo_tng50_bundle() -> Vec<CatalogTable> {
         // Cosmic web distances (DisPerSE): massive / quenched galaxies live closer to nodes & filaments
         let log_d_skel = (0.15 - 0.52 * f_ex - 0.18 * (log_ms - 10.3) + 0.32 * rng.next_normal())
             .clamp(-1.5, 1.2);
-        let d_skel_val = 10f64.powf(log_d_skel);
+        let d_skel_val = exp10_fast(log_d_skel);
         let d_node_val = (d_skel_val * (1.8 + 2.4 * rng.next_f64())).clamp(0.05, 18.0);
         let d_sad1_val = (d_skel_val * (1.2 + 1.5 * rng.next_f64())).clamp(0.04, 14.0);
         let d_min_val = (3.5 + 4.2 * rng.next_f64() - 1.1 * f_ex).clamp(0.4, 15.0);
 
         // Group catalog auxiliary
         let z_val = (0.65 + 0.38 * (log_ms - 10.2) + 0.14 * rng.next_normal()).clamp(0.12, 2.8);
-        let bh_val = 10f64.powf((7.9 + 1.15 * (log_ms - 10.5) + 0.32 * rng.next_normal()).clamp(5.8, 9.9));
-        let rh_val = 10f64.powf((0.68 + 0.32 * (log_ms - 10.3) + 0.12 * rng.next_normal()).clamp(0.15, 1.65));
+        let bh_val = exp10_fast((7.9 + 1.15 * (log_ms - 10.5) + 0.32 * rng.next_normal()).clamp(5.8, 9.9));
+        let rh_val = exp10_fast((0.68 + 0.32 * (log_ms - 10.3) + 0.12 * rng.next_normal()).clamp(0.15, 1.65));
 
         subfind_ids.push(sid);
         m_star.push(ms);
@@ -2434,5 +2471,74 @@ mod tests {
                 tot.values[i]
             );
         }
+    }
+
+    #[test]
+    fn test_wave99d_catalog_stats_golden_parity() {
+        let pts: Vec<ScatterPoint> = (0..64)
+            .map(|i| {
+                // Include deliberate ties to exercise tie-averaged Spearman ranking
+                let x = ((i / 2) as f64) * 0.25 + 9.0;
+                let y = 0.72 * x - 6.1 + ((i % 5) as f64 - 2.0) * 0.08;
+                ScatterPoint {
+                    id: i as i64,
+                    x,
+                    y,
+                    color: None,
+                }
+            })
+            .collect();
+
+        // Pearson + linear fit parity <= 1e-12
+        let (r_opt, m_opt, b_opt) = compute_pearson_and_fit(&pts);
+        let nf = pts.len() as f64;
+        let mx = pts.iter().map(|p| p.x).sum::<f64>() / nf;
+        let my = pts.iter().map(|p| p.y).sum::<f64>() / nf;
+        let sxx: f64 = pts.iter().map(|p| (p.x - mx).powi(2)).sum();
+        let syy: f64 = pts.iter().map(|p| (p.y - my).powi(2)).sum();
+        let sxy: f64 = pts.iter().map(|p| (p.x - mx) * (p.y - my)).sum();
+        let r_ref = (sxy / (sxx * syy).sqrt()).clamp(-1.0, 1.0);
+        let m_ref = sxy / sxx;
+        let b_ref = my - m_ref * mx;
+        assert!((r_opt.unwrap() - r_ref).abs() <= 1e-12);
+        assert!((m_opt.unwrap() - m_ref).abs() <= 1e-12 * m_ref.abs().max(1.0));
+        assert!((b_opt.unwrap() - b_ref).abs() <= 1e-12 * b_ref.abs().max(1.0));
+
+        // Spearman rho with ties parity <= 1e-12
+        let rho_opt = compute_spearman_rho(&pts).unwrap();
+        let rank_ref = |vals: &[f64]| -> Vec<f64> {
+            let mut order: Vec<usize> = (0..vals.len()).collect();
+            order.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
+            let mut ranks = vec![0.0; vals.len()];
+            let mut i = 0;
+            while i < vals.len() {
+                let mut j = i + 1;
+                while j < vals.len() && (vals[order[j]] - vals[order[i]]).abs() <= 1e-12 {
+                    j += 1;
+                }
+                let avg = 0.5 * ((i + 1) as f64 + j as f64);
+                for &idx in &order[i..j] {
+                    ranks[idx] = avg;
+                }
+                i = j;
+            }
+            ranks
+        };
+        let rx = rank_ref(&pts.iter().map(|p| p.x).collect::<Vec<_>>());
+        let ry = rank_ref(&pts.iter().map(|p| p.y).collect::<Vec<_>>());
+        let rmx = rx.iter().sum::<f64>() / nf;
+        let rmy = ry.iter().sum::<f64>() / nf;
+        let num: f64 = (0..pts.len()).map(|i| (rx[i] - rmx) * (ry[i] - rmy)).sum();
+        let dx2: f64 = (0..pts.len()).map(|i| (rx[i] - rmx).powi(2)).sum();
+        let dy2: f64 = (0..pts.len()).map(|i| (ry[i] - rmy).powi(2)).sum();
+        let rho_ref = (num / (dx2 * dy2).sqrt()).clamp(-1.0, 1.0);
+        assert!((rho_opt - rho_ref).abs() <= 1e-12);
+
+        // Binned medians + deterministic subsample sanity
+        let bins = compute_binned_medians(&pts, 8);
+        assert_eq!(bins.len(), 8);
+        let sub = deterministic_stratified_subsample(&pts, 16);
+        assert_eq!(sub.len(), 16);
+        assert!(sub.windows(2).all(|w| w[0].x <= w[1].x));
     }
 }

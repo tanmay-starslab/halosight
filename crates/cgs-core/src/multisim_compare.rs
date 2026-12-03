@@ -36,7 +36,8 @@ use crate::profiles::{
 use crate::snapshot::{GasSnapshot, SimFormat, SnapshotMeta};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::f64::consts::PI;
+use std::f64::consts::{LN_10, PI};
+use std::fmt::Write as FmtWrite;
 use std::time::Instant;
 
 /// Default matched projection grid resolution (`128×128`).
@@ -923,16 +924,11 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
     let phys = suite_physics_for(&suite, &scale, spec.cool_core, sfr);
 
     let mut seed_key = String::with_capacity(128);
-    seed_key.push_str(&spec.id);
-    seed_key.push('|');
-    seed_key.push_str(&suite);
-    seed_key.push('|');
-    seed_key.push_str(&scale);
-    seed_key.push('|');
-    seed_key.push_str(&format!(
-        "{:.4e}|{:.3}|{:.3}|{:?}",
-        m200c, r200c, z, spec.cool_core
-    ));
+    let _ = write!(
+        seed_key,
+        "{}|{}|{}|{:.4e}|{:.3}|{:.3}|{:?}",
+        spec.id, suite, scale, m200c, r200c, z, spec.cool_core
+    );
     let seed = fnv1a_64(seed_key.as_bytes());
     let mut rng = SplitMix64::new(seed);
 
@@ -957,14 +953,17 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
     } else {
         15
     };
+    let two_pi = 2.0 * PI;
     let mut filament_centers: Vec<[f64; 3]> = Vec::with_capacity(n_filaments);
     for _ in 0..n_filaments {
         let u = rng.next_f64();
-        let r = r200c * (0.12 + 0.68 * u.powf(0.75));
+        let u_sqrt = u.sqrt();
+        let r = r200c * (0.12 + 0.68 * (u_sqrt * u_sqrt.sqrt()));
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let phi = 2.0 * PI * rng.next_f64();
-        filament_centers.push([r * sin_t * phi.cos(), r * sin_t * phi.sin(), r * cos_t]);
+        let (sin_phi, cos_phi) = (two_pi * rng.next_f64()).sin_cos();
+        let r_sin_t = r * sin_t;
+        filament_centers.push([r_sin_t * cos_phi, r_sin_t * sin_phi, r * cos_t]);
     }
 
     let mut x_kpc = Vec::with_capacity(n_total);
@@ -987,32 +986,44 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
 
     // 1. Cold rotating ISM disk (with logarithmic spiral structure)
     let m_disk_cell = (m_gas_total * phys.disk_frac) / (n_disk.max(1) as f64);
+    let inv_r_disk = 1.0 / r_disk;
+    let inv_065_r_disk = 1.0 / (0.65 * r_disk);
+    let inv_18_r_disk = 1.0 / (1.8 * r_disk);
+    let quarter_r_disk = 0.25 * r_disk;
+    let v_rot_base = v_vir_kms * 1.12;
+    let hsml_disk_base = 0.016 * r200c;
+    let met_disk_base = phys.z_norm * 2.6;
+    let s028_ln10 = 0.28 * LN_10;
+    let s022_ln10 = 0.22 * LN_10;
+    let s014_ln10 = 0.14 * LN_10;
     for _ in 0..n_disk {
         let r_cyl = r_disk * (-rng.next_f64().clamp(1.0e-5, 1.0).ln()).min(3.5);
-        let theta_base = 2.0 * PI * rng.next_f64();
-        let spiral_offset = (r_cyl / r_disk).max(0.1).ln() * 2.6 + arm_phase;
+        let r_over_rd = r_cyl * inv_r_disk;
+        let theta_base = two_pi * rng.next_f64();
+        let spiral_offset = r_over_rd.max(0.1).ln() * 2.6 + arm_phase;
         let arm_pull = 0.25 * (spiral_arms * (theta_base - spiral_offset)).sin();
         let theta = theta_base - arm_pull;
-        let zz = z_disk * rng.next_normal() * (0.4 + 0.6 * (r_cyl / r_disk).min(2.0));
-        let xx = r_cyl * theta.cos();
-        let yy = r_cyl * theta.sin();
+        let (sin_th, cos_th) = theta.sin_cos();
+        let zz = z_disk * rng.next_normal() * (0.4 + 0.6 * r_over_rd.min(2.0));
+        let xx = r_cyl * cos_th;
+        let yy = r_cyl * sin_th;
 
         let spiral_enh = 1.0 + 0.65 * (spiral_arms * (theta - spiral_offset)).cos();
-        let nh = (1.2 * (-r_cyl / (0.65 * r_disk)).exp() * spiral_enh.max(0.25)
-            * 10f64.powf(0.28 * rng.next_normal()))
+        let nh = (1.2 * (-r_cyl * inv_065_r_disk).exp() * spiral_enh.max(0.25)
+            * (s028_ln10 * rng.next_normal()).exp())
         .clamp(1.0e-3, 35.0);
-        let tt = (8.5e3 * 10f64.powf(0.22 * rng.next_normal())).clamp(2.0e3, 3.0e4);
-        let met = (phys.z_norm * 2.6 * (-r_cyl / (1.8 * r_disk)).exp()
-            * 10f64.powf(0.14 * rng.next_normal()))
+        let tt = (8.5e3 * (s022_ln10 * rng.next_normal()).exp()).clamp(2.0e3, 3.0e4);
+        let met = (met_disk_base * (-r_cyl * inv_18_r_disk).exp()
+            * (s014_ln10 * rng.next_normal()).exp())
         .clamp(0.05, 4.0);
-        let v_rot = v_vir_kms * 1.12 * (r_cyl / (r_cyl + 0.25 * r_disk));
-        let hsml = (0.016 * r200c * (0.6 + 0.6 * r_cyl / r_disk)).max(0.5);
+        let v_rot = v_rot_base * (r_cyl / (r_cyl + quarter_r_disk));
+        let hsml = (hsml_disk_base * (0.6 + 0.6 * r_over_rd)).max(0.5);
 
         x_kpc.push(xx as f32);
         y_kpc.push(yy as f32);
         z_kpc.push(zz as f32);
-        vx_kms.push((-v_rot * theta.sin() + 18.0 * rng.next_normal()) as f32);
-        vy_kms.push((v_rot * theta.cos() + 18.0 * rng.next_normal()) as f32);
+        vx_kms.push((-v_rot * sin_th + 18.0 * rng.next_normal()) as f32);
+        vy_kms.push((v_rot * cos_th + 18.0 * rng.next_normal()) as f32);
         vz_kms.push((14.0 * rng.next_normal()) as f32);
         nh_cm3.push(nh as f32);
         temp_k.push(tt as f32);
@@ -1026,58 +1037,72 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
     let m_hot_cell = (m_gas_total * (1.0 - phys.disk_frac - 0.5 * phys.cool_clump_frac))
         / (n_hot.max(1) as f64);
     let r_core = 0.06 * r200c;
+    let r_core2 = r_core * r_core;
+    let inv_ref_r2 = 1.0 / ((0.3 * r200c).powi(2) + r_core2);
+    let neg_half_slope = -0.5 * phys.density_slope;
+    let ln_r_ratio = (1.45 / 0.015_f64).ln();
     // Reference density scale at 0.3 R_200c (calibrated to TNG50/ICM)
     let nh_03_base = if scale.eq_ignore_ascii_case("ICM") {
         3.2e-3
     } else {
         2.2e-4 * (m200c / 1.0e12).powf(0.18)
     };
+    let nh_hot_base = nh_03_base * phys.cgm_gas_norm;
+    let inv_011 = 1.0 / 0.11;
+    let inv_03 = 1.0 / 0.3;
+    let inv_028 = 1.0 / 0.28;
+    let turb_ln10 = phys.turb_sigma_dex * LN_10;
+    let s018_ln10 = 0.18 * LN_10;
+    let s020_ln10 = 0.20 * LN_10;
+    let v_disp = 0.52 * v_vir_kms;
+    let hsml_hot_base = 0.028 * r200c;
+    let cavity_heat_val = 1.0 + 0.45 * phys.bipolar_strength;
+    let t_vir_boost = t_vir * phys.temp_boost;
 
     for _ in 0..n_hot {
         // Sample radius smoothly from 0.015 R_200c to 1.45 R_200c
         let u = rng.next_f64();
-        let r_frac = 0.015 * (1.45 / 0.015_f64).powf(u.powf(0.82));
+        let r_frac = 0.015 * (u.powf(0.82) * ln_r_ratio).exp();
         let r = r_frac * r200c;
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let phi = 2.0 * PI * rng.next_f64();
-        let xx = r * sin_t * phi.cos();
-        let yy = r * sin_t * phi.sin();
+        let (sin_phi, cos_phi) = (two_pi * rng.next_f64()).sin_cos();
+        let r_sin_t = r * sin_t;
+        let xx = r_sin_t * cos_phi;
+        let yy = r_sin_t * sin_phi;
         let zz = r * cos_t;
 
         // Bipolar cavity depression along polar axis for AGN-active suites
         let polar_align = cos_t.abs();
         let cavity_factor = if polar_align > 0.72 && r_frac > 0.04 && r_frac < 0.65 {
-            1.0 - 0.58 * phys.bipolar_strength * ((polar_align - 0.72) / 0.28)
+            1.0 - 0.58 * phys.bipolar_strength * ((polar_align - 0.72) * inv_028)
         } else {
             1.0
         };
 
-        let radial_factor = ((r * r + r_core * r_core) / ((0.3 * r200c).powi(2) + r_core * r_core))
-            .powf(-0.5 * phys.density_slope);
-        let nh = (nh_03_base * phys.cgm_gas_norm * radial_factor * cavity_factor.max(0.2)
-            * 10f64.powf(phys.turb_sigma_dex * rng.next_normal()))
+        let radial_factor = ((r * r + r_core2) * inv_ref_r2).powf(neg_half_slope);
+        let nh = (nh_hot_base * radial_factor * cavity_factor.max(0.2)
+            * (turb_ln10 * rng.next_normal()).exp())
         .clamp(1.0e-7, 2.0);
 
         // Temperature profile: cool-core dip or AGN-heated core in inner 0.15 R_200c, gently declining outer halo
-        let core_blend = (-r_frac / 0.11).exp();
-        let t_profile = phys.temp_boost
-            * (1.0 - core_blend + core_blend * phys.core_temp_factor)
-            * (r_frac / 0.3).max(0.08).powf(-0.14);
+        let core_blend = (-r_frac * inv_011).exp();
+        let r_over_03 = r_frac * inv_03;
+        let t_profile = (1.0 - core_blend + core_blend * phys.core_temp_factor)
+            * r_over_03.max(0.08).powf(-0.14);
         let cavity_heat = if polar_align > 0.72 && r_frac < 0.65 {
-            1.0 + 0.45 * phys.bipolar_strength
+            cavity_heat_val
         } else {
             1.0
         };
-        let tt = (t_vir * t_profile * cavity_heat * 10f64.powf(0.18 * rng.next_normal()))
+        let tt = (t_vir_boost * t_profile * cavity_heat * (s018_ln10 * rng.next_normal()).exp())
             .clamp(3.0e4, 3.5e8);
 
-        let met = (phys.z_norm * (r_frac / 0.3).max(0.05).powf(phys.z_slope)
-            * 10f64.powf(0.20 * rng.next_normal()))
+        let met = (phys.z_norm * r_over_03.max(0.05).powf(phys.z_slope)
+            * (s020_ln10 * rng.next_normal()).exp())
         .clamp(3.0e-3, 3.0);
 
-        let v_disp = 0.52 * v_vir_kms;
-        let hsml = (0.028 * r200c * (0.45 + 1.45 * r_frac)).max(1.0);
+        let hsml = (hsml_hot_base * (0.45 + 1.45 * r_frac)).max(1.0);
 
         x_kpc.push(xx as f32);
         y_kpc.push(yy as f32);
@@ -1095,29 +1120,36 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
 
     // 3. Cool multiphase CGM clouds & accreting filaments (T ~ 10^4.0 - 10^4.4 K, rich in H I & Mg II)
     let m_clump_cell = (m_gas_total * 0.35 * phys.cool_clump_frac) / (n_clumps.max(1) as f64);
+    let spread = 0.11 * r200c;
+    let inv_r200c = 1.0 / r200c;
+    let met_clump_base = phys.z_norm * 0.92;
+    let z_slope_07 = phys.z_slope * 0.7;
+    let v_clump = 0.45 * v_vir_kms;
+    let hsml_clump_base = 0.022 * r200c;
+    let s042_ln10 = 0.42 * LN_10;
+    let s024_ln10 = 0.24 * LN_10;
+    let n_fil = filament_centers.len();
     for i in 0..n_clumps {
-        let center = filament_centers[i % filament_centers.len()];
-        let spread = 0.11 * r200c;
+        let center = filament_centers[i % n_fil];
         let xx = center[0] + spread * rng.next_normal();
         let yy = center[1] + spread * rng.next_normal();
         let zz = center[2] + spread * rng.next_normal();
-        let r_frac = ((xx * xx + yy * yy + zz * zz).sqrt() / r200c).max(0.05);
+        let r_frac = ((xx * xx + yy * yy + zz * zz).sqrt() * inv_r200c).max(0.05);
 
-        let nh = (2.8e-2 * (r_frac / 0.25).powf(-1.15)
-            * 10f64.powf(0.42 * rng.next_normal()))
-        .clamp(4.0e-4, 2.5);
-        let tt = (1.4e4 * 10f64.powf(0.24 * rng.next_normal())).clamp(4.0e3, 6.5e4);
-        let met = (phys.z_norm * 0.92 * (r_frac / 0.3).max(0.1).powf(phys.z_slope * 0.7)
-            * 10f64.powf(0.24 * rng.next_normal()))
+        let nh = (2.8e-2 * (r_frac * 4.0).powf(-1.15) * (s042_ln10 * rng.next_normal()).exp())
+            .clamp(4.0e-4, 2.5);
+        let tt = (1.4e4 * (s024_ln10 * rng.next_normal()).exp()).clamp(4.0e3, 6.5e4);
+        let met = (met_clump_base * (r_frac * inv_03).max(0.1).powf(z_slope_07)
+            * (s024_ln10 * rng.next_normal()).exp())
         .clamp(0.01, 2.5);
-        let hsml = (0.022 * r200c * (0.5 + 0.8 * r_frac)).max(0.8);
+        let hsml = (hsml_clump_base * (0.5 + 0.8 * r_frac)).max(0.8);
 
         x_kpc.push(xx as f32);
         y_kpc.push(yy as f32);
         z_kpc.push(zz as f32);
-        vx_kms.push((0.45 * v_vir_kms * rng.next_normal()) as f32);
-        vy_kms.push((0.45 * v_vir_kms * rng.next_normal()) as f32);
-        vz_kms.push((0.45 * v_vir_kms * rng.next_normal()) as f32);
+        vx_kms.push((v_clump * rng.next_normal()) as f32);
+        vy_kms.push((v_clump * rng.next_normal()) as f32);
+        vz_kms.push((v_clump * rng.next_normal()) as f32);
         nh_cm3.push(nh as f32);
         temp_k.push(tt as f32);
         metallicity_zsun.push(met as f32);
@@ -1128,32 +1160,39 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
 
     // 4. Warm-hot transitional CGM interface (T ~ 10^5.1 - 10^5.6 K, prime C IV & O VI layer)
     let m_warm_cell = (m_gas_total * 0.22 * phys.warm_interface_frac) / (n_warm.max(1) as f64);
+    let nh_warm_base = 6.5e-4 * phys.cgm_gas_norm;
+    let met_warm_base = phys.z_norm * 1.12;
+    let z_slope_085 = phys.z_slope * 0.85;
+    let v_warm = 0.55 * v_vir_kms;
+    let hsml_warm_base = 0.032 * r200c;
+    let s032_ln10 = 0.32 * LN_10;
     for _ in 0..n_warm {
         let u = rng.next_f64();
         let r_frac = 0.06 + 0.96 * u.powf(0.88);
         let r = r_frac * r200c;
         let cos_t = 2.0 * rng.next_f64() - 1.0;
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-        let phi = 2.0 * PI * rng.next_f64();
-        let xx = r * sin_t * phi.cos();
-        let yy = r * sin_t * phi.sin();
+        let (sin_phi, cos_phi) = (two_pi * rng.next_f64()).sin_cos();
+        let r_sin_t = r * sin_t;
+        let xx = r_sin_t * cos_phi;
+        let yy = r_sin_t * sin_phi;
         let zz = r * cos_t;
 
-        let nh = (6.5e-4 * phys.cgm_gas_norm * (r_frac / 0.3).powf(-1.25)
-            * 10f64.powf(0.32 * rng.next_normal()))
-        .clamp(2.0e-6, 0.08);
-        let tt = (2.6e5 * 10f64.powf(0.22 * rng.next_normal())).clamp(6.0e4, 9.0e5);
-        let met = (phys.z_norm * 1.12 * (r_frac / 0.3).max(0.1).powf(phys.z_slope * 0.85)
-            * 10f64.powf(0.18 * rng.next_normal()))
+        let r_over_03 = r_frac * inv_03;
+        let nh = (nh_warm_base * r_over_03.powf(-1.25) * (s032_ln10 * rng.next_normal()).exp())
+            .clamp(2.0e-6, 0.08);
+        let tt = (2.6e5 * (s022_ln10 * rng.next_normal()).exp()).clamp(6.0e4, 9.0e5);
+        let met = (met_warm_base * r_over_03.max(0.1).powf(z_slope_085)
+            * (s018_ln10 * rng.next_normal()).exp())
         .clamp(0.015, 2.8);
-        let hsml = (0.032 * r200c * (0.5 + 1.0 * r_frac)).max(1.0);
+        let hsml = (hsml_warm_base * (0.5 + 1.0 * r_frac)).max(1.0);
 
         x_kpc.push(xx as f32);
         y_kpc.push(yy as f32);
         z_kpc.push(zz as f32);
-        vx_kms.push((0.55 * v_vir_kms * rng.next_normal()) as f32);
-        vy_kms.push((0.55 * v_vir_kms * rng.next_normal()) as f32);
-        vz_kms.push((0.55 * v_vir_kms * rng.next_normal()) as f32);
+        vx_kms.push((v_warm * rng.next_normal()) as f32);
+        vy_kms.push((v_warm * rng.next_normal()) as f32);
+        vz_kms.push((v_warm * rng.next_normal()) as f32);
         nh_cm3.push(nh as f32);
         temp_k.push(tt as f32);
         metallicity_zsun.push(met as f32);
@@ -1164,33 +1203,42 @@ pub fn synthesize_suite_snapshot(spec: &SimTargetSpec) -> (GasSnapshot, Resolved
 
     // 5. Bipolar AGN / starburst outflow cones (enriched, hot, fast radial outflow along ±z)
     let m_bi_cell = (m_gas_total * 0.12 * phys.bipolar_strength) / (n_bipolar.max(1) as f64);
+    let nh_bi_base = 2.0e-4 * phys.cgm_gas_norm;
+    let tt_bi_base = t_vir * 1.65 * phys.temp_boost;
+    let met_bi_base = phys.z_norm * 1.75;
+    let v_out = 1.45 * v_vir_kms * (0.6 + 0.8 * phys.bipolar_strength);
+    let hsml_bi_base = 0.030 * r200c;
+    let s030_ln10 = 0.30 * LN_10;
+    let s016_ln10 = 0.16 * LN_10;
     for _ in 0..n_bipolar {
         let sign = if rng.next_f64() < 0.5 { 1.0 } else { -1.0 };
         let r_frac = 0.05 + 0.92 * rng.next_f64().powf(0.85);
         let r = r_frac * r200c;
         let cone_theta = (0.48 * rng.next_f64()).abs(); // ~27 deg half-opening angle
-        let phi = 2.0 * PI * rng.next_f64();
-        let xx = r * cone_theta.sin() * phi.cos();
-        let yy = r * cone_theta.sin() * phi.sin();
-        let zz = sign * r * cone_theta.cos();
+        let (sin_ct, cos_ct) = cone_theta.sin_cos();
+        let (sin_phi, cos_phi) = (two_pi * rng.next_f64()).sin_cos();
+        let dir_x = sin_ct * cos_phi;
+        let dir_y = sin_ct * sin_phi;
+        let dir_z = sign * cos_ct;
+        let xx = r * dir_x;
+        let yy = r * dir_y;
+        let zz = r * dir_z;
 
-        let nh = (2.0e-4 * phys.cgm_gas_norm * (r_frac / 0.3).powf(-1.4)
-            * 10f64.powf(0.30 * rng.next_normal()))
-        .clamp(3.0e-6, 0.05);
-        let tt = (t_vir * 1.65 * phys.temp_boost * 10f64.powf(0.22 * rng.next_normal()))
-            .clamp(3.0e5, 4.0e8);
-        let met = (phys.z_norm * 1.75 * (r_frac / 0.3).max(0.1).powf(-0.22)
-            * 10f64.powf(0.16 * rng.next_normal()))
+        let r_over_03 = r_frac * inv_03;
+        let nh = (nh_bi_base * r_over_03.powf(-1.4) * (s030_ln10 * rng.next_normal()).exp())
+            .clamp(3.0e-6, 0.05);
+        let tt = (tt_bi_base * (s022_ln10 * rng.next_normal()).exp()).clamp(3.0e5, 4.0e8);
+        let met = (met_bi_base * r_over_03.max(0.1).powf(-0.22)
+            * (s016_ln10 * rng.next_normal()).exp())
         .clamp(0.05, 4.0);
-        let v_out = 1.45 * v_vir_kms * (0.6 + 0.8 * phys.bipolar_strength);
-        let hsml = (0.030 * r200c * (0.5 + 1.1 * r_frac)).max(1.0);
+        let hsml = (hsml_bi_base * (0.5 + 1.1 * r_frac)).max(1.0);
 
         x_kpc.push(xx as f32);
         y_kpc.push(yy as f32);
         z_kpc.push(zz as f32);
-        vx_kms.push((v_out * cone_theta.sin() * phi.cos()) as f32);
-        vy_kms.push((v_out * cone_theta.sin() * phi.sin()) as f32);
-        vz_kms.push((sign * v_out * cone_theta.cos()) as f32);
+        vx_kms.push((v_out * dir_x) as f32);
+        vy_kms.push((v_out * dir_y) as f32);
+        vz_kms.push((v_out * dir_z) as f32);
         nh_cm3.push(nh as f32);
         temp_k.push(tt as f32);
         metallicity_zsun.push(met as f32);
@@ -1313,6 +1361,7 @@ struct CameraBasis {
     v_axis: [f64; 3],
 }
 
+#[cfg(test)]
 use crate::math_util::dot3;
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
@@ -1373,10 +1422,32 @@ fn project_snapshot_matched(
         CompareScaleMode::Virial => r200c_kpc.max(1.0),
         CompareScaleMode::Physical => 1.0,
     };
+    let inv_coord_div = 1.0 / coord_div;
     let pix_extent_units = (2.0 * half_extent) / (grid_size as f64);
+    let inv_pix_extent = 1.0 / pix_extent_units;
+    let min_h_units = pix_extent_units * 1.15;
     let pix_kpc = pix_extent_units * coord_div;
     let pix_area_cm2 = (pix_kpc * KPC_CM).powi(2).max(1.0);
-    let inv_2h = 1.0 / (2.0 * half_extent);
+    let vol_over_area_prefactor = (0.76 * 1.988_47e33 / 1.672_621_9e-24) / pix_area_cm2;
+    let grid_scale = (grid_size as f64) / (2.0 * half_extent);
+
+    // Pre-compose disk-frame rotation + camera basis + coordinate normalization into 2 dot products.
+    let u_eff = [
+        (xhat[0] * basis.u_axis[0] + yhat[0] * basis.u_axis[1] + lhat[0] * basis.u_axis[2])
+            * inv_coord_div,
+        (xhat[1] * basis.u_axis[0] + yhat[1] * basis.u_axis[1] + lhat[1] * basis.u_axis[2])
+            * inv_coord_div,
+        (xhat[2] * basis.u_axis[0] + yhat[2] * basis.u_axis[1] + lhat[2] * basis.u_axis[2])
+            * inv_coord_div,
+    ];
+    let v_eff = [
+        (xhat[0] * basis.v_axis[0] + yhat[0] * basis.v_axis[1] + lhat[0] * basis.v_axis[2])
+            * inv_coord_div,
+        (xhat[1] * basis.v_axis[0] + yhat[1] * basis.v_axis[1] + lhat[1] * basis.v_axis[2])
+            * inv_coord_div,
+        (xhat[2] * basis.v_axis[0] + yhat[2] * basis.v_axis[1] + lhat[2] * basis.v_axis[2])
+            * inv_coord_div,
+    ];
 
     // Parallel chunk reduction to avoid atomic contention while staying fast & deterministic
     let chunk_size = (n_cells / rayon::current_num_threads().max(1)).clamp(512, 8192);
@@ -1419,22 +1490,16 @@ fn project_snapshot_matched(
                 let dy = snap.y_kpc[i] as f64 - center[1];
                 let dz = snap.z_kpc[i] as f64 - center[2];
 
-                // Transform into aligned stellar angular-momentum disk frame
-                let lx = dx * xhat[0] + dy * xhat[1] + dz * xhat[2];
-                let ly = dx * yhat[0] + dy * yhat[1] + dz * yhat[2];
-                let lz = dx * lhat[0] + dy * lhat[1] + dz * lhat[2];
-                let p_disk = [lx, ly, lz];
-
-                let u_coord = dot3(p_disk, basis.u_axis) / coord_div;
-                let v_coord = dot3(p_disk, basis.v_axis) / coord_div;
+                let u_coord = dx * u_eff[0] + dy * u_eff[1] + dz * u_eff[2];
+                let v_coord = dx * v_eff[0] + dy * v_eff[1] + dz * v_eff[2];
 
                 let hsml_kpc = (snap.hsml_kpc[i] as f64).max(0.25);
-                let h_units = (hsml_kpc / coord_div).max(pix_extent_units * 1.15);
-                let h_pix = (h_units / pix_extent_units).clamp(1.15, 7.5);
+                let h_units = (hsml_kpc * inv_coord_div).max(min_h_units);
+                let h_pix = (h_units * inv_pix_extent).clamp(1.15, 7.5);
                 let reach = (h_pix * 2.1).ceil() as isize;
 
-                let fx = (u_coord + half_extent) * inv_2h * (grid_size as f64) - 0.5;
-                let fy = (half_extent - v_coord) * inv_2h * (grid_size as f64) - 0.5;
+                let fx = (u_coord + half_extent) * grid_scale - 0.5;
+                let fy = (half_extent - v_coord) * grid_scale - 0.5;
                 let ix0 = fx.round() as isize;
                 let iy0 = fy.round() as isize;
                 if ix0 + reach < 0
@@ -1450,9 +1515,9 @@ fn project_snapshot_matched(
                 let met = (snap.metallicity_zsun[i] as f64).max(1.0e-5);
                 let mass = (snap.mass_msun[i] as f64).max(1.0);
 
-                // Cell physical volume V_cell [cm^3] from mass & hydrogen density:
-                // M_H = 0.76 * M_cell = n_H * m_p * V_cell -> V_cell = (0.76 * M_sun * M_cell) / (n_H * m_p)
-                let vol_cm3 = (0.76 * 1.988_47e33 * mass) / (nh * 1.672_621_9e-24);
+                // Cell physical volume V_cell [cm^3] / pix_area_cm2 from mass & hydrogen density:
+                // M_H = 0.76 * M_cell = n_H * m_p * V_cell -> V_cell / A_pix = vol_over_area_prefactor * mass / nh
+                let vol_over_area = vol_over_area_prefactor * (mass / nh);
 
                 // Exact CLOUDY ion densities -> total ion particle count in cell / pixel area -> N_ion [cm^-2]
                 let [n_hi, n_mgii, n_civ, n_ovi] = cloudy_lut.ion_number_densities(
@@ -1462,10 +1527,10 @@ fn project_snapshot_matched(
                     met,
                 );
 
-                let dcol_hi = (n_hi * vol_cm3) / pix_area_cm2;
-                let dcol_mgii = (n_mgii * vol_cm3) / pix_area_cm2;
-                let dcol_civ = (n_civ * vol_cm3) / pix_area_cm2;
-                let dcol_ovi = (n_ovi * vol_cm3) / pix_area_cm2;
+                let dcol_hi = n_hi * vol_over_area;
+                let dcol_mgii = n_mgii * vol_over_area;
+                let dcol_civ = n_civ * vol_over_area;
+                let dcol_ovi = n_ovi * vol_over_area;
 
                 let field_val = if need_non_ion {
                     match field {
@@ -1913,15 +1978,20 @@ fn compute_ion_covering_comparison(
     r200_a: f64,
     r200_b: f64,
 ) -> IonCoveringComparison {
-    let n_annuli = 10usize;
+    const N_ANNULI: usize = 10;
     let b_min = 0.05;
     let b_max = 1.05;
-    let db = (b_max - b_min) / (n_annuli as f64);
+    let db = (b_max - b_min) / (N_ANNULI as f64);
+    let inv_db = 1.0 / db;
+    let pix_step = (2.0 * half_extent) / (grid_size as f64);
+    let inv_r200_a = 1.0 / r200_a.max(1.0);
+    let inv_r200_b = 1.0 / r200_b.max(1.0);
+    let is_virial = matches!(scale_mode, CompareScaleMode::Virial);
 
-    let mut det_a = vec![0usize; n_annuli];
-    let mut tot_a = vec![0usize; n_annuli];
-    let mut det_b = vec![0usize; n_annuli];
-    let mut tot_b = vec![0usize; n_annuli];
+    let mut det_a = [0usize; N_ANNULI];
+    let mut tot_a = [0usize; N_ANNULI];
+    let mut det_b = [0usize; N_ANNULI];
+    let mut tot_b = [0usize; N_ANNULI];
 
     let mut inner_det_a = 0usize;
     let mut inner_tot_a = 0usize;
@@ -1933,31 +2003,27 @@ fn compute_ion_covering_comparison(
     let mut vir_tot_b = 0usize;
 
     for py in 0..grid_size {
-        let v = half_extent - ((py as f64 + 0.5) / (grid_size as f64)) * (2.0 * half_extent);
+        let v = half_extent - (py as f64 + 0.5) * pix_step;
+        let v2 = v * v;
+        let row = py * grid_size;
         for px in 0..grid_size {
-            let u = -half_extent + ((px as f64 + 0.5) / (grid_size as f64)) * (2.0 * half_extent);
-            let b_units = (u * u + v * v).sqrt();
-            let b_norm_a = match scale_mode {
-                CompareScaleMode::Virial => b_units,
-                CompareScaleMode::Physical => b_units / r200_a.max(1.0),
-            };
-            let b_norm_b = match scale_mode {
-                CompareScaleMode::Virial => b_units,
-                CompareScaleMode::Physical => b_units / r200_b.max(1.0),
-            };
-            let idx = py * grid_size + px;
+            let u = -half_extent + (px as f64 + 0.5) * pix_step;
+            let b_units = (u * u + v2).sqrt();
+            let b_norm_a = if is_virial { b_units } else { b_units * inv_r200_a };
+            let b_norm_b = if is_virial { b_units } else { b_units * inv_r200_b };
+            let idx = row + px;
             let hit_a = (col_a[idx] as f64) >= threshold_log_n;
             let hit_b = (col_b[idx] as f64) >= threshold_log_n;
 
             if b_norm_a >= b_min && b_norm_a < b_max {
-                let bi = (((b_norm_a - b_min) / db).floor() as usize).min(n_annuli - 1);
+                let bi = (((b_norm_a - b_min) * inv_db).floor() as usize).min(N_ANNULI - 1);
                 tot_a[bi] += 1;
                 if hit_a {
                     det_a[bi] += 1;
                 }
             }
             if b_norm_b >= b_min && b_norm_b < b_max {
-                let bi = (((b_norm_b - b_min) / db).floor() as usize).min(n_annuli - 1);
+                let bi = (((b_norm_b - b_min) * inv_db).floor() as usize).min(N_ANNULI - 1);
                 tot_b[bi] += 1;
                 if hit_b {
                     det_b[bi] += 1;
@@ -1991,8 +2057,8 @@ fn compute_ion_covering_comparison(
         }
     }
 
-    let mut bins = Vec::with_capacity(n_annuli);
-    for i in 0..n_annuli {
+    let mut bins = Vec::with_capacity(N_ANNULI);
+    for i in 0..N_ANNULI {
         let b_mid = b_min + (i as f64 + 0.5) * db;
         let fc_a = if tot_a[i] > 0 {
             det_a[i] as f64 / tot_a[i] as f64
@@ -2059,6 +2125,9 @@ fn compute_ion_covering_comparison(
 fn compute_cgm_budget(snap: &GasSnapshot, r200c_kpc: f64) -> (f64, f64, f64, f64, f64) {
     let c = snap.effective_center_kpc();
     let r200 = r200c_kpc.max(1.0);
+    let r200_sq = r200 * r200;
+    let r_cgm_min_sq = 0.01 * r200_sq; // (0.10 * r200)^2
+    let r_k0_max_sq = 0.0036 * r200_sq; // (0.06 * r200)^2
     let mut m_cgm = 0.0_f64;
     let mut m_cool = 0.0_f64;
     let mut m_warm = 0.0_f64;
@@ -2069,12 +2138,11 @@ fn compute_cgm_budget(snap: &GasSnapshot, r200c_kpc: f64) -> (f64, f64, f64, f64
         let dx = snap.x_kpc[i] as f64 - c[0];
         let dy = snap.y_kpc[i] as f64 - c[1];
         let dz = snap.z_kpc[i] as f64 - c[2];
-        let r_frac = (dx * dx + dy * dy + dz * dz).sqrt() / r200;
-        let m = (snap.mass_msun[i] as f64).max(0.0);
-        let temp = (snap.temp_k[i] as f64).max(10.0);
-        let nh = (snap.nh_cm3[i] as f64).max(1.0e-12);
+        let r2 = dx * dx + dy * dy + dz * dz;
 
-        if (0.10..=1.00).contains(&r_frac) {
+        if r2 >= r_cgm_min_sq && r2 <= r200_sq {
+            let m = (snap.mass_msun[i] as f64).max(0.0);
+            let temp = (snap.temp_k[i] as f64).max(10.0);
             m_cgm += m;
             if temp < 31_622.78 {
                 m_cool += m;
@@ -2083,16 +2151,20 @@ fn compute_cgm_budget(snap: &GasSnapshot, r200c_kpc: f64) -> (f64, f64, f64, f64
             } else {
                 m_hot += m;
             }
-        }
-        if r_frac <= 0.06 && temp >= 3.0e4 {
-            let ne = (nh * NE_OVER_NH_IONIZED).max(1.0e-12);
-            k0_samples.push(K_B_KEV * temp * ne.powf(-2.0 / 3.0));
+        } else if r2 <= r_k0_max_sq {
+            let temp = (snap.temp_k[i] as f64).max(10.0);
+            if temp >= 3.0e4 {
+                let nh = (snap.nh_cm3[i] as f64).max(1.0e-12);
+                let ne = (nh * NE_OVER_NH_IONIZED).max(1.0e-12);
+                k0_samples.push(K_B_KEV * temp * (ne * ne).cbrt().recip());
+            }
         }
     }
 
-    let f_cool = if m_cgm > 0.0 { m_cool / m_cgm } else { 0.0 };
-    let f_warm = if m_cgm > 0.0 { m_warm / m_cgm } else { 0.0 };
-    let f_hot = if m_cgm > 0.0 { m_hot / m_cgm } else { 0.0 };
+    let inv_m_cgm = if m_cgm > 0.0 { 1.0 / m_cgm } else { 0.0 };
+    let f_cool = m_cool * inv_m_cgm;
+    let f_warm = m_warm * inv_m_cgm;
+    let f_hot = m_hot * inv_m_cgm;
     let k0 = if k0_samples.is_empty() {
         15.0
     } else {
@@ -2458,15 +2530,21 @@ fn build_compare_csv(
     cov: &[IonCoveringComparison],
 ) -> String {
     let mut out = String::with_capacity(2048);
-    out.push_str(&format!("# Multi-Simulation Comparison: {} ({}) vs {} ({})\n", a.name, a.suite, b.name, b.suite));
-    out.push_str(&format!(
-        "# Pearson_r={:.4}, SSIM={:.4}, RMSE_dex={:.4}, EMD_W1={:.4}, KS_D={:.4}, KS_p={:.4e}, dlogM_CGM={:+.4}\n",
+    let _ = writeln!(
+        out,
+        "# Multi-Simulation Comparison: {} ({}) vs {} ({})",
+        a.name, a.suite, b.name, b.suite
+    );
+    let _ = writeln!(
+        out,
+        "# Pearson_r={:.4}, SSIM={:.4}, RMSE_dex={:.4}, EMD_W1={:.4}, KS_D={:.4}, KS_p={:.4e}, dlogM_CGM={:+.4}",
         sc.pearson_r, sc.ssim, sc.rmse_dex, sc.emd_phase_w1, sc.ks_stat_field, sc.ks_p_field, sc.delta_log_m_cgm_dex
-    ));
+    );
     out.push_str("r_over_r200,log_ne_A,log_ne_B,delta_log_ne,log_T_A,log_T_B,delta_log_T,log_K_A,log_K_B,delta_log_K,log_Z_A,log_Z_B,delta_log_Z\n");
     for r in radial {
-        out.push_str(&format!(
-            "{:.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4}\n",
+        let _ = writeln!(
+            out,
+            "{:.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4}",
             r.r_over_r200,
             r.log_ne_a,
             r.log_ne_b,
@@ -2480,13 +2558,14 @@ fn build_compare_csv(
             r.log_z_a,
             r.log_z_b,
             r.delta_log_z
-        ));
+        );
     }
     out.push_str("\n# Ion Covering Fractions (b < 0.5 R_200c and b < 1.0 R_200c)\n");
     out.push_str("ion,threshold_logN,fc_05_A,fc_05_B,delta_fc_05,fc_10_A,fc_10_B,delta_fc_10\n");
     for c in cov {
-        out.push_str(&format!(
-            "{},{:.2},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4}\n",
+        let _ = writeln!(
+            out,
+            "{},{:.2},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4}",
             c.ion,
             c.threshold_log_n,
             c.fc_inner_a,
@@ -2495,7 +2574,7 @@ fn build_compare_csv(
             c.fc_virial_a,
             c.fc_virial_b,
             c.delta_fc_virial
-        ));
+        );
     }
     out
 }
@@ -2512,45 +2591,52 @@ fn build_compare_latex(
 ) -> String {
     let mut out = String::with_capacity(1400);
     out.push_str("\\begin{deluxetable}{lccc}\n");
-    out.push_str(&format!(
-        "\\tablecaption{{Multi-Simulation Discrepancy Scorecard: {} vs.\\ {} ({}, {})}}\n",
+    let _ = writeln!(
+        out,
+        "\\tablecaption{{Multi-Simulation Discrepancy Scorecard: {} vs.\\ {} ({}, {})}}",
         escape_latex(&a.name),
         escape_latex(&b.name),
         escape_latex(field.as_str()),
         escape_latex(scale_mode.axis_unit())
-    ));
+    );
     out.push_str("\\tablehead{\\colhead{Diagnostic} & \\colhead{Sim A} & \\colhead{Sim B} & \\colhead{$\\Delta (A - B)$ / Metric}}\n");
     out.push_str("\\startdata\n");
-    out.push_str(&format!(
-        "Spatial Correlation ($r$ / SSIM) & \\multicolumn{{2}}{{c}}{{Matched Grid}} & $r = {:.3}$, $\\mathrm{{SSIM}} = {:.3}$ \\\\\n",
+    let _ = writeln!(
+        out,
+        "Spatial Correlation ($r$ / SSIM) & \\multicolumn{{2}}{{c}}{{Matched Grid}} & $r = {:.3}$, $\\mathrm{{SSIM}} = {:.3}$ \\\\",
         sc.pearson_r, sc.ssim
-    ));
-    out.push_str(&format!(
-        "Field Discrepancy (RMSE / Median $\\Delta$) & \\multicolumn{{2}}{{c}}{{{}}} & ${:.3}$ dex / ${:+.3}$ dex \\\\\n",
+    );
+    let _ = writeln!(
+        out,
+        "Field Discrepancy (RMSE / Median $\\Delta$) & \\multicolumn{{2}}{{c}}{{{}}} & ${:.3}$ dex / ${:+.3}$ dex \\\\",
         escape_latex(field.as_str()), sc.rmse_dex, sc.median_delta_dex
-    ));
-    out.push_str(&format!(
-        "$n_{{\\rm H}}\\text{{--}}T$ Phase-Space $W_1$ (EMD) & \\multicolumn{{2}}{{c}}{{2D Optimal Transport}} & ${:.3}$ dex \\\\\n",
+    );
+    let _ = writeln!(
+        out,
+        "$n_{{\\rm H}}\\text{{--}}T$ Phase-Space $W_1$ (EMD) & \\multicolumn{{2}}{{c}}{{2D Optimal Transport}} & ${:.3}$ dex \\\\",
         sc.emd_phase_w1
-    ));
-    out.push_str(&format!(
-        "2-Sample KS ($D_{{\\rm KS}}$, $p_{{\\rm KS}}$) & \\multicolumn{{2}}{{c}}{{Matched Field}} & $D = {:.3}$ ($p = {:.2e}$) \\\\\n",
+    );
+    let _ = writeln!(
+        out,
+        "2-Sample KS ($D_{{\\rm KS}}$, $p_{{\\rm KS}}$) & \\multicolumn{{2}}{{c}}{{Matched Field}} & $D = {:.3}$ ($p = {:.2e}$) \\\\",
         sc.ks_stat_field, sc.ks_p_field
-    ));
-    out.push_str(&format!(
-        "$\\log_{{10}}(M_{{\\rm CGM}} / M_\\odot)$ & ${:.2}$ & ${:.2}$ & ${:+.2}$ dex \\\\\n",
+    );
+    let _ = writeln!(
+        out,
+        "$\\log_{{10}}(M_{{\\rm CGM}} / M_\\odot)$ & ${:.2}$ & ${:.2}$ & ${:+.2}$ dex \\\\",
         safe_log10(sc.m_cgm_a_msun, 0.0),
         safe_log10(sc.m_cgm_b_msun, 0.0),
         sc.delta_log_m_cgm_dex
-    ));
+    );
     for c in cov {
-        out.push_str(&format!(
-            "$f_c(\\mathrm{{{}}};\\, <0.5\\,R_{{200c}})$ & ${:.2}$ & ${:.2}$ & ${:+.2}$ \\\\\n",
+        let _ = writeln!(
+            out,
+            "$f_c(\\mathrm{{{}}};\\, <0.5\\,R_{{200c}})$ & ${:.2}$ & ${:.2}$ & ${:+.2}$ \\\\",
             escape_latex(&c.ion),
             c.fc_inner_a,
             c.fc_inner_b,
             c.delta_fc_inner
-        ));
+        );
     }
     out.push_str("\\enddata\n");
     out.push_str("\\end{deluxetable}\n");
@@ -2780,5 +2866,96 @@ mod tests {
                 ref_diff
             );
         }
+    }
+
+    #[test]
+    fn wave97b_multisim_compare_golden_parity() {
+        // 1. Pre-composed camera projection parity vs 2-step disk-frame dot products
+        let basis = camera_basis_from_angles(37.0, -21.0);
+        let xhat = normalize3([0.8, 0.6, 0.0]);
+        let yhat = normalize3([-0.6, 0.8, 0.0]);
+        let lhat = normalize3([0.0, 0.0, 1.0]);
+        let coord_div = 215.0_f64;
+        let inv_cd = 1.0 / coord_div;
+        let u_eff = [
+            (xhat[0] * basis.u_axis[0] + yhat[0] * basis.u_axis[1] + lhat[0] * basis.u_axis[2])
+                * inv_cd,
+            (xhat[1] * basis.u_axis[0] + yhat[1] * basis.u_axis[1] + lhat[1] * basis.u_axis[2])
+                * inv_cd,
+            (xhat[2] * basis.u_axis[0] + yhat[2] * basis.u_axis[1] + lhat[2] * basis.u_axis[2])
+                * inv_cd,
+        ];
+        let v_eff = [
+            (xhat[0] * basis.v_axis[0] + yhat[0] * basis.v_axis[1] + lhat[0] * basis.v_axis[2])
+                * inv_cd,
+            (xhat[1] * basis.v_axis[0] + yhat[1] * basis.v_axis[1] + lhat[1] * basis.v_axis[2])
+                * inv_cd,
+            (xhat[2] * basis.v_axis[0] + yhat[2] * basis.v_axis[1] + lhat[2] * basis.v_axis[2])
+                * inv_cd,
+        ];
+        for &[dx, dy, dz] in &[[12.3, -45.6, 78.9], [-90.1, 33.4, -17.2]] {
+            let lx = dx * xhat[0] + dy * xhat[1] + dz * xhat[2];
+            let ly = dx * yhat[0] + dy * yhat[1] + dz * yhat[2];
+            let lz = dx * lhat[0] + dy * lhat[1] + dz * lhat[2];
+            let u_ref = dot3([lx, ly, lz], basis.u_axis) / coord_div;
+            let v_ref = dot3([lx, ly, lz], basis.v_axis) / coord_div;
+            let u_fast = dx * u_eff[0] + dy * u_eff[1] + dz * u_eff[2];
+            let v_fast = dx * v_eff[0] + dy * v_eff[1] + dz * v_eff[2];
+            assert!((u_fast - u_ref).abs() <= 1.0e-12 * u_ref.abs().max(1.0));
+            assert!((v_fast - v_ref).abs() <= 1.0e-12 * v_ref.abs().max(1.0));
+        }
+
+        // 2. compute_cgm_budget parity vs naive sqrt + powf(-2/3) loop
+        let (snap, meta) = synthesize_suite_snapshot(&SimTargetSpec::preset_tng50_488530());
+        let (m_cgm, k0, f_cool, f_warm, f_hot) = compute_cgm_budget(&snap, meta.r200c_kpc);
+        let c = snap.effective_center_kpc();
+        let r200 = meta.r200c_kpc.max(1.0);
+        let mut ref_m = 0.0;
+        let mut ref_cool = 0.0;
+        let mut ref_warm = 0.0;
+        let mut ref_hot = 0.0;
+        let mut ref_k0 = Vec::new();
+        for i in 0..snap.len() {
+            let dx = snap.x_kpc[i] as f64 - c[0];
+            let dy = snap.y_kpc[i] as f64 - c[1];
+            let dz = snap.z_kpc[i] as f64 - c[2];
+            let r_frac = (dx * dx + dy * dy + dz * dz).sqrt() / r200;
+            let m = (snap.mass_msun[i] as f64).max(0.0);
+            let temp = (snap.temp_k[i] as f64).max(10.0);
+            let nh = (snap.nh_cm3[i] as f64).max(1.0e-12);
+            if (0.10..=1.00).contains(&r_frac) {
+                ref_m += m;
+                if temp < 31_622.78 {
+                    ref_cool += m;
+                } else if temp < 316_227.77 {
+                    ref_warm += m;
+                } else {
+                    ref_hot += m;
+                }
+            }
+            if r_frac <= 0.06 && temp >= 3.0e4 {
+                let ne = (nh * NE_OVER_NH_IONIZED).max(1.0e-12);
+                ref_k0.push(K_B_KEV * temp * ne.powf(-2.0 / 3.0));
+            }
+        }
+        let k0_ref = sorted_percentile(&ref_k0, 0.5);
+        assert!((m_cgm - ref_m).abs() / ref_m.max(1.0) <= 1.0e-12);
+        assert!((k0 - k0_ref).abs() / k0_ref.max(1.0) <= 1.0e-12);
+        assert!((f_cool - ref_cool / ref_m).abs() <= 1.0e-12);
+        assert!((f_warm - ref_warm / ref_m).abs() <= 1.0e-12);
+        assert!((f_hot - ref_hot / ref_m).abs() <= 1.0e-12);
+
+        // 3. Full compare_two_snapshots CSV & LaTeX exporter smoke parity
+        let (snap_b, meta_b) = synthesize_suite_snapshot(&SimTargetSpec::preset_fire2_m12i());
+        let req = MultiSimCompareRequest {
+            grid_size: 48,
+            n_radial_bins: 12,
+            phase_bins: 24,
+            ..Default::default()
+        };
+        let resp = compare_two_snapshots(&snap, meta, &snap_b, meta_b, &req);
+        assert!(resp.csv_summary.contains("r_over_r200,log_ne_A"));
+        assert!(resp.apj_latex.contains("\\begin{deluxetable}{lccc}"));
+        assert!(resp.apj_latex.contains("\\end{deluxetable}"));
     }
 }
