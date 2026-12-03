@@ -191,8 +191,13 @@ function summarizeCodeLine(code: string): string {
 export class NotebookConsoleDrawer {
   readonly el: HTMLElement;
   private openState = false;
+  private destroyed = false;
   private dockMode: 'side' | 'bottom' = 'side';
   private running = false;
+  private statusAbortController: AbortController | null = null;
+  private execAbortController: AbortController | null = null;
+  private statusSeq = 0;
+  private execSeq = 0;
   private cellCounter = 1;
   private status: NotebookStatusPayload | null = null;
   private snippets: NotebookSnippetItem[] = [...FALLBACK_SNIPPETS];
@@ -260,7 +265,17 @@ export class NotebookConsoleDrawer {
     });
   }
 
+  private abortPendingRequests(): void {
+    this.statusSeq += 1;
+    this.execSeq += 1;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.execAbortController?.abort();
+    this.execAbortController = null;
+  }
+
   close(opts?: { silent?: boolean }): void {
+    this.abortPendingRequests();
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
@@ -275,6 +290,15 @@ export class NotebookConsoleDrawer {
       target.focus({ preventScroll: true });
     }
     this.options.onClose?.();
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.close({ silent: true });
+    this.abortPendingRequests();
+    this.focusTrap?.destroy();
+    this.focusTrap = null;
+    this.el.remove();
   }
 
   toggle(): void {
@@ -504,12 +528,21 @@ export class NotebookConsoleDrawer {
   }
 
   private async refreshStatusAndSnippets(preferredSnippetId?: string): Promise<void> {
+    if (this.destroyed) return;
+    this.statusAbortController?.abort();
+    const controller = new AbortController();
+    this.statusAbortController = controller;
+    const seq = ++this.statusSeq;
     const base = this.apiBase();
 
-    const loadSnippets = fetch(`${base}/api/notebook/snippets`)
+    const loadSnippets = fetch(`${base}/api/notebook/snippets`, {
+      signal: controller.signal,
+    })
       .then(async (res) => {
+        if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
         if (!res.ok) return;
         const parsed = (await res.json()) as { snippets?: NotebookSnippetItem[] };
+        if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
         if (Array.isArray(parsed.snippets) && parsed.snippets.length > 0) {
           this.snippets = parsed.snippets;
           this.renderSnippets();
@@ -525,25 +558,35 @@ export class NotebookConsoleDrawer {
         }
       })
       .catch(() => {
+        if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
         if (preferredSnippetId) {
           this.selectSnippet(preferredSnippetId, true);
         }
       });
 
-    const loadStatus = fetch(`${base}/api/notebook/status`)
+    const loadStatus = fetch(`${base}/api/notebook/status`, {
+      signal: controller.signal,
+    })
       .then(async (res) => {
+        if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
         if (!res.ok) {
           this.envPillsEl.innerHTML = `<span class="nb-env-pill is-warn">Local Server Offline</span>`;
           return;
         }
-        this.status = (await res.json()) as NotebookStatusPayload;
+        const statusData = (await res.json()) as NotebookStatusPayload;
+        if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
+        this.status = statusData;
         this.renderStatus();
       })
       .catch(() => {
+        if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
         this.envPillsEl.innerHTML = `<span class="nb-env-pill is-warn">Local Server Offline</span>`;
       });
 
     await Promise.all([loadSnippets, loadStatus]);
+    if (this.statusAbortController === controller) {
+      this.statusAbortController = null;
+    }
   }
 
   private renderStatus(): void {
@@ -628,6 +671,10 @@ export class NotebookConsoleDrawer {
     uisfx.play('click');
 
     const ctx = this.options.getContext();
+    this.execAbortController?.abort();
+    const controller = new AbortController();
+    this.execAbortController = controller;
+    const seq = ++this.execSeq;
     try {
       const resp = await fetch(`${this.apiBase()}/api/notebook/execute`, {
         method: 'POST',
@@ -637,8 +684,11 @@ export class NotebookConsoleDrawer {
           timeout_secs: 15,
           context: ctx,
         }),
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
       const data = (await resp.json()) as NotebookExecuteResponse;
+      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
       if (!resp.ok) {
         const errPayload: NotebookExecuteResponse = {
           ok: false,
@@ -659,6 +709,7 @@ export class NotebookConsoleDrawer {
       this.cellCounter += 1;
       this.promptLabelEl.textContent = `In [${this.cellCounter}]:`;
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       const failPayload: NotebookExecuteResponse = {
         ok: false,
@@ -674,9 +725,14 @@ export class NotebookConsoleDrawer {
       };
       this.recordAndRenderResult(runIdx, code, failPayload);
     } finally {
+      if (this.execAbortController === controller) {
+        this.execAbortController = null;
+      }
       this.running = false;
-      this.runBtn.disabled = false;
-      this.runBtn.textContent = 'Run Cell (Shift+Enter)';
+      if (!this.destroyed) {
+        this.runBtn.disabled = false;
+        this.runBtn.textContent = 'Run Cell (Shift+Enter)';
+      }
     }
   }
 

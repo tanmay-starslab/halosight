@@ -32,6 +32,7 @@ const SHARE_MINI_SVG = `
 
 export class WorkflowStepper {
   readonly el: HTMLElement;
+  private unsubWorkflow: (() => void) | null = null;
 
   constructor(private options: WorkflowStepperOptions) {
     this.el = document.createElement('aside');
@@ -42,7 +43,7 @@ export class WorkflowStepper {
 
     this.bindEvents();
     this.sync(workflowEngine.getState());
-    workflowEngine.subscribe((st) => this.sync(st));
+    this.unsubWorkflow = workflowEngine.subscribe((st) => this.sync(st));
   }
 
   private bindEvents(): void {
@@ -232,5 +233,11 @@ export class WorkflowStepper {
 
     this.el.hidden = false;
     this.el.classList.add('visible');
+  }
+
+  destroy(): void {
+    this.unsubWorkflow?.();
+    this.unsubWorkflow = null;
+    this.el.remove();
   }
 }

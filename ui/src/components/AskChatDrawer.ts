@@ -3532,6 +3532,15 @@ export class AskChatDrawer {
     return this.opened;
   }
 
+  destroy(): void {
+    this.close();
+    this.activeTurnController?.abort();
+    this.activeTurnController = null;
+    this.focusTrap?.destroy();
+    this.focusTrap = null;
+    this.el.remove();
+  }
+
   async askQuestion(q: string): Promise<void> {
     const clean = String(q ?? '').trim();
     if (!clean || this.busy) return;
