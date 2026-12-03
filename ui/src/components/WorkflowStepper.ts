@@ -153,7 +153,7 @@ export class WorkflowStepper {
             data-stepper-index="${idx}"
             aria-current="${active ? 'step' : 'false'}"
             aria-label="Step ${idx + 1}: ${escapeHtml(cleanTitle)}"
-            title="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
+            data-tooltip="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
           >
             <span class="wf-stepper-num mono">${done ? CHECK_MINI_SVG : idx + 1}</span>
             ${active ? `<span class="wf-stepper-step-name">${formatMathHtml(step.shortLabel)}</span>` : ''}
@@ -176,7 +176,7 @@ export class WorkflowStepper {
           type="button"
           class="wf-stepper-brand"
           data-stepper-action="open-workbench"
-          title="Open Guided Science Workflows gallery"
+          data-tooltip="Open Guided Science Workflows gallery"
         >
           <span class="wf-stepper-icon" aria-hidden="true">${iconSvg('history-tree', 13)}</span>
           <span class="wf-stepper-title">${formatMathHtml(wf.title)}</span>
@@ -196,7 +196,7 @@ export class WorkflowStepper {
             type="button"
             class="wf-stepper-btn wf-stepper-btn-ghost"
             data-stepper-action="launch-current"
-            title="Open ${escapeHtml(curStep ? curStep.title.replace(/\$/g, '') : 'current step')}"
+            data-tooltip="Open ${escapeHtml(curStep ? curStep.title.replace(/\$/g, '') : 'current step')}"
           >
             <span>Launch Step</span>
           </button>
@@ -211,7 +211,7 @@ export class WorkflowStepper {
             type="button"
             class="wf-stepper-btn wf-stepper-btn-ghost wf-stepper-share-btn"
             data-stepper-action="share-url"
-            title="Copy shareable deep-link URL"
+            data-tooltip="Copy shareable deep-link URL"
             aria-label="Copy shareable workflow URL"
           >
             ${SHARE_MINI_SVG}
@@ -221,7 +221,7 @@ export class WorkflowStepper {
             type="button"
             class="wf-stepper-close"
             data-stepper-action="close"
-            title="Close workflow stepper"
+            data-tooltip="Close workflow stepper"
             aria-label="Close active workflow stepper"
           >
             ${iconSvg('close', 12)}

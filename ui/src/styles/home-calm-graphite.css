@@ -1,0 +1,543 @@
+/* ============================================================================
+ * Wave 85C — Calm Graphite Home / Overview & Left-Rail Declutter
+ *
+ * Replaces heavy bordered pill-button clusters and drop-shadow chrome across
+ * StudioWorkspace, LabsHubModal overview, and ScaleRail with quiet borderless
+ * ghost actions, clean 1px hairline dividers, generous whitespace, and clear
+ * scannable hierarchy (1 primary action + calm secondary links).
+ *
+ * WCAG 2.2 AA (>= 4.5:1) verified in both Dark and Light themes.
+ * ============================================================================ */
+
+:root,
+[data-theme='dark'] {
+  --calm-hairline: rgba(255, 255, 255, 0.08);
+  --calm-hairline-hover: rgba(255, 255, 255, 0.16);
+  --calm-surface: #14161a;
+  --calm-surface-subtle: #101216;
+  --calm-ghost-hover: rgba(255, 255, 255, 0.06);
+  --calm-ghost-active: rgba(255, 255, 255, 0.10);
+  --calm-text-primary: #f1f3f5;
+  --calm-text-secondary: #a1a8b5;
+  --calm-primary-bg: #1d5fa3;
+  --calm-primary-hover: #256eb8;
+  --calm-primary-fg: #ffffff;
+  --calm-star-active-bg: rgba(252, 211, 77, 0.14);
+  --calm-star-active-fg: #fcd34d;
+}
+
+[data-theme='light'] {
+  --calm-hairline: rgba(0, 0, 0, 0.08);
+  --calm-hairline-hover: rgba(0, 0, 0, 0.16);
+  --calm-surface: #ffffff;
+  --calm-surface-subtle: #f7f8fa;
+  --calm-ghost-hover: rgba(0, 0, 0, 0.05);
+  --calm-ghost-active: rgba(0, 0, 0, 0.08);
+  --calm-text-primary: #111318;
+  --calm-text-secondary: #475061;
+  --calm-primary-bg: #0f4c81;
+  --calm-primary-hover: #135d9e;
+  --calm-primary-fg: #ffffff;
+  --calm-star-active-bg: rgba(120, 53, 15, 0.10);
+  --calm-star-active-fg: #78350f;
+}
+
+/* ----------------------------------------------------------------------------
+ * StudioWorkspace — Calm Graphite Home / Overview Landing Surface
+ * ---------------------------------------------------------------------------- */
+
+.cgs-studio-workspace {
+  background: var(--calm-surface-subtle);
+}
+
+.cgs-studio-workspace .cgs-studio-header {
+  padding: 20px 28px 18px;
+  gap: 16px;
+  background: var(--calm-surface-subtle);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-bottom: 1px solid var(--calm-hairline);
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cgs-studio-workspace .cgs-studio-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--calm-text-primary);
+}
+
+.cgs-studio-workspace .cgs-studio-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--calm-text-secondary);
+}
+
+.cgs-studio-workspace .cgs-studio-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Quiet borderless ghost secondary actions */
+.cgs-studio-workspace .cgs-studio-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  transform: none;
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn:active {
+  background: var(--calm-ghost-active);
+  transform: none;
+}
+
+/* Single clear primary action */
+.cgs-studio-workspace .cgs-studio-quick-btn.is-primary {
+  background: var(--calm-primary-bg);
+  border-color: transparent;
+  color: var(--calm-primary-fg);
+  font-weight: 600;
+  padding: 0 14px;
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-quick-btn.is-primary:hover {
+  background: var(--calm-primary-hover);
+  border-color: transparent;
+  color: var(--calm-primary-fg);
+}
+
+/* Quiet hairline filter bar — pill-free flat navigation */
+.cgs-studio-workspace .cgs-studio-controls {
+  padding: 12px 28px;
+  gap: 14px;
+  background: var(--calm-surface-subtle);
+  border-bottom: 1px solid var(--calm-hairline);
+}
+
+.cgs-studio-workspace .cgs-studio-cats-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cgs-studio-workspace .cgs-starred-filter-pill {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.cgs-studio-workspace .cgs-starred-filter-pill:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  transform: none;
+}
+
+.cgs-studio-workspace .cgs-starred-filter-pill[aria-pressed='true'] {
+  background: var(--calm-star-active-bg);
+  border-color: transparent;
+  color: var(--calm-star-active-fg);
+  font-weight: 600;
+}
+
+.cgs-studio-workspace .cgs-studio-cats.cgs-swipe-pills {
+  padding: 0;
+  gap: 2px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-cats.cgs-swipe-pills .cgs-swipe-pill-indicator {
+  border-radius: 6px;
+  background: var(--calm-ghost-active);
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-cat-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.cgs-studio-workspace .cgs-studio-cat-btn:hover {
+  color: var(--calm-text-primary);
+  background: var(--calm-ghost-hover);
+}
+
+.cgs-studio-workspace .cgs-studio-cat-btn[aria-pressed='true'] {
+  color: var(--calm-text-primary);
+  font-weight: 600;
+}
+
+.cgs-studio-workspace .cgs-studio-search {
+  width: 260px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--calm-hairline);
+  background: var(--calm-surface);
+  color: var(--calm-text-primary);
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-search:hover {
+  border-color: var(--calm-hairline-hover);
+}
+
+/* Generous whitespace grid & flat Calm Graphite cards */
+.cgs-studio-workspace .cgs-studio-grid {
+  padding: 24px 28px 36px;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 14px;
+}
+
+.cgs-studio-workspace .cgs-studio-card-shell {
+  border-radius: 10px;
+  border: 1px solid var(--calm-hairline);
+  background: var(--calm-surface);
+  box-shadow: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.cgs-studio-workspace .cgs-studio-card-shell:hover {
+  transform: none;
+  border-color: var(--calm-hairline-hover);
+  background: var(--calm-surface);
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-studio-card-shell.is-starred {
+  border-color: var(--calm-hairline-hover);
+}
+
+.cgs-studio-workspace .cgs-studio-card {
+  padding: 16px 44px 15px 16px;
+  gap: 8px;
+  border-radius: 10px;
+}
+
+.cgs-studio-workspace .cgs-studio-card-head {
+  gap: 10px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--calm-text-primary);
+}
+
+.cgs-studio-workspace .cgs-studio-card-desc {
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--calm-text-secondary);
+}
+
+.cgs-studio-workspace .cgs-studio-card-footer {
+  padding-top: 6px;
+  border-top: 1px solid var(--calm-hairline);
+}
+
+/* Quiet typographic category label instead of heavy pill chrome */
+.cgs-studio-workspace .cgs-studio-card-footer .cgs-cat-pill {
+  height: auto;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.cgs-studio-workspace .cgs-star-btn {
+  border-radius: 6px;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.cgs-studio-workspace .cgs-star-btn:hover {
+  transform: none;
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+}
+
+.cgs-studio-workspace .cgs-star-btn[aria-pressed='true'] {
+  background: var(--calm-star-active-bg);
+  border-color: transparent;
+  color: var(--calm-star-active-fg);
+}
+
+/* ----------------------------------------------------------------------------
+ * ScaleRail — Calm Graphite Left-Rail Spacing, Hairlines & Ghost Actions
+ * ---------------------------------------------------------------------------- */
+
+.scale-rail .rail-activity-strip {
+  border-right: 1px solid var(--calm-hairline);
+  box-shadow: none;
+}
+
+.scale-rail .rail-activity-bottom {
+  border-top: 1px solid var(--calm-hairline);
+}
+
+.scale-rail .rail-activity-btn {
+  border-radius: 7px;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.scale-rail .rail-activity-btn:hover {
+  background: var(--calm-ghost-hover);
+}
+
+.scale-rail .rail-activity-btn.active,
+.scale-rail .rail-activity-btn[aria-pressed='true'].is-on {
+  background: var(--calm-ghost-active);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.scale-rail .rail-scale-header {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--calm-hairline);
+}
+
+.scale-rail .rail-scale-pills {
+  gap: 4px;
+}
+
+.scale-rail .rail-scale-pill {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.scale-rail .rail-scale-pill:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+}
+
+.scale-rail .rail-scale-pill.active,
+.scale-rail .rail-scale-pill[aria-pressed='true'] {
+  background: var(--calm-ghost-active);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.scale-rail .rail-saved-btn {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.scale-rail .rail-saved-btn:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+}
+
+.scale-rail .rail-saved-btn[aria-pressed='true'] {
+  background: var(--calm-star-active-bg);
+  border-color: transparent;
+  color: var(--calm-star-active-fg);
+}
+
+.scale-rail .rail-active-card {
+  border-radius: 9px;
+  border: 1px solid var(--calm-hairline);
+  background: var(--calm-surface);
+  padding: 12px 13px;
+  box-shadow: none;
+}
+
+.scale-rail .rail-active-card:hover {
+  border-color: var(--calm-hairline-hover);
+}
+
+.scale-rail .rail-quick-shortcuts {
+  border-top: 1px solid var(--calm-hairline);
+  padding: 12px 12px 14px;
+  gap: 8px;
+}
+
+.scale-rail .rail-shortcuts-grid {
+  gap: 4px;
+}
+
+.scale-rail .rail-shortcut-btn {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.scale-rail .rail-shortcut-btn:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+}
+
+.scale-rail .rail-shortcut-btn:active {
+  background: var(--calm-ghost-active);
+  transform: none;
+}
+
+.scale-rail .rail-shortcut-primary {
+  background: var(--calm-ghost-active);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  font-weight: 600;
+}
+
+.scale-rail .rail-shortcut-primary:hover {
+  background: var(--calm-ghost-active);
+  border-color: var(--calm-hairline-hover);
+}
+
+/* ----------------------------------------------------------------------------
+ * LabsHubModal — Calm Graphite Overview & Starter Missions Declutter
+ * ---------------------------------------------------------------------------- */
+
+.labs-hub-window .labs-hub-header {
+  padding: 18px 24px 16px;
+  border-bottom: 1px solid var(--calm-hairline);
+}
+
+.labs-hub-window .labs-hub-close-btn,
+.labs-hub-window .labs-hub-explainer-toggle,
+.labs-hub-window .cgs-starred-filter-pill {
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--calm-text-secondary);
+  box-shadow: none;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.labs-hub-window .labs-hub-close-btn:hover,
+.labs-hub-window .labs-hub-explainer-toggle:hover,
+.labs-hub-window .cgs-starred-filter-pill:hover {
+  background: var(--calm-ghost-hover);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  transform: none;
+}
+
+.labs-hub-window .labs-hub-explainer-toggle[aria-pressed='true'] {
+  background: var(--calm-ghost-active);
+  border-color: transparent;
+  color: var(--calm-text-primary);
+  font-weight: 600;
+}
+
+.labs-hub-window .cgs-starred-filter-pill[aria-pressed='true'] {
+  background: var(--calm-star-active-bg);
+  border-color: transparent;
+  color: var(--calm-star-active-fg);
+}
+
+.labs-hub-window .labs-hub-tabs.cgs-swipe-pills {
+  margin: 0;
+  padding: 10px 24px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--calm-hairline);
+  box-shadow: none;
+}
+
+.labs-hub-window .labs-hub-tabs.cgs-swipe-pills .cgs-swipe-pill-indicator {
+  border-radius: 6px;
+  background: var(--calm-ghost-active);
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.labs-hub-window .labs-hub-body {
+  padding: 20px 24px 28px;
+}
+
+.labs-hub-window .labs-hub-card-shell,
+.labs-hub-window .labs-hub-mission-card {
+  border-radius: 10px;
+  border: 1px solid var(--calm-hairline);
+  background: var(--calm-surface);
+  box-shadow: none;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.labs-hub-window .labs-hub-card-shell:hover,
+.labs-hub-window .labs-hub-mission-card:hover {
+  transform: none;
+  border-color: var(--calm-hairline-hover);
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cgs-studio-workspace .cgs-studio-quick-btn,
+  .cgs-studio-workspace .cgs-studio-card-shell,
+  .cgs-studio-workspace .cgs-starred-filter-pill,
+  .scale-rail .rail-scale-pill,
+  .scale-rail .rail-saved-btn,
+  .scale-rail .rail-shortcut-btn,
+  .labs-hub-window .labs-hub-card-shell,
+  .labs-hub-window .labs-hub-mission-card {
+    transition: none !important;
+  }
+}
