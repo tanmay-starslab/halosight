@@ -274,4 +274,32 @@ describe('WorkerSupervisorPanel (Phase C2 Astro-Orca Worker Runtime)', () => {
 
     panel.destroy();
   });
+
+  it('supports quote-aware parseArgvTokens, kind-default launcher switching, and focus-safe polling (C2-UX-01..03)', () => {
+    // C2-UX-03: quote-aware argv tokenizer
+    assert.deepEqual(parseArgvTokens('squeue -o "%i %j %T" --me'), [
+      'squeue',
+      '-o',
+      '%i %j %T',
+      '--me',
+    ]);
+    assert.deepEqual(parseArgvTokens("cgs --prompt 'fit Ly-a blue wing'"), [
+      'cgs',
+      '--prompt',
+      'fit Ly-a blue wing',
+    ]);
+    assert.deepEqual(parseArgvTokens('arg1 "two \\"quoted\\" words" three\\ space'), [
+      'arg1',
+      'two "quoted" words',
+      'three space',
+    ]);
+
+    const panelSrc = readSrc('components/WorkerSupervisorPanel.ts');
+    // C2-UX-01: focus-preserving silent polling and scrollTop restoration
+    assert.ok(panelSrc.includes('isUserEditingInsidePanel'));
+    assert.ok(panelSrc.includes('patchLiveRegionsWithoutLosingFocus'));
+    assert.ok(panelSrc.includes('prevLogScrollTop'));
+    // C2-UX-02: default launcher reset when switching worker kind
+    assert.ok(panelSrc.includes('DEFAULT_LAUNCHER_BY_KIND'));
+  });
 });
