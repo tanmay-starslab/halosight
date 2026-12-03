@@ -305,6 +305,10 @@ pub struct PackfileStatusResponse {
     pub total_entries: u64,
     pub total_size_bytes: u64,
     pub offline_ready: bool,
+    /// True when `CGS_PACK_DIR` contained more than `MAX_PACK_STATUS_SCAN_ENTRIES`
+    /// directory entries and the scan was capped before inspecting the entire directory.
+    #[serde(default)]
+    pub scan_truncated: bool,
 }
 
 /// Query parameters for `GET /api/packfile/entry`.
@@ -410,6 +414,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     };
 
@@ -422,6 +427,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     };
     if !canonical_dir.is_dir() {
@@ -433,6 +439,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     }
 
@@ -445,13 +452,23 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
             total_entries: 0,
             total_size_bytes: 0,
             offline_ready: false,
+            scan_truncated: false,
         };
     };
 
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut active_files = HashSet::new();
+    let mut scan_truncated = false;
 
-    for dir_entry in read_dir.flatten().take(MAX_PACK_STATUS_SCAN_ENTRIES) {
+    for (idx, dir_entry) in read_dir
+        .flatten()
+        .take(MAX_PACK_STATUS_SCAN_ENTRIES + 1)
+        .enumerate()
+    {
+        if idx >= MAX_PACK_STATUS_SCAN_ENTRIES {
+            scan_truncated = true;
+            break;
+        }
         let os_name = dir_entry.file_name();
         let Some(filename) = os_name.to_str() else {
             continue;
@@ -548,6 +565,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
         total_entries,
         total_size_bytes,
         offline_ready,
+        scan_truncated,
     }
 }
 

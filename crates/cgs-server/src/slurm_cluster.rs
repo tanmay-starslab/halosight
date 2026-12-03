@@ -457,6 +457,10 @@ impl SlurmBackend for SystemSlurmBackend {
 
 const MAX_CONCURRENT_SLURM_MUTATIONS: usize = 4;
 const SLURM_MUTATION_SEMAPHORE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum age (14 days) for a persisted `<job_id>.meta.json` record to authorize
+/// `scancel` across server restarts, preventing stale files from matching reused Slurm IDs.
+const MAX_PERSISTED_TRACKED_JOB_AGE_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+const MAX_META_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone)]
 pub struct SlurmClusterState {
@@ -493,7 +497,7 @@ impl SlurmClusterState {
     }
 
     /// Verify synchronously whether `job_id` was submitted by this HaloSight workspace
-    /// (present in memory or backed by a canonical `<jobs_dir>/<job_id>.meta.json` regular file).
+    /// (present in memory or backed by a canonical, valid, non-stale `<jobs_dir>/<job_id>.meta.json`).
     /// Must be called from a blocking thread when falling back to filesystem inspection.
     pub fn is_tracked_job_sync(&self, job_id: &str) -> bool {
         if self.get_submitted_job(job_id).is_some() {
@@ -506,7 +510,38 @@ impl SlurmClusterState {
         let Ok(meta_canon) = std::fs::canonicalize(&meta_candidate) else {
             return false;
         };
-        meta_canon.starts_with(&jobs_dir_canon) && meta_canon.is_file()
+        if !meta_canon.starts_with(&jobs_dir_canon) || !meta_canon.is_file() {
+            return false;
+        }
+        let Ok(file_meta) = std::fs::metadata(&meta_canon) else {
+            return false;
+        };
+        if file_meta.len() > MAX_META_FILE_BYTES {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(&meta_canon) else {
+            return false;
+        };
+        let Ok(record) = serde_json::from_slice::<SubmittedJobRecord>(&bytes) else {
+            return false;
+        };
+        if record.job_id != job_id
+            || record.job_name.trim().is_empty()
+            || record.toolkit.trim().is_empty()
+            || record.submitted_at_ms == 0
+        {
+            return false;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if now_ms == 0 {
+            return false;
+        }
+        // Reject stale records (which may collide with reused Slurm job IDs) or far-future timestamps.
+        record.submitted_at_ms <= now_ms.saturating_add(60_000)
+            && now_ms.saturating_sub(record.submitted_at_ms) <= MAX_PERSISTED_TRACKED_JOB_AGE_MS
     }
 
     /// Insert a submitted job record with bounded FIFO eviction (`MAX_SUBMITTED_SLURM_JOBS`)

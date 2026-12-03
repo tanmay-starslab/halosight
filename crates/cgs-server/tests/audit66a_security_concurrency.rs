@@ -189,6 +189,68 @@ async fn audit66a_01_slurm_policy_and_tracked_cancel_enforcement() {
     .await;
     assert_eq!(tracked_status, StatusCode::OK);
     assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+
+    // 4. Persisted .meta.json validation: corrupt, mismatched job_id, and stale records are rejected;
+    //    only a valid, recent SubmittedJobRecord authorizes cancellation across restarts.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // 4a. Corrupt JSON -> rejected
+    std::fs::write(jobs_dir.join("700001.meta.json"), b"{not json").unwrap();
+    assert!(!cluster.is_tracked_job_sync("700001"));
+
+    // 4b. Mismatched job_id inside JSON -> rejected
+    let mismatched = SubmittedJobRecord {
+        job_id: "999999".to_string(),
+        job_name: "mismatch".to_string(),
+        toolkit: "yt".to_string(),
+        script_path: jobs_dir.join("m.sbatch"),
+        log_path: jobs_dir.join("m.out"),
+        err_path: jobs_dir.join("m.err"),
+        submitted_at_ms: now_ms,
+    };
+    std::fs::write(
+        jobs_dir.join("700002.meta.json"),
+        serde_json::to_vec(&mismatched).unwrap(),
+    )
+    .unwrap();
+    assert!(!cluster.is_tracked_job_sync("700002"));
+
+    // 4c. Stale (>14 days old) record -> rejected
+    let stale = SubmittedJobRecord {
+        job_id: "700003".to_string(),
+        job_name: "stale".to_string(),
+        toolkit: "yt".to_string(),
+        script_path: jobs_dir.join("s.sbatch"),
+        log_path: jobs_dir.join("s.out"),
+        err_path: jobs_dir.join("s.err"),
+        submitted_at_ms: now_ms.saturating_sub(15 * 24 * 60 * 60 * 1000),
+    };
+    std::fs::write(
+        jobs_dir.join("700003.meta.json"),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+    assert!(!cluster.is_tracked_job_sync("700003"));
+
+    // 4d. Valid, fresh persisted record -> accepted
+    let fresh = SubmittedJobRecord {
+        job_id: "700004".to_string(),
+        job_name: "fresh".to_string(),
+        toolkit: "yt".to_string(),
+        script_path: jobs_dir.join("f.sbatch"),
+        log_path: jobs_dir.join("f.out"),
+        err_path: jobs_dir.join("f.err"),
+        submitted_at_ms: now_ms,
+    };
+    std::fs::write(
+        jobs_dir.join("700004.meta.json"),
+        serde_json::to_vec(&fresh).unwrap(),
+    )
+    .unwrap();
+    assert!(cluster.is_tracked_job_sync("700004"));
 }
 
 /// AUDIT66A-02: All five upstream Python workbench modules enforce state.notebook.execution_policy().
@@ -292,6 +354,10 @@ async fn audit66a_04_packfile_status_redacts_path_and_caps_scan() {
         serde_json::from_str(&body).unwrap();
     assert!(parsed.pack_dir_configured);
     assert!(parsed.pack_dir_exists);
+    assert!(
+        parsed.scan_truncated,
+        "packfile status must report scan_truncated=true when directory entries exceed cap"
+    );
     assert!(
         parsed.file_count <= cgs_server::packfile_api::MAX_PACK_STATUS_SCAN_ENTRIES,
         "packfile status scanned {} entries, exceeding cap {}",
