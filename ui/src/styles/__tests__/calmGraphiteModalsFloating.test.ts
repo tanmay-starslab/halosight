@@ -3,10 +3,14 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
+const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
 const floatingWindowsCss = readFileSync(resolve(process.cwd(), 'src/styles/floating-windows.css'), 'utf8');
 const agentDashboardCss = readFileSync(resolve(process.cwd(), 'src/styles/agent-dashboard.css'), 'utf8');
 const labsHubModalCss = readFileSync(resolve(process.cwd(), 'src/styles/labs-hub-modal.css'), 'utf8');
 const settingsModalCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8');
+
+type Rgb = [number, number, number];
+type Rgba = [number, number, number, number];
 
 function extractRuleBody(css: string, selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -16,17 +20,84 @@ function extractRuleBody(css: string, selector: string): string {
   return match[1];
 }
 
-function parseHexRgb(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '').trim();
-  assert.equal(clean.length, 6, `Expected 6-digit hex color, got "${hex}"`);
+function extractDecl(ruleBody: string, property: string): string {
+  const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const rx = new RegExp(`(?:^|;|\\n)\\s*${escaped}\\s*:\\s*([^;]+);`);
+  const match = ruleBody.match(rx);
+  assert.ok(match, `Expected CSS declaration "${property}" in rule:\n${ruleBody}`);
+  return match[1].trim();
+}
+
+function parseCustomProps(ruleBody: string): Record<string, string> {
+  const props: Record<string, string> = {};
+  const rx = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;]+);/g;
+  let m: RegExpExecArray | null;
+  while ((m = rx.exec(ruleBody)) !== null) {
+    props[m[1]] = m[2].trim();
+  }
+  return props;
+}
+
+function resolveCssValue(raw: string, tokens: Record<string, string>, depth = 0): string {
+  assert.ok(depth < 10, `Circular CSS var() reference while resolving "${raw}"`);
+  const trimmed = raw.trim();
+  const varMatch = trimmed.match(/^var\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*(.+))?\)$/);
+  if (!varMatch) return trimmed;
+  const [, name, fallback] = varMatch;
+  if (tokens[name] !== undefined) {
+    return resolveCssValue(tokens[name], tokens, depth + 1);
+  }
+  assert.ok(fallback !== undefined, `Unresolved CSS variable "${name}" with no fallback`);
+  return resolveCssValue(fallback, tokens, depth + 1);
+}
+
+function parseCssColor(value: string): Rgba {
+  const v = value.trim();
+  if (v.startsWith('#')) {
+    const clean = v.slice(1);
+    if (clean.length === 3) {
+      return [
+        parseInt(clean[0] + clean[0], 16),
+        parseInt(clean[1] + clean[1], 16),
+        parseInt(clean[2] + clean[2], 16),
+        1,
+      ];
+    }
+    assert.equal(clean.length, 6, `Expected 3- or 6-digit hex color, got "${value}"`);
+    return [
+      parseInt(clean.slice(0, 2), 16),
+      parseInt(clean.slice(2, 4), 16),
+      parseInt(clean.slice(4, 6), 16),
+      1,
+    ];
+  }
+  const rgbaMatch = v.match(
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$/,
+  );
+  assert.ok(rgbaMatch, `Expected hex or rgb()/rgba() color, got "${value}"`);
   return [
-    parseInt(clean.slice(0, 2), 16),
-    parseInt(clean.slice(2, 4), 16),
-    parseInt(clean.slice(4, 6), 16),
+    Number(rgbaMatch[1]),
+    Number(rgbaMatch[2]),
+    Number(rgbaMatch[3]),
+    rgbaMatch[4] !== undefined ? Number(rgbaMatch[4]) : 1,
   ];
 }
 
-function relativeLuminance([r, g, b]: [number, number, number]): number {
+function compositeOver(fg: Rgba, bg: Rgb): Rgb {
+  const a = fg[3];
+  return [
+    fg[0] * a + bg[0] * (1 - a),
+    fg[1] * a + bg[1] * (1 - a),
+    fg[2] * a + bg[2] * (1 - a),
+  ];
+}
+
+function resolveColorOver(raw: string, tokens: Record<string, string>, backdrop: Rgb): Rgb {
+  const resolved = resolveCssValue(raw, tokens);
+  return compositeOver(parseCssColor(resolved), backdrop);
+}
+
+function relativeLuminance([r, g, b]: Rgb): number {
   const toLinear = (c: number) => {
     const s = c / 255;
     return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
@@ -34,7 +105,7 @@ function relativeLuminance([r, g, b]: [number, number, number]): number {
   return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
 }
 
-function contrastRatio(c1: [number, number, number], c2: [number, number, number]): number {
+function contrastRatio(c1: Rgb, c2: Rgb): number {
   const l1 = relativeLuminance(c1);
   const l2 = relativeLuminance(c2);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
@@ -161,34 +232,99 @@ describe('Wave-83D calm graphite cohesion for modals and floating windows', () =
     assert.doesNotMatch(labsHubModalCss, /999px/);
   });
 
-  it('maintains WCAG 2.2 AA (>= 4.5:1) contrast for dark and light semantic chips and actions', () => {
-    const pairs: Array<[string, string, string]> = [
-      ['floating accent button', '#ffffff', '#0f4c81'],
-      ['floating native badge (light)', '#065f46', '#e6f6ef'],
-      ['labs rust badge (light)', '#065f46', '#e6f6ef'],
-      ['labs bridge badge (light)', '#0c4a6e', '#e7f2fc'],
-      ['orca completed chip (dark)', '#f0fdf4', '#14532d'],
-      ['orca completed chip (light)', '#14532d', '#dcfce7'],
-      ['orca running chip (dark)', '#eff6ff', '#1e3a8a'],
-      ['orca running chip (light)', '#1e3a8a', '#dbeafe'],
-      ['orca pending chip (dark)', '#fffbeb', '#78350f'],
-      ['orca pending chip (light)', '#78350f', '#fef3c7'],
-      ['orca failed chip (dark)', '#fef2f2', '#7f1d1d'],
-      ['orca failed chip (light)', '#7f1d1d', '#fee2e2'],
-      ['slurm chip (dark)', '#eef2ff', '#312e81'],
-      ['slurm chip (light)', '#312e81', '#e0e7ff'],
-      ['calm graphite dark text on surface-1', '#ececec', '#212121'],
-      ['calm graphite dark muted text on surface-2', '#b4b4b4', '#2a2a2a'],
-      ['calm graphite light text on surface-1', '#111318', '#ffffff'],
-      ['calm graphite light muted text on surface-2', '#475569', '#f4f4f4'],
-    ];
+  it('maintains WCAG 2.2 AA (>= 4.5:1) contrast derived from actual CSS declarations', () => {
+    const darkTokens: Record<string, string> = {
+      ...parseCustomProps(extractRuleBody(studioCss, ":root,\n[data-theme='dark']")),
+      ...parseCustomProps(extractRuleBody(floatingWindowsCss, ":root,\n[data-theme='dark']")),
+    };
+    const lightTokens: Record<string, string> = {
+      ...darkTokens,
+      ...parseCustomProps(extractRuleBody(studioCss, "[data-theme='light']")),
+      ...parseCustomProps(extractRuleBody(floatingWindowsCss, "[data-theme='light']")),
+    };
 
-    for (const [label, fg, bg] of pairs) {
-      const ratio = contrastRatio(parseHexRgb(fg), parseHexRgb(bg));
+    const darkCanvas = resolveColorOver('var(--bg-canvas)', darkTokens, [0, 0, 0]);
+    const lightCanvas = resolveColorOver('var(--bg-canvas)', lightTokens, [255, 255, 255]);
+    const darkSurface1 = resolveColorOver('var(--bg-surface-1)', darkTokens, darkCanvas);
+    const darkSurface2 = resolveColorOver('var(--bg-surface-2)', darkTokens, darkCanvas);
+    const lightSurface1 = resolveColorOver('var(--bg-surface-1)', lightTokens, lightCanvas);
+    const lightSurface2 = resolveColorOver('var(--bg-surface-2)', lightTokens, lightCanvas);
+
+    const checkRuleContrast = (
+      label: string,
+      css: string,
+      selector: string,
+      tokens: Record<string, string>,
+      backdrop: Rgb,
+    ) => {
+      const body = extractRuleBody(css, selector);
+      const bg = resolveColorOver(extractDecl(body, 'background'), tokens, backdrop);
+      const fg = resolveColorOver(extractDecl(body, 'color'), tokens, bg);
+      const ratio = contrastRatio(fg, bg);
       assert.ok(
         ratio >= 4.5,
-        `Expected WCAG 2.2 AA (>= 4.5:1) for ${label} (${fg} on ${bg}), got ${ratio.toFixed(2)}:1`,
+        `Expected WCAG 2.2 AA (>= 4.5:1) for ${label} (${selector}), got ${ratio.toFixed(2)}:1`,
       );
+    };
+
+    // Theme surface & text tokens from studio.css
+    const tokenPairs: Array<[string, string, Rgb, Record<string, string>]> = [
+      ['dark --text-primary on --bg-surface-1', 'var(--text-primary)', darkSurface1, darkTokens],
+      ['dark --text-secondary on --bg-surface-2', 'var(--text-secondary)', darkSurface2, darkTokens],
+      ['light --text-primary on --bg-surface-1', 'var(--text-primary)', lightSurface1, lightTokens],
+      ['light --text-secondary on --bg-surface-2', 'var(--text-secondary)', lightSurface2, lightTokens],
+    ];
+    for (const [label, fgToken, surfaceBg, tokens] of tokenPairs) {
+      const fg = resolveColorOver(fgToken, tokens, surfaceBg);
+      const ratio = contrastRatio(fg, surfaceBg);
+      assert.ok(ratio >= 4.5, `Expected WCAG 2.2 AA (>= 4.5:1) for ${label}, got ${ratio.toFixed(2)}:1`);
     }
+
+    // Floating windows accent button & provenance chips
+    for (const [theme, tokens, backdrop] of [
+      ['dark', darkTokens, darkSurface1],
+      ['light', lightTokens, lightSurface1],
+    ] as const) {
+      const accentBg = resolveColorOver('var(--fw-accent-bg)', tokens, backdrop);
+      const accentFg = resolveColorOver('var(--fw-accent-fg)', tokens, accentBg);
+      const ratio = contrastRatio(accentFg, accentBg);
+      assert.ok(ratio >= 4.5, `Expected >= 4.5:1 for floating accent (${theme}), got ${ratio.toFixed(2)}:1`);
+    }
+    checkRuleContrast('floating native badge (dark)', floatingWindowsCss, '.cgs-fw-provenance-pill.is-native', darkTokens, darkSurface1);
+    checkRuleContrast('floating native badge (light)', floatingWindowsCss, "[data-theme='light'] .cgs-fw-provenance-pill.is-native", lightTokens, lightSurface1);
+    checkRuleContrast('floating preview badge (dark)', floatingWindowsCss, '.cgs-fw-provenance-pill.is-preview', darkTokens, darkSurface1);
+    checkRuleContrast('floating preview badge (light)', floatingWindowsCss, "[data-theme='light'] .cgs-fw-provenance-pill.is-preview", lightTokens, lightSurface1);
+
+    // Labs Hub badges
+    checkRuleContrast('labs rust badge (dark)', labsHubModalCss, '.labs-hub-toolkit-badge.is-rust', darkTokens, darkSurface2);
+    checkRuleContrast('labs rust badge (light)', labsHubModalCss, "[data-theme='light'] .labs-hub-toolkit-badge.is-rust", lightTokens, lightSurface1);
+    checkRuleContrast('labs bridge badge (dark)', labsHubModalCss, '.labs-hub-toolkit-badge.is-bridge', darkTokens, darkSurface2);
+    checkRuleContrast('labs bridge badge (light)', labsHubModalCss, "[data-theme='light'] .labs-hub-toolkit-badge.is-bridge", lightTokens, lightSurface1);
+
+    // Agent Dashboard chips (Orca, Cluster, Terminal Workbench, Worker Supervisor)
+    checkRuleContrast('orca completed chip (dark)', agentDashboardCss, '.astro-orca-pill.is-completed', darkTokens, darkSurface2);
+    checkRuleContrast('orca completed chip (light)', agentDashboardCss, "[data-theme='light'] .astro-orca-pill.is-completed", lightTokens, lightSurface2);
+    checkRuleContrast('orca running chip (dark)', agentDashboardCss, '.astro-orca-pill.is-running,\n.astro-orca-pill.is-ready', darkTokens, darkSurface2);
+    checkRuleContrast('orca running chip (light)', agentDashboardCss, "[data-theme='light'] .astro-orca-pill.is-running,\n[data-theme='light'] .astro-orca-pill.is-ready", lightTokens, lightSurface2);
+    checkRuleContrast('orca pending chip (dark)', agentDashboardCss, '.astro-orca-pill.is-pending_approval,\n.astro-orca-pill.is-waiting_approval', darkTokens, darkSurface2);
+    checkRuleContrast('orca pending chip (light)', agentDashboardCss, "[data-theme='light'] .astro-orca-pill.is-pending_approval,\n[data-theme='light'] .astro-orca-pill.is-waiting_approval", lightTokens, lightSurface2);
+    checkRuleContrast('orca failed chip (dark)', agentDashboardCss, '.astro-orca-pill.is-failed,\n.astro-orca-pill.is-rejected', darkTokens, darkSurface2);
+    checkRuleContrast('orca failed chip (light)', agentDashboardCss, "[data-theme='light'] .astro-orca-pill.is-failed,\n[data-theme='light'] .astro-orca-pill.is-rejected", lightTokens, lightSurface2);
+    checkRuleContrast('slurm chip (dark)', agentDashboardCss, '.astro-orca-target-badge.is-slurm,\n.cluster-wb-pill.is-slurm', darkTokens, darkSurface2);
+    checkRuleContrast('slurm chip (light)', agentDashboardCss, "[data-theme='light'] .astro-orca-target-badge.is-slurm,\n[data-theme='light'] .cluster-wb-pill.is-slurm", lightTokens, lightSurface2);
+    checkRuleContrast('cluster online chip (dark)', agentDashboardCss, '.cluster-wb-pill.is-online', darkTokens, darkSurface2);
+    checkRuleContrast('cluster online chip (light)', agentDashboardCss, "[data-theme='light'] .cluster-wb-pill.is-online", lightTokens, lightSurface2);
+    checkRuleContrast('cluster offline chip (dark)', agentDashboardCss, '.cluster-wb-pill.is-offline', darkTokens, darkSurface2);
+    checkRuleContrast('cluster offline chip (light)', agentDashboardCss, "[data-theme='light'] .cluster-wb-pill.is-offline", lightTokens, lightSurface2);
+    checkRuleContrast('tw enabled chip (dark)', agentDashboardCss, '.tw-status-pill.is-enabled', darkTokens, darkSurface1);
+    checkRuleContrast('tw enabled chip (light)', agentDashboardCss, "[data-theme='light'] .tw-status-pill.is-enabled", lightTokens, lightSurface1);
+    checkRuleContrast('tw disabled chip (dark)', agentDashboardCss, '.tw-status-pill.is-disabled', darkTokens, darkSurface1);
+    checkRuleContrast('tw disabled chip (light)', agentDashboardCss, "[data-theme='light'] .tw-status-pill.is-disabled", lightTokens, lightSurface1);
+
+    // Settings Modal chips
+    checkRuleContrast('settings status on chip (dark)', settingsModalCss, '.settings-status-pill.is-on', darkTokens, darkSurface2);
+    checkRuleContrast('settings status on chip (light)', settingsModalCss, "[data-theme='light'] .settings-status-pill.is-on", lightTokens, lightSurface1);
+    checkRuleContrast('settings backend native chip (dark)', settingsModalCss, '.settings-backend-badge.is-native', darkTokens, darkSurface2);
+    checkRuleContrast('settings backend native chip (light)', settingsModalCss, "[data-theme='light'] .settings-backend-badge.is-native", lightTokens, lightSurface2);
   });
 });
