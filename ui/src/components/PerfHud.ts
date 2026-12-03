@@ -127,23 +127,23 @@ export class PerfHud {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="perf-hud-item perf-hud-fps mono" data-slot="perf-fps" title="Frames per second">60 FPS</div>
+      <div class="perf-hud-item perf-hud-fps mono" data-slot="perf-fps" data-tooltip="Frames per second">60 FPS</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
-      <div class="perf-hud-item mono" data-slot="perf-framems" title="Rolling frame time (ms)">16.7 ms</div>
+      <div class="perf-hud-item mono" data-slot="perf-framems" data-tooltip="Rolling frame time (ms)">16.7 ms</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
-      <div class="perf-hud-item perf-hud-renderer mono" data-slot="perf-renderer" title="Active WebGL2 Renderer">WebGL2</div>
+      <div class="perf-hud-item perf-hud-renderer mono" data-slot="perf-renderer" data-tooltip="Active WebGL2 Renderer">WebGL2</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
-      <div class="perf-hud-item mono" data-slot="perf-ray" title="Sightline ray-casting latency">Ray —</div>
+      <div class="perf-hud-item mono" data-slot="perf-ray" data-tooltip="Sightline ray-casting latency">Ray —</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
-      <div class="perf-hud-item mono" data-slot="perf-vox" title="Volume voxelization latency">Vox —</div>
+      <div class="perf-hud-item mono" data-slot="perf-vox" data-tooltip="Volume voxelization latency">Vox —</div>
       <span class="perf-hud-sep" aria-hidden="true"></span>
-      <div class="perf-hud-item mono" data-slot="perf-mem" title="Embedded Rust server RSS memory">Mem —</div>
+      <div class="perf-hud-item mono" data-slot="perf-mem" data-tooltip="Embedded Rust server RSS memory">Mem —</div>
       <button
         type="button"
         class="perf-hud-close"
         data-action="close-perf-hud"
         aria-label="Hide GPU/FPS Performance HUD"
-        title="Hide Performance HUD"
+        data-tooltip="Hide Performance HUD"
       >&times;</button>
     `;
 
@@ -322,7 +322,7 @@ export class PerfHud {
 
     const fullRenderer = this.rawRenderer || 'WebGL2';
     this.rendererEl.textContent = trimRendererString(fullRenderer);
-    this.rendererEl.title = `WebGL2 Renderer: ${fullRenderer}`;
+    this.rendererEl.setAttribute('data-tooltip', `WebGL2 Renderer: ${fullRenderer}`);
 
     this.rayEl.textContent =
       Number.isFinite(this.rayLatencyMs) && this.rayLatencyMs > 0

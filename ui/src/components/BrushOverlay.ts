@@ -691,26 +691,26 @@ export class SubsetPillTray {
         <div class="cgs-subset-tray-group">
           <span class="cgs-subset-label-tag">Brush</span>
           <div class="cgs-subset-seg" role="group" aria-label="Brush selection tool">
-            <button type="button" class="cgs-subset-seg-btn active" data-brush-tool="pointer" aria-pressed="true" title="Pointer mode (hover and click sightlines)">Pointer</button>
-            <button type="button" class="cgs-subset-seg-btn" data-brush-tool="box" aria-pressed="false" title="Drag rectangular Box brush on Phase or Radial plot">Box</button>
-            <button type="button" class="cgs-subset-seg-btn" data-brush-tool="lasso" aria-pressed="false" title="Draw freehand Polygon Lasso on Phase or Radial plot">Lasso</button>
+            <button type="button" class="cgs-subset-seg-btn active" data-brush-tool="pointer" aria-pressed="true" data-tooltip="Pointer mode (hover and click sightlines)">Pointer</button>
+            <button type="button" class="cgs-subset-seg-btn" data-brush-tool="box" aria-pressed="false" data-tooltip="Drag rectangular Box brush on Phase or Radial plot">Box</button>
+            <button type="button" class="cgs-subset-seg-btn" data-brush-tool="lasso" aria-pressed="false" data-tooltip="Draw freehand Polygon Lasso on Phase or Radial plot">Lasso</button>
           </div>
           <div class="cgs-subset-seg" role="group" aria-label="Subset boolean combine operator">
-            <button type="button" class="cgs-subset-seg-btn active" data-combine-mode="new" aria-pressed="true" title="Replace with new subset">New</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="union" aria-pressed="false" aria-label="Union with active subsets" title="Union with active subsets (A ∪ B)">∪</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="intersect" aria-pressed="false" aria-label="Intersect with active subsets" title="Intersect with active subsets (A ∩ B)">∩</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="subtract" aria-pressed="false" aria-label="Subtract from active subsets" title="Subtract from active subsets (A − B)">−</button>
-            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="invert" aria-pressed="false" aria-label="Invert active selection" title="Invert active selection (¬S)">¬</button>
+            <button type="button" class="cgs-subset-seg-btn active" data-combine-mode="new" aria-pressed="true" data-tooltip="Replace with new subset">New</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="union" aria-pressed="false" aria-label="Union with active subsets" data-tooltip="Union with active subsets (A ∪ B)">∪</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="intersect" aria-pressed="false" aria-label="Intersect with active subsets" data-tooltip="Intersect with active subsets (A ∩ B)">∩</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="subtract" aria-pressed="false" aria-label="Subtract from active subsets" data-tooltip="Subtract from active subsets (A − B)">−</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="invert" aria-pressed="false" aria-label="Invert active selection" data-tooltip="Invert active selection (¬S)">¬</button>
           </div>
         </div>
         <div class="cgs-subset-tray-group">
           <div class="cgs-subset-seg" role="group" aria-label="3D viewport linked highlight mode">
-            <button type="button" class="cgs-subset-seg-btn active" data-3d-mode="dim" aria-pressed="true" title="Highlight brushed gas cells in 3D and dim unselected gas">3D Dim</button>
-            <button type="button" class="cgs-subset-seg-btn" data-3d-mode="isolate" aria-pressed="false" title="Isolate brushed gas cells in 3D viewport">Isolate</button>
-            <button type="button" class="cgs-subset-seg-btn" data-3d-mode="off" aria-pressed="false" title="Disable 3D subset overlay">Off</button>
+            <button type="button" class="cgs-subset-seg-btn active" data-3d-mode="dim" aria-pressed="true" data-tooltip="Highlight brushed gas cells in 3D and dim unselected gas">3D Dim</button>
+            <button type="button" class="cgs-subset-seg-btn" data-3d-mode="isolate" aria-pressed="false" data-tooltip="Isolate brushed gas cells in 3D viewport">Isolate</button>
+            <button type="button" class="cgs-subset-seg-btn" data-3d-mode="off" aria-pressed="false" data-tooltip="Disable 3D subset overlay">Off</button>
           </div>
-          <button type="button" class="cgs-subset-mini-btn" data-subset-export disabled title="Export brushed subset cells as CSV">Export CSV</button>
-          <button type="button" class="cgs-subset-mini-btn" data-subset-clear disabled title="Clear all brushed subsets (Esc)">Clear</button>
+          <button type="button" class="cgs-subset-mini-btn" data-subset-export disabled data-tooltip="Export brushed subset cells as CSV">Export CSV</button>
+          <button type="button" class="cgs-subset-mini-btn" data-subset-clear disabled data-tooltip="Clear all brushed subsets (Esc)">Clear</button>
         </div>
       </div>
       <div class="cgs-subset-chips-row" data-slot="subset-chips-row" hidden></div>
@@ -816,10 +816,10 @@ export class SubsetPillTray {
         return `
           <span class="cgs-subset-chip${sub.enabled ? '' : ' is-disabled'}" data-subset-chip="${safeId}">
             <span class="cgs-subset-chip-swatch" style="background:${safeColor};"></span>
-            ${opSym ? `<button type="button" class="cgs-subset-chip-op" data-chip-op="${safeId}" title="Click to cycle boolean operator (∪ / ∩ / − / ¬)">${escapeHtml(opSym)}</button>` : ''}
-            <button type="button" class="cgs-subset-chip-name" data-chip-toggle="${safeId}" title="Click to toggle subset visibility">${safeName}</button>
+            ${opSym ? `<button type="button" class="cgs-subset-chip-op" data-chip-op="${safeId}" data-tooltip="Click to cycle boolean operator (∪ / ∩ / − / ¬)">${escapeHtml(opSym)}</button>` : ''}
+            <button type="button" class="cgs-subset-chip-name" data-chip-toggle="${safeId}" data-tooltip="Click to toggle subset visibility">${safeName}</button>
             <span class="cgs-subset-chip-kpi mono">${escapeHtml(kpi)}</span>
-            <button type="button" class="cgs-subset-chip-del" data-chip-del="${safeId}" aria-label="Remove ${safeName}" title="Remove subset">×</button>
+            <button type="button" class="cgs-subset-chip-del" data-chip-del="${safeId}" aria-label="Remove ${safeName}" data-tooltip="Remove subset">×</button>
           </span>
         `;
       })

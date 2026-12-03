@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 const H_PLANCK_CGS: f64 = 6.626_070_15e-27; // erg s
 const K_BOLTZ_CGS: f64 = 1.380_649e-16; // erg K^-1
 const C_LIGHT_CGS: f64 = 2.997_924_58e10; // cm s^-1
+const C_LIGHT_CGS_CUBED: f64 = C_LIGHT_CGS * C_LIGHT_CGS * C_LIGHT_CGS;
+const PI_4: f64 =
+    std::f64::consts::PI * std::f64::consts::PI * std::f64::consts::PI * std::f64::consts::PI;
+const EINSTEIN_A_PREFACTOR: f64 = 64.0 * PI_4 / (3.0 * H_PLANCK_CGS * C_LIGHT_CGS_CUBED);
 const H_OVER_K: f64 = H_PLANCK_CGS / K_BOLTZ_CGS; // s K
 const DEBYE_TO_CGS: f64 = 1.0e-18; // statC cm
 const KM_S_TO_CM_S: f64 = 1.0e5;
@@ -420,8 +424,34 @@ pub fn einstein_a_linear_rotor(molecule: RadexMolecule, j_upper: usize) -> f64 {
     let nu_hz = transition_freq_ghz(molecule, j_upper) * 1.0e9;
     let mu_cgs = dipole_debye * DEBYE_TO_CGS;
     let jf = j_upper as f64;
-    let prefactor = 64.0 * std::f64::consts::PI.powi(4) / (3.0 * H_PLANCK_CGS * C_LIGHT_CGS.powi(3));
-    prefactor * nu_hz.powi(3) * mu_cgs * mu_cgs * (jf / (2.0 * jf + 1.0))
+    EINSTEIN_A_PREFACTOR * (nu_hz * nu_hz * nu_hz) * (mu_cgs * mu_cgs) * (jf / (2.0 * jf + 1.0))
+}
+
+#[inline]
+fn downward_collision_t_scale(t_kin_k: f64, temp_exp: f64) -> f64 {
+    let t_norm = t_kin_k.clamp(5.0, 2000.0) * 0.01;
+    if (temp_exp - 0.25).abs() < 1.0e-12 {
+        t_norm.sqrt().sqrt()
+    } else {
+        t_norm.powf(temp_exp)
+    }
+}
+
+#[inline]
+fn downward_collision_dj_factor(molecule: RadexMolecule, delta_j: usize) -> f64 {
+    match (molecule, delta_j) {
+        (RadexMolecule::Co, 1) => 1.0,
+        (RadexMolecule::Co, 2) => 1.35,
+        (RadexMolecule::Co, _) => 1.4 * (-0.52 * ((delta_j - 1) as f64)).exp(),
+        (_, 1) => 1.0,
+        (_, 2) => 0.65,
+        (_, _) => 0.75 * (-0.60 * ((delta_j - 1) as f64)).exp(),
+    }
+}
+
+#[inline]
+fn downward_collision_j_factor(u: usize) -> f64 {
+    ((2.0 * (u as f64) + 1.0) * (1.0 / 3.0)).powf(0.18).min(2.2)
 }
 
 /// Analytic LAMDA-calibrated downward collisional rate approximation K_{u -> l}(T_kin)
@@ -429,25 +459,18 @@ pub fn einstein_a_linear_rotor(molecule: RadexMolecule, j_upper: usize) -> f64 {
 /// LAMDA tables are used when running the exported `radex.inp` / `run_despotic.py` decks).
 ///
 /// Upward rates are computed from exact detailed balance so LTE is guaranteed at high n_H2.
+#[cfg(test)]
 fn downward_collision_rate(molecule: RadexMolecule, u: usize, l: usize, t_kin_k: f64) -> f64 {
     if u <= l {
         return 0.0;
     }
     let (_, _, _, k10_100k, temp_exp) = molecule.spec_params();
-    let dj = (u - l) as f64;
-    let t_scale = (t_kin_k.clamp(5.0, 2000.0) / 100.0).powf(temp_exp);
+    let t_scale = downward_collision_t_scale(t_kin_k, temp_exp);
     // Exponential drop-off with |Delta J| calibrated to LAMDA H2 collision tables.
     // For homonuclear/near-symmetric CO, Delta J = 2 is slightly enhanced relative to Delta J = 1.
-    let dj_factor = match (molecule, u - l) {
-        (RadexMolecule::Co, 1) => 1.0,
-        (RadexMolecule::Co, 2) => 1.35,
-        (RadexMolecule::Co, _) => 1.4 * (-0.52 * (dj - 1.0)).exp(),
-        (_, 1) => 1.0,
-        (_, 2) => 0.65,
-        (_, _) => 0.75 * (-0.60 * (dj - 1.0)).exp(),
-    };
+    let dj_factor = downward_collision_dj_factor(molecule, u - l);
     // Mild statistical scaling with J_upper (Yang+10 / Dumouchel+10 trend).
-    let j_factor = ((2.0 * (u as f64) + 1.0) / 3.0).powf(0.18).min(2.2);
+    let j_factor = downward_collision_j_factor(u);
     k10_100k * t_scale * dj_factor * j_factor
 }
 
@@ -542,15 +565,71 @@ fn planck_j_nu_k(nu_hz: f64, temp_k: f64) -> f64 {
     }
 }
 
-use crate::math_util::solve_linear_system;
+/// In-place Gaussian elimination with partial pivoting on a flat row-major `n x n` matrix.
+/// Zero heap allocations per call.
+fn solve_linear_system_flat_in_place(n: usize, a: &mut [f64], b: &mut [f64], out: &mut [f64]) -> bool {
+    if n == 0 || a.len() != n * n || b.len() != n || out.len() != n {
+        return false;
+    }
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut pivot_val = a[col * n + col].abs();
+        for row in (col + 1)..n {
+            let v = a[row * n + col].abs();
+            if v > pivot_val {
+                pivot_val = v;
+                pivot_row = row;
+            }
+        }
+        if !pivot_val.is_finite() || pivot_val < 1.0e-30 {
+            return false;
+        }
+        if pivot_row != col {
+            let row_a = col * n;
+            let row_b = pivot_row * n;
+            for k in col..n {
+                a.swap(row_a + k, row_b + k);
+            }
+            b.swap(col, pivot_row);
+        }
+        let inv_pivot = 1.0 / a[col * n + col];
+        let pivot_base = col * n;
+        for row in (col + 1)..n {
+            let row_base = row * n;
+            let factor = a[row_base + col] * inv_pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            a[row_base + col] = 0.0;
+            for k in (col + 1)..n {
+                a[row_base + k] -= factor * a[pivot_base + k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+
+    for i in (0..n).rev() {
+        let row_base = i * n;
+        let mut sum = b[i];
+        for j in (i + 1)..n {
+            sum -= a[row_base + j] * out[j];
+        }
+        let diag = a[row_base + i];
+        if !diag.is_finite() || diag.abs() < 1.0e-30 {
+            return false;
+        }
+        out[i] = sum / diag;
+    }
+    true
+}
 
 /// Compute Boltzmann equilibrium populations at temperature T (used as fallback/init).
 fn boltzmann_populations(energies_k: &[f64], weights: &[f64], temp_k: f64) -> Vec<f64> {
-    let t = temp_k.max(2.725);
+    let inv_t = 1.0 / temp_k.max(2.725);
     let mut pops = Vec::with_capacity(energies_k.len());
     let mut z_part = 0.0;
     for (&e_k, &g) in energies_k.iter().zip(weights.iter()) {
-        let p = g * (-e_k / t).clamp(-500.0, 0.0).exp();
+        let p = g * (-e_k * inv_t).clamp(-500.0, 0.0).exp();
         pops.push(p);
         z_part += p;
     }
@@ -588,22 +667,67 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
     let dv_cms = req.line_width_kms * KM_S_TO_CM_S;
 
     // Precompute collisional rate matrix C_{i -> j} = n_H2 * K_{i -> j}(T_kin)
-    // using exact detailed balance for upward rates.
-    let mut coll = vec![vec![0.0; n_levels]; n_levels];
+    // using exact detailed balance for upward rates, plus base equilibrium matrix and
+    // downward rate sums for n_crit (hoisted out of both the fixed-point and output loops).
+    let (_, _, _, k10_100k, temp_exp) = mol.spec_params();
+    let k10_t_scale = k10_100k * downward_collision_t_scale(req.t_kin_k, temp_exp);
+    let inv_t_kin = 1.0 / req.t_kin_k;
+    let mut dj_factors = vec![0.0_f64; n_levels];
+    for (dj, slot) in dj_factors.iter_mut().enumerate().skip(1) {
+        *slot = downward_collision_dj_factor(mol, dj);
+    }
+
+    let mut coll_base = vec![0.0_f64; n_levels * n_levels];
+    let mut k_down_sums = vec![0.0_f64; n_levels];
     for u in 1..n_levels {
+        let u_scale = k10_t_scale * downward_collision_j_factor(u);
+        let mut k_sum = 0.0;
         for l in 0..u {
-            let k_down = downward_collision_rate(mol, u, l, req.t_kin_k);
+            let k_down = u_scale * dj_factors[u - l];
+            k_sum += k_down;
             let de_k = (energies_k[u] - energies_k[l]).max(0.0);
-            let k_up = k_down * (weights[u] / weights[l]) * (-de_k / req.t_kin_k).clamp(-500.0, 0.0).exp();
-            coll[u][l] = n_h2 * k_down;
-            coll[l][u] = n_h2 * k_up;
+            let k_up =
+                k_down * (weights[u] / weights[l]) * (-de_k * inv_t_kin).clamp(-500.0, 0.0).exp();
+            let c_ul = n_h2 * k_down;
+            let c_lu = n_h2 * k_up;
+            // Collisional contribution to statistical equilibrium matrix M:
+            // mat[j][i] += coll[i][j]; mat[i][i] -= coll[i][j]
+            coll_base[l * n_levels + u] += c_ul;
+            coll_base[u * n_levels + u] -= c_ul;
+            coll_base[u * n_levels + l] += c_lu;
+            coll_base[l * n_levels + l] -= c_lu;
         }
+        k_down_sums[u] = k_sum;
+    }
+
+    // Hoist loop-invariant radiative and optical-depth coefficients outside fixed-point loop.
+    let n_mol_over_gauss_dv = n_mol / (GAUSS_PROFILE_FACTOR * dv_cms);
+    let c3_over_8pi = C_LIGHT_CGS_CUBED / (8.0 * std::f64::consts::PI);
+    let mut g_ratios = Vec::with_capacity(j_max);
+    let mut r_down_base = Vec::with_capacity(j_max);
+    let mut r_up_base = Vec::with_capacity(j_max);
+    let mut tau_coeffs = Vec::with_capacity(j_max);
+    for idx in 0..j_max {
+        let u = idx + 1;
+        let l = idx;
+        let g_rat = weights[u] / weights[l];
+        let nu_hz = freqs_ghz[idx] * 1.0e9;
+        let nu3 = nu_hz * nu_hz * nu_hz;
+        g_ratios.push(g_rat);
+        r_down_base.push(a_ul[idx] * (1.0 + n_bg[idx]));
+        r_up_base.push(a_ul[idx] * g_rat * n_bg[idx]);
+        tau_coeffs.push((c3_over_8pi / nu3) * a_ul[idx] * n_mol_over_gauss_dv);
     }
 
     // Initialize from optically-thin Boltzmann guess between T_bg and T_kin.
     let mut pops = boltzmann_populations(&energies_k, &weights, req.t_bg_k.max(0.5 * req.t_kin_k));
     let mut taus = vec![0.0; j_max];
     let mut betas = vec![1.0; j_max];
+
+    // Reusable scratch buffers for zero-allocation fixed-point iterations.
+    let mut mat_buf = vec![0.0_f64; n_levels * n_levels];
+    let mut rhs_buf = vec![0.0_f64; n_levels];
+    let mut x_new = vec![0.0_f64; n_levels];
 
     let mut converged = false;
     let mut iterations = 0usize;
@@ -612,64 +736,62 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
     for iter in 0..MAX_EQ_ITERATIONS {
         iterations = iter + 1;
 
-        // Build statistical equilibrium matrix M x = b
-        // Row i (for i = 0..n_levels-1): sum_{k != i} R_{k -> i} x_k - (sum_{k != i} R_{i -> k}) x_i = 0
-        let mut mat = vec![vec![0.0; n_levels]; n_levels];
-        let mut rhs = vec![0.0; n_levels];
-
-        for i in 0..n_levels {
-            for j in 0..n_levels {
-                if i == j {
-                    continue;
-                }
-                mat[j][i] += coll[i][j];
-                mat[i][i] -= coll[i][j];
-            }
-        }
+        // Start from precomputed collisional equilibrium matrix M x = b
+        mat_buf.copy_from_slice(&coll_base);
+        rhs_buf.fill(0.0);
 
         // Add radiative dipole transitions (Delta J = +-1) weighted by escape probability beta(tau).
         for idx in 0..j_max {
             let u = idx + 1;
             let l = idx;
             let beta = betas[idx];
-            let r_down = beta * a_ul[idx] * (1.0 + n_bg[idx]);
-            let r_up = beta * a_ul[idx] * (weights[u] / weights[l]) * n_bg[idx];
+            let r_down = beta * r_down_base[idx];
+            let r_up = beta * r_up_base[idx];
 
-            mat[l][u] += r_down;
-            mat[u][u] -= r_down;
+            mat_buf[l * n_levels + u] += r_down;
+            mat_buf[u * n_levels + u] -= r_down;
 
-            mat[u][l] += r_up;
-            mat[l][l] -= r_up;
+            mat_buf[u * n_levels + l] += r_up;
+            mat_buf[l * n_levels + l] -= r_up;
         }
 
         // Replace row 0 with probability conservation: sum_j x_j = 1.0
-        mat[0].fill(1.0);
-        rhs[0] = 1.0;
+        mat_buf[..n_levels].fill(1.0);
+        rhs_buf[0] = 1.0;
 
-        let solved = solve_linear_system(mat, rhs)
-            .unwrap_or_else(|| boltzmann_populations(&energies_k, &weights, req.t_kin_k));
+        if !solve_linear_system_flat_in_place(n_levels, &mut mat_buf, &mut rhs_buf, &mut x_new) {
+            let fallback = boltzmann_populations(&energies_k, &weights, req.t_kin_k);
+            x_new.copy_from_slice(&fallback);
+        }
 
         // Clamp tiny numerical negatives and renormalize so sum(x) == 1 exactly.
-        let mut x_new: Vec<f64> = solved.into_iter().map(|v| v.max(1.0e-30)).collect();
-        let sum_new: f64 = x_new.iter().sum();
+        let mut sum_new = 0.0;
+        for v in &mut x_new {
+            *v = v.max(1.0e-30);
+            sum_new += *v;
+        }
         if sum_new > 0.0 {
+            let inv_sum = 1.0 / sum_new;
             for v in &mut x_new {
-                *v /= sum_new;
+                *v *= inv_sum;
             }
         }
 
         // Under-relaxation for stable convergence at high optical depth (tau >> 1).
         let omega = if iter == 0 { 1.0 } else { 0.55 };
+        let one_minus_omega = 1.0 - omega;
         let mut max_dp = 0.0_f64;
+        let mut renorm = 0.0_f64;
         for i in 0..n_levels {
-            let next_p = (1.0 - omega) * pops[i] + omega * x_new[i];
+            let next_p = one_minus_omega * pops[i] + omega * x_new[i];
             max_dp = max_dp.max((next_p - pops[i]).abs());
             pops[i] = next_p;
+            renorm += next_p;
         }
-        let renorm: f64 = pops.iter().sum();
         if renorm > 0.0 {
+            let inv_renorm = 1.0 / renorm;
             for p in &mut pops {
-                *p /= renorm;
+                *p *= inv_renorm;
             }
         }
 
@@ -678,11 +800,7 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
         for idx in 0..j_max {
             let u = idx + 1;
             let l = idx;
-            let nu_hz = freqs_ghz[idx] * 1.0e9;
-            let coeff = (C_LIGHT_CGS.powi(3) / (8.0 * std::f64::consts::PI * nu_hz.powi(3)))
-                * a_ul[idx]
-                * (n_mol / (GAUSS_PROFILE_FACTOR * dv_cms));
-            let tau_new = (coeff * (pops[l] * (weights[u] / weights[l]) - pops[u])).clamp(-5.0, 1.0e6);
+            let tau_new = (tau_coeffs[idx] * (pops[l] * g_ratios[idx] - pops[u])).clamp(-5.0, 1.0e6);
             max_dtau = max_dtau.max((tau_new - taus[idx]).abs() / (1.0 + taus[idx].abs()));
             taus[idx] = tau_new;
             betas[idx] = escape_probability(req.geometry, tau_new);
@@ -701,6 +819,9 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
     let mut peak_sled_j = 1usize;
     let mut peak_sled_flux = -1.0_f64;
     let mut peak_t_r = f64::NEG_INFINITY;
+    let w_prefactor = GAUSS_PROFILE_FACTOR * req.line_width_kms;
+    let flux_prefactor =
+        (2.0 * std::f64::consts::PI * K_BOLTZ_CGS / C_LIGHT_CGS_CUBED) * GAUSS_PROFILE_FACTOR * dv_cms;
 
     for idx in 0..j_max {
         let u = idx + 1;
@@ -721,28 +842,22 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
         let j_bg = planck_j_nu_k(nu_hz, req.t_bg_k);
         let one_minus_e = -(-tau).clamp(-50.0, 50.0).exp_m1();
         let t_r_k = (j_ex - j_bg) * one_minus_e;
-        let w_k_kms = GAUSS_PROFILE_FACTOR * t_r_k * req.line_width_kms;
+        let w_k_kms = w_prefactor * t_r_k;
 
         // Surface flux in erg s^-1 cm^-2 (van der Tak+07 Eq. 25):
         // F = (2 pi k_B nu^3 / c^3) * 1.0645 * dv_cms * T_R
-        let surface_flux_cgs = (2.0 * std::f64::consts::PI * K_BOLTZ_CGS * nu_hz.powi(3)
-            / C_LIGHT_CGS.powi(3))
-            * GAUSS_PROFILE_FACTOR
-            * dv_cms
-            * t_r_k;
+        let surface_flux_cgs = flux_prefactor * (nu_hz * nu_hz * nu_hz) * t_r_k;
 
         // DESPOTIC Eq. 4 net radiative cooling rate per molecule (erg s^-1 mol^-1):
         let cooling_rate = H_PLANCK_CGS
             * nu_hz
             * a_ul[idx]
             * beta
-            * (pop_u * (1.0 + n_bg[idx]) - pop_l * (weights[u] / weights[l]) * n_bg[idx]);
+            * (pop_u * (1.0 + n_bg[idx]) - pop_l * g_ratios[idx] * n_bg[idx]);
         total_cooling += cooling_rate;
 
         // Critical density n_crit = A_ul / sum_{k < u} K_{u -> k}(T_kin)
-        let k_down_sum: f64 = (0..u)
-            .map(|k| downward_collision_rate(mol, u, k, req.t_kin_k))
-            .sum();
+        let k_down_sum = k_down_sums[u];
         let n_crit_cm3 = if k_down_sum > 0.0 {
             a_ul[idx] / k_down_sum
         } else {
@@ -1266,5 +1381,99 @@ mod tests {
                 && res.provenance_note.contains("run_despotic.py"),
             "Provenance note must point to exported decks for exact LAMDA runs"
         );
+    }
+
+    #[test]
+    fn wave97b_radex_golden_parity() {
+        // 1. Einstein A and downward collisional rate parity vs naive powf / powi formulas
+        for mol in [
+            RadexMolecule::Co,
+            RadexMolecule::Hcn,
+            RadexMolecule::HcoPlus,
+            RadexMolecule::Cs,
+        ] {
+            let (_, _, dipole_debye, k10_100k, temp_exp) = mol.spec_params();
+            for j_up in 1..=mol.j_max() {
+                let fast_a = einstein_a_linear_rotor(mol, j_up);
+                let nu_hz = transition_freq_ghz(mol, j_up) * 1.0e9;
+                let mu_cgs = dipole_debye * DEBYE_TO_CGS;
+                let jf = j_up as f64;
+                let ref_a = (64.0 * std::f64::consts::PI.powi(4)
+                    / (3.0 * H_PLANCK_CGS * C_LIGHT_CGS.powi(3)))
+                    * nu_hz.powi(3)
+                    * mu_cgs
+                    * mu_cgs
+                    * (jf / (2.0 * jf + 1.0));
+                assert!(
+                    (fast_a - ref_a).abs() / ref_a.abs().max(1e-30) <= 1.0e-12,
+                    "Einstein A mismatch for {mol:?} J={j_up}"
+                );
+
+                for &t_kin in &[15.0_f64, 85.0, 300.0] {
+                    let mut sum_ref = 0.0;
+                    for l in 0..j_up {
+                        let fast_k = downward_collision_rate(mol, j_up, l, t_kin);
+                        let dj = (j_up - l) as f64;
+                        let dj_fac = match (mol, j_up - l) {
+                            (RadexMolecule::Co, 1) => 1.0,
+                            (RadexMolecule::Co, 2) => 1.35,
+                            (RadexMolecule::Co, _) => 1.4 * (-0.52 * (dj - 1.0)).exp(),
+                            (_, 1) => 1.0,
+                            (_, 2) => 0.65,
+                            (_, _) => 0.75 * (-0.60 * (dj - 1.0)).exp(),
+                        };
+                        let ref_k = k10_100k
+                            * (t_kin.clamp(5.0, 2000.0) / 100.0).powf(temp_exp)
+                            * dj_fac
+                            * ((2.0 * (j_up as f64) + 1.0) / 3.0).powf(0.18).min(2.2);
+                        assert!(
+                            (fast_k - ref_k).abs() / ref_k.abs().max(1e-30) <= 1.0e-12,
+                            "k_down mismatch for {mol:?} ({j_up}->{l}) at T={t_kin}"
+                        );
+                        sum_ref += ref_k;
+                    }
+                    assert!(sum_ref > 0.0);
+                }
+            }
+        }
+
+        // 2. Flat in-place linear solver parity vs math_util::solve_linear_system
+        let mat_2d = vec![
+            vec![1.0, 1.0, 1.0, 1.0],
+            vec![0.4, -1.2, 0.5, 0.1],
+            vec![0.2, 0.7, -1.5, 0.3],
+            vec![0.1, 0.2, 0.8, -1.1],
+        ];
+        let rhs_1d = vec![1.0, 0.0, 0.0, 0.0];
+        let ref_sol = crate::math_util::solve_linear_system(mat_2d.clone(), rhs_1d.clone())
+            .expect("reference solver must succeed");
+        let mut flat: Vec<f64> = mat_2d.into_iter().flatten().collect();
+        let mut rhs = rhs_1d;
+        let mut out = vec![0.0_f64; 4];
+        assert!(solve_linear_system_flat_in_place(4, &mut flat, &mut rhs, &mut out));
+        for i in 0..4 {
+            assert!(
+                (out[i] - ref_sol[i]).abs() / ref_sol[i].abs().max(1e-12) <= 1.0e-12,
+                "flat solver mismatch at {i}: {} vs {}",
+                out[i],
+                ref_sol[i]
+            );
+        }
+
+        // 3. Full run_radex_studio n_crit parity against direct sum
+        let req = RadexRunRequest::from_preset("starburst_ulirg");
+        let res = run_radex_studio(&req);
+        assert!(res.summary.converged);
+        for tr in &res.transitions {
+            let k_sum: f64 = (0..tr.j_upper)
+                .map(|l| downward_collision_rate(req.molecule, tr.j_upper, l, req.t_kin_k))
+                .sum();
+            let ref_ncrit = tr.einstein_a_s_inv / k_sum;
+            assert!(
+                (tr.n_crit_cm3 - ref_ncrit).abs() / ref_ncrit.abs().max(1e-30) <= 1.0e-12,
+                "n_crit mismatch for {}",
+                tr.label
+            );
+        }
     }
 }

@@ -593,11 +593,14 @@
       opacity: 1;
     }
     .obs-ion-row.is-out {
-      opacity: 0.66;
+      opacity: 1;
+      border-style: dashed;
+      color: var(--text-muted);
     }
     .obs-ion-row.is-out:hover,
     .obs-ion-row.is-out.is-selected {
       opacity: 1;
+      border-style: solid;
     }
     .obs-ion-row-top {
       display: flex;

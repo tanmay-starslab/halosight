@@ -598,10 +598,12 @@ fn test_salsa_voigt_optical_depth_profile_and_integral_conservation_all_regimes(
         }
         let int_tau_cms = trap_sum * dv_kms * 1.0e5;
         let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8);
-        // Account for finite Lorentzian wing truncation outside [-v_span, +v_span]:
-        // \int_{|u|>u_max} H(a, u) du / \sqrt(pi) ~= (2 a / (sqrt(pi) * u_max)) / sqrt(pi) = 2 a / (pi * u_max)
-        let u_max = (c.v_span_kms - c.v0_kms.abs()) / b_kms;
-        let tail_frac = 2.0 * a_ref / (PI * u_max);
+        // Account for finite Lorentzian wing truncation outside [-v_span, +v_span] for off-center v0:
+        // \int_{-\infty}^{-u_lo} H(a, u) du / sqrt(pi) + \int_{u_hi}^{+\infty} H(a, u) du / sqrt(pi)
+        // ~= (a / pi) * (1 / u_lo + 1 / u_hi)
+        let u_lo = (c.v_span_kms + c.v0_kms) / b_kms;
+        let u_hi = (c.v_span_kms - c.v0_kms) / b_kms;
+        let tail_frac = (a_ref / PI) * (1.0 / u_lo + 1.0 / u_hi);
         let int_rel_err = ((int_tau_cms / (1.0 - tail_frac)) - expected_int_cms).abs() / expected_int_cms;
         assert!(
             int_rel_err < 5.0e-3,
@@ -939,4 +941,65 @@ fn test_multiregime_demo_snapshots_end_to_end_raycast_and_spectra() {
             dx_051
         );
     }
+}
+
+#[test]
+fn test_wave95c_asymmetric_off_center_voigt_tail_fraction() {
+    // A61A-09: For an off-center damped Voigt profile at v0 != 0 inside [-v_span, +v_span],
+    // the truncated Lorentzian wing integral is (a / pi) * (1 / u_lo + 1 / u_hi), NOT 2*a/(pi*u_min).
+    let ion = IonId::FeXVII;
+    let spec = ion.spec();
+    let log_n = 16.0;
+    let temp_k = 1.0e6;
+    let b_turb = 10.0;
+    let v_span = 600.0;
+    let v0_kms = 420.0; // Strongly off-center: u_hi = 180/b, u_lo = 1020/b (5.7:1 wing asymmetry)
+    let num_pixels = 8001;
+
+    let b_kms = analytic_doppler_b_kms(temp_k, spec.mass_amu, b_turb);
+    let a_ref = spec.gamma_s * (spec.lambda_a * 1.0e-8) / (4.0 * PI * b_kms * 1.0e5);
+    let n_cm2 = 10.0_f64.powf(log_n);
+
+    let sample = single_component_sample(ion, n_cm2, temp_k, v0_kms);
+    let cfg = SynthesisConfig {
+        v_min_kms: -v_span,
+        v_max_kms: v_span,
+        num_pixels,
+        b_turb_kms: b_turb,
+        resolving_power: None,
+        lsf: None,
+        resolving_power_euv: None,
+        resolving_power_xray: None,
+        snr: None,
+        noise_seed: 7,
+        run_voigt_fit: false,
+    };
+    let sp = synthesize_ion_spectrum(ion, &[sample], &cfg);
+    let dv_kms = (2.0 * v_span) / ((num_pixels - 1) as f64);
+    let n_pix = sp.tau.len();
+    let mut trap_sum = 0.5 * (sp.tau[0] + sp.tau[n_pix - 1]);
+    for &t in &sp.tau[1..n_pix - 1] {
+        trap_sum += t;
+    }
+    let int_tau_cms = trap_sum * dv_kms * 1.0e5;
+    let expected_int_cms = E2_OVER_MEC_CGS * n_cm2 * spec.f_osc * (spec.lambda_a * 1.0e-8);
+
+    let u_lo = (v_span + v0_kms) / b_kms;
+    let u_hi = (v_span - v0_kms) / b_kms;
+    let exact_tail = (a_ref / PI) * (1.0 / u_lo + 1.0 / u_hi);
+    let old_sym_tail = 2.0 * a_ref / (PI * u_hi);
+
+    let err_exact =
+        ((int_tau_cms / (1.0 - exact_tail)) - expected_int_cms).abs() / expected_int_cms;
+    let err_old =
+        ((int_tau_cms / (1.0 - old_sym_tail)) - expected_int_cms).abs() / expected_int_cms;
+
+    assert!(
+        err_exact < 1.0e-4,
+        "Exact asymmetric two-sided tail fraction should recover integrated tau within 1e-4, got {err_exact:e}"
+    );
+    assert!(
+        err_exact < 0.2 * err_old,
+        "Asymmetric tail correction ({err_exact:e}) must be >5x more accurate than old symmetric bound ({err_old:e})"
+    );
 }
