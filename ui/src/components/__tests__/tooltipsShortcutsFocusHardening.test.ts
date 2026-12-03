@@ -116,17 +116,17 @@ describe('Wave 56B: Tooltips, shortcuts, and focus-visible hardening', () => {
   });
 
   it('preserves :focus-visible outlines on ProjectBundleModal inputs and textareas', () => {
-    const pbSrc = uiSrc('components/ProjectBundleModal.ts');
+    const pbCss = uiSrc('styles/project-bundle-modal.css');
     assert.ok(
-      pbSrc.includes('.pb-input:focus:not(:focus-visible),\n    .pb-textarea:focus:not(:focus-visible)'),
+      pbCss.includes('.pb-input:focus:not(:focus-visible),\n.pb-textarea:focus:not(:focus-visible)'),
       'ProjectBundleModal must scope outline: none to :focus:not(:focus-visible)',
     );
     assert.ok(
-      pbSrc.includes('.pb-input:focus-visible,\n    .pb-textarea:focus-visible'),
+      pbCss.includes('.pb-input:focus-visible,\n.pb-textarea:focus-visible'),
       'ProjectBundleModal must define :focus-visible ring for inputs and textareas',
     );
     assert.ok(
-      pbSrc.includes('outline: 2px solid var(--focus-ring);'),
+      pbCss.includes('outline: 2px solid var(--focus-ring);'),
       'ProjectBundleModal :focus-visible must restore 2px var(--focus-ring)',
     );
   });

@@ -9,6 +9,10 @@ const ionZoomModalCss = readFileSync(resolve(process.cwd(), 'src/styles/ion-zoom
 const exportModalCss = readFileSync(resolve(process.cwd(), 'src/styles/export-modal.css'), 'utf8');
 const askChatDrawerCss = readFileSync(resolve(process.cwd(), 'src/styles/ask-chat-drawer.css'), 'utf8');
 const labsHubModalCss = readFileSync(resolve(process.cwd(), 'src/styles/labs-hub-modal.css'), 'utf8');
+const projectBundleModalCss = readFileSync(resolve(process.cwd(), 'src/styles/project-bundle-modal.css'), 'utf8');
+const commandPaletteCss = readFileSync(resolve(process.cwd(), 'src/styles/command-palette.css'), 'utf8');
+const perfProfilerModalCss = readFileSync(resolve(process.cwd(), 'src/styles/perf-profiler-modal.css'), 'utf8');
+const helpModalCss = readFileSync(resolve(process.cwd(), 'src/styles/help-modal.css'), 'utf8');
 const allModalCss = [
   studioCss,
   readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
@@ -22,6 +26,10 @@ const allModalCss = [
   exportModalCss,
   askChatDrawerCss,
   labsHubModalCss,
+  projectBundleModalCss,
+  commandPaletteCss,
+  perfProfilerModalCss,
+  helpModalCss,
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -169,7 +177,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     }
 
     assert.match(extractRuleBody(allModalCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
-    assert.match(extractRuleBody(studioCss, '.palette-backdrop'), /z-index:\s*var\(--z-palette\);/);
+    assert.match(extractRuleBody(allModalCss, '.palette-backdrop'), /z-index:\s*var\(--z-palette\);/);
     const commandPaletteTs = readFileSync(
       resolve(process.cwd(), 'src/components/CommandPalette.ts'),
       'utf8',
@@ -767,6 +775,46 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     // Shared eager SpectraPane classes must remain in studio.css
     assert.ok(studioCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner to remain in studio.css');
     assert.ok(studioCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap to remain in studio.css');
+  });
+
+  it('keeps Wave-82B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/ProjectBundleModal.ts', '../styles/project-bundle-modal.css', projectBundleModalCss, '.pb-card'],
+      ['src/components/CommandPalette.ts', '../styles/command-palette.css', commandPaletteCss, '.palette-card'],
+      ['src/components/PerfProfilerModal.ts', '../styles/perf-profiler-modal.css', perfProfilerModalCss, '.pp-card'],
+      ['src/components/HelpModal.ts', '../styles/help-modal.css', helpModalCss, '.help-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Global modal scrollability rule must retain :not(.palette-backdrop) in studio.css
+    assert.ok(
+      studioCss.includes('.modal-backdrop:not(.palette-backdrop)'),
+      'Expected global .modal-backdrop:not(.palette-backdrop) rule to remain in studio.css',
+    );
   });
 
   it('extracts lazy-loaded modal stylesheets out of studio.css and imports them directly in their lazy modals', () => {
