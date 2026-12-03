@@ -488,13 +488,7 @@ async fn invoke_rt_worker(
     })?;
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(payload) = stdin_json {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload).await;
-            let _ = stdin.shutdown().await;
-        }
-    }
-
+    let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -509,7 +503,14 @@ async fn invoke_rt_worker(
     })?;
 
     let run_fut = async {
-        let (out_res, err_res, status_res) = tokio::join!(
+        let write_fut = async {
+            if let (Some(payload), Some(mut stdin)) = (stdin_json, stdin_pipe) {
+                let _ = stdin.write_all(payload).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, out_res, err_res, status_res) = tokio::join!(
+            write_fut,
             read_bounded(stdout_pipe, MAX_WORKER_STDOUT_BYTES),
             read_bounded(stderr_pipe, MAX_WORKER_STDERR_BYTES),
             child.wait()
@@ -641,8 +642,18 @@ fn read_confined_input_file(raw_path: &str, cache_dir: &Path) -> Result<String, 
 
 /// `GET /api/upstream-rt/status`
 pub async fn upstream_rt_status_handler(
+    State(state): State<AppState>,
     Query(query): Query<StatusQuery>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     if !query.refresh {
         let guard = status_cache().lock().await;
         if let Some((ts, cached)) = guard.as_ref() {
@@ -673,8 +684,18 @@ pub async fn upstream_rt_status_handler(
 
 /// `POST /api/upstream-rt/generate-deck`
 pub async fn upstream_rt_generate_deck_handler(
+    State(state): State<AppState>,
     Json(req): Json<GenerateDeckRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     let validated = match validate_deck_params(&req) {
         Ok(v) => v,
         Err(msg) => {
@@ -717,6 +738,15 @@ pub async fn upstream_rt_run_handler(
     State(state): State<AppState>,
     Json(mut req): Json<RunRtRequest>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
     req.params.engine = req.engine.clone();
     let validated_params = match validate_deck_params(&req.params) {
         Ok(v) => v,
