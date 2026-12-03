@@ -683,8 +683,9 @@ fn build_sersic_stamp(
     let mut stamp = vec![0.0; STAMP_SIZE * STAMP_SIZE];
     let mut total = 0.0;
     let inv_q = 1.0 / q;
-    let inv_r_eff = 1.0 / r_eff_conv;
-    let inv_n = 1.0 / sersic_n;
+    let inv_r_eff2 = 1.0 / (r_eff_conv * r_eff_conv);
+    let half_inv_n = 0.5 / sersic_n;
+    let is_exp_disk = (sersic_n - 1.0).abs() < 1.0e-12;
     let core_soft = 0.15 * psf_sigma * psf_sigma;
     for iy in 0..STAMP_SIZE {
         let dy = (iy as f64 - half) * pixel_scale_arcsec;
@@ -695,16 +696,22 @@ fn build_sersic_stamp(
             let dx = (ix as f64 - half) * pixel_scale_arcsec;
             let xr = dx * cos_t + dy_sin;
             let yr = (-dx * sin_t + dy_cos) * inv_q;
-            let r = (xr * xr + yr * yr + core_soft).sqrt();
-            let val = (-b_n * ((r * inv_r_eff).powf(inv_n) - 1.0)).exp();
+            let r2_norm = (xr * xr + yr * yr + core_soft) * inv_r_eff2;
+            let r_pow = if is_exp_disk {
+                r2_norm.sqrt()
+            } else {
+                r2_norm.powf(half_inv_n)
+            };
+            let val = (-b_n * (r_pow - 1.0)).exp();
             let v = if val.is_finite() { val } else { 0.0 };
             stamp[row_off + ix] = v;
             total += v;
         }
     }
     if total > 0.0 {
+        let inv_total = 1.0 / total;
         for v in &mut stamp {
-            *v /= total;
+            *v *= inv_total;
         }
     }
     stamp
@@ -806,25 +813,32 @@ fn build_continuum_basis(spec: &GrismSpec, wave_um: &[f64]) -> [Vec<f64>; 2] {
 }
 
 /// Fill the 3 emission-line template basis vectors (`[oii, hbeta+oiii, halpha+sii]`) in-place
-/// at trial redshift `z`, restricting each Gaussian evaluation to its active wavelength window.
-fn fill_emission_basis_at_z(
+/// at trial redshift `z`, stepping `erf_approx` across adjacent bin edges (halving `erf`/`exp` calls)
+/// and returning each slot's inclusive active index range `[lo, hi]`.
+fn fill_emission_basis_at_z_ranges(
     spec: &GrismSpec,
     wave_um: &[f64],
     dw_um: f64,
     z: f64,
     morph_broadening_um: f64,
     line_basis: &mut [Vec<f64>; 3],
-) {
+    prev_ranges: [Option<(usize, usize)>; 3],
+) -> [Option<(usize, usize)>; 3] {
     let n_wave = wave_um.len();
-    for arr in line_basis.iter_mut() {
-        arr.fill(0.0);
+    for (slot, arr) in line_basis.iter_mut().enumerate() {
+        if let Some((lo, hi)) = prev_ranges[slot] {
+            arr[lo..=hi.min(n_wave.saturating_sub(1))].fill(0.0);
+        }
     }
+    let mut ranges: [Option<(usize, usize)>; 3] = [None; 3];
     if n_wave == 0 {
-        return;
+        return ranges;
     }
     let w_start = wave_um[0];
     let inv_dw = 1.0 / dw_um;
     let half_dw = 0.5 * dw_um;
+    let dw_ang = (dw_um * 1e4).max(1e-6);
+    let scale_unit = 50.0 / dw_ang;
     let morph2 = morph_broadening_um * morph_broadening_um;
 
     let mut add_gauss = |slot: usize, rest_um: f64, rel_amp: f64| {
@@ -841,9 +855,32 @@ fn fill_emission_basis_at_z(
         if iw_lo > iw_hi || iw_lo >= n_wave {
             return;
         }
+        let inv_s2 = 1.0 / (std::f64::consts::SQRT_2 * sigma_um);
+        let amp_scale = rel_amp * scale_unit;
         let arr = &mut line_basis[slot];
+        let mut prev_erf = erf_approx((wave_um[iw_lo] - half_dw - obs_um) * inv_s2);
+        let mut first_active = usize::MAX;
+        let mut last_active = 0usize;
         for iw in iw_lo..=iw_hi {
-            arr[iw] += bin_integrated_gaussian_flam_1e19(wave_um[iw], dw_um, obs_um, sigma_um, rel_amp);
+            let w = wave_um[iw];
+            let erf_hi = erf_approx((w + half_dw - obs_um) * inv_s2);
+            if (w - obs_um).abs() <= span {
+                let diff = erf_hi - prev_erf;
+                if diff > 0.0 {
+                    arr[iw] += amp_scale * diff;
+                    if first_active == usize::MAX {
+                        first_active = iw;
+                    }
+                    last_active = iw;
+                }
+            }
+            prev_erf = erf_hi;
+        }
+        if first_active != usize::MAX {
+            ranges[slot] = Some(match ranges[slot] {
+                Some((old_lo, old_hi)) => (old_lo.min(first_active), old_hi.max(last_active)),
+                None => (first_active, last_active),
+            });
         }
     };
 
@@ -853,37 +890,40 @@ fn fill_emission_basis_at_z(
     add_gauss(1, REST_OIII_5007_UM, 1.0);
     add_gauss(2, REST_HA_UM, 1.0);
     add_gauss(2, REST_SII_UM, 0.14);
+    ranges
 }
 
-/// Solve a small non-negative weighted least squares problem (`n_basis <= 5`) on the stack
-/// to machine precision using exact active-set Lawson-Hanson NNLS (zero heap allocations).
-fn solve_nnls_small_fixed(
-    basis: &[&[f64]],
-    y: &[f64],
-    inv_var: &[f64],
-) -> ([f64; 5], f64) {
-    let n_basis = basis.len().min(5);
-    let mut ata = [[0.0_f64; 5]; 5];
-    let mut aty = [0.0_f64; 5];
+/// Fill the 3 emission-line template basis vectors (`[oii, hbeta+oiii, halpha+sii]`) in-place
+/// at trial redshift `z`, restricting each Gaussian evaluation to its active wavelength window.
+#[cfg(test)]
+fn fill_emission_basis_at_z(
+    spec: &GrismSpec,
+    wave_um: &[f64],
+    dw_um: f64,
+    z: f64,
+    morph_broadening_um: f64,
+    line_basis: &mut [Vec<f64>; 3],
+) {
+    let n_wave = wave_um.len();
+    let full = if n_wave > 0 {
+        [Some((0, n_wave - 1)); 3]
+    } else {
+        [None; 3]
+    };
+    let _ = fill_emission_basis_at_z_ranges(
+        spec,
+        wave_um,
+        dw_um,
+        z,
+        morph_broadening_um,
+        line_basis,
+        full,
+    );
+}
 
-    for iw in 0..y.len() {
-        let w = inv_var[iw];
-        if w <= 0.0 {
-            continue;
-        }
-        let wy = w * y[iw];
-        for a in 0..n_basis {
-            let ba = basis[a][iw];
-            if ba == 0.0 {
-                continue;
-            }
-            let w_ba = w * ba;
-            aty[a] += ba * wy;
-            for b in a..n_basis {
-                ata[a][b] += w_ba * basis[b][iw];
-            }
-        }
-    }
+/// Active-set Lawson-Hanson NNLS solver on pre-assembled symmetric normal equations `ata * x = aty`
+/// (`n_basis <= 5`, zero heap allocations).
+fn solve_nnls_gram(mut ata: [[f64; 5]; 5], aty: [f64; 5], n_basis: usize) -> [f64; 5] {
     let mut max_diag = 0.0_f64;
     let mut max_aty = 0.0_f64;
     for a in 0..n_basis {
@@ -1030,6 +1070,39 @@ fn solve_nnls_small_fixed(
             }
         }
     }
+    coeffs
+}
+
+/// Solve a small non-negative weighted least squares problem (`n_basis <= 5`) on the stack
+/// to machine precision using exact active-set Lawson-Hanson NNLS (zero heap allocations).
+fn solve_nnls_small_fixed(
+    basis: &[&[f64]],
+    y: &[f64],
+    inv_var: &[f64],
+) -> ([f64; 5], f64) {
+    let n_basis = basis.len().min(5);
+    let mut ata = [[0.0_f64; 5]; 5];
+    let mut aty = [0.0_f64; 5];
+
+    for iw in 0..y.len() {
+        let w = inv_var[iw];
+        if w <= 0.0 {
+            continue;
+        }
+        let wy = w * y[iw];
+        for a in 0..n_basis {
+            let ba = basis[a][iw];
+            if ba == 0.0 {
+                continue;
+            }
+            let w_ba = w * ba;
+            aty[a] += ba * wy;
+            for b in a..n_basis {
+                ata[a][b] += w_ba * basis[b][iw];
+            }
+        }
+    }
+    let coeffs = solve_nnls_gram(ata, aty, n_basis);
 
     let mut chi2 = 0.0;
     for iw in 0..y.len() {
@@ -1049,10 +1122,10 @@ fn solve_nnls_small_fixed(
 }
 
 /// Measure morphological half-light radius `R_e` (arcsec) and concentration `C = R_80 / R_20`
-/// from a 2D postage stamp via single-pass curve-of-growth.
+/// from a 2D postage stamp via zero-allocation stack-sorted curve-of-growth on `r^2`.
 fn measure_stamp_morphology(stamp: &[f64], pixel_scale_arcsec: f64) -> (f64, f64) {
     let half = (STAMP_SIZE as f64 - 1.0) * 0.5;
-    let mut radial_pairs: Vec<(f64, f64)> = Vec::with_capacity(STAMP_SIZE * STAMP_SIZE);
+    let mut radial_pairs = [(0.0_f64, 0.0_f64); STAMP_SIZE * STAMP_SIZE];
     let mut total_pos = 0.0;
     for iy in 0..STAMP_SIZE {
         let dy = (iy as f64 - half) * pixel_scale_arcsec;
@@ -1060,9 +1133,9 @@ fn measure_stamp_morphology(stamp: &[f64], pixel_scale_arcsec: f64) -> (f64, f64
         let row_off = iy * STAMP_SIZE;
         for ix in 0..STAMP_SIZE {
             let dx = (ix as f64 - half) * pixel_scale_arcsec;
-            let r = (dx * dx + dy2).sqrt();
+            let r2 = dx * dx + dy2;
             let val = stamp[row_off + ix].max(0.0);
-            radial_pairs.push((r, val));
+            radial_pairs[row_off + ix] = (r2, val);
             total_pos += val;
         }
     }
@@ -1078,16 +1151,16 @@ fn measure_stamp_morphology(stamp: &[f64], pixel_scale_arcsec: f64) -> (f64, f64
     let t80 = 0.80 * total_pos;
     let (mut r20, mut r50, mut r80) = (None, None, None);
     let mut cum = 0.0;
-    for &(r, val) in &radial_pairs {
+    for &(r2, val) in &radial_pairs {
         cum += val;
         if r20.is_none() && cum >= t20 {
-            r20 = Some(r.max(min_r));
+            r20 = Some(r2.sqrt().max(min_r));
         }
         if r50.is_none() && cum >= t50 {
-            r50 = Some(r.max(min_r));
+            r50 = Some(r2.sqrt().max(min_r));
         }
         if r80.is_none() && cum >= t80 {
-            r80 = Some(r.max(min_r));
+            r80 = Some(r2.sqrt().max(min_r));
             break;
         }
     }
@@ -1318,10 +1391,35 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     }
 
     // 3. Joint Multi-PA 2D Redshift Fit p(z)
-    // Precompute redshift-invariant continuum basis once and reuse emission-line scratch buffers
+    // Precompute redshift-invariant continuum basis and 2x2 Gram block once across the z scan
     let cont_basis = build_continuum_basis(&spec, &wave_um);
     let cont_slices: [&[f64]; 2] = [&cont_basis[0], &cont_basis[1]];
     let (_, chi2_continuum_only) = solve_nnls_small_fixed(&cont_slices, &flux_1d, &inv_var_1d);
+
+    let mut wy_1d = vec![0.0_f64; n_wave];
+    let mut w_b0 = vec![0.0_f64; n_wave];
+    let mut w_b1 = vec![0.0_f64; n_wave];
+    let mut ata_cont = [[0.0_f64; 5]; 5];
+    let mut aty_cont = [0.0_f64; 5];
+    for iw in 0..n_wave {
+        let w = inv_var_1d[iw];
+        if w <= 0.0 {
+            continue;
+        }
+        let wy = w * flux_1d[iw];
+        let b0 = cont_basis[0][iw];
+        let b1 = cont_basis[1][iw];
+        let wb0 = w * b0;
+        let wb1 = w * b1;
+        wy_1d[iw] = wy;
+        w_b0[iw] = wb0;
+        w_b1[iw] = wb1;
+        aty_cont[0] += b0 * wy;
+        aty_cont[1] += b1 * wy;
+        ata_cont[0][0] += wb0 * b0;
+        ata_cont[0][1] += wb0 * b1;
+        ata_cont[1][1] += wb1 * b1;
+    }
 
     let dw_um = if n_wave >= 2 {
         (wave_um[1] - wave_um[0]).abs().max(1e-6)
@@ -1336,26 +1434,94 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let mut best_coeffs = [0.0_f64; 5];
     let mut scratch_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
     let mut best_lines = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
+    let mut prev_ranges: [Option<(usize, usize)>; 3] = [None; 3];
 
     for iz in 0..req.n_z_grid {
         let u = iz as f64 / (req.n_z_grid - 1) as f64;
         let z_trial = req.z_min + u * (req.z_max - req.z_min);
-        fill_emission_basis_at_z(
+        let active_ranges = fill_emission_basis_at_z_ranges(
             &spec,
             &wave_um,
             dw_um,
             z_trial,
             morph_broadening_um,
             &mut scratch_lines,
+            prev_ranges,
         );
-        let basis_slices: [&[f64]; 5] = [
-            &cont_basis[0],
-            &cont_basis[1],
-            &scratch_lines[0],
-            &scratch_lines[1],
-            &scratch_lines[2],
-        ];
-        let (coeffs, chi2) = solve_nnls_small_fixed(&basis_slices, &flux_1d, &inv_var_1d);
+        prev_ranges = active_ranges;
+
+        // Assemble sparse upper-triangular Gram entries only over active emission-line windows
+        let mut ata = ata_cont;
+        let mut aty = aty_cont;
+        for s in 0..3 {
+            let Some((lo, hi)) = active_ranges[s] else {
+                continue;
+            };
+            let a = s + 2;
+            let ls = &scratch_lines[s];
+            let mut aty_a = 0.0;
+            let mut g0a = 0.0;
+            let mut g1a = 0.0;
+            let mut gaa = 0.0;
+            for iw in lo..=hi {
+                let w = inv_var_1d[iw];
+                let ba = ls[iw];
+                if w <= 0.0 || ba == 0.0 {
+                    continue;
+                }
+                aty_a += ba * wy_1d[iw];
+                g0a += w_b0[iw] * ba;
+                g1a += w_b1[iw] * ba;
+                gaa += w * ba * ba;
+            }
+            aty[a] = aty_a;
+            ata[0][a] = g0a;
+            ata[1][a] = g1a;
+            ata[a][a] = gaa;
+
+            for t in (s + 1)..3 {
+                let Some((t_lo, t_hi)) = active_ranges[t] else {
+                    continue;
+                };
+                let ov_lo = lo.max(t_lo);
+                let ov_hi = hi.min(t_hi);
+                if ov_lo <= ov_hi {
+                    let lt = &scratch_lines[t];
+                    let mut gab = 0.0;
+                    for iw in ov_lo..=ov_hi {
+                        let w = inv_var_1d[iw];
+                        if w > 0.0 {
+                            gab += w * ls[iw] * lt[iw];
+                        }
+                    }
+                    ata[a][t + 2] = gab;
+                }
+            }
+        }
+
+        let coeffs = solve_nnls_gram(ata, aty, 5);
+        let mut chi2_acc = 0.0;
+        let c0 = coeffs[0];
+        let c1 = coeffs[1];
+        let c2 = coeffs[2];
+        let c3 = coeffs[3];
+        let c4 = coeffs[4];
+        let b0 = &cont_basis[0];
+        let b1 = &cont_basis[1];
+        let l0 = &scratch_lines[0];
+        let l1 = &scratch_lines[1];
+        let l2 = &scratch_lines[2];
+        for iw in 0..n_wave {
+            let w = inv_var_1d[iw];
+            if w <= 0.0 {
+                continue;
+            }
+            let pred = c0 * b0[iw] + c1 * b1[iw] + c2 * l0[iw] + c3 * l1[iw] + c4 * l2[iw];
+            let diff = flux_1d[iw] - pred;
+            chi2_acc += w * diff * diff;
+        }
+        let chi2 = sanitize_finite(chi2_acc);
+
         if chi2 < best_chi2 {
             best_chi2 = chi2;
             best_idx = iz;
@@ -2031,5 +2197,81 @@ mod tests {
             coeffs[1]
         );
         assert!(chi2 < 1e-18, "exact fit chi2 should be ~0, got {chi2}");
+    }
+
+    #[test]
+    fn wave106a_grizli_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        // 1. Sersic stamp & stack-sorted r^2 morphology parity vs direct sqrt reference
+        for &(sersic_n, pa_deg) in &[(1.0_f64, 0.0_f64), (1.2, 35.0), (2.5, 90.0)] {
+            let stamp = build_sersic_stamp(0.24, sersic_n, 0.68, pa_deg, 0.065, 0.066);
+            let half = (STAMP_SIZE as f64 - 1.0) * 0.5;
+            let theta = pa_deg.to_radians();
+            let b_n = (2.0 * sersic_n - 1.0 / 3.0 + 4.0 / (405.0 * sersic_n)).max(0.2);
+            let psf_sigma = (0.066_f64 / 2.35482).max(0.02);
+            let r_eff_conv = (0.24_f64 * 0.24 + psf_sigma * psf_sigma).sqrt();
+            let mut ref_stamp = vec![0.0; STAMP_SIZE * STAMP_SIZE];
+            let mut tot = 0.0;
+            for iy in 0..STAMP_SIZE {
+                let dy = (iy as f64 - half) * 0.065;
+                for ix in 0..STAMP_SIZE {
+                    let dx = (ix as f64 - half) * 0.065;
+                    let xr = dx * theta.cos() + dy * theta.sin();
+                    let yr = (-dx * theta.sin() + dy * theta.cos()) / 0.68;
+                    let r = (xr * xr + yr * yr + 0.15 * psf_sigma * psf_sigma).sqrt();
+                    let v = (-b_n * ((r / r_eff_conv).powf(1.0 / sersic_n) - 1.0)).exp();
+                    ref_stamp[iy * STAMP_SIZE + ix] = v;
+                    tot += v;
+                }
+            }
+            for v in &mut ref_stamp {
+                *v /= tot;
+            }
+            for (a, b) in stamp.iter().zip(ref_stamp.iter()) {
+                assert!(rel(*a, *b) <= 1.0e-12, "Sersic stamp mismatch: {a} vs {b}");
+            }
+        }
+
+        // 2. Sparse-Gram redshift scan chi2 matches full solve_nnls_small_fixed to <= 1e-12
+        let req = GrizliToolkitRequest::default();
+        let res = run_grizli_toolkit(&req).expect("default grizli run should succeed");
+        let spec = req.grism.spec();
+        let n_wave = res.spectrum_1d.len();
+        let wave_um: Vec<f64> = res.spectrum_1d.iter().map(|p| p.wave_um).collect();
+        let flux_1d: Vec<f64> = res.spectrum_1d.iter().map(|p| p.flux_flam_1e19).collect();
+        let inv_var_1d: Vec<f64> = res
+            .spectrum_1d
+            .iter()
+            .map(|p| {
+                if p.sensitivity > 0.08 && p.err_flam_1e19 > 0.0 {
+                    1.0 / (p.err_flam_1e19 * p.err_flam_1e19)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let cont_basis = build_continuum_basis(&spec, &wave_um);
+        let dw_um = (wave_um[1] - wave_um[0]).abs();
+        let morph_pix = (req.r_eff_arcsec / spec.pixel_scale_arcsec).clamp(0.5, 8.0);
+        let morph_broad = 0.45 * morph_pix * (spec.dispersion_ang_per_pix * 1e-4);
+        let mut lines_ref = [vec![0.0; n_wave], vec![0.0; n_wave], vec![0.0; n_wave]];
+        for pt in res.pz_grid.iter().step_by(19) {
+            fill_emission_basis_at_z(&spec, &wave_um, dw_um, pt.z, morph_broad, &mut lines_ref);
+            let slices: [&[f64]; 5] = [
+                &cont_basis[0],
+                &cont_basis[1],
+                &lines_ref[0],
+                &lines_ref[1],
+                &lines_ref[2],
+            ];
+            let (_, chi2_ref) = solve_nnls_small_fixed(&slices, &flux_1d, &inv_var_1d);
+            assert!(
+                rel(pt.chi2, chi2_ref) <= 1.0e-12,
+                "z={} chi2 mismatch: sparse={} vs ref={}",
+                pt.z,
+                pt.chi2,
+                chi2_ref
+            );
+        }
     }
 }
