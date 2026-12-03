@@ -11,6 +11,7 @@ import * as splatWebGpuModule from '../../../portals/shared/js/gaussianSplatWebG
 import {
   ASTRO_SPLAT_SCOPE,
   extractCameraFrame,
+  selectDatasetPack,
   createAstroSplatStageController,
   // @ts-expect-error -- plain JS shared portal module
 } from '../../../portals/shared/js/astroSplatStageController.js';
@@ -537,6 +538,138 @@ describe('Wave 99E: Astro-3DGS Stage Controller', () => {
     assert.match(html, /astroSplatStageController\.dispose\(\)/);
     assert.match(html, /astroSplatStageController\.scheduleRender\(\)/);
     assert.match(html, /astroSplatStageController\.handleResize\(\)/);
+    assert.match(html, /getDatasetContext:/);
     assert.match(html, /scope: "3d-2d-rendering-only"/);
+  });
+
+  test('falls back to WebGL2 when WebGPU reports an async shader/pipeline validation error', async () => {
+    const gl = createMockWebGL2Context();
+    const webgpuEnv = createMockWebGPUEnv();
+    const webgpuCtx = {
+      configure: () => {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    };
+    const canvas = createMockCanvas(gl, webgpuCtx);
+    const viewer = createMockViewer();
+    const { fetchFn } = createMockFetch('validated_splats.cgs-splat', 16);
+
+    // Wrap mock WebGPU adapter to surface an async validation error via pushErrorScope/popErrorScope
+    const origRequestAdapter = webgpuEnv.gpu.requestAdapter;
+    const validatingGpu = {
+      ...webgpuEnv.gpu,
+      requestAdapter: async () => {
+        const adapter = await origRequestAdapter();
+        return {
+          requestDevice: async () => {
+            const dev = await adapter.requestDevice();
+            return {
+              ...dev,
+              pushErrorScope: () => {},
+              popErrorScope: async () => ({ message: 'simulated WGSL validation error' }),
+            };
+          },
+        };
+      },
+    };
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      gl,
+      gpu: validatingGpu,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      progressiveFractions: [1.0],
+    });
+
+    const st = await ctrl.setRenderMode({ engineMode: 'astro-3dgs' });
+    assert.equal(st.backend, 'webgl2', 'Async WebGPU validation failure must fall back to WebGL2');
+    assert.match(String(st.fallbackReason || ''), /validation failed/i);
+    assert.equal(st.status, 'ready');
+    assert.equal(st.splatCount, 16);
+
+    // Confirm bitonic sort WGSL has no duplicate `let ixj` declaration
+    const ixjDecls = splatWebGpuModule.ASTRO_SPLAT_BITONIC_SORT_WGSL.match(/\blet\s+ixj\b/g) || [];
+    assert.equal(ixjDecls.length, 1, 'ASTRO_SPLAT_BITONIC_SORT_WGSL must declare `let ixj` exactly once');
+
+    ctrl.dispose();
+    assert.equal(gl.__stats.liveCount(), 0);
+  });
+
+  test('binds automatic pack selection to active dataset and refuses unrelated alphabetical packs', () => {
+    const multiFiles = [
+      { filename: 'aaa_fire2_m12i.cgs-splat', valid: true, splat_count: 100 },
+      { filename: 'tng50_488530.cgs-splat', valid: true, splat_count: 120 },
+    ];
+
+    // Matches the active dataset even though aaa_fire2_m12i sorts first alphabetically
+    assert.equal(
+      selectDatasetPack(multiFiles, { subhaloId: '488530', suite: 'TNG50-1' }),
+      'tng50_488530.cgs-splat',
+    );
+    assert.equal(
+      selectDatasetPack(multiFiles, { objectId: 'cgm-m12i', suite: 'FIRE-2' }),
+      'aaa_fire2_m12i.cgs-splat',
+    );
+    // Refuses to pick an unrelated pack when dataset does not match any available pack
+    assert.equal(
+      selectDatasetPack(multiFiles, { subhaloId: '999999', suite: 'EAGLE' }),
+      null,
+    );
+    // Refuses ambiguous multi-pack selection when no dataset context is supplied
+    assert.equal(selectDatasetPack(multiFiles, null), null);
+    // Single-pack fallback only when no dataset context is supplied
+    assert.equal(selectDatasetPack([multiFiles[0]], null), 'aaa_fire2_m12i.cgs-splat');
+  });
+
+  test('reloads progressive splats when msg.pack changes on an already-active controller', async () => {
+    const gl = createMockWebGL2Context();
+    const canvas = createMockCanvas(gl);
+    const viewer = createMockViewer();
+    const requestedUrls: string[] = [];
+
+    const fetchFn = async (url: string) => {
+      requestedUrls.push(url);
+      const parsed = new URL(url, 'http://localhost');
+      const pack = parsed.searchParams.get('pack') || '';
+      const count = pack === 'pack_b.cgs-splat' ? 32 : 12;
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => makeSampleSplatBuffer(count),
+      };
+    };
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      gpu: null,
+      progressiveFractions: [1.0],
+    });
+
+    const stA = await ctrl.setRenderMode({
+      engineMode: 'astro-3dgs',
+      pack: 'pack_a.cgs-splat',
+    });
+    assert.equal(stA.pack, 'pack_a.cgs-splat');
+    assert.equal(stA.splatCount, 12);
+    assert.equal(requestedUrls.length, 1);
+    assert.ok(requestedUrls[0].includes('pack=pack_a.cgs-splat'));
+
+    // Switching pack while active must fetch and upload pack_b without returning to volume-raymarch
+    const stB = await ctrl.setRenderMode({
+      engineMode: 'astro-3dgs',
+      pack: 'pack_b.cgs-splat',
+    });
+    assert.equal(stB.pack, 'pack_b.cgs-splat');
+    assert.equal(stB.splatCount, 32);
+    assert.equal(stB.status, 'ready');
+    assert.equal(requestedUrls.length, 2);
+    assert.ok(requestedUrls[1].includes('pack=pack_b.cgs-splat'));
+
+    ctrl.dispose();
+    assert.equal(gl.__stats.liveCount(), 0);
   });
 });

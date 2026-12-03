@@ -114,6 +114,119 @@ export function extractCameraFrame(camera, width, height) {
 }
 
 /**
+ * Normalize an identifier string into lowercase alphanumeric tokens for dataset-to-pack matching.
+ * @param {unknown} raw
+ * @returns {string}
+ */
+function normalizeDatasetId(raw) {
+  if (raw == null) return "";
+  return String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/\.cgs-splat$/i, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/**
+ * Select the `.cgs-splat` pack associated with the active dataset.
+ * Never picks an arbitrary unrelated pack alphabetically when multiple packs exist
+ * or when dataset identity metadata does not match.
+ *
+ * @param {Array<{ filename?: string, valid?: boolean, splat_count?: number }>} files
+ * @param {{
+ *   objectId?: string,
+ *   subhaloId?: string,
+ *   galaxyName?: string,
+ *   suite?: string,
+ *   loadId?: string|number,
+ * } | null | undefined} datasetContext
+ * @returns {string | null}
+ */
+export function selectDatasetPack(files, datasetContext) {
+  const validFiles = (Array.isArray(files) ? files : []).filter(
+    (f) => f && f.valid && Number(f.splat_count) > 0 && typeof f.filename === "string" && f.filename.length > 0,
+  );
+  if (validFiles.length === 0) return null;
+
+  const ctx = datasetContext && typeof datasetContext === "object" ? datasetContext : null;
+  const primaryIds = new Set();
+  const addPrimary = (val) => {
+    const norm = normalizeDatasetId(val);
+    if (!norm) return;
+    primaryIds.add(norm);
+    const stripped = norm.replace(/^(ism|cgm|icm|igm)_+/, "");
+    if (stripped && stripped !== norm) {
+      primaryIds.add(stripped);
+    }
+  };
+  if (ctx) {
+    addPrimary(ctx.objectId);
+    addPrimary(ctx.subhaloId);
+    addPrimary(ctx.galaxyName);
+  }
+
+  const loadIdStr = ctx && ctx.loadId != null && String(ctx.loadId).trim() !== "" && String(ctx.loadId).trim() !== "0"
+    ? normalizeDatasetId(ctx.loadId)
+    : "";
+  const suiteNorm = ctx ? normalizeDatasetId(ctx.suite) : "";
+  const suiteHead = suiteNorm ? suiteNorm.split("_")[0] : "";
+
+  const hasDatasetContext = primaryIds.size > 0 || Boolean(loadIdStr) || Boolean(suiteNorm);
+
+  if (!hasDatasetContext) {
+    return validFiles.length === 1 ? validFiles[0].filename : null;
+  }
+
+  let bestFile = null;
+  let bestScore = 0;
+  let tied = false;
+
+  for (const file of validFiles) {
+    const stem = normalizeDatasetId(file.filename);
+    if (!stem) continue;
+    const stemTokens = new Set(stem.split("_").filter(Boolean));
+    let score = 0;
+
+    for (const id of primaryIds) {
+      if (stem === id) {
+        score = Math.max(score, 100);
+      } else if (stemTokens.has(id) || stem.includes(`_${id}_`) || stem.startsWith(`${id}_`) || stem.endsWith(`_${id}`)) {
+        score = Math.max(score, 40);
+      }
+    }
+
+    if (loadIdStr) {
+      if (
+        stem === `load_${loadIdStr}` ||
+        stem.includes(`load_${loadIdStr}_`) ||
+        stem.endsWith(`load_${loadIdStr}`) ||
+        stemTokens.has(`load${loadIdStr}`)
+      ) {
+        score += 30;
+      }
+    }
+
+    if (suiteNorm && (stem.includes(suiteNorm) || (suiteHead && suiteHead.length >= 3 && stemTokens.has(suiteHead)))) {
+      score += 10;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestFile = file.filename;
+      tied = false;
+    } else if (score > 0 && score === bestScore) {
+      tied = true;
+    }
+  }
+
+  if (bestScore <= 0 || tied) {
+    return null;
+  }
+  return bestFile;
+}
+
+/**
  * Create a lightweight Astro-3DGS overlay controller for the unified 3D stage.
  *
  * @param {object} [options]
@@ -140,6 +253,8 @@ export function createAstroSplatStageController(options = {}) {
   const stageEl = options.stageEl || null;
   let getViewer = typeof options.getViewer === "function" ? options.getViewer : () => null;
   const getApiBase = typeof options.getApiBase === "function" ? options.getApiBase : () => "";
+  const getDatasetContext =
+    typeof options.getDatasetContext === "function" ? options.getDatasetContext : null;
   const fetchFn =
     typeof options.fetchFn === "function"
       ? options.fetchFn
@@ -182,7 +297,9 @@ export function createAstroSplatStageController(options = {}) {
   let backend = null;
   let backendKind = "none";
   let fallbackReason = null;
-  let activePack = typeof options.pack === "string" && options.pack ? options.pack : null;
+  const explicitDefaultPack = typeof options.pack === "string" && options.pack ? options.pack : null;
+  let activePack = explicitDefaultPack;
+  let loadedPack = null;
   let splatCount = 0;
   let progressiveFraction = 0;
   let status = "idle";
@@ -292,6 +409,8 @@ export function createAstroSplatStageController(options = {}) {
     fallbackReason = null;
     splatCount = 0;
     progressiveFraction = 0;
+    loadedPack = null;
+    activePack = explicitDefaultPack;
     status = "idle";
     lastError = null;
   }
@@ -393,9 +512,10 @@ export function createAstroSplatStageController(options = {}) {
     }
     const data = await resp.json();
     const files = Array.isArray(data?.files) ? data.files : [];
-    const chosen = files.find((f) => f && f.valid && Number(f.splat_count) > 0 && typeof f.filename === "string");
+    const datasetContext = getDatasetContext ? getDatasetContext() : null;
+    const chosen = selectDatasetPack(files, datasetContext);
     if (!chosen) return null;
-    activePack = chosen.filename;
+    activePack = chosen;
     return activePack;
   }
 
@@ -432,6 +552,7 @@ export function createAstroSplatStageController(options = {}) {
         // Server returns a valid CGSSPLT1 prefix already trimmed to `frac`,
         // so decode 100% of the received buffer.
         const decoded = backend.uploadProgressivePrefix(buf, 1.0);
+        loadedPack = packName;
         splatCount = Number(decoded?.count) || backend.getSplatCount?.() || 0;
         progressiveFraction = frac;
         status = frac >= 1.0 ? "ready" : "loading";
@@ -538,12 +659,15 @@ export function createAstroSplatStageController(options = {}) {
     if (disposed) return getState();
     const prevEngine = engineMode;
     const prevRt = radiativeTransfer;
+    const prevPack = activePack;
+    let packRequested = false;
 
     if (msg && typeof msg === "object") {
       engineMode = normalizeEngineMode(msg.engineMode, engineMode);
       radiativeTransfer = normalizeRadiativeTransfer(msg.radiativeTransfer, radiativeTransfer);
       if (typeof msg.pack === "string" && msg.pack) {
         activePack = msg.pack;
+        packRequested = true;
       }
     }
 
@@ -555,10 +679,27 @@ export function createAstroSplatStageController(options = {}) {
       return getState();
     }
 
-    // Already active in a splat mode with a live backend: switch engine/RT in place
+    const packChanged =
+      packRequested && (activePack !== prevPack || (loadedPack !== null && activePack !== loadedPack));
+
+    // Already active in a splat mode with a live backend
     if (isSplatMode(prevEngine) && backend && !backend.isDisposed?.()) {
       if (radiativeTransfer !== prevRt) {
         backend.setMode(radiativeTransfer);
+      }
+      if (packChanged) {
+        const gen = ++activationGen;
+        cancelPendingRender();
+        abortInFlightFetch();
+        splatCount = 0;
+        progressiveFraction = 0;
+        loadedPack = null;
+        status = "loading";
+        lastError = null;
+        applyCanvasPresentation();
+        emitState();
+        await streamProgressiveSplats(gen);
+        return getState();
       }
       applyCanvasPresentation();
       if (splatCount > 0) {

@@ -6089,6 +6089,13 @@ const astroSplatStageController = createAstroSplatStageController({
   stageEl: document.getElementById("v3d-stage"),
   getViewer: () => viewer,
   getApiBase: () => (typeof app?.apiBase === "string" ? app.apiBase : ""),
+  getDatasetContext: () => ({
+    objectId: qs.get("object_id") || "",
+    subhaloId: viewer?.manifest?.galaxy?.subhalo_id || app?.meta?.galaxy?.subhalo_id || "",
+    galaxyName: qs.get("galaxy_name") || viewer?.manifest?.galaxy?.name || "",
+    suite: qs.get("suite") || viewer?.manifest?.galaxy?.sim || app?.meta?.galaxy?.sim || "",
+    loadId: loadId > 0 ? String(loadId) : "",
+  }),
   onRender: (renderMs) => {
     recordTelemetryFrame(renderMs);
   },
