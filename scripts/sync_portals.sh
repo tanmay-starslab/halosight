@@ -24,6 +24,18 @@ if [[ "${1:-}" == "--dedup-only" ]]; then
 fi
 
 if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
+  missing_sources=0
+  for portal in cgm icm igm ism; do
+    src="${SOURCES[$portal]}"
+    if [[ ! -d "${src}" ]]; then
+      echo "ERROR: Portal source not found for '${portal}': ${src}" >&2
+      missing_sources=1
+    fi
+  done
+  if [[ "${missing_sources}" -ne 0 ]]; then
+    echo "HINT: Set CGS_PORTALS_SRC (or CGM_PORTAL_SRC / ICM_PORTAL_SRC / IGM_PORTAL_SRC / ISM_PORTAL_SRC) to valid portal source directories, or pass --dedup-only." >&2
+    exit 1
+  fi
   rm -rf "${PORTALS_DIR}/cgm" "${PORTALS_DIR}/icm" "${PORTALS_DIR}/igm" "${PORTALS_DIR}/ism" "${PORTALS_DIR}/shared"
   mkdir -p "${PORTALS_DIR}"
 fi
