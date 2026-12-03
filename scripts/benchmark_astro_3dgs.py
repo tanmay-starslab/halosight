@@ -15,13 +15,16 @@ Benchmarks evaluated across multi-phase disk + filament + clump galaxy particle
 distributions (e.g. 10k -> 100k particles) and octree LOD compression ratios
 (1x, 4x, 16x, 64x):
   1. Exact 0th (mass), 1st (center of mass), and 2nd (anisotropic covariance)
-     moment conservation error (< 1e-12 relative in float64).
+     moment conservation error (< 1e-12 relative in float64), plus serialized
+     CGSSPLT1 64-byte round-trip moment validation (f64 mass < 1e-12; f32
+     positions/scales/quaternions < 1e-5).
   2. 2D projected column-density accuracy (relative L2 error and PSNR in dB)
      against full-particle (1x) exact analytical EWA Gaussian projection.
   3. Memory footprint (MB) in the CGSSPLT1 binary format (40 B header + 64 B /
      splat) and compression ratio vs. uniform 256^3 float32 (64 MB) and uint8
      (16 MB) voxel grids.
-  4. CPU build time (ms) and throughput verifying zero-training O(N) scaling.
+  4. CPU build time (ms) and throughput verifying zero-training O(N log N)
+     Morton-ordered hierarchy construction with O(N) moment accumulation.
 
 Usage:
   python3 scripts/benchmark_astro_3dgs.py
@@ -60,6 +63,7 @@ DEFAULT_FOV_KPC = 70.0
 DEFAULT_SEED = 42
 DEFAULT_OCTREE_MAX_DEPTH = 10
 MIN_VARIANCE_KPC2 = 1.0e-12
+CGSSPLT1_F32_MOMENT_TOL = 1.0e-5
 
 
 @dataclass(frozen=True)
@@ -345,7 +349,8 @@ def _select_adaptive_octree_clusters(
     Finds the coarsest octree depth `d` with <= `target_splats` non-empty cells,
     then splits the highest-mass depth-`d` cells into their depth-`d+1` octree
     children until the active leaf count closely matches `target_splats`.
-    All operations are vectorized O(N) over the Morton-sorted particle array.
+    Cluster scans are vectorized O(N) over the Morton-sorted particle array
+    with O(M log M) priority selection over the M <= target_splats coarse cells.
     """
     n = morton_sorted.shape[0]
     if target_splats >= n:
@@ -403,7 +408,10 @@ def merge_octree_lod(
     target_ratio: float,
     max_depth: int = DEFAULT_OCTREE_MAX_DEPTH,
 ) -> SplatHierarchyLevel:
-    """Build a training-free moment-conserving octree LOD level in O(N) CPU time.
+    """Build a training-free moment-conserving octree LOD level in O(N log N) CPU time.
+
+    Uses O(N log N) Morton spatial ordering followed by O(N) vectorized
+    parallel-axis moment accumulation.
 
     For each octree cluster c:
       - 0th moment: W_c = sum_{k in c} w_k
@@ -415,6 +423,8 @@ def merge_octree_lod(
 
     t0 = time.perf_counter()
     n = ensemble.count
+    if n == 0:
+        raise ValueError("ParticleEnsemble must contain at least one particle")
 
     if target_ratio <= 1.0 + 1.0e-12:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -430,7 +440,7 @@ def merge_octree_lod(
 
     target_splats = max(1, int(round(n / target_ratio)))
 
-    # Step 1: O(N) Morton encoding + spatial ordering
+    # Step 1: O(N) Morton encoding + O(N log N) stable spatial ordering
     morton = _compute_morton_codes(ensemble.positions_kpc, max_depth=max_depth)
     order = np.argsort(morton, kind="mergesort")
     morton_s = morton[order]
@@ -482,6 +492,116 @@ def merge_octree_lod(
         octree_base_depth=base_depth,
         build_time_ms=elapsed_ms,
     )
+
+
+def _rotation_matrices_to_quats(rot: np.ndarray) -> np.ndarray:
+    """Convert (M, 3, 3) proper rotation matrices to scalar-last [x, y, z, w] unit quaternions."""
+    m = rot.shape[0]
+    quats = np.empty((m, 4), dtype=np.float64)
+    r00, r01, r02 = rot[:, 0, 0], rot[:, 0, 1], rot[:, 0, 2]
+    r10, r11, r12 = rot[:, 1, 0], rot[:, 1, 1], rot[:, 1, 2]
+    r20, r21, r22 = rot[:, 2, 0], rot[:, 2, 1], rot[:, 2, 2]
+    trace = r00 + r11 + r22
+
+    # Shepperd's method across 4 numerically stable branches
+    b0 = trace > 0.0
+    b1 = (~b0) & (r00 >= r11) & (r00 >= r22)
+    b2 = (~b0) & (~b1) & (r11 >= r22)
+    b3 = (~b0) & (~b1) & (~b2)
+
+    if np.any(b0):
+        s = 2.0 * np.sqrt(np.maximum(1.0 + trace[b0], 1.0e-30))
+        quats[b0, 3] = 0.25 * s
+        quats[b0, 0] = (r21[b0] - r12[b0]) / s
+        quats[b0, 1] = (r02[b0] - r20[b0]) / s
+        quats[b0, 2] = (r10[b0] - r01[b0]) / s
+
+    if np.any(b1):
+        s = 2.0 * np.sqrt(np.maximum(1.0 + r00[b1] - r11[b1] - r22[b1], 1.0e-30))
+        quats[b1, 3] = (r21[b1] - r12[b1]) / s
+        quats[b1, 0] = 0.25 * s
+        quats[b1, 1] = (r01[b1] + r10[b1]) / s
+        quats[b1, 2] = (r02[b1] + r20[b1]) / s
+
+    if np.any(b2):
+        s = 2.0 * np.sqrt(np.maximum(1.0 + r11[b2] - r00[b2] - r22[b2], 1.0e-30))
+        quats[b2, 3] = (r02[b2] - r20[b2]) / s
+        quats[b2, 0] = (r01[b2] + r10[b2]) / s
+        quats[b2, 1] = 0.25 * s
+        quats[b2, 2] = (r12[b2] + r21[b2]) / s
+
+    if np.any(b3):
+        s = 2.0 * np.sqrt(np.maximum(1.0 + r22[b3] - r00[b3] - r11[b3], 1.0e-30))
+        quats[b3, 3] = (r10[b3] - r01[b3]) / s
+        quats[b3, 0] = (r02[b3] + r20[b3]) / s
+        quats[b3, 1] = (r12[b3] + r21[b3]) / s
+        quats[b3, 2] = 0.25 * s
+
+    norms = np.linalg.norm(quats, axis=1, keepdims=True)
+    quats /= np.maximum(norms, 1.0e-30)
+    return quats
+
+
+def _quats_to_rotation_matrices(quats: np.ndarray) -> np.ndarray:
+    """Convert scalar-last [x, y, z, w] quaternions to (M, 3, 3) rotation matrices.
+
+    Matches `quat_to_rotation_matrix` in `crates/cgs-core/src/gaussian_splat.rs`.
+    """
+    q = np.asarray(quats, dtype=np.float64)
+    norms = np.linalg.norm(q, axis=1, keepdims=True)
+    q = q / np.maximum(norms, 1.0e-30)
+    x, y, z, w = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+
+    rot = np.empty((q.shape[0], 3, 3), dtype=np.float64)
+    rot[:, 0, 0] = 1.0 - 2.0 * (yy + zz)
+    rot[:, 0, 1] = 2.0 * (xy - wz)
+    rot[:, 0, 2] = 2.0 * (xz + wy)
+    rot[:, 1, 0] = 2.0 * (xy + wz)
+    rot[:, 1, 1] = 1.0 - 2.0 * (xx + zz)
+    rot[:, 1, 2] = 2.0 * (yz - wx)
+    rot[:, 2, 0] = 2.0 * (xz - wy)
+    rot[:, 2, 1] = 2.0 * (yz + wx)
+    rot[:, 2, 2] = 1.0 - 2.0 * (xx + yy)
+    return rot
+
+
+def roundtrip_cgssplt1_quantization(
+    positions: np.ndarray,
+    weights: np.ndarray,
+    covariances: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Apply exact CGSSPLT1 64-byte binary record quantization and reconstruct splats.
+
+    Matches `encode_splat_record` / `decode_splat_record` in
+    `crates/cgs-core/src/gaussian_splat.rs`:
+      - `position_kpc`: `[f32; 3]`
+      - `scale_kpc`:    `[f32; 3]` (principal 1-sigma semi-axes from eigendecomposition)
+      - `quat`:         `[f32; 4]` (scalar-last `[x, y, z, w]` unit quaternion)
+      - `weight`:       `f64`
+    """
+    pos_rt = np.asarray(positions, dtype=np.float32).astype(np.float64)
+    w_rt = np.asarray(weights, dtype=np.float64)
+
+    cov_sym = 0.5 * (covariances + np.swapaxes(covariances, 1, 2))
+    eigvals, eigvecs = np.linalg.eigh(cov_sym)
+    scales_f32 = np.sqrt(np.maximum(eigvals, MIN_VARIANCE_KPC2)).astype(np.float32)
+
+    # Ensure proper right-handed rotation matrices (det = +1)
+    dets = np.linalg.det(eigvecs)
+    neg = dets < 0.0
+    if np.any(neg):
+        eigvecs = eigvecs.copy()
+        eigvecs[neg, :, 0] *= -1.0
+
+    quats_f32 = _rotation_matrices_to_quats(eigvecs).astype(np.float32)
+    rot_rt = _quats_to_rotation_matrices(quats_f32)
+    var_rt = scales_f32.astype(np.float64) ** 2
+    cov_rt = np.einsum("mik,mk,mjk->mij", rot_rt, var_rt, rot_rt)
+    cov_rt = 0.5 * (cov_rt + np.swapaxes(cov_rt, 1, 2))
+    return pos_rt, w_rt, cov_rt
 
 
 def evaluate_moment_conservation(
@@ -687,6 +807,12 @@ def run_benchmark(
             )
             moment_metrics = evaluate_moment_conservation(orig_moments, merged_moments)
 
+            rt_pos, rt_w, rt_cov = roundtrip_cgssplt1_quantization(
+                lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
+            )
+            rt_moments = compute_global_moments(rt_pos, rt_w, rt_cov)
+            cgssplt1_moment_metrics = evaluate_moment_conservation(orig_moments, rt_moments)
+
             if float(ratio) <= 1.0 + 1.0e-12:
                 lod_image = ref_image
             else:
@@ -715,12 +841,18 @@ def run_benchmark(
                     "build_time_ms": lod.build_time_ms,
                     "build_throughput_kparticles_per_s": throughput_k_per_s,
                     "moments": moment_metrics,
+                    "cgssplt1_moments": cgssplt1_moment_metrics,
                     "projection_2d": image_metrics,
                     "memory": memory_metrics,
                 }
             )
 
     max_global_moment_err = max(r["moments"]["max_moment_rel_err"] for r in results)
+    cgssplt1_max_mass_err = max(r["cgssplt1_moments"]["mass_rel_err"] for r in results)
+    cgssplt1_max_f32_err = max(
+        max(r["cgssplt1_moments"]["com_rel_err"], r["cgssplt1_moments"]["cov_rel_err"])
+        for r in results
+    )
     return {
         "schema_version": "astro-3dgs-bench-v1",
         "scientific_boundary": (
@@ -743,6 +875,11 @@ def run_benchmark(
         "summary": {
             "max_moment_rel_err": max_global_moment_err,
             "moment_conservation_passed": bool(max_global_moment_err < 1.0e-12),
+            "cgssplt1_max_mass_rel_err": cgssplt1_max_mass_err,
+            "cgssplt1_max_f32_moment_rel_err": cgssplt1_max_f32_err,
+            "cgssplt1_roundtrip_passed": bool(
+                cgssplt1_max_mass_err < 1.0e-12 and cgssplt1_max_f32_err < CGSSPLT1_F32_MOMENT_TOL
+            ),
             "total_cases": len(results),
         },
         "results": results,
@@ -768,20 +905,26 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"`{cfg['grid_256_u8_mb']:.1f} MB` uint8)"
         ),
         (
-            f"- **Global Moment Conservation (< 1e-12):** "
+            f"- **Float64 Exact Moment Conservation (< 1e-12):** "
             f"`{'PASS' if summary['moment_conservation_passed'] else 'FAIL'}` "
             f"(worst relative error `{summary['max_moment_rel_err']:.2e}`)"
+        ),
+        (
+            f"- **CGSSPLT1 64-Byte Quantized Round-Trip Moments (f64 mass < 1e-12; f32 pos/cov < 1e-5):** "
+            f"`{'PASS' if summary['cgssplt1_roundtrip_passed'] else 'FAIL'}` "
+            f"(worst f64 mass `{summary['cgssplt1_max_mass_rel_err']:.2e}`, "
+            f"worst f32 pos/cov `{summary['cgssplt1_max_f32_moment_rel_err']:.2e}`)"
         ),
         "",
         (
             "| Particles | Target LOD | Splats | Achieved Ratio | "
-            "0th Err | 1st Err | 2nd Err | "
+            "0th Err (f64) | 1st Err (f64) | 2nd Err (f64) | CGSSPLT1 f32 Err | "
             "2D Rel L2 | 2D PSNR (dB) | "
             "Size (MB) | vs 256^3 f32 | vs 256^3 u8 | Build (ms) |"
         ),
         (
             "|---:|---:|---:|---:|"
-            "---:|---:|---:|"
+            "---:|---:|---:|---:|"
             "---:|---:|"
             "---:|---:|---:|---:|"
         ),
@@ -789,6 +932,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
     for row in report["results"]:
         mom = row["moments"]
+        rt_mom = row["cgssplt1_moments"]
+        rt_f32_err = max(rt_mom["com_rel_err"], rt_mom["cov_rel_err"])
         proj = row["projection_2d"]
         mem = row["memory"]
         psnr_str = "inf" if proj["psnr_db"] is None else f"{proj['psnr_db']:.2f}"
@@ -800,6 +945,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| {mom['mass_rel_err']:.2e} "
             f"| {mom['com_rel_err']:.2e} "
             f"| {mom['cov_rel_err']:.2e} "
+            f"| {rt_f32_err:.2e} "
             f"| {proj['rel_l2']:.4f} "
             f"| {psnr_str} "
             f"| {mem['splat_mb']:.3f} "
@@ -893,7 +1039,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.quiet:
         print(md)
 
-    return 0 if report["summary"]["moment_conservation_passed"] else 1
+    passed = (
+        report["summary"]["moment_conservation_passed"]
+        and report["summary"]["cgssplt1_roundtrip_passed"]
+    )
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

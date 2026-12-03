@@ -165,6 +165,9 @@ def test_cli_emits_valid_deterministic_json_and_markdown(tmp_path: Path):
     assert "1D synthetic absorption spectroscopy" in data_a["scientific_boundary"]
     assert data_a["summary"]["moment_conservation_passed"] is True
     assert data_a["summary"]["max_moment_rel_err"] < 1.0e-12
+    assert data_a["summary"]["cgssplt1_roundtrip_passed"] is True
+    assert data_a["summary"]["cgssplt1_max_mass_rel_err"] < 1.0e-12
+    assert data_a["summary"]["cgssplt1_max_f32_moment_rel_err"] < bench.CGSSPLT1_F32_MOMENT_TOL
     assert len(data_a["results"]) == 3
 
     # All non-timing scientific & memory metrics must be bit-for-bit deterministic
@@ -172,17 +175,41 @@ def test_cli_emits_valid_deterministic_json_and_markdown(tmp_path: Path):
         assert row_a["n_splats"] == row_b["n_splats"]
         assert row_a["achieved_ratio"] == row_b["achieved_ratio"]
         assert row_a["moments"] == row_b["moments"]
+        assert row_a["cgssplt1_moments"] == row_b["cgssplt1_moments"]
         assert row_a["projection_2d"] == row_b["projection_2d"]
         assert row_a["memory"] == row_b["memory"]
 
     md_text = md_a.read_text(encoding="utf-8")
     assert "# Astro-3DGS Training-Free Moment-Conserving Hierarchical LOD Benchmark" in md_text
     assert "| 2,000 | 16x |" in md_text
+    assert "CGSSPLT1 f32 Err" in md_text
     assert "vs 256^3 f32" in md_text
     assert "PASS" in md_text
 
 
-def test_exact_analytical_parallel_axis_merging_and_o_n_cpu_speed():
+def test_cgssplt1_quantization_roundtrip_preserves_f64_mass_and_f32_moments():
+    ensemble = bench.generate_multiphase_galaxy(4000, seed=42)
+    orig = bench.compute_global_moments(
+        ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
+    )
+    lod = bench.merge_octree_lod(ensemble, target_ratio=16.0)
+    rt_pos, rt_w, rt_cov = bench.roundtrip_cgssplt1_quantization(
+        lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
+    )
+    rt_moments = bench.compute_global_moments(rt_pos, rt_w, rt_cov)
+    errs = bench.evaluate_moment_conservation(orig, rt_moments)
+
+    # CGSSPLT1 stores weight as f64 -> 0th moment remains exact (< 1e-12)
+    assert errs["mass_rel_err"] < 1.0e-12
+    # position_kpc, scale_kpc, and quat are f32 -> 1st & 2nd moments remain at single-precision floor
+    assert errs["com_rel_err"] < bench.CGSSPLT1_F32_MOMENT_TOL
+    assert errs["cov_rel_err"] < bench.CGSSPLT1_F32_MOMENT_TOL
+    # Reconstructed covariances remain symmetric positive definite
+    eigvals = np.linalg.eigvalsh(rt_cov)
+    assert np.all(eigvals > 0.0)
+
+
+def test_exact_analytical_parallel_axis_merging_and_cpu_speed():
     # Analytical check on 16-particle ensemble merged to 1 splat (ratio=16)
     ens = bench.generate_multiphase_galaxy(16, seed=5)
     orig = bench.compute_global_moments(ens.positions_kpc, ens.weights_msun, ens.covariances_kpc2)
@@ -192,7 +219,7 @@ def test_exact_analytical_parallel_axis_merging_and_o_n_cpu_speed():
     np.testing.assert_allclose(lod_single.positions_kpc[0], orig.center_of_mass, atol=1.0e-12)
     np.testing.assert_allclose(lod_single.covariances_kpc2[0], orig.covariance, rtol=1.0e-12)
 
-    # Verify zero-training O(N) CPU speed on 20k particles (< 500 ms)
+    # Verify zero-training O(N log N) CPU build speed on 20k particles (< 500 ms)
     ens_20k = bench.generate_multiphase_galaxy(20_000, seed=42)
     lod_16x = bench.merge_octree_lod(ens_20k, target_ratio=16.0)
     assert lod_16x.build_time_ms < 500.0
