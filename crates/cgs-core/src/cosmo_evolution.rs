@@ -22,6 +22,7 @@
 //!   detecting FIRE-2, TNG50/AREPO, SIMBA, and Gadget/SWIFT snapshot sequences.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::{Component, Path};
 use std::time::Instant;
 
@@ -98,20 +99,37 @@ pub fn bryan_norman_delta_vir(z: f64) -> f64 {
     18.0 * std::f64::consts::PI * std::f64::consts::PI + 82.0 * x - 39.0 * x * x
 }
 
+const RHO_CRIT0_MSUN_KPC3: f64 =
+    277.536_627 * (COSMO_H0_KMS_MPC / 100.0) * (COSMO_H0_KMS_MPC / 100.0);
+const OMEGA_L_OVER_OMEGA_M: f64 = COSMO_OMEGA_L / COSMO_OMEGA_M;
+const EIGHTEEN_PI_SQ: f64 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
+
+/// Exact inverse flat Lambda-CDM redshift `z(t)` using precomputed `t_max` and `1.5 * H0 * sqrt(Omega_L)`.
+#[inline]
+fn redshift_from_cosmic_time_cached(t_gyr: f64, t_max: f64, sinh_scale: f64) -> f64 {
+    let t = t_gyr.clamp(1.0e-4, t_max);
+    let s = (sinh_scale * t).sinh();
+    let zp1_cubed = OMEGA_L_OVER_OMEGA_M / (s * s);
+    (zp1_cubed.cbrt() - 1.0).max(0.0)
+}
+
 /// Critical density `rho_crit(z)` in `M_sun kpc^-3`.
 #[inline]
 pub fn rho_crit_msun_kpc3(z: f64) -> f64 {
-    // rho_crit,0 = 277.5366 h^2 M_sun / kpc^3 (with h = H0 / 100)
-    let h = COSMO_H0_KMS_MPC / 100.0;
-    let ez = cosmo_e_z(z);
-    277.536_627 * h * h * ez * ez
+    let zp1 = (1.0 + z.max(0.0)).max(1.0);
+    let ez2 = COSMO_OMEGA_M * zp1 * zp1 * zp1 + COSMO_OMEGA_L;
+    RHO_CRIT0_MSUN_KPC3 * ez2
 }
 
 /// Virial radius `R_vir(M_vir, z)` in kpc.
 #[inline]
 pub fn virial_radius_kpc(m_vir_msun: f64, z: f64) -> f64 {
-    let delta = bryan_norman_delta_vir(z);
-    let rho_c = rho_crit_msun_kpc3(z);
+    let zp1 = (1.0 + z.max(0.0)).max(1.0);
+    let om_zp1_3 = COSMO_OMEGA_M * zp1 * zp1 * zp1;
+    let ez2 = om_zp1_3 + COSMO_OMEGA_L;
+    let x = om_zp1_3 / ez2 - 1.0;
+    let delta = EIGHTEEN_PI_SQ + 82.0 * x - 39.0 * x * x;
+    let rho_c = RHO_CRIT0_MSUN_KPC3 * ez2;
     let vol = (3.0 * m_vir_msun.max(1.0)) / (4.0 * std::f64::consts::PI * delta * rho_c);
     vol.cbrt()
 }
@@ -142,19 +160,24 @@ pub fn fakhouri10_mdot_msun_yr(m_vir_msun: f64, z: f64) -> f64 {
 /// at high redshift (`z > 1.8`) where narrow cold filaments penetrate hot halos up to
 /// `M_stream(z)` (Dekel & Birnboim 2006 Fig. 7).
 #[inline]
-pub fn dekel_birnboim_f_cold(m_vir_msun: f64, z: f64, log10_m_shock: f64) -> f64 {
-    let log_m = m_vir_msun.max(1.0).log10();
+fn dekel_birnboim_f_cold_from_logm(log_m: f64, z: f64, log10_m_shock: f64) -> f64 {
     let z_pos = z.max(0.0);
     // High-z cold-stream penetration shift above z ~ 1.8
     let high_z_boost = if z_pos > 1.5 {
         let dz = (z_pos - 1.5).min(6.0);
-        0.34 * dz * (1.0 - (-(z_pos / 2.2).powi(2)).exp())
+        let zr = z_pos * (1.0 / 2.2);
+        0.34 * dz * (1.0 - (-(zr * zr)).exp())
     } else {
         0.0
     };
     let eff_log_m_shock = log10_m_shock + high_z_boost;
-    let x = ((log_m - eff_log_m_shock) / 0.30).clamp(-30.0, 30.0);
+    let x = ((log_m - eff_log_m_shock) * (1.0 / 0.30)).clamp(-30.0, 30.0);
     1.0 / (1.0 + x.exp())
+}
+
+#[inline]
+pub fn dekel_birnboim_f_cold(m_vir_msun: f64, z: f64, log10_m_shock: f64) -> f64 {
+    dekel_birnboim_f_cold_from_logm(m_vir_msun.max(1.0).log10(), z, log10_m_shock)
 }
 
 /// Speagle et al. (2014) Eq. (28) Star-Forming Main Sequence `log10(SFR / [M_sun yr^-1])`.
@@ -567,19 +590,21 @@ fn build_cosmic_time_grid(n_steps: usize) -> Vec<(f64, f64)> {
     let n = n_steps.max(10);
     let t_start = cosmic_time_gyr(COSMO_Z_START);
     let t_end = cosmic_time_gyr(COSMO_Z_END);
+    let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
     let mut grid = Vec::with_capacity(n);
     // Smoothly stretched cosmic-time grid: denser at high-z (z=10->2) while still
     // covering late cosmic epochs cleanly, hitting exact z=10.0 and z=0.0 endpoints.
     let p = 1.35;
+    let inv_n_minus_1 = 1.0 / ((n - 1) as f64);
     for i in 0..n {
-        let u = (i as f64) / ((n - 1) as f64);
+        let u = (i as f64) * inv_n_minus_1;
         let t = t_start + (t_end - t_start) * u.powf(p);
         let z = if i == 0 {
             COSMO_Z_START
         } else if i + 1 == n {
             COSMO_Z_END
         } else {
-            redshift_from_cosmic_time_gyr(t)
+            redshift_from_cosmic_time_cached(t, t_end, sinh_scale)
         };
         grid.push((t, z));
     }
@@ -593,35 +618,48 @@ fn integrate_halo_assembly_history(m_vir_z0: f64, grid: &[(f64, f64)]) -> Vec<f6
     let n = grid.len();
     let mut masses = vec![m_vir_z0; n];
     let substeps = 12usize;
+    let t_max = cosmic_time_gyr(0.0);
+    let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
+    let fakhouri_z_coeff = |z: f64| -> f64 {
+        46.1e9 * (1.0 + 1.11 * z.max(0.0)) * cosmo_e_z(z)
+    };
 
     for i in (0..(n - 1)).rev() {
         let t_hi = grid[i + 1].0;
         let t_lo = grid[i].0;
         let dt = (t_hi - t_lo) / (substeps as f64); // positive Gyr
+        let half_dt = 0.5 * dt;
+        let sixth_dt = dt * (1.0 / 6.0);
         let mut m = masses[i + 1];
+
+        let mut z1 = redshift_from_cosmic_time_cached(t_hi, t_max, sinh_scale);
+        let mut zf1 = fakhouri_z_coeff(z1);
 
         for s in 0..substeps {
             let t1 = t_hi - (s as f64) * dt;
-            let tm = t1 - 0.5 * dt;
+            let tm = t1 - half_dt;
             let t2 = t1 - dt;
-            let z1 = redshift_from_cosmic_time_gyr(t1);
-            let zm = redshift_from_cosmic_time_gyr(tm);
-            let z2 = redshift_from_cosmic_time_gyr(t2);
+            let zm = redshift_from_cosmic_time_cached(tm, t_max, sinh_scale);
+            let z2 = redshift_from_cosmic_time_cached(t2, t_max, sinh_scale);
+            let zfm = fakhouri_z_coeff(zm);
+            let zf2 = fakhouri_z_coeff(z2);
 
-            // Convert M_sun/yr -> M_sun/Gyr (factor 1e9)
-            let k1 = fakhouri10_mdot_msun_yr(m, z1) * 1.0e9;
-            let m2 = (m - 0.5 * dt * k1).max(1.0e5);
-            let k2 = fakhouri10_mdot_msun_yr(m2, zm) * 1.0e9;
-            let m3 = (m - 0.5 * dt * k2).max(1.0e5);
-            let k3 = fakhouri10_mdot_msun_yr(m3, zm) * 1.0e9;
+            // Convert M_sun/yr -> M_sun/Gyr (factor 1e9 already folded into zf*)
+            let k1 = zf1 * (m * 1.0e-12).max(1.0e-8).powf(1.1);
+            let m2 = (m - half_dt * k1).max(1.0e5);
+            let k2 = zfm * (m2 * 1.0e-12).max(1.0e-8).powf(1.1);
+            let m3 = (m - half_dt * k2).max(1.0e5);
+            let k3 = zfm * (m3 * 1.0e-12).max(1.0e-8).powf(1.1);
             let m4 = (m - dt * k3).max(1.0e5);
-            let k4 = fakhouri10_mdot_msun_yr(m4, z2) * 1.0e9;
+            let k4 = zf2 * (m4 * 1.0e-12).max(1.0e-8).powf(1.1);
 
-            let dm = (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+            let dm = sixth_dt * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
             // Enforce strict monotonic increase forward in time (decrease backward)
-            let next_m = (m - dm).max(1.0e5).min(m * 0.9999);
-            m = next_m;
+            m = (m - dm).max(1.0e5).min(m * 0.9999);
+            z1 = z2;
+            zf1 = zf2;
         }
+        let _ = z1;
         masses[i] = m;
     }
     masses
@@ -818,33 +856,46 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
         }
     };
 
-    // Initial step instantaneous rates
+    // Initial step instantaneous rates (accepts precomputed v_vir, log10_m_vir, log10_m_bh to avoid redundant work)
+    let compute_rates_from_vir =
+        |t_gyr: f64, z: f64, v_vir: f64, log_m_vir: f64, m_ism: f64, log_mbh: f64|
+         -> (f64, f64, f64, f64) {
+            let t_dep = p.spec.t_dep_z0_gyr * (1.0 + z).powf(-0.82);
+
+            // Deterministic FIRE-2 style high-z burstiness settling into a steady disk below z ~ 1.0
+            let settle = 1.0 / (1.0 + (-(z - 1.1) * (1.0 / 0.35)).exp());
+            let burst_wave = 0.65 * (5.2 * t_gyr).sin() + 0.35 * (11.7 * t_gyr + 0.9).cos();
+            let burst_factor = (1.0 + p.burstiness * settle * burst_wave).clamp(0.32, 2.15);
+
+            // AGN kinetic / radio-mode activation once M_BH crosses ~10^7.15 M_sun & halo nears M_shock
+            let bh_gate = 1.0 / (1.0 + (-(log_mbh - 7.15) * (1.0 / 0.28)).exp());
+            let halo_gate =
+                1.0 / (1.0 + (-(log_m_vir - (p.log10_m_shock - 0.22)) * (1.0 / 0.26)).exp());
+            let agn_active = p.agn_feedback_strength * bh_gate * halo_gate;
+            let agn_sq = agn_active * agn_active;
+            let agn_suppression = 1.0 / (1.0 + 5.5 * agn_active + 14.0 * agn_sq);
+
+            // Star formation rate in M_sun / yr (ISM gas divided by depletion time; AGN turbulence/X-ray suppression)
+            let ism_agn_mod = 1.0 / (1.0 + 3.2 * agn_sq);
+            let sfr_gyr = (m_ism / t_dep.max(0.08)) * burst_factor * ism_agn_mod;
+            let sfr_yr = (sfr_gyr * 1.0e-9).max(1.0e-5);
+
+            // Muratov+15 / FIRE-2 wind mass-loading scaling with V_vir
+            let eta_m = (p.eta_m_norm * (v_vir * (1.0 / 150.0)).powf(-1.75)).clamp(0.15, 32.0);
+            (sfr_yr, eta_m, agn_active, agn_suppression)
+        };
+
     let compute_rates = |t_gyr: f64, z: f64, m_vir: f64, m_ism: f64, m_bh: f64| -> (f64, f64, f64, f64) {
         let r_vir = virial_radius_kpc(m_vir, z);
         let v_vir = virial_velocity_kms(m_vir, r_vir);
-        let t_dep = p.spec.t_dep_z0_gyr * (1.0 + z).powf(-0.82);
-
-        // Deterministic FIRE-2 style high-z burstiness settling into a steady disk below z ~ 1.0
-        let settle = 1.0 / (1.0 + (-(z - 1.1) / 0.35).exp());
-        let burst_wave = 0.65 * (5.2 * t_gyr).sin() + 0.35 * (11.7 * t_gyr + 0.9).cos();
-        let burst_factor = (1.0 + p.burstiness * settle * burst_wave).clamp(0.32, 2.15);
-
-        // AGN kinetic / radio-mode activation once M_BH crosses ~10^7.15 M_sun & halo nears M_shock
-        let log_mbh = m_bh.max(1.0e4).log10();
-        let bh_gate = 1.0 / (1.0 + (-(log_mbh - 7.15) / 0.28).exp());
-        let halo_gate =
-            1.0 / (1.0 + (-(m_vir.max(1.0).log10() - (p.log10_m_shock - 0.22)) / 0.26).exp());
-        let agn_active = p.agn_feedback_strength * bh_gate * halo_gate;
-        let agn_suppression = 1.0 / (1.0 + 5.5 * agn_active + 14.0 * agn_active * agn_active);
-
-        // Star formation rate in M_sun / yr (ISM gas divided by depletion time; AGN turbulence/X-ray suppression)
-        let ism_agn_mod = 1.0 / (1.0 + 3.2 * agn_active * agn_active);
-        let sfr_gyr = (m_ism / t_dep.max(0.08)) * burst_factor * ism_agn_mod;
-        let sfr_yr = (sfr_gyr * 1.0e-9).max(1.0e-5);
-
-        // Muratov+15 / FIRE-2 wind mass-loading scaling with V_vir
-        let eta_m = (p.eta_m_norm * (v_vir / 150.0).powf(-1.75)).clamp(0.15, 32.0);
-        (sfr_yr, eta_m, agn_active, agn_suppression)
+        compute_rates_from_vir(
+            t_gyr,
+            z,
+            v_vir,
+            m_vir.max(1.0).log10(),
+            m_ism,
+            m_bh.max(1.0e4).log10(),
+        )
     };
 
     let (sfr0, eta0, _agn0, agn_sup0) = compute_rates(grid[0].0, grid[0].1, m_vir_track[0], m_ism, m_bh);
@@ -872,30 +923,42 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
     steps.push(step0);
 
     let ode_substeps = 20usize;
+    let inv_ode_substeps = 1.0 / (ode_substeps as f64);
+    let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
+    let inv_m_115 = 1.0 / 10.0_f64.powf(11.5);
+    let inv_v_esc_wind = 1.0 / p.spec.v_esc_wind_kms.max(30.0);
+    let agn_ism_eject_fac = 1.4 * (0.35 + 0.65 * p.agn_eject_strength);
+    let bh_hot_fac = 4.0e-5 * (1.0 + 0.5 * p.agn_feedback_strength);
+    let inv_salpeter_gyr = 1.0 / 0.045;
 
     for i in 0..(COSMO_N_STEPS - 1) {
         let t_a = grid[i].0;
         let t_b = grid[i + 1].0;
         let m_a = m_vir_track[i];
         let m_b = m_vir_track[i + 1];
-        let dt_sub = (t_b - t_a) / (ode_substeps as f64);
-        let dm_vir_sub = (m_b - m_a) / (ode_substeps as f64); // guarantees exact delta(f_b M_vir)
+        let dt_span = t_b - t_a;
+        let dm_span = m_b - m_a;
+        let dt_sub = dt_span * inv_ode_substeps;
+        let dm_vir_sub = dm_span * inv_ode_substeps; // guarantees exact delta(f_b M_vir)
+        let db_in = COSMO_F_BARYON * dm_vir_sub.max(0.0);
+        let dt_over_salpeter = dt_sub * inv_salpeter_gyr;
 
         for s in 0..ode_substeps {
-            let frac = (s as f64 + 0.5) / (ode_substeps as f64);
-            let t_mid = t_a + (t_b - t_a) * frac;
-            let z_mid = redshift_from_cosmic_time_gyr(t_mid);
-            let m_vir_mid = m_a + (m_b - m_a) * frac;
+            let frac = (s as f64 + 0.5) * inv_ode_substeps;
+            let t_mid = t_a + dt_span * frac;
+            let z_mid = redshift_from_cosmic_time_cached(t_mid, t_z0, sinh_scale);
+            let m_vir_mid = m_a + dm_span * frac;
 
             let r_vir = virial_radius_kpc(m_vir_mid, z_mid);
             let v_vir = virial_velocity_kms(m_vir_mid, r_vir);
             let t_dyn = (r_vir / v_vir.max(5.0)) * KPC_PER_KMS_TO_GYR;
+            let log_m_vir = m_vir_mid.max(1.0).log10();
+            let log_mbh = m_bh.max(1.0e4).log10();
 
-            let f_cold = dekel_birnboim_f_cold(m_vir_mid, z_mid, p.log10_m_shock);
-            let db_in = COSMO_F_BARYON * dm_vir_sub.max(0.0);
+            let f_cold = dekel_birnboim_f_cold_from_logm(log_m_vir, z_mid, p.log10_m_shock);
 
             let (sfr_yr, eta_m, agn_active, agn_supp) =
-                compute_rates(t_mid, z_mid, m_vir_mid, m_ism, m_bh);
+                compute_rates_from_vir(t_mid, z_mid, v_vir, log_m_vir, m_ism, log_mbh);
             let sfr_gyr = sfr_yr * 1.0e9;
 
             // Current metallicities (clamped safely)
@@ -907,7 +970,8 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
 
             // 1. Cosmological inflow (cold streams + hot virial-shocked inflow)
             // AGN jet pressure prevents part of cold streams from penetrating directly to ISM
-            let f_direct_ism = 0.62 / (1.0 + 3.5 * agn_active * agn_active);
+            let agn_sq = agn_active * agn_active;
+            let f_direct_ism = 0.62 / (1.0 + 3.5 * agn_sq);
             let d_cold_in = f_cold * db_in;
             let d_hot_in = (1.0 - f_cold) * db_in;
             let d_in_ism = f_direct_ism * d_cold_in;
@@ -917,27 +981,26 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
             // 2. Cool CGM -> ISM precipitation & AGN heating of cool CGM -> hot CGM
             let t_precip = (0.28 * t_dyn * (1.0 + 3.0 * agn_active)).max(0.03);
             let d_precip = (m_cgm_cool * (dt_sub / t_precip)).min(0.60 * m_cgm_cool);
-            let agn_heat_rate = (2.8 * agn_active * agn_active) / t_dyn.max(0.04);
+            let agn_heat_rate = (2.8 * agn_sq) / t_dyn.max(0.04);
             let d_cool_to_hot =
                 (m_cgm_cool * agn_heat_rate * dt_sub).min(0.45 * (m_cgm_cool - d_precip).max(0.0));
 
             // 3. Hot CGM radiative cooling -> Cool CGM (suppressed by preventative AGN feedback)
-            let m115 = (m_vir_mid / 10.0_f64.powf(11.5)).max(0.05);
+            let m115 = (m_vir_mid * inv_m_115).max(0.05);
             let t_cool = (1.45 * t_dyn * m115.powf(0.58)).max(0.05);
             let d_hot_to_cool =
                 (m_cgm_hot * (dt_sub / t_cool) * agn_supp).min(0.50 * m_cgm_hot);
 
             // 4. AGN kinetic / jet ejection of hot CGM -> Ejected IGM & ISM X-ray/jet clearing -> Hot CGM
-            let bh_ej_gate = 1.0 / (1.0 + (-(m_bh.max(1.0e4).log10() - 7.20) / 0.26).exp());
-            let v_pot_resist = (220.0 / v_vir.max(40.0)).powi(2).clamp(0.08, 3.0);
-            let agn_ej_rate = (0.75 * p.agn_eject_strength * bh_ej_gate * v_pot_resist)
-                / t_dyn.max(0.05);
+            let bh_ej_gate = 1.0 / (1.0 + (-(log_mbh - 7.20) * (1.0 / 0.26)).exp());
+            let vr = 220.0 / v_vir.max(40.0);
+            let v_pot_resist = (vr * vr).clamp(0.08, 3.0);
+            let inv_t_dyn_05 = 1.0 / t_dyn.max(0.05);
+            let agn_ej_rate = (0.75 * p.agn_eject_strength * bh_ej_gate * v_pot_resist) * inv_t_dyn_05;
             let d_agn_ej = (m_cgm_hot * agn_ej_rate * dt_sub)
                 .min(0.45 * (m_cgm_hot - d_hot_to_cool).max(0.0));
             // SIMBA-style X-ray/jet heating sweeps residual ISM into hot CGM when AGN is in jet mode
-            let agn_ism_heat_rate =
-                (1.4 * agn_active * agn_active * (0.35 + 0.65 * p.agn_eject_strength))
-                    / t_dyn.max(0.05);
+            let agn_ism_heat_rate = (agn_ism_eject_fac * agn_sq) * inv_t_dyn_05;
             let d_ism_to_hot_agn =
                 (m_ism * agn_ism_heat_rate * dt_sub).min(0.35 * m_ism);
 
@@ -946,11 +1009,13 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
             let d_reacc = (m_eject * (dt_sub / t_reacc)).min(0.35 * m_eject);
 
             // 6. Star formation & stellar wind outflows (jointly clamped to available M_ISM)
-            let raw_lock = (1.0 - COSMO_RECYCLING_R) * sfr_gyr * dt_sub;
-            let raw_wind = eta_m * sfr_gyr * dt_sub;
+            let sfr_dt = sfr_gyr * dt_sub;
+            let raw_lock = (1.0 - COSMO_RECYCLING_R) * sfr_dt;
+            let raw_wind = eta_m * sfr_dt;
             let max_ism_out = 0.65 * (m_ism + d_in_ism + d_precip - d_ism_to_hot_agn).max(0.0);
-            let ism_scale = if raw_lock + raw_wind > max_ism_out && (raw_lock + raw_wind) > 0.0 {
-                max_ism_out / (raw_lock + raw_wind)
+            let raw_sum = raw_lock + raw_wind;
+            let ism_scale = if raw_sum > max_ism_out && raw_sum > 0.0 {
+                max_ism_out / raw_sum
             } else {
                 1.0
             };
@@ -958,8 +1023,7 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
             let d_wind = raw_wind * ism_scale;
 
             // Wind escape fraction: high for low-V_vir dwarfs, low for massive halos
-            let f_esc_wind =
-                1.0 / (1.0 + (v_vir / p.spec.v_esc_wind_kms.max(30.0)).powf(2.15));
+            let f_esc_wind = 1.0 / (1.0 + (v_vir * inv_v_esc_wind).powf(2.15));
             let d_wind_ej = f_esc_wind * d_wind;
             let d_wind_cool = 0.60 * (1.0 - f_esc_wind) * d_wind;
             let d_wind_hot = 0.40 * (1.0 - f_esc_wind) * d_wind;
@@ -982,9 +1046,9 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
             m_eject = (m_eject + d_wind_ej + d_agn_ej - d_reacc).max(0.0);
 
             // Update SMBH mass (Eddington-capped accretion tied to SF + hot-halo Bondi growth)
-            let d_bh_sf = p.spec.bh_seed_eff * d_star * (m_vir_mid / 1.0e12).powf(0.45).clamp(0.15, 6.0);
-            let d_bh_hot = 4.0e-5 * d_hot_to_cool * (1.0 + 0.5 * p.agn_feedback_strength);
-            let d_bh_edd = m_bh * (dt_sub / 0.045); // Salpeter timescale 45 Myr
+            let d_bh_sf = p.spec.bh_seed_eff * d_star * (m_vir_mid * 1.0e-12).powf(0.45).clamp(0.15, 6.0);
+            let d_bh_hot = bh_hot_fac * d_hot_to_cool;
+            let d_bh_edd = m_bh * dt_over_salpeter; // Salpeter timescale 45 Myr
             m_bh += (d_bh_sf + d_bh_hot).min(d_bh_edd).max(0.0);
 
             // Update metal reservoirs conservatively
@@ -1504,7 +1568,8 @@ log10_m_cgm_cool,log10_m_cgm_hot,log10_m_eject,log10_m_bh,sfr_msun_yr,ssfr_gyr_i
 delta_log_ssfr_s14,shmr_fstar,shmr_behroozi19,f_baryon_halo_over_fb,f_z_retained\r\n",
     );
     for s in &res.steps {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{},{:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4},{:.4},\
 {:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.5},{:.5},{:.4},{:.5},{:.5},{:.4},{:.4}\r\n",
             s.step_idx,
@@ -1532,7 +1597,7 @@ delta_log_ssfr_s14,shmr_fstar,shmr_behroozi19,f_baryon_halo_over_fb,f_z_retained
             s.shmr_behroozi19,
             s.f_baryon_halo_over_fb,
             s.f_z_retained,
-        ));
+        );
     }
     out
 }
@@ -1555,36 +1620,40 @@ pub fn format_cosmo_evo_apj_latex(res: &CosmoEvoResult) -> String {
     s.push_str("}\n");
     s.push_str("\\startdata\n");
     for row in &res.preset_comparison {
-        let zq = match row.z_quench {
-            Some(zq) => format!("{zq:.2}"),
-            None => "\\nodata".to_string(),
-        };
         let safe_name = row
             .name
             .replace('&', "\\&")
             .replace('_', "\\_")
             .replace("10¹⁴ M☉", "$10^{14}\\,M_\\odot$");
-        s.push_str(&format!(
-            "{} & {:.2} & {:.2} & {:.2} & {} & {:.2} & {:.2} & {:.2} & {:.2} & {:.3} \\\\\n",
-            safe_name,
-            row.log10_m_vir_z0,
-            row.log10_m_star_z0,
-            row.sfr_z0,
-            zq,
+        let _ = write!(
+            s,
+            "{} & {:.2} & {:.2} & {:.2} & ",
+            safe_name, row.log10_m_vir_z0, row.log10_m_star_z0, row.sfr_z0,
+        );
+        match row.z_quench {
+            Some(zq) => {
+                let _ = write!(s, "{zq:.2}");
+            }
+            None => s.push_str("\\nodata"),
+        }
+        let _ = writeln!(
+            s,
+            " & {:.2} & {:.2} & {:.2} & {:.2} & {:.3} \\\\",
             row.f_cold_z0,
             row.f_baryon_halo_over_fb,
             row.f_cgm_hot_z0,
             row.f_z_retained_z0,
             row.shmr_z0,
-        ));
+        );
     }
     s.push_str("\\enddata\n");
-    s.push_str(&format!(
+    let _ = writeln!(
+        s,
         "\\tablecomments{{Active model: {} ($\\log_{{10}} M_{{\\rm vir,0}} = {:.2}$, $\\eta_{{M,150}} = {:.2}$, \
 $f_{{\\rm AGN}} = {:.2}$, $\\log_{{10}} M_{{\\rm shock}} = {:.2}$, cosmic $f_b = {:.3}$, recycling $R = {:.2}$). \
 Halo growth follows Fakhouri et al. (2010), cold/hot transition follows Dekel \\& Birnboim (2006), \
 SFMS follows Speagle et al. (2014) / Popesso et al. (2023), SHMR compares against Behroozi et al. (2019), \
-and metal retention compares against Peeples et al. (2014) / Tumlinson et al. (2017).}}\n",
+and metal retention compares against Peeples et al. (2014) / Tumlinson et al. (2017).}}",
         res.preset_name
             .replace('&', "\\&")
             .replace("10¹⁴ M☉", "$10^{14}\\,M_\\odot$"),
@@ -1594,7 +1663,7 @@ and metal retention compares against Peeples et al. (2014) / Tumlinson et al. (2
         res.log10_m_shock,
         res.cosmic_f_baryon,
         res.recycling_fraction_r,
-    ));
+    );
     s.push_str("\\end{deluxetable*}\n");
     s
 }
@@ -1977,5 +2046,43 @@ mod tests {
         assert!(!missing_err.contains("nonexistent_cgs_probe_dir_xyz"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wave92b_cosmo_evolution_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+
+        // 1. Combined virial_radius_kpc & rho_crit_msun_kpc3 parity vs explicit Bryan-Norman + E(z)
+        for &z in &[0.0, 0.5, 2.0, 6.0, 10.0] {
+            let h = COSMO_H0_KMS_MPC / 100.0;
+            let ez = cosmo_e_z(z);
+            let rho_ref = 277.536_627 * h * h * ez * ez;
+            assert!(rel(rho_crit_msun_kpc3(z), rho_ref) <= 1e-12);
+
+            let delta = bryan_norman_delta_vir(z);
+            let r_ref = ((3.0 * 1.0e12) / (4.0 * std::f64::consts::PI * delta * rho_ref)).cbrt();
+            assert!(rel(virial_radius_kpc(1.0e12, z), r_ref) <= 1e-12);
+        }
+
+        // 2. Cached redshift inverse parity vs public redshift_from_cosmic_time_gyr
+        let t_max = cosmic_time_gyr(0.0);
+        let sinh_scale = 1.5 * H0_GYR_INV * COSMO_OMEGA_L.sqrt();
+        for &t in &[0.5, 1.5, 4.0, 8.5, 13.0] {
+            let z_ref = redshift_from_cosmic_time_gyr(t);
+            let z_opt = redshift_from_cosmic_time_cached(t, t_max, sinh_scale);
+            assert!(rel(z_opt, z_ref) <= 1e-12);
+        }
+
+        // 3. Full evolution + CSV/LaTeX exporter parity
+        let res = analyze_cosmo_evolution(&CosmoEvoRequest::default());
+        assert_eq!(res.steps.len(), COSMO_N_STEPS);
+        assert!(res
+            .steps
+            .iter()
+            .all(|s| (s.baryon_closure_ratio - 1.0).abs() < 1.0e-6));
+        let csv = format_cosmo_evo_csv(&res);
+        assert_eq!(csv.lines().count(), 1 + COSMO_N_STEPS);
+        let tex = format_cosmo_evo_apj_latex(&res);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("\\end{deluxetable*}"));
     }
 }
