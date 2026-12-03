@@ -1368,6 +1368,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(agent_orchestrator::dag_node_approve_handler),
         )
         .route(
+            "/api/orchestrator/dags/{id}/nodes/{node_id}/slurm-status",
+            get(agent_orchestrator::dag_node_slurm_status_handler),
+        )
+        .route(
             "/api/orchestrator/dags/{id}/cancel",
             post(agent_orchestrator::dag_cancel_handler),
         )

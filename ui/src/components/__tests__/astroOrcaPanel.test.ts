@@ -11,11 +11,15 @@ import {
   computeDagLayers,
   countPendingApprovals,
   estimateGateResourceImpact,
+  extractNodeSbatchPreview,
   formatElapsedTime,
   formatNodeStatusLabel,
+  formatSlurmResourceSummary,
   formatWorkerStateLabel,
+  isSlurmTargetedNode,
   resolveKeyboardNextNodeId,
   type DagTemplate,
+  type NodeSlurmStatusResponse,
   type WorkflowDag,
 } from '../AstroOrcaPanel';
 import { FloatingWindowManager } from '../FloatingWindowManager';
@@ -838,6 +842,132 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
       'stale refresh must not re-render into container after unmount()',
     );
     assert.equal(fakeContainer.innerHTML, '<div data-tasks-pane>Tasks Tab</div>');
+  });
+
+  it('supports Phase C4 Slurm-targeted DAG nodes: badges, resource summary, sbatch preview, and live slurm-status polling', async () => {
+    const slurmNode = {
+      id: 'prospector-posterior',
+      label: 'Prospector Posterior',
+      tool: 'prospector',
+      role: 'Bayesian SFH Sampler',
+      description: 'Nested sampling on HPC',
+      params: {},
+      execution_target: 'slurm' as const,
+      slurm_spec: {
+        partition: 'public',
+        cpus: 16,
+        mem_gb: 48,
+        gpus: 1,
+        gpu_type: 'a100',
+        walltime: '08:00:00',
+        toolkit: 'prospector',
+        nodes: 1,
+      },
+      slurm_status: 'preview_ready',
+      slurm_job_id: null,
+      status: 'pending_approval' as const,
+      worker_state: 'waiting_approval' as const,
+      approval_gate: {
+        required: true,
+        prompt: 'Review sbatch script before dispatch',
+        status: 'pending' as const,
+      },
+      input_artifacts: [],
+      output_artifact: {
+        id: 'art-dag-0002-prospector-sbatch',
+        node_id: 'prospector-posterior',
+        name: 'hs_prospector.sbatch',
+        kind: 'slurm_sbatch_preview',
+        mime_type: 'text/x-shellscript',
+        summary: 'Validated sbatch preview',
+        payload: {
+          script: '#!/usr/bin/env bash\n#SBATCH --partition=public\n#SBATCH --cpus-per-task=16\n',
+        },
+        produced_at_ms: 2000,
+      },
+    };
+
+    assert.equal(isSlurmTargetedNode(slurmNode), true);
+    assert.equal(
+      isSlurmTargetedNode({ execution_target: 'local', slurm_spec: null }),
+      false,
+    );
+    const summary = formatSlurmResourceSummary(slurmNode.slurm_spec);
+    assert.ok(summary.includes('partition public'));
+    assert.ok(summary.includes('16 CPUs'));
+    assert.ok(summary.includes('48 GB RAM'));
+    assert.ok(summary.includes('1 a100 GPUs'));
+    assert.ok(summary.includes('08:00:00'));
+
+    const preview = extractNodeSbatchPreview(slurmNode);
+    assert.ok(preview?.includes('#SBATCH --cpus-per-task=16'));
+
+    const liveStatus: NodeSlurmStatusResponse = {
+      dag_id: 'dag-0002',
+      node_id: 'prospector-posterior',
+      node_status: 'completed',
+      execution_target: 'slurm',
+      slurm_available: true,
+      slurm_status: 'running',
+      slurm_job_id: '774201',
+      slurm_spec: slurmNode.slurm_spec,
+      script_path: '/tmp/slurm_jobs/hs_prospector.sbatch',
+      script: preview,
+      queue_job: {
+        job_id: '774201',
+        name: 'hs_prospector',
+        partition: 'public',
+        state: 'RUNNING',
+        elapsed: '0:10:00',
+        timelimit: '08:00:00',
+        nodes: 1,
+        cpus: 16,
+        nodelist_or_reason: 'sc029',
+        log_available: true,
+      },
+      log_available: true,
+      stdout_tail: '[HaloSight] dynesty running\n',
+      stderr_tail: '',
+      warnings: [],
+    };
+
+    const calls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith('/api/orchestrator/dags/dag-0002/nodes/prospector-posterior/slurm-status')) {
+        return new Response(JSON.stringify(liveStatus), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+    };
+
+    const panel = new AstroOrcaPanel({
+      apiBase: 'http://127.0.0.1:8790',
+      fetchImpl: mockFetch,
+    });
+    const fetched = await panel.refreshNodeSlurmStatus('dag-0002', 'prospector-posterior');
+    assert.equal(fetched?.slurm_job_id, '774201');
+    assert.equal(fetched?.slurm_status, 'running');
+    assert.equal(
+      panel.getNodeSlurmStatus('dag-0002', 'prospector-posterior')?.queue_job?.nodelist_or_reason,
+      'sc029',
+    );
+    assert.ok(
+      calls.some((u) =>
+        u.endsWith('/api/orchestrator/dags/dag-0002/nodes/prospector-posterior/slurm-status'),
+      ),
+    );
+
+    const src = readSrc('components/AstroOrcaPanel.ts');
+    assert.ok(src.includes('data-orca-target-badge'), 'must render Slurm target badge');
+    assert.ok(
+      src.includes('data-orca-gate-resource-summary'),
+      'must render resource summary inside approval gate',
+    );
+    assert.ok(
+      src.includes('data-orca-gate-sbatch-preview'),
+      'must render sbatch preview inside approval gate',
+    );
   });
 
   it('preserves required join prerequisites when forking a downstream subgraph', () => {
