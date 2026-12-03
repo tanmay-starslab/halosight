@@ -752,6 +752,15 @@ export class YtWorkbenchModal {
     void this.browseDirectory();
   }
 
+  public openWithPath(path: string): void {
+    this.open();
+    const trimmed = path.trim();
+    if (!trimmed) return;
+    const input = this.q<HTMLInputElement>('[data-input="dataset-path"]');
+    if (input) input.value = trimmed;
+    void this.loadDataset(trimmed);
+  }
+
   public close(): void {
     this.isOpenFlag = false;
     this.abortPendingRequests();

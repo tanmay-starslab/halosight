@@ -846,6 +846,18 @@ export class UpstreamSpecPipelineModal {
     this.render();
   }
 
+  public openWithPath(path: string): void {
+    const trimmed = path.trim();
+    if (trimmed) {
+      this.filePath = trimmed;
+      this.activeStage = 1;
+    }
+    this.open();
+    if (trimmed) {
+      void this.loadSpectrumFromPath();
+    }
+  }
+
   public abortPendingRequests(): void {
     this.statusAbort?.abort();
     this.statusAbort = null;
