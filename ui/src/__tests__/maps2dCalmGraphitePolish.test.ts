@@ -49,7 +49,7 @@ describe('Wave 97D: 2D Maps Calm Graphite Polish & Colorbar/Scalebar Contrast', 
   const fitsSrc = readUi('src/components/FitsWorkspace.ts');
   const obsSrc = readUi('src/components/Observatory2DInspector.ts');
   const obsCss = readUi('src/styles/observatory-2d-inspector.css');
-  const tactileCss = readUi('src/styles/tactile-workspaces.css');
+  const fitsTactileCss = readUi('src/styles/fits-workspace-tactile.css');
 
   it('aligns 2D Maps toolbar & inspector surfaces to Calm Graphite tokens without pill-button or heavy-shadow clutter', () => {
     // observatory-2d-inspector.css: quiet ghost chip buttons, Calm Graphite #171717/#212121/#2a2a2a, no heavy 50px dialog shadow
@@ -95,20 +95,20 @@ describe('Wave 97D: 2D Maps Calm Graphite Polish & Colorbar/Scalebar Contrast', 
       'FitsWorkspace must not attach glow box-shadow rings to .cgs-fits-sync-dot',
     );
 
-    // tactile-workspaces.css: Calm Graphite overrides for FitsWorkspace (no heavy glass blur or card shadow on canvas)
-    const fitsSection = tactileCss.slice(
-      tactileCss.indexOf('FitsWorkspace (2D Maps)'),
-      tactileCss.indexOf('SpectraPane'),
+    // fits-workspace-tactile.css: Calm Graphite overrides for FitsWorkspace (no heavy glass blur or card shadow on canvas)
+    assert.ok(
+      fitsTactileCss.includes('.cgs-fits-workspace .cgs-fits-canvas'),
+      'fits-workspace-tactile.css must define .cgs-fits-workspace .cgs-fits-canvas rule',
     );
     assert.equal(
-      fitsSection.includes('var(--tactile-card-shadow)'),
+      fitsTactileCss.includes('var(--tactile-card-shadow)'),
       false,
-      'tactile-workspaces.css must not apply heavy card drop-shadow to .cgs-fits-canvas',
+      'fits-workspace-tactile.css must not apply heavy card drop-shadow to .cgs-fits-canvas',
     );
     assert.equal(
-      fitsSection.includes('inset 0 1px 0 rgba(255, 255, 255, 0.08)'),
+      fitsTactileCss.includes('inset 0 1px 0 rgba(255, 255, 255, 0.08)'),
       false,
-      'tactile-workspaces.css must not apply specular pill-button inset shadows to FitsWorkspace controls',
+      'fits-workspace-tactile.css must not apply specular pill-button inset shadows to FitsWorkspace controls',
     );
 
     // Observatory2DInspector.ts: no legacy dark-navy #0b0e15 / #0a0d14 / rgba(7, 10, 17, ...) fills

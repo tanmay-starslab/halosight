@@ -624,6 +624,7 @@ describe('Phase B6: LabsHubModal, main.ts, and UI Invariant Wiring', () => {
       ['LabsHubModal.ts', labsSrc],
       ['FloatingWindowManager.ts', src('components/FloatingWindowManager.ts')],
       ['tactile-workspaces.css', src('styles/tactile-workspaces.css')],
+      ['labs-hub-tactile-calm.css', src('styles/labs-hub-tactile-calm.css')],
       ['floating-windows.css', src('styles/floating-windows.css')],
     ] as const) {
       assert.equal(content.includes('\u00b7'), false, `${name} must not contain middle dots`);

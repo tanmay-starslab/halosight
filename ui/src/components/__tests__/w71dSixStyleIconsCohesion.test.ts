@@ -49,11 +49,11 @@ describe('w71d 6-style icon system, cohesion, responsive modals, tooltips & typo
       'StudioWorkspace runtime style must not override --hs-icon-filter on .hs-lab-glass-icon',
     );
 
-    const tactileCss = readStyle('tactile-workspaces.css');
+    const tactileCss = `${readStyle('tactile-workspaces.css')}\n${readStyle('studio-workspace.css')}`;
     assert.doesNotMatch(
       tactileCss,
       /\.cgs-studio-card-icon\.is-glass\s+\.hs-lab-glass-icon\s*\{[^}]*filter:/,
-      'tactile-workspaces.css must not override hover --hs-icon-filter cascade on .hs-lab-glass-icon',
+      'tactile-workspaces.css / studio-workspace.css must not override hover --hs-icon-filter cascade on .hs-lab-glass-icon',
     );
   });
 

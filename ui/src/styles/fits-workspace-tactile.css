@@ -1,0 +1,148 @@
+/* ============================================================================
+ * Extracted from tactile-workspaces.css (Wave 112A — CSS Split Part 21)
+ * Lazy-loaded exclusively by FitsWorkspace.ts (2D Maps)
+ * ============================================================================ */
+
+/* ----------------------------------------------------------------------------
+ * FitsWorkspace (2D Maps) — Calm Graphite Axis Swipe-Pills & Quiet Toolbar
+ * ---------------------------------------------------------------------------- */
+
+.cgs-fits-workspace .cgs-fits-header {
+  padding: 6px 12px;
+  background: var(--bg-surface, #212121);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+}
+
+.cgs-fits-axis-pills {
+  height: 26px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-rail, #171717);
+  border: 1px solid var(--border-hairline);
+  box-shadow: none;
+}
+
+[data-theme='light'] .cgs-fits-axis-pills {
+  background: var(--bg-card, #f4f4f4);
+  border-color: var(--border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.cgs-fits-axis-btn {
+  appearance: none;
+  height: 20px;
+  min-width: 32px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.cgs-fits-axis-btn:hover {
+  color: var(--text-primary);
+}
+
+.cgs-fits-axis-btn[aria-checked='true'] {
+  color: var(--text-primary);
+}
+
+.cgs-fits-axis-btn:focus-visible {
+  outline: 2px solid var(--focus-ring, rgba(220, 168, 67, 0.78));
+  outline-offset: 1px;
+}
+
+.cgs-fits-workspace .cgs-fits-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  box-shadow: none;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.cgs-fits-workspace .cgs-fits-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.cgs-fits-workspace .cgs-fits-select,
+.cgs-fits-workspace .cgs-fits-sync-pill {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2, #2a2a2a);
+  color: var(--text-primary);
+  box-shadow: none;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+[data-theme='light'] .cgs-fits-workspace .cgs-fits-select,
+[data-theme='light'] .cgs-fits-workspace .cgs-fits-sync-pill {
+  background: var(--bg-surface, #ffffff);
+  border-color: var(--border-strong, rgba(0, 0, 0, 0.16));
+  color: var(--text-primary, #171717);
+}
+
+.cgs-fits-workspace .cgs-fits-select:hover,
+.cgs-fits-workspace .cgs-fits-sync-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.cgs-fits-workspace .cgs-fits-canvas {
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.cgs-fits-workspace input[type='range'] {
+  accent-color: var(--accent-primary, #0277bd);
+}
+
+.cgs-fits-workspace input[type='range']::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--tactile-slider-track);
+}
+
+.cgs-fits-workspace input[type='range']::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--tactile-slider-thumb);
+  border: 2px solid var(--tactile-slider-thumb-border);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 160ms var(--tactile-ease);
+}
+
+.cgs-fits-workspace input[type='range']::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cgs-fits-workspace .cgs-fits-btn,
+  .cgs-fits-workspace .cgs-fits-select,
+  .cgs-fits-workspace .cgs-fits-sync-pill,
+  .cgs-fits-workspace input[type='range']::-webkit-slider-thumb {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
