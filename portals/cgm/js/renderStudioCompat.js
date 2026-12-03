@@ -200,7 +200,7 @@ export function attachRenderStudioParity(ctx) {
 
   function setPostFx(fx = {}) {
     studioPostFx = {...studioPostFx, ...fx};
-    const exposure = Number.isFinite(+studioPostFx.exposure) ? Math.max(0.3, Math.min(2.5, +studioPostFx.exposure)) : 1.0;
+    const exposure = Number.isFinite(+studioPostFx.exposure) ? Math.max(0.3, Math.min(4.0, +studioPostFx.exposure)) : 1.0;
     const contrast = Number.isFinite(+studioPostFx.contrast) ? Math.max(0.5, Math.min(2.0, +studioPostFx.contrast)) : 1.0;
     const saturation = Number.isFinite(+studioPostFx.saturation) ? Math.max(0.0, Math.min(2.0, +studioPostFx.saturation)) : 1.0;
     const bloomStr = Number.isFinite(+studioPostFx.bloomStrength) ? Math.max(0.0, Math.min(1.5, +studioPostFx.bloomStrength)) : 0.0;

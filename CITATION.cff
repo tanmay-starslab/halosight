@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations"
 message: "If you use HaloSight in your research, please cite this software and the accompanying JOSS/ApJS publication alongside the underlying simulation suites and CLOUDY photoionization tables documented in USEOFDATA.md."
 type: software
-version: "0.8.1"
+version: "0.8.2"
 date-released: "2026-12-03"
 license: MIT
 repository-code: "https://github.com/tanmay-starslab/halosight"

@@ -573,6 +573,7 @@ export interface StudioSettings {
   mathTypography: MathTypographyMode;
   uiDensity: UiDensityMode;
   fontScale: FontScalePct;
+  uiBrightness: number;
   defaultSpectraSplitPct: number;
   reducedMotion: boolean;
   soundEnabled: boolean;
@@ -590,6 +591,7 @@ export interface StudioSettings {
   fpsCap: FpsCapOption;
   powerSaveMode: boolean;
   defaultCameraProjection: CameraProjectionMode;
+  viewportExposure: number;
 
   // Spectra & Physics
   defaultInstrument: InstrumentPreset;
@@ -1074,6 +1076,16 @@ export function clampSpectraSplitPct(v: unknown): number {
   return Math.max(30, Math.min(75, Math.round(v)));
 }
 
+export function clampUiBrightness(v: unknown, fallback = 1): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.round(Math.max(0.8, Math.min(1.4, v)) * 100) / 100;
+}
+
+export function clampViewportExposure(v: unknown, fallback = 1): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.round(Math.max(0.4, Math.min(3.5, v)) * 100) / 100;
+}
+
 function isValidRenderer(v: unknown): v is RendererPreference {
   return v === 'auto' || v === 'webgpu' || v === 'webgl2' || v === 'cpu';
 }
@@ -1380,6 +1392,7 @@ export function getDefaultSettings(): StudioSettings {
     mathTypography: 'latex',
     uiDensity: 'standard',
     fontScale: 100,
+    uiBrightness: 1,
     defaultSpectraSplitPct: 58,
     reducedMotion: detectPrefersReducedMotion(),
     soundEnabled: false,
@@ -1395,6 +1408,7 @@ export function getDefaultSettings(): StudioSettings {
     fpsCap: 60,
     powerSaveMode: false,
     defaultCameraProjection: 'perspective',
+    viewportExposure: 1,
 
     defaultInstrument: 'COS_G130M',
     lsfMode: 'instrument',
@@ -1490,6 +1504,7 @@ export function sanitizeSettingsPatch(
   if (isValidMathMode(raw.mathTypography)) out.mathTypography = raw.mathTypography;
   if (isValidDensity(raw.uiDensity)) out.uiDensity = raw.uiDensity;
   if (raw.fontScale !== undefined) out.fontScale = normalizeFontScale(raw.fontScale);
+  if (raw.uiBrightness !== undefined) out.uiBrightness = clampUiBrightness(raw.uiBrightness);
   if (raw.defaultSpectraSplitPct !== undefined) {
     out.defaultSpectraSplitPct = clampSpectraSplitPct(raw.defaultSpectraSplitPct);
   }
@@ -1516,6 +1531,9 @@ export function sanitizeSettingsPatch(
   if (typeof raw.powerSaveMode === 'boolean') out.powerSaveMode = raw.powerSaveMode;
   if (isValidProjection(raw.defaultCameraProjection)) {
     out.defaultCameraProjection = raw.defaultCameraProjection;
+  }
+  if (raw.viewportExposure !== undefined) {
+    out.viewportExposure = clampViewportExposure(raw.viewportExposure);
   }
 
   if (isValidInstrument(raw.defaultInstrument)) out.defaultInstrument = raw.defaultInstrument;
@@ -2157,6 +2175,8 @@ export class SettingsStore {
       el.dataset.mathMode = s.mathTypography;
       el.dataset.density = s.uiDensity;
       el.dataset.fontScale = String(s.fontScale);
+      el.dataset.uiBrightness = s.uiBrightness.toFixed(2);
+      el.dataset.viewportExposure = s.viewportExposure.toFixed(2);
       el.dataset.reducedMotion = String(s.reducedMotion);
       el.dataset.tooltipsEnabled = String(s.tooltipsEnabled);
       el.dataset.experienceMode = s.experienceMode;
@@ -2176,6 +2196,16 @@ export class SettingsStore {
       el.dataset.cacheQuotaMb = String(s.cacheQuotaMb);
       if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
         el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
+        el.style.setProperty('--cgs-ui-brightness', s.uiBrightness.toFixed(2));
+        if (Math.abs(s.uiBrightness - 1) < 0.01) {
+          if (typeof el.style.removeProperty === 'function') {
+            el.style.removeProperty('filter');
+          } else {
+            el.style.filter = '';
+          }
+        } else {
+          el.style.filter = `brightness(${s.uiBrightness.toFixed(2)})`;
+        }
         if (s.colorblindSafe) {
           if (typeof el.style.removeProperty === 'function') {
             el.style.removeProperty('--accent');

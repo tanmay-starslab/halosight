@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-03
+
+### Fixed
+- **Desktop `/docs` Documentation Portal End-to-End:** Resolved bundled `docs-site` directory lookup across all Tauri v2 `.app`/`.dmg`/Linux/Windows layouts (`resolve_docs_dir` + `.with_docs_dir(...)` on the embedded `cgs-server`), routed `openDocsPortal` and all fallback `/docs/` openers through `toServerAssetUrl` without appending bearer tokens to public `/docs` routes, wired `HaloSight Documentation` in the native macOS/desktop `Help` menu and `TopHeader` `Help` dropdown, allowed embedded sidecar origins in `FloatingWindowManager.buildPopOutUrl`, and wired `Back to HaloSight Workbench` inside floating `/docs` windows to close the floating window cleanly instead of hitting loopback root.
+
+### Added
+- **Live 3D Exposure & UI Brightness Controls:** Added a quick-access Brightness & Exposure popover on the 3D Viewport camera preset rail (`Viewport3D.ts`) and matching sliders in `Settings -> Appearance`, backed by persisted `viewportExposure` and `uiBrightness` preferences in `settingsStore` and expanded `[0.3, 4.0]` GPU post-FX exposure range across all 3D scale portals.
+
 ## [0.8.1] - 2026-12-03
 
 ### Fixed
@@ -94,7 +102,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/tanmay-starslab/halosight/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/tanmay-starslab/halosight/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/tanmay-starslab/halosight/compare/v0.6.0...v0.7.0

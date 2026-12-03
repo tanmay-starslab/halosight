@@ -65,12 +65,15 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         .item(&scale_igm)
         .build()?;
 
+    let help_docs =
+        MenuItemBuilder::with_id("menu:docs", "HaloSight Documentation").build(handle)?;
     let help_credits =
         MenuItemBuilder::with_id("menu:help", "Data Credits & BibTeX").build(handle)?;
     let help_updater =
         MenuItemBuilder::with_id("menu:updater", "Check for Updates…").build(handle)?;
 
     let help_menu = SubmenuBuilder::new(handle, "Help")
+        .item(&help_docs)
         .item(&help_credits)
         .separator()
         .item(&help_updater)
@@ -146,6 +149,7 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
         if let Some(exe_dir) = exe_path.parent() {
             candidates.push(exe_dir.join("portals"));
             candidates.push(exe_dir.join("../Resources/portals"));
+            candidates.push(exe_dir.join("../Resources/_up_/portals"));
             candidates.push(exe_dir.join("../lib/HaloSight/portals"));
             candidates.push(exe_dir.join("../lib/halosight/portals"));
             candidates.push(exe_dir.join("../lib/cosmic-gas-studio/portals"));
@@ -158,6 +162,58 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
     if !has_complete_portals_bundle(&resolved) {
         eprintln!(
             "HaloSight desktop warning: resolved portals_dir ({}) is missing offline story bundle portals/learn/how-a-spectrum-is-made/index.html",
+            resolved.display()
+        );
+    }
+    resolved
+}
+
+fn has_complete_docs_bundle(dir: &std::path::Path) -> bool {
+    dir.join("index.html").is_file()
+        && dir.join("docs.js").is_file()
+        && dir.join("styles.css").is_file()
+}
+
+fn resolve_docs_dir_from_candidates(candidates: &[PathBuf]) -> PathBuf {
+    if let Some(complete) = candidates.iter().find(|dir| has_complete_docs_bundle(dir)) {
+        return complete.clone();
+    }
+    if let Some(with_index) = candidates
+        .iter()
+        .find(|dir| dir.join("index.html").is_file())
+    {
+        return with_index.clone();
+    }
+    if let Some(existing) = candidates.iter().find(|dir| dir.is_dir()) {
+        return existing.clone();
+    }
+    PathBuf::from("docs-site")
+}
+
+fn resolve_docs_dir(app: &tauri::App) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("docs-site"));
+        candidates.push(res_dir.join("_up_").join("docs-site"));
+        candidates.push(res_dir.join("resources").join("docs-site"));
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("docs-site"));
+            candidates.push(exe_dir.join("../Resources/docs-site"));
+            candidates.push(exe_dir.join("../Resources/_up_/docs-site"));
+            candidates.push(exe_dir.join("../lib/HaloSight/docs-site"));
+            candidates.push(exe_dir.join("../lib/halosight/docs-site"));
+            candidates.push(exe_dir.join("../lib/cosmic-gas-studio/docs-site"));
+        }
+    }
+    candidates.push(PathBuf::from("../docs-site"));
+    candidates.push(PathBuf::from("docs-site"));
+
+    let resolved = resolve_docs_dir_from_candidates(&candidates);
+    if !has_complete_docs_bundle(&resolved) {
+        eprintln!(
+            "HaloSight desktop warning: resolved docs_dir ({}) is missing docs-site bundle (index.html / docs.js / styles.css)",
             resolved.display()
         );
     }
@@ -249,6 +305,7 @@ impl Drop for EmbeddedServerHandle {
 
 fn start_embedded_server(
     portals_dir: PathBuf,
+    docs_dir: PathBuf,
     demo_cells: Option<usize>,
 ) -> Result<EmbeddedServerHandle, String> {
     let launch_token = generate_launch_token()?;
@@ -296,6 +353,7 @@ fn start_embedded_server(
                 let ui_dir = std::env::temp_dir().join("halosight-ui-unused");
                 let state = AppState::new(ui_dir, cache_dir)
                     .with_portals_dir(portals_dir)
+                    .with_docs_dir(docs_dir)
                     .with_auth_token(&launch_token)
                     .with_live_token(&launch_token);
                 state.notebook.set_bind_addr(&bind_addr);
@@ -396,9 +454,11 @@ fn main() {
             });
 
             let portals_dir = resolve_portals_dir(app);
-            let handle = start_embedded_server(portals_dir, Some(100_000)).map_err(|err| {
-                std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
-            })?;
+            let docs_dir = resolve_docs_dir(app);
+            let handle =
+                start_embedded_server(portals_dir, docs_dir, Some(100_000)).map_err(|err| {
+                    std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
+                })?;
             let config = handle.config.clone();
             if let Ok(mut guard) = server_config_for_setup.lock() {
                 *guard = Some(config);
@@ -457,6 +517,31 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_docs_dir_prefers_complete_docs_bundle() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-tauri-docs-test-{stamp}"));
+        let partial = root.join("partial");
+        let complete = root.join("_up_").join("docs-site");
+
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("index.html"), "<html></html>").unwrap();
+
+        std::fs::create_dir_all(&complete).unwrap();
+        std::fs::write(complete.join("index.html"), "<html></html>").unwrap();
+        std::fs::write(complete.join("docs.js"), "console.log('ok');").unwrap();
+        std::fs::write(complete.join("styles.css"), "body {}").unwrap();
+
+        let picked = resolve_docs_dir_from_candidates(&[partial.clone(), complete.clone()]);
+        assert_eq!(picked, complete);
+        assert!(has_complete_docs_bundle(&picked));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_generate_launch_token_is_unique_64_hex_chars() {
         let t1 = generate_launch_token().expect("token 1");
         let t2 = generate_launch_token().expect("token 2");
@@ -471,9 +556,13 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpStream;
 
-        let mut h1 = start_embedded_server(PathBuf::from("portals"), Some(128))
+        let docs_dir = resolve_docs_dir_from_candidates(&[
+            PathBuf::from("../docs-site"),
+            PathBuf::from("docs-site"),
+        ]);
+        let mut h1 = start_embedded_server(PathBuf::from("portals"), docs_dir.clone(), Some(128))
             .expect("first embedded server should start");
-        let mut h2 = start_embedded_server(PathBuf::from("portals"), Some(128))
+        let mut h2 = start_embedded_server(PathBuf::from("portals"), docs_dir, Some(128))
             .expect("second concurrent embedded server should bind distinct port");
 
         assert_ne!(h1.config.port, 0);
@@ -515,6 +604,24 @@ mod tests {
         assert!(
             auth_resp.starts_with("HTTP/1.1 200"),
             "expected 200 with bearer token, got: {auth_resp}"
+        );
+
+        // Public /docs/ portal must succeed with 200 WITHOUT requiring Bearer token
+        let mut docs_stream = TcpStream::connect(("127.0.0.1", h1.config.port)).expect("connect");
+        docs_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            docs_stream,
+            "GET /docs/ HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            h1.config.port
+        )
+        .unwrap();
+        let mut docs_resp = String::new();
+        docs_stream.read_to_string(&mut docs_resp).unwrap();
+        assert!(
+            docs_resp.starts_with("HTTP/1.1 200"),
+            "expected 200 on public /docs/ without bearer token, got: {docs_resp}"
         );
 
         h1.shutdown();

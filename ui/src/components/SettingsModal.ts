@@ -821,6 +821,50 @@ export class SettingsModal {
                   </div>
                 </div>
 
+                <div class="settings-row" data-search-row data-search-keywords="3d brightness exposure volume luminance postfx">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>3D Brightness (Exposure)</span>
+                      <span class="settings-value-badge mono" data-slot="viewport-exposure-val">1.00x</span>
+                    </div>
+                    <div class="settings-row-sub">Live GPU post-processing exposure multiplier for the 3D viewport (0.5x to 3.5x).</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="3.5"
+                      step="0.05"
+                      value="1"
+                      class="settings-range"
+                      data-setting-range="viewportExposure"
+                      aria-label="3D Brightness Exposure multiplier"
+                    />
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="ui brightness display contrast luminance overall">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">
+                      <span>UI Brightness</span>
+                      <span class="settings-value-badge mono" data-slot="ui-brightness-val">100%</span>
+                    </div>
+                    <div class="settings-row-sub">Overall application display brightness (80% to 135%).</div>
+                  </div>
+                  <div class="settings-range-wrap">
+                    <input
+                      type="range"
+                      min="80"
+                      max="135"
+                      step="5"
+                      value="100"
+                      class="settings-range"
+                      data-setting-range="uiBrightness"
+                      aria-label="UI Brightness percentage"
+                    />
+                  </div>
+                </div>
+
                 <div class="settings-row" data-search-row data-search-keywords="spectra split ratio width pane layout">
                   <div class="settings-row-text">
                     <div class="settings-row-title">
@@ -2230,6 +2274,10 @@ export class SettingsModal {
         const key = input.dataset.settingRange;
         if (key === 'defaultSpectraSplitPct') {
           settingsStore.update({ defaultSpectraSplitPct: Number(input.value) });
+        } else if (key === 'viewportExposure') {
+          settingsStore.update({ viewportExposure: Number(input.value) });
+        } else if (key === 'uiBrightness') {
+          settingsStore.update({ uiBrightness: Number(input.value) / 100 });
         } else if (key === 'terminalFontSize') {
           settingsStore.update({ terminalFontSize: Number(input.value) });
         } else if (key === 'terminalHeightPx') {
@@ -3421,6 +3469,21 @@ export class SettingsModal {
     if (splitRange) splitRange.value = String(settings.defaultSpectraSplitPct);
     const splitVal = this.el.querySelector<HTMLElement>('[data-slot="spectra-split-val"]');
     if (splitVal) splitVal.textContent = `${settings.defaultSpectraSplitPct}%`;
+
+    const expRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="viewportExposure"]',
+    );
+    if (expRange) expRange.value = String(settings.viewportExposure);
+    const expVal = this.el.querySelector<HTMLElement>('[data-slot="viewport-exposure-val"]');
+    if (expVal) expVal.textContent = `${settings.viewportExposure.toFixed(2)}x`;
+
+    const uiBrightPct = Math.round(settings.uiBrightness * 100);
+    const uiBrightRange = this.el.querySelector<HTMLInputElement>(
+      '[data-setting-range="uiBrightness"]',
+    );
+    if (uiBrightRange) uiBrightRange.value = String(uiBrightPct);
+    const uiBrightVal = this.el.querySelector<HTMLElement>('[data-slot="ui-brightness-val"]');
+    if (uiBrightVal) uiBrightVal.textContent = `${uiBrightPct}%`;
 
     const termFontRange = this.el.querySelector<HTMLInputElement>(
       '[data-setting-range="terminalFontSize"]',

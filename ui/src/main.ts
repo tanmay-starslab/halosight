@@ -9,6 +9,7 @@ import {
   initDesktopBackend,
   isTauriRuntime,
   openNativeSnapshot,
+  toServerAssetUrl,
 } from './api/coreClient';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
@@ -1060,7 +1061,7 @@ function bootstrap(): void {
 
   const openDocsPortal = (): void => {
     const theme = store.get().theme === 'light' ? 'light' : 'dark';
-    const docsUrl = `/docs/?theme=${theme}`;
+    const docsUrl = toServerAssetUrl(`/docs/?theme=${theme}`);
     void ensureFloatingWindowManager()
       .then(({ floatingWindowManager }) => {
         const frame = document.createElement('iframe');
@@ -1123,6 +1124,7 @@ function bootstrap(): void {
     onToggleHandsFree: () => viewport.toggleHandsFree(),
     onToggleAsk: () => toggleAskDrawer(),
     onOpenSettings: () => openSettingsModal(),
+    onOpenDocs: () => openDocsPortal(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenDiskIsm: () => openDiskIsmLab(),
@@ -6265,6 +6267,11 @@ function bootstrap(): void {
         case 'menu:scale-igm':
           jumpToScale('IGM');
           break;
+        case 'menu:docs':
+          exportModal.close({ silent: true });
+          uisfx.play('popover-open');
+          openDocsPortal();
+          break;
         case 'menu:help':
           exportModal.close({ silent: true });
           uisfx.play('popover-open');
@@ -6730,7 +6737,26 @@ function bootstrap(): void {
         }
       | null
       | undefined;
-    if (!data || typeof data !== 'object' || data.type !== 'cgs:keydown') return;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'cgs-close-docs-portal') {
+      let trustedDocsOrigin = ev.origin === window.location.origin;
+      if (!trustedDocsOrigin && API_BASE) {
+        try {
+          trustedDocsOrigin = ev.origin === new URL(API_BASE, window.location.origin).origin;
+        } catch {
+          trustedDocsOrigin = false;
+        }
+      }
+      if (trustedDocsOrigin) {
+        void ensureFloatingWindowManager()
+          .then(({ floatingWindowManager }) => {
+            floatingWindowManager.closeWindow('docs-portal');
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (data.type !== 'cgs:keydown') return;
     const iframe = viewport.el.querySelector<HTMLIFrameElement>('iframe');
     if (
       !isTrustedViewportKeydownMessage(

@@ -61,6 +61,16 @@
     });
   }
 
+  // Close floating docs portal cleanly when embedded inside HaloSight Workbench or Desktop
+  document.querySelectorAll('.topbar-actions a[href="/"]').forEach((backLink) => {
+    backLink.addEventListener('click', (e) => {
+      if (window.parent && window.parent !== window) {
+        e.preventDefault();
+        window.parent.postMessage({ type: 'cgs-close-docs-portal' }, '*');
+      }
+    });
+  });
+
   // -------------------------------------------------------------------------
   // 2. Mobile Sidebar Drawer
   // -------------------------------------------------------------------------

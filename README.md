@@ -228,7 +228,7 @@ If HaloSight contributes to your research, please cite [CITATION.cff](CITATION.c
   author       = {Singh, Tanmay},
   title        = {{HaloSight: Real-Time Multiphase Astrophysics Engine and Native Workstation}},
   year         = {2026},
-  version      = {0.8.1},
+  version      = {0.8.2},
   institution  = {Arizona State University (StarsLab)},
   url          = {https://github.com/tanmay-starslab/halosight},
   license      = {MIT}

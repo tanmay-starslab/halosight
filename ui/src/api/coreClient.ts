@@ -1006,13 +1006,18 @@ export function isPreferLocalOfflinePacksEnabled(): boolean {
  */
 export function toServerAssetUrl(url: string): string {
   let resolved = url;
+  const isPublicDocsRoute =
+    url === '/docs' ||
+    url.startsWith('/docs/') ||
+    url.startsWith('/docs?') ||
+    url.startsWith('/docs#');
   if (url.startsWith(HF_ALLOWED_PREFIX)) {
     const preferLocal = isPreferLocalOfflinePacksEnabled() ? '1' : '0';
     resolved = `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}&prefer_local=${preferLocal}`;
   } else if (url.startsWith('/')) {
     resolved = `${API_BASE}${url}`;
   }
-  if (desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
+  if (!isPublicDocsRoute && desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
     const hashIdx = resolved.indexOf('#');
     const basePart = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved;
     const hashPart = hashIdx >= 0 ? resolved.slice(hashIdx) : '';

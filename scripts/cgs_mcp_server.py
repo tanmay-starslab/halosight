@@ -39,7 +39,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "halosight-mcp"
-SERVER_VERSION = "0.8.1"
+SERVER_VERSION = "0.8.2"
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
 

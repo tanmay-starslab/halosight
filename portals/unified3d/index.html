@@ -9303,6 +9303,11 @@ app.loadHostedCatalog().finally(() => {
       return;
     }
     viewer = v;
+    const initExpRaw = qs.get("exposure");
+    const initExp = initExpRaw !== null && initExpRaw !== "" ? Number(initExpRaw) : NaN;
+    if (Number.isFinite(initExp) && Math.abs(initExp - 1.0) > 1e-3) {
+      v.setPostFx?.({ exposure: Math.max(0.3, Math.min(4.0, initExp)) });
+    }
     const h0 = v.manifest?.levels?.L0?.half_kpc;
     if (h0) {
       app.setHalfKpc(h0);
@@ -9607,7 +9612,7 @@ window.addEventListener("message", (ev) => {
     } else if (typeof msg.bookmark === "string" && msg.bookmark) {
       applyCameraPreset(msg.bookmark, { silent: true });
     }
-  } else if (msg.type === "cgs:postfx") {
+  } else if (msg.type === "cgs:postfx" || msg.type === "cgs-unified3d-postfx") {
     viewer?.setPostFx?.(msg);
   } else if (msg.type === "cgs:clip") {
     viewer?.setClipPlanes?.(msg);

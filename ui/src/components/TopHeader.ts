@@ -53,6 +53,7 @@ export interface TopHeaderActions {
   onToggleHandsFree: () => void;
   onToggleAsk?: () => void;
   onOpenSettings?: () => void;
+  onOpenDocs?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -530,6 +531,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-explainer">
                 <span>How Was This Spectrum Made?</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-docs-portal">
+                <span>Searchable Documentation (/docs)</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="help-docs">
                 <span>Documentation &amp; User Guide</span>
@@ -1297,6 +1301,10 @@ export class TopHeader {
         break;
       case 'open-project-bundler':
         this.actions.onOpenProjectBundler?.();
+        break;
+      case 'open-docs-portal':
+        uisfx.play('popover-open');
+        this.actions.onOpenDocs?.();
         break;
       case 'help-docs':
       case 'help-about':

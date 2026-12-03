@@ -455,7 +455,7 @@ function ensureCameraPresetStyles(): void {
 }
 .cgs-cam-preset-btn {
   appearance: none;
-  height: 28px;
+  height: 24px;
   width: 100%;
   padding: 0;
   box-sizing: border-box;
@@ -520,6 +520,88 @@ function ensureCameraPresetStyles(): void {
 }
 [data-theme="light"] .cgs-cam-preset-sep {
   background: rgba(24, 24, 27, 0.12);
+}
+.cgs-brightness-popover {
+  position: absolute;
+  left: calc(100% + 8px);
+  bottom: 0;
+  width: 224px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(18, 19, 23, 0.94);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 12px 28px rgba(0, 0, 0, 0.52);
+  color: #f4f4f5;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cgs-brightness-popover[hidden] {
+  display: none !important;
+}
+[data-theme="light"] .cgs-brightness-popover {
+  background: rgba(252, 252, 250, 0.96);
+  border-color: rgba(24, 24, 27, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 12px 26px rgba(24, 24, 27, 0.16);
+  color: #18181b;
+}
+.cgs-brightness-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+.cgs-brightness-reset-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  border-radius: 6px;
+  padding: 2px 7px;
+  min-height: 24px;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+[data-theme="light"] .cgs-brightness-reset-btn {
+  border-color: rgba(24, 24, 27, 0.18);
+  background: rgba(24, 24, 27, 0.05);
+}
+.cgs-brightness-reset-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+[data-theme="light"] .cgs-brightness-reset-btn:hover {
+  background: rgba(24, 24, 27, 0.10);
+}
+.cgs-brightness-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cgs-brightness-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+}
+.cgs-brightness-val {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  opacity: 0.88;
+}
+.cgs-brightness-range {
+  width: 100%;
+  accent-color: var(--accent, #60a5fa);
+  cursor: pointer;
+  margin: 0;
 }
 .v3d-stale-frame {
   position: absolute;
@@ -641,6 +723,10 @@ export class Viewport3D {
   private localVizN: 128 | 256 | null = null;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
+  private brightnessBtnEl: HTMLButtonElement | null = null;
+  private brightnessPopoverEl: HTMLElement | null = null;
+  private brightnessPopoverOpen = false;
+  private onBrightnessDocPointerDown: ((ev: PointerEvent) => void) | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
   private hudStatusLaneEl: HTMLElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
@@ -960,6 +1046,16 @@ export class Viewport3D {
           this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
         }
       }
+      if (changed.has('viewportExposure')) {
+        this.post({
+          type: 'cgs:postfx',
+          ...(this.pendingStudioPostFx ?? {}),
+          exposure: _settings.viewportExposure,
+        });
+      }
+      if (changed.has('viewportExposure') || changed.has('uiBrightness')) {
+        this.syncBrightnessPopoverUI();
+      }
       if (
         changed.has('tooltipsEnabled') ||
         changed.has('tooltipDelayMs') ||
@@ -1040,6 +1136,10 @@ export class Viewport3D {
     }
     if (!settingsStore.get().tooltipsEnabled) {
       params.set('tooltips', '0');
+    }
+    const curExposure = settingsStore.get().viewportExposure;
+    if (Math.abs(curExposure - 1) > 0.005) {
+      params.set('exposure', String(curExposure));
     }
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
@@ -1150,9 +1250,152 @@ export class Viewport3D {
       pill.appendChild(btn);
     }
 
+    const brightSep = document.createElement('span');
+    brightSep.className = 'cgs-cam-preset-sep';
+    brightSep.setAttribute('aria-hidden', 'true');
+    pill.appendChild(brightSep);
+
+    const brightBtn = document.createElement('button');
+    brightBtn.type = 'button';
+    brightBtn.className = 'cgs-cam-preset-btn';
+    brightBtn.setAttribute('data-brightness-toggle', '');
+    brightBtn.setAttribute('aria-label', 'Brightness and 3D exposure controls');
+    brightBtn.setAttribute('aria-expanded', 'false');
+    brightBtn.dataset.tipTitle = 'Brightness & 3D Exposure';
+    brightBtn.dataset.tip = 'Adjust live 3D GPU exposure and overall UI brightness.';
+    brightBtn.dataset.tipPlacement = 'right';
+    brightBtn.innerHTML =
+      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2.2" x2="12" y2="4.6"/><line x1="12" y1="19.4" x2="12" y2="21.8"/><line x1="4.9" y1="4.9" x2="6.6" y2="6.6"/><line x1="17.4" y1="17.4" x2="19.1" y2="19.1"/><line x1="2.2" y1="12" x2="4.6" y2="12"/><line x1="19.4" y1="12" x2="21.8" y2="12"/><line x1="4.9" y1="19.1" x2="6.6" y2="17.4"/><line x1="17.4" y1="6.6" x2="19.1" y2="4.9"/></svg>';
+
+    const pop = document.createElement('div');
+    pop.className = 'cgs-brightness-popover';
+    pop.setAttribute('data-brightness-popover', '');
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Brightness and 3D exposure');
+    pop.hidden = true;
+    pop.innerHTML = `
+      <div class="cgs-brightness-pop-head">
+        <span>Brightness &amp; Exposure</span>
+        <button type="button" class="cgs-brightness-reset-btn" data-brightness-reset>Reset</button>
+      </div>
+      <label class="cgs-brightness-row">
+        <span class="cgs-brightness-row-top">
+          <span>3D Exposure</span>
+          <span class="cgs-brightness-val" data-slot="v3d-exposure-val">1.00x</span>
+        </span>
+        <input
+          type="range"
+          min="0.5"
+          max="3.5"
+          step="0.05"
+          value="1"
+          class="cgs-brightness-range"
+          data-brightness-range="viewportExposure"
+          aria-label="3D Exposure multiplier"
+        />
+      </label>
+      <label class="cgs-brightness-row">
+        <span class="cgs-brightness-row-top">
+          <span>UI Brightness</span>
+          <span class="cgs-brightness-val" data-slot="v3d-ui-brightness-val">100%</span>
+        </span>
+        <input
+          type="range"
+          min="80"
+          max="135"
+          step="5"
+          value="100"
+          class="cgs-brightness-range"
+          data-brightness-range="uiBrightness"
+          aria-label="UI Brightness percentage"
+        />
+      </label>
+    `;
+
+    pop.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+    pop.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.stopPropagation();
+        this.setBrightnessPopoverOpen(false);
+        brightBtn.focus();
+      }
+    });
+
+    const expInput = pop.querySelector<HTMLInputElement>('[data-brightness-range="viewportExposure"]');
+    expInput?.addEventListener('input', () => {
+      settingsStore.update({ viewportExposure: Number(expInput.value) });
+    });
+
+    const uiInput = pop.querySelector<HTMLInputElement>('[data-brightness-range="uiBrightness"]');
+    uiInput?.addEventListener('input', () => {
+      settingsStore.update({ uiBrightness: Number(uiInput.value) / 100 });
+    });
+
+    pop.querySelector<HTMLButtonElement>('[data-brightness-reset]')?.addEventListener('click', () => {
+      settingsStore.update({ viewportExposure: 1, uiBrightness: 1 });
+    });
+
+    brightBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setBrightnessPopoverOpen(!this.brightnessPopoverOpen);
+    });
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onBrightnessDocPointerDown = (ev: PointerEvent) => {
+        if (!this.brightnessPopoverOpen || !this.presetPillEl) return;
+        const target = ev.target as Node | null;
+        if (target && this.presetPillEl.contains(target)) return;
+        this.setBrightnessPopoverOpen(false);
+      };
+      document.addEventListener('pointerdown', this.onBrightnessDocPointerDown);
+    }
+
+    this.brightnessBtnEl = brightBtn;
+    this.brightnessPopoverEl = pop;
+    pill.appendChild(brightBtn);
+    pill.appendChild(pop);
+
     this.presetPillEl = pill;
     this.el.appendChild(pill);
+    this.syncBrightnessPopoverUI();
     this.updatePresetPillVisibility();
+  }
+
+  private setBrightnessPopoverOpen(open: boolean): void {
+    this.brightnessPopoverOpen = open;
+    if (this.brightnessPopoverEl) {
+      this.brightnessPopoverEl.hidden = !open;
+    }
+    if (this.brightnessBtnEl) {
+      this.brightnessBtnEl.setAttribute('aria-expanded', String(open));
+    }
+    this.syncBrightnessPopoverUI();
+  }
+
+  private syncBrightnessPopoverUI(): void {
+    const s = settingsStore.get();
+    const expInput = this.brightnessPopoverEl?.querySelector<HTMLInputElement>(
+      '[data-brightness-range="viewportExposure"]',
+    );
+    if (expInput) expInput.value = String(s.viewportExposure);
+    const expVal = this.brightnessPopoverEl?.querySelector<HTMLElement>(
+      '[data-slot="v3d-exposure-val"]',
+    );
+    if (expVal) expVal.textContent = `${s.viewportExposure.toFixed(2)}x`;
+
+    const pct = Math.round(s.uiBrightness * 100);
+    const uiInput = this.brightnessPopoverEl?.querySelector<HTMLInputElement>(
+      '[data-brightness-range="uiBrightness"]',
+    );
+    if (uiInput) uiInput.value = String(pct);
+    const uiVal = this.brightnessPopoverEl?.querySelector<HTMLElement>(
+      '[data-slot="v3d-ui-brightness-val"]',
+    );
+    if (uiVal) uiVal.textContent = `${pct}%`;
+
+    const isCustom = Math.abs(s.viewportExposure - 1) > 0.01 || Math.abs(s.uiBrightness - 1) > 0.01;
+    this.brightnessBtnEl?.classList.toggle('active', this.brightnessPopoverOpen || isCustom);
   }
 
   private syncActivePresetUI(preset: CameraPreset | null): void {
@@ -1455,8 +1698,15 @@ export class Viewport3D {
       this.pendingRenderStudio = syncedStudio;
       this.post({ type: 'cgs:renderStudio', state: syncedStudio });
     }
+    const userExposure = settingsStore.get().viewportExposure;
     if (this.pendingStudioPostFx) {
-      this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
+      this.post({
+        type: 'cgs:postfx',
+        ...this.pendingStudioPostFx,
+        exposure: this.pendingStudioPostFx.exposure ?? userExposure,
+      });
+    } else if (Math.abs(userExposure - 1) > 0.005) {
+      this.post({ type: 'cgs:postfx', exposure: userExposure });
     }
     if (this.pendingStudioClip) {
       this.post({ type: 'cgs:clip', ...this.pendingStudioClip });
@@ -2679,6 +2929,17 @@ export class Viewport3D {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.presetButtons.clear();
+    if (
+      this.onBrightnessDocPointerDown &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('pointerdown', this.onBrightnessDocPointerDown);
+    }
+    this.onBrightnessDocPointerDown = null;
+    this.brightnessPopoverOpen = false;
+    this.brightnessBtnEl = null;
+    this.brightnessPopoverEl = null;
     this.presetPillEl?.remove();
     this.presetPillEl = null;
     this.destroyed = true;
